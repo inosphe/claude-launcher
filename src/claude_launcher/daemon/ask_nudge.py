@@ -71,8 +71,18 @@ def gate_open(row: dict) -> bool:
     gate = (row.get("data") or {}).get("gate")
     if not isinstance(gate, dict):
         return True
-    entry = dict(gate)          # states_of marks what it is given
-    return thread_gates.still_waited(thread_gates.states_of([entry]))[0]
+    return bool(still_waited_gates([gate])[0])
+
+
+def still_waited_gates(gates: List[dict]) -> List[bool]:
+    """Which of ``gates`` a run still waits on, read in ONE batch.
+
+    ``states_of`` reads run status once per ``(cwd, scope)`` pair however many
+    entries it is given, so a tick that has several due gate asks costs one
+    read per run, not one per ask (claunch-8aw16.2 review). Copies are passed
+    because ``states_of`` marks what it is given."""
+    copies = [dict(gate) if isinstance(gate, dict) else gate for gate in gates]
+    return thread_gates.still_waited(thread_gates.states_of(copies))
 
 
 def tick(threads: Any, *, now: Optional[float] = None,
@@ -80,11 +90,23 @@ def tick(threads: Any, *, now: Optional[float] = None,
     """Send the nudges that are due at ``now`` (default: the wall clock) and
     return what went out: one ``{thread, seq, session, count, at, next_at}``
     per ask. Injected for tests -- the clock is what the acceptance criterion
-    pins down (30, 30, 60, 90, 150 minutes)."""
+    pins down (30, 30, 60, 90, 150 minutes).
+
+    Gate entries are judged in one batch, and one whose run no longer waits is
+    marked closed on the entry: a settled gate must not come back as a due ask
+    on every later tick."""
     when = float(now if now is not None else time.time())
+    due = threads.due_asks(when)
+    gates = [(row.get("data") or {}).get("gate") for row in due]
+    indexes = [i for i, gate in enumerate(gates) if isinstance(gate, dict)]
+    waited: Dict[int, bool] = {}
+    if indexes:
+        answers = still_waited_gates([gates[i] for i in indexes])
+        waited = {i: answers[n] for n, i in enumerate(indexes)}
     sent: List[Dict[str, Any]] = []
-    for row in threads.due_asks(when):
-        if not gate_open(row):
+    for i, row in enumerate(due):
+        if i in waited and not waited[i]:
+            threads.mark_gate_closed(row["thread"], row["seq"], at=when)
             continue
         nudge = (row.get("data") or {}).get("nudge") or {}
         count = int(nudge.get("count") or 0) + 1

@@ -111,15 +111,30 @@ def test_t4_settled_and_closed_asks_are_not_nudged(st, tmp_path, monkeypatch):
     assert ask_nudge.gate_open({"data": {"gate": {"kind": "ask", "ask": "ask2-x",
                                                   "cwd": "/run", "scope": "s1@main"}}})
 
-    # A run that says it moved past the gate closes it; one that still waits
-    # is nudged like a plain ask.
-    monkeypatch.setattr(cflow_runtime, "status", lambda **_kw: {
-        "status": "running", "asks": [{"ask": "ask2-live"}], "choices": []})
+    # A run that says it moved past the gate closes it -- and the closed
+    # entry is stamped on the ask, so later ticks do not read the run for it
+    # again (claunch-8aw16.2 review).
+    reads = []
+
+    def _live(**_kw):
+        reads.append(_kw.get("scope"))
+        return {"status": "running", "asks": [{"ask": "ask2-live"}], "choices": []}
+
+    monkeypatch.setattr(cflow_runtime, "status", _live)
     live = _ask(st, tid, gate={"kind": "ask", "ask": "ask2-live", "cwd": "/run", "scope": "s1@main"})
-    stale = _ask(st, tid, gate={"kind": "ask", "ask": "ask2-gone", "cwd": "/run", "scope": "s1@main"})
+    stale = _ask(st, tid, gate={"kind": "ask", "ask": "ask2-gone", "cwd": "/run2", "scope": "s2@main"})
     sent = ask_nudge.tick(st, now=START + 30 * 60)
     assert [(s["seq"], s["count"]) for s in sent] == [(live["seq"], 1)]
     assert stale["seq"] not in [s["seq"] for s in sent]
+    assert len(reads) == 2, "one run read per (cwd, scope) pair, not one per ask"
+
+    stale_row = [m for m in st.read(tid)["messages"] if m["seq"] == stale["seq"]][0]
+    assert stale_row["data"]["nudge"]["gate_closed_at"] == START + 30 * 60
+    assert stale["seq"] not in [r["seq"] for r in st.due_asks(START + 24 * 3600)]
+
+    reads.clear()
+    ask_nudge.tick(st, now=START + 31 * 60)
+    assert reads == [], "a closed gate is not re-read on every tick"
 
     # The run ended: nothing it posted still waits.
     monkeypatch.setattr(cflow_runtime, "status", lambda **_kw: {"status": "done", "asks": [], "choices": []})

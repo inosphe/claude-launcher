@@ -2008,6 +2008,7 @@ class ThreadStore:
                 " AND json_extract(data, '$.answer') IS NULL"
                 " AND json_extract(data, '$.withdrawal') IS NULL"
                 " AND json_extract(data, '$.nudge.stopped_at') IS NULL"
+                " AND json_extract(data, '$.nudge.gate_closed_at') IS NULL"
                 " ORDER BY seq",
             ).fetchall()
         out = []
@@ -2039,6 +2040,29 @@ class ThreadStore:
                 return False
             nudge.update({"count": int(count), "last_at": float(last_at),
                           "next_at": float(next_at)})
+            data["nudge"] = nudge
+            db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
+            return True
+
+    def mark_gate_closed(self, tid: str, seq: int, *, at: float) -> bool:
+        """Record that this gate entry's run no longer waits on it, so the
+        clock stops asking: without the mark a closed gate stays in the due
+        set and costs a run-status read on every tick (claunch-8aw16.2
+        review). False when the ask was answered, withdrawn or stopped while
+        the clock was reading it -- those are settled already."""
+        with self._write() as db:
+            r = db.execute("SELECT * FROM messages WHERE seq = ? AND thread = ?",
+                           (int(seq), tid)).fetchone()
+            if r is None or r["kind"] != "ask" or r["author"] != AGENT:
+                raise NotFound(f"thread {tid} has no ask {seq}")
+            data = json.loads(r["data"] or "{}")
+            if (data.get("answer") or {}).get("at") or data.get("withdrawal"):
+                return False
+            nudge = dict(data.get("nudge") or {})
+            if nudge.get("gate_closed_at") or nudge.get("stopped_at"):
+                return False
+            nudge["gate_closed_at"] = float(at)
+            nudge["next_at"] = None
             data["nudge"] = nudge
             db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
             return True
@@ -2090,6 +2114,7 @@ class ThreadStore:
                 "  AND json_extract(data, '$.answer') IS NULL"
                 "  AND json_extract(data, '$.withdrawal') IS NULL"
                 "  AND json_extract(data, '$.nudge.stopped_at') IS NULL"
+                "  AND json_extract(data, '$.nudge.gate_closed_at') IS NULL"
                 "  AND CAST(json_extract(data, '$.nudge.count') AS INTEGER) > 0) AS m"
                 " JOIN threads t ON t.id = m.thread WHERE m.n <= ? ORDER BY m.seq",
                 (skip, int(limit_per_session)),
