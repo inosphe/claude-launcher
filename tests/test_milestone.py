@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -422,7 +423,22 @@ def repo(tmp_path):
             "scratch": scratch}
 
 
-BOTH_FAIL = "! { test -f b.txt && test -f c.txt; }"
+def _py(code: str) -> str:
+    """A shell command running ``code`` under this interpreter.
+
+    ``milestone._run_test`` runs its command with ``shell=True``, so the shell
+    is cmd.exe on Windows and sh elsewhere; sh syntax (``! { ...; }``, ``;``
+    between commands, ``exit``, ``sleep``) does not mean the same in cmd.exe.
+    A double-quoted interpreter path and ``-c`` program read the same in both
+    as long as ``code`` holds no double quote, ``$`` or backtick.
+    """
+    assert not set(code) & set('"$`'), code
+    return f'"{sys.executable}" -c "{code}"'
+
+
+# Passes exactly when b.txt and c.txt are not both present.
+BOTH_FAIL = _py("import os, sys; "
+                "sys.exit(os.path.isfile('b.txt') and os.path.isfile('c.txt'))")
 
 
 def _integrate(b, repo, test, **kw):
@@ -833,7 +849,8 @@ def test_local_landing_merges_no_ff_records_on_master_and_pushes_nothing(repo, t
 
 
 def test_local_landing_with_a_failed_build_asks_for_no_play_check(repo):
-    b, _ = _landing_board(repo, build_command="echo 'error C2065: x' >&2; exit 2")
+    b, _ = _landing_board(repo, build_command=_py(
+        "import sys; print('error C2065: x', file=sys.stderr); sys.exit(2)"))
     head = git(repo["wt"], "rev-parse", "HEAD")
     with pytest.raises(milestone.MilestoneError, match="no engine build recorded"):
         milestone.request_confirm(b, NAME, head)
@@ -847,13 +864,14 @@ def test_local_landing_with_a_failed_build_asks_for_no_play_check(repo):
 
 
 def test_an_environment_shortage_is_reported_apart_and_a_passing_build_is_named(repo):
-    b, _ = _landing_board(repo, build_command="echo 'fatal error C1076' >&2; exit 2")
+    b, _ = _landing_board(repo, build_command=_py(
+        "import sys; print('fatal error C1076', file=sys.stderr); sys.exit(2)"))
     head = git(repo["wt"], "rev-parse", "HEAD")
     out = milestone.build(b, NAME, worktree=str(repo["wt"]))
     assert out["kind"] == "environment"
     assert "범위 실패로 세지 않는다" in b.rows["E"]["comments"][-1]
     assert milestone.failures(b, "s1") == {"counted": 0, "unreachable": 0}
-    milestone.set_planner(b, NAME, {"build_command": "true"}, by="u")
+    milestone.set_planner(b, NAME, {"build_command": _py("pass")}, by="u")
     assert milestone.build(b, NAME, worktree=str(repo["wt"]))["result"] == "passed"
     milestone.request_confirm(b, NAME, head)
     assert b.rows["check"]["comments"][-1].endswith(f"- build: passed @ {head}")
@@ -863,10 +881,14 @@ def test_a_build_that_prints_and_then_times_out_is_a_failed_build(repo):
     # TimeoutExpired hands back the partial output as bytes even under
     # text=True; the helper decodes it instead of raising TypeError on
     # ``stdout + "\n"`` (review of 002aa0e25).
-    p = milestone._run_test("echo partial; echo e >&2; sleep 5", str(repo["wt"]), 1)
+    p = milestone._run_test(
+        _py("import sys, time; print('partial', flush=True); "
+            "print('e', file=sys.stderr, flush=True); time.sleep(5)"),
+        str(repo["wt"]), 1)
     assert p.returncode == 124 and isinstance(p.stdout, str) and "partial" in p.stdout
     assert isinstance(p.stderr, str) and p.stderr.endswith("timed out after 1s")
-    b, _ = _landing_board(repo, build_command="echo x; sleep 5")
+    b, _ = _landing_board(repo, build_command=_py(
+        "import time; print('x', flush=True); time.sleep(5)"))
     head = git(repo["wt"], "rev-parse", "HEAD")
     out = milestone.build(b, NAME, worktree=str(repo["wt"]), timeout=1)
     assert out["result"] == "failed"
