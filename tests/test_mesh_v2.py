@@ -101,6 +101,16 @@ def _manager() -> SessionManager:
     return SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
 
 
+@pytest.fixture(autouse=True)
+def _fast_idle_sampling(monkeypatch):
+    # The managers here settle on idle with idle_threshold=0.5; the session's
+    # sampler (daemon/session.py SAMPLE_INTERVAL, 0.4 s in production) is
+    # what notices it, so each settle waited up to one extra 0.4 s tick. The
+    # loop reads the module global on every tick, as test_ptyhost_adopt does.
+    from claude_launcher.daemon import session as session_mod
+    monkeypatch.setattr(session_mod, "SAMPLE_INTERVAL", 0.05)
+
+
 def _screen_text(session) -> str:
     return "\n".join(session.capture())
 
