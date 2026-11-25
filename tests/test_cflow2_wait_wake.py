@@ -449,3 +449,92 @@ def test_a_request_that_did_not_queue_keeps_the_agents_nudge_loop(tmp_path, rout
     st = _nudge_then(kw, route)
     assert not st.get("waits")
     assert [c["label"] for c in st["choices"]] == ["await-landing"]
+
+
+# --------------------------------------------------------------------------- #
+# the reminder's number counts the agent's own queued nudge (claunch-az237.16.2)
+# --------------------------------------------------------------------------- #
+def _nudges(kw):
+    return (RunStore(**kw).load_state().get(runtime.LANDING_NUDGES) or {}).get("r/t1")
+
+
+def _daemon_numbers(kw):
+    return [t["landing"]["nudge"] for t in RunStore(**kw).load_state().get("triggers") or []
+            if t["do"] == "landing-nudge"]
+
+
+def test_the_agents_queued_nudge_is_the_first_and_the_daemon_numbers_after_it(tmp_path):
+    kw = _worker_await(tmp_path)
+    _nudge_then(kw, "queued")
+    assert _nudges(kw) == 1
+    probe = lambda p, cwd: (1, "not yet")  # noqa: E731
+    at = T0
+    for _ in range(2):
+        st = runtime.wait_tick(at, probe, **kw)
+        at = st["waits"][0]["due"]
+    runtime.wait_tick(at, probe, **kw)
+    assert _daemon_numbers(kw) == [2, 3]
+
+
+@pytest.mark.parametrize("route", ["not_queued", "pending", "unsendable"])
+def test_a_nudge_that_did_not_queue_is_not_counted(tmp_path, route):
+    kw = _worker_await(tmp_path)
+    _nudge_then(kw, route)
+    assert not _nudges(kw)
+
+
+def test_a_second_agent_nudge_after_a_wake_counts_once_more(tmp_path):
+    kw = _worker_await(tmp_path)
+    _nudge_then(kw, "queued")
+    probe = lambda p, cwd: (1, "not yet")  # noqa: E731
+    st = runtime.wait_tick(T0, probe, **kw)
+    due = st["waits"][0]["due"]
+    runtime.wait_tick(due, probe, **kw)  # daemon reminder: the 2nd
+    assert runtime.mesh_wake([{"id": "a", "from": "s29", "type": "say"}], due + 1, **kw)
+    runtime.wait_tick(due + 1, probe, **kw)
+    _nudge_then(kw, "queued", now=due + 2000)  # the agent's 3rd
+    assert _nudges(kw) == 3
+    st = runtime.wait_tick(due + 2000, probe, **kw)
+    runtime.wait_tick(st["waits"][0]["due"], probe, **kw)
+    assert _daemon_numbers(kw) == [2, 4]
+
+
+def test_a_repeated_report_or_a_reload_does_not_count_twice(tmp_path):
+    kw = _worker_await(tmp_path)
+    st = runtime.select(None, "nudge", "no answer yet", now=T0, **kw)
+    iid = [t for t in st["tasks"] if t["label"] == "landing-nudge"][0]["instance"]
+    runtime.report(iid, value={"route": "queued"}, now=T0, **kw)
+    with pytest.raises(runtime.FlowError):
+        runtime.report(iid, value={"route": "queued"}, now=T0 + 1, **kw)
+    # the run reloaded from disk (a daemon restart resumes from the stored
+    # state): status and ticks re-read the count, they do not add to it
+    runtime.status(now=T0 + 2, **kw)
+    runtime.wait_tick(T0 + 3, lambda p, cwd: (1, "not yet"), **kw)
+    assert _nudges(kw) == 1 and _daemon_numbers(kw) == []
+
+
+def test_the_watch_probes_ask_only_landed_and_confirm_landed_asks_clean():
+    import yaml
+
+    from test_cflow2_improv_worker import V2, _await_flow
+
+    loop, _ = _await_flow()
+    watch = loop["loop"]["do"]["choose"]["options"]["nudge"]["then"][1]["cond"][0]["then"][0]
+    assert watch["loop"]["self_answer"]["probe"] == "claunch gate landed-check --landing"
+    assert watch["loop"]["do"][0]["wait"]["probe"] == "claunch gate landed-check --landing"
+    assert loop["loop"]["self_answer"]["probe"] == "claunch gate landed-check --landing"
+    # landed-wait (confirm-landed) is the one that also asks for a clean tree
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    probes = []
+
+    def walk(x):
+        if isinstance(x, dict):
+            if isinstance(x.get("probe"), str):
+                probes.append(x["probe"])
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    walk(doc)
+    assert probes.count("claunch gate landed-check --landing --require-clean") == 1
