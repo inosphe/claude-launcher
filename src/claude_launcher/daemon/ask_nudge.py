@@ -62,33 +62,17 @@ def next_at(base: float, step: int, *, now: float) -> float:
 
 def gate_open(row: dict) -> bool:
     """Whether a gate entry still waits on the person. A plain ask (no
-    ``data["gate"]``) always does; a gate entry is judged by its run, the same
-    way ``thread_gates.annotate`` marks a card (claunch-1kd6q).
-
-    A run that cannot be read is **still waited on** (claunch-8aw16.1's rule,
-    ``thread_gates.states_of``: an unreadable run is ``unknown``, and
-    ``still_waited`` keeps it). Reading it as closed would silence the nudge
-    exactly when the daemon is in trouble -- and a nudge is the one message
-    that should survive that. Only a run that says it is no longer live, or
-    no longer lists this gate, closes it."""
+    ``data["gate"]``) always does; a gate entry is judged by the one place
+    that answers that question, ``thread_gates.states_of``, so the nudge and
+    the cards cannot grow two answers (claunch-8aw16.1). ``still_waited``
+    keeps ``unknown`` -- a run this host cannot read is not evidence that the
+    question went away, and going quiet exactly when the daemon is in trouble
+    is the one failure a reminder must not have."""
     gate = (row.get("data") or {}).get("gate")
     if not isinstance(gate, dict):
         return True
-    scope = gate.get("scope") or ""
-    cwd = gate.get("cwd") or ""
-    if not (scope and cwd):
-        return True
-    try:
-        payload = cflow_runtime.status(cwd=cwd, scope=scope, tick=False)
-    except Exception:  # noqa: BLE001 -- an unreadable run is not a closed gate
-        return True
-    if not payload:
-        return True
-    if payload.get("status") not in cflow_runtime.LIVE_STATUSES:
-        return False
-    if gate.get("kind") == thread_gates.KIND_ASK:
-        return gate.get("ask") in {a.get("ask") for a in payload.get("asks") or []}
-    return gate.get("instance") in {c.get("instance") for c in payload.get("choices") or []}
+    entry = dict(gate)          # states_of marks what it is given
+    return thread_gates.still_waited(thread_gates.states_of([entry]))[0]
 
 
 def tick(threads: Any, *, now: Optional[float] = None,
