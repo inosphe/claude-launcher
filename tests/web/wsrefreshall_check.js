@@ -199,6 +199,9 @@ async function morphInputsMove() {
     wsTreesOpen: new Set(), wsSyncOpen: new Set(), wsSyncState: new Map(),
     vscodeState: null, vscodeBusy: false, projectsCache: [], projectError: "", projectDraft: {},
     meshCache: [], sessionsCache: [], beadsBoardsLoaded: false, beadsBoardsCache: [],
+    // the page's pull-request remotes card reads these (claunch-5xqhd);
+    // this test is about the refresh bar, so they stay empty
+    ghStatus: null, ghError: "", ghChecking: false,
     wsSyncSt: () => ({ error: "" }),
     wsSyncRefresh: async () => {},
     refreshWsGitSummary: async () => {},

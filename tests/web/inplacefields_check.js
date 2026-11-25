@@ -275,7 +275,8 @@ const STATE = {
     input: ["workspacesCache", "wsDraft", "wsError", "wsNotice", "wsGitSummary", "wsInitCommand",
       "wsUsage", "wsTreesOpen", "wsSyncOpen", "wsSyncState", "vscodeState", "vscodeBusy",
       "projectsCache", "projectError", "projectDraft", "meshCache", "sessionsCache",
-      "beadsBoardsLoaded", "beadsBoardsCache", "wsRefreshAll"],
+      "beadsBoardsLoaded", "beadsBoardsCache", "wsRefreshAll",
+      "ghStatus", "ghError", "ghChecking"],
     other: {
       currentProject: "read by projectRemove (a click handler) only",
       vscodeError: "read by vscodeOpen (a click handler); drawn on Settings > VS Code, not here",
