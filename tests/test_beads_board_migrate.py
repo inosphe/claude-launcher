@@ -27,6 +27,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from _dolt_reaper import ServerReaper
 
 from claude_launcher import beads_board_migrate as mig, beads_service, beads_db
 
@@ -776,9 +777,16 @@ def isolated_home(tmp_path):
     if _shutil.which("bd") is None:
         pytest.skip("bd is not installed here")
     home = tmp_path / "home"
-    (home / ".beads" / "shared-server").mkdir(parents=True)
-    yield home
-    _stop_isolated_server(home)
+    shared = home / ".beads" / "shared-server"
+    shared.mkdir(parents=True)
+    # The teardown below does not run when pytest is killed mid-test; the
+    # reaper's watcher does (claunch-7qowo).
+    reaper = ServerReaper(shared).start()
+    try:
+        yield home
+    finally:
+        _stop_isolated_server(home)
+        reaper.close()
 
 
 def test_live_migrate_then_revert(isolated_home, monkeypatch):
