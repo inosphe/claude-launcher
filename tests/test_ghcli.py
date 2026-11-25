@@ -232,6 +232,55 @@ def test_a_path_with_whitespace_is_quoted_once():
     assert hint["command"] == f'git -C "/work/my repo" config {ghcli.REMOTE_KEY} origin'
 
 
+def _hint_for(path):
+    return ghcli.pr_hint(
+        [{"host": "h", "remote": "origin", "slug": "o/r", "configured": False,
+          "base": "master"}], path)
+
+
+@pytest.mark.parametrize("path", [
+    "/work/$HOME", "/work/a`b", '/work/a"b', "/work/my $repo & co",
+    r"/work/a\$b", r"/work/a\\b", "/work/dir\\",
+])
+def test_a_path_sh_still_acts_on_inside_double_quotes_is_single_quoted(path):
+    # `$`, a backtick and `"` expand or end the word inside double quotes, and
+    # a backslash escapes the character after it -- so single quotes, where
+    # nothing expands (claunch-5xqhd.2)
+    assert _hint_for(path)["command"] == (
+        f"git -C '{path}' config {ghcli.REMOTE_KEY} origin")
+
+
+@pytest.mark.parametrize("path", [
+    "/work/a & b", "/work/a'b", "/work/a;b", "/work/a|b", "/work/a<b",
+    "/work/a>b", "/work/a(b)", r"F:\work\repo", r"C:\work\a&b",
+])
+def test_a_path_the_shell_splits_or_escapes_is_double_quoted(path):
+    # `& ; | < > ( ) '` and whitespace are literal inside double quotes on sh,
+    # and so is a backslash (unless it precedes `$ ` " \ -- that case is the
+    # single-quote test above). cmd.exe reads double quotes and no single ones,
+    # so these stay double: quoting them the other way broke them on Windows
+    # (claunch-5xqhd.2)
+    assert _hint_for(path)["command"] == (
+        f'git -C "{path}" config {ghcli.REMOTE_KEY} origin')
+
+
+def test_a_quote_inside_the_path_is_closed_and_reopened():
+    hint = _hint_for("/work/it's/$HOME")
+    assert hint["command"] == (
+        f"git -C '/work/it'\\''s/$HOME' config {ghcli.REMOTE_KEY} origin")
+
+
+def test_the_quoting_does_not_reach_the_alternatives_line():
+    # pr_note quotes the same path for the read-only fallback, so it needs
+    # the same treatment: `git -C "/work/a & b" remote -v`
+    hint = ghcli.pr_hint(
+        [{"host": None, "remote": "local", "slug": None, "configured": True,
+          "base": "master", "remotes": [],
+          "error": f"{ghcli.REMOTE_KEY} = 'local', but ..."}], "/work/a & b")
+    assert hint["command"] == 'git -C "/work/a & b" remote -v'
+    assert '`git -C "/work/a & b" remote -v`' in ghcli.pr_note(hint)
+
+
 def test_a_broken_key_is_its_own_step(tmp_path):
     gh = _fake_gh(tmp_path)
     table = {"/a": [_row(None, remote="gone", error="claunch.pr.remote = 'gone', but ...",
