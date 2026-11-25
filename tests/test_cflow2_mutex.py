@@ -83,11 +83,27 @@ body:
 """
 
 
+# a procedure that takes k itself (the call-boundary case)
+LOCKPROC = """
+cflow: 2
+name: lockproc
+kind: procedure
+nodes:
+  inner: {prompt: I}
+  busy: {prompt: B}
+body:
+  - mutex: {name: k, scope: machine, wait: 30, do: [inner], else: [busy]}
+  - {return: ok, value: {}}
+"""
+
+
 @pytest.fixture(autouse=True)
 def _env(monkeypatch, tmp_path):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     monkeypatch.delenv("CLAUNCH_SCRATCH", raising=False)
-    (tmp_path / "proj").mkdir()
+    v2 = tmp_path / "proj" / ".claunch" / "workflows" / "v2"
+    v2.mkdir(parents=True)
+    (v2 / "lockproc.yaml").write_text(textwrap.dedent(LOCKPROC), encoding="utf-8")
 
 
 def _cwd(tmp_path):
@@ -436,6 +452,41 @@ body:
     assert _state(tmp_path, "w2")["outcome"] == ir.OUTCOME_LOCK_TIMEOUT
     # w2's y went with its run: w1 is granted
     assert _labels(_status(tmp_path, "w1")) == ["inner"]
+
+
+# -- the call boundary: not detected, the wait bounds it ---------------------------------
+
+
+def test_a_callee_asking_for_its_callers_key_waits_out_its_wait_then_takes_else(tmp_path):
+    """docs 2.17.2: a callee run is another owner (d-lock-owner), and the
+    re-entry and cycle checks read one run's blocks -- across a call they
+    see nothing, so the callee queues behind its caller and the wait ends
+    it (claunch-az237.11.2 review, option 2)."""
+    text = """
+cflow: 2
+name: caller
+nodes:
+  after: {prompt: A}
+body:
+  - mutex:
+      name: k
+      scope: machine
+      wait: 600
+      do:
+        - {invoke: {procedure: lockproc, mode: inline}}
+        - after
+"""
+    _start(tmp_path, text, "w1")
+    calls = _state(tmp_path, "w1").get("calls") or {}
+    (rec,) = calls.values()
+    callee = rec["nested"]["scope"]
+    assert _who(_table()[KEY]["holders"]) == ["w1"]
+    assert [w["scope"] for w in _table()[KEY]["waiters"]] == [callee]
+    assert _labels(_status(tmp_path, callee, now=T0 + 29)) == []
+    assert _labels(_status(tmp_path, callee, now=T0 + 31)) == ["busy"]
+    j = [e["event"] for e in RunStore(_cwd(tmp_path), callee).journal()]
+    assert "resource_timeout" in j
+    assert "resource_reentry" not in j and "resource_deadlock" not in j
 
 
 # -- keys and scopes -----------------------------------------------------------------

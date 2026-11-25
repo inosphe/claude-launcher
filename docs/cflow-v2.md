@@ -3595,6 +3595,14 @@ resource`로 기다린다. 해제는 같은 표 쓰기에서 맨 앞 대기자�
 검사가 잡는다. 이 검사는 mutex에만 있다. semaphore(acquire, .11.3)의 교착 탐지는
 claunch-az237.11.9의 범위다.
 
+**호출 경계.** 재진입 판정과 사이클 검사는 한 런 안의 보유 블록만 읽는다(`ancestors`는
+같은 런의 부모 사슬이다). 호출(`flow_call`, `invoke`)의 callee 런은 다른 소유자이므로
+(d-lock-owner), caller가 쥔 키를 callee가 요청하면 `lock_reentry`가 아니라 caller 뒤에
+줄을 서고 `wait` 기한에 `else`(없으면 `lock_timeout`)로 끝난다. caller가 쥔 키를 지나는
+사이클(caller가 X를 쥐고 callee가 Y를, Y의 보유자가 X를 기다림)도 탐지하지 않고 같은 기한으로
+끝난다(`test_a_callee_asking_for_its_callers_key_waits_out_its_wait_then_takes_else`).
+호출 링크를 거슬러 caller의 보유 블록을 판정에 넣는 일은 후속 이슈의 범위다.
+
 **해제.**
 
 - **블록 이탈.** ok·비-ok·취소·`return`·런 중단·step out 모두 인스턴스가 사라지는 경로
