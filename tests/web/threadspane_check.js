@@ -1858,6 +1858,51 @@ const bubbleFire = (node, type = "click") => {
     P.unmount();
   }
 
+  /* stopping an ask's nudges (claunch-8aw16.2): an unanswered ask is
+     re-announced on a fibonacci schedule, and the card carries 「nudge 끄기」.
+     The press posts to the ask's nudge-stop route and the entry redraws with
+     「nudge 꺼짐」 -- the question keeps waiting, it just stops being repeated. */
+  {
+    let nudged = {count: 2, next_at: 12, last_at: 11, stopped_at: null};
+    const nT = {id: "th-n", session: "s1", title: "Nudge?", status: "open", last_seq: 2,
+                last: {author: "agent", body: "이대로 할까요?"}};
+    const nMsgs = () => [
+      {seq: 1, author: "user", body: "준비됐습니다", at: "2026-11-01T00:00:00+00:00"},
+      {seq: 2, author: "agent", kind: "ask", body: "이대로 할까요?",
+       at: "2026-11-01T00:00:01+00:00",
+       data: {type: "approve", choices: [], answer: null, nudge: nudged}},
+    ];
+    const ncalls = [];
+    const napi = async (p, opts = {}) => {
+      ncalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: [{...nT}], open: 1, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-n?")) doc = {thread: {...nT}, messages: nMsgs()};
+      else if (p.endsWith("/nudge-stop")) {
+        nudged = {...nudged, stopped_at: 99, next_at: null};
+        nT.updated_at = `nudged ${ncalls.length}`;
+        doc = {message: nMsgs()[1]};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const nh = document.createElement("div");
+    P.mount(nh, "s1", {api: napi, storageKey: "nk"});
+    await settle();
+    const stop = nh.querySelector(".th-ask-nudge-stop");
+    assert.ok(stop && stop.textContent === "nudge 끄기", "the ask offers 「nudge 끄기」");
+    assert.ok(!stop.disabled, "it is pressable while the ask waits");
+    stop.fire("click");
+    await settle();
+    assert.deepEqual(ncalls.find((c) => c[1].endsWith("/nudge-stop")),
+                     ["POST", "/api/threads/th-n/asks/2/nudge-stop", {}]);
+    const off = nh.querySelector(".th-ask-nudge-off");
+    assert.ok(off && off.text().includes("nudge 꺼짐"), "a stopped ask says so");
+    assert.ok(!nh.querySelector(".th-ask-nudge-stop"), "and offers no second press");
+    assert.ok(nh.querySelector(".th-ask-waiting").text().includes("답변 대기"),
+              "the question itself keeps waiting");
+    P.unmount();
+  }
+
   /* a cflow run gate (claunch-1kd6q): the entry the daemon wrote for a run's
      ask draws the gate chip and the run's own buttons; pressing one posts the
      run's option name as the decision. A gate the run no longer waits on

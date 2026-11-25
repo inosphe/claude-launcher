@@ -9333,7 +9333,7 @@ async function refreshThreadsRail() {
   if (threadsRailSig !== null && (typeof jsonSame === "function" ? jsonSame(threadsRailCache, rows) : JSON.stringify(threadsRailCache) === JSON.stringify(rows))) return;
   threadsRailSig = (threadsRailSig || 0) + 1;
   threadsRailCache = rows;
-  threadNoticeSync(rows);
+  threadNoticeSync(rows, { nudgeSettled: !(data && data.nudges_error) });
   if (typeof applyTalkRows === "function") applyTalkRows();
   // A pane open on the threads is caught up with them.
   const lay = currentPage === "terminal" && currentName ? sessLayoutFor(currentName) : null;
@@ -79636,7 +79636,7 @@ function threadNoticeClear(session) {
   threadNoticeKeys.delete(session);
 }
 
-function threadNoticeSync(rows) {
+function threadNoticeSync(rows, opts) {
   const saved = noticeLoad(THREAD_NOTICED_KEY, null);
   const keep = saved && typeof saved === "object" && !Array.isArray(saved);
   const first = threadNoticed === null && !keep;
@@ -79665,6 +79665,97 @@ function threadNoticeSync(rows) {
   }
   threadNoticed = next;
   noticeSave(THREAD_NOTICED_KEY, next);
+  threadNudgeSync(rows, opts);
+}
+
+/* ------------------------------------------------------------------ */
+/* nudges for an ask that keeps waiting (claunch-8aw16.2)              */
+/* ------------------------------------------------------------------ */
+/* An unanswered thread ask is re-announced on a fibonacci schedule -- 30,
+   30, 60, 90, 150 ... minutes, capped at six hours -- and the stop button on
+   the card calls it off. The daemon stamps each firing on the ask entry and
+   the rail carries the asks a nudge has gone out for, with their count, so
+   the card says which nudge it is. Announced once per browser per count,
+   like thread replies: the highest count announced per ask is kept in
+   localStorage, and the first poll of a browser that never kept one
+   announces nothing. A click opens the session on that thread, where the
+   card's 「nudge 끄기」 stops the rest. */
+const THREAD_NUDGED_KEY = "claunch.threadNudged";
+let threadNudged = null;   // "session:thread:seq" -> highest count announced
+/* The card each ask's nudge put up, by "session:thread:seq" (claunch-8aw16.2).
+   Kept in localStorage so a reload can still take down a card the standing
+   restore brought back: the ask left `rail_nudges` because it was answered,
+   withdrawn, stopped or its gate closed, and the card must say that too. */
+const THREAD_NUDGE_KEYS_KEY = "claunch.threadNudgeKeys";
+let threadNudgeKeys = null;
+
+function threadNudgeKeyOf(session, n) {
+  return `${session}:${n.thread}:${n.seq}`;
+}
+
+function threadNudgeKeysLoad() {
+  const saved = noticeLoad(THREAD_NUDGE_KEYS_KEY, null);
+  return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+}
+
+function threadNudgeCard(session, n) {
+  const key = `thread-nudge-${n.thread}-${n.seq}`;
+  const sub = [n.excerpt || "", `${n.count}번째 알림`].filter(Boolean).join(" · ");
+  notify(`${session}의 질문이 아직 답을 기다립니다`, sub, {
+    source: "thread", key, sticky: true, session, target: { thread: n.thread },
+    sync: `thread-nudge:${n.seq}:${n.count}`,
+    open: () => threadNoticeOpen(session, n.thread),
+  });
+  return key;
+}
+
+function threadNudgeSync(rows, opts) {
+  const saved = noticeLoad(THREAD_NUDGED_KEY, null);
+  const keep = saved && typeof saved === "object" && !Array.isArray(saved);
+  const first = threadNudged === null && !keep;
+  const known = Object.assign({}, threadNudged || {});
+  if (keep) {
+    for (const [key, count] of Object.entries(saved)) {
+      if (Number(count) > (Number(known[key]) || 0)) known[key] = Number(count);
+    }
+  }
+  const keys = Object.assign({}, threadNudgeKeys || threadNudgeKeysLoad());
+  const live = new Set();
+  for (const [session, row] of Object.entries(rows || {})) {
+    for (const n of ((row && row.nudges) || [])) {
+      if (n && n.thread !== undefined && n.seq !== undefined) live.add(threadNudgeKeyOf(session, n));
+    }
+  }
+  // An ask that stopped being nudged (answered, withdrawn, stopped, gate
+  // closed) takes its card down -- the gate cards are taken down the same
+  // way by their own refresh; a nudge card is not a standing fact. A poll
+  // whose nudge read failed says so, and it proves nothing about which asks
+  // still wait: taking cards down on that answer would silence a question
+  // for up to the cap (six hours) until its next nudge.
+  if (!opts || opts.nudgeSettled !== false) {
+    for (const [ask, key] of Object.entries(keys)) {
+      if (live.has(ask)) continue;
+      noticeSyncDismiss(key);
+      dismissNotice(key);
+      delete keys[ask];
+    }
+  }
+  const next = Object.assign({}, known);
+  for (const [session, row] of Object.entries(rows || {})) {
+    for (const n of ((row && row.nudges) || [])) {
+      if (!n || n.thread === undefined || n.seq === undefined) continue;
+      const key = threadNudgeKeyOf(session, n);
+      const top = Number(known[key]) || 0;
+      const count = Number(n.count) || 0;
+      if (!(count > top)) continue;
+      if (!first) keys[key] = threadNudgeCard(session, n);
+      next[key] = count;
+    }
+  }
+  threadNudged = next;
+  noticeSave(THREAD_NUDGED_KEY, next);
+  threadNudgeKeys = keys;
+  noticeSave(THREAD_NUDGE_KEYS_KEY, keys);
 }
 
 /* ------------------------------------------------------------------ */

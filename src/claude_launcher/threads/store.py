@@ -103,6 +103,7 @@ import json
 import re
 import secrets
 import sqlite3
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -154,6 +155,14 @@ MAX_OPEN_ASKS = 50
 #: session to rework it with the user (the QA pane's fixed rediscuss choice,
 #: qa/store.py REDISCUSS).
 WITHDRAW_KINDS = ("cancel", "rediscuss")
+#: An unanswered ask is nudged on a fibonacci schedule (claunch-8aw16.2): the
+#: person is told again ``base`` x fib(n) seconds after the n-th time
+#: (30, 30, 60, 90, 150 ... minutes), never further apart than ``cap``. The
+#: schedule -- ``data["nudge"] = {count, last_at, next_at, stopped_at}`` with
+#: epoch seconds -- lives on the ask entry, so a daemon restart keeps it. The
+#: numbers are the person's plan decision of 2026-11-25 (base 30 min, cap 6 h).
+NUDGE_BASE = 1800.0
+NUDGE_MAX = 21600.0
 #: The owner key of an operator's threads (claunch-iw5i8.12.1).
 OPERATOR_PREFIX = "operator:"
 
@@ -225,6 +234,38 @@ def reply_notifies(muted, kind, body) -> bool:
     if kind == "ask":
         return True
     return USER in parse_mentions(body)
+
+
+def new_nudge(at: float) -> dict:
+    """The schedule an ask is posted with (claunch-8aw16.2): the first nudge
+    is ``NUDGE_BASE`` seconds after the ask, and nothing has been sent yet."""
+    return {"count": 0, "next_at": float(at) + NUDGE_BASE,
+            "last_at": None, "stopped_at": None}
+
+
+def nudge_due_at(msg: dict) -> Optional[float]:
+    """When the ask's next nudge is due (epoch seconds), or None when its own
+    message time cannot be read.
+
+    An ask posted before this feature has no schedule block at all, and those
+    are exactly the cards that sat unanswered for days -- giving them no
+    nudge would keep the oldest problems quietest. Its message time stands in
+    as the schedule's origin, so such an ask is due at the first tick after
+    ``at + NUDGE_BASE``."""
+    nudge = (msg.get("data") or {}).get("nudge") or {}
+    when = nudge.get("next_at")
+    if isinstance(when, (int, float)) and not isinstance(when, bool):
+        return float(when)
+    at = msg.get("at")
+    if not at:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.timestamp() + NUDGE_BASE
 
 
 class ThreadError(Exception):
@@ -1364,6 +1405,8 @@ class ThreadStore:
             data = json.loads(r["data"]) if r["data"] else {}
             gate = data.get("gate")
             gate = gate if isinstance(gate, dict) else None
+            nudge = data.get("nudge")
+            nudge = nudge if isinstance(nudge, dict) else None
             out.append({
                 "thread": r["thread"],
                 "title": r["title"] or "",
@@ -1381,6 +1424,11 @@ class ThreadStore:
                 "gate": ({"kind": gate.get("kind"), "scope": gate.get("scope"),
                           "child": gate.get("child")} if gate else None),
                 "text": _excerpt(r["body"] or ""),
+                # Whether this ask's repeated nudge was stopped
+                # (claunch-8aw16.2): the ask tab's card shows 「nudge 꺼짐」
+                # instead of the button, so it does not offer a stop twice.
+                "nudge": ({"count": int(nudge.get("count") or 0),
+                           "stopped_at": nudge.get("stopped_at")} if nudge else None),
             })
         return out
 
@@ -1944,6 +1992,147 @@ class ThreadStore:
                 + _not_in("mid", exclude),
                 (owner, *values),
             ).fetchone()[0]
+
+    def due_asks(self, now: float) -> list:
+        """The asks whose nudge is due at ``now`` (claunch-8aw16.2): an
+        unanswered, un-withdrawn agent ask that is not stopped and whose next
+        firing has come -- the stored ``nudge.next_at``, or, for an ask that
+        predates the schedule (the cards that waited longest), its message
+        time plus ``NUDGE_BASE`` (:func:`nudge_due_at`). The clock reads this
+        and stamps each one (:meth:`stamp_nudge`); whether a *gate* entry
+        still waits on the person is the caller's check (daemon/ask_nudge.py),
+        because the run is the authority for that and the entry is not."""
+        with self._connect() as db:
+            rows = db.execute(
+                "SELECT * FROM messages WHERE kind = 'ask' AND author = 'agent'"
+                " AND session NOT LIKE ?"
+                " AND json_extract(data, '$.answer') IS NULL"
+                " AND json_extract(data, '$.withdrawal') IS NULL"
+                " AND json_extract(data, '$.nudge.stopped_at') IS NULL"
+                " AND json_extract(data, '$.nudge.gate_closed_at') IS NULL"
+                " ORDER BY seq", (OPERATOR_PREFIX + "%",),
+            ).fetchall()
+        out = []
+        for r in rows:
+            msg = _message(r)
+            due = nudge_due_at(msg)
+            if due is None or due > float(now):
+                continue
+            msg["session"] = r["session"]   # who is waiting, for the nudge card
+            out.append(msg)
+        return out
+
+    def stamp_nudge(self, tid: str, seq: int, *, count: int, last_at: float,
+                    next_at: float) -> bool:
+        """Record that the ``count``-th nudge of ask ``seq`` went out at
+        ``last_at``, and when the next one is due. False when the ask was
+        answered or withdrawn while the clock was reading it -- the entry is
+        the record of what happened, and a settled ask is not nudged."""
+        with self._write() as db:
+            r = db.execute("SELECT * FROM messages WHERE seq = ? AND thread = ?",
+                           (int(seq), tid)).fetchone()
+            if r is None or r["kind"] != "ask" or r["author"] != AGENT:
+                raise NotFound(f"thread {tid} has no ask {seq}")
+            data = json.loads(r["data"] or "{}")
+            if (data.get("answer") or {}).get("at") or data.get("withdrawal"):
+                return False
+            nudge = dict(data.get("nudge") or {})
+            if nudge.get("stopped_at"):
+                return False
+            nudge.update({"count": int(count), "last_at": float(last_at),
+                          "next_at": float(next_at)})
+            data["nudge"] = nudge
+            db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
+            return True
+
+    def mark_gate_closed(self, tid: str, seq: int, *, at: float) -> bool:
+        """Record that this gate entry's run no longer waits on it, so the
+        clock stops asking: without the mark a closed gate stays in the due
+        set and costs a run-status read on every tick (claunch-8aw16.2
+        review). False when the ask was answered, withdrawn or stopped while
+        the clock was reading it -- those are settled already."""
+        with self._write() as db:
+            r = db.execute("SELECT * FROM messages WHERE seq = ? AND thread = ?",
+                           (int(seq), tid)).fetchone()
+            if r is None or r["kind"] != "ask" or r["author"] != AGENT:
+                raise NotFound(f"thread {tid} has no ask {seq}")
+            data = json.loads(r["data"] or "{}")
+            if (data.get("answer") or {}).get("at") or data.get("withdrawal"):
+                return False
+            nudge = dict(data.get("nudge") or {})
+            if nudge.get("gate_closed_at") or nudge.get("stopped_at"):
+                return False
+            nudge["gate_closed_at"] = float(at)
+            nudge["next_at"] = None
+            data["nudge"] = nudge
+            db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
+            return True
+
+    def stop_nudge(self, actor: str, tid: str, seq: int, *, at: Optional[float] = None) -> dict:
+        """The user stops the nudges of ask ``seq`` (claunch-8aw16.2): the ask
+        still waits for its answer, it just stops telling them again. Stored
+        on the entry, so a daemon restart keeps it; stopping again is
+        idempotent, and an ask already answered or withdrawn is a conflict --
+        there is nothing left to nudge."""
+        if actor != USER:
+            raise Forbidden("only the user stops an ask's nudges; the asking session waits for them")
+        with self._write() as db:
+            row = self._row(db, tid)
+            self._may(row, actor)
+            r = db.execute("SELECT * FROM messages WHERE seq = ? AND thread = ?",
+                           (int(seq), tid)).fetchone()
+            if r is None or r["kind"] != "ask" or r["author"] != AGENT:
+                raise NotFound(f"thread {tid} has no ask {seq}")
+            data = json.loads(r["data"] or "{}")
+            if (data.get("answer") or {}).get("at"):
+                raise Conflict("ask already answered")
+            if data.get("withdrawal"):
+                raise Conflict("ask withdrawn")
+            nudge = dict(data.get("nudge") or {})
+            if not nudge.get("stopped_at"):
+                nudge["stopped_at"] = float(at if at is not None else time.time())
+                nudge["next_at"] = None
+                data["nudge"] = nudge
+                db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
+                db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_now(), tid))
+            return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())
+
+    def rail_nudges(self, *, limit_per_session: int = MAX_OPEN_ASKS) -> dict:
+        """Per session, the asks a nudge has gone out for and that are still
+        waiting (claunch-8aw16.2) -- what the dashboard draws the nudge card
+        from. A session missing here has nothing to be nudged about; the
+        newest ``limit_per_session`` rows per session, oldest first, so the
+        frontend can announce them in order by their count.
+
+        The cap is ``MAX_OPEN_ASKS`` because the dashboard treats an ask's
+        absence from this answer as "its card comes down": a smaller cap
+        would drop the oldest of a session's nudged asks and silently take a
+        card down for a question that still waits."""
+        out: dict = {}
+        skip = OPERATOR_PREFIX + "%"
+        with self._connect() as db:
+            for r in db.execute(
+                "SELECT m.seq, m.session, m.thread, m.body, m.at, m.data, t.title FROM ("
+                " SELECT seq, session, thread, body, at, data,"
+                " ROW_NUMBER() OVER (PARTITION BY session ORDER BY seq DESC) AS n"
+                " FROM messages WHERE kind = 'ask' AND author = 'agent'"
+                "  AND session NOT LIKE ?"
+                "  AND json_extract(data, '$.answer') IS NULL"
+                "  AND json_extract(data, '$.withdrawal') IS NULL"
+                "  AND json_extract(data, '$.nudge.stopped_at') IS NULL"
+                "  AND json_extract(data, '$.nudge.gate_closed_at') IS NULL"
+                "  AND CAST(json_extract(data, '$.nudge.count') AS INTEGER) > 0) AS m"
+                " JOIN threads t ON t.id = m.thread WHERE m.n <= ? ORDER BY m.seq",
+                (skip, int(limit_per_session)),
+            ):
+                data = json.loads(r["data"] or "{}")
+                nudge = data.get("nudge") or {}
+                out.setdefault(r["session"], []).append({
+                    "thread": r["thread"], "seq": r["seq"], "title": r["title"],
+                    "count": int(nudge.get("count") or 0),
+                    "at": nudge.get("last_at"), "excerpt": _reply_excerpt(r["body"], None, None),
+                })
+        return out
 
     def answer(self, actor: str, tid: str, seq: int, *, decision=None, text=None,
                gate_result: Optional[dict] = None) -> dict:
