@@ -86,12 +86,15 @@ def _cut(text: str, limit: int, *, keep_tail: bool = False) -> str:
 
 def record(kind: str, *, server: str, method: object, tool: Optional[str] = None,
            args: object = None, message: str = "",
-           trace: Optional[str] = None) -> Optional[Path]:
+           trace: Optional[str] = None,
+           diagnostic: Optional[str] = None) -> Optional[Path]:
     """Append one failed call to :func:`log_path`; return the file written.
 
     ``kind`` is ``refused`` (an exception in the server's ``errors``: the
     agent got an error result) or ``crash`` (anything else: the process is
-    about to exit). This never raises -- it runs on the way to ``os._exit``,
+    about to exit). ``diagnostic`` is evidence a refusal carries for the log
+    only (the exception's ``diagnostic`` attribute, e.g. the thread stacks of a
+    git timeout, claunch-jtiaw); the agent's error text never includes it. This never raises -- it runs on the way to ``os._exit``,
     and a logging problem must not change how the call ends -- and returns
     ``None`` when nothing was written.
     """
@@ -112,6 +115,8 @@ def record(kind: str, *, server: str, method: object, tool: Optional[str] = None
         }
         if trace:
             entry["traceback"] = _cut(trace, LOG_TRACEBACK_CHARS, keep_tail=True)
+        if diagnostic:
+            entry["diagnostic"] = _cut(diagnostic, LOG_TRACEBACK_CHARS)
         line = json.dumps(entry, ensure_ascii=False) + "\n"
         with _log_lock:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -279,7 +284,8 @@ class Server:
                 )
             except self.errors as exc:
                 record("refused", server=self.name, method=method, tool=name,
-                       args=args, message=str(exc))
+                       args=args, message=str(exc),
+                       diagnostic=getattr(exc, "diagnostic", None))
                 return _result(
                     msg_id,
                     {

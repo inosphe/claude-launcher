@@ -33,9 +33,13 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tempfile
+import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -85,6 +89,20 @@ PROCESS_LIST_MAX = 5
 #: already failed, so it must not become a second hang.
 PROCESS_LIST_TIMEOUT = 5.0
 
+#: Standard input of every child this module starts: never the caller's own.
+#: The MCP server (``mcp_rpc.Server.serve``) blocks its main thread in a
+#: synchronous read of its stdin pipe while tool calls run on worker threads.
+#: On Windows a child that inherits that pipe does not exit until the read
+#: completes -- that is, until the next JSON-RPC message arrives -- and that
+#: held ``rev-parse --show-toplevel`` for 112-6147 s against a 30 s budget
+#: (claunch-jtiaw; git, cmd.exe and python children all behave the same way,
+#: and which call inside the child waits on the handle is not known). No git
+#: call here reads standard input.
+CHILD_STDIN = subprocess.DEVNULL
+
+#: Characters of thread stacks a timeout diagnostic keeps.
+DIAGNOSTIC_MAX_CHARS = 32_000
+
 
 def _subcommand(args: Sequence[str]) -> str:
     """The git subcommand among ``args``, past ``-c key=value`` style options."""
@@ -124,6 +142,7 @@ def process_snapshot() -> str:
             done = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq git.exe", "/FO", "CSV", "/NH"],
                 capture_output=True, text=True, timeout=PROCESS_LIST_TIMEOUT,
+                stdin=CHILD_STDIN,
             )
             rows = [_csv_fields(line) for line in done.stdout.splitlines()
                     if line.startswith('"')]
@@ -132,6 +151,7 @@ def process_snapshot() -> str:
             done = subprocess.run(
                 ["ps", "-eo", "pid=,etimes=,stat=,comm="],
                 capture_output=True, text=True, timeout=PROCESS_LIST_TIMEOUT,
+                stdin=CHILD_STDIN,
             )
             found = []
             for line in done.stdout.splitlines():
@@ -152,8 +172,71 @@ def _csv_fields(line: str) -> List[str]:
     return line.strip().strip('"').split('","')
 
 
+def stdin_kind() -> str:
+    """What this process's standard input is: ``pipe``, ``console``, ``file``,
+    ``closed`` or ``other``. Never raises.
+
+    Recorded with a timeout because the incident's condition is a caller whose
+    stdin is a pipe another thread is reading (:data:`CHILD_STDIN`).
+    """
+    try:
+        mode = os.fstat(0).st_mode
+    except (OSError, ValueError):
+        return "closed"
+    if stat.S_ISFIFO(mode):
+        return "pipe"
+    if stat.S_ISCHR(mode):
+        return "console"
+    if stat.S_ISREG(mode):
+        return "file"
+    return "other"
+
+
+def thread_stacks(caller: Optional[int] = None) -> str:
+    """Every thread's stack in this process, the ``caller`` thread first and
+    marked, cut to :data:`DIAGNOSTIC_MAX_CHARS`. Never raises.
+
+    A child that does not exit is held by something in the calling process
+    as often as by the child: the MCP server's main thread blocked in its
+    stdin read was the evidence in claunch-jtiaw, and only a stack shows it.
+    """
+    try:
+        caller = threading.get_ident() if caller is None else caller
+        names = {t.ident: t.name for t in threading.enumerate()}
+        frames = sys._current_frames()
+        order = sorted(frames, key=lambda ident: (ident != caller, ident))
+        parts = []
+        for ident in order:
+            mark = " [caller]" if ident == caller else ""
+            parts.append(f"--- thread {names.get(ident, '?')} ({ident}){mark}\n"
+                         + "".join(traceback.format_stack(frames[ident])))
+        text = "".join(parts)
+    except Exception as exc:  # a diagnostic must not replace the error it explains
+        return f"thread stacks not taken ({exc})"
+    if len(text) > DIAGNOSTIC_MAX_CHARS:
+        text = text[:DIAGNOSTIC_MAX_CHARS] + f"...({len(text) - DIAGNOSTIC_MAX_CHARS} chars cut)"
+    return text
+
+
+def timeout_diagnostic() -> str:
+    """The multi-line evidence a git timeout leaves in ``mcp-server.log``
+    beside its one-line message: the caller's stdin kind and every thread's
+    stack at the moment the timeout is reported."""
+    return (f"caller pid {os.getpid()}; stdin {stdin_kind()}; "
+            f"child stdin {'devnull' if CHILD_STDIN == subprocess.DEVNULL else CHILD_STDIN}\n"
+            + thread_stacks())
+
+
 class SyncError(Exception):
-    """A sync that cannot go on. The message says why, in one line."""
+    """A sync that cannot go on. The message says why, in one line.
+
+    ``diagnostic`` optionally carries multi-line evidence (thread stacks) for
+    the log; it is never part of the message the caller shows.
+    """
+
+    def __init__(self, message: str = "", diagnostic: Optional[str] = None):
+        super().__init__(message)
+        self.diagnostic = diagnostic
 
 
 class RebaseConflict(SyncError):
@@ -203,13 +286,14 @@ def git(cwd: str, *args: str, check: bool = True,
         proc = subprocess.run(
             ["git", "-C", cwd, *args],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=limit, env=env,
+            timeout=limit, env=env, stdin=CHILD_STDIN,
         )
     except subprocess.TimeoutExpired:
         elapsed = time.monotonic() - started
         raise SyncError(
             f"git {' '.join(args)} timed out after {elapsed:.1f}s "
-            f"(limit {limit:.0f}s) in {cwd}; {process_snapshot()}"
+            f"(limit {limit:.0f}s) in {cwd}; {process_snapshot()}",
+            diagnostic=timeout_diagnostic(),
         ) from None
     except OSError as exc:
         raise SyncError(f"git could not run: {exc}") from None
@@ -224,7 +308,8 @@ def _ok(cwd: str, *args: str, timeout: Optional[float] = None) -> bool:
     answer within its budget answers ``False``, the same as a refusal."""
     limit = timeout if timeout is not None else timeout_for(args)
     try:
-        proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, timeout=limit)
+        proc = subprocess.run(["git", "-C", cwd, *args], capture_output=True, timeout=limit,
+                              stdin=CHILD_STDIN)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return proc.returncode == 0

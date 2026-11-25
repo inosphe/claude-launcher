@@ -175,3 +175,40 @@ def test_a_crash_in_an_inline_request_is_logged_too():
     assert entry["tool"] is None
     assert entry["message"] == "ValueError: bad ping"
     assert "Traceback" in entry["traceback"]
+
+
+class _RefuseWithEvidence(Exception):
+    def __init__(self, message: str, diagnostic: str):
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
+
+def _dispatch_evidence(name: str, args: dict) -> dict:
+    raise _RefuseWithEvidence("timed out", "--- thread MainThread (1)\n  readline\n")
+
+
+EVIDENCE_SERVER = mcp_rpc.Server(
+    name="test",
+    tools=({"name": "slow"},),
+    dispatch=_dispatch_evidence,
+    errors=(_RefuseWithEvidence,),
+)
+
+
+def test_a_refusal_carrying_a_diagnostic_logs_it_beside_the_message(monkeypatch):
+    """The evidence an error carries for the log (claunch-jtiaw: the thread
+    stacks of a git timeout) goes to mcp-server.log; the agent's error text is
+    the one-line message alone."""
+    monkeypatch.setenv("CLAUNCH_SESSION", "s-evidence")
+    response = EVIDENCE_SERVER.handle(_call("slow", {}))
+    assert response["result"]["content"][0]["text"] == "error: timed out"
+    [entry] = _lines(paths.session_dir("s-evidence") / mcp_rpc.LOG_NAME)
+    assert entry["message"] == "timed out"
+    assert entry["diagnostic"] == "--- thread MainThread (1)\n  readline\n"
+
+
+def test_a_refusal_without_a_diagnostic_has_no_such_field(monkeypatch):
+    monkeypatch.setenv("CLAUNCH_SESSION", "s-plain")
+    SERVER.handle(_call("refuse", {}))
+    [entry] = _lines(paths.session_dir("s-plain") / mcp_rpc.LOG_NAME)
+    assert "diagnostic" not in entry
