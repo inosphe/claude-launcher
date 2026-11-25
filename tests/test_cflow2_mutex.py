@@ -533,6 +533,41 @@ def test_a_stale_copy_of_the_callers_holders_is_no_reentry(tmp_path):
     assert not _journal(tmp_path, callee, "resource_reentry")
 
 
+MIDPROC = """
+cflow: 2
+name: midproc
+kind: procedure
+body:
+  - {invoke: {procedure: lockproc, mode: inline}}
+  - {return: ok, value: {}}
+"""
+
+
+def test_a_grandchild_callee_asking_for_its_grandcallers_key_ends_lock_reentry(tmp_path):
+    """Two call levels (claunch-az237.11.10.1): w1 holds k and calls midproc,
+    which holds nothing and calls lockproc. midproc's link carries w1's
+    holder; the link it opens for lockproc copies that inherited list, so
+    the grandchild asking for k ends ``lock_reentry`` at once instead of
+    queueing behind w1."""
+    v2 = tmp_path / "proj" / ".claunch" / "workflows" / "v2"
+    (v2 / "midproc.yaml").write_text(textwrap.dedent(MIDPROC), encoding="utf-8")
+    _start(tmp_path, _caller(", mode: inline").replace("lockproc", "midproc"), "w1")
+    (rec,) = _state(tmp_path, "w1")["calls"].values()
+    mid = rec["nested"]["scope"]
+    (mrec,) = _state(tmp_path, mid)["calls"].values()
+    grandchild = mrec["nested"]["scope"]
+    (held,) = _table()[KEY]["holders"]
+    want = [resources.entry_id(held)]
+    assert _state(tmp_path, mid)["parent"][runtime.LINK_MUTEX_HOLDERS] == want
+    gst = _state(tmp_path, grandchild)
+    assert gst["parent"][runtime.LINK_MUTEX_HOLDERS] == want
+    assert gst["outcome"] == ir.OUTCOME_LOCK_REENTRY
+    assert len(_journal(tmp_path, grandchild, "resource_reentry")) == 1
+    assert not _journal(tmp_path, grandchild, "resource_timeout")
+    assert _who(_table()[KEY]["holders"]) == ["w1"]
+    assert not _table()[KEY].get("waiters")
+
+
 def test_an_async_invoke_that_forks_carries_no_holders(tmp_path):
     """A forked async callee runs beside its caller, whose block goes on and
     may release the key: its link carries no holders, the callee is another
