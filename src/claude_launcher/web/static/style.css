@@ -13459,7 +13459,9 @@ a.category-ref:hover { text-decoration: underline; }
    body is the picture's scroll box and the popover's host, so it is
    position: relative; the picture's own rules are ctxsum/path.css under
    .attnpath. Maximized it covers the window less a margin (the wide view of
-   d19-page); minimized only its head is left. */
+   d19-page). Minimized (claunch-5cijd.30) the panel is kept where it was,
+   invisible and out of the pointer's way, and #attn-panel-fab stands in
+   for it. */
 .attn-panel {
   position: fixed; z-index: 900; display: flex; flex-direction: column;
   min-width: 0; min-height: 0; overflow: hidden;
@@ -13490,7 +13492,18 @@ a.category-ref:hover { text-decoration: underline; }
   position: absolute; right: 0; bottom: 0; width: 14px; height: 14px; cursor: nwse-resize;
   background: linear-gradient(135deg, transparent 50%, #30363d 50%);
 }
-.attn-panel.attn-panel-min .attn-panel-grip, .attn-panel.attn-panel-max .attn-panel-grip { display: none; }
+.attn-panel.attn-panel-max .attn-panel-grip { display: none; }
+.attn-panel.attn-panel-min { visibility: hidden; pointer-events: none; }
+.attn-panel-fab {
+  position: fixed; z-index: 900; display: inline-flex; align-items: center; gap: 6px;
+  height: 32px; padding: 0 12px; border: 1px solid #30363d; border-radius: 16px;
+  background: #11151b; color: #c9d1d9; font-family: inherit; font-size: 12px; font-weight: 600; line-height: 1; cursor: pointer;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .5); user-select: none; touch-action: none;
+}
+.attn-panel-fab[hidden] { display: none; }
+.attn-panel-fab:hover, .attn-panel-fab:focus-visible { border-color: #58a6ff; background: #161b22; }
+.attn-panel-fab.attn-panel-fab-dragging { cursor: grabbing; }
+.attn-panel-fab-icon { font-size: 14px; }
 @keyframes attn-panel-appear { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
 .attn-panel.attn-panel-appear { animation: attn-panel-appear 200ms ease-out; }
 @media (prefers-reduced-motion: reduce) {

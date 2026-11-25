@@ -834,9 +834,15 @@ claunch-5cijd.19. 결정은 이슈의 DECISIONS 코멘트(2026-11-19)이고 이 
   `#main`·`#notice`·`#chart` 규칙과 겹치지 않는다. 단독 페이지(`index.html`)는 `<body data-attnpath-standalone>`에
   스스로 마운트한다.
 - 창: `web/static/attnpanel.js`. 대시보드 문서에 `#attn-panel` 하나를 두고(`position: fixed`), float-pool에 등록하지
-  않는다. 머리 끌기로 이동, 오른쪽 아래 손잡이로 크기 조절, 최소화(머리만 남음), 최대화(창에서 8px 여백을 뺀
-  크기, 넓은 보기), 닫기. 열림·위치·크기·최소화·최대화는 `localStorage`(`claunch.attnpanel`)에 남고, 저장소를
-  쓸 수 없으면 기본값으로 연다. 페이지 이동은 패널을 건드리지 않는다.
+  않는다. 머리 끌기로 이동, 오른쪽 아래 손잡이로 크기 조절, 최소화, 최대화(창에서 8px 여백을 뺀
+  크기, 넓은 보기), 닫기. 열림·위치·크기·최소화·최대화와 확장 버튼 위치는 `localStorage`(`claunch.attnpanel`)에
+  남고, 저장소를 쓸 수 없으면 기본값으로 연다. 페이지 이동은 패널을 건드리지 않는다.
+- 최소화(claunch-5cijd.30): 패널은 같은 자리·크기로 남되 `visibility: hidden`과 `pointer-events: none`으로
+  그려지지 않고, 떠 있는 확장 버튼 `#attn-panel-fab`(「⤢ 주의 경로」) 하나가 선다. 버튼의 기본 위치는 오른쪽
+  아래이고, 운영자 dock(`#fab-dock`)이 있으면 그 위 8 px이다. 끌어서 옮기며 끌기는 펼치지 않는다. 누르면 같은
+  위치·크기·스크롤로 패널이 돌아온다. 최소화 중에는 패널 DOM과 `path.js` 컨트롤러를 버리지 않고 다시 그리지도
+  않는다. 그동안 온 `ledger` 프레임의 부분과 폴링은 모아 두었다가 펼칠 때 한 번 읽는다. 새로 고침 뒤에도
+  최소화가 유지되고, `#/context`는 펼친다.
 - `#/context`: 패널을 열고 주소를 직전 페이지로 되돌린다(`history.replaceState`, 뒤로 가기 기록은 늘지 않는다).
   직전 페이지가 없으면(주소로 바로 들어온 경우) Home이다. 부팅 중에는 패널만 열고 Home은 부팅 끝에서 그린다.
 - 갱신: 데몬이 맥락 원장을 쓰면 control 소켓(`/api/control/ws`)에 `{"type":"ledger","seq":N,"parts":[...]}`를 보낸다
@@ -865,7 +871,8 @@ claunch-5cijd.19. 결정은 이슈의 DECISIONS 코멘트(2026-11-19)이고 이 
 하네스는 `tests/web/attnpanel_browser.cjs`다. 실제 `index.html`과 `app.js`를 띄우고 control 소켓을 하네스가
 직접 연다. `#/context`의 열기와 주소 되돌림, `init`에 `ledger`가 없는 소켓에서의 폴링, 페이지 이동과 다시 읽기 뒤의 유지·위치 복원, `ledger` 프레임의 부분 읽기와
 같은 `seq` 무시, 새 노드의 `ap-enter`·`ap-changed`와 1.5초 뒤 제거, 소켓 끊김 동안의 폴링과 다시 붙은 뒤의 한 번 읽기,
-reduced-motion, 최대화·최소화·닫기, 대시보드 규칙의 비침투를 잰다. 데몬 쪽은 `tests/test_ledger_push.py`다.
+reduced-motion, 최대화·닫기, 최소화(확장 버튼 위치, 펼친 뒤 같은 위치·크기·스크롤과 읽기 없음, 최소화 중 프레임의
+펼칠 때 한 번 읽기, 버튼 끌기, 새로 고침 뒤 유지), 대시보드 규칙의 비침투를 잰다. 데몬 쪽은 `tests/test_ledger_push.py`다.
 
 ## 화면
 
