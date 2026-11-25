@@ -34,13 +34,15 @@
         #/beads/<id>, #/wf/<scope>|<cwd>), the pane named in its title
         (thread th-…, QA q…, run) and, for a pane, in the address
         (?pane=&item=); the gap has none; the pointer can move from the
-        element onto the tooltip without it closing (d21-reach); d21-dest:
-        off the canvas a plain click opens a new tab at that address, and
-        the new tab opens the session with that pane (the pane and item
-        then leave the address); on the canvas a session's link opens its
-        floating tile, a pane's link the tile and that pane's window, and
-        an issue's link still a new tab; a modified click is left to the
-        browser; the standalone page's links open new tabs too; the open
+        element onto the tooltip without it closing (d21-reach);
+        claunch-5cijd.29: off the canvas a plain click moves this tab to
+        that address and opens no other, and a Ctrl+click or a middle
+        click opens it in a new tab, which opens the session with that pane
+        (the pane and item then leave the address); d21-dest kept: on the
+        canvas a session's link opens its floating tile, a pane's link the
+        tile and that pane's window, while an issue's or a run page's link
+        moves the tab as anywhere else; a modified click is left to the
+        browser; the standalone page's links move that page; the open
         waits list's lines lead where their waits' tooltips do. A wait mark takes the pointer over a box
         wider than its 1px dashed stroke (a hover at its centre fell in a
         dash gap when the row sat at some sub-pixel offsets). */
@@ -431,7 +433,7 @@ function over(fg, bg, o) {
     L = await linksOf('#attn-panel svg.names text.lane-name.thin[data-session="s100-z"]');
     has(L, "s100-z", "#/s/s100-z", null, "a thin row's session");
     assert.deepEqual(await linksOf('#attn-panel g.gap[data-tip-kind="gap"]'), [], "a gap leads nowhere");
-    assert.ok(L.every(([, , , target]) => target === "_blank"), "the links open a new tab (d21-dest)");
+    assert.ok(L.every(([, , , target]) => target === "_top"), "a plain click moves the window the page is in (claunch-5cijd.29)");
 
     // a mark takes the pointer around its 1px stroke: at its centre and a
     // few pixels off, the point is its hit box, its stroke, or an element
@@ -569,8 +571,8 @@ function over(fg, bg, o) {
     await page.evaluate(() => { window.__clicks = null; });   // let the next ones through
     await page.evaluate(() => { location.hash = "#/"; });
 
-    // d21-dest off the canvas: a plain click opens a new tab at the link's address; this tab stays.
-    // A new tab records the item its panes are asked to show (QaPane.reveal, ThreadsPane.focus).
+    // claunch-5cijd.29 off the canvas: a plain click moves this tab to the link's address, no new tab;
+    // a Ctrl+click (and a middle click) opens a new tab there. A new tab records the item its panes are asked to show (QaPane.reveal, ThreadsPane.focus).
     await ctx.addInitScript(() => {
       for (const [g, fn] of [["QaPane", "reveal"], ["ThreadsPane", "focus"]]) {
         let v;
@@ -588,14 +590,41 @@ function over(fg, bg, o) {
       tab.on("pageerror", () => {});   // the new tab's own fixture reads are not this check
       return tab;
     };
+    const sameTab = async (click, hash, what) => {
+      const pages0 = ctx.pages().length;
+      await click();
+      await page.waitForFunction((h) => location.hash === h, hash, { timeout: HARNESS_TIMEOUT })
+        .catch(async () => assert.fail(`${what}: this tab moves to ${hash}, at ${await page.evaluate(() => location.hash)}`));
+      await page.waitForTimeout(200);
+      assert.equal(ctx.pages().length, pages0, `${what}: no new tab`);
+    };
     await tipOf(S("s100"));
-    let tab = await newTab(() => page.click('#ap-tip a.tip-link[href$="#/s/s100"]'));
-    assert.equal(tab.url(), `${base}#/s/s100`, "a session's link opens its page in a new tab");
-    assert.equal(await page.evaluate(() => location.hash), "#/", "the dashboard tab stays where it was");
+    await sameTab(() => page.click('#ap-tip a.tip-link[href$="#/s/s100"]'), "#/s/s100", "a session's link");
+    await page.evaluate(() => { location.hash = "#/"; });
+    await drawn();
+    // the same session link with Ctrl and with the middle button: a new tab, this one stays
+    await tipOf(S("s100"));
+    let tab = await newTab(() => page.click('#ap-tip a.tip-link[href$="#/s/s100"]', { modifiers: ["Control"] }));
+    assert.equal(tab.url(), `${base}#/s/s100`, "a Ctrl+click opens the session's page in a new tab");
+    assert.equal(await page.evaluate(() => location.hash), "#/", "a Ctrl+click leaves this tab where it was");
     await tab.close();
-    // a node's QA event: the new tab opens the session with its QA pane, and the address loses ?pane=&item=
+    await tipOf(S("s100"));
+    tab = await newTab(() => page.click('#ap-tip a.tip-link[href$="#/s/s100"]', { button: "middle" }));
+    assert.equal(tab.url(), `${base}#/s/s100`, "a middle click opens the session's page in a new tab");
+    assert.equal(await page.evaluate(() => location.hash), "#/", "a middle click leaves this tab where it was");
+    await tab.close();
+    // a node's QA event, plain: this tab opens the session with its QA pane, and the address loses ?pane=&item=
     await tipOf(SN());
-    tab = await newTab(() => page.click('#ap-tip a.tip-link[title="세션 s100 · QA q1"]'));
+    await page.click('#ap-tip a.tip-link[title="세션 s100 · QA q1"]');
+    await page.waitForFunction(() => location.hash === "#/s/s100", null, { timeout: HARNESS_TIMEOUT })
+      .catch(async () => assert.fail(`the QA event's plain click: this tab at ${await page.evaluate(() => location.hash)}`));
+    const layP = await page.evaluate(() => { const l = sessLayoutFor("s100"); return [l.split, l.pane]; });
+    assert.ok(layP[0] && (layP[1] === "qa" || layP[1] === "both"), `a plain click opens s100 with its QA pane in this tab: ${JSON.stringify(layP)}`);
+    await page.evaluate(() => { location.hash = "#/"; });
+    await drawn();
+    // the same with Ctrl: the new tab opens the session with its QA pane
+    await tipOf(SN());
+    tab = await newTab(() => page.click('#ap-tip a.tip-link[title="세션 s100 · QA q1"]', { modifiers: ["Control"] }));
     assert.equal(tab.url(), `${base}#/s/s100?pane=qa&item=q1`, "the QA event's new tab address");
     await tab.waitForFunction(() => location.hash === "#/s/s100", null, { timeout: HARNESS_TIMEOUT });
     assert.doesNotMatch(tab.url(), /[?&](pane|item)=/, "the new tab's address loses ?pane=&item= once the pane is open");
@@ -603,8 +632,11 @@ function over(fg, bg, o) {
     assert.ok(lay[0] && (lay[1] === "qa" || lay[1] === "both"), `the new tab opens s100 with its QA pane: ${JSON.stringify(lay)}`);
     assert.deepEqual(await tab.evaluate(() => globalThis.__asked || []), [["QaPane", "s100", "q1"]], "the new tab's QA pane is asked for q1");
     await tab.close();
-    // a line of the open waits list: the thread wait, in a new tab with the threads pane
-    tab = await newTab(() => page.click('#attn-panel #ap-waits-list a.tip-link[title="세션 s100-a · thread th-abc"]'));
+    // a line of the open waits list: the thread wait, plain in this tab, Ctrl in a new tab with the threads pane
+    await sameTab(() => page.click('#attn-panel #ap-waits-list a.tip-link[title="세션 s100-a · thread th-abc"]'), "#/s/s100-a", "the list's thread wait");
+    await page.evaluate(() => { location.hash = "#/"; });
+    await drawn();
+    tab = await newTab(() => page.click('#attn-panel #ap-waits-list a.tip-link[title="세션 s100-a · thread th-abc"]', { modifiers: ["Control"] }));
     assert.equal(tab.url(), `${base}#/s/s100-a?pane=threads&item=th-abc`, "the list's thread wait opens a new tab");
     await tab.waitForFunction(() => location.hash === "#/s/s100-a", null, { timeout: HARNESS_TIMEOUT });
     const layT = await tab.evaluate(() => { const l = sessLayoutFor("s100-a"); return [l.split, l.pane]; });
@@ -658,12 +690,6 @@ function over(fg, bg, o) {
     assert.deepEqual(await page.evaluate(() => window.__clicks), [false], "a modified click on the canvas is not taken from the browser");
     assert.equal(await page.$('.canvas-tile[data-session="s100"]'), null, "a modified click on the canvas opens no tile");
     await page.evaluate(() => { window.__clicks = null; });
-    // a run page is not a session: a gate wait's link opens a new tab on the canvas, no tile
-    const wfHref = `#/wf/${encodeURIComponent("main|/repo")}`;
-    tab = await newTab(() => page.click(`#attn-panel #ap-waits-list a.tip-link[href$="${wfHref}"]`));
-    assert.equal(tab.url(), `${base}${wfHref}`, "a gate wait's run page opens a new tab on the canvas");
-    await tab.close();
-    assert.equal(await page.$('.canvas-tile[data-session="s100-a"]'), null, "the gate wait's link opens no tile for its session");
     await tipOf(S("s100"));
     await page.click('#ap-tip a.tip-link[href$="#/s/s100"]');
     await page.waitForSelector('.canvas-tile[data-session="s100"]', { timeout: HARNESS_TIMEOUT });
@@ -676,15 +702,19 @@ function over(fg, bg, o) {
     const canvasPane = await page.evaluate(() => CanvasPage.panelShows("s100", "threads"));
     assert.equal(canvasPane, true, "a pane's link on the canvas opens that pane's window beside the tile");
     assert.equal(ctx.pages().length, tabs0, "no new tab for a session on the canvas");
-    // an issue is not a session: a new tab, on the canvas too
+    // an issue is not a session: Ctrl+click is a new tab, on the canvas too
     await tipOf(S("s100"));
-    tab = await newTab(() => page.click('#ap-tip a.tip-link[href$="#/beads/claunch-x1"]'));
-    assert.equal(tab.url(), `${base}#/beads/claunch-x1`, "an issue's link opens a new tab on the canvas");
+    tab = await newTab(() => page.click('#ap-tip a.tip-link[href$="#/beads/claunch-x1"]', { modifiers: ["Control"] }));
+    assert.equal(tab.url(), `${base}#/beads/claunch-x1`, "an issue's Ctrl+click opens a new tab on the canvas");
     await tab.close();
+    // a run page is not a session: a gate wait's plain click moves this tab off the canvas, no tile
+    const wfHref = `#/wf/${encodeURIComponent("main|/repo")}`;
+    await sameTab(() => page.click(`#attn-panel #ap-waits-list a.tip-link[href$="${wfHref}"]`), wfHref, "a gate wait's run page on the canvas");
+    assert.equal(await page.$('.canvas-tile[data-session="s100-a"]'), null, "the gate wait's link opens no tile for its session");
     await page.evaluate(() => { location.hash = "#/"; });
     await page.waitForFunction(() => !CanvasPage.covers(), null, { timeout: HARNESS_TIMEOUT });
 
-    // the standalone page: new tabs into the dashboard
+    // the standalone page: a plain click moves that page into the dashboard
     const solo = await ctx.newPage();
     solo.on("pageerror", (e) => errors.push(String(e)));
     await solo.goto(`${base}static/ctxsum/index.html`);
@@ -693,7 +723,13 @@ function over(fg, bg, o) {
     await name.hover({ force: true });
     await solo.waitForSelector("#ap-tip a.tip-link", { timeout: HARNESS_TIMEOUT });
     const soloLink = await solo.$eval('#ap-tip a.tip-link', (a) => [a.href, a.target, a.rel]);
-    assert.deepEqual(soloLink, [`${base}#/s/s100`, "_blank", "noopener"], "the standalone page links to the dashboard's page in a new tab");
+    assert.deepEqual(soloLink, [`${base}#/s/s100`, "_top", ""], "the standalone page links to the dashboard's page in its own window");
+    const soloPages = ctx.pages().length;
+    solo.removeAllListeners("pageerror");
+    solo.on("pageerror", () => {});   // the dashboard it moves to reads its own fixture: not this check
+    await solo.click('#ap-tip a.tip-link');
+    await solo.waitForURL(`${base}#/s/s100`, { timeout: HARNESS_TIMEOUT });
+    assert.equal(ctx.pages().length, soloPages, "the standalone page's plain click opens no new tab");
     await solo.close();
 
     // ---- 5. bounds at the window's edges --------------------------------

@@ -983,12 +983,15 @@ function sessionBlock(name, parent) {
    issue open) or { wf } (a run's own page, only when its directory is
    known). Each becomes a real <a href> to the dashboard's route for it, so
    a middle click or "open in new tab" works whatever the panel does with a
-   plain click. d21-dest (DECISIONS 2026-11-24): a link opens in a new tab
-   (target=_blank), the pane and item in the address (#/s/<name>?pane=&item=,
-   app.js takePaneFromAddress); a plain click is offered first to
-   env.open(dest) when the host gave one (attnpanel.js: on the canvas a
-   session's floating tile), and a host that does not take it leaves the
-   new tab. An item with no destination keeps its id as plain text. */
+   plain click. The pane and item ride in the address (#/s/<name>?pane=&item=,
+   app.js takePaneFromAddress). A plain click moves the window the page is
+   in (target=_top: the dashboard, also around a framed ctxsum page);
+   Ctrl/Cmd+click and a middle click keep the browser's new tab
+   (claunch-5cijd.29, th-8ee12f m-1f950feb, replacing d21-dest's new tab).
+   A plain click is offered first to env.open(dest) when the host gave one
+   (attnpanel.js: on the canvas a session's floating tile, kept from
+   d21-dest); a host that does not take it leaves the move. An item with no
+   destination keeps its id as plain text. */
 const THREAD_KEY = /^(?:tmsg|umsg|ask):(th-[0-9a-z]+)/i;
 const PANE_OF = { threads: "threads", thread: "threads", qa: "qa", plan: "plan", wrapup: "wrapup", run: "run", gate: "run" };
 /* a node's event: the panel its pane and ref name, else the session page */
@@ -1043,7 +1046,7 @@ function tipLink(d, html, reg = "t") {
   if (!d || (!d.session && !d.issue && !d.wf)) return html;
   goReg[reg].push(d);
   const href = new URL(destHash(d), DASH).href;
-  return `<a class="tip-link" href="${esc(href)}" data-go="${reg}${goReg[reg].length - 1}" target="_blank" rel="noopener" title="${esc(destHint(d))}">${html}</a>`;
+  return `<a class="tip-link" href="${esc(href)}" data-go="${reg}${goReg[reg].length - 1}" target="_top" title="${esc(destHint(d))}">${html}</a>`;
 }
 const sessLink = (name) => (name ? tipLink({ session: name }, esc(name)) : "");
 const issueLink = (id) => (id ? tipLink({ issue: id }, esc(id)) : "");
@@ -1160,8 +1163,9 @@ function tipLeave() {
 }
 /* a link (the tooltip's, the open waits list's): a plain left click is
    offered to the host's open(), which returns true when it opened the
-   destination itself (the canvas's tile, d21-dest); otherwise, and for a
-   modified or middle click, the browser follows the href into a new tab */
+   destination itself (the canvas's tile, d21-dest); otherwise the browser
+   follows the href in the window the page is in (target=_top), and a
+   Ctrl/Cmd or middle click into a new tab (claunch-5cijd.29) */
 function tipFollow(e) {
   const a = !e.defaultPrevented && e.target.closest && e.target.closest("a.tip-link");
   if (!a) return;
@@ -1619,7 +1623,7 @@ const SKELETON = (treeHref) => `<header id="ap-top">
   <div class="day"><span id="ap-day"></span> <span id="ap-counts" class="muted"></span></div>
   <div id="ap-ranges" class="ranges" role="group" aria-label="포커스 범위"></div>
   <div class="tools">
-    <a id="ap-tree-link" href="${esc(treeHref)}" target="${treeHref === "tree.html" ? "_self" : "_blank"}" title="이전 맥락 트리 화면(claunch-5cijd.14에서 제거 예정)">맥락 트리</a>
+    <a id="ap-tree-link" href="${esc(treeHref)}" target="${treeHref === "tree.html" ? "_self" : "_top"}" title="이전 맥락 트리 화면(claunch-5cijd.14에서 제거 예정)">맥락 트리</a>
     <button type="button" id="ap-reload" title="다시 읽습니다">새로 고침</button>
   </div>
 </header>

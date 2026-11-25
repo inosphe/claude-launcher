@@ -16,9 +16,10 @@
      say "ledger": true (one started before this change), the panel reads
      everything every pollMs; on the socket's return it reads once, for what
      it missed.
-   - d21-dest (claunch-5cijd.21, 2026-11-24): a link in the picture opens
-     in a new tab; on the canvas a session's link opens its floating tile
-     (openDest).
+   - d21-dest (claunch-5cijd.21, 2026-11-24): on the canvas a session's
+     link opens its floating tile (openDest). claunch-5cijd.29 (th-8ee12f
+     m-1f950feb): elsewhere a plain click moves this window to the link;
+     Ctrl/Cmd+click and a middle click open it in a new tab.
    - d19-motion: the panel appears in about 200 ms; path.js marks and moves
      what changed. prefers-reduced-motion turns both off (style.css,
      ctxsum/path.css).
@@ -161,7 +162,7 @@
      (app.js openSession / openSessionPane, which take the canvas path);
      true means it was opened here. Anywhere else, and for a destination
      that is not a session (an issue, a run page), false: path.js leaves
-     the click to the link's new tab. */
+     the click to the link, which moves this window (claunch-5cijd.29). */
   function openDest(d) {
     const canvas = globalThis.CanvasPage;
     if (!canvas || typeof canvas.covers !== "function" || !canvas.covers()) return false;

@@ -492,6 +492,15 @@ const frameState = (page) => page.evaluate(() => {
 
     // 9. an event id opens the session window on its pane
     assert.equal(await frameState(page), null, "no dashboard frame before the first window");
+    // the id is a real link to the dashboard's session page at that pane (claunch-5cijd.29):
+    // a Ctrl+click is the browser's (a new tab), and opens no window here
+    const evHref = await page.$eval('.seg[data-seg="12"] .ev[data-event="qa-1"] .ev-link', (a) => a.getAttribute("href"));
+    assert.equal(evHref, `http://127.0.0.1:${port}/#/s/w1?pane=qa&item=qa-1`, "the event link's href names the pane and item");
+    const [evTab] = await Promise.all([page.context().waitForEvent("page"),
+      page.click('.seg[data-seg="12"] .ev[data-event="qa-1"] .ev-link', { modifiers: ["Control"] })]);
+    assert.equal(evTab.url(), evHref, "a Ctrl+click opens the event's address in a new tab");
+    await evTab.close();
+    assert.equal(await frameState(page), null, "a Ctrl+click opens no session window");
     await page.click('.seg[data-seg="12"] .ev[data-event="qa-1"] .ev-link');
     await page.waitForFunction(() => { const b = document.querySelector("#win-backdrop"); return b && !b.classList.contains("win-off") && b.querySelector("iframe").contentWindow.location.hash === "#/s/w1"; });
     let fs1 = await frameState(page);
