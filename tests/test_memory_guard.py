@@ -497,3 +497,144 @@ def test_messages_for_a_refused_wake_wait_out_the_backoff(home, monkeypatch):
         assert "h" not in mgr._wake_messages
 
     asyncio.run(run())
+
+
+# ---- a spawn refused for memory waits instead of failing (claunch-gdy6i) -- #
+
+def _spawn_app(mgr, mm):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon.api import build_app
+
+    app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=mm)
+    return app, TestClient(TestServer(app))
+
+
+BEARER = {"Authorization": "Bearer sekrit"}
+
+
+def test_the_guard_clock_calls_free_hooks_below_the_admit_limit(tmp_path):
+    w = WindowManager(None, state_path=tmp_path / "window.json", cores=32)
+
+    async def run():
+        clock = memory_guard.MemoryGuardClock(w, ender=lambda pid: 0)
+        seen = []
+        clock.on_free(lambda pct: seen.append(pct))
+        _use(92)
+        await clock.tick()
+        assert seen == []
+        _use(70)
+        await clock.tick()
+        assert seen and seen[-1] == pytest.approx(70.0)
+
+    asyncio.run(run())
+
+
+def test_a_spawn_refused_for_memory_waits_and_is_created_when_it_clears(home, tmp_path):
+    """The asking session gets a request id, not a 4xx; the request's own
+    clock does not create it while pressure holds; a reading below the limit
+    creates it without a person answering."""
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        app, client = _spawn_app(mgr, mm)
+        await client.start_server()
+        try:
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            _use(85)
+            resp = await client.post("/api/sessions/lead/children",
+                                     json={"name": "w1"}, headers=BEARER)
+            assert resp.status == 202, await resp.text()
+            body = await resp.json()
+            assert body["pending"] is True and body["memory_wait"] is True
+            assert "waiting for memory" in body["note"], body["note"]
+            assert "80%" in body["note"]
+            rid = body["request"]["id"]
+            assert "w1" not in mgr._sessions
+
+            # the deadline does not create it while the pressure holds
+            row = await app["spawn_gate"].expire(rid)
+            assert row["status"] == "pending" and row["extensions"] == 1
+            assert "w1" not in mgr._sessions
+
+            # a reading below the limit creates it on its own
+            _use(40)
+            assert await app["spawn_gate"].release_memory_waits(40) == [rid]
+            assert "w1" in mgr._sessions
+            record = app["spawn_gate"].get(rid)
+            assert record["status"] == "approved"
+            assert record["decided_by"] == "memory"
+            assert record["created"] == "w1"
+
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_person_can_approve_a_memory_wait_while_pressure_holds(home, tmp_path):
+    """The card's Approve creates the session even above the limit: that is
+    the permission it was asked for."""
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        app, client = _spawn_app(mgr, mm)
+        await client.start_server()
+        try:
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            _use(88)
+            resp = await client.post("/api/sessions/lead/children",
+                                     json={"name": "w2"}, headers=BEARER)
+            assert resp.status == 202, await resp.text()
+            rid = (await resp.json())["request"]["id"]
+            assert "w2" not in mgr._sessions
+
+            answer = await client.post(f"/api/spawn-requests/{rid}/approve",
+                                       headers=BEARER)
+            assert answer.status == 200, await answer.text()
+            record = (await answer.json())["request"]
+            assert record["status"] == "approved" and record["created"] == "w2"
+            assert "w2" in mgr._sessions
+
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_rejected_memory_wait_creates_nothing(home, tmp_path):
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        app, client = _spawn_app(mgr, mm)
+        await client.start_server()
+        try:
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            _use(85)
+            resp = await client.post("/api/sessions/lead/children",
+                                     json={"name": "w3"}, headers=BEARER)
+            rid = (await resp.json())["request"]["id"]
+            answer = await client.post(f"/api/spawn-requests/{rid}/reject",
+                                       headers=BEARER)
+            assert answer.status == 200, await answer.text()
+            record = (await answer.json())["request"]
+            assert record["status"] == "rejected"
+            assert "w3" not in mgr._sessions
+            # and a later low reading does not create it either
+            _use(30)
+            assert await app["spawn_gate"].release_memory_waits(30) == []
+            assert "w3" not in mgr._sessions
+
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())

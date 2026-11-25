@@ -520,6 +520,11 @@ async def _serve(
     from . import memory_guard
 
     memory_guard_clock = memory_guard.MemoryGuardClock(app["window"], manager)
+    # Below 80%, the creates the guard left waiting are made without the
+    # person who was asked (claunch-gdy6i).
+    spawn_gate_clock = app.get("spawn_gate")
+    if spawn_gate_clock is not None:
+        memory_guard_clock.on_free(spawn_gate_clock.release_memory_waits)
     memory_guard_clock.start()
     # Ends a judged run's root that kept the window past the grace
     # (claunch-az237.8).

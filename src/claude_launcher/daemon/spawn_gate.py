@@ -47,6 +47,13 @@ Two kinds of request:
   Other child requests count as approved (th-d9e343), and a root request creates
   no top-level session: its ``child_spec`` is created as the asker's child
   instead (claunch-iw5i8.16).
+* **Memory wait** (claunch-gdy6i) -- a create the memory guard refused
+  (``memory_guard.ADMIT_PCT``) is filed here instead of failing, with
+  ``memory_wait`` set. The clock never creates it while pressure holds: each
+  deadline re-checks memory and extends the wait. The person's approval
+  creates it anyway (the override in ``_spawn_gate_create``), and a reading
+  below the limit makes it without waiting for the person
+  (:meth:`SpawnGate.release_memory_waits`, called by the guard's clock).
 
 ``setup`` on a settled spawn says who set the session up: ``agent`` (nobody
 answered; created from the agent's spec as it asked), ``approved`` (the
@@ -117,6 +124,8 @@ SCOPES = (ROOT, CHILD)
 SETUP_AGENT = "agent"
 SETUP_APPROVED = "approved"
 SETUP_CUSTOM = "custom"
+#: ``decided_by`` of a create the memory guard released (no person answered).
+MEMORY_FREED = "memory"
 
 PENDING = "pending"
 CREATING = "creating"
@@ -430,6 +439,10 @@ def outcome_message(record: dict) -> str:
         else:
             where = "top-level"
         body = f"the person created session {created} by hand from your request ({by}), {where}."
+    elif status == APPROVED and record.get("decided_by") == MEMORY_FREED:
+        where = "as your child" if record.get("created_as") == CHILD else "top-level"
+        body = (f"memory pressure cleared: session {created} was created {where}, "
+                "without waiting for a person. It starts on the task you gave.")
     elif status == APPROVED and record.get("setup") == SETUP_AGENT:
         if record.get("scope") == ROOT:
             body = (f"nobody answered: no top-level session was made; session {created} "
@@ -588,6 +601,10 @@ class SpawnGate:
         row = self.records.get(rid)
         if row is None or row.get("status") != PENDING or row.get("hold"):
             return None
+        if row.get("memory_wait"):
+            # Memory decides this one, not the clock: while pressure holds
+            # the wait is extended rather than answered by creating anyway.
+            return await self.check_memory_wait(row, MEMORY_FREED)
         if row.get("kind") == RESUME:
             return self._resume_to_spawn(row, EXPIRED, "timeout")
         self._clear(rid)
@@ -598,6 +615,64 @@ class SpawnGate:
             self._mark(row, EXPIRED, "timeout")
             return self._finish(row)
         return await self._create_from(row, "timeout", as_child=True, setup=SETUP_AGENT)
+
+    async def check_memory_wait(self, row: dict, decided_by: str) -> Optional[dict]:
+        """One look at memory for a waiting create (claunch-gdy6i): create the
+        session when the guard would admit it now, otherwise keep the card up
+        and extend the wait."""
+        from . import memory_guard
+
+        if row.get("status") != PENDING or row.get("hold"):
+            return None
+        refusal = memory_guard.admission_refusal("a new session")
+        if refusal is not None:
+            self._extend_wait(row, refusal)
+            return dict(row)
+        self._clear(row["id"])
+        return await self._create_from(row, decided_by,
+                                       as_child=row.get("scope") == CHILD,
+                                       setup=SETUP_AGENT)
+
+    def mark_memory_wait(self, rid: str, refusal: str) -> dict:
+        """``rid`` is the create the memory guard just refused (claunch-gdy6i):
+        the request it drove becomes the wait, rather than a second request
+        being filed for the same spec. The person's approval still creates it
+        (:func:`_spawn_gate_create`), and a low reading creates it without
+        them (:meth:`release_memory_waits`)."""
+        row = self.records.get(rid)
+        if row is None:
+            raise GateRefused(404, f"no spawn request with id {rid!r}")
+        # The create had set ``creating``; the wait is pending again.
+        row["status"] = PENDING
+        row["memory_wait"] = True
+        self._extend_wait(row, refusal)
+        return dict(row)
+
+    def _extend_wait(self, row: dict, refusal: str) -> None:
+        """Still refused: the request stays pending, its deadline moves on,
+        and the reading that refused it is kept on the row for the card."""
+        row["extensions"] = int(row.get("extensions") or 0) + 1
+        row["deadline"] = _stamp(_now() + timedelta(seconds=self.timeout))
+        row["memory"] = refusal
+        self._save()
+        self._arm(row)
+
+    async def release_memory_waits(self, pct: Optional[float] = None) -> List[str]:
+        """Create the requests the memory guard left waiting, now that its
+        reading is low enough. The daemon's :class:`memory_guard.
+        MemoryGuardClock` calls this on every tick under ``ADMIT_PCT``: the
+        person who was asked is not waited for (claunch-gdy6i). Returns the
+        ids of the requests that were created."""
+        released: List[str] = []
+        for row in list(self.records.values()):
+            if row.get("status") != PENDING or not row.get("memory_wait"):
+                continue
+            if row.get("hold"):
+                continue  # the person is in the form with it; their press decides
+            done = await self.check_memory_wait(row, MEMORY_FREED)
+            if done is not None and done.get("status") == APPROVED:
+                released.append(str(done.get("id") or ""))
+        return released
 
     # ------------------------------------------------------------------ #
     # the ask
@@ -631,11 +706,19 @@ class SpawnGate:
     def submit_spawn(self, *, session: str, spec: dict, reason: str,
                      basis: Optional[dict] = None, origin: Optional[str] = None,
                      scope: str = ROOT, child_spec: Optional[dict] = None,
-                     permission_reason: str = "", check_model_permission: bool = False) -> dict:
+                     permission_reason: str = "", check_model_permission: bool = False,
+                     memory_wait: bool = False) -> dict:
         """File a request to create a session from ``spec``: top-level
         (``scope`` root; ``child_spec``, default ``spec``, is what an
         unanswered request creates under the asker instead) or as the
-        asker's child (``scope`` child)."""
+        asker's child (``scope`` child).
+
+        ``memory_wait`` is the memory guard's (claunch-gdy6i): the create was
+        refused for memory pressure and this record is the wait. Its clock
+        never creates the session while pressure holds -- it re-checks and
+        extends -- and the person's approval makes it anyway
+        (:func:`_spawn_gate_create` passes the override). The daemon's memory
+        guard calls :meth:`release_memory_waits` when the pressure lifts."""
         session = str(session or "").strip()
         reason = clean_reason(reason)
         self._check_asker(session)
@@ -654,6 +737,8 @@ class SpawnGate:
             record["check_model_permission"] = True
         if permission_reason:
             record["permission_reason"] = permission_reason
+        if memory_wait:
+            record["memory_wait"] = True
         if scope == ROOT:
             record["child_spec"] = dict(child_spec or spec)
         if origin:
@@ -857,6 +942,12 @@ class SpawnGate:
             row["created"] = payload["name"]
             if "on_created" in payload:
                 row["on_created"] = payload["on_created"]
+        elif 200 <= status < 300 and payload.get("pending") and row.get("memory_wait"):
+            # Refused for memory, and this request now holds the wait
+            # (:meth:`mark_memory_wait`): nothing is settled, the clock
+            # re-checks it, and the person may still approve it.
+            self._save()
+            return dict(row)
         else:
             self._mark(row, FAILED, decided_by)
             row["error"] = str(payload.get("error") or f"HTTP {status}")
