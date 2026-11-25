@@ -2302,3 +2302,27 @@ def test_context_tree_page_is_registered():
     # the two touch kinds the ASSIGN names: the window is "open", the panel "panel"
     assert 'touch(session, "open")' in page or 'kind: "open"' in page
     assert '"panel"' in page
+
+
+def test_both_thread_pages_mark_a_jump_with_a_rule():
+    """claunch-8a47v.1.1: a thread-ask jump marks the row it landed on with
+    `.th-jump-hit` — the session panel's bubble (`threads-pane.js`) and the
+    All-threads page's row (`threads-history.js`, `settlePin`). A mark is only
+    visible when a rule matches *that page's* row class: the panel's rows are
+    `.th-msg`, the All-threads rows are `.thh-msg`. `style.css` carried only
+    the first, so the second set the class and nothing showed. This pins a
+    rule for both, carrying the same values, and pins that both pages still
+    add the class — a rule nobody matches is as invisible as no rule at all."""
+    static = Path(__file__).resolve().parents[1] / "src" / "claude_launcher" / "web" / "static"
+    for name in ("threads-pane.js", "threads-history.js"):
+        js = (static / name).read_text(encoding="utf-8")
+        assert 'classList.add("th-jump-hit")' in js, name
+    css = (static / "style.css").read_text(encoding="utf-8")
+    rules = {}
+    for selector in (".th-msg.th-jump-hit", ".thh-msg.th-jump-hit"):
+        found = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", css)
+        assert found, selector
+        rules[selector] = " ".join(found.group(1).split())
+    assert "outline: 2px solid" in rules[".th-msg.th-jump-hit"]
+    # the All-threads rule mirrors the panel's, so the two pages mark alike
+    assert rules[".thh-msg.th-jump-hit"] == rules[".th-msg.th-jump-hit"]
