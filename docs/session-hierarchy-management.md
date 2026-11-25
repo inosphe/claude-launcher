@@ -201,6 +201,18 @@
 
 모든 `adopt` 호출은 사용자 승인 카드를 거친다(D1). 고아 입양도 예외가 아니다. 카드는 기존 spawn·kill 게이트와 같은 형태를 쓴다(spawn은 `daemon/spawn_gate.py`, `claunch-iw5i8.16`). 살아 있는 원 부모가 있는 호출은, D2가 병행으로 결정되면 원 부모 동의를 카드와 함께 받는다. 사용자가 카드를 거절하면 `approval-denied`다.
 
+**구현 상태(claunch-v5cav.2)**: MCP 도구 `adopt(session, reason)`과 승인 게이트 `daemon/adopt_gate.py`가 들어갔다. 이 절의 카드 부분(`adopt_request`의 사용자 카드)에 해당하며, 아래가 이 표의 제안과 다르다.
+
+| 항목 | 이 표의 제안 | 구현 |
+|---|---|---|
+| 호출 권한 | `coordinator` + 같은 project | 모든 에이전트 세션. 사용자 원문(th-8e7475 m-c9c15c0b)이 「세션 에이전트」이고 D4가 미확정이다. 권한의 근거는 카드다 |
+| 대기 기한 | 정하지 않음 | 없음(사용자 결정). `adopt-requests.json`에 남아 데몬 재기동 뒤에도 pending이다 |
+| 대상 | 고아(1단계) | 자기 서브트리 밖의 살아 있는 세션 전부(살아 있는 부모 밑, 종료된 부모 밑, 루트). 이미 자기 자손이면 거절하고 `reparent`를 안내한다 |
+| 이동 | — | 승인 시 `manager.reparent`를 operator 권한으로 실행(순환·종료된 새 부모·`spawn.max_depth` 규칙 유지), mesh 처리는 `h_session_reparent`와 같다 |
+| 승인 시점 재검사 | — | 요청자나 대상이 그사이 종료됐으면 `moot`로 닫고 옮기지 않는다 |
+| 통지 | 이동 공지 | 요청자(`[claunch adopt-request <id>]`), 옮겨진 세션, 살아 있는 이전 부모에게 블록 |
+| `source` 인자, `plan` 반환, `mid-landing`·`relation-conflict` 거절, 원 부모 동의(D2), `give` | 제안 | 구현하지 않음 — fnnrk.2/.3/.4/.5 범위로 남는다 |
+
 ### 3.4 거절 조건의 근거
 
 | 조건 | 근거 |

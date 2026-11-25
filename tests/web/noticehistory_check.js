@@ -220,7 +220,7 @@ function build(opts) {
   const apiCalls = [];
   const apiBodies = [];
   const gate = { restart: null, goto: [], reposync: [], nudges: [], meshjoin: [],
-                 spawn: [], resume: [], kill: [] };
+                 spawn: [], resume: [], kill: [], adopt: [] };
   const apiStub = async (p, opts) => {
     apiCalls.push(p);
     if (opts && opts.body) apiBodies.push([p, JSON.parse(opts.body)]);
@@ -238,6 +238,7 @@ function build(opts) {
     if (p === "/api/spawn-requests") return answer({ requests: gate.spawn });
     if (p === "/api/resume-requests") return answer({ requests: gate.resume });
     if (p === "/api/kill-requests") return answer({ requests: gate.kill });
+    if (p === "/api/adopt-requests") return answer({ requests: gate.adopt });
     if (p === "/api/daemon/restart-request/reject") {
       gate.restart = { ...gate.restart, status: "rejected" };
       return answer({ ok: true });
@@ -314,7 +315,7 @@ function build(opts) {
     "\nfor (const s of NOTICE_SOURCES) gateFirstLoadPrimed.add(s.id);" +
     "\nreturn {notify, refreshRestartGate, refreshGotoGate, refreshReposyncGate, runGateSync," +
     " refreshNudgeGate, refreshMeshJoinGate, noticeGatePoll," +
-    " refreshSpawnGate, refreshResumeGate, refreshKillGate," +
+    " refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshAdoptGate," +
     " noticePanelToggle, noticeHistory, qaNoticeSync, threadNoticeSync, threadNoticeClear," +
     " noticeSyncTick, noticeSync, noticeMarkRead, noticeTabs, gateIsHidden," +
     " killReapedNotify," +
@@ -2236,6 +2237,10 @@ function gotoRec(rec) {
        (w) => { w.gate.kill = [{ id: "k1", session: "s3", target: "s4",
          status: "pending", reason: "its work is reported" }]; },
        (w) => w.api.refreshKillGate()],
+      ["adopt", "ad1",
+       (w) => { w.gate.adopt = [{ id: "ad1", session: "s3", target: "s4",
+         status: "pending", reason: "it works my area" }]; },
+       (w) => w.api.refreshAdoptGate()],
       // The id the page files a join under is "<mesh>/<id>" (two meshes may
       // hold the same request id).
       ["meshjoin", "m/req-1",

@@ -120,6 +120,7 @@ from . import mesh_roles
 from . import reposync_gate
 from . import resume_gate
 from . import kill_gate
+from . import adopt_gate
 from . import broadcast_gate
 from . import flow_nudge
 from . import spawn_gate
@@ -812,6 +813,15 @@ def build_app(
         path=kill_gate.path(),
         notify=functools.partial(_deliver_to_session, manager),
         end=functools.partial(_kill_gate_end, app),
+    )
+    #: The approval gate an agent's adoption of a session outside its own
+    #: subtree waits behind (claunch-v5cav.2); see adopt_gate. No deadline,
+    #: kept on disk.
+    app["adopt_gate"] = adopt_gate.AdoptGate(
+        manager=manager,
+        path=adopt_gate.path(),
+        notify=functools.partial(_deliver_to_session, manager),
+        move=functools.partial(_adopt_gate_move, app),
     )
     #: The approval gate an agent's send to five or more sessions waits
     #: behind (claunch-gaz90); see broadcast_gate. Five minutes, unanswered
@@ -1640,6 +1650,15 @@ def build_app(
     r.add_post("/api/kill-requests/{rid}/approve", h_kill_request_approve)
     r.add_post("/api/kill-requests/{rid}/reject", h_kill_request_reject)
     r.add_post("/api/kill-requests/{rid}/withdraw", h_kill_request_withdraw)
+    # Agents' adoptions of sessions outside their subtree (claunch-v5cav.2,
+    # :mod:`adopt_gate`): filed by the MCP adopt tool through
+    # /api/sessions/{name}/adopt, answered from the web UI's notification
+    # card with no deadline; the asker may withdraw its own.
+    r.add_get("/api/adopt-requests", h_adopt_requests_list)
+    r.add_get("/api/adopt-requests/{rid}", h_adopt_request_get)
+    r.add_post("/api/adopt-requests/{rid}/approve", h_adopt_request_approve)
+    r.add_post("/api/adopt-requests/{rid}/reject", h_adopt_request_reject)
+    r.add_post("/api/adopt-requests/{rid}/withdraw", h_adopt_request_withdraw)
     # A driver asking its person to act on its cflow run (claunch-g08xz,
     # :mod:`flow_nudge`): filed by the flow_nudge MCP tool, read by the web
     # UI's notification card; settles itself when the run stops waiting.
@@ -1835,6 +1854,7 @@ def build_app(
     r.add_post("/api/sessions/{name}/children", h_session_spawn)
     r.add_post("/api/sessions/{name}/children/{child}/kill", h_session_child_kill)
     r.add_post("/api/sessions/{name}/parent", h_session_reparent)
+    r.add_post("/api/sessions/{name}/adopt", h_session_adopt)
     r.add_post("/api/sessions/{name}/detach", h_session_detach)
     r.add_post("/api/sessions/{name}/kill", h_session_kill)
     # A copy of this session's conversation to work in, and the way back
@@ -12404,6 +12424,77 @@ async def h_broadcast_request_reject(request: web.Request) -> web.Response:
     return json_response({"ok": True, "request": record})
 
 
+async def _adopt_gate_move(app, child: str, parent: str) -> dict:
+    """Move ``child`` under ``parent`` for an approved adopt request
+    (:mod:`adopt_gate`): the reparent route's move as an operator -- the
+    cycle, exited-parent and depth guards hold, authority is the person's
+    answer -- with the same mesh edges. A refused move raises ManagerError."""
+    return await _reparent_and_link(app, child, parent, actor="")
+
+
+async def h_session_adopt(request: web.Request) -> web.Response:
+    """An agent asks for session ``name`` (outside its own subtree) to become
+    its child (claunch-v5cav.2). Nothing moves here: the request waits, with
+    no deadline, for a person's answer on the web UI's notification card."""
+    body = await _json_body(request)
+    try:
+        record = request.app["adopt_gate"].submit(
+            session=str(body.get("session") or ""),
+            target=request.match_info["name"],
+            reason=str(body.get("reason") or ""),
+        )
+    except adopt_gate.GateRefused as exc:
+        return json_error(exc.status, str(exc))
+    return json_response(adopt_gate.pending_reply(record), status=202)
+
+
+async def h_adopt_requests_list(request: web.Request) -> web.Response:
+    return json_response({"requests": request.app["adopt_gate"].list()})
+
+
+async def h_adopt_request_get(request: web.Request) -> web.Response:
+    record = request.app["adopt_gate"].get(request.match_info["rid"])
+    if record is None:
+        return json_error(404, "no adopt request with that id")
+    return json_response({"request": record})
+
+
+async def h_adopt_request_approve(request: web.Request) -> web.Response:
+    try:
+        record = await request.app["adopt_gate"].approve(
+            request.match_info["rid"], decided_by="web"
+        )
+    except adopt_gate.GateRefused as exc:
+        return json_error(exc.status, str(exc))
+    if record is None:
+        return json_error(409, "no pending adopt request with that id")
+    return json_response({"ok": record["status"] == adopt_gate.APPROVED, "request": record})
+
+
+async def h_adopt_request_reject(request: web.Request) -> web.Response:
+    record = request.app["adopt_gate"].reject(request.match_info["rid"], decided_by="web")
+    if record is None:
+        return json_error(409, "no pending adopt request with that id")
+    return json_response({"ok": True, "request": record})
+
+
+async def h_adopt_request_withdraw(request: web.Request) -> web.Response:
+    """The asking session takes its request back; only the asker may."""
+    body = await _json_body(request)
+    session = str(body.get("session") or "").strip()
+    if not session:
+        return json_error(400, "session (the withdrawing asker) is required")
+    try:
+        record = request.app["adopt_gate"].withdraw(
+            request.match_info["rid"], session=session
+        )
+    except adopt_gate.GateRefused as exc:
+        return json_error(exc.status, str(exc))
+    if record is None:
+        return json_error(409, "no pending adopt request with that id")
+    return json_response({"ok": True, "withdrawn": True, "request": record})
+
+
 async def h_kill_requests_list(request: web.Request) -> web.Response:
     return json_response({"requests": request.app["kill_gate"].list()})
 
@@ -15891,14 +15982,15 @@ async def h_session_reparent(request: web.Request) -> web.Response:
     after the move neither the parent/child nor the sibling rule explains it
     any more. ``connected`` reports the pairs either act touched.
     """
-    manager: SessionManager = request.app["manager"]
     child = request.match_info["name"]
     body = await _json_body(request)
     parent = str(body.get("parent") or "").strip()
     if not parent:
         return json_error(400, "'parent' is required")
     try:
-        result = manager.reparent(child, parent, actor=str(body.get("actor") or ""))
+        result = await _reparent_and_link(
+            request.app, child, parent, actor=str(body.get("actor") or "")
+        )
     except ManagerError as exc:
         msg = str(exc)
         if "no session named" in msg:
@@ -15906,7 +15998,16 @@ async def h_session_reparent(request: web.Request) -> web.Response:
         if "does not command" in msg or "cannot move itself" in msg:
             return json_error(403, msg)
         return json_error(400, msg)
-    mm = request.app.get("mesh")
+    return json_response(result)
+
+
+async def _reparent_and_link(app, child: str, parent: str, *, actor: str) -> dict:
+    """The reparent route's work, shared with an approved adoption
+    (:func:`_adopt_gate_move`): :meth:`SessionManager.reparent`, then the new
+    parent's edge opened and the former parent's edge recorded."""
+    manager: SessionManager = app["manager"]
+    result = manager.reparent(child, parent, actor=actor)
+    mm = app.get("mesh")
     opened = await mm.link_lineage(child, parent) if mm else []
     kept = (
         await mm.keep_former_lineage(child, str(result.get("previous") or ""))
@@ -15914,7 +16015,7 @@ async def h_session_reparent(request: web.Request) -> web.Response:
         else []
     )
     result["connected"] = opened + kept
-    return json_response(result)
+    return result
 
 
 async def h_session_detach(request: web.Request) -> web.Response:

@@ -91,7 +91,7 @@ A 한도 안의 동작에 대해 승인이 어느 단위로 요구되는가. 값
 
 | 값 | 처리 | 근거 | 강제 |
 |---|---|---|---|
-| D0 | 기한 없이 대기 | `resume_gate.py` 에이전트 요청(「An agent's request has no deadline」); `kill_gate.py`(「stays pending」); `chooser: user` 선택; 협의 hold | 엔진 보장 |
+| D0 | 기한 없이 대기 | `resume_gate.py` 에이전트 요청(「An agent's request has no deadline」); `kill_gate.py`(「stays pending」); `adopt_gate.py`(claunch-v5cav.2); `chooser: user` 선택; 협의 hold | 엔진 보장 |
 | D1 | 시간 초과 시 거절 | `reposync_gate.py` `GATE_TIMEOUT = 1800.0` → `expired` = rejected; spawn `root` 요청은 자식으로 강등(`spawn_gate.py`) | 엔진 보장 |
 | D2 | 시간 초과 시 승인 | `spawn_gate.py` `GATE_TIMEOUT = 300.0`(자식 요청); `restart_gate.py` 300.0; `goto_gate.py` 300.0; 데몬의 리뷰어 재사용 요청 `reviewer_recycle.py` `TIMEOUT = 300.0`(`resume_gate.py` `decided_by: timeout`, claunch-4hpjw) | 엔진 보장 |
 | D3 | 게이트 없음 | reviewer 역할 자식 spawn(`spawn_gate.py` 독스트링 「except a reviewer child」); `chooser: agent` 21곳 | 엔진 보장 |
@@ -201,6 +201,7 @@ A와 F의 경계가 지시에 머무는 것이 이 체계의 강제력 한계다
 | 동작 | 결정자 | 무응답 | 근거 |
 |---|---|---|---|
 | 다른 세션 kill | 사람 | 기한 없이 대기 | `kill_gate.py` |
+| 자기 서브트리 밖 세션 입양(adopt) | 사람 | 기한 없이 대기 | `adopt_gate.py` |
 | 종료된 세션 resume | 사람 | 기한 없이 대기 | `resume_gate.py` |
 | reposync push | 사람 (`daemon.reposync_push: ask`) | 1800초 후 거절 | `reposync_gate.py` |
 | 데몬 restart (세션 셸) | 사람 | 300초 후 승인 | `restart_gate.py`, `store.py` `restart_approval_timeout` |

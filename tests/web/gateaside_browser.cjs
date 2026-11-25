@@ -44,6 +44,10 @@ const RECORDS = {
     status: 'pending', requested_at: asked() }),
   kill: () => ({ id: 'k1', session: 'op1', target: 'old1', reason: 'its work is reported',
     status: 'pending', requested_at: asked() }),
+  // An agent's adoption of a session outside its subtree (claunch-v5cav.2):
+  // no deadline.
+  adopt: () => ({ id: 'ad1', session: 'op1', target: 'old1', reason: 'it works my area',
+    target_parent: 'op2', status: 'pending', requested_at: asked() }),
   // An agent's fleet launch proposal (claunch-9t953): no deadline.
   fleet: () => ({ id: 'fp-1', session: 'op1', preset: 'alpha', status: 'pending',
     reason: 'the review queue is backed up', launch: { task: 'Fix the login bug' },
@@ -82,6 +86,7 @@ const FETCHED_BY = {
   spawn: '/api/spawn-requests',
   resume: '/api/resume-requests',
   kill: '/api/kill-requests',
+  adopt: '/api/adopt-requests',
   fleet: '/api/fleet/proposals',
   meshjoin: '/api/mesh-join-requests',
   nudge: '/api/flow-nudges',
@@ -101,6 +106,7 @@ const SAYS = {
   spawn: 'no running session does it',
   resume: 'session resume requested',
   kill: 'session kill requested',
+  adopt: 'session adopt requested',
   fleet: 'fleet launch proposed: alpha',
   meshjoin: 'asks to join mesh other',
   ask: 'waits on your pick: next step',
@@ -146,7 +152,8 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
       active = null;
       await page.evaluate(async () => {
         for (const refresh of [refreshRestartGate, refreshGotoGate, refreshReposyncGate,
-          refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshFleetGate, refreshMeshJoinGate,
+          refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshAdoptGate, refreshFleetGate,
+          refreshMeshJoinGate,
           refreshNudgeGate, refreshWorkspaceGate, refreshBroadcastGate]) await refresh();
         applyRunGate([], []);
       });
@@ -171,7 +178,7 @@ const ASIDE = ['Hide', '1h', '6h', '24h'];
         if (kind === 'ask') return applyRunGate([record], []);
         const refresh = { restart: refreshRestartGate, goto: refreshGotoGate,
           reposync: refreshReposyncGate, spawn: refreshSpawnGate, resume: refreshResumeGate,
-          kill: refreshKillGate, fleet: refreshFleetGate, meshjoin: refreshMeshJoinGate, nudge: refreshNudgeGate,
+          kill: refreshKillGate, adopt: refreshAdoptGate, fleet: refreshFleetGate, meshjoin: refreshMeshJoinGate, nudge: refreshNudgeGate,
           workspace: refreshWorkspaceGate, broadcast: refreshBroadcastGate };
         await refresh[kind]();
       }, { kind, record: RECORDS[kind]() });

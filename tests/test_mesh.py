@@ -2013,7 +2013,7 @@ def test_mesh_mcp_tools(home, monkeypatch):
         "human_steps",
         "fleet_proposal_withdraw",
         "handoff", "deep_think",
-        "detach", "reparent", "connect",
+        "detach", "reparent", "adopt", "connect",
         "disconnect",
         # ... and answering the members who asked to be wired themselves
         "wire_requests",

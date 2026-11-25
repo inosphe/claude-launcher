@@ -12,15 +12,46 @@ could do before. The normative contract is the design doc
 `docs/session-hierarchy-management.md` — when this pack and the doc
 disagree, the doc wins and this pack should be corrected.
 
-### Who may call
+### What runs today
+
+`adopt(session, reason)` ships (claunch-v5cav.2): any agent session may
+call it, and the user's approval card is the authority. It is the user-card
+part of `adopt_request` below, under the `adopt` name. The rest of this
+pack — `orphans`, `give`, the `source` argument, the returned `plan`, the
+coordinator check and the `mid-landing`/`relation-conflict` refusals — is
+the planned contract (`claunch-fnnrk.2`, `.3`, `.4`, `.5`), not running
+code.
+
+What the shipped `adopt` does:
+
+- Files a request and returns `pending` with its id; nothing moves. The
+  request waits on the web UI's notification card with **no deadline**,
+  across daemon restarts. Do not poll and do not call again — asking
+  again for the same target returns the same request. The answer is
+  typed into your terminal as a `[claunch adopt-request <id>]` block.
+- Refused at once: yourself, a session already under you (use
+  `reparent`, which needs no card), a session above you (a cycle), an
+  exited session, a quick-fork, and a target another session's open
+  request already holds.
+- On approval: the operator's `reparent` moves the target and its subtree
+  under you (the cycle, exited-parent and `spawn.max_depth` guards still
+  hold; a refused move comes back as `failed`), your edge to it is opened
+  in every mesh you share and its edge to its former parent is kept. The
+  moved session and its former parent are told. If you or the target
+  exited while the request waited, it closes as `moot` and nothing moves.
+- Its cflow run is unchanged — `relation` and landing target included.
+  Tell the moved session what you want from it.
+
+### Who may call (planned contract)
 
 - `adopt` and `give`: a session holding the `coordinator` role whose mesh
   membership covers the target's project. Until the role split lands
   (issue `claunch-fnnrk.1`, still open), `coordinator` normalizes to `pm` —
   read the doc's §4 for the migration state before relying on the name.
+  The shipped `adopt` above does not check the role.
 - `orphans` and `adopt_request`: any session may read or ask.
 
-### The tools
+### The tools (planned contract)
 
 - `orphans(project?)` — read-only. Returns sessions whose parent has
   exited or vanished, each with its run state (workflow, node, what it
