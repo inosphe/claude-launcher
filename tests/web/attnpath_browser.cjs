@@ -476,8 +476,37 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     assert.match(ftip[0], /접힌 자식[\s\S]*자식 2개[\s\S]*k1[\s\S]*k2/);
     assert.ok(ftip[1].some((h) => /#\/s\/k1$/.test(h)) && ftip[1].some((h) => /#\/s\/k2$/.test(h)), "the tooltip links each child");
     await page.keyboard.press("Escape");
+    // every name sits on its own row's line (the names column and the
+    // picture agree on each row's y), and no two names overlap
+    const layout = () => page.evaluate(() => {
+      const m = window.attnPath.st.model;
+      const nTop = document.querySelector("svg.names").getBoundingClientRect().top;
+      const tTop = document.querySelector("svg.tree-svg").getBoundingClientRect().top;
+      const mid = (el) => { const b = el.getBoundingClientRect(); return (b.top + b.bottom) / 2; };
+      const off = [];
+      for (const r of m.rows) {
+        const name = document.querySelector(`svg.names text.lane-name[data-session="${CSS.escape(r.session)}"]`);
+        const bb = name && name.getBoundingClientRect();
+        if (!name || !(bb.top <= nTop + r.y && nTop + r.y <= bb.bottom)) off.push(`name ${r.session}`);
+        const g = document.querySelector(`g.branch[data-session="${CSS.escape(r.session)}"]`);
+        for (const el of [...g.querySelectorAll("line.st"), ...document.querySelectorAll(`g.node[data-session="${CSS.escape(r.session)}"]`)])
+          if (Math.abs(mid(el) - (tTop + r.y)) > 3) off.push(`line ${r.session}`);
+        const ln = g.querySelector("line.st");
+        if (name && ln && !(bb.top - nTop <= mid(ln) - tTop && mid(ln) - tTop <= bb.bottom - nTop)) off.push(`pair ${r.session}`);
+      }
+      const boxes = [...document.querySelectorAll("svg.names text.lane-name")].map((e) => { const b = e.getBoundingClientRect(); return [b.top, b.bottom, e.dataset.session]; }).sort((a, b) => a[0] - b[0]);
+      for (let i = 1; i < boxes.length; i++) if (boxes[i][0] < boxes[i - 1][1] - 0.5) off.push(`overlap ${boxes[i - 1][2]}/${boxes[i][2]}`);
+      return { off, scroll: window.scrollY };
+    });
+    const ANIM_MS = await page.evaluate(() => window.attnPath.ANIM.move + 100);
+    assert.deepEqual((await layout()).off, [], "folded: names on their rows, none overlapping");
     // ▸ opens: k1, k2 thin rows of their own, ▾ on p, the choice kept
+    const y0 = await page.evaluate(() => window.scrollY);
     await page.click('svg.names .fold-btn[data-fold="p"]');
+    await page.waitForTimeout(ANIM_MS);
+    const L = await layout();
+    assert.deepEqual(L.off, [], "opened: names on their rows, none overlapping");
+    assert.equal(L.scroll, y0, "opening does not scroll the page");
     R = await rowsNow();
     assert.equal(R.filter((r) => r[3]).length, 0, "no fold row once opened");
     assert.deepEqual(R.filter((r) => r[2]).map((r) => r[0]).sort(), ["k1", "k2", "k3", "k4", "k5", "k6"]);
@@ -490,6 +519,8 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     await page.focus('svg.names .fold-btn[data-fold="p"]');
     await page.keyboard.press("Enter");
     assert.deepEqual((await rowsNow()).find((r) => r[3]), ["fold:p", "p", true, true, ["k1", "k2"]]);
+    await page.waitForTimeout(ANIM_MS);
+    assert.deepEqual((await layout()).off, [], "folded again: names on their rows");
     assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("claunch.ctxsum.path"))).expanded, []);
     await page.close();
     mode = "base";

@@ -1572,7 +1572,15 @@ function animate(before) {
     for (const [el] of moves) {
       el.style.transition = `transform ${ANIM.move}ms ease`;
       el.style.transform = "";
-      setTimeout(() => { el.style.transition = ""; el.classList.remove("ap-moving"); }, ANIM.move + 50);
+      // the slide ends at its place even when the page got no frames
+      // meanwhile (a background tab, a starved headless browser): "none"
+      // cancels a transition still running, the read applies it
+      setTimeout(() => {
+        el.style.transition = "none";
+        void getComputedStyle(el).transform;
+        el.style.transition = "";
+        el.classList.remove("ap-moving");
+      }, ANIM.move + 50);
     }
   }
   return res;
@@ -1669,7 +1677,9 @@ function wire(signal) {
     save();
     if (st.data) draw();
     const again = [...env.root.querySelectorAll(".fold-btn")].find((x) => x.dataset.fold === p);
-    if (again) again.focus();
+    // the page stays where it was: a focus that scrolls would move the
+    // picture under the pointer that just clicked
+    if (again) again.focus({ preventScroll: true });
   };
   on(env.listen, "click", (e) => {
     const b = e.target.closest && e.target.closest(".fold-btn");
