@@ -256,7 +256,9 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   pause: (node, on, onPress) => paintWinPause(node, on, onPress),
   // A tile's header is painted by the session screen's own painter, about the
   // tile's session and through the tile mount's lookup (paintHeaderState).
-  header: (name, status, find) => paintHeaderState(name, status, find),
+  // `opts.focused` says whether the tile is the one being read; the viewer's
+  // lines that cost a request of their own are read for that tile only.
+  header: (name, status, find, opts) => paintHeaderState(name, status, find, "canvas", opts),
   // The text-size rule the session window's pill keeps: the bounds, and the
   // reader's size a tile starts at. Read when a tile asks — these constants
   // are declared further down this script, after this call has run.
@@ -342,6 +344,18 @@ const HEADER_VERBS = {
   "term-observer": (name) => go("#/observer/session/" + encodeURIComponent(name)),
   "term-webdebug": (name) =>
     window.open(url("webdebug") + "?session=" + encodeURIComponent(name), "_blank"),
+  // The viewer's controls (claunch-1ltfz.3). The text size is one size for the
+  // whole page (the user's decision th-a90b54 m-637d2651), so both hosts step
+  // the same `fontSize`; a tile that set its own size in its window head
+  // keeps it. The procs and landing lines fold by one remembered choice per
+  // browser, and each host draws the line of the session it is about
+  // (paintHeaderViewer).
+  "term-zoom-out": () => setFontSize(fontSize - FONT_STEP),
+  "term-zoom-in": () => setFontSize(fontSize + FONT_STEP),
+  // The readout is the way back to the default size.
+  "term-zoom-level": () => setFontSize(FONT_DEFAULT),
+  "term-procsbtn": () => setTermProcsOpen(!termProcsOpen),
+  "term-landingqbtn": () => setTermLandingQOpen(!termLandingQOpen),
 };
 
 /* Run one header verb on `name` from `host`. A control with no verb, or no
@@ -23625,8 +23639,14 @@ function syncTermLife({ exited, paused, held, failed, archived }, find = $) {
    `$` for the session screen's bar, a tile's `SessionHeader` mount for its
    copy — and `name` is the session that mount is about, so a tile's bar is
    painted from ITS session and never from the one the screen is attached to.
-   setStatusBadge is this plus what only the session screen has. */
-function paintHeaderState(name, status, find = $) {
+   setStatusBadge is this plus what only the session screen has.
+
+   `host` is the mount: "session" for the session screen's bar, "canvas" for
+   a tile's copy. The viewer's controls differ between the two
+   (paintHeaderViewer, claunch-1ltfz.3); `opts.focused` is the canvas's word
+   on whether the tile is the one being read. The answer says whether what
+   was painted changed the bar's height, so the tile refits its grid. */
+function paintHeaderState(name, status, find = $, host = "session", opts = null) {
   const badge = find("term-status");
   // Every session is archivable — a live one is ended by the press (see
   // archiveSession). An archived record keeps resume while archive itself
@@ -23668,6 +23688,71 @@ function paintHeaderState(name, status, find = $) {
     paintPinChip(find("term-pin"), name);
     paintKillButton(find("term-kill"), name);
   }
+  return typeof paintHeaderViewer === "function"
+    ? paintHeaderViewer(name, host, find, opts) : false;
+}
+
+/* The viewer's controls on a tile's copy of the header (claunch-1ltfz.3,
+   per-control decisions in plan rev 236 of claunch-1ltfz.3). The session
+   screen paints its own (syncZoomControls, syncLinkChip, renderLinkPanel,
+   syncTermHeader, renderTermProcs, renderTermLandingQ), so this does nothing
+   there. On a tile:
+   - zoom: the page's one size (m-637d2651), the same readout as the screen's;
+   - conn, the CLI/HTML switch and the blockbar: hidden — the connection panel
+     measures the session screen's socket only, and a tile draws the terminal
+     only;
+   - procs and landing: the tile's session's own lines, folded by the same
+     remembered choice as the screen's;
+   - take size and link are the tile's own grid and channel (canvas-page.js
+     paintTileSize, paintTileLink). */
+const TILE_HIDDEN_VIEWER = ["term-conn", "term-view", "term-blockbar"];
+function paintHeaderViewer(name, host, find, opts) {
+  if (host !== "canvas") return false;
+  const o = opts || {};
+  syncZoomControls(find);
+  for (const id of TILE_HIDDEN_VIEWER) find(id)?.classList.add("hidden");
+  const live = !!name;
+  let resized = false;
+  const procs = find("term-procs");
+  if (procs) {
+    resized = paintProcsLine(tileProcsFor(name, !!o.focused),
+      { box: procs, button: find("term-procsbtn"), name, live }) || resized;
+  }
+  const lq = find("term-landingq");
+  if (lq) {
+    resized = paintLandingQLine(readTermLandingQ(name),
+      { box: lq, button: find("term-landingqbtn"), live }).changed || resized;
+  }
+  return resized;
+}
+
+/* A tile's procs line reads its own session's GET /api/sessions/<name>/procs.
+   Only the tile being read asks (`read`), at most once per TILE_PROCS_MS; the
+   others draw the last answer. An answer that moved repaints the tiles'
+   headers at once instead of on the next header tick. */
+const TILE_PROCS_MS = 5000;
+const tileProcs = new Map();   // session -> { v, at, pending, sig }
+function tileProcsFor(name, read) {
+  if (!name) return null;
+  let e = tileProcs.get(name);
+  if (!e) { e = { v: null, at: 0, pending: false, sig: "" }; tileProcs.set(name, e); }
+  if (read && !e.pending && Date.now() - e.at >= TILE_PROCS_MS) {
+    e.pending = true;
+    e.at = Date.now();
+    (async () => {
+      try {
+        const resp = await api(`/api/sessions/${encodeURIComponent(name)}/procs`);
+        e.v = resp.ok ? await resp.json() : null;
+      } catch { /* offline: keep the last answer */ }
+      e.pending = false;
+      const sig = JSON.stringify(e.v && e.v.procs || []);
+      if (sig !== e.sig) {
+        e.sig = sig;
+        globalThis.CanvasPage?.refreshHeaders?.();
+      }
+    })();
+  }
+  return e.v;
 }
 
 function setStatusBadge(status) {
@@ -28831,6 +28916,9 @@ function setFontSize(px) {
     if (canFit()) localFit();
   }
   syncZoomControls();
+  // The canvas's tiles that follow the page's size refit, and their copies of
+  // this pill repaint.
+  globalThis.CanvasPage?.fontChanged?.();
 }
 
 /* The size rules of the session screen's terminal live in term-fit.js
@@ -28912,22 +29000,32 @@ function stealSize() {
   screenFit().stealSize();
 }
 
-function syncZoomControls() {
-  $("term-zoom-level").textContent = `${fontSize}px`;
+/* The text-size pill of one header: the session screen's (`$`, with the
+   phone's mirrors), or a canvas tile's copy (its mount's lookup). The size is
+   the page's one size either way (claunch-1ltfz.3, m-637d2651). */
+function syncZoomControls(find = $) {
+  const level = find("term-zoom-level");
+  if (level) level.textContent = `${fontSize}px`;
   const atMin = fontSize <= FONT_MIN;
   const atMax = fontSize >= FONT_MAX;
-  $("term-zoom-out").disabled = atMin;
-  $("term-zoom-in").disabled = atMax;
+  const out = find("term-zoom-out");
+  const inn = find("term-zoom-in");
+  if (out) out.disabled = atMin;
+  if (inn) inn.disabled = atMax;
+  if (find !== $) return;
   // The phone's bar carries the same two buttons — see the mirrors below.
   $("m-zoom-out").disabled = atMin;
   $("m-zoom-in").disabled = atMax;
 }
 
-$("term-zoom-out").addEventListener("click", () => setFontSize(fontSize - FONT_STEP));
-$("term-zoom-in").addEventListener("click", () => setFontSize(fontSize + FONT_STEP));
+// Called straight from the table rather than through runHeaderVerb: the size
+// is the page's, so it needs no session (runHeaderVerb ignores a press with
+// none).
+$("term-zoom-out").addEventListener("click", () => HEADER_VERBS["term-zoom-out"]());
+$("term-zoom-in").addEventListener("click", () => HEADER_VERBS["term-zoom-in"]());
 // The readout is the way back: a size you stepped into and can't remember
 // leaving shouldn't need a click-count to undo.
-$("term-zoom-level").addEventListener("click", () => setFontSize(FONT_DEFAULT));
+$("term-zoom-level").addEventListener("click", () => HEADER_VERBS["term-zoom-level"]());
 // Mirrors on the phone's bar, which stands in for the header it hides. They
 // reach the header's buttons rather than call setFontSize themselves, so a
 // step means one thing wherever it is pressed.
@@ -30499,17 +30597,30 @@ function setTermProcsOpen(on) {
   termProcsOpen = !!on;
   try { localStorage.setItem(TERM_PROCS_KEY, termProcsOpen ? "on" : "off"); } catch {}
   renderTermProcs(termProcsView);
+  globalThis.CanvasPage?.refreshHeaders?.();
 }
-$("term-procsbtn")?.addEventListener("click", () => setTermProcsOpen(!termProcsOpen));
+$("term-procsbtn")?.addEventListener("click", () => runHeaderVerb("term-procsbtn", currentName));
 
 function renderTermProcs(v) {
   const box = $("term-procs");
-  const button = $("term-procsbtn");
   if (!box) return;
   if (v && v.session !== currentName) v = null;   // a previous session's read
   termProcsView = v;
+  const changed = paintProcsLine(v, {
+    box, button: $("term-procsbtn"), name: currentName,
+    live: currentPage === "terminal" && !!currentName,
+  });
+  if (changed) refitSoon(60);
+}
+
+/* One session's procs line and its header button, into the boxes `at` names
+   (the session screen's, or a canvas tile's): `name` is the session the kill
+   buttons end processes of, `live` whether the line belongs on screen at all.
+   Answers whether the box was redrawn. */
+function paintProcsLine(v, at) {
+  const { box, button, name, live } = at;
   const rows = v && Array.isArray(v.procs) ? v.procs : [];
-  const any = rows.length > 0 && currentPage === "terminal" && !!currentName;
+  const any = rows.length > 0 && !!live;
   if (button) {
     button.classList.toggle("hidden", !any);
     button.setAttribute("aria-pressed", termProcsOpen ? "true" : "false");
@@ -30519,11 +30630,10 @@ function renderTermProcs(v) {
   const sig = show ? rows.map((r) => `${r.pid}:${r.children}:${r.cmd}`).join(",") : "hidden";
   const changed = box.dataset.sig !== sig;
   box.dataset.sig = sig;
-  if (!changed) return;
+  if (!changed) return false;
   box.innerHTML = "";
   box.classList.toggle("hidden", !show);
   if (show) {
-    const name = currentName;
     for (const p of rows) {
       const line = el("div", "tp-line");
       line.title = procTitle(p);
@@ -30539,7 +30649,7 @@ function renderTermProcs(v) {
       box.appendChild(line);
     }
   }
-  refitSoon(60);
+  return true;
 }
 
 async function refreshTermProcs() {
@@ -30643,6 +30753,7 @@ function setTermLandingQOpen(on) {
   termLandingQOpen = !!on;
   try { localStorage.setItem(TERM_LANDINGQ_KEY, termLandingQOpen ? "on" : "off"); } catch {}
   renderTermLandingQ(termLandingQView);
+  globalThis.CanvasPage?.refreshHeaders?.();
 }
 
 /* Rewrite the age in place, once a second: the daemon's counts move only when
@@ -30670,16 +30781,30 @@ function readTermLandingQ(name) {
 
 function renderTermLandingQ(v) {
   const box = $("term-landingq");
-  const button = $("term-landingqbtn");
   if (!box) return;
   termLandingQView = v;
+  const { changed, ticking } = paintLandingQLine(v, {
+    box, button: $("term-landingqbtn"),
+    live: currentPage === "terminal" && !!currentName,
+  });
+  // A tile's copy has no clock: its age moves when its header is repainted.
+  if (ticking && !termLandingQTick) termLandingQTick = setInterval(tickTermLandingQ, 1000);
+  else if (!ticking && termLandingQTick) { clearInterval(termLandingQTick); termLandingQTick = null; }
+  if (changed) refitSoon(60);
+}
+
+/* One session's landing queue line and its header button, into the boxes
+   `at` names (the session screen's, or a canvas tile's copy). Answers whether
+   the line was rebuilt and whether it shows an age that moves. */
+function paintLandingQLine(v, at) {
+  const { box, button, live } = at;
   const row = v ? landingQRow(v) : null;
   // `row.count > 0` and not `!!row`: landingQRow returns an object at count 0
   // too, so `!!row` kept a permanent "landing 0" control on every leader
   // whose run declares a landing collection -- and the collection exists from
   // run start, so that is every leader session, always. The sweep line this
   // replaced gated on `rows.length > 0` for the same reason.
-  const any = !!row && row.count > 0 && currentPage === "terminal" && !!currentName;
+  const any = !!row && row.count > 0 && !!live;
   if (button) {
     button.classList.toggle("hidden", !any);
     button.setAttribute("aria-pressed", termLandingQOpen ? "true" : "false");
@@ -30701,11 +30826,7 @@ function renderTermLandingQ(v) {
   const changed = box.dataset.sig !== sig;
   box.dataset.sig = sig;
   const ticking = show && row.age !== null;
-  if (!changed) {
-    if (ticking && !termLandingQTick) termLandingQTick = setInterval(tickTermLandingQ, 1000);
-    else if (!ticking && termLandingQTick) { clearInterval(termLandingQTick); termLandingQTick = null; }
-    return;
-  }
+  if (!changed) return { changed: false, ticking };
   box.innerHTML = "";
   box.classList.toggle("hidden", !show);
   if (show) {
@@ -30718,9 +30839,7 @@ function renderTermLandingQ(v) {
     if (row.age !== null) line.appendChild(el("span", "lq-oldest", `oldest ${fmtAge(row.age)}`));
     box.appendChild(line);
   }
-  if (ticking && !termLandingQTick) termLandingQTick = setInterval(tickTermLandingQ, 1000);
-  else if (!ticking && termLandingQTick) { clearInterval(termLandingQTick); termLandingQTick = null; }
-  refitSoon(60);
+  return { changed: true, ticking };
 }
 
 /* Redrawn from the rail poll (refreshCflow2Rail) and when the page changes,
@@ -30730,7 +30849,7 @@ function refreshTermLandingQ() {
   renderTermLandingQ(currentPage === "terminal" && currentName
     ? readTermLandingQ(currentName) : null);
 }
-$("term-landingqbtn")?.addEventListener("click", () => setTermLandingQOpen(!termLandingQOpen));
+$("term-landingqbtn")?.addEventListener("click", () => runHeaderVerb("term-landingqbtn", currentName));
 
 /* The session header on the page on screen. It is up wherever the session
    line is (sessionLineOnPage): the terminal (the CLI view) and the attached

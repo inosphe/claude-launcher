@@ -71,11 +71,17 @@ function build(opts) {
   // Through the button wiring and the load-time sync, so the harness starts
   // where a freshly loaded page does.
   const code = slice("const FONT_KEY =", "/* Bind the terminal to a session");
+  // The buttons run the header's verb table (claunch-1ltfz.3): its three
+  // text-size entries, cut from app.js as written, so a changed step or a
+  // readout that no longer goes back to the default is measured here.
+  const verbs = src.match(/^\s*"term-zoom-(out|in|level)": .*$/gm);
+  if (!verbs || verbs.length !== 3) throw new Error("cannot find the zoom verbs in HEADER_VERBS");
+  const table = `const HEADER_VERBS = {\n${verbs.join("\n")}\n};\n`;
   const api = new Function(
     "$", "BASE", "localStorage", "term", "fitAddon", "canFit", "FloatPool",
     // Size ownership's state is declared at the top of app.js, outside
     // this slice: this viewer holds the size, as a lone viewer does.
-    "let sizeOwner = true, sizeHeld = false;\n" +
+    "let sizeOwner = true, sizeHeld = false;\n" + table +
     code + "\nreturn {clampFont, setFontSize, syncZoomControls," +
     " get fontSize() { return fontSize; }," +
     " FONT_DEFAULT, FONT_MIN, FONT_MAX};"

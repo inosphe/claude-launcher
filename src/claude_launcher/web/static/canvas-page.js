@@ -826,7 +826,14 @@ globalThis.CanvasPage = (() => {
     // the page's (th-0cdcb8 m-8872ca3c 「하단 흰색 바」).
     t.termHost = el("div", "canvas-tile-term");
     t.termHost.hidden = true;
-    frame.body.append(t.screen, t.termHost);
+    // The session's process line (app.js paintProcsLine, claunch-1ltfz.3),
+    // under the grid as `#term-procs` is under the session screen's. It is
+    // not part of the header's markup, so the header's copy has none; the
+    // tile's lookup (tileFind) hands this one over under that name.
+    t.procs = el("div", "canvas-tile-procs hidden");
+    t.procs.setAttribute("role", "status");
+    t.procs.setAttribute("aria-label", "session processes");
+    frame.body.append(t.screen, t.termHost, t.procs);
     frame.grip.addEventListener("pointerdown", (ev) => startDrag(ev, t, "size"));
     frame.head.addEventListener("pointerdown", (ev) => startDrag(ev, t, "move"));
     node.addEventListener("pointerdown", () => {
@@ -880,6 +887,10 @@ globalThis.CanvasPage = (() => {
     "term-kill", "term-idle-hold", "term-pause", "term-archive", "term-resume",
     "term-pin", "term-title", "term-details", "term-goto", "term-fork",
     "term-merge", "term-reviewreq", "term-retro", "term-observer", "term-webdebug",
+    // The viewer's controls that act the same on both hosts (claunch-1ltfz.3):
+    // the page's one text size, and the procs and landing lines' fold.
+    "term-zoom-out", "term-zoom-level", "term-zoom-in",
+    "term-procsbtn", "term-landingqbtn",
   ]);
   /* Controls a tile runs on its own grid rather than through a page verb:
      `take size` takes the session's size for THIS tile's window — forwarded,
@@ -887,6 +898,10 @@ globalThis.CanvasPage = (() => {
      session screen instead. */
   const TILE_OWN = {
     "term-size": (t) => { if (t && t.term && t.link) t.term.stealSize(); },
+    // `link` is this tile's channel (claunch-1ltfz.3): the press attaches it
+    // again, as a press on the tile's body does — the session screen's chip
+    // would reconnect the screen's socket instead.
+    "term-link": (t) => { if (t && !t.link) attachTile(t, { focused: true, wake: true }); },
   };
   /* The header buttons that open one of the session's panes, by the page's
      own table (app.js HEADER_PANES, claunch-1ltfz.2): on the session screen
@@ -986,7 +1001,7 @@ globalThis.CanvasPage = (() => {
       const status = t.liveStatus || (row ? row.status || "" : "missing");
       if (hooks.header && row) {
         // The session screen's painter, about this tile's session.
-        hooks.header(t.session, status, (id) => t.header.find(id));
+        paintTileHeader(t, status);
       } else if (badge) {
         badge.textContent = word;
       }
@@ -1258,6 +1273,29 @@ globalThis.CanvasPage = (() => {
      members of the pool, once, within the budget. No per-tile retry counter —
      a tile either holds a slot or it does not, and the budget is what decides
      which ones come back. */
+  /* Every tile's bar now, instead of on its next header tick: the floor is
+     what holds a bar back (paintState's `due`), so it is cleared first. */
+  function refreshHeaders() {
+    if (!active) return;
+    for (const [name, t] of tiles) {
+      t.headerAt = 0;
+      paintState(t, pool.isSuspended(name));
+    }
+  }
+
+  /* The page's text size moved. A tile that set no size of its own in its
+     window head follows the page's (tileFont), so its grid re-renders at the
+     new size and its head's readout says it; then every bar repaints, since
+     each carries the page's size in its zoom pill (claunch-1ltfz.3). */
+  function fontChanged() {
+    for (const [, t] of tiles) {
+      if (t.font != null) continue;
+      paintZoom(t);
+      if (t.term && typeof t.term.setFont === "function") t.term.setFont();
+    }
+    refreshHeaders();
+  }
+
   function reattachAll() {
     if (!active) return;
     // Every channel is gone when the control socket was, so this is the
@@ -1271,6 +1309,41 @@ globalThis.CanvasPage = (() => {
      rather than on the next dashboard tick. The rail's spelling is not in the
      frame (it carries the bare status), so the badge says the status and the
      record's fuller word lands on the next `paintState`. */
+  /* The tile's lookup for the session screen's painter: the header copy's
+     controls by their `data-sh` names, and the boxes the tile keeps outside
+     its header under the session screen's ids for them. */
+  function tileFind(t) {
+    return (id) => (id === "term-procs" ? t.procs || null : t.header.find(id));
+  }
+  /* The session screen's painter about this tile's session (app.js
+     paintHeaderState, host "canvas"). A line it opened or folded changes the
+     box the grid has, so the grid refits. */
+  function paintTileHeader(t, status) {
+    const resized = hooks.header(t.session, status, tileFind(t), { focused: focused === t.session });
+    paintTileLink(t);
+    if (resized && t.term && typeof t.term.refitSoon === "function") t.term.refitSoon(60);
+  }
+  /* The tile's link chip, by the session screen's wording (app.js
+     syncLinkChip): up while the tile has no channel and a press can give it
+     one — not for an ended session (`missing`) or one a hold stopped (the
+     tile's own state word says those), not while the budget took the slot,
+     and not on a canvas that is not on screen. */
+  function paintTileLink(t) {
+    if (!t || !t.header) return;
+    const chip = t.header.find("term-link");
+    if (!chip) return;
+    const why = t.attachError || "";
+    const down = active && !t.link && !!t.term && !pool.isSuspended(t.session)
+      && why !== "missing" && why !== "held";
+    chip.classList.toggle("hidden", !down);
+    // The screen's colour for a link a press can bring back (`.link-chip.lost`).
+    chip.classList.toggle("lost", down);
+    if (down) {
+      chip.textContent = "disconnected ⟳";
+      chip.title = "this tile's channel dropped; press to attach it again";
+    }
+  }
+
   /* The tile's take-size button, by the session screen's rule
      (app.js renderSizeChip): up only while another viewer holds the size, so
      this tile mirrors a grid it did not choose. */
@@ -1292,7 +1365,7 @@ globalThis.CanvasPage = (() => {
     if (!t.header) return;
     const badge = t.header.find("term-status");
     if (hooks.header && record(t.session)) {
-      hooks.header(t.session, status, (id) => t.header.find(id));
+      paintTileHeader(t, status);
     } else if (badge) {
       badge.textContent = word;
     }
@@ -2050,6 +2123,13 @@ globalThis.CanvasPage = (() => {
     // The control socket came back: app.js calls this from its `onopen`
     // (contract 2.2 「1006」), which is the ONE place a canvas reattaches.
     reattach: reattachAll,
+    // A header value the page keeps for every mount moved (the procs and
+    // landing lines' fold, a tile's procs answer): every tile's bar is
+    // repainted now rather than on its next header tick (claunch-1ltfz.3).
+    refreshHeaders,
+    // The page's text size moved (app.js setFontSize): the tiles that follow
+    // it refit, and every tile's readouts repaint.
+    fontChanged,
     // Readable from outside; written only through the verbs above.
     get project() { return project; },
     get preset() { return (current() || {}).name || ""; },

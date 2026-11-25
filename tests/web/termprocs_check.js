@@ -98,7 +98,7 @@ new Function(
   stubs
   + slice("fmtAge") + slice("fmtSpan")
   + slice("procShort") + slice("procTitle") + slice("killSessionProc")
-  + slice("setTermProcsOpen") + slice("renderTermProcs") + slice("decorateProcsRow") + `
+  + slice("setTermProcsOpen") + slice("renderTermProcs") + slice("paintProcsLine") + slice("decorateProcsRow") + `
 Object.assign(exports, {
   renderTermProcs, decorateProcsRow, setTermProcsOpen, procShort,
   refits: () => refits,

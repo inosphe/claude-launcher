@@ -109,7 +109,7 @@ new Function(
   + slice("fmtSpan") + slice("fmtAge") + slice("landingQNow")
   + slice("landingQStatusOrder") + slice("landingQRow") + slice("landingQTitle")
   + slice("setTermLandingQOpen") + slice("tickTermLandingQ")
-  + slice("readTermLandingQ") + slice("renderTermLandingQ") + slice("refreshTermLandingQ") + `
+  + slice("readTermLandingQ") + slice("renderTermLandingQ") + slice("paintLandingQLine") + slice("refreshTermLandingQ") + `
 Object.assign(exports, {
   landingQRow, landingQTitle, landingQStatusOrder, readTermLandingQ,
   renderTermLandingQ, refreshTermLandingQ, setTermLandingQOpen, tickTermLandingQ,
