@@ -13,6 +13,15 @@ const html = fs.readFileSync(
   path.join(root, "src", "claude_launcher", "web", "static", "index.html"),
   "utf8"
 );
+// The limits card's texts live in the message catalog (claunch-lwhat), so the
+// page's Korean is asserted against the shipped catalog rather than a stub.
+const i18nSrc = fs.readFileSync(
+  path.join(root, "src", "claude_launcher", "web", "static", "i18n.js"),
+  "utf8"
+);
+const i18nRoot = {};
+new Function("globalThis", "window", "self", i18nSrc)(i18nRoot, i18nRoot, i18nRoot);
+const tx = i18nRoot.tx;
 
 function slice(name) {
   const start = src.indexOf(`function ${name}(`);
@@ -28,6 +37,14 @@ function slice(name) {
     }
   }
   throw new Error("unbalanced " + name);
+}
+
+/* A table the page keeps as a const (the limits card's rows) — slice() above
+   only lifts functions. */
+function constBlock(name) {
+  const at = src.indexOf(`const ${name} = [`);
+  if (at < 0) throw new Error("missing " + name);
+  return src.slice(at, src.indexOf("\n];", at) + 3);
 }
 
 function node(tag) {
@@ -80,10 +97,14 @@ let windowRemoteBusy = false;
 let windowBorrows = [];
 let windowBorrowBusy = new Set();
 const WINDOW_REMOTE_EVERY = 20000;
+let windowLimitsDraft = {};
+let windowLimitsBusy = false;
+let windowLimitsMessage = "";
 let sessionsCache = [{ name: "s1", status: "busy" }];
 function $() { return view; }
 function showView(name) { shown.push(name); }
 const posted = [];
+const puts = [];
 const routes = {};
 let windowSweeps = null;
 let windowSweepBusy = new Set();
@@ -98,6 +119,7 @@ function sweepBatchSettingCard() { return el("section", "sweep-batch-settings");
 async function api(url, opts) {
   fetched.push(url);
   if (opts && opts.method === "POST") posted.push({ url, body: JSON.parse(opts.body || "{}") });
+  if (opts && opts.method === "PUT") puts.push({ url, body: JSON.parse(opts.body || "{}") });
   const routed = routes[url.split("?")[0]];
   const a = routed || answer;
   return { ok: a.ok, status: a.status, json: async () => a.body };
@@ -105,7 +127,7 @@ async function api(url, opts) {
 function setRoute(url, next) { if (next) routes[url] = next; else delete routes[url]; }
 function setSweeps(next) { windowSweeps = next; }
 function setConfirm(v) { confirmAnswer = v; }
-function sweepState() { return { sweeps: windowSweeps, error: windowError, posted }; }
+function sweepState() { return { sweeps: windowSweeps, error: windowError, posted, puts }; }
 function setInterval(fn, ms) { const t = { fn, ms }; timers.push(t); return t; }
 function clearInterval(t) { const i = timers.indexOf(t); if (i >= 0) timers.splice(i, 1); }
 function fmtAge(secs) {
@@ -127,8 +149,9 @@ function state() {
 const ctx = {};
 new Function(
   "exports", "document", "el", "view", "fetched", "shown", "timers",
-  "answer",
+  "answer", "tx",
   stubs
+  + constBlock("WINDOW_LIMIT_GROUPS") + constBlock("WINDOW_LIMIT_ROWS")
   + "const hiddenSkippedPolls = new Map();\n" + slice("visiblePoll")
   + slice("openWindowPage") + slice("stopWindowPoll")
   + slice("refreshWindow") + slice("windowOwner") + slice("windowAge")
@@ -137,6 +160,7 @@ new Function(
   + slice("windowVerdictAction")
   + slice("windowEntry") + slice("windowSummary") + slice("windowLanesCard")
   + slice("windowUnwindowedSection") + slice("renderWindow") + slice("windowRenderParts") + slice("windowClockTick") + slice("renderWindowInto")
+  + slice("windowLimitsSection") + slice("saveWindowLimits")
   + slice("windowSeconds") + slice("windowResultText") + slice("windowHistorySection")
   + slice("parseHash")
   + slice("refreshWindowBorrows") + slice("windowBorrowTag") + slice("windowRemoteSection")
@@ -151,7 +175,7 @@ Object.assign(exports, {
   setRoute, setSweeps, setConfirm, sweepState, sweepAction: windowSweepAction,
   setPrompt, verdictAction: windowVerdictAction,
 });`
-)(ctx, document, el, view, fetched, shown, timers, answer);
+)(ctx, document, el, view, fetched, shown, timers, answer, tx);
 
 let failures = 0;
 function check(name, condition, extra) {
@@ -180,6 +204,17 @@ const snapshot = {
   cores: 32, advisory_n_now: 6,
   limits: { worker_budget: 12, targeted_width: 4, sweep_width: 8,
             targeted_per_session: 1 },
+  limits_control: {
+    values: { sweep_cap: 2, targeted_width: 4, sweep_width: 8, worker_budget: 12,
+              targeted_per_session: 1, lane_targeted: 4, lane_sweep: 4,
+              sweep_min_width: 4, aging_seconds: 600 },
+    bounds: { sweep_cap: [1, 8], targeted_width: [1, 32], sweep_width: [1, 32],
+              worker_budget: [0, 64], targeted_per_session: [0, 8],
+              lane_targeted: [0, 64], lane_sweep: [0, 64],
+              sweep_min_width: [1, 32], aging_seconds: [0, 86400] },
+    overrides: { sweep_width: 8 },
+    editable: true, source: "local", by: "default",
+  },
   workers_in_use: 9,
 };
 
@@ -512,6 +547,87 @@ const snapshot = {
   await ctx.verdictAction(snapshot.holders[1], "skip");
   check("and judging it sends nothing",
         ctx.sweepState().posted.length === plainBefore);
+
+  // The limits card (claunch-lwhat): a number alone is unreadable, so every
+  // row says what changing it does, rows are grouped by what the value
+  // governs, and the page says why most runs start at -n 1.
+  const names = withClass("window-limit-name").map((n) => n.text);
+  const notes = withClass("window-limit-note").map((n) => n.text);
+  const groupTitles = withClass("window-limits-group-title").map((n) => n.text);
+  check("the limits card renders every row of the table",
+        withClass("window-limit").length === 9 && names.length === 9 && notes.length === 9,
+        [withClass("window-limit").length, names.length, notes.length]);
+  check("the limits card is grouped by what the value governs",
+        groupTitles.join("|") ===
+        "동시에 도는 수|실행 하나가 쓰는 작업자 수|레인별로 남겨 두는 작업자 수|세션당 한도와 대기 순번",
+        groupTitles);
+  check("every limit row is named in Korean",
+        names.every((t) => /[가-힣]/.test(t)) && names.includes("스윕을 시작하는 최소 작업자 수 (-n)"),
+        names);
+  check("every limit row explains what changing it does",
+        notes.every((t) => /[가-힣]/.test(t) && t.length > 20), notes);
+  check("the confusable labels say whose width or whose wait they are",
+        names.includes("레인 A — 표적 실행 전용 작업자 (A+B가 0이면 스윕 독점)") &&
+        names.includes("대기 요청의 순번이 오르는 시간 (초, 0 = 끔)") &&
+        names.includes("전체 작업자 예산 (0 = 제한 없음)"), names);
+  check("the card says the values apply to every daemon on this machine",
+        view.words().includes("이 값들은 이 머신의 모든 데몬에 적용됩니다"), view.words());
+  // The third term differs by mode: with the lanes on it is the lane's free
+  // room, and only with them off does the worker budget come in. Naming the
+  // budget as the third term was wrong for the default (claunch-lwhat).
+  check("the page explains why most runs start at -n 1",
+        view.words().includes("실행이 -n 1로 보이는 이유") &&
+        view.words().includes("그 종류가 쓰는 레인의 빈 자리"), view.words());
+  // The issue's SCOPE ADD names what the paragraph must carry, one clause each:
+  // what RECOMMENDED WORKERS means, the held grants are not reclaimed, and how
+  // to run wider (with the change applying from the next grant).
+  check("the -n 1 paragraph says RECOMMENDED WORKERS is the next grant's -n",
+        view.words().includes("RECOMMENDED WORKERS가 다음 부여가 받을 -n"), view.words());
+  check("the -n 1 paragraph says the budget reclaims no held grant",
+        view.words().includes("이미 잡힌 부여를 회수하지 않으므로"), view.words());
+  check("the -n 1 paragraph names the ways to run wider",
+        view.words().includes("Skip으로 회수") &&
+        view.words().includes("다음 부여부터 적용"), view.words());
+  // A sweep waits for the room; it does not start at whatever is free. Only
+  // a lane configured below the floor lowers the start (window.py:1062-1075,
+  // 1643-1652 — the reviewer's first reading did not hold, claunch-lwhat).
+  check("the narrowest-sweep note says a narrow window waits instead of lowering",
+        notes.some((t) => t.includes("그만큼 빌 때까지 기다리며") &&
+        t.includes("레인 폭까지 낮춰 시작")),
+        notes.filter((t) => t.includes("기다리며")));
+  check("an overridden limit is marked and only it can be reset",
+        names.includes("스윕 pytest 작업자 수 (-n) (직접 설정)") &&
+        withClass("clear").filter((n) => n.text === "Reset").length === 1,
+        [names, withClass("clear").map((n) => n.text)]);
+  const saveBtn = () => view.all().find((n) => n.text === "Save");
+  check("save starts disabled with nothing typed",
+        saveBtn() && saveBtn().disabled === true, saveBtn() && saveBtn().disabled);
+  const capInput = view.all().find((n) => n.dataset && n.dataset.limit === "sweep_cap");
+  check("each row's input carries its bound", capInput &&
+        capInput.value === "2" && capInput.min === "1" && capInput.max === "8",
+        capInput && [capInput.value, capInput.min, capInput.max]);
+  capInput.value = "3";
+  capInput.handlers.input[0]();
+  ctx.render();
+  check("typing a value enables save", saveBtn() && saveBtn().disabled === false);
+  const beforeSave = ctx.sweepState().puts.length;
+  saveBtn().handlers.click[0]();
+  await new Promise((resolve) => setImmediate(resolve));
+  const put = ctx.sweepState().puts[beforeSave];
+  check("save puts the typed value to the limits endpoint",
+        put && put.url === "/api/window/limits" &&
+        JSON.stringify(put.body) === JSON.stringify({ limits: { sweep_cap: 3 }, by: "web" }),
+        put);
+  // The published branch: another daemon's values, read-only, named.
+  const published = Object.assign({}, snapshot, { limits_control: Object.assign(
+    {}, snapshot.limits_control, { editable: false, source: "published", by: "main" }) });
+  ctx.setAnswer({ ok: true, status: 200, body: published });
+  await ctx.refresh();
+  check("another daemon's limits are read-only and say whose they are",
+        view.words().includes("메인 데몬(main)이 정한 값입니다") &&
+        view.all().filter((n) => n.tag === "input" && n.disabled).length === 9 &&
+        !view.all().some((n) => n.text === "Save"), view.words());
+  ctx.setAnswer({ ok: true, status: 200, body: snapshot });
 
   if (failures) process.exit(1);
   console.log("window_check ok");

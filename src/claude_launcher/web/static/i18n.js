@@ -1171,6 +1171,118 @@
       en: "This daemon is not running under WSL; the setting has no effect here.",
       ko: "이 데몬은 WSL에서 실행되고 있지 않으므로 이 설정은 여기서 효과가 없습니다.",
     },
+    /* The Window page's limits editor (claunch-lwhat). Every value on its own
+       is a number nobody can read, so each row carries the sentence that says
+       what changing it does; the groups follow the order the arbiter spends
+       the budget in. */
+    "window.limits.intro": {
+      en: "These limits apply to every daemon on this machine. Changes are kept in this machine's window state; a cleared field returns to the window_* value in this daemon's config.",
+      ko: "이 값들은 이 머신의 모든 데몬에 적용됩니다. 변경은 이 머신의 창 상태에 저장되고, 비운 칸은 이 데몬 설정의 window_* 값으로 돌아갑니다.",
+    },
+    "window.limits.intro.published": {
+      en: "Set on the main daemon ({owner}). This daemon uses the values it published; change them on the main daemon's Window page.",
+      ko: "메인 데몬({owner})이 정한 값입니다. 이 데몬은 그 값을 그대로 쓰며, 바꾸려면 메인 데몬의 Window 페이지에서 바꿉니다.",
+    },
+    "window.limits.intro.local": {
+      en: "No main daemon has published limits yet, so this daemon uses its own config. Change them on the main daemon's Window page.",
+      ko: "아직 한도를 배포한 메인 데몬이 없어 이 데몬은 자기 설정을 씁니다. 바꾸려면 메인 데몬의 Window 페이지에서 바꿉니다.",
+    },
+    "window.limits.n-one-note": {
+      en: "Why most runs say -n 1: RECOMMENDED WORKERS is the -n the next grant would get. A new grant's width is the smallest of its class width, the width it asked for and the free room in the lane its class uses, and never below 1. A targeted run uses lanes A and C together, so once those are full the next targeted run starts at 1 even when WORKER BUDGET still has workers left. It also becomes 1 when the workers in use (the first number of WORKER BUDGET) reach or pass the budget (the second). The budget only narrows new grants and never takes workers back from a grant already held, so that state lasts until the long-held grants end. To run wider, raise Worker budget or lane A (a change applies to the next grant), Skip a long-held grant in Holders to release it, or run fewer things at once. This paragraph is read-only and changes no value.",
+      ko: "실행이 -n 1로 보이는 이유: RECOMMENDED WORKERS가 다음 부여가 받을 -n입니다. 새 부여의 폭은 「그 종류의 폭」, 「요청한 폭」, 「그 종류가 쓰는 레인의 빈 자리」 가운데 가장 작은 값이고, 최소 1입니다. 표적 실행은 레인 A와 C를 함께 쓰므로 그 자리가 다 차면 WORKER BUDGET이 남아 있어도 다음 표적 실행은 1로 시작합니다. 사용 중인 작업자 수(WORKER BUDGET의 앞 숫자)가 예산(뒤 숫자)에 닿거나 넘어도 1이 됩니다. 예산은 새 부여의 폭만 줄이고 이미 잡힌 부여를 회수하지 않으므로, 그 상태는 오래 잡힌 부여가 끝날 때까지 유지됩니다. 더 넓게 돌리려면 Worker budget이나 레인 A 값을 올리거나(바꾼 값은 다음 부여부터 적용됩니다), Holder에서 오래 잡힌 부여를 Skip으로 회수하거나, 동시에 도는 실행 수를 줄입니다. 이 문단은 읽기 전용 설명이며 어떤 값도 바꾸지 않습니다.",
+    },
+    "window.limits.group.cap": {
+      en: "How many run at once",
+      ko: "동시에 도는 수",
+    },
+    "window.limits.group.width": {
+      en: "Workers per run",
+      ko: "실행 하나가 쓰는 작업자 수",
+    },
+    "window.limits.group.lanes": {
+      en: "Reserved workers per lane",
+      ko: "레인별로 남겨 두는 작업자 수",
+    },
+    "window.limits.group.waiting": {
+      en: "Per session and waiting",
+      ko: "세션당 한도와 대기 순번",
+    },
+    "window.limit.override-suffix": {
+      en: " (override)",
+      ko: " (직접 설정)",
+    },
+    "window.limit.sweep_cap.name": {
+      en: "Sweep grants at once",
+      ko: "동시에 도는 스윕 수",
+    },
+    "window.limit.sweep_cap.note": {
+      en: "How many whole-suite sweeps may run at the same time; further sweep requests wait in the queue.",
+      ko: "전체 스위트 스윕을 동시에 몇 건까지 돌릴지 정합니다. 넘는 요청은 큐에서 기다립니다.",
+    },
+    "window.limit.worker_budget.name": {
+      en: "Worker budget (0 = off)",
+      ko: "전체 작업자 예산 (0 = 제한 없음)",
+    },
+    "window.limit.worker_budget.note": {
+      en: "The most workers every test run on this machine may share. Each run's width is cut to what is left of this budget.",
+      ko: "이 머신에서 테스트가 함께 쓸 수 있는 작업자 수의 상한입니다. 실행마다의 폭은 이 예산의 남은 양 안에서 잘립니다.",
+    },
+    "window.limit.targeted_width.name": {
+      en: "Targeted pytest -n",
+      ko: "표적 pytest 작업자 수 (-n)",
+    },
+    "window.limit.targeted_width.note": {
+      en: "Workers a targeted (changed-files) pytest run asks for.",
+      ko: "바뀐 파일만 도는 표적 pytest가 요청하는 작업자 수입니다.",
+    },
+    "window.limit.sweep_width.name": {
+      en: "Sweep pytest -n",
+      ko: "스윕 pytest 작업자 수 (-n)",
+    },
+    "window.limit.sweep_width.note": {
+      en: "Workers a whole-suite sweep asks for.",
+      ko: "전체 스위트 스윕이 요청하는 작업자 수입니다.",
+    },
+    "window.limit.sweep_min_width.name": {
+      en: "Narrowest sweep start (-n)",
+      ko: "스윕을 시작하는 최소 작업자 수 (-n)",
+    },
+    "window.limit.sweep_min_width.note": {
+      en: "A sweep starts only once the lanes it uses (the worker budget, with the lanes off) have this many workers free; below that it keeps waiting, and the value never exceeds the sweep width. Only when the lane is configured narrower than this does it start at the lane's width.",
+      ko: "스윕이 시작하려면 스윕이 쓰는 레인(레인을 끄면 작업자 예산)에 이만큼이 비어 있어야 합니다. 그보다 좁으면 그만큼 빌 때까지 기다리며, 이 값은 스윕 폭(sweep_width)을 넘지 않습니다. 레인 폭이 이 값보다 작게 설정된 경우에만 레인 폭까지 낮춰 시작합니다.",
+    },
+    "window.limit.lane_targeted.name": {
+      en: "Lane A: targeted-only workers (A+B 0 = exclusive sweep)",
+      ko: "레인 A — 표적 실행 전용 작업자 (A+B가 0이면 스윕 독점)",
+    },
+    "window.limit.lane_targeted.note": {
+      en: "Workers kept for targeted runs only. 0 together with lane B turns the lanes off, and a sweep then needs the window empty.",
+      ko: "표적 실행만 쓰도록 남겨 두는 작업자 수입니다. 레인 B와 함께 0이면 레인을 끄고, 그때 스윕은 창이 완전히 비어야 시작합니다.",
+    },
+    "window.limit.lane_sweep.name": {
+      en: "Lane B: sweep-only workers",
+      ko: "레인 B — 스윕 전용 작업자",
+    },
+    "window.limit.lane_sweep.note": {
+      en: "Workers kept for sweeps only, so a sweep can start while targeted runs use theirs.",
+      ko: "스윕만 쓰도록 남겨 두는 작업자 수입니다. 표적 실행이 자기 작업자를 쓰는 동안에도 스윕이 시작될 수 있게 합니다.",
+    },
+    "window.limit.targeted_per_session.name": {
+      en: "Targeted grants per session (0 = off)",
+      ko: "세션당 표적 실행 수 (0 = 제한 없음)",
+    },
+    "window.limit.targeted_per_session.note": {
+      en: "How many targeted runs one session may hold at the same time.",
+      ko: "한 세션이 동시에 쥘 수 있는 표적 실행 수입니다.",
+    },
+    "window.limit.aging_seconds.name": {
+      en: "Wait before a request ranks higher (s, 0 = off)",
+      ko: "대기 요청의 순번이 오르는 시간 (초, 0 = 끔)",
+    },
+    "window.limit.aging_seconds.note": {
+      en: "How long a waiting request waits before its queue priority goes up one step. 0 keeps plain arrival order.",
+      ko: "대기 요청이 이만큼 기다릴 때마다 큐 우선순위가 한 단계 오릅니다. 0이면 도착 순서 그대로입니다.",
+    },
   };
 
   // A choice made while storage refuses writes lasts for this page.

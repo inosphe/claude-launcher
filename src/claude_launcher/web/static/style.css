@@ -9644,6 +9644,20 @@ body.embed #main { width: 100%; }
   border-radius: 9px; font-size: 10px; font-variant-numeric: tabular-nums;
 }
 .window-section > .wf-note { margin: 0; padding: 12px; }
+/* The limits editor (claunch-lwhat): one heading per group, and under each
+   row's name the sentence that says what changing it does. */
+.window-limits-note { color: #8b949e; }
+.window-section > .window-limits-note { padding-bottom: 2px; }
+.window-limits-group { padding-top: 4px; }
+.window-limits-group-title {
+  margin: 0; padding: 8px 12px 0; color: #8b949e; font-size: 11px;
+  font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+}
+.window-limit-text { display: block; min-width: 0; }
+.window-limit-note {
+  display: block; margin-top: 2px; color: #7d8590; font-size: 11px;
+  line-height: 1.35;
+}
 .window-limits-grid {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
   gap: 8px 16px; padding: 4px 12px 10px;
