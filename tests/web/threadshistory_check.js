@@ -48,6 +48,16 @@ class Node {
   addEventListener(type, fn) { this.listeners[type] = fn; }
   setAttribute(k, v) { (this.attrs ||= {})[k] = String(v); }
   getAttribute(k) { return (this.attrs || {})[k] === undefined ? null : this.attrs[k]; }
+  // The message jump (claunch-6t2m1.1.1) scrolls a bubble the way the ask jump
+  // does: `querySelectorAll` finds the bubbles under the conversation box and
+  // `scrollIntoView` is where the reader is put. Both are recorded so the test
+  // can tell "the page decided to scroll" from "the page drew a pin and did
+  // nothing". Nothing else in this harness calls them.
+  querySelectorAll(sel) {
+    const cls = String(sel || "").replace(/^\./, "");
+    return this.all(c => c.className.split(' ').includes(cls));
+  }
+  scrollIntoView() { this.scrolled = (this.scrolled || 0) + 1; }
   set textContent(v) { this._text = String(v); this.children = []; }
   get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
   all(pred, out = []) {
@@ -1027,6 +1037,79 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
               'the waiting card is still on screen after the router re-open');
     assert.ok(calls.some(u => u.includes('th-ask2?before=0')),
               'the re-open did read the newest page again');
+  }
+
+  // ---- an address that names a message scrolls to that message
+  // (claunch-6t2m1.1.1) ----
+  // The fourth segment of #/threads/tree/<th>/<m-id> is the message a reader
+  // followed a reference to. The conversation is read from its end, so the
+  // named message is often on a page above the first one: the page reads up
+  // until it holds the message, then scrolls to that bubble and marks it.
+  {
+    const th9 = { ...index.threads[0], id: 'th-9', session: 's1', title: 'nine' };
+    const bubble = (n, mid) => ({ id: mid, seq: n, thread: 'th-9', author: 'agent',
+      body: `message ${n}`, at: '2026-10-15T10:00:00+00:00' });
+    // Two pages, newest first as /api/threads reads them, and the second read
+    // asks for what is older than the shown page's oldest seq (6).
+    const olderThan5 = { thread: th9, has_older: false, more: false,
+      messages: [bubble(4, 'm-4eee4444'), bubble(3, 'm-3fff3333')] };
+    const newest = { thread: th9, has_older: true, more: false,
+      messages: [bubble(6, 'm-6ccc6666'), bubble(5, 'm-5ddd5555')] };
+    ctx.api = async url => {
+      calls.push(url);
+      const m = url.match(/^\/api\/threads\/(th-[^?]+)\?(.*)$/);
+      if (url.startsWith('/api/threads/index')) {
+        const data = { ...indexFor(url), threads: [th9, ...index.threads] };
+        return { ok: true, status: 200, json: async () => data };
+      }
+      if (m && m[1] === 'th-9') {
+        const before = new URLSearchParams(m[2]).get('before');
+        const data = before === '0' ? newest : olderThan5;
+        return { ok: true, status: 200, json: async () => data };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: 'unexpected ' + url }) };
+    };
+    // The scroll needs the conversation box, which the shared stub has no
+    // selector for; it is installed for this block only.
+    ctx.document.querySelector = sel => (sel === '.thh-detail .thh-msgs'
+      ? (view.byClass('thh-msgs')[0] || null) : null);
+
+    // A message one page up: the jump reads that page, then scrolls to it.
+    calls.length = 0;
+    page.open('tree', 'th-9', 'm-3fff3333');
+    for (let i = 0; i < 20; i++) await tick();
+    assert.ok(calls.some(u => u.includes('th-9?before=6')),
+              'the pages above the shown one are read until the message is in them');
+    // Fields, not the object: the page builds it inside the vm realm, whose
+    // Object.prototype is not this file's.
+    assert.strictEqual(page.state.jump && page.state.jump.id, 'th-9');
+    assert.strictEqual(page.state.jump && page.state.jump.mid, 'm-3fff3333');
+    assert.strictEqual(page.state.jumpMiss, '', 'a message the read reached is not a miss');
+    const hit = view.byClass('thh-msg').find(b => b.dataset.mid === 'm-3fff3333');
+    assert.ok(hit, 'the named message is drawn');
+    assert.strictEqual(hit.scrolled, 1, '…and the page scrolled to it');
+    assert.ok(hit.classList.contains('th-jump-hit'), '…marking it for a moment');
+
+    // The address without a message segment opens the conversation as it
+    // always did -- no jump, no extra reads, no note.
+    calls.length = 0;
+    page.open('tree', 'th-9');
+    for (let i = 0; i < 10; i++) await tick();
+    assert.strictEqual(page.state.jump, null, 'a three-segment address names no message');
+    assert.ok(!calls.some(u => u.includes('before=6')), '…so nothing older is read for a jump');
+    assert.strictEqual(view.byClass('thh-jump-miss').length, 0, '…and no miss note is drawn');
+
+    // A message the thread's read range cannot reach: every page is read, the
+    // reader is told once instead of being left at the top.
+    calls.length = 0;
+    page.open('tree', 'th-9', 'M-DEADBEEF');
+    for (let i = 0; i < 20; i++) await tick();
+    assert.strictEqual(page.state.jumpMiss, 'm-deadbeef',
+                     'an unreachable message is recorded lower-cased, as the address spells it');
+    const note = view.byClass('thh-jump-miss');
+    assert.strictEqual(note.length, 1, 'the page says the message is not in the pages it read');
+    assert.ok(note[0].textContent.includes('m-deadbeef'), '…naming the message it could not reach');
+    delete ctx.document.querySelector;
   }
 
   // An unknown mode falls back to tree.

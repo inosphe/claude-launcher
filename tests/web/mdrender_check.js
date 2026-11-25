@@ -436,16 +436,24 @@ const inline = (s) => mdBlocks(s)[0];
   }
 }
 {
-  // Inside a thread conversation, a thread message id opens THAT thread
-  // (mdInto's opts.thread), not the index; and the context does not leak.
+  // Inside a thread conversation, a thread message id opens THAT thread at
+  // THAT message (claunch-6t2m1.1.1): the address carries the message id, so
+  // the page scrolls to it instead of landing at the top of the conversation.
+  // The context does not leak into the next render.
   const box = node("div");
   mdInto(box, "m-3a240cbb", {thread: "th-6b1831"});
   const a = walk(box).find((k) => k.tag === "a");
-  eq(a && a.getAttribute("href"), "#/threads/tree/th-6b1831",
-     "m-… in a thread conversation opens that thread");
+  eq(a && a.getAttribute("href"), "#/threads/tree/th-6b1831/m-3a240cbb",
+     "m-… in a thread conversation opens that thread AT that message");
   const after = walk(inline("m-3a240cbb")).find((k) => k.tag === "a");
   eq(after && after.getAttribute("href"), "#/threads",
      "…and the thread context does not leak into the next render");
+  // An id written in caps still names the same message: hrefs spell it lower.
+  const caps = node("div");
+  mdInto(caps, "M-3A240CBB", {thread: "th-6b1831"});
+  const ca = walk(caps).find((k) => k.tag === "a");
+  eq(ca && ca.getAttribute("href"), "#/threads/tree/th-6b1831/m-3a240cbb",
+     "…and an upper-case id is spelled lower in the address");
 }
 {
   // 19% of one real board's ids carry no digit (claunch-jpqat). Those only
