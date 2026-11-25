@@ -442,6 +442,16 @@ class Clock:
         policy = (self.policy or batch_policy(cfg)) if self.batch else None
         if policy:
             await self.attend(queue, policy)
+        # Bound the queue before taking from it, and before the memory gate
+        # below: a job past the cap or the age limit is cancelled with its
+        # reason, never run (claunch-flg0f.2), and a trim is one sqlite write
+        # that starts no runner -- memory pressure is no reason to let the
+        # queue keep growing while nothing is claimed (claunch-flg0f.2.1).
+        bounds = queue_policy(cfg)
+        if bounds:
+            trimmed = await pools.background(queue.trim, *bounds)
+            if trimmed.get("cancelled"):
+                log.warning("delayed sweep: trimmed the waiting queue: %s", trimmed)
         # No new sweep under memory pressure (claunch-44qww): the job stays
         # queued and is claimed on a later tick, once memory is free again.
         from . import memory_guard
@@ -468,13 +478,6 @@ class Clock:
         elif room and getattr(self, "_window_blocked", False):
             log.info("delayed sweep: the window has room for a sweep again")
         self._window_blocked = not room
-        # Bound the queue before taking from it: a job past the cap or the age
-        # limit is cancelled with its reason, never run (claunch-flg0f.2).
-        bounds = queue_policy(cfg)
-        if bounds:
-            trimmed = await pools.background(queue.trim, *bounds)
-            if trimmed.get("cancelled"):
-                log.warning("delayed sweep: trimmed the waiting queue: %s", trimmed)
         job = await pools.background(queue.claim, background=room, batch=policy)
         if not job:
             return
