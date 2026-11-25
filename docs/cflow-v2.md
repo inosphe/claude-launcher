@@ -5239,8 +5239,12 @@ routing_slots:
 
 - 선언은 `improv-coordinator-v2.yaml`의 `routing_slots:`다. 시작 입력은 두지 않는다 —
   어느 slot을 쓸지는 런 시작 입력이 아니라 일감마다의 난이도 판정이 정한다.
-- 자식 생성은 sub procedure **`improv-child-spawn-v2`**(`kind: procedure`,
-  `forkable: true`) 하나에 있다. `coordinate-issue`의 `assign` 작업은 판단만 한다:
+- 자식 생성은 sub procedure **`improv-child-spawn-v2`**(`kind: procedure`) 하나에 있다.
+  `forkable`은 두지 않는다 — 이 절차가 세운 자식의 부모는 부르는 세션이어야 하고,
+  quick-fork 사본이 부르면 자식의 부모가 사본이 되어 callee가 끝날 때 자식의 게이트
+  (parent-plan-accept·end-decision·peer-review)가 조율자에게 오지 않는다. 그래서 부르는
+  쪽(`assign`)도 `fork_calls`를 두지 않고 inline으로 진행한다. `coordinate-issue`의
+  `assign` 작업은 판단만 한다:
   재사용/신규, 난이도(design|hard|easy), relation(independent|stacked). 새 자식이면
   `flow_call {board, issue, difficulty, relation}`로 procedure를 부르고 그 `owner`·
   `evidence`를 자기 보고로 옮긴다. spawn 지시 산문은 `assign`에 두지 않는다.

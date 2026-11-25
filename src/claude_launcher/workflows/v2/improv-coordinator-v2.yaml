@@ -279,11 +279,12 @@ procedures:
           고른 난이도>, relation: <정한 관계>}). `flow_status`의 `calls`에 이 작업의 열린
           호출이 있으면 다시 부르지 않는다. procedure가 ASSIGN 코멘트·자식 task·착지
           간선·spawn-request 대기를 맡는다.
-          4. 진행한다 — 호출은 inline이다(procedure에 `forkable`이 없다). 데몬이
-          quick-fork 사본을 띄우면 그 사본이 세운 자식의 부모가 사본이 되어, callee가
-          끝날 때 자식의 게이트(parent-plan-accept·end-decision·peer-review)가 조율자
-          에게 오지 않는다. 그래서 `calls[].scope`를 주고 `flow_status`·`flow_report`로
-          callee의 작업을 직접 진행한다.
+          4. 진행한다 — 이 호출은 inline이다. 이 작업에 `fork_calls`가 없고 procedure에도
+          `forkable`이 없으므로 데몬은 quick-fork 사본을 띄우지 않는다. 사본이 세운
+          자식은 그 사본이 부모가 되어, callee가 끝날 때 자식의 게이트
+          (parent-plan-accept·end-decision·peer-review)가 조율자에게 오지 않는다.
+          그래서 `calls[].scope`를 주고 `flow_status`·`flow_report`로 callee의 작업을
+          직접 진행한다.
           5. 옮긴다 — call_result가 오면 그 value의 owner·evidence를 이 작업의 보고로
           낸다. fail이면 value.reason을 보고에 적고 자식 없이 진행한다.
         done_when: 담당자가 이 이슈의 규격과 완료·질문 경로를 받았고 세션 id가 보고에 있다.
