@@ -12347,8 +12347,11 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 /* The session's summary of the thread's subject (claunch-f9q9z), under the
    title row and apart from it: `flex-basis: 100%` gives it its own line in
    the wrapping head, so the person reads the name and the summary together
-   without the summary pushing the action buttons around. */
-.th-topic { flex: 1 1 100%; min-width: 0; font-size: 12px; color: #9da5b0; overflow-wrap: anywhere; }
+   without the summary pushing the action buttons around. `pre-line` keeps a
+   summary the agent wrote over two lines as two lines (claunch-6kemz); the
+   list row `.th-item-topic` stays one line with its ellipsis. */
+.th-topic { flex: 1 1 100%; min-width: 0; font-size: 12px; color: #9da5b0; overflow-wrap: anywhere;
+  white-space: pre-line; }
 .th-topic-label { color: #7d8590; font-size: 11px; }
 .th-topic-text { font-style: italic; }
 .th-messages { flex: 1 1 0; min-height: 60px; overflow-y: auto; display: flex; flex-direction: column;
