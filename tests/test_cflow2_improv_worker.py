@@ -5327,7 +5327,7 @@ def test_a_child_spawn_waits_for_the_spawn_request_block():
     # the definitions and texts outside improv-common say the same inline
     pkg = Path(claude_launcher.__file__).parent
     inline = [
-        "workflows/v2/improv-coordinator-v2.yaml", "workflows/v2/perf-monitor-v2.yaml",
+        "workflows/v2/improv-child-spawn-v2.yaml", "workflows/v2/perf-monitor-v2.yaml",
         "workflows/v2/reposync-merge-push-v2.yaml", "workflows/improv-worker.yaml",
         "workflows/improv-leader.yaml", "workflows/improv-pm.yaml", "workflows/stack.yaml",
         "workflows/e2e-session-roundtrip.yaml", "prompt_packs/child-agents.md",
@@ -5335,6 +5335,12 @@ def test_a_child_spawn_waits_for_the_spawn_request_block():
     ]
     for rel in inline:
         assert "[claunch spawn-request <id>]" in (pkg / rel).read_text(encoding="utf-8"), rel
+    # claunch-az237.17 moved the coordinator's own spawn prose into the
+    # procedure above, so the coordinator gives the reader the wait only by
+    # naming the procedure -- the literal lives there, and this list follows it.
+    coordinator = (pkg / "workflows/v2/improv-coordinator-v2.yaml").read_text(encoding="utf-8")
+    assert "improv-child-spawn-v2" in coordinator
+    assert "spawn-request" in coordinator
 
 
 def test_the_targeted_run_starts_in_the_background_whenever_possible():
