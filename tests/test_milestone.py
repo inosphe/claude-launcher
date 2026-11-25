@@ -509,9 +509,9 @@ def test_a_partial_result_or_an_open_reconcile_is_held_without_writes(repo):
     milestone.assign(b, NAME, "s1", "w1")
     before = len(b.writes())
     head = git(repo["wt"], "rev-parse", "HEAD")
-    assert _integrate(b, repo, "true", partial=True)["result"] == "held"
+    assert _integrate(b, repo, _py("pass"), partial=True)["result"] == "held"
     b.rows["s1"]["labels"].append(milestone.LABEL_RECONCILE)
-    assert _integrate(b, repo, "true")["result"] == "held"
+    assert _integrate(b, repo, _py("pass"))["result"] == "held"
     assert len(b.writes()) == before
     assert git(repo["wt"], "rev-parse", "HEAD") == head
 
@@ -519,7 +519,7 @@ def test_a_partial_result_or_an_open_reconcile_is_held_without_writes(repo):
 def test_the_integration_worktree_must_hold_the_branch(repo):
     git(repo["wt"], "checkout", "-q", "--detach")
     with pytest.raises(milestone.MilestoneError, match="not milestone/shelter-M1"):
-        _integrate(milestone_board(), repo, "true")
+        _integrate(milestone_board(), repo, _py("pass"))
 
 
 def test_ensure_worktree_reuses_and_refuses_another_branch(repo, tmp_path):
@@ -1778,14 +1778,14 @@ def test_a_direct_result_outside_its_files_fails_before_the_candidate(repo):
     _direct_s1(b, "c.txt")
     milestone.assign(b, NAME, "s1", "w1")
     head = git(repo["wt"], "rev-parse", "HEAD")
-    out = _integrate(b, repo, "true")
+    out = _integrate(b, repo, _py("pass"))
     assert out["result"] == "failed" and out["stage"] == "allowlist"
     assert out["outside"] == ["b.txt"]
     assert git(repo["wt"], "rev-parse", "HEAD") == head
     assert b.rows["s1"]["status"] == "open"
     # Recording the file (outside) lets the same result through.
     b.comment("s1", "OUTSIDE ALLOWLIST: b.txt — the request needs it")
-    assert _integrate(b, repo, "true")["result"] == "merged"
+    assert _integrate(b, repo, _py("pass"))["result"] == "merged"
 
 
 def test_a_direct_scope_goes_through_the_same_candidate_test(repo):
@@ -1798,7 +1798,7 @@ def test_a_direct_scope_goes_through_the_same_candidate_test(repo):
     out = _integrate(b, repo, BOTH_FAIL)
     assert out["result"] == "failed" and out["stage"] == "test"
     assert git(repo["wt"], "rev-parse", "HEAD") == head
-    assert _integrate(b, repo, "true")["result"] == "merged"
+    assert _integrate(b, repo, _py("pass"))["result"] == "merged"
 
 
 def _worker_in_dir(repo):
@@ -1818,7 +1818,7 @@ def test_a_direct_scopes_directory_entry_holds_the_files_beneath_it(repo, entry)
     b = milestone_board()
     _direct_s1(b, f"b.txt, {entry}")
     milestone.assign(b, NAME, "s1", "w1")
-    assert _integrate(b, repo, "true")["result"] == "merged"
+    assert _integrate(b, repo, _py("pass"))["result"] == "merged"
 
 
 def test_a_directory_entry_does_not_hold_a_sibling_with_the_same_prefix(repo):
