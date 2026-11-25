@@ -364,6 +364,13 @@
       // reads forward from the start.
       const data = await fetchJson(`/api/threads/${encodeURIComponent(id)}?before=0&limit=${DETAIL_PAGE}&mark_read=1`);
       if (seq !== state.detailSeq || !state.open) return;
+      // Every place that reads `state.detail.thread` assumes a detail has
+      // one. A read that answers with no thread (`{}` from a route that was
+      // asked for an id it does not know) is an error, not a conversation:
+      // storing it left a detail without a thread, and the next open threw
+      // on `state.detail.thread.id` (claunch-6djkn.2 rework). Treated like
+      // any other failed read, so the next successful one clears the message.
+      if (!data || !data.thread) throw new Error("the thread read returned no thread");
       state.detail = withOlderPages(state.detail, id, data);
       keepDetail(state.detail);
       settleSent(id, state.detail.messages || []);
@@ -479,6 +486,61 @@
     } finally {
       state.sending.delete(tid);
       state.refocus = tid;     // the box was disabled while the post was out
+    }
+    if (!state.open) return;
+    render();
+    return loadDetail();
+  }
+
+  /* Answer or call off an ask from its card (claunch-6djkn.2). The page
+     posts the same routes the session's pane posts, and reads the thread
+     again afterwards: the answer lands on the entry, and this page has no
+     poll of its own to notice it. The kept detail is dropped because it was
+     read before the answer. */
+  async function answerEntry(tid, seq, decision, text) {
+    const key = `ask:${tid}:${seq}`;
+    if (state.sending.has(key)) return;
+    state.sending.add(key);
+    state.notice = null;
+    render();
+    try {
+      const body = decision === undefined ? { text } : { decision, ...(text ? { text } : {}) };
+      const resp = await globalThis.api(
+        `/api/threads/${encodeURIComponent(tid)}/asks/${seq}/answer`,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      detailCache.delete(tid);
+      if (state.detail && state.detail.thread.id === tid) state.detail = null;
+    } catch (error) {
+      state.notice = { tid, text: error.message || String(error) };
+    } finally {
+      state.sending.delete(key);
+    }
+    if (!state.open) return;
+    render();
+    return loadDetail();
+  }
+
+  async function withdrawEntry(tid, seq, text) {
+    const key = `ask:${tid}:${seq}`;
+    if (state.sending.has(key)) return;
+    state.sending.add(key);
+    state.notice = null;
+    render();
+    try {
+      const resp = await globalThis.api(
+        `/api/threads/${encodeURIComponent(tid)}/asks/${seq}/withdraw`,
+        { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind: "cancel", ...(text ? { text } : {}) }) });
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      detailCache.delete(tid);
+      if (state.detail && state.detail.thread.id === tid) state.detail = null;
+    } catch (error) {
+      state.notice = { tid, text: error.message || String(error) };
+    } finally {
+      state.sending.delete(key);
     }
     if (!state.open) return;
     render();
@@ -736,8 +798,10 @@
     msg.append(meta);
     if (m.reply_to) msg.append(quoteOf(m, thread));
     if (m.body) msg.append(body(node("div", "thh-body"), m.body, thread && thread.id));
-    // An agent's ask (thread_ask, claunch-etw0s): this page is read-only,
-    // so it shows the answer state instead of the pane's answer controls.
+    // An agent's ask (thread_ask, claunch-etw0s): the card shows the answer
+    // state, and while the ask waits it carries the same answer controls the
+    // pane's bubble has (claunch-6djkn.2 -- the reader answers where the card
+    // is read).
     if (m.kind === "ask") {
       const data = m.data || {};
       const gate = data.gate || null;
@@ -755,8 +819,8 @@
       // session's threads pane (claunch-jljmw): settled cards arrive folded,
       // a waiting one opens whole, and the reader's own press is kept in the
       // same localStorage entry the pane writes, so one fold state covers
-      // both surfaces. This page is read-only, so the press is the only
-      // control the card gains here.
+      // both surfaces. The fold is the card's own control; answering has its
+      // own controls below (claunch-6djkn.2).
       if (gate && typeof pane().gateFoldedOnArrival === "function") {
         const foldKey = m.id || `${thread.id}:${m.seq}`;
         const settled = pane().gateSettled(gate, answer, data.withdrawal || null);
@@ -784,6 +848,22 @@
       if (answer.at && answer.text) msg.append(body(node("div", "thh-body thh-answer"), answer.text, thread && thread.id));
       if (withdrawn && withdrawn.text) {
         msg.append(body(node("div", "thh-body thh-answer"), withdrawn.text, thread && thread.id));
+      }
+      // The answer controls, on the card itself (claunch-6djkn.2): this page
+      // used to be read-only here, and the user asked for the buttons where
+      // the card is read. The gate's options are on `gate` because the
+      // daemon annotates every read of a thread with them.
+      const closedByGate = !!(gate && gate.state && gate.state !== "open");
+      if (!answer.at && !withdrawn && !closedByGate && typeof pane().askControls === "function") {
+        const key = `ask:${thread.id}:${m.seq}`;
+        msg.append(pane().askControls({
+          type: data.type || "text",
+          gate,
+          choices: data.choices,
+          busy: state.sending.has(key),
+          onAnswer: (decision, text) => answerEntry(thread.id, m.seq, decision, text),
+          onWithdraw: gate ? undefined : (text) => withdrawEntry(thread.id, m.seq, text),
+        }));
       }
     }
     const pics = images(m);
@@ -1185,19 +1265,11 @@
     const tags = guestTags(t);
     for (const m of d.messages) msgs.append(message(m, t, tags, true));
     if (sent) msgs.append(sentMessage(sent));
-    box.append(msgs);
-    // A reference that named a message this thread's read range does not hold
-    // says so once (claunch-6t2m1.1.1) -- the reader followed an address and
-    // would otherwise land at the top with no explanation. A message the read
-    // did reach scrolls instead; there is no note then.
-    if (state.jumpMiss && state.jump && state.jump.id === t.id
-        && state.jump.mid === state.jumpMiss) {
-      box.append(node("p", "wf-note thh-jump-miss",
-                      `이 메시지(${state.jumpMiss})는 읽어 온 범위에 없습니다 — 위의 「이전 메시지 더 보기」로 더 읽어 보세요.`));
-    }
     // The conversation is read from its end a page at a time (claunch-jfb6u):
-    // the page before what is shown is one button away, or a scroll to the
-    // top of this box.
+    // the page before what is shown is one button away. The messages run
+    // oldest at the top and newest at the bottom, so that button sits above
+    // them, where the page it loads would land (claunch-6djkn.2) — the same
+    // place the session's threads pane puts its own.
     if (d.has_older) {
       const older = node("button", "term-btn thh-older",
                          state.detailBusy ? "불러오는 중…" : "이전 메시지 더 보기");
@@ -1207,6 +1279,16 @@
       box.append(older);
     } else if (d.messages.length) {
       box.append(node("p", "wf-note thh-older-top", "The start of this conversation."));
+    }
+    box.append(msgs);
+    // A reference that named a message this thread's read range does not hold
+    // says so once (claunch-6t2m1.1.1) -- the reader followed an address and
+    // would otherwise land at the top with no explanation. A message the read
+    // did reach scrolls instead; there is no note then.
+    if (state.jumpMiss && state.jump && state.jump.id === t.id
+        && state.jump.mid === state.jumpMiss) {
+      box.append(node("p", "wf-note thh-jump-miss",
+                      `이 메시지(${state.jumpMiss})는 읽어 온 범위에 없습니다 — 위의 「이전 메시지 더 보기」로 더 읽어 보세요.`));
     }
     if (d.more) {
       box.append(node("p", "wf-note", "Later messages not shown — the session's threads pane has the whole thread."));

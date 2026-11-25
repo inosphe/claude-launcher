@@ -1252,6 +1252,12 @@ class ThreadStore:
                 "id": r["mid"],
                 "at": r["at"],
                 "type": data.get("type") or "text",
+                # A choice ask's options ride the list (claunch-6djkn.2): the
+                # ask tab answers it in place, and the options are the ask's
+                # own text, not the run's state -- nothing has to be read for
+                # them. A gate's options stay off this list for the reason the
+                # gate field carries only its identity: they come from the run.
+                "choices": [c for c in (data.get("choices") or []) if isinstance(c, str)],
                 "gate": ({"kind": gate.get("kind"), "scope": gate.get("scope"),
                           "child": gate.get("child")} if gate else None),
                 "text": _excerpt(r["body"] or ""),

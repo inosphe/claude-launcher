@@ -128,6 +128,19 @@ function makeDoc() {
 
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
 
+/* `fire` calls one node's own handler. The real DOM also runs the handlers of
+   its ancestors unless something calls stopPropagation, and a control inside a
+   clickable row is answered by that difference (claunch-6djkn.2 rework: the
+   ask tab's card jumped to its thread on a press in its own text box). This
+   walks the parent chain the browser walks. */
+const bubbleFire = (node, type = "click") => {
+  const ev = {preventDefault() {}, stopPropagation() { ev.stopped = true; }};
+  for (let x = node; x && !ev.stopped; x = x.parent) {
+    for (const fn of (x.handlers[type] || []).slice()) fn(ev);
+  }
+  return ev;
+};
+
 (async () => {
   const document = makeDoc();
   const store = new Map();
@@ -2454,8 +2467,22 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
        at: "2026-10-13T00:00:00+00:00", type: "approve", gate: null, text: "old question"},
       {thread: "th-a", title: "Ship it", status: "open", seq: 40, id: "m-00000040",
        at: "2026-10-13T00:00:01+00:00", type: "text", gate: null, text: "new question"},
+      // A choice card carries its own options (claunch-6djkn.2): the store's
+      // list hands them over, so the card can answer without a read.
+      {thread: "th-a", title: "Ship it", status: "open", seq: 41, id: "m-00000041",
+       at: "2026-10-13T00:00:02+00:00", type: "choice", gate: null, choices: ["A", "B"],
+       text: "pick one"},
+      // A gate's options come from the run and are not on this list; the card
+      // offers the jump to the message that carries them.
+      {thread: "th-a", title: "Ship it", status: "open", seq: 42, id: "m-00000042",
+       at: "2026-10-13T00:00:03+00:00", type: "approve",
+       gate: {kind: "approve", scope: "s7443@main", child: null}, text: "gate question"},
     ];
-    const aapi = async (p) => {
+    const posts = [];
+    const gets = [];
+    const aapi = async (p, opts = {}) => {
+      if (opts && opts.method === "POST") posts.push([p, opts.body ? JSON.parse(opts.body) : null]);
+      else gets.push(p);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) {
         doc = {session: "s1", open: 1, agent_seq: 40, guest_threads: [], asks: askDoc.slice(),
@@ -2476,18 +2503,50 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     await settle();
     const tabs = ah.querySelectorAll(".th-side-tab");
     assert.equal(tabs.length, 2, "the ask tab is offered beside the thread list");
-    assert.ok(/답변 대기 2/.test(tabs[1].textContent), "and carries the count the bound counts");
+    assert.ok(/답변 대기 4/.test(tabs[1].textContent), "and carries the count the bound counts");
     assert.equal(ah.querySelectorAll(".th-askitem").length, 0, "the ask cards are not drawn yet");
     tabs[1].fire("click");
     await settle();
     const cards = ah.querySelectorAll(".th-askitem");
-    assert.equal(cards.length, 2);
+    assert.equal(cards.length, 4);
     assert.equal(cards[0].dataset.thread, "th-a");
     assert.equal(cards[0].querySelector(".th-askitem-thread").textContent, "Ship it",
                  "the card names the thread it belongs to");
     assert.equal(cards[0].querySelector(".th-askitem-type").textContent, "승인 요청");
     assert.equal(cards[0].querySelector(".th-askitem-body").textContent, "old question");
     assert.equal(cards[0].dataset.seq, "2");
+
+    /* The card carries the buttons its message bubble has (claunch-6djkn.2):
+       the ask is answered where it is read. */
+    assert.deepStrictEqual(cards[0].querySelectorAll(".th-ask-btn").map((b) => b.textContent),
+                           ["승인", "거절"], "an approve card offers both answers");
+    assert.ok(cards[0].querySelector(".th-ask-withdraw"), "and the way to call the ask off");
+    assert.ok(cards[1].querySelector(".th-ask-note"), "a text card has its box");
+    assert.deepStrictEqual(cards[1].querySelectorAll(".th-ask-btn").map((b) => b.textContent),
+                           ["답변 전송"], "and one send button");
+    const choiceBtns = cards[2].querySelectorAll(".th-ask-btn");
+    assert.deepStrictEqual(choiceBtns.map((b) => b.textContent), ["A", "B"],
+                           "a choice card offers the ask's own choices");
+    choiceBtns[1].fire("click");
+    await settle();
+    await settle();
+    assert.deepStrictEqual(posts[0], ["/api/threads/th-a/asks/41/answer", {decision: "B"}],
+                           "the card's choice is posted to the answer route");
+    // A gate's options belong to the run: the card points at the message.
+    assert.equal(cards[3].querySelectorAll(".th-ask-btn").length, 0,
+                 "a gate card draws no answer button of its own");
+    assert.ok(cards[3].querySelector(".th-askitem-go"), "it offers the jump to the card instead");
+
+    // A press inside the card's own controls answers the ask; it must not
+    // reach the card's jump handler (claunch-6djkn.2 rework). The card's press
+    // is a click on the list item, so without stopPropagation the text box is
+    // replaced by a re-render before a character can be typed.
+    const noteBox = cards[1].querySelector(".th-ask-note");
+    gets.length = 0;
+    bubbleFire(noteBox);
+    await settle();
+    assert.deepStrictEqual(gets, [],
+                           "a click in the card's controls does not jump to the thread");
 
     cards[0].fire("click");            // an ask older than the first page read
     await settle();

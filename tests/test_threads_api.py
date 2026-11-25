@@ -1071,15 +1071,23 @@ def test_the_list_carries_the_waiting_asks(tmp_path):
         ask = await req("POST", f"/api/threads/{tid}/asks",
                         {"session": "s1", "text": "첫 줄\n둘째 줄", "type": "approve"})
         seq = ask["message"]["seq"]
+        # A choice ask's options ride the list (claunch-6djkn.2): the card
+        # answers in place, so the options it needs come with the row.
+        pick = await req("POST", f"/api/threads/{tid}/asks",
+                         {"session": "s1", "text": "고르세요", "type": "choice",
+                          "choices": ["a", "b"]})
         listed = await req("GET", "/api/threads?session=s1")
         asks = listed["asks"]
-        assert len(asks) == 1
+        assert len(asks) == 2
         assert (asks[0]["thread"], asks[0]["seq"], asks[0]["title"], asks[0]["type"]) == (
             tid, seq, "Ship", "approve")
         assert asks[0]["id"] == ask["message"]["id"]
         assert asks[0]["text"] == "첫 줄"
         assert asks[0]["at"] and asks[0]["gate"] is None
+        assert asks[0]["choices"] == [] and asks[1]["choices"] == ["a", "b"]
         await req("POST", f"/api/threads/{tid}/asks/{seq}/answer", {"decision": "approve"})
+        await req("POST", f"/api/threads/{tid}/asks/{pick['message']['seq']}/answer",
+                  {"decision": "b"})
         assert (await req("GET", "/api/threads?session=s1"))["asks"] == []
     run(tmp_path, scenario)
 

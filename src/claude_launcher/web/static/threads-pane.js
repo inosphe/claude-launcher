@@ -2224,6 +2224,86 @@ function ThreadsPaneModule(deps) {
      a reader looking for what is still waiting reads it as a queue. The count
      is the same number the daemon's 50-card bound counts, so a session that
      ran out of ask slots sees exactly what holds them. */
+  /* The answer controls of one ask, drawn outside its bubble too
+     (claunch-6djkn.2): the ask tab and the all-threads page show the same
+     buttons the bubble has, so an ask can be answered where it is read.
+     `text` sends the box, `approve` sends 승인/거절, `choice` sends the picked
+     choice, and a gate sends its run's option names -- those are on the gate
+     object only when the daemon annotated a read (thread_gates.annotate), so
+     a caller that has no run options must not call this for a gate.
+     `onAnswer(decision, text)` takes `decision` undefined for a text answer;
+     `onWithdraw(text)` is offered only where the ask can be called off (a
+     gate ask cannot -- the run owns the question). */
+  function askControls(opts) {
+    const {type, gate, choices, onAnswer, onWithdraw, busy} = opts || {};
+    const wrap = node("div", "th-ask-controls");
+    const field = node("textarea", "th-ask-note");
+    field.rows = 1;
+    const required = gate ? (gate.options || []).filter((o) => o.input === "required") : [];
+    field.placeholder = type === "text" ? "답변을 입력하세요"
+      : required.length
+        ? `${required.map((o) => `${o.name}: ${o.input_label || "입력 필요"}`).join(" · ")} (그 밖의 선택은 덧붙일 말, 선택)`
+        : "덧붙일 말 (선택)";
+    field.setAttribute("aria-label", "질문에 대한 답변");
+    const row = node("div", "th-ask-buttons");
+    const hint = node("small", "th-ask-need hidden", "");
+    const send = (label, decision, need) => {
+      const text = String(field.value || "").trim();
+      if (need && !text) {
+        hint.textContent = `'${label}'은(는) 입력이 필요합니다 — 위 칸에 적은 뒤 다시 누르세요: ${need}`;
+        hint.classList.remove("hidden");
+        field.classList.add("th-ask-note-need");
+        if (field.focus) field.focus();
+        return;
+      }
+      hint.classList.add("hidden");
+      onAnswer(decision, text);
+    };
+    const button = (label, decision, title, need) => {
+      const b = node("button", "term-btn th-ask-btn", busy ? "전송 중…" : label);
+      b.type = "button";
+      b.disabled = !!busy || (decision === undefined && !String(field.value || "").trim());
+      if (title) b.title = title;
+      if (decision === undefined) {
+        field.addEventListener("input", () => { b.disabled = !!busy || !String(field.value || "").trim(); });
+      }
+      b.addEventListener("click", () => send(label, decision, need));
+      row.append(b);
+      return b;
+    };
+    if (gate) {
+      // The run's own options: an option the run marks unavailable stays
+      // visible but cannot be pressed. The thread ask's reject decision is
+      // "deny", the run's option name "decline".
+      for (const o of gate.options || []) {
+        const decision = type === "approve" && o.name === "decline" ? "deny" : o.name;
+        const b = button(GATE_DECISION_LABEL[o.name] || o.name, decision, o.description || "",
+                         o.input === "required" ? (o.input_label || "입력 필요") : "");
+        if (o.unavailable) b.disabled = true;
+      }
+    } else if (type === "approve") { button("승인", "approve"); button("거절", "deny"); }
+    else if (type === "choice") for (const c of choices || []) button(c, c);
+    else button("답변 전송", undefined);
+    if (!gate && onWithdraw) {
+      const cancel = node("button", "term-btn th-ask-withdraw th-ask-cancel",
+                          busy ? "전송 중…" : "질문 취소");
+      cancel.type = "button";
+      cancel.disabled = !!busy;
+      cancel.title = "이 질문에 답하지 않고 취소합니다. 세션에 취소 사실이 전달됩니다.";
+      cancel.addEventListener("click", () => onWithdraw(String(field.value || "").trim()));
+      row.append(cancel);
+    }
+    wrap.append(field, row, hint);
+    // A click inside these controls answers the ask; it must not reach a
+    // caller's row handler. The ask tab's card jumps to the thread on click
+    // (below), and without this a press in its text box re-rendered the card
+    // and took the box -- typing an answer there was impossible
+    // (claunch-6djkn.2 rework; the node harness does not bubble, so its green
+    // did not see this).
+    wrap.addEventListener("click", (ev) => { if (ev && ev.stopPropagation) ev.stopPropagation(); });
+    return wrap;
+  }
+
   function askCards(asks) {
     const wrap = node("div", "th-asks");
     if (!asks.length) {
@@ -2247,6 +2327,36 @@ function ThreadsPaneModule(deps) {
       top.append(chip, node("span", "th-askitem-at", stamp(a.at)));
       li.append(top);
       li.append(node("div", "th-askitem-body", a.text || a.body || "(질문 본문 없음)"));
+      // The buttons this ask is answered with, on the card itself
+      // (claunch-6djkn.2). A gate's options are the run's and are annotated
+      // only on a thread read (`thread_gates.annotate`); this list rides the
+      // pane's poll, so for a gate the card offers the jump to the message
+      // that carries them.
+      const acts = node("div", "th-askitem-acts");
+      if (gate) {
+        const go = node("button", "term-btn th-askitem-go", "카드로 이동해 답하기");
+        go.type = "button";
+        go.title = "게이트의 선택지는 런에서 온다 — 메시지 카드에 그 선택지가 있다";
+        go.addEventListener("click", (ev) => {
+          if (ev && ev.stopPropagation) ev.stopPropagation();
+          jumpToAsk(a);
+        });
+        acts.append(go);
+      } else {
+        acts.append(askControls({
+          type: a.type,
+          choices: a.choices,
+          onAnswer: (decision, text) => {
+            askDrafts.set(`${a.thread}:${a.seq}`, text || "");
+            answerAsk(a.thread, a.seq, decision);
+          },
+          onWithdraw: (text) => {
+            askDrafts.set(`${a.thread}:${a.seq}`, text || "");
+            withdrawAsk(a.thread, a.seq, "cancel");
+          },
+        }));
+      }
+      li.append(acts);
       li.title = `${a.thread} · ${a.title || ""}\n누르면 이 쓰레드로 이동해 카드 위치까지 스크롤합니다`;
       li.addEventListener("click", () => jumpToAsk(a));
       ul.append(li);
@@ -3091,7 +3201,7 @@ function ThreadsPaneModule(deps) {
 
   return {mount, unmount, remotePath: (path, body, where) => { const was = remote; remote = where; try { return remotePath(path, body); } finally { remote = was; } }, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
           imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY,
-          GATE_FOLD_KEY, gateSettled, gateFoldedOnArrival, gateFoldSet, gateFoldRemember};
+          GATE_FOLD_KEY, gateSettled, gateFoldedOnArrival, gateFoldSet, gateFoldRemember, askControls};
 }
 globalThis.ThreadsPane = ThreadsPaneModule();
 globalThis.ThreadsPane.create = (deps) => ThreadsPaneModule(deps);

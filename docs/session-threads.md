@@ -159,7 +159,7 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 ### 미답변 ask 모아 보기 — 패널의 ask 탭 (claunch-6djkn)
 
 `GET /api/threads?session=` 응답과 MCP `thread_list`는 `asks`를 싣는다: 그 세션의 미답변·미철회 ask를
-오래된 순으로 한 줄씩(`thread`·`title`·`status`·`seq`·`id`·`at`·`type`·`gate`·`text`) 담는다. 술어는
+오래된 순으로 한 줄씩(`thread`·`title`·`status`·`seq`·`id`·`at`·`type`·`choices`·`gate`·`text`) 담는다. 술어는
 `open_asks`가 세는 것과 같으므로, 목록의 길이가 `MAX_OPEN_ASKS`(50)가 세는 수와 같다 — ask를 더 올릴
 수 없는 세션은 슬롯을 잡고 있는 카드를 이 목록에서 그대로 본다.
 
@@ -168,6 +168,12 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 페이지보다 오래됐으면 앞 페이지를 더 읽어 그 메시지까지 내려간 뒤 잠깐 강조한다(`.th-jump-hit`).
 게이트 카드의 상태는 이 목록에서 주석하지 않는다 — 패널이 3초마다 읽는 응답이라 scope마다 런 상태를
 읽는 비용이 크고, 카드를 열면 그 쓰레드의 게이트 카드가 상태를 보여 준다.
+
+카드는 **답변 컨트롤**을 직접 싣는다(claunch-6djkn.2): 선택지 버튼·텍스트 입력·「질문 취소」가 카드
+안에 있고, 답은 말풍선과 같은 `POST /api/threads/<id>/asks/<seq>/answer`·`/withdraw`로 간다. 선택지
+ask의 옵션은 목록의 `choices`로 오므로 카드가 스레드를 다시 읽지 않고 답한다. 게이트 ask만 예외다 —
+그 선택지는 런에서 오고(읽을 때 `thread_gates.annotate`가 붙인다) 이 목록은 패널의 폴링에 실리므로,
+게이트 카드는 「카드로 이동해 답하기」를 눌러 메시지로 가서 답한다.
 
 ### 전체 쓰레드 페이지의 「답변 대기 N」 (claunch-8a47v)
 
@@ -180,7 +186,8 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
 | 서버 | `GET /api/threads/index`의 스레드 행이 `open_asks`(수), `open_ask_seq`·`open_ask_id`(가장 오래된 미답변 ask)를 싣는다. 술어는 패널의 `asks`와 같다(답변 없음·철회 없음, `author = 'agent'`) |
 | 화면 | 목록 행(`.thh-rowsub`)과 대화 머리글에 `.thh-ask-open` 칩「답변 대기 N」 |
 | 이동 | 칩을 누르면 그 쓰레드를 열고 위 페이지를 최대 20번 읽어 가장 오래된 미답변 ask 카드로 내려간 뒤 잠깐 강조한다(`.th-jump-hit`). 패널의 `jumpToAsk`와 같은 한도다 |
-| 읽기 전용 | 이 페이지는 답변 버튼을 두지 않는다(claunch-zny1o·claunch-etw0s의 결정 유지). 답은 패널이나 런 화면에서 한다 |
+| 답변 | ask 카드가 답변 컨트롤(선택지·텍스트·질문 취소)을 직접 싣고, `POST /api/threads/<id>/asks/<seq>/answer`·`/withdraw`로 답한 뒤 그 스레드를 다시 읽는다(claunch-6djkn.2 — 사용자가 두 화면 모두에서 답하기로 결정). 게이트 ask는 읽을 때 붙는 런의 선택지로 같은 컨트롤을 그린다 |
+| 이전 페이지 버튼 | 메시지 목록 **위**에 둔다(claunch-6djkn.2). 대화는 오래된 것부터 아래로 쌓이므로 이전 페이지는 위쪽에 붙고, 세션 패널의 `threads-pane.js`도 같은 자리다 |
 
 ## 게이트 카드 접기 (claunch-jljmw)
 

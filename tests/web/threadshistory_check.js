@@ -413,6 +413,18 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.ok(waiting.byClass('thh-ask-waiting').length === 1
             && waiting.textContent.includes('답변 대기'), 'an unanswered ask says 답변 대기');
   assert.strictEqual(waiting.byClass('thh-answer').length, 0);
+  // The buttons the ask is answered with sit on the card itself
+  // (claunch-6djkn.2): this page draws 세션 패널과 같은 컨트롤을 붙인다.
+  const askBtns = waiting.byClass('th-ask-btn');
+  assert.deepStrictEqual(askBtns.map((b) => b.textContent), ['승인', '거절'],
+                         'the unanswered ask carries its answers');
+  assert.strictEqual(waiting.byClass('th-ask-note').length, 1, 'and its note box');
+  assert.strictEqual(waiting.byClass('th-ask-withdraw').length, 1, 'and the way to call it off');
+  calls.length = 0;
+  askBtns[0].listeners.click();
+  await settle();
+  assert.ok(calls.includes('/api/threads/th-ask/asks/1/answer'),
+            'the card answers through the same route the pane posts');
   reply = () => ({ threads: [askThread({ decision: 'approve', text: 'go', at: '2026-10-14T10:01:00+00:00' })],
     total: 1, page: 1, per_page: 20, pages: 1, sessions });
   page.open('feed');
@@ -422,6 +434,8 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
             && answered.textContent.includes('사용자 답변 · 승인'), 'the answered ask shows the decision');
   assert.ok(answered.textContent.includes('go') && answered.byClass('thh-answer').length === 1,
             'the answer note lands under the question');
+  assert.strictEqual(answered.byClass('th-ask-btn').length, 0,
+                     'an answered ask offers nothing more to press');
 
   // An ask the user called off (claunch-c6wtt) is settled on the read-only
   // page too: its chip says which way, and a rediscuss comment shows under it.
@@ -447,6 +461,24 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   page.open('feed');
   await settle();
   assert.ok(view.byClass('thh-msg')[0].textContent.includes('사용자 질문 취소'), 'a cancelled ask says so');
+
+  // A read that answers with no thread is an error, not a conversation
+  // (claunch-6djkn.2 rework): every reader of `state.detail.thread` assumes a
+  // detail has one, so such a body must not be stored. The page says so and
+  // draws no conversation from it.
+  {
+    const bare = { id: 'th-bare', session: 's1', title: 'Bare', status: 'open',
+                   updated_at: '2026-10-14T10:00:00+00:00', omitted: 0, messages: [] };
+    reply = (url) => (url.startsWith('/api/threads/th-bare?')
+      ? {}                                   // a 200 whose body has no thread
+      : { threads: [bare], total: 1, page: 1, per_page: 20, pages: 1, sessions });
+    page.open('tree', 'th-bare');
+    await settle();
+    assert.ok(view.byClass('wf-warning').some((n) => n.textContent.includes('returned no thread')),
+              'a read with no thread is shown as an error');
+    assert.strictEqual(view.byClass('thh-msg').length, 0,
+                       'and no conversation is drawn from it');
+  }
 
   // ---- the composer (claunch-1qj0b) ----
   const posts = [];
@@ -948,6 +980,13 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     assert.strictEqual(view.byClass('thh-msg').length, 20, 'twenty messages, the newest page');
     const older = view.byClass('thh-older')[0];
     assert.ok(older, 'the page before it is offered');
+    // It sits above the messages (claunch-6djkn.2): the sort is oldest first,
+    // so the page it loads lands at the top -- the same place the session's
+    // threads pane puts its own button.
+    const detailBox = view.byClass('thh-detail')[0];
+    const msgsBox = detailBox.byClass('thh-msgs')[0];
+    assert.ok(detailBox.children.indexOf(older) < detailBox.children.indexOf(msgsBox),
+              'the older-page button is drawn above the conversation, not under it');
     pgCalls.length = 0;
     older.listeners.click();
     await settle();
