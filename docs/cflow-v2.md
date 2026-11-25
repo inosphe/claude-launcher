@@ -464,7 +464,9 @@ ask:
   받는다. 리터럴 `from`이 있어야 하고, `timeout`이 있으면 N은 그보다 작아야 한다.
   출처는 `/api/cflow2/rail` 행 `answers[]`의 `notice_at`(`opened_at + N`, 데몬
   시각)이다. 예: `improv-worker-v2`의 parent-plan-accept(`notify_after: 300`).
-  런을 모는 세션이 그 사이에 `flow_nudge`를 부르면 넛지 카드는 그대로 뜬다.
+  그 사이의 `flow_nudge`도 이 질문을 대기 항목으로 세지 않는다(`daemon/flow_nudge.py`
+  `_not_withheld`) — 다른 대기가 없으면 「사람에게 물을 것이 없다」로 거절된다.
+  `emergency_nudge`는 대기 목록을 읽지 않는 비상 경로라 그대로다.
 - `criteria`: 이 알림이 갖는 **기준 키워드** 목록(기본 없음). 순위가 아니라
   선언이다 — 대시보드는 알림을 순위로 줄 세우지 않고, 어떤 말을 가졌는지로 보여 줄지
   정한다. `ask`와 `choose`가 같은 목록을 읽는다(claunch-o1ubj): 사람이 고르는

@@ -1394,3 +1394,27 @@ def test_improv_worker_parent_plan_accept_waits_300s_for_the_notice():
     others = [label for label, a in asks.items()
               if a.get("notify_after") and label != "parent-plan-accept"]
     assert others == []
+
+
+def test_a_nudge_does_not_raise_the_withheld_ask(tmp_path):
+    """`flow_nudge` reads the rail's `owed`, which lists the parent-held ask
+    from the start. Before `notice_at` the nudge counts it as nothing owed,
+    so no card goes up through that door either (parent review m-53ce28f9);
+    past it the same ask is owed again."""
+    from claude_launcher.daemon import cflow2_web, flow_nudge
+
+    d = AskDrv(tmp_path, src=ASK_NOTIFY)
+    d.route_to_parent()
+    entry = cflow2_web.rail_entry(d.cwd, d.scope)
+    owed = list(entry["owed"])
+    assert [o for o in owed if o.startswith("ask:")]
+    assert not [o for o in flow_nudge._not_withheld(owed, entry, now=T0 + 10)
+                if o.startswith("ask:")]
+    assert [o for o in flow_nudge._not_withheld(owed, entry, now=T0 + 301)
+            if o.startswith("ask:")]
+    # with no notify_after nothing is withheld
+    (tmp_path / "plain").mkdir()
+    d2 = AskDrv(tmp_path / "plain")
+    d2.route_to_parent()
+    e2 = cflow2_web.rail_entry(d2.cwd, d2.scope)
+    assert flow_nudge._not_withheld(list(e2["owed"]), e2, now=T0 + 10) == list(e2["owed"])
