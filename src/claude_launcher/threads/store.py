@@ -1554,15 +1554,17 @@ class ThreadStore:
         return hashlib.blake2b("|".join(str(v) for v in r).encode(), digest_size=8).hexdigest()
 
     def history(self, *, page=1, per_page=HISTORY_PAGE, session=None, status=None, since=None,
-                messages=HISTORY_PREVIEW) -> dict:
+                messages=None) -> dict:
         """Every session's threads with their conversations, most recently
         active first, one page at a time (claunch-8k02k). Each thread carries
         its last ``messages`` messages in order (default ``HISTORY_PREVIEW``,
         at most ``HISTORY_MESSAGES`` -- claunch-8aw16.4); ``omitted`` counts
-        the older ones left out. ``sessions`` lists every session that has
-        threads (with how many), for the page's filter. ``stamp`` is
-        ``stamp()`` read before the page; given back as ``since`` while it
-        still holds, the answer is only ``{"unchanged": true, "stamp"}``."""
+        the older ones left out, ``more`` those one thread read can still
+        add, and ``total_messages`` how many the thread has. ``sessions``
+        lists every session that has threads (with how many), for the page's
+        filter. ``stamp`` is ``stamp()`` read before the page; given back as
+        ``since`` while it still holds, the answer is only
+        ``{"unchanged": true, "stamp"}``."""
         try:
             page = max(1, int(page or 1))
             per_page = max(1, min(HISTORY_MAX_PAGE, int(per_page or HISTORY_PAGE)))
