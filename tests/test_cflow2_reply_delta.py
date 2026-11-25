@@ -73,8 +73,9 @@ class View:
             for k in unchanged.get(field, []):
                 assert k in prev[field], (field, k)
                 got[field][k] = prev[field][k]
-        if unchanged.get("inputs"):
-            got["inputs"] = prev["inputs"]
+        for field in ("inputs", "context"):
+            if unchanged.get(field):
+                got[field] = prev[field]
         for field in ("tasks", "choices"):
             before = {t["instance"]: t for t in prev.get(field) or []}
             rebuilt = []
@@ -200,6 +201,18 @@ def test_first_reply_is_full_then_a_delta_names_what_it_left_out():
     assert _norm(view.take(second)) == _norm(cur)
     # The first reply marks the consumer full; a delta does not.
     assert [c[2] for c in daemon.calls] == [True, False]
+
+
+def test_the_start_context_goes_out_once_then_is_named_unchanged():
+    """claunch-s9f1t: the run's start context rides in flow_status; a delta
+    leaves it out while it is the same, like ``inputs``."""
+    daemon, view = Daemon(), View()
+    p = dict(_payload(2), context="the user's note " * 40)
+    view.take(_shape(copy.deepcopy(p), daemon))
+    second = _shape(copy.deepcopy(p), daemon)
+    assert second["reply"]["mode"] == "delta"
+    assert "context" not in second and second["reply"]["unchanged"]["context"] is True
+    assert _norm(view.take(second)) == _norm(p)
 
 
 def test_a_changed_task_goes_out_whole():

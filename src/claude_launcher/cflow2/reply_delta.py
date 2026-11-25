@@ -19,7 +19,8 @@ instead of repeating them:
   ``unchanged_items`` and the ids of those items, ``unchanged_keys`` (its
   key field) or ``unchanged_seqs`` (the record's ``seq``) -- a collection
   whose items no id names goes out whole;
-* ``inputs`` -- dropped when unchanged.
+* ``inputs`` and ``context`` (the start's free text, claunch-s9f1t) --
+  dropped when unchanged.
 
 Waits, calls, asks and the rest stay whole.
 
@@ -224,9 +225,10 @@ def diff(prev: dict, cur: dict, keep: Any = (),
         if touched:
             out["collections"] = slim_cols
             unchanged["collections"] = touched
-    if "inputs" in cur and "inputs" in prev and _same(cur["inputs"], prev["inputs"]):
-        out.pop("inputs")
-        unchanged["inputs"] = True
+    for field in ("inputs", "context"):
+        if field in cur and field in prev and _same(cur[field], prev[field]):
+            out.pop(field)
+            unchanged[field] = True
     return out, unchanged
 
 

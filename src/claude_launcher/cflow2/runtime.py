@@ -2793,6 +2793,11 @@ def check_shell_refs(chart: ir.Chart) -> List[str]:
 # -- starting ----------------------------------------------------------------------
 
 
+#: The state key (and status field) of the start's free-text context
+#: (:func:`start`, claunch-s9f1t).
+CONTEXT_KEY = "context"
+
+
 def _new_run(st: RunStore, chart: ir.Chart, *, params: Dict[str, Any], data: Any,
              caps: Any, driver: str, now: Optional[float],
              parent: Optional[Dict[str, Any]] = None,
@@ -2800,7 +2805,8 @@ def _new_run(st: RunStore, chart: ir.Chart, *, params: Dict[str, Any], data: Any
              previous: Optional[Dict[str, Any]] = None,
              side: Optional[Dict[str, Any]] = None,
              mesh: Optional[str] = None,
-             driver_parent: str = "") -> Run:
+             driver_parent: str = "",
+             context: Optional[str] = None) -> Run:
     """A fresh run in ``st`` (lock held, slot empty): snapshot, state, root
     entered. The caller saves."""
     run_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now if now is not None else None)) \
@@ -2818,6 +2824,8 @@ def _new_run(st: RunStore, chart: ir.Chart, *, params: Dict[str, Any], data: Any
         DRIVER_PARENT: str(driver_parent or "").strip(),
         store_mod.DAEMON_KEY: store_mod.daemon_of(st.scope),
     }
+    if str(context or "").strip():
+        state[CONTEXT_KEY] = str(context).strip()
     if parent:
         state["parent"] = parent
     else:
@@ -2833,7 +2841,8 @@ def _new_run(st: RunStore, chart: ir.Chart, *, params: Dict[str, Any], data: Any
     r = Run(st, chart, state, now)
     r.emit("started", run=run_id, workflow=chart.name, source=chart.source or None,
            params=params, driver=driver or None, parent=parent, inputs=inputs, side=side,
-           mesh=str(mesh or "").strip() or None)
+           mesh=str(mesh or "").strip() or None,
+           context=state.get(CONTEXT_KEY) or None)
     _init_collections(r, previous)
     _enter(r, chart.root, None, "root")
     _tick_time(r)
@@ -2967,8 +2976,15 @@ def start(chart: ir.Chart, *, cwd: Optional[str] = None, scope: Optional[str] = 
           side: Optional[Dict[str, Any]] = None,
           next_round_of: Optional[str] = None,
           mesh: Optional[str] = None, catalog: Any = None,
-          driver_parent: Optional[str] = None) -> Dict[str, Any]:
+          driver_parent: Optional[str] = None,
+          context: Optional[str] = None) -> Dict[str, Any]:
     """Start a run of ``chart`` in the (cwd, scope) slot; returns :func:`status`.
+
+    ``context`` is the free text the person typed with the start (the
+    dashboard's "context for the run", a new session's workflow context). It
+    is kept on the run whatever the chart declares and :func:`describe`
+    returns it, so the driver reads it from flow_status (claunch-s9f1t); a
+    chart that declares a ``context`` param still gets it there as well.
 
     ``catalog`` checks the start inputs that declare ``options:`` (see
     :mod:`.inputs`; ``claude_launcher.input_options.Catalog``). Without one
@@ -3047,7 +3063,8 @@ def start(chart: ir.Chart, *, cwd: Optional[str] = None, scope: Optional[str] = 
                      driver=who, now=now, inputs=input_values,
                      previous=previous if (previous or {}).get("workflow") == chart.name
                      else None, side=side, mesh=mesh,
-                     driver_parent=str(driver_parent or "").strip())
+                     driver_parent=str(driver_parent or "").strip(),
+                     context=context)
         r.save()
     r.run_after()
     return status(cwd=cwd, scope=scope, now=now, tick=False)
@@ -8003,6 +8020,8 @@ def describe(r: Run) -> Dict[str, Any]:
     inputs = (s.get("data") or {}).get("inputs")
     if inputs is not None:
         out["inputs"] = inputs
+    if s.get(CONTEXT_KEY):
+        out[CONTEXT_KEY] = s[CONTEXT_KEY]
     if s.get("reason"):
         out["reason"] = s["reason"]
     halts = _halted(r)

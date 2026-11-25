@@ -1637,6 +1637,9 @@ def _start_v2(plan: Plan, *, name: str, cwd: str) -> dict:
             # pinned so a mesh it joins later does not make that ambiguous
             # (claunch-5itbf)
             mesh=plan.mesh or None,
+            # kept on the run so flow_status shows it too (claunch-s9f1t);
+            # the opening block below carries the same text
+            context=plan.context or None,
         )
     except Exception as exc:  # noqa: BLE001 — compile, params, a live run...
         return {"ok": False, "error": str(exc), "version": 2}

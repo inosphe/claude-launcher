@@ -8634,6 +8634,22 @@ NUDGE_CFLOW2_STARTED = (
     "cflow2: a new v2 workflow run was started for this session - call the "
     "flow_status tool and drive it with flow_report / flow_select"
 )
+#: Appended to the started nudge when the person typed a context with the
+#: start (claunch-s9f1t): the text itself, then where to read it again.
+NUDGE_CFLOW2_CONTEXT = (
+    "\nthe user's context for this run (flow_status returns it as 'context'):\n{context}"
+)
+
+
+def cflow2_started_nudge(context: Optional[str]) -> str:
+    """The line typed into the session after the dashboard starts a v2 run,
+    with the person's start context when there was one (claunch-s9f1t)."""
+    text = str(context or "").strip()
+    if not text:
+        return NUDGE_CFLOW2_STARTED
+    return NUDGE_CFLOW2_STARTED + NUDGE_CFLOW2_CONTEXT.format(context=text)
+
+
 NUDGE_CFLOW2_ANSWERED = (
     "cflow2: the user answered your run's open question from the dashboard - "
     "call the flow_status tool and continue"
@@ -8730,14 +8746,14 @@ async def _cflow2_start(request: web.Request, cwd: str, scope: str, body: dict,
     def start() -> dict:
         return cflow2_web.start_run(
             chart, inputs=values, cwd=cwd, scope=scope, params=params,
-            caps=cflow2_runtime.resolve_caps(profile), mesh=mesh,
+            caps=cflow2_runtime.resolve_caps(profile), mesh=mesh, context=context,
         )
 
     payload = await asyncio.to_thread(start)
     payload["version"] = 2
     payload["workflow_ref"] = ref
     payload["nudge_scheduled_sessions"] = _schedule_cflow_nudges(
-        request.app, cwd, scope, NUDGE_CFLOW2_STARTED, force=True
+        request.app, cwd, scope, cflow2_started_nudge(context), force=True
     )
     return json_response(payload)
 

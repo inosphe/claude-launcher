@@ -1226,3 +1226,68 @@ def test_a_run_without_a_landing_collection_has_no_landing_queue_field(proj):
     runtime.start(layers.load("demo", cwd), cwd=cwd, scope="worker", caps={}, driver="worker")
     row = cflow2_web.rail_entry(cwd, "worker")
     assert "landing_queue" not in row
+
+
+# --------------------------------------------------------------------------- #
+# claunch-s9f1t: the context a person types with a dashboard start reaches the
+# driver -- typed into its session with the started nudge, and kept on the run
+# so flow_status returns it -- whether or not the chart declares a ``context``
+# param (no packaged v2 workflow does).
+# --------------------------------------------------------------------------- #
+def test_the_dashboard_start_context_reaches_the_nudge_and_flow_status(proj, monkeypatch):
+    cwd = str(proj)
+    sent = []
+
+    def fake_schedule(app, cwd_, scope, message, *, force=False):
+        sent.append((scope, message))
+        return [scope]
+
+    monkeypatch.setattr(api_mod, "_schedule_cflow_nudges", fake_schedule)
+
+    async def go(client, bearer):
+        out = []
+        for path, scope in (("/api/cflow/start", "s3"), ("/api/cflow/request", "s4")):
+            resp = await client.post(path, headers=bearer, json={
+                "cwd": cwd, "scope": scope, "workflow": "demo", "workflow_version": 2,
+                "context": "  look at claunch-abc first\nthen the web form  "})
+            out.append(resp.status)
+        return out
+
+    assert _http(go) == [200, 200]
+    text = "look at claunch-abc first\nthen the web form"
+    for scope in ("s3", "s4"):
+        assert RunStore(cwd, scope).load_state()["context"] == text
+        assert runtime.status(cwd=cwd, scope=scope)["context"] == text
+    assert [s for s, _ in sent] == ["s3", "s4"]
+    for _, message in sent:
+        assert message.startswith(api_mod.NUDGE_CFLOW2_STARTED)
+        assert message.endswith(text)
+        assert "'context'" in message
+
+
+def test_a_dashboard_start_without_context_keeps_the_plain_nudge(proj, monkeypatch):
+    cwd = str(proj)
+    sent = []
+    monkeypatch.setattr(api_mod, "_schedule_cflow_nudges",
+                        lambda app, cwd_, scope, message, *, force=False:
+                        sent.append(message) or [scope])
+
+    async def go(client, bearer):
+        resp = await client.post("/api/cflow/start", headers=bearer, json={
+            "cwd": cwd, "scope": "s3", "workflow": "demo", "workflow_version": 2,
+            "context": "   "})
+        return resp.status
+
+    assert _http(go) == 200
+    assert sent == [api_mod.NUDGE_CFLOW2_STARTED]
+    assert "context" not in RunStore(cwd, "s3").load_state()
+    assert "context" not in runtime.status(cwd=cwd, scope="s3")
+
+
+def test_the_run_a_session_is_created_with_keeps_its_context(proj):
+    plan = _preflight({"workflow": "pick", "task": "go", "context": "use branch x"},
+                      str(proj))
+    report, _opening = asyncio.run(onboard.arrange(plan, name="w2", cwd=str(proj),
+                                                   mesh_mgr=None))
+    assert report["workflow"]["ok"] is True
+    assert runtime.status(cwd=str(proj), scope="w2")["context"] == "use branch x"
