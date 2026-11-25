@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 
 import pytest
@@ -294,7 +296,12 @@ def invoke(command):
     return cli_sessions._cmd_daemon(argparse.Namespace(action="restart", all=False, force=False, reason="workflow"))
 sys.exit(live.main([], run=invoke))
 ''', encoding="utf-8")
-    action = {"command": f"{shlex.quote(sys.executable)} {shlex.quote(str(script))}", "timeout": 20}
+    # The clock hands the command to the platform shell: cmd.exe on Windows
+    # does not read shlex's single quotes.
+    argv = [sys.executable, str(script)]
+    command = (subprocess.list2cmdline(argv) if os.name == "nt"
+               else " ".join(shlex.quote(a) for a in argv))
+    action = {"command": command, "timeout": 20}
     result = cflow_clock.RestartClock._execute(str(proj), action, "s469")
     assert result["exit_code"] == 0, result["output"]
     assert "GATE=workflow" in result["output"]

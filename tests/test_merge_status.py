@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 
 from claude_launcher.daemon import merge_status as ms
@@ -210,7 +211,9 @@ def test_session_candidates_reads_roles_and_state():
 
     rows = {r["session"]: r for r in ms.session_candidates(manager, Mesh())}
     assert set(rows) == {"live", "held", "dead"}
-    assert rows["live"] == {"session": "live", "cwd": "/w/a", "roles": ["worker", "merger", "leader"],
+    # The cwd is normalised for this platform (backslashes on Windows).
+    assert rows["live"] == {"session": "live", "cwd": os.path.normpath("/w/a"),
+                            "roles": ["worker", "merger", "leader"],
                             "project": "p", "state": "live"}
     assert rows["held"]["state"] == "held"
     assert rows["dead"]["state"] == "exited" and rows["dead"]["roles"] == []
@@ -248,4 +251,4 @@ def test_the_handler_reads_fix_issues_from_the_cached_board_listing():
     assert jobs[0]["fix"]["id"] == "fx"
     assert jobs[1]["fix"] is None and "fix_unknown" not in jobs[1]
     assert jobs[2]["fix_unknown"] is True
-    assert board.listed == ["/board"], "one listing per board root"
+    assert board.listed == [str(Path("/board"))], "one listing per board root"
