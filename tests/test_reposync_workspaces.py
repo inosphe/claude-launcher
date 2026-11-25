@@ -50,16 +50,17 @@ def _clone(remote: Path, where: Path, remote_name: str) -> Path:
     return where
 
 
-@pytest.fixture
-def world(home, tmp_path):
-    seed = tmp_path / "seed"
+def _build_world(root: Path) -> None:
+    """``seed`` (one commit on master), its bare ``shared.git``, and two
+    clones ``a`` and ``b`` with ``origin`` pointing at it."""
+    seed = root / "seed"
     seed.mkdir()
     _git(seed, "init", "-q", "-b", "master")
     _git(seed, "config", "user.email", "t@example.com")
     _git(seed, "config", "user.name", "t")
     _git(seed, "config", "commit.gpgsign", "false")
     _commit(seed, "base.txt")
-    remote = tmp_path / "shared.git"
+    remote = root / "shared.git"
     cloned = subprocess.run(
         ["git", "clone", "-q", "--bare", str(seed), str(remote)],
         capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -68,8 +69,23 @@ def world(home, tmp_path):
         f"git clone --bare {seed} {remote}: exit {cloned.returncode}\n"
         f"stdout: {cloned.stdout}\nstderr: {cloned.stderr}"
     )
-    a = _clone(remote, tmp_path / "a", "origin")
-    b = _clone(remote, tmp_path / "b", "origin")
+    _clone(remote, root / "a", "origin")
+    _clone(remote, root / "b", "origin")
+
+
+@pytest.fixture
+def world(home, tmp_path, repo_template):
+    """Built once per worker (``repo_template``) and copied: the build is
+    about sixteen git processes. The clones' ``origin`` is the one absolute
+    path in the copy, so it is pointed at this test's ``shared.git``."""
+    template = repo_template("reposync-world", _build_world, tmp_path / ".world")
+    for name in ("seed", "shared.git", "a", "b"):
+        (template / name).rename(tmp_path / name)
+    template.rmdir()
+    remote = tmp_path / "shared.git"
+    a, b = tmp_path / "a", tmp_path / "b"
+    for clone in (a, b):
+        _git(clone, "remote", "set-url", "origin", str(remote))
     workspaces.add(str(a), "proj")
     return {"remote": remote, "a": a, "b": b}
 

@@ -32,10 +32,7 @@ def git(repo, *args):
     return mod.git(repo, *args)
 
 
-@pytest.fixture
-def repo(tmp_path):
-    path = tmp_path / "repo"
-    path.mkdir()
+def _build_repo(path):
     for args in (("init", "-q"), ("config", "user.email", "test@example.com"),
                  ("config", "user.name", "test")):
         git(path, *args)
@@ -43,7 +40,11 @@ def repo(tmp_path):
     git(path, "add", ".")
     git(path, "commit", "-qm", "base")
     git(path, "branch", "-M", "master")
-    return path
+
+
+@pytest.fixture
+def repo(tmp_path, repo_template):
+    return repo_template("delayed-sweep", _build_repo, tmp_path / "repo")
 
 
 def merge(repo, name):
@@ -57,8 +58,47 @@ def merge(repo, name):
     return git(repo, "rev-parse", "HEAD"), tip
 
 
-def queue(tmp_path):
-    return mod.Queue(tmp_path / "jobs.sqlite3")
+#: tmpfs, where it exists: the queue commits once per write, and on this
+#: machine's disk each commit's fsync is ~0.1 s -- measured, five merges and
+#: their ``enqueue`` took 1.92 s with the database under ``tmp_path`` and
+#: 0.37 s under ``/dev/shm``. Nothing here asserts durability across a power
+#: loss, so where the bytes live is not what these tests are about.
+_TMPFS = Path("/dev/shm")
+_queue_dirs: dict = {}
+
+
+@pytest.fixture(autouse=True)
+def _queue_dir(tmp_path):
+    """The directory ``queue(tmp_path)`` keeps its database in: a directory of
+    this test's own on tmpfs (named for the session, removed afterwards), or
+    ``tmp_path`` itself where there is no tmpfs (Windows)."""
+    if not (_TMPFS.is_dir() and os.access(_TMPFS, os.W_OK)):
+        yield tmp_path
+        return
+    import shutil
+    import tempfile
+
+    owner = os.environ.get("CLAUNCH_SESSION") or "pytest"
+    path = Path(tempfile.mkdtemp(dir=str(_TMPFS), prefix=f"{owner}-sweepq-"))
+    _queue_dirs[tmp_path] = path
+    try:
+        yield path
+    finally:
+        _queue_dirs.pop(tmp_path, None)
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def queue(where):
+    """A queue whose database is ``jobs.sqlite3`` in ``where`` -- the test's
+    ``tmp_path`` or a directory beneath it -- moved to the same place under
+    the test's queue directory (``_queue_dir``). A test that names the file
+    again reads it back as ``q.database``."""
+    for base, fast in _queue_dirs.items():
+        if where == base or base in where.parents:
+            where = fast / where.relative_to(base)
+            where.mkdir(parents=True, exist_ok=True)
+            break
+    return mod.Queue(where / "jobs.sqlite3")
 
 
 def enqueue(q, repo, name, issue=None):
@@ -1231,7 +1271,7 @@ def test_job_state_reports_the_tip_verdict_for_a_covered_merge(repo, tmp_path):
     q = queue(tmp_path)
     jobs = merges(q, repo, ["a", "b"])
     tip = q.claim(batch=(2, 0))
-    db = tmp_path / "jobs.sqlite3"
+    db = q.database
     tool = TOOL.with_name("delayed_sweep.py")
     run = lambda *a: subprocess.run([sys.executable, str(tool), "--database", str(db), *a],
                                     capture_output=True, text=True)
@@ -1247,7 +1287,7 @@ def test_job_state_reports_the_tip_verdict_for_a_covered_merge(repo, tmp_path):
 def test_nudge_tells_a_waiting_job_to_stay_put(repo, tmp_path):
     q = queue(tmp_path)
     job, _ = enqueue(q, repo, "a")
-    db = tmp_path / "jobs.sqlite3"
+    db = q.database
     out = subprocess.run([sys.executable, str(TOOL.with_name("delayed_sweep.py")), "--database", str(db),
                           "nudge", "--job", job["id"]], capture_output=True, text=True)
     assert out.returncode == 0
@@ -2271,8 +2311,8 @@ def test_operator_stop_refuses_a_covered_member(repo, tmp_path, monkeypatch):
 
 def test_the_cli_lists_and_stops_any_owners_sweep(repo, tmp_path, capsys, monkeypatch):
     from claude_launcher import delayed_sweep_cli
-    db = str(tmp_path / "jobs.sqlite3")
     q = queue(tmp_path)
+    db = str(q.database)
     job, _ = enqueue(q, repo, "a")
     q.claim()
     q.spawned(job["id"], 4242)

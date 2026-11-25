@@ -504,6 +504,37 @@ def _board_outside_home(name: str):
     root = Path(tempfile.mkdtemp(prefix=f"{name}-"))
     return root
 
+
+@pytest.fixture(scope="module")
+def _initialized_board():
+    """One ``<BINARY> init --prefix t`` per module, outside ``$HOME`` like
+    every board here. ``init`` is ~19 s on this machine and the three tests
+    against the real binary each began with the same one; they now begin
+    with a copy of it (``fresh_board``). Measured: a copied board is a board
+    of its own -- an issue created in the copy is not in the original, and
+    nothing in ``.beads`` names the directory it was made in."""
+    import shutil as _shutil
+
+    if _shutil.which(cli_beads.BINARY) is None:
+        pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
+    root = _board_outside_home("bd-board-template")
+    db = str(root / ".beads" / "beads.db")
+    init = REAL_RUN([cli_beads.BINARY, "--db", db, "init", "--prefix", "t"],
+                    cwd=str(root), capture_output=True, text=True,
+                    encoding="utf-8")
+    assert init.returncode == 0, init.stdout + init.stderr
+    return root
+
+
+@pytest.fixture
+def fresh_board(_initialized_board):
+    """A just-initialized board of this test's own: a copy of the module's."""
+    import shutil as _shutil
+
+    root = _board_outside_home("bd-board")
+    _shutil.copytree(_initialized_board, root, dirs_exist_ok=True)
+    return root
+
 BIND_FORMS = [
     # the shape that failed, and the two other spellings of the same option
     (["create", "t", "--description", FENCED], ["create", "t", f"--description={FENCED}"]),
@@ -570,7 +601,7 @@ def test_the_daemon_composed_description_is_the_shape_that_needs_binding():
     assert description not in cmd
 
 
-def test_br_itself_accepts_the_bound_form(tmp_path):
+def test_br_itself_accepts_the_bound_form(fresh_board):
     """The claim the unit tests above cannot make: that the spelling ``plan``
     produces is the one ``br``'s parser takes. Run against a throwaway board,
     so it touches nothing this repository tracks.
@@ -583,8 +614,7 @@ def test_br_itself_accepts_the_bound_form(tmp_path):
 
     if _shutil.which(cli_beads.BINARY) is None:
         pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
-    root = _board_outside_home("bd-board")
-    root.mkdir(exist_ok=True)
+    root = fresh_board
     db = str(root / ".beads" / "beads.db")
 
     def br(args, **kwargs):
@@ -596,8 +626,7 @@ def test_br_itself_accepts_the_bound_form(tmp_path):
                         capture_output=True, text=True, encoding="utf-8",
                         **kwargs)
 
-    br(["init", "--prefix", "t"], check=True)
-
+    # ``init`` ran once for the module (``_initialized_board``); this is a copy.
     unbound = br(["create", "unbound", "--type", "task", "--priority", "2",
                   "--description", FENCED])
     if unbound.returncode != 0:
@@ -720,7 +749,7 @@ def test_a_flagged_value_is_bound_before_the_positional_move_reads_it():
     assert sum(token.startswith("--title") for token in cmd) == 1
 
 
-def test_br_itself_takes_the_moved_form_and_stores_the_text_unchanged(tmp_path):
+def test_br_itself_takes_the_moved_form_and_stores_the_text_unchanged(fresh_board):
     """What the unit tests cannot claim: that the BINARY accepts the flag as
     an alternative to the positional, refuses the positional it was given, and
     stores the text byte for byte. Run against a throwaway board.
@@ -734,8 +763,7 @@ def test_br_itself_takes_the_moved_form_and_stores_the_text_unchanged(tmp_path):
 
     if _shutil.which(cli_beads.BINARY) is None:
         pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
-    root = _board_outside_home("bd-board")
-    root.mkdir(exist_ok=True)
+    root = fresh_board
     db = str(root / ".beads" / "beads.db")
 
     def br(args, **kwargs):
@@ -744,8 +772,7 @@ def test_br_itself_takes_the_moved_form_and_stores_the_text_unchanged(tmp_path):
                         capture_output=True, text=True, encoding="utf-8",
                         **kwargs)
 
-    br(["init", "--prefix", "t"], check=True)
-
+    # ``init`` ran once for the module (``_initialized_board``); this is a copy.
     refused = br(["create", DASH_TITLE, "--type", "bug", "--priority", "3"])
     assert refused.returncode != 0
     # The words differ by backend, the behaviour does not. br 0.7.1 says
@@ -896,7 +923,7 @@ def test_ensure_policy_writes_once_and_leaves_a_missing_board_alone(tmp_path):
     assert [p.name for p in beads.iterdir()] == [cli_beads.POLICY_NAME]
 
 
-def test_br_itself_answers_a_custom_status_filter_once_it_is_declared(tmp_path):
+def test_br_itself_answers_a_custom_status_filter_once_it_is_declared(fresh_board):
     """The failure the declaration is for, against the real binary: a filter
     on a status no issue is in is refused until the board DECLARES the status.
 
@@ -913,15 +940,14 @@ def test_br_itself_answers_a_custom_status_filter_once_it_is_declared(tmp_path):
 
     if _shutil.which(cli_beads.BINARY) is None:
         pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
-    root = _board_outside_home("bd-board")
-    root.mkdir(exist_ok=True)
+    root = fresh_board
     db = str(root / ".beads" / "beads.db")
 
     def br(args):
         return REAL_RUN([cli_beads.BINARY, "--db", db, *args], cwd=str(root),
                         capture_output=True, text=True, encoding="utf-8")
 
-    assert br(["init", "--prefix", "t"]).returncode == 0
+    # ``init`` ran once for the module and its exit 0 is asserted there.
     ask = ["list", "--status", "open", "--status", "in_ready",
            "--status", "in_review", "--json"]
     before = br(ask)
