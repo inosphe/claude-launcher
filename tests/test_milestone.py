@@ -214,9 +214,29 @@ class BdBoard(milestone.CliBoard):
 needs_bd = pytest.mark.skipif(shutil.which("bd") is None, reason="bd is not installed")
 
 
+@pytest.fixture(scope="module")
+def _built_bd_board(tmp_path_factory):
+    """``_bd_board`` built once per module: ``bd init`` alone is ~19 s on this
+    machine, and both real-board tests below only read the board. Each test
+    gets its own copy (``bd_board``), so neither sees what the other did."""
+    path = tmp_path_factory.mktemp("bd-board-template")
+    return path, _bd_board(path)
+
+
+@pytest.fixture
+def bd_board(_built_bd_board, tmp_path):
+    """A copy of the module's board in ``tmp_path / "board"`` and its ids.
+    A copied board is a board of its own: measured, an issue created in the
+    copy is not in the original, and nothing in ``.beads`` names the path."""
+    src, ids = _built_bd_board
+    dest = tmp_path / "board"
+    shutil.copytree(src, dest)
+    return dest, ids
+
+
 @needs_bd
-def test_the_fixed_query_returns_no_grandchild_on_a_real_board(tmp_path):
-    epic, scope, grand = _bd_board(tmp_path)
+def test_the_fixed_query_returns_no_grandchild_on_a_real_board(bd_board):
+    tmp_path, (epic, scope, grand) = bd_board
     board = BdBoard(str(tmp_path))
     # bd 1.3.4's --parent is "descendants": the raw query carries the grandchild,
     # so the direct-children filter in milestone.ready is what keeps it out.
@@ -228,10 +248,10 @@ def test_the_fixed_query_returns_no_grandchild_on_a_real_board(tmp_path):
 
 
 @needs_bd
-def test_show_carries_dependents_and_comments_on_a_real_bd_board(tmp_path):
+def test_show_carries_dependents_and_comments_on_a_real_bd_board(bd_board):
     """claunch-wlf4x: bd 1.3.4's ``show --json`` leaves both out unless asked,
     and the milestone then reads 0 scopes and ``next=done``."""
-    epic, scope, _ = _bd_board(tmp_path)
+    tmp_path, (epic, scope, _) = bd_board
     board = BdBoard(str(tmp_path))
     row = board.show(epic)
     assert scope in [d.get("id") for d in row.get("dependents") or []]
