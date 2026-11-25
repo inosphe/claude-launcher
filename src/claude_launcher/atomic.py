@@ -33,6 +33,7 @@ import errno
 import os
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -66,17 +67,47 @@ def replace(src: _PathLike, dest: _PathLike) -> None:
     caller's ``except OSError`` and the error's ``winerror`` both still read the
     way they did before.
     """
+    lock = _dest_lock(dest)
     for delay in BACKOFF:
         try:
-            os.replace(src, dest)
+            with lock:
+                os.replace(src, dest)
             return
         except OSError as exc:
             if getattr(exc, "winerror", None) not in TRANSIENT:
                 raise
+            # The wait is outside the lock: a writer backing off from a
+            # holder must not stall the other paths that hash to its stripe.
             time.sleep(delay)
     # Last attempt, outside the loop: whatever it raises is what the caller sees,
     # and a success here is as good as a success on the first try.
-    os.replace(src, dest)
+    with lock:
+        os.replace(src, dest)
+
+
+#: How many locks :func:`replace` stripes destinations over. Fixed, so the
+#: table never grows with the number of paths a long-lived daemon writes.
+_STRIPES = 64
+_LOCKS = tuple(threading.Lock() for _ in range(_STRIPES))
+
+
+def _dest_lock(dest: _PathLike) -> "threading.Lock":
+    """The lock that serialises this process's replaces onto ``dest``.
+
+    Two threads of one process renaming over the same destination at once is
+    the case the retry above cannot absorb: on Windows each ``MoveFileEx`` that
+    loses the race sees ``WinError 5`` while the winner's replace is in flight,
+    and with enough writers (``start_failure.record`` from 100 threads, sweep
+    497592a6) a writer loses six times running and the budget is spent -- 25 of
+    30 runs of that test raised. Inside one process nothing needs the race, so
+    the replaces onto one path take turns. Another process is still the
+    retry's to absorb.
+
+    The key is the normalised absolute path, so ``C:\\x\\f`` and ``c:/x/F``
+    on Windows are one destination and one lock.
+    """
+    key = os.path.normcase(os.path.abspath(os.fspath(dest)))
+    return _LOCKS[hash(key) % _STRIPES]
 
 
 def _read_refused(exc: OSError) -> bool:

@@ -324,3 +324,143 @@ def test_plan_aggregators_and_routing_writes_retry_a_refused_replace(
 
     assert state["left"] == 0
     assert not list(tmp_path.glob("*.tmp"))
+
+
+# --------------------------------------------------------------------- #
+# replace(): writers of one process take turns on one destination
+# --------------------------------------------------------------------- #
+
+
+def _overlap_probe(monkeypatch):
+    """Stub ``os.replace`` with one that records how many calls onto the same
+    destination were in flight at once. The sleep holds each call open long
+    enough that unserialised threads are certain to meet inside it."""
+    import threading
+    import time
+
+    real = os.replace
+    guard = threading.Lock()
+    state = {"now": 0, "peak": 0}
+
+    def probe(a, b):
+        with guard:
+            state["now"] += 1
+            state["peak"] = max(state["peak"], state["now"])
+        try:
+            time.sleep(0.005)
+            return real(a, b)
+        finally:
+            with guard:
+                state["now"] -= 1
+
+    monkeypatch.setattr(atomic.os, "replace", probe)
+    return state
+
+
+def _replace_from_threads(tmp_path, n=16):
+    import threading
+
+    dest = tmp_path / "doc.json"
+    errors = []
+    start = threading.Barrier(n)
+
+    def write(i):
+        try:
+            with atomic.scratch(dest) as tmp:
+                tmp.write_text(str(i), encoding="utf-8")
+                start.wait(10)
+                atomic.replace(tmp, dest)
+        except Exception as exc:  # noqa: BLE001 - the test counts them
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=write, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    return dest, errors
+
+
+def test_replaces_onto_one_destination_never_overlap(tmp_path, monkeypatch):
+    """Sweep 497592a6: 100 threads of one process replacing one file met inside
+    ``MoveFileEx`` and the losers ran out of retries (25 of 30 runs raised).
+    Within a process the replaces onto one path are serialised."""
+    state = _overlap_probe(monkeypatch)
+    dest, errors = _replace_from_threads(tmp_path)
+    assert errors == []
+    assert state["peak"] == 1
+    assert dest.read_text(encoding="utf-8").isdigit()
+
+
+def test_the_probe_sees_the_overlap_the_lock_removes(tmp_path, monkeypatch):
+    """The comparison: the same threads with the lock taken away do overlap,
+    so the test above measures the lock and not a probe too slow to notice."""
+    import contextlib
+
+    state = _overlap_probe(monkeypatch)
+    monkeypatch.setattr(atomic, "_dest_lock", lambda _dest: contextlib.nullcontext())
+    _replace_from_threads(tmp_path)
+    assert state["peak"] > 1
+
+
+def test_the_backoff_sleep_is_taken_outside_the_lock(tmp_path, monkeypatch):
+    """A writer waiting out a holder must not keep its stripe locked: the other
+    destinations that hash to it would wait for a holder they do not have."""
+    dest = tmp_path / "doc.yaml"
+    src = tmp_path / "doc.tmp"
+    src.write_text("new", encoding="utf-8")
+    real = os.replace
+    state = {"left": 2}
+    held = []
+
+    def flaky(a, b):
+        if state["left"] > 0:
+            state["left"] -= 1
+            raise _perm(5)
+        return real(a, b)
+
+    lock = atomic._dest_lock(dest)
+    monkeypatch.setattr(atomic.os, "replace", flaky)
+    monkeypatch.setattr(atomic.time, "sleep", lambda _s: held.append(lock.locked()))
+
+    atomic.replace(src, dest)
+
+    assert held == [False, False]
+    assert not lock.locked()
+    assert dest.read_text(encoding="utf-8") == "new"
+
+
+def test_one_destination_spelled_two_ways_is_one_lock(tmp_path):
+    """The key is the normalised absolute path: a relative spelling with a
+    ``..`` in it, and on Windows a change of case or separator, is the same
+    file and so the same lock."""
+    dest = tmp_path / "sub" / "doc.json"
+    other = tmp_path / "sub" / "x" / ".." / "doc.json"
+    assert atomic._dest_lock(dest) is atomic._dest_lock(str(other))
+    if WINDOWS:
+        assert atomic._dest_lock(dest) is atomic._dest_lock(str(dest).upper().replace("\\", "/"))
+
+
+@windows_only
+def test_many_threads_replacing_one_file_for_real_do_not_raise(tmp_path):
+    """The sweep's shape against the real syscall: 100 writers, one file."""
+    import threading
+
+    dest = tmp_path / "start-failure.json"
+    errors = []
+
+    def write(i):
+        try:
+            with atomic.scratch(dest) as tmp:
+                tmp.write_text(str(i), encoding="utf-8")
+                atomic.replace(tmp, dest)
+        except Exception as exc:  # noqa: BLE001 - the test counts them
+            errors.append(repr(exc))
+
+    threads = [threading.Thread(target=write, args=(i,)) for i in range(100)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert errors == []
+    assert not list(tmp_path.glob("*.tmp"))
