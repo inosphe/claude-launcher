@@ -128,6 +128,8 @@ AW_VERIFY = "verifying"
 #: A task that called a procedure (``flow_call``, doc 2.12): it is active
 #: again, with the call's result, when the callee's nested run finishes.
 AW_CALL = "calling"
+#: An ``await`` node waiting on ``invoke async`` handles (docs 2.17.1).
+AW_AWAIT = "awaiting"
 
 #: Hold kinds (``state["approvals"]``). ``monitor_violation`` holds the whole
 #: run; the others hold one instance.
@@ -1714,9 +1716,10 @@ def _complete(r: Run, iid: str, outcome: str, value: Any, handled: bool = False)
         r.state["result"][key] = {"outcome": outcome, "value": value}
         for sid in _result_scopes(r, inst.get("parent")):
             r.inst[sid].setdefault("results", {})[key] = {"outcome": outcome, "value": value}
-        if node.bind:
+        if node.bind and not (node.type == ir.T_INVOKE and node.get("async")):
             # the node's own value, before ensures (doc 4.2): the variable
-            # keeps the shape the node returns
+            # keeps the shape the node returns. An async invoke's variable is
+            # its callee's result, written when that arrives (2.17.1).
             r.state.setdefault("data", {})[node.bind] = own
             r.emit("bound", node=node.id, instance=iid, var=node.bind)
         # doc 4.5: the outcome is final -> do (at leave). A failing effect
@@ -1907,9 +1910,7 @@ def _release_holds(r: Run, iid: str) -> None:
                 r.nested_aborts.append(dict(d["nested"]))
     for c in r.state.get("calls", {}).values():
         if c.get("instance") == iid and c.get("status") == CALL_OPEN:
-            c["status"] = "cancelled"
-            c["finished"] = store_mod.utcnow()
-            r.nested_aborts.append(dict(c["nested"]))
+            _cancel_call(r, c, "the calling node or block was left")
     r.state["approvals"] = [a for a in r.state.get("approvals", []) if a.get("instance") != iid]
     for rec in (r.state.get("asks") or {}).values():
         if rec.get("instance") == iid and rec.get("status") == "open":
@@ -3714,6 +3715,7 @@ def report(node: Optional[str], outcome: str = ir.OUTCOME_OK, value: Any = None,
         _require_progress(r)
         if by is None:
             _require_no_move_request(r)
+            _require_no_preempt(r)
         iid = _task_for_report(r, node)
         _report_task(r, iid, outcome, value, text, by, verify_runner, now, job)
         if by is not None:
@@ -3889,6 +3891,8 @@ def _select_check(r: Run, node: Optional[str], option: str, *, caller: str, who:
         person = caller == CALLER_USER
     if not person:
         _require_no_move_request(r)
+        if caller != CALLER_PARENT:
+            _require_no_preempt(r)
     if caller == CALLER_PARENT and gate_authority(r.state, who) != CALLER_PARENT:
         # the parent's hand is the one grant an agent-side caller has;
         # check it here too, so a caller that names the wrong hand is
@@ -4303,6 +4307,7 @@ def fork(group: Optional[str], with_: Optional[Dict[str, Any]] = None, *,
     def op(r: Run) -> None:
         _require_progress(r)
         _require_no_move_request(r)
+        _require_no_preempt(r)
         groups = [iid for iid, inst in r.inst.items()
                   if r.chart.node(inst["node"]).type == ir.T_GROUP]
         if group and group in groups:
@@ -4409,6 +4414,8 @@ FORK_FALLBACK = "fallback"
 #: dashboard's sub procedure picker, claunch-8t5r0.4).
 CALL_BY_AGENT = "agent"
 CALL_BY_USER = "user"
+#: A call the engine itself issued for an ``invoke`` node (docs 2.17.1).
+CALL_BY_ENGINE = "engine"
 
 
 def _call_target(procedure: str, cwd: str):
@@ -4590,6 +4597,77 @@ def _pack_calls(r: Run) -> List[str]:
     return names
 
 
+def _open_call(r: Run, iid: str, tnode: ir.Node, procedure: str, chart: ir.Chart,
+               pack: Any, params: Dict[str, Any], *, forked: bool, by: str,
+               queue_max: Any = None, extra: Optional[Dict[str, Any]] = None
+               ) -> Tuple[Dict[str, Any], Optional[Tuple[Any, Any, Any]]]:
+    """Open a call of ``procedure`` from instance ``iid`` (a calling task or
+    an ``invoke`` node, docs 2.12 / 2.17.1): the call record, the nested run
+    ``<scope>~c<n>`` started from a copy of the run's data, the instance
+    waiting ``calling``. Returns the record and, when the callee already
+    finished on entry, its ``(status, outcome, value)`` for the caller to
+    deliver with :func:`_call_result`."""
+    # the session that drives the calling run drives the callee: the
+    # driver, or in a session-delegated nested run its assigned child
+    driver = acting_session(r.state)
+    if not driver and r.state.get("parent"):
+        raise FlowError(f"call {procedure!r}: no session drives this nested run yet, "
+                        f"so nobody could drive the callee")
+    chain = _call_chain(r.state)
+    calls = r.state.setdefault("calls", {})
+    cid = f"c{len(calls) + 1}"
+    sub = call_scope(r.store.scope, cid)
+    returns = json.loads(json.dumps(chart.returns or {ir.OUTCOME_OK: {}}))
+    rec: Dict[str, Any] = {
+        "id": cid, "instance": iid, "node": tnode.id,
+        "label": shown_label(r.chart, tnode), "procedure": procedure,
+        "with": params, "status": CALL_OPEN, "started": store_mod.utcnow(),
+        "finished": None, "nested": {"cwd": str(r.store.cwd), "scope": sub},
+        "returns": returns, "source": chart.source,
+        "mode": CALL_MODE_FORK if forked else CALL_MODE_INLINE,
+        "driver": driver, "by": by,
+    }
+    if pack is not None:
+        rec["pack"] = pack.id
+    if queue_max is not None:
+        rec["queue_max"] = float(queue_max)
+    if extra:
+        rec.update(extra)
+    if forked:
+        # Until the daemon decides, the callee has no driver, so nobody
+        # drives it twice. ``queued_ts`` is the FIFO key of the fork pool.
+        rec["fork"] = {"status": FORK_QUEUED, "queued_at": store_mod.utcnow(),
+                       "queued_ts": r.now}
+    calls[cid] = rec
+    frame = r.inst[iid]["frame"]
+    frame.pop("call_result", None)
+    frame["call"] = cid
+    r.inst[iid]["await"] = AW_CALL
+    r.emit("call_started", node=tnode.id, instance=iid, call=cid, procedure=procedure,
+           scope=sub, params=params, mode=rec["mode"], by=by,
+           **({"handle": rec["handle"]} if rec.get("handle") else {}))
+    link = {"cwd": str(r.store.cwd), "scope": r.store.scope, "call": cid,
+            "run": r.state.get("run_id"), "chain": chain + [procedure]}
+    st = RunStore(str(r.store.cwd), sub)
+    data = json.loads(json.dumps(r.state.get("data") or {}, default=str))
+    with st.lock():
+        if st.exists():
+            _abort_nested({"cwd": str(st.cwd), "scope": sub}, locked=True)
+            st.archive()
+        elif st.chart_path.exists():
+            st.chart_path.unlink()
+        child = _new_run(st, chart, params=params, data=data, caps=r.state.get("caps"),
+                         driver="" if forked else driver, now=r.now, parent=link)
+        done = child.state.get("status") in FINISHED_STATUSES
+        if done:
+            child.state["delivered"] = True  # applied by the caller, in this lock
+        child.save()
+        child.after = []
+        result = (child.state.get("status"), child.state.get("outcome"),
+                  child.state.get("value"))
+    return rec, (result if done else None)
+
+
 def call(procedure: str, node: Optional[str] = None, with_: Optional[Dict[str, Any]] = None,
          *, cwd: Optional[str] = None, scope: Optional[str] = None,
          now: Optional[float] = None, mode: Optional[str] = None,
@@ -4632,6 +4710,7 @@ def call(procedure: str, node: Optional[str] = None, with_: Optional[Dict[str, A
     def op(r: Run) -> None:
         _require_progress(r)
         _require_no_move_request(r)
+        _require_no_preempt(r)
         iid = _find(r, node, (AW_TASK,), "task")
         tnode = r.node_of(iid)
         allowed = tnode.get("calls") or []
@@ -4662,67 +4741,19 @@ def call(procedure: str, node: Optional[str] = None, with_: Optional[Dict[str, A
             raise FlowError(f"call {procedure!r}: block parameter(s) {', '.join(blocks)} "
                             f"need a call site; a dynamic call has none")
         params = _validate_params(chart, with_)
-        # the session that drives the calling run drives the callee: the
-        # driver, or in a session-delegated nested run its assigned child
-        driver = acting_session(r.state)
-        if not driver and r.state.get("parent"):
-            raise FlowError(f"call {procedure!r}: no session drives this nested run yet, "
-                            f"so nobody could drive the callee")
-        calls = r.state.setdefault("calls", {})
-        cid = f"c{len(calls) + 1}"
-        sub = call_scope(r.store.scope, cid)
-        returns = json.loads(json.dumps(chart.returns or {ir.OUTCOME_OK: {}}))
         # Fork when both ends agree (docs 2.12.2): the caller declares
-        # fork_calls and the callee forkable. Until the daemon decides, the
-        # callee has no driver, so nobody drives it twice.
+        # fork_calls and the callee forkable.
         forked = (mode == CALL_MODE_AUTO and bool(tnode.get("fork_calls"))
                   and bool((chart.meta or {}).get("forkable")))
-        rec: Dict[str, Any] = {
-            "id": cid, "instance": iid, "node": tnode.id,
-            "label": shown_label(r.chart, tnode), "procedure": procedure,
-            "with": params, "status": CALL_OPEN, "started": store_mod.utcnow(),
-            "finished": None, "nested": {"cwd": str(r.store.cwd), "scope": sub},
-            "returns": returns, "source": chart.source,
-            "mode": CALL_MODE_FORK if forked else CALL_MODE_INLINE,
-            "driver": driver, "by": by,
-        }
-        if pack is not None:
-            rec["pack"] = pack.id
-        if forked:
-            rec["fork"] = {"status": FORK_QUEUED, "queued_at": store_mod.utcnow()}
-        calls[cid] = rec
-        frame = r.inst[iid]["frame"]
-        frame.pop("call_result", None)
-        frame["call"] = cid
-        r.inst[iid]["await"] = AW_CALL
-        r.emit("call_started", node=tnode.id, instance=iid, call=cid, procedure=procedure,
-               scope=sub, params=params, mode=rec["mode"], by=by)
-        link = {"cwd": str(r.store.cwd), "scope": r.store.scope, "call": cid,
-                "run": r.state.get("run_id"), "chain": chain + [procedure]}
-        st = RunStore(str(r.store.cwd), sub)
-        data = json.loads(json.dumps(r.state.get("data") or {}, default=str))
-        with st.lock():
-            if st.exists():
-                _abort_nested({"cwd": str(st.cwd), "scope": sub}, locked=True)
-                st.archive()
-            elif st.chart_path.exists():
-                st.chart_path.unlink()
-            child = _new_run(st, chart, params=params, data=data, caps=r.state.get("caps"),
-                             driver="" if forked else driver, now=r.now, parent=link)
-            done = child.state.get("status") in FINISHED_STATUSES
-            if done:
-                child.state["delivered"] = True  # applied below, in this lock
-            child.save()
-            child.after = []
-            result = (child.state.get("status"), child.state.get("outcome"),
-                      child.state.get("value"))
-        out.update({"call": cid, "instance": iid, "procedure": procedure, "scope": sub,
-                    "mode": rec["mode"]})
+        rec, done = _open_call(r, iid, tnode, procedure, chart, pack, params,
+                               forked=forked, by=by, queue_max=tnode.get("queue_max"))
+        out.update({"call": rec["id"], "instance": iid, "procedure": procedure,
+                    "scope": rec["nested"]["scope"], "mode": rec["mode"]})
         if forked:
             out["fork"] = ("queued: the daemon quick-forks this session to drive the "
                            "callee, or hands it back to you (inline) and says why")
-        if done:
-            _call_result(r, rec, *result)
+        if done is not None:
+            _call_result(r, rec, *done)
     _mutate(cwd, scope, now, op)
     payload = status(cwd=cwd, scope=scope, now=now, tick=False)
     payload["called"] = out
@@ -4750,6 +4781,9 @@ def _call_result(r: Run, rec: Dict[str, Any], status_: Optional[str], outcome: A
                 "finished": store_mod.utcnow(), "outcome": outcome, "value": value})
     r.emit("call_returned", call=rec["id"], node=rec["node"], instance=rec["instance"],
            procedure=rec["procedure"], outcome=outcome)
+    if rec.get("by") == CALL_BY_ENGINE:
+        _invoke_returned(r, rec, outcome, value)
+        return
     inst = r.inst.get(rec["instance"])
     if inst is None or inst.get("await") != AW_CALL or inst["frame"].get("call") != rec["id"]:
         return
@@ -4795,6 +4829,7 @@ def call_forked(call_id: str, copy: str, *, cwd: Optional[str] = None,
         r.emit("call_forked", call=call_id, node=rec.get("node"), procedure=rec.get("procedure"),
                session=copy)
         out.update(rec)
+        _invoke_release(r, rec)
     _mutate(cwd, scope, now, op)
     _set_callee_driver(out, copy)
     return out
@@ -4821,6 +4856,11 @@ def call_fork_fallback(call_id: str, cause: str, *, cwd: Optional[str] = None,
         rec["mode"] = CALL_MODE_INLINE
         rec["fallback"] = {"cause": str(cause or ""), "at": fork["at"],
                            **({"fork_session": was} if was else {})}
+        if rec.get("handle") and rec.get("instance") == rec.get("owner"):
+            # an async invoke already left its node (it forked, or waited in
+            # the pool): the driver drives the callee first, where it stands
+            # now, and the main path waits for it (d-async-fallback, 4.1)
+            rec["preempt"] = True
         r.emit("fallback", cause=f"fork call refused: {cause}", route="inline",
                decision="call", call=call_id, node=rec.get("node"),
                procedure=rec.get("procedure"))
@@ -4829,6 +4869,381 @@ def call_fork_fallback(call_id: str, cause: str, *, cwd: Optional[str] = None,
     _mutate(cwd, scope, now, op)
     _set_callee_driver(out, str(out.get("driver") or ""))
     return out
+
+
+# -- invoke / await (docs 2.17.1, claunch-az237.11.1) --------------------------
+
+
+def _invoke_result(rec: Dict[str, Any], outcome: str, value: Any) -> Tuple[str, Any]:
+    """The invoke node's own result for its callee's ``(outcome, value)``:
+    ``fail: value`` (the default) turns a non-ok callee into ``ok`` with
+    ``{ok: false, reason}``; ``fail: raise`` passes the outcome on."""
+    if outcome == ir.OUTCOME_OK:
+        return outcome, value
+    if rec.get("fail") == ir.INVOKE_FAIL_RAISE:
+        return outcome, value
+    reason = value.get("reason") if isinstance(value, dict) else None
+    return ir.OUTCOME_OK, {"ok": False,
+                           "reason": str(reason or f"the callee ended {outcome}")}
+
+
+def _cancel_call(r: Run, rec: Dict[str, Any], why: str) -> None:
+    """End an open call without its result: the callee run is aborted with
+    the save, a running fork copy is asked to stop (the clock ends it), and
+    ``call_cancelled`` is journaled."""
+    if rec.get("status") != CALL_OPEN:
+        return
+    rec["status"] = "cancelled"
+    rec["finished"] = store_mod.utcnow()
+    r.nested_aborts.append(dict(rec["nested"]))
+    fork = rec.get("fork") or {}
+    if fork.get("status") == FORK_RUNNING and fork.get("session"):
+        fork["stop"] = "requested"
+    rec.pop("preempt", None)
+    r.emit("call_cancelled", call=rec.get("id"), node=rec.get("node"),
+           procedure=rec.get("procedure"), why=why,
+           **({"handle": rec["handle"]} if rec.get("handle") else {}))
+
+
+def _en_invoke(r: Run, iid: str, node: ir.Node) -> None:
+    """The engine calls ``procedure`` itself (docs 2.17.1). Synchronous: the
+    node waits ``calling`` and ends with the callee's result. ``async``: the
+    node ends as soon as the fork stands (or waits in the session's fork
+    pool) and leaves the handle with its block; a callee that runs inline --
+    a non-forkable procedure, ``mode: inline``, or a fork the daemon
+    refuses -- runs here first, like a synchronous call (d-async-fallback)."""
+    procedure = str(node.get("procedure") or "")
+    handle = node.get("async")
+    owner = r.inst[iid].get("parent")
+    if not acting_session(r.state) and r.state.get("parent"):
+        # a callee whose own call still waits for its fork has no driver
+        # yet: the invoke waits for one (the copy, or the driver after a
+        # fallback) and starts on the next tick (_tick_time)
+        r.inst[iid]["await"] = AW_CALL
+        r.inst[iid]["frame"]["no_driver"] = True
+        r.emit("waiting", node=node.id, instance=iid, kind="invoke_driver",
+               procedure=procedure)
+        return
+
+    def refused(reason: str) -> None:
+        rec = {"fail": node.get("fail"), "id": None}
+        outcome, value = _invoke_result(rec, ir.OUTCOME_FAIL, {"reason": reason})
+        r.emit("invoke_refused", node=node.id, instance=iid, procedure=procedure,
+               reason=reason)
+        if outcome == ir.OUTCOME_OK:
+            # passed on as an empty ok: kept so the rail and a notification
+            # show it, like a callee's failure (DECISION C)
+            refs = r.state.setdefault("invoke_refusals", {})
+            rid = f"r{len(refs) + 1}"
+            refs[rid] = {"id": rid, "node": node.id, "procedure": procedure,
+                         "handle": handle, "finished": store_mod.utcnow(),
+                         "masked_fail": {"outcome": ir.OUTCOME_FAIL, "reason": reason,
+                                         "at": store_mod.utcnow(), "notified": False}}
+        if handle and owner in r.inst:
+            r.inst[owner]["frame"].setdefault("handle_results", {})[handle] = {
+                "outcome": outcome, "value": value}
+            if node.bind and outcome == ir.OUTCOME_OK:
+                r.state.setdefault("data", {})[node.bind] = value
+            _complete(r, iid, ir.OUTCOME_OK, {"handle": handle, "call": None})
+            return
+        _complete(r, iid, outcome, value)
+
+    try:
+        params_in = _values(r, iid, node.get("with_") or {})
+    except expr_mod.ExprError as exc:
+        refused(f"invoke {procedure}: with: {exc}")
+        return
+    try:
+        chart, pack = _call_target(procedure, str(r.store.cwd))
+        if chart.kind != ir.KIND_PROCEDURE:
+            raise FlowError(f"{chart.name} is a {chart.kind}, not a procedure")
+        blocks = [k for k, d in (chart.params or {}).items()
+                  if (d or {}).get("type") == "block"]
+        if blocks:
+            raise FlowError(f"block parameter(s) {', '.join(blocks)} need a call site")
+        chain = _call_chain(r.state)
+        if procedure in chain:
+            raise FlowError(f"recursive call: {' -> '.join(chain + [procedure])}")
+        if len(chain) >= CALL_DEPTH_MAX:
+            raise FlowError(f"call depth {CALL_DEPTH_MAX} reached ({' -> '.join(chain)})")
+        if pack is not None or (chart.meta or {}).get("filter_roles"):
+            why = role_refusal(chart, pack, _held_for(str(r.store.cwd), r.store.scope,
+                                                      chart, pack, None))
+            if why:
+                raise FlowError(why)
+        params = _validate_params(chart, params_in)
+    except FlowError as exc:
+        refused(f"invoke {procedure}: {exc}")
+        return
+    except Exception as exc:  # noqa: BLE001 - a lookup or compile error refuses it
+        refused(f"invoke {procedure}: {exc}")
+        return
+    mode = node.get("mode") or "auto"
+    forkable = bool((chart.meta or {}).get("forkable"))
+    forked = mode in ("auto", "fork") and forkable
+    extra: Dict[str, Any] = {"fail": node.get("fail") or ir.INVOKE_FAIL_VALUE}
+    if handle:
+        extra.update({"handle": handle, "owner": owner})
+    try:
+        rec, done = _open_call(r, iid, node, procedure, chart, pack, params, forked=forked,
+                               by=CALL_BY_ENGINE, queue_max=node.get("queue_max"), extra=extra)
+    except FlowError as exc:
+        refused(f"invoke {procedure}: {exc}")
+        return
+    if mode == "fork" and not forkable:
+        cause = f"procedure {procedure} is not forkable"
+        rec["fallback"] = {"cause": cause, "at": store_mod.utcnow()}
+        r.emit("fallback", cause=f"fork call refused: {cause}", route="inline",
+               decision="call", call=rec["id"], node=node.id, procedure=procedure)
+    if done is not None:
+        _call_result(r, rec, *done)
+
+
+def _invoke_release(r: Run, rec: Dict[str, Any]) -> None:
+    """An async invoke whose fork stands (or waits in the fork pool) ends its
+    node now: the open call moves to the block, which owns the handle until
+    an ``await`` closes it or the block is left (cancelled)."""
+    iid = rec.get("instance")
+    inst = r.inst.get(iid) if iid else None
+    owner = rec.get("owner")
+    if not rec.get("handle") or inst is None or inst.get("await") != AW_CALL \
+            or inst["frame"].get("call") != rec.get("id") or owner not in r.inst:
+        return
+    r.inst[owner]["frame"].setdefault("handles", {})[rec["handle"]] = rec["id"]
+    rec["instance"] = owner
+    inst["frame"].pop("call", None)
+    r.emit("invoke_async", node=rec.get("node"), instance=iid, call=rec["id"],
+           handle=rec["handle"], fork=(rec.get("fork") or {}).get("status"))
+    _complete(r, iid, ir.OUTCOME_OK, {"handle": rec["handle"], "call": rec["id"]})
+
+
+def _invoke_returned(r: Run, rec: Dict[str, Any], outcome: str, value: Any) -> None:
+    """An engine call's callee finished: the invoke node ends with the result
+    (synchronous, or async that ran inline) or the handle settles and wakes
+    its ``await``."""
+    mo, mv = _invoke_result(rec, outcome, value)
+    rec["result"] = {"outcome": mo, "value": mv}
+    rec.pop("preempt", None)
+    if outcome != ir.OUTCOME_OK and rec.get("fail") != ir.INVOKE_FAIL_RAISE:
+        # shown on the session rail and sent once as a notification by the
+        # clock: an empty ok must not hide the failure (DECISION C)
+        rec["masked_fail"] = {"outcome": outcome, "reason": mv.get("reason"),
+                              "at": store_mod.utcnow(), "notified": False}
+    node = r.chart.node(rec["node"]) if rec.get("node") in r.chart.nodes else None
+    iid = rec.get("instance")
+    inst = r.inst.get(iid) if iid else None
+    if inst is not None and inst.get("await") == AW_CALL \
+            and inst["frame"].get("call") == rec.get("id"):
+        inst["frame"].pop("call", None)
+        if rec.get("handle"):
+            owner = rec.get("owner")
+            if owner in r.inst:
+                r.inst[owner]["frame"].setdefault("handles", {})[rec["handle"]] = rec["id"]
+                rec["instance"] = owner
+            if node is not None and node.bind and mo == ir.OUTCOME_OK:
+                r.state.setdefault("data", {})[node.bind] = mv
+                r.emit("bound", node=node.id, instance=iid, var=node.bind)
+            _complete(r, iid, ir.OUTCOME_OK, {"handle": rec["handle"], "call": rec["id"]})
+            return
+        _complete(r, iid, mo, mv)
+        return
+    if rec.get("handle"):
+        if node is not None and node.bind and mo == ir.OUTCOME_OK:
+            r.state.setdefault("data", {})[node.bind] = mv
+            r.emit("bound", node=node.id, instance=rec.get("owner"), var=node.bind)
+        for aid in sorted(r.inst, key=lambda k: int(k.rsplit("@", 1)[1])):
+            ainst = r.inst.get(aid)
+            if ainst and ainst.get("await") == AW_AWAIT \
+                    and ainst.get("parent") == rec.get("owner") \
+                    and rec["handle"] in (r.chart.node(ainst["node"]).get("of") or []):
+                _await_check(r, aid)
+
+
+def _handle_result(r: Run, owner: Optional[str], name: str) -> Optional[Dict[str, Any]]:
+    """``{outcome, value}`` of a handle once it settled, else None."""
+    frame = (r.inst.get(owner) or {}).get("frame") or {} if owner else {}
+    early = (frame.get("handle_results") or {}).get(name)
+    if early is not None:
+        return early
+    cid = (frame.get("handles") or {}).get(name)
+    rec = (r.state.get("calls") or {}).get(cid) if cid else None
+    if rec is None:
+        return {"outcome": ir.OUTCOME_FAIL,
+                "value": {"reason": f"handle {name} was not started"}}
+    if rec.get("status") == CALL_OPEN:
+        return None
+    if rec.get("result") is not None:
+        return rec["result"]
+    return {"outcome": "cancelled" if rec.get("status") == "cancelled" else
+            str(rec.get("outcome") or ir.OUTCOME_FAIL), "value": rec.get("value")}
+
+
+def _awaited_by(r: Run, rec: Dict[str, Any]) -> Optional[str]:
+    """The await node in the handle's block that names it (None when none
+    stands in the chart -- the compiler refuses that, 2.17.1)."""
+    owner = rec.get("owner")
+    if owner not in r.inst:
+        return None
+    for child in r.chart.children(r.inst[owner]["node"]):
+        cn = r.chart.node(child)
+        if cn.type == ir.T_AWAIT and rec.get("handle") in (cn.get("of") or []):
+            return cn.id
+    return None
+
+
+def _await_open(r: Run, iid: str) -> List[Dict[str, Any]]:
+    """The still open calls behind an await's handles."""
+    node = r.node_of(iid)
+    owner = r.inst[iid].get("parent")
+    frame = (r.inst.get(owner) or {}).get("frame") or {}
+    out = []
+    for name in node.get("of") or []:
+        cid = (frame.get("handles") or {}).get(name)
+        rec = (r.state.get("calls") or {}).get(cid) if cid else None
+        if rec is not None and rec.get("status") == CALL_OPEN:
+            out.append(rec)
+    return out
+
+
+def _await_check(r: Run, iid: str) -> bool:
+    """Settle an await whose handles say enough (its ``settle`` set, the same
+    rules as ``par``). The handles left open by a decided race/any/quorum
+    are cancelled: an await closes every handle it names."""
+    inst = r.inst.get(iid)
+    if inst is None or inst.get("await") != AW_AWAIT:
+        return False
+    node = r.node_of(iid)
+    owner = inst.get("parent")
+    names = list(node.get("of") or [])
+    frame = inst["frame"]
+    seen: List[str] = frame.setdefault("seen", [])
+    results = frame.setdefault("results", {})
+    decided = None
+    for name in names:
+        if name in seen:
+            continue
+        res = _handle_result(r, owner, name)
+        if res is None:
+            continue
+        seen.append(name)
+        results[name] = res
+        decided = _settle(str(node.get("settle") or ir.SETTLE_ALL_SETTLED), names, results, name)
+        if decided is not None:
+            break
+    if decided is None:
+        return False
+    for rec in _await_open(r, iid):
+        _cancel_call(r, rec, f"await settled ({node.get('settle')})")
+    r.emit("awaited", node=node.id, instance=iid, handles=names, outcome=decided[0])
+    _complete(r, iid, decided[0], decided[1])
+    return True
+
+
+def _en_await(r: Run, iid: str, node: ir.Node) -> None:
+    inst = r.inst[iid]
+    inst["await"] = AW_AWAIT
+    if node.get("seconds") is not None:
+        inst["frame"]["due"] = r.now + float(node.get("seconds"))
+    r.emit("waiting", node=node.id, instance=iid, kind="await", handles=node.get("of"),
+           seconds=node.get("seconds"))
+    _await_check(r, iid)
+
+
+def _await_timeout(r: Run, iid: str) -> None:
+    node = r.node_of(iid)
+    pending = [n for n in node.get("of") or []
+               if n not in (r.inst[iid]["frame"].get("seen") or [])]
+    for rec in _await_open(r, iid):
+        _cancel_call(r, rec, "await timed out")
+    _complete(r, iid, ir.OUTCOME_TIMEOUT, {"seconds": node.get("seconds"), "pending": pending})
+
+
+def call_pool_waiting(call_id: str, why: str, *, cwd: Optional[str] = None,
+                      scope: Optional[str] = None, now: Optional[float] = None
+                      ) -> Dict[str, Any]:
+    """The daemon put fork-mode call ``call_id`` in its session's fork pool
+    queue (docs 2.17.1, DECISION A): recorded once on the fork; an async
+    invoke's node ends now and the main path goes on while it waits."""
+    out: Dict[str, Any] = {}
+
+    def op(r: Run) -> None:
+        rec = (r.state.get("calls") or {}).get(call_id)
+        if not rec or rec.get("status") != CALL_OPEN:
+            raise FlowError(f"call {call_id}: not open")
+        fork = rec.setdefault("fork", {})
+        if fork.get("status") != FORK_QUEUED:
+            raise FlowError(f"call {call_id}: fork is {fork.get('status')}, not queued")
+        if fork.get("pool_wait"):
+            return
+        fork["pool_wait"] = {"since": store_mod.utcnow(), "since_ts": r.now,
+                             "why": str(why or "")}
+        r.emit("call_pool_wait", call=call_id, node=rec.get("node"),
+               procedure=rec.get("procedure"), why=why)
+        _invoke_release(r, rec)
+        out.update(rec)
+    _mutate(cwd, scope, now, op)
+    return out
+
+
+def preempting_call(state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """An async invoke's call that fell back to inline after its node was
+    left: the driver drives it before anything else of the run."""
+    for rec in (state.get("calls") or {}).values():
+        if isinstance(rec, dict) and rec.get("status") == CALL_OPEN and rec.get("preempt"):
+            return rec
+    return None
+
+
+def _require_no_preempt(r: Run) -> None:
+    rec = preempting_call(r.state)
+    if rec is None:
+        return
+    raise FlowError(
+        f"call {rec['id']} ({rec.get('procedure')}, handle {rec.get('handle')!r}) could not "
+        f"run in a fork ({(rec.get('fallback') or {}).get('cause')}) and runs inline now: "
+        f"drive its run first with scope {rec['nested']['scope']!r} (flow_status / "
+        f"flow_report); this run goes on once it ends")
+
+
+def masked_failures(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Engine calls whose callee failed and whose invoke passed the failure on
+    as an empty ``ok`` (``fail: value``), newest last (DECISION C)."""
+    out = [rec for coll in ("calls", "invoke_refusals")
+           for rec in (state.get(coll) or {}).values()
+           if isinstance(rec, dict) and rec.get("masked_fail")]
+    return sorted(out, key=lambda rec: str(rec.get("finished") or ""))
+
+
+def masked_failures_unsent(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [rec for rec in masked_failures(state)
+            if not (rec.get("masked_fail") or {}).get("notified")]
+
+
+def masked_failure_notified(call_id: str, *, cwd: Optional[str] = None,
+                            scope: Optional[str] = None, now: Optional[float] = None) -> None:
+    """The clock sent the notification of a masked callee failure."""
+    def op(r: Run) -> None:
+        rec = (r.state.get("calls") or {}).get(call_id) \
+            or (r.state.get("invoke_refusals") or {}).get(call_id)
+        if rec and rec.get("masked_fail"):
+            rec["masked_fail"]["notified"] = True
+    _mutate(cwd, scope, now, op)
+
+
+def fork_stop_requested(state: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Cancelled calls whose fork copy was asked to stop and is not yet."""
+    return [rec for rec in (state.get("calls") or {}).values()
+            if isinstance(rec, dict) and rec.get("status") == "cancelled"
+            and (rec.get("fork") or {}).get("stop") == "requested"]
+
+
+def fork_stopped(call_id: str, *, cwd: Optional[str] = None, scope: Optional[str] = None,
+                 now: Optional[float] = None) -> None:
+    def op(r: Run) -> None:
+        rec = (r.state.get("calls") or {}).get(call_id)
+        if rec and (rec.get("fork") or {}).get("stop") == "requested":
+            rec["fork"]["stop"] = "sent"
+    _mutate(cwd, scope, now, op)
 
 
 OPEN_DELEGATION = ("pending", "queued", "running")
@@ -6924,6 +7339,20 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                 if _release_hold(r, iid, node):
                     fired = True
                     break
+            if inst.get("await") == AW_AWAIT and frame.get("due") is not None \
+                    and r.now >= frame["due"]:
+                _await_timeout(r, iid)
+                fired = True
+                break
+            if inst.get("await") == AW_CALL and frame.get("no_driver") \
+                    and acting_session(r.state):
+                # an invoke entered before this nested run had a driver (its
+                # call waited for a fork): it starts now (2.17.1)
+                frame.pop("no_driver", None)
+                inst["await"] = None
+                _en_invoke(r, iid, node)
+                fired = True
+                break
             if inst.get("await") == AW_WAIT and node.get("until") is not None:
                 if _until_step(r, iid, node):
                     fired = True
@@ -7194,6 +7623,9 @@ def quiescent(r: Run) -> bool:
                 or rec.get("notified") != rec.get("resolution"):
             return False
     if (r.chart.spec or {}).get("monitors"):
+        return False
+    if fork_calls_pending(state) or masked_failures_unsent(state) \
+            or fork_stop_requested(state):
         return False
     cols = state.get("collections") or {}
     if any(spec.get("watch") and spec.get("kind") == "queue"
@@ -7761,6 +8193,22 @@ def describe(r: Run) -> Dict[str, Any]:
                      **{k: (measured.get(c["id"]) or {}).get(k)
                         for k in ("verdict", "exit", "output", "measured_at")}}
                     for c in node.get("checks") or []]
+        elif aw == AW_AWAIT:
+            # an await on invoke-async handles (2.17.1): which are still open
+            seen = inst["frame"].get("seen") or []
+            waits.append({"instance": iid, "node": node.id, "kind": "await",
+                          "handles": list(node.get("of") or []),
+                          "settle": node.get("settle"), "seconds": node.get("seconds"),
+                          "due": inst["frame"].get("due"),
+                          "pending": [h for h in node.get("of") or [] if h not in seen]})
+        elif aw == AW_CALL and node.type == ir.T_INVOKE:
+            cid = inst["frame"].get("call")
+            rec = (s.get("calls") or {}).get(cid) or {}
+            waits.append({"instance": iid, "node": node.id, "kind": "invoke",
+                          "call": cid, "procedure": node.get("procedure"),
+                          "handle": node.get("async"),
+                          "fork": (rec.get("fork") or {}).get("status"),
+                          "scope": (rec.get("nested") or {}).get("scope")})
         elif aw == AW_PAUSE:
             waits.append({"instance": iid, "node": node.id, "kind": "pause",
                           "resume_at": inst["frame"].get("resume_at")})
@@ -7816,12 +8264,19 @@ def describe(r: Run) -> Dict[str, Any]:
                                          "status", "started", "finished")}
         entry["scope"] = rec["nested"]["scope"]
         entry["mode"] = rec.get("mode") or CALL_MODE_INLINE
-        for k in ("pack", "fork", "fallback", "by"):
-            if rec.get(k):
+        for k in ("pack", "fork", "fallback", "by", "handle", "preempt", "masked_fail",
+                  "queue_max"):
+            if rec.get(k) is not None and rec.get(k) is not False:
                 entry[k] = rec[k]
+        if rec.get("handle"):
+            entry["async"] = True
+            entry["awaited_by"] = _awaited_by(r, rec)
         if rec.get("status") != CALL_OPEN:
             entry["outcome"] = rec.get("outcome")
         calls.append(entry)
+    refusals = [dict(rec) for rec in (s.get("invoke_refusals") or {}).values()]
+    if refusals:
+        out["invoke_refusals"] = refusals
     out.update({
         "active": sorted(iid for iid, inst in r.inst.items() if inst.get("await")),
         "tasks": tasks, "choices": choices, "waits": waits,
@@ -10993,4 +11448,5 @@ _ENTER: Dict[str, Callable[[Run, str, ir.Node], None]] = {
     ir.T_CHOOSE: _en_choose, ir.T_LOOP: _en_loop, ir.T_PAR: _en_par,
     ir.T_TIMEOUT: _en_timeout, ir.T_TRY: _en_try, ir.T_GROUP: _en_group,
     ir.T_SCOPE: _en_scope, ir.T_CONTROL: _en_control,
+    ir.T_INVOKE: _en_invoke, ir.T_AWAIT: _en_await,
 }

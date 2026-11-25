@@ -958,7 +958,7 @@ def _node_exprs(chart: ir.Chart, node: ir.Node) -> List[Tuple[str, str, bool]]:
     elif node.type == ir.T_LOOP:
         add("loop guard", node.get("guard"))
         add("foreach in", node.get("items"))
-    elif node.type == ir.T_SCOPE:
+    elif node.type in (ir.T_SCOPE, ir.T_INVOKE):
         for k, v in (node.get("with_") or {}).items():
             if isinstance(v, dict):
                 add(f"with {k}", v.get("expr"))

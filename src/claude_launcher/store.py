@@ -1051,6 +1051,12 @@ DAEMON_DEFAULTS = {
     # number cannot be read, the member runs in the driver itself (the node's
     # next executor). Read live by the clock on every pass.
     "cflow2_fork_min_context": 100000,
+    # The fork pool ``quick_fork:<session>`` (3 running fork-mode calls per
+    # driver session, docs/cflow-v2.md 2.17.1): the seconds a fork-mode call
+    # (an ``invoke`` or a task's ``fork_calls``) waits for a free place before
+    # it runs inline at its call site. A call's own ``queue_max`` may only
+    # shorten it. Read live by the clock on every pass.
+    "cflow2_fork_queue_max": 600.0,
     # claunch reposync (claunch-dh73y): "ask" -- a sync that pushes to the
     # shared remote waits for a person (a y/N prompt at the user's own
     # terminal, the web UI's approval card for an agent session); "auto" --

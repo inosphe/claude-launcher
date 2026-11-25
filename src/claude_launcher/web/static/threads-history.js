@@ -65,6 +65,11 @@
     // {tid, seq, mid, until}: the ask a jump shows; renders re-scroll to it
     // until the deadline (claunch-8a47v).
     pin: null,
+    // {id, mid}: the message the address names (claunch-6t2m1.1.1). Set by
+    // open() from the fourth hash segment, cleared when the address names no
+    // message. `jumpMiss` holds the mid the read range could not reach, so
+    // the page says so once instead of scrolling nowhere.
+    jump: null, jumpMiss: "",
   };
   // The sent drafts outlive the page (localStorage): a reload during the
   // window above draws them again. A draft is dropped when a read shows a
@@ -934,16 +939,59 @@
   function settlePin() {
     const pin = state.pin;
     if (!pin) return;
-    if (Date.now() > pin.until) { state.pin = null; return; }
-    if (typeof document === "undefined" || !document.querySelector) return;
-    const box = document.querySelector(".thh-detail .thh-msgs");
+    const box = (typeof document !== "undefined" && document.querySelector)
+      ? document.querySelector(".thh-detail .thh-msgs") : null;
+    // The mark ends with the pin (claunch-8a47v.1): without this the outline
+    // stayed on the card until the page drew a different conversation.
+    if (Date.now() > pin.until) {
+      state.pin = null;
+      if (box && box.querySelectorAll) {
+        for (const r of box.querySelectorAll(".th-jump-hit")) r.classList.remove("th-jump-hit");
+      }
+      return;
+    }
     if (!box || !box.querySelectorAll) return;
     const hit = [...box.querySelectorAll(".thh-msg")].find((r) =>
       (pin.mid && r.dataset && r.dataset.mid === pin.mid)
       || (pin.seq && r.dataset && Number(r.dataset.seq) === pin.seq));
     if (!hit) return;   // not drawn yet: a later render tries again
     if (typeof hit.scrollIntoView === "function") hit.scrollIntoView({ block: "center" });
+    for (const r of box.querySelectorAll(".th-jump-hit")) {
+      if (r !== hit) r.classList.remove("th-jump-hit");
+    }
     hit.classList.add("th-jump-hit");
+  }
+
+  /* Whether the pages read so far hold message `mid`. */
+  function hasMessage(d, mid) {
+    return !!(d && (d.messages || []).some((m) => m && m.id && String(m.id).toLowerCase() === mid));
+  }
+
+  /* Show the message the address names (claunch-6t2m1.1.1). The conversation
+     is read from its end, so the named message is often above the first page:
+     read up while it is not there, then scroll to it and mark it for a moment
+     with the same pin an ask jump uses. The bound matches jumpToAsk's (20
+     pages). A message the thread's read range cannot reach says so instead of
+     leaving the reader at the top with no explanation. */
+  async function applyJump() {
+    const j = state.jump;
+    if (!j || !j.mid) return;
+    const d = state.detail;
+    if (!d || !d.thread || d.thread.id !== j.id) return;   // nothing drawn to jump in
+    for (let i = 0; i < 20 && !hasMessage(state.detail, j.mid); i++) {
+      if (!state.detail.has_older) break;
+      await loadOlderDetail();
+      if (!state.open || state.jump !== j) return;   // the address moved meanwhile
+    }
+    if (!state.open || state.jump !== j) return;
+    if (!hasMessage(state.detail, j.mid)) {
+      state.jumpMiss = j.mid;
+      render();
+      return;
+    }
+    state.jumpMiss = "";
+    pinAsk(j.id, 0, j.mid);
+    render();
   }
 
   /* The list panel grows a page at a time as it is scrolled (claunch-jfb6u):
@@ -1138,6 +1186,15 @@
     for (const m of d.messages) msgs.append(message(m, t, tags, true));
     if (sent) msgs.append(sentMessage(sent));
     box.append(msgs);
+    // A reference that named a message this thread's read range does not hold
+    // says so once (claunch-6t2m1.1.1) -- the reader followed an address and
+    // would otherwise land at the top with no explanation. A message the read
+    // did reach scrolls instead; there is no note then.
+    if (state.jumpMiss && state.jump && state.jump.id === t.id
+        && state.jump.mid === state.jumpMiss) {
+      box.append(node("p", "wf-note thh-jump-miss",
+                      `이 메시지(${state.jumpMiss})는 읽어 온 범위에 없습니다 — 위의 「이전 메시지 더 보기」로 더 읽어 보세요.`));
+    }
     // The conversation is read from its end a page at a time (claunch-jfb6u):
     // the page before what is shown is one button away, or a scroll to the
     // top of this box.
@@ -1214,23 +1271,32 @@
     if (data.pages > 1) view.append(pager(data));
   }
 
-  function open(view, id) {
+  /* `msg` is the fourth segment of #/threads/tree/<th>/<m-id>
+     (claunch-6t2m1.1.1): the message the reader followed a reference to. Both
+     loads end having drawn the conversation, so the jump runs after them --
+     and a page opened a second time by the router keeps the same target,
+     which applyJump re-pins (the pin's own deadline bounds how long a reader
+     can be dragged back). */
+  function open(view, id, msg) {
     const next = isView(view) ? view : "tree";
     const listed = state.open && next !== "feed" && state.view !== "feed" && state.index;
     state.view = next;
     state.selected = next === "tree" ? (id || state.selected || "") : state.selected;
     state.open = true;
+    const mid = next === "tree" && msg ? String(msg).toLowerCase() : "";
+    state.jump = mid && state.selected ? {id: state.selected, mid} : null;
+    if (!mid) state.jumpMiss = "";
     startPoll();
     restoreSent();
     restoreDetail();
     if (listed) {
       // Same list, another thread or mode: only the right side changes.
       render();
-      loadDetail();
+      loadDetail().then(applyJump);
       return;
     }
     render();
-    load();
+    load().then(applyJump);
   }
 
   function stop() {

@@ -262,10 +262,19 @@ check("the detail query is not part of the page",
       ctx.parseHash("#/s/coder2?detail=coder3").name === "coder2",
       ctx.parseHash("#/s/coder2?detail=coder3"));
 check("the threads page carries its view mode and thread (claunch-zny1o)",
-      JSON.stringify(ctx.parseHash("#/threads")) === JSON.stringify({ page: "threads", view: "", id: "" }) &&
-      JSON.stringify(ctx.parseHash("#/threads/tree/th-1")) === JSON.stringify({ page: "threads", view: "tree", id: "th-1" }) &&
+      JSON.stringify(ctx.parseHash("#/threads")) === JSON.stringify({ page: "threads", view: "", id: "", msg: "" }) &&
+      JSON.stringify(ctx.parseHash("#/threads/tree/th-1")) ===
+        JSON.stringify({ page: "threads", view: "tree", id: "th-1", msg: "" }) &&
       ctx.parseHash("#/threads/newest").view === "newest",
       ctx.parseHash("#/threads/tree/th-1"));
+/* The fourth segment names a message (claunch-6t2m1.1.1): a reference link
+   lands on that message. Three segments keep naming no message, so every
+   address written before this still reads the way it did. */
+check("a thread address may name a message (claunch-6t2m1.1.1)",
+      JSON.stringify(ctx.parseHash("#/threads/tree/th-1/m-3a240cbb")) ===
+        JSON.stringify({ page: "threads", view: "tree", id: "th-1", msg: "m-3a240cbb" }) &&
+      ctx.parseHash("#/threads/tree/th-1").msg === "",
+      ctx.parseHash("#/threads/tree/th-1/m-3a240cbb"));
 check("no session page in the router",
       !["#/s/a/info", "#/s/a", "#/", "#/flows"].some((h) => ctx.parseHash(h).page === "session"));
 

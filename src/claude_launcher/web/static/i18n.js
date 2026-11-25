@@ -851,6 +851,10 @@
       en: "How long a cflow v2 run waits on its driver before the daemon types a re-nudge. With notice_delivery.kinds.cflow2_renudge.backoff set, this is the first wait only.",
       ko: "cflow v2 런이 구동 세션을 기다릴 때, 데몬이 재촉 블록을 입력하기까지의 대기 시간입니다. notice_delivery.kinds.cflow2_renudge.backoff가 설정되어 있으면 첫 대기에만 이 값을 씁니다.",
     },
+    "settings.reduceSettings.row.cflow2_fork_queue_max": {
+      en: "How long a fork-mode call waits for a free place in its session's fork pool (3 running forks) before it runs inline at its call site. A call's queue_max may only shorten it.",
+      ko: "fork 모드 호출이 세션의 fork 풀(실행 중 fork 3개)에서 자리를 기다리는 최대 시간입니다. 이 시간이 지나면 호출 자리에서 인라인으로 실행합니다. 호출의 queue_max는 이 값을 줄이기만 합니다.",
+    },
     "settings.reduceSettings.row.compaction.ctx_cooltime": {
       en: "At most one context size read per session in this many seconds.",
       ko: "세션당 이 초 수마다 컨텍스트 크기를 최대 한 번 읽습니다.",

@@ -344,6 +344,16 @@ def test_index_says_which_threads_have_unanswered_asks(tmp_path):
         ix = {t["id"]: t for t in (await req("GET", "/api/threads/index"))["threads"]}
         assert ix[one]["open_asks"] == 0
         assert ix[one]["open_ask_seq"] is None and ix[one]["open_ask_id"] is None
+        # A withdrawn ask is settled the same way the answer is: the index
+        # stops naming it (claunch-8a47v.1).
+        later = await req("POST", f"/api/threads/{two}/asks", {"session": "s1", "text": "취소할까요?"})
+        lseq = later["message"]["seq"]
+        ix = {t["id"]: t for t in (await req("GET", "/api/threads/index"))["threads"]}
+        assert ix[two]["open_asks"] == 1 and ix[two]["open_ask_seq"] == lseq
+        await req("POST", f"/api/threads/{two}/asks/{lseq}/withdraw", {})
+        ix = {t["id"]: t for t in (await req("GET", "/api/threads/index"))["threads"]}
+        assert ix[two]["open_asks"] == 0
+        assert ix[two]["open_ask_seq"] is None and ix[two]["open_ask_id"] is None
     run(tmp_path, scenario)
 
 
