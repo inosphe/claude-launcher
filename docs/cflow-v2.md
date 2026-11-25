@@ -840,7 +840,7 @@ body:
 | `timeout` | `timeout: {do: T, seconds: N, else: T}` | 기한 초과 시 `else`로 감 |
 | `try` | `try: T, catch: {OUTCOME: T}, finally: T` | 결과 종류로 예외 경로를 처리하고, 마지막에 정리 트리를 실행 |
 | `call` | `call: PROC, with: {…}, bind: VAR` | 프로시저 호출. 컴파일 시 펼친다 |
-| `wait` | `wait: {probe: CMD, poll: S 또는 {seconds, strategy, max}, seconds: N, undecided_max: K, describe: …}`, `wait: {checks: [{id, describe, probe}], …}` 또는 `wait: {seconds: N}` | 외부 신호 대기(아래 「wait」) |
+| `wait` | `wait: {probe: CMD, poll: S 또는 {seconds, strategy, max}, seconds: N 또는 {seconds, strategy, max}, undecided_max: K, wake: {from, types}, describe: …}`, `wait: {checks: [{id, describe, probe}], …}` 또는 `wait: {seconds: N}` | 외부 신호 대기(아래 「wait」) |
 | `group` | `group: {name, run: PROC, limit, settle, member_executor, allow, do: T}` | 동적 분기. `do` 실행 중 에이전트가 `fork`로 멤버를 추가하고, `do`를 떠나기 전에 합류. `member_executor`(실행 주체 목록)가 있으면 멤버마다 위임 지점이 된다(6.4의 `fork`). `allow`(식)가 거짓이면 `flow_fork`를 거절하고 `can_fork`가 false다 — `do`는 그대로 돌고 멤버 없이 합류한다 |
 
 모든 조합자 매핑에 붙일 수 있는 공통 키:
@@ -967,6 +967,45 @@ wait:
   마지막 재촉 2400 s가 uniform 600 s × 5와 같은 넘김 시점), `landed-wait`(60 s에서
   300 s까지; 24 h 최악의 poll 1440 → 291건, 최대 착지 감지 지연 60 → 300 s).
   `tests/test_cflow2_fibonacci_pace.py`가 그 수치를 잰다.
+
+#### wait wake (메시 메시지로 일찍 끝내기)
+
+probe·checks 대기는 `wake`를 받는다(claunch-az237.16). 드라이버 세션에 전달된 메시
+메시지 가운데 조건에 맞는 것이 오면 대기의 창이 끝나기 전에 대기를 끝낸다.
+
+```yaml
+- id: landing-watch
+  wait:
+    probe: 'claunch gate landed-check --landing'
+    poll: {seconds: 60, strategy: fibonacci, max: 300}
+    seconds: {seconds: 600, strategy: fibonacci, max: 1800}
+    wake: {from: [landing-owner], types: [say, ask]}
+  on:
+    timeout:
+      seq: [{continue: await}]
+      triggers: [{do: landing-nudge, at: enter}]
+    woken: await-landing
+```
+
+- `from`: 보낸 세션. handle을 그대로 쓰거나 `landing-owner`(런의 마지막 착지 요청이
+  라우팅된 세션, `state.landing_request.owner`. 라우팅 전이면 아무도 아니다),
+  `parent`(드라이버의 부모)를 쓴다. `types`: 메시지 type(소문자 비교). 둘 중 하나가
+  맞으면 깨운다. 둘 다 비면 컴파일 오류다.
+- 맞는 메시지가 오면 엔진은 대기를 woken으로 표시하고(저널 `wait_woken`: 메시지
+  id·보낸 세션·type) probe를 다음 클럭 통과에서 한 번 더 잰다(poll 간격과 무관).
+  probe가 참이면 대기는 `ok`(값에 `woken`)로 끝나고, 아니면 결과 `woken`(값
+  `{woken, exit, output}`)으로 끝난다. 맞지 않는 메시지(위 예의 다른 멤버 fyi·ack)는
+  대기를 끝내지 않는다 — 결과가 없으므로 에이전트 선택도 열리지 않는다.
+- 전달 경로: `MeshManager`가 블록을 터미널에 타이핑한 직후 `delivered_hooks`를 부르고,
+  cflow2 clock의 `mesh_delivered`가 기록한 뒤 다음 통과의 `wake_waits`가 그 세션이
+  구동하는 슬롯(메인·중첩·side)마다 `runtime.mesh_wake`를 부른다. 영수증으로만 기록된
+  ack 블록(타이핑하지 않은 것)은 전달이 아니므로 깨우지 않는다.
+- probe 대기의 `seconds`도 `{seconds, strategy: fibonacci, max}`를 받는다. 대기가
+  `timeout`으로 연달아 끝난 횟수가 n-1이면 n번째 창은 `seconds` × fib(n)이다
+  (600·600·1200·1800). 다른 결과로 끝나면 0으로 돌아간다(상태 `wait_seconds_steps`).
+  `flow_status`의 대기 항목은 `wake`와, 표시된 뒤에는 `woken`을 싣는다.
+- `on:` 핸들러가 있으면 대기는 그 핸들러 안에서 `cancelled`로 떠난다. 그래서 timeout
+  에만 거는 trigger는 대기의 `leave`가 아니라 핸들러의 `enter`에 건다(위 예).
 
 #### wait checks
 
@@ -1653,6 +1692,7 @@ nodes:
 | `checks` | 드라이버 세션에 상태 점검 재보고 요청을 전달 | 켜진 상태 점검 없음, 전달 실패, 드라이버 세션 없음 |
 | `push` | 다른 세션 런의 컬렉션에 레코드 추가(주체 `child`). 대상은 `parent:<이름>` 또는 `leader:<이름>` | 부모 세션 없음, 그 컬렉션을 가진 부모 런(`leader:`면 조상의 메인 런)이 없음 또는 둘 이상(`landing`은 아래 「착지 요청의 대상」), 접근 거절, `each`가 빈 목록, 형식 오류 |
 | `enqueue-landing` | 아래 `push`의 축약형: `to: parent:landing`, `each: $facts.in_review`, `item: {issue: $each, tip: $facts.head, branch: $facts.branch, requested_by: $facts.session}` | `push`와 같음. in_review 이슈 없음 |
+| `landing-nudge` | 드라이버 이름으로 런의 착지 요청 수신자(`landing_request.owner`)에게 재촉 두 줄을 type `nudge`로 보낸다(claunch-az237.16). 기록에 그 시점의 요청(`landing.request`)과 이 요청의 재촉 순번(`landing.nudge`, 상태 `landing_nudges`)이 실린다 | 드라이버 없음, 요청이 `NOT queued`(failure), 라우팅 전(owner 없음), 메시 없음, 전송 실패 |
 | `plan-round` | 드라이버 세션의 plan을 봉인하고 이 런·회차의 plan을 연다(`plan/store.new_round(run, round)`, claunch-r3j1o.1). 회차 번호는 기록 시점의 `current_round`(런의 `round_seq`, 없으면 `state.round`)이고 기록의 `round`에 실린다. 같은 (run, round)는 아무것도 바꾸지 않으므로 두 번 실행되어도 된다 | 드라이버 세션 없음, 기록에 회차 없음, plan 저장소 오류 |
 
 - 실행 시점: 엔진은 노드 인스턴스에 들어가거나 떠나는 변경 안에서 요청을
@@ -1668,6 +1708,8 @@ nodes:
   가지면 아무것도 바꾸지 않고 `trigger_done`(detail에 `replay`)으로 끝난다. 그래서 리더가
   이미 옮긴 상태가 되돌아가지 않는다. `_tid`가 다른 push는 2.7대로 `initial`로 되돌린다.
   `briefing`과 `checks`는 두 번 실행될 수 있다. `plan-round`는 같은 (run, round)에 대해 멱등이다.
+- 어느 trigger든 `when`(식)을 받는다. 기록 시점에 거짓이면 기록하지 않는다
+  (`trigger_not_queued`). `leave` trigger의 식은 `$outcome`을 읽는다.
 - 모든 trigger 기록은 기록 시점의 회차를 `round`로 싣는다(회차가 없는 런은 `state.round`).
 - trigger는 런을 멈추지 않는다. 실패는 사유를 남기고 끝난다.
 - `push`는 `each`의 레코드를 모두 시도한다. 하나라도 거절되면 `trigger_skipped`(거절 수와 사유)이고,
@@ -3703,7 +3745,7 @@ wait 노드에는 `undecided_max`가 붙는다.
 | `par` | 병렬 영역 | `branches: {name: child}`, `settle` |
 | `timeout` | 시간 전이를 가진 복합 상태 | `child`, `seconds`, `else` |
 | `try` | 복합 상태 + 결과 전이 | `child`, `catch: {outcome: child}`, `finally` |
-| `wait` | 외부 이벤트 대기 원자 상태 | `probe`, `poll`(`poll_pace`), `seconds`, `undecided_max`, `describe`; `wait until`이면 `until`, `consume`; 타이머면 `backoff`(`same`, `factor`, `max`), `park` |
+| `wait` | 외부 이벤트 대기 원자 상태 | `probe`, `poll`(`poll_pace`), `seconds`(`seconds_pace`), `undecided_max`, `wake`, `describe`; `wait until`이면 `until`, `consume`; 타이머면 `backoff`(`same`, `factor`, `max`), `park` |
 | `group` | 동적 병렬 영역 | `child`, `member`(펼친 프로시저의 루트), `limit`, `settle`, `name` |
 | `control` | 전이 | `op`(continue/break/raise/return/end), `target`, `outcome`, `value` |
 | `scope` | `call`을 펼친 복합 상태 | `proc`, `child`, `with`, `bind`, `params`(블록 param 제외), `returns` |
@@ -3948,7 +3990,7 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
 | `runtime.watch_due(cwd, scope, now) -> list` | 같은 곳 | 지금 확인할 (컬렉션, key, probe, env, on) 목록 |
 | `runtime.watch_apply(cwd, scope, name, key, code, now)` | 같은 곳 | probe 결과를 `on`대로 적용(주체 daemon) |
 | `runtime.holders(name, session, cwds) -> list` | 같은 곳 | 드라이버가 `session`이고 컬렉션 `name`을 선언한 살아 있는 v2 런의 (cwd, scope) |
-| `cflow2_triggers.perform(...)` | `daemon/cflow2_triggers.py` | trigger 실행(briefing, checks, push, enqueue-landing), facts 측정, 부모 대상 찾기, v1 연결 |
+| `cflow2_triggers.perform(...)` | `daemon/cflow2_triggers.py` | trigger 실행(briefing, checks, push, enqueue-landing, landing-nudge), facts 측정, 부모 대상 찾기, v1 연결 |
 
 ## 5. 에이전트 인터페이스(MCP)
 
