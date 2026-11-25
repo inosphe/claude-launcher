@@ -128,8 +128,11 @@ needs_node = pytest.mark.skipif(NODE is None, reason="node is not installed")
 def _node(tmp_path, env, *args):
     (tmp_path / "a.test.js").write_text(
         "require('node:test')('t', () => {});\n", encoding="utf-8")
+    # node writes UTF-8 whatever the host code page is; decoding with the
+    # locale (cp949 here) fails on the preload's em dash and leaves stderr None.
     return subprocess.run([NODE, *args], cwd=tmp_path, env=env,
-                          capture_output=True, text=True, timeout=120)
+                          capture_output=True, text=True, encoding="utf-8",
+                          timeout=120)
 
 
 @needs_node

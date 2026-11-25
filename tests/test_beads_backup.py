@@ -68,7 +68,7 @@ def test_nothing_in_this_module_writes_sync_remote(tmp_path):
     proposition, pinned by
     ``test_the_refusal_warns_that_the_command_writes_sync_remote``.
     """
-    src = Path(bk.__file__).read_text()
+    src = Path(bk.__file__).read_text(encoding="utf-8")
     # The key may be NAMED -- in the docstring, and in the refusal message
     # that warns a person bd's own command writes it. What must not exist is
     # an argv this module BUILDS. A line-based token test cannot tell those
@@ -448,7 +448,7 @@ def test_every_read_of_the_flag_agrees_with_the_default():
 
     offenders = []
     for path in (src / "daemon" / "api.py", src / "beads_backup.py"):
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         for m in re.finditer(r'get\(\s*"backup_enabled"\s*,\s*(True|False)\s*\)',
                              text):
             if m.group(1) != literal:
@@ -592,8 +592,8 @@ def test_the_seam_that_stamps_a_write_is_wired_into_both_call_paths():
     """
     import claude_launcher.cli_beads as cli
     pkg = Path(bk.__file__).parent
-    api_src = (pkg / "daemon" / "api.py").read_text()
-    cli_src = Path(cli.__file__).read_text()
+    api_src = (pkg / "daemon" / "api.py").read_text(encoding="utf-8")
+    cli_src = Path(cli.__file__).read_text(encoding="utf-8")
     # The daemon's wiring is the hook REGISTRATION, not the call: the call
     # lives in `write_hook` and is pinned by the two tests above. Asserting on
     # the call's spelling here would go red on a refactor that kept the hook.
@@ -955,7 +955,7 @@ def test_the_refusal_does_not_name_a_claunch_subcommand_that_does_not_exist(
     import claude_launcher.cli_beads as cli
 
     message = _refusal_message(tmp_path)
-    src = Path(cli.__file__).read_text()
+    src = Path(cli.__file__).read_text(encoding="utf-8")
     named = re.findall(r"`claunch beads (\w+)", message)
     assert named == [], (
         "the refusal names a claunch subcommand it must not: the message "
