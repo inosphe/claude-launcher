@@ -1107,6 +1107,10 @@ def build_app(
     # ``threads_store``: a test standing up two daemons in one process gives
     # each its own store, as two machines have (claunch-zh0l8).
     threads_api.install(app, threads_store)
+    # Nudges for an ask that keeps waiting (daemon/ask_nudge.py,
+    # claunch-8aw16.2): after threads_api, whose store it reads.
+    from . import ask_nudge
+    ask_nudge.install(app)
     # Each session's own shell (daemon/session_shells.py), and its agent
     # face (daemon/shell_api.py). The CLI tab's shell above is the user's
     # alone — no agent route reaches it (claunch-jg8pt rolled that back).

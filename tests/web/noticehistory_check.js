@@ -317,6 +317,7 @@ function build(opts) {
     " refreshNudgeGate, refreshMeshJoinGate, noticeGatePoll," +
     " refreshSpawnGate, refreshResumeGate, refreshKillGate, refreshAdoptGate," +
     " noticePanelToggle, noticeHistory, qaNoticeSync, threadNoticeSync, threadNoticeClear," +
+    " threadNudgeSync," +
     " noticeSyncTick, noticeSync, noticeMarkRead, noticeTabs, gateIsHidden," +
     " killReapedNotify," +
     " NOTICE_SOURCES, gatePending, gateHistoryOpen, noticeSourceSet, noticePanelPaint," +
@@ -1170,6 +1171,39 @@ function gotoRec(rec) {
                                s2: { open: 1, agent_seq: 12, replies: [reply(12, "th-c", "q", "see qa")] } });
     check("another tab of the same browser does not announce them again",
           tab.strip().length === 0, tab.said());
+    delete globalThis.ThreadsPane;
+  }
+
+  /* --- a nudge for an ask that keeps waiting (claunch-8aw16.2) ---------- */
+  {
+    const storage = memoryStorage();
+    const w = build({ storage });
+    const focused = [];
+    globalThis.ThreadsPane = { focus: (s, t) => focused.push([s, t]) };
+    const nudge = (seq, thread, title, count, excerpt) =>
+      ({ seq, thread, title, count, excerpt, at: "t" });
+    w.api.threadNudgeSync({ s1: { open: 1, agent_seq: 2, replies: [],
+                                   nudges: [nudge(2, "th-q", "gate", 1, "이대로 갈까요?")] } });
+    check("a fresh browser's first poll announces no nudge", w.strip().length === 0, w.said());
+    check("and remembers the count it saw",
+          JSON.parse(storage.getItem("claunch.threadNudged") || "{}")["s1:th-q:2"] === 1,
+          [...storage.data.keys()]);
+    w.api.threadNudgeSync({ s1: { open: 1, agent_seq: 2, replies: [],
+                                   nudges: [nudge(2, "th-q", "gate", 2, "이대로 갈까요?")] } });
+    check("the next nudge of the same ask puts up one card naming its count",
+          w.strip().length === 1 && /아직 답을 기다립니다/.test(w.said()) &&
+            /2번째 알림/.test(w.said()), w.said());
+    w.api.threadNudgeSync({ s1: { open: 1, agent_seq: 2, replies: [],
+                                   nudges: [nudge(2, "th-q", "gate", 2, "이대로 갈까요?")] } });
+    check("the same nudge is not announced again", w.strip().length === 1, w.said());
+    const card = w.strip()[0];
+    card.click();
+    check("clicking the card opens the session on that thread",
+          w.loc.hash === "#/s/s1" && JSON.stringify(focused) === JSON.stringify([["s1", "th-q"]]),
+          { hash: w.loc.hash, focused });
+    w.api.threadNudgeSync({ s1: { open: 1, agent_seq: 2, replies: [], nudges: [] } });
+    check("a stopped ask is no longer announced", w.api.noticeHistory.filter((e) => /기다립니다/.test(e.title)).length === 1,
+          w.api.noticeHistory);
     delete globalThis.ThreadsPane;
   }
 

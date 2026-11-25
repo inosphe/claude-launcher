@@ -1,0 +1,124 @@
+"""Nudges for an ask that keeps waiting (daemon/ask_nudge.py, claunch-8aw16.2).
+
+T1 the schedule: 30, 30, 60, 90, 150, 240, 360, 360 ... minutes -- fibonacci
+   from a 30-minute base, capped at six hours (the person's plan decision)
+T2 the clock stamps an unanswered ask when its nudge is due and lays the next
+   one on the same schedule; nothing is due between two firings
+T3 the stop button's mark is on the ask entry, so a store opened again on the
+   same file (a daemon restart) still does not nudge it -- the question itself
+   keeps waiting and can still be answered
+T4 an answered, withdrawn or gate-closed ask is never nudged, and neither is
+   one whose gate still waits (which is nudged)
+T5 the rail carries the asks a nudge went out for, per session, with the count
+"""
+
+import pytest
+
+from claude_launcher.daemon import ask_nudge
+from claude_launcher.cflow2 import runtime as cflow_runtime
+from claude_launcher.threads import store as S
+
+START = 1_000_000.0      # an injected wall clock, in epoch seconds
+
+
+@pytest.fixture
+def st(tmp_path):
+    return S.ThreadStore(tmp_path / "threads.sqlite3")
+
+
+def _thread(st, name="s1", title="T", text="hi"):
+    return st.open(S.USER, name, title, text)["thread"]["id"]
+
+
+def _ask(st, tid, *, at=START, gate=None):
+    data = {"type": "text", "choices": [], "answer": None, "nudge": S.new_nudge(at)}
+    if gate is not None:
+        data["gate"] = gate
+    return st.post("s1", tid, "이대로 갈까요?", kind="ask", data=data)["message"]
+
+
+def test_t1_the_schedule_is_fibonacci_capped_at_six_hours():
+    minutes = [ask_nudge.interval(S.NUDGE_BASE, step) / 60 for step in range(1, 9)]
+    # fib(1..8) = 1,1,2,3,5,8,13,21 -- 13 and 21 would pass the 360-minute cap.
+    assert minutes == [30, 30, 60, 90, 150, 240, 360, 360]
+
+
+def test_t2_the_clock_nudges_on_the_schedule(st):
+    tid = _thread(st)
+    ask = _ask(st, tid)
+
+    assert ask_nudge.tick(st, now=START + 60) == [], "a minute after the ask: nothing yet"
+    first = ask_nudge.tick(st, now=START + 30 * 60)
+    assert [(s["seq"], s["count"]) for s in first] == [(ask["seq"], 1)]
+    assert first[0]["session"] == "s1" and first[0]["next_at"] == START + 60 * 60
+
+    assert ask_nudge.tick(st, now=START + 59 * 60) == [], "between two firings"
+
+    # 30, 60, 120, 210, 360 minutes after the ask: 30, 30, 60, 90, 150 apart.
+    for step, minutes in enumerate((60, 120, 210, 360), start=2):
+        sent = ask_nudge.tick(st, now=START + minutes * 60)
+        assert [(s["count"], s["at"]) for s in sent] == [(step, START + minutes * 60)]
+
+    row = [m for m in st.read(tid)["messages"] if m["kind"] == "ask"][0]
+    assert row["data"]["nudge"]["count"] == 5
+    assert row["data"]["nudge"]["last_at"] == START + 360 * 60
+    # The sixth firing is 240 minutes (fib(6) = 8) after the fifth, so at 600.
+    assert row["data"]["nudge"]["next_at"] == START + 600 * 60
+
+
+def test_t3_a_stop_survives_a_restart_and_leaves_the_question_waiting(st, tmp_path):
+    tid = _thread(st)
+    ask = _ask(st, tid)
+    assert ask_nudge.tick(st, now=START + 30 * 60), "the first nudge goes out"
+
+    stopped = st.stop_nudge(S.USER, tid, ask["seq"])
+    assert stopped["data"]["nudge"]["stopped_at"] is not None
+    assert stopped["data"]["nudge"]["next_at"] is None
+
+    restarted = S.ThreadStore(tmp_path / "threads.sqlite3")
+    assert restarted.due_asks(START + 10 * 24 * 3600) == [], "a restart keeps the stop"
+    assert ask_nudge.tick(restarted, now=START + 60 * 60) == []
+
+    # Stopping again is the same state; the question still waits for its answer.
+    assert restarted.stop_nudge(S.USER, tid, ask["seq"])["data"]["nudge"]["stopped_at"] is not None
+    opening = restarted.open_asks("s1")
+    assert opening == 1
+    answered = restarted.answer(S.USER, tid, ask["seq"], text="간다")
+    assert answered["data"]["answer"]["text"] == "간다"
+
+
+def test_t4_settled_and_closed_asks_are_not_nudged(st, tmp_path, monkeypatch):
+    tid = _thread(st)
+    answered = _ask(st, tid)
+    withdrawn = _ask(st, tid)
+    st.answer(S.USER, tid, answered["seq"], text="응")
+    st.withdraw(S.USER, tid, withdrawn["seq"], kind="cancel")
+    assert st.due_asks(START + 24 * 3600) == []
+
+    # A gate entry whose run cannot be read is not an open gate: no nudge.
+    closed = _ask(st, tid, gate={"kind": "ask", "ask": "ask2-dead", "cwd": "/nope", "scope": "s1@main"})
+    assert ask_nudge.tick(st, now=START + 30 * 60) == []
+
+    # The run still waits on this one, so it is nudged like a plain ask.
+    monkeypatch.setattr(cflow_runtime, "status", lambda **_kw: {
+        "status": "running", "asks": [{"ask": "ask2-live"}], "choices": []})
+    live = _ask(st, tid, gate={"kind": "ask", "ask": "ask2-live", "cwd": "/run", "scope": "s1@main"})
+    sent = ask_nudge.tick(st, now=START + 30 * 60)
+    assert [(s["seq"], s["count"]) for s in sent] == [(live["seq"], 1)]
+    assert closed["seq"] not in [s["seq"] for s in sent]
+
+
+def test_t5_the_rail_carries_what_was_nudged(st):
+    tid = _thread(st)
+    ask = _ask(st, tid)
+    assert st.rail_nudges() == {}, "nothing nudged yet"
+
+    ask_nudge.tick(st, now=START + 30 * 60)
+    rows = st.rail_nudges()
+    assert list(rows) == ["s1"]
+    row = rows["s1"][0]
+    assert (row["thread"], row["seq"], row["count"]) == (tid, ask["seq"], 1)
+    assert row["title"] == "T" and row["excerpt"]
+
+    st.stop_nudge(S.USER, tid, ask["seq"])
+    assert st.rail_nudges() == {}, "a stopped ask is not announced again"

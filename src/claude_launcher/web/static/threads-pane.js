@@ -1811,6 +1811,18 @@ function ThreadsPaneModule(deps) {
     }));
   }
 
+  /* Stop the nudges of an ask (claunch-8aw16.2). The question keeps waiting;
+     only the repeated announcement stops. It lands on the entry in place, so
+     a fresh read redraws the bubble with 「nudge 꺼짐」 instead of the button. */
+  function stopNudge(tid, seq) {
+    return once(`nudge:${tid}:${seq}`, () => act(async () => {
+      await request(`/api/threads/${encodeURIComponent(tid)}/asks/${seq}/nudge-stop`, {});
+      convo = null;
+      convoCache.delete(tid);
+      forgetConvo(tid);
+    }));
+  }
+
   /* The in-place state of a conversation's entries: an ask's answer and a
      message's resend/revert marks (claunch-etw0s, claunch-tpbqz). Both
      land on existing entries without a new message, so a kept list whose
@@ -1820,7 +1832,7 @@ function ThreadsPaneModule(deps) {
   function entrySig(messages) {
     return messages.map((m) => {
       const d = m.data || {};
-      if (m.kind === "ask") return `${m.seq}:${(d.answer || {}).at || ""}:${(d.gate || {}).state || ""}:${(d.withdrawal || {}).kind || ""}`;
+      if (m.kind === "ask") return `${m.seq}:${(d.answer || {}).at || ""}:${(d.gate || {}).state || ""}:${(d.withdrawal || {}).kind || ""}:${(d.nudge || {}).stopped_at || ""}`;
       if (d.fleet_proposal) return `${m.seq}:fp:${d.status || ""}`;
       if (d.reverted_at) return `${m.seq}:r:${d.reverted_at}`;
       const n = (d.resent_at || []).length;
@@ -2047,6 +2059,23 @@ function ThreadsPaneModule(deps) {
       rediscuss.addEventListener("click", () => withdrawAsk(t.id, m.seq, "rediscuss"));
       buttons.append(cancel, rediscuss);
     }
+    /* Stopping the nudges of this ask (claunch-8aw16.2): an unanswered ask is
+       re-announced every 30, 30, 60, 90 ... minutes; this stops that and
+       leaves the question itself waiting. The mark is on the entry, so it
+       survives a daemon restart, and a stopped ask says so instead of
+       offering the button again. */
+    const nudge = data.nudge || null;
+    if (nudge && nudge.stopped_at) {
+      box.append(node("small", "th-ask-nudge-off", "nudge 꺼짐 — 이 질문의 알림을 다시 보내지 않습니다"));
+    } else if (nudge) {
+      const stop = node("button", "term-btn th-ask-nudge-stop",
+                        inflight.has(`nudge:${t.id}:${m.seq}`) ? "전송 중…" : "nudge 끄기");
+      stop.type = "button";
+      stop.disabled = inflight.has(`nudge:${t.id}:${m.seq}`);
+      stop.title = "이 질문이 답을 기다리는 동안 반복되는 알림을 끕니다. 질문 자체는 그대로 남습니다.";
+      stop.addEventListener("click", () => stopNudge(t.id, m.seq));
+      buttons.append(stop);
+    }
     box.append(field, hint, buttons);
     row.append(box);
     return row;
@@ -2237,7 +2266,7 @@ function ThreadsPaneModule(deps) {
      `onWithdraw(text)` is offered only where the ask can be called off (a
      gate ask cannot -- the run owns the question). */
   function askControls(opts) {
-    const {type, gate, choices, onAnswer, onWithdraw, busy} = opts || {};
+    const {type, gate, choices, onAnswer, onWithdraw, onStop, nudge, busy} = opts || {};
     const wrap = node("div", "th-ask-controls");
     const field = node("textarea", "th-ask-note");
     field.rows = 1;
@@ -2294,6 +2323,19 @@ function ThreadsPaneModule(deps) {
       cancel.title = "이 질문에 답하지 않고 취소합니다. 세션에 취소 사실이 전달됩니다.";
       cancel.addEventListener("click", () => onWithdraw(String(field.value || "").trim()));
       row.append(cancel);
+    }
+    /* Stopping this ask's repeated nudge (claunch-8aw16.2), on the ask tab's
+       card as well as in the thread: a stopped ask says so instead of
+       offering the press again. */
+    if (!gate && nudge && nudge.stopped_at) {
+      wrap.append(node("small", "th-ask-nudge-off", "nudge 꺼짐 — 이 질문의 알림을 다시 보내지 않습니다"));
+    } else if (!gate && nudge && onStop) {
+      const stop = node("button", "term-btn th-ask-nudge-stop", busy ? "전송 중…" : "nudge 끄기");
+      stop.type = "button";
+      stop.disabled = !!busy;
+      stop.title = "이 질문이 답을 기다리는 동안 반복되는 알림을 끕니다. 질문 자체는 그대로 남습니다.";
+      stop.addEventListener("click", () => onStop());
+      row.append(stop);
     }
     wrap.append(field, row, hint);
     // A click inside these controls answers the ask; it must not reach a
@@ -2359,6 +2401,8 @@ function ThreadsPaneModule(deps) {
             askDrafts.set(`${a.thread}:${a.seq}`, text || "");
             withdrawAsk(a.thread, a.seq, "cancel");
           },
+          onStop: () => stopNudge(a.thread, a.seq),
+          nudge: a.nudge || null,
         }));
       }
       li.append(acts);

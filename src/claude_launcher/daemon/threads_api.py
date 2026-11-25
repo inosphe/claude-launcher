@@ -153,6 +153,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
@@ -1111,7 +1112,18 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     async def h_rail(_request):
         res, err = await call(threads.rail)
-        return err or web.json_response({"sessions": res})
+        if err:
+            return err
+        # The asks a nudge has gone out for, per session (claunch-8aw16.2):
+        # the dashboard draws the nudge card from these, beside the reply
+        # cards it already draws. Only sessions the rail already lists take
+        # them -- an ask is an agent message, so its session is in `res`.
+        nudges, nerr = await call(threads.rail_nudges)
+        if not nerr:
+            for session, rows in (nudges or {}).items():
+                if session in res:
+                    res[session]["nudges"] = rows
+        return web.json_response({"sessions": res})
 
     async def h_history(request):
         q = request.query
@@ -1424,7 +1436,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return web.json_response(
                 {"error": f"{thread_store.MAX_OPEN_ASKS} unanswered asks; wait for the user before asking more"},
                 status=400)
-        data = {"type": kind, "choices": choices, "answer": None}
+        data = {"type": kind, "choices": choices, "answer": None,
+                "nudge": thread_store.new_nudge(time.time())}
         if gate is not None:
             data["gate"] = gate
         res, err = await call(threads.post, actor, tid, text, kind="ask", data=data)
@@ -1432,6 +1445,31 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return err
         await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
         return web.json_response(res)
+
+    async def h_nudge_stop(request):
+        """The user stops an ask's nudges (claunch-8aw16.2).
+
+        The ask keeps waiting for its answer; it just stops telling the person
+        again every 30, 30, 60 ... minutes. The mark lands on the entry, so a
+        daemon restart keeps it. Only the user stops them, as only the user
+        answers -- an ask already answered or withdrawn is a conflict, since
+        there is nothing left to nudge."""
+        body = await body_of(request)
+        actor = actor_of(body)
+        tid, seq = request.match_info["id"], request.match_info["seq"]
+        err = await asyncio.to_thread(operator_thread, tid)
+        if err:
+            return err
+        if actor != thread_store.USER:
+            return web.json_response({"error": "only the user stops an ask's nudges"}, status=403)
+        try:
+            seq = int(seq)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "seq must be an integer"}, status=400)
+        msg, err = await call(threads.stop_nudge, actor, tid, seq)
+        if err:
+            return err
+        return web.json_response({"message": msg})
 
     async def h_answer(request):
         """The user's answer to the agent's ask (the threads pane): recorded
@@ -1879,6 +1917,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     r.add_post("/api/threads/{id}/asks", h_ask)
     r.add_post("/api/threads/{id}/asks/{seq}/answer", h_answer)
     r.add_post("/api/threads/{id}/asks/{seq}/withdraw", h_withdraw)
+    r.add_post("/api/threads/{id}/asks/{seq}/nudge-stop", h_nudge_stop)
     r.add_post("/api/threads/{id}/close", status_route("closed"))
     r.add_post("/api/threads/{id}/reopen", status_route("open"))
     r.add_post("/api/threads/{id}/title", h_title)

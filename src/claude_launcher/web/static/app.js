@@ -79556,6 +79556,58 @@ function threadNoticeSync(rows) {
   }
   threadNoticed = next;
   noticeSave(THREAD_NOTICED_KEY, next);
+  threadNudgeSync(rows);
+}
+
+/* ------------------------------------------------------------------ */
+/* nudges for an ask that keeps waiting (claunch-8aw16.2)              */
+/* ------------------------------------------------------------------ */
+/* An unanswered thread ask is re-announced on a fibonacci schedule -- 30,
+   30, 60, 90, 150 ... minutes, capped at six hours -- and the stop button on
+   the card calls it off. The daemon stamps each firing on the ask entry and
+   the rail carries the asks a nudge has gone out for, with their count, so
+   the card says which nudge it is. Announced once per browser per count,
+   like thread replies: the highest count announced per ask is kept in
+   localStorage, and the first poll of a browser that never kept one
+   announces nothing. A click opens the session on that thread, where the
+   card's 「nudge 끄기」 stops the rest. */
+const THREAD_NUDGED_KEY = "claunch.threadNudged";
+let threadNudged = null;   // "session:thread:seq" -> highest count announced
+
+function threadNudgeCard(session, n) {
+  const key = `thread-nudge-${n.thread}-${n.seq}`;
+  const sub = [n.excerpt || "", `${n.count}번째 알림`].filter(Boolean).join(" · ");
+  notify(`${session}의 질문이 아직 답을 기다립니다`, sub, {
+    source: "thread", key, sticky: true, session, target: { thread: n.thread },
+    sync: `thread-nudge:${n.seq}:${n.count}`,
+    open: () => threadNoticeOpen(session, n.thread),
+  });
+}
+
+function threadNudgeSync(rows) {
+  const saved = noticeLoad(THREAD_NUDGED_KEY, null);
+  const keep = saved && typeof saved === "object" && !Array.isArray(saved);
+  const first = threadNudged === null && !keep;
+  const known = Object.assign({}, threadNudged || {});
+  if (keep) {
+    for (const [key, count] of Object.entries(saved)) {
+      if (Number(count) > (Number(known[key]) || 0)) known[key] = Number(count);
+    }
+  }
+  const next = Object.assign({}, known);
+  for (const [session, row] of Object.entries(rows || {})) {
+    for (const n of ((row && row.nudges) || [])) {
+      if (!n || n.thread === undefined || n.seq === undefined) continue;
+      const key = `${session}:${n.thread}:${n.seq}`;
+      const top = Number(known[key]) || 0;
+      const count = Number(n.count) || 0;
+      if (!(count > top)) continue;
+      if (!first) threadNudgeCard(session, n);
+      next[key] = count;
+    }
+  }
+  threadNudged = next;
+  noticeSave(THREAD_NUDGED_KEY, next);
 }
 
 /* ------------------------------------------------------------------ */

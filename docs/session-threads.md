@@ -194,6 +194,22 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
 | 답변 | ask 카드가 답변 컨트롤(선택지·텍스트·질문 취소)을 직접 싣고, `POST /api/threads/<id>/asks/<seq>/answer`·`/withdraw`로 답한 뒤 그 스레드를 다시 읽는다(claunch-6djkn.2 — 사용자가 두 화면 모두에서 답하기로 결정). 게이트 ask는 읽을 때 붙는 런의 선택지로 같은 컨트롤을 그린다 |
 | 이전 페이지 버튼 | 메시지 목록 **위**에 둔다(claunch-6djkn.2). 대화는 오래된 것부터 아래로 쌓이므로 이전 페이지는 위쪽에 붙고, 세션 패널의 `threads-pane.js`도 같은 자리다 |
 
+## 답변 대기 ask의 반복 알림과 「nudge 끄기」 (claunch-8aw16.2)
+
+답변을 기다리는 ask는 한 번 카드가 서고 나면 잠잠해진다. 사용자가 그 순간 화면을 보고 있지 않았으면
+질문은 며칠씩 묻힌다. 이제 미답변 ask는 fibonacci 간격으로 다시 알린다.
+
+| 축 | 값 |
+|---|---|
+| 간격 | 기준 30분 × fib(n) — ask 뒤 30, 60, 120, 210, 360분에 알림(간격 30·30·60·90·150분), 상한 6시간(`threads/store.py` `NUDGE_BASE`·`NUDGE_MAX`). 수열은 cflow2의 `paced_seconds`(claunch-az237.15)를 그대로 쓴다 |
+| 저장 | ask 엔트리의 `data.nudge = {count, last_at, next_at, stopped_at}`(epoch 초). 데몬을 재기동해도 일정과 「끄기」가 남는다 |
+| 보내는 자리 | 데몬의 `daemon/ask_nudge.py`가 1분마다 훑어 due인 ask에 다음 시각을 도장 찍는다. 도장이 곧 발송이다 — 대시보드는 쓰레드 rail(`GET /api/threads/rail`)의 `nudges`로 그 ask의 `count`를 읽어 알림 카드를 세운다(기존 thread reply 카드와 같은 경로, 알림 기록·벨 포함) |
+| 끄기 | 카드의 「nudge 끄기」가 `POST /api/threads/<id>/asks/<seq>/nudge-stop`. 질문 자체는 계속 대기하고, 끈 ask는 버튼 대신 「nudge 꺼짐」을 보인다. 답변·철회된 ask는 409 |
+| 멈추는 조건 | 답변(`answer.at`)·철회(`withdrawal`)·끈 ask(`nudge.stopped_at`)에는 나가지 않고, 게이트 ask는 런이 더 기다리지 않으면(닫힘) 나가지 않는다 — 판정은 `thread_gates.annotate`와 같다 |
+
+- 서버 술어와 화면 표시가 어긋나지 않게, ask 목록(`_open_ask_list`)이 `nudge`(count·stopped_at)를 함께 싣는다.
+- 하네스: `tests/web/threadspane_check.js`(버튼·끄기 표시), `tests/web/noticehistory_check.js`(count별 카드 한 번), `tests/test_ask_nudge.py`(간격·재기동·제외).
+
 ## 게이트 카드 접기 (claunch-jljmw)
 
 게이트 카드는 접을 수 있다. 접히는 것은 질문 본문(`.th-msg-body`)뿐이고, 메타 줄·게이트 칩·답변
