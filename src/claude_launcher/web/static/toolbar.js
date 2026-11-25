@@ -50,7 +50,7 @@ globalThis.Toolbar = (() => {
   // control never pushes a named one out of its place. The title never
   // moves; `details` floats in its own lane and only iconifies.
   const MINIMIZE_ORDER = [
-    "term-goto", "term-pin", "term-fork", "term-merge", "term-retro", "term-rebrief",
+    "term-goto", "term-pin", "term-fork", "term-merge", "term-reparent", "term-retro", "term-rebrief",
     "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-landingqbtn",
     "term-conn",
     "term-zoom", "term-view", "term-life",
@@ -89,7 +89,7 @@ globalThis.Toolbar = (() => {
     "term-timer-skip": "⏭", "term-hold": "⇥", "term-link": "↻", "term-conn": "⇄",
     "term-scroll": "↥", "term-resume": "▶", "term-brief": "▤",
     "term-observer": "◉", "term-webdebug": "⧉", "term-blockbar": "☰", "term-rebrief": "↻",
-    "term-fork": "⑂", "term-merge": "↩", "term-idle-hold": "☾", "term-pause": "Ⅱ",
+    "term-fork": "⑂", "term-merge": "↩", "term-reparent": "↳", "term-idle-hold": "☾", "term-pause": "Ⅱ",
     "term-kill": "×", "term-archive": "▣", "term-splitbtn": "⬒", "term-simsbtn": "◬",
     "term-chartbtn": "◇", "term-categorybtn": "⌘", "term-qabtn": "?", "term-threadsbtn": "🗪",
     "term-clibtn": "❯", "term-vmbtn": "🖥", "term-wrapupbtn": "✎", "term-planbtn": "☰", "term-chatbtn": "💬", "term-subprocbtn": "⤷", "term-beadstreebtn": "🗂", "term-fleetbtn": "⚑", "term-reviewreq": "⚖", "term-retro": "⟲", "term-procsbtn": "⚙", "term-landingqbtn": "⌛", "term-size": "⤢",

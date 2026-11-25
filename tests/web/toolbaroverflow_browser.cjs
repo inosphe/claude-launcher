@@ -256,7 +256,7 @@ const header = headerMarkup(html);
     // name every control the row carries; the ROW_PINNED block further down is
     // what holds the strip on the row at every width.
     const ORDER = [
-      "term-goto", "term-pin", "term-fork", "term-merge", "term-retro", "term-rebrief",
+      "term-goto", "term-pin", "term-fork", "term-merge", "term-reparent", "term-retro", "term-rebrief",
       "term-landing-strip",
       "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-landingqbtn",
       "term-conn",
