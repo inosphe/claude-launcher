@@ -321,26 +321,43 @@ def apply(gate: Dict[str, Any], decision: Optional[str], note: Optional[str] = N
     return receipt
 
 
-def annotate(messages: List[dict]) -> None:
-    """Mark each gate entry in a thread read ``open`` or ``closed``.
+def states_of(gates: List[dict]) -> List[str]:
+    """The state of each gate entry, in order: ``open``/``closed``/``answered``/
+    ``unknown`` (claunch-8aw16.1).
 
-    The pane's poll reads the thread, so this is where a gate the person
-    answered in the run panel (or one whose run moved on) stops offering
-    buttons. It is done on the response copy only: the stored entry keeps the
-    person's answer and the run's receipt, and the run stays the authority.
+    This is the one place that decides whether a run still waits on a gate, and
+    it marks each entry it is given (``gate["state"]``) as a side effect so a
+    caller can annotate a response copy without reading the answer twice. The
+    run is the authority: an entry carrying the run's receipt is ``answered``,
+    a run this host cannot read is ``unknown``, a run that is no longer live is
+    ``closed``, and a live run that no longer lists the gate is ``closed`` too.
+
+    Two layers ask the same question and must not grow two answers: the thread
+    read annotates the cards it draws (:func:`annotate`), and the 「답변 대기」
+    aggregates drop the asks whose gate is closed (:mod:`daemon.threads_api`).
+    A caller outside those two — a nudge that should stop once the gate is gone,
+    for one — can use this directly and does not have to re-derive the rule.
+
+    Entries are read in batches: one run-status read per (cwd, scope) pair,
+    never one per gate.
     """
-    groups: Dict[Tuple[str, str], List[dict]] = {}
-    for m in messages:
-        gate = (m.get("data") or {}).get("gate")
-        if isinstance(gate, dict):
-            if gate.get("result"):
-                gate["state"] = "answered"
-                continue
-            groups.setdefault((gate.get("cwd") or "", gate.get("scope") or ""), []).append(gate)
-    for (cwd, scope), gates in groups.items():
+    out: List[str] = []
+    groups: Dict[Tuple[str, str], List[int]] = {}
+    for i, gate in enumerate(gates):
+        if not isinstance(gate, dict):
+            out.append("unknown")
+            continue
+        out.append("")
+        if gate.get("result"):
+            gate["state"] = "answered"
+            out[-1] = "answered"
+            continue
+        groups.setdefault((gate.get("cwd") or "", gate.get("scope") or ""), []).append(i)
+    for (cwd, scope), indexes in groups.items():
         if not cwd or not scope:
-            for gate in gates:
-                gate.setdefault("state", "unknown")
+            for i in indexes:
+                gates[i].setdefault("state", "unknown")
+                out[i] = gates[i]["state"]
             continue
         try:
             payload = cflow_runtime.status(cwd=cwd, scope=scope, tick=False)
@@ -349,12 +366,37 @@ def annotate(messages: List[dict]) -> None:
         live = bool(payload and payload.get("status") in cflow_runtime.LIVE_STATUSES)
         asks = {a.get("ask") for a in (payload or {}).get("asks") or []}
         choices = {c.get("instance") for c in (payload or {}).get("choices") or []}
-        for gate in gates:
-            if gate.get("result"):
-                gate["state"] = "answered"
-            elif not live:
-                gate["state"] = "closed"
+        for i in indexes:
+            gate = gates[i]
+            if not live:
+                state = "closed"
             elif gate.get("kind") == KIND_ASK:
-                gate["state"] = "open" if gate.get("ask") in asks else "closed"
+                state = "open" if gate.get("ask") in asks else "closed"
             else:
-                gate["state"] = "open" if gate.get("instance") in choices else "closed"
+                state = "open" if gate.get("instance") in choices else "closed"
+            gate["state"] = state
+            out[i] = state
+    return out
+
+
+def still_waited(states: List[str]) -> List[bool]:
+    """Which gates a run still waits on, given :func:`states_of`'s answer.
+
+    ``closed`` and ``answered`` are both settled: the 「답변 대기」 list counts
+    only a gate the person can still press. ``unknown`` stays counted — an
+    unreadable run is not evidence that the question went away.
+    """
+    return [state not in ("closed", "answered") for state in states]
+
+
+def annotate(messages: List[dict]) -> None:
+    """Mark each gate entry in a thread read ``open`` or ``closed``.
+
+    The pane's poll reads the thread, so this is where a gate the person
+    answered in the run panel (or one whose run moved on) stops offering
+    buttons. It is done on the response copy only: the stored entry keeps the
+    person's answer and the run's receipt, and the run stays the authority.
+    """
+    gates = [gate for m in messages
+             if isinstance(gate := (m.get("data") or {}).get("gate"), dict)]
+    states_of(gates)

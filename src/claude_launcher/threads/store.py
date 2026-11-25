@@ -105,7 +105,7 @@ import secrets
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from .. import sqlite_shared
 
@@ -316,6 +316,24 @@ def _now() -> str:
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     _last_now = stamp = max(stamp, _last_now)
     return stamp
+
+
+def _exclude_args(ids) -> tuple:
+    """The parameter tuple for :func:`_not_in`'s placeholders."""
+    return tuple(str(i) for i in (ids or ()))
+
+
+def _not_in(column: str, ids) -> str:
+    """``AND <column> NOT IN (?,...)`` for an id list, or ``""`` for none.
+
+    The 「답변 대기」 reads drop the asks whose run no longer waits on the gate
+    (claunch-8aw16.1). The run is the authority for that and lives outside this
+    database, so the caller decides and hands the message ids back here rather
+    than joining a second source of truth into the SQL."""
+    values = _exclude_args(ids)
+    if not values:
+        return ""
+    return f" AND {column} NOT IN ({','.join('?' for _ in values)})"
 
 
 def _text(value, name: str, cap: int, *, required: bool = True) -> str:
@@ -1198,7 +1216,7 @@ class ThreadStore:
             ).fetchall()
         return [_message(r) for r in reversed(rows)]
 
-    def list(self, session: str, *, closed: bool = True) -> dict:
+    def list(self, session: str, *, closed: bool = True, exclude_asks: Any = ()) -> dict:
         with self._connect() as db:
             sql = "SELECT * FROM threads WHERE session = ?"
             if not closed:
@@ -1209,7 +1227,7 @@ class ThreadStore:
                 "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE session = ? AND author = 'agent'", (session,)
             ).fetchone()[0]
             guest_threads = self._guest_threads(db, session, closed=closed)
-            asks = self._open_ask_list(db, session)
+            asks = self._open_ask_list(db, session, exclude=exclude_asks)
         return {
             "session": session,
             "threads": threads,
@@ -1219,7 +1237,43 @@ class ThreadStore:
             "agent_seq": int(agent_seq),
         }
 
-    def _open_ask_list(self, db, owner: str) -> list[dict]:
+    def open_gate_asks(self, *, session: Optional[str] = None) -> list[dict]:
+        """``session``'s open asks that carry a run gate, with the gate's
+        identity -- what :mod:`daemon.thread_gates` needs to decide which of
+        them a run still waits on (claunch-8aw16.1).
+
+        The 「답변 대기」 lists and counts drop an ask whose run has moved on
+        (``gate["state"] == "closed"``), and the run is the authority for that;
+        this database cannot answer it. So the daemon asks this method for the
+        candidates once per read, judges them in one :func:`thread_gates.states_of`
+        batch, and passes the settled ones back as ``exclude_asks``."""
+        sql = ("SELECT m.seq, m.mid, m.thread, m.session, m.data"
+               " FROM messages m WHERE m.kind = 'ask' AND m.author = 'agent'"
+               " AND json_extract(m.data, '$.answer') IS NULL"
+               " AND json_extract(m.data, '$.withdrawal') IS NULL"
+               " AND json_extract(m.data, '$.gate') IS NOT NULL")
+        args: list = []
+        if session:
+            sql += " AND m.session = ?"
+            args.append(str(session))
+        with self._connect() as db:
+            rows = db.execute(sql + " ORDER BY m.at, m.seq", tuple(args)).fetchall()
+        out = []
+        for r in rows:
+            data = json.loads(r["data"]) if r["data"] else {}
+            gate = data.get("gate")
+            if not isinstance(gate, dict):
+                continue
+            out.append({
+                "thread": r["thread"],
+                "session": r["session"],
+                "seq": int(r["seq"]),
+                "id": r["mid"],
+                "gate": dict(gate),
+            })
+        return out
+
+    def _open_ask_list(self, db, owner: str, *, exclude: Any = ()) -> list[dict]:
         """``owner``'s unanswered, un-withdrawn asks in any of its threads,
         oldest first, each with its thread's title -- the pane's ask tab
         (claunch-6djkn).
@@ -1237,8 +1291,8 @@ class ThreadStore:
             " FROM messages m JOIN threads t ON t.id = m.thread"
             " WHERE m.session = ? AND m.kind = 'ask' AND m.author = 'agent'"
             " AND json_extract(m.data, '$.answer') IS NULL"
-            " AND json_extract(m.data, '$.withdrawal') IS NULL"
-            " ORDER BY m.at, m.seq", (owner,)).fetchall()
+            " AND json_extract(m.data, '$.withdrawal') IS NULL" + _not_in("m.mid", exclude) +
+            " ORDER BY m.at, m.seq", (owner, *_exclude_args(exclude))).fetchall()
         out = []
         for r in rows:
             data = json.loads(r["data"]) if r["data"] else {}
@@ -1500,7 +1554,7 @@ class ThreadStore:
             "stamp": mark,
         }
 
-    def index(self, *, session=None, status=None, since=None) -> dict:
+    def index(self, *, session=None, status=None, since=None, exclude_asks: Any = ()) -> dict:
         """Every session's threads without their conversations, most recently
         active first, for the threads page's list panel (claunch-zny1o): each
         thread's row with ``messages`` (its message count) and ``excerpt``
@@ -1540,15 +1594,18 @@ class ThreadStore:
                 " (SELECT body FROM messages m WHERE m.thread = t.id ORDER BY m.seq DESC LIMIT 1) AS last_body,"
                 " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id AND m.kind = 'ask'"
                 "  AND m.author = 'agent' AND json_extract(m.data, '$.answer') IS NULL"
-                "  AND json_extract(m.data, '$.withdrawal') IS NULL) AS open_asks,"
+                "  AND json_extract(m.data, '$.withdrawal') IS NULL"
+                + _not_in("m.mid", exclude_asks) + ") AS open_asks,"
                 " (SELECT m.seq FROM messages m WHERE m.thread = t.id AND m.kind = 'ask'"
                 "  AND m.author = 'agent' AND json_extract(m.data, '$.answer') IS NULL"
-                "  AND json_extract(m.data, '$.withdrawal') IS NULL ORDER BY m.seq LIMIT 1) AS open_ask_seq,"
+                "  AND json_extract(m.data, '$.withdrawal') IS NULL"
+                + _not_in("m.mid", exclude_asks) + " ORDER BY m.seq LIMIT 1) AS open_ask_seq,"
                 " (SELECT m.mid FROM messages m WHERE m.thread = t.id AND m.kind = 'ask'"
                 "  AND m.author = 'agent' AND json_extract(m.data, '$.answer') IS NULL"
-                "  AND json_extract(m.data, '$.withdrawal') IS NULL ORDER BY m.seq LIMIT 1) AS open_ask_id"
+                "  AND json_extract(m.data, '$.withdrawal') IS NULL"
+                + _not_in("m.mid", exclude_asks) + " ORDER BY m.seq LIMIT 1) AS open_ask_id"
                 " FROM threads t" + cond + " ORDER BY t.updated_at DESC, t.id LIMIT ?",
-                (*args, INDEX_MAX),
+                (*_exclude_args(exclude_asks) * 3, *args, INDEX_MAX),
             ).fetchall()
             every = [{"session": r["session"], "threads": int(r["n"])} for r in db.execute(
                 "SELECT session, COUNT(*) AS n FROM threads WHERE session NOT LIKE ? GROUP BY session"

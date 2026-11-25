@@ -608,6 +608,42 @@ def test_t12_the_list_carries_the_waiting_asks(st):
     assert [a["title"] for a in st.list("s2")["asks"]] == ["theirs"]
 
 
+def test_t13_the_stores_leave_out_asks_a_caller_settles(st):
+    """claunch-8aw16.1: the 「답변 대기」 reads take back the message ids a run
+    has settled, so an ask whose gate closed leaves the list, the per-thread
+    count and the oldest-ask pointer -- while the plain asks beside it stay.
+
+    ``open_gate_asks`` is what the daemon asks for the candidates: the gate's
+    identity it needs to judge them (cwd, scope, ask/instance) and nothing of
+    the run's state, which lives outside this database."""
+    tid = st.open("s1", "s1", "ship it?", "")["thread"]["id"]
+    plain = st.post("s1", tid, "free?", kind="ask",
+                    data={"type": "text", "choices": [], "answer": None})["message"]
+    gate = {"kind": "ask", "cwd": "/x", "scope": "s1", "ask": "ask2-9",
+            "instance": "a@1", "label": "a", "prompt": "go?", "options": [],
+            "unavailable": [], "result": None}
+    gated = st.post("s1", tid, "a — go?", kind="ask",
+                    data={"type": "approve", "choices": [], "answer": None, "gate": gate})["message"]
+
+    (row,) = st.open_gate_asks(session="s1")
+    assert (row["thread"], row["seq"], row["id"]) == (tid, gated["seq"], gated["id"])
+    assert row["gate"]["ask"] == "ask2-9" and row["gate"]["cwd"] == "/x"
+    assert st.open_gate_asks(session="s2") == []
+    # a plain ask is not a candidate: there is no run to ask about it
+    assert [r["id"] for r in st.open_gate_asks()] == [gated["id"]]
+
+    assert [a["seq"] for a in st.list("s1")["asks"]] == [plain["seq"], gated["seq"]]
+    left = st.list("s1", exclude_asks={gated["id"]})["asks"]
+    assert [a["seq"] for a in left] == [plain["seq"]]
+    ix = {t["id"]: t for t in st.index(session="s1")["threads"]}
+    assert ix[tid]["open_asks"] == 2 and ix[tid]["open_ask_id"] == plain["id"]
+    ix = {t["id"]: t for t in st.index(session="s1", exclude_asks={gated["id"]})["threads"]}
+    assert ix[tid]["open_asks"] == 1 and ix[tid]["open_ask_seq"] == plain["seq"]
+    # the bound counts what is still waiting: a settled gate frees nothing by
+    # itself (the person never answered the thread), so it stays as it was.
+    assert st.open_asks("s1") == 2
+
+
 def test_t11_choice_and_text_asks(st):
     tid = st.open("s1", "s1", "pick")["thread"]["id"]
     choice = st.post("s1", tid, "어느 쪽?", kind="ask",
