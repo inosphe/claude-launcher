@@ -161,10 +161,16 @@ def getenv(name: str, default: Optional[str] = None) -> Optional[str]:
 
 
 def environ_view() -> Mapping[str, str]:
-    """The caller's environment, read-only (process mode: ``os.environ`` itself)."""
+    """The caller's environment, read-only.
+
+    In process mode the view is over ``os.environ`` itself, so it shows a
+    change made after the call (a test's monkeypatch) but refuses writes:
+    ``environ_view()["X"] = ...`` raises ``TypeError`` instead of changing the
+    process's environment (claunch-2tt2r.1).
+    """
     ctx = current()
     if ctx.env is os.environ:
-        return os.environ
+        return MappingProxyType(os.environ)
     return MappingProxyType(dict(ctx.env, **({SESSION_ENV: ctx.session} if ctx.session else {})))
 
 

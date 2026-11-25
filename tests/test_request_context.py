@@ -69,7 +69,43 @@ def test_process_mode_reads_the_environment_on_every_call(monkeypatch, tmp_path)
     assert rc.session() == "" and rc.getenv("CLAUNCH_SESSION", "dflt") == "dflt"
     monkeypatch.setenv("SOME_VAR", "x")
     assert rc.environ()["SOME_VAR"] == "x"
-    assert rc.environ_view() is os.environ
+    view = rc.environ_view()
+    assert view["SOME_VAR"] == "x"
+    monkeypatch.setenv("SOME_VAR", "y")
+    assert view["SOME_VAR"] == "y"  # a view over os.environ, not a copy
+
+
+def test_environ_view_is_read_only_in_both_modes(monkeypatch, tmp_path):
+    # The docstring said read-only while process mode returned os.environ
+    # itself, so a caller writing to it changed the process (claunch-2tt2r.1).
+    monkeypatch.setenv("SOME_VAR", "x")
+    with pytest.raises(TypeError):
+        rc.environ_view()["SOME_VAR"] = "changed"
+    assert os.environ["SOME_VAR"] == "x"
+    rc.set_mode(rc.DAEMON)
+    try:
+        with rc.bind(_ctx("s-a", str(tmp_path), SOME_VAR="mine")):
+            view = rc.environ_view()
+            assert view["SOME_VAR"] == "mine" and view["CLAUNCH_SESSION"] == "s-a"
+            with pytest.raises(TypeError):
+                view["SOME_VAR"] = "changed"
+    finally:
+        rc.set_mode(rc.PROCESS)
+
+
+def test_the_verify_shell_override_is_the_callers(daemon_mode, monkeypatch, tmp_path):
+    # STAGE 2 INPUT 3: CLAUNCH_CFLOW_SHELL is a session's setting for its own
+    # verify commands. In the daemon it must come from the request; read from
+    # the daemon's environment it would silently ignore the session's value.
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.setenv(runtime.SHELL_ENV, "/daemon/own/shell")
+    with rc.bind(_ctx("s-a", str(tmp_path), **{runtime.SHELL_ENV: "/bin/dash"})):
+        assert runtime.shell_command("true") == (["/bin/dash", "-c", "true"], False)
+    with rc.bind(_ctx("s-b", str(tmp_path), **{runtime.SHELL_ENV: "cmd"})):
+        assert runtime.shell_command("true") == ("true", True)
+    with pytest.raises(rc.NoRequestContext):
+        runtime.shell_command("true")
 
 
 def test_process_mode_reads_the_working_directory_on_every_call(monkeypatch, tmp_path):
