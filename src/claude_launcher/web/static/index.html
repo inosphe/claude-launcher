@@ -782,6 +782,13 @@
                 title="quick-fork: start a copy of this session's conversation as a child, marked 'forked from here'">⑂ fork</button>
         <button id="term-merge" class="term-btn hidden" type="button"
                 title="merge: ask this copy to write a wrap-up of everything since the fork; it goes to the origin and the copy ends">↩ merge</button>
+        <!-- Move this session under another parent, picked by name in a
+             filtering combo box (claunch-v5cav.1) — the rail card's ↳, here
+             for the session on screen. Hidden for an exited session, which
+             cannot be moved under anyone. A narrow bar puts it in the ⋯ menu
+             like its neighbours (toolbar.js). -->
+        <button id="term-reparent" class="term-btn" type="button"
+                title="move this session under another parent — pick the new parent by name">↳ move</button>
         <!-- The session's lifecycle as one radio group (claunch-ndz47):
              resume, hold, pause, kill and archive answer the same question —
              what state the session is in — so they are welded into one pill

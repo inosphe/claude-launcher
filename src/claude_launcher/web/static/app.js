@@ -2554,6 +2554,176 @@ async function detachSessionParent(name, parent) {
   await refreshSessions();
 }
 
+/* Who `name` may be moved under (claunch-v5cav.1): every session the rail
+   knows except the session itself and its own subtree (a cycle — the daemon
+   refuses it), an exited or archived one (it cannot take a child), and the
+   parent it already has (a move that changes nothing). Sorted by name, which
+   is the order the filter is read in. The daemon still has the last word —
+   the depth limit and authority are its rules, not this list's. */
+function reparentCandidates(sessions, name) {
+  const list = sessions || [];
+  const self = list.find((s) => s.name === name);
+  const kids = new Map();
+  for (const s of list) {
+    if (!s.parent) continue;
+    if (!kids.has(s.parent)) kids.set(s.parent, []);
+    kids.get(s.parent).push(s.name);
+  }
+  const below = new Set([name]);
+  const queue = [name];
+  while (queue.length) {
+    for (const k of kids.get(queue.shift()) || []) {
+      if (below.has(k)) continue;
+      below.add(k);
+      queue.push(k);
+    }
+  }
+  const current = self && self.parent;
+  return list
+    .filter((s) => !below.has(s.name) && s.name !== current
+      && s.status !== "exited" && !s.archived_at)
+    .map((s) => s.name)
+    .sort((a, b) => a.localeCompare(b));
+}
+
+/* How many filtered rows the combo box draws. A daemon with hundreds of
+   sessions would otherwise build hundreds of nodes per keystroke; past this
+   the list says how many more match and the reader narrows by typing. */
+const REPARENT_SHOWN = 50;
+
+/* The combo box: an input that filters by name, a listbox under it, and
+   Cancel / Move. Arrow keys move the highlight, Enter picks the highlighted
+   name and a second Enter (or Move) sends it — the pick and the move are
+   two presses, so a stray Enter while typing does not rewire the tree. */
+function reparentCombo(names) {
+  const box = el("div", "reparent-combo");
+  const input = document.createElement("input");
+  input.type = "text";
+  input.className = "reparent-input";
+  input.placeholder = "filter by session name";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.setAttribute("role", "combobox");
+  input.setAttribute("aria-autocomplete", "list");
+  input.setAttribute("aria-controls", "reparent-list");
+  input.setAttribute("aria-expanded", "true");
+  input.setAttribute("aria-label", "new parent session");
+  const list = document.createElement("ul");
+  list.id = "reparent-list";
+  list.className = "reparent-list";
+  list.setAttribute("role", "listbox");
+  const note = el("div", "reparent-note", "");
+  const picked = el("div", "reparent-picked", "");
+  box.append(input, list, note, picked);
+  const state = { shown: [], active: -1, choice: null, onChange: null };
+
+  const sync = () => {
+    [...list.children].forEach((li, i) => {
+      const on = i === state.active;
+      li.classList.toggle("active", on);
+      li.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    const cur = list.children[state.active];
+    if (cur) {
+      input.setAttribute("aria-activedescendant", cur.id);
+      if (cur.scrollIntoView) cur.scrollIntoView({ block: "nearest" });
+    } else {
+      input.removeAttribute("aria-activedescendant");
+    }
+    picked.textContent = state.choice ? `new parent: ${state.choice}` : "";
+    if (state.onChange) state.onChange(state.choice);
+  };
+  const render = () => {
+    const q = input.value.trim().toLowerCase();
+    const hits = q ? names.filter((n) => n.toLowerCase().includes(q)) : names;
+    state.shown = hits.slice(0, REPARENT_SHOWN);
+    list.replaceChildren(...state.shown.map((n, i) => {
+      const li = el("li", "reparent-option", n);
+      li.id = `reparent-opt-${i}`;
+      li.setAttribute("role", "option");
+      li.dataset.name = n;
+      li.addEventListener("mousedown", (e) => e.preventDefault());
+      li.addEventListener("click", () => {
+        state.active = i;
+        state.choice = n;
+        sync();
+        input.focus();
+      });
+      return li;
+    }));
+    input.setAttribute("aria-expanded", state.shown.length ? "true" : "false");
+    if (!names.length) note.textContent = "no session can be the new parent";
+    else if (!hits.length) note.textContent = `no session matches "${input.value.trim()}"`;
+    else if (hits.length > state.shown.length) {
+      note.textContent = `${hits.length - state.shown.length} more — type to narrow`;
+    } else note.textContent = "";
+    state.active = state.shown.length ? 0 : -1;
+    if (state.choice && !state.shown.includes(state.choice)) state.choice = null;
+    sync();
+  };
+  input.addEventListener("input", render);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!state.shown.length) return;
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      state.active = (state.active + step + state.shown.length) % state.shown.length;
+      sync();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const hl = state.shown[state.active];
+      if (!hl) return;
+      if (state.choice === hl && state.onSubmit) state.onSubmit();
+      else { state.choice = hl; sync(); }
+    }
+  });
+  render();
+  return { box, input, state };
+}
+
+/* Move `name` under a parent picked by name (claunch-v5cav.1), from the
+   rail card's ↳ or the header's button. The move is the operator's reparent
+   (POST /parent with no actor); the daemon's refusal — a cycle, an exited
+   parent, the depth limit — is shown as it says it, the way detach shows
+   its own. */
+async function openReparentModal(name) {
+  const cache = typeof sessionsCache === "undefined" ? [] : sessionsCache || [];
+  const self = cache.find((s) => s.name === name);
+  const combo = reparentCombo(reparentCandidates(cache, name));
+  const asked = showModal({
+    title: `Move ${name} under another session`,
+    body: self && self.parent
+      ? `Now a child of ${self.parent}. Its own children move with it.`
+      : `Now a root session. Its own children move with it.`,
+    controls: combo.box,
+    actions: [
+      { label: "Cancel", value: null },
+      { label: "Move", value: true },
+    ],
+  });
+  const move = [...$("modal-actions").querySelectorAll("button")]
+    .find((b) => b.textContent === "Move");
+  combo.state.onChange = (choice) => { if (move) move.disabled = !choice; };
+  combo.state.onSubmit = () => { if (move && !move.disabled) move.click(); };
+  if (move) move.disabled = !combo.state.choice;
+  combo.input.focus();
+  if (!(await asked)) return;
+  const parent = combo.state.choice;
+  if (!parent) return;
+  const resp = await api(`/api/sessions/${encodeURIComponent(name)}/parent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ parent }),
+  });
+  if (!resp.ok) {
+    let msg = `HTTP ${resp.status}`;
+    try { msg = (await resp.json()).error || msg; } catch {}
+    await modalInfo("Move failed", msg);
+    return;
+  }
+  await refreshSessions();
+}
+
 /* A bulk call answers with what it did *and* with what it did not: a session
    that would not stop, one that would not come back. That omission is why
    the rail a second later does not match the count on the button, and left
@@ -6131,6 +6301,10 @@ function railRowActs(name) {
       e.stopPropagation();
       openSpawnModal(name);
     },
+    move: (e) => {
+      e.stopPropagation();   // the row itself attaches; this button does not
+      openReparentModal(name);
+    },
   };
 }
 
@@ -8012,6 +8186,24 @@ async function refreshSessions(options) {
         "button and quick job open";
       if (acts) plus.addEventListener("click", acts.plus);
     }
+    // Move under another parent (claunch-v5cav.1), directly left of the +
+    // so the + keeps its place against the 📌 (claunch-g6ecv). The glyph is
+    // ↳ ("becomes a child of"); ⇄ is already the header's link chip. The daemon
+    // refuses an exited session as a parent, and an exited child has nothing
+    // to report to one, so the row's state denies it the way it denies the +.
+    // Guarded like the observe pin: the harnesses that slice this builder
+    // run without the dialog.
+    let move = null;
+    if (s.status !== "exited" && typeof openReparentModal === "function") {
+      move = document.createElement("button");
+      move.className = "sess-move";
+      move.type = "button";
+      move.dataset.name = s.name;
+      move.textContent = "↳";
+      move.title = "move this session under another parent — pick the new " +
+        "parent by name";
+      if (acts) move.addEventListener("click", acts.move);
+    }
     // The name and the two things that qualify it travel together, in a box
     // that shrinks instead of wrapping. That is the whole trick: the row
     // itself must wrap (the cflow line and the briefing card are full-width
@@ -8073,7 +8265,8 @@ async function refreshSessions(options) {
     // and the name stacked a character per line (claunch-ku033).
     const actions = document.createElement("span");
     actions.className = "rail-actions";
-    actions.append(...(plus ? [plus] : []),
+    actions.append(...(move ? [move] : []),
+                   ...(plus ? [plus] : []),
                    ...(pin ? [pin] : []),
                    ...(observePin ? [observePin] : []), info);
     li.append(dot, head, meta, railCwd, ...(railCtx ? [railCtx] : []),
@@ -23188,6 +23381,10 @@ function syncSessionHandoffControls(name = currentName) {
   const fork = $("term-fork");
   const merge = $("term-merge");
   if (fork) fork.classList.toggle("hidden", !which.fork);
+  // The move (claunch-v5cav.1) rides the same sync: it follows the attached
+  // session and goes away when that session has exited.
+  const reparent = $("term-reparent");
+  if (reparent) reparent.classList.toggle("hidden", !session || session.status === "exited");
   if (merge) {
     merge.classList.toggle("hidden", !which.merge);
     const state = handoffControlState(session);
@@ -23206,6 +23403,11 @@ if ($("term-fork")) {
 if ($("term-merge")) {
   $("term-merge").addEventListener("click", () => {
     if (currentName) requestHandoff(currentName, "", "merge");
+  });
+}
+if ($("term-reparent")) {
+  $("term-reparent").addEventListener("click", () => {
+    if (currentName) openReparentModal(currentName);
   });
 }
 

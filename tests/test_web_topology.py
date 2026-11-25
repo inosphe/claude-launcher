@@ -992,6 +992,7 @@ BROWSER_CHECKS = [
     "pageassets_browser.cjs",
     "chartdetail_browser.cjs",
     "railchart_browser.cjs",
+    "reparent_browser.cjs",
     "artifactscleanup_browser.cjs",
     "artifactsmeasure_browser.cjs",
     "hive_browser.cjs",
