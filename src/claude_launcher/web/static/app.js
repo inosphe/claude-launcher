@@ -82473,7 +82473,12 @@ let startFailures = new Map();
 function renderTermFatal() {
   const chip = $("term-fatal");
   const row = $("term-fatal-row");
-  const rec = currentName ? startFailures.get(currentName) : null;
+  /* A reduced harness has neither node (notice_check.js and two others build a
+     slice of this file without the session globals): this function must return
+     before it reaches `currentName`, which is the way it has always behaved. */
+  if (!chip && !row) return;
+  const rec = typeof currentName !== "undefined" && currentName
+    ? startFailures.get(currentName) : null;
   const sig = rec ? `${rec.id}|${rec.message || ""}` : "";
   if (chip && chip.dataset.sig === sig && (!row || row.dataset.sig === sig)) return;
   if (chip) {
