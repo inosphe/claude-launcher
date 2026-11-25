@@ -881,10 +881,40 @@ def test_the_ps1_guide_does_not_offer_winget_or_a_missing_port():
     assert "bootstrap-vcpkg.bat" in text
 
 
+def test_the_ps1_guide_puts_vcpkg_on_PATH_and_returns_to_the_repo_root():
+    """The six lines have to run one after another in one shell (claunch-0vtm9 rework).
+
+    Bootstrapping does not add vcpkg to PATH, and PowerShell does not search the
+    current directory, so the install line fails right after `cd vcpkg` unless
+    PATH is set. That `cd` is still in effect two lines later, so the script's
+    relative path has to be reached from the repository root first.
+    """
+    text = PS1.read_text(encoding="utf-8")
+    start = text.index("고치려면 아래 명령을 차례로 실행한 뒤")
+    guide = text[start:text.index("지금 어떻게 할까요?", start)]
+    assert '$env:VCPKG_ROOT = "<vcpkg root>"; $env:PATH = "$env:VCPKG_ROOT;$env:PATH"' in guide
+    assert "cd <저장소 루트>" in guide
+    assert "pwsh -File tools\\install_freethreaded.ps1 -Rebuild -VcpkgRoot $env:VCPKG_ROOT" in guide
+    # Order is the point: each line keeps the shell state of the ones above it.
+    assert (
+        guide.index('$env:VCPKG_ROOT = "')
+        < guide.index("vcpkg install libsrtp[openssl]:x64-windows")
+        < guide.index("cd <저장소 루트>")
+        < guide.index("pwsh -File tools\\install_freethreaded.ps1")
+    )
+    # A cmd user gets the equivalent of both: set the variable, then `.\vcpkg`.
+    assert "set PATH=%VCPKG_ROOT%;%PATH%" in guide
+    assert ".\\vcpkg install" in guide
+
+
 def test_the_readme_points_at_the_same_vcpkg_route():
     text = (PS1.parents[1] / "README.md").read_text(encoding="utf-8")
     assert "libsrtp2:x64-windows" not in text, "the vcpkg port is libsrtp[openssl]"
     assert VCPKG_DOCS in text
+    # The install line needs vcpkg on PATH (or a `.\vcpkg` spelling); bootstrapping
+    # does not put it there (claunch-0vtm9 rework).
+    assert "does not add it to `PATH`" in text
+    assert ".\\vcpkg install" in text
 
 
 # -VcpkgRoot / CLAUNCH_FT_VCPKG_ROOT: the caller says where vcpkg is, the script

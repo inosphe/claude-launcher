@@ -79,9 +79,12 @@ the override replaces. `aiortc` has no `cp314t` wheels, so the optional `p2p`
 extra needs the `libsrtp2` headers and compiles them from source: on Linux
 `libsrtp2-dev`, `libssl-dev` and `pkg-config`, on macOS `brew install srtp openssl pkg-config`
 (plus the Xcode Command Line Tools for the `zvec` build), on Windows the vcpkg port
-`libsrtp[openssl]` (`vcpkg install libsrtp[openssl]:x64-windows`). vcpkg has no
-winget package: install it by cloning
-[the repository and running `bootstrap-vcpkg.bat`](https://learn.microsoft.com/en-us/vcpkg/get_started/overview).
+`libsrtp[openssl]` (`vcpkg install libsrtp[openssl]:x64-windows`, run from inside
+the cloned `vcpkg` directory after putting it on `PATH` —
+`$env:PATH = "<vcpkg root>;$env:PATH"` — or as `.\vcpkg install ...`, which needs
+no `PATH` change). vcpkg has no winget package: install it by cloning
+[the repository and running `bootstrap-vcpkg.bat`](https://learn.microsoft.com/en-us/vcpkg/get_started/overview);
+bootstrapping does not add it to `PATH`.
 `-VcpkgRoot <path>` (or `CLAUNCH_FT_VCPKG_ROOT`) says where that tree is; the
 script then puts its `lib` and `include` directories on `LIB` and `INCLUDE`
 itself, so neither has to be exported by hand. The script checks for them

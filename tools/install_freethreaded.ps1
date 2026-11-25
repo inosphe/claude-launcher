@@ -263,11 +263,20 @@ $p2pReason
   거치는 느린 경로로 동작합니다. (이 기능의 이름은 p2p입니다.)
 
 고치려면 아래 명령을 차례로 실행한 뒤 이 스크립트를 다시 실행하세요
-(vcpkg가 이미 있으면 앞의 두 줄은 건너뜁니다. <vcpkg root>는 vcpkg를 설치한 폴더입니다):
+(vcpkg가 이미 있으면 앞의 두 줄은 건너뜁니다. <vcpkg root>는 vcpkg를 설치한 폴더,
+<저장소 루트>는 이 저장소를 체크아웃한 폴더입니다. 아래는 PowerShell 기준입니다):
     git clone https://github.com/microsoft/vcpkg.git
     cd vcpkg; .\bootstrap-vcpkg.bat
+    $env:VCPKG_ROOT = "<vcpkg root>"; $env:PATH = "$env:VCPKG_ROOT;$env:PATH"
     vcpkg install libsrtp[openssl]:x64-windows
-    pwsh -File tools\install_freethreaded.ps1 -Rebuild -VcpkgRoot <vcpkg root>
+    cd <저장소 루트>
+    pwsh -File tools\install_freethreaded.ps1 -Rebuild -VcpkgRoot $env:VCPKG_ROOT
+
+cmd에서 실행한다면 셋째 줄 대신 set VCPKG_ROOT=<vcpkg root>와
+set PATH=%VCPKG_ROOT%;%PATH%를 실행하고, 넷째 줄은 .\vcpkg install ...로 적으세요.
+부트스트랩은 vcpkg를 PATH에 넣지 않으므로 셋째 줄 없이는 vcpkg 명령이 실행되지
+않습니다. 다섯째 줄이 필요한 이유는 cd vcpkg가 남아 있어 이 스크립트의 상대
+경로가 그 폴더에 없기 때문입니다.
 
 vcpkg는 winget으로 설치할 수 없습니다. 위 설치 절차는 공식 문서를 따릅니다:
     https://learn.microsoft.com/en-us/vcpkg/get_started/overview
@@ -432,7 +441,7 @@ $P2pLine = if ($P2pInstalled) {
     '빠른 직접 연결 기능: 포함됨 (브라우저와 데몬이 중계 서버를 거치지 않고 연결될 수 있습니다)'
 } else {
     '빠른 직접 연결 기능: 포함되지 않음. 이 설치는 중계 서버를 거치는 느린 경로로 동작합니다.' + [Environment]::NewLine +
-    '  이 기능을 추가하려면: https://learn.microsoft.com/en-us/vcpkg/get_started/overview 대로 vcpkg를 설치하고 vcpkg install libsrtp[openssl]:x64-windows 로 라이브러리를 갖춘 뒤 pwsh -File tools\install_freethreaded.ps1 -Rebuild -VcpkgRoot <vcpkg root>'
+    '  이 기능을 추가하려면: https://learn.microsoft.com/en-us/vcpkg/get_started/overview 대로 vcpkg를 설치하고(부트스트랩은 vcpkg를 PATH에 넣지 않으므로 그 폴더를 PATH에 넣거나 .\vcpkg로 실행합니다) vcpkg install libsrtp[openssl]:x64-windows 로 라이브러리를 갖춘 뒤, 저장소 루트에서 pwsh -File tools\install_freethreaded.ps1 -Rebuild -VcpkgRoot <vcpkg root>'
 }
 
 Write-Host @"
