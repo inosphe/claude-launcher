@@ -233,13 +233,14 @@ globalThis.CanvasPage = (() => {
       terminal: typeof s.terminal === "function" ? s.terminal : null,
       openChannel: typeof s.openChannel === "function" ? s.openChannel : null,
       setLinkFocus: typeof s.setLinkFocus === "function" ? s.setLinkFocus : null,
-      // The session-scoped verbs the page already has, by name:
-      // `action(verb, session)`. A tile's header control passes its own
-      // tile's session, never whatever the session screen is attached to.
-      action: typeof s.action === "function" ? s.action : null,
       // app.js runHeaderVerb(id, name, "canvas", btn): the header verbs, shared
       // with the session screen (claunch-1ltfz.1).
       verb: typeof s.verb === "function" ? s.verb : null,
+      // app.js HEADER_PANES and openHeaderPane(id, name, "canvas"): which
+      // header controls open a pane, and the press that opens a canvas window
+      // of the tile's session (claunch-1ltfz.2).
+      panes: typeof s.panes === "function" ? s.panes : null,
+      openPane: typeof s.openPane === "function" ? s.openPane : null,
       // `visit(session)`: a press on a tile is the reader going to that
       // session, so the page's session tab list records it the way opening
       // the session's own page does (app.js showView).
@@ -887,27 +888,17 @@ globalThis.CanvasPage = (() => {
   const TILE_OWN = {
     "term-size": (t) => { if (t && t.term && t.link) t.term.stealSize(); },
   };
-  /* The header buttons that open one of the session's panes. On the session
-     screen each toggles that pane under (or beside) the terminal; on a tile
-     each toggles a canvas window of the tile's session (claunch-canvas-
+  /* The header buttons that open one of the session's panes, by the page's
+     own table (app.js HEADER_PANES, claunch-1ltfz.2): on the session screen
+     each toggles that pane under (or beside) the terminal; on a tile each
+     toggles a canvas window of the tile's session (claunch-canvas-
      implement-lntx1.5) — the page does not change. Keyed by the control's
      name (the session screen's id, the tile copy's `data-sh`). */
-  const TILE_PANES = {
-    "term-splitbtn": "run",
-    "term-simsbtn": "sims",
-    "term-categorybtn": "category",
-    "term-chartbtn": "chart",
-    "term-rebrief": "packs",
-    "term-subprocbtn": "subprocs",
-    "term-clibtn": "cli",
-    "term-vmbtn": "vm",
-    "term-wrapupbtn": "wrapup",
-    "term-planbtn": "plan",
-    "term-chatbtn": "chat",
-    "term-qabtn": "qa",
-    "term-threadsbtn": "threads",
-    "term-beadstreebtn": "beadstree",
-  };
+  function paneTable() {
+    const table = hooks.panes ? hooks.panes() : null;
+    return table && typeof table === "object" ? table : {};
+  }
+  function paneOf(id) { return paneTable()[id] || null; }
   /* The elements a press means something on. A title or a badge is text, and
      a press on it must not take the reader off the canvas. */
   const PRESSABLE = "button, a[href], summary, select, input, [role=button], [role=menuitem]";
@@ -924,10 +915,10 @@ globalThis.CanvasPage = (() => {
       const name = el.dataset.sh;
       const run = TILE_VERBS.has(name) && hooks.verb;
       const own = TILE_OWN[name];
-      const pane = TILE_PANES[name];
-      if (pane && canDraw(pane)) {
+      const pane = paneOf(name);
+      if (pane && canDraw(pane) && hooks.openPane) {
         if (typeof ev.preventDefault === "function") ev.preventDefault();
-        togglePanel(sessionName, pane);
+        hooks.openPane(name, sessionName);
         return;
       }
       if (own) {
@@ -1751,7 +1742,7 @@ globalThis.CanvasPage = (() => {
   function paintPaneButtons(session) {
     const t = tiles.get(session);
     if (!t || !t.header) return;
-    for (const [id, kind] of Object.entries(TILE_PANES)) {
+    for (const [id, kind] of Object.entries(paneTable())) {
       const b = t.header.find(id);
       if (b && b.setAttribute) b.setAttribute("aria-pressed", String(panelShows(session, kind)));
     }

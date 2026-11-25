@@ -234,7 +234,6 @@ const HARNESS = [
         setLinkFocus: (link, on) => {
           if (link) window.__focusFrames.push({ name: link.name, on });
         },
-        action: (verb, name) => { window.__actions.push({ verb, name }); },
         verb: (id, name) => { window.__actions.push({ verb: id, name }); },
         forward: (name, id, value) => { window.__forwarded.push({ name, id, value }); },
         screenHoldsSize: (name) => name === window.__screenHolds,

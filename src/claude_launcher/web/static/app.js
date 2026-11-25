@@ -219,10 +219,16 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   openChannel,
   setLinkFocus,
   // The verbs a tile's header may run against the tile's own session
-  // (`canvas-page.js` TILE_ACTIONS). Each one is already parameterised by
+  // (`canvas-page.js` TILE_VERBS). Each one is already parameterised by
   // name here; handing them over by name is what lets a tile's control act on
   // its own session instead of on whatever the session screen shows.
   verb: (id, name, btn) => runHeaderVerb(id, name, "canvas", btn),
+  // The pane buttons (claunch-1ltfz.2): the table a tile reads to know which
+  // of its controls open a pane, and the press itself, which opens a canvas
+  // window of the tile's session. Read when a press comes -- HEADER_PANES is
+  // declared further down this script.
+  panes: () => HEADER_PANES,
+  openPane: (id, name) => openHeaderPane(id, name, "canvas"),
   // A press on a tile is the reader going to that session: the session tab
   // bar records it as `showView("terminal")` does for the session's page
   // (th-0cdcb8 m-e3be14c1). Read when the press comes — `sessionTabHistory`
@@ -344,6 +350,40 @@ function runHeaderVerb(id, name, host, btn) {
   const verb = HEADER_VERBS[id];
   if (!verb || !name) return false;
   verb(name, host || "session", btn || null);
+  return true;
+}
+
+/* The header's pane buttons, keyed by the control's id (claunch-1ltfz.2): the
+   pane each one opens. The two hosts read the same table. On the session
+   screen ("session") a press toggles that pane of the attached session beside
+   the terminal, or its window while the panels float (toggleSplitPane reads
+   the screen's own session, as it always has); the briefing button keeps its
+   strip under the header there (toggleBriefTop). On a canvas tile ("canvas")
+   a press toggles a canvas window of the tile's own session
+   (canvas-page.js togglePanel), so the page does not change. */
+const HEADER_PANES = {
+  "term-splitbtn": "run", "term-simsbtn": "sims", "term-categorybtn": "category",
+  "term-chartbtn": "chart", "term-rebrief": "packs", "term-subprocbtn": "subprocs",
+  "term-clibtn": "cli", "term-vmbtn": "vm", "term-wrapupbtn": "wrapup",
+  "term-planbtn": "plan", "term-chatbtn": "chat", "term-qabtn": "qa",
+  "term-threadsbtn": "threads", "term-beadstreebtn": "beadstree",
+  "term-fleetbtn": "fleet", "term-brief": "briefing",
+};
+
+/* Open (or close) the pane `id` names, for `name`, from `host`. A control
+   with no pane is a no-op, and so is a canvas press with no session -- the
+   caller falls back to its own handling. */
+function openHeaderPane(id, name, host) {
+  const kind = HEADER_PANES[id];
+  if (!kind) return false;
+  if (host === "canvas") {
+    const page = globalThis.CanvasPage;
+    if (!name || !page || typeof page.togglePanel !== "function") return false;
+    page.togglePanel(name, kind);
+    return true;
+  }
+  if (id === "term-brief") toggleBriefTop();
+  else toggleSplitPane(kind);
   return true;
 }
 
@@ -13958,6 +13998,9 @@ function refreshRailSeen(list) {
    same idempotent shape as the cflow badge above. */
 const briefingOpen = new Set();     // session names whose card is folded open
 const briefingCache = new Map();    // name -> {phase, data?, error?}
+// The briefing cards drawn as canvas windows: {name, body}, added and removed
+// by mountPaneInstance; paintBriefingPanes redraws them with the others.
+const briefingInstances = new Set();
 /* Whether the daemon has an llm: block to summarise with — said by the
    session-list response the rail already polls. Optimistic until the first
    poll answers; a daemon too old to say is treated as configured, so the
@@ -14343,6 +14386,12 @@ function paintBriefingPanes() {
     const body = rec && rec.body;
     if (!body || typeof body.replaceChildren !== "function") continue;
     body.replaceChildren(renderBriefingCard(rec.name, briefingCache.get(rec.name)));
+  }
+  // The canvas's briefing windows (mountPaneInstance), one per tile session.
+  for (const w of briefingInstances) {
+    if (w.body && typeof w.body.replaceChildren === "function") {
+      w.body.replaceChildren(renderBriefingCard(w.name, briefingCache.get(w.name)));
+    }
   }
 }
 
@@ -22258,8 +22307,6 @@ async function pauseSession(name) {
   }
 }
 
-async function pauseCurrentSession() { await pauseSession(currentName); }
-
 if ($("term-pause")) $("term-pause").addEventListener("click", () => runHeaderVerb("term-pause", currentName));
 
 /* Hold (claunch-5l35i): free the program of a session you are done with for
@@ -22755,7 +22802,7 @@ async function resumeAttachedSession(name, btn) {
    Floating, the card is a window like the other panels (claunch-arhf5.5):
    the same press opens and closes that window, and the two ways of showing it
    are never up at once — the strip belongs to the column it was cut for. */
-$("term-brief").addEventListener("click", () => {
+function toggleBriefTop() {
   if (!currentName) return;
   if (sessLayoutFor(currentName).float) {
     toggleSplitPane("briefing");
@@ -22767,7 +22814,8 @@ $("term-brief").addEventListener("click", () => {
     return;
   }
   toggleBriefing(currentName);
-});
+}
+$("term-brief").addEventListener("click", () => openHeaderPane("term-brief", currentName));
 
 $("term-observer").addEventListener("click", () => runHeaderVerb("term-observer", currentName));
 
@@ -33319,7 +33367,8 @@ const PANE_INSTANCE_MODULES = {
   chat: "ChatMode",
 };
 function paneInstanceKinds() {
-  return ["run", "chart", "threads", "qa", "both", ...Object.keys(PANE_INSTANCE_MODULES)];
+  return ["run", "chart", "threads", "qa", "both", "briefing", "fleet",
+          ...Object.keys(PANE_INSTANCE_MODULES)];
 }
 
 /* One pane of one session, drawn into `body` as an instance of its own (the
@@ -33357,6 +33406,27 @@ function mountPaneInstance(kind, body, name, opts = {}) {
   if (kind === "chart") {
     const flow = globalThis.DurableFlow?.mount(body, name, { api }) || null;
     return { kind, unmount() { if (flow) flow.unmount(); } };
+  }
+  // The briefing card (claunch-1ltfz.2): drawn from the same cache as the
+  // session screen's strip and window, and redrawn with them when a briefing
+  // lands (paintBriefingPanes), so the ⟳ on any surface moves all of them.
+  if (kind === "briefing") {
+    const entry = { name, body };
+    briefingInstances.add(entry);
+    if (!briefingCache.has(name)) fetchBriefing(name, false);
+    body.replaceChildren(renderBriefingCard(name, briefingCache.get(name)));
+    return {
+      kind,
+      unmount() { briefingInstances.delete(entry); body.replaceChildren(); },
+    };
+  }
+  // The milestone fleet the session belongs to, as an instance of its own
+  // (fleet-pane.js create): its poll and state are this window's.
+  if (kind === "fleet") {
+    const inst = globalThis.FleetPane?.create ? globalThis.FleetPane.create() : null;
+    if (!inst) return null;
+    inst.mount(body, name);
+    return { kind, inst, unmount() { inst.unmount(); } };
   }
   if (isTalkPane(kind)) {
     const inst = globalThis.TalkPane?.create ? globalThis.TalkPane.create() : null;
@@ -33457,25 +33527,26 @@ async function refreshSplit(kind = "run", target) {
   renderSplit(rec, data);
 }
 
-/* The ⬒ button: writes the choice down; syncSplitPane (via the setter) is
-   what actually opens and closes the pane, so a press and a reload agree. */
-$("term-splitbtn").addEventListener("click", () => toggleSplitPane("run"));
-$("term-simsbtn").addEventListener("click", () => toggleSplitPane("sims"));
-$("term-categorybtn").addEventListener("click", () => toggleSplitPane("category"));
-$("term-rebrief").addEventListener("click", () => toggleSplitPane("packs"));
-$("term-subprocbtn").addEventListener("click", () => toggleSplitPane("subprocs"));
-$("term-chartbtn").addEventListener("click", () => toggleSplitPane("chart"));
+/* The pane buttons go through HEADER_PANES (openHeaderPane). The ⬒ button:
+   writes the choice down; syncSplitPane (via the setter) is what actually
+   opens and closes the pane, so a press and a reload agree. */
+$("term-splitbtn").addEventListener("click", () => openHeaderPane("term-splitbtn", currentName));
+$("term-simsbtn").addEventListener("click", () => openHeaderPane("term-simsbtn", currentName));
+$("term-categorybtn").addEventListener("click", () => openHeaderPane("term-categorybtn", currentName));
+$("term-rebrief").addEventListener("click", () => openHeaderPane("term-rebrief", currentName));
+$("term-subprocbtn").addEventListener("click", () => openHeaderPane("term-subprocbtn", currentName));
+$("term-chartbtn").addEventListener("click", () => openHeaderPane("term-chartbtn", currentName));
 // The session's own shell (cli-pane.js): always available — every session
 // has one, and the daemon spawns it on the pane's first viewer.
-$("term-clibtn").addEventListener("click", () => toggleSplitPane("cli"));
-$("term-vmbtn").addEventListener("click", () => toggleSplitPane("vm"));
-$("term-wrapupbtn").addEventListener("click", () => toggleSplitPane("wrapup"));
-$("term-planbtn").addEventListener("click", () => toggleSplitPane("plan"));
-$("term-chatbtn").addEventListener("click", () => toggleSplitPane("chat"));
-$("term-qabtn").addEventListener("click", () => toggleSplitPane("qa"));
-$("term-threadsbtn").addEventListener("click", () => toggleSplitPane("threads"));
-$("term-beadstreebtn").addEventListener("click", () => toggleSplitPane("beadstree"));
-$("term-fleetbtn").addEventListener("click", () => toggleSplitPane("fleet"));
+$("term-clibtn").addEventListener("click", () => openHeaderPane("term-clibtn", currentName));
+$("term-vmbtn").addEventListener("click", () => openHeaderPane("term-vmbtn", currentName));
+$("term-wrapupbtn").addEventListener("click", () => openHeaderPane("term-wrapupbtn", currentName));
+$("term-planbtn").addEventListener("click", () => openHeaderPane("term-planbtn", currentName));
+$("term-chatbtn").addEventListener("click", () => openHeaderPane("term-chatbtn", currentName));
+$("term-qabtn").addEventListener("click", () => openHeaderPane("term-qabtn", currentName));
+$("term-threadsbtn").addEventListener("click", () => openHeaderPane("term-threadsbtn", currentName));
+$("term-beadstreebtn").addEventListener("click", () => openHeaderPane("term-beadstreebtn", currentName));
+$("term-fleetbtn").addEventListener("click", () => openHeaderPane("term-fleetbtn", currentName));
 
 /* One pane, two contents: pressing the lit button closes it, pressing the
    other one switches what the open pane shows. */

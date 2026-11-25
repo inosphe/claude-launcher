@@ -150,9 +150,19 @@ const PANE_BUTTONS = {
   "term-clibtn": "cli", "term-vmbtn": "vm", "term-wrapupbtn": "wrapup",
   "term-planbtn": "plan", "term-chatbtn": "chat", "term-qabtn": "qa",
   "term-threadsbtn": "threads", "term-beadstreebtn": "beadstree",
+  // The two a tile used to carry to the session screen (claunch-1ltfz.2).
+  "term-fleetbtn": "fleet", "term-brief": "briefing",
 };
 const KINDS = ["run", "chart", "threads", "qa", "both", "sims", "category", "packs",
-  "subprocs", "cli", "vm", "wrapup", "plan", "beadstree", "chat"];
+  "subprocs", "cli", "vm", "wrapup", "plan", "beadstree", "chat", "briefing", "fleet"];
+/* The page's own pane table (app.js HEADER_PANES, claunch-1ltfz.2): a tile
+   reads which of its controls open a pane from it, through hooks.panes. */
+const HEADER_PANES = (() => {
+  const a = app.indexOf("const HEADER_PANES = {");
+  const b = a < 0 ? -1 : app.indexOf("};", a) + 2;
+  try { return a < 0 ? {} : new Function(app.slice(a, b) + "\nreturn HEADER_PANES;")(); }
+  catch { return {}; }
+})();
 
 /* ---- a sandbox --------------------------------------------------------- */
 function build(o = {}) {
@@ -226,6 +236,10 @@ function build(o = {}) {
   const spec = {
     api: async () => ({ ok: true, status: 200, json: async () => ({ answers: {} }) }),
     forward: (name, id, value) => forwarded.push({ name, id, value }),
+    // app.js hands over its pane table and openHeaderPane(id, name, "canvas"),
+    // which toggles the tile session's window on this page.
+    panes: () => HEADER_PANES,
+    openPane: (id, name) => ctx.CanvasPage.togglePanel(name, HEADER_PANES[id]),
   };
   if (!o.noPane) {
     spec.pane = paneHook;
@@ -284,6 +298,8 @@ const live = (mounts, kind, name) => mounts.filter((m) => m.live && m.kind === k
           mounts.filter((m) => m.kind === kind).map((m) => [m.name, m.live]));
   }
   check("no press was forwarded to the session screen", forwarded.length === 0, forwarded);
+  check("the page's pane table is the buttons this check presses",
+        JSON.stringify(HEADER_PANES) === JSON.stringify(PANE_BUTTONS), HEADER_PANES);
   check("one window per pane slot (the conversation window is one)",
         page.panels.length === Object.keys(PANE_BUTTONS).length - 1, page.panels);
 }

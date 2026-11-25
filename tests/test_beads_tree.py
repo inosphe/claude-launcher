@@ -322,7 +322,9 @@ def test_the_pane_is_reachable_from_the_session_header():
     assert '"chat", "qa", "threads", "both", "beadstree", "fleet"]' in app   # pane allow-list
     assert 'if (kind === "beadstree") { globalThis.BeadsTreePane?.mount(body, name); return rec; }' in app
     assert 'if (kind === "beadstree") globalThis.BeadsTreePane?.unmount();' in app
-    assert '$("term-beadstreebtn").addEventListener("click", () => toggleSplitPane("beadstree"));' in app
+    # The button opens its pane through the header's pane table (claunch-1ltfz.2).
+    assert '"term-threadsbtn": "threads", "term-beadstreebtn": "beadstree",' in app
+    assert '$("term-beadstreebtn").addEventListener("click", () => openHeaderPane("term-beadstreebtn", currentName));' in app
     assert '  "term-beadstreebtn", "term-fleetbtn",\n' in app    # MOBILE_HEADER_PANE_BUTTONS
     # The toolbar's fit order and its overflow glyph, or the button stays in
     # the row when the column narrows (or vanishes from the ⋯ menu's icon).

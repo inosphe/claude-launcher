@@ -6,7 +6,9 @@
    presses every verb on both hosts: it records which function ran and with
    which session name. It also reads each session-screen listener and checks
    that it passes the attached session (currentName) through runHeaderVerb,
-   and that canvas-page.js routes the same fifteen ids to hooks.verb. */
+   and that canvas-page.js routes the same fifteen ids to hooks.verb. The
+   sixteen pane buttons go the same way through HEADER_PANES and
+   openHeaderPane (claunch-1ltfz.2). */
 "use strict";
 const fs = require("fs");
 const path = require("path");
@@ -104,6 +106,67 @@ check("canvas tile: TILE_VERBS is the same fifteen ids",
       JSON.stringify(tileIds) === JSON.stringify(VERBS.slice().sort()), tileIds);
 check("canvas tile: a verb press calls hooks.verb with the tile's session",
       /hooks\.verb\(name, sessionName, el\)/.test(canvas));
+
+/* The pane buttons (claunch-1ltfz.2): sixteen controls, one table. On the
+   session screen a press toggles that pane of the attached session
+   (toggleSplitPane reads the screen's own session; the briefing button keeps
+   its strip, toggleBriefTop); on a canvas tile it toggles a canvas window of
+   the tile's session (CanvasPage.togglePanel). */
+const PANES = {
+  "term-splitbtn": "run", "term-simsbtn": "sims", "term-categorybtn": "category",
+  "term-chartbtn": "chart", "term-rebrief": "packs", "term-subprocbtn": "subprocs",
+  "term-clibtn": "cli", "term-vmbtn": "vm", "term-wrapupbtn": "wrapup",
+  "term-planbtn": "plan", "term-chatbtn": "chat", "term-qabtn": "qa",
+  "term-threadsbtn": "threads", "term-beadstreebtn": "beadstree",
+  "term-fleetbtn": "fleet", "term-brief": "briefing",
+};
+const pa = src.indexOf("const HEADER_PANES = {");
+const pb = pa < 0 ? -1 : src.indexOf("\n}\n", src.indexOf("function openHeaderPane(")) + 2;
+check("app.js declares HEADER_PANES and openHeaderPane", pa >= 0 && pb > pa);
+const pcalls = [];
+const prec = (fn) => (...args) => { pcalls.push({ fn, args }); };
+const pstubs = {
+  toggleSplitPane: prec("toggleSplitPane"), toggleBriefTop: prec("toggleBriefTop"),
+  globalThis: { CanvasPage: { togglePanel: prec("togglePanel") } },
+};
+let pctx = { HEADER_PANES: {}, openHeaderPane: () => false };
+if (pa >= 0 && pb > pa) {
+  try {
+    pctx = new Function(...Object.keys(pstubs), src.slice(pa, pb) + "\nreturn { HEADER_PANES, openHeaderPane };")(
+      ...Object.values(pstubs));
+  } catch (err) {
+    check("the pane table evaluates", false, String(err));
+  }
+}
+check("the pane table holds exactly the sixteen pane buttons",
+      JSON.stringify(pctx.HEADER_PANES) === JSON.stringify(PANES), pctx.HEADER_PANES);
+for (const [id, kind] of Object.entries(PANES)) {
+  pcalls.length = 0;
+  const ran = pctx.openHeaderPane(id, "s2", "session");
+  const sfn = id === "term-brief" ? "toggleBriefTop" : "toggleSplitPane";
+  check(`session: ${id} runs ${sfn}`,
+        ran === true && pcalls.length === 1 && pcalls[0].fn === sfn
+          && (sfn === "toggleBriefTop" || pcalls[0].args[0] === kind), pcalls);
+  pcalls.length = 0;
+  const cran = pctx.openHeaderPane(id, "s2", "canvas");
+  check(`canvas: ${id} opens the ${kind} window of the tile's session`,
+        cran === true && pcalls.length === 1 && pcalls[0].fn === "togglePanel"
+          && pcalls[0].args[0] === "s2" && pcalls[0].args[1] === kind, pcalls);
+  const re = new RegExp('\\$\\("' + id + '"\\)\\.addEventListener\\("click", \\(\\) => openHeaderPane\\("' + id + '", currentName\\)\\)');
+  check(`session screen: ${id} goes through openHeaderPane`, re.test(src));
+}
+pcalls.length = 0;
+check("a canvas press with no session opens nothing",
+      pctx.openHeaderPane("term-planbtn", "", "canvas") === false && pcalls.length === 0, pcalls);
+// The tile has no pane table of its own: it asks the page's (hooks.panes)
+// and opens through the page's openHeaderPane (hooks.openPane).
+check("canvas tile: no TILE_PANES table of its own", !/const TILE_PANES\b/.test(canvas));
+check("canvas tile: a pane press opens through hooks.openPane with the tile's session",
+      /hooks\.openPane\(name, sessionName\)/.test(canvas));
+// The pane kinds a tile can draw include the two the tile used to forward.
+const kinds = /function paneInstanceKinds\(\) \{\s*return \[([^\]]*)\]/.exec(src);
+check("fleet and briefing are drawable as canvas windows",
+      !!kinds && /"fleet"/.test(kinds[1]) && /"briefing"/.test(kinds[1]), kinds && kinds[1]);
 
 if (failures) { console.log(failures + " failure(s)"); process.exit(1); }
 console.log("headerverbs_check: ok");
