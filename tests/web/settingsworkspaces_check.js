@@ -87,6 +87,9 @@ const ctx = {
   wsWorktreeList: (w) => el("div", "ws-worktrees", w.name),
   wsRefreshAllBar: () => el("div", "ws-refresh-all", "bar"),
   installPanel: () => el("div", "card", "installPanel"),
+  // the page's pull-request remotes card (claunch-5xqhd); its own test is
+  // workspaceremote_check.js
+  ghRemotesCard: () => el("section", "card", "ghRemotesCard"),
   profilesPanel: () => el("div", "card", "profilesPanel"),
   settingsLangPicker: () => el("label", "settings-lang", "Language"),
   sessionUsagePanel: (v) => v.appendChild(el("section", "card", "sessionUsagePanel")),
@@ -119,7 +122,7 @@ for (const name of WORKSPACE_CARDS) {
 // Nothing else moved: General keeps every machine setting, and the
 // Workspaces tab carries only the registry's cards.
 assert.deepEqual(general, CARDS.filter((c) => !WORKSPACE_CARDS.includes(c)));
-assert.deepEqual(workspaces, ["wsAddCard", "projectsCard", "beadsBoardsPointer"]);
+assert.deepEqual(workspaces, ["wsAddCard", "ghRemotesCard", "projectsCard", "beadsBoardsPointer"]);
 // The registry list itself went with them, and is drawn into the page's own
 // view: Settings' view is left as it was.
 drawn("workspaces");
@@ -201,7 +204,7 @@ octx.openSettings("workspaces");
 // summary its row badges are (claunch-gax44), and the cached disk usage
 // (claunch-2oait).
 assert.deepEqual([...called].sort(),
-  ["refreshBeadsBoards", "refreshProjects", "refreshVscode", "refreshWsGitSummary",
+  ["refreshBeadsBoards", "refreshGhStatus", "refreshProjects", "refreshVscode", "refreshWsGitSummary",
    "refreshWsUsage"]);
 
 called.length = 0;

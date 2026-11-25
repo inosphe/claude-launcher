@@ -37642,6 +37642,8 @@ function openSettings(section) {
     refreshVscode();
     refreshWsGitSummary();
     refreshWsUsage();
+    // the page draws each workspace's pull-request remote from this
+    refreshGhStatus();
     return;
   }
   refreshHarnesses().then(() => { if (wsOpen) renderWorkspaces(); });
@@ -37991,6 +37993,96 @@ function ghCard() {
     card.appendChild(el("p", "wf-note",
       tx("settings.ghCard.nothing-to-run-yet")));
   }
+  return card;
+}
+
+/* Each registered workspace's pull-request remote, on the Workspaces page.
+   It draws the same answer Settings ▸ GitHub CLI draws (/api/tools/gh), read
+   per workspace: which remote its pull requests go to, and -- when that is
+   not recorded yet -- the command that records it, spelled with this
+   repository's own path and a remote it actually has. The Settings card
+   printed `<remote name>` here and left the reader to work out which of
+   their remotes the fleet means (claunch-5xqhd). */
+function ghRemotesCard() {
+  const card = el("div", "ws-add gh-card");
+  const head = el("div", "gh-head");
+  head.appendChild(el("h3", null, "Pull-request remotes"));
+  const again = el("button", "wf-btn clear", ghChecking ? "Checking…" : "Re-check");
+  again.type = "button";
+  again.disabled = ghChecking;
+  again.title = "ask the daemon again — after a git config";
+  again.addEventListener("click", () => refreshGhStatus());
+  head.appendChild(again);
+  card.appendChild(head);
+  card.appendChild(el("p", "wf-note",
+    tx("settings.ghCard.what-a-worker-landing")));
+  if (ghError) {
+    card.appendChild(el("p", "error", ghError));
+    return card;
+  }
+  const st = ghStatus;
+  if (!st) {
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
+    return card;
+  }
+  const cli = st.client || {};
+  const hosts = st.hosts || [];
+  const facts = [
+    cli.installed ? `gh ${cli.version || "?"}` : "gh NOT installed (on the daemon's PATH)",
+    `${hosts.filter((h) => h.authenticated).length}/${hosts.length} host(s) signed in`,
+  ];
+  const summary = el("p", "beads-bits gh-summary", facts.join("  ·  "));
+  summary.classList.add(cli.installed ? "ok" : "bad");
+  card.appendChild(summary);
+
+  const repos = st.repositories || [];
+  if (!repos.length) {
+    card.appendChild(el("p", "wf-note", tx("settings.ghCard.nothing-to-run-yet")));
+    return card;
+  }
+  const list = el("div", "rag-index-list");
+  for (const r of repos) {
+    const row = el("div", "rag-index-row");
+    const text = el("div", "rag-index-text");
+    text.appendChild(el("strong", null, r.name));
+    for (const rem of r.remotes || []) {
+      const s = el("span", "beads-bits");
+      if (rem.error) {
+        s.textContent = rem.error;
+        s.classList.add("bad");
+      } else {
+        s.textContent = `${rem.remote} → ${rem.host}/${rem.slug || "?"}` +
+          (rem.configured
+            ? `  ·  claunch.pr.remote, base ${rem.base}`
+            : "  ·  claunch.pr.remote unset");
+        if (rem.configured) s.classList.add("ok");
+      }
+      text.appendChild(s);
+    }
+    const pr = r.pr || {};
+    if (!pr.configured && pr.command) {
+      const note = el("p", "wf-note ws-pr-remote");
+      note.appendChild(el("span", null, pr.error
+        ? "claunch.pr.remote does not name a usable remote here. On the machine that runs the daemon:"
+        : "claunch.pr.remote is unset. On the machine that runs the daemon:"));
+      note.appendChild(el("code", "mono ws-pr-remote-command", pr.command));
+      const copy = el("button", "wf-btn clear", "copy");
+      copy.type = "button";
+      copy.title = "copy the command";
+      copy.addEventListener("click", () => {
+        if (navigator.clipboard) navigator.clipboard.writeText(pr.command);
+      });
+      note.appendChild(copy);
+      if ((pr.remotes || []).length > 1) {
+        note.appendChild(el("span", "wf-note",
+          ` GitHub remotes here: ${pr.remotes.join(", ")}.`));
+      }
+      text.appendChild(note);
+    }
+    row.appendChild(text);
+    list.appendChild(row);
+  }
+  card.appendChild(list);
   return card;
 }
 
@@ -46387,6 +46479,9 @@ function workspacesRenderParts() {
     (meshCache || []).map((m) => m.name),
     (sessionsCache || []).map((x) => [x.name, x.cwd, x.project]),
     beadsBoardsLoaded, beadsBoardsLoaded && beadsBoardsCache.length,
+    // /api/tools/gh lands asynchronously; the pull-request remotes card
+    // redraws from it (claunch-5xqhd).
+    ghStatus, ghError, ghChecking,
   ];
 }
 
@@ -46426,6 +46521,11 @@ function workspacesPanel(view) {
     if (wsSyncOpen.has(w.name)) list.appendChild(keyed(wsSyncPanel(w), "sync:" + w.name));
   }
   view.appendChild(list);
+
+  // The same answer Settings ▸ GitHub CLI draws, read per workspace: which
+  // remote each one lands its pull requests through, and the `git config`
+  // line that records it when it is not recorded yet (claunch-5xqhd).
+  view.appendChild(ghRemotesCard());
 
   view.appendChild(projectsCard());
   // The board editors live in Settings ▸ Beads now (claunch-6hhbz.2). Two

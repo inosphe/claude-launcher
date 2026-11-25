@@ -21,7 +21,9 @@ public mirror and the enterprise host is the common shape) says which one
 lands its pull requests through ``git config claunch.pr.remote``; when that
 key is unset every remote's host is listed with ``configured: false`` so the
 user sees the choice they still have to make, and the guide spells the
-``git config`` line for it.
+``git config`` line for it -- with that repository's own path and a remote
+name it actually has (``origin`` first), never a placeholder the reader has
+to fill in (claunch-5xqhd).
 """
 
 from __future__ import annotations
@@ -148,18 +150,23 @@ def repository_hosts(cwd: str) -> List[dict]:
     if code != 0:
         return []
     remotes = [r.strip() for r in listing.splitlines() if r.strip()]
-    rows: List[dict] = []
+    # Every remote is resolved, not just the chosen one: the error row below
+    # has to name a remote the fix could actually write, and that name is
+    # only known from the ones that have a host (claunch-5xqhd).
+    resolved: List[Tuple[str, str, Optional[str]]] = []
     for remote in remotes:
-        if chosen and remote != chosen:
-            continue
         _, url = _git(cwd, "remote", "get-url", remote)
         host, slug = parse_remote_url(url)
-        if not host:
-            continue
-        rows.append({
+        if host:
+            resolved.append((remote, host, slug))
+    rows: List[dict] = [
+        {
             "host": host, "remote": remote, "slug": slug,
             "configured": bool(chosen), "base": base or "master",
-        })
+        }
+        for remote, host, slug in resolved
+        if not chosen or remote == chosen
+    ]
     if chosen and not rows:
         # The key names a remote this repository does not have (renamed,
         # removed, or a local path): the worker fails on exactly this line,
@@ -167,12 +174,90 @@ def repository_hosts(cwd: str) -> List[dict]:
         rows.append({
             "host": None, "remote": chosen, "slug": None,
             "configured": True, "base": base or "master",
+            # the remotes a fix could name -- the ones with a GitHub host
+            "remotes": [remote for remote, _host, _slug in resolved],
             "error": (
                 f"{REMOTE_KEY} = {chosen!r}, but this repository has no GitHub "
                 f"remote of that name (remotes: {', '.join(remotes) or 'none'})"
             ),
         })
     return rows
+
+
+def _quote(path: str) -> str:
+    """One path as a single shell word. Quoted only when it holds
+    whitespace, so the common line stays readable in both sh and cmd."""
+    path = str(path or "")
+    return f'"{path}"' if re.search(r"\s", path) else path
+
+
+def _suggest_remote(names: Iterable[str]) -> Optional[str]:
+    """Which remote the guide should name for ``claunch.pr.remote``.
+
+    ``origin`` when the repository has one -- the remote a worker and the
+    operator both reach for -- else the first name ``git remote`` lists.
+    The guide used to print ``<remote name>`` and left the reader to work
+    out which of their remotes the fleet lands through (claunch-5xqhd).
+    """
+    names = [n for n in names if n]
+    if "origin" in names:
+        return "origin"
+    return names[0] if names else None
+
+
+def pr_hint(rows: List[dict], path: str) -> dict:
+    """What one repository's pull-request remote needs, in the words the
+    user acts on.
+
+    ``command`` is the ``git config`` line for this repository, spelled with
+    its own path and remote name -- ``None`` when nothing is missing. A
+    repository whose ``claunch.pr.remote`` names a missing or local remote
+    is as unconfigured as one with no key at all: the worker stops on the
+    same line either way. ``error`` carries the reason the key is unusable.
+    """
+    existing: List[str] = [r["remote"] for r in rows if not r.get("error")]
+    if not existing:
+        for r in rows:
+            existing.extend(r.get("remotes") or [])
+    errored = next((r for r in rows if r.get("error")), None)
+    configured = errored is None and any(r.get("configured") for r in rows)
+    suggest = None if configured else _suggest_remote(existing)
+    if configured:
+        command = None
+    elif suggest:
+        command = f"git -C {_quote(path)} config {REMOTE_KEY} {suggest}"
+    else:
+        # nothing here has a GitHub host: the honest next step is reading
+        # what the repository does have, not naming a remote that is not there
+        command = f"git -C {_quote(path)} remote -v"
+    return {
+        "configured": configured,
+        "remote": next(
+            (r["remote"] for r in rows
+             if r.get("configured") and not r.get("error")), None),
+        "suggest": suggest,
+        "command": command,
+        "remotes": existing,
+        "error": (errored or {}).get("error"),
+        "path": str(path),
+    }
+
+
+def pr_note(hint: dict) -> str:
+    """The line under a hint's command: which remotes the name could have
+    been, and the other key a worker reads."""
+    names = hint.get("remotes") or []
+    if not names:
+        note = ("No remote of this repository has a GitHub host, so there is "
+                f"no name to write yet -- `git -C {_quote(hint.get('path'))} "
+                "remote -v` lists the remotes it has.")
+    elif len(names) == 1:
+        note = f"{names[0]} is the only remote here with a GitHub host."
+    else:
+        note = (f"GitHub remotes here: {', '.join(names)}. The line names "
+                f"{hint['suggest']}; put another in its place when that is the "
+                "one your pull requests go to.")
+    return note + f" Set {BASE_KEY} too when the base branch is not master."
 
 
 _ACCOUNT = re.compile(r"[Ll]ogged in to \S+ (?:account|as) (\S+)")
@@ -222,18 +307,19 @@ def status(
     cli = client(which)
     repos: List[dict] = []
     by_host: Dict[str, dict] = {}
-    unconfigured: List[str] = []
-    broken: List[str] = []
+    unconfigured: List[Tuple[str, dict]] = []
+    broken: List[Tuple[str, dict, dict]] = []
     for label, path in repositories:
         rows = hosts_of(path)
         if not rows:
             continue
-        repos.append({"name": label, "path": path, "remotes": rows})
-        if not any(r["configured"] for r in rows):
-            unconfigured.append(label)
+        hint = pr_hint(rows, path)
+        repos.append({"name": label, "path": path, "remotes": rows, "pr": hint})
+        if not any(r.get("configured") for r in rows):
+            unconfigured.append((label, hint))
         for r in rows:
             if r.get("error"):
-                broken.append(f"{label}: {r['error']}")
+                broken.append((label, r, hint))
                 continue
             entry = by_host.setdefault(r["host"], {"host": r["host"], "repositories": []})
             entry["repositories"].append(label)
@@ -266,19 +352,18 @@ def status(
                     "unattended, GH_ENTERPRISE_TOKEN (GH_TOKEN for github.com) in "
                     "its environment does the same without a prompt.",
         })
-    for label in unconfigured:
+    for label, hint in unconfigured:
         guide.append({
             "why": f"{label}: {REMOTE_KEY} is unset, so a remote worker there has to "
                    "ask which remote its pull requests go to.",
-            "run": f"git config {REMOTE_KEY} <remote name>",
-            "note": f"Run it in that repository. {BASE_KEY} <branch> as well when "
-                    "the base is not master.",
+            "run": hint["command"],
+            "note": pr_note(hint),
         })
-    for line in broken:
+    for label, row, hint in broken:
         guide.append({
-            "why": line,
-            "run": f"git config {REMOTE_KEY} <an existing remote>",
-            "note": "",
+            "why": f"{label}: {row['error']}",
+            "run": hint["command"],
+            "note": pr_note(hint),
         })
     ready = (
         cli["installed"] and bool(hosts)
