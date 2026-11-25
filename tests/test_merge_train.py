@@ -526,7 +526,8 @@ def test_collect_requests_reads_leader_runs_only():
             {"workflow": "improv-worker-v2", "landing": [{"issue": "Z", "tip": TIP_C}]}]
     out = clock_mod.collect_requests(manager, mesh, runs_of=lambda cwd, s: runs,
                                      common_of=lambda cwd: REPO)
-    assert out == {REPO: {"checkout": "/co", "rows": [
+    # session_candidates normalises the cwd: "/co" is "\co" on Windows.
+    assert out == {REPO: {"checkout": os.path.normpath("/co"), "rows": [
         {"issue": "A", "tip": TIP_A, "seq": 3, "branch": "x", "status": "waiting",
          "leader": "s29", "at": ""}]}}
 
