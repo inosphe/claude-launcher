@@ -184,10 +184,24 @@ def repository_hosts(cwd: str) -> List[dict]:
     return rows
 
 
+# Characters a shell acts on: `&` backgrounds, `$` and a backtick expand, `;`
+# and `|` split, `<`/`>` redirect, quotes end the word. A path holding one of
+# them cannot be pasted back as it was printed (claunch-5xqhd.2).
+_SHELL_SPECIAL = re.compile(r"[&$;`\"'|<>()]")
+
+
 def _quote(path: str) -> str:
-    """One path as a single shell word. Quoted only when it holds
-    whitespace, so the common line stays readable in both sh and cmd."""
+    """One path as a single shell word.
+
+    Whitespace alone gets double quotes -- the one form sh and cmd read the
+    same way. A path holding a character the shell acts on gets POSIX single
+    quotes instead: nothing inside them expands, and an embedded ``'`` becomes
+    ``'\\''`` (close, an escaped quote, reopen). cmd.exe quotes differently;
+    that is out of scope here (claunch-5xqhd.2).
+    """
     path = str(path or "")
+    if _SHELL_SPECIAL.search(path):
+        return "'" + path.replace("'", "'\\''") + "'"
     return f'"{path}"' if re.search(r"\s", path) else path
 
 
