@@ -121,6 +121,7 @@ from . import reposync_gate
 from . import resume_gate
 from . import kill_gate
 from . import adopt_gate
+from . import parent_notice
 from . import broadcast_gate
 from . import flow_nudge
 from . import spawn_gate
@@ -998,6 +999,9 @@ def build_app(
     # runtime-only like the board's wind-downs. An exit of any kind makes a
     # pending request on that session moot, so it rides the same hook.
     app["handoff"] = handoff_mod.Handoffs()
+    # A quick-fork merge moves the copy's live children to the target; they
+    # are told through the same delivery as every parent change (v5cav.3).
+    app["handoff"].parent_notify = functools.partial(_deliver_to_session, manager)
     manager.exit_hooks.append(lambda s: app["handoff"].forget(s.sdef.name))
     # Semantic search over that board and this fleet (daemon/rag.py): one
     # service per daemon, injected for tests. Off until the rag: block is
@@ -16110,9 +16114,8 @@ async def h_session_reparent(request: web.Request) -> web.Response:
     if not parent:
         return json_error(400, "'parent' is required")
     try:
-        result = await _reparent_and_link(
-            request.app, child, parent, actor=str(body.get("actor") or "")
-        )
+        actor = str(body.get("actor") or "")
+        result = await _reparent_and_link(request.app, child, parent, actor=actor)
     except ManagerError as exc:
         msg = str(exc)
         if "no session named" in msg:
@@ -16120,7 +16123,22 @@ async def h_session_reparent(request: web.Request) -> web.Response:
         if "does not command" in msg or "cannot move itself" in msg:
             return json_error(403, msg)
         return json_error(400, msg)
+    result["told"] = _tell_parent_change(request.app, result, actor=actor)
     return json_response(result)
+
+
+def _tell_parent_change(app, result: dict, *, actor: str) -> dict:
+    """Type the parent-change notice into the new parent, the former parent
+    and the moved child (claunch-v5cav.3) -- the reparent and detach routes'
+    one call. An approved adopt request does not come here: adopt_gate tells
+    the same three sessions itself."""
+    return parent_notice.tell(
+        functools.partial(_deliver_to_session, app["manager"]),
+        child=str(result.get("session") or ""),
+        parent=result.get("parent"),
+        previous=result.get("previous"),
+        actor=actor,
+    )
 
 
 async def _reparent_and_link(app, child: str, parent: str, *, actor: str) -> dict:
@@ -16153,8 +16171,9 @@ async def h_session_detach(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
     child = request.match_info["name"]
     body = await _json_body(request)
+    actor = str(body.get("actor") or "")
     try:
-        result = manager.detach(child, actor=str(body.get("actor") or ""))
+        result = manager.detach(child, actor=actor)
     except ManagerError as exc:
         msg = str(exc)
         if "no session named" in msg:
@@ -16164,7 +16183,35 @@ async def h_session_detach(request: web.Request) -> web.Response:
         return json_error(400, msg)
     mm = request.app.get("mesh")
     result["cut"] = await mm.unlink_lineage(child, result["previous"]) if mm else []
+    result["told"] = _tell_parent_change(
+        request.app, {**result, "parent": None}, actor=actor
+    )
     return json_response(result)
+
+
+def _parents(manager: SessionManager) -> Dict[str, Optional[str]]:
+    return {s.sdef.name: s.sdef.parent or None for s in manager.list()}
+
+
+def _tell_parent_moves(
+    app, before: Dict[str, Optional[str]], *, actor: str = ""
+) -> Dict[str, dict]:
+    """Tell every session whose parent differs from ``before`` (a
+    :func:`_parents` snapshot) -- the children a record removal moved up to
+    its own parent (:meth:`SessionManager.escalate_children`). Read from the
+    tree itself, so a clear that promotes a child twice (its parent and its
+    grandparent both go) tells it once, from where it was to where it is.
+    Returns ``{child: told}``."""
+    manager: SessionManager = app["manager"]
+    told: Dict[str, dict] = {}
+    for name, parent in _parents(manager).items():
+        if name not in before or before[name] == parent:
+            continue
+        told[name] = parent_notice.tell(
+            functools.partial(_deliver_to_session, manager),
+            child=name, parent=parent, previous=before[name], actor=actor,
+        )
+    return told
 
 
 async def h_sessions_clear(request: web.Request) -> web.Response:
@@ -16261,9 +16308,12 @@ async def h_sessions_clear(request: web.Request) -> web.Response:
                 "dry_run": True,
             }
         )
+    before = _parents(manager)
     removed = manager.clear(logs=logs, keep=[k["name"] for k in kept])
+    told = _tell_parent_moves(request.app, before)
     return json_response(
-        {"removed": removed, "kept": kept, "logs": logs, "stopped": stopped}
+        {"removed": removed, "kept": kept, "logs": logs, "stopped": stopped,
+         "told": told}
     )
 
 
@@ -17877,12 +17927,14 @@ async def h_session_delete(request: web.Request) -> web.Response:
     above = manager.get(name).sdef.parent
     if above not in {s.sdef.name for s in manager.list()}:
         above = ""  # already dangling — the same answer escalate_children gives
+    before = _parents(manager)
     try:
         session, touched = manager.remove(
             name, children="remove" if cascade else "escalate"
         )
     except ManagerError as exc:
         return json_error(409, str(exc))
+    told = _tell_parent_moves(request.app, before)
     body = {**session.info()}
     if cascade:
         body["removed_children"] = touched
@@ -17898,6 +17950,7 @@ async def h_session_delete(request: web.Request) -> web.Response:
             for child in touched:
                 opened.extend(await mm.link_lineage(child, above))
         body["connected"] = opened
+        body["told"] = told
     return json_response(body)
 
 

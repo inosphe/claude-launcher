@@ -545,6 +545,56 @@ def test_merge_moves_the_forks_live_children_under_the_merge_target(
     asyncio.run(run())
 
 
+def test_a_merge_tells_only_the_moved_children_of_their_new_parent(
+    home, tmp_path, forkable, typed, monkeypatch
+):
+    """claunch-v5cav.3: the children a merge moves get the parent-change
+    notice. The target does not -- its handoff block already lists them as
+    its children -- and neither does the copy, which ends in the same step."""
+    _register_py_harness()
+    queued = []
+
+    def fake_queue(self, text, **_kw):
+        queued.append((self.sdef.name, text if isinstance(text, str) else text()))
+        return True
+
+    monkeypatch.setattr(Session, "queue_delivery", fake_queue)
+
+    async def run():
+        mgr = _mgr()
+        client = await _serve(mgr, MeshManager(mgr, root=tmp_path / "mesh"))
+        try:
+            mgr.create(SessionDef(name="a", harness="py", cwd=str(tmp_path)))
+            assert (await client.post("/api/sessions/a/quick-fork", headers=BEARER)).status == 201
+            mgr.create(SessionDef(name="c1", harness="py", cwd=str(tmp_path), parent="a-qf1"))
+            mgr.create(SessionDef(name="c2", harness="py", cwd=str(tmp_path), parent="a-qf1"))
+            await client.post("/api/sessions/a-qf1/handoff", json={}, headers=BEARER)
+            queued.clear()
+            resp = await client.post(
+                "/api/sessions/a-qf1/handoff", json={"text": "wrap"}, headers=BEARER,
+            )
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["adopted"] == ["c1", "c2"]
+            notes = [(n, t) for n, t in queued if t.startswith("[claunch parent-change]")]
+            assert [n for n, _ in notes] == ["c1", "c2"]
+            for name, text in notes:
+                assert f"you ({name}) were moved" in text
+                assert "under a (you were under a-qf1; by a-qf1)" in text
+                assert "a is your parent now" in text
+            # the target hears of them once, in its handoff block
+            assert not any(
+                "[claunch parent-change]" in t for n, t in typed + queued if n == "a"
+            )
+            assert "c1, c2" in [t for n, t in typed if n == "a"][-1]
+            await _wait_for(lambda: mgr.get("a-qf1").exited, "the fork to end")
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_a_sibling_forks_children_follow_the_work_to_the_origin(
     home, tmp_path, forkable, typed
 ):

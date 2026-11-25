@@ -59,7 +59,7 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
 from .. import store
-from . import actors
+from . import actors, parent_notice
 
 log = logging.getLogger("claunch.handoff")
 
@@ -583,6 +583,10 @@ class Handoffs:
         #: one moment the source's record and the delivered text are both in
         #: hand. A hook that raises is logged and does not undo the delivery.
         self.completed_hooks: list = []
+        #: ``(session, message) -> delivered`` for the parent-change notice
+        #: the moved children of a merge get (claunch-v5cav.3); None sends
+        #: nothing. The daemon sets it to its session delivery.
+        self.parent_notify = None
 
     # ---- reading ---------------------------------------------------------- #
     def state(self, name: str) -> Optional[dict]:
@@ -840,6 +844,15 @@ class Handoffs:
             try:
                 moved = manager.escalate_children(source, to=settled["target"])
                 manager.persist()
+                # Only the children are told: the target's block above
+                # already names them as its children, and the copy (their
+                # former parent) ends below.
+                for child in moved:
+                    parent_notice.tell(
+                        self.parent_notify, child=child,
+                        parent=settled["target"], previous=source,
+                        actor=source, roles=("child",),
+                    )
             except Exception as exc:
                 log.exception(
                     "handoff: %r merged into %r but its children could not be "
