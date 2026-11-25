@@ -394,11 +394,17 @@ def vm_on(home):
 
 def _owned_host_pids(root: Path) -> list:
     """Live PTY hosts under ``root`` (by their pid files) that this test
-    process owns -- found by the owner mark in their environment, so a host a
-    daemon subprocess started is caught too. Where there is no /proc to read
+    process owns. A process counts only when its command line says it is the
+    host for that directory (``client._is_host_process``): the owner mark is
+    in this process's environment, so every program a test starts inherits
+    it, and a pid file naming such a program (``sleep``) is not a host
+    (claunch-2wbwt). Where /proc is there, the owner mark in the host's
+    environment is required as well, so a host a daemon subprocess started
+    is caught and another run's host is not. Where there is no /proc to read
     that environment from (macOS), a pid file under ``root`` is this test's
-    own, so the process counts when its command line says it is the host for
-    that directory (``client._is_host_process``)."""
+    own, so the command line alone decides."""
+    from claude_launcher.daemon.ptyhost import client
+
     found = []
     try:
         pid_files = list(root.rglob("ptyhost.pid"))
@@ -408,11 +414,10 @@ def _owned_host_pids(root: Path) -> list:
     for pid_file in pid_files:
         try:
             pid = int(pid_file.read_text(encoding="ascii").strip())
+            if not client._is_host_process(pid, pid_file.parent):
+                continue
             if not have_proc:
-                from claude_launcher.daemon.ptyhost import client
-
-                if client._is_host_process(pid, pid_file.parent):
-                    found.append(pid)
+                found.append(pid)
                 continue
             with open(f"/proc/{pid}/environ", "rb") as fh:
                 env = fh.read().split(b"\0")
