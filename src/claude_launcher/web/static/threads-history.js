@@ -166,7 +166,9 @@
   // is the target, else the target's kept one, else none (Loading…).
   function restoreDetail() {
     const id = target();
-    if (id && (!state.detail || state.detail.thread.id !== id)) state.detail = detailCache.get(id) || null;
+    if (id && (!state.detail || !state.detail.thread || state.detail.thread.id !== id)) {
+      state.detail = detailCache.get(id) || null;
+    }
   }
   // The threads pane's helpers (threads-pane.js loads first on the dashboard).
   const pane = () => globalThis.ThreadsPane || {};
@@ -485,6 +487,61 @@
     return loadDetail();
   }
 
+  /* Answer or call off an ask from its card (claunch-6djkn.2). The page
+     posts the same routes the session's pane posts, and reads the thread
+     again afterwards: the answer lands on the entry, and this page has no
+     poll of its own to notice it. The kept detail is dropped because it was
+     read before the answer. */
+  async function answerEntry(tid, seq, decision, text) {
+    const key = `ask:${tid}:${seq}`;
+    if (state.sending.has(key)) return;
+    state.sending.add(key);
+    state.notice = null;
+    render();
+    try {
+      const body = decision === undefined ? { text } : { decision, ...(text ? { text } : {}) };
+      const resp = await globalThis.api(
+        `/api/threads/${encodeURIComponent(tid)}/asks/${seq}/answer`,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      detailCache.delete(tid);
+      if (state.detail && state.detail.thread.id === tid) state.detail = null;
+    } catch (error) {
+      state.notice = { tid, text: error.message || String(error) };
+    } finally {
+      state.sending.delete(key);
+    }
+    if (!state.open) return;
+    render();
+    return loadDetail();
+  }
+
+  async function withdrawEntry(tid, seq, text) {
+    const key = `ask:${tid}:${seq}`;
+    if (state.sending.has(key)) return;
+    state.sending.add(key);
+    state.notice = null;
+    render();
+    try {
+      const resp = await globalThis.api(
+        `/api/threads/${encodeURIComponent(tid)}/asks/${seq}/withdraw`,
+        { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ kind: "cancel", ...(text ? { text } : {}) }) });
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      detailCache.delete(tid);
+      if (state.detail && state.detail.thread.id === tid) state.detail = null;
+    } catch (error) {
+      state.notice = { tid, text: error.message || String(error) };
+    } finally {
+      state.sending.delete(key);
+    }
+    if (!state.open) return;
+    render();
+    return loadDetail();
+  }
+
   function refilter() {
     state.page = 1;
     load();
@@ -784,6 +841,22 @@
       if (answer.at && answer.text) msg.append(body(node("div", "thh-body thh-answer"), answer.text, thread && thread.id));
       if (withdrawn && withdrawn.text) {
         msg.append(body(node("div", "thh-body thh-answer"), withdrawn.text, thread && thread.id));
+      }
+      // The answer controls, on the card itself (claunch-6djkn.2): this page
+      // used to be read-only here, and the user asked for the buttons where
+      // the card is read. The gate's options are on `gate` because the
+      // daemon annotates every read of a thread with them.
+      const closedByGate = !!(gate && gate.state && gate.state !== "open");
+      if (!answer.at && !withdrawn && !closedByGate && typeof pane().askControls === "function") {
+        const key = `ask:${thread.id}:${m.seq}`;
+        msg.append(pane().askControls({
+          type: data.type || "text",
+          gate,
+          choices: data.choices,
+          busy: state.sending.has(key),
+          onAnswer: (decision, text) => answerEntry(thread.id, m.seq, decision, text),
+          onWithdraw: gate ? undefined : (text) => withdrawEntry(thread.id, m.seq, text),
+        }));
       }
     }
     const pics = images(m);
@@ -1185,19 +1258,11 @@
     const tags = guestTags(t);
     for (const m of d.messages) msgs.append(message(m, t, tags, true));
     if (sent) msgs.append(sentMessage(sent));
-    box.append(msgs);
-    // A reference that named a message this thread's read range does not hold
-    // says so once (claunch-6t2m1.1.1) -- the reader followed an address and
-    // would otherwise land at the top with no explanation. A message the read
-    // did reach scrolls instead; there is no note then.
-    if (state.jumpMiss && state.jump && state.jump.id === t.id
-        && state.jump.mid === state.jumpMiss) {
-      box.append(node("p", "wf-note thh-jump-miss",
-                      `이 메시지(${state.jumpMiss})는 읽어 온 범위에 없습니다 — 위의 「이전 메시지 더 보기」로 더 읽어 보세요.`));
-    }
     // The conversation is read from its end a page at a time (claunch-jfb6u):
-    // the page before what is shown is one button away, or a scroll to the
-    // top of this box.
+    // the page before what is shown is one button away. The messages run
+    // oldest at the top and newest at the bottom, so that button sits above
+    // them, where the page it loads would land (claunch-6djkn.2) — the same
+    // place the session's threads pane puts its own.
     if (d.has_older) {
       const older = node("button", "term-btn thh-older",
                          state.detailBusy ? "불러오는 중…" : "이전 메시지 더 보기");
@@ -1207,6 +1272,16 @@
       box.append(older);
     } else if (d.messages.length) {
       box.append(node("p", "wf-note thh-older-top", "The start of this conversation."));
+    }
+    box.append(msgs);
+    // A reference that named a message this thread's read range does not hold
+    // says so once (claunch-6t2m1.1.1) -- the reader followed an address and
+    // would otherwise land at the top with no explanation. A message the read
+    // did reach scrolls instead; there is no note then.
+    if (state.jumpMiss && state.jump && state.jump.id === t.id
+        && state.jump.mid === state.jumpMiss) {
+      box.append(node("p", "wf-note thh-jump-miss",
+                      `이 메시지(${state.jumpMiss})는 읽어 온 범위에 없습니다 — 위의 「이전 메시지 더 보기」로 더 읽어 보세요.`));
     }
     if (d.more) {
       box.append(node("p", "wf-note", "Later messages not shown — the session's threads pane has the whole thread."));

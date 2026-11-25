@@ -580,25 +580,31 @@ def test_t12_the_list_carries_the_waiting_asks(st):
             "unavailable": [], "result": None}
     a4 = st.post("s1", other, "a — go?", kind="ask",
                  data={"type": "approve", "choices": [], "answer": None, "gate": gate})["message"]
+    # A choice ask's options ride the list (claunch-6djkn.2): the card answers
+    # it in place, so it needs the options it would otherwise read a thread for.
+    a5 = st.post("s1", tid, "고르세요", kind="ask",
+                 data={"type": "choice", "choices": ["x", "y"], "answer": None})["message"]
 
     st.answer(S.USER, other, a2["seq"], decision="a")
     st.withdraw(S.USER, tid, a3["seq"], kind="cancel")
 
     asks = st.list("s1")["asks"]
-    assert [a["seq"] for a in asks] == [a1["seq"], a4["seq"]]     # a1, then the gate ask
+    assert [a["seq"] for a in asks] == [a1["seq"], a4["seq"], a5["seq"]]   # a1, the gate, the choice
     only = asks[0]
     assert (only["thread"], only["title"], only["id"], only["type"]) == (
         tid, "ship it?", a1["id"], "approve")
     assert only["text"] == "첫 줄"                    # one line: the card's body
     assert only["gate"] is None
     assert asks[1]["gate"] == {"kind": "ask", "scope": "s1", "child": None}
-    assert st.open_asks("s1") == len(asks) == 2
+    assert asks[1]["choices"] == [] and asks[0]["choices"] == []
+    assert asks[2]["choices"] == ["x", "y"]          # the choice card's options
+    assert st.open_asks("s1") == len(asks) == 3
 
     # another session's asks stay out of this list; its own list has them.
     s2tid = st.open("s2", "s2", "theirs", "")["thread"]["id"]
     st.post("s2", s2tid, "s2's question", kind="ask",
             data={"type": "text", "choices": [], "answer": None})
-    assert [a["title"] for a in st.list("s1")["asks"]] == ["ship it?", "second"]
+    assert [a["title"] for a in st.list("s1")["asks"]] == ["ship it?", "second", "ship it?"]
     assert [a["title"] for a in st.list("s2")["asks"]] == ["theirs"]
 
 

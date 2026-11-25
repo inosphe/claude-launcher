@@ -413,6 +413,18 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.ok(waiting.byClass('thh-ask-waiting').length === 1
             && waiting.textContent.includes('답변 대기'), 'an unanswered ask says 답변 대기');
   assert.strictEqual(waiting.byClass('thh-answer').length, 0);
+  // The buttons the ask is answered with sit on the card itself
+  // (claunch-6djkn.2): this page draws 세션 패널과 같은 컨트롤을 붙인다.
+  const askBtns = waiting.byClass('th-ask-btn');
+  assert.deepStrictEqual(askBtns.map((b) => b.textContent), ['승인', '거절'],
+                         'the unanswered ask carries its answers');
+  assert.strictEqual(waiting.byClass('th-ask-note').length, 1, 'and its note box');
+  assert.strictEqual(waiting.byClass('th-ask-withdraw').length, 1, 'and the way to call it off');
+  calls.length = 0;
+  askBtns[0].listeners.click();
+  await settle();
+  assert.ok(calls.includes('/api/threads/th-ask/asks/1/answer'),
+            'the card answers through the same route the pane posts');
   reply = () => ({ threads: [askThread({ decision: 'approve', text: 'go', at: '2026-10-14T10:01:00+00:00' })],
     total: 1, page: 1, per_page: 20, pages: 1, sessions });
   page.open('feed');
@@ -422,6 +434,8 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
             && answered.textContent.includes('사용자 답변 · 승인'), 'the answered ask shows the decision');
   assert.ok(answered.textContent.includes('go') && answered.byClass('thh-answer').length === 1,
             'the answer note lands under the question');
+  assert.strictEqual(answered.byClass('th-ask-btn').length, 0,
+                     'an answered ask offers nothing more to press');
 
   // An ask the user called off (claunch-c6wtt) is settled on the read-only
   // page too: its chip says which way, and a rediscuss comment shows under it.
@@ -948,6 +962,13 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     assert.strictEqual(view.byClass('thh-msg').length, 20, 'twenty messages, the newest page');
     const older = view.byClass('thh-older')[0];
     assert.ok(older, 'the page before it is offered');
+    // It sits above the messages (claunch-6djkn.2): the sort is oldest first,
+    // so the page it loads lands at the top -- the same place the session's
+    // threads pane puts its own button.
+    const detailBox = view.byClass('thh-detail')[0];
+    const msgsBox = detailBox.byClass('thh-msgs')[0];
+    assert.ok(detailBox.children.indexOf(older) < detailBox.children.indexOf(msgsBox),
+              'the older-page button is drawn above the conversation, not under it');
     pgCalls.length = 0;
     older.listeners.click();
     await settle();

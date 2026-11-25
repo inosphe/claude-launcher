@@ -184,7 +184,9 @@ TOOLS = [
                     "were invited into as a guest (reviewer and advisor only), each with 'guest' (who "
                     "invited you, how many messages you have not read, and how many of those the owner "
                     "wrote -- owner_unread). 'asks' lists the asks still waiting for the user (thread, "
-                    "title, seq, id, type, text), the same count the 50-card thread_ask bound counts.",
+                    "title, seq, id, type, choices, text), the same count the 50-card thread_ask bound "
+                    "counts; 'choices' are a choice ask's own options, so a card can be answered "
+                    "without reading the thread again.",
      "inputSchema": {"type": "object", "properties": {
          "closed": {"type": "boolean", "description": "include closed threads (default false)"}, **_FULL}}},
     {"name": "thread_read",
