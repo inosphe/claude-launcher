@@ -166,9 +166,7 @@
   // is the target, else the target's kept one, else none (Loading…).
   function restoreDetail() {
     const id = target();
-    if (id && (!state.detail || !state.detail.thread || state.detail.thread.id !== id)) {
-      state.detail = detailCache.get(id) || null;
-    }
+    if (id && (!state.detail || state.detail.thread.id !== id)) state.detail = detailCache.get(id) || null;
   }
   // The threads pane's helpers (threads-pane.js loads first on the dashboard).
   const pane = () => globalThis.ThreadsPane || {};
@@ -366,6 +364,13 @@
       // reads forward from the start.
       const data = await fetchJson(`/api/threads/${encodeURIComponent(id)}?before=0&limit=${DETAIL_PAGE}&mark_read=1`);
       if (seq !== state.detailSeq || !state.open) return;
+      // Every place that reads `state.detail.thread` assumes a detail has
+      // one. A read that answers with no thread (`{}` from a route that was
+      // asked for an id it does not know) is an error, not a conversation:
+      // storing it left a detail without a thread, and the next open threw
+      // on `state.detail.thread.id` (claunch-6djkn.2 rework). Treated like
+      // any other failed read, so the next successful one clears the message.
+      if (!data || !data.thread) throw new Error("the thread read returned no thread");
       state.detail = withOlderPages(state.detail, id, data);
       keepDetail(state.detail);
       settleSent(id, state.detail.messages || []);
@@ -793,8 +798,10 @@
     msg.append(meta);
     if (m.reply_to) msg.append(quoteOf(m, thread));
     if (m.body) msg.append(body(node("div", "thh-body"), m.body, thread && thread.id));
-    // An agent's ask (thread_ask, claunch-etw0s): this page is read-only,
-    // so it shows the answer state instead of the pane's answer controls.
+    // An agent's ask (thread_ask, claunch-etw0s): the card shows the answer
+    // state, and while the ask waits it carries the same answer controls the
+    // pane's bubble has (claunch-6djkn.2 -- the reader answers where the card
+    // is read).
     if (m.kind === "ask") {
       const data = m.data || {};
       const gate = data.gate || null;
@@ -812,8 +819,8 @@
       // session's threads pane (claunch-jljmw): settled cards arrive folded,
       // a waiting one opens whole, and the reader's own press is kept in the
       // same localStorage entry the pane writes, so one fold state covers
-      // both surfaces. This page is read-only, so the press is the only
-      // control the card gains here.
+      // both surfaces. The fold is the card's own control; answering has its
+      // own controls below (claunch-6djkn.2).
       if (gate && typeof pane().gateFoldedOnArrival === "function") {
         const foldKey = m.id || `${thread.id}:${m.seq}`;
         const settled = pane().gateSettled(gate, answer, data.withdrawal || null);

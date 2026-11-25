@@ -128,6 +128,19 @@ function makeDoc() {
 
 const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
 
+/* `fire` calls one node's own handler. The real DOM also runs the handlers of
+   its ancestors unless something calls stopPropagation, and a control inside a
+   clickable row is answered by that difference (claunch-6djkn.2 rework: the
+   ask tab's card jumped to its thread on a press in its own text box). This
+   walks the parent chain the browser walks. */
+const bubbleFire = (node, type = "click") => {
+  const ev = {preventDefault() {}, stopPropagation() { ev.stopped = true; }};
+  for (let x = node; x && !ev.stopped; x = x.parent) {
+    for (const fn of (x.handlers[type] || []).slice()) fn(ev);
+  }
+  return ev;
+};
+
 (async () => {
   const document = makeDoc();
   const store = new Map();
@@ -2466,8 +2479,10 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
        gate: {kind: "approve", scope: "s7443@main", child: null}, text: "gate question"},
     ];
     const posts = [];
+    const gets = [];
     const aapi = async (p, opts = {}) => {
       if (opts && opts.method === "POST") posts.push([p, opts.body ? JSON.parse(opts.body) : null]);
+      else gets.push(p);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) {
         doc = {session: "s1", open: 1, agent_seq: 40, guest_threads: [], asks: askDoc.slice(),
@@ -2521,6 +2536,17 @@ const settle = async () => { for (let i = 0; i < 20; i++) await new Promise((r) 
     assert.equal(cards[3].querySelectorAll(".th-ask-btn").length, 0,
                  "a gate card draws no answer button of its own");
     assert.ok(cards[3].querySelector(".th-askitem-go"), "it offers the jump to the card instead");
+
+    // A press inside the card's own controls answers the ask; it must not
+    // reach the card's jump handler (claunch-6djkn.2 rework). The card's press
+    // is a click on the list item, so without stopPropagation the text box is
+    // replaced by a re-render before a character can be typed.
+    const noteBox = cards[1].querySelector(".th-ask-note");
+    gets.length = 0;
+    bubbleFire(noteBox);
+    await settle();
+    assert.deepStrictEqual(gets, [],
+                           "a click in the card's controls does not jump to the thread");
 
     cards[0].fire("click");            // an ask older than the first page read
     await settle();

@@ -2294,6 +2294,13 @@ function ThreadsPaneModule(deps) {
       row.append(cancel);
     }
     wrap.append(field, row, hint);
+    // A click inside these controls answers the ask; it must not reach a
+    // caller's row handler. The ask tab's card jumps to the thread on click
+    // (below), and without this a press in its text box re-rendered the card
+    // and took the box -- typing an answer there was impossible
+    // (claunch-6djkn.2 rework; the node harness does not bubble, so its green
+    // did not see this).
+    wrap.addEventListener("click", (ev) => { if (ev && ev.stopPropagation) ev.stopPropagation(); });
     return wrap;
   }
 
