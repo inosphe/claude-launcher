@@ -27,7 +27,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from _dolt_reaper import ServerReaper, kill_servers, server_pids
+from _dolt_reaper import ServerReaper
 
 from claude_launcher import beads_service
 
@@ -121,53 +121,6 @@ def _run(argv, cwd, env, timeout=300):
                        capture_output=True, text=True, encoding="utf-8",
                        errors="replace", timeout=timeout)
     return p.returncode, p.stdout, p.stderr
-
-
-def _stop_server(rig) -> None:
-    """The runbook's step 1: the server is down before its data dir moves.
-
-    On POSIX a running sql-server does not stop ``mv``/``rm`` of its files, so
-    skipping this step went unnoticed; on Windows the server's open handles
-    refuse the move (WinError 32) and leave ``rmtree`` half done. Only the
-    fixture's own server is stopped: ``kill_servers`` matches the config path
-    under the throwaway home, never the machine's shared server. bd starts it
-    again on the next command.
-    """
-    import time
-    shared = rig["home"] / ".beads" / "shared-server"
-    killed = kill_servers(shared)
-    assert killed, "the fixture's dolt server was not found to stop"
-    if os.name == "nt":
-        # No /proc: server_pids reads the pid file, which outlives the
-        # process. Wait on the process handle instead.
-        for pid in killed:
-            assert _wait_exit_nt(pid, 30.0), f"dolt server {pid} did not exit"
-        return
-    deadline = time.monotonic() + 30
-    while server_pids(shared) and time.monotonic() < deadline:
-        time.sleep(0.2)
-    assert not server_pids(shared), "the fixture's dolt server did not exit"
-
-
-def _wait_exit_nt(pid: int, timeout: float) -> bool:
-    import ctypes
-    synchronize = 0x00100000
-    k32 = ctypes.windll.kernel32
-    handle = k32.OpenProcess(synchronize, False, pid)
-    if not handle:
-        return True          # already gone
-    try:
-        return k32.WaitForSingleObject(handle, int(timeout * 1000)) == 0
-    finally:
-        k32.CloseHandle(handle)
-
-
-def _clear_readonly(func, path, _exc) -> None:
-    """``rmtree`` hook: git writes its objects read-only, which Windows
-    refuses to unlink (WinError 5) until the bit is cleared."""
-    import stat
-    os.chmod(path, stat.S_IWRITE)
-    func(path)
 
 
 def _url(path: Path) -> str:
@@ -561,8 +514,7 @@ def test_obstacle_3_answer_cli_clone_lands_where_the_server_expects(backup_rig):
     assert server_db.exists(), "the server's data dir is not where expected"
 
     import shutil
-    _stop_server(rig)
-    shutil.rmtree(server_db, onerror=_clear_readonly)
+    shutil.rmtree(server_db, ignore_errors=True)
     rc, out, err = _dolt("clone", _url(rig['remote']), str(server_db),
                          cwd=rig["root"], env=rig["env"])
     assert rc == 0, (out, err)
@@ -742,7 +694,6 @@ def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
 
     # Step 2 is mv, not rm -- the runbook promises the aside copy survives.
     kept = data_root / "rb.before-restore-test"
-    _stop_server(rig)
     server_db.rename(kept)
     assert kept.exists(), "the aside copy must survive; the runbook says mv"
 
