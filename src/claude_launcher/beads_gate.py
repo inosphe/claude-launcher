@@ -161,6 +161,12 @@ def lock_ident(path: Path) -> Optional[str]:
         st = os.stat(path)
     except OSError:
         return None
+    if not hasattr(os, "major"):
+        # Windows has neither os.major/os.minor nor /proc/locks. There is no
+        # identity to compare against, so this answers "unknown" and holders()
+        # returns empty -- the same answer a machine without /proc/locks gets,
+        # instead of an AttributeError that stops an init dead.
+        return None
     return "%02x:%02x:%d" % (os.major(st.st_dev), os.minor(st.st_dev),
                              st.st_ino)
 
