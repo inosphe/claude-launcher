@@ -335,6 +335,26 @@ RUNNER = (
 )
 
 
+def _read_done(done: Path, deadline: float) -> str:
+    """Read the done file the runner is still writing, once it can be opened.
+
+    The runner renames ``<done>.tmp`` onto ``done`` while this test polls.
+    On Windows the name can be visible before the rename has finished, and an
+    open in that span fails with PermissionError (Errno 13): a thread doing
+    write-tmp + os.replace against a reader that opens right after exists()
+    measured 2943 of 3000 such failures, none once the writer had returned
+    (claunch-5xqhd.3.4.2). stat() is not affected, which is why
+    ``gates/targeted_done`` -- it only stats -- needs no such wait.
+    """
+    while True:
+        try:
+            return done.read_text()
+        except (FileNotFoundError, PermissionError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def test_a_deferred_root_exits_75_and_the_runner_finishes(tmp_path, capsys):
     seen, go = tmp_path / "seen.json", tmp_path / "go"
     grant = _Grant(verdict_after=0.5)
@@ -378,9 +398,7 @@ def test_a_deferred_root_exits_75_and_the_runner_finishes(tmp_path, capsys):
     assert int((tmp_path / "g-defer.pid").read_text()) == runner
 
     go.write_text("")
-    while not done.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert done.read_text().strip() == "3", "the done file holds the runner's own exit"
+    assert _read_done(done, deadline).strip() == "3", "the done file holds the runner's own exit"
 
 
 def test_a_refused_handoff_waits_for_the_tests(tmp_path, capsys):
