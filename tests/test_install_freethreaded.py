@@ -885,3 +885,44 @@ def test_the_readme_points_at_the_same_vcpkg_route():
     text = (PS1.parents[1] / "README.md").read_text(encoding="utf-8")
     assert "libsrtp2:x64-windows" not in text, "the vcpkg port is libsrtp[openssl]"
     assert VCPKG_DOCS in text
+
+
+# -VcpkgRoot / CLAUNCH_FT_VCPKG_ROOT: the caller says where vcpkg is, the script
+# looks there instead of guessing C:\vcpkg and puts the tree's lib and include
+# directories on LIB and INCLUDE itself (claunch-0vtm9.1).
+def test_the_ps1_takes_the_vcpkg_root_as_an_argument_and_an_environment_variable():
+    text = PS1.read_text(encoding="utf-8")
+    assert "[string]$VcpkgRoot" in text, "the param block declares -VcpkgRoot"
+    assert "CLAUNCH_FT_VCPKG_ROOT" in text
+    # The guide and the closing summary both name it, so a user who follows
+    # either one never exports LIB or INCLUDE by hand.
+    assert text.count("-VcpkgRoot") >= 3, text.count("-VcpkgRoot")
+
+
+@needs_pwsh
+def test_the_ps1_finds_the_libraries_in_the_given_vcpkg_tree(ps1_sandbox):
+    """srtp2.lib under `<root>/installed/x64-windows/lib` is seen.
+
+    The run stops with -RequireP2p, so what is measured is which check failed:
+    with srtp2.lib present the missing item is libcrypto, not libsrtp2. Without
+    the vcpkg lookup the tree would not be read at all and the run would stop
+    on libsrtp2.
+    """
+    root = ps1_sandbox["tmp"] / "vcpkg"
+    lib = root / "installed" / "x64-windows" / "lib"
+    lib.mkdir(parents=True)
+    (lib / "srtp2.lib").write_text("", encoding="utf-8")
+    proc = ps1_sandbox["run"]("-RequireP2p", "-VcpkgRoot", str(root), pkg=None)
+    out = _out(proc)
+    assert proc.returncode == 1, out
+    assert "libcrypto" in out, out
+    assert "libsrtp2(" not in out, out
+
+
+@needs_pwsh
+def test_the_ps1_refuses_a_vcpkg_root_that_is_not_there(ps1_sandbox):
+    missing = ps1_sandbox["tmp"] / "not-a-vcpkg-tree"
+    proc = ps1_sandbox["run"]("-VcpkgRoot", str(missing), pkg=None)
+    out = _out(proc)
+    assert proc.returncode == 2, out
+    assert "-VcpkgRoot not found" in out, out

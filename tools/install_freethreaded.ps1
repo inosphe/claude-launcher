@@ -36,6 +36,15 @@
 #   CLAUNCH_FT_ROOT        tool environment and bin (default: %LOCALAPPDATA%\claunch-nogil,
 #                          or <local app data>\claunch-nogil when that variable is empty)
 #   CLAUNCH_FT_SHIM_DIR    where claunch-nogil.cmd is written (default: ~/.local/bin)
+#   CLAUNCH_FT_VCPKG_ROOT  the vcpkg tree holding srtp2.lib and libcrypto.lib; the
+#                          same path -VcpkgRoot takes (claunch-0vtm9.1)
+#
+# -VcpkgRoot <path> says where vcpkg is installed. The script looks for
+# `<path>\installed\<triplet>\lib\{srtp2.lib,libcrypto.lib}` there instead of
+# guessing C:\vcpkg, and puts that lib directory and its sibling `include` on
+# LIB and INCLUDE for the pylibsrtp build -- so the caller does not have to set
+# those two variables by hand. When the libraries are missing it asks for the
+# path and does the same thing with the answer.
 #
 # The tool environment lives in its own UV_TOOL_DIR/UV_TOOL_BIN_DIR under
 # CLAUNCH_FT_ROOT, so `uv tool install` cannot replace the `claude-launcher`
@@ -56,10 +65,31 @@
 param(
     [switch]$Rebuild,
     [switch]$NoP2p,
-    [switch]$RequireP2p
+    [switch]$RequireP2p,
+    [string]$VcpkgRoot
 )
 
 $ErrorActionPreference = 'Stop'
+
+# The vcpkg tree, from the argument or the environment variable. Empty means
+# "not told": the lookup then falls back to PATH and C:\vcpkg as before. A
+# wrong -VcpkgRoot stops the run (the caller meant it); a wrong environment
+# value only warns and is ignored, so a stale variable cannot block an
+# install that never asked for vcpkg.
+$VcpkgRootFromArgument = [bool]$VcpkgRoot
+if (-not $VcpkgRoot -and $env:CLAUNCH_FT_VCPKG_ROOT) { $VcpkgRoot = $env:CLAUNCH_FT_VCPKG_ROOT }
+if ($VcpkgRoot) {
+    $VcpkgRoot = $VcpkgRoot.Trim().Trim('"')
+    if (Test-Path -LiteralPath $VcpkgRoot) {
+        $VcpkgRoot = (Resolve-Path -LiteralPath $VcpkgRoot).Path
+    } elseif ($VcpkgRootFromArgument) {
+        Write-Host "-VcpkgRoot not found: $VcpkgRoot"
+        exit 2
+    } else {
+        Write-Host "CLAUNCH_FT_VCPKG_ROOT not found, ignoring it: $VcpkgRoot"
+        $VcpkgRoot = ''
+    }
+}
 
 if ($NoP2p -and $RequireP2p) {
     Write-Host '-NoP2p and -RequireP2p contradict each other; pass one'
@@ -131,10 +161,45 @@ Test-Command 'git' 'needed to fetch zvec and its submodules'
 # `libsrtp`, not `libsrtp2`, and OpenSSL support is that port's `openssl`
 # feature, so one `vcpkg install libsrtp[openssl]:x64-windows` brings both
 # libraries the check below looks for.
+# The vcpkg tree the caller named (-VcpkgRoot / CLAUNCH_FT_VCPKG_ROOT) is asked
+# first: the caller knows where vcpkg is, and C:\vcpkg is only a guess
+# (claunch-0vtm9.1).
+function Find-VcpkgLibDir([string]$Root, [string]$Name) {
+    if (-not $Root) { return $null }
+    foreach ($triplet in @('x64-windows', 'x64-windows-static', 'x64-windows-static-md')) {
+        $dir = Join-Path (Join-Path (Join-Path $Root 'installed') $triplet) 'lib'
+        if (Test-Path -LiteralPath (Join-Path $dir $Name)) { return $dir }
+    }
+    $found = Get-ChildItem -Path (Join-Path $Root 'installed') -Filter $Name -Recurse -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($found) { return $found.DirectoryName }
+    return $null
+}
+
+# Put the vcpkg lib and include directories on LIB and INCLUDE for this
+# process, so the pylibsrtp build (cffi calling cl.exe directly) finds the
+# headers and the import libraries without the caller exporting anything.
+# Answers whether the tree actually holds srtp2.lib.
+function Enable-VcpkgLibs([string]$Root) {
+    $libDir = Find-VcpkgLibDir $Root 'srtp2.lib'
+    if (-not $libDir) { return $false }
+    $includeDir = Join-Path (Split-Path -Parent $libDir) 'include'
+    function Add-PathEntry([string]$Current, [string]$Entry) {
+        if (-not $Current) { return $Entry }
+        if (($Current -split [IO.Path]::PathSeparator) -contains $Entry) { return $Current }
+        return "$Current$([IO.Path]::PathSeparator)$Entry"
+    }
+    $env:LIB = Add-PathEntry $env:LIB $libDir
+    if (Test-Path -LiteralPath $includeDir) { $env:INCLUDE = Add-PathEntry $env:INCLUDE $includeDir }
+    return $true
+}
+
 function Get-P2pMissing {
     # srtp2.dll anywhere on PATH, or a static srtp2.lib from a vcpkg tree.
     $srtp2 = $null
+    if ($VcpkgRoot) { $srtp2 = Find-VcpkgLibDir $VcpkgRoot 'srtp2.lib' }
     foreach ($dir in ($env:PATH -split [IO.Path]::PathSeparator)) {
+        if ($srtp2) { break }
         if (-not $dir) { continue }
         $candidate = Join-Path $dir 'srtp2.dll'
         if (Test-Path -LiteralPath $candidate) { $srtp2 = $candidate; break }
@@ -159,7 +224,9 @@ function Get-P2pMissing {
     # the link step. Look for libcrypto.lib on LIB, in a vcpkg tree, or ask
     # pkg-config.
     $libcrypto = $null
+    if ($VcpkgRoot) { $libcrypto = Find-VcpkgLibDir $VcpkgRoot 'libcrypto.lib' }
     foreach ($dir in ("$env:LIB" -split [IO.Path]::PathSeparator)) {
+        if ($libcrypto) { break }
         if (-not $dir) { continue }
         $candidate = Join-Path $dir 'libcrypto.lib'
         if (Test-Path -LiteralPath $candidate) { $libcrypto = $candidate; break }
@@ -200,12 +267,13 @@ $p2pReason
     git clone https://github.com/microsoft/vcpkg.git
     cd vcpkg; .\bootstrap-vcpkg.bat
     vcpkg install libsrtp[openssl]:x64-windows
-    `$env:LIB += ";<vcpkg root>\installed\x64-windows\lib"; `$env:INCLUDE += ";<vcpkg root>\installed\x64-windows\include"
-    pwsh -File tools\install_freethreaded.ps1 -Rebuild
+    pwsh -File tools\install_freethreaded.ps1 -Rebuild -VcpkgRoot <vcpkg root>
 
 vcpkg는 winget으로 설치할 수 없습니다. 위 설치 절차는 공식 문서를 따릅니다:
     https://learn.microsoft.com/en-us/vcpkg/get_started/overview
 포트 이름은 libsrtp2가 아니라 libsrtp이고, OpenSSL 지원은 그 포트의 기능(feature)입니다.
+-VcpkgRoot를 주면 이 스크립트가 그 경로에서 라이브러리를 찾아 LIB와 INCLUDE를
+직접 세웁니다. 손으로 환경변수를 붙이지 않아도 됩니다.
 
 지금 어떻게 할까요?
   1) 이 기능 없이 설치를 마친다  (나중에 위 명령으로 추가할 수 있습니다)
@@ -218,16 +286,44 @@ vcpkg는 winget으로 설치할 수 없습니다. 위 설치 절차는 공식 �
         $interactive = $false
         try { $interactive = -not [Console]::IsInputRedirected } catch { $interactive = $false }
         if (-not $interactive) {
-            Write-Host '멈춥니다: 여기서는 물어볼 수 없습니다(터미널이 아닌 곳에서 실행 중). 이 기능 없이 설치하려면 -NoP2p를 붙여 다시 실행하세요.'
+            Write-Host '멈춥니다: 여기서는 물어볼 수 없습니다(터미널이 아닌 곳에서 실행 중). 이 기능 없이 설치하려면 -NoP2p를, vcpkg 경로를 알려 주려면 -VcpkgRoot <경로>를 붙여 다시 실행하세요.'
             exit 1
         }
-        $answer = ''
-        while ($true) {
-            $answer = Read-Host '번호를 고르세요 [1/2] (그냥 Enter: 2, 멈춤)'
-            if ($answer -eq '1') { $Extras = '.'; $P2pInstalled = $false; break }
-            if ($answer -eq '2' -or $answer -eq '') { Write-Host '멈춥니다.'; exit 1 }
-            Write-Host '1 또는 2를 입력하세요.'
+        # vcpkg가 이미 설치돼 있을 수 있다: 경로를 받으면 그 자리에서 LIB와
+        # INCLUDE를 세우고 다시 잰다. 그러면 손으로 환경변수를 붙이지 않고도
+        # 이 실행이 그대로 p2p를 빌드한다 (claunch-0vtm9.1).
+        if (-not $VcpkgRoot) {
+            $givenRoot = Read-Host 'vcpkg를 설치한 폴더 경로 (모르면 그냥 Enter)'
+            if ($givenRoot) { $givenRoot = $givenRoot.Trim().Trim('"') }
+            if ($givenRoot -and (Test-Path -LiteralPath $givenRoot)) {
+                $VcpkgRoot = (Resolve-Path -LiteralPath $givenRoot).Path
+            } elseif ($givenRoot) {
+                Write-Host "그 경로가 없습니다: $givenRoot"
+            }
         }
+        if ($VcpkgRoot -and (Enable-VcpkgLibs $VcpkgRoot)) {
+            $p2pReason = Get-P2pMissing
+            if (-not $p2pReason) {
+                Write-Host "vcpkg 경로를 찾았습니다: $VcpkgRoot (LIB와 INCLUDE를 이 실행에 세웠습니다)"
+            } else {
+                Write-Host "vcpkg 경로는 있지만 필요한 라이브러리가 없습니다: $VcpkgRoot"
+            }
+        } elseif ($VcpkgRoot) {
+            Write-Host "그 경로에서 srtp2.lib을 찾지 못했습니다: $VcpkgRoot"
+        }
+        if ($p2pReason) {
+            $answer = ''
+            while ($true) {
+                $answer = Read-Host '번호를 고르세요 [1/2] (그냥 Enter: 2, 멈춤)'
+                if ($answer -eq '1') { $Extras = '.'; $P2pInstalled = $false; break }
+                if ($answer -eq '2' -or $answer -eq '') { Write-Host '멈춥니다.'; exit 1 }
+                Write-Host '1 또는 2를 입력하세요.'
+            }
+        }
+    } elseif ($VcpkgRoot) {
+        # 확인을 이미 통과했더라도 경로를 받았으면 빌드에 쓰이도록 세운다:
+        # 검사는 PATH의 srtp2.dll로 통과할 수 있지만 링크에는 .lib이 필요하다.
+        Enable-VcpkgLibs $VcpkgRoot | Out-Null
     }
 } else {
     $Extras = '.'
@@ -336,7 +432,7 @@ $P2pLine = if ($P2pInstalled) {
     '빠른 직접 연결 기능: 포함됨 (브라우저와 데몬이 중계 서버를 거치지 않고 연결될 수 있습니다)'
 } else {
     '빠른 직접 연결 기능: 포함되지 않음. 이 설치는 중계 서버를 거치는 느린 경로로 동작합니다.' + [Environment]::NewLine +
-    '  이 기능을 추가하려면: https://learn.microsoft.com/en-us/vcpkg/get_started/overview 대로 vcpkg를 설치하고 vcpkg install libsrtp[openssl]:x64-windows 로 라이브러리를 갖춘 뒤 pwsh -File tools\install_freethreaded.ps1 -Rebuild'
+    '  이 기능을 추가하려면: https://learn.microsoft.com/en-us/vcpkg/get_started/overview 대로 vcpkg를 설치하고 vcpkg install libsrtp[openssl]:x64-windows 로 라이브러리를 갖춘 뒤 pwsh -File tools\install_freethreaded.ps1 -Rebuild -VcpkgRoot <vcpkg root>'
 }
 
 Write-Host @"

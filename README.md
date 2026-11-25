@@ -82,7 +82,10 @@ extra needs the `libsrtp2` headers and compiles them from source: on Linux
 `libsrtp[openssl]` (`vcpkg install libsrtp[openssl]:x64-windows`). vcpkg has no
 winget package: install it by cloning
 [the repository and running `bootstrap-vcpkg.bat`](https://learn.microsoft.com/en-us/vcpkg/get_started/overview).
-The script checks for them before the `zvec` build and,
+`-VcpkgRoot <path>` (or `CLAUNCH_FT_VCPKG_ROOT`) says where that tree is; the
+script then puts its `lib` and `include` directories on `LIB` and `INCLUDE`
+itself, so neither has to be exported by hand. The script checks for them
+before the `zvec` build and,
 when they are missing, prints the install commands and asks whether to finish
 without that feature or stop. A non-interactive run stops (exit code 1) unless
 told which way: `--no-p2p` finishes without it and skips the check,
