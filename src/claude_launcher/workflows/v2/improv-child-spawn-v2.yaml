@@ -1,13 +1,16 @@
 cflow: 2
 name: improv-child-spawn-v2
 kind: procedure
-forkable: true
 description: >-
   improv-coordinator-v2가 멤버 일감에 자식 워커 세션을 세우는 절차(claunch-az237.17).
   난이도 파라미터(design|hard|easy)가 고르는 라우팅 slot을
   `claunch route-slot resolve`로 해석해 그 profile·model로 MCP spawn을 부르고,
   spawn-request 승인 대기와 착지 간선까지 마친 뒤 세션 이름을 돌려준다.
   자식 재사용 판정·난이도·관계는 부르는 쪽(coordinate-issue의 assign)이 정한다.
+  `forkable`을 두지 않는다: 이 절차가 세우는 자식의 부모는 부르는 세션이어야
+  한다. quick-fork 사본이 부르면 그 자식의 부모가 사본이 되어, callee가 끝날 때
+  사본과 함께 사라지고 멤버 워커의 parent-plan-accept·end-decision·peer-review가
+  조율자에게 오지 않는다(리뷰 지적, th-630137). 그래서 호출은 언제나 inline이다.
 params:
   board:
     type: str
@@ -88,8 +91,7 @@ nodes:
          `claunch beads show ${params.issue} --json`으로 이슈를 읽고, `children`으로
          살아 있는 자식을 본다. 이 이슈를 이미 맡은 살아 있는 자식이 있으면 세우지
          않고 그 자식에게 다음 작업을 보내며 reused=true로 보고한다.
-      2. spawn — MCP `spawn`에 다음을 준다. 이름은 자식이 정하게 두지 않고
-         세션 접두사 요지(`worktree` 이름)를 준다.
+      2. spawn — MCP `spawn`에 다음을 준다.
          · `task`: 이슈 id·보드 경로·목표·완료 기준·보고 대상(이 세션)·질문 채널을
            적는다. 자식 런의 시작 이슈가 된다.
          · `workflow: improv-worker-v2`, `role: worker`, `issue: ${params.issue}`,
@@ -98,8 +100,8 @@ nodes:
          · profile 「${data.child_route.profile}」, model 「${data.child_route.model}」.
            profile이 비었으면 넘기지 않는다(이 세션의 profile을 물려받는다).
            라우팅 해석이 실패했으면(failed=true) profile 없이 model만 넘긴다.
-         · `worktree`: 이 세션 이름을 접두사로 둔 요지. 같은 워크트리를 두 세션이
-           쓰지 않는다.
+         · `worktree`: 이 세션 이름을 접두사로 둔 요지를 준다 — 같은 워크트리를 두
+           세션이 쓰지 않는다. 세션 이름은 주지 않는다(자식이 정한다).
       3. ASSIGN 기록 — ${params.board}의 ${params.issue}에 한 코멘트로 남긴다:
          `ASSIGN: <세션 이름> — 난이도 <design|hard|easy> → slot
          improv-coordinator-v2/<난이도> (source <출처>, profile <…>, model <…>)
@@ -111,7 +113,8 @@ nodes:
          이름은 터미널에 오는 `[claunch spawn-request <id>]` 블록에서 읽는다. 블록을
          받기 전에는 자식에게 send·connect·kill을 하지 않고, 자식 런 status를 조회하지
          않으며, 보고·코멘트에 세션 이름을 적지 않는다. 기다리는 동안 같은 일로 다시
-         spawn하지 않는다. 블록이 거절이면 자식 없이 끝내고 그 사실을 보고에 적는다.
+         spawn하지 않는다. 블록이 거절이면 사용자에게 알리고 다시 요청하지 않는다 —
+         자식 없이 끝내고 그 사실을 보고에 적는다(같은 일로 재요청하지 않는다).
          사람이 manual로 만들어 top-level이 됐으면 블록이 그렇게 말한다 — 그 세션은
          내 자식이 아니다.
       5. 착지 간선 — 세워진 자식과 착지 요청 수신자를 잇는다. 수신자는
@@ -119,8 +122,12 @@ nodes:
          ${params.relation} --json`의 `owner`다. `claunch mesh members <메시>`의
          connected pairs에 그 둘(자식 핸들 ↔ 수신자 핸들)이 없으면 MCP `connect`로
          잇는다(자식이 이 세션의 자식이라 권한이 있다). 수신자가 그 메시에 없거나
-         연결이 거절되면 그 사실을 이슈에 `LANDING CHANNEL:` 코멘트로 남긴다 —
-         자식은 land 직전에 `claunch gate landing-target --connect`로 한 번 더 잇는다.
+         연결이 거절되면 그 사실을 이슈에 `LANDING CHANNEL:` 코멘트로 남기고
+         사용자에게 알린다(단발성 확인은 thread_ask). 자식은 land 직전에
+         `claunch gate landing-target --connect`로 한 번 더 잇는다 — 그래도 없으면
+         자식 런이 착지 대상 없음 질문(landing-target-choice)에 선다. 그 질문의
+         merge-by-agent는 이 조율자(부모)가 답할 수 있다. 간선을 열었으면 retry는
+         사람의 답이다.
       6. 보고 — owner는 세션 이름, evidence는 ASSIGN 코멘트의 첫 줄(난이도·slot·
          profile·model·관계)이다. slot·profile·model·reused·route_failed도 함께 낸다.
     done_when: |

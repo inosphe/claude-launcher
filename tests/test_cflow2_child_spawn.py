@@ -115,14 +115,21 @@ def test_the_settings_card_lists_the_three_slots_and_saves_one():
 
 def test_assign_only_calls_the_child_spawn_procedure():
     """The child-creation steps live in the procedure; assign declares the call
-    and carries nothing of the procedure's own spawn instructions."""
+    and carries nothing of the procedure's own spawn instructions.
+
+    The call stays INLINE on purpose (review, th-630137): a quick-fork copy
+    would be the parent of the sessions this procedure spawns, and the copy
+    ends with the call -- so the member worker's own gates
+    (parent-plan-accept, end-decision, peer-review) would go to a dead session
+    instead of the coordinator. So neither ``fork_calls`` nor ``forkable`` may
+    come back without also settling where the spawned child's parent is."""
     chart = layers.load(COORDINATOR)
     assign = next(n for n in chart.nodes.values() if n.label == "assign")
     assert assign.get("calls") == [CHILD_SPAWN]
-    assert assign.get("fork_calls") is True
+    assert assign.get("fork_calls") is not True
     callee = layers.load(CHILD_SPAWN)
     assert callee.kind == "procedure"
-    assert callee.meta.get("forkable") is True
+    assert callee.meta.get("forkable") is not True
     assert not [f for f in check.check(callee) if f.level == "error"]
     assert set(callee.params) == {"board", "issue", "difficulty", "relation"}
     for name, decl in callee.params.items():
@@ -134,6 +141,7 @@ def test_assign_only_calls_the_child_spawn_procedure():
     assert f"procedure: `{CHILD_SPAWN}`" in prompt
     assert "cflow_inputs" not in prompt  # that line is the procedure's now
     assert "spawn-request" in prompt       # it still tells where the name comes from
+    assert "inline" in prompt              # the call is driven here, not by a fork
 
 
 def test_the_route_node_names_the_slot_and_a_model_fallback():

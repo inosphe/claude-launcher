@@ -279,11 +279,11 @@ procedures:
           고른 난이도>, relation: <정한 관계>}). `flow_status`의 `calls`에 이 작업의 열린
           호출이 있으면 다시 부르지 않는다. procedure가 ASSIGN 코멘트·자식 task·착지
           간선·spawn-request 대기를 맡는다.
-          4. 기다리거나 진행한다 — 이 작업은 `fork_calls`를 선언하고 procedure는
-          `forkable`이므로 데몬이 이 세션을 quick-fork하고 그 사본이 callee 런을 끝까지
-          진행한다. 이 세션은 callee를 진행하지 않고, 탐색하지도 않고 턴을 마친다.
-          inline fallback이면(`calls[].mode`가 inline) `calls[].scope`를 주고
-          `flow_status`·`flow_report`로 callee의 작업을 진행한다.
+          4. 진행한다 — 호출은 inline이다(procedure에 `forkable`이 없다). 데몬이
+          quick-fork 사본을 띄우면 그 사본이 세운 자식의 부모가 사본이 되어, callee가
+          끝날 때 자식의 게이트(parent-plan-accept·end-decision·peer-review)가 조율자
+          에게 오지 않는다. 그래서 `calls[].scope`를 주고 `flow_status`·`flow_report`로
+          callee의 작업을 직접 진행한다.
           5. 옮긴다 — call_result가 오면 그 value의 owner·evidence를 이 작업의 보고로
           낸다. fail이면 value.reason을 보고에 적고 자식 없이 진행한다.
         done_when: 담당자가 이 이슈의 규격과 완료·질문 경로를 받았고 세션 id가 보고에 있다.
@@ -292,8 +292,9 @@ procedures:
         effects: [session.spawn, board.write, mesh.send]
         # 자식 생성은 sub procedure 하나에 있다(claunch-az237.17). 이 작업은 난이도·
         # 관계를 정해 넘기고 그 결과를 옮기기만 한다 — spawn 지시 산문을 여기 두지 않는다.
+        # fork_calls를 두지 않는다: quick-fork 사본이 부르면 그 자식의 부모가 사본이 되어
+        # 멤버 워커의 게이트가 조율자에게 오지 않는다(procedure도 forkable이 아니다).
         calls: [improv-child-spawn-v2]
-        fork_calls: true
         do:
           - when: "$outcome == 'ok'"
             set:
