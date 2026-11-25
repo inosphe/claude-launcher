@@ -42,6 +42,7 @@ import asyncio
 import json
 import logging
 import os
+import subprocess
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -393,6 +394,28 @@ OPERATIONS = {
     "dep.add": ("POST", "/v0/beads/dependencies:add"),
 }
 
+#: Reads ``bd serve`` has NO route for, answered by this host's own CLI.
+#:
+#: ``bd serve`` 1.3.4 answers an issue with ``comments_omitted: true`` and has
+#: no comment-list route (``GET …/comments`` is a 404), so a remote caller
+#: could write a comment and never read one back. The epic's decision for
+#: that (claunch-6hhbz, 「원격 코멘트 조회 (b) 보드 호스트 CLI 경유」) is that
+#: the board host runs ``bd comments <id> --json`` against its own board and
+#: answers with the rows. claunch-6hhbz.3 needs it: the client→server dump
+#: merges comments, and a merge that cannot see the server's comments can
+#: only duplicate them.
+#:
+#: Kept in its own table rather than in :data:`OPERATIONS`, because that
+#: table composes URLs and this one composes an argv -- one operation name,
+#: one fixed shape (``comments <id> --json``), nothing else from the caller.
+#: It is a READ: :func:`is_write` says no, so :func:`route_for` checks it
+#: against ``allow_boards`` and never against ``allow_writes``.
+CLI_OPERATIONS = frozenset({"comments.list"})
+
+#: ``(argv, cwd) -> (code, stdout, stderr)`` for :data:`CLI_OPERATIONS`.
+#: ``None`` forks the real binary; a test sets a fake here.
+CLI_RUNNER = None
+
 #: The query keys a GET on an issue PATH (``{id}`` in the template) may carry.
 #:
 #: Everything besides the id used to be dropped on such a GET, which kept the
@@ -513,7 +536,54 @@ class BoardRoute:
         refused = cli_beads.call_policy_operation_reason(operation)
         if refused is not None:
             raise RelayError("refused", f"{operation}: {refused}")
+        if operation in CLI_OPERATIONS:
+            # A read: nothing to attribute, so ``actor`` is not used.
+            return self._cli(operation, payload or {})
         return self._send(operation, _with_actor(operation, payload or {}, actor))
+
+    def _cli(self, operation: str, payload: dict) -> dict:
+        """One :data:`CLI_OPERATIONS` read, run by this host's ``bd``.
+
+        The argv is fixed here: the caller names an issue id and nothing
+        else. Any other key is refused rather than dropped, for the same
+        reason :func:`_compose` refuses a stray query key -- a field the
+        caller believes was carried and was not is a narrower read than the
+        one it asked for.
+        """
+        issue = str(payload.get("id") or "").strip()
+        stray = sorted(k for k in payload if k != "id")
+        if stray:
+            raise RelayError(
+                "refused",
+                f"{operation} carries no key {', '.join(stray)} (it carries: id)",
+            )
+        if not issue or issue.startswith("-"):
+            # An id that starts with a dash would reach bd as a flag.
+            raise RelayError("refused", f"{operation} needs an issue 'id'")
+        argv = [cli_beads.BINARY, "--db", self.db, "comments", issue, "--json"]
+        runner = CLI_RUNNER or _run_cli
+        try:
+            code, out, err = runner(argv, str(self.workspace))
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RelayError("unreachable", f"bd comments: {exc}") from None
+        if code != 0:
+            said = strip_wire((err or out or "").strip())[:300]
+            raise RelayError(
+                "refused", f"bd comments {issue} answered {code}: {said}"
+            )
+        text = (out or "").strip()
+        if not text:
+            return {"items": []}
+        try:
+            doc = json.loads(text)
+        except ValueError:
+            raise RelayError(
+                "unreachable", f"bd comments {issue} answered non-JSON"
+            ) from None
+        rows = doc if isinstance(doc, list) else (
+            doc.get("comments") or doc.get("items") or []
+            if isinstance(doc, dict) else [])
+        return {"items": [r for r in rows if isinstance(r, dict)]}
 
     def ready(self) -> bool:
         """Whether the board is actually readable right now."""
@@ -572,6 +642,19 @@ class BoardRoute:
                 "unreachable", f"bd serve answered non-JSON for {operation}"
             ) from None
         return doc if isinstance(doc, dict) else {"items": doc}
+
+
+def _run_cli(argv: list, cwd: str) -> tuple:
+    """Fork ``argv`` in ``cwd`` with :data:`CALL_TIMEOUT`; ``(code, out, err)``.
+
+    UTF-8 explicitly: the locale codec on some hosts (cp949) kills the read
+    on the first Korean byte (claunch-gds6-subprocess-decode-cp949-ja5ih).
+    """
+    proc = subprocess.run(
+        argv, cwd=cwd, check=False, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=CALL_TIMEOUT,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
 
 
 def _compose(operation: str, payload: dict) -> tuple:
