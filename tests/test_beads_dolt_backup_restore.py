@@ -24,10 +24,11 @@ Nothing here touches a real board: every remote is a ``file://`` bare repo in
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
-from _dolt_reaper import ServerReaper
+from _dolt_reaper import ServerReaper, kill_servers, server_pids
 
 from claude_launcher import beads_service
 
@@ -146,9 +147,51 @@ def _axes(export_jsonl: Path) -> dict:
             "edges": edges, "tombstones": len(tomb)}
 
 
-@pytest.fixture
-def backup_rig(tmp_path_factory):
-    """An isolated home, a bare git remote, and a board with a known shape."""
+def _stop_server(rig) -> None:
+    """Stop the rig's server and wait for it, so its files can be copied.
+
+    ``bd dolt stop`` first (a clean shutdown, and the only stop that also
+    works on Windows, where an open file cannot be replaced); then SIGKILL
+    whatever is still listed for this config, which is the reaper's own
+    rule (claunch-7qowo).
+    """
+    _run(rig["db"] + ["dolt", "stop"], rig["root"], rig["env"], timeout=60)
+    shared = rig["home"] / ".beads" / "shared-server"
+    kill_servers(shared)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and any(
+            _alive(pid) for pid in server_pids(shared)):
+        time.sleep(0.05)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    stat = Path(f"/proc/{pid}/stat")
+    try:
+        # A zombie still answers signal 0 but holds no files.
+        return stat.read_text().split()[2] != "Z"
+    except (OSError, IndexError):
+        return True
+
+
+@pytest.fixture(scope="module")
+def _rig_template(tmp_path_factory):
+    """Build the rig once per module, stopped, plus a pristine copy of it.
+
+    Measured (claunch-pkd0f): ``bd init`` is ~50 s of each rig's ~55 s --
+    creating the ``rb`` and ``beads_global`` schemas -- while restoring a
+    copy and restarting the server is ~2.5 s. A live server cannot be shared
+    instead: the tests drop its database, delete its data directory and
+    re-init over it, so every test needs a board nobody else has touched.
+
+    The copy is restored at the SAME absolute path, which keeps the port
+    and every path bd wrote valid: ``.beads/metadata.json`` holds the port,
+    and ``.beads/config.yaml``, the server config, ``rb/.dolt/repo_state.json``
+    and the git-remote cache hold absolute paths.
+    """
     import shutil
     if shutil.which("bd") is None:
         pytest.skip("bd is not installed here")
@@ -161,18 +204,52 @@ def backup_rig(tmp_path_factory):
     # (``C:/t/<session>c<MMDDHHMMSS>/popen-gwN``) the test-name segment pushed
     # the ref lock to 278 characters on Windows, where git refuses it.
     tmp_path = tmp_path_factory.mktemp("d")
+    pristine = tmp_path_factory.mktemp("p")
 
     home = tmp_path / "home"
     shared = home / ".beads" / "shared-server"
     shared.mkdir(parents=True)
     # Before anything can start a server: the reaper kills it at teardown,
     # when this fixture fails before its yield, and when pytest itself is
-    # killed and no teardown runs at all (claunch-7qowo).
+    # killed and no teardown runs at all (claunch-7qowo). It covers every
+    # server the per-test restores start, since they run on the same config.
     reaper = ServerReaper(shared).start()
     try:
-        yield from _backup_rig_body(tmp_path, home)
+        rig = next(_backup_rig_body(tmp_path, home))
+        _stop_server(rig)
+        shutil.rmtree(pristine)
+        shutil.copytree(tmp_path, pristine, symlinks=True)
+        yield tmp_path, pristine, rig
     finally:
         reaper.close()
+
+
+@pytest.fixture
+def backup_rig(_rig_template):
+    """An isolated home, a bare git remote, and a board with a known shape.
+
+    Each test gets the module's board restored from the pristine copy --
+    home, server data root, remote and board alike -- with its server
+    started, and the server is stopped again when the test ends.
+    """
+    import shutil
+    work, pristine, rig = _rig_template
+    kill_servers(rig["home"] / ".beads" / "shared-server")
+    shutil.rmtree(work)
+    shutil.copytree(pristine, work, symlinks=True)
+    # A clean stop removes ``dolt-server.port``, and ``bd dolt start`` then
+    # ignores ``BEADS_DOLT_PORT`` and the board's metadata and takes 3308 --
+    # the machine's own server's port (measured: "port 3308 is busy").
+    # Name the rig's port where start reads it, and check it took.
+    port_file = rig["home"] / ".beads" / "shared-server" / "dolt-server.port"
+    port_file.write_text(str(rig["port"]))
+    rc, out, err = _run(rig["db"] + ["dolt", "start"], rig["root"], rig["env"])
+    assert rc == 0, (out, err)
+    assert port_file.read_text().strip() == str(rig["port"]), (out, err)
+    try:
+        yield {**rig, "env": dict(rig["env"]), "db": list(rig["db"])}
+    finally:
+        _stop_server(rig)
 
 
 def _backup_rig_body(tmp_path, home):
