@@ -117,7 +117,7 @@ assert.match(app, /for \(const id of \["term-landing", "mobile-landing"\]\)/,
 // The strip is `display: contents` (claunch-mlarx.1.3). A box of its own made
 // it one fixed-width header item: toolbar.js's fitter could not shrink it,
 // and the queue button and line inside it were out of the fitter's reach
-// (at 400px the menu held 28 items instead of 22). Four facts pin it:
+// (at 400px the menu held 28 items instead of 22). Three facts pin it:
 //   * the strip's own rule says `display: contents` and nothing else that
 //     would give it a box;
 //   * no rule sets the strip `display: none` -- with `contents`, a later
@@ -137,21 +137,19 @@ assert.match(app, /for \(const id of \["term-landing", "mobile-landing"\]\)/,
   assert.equal(own.length, 1, 'exactly one rule for .term-landing-strip itself, found ' + own.length);
   assert.match(own[0].body, /^display:\s*contents;?$/,
     'the strip must be `display: contents` and only that: got `' + own[0].body + '`');
-  // One state is the exception, and it is named: while the landing detail is
-  // open (`#term-header.landing-open`, claunch-pens8) the strip is a box
-  // again -- the header's full-width second row, which toolbar.js skips as a
-  // row item. Any other selector giving the strip a display takes it off the
-  // flattened row while it is closed.
+  // There is no open state any more (claunch-y3fxf.1, th-e4f8bf): the landing
+  // detail is a row BELOW the bar, so nothing gives the strip a box and the
+  // old `#term-header.landing-open` rule is gone from the stylesheet. Any rule
+  // giving the strip a display would take it off the fitter's flattened row.
   for (const r of rules) {
-    if (/\.landing-open\b/.test(r.sel)) continue;
     assert.doesNotMatch(r.body, /display:\s*(?![\s]|contents)/,
       'no rule may give the strip another display (it would take it off the fitter\'s flattened row): `'
       + r.sel + ' { ' + r.body + ' }`');
   }
-  const open = rules.filter((r) => r.sel === '#term-header.landing-open #term-landing-strip');
-  assert.equal(open.length, 1, 'one open-state rule for the strip');
-  assert.match(open[0].body, /\bdisplay:\s*flex\b/,
-    'open, the strip must be a box (`display: flex`): `display: contents` gives its full-width flex-basis nothing to apply to');
+  const css_inner = require('node:fs').readFileSync(
+    require('node:path').join(__dirname, '../../src/claude_launcher/web/static/style.css'), 'utf8');
+  assert.doesNotMatch(css_inner, /landing-open/,
+    'the header no longer grows a second row for the landing detail -- no rule names the old state');
   // The strip's children are row items, so they are `flex: none` like every
   // other row item. Without it the browser shrinks `#term-landing`
   // (min-width: 0) to a few px behind the fitter, which reads the shrunk
@@ -173,10 +171,10 @@ assert.match(app, /for \(const id of \["term-landing", "mobile-landing"\]\)/,
   const all = [...css.matchAll(/([^{}]*)\{([^{}]*)\}/g)].map(([, sel, body]) => ({sel: sel.trim(), body}));
   for (const r of all.filter((r) => /\.landingq-open\b/.test(r.sel)))
     assert.doesNotMatch(r.body, /flex-wrap:\s*wrap/, 'landingq-open must not wrap the header: `' + r.sel + '`');
-  const band = all.filter((r) => r.sel === '#term-header.landingq-open:not(.landing-open)');
+  const band = all.filter((r) => r.sel === '#term-header.landingq-open');
   assert.equal(band.length, 1, 'one rule reserving the band under the menu row, found ' + band.length);
   assert.match(band[0].body, /padding-bottom:\s*calc\(16px \+ var\(--lq-row\)\)/, 'the band is --lq-row plus the 8px gap and 8px padding');
-  const line = all.filter((r) => r.sel === '#term-header.landingq-open:not(.landing-open) #term-landingq');
+  const line = all.filter((r) => r.sel === '#term-header.landingq-open #term-landingq');
   assert.equal(line.length, 1, 'one rule placing the queue line in the band, found ' + line.length);
   assert.match(line[0].body, /position:\s*absolute/, 'the queue line is out of the row flow');
   assert.match(line[0].body, /bottom:\s*8px/, 'the queue line sits in the band');
@@ -185,7 +183,7 @@ assert.match(app, /for \(const id of \["term-landing", "mobile-landing"\]\)/,
   assert.match(line[0].body, /height:\s*var\(--lq-row\)/, 'the line height is the --lq-row the band and details offset are computed from');
   // `#term-details` is placed at the header's middle (`top: 50%`); with the
   // band it is moved back to the menu row's middle.
-  const det = all.filter((r) => r.sel === '#term-header.landingq-open:not(.landing-open) #term-details');
+  const det = all.filter((r) => r.sel === '#term-header.landingq-open #term-details');
   assert.equal(det.length, 1, 'one rule keeping #term-details on the menu row under landingq-open, found ' + det.length);
   assert.match(det[0].body, /top:\s*calc\(50% - \(var\(--lq-row\) \+ 8px\) \/ 2\)/, 'the details chip moves up by half the band');
   const appJs = fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/app.js'), 'utf8');

@@ -23966,10 +23966,12 @@ function openSocket(name) {
 }
 
 /* A ``notice`` frame: a line the daemon wants the person at this terminal
-   to read (ws.py "Notices"). Drawn as a banner over the top of #terminal
-   rather than into xterm -- nothing of it belongs in the grid -- and taken
-   down after its ttl. A newer notice replaces the one up. */
-let termNoticeTimer = null;
+   to read (ws.py "Notices"). Drawn by status-row.js over the top of
+   #terminal rather than into xterm -- nothing of it belongs in the grid --
+   and taken down by its ttl OR by a press on it (claunch-y3fxf.1: the
+   person asked to be able to close these). A newer notice replaces the one
+   up. The daemon cuts the text at 140 characters; `title` keeps the whole
+   sentence it sent so a hover still reads it. */
 function showTermNotice(msg) {
   const box = $("terminal");
   if (!box) return;
@@ -23979,15 +23981,23 @@ function showTermNotice(msg) {
     bar.id = "term-notice";
     box.appendChild(bar);
   }
-  bar.className = "term-notice term-notice-" + (msg.level || "info");
-  bar.textContent = msg.text || "";
-  bar.hidden = false;
-  if (termNoticeTimer) clearTimeout(termNoticeTimer);
+  bar.classList.add("term-notice");
   const ttl = Math.max(0.5, Math.min(Number(msg.ttl) || 6, 60));
-  termNoticeTimer = setTimeout(() => {
-    bar.hidden = true;
-    termNoticeTimer = null;
-  }, ttl * 1000);
+  const tone = msg.level === "error" ? "error" : msg.level === "warn" ? "warn" : "info";
+  const text = String(msg.text || "");
+  if (globalThis.StatusRow) {
+    StatusRow.apply(bar, {
+      kind: "notice",
+      tone,
+      text,
+      title: text,
+      dismiss: "click",
+      ttl,
+    });
+  } else {
+    bar.textContent = text;
+    bar.hidden = false;
+  }
 }
 
 /* The session screen's one terminal, seen as a view. `#term-view` (the
@@ -74906,6 +74916,7 @@ let noticeSeq = 0;
    part of this stack either. */
 const NOTICE_BARS = [
   "#mobile-top", "#session-tabs", "#term-header",
+  "#term-fatal-row", "#term-landing-row", "#mobile-landing-row",
   "#term-queued", "#term-window", "#term-timers", "#term-procs",
   "#term-cflow",
   ".wf-head", ".page-head",
@@ -82461,14 +82472,38 @@ let startFailures = new Map();
    judged wrong. */
 function renderTermFatal() {
   const chip = $("term-fatal");
-  if (!chip) return;
+  const row = $("term-fatal-row");
   const rec = currentName ? startFailures.get(currentName) : null;
   const sig = rec ? `${rec.id}|${rec.message || ""}` : "";
-  if (chip.dataset.sig === sig) return;
-  chip.dataset.sig = sig;
-  chip.classList.toggle("hidden", !rec);
-  chip.replaceChildren();
-  if (!rec) { chip.title = ""; return; }
+  if (chip && chip.dataset.sig === sig && (!row || row.dataset.sig === sig)) return;
+  if (chip) {
+    chip.dataset.sig = sig;
+    chip.classList.toggle("hidden", !rec);
+    chip.replaceChildren();
+    if (!rec) chip.title = "";
+  }
+  /* The badge says only "run start failed (workflow)"; the sentence that says
+     WHY lived in its `title` -- a hover, which a touch device does not have
+     (th-e4f8bf m-aabf07ad, answer B). The row under the header carries it. */
+  if (row) {
+    row.dataset.sig = sig;
+    if (!rec || !globalThis.StatusRow) {
+      globalThis.StatusRow ? StatusRow.hide(row) : row.classList.add("hidden");
+    } else {
+      const dismiss = maybeResolveStartFailure(rec);
+      StatusRow.apply(row, {
+        kind: "fatal",
+        tone: "error",
+        text: `fatal: run start failed (${rec.workflow || "?"}) · ${rec.message || ""}`,
+        title: `${rec.message || ""}\n\nThe session was kept alive instead of being ` +
+          "ended. Fix the error and start the run again, or end the session.",
+        dismiss: "button",
+        onDismiss: dismiss,
+      });
+    }
+  }
+  if (!rec) return;
+  if (!chip) return;
   chip.appendChild(el("span", "fatal-text",
     `fatal: run start failed (${rec.workflow || "?"})`));
   chip.title = `${rec.message || ""}\n\nThe session was kept alive instead of ` +
@@ -82479,22 +82514,35 @@ function renderTermFatal() {
   close.addEventListener("click", async (ev) => {
     if (ev && ev.stopPropagation) ev.stopPropagation();
     close.disabled = true;
-    try {
-      const resp = await api(`/api/flow-nudges/${encodeURIComponent(rec.id)}/resolve`,
-        { method: "POST" });
-      if (!resp.ok && resp.status !== 409 && resp.status !== 404) {
-        close.disabled = false;
-        return;
-      }
-    } catch {
-      close.disabled = false;
-      return;
-    }
-    startFailures.delete(rec.session);
-    renderTermFatal();
-    refreshNudgeGate();
+    const ok = await resolveStartFailure(rec);
+    if (!ok) close.disabled = false;
   });
   chip.appendChild(close);
+}
+
+/* One record, one way out: the badge's × and the row's × both resolve it on
+   the daemon (a person's answer) and take both surfaces down. Returns false
+   when the daemon refused, so the caller can put its control back. */
+async function resolveStartFailure(rec) {
+  try {
+    const resp = await api(`/api/flow-nudges/${encodeURIComponent(rec.id)}/resolve`,
+      { method: "POST" });
+    if (!resp.ok && resp.status !== 409 && resp.status !== 404) return false;
+  } catch {
+    return false;
+  }
+  startFailures.delete(rec.session);
+  renderTermFatal();
+  refreshNudgeGate();
+  return true;
+}
+
+/* The row's dismiss hook: status-row.js calls it after taking the line down. */
+function maybeResolveStartFailure(rec) {
+  return (ev) => {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    resolveStartFailure(rec);
+  };
 }
 
 function nudgeOpen(rec) {

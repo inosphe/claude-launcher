@@ -945,6 +945,7 @@ CHECKS = [
         "packspane_check.js",
         "subprocs_check.js",
         "landingwait_check.js",
+        "statusrow_check.js",
         "landingstrip_check.js",
         "simpage_check.js",
         "durableflow_check.js",

@@ -153,9 +153,11 @@
   <!-- The rail. Only things that move on their own live here: the session
        list is a monitor, not a menu — you watch it while working in a
        terminal beside it. Everything you *do* is a page in #main. -->
-  <details id="mobile-landing" class="term-landing hidden">
-    <summary></summary><pre></pre>
+  <details id="mobile-landing" class="term-landing hidden"
+           aria-controls="mobile-landing-row">
+    <summary></summary>
   </details>
+  <div id="mobile-landing-row" class="status-line status-line-neutral hidden"></div>
   <aside id="sidebar">
     <header>
       <!-- Two rows, not one: the relay name is arbitrarily long (a machine
@@ -571,9 +573,18 @@
            up by name in two places (this header and the phone's
            `#mobile-landing`) and rewrites only its own descendants. -->
       <span id="term-landing-strip" class="term-landing-strip">
-        <details id="term-landing" class="term-landing hidden">
+        <!-- The control is one button-sized disclosure and NOTHING ELSE lives
+             in the bar (claunch-y3fxf.1, th-e4f8bf): the detail is a row
+             under the bar (`#term-landing-row`), opened and closed by this
+             summary. `<details>` stays because it is the native toggle --
+             the press, the keyboard and the `toggle` event are the
+             platform's, and landing-wait.js only paints into it and into
+             the row. The old `<pre>` panel and the `landing-open` second row
+             (claunch-pens8) are gone: a bar that grows is the inline block
+             the person asked to stop drawing. -->
+        <details id="term-landing" class="term-landing hidden"
+                 aria-controls="term-landing-row">
           <summary></summary>
-          <pre></pre>
         </details>
         <!-- The leader's landing queue, beside this session's own request
              above (claunch-mlarx.1). Two answers, opposite directions: the
@@ -929,6 +940,17 @@
     </div>
     </template>
 
+    <!-- The two rows the header now hands its detail to (claunch-y3fxf.1,
+         th-e4f8bf): the header keeps ONE button-sized control and the detail
+         stands here, in the band #term-timers and #term-cflow already use.
+         They are drawn by status-row.js and fill from two different
+         renderers: landing-wait.js while the landing disclosure is open, and
+         renderTermFatal() while a start-failure record stands. The fatal row
+         is first: the reason a run did not start is read before the position
+         of a request that is still moving. Both are in the header's bar list
+         (app.js NOTICE_BARS) so a notice card never lands on top of them. -->
+    <div id="term-fatal-row" class="status-line status-line-error hidden"></div>
+    <div id="term-landing-row" class="status-line status-line-neutral hidden"></div>
     <!-- Deliveries the daemon has accepted for this session but not yet
          typed into it — most often held by the reader's own focus (their
          keystrokes keep the keyboard busy). Rendered by renderTermQueued();
@@ -2278,6 +2300,7 @@
 <script src="static/category-page.js"></script>
 <script src="static/packs-pane.js"></script>
 <script src="static/subprocs.js"></script>
+<script src="static/status-row.js"></script>
 <script src="static/landing-wait.js"></script>
 <script src="static/cflow2def.js"></script>
 <script src="static/durable-flow.js"></script>

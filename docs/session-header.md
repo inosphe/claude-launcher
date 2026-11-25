@@ -51,37 +51,59 @@
 `<summary>`(상태·순번·예상 시작)와 펼친 `<pre>`(상세)를 쓴다. 방향은 「이 세션
 자신의 착지 요청이 어디쯤인가」다.
 
-`#term-landing`을 펼치면 막대가 둘째 줄로 늘어난다: `landing-wait.js`의
-`syncOpenRow()`가 `<details>`의 열림 상태에 따라 `#term-header`에
-`landing-open`을 토글하고, `style.css`가 그 상태에서 `#term-header`를
-`flex-wrap: wrap`으로, `#term-landing-strip`을 `flex: 1 0 100%`로 두어
-펼친 `<pre>`(상세)가 둘째 줄 전체를 쓴다(더 이상 헤더 위에 뜨는 팝업이 아니다,
-`claunch-pens8`). `#term-landing`이 다른 세션의 것과 바뀌면 접힌 채로 그려지므로
-(`landing-wait.js`가 `dataset.session`으로 비교한다) 확장도 함께 풀린다.
+`#term-landing`을 누르면 **헤더바 아래 행**(`#term-landing-row`)이 서고, 다시
+누르면 사라진다(`claunch-y3fxf.1`, 2026-11-25 사용자 지시). 헤더바의 높이는
+변하지 않는다 — 예전의 둘째 줄 확장(`landing-open`, `claunch-pens8`)과 헤더
+안 인라인 `<pre>` 패널은 없앴다. 행은 `status-row.js`가 그리고, 첫머리에
+`summary` 전체(처리 시작 예상, `갱신 필요`·`소유 세션 중지`·`연결 끊김`)를,
+이어서 메시지를 한 줄로 싣는다. 나머지 상세(담당·이슈·커밋·PR·시각)는 그
+행의 `title`에 있다.
 
-캔버스 타일 사본도 같은 착지 줄을 받는다(`claunch-t7mqq.1`). 그 사본은
-`term-*` id가 없으므로 `landing-wait.js`가 `SessionHeader.mounts`의 id 없는
-사본들을 돌며 `[data-sh="term-landing"]`을 찾아 채우고, 어느 세션의 것인지는
-타일 노드의 `data-session`(`canvas-page.js`의 `addTile`)에서 찾는다 — 화면
-사본이 선택된 세션의 값을 쓰는 것과 달리, 타일은 **자기 세션**의 값을 쓴다.
-타일에는 `landing-open` 확장을 걸지 않는다(id 기반이라 사본에는 설 수 없다):
-타일의 상세는 그 타일이 띄우는 패널이 보여 준다. 그 패널은 창에 잘리지
-않도록 뷰포트에 고정되고(`style.css`의 `.canvas-tile-head .term-landing pre`
-— 타일 창 `.float-win`은 `overflow: hidden`이라 절대 위치 패널은 창
-가장자리에서 잘린다), 열릴 때 `placeTilePanel`이 뷰포트 안으로 밀어 넣는다
-(아래에 자리가 없으면 줄 위로 뒤집는다). 밖을 누르면 닫힌다.
+`#term-landing`은 **버튼 하나 크기의 고정 크기 컨트롤**이다 — 화면 사본과
+캔버스 타일 사본이 같다. 라벨은 짧은 상태 낱말과 순번(`대기 3/7`,
+`미리보기 2/2`)뿐이고, 전체 문장은 컨트롤의 `title`에 있다. 크기는
+`style.css`의 `.term-landing summary`가 고정 폭·높이로 잡고 넘치는 글자는
+말줄임으로 자른다. 폰에서는 같은 컨트롤이 `#mobile-landing`으로 서고 그
+행이 `#mobile-landing-row`다.
 
-타일의 줄 자체는 **버튼 크기의 고정 크기 컨트롤**이다(`claunch-y3fxf`).
-화면 사본이 「상태 · 예상 · 메시지 앞 80자」를 한 줄로 쓰는 반면, 타일은
-짧은 상태 낱말과 순번(`미리보기 2/2`, `대기 3/7`)만 쓰고 메시지는 싣지
-않는다 — 타일 폭에서 긴 문장은 옆 도구 버튼을 밀어냈다. 크기는
-`style.css`의 `.canvas-tile-head .term-landing summary`가 고정 폭·높이로
-잡고, 넘치는 글자는 말줄임으로 자른다. 전체 한 줄은 그 컨트롤의 `title`에
-있고, 메시지 원문과 나머지 항목은 펼친 패널에 있다. 그 한 줄이 패널에는
-빠지지 않는다 — 접힌 컨트롤이 줄인 것(처리 시작 예상, `갱신 필요`·`소유
-세션 중지`·`연결 끊김`)은 패널 첫 줄이 그대로 싣는다(`claunch-y3fxf`
-재작업, 1차 리뷰 지적). `title`만 두면 터치 기기에서는 그 정보를 읽을
-자리가 없기 때문이다.
+`<details>`/`<summary>`를 그대로 쓰는 이유는 토글·키보드·`toggle` 이벤트가
+플랫폼의 것이기 때문이다. `landing-wait.js`는 라벨과 `title`을 쓰고 행을
+채운다. `#term-landing`이 다른 세션의 것과 바뀌면 접힌 채로 그려지므로
+행도 함께 내려간다.
+
+캔버스 타일 사본도 같은 컨트롤과 같은 행을 받는다(`claunch-t7mqq.1`,
+`claunch-y3fxf.1`). 그 사본은 `term-*` id가 없으므로 `landing-wait.js`가
+`SessionHeader.mounts`의 id 없는 사본들을 돌며 `[data-sh="term-landing"]`을
+찾아 채우고, 어느 세션의 것인지는 타일 노드의 `data-session`
+(`canvas-page.js`의 `addTile`)에서 찾는다 — 화면 사본이 선택된 세션의 값을
+쓰는 것과 달리, 타일은 **자기 세션**의 값을 쓴다. 타일에는 행 대역이 없으므로
+`landing-wait.js`가 그 타일의 헤더 사본(`.canvas-tile-head`) 안에
+`.tile-landing-row`를 하나 만들어 쓰고, 접으면 그 행도 내려간다.
+
+타일의 컨트롤을 누르는 것은 **그 타일의 일**이다. 예전에는 타일 헤더의
+press가 `forwardHeaderPress`로 넘어가 `location.hash`를 세우고 세션 화면으로
+이동했다(사용자가 의도하지 않은 동작으로 지적했다). `landing-wait.js`가
+캡처 단계에서 그 press를 멈추고, 기본 동작(접기/펼치기)은 그대로 둔다.
+
+
+### 한 줄 상태 표시 — 한 컴포넌트
+
+헤더바 아래 행 대역(`#term-timers`·`#term-cflow`와 같은 자리)에 서는 한 줄
+상태는 모두 `status-row.js`가 그린다(`claunch-y3fxf.1`, 2026-11-25 사용자
+지시 「전부 개별적으로 만들지 말고 추상화하자. 닫기 버튼등도 공통으로 하고
+색상과 kind 정도면 바꿔서」). 호출은 `StatusRow.apply(box, {kind, tone,
+text, title, dismiss, actions, ttl})`이고, 요소 자신의 클래스·자리는 부르는
+쪽이 정한다. 색은 `tone` 하나에서만 나오고(`status-line-neutral|info|warn|
+error|success`), 닫기는 `dismiss` 하나가 정한다(`click` 줄 전체 클릭,
+`button` ×, `auto` ttl만, `none` 부르는 쪽이 닫는다).
+
+런 시작 실패(`#term-fatal`)도 이 행을 쓴다: 배지는 `fatal: run start failed
+(<워크플로>)`만 말하고, 실제 오류 문장은 `#term-fatal-row`에 상시 한 줄로
+선다(사용자 선택 B). 행의 ×는 배지의 ×와 같은 레코드를 정리한다
+(`POST /api/flow-nudges/<id>/resolve`).
+
+터미널 위 띠(`#term-notice`)도 같은 컴포넌트를 쓴다 — 받은 문장을 싣고,
+클릭하면 즉시 닫히며, 잘린 문장 전체는 `title`에 남는다.
 
 같은 strip의 옆자리 `#term-landingq`(버튼 `#term-landingqbtn`)는 반대 방향으로,
 리더가 쥔 착지 요청 큐(「나에게 무엇이 쌓였나」)를 보여 준다 — `app.js`의
@@ -98,9 +120,10 @@
 - **알림 strip(`#notices`/`#notice-head`)** — 이벤트 카드가 쌓이는 곳. 세션의
   상시 상태를 보여 주는 막대가 아니다.
 - **캔버스 타일 헤더** — `#term-header`의 사본이다. id 대신 `data-sh` 이름을
-  쓰며, 착지 줄은 그 이름으로 찾아 채워지고 **버튼 크기 고정 컨트롤**(상태
-  낱말 + 순번)로 줄어 서며 상세는 띄운 패널이 맡는다(`claunch-t7mqq.1`,
-  `claunch-y3fxf`). `landing-open` 둘째 줄 확장은 이 사본에 서지 않는다.
+  쓰며, 착지 컨트롤은 화면과 같은 **버튼 크기 고정 컨트롤**이고 그 사본의
+  헤더 안 `.tile-landing-row`가 상세 한 줄을 맡는다(`claunch-t7mqq.1`,
+  `claunch-y3fxf`, `claunch-y3fxf.1`). 컨트롤을 눌러도 세션 화면으로
+  이동하지 않는다.
 
 ## 근거와 시험
 
