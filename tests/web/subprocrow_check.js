@@ -103,6 +103,18 @@ assert.match(html, /id="term-subproc-row"/, 'the row the button toggles must exi
     'nothing is ellipsised in the bar any more -- there is no text to cut');
 }
 
+// The notice card is placed below the LAST status bar on screen
+// (`noticeStripTop()` walks NOTICE_BARS). A row missing from that list starts
+// under the header, while the card is placed under the header's bottom edge --
+// so the card lands on top of the row (s7446-f, CHANGES REQUESTED @
+// 9e6649901). Every row in the band is registered, and the assertion is the
+// same shape landingwait_check.js uses for the fatal and landing rows.
+{
+  const appJs = fs.readFileSync(path.join(STATIC, 'app.js'), 'utf8');
+  assert.match(appJs, /"#term-fatal-row", "#term-landing-row", "#term-subproc-row"/,
+    'the sub procedure row must be in app.js NOTICE_BARS: an unregistered row starts under the header and the notice card is placed on top of it');
+}
+
 // -- 3/4. the real code: the screen and a tile -------------------------------
 const screenBtn = new Element('button');
 screenBtn.className = 'term-subproc hidden';
