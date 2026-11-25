@@ -302,12 +302,17 @@ class Server:
             "error": {"code": -32601, "message": f"method not found: {method}"},
         }
 
-    def serve(self) -> int:
+    def serve(self, proxy=None) -> int:
         """Blocking stdio loop; returns when stdin closes.
 
         ``tools/call`` runs on a worker thread and answers when it finishes, in
         any order (the host matches responses by id). Everything else is
         answered inline, in order.
+
+        ``proxy`` (``mcp_proxy.Proxy``) is asked first for each call: a
+        response from it is the daemon's (claunch-2tt2r.1), and None means
+        the call runs here. Cancellations and the end of stdin are passed on
+        to it.
         """
         stdin = sys.stdin.buffer
         stdout = sys.stdout.buffer
@@ -328,7 +333,9 @@ class Server:
                     return
                 _current.cancel = cancel
                 _current.progress = _progress_sender(msg, write)
-                response = self.handle(msg)
+                response = proxy.forward(msg) if proxy is not None else None
+                if response is None:
+                    response = self.handle(msg)
             except BaseException:
                 # An exception outside ``errors`` is a bug and kills the
                 # process, as it did when calls ran on the main thread. The
@@ -374,6 +381,8 @@ class Server:
                         cancel = pending.get(request_id) if isinstance(request_id, (str, int)) else None
                     if cancel is not None:
                         cancel.set()
+                        if proxy is not None:
+                            proxy.cancel(request_id)
                     continue
                 try:
                     response = self.handle(msg)
@@ -388,6 +397,8 @@ class Server:
             with pending_lock:
                 for cancel in pending.values():
                     cancel.set()
+        if proxy is not None:
+            proxy.close()
         return 0
 
 

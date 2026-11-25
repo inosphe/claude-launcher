@@ -160,6 +160,8 @@ class DaemonClient:
         req.add_header("Authorization", f"Bearer {self.token}")
         if self.actor:
             req.add_header(actors.HEADER, self.actor)
+        if request_context.in_call_scope():
+            req.add_header(actors.MCP_CALL_HEADER, "1")
         if data is not None and content_type:
             req.add_header("Content-Type", content_type)
         if request_id:

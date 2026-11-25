@@ -52,6 +52,7 @@ OPERATOR_QA_ENV = "CLAUNCH_OPERATOR_QA"
 #: files or its grants.
 CLAUNCH_SESSION_ENV = (
     "CLAUNCH_SESSION",
+    "CLAUNCH_MCP_TOKEN",  # mcp_forward.TOKEN_ENV: a child keeping it would act under this name
     "CLAUNCH_PROJECT",
     "CLAUNCH_SCRATCH",
     "CLAUNCH_TEST_DIR",  # pytest_basetemp.session_test_dir: one session's test artifacts

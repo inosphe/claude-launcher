@@ -104,7 +104,7 @@ def test_the_verify_shell_override_is_the_callers(daemon_mode, monkeypatch, tmp_
         assert runtime.shell_command("true") == (["/bin/dash", "-c", "true"], False)
     with rc.bind(_ctx("s-b", str(tmp_path), **{runtime.SHELL_ENV: "cmd"})):
         assert runtime.shell_command("true") == ("true", True)
-    with pytest.raises(rc.NoRequestContext):
+    with rc.call_scope(), pytest.raises(rc.NoRequestContext):
         runtime.shell_command("true")
 
 
@@ -153,9 +153,24 @@ def test_the_v1_fence_keeps_its_one_process_one_conversation_meaning(monkeypatch
     lambda: rc.getenv("CLAUNCH_SESSION"),
 ])
 def test_daemon_mode_without_a_context_raises(daemon_mode, monkeypatch, read):
+    # Inside an MCP call (call_scope) an unbound read raises; outside every
+    # call it is the daemon's own work and reads the daemon (plan decision
+    # d-scope, claunch-2tt2r.1).
     monkeypatch.setenv("CLAUNCH_SESSION", "the-daemons-own")
-    with pytest.raises(rc.NoRequestContext):
-        read()
+    with rc.call_scope():
+        with pytest.raises(rc.NoRequestContext):
+            read()
+
+
+def test_daemon_mode_outside_a_call_reads_the_daemon(daemon_mode, monkeypatch):
+    monkeypatch.setenv("CLAUNCH_SESSION", "")
+    monkeypatch.setenv("DAEMON_ONLY", "v")
+    assert rc.session() == "" and rc.getenv("DAEMON_ONLY") == "v"
+    with rc.call_scope():
+        with rc.call_scope():
+            assert rc.in_call_scope()
+        assert rc.in_call_scope()  # nested scopes unwind one level at a time
+    assert not rc.in_call_scope()
 
 
 def test_reached_helpers_raise_instead_of_falling_back(daemon_mode, monkeypatch):
@@ -164,7 +179,7 @@ def test_reached_helpers_raise_instead_of_falling_back(daemon_mode, monkeypatch)
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     for call in (cflow_state.current_scope, lambda: v2_store.normalize_scope(None),
                  reposync_flow.actor):
-        with pytest.raises(rc.NoRequestContext):
+        with rc.call_scope(), pytest.raises(rc.NoRequestContext):
             call()
 
 
@@ -182,7 +197,7 @@ def test_bind_restores_the_previous_context(daemon_mode, tmp_path):
         with rc.bind(_ctx("s-b", str(tmp_path))):
             assert rc.session() == "s-b"
         assert rc.session() == "s-a"
-    with pytest.raises(rc.NoRequestContext):
+    with rc.call_scope(), pytest.raises(rc.NoRequestContext):
         rc.session()
 
 

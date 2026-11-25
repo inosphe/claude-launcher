@@ -1453,6 +1453,17 @@ def build_command(
     # its MCP servers, `!` shells) inherit it — cflow keys its run state by
     # it, mapping each session 1:1 to its own workflow run.
     env["CLAUNCH_SESSION"] = sdef.name
+    # Its MCP token (mcp_forward.TOKEN_ENV): the daemon refuses a forwarded
+    # tool call whose envelope names another session than this token's. No
+    # token (no daemon key on disk yet) means the session's tools run in its
+    # own stdio server, as before claunch-2tt2r.1.
+    from . import mcp_endpoint
+    from .. import mcp_forward
+    mcp_token = mcp_endpoint.token_for(sdef.name)
+    if mcp_token:
+        env[mcp_forward.TOKEN_ENV] = mcp_token
+    else:
+        env.pop(mcp_forward.TOKEN_ENV, None)
     # The project the session is filed under, spelled out even for the
     # default one. ``claunch sessions`` reads it to narrow itself to the
     # caller's project (meshes span projects and are not narrowed,

@@ -16,13 +16,21 @@ from one of two sources depending on the process's :func:`mode`:
     seen exactly as a direct read would see it. Nothing changes for these
     callers.
 
-``"daemon"`` (set by the daemon's entry point once the endpoint exists)
+``"daemon"`` (set by the daemon's entry point, ``daemon/__main__.py``)
     The process serves many sessions. :func:`current` answers the context a
-    request bound with :func:`bind`; with none bound it raises
-    :class:`NoRequestContext`. It never falls back to the process: a silent
-    fallback is exactly how a tool ended up acting for ``DEFAULT_SCOPE`` or
-    ``terminal`` (``cflow/state.py`` current_scope, ``cflow2/store.py``
-    normalize_scope, ``reposync_flow.actor``).
+    request bound with :func:`bind`. On a thread that serves MCP calls
+    (:func:`call_scope`, entered by ``daemon/mcp_endpoint.py`` around every
+    call) an unbound read raises :class:`NoRequestContext`. It never falls
+    back to the process there: a silent fallback is exactly how a tool ended
+    up acting for ``DEFAULT_SCOPE`` or ``terminal`` (``cflow/state.py``
+    current_scope, ``cflow2/store.py`` normalize_scope,
+    ``reposync_flow.actor``). The daemon's own work -- clocks, sweeps, API
+    handlers, none of them inside a call scope -- reads the daemon's process
+    as it did before daemon mode existed: the daemon acting for itself is
+    the right answer for them, and requiring a bind at every one of the
+    daemon's thread entry points would turn one missed entry point into a
+    daemon function that stops after the next restart (claunch-2tt2r.1,
+    plan decision d-scope).
 
 The context is a :mod:`contextvars` value, so it follows ``asyncio`` tasks and
 ``asyncio.to_thread``. ``ThreadPoolExecutor.submit`` and
@@ -45,6 +53,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import os
+import threading
 import uuid
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -122,15 +131,40 @@ def _process_context() -> RequestContext:
     )
 
 
+_call_thread = threading.local()
+
+
+@contextlib.contextmanager
+def call_scope() -> Iterator[None]:
+    """Mark this thread as running one MCP call for the block.
+
+    In daemon mode an unbound read inside the block raises; outside every
+    call scope it reads the daemon's own process (see the module docstring).
+    The mark is per thread: work a call hands to another thread carries its
+    context only through ``contextvars.copy_context().run``.
+    """
+    depth = getattr(_call_thread, "depth", 0)
+    _call_thread.depth = depth + 1
+    try:
+        yield
+    finally:
+        _call_thread.depth = depth
+
+
+def in_call_scope() -> bool:
+    """Whether this thread is inside :func:`call_scope`."""
+    return getattr(_call_thread, "depth", 0) > 0
+
+
 def current() -> RequestContext:
-    """The bound context, or (process mode only) one read from the process now."""
+    """The bound context; unbound, the process -- except inside a daemon call scope."""
     ctx = _current.get()
     if ctx is not None:
         return ctx
-    if _mode == PROCESS:
+    if _mode == PROCESS or not in_call_scope():
         return _process_context()
     raise NoRequestContext(
-        "no request context bound in daemon mode: a tool call must enter its "
+        "no request context bound in a daemon MCP call: a tool call must enter its "
         "caller's context (request_context.bind) before reading session, env or cwd"
     )
 
