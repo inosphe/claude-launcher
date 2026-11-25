@@ -14,7 +14,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from claude_launcher.cflow2 import frontend as cflow_frontend
 from claude_launcher.cflow2 import runtime as cflow_runtime
 from claude_launcher.cflow2 import store as cflow_store
-from claude_launcher.daemon import threads_api
+from claude_launcher.daemon import thread_gates, threads_api
 from claude_launcher.threads import store as S
 
 
@@ -1736,6 +1736,36 @@ def test_a_closed_gate_ask_leaves_the_waiting_lists(tmp_path):
         assert read["messages"][-1]["data"]["gate"]["state"] == "closed"
         # the plain ask is untouched by the change
         assert read["messages"][-2]["data"].get("gate") is None
+    run(tmp_path, scenario)
+
+
+def test_an_unreadable_run_keeps_the_gate_ask_counted(tmp_path, monkeypatch):
+    """claunch-8aw16.1 review (s7448-16): a run this host cannot read is
+    ``unknown``, so the ask stays in the 「답변 대기」 list and count.
+
+    The status read takes no lock (``tick=False``), so a driver writing state
+    at that moment can raise. Folding that into ``closed`` would drop a
+    question that may still be open from every aggregate the person uses, and
+    the card would say the gate was handled when nobody knows it was."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (choice,) = st["choices"]
+        gated = await req("POST", f"/api/threads/{tid}/asks",
+                          {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+
+        def boom(*a, **kw):
+            raise RuntimeError("run state is being written")
+
+        monkeypatch.setattr(thread_gates.cflow_runtime, "status", boom)
+        listed = await req("GET", "/api/threads?session=s1")
+        assert [a["seq"] for a in listed["asks"]] == [gated["message"]["seq"]]
+        ix = {t["id"]: t for t in (await req("GET", "/api/threads/index?session=s1"))["threads"]}
+        assert ix[tid]["open_asks"] == 1 and ix[tid]["open_ask_id"] == gated["message"]["id"]
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"][-1]["data"]["gate"]["state"] == "unknown"
     run(tmp_path, scenario)
 
 

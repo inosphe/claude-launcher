@@ -642,6 +642,35 @@ def test_t13_the_stores_leave_out_asks_a_caller_settles(st):
     # the bound counts what is still waiting: a settled gate frees nothing by
     # itself (the person never answered the thread), so it stays as it was.
     assert st.open_asks("s1") == 2
+    # ... until the caller hands the id back, at which point the same
+    # exclusion the lists took moves the 50-card bound too (review, s7450).
+    assert st.open_asks("s1", exclude={gated["id"]}) == 1
+
+
+def test_t13_a_message_without_a_mid_stays_counted(st):
+    """claunch-8aw16.1 review (s7450): a row with no ``mid`` is not dropped by
+    an exclusion.
+
+    ``mid`` is nullable -- rows written before the column existed have none
+    until the backfill runs, and ``NULL NOT IN (...)`` is NULL, which ``WHERE``
+    reads as false. Passing any exclusion would then make such a row vanish
+    from the list and the count although nobody judged it, so the SQL keeps a
+    NULL arm and this test pins it."""
+    tid = st.open("s1", "s1", "old ask", "")["thread"]["id"]
+    plain = st.post("s1", tid, "free?", kind="ask",
+                    data={"type": "text", "choices": [], "answer": None})["message"]
+    gated = st.post("s1", tid, "a — go?", kind="ask",
+                    data={"type": "approve", "choices": [], "answer": None,
+                          "gate": {"kind": "ask", "cwd": "/x", "scope": "s1", "ask": "ask2-9",
+                                   "instance": "a@1", "label": "a", "prompt": "go?",
+                                   "options": [], "unavailable": [], "result": None}})["message"]
+    with st._write() as db:                                       # a pre-column row
+        db.execute("UPDATE messages SET mid = NULL WHERE seq = ?", (plain["seq"],))
+
+    assert [a["seq"] for a in st.list("s1", exclude_asks={gated["id"]})["asks"]] == [plain["seq"]]
+    ix = {t["id"]: t for t in st.index(session="s1", exclude_asks={gated["id"]})["threads"]}
+    assert ix[tid]["open_asks"] == 1 and ix[tid]["open_ask_seq"] == plain["seq"]
+    assert st.open_asks("s1", exclude={gated["id"]}) == 1
 
 
 def test_t11_choice_and_text_asks(st):

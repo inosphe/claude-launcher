@@ -142,7 +142,7 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 | 질문 | MCP `thread_ask(thread_id, text, type, choices?)` → `POST /api/threads/{id}/asks {session, text, type?, choices?}` | `type`은 `approve`(승인/거절, 기본)·`choice`(선택지 2~10개)·`text`(자유 답변). 메시지 `kind`가 `ask`고 `data`에 `type`·`choices`·`answer`가 있다 |
 | 답변 | `POST /api/threads/{id}/asks/{seq}/answer {decision?, text?}` — 사용자만 | 답변은 entry의 `data.answer`(`{decision, text, at}`)에 기록되고, 소유 세션에는 한 블록으로 전달된다. 같은 답변 재전송은 무시하고, 다른 답변은 409다 |
 | 취소·재논의 | `POST /api/threads/{id}/asks/{seq}/withdraw {kind?, text?}` — 사용자만 | `kind`는 `cancel`(질문 취소) 또는 `rediscuss`(질문을 취소하고 세션이 이 주제를 다시 논의하도록 요청, 코멘트 필수). entry의 `data.withdrawal`(`{kind, text, at}`)에 기록되고, 소유 세션에는 `[claunch thread th-… "주제"] The user withdrew your ask…` 블록이 전달된다(claunch-c6wtt). 이미 답한 질문은 409, 런 게이트 질문은 400(런의 것이므로 패널이나 런 화면에서 처리한다). 같은 kind 재전송은 무시하고 다른 kind는 409다 |
-| 미답변 상한 | `MAX_OPEN_ASKS`(50, `store.py`) | operator 대화와 같은 상한. 넘기면 400. 취소된 질문은 세어지지 않는다 |
+| 미답변 상한 | `MAX_OPEN_ASKS`(50, `store.py`) | operator 대화와 같은 상한. 넘기면 400. 취소된 질문은 세어지지 않는다. 런이 더 기다리지 않는 게이트 ask도 세어지지 않는다(claunch-8aw16.1 — 답할 수 없는 질문이 슬롯을 영구히 잡지 않는다) |
 
 - 질문 자체는 에이전트 터미널에 전달되지 않는다(자기 글은 돌아오지 않는다). 답변이 달리면 소유 세션에
   `[claunch thread th-… "주제"] The user answered your ask:` 블록이 전달된다(QA 답변 블록의 대칭). 종료된

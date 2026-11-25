@@ -1414,7 +1414,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                 kind, choices = _ask_kind(body)
             except thread_store.ThreadError as exc:
                 return web.json_response({"error": str(exc)}, status=exc.status)
-        if await asyncio.to_thread(threads.open_asks, actor) >= thread_store.MAX_OPEN_ASKS:
+        settled = await asyncio.to_thread(settled_gate_asks, actor)
+        if await asyncio.to_thread(threads.open_asks, actor, exclude=settled) >= thread_store.MAX_OPEN_ASKS:
             return web.json_response(
                 {"error": f"{thread_store.MAX_OPEN_ASKS} unanswered asks; wait for the user before asking more"},
                 status=400)

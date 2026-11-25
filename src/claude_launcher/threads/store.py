@@ -324,16 +324,24 @@ def _exclude_args(ids) -> tuple:
 
 
 def _not_in(column: str, ids) -> str:
-    """``AND <column> NOT IN (?,...)`` for an id list, or ``""`` for none.
+    """``AND (<column> IS NULL OR <column> NOT IN (?,...))``, or ``""``.
 
     The 「답변 대기」 reads drop the asks whose run no longer waits on the gate
     (claunch-8aw16.1). The run is the authority for that and lives outside this
     database, so the caller decides and hands the message ids back here rather
-    than joining a second source of truth into the SQL."""
+    than joining a second source of truth into the SQL.
+
+    The ``IS NULL`` arm is not decoration: a message written before the
+    ``mid`` column existed has no id to exclude, and ``NULL NOT IN (...)``
+    evaluates to NULL, which a ``WHERE`` treats as false -- the row would
+    vanish from the list and the count the moment any exclusion is passed.
+    A row nobody could name is a row nobody judged, so it stays counted
+    (claunch-8aw16.1 review; the column is backfilled on open, but a store
+    handed an exclusion must not depend on that having run)."""
     values = _exclude_args(ids)
     if not values:
         return ""
-    return f" AND {column} NOT IN ({','.join('?' for _ in values)})"
+    return f" AND ({column} IS NULL OR {column} NOT IN ({','.join('?' for _ in values)}))"
 
 
 def _text(value, name: str, cap: int, *, required: bool = True) -> str:
@@ -1829,17 +1837,26 @@ class ThreadStore:
             db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (now, r["thread"]))
             return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())
 
-    def open_asks(self, owner: str) -> int:
+    def open_asks(self, owner: str, *, exclude: Any = ()) -> int:
         """How many of ``owner``'s asks (the agent's, in any of its threads)
         have no answer yet -- the bound a new thread_ask is checked against.
         An ask the user withdrew (:meth:`withdraw`) counts as settled: it can
-        no longer be answered, so holding a slot would only cap asking."""
+        no longer be answered, so holding a slot would only cap asking.
+
+        ``exclude`` drops the asks the caller judged settled for the same
+        reason the lists do (:func:`_not_in`): a gate the run no longer waits
+        on cannot be answered either, and counting it would hold one of the
+        fifty slots forever (claunch-8aw16.1). The daemon decides; the store
+        only takes the ids back, so this count and the tab's length cannot
+        disagree about what is waiting."""
+        values = _exclude_args(exclude)
         with self._connect() as db:
             return db.execute(
                 "SELECT COUNT(*) FROM messages WHERE session = ? AND kind = 'ask'"
                 " AND author = 'agent' AND json_extract(data, '$.answer') IS NULL"
-                " AND json_extract(data, '$.withdrawal') IS NULL",
-                (owner,),
+                " AND json_extract(data, '$.withdrawal') IS NULL"
+                + _not_in("mid", exclude),
+                (owner, *values),
             ).fetchone()[0]
 
     def answer(self, actor: str, tid: str, seq: int, *, decision=None, text=None,

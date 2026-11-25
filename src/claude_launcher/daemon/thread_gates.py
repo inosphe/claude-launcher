@@ -361,14 +361,25 @@ def states_of(gates: List[dict]) -> List[str]:
             continue
         try:
             payload = cflow_runtime.status(cwd=cwd, scope=scope, tick=False)
-        except Exception:  # noqa: BLE001 - an unreadable run is not an open gate
-            payload = None
+            readable = True
+        except Exception:  # noqa: BLE001 - an unreadable run is not a closed gate
+            payload, readable = None, False
         live = bool(payload and payload.get("status") in cflow_runtime.LIVE_STATUSES)
         asks = {a.get("ask") for a in (payload or {}).get("asks") or []}
         choices = {c.get("instance") for c in (payload or {}).get("choices") or []}
         for i in indexes:
             gate = gates[i]
-            if not live:
+            if not readable:
+                # The read failed, so this host does not know whether the run
+                # still waits on it. Folding that into ``closed`` (what the
+                # bare ``live`` check did) hides a question that may still be
+                # open -- a status read takes no lock (`tick=False`), so a
+                # driver writing state at that moment can raise -- and makes
+                # the card say the gate was handled when nobody knows it was.
+                # ``unknown`` keeps the ask in the 「답변 대기」 list and the
+                # card draws the pane's "read it in the run panel" line.
+                state = "unknown"
+            elif not live:
                 state = "closed"
             elif gate.get("kind") == KIND_ASK:
                 state = "open" if gate.get("ask") in asks else "closed"
