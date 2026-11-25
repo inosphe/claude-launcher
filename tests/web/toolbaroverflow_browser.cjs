@@ -59,9 +59,10 @@ const header = headerMarkup(html);
           el.textContent = text;
           el.classList.remove("hidden");
         }
-        // The landing strip only takes a place on the row while it has a
-        // visible child, and a session with a landing in flight is exactly
-        // the case the row is crowded in.
+        // The landing strip's children are row items of their own (the strip
+        // is `display: contents`, toolbar.js FLATTEN), and a leader with a
+        // landing in flight and a queue waiting on it is exactly the case
+        // the row is crowded in.
         //
         // `#term-landing` MUST be shown here, and this is the reason: this
         // harness's `shown()` filter SKIPS any control whose computed display
@@ -77,6 +78,23 @@ const header = headerMarkup(html);
           const s = landing.querySelector("summary");
           if (s) s.textContent = "착지 대기 2/4 · 처리 시작 예상 2–5분";
         }
+        // The leader's queue pair, for the same reason (claunch-mlarx.1.3):
+        // #1380 moved it into the strip and this harness never showed it, so
+        // the fitter's missing reach went unmeasured. The line's markup is
+        // what app.js renderTermLandingQ writes.
+        const queueBtn = document.getElementById("term-landingqbtn");
+        if (queueBtn) { queueBtn.textContent = "landing 5 ▾"; queueBtn.classList.remove("hidden"); }
+        const queue = document.getElementById("term-landingq");
+        if (queue) {
+          queue.innerHTML = '<div class="lq-line"><span class="lq-count">5 requests</span>'
+            + '<span class="lq-status lq-requested">requested 3</span>'
+            + '<span class="lq-status lq-waiting">waiting 2</span><span class="lq-oldest">oldest 12m</span></div>';
+          queue.classList.remove("hidden");
+          // What app.js renderTermLandingQ does whenever the line shows: the
+          // line becomes the header's second row (claunch-mlarx.1.3, user
+          // decision line-width ④).
+          document.getElementById("term-header").classList.add("landingq-open");
+        }
       });
       // index.html loads quietdom.js before every other script; its same-value
       // guards are part of what the fitter sees on each repaint.
@@ -90,7 +108,12 @@ const header = headerMarkup(html);
     // frame), record every control. ~2640 widths at two frames each is over a
     // minute on one page, so four pages sweep a quarter each at once; each
     // starts one pixel above its quarter so the seams are compared too.
-    const sweep = (page, from, to) => page.evaluate(async ({ from, to }) => {
+    // The header's containers whose children are row items, pinned here as
+    // toolbar.js FLATTEN pins them (both `display: contents`). The harness
+    // keeps its own copy so that a product that stops flattening the strip
+    // still has its children read here -- and they then fail the order.
+    const FLATTEN = ["term-actions", "term-landing-strip"];
+    const sweep = (page, from, to) => page.evaluate(async ({ from, to, FLATTEN }) => {
       const layout = document.getElementById("layout");
       const h = document.getElementById("term-header");
       const frame = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
@@ -99,8 +122,8 @@ const header = headerMarkup(html);
       for (let w = from; w >= to; w--) {
         layout.style.width = `${w}px`;
         await frame();
-        const items = [...h.children].flatMap(el => el.classList.contains("term-actions") ? [...el.children] : [el])
-          .filter(el => el.id !== "term-more" && el.id !== "term-title"
+        const items = [...h.children].flatMap(el => FLATTEN.some(c => el.classList.contains(c)) ? [...el.children] : [el])
+          .filter(el => el.id !== "term-more" && el.id !== "term-title" && el.id !== "term-landingq"
             && (el.classList.contains("toolbar-overflow") || getComputedStyle(el).display !== "none"));
         const details = document.getElementById("term-details");
         const row = {};
@@ -114,10 +137,31 @@ const header = headerMarkup(html);
           gap: parseFloat(getComputedStyle(h).columnGap),
           more: !document.getElementById("term-more").classList.contains("hidden"),
           overflowsBox: h.scrollWidth > h.clientWidth + 0.5,
+          line: (() => {
+            // The queue line on its own row: below every row item, as wide as
+            // the header's content box, and how much of its text is cut.
+            const q = document.getElementById("term-landingq");
+            const qr = q.getBoundingClientRect();
+            const style = getComputedStyle(h);
+            const content = h.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+            // `#term-details` is absolutely placed, not a flow item of either
+            // row: it is checked against the menu row's middle instead.
+            const rowItems = items.filter(el => !el.classList.contains("toolbar-overflow") && el.id !== "term-details");
+            const rowBottom = Math.max(...rowItems.map(el => el.getBoundingClientRect().bottom));
+            const mid = (el) => { const r = el.getBoundingClientRect(); return (r.top + r.bottom) / 2; };
+            const goto = document.getElementById("term-goto");
+            const details = document.getElementById("term-details");
+            const lq = q.querySelector(".lq-line");
+            return { top: qr.top, rowBottom, width: qr.width, content,
+              wrapped: rowItems.filter(el => el.getBoundingClientRect().top >= goto.getBoundingClientRect().bottom).map(key),
+              detailsOff: details && getComputedStyle(details).display !== "none" ? mid(details) - mid(goto) : 0,
+              menu: q.classList.contains("toolbar-overflow"),
+              cut: lq ? lq.scrollWidth - lq.clientWidth : 0, natural: lq ? lq.scrollWidth : 0 };
+          })(),
         });
       }
       return out;
-    }, { from, to });
+    }, { from, to, FLATTEN });
 
     // The sweep starts where the whole labelled row fits with room to spare.
     // With term-subprocbtn on the row the labelled row needed about 2435px, so
@@ -216,6 +260,22 @@ const header = headerMarkup(html);
         problems.push(`${b.at}px: ${changed} controls changed state in one pixel`);
     }
     assert(squeezed, "the spacing squeezes before anything else");
+    // The queue line is the header's second row at every width (user decision
+    // line-width ④, claunch-mlarx.1.3): below the whole menu row, as wide as
+    // the header's content box, never sent to the menu, and its text whole
+    // wherever the header is at least as wide as the text. On the menu row it
+    // was cut to a 21-45px stub between 2000 and 1000px.
+    const lineProblems = [];
+    for (const r of rows) {
+      const l = r.line;
+      if (l.menu) lineProblems.push(`${r.at}px: the queue line went to the menu`);
+      if (l.top < l.rowBottom - 0.5) lineProblems.push(`${r.at}px: the queue line is on the menu row (top ${l.top.toFixed(1)} < ${l.rowBottom.toFixed(1)})`);
+      if (Math.abs(l.width - l.content) > 1) lineProblems.push(`${r.at}px: the queue line is ${l.width.toFixed(1)}px, not the row's ${l.content.toFixed(1)}px`);
+      if (l.wrapped.length) lineProblems.push(`${r.at}px: ${l.wrapped} wrapped off the menu row`);
+      if (Math.abs(l.detailsOff) > 1) lineProblems.push(`${r.at}px: the details chip is ${l.detailsOff.toFixed(1)}px off the menu row's middle`);
+      if (l.content >= l.natural + 1 && l.cut > 0.5) lineProblems.push(`${r.at}px: the queue line is cut by ${l.cut}px with ${l.content.toFixed(0)}px of room`);
+    }
+    assert.deepEqual(lineProblems.slice(0, 5), [], `${lineProblems.length} widths with the queue line off its own row`);
     // The menu is empty while any control could still become a glyph: the
     // controls that are labels at the first width with a menu are exactly the
     // ones that are labels at the last width without it (their glyph is no
@@ -247,17 +307,17 @@ const header = headerMarkup(html);
     // glyph being no narrower than their label, left out), and the controls
     // in the menu are a prefix of it without the details lane and the
     // controls pinned to the row.
-    // `#term-landing-strip` (claunch-mlarx.1) is here because of the
-    // completeness assertion below -- "every control on the row has a place in
-    // the order" -- not because the fitter ever acts on it. The strip has no
-    // glyph, so the iconify pass cannot narrow it and skips it, and its
-    // absence from `MINIMIZE_ORDER` in toolbar.js is the same fact stated on
-    // the product side. This list is the harness's own copy and is required to
-    // name every control the row carries; the ROW_PINNED block further down is
-    // what holds the strip on the row at every width.
+    // `#term-landing` (claunch-mlarx.1) is listed for the completeness
+    // assertion below -- "every control on the row has a place in the order"
+    // -- and for nothing else: it has no glyph and is ROW_PINNED, so neither
+    // prefix check reads its position, and toolbar.js leaves it out of
+    // MINIMIZE_ORDER for the same reason (NOT_RANKED below says so). The
+    // queue line `term-landingq` is not here: it is the header's second row
+    // (user decision line-width ④), checked on its own below
+    // (claunch-mlarx.1.3).
     const ORDER = [
       "term-goto", "term-pin", "term-fork", "term-merge", "term-reparent", "term-retro", "term-rebrief",
-      "term-landing-strip",
+      "term-landing",
       "term-webdebug", "term-observer", "term-blockbar", "term-procsbtn", "term-landingqbtn",
       "term-conn",
       "term-zoom", "term-view", "term-life",
@@ -266,28 +326,52 @@ const header = headerMarkup(html);
       "term-reminder", "term-hold", "term-link", "term-scroll", "term-size",
       "term-tps", "term-note", "term-handle", "term-status",
     ];
-    // Controls that stay on the row at every width. The landing strip took
-    // `#term-landing`'s place here: the progress <details> moved inside the
-    // strip, so the strip is the row item the fitter and this list meet. Like
-    // `term-landing` before it, the strip has no entry in the product's
-    // `MINIMIZE_ORDER` in toolbar.js: it has no glyph, so the iconify pass
-    // sets `data-toolbar-glyph`, measures no narrowing, and skips it -- a
-    // `MINIMIZE_ORDER` entry for it would name a control the fitter never
-    // acts on. It IS in this harness's `ORDER` above, for the different
-    // reason stated there (completeness). The two lists share a purpose only
-    // in their names (claunch-mlarx.1).
-    const ROW_PINNED = ["term-goto", "term-landing-strip"];
+    // Controls that stay on the row at every width. `#term-landing` is pinned
+    // again as it was before #1380: the strip around it is `display:
+    // contents`, a container the fitter flattens, not a row item
+    // (claunch-mlarx.1.3).
+    const ROW_PINNED = ["term-goto", "term-landing"];
     // Pinned controls whose text must survive at every width. This is a
     // separate list from ROW_PINNED because it answers a different question:
     // ROW_PINNED says "never leaves the row", this says "never becomes a
-    // glyph". A control can be both (the strip), and `term-goto` is pinned
+    // glyph". A control can be both (`term-landing`), and `term-goto` is pinned
     // without being here because losing its label to a glyph is what it is
     // supposed to do. Derived `neverGlyph` below cannot carry this: a control
     // that wrongly iconified would drop out of that set and the assertion
     // would then expect the wrong thing.
-    const MUST_KEEP_LABEL = ["term-landing-strip"];
+    const MUST_KEEP_LABEL = ["term-landing"];
     const seen = Object.keys(full.row);
     assert.deepEqual(seen.filter(k => !ORDER.includes(k)), [], "every control on the row has a place in the order");
+    // The reverse: every name in ORDER is a row item this run measured. A
+    // name the row never shows is a check that measures nothing -- #1380's
+    // `term-landingqbtn` sat in ORDER for a whole commit while the harness
+    // never showed it (claunch-mlarx.1.3).
+    // The controls this harness leaves hidden are named, so the list is a
+    // measured fact: a name added to ORDER without being shown fails here,
+    // and so does a listed control that starts showing. These twelve were in
+    // ORDER on master without ever being measured; showing them widens the
+    // full row and moves FLOOR, which is claunch-mlarx.1.1's measurement.
+    const NOT_SHOWN = ["term-fork", "term-merge", "term-blockbar", "term-procsbtn", "term-chartbtn",
+      "term-fleetbtn", "term-link", "term-scroll", "term-size", "term-tps", "term-note", "term-handle"];
+    assert.deepEqual(ORDER.filter(k => !seen.includes(k)), NOT_SHOWN, "every name in the order is on the measured row, except NOT_SHOWN");
+    // And ORDER against the product's MINIMIZE_ORDER, both ways and in
+    // sequence. ORDER stays a pinned copy (a reordered product list fails
+    // here until this list moves with it); what this adds is that neither
+    // list can gain or lose a name alone. NOT_RANKED is on the row but has
+    // no rank in the product (pinned and glyphless); NOT_ON_ROW is ranked in
+    // the product but this harness does not show it.
+    const NOT_RANKED = ["term-landing"];
+    const NOT_ON_ROW = ["term-defupdate", "term-fatal"];
+    const product = (() => {
+      const src = fs.readFileSync(path.join(root, "toolbar.js"), "utf8");
+      const at = src.indexOf("const MINIMIZE_ORDER = [");
+      assert(at >= 0, "toolbar.js declares MINIMIZE_ORDER");
+      return [...src.slice(at, src.indexOf("];", at)).matchAll(/"([^"]+)"/g)].map(m => m[1]);
+    })();
+    assert.deepEqual(ORDER.filter(k => !NOT_RANKED.includes(k)), product.filter(k => !NOT_ON_ROW.includes(k)),
+      "the harness ORDER and toolbar.js MINIMIZE_ORDER name the same controls in the same sequence");
+    for (const k of NOT_ON_ROW) assert(product.includes(k) && !ORDER.includes(k), `${k} is ranked in the product only`);
+    for (const k of NOT_RANKED) assert(!product.includes(k) && ORDER.includes(k), `${k} is on the row only`);
     const neverGlyph = new Set(seen.filter(k => rows.every(r => !r.row[k] || r.row[k].state !== "icon")
       && lastRow.row[k] && lastRow.row[k].state === "label"));
     const prefix = (list, on) => {
@@ -309,9 +393,9 @@ const header = headerMarkup(html);
     // A pinned control stays on the row at every width. Two kinds sit there:
     // ones that give up their label for a glyph (claunch-xbhbg.1: goto
     // vanished into the menu once), and ones whose label IS the answer and so
-    // never iconifies -- `#term-landing-strip` carries the landing summary in
+    // never iconifies -- `#term-landing` carries the landing summary in
     // a <summary>, and `data-toolbar-glyph` sets `font-size: 0`, which would
-    // erase the words instead of abbreviating them. The strip is pinned for
+    // erase the words instead of abbreviating them. It is pinned for
     // the row prefix above, but it is a `neverGlyph` control: it keeps its
     // text at the narrowest column, and that is the assertion for it.
     for (const k of ROW_PINNED) {
@@ -323,11 +407,11 @@ const header = headerMarkup(html);
         `${k} is a ${neverGlyph.has(k) ? "label (it never iconifies)" : "glyph"} at the narrowest column`);
     }
     // `neverGlyph` is derived from this very run's readings, so the assertion
-    // above cannot fail for a control that SHOULD keep its label: if the strip
+    // above cannot fail for a control that SHOULD keep its label: if `term-landing`
     // iconified, it would simply fall out of `neverGlyph`, the assertion would
     // then expect `"icon"`, and it would pass. The requirement is
     // one-directional and has to be stated rather than inferred --
-    // `data-toolbar-glyph` sets `font-size: 0`, so iconifying the strip erases
+    // `data-toolbar-glyph` sets `font-size: 0`, so iconifying it erases
     // the landing summary instead of abbreviating it, and nothing else in this
     // harness would notice (claunch-mlarx.1).
     for (const k of MUST_KEEP_LABEL) {

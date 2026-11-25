@@ -114,4 +114,87 @@ const app = require('node:fs').readFileSync(
 assert.match(app, /for \(const id of \["term-landing", "mobile-landing"\]\)/,
   'landing-wait.js must still find #term-landing by name in both places');
 
+// The strip is `display: contents` (claunch-mlarx.1.3). A box of its own made
+// it one fixed-width header item: toolbar.js's fitter could not shrink it,
+// and the queue button and line inside it were out of the fitter's reach
+// (at 400px the menu held 28 items instead of 22). Four facts pin it:
+//   * the strip's own rule says `display: contents` and nothing else that
+//     would give it a box;
+//   * no rule sets the strip `display: none` -- with `contents`, a later
+//     `:has(...)`-hiding rule would win and remove BOTH answers from the row
+//     whenever its condition misfired, and an empty `contents` strip takes no
+//     gap, so the rule has no job left.
+//   * toolbar.js flattens it (FLATTEN), the other half of the same change.
+{
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const css = fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/style.css'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = [...css.matchAll(/([^{}]*)\{([^{}]*)\}/g)]
+    .map(([, sel, body]) => ({sel: sel.trim(), body: body.trim()}))
+    .filter((r) => /\.term-landing-strip\b|#term-landing-strip\b/.test(r.sel));
+  const own = rules.filter((r) => r.sel === '.term-landing-strip');
+  assert.equal(own.length, 1, 'exactly one rule for .term-landing-strip itself, found ' + own.length);
+  assert.match(own[0].body, /^display:\s*contents;?$/,
+    'the strip must be `display: contents` and only that: got `' + own[0].body + '`');
+  // One state is the exception, and it is named: while the landing detail is
+  // open (`#term-header.landing-open`, claunch-pens8) the strip is a box
+  // again -- the header's full-width second row, which toolbar.js skips as a
+  // row item. Any other selector giving the strip a display takes it off the
+  // flattened row while it is closed.
+  for (const r of rules) {
+    if (/\.landing-open\b/.test(r.sel)) continue;
+    assert.doesNotMatch(r.body, /display:\s*(?![\s]|contents)/,
+      'no rule may give the strip another display (it would take it off the fitter\'s flattened row): `'
+      + r.sel + ' { ' + r.body + ' }`');
+  }
+  const open = rules.filter((r) => r.sel === '#term-header.landing-open #term-landing-strip');
+  assert.equal(open.length, 1, 'one open-state rule for the strip');
+  assert.match(open[0].body, /\bdisplay:\s*flex\b/,
+    'open, the strip must be a box (`display: flex`): `display: contents` gives its full-width flex-basis nothing to apply to');
+  // The strip's children are row items, so they are `flex: none` like every
+  // other row item. Without it the browser shrinks `#term-landing`
+  // (min-width: 0) to a few px behind the fitter, which reads the shrunk
+  // width as room: measured 216px -> 2px at 1200px (claunch-mlarx.1.3).
+  // Read on the session header's own rule (`#term-header > *`); the canvas
+  // tile's mirror (`.term-header > *`) is kept in step by mirror_header_css.py.
+  const rowRule = [...css.matchAll(/([^{}]*)\{([^{}]*)\}/g)]
+    .map(([, sel, body]) => ({sels: sel.split(',').map((x) => x.trim()), body}))
+    .filter((r) => r.sels.includes('#term-header > *'));
+  assert.equal(rowRule.length, 1, 'one `#term-header > *` rule, found ' + rowRule.length);
+  assert.ok(rowRule[0].sels.includes('.term-landing-strip > *') && /\bflex:\s*none\b/.test(rowRule[0].body),
+    'the strip\'s children must be `flex: none` like the header\'s own row items (`.term-landing-strip > *`)');
+  // The queue line is the header's second row while it shows (user decision
+  // line-width ④, claunch-mlarx.1.3): on the menu row it was `flex: 0 1 auto`
+  // and the browser cut it to a 21-45px stub before the fitter acted. It is
+  // absolutely placed in a band the header's bottom padding reserves; a
+  // wrapping header moved `term-more` to a third row wherever the fitter had
+  // nothing left to move (360px and below).
+  const all = [...css.matchAll(/([^{}]*)\{([^{}]*)\}/g)].map(([, sel, body]) => ({sel: sel.trim(), body}));
+  for (const r of all.filter((r) => /\.landingq-open\b/.test(r.sel)))
+    assert.doesNotMatch(r.body, /flex-wrap:\s*wrap/, 'landingq-open must not wrap the header: `' + r.sel + '`');
+  const band = all.filter((r) => r.sel === '#term-header.landingq-open:not(.landing-open)');
+  assert.equal(band.length, 1, 'one rule reserving the band under the menu row, found ' + band.length);
+  assert.match(band[0].body, /padding-bottom:\s*calc\(16px \+ var\(--lq-row\)\)/, 'the band is --lq-row plus the 8px gap and 8px padding');
+  const line = all.filter((r) => r.sel === '#term-header.landingq-open:not(.landing-open) #term-landingq');
+  assert.equal(line.length, 1, 'one rule placing the queue line in the band, found ' + line.length);
+  assert.match(line[0].body, /position:\s*absolute/, 'the queue line is out of the row flow');
+  assert.match(line[0].body, /bottom:\s*8px/, 'the queue line sits in the band');
+  assert.match(line[0].body, /right:\s*var\(--tb-reserve/, 'the queue line ends where the row items end (the details lane)');
+  assert.match(line[0].body, /\bmax-width:\s*none\b/, 'the row-item width cap must not apply on its own line');
+  assert.match(line[0].body, /height:\s*var\(--lq-row\)/, 'the line height is the --lq-row the band and details offset are computed from');
+  // `#term-details` is placed at the header's middle (`top: 50%`); with the
+  // band it is moved back to the menu row's middle.
+  const det = all.filter((r) => r.sel === '#term-header.landingq-open:not(.landing-open) #term-details');
+  assert.equal(det.length, 1, 'one rule keeping #term-details on the menu row under landingq-open, found ' + det.length);
+  assert.match(det[0].body, /top:\s*calc\(50% - \(var\(--lq-row\) \+ 8px\) \/ 2\)/, 'the details chip moves up by half the band');
+  const appJs = fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/app.js'), 'utf8');
+  assert.match(appJs, /classList\.toggle\("landingq-open", show\)/,
+    'renderTermLandingQ must set `landingq-open` on the header exactly while the line shows');
+  const toolbar = fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/toolbar.js'), 'utf8');
+  const flatten = /const FLATTEN = \[([^\]]*)\]/.exec(toolbar);
+  assert.ok(flatten, 'toolbar.js must declare FLATTEN, the containers fit() works inside');
+  assert.match(flatten[1], /"term-landing-strip"/, 'toolbar.js FLATTEN must name term-landing-strip');
+}
+
 console.log('landing strip: one container for the two landing answers, ids and aria-controls intact');

@@ -729,6 +729,7 @@ CHECKS = [
         "termtimers_check.js",
         "termprocs_check.js",
         "termlandingq_check.js",
+        "toolbarreach_check.js",
         "window_check.js",
         "stats_check.js",
         "sendinput_check.js",

@@ -564,8 +564,9 @@
            other's node -- `app.js` rewrites the queue line wholesale
            (`replaceChildren`), which would erase a sibling that shared its
            node. The container itself carries no text: it is a row and a
-           place, and it is `display: contents`-free on purpose so a
-           narrow header can iconify it as one item (toolbar.js).
+           place, and it is `display: contents` like `.term-actions`, so
+           the header fitter (toolbar.js FLATTEN) treats each child as its
+           own row item (claunch-mlarx.1.3).
            `#term-landing`'s id is unchanged -- `landing-wait.js` looks it
            up by name in two places (this header and the phone's
            `#mobile-landing`) and rewrites only its own descendants. -->

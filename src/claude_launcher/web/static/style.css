@@ -3387,8 +3387,14 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
 }
 /* toolbar.js measures available space: it squeezes the spacing first, then
    turns controls into these fixed-width glyphs one at a time, and moves them
-   into the overflow menu only once every control is a glyph. */
-#term-header > *, .term-actions > * { flex: none; }
+   into the overflow menu only once every control is a glyph. Every row item
+   is `flex: none`, so the browser never shrinks one behind the fitter's
+   back: the fitter measures the row and a shrunk item reads as room. The
+   `display: contents` containers (toolbar.js FLATTEN) are not row items, so
+   their children are named here too -- without `.term-landing-strip > *`,
+   `#term-landing` (min-width: 0) collapsed to a few px before any control
+   turned into a glyph (claunch-mlarx.1.3). */
+#term-header > *, .term-actions > *, .term-landing-strip > * { flex: none; }
 /* `:where` keeps this at the weight of `.term-btn`, so a control that sets
    its own padding by id (#term-zoom-level) keeps it. */
 :where(#term-header) .term-btn { padding-left: var(--tb-pad, 9px); padding-right: var(--tb-pad, 9px); }
@@ -3791,8 +3797,10 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
    It used to be a full-width bar under the header, drawn in the same box as
    #term-procs above -- those two rules were byte-identical, and that bar
    shape was copied from the process line's convention rather than chosen for
-   this content. Since claunch-mlarx.1 it is a child of #term-landing-strip,
-   a row item in the header, so the bar properties go: `background`,
+   this content. Since claunch-mlarx.1 it sits in the landing strip
+   (`.term-landing-strip`, `display: contents`), and while it shows it is the
+   header's own second row (`landingq-open` below, claunch-mlarx.1.3), so the
+   bar properties go: `background`,
    `border-bottom`, `padding: 4px 14px` and `flex: none` were all written for
    a full-width strip of its own and would paint a box inside the header row
    (at 126px wide the horizontal padding alone ate 22% of it).
@@ -3804,9 +3812,11 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
    rewrites `.lq-oldest` every second, and without tabular figures the line
    shimmers.
 
-   One row, clipped, never wrapped: the header must not grow taller when a
-   queue appears, because its height comes out of the terminal's. `title`
-   (landingQTitle) carries the full breakdown for a reader who needs it. */
+   One line, clipped, never wrapped inside itself. The header does grow by
+   that one line while the queue shows -- the user's choice (claunch-mlarx.1.3,
+   line-width ④) over a line cut to a stub on the menu row; the button hides
+   it and the header is one row again. `title` (landingQTitle) carries the
+   full breakdown for a reader who needs it. */
 #term-landingq {
   display: flex; flex-direction: row; gap: 10px;
   color: #c6cdd5; font-size: 12px; flex: 0 1 auto; min-width: 0;
@@ -14271,15 +14281,18 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 /* Landing progress is visible independently of human approval strips. */
 /* The landing strip: one container for the two landing answers, so a reader
    sees "where is my merge" beside "what is waiting on me" instead of hunting
-   two rows (claunch-mlarx.1). It is a flex row of its own only while it has
-   a visible child -- both children carry `.hidden` when they show nothing,
-   and an empty container with `:not(:has(...))` would still take a gap, so
-   the rule below hides it outright. `position: relative` is what the
-   children's popovers (`pre`, absolutely positioned) hang from until the
-   detail is opened inside the bar (claunch-pens8, the `landing-open` rules
-   below). */
-.term-landing-strip { position: relative; min-width: 0; display: flex; align-items: center; gap: 8px; }
-.term-landing-strip:not(:has(> :not(.hidden))) { display: none; }
+   two rows (claunch-mlarx.1). It is `display: contents`, like
+   `.term-actions`: its children are the header's own flex items, so the
+   header fitter (toolbar.js FLATTEN) iconifies and overflows each of them
+   in MINIMIZE_ORDER -- the queue line leaves before its button, and
+   `#term-landing` stays on the row (ROW_PINNED). A flex box here made the
+   strip one fixed-width item the fitter could not shrink
+   (claunch-mlarx.1.3). With no box of its own an empty strip takes no gap,
+   so it needs no rule that hides it; landingstrip_check.js pins both. The
+   popovers (`.term-landing pre`) hang from `.term-landing` itself. The one
+   state with a box is `landing-open` (claunch-pens8, below): the strip is
+   then a full-width second row of the header, and the fitter skips it. */
+.term-landing-strip { display: contents; }
 .term-landing { position: relative; min-width: 0; max-width: min(46vw, 680px); color: var(--fg, #dbe6f4); }
 .term-landing summary { cursor: pointer; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .term-landing.landing-warning summary { color: #dca34a; }
@@ -14348,7 +14361,7 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
    below -- otherwise the pair would be pushed under the whole detail block. */
 #term-header.landing-open { flex-wrap: wrap; align-items: flex-start; }
 #term-header.landing-open #term-landing-strip {
-  flex: 1 0 100%; flex-wrap: wrap; align-items: flex-start;
+  display: flex; flex: 1 0 100%; flex-wrap: wrap; align-items: flex-start;
   gap: 4px 8px; padding-top: 4px;
 }
 #term-header.landing-open #term-landing:not(.hidden) { display: contents; }
@@ -14357,6 +14370,37 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
   flex: 1 0 100%; position: static; z-index: auto; top: auto; left: auto;
   width: auto; max-height: 40vh; margin: 4px 0 0; box-shadow: none;
 }
+/* The leader's queue line is the header's second row while it shows
+   (claunch-mlarx.1.3, user decision line-width ④: "#term-landingq 도 세션
+   헤더바 메뉴 아랫 줄로 표시해줘"). As a row item it was `flex: 0 1 auto,
+   min-width: 0`, and the browser cut it to a 21-45px stub ('5 rec') between
+   2000 and 1000px before the fitter could act -- the fitter read the cut
+   width as room. On a line of its own it keeps all four fields, and its
+   button (`landing N ▾`) stays on the menu row, where it iconifies and
+   overflows like the other controls. `landingq-open` is set by app.js
+   renderTermLandingQ exactly while the line shows, and toolbar.js leaves
+   the line out of the fit.
+   The line is absolutely placed in a band the header's bottom padding
+   reserves (`--lq-row` + the 8px gap), and the header stays `nowrap`. A
+   wrapping header moved the last control (`term-more`) to a line of its own
+   wherever the fitter had nothing left to move, so the queue line became a
+   third row: measured at 360px and below with `flex-wrap: wrap` and
+   `order: 99` (claunch-mlarx.1.3). Its right edge is the details lane
+   (`--tb-reserve`), the same right edge the row items keep. Under
+   `landing-open` the strip is a box on the header's second row (pens8) and
+   the line is one more full-width line of that box.
+   `#term-details` is absolutely placed at the header's vertical middle
+   (`top: 50%`), which was the menu row's middle while the header had one
+   row. The band moves that middle down by half of `--lq-row` + 8px, so the
+   chip is moved back up by the same amount. */
+#term-header.landingq-open { --lq-row: 18px; }
+#term-header.landingq-open:not(.landing-open) { padding-bottom: calc(16px + var(--lq-row)); }
+#term-header.landingq-open:not(.landing-open) #term-landingq {
+  position: absolute; left: 14px; right: var(--tb-reserve, 96px); bottom: 8px;
+  max-width: none; height: var(--lq-row); align-items: center;
+}
+#term-header.landing-open.landingq-open #term-landingq { flex: 1 0 100%; max-width: none; }
+#term-header.landingq-open:not(.landing-open) #term-details { top: calc(50% - (var(--lq-row) + 8px) / 2); }
 #mobile-landing { display: none; }
 @media (max-width: 820px) {
   #mobile-landing:not(.hidden) { display: block; flex: none; z-index: 35; max-width: 100%; padding: 4px 10px; border-bottom: 1px solid #53647d; background: #172337; }
@@ -14412,7 +14456,7 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
   padding: 8px var(--tb-reserve, 96px) 8px 14px;
   display: flex; flex-wrap: nowrap; align-items: center; gap: 8px var(--tb-gap, 10px);
   background: #1b1e24; border-bottom: 1px solid #2a2e36; font-size: 13px;}
-.term-header > *, .term-actions > * {flex: none;}
+.term-header > *, .term-actions > *, .term-landing-strip > * {flex: none;}
 :where(.term-header) .term-btn {padding-left: var(--tb-pad, 9px); padding-right: var(--tb-pad, 9px);}
 [data-sh="term-title"] {white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   min-width: 0; flex-shrink: 0; max-width: calc(100% - 72px);
@@ -14448,9 +14492,15 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 .term-header {display: none !important;}
 }
 .term-header.landing-open {flex-wrap: wrap; align-items: flex-start;}
-.term-header.landing-open [data-sh="term-landing-strip"] {flex: 1 0 100%; flex-wrap: wrap; align-items: flex-start;
+.term-header.landing-open [data-sh="term-landing-strip"] {display: flex; flex: 1 0 100%; flex-wrap: wrap; align-items: flex-start;
   gap: 4px 8px; padding-top: 4px;}
 .term-header.landing-open [data-sh="term-landing"]:not(.hidden) {display: contents;}
 .term-header.landing-open [data-sh="term-landing"] > summary {min-width: 0; max-width: min(46vw, 680px);}
 .term-header.landing-open [data-sh="term-landing"] pre {flex: 1 0 100%; position: static; z-index: auto; top: auto; left: auto;
   width: auto; max-height: 40vh; margin: 4px 0 0; box-shadow: none;}
+.term-header.landingq-open {--lq-row: 18px;}
+.term-header.landingq-open:not(.landing-open) {padding-bottom: calc(16px + var(--lq-row));}
+.term-header.landingq-open:not(.landing-open) [data-sh="term-landingq"] {position: absolute; left: 14px; right: var(--tb-reserve, 96px); bottom: 8px;
+  max-width: none; height: var(--lq-row); align-items: center;}
+.term-header.landing-open.landingq-open [data-sh="term-landingq"] {flex: 1 0 100%; max-width: none;}
+.term-header.landingq-open:not(.landing-open) [data-sh="term-details"] {top: calc(50% - (var(--lq-row) + 8px) / 2);}

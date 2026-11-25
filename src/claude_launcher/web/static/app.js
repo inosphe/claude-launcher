@@ -30482,6 +30482,13 @@ function renderTermLandingQ(v) {
     button.textContent = any ? `landing ${row.count} ${termLandingQOpen ? "▾" : "▸"}` : "landing";
   }
   const show = any && termLandingQOpen;
+  // While the line shows it is the header's second row, full width under the
+  // menu row (claunch-mlarx.1.3, user decision line-width ④): `landingq-open`
+  // wraps the header in style.css and toolbar.js leaves the line out of the
+  // fit, the same switch `landing-open` is for the landing detail. Set before
+  // the signature check so the class follows `show` on every render.
+  const bar = $("term-header");
+  if (bar && bar.classList.contains("landingq-open") !== show) bar.classList.toggle("landingq-open", show);
   // The counts are in the signature but the age is not: the age moves every
   // second and belongs to the tick, not to a rebuild of the row.
   const sig = show
