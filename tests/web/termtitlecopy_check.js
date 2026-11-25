@@ -10,7 +10,11 @@ const toolbar = fs.readFileSync(path.join(static_, 'toolbar.js'), 'utf8');
 
 // The title is a keyboard-reachable button, wired to the copy.
 assert.match(html, /<span id="term-title" role="button" tabindex="0"><\/span>/);
-assert.match(source, /\$\("term-title"\)\?\.addEventListener\("click", copyTermTitle\)/);
+// The click goes through the shared header verb (claunch-1ltfz.1); on the
+// session screen that verb calls copyTermTitle with no name, so it reads the
+// title's own text, and without a session it falls back to the same call.
+assert.match(source, /\$\("term-title"\)\?\.addEventListener\("click", \(\) => \{\s*if \(!runHeaderVerb\("term-title", currentName\)\) copyTermTitle\(\);\s*\}\)/);
+assert.match(source, /"term-title": \(name, host\) => copyTermTitle\(host === "canvas" \? name : undefined\)/);
 assert.match(toolbar, /click to copy/, 'the tooltip says what a click does');
 
 const nodes = {};

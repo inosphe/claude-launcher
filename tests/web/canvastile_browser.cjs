@@ -235,6 +235,7 @@ const HARNESS = [
           if (link) window.__focusFrames.push({ name: link.name, on });
         },
         action: (verb, name) => { window.__actions.push({ verb, name }); },
+        verb: (id, name) => { window.__actions.push({ verb: id, name }); },
         forward: (name, id, value) => { window.__forwarded.push({ name, id, value }); },
         screenHoldsSize: (name) => name === window.__screenHolds,
         maxChannels: () => 16,
@@ -413,7 +414,9 @@ const HARNESS = [
       kill.click();
       return { pressed: true, actions: window.__actions.slice() };
     });
-    assert(acted.actions.some((a) => a.verb === "kill" && a.name === "s2"),
+    // Which hook name the press reaches is the verb check further down; this
+    // one guards the session the press acts on (claunch-1ltfz.1 review (b)).
+    assert(acted.actions.some((a) => /kill$/.test(a.verb) && a.name === "s2"),
       "a tile's kill did not act on that tile's session: "
         + JSON.stringify(acted.actions));
 
@@ -846,6 +849,13 @@ const HARNESS = [
       ctl("term-kill").click();
       ctl("term-brief").click();
       ctl("term-title").click();
+      // The verbs that used to be carried to the session screen
+      // (claunch-1ltfz.1): each runs on the tile's session, on the canvas.
+      for (const k of ["term-goto", "term-details", "term-fork", "term-merge",
+                       "term-reviewreq", "term-retro", "term-observer", "term-webdebug"]) {
+        const c = ctl(k);
+        if (c) c.click();
+      }
       const html = ctl("term-view").querySelector('input[value="html"]');
       if (html) html.click();
       return {
@@ -855,9 +865,15 @@ const HARNESS = [
       };
     });
     check("a tile's lifecycle press and its title act on its session in place",
-      presses.actions.length === 2 && presses.actions[0].verb === "kill"
-        && presses.actions[1].verb === "copy-name"
+      presses.actions.length >= 2
+        && /kill$/.test(presses.actions[0].verb)
+        && /(term-title|copy-name)$/.test(presses.actions[1].verb)
         && presses.actions.every((a) => a.name === "s2"), presses);
+    check("a tile's goto and the other session verbs run on its session, on the canvas",
+      ["term-goto", "term-details", "term-fork", "term-merge", "term-reviewreq",
+       "term-retro", "term-observer", "term-webdebug"]
+        .every((k) => presses.actions.some((a) => a.verb === k && a.name === "s2"))
+        && !presses.forwarded.some((f) => f.id === "term-goto"), presses);
     check("a tile's other presses go to its session's screen, by control",
       presses.forwarded.length === 2
         && presses.forwarded[0].name === "s2" && presses.forwarded[0].id === "term-brief"

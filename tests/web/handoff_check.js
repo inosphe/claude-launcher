@@ -64,6 +64,7 @@ new Function(
   "exports", "$", "api", "modalInfo", "refreshSessions", "killSession", "location",
   "showModal", "meshOf", "runOf", "roleOf",
   `let currentName = "a";
+   ${src.slice(src.indexOf("const HEADER_VERBS = {"), src.indexOf("\n}\n", src.indexOf("function runHeaderVerb(")) + 2)}
    let sessionsCache = [
      {name: "a", status: "busy", harness: "claude", conversation_id: "u1"},
      {name: "a-qf1", status: "idle", harness: "claude", conversation_id: "u2", quick_fork_of: "a"},

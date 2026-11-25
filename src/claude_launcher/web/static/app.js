@@ -222,7 +222,7 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   // (`canvas-page.js` TILE_ACTIONS). Each one is already parameterised by
   // name here; handing them over by name is what lets a tile's control act on
   // its own session instead of on whatever the session screen shows.
-  action: tileSessionAction,
+  verb: (id, name, btn) => runHeaderVerb(id, name, "canvas", btn),
   // A press on a tile is the reader going to that session: the session tab
   // bar records it as `showView("terminal")` does for the session's page
   // (th-0cdcb8 m-e3be14c1). Read when the press comes — `sessionTabHistory`
@@ -296,11 +296,6 @@ function forwardHeaderPress(name, id, value) {
   setTimeout(tick, 0);
 }
 
-/* A session-scoped verb a canvas tile's header runs, by name (`verb`), against
-   the tile's own session. Only the verbs whose implementation already takes a
-   session name are here: the rest of the header's controls read `currentName`
-   and would act on the session screen's session from a tile, so a tile opens
-   the session screen for those instead (canvas-page.js). */
 /* Whether the session screen is attached to `name` and holds its size: the
    size a canvas tile on the same session may take without asking anybody,
    because both viewers are this page. Another tab, another machine or a
@@ -310,18 +305,46 @@ function screenHoldsSize(name) {
     && sizeOwner;
 }
 
-function tileSessionAction(verb, name) {
-  if (!name) return undefined;
-  switch (verb) {
-    case "kill": return killSession(name);
-    case "hold": return holdSession(name);
-    case "pause": return pauseSession(name);
-    case "archive": return archiveSession(name);
-    case "resume": return respawnSession(name);
-    case "pin": return toggleSessionPin(name);
-    case "copy-name": return copyTermTitle(name);
-    default: return undefined;
-  }
+/* The header's verbs, keyed by the control's id (claunch-1ltfz.1). Each takes
+   the session it acts on and the host it was pressed on: "session" for the
+   session screen (#/s/<name>), "canvas" for a canvas tile's header. The two
+   hosts run the same function; only what genuinely differs between one
+   session on screen and several on a canvas reads `host`: goto scrolls the
+   rail to the tile's card instead of the screen's own, and resume reattaches
+   the terminal only on the session screen (the one session it shows); a
+   tile's resume asks for the respawn and its tile reattaches by itself. `btn` is the pressed
+   control (the session screen's, or the tile's copy), for the verbs that
+   disable it while a request runs. */
+const HEADER_VERBS = {
+  "term-kill": (name) => killSession(name),
+  "term-idle-hold": (name) => holdSession(name),
+  "term-pause": (name) => pauseSession(name),
+  "term-archive": (name) => archiveSession(name),
+  "term-resume": (name, host, btn) =>
+    host === "canvas" ? respawnSession(name) : resumeAttachedSession(name, btn),
+  "term-pin": (name) => toggleSessionPin(name),
+  // The session screen copies what its title shows, as it always has; a
+  // tile copies its own session's name.
+  "term-title": (name, host) => copyTermTitle(host === "canvas" ? name : undefined),
+  "term-details": (name) => openDetail(name),
+  "term-goto": (name, host) =>
+    gotoSessionCardFromHeader(host === "canvas" ? name : undefined),
+  "term-fork": (name) => openQuickForkModal(name),
+  "term-merge": (name) => requestHandoff(name, "", "merge"),
+  "term-reviewreq": (name, _host, btn) => requestSessionReview(name, btn),
+  "term-retro": (name, _host, btn) => sendRetrospective(name, btn),
+  "term-observer": (name) => go("#/observer/session/" + encodeURIComponent(name)),
+  "term-webdebug": (name) =>
+    window.open(url("webdebug") + "?session=" + encodeURIComponent(name), "_blank"),
+};
+
+/* Run one header verb on `name` from `host`. A control with no verb, or no
+   session, is a no-op -- the caller falls back to its own handling. */
+function runHeaderVerb(id, name, host, btn) {
+  const verb = HEADER_VERBS[id];
+  if (!verb || !name) return false;
+  verb(name, host || "session", btn || null);
+  return true;
 }
 
 /* One terminal for one canvas tile (contract `claunch-canvas-view-mode-e6w1s`
@@ -21910,13 +21933,15 @@ $("new-session").addEventListener("submit", async (e) => {
   }
 });
 
-$("term-details").addEventListener("click", () => openDetail(currentName));
+$("term-details").addEventListener("click", () => runHeaderVerb("term-details", currentName));
 
 /* Navigation, not an action on the session: it scrolls the rail to the card
    for the terminal you are in and marks it for a moment (see
    gotoSessionCardFromHeader, which also drops a session filter that would
    have kept that card off the rail). */
-$("term-goto").addEventListener("click", () => { gotoSessionCardFromHeader(); });
+$("term-goto").addEventListener("click", () => {
+  if (!runHeaderVerb("term-goto", currentName)) gotoSessionCardFromHeader();
+});
 
 /* A kill can take two distinct intervals that the session's ordinary
    busy/idle status does not describe: the HTTP request itself, then a
@@ -22103,15 +22128,13 @@ async function killSession(name) {
    everything else about the two paths is the same request. */
 async function killCurrentSession() { await killSession(currentName); }
 
-$("term-kill").addEventListener("click", killCurrentSession);
+$("term-kill").addEventListener("click", () => runHeaderVerb("term-kill", currentName));
 // The header's pin chip acts on the attached session, the way the kill
 // button does; the rail row's 📌 is the same verb on the card's session.
 // Guarded like `term-pause` above: the harnesses that slice this region
 // build a header without the chip.
 if ($("term-pin")) {
-  $("term-pin").addEventListener("click", () => {
-    if (currentName) toggleSessionPin(currentName);
-  });
+  $("term-pin").addEventListener("click", () => runHeaderVerb("term-pin", currentName));
 }
 
 /* Pause: the same ending as kill, filed as a pause. No wind-down and no
@@ -22152,7 +22175,7 @@ async function pauseSession(name) {
 
 async function pauseCurrentSession() { await pauseSession(currentName); }
 
-if ($("term-pause")) $("term-pause").addEventListener("click", pauseCurrentSession);
+if ($("term-pause")) $("term-pause").addEventListener("click", () => runHeaderVerb("term-pause", currentName));
 
 /* Hold (claunch-5l35i): free the program of a session you are done with for
    now, keeping everything else. Opening it again wakes it with its
@@ -22185,7 +22208,7 @@ async function holdSession(name) {
   }
 }
 
-if ($("term-idle-hold")) $("term-idle-hold").addEventListener("click", () => holdSession(currentName));
+if ($("term-idle-hold")) $("term-idle-hold").addEventListener("click", () => runHeaderVerb("term-idle-hold", currentName));
 
 /* Archive is available on any record, and on a live one it is also the
    ending: the route terminates the program and writes the archive time in
@@ -22228,10 +22251,7 @@ async function archiveSession(name) {
   return true;
 }
 
-$("term-archive").addEventListener("click", async () => {
-  if (!currentName) return;
-  await archiveSession(currentName);
-});
+$("term-archive").addEventListener("click", () => runHeaderVerb("term-archive", currentName));
 
 /* Resume one exited session by name, for a page that is not its terminal
    (the Chart page's detail column, claunch-h82vq): the header's ▶ resume is
@@ -22616,11 +22636,14 @@ $("refresh-archived")?.addEventListener("click", async () => {
    claude harness comes back with `--resume` of the conversation pinned at
    creation, so quitting it by accident (double Ctrl+C) is recoverable from the
    browser too, not just via `claunch respawn`. */
-$("term-resume").addEventListener("click", async () => {
-  if (!currentName) return;
-  const name = currentName;
-  const btn = $("term-resume");
-  btn.disabled = true;
+$("term-resume").addEventListener("click", () =>
+  runHeaderVerb("term-resume", currentName, "session", $("term-resume")));
+
+/* The session screen's resume: the respawn, then reattach this screen's
+   terminal to the fresh PTY (a canvas tile's resume is respawnSession). */
+async function resumeAttachedSession(name, btn) {
+  if (!name) return;
+  if (btn) btn.disabled = true;
   try {
     const inputId = `input-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     const resp = await api(
@@ -22638,8 +22661,8 @@ $("term-resume").addEventListener("click", async () => {
     await refreshSessions();
     attach(info.name || name);
   } catch { /* auth overlay is up */ }
-  finally { btn.disabled = !lifeAllows(btn); }
-});
+  finally { if (btn) btn.disabled = !lifeAllows(btn); }
+}
 
 /* The top briefing button: fold open (or shut) the current session's summary
    card in the pane under the header. Same ownership as the row ▸, so the two
@@ -22661,19 +22684,14 @@ $("term-brief").addEventListener("click", () => {
   toggleBriefing(currentName);
 });
 
-$("term-observer").addEventListener("click", () => {
-  if (currentName) go("#/observer/session/" + encodeURIComponent(currentName));
-});
+$("term-observer").addEventListener("click", () => runHeaderVerb("term-observer", currentName));
 
 /* The web debug page (webdebug.html, claunch-o8pb7.2) opens in a window of
    its own, already showing this session; the user may switch it to another
    session in its top bar. The page under development runs in the daemon's
    browser and this window shows its screen, so a second window closes the
    first (daemon/webdebug.py max_windows, daemon.webdebug_max_windows). */
-$("term-webdebug").addEventListener("click", () => {
-  if (!currentName) return;
-  window.open(url("webdebug") + "?session=" + encodeURIComponent(currentName), "_blank");
-});
+$("term-webdebug").addEventListener("click", () => runHeaderVerb("term-webdebug", currentName));
 
 /* The view radios: CLI walks to this session's terminal, HTML to its
    conversation page. Routes, not toggles — see the transcript page's own
@@ -22702,15 +22720,17 @@ document.querySelectorAll('input[name="term-view"]').forEach((input) =>
    opening) into the terminal: the agent reviews its own session and the cflow
    definition it followed. improv-worker-v2 asks for it in its last node; this
    is the operator's door for a run that never got there. */
-$("term-retro").addEventListener("click", async () => {
-  if (!currentName) return;
-  if (!confirm(`Send the retrospective prompt to ${currentName}? ` +
+$("term-retro").addEventListener("click", () =>
+  runHeaderVerb("term-retro", currentName, "session", $("term-retro")));
+
+async function sendRetrospective(name, btn) {
+  if (!name) return;
+  if (!confirm(`Send the retrospective prompt to ${name}? ` +
                "It is typed into the terminal as a new instruction.")) return;
-  const btn = $("term-retro");
-  btn.disabled = true;
+  if (btn) btn.disabled = true;
   try {
     const resp = await api(
-      `/api/sessions/${encodeURIComponent(currentName)}/retrospective`,
+      `/api/sessions/${encodeURIComponent(name)}/retrospective`,
       { method: "POST" }
     );
     const info = await resp.json().catch(() => ({}));
@@ -22720,8 +22740,8 @@ $("term-retro").addEventListener("click", async () => {
       alert("the session did not take it: it is not running or not reading input");
     }
   } catch { /* auth overlay is up */ }
-  finally { btn.disabled = false; }
-});
+  finally { if (btn) btn.disabled = false; }
+}
 
 /* Review request (claunch-72cmk.1): start the main run's side run `review`
    (review-request-v2) through the daemon. The run's slot comes from the cflow
@@ -22757,7 +22777,7 @@ async function requestSessionReview(name, btn) {
   finally { if (btn) btn.disabled = false; }
 }
 $("term-reviewreq").addEventListener("click", () =>
-  requestSessionReview(currentName, $("term-reviewreq")));
+  runHeaderVerb("term-reviewreq", currentName, "session", $("term-reviewreq")));
 
 /* ------------------------------------------------------------------ */
 /* terminal attachment                                                */
@@ -23395,15 +23415,10 @@ function syncSessionHandoffControls(name = currentName) {
 }
 
 if ($("term-fork")) {
-  $("term-fork").addEventListener("click", async () => {
-    if (!currentName) return;
-    openQuickForkModal(currentName);
-  });
+  $("term-fork").addEventListener("click", () => runHeaderVerb("term-fork", currentName));
 }
 if ($("term-merge")) {
-  $("term-merge").addEventListener("click", () => {
-    if (currentName) requestHandoff(currentName, "", "merge");
-  });
+  $("term-merge").addEventListener("click", () => runHeaderVerb("term-merge", currentName));
 }
 if ($("term-reparent")) {
   $("term-reparent").addEventListener("click", () => {
@@ -24790,8 +24805,8 @@ async function copyToBrowserClipboard(text, host) {
    snapshot and reconnect each rewrite the title. A notice reports the result
    either way, since the title itself does not change. */
 async function copyTermTitle(named) {
-  // A canvas tile's title passes its own session's name (tileSessionAction
-  // "copy-name"); the session screen's reads its title, as it always has.
+  // A canvas tile's title passes its own session's name (HEADER_VERBS
+  // "term-title"); called with no name it reads the screen's title.
   const title = $("term-title");
   const name = typeof named === "string" ? named
     : (title ? title.textContent.trim() : "");
@@ -25253,7 +25268,9 @@ function toggleHostClipboard() {
   loadHostClipboard();
 }
 
-$("term-title")?.addEventListener("click", copyTermTitle);
+$("term-title")?.addEventListener("click", () => {
+  if (!runHeaderVerb("term-title", currentName)) copyTermTitle();
+});
 $("term-title")?.addEventListener("keydown", (event) => {
   if (event.key !== "Enter" && event.key !== " ") return;
   event.preventDefault();

@@ -237,6 +237,9 @@ globalThis.CanvasPage = (() => {
       // `action(verb, session)`. A tile's header control passes its own
       // tile's session, never whatever the session screen is attached to.
       action: typeof s.action === "function" ? s.action : null,
+      // app.js runHeaderVerb(id, name, "canvas", btn): the header verbs, shared
+      // with the session screen (claunch-1ltfz.1).
+      verb: typeof s.verb === "function" ? s.verb : null,
       // `visit(session)`: a press on a tile is the reader going to that
       // session, so the page's session tab list records it the way opening
       // the session's own page does (app.js showView).
@@ -869,16 +872,14 @@ globalThis.CanvasPage = (() => {
 
      `term-hold` is the mesh delivery-hold chip, not the session's hold; the
      lifecycle segment is `term-idle-hold`. */
-  const TILE_ACTIONS = {
-    "term-kill": (name) => hooks.action("kill", name),
-    "term-idle-hold": (name) => hooks.action("hold", name),
-    "term-pause": (name) => hooks.action("pause", name),
-    "term-archive": (name) => hooks.action("archive", name),
-    "term-resume": (name) => hooks.action("resume", name),
-    "term-pin": (name) => hooks.action("pin", name),
-    // The title copies the session's name, as the session screen's does.
-    "term-title": (name) => hooks.action("copy-name", name),
-  };
+  /* The header verbs a tile runs on its own session through app.js
+     HEADER_VERBS (hooks.verb(id, name, btn), host "canvas") -- the same
+     functions the session screen runs on its session (claunch-1ltfz.1). */
+  const TILE_VERBS = new Set([
+    "term-kill", "term-idle-hold", "term-pause", "term-archive", "term-resume",
+    "term-pin", "term-title", "term-details", "term-goto", "term-fork",
+    "term-merge", "term-reviewreq", "term-retro", "term-observer", "term-webdebug",
+  ]);
   /* Controls a tile runs on its own grid rather than through a page verb:
      `take size` takes the session's size for THIS tile's window — forwarded,
      it would press the session screen's button and size the session to the
@@ -921,7 +922,7 @@ globalThis.CanvasPage = (() => {
       const el = ev.target && ev.target.closest ? ev.target.closest("[data-sh]") : null;
       if (!el) return;
       const name = el.dataset.sh;
-      const run = TILE_ACTIONS[name];
+      const run = TILE_VERBS.has(name) && hooks.verb;
       const own = TILE_OWN[name];
       const pane = TILE_PANES[name];
       if (pane && canDraw(pane)) {
@@ -938,7 +939,7 @@ globalThis.CanvasPage = (() => {
       // reader's next press should land on what they just acted on.
       if (run) {
         focusTile(sessionName);
-        if (hooks.action) run(sessionName);
+        if (hooks.verb) hooks.verb(name, sessionName, el);
         return;
       }
       const pressed = ev.target.closest(PRESSABLE);

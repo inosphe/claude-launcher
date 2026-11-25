@@ -595,8 +595,12 @@ check("app.js wires the press to it",
 check("the stylesheet is what hides a filtered-out row, so the filter must go first",
       /#session-list > li\.session-filtered\s*\{[^}]*display:\s*none/.test(css));
 const headerPress = slice("gotoSessionCardFromHeader");
+// The press goes through the shared header verb (claunch-1ltfz.1): the
+// session screen passes no name (its own card), a canvas tile its session.
 check("the press runs the filter-clearing path",
-      /\$\("term-goto"\)\.addEventListener\("click", \(\) => \{ gotoSessionCardFromHeader\(\); \}\)/
+      /\$\("term-goto"\)\.addEventListener\("click", \(\) => \{\s*if \(!runHeaderVerb\("term-goto", currentName\)\) gotoSessionCardFromHeader\(\);/
+        .test(src)
+      && /"term-goto": \(name, host\) =>\s*gotoSessionCardFromHeader\(host === "canvas" \? name : undefined\)/
         .test(src));
 check("...which clears the filter before it reveals the card",
       headerPress.indexOf("clearSessionSearch") >= 0
