@@ -1957,6 +1957,53 @@ def test_an_advance_that_reaches_the_candidate_re_measures(tmp_path, capsys, bra
     assert f"advance check: overlap -- " in out and why in out, out
 
 
+# --- claunch-ary2g.1.5: the same advance rules asked about a merge train -------
+
+def _preview_land():
+    spec = importlib.util.spec_from_file_location(
+        "preview_land_for_advance", Path(__file__).resolve().parents[1] / "tools" / "preview_land.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(
+    "branch, advance, code, verdict",
+    [
+        ({"src/pkg/alpha.py": "A = 2\n"}, {"src/pkg/beta.py": "B = 2\n"}, 0, "skip"),
+        ({"src/pkg/alpha.py": "A = 2\n" + "\n" * 6 + "Z = 0\n"},
+         {"src/pkg/alpha.py": "A = 1\n" + "\n" * 6 + "Z = 1\n"}, 1, "overlap"),
+        ({"tests/test_beta.py": "from pkg import beta\nY = 1\n"}, {"src/pkg/beta.py": "B = 2\n"},
+         1, "overlap"),
+        ({"src/pkg/alpha.py": "A = 2\n"}, {"src/pkg/new.py": "N = 1\n"}, 2, "unsure"),
+    ],
+    ids=["disjoint", "same-path", "read-by-selected", "added-path"],
+)
+def test_a_train_measured_on_an_older_base_is_judged_by_the_same_rules(
+        tmp_path, capsys, branch, advance, code, verdict):
+    repo, tip = _layout_repo(tmp_path, branch=branch, advance=advance, receipt=False)
+    old = _git(repo, "merge-base", tip, "master").strip()
+    target = _git(repo, "rev-parse", "master").strip()
+    assert _preview_land()._train_advance(str(repo), [tip], old, target) == code
+    out = capsys.readouterr().out
+    assert out.strip().splitlines()[-1] == f"advance: {verdict}", out
+    if code == 0:
+        assert f"measured: train of 1 on {old[:12]}" in out
+
+
+def test_a_train_whose_tips_conflict_on_the_new_base_is_exit_3(tmp_path, capsys):
+    repo, tip = _layout_repo(tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"},
+                             advance={"src/pkg/alpha.py": "A = 3\n"}, receipt=False)
+    old = _git(repo, "merge-base", tip, "master").strip()
+    target = _git(repo, "rev-parse", "master").strip()
+    assert _preview_land()._train_advance(str(repo), [tip], old, target) == 3
+    assert "advance: conflict" in capsys.readouterr().out
+
+
+def test_advance_to_needs_train(tmp_path, capsys):
+    assert _preview_land().main(["--branch", "x", "--advance-to", "master"]) == 2
+
+
 # --- claunch-hu29j: an overlap that only rewritten test modules cause is narrowed
 def test_an_advance_through_a_rewritten_test_module_narrows_the_re_measurement(tmp_path, capsys):
     repo, _ = _layout_repo(

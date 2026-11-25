@@ -186,6 +186,130 @@ def test_ready_is_the_green_prefix_on_the_current_tip(store):
         "repo": REPO, "issue": "A", "tip": TIP_A, "train_ref": "r1", "tree": "t1", "base": BASE}
 
 
+# --- one tip, one prefix (claunch-ary2g.1.5) --------------------------------
+
+def test_issues_sharing_a_tip_are_one_prefix_and_share_its_verdict(store):
+    # PR #1462 carried claunch-58gv7 and claunch-a60hb at one tip: it was
+    # measured as prefixes 1 and 2 of the same train
+    store.reconcile(REPO, "/co", "master", BASE, rows(
+        ("A", TIP_A, "requested"), ("A2", TIP_A, "requested"), ("B", TIP_B, "requested")))
+    members = store.next_members(REPO, BASE)
+    assert [(m["tip"], m["issues"]) for m in members] == [(TIP_A, ["A", "A2"]),
+                                                           (TIP_B, ["B"])]
+    train = store.begin(REPO, BASE, members)
+    assert [m["issues"] for m in train["members"]] == [["A", "A2"], ["B"]]
+    assert states(store) == {"A": "measuring", "A2": "measuring", "B": "measuring"}
+    store.finish(train["id"], 1, "\n".join([line(1, "r1", "t1", 0), line(2, None, "t2", 1)]))
+    assert states(store) == {"A": "green", "A2": "green", "B": "queued"}
+    assert {c["issue"]: c["ref"] for c in store.status(REPO)["candidates"]
+            if c["state"] == "green"} == {"A": "r1", "A2": "r1"}
+
+
+def test_the_length_counts_tips_not_issues(store):
+    store.reconcile(REPO, "/co", "master", BASE, rows(
+        ("A", TIP_A, "requested"), ("A2", TIP_A, "requested"), ("B", TIP_B, "requested"),
+        ("C", TIP_C, "requested")))
+    assert [m["tip"] for m in store.next_members(REPO, BASE, 2)] == [TIP_A, TIP_B]
+
+
+# --- a moved base undoes only what the advance reaches (claunch-ary2g.1.5) --
+
+def test_deferred_base_move_keeps_the_train_and_its_greens_for_the_advance_check(store):
+    store.reconcile(REPO, "/co", "master", BASE, rows(("A", TIP_A, "requested")))
+    _measure(store, line(1, "r1", "t1", 0), 0)
+    store.reconcile(REPO, "/co", "master", BASE, rows(("A", TIP_A, "requested"),
+                                                      ("B", TIP_B, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    assert store.reconcile(REPO, "/co", "master", BASE2, rows(
+        ("A", TIP_A, "requested"), ("B", TIP_B, "requested")), defer_moved=True) == []
+    assert store.train(train["id"])["status"] == "running"
+    assert states(store) == {"A": "measuring", "B": "measuring"}
+    jobs = store.advance_jobs(REPO, BASE2)
+    assert jobs == [{"kind": "train", "train": train["id"], "old": BASE,
+                     "tips": [TIP_A, TIP_B]}]
+    # the advance reaches nothing the train read: it runs on, asked once
+    assert store.advance_result(REPO, jobs[0], BASE2, 0, note="advance: skip") is None
+    assert store.advance_jobs(REPO, BASE2) == []
+    store.finish(train["id"], 0, "\n".join([line(1, "r1", "t1", 0), line(2, "r2", "t2", 0)]))
+    cands = {c["issue"]: c for c in store.status(REPO)["candidates"]}
+    assert {i: (c["state"], c["base"], c["valid_base"]) for i, c in cands.items()} == {
+        "A": ("green", BASE, BASE2), "B": ("green", BASE, BASE2)}
+    assert [r["issue"] for r in store.ready(current_base=lambda co, t: BASE2)] == ["A", "B"]
+    assert store.next_members(REPO, BASE2) == []
+    assert store.kept_bases(REPO) == {BASE}
+
+
+def test_an_advance_that_reaches_the_train_stops_it_and_makes_its_members_stale(store):
+    store.reconcile(REPO, "/co", "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    store.reconcile(REPO, "/co", "master", BASE2, rows(("A", TIP_A, "requested")),
+                    defer_moved=True)
+    [job] = store.advance_jobs(REPO, BASE2)
+    assert store.advance_result(REPO, job, BASE2, 1, note="advance: overlap") == train["id"]
+    assert store.train(train["id"])["status"] == "cancelled"
+    assert states(store) == {"A": "stale"}
+    assert [m["issue"] for m in store.next_members(REPO, BASE2)] == ["A"]
+
+
+@pytest.mark.parametrize("code, state", [(0, "green"), (1, "stale"), (2, "stale"), (3, "stale")])
+def test_greens_left_on_an_older_base_are_carried_or_made_stale(store, code, state):
+    store.reconcile(REPO, "/co", "master", BASE, rows(("A", TIP_A, "requested"),
+                                                      ("B", TIP_B, "requested")))
+    train = _measure(store, "\n".join([line(1, "r1", "t1", 0), line(2, "r2", "t2", 0)]), 0)
+    store.reconcile(REPO, "/co", "master", BASE2, rows(("A", TIP_A, "requested"),
+                                                       ("B", TIP_B, "requested")),
+                    defer_moved=True)
+    assert states(store) == {"A": "green", "B": "green"}
+    [job] = store.advance_jobs(REPO, BASE2)
+    assert job == {"kind": "green", "train": train["id"], "old": BASE,
+                   "tips": [TIP_A, TIP_B], "issues": ["A", "B"]}
+    store.advance_result(REPO, job, BASE2, code)
+    assert states(store) == {"A": state, "B": state}
+    assert store.advance_jobs(REPO, BASE2) == []
+    carried = [e for e in store.events(REPO) if e["state"] == "carried"]
+    assert len(carried) == (2 if code == 0 else 0)
+
+
+def test_without_the_advance_mode_a_moved_base_still_undoes_everything(store):
+    # the old rule, for a checkout whose tool has no --advance-to
+    store.reconcile(REPO, "/co", "master", BASE, rows(("A", TIP_A, "requested")))
+    _measure(store, line(1, "r1", "t1", 0), 0)
+    store.reconcile(REPO, "/co", "master", BASE2, rows(("A", TIP_A, "requested")))
+    assert states(store) == {"A": "stale"}
+
+
+def test_advance_argv_follows_the_tool():
+    assert merge_train.advance_argv(["tool"], BASE, BASE2, [TIP_A, TIP_B], "/s") == [
+        "tool", "--train", "--base", BASE, "--advance-to", BASE2, "--branch", TIP_A,
+        "--branch", TIP_B, "--scratch", "/s"]
+
+
+def test_a_store_from_before_gains_the_new_columns(tmp_path):
+    import sqlite3
+    db = sqlite3.connect(str(tmp_path / "old.sqlite3"))
+    db.executescript("""
+        CREATE TABLE candidates (repo TEXT NOT NULL, checkout TEXT NOT NULL,
+            target TEXT NOT NULL, issue TEXT NOT NULL, leader TEXT NOT NULL DEFAULT '',
+            branch TEXT NOT NULL DEFAULT '', tip TEXT NOT NULL,
+            seq INTEGER NOT NULL DEFAULT 0, requested_at TEXT NOT NULL DEFAULT '',
+            row_status TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+            pos INTEGER NOT NULL DEFAULT 0, base TEXT NOT NULL DEFAULT '', tree TEXT,
+            ref TEXT, train TEXT, receipt TEXT, note TEXT NOT NULL DEFAULT '',
+            remeasures INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL,
+            updated REAL NOT NULL, PRIMARY KEY (repo, issue));
+        CREATE TABLE trains (id TEXT PRIMARY KEY, repo TEXT NOT NULL, checkout TEXT NOT NULL,
+            target TEXT NOT NULL, base TEXT NOT NULL, members TEXT NOT NULL,
+            status TEXT NOT NULL, pid INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL,
+            started REAL NOT NULL DEFAULT 0, finished REAL NOT NULL DEFAULT 0, exit INTEGER,
+            output TEXT NOT NULL DEFAULT '', receipt TEXT, detail TEXT NOT NULL DEFAULT '');
+    """)
+    db.close()
+    store = merge_train.Store(tmp_path / "old.sqlite3")
+    store.reconcile(REPO, "/co", "master", BASE, rows(("A", TIP_A, "requested")))
+    assert store.status(REPO)["candidates"][0]["valid_base"] == ""
+    assert store.begin(REPO, BASE, store.next_members(REPO, BASE))["checked_base"] == ""
+
+
 # --- the runner: one grant, one tool call, a receipt -----------------------
 
 class FakeGrant:
@@ -224,6 +348,9 @@ def test_run_train_takes_one_targeted_grant_and_calls_the_tool_once(store, tmp_p
                                     ensure=lambda *a: True)
     assert len(calls) == 1 and grants[0][0] == test_window.TARGETED
     assert grants[0][1]["session"] is None and grants[1].released
+    # a shadow measurement queues behind default-priority runs and spends one
+    # worker of the budget (claunch-ary2g.1.5, user decision d-prio)
+    assert grants[0][1]["priority"] == -1 and grants[0][1]["workers"] == 1
     argv, kw = calls[0]
     assert argv[:4] == ["tool", "--train", "--base", BASE]
     assert argv[4:8] == ["--branch", TIP_A, "--branch", TIP_B]
@@ -292,7 +419,8 @@ class FakeProc:
         return None
 
 
-def make_clock(store, tmp_path, groups, *, alive, base=lambda co, t: BASE, supports=True):
+def make_clock(store, tmp_path, groups, *, alive, base=lambda co, t: BASE, supports=True,
+               advance=None):
     spawned, stopped = [], []
 
     def spawn(argv, env):
@@ -302,6 +430,7 @@ def make_clock(store, tmp_path, groups, *, alive, base=lambda co, t: BASE, suppo
     clock = clock_mod.Clock(
         None, store=store, requests=lambda: groups, spawn=spawn, alive=alive,
         stop=stopped.append, base_of=base, supports=lambda co: supports,
+        supports_advance=lambda co: advance is not None, advance=advance,
         prune=lambda *a: [], cfg={"merge_train_shadow": True, "merge_train_length": 2},
         scratch=tmp_path / "scratch")
     return clock, spawned, stopped
@@ -337,6 +466,37 @@ def test_clock_stops_a_runner_when_the_base_moves(store, tmp_path):
     asyncio.run(clock.tick())
     assert stopped == [1001]
     assert len(spawned) == 2 and store.running()[0]["base"] == BASE2
+
+
+@pytest.mark.parametrize("code, stops", [(0, False), (1, True), (2, True)])
+def test_clock_asks_the_tool_before_it_stops_a_train_whose_base_moved(store, tmp_path,
+                                                                        code, stops):
+    groups = {REPO: {"checkout": str(tmp_path), "rows": rows(("A", TIP_A, "requested"))}}
+    base = {"sha": BASE}
+    asked = []
+
+    def advance(argv, **kw):
+        asked.append(argv)
+        return {"exit": code, "output": "advance: skip" if code == 0 else "advance: overlap"}
+
+    clock, spawned, stopped = make_clock(store, tmp_path, groups, alive=lambda pid: True,
+                                         base=lambda co, t: base["sha"], advance=advance)
+    asyncio.run(clock.tick())
+    assert asked == []
+    base["sha"] = BASE2
+    asyncio.run(clock.tick())
+    assert len(asked) == 1
+    argv = asked[0]
+    assert argv[argv.index("--base") + 1] == BASE and argv[argv.index("--advance-to") + 1] == BASE2
+    assert argv[argv.index("--branch") + 1] == TIP_A
+    if stops:
+        assert stopped == [1001] and len(spawned) == 2
+        assert store.running()[0]["base"] == BASE2
+    else:
+        assert stopped == [] and len(spawned) == 1
+        assert store.running()[0]["base"] == BASE
+        asyncio.run(clock.tick())
+        assert len(asked) == 1  # judged once per base
 
 
 def test_clock_skips_a_checkout_without_train_mode(store, tmp_path):

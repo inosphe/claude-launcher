@@ -87,6 +87,16 @@ second parent is the candidate's tip, its tree is the merge the gate computes
 now, and its first parent has the target's tree -- the leader's merge commit
 of the prefix below has that tree and a hash of its own.
 
+``--train --advance-to <ref>`` measures nothing (claunch-ary2g.1.5). It asks
+whether a train measured on ``--base`` still stands for the same tips merged
+onto ``<ref>``: the prefixes are built on both bases (no worktree, no ref), and
+``merge_ready.train_advance`` judges the advance ``--base..<ref>`` against the
+last prefix with the rules a moved preview gets. The last lines are
+``advance: <skip|narrow|overlap|unsure>`` and the exit code: ``0`` the advance
+reaches nothing the train reads, ``1`` it does (narrow or overlap), ``2``
+cannot tell, ``3`` the tips do not merge onto ``<ref>``. The merge train clock
+asks it before it cancels a train whose base moved.
+
 The measurement is ``uv sync`` plus ``tools/changed_tests.py`` run on the
 scratch worktree, both halves with ``--repo``/``--directory`` for the reason
 ``merge_ready.py`` gives (claunch-873ys). ``--measure-cmd`` replaces it with one
@@ -371,6 +381,52 @@ def _train(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_name
         _git(repo, "worktree", "prune")
 
 
+def _stack(repo: str, base_tip: str, tips: List[str], label: str) -> tuple:
+    """The prefixes of ``tips`` merged onto ``base_tip`` in order, as commits.
+
+    Returns ``(head, None)`` or ``(None, (code, why))``: ``CONFLICT`` when a tip
+    does not merge, ``CANNOT_RUN`` when git fails."""
+    below = base_tip
+    for n, tip in enumerate(tips, start=1):
+        merged = _git(repo, "merge-tree", "--write-tree", below, tip)
+        if merged.returncode == 1:
+            return None, (CONFLICT, f"prefix {n} ({tip[:12]}) does not merge onto {label}")
+        if merged.returncode != 0:
+            return None, (CANNOT_RUN, f"merge-tree for {tip[:12]}: {merged.stderr.strip()}")
+        made = _git(repo, "-c", "user.name=preview-land",
+                    "-c", "user.email=preview@claunch.invalid",
+                    "commit-tree", merged.stdout.split()[0], "-p", below, "-p", tip,
+                    "-m", f"train {n} on {label}")
+        if made.returncode != 0 or not made.stdout.strip():
+            return None, (CANNOT_RUN, f"commit-tree for {tip[:12]}: {made.stderr.strip()}")
+        below = made.stdout.strip()
+    return below, None
+
+
+def _train_advance(repo: str, tips: List[str], base_tip: str, target_tip: str) -> int:
+    """Does the advance ``base_tip..target_tip`` leave the train's measurement standing?"""
+    measured, err = _stack(repo, base_tip, tips, base_tip[:12])
+    if err is None:
+        landing, err = _stack(repo, target_tip, tips, target_tip[:12])
+    if err is not None:
+        code, why = err
+        print(f"advance: {'conflict' if code == CONFLICT else 'unsure'} -- {why}")
+        return code
+    tree = lambda rev: _git(repo, "rev-parse", f"{rev}^{{tree}}").stdout.strip() or None  # noqa: E731
+    try:
+        verdict, lines, _ = _load_merge_ready().train_advance(
+            Path(repo), base_tip, tree(measured), tree(landing), target_tip,
+            f"train of {len(tips)} on {base_tip[:12]}")
+    except Exception as exc:  # noqa: BLE001 - an answer the caller reads as cannot-tell
+        print(f"advance: unsure -- the advance check could not run ({exc})")
+        return CANNOT_RUN
+    for text in lines:
+        print(f"  {text}")
+    print(f"advance: {verdict}")
+    return {"skip": OK, "narrow": MEASURE_FAILED, "overlap": MEASURE_FAILED}.get(verdict,
+                                                                                CANNOT_RUN)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--repo", default=".", help="a checkout of the repository (default: cwd)")
@@ -403,7 +459,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "merge of the first n onto --base in order; each green prefix leaves "
                          f"{TRAIN_NS}/<base hash>/<n> and the first red or conflicting one "
                          "stops it (claunch-ary2g.1.1)")
+    ap.add_argument("--advance-to", default=None, metavar="REF",
+                    help="with --train: measure nothing; answer whether a train measured on "
+                         "--base still stands on REF (exit 0 yes, 1 the advance reaches it, "
+                         "2 cannot tell, 3 the tips conflict on REF -- claunch-ary2g.1.5)")
     args = ap.parse_args(argv)
+    if args.advance_to and not args.train:
+        print("cannot run: --advance-to asks about a train; give --train", file=sys.stderr)
+        return CANNOT_RUN
     if args.train and (args.worktree or args.preview_ref or args.only or args.auto_narrow):
         print("cannot run: --train measures whole prefixes and leaves its own refs; it takes "
               "no --worktree, --preview-ref, --only or --auto-narrow", file=sys.stderr)
@@ -451,6 +514,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"cannot run: cannot resolve {branch}", file=sys.stderr)
             return CANNOT_RUN
         cands.append((branch, tip, args.preview_ref or f"{PREVIEW_NS}/{branch}"))
+    if args.train and args.advance_to:
+        target_tip = _rev(repo, args.advance_to)
+        if not target_tip:
+            print(f"cannot run: cannot resolve {args.advance_to}", file=sys.stderr)
+            return CANNOT_RUN
+        return _train_advance(repo, [tip for _, tip, _ in cands], base_tip, target_tip)
     if args.train:
         return _train(repo, scratch, [(name, tip) for name, tip, _ in cands], base_tip,
                       args.base, args.measure_cmd, args.test_mode)

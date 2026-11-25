@@ -8,8 +8,15 @@ Each tick:
    grouped by repository (git common dir);
 2. for each repository whose checkout's ``tools/preview_land.py`` has
    ``--train`` (claunch-ary2g.1.1), reconcile the store with those rows and the
-   target's tip: new rows queue, a changed tip is ``invalid``, a moved base
-   makes greens ``stale`` -- and a running train any of that touches is stopped;
+   target's tip: new rows queue, a changed tip is ``invalid`` -- and a running
+   train that touches is stopped;
+2a. a moved base (claunch-ary2g.1.5): when the checkout's tool answers
+   ``--train --advance-to``, each running train and each set of greens left on
+   an older base is judged against the advance once per base -- the advance
+   reaches nothing it read: it stands (the train runs on, the greens are
+   valid on the new base); otherwise the train is stopped and the greens are
+   ``stale``. A checkout without that mode keeps the old rule: any move makes
+   greens ``stale`` and stops the running train;
 3. prune ``refs/claunch/train/<base>/`` namespaces of bases no longer in use;
 4. a running train whose runner is gone is recovered from its receipt or put
    back (a daemon restart lands here);
@@ -114,6 +121,8 @@ class Clock:
                  stop: Optional[Callable[[int], int]] = None,
                  base_of: Optional[Callable[[str, str], Optional[str]]] = None,
                  supports: Callable[[str], bool] = merge_train.supports_train,
+                 supports_advance: Callable[[str], bool] = merge_train.supports_advance,
+                 advance: Optional[Callable[..., Dict[str, Any]]] = None,
                  prune: Callable[..., Any] = merge_train.prune_train_refs,
                  cfg: Optional[Dict[str, Any]] = None,
                  scratch: Optional[Path] = None):
@@ -128,6 +137,8 @@ class Clock:
         self.stop_runner = stop
         self.base_of = base_of or merge_train.rev
         self.supports = supports
+        self.supports_advance = supports_advance
+        self.advance = advance
         self.prune = prune
         self.cfg = cfg
         self.scratch = scratch
@@ -204,7 +215,12 @@ class Clock:
                 store.note_repo(common, checkout, target, "", note=f"{target} does not resolve")
                 continue
             bases[common] = (checkout, base)
-            for tid in store.reconcile(common, checkout, target, base, entry["rows"]):
+            defer = bool(self.supports_advance(checkout))
+            stop = list(store.reconcile(common, checkout, target, base, entry["rows"],
+                                        defer_moved=defer))
+            if defer:
+                stop += self.judge_advance(store, common, checkout, base, scratch)
+            for tid in stop:
                 train = store.train(tid)
                 if train and train["pid"]:
                     log.info("merge train %s superseded; stopping runner %s", tid, train["pid"])
@@ -220,7 +236,31 @@ class Clock:
         for train in store.running():
             keep_by_repo.setdefault(train["repo"], set()).add(train["base"])
         for common, (checkout, base) in bases.items():
-            self.prune(checkout, keep_by_repo.get(common, set()) | {base})
+            self.prune(checkout, keep_by_repo.get(common, set()) | {base}
+                       | store.kept_bases(common))
+
+    def judge_advance(self, store, repo, checkout, base, scratch) -> List[str]:
+        """Ask the tool about each measurement the advance to ``base`` has not
+        been judged against; returns the trains to stop."""
+        stop = []
+        for job in store.advance_jobs(repo, base):
+            if not job["tips"]:
+                result = {"exit": 2, "output": "no tips recorded for the measurement"}
+            else:
+                argv = merge_train.advance_argv(merge_train.DEFAULT_COMMAND, job["old"], base,
+                                                job["tips"],
+                                                scratch=str(Path(scratch) / "advance"))
+                ask = self.advance or merge_train.run_tool
+                result = ask(argv, cwd=checkout, env=merge_train.tool_env(),
+                             timeout=merge_train.ADVANCE_TIMEOUT)
+            tail = " ".join(l.strip() for l in (result.get("output") or "").splitlines()
+                            if l.strip().startswith("advance"))[-400:]
+            log.info("merge train %s %s: advance %s..%s exit %s", job["kind"], job["train"],
+                     job["old"][:12], base[:12], result["exit"])
+            tid = store.advance_result(repo, job, base, int(result["exit"]), note=tail)
+            if tid:
+                stop.append(tid)
+        return stop
 
     def pick(self, store, settings) -> Optional[Dict[str, Any]]:
         if store.running():
