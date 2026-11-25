@@ -34,17 +34,17 @@ description: 실제 일감을 맡길 에이전트는 claunch MCP spawn으로 만
    `[claunch spawn-request <id>]` 블록에 있다. 그 블록을 받기 전에는 3·4를
    하지 않고 같은 일로 다시 spawn하지 않는다. 거절이면 자식 없이 진행한다.
 
-   **`model`은 생략하지 않고 `large` 또는 `small`로 적는다.** 코드 변경과 여러
-   단계의 일은 `large`, 조회와 가벼운 일은 `small`이다. `model`을 생략한 요청
+   **`model`은 생략하지 않고 `large`, `medium` 또는 `small`로 적는다.** 코드 변경과 여러
+   단계의 일은 `large`, 다소 어려운 일은 `medium`, 조회와 가벼운 일은 `small`이다. `model`을 생략한 요청
    (`default`로 처리된다), `default`, `xlarge`, 등급을 확인할 수 없는 모델 이름은
    사람의 명시적 승인이 있어야 만들어지고, 5분 동안 답이 없으면 아무것도 만들지
-   않고 취소된다. `small`·`large` 요청은 답이 없어도 만들어진다. 지금 적용되는
+   않고 취소된다. `small`·`medium`·`large` 요청은 답이 없어도 만들어진다. 지금 적용되는
    규칙은 `children` 응답의 `model_rule`에 있다(모델을 고르려면 `may_choose`에
    `model`이 있어야 한다 — `spawn.allow_args`).
 
    spawn-request 블록이 모델 때문에 취소됐다고 알리면 거기서 멈추지 않고 같은
    턴에 블록의 안내대로 한다. 모델 선택이 열려 있으면 블록이 같은 필드에
-   `model: large`(또는 `small`)를 더해 다시 spawn하라고 알린다. 이 재요청은
+   `model: large`(또는 `medium`, `small`)를 더해 다시 spawn하라고 알린다. 이 재요청은
    위의 「같은 일로 다시 spawn하지 않는다」에 해당하지 않는다. 닫혀 있으면 사람에게
    원래 요청의 승인을 요청한다.
 

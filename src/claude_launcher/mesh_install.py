@@ -246,11 +246,13 @@ yours to carry out, with `spawn`.
   what it runs. Give it a `role` from this mesh's vocabulary (`claunch mesh
   roles MESH`) and a `task` that says what it is for; a child that has to ask
   what it exists for has already cost you a turn.
-- **Name the child's `model`: `large` or `small`.** `large` for code changes
-  and multi-step work, `small` for lookups and light chores. A spawn with no
+- **Name the child's `model`: `large`, `medium` or `small`.** `large` for code
+  changes and multi-step work, `medium` for somewhat hard tasks, `small` for
+  lookups and light chores. A spawn with no
   model (that is `default`), `default`, `xlarge` or a model name whose tier
   cannot be verified needs the person's explicit approval, and unanswered for
-  5 minutes it is cancelled with nothing created; `small`/`large` is created
+  5 minutes it is cancelled with nothing created; `small`/`medium`/`large` is
+  created
   even unanswered. `children` reports the rule in force as `model_rule`
   (naming a model needs `model` under `may_choose`, i.e. `spawn.allow_args`).
 - **Spawning more than one child that edits code? Give each a `worktree`.**

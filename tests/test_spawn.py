@@ -1704,8 +1704,42 @@ def test_the_mesh_spawn_tool_passes_model_and_effort():
 
 def test_capabilities_state_the_model_rule_by_policy():
     # claunch-ie4cv: the report an agent reads before spawning says that a
-    # spawn without small/large is the one that gets cancelled unanswered.
+    # spawn without small/medium/large is the one that gets cancelled
+    # unanswered.
     shut = spawn.capabilities(_policy(), depth=0, children=0)["model_rule"]
     assert "spawn.allow_args is false" in shut and "cancelled" in shut
     open_ = spawn.capabilities(_policy(allow_args=True), depth=0, children=0)["model_rule"]
-    assert "'large'" in open_ and "'small'" in open_ and "cancelled" in open_
+    assert "'large'" in open_ and "'medium'" in open_ and "'small'" in open_
+    assert "cancelled" in open_
+
+
+def test_every_model_prose_names_the_tier_the_gate_accepts(monkeypatch):
+    """claunch-az237.17.1: the prose and the gate must name the same tiers.
+
+    ``_spawn_model_permission`` lets ``small``, ``medium`` and ``large``
+    through unanswered (``spawn_gate.expire`` creates the request), but the
+    prose an agent reads named only large and small -- so an agent that had
+    a somewhat hard task saw no approved tier between them and left the model
+    out, which is the request that gets cancelled.
+    """
+    from claude_launcher import mesh_install, mesh_mcp, prompt_packs
+    from claude_launcher.daemon import api, spawn_gate
+
+    assert api._spawn_model_permission(None, "parent", {"model": "medium"}) == ""
+    monkeypatch.setattr(spawn_gate, "_models_open", lambda: True)
+    gate = {
+        "children": spawn.capabilities(_policy(allow_args=True), depth=0,
+                                      children=0)["model_rule"],
+        "retry (child)": spawn_gate.model_retry_hint(spawn_gate.CHILD),
+        "retry (root)": spawn_gate.model_retry_hint(spawn_gate.ROOT),
+        "spawn tool": next(t["description"] for t in mesh_mcp.TOOLS
+                           if t["name"] == "spawn"),
+        "spawn tool model field": next(
+            t for t in mesh_mcp.TOOLS if t["name"] == "spawn"
+        )["inputSchema"]["properties"]["model"]["description"],
+        "installed mesh skill": mesh_install.SKILL_MD,
+        "child-agents pack": prompt_packs.shipped("child-agents").body,
+    }
+    for where, text in gate.items():
+        # quoted one way or another ('medium' / `medium`), named either way
+        assert "medium" in text, where
