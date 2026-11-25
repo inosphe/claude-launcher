@@ -40,7 +40,10 @@
   ];
   const isView = (v) => VIEWS.some(([name]) => name === v);
   const state = {
-    open: false, view: "tree", selected: "", page: 1, session: "", status: "",
+    // `selected` is the tree's pick; `newestPick` is newest's own, and an
+    // empty one means "follow the newest thread". They are kept apart so the
+    // newest tab does not take the tree's pick away (claunch-8aw16.3).
+    open: false, view: "tree", selected: "", newestPick: "", page: 1, session: "", status: "",
     data: null, index: null, detail: null, error: "", detailError: "",
     collapsed: new Set(), seq: 0, detailSeq: 0,
     // How many rows of the list panel are drawn so far, and where the panel
@@ -213,9 +216,9 @@
   // back to the newest rather than drawing an empty side.
   const target = () => {
     if (state.view !== "newest") return state.selected;
-    if (!state.selected) return newestId();
+    if (!state.newestPick) return newestId();
     const listed = (state.index && state.index.threads) || [];
-    return listed.some((t) => t.id === state.selected) ? state.selected : newestId();
+    return listed.some((t) => t.id === state.newestPick) ? state.newestPick : newestId();
   };
 
   async function fetchJson(url) {
@@ -936,8 +939,9 @@
     return box;
   }
 
-  // One thread row of the list panel. In tree it picks that thread; in
-  // newest the list is there to read, and a row opens the thread in tree.
+  // One thread row of the list panel. In both reading modes a row picks that
+  // thread for the mode it stands in (claunch-8aw16.3): tree's pick and
+  // newest's are separate, so the newest tab never takes the tree's away.
   function threadRow(t, { withSession = false, newest = false } = {}) {
     const row = node("button", "thh-row thh-trow" + (t.id === target() ? " active" : ""));
     row.type = "button";
@@ -1383,14 +1387,14 @@
     const next = isView(view) ? view : "tree";
     const listed = state.open && next !== "feed" && state.view !== "feed" && state.index;
     state.view = next;
-    // Both reading modes keep a pick, and the address carries it
+    // Each reading mode keeps its own pick, and the address carries it
     // (claunch-8aw16.3): #/threads/tree/<id> and #/threads/newest/<id> name
-    // the thread the right side shows. A mode opened without an id keeps the
-    // tree pick (the tab hands it back), and in newest an empty id means "no
-    // pick, follow the newest thread" -- which is what the newest tab is for.
-    state.selected = next === "feed" ? state.selected
-      : next === "newest" ? String(id || "")
-        : (id || state.selected || "");
+    // the thread the right side shows there. The two are separate on purpose:
+    // the newest tab opens with no id (follow the newest thread) and must not
+    // take away the thread the reader picked in tree -- the tree tab hands
+    // that one back.
+    if (next === "tree") state.selected = id || state.selected || "";
+    else if (next === "newest") state.newestPick = String(id || "");
     state.open = true;
     const mid = next === "tree" && msg ? String(msg).toLowerCase() : "";
     state.jump = mid && state.selected ? {id: state.selected, mid} : null;

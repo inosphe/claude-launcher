@@ -389,11 +389,23 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   // picked here at all, so the address could not carry one).
   assert.ok(page.state.index, 'the list was read for the open');
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-2', 'still the pick after the list arrived');
-  // The newest tab drops the pick and follows the newest thread again.
+  // The newest tab drops newest's pick and follows the newest thread again —
+  // and it does NOT take the tree pick with it (s7450's PARENT REVIEW @
+  // 5c097404d: while newest cleared `state.selected`, tree X -> newest tab ->
+  // tree tab came back as go("tree", "") and X was gone).
+  assert.strictEqual(page.state.selected, 'th-2', 'the tree pick is still there');
   modeTabs()[1].listeners.click();
   await settle();
-  assert.strictEqual(page.state.selected, '', 'the newest tab clears the pick');
+  assert.strictEqual(page.state.selected, 'th-2', 'the newest tab leaves the tree pick alone');
+  assert.strictEqual(page.state.newestPick, '', 'and clears only its own pick');
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-5');
+  // Back through the tree tab: the tree pick is still the thread shown there.
+  modeTabs()[0].listeners.click();
+  await settle();
+  assert.strictEqual(page.state.view, 'tree');
+  assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-2', 'the tree pick survives the round trip');
+  modeTabs()[1].listeners.click();
+  await settle();
   // th-5 was only here to make the list move under a pick; the sections below
   // expect th-4 as the newest.
   index.threads.shift();
