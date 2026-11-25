@@ -333,12 +333,13 @@ def test_the_pane_is_reachable_from_the_session_header():
     assert '"term-beadstreebtn": "🗂"' in toolbar
     # A canvas tile's copy of the button opens a canvas window of the TILE's
     # session (claunch-canvas-implement-lntx1.5): canvas-page.js maps it to
-    # the pane kind, and app.js mounts an instance of its own for the name the
-    # tile hands over. `7b573f260` removed `TILE_OPENS_SCREEN` because a
+    # the pane kind through the page's own table (app.js HEADER_PANES,
+    # claunch-1ltfz.2, read through hooks.panes), and app.js mounts an
+    # instance of its own for the name the tile hands over. `7b573f260` removed `TILE_OPENS_SCREEN` because a
     # tile's copy used to open the pane of whichever session `currentName`
     # names; pin that the tile route never goes through the session screen.
     canvas = (STATIC / "canvas-page.js").read_text(encoding="utf-8")
-    assert '"term-beadstreebtn": "beadstree",' in canvas
+    assert "hooks.openPane(name, sessionName)" in canvas
     assert "TILE_OPENS_SCREEN" not in canvas
     assert 'beadstree: "BeadsTreePane"' in app
     assert "const inst = mod.create();" in app

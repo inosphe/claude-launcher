@@ -2764,7 +2764,9 @@ const bubbleFire = (node, type = "click") => {
   // claunch-78dpm): openSplit mounts TalkPane for threads, qa and both.
   assert.ok(/isTalkPane\(kind\)[\s\S]{0,200}TalkPane\?\.mount/.test(app), "openSplit mounts the pane");
   assert.ok(app.includes('if (isTalkPane(kind)) globalThis.TalkPane?.unmount();'));
-  assert.ok(app.includes('$("term-threadsbtn").addEventListener("click", () => toggleSplitPane("threads"));'));
+  // Through the header's pane table (claunch-1ltfz.2).
+  assert.ok(app.includes('$("term-threadsbtn").addEventListener("click", () => openHeaderPane("term-threadsbtn", currentName));'));
+  assert.ok(app.includes('"term-threadsbtn": "threads"'));
   assert.equal(app.split("refreshThreadsRail(),").length - 1, 2, "boot and the poll both read the rail");
   // The remote-shadow view's thread panel (claunch-zh0l8).
   assert.ok(html.includes('id="shadow-threads-toggle"') && html.includes('id="shadow-threads"'));

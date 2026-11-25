@@ -887,7 +887,9 @@ console.log("durableflow_check: edges ok");
     throw new Error(name);
   };
   assert.match(html, /<button id="term-chartbtn" class="term-btn split-btn hidden"[^>]*>◇ chart<\/button>/);
-  assert.match(src, /\$\("term-chartbtn"\)\.addEventListener\("click", \(\) => toggleSplitPane\("chart"\)\)/);
+  // Through the header's pane table (claunch-1ltfz.2).
+  assert.match(src, /\$\("term-chartbtn"\)\.addEventListener\("click", \(\) => openHeaderPane\("term-chartbtn", currentName\)\)/);
+  assert.match(src, /"term-chartbtn": "chart"/);
   const pane = new El("div");
   const mounted = [];
   const asked = [];

@@ -202,7 +202,10 @@ check("chat can float", /const FLOAT_PANE_KINDS = \[[^\]]*"chat"/.test(appSrc));
 check("a remembered chat pane is a valid layout", /\["sims",[^\]]*"chat"[^\]]*\]\.includes\(raw\.pane\)/.test(appSrc));
 check("openSplit mounts the chat pane", /kind === "chat"\) \{ globalThis\.ChatMode\?\.mount\(body, name\)/.test(appSrc));
 check("closeSplitKind unmounts it", /kind === "chat"\) globalThis\.ChatMode\?\.unmount\(\)/.test(appSrc));
-check("the header button toggles it", /\$\("term-chatbtn"\)\.addEventListener\("click", \(\) => toggleSplitPane\("chat"\)\)/.test(appSrc));
+// Through the header's pane table (claunch-1ltfz.2).
+check("the header button toggles it",
+      /\$\("term-chatbtn"\)\.addEventListener\("click", \(\) => openHeaderPane\("term-chatbtn", currentName\)\)/.test(appSrc)
+        && /"term-chatbtn": "chat"/.test(appSrc));
 check("the header button exists", /<button id="term-chatbtn" class="term-btn split-btn"/.test(html));
 check("chat-mode.js loads before app.js",
   html.indexOf('src="static/chat-mode.js"') > 0 && html.indexOf('src="static/chat-mode.js"') < html.indexOf('src="static/app.js"'));

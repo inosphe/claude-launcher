@@ -95,8 +95,9 @@ async function main() {
          'syncSplitPane and toolbar.js find the button through SPLIT_PANES');
   assert(app.includes('if (kind === "beadstree") { globalThis.BeadsTreePane?.mount(body, name); return rec; }'),
          'openSplit hands the body to the module');
-  assert(app.includes('$("term-beadstreebtn").addEventListener("click", () => toggleSplitPane("beadstree"));'),
-         'pressing the button toggles the pane');
+  assert(app.includes('$("term-beadstreebtn").addEventListener("click", () => openHeaderPane("term-beadstreebtn", currentName));')
+           && app.includes('"term-beadstreebtn": "beadstree"'),
+         'pressing the button toggles the pane (through HEADER_PANES, claunch-1ltfz.2)');
   assert(app.includes('if (kind === "beadstree") globalThis.BeadsTreePane?.unmount();'),
          'closing the pane stops its poll');
 
