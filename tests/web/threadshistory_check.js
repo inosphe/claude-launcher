@@ -845,6 +845,83 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   await page.poll();
   assert.deepStrictEqual(calls, []);
 
+  // A page carries only each thread's newest messages (claunch-8aw16.4): the
+  // card offers the rest behind one button, pressing it reads that one thread,
+  // and a poll does not close what the reader opened.
+  {
+    const preview = () => ({
+      threads: [Object.assign(thread('th-p', 's1', 'open', [['user', 'newest one']]), {
+        omitted: 30, more: 30, total_messages: 31,
+      })],
+      total: 1, page: 1, per_page: 20, pages: 1, sessions,
+    });
+    const whole = () => ({
+      thread: thread('th-p', 's1', 'open', []),
+      messages: Array.from({length: 31}, (_, i) => ({
+        seq: i + 1, thread: 'th-p', author: 's1', body: `old ${i + 1}`,
+        at: '2026-10-14T10:00:00+00:00',
+      })),
+    });
+    stamp = 'P1';
+    // This block answers the history page and one thread read itself: the
+    // harness's default api answers every thread read with its one-message
+    // conversation, which is exactly what a card is asked to go beyond.
+    const priorApi = ctx.api;
+    let pageReply = preview;
+    ctx.api = async url => {
+      if (url.startsWith('/api/threads/history')) {
+        calls.push(url);
+        const data = pageReply();
+        return { ok: true, status: 200, json: async () => data };
+      }
+      if (url.startsWith('/api/threads/th-p?')) {
+        calls.push(url);
+        const data = whole();
+        return { ok: true, status: 200, json: async () => data };
+      }
+      return priorApi(url);
+    };
+    page.state.page = 1;
+    page.open('feed');
+    await settle(); await settle();
+    let card = view.byClass('thh-thread').find(c => c.dataset.thread === 'th-p');
+    assert.ok(card, 'a page of previewed threads draws its card');
+    assert.strictEqual(card.byClass('thh-msg').length, 1);      // only what the page carried
+    const moreBtn = card.byClass('thh-more');
+    assert.strictEqual(moreBtn.length, 1);
+    assert.ok(moreBtn[0].textContent.includes('30'));
+    calls.length = 0;
+    moreBtn[0].listeners.click();
+    await settle(); await settle();
+    assert.deepStrictEqual(calls, ['/api/threads/th-p?before=0&limit=200']);
+    card = view.byClass('thh-thread').find(c => c.dataset.thread === 'th-p');
+    assert.strictEqual(card.byClass('thh-msg').length, 31);
+    assert.strictEqual(card.byClass('thh-more').length, 0);
+    // The poll carries the newest messages again; the opened card keeps all.
+    stamp = 'P2';
+    await page.poll(); await settle();
+    card = view.byClass('thh-thread').find(c => c.dataset.thread === 'th-p');
+    assert.strictEqual(card.byClass('thh-msg').length, 31);
+    assert.strictEqual(card.byClass('thh-more').length, 0);
+    // Older than one thread read returns (the ceiling is 200): the note says
+    // where they are, and there is no button to press.
+    stamp = 'P3';
+    pageReply = () => ({
+      threads: [Object.assign(thread('th-q', 's1', 'open', [['user', 'x']]), {
+        omitted: 400, more: 0, total_messages: 401,
+      })],
+      total: 1, page: 1, per_page: 20, pages: 1, sessions,
+    });
+    page.state.page = 1;
+    page.load();
+    await settle(); await settle();
+    const ceiling = view.byClass('thh-thread').find(c => c.dataset.thread === 'th-q');
+    assert.strictEqual(ceiling.byClass('thh-more').length, 0);
+    assert.ok(ceiling.textContent.includes('400 older message(s) not shown'));
+    ctx.api = priorApi;
+    page.stop();
+  }
+
   // Guest marks (claunch-br084): with two guests each guest's message carries
   // its own numbered mark, the same numbers the session's pane draws; a thread
   // with one guest keeps the plain bubble.

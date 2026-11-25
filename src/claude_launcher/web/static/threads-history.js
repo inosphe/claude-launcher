@@ -44,11 +44,16 @@
     // empty one means "follow the newest thread". They are kept apart so the
     // newest tab does not take the tree's pick away (claunch-8aw16.3).
     open: false, view: "tree", selected: "", newestPick: "", page: 1, session: "", status: "",
-    data: null, index: null, detail: null, error: "", detailError: "",
-    collapsed: new Set(), seq: 0, detailSeq: 0,
+    data: null, index: null, detail: null, error: "", detailError: "",    collapsed: new Set(), seq: 0, detailSeq: 0,
     // How many rows of the list panel are drawn so far, and where the panel
     // was scrolled when it last grew (claunch-jfb6u).
     listShown: 0, listScroll: 0, detailBusy: false,
+    // The feed's opened conversations (claunch-8aw16.4): a page carries only
+    // each thread's newest messages (the server's HISTORY_PREVIEW), so a card
+    // whose thread has more offers them behind 「이전 메시지」. What was opened
+    // is kept here by thread id and put back on every read, so a poll does not
+    // close what the reader opened.
+    feedFull: new Map(),
     // The poll: the change stamp of the last answer and what it was asked
     // with (mode, filters, page), the timer, and reads of the page's own
     // still out.
@@ -156,6 +161,11 @@
   // the archive keeps a smaller page than the pane, since it is a page a
   // reader scans rather than a conversation they work in.
   const DETAIL_PAGE = 20;
+  // A feed card's whole conversation, when its 「이전 메시지」 is pressed
+  // (claunch-8aw16.4). The server's ceiling for one thread read is
+  // HISTORY_MESSAGES (200); this asks for that, so a card opened once carries
+  // the whole conversation its pane would show.
+  const FEED_THREAD_PAGE = 200;
   const DETAIL_CACHE = 64;
   const detailCache = new Map();   // thread id -> its last GET /api/threads/<id> answer
   function keepDetail(data) {
@@ -267,8 +277,8 @@
     try {
       const data = await fetchJson(listUrl(listQuery()));
       if (seq !== state.seq || !state.open) return;
-      state.data = data;
-      keep(data);
+      state.data = keepOpened(data);
+      keep(state.data);
       state.error = "";
       // A filter can shrink the result under the page we were on.
       if (data.page > data.pages) { state.page = data.pages; return loadFeed(); }
@@ -323,8 +333,8 @@
     const same = !!before && JSON.stringify({ ...before, stamp: "" }) === JSON.stringify({ ...data, stamp: "" });
     keep(data);
     if (state.view === "feed") {
-      state.data = data;
-      if (data.page > data.pages) { state.page = data.pages; return loadFeed(); }
+      state.data = keepOpened(data);
+      if (state.data.page > state.data.pages) { state.page = state.data.pages; return loadFeed(); }
       if (!same || cleared) render();
       return;
     }
@@ -930,8 +940,23 @@
       node("span", `thh-state thh-${t.status}`, t.status),
       node("span", "wf-note thh-when", when(t.updated_at)));
     box.append(head);
-    if (t.omitted > 0) {
-      box.append(node("p", "wf-note", `${t.omitted} older message(s) not shown — the session's threads pane has the whole thread.`));
+    // A card draws what the page carried and offers the rest (claunch-8aw16.4):
+    // the history answer holds each thread's newest messages only, so an old
+    // conversation is read one thread at a time, when the reader asks for it.
+    // Nothing is asked for until then, which is what keeps a page of 20
+    // threads from drawing 4,000 bubbles (and a 1.2 MB answer) every 3 s.
+    if (t.more > 0) {
+      const more = node("button", "wf-btn clear thh-more",
+        `이전 메시지 ${t.more}개 더 보기`);
+      more.type = "button";
+      more.dataset.thread = t.id;
+      more.addEventListener("click", () => openOlder(t.id, more));
+      box.append(more);
+    } else if (t.omitted > 0) {
+      // Older than a single thread read returns: the pane's whole
+      // conversation is where those are read.
+      box.append(node("p", "wf-note",
+        `${t.omitted} older message(s) not shown — the session's threads pane has the whole thread.`));
     }
     if (!t.messages.length) box.append(node("p", "wf-note", "no messages yet"));
     const tags = guestTags(t);
@@ -1365,8 +1390,57 @@
     settlePin();
   }
 
-  function renderFeed(view) {
-    const data = state.data;
+  /* Put back what the reader opened (claunch-8aw16.4): a history page carries
+     only each thread's newest messages, so a card whose 「이전 메시지」 was
+     pressed would close again on the next read or poll. What was read for it
+     stays in `state.feedFull`; a new message that arrived since is appended
+     instead of thrown away. */
+  function keepOpened(data) {
+    if (!data || !data.threads || !state.feedFull.size) return data;
+    for (const t of data.threads) {
+      const full = state.feedFull.get(t.id);
+      if (!full) continue;
+      const last = (list) => (list && list.length ? list[list.length - 1].seq || 0 : 0);
+      const seen = last(full);
+      const theirs = last(t.messages);
+      const rest = theirs > seen ? (t.messages || []).filter(m => (m.seq || 0) > seen) : [];
+      const merged = full.concat(rest);
+      state.feedFull.set(t.id, merged);
+      t.messages = merged.slice();
+      t.omitted = Math.max(0, (t.total_messages || merged.length) - merged.length);
+      t.more = 0;
+    }
+    return data;
+  }
+
+  /* One card's older messages, read when the reader asks for them
+     (claunch-8aw16.4). The page carried the thread's newest messages only;
+     this reads that one thread's last page (up to the server's 200) and keeps
+     it, so a poll does not close the card again. */
+  async function openOlder(id, button) {
+    const t = ((state.data && state.data.threads) || []).find(x => x.id === id);
+    if (!t) return;
+    button.disabled = true;
+    button.textContent = "읽는 중…";
+    try {
+      const data = await fetchJson(
+        `/api/threads/${encodeURIComponent(id)}?before=0&limit=${FEED_THREAD_PAGE}`);
+      const messages = (data && data.messages) || [];
+      if (!messages.length) throw new Error("the thread read returned no messages");
+      state.feedFull.set(id, messages.slice());
+      t.messages = messages;
+      t.omitted = Math.max(0, (t.total_messages || messages.length) - messages.length);
+      t.more = 0;
+      state.error = "";
+    } catch (error) {
+      state.error = `이전 메시지를 읽지 못했다: ${error.message || String(error)}`;
+      button.disabled = false;
+      button.textContent = `이전 메시지 ${t.more}개 더 보기`;
+    }
+    if (state.open) render();
+  }
+
+  function renderFeed(view) {    const data = state.data;
     if (!data) { view.append(node("p", "wf-note", "Loading…")); return; }
     if (!data.threads.length) {
       view.append(node("p", "wf-note", "No threads."));
