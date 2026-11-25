@@ -1596,7 +1596,7 @@ class ThreadStore:
             per_page = max(1, min(HISTORY_MAX_PAGE, int(per_page or HISTORY_PAGE)))
             messages = max(1, min(HISTORY_MESSAGES, int(messages or HISTORY_PREVIEW)))
         except (TypeError, ValueError):
-            raise ThreadError("page and per_page are integers") from None
+            raise ThreadError("page, per_page and messages are integers") from None
         if status not in (None, "", "open", "closed"):
             raise ThreadError("status is open or closed")
         mark = self.stamp()

@@ -294,6 +294,42 @@ def test_history_lists_every_sessions_threads(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_history_carries_the_per_thread_message_count(tmp_path):
+    """claunch-8aw16.4: the feed draws a few messages per thread and reads the
+    rest on demand, so ``GET /api/threads/history?messages=N`` carries N per
+    thread plus how many it left out (``omitted``) and how many one thread
+    read can still add (``more``). The store layer is measured by
+    tests/test_threads_store.py T8; this is the route's own pass-through."""
+    async def scenario(req, mgr):
+        long = (await req("POST", "/api/threads", {"to": "s1", "title": "long", "text": "m0"}))["thread"]["id"]
+        short = (await req("POST", "/api/threads", {"session": "s2", "title": "short", "text": "x0"}))["thread"]["id"]
+        for i in range(1, 5):
+            await req("POST", f"/api/threads/{long}/messages", {"session": "s1", "text": f"m{i}"})
+
+        h = await req("GET", "/api/threads/history?messages=2")
+        by_id = {t["id"]: t for t in h["threads"]}
+        t = by_id[long]
+        assert [m["body"] for m in t["messages"]] == ["m3", "m4"], "the newest N, in reading order"
+        assert t["total_messages"] == 5
+        assert t["omitted"] == 3
+        assert t["more"] == 3, "one thread read can still add up to HISTORY_MESSAGES"
+        u = by_id[short]
+        assert [m["body"] for m in u["messages"]] == ["x0"]
+        assert (u["omitted"], u["more"], u["total_messages"]) == (0, 0, 1)
+
+        # Without messages= the answer keeps the preview, and a thread shorter
+        # than it loses nothing.
+        h = await req("GET", "/api/threads/history")
+        t = {x["id"]: x for x in h["threads"]}[long]
+        assert len(t["messages"]) == 5 and t["omitted"] == 0
+        assert t["more"] == 0, "the whole conversation is in the answer"
+
+        res = await req("GET", "/api/threads/history?messages=abc", status=400)
+        assert "messages" in res["error"], "the refusal names the field it read: " + res["error"]
+        assert mgr.sessions["s2"].delivered == []   # reading the history types nothing
+    run(tmp_path, scenario)
+
+
 def test_index_lists_threads_without_messages_grouped_by_session(tmp_path, monkeypatch):
     clock = iter(f"2026-10-15T10:{m:02d}:00+00:00" for m in range(60))
     monkeypatch.setattr(S, "_now", lambda: next(clock))
