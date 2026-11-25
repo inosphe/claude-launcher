@@ -496,6 +496,45 @@ function buildModel(data, rels, opts) {
     r.spawnAt = sp != null && sp >= t0 ? sp : null;
     r.spawnBefore = r.spawnAt == null;
   }
+  // thin rows with nothing in the range that asks for attention -- no
+  // open wait, no irreversible approval on it, no reference drawn to or
+  // from it -- and no row of their own hanging under them fold, per
+  // parent, into one row (claunch-5cijd.26 SCOPE ADD 2, th-8ee12f
+  // m-38f167df); a parent in opts.expanded keeps them apart. A single such
+  // child keeps its own row: a fold of one is no shorter.
+  const expanded = (opts && opts.expanded) || new Set();
+  const noted = new Set();
+  for (const d of decisions) {
+    const [a, z] = span0(d);
+    if (d.session && !d.t_close && a != null && a <= until && z >= since) noted.add(d.session);
+  }
+  for (const e of events) {
+    if (classify(e) !== "irreversible") continue;
+    if (e.session) noted.add(e.session);
+    for (const s of thin) if ((e.ref || "").includes(s) || (e.refs || []).some((x) => x.endsWith(`:${s}`))) noted.add(s);
+  }
+  for (const rf of refs) { noted.add(rf.from); noted.add(rf.to); }
+  const under = new Set([...rowMap.values()].map((r) => r.parent).filter(Boolean));
+  const foldable = new Map();
+  for (const r of rowMap.values()) {
+    if (!r.thin || !r.parent || noted.has(r.session) || under.has(r.session)) continue;
+    if (!foldable.has(r.parent)) foldable.set(r.parent, []);
+    foldable.get(r.parent).push(r);
+  }
+  const foldOf = new Map();
+  const foldGroups = [];
+  for (const [p, kids] of foldable) {
+    if (kids.length < 2) continue;
+    const open = expanded.has(p);
+    foldGroups.push({ parent: p, n: kids.length, expanded: open, sessions: kids.map((k) => k.session).sort() });
+    if (open) { for (const k of kids) k.foldParent = p; continue; }
+    kids.sort((a, b) => a.bx - b.bx || (a.session < b.session ? -1 : 1));
+    const f = { session: `fold:${p}`, fold: true, thin: true, nodes: [], parent: p, members: kids, first: null, last: null,
+      fx: Math.min(...kids.map((k) => k.fx)), bx: kids[0].bx, lastAt: Math.max(...kids.map((k) => k.lastAt)),
+      x1: Math.max(...kids.map((k) => k.exitX || k.x1)), exit: null, spawnAt: null, spawnBefore: false };
+    for (const k of kids) { rowMap.delete(k.session); foldOf.set(k.session, f); }
+    rowMap.set(f.session, f);
+  }
   // a row starts at its fork and reaches back to its children's forks; a
   // child seen before its parent's fork moves that fork back to it (a
   // subtree is never older than the curve it hangs from)
@@ -525,6 +564,7 @@ function buildModel(data, rels, opts) {
       let lim = Infinity;
       for (let k = p.k + 1; k < r.k; k++) lim = Math.min(lim, rows[k].x0);
       if (r.bx + FORK_DX > lim) { r.bx = lim - FORK_DX; r.x0 = Math.min(r.x0, r.bx); r.spawnAt = null; moved = true; }
+      if (r.fold) for (const k of r.members) if (k.bx + FORK_DX > lim) { k.bx = lim - FORK_DX; k.spawnAt = null; }
       if (p.x0 > r.bx) {
         p.x0 = r.bx;
         if (p.parent && p.bx > p.x0) { p.bx = p.x0; p.spawnAt = null; }
@@ -559,10 +599,16 @@ function buildModel(data, rels, opts) {
     for (const s of axis.segs) if (px <= s.x1) return s.a + ((px - s.x0) / Math.max(1e-9, s.x1 - s.x0)) * (s.b - s.a);
     return until;
   };
-  for (const r of rows) {
+  const statesOf = (r) => {
     const ta = tOfX(Math.max(LEFT_PAD, r.x0)), tb = Math.max(r.lastAt, ta + 1);
-    r.states = laneStates(ta, tb, waitsOf(r.session), actsOf(r.session)).map((p) => ({
+    return laneStates(ta, tb, waitsOf(r.session), actsOf(r.session)).map((p) => ({
       ...p, x0: Math.max(r.x0, xOf(p.t0)), x1: Math.min(r.x1, xOf(p.t1)) }));
+  };
+  // a fold row has no line of its own: each child's fork and line are
+  // drawn on it, one over the other
+  for (const r of rows) {
+    r.states = r.fold ? [] : statesOf(r);
+    if (r.fold) for (const k of r.members) { k.x0 = k.bx; k.y = r.y; k.states = statesOf(k); }
   }
 
   // the sessions with no row, listed under the picture
@@ -570,8 +616,9 @@ function buildModel(data, rels, opts) {
 
   // marks on a row: waits it opened, the reference edges with an end on it
   const marks = [];
+  const rowOf = (s) => by.get(s) || foldOf.get(s);
   for (const d of decisions) {
-    const r = by.get(d.session);
+    const r = rowOf(d.session);
     const [a, z] = span0(d);
     if (!r || a == null || a < since) continue;
     if (d.t_close && z - a < BUSY_GAP) continue;
@@ -645,7 +692,7 @@ function buildModel(data, rels, opts) {
     pathMax, pathShown, moves, pxPerMin: axis.pxPerSec * 60, axisX: [LEFT_PAD, axis.end], order, rows, nodes: shown, path, marks, ticks, gaps: gapMarks, width, height,
     visited: [...visited], priorWaits, priorSessions: priorBy.size, events: person.length,
     refs: refCount, crossings: crossings(rows),
-    folded: [...others].sort(), openWaits, relCounts, unresolved,
+    folded: [...others].sort(), foldGroups, openWaits, relCounts, unresolved,
   };
 }
 
@@ -687,9 +734,20 @@ const textW = (t) => [...String(t)].reduce((a, c) => a + (c.charCodeAt(0) > 0x2e
 
 function renderNames(m) {
   const out = [`<svg class="names" xmlns="http://www.w3.org/2000/svg" width="${NAME_W}" height="${m.height}" viewBox="0 0 ${NAME_W} ${m.height}">`];
+  // the fold button (SCOPE ADD 2): ▸ on a fold row opens its parent's
+  // children, ▾ on an opened parent's row folds them again
+  const opened = new Set((m.foldGroups || []).filter((g) => g.expanded).map((g) => g.parent));
+  const btn = (parent, open, y) => `<text class="fold-btn" data-fold="${esc(parent)}" role="button" tabindex="0" aria-expanded="${open}" aria-label="${open ? "자식 행 접기" : "자식 행 펼치기"}" x="${NAME_W - 16}" y="${y}">${open ? "▾" : "▸"}</text>`;
   for (const r of m.rows) {
-    const name = `${" ".repeat(r.depth * 2)}${trunc(r.session, 18 - Math.min(8, r.depth * 2))}`;
+    const pad = " ".repeat(r.depth * 2);
+    if (r.fold) {
+      out.push(`<text class="lane-name thin fold" data-session="${esc(r.session)}" data-parent="${esc(r.parent)}" x="8" y="${r.y + 4}"${tipAttr("fold", { session: r.session, parent: r.parent, members: r.members.map((k) => k.session) })}>${esc(`${pad}+${r.members.length}개 자식`)}</text>`);
+      out.push(btn(r.parent, false, r.y + 4));
+      continue;
+    }
+    const name = `${pad}${trunc(r.session, 18 - Math.min(8, r.depth * 2))}`;
     out.push(`<text class="lane-name${r.thin ? " thin" : ""}" data-session="${esc(r.session)}" x="8" y="${r.y + 4}"${tipAttr("session", { session: r.session, parent: r.parent || "" })}>${esc(name)}</text>`);
+    if (opened.has(r.session)) out.push(btn(r.session, true, r.y + 4));
   }
   out.push("</svg>");
   return out.join("");
@@ -718,7 +776,21 @@ function renderTree(m) {
   // rows: a fork curve off the parent row, then the line kinds
   const by = new Map(m.rows.map((r) => [r.session, r]));
   for (const r of m.rows) {
-    out.push(`<g class="branch${r.thin ? " thin" : ""}" data-session="${esc(r.session)}" data-k="${r.k}" data-parent="${esc(r.parent || "")}">`);
+    out.push(`<g class="branch${r.thin ? " thin" : ""}${r.fold ? " fold" : ""}" data-session="${esc(r.session)}" data-k="${r.k}" data-parent="${esc(r.parent || "")}">`);
+    if (r.fold) {
+      const p = by.get(r.parent);
+      for (const k of r.members) {
+        out.push(`<path class="fork" data-child="${esc(k.session)}" d="M${fmtN(k.bx)},${p.y} C${fmtN(k.bx + FORK_DX / 2)},${p.y} ${fmtN(k.bx + FORK_DX / 2)},${r.y} ${fmtN(k.bx + FORK_DX)},${r.y}"${tipAttr("life", { what: "spawn", at: k.spawnAt || null, before: !!k.spawnBefore, parent: r.parent, child: k.session })}/>`);
+        for (const q of k.states) {
+          const x0 = Math.max(q.x0, k.bx + FORK_DX);
+          if (q.x1 - x0 < 0.5) continue;
+          out.push(`<line class="st st-${q.state}" data-state="${q.state}" data-child="${esc(k.session)}" x1="${fmtN(x0)}" y1="${r.y}" x2="${fmtN(q.x1)}" y2="${r.y}"${STATE_DASH[q.state] ? ` stroke-dasharray="${STATE_DASH[q.state]}"` : ""}/>`);
+        }
+        if (k.exit) out.push(`<line class="exit" data-session="${esc(k.session)}" x1="${fmtN(k.exitX)}" y1="${r.y - 8}" x2="${fmtN(k.exitX)}" y2="${r.y + 8}"${tipAttr("life", { what: "exit", at: k.exit, child: k.session })}/>`);
+      }
+      out.push("</g>");
+      continue;
+    }
     if (r.parent) {
       const p = by.get(r.parent);
       out.push(`<path class="fork" d="M${fmtN(r.bx)},${p.y} C${fmtN(r.bx + FORK_DX / 2)},${p.y} ${fmtN(r.bx + FORK_DX / 2)},${r.y} ${fmtN(r.bx + FORK_DX)},${r.y}"${tipAttr("life", { what: "spawn", at: r.spawnAt || null, before: !!r.spawnBefore, parent: r.parent, child: r.session })}/>`);
@@ -989,6 +1061,9 @@ const TIP_RENDER = {
   life: (d) => (d.what === "exit"
     ? tipHeadHtml("life", "세션 종료", sessLink(d.child)) + tipDl([["시각", d.at != null ? hhmm(d.at) : ""]])
     : tipHeadHtml("life", "spawn", `${d.parent ? `${sessLink(d.parent)} → ` : ""}${sessLink(d.child)}`) + tipDl([["시각", d.at != null ? hhmm(d.at) : d.before ? "범위 시작 전 spawn" : ""], ["부모", { html: sessLink(d.parent) }], ["자식", { html: sessLink(d.child) }]])),
+  fold: (d) => tipHeadHtml("fold", "접힌 자식", `${sessLink(d.parent)}의 자식 ${d.members.length}개`)
+    + tipList(d.members, (s) => sessLink(s))
+    + `<p class="tip-none">이 범위에 열린 대기·되돌릴 수 없는 승인·표시 중인 참조가 없는 자식을 한 줄로 접었습니다. ▸로 펼칩니다.</p>`,
   gap: (d) => tipHead("gap", "공백", span(d.len)) + tipDl([["구간", `${hhmm(d.a)}–${hhmm(d.b)}`]])
     + `<p class="tip-none">${IDLE_GAP / 60}분 넘게 주의 사건이 없던 구간을 접었습니다.</p>`,
   group: (mk) => tipHead("group", "겹친 표식", `${mk.n}건`)
@@ -1119,7 +1194,7 @@ const LG_SEL = {
   work: ".st-work", wait: ".st-wait", idle: ".st-idle",
   attn: "path.attn",
   read: ".nd-read", change: ".nd-change", irrev: ".nd-irrev, .lbl-irreversible",
-  exit: ".exit", fork: ".fork", thin: ".branch.thin, .lane-name.thin", gap: ".gap",
+  exit: ".exit", fork: ".fork", thin: ".branch.thin, .lane-name.thin", fold: ".branch.fold, .lane-name.fold, .fold-btn", gap: ".gap",
   "wait-mark": ".mark.mk-wait", "ref-code": ".ref-code", "ref-model": ".ref-model",
 };
 const lg = { timer: 0, key: null };
@@ -1150,6 +1225,7 @@ function legendHtml(m, rels) {
     `<span class="lg" data-lg="exit"><svg width="10" height="14" aria-hidden="true"><line class="exit" x1="5" y1="1" x2="5" y2="13"/></svg>세션 종료</span>`,
     `<span class="lg" data-lg="fork"><svg width="22" height="16" aria-hidden="true"><path class="fork" d="M2,3 C10,3 10,14 20,14"/></svg>spawn(부모 행에서 갈라짐, 보라)</span>`,
     `<span class="lg" data-lg="thin"><svg width="38" height="12" aria-hidden="true"><line class="st st-work thin-sample" x1="2" y1="6" x2="36" y2="6"/></svg>얇은 행: 주의 경로가 지나지 않은 세션</span>`,
+    `<span class="lg" data-lg="fold">▸ +N개 자식: 대기·승인·참조가 없는 얇은 행을 부모별로 접은 줄(▸ 펼침, ▾ 접기)</span>`,
     `<span class="lg" data-lg="gap"><svg width="14" height="14" aria-hidden="true"><rect class="gap-sample" x="4" y="1" width="6" height="12"/></svg>${IDLE_GAP / 60}분 넘는 공백(접음)</span>`,
     `<span class="lg" data-lg="scale">가로: 범위 ${m.hours}시간 선형(분당 ${fmtN(m.pxPerMin)}px)</span>`,
     `<span class="lg" data-lg="wait-mark"><svg width="10" height="16" aria-hidden="true"><line class="mk-wait" x1="5" y1="1" x2="5" y2="15" stroke-dasharray="3 2"/></svg>이 기간에 열린 대기</span>`,
@@ -1167,16 +1243,17 @@ function legendHtml(m, rels) {
 /* ------------------------------------------------------------------ */
 /* loading                                                            */
 /* ------------------------------------------------------------------ */
-const st = { busy: 0, data: null, model: null, rels: new Set(DEFAULT_RELS), range: null, error: "" };
+const st = { busy: 0, data: null, model: null, rels: new Set(DEFAULT_RELS), range: null, error: "", expanded: new Set() };
 const STORE = "claunch.ctxsum.path";
 try {
   const saved = JSON.parse(localStorage.getItem(STORE) || "null");
   if (saved && Array.isArray(saved.rels)) st.rels = new Set(saved.rels);
   if (saved && saved.range) st.range = saved.range;
+  if (saved && Array.isArray(saved.expanded)) st.expanded = new Set(saved.expanded);
 } catch { /* storage off */ }
 /* the page's choices, kept for the next visit; the page works without */
 function save() {
-  try { localStorage.setItem(STORE, JSON.stringify({ rels: [...st.rels], range: st.range })); } catch { /* storage off */ }
+  try { localStorage.setItem(STORE, JSON.stringify({ rels: [...st.rels], range: st.range, expanded: [...st.expanded] })); } catch { /* storage off */ }
 }
 
 let relogging = null;
@@ -1308,7 +1385,7 @@ function draw() {
   const fit = (wrap && wrap.clientWidth ? wrap.clientWidth : 1000) - NAME_W - LEFT_PAD - RIGHT - 4;
   const pm = Number(env.params().get("pathmax"));
   const m = buildModel(st.data, [...st.rels], { order: order === "attention" ? "attention" : CHILD_ORDER, width: fit,
-    pathMaxHours: pm > 0 ? pm : PATH_MAX_HOURS });
+    pathMaxHours: pm > 0 ? pm : PATH_MAX_HOURS, expanded: st.expanded });
   st.model = m;
   $("#ap-ranges").innerHTML = rangesHtml();
   $("#ap-day").textContent = `${mmdd(m.since)} ${hhmm(m.since)} – ${mmdd(m.until)} ${hhmm(m.until)}`;
@@ -1584,6 +1661,25 @@ function wire(signal) {
     if (!it || (e.relatedTarget && it.contains(e.relatedTarget))) return;
     clearTimeout(lg.timer);
     if (lg.key) lgApply(null);
+  });
+  // the fold buttons (SCOPE ADD 2): the opened parents are kept
+  const fold = (b) => {
+    const p = b.dataset.fold;
+    if (st.expanded.has(p)) st.expanded.delete(p); else st.expanded.add(p);
+    save();
+    if (st.data) draw();
+    const again = [...env.root.querySelectorAll(".fold-btn")].find((x) => x.dataset.fold === p);
+    if (again) again.focus();
+  };
+  on(env.listen, "click", (e) => {
+    const b = e.target.closest && e.target.closest(".fold-btn");
+    if (b) fold(b);
+  });
+  on(env.listen, "keydown", (e) => {
+    const b = e.target.closest && e.target.closest(".fold-btn");
+    if (!b || (e.key !== "Enter" && e.key !== " ")) return;
+    e.preventDefault();
+    fold(b);
   });
   // the open waits list's links (the tooltip's are taken on the tooltip)
   on(env.listen, "click", tipFollow);

@@ -27,7 +27,12 @@
      7. a read that cannot be whole says so: a second holding more than PAGE
         events (read again from that second, then skipped), an edge span
         still full at EDGE_SPLIT_MIN seconds (the span is halved down to it);
-     8. the legend, the waits column, the rels, the unresolved tally. */
+     8. the legend, the waits column, the rels, the unresolved tally;
+     9. thin rows with no open wait, irreversible approval or drawn
+        reference and no row under them fold, per parent, into one row
+        (+N개 자식, each child's fork and line drawn on it, a tooltip listing
+        them); ▸ opens a parent's, ▾ folds them again, the opened parents
+        kept in localStorage (claunch-5cijd.26 SCOPE ADD 2). */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -91,6 +96,22 @@ const TIMELINE = {
   ],
 };
 
+// 9. p visited; k1, k2 quiet children (fold), k3 with an open wait, k4
+// with a drawn reference, k5 with a child k6 of its own
+const F0 = NOW - 1800;
+const FOLD = {
+  events: [
+    ev(F0, "session.open", "p"),
+    ...["k1", "k2", "k3", "k4", "k5"].map((s, i) => ev(F0 + 60 + 30 * i, "session.spawn", s, { refs: ["parent:p"] })),
+    ev(F0 + 400, "session.spawn", "k6", { refs: ["parent:k5"] }),
+    ev(F0 + 600, "session.exit", "k1"), ev(F0 + 700, "session.exit", "k2"),
+    ev(F0 + 900, "session.open", "p"),
+  ],
+  edges: [{ at: F0 + 500, from: "session:k4", rel: "blocks", to: "session:p", src: "code", conf: null }],
+  timeline: { sessions: {}, events: [], spans: [],
+    decisions: [{ key: "d-k3", session: "k3", source: "ask", t: iso(F0 + 200), t_close: null, state: "open", title: "k3의 질문" }] },
+};
+
 let mode = "base";
 const log = [];
 const server = http.createServer((req, res) => {
@@ -106,15 +127,17 @@ const server = http.createServer((req, res) => {
         // a page all of one second: the page cannot move past it by `at`
         return json({ events: Array.from({ length: limit }, (_, k) => ({ ...EVENTS[2], id: 100000 + k })), truncated: true });
       }
+      if (mode === "fold") return json({ since, until, events: FOLD.events.filter((e) => e.at >= since && e.at <= until), truncated: false });
       const rows = (mode === "empty" ? [] : mode === "one" ? [ev(NOW - 1800, "session.open", "a")] : EVENTS).filter((e) => e.at >= since && e.at <= until);
       return json({ since, until, events: rows.slice(0, limit), truncated: rows.length > limit });
     }
     if (p === "/api/refgraph/edges") {
       if (mode === "trunc") return json({ edges: Array.from({ length: limit }, () => ({ at: since, from: "issue:x", rel: "blocks", to: "issue:y", src: "code" })), nodes: {}, owners: {} });
+      if (mode === "fold") return json({ edges: FOLD.edges, nodes: {}, owners: {} });
       return json({ edges: EDGES.filter((e) => e.at >= since && e.at <= until), nodes: {}, owners: {} });
     }
     if (p === "/api/refgraph/stats") return json(STATS);
-    if (p === "/api/timeline/view") return json(TIMELINE);
+    if (p === "/api/timeline/view") return json(mode === "fold" ? FOLD.timeline : TIMELINE);
     res.writeHead(404); res.end("{}"); return;
   }
   const file = p.startsWith("/static/") ? path.join(root, p.slice("/static/".length)) : null;
@@ -430,6 +453,45 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
       }
       await page.close();
     }
+    mode = "base";
+
+    // 9. folding the quiet thin rows (SCOPE ADD 2)
+    mode = "fold";
+    const rowsNow = () => page.evaluate(() => window.attnPath.st.model.rows.map((r) => [r.session, r.parent, !!r.thin, !!r.fold, r.fold ? r.members.map((k) => k.session) : null]));
+    page = await open(ctx, "?range=1");
+    let R = await rowsNow();
+    const fr = R.find((r) => r[3]);
+    assert.deepEqual(fr, ["fold:p", "p", true, true, ["k1", "k2"]], "k1, k2 fold into one row under p");
+    assert.deepEqual(R.filter((r) => r[2] && !r[3]).map((r) => r[0]).sort(), ["k3", "k4", "k5", "k6"],
+      "an open wait (k3), a drawn reference (k4), a row under it (k5) and a lone child (k6) keep their own rows");
+    assert.equal(R.length, 6, "p, the fold row, k3..k6");
+    assert.deepEqual(await page.evaluate(() => window.attnPath.st.model.foldGroups), [{ parent: "p", n: 2, expanded: false, sessions: ["k1", "k2"] }]);
+    assert.equal(await page.$eval('svg.names text.lane-name.fold[data-parent="p"]', (e) => e.textContent.trim()), "+2개 자식");
+    assert.equal(await page.$eval('svg.names .fold-btn[data-fold="p"]', (e) => [e.textContent, e.getAttribute("aria-expanded")].join()), "▸,false");
+    assert.deepEqual(await page.$$eval('g.branch.fold[data-session="fold:p"] path.fork', (els) => els.map((e) => e.dataset.child)), ["k1", "k2"], "each child's fork on the fold row");
+    assert.equal(await page.$$eval('g.branch.fold[data-session="fold:p"] line.exit', (els) => els.length), 2, "and each child's exit");
+    await page.focus('svg.names text.lane-name.fold');
+    await page.waitForSelector("#ap-tip:not([hidden])");
+    const ftip = await page.$eval("#ap-tip", (e) => [e.textContent, [...e.querySelectorAll("a")].map((a) => a.getAttribute("href"))]);
+    assert.match(ftip[0], /접힌 자식[\s\S]*자식 2개[\s\S]*k1[\s\S]*k2/);
+    assert.ok(ftip[1].some((h) => /#\/s\/k1$/.test(h)) && ftip[1].some((h) => /#\/s\/k2$/.test(h)), "the tooltip links each child");
+    await page.keyboard.press("Escape");
+    // ▸ opens: k1, k2 thin rows of their own, ▾ on p, the choice kept
+    await page.click('svg.names .fold-btn[data-fold="p"]');
+    R = await rowsNow();
+    assert.equal(R.filter((r) => r[3]).length, 0, "no fold row once opened");
+    assert.deepEqual(R.filter((r) => r[2]).map((r) => r[0]).sort(), ["k1", "k2", "k3", "k4", "k5", "k6"]);
+    assert.equal(await page.$eval('svg.names .fold-btn[data-fold="p"]', (e) => [e.textContent, e.getAttribute("aria-expanded")].join()), "▾,true");
+    assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("claunch.ctxsum.path"))).expanded, ["p"]);
+    await page.close();
+    page = await open(ctx, "?range=1");
+    assert.equal((await rowsNow()).filter((r) => r[3]).length, 0, "opened on the next visit too");
+    // ▾ (by keyboard) folds them again
+    await page.focus('svg.names .fold-btn[data-fold="p"]');
+    await page.keyboard.press("Enter");
+    assert.deepEqual((await rowsNow()).find((r) => r[3]), ["fold:p", "p", true, true, ["k1", "k2"]]);
+    assert.deepEqual(JSON.parse(await page.evaluate(() => localStorage.getItem("claunch.ctxsum.path"))).expanded, []);
+    await page.close();
     mode = "base";
     await ctx.close();
 

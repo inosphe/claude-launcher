@@ -188,3 +188,6 @@
 .ap-tip .tip-list { list-style: none; margin: 4px 0 0; padding: 0; }
 .ap-tip .tip-list li { padding: 1px 0; }
 .ap-tip .tip-foot { margin-top: 6px; font-size: 10px; color: var(--faint, #737b89); }
+.fold-btn { fill: var(--muted); font-size: 11px; cursor: pointer; user-select: none; }
+.fold-btn:hover, .fold-btn:focus { fill: var(--text); outline: none; }
+.lane-name.fold { font-style: italic; }
