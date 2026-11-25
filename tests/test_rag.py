@@ -1381,7 +1381,7 @@ def test_rerank_budget_is_rerank_top_not_the_page_size(tmp_path, repo):
     asyncio.run(run())
 
 
-def test_query_vector_is_reused_across_repeats_of_the_same_query(tmp_path, repo):
+def test_query_vector_is_reused_across_repeats_of_the_same_query(tmp_path, repo, monkeypatch):
     """The same query text under the same endpoint and model embeds once.
 
     Embedding the query was measured at 6.6 s of a 29.7 s search, and a search
@@ -1410,6 +1410,10 @@ def test_query_vector_is_reused_across_repeats_of_the_same_query(tmp_path, repo)
             third = await svc.search("beads", "relay", root=repo, limit=1, rerank=False)
             assert third["timing"]["embed_cached"] is False
             # The cache holds at most QUERY_CACHE entries, oldest dropped first.
+            # A small cap keeps the eviction under test without 69 searches
+            # (64 + 5 took 1.7 s of this test, claunch-z0kiz); the service
+            # reads the module constant at each insert.
+            monkeypatch.setattr(rag, "QUERY_CACHE", 4)
             for n in range(rag.QUERY_CACHE + 5):
                 await svc.search("beads", "q%d" % n, root=repo, limit=1, rerank=False)
             assert len(svc._qvecs) == rag.QUERY_CACHE
