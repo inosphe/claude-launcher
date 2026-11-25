@@ -1324,6 +1324,12 @@ def main(argv=None) -> int:
     # hand, a predecessor on older code). After the manifest, which can move
     # the launcher home the profile-home check is measured against.
     scrubbed = session_env.scrub_in_place()
+    # One process, many sessions from here on (claunch-2tt2r.1): an MCP call
+    # forwarded to this daemon reads its caller from the request, and an
+    # unbound read inside a call raises instead of answering the daemon's own
+    # environment (request_context).
+    from .. import request_context
+    request_context.set_mode(request_context.DAEMON)
     # Nor its directory (claunch-2yiij.1): spawn_daemon starts the daemon in
     # daemon_client.daemon_cwd(), and a start that did not go through it is
     # moved there before anything reads os.getcwd().

@@ -584,6 +584,9 @@ def build_auth_middleware(token: str, cookie_sessions):
             return await handler(request)
         auth = request.headers.get("Authorization", "")
         if auth.startswith("Bearer ") and _token_eq(auth[7:], token):
+            refusal = actors.mcp_call_refusal(request.headers)
+            if refusal:
+                return json_error(403, refusal)
             request[actors.AUTH_VIA_KEY] = actors.AUTH_BEARER
             return await handler(request)
         cookie = request.cookies.get(cookie_key)
@@ -1034,6 +1037,12 @@ def build_app(
     # Workspace knowledge records: decisions, vision, needs (claunch-269q1).
     from . import knowledge_api
     knowledge_api.install(app)
+    # Forwarded MCP tool calls (daemon/mcp_endpoint.py, claunch-2tt2r.1): the
+    # stdio proxy sends mcp_forward.FORWARD here. A session's snapshots and
+    # connections go when it exits.
+    from . import mcp_endpoint
+    _mcp = mcp_endpoint.install(app)
+    manager.exit_hooks.append(lambda s: _mcp.forget_session(s.sdef.name))
     from . import retrospection_api
     retrospection_api.install(app)
     # Fleet read of session faults (daemon/session_fault_api.py,

@@ -39,6 +39,13 @@ from typing import Any, Mapping, Optional
 from claude_launcher import request_context
 
 HEADER = "X-Claunch-Actor"
+#: Sent by ``daemon_client`` on a request made from inside a forwarded MCP
+#: call (``request_context.in_call_scope``, daemon/mcp_endpoint.py). Such a
+#: request is the daemon acting for a session, so it must declare that
+#: session: without :data:`HEADER` it would be read as a person's shell
+#: (``from_request``) and get a person's authority. The auth middleware
+#: refuses it instead (A7 (d), claunch-2tt2r.1).
+MCP_CALL_HEADER = "X-Claunch-Mcp-Call"
 
 USER = "user"
 AGENT = "agent"
@@ -104,6 +111,20 @@ def env_header(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
     shell this is, or nothing (a person's own shell)."""
     session = ((env if env is not None else request_context.environ_view()).get("CLAUNCH_SESSION") or "").strip()
     return header_value(AGENT, session) if session else None
+
+
+def mcp_call_refusal(headers) -> Optional[str]:
+    """Why a request from inside a forwarded MCP call is refused, or None.
+
+    It must declare an agent actor with a session name; anything else would
+    be judged as the user (no header) or as the daemon's own machinery."""
+    if not (headers.get(MCP_CALL_HEADER) or "").strip():
+        return None
+    declared = parse_header(headers.get(HEADER))
+    if declared is None or declared["kind"] != AGENT or not declared.get("name"):
+        return (f"a request from inside an MCP call must declare its session in {HEADER} "
+                f"(agent:<session>); refused rather than judged as the user")
+    return None
 
 
 def from_request(request) -> dict:

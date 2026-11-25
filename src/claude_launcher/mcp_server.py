@@ -149,4 +149,6 @@ def serve() -> int:
 
             print(f"claunch mcp: {TOOLS_ENV} names unknown tool(s): {', '.join(unknown)}",
                   file=sys.stderr)
-    return SERVER.serve()
+    from . import mcp_proxy
+
+    return SERVER.serve(proxy=mcp_proxy.Proxy())

@@ -3625,10 +3625,13 @@ def shell_command(command: Any) -> Tuple[Any, bool]:
     as it already does. ``CLAUNCH_CFLOW_SHELL`` overrides the choice: one of
     ``cmd``, ``cmd.exe``, ``default``, ``platform`` keeps the platform shell;
     anything else is a shell to run instead of ``bash``, on every platform.
+    The variable is read from the caller (:func:`request_context.getenv`).
     """
     if not isinstance(command, str):
         return command, False
-    override = (os.environ.get(SHELL_ENV) or "").strip()  # mcp-env: process-global verify shell override, one value per process
+    # The caller's value: a session sets it for its own verify commands, so in
+    # the daemon it comes from the request, not from the daemon's environment.
+    override = (request_context.getenv(SHELL_ENV) or "").strip()
     if override.lower() in _PLATFORM_SHELLS:
         return command, True
     if override:

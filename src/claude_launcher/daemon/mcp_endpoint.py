@@ -1,0 +1,387 @@
+"""The daemon end of forwarded MCP tool calls (claunch-2tt2r.1, stage 2).
+
+``claunch mcp`` (the stdio server Claude Code spawns per session) sends the
+tools in :data:`mcp_forward.FORWARD` here instead of running them itself. One
+call is one envelope::
+
+    POST /api/mcp/call  {protocol, session, token, connection_id, env_id,
+                         cwd, call_id, msg}
+
+``msg`` is the JSON-RPC ``tools/call`` request as the host sent it, and the
+answer is the JSON-RPC response the stdio server would have written. The
+envelope is checked in this order, and a refused one runs nothing:
+
+1. ``protocol`` in :data:`mcp_forward.SUPPORTED` -- else 409 ``protocol``.
+2. ``token`` is ``session``'s (:func:`mcp_forward.token_matches`) -- else
+   403. The token stops attribution errors, not deliberate impersonation
+   (see :mod:`claude_launcher.mcp_forward`).
+3. the tool is in :data:`mcp_forward.FORWARD` -- else 400 ``not-forwarded``.
+4. ``env_id`` names a snapshot this ``session`` uploaded (``POST
+   /api/mcp/env``) -- else 409 ``env``, the same answer for a snapshot that
+   does not exist and one that belongs to another session.
+5. the snapshot's launcher home and instance match the daemon's
+   (:func:`mcp_forward.instance_mismatch`) -- else 409 ``instance``.
+
+The proxy answers 403 and every 409 by running the call locally, as it
+would have before stage 2.
+
+The call runs on a pool of its own (:data:`pool_size`; ``min(32, cores + 4)``
+as in 397do DESIGN section 3) inside
+:func:`request_context.call_scope` and :func:`request_context.bind` with
+the caller's session, cwd and environment snapshot. At most
+:data:`PER_SESSION` calls of one session run at once; a further call waits
+for a slot on the loop, up to :data:`QUEUE_TIMEOUT` seconds, without holding
+a worker. An exception outside the tools' own error types is answered as
+JSON-RPC ``-32603`` and written to the session's ``mcp-server.log``. The
+daemon keeps running; in the stdio server the same exception ends the
+process (``mcp_rpc.Server.serve``).
+
+Connections: the proxy posts a heartbeat (``POST /api/mcp/beat``) every
+:data:`mcp_forward.HEARTBEAT_INTERVAL` seconds while it has forwarded
+anything, and ``POST /api/mcp/close`` when its stdin closes. A connection
+with no heartbeat for :data:`mcp_forward.HEARTBEAT_GRACE` seconds is treated
+as gone: every call it has in flight gets its cancel event set
+(``mcp_rpc.cancel_event``), the same signal a host's
+``notifications/cancelled`` gives. When a session has no connection left,
+its snapshots are discarded.
+
+Environment snapshots (397do DESIGN ADDENDUM A6) are kept in memory only,
+keyed ``(session, sha256)``. No log line, error text or answer of this
+module carries a snapshot's values or its variable names; a snapshot is
+named by the first 8 characters of its key at most.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Callable, Dict, Mapping, Optional, Set, Tuple
+
+from .. import mcp_forward, request_context
+
+log = logging.getLogger(__name__)
+
+#: Calls of one session that run at once; further calls wait for a slot.
+PER_SESSION = 4
+#: Seconds a call waits for its session's slot before it is refused (503).
+QUEUE_TIMEOUT = 30.0
+#: Snapshots one session may hold at once; the oldest goes first.
+MAX_SNAPSHOTS_PER_SESSION = 8
+
+
+def pool_size(configured: int = 0) -> int:
+    """Workers for the MCP pool: ``configured``, else cores + 4 up to 32."""
+    if configured and configured > 0:
+        return int(configured)
+    return min(32, (os.cpu_count() or 1) + 4)
+
+
+class EndpointError(Exception):
+    """An envelope this endpoint refuses. ``code`` is the proxy's cue."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+@dataclass
+class _Connection:
+    session: str
+    last_beat: float
+    calls: Dict[str, threading.Event] = field(default_factory=dict)
+
+
+class Endpoint:
+    """The state behind the routes: snapshots, connections, the pool.
+
+    ``key`` is the daemon's API token, from which session tokens are derived.
+    ``daemon_env`` answers the daemon's own environment for the instance
+    check (``os.environ`` in the daemon, a dict in tests). ``server`` returns
+    the merged MCP server; it is imported on first use, because importing
+    every tool module is not free and a daemon that is never sent a call
+    should not pay for it.
+    """
+
+    def __init__(self, key: str, *, daemon_env: Optional[Callable[[], Mapping[str, str]]] = None,
+                 server: Optional[Callable[[], object]] = None, workers: int = 0,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.key = key
+        self._daemon_env = daemon_env or (lambda: os.environ)  # mcp-env: process-global the daemon's own home and instance, compared against the caller's
+        self._server = server
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._snapshots: Dict[Tuple[str, str], Dict[str, str]] = {}
+        self._connections: Dict[str, _Connection] = {}
+        self._slots: Dict[str, asyncio.Semaphore] = {}
+        self.pool = ThreadPoolExecutor(max_workers=pool_size(workers), thread_name_prefix="mcp")
+
+    # ------------------------------------------------------------ checks
+    def _check(self, body: Mapping) -> str:
+        if not isinstance(body, Mapping):
+            raise EndpointError(400, "bad-request", "body must be a JSON object")
+        if body.get("protocol") not in mcp_forward.SUPPORTED:
+            raise EndpointError(409, "protocol",
+                                f"claunch mcp proxy protocol {body.get('protocol')!r} is not "
+                                f"supported by this daemon {list(mcp_forward.SUPPORTED)}")
+        session = str(body.get("session") or "").strip()
+        if not mcp_forward.token_matches(self.key, session, str(body.get("token") or "")):
+            # The token value is never repeated back, nor is the expected one.
+            raise EndpointError(403, "token", f"the MCP token does not belong to session {session!r}")
+        return session
+
+    # ------------------------------------------------------------ snapshots
+    def put_env(self, body: Mapping) -> dict:
+        session = self._check(body)
+        env = body.get("env")
+        if not isinstance(env, Mapping):
+            raise EndpointError(400, "bad-request", "env must be a JSON object")
+        env = mcp_forward.plain_env(env)
+        digest = mcp_forward.env_hash(env)
+        with self._lock:
+            mine = [k for k in self._snapshots if k[0] == session]
+            if (session, digest) not in self._snapshots and len(mine) >= MAX_SNAPSHOTS_PER_SESSION:
+                del self._snapshots[mine[0]]
+            self._snapshots[(session, digest)] = env
+        return {"env_id": digest}
+
+    def _env(self, session: str, env_id: str) -> Dict[str, str]:
+        with self._lock:
+            env = self._snapshots.get((session, env_id))
+        if env is None:
+            raise EndpointError(409, "env", f"environment snapshot {mcp_forward.short(env_id)!r} "
+                                            f"is not known for session {session!r}; upload it again")
+        return env
+
+    def snapshot_count(self, session: Optional[str] = None) -> int:
+        with self._lock:
+            return sum(1 for k in self._snapshots if session is None or k[0] == session)
+
+    # ------------------------------------------------------------ connections
+    def beat(self, body: Mapping) -> dict:
+        session = self._check(body)
+        conn = str(body.get("connection_id") or "")
+        if not conn:
+            raise EndpointError(400, "bad-request", "connection_id is required")
+        with self._lock:
+            entry = self._connections.get(conn)
+            if entry is None or entry.session != session:
+                entry = self._connections[conn] = _Connection(session, self._clock())
+            entry.last_beat = self._clock()
+        return {"ok": True}
+
+    def close(self, body: Mapping) -> dict:
+        session = self._check(body)
+        self._drop(str(body.get("connection_id") or ""), session)
+        return {"ok": True}
+
+    def cancel(self, body: Mapping) -> dict:
+        session = self._check(body)
+        conn = str(body.get("connection_id") or "")
+        call_id = str(body.get("call_id") or "")
+        with self._lock:
+            entry = self._connections.get(conn)
+            event = entry.calls.get(call_id) if entry and entry.session == session else None
+        if event is not None:
+            event.set()
+        return {"cancelled": event is not None}
+
+    def _drop(self, conn: str, session: str) -> None:
+        with self._lock:
+            entry = self._connections.get(conn)
+            if entry is None or entry.session != session:
+                return
+            del self._connections[conn]
+            events = list(entry.calls.values())
+            if not any(c.session == session for c in self._connections.values()):
+                for k in [k for k in self._snapshots if k[0] == session]:
+                    del self._snapshots[k]
+        for event in events:
+            event.set()
+
+    def sweep(self) -> int:
+        """Drop connections past the heartbeat grace; returns how many."""
+        now = self._clock()
+        with self._lock:
+            lapsed = [(c, e.session) for c, e in self._connections.items()
+                      if now - e.last_beat > mcp_forward.HEARTBEAT_GRACE]
+        for conn, session in lapsed:
+            self._drop(conn, session)
+        if lapsed:
+            log.info("mcp: %d connection(s) lapsed; their calls were cancelled", len(lapsed))
+        return len(lapsed)
+
+    def forget_session(self, session: str) -> None:
+        """The session ended: drop its connections and snapshots."""
+        with self._lock:
+            conns = [c for c, e in self._connections.items() if e.session == session]
+        for conn in conns:
+            self._drop(conn, session)
+        with self._lock:
+            for k in [k for k in self._snapshots if k[0] == session]:
+                del self._snapshots[k]
+
+    # ------------------------------------------------------------ calls
+    def prepare(self, body: Mapping) -> dict:
+        """Every check of a call, without running it. Returns the parts."""
+        session = self._check(body)
+        msg = body.get("msg")
+        if not isinstance(msg, Mapping) or msg.get("method") != "tools/call":
+            raise EndpointError(400, "bad-request", "msg must be a tools/call request")
+        tool = str((msg.get("params") or {}).get("name") or "")
+        if tool not in mcp_forward.FORWARD:
+            raise EndpointError(400, "not-forwarded", f"tool {tool!r} is not run by the daemon")
+        env = self._env(session, str(body.get("env_id") or ""))
+        mismatch = mcp_forward.instance_mismatch(env, self._daemon_env())
+        if mismatch:
+            raise EndpointError(409, "instance",
+                                "the caller's launcher home or daemon instance differs from this "
+                                f"daemon's ({', '.join(mismatch)}); run the call locally")
+        cwd = str(body.get("cwd") or "")
+        if not cwd:
+            raise EndpointError(400, "bad-request", "cwd is required")
+        return {"session": session, "cwd": cwd, "env": env, "msg": dict(msg), "tool": tool,
+                "connection_id": str(body.get("connection_id") or ""),
+                "call_id": str(body.get("call_id") or "")}
+
+    def run(self, call: Mapping) -> dict:
+        """Run one prepared call on this thread; returns the JSON-RPC response."""
+        from .. import mcp_rpc
+
+        cancel = threading.Event()
+        conn, call_id = call["connection_id"], call["call_id"]
+        with self._lock:
+            entry = self._connections.get(conn)
+            if entry is None or entry.session != call["session"]:
+                entry = self._connections[conn] = _Connection(call["session"], self._clock())
+            if call_id:
+                entry.calls[call_id] = cancel
+        ctx = request_context.RequestContext(session=call["session"], cwd=call["cwd"],
+                                             env=call["env"], connection_id=conn)
+        msg = call["msg"]
+        server = self._server() if self._server is not None else _merged_server()
+        try:
+            with request_context.call_scope(), request_context.bind(ctx):
+                mcp_rpc._current.cancel = cancel
+                mcp_rpc._current.progress = None
+                try:
+                    return server.handle(msg)
+                except BaseException:  # noqa: BLE001 -- one call's bug, not the daemon's
+                    mcp_rpc._record_crash(getattr(server, "name", "claunch"), msg)
+                    log.exception("mcp: tool %s crashed for session %s", call["tool"], call["session"])
+                    return {"jsonrpc": "2.0", "id": msg.get("id"),
+                            "error": {"code": -32603,
+                                      "message": f"internal error in tool {call['tool']!r}; "
+                                                 "see the session's mcp-server.log"}}
+                finally:
+                    mcp_rpc._current.cancel = None
+                    mcp_rpc._current.progress = None
+        finally:
+            with self._lock:
+                entry = self._connections.get(conn)
+                if entry is not None and entry.calls.get(call_id) is cancel:
+                    del entry.calls[call_id]
+
+    async def call(self, body: Mapping) -> dict:
+        """Check, wait for the session's slot on the loop, run on the pool."""
+        call = self.prepare(body)
+        slot = self._slots.setdefault(call["session"], asyncio.Semaphore(PER_SESSION))
+        try:
+            await asyncio.wait_for(slot.acquire(), QUEUE_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise EndpointError(503, "busy", f"session {call['session']!r} already has "
+                                             f"{PER_SESSION} calls running; waited {QUEUE_TIMEOUT:g}s")
+        try:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(self.pool, self.run, call)
+        finally:
+            slot.release()
+
+    def in_flight(self) -> int:
+        with self._lock:
+            return sum(len(e.calls) for e in self._connections.values())
+
+
+def _merged_server():
+    from .. import mcp_server
+
+    return mcp_server.SERVER
+
+
+def session_key() -> str:
+    """The key session tokens are derived from: the daemon's API token as it
+    is on disk, or ``""`` when there is none yet. Read-only -- building a
+    session's environment must not create the token file."""
+    from . import paths
+
+    try:
+        return paths.token_file().read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def token_for(session: str) -> str:
+    """``session``'s MCP token, or ``""`` when the daemon has no key."""
+    key = session_key()
+    return mcp_forward.session_token(key, session) if key and session else ""
+
+
+# ---------------------------------------------------------------- routes
+
+APP_KEY = "mcp_endpoint"
+
+
+def install(app, endpoint: Optional[Endpoint] = None) -> Endpoint:
+    """Add the routes and the heartbeat sweeper to ``app``."""
+    from aiohttp import web
+
+    endpoint = endpoint or Endpoint(app["token"])
+    app[APP_KEY] = endpoint
+
+    def _error(exc: EndpointError) -> "web.Response":
+        return web.json_response({"error": str(exc), "code": exc.code}, status=exc.status)
+
+    async def _body(request) -> Mapping:
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeError):
+            raise EndpointError(400, "bad-request", "body must be JSON")
+        return body
+
+    def route(fn, *, is_async=False):
+        async def handler(request):
+            try:
+                body = await _body(request)
+                result = await fn(body) if is_async else fn(body)
+            except EndpointError as exc:
+                return _error(exc)
+            return web.json_response(result, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+        return handler
+
+    app.router.add_post("/api/mcp/call", route(endpoint.call, is_async=True))
+    app.router.add_post("/api/mcp/env", route(endpoint.put_env))
+    app.router.add_post("/api/mcp/beat", route(endpoint.beat))
+    app.router.add_post("/api/mcp/close", route(endpoint.close))
+    app.router.add_post("/api/mcp/cancel", route(endpoint.cancel))
+
+    async def _sweeper(app_):
+        async def loop():
+            while True:
+                await asyncio.sleep(mcp_forward.HEARTBEAT_INTERVAL)
+                try:
+                    endpoint.sweep()
+                except Exception:  # noqa: BLE001 -- the sweeper must survive
+                    log.exception("mcp: heartbeat sweep failed")
+        task = asyncio.ensure_future(loop())
+        yield
+        task.cancel()
+        endpoint.pool.shutdown(wait=False, cancel_futures=True)
+
+    app.cleanup_ctx.append(_sweeper)
+    return endpoint
