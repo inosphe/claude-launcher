@@ -48417,6 +48417,10 @@ const REDUCE_SETTINGS_ROWS = [
    "How long a cflow v2 run waits on its driver before the daemon types a re-nudge. " +
    "With notice_delivery.kinds.cflow2_renudge.backoff set, this is the first wait only.",
    0, 86400, 1],
+  ["cflow2_fork_queue_max", "float", "cflow v2 fork pool wait (seconds, 0 = inline at once)",
+   "How long a fork-mode call waits for a free place in its session's fork pool " +
+   "(3 running forks) before it runs inline at its call site. A call's queue_max may only shorten it.",
+   0, 86400, 1],
   ["thread_reply_brief", "bool", "Thread tools: brief answers by default",
    "thread_* tools answer with only what the next step uses unless the call passes full. " +
    "Off: the daemon's whole answer unless the call passes full: false."],
@@ -55553,6 +55557,9 @@ function cflow2NodeText(n) {
   else if (t === "par") text = `par settle=${n.settle || "all"}`;
   else if (t === "group") text = `group${n.name ? " " + n.name : ""} settle=${n.settle || "all"}`;
   else if (t === "scope") text = `call ${n.proc || "?"}`;
+  // engine calls (docs/cflow-v2.md 2.17)
+  else if (t === "invoke") text = `invoke ${n.procedure || "?"}${n.async ? " async " + n.async : ""}`;
+  else if (t === "await") text = `await ${(n.of || []).join(", ")} settle=${n.settle || "allSettled"}`;
   else if (t === "wait") text = `wait ${n.describe || ""}`.trim();
   else if (t === "timeout") text = `timeout ${n.seconds}s`;
   else if (t === "control") text = `${n.op || "control"}${n.outcome ? " " + n.outcome : ""}`;
@@ -55580,6 +55587,13 @@ function cflow2NodeBits(n) {
   else if (t === "par") sub = `settle ${n.settle || "all"}`;
   else if (t === "group") { head = head || n.name || ""; sub = `settle ${n.settle || "all"}`; }
   else if (t === "scope") { head = n.proc || "?"; sub = n.label && n.label !== n.proc ? n.label : ""; }
+  else if (t === "invoke") {
+    head = head || `invoke ${n.procedure || "?"}`;
+    sub = [n.mode && n.mode !== "auto" ? n.mode : "", n.async ? `async ${n.async}` : ""].filter(Boolean).join(" · ");
+  } else if (t === "await") {
+    head = head || "await";
+    sub = `${(n.of || []).join(", ")} · settle ${n.settle || "allSettled"}`;
+  }
   else if (t === "wait") sub = n.describe || "";
   else if (t === "timeout") sub = `${n.seconds}s`;
   else if (t === "control") head = `${n.op || "control"}${n.outcome ? " " + n.outcome : ""}`;
@@ -56521,7 +56535,7 @@ const CF2G_GUTTER = 6;     // where a shared-body reference runs
 const CF2G_HANDLE = 16;    // a plain run's band, where its fold control sits
 /* The engine completes these from their children; every other type is drawn
    as one box. A box that still has children (`on` outcomes) stacks them. */
-const CF2G_ATOMIC = new Set(["task", "wait", "control"]);
+const CF2G_ATOMIC = new Set(["task", "wait", "control", "invoke", "await"]);
 /* Containers whose children are alternatives or concurrent branches. */
 const CF2G_BRANCHES = new Set(["par", "group", "cond", "choose", "try", "timeout"]);
 /* How much of the definition the graph draws, as a sub group inside the graph
@@ -58803,15 +58817,20 @@ function renderCflow2Into(box, data, ui, force = false) {
     const sec = cf2Section("Calls", calls.length);
     const t = el("table", "cf2-col-table");
     const head = el("tr");
-    for (const h of ["id", "task", "procedure", "status", "callee run"]) head.appendChild(el("th", null, h));
+    for (const h of ["id", "task", "procedure", "status", "async", "callee run"]) head.appendChild(el("th", null, h));
     t.appendChild(head);
     for (const c of calls) {
       const tr = el("tr");
       tr.appendChild(el("td", "mono", c.id));
       tr.appendChild(el("td", null, c.label || c.node || ""));
       tr.appendChild(el("td", "mono", c.procedure || ""));
+      // an invoke's callee failure passed on as an empty ok (docs 2.17.1,
+      // DECISION C) keeps its outcome and reason in the status cell
+      const masked = c.masked_fail
+        ? ` · passed on as ok: ${c.masked_fail.reason || "reason unknown"}` : "";
       tr.appendChild(el("td", "cf2-col-status " + (c.status || ""),
-                        (c.status || "") + (c.outcome ? ` → ${c.outcome}` : "")));
+                        (c.status || "") + (c.outcome ? ` → ${c.outcome}` : "") + masked));
+      tr.appendChild(el("td", "mono", c.handle ? c.handle + (c.preempt ? " (runs first)" : "") : ""));
       const td = el("td", "mono");
       if (c.scope && c.cwd) {
         const a = el("a", null, c.scope);

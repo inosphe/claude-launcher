@@ -103,6 +103,11 @@ def _tree_lines(chart: ir.Chart, nid: str, depth: int = 0, role: str = "") -> Li
             desc += f" limit={node.get('limit')}"
     elif node.type == ir.T_SCOPE:
         desc = f"call {node.get('proc')}"
+    elif node.type == ir.T_INVOKE:
+        desc = f"invoke {node.get('procedure')} mode={node.get('mode')} fail={node.get('fail')}" \
+            + (f" async={node.get('async')}" if node.get("async") else "")
+    elif node.type == ir.T_AWAIT:
+        desc = f"await {', '.join(node.get('of') or [])} settle={node.get('settle')}"
     elif node.type == ir.T_WAIT:
         desc = f"wait {node.get('describe') or node.get('probe') or node.get('seconds')}"
     elif node.type == ir.T_TIMEOUT:

@@ -79,10 +79,25 @@ T_WAIT = "wait"
 T_GROUP = "group"
 T_CONTROL = "control"
 T_SCOPE = "scope"
+#: An engine-issued dynamic call (docs 2.17.1, claunch-az237.11.1): the
+#: engine starts the procedure itself -- no driver turn -- and, with
+#: ``async``, the node ends at once and leaves a handle its block awaits.
+T_INVOKE = "invoke"
+#: The join of ``invoke async`` handles of the same block (docs 2.17.1).
+T_AWAIT = "await"
 NODE_TYPES = (
     T_TASK, T_SEQ, T_COND, T_CHOOSE, T_LOOP, T_PAR, T_TIMEOUT, T_TRY,
-    T_WAIT, T_GROUP, T_CONTROL, T_SCOPE,
+    T_WAIT, T_GROUP, T_CONTROL, T_SCOPE, T_INVOKE, T_AWAIT,
 )
+#: ``invoke`` modes: ``auto`` forks when the callee is forkable, ``fork``
+#: asks for a fork (a callee that is not forkable runs inline, recorded as a
+#: fallback), ``inline`` never forks.
+INVOKE_MODES = ("auto", "fork", "inline")
+#: ``invoke`` fail policies: ``value`` turns a callee's non-ok result into
+#: ``ok`` with ``{ok: false, reason}``; ``raise`` passes the outcome on.
+INVOKE_FAIL_VALUE = "value"
+INVOKE_FAIL_RAISE = "raise"
+INVOKE_FAILS = (INVOKE_FAIL_VALUE, INVOKE_FAIL_RAISE)
 #: Node types an agent (or the outside) completes; everything else is
 #: completed by the engine from its children.
 ATOMIC_TYPES = (T_TASK, T_WAIT)
@@ -374,6 +389,8 @@ CHILD_KEYS: Dict[str, Tuple[str, ...]] = {
     T_GROUP: ("child", "member"),
     T_CONTROL: (),
     T_SCOPE: ("child",),
+    T_INVOKE: (),
+    T_AWAIT: (),
 }
 
 
@@ -792,6 +809,20 @@ def validate(chart: Chart) -> None:
             base = settle.split(":", 1)[0]
             if base not in SETTLE_MODES:
                 raise IRError(f"{chart.name}: {node.type} {nid!r} has unknown settle {settle!r}")
+        if node.type == T_INVOKE:
+            if not node.get("procedure"):
+                raise IRError(f"{chart.name}: invoke {nid!r} names no procedure")
+            if node.get("mode") not in INVOKE_MODES:
+                raise IRError(f"{chart.name}: invoke {nid!r} has unknown mode {node.get('mode')!r}")
+            if node.get("fail") not in INVOKE_FAILS:
+                raise IRError(f"{chart.name}: invoke {nid!r} has unknown fail {node.get('fail')!r}")
+        if node.type == T_AWAIT:
+            base = str(node.get("settle") or "").split(":", 1)[0]
+            if base not in SETTLE_MODES:
+                raise IRError(f"{chart.name}: await {nid!r} has unknown settle "
+                              f"{node.get('settle')!r}")
+            if not node.get("of"):
+                raise IRError(f"{chart.name}: await {nid!r} names no handle")
         if node.type == T_CONTROL and node.get("op") not in CONTROL_OPS:
             raise IRError(f"{chart.name}: control {nid!r} has unknown op {node.get('op')!r}")
         if node.get(FORCE_TARGET):

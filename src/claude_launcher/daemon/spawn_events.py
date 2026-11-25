@@ -242,7 +242,9 @@ class Failures:
             return None
 
     def _text(self, kind: str, reason: str, repeats: int) -> str:
-        what = "세션 생성 fallback" if kind == "fallback" else "세션 생성 실패"
+        what = {"fallback": "세션 생성 fallback",
+                # an invoke callee failure passed on as an empty ok (docs 2.17.1)
+                "invoke_fail": "하위 절차 실패(빈 값 ok로 전달)"}.get(kind, "세션 생성 실패")
         text = f"{what}: {reason}"
         if repeats:
             text += f" — 직전 보고 뒤 {repeats}회 더"

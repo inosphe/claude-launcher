@@ -124,6 +124,12 @@ DEFERRED_KEY = "_deferred_attempts"
 #: ``cflow2_renudge_interval`` (store.DAEMON_DEFAULTS); 0 or less disables the
 #: re-nudge.
 DEFAULT_RENUDGE_INTERVAL = 600.0
+#: Running fork-mode calls one driver session holds at once, the pool
+#: ``quick_fork:<session>`` (docs 2.17.1, DECISION A).
+FORK_POOL_CAPACITY = 3
+#: Seconds a fork-mode call waits for a place in that pool by default
+#: (``daemon.cflow2_fork_queue_max``).
+DEFAULT_FORK_QUEUE_MAX = 600
 
 #: Who the journal names when a session's own ending finished its run: the
 #: last question of a round was answered by ending the session, not by
@@ -974,6 +980,11 @@ class Cflow2Clock:
         # Before the liveness check: an abort cancels its delegations as it
         # ends the run, and their children are still running.
         self._end_cancelled_children(cwd, scope, first)
+        if runtime.masked_failures_unsent(first) or runtime.fork_stop_requested(first):
+            # also after the run ended: the end is what cancelled the fork,
+            # and a failure passed on as ok is still owed its notice (2.17.1)
+            self._invoke_watch(cwd, scope, first,
+                               str(first.get("driver") or "") or _name(scope))
         if first.get("status") not in runtime.LIVE_STATUSES:
             self._open_delegations.pop((cwd, scope), None)
             self._driver_nudged.pop((cwd, scope), None)
@@ -1036,6 +1047,9 @@ class Cflow2Clock:
         self._watch_collections(cwd, scope, now)
         self._watch_lost(cwd, scope)
         state = st.load_state()
+        if runtime.masked_failures_unsent(state) or runtime.fork_stop_requested(state):
+            # what this pass's moves cancelled or passed on
+            self._invoke_watch(cwd, scope, state, driver)
         if state.get("status") not in runtime.LIVE_STATUSES:
             self._open_delegations.pop((cwd, scope), None)
             return
@@ -1055,7 +1069,7 @@ class Cflow2Clock:
             elif ex == ir.EXEC_SUBAGENT:
                 self._budget(cwd, scope, did, rec, clock_now, notices, driver=driver)
         if runtime.fork_calls_pending(state):
-            self._fork_calls(cwd, scope, state, notices, halted)
+            self._fork_calls(cwd, scope, state, notices, halted, clock_now)
 
     # -- fork-mode calls (docs 2.12.2, claunch-8t5r0.2) ----------------------
     def _call_fork_refusal(self, driver: str) -> str:
@@ -1072,8 +1086,110 @@ class Cflow2Clock:
         return cflow2_exec.fork_refusal(session, min_left=self._fork_min(),
                                         left=self.context_left)
 
+    def _fork_queue_max(self) -> float:
+        """``cflow2_fork_queue_max``: the longest a fork-mode call waits for a
+        place in its session's fork pool before it runs inline (DECISION A)."""
+        try:
+            value = store.daemon_config().get("cflow2_fork_queue_max")
+        except Exception:  # noqa: BLE001 - a broken config keeps the default
+            value = None
+        try:
+            return max(0.0, float(DEFAULT_FORK_QUEUE_MAX if value is None else value))
+        except (TypeError, ValueError):
+            return float(DEFAULT_FORK_QUEUE_MAX)
+
+    def _fork_pool_admit(self, cwd: str, rec: Dict[str, Any], driver: str,
+                         now: float) -> Tuple[str, str]:
+        """Whether fork-mode call ``rec`` takes a place in the pool
+        ``quick_fork:<driver>`` now: ``("fork", "")``, ``("wait", why)`` or
+        ``("inline", why)`` (docs 2.17.1, DECISION A).
+
+        The pool holds :data:`FORK_POOL_CAPACITY` running fork calls of one
+        driver session, counted over every run in ``cwd``; the queued calls
+        take the free places oldest first (``queued_ts``). A call waits at
+        most ``min(queue_max, cflow2_fork_queue_max)`` seconds -- a call
+        without ``queue_max`` (a task's ``fork_calls`` without one) waits the
+        daemon's value, 0 runs inline at once when the pool is full.
+
+        The one place this rule lives: .11.3이 이 판정을 자원 표
+        (``cflow2_pools``)로 옮긴다."""
+        running, queued = 0, []
+        for sc in cstore.list_scopes(cwd):
+            try:
+                st = cstore.RunStore(cwd, sc).load_state()
+            except (cstore.StoreError, OSError):
+                continue
+            if st.get("status") not in runtime.LIVE_STATUSES:
+                continue
+            for other in runtime.fork_calls_pending(st):
+                who = str(other.get("driver") or st.get("driver") or "") or _name(sc)
+                if who != driver:
+                    continue
+                status = (other.get("fork") or {}).get("status")
+                if status == runtime.FORK_RUNNING:
+                    running += 1
+                elif status == runtime.FORK_QUEUED:
+                    queued.append((float((other.get("fork") or {}).get("queued_ts") or 0.0),
+                                   sc, str(other.get("id") or "")))
+        free = FORK_POOL_CAPACITY - running
+        mine = (float((rec.get("fork") or {}).get("queued_ts") or 0.0),
+                str(rec.get("_scope") or ""), str(rec.get("id") or ""))
+        ahead = sum(1 for q in queued if q < mine)
+        if free > ahead:
+            return "fork", ""
+        limit = self._fork_queue_max()
+        if rec.get("queue_max") is not None:
+            limit = min(limit, max(0.0, float(rec["queue_max"])))
+        # a call queued before queue_ts was recorded counts from its first wait
+        since = mine[0] or float(((rec.get("fork") or {}).get("pool_wait") or {})
+                                 .get("since_ts") or 0.0)
+        waited = now - since if since else 0.0
+        if waited >= limit:
+            return "inline", (f"fork pool quick_fork:{driver} full "
+                              f"({running}/{FORK_POOL_CAPACITY} running) for {int(limit)}s")
+        return "wait", (f"fork pool quick_fork:{driver} full "
+                        f"({running}/{FORK_POOL_CAPACITY} running); waits up to {int(limit)}s")
+
+    def _invoke_watch(self, cwd: str, scope: str, state: Dict[str, Any], driver: str) -> None:
+        """An ``invoke`` callee failure passed on as an empty ``ok`` is filed
+        once as a warning notification (DECISION C), and the fork copy of a
+        call its block cancelled is ended."""
+        for rec in runtime.masked_failures_unsent(state):
+            mf = rec.get("masked_fail") or {}
+            reason = (f"invoke {rec.get('procedure')}"
+                      f"{' (' + str(rec['handle']) + ')' if rec.get('handle') else ''}: "
+                      f"callee {mf.get('outcome')} passed on as ok (fail: value): "
+                      f"{mf.get('reason')}")
+            try:
+                from . import spawn_events
+
+                spawn_events.report(driver, kind="invoke_fail", reason=reason,
+                                    site="cflow2 invoke", procedure=rec.get("procedure"),
+                                    call=rec.get("id"), run_scope=scope)
+            except Exception:  # noqa: BLE001 - the notice must not stop the tick
+                log.exception("cflow2 invoke failure event")
+            try:
+                runtime.masked_failure_notified(str(rec.get("id")), cwd=cwd, scope=scope)
+            except (runtime.FlowError, cstore.StoreError) as exc:
+                log.warning("cflow2 invoke %s/%s notified: %s", scope, rec.get("id"), exc)
+        for rec in runtime.fork_stop_requested(state):
+            copy = str((rec.get("fork") or {}).get("session") or "")
+            who = str(rec.get("driver") or driver or "")
+            try:
+                if copy and self._live(copy) is not None:
+                    self.kill_child(who, copy)
+            except Exception:  # noqa: BLE001 - a failed kill is retried next pass
+                log.exception("cflow2 cancelled fork %s", copy)
+                continue
+            try:
+                runtime.fork_stopped(str(rec.get("id")), cwd=cwd, scope=scope)
+            except (runtime.FlowError, cstore.StoreError) as exc:
+                log.warning("cflow2 fork stop %s/%s: %s", scope, rec.get("id"), exc)
+
     def _fork_calls(self, cwd: str, scope: str, state: Dict[str, Any],
-                    notices: List[Notice], halted: bool) -> None:
+                    notices: List[Notice], halted: bool,
+                    now: Optional[float] = None) -> None:
+        clock_now = time.time() if now is None else float(now)
         for rec in runtime.fork_calls_pending(state):
             if self.stop.is_set():
                 return
@@ -1085,6 +1201,18 @@ class Cflow2Clock:
                     continue
                 why = self._call_fork_refusal(driver)
                 if not why:
+                    verdict, pool_why = self._fork_pool_admit(
+                        cwd, {**rec, "_scope": scope}, driver, clock_now)
+                    if verdict == "wait":
+                        if not fork.get("pool_wait"):
+                            try:
+                                runtime.call_pool_waiting(cid, pool_why, cwd=cwd, scope=scope,
+                                                          now=clock_now)
+                            except (runtime.FlowError, cstore.StoreError) as exc:
+                                log.warning("cflow2 call %s/%s pool wait: %s", scope, cid, exc)
+                        continue
+                    why = pool_why if verdict == "inline" else ""
+                if not why:
                     try:
                         copy = self.fork(driver, cflow2_exec.call_fork_body(
                             rec, cwd=cwd, scope=scope, driver=driver))
@@ -1092,11 +1220,11 @@ class Cflow2Clock:
                         why = f"quick-fork failed: {exc}"
                     else:
                         try:
-                            runtime.call_forked(cid, copy, cwd=cwd, scope=scope)
+                            runtime.call_forked(cid, copy, cwd=cwd, scope=scope, now=clock_now)
                         except (runtime.FlowError, cstore.StoreError) as exc:
                             log.warning("cflow2 call %s/%s fork %s: %s", scope, cid, copy, exc)
                         continue
-                self._call_fallback(cwd, scope, rec, driver, why, notices)
+                self._call_fallback(cwd, scope, rec, driver, why, notices, clock_now)
             elif fork.get("status") == runtime.FORK_RUNNING:
                 copy = str(fork.get("session") or "")
                 if not copy or self._live(copy) is not None:
@@ -1110,16 +1238,18 @@ class Cflow2Clock:
                     continue  # finished: the result is on its way back
                 self._call_fallback(
                     cwd, scope, rec, driver,
-                    f"the fork session {copy!r} ended before the callee finished", notices)
+                    f"the fork session {copy!r} ended before the callee finished", notices,
+                    clock_now)
 
     def _call_fallback(self, cwd: str, scope: str, rec: Dict[str, Any], driver: str,
-                       why: str, notices: List[Notice]) -> None:
+                       why: str, notices: List[Notice],
+                       now: Optional[float] = None) -> None:
         """A fork-mode call goes inline: recorded on the call (the session
         card and header read it from the rail), typed into the driver, and
         filed as a warning notification event (spawn_events)."""
         cid = str(rec.get("id") or "")
         try:
-            runtime.call_fork_fallback(cid, why, cwd=cwd, scope=scope)
+            runtime.call_fork_fallback(cid, why, cwd=cwd, scope=scope, now=now)
         except (runtime.FlowError, cstore.StoreError) as exc:
             log.warning("cflow2 call %s/%s fallback: %s", scope, cid, exc)
             return
