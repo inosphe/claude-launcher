@@ -316,6 +316,7 @@ ask:
   on_decline: declined    # 거절 시 작업의 결과 이름(기본 declined)
   on_unroutable: unrouted # 선택. 명단을 읽지 못해 아무도 찾지 못했을 때의 결과 이름
   urgent: true            # 선택. 사람의 응답을 바로 기다리는 승인(기본 false)
+  notify_after: 300       # 선택. 응답자가 쥔 동안 알림 채널에 올리기 전 대기(초)
   criteria: [deferrable]  # 선택. 이 질문의 알림이 갖는 기준 키워드(기본 없음)
   remind_before: 300      # 선택. 남은 시간이 300초 미만이면 미응답 응답자에게 재촉 1회
   extend: {max: 2, seconds: 600}  # 선택. 응답자의 기한 연장 요청 한도
@@ -452,6 +453,18 @@ ask:
   `urgent_asks`(열림·응답됨, 결정)와 `answers[]`의 `urgent`·`ask`이며,
   `flow_status`의 `asks` 항목도 `urgent`를 싣는다. 끄면 지금까지와 같다.
   예: `improv-worker-v2`의 coding-approval.
+- `notify_after: N`(claunch-az237.9): 라우팅된 응답자 가운데 런을 모는 세션의
+  부모가 질문을 쥐고 있는 동안(`resolution: asked`), 웹 대시보드의 알림 채널(코너
+  카드·알림 기록·종 배지의 대기 수)은 ask가 열린 뒤 N초 동안 그 질문을 올리지 않는다.
+  이 키가 없으면 부모가 쥔 ask도 열리는 즉시 알림 채널에 오른다(claunch-rbn72가
+  `owed`에 싣고 claunch-whm4e.1이 `owed` 전부를 카드로 올린다). N초 안에 부모가 답하면 끝까지 올리지
+  않고, N초가 지나면 지금처럼 카드가 뜬다. 응답자의 기한(`timeout`)은 바뀌지 않아
+  카드가 뜬 뒤에도 부모는 기한까지 답할 수 있고, 사람 단계(`resolution: human`)로
+  넘어간 질문은 대기 없이 바로 올린다. 런 페이지·터미널 스트립은 처음부터 답을
+  받는다. 리터럴 `from`이 있어야 하고, `timeout`이 있으면 N은 그보다 작아야 한다.
+  출처는 `/api/cflow2/rail` 행 `answers[]`의 `notice_at`(`opened_at + N`, 데몬
+  시각)이다. 예: `improv-worker-v2`의 parent-plan-accept(`notify_after: 300`).
+  런을 모는 세션이 그 사이에 `flow_nudge`를 부르면 넛지 카드는 그대로 뜬다.
 - `criteria`: 이 알림이 갖는 **기준 키워드** 목록(기본 없음). 순위가 아니라
   선언이다 — 대시보드는 알림을 순위로 줄 세우지 않고, 어떤 말을 가졌는지로 보여 줄지
   정한다. `ask`와 `choose`가 같은 목록을 읽는다(claunch-o1ubj): 사람이 고르는

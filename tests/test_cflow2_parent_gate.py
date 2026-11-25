@@ -1279,3 +1279,118 @@ def test_the_child_gate_notice_has_no_deadline_without_a_window(tmp_path):
     d.to_end_decision()
     (event,) = clock.scan()
     assert "closes at:" not in event["block"]
+
+
+# --------------------------------------------------------------------------- #
+# the person's notice waits while the parent holds the question (claunch-az237.9)
+# --------------------------------------------------------------------------- #
+# `notify_after: N` on a routed ask keeps it off the dashboard's notification
+# channel (card, history, bell) for N seconds after it opened, while the parent
+# holds it. The rail row still lists it -- the strip and the run page answer
+# it from the start -- and carries `notice_at`, the moment the channel may
+# raise it. The parent's deadline (`timeout`) is not touched.
+ASK_NOTIFY = ASK.replace("      from: [{role: parent}]\n",
+                         "      from: [{role: parent}]\n      timeout: 1800\n"
+                         "      notify_after: 300\n")
+
+
+def _held_ask(d):
+    from claude_launcher.daemon import cflow2_web
+
+    rail = cflow2_web.rail_entry(d.cwd, d.scope) or {}
+    return [a for a in rail.get("answers") or [] if a.get("kind") == "ask"]
+
+
+def test_notify_after_compiles_onto_the_ask():
+    chart = frontend.compile_text(textwrap.dedent(ASK_NOTIFY))
+    ask = chart.nodes["a"].props["ask"]
+    assert ask["notify_after"] == 300.0 and ask["timeout"] == 1800.0
+    # undeclared, the compiled ask carries no such key
+    assert "notify_after" not in frontend.compile_text(textwrap.dedent(ASK)).nodes["a"].props["ask"]
+
+
+@pytest.mark.parametrize("value", ["300", 0, -5, True])
+def test_notify_after_must_be_a_positive_number(value):
+    src = ASK_NOTIFY.replace("notify_after: 300", f"notify_after: {value!r}".replace("'", '"'))
+    with pytest.raises(frontend.FrontendError, match="notify_after must be a positive number"):
+        frontend.compile_text(textwrap.dedent(src))
+
+
+def test_notify_after_needs_someone_routed():
+    src = ASK_PERSON_ONLY.replace("      options:\n", "      notify_after: 300\n      options:\n", 1)
+    with pytest.raises(frontend.FrontendError, match="routes to nobody"):
+        frontend.compile_text(textwrap.dedent(src))
+
+
+def test_notify_after_must_fall_before_the_timeout():
+    src = ASK_NOTIFY.replace("notify_after: 300", "notify_after: 1800")
+    with pytest.raises(frontend.FrontendError, match="must be below ask.timeout"):
+        frontend.compile_text(textwrap.dedent(src))
+
+
+def test_a_parent_held_ask_carries_its_notice_moment(tmp_path):
+    """Opened at T0: the rail lists it for the strip with `notice_at` T0+300."""
+    d = AskDrv(tmp_path, src=ASK_NOTIFY)
+    d.route_to_parent()
+    held = _held_ask(d)
+    assert held and held[0]["held_by_parent"] is True
+    opened = (d.state().get("asks") or {})[d.ask_id]["opened_at"]
+    assert held[0]["notice_at"] == opened + 300
+
+
+def test_the_parent_still_answers_after_the_notice(tmp_path):
+    """Past notify_after the question is still the parent's: it stays
+    `resolution: asked` until the 1800 s deadline, and the parent's answer
+    takes it off the rail -- card and all."""
+    d = AskDrv(tmp_path, src=ASK_NOTIFY)
+    d.route_to_parent()
+    runtime.status(cwd=d.cwd, scope=d.scope, now=T0 + 400, tick=True)
+    assert d.resolution() == runtime.RES_ASKED
+    assert _held_ask(d)[0]["notice_at"] == T0 + 300
+    runtime.answer(d.ask_id, "new-task", reason="ok", by_session="boss",
+                   now=T0 + 401, cwd=d.cwd, scope=d.scope)
+    assert not _held_ask(d)
+
+
+def test_an_answer_inside_the_window_never_lists_it(tmp_path):
+    d = AskDrv(tmp_path, src=ASK_NOTIFY)
+    d.route_to_parent()
+    assert _held_ask(d)[0]["notice_at"] == T0 + 300
+    d.answer("new-task", caller=runtime.CALLER_PARENT, by="boss", now=T0 + 10)
+    assert not _held_ask(d)
+
+
+def test_a_question_fallen_to_a_person_is_raised_at_once(tmp_path):
+    """Past the parent's deadline it is the person's (`resolution: human`) and
+    carries no notice moment: the channel raises it as before."""
+    d = AskDrv(tmp_path, src=ASK_NOTIFY)
+    d.route_to_parent()
+    runtime.status(cwd=d.cwd, scope=d.scope, now=T0 + 1801, tick=True)
+    assert d.resolution() == runtime.RES_HUMAN
+    held = _held_ask(d)
+    assert held and "notice_at" not in held[0] and not held[0]["held_by_parent"]
+
+
+def test_without_notify_after_the_parent_held_ask_has_no_delay(tmp_path):
+    d = AskDrv(tmp_path)
+    d.route_to_parent()
+    held = _held_ask(d)
+    assert held and held[0]["held_by_parent"] is True and "notice_at" not in held[0]
+
+
+def test_improv_worker_parent_plan_accept_waits_300s_for_the_notice():
+    """The shipped definition: parent deadline 1800 s, notice after 300 s
+    (claunch-az237.9, user th-57b830 m-b6c4492b). The other parent-routed
+    questions keep raising at once, as their definitions say."""
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parents[1] / "src/claude_launcher/workflows/v2"
+    chart = frontend.compile_file(src / "improv-worker-v2.yaml")
+    asks = {n.label: n.props["ask"] for n in chart.nodes.values()
+            if n.props.get("ask") and n.label}
+    accept = asks["parent-plan-accept"]
+    assert accept["timeout"] == 1800.0 and accept["notify_after"] == 300.0
+    assert accept["from"] and accept["from"][0]["role"] == "parent"
+    others = [label for label, a in asks.items()
+              if a.get("notify_after") and label != "parent-plan-accept"]
+    assert others == []

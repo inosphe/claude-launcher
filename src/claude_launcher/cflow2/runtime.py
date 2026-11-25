@@ -8519,6 +8519,9 @@ def _ask_spec(node: ir.Node) -> Dict[str, Any]:
         # The thread its routed responders are invited into (claunch-kvh4l);
         # charts compiled before the key carry none.
         "invite": raw.get("invite") if isinstance(raw.get("invite"), str) else None,
+        # How long the notice waits while a routed responder holds the
+        # question (claunch-az237.9); charts compiled before the key carry none.
+        "notify_after": float(raw["notify_after"]) if raw.get("notify_after") else None,
         "on_decline": raw.get("on_decline") or ASK_DECLINED,
         "on_unroutable": raw.get("on_unroutable") or None,
         "urgent": raw.get("urgent") is True,
@@ -9036,6 +9039,7 @@ def _open_ask(r: Run, iid: str, node: ir.Node) -> None:
         "from": spec["from"], "otherwise": spec["otherwise"],
         "default_option": spec["default_option"], "timeout": spec["timeout"],
         "remind_before": spec.get("remind_before"), "extend": spec.get("extend"),
+        "notify_after": spec.get("notify_after"),
         "invite": _ask_invite_thread(spec.get("invite"), r.env(iid)),
         "on_decline": None if spec["options"] else spec["on_decline"],
         "on_unroutable": spec.get("on_unroutable"), "urgent": bool(spec.get("urgent")),
@@ -9920,6 +9924,9 @@ def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
         # when the ask was opened (``_open_ask``): the notification's age is
         # this stamp, not when a browser first saw the card (claunch-l9znm.1)
         "opened_at": rec.get("opened_at"),
+        # seconds after ``opened_at`` before the dashboard raises a notice for
+        # a question a routed responder still holds (claunch-az237.9)
+        "notify_after": rec.get("notify_after"),
         "skipped": [s.get("reason") for s in rec.get("skipped") or []],
         "route": _ask_route(rec),
         "because": rec.get("because"),

@@ -112,6 +112,7 @@ new Function(
      "termCflowAnswers", "termCflowQuestion", "cf2LimitPresses", "cf2OptionInput", "termCflow2Answers",
      "termCflow2Question", "sessionLineOnPage", "runGateKindWord", "termCflowView", "pressGateAnswer", "renderTermCflow",
      "personGateRecords", "railOpenedSecs", "gateFeedPartialNote", "runGateFeed",
+     "personGateNoticeDue", "openedOnThisClock",
      "personGateMemoTake", "personGateMemoPut", "personGateMemoSweep", "personGateKnown",
      "runGateFeedSame", "jsonSame",
      "gateSessionState",
@@ -1080,6 +1081,55 @@ const RUN = {
       ctx.runGateFeed("v2");
       check("feed: the first whole answer after a partial one is handed over",
             calls() === held2 + 1, calls());
+    }
+
+    /* An ask the driver's parent holds, whose step declared `notify_after`
+       (claunch-az237.9): the rail row carries `notice_at`, and the channel
+       leaves the record out until then -- no card, no history row, no bell.
+       The check is made after the memo, so the same unchanged row comes in
+       once the moment has passed. */
+    {
+      ctx.setRuns([]);
+      ctx.setSessions([]);
+      const nowSecs = () => Date.now() / 1000;
+      const heldRow = (noticeAt) => ({
+        s40: { ...R2, scope: "s40", gated: true, owed: ["ask: parent-plan-accept"],
+          urgent_asks: [{ id: "ask2-40", status: "open", resolution: "asked" }],
+          answers: [{ kind: "ask", ask: "ask2-40", instance: "round/item/parent-plan-accept@9",
+            label: "parent-plan-accept", prompt: "accept?", urgent: true, held_by_parent: true,
+            ...(noticeAt === undefined ? {} : { notice_at: noticeAt }),
+            options: [{ name: "accept" }, { name: "revise" }] }] },
+      });
+      const opened = nowSecs();
+      ctx.setRail(heldRow(opened + 300));
+      check("notice: a parent-held ask before its notify_after is not on the channel",
+            !ctx.personGateRecords().pending.some((r) => r.id === "ask2-40"),
+            ctx.personGateRecords().pending.map((r) => r.id));
+      ctx.setRail(heldRow(opened - 1));
+      const due = ctx.personGateRecords().pending.find((r) => r.id === "ask2-40");
+      check("notice: once notice_at has passed it is a record with the strip's presses",
+            !!due && due.notice === opened - 1 && due.presses.length === 2, due);
+      ctx.setRail(heldRow(undefined));
+      check("notice: a parent-held ask with no notify_after is on the channel at once",
+            ctx.personGateRecords().pending.some((r) => r.id === "ask2-40"));
+      // the same unchanged row, read again after the clock passes notice_at
+      ctx.setRail(heldRow(opened + 300));
+      const before = ctx.personGateRecords();
+      const realNow = Date.now;
+      Date.now = () => realNow() + 301 * 1000;
+      let after;
+      try {
+        ctx.setRail(heldRow(opened + 300));
+        after = ctx.personGateRecords();
+      } finally {
+        Date.now = realNow;
+      }
+      check("notice: an unchanged row comes onto the channel when its moment passes",
+            !before.pending.some((r) => r.id === "ask2-40")
+              && after.pending.some((r) => r.id === "ask2-40"),
+            [before.pending.map((r) => r.id), after.pending.map((r) => r.id)]);
+      ctx.setRail({});
+      ctx.personGateRecords();
     }
 
     /* An archived session's run raises no card (claunch-6vq2m): s1065's

@@ -1546,6 +1546,29 @@ def _rail_markdown(text: Any) -> str:
     return src if len(src) <= RAIL_PROMPT_MD_MAX else src[:RAIL_PROMPT_MD_MAX - 1] + "…"
 
 
+def _rail_notice_at(ask: dict, held_by_parent: bool) -> dict:
+    """``{"notice_at": <epoch seconds>}`` for an ask whose definition
+    declared ``notify_after`` and that the driver's parent still holds, else
+    ``{}`` (claunch-az237.9).
+
+    The dashboard's notification channel -- corner card, history row, the
+    bell's count -- leaves such an ask out until this moment, so the parent
+    gets its turn before the person is called. The rail row, the run page and
+    the terminal strip still carry the presses from the start: this delays
+    the notice, not the person's door. An ask that already fell to a person
+    (``resolution: human``) carries none and is raised at once, as before.
+    Read from the run's own stamp (``opened_at``) rather than when a browser
+    first saw the row, so a reload or a second browser agrees on the moment."""
+    after, opened = ask.get("notify_after"), ask.get("opened_at")
+    if not held_by_parent or not after or not isinstance(opened, (int, float)) \
+            or isinstance(opened, bool):
+        return {}
+    try:
+        return {"notice_at": float(opened) + float(after)}
+    except (TypeError, ValueError):
+        return {}
+
+
 #: How many of a run's urgent asks the rail row lists, newest first.
 RAIL_URGENT_MAX = 20
 
@@ -1737,6 +1760,8 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
             "kind": "ask", "instance": a.get("instance"), "ask": a.get("ask"),
             "urgent": bool(a.get("urgent")),
             "held_by_parent": asked_by_parent,
+            # Not before this moment on the notification channel (claunch-az237.9).
+            **_rail_notice_at(a, asked_by_parent),
             # What the step declared about its own notice (ask.criteria):
             # keywords the dashboard shows by, carried through unchanged.
             "criteria": [str(c) for c in (a.get("criteria") or [])],
