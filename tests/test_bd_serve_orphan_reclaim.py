@@ -96,7 +96,27 @@ def _no_settings_writes(monkeypatch):
     monkeypatch.setattr(beads_db, "clear_bd_serve",
                         lambda board: (cleared.append(board), True)[1])
     monkeypatch.setattr(bd_serve, "_bd_version", lambda binary: "1.3.4")
+    # A FakeServe leads no process group. On POSIX ``os.getpgid`` of its
+    # made-up pid fails and reads 0; on Windows ``_pgid_of`` answers the pid
+    # itself, and the stop would count a second group kill that no real
+    # serve -- already gone after the record's group kill -- would get.
+    real_pgid_of = bd_serve._pgid_of
+    monkeypatch.setattr(bd_serve, "_pgid_of",
+                        lambda proc: 0 if isinstance(proc, FakeServe) else real_pgid_of(proc))
     return cleared
+
+
+def _dir_link(target: Path, link: Path) -> None:
+    """A link to directory ``target``: a symlink, or on Windows without the
+    symlink privilege (WinError 1314) a junction, which needs none."""
+    try:
+        link.symlink_to(target, target_is_directory=True)
+        return
+    except OSError as exc:
+        if os.name != "nt":
+            pytest.skip(f"cannot create a symlink on this host: {exc}")
+    import _winapi
+    _winapi.CreateJunction(str(target), str(link))
 
 
 # --------------------------------------------------------------------------- #
@@ -121,7 +141,7 @@ def test_the_alias_is_judged_by_resolved_path_not_by_spelling(tmp_path):
     manager, spawned, _killed = _manager(
         [FakeServe(4321, "http://127.0.0.1:45001"), FakeServe(4322, "http://127.0.0.1:45002")])
     manager.start("claunch", _ref(tmp_path, "claunch"))
-    (tmp_path / "link").symlink_to(tmp_path / "trees")
+    _dir_link(tmp_path / "trees", tmp_path / "link")
     beads = tmp_path / "link" / "shared" / ".beads"
     alias = beads_db.BoardRef(name="claunch-default", db=str(beads / "beads.db"),
                               root=str(beads.parent))

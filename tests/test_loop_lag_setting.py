@@ -18,6 +18,7 @@ import time
 from aiohttp.test_utils import TestClient, TestServer
 
 from claude_launcher import store
+from claude_launcher.daemon import loop_lag
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
@@ -41,6 +42,12 @@ def _with_client(body):
     asyncio.run(run())
 
 
+#: Whether this host's running LoopLag can sample at all: ``running.sample``
+#: reports the live sampler, and ``start`` turns it off where there is no
+#: SIGPROF/pthread_kill (Windows) whatever the setting says.
+CAN_SAMPLE = loop_lag.can_sample() is None
+
+
 def _saved():
     block = store.load().get("daemon") or {}
     return block.get("loop_lag_log_s"), block.get("loop_lag_sample")
@@ -57,7 +64,8 @@ def test_get_answers_the_defaults_and_the_running_values(home):
             "log_s": store.DAEMON_DEFAULTS["loop_lag_log_s"],
             "sample": store.DAEMON_DEFAULTS["loop_lag_sample"],
         }
-        assert data["running"] == {"log_s": data["log_s"], "sample": data["sample"]}
+        assert data["running"] == {"log_s": data["log_s"],
+                                   "sample": data["sample"] and CAN_SAMPLE}
 
     _with_client(body)
 
@@ -70,7 +78,7 @@ def test_put_saves_both_and_leaves_the_running_loop_lag(home):
         assert (data["log_s"], data["sample"]) == (2.5, False)
         assert _saved() == (2.5, False)
         # Read at start: the running daemon keeps what it started with.
-        assert data["running"] == {"log_s": 1.0, "sample": True}
+        assert data["running"] == {"log_s": 1.0, "sample": CAN_SAMPLE}
 
         resp = await client.get(URL, headers=BEARER)
         got = await resp.json()
