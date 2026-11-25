@@ -81,7 +81,7 @@ def select_instance(name: str) -> str:
 
 def instance() -> str:
     """The active daemon instance name ('' = the default instance)."""
-    return select_instance(os.environ.get(INSTANCE_ENV, ""))
+    return select_instance(os.environ.get(INSTANCE_ENV, ""))  # mcp-env: process-global daemon instance, one per process
 
 
 def instance_id(name: Optional[str] = None) -> str:
@@ -100,7 +100,7 @@ def base_home() -> Path:
     in effect before it -- so named instances' state and manifests stay in one
     place however many homes the instances use.
     """
-    base = os.environ.get(INSTANCE_BASE_ENV, "").strip()
+    base = os.environ.get(INSTANCE_BASE_ENV, "").strip()  # mcp-env: process-global daemon instance, one per process
     return config.guard_home(Path(base)) if base else config.launcher_home()
 
 

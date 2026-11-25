@@ -27,11 +27,11 @@ session's children inherit — exactly like the CLI.
 
 from __future__ import annotations
 
-import os
 import time
 from urllib.parse import quote
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 #: How often ``await_connect`` asks the daemon again. There is no deadline:
 #: the call returns when the peer answers, however long that takes.
@@ -1556,7 +1556,7 @@ def _client():
 
 def _session() -> str:
     """The calling session's name — the identity every write-side tool needs."""
-    sender = os.environ.get("CLAUNCH_SESSION")
+    sender = request_context.getenv("CLAUNCH_SESSION")
     if not sender:
         raise MeshMcpError(
             "no $CLAUNCH_SESSION — this tool only works inside a managed "
@@ -1845,7 +1845,7 @@ def call_tool(name: str, args: dict) -> dict:
 
 def _my_handle(members: list) -> str:
     """This session's handle in a mesh, from the roster it just fetched."""
-    session = os.environ.get("CLAUNCH_SESSION") or ""
+    session = request_context.getenv("CLAUNCH_SESSION") or ""
     for member in members:
         if isinstance(member, dict) and member.get("session") == session:
             return str(member.get("handle") or "")

@@ -9,10 +9,10 @@ path, and for a session that wants a long item a window at a time.
 
 from __future__ import annotations
 
-import os
 from urllib.parse import quote, urlencode
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 TOOLS = [
     {
@@ -73,7 +73,7 @@ class ContextMcpError(Exception):
 
 
 def _target(args: dict) -> str:
-    session = str(args.get("session") or os.environ.get("CLAUNCH_SESSION") or "").strip()
+    session = str(args.get("session") or request_context.getenv("CLAUNCH_SESSION") or "").strip()
     if not session:
         raise ContextMcpError("name a session: this process has no $CLAUNCH_SESSION")
     return quote(session, safe="")

@@ -65,6 +65,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 from .. import config
 from .. import journal as journal_mod
 from . import model
+from claude_launcher import request_context
 
 #: Directory (relative to a project) holding its workflow declarations.
 PROJECT_WORKFLOWS = Path(".claunch") / "workflows"
@@ -136,7 +137,7 @@ def normalize_scope(scope: Optional[str]) -> str:
 
 def current_scope() -> str:
     """The ambient scope: explicit override > session env > default."""
-    return _scope_override.get() or os.environ.get(SESSION_ENV) or DEFAULT_SCOPE
+    return _scope_override.get() or request_context.getenv(SESSION_ENV) or DEFAULT_SCOPE
 
 
 def push_scope(scope: Optional[str]):
@@ -428,7 +429,7 @@ def resolve_cwd(cwd: Optional[str] = None) -> str:
     while the daemon runs -- a reconfiguration, not a thing that happens
     mid-poll -- and it is wrong for at most the TTL.
     """
-    raw = cwd or os.getcwd()
+    raw = cwd or request_context.cwd()
     now = time.monotonic()
     hit = _resolved.get(raw)
     if hit is not None and now - hit[1] < RESOLVE_TTL:
@@ -753,7 +754,7 @@ class Located:
 def search_layers(cwd: Optional[str] = None) -> List[Tuple[str, Path]]:
     """The layers a name is searched in, nearest first."""
     return [
-        (LAYER_PROJECT, Path(cwd or os.getcwd()) / PROJECT_WORKFLOWS),
+        (LAYER_PROJECT, Path(cwd or request_context.cwd()) / PROJECT_WORKFLOWS),
         (LAYER_GLOBAL, global_workflows_dir()),
     ]
 
@@ -792,7 +793,7 @@ def locate(ref: str, cwd: Optional[str] = None) -> Located:
     if ref.endswith((".yaml", ".yml")):
         path = Path(ref).expanduser()
         if not path.is_absolute():
-            path = Path(cwd or os.getcwd()) / path
+            path = Path(cwd or request_context.cwd()) / path
         if path.is_file():
             return Located(path.stem, path, LAYER_FILE)
         raise model.WorkflowError(f"workflow file not found: {path}")

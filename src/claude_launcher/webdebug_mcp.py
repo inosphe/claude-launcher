@@ -15,10 +15,10 @@ watching.
 
 from __future__ import annotations
 
-import os
 import urllib.parse
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 _WINDOW = {"window": {"type": "string",
                       "description": "window id (w-xxxx); omitted: the window showing your session "
@@ -116,7 +116,7 @@ def _client():
 
 
 def _session() -> str:
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise WebDebugMcpError("no $CLAUNCH_SESSION -- web debug only works inside a managed claunch session")
     return session

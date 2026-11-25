@@ -46,6 +46,7 @@ import threading
 import time
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
+from claude_launcher import request_context
 
 #: The shared server's state directory, which is ``bd``'s own choice:
 #: ``bd init --shared-server`` writes its config, lock and pid here and a
@@ -1066,7 +1067,7 @@ def run(args: argparse.Namespace, *,
     keyword-only and defaults to ``None`` (real ``time.sleep`` internally) so
     the CLI path is unchanged.
     """
-    from_dir = Path(args.from_dir or os.getcwd()).expanduser().resolve()
+    from_dir = Path(args.from_dir or request_context.cwd()).expanduser().resolve()
     # Before anything is started: a bad --from must not leave a supervisor
     # behind in a directory that does not exist.
     if not from_dir.is_dir():

@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import time
 import urllib.error
 import urllib.request
@@ -39,6 +38,7 @@ from typing import Optional
 
 from . import daemon_client, mcp_rpc
 from .daemon import runtime_state
+from claude_launcher import request_context
 
 TOOL = "await_daemon_restart"
 
@@ -115,7 +115,7 @@ def _timeout(args: dict) -> Optional[float]:
 
 
 def _session() -> str:
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise RestartWaitMcpError(
             "no $CLAUNCH_SESSION — only a managed session can wait for its daemon"

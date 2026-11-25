@@ -34,6 +34,7 @@ from typing import Dict, List, Optional, Tuple, Union
 from .. import config
 from . import ir
 from . import layouts
+from claude_launcher import request_context
 
 LAYER_PROJECT = "project"
 LAYER_GLOBAL = "global"
@@ -207,7 +208,7 @@ def global_dir() -> Path:
 
 
 def project_dir(cwd: Optional[str] = None) -> Path:
-    return Path(cwd or os.getcwd()) / PROJECT_V2
+    return Path(cwd or request_context.cwd()) / PROJECT_V2
 
 
 def search_dirs(cwd: Optional[str] = None) -> List[Tuple[str, Path]]:

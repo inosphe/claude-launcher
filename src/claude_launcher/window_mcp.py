@@ -7,10 +7,10 @@ different session remains on the authenticated CLI/API surface.
 
 from __future__ import annotations
 
-import os
 import urllib.parse
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 
 TOOLS = [
@@ -65,7 +65,7 @@ def _client():
 
 
 def _session() -> str:
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise WindowMcpError(
             "no $CLAUNCH_SESSION — window_cancel only works inside a managed claunch session"

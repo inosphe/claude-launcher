@@ -10,11 +10,11 @@ are still where they were when it was approved.
 
 from __future__ import annotations
 
-import os
 from urllib.parse import quote
 from typing import Optional
 
 from . import daemon_client, mcp_rpc, reposync, reposync_flow as flow
+from claude_launcher import request_context
 
 TOOLS = [
     {
@@ -201,9 +201,9 @@ def call_tool(name: str, args: dict) -> dict:
                 return client.get(endpoint + "/status")
             payload = dict(args.get("local_request") or {})
             if action == "local_apply":
-                payload["session"] = os.environ.get("CLAUNCH_SESSION", "")
+                payload["session"] = request_context.getenv("CLAUNCH_SESSION", "")
                 return client.post(endpoint + "/apply", payload)
-            payload["requester"] = os.environ.get("CLAUNCH_SESSION", "")
+            payload["requester"] = request_context.getenv("CLAUNCH_SESSION", "")
             return client.post(endpoint + "/request", payload)
         if action == "status":
             return _status(args)

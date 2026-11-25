@@ -45,6 +45,7 @@ from typing import Any, Dict, Iterator, List, Optional
 
 from .. import atomic
 from . import checkpoint, ir
+from claude_launcher import request_context
 
 SESSION_ENV = "CLAUNCH_SESSION"
 DEFAULT_SCOPE = "default"
@@ -167,7 +168,7 @@ def normalize_scope(scope: Optional[str]) -> str:
     """The scope as a path component (a session name qualified by its daemon),
     or :class:`StoreError`. A session name without ``@<daemon>`` is this
     process's daemon's."""
-    scope = (scope or os.environ.get(SESSION_ENV) or DEFAULT_SCOPE).strip()
+    scope = (scope or request_context.getenv(SESSION_ENV) or DEFAULT_SCOPE).strip()
     if not _SCOPE_RE.match(scope) or scope in (".", ".."):
         raise StoreError(
             f"invalid cflow2 scope {scope!r}: a scope is a session name -- "
@@ -209,7 +210,7 @@ def side_of(scope: str) -> Optional[str]:
 
 
 def resolve_cwd(cwd: Optional[str] = None) -> Path:
-    path = Path(cwd or os.getcwd())
+    path = Path(cwd or request_context.cwd())
     if not path.is_absolute():
         return path.resolve()
     return _resolve_absolute(str(path))

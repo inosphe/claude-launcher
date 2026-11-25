@@ -15,9 +15,9 @@ ends it, and while it runs it is drawn on the session's timer line.
 
 from __future__ import annotations
 
-import os
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 
 class TimerMcpError(Exception):
@@ -80,7 +80,7 @@ def _client():
 
 
 def _session() -> str:
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise TimerMcpError(
             "no $CLAUNCH_SESSION — a timer belongs to one managed session"

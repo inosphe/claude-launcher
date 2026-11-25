@@ -1,10 +1,10 @@
 """Agent-to-user Observer tools exposed by the shared claunch MCP server."""
 from __future__ import annotations
 import base64
-import os
 from pathlib import Path
 from urllib.parse import quote
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 COMMON = {"text":{"type":"string","description":"Concrete user-facing report or question; include outcome and evidence."},
           "images":{"type":"array","items":{"type":"string"},"maxItems":4,"description":"Absolute local paths of PNG/JPEG/WebP screenshots already captured by your tools, <=5 MiB each. Files are copied into durable Observer storage."},
@@ -23,7 +23,7 @@ class ObserverMcpError(Exception):
 
 
 def call_tool(name, args):
-    session=os.environ.get("CLAUNCH_SESSION")
+    session=request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise ObserverMcpError("Observer tools require a managed CLAUNCH_SESSION")
     client,why=daemon_client.connect_with_diagnosis()

@@ -1,8 +1,8 @@
 """MCP interface for this session's bounded artifact cleanup."""
 from __future__ import annotations
 
-import os
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 
 TOOLS = [{
@@ -36,7 +36,7 @@ class CleanupMcpError(ValueError):
 def call_tool(name, args):
     if name != "artifact_cleanup" or set(args) - {"plan_id"}:
         raise CleanupMcpError("only artifact_cleanup with optional plan_id is accepted")
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise CleanupMcpError("artifact_cleanup requires $CLAUNCH_SESSION")
     body = {"session": session}

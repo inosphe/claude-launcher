@@ -13,10 +13,10 @@ reconnects it when it drops. A call made while it is down answers
 
 from __future__ import annotations
 
-import os
 import urllib.parse
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 _VM = {"vm": {"type": "string", "description": "VM id (vm_list shows the ones you may use)"}}
 _EPOCH = {"epoch": {"type": "integer",
@@ -138,7 +138,9 @@ class VmMcpError(Exception):
     pass
 
 
-#: The epoch this session was last given for each VM.
+#: The epoch each session was last given for each VM, keyed ``(session, vm)``:
+#: one process may serve many sessions (claunch-2tt2r), and session B's call
+#: without an epoch must not borrow the lease session A acquired.
 _epochs = {}
 
 
@@ -150,7 +152,7 @@ def _client():
 
 
 def _session() -> str:
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise VmMcpError("no $CLAUNCH_SESSION -- VM tools only work inside a managed claunch session")
     return session
@@ -182,7 +184,7 @@ def _seconds(args: dict, default: float) -> float:
 
 
 def _epoch(vm: str, args: dict):
-    return args.get("epoch") if args.get("epoch") is not None else _epochs.get(vm)
+    return args.get("epoch") if args.get("epoch") is not None else _epochs.get((_session(), vm))
 
 
 def call_tool(name: str, args: dict) -> dict:
@@ -194,10 +196,10 @@ def call_tool(name: str, args: dict) -> dict:
     if name == "vm_acquire":
         out = _post(f"/api/vm/{vm}/acquire", {"session": me})
         if out.get("ok"):
-            _epochs[vm] = out["epoch"]
+            _epochs[(me, vm)] = out["epoch"]
         return out
     if name == "vm_release":
-        _epochs.pop(vm, None)
+        _epochs.pop((me, vm), None)
         return _post(f"/api/vm/{vm}/release", {"session": me})
     if name == "vm_tools":
         return _client().get(f"/api/vm/{vm}/tools?" + urllib.parse.urlencode({"session": me}))

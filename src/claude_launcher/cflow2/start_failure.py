@@ -24,10 +24,10 @@ and the old failure says nothing about it. So nothing has to clear the file.
 from __future__ import annotations
 
 import json
-import os
 import time
 from typing import Any, Dict, Optional
 
+from .. import atomic
 from . import store as store_mod
 
 FILE = "start-failure.json"
@@ -73,9 +73,11 @@ def record(cwd: Optional[str], scope: Optional[str], *, workflow: str, error: An
     }
     path = _path(st)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    # A pid names a process, not a writer: two threads of one process (one
+    # daemon serving many sessions, claunch-2tt2r) would share it.
+    with atomic.scratch(path) as tmp:
+        tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic.replace(tmp, path)
     return rec
 
 

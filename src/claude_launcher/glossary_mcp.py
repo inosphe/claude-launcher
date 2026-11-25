@@ -1,9 +1,9 @@
 """Agents propose terminology; people review it on the Glossary dashboard."""
 from __future__ import annotations
 
-import os
 from urllib.parse import urlencode
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 
 class GlossaryMcpError(Exception):
@@ -49,10 +49,10 @@ def call_tool(name, args):
         raise GlossaryMcpError(f"unknown tool {name!r}")
     args = args or {}
     client = _client()
-    selection = {"workspace": args["workspace"]} if args.get("workspace") else {"cwd": os.getcwd()}
+    selection = {"workspace": args["workspace"]} if args.get("workspace") else {"cwd": request_context.cwd()}
     # A stdio server can start outside the worktree. The registered session's
     # cwd is authoritative for the default workspace, just as for spawn.
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if session and not args.get("workspace"):
         from urllib.parse import quote
         selection = {"cwd": client.get("/api/sessions/" + quote(session, safe=""))["cwd"]}

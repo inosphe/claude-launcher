@@ -14,11 +14,11 @@ call), the copy its workspace would get.
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Optional
 
 from . import mcp_rpc, prompt_packs
+from claude_launcher import request_context
 
 INSTRUCTIONS = """\
 Prompt packs: the guidance for claunch's tool families is in the mcp-*
@@ -47,7 +47,7 @@ def _workspace() -> Optional[Path]:
     from . import workspaces
 
     try:
-        owner = workspaces.owning(os.getcwd())
+        owner = workspaces.owning(request_context.cwd())
     except Exception:  # an unreadable registry still leaves claunch's copy
         return None
     return Path(owner.path) if owner is not None else None

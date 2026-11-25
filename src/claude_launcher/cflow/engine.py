@@ -73,6 +73,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 from .. import daemon_client, digests
 from . import checkout, landing, model, responders, state as state_mod
 from .model import Delegate, Step, Workflow
+from claude_launcher import request_context
 
 #: Kept from a verify command's combined output when reporting failure.
 VERIFY_OUTPUT_TAIL = 4000
@@ -4135,7 +4136,7 @@ def probe_env(
     inheriting it would be the original defect with an extra step, and its
     absence is exactly what ``own_checkout`` reads as "fall back to cwd".
     """
-    env = dict(os.environ)
+    env = request_context.environ()
     who = (scope or "").strip()
     if who and who != state_mod.DEFAULT_SCOPE:
         env[state_mod.SESSION_ENV] = who

@@ -40,12 +40,12 @@ inherited, or borrowed) is exported through the Claude harness's packaged
 
 from __future__ import annotations
 
-import os
 from typing import Dict, Optional, Tuple
 
 from . import lineage, profile as profile_mod, provider_spec, store, template, translators
 from .profile import Profile
 from .provider_spec import ProviderSpec, SpecError
+from claude_launcher import request_context
 
 #: The built-in no-override provider — plain Anthropic, launcher injects token.
 DEFAULT_PROVIDER = "default"
@@ -372,7 +372,7 @@ def prompt_cache_ttl(
     file (``promptCacheTtl``) can set the value as well, so a session on a
     profile that sets either can still use a different TTL than this answers.
     """
-    env = os.environ if env is None else env
+    env = request_context.environ_view() if env is None else env
     wanted = str(env.get(PROMPT_CACHE_TTL_ENV) or "").strip().lower()
     if wanted in PROMPT_CACHE_TTL_VALUES:
         return {"ttl": wanted, "source": f"environment ({PROMPT_CACHE_TTL_ENV})"}

@@ -2435,7 +2435,7 @@ def rag_config(doc: Optional[dict] = None) -> dict:
             except ValueError as exc:
                 out["profile_error"] = str(exc)
     else:
-        env_key = os.environ.get("CLAUNCH_RAG_API_KEY")
+        env_key = os.environ.get("CLAUNCH_RAG_API_KEY")  # mcp-env: process-global launcher configuration, one value per process
         if env_key:
             out["api_key"] = env_key.strip()
         # Call shape, not stored shape: a bare-host address gets its /v1

@@ -1,9 +1,9 @@
 """Agents read and write workspace knowledge records (decisions, vision, needs)."""
 from __future__ import annotations
 
-import os
 from urllib.parse import quote, urlencode
 from . import daemon_client, knowledge, mcp_rpc
+from claude_launcher import request_context
 
 
 class KnowledgeMcpError(Exception):
@@ -64,9 +64,9 @@ def call_tool(name, args):
         raise KnowledgeMcpError(f"unknown tool {name!r}")
     args = args or {}
     client = _client()
-    selection = {"workspace": args["workspace"]} if args.get("workspace") else {"cwd": os.getcwd()}
+    selection = {"workspace": args["workspace"]} if args.get("workspace") else {"cwd": request_context.cwd()}
     # As for the glossary: the registered session's cwd names the default workspace.
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if session and not args.get("workspace"):
         selection = {"cwd": client.get("/api/sessions/" + quote(session, safe=""))["cwd"]}
     if name == "knowledge_search":

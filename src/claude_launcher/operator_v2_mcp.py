@@ -9,10 +9,10 @@ which still run beside them until v1 is removed.
 """
 from __future__ import annotations
 
-import os
 from urllib.parse import quote, urlencode
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 REFS = {"type": "array", "items": {"type": "string"}, "maxItems": 20,
         "description": "Session names this item is about (must be sessions in your scope). The UI links them."}
@@ -177,7 +177,7 @@ def _query(args, keys):
 
 
 def call_tool(name, args):
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise OperatorV2McpError("Operator v2 tools require a managed CLAUNCH_SESSION")
     client, why = daemon_client.connect_with_diagnosis()

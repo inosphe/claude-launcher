@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from claude_launcher import request_context
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -67,7 +68,7 @@ def log_path() -> Optional[Path]:
     a fixed name under ``/tmp`` is shared by every session on the machine
     (AGENTS.md).
     """
-    session = os.environ.get("CLAUNCH_SESSION", "").strip()
+    session = request_context.getenv("CLAUNCH_SESSION", "").strip()
     if not session:
         return None
     from .daemon import paths
@@ -104,7 +105,7 @@ def record(kind: str, *, server: str, method: object, tool: Optional[str] = None
             return None
         entry = {
             "time": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-            "session": os.environ.get("CLAUNCH_SESSION", ""),
+            "session": request_context.getenv("CLAUNCH_SESSION", ""),
             "pid": os.getpid(),
             "server": server,
             "kind": kind,
