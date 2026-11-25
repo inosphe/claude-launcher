@@ -34540,7 +34540,11 @@ function parseHash(h) {
     return { page: "commit", sha: parts[1], session: q.get("session") || "",
       cwd: q.get("cwd") || "" };
   }
-  if (parts[0] === "threads") return { page: "threads", view: parts[1] || "", id: parts[2] || "" };
+  // #/threads/<view>/<th>/<m-id>: the fourth segment names a message in that
+  // thread (claunch-6t2m1.1.1). Three segments mean the same as they always
+  // did -- the conversation opens at its newest page.
+  if (parts[0] === "threads") return { page: "threads", view: parts[1] || "",
+    id: parts[2] || "", msg: parts[3] || "" };
   // #/megathreads picks a cluster; one more segment names which (claunch-v5nhp).
   if (parts[0] === "megathreads") return { page: "megathreads", name: parts[1] || "" };
   if (parts[0] === "glossary") return { page: "glossary" };
@@ -34788,7 +34792,10 @@ function route() {
     case "artifacts": showView("artifacts"); globalThis.ArtifactsPage.open(); break;
     case "commit": showView("commit");
       globalThis.CommitPage.open(r.sha, { session: r.session, cwd: r.cwd }); break;
-    case "threads": showView("threads"); globalThis.ThreadsHistoryPage.open(r.view, r.id); break;
+    case "threads":
+      showView("threads");
+      globalThis.ThreadsHistoryPage.open(r.view, r.id, r.msg);
+      break;
     case "megathreads": showView("megathreads"); globalThis.MegaThreadPage.open(r.name); break;
     case "glossary": showView("glossary"); globalThis.GlossaryPage.open(); break;
     case "menu": openMenuPage(); break;
@@ -36435,9 +36442,15 @@ const MD_URL = /^https?:\/\/[^\s<>"'`]+/i;
    A kind regex must not be glued to a word char, path, email or another dash
    on either side — the caller's left guard and the trailing `(?![\w@-])`. */
 const MD_REF_KINDS = [
+  // The address carries the message as well (claunch-6t2m1.1.1): the thread
+  // page scrolls to the `/<m-id>` segment, so a reference lands on the message
+  // it names instead of the top of the conversation. A message id is only
+  // meaningful inside its thread -- without one there is nothing to open, and
+  // the index is the whole answer.
   {kind: "tmsg", re: /^m-[0-9a-f]{8,12}(?![\w@-])/i,
    href: (id, thread) => thread
-     ? "#/threads/tree/" + encodeURIComponent(thread)
+     ? "#/threads/tree/" + encodeURIComponent(thread) + "/"
+       + encodeURIComponent(id.toLowerCase())
      : "#/threads",
    title: (id) => "쓰레드 메시지 " + id.toLowerCase()},
   {kind: "thread", re: /^th-[0-9a-f]{6,12}(?![\w@-])/i,
