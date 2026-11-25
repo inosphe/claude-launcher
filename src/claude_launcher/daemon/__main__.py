@@ -608,6 +608,9 @@ async def _serve(
         # A failed record's resource-table entries go when a person settles it
         # (docs/cflow-v2.md 2.17.2).
         manager.settle_hooks.append(cflow2_clock.session_settled)
+        # A mesh block typed into a driver may end its wait.wake wait
+        # (claunch-az237.16).
+        mesh_manager.delivered_hooks.append(cflow2_clock.mesh_delivered)
     app["cflow2_clock"] = cflow2_clock
     # The gates already waiting on a person when the registry came in are
     # recorded once (claunch-6vq2m.1); a registry that has done so skips it.

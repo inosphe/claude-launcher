@@ -916,7 +916,9 @@ def test_do_errors(entry, match):
     ("[briefing, {do: briefing}]", "declared twice"),
     ("[{do: checks, at: soon}]", "at must be"),
     ("[{push: {to: 'parent:x'}}]", "needs item"),
-    ("[{do: checks, when: x}]", "unknown key 'when'"),
+    # a do trigger takes when (claunch-az237.16); a bad expression is refused
+    ("[{do: checks, when: '$$'}]", "bad expression"),
+    ("[{do: checks, unless: x}]", "unknown key 'unless'"),
 ])
 def test_trigger_errors(entry, match):
     assert re.search(match, err("body: a\n", f"nodes:\n  a:\n    prompt: a\n    triggers: {entry}\n"))

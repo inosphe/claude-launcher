@@ -384,6 +384,7 @@ def test_the_await_loop_hands_over_at_the_same_point_as_uniform_did(tmp_path):
     for name, opt in loop["loop"]["do"]["choose"]["options"].items():
         if name != "nudge":
             nodes[f"stub-{name}"] = {"prompt": name}
+    nodes["stub-watch-landed"] = {"prompt": "landed"}  # _await_flow's watch stub
     flow = {"cflow": 2, "name": "await-flow",
             "inputs": {"relation": doc["inputs"]["relation"]},
             "returns": {"ok": {}}, "nodes": nodes, "body": [loop]}

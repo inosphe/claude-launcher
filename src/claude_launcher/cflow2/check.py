@@ -72,7 +72,7 @@ An effect without a target may hit any target.
 The control-flow graph (:func:`cfg`) follows the runtime's outcome
 propagation (``runtime._complete``): an atomic node's possible outcomes are
 its ``returns`` keys, its ask's outcomes, ``fail`` and ``timeout`` (a probing
-wait adds ``undecidable``). ``ok`` continues normally; any other outcome
+wait adds ``undecidable``, one with ``wake`` adds ``woken``). ``ok`` continues normally; any other outcome
 travels up to the nearest ``on`` handler for it on the node or an
 ancestor, or the ``catch`` of an enclosing ``try`` (``*`` catches all), with
 every ``finally`` on the way run first; a retry tries again; a par settles
@@ -188,6 +188,8 @@ def _possible_outcomes(node: ir.Node) -> Set[str]:
         outs.add(ir.OUTCOME_OK)
         if node.type == ir.T_WAIT and (node.get("probe") or node.get("checks")):
             outs.add(ir.OUTCOME_UNDECIDABLE)
+        if node.type == ir.T_WAIT and node.get("wake"):
+            outs.add(ir.OUTCOME_WOKEN)
         if node.type == ir.T_WAIT and node.get("until"):
             outs.add(OUTCOME_ABSENT)
         if node.type == ir.T_MUTEX:

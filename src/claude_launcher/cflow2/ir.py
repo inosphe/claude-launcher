@@ -304,6 +304,10 @@ OUTCOME_TIMEOUT = "timeout"
 #: A ``wait`` whose probe could not decide (exit code other than 0/1)
 #: ``undecided_max`` times in a row.
 OUTCOME_UNDECIDABLE = "undecidable"
+#: A probing ``wait`` with ``wake`` that a matching mesh message ended before
+#: its probe held (claunch-az237.16): the probe ran once more on arrival and
+#: still did not hold.
+OUTCOME_WOKEN = "woken"
 
 #: Effect vocabulary. Free-form strings are allowed (``a.b``), these are the
 #: ones the checker and the fallback planner know about.

@@ -390,6 +390,10 @@ class Cflow2Clock:
         #: ``(name, cwd, failed)`` per exit; ``failed`` is a record that ended
         #: without anyone asking (``failed_at``).
         self._exits: "collections.deque[Tuple[str, str, bool]]" = collections.deque()
+        # mesh deliveries waiting to be offered to their session's waits
+        # (claunch-az237.16): (session name, [{id, from, type}])
+        self._deliveries: "collections.deque[Tuple[str, List[Dict[str, Any]]]]" = \
+            collections.deque()
         #: ``(cwd, scope) -> {delegation id}`` open at the end of the last pass,
         #: excluding subagent delegations (their driver submits them itself,
         #: so it is awake). A delegation that was open and is now closed was
@@ -687,6 +691,52 @@ class Cflow2Clock:
             log.info("cflow2 clock: released %s held by %s|%s (run gone)", key,
                      entry.get("scope"), entry.get("instance"))
 
+    def mesh_delivered(self, session: str, msgs: List[Dict[str, Any]]) -> None:
+        """Mesh hook (``MeshManager.delivered_hooks``, claunch-az237.16): a
+        block was typed into ``session``. Runs on the loop, so it only
+        records and wakes the clock; the next pass offers the messages to
+        that session's ``wait.wake`` waits (:meth:`wake_waits`)."""
+        if not session or not msgs:
+            return
+        self._deliveries.append((str(session), list(msgs)))
+        loop, wake = self._loop, self._wake
+        if loop is not None and wake is not None:
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(wake.set)
+
+    def wake_waits(self, cwds: Sequence[str], now: Optional[float] = None) -> List[str]:
+        """Offer the recorded deliveries to the runs their session drives
+        (its main slot and the nested and side slots that read as it --
+        :func:`..cflow2.store.session_of`). A matching wait is marked woken
+        and measured on this same pass (:func:`..cflow2.runtime.mesh_wake`).
+        Returns ``<scope>:<instance>`` for each wait marked."""
+        if not self._deliveries:
+            return []
+        by_session: Dict[str, List[Dict[str, Any]]] = {}
+        while self._deliveries:
+            name, msgs = self._deliveries.popleft()
+            by_session.setdefault(name, []).extend(msgs)
+        marked: List[str] = []
+        for cwd in cwds:
+            for scope in cstore.list_scopes(cwd):
+                if not self.owns(scope):
+                    continue
+                try:
+                    msgs = by_session.get(cstore.session_of(scope))
+                except Exception:
+                    continue
+                if not msgs:
+                    continue
+                try:
+                    for iid in runtime.mesh_wake(msgs, now, cwd=cwd, scope=scope):
+                        marked.append(f"{scope}:{iid}")
+                        self._quiet.pop((cwd, scope), None)
+                except (runtime.FlowError, cstore.StoreError) as exc:
+                    log.debug("cflow2 wake skipped %s/%s: %s", cwd, scope, exc)
+                except Exception:
+                    log.exception("cflow2 wake failed on %s/%s", cwd, scope)
+        return marked
+
     def end_sides(self, now: Optional[float] = None) -> List[Tuple[str, str]]:
         """End what a session's exit leaves behind: its live side runs are
         aborted, and a run still standing at an end gate is finished.
@@ -935,6 +985,7 @@ class Cflow2Clock:
             self._beat(force=True)
             self.end_sides(now)
             self.resources_pass(now)
+            self.wake_waits(cwds, now)
             self._mark()
             for cwd in cwds:
                 for scope in cstore.list_scopes(cwd):
