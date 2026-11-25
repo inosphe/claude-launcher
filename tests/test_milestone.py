@@ -176,12 +176,10 @@ def test_state_assigns_in_priority_order_and_counts_blocked_scopes():
 
 
 def _bd_board(path: Path):
-    """A real bd board in ``path``: epic -> scope -> grandchild, a comment on
-    the epic. ``bd`` is what ``claunch beads`` runs (``cli_beads.BINARY``)."""
+    """Rows on the initialized bd board in ``path``: epic -> scope ->
+    grandchild, a comment on the epic. ``bd`` is what ``claunch beads`` runs
+    (``cli_beads.BINARY``)."""
     env = {**os.environ, "BD_NON_INTERACTIVE": "1"}
-    subprocess.run(["git", "init", "-q", str(path)], check=True)
-    subprocess.run(["bd", "init", "--skip-agents", "-p", "t"], cwd=path, env=env,
-                   check=True, capture_output=True, timeout=120)
 
     def bd(*args):
         out = subprocess.run(["bd", *args, "--json"], cwd=path, env=env, check=True,
@@ -219,7 +217,11 @@ def _built_bd_board(tmp_path_factory):
     """``_bd_board`` built once per module: ``bd init`` alone is ~19 s on this
     machine, and both real-board tests below only read the board. Each test
     gets its own copy (``bd_board``), so neither sees what the other did."""
-    path = tmp_path_factory.mktemp("bd-board-template")
+    from _bd_template import copy_board
+
+    # The board starts as a copy of the run's one initialized board
+    # (``tests/_bd_template.py``); only the rows are this module's.
+    path = copy_board(tmp_path_factory, tmp_path_factory.mktemp("bd-board-template"))
     return path, _bd_board(path)
 
 
