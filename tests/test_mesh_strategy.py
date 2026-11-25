@@ -288,9 +288,23 @@ def test_a_responder_edge_is_whitelisted_with_its_reason(home):
     )
 
 
+def test_a_held_responder_gets_the_edge(home):
+    """A held reviewer (exited with a hold record) is answerable -- a delivery
+    down the edge wakes it -- so the edge is made, as the roster's ``held``
+    reading promises (claunch-az237.18: refusing it sent a reuse a person
+    accepted to the next group)."""
+    mgr, mm, mesh = _cousins()
+    mgr._defs["sr"].exited = True
+    mgr._defs["sr"].held_at = "2026-11-25T08:00:00+00:00"
+    assert mm._reachability(mesh, mesh.members["rev"]) == "held"
+    asyncio.run(mm.add_responder_link("m", "w1", "rev", role="reviewer", run="r-1"))
+    assert mesh.connected("w1", "rev")
+    assert mesh.link_strategy.whitelist["rev|w1"]["reason"] == "responder"
+
+
 @pytest.mark.parametrize("case", [
     "not-a-member", "wrong-role", "no-role", "responder-exited",
-    "asker-exited", "asker-remote", "blacklisted", "no-live-run",
+    "asker-exited", "asker-held", "asker-remote", "blacklisted", "no-live-run",
 ])
 def test_a_responder_edge_is_refused_unless_it_holds(home, case):
     mgr, mm, mesh = _cousins()
@@ -305,6 +319,10 @@ def test_a_responder_edge_is_refused_unless_it_holds(home, case):
         mgr._defs["sr"].exited = True
     elif case == "asker-exited":
         mgr._defs["s1"].exited = True
+    elif case == "asker-held":
+        # the allowance is the responder's only: a held asker runs no run
+        mgr._defs["s1"].exited = True
+        mgr._defs["s1"].held_at = "2026-11-25T08:00:00+00:00"
     elif case == "asker-remote":
         mesh.peers = ["pcA", "pcB"]
         mesh.me = "pcA"
@@ -320,6 +338,9 @@ def test_a_responder_edge_is_refused_unless_it_holds(home, case):
         assert "the pair is blacklisted (reason: audit; by operator" in str(exc.value)
     if case == "no-live-run":
         assert "no live cflow run" in str(exc.value)
+    if case == "responder-exited":
+        # an exit with no hold is still refused
+        assert "cannot answer: its session is exited" in str(exc.value)
 
 
 @pytest.mark.parametrize("v2,v1,expected", [
