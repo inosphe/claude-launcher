@@ -9,6 +9,8 @@ another definition, and the beads rule block is the v1 block byte for byte.
 
 from __future__ import annotations
 
+import copy
+import functools
 import re
 import textwrap
 from pathlib import Path
@@ -30,9 +32,38 @@ RRC = WF_DIR / "v2" / "review-request-common.yaml"
 
 
 def _reviewer_ensure_text() -> str:
-    return yaml.safe_load(RRC.read_text(encoding="utf-8"))["fragments"]["reviewer-ensure-steps"]
+    return _safe_yaml(RRC)["fragments"]["reviewer-ensure-steps"]
 COMMON = WF_DIR / "v2" / "improv-common.yaml"
 SELF_IMPROVE = WF_DIR / "v2" / "self-improve-common.yaml"
+
+# The run store's disk flushes are skipped in this module (claunch-3unew):
+# see tests/_cflow2_fast_disk.py for what changes and what does not.
+from _cflow2_fast_disk import cflow2_fast_disk  # noqa: E402,F401
+
+pytestmark = pytest.mark.usefixtures("cflow2_fast_disk")
+
+
+@functools.lru_cache(maxsize=None)
+def _parsed_yaml(path: str, tracked: bool):
+    text = Path(path).read_text(encoding="utf-8")
+    if tracked:
+        return yaml.load(text, Loader=frontend._Loader)  # noqa: S506 - SafeLoader subclass
+    return yaml.safe_load(text)
+
+
+def _safe_yaml(path: Path):
+    """``yaml.safe_load`` of a packaged definition file, parsed once per
+    process. ``improv-worker-v2.yaml`` is ~880 KB and took ~0.3 s a parse;
+    the module parsed it about a hundred times (claunch-3unew). Each caller
+    gets its own deep copy, so a test that edits the document edits only its
+    copy."""
+    return copy.deepcopy(_parsed_yaml(str(path), False))
+
+
+def _tracked_yaml(path: Path):
+    """The same through ``frontend._Loader`` (line-tracking maps, YAML 1.2
+    booleans); the copy keeps the ``line``/``key_lines`` attributes."""
+    return copy.deepcopy(_parsed_yaml(str(path), True))
 
 # copied from tests/test_beads_protocol.py (not imported: that module is the
 # v1 suite and is not edited by this port)
@@ -202,7 +233,7 @@ def _procedure_prose(chart) -> str:
             continue
         seen.add(path)
         try:
-            doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+            doc = _safe_yaml(path)
         except (OSError, yaml.YAMLError):
             continue
         if not isinstance(doc, dict):
@@ -282,7 +313,7 @@ def _coding_item(tmp_path, monkeypatch, approval):
     from claude_launcher.cflow2 import frontend, inputs, runtime
 
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     doc["body"] = [{"call": "item"}, {"call": "item"}]
     doc.pop("spec", None)
     for name in ("work", "test-skipped", "commit"):
@@ -484,7 +515,7 @@ def test_coding_approval_always_holds_after_a_reject(tmp_path, monkeypatch):
 
 
 def test_coding_approval_is_a_false_by_default_boolean_and_human_only():
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     declaration = doc["inputs"]["require_coding_approval"]
     assert declaration["type"] == "bool"  # shared form renders bool as checkbox
     assert declaration["default"] is False
@@ -527,7 +558,7 @@ def test_the_plan_wait_is_one_node_on_every_path():
 def test_coding_plan_reports_the_count_the_wait_reads():
     """The agent's report and the probe read the same number, so a reader of
     the round can see why it stopped."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     plan = doc["nodes"]["coding-plan"]
     assert plan["returns"]["ok"]["plan_waiting"] == "int?"
     assert "plan_waiting" in _words(plan["done_when"])
@@ -665,7 +696,7 @@ def test_the_window_follows_the_plan_wait_and_wraps_thirty_seconds():
 
 
 def test_the_window_asks_skip_pause_reject_on_a_human_ask():
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     task = doc["nodes"]["plan-gate-choice"]
     ask = task["ask"]
     assert ask["otherwise"] == "human"
@@ -828,7 +859,7 @@ def test_pre_approval_summary_thread_opens_whenever_the_gate_stands():
     th-275cfa) — 끌 수 있는 스위치가 없고, 거절 뒤 재승인을 구할 때도 매번
     다시 연다. thread_open이 실패하면 done_when은 thread_id 대신 실패 사유를
     요구한다(claunch-vz15z)."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     assert "coding_brief_thread" not in doc["inputs"]
     plan = doc["nodes"]["coding-plan"]
     assert "thread_id" in plan["returns"]["ok"]
@@ -845,7 +876,7 @@ def test_pre_approval_summary_thread_opens_whenever_the_gate_stands():
 def test_merge_approval_is_a_false_by_default_boolean_and_human_only():
     # claunch-boxug: the switch gates the landing request itself — same shape
     # as coding approval (bool off by default, person-only, urgent card).
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     declaration = doc["inputs"]["require_merge_approval"]
     assert declaration["type"] == "bool"  # shared form renders bool as checkbox
     assert declaration["default"] is False
@@ -869,7 +900,7 @@ def test_merge_approval_gate_stands_between_peer_review_and_publish():
     # safe_load parses the YAML 1.1 ``on:`` handler key as boolean True —
     # the frontend loader keeps it the string the engine reads.
     from claude_launcher.cflow2 import frontend
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     land = doc["procedures"]["land"]
     submit = next(s for s in land["body"]
                   if isinstance(s, dict) and s.get("id") == "submit")
@@ -903,7 +934,7 @@ def _routing_item(tmp_path, monkeypatch, values, data=None, items=1):
     from claude_launcher.cflow2 import frontend, inputs, runtime
 
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     doc["body"] = [{"call": "item"}] * items
     doc.pop("spec", None)
     for name in ("work", "test-skipped", "commit", "review"):
@@ -1300,7 +1331,7 @@ def test_common_compiles_on_its_own():
 
 
 def test_every_v1_step_is_mapped():
-    v1 = yaml.safe_load(V1.read_text(encoding="utf-8"))
+    v1 = _safe_yaml(V1)
     assert set(v1["steps"]) == set(V1_TO_V2)
     assert len(V1_TO_V2) == 41
 
@@ -1348,7 +1379,7 @@ def test_worker_round_is_callable_from_an_including_definition():
 
 
 def test_land_returns_landed_held_rework():
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     land = doc["procedures"]["land"]
     # blocked is the fourth (claunch-improver-integration-request-blocked-o6paj):
     # "the landing request was not raised because it is blocked" had no
@@ -1437,7 +1468,7 @@ def _integration_validation_run(tmp_path, *, review_step=False):
     import json
     from claude_launcher.cflow2 import frontend, runtime
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     loop = _find_id(doc["procedures"]["land"]["body"], "integration-validation-loop")
     before = ["review-sentinel"] if review_step else []
     if review_step:
@@ -1528,7 +1559,7 @@ def test_a_user_choose_outside_the_allowed_list_is_still_refused():
 
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     doc["nodes"]["work"] = {"prompt": "work"}
     doc["body"] = [
         {"call": "item"},
@@ -1581,7 +1612,7 @@ def test_no_ask_user_is_followed_by_a_hand_written_decision_cond():
 def test_rules_and_master_merge_invariant():
     chart = _chart()
     assert {"no-master-merge", "no-premature-rebase", "scope-discipline"} <= set(chart.rules)
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     rule = doc["rules"]["no-master-merge"]
     assert "claunch-97knp" in rule["why"]
     # claunch-yzwut: the unconditional never_effect invariant could not admit
@@ -1609,7 +1640,7 @@ def _procedure_run(tmp_path, monkeypatch, body, values):
     from claude_launcher.cflow2 import frontend, inputs, runtime
 
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     doc["body"] = body
     doc.pop("spec", None)
     chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
@@ -2033,9 +2064,9 @@ def test_beads_common_raw_text_is_the_v1_block():
 
 
 def test_beads_common_loaded_value_is_the_v1_block():
-    v1 = yaml.safe_load(V1.read_text(encoding="utf-8"))
+    v1 = _safe_yaml(V1)
     v1_block = _block(v1["steps"]["intake"]["instructions"])
-    common = yaml.safe_load(COMMON.read_text(encoding="utf-8"))
+    common = _safe_yaml(COMMON)
     assert _words(_block(common["fragments"]["beads-common"])) == _as_v2(v1_block)
     chart = _chart()
     intake_issue = next(n for n in chart.nodes.values() if n.label == "intake-issue")
@@ -2060,7 +2091,7 @@ def test_pool_answer_assigning_back_is_named_and_announced():
     assert "`ASSIGNED by leader: <그 세션> <이유>`" in common
     # v1 wrapup lists the same three answers; the shared block promises no
     # user notice because only v2's queue-recheck sends one.
-    v1_wrapup = _words(yaml.safe_load(V1.read_text(encoding="utf-8"))
+    v1_wrapup = _words(_safe_yaml(V1)
                        ["steps"]["wrapup"]["instructions"])
     assert "(3) 물어 온 이 세션에 배정" in v1_wrapup
     assert "사용자에게 알린다" not in common
@@ -2071,7 +2102,7 @@ def test_pool_answer_assigning_back_is_named_and_announced():
 
 def _v1_triggers() -> dict:
     """v1 step id -> [(do, at)] as v1's model reads them (bare name = enter)."""
-    v1 = yaml.safe_load(V1.read_text(encoding="utf-8"))
+    v1 = _safe_yaml(V1)
     out = {}
     for sid, step in v1["steps"].items():
         raw = (step or {}).get("triggers")
@@ -2188,14 +2219,14 @@ def test_the_round_decides_its_landing_medium_and_publishes_a_pr():
     for push in pushes:
         assert {"medium", "pr_url", "pr_number", "base"} <= set(push["item"])
     # the leader's queue type declares them
-    common = yaml.safe_load(COMMON.read_text(encoding="utf-8"))
+    common = _safe_yaml(COMMON)
     assert {"medium", "pr_url", "pr_number", "base"} <= set(
         common["collection_types"]["landing-queue"]["item"])
 
 
 def test_remote_setup_reads_the_preflight_and_the_force_inputs():
     text = V2.read_text(encoding="utf-8")
-    doc = yaml.safe_load(text)
+    doc = _safe_yaml(V2)
     prompt = doc["nodes"]["remote-setup"]["prompt"]
     assert "claunch cflow2 pr-preflight" in prompt
     assert "${data.inputs.force_pr}" in prompt and "${data.inputs.force_no_pr}" in prompt
@@ -2209,7 +2240,7 @@ def test_remote_setup_reads_the_preflight_and_the_force_inputs():
 def _medium_flow(tmp_path, *, verified=False):
     """landing-medium and pr-publish as they are in the definition, with their
     skeleton and the two attempt tasks, in a small workflow."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     procs = {k: doc["procedures"][k] for k in ("pr-or-local", "local-landing", "landing-medium", "pr-publish")}
     nodes = {k: {kk: vv for kk, vv in doc["nodes"][k].items() if kk in ("title", "prompt", "returns")}
              for k in ("remote-setup", "pr-open", "local-landing-policy")}
@@ -2465,7 +2496,7 @@ def test_the_landing_record_carries_the_worktree_branch_setup_named(tmp_path, mo
     """
     from claude_launcher.cflow2 import frontend, runtime
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     procs = {k: doc["procedures"][k]
              for k in ("pr-or-local", "local-landing", "landing-medium",
                        "pr-publish", "landing-status")}
@@ -2521,7 +2552,7 @@ def test_a_local_landing_record_keeps_the_worktree_too(tmp_path, monkeypatch):
     """
     from claude_launcher.cflow2 import frontend, runtime
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     procs = {k: doc["procedures"][k]
              for k in ("pr-or-local", "local-landing", "landing-medium")}
     nodes = {k: {kk: vv for kk, vv in doc["nodes"][k].items() if kk in ("title", "prompt", "returns")}
@@ -2574,8 +2605,7 @@ def test_landing_status_rewrites_only_the_status(tmp_path, monkeypatch):
                                               "base": "master", "pr_url": "u",
                                               "pr_number": 7}}},
             "nodes": {"after": {"prompt": "after"}},
-            "procedures": {"landing-status": yaml.safe_load(
-                V2.read_text(encoding="utf-8"))["procedures"]["landing-status"]},
+            "procedures": {"landing-status": _safe_yaml(V2)["procedures"]["landing-status"]},
             "body": [{"call": "landing-status", "bind": "landing",
                       "with": {"landing": "$params.record", "status": "merged"}},
                      "after"]}
@@ -2617,7 +2647,7 @@ def test_every_branch_that_lands_records_the_merged_status():
     봉인 없이도 답이 서게 하는 자리). 그래서 불변식은 자리가 아니라 목록
     안의 유일성과 방향이다 — 순서를 한 모양으로 못 박으면 두 요구가
     서로를 밀어낸다."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     assert "status" in doc["data"]["landing"], "the landing record declares no status"
     seen = 0
     for seq in _step_lists(doc):
@@ -2659,7 +2689,7 @@ def _review_route(tmp_path, relation):
 
     from claude_launcher.cflow2 import frontend, inputs as inputs_mod, runtime
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
 
     def find(o):
         if isinstance(o, dict):
@@ -2718,7 +2748,7 @@ def test_landing_leaders_third_group_is_the_mesh_root():
     the order stays nearest first, so it is tried last."""
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     ask = doc["nodes"]["landing-review-leader"]["ask"]
     assert [(c["role"], c["scope"]) for c in ask["from"]] == [
         ("leader", "ancestor"),
@@ -2740,7 +2770,7 @@ def test_stacked_landing_review_reaches_the_leader_like_independent():
     after the worker parent, which stays first for a real stack."""
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     stacked = doc["nodes"]["landing-review"]["ask"]["from"]
     leader = doc["nodes"]["landing-review-leader"]["ask"]["from"]
     assert stacked[0] == {"role": "worker", "scope": "ancestor"}
@@ -2831,7 +2861,7 @@ def _peer_review_ask(tmp_path, issue, items=None, workspace_move=None):
 
     from claude_launcher.cflow2 import frontend, runtime
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     setup = {k: v for k, v in doc["nodes"]["branch-setup"].items() if k in ("title", "returns")}
     nodes = {"branch-setup": {**setup, "prompt": "branch-setup"},
              "peer-review": doc["nodes"]["peer-review"],
@@ -3001,7 +3031,7 @@ def test_the_item_list_the_ask_reads_does_not_survive_into_a_stack_only_round(
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     chart, runtime = _items_pass_chart(doc)
     kw = {"cwd": str(tmp_path), "scope": "ip"}
     t = [1.0]
@@ -3040,7 +3070,7 @@ def test_items_pass_completes_in_a_stack_only_round_with_an_empty_list():
     of skipping and leaving the slot untouched."""
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     ip = _batch_step(doc, "items-pass")
     arms = ip["cond"]
     assert "if" in arms[0] and "then" in arms[0]
@@ -3185,7 +3215,7 @@ def test_resolve_issue_mints_an_issue_when_none_is_bound():
     """claunch-jx4xx: a round that left resolve-issue without an issue could
     not be queued for landing (NOT queued, claunch-b7bvt). Every branch but
     the user's explicit none now ends with an issue id."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     options = doc["procedures"]["resolve-issue"]["body"]["choose"]["options"]
     wait = _then_nodes(options["no-issue-wait"])
     assert wait[0] == "issue-create"
@@ -3205,7 +3235,7 @@ def test_resolve_issue_mints_an_issue_when_none_is_bound():
 def test_the_landing_request_is_gated_on_a_bound_issue():
     """claunch-jx4xx: the gate runs just before integration-request, only when
     the round has no issue and the user did not say none, and it rebinds claim."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     gate = _find_id(doc["procedures"], "issue-gate")
     assert gate["cond"][0]["if"] == "$data.claim.issue == null and $data.claim.how != 'none'"
     late = gate["cond"][0]["then"]
@@ -3250,7 +3280,7 @@ def test_a_pending_start_issue_is_waited_for_then_recorded(tmp_path):
     import yaml
     from pathlib import Path
     root = Path(__file__).resolve().parents[1] / "src/claude_launcher/workflows"
-    v2 = yaml.safe_load((root / "v2/improv-worker-v2.yaml").read_text(encoding="utf-8"))
+    v2 = _safe_yaml(root / "v2/improv-worker-v2.yaml")
     intake = v2["nodes"]["intake"]["prompt"]
     assert "start issue pending:" in intake
     assert "보드를 뒤지거나" in intake and "intake-issue가 한다" in intake
@@ -3282,7 +3312,7 @@ def _find_id(tree, wanted):
 def _prior_flow(tmp_path):
     """intake -> the prior-search block as it is in the definition ->
     intake-issue, with the three nodes' prompts and returns (claunch-onbdf)."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     block = _find_id(doc["procedures"], "prior-search")
     keep = ("title", "prompt", "returns", "executor", "effects")
     nodes = {k: {kk: vv for kk, vv in doc["nodes"][k].items() if kk in keep}
@@ -3350,7 +3380,7 @@ def test_the_end_question_can_be_posed(tmp_path, monkeypatch):
     new task leads to end-new-task, not to work done outside the run."""
     from claude_launcher.cflow2 import runtime
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     decision = _find_id(doc["procedures"], "end-watch")
     flow = {"cflow": 2, "name": "end-flow", "include": ["ask-common", "self-improve-common"],
             "nodes": _end_stubs(), "body": [decision]}
@@ -3381,7 +3411,7 @@ def test_end_new_task_starts_the_next_run_and_keeps_the_session():
     longer raises keep-alive around the run's end (claunch-5aysr): lowering
     it again was the step that let a pending kill-on-end land on the new
     run; the daemon re-reads the slot beside the kill instead."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     node = doc["nodes"]["end-new-task"]
     text = node["prompt"]
     assert "claunch keep-alive" not in text
@@ -3405,7 +3435,7 @@ def test_end_new_task_carries_the_relation_into_the_next_run():
     claunch-az237.9, and a filled input cannot be rewritten by flow_input.
     The next run now gets ``relation``: the answer's ``relation:`` line, else
     this run's own value. Both parent-facing question texts ask for that line."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     text = _words(doc["nodes"]["end-new-task"]["prompt"])
     assert "독립된 한 줄 `relation: independent` 또는 `relation: stacked`" in text
     assert "그 밖의 표현(산문 속 「independent로」 등)은 읽지 않는다" in text
@@ -3422,7 +3452,7 @@ def test_end_new_task_prompt_renders_this_runs_relation(tmp_path, monkeypatch):
     when the answer names no relation."""
     from claude_launcher.cflow2 import frontend, runtime
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     flow = {"cflow": 2, "name": "end-new-task-flow",
             "inputs": {"relation": doc["inputs"]["relation"]},
             "data": {"claim": {"issue": "claunch-x"}},
@@ -3448,7 +3478,7 @@ def test_reviewer_is_released_at_auto_release_and_recycled_on_new_task():
     claunch-4hpjw moved the filing to the daemon (daemon/reviewer_recycle.py,
     a five-minute card approved when unanswered); reviewer-ensure waits out a
     still-pending request instead of withdrawing it."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     nodes = doc["nodes"]
     release = _words(nodes["auto-release"]["prompt"])
     assert "settle-reap" in release and "MCP `kill`" in release
@@ -3494,7 +3524,7 @@ def test_the_review_report_thread_is_opened_and_the_reviewer_invited():
     실측(s7358): 16:34:40에 s6557을 초대했는데 ask는 s6551-rev에게 갔고
     16:34:58에 두 번째 손님이 붙어 쓰레드에 리뷰어가 둘이 됐다.
     """
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     nodes = doc["nodes"]
     open_ = _words(nodes["review-report-thread"]["prompt"])
     invite = _words(nodes["review-invite"]["prompt"])
@@ -3572,7 +3602,7 @@ def test_reviewer_ensure_returns_a_session_name_not_a_handle():
     핸들을 그대로 넘기면 초대가 404가 된다. 관계 주석을 값에 붙이지도 않는다 —
     필드는 값 하나이고, 설명이 붙으면 다음 노드가 그 문자열을 이름으로 쓴다.
     """
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     ensure = _words(_reviewer_ensure_text())
     assert "`reviewer` 필드에는 세션 이름을 넣는다 — 핸들이 아니다" in ensure
     assert "claunch mesh members" in ensure
@@ -3689,7 +3719,7 @@ def _review_thread_run(tmp_path, thread_value):
 
     from claude_launcher.cflow2 import frontend, runtime
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     submit = _find_id(doc, "submit")
     # The entry is found by the NODE it runs, not by the string "review_thread".
     # A lookup keyed on the bind would die with StopIteration when the bind is
@@ -3824,7 +3854,7 @@ def test_self_improve_reviews_aligns_registers_and_asks_again(tmp_path, monkeypa
     issue. Nothing ends the run until one of end/hold/new-task is answered."""
     from claude_launcher.cflow2 import frontend, runtime
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     flow = {"cflow": 2, "name": "self-improve-flow",
             "include": ["ask-common", "self-improve-common"],
             "nodes": _end_stubs(), "body": [_find_id(doc["procedures"], "end-watch")]}
@@ -3874,7 +3904,7 @@ def test_self_improve_reviews_aligns_registers_and_asks_again(tmp_path, monkeypa
 def _end_flow(tmp_path):
     """The end-watch loop compiled alone, with the end nodes stubbed."""
     from claude_launcher.cflow2 import frontend
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     flow = {"cflow": 2, "name": "end-flow", "include": ["ask-common", "self-improve-common"],
             "nodes": _end_stubs(), "body": [_find_id(doc["procedures"], "end-watch")]}
     return frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
@@ -4059,7 +4089,7 @@ def test_end_hold_sends_the_session_to_hold_without_keep_alive():
     daemon/hold.py). keep-alive would keep the session out of the idle hold
     and delivery-hold would leave a woken session unable to be held again, so
     neither is set; `claunch hold` runs after release-decision is posed."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     text = doc["nodes"]["end-hold"]["prompt"]
     assert "claunch keep-alive $CLAUNCH_SESSION" not in text
     assert "delivery-hold $CLAUNCH_SESSION --on" not in text
@@ -4119,8 +4149,8 @@ def test_self_improve_nodes_keep_registration_behind_the_person():
     """claunch-c4e6f: the review and the discussion create no issue; only
     register (after the person's register answer) does, with label
     self-improve, no assignee, and the REGISTERED marker settle-check reads."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
-    lib = yaml.safe_load(SELF_IMPROVE.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
+    lib = _safe_yaml(SELF_IMPROVE)
     assert lib["kind"] == "library" and lib["include"] == ["ask-common"]
     nodes = dict(lib["procedures"]["self-improve"]["nodes"], **doc["nodes"])
     for name in ("self-improve-review", "self-improve-discuss", "self-improve-register"):
@@ -4211,7 +4241,7 @@ def test_self_improve_without_an_issue_renders_the_issue_as_empty(tmp_path, monk
 def test_improv_worker_calls_self_improve_with_its_own_issue_and_definition():
     """claunch-c4e6f.1: the worker hands the library its claimed issue, its
     canonical definition and the retrospective's RETRO comment as the basis."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     assert "self-improve-common" in doc["include"]
     call = _find_id(doc["procedures"], "self-improve")
     assert call["call"] == "self-improve"
@@ -4245,7 +4275,7 @@ def _await_flow():
 
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     loop = _find_id(doc["procedures"], "await")
     opts = loop["loop"]["do"]["choose"]["options"]
     nodes = {"landing-nudge": {k: v for k, v in doc["nodes"]["landing-nudge"].items()
@@ -4311,7 +4341,7 @@ def _settle_flow():
 
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     watch = _find_id(doc["procedures"], "settle-watch")["loop"]["do"]
     poll = watch["try"]
     opts = poll["retry"]["do"]["choose"]["options"]
@@ -4394,7 +4424,7 @@ def test_the_retrospective_reads_the_pack_and_runs_inline():
     # sends with `claunch retro <session>`; the node only has it read.
     assert "`claunch retro --print`" in words
     assert "RETRO @ <런 id>" in words
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     assert doc["nodes"]["retrospective"]["executor"] == ["inline"]
     # Placed after the settlement and before the end decision.
     body = doc["procedures"]["settle"]["body"]
@@ -4409,7 +4439,7 @@ def test_a_failed_retrospective_still_reaches_the_end_decision(tmp_path, monkeyp
     from claude_launcher.cflow2 import frontend, runtime
 
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     body = doc["procedures"]["settle"]["body"]
     retro = next(b for b in body
                  if isinstance(b, dict) and b.get("try") == {"seq": ["retrospective"]})
@@ -4442,7 +4472,7 @@ def test_the_tries_rule_reaches_the_exploring_nodes_and_their_returns_require_it
     from claude_launcher.cflow2 import runtime
     chart = _chart()
     assert "record-tries" in chart.rules
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     assert doc["rules"]["record-tries"]["deliver"] == list(TRIES)
     for label in TRIES:
         name = TRIES_IN.get(label, "improv-worker-v2")
@@ -4451,7 +4481,7 @@ def test_the_tries_rule_reaches_the_exploring_nodes_and_their_returns_require_it
         # delivered by the compiler, not typed into each prompt
         assert "TRIED:" in rules, label
         assert "TRIED:" not in authored, label
-        src = yaml.safe_load((V2.parent / f"{name}.yaml").read_text(encoding="utf-8"))
+        src = _safe_yaml(V2.parent / f"{name}.yaml")
         ok = src["nodes"][label]["returns"]["ok"]
         assert ok["tried"] == "list", label
         # required (an empty list is the answer for a round that went straight)
@@ -4463,7 +4493,7 @@ def test_the_tries_rule_reaches_the_exploring_nodes_and_their_returns_require_it
 
 
 def test_wrapup_leaves_the_html_report_to_round_report():
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     words = _words(doc["nodes"]["wrapup"]["prompt"])
     # s906/s910/s934/s935: the driver wrote the page in wrapup and the
     # round-report delegation wrote it again
@@ -4491,10 +4521,10 @@ _OWN_ARTIFACT_LINES = (
 @pytest.mark.parametrize("which", ["v1"])
 def test_wrapup_removes_the_test_artifacts_its_own_session_made(which):
     if which == "v1":
-        step = yaml.safe_load(V1.read_text(encoding="utf-8"))["steps"]["wrapup"]
+        step = _safe_yaml(V1)["steps"]["wrapup"]
         words, done = _words(step["instructions"]), _words(step["done_when"])
     else:
-        node = yaml.safe_load(V2.read_text(encoding="utf-8"))["nodes"]["wrapup"]
+        node = _safe_yaml(V2)["nodes"]["wrapup"]
         words, done = _words(node["prompt"]), _words(node["done_when"])
     assert "basetemp는 지우지 않는다" not in words
     for line in _OWN_ARTIFACT_LINES:
@@ -4509,10 +4539,10 @@ def test_wrapup_keeps_a_held_rounds_preview_ref(which):
     # evidence of a frozen round; deleting it in a hold wrapup sends the
     # leader's integrate back to re-measure (rc=1)
     if which == "v1":
-        step = yaml.safe_load(V1.read_text(encoding="utf-8"))["steps"]["wrapup"]
+        step = _safe_yaml(V1)["steps"]["wrapup"]
         words, done = _words(step["instructions"]), _words(step["done_when"])
     else:
-        node = yaml.safe_load(V2.read_text(encoding="utf-8"))["nodes"]["wrapup"]
+        node = _safe_yaml(V2)["nodes"]["wrapup"]
         words, done = _words(node["prompt"]), _words(node["done_when"])
     assert "`refs/claunch/preview/<세션>-*`" not in words
     assert ("`refs/claunch/preview/<브랜치>`는 회차가 착지했을 때만 지운다. "
@@ -4523,7 +4553,7 @@ def test_wrapup_keeps_a_held_rounds_preview_ref(which):
 
 
 def test_v2_wrapup_uses_bounded_cleanup_and_records_deferred_items():
-    node = yaml.safe_load(V2.read_text(encoding="utf-8"))["nodes"]["wrapup"]
+    node = _safe_yaml(V2)["nodes"]["wrapup"]
     words, done = _words(node["prompt"]), _words(node["done_when"])
     assert "artifact_cleanup {}" in words and "plan_id" in words
     assert "cleanup_pending" in words and "cleanup_pending" in done
@@ -4536,21 +4566,21 @@ def test_v2_wrapup_uses_bounded_cleanup_and_records_deferred_items():
 def test_v1_wrapup_cleanup_stays_inside_the_reminder_window():
     # the reminder re-fire carries only the first _INSTRUCTIONS_LIMIT chars
     from claude_launcher.daemon.cflow_clock import _INSTRUCTIONS_LIMIT
-    step = yaml.safe_load(V1.read_text(encoding="utf-8"))["steps"]["wrapup"]
+    step = _safe_yaml(V1)["steps"]["wrapup"]
     window = step["instructions"][:_INSTRUCTIONS_LIMIT]
     assert "부산물의 정리**" in _words(window)
     assert "이 세션이 직접 만든 테스트 부산물은 이 세션이 전부 지운다" in window
 
 
 def test_v2_wrapup_artifacts_reach_the_round_report():
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     assert doc["nodes"]["wrapup"]["returns"]["ok"]["artifacts"] == "list?"
     words = _words(doc["nodes"]["round-report"]["prompt"])
     assert "정리한 테스트 부산물: ${result.wrapup.value.artifacts}" in words
 
 
 def test_round_report_reads_the_round_records_before_writing():
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     node = doc["nodes"]["round-report"]
     words = _words(node["prompt"])
     assert "${result.wrapup.value.gaps}" in words
@@ -4573,7 +4603,7 @@ def _peer_review_loop(tmp_path):
 
     from claude_launcher.cflow2 import frontend, runtime
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
 
     def find(o):
         if isinstance(o, dict):
@@ -4690,7 +4720,7 @@ def test_the_request_nudge_is_sent_after_the_routing_result():
     sends it, from the daemon's ``landing request routed`` block."""
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     req = " ".join(doc["nodes"]["integration-request"]["prompt"].split())
     assert "이 스텝에서는 요청 nudge를 보내지 않는다" in req
     assert "landing request routed" in req
@@ -4714,7 +4744,7 @@ def test_a_long_landing_wait_alerts_the_user_by_thread_before_the_loop_limit():
     nudge: a sixth nudge cannot happen before the loop stops."""
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     node = doc["nodes"]["landing-nudge"]
     nudge = _flat(node["prompt"])
     for anchor in ("사용자 알림", "`thread_reply`", "`thread_open`",
@@ -4755,7 +4785,7 @@ def test_the_test_decision_is_a_self_gate_with_measured_skip_conditions():
     Anything unclear is ``run``."""
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     decision = _find_id(doc, "test-decision")["choose"]
     assert decision["chooser"] == "agent" and decision["require_reason"] is True
     assert set(decision["options"]) == {"run", "skip"}
@@ -4774,7 +4804,7 @@ def test_a_skipped_test_leaves_a_board_marker_the_landing_steps_read():
     marker instead of escalating or re-measuring."""
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     nodes = doc["nodes"]
     skipped = _flat(nodes["test-skipped"]["prompt"])
     assert "TESTS SKIPPED @ <HEAD 해시>:" in skipped
@@ -4911,7 +4941,7 @@ def test_a_header_bar_skip_goes_on_to_commit(tmp_path, monkeypatch):
 def test_targeted_test_says_how_a_header_bar_verdict_is_read():
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     node = doc["nodes"]["targeted-test"]
     prompt = _flat(node["prompt"])
     assert "human_verdict" in prompt
@@ -4992,7 +5022,7 @@ def _pending_run(tmp_path, monkeypatch):
     from claude_launcher.cflow2 import frontend, runtime
 
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     doc.pop("spec", None)
     land = doc["procedures"]["land"]
     land["body"] = [_find_id(land["body"], "tests-pending-route")]
@@ -5111,7 +5141,7 @@ def test_a_lost_run_is_marked_by_the_watch():
     from claude_launcher.cflow2 import frontend
 
     # the engine's loader: YAML 1.1 safe_load reads the key `on` as True
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     col = doc["collections"]["pending_tests"]
     assert col["watch"]["on"] == {0: {"set": {"status": "finished"}},
                                   3: {"set": {"status": "lost"}}}
@@ -5122,7 +5152,7 @@ def test_a_lost_run_is_marked_by_the_watch():
 
 
 def test_the_cap_waits_before_a_new_round_when_pending_max_runs_are_out():
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     rounds = _find_id(doc["body"], "rounds")
     ids = [c.get("id") for c in rounds["loop"]["do"] if isinstance(c, dict)]
     assert ids.index("pending-collect-gate") < ids.index("pending-gate") < ids.index("round")
@@ -5136,7 +5166,7 @@ def test_the_pending_run_form_records_its_own_pid_and_its_grant():
     form writes its pid to a file from inside; a stalled record's live pid is
     checked against its command line (pid reuse); and the prompts say the
     pending run keeps the session's one targeted grant."""
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     nodes = doc["nodes"]
     measure = " ".join(nodes["targeted-test"]["prompt"].split())
     assert "( echo $BASHPID > <pid>;" in measure
@@ -5156,7 +5186,7 @@ def test_the_test_continued_sections_keep_their_items_in_order():
     """claunch-q4tzl: section 3 (the next round queues behind this run) comes
     after section 2's whole item list and the board-marker paragraph, so the
     issue/open items and that paragraph are not read as part of section 3."""
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     text = doc["nodes"]["test-continued"]["prompt"]
     at = [text.index(s) for s in (
         "── 2. 대기열에 올린다 ──", "· pid:", "· issue:", "· open: true.",
@@ -5213,7 +5243,7 @@ def test_the_tests_loop_judges_new_failures_only(tmp_path, monkeypatch, value, n
 def test_the_targeted_test_prompt_says_how_preexisting_failures_are_reported():
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     nodes = doc["nodes"]
     measure = _flat(nodes["targeted-test"]["prompt"])
     for anchor in ("PREEXISTING FAILURES @ <base_commit>", "--known-failures <파일>",
@@ -5415,7 +5445,7 @@ def test_intake_leaves_code_reading_and_measuring_to_later_steps():
     done = _words(node.get("done_when"))
     sim_check = next(n for n in chart.nodes.values() if n.label == "sim-check")
     sim = _words(sim_check.get("prompt"))
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     scope_help = _words(doc["inputs"]["scope"]["help"])
     assert "intake는 범위를 기능 수준으로 적고, 바꿀 파일은 coding-plan이 고른다" in scope_help
     assert "intake가 목표에서 정한다" not in scope_help
@@ -5553,7 +5583,7 @@ def _rework_budget_chart(tmp_path):
     batch 루프의 try/catch)으로 감싼 작은 차트."""
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     nodes = {k: doc["nodes"][k] for k in
              ("landing-declined", "rework-auto", "rework-gate", "landing-declined-hold")}
     flow = {
@@ -5859,7 +5889,7 @@ def test_a_blocked_landing_request_is_a_declared_outcome():
     20261027-164135-3ad031, journal 02:33:08, five ``fail`` lines down to
     ``rounds@2 -> finally: settle``.
     """
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     req = doc["nodes"]["integration-request"]
     assert set(req["returns"]) == {"ok", "blocked", "retry"}
     assert req["returns"]["blocked"] == {"reason": "str"}
@@ -5870,7 +5900,7 @@ def test_land_declares_and_routes_blocked_out_of_the_batch():
     ``batch`` try as a non-ok result, and ``_loop_body_done`` completes it
     upward (``if outcome != OUTCOME_OK: _complete(...)``) -- the same escape
     as ``fail``."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     land = doc["procedures"]["land"]
     # pr-submitted (claunch-ijkge) is the auto_merge=false ending: the round
     # stops at PR submission and the person merges, so it is a declared
@@ -5919,7 +5949,7 @@ def test_auto_merge_is_a_pr_input_defaulting_to_the_current_behaviour():
     (landing request, parent's merge, landed), and the manual-merge path is
     the opt-in. A default of ``false`` would have changed every existing run
     into a run that stops at the PR."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     spec = doc["inputs"]["auto_merge"]
     assert spec["type"] == "bool"
     assert spec["default"] is True
@@ -5935,7 +5965,7 @@ def test_auto_merge_false_ends_the_round_at_pr_submission():
     ends the landing right there with its own outcome -- not by continuing to
     the landing request, which would put the parent back in the merge seat
     the person just took."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     submit = _find_id(doc["procedures"]["land"]["body"], "submit")
     ids = [n.get("id") for n in submit["loop"]["do"] if isinstance(n, dict)]
     assert ids.index("publish") < ids.index("pr-submitted-route")
@@ -5959,7 +5989,7 @@ def test_the_submitted_pr_marker_is_what_leaves_the_issue_in_review():
     """The board is the record the workflow and the person both read, so the
     marker has to be written by the round that submitted, and the round must
     not close the issue itself -- the merge has not happened yet."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     task = doc["nodes"]["pr-submitted-mark"]
     prose = _words(task["prompt"])
     for anchor in ("PR SUBMITTED @ <tip> <url>", "--status in_review",
@@ -5972,7 +6002,7 @@ def test_the_submitted_pr_marker_is_what_leaves_the_issue_in_review():
 
 
 def test_wrapup_does_not_close_a_submitted_pr_issue():
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     wrap = _words(doc["nodes"]["wrapup"]["prompt"])
     assert "PR만 제출하고 끝난 회차로 왔으면" in wrap
     assert "닫지 않는다" in wrap
@@ -5985,7 +6015,7 @@ def test_settle_reads_a_submitted_pr_as_settled_for_this_session():
     not this session's act. The exception is narrow -- in_review plus this
     session's own marker -- so a stale in_review from another cause still
     blocks."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     check = _find_id(doc["procedures"]["settle"]["body"], "settle-check")
     prose = _words(check["choose"]["prompt"])
     assert "PR만 제출하고 머지를 남긴 이슈" in prose
@@ -5999,7 +6029,7 @@ def test_a_local_fallback_warns_the_person_before_the_branch_can_be_lost():
     falls back to a local branch. That branch lives only in this machine's
     checkout, so the person has to see the warning -- a board comment alone
     does not reach them."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     submit = _find_id(doc["procedures"]["land"]["body"], "submit")
     warn = _find_id(submit, "local-warning")
     branch = warn["cond"][0]
@@ -6028,7 +6058,7 @@ def _local_warning_flow(landing, tmp_path):
     condition and the node come from the definition, so what is measured is
     the engine's routing plus the reason reaching the warning text.
     """
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     submit = _find_id(doc["procedures"]["land"]["body"], "submit")
     warn = _find_id(submit, "local-warning")
     flow = {
@@ -6126,7 +6156,7 @@ def test_the_request_prompt_states_what_a_blocked_round_does_not_do():
     supposed to be protecting (the vacuous-assertion class this issue family
     has paid for four times).
     """
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     prompt = _words(doc["nodes"]["integration-request"]["prompt"])
     for anchor in ("in_review로 전이하지 않는다",
                    "`LANDING REQUEST` 코멘트를 남기지 않는다",
@@ -6156,7 +6186,7 @@ def test_the_prompt_narrows_the_trigger_to_a_round_that_arrives_blocked():
     the unreachable trigger is gone, **and** the prompt states why a hold
     never reaches here, with the field that carries the answer away.
     """
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     prompt = _words(doc["nodes"]["integration-request"]["prompt"])
 
     # The unreachable trigger, as 86a8a77b wrote it.
@@ -6207,7 +6237,7 @@ def test_the_prompt_tells_the_next_round_how_to_clear_the_blocked_marker():
 
     Read from ``prompt`` alone, for the reason given in the sibling tests.
     """
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     prompt = _words(doc["nodes"]["integration-request"]["prompt"])
 
     assert _words("CLEARED: 착지 요청 없음 @ <tip>") in prompt
@@ -6256,7 +6286,7 @@ def test_a_blocked_request_reaches_queue_recheck(tmp_path, monkeypatch):
     from claude_launcher.cflow2 import frontend, runtime
 
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     doc.pop("spec", None)
 
     # land: keep the submit loop (and the packaged integration-request call
@@ -6313,7 +6343,7 @@ def test_landing_entry_seeds_the_first_round_and_the_recheck_is_the_invalidation
     later round takes its kind from ``data.recheck.mode``, and queue-recheck
     rewrites that with ``full`` on both of its continuing answers — that
     rewrite is the invalidation, so the definition needs no reset node."""
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
 
     steps = doc["body"]["try"]
     assert [s["id"] for s in steps] == ["entry-mode", "rounds"]
@@ -6387,7 +6417,7 @@ def _entry_mode_chart(doc, rounds):
 
 
 def test_start_at_landing_calls_the_first_round_land_only(tmp_path):
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     chart, runtime = _entry_mode_chart(doc, rounds=1)
     kw = {"cwd": str(tmp_path), "scope": "landing", "now": 1.0}
     st = runtime.start(chart, caps={}, inputs={"start_at": "landing"}, **kw)
@@ -6397,7 +6427,7 @@ def test_start_at_landing_calls_the_first_round_land_only(tmp_path):
 def test_a_full_start_calls_the_first_round_full(tmp_path):
     """The default path is unchanged: a run that says nothing about its entry
     still hands ``full`` to the first round."""
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     chart, runtime = _entry_mode_chart(doc, rounds=1)
     kw = {"cwd": str(tmp_path), "scope": "full", "now": 1.0}
     st = runtime.start(chart, caps={}, inputs={"start_at": "full"}, **kw)
@@ -6407,7 +6437,7 @@ def test_a_full_start_calls_the_first_round_full(tmp_path):
 def test_the_second_round_takes_the_recheck_kind_not_the_seed(tmp_path):
     """The seed runs once, in front of the loop. Round two takes whatever
     queue-recheck wrote, which in the canon is ``full``."""
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     chart, runtime = _entry_mode_chart(doc, rounds=2)
     kw = {"cwd": str(tmp_path), "scope": "landing-two", "now": 1.0}
     st = runtime.start(chart, caps={}, inputs={"start_at": "landing"}, **kw)
@@ -6420,7 +6450,7 @@ def test_the_second_round_takes_the_recheck_kind_not_the_seed(tmp_path):
 # --------------------------------------------------------------------------- #
 def test_intake_opens_the_rounds_plan():
     """Entering intake rolls the plan to this round (trigger plan-round)."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     assert {"do": "plan-round", "at": "enter"} in doc["nodes"]["intake"]["triggers"]
 
 
@@ -6432,7 +6462,7 @@ def test_the_plan_is_first_written_in_the_item_after_the_consult():
     chart = _chart()
     assert [n.id for n in chart.nodes.values() if n.label == "plan-seed"] == ["round/item/plan-seed"]
     assert [n.id for n in chart.nodes.values() if n.label == "coding-plan"] == ["round/item/coding-plan"]
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     body = doc["procedures"]["worker-round"]["body"]
     [start] = [s for s in body if isinstance(s, dict) and s.get("id") == "round-start"]
     head = [s.get("id") if isinstance(s, dict) else s for s in start["cond"][1]["else"]]
@@ -6443,7 +6473,7 @@ def test_every_plan_writer_is_told_to_open_this_round_first():
     """The trigger is asynchronous; the rule delivered to each node that
     writes the plan says to call plan_new_round when the plan is another
     round's, and plan-seed writes only when this round's plan has no steps."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     rule = doc["rules"]["plan-panel"]
     assert {"coding-plan", "plan-seed", "implement", "investigate"} <= set(rule["deliver"])
     text = _words(rule["text"])
@@ -6460,7 +6490,7 @@ def test_remeasured_comment_names_the_tests_a_sampled_run_executed():
     with their list or the receipt path."""
     from claude_launcher.cflow2 import frontend
 
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     # claunch-ary2g: the preview re-measure moved from rebase to the
     # request-cycle's integration-validation
     rebase = _flat(doc["nodes"]["integration-validation"]["prompt"])
@@ -6501,7 +6531,7 @@ def test_no_v2_cond_lacks_an_else(path):
 
 def _work_setup_location_cond():
     """The real cond that follows branch-setup inside work-setup."""
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
 
     def find(node):
         if isinstance(node, dict):
@@ -6616,7 +6646,7 @@ def test_the_review_report_thread_is_opened_muted():
     """claunch-1a6ol: the review report thread is one the workflow opens by
     rote, so its thread_open asks for ``muted: true`` (no notice cards; the
     reviewer's @user and the run's asks still notify)."""
-    doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
+    doc = _safe_yaml(V2)
     prompt = doc["nodes"]["review-report-thread"]["prompt"]
     at = prompt.index("MCP `thread_open`으로 연다")
     assert "muted: true" in prompt[at:at + 400]
@@ -6628,7 +6658,7 @@ def test_the_review_report_thread_is_opened_muted():
 def _doc():
     from claude_launcher.cflow2 import frontend
 
-    return yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    return _tracked_yaml(V2)
 
 
 def _salvage_item(tmp_path, monkeypatch, past_base=True):
@@ -6640,7 +6670,7 @@ def _salvage_item(tmp_path, monkeypatch, past_base=True):
     from claude_launcher.cflow2 import frontend, runtime
 
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    doc = _tracked_yaml(V2)
     doc["body"] = [{"call": "item"}]
     doc.pop("spec", None)
     for name in ("test-skipped", "commit"):
