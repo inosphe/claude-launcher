@@ -138,7 +138,7 @@ console.log("cflow2inputs_check: ok");
   assert.match(out.text, /not signed in to ghe\.example/);
   const ok = v({ client: { installed: true, version: "2.60" },
                  hosts: [{ host: "ghe.example", authenticated: true, account: "me" }],
-                 guide: [{ run: "git config claunch.pr.remote <remote name>" }] });
+                 guide: [{ run: "git -C /r/alpha config claunch.pr.remote origin" }] });
   assert.strictEqual(ok.ok, true);
   assert.match(ok.text, /signed in to ghe\.example as me/);
   assert.deepStrictEqual(ok.guide, []);
