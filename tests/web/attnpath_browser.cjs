@@ -379,6 +379,21 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     }
 
     // 8. legend, waits, rels, the unresolved tally, the tree link
+    // the legend is folded to one line by default (claunch-5cijd.31): the
+    // toggle and a summary of what it holds and which references show
+    const fold0 = await page.evaluate(() => ({ body: document.querySelector("#ap-legend-body").hidden,
+      exp: document.querySelector("#ap-legend .lg-toggle").getAttribute("aria-expanded"),
+      sum: document.querySelector("#ap-legend .lg-sum").textContent, h: document.querySelector("#ap-legend").offsetHeight }));
+    assert.equal(fold0.body, true, "the legend starts folded");
+    assert.equal(fold0.exp, "false");
+    assert.match(fold0.sum, /^범례 항목 \d+개 · 표시할 참조 \d+\/\d+종: /);
+    assert.ok(fold0.h < 40, `the folded legend is one line: ${fold0.h}px`);
+    // the waits list has no scroll of its own (d31): it scrolls with the page
+    assert.deepEqual(await page.$eval("#ap-waits", (e) => { const cs = getComputedStyle(e); return [cs.overflowY, cs.position]; }), ["visible", "static"]);
+    await page.click("#ap-legend .lg-toggle");
+    assert.equal(await page.$eval("#ap-legend-body", (e) => e.hidden), false, "the toggle opens it");
+    assert.equal(await page.$eval("#ap-legend .lg-toggle", (e) => e.getAttribute("aria-expanded")), "true");
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("claunch.ctxsum.path")).legend), true, "the opened legend is kept");
     const legend = await page.$eval("#ap-legend", (e) => e.textContent);
     for (const word of ["작업 중(활동 간격 ≤10분 기준 추정)", "사용자의 주의 경로", "얇은 행: 주의 경로가 지나지 않은 세션",
       "10분 넘는 공백(접음)", "가로: 범위 1시간 선형", "참조(모델 추정"])
@@ -446,6 +461,15 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     await page.mouse.move(1, 1);
     await new Promise((r) => setTimeout(r, 300));
     assert.equal((await lgState()).dim, false, "a pass over the legend fades nothing");
+    await page.close();
+    // the opened legend stays open on the next visit; folding it again is kept too
+    page = await open(ctx, "");
+    assert.equal(await page.$eval("#ap-legend-body", (e) => e.hidden), false, "the legend opens as it was left");
+    await page.click("#ap-legend .lg-toggle");
+    assert.equal(await page.$eval("#ap-legend-body", (e) => e.hidden), true);
+    await page.close();
+    page = await open(ctx, "");
+    assert.equal(await page.$eval("#ap-legend-body", (e) => e.hidden), true, "a folded legend stays folded");
     await page.close();
 
     // 5. past PATH_MAX_HOURS: the nodes, no path, no moves

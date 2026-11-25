@@ -193,7 +193,6 @@
   let fitTimer = 0;
   function fit() {
     if (!body || state.min) return;
-    body.style.setProperty("--ap-view-h", `${body.clientHeight}px`);
     clearTimeout(fitTimer);
     fitTimer = setTimeout(() => { if (ctl) ctl.redraw(); }, 120);
   }

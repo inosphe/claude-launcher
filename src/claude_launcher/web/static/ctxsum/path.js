@@ -1256,23 +1256,44 @@ function legendHtml(m, rels) {
     const n = m.relCounts[rel] || 0;
     return `<label class="rel${n ? "" : " empty"}" title="${n ? `오늘 ${n}건` : "오늘 간선 없음"}"><input type="checkbox" data-rel="${esc(rel)}"${rels.has(rel) ? " checked" : ""}${n ? "" : " disabled"}> ${esc(rel)} <span class="muted">${n}</span></label>`;
   });
-  return `<div class="lg-row">${items.join("")}</div><div class="lg-row rels"><span class="muted">표시할 참조:</span>${boxes.join("")}</div>`;
+  const on = all.filter((rel) => rels.has(rel));
+  // folded by default to one line (claunch-5cijd.31): the toggle and what
+  // the folded rows hold; the reference filter applies either way
+  const open = st.legendOpen;
+  const sum = `범례 항목 ${items.length}개 · 표시할 참조 ${on.length}/${all.length}종${on.length ? `: ${on.map(esc).join(", ")}` : ""}`;
+  return `<div class="lg-head"><button type="button" class="lg-toggle" aria-expanded="${open}" aria-controls="ap-legend-body">${open ? "▾" : "▸"} 범례</button>`
+    + `<span class="lg-sum muted" title="${sum}">${sum}</span></div>`
+    + `<div id="ap-legend-body" class="lg-body"${open ? "" : " hidden"}><div class="lg-row">${items.join("")}</div><div class="lg-row rels"><span class="muted">표시할 참조:</span>${boxes.join("")}</div></div>`;
+}
+
+/* The legend's fold (claunch-5cijd.31): opened or folded in place, kept for
+   the next visit; the picture is not drawn again for it. */
+function legendToggle() {
+  st.legendOpen = !st.legendOpen;
+  save();
+  const b = $("#ap-legend .lg-toggle"), body = $("#ap-legend-body");
+  if (!b || !body) return;
+  body.hidden = !st.legendOpen;
+  b.setAttribute("aria-expanded", String(st.legendOpen));
+  b.textContent = `${st.legendOpen ? "▾" : "▸"} 범례`;
+  if (!st.legendOpen && lg.key) lgApply(null);
 }
 
 /* ------------------------------------------------------------------ */
 /* loading                                                            */
 /* ------------------------------------------------------------------ */
-const st = { busy: 0, data: null, model: null, rels: new Set(DEFAULT_RELS), range: null, error: "", expanded: new Set() };
+const st = { busy: 0, data: null, model: null, rels: new Set(DEFAULT_RELS), range: null, error: "", expanded: new Set(), legendOpen: false };
 const STORE = "claunch.ctxsum.path";
 try {
   const saved = JSON.parse(localStorage.getItem(STORE) || "null");
   if (saved && Array.isArray(saved.rels)) st.rels = new Set(saved.rels);
   if (saved && saved.range) st.range = saved.range;
   if (saved && Array.isArray(saved.expanded)) st.expanded = new Set(saved.expanded);
+  if (saved && saved.legend === true) st.legendOpen = true;
 } catch { /* storage off */ }
 /* the page's choices, kept for the next visit; the page works without */
 function save() {
-  try { localStorage.setItem(STORE, JSON.stringify({ rels: [...st.rels], range: st.range, expanded: [...st.expanded] })); } catch { /* storage off */ }
+  try { localStorage.setItem(STORE, JSON.stringify({ rels: [...st.rels], range: st.range, expanded: [...st.expanded], legend: st.legendOpen })); } catch { /* storage off */ }
 }
 
 let relogging = null;
@@ -1420,9 +1441,6 @@ function draw() {
   $("#ap-day").textContent = `${mmdd(m.since)} ${hhmm(m.since)} – ${mmdd(m.until)} ${hhmm(m.until)}`;
   $("#ap-counts").textContent = `세션 ${m.rows.length} · 주의 사건 ${m.events} · 노드 ${m.nodes.length} · 참조 ${m.refs}`;
   $("#ap-legend").innerHTML = legendHtml(m, st.rels);
-  // the legend stays on top while the pictures scroll; the waits column
-  // sticks under it
-  env.root.style.setProperty("--legend-h", `${$("#ap-legend").offsetHeight}px`);
   const first = !st.drawn;
   const keep = viewY();
   const old = $("#ap-tree-scroll");
@@ -1726,6 +1744,7 @@ function wire(signal) {
   on(env.listen, "click", (e) => {
     const b = e.target.closest && e.target.closest(".fold-btn");
     if (b) fold(b);
+    if (e.target.closest && e.target.closest("#ap-legend .lg-toggle")) legendToggle();
   });
   on(env.listen, "keydown", (e) => {
     const b = e.target.closest && e.target.closest(".fold-btn");
