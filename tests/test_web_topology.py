@@ -2363,6 +2363,17 @@ def test_reparent_entry_points_are_wired():
     assert re.search(r"body: JSON\.stringify\(\{ parent \}\)", post.group(1))
     assert "actor" not in body
     assert "refreshSessions()" in body
+    # the root row (claunch-v5cav.4) detaches instead: the existing operator
+    # detach, an empty body, no new endpoint — offered only to a session with
+    # a parent (or an orphan's lost one)
+    detach = re.search(r"if \(parent === REPARENT_ROOT\) \{\s*"
+                       r"const resp = await api\(`/api/sessions/\$\{encodeURIComponent\(name\)\}/detach`,"
+                       r"\s*\{(.*?)\}\);", body, re.S)
+    assert detach, "openReparentModal's root pick does not POST /api/sessions/{name}/detach"
+    assert re.search(r'body: "\{\}"', detach.group(1))
+    assert "const rootOk = !!(self && (self.parent || self.orphan_of));" in body
+    assert "reparentCombo(reparentCandidates(cache, name), rootOk)" in body
+    assert 'const REPARENT_ROOT_LABEL = "(root — no parent)";' in app
 
     # the rail card: ↳ sits directly left of +, so + keeps its place against 📌
     # (claunch-g6ecv)
