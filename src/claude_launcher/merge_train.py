@@ -257,8 +257,11 @@ def prune_train_refs(repo: str, keep: Iterable[str]) -> List[str]:
     if gone:
         stdin = "".join(f"delete {ref}\n" for ref in gone)
         try:
-            subprocess.run(["git", "-C", str(repo), "update-ref", "--stdin"], input=stdin,
-                           text=True, capture_output=True, timeout=60)
+            # bytes, not text: a text-mode pipe on Windows writes CRLF, and
+            # update-ref reads each ref name with a trailing CR: no such ref,
+            # nothing deleted.
+            subprocess.run(["git", "-C", str(repo), "update-ref", "--stdin"],
+                           input=stdin.encode("utf-8"), capture_output=True, timeout=60)
         except (OSError, subprocess.SubprocessError):
             return []
     return gone
