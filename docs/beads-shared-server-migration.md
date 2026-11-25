@@ -580,3 +580,78 @@ claude 세션 안에서 보드를 읽고 쓰는 길은 **`claunch beads` 하나*
   그 경로를 읽던 세션은 「no beads database found」를 본다.
 - **백업은 지우지 않는다.** 비교가 끝나고 운영자가 확인할 때까지 남긴다.
 - **데몬 재기동·정지는 사용자의 명령이다.** 에이전트 세션은 실행하지 않는다.
+
+---
+
+## 6. 원격으로 선언한 보드의 로컬 사본을 호스트로 옮긴다 (dump)
+
+클라이언트 데몬에서 보드를 원격으로 선언하면(`beads.remote.<board>`, Settings ▸
+Beads), 그 데몬은 이후 그 보드의 호출을 전부 relay 를 거쳐 호스트로 보낸다.
+선언 전에 이 머신에서 관리하던 이슈는 로컬 데이터베이스에 남고, 자동으로
+옮겨지지 않는다. Workspaces 페이지의 Beads boards 카드에서 원격 선언된 보드
+행의 「Dump local → <host>」로 옮긴다(claunch-6hhbz.3).
+
+### 순서
+
+1. **미리보기** — 두 보드를 읽기만 한다(`POST /api/beads/dump/<board>/preview`).
+   로컬 이슈마다 아래 넷 중 하나로 분류한다.
+2. **충돌 비교** — 「다름」 이슈마다 비교 필드의 client 값과 server 값을 나란히 보여 준다.
+3. **선택** — 이슈마다 use client / use server 를 고르거나 「모두 use client」·
+   「모두 use server」를 누른다.
+4. **실행** — 확인 대화상자 뒤 `POST /api/beads/dump/<board>/apply`.
+5. **결과 요약** — 쓴 것·변경 없음·건너뜀·실패 건수와 실패 목록.
+
+### 분류
+
+비교 필드는 `title`, `description`, `status`, `priority`, `issue_type`, `assignee`,
+`labels`(집합), `notes` 다. 문자열 끝 공백, 키가 없는 것과 빈 값은 같은 내용으로 본다.
+
+| 분류 | 조건 | 쓰기 |
+|---|---|---|
+| 서버에 없음 | 같은 id 가 서버에 없다 | 같은 id 로 create. status 도 create 에 함께 싣는다(closed 포함) |
+| 같음 | 비교 필드가 모두 같다 | 필드는 쓰지 않는다 |
+| 다름 | 비교 필드가 하나라도 다르다 | use client 면 다른 필드를 update, use server 면 필드를 쓰지 않는다 |
+| 제외 | prefix 가 서버 보드와 다르다, 또는 tombstone | 쓰지 않는다 |
+
+- 같은 이슈 판정: id 가 같고 두 보드의 prefix 가 같을 때만 같은 이슈다. prefix
+  매핑 표는 없다. 서버 보드가 비어 있어 prefix 를 알 수 없으면 제외하지 않고,
+  bd serve 가 다른 prefix 의 id 를 거절하면(400 `force_id_prefix`) 그 이슈의 실패로 보고한다.
+- 코멘트와 의존 엣지는 분류에 쓰지 않는다. 모든 분류와 두 선택 모두에서
+  **합친다** — 서버에 없는 것만 더하고 아무것도 지우지 않는다.
+  - 엣지는 `(issue_id, depends_on_id, type)` 으로 비교한다. 상대 이슈가 서버에도
+    없고 이번 dump 에도 없으면 건너뛰고 사유를 남긴다.
+  - 코멘트는 relay 가 작성자를 클라이언트 머신 이름으로 덮어쓰므로(`_with_actor`),
+    본문 앞에 `[dumped from client: <author> @ <created_at>]` 머리말을 붙인다.
+    중복 판정은 머리말을 뗀 본문으로 한다. 같은 dump 를 다시 돌려도 코멘트는 늘지 않는다.
+- dump 뒤 로컬 보드는 그대로 둔다. 로컬 사본은 읽기만 한다(`Board.br_local`).
+
+### 서버에서 작업 중인 이슈 (보호 행)
+
+서버 사본이 `in_progress` 이고 assignee 가 있는 「다름」 이슈는 보호 행이다.
+bd serve 는 다른 actor 의 assignee 이전을 `already_claimed` 409 로 거절하고, 이를
+넘기는 `force` 는 그 세션의 claim 을 끊는다(실측, bd 1.3.4). 그래서:
+
+- 보호 행에는 「서버에서 <assignee> 가 작업 중」 경고가 붙는다.
+- 「모두 use client」는 보호 행을 건너뛴다.
+- 사용자가 그 행에서 use client 를 직접 고를 때만 적용되고, 그때만 `force` 를 싣는다.
+  데몬도 `force` 목록에 없는 보호 행의 use client 를 건너뛴다.
+
+### 쓰기 경로와 게이트
+
+쓰기는 `Board.br` → `RemoteBackend` → 호스트의 `/peer/beads/<board>` 하나뿐이다.
+호출 정책(delete·sweep 거절), 호스트 relay 줄의 `allow_writes`, actor 덮어쓰기가
+그대로 적용된다. 미리보기와 실행 사이에 서버 이슈가 바뀌었으면(revision 변화) 그
+이슈는 쓰지 않고 「미리보기 이후 서버에서 바뀜」으로 건너뛴다.
+
+서버 코멘트 읽기는 호스트가 자기 CLI 로 답한다 — relay 동작 `comments.list`
+(`beads_relay.CLI_OPERATIONS`)가 `bd comments <id> --json` 을 실행한다. 읽기
+게이트(`allow_boards`)를 쓰고, 로컬 전용 보드(`inbox`)는 거절된다. 이 동작이 없는
+옛 호스트에서는 서버에 이미 있는 이슈의 코멘트를 보내지 않고, 미리보기가 그 사실을 표시한다.
+
+### 부분 실패
+
+이슈 하나가 작업 단위다. 순서는 필드(create/update, 부모 먼저) → 엣지 → 코멘트다.
+한 단계가 실패하면 그 이슈의 남은 단계만 멈추고 다음 이슈로 넘어간다. 되돌리기는
+하지 않는다(delete 는 호출 정책 밖이다). 결과의 이슈별 행에 완료한 단계, 실패한
+단계, 오류 사유가 남는다. 다시 미리보기를 하면 현재 상태로 다시 분류하므로 남은
+것만 다시 시도된다.

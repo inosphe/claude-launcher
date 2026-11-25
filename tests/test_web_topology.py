@@ -641,6 +641,7 @@ def _node_failure(script, proc, started):
 # way for weeks, both passing when run by hand (claunch-som9.1).
 CHECKS = [
         "layout_check.js",
+        "boarddump_check.js",
         "bootreads_check.js",
         "vmnotice_check.js",
         "vmlineage_check.js",
