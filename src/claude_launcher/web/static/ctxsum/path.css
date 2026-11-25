@@ -19,7 +19,7 @@
   --text: #1b2130; --muted: #545d6c; --faint: #737b89;
   --wait: #c2410c; --irrev: #d0201f; --attn: #2b6cff; --gap: #e6e9ef;
   --tip-shadow: rgba(16, 24, 40, 0.18); --link: #1d5ae0;
-  --ref: #15803d; --spawn: #9d2fc4; --halo: rgba(27, 33, 48, 0.55);
+  --ref: #15803d; --spawn: #9d2fc4; --mine: #0e7490; --halo: rgba(27, 33, 48, 0.55);
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
@@ -28,7 +28,7 @@
   --text: #e4e8ef; --muted: #9aa3b2; --faint: #7c8596;
   --wait: #ff8a3d; --irrev: #ff6b6b; --attn: #4f8bff; --gap: #1f242e;
   --tip-shadow: rgba(0, 0, 0, 0.5); --link: #8fb3ff;
-  --ref: #3fbf6f; --spawn: #d58cff; --halo: rgba(228, 232, 239, 0.6);
+  --ref: #3fbf6f; --spawn: #d58cff; --mine: #22c3e6; --halo: rgba(228, 232, 239, 0.6);
   color-scheme: dark;
   }
 }
@@ -37,7 +37,7 @@
   --text: #e4e8ef; --muted: #9aa3b2; --faint: #7c8596;
   --wait: #ff8a3d; --irrev: #ff6b6b; --attn: #4f8bff; --gap: #1f242e;
   --tip-shadow: rgba(0, 0, 0, 0.5); --link: #8fb3ff;
-  --ref: #3fbf6f; --spawn: #d58cff; --halo: rgba(228, 232, 239, 0.6);
+  --ref: #3fbf6f; --spawn: #d58cff; --mine: #22c3e6; --halo: rgba(228, 232, 239, 0.6);
   color-scheme: dark;
 }
 @keyframes ap-enter { from { opacity: 0; } to { opacity: 1; } }
@@ -55,6 +55,12 @@
   #ap-top a { color: var(--muted); font-size: 12px; }
   button { font: inherit; padding: 3px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); cursor: pointer; }
   #ap-legend { padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--line-2); position: sticky; top: 0; z-index: 5; }
+  /* folded to one line by default (claunch-5cijd.31) */
+  .lg-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .lg-toggle { flex: none; padding: 1px 8px; font-size: 12px; }
+  .lg-sum { flex: 1; min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lg-body { margin-top: 6px; }
+  .lg-body[hidden] { display: none; }
   .lg-row { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: center; }
   .lg-row + .lg-row { margin-top: 6px; }
   .lg { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
@@ -66,11 +72,23 @@
   #ap-scroller { min-width: 0; }
   #ap-chart { min-height: 120px; }
   #ap-folded, #ap-unresolved { padding: 4px 16px; font-size: 12px; }
-  #ap-waits { width: 300px; flex: none; border-left: 1px solid var(--line); background: var(--surface); position: sticky; top: var(--legend-h, 0px); max-height: calc(var(--ap-view-h, 100vh) - var(--legend-h, 0px)); overflow-y: auto; padding: 8px 12px; }
+  #ap-waits { width: 300px; flex: none; border-left: 1px solid var(--line); background: var(--surface); padding: 8px 12px; }
+  /* one vertical scroll (claunch-5cijd.31 d31): the list grows with its
+     items and scrolls with the page or the panel body, without a scroll
+     of its own */
   #ap-waits h2 { font-size: 13px; margin: 4px 0 8px; }
   #ap-waits ol { list-style: none; margin: 0; padding: 0; }
   #ap-waits li { padding: 6px 0; border-bottom: 1px solid var(--line-2); }
   .w-src { display: inline-block; font-size: 11px; color: var(--wait); border: 1px solid var(--wait); border-radius: 4px; padding: 0 4px; }
+  /* the other direction (claunch-5cijd.27): the person's own thread message
+     waits on an agent -- its own colour, a left rule and the 「내 메시지」 badge */
+  #ap-waits li[data-dir="mine"] { border-left: 3px solid var(--mine); padding-left: 6px; }
+  #ap-waits li[data-dir="mine"] .w-src { color: var(--mine); border-color: var(--mine); }
+  #ap-waits li[data-dir="mine"] .w-title { color: var(--muted); }
+  /* answered (claunch-5cijd.27 SCOPE ADD): the same colour, dimmed, kept
+     in the list and out of its count */
+  #ap-waits li[data-done] { opacity: 0.55; }
+  #ap-waits li[data-done] .w-done { color: var(--mine); font-size: 11px; white-space: nowrap; }
   .w-title { color: var(--muted); font-size: 12px; }
   .empty { padding: 24px 16px; color: var(--muted); }
   @container (max-width: 900px) {
@@ -81,6 +99,9 @@
   /* the drawing */
   svg text { fill: var(--text); font-size: 11px; }
   .lane-name { font-weight: 600; font-size: 12px; }
+  /* a session the path did not pass through: a thin row (claunch-5cijd.26) */
+  .lane-name.thin { font-weight: 400; font-size: 10px; fill: var(--muted); }
+  .branch.thin .st, .thin-sample { stroke-width: 1; stroke-opacity: 0.7; }
   .tick line { stroke: var(--line-2); }
   .tick text { fill: var(--faint); font-size: 10px; }
   .gap rect { fill: var(--gap); }
@@ -109,7 +130,6 @@
   .ep-scroll { overflow-x: auto; }
   .ep-sep { display: flex; align-items: center; gap: 8px; margin: 4px 16px; color: var(--faint); font-size: 11px; }
   .ep-sep::before, .ep-sep::after { content: ""; flex: 1; border-top: 1px dashed var(--line); }
-  .mk-spawn { fill: none; stroke: var(--spawn); stroke-width: 1.5; }
   .mk-wait { stroke: var(--wait); stroke-width: 1.5; }
   .mk-wait-open { fill: var(--wait); }
   .count { font-size: 10px; fill: var(--muted); font-weight: 600; }
@@ -123,30 +143,12 @@
   .fork { fill: none; stroke: var(--spawn); stroke-width: 2; }
   .gap rect, .gap-sample { fill: var(--gap); }
   .tick-hour line { stroke: var(--line); }
-  .folded-n { fill: var(--muted); font-size: 10px; }
   .folded-list { padding: 4px 0 0 14px; }
   .ranges { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
   .ranges button { border: 0; border-radius: 0; border-left: 1px solid var(--line); padding: 3px 9px; }
   .ranges button:first-child { border-left: 0; }
   .ranges button[aria-pressed="true"] { background: var(--text); color: var(--surface); }
-  .jump { cursor: pointer; }
-  .jump-stub { stroke-opacity: 0.8; }
-  .jump-text { font-size: 10px; fill: var(--attn); font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; }
-  .jump:hover .jump-text, .jump:focus .jump-text { text-decoration: underline; }
-  .node.jump-hit .nd { filter: drop-shadow(0 0 2px var(--halo)) drop-shadow(0 0 2px var(--halo)); }
-  .jump-dense { cursor: pointer; outline: none; }
-  .dense-hit { fill: transparent; stroke: none; }
   .mk-hit { fill: transparent; stroke: none; }
-  .dense-bracket { fill: none; stroke: var(--attn); stroke-width: 1.5; stroke-opacity: 0.8; }
-  .dense-text { font-size: 9px; fill: var(--attn); font-weight: 600; paint-order: stroke; stroke: var(--surface); stroke-width: 3px; }
-  .jump-dense .dense-items { display: none; }
-  .jump-dense.open .dense-items { display: inline; }
-  .jump-dense.open .dense-bracket, .jump-dense:focus .dense-bracket { stroke-width: 2.5; }
-  .jump-dense:focus-visible .dense-hit { stroke: var(--attn); stroke-dasharray: 2 2; }
-  .jump-pop { position: absolute; z-index: 20; display: flex; flex-direction: column; min-width: 140px; max-height: 260px; overflow-y: auto; padding: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,0.18); }
-  .jump-pop button { border: 0; border-radius: 4px; text-align: left; padding: 2px 8px; font-size: 12px; color: var(--attn); white-space: nowrap; }
-  .jump-pop button:hover, .jump-pop button:focus { background: var(--line-2); outline: none; }
-  .dense-bg { fill: var(--surface); fill-opacity: 0.92; }
 
   /* the legend's hover (claunch-5cijd.23 d23-legend-hover): one use stays,
      the rest of the drawing fades */
@@ -204,3 +206,6 @@
 .ap-tip .tip-list { list-style: none; margin: 4px 0 0; padding: 0; }
 .ap-tip .tip-list li { padding: 1px 0; }
 .ap-tip .tip-foot { margin-top: 6px; font-size: 10px; color: var(--faint, #737b89); }
+.fold-btn { fill: var(--muted); font-size: 11px; cursor: pointer; user-select: none; }
+.fold-btn:hover, .fold-btn:focus { fill: var(--text); outline: none; }
+.lane-name.fold { font-style: italic; }

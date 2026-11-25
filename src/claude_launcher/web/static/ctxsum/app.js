@@ -570,7 +570,7 @@ function eventHtml(session, ev) {
       : `<span class="estate">${esc(ev.status)}${ev.answer ? ` — ${esc(trunc(ev.answer, 160))}` : ""}</span>`;
   const ref = esc(ev.ref || ev.key || "");
   const link = f
-    ? `<a href="#" class="ev-link" data-win="${esc(session)}" data-focus="${esc(JSON.stringify(f))}" title="세션 창에서 ${esc(PANEL_LABEL[f.pane])}을 열고 이 항목으로 이동합니다">${ref}</a>`
+    ? `<a href="${esc(focusUrl(session, f))}" class="ev-link" data-win="${esc(session)}" data-focus="${esc(JSON.stringify(f))}" title="세션 창에서 ${esc(PANEL_LABEL[f.pane])}을 열고 이 항목으로 이동합니다 (Ctrl+클릭: 새 탭의 세션 페이지)">${ref}</a>`
     : `<code>${ref}</code>`;
   return `<li class="ev" data-event="${esc(ev.key || "")}"><span class="ek">${esc(EVENT_LABEL[ev.kind] || ev.kind)}</span> ${link} <span class="ewho">${esc(who)}</span> <span class="etime">${esc(fmtTime(ev.ts))}</span>
     <div class="quote">${esc(ev.quote || ev.title || "")}</div>${state}</li>`;
@@ -707,6 +707,13 @@ function cancelMove() { st.move = null; render(); focusTree(); }
 const FRAME_STYLE = `#sidebar, #rail-split, #mobile-top, #mobile-bottom, #mobile-tabs, #notices, #session-tabs { display: none !important; }
 #main { width: 100% !important; }`;
 const dashUrl = (session) => `${DASH.href}#/s/${encodeURIComponent(session)}`;
+/* the dashboard's session page with that pane open at the item
+   (app.js takePaneFromAddress): an event link's href, which a Ctrl/Cmd or
+   middle click opens in a new tab (claunch-5cijd.29) */
+const focusUrl = (session, f) => {
+  const item = (f && (f.qid || f.tid)) || "";
+  return f && f.pane ? `${dashUrl(session)}?pane=${encodeURIComponent(f.pane)}${item ? `&item=${encodeURIComponent(item)}` : ""}` : dashUrl(session);
+};
 function dashKeys() { return { tabs: `claunch_session_tabs:${DASH_PATH}`, lay: `claunch_sesslayout:${DASH_PATH}` }; }
 function readJSON(k, dflt) { try { return JSON.parse(localStorage.getItem(k) || "null") ?? dflt; } catch { return dflt; } }
 function snapshotDash(session) {
@@ -850,6 +857,9 @@ document.addEventListener("click", (e) => {
   const hit = (attr) => t.closest(`[${attr}]`);
   let b;
   if ((b = hit("data-win"))) {
+    // a link's Ctrl/Cmd/Shift click is the browser's: the href in a new tab
+    // or window (claunch-5cijd.29); a plain click opens the session window
+    if (b.matches("a[href]") && (e.ctrlKey || e.metaKey || e.shiftKey || e.button !== 0)) return;
     e.preventDefault();
     let focus = null;
     try { focus = b.dataset.focus ? JSON.parse(b.dataset.focus) : null; } catch { focus = null; }

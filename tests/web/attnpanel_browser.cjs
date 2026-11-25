@@ -20,8 +20,18 @@
         change) is polled while it is up;
      5. prefers-reduced-motion: nothing slides or fades, the changed mark is
         static;
-     6. maximize covers the window less its margin, minimize leaves the head,
-        close hides it and the next load keeps it closed;
+     6. maximize covers the window less its margin; close hides it and the
+        next load keeps it closed;
+     6b. minimize (claunch-5cijd.30): the panel is not drawn and takes no
+        pointer, one expand button stands bottom-right (above the operator's
+        dock when there is one); expanding brings the
+        panel back at the same place, size and scroll with no read; a ledger
+        frame while minimized reads nothing then and its parts once on
+        expand; the button drags without expanding, and a reload keeps the
+        minimized state and the button's place; #/context expands it;
+    6c. the button's badge: the open waits' count (answered messages out),
+        moved by the minimized panel's waits-only read on each poll, nothing
+        else read; none at 0;
      7. the dashboard's rules do not reach the picture (#ap-notice and the
         dashboard's #notice are different elements, the picture's buttons
         take path.css's font size). */
@@ -51,6 +61,9 @@ const STATS = { edges: { code: { spawned: 1 } }, unresolved: [] };
 const TIMELINE = { sessions: {}, events: [], spans: [], decisions: [] };
 
 const reads = [];
+// the light waits answer (timeline/view?shape=waits) is counted apart: a
+// minimized panel reads it alone (claunch-5cijd.30 SCOPE CHANGE)
+const waitsReads = [];
 const sockets = new Set();
 let refuse = false;
 let oldDaemon = false;   // an init without "ledger": a daemon from before claunch-5cijd.19
@@ -59,7 +72,8 @@ const server = http.createServer((req, res) => {
   const p = url.pathname;
   const json = (obj, status = 200) => { res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(obj)); };
   if (p.startsWith("/api/")) {
-    if (["/api/attention/events", "/api/refgraph/edges", "/api/refgraph/stats", "/api/timeline/view"].includes(p)) reads.push(p);
+    if (p === "/api/timeline/view" && url.searchParams.get("shape") === "waits") waitsReads.push(p);
+    else if (["/api/attention/events", "/api/refgraph/edges", "/api/refgraph/stats", "/api/timeline/view"].includes(p)) reads.push(p);
     const since = Number(url.searchParams.get("since")), until = Number(url.searchParams.get("until"));
     if (p === "/api/daemon") return json({ version: "fixture", boot_id: "test", uptime: 60 });
     if (p === "/api/sessions") return json({ sessions: [], llm_configured: false });
@@ -261,10 +275,106 @@ const dropAll = () => { for (const s of sockets) s.destroy(); sockets.clear(); }
     const mb = await page.$eval("#attn-panel", (e) => e.getBoundingClientRect().toJSON());
     assert.deepEqual([mb.left, mb.top, Math.round(mb.right), Math.round(mb.bottom)], [8, 8, 1392, 892], "maximized: the window less 8 px");
     await page.click('#attn-panel [data-act="max"]');
+
+    // 6b. minimize: one floating expand button, the panel kept as it was
+    await linked();
+    await page.evaluate(() => { Object.assign(AttnPanel.state, { x: 200, y: 150, w: 640, h: 260 }); AttnPanel.setMax(false); });
+    await page.waitForFunction(() => AttnPanel.controller().st.busy === 0);
+    await page.waitForTimeout(300);
+    const look = () => page.evaluate(() => {
+      const p = AttnPanel.element(), b = p.querySelector(".attn-panel-body"), f = AttnPanel.fab();
+      const r = p.getBoundingClientRect(), fr = f.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      return { rect: [r.left, r.top, r.width, r.height], scroll: b.scrollTop, vis: getComputedStyle(p).visibility,
+        fab: !f.hidden && getComputedStyle(f).display !== "none", fr: [fr.right, fr.bottom], fx: AttnPanel.state.fx, fy: AttnPanel.state.fy,
+        under: !!(hit && hit.closest("#attn-panel")), refreshes: AttnPanel.controller().st.refreshes, nodes: p.querySelectorAll("#ap-chart .node").length };
+    });
+    const sc = await page.evaluate(() => { const b = document.querySelector("#attn-panel .attn-panel-body"); b.scrollTop = 40; return [b.scrollTop, b.scrollHeight > b.clientHeight]; });
+    assert.deepEqual(sc, [40, true], "the panel's body scrolls");
+    const open0 = await look();
+    assert.equal(open0.fab, false, "no expand button while the panel shows");
+    reads.length = 0;
     await page.click('#attn-panel [data-act="min"]');
-    assert.equal(await page.$eval("#attn-panel .attn-panel-body", (b) => b.hidden), true, "minimized: the head only");
+    const min1 = await look();
+    assert.equal(min1.vis, "hidden", "minimized: the panel is not drawn");
+    assert.equal(min1.under, false, "minimized: the panel takes no pointer");
+    assert.equal(min1.fab, true, "minimized: the expand button shows");
+    // bottom-right; above the operator's dock (#fab-dock) when the page shows one, never over it
+    const dock = await page.evaluate(() => { const d = document.getElementById("fab-dock"); return d && d.getClientRects().length ? d.getBoundingClientRect().toJSON() : null; });
+    const home = dock ? [dock.right, dock.top - 8] : [1400 - 24, 900 - 24];
+    assert.ok(Math.abs(min1.fr[0] - home[0]) < 1 && Math.abs(min1.fr[1] - home[1]) < 1, `the button sits bottom-right: ${min1.fr} (dock ${JSON.stringify(dock)})`);
+    if (dock) assert.ok(min1.fr[1] <= dock.top, "the button does not cover the dock");
+    assert.equal(min1.nodes, open0.nodes, "the picture is kept");
+    await page.click("#attn-panel-fab");
+    const open1 = await look();
+    assert.equal(open1.vis, "visible");
+    assert.equal(open1.fab, false, "expanded: the button goes");
+    assert.deepEqual(open1.rect, open0.rect, "expanded at the same place and size");
+    assert.equal(open1.scroll, 40, "expanded at the same scroll");
+    await page.waitForTimeout(300);
+    assert.deepEqual(reads, [], "minimize and expand read nothing");
+    assert.equal((await look()).refreshes, open0.refreshes, "and draw nothing again");
+    // a ledger frame while minimized: kept, read once on expand
+    await page.click('#attn-panel [data-act="min"]');
+    EVENTS.push(ev(Math.floor(Date.now() / 1000) - 3, "session.open", "f", { refs: ["parent:a"] }));
+    push({ type: "ledger", seq: 9, parts: ["events"] });
+    await page.waitForFunction(() => AttnPanel.stats.ledger > 0 && JSON.stringify(AttnPanel.pending()) === '["events"]', null, { timeout: HARNESS_TIMEOUT })
+      .catch(async () => assert.fail(`the frame is kept while minimized: ${JSON.stringify(await page.evaluate(() => AttnPanel.pending()))}`));
+    await page.waitForTimeout(300);
+    assert.deepEqual(reads, [], "a frame while minimized reads nothing then");
+    await page.click("#attn-panel-fab");
+    await page.waitForFunction((n) => AttnPanel.controller().st.refreshes > n && AttnPanel.controller().st.busy === 0, open0.refreshes);
+    assert.deepEqual([...new Set(reads)].sort(), ["/api/attention/events", "/api/timeline/view"], `expand reads the kept parts once (${reads})`);
+    assert.equal(await page.$$eval('#attn-panel .node[data-session="f"]', (n) => n.length) > 0, true, "the kept frame's node is drawn");
+    assert.equal(await page.evaluate(() => AttnPanel.pending()), null);
+    // the button drags without expanding; a reload keeps both
+    await page.click('#attn-panel [data-act="min"]');
+    const fb = await page.$eval("#attn-panel-fab", (f) => f.getBoundingClientRect().toJSON());
+    await page.mouse.move(fb.x + 10, fb.y + 10);
+    await page.mouse.down();
+    await page.mouse.move(fb.x - 290, fb.y - 190, { steps: 6 });
+    await page.mouse.up();
+    await page.waitForTimeout(200);
+    const dragged = await look();
+    assert.equal(dragged.vis, "hidden", "a drag of the button does not expand");
+    assert.ok(Math.abs(dragged.fx - (fb.x - 300)) < 1 && Math.abs(dragged.fy - (fb.y - 200)) < 1, `the button moved with the pointer: ${[dragged.fx, dragged.fy]} from ${[fb.x, fb.y]}`);
+    await page.reload();
+    await page.waitForFunction(() => typeof booted !== "undefined" && booted === true && globalThis.AttnPanel && AttnPanel.fab(), null, { timeout: HARNESS_TIMEOUT });
+    const again = await look();
+    assert.equal(again.vis, "hidden", "a reload keeps the panel minimized");
+    assert.equal(again.fab, true);
+    assert.deepEqual([again.fx, again.fy], [dragged.fx, dragged.fy], "a reload keeps the button's place");
+
+    // 6c. the button's badge (SCOPE CHANGE th-8ee12f m-00e1b6ea): the open
+    // waits' count, the list's 「열린 기다림 N」; minimized, the light waits
+    // answer alone is read every pollMs and moves it; none at 0
+    const fabBadge = () => page.evaluate(() => { const b = AttnPanel.fab().querySelector(".attn-panel-fab-badge");
+      return { shown: !b.hidden && getComputedStyle(b).display !== "none", text: b.textContent, label: AttnPanel.fab().getAttribute("aria-label") }; });
+    const pollMs0 = await page.evaluate(() => AttnPanel.conf.pollMs);
+    await page.evaluate(() => AttnPanel.configure({ pollMs: 300 }));
+    assert.equal((await fabBadge()).shown, false, "no open waits: no badge");
+    const nowS = Math.floor(Date.now() / 1000);
+    const iso = (t) => new Date(t * 1000).toISOString();
+    TIMELINE.decisions.push({ key: "w1", session: "a", source: "gate", t: iso(nowS - 60), t_close: null, state: "open", title: "열린 게이트" },
+      { key: "w2", session: "b", source: "ask", t: iso(nowS - 30), t_close: null, state: "open", title: "열린 질문" });
+    TIMELINE.user_waits = [{ key: "umsg:th-1:2", session: "a", t: iso(nowS - 90), title: "[t] 사용자", body: "답 받은 메시지", thread: "th-1", thread_title: "t", seq: 2, answered: iso(nowS - 50) }];
+    reads.length = 0; waitsReads.length = 0;
+    await page.waitForFunction(() => { const b = AttnPanel.fab().querySelector(".attn-panel-fab-badge"); return !b.hidden && b.textContent === "2"; }, null, { timeout: HARNESS_TIMEOUT })
+      .catch(async () => assert.fail(`a waits read moves the badge: ${JSON.stringify(await fabBadge())}`));
+    assert.match((await fabBadge()).label, /열린 기다림 2건/, "the button says the count");
+    await page.waitForTimeout(700);
+    assert.ok(waitsReads.length >= 2, `minimized, the waits answer is read on the poll (${waitsReads.length})`);
+    assert.deepEqual(reads, [], "minimized, nothing but the waits answer is read");
+    TIMELINE.decisions.length = 0;
+    await page.waitForFunction(() => AttnPanel.fab().querySelector(".attn-panel-fab-badge").hidden, null, { timeout: HARNESS_TIMEOUT })
+      .catch(async () => assert.fail(`at 0 the badge goes: ${JSON.stringify(await fabBadge())}`));
+    TIMELINE.user_waits = [];
+    await page.evaluate((ms) => AttnPanel.configure({ pollMs: ms }), pollMs0);
+
+    // #/context shows it
     await page.evaluate(() => { location.hash = "#/context"; });
-    await page.waitForFunction(() => location.hash === "#/" && !document.querySelector("#attn-panel .attn-panel-body").hidden);
+    await page.waitForFunction(() => location.hash === "#/" && getComputedStyle(AttnPanel.element()).visibility === "visible" && AttnPanel.fab().hidden);
+    await drawn();
     await page.click('#attn-panel [data-act="close"]');
     assert.equal(await page.$eval("#attn-panel", (e) => e.hidden), true);
     await page.reload();

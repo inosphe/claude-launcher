@@ -202,6 +202,27 @@ class Ledger:
                 " OR (kind='span' AND t_close IS NULL)"
                 " ORDER BY t, key", (t_from,)).fetchall()
 
+    def open_decisions(self) -> List[sqlite3.Row]:
+        """Every open decision, whatever its time: the part of
+        :meth:`events_since` the attention path's waits list reads."""
+        with self.lock:
+            return self.db.execute(
+                "SELECT key,kind,source,session,t,t_close,state,title,payload FROM events"
+                " WHERE kind='decision' AND state='open' ORDER BY t, key").fetchall()
+
+    def user_waits(self, t_from: str) -> List[sqlite3.Row]:
+        """Every person's thread message no agent has answered yet, whatever
+        its time, and the ones an agent answered written since ``t_from``: the
+        waits list's other direction, the person waiting on an agent
+        (claunch-5cijd.27, SCOPE ADD: the answered ones stay, dimmed). Not a
+        decision -- nobody is asked to pick -- so the decision counts and the
+        bands never see it."""
+        with self.lock:
+            return self.db.execute(
+                "SELECT key,kind,source,session,t,t_close,state,title,body,payload FROM events"
+                " WHERE kind='user' AND (state='open' OR (state='agent' AND t>=?)) ORDER BY t, key",
+                (t_from,)).fetchall()
+
     def event(self, key: str) -> Optional[sqlite3.Row]:
         with self.lock:
             return self.db.execute("SELECT * FROM events WHERE key=?", (key,)).fetchone()

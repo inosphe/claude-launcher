@@ -20,6 +20,8 @@ restart request    decision  restart:<id>       (display only)
 plan waiting       decision  plan:<session>     (display only)
 wrapup unresolved  decision  wrapup:<session>   (display only)
 thread message     report    tmsg:<thread>:<seq>   (agent) / user (user's)
+person's message   user      umsg:<thread>:<seq>   state open until an agent
+                                                   writes after it (5cijd.27)
 transcript text    report    say:<session>:<seq>
 flow nudge         report    nudge:<id>
 session start/end  life      life:<session>:start|end
@@ -482,6 +484,18 @@ class Collector:
                     pending = None
             if pending is not None:
                 heads[pending.get("seq")] = (("other", up, "thread 닫힘") if closed else ("open", None, None))
+            # A person's message waits on the agent until an agent writes in
+            # the thread after it -- a message or an ask, any agent (the
+            # mirror of the report rule above; reply_to is left out because
+            # most answers carry none: claunch-5cijd.27, plan d27). The first
+            # such write closes it ('agent'); a closed thread closes the rest.
+            answered: Dict[Any, Optional[str]] = {}
+            nxt: Optional[str] = None
+            for m in reversed(msgs):
+                if m.get("author") == "agent" and m.get("kind") in ("message", "ask"):
+                    nxt = norm_t(m.get("at")) or up
+                elif m.get("kind") == "message" and m.get("author") == "user":
+                    answered[m.get("seq")] = nxt
             for m in msgs:
                 kind = m.get("kind")
                 author = m.get("author")
@@ -518,9 +532,15 @@ class Collector:
                                     "title": f"[{title}] " + first_line(m.get("body"), 100)})
                     rows.append(row)
                 elif kind == "message" and author == "user":
+                    reply = answered.get(m.get("seq"))
+                    state, t_close, closer = (
+                        ("agent", reply, "에이전트가 thread에 답함") if reply
+                        else ("other", up, "thread 닫힘") if closed
+                        else ("open", None, None))
                     rows.append({**base, "key": f"umsg:{t['id']}:{m['seq']}", "kind": "user",
                                  "source": "thread", "title": f"[{title}] 사용자",
-                                 "body": m.get("body") or ""})
+                                 "body": m.get("body") or "", "state": state,
+                                 "t_close": t_close, "closer": closer})
             self._thread_seen[t["id"]] = seen
         return self.l.upsert_events(rows)
 

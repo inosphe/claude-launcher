@@ -16,12 +16,25 @@
      say "ledger": true (one started before this change), the panel reads
      everything every pollMs; on the socket's return it reads once, for what
      it missed.
-   - d21-dest (claunch-5cijd.21, 2026-11-24): a link in the picture opens
-     in a new tab; on the canvas a session's link opens its floating tile
-     (openDest).
+   - d21-dest (claunch-5cijd.21, 2026-11-24): on the canvas a session's
+     link opens its floating tile (openDest). claunch-5cijd.29 (th-8ee12f
+     m-1f950feb): elsewhere a plain click moves this window to the link;
+     Ctrl/Cmd+click and a middle click open it in a new tab.
    - d19-motion: the panel appears in about 200 ms; path.js marks and moves
      what changed. prefers-reduced-motion turns both off (style.css,
      ctxsum/path.css).
+   - claunch-5cijd.30 (th-8ee12f m-864e75aa): minimized, the panel is not
+     drawn and one floating expand button (#attn-panel-fab) stands in its
+     place, bottom-right by default (above the operator's dock), dragged to
+     move. The panel's DOM, the
+     path.js controller, its scroll and its range stay (the panel is only
+     made invisible, visibility: hidden, so nothing is re-laid out); the
+     reads a ledger frame or a poll asks for while minimized are kept and
+     made once on expand. A reload keeps the minimized state.
+     The button carries the open waits' count as a badge (the list's
+     「열린 기다림 N」, none at 0; SCOPE CHANGE, th-8ee12f m-00e1b6ea): the
+     list's every draw sends it, and while minimized the light waits answer
+     alone (shape=waits) is read every pollMs to keep it current.
 
    Where it is, how big, whether open, minimized or maximized: localStorage
    STORE, read in try/catch; the panel works without it. */
@@ -35,14 +48,15 @@
   const defaults = () => {
     const w = Math.min(980, Math.max(MIN_W, window.innerWidth - 80));
     const h = Math.min(620, Math.max(MIN_H, window.innerHeight - 120));
-    return { open: false, x: Math.max(MARGIN, window.innerWidth - w - 24), y: Math.max(MARGIN, window.innerHeight - h - 24), w, h, min: false, max: false };
+    return { open: false, x: Math.max(MARGIN, window.innerWidth - w - 24), y: Math.max(MARGIN, window.innerHeight - h - 24), w, h, min: false, max: false,
+      fx: null, fy: null };
   };
   const state = (() => {
     const d = defaults();
     try {
       const s = JSON.parse(localStorage.getItem(STORE) || "null");
       if (s && typeof s === "object") {
-        for (const k of ["x", "y", "w", "h"]) if (Number.isFinite(s[k])) d[k] = s[k];
+        for (const k of ["x", "y", "w", "h", "fx", "fy"]) if (Number.isFinite(s[k])) d[k] = s[k];
         for (const k of ["open", "min", "max"]) d[k] = !!s[k];
       }
     } catch { /* storage off */ }
@@ -52,8 +66,12 @@
     try { localStorage.setItem(STORE, JSON.stringify(state)); } catch { /* storage off */ }
   }
 
-  let el = null, body = null, ctl = null, pollTimer = null, linkUp = null, pushOk = false, lastSeq = null;
-  const stats = { ledger: 0, polls: 0, reconnects: 0, refreshes: [] };
+  let el = null, body = null, fab = null, ctl = null, pollTimer = null, linkUp = null, pushOk = false, lastSeq = null;
+  /* minimized, the waits' count alone is read every pollMs (claunch-5cijd.30 SCOPE CHANGE) */
+  let waitsTimer = null;
+  /* the reads asked for while minimized: null (none), "all", or a Set of parts */
+  let pending = null;
+  const stats = { ledger: 0, polls: 0, reconnects: 0, refreshes: [], deferred: 0, waits: 0 };
 
   function build() {
     if (el) return;
@@ -86,6 +104,18 @@
     });
     drag(el.querySelector(".attn-panel-head"), "move");
     drag(el.querySelector(".attn-panel-grip"), "size");
+    fab = document.createElement("button");
+    fab.type = "button";
+    fab.id = "attn-panel-fab";
+    fab.className = "attn-panel-fab";
+    fab.hidden = true;
+    fab.title = "주의 경로 펼치기 (끌어서 옮김)";
+    fab.setAttribute("aria-label", "주의 경로 펼치기");
+    fab.innerHTML = `<span class="attn-panel-fab-icon" aria-hidden="true">⤢</span><span class="attn-panel-fab-label">주의 경로</span><span class="attn-panel-fab-badge" hidden></span>`;
+    document.body.appendChild(fab);
+    // the count the list shows is the button's badge (claunch-5cijd.30 SCOPE CHANGE)
+    body.addEventListener("ap-waits", (e) => badge(e.detail && e.detail.count));
+    fabDrag();
     window.addEventListener("resize", () => { if (state.open) place(); });
     el.addEventListener("animationend", () => el.classList.remove("attn-panel-appear"));
   }
@@ -99,6 +129,78 @@
     state.x = Math.max(MARGIN, Math.min(state.x, vw - state.w - MARGIN));
     state.y = Math.max(MARGIN, Math.min(state.y, vh - 40));
   }
+  /* the expand button's place until it is dragged: bottom-right, above the
+     operator's dock (operator_fab.css .fab-dock, right/bottom 16 px) when
+     the page shows one, so the two do not cover each other */
+  function fabHome(fw, fh) {
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const dock = document.querySelector(".fab-dock");
+    const dr = dock && dock.getClientRects().length ? dock.getBoundingClientRect() : null;
+    if (dr && dr.width) return { x: dr.right - fw, y: dr.top - fh - 8 };
+    return { x: vw - fw - 24, y: vh - fh - 24 };
+  }
+  /* the badge: the open waits' count, the same as the list's 「열린 기다림 N」;
+     none at 0 */
+  function badge(n) {
+    if (!fab) return;
+    const b = fab.querySelector(".attn-panel-fab-badge");
+    const k = Number.isFinite(n) ? n : null;
+    if (k == null) return;
+    b.hidden = k <= 0;
+    b.textContent = String(k);
+    fab.setAttribute("aria-label", k > 0 ? `주의 경로 펼치기 (열린 기다림 ${k}건)` : "주의 경로 펼치기");
+  }
+  function waitsPoll() {
+    const on = !!(state.open && state.min && ctl);
+    if (on && !waitsTimer) {
+      waitsTimer = setInterval(() => {
+        if (document.hidden || !ctl || !state.min) return;
+        stats.waits += 1;
+        ctl.waitsCount().then(badge).catch(() => {});
+      }, conf.pollMs);
+    } else if (!on && waitsTimer) { clearInterval(waitsTimer); waitsTimer = null; }
+  }
+  function placeFab() {
+    if (!fab) return;
+    waitsPoll();
+    fab.hidden = !(state.open && state.min);
+    if (fab.hidden) return;
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const fr = fab.getBoundingClientRect(), fw = fr.width || 120, fh = fr.height || 32;
+    if (!Number.isFinite(state.fx) || !Number.isFinite(state.fy)) { const h = fabHome(fw, fh); state.fx = h.x; state.fy = h.y; }
+    state.fx = Math.max(MARGIN, Math.min(state.fx, vw - fw - MARGIN));
+    state.fy = Math.max(MARGIN, Math.min(state.fy, vh - fh - MARGIN));
+    fab.style.left = `${state.fx}px`;
+    fab.style.top = `${state.fy}px`;
+  }
+  /* a drag of the button moves it; a press that does not move expands */
+  function fabDrag() {
+    let moved = false;
+    fab.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      const x0 = e.clientX, y0 = e.clientY, f0 = { x: state.fx, y: state.fy };
+      moved = false;
+      const move = (ev) => {
+        if (!moved && Math.abs(ev.clientX - x0) + Math.abs(ev.clientY - y0) < 4) return;
+        moved = true;
+        fab.classList.add("attn-panel-fab-dragging");
+        state.fx = f0.x + ev.clientX - x0; state.fy = f0.y + ev.clientY - y0;
+        placeFab();
+      };
+      const up = () => {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+        fab.classList.remove("attn-panel-fab-dragging");
+        if (moved) save();
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    });
+    fab.addEventListener("click", (e) => {
+      if (moved) { moved = false; e.preventDefault(); return; }
+      setMin(false);
+    });
+  }
   function place() {
     if (!el) return;
     clamp();
@@ -110,17 +212,17 @@
       el.style.left = `${state.x}px`;
       el.style.top = `${state.y}px`;
       el.style.width = `${state.w}px`;
-      el.style.height = state.min ? "" : `${state.h}px`;
+      el.style.height = `${state.h}px`;
     }
-    body.hidden = state.min;
+    el.setAttribute("aria-hidden", String(state.min));
     el.querySelector('[data-act="max"]').setAttribute("aria-pressed", String(state.max));
     el.querySelector('[data-act="min"]').setAttribute("aria-pressed", String(state.min));
+    placeFab();
     fit();
   }
   let fitTimer = 0;
   function fit() {
     if (!body || state.min) return;
-    body.style.setProperty("--ap-view-h", `${body.clientHeight}px`);
     clearTimeout(fitTimer);
     fitTimer = setTimeout(() => { if (ctl) ctl.redraw(); }, 120);
   }
@@ -161,7 +263,7 @@
      (app.js openSession / openSessionPane, which take the canvas path);
      true means it was opened here. Anywhere else, and for a destination
      that is not a session (an issue, a run page), false: path.js leaves
-     the click to the link's new tab. */
+     the click to the link, which moves this window (claunch-5cijd.29). */
   function openDest(d) {
     const canvas = globalThis.CanvasPage;
     if (!canvas || typeof canvas.covers !== "function" || !canvas.covers()) return false;
@@ -173,11 +275,13 @@
     /* eslint-enable no-undef */
     return true;
   }
-  function open() {
+  /* keepMin: the page's own load of a panel left minimized; any other open
+     (#/context, the menu) shows the panel */
+  function open(o) {
     build();
     const was = state.open && !el.hidden;
     state.open = true;
-    if (state.min) state.min = false;
+    if (state.min && !(o && o.keepMin)) { state.min = false; flush(); }
     el.hidden = false;
     place();
     if (!was) {
@@ -190,23 +294,46 @@
         treeHref: `${BASE}static/ctxsum/tree.html`, sessionInfo, open: openDest });
     }
     startPoll();
+    waitsPoll();
     save();
     return ctl;
   }
   function close() {
     state.open = false;
     if (el) el.hidden = true;
+    if (fab) fab.hidden = true;
+    pending = null;
     if (ctl) { ctl.destroy(); ctl = null; }
     if (body) body.innerHTML = "";
     stopPoll();
+    waitsPoll();
     save();
   }
   function toggle() { if (state.open && el && !el.hidden) close(); else open(); }
-  function setMin(v) { state.min = !!v; place(); save(); }
-  function setMax(v) { state.max = !!v; state.min = false; place(); save(); }
+  function setMin(v) {
+    const was = state.min;
+    state.min = !!v;
+    if (state.min && el && el.contains(document.activeElement)) document.activeElement.blur();
+    place();
+    save();
+    if (was && !state.min) { if (fab && document.activeElement === fab) el.querySelector('[data-act="min"]').focus(); flush(); }
+  }
+  function setMax(v) { const was = state.min; state.max = !!v; state.min = false; place(); save(); if (was) flush(); }
+  /* the reads kept while minimized, made once */
+  function flush() {
+    if (!pending) return null;
+    const parts = pending === "all" ? undefined : [...pending];
+    pending = null;
+    return read(parts, "expand");
+  }
 
   function read(parts, why) {
     if (!ctl) return null;
+    if (state.min) {
+      stats.deferred += 1;
+      pending = pending === "all" || !parts ? "all" : new Set([...(pending || []), ...parts]);
+      return null;
+    }
     stats.refreshes.push({ why, parts: parts || null, at: Date.now() });
     if (stats.refreshes.length > 50) stats.refreshes.shift();
     return ctl.refresh(parts);
@@ -245,11 +372,15 @@
   }
   function stopPoll() { clearInterval(pollTimer); pollTimer = null; }
   function configure(o) {
-    if (o && Number(o.pollMs) > 0) { conf.pollMs = Number(o.pollMs); if (pollTimer) { stopPoll(); if (state.open) startPoll(); } }
+    if (o && Number(o.pollMs) > 0) {
+      conf.pollMs = Number(o.pollMs);
+      if (pollTimer) { stopPoll(); if (state.open) startPoll(); }
+      if (waitsTimer) { clearInterval(waitsTimer); waitsTimer = null; waitsPoll(); }
+    }
   }
 
   globalThis.AttnPanel = { open, close, toggle, setMin, setMax, ledger, link, configure, state, stats, conf, openDest,
-    controller: () => ctl, element: () => el, STORE };
-  // the panel left open comes back with the page
-  if (state.open) open();
+    controller: () => ctl, element: () => el, fab: () => fab, pending: () => (pending === "all" ? "all" : pending ? [...pending] : null), STORE };
+  // the panel left open comes back with the page, minimized if it was
+  if (state.open) open({ keepMin: true });
 })();
