@@ -144,6 +144,16 @@ def _run(attempt, *, holder_lines=(), tmp_path=None, **kw):
 # --------------------------------------------------------------------------- #
 POSIX = os.name != "nt"
 
+#: The tests below build a ``/proc/locks`` image (``os.major``/``os.minor``
+#: for the device, ``fcntl.flock`` for a real line), and neither exists on
+#: Windows. There is nothing to stand in for them: since a4c08e0b9 the gate
+#: answers "no visible holder" on Windows instead of reading a lock table,
+#: so the holder behaviour these pin cannot be observed there.
+POSIX_LOCK_TABLE = pytest.mark.skipif(
+    not POSIX,
+    reason="builds a Linux /proc/locks image (os.major, fcntl); on Windows "
+           "the gate reports no visible holder since a4c08e0b9")
+
 
 @pytest.mark.skipif(not POSIX, reason="/proc/locks is the Linux holder source")
 def test_the_holder_reader_finds_a_real_flock_on_a_real_file(tmp_path):
@@ -216,6 +226,7 @@ def test_the_lock_identity_is_hex_dev_and_decimal_inode(tmp_path):
         child.wait(timeout=5)
 
 
+@POSIX_LOCK_TABLE
 def test_a_holder_that_exited_is_still_reported(tmp_path):
     """A short-lived holder vanishes before cmdline is read; it still counts.
 
@@ -231,6 +242,7 @@ def test_a_holder_that_exited_is_still_reported(tmp_path):
     assert "gone" in found[0].describe()
 
 
+@POSIX_LOCK_TABLE
 def test_another_files_lock_is_not_ours(tmp_path):
     lock = _lockfile(tmp_path)
     other = tmp_path / "elsewhere.lock"
@@ -261,6 +273,7 @@ def test_a_real_failure_is_not_a_refusal():
 # --------------------------------------------------------------------------- #
 # the window
 # --------------------------------------------------------------------------- #
+@POSIX_LOCK_TABLE
 def test_a_brief_holder_is_waited_out_then_the_init_succeeds(tmp_path):
     answers = [(1, "", REFUSAL), (0, "made", "")]
     calls = []
@@ -279,6 +292,7 @@ def test_a_brief_holder_is_waited_out_then_the_init_succeeds(tmp_path):
     assert pauser.resumed == 1
 
 
+@POSIX_LOCK_TABLE
 def test_a_resident_holder_stops_the_loop_early(tmp_path):
     """Same holder every time means waiting is pointless; say so at once."""
     calls = []
@@ -345,6 +359,7 @@ def test_a_real_failure_is_not_retried(tmp_path):
     assert sleeps == []
 
 
+@POSIX_LOCK_TABLE
 def test_the_refusal_names_the_holder_it_saw(tmp_path):
     with pytest.raises(beads_gate.GateRefused) as caught:
         _run(lambda: (1, "", REFUSAL), tries=1,
@@ -1125,6 +1140,7 @@ def _free_table(lock: Path, table: Path) -> None:
     table.write_text("\n".join(keep) + ("\n" if keep else ""), encoding="utf-8")
 
 
+@POSIX_LOCK_TABLE
 def test_a_shared_server_init_succeeds_with_every_board_served(tmp_path,
                                                                monkeypatch):
     """THE guard claunch-k4trz item 3 could have broken.

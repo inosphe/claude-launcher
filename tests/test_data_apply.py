@@ -264,11 +264,12 @@ def test_measurement_must_match_the_definition(setup, tmp_path):
 def test_card_names_target_rows_and_backup(setup, tmp_path):
     _, db, d = setup
     m = apply_run.measure(apply_run.load_definition(d), tmp_path / "work")
-    text = apply_run.card_text(m, Path("/b/real.db.bak"))
+    backup = Path("/b/real.db.bak")
+    text = apply_run.card_text(m, backup)
     assert text.splitlines()[0] == "[적용/보류] 규칙 원장 적용"
     assert f"대상: {db.resolve()}" in text
     assert "쓰는 줄 수: 6 (단계 2개" in text
-    assert "백업 경로: /b/real.db.bak" in text
+    assert f"백업 경로: {backup}" in text      # the host's own separator
     assert len(text) <= 1000      # clipty.SUGGESTION_MAX_WHY
 
 
