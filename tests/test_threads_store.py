@@ -270,12 +270,20 @@ def test_t8_history_across_sessions(st, monkeypatch):
 
 
 def test_t8_history_keeps_the_last_messages(st, monkeypatch):
+    # Two limits, two names (claunch-8aw16.4): the page carries a preview of
+    # each thread and says how many a single thread read can still add, up to
+    # the ceiling HISTORY_MESSAGES.
     monkeypatch.setattr(S, "HISTORY_MESSAGES", 3)
+    monkeypatch.setattr(S, "HISTORY_PREVIEW", 2)
     tid = st.open(S.USER, "s1", "long")["thread"]["id"]
     for i in range(5):
         st.post(S.USER, tid, f"m{i}")
     t = st.history()["threads"][0]
-    assert [m["body"] for m in t["messages"]] == ["m2", "m3", "m4"] and t["omitted"] == 2
+    assert [m["body"] for m in t["messages"]] == ["m3", "m4"] and t["omitted"] == 3
+    assert t["more"] == 1 and t["total_messages"] == 5     # one read adds up to the ceiling
+    whole = st.history(messages=S.HISTORY_MESSAGES)["threads"][0]
+    assert [m["body"] for m in whole["messages"]] == ["m2", "m3", "m4"]
+    assert whole["omitted"] == 2 and whole["more"] == 0
     assert st.history(per_page=10_000)["per_page"] == S.HISTORY_MAX_PAGE
 
 

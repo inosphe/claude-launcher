@@ -129,6 +129,14 @@ PAGE = 500
 HISTORY_PAGE = 20
 HISTORY_MAX_PAGE = 100
 HISTORY_MESSAGES = 200
+#: Messages a history page carries for each thread (claunch-8aw16.4). A page
+#: of HISTORY_PAGE threads used to carry every thread's last HISTORY_MESSAGES,
+#: i.e. up to 4,000 bubbles and a 1.2 MB answer redrawn every poll. The page
+#: now carries the newest HISTORY_PREVIEW of each and says how many it left
+#: out (``omitted``); the feed draws the rest when a card asks for it, one
+#: thread at a time through ``read()``. HISTORY_MESSAGES stays the ceiling a
+#: caller may ask for.
+HISTORY_PREVIEW = 20
 INDEX_MAX = 2000
 RAIL_REPLIES = 5
 RAIL_EXCERPT = 160
@@ -1571,17 +1579,22 @@ class ThreadStore:
         # timestamp's "+" would read back as a space).
         return hashlib.blake2b("|".join(str(v) for v in r).encode(), digest_size=8).hexdigest()
 
-    def history(self, *, page=1, per_page=HISTORY_PAGE, session=None, status=None, since=None) -> dict:
+    def history(self, *, page=1, per_page=HISTORY_PAGE, session=None, status=None, since=None,
+                messages=None) -> dict:
         """Every session's threads with their conversations, most recently
         active first, one page at a time (claunch-8k02k). Each thread carries
-        its last ``HISTORY_MESSAGES`` messages in order; ``omitted`` counts
-        the older ones left out. ``sessions`` lists every session that has
-        threads (with how many), for the page's filter. ``stamp`` is
-        ``stamp()`` read before the page; given back as ``since`` while it
-        still holds, the answer is only ``{"unchanged": true, "stamp"}``."""
+        its last ``messages`` messages in order (default ``HISTORY_PREVIEW``,
+        at most ``HISTORY_MESSAGES`` -- claunch-8aw16.4); ``omitted`` counts
+        the older ones left out, ``more`` those one thread read can still
+        add, and ``total_messages`` how many the thread has. ``sessions``
+        lists every session that has threads (with how many), for the page's
+        filter. ``stamp`` is ``stamp()`` read before the page; given back as
+        ``since`` while it still holds, the answer is only
+        ``{"unchanged": true, "stamp"}``."""
         try:
             page = max(1, int(page or 1))
             per_page = max(1, min(HISTORY_MAX_PAGE, int(per_page or HISTORY_PAGE)))
+            messages = max(1, min(HISTORY_MESSAGES, int(messages or HISTORY_PREVIEW)))
         except (TypeError, ValueError):
             raise ThreadError("page and per_page are integers") from None
         if status not in (None, "", "open", "closed"):
@@ -1609,11 +1622,18 @@ class ThreadStore:
                 t = _thread(r, self._unread(db, r), self._last(db, r["id"]), self._guests(db, r["id"]))
                 recent = db.execute(
                     "SELECT * FROM messages WHERE thread = ? ORDER BY seq DESC LIMIT ?",
-                    (r["id"], HISTORY_MESSAGES),
+                    (r["id"], messages),
                 ).fetchall()
                 count = int(db.execute("SELECT COUNT(*) FROM messages WHERE thread = ?", (r["id"],)).fetchone()[0])
                 t["messages"] = [_message(m) for m in reversed(recent)]
                 t["omitted"] = count - len(recent)
+                # What one thread read can still add (claunch-8aw16.4): the
+                # history page carried only ``messages`` of this thread, and a
+                # single read returns up to HISTORY_MESSAGES. The feed offers
+                # the difference behind 「이전 메시지」 and names the rest as
+                # readable only in the session's pane.
+                t["total_messages"] = count
+                t["more"] = max(0, min(count, HISTORY_MESSAGES) - len(recent))
                 threads.append(t)
             sessions = [{"session": r["session"], "threads": int(r["n"])} for r in db.execute(
                 "SELECT session, COUNT(*) AS n FROM threads WHERE session NOT LIKE ? GROUP BY session"
