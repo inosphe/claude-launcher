@@ -53,7 +53,10 @@ def resolve_repo(target: Optional[str] = None) -> Tuple[str, Optional[str]]:
     try:
         root = reposync.toplevel(path)
     except reposync.SyncError as exc:
-        raise FlowError(f"{target or path}: {exc}") from None
+        error = FlowError(f"{target or path}: {exc}")
+        # keep the log-only evidence of a git timeout (claunch-jtiaw)
+        error.diagnostic = exc.diagnostic
+        raise error from None
     # a linked worktree syncs the repository it belongs to: the branch refs
     # are shared, and the main checkout is where master is usually out
     common = reposync.git(root, "rev-parse", "--path-format=absolute", "--git-common-dir", check=False)

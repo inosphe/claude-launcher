@@ -217,7 +217,11 @@ def call_tool(name: str, args: dict) -> dict:
         if action == "branch_pull":
             return _branch_pull(args)
     except (reposync.SyncError, flow.FlowError) as exc:
-        raise ReposyncMcpError(str(exc)) from None
+        error = ReposyncMcpError(str(exc))
+        # the log-only evidence (thread stacks of a git timeout, claunch-jtiaw)
+        # rides along; mcp_rpc writes it to mcp-server.log, not to the agent
+        error.diagnostic = getattr(exc, "diagnostic", None)
+        raise error from None
     raise ReposyncMcpError(f"unknown action {action!r}")
 
 

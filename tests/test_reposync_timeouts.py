@@ -258,3 +258,206 @@ def test_resolve_repo_runs_its_git_calls_on_the_short_budget(monkeypatch, tmp_pa
     assert os.path.normcase(os.path.normpath(root)) == os.path.normcase(str(repo))
     assert seen, "resolve_repo ran no git call at all"
     assert set(seen) == {reposync.LOCAL_TIMEOUT}
+
+
+# --------------------------------------------------------------------------- #
+# children never inherit the caller's stdin (claunch-jtiaw)
+# --------------------------------------------------------------------------- #
+def _recording(seen: list, stdout: str = ""):
+    """A ``subprocess.run`` stand-in that records every call's keyword
+    arguments and answers with successful output."""
+    def run(argv, **kwargs):
+        seen.append(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout, "")
+    return run
+
+
+def test_git_gives_its_child_devnull_for_stdin(monkeypatch, tmp_path):
+    """The MCP server's main thread reads its stdin pipe while tool calls run;
+    a child that inherits that pipe does not exit until the next message
+    arrives. Checked on every platform: the argument is what regresses."""
+    seen: list = []
+    monkeypatch.setattr(reposync.subprocess, "run", _recording(seen))
+    reposync.git(str(tmp_path), "rev-parse", "--show-toplevel")
+    assert [call.get("stdin") for call in seen] == [subprocess.DEVNULL]
+
+
+def test_toplevel_goes_through_git_and_so_gets_devnull(monkeypatch, tmp_path):
+    seen: list = []
+    monkeypatch.setattr(reposync.subprocess, "run", _recording(seen, stdout=str(tmp_path)))
+    reposync.toplevel(str(tmp_path))
+    assert [call.get("stdin") for call in seen] == [subprocess.DEVNULL]
+
+
+def test_an_ok_check_gives_its_child_devnull_for_stdin(monkeypatch, tmp_path):
+    seen: list = []
+    monkeypatch.setattr(reposync.subprocess, "run", _recording(seen))
+    reposync._ok(str(tmp_path), "merge-base", "--is-ancestor", "a", "b")
+    assert [call.get("stdin") for call in seen] == [subprocess.DEVNULL]
+
+
+def test_the_process_listing_gives_its_child_devnull_for_stdin(monkeypatch):
+    seen: list = []
+    monkeypatch.setattr(reposync.subprocess, "run", _recording(seen))
+    reposync.process_snapshot()
+    assert [call.get("stdin") for call in seen] == [subprocess.DEVNULL]
+
+
+# --------------------------------------------------------------------------- #
+# the diagnostic a timeout leaves for the log (claunch-jtiaw)
+# --------------------------------------------------------------------------- #
+def _timing_out(monkeypatch):
+    def boom(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+    monkeypatch.setattr(reposync.subprocess, "run", boom)
+    monkeypatch.setattr(reposync, "process_snapshot", lambda: "git processes: none")
+
+
+def test_a_timeout_carries_every_thread_stack_with_the_caller_marked(monkeypatch, tmp_path):
+    import threading
+
+    _timing_out(monkeypatch)
+    parked = threading.Event()
+    release = threading.Event()
+
+    def parked_elsewhere():
+        parked.set()
+        release.wait(10)
+
+    other = threading.Thread(target=parked_elsewhere, name="parked-elsewhere")
+    other.start()
+    parked.wait(10)
+    try:
+        with pytest.raises(reposync.SyncError) as err:
+            reposync.git(str(tmp_path), "rev-parse", "--show-toplevel")
+    finally:
+        release.set()
+        other.join(10)
+
+    diagnostic = err.value.diagnostic
+    assert diagnostic
+    first = diagnostic.splitlines()[1]
+    assert first.startswith(f"--- thread {threading.current_thread().name} ")
+    assert first.endswith("[caller]")
+    assert "--- thread parked-elsewhere " in diagnostic
+    assert "parked_elsewhere" in diagnostic          # that thread's frame is in it
+    assert f"caller pid {os.getpid()}" in diagnostic
+    assert "child stdin devnull" in diagnostic
+    # the one-line message the agent reads stays as it was
+    assert "\n" not in str(err.value)
+    assert "--- thread" not in str(err.value)
+
+
+def test_the_stdin_kind_is_one_word_and_never_raises(monkeypatch):
+    assert reposync.stdin_kind() in {"pipe", "console", "file", "closed", "other"}
+
+    real_fstat = os.fstat
+
+    def gone(fd):
+        # only stdin is gone; every other descriptor (pytest's capture
+        # files among them) still answers
+        if fd == 0:
+            raise OSError("bad file descriptor")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(reposync.os, "fstat", gone)
+    assert reposync.stdin_kind() == "closed"
+
+
+def test_thread_stacks_are_bounded(monkeypatch):
+    monkeypatch.setattr(reposync, "DIAGNOSTIC_MAX_CHARS", 50)
+    text = reposync.thread_stacks()
+    assert text.endswith("chars cut)")
+    assert len(text) < 50 + 40
+
+
+def test_the_diagnostic_reaches_mcp_server_log_but_not_the_agent(monkeypatch):
+    import json
+
+    from claude_launcher import mcp_rpc, reposync_mcp
+    from claude_launcher.daemon import paths
+
+    def boom(path):
+        raise reposync.SyncError(
+            f"git rev-parse --show-toplevel timed out after 30.0s (limit 30s) in {path}; "
+            "git processes: none; caller pid 3",
+            diagnostic="caller pid 3; stdin pipe\n--- thread MainThread (1)\n  readline\n")
+
+    monkeypatch.setattr(reposync, "toplevel", boom)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s-jtiaw")
+    response = reposync_mcp.SERVER.handle({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "repo_sync", "arguments": {"action": "status", "workspace": "anywhere"}},
+    })
+    text = response["result"]["content"][0]["text"]
+    assert response["result"]["isError"] is True
+    assert "timed out after 30.0s" in text
+    assert "--- thread" not in text
+
+    log = paths.session_dir("s-jtiaw") / mcp_rpc.LOG_NAME
+    [entry] = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert entry["kind"] == "refused"
+    assert "timed out after 30.0s" in entry["message"]
+    assert entry["diagnostic"].startswith("caller pid 3; stdin pipe")
+    assert "--- thread MainThread" in entry["diagnostic"]
+
+
+# --------------------------------------------------------------------------- #
+# the incident's condition, measured (Windows only, claunch-jtiaw)
+# --------------------------------------------------------------------------- #
+_PARENT_READING_STDIN = """
+import json, sys, threading, time
+from claude_launcher import reposync
+
+repo = sys.argv[1]
+def work():
+    started = time.monotonic()
+    try:
+        reposync.git(repo, "rev-parse", "--show-toplevel", timeout=20)
+        outcome = "returned"
+    except reposync.SyncError as exc:
+        outcome = str(exc)
+    sys.stderr.write(json.dumps({"outcome": outcome,
+                                 "elapsed": time.monotonic() - started}) + "\\n")
+    sys.stderr.flush()
+
+threading.Thread(target=work, daemon=True).start()
+sys.stdin.buffer.readline()   # the MCP server's main thread, blocked on its pipe
+"""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the inherited-pipe hold is a Windows behaviour")
+def test_git_returns_while_the_caller_is_blocked_reading_its_stdin_pipe(tmp_path):
+    """A child of ``git()`` exits while another thread of the caller is in a
+    synchronous read of the caller's stdin pipe -- the MCP server's shape. With
+    the pipe inherited the child stayed until the read ended (claunch-jtiaw)."""
+    import json
+    import threading
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "master", str(repo)], check=True,
+                   stdin=subprocess.DEVNULL)
+    script = tmp_path / "parent_reading_stdin.py"
+    script.write_text(_PARENT_READING_STDIN, encoding="utf-8")
+
+    child = subprocess.Popen([sys.executable, str(script), str(repo)],
+                             stdin=subprocess.PIPE, stderr=subprocess.PIPE,
+                             env=dict(os.environ))
+    line: list = []
+    reader = threading.Thread(target=lambda: line.append(child.stderr.readline()))
+    reader.start()
+    reader.join(15)          # the stdin pipe stays unanswered all this time
+    try:
+        child.stdin.write(b"\n")
+        child.stdin.close()
+    except OSError:
+        pass
+    child.wait(30)
+    reader.join(5)
+
+    assert line and line[0], "git() did not return while the caller was reading its stdin"
+    result = json.loads(line[0])
+    assert result["outcome"] == "returned"
+    assert result["elapsed"] < 10
