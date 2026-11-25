@@ -29,6 +29,9 @@
         frame while minimized reads nothing then and its parts once on
         expand; the button drags without expanding, and a reload keeps the
         minimized state and the button's place; #/context expands it;
+    6c. the button's badge: the open waits' count (answered messages out),
+        moved by the minimized panel's waits-only read on each poll, nothing
+        else read; none at 0;
      7. the dashboard's rules do not reach the picture (#ap-notice and the
         dashboard's #notice are different elements, the picture's buttons
         take path.css's font size). */
@@ -58,6 +61,9 @@ const STATS = { edges: { code: { spawned: 1 } }, unresolved: [] };
 const TIMELINE = { sessions: {}, events: [], spans: [], decisions: [] };
 
 const reads = [];
+// the light waits answer (timeline/view?shape=waits) is counted apart: a
+// minimized panel reads it alone (claunch-5cijd.30 SCOPE CHANGE)
+const waitsReads = [];
 const sockets = new Set();
 let refuse = false;
 let oldDaemon = false;   // an init without "ledger": a daemon from before claunch-5cijd.19
@@ -66,7 +72,8 @@ const server = http.createServer((req, res) => {
   const p = url.pathname;
   const json = (obj, status = 200) => { res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(obj)); };
   if (p.startsWith("/api/")) {
-    if (["/api/attention/events", "/api/refgraph/edges", "/api/refgraph/stats", "/api/timeline/view"].includes(p)) reads.push(p);
+    if (p === "/api/timeline/view" && url.searchParams.get("shape") === "waits") waitsReads.push(p);
+    else if (["/api/attention/events", "/api/refgraph/edges", "/api/refgraph/stats", "/api/timeline/view"].includes(p)) reads.push(p);
     const since = Number(url.searchParams.get("since")), until = Number(url.searchParams.get("until"));
     if (p === "/api/daemon") return json({ version: "fixture", boot_id: "test", uptime: 60 });
     if (p === "/api/sessions") return json({ sessions: [], llm_configured: false });
@@ -337,6 +344,32 @@ const dropAll = () => { for (const s of sockets) s.destroy(); sockets.clear(); }
     assert.equal(again.vis, "hidden", "a reload keeps the panel minimized");
     assert.equal(again.fab, true);
     assert.deepEqual([again.fx, again.fy], [dragged.fx, dragged.fy], "a reload keeps the button's place");
+
+    // 6c. the button's badge (SCOPE CHANGE th-8ee12f m-00e1b6ea): the open
+    // waits' count, the list's 「열린 기다림 N」; minimized, the light waits
+    // answer alone is read every pollMs and moves it; none at 0
+    const fabBadge = () => page.evaluate(() => { const b = AttnPanel.fab().querySelector(".attn-panel-fab-badge");
+      return { shown: !b.hidden && getComputedStyle(b).display !== "none", text: b.textContent, label: AttnPanel.fab().getAttribute("aria-label") }; });
+    await page.evaluate(() => AttnPanel.configure({ pollMs: 300 }));
+    assert.equal((await fabBadge()).shown, false, "no open waits: no badge");
+    const nowS = Math.floor(Date.now() / 1000);
+    const iso = (t) => new Date(t * 1000).toISOString();
+    TIMELINE.decisions.push({ key: "w1", session: "a", source: "gate", t: iso(nowS - 60), t_close: null, state: "open", title: "열린 게이트" },
+      { key: "w2", session: "b", source: "ask", t: iso(nowS - 30), t_close: null, state: "open", title: "열린 질문" });
+    TIMELINE.user_waits = [{ key: "umsg:th-1:2", session: "a", t: iso(nowS - 90), title: "[t] 사용자", body: "답 받은 메시지", thread: "th-1", thread_title: "t", seq: 2, answered: iso(nowS - 50) }];
+    reads.length = 0; waitsReads.length = 0;
+    await page.waitForFunction(() => { const b = AttnPanel.fab().querySelector(".attn-panel-fab-badge"); return !b.hidden && b.textContent === "2"; }, null, { timeout: HARNESS_TIMEOUT })
+      .catch(async () => assert.fail(`a waits read moves the badge: ${JSON.stringify(await fabBadge())}`));
+    assert.match((await fabBadge()).label, /열린 기다림 2건/, "the button says the count");
+    await page.waitForTimeout(700);
+    assert.ok(waitsReads.length >= 2, `minimized, the waits answer is read on the poll (${waitsReads.length})`);
+    assert.deepEqual(reads, [], "minimized, nothing but the waits answer is read");
+    TIMELINE.decisions.length = 0;
+    await page.waitForFunction(() => AttnPanel.fab().querySelector(".attn-panel-fab-badge").hidden, null, { timeout: HARNESS_TIMEOUT })
+      .catch(async () => assert.fail(`at 0 the badge goes: ${JSON.stringify(await fabBadge())}`));
+    TIMELINE.user_waits = [];
+    await page.evaluate(() => AttnPanel.configure({ pollMs: 15000 }));
+
     // #/context shows it
     await page.evaluate(() => { location.hash = "#/context"; });
     await page.waitForFunction(() => location.hash === "#/" && getComputedStyle(AttnPanel.element()).visibility === "visible" && AttnPanel.fab().hidden);

@@ -1524,6 +1524,8 @@ function draw() {
 function drawWaits(waits, since, until, done = []) {
   // the count is what still waits; the answered messages are listed only
   $("#ap-waits-count").textContent = String(waits.length);
+  // the host's minimized button shows the same count (claunch-5cijd.30 SCOPE CHANGE)
+  env.root.dispatchEvent(new CustomEvent("ap-waits", { detail: { count: waits.length } }));
   // waits opened in this period first; the ones open since an earlier day
   // are folded under one line (they are still open, only older)
   // each line leads where the wait's tooltip does: its source and title to
@@ -1702,7 +1704,9 @@ const SKELETON = (treeHref) => `<header id="ap-top">
    parameters a panel keeps instead of the URL's), treeHref, open (a
    link's destination -> true when the host opened it). Returns the
    controller: refresh(parts) re-reads those ledger parts, reload() reads
-   all again, redraw() draws the last read again, destroy(). */
+   all again, redraw() draws the last read again, waitsCount() reads the
+   open waits' count alone, destroy(). Each draw of the waits list sends an
+   "ap-waits" event ({count}) on root. */
 let current = null;
 function mount(root, opts = {}) {
   if (current) current.destroy();
@@ -1726,6 +1730,14 @@ function mount(root, opts = {}) {
     refresh: (parts) => refresh(parts),
     reload,
     redraw: () => { if (st.data) draw(); },
+    // the open waits' count alone, off the light answer: what a minimized
+    // panel reads on its poll, nothing else (claunch-5cijd.30 SCOPE CHANGE)
+    waitsCount: async () => {
+      st.range = rangeOf(env.params().get("range"), st.range);
+      const { hours } = rangeWindow(Math.floor(Date.now() / 1000), st.range);
+      const w = await get(`timeline/view?hours=${hours}&shape=waits`);
+      return w ? openWaitsOf(w).length : null;
+    },
     destroy() { ac.abort(); tipHide(); clearTimeout(resizing); if (current === ctl) current = null; },
   };
   current = ctl;

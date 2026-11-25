@@ -13504,6 +13504,12 @@ a.category-ref:hover { text-decoration: underline; }
 .attn-panel-fab:hover, .attn-panel-fab:focus-visible { border-color: #58a6ff; background: #161b22; }
 .attn-panel-fab.attn-panel-fab-dragging { cursor: grabbing; }
 .attn-panel-fab-icon { font-size: 14px; }
+/* the open waits' count, the list's 「열린 기다림 N」 (claunch-5cijd.30 SCOPE CHANGE); none at 0 */
+.attn-panel-fab-badge {
+  min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; box-sizing: border-box;
+  background: #d29922; color: #0d1117; font-size: 11px; font-weight: 700; line-height: 18px; text-align: center;
+}
+.attn-panel-fab-badge[hidden] { display: none; }
 @keyframes attn-panel-appear { from { opacity: 0; transform: translateY(8px) scale(.98); } to { opacity: 1; transform: none; } }
 .attn-panel.attn-panel-appear { animation: attn-panel-appear 200ms ease-out; }
 @media (prefers-reduced-motion: reduce) {

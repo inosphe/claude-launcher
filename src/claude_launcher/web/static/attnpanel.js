@@ -31,6 +31,10 @@
      made invisible, visibility: hidden, so nothing is re-laid out); the
      reads a ledger frame or a poll asks for while minimized are kept and
      made once on expand. A reload keeps the minimized state.
+     The button carries the open waits' count as a badge (the list's
+     「열린 기다림 N」, none at 0; SCOPE CHANGE, th-8ee12f m-00e1b6ea): the
+     list's every draw sends it, and while minimized the light waits answer
+     alone (shape=waits) is read every pollMs to keep it current.
 
    Where it is, how big, whether open, minimized or maximized: localStorage
    STORE, read in try/catch; the panel works without it. */
@@ -63,9 +67,11 @@
   }
 
   let el = null, body = null, fab = null, ctl = null, pollTimer = null, linkUp = null, pushOk = false, lastSeq = null;
+  /* minimized, the waits' count alone is read every pollMs (claunch-5cijd.30 SCOPE CHANGE) */
+  let waitsTimer = null;
   /* the reads asked for while minimized: null (none), "all", or a Set of parts */
   let pending = null;
-  const stats = { ledger: 0, polls: 0, reconnects: 0, refreshes: [], deferred: 0 };
+  const stats = { ledger: 0, polls: 0, reconnects: 0, refreshes: [], deferred: 0, waits: 0 };
 
   function build() {
     if (el) return;
@@ -105,8 +111,10 @@
     fab.hidden = true;
     fab.title = "주의 경로 펼치기 (끌어서 옮김)";
     fab.setAttribute("aria-label", "주의 경로 펼치기");
-    fab.innerHTML = `<span class="attn-panel-fab-icon" aria-hidden="true">⤢</span><span class="attn-panel-fab-label">주의 경로</span>`;
+    fab.innerHTML = `<span class="attn-panel-fab-icon" aria-hidden="true">⤢</span><span class="attn-panel-fab-label">주의 경로</span><span class="attn-panel-fab-badge" hidden></span>`;
     document.body.appendChild(fab);
+    // the count the list shows is the button's badge (claunch-5cijd.30 SCOPE CHANGE)
+    body.addEventListener("ap-waits", (e) => badge(e.detail && e.detail.count));
     fabDrag();
     window.addEventListener("resize", () => { if (state.open) place(); });
     el.addEventListener("animationend", () => el.classList.remove("attn-panel-appear"));
@@ -131,8 +139,30 @@
     if (dr && dr.width) return { x: dr.right - fw, y: dr.top - fh - 8 };
     return { x: vw - fw - 24, y: vh - fh - 24 };
   }
+  /* the badge: the open waits' count, the same as the list's 「열린 기다림 N」;
+     none at 0 */
+  function badge(n) {
+    if (!fab) return;
+    const b = fab.querySelector(".attn-panel-fab-badge");
+    const k = Number.isFinite(n) ? n : null;
+    if (k == null) return;
+    b.hidden = k <= 0;
+    b.textContent = String(k);
+    fab.setAttribute("aria-label", k > 0 ? `주의 경로 펼치기 (열린 기다림 ${k}건)` : "주의 경로 펼치기");
+  }
+  function waitsPoll() {
+    const on = !!(state.open && state.min && ctl);
+    if (on && !waitsTimer) {
+      waitsTimer = setInterval(() => {
+        if (document.hidden || !ctl || !state.min) return;
+        stats.waits += 1;
+        ctl.waitsCount().then(badge).catch(() => {});
+      }, conf.pollMs);
+    } else if (!on && waitsTimer) { clearInterval(waitsTimer); waitsTimer = null; }
+  }
   function placeFab() {
     if (!fab) return;
+    waitsPoll();
     fab.hidden = !(state.open && state.min);
     if (fab.hidden) return;
     const vw = window.innerWidth, vh = window.innerHeight;
@@ -264,6 +294,7 @@
         treeHref: `${BASE}static/ctxsum/tree.html`, sessionInfo, open: openDest });
     }
     startPoll();
+    waitsPoll();
     save();
     return ctl;
   }
@@ -275,6 +306,7 @@
     if (ctl) { ctl.destroy(); ctl = null; }
     if (body) body.innerHTML = "";
     stopPoll();
+    waitsPoll();
     save();
   }
   function toggle() { if (state.open && el && !el.hidden) close(); else open(); }
@@ -340,7 +372,11 @@
   }
   function stopPoll() { clearInterval(pollTimer); pollTimer = null; }
   function configure(o) {
-    if (o && Number(o.pollMs) > 0) { conf.pollMs = Number(o.pollMs); if (pollTimer) { stopPoll(); if (state.open) startPoll(); } }
+    if (o && Number(o.pollMs) > 0) {
+      conf.pollMs = Number(o.pollMs);
+      if (pollTimer) { stopPoll(); if (state.open) startPoll(); }
+      if (waitsTimer) { clearInterval(waitsTimer); waitsTimer = null; waitsPoll(); }
+    }
   }
 
   globalThis.AttnPanel = { open, close, toggle, setMin, setMax, ledger, link, configure, state, stats, conf, openDest,
