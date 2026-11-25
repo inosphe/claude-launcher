@@ -8,8 +8,13 @@ each route that changes a parent:
   ``actor`` (the MCP ``reparent`` tool);
 * ``POST /api/sessions/{name}/detach`` as an operator and with an actor
   (the MCP ``detach`` tool);
+* ``DELETE /api/sessions/{name}`` and ``DELETE /api/sessions``, which move
+  the removed records' live children up to their own parent;
 * an approved adopt request, which adopt_gate already announces -- the
   parent-change notice must not be sent a second time there;
+
+(a quick-fork merge, which tells only the moved children, is pinned beside
+the merge in test_handoff.py)
 
 and that a session that has ended is typed into by none of them.
 """
@@ -177,6 +182,118 @@ def test_a_detach_tells_the_former_parent_and_the_child(home, tmp_path, monkeypa
     asyncio.run(run())
 
 
+async def _kill_and_wait(mgr, name: str) -> None:
+    mgr.kill(name)
+    await mgr.get(name).wait_for("exited", timeout=10.0, threshold=0.5)
+
+
+def test_removing_a_record_tells_its_children_and_their_new_parent(
+    home, tmp_path, monkeypatch
+):
+    """The removed session was the former parent; it has ended, so it is not
+    typed into, and the report says so."""
+    _register_py_harness()
+    told = _record(monkeypatch)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        _app, client = await _serve(mgr, mm)
+        try:
+            await _team(mgr, mm, tmp_path, (
+                ("lead", None), ("mid", "lead"), ("k1", "mid"), ("k2", "mid"),
+            ))
+            await _kill_and_wait(mgr, "mid")
+            told.clear()
+            resp = await client.delete("/api/sessions/mid?force=1", headers=BEARER)
+            assert resp.status == 200, await resp.text()
+            body = await resp.json()
+            assert body["escalated"] == ["k1", "k2"]
+            assert body["told"] == {
+                "k1": {"parent": True, "previous": False, "child": True},
+                "k2": {"parent": True, "previous": False, "child": True},
+            }
+            assert [(n, ok) for n, _m, ok in told] == [
+                ("lead", True), ("mid", False), ("k1", True),
+                ("lead", True), ("mid", False), ("k2", True),
+            ]
+            assert "session k1 (with its subtree) is now your child" in _msg(told, "lead")
+            assert "it was under mid" in _msg(told, "lead")
+            assert "lead is your parent now" in _msg(told, "k1")
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_removing_a_root_tells_its_children_they_have_no_parent(
+    home, tmp_path, monkeypatch
+):
+    _register_py_harness()
+    told = _record(monkeypatch)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        _app, client = await _serve(mgr, mm)
+        try:
+            await _team(mgr, mm, tmp_path, (("lead", None), ("w1", "lead")))
+            await _kill_and_wait(mgr, "lead")
+            told.clear()
+            resp = await client.delete("/api/sessions/lead?force=1", headers=BEARER)
+            assert resp.status == 200, await resp.text()
+            assert (await resp.json())["told"] == {
+                "w1": {"previous": False, "child": True}
+            }
+            assert _to(told) == ["lead", "w1"]
+            assert "detached from lead" in _msg(told, "w1")
+            assert "no parent to report to" in _msg(told, "w1")
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_a_clear_tells_each_promoted_child_once(home, tmp_path, monkeypatch):
+    """A chain of ended records (mid under top, both ended) promotes k twice
+    in one clear; it is told once, from where it was to where it ends up.
+    A cascade of a removed record's own children moves nobody."""
+    _register_py_harness()
+    told = _record(monkeypatch)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        _app, client = await _serve(mgr, mm)
+        try:
+            for name, parent in (
+                ("lead", None), ("top", "lead"), ("mid", "top"), ("k", "mid"),
+            ):
+                mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path), parent=parent))
+            await _kill_and_wait(mgr, "mid")
+            await _kill_and_wait(mgr, "top")
+            told.clear()
+            resp = await client.delete("/api/sessions", headers=BEARER)
+            assert resp.status == 200, await resp.text()
+            body = await resp.json()
+            assert sorted(body["removed"]) == ["mid", "top"]
+            assert mgr.get("k").sdef.parent == "lead"
+            assert body["told"] == {
+                "k": {"parent": True, "previous": False, "child": True}
+            }
+            assert [(n, ok) for n, _m, ok in told] == [
+                ("lead", True), ("mid", False), ("k", True),
+            ]
+            assert "it was under mid" in _msg(told, "lead")
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_an_approved_adopt_is_announced_once(home, tmp_path, monkeypatch):
     """adopt_gate tells the asker, the moved session and its former parent;
     the move it makes goes through the reparent work but not its notice."""
@@ -242,4 +359,9 @@ def test_a_failing_delivery_does_not_undo_the_report():
 
     out = parent_notice.tell(boom, child="w1", parent="mid", previous="lead")
     assert out == {"parent": False, "previous": False, "child": False}
+    # a path that tells the others itself names who is left
+    out = parent_notice.tell(
+        boom, child="w1", parent="mid", previous="lead", roles=("child",)
+    )
+    assert out == {"child": False}
     assert parent_notice.tell(None, child="w1", parent="mid", previous="lead") == {}
