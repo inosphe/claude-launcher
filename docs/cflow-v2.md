@@ -1006,6 +1006,14 @@ probe·checks 대기는 `wake`를 받는다(claunch-az237.16). 드라이버 세�
   `flow_status`의 대기 항목은 `wake`와, 표시된 뒤에는 `woken`을 싣는다.
 - `on:` 핸들러가 있으면 대기는 그 핸들러 안에서 `cancelled`로 떠난다. 그래서 timeout
   에만 거는 trigger는 대기의 `leave`가 아니라 핸들러의 `enter`에 건다(위 예).
+- improv-worker-v2의 쓰임(claunch-az237.16): 요청이 `queued`로 라우팅된 뒤의
+  `landing-watch-loop`(최대 3회, self_answer `landed-check --landing`)가 이 대기를
+  돈다. 재촉은 데몬이 보내고(`landing-nudge` trigger) 드라이버는 턴을 쓰지 않는다.
+  **queued 경로의 사람 신호는 2400 s watch loop_limit 카드 하나다** — 600·600·1200 s
+  창 세 번 뒤 루프 상한에서 서는 카드이고, 종전 루프의 3·4번째 재촉 사용자 알림
+  (thread 알림)은 이 경로에서 서지 않는다. 그 카드의 문구는 루프 라벨과 횟수
+  (`loop reached its max (n/max)`)뿐이고 큐 순번·리더 이름은 싣지 않는다(후속 이슈).
+  `not_queued`·`pending`·`unsendable`은 종전 루프와 알림을 그대로 쓴다.
 
 #### wait checks
 
