@@ -1212,6 +1212,28 @@ function gotoRec(rec) {
     delete globalThis.ThreadsPane;
   }
 
+  /* --- a failed nudge read does not take cards down (review) ------------ */
+  {
+    // The rail answers `nudges_error: true` when the nudge query fails, and
+    // the sync is told so: an ask missing from a failed answer proves
+    // nothing, and taking its card down would silence the question until
+    // its next nudge (up to six hours).
+    const storage = memoryStorage();
+    const w = build({ storage });
+    const nudge = { seq: 3, thread: "th-e", title: "E", count: 1, excerpt: "기다립니다", at: "t" };
+    w.api.threadNudgeSync({ s1: { open: 1, agent_seq: 3, replies: [], nudges: [nudge] } });
+    w.api.threadNudgeSync({ s1: { open: 1, agent_seq: 3, replies: [],
+                                  nudges: [{ ...nudge, count: 2 }] } });
+    check("a nudge card is standing before the failed read", w.strip().length === 1, w.said());
+    w.api.threadNudgeSync({ s1: { open: 1, agent_seq: 3, replies: [], nudges: [] } },
+                          { nudgeSettled: false });
+    check("a poll whose nudge read failed keeps the card",
+          w.strip().length === 1, w.said());
+    w.api.threadNudgeSync({ s1: { open: 1, agent_seq: 3, replies: [], nudges: [] } },
+                          { nudgeSettled: true });
+    check("a settled read with the ask gone still takes it down", w.strip().length === 0, w.said());
+  }
+
   /* --- a row from before targets were kept opens nothing ---------------- */
   {
     const storage = memoryStorage();

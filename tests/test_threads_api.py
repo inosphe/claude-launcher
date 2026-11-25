@@ -1013,6 +1013,27 @@ def test_the_user_stops_an_asks_nudges(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_the_rail_says_when_the_nudge_read_failed(tmp_path, monkeypatch):
+    """claunch-8aw16.2 review: the dashboard takes a nudge card down for an
+    ask missing from the rail's answer, so a failed nudge read must say so
+    (``nudges_error``) rather than answer with an empty list -- an error is
+    not the ask having settled."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Nudge"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "이대로 갈까요?"})
+        rail = await req("GET", "/api/threads/rail")
+        assert rail["nudges_error"] is False and "s1" in rail["sessions"]
+
+        def boom(self, **_kw):
+            raise S.ThreadError("nudges unreadable")
+
+        monkeypatch.setattr(S.ThreadStore, "rail_nudges", boom)
+        rail = await req("GET", "/api/threads/rail")
+        assert rail["nudges_error"] is True
+        assert "nudges" not in rail["sessions"]["s1"]
+    run(tmp_path, scenario)
+
+
 def test_a_run_gate_cannot_be_withdrawn_in_the_thread(tmp_path):
     """claunch-c6wtt: a gate entry's question belongs to the run -- calling it
     off here would leave the run waiting with no card to answer it on."""

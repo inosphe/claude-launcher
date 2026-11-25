@@ -13,6 +13,8 @@ T5 the rail carries the asks a nudge went out for, per session, with the count
 T6 an ask posted before this feature has no schedule block; its message time
    dates it, so a long-waiting card is nudged at the next tick and the
    schedule continues from there
+T7 the rail lists every nudged ask of a session, not the rail's reply cap:
+   the dashboard takes a card down for an ask missing from the answer
 """
 
 import pytest
@@ -178,3 +180,17 @@ def test_t5_the_rail_carries_what_was_nudged(st):
 
     st.stop_nudge(S.USER, tid, ask["seq"])
     assert st.rail_nudges() == {}, "a stopped ask is not announced again"
+
+
+def test_t7_the_rail_carries_every_nudged_ask_of_a_session(st):
+    """A session may hold up to MAX_OPEN_ASKS unanswered asks, so the rail
+    cannot cap the nudge list lower than that: the dashboard takes a card
+    down for an ask missing from an answer (claunch-8aw16.2 review)."""
+    tid = _thread(st)
+    asks = [_ask(st, tid) for _ in range(7)]
+    assert len(asks) > S.RAIL_REPLIES
+    sent = ask_nudge.tick(st, now=START + 30 * 60)
+    assert len(sent) == len(asks)
+    rows = st.rail_nudges()["s1"]
+    assert [r["seq"] for r in rows] == [a["seq"] for a in asks]
+    assert all(r["count"] == 1 for r in rows)

@@ -2097,12 +2097,17 @@ class ThreadStore:
                 db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_now(), tid))
             return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())
 
-    def rail_nudges(self, *, limit_per_session: int = RAIL_REPLIES) -> dict:
+    def rail_nudges(self, *, limit_per_session: int = MAX_OPEN_ASKS) -> dict:
         """Per session, the asks a nudge has gone out for and that are still
         waiting (claunch-8aw16.2) -- what the dashboard draws the nudge card
         from. A session missing here has nothing to be nudged about; the
         newest ``limit_per_session`` rows per session, oldest first, so the
-        frontend can announce them in order by their count."""
+        frontend can announce them in order by their count.
+
+        The cap is ``MAX_OPEN_ASKS`` because the dashboard treats an ask's
+        absence from this answer as "its card comes down": a smaller cap
+        would drop the oldest of a session's nudged asks and silently take a
+        card down for a question that still waits."""
         out: dict = {}
         skip = OPERATOR_PREFIX + "%"
         with self._connect() as db:

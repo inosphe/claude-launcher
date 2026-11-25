@@ -9262,7 +9262,7 @@ async function refreshThreadsRail() {
   if (threadsRailSig !== null && (typeof jsonSame === "function" ? jsonSame(threadsRailCache, rows) : JSON.stringify(threadsRailCache) === JSON.stringify(rows))) return;
   threadsRailSig = (threadsRailSig || 0) + 1;
   threadsRailCache = rows;
-  threadNoticeSync(rows);
+  threadNoticeSync(rows, { nudgeSettled: !(data && data.nudges_error) });
   if (typeof applyTalkRows === "function") applyTalkRows();
   // A pane open on the threads is caught up with them.
   const lay = currentPage === "terminal" && currentName ? sessLayoutFor(currentName) : null;
@@ -79527,7 +79527,7 @@ function threadNoticeClear(session) {
   threadNoticeKeys.delete(session);
 }
 
-function threadNoticeSync(rows) {
+function threadNoticeSync(rows, opts) {
   const saved = noticeLoad(THREAD_NOTICED_KEY, null);
   const keep = saved && typeof saved === "object" && !Array.isArray(saved);
   const first = threadNoticed === null && !keep;
@@ -79556,7 +79556,7 @@ function threadNoticeSync(rows) {
   }
   threadNoticed = next;
   noticeSave(THREAD_NOTICED_KEY, next);
-  threadNudgeSync(rows);
+  threadNudgeSync(rows, opts);
 }
 
 /* ------------------------------------------------------------------ */
@@ -79600,7 +79600,7 @@ function threadNudgeCard(session, n) {
   return key;
 }
 
-function threadNudgeSync(rows) {
+function threadNudgeSync(rows, opts) {
   const saved = noticeLoad(THREAD_NUDGED_KEY, null);
   const keep = saved && typeof saved === "object" && !Array.isArray(saved);
   const first = threadNudged === null && !keep;
@@ -79619,12 +79619,17 @@ function threadNudgeSync(rows) {
   }
   // An ask that stopped being nudged (answered, withdrawn, stopped, gate
   // closed) takes its card down -- the gate cards are taken down the same
-  // way by their own refresh; a nudge card is not a standing fact.
-  for (const [ask, key] of Object.entries(keys)) {
-    if (live.has(ask)) continue;
-    noticeSyncDismiss(key);
-    dismissNotice(key);
-    delete keys[ask];
+  // way by their own refresh; a nudge card is not a standing fact. A poll
+  // whose nudge read failed says so, and it proves nothing about which asks
+  // still wait: taking cards down on that answer would silence a question
+  // for up to the cap (six hours) until its next nudge.
+  if (!opts || opts.nudgeSettled !== false) {
+    for (const [ask, key] of Object.entries(keys)) {
+      if (live.has(ask)) continue;
+      noticeSyncDismiss(key);
+      dismissNotice(key);
+      delete keys[ask];
+    }
   }
   const next = Object.assign({}, known);
   for (const [session, row] of Object.entries(rows || {})) {

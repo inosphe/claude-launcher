@@ -1118,12 +1118,15 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         # the dashboard draws the nudge card from these, beside the reply
         # cards it already draws. Only sessions the rail already lists take
         # them -- an ask is an agent message, so its session is in `res`.
+        # A failed read says so (`nudges_error`) instead of answering with no
+        # nudges: the dashboard takes a card down for an ask missing from the
+        # answer, and a read error is not the ask having settled.
         nudges, nerr = await call(threads.rail_nudges)
         if not nerr:
             for session, rows in (nudges or {}).items():
                 if session in res:
                     res[session]["nudges"] = rows
-        return web.json_response({"sessions": res})
+        return web.json_response({"sessions": res, "nudges_error": bool(nerr)})
 
     async def h_history(request):
         q = request.query
