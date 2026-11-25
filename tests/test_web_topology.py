@@ -724,6 +724,7 @@ CHECKS = [
         "spawnsame_check.js",
         "queued_check.js",
         "termcflow_check.js",
+        "cf2landing_check.js",
         "moveplan_check.js",
         "termwindow_check.js",
         "termtimers_check.js",

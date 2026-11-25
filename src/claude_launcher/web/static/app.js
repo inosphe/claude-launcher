@@ -27823,10 +27823,23 @@ function termCflow2Answers(r, a, session) {
   return [];
 }
 
+// The landing request a loop-limit card waits on (claunch-az237.16.1): who
+// holds it and where it stands in their queue. An unknown position stays
+// "unknown" -- it is not 0. Mirrors daemon/landing_wait.landing_text.
+function cf2LandingText(h) {
+  if (!h) return "";
+  const owner = h.owner || "unknown";
+  const where = (h.position === null || h.position === undefined)
+    ? "queue position unknown"
+    : `queue position ${h.position}/${h.total ?? "?"} (${h.position - 1} ahead)`;
+  return `landing owner ${owner} · ${where}`;
+}
+
 function termCflow2Question(a) {
   let q;
   if (a.kind === "loop_limit") {
     q = `loop reached its max (${a.count ?? "?"}/${a.max ?? "?"})`;
+    if (a.landing) q = `${q} — ${cf2LandingText(a.landing)}`;
   } else if (a.kind === "visit_limit") {
     q = `reached the run's visit limit (${a.count ?? "?"}/${a.max ?? "?"})`;
   } else {

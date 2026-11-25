@@ -79,3 +79,42 @@ def enrich(rows: dict, now: float | None = None) -> None:
                 view["freshness"] = "stale"
                 view["expected_start"] = None
             row["landing_wait"] = view
+
+
+def loop_limit_landing(route: dict | None, now: float | None = None) -> dict | None:
+    """Who holds the landing request and where it stands in their queue, for
+    the loop-limit card of a worker whose landing request is queued
+    (claunch-az237.16.1). On the queued path that card is the one signal a
+    person sees (claunch-az237.16 DECISION A), so it names whom to ask.
+
+    ``route`` is :func:`worker_route`'s value. ``None`` when there is none.
+    ``position``/``total`` are ``None`` when the owner's queue cannot place
+    the request -- unknown is not 0, and the text says so."""
+    if route is None:
+        return None
+    rows = {"row": {"_landing_route": dict(route)}}
+    enrich(rows, now)
+    view = rows["row"].get("landing_wait")
+    if not view:
+        return None
+    pos = view.get("position") if isinstance(view.get("position"), dict) else {}
+    index = pos.get("index")
+    total = pos.get("total")
+    return {"owner": view.get("owner") or route.get("owner"),
+            "position": index if isinstance(index, int) else None,
+            "total": total if isinstance(total, int) else None,
+            "state": view.get("state")}
+
+
+def landing_text(hint: dict | None) -> str:
+    """One line for :func:`loop_limit_landing`: ``landing owner s29 · queue
+    position 2/3 (1 ahead)``; an unknown position reads ``unknown``."""
+    if not hint:
+        return ""
+    owner = hint.get("owner") or "unknown"
+    index, total = hint.get("position"), hint.get("total")
+    if index is None:
+        where = "queue position unknown"
+    else:
+        where = f"queue position {index}/{total if total is not None else '?'} ({index - 1} ahead)"
+    return f"landing owner {owner} · {where}"

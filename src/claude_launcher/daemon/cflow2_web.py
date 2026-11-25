@@ -1318,8 +1318,21 @@ def rail_entry(cwd: str, scope: str) -> Optional[dict]:
     owed, optional = _owed_by_person(state, chart, inst)
     status = state.get("status")
     answers = _rail_answers(str(st.cwd), st.scope, state) if (owed or optional) else []
-    from .landing_wait import worker_route
+    from .landing_wait import loop_limit_landing, worker_route
     landing_route = worker_route(state, chart)
+    if landing_route is not None and any(a.get("kind") == runtime.HOLD_LOOP for a in answers):
+        # The queued path's one human signal is this card (claunch-az237.16
+        # DECISION A): it names who holds the request and where it stands
+        # (claunch-az237.16.1). Read only when a loop limit is owed.
+        try:
+            hint = loop_limit_landing(landing_route)
+        except Exception:  # noqa: BLE001 - the card still stands without it
+            log.debug("loop-limit landing hint of %s failed", st.scope, exc_info=True)
+            hint = None
+        if hint is not None:
+            for a in answers:
+                if a.get("kind") == runtime.HOLD_LOOP:
+                    a["landing"] = hint
     landing_q = _rail_landing_queue(state, chart)
     return {
         "cwd": str(st.cwd),
