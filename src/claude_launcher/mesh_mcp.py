@@ -1259,6 +1259,46 @@ TOOLS = [
         },
     },
     {
+        "name": "adopt",
+        "description": (
+            "Ask for a session OUTSIDE your own subtree — under another "
+            "parent, under an exited one, or top-level — to become your child, "
+            "with its whole subtree (claunch-v5cav.2). Nothing moves on this "
+            "call: it files a request the user answers on the web UI's "
+            "notification card, and the request waits with no deadline. The "
+            "reply says pending with the request id; do not wait in a loop "
+            "or call it again — when the user answers, a '[claunch "
+            "adopt-request <id>]' block is typed into your terminal. On "
+            "approval the move is the operator's reparent (refused if it "
+            "would make a cycle, or push a session past spawn.max_depth) and "
+            "your edge to it is opened in every mesh you share; the moved "
+            "session and its former parent are told. Its cflow run is not "
+            "changed — relation and landing target included — so tell it "
+            "what you want from it. 'reason' is what the user decides on: "
+            "say why it should report to you. Refused for yourself, for a "
+            "session already under you (use 'reparent', which needs no "
+            "approval), for one above you, an exited one, or a quick-fork. "
+            "Asking again for the same target returns the same request."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {
+                    "type": "string",
+                    "description": (
+                        "the session to adopt (its session name, not its mesh "
+                        "handle)"
+                    ),
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "why it should become your child — the user reads this on the card",
+                },
+            },
+            "required": ["session"],
+        },
+    },
+    {
         "name": "connect",
         "description": (
             "Let two members of a mesh message each other. At least one of "
@@ -1630,6 +1670,14 @@ def call_tool(name: str, args: dict) -> dict:
         return _client().post(
             f"/api/sessions/{child}/parent",
             {"parent": parent, "actor": _session()},
+        )
+    if name == "adopt":
+        target = str(args.get("session") or "").strip()
+        if not target:
+            raise MeshMcpError("'session' is required")
+        return _client().post(
+            f"/api/sessions/{target}/adopt",
+            {"session": _session(), "reason": str(args.get("reason") or "")},
         )
 
     mesh = str(args.get("mesh") or "")

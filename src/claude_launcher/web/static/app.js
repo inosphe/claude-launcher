@@ -75586,6 +75586,8 @@ const NOTICE_SOURCES = [
     refresh: () => refreshResumeGate(), row: noticeRowResume },
   { id: "kill", label: "session kill requests", gate: true,
     refresh: () => refreshKillGate(), row: noticeRowKill },
+  { id: "adopt", label: "session adopt requests", gate: true,
+    refresh: () => refreshAdoptGate(), row: noticeRowAdopt },
   { id: "broadcast", label: "agent messages to five or more sessions", gate: true,
     deadline: "expires as a refusal at its deadline (5 minutes): nothing is sent",
     refresh: () => refreshBroadcastGate(), row: noticeRowBroadcast },
@@ -78430,6 +78432,32 @@ function noticeRowKill(row, head, actions, rec) {
   ));
 }
 
+/* The panel's row for an adopt request: the card's body and its two verbs. */
+function noticeRowAdopt(row, head, actions, rec) {
+  head.appendChild(el("span", "notice-title", "session adopt requested: "));
+  head.appendChild(gateSessionLink(rec.target));
+  row.appendChild(head);
+  row.appendChild(adoptGateSub(rec));
+  row.appendChild(el(
+    "div", "notice-sub gate-reason", `reason: ${rec.reason || "(no reason given)"}`
+  ));
+  row.appendChild(el("div", "notice-sub gate-clock", ADOPT_GATE_WAIT));
+  actions.appendChild(noticePanelButton(
+    "Approve", "approve", ADOPT_GATE_APPROVE_TITLE,
+    async (btn) => {
+      await adoptGatePost(rec, "approve", btn);
+      refreshAdoptGate();
+    }
+  ));
+  actions.appendChild(noticePanelButton(
+    "Reject", "clear", ADOPT_GATE_REJECT_TITLE,
+    async (btn) => {
+      await adoptGatePost(rec, "reject", btn);
+      refreshAdoptGate();
+    }
+  ));
+}
+
 /* The panel's row for a workspace approval. Same body and same three verbs
    as the strip's card — one request, one answer, whichever surface the
    person is reading. */
@@ -80896,6 +80924,132 @@ async function refreshKillGate() {
   }
   for (const key of [...notices.keys()]) {
     if (key.startsWith(KILL_GATE_PREFIX) && !seen.has(key)) {
+      dismissNotice(key);
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* the adopt gate: an agent asks for a session outside its subtree    */
+/* ------------------------------------------------------------------ */
+/* An agent's adopt (the MCP adopt tool) files a request with
+   daemon/adopt_gate.py (claunch-v5cav.2); nothing moves until a person
+   answers here, and there is no deadline. Approve moves the target, with its
+   subtree, under the asker (the operator's reparent); the asker, the moved
+   session and its former parent are told in their terminals. */
+const ADOPT_GATE_PREFIX = "adopt-gate-";
+const ADOPT_GATE_WAIT = "no deadline: waits until you answer";
+const ADOPT_GATE_APPROVE_TITLE =
+  "move the session, with its subtree, under the asking session now";
+const ADOPT_GATE_REJECT_TITLE =
+  "nothing moves; the asking session is told no";
+
+function adoptGateSub(rec) {
+  const sub = el("div", "notice-sub");
+  sub.appendChild(gateSessionLink(rec.session));
+  sub.appendChild(el("span", null, " asks to adopt "));
+  sub.appendChild(gateSessionLink(rec.target));
+  sub.appendChild(el(
+    "span", null,
+    ` (now ${rec.target_parent ? "under " + rec.target_parent : "top-level"}` +
+      (rec.target_role ? `, ${rec.target_role}` : "") + ")"
+  ));
+  const when = rec.requested_at ? new Date(rec.requested_at).getTime() : NaN;
+  if (!isNaN(when)) sub.appendChild(el("span", null, ` — asked at ${noticeStamp(when)}`));
+  return sub;
+}
+
+async function adoptGatePost(rec, verb, btn) {
+  btn.disabled = true;
+  let resp;
+  let doc = {};
+  try {
+    resp = await api(`/api/adopt-requests/${rec.id}/${verb}`, { method: "POST" });
+    doc = await resp.json().catch(() => ({}));
+  } catch {
+    btn.disabled = false;
+    return false;
+  }
+  const settled = doc.request || {};
+  if (!resp.ok) {
+    btn.disabled = false;
+    notify(`adopt request ${rec.id}: ${verb} refused`, doc.error || `HTTP ${resp.status}`,
+      { source: "page", kind: "warn" });
+    return false;
+  }
+  if (settled.status === "failed") {
+    notify(`moving ${rec.target} failed`, settled.error || "unknown error",
+      { source: "page", kind: "warn", session: rec.target, sticky: true });
+  } else if (settled.status === "moot") {
+    notify(`adopt request ${rec.id} closed`, settled.note || "nothing to adopt any more",
+      { source: "page", kind: "info", session: rec.target });
+  }
+  return true;
+}
+
+async function refreshAdoptGate() {
+  const host = $("notices");
+  if (!host) return;
+  let body;
+  try {
+    body = await (await api("/api/adopt-requests")).json();
+  } catch {
+    return;
+  }
+  const all = body && body.requests ? body.requests : [];
+  const pending = all.filter((r) => r.status === "pending");
+  gateHistorySync("adopt", pending, all);
+  const seen = new Set();
+  for (const rec of pending) {
+    const key = ADOPT_GATE_PREFIX + rec.id;
+    gateHistoryOpen(
+      "adopt", String(rec.id),
+      `session adopt requested: ${rec.target || "?"}`,
+      `${rec.session || "?"} asks to adopt ${rec.target || "?"}: ` +
+        (rec.reason || "(no reason given)"),
+      { session: rec.session }
+    );
+    if (gateCardAside("adopt", rec.id)) continue;
+    seen.add(key);
+    const card = notices.get(key);
+    if (card && card.node.isConnected) continue;   // nothing on it changes
+    dismissNotice(key);
+    const node = el("div", "notice warn gate");
+    const title = el("div", "notice-title");
+    title.appendChild(el("span", null, "session adopt requested: "));
+    title.appendChild(gateSessionLink(rec.target));
+    const why = el(
+      "div", "notice-sub gate-reason",
+      `${rec.session || "?"}: ${rec.reason || "(no reason given)"}`
+    );
+    const actions = el("div", "gate-actions");
+    const approve = el("button", "wf-btn approve", "Approve");
+    const reject = el("button", "wf-btn clear", "Reject");
+    approve.title = ADOPT_GATE_APPROVE_TITLE;
+    reject.title = ADOPT_GATE_REJECT_TITLE;
+    approve.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (await adoptGatePost(rec, "approve", approve)) dismissNotice(key);
+    });
+    reject.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (await adoptGatePost(rec, "reject", reject)) dismissNotice(key);
+    });
+    actions.appendChild(approve);
+    actions.appendChild(reject);
+    actions.appendChild(gateAsideActions("adopt", rec.id, key,
+      "close this card only — the request stays open with no deadline; the " +
+      "bell keeps it in the notification history"));
+    node.appendChild(title);
+    node.appendChild(adoptGateSub(rec));
+    node.appendChild(why);
+    node.appendChild(el("div", "notice-sub gate-clock", ADOPT_GATE_WAIT));
+    node.appendChild(actions);
+    noticeCardAdd(host, node, gateSeenAt("adopt", rec.id));
+    notices.set(key, { node, timer: null });
+  }
+  for (const key of [...notices.keys()]) {
+    if (key.startsWith(ADOPT_GATE_PREFIX) && !seen.has(key)) {
       dismissNotice(key);
     }
   }
