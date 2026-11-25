@@ -704,6 +704,42 @@ def _check_config() -> None:
         raise DaemonClientError(missing)
 
 
+def _check_shared_server(out=None) -> None:
+    """Refuse to spawn (or stop) a daemon that would exit with
+    ``SHARED_SERVER_EXIT`` because a board reads through the shared Dolt
+    server and nothing ours answers on its port (claunch-0fnha).
+
+    The daemon makes the same check first thing and exits 4, but it runs
+    detached with its output in ``daemon.log``, so the terminal only got
+    "daemon exited with code 4 before coming up". A restart was worse: the
+    predecessor had already shut its sessions down by then (2026-11-25
+    11:36, seven sessions, no daemon afterwards). This asks
+    :func:`beads_service.startup_refusal` with the same boards
+    (:func:`beads_service.startup_board_dirs`) before anything is spawned or
+    stopped, and writes the reason and the server-mode boards to stdout.
+    """
+    from . import beads_service
+
+    dirs = beads_service.startup_board_dirs()
+    refusal = beads_service.startup_refusal(dirs)
+    if refusal is None:
+        return
+    out = out or (lambda line: print(line, flush=True))
+    out(f"claunch daemon: not starting -- {refusal}")
+    boards = [d for d in dirs if beads_service.board_uses_shared_server(d)]
+    if boards:
+        out(f"claunch daemon: boards in shared-server mode "
+            f"({beads_service.SHARED_HOST}:{beads_service.SHARED_PORT}):")
+        for d in boards:
+            out(f"  {d}")
+    out("claunch daemon: start the server with 'claunch beads service "
+        f"--from {boards[0].parent if boards else '<board workspace>'}', "
+        "then run this command again")
+    raise DaemonClientError(
+        f"daemon not started: {refusal} (nothing was stopped or spawned)"
+    )
+
+
 def start(report: Optional[dict] = None, *, via: str = "start") -> DaemonClient:
     """Spawn the daemon and wait until it answers.
 
@@ -724,6 +760,7 @@ def start(report: Optional[dict] = None, *, via: str = "start") -> DaemonClient:
     """
     _check_config()
     _check_relay_name()
+    _check_shared_server()
     report = report if report is not None else (_last_report or {})
     proc = spawn_daemon(
         reason=f"{via}: {report.get('state')} -- {report.get('why')}"
@@ -867,7 +904,8 @@ def restart(*, stop_timeout: float = 10.0, with_pty_host: bool = False,
     # Before the stop: a successor that refuses to start would leave no
     # daemon at all.
     _check_config()
-    before = runtime_state.read_daemon_json() or {}
+    _check_shared_server()
+    before =runtime_state.read_daemon_json() or {}
     predecessor = int(before.get("pid") or 0)
     stop(timeout=stop_timeout, mode="full" if with_pty_host else "keep",
          keep_stale=keep_stale)

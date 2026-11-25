@@ -547,6 +547,30 @@ def any_board_uses_shared_server(beads_dirs: Iterable[Path]) -> bool:
     return any(board_uses_shared_server(d) for d in beads_dirs)
 
 
+def startup_board_dirs() -> List[Path]:
+    """The boards the daemon's startup refusal looks at: ``<ws>/.beads`` of
+    every registered workspace.
+
+    Only the workspaces this launcher knows about -- a board nobody registered
+    is not one the daemon reads at startup. A registry read that fails is
+    treated as "no boards": refusing to boot because a config file could not
+    be parsed would turn a repairable setting into a daemon that cannot start
+    to let anyone repair it.
+
+    One function for two callers (claunch-0fnha): the daemon itself
+    (``daemon.__main__._board_beads_dirs``) and the CLI that checks the same
+    refusal before it spawns or stops one. Two enumerations would let the CLI
+    refuse a start the daemon would allow, or wave through one it refuses.
+    """
+    try:
+        from . import workspaces
+
+        found = workspaces.list_all()
+    except Exception:  # noqa: BLE001 - see the docstring
+        return []
+    return [Path(ws.path) / ".beads" for ws in found]
+
+
 def board_beads_dirs() -> Optional[List[Path]]:
     """The ``.beads/`` directory of every registered workspace's board, or
     ``None`` when the registry cannot be read.

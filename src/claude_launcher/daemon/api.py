@@ -3444,6 +3444,13 @@ async def h_daemon_restart(request: web.Request) -> web.Response:
     missing = config_mod.missing_config_error()
     if missing is not None:
         return json_error(409, missing)
+    # Same reason, the shared Dolt server (claunch-0fnha): a successor that
+    # finds a server-mode board and nothing on 3308 exits 4, after this
+    # daemon has already shut its sessions down.
+    refusal = await asyncio.to_thread(
+        lambda: beads_service.startup_refusal(beads_service.startup_board_dirs()))
+    if refusal is not None:
+        return json_error(409, refusal)
     # A profiled boot (claunch-1owdq) is checked the same way and for the
     # same reason: a host that cannot run py-spy refuses now rather than
     # restarting into a capture that never starts.

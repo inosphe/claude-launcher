@@ -24,7 +24,7 @@ from typing import Optional
 from aiohttp import web
 
 from .. import config, daemon_client, providers, routing, session_env, store
-from .. import beads_service, workspaces
+from .. import beads_service
 from . import basetemp_reaper
 from . import host_watch
 from . import pr_stamps
@@ -1218,17 +1218,11 @@ def _pin_cflow2_package() -> None:
 def _board_beads_dirs():
     """The ``.beads/`` directory of every registered workspace's board.
 
-    Only the workspaces this launcher knows about -- a board nobody registered
-    is not one this daemon reads at startup. A registry read that fails is
-    treated as "no boards": refusing to boot because a config file could not
-    be parsed would turn a repairable setting into a daemon that cannot start
-    to let anyone repair it.
+    The body lives in :func:`beads_service.startup_board_dirs` so the CLI's
+    pre-spawn check (``daemon_client._check_shared_server``) asks the same
+    question of the same boards this refusal does (claunch-0fnha).
     """
-    try:
-        found = workspaces.list_all()
-    except Exception:  # noqa: BLE001 - see the docstring
-        return []
-    return [Path(ws.path) / ".beads" for ws in found]
+    return beads_service.startup_board_dirs()
 
 
 def main(argv=None) -> int:
