@@ -347,6 +347,19 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
   `review-report-thread` 노드가 여는 리뷰어 쓰레드. `parent-channel`이 기존 쓰레드를 다시 쓰거나 다시 열 때는
   그 쓰레드의 `muted` 값을 바꾸지 않는다.
 
+## 주제 요약 (claunch-f9q9z)
+
+쓰레드마다 에이전트가 스스로 쓰는 요약이 있다(`topic_summary`, 작성자 `topic_by`, 시각 `topic_at`, 스키마 v10).
+제목(`title`)과 다른 필드다 — 사용자가 정한 제목을 에이전트가 덮지 않고, 화면은 둘을 나란히 보여 준다.
+
+- 쓰는 길: `POST /api/threads/{id}/topic {session?, summary}`, MCP `thread_topic(thread_id, summary)`. 쓰레드를
+  바꿀 수 있는 쪽(소유 세션과 사용자)만 쓸 수 있고 그 밖은 403이다. `summary`를 비우면 지운다.
+- 제목은 건드리지 않는다: `POST /api/threads/{id}/title`이 제목을 바꾸는 유일한 경로이고, `set_topic`은
+  `title`을 쓰지 않는다. 그래서 제목 인라인 수정(claunch-6st9p)과 충돌하지 않는다.
+- 요약은 대화 활동이 아니다: `set_topic`은 `updated_at`을 바꾸지 않으므로 목록 순서가 요약 때문에 움직이지 않는다.
+- 표시: 웹 쓰레드 헤드의 제목 아래 줄(`.th-topic`, 「세션 요약 ·」 라벨)과 목록 행의 `.th-item-topic`.
+  `thread_list`·`thread_read`의 쓰레드 응답에도 `topic_summary`·`topic_by`가 실린다.
+
 ## 멘션 (claunch-p9wes.1.1)
 
 메시지 본문의 `@<세션 id>`, `@all`, `@user`가 그 메시지를 어느 세션의 터미널에 타자할지 정한다. 파싱은

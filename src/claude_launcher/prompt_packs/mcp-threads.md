@@ -129,7 +129,9 @@ messages about other subjects hides them under a title that no longer
 describes them. So before every `thread_reply`, compare what you are about
 to write with the thread's title and subject. When the content has diverged
 from them, do not write it into that thread: `thread_open` a new thread
-whose title names the new subject, and write it there.
+whose title names the new subject, and write it there. The summary you keep
+with `thread_topic` (see below) is where the thread's current subject is
+stated when it drifts from the title.
 
 The content has diverged when, for example:
 
@@ -153,6 +155,27 @@ user's message there, a follow-up on the same issue or decision, the result
 of the action the thread asked for. When the user raises a new subject in a
 thread, answer that message in the thread, and carry any further work on it
 in a new thread named in that answer.
+
+### Describe what the thread is about: thread_topic
+
+The title is the name the user (or whoever opened the thread) gave it, and
+it stays theirs — no tool of yours changes it. What you keep current is the
+summary: `thread_topic(thread_id, summary)` writes one or two lines on what
+the thread is about now, and the pane draws it under the title, labelled as
+yours, so the user tells the subject and the name apart at a glance.
+
+- Write it when the thread's subject moves: the first substantive answer, a
+  decision that narrows the question, a new line of work the user brought
+  into the thread. Rewriting an unchanged summary adds nothing.
+- Say what the conversation is about, not what you are doing this minute
+  ("데몬 재시작 이후 세션 복구가 되는지" rather than "테스트 실행 중").
+  Korean, one or two lines, no markdown headings.
+- A thread whose subject diverged from its title is the case this exists
+  for: if the conversation moved and the user has not renamed the thread,
+  write the summary there and say in your reply that the title no longer
+  describes it. Do not rename it yourself, and do not treat a stale title
+  as a reason to write unrelated content into the thread.
+- `summary` empty clears it.
 
 ### Guests: another session in a thread
 

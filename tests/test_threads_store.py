@@ -524,7 +524,7 @@ def test_t10_a_v5_database_is_rebuilt_to_v6_with_its_rows(tmp_path):
     S.ThreadStore(path)                                           # a second open is a no-op
     assert len(st.read("th-aaaaaa")["messages"]) == 3
     with sqlite3.connect(str(path)) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 9
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 10
     # v7 (claunch-vkkmp): the rows written before the column existed get an
     # id too, derived from their seq so the backfill cannot collide.
     ids = [m["id"] for m in st.read("th-aaaaaa")["messages"]]
@@ -1196,7 +1196,7 @@ def test_a_v8_database_gains_the_muted_column_with_every_row_off(tmp_path):
     assert store.get("th-old")["muted"] is False
     with sqlite3.connect(str(path)) as raw:
         assert raw.execute("SELECT muted FROM threads WHERE id = 'th-old'").fetchone()[0] == 0
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 10
 
 
 def test_open_takes_muted_and_set_muted_turns_it_both_ways(st):
@@ -1257,3 +1257,66 @@ def test_a_quick_fork_copy_keeps_muted(st):
     assert st.copy_session("s1", "s1-qf1") == 1
     copy = st.list("s1-qf1")["threads"][0]
     assert copy["muted"] is True
+
+
+def test_set_topic_records_the_summary_and_leaves_the_title_alone(st):
+    """claunch-f9q9z: the agent's summary is a field of its own. The title the
+    person gave the thread is not written by it, and the summary is not
+    conversation activity -- the thread does not move up the list."""
+    t = st.open(S.USER, "s1", "로그 형식")["thread"]
+    stamp = t["updated_at"]
+    set_ = st.set_topic("s1", t["id"], "  로그를 json으로 바꿀지 정하는 중\n둘째 줄  ")["thread"]
+    assert set_["title"] == "로그 형식"
+    assert set_["topic_summary"] == "로그를 json으로 바꿀지 정하는 중\n둘째 줄"
+    assert set_["topic_by"] == S.AGENT and set_["topic_at"]
+    again = st.get(t["id"])
+    assert again["topic_summary"] == set_["topic_summary"] and again["updated_at"] == stamp
+    listed = st.list("s1")["threads"][0]
+    assert listed["topic_summary"] == set_["topic_summary"]
+    # Renaming keeps the summary: they are two fields.
+    renamed = st.rename(S.USER, t["id"], "로그 형식 v2")["thread"]
+    assert renamed["title"] == "로그 형식 v2" and renamed["topic_summary"] == set_["topic_summary"]
+    # The person may write one too, and it is labelled as theirs.
+    by_user = st.set_topic(S.USER, t["id"], "사용자가 정리한 요약")["thread"]
+    assert by_user["topic_by"] == S.USER
+    # Empty clears it.
+    cleared = st.set_topic("s1", t["id"], "")["thread"]
+    assert cleared["topic_summary"] is None and cleared["topic_by"] is None and cleared["topic_at"] is None
+
+
+def test_set_topic_refuses_other_sessions_and_long_text(st):
+    tid = st.open("s1", "s1", "t")["thread"]["id"]
+    with pytest.raises(S.Forbidden):
+        st.set_topic("s2", tid, "남의 쓰레드")
+    with pytest.raises(S.ThreadError):
+        st.set_topic("s1", tid, "x" * (S.MAX_TOPIC + 1))
+    with pytest.raises(S.NotFound):
+        st.set_topic("s1", "th-nope", "x")
+
+
+def test_a_previous_database_gains_the_topic_columns(tmp_path):
+    """A threads table written before claunch-f9q9z is altered in place, and
+    every row it held comes back with no summary."""
+    import sqlite3
+
+    path = tmp_path / "threads.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript("""
+      CREATE TABLE threads (
+        id TEXT PRIMARY KEY, session TEXT NOT NULL, title TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open', opened_by TEXT NOT NULL,
+        last_seq INTEGER NOT NULL DEFAULT 0, agent_read INTEGER NOT NULL DEFAULT 0,
+        user_read INTEGER NOT NULL DEFAULT 0, user_read_at TEXT, qa TEXT, quote TEXT,
+        muted INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      INSERT INTO threads (id, session, title, opened_by, muted, created_at, updated_at)
+        VALUES ('th-old', 's1', '예전 쓰레드', 'user', 1, '2026-11-01T00:00:00+00:00',
+                '2026-11-01T00:00:00+00:00');
+    """)
+    db.execute(f"PRAGMA user_version = {S.SCHEMA_VERSION - 1}")
+    db.commit()
+    db.close()
+    old = S.ThreadStore(path).get("th-old")
+    assert old["topic_summary"] is None and old["topic_by"] is None
+    assert old["muted"] is True          # the earlier columns still hold
+    assert old["title"] == "예전 쓰레드"

@@ -753,3 +753,63 @@ def test_thread_open_muted_and_thread_mute(monkeypatch):
 def test_the_mcp_threads_pack_names_thread_mute():
     body = prompt_packs.shipped("mcp-threads").body
     assert "thread_mute" in body and "@user" in body
+
+
+# -- the agent's own summary of the thread's subject (claunch-f9q9z) --------
+
+class TopicClient(Client):
+    """The daemon's answer to a topic write, and a thread that carries one."""
+
+    def __init__(self):
+        super().__init__()
+        self.get_doc = {
+            "threads": [
+                {"id": "th-1", "session": "s7", "title": "사용자가 정한 제목", "status": "open",
+                 "topic_summary": "요약: 로그 형식을 json으로 바꿀지", "topic_by": "agent",
+                 "topic_at": "2026-11-25T00:00:00+00:00"},
+                {"id": "th-2", "session": "s7", "title": "요약 없는 쓰레드", "status": "open"},
+            ],
+            "open": 2, "agent_seq": 0,
+        }
+
+    def get(self, path):
+        self.calls.append(("GET", path))
+        return self.get_doc
+
+    def post(self, path, body):
+        self.calls.append(("POST", path, body))
+        return {"thread": {"id": "th-1", "status": "open",
+                           "topic_summary": body.get("summary") or None}}
+
+
+def test_thread_topic_writes_the_summary_and_not_the_title(monkeypatch):
+    client = TopicClient()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    res = threads_mcp.call_tool("thread_topic", {"thread_id": "th-1", "summary": "로그 형식 결정"})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/topic",
+                                {"session": "s7", "summary": "로그 형식 결정"})
+    # The brief write answer names the thread; the title is not a field it
+    # ever sends, and an empty summary is the clear.
+    assert res["thread"]["id"] == "th-1"
+    threads_mcp.call_tool("thread_topic", {"thread_id": "th-1"})
+    assert client.calls[-1][2] == {"session": "s7", "summary": ""}
+
+
+def test_thread_list_carries_the_summary_beside_the_title(monkeypatch):
+    client = TopicClient()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    doc = threads_mcp.call_tool("thread_list", {})
+    first, second = doc["threads"]
+    assert first["title"] == "사용자가 정한 제목"
+    assert first["topic_summary"] == "요약: 로그 형식을 json으로 바꿀지" and first["topic_by"] == "agent"
+    assert "topic_summary" not in second
+
+
+def test_the_pack_and_the_tool_say_the_title_stays_the_users():
+    tools = {t["name"]: t for t in threads_mcp.TOOLS}
+    assert "never changed" in tools["thread_topic"]["description"]
+    body = prompt_packs.shipped("mcp-threads").body
+    assert "thread_topic" in body
+    assert "it stays theirs" in body          # the title, in the pack's own words

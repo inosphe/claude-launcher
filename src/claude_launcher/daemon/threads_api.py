@@ -14,6 +14,7 @@ user and a session, held in the session's threads pane.
   POST /api/threads/{id}/close                   close   {session?}
   POST /api/threads/{id}/reopen                  reopen  {session?}
   POST /api/threads/{id}/title                   rename  {session?, title}
+  POST /api/threads/{id}/topic                   topic   {session?, summary} — what the thread is about now (claunch-f9q9z)
   POST /api/threads/{id}/mute                    mute    {session?} — no notice cards for the person (claunch-1a6ol)
   POST /api/threads/{id}/unmute                  unmute  {session?}
   POST /api/threads/{id}/guests                  invite  {session?, guest}
@@ -1651,6 +1652,20 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
         return web.json_response(res)
 
+    async def h_topic(request):
+        """``POST /api/threads/{id}/topic`` (claunch-f9q9z): what the thread
+        is about now, as its agent writes it. ``summary`` empty clears it;
+        the title is never changed here."""
+        body = await body_of(request)
+        err = await asyncio.to_thread(operator_thread, request.match_info["id"])
+        if err:
+            return err
+        res, err = await call(threads.set_topic, actor_of(body), request.match_info["id"], body.get("summary"))
+        if err:
+            return err
+        await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
+        return web.json_response(res)
+
     def mute_route(muted: bool):
         """``POST /api/threads/{id}/mute`` and ``/unmute`` (claunch-1a6ol):
         the owner session or the person turns the thread's notice cards off
@@ -1839,6 +1854,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     r.add_post("/api/threads/{id}/close", status_route("closed"))
     r.add_post("/api/threads/{id}/reopen", status_route("open"))
     r.add_post("/api/threads/{id}/title", h_title)
+    r.add_post("/api/threads/{id}/topic", h_topic)
     r.add_post("/api/threads/{id}/mute", mute_route(True))
     r.add_post("/api/threads/{id}/unmute", mute_route(False))
     r.add_post("/api/threads/{id}/guests", h_invite)

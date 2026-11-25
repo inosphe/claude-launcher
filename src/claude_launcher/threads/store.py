@@ -112,9 +112,10 @@ from .. import sqlite_shared
 USER = "user"
 AGENT = "agent"
 GUEST = "guest"
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 MAX_TITLE = 200
+MAX_TOPIC = 500
 MAX_BODY = 20_000
 #: Pictures one message may carry; the same bound an opening task has
 #: (daemon/opening_images.MAX_IMAGES).
@@ -248,6 +249,9 @@ CREATE TABLE IF NOT EXISTS threads (
     qa TEXT,
     quote TEXT,
     muted INTEGER NOT NULL DEFAULT 0,
+    topic_summary TEXT,
+    topic_by TEXT,
+    topic_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -445,6 +449,12 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
         # the person gets no notice card for its messages (claunch-1a6ol);
         # its list row, unread marks and content stay as they are
         "muted": bool(r["muted"]) if "muted" in r.keys() else False,
+        # what the thread is about now, as its agent wrote it (claunch-f9q9z):
+        # a separate field from ``title`` so the pane shows the person's name
+        # and the agent's summary side by side
+        "topic_summary": r["topic_summary"] if "topic_summary" in r.keys() else None,
+        "topic_by": r["topic_by"] if "topic_by" in r.keys() else None,
+        "topic_at": r["topic_at"] if "topic_at" in r.keys() else None,
         "last": last,
         "created_at": r["created_at"],
         "updated_at": r["updated_at"],
@@ -620,6 +630,15 @@ class ThreadStore:
                 # v9 (claunch-1a6ol): the thread puts up no notice card for the
                 # person. Existing threads are not muted.
                 db.execute("ALTER TABLE threads ADD COLUMN muted INTEGER NOT NULL DEFAULT 0")
+                cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
+            if cols and "topic_summary" not in cols:
+                # v10 (claunch-f9q9z): the agent's own one-or-two-line account of what
+                # the thread is about now. It is a field of its own -- the
+                # title stays the name the person (or the opener) gave it, so
+                # the pane can show both and say which is which.
+                db.execute("ALTER TABLE threads ADD COLUMN topic_summary TEXT")
+                db.execute("ALTER TABLE threads ADD COLUMN topic_by TEXT")
+                db.execute("ALTER TABLE threads ADD COLUMN topic_at TEXT")
                 cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
             if mcols and db.execute("SELECT 1 FROM messages WHERE mid IS NULL LIMIT 1").fetchone():
                 # Rows written before the column existed -- including the ones
@@ -957,6 +976,27 @@ class ThreadStore:
             row = self._row(db, tid)
             self._may(row, actor)
             db.execute("UPDATE threads SET title = ?, updated_at = ? WHERE id = ?", (title, _now(), tid))
+            row = self._row(db, tid)
+            return {"thread": self._view(db, row)}
+
+    def set_topic(self, actor: str, tid: str, summary) -> dict:
+        """Record what the thread is about now (claunch-f9q9z).
+
+        The summary is a field of its own; ``title`` is never written here --
+        a name the person gave the thread stays theirs. The owner and the
+        person may set it, and an empty summary clears it. ``updated_at`` is
+        not touched: the summary is a description of the conversation, not
+        activity in it."""
+        summary = _text(summary, "summary", MAX_TOPIC, required=False)
+        with self._write() as db:
+            row = self._row(db, tid)
+            self._may(row, actor)
+            if summary:
+                db.execute("UPDATE threads SET topic_summary = ?, topic_by = ?, topic_at = ? WHERE id = ?",
+                           (summary, _author(actor), _now(), tid))
+            else:
+                db.execute("UPDATE threads SET topic_summary = NULL, topic_by = NULL, topic_at = NULL"
+                           " WHERE id = ?", (tid,))
             row = self._row(db, tid)
             return {"thread": self._view(db, row)}
 

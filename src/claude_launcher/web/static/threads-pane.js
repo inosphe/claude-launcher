@@ -2616,6 +2616,13 @@ function ThreadsPaneModule(deps) {
       }
       if (fresh.has(t.id)) top.append(node("span", "th-dot", "●"));
       li.append(top);
+      // The session's own summary of what the thread is about now
+      // (claunch-f9q9z), under the title it never rewrites.
+      if (t.topic_summary) {
+        const sum = node("div", "th-item-topic", t.topic_summary);
+        sum.title = (t.topic_by === "user" ? "사용자 요약" : "세션 요약") + (t.topic_at ? ` · ${t.topic_at}` : "");
+        li.append(sum);
+      }
       if (t.last) {
         li.append(node("div", "th-item-last", `${speaker(t.last, t.session)}: ` + lastLine(t.last)));
       }
@@ -2696,6 +2703,17 @@ function ThreadsPaneModule(deps) {
       edit.setAttribute("aria-label", "주제 수정");
       edit.addEventListener("click", () => startRename(t.id));
       head.append(title, edit, node("span", "th-meta", t.id));
+      // What the thread is about now, as its session wrote it (claunch-f9q9z).
+      // A field of its own: the title above is the name the person (or the
+      // opener) gave it and the session never rewrites it, so the two are
+      // drawn side by side and the label says which is which.
+      if (t.topic_summary) {
+        const topic = node("div", "th-topic");
+        const who = t.topic_by === "user" ? "사용자 요약" : "세션 요약";
+        topic.append(node("span", "th-topic-label", who + " ·"), node("span", "th-topic-text", " " + t.topic_summary));
+        topic.title = who + " (제목은 그대로 둡니다)" + (t.topic_at ? ` · ${t.topic_at}` : "");
+        head.append(topic);
+      }
     }
     const toggle = node("button", "term-btn th-status-toggle", t.status === "closed" ? "다시 열기" : "닫기");
     toggle.type = "button";
