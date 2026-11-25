@@ -1397,21 +1397,38 @@ def test_one_pass_places_files_touches_and_settles_the_stack(ledger, jev_fake, l
         "g:session:s7341"}
 
 
-def test_the_clock_runs_the_tree_pass_only_while_the_feature_is_on(home, ledger, no_key):
+def test_the_clock_runs_the_tree_pass_without_the_model_while_the_feature_is_off(
+        home, ledger, no_key):
+    # The pass runs in both states (claunch-5cijd.7); the setting only decides
+    # whether it may call the model. Each check waits for the pass to finish:
+    # asserting right after the tick races the placement thread
+    # (claunch-6t2m1.1.1.1).
     fleet = real_fleet()
     tree = make_tree(ledger, fleet)
+    passes = []
+    tick = tree.tick
+
+    async def recorded(cfg=None, **kw):
+        passes.append(kw.get("llm"))
+        return await tick(cfg, **kw)
+    tree.tick = recorded
     clock = ctxsum.ContextSummaryClock(fleet, ctxsum.Summarizer(ledger), tree=tree, tree_poll=0)
 
+    async def settle():
+        deadline = time.monotonic() + 30
+        while ctxsum.TREE_JOB in clock._running:
+            assert time.monotonic() < deadline, "the tree pass did not finish"
+            await asyncio.sleep(0.01)
+
     async def scenario():
-        await clock.tick()
-        await asyncio.sleep(0)
-        assert ledger.tree_nodes() == []                           # off by default
+        await clock.tick()                                         # off by default
+        await settle()
+        assert passes == [False]
+        assert len(ledger.tree_nodes()) == 4                       # the rules place without the model
         store.set_daemon_field("ctxsum", True)
         await clock.tick()
-        for _ in range(200):
-            if ctxsum.TREE_JOB not in clock._running:
-                break
-            await asyncio.sleep(0.01)
+        await settle()
+        assert passes == [False, True]
         assert len(ledger.tree_nodes()) == 4
         await clock.shutdown()
     run(scenario())
