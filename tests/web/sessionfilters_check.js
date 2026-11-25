@@ -278,8 +278,11 @@ const actionBodies = {
   "bulk kill": src.slice(bulkKillStart, bulkKillEnd),
   "bulk archive": src.slice(bulkArchiveStart, bulkArchiveEnd),
 };
+// The button runs the shared header verb (claunch-1ltfz.1), and that verb is
+// the inspected killSession on the attached session.
 check("the terminal kill button invokes the inspected kill handler",
-      /\$\("term-kill"\)\.addEventListener\("click",\s*killCurrentSession\)/.test(src),
+      /\$\("term-kill"\)\.addEventListener\("click",\s*\(\) => runHeaderVerb\("term-kill", currentName\)\)/.test(src)
+        && /"term-kill": \(name\) => killSession\(name\)/.test(src),
       true);
 for (const [action, body] of Object.entries(actionBodies)) {
   check(`${action} preserves the selected session filter`,

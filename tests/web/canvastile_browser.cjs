@@ -414,7 +414,9 @@ const HARNESS = [
       kill.click();
       return { pressed: true, actions: window.__actions.slice() };
     });
-    assert(acted.actions.some((a) => a.verb === "term-kill" && a.name === "s2"),
+    // Which hook name the press reaches is the verb check further down; this
+    // one guards the session the press acts on (claunch-1ltfz.1 review (b)).
+    assert(acted.actions.some((a) => /kill$/.test(a.verb) && a.name === "s2"),
       "a tile's kill did not act on that tile's session: "
         + JSON.stringify(acted.actions));
 
@@ -863,8 +865,9 @@ const HARNESS = [
       };
     });
     check("a tile's lifecycle press and its title act on its session in place",
-      presses.actions[0].verb === "term-kill"
-        && presses.actions[1].verb === "term-title"
+      presses.actions.length >= 2
+        && /kill$/.test(presses.actions[0].verb)
+        && /(term-title|copy-name)$/.test(presses.actions[1].verb)
         && presses.actions.every((a) => a.name === "s2"), presses);
     check("a tile's goto and the other session verbs run on its session, on the canvas",
       ["term-goto", "term-details", "term-fork", "term-merge", "term-reviewreq",

@@ -836,6 +836,7 @@ CHECKS = [
         "wfhead_check.js",
         "railhome_check.js",
         "gotocard_check.js",
+        "headerverbs_check.js",
         "gotogate_check.js",
         "wfgoto_check.js",
         "typing_check.js",
