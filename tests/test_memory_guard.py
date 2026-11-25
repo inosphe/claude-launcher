@@ -638,3 +638,129 @@ def test_a_rejected_memory_wait_creates_nothing(home, tmp_path):
             await client.close()
 
     asyncio.run(run())
+
+
+def test_a_pending_request_approved_under_pressure_is_created(home, tmp_path):
+    """The person's FIRST answer creates the session even while memory is
+    over the limit: a spawn is gated before it is created, so this approval
+    is the permission the guard exists to ask for (claunch-gdy6i)."""
+    from claude_launcher.daemon import spawn_gate
+
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        app, client = _spawn_app(mgr, mm)
+        await client.start_server()
+        try:
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            _use(88)
+            record = app["spawn_gate"].submit_spawn(
+                session="lead", spec={"name": "w4"}, reason="no one does it",
+                scope=spawn_gate.CHILD)
+            assert record.get("memory_wait") is None
+            answer = await client.post(f"/api/spawn-requests/{record['id']}/approve",
+                                       headers=BEARER)
+            assert answer.status == 200, await answer.text()
+            done = (await answer.json())["request"]
+            assert done["status"] == "approved", done
+            assert done["created"] == "w4"
+            assert "w4" in mgr._sessions
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_refused_create_turns_its_own_request_into_the_wait(home, tmp_path):
+    """The gate's path (an unanswered request the clock creates, setup=agent)
+    is not demoted to ``failed`` when memory refuses it: the request itself
+    becomes the wait, and the person can still answer it (claunch-gdy6i)."""
+    from claude_launcher.daemon import spawn_gate
+
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        app, client = _spawn_app(mgr, mm)
+        await client.start_server()
+        try:
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            _use(88)
+            record = app["spawn_gate"].submit_spawn(
+                session="lead", spec={"name": "w5"}, reason="no one does it",
+                scope=spawn_gate.CHILD)
+            # the deadline fires: this create is nobody's answer (setup=agent)
+            row = await app["spawn_gate"].expire(record["id"])
+            assert row["status"] == "pending", row
+            assert row.get("memory_wait") is True
+            assert "memory pressure" in (row.get("memory") or "")
+            assert "w5" not in mgr._sessions
+            # ... and a low reading later creates it, as for any wait
+            _use(40)
+            assert await app["spawn_gate"].release_memory_waits(40) == [record["id"]]
+            assert "w5" in mgr._sessions
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_memory_clock_creates_the_wait_and_tells_the_asker(home, tmp_path, monkeypatch):
+    """The wiring __main__ makes: a low reading on the guard's clock creates
+    the waiting session and the asking session is told so."""
+    from claude_launcher.daemon import api as api_mod
+
+    _register_py_harness()
+    # The gate's notify is bound at build_app time, so the stub is installed
+    # before the app is built: it records what the asking session is told.
+    notes = []
+    monkeypatch.setattr(
+        api_mod, "_deliver_to_session",
+        lambda manager, name, message: notes.append((name, message)) or True)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        app, client = _spawn_app(mgr, mm)
+        await client.start_server()
+        try:
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            _use(88)
+            resp = await client.post("/api/sessions/lead/children",
+                                     json={"name": "w6"}, headers=BEARER)
+            assert resp.status == 202, await resp.text()
+            rid = (await resp.json())["request"]["id"]
+            clock = memory_guard.MemoryGuardClock(app["window"], ender=lambda pid: 0)
+            app["spawn_gate"].install(clock)
+            # install registers exactly one free hook -- the one that does the
+            # work; a hook-less install would leave this test green otherwise.
+            assert clock._free_hooks == [app["spawn_gate"].release_memory_waits]
+            _use(40)
+            await clock.tick()
+            assert "w6" in mgr._sessions
+            assert app["spawn_gate"].get(rid)["decided_by"] == "memory"
+            told = [m for who, m in notes if who == "lead"]
+            assert told and "memory pressure cleared" in told[-1], notes
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_daemon_wires_the_gate_into_the_memory_clock():
+    """__main__ must call ``SpawnGate.install`` -- a test that wires the hook
+    itself stays green when that line is dropped, which is the gap
+    claunch-gdy6i's review found."""
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1]
+              / "src/claude_launcher/daemon/__main__.py").read_text(encoding="utf-8")
+    assert "spawn_gate" in source and ".install(memory_guard_clock)" in source, (
+        "the daemon no longer wires the spawn gate into the memory guard clock; "
+        "memory waits would never be released without a person's answer")

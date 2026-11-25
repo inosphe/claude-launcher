@@ -12587,14 +12587,26 @@ async def _spawn_gate_create(app, spec: dict, asker: str, record: dict) -> Tuple
 
     A request the memory guard filed (``memory_wait``) is created even while
     pressure holds when the person answered it -- that answer is what they
-    were asked for (claunch-gdy6i)."""
+    were asked for (claunch-gdy6i). The same holds for the FIRST answer of a
+    request filed before the guard was consulted: a spawn is gated before it
+    is created, so the person may approve while memory is already over the
+    limit, and their approval is the permission the guard exists to ask for
+    -- demoting it to a wait would ask the same person twice."""
     actor = actors.make(actors.AGENT, asker, via="spawn-gate",
                         reason=f"setup:{record.get('setup') or spawn_gate.SETUP_APPROVED}")
     request = _GateRequest(app, asker, actor)
     # The keywords go only when set: a caller standing in for these two
     # (tests do) keeps its own signature otherwise.
     extra = {}
-    if record.get("memory_wait"):
+    # `SETUP_APPROVED` is the person's answer -- approve, and retry of a
+    # failed answer. Every settling verb is the person's alone
+    # (h_spawn_request_settle refuses an agent, 403), so this condition is
+    # not a hole an agent could use to start a session over the memory
+    # limit; if `retry` is ever opened to agents, it has to leave this
+    # condition first. `SETUP_AGENT` (the clock's own create, a time-out or
+    # a release) is NOT here: while pressure holds those wait instead.
+    if (record.get("memory_wait")
+            or record.get("setup") == spawn_gate.SETUP_APPROVED):
         extra["memory_override"] = True
     if record.get("id"):
         extra["memory_wait_record"] = str(record["id"])

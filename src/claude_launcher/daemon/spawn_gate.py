@@ -657,6 +657,13 @@ class SpawnGate:
         self._save()
         self._arm(row)
 
+    def install(self, clock) -> None:
+        """Make ``clock`` (the daemon's :class:`memory_guard.MemoryGuardClock`)
+        create this gate's memory waits whenever it reads below
+        ``memory_guard.ADMIT_PCT`` (claunch-gdy6i). The daemon calls this once
+        at boot; :meth:`release_memory_waits` does the work."""
+        clock.on_free(self.release_memory_waits)
+
     async def release_memory_waits(self, pct: Optional[float] = None) -> List[str]:
         """Create the requests the memory guard left waiting, now that its
         reading is low enough. The daemon's :class:`memory_guard.
