@@ -51,6 +51,15 @@ const sessions = [
   ...Array.from({ length: 60 }, (_, i) => base(`f${String(i).padStart(2, "0")}`)),
 ];
 const posts = [];
+// The fixture records a POST when its body has been read, which can be after
+// the dialog has closed in the page; wait for the count before asserting.
+async function waitPosts(n) {
+  const until = Date.now() + 10000;
+  while (posts.length < n) {
+    if (Date.now() > until) throw new Error(`expected ${n} posts, saw ${posts.length}: ${JSON.stringify(posts)}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture");
   if (url.pathname.startsWith("/api/")) {
@@ -240,6 +249,7 @@ const dialog = (page) => page.evaluate(() => {
     assert.equal(posts.length, 0);
     await page.keyboard.press("Enter");
     await page.waitForFunction(() => document.getElementById("modal-overlay").classList.contains("hidden"));
+    await waitPosts(1);
     assert.deepEqual(posts, [{ child: "w1", body: { parent: "other" } }],
       "the second Enter posts the pick, with no actor (the operator's move)");
     await page.waitForFunction(() => {
@@ -319,6 +329,7 @@ const dialog = (page) => page.evaluate(() => {
     const before = posts.length;
     await page.keyboard.press("Enter");
     await page.waitForFunction(() => document.getElementById("modal-overlay").classList.contains("hidden"));
+    await waitPosts(before + 1);
     assert.deepEqual(posts.slice(before), [{ child: "w2", detach: {} }],
       "the root pick posts /detach with an empty body (the operator's detach), and no /parent");
     await page.waitForFunction(() =>
@@ -389,9 +400,11 @@ const dialog = (page) => page.evaluate(() => {
     assert.equal(d.root.disabled, false, "an orphan's root row is pickable");
     await page.locator("#modal-body .reparent-root").click();
     assert.equal((await dialog(page)).picked, "new parent: none — it becomes a root session");
+    const orphBefore = posts.length;
     await page.locator("#modal-actions button", { hasText: "Move" }).click();
     await page.waitForFunction(() => document.getElementById("modal-overlay").classList.contains("hidden"));
-    assert.deepEqual(posts.at(-1), { child: "orph", detach: {} });
+    await waitPosts(orphBefore + 1);
+    assert.deepEqual(posts.slice(orphBefore), [{ child: "orph", detach: {} }]);
     assert.equal(sessions.find((x) => x.name === "orph").orphan_of, undefined,
       "the fixture cleared orphan_of the way the manager does");
 
