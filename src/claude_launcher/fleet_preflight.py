@@ -188,13 +188,19 @@ def _render(text: str, inputs: dict, planner: Optional[dict]) -> Tuple[str, List
 
 
 def _which(command: str, cwd: str) -> Tuple[bool, str]:
+    # POSIX splitting eats the backslashes of a Windows path
+    # (C:\t\repo-test -> C:trepo-test), so on Windows split the way the
+    # rest of claunch does and drop the quotes a non-POSIX split keeps.
     try:
-        words = shlex.split(command)
+        words = shlex.split(command, posix=os.name != "nt")
     except ValueError as exc:
         return False, f"cannot read the command line: {exc}"
     if not words:
         return False, "empty command"
-    exe = os.path.expanduser(words[0])
+    exe = words[0]
+    if os.name == "nt" and len(exe) >= 2 and exe[0] == exe[-1] and exe[0] in "\"'":
+        exe = exe[1:-1]
+    exe = os.path.expanduser(exe)
     if os.sep in exe or (os.altsep and os.altsep in exe):
         path = os.path.normpath(exe if os.path.isabs(exe) else os.path.join(cwd or os.getcwd(), exe))
         if os.path.isfile(path) and os.access(path, os.X_OK):
