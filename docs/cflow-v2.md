@@ -5227,8 +5227,18 @@ OS 잠금 fallback으로 실행하지 않고 재시도한다. 에이전트는 �
   다시 세우지 않는다(`retry-watcher`가 새로 요청한다). 결과는 감시 자식과 무관하게 Clock이 소유
   리더에게 `claunch delayed-sweep: result` 블록으로 전달하며, failed·stuck 블록은 수동으로 쓸 수
   있는 `unbatch --job <tip>` 명령을 함께 싣는다.
-- 우선순위: 스윕은 priority -1이라 대기 중 단위 테스트(0)를 막지 않는다. 윈도우가 비어 있을
-  때만 시작하고, 실행 중에도 lane B만 써서 표적 실행이 lane A와 C를 받는다(claunch-xavjh.2).
+- 우선순위: 스윕은 priority -1이라 대기 중 단위 테스트(0)를 막지 않는다. 창의 lane B에 빈
+  자리가 있을 때 시작하며, 실행 중에도 lane B만 써서 표적 실행이 lane A와 C를 받는다
+  (claunch-xavjh.2, 그리고 창이 통째로 비어야 한다는 조건을 lane B 여유로 바꾼
+  claunch-flg0f.2 — 표적 실행이 끊이지 않는 머신에서는 그 조건이 영영 서지 않아 50시간
+  동안 스윕이 하나도 시작되지 않았다). 어느 문에서 멈췄는지는 데몬 로그에 남는다.
+- 큐 상한: 대기 중인 스윕은 저장소마다 `delayed_sweep_queue_max`(기본 20)건까지만 남기고,
+  `delayed_sweep_max_age`(기본 24시간)를 넘긴 것은 실행하지 않고 취소한다. 잘린 job과 그
+  job이 덮던(covered) 머지는 함께 `cancelled`가 되며 사유가 `detail`에 남는다(운영자 요청
+  job인 priority >= 0 행은 두 상한에서 제외, `0`은 그 상한을 끈다). `claunch delayed-sweep
+  bounds`가 지금의 상한, 저장소별 대기 수, 최근에 잘린 행과 사유를 보여 준다
+  (claunch-flg0f.2). 스윕 runner는 창을 `SWEEP_WAIT`(120초)만 기다린다 — 데몬이 여유를 본
+  뒤에야 claim하므로 그보다 긴 대기는 경합에 시도 횟수를 태운다.
 
 스윕 실패는 머지를 멈추지 않는다(claunch-xavjh.4). runner가 실패를 보면 같은 SHA를
 한 번 다시 측정한다(`AUTO_REMEASURE_LIMIT`=1). 재측정이 통과하면 job은 `passed`이고

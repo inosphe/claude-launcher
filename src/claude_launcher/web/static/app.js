@@ -41685,9 +41685,9 @@ function windowUnwindowedSection(u) {
 }
 
 /* Delayed sweeps (claunch-xavjh.2): every owner's post-merge and repair
-   sweeps, read from GET /api/delayed-sweep. A background sweep starts only
-   when the window is idle and holds lane B alone, so the operator is the one
-   who ends a long one: Stop and requeue puts the job back to wait for the
+   sweeps, read from GET /api/delayed-sweep. A background sweep starts while
+   lane B has a free worker and holds lane B alone (claunch-flg0f.2), so the
+   operator is the one who ends a long one: Stop and requeue puts the job back to wait for the
    next idle window, Stop ends it for good, Cancel drops a waiting job. The
    same actions are `claunch delayed-sweep list / stop [--requeue] / cancel`.
    The batching settings card below the list is the Workspaces page's. */
@@ -41791,9 +41791,11 @@ function windowDelayedSweepsSection(data) {
   head.appendChild(el("span", "window-count", String(jobs.length)));
   box.appendChild(head);
   box.appendChild(el("p", "wf-note",
-    "Post-merge (background) sweeps start only when the window is idle and " +
-    "use lane B only; targeted runs keep lanes A and C. Repair sweeps keep " +
-    "their raised priority. Same as claunch delayed-sweep list / stop " +
+    "Post-merge (background) sweeps start while lane B has a free worker and " +
+    "use lane B only; targeted runs keep lanes A and C. A waiting sweep past " +
+    "the queue's cap or age limit is cancelled with a reason instead of run " +
+    "(`claunch delayed-sweep bounds`). Repair sweeps keep their raised " +
+    "priority. Same as claunch delayed-sweep list / stop " +
     "--job <id> --reason ... [--requeue] / cancel."));
   if (!jobs.length) box.appendChild(el("p", "wf-note", "no sweep is running or waiting"));
   jobs.forEach((job) => box.appendChild(windowSweepRow(job)));
