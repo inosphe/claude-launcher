@@ -10,6 +10,7 @@ machine) is the existing tests/test_milestone.py and is not touched.
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,13 @@ from claude_launcher import cli_milestone, milestone
 from test_milestone import NAME, PLANNER, git, milestone_board
 
 BRANCH = PLANNER["integration_branch"]
+
+#: A candidate test that passes on every host. ``integrate`` runs it with
+#: ``shell=True``, which is cmd.exe on Windows: a bare ``true`` resolves only
+#: when Git's usr/bin is on PATH, and the sweep runner's PATH does not carry it
+#: (sweep 497592a6: both merging tests read ``failed``). test_milestone.py uses
+#: the same interpreter-based form.
+PASS = f'"{sys.executable}" -c "pass"'
 
 
 def _commit(cwd: Path, name: str, msg: str) -> str:
@@ -67,7 +75,7 @@ def test_a_result_from_another_clone_comes_in_by_push_and_exact_fetch(hosts):
                           capture_output=True).returncode != 0
     b = _board()
     got = milestone.integrate(b, NAME, "s1", worktree=str(hosts["wt"]), branch=BRANCH,
-                              worker_sha=sha, base_sha=hosts["head"], test_cmd="true",
+                              worker_sha=sha, base_sha=hosts["head"], test_cmd=PASS,
                               worker_ref="scope/s1", remote="origin")
     assert got["result"] == "merged" and got["worker"] == sha
     assert got["fetched"] == f"OK {sha} @ origin/scope/s1 (exact)"
@@ -81,7 +89,7 @@ def test_without_the_scope_branch_the_unseen_commit_is_refused_as_before(hosts):
     milestone.publish(hosts["planner"], str(hosts["worker"]), "scope/s1")
     with pytest.raises(milestone.MilestoneError, match="no such commit"):
         milestone.integrate(_board(), NAME, "s1", worktree=str(hosts["wt"]), branch=BRANCH,
-                            worker_sha=sha, base_sha=hosts["head"], test_cmd="true")
+                            worker_sha=sha, base_sha=hosts["head"], test_cmd=PASS)
 
 
 def test_a_tip_that_moved_after_the_report_is_refused_and_nothing_is_written(hosts):
@@ -93,7 +101,7 @@ def test_a_tip_that_moved_after_the_report_is_refused_and_nothing_is_written(hos
     before = git(hosts["wt"], "rev-parse", "HEAD")
     with pytest.raises(milestone.MilestoneError) as exc:
         milestone.integrate(b, NAME, "s1", worktree=str(hosts["wt"]), branch=BRANCH,
-                            worker_sha=first, base_sha=hosts["head"], test_cmd="true",
+                            worker_sha=first, base_sha=hosts["head"], test_cmd=PASS,
                             worker_ref="scope/s1")
     assert f"NOT FOUND {first} @ origin/scope/s1 (fetched {later})" in str(exc.value)
     assert git(hosts["wt"], "rev-parse", "HEAD") == before
@@ -104,7 +112,7 @@ def test_a_scope_branch_never_pushed_is_refused_by_the_fetch(hosts):
     sha = _commit(hosts["worker"], "s1.txt", "scope s1")
     with pytest.raises(milestone.MilestoneError, match="fetch origin refs/heads/scope/s1 failed"):
         milestone.integrate(_board(), NAME, "s1", worktree=str(hosts["wt"]), branch=BRANCH,
-                            worker_sha=sha, base_sha=hosts["head"], test_cmd="true",
+                            worker_sha=sha, base_sha=hosts["head"], test_cmd=PASS,
                             worker_ref="scope/s1")
 
 
@@ -121,7 +129,7 @@ def test_integrate_refuses_a_ref_or_sha_that_is_not_a_cross_host_reference(
     with pytest.raises(milestone.MilestoneError, match=why):
         milestone.integrate(_board(), NAME, "s1", worktree=str(hosts["wt"]), branch=BRANCH,
                             worker_sha=sha if sha_kind == "full" else sha[:12],
-                            base_sha=hosts["head"], test_cmd="true", worker_ref=ref)
+                            base_sha=hosts["head"], test_cmd=PASS, worker_ref=ref)
 
 
 @pytest.mark.parametrize("branch, integration, why", [
@@ -161,7 +169,7 @@ def test_the_integration_branch_publish_is_fast_forward_only(hosts):
 
 def test_the_cli_publishes_and_integrates_by_worker_ref(hosts, monkeypatch, capsys):
     sha = _commit(hosts["worker"], "s1.txt", "scope s1")
-    b = milestone_board(planner={**hosts["planner"], "candidate_test": "true"})
+    b = milestone_board(planner={**hosts["planner"], "candidate_test": PASS})
     monkeypatch.setattr(milestone, "CliBoard", lambda root: b)
     import argparse
     parser = argparse.ArgumentParser()
