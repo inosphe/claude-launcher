@@ -101,11 +101,15 @@ def _no_tail_count(monkeypatch):
 
     ``run_and_record`` fills ``tail_counts`` by spawning a real ``uv run
     pytest --collect-only`` in the repository under test (one per run, about
-    0.4 s each here; 82 spawns over 72 cases, claunch-l51xe). These fixture
-    repositories are no uv project and have no pytest, so the spawn ended
-    ``Failed to spawn: pytest`` (exit 2) and the count was None anyway -- the
-    same value this stand-in gives. The cases about the count put the real one
-    back: :func:`_stub_collection` and the real-pytest case below.
+    0.4 s each here; 82 spawns over 72 cases, claunch-l51xe). Inside the suite
+    ``VIRTUAL_ENV`` is set, so ``uv run`` in a fixture repository (no uv
+    project of its own) finds the outer venv's pytest and the collection
+    really runs (probe: exit 0, ``no tests collected``); without it the spawn
+    ends ``Failed to spawn: pytest``. No case outside the count's own asserts
+    the value it gives. Those cases put the real one back:
+    :func:`_stub_collection` and the real-pytest case below, which also checks
+    that the counter leaves no ``__pycache__`` in the tree it measures -- the
+    spawn this stub removes was the only other place that regression showed.
     """
     monkeypatch.setattr(changed_tests, "count_tail_tests", lambda *a, **k: None)
 
@@ -4267,6 +4271,12 @@ def test_the_tail_count_survives_a_real_pytest(tmp_path, monkeypatch):
     monkeypatch.setattr(changed_tests.test_tiers, "TAIL_MARKER", "browser")
     count = _REAL_COUNT_TAIL_TESTS(repo, ["tests/test_tiny.py"])
     assert count == 2, count
+    # The counter sets PYTHONDONTWRITEBYTECODE: collection imports the module,
+    # and bytecode written into the measured tree moves the receipt's tree
+    # hash (37 tests went red the one time it did).
+    assert not list(repo.rglob("__pycache__")), (
+        "count_tail_tests wrote bytecode into the tree it measures"
+    )
 
 
 def test_the_tail_reason_names_each_of_its_four_doors():
