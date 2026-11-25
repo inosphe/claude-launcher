@@ -12270,6 +12270,12 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 /* A card's landing: the ask bubble the click scrolled to, marked for a
    moment so the eye finds it in a long conversation. */
 .th-msg.th-jump-hit { outline: 2px solid #d29922; outline-offset: 2px; }
+/* The All-threads page marks its rows the same way, but its rows are
+   `.thh-msg` (threads-history.js, settlePin), so the rule above never reached
+   them and the class was set with nothing to see (claunch-8a47v.1.1). The mark
+   is intended behaviour — #1473 pins it in tests/web/threadshistory_check.js —
+   so this mirrors the rule instead of dropping the class. */
+.thh-msg.th-jump-hit { outline: 2px solid #d29922; outline-offset: 2px; }
 .th-main { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
 /* No thread on screen (none yet): the list and the new-thread form take the
    pane's whole width instead of a 220px column beside an empty half. */
