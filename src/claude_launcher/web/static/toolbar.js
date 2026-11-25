@@ -303,14 +303,16 @@ globalThis.Toolbar = (() => {
     setSqueeze(0);
     describe();
     const shown = (el) => el && getComputedStyle(el).display !== "none";
-    // Every control above the terminal is a row item: the header no longer
-    // grows a second row for the landing detail (claunch-y3fxf.1 -- that
-    // detail is a row BELOW the bar now, so nothing in the bar is ever a
-    // line of its own). `rowItem` stays as the one place a future full-width
-    // control would be named, and is false for everything today. The landing
-    // strip is still `display: contents`, so `flat` hands its children to the
-    // fit (claunch-mlarx.1.3).
-    const rowItem = () => false;
+    // A row item takes a line of its own, so `fit()` must not count it. The
+    // landing detail no longer grows one (claunch-y3fxf.1: that detail is a
+    // row BELOW the bar now, so the old `landing-open` branch on the strip is
+    // gone). The leader's queue line (`#term-landingq`) still is one: while it
+    // shows, `app.js` sets `landingq-open` and style.css reserves a band under
+    // the menu row for it, so counting its full band width as a row item
+    // pushed other controls into glyphs and the menu (claunch-mlarx.1.3).
+    // The landing strip stays `display: contents`, so `flat` hands its children
+    // to the fit.
+    const rowItem = (el) => key(el) === "term-landingq";
     const flat = (el) => !rowItem(el) && FLATTEN.some(cls => el.classList.contains(cls));
     const items = [...header.children].flatMap(el => flat(el) ? [...el.children] : [el])
       .filter(el => el !== more && key(el) !== "term-details" && !rowItem(el) && shown(el));

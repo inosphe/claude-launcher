@@ -8,10 +8,14 @@
 ## 정의
 
 **세션 헤더바는 한 세션의 화면 맨 위에서 그 세션의 이름·정체·상태·조작을
-담는 막대다.** 항상 한 줄이고 높이가 변하지 않는다. 한 줄짜리 상태 표시
+담는 막대다.** 컨트롤은 항상 한 줄에 서고 줄바꿈으로 둘째 줄이 생기지 않는다.
+한 줄짜리 상태 표시
 (착지 진행 상세, 런 시작 실패 문장)는 이 막대 안이 아니라 **막대 바로 아래의
 행 대역**에 선다(`claunch-y3fxf.1`, 2026-11-25 사용자 지시). 예전의
-`landing-open` 둘째 줄 확장(`claunch-pens8`)은 없어졌다. DOM에서는
+`landing-open` 둘째 줄 확장(`claunch-pens8`)은 없어졌다. 막대 높이가 늘어나는
+예외는 하나다 — 리더 착지 큐 줄(`#term-landingq`)이 서는 동안(`landingq-open`)
+그 줄이 메뉴 줄 아래 예약된 띠에 절대 배치되어 아래 여백이 `--lq-row`만큼
+늘어난다. 컨트롤이 그 띠로 흐르지는 않는다. DOM에서는
 `#term-header`이고, 세션 화면(터미널)과 그 세션의 트랜스크립트 화면 위에 선다.
 캔버스(부유 창)의 타일은 같은 막대의 사본을 하나 더 마운트한다 — 타일 사본은
 `term-*` id가 없어 화면의 행 대역(`#term-landing-row` 등)을 쓸 수 없으므로,
@@ -42,10 +46,11 @@
 
 폭이 좁아지면 `web/static/toolbar.js`가 덜 중요한 컨트롤부터 `⋯` 메뉴로
 접는다. `#term-goto`·`#term-landing-strip`·`#term-fatal`은 `ROW_PINNED`라
-접히지 않는다. `toolbar.js`의 `rowItem`은 모든 항목에 대해 false다 — 막대가
-둘째 줄로 늘어나는 상태가 없어졌으므로 행 항목에서 빼 둘 것이 없다
-(`claunch-y3fxf.1`). 자리는 남겨 두어, 장차 막대 안에 전폭 컨트롤이 생기면
-그 이름을 적는 한 곳으로 쓴다.
+접히지 않는다. `toolbar.js`의 `rowItem`은 `#term-landingq` 하나만 행 항목으로
+본다 — 그 줄은 `landingq-open`일 때 헤더의 아래 띠에 서는 줄이므로, fitter가
+그 폭을 행 항목으로 세면 다른 컨트롤이 글리프·메뉴로 밀려난다
+(`claunch-mlarx.1.3`). 착지 상세의 옛 `landing-open` 갈래는 없어졌으므로
+`#term-landing-strip`은 행 항목이 아니다(`claunch-y3fxf.1`).
 
 이름·정체·조작은 막대가 담고, **상태 한 줄은 막대 아래 행 대역이 담는다**:
 `#term-fatal-row`(런 시작 실패)와 `#term-landing-row`(착지 상세)가
@@ -60,9 +65,11 @@
 방향은 「이 세션 자신의 착지 요청이 어디쯤인가」다.
 
 `#term-landing`을 누르면 **헤더바 아래 행**(`#term-landing-row`)이 서고, 다시
-누르면 사라진다(`claunch-y3fxf.1`, 2026-11-25 사용자 지시). 헤더바의 높이는
-변하지 않는다 — 예전의 둘째 줄 확장(`landing-open`, `claunch-pens8`)과 헤더
-안 인라인 `<pre>` 패널은 없앴다. 행은 `status-row.js`가 그리고, 첫머리에
+누르면 사라진다(`claunch-y3fxf.1`, 2026-11-25 사용자 지시). 착지 상세 토글은
+헤더바의 높이를 바꾸지 않는다 — 예전의 둘째 줄 확장(`landing-open`,
+`claunch-pens8`)과 헤더 안 인라인 `<pre>` 패널은 없앴다. 리더 큐 줄
+(`#term-landingq`)이 서는 `landingq-open`은 다른 기능이고, 「정의」에 적은 대로
+아래 띠를 예약한다. 행은 `status-row.js`가 그리고, 첫머리에
 `summary` 전체(처리 시작 예상, `갱신 필요`·`소유 세션 중지`·`연결 끊김`)를,
 이어서 메시지를 한 줄로 싣는다. 나머지 상세(담당·이슈·커밋·PR·시각)는 그
 행의 `title`에 있다.
@@ -142,6 +149,8 @@ error|success`), 닫기는 `dismiss` 하나가 정한다(`click` 줄 전체 클�
   과 브라우저 하네스 `tests/web/landingwait_browser.cjs`.
 - 한 줄 상태 컴포넌트의 계약(tone→클래스·role, title, dismiss 네 가지,
   action과 닫기의 구분, ttl 하나): `tests/web/statusrow_check.js`(node 전용).
+- `rowItem`이 리더 큐 줄(`#term-landingq`)을 행 항목에서 빼는지(그 줄이 선
+  동안 fitter가 그 폭을 세지 않는지): `tests/web/toolbarreach_check.js`(node 전용).
 - 정의의 출처: 같은 지시가 gds6 워크스페이스(`gds6-91km`, 세션 s7403)에서도
   있었고, 거기서 「세션 헤더바」를 세션 패널의 머리줄로 정의해 claunch의
   `landing-wait.js`를 이식했다(claunch-t7mqq).
