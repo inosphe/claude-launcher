@@ -958,6 +958,12 @@ def _en_wait(r: Run, iid: str, node: ir.Node) -> None:
     extra: Dict[str, Any] = {}
     if seconds is not None:
         seconds = float(seconds)
+        if node.get("seconds_pace"):
+            # the n-th window in a row with no other outcome between them is
+            # seconds x fib(n): 600, 600, 1200, 1800 ... (claunch-az237.16)
+            step = int((r.state.get(WAIT_SECONDS_STEPS) or {}).get(node_key(node)) or 0)
+            seconds = paced_seconds(seconds, node.get("seconds_pace"), step + 1)
+            extra["seconds_now"] = seconds
         frame["entered"] = r.now
         if node.get("park") is not None and _pause_flag(r, iid, node, node.get("park")):
             # parked: no end of its own (claunch-2ybw3.3)
@@ -1916,6 +1922,8 @@ def _complete(r: Run, iid: str, outcome: str, value: Any, handled: bool = False)
         # the block's outcome is final: its key goes now, before an ``on``
         # handler of its own runs (docs 2.17.2)
         _resource_leave(r, iid)
+    if node.type == ir.T_WAIT and node.get("seconds_pace"):
+        _seconds_step_after(r, node, outcome)
     if not handled:
         key = node_key(node)
         r.state.setdefault("result", {})[key] = {"outcome": outcome, "value": value}
@@ -7639,7 +7647,21 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                                        checks=checks)
                                 _complete(r, iid, ir.OUTCOME_OK, {"checks": checks})
                             else:
-                                _complete(r, iid, ir.OUTCOME_OK, {"output": output})
+                                value = {"output": output}
+                                if frame.get("woken"):
+                                    value["woken"] = frame.get("woken")
+                                _complete(r, iid, ir.OUTCOME_OK, value)
+                            fired = True
+                            break
+                        if frame.get("woken"):
+                            # a matching message arrived and the probe, run
+                            # once more for it, does not hold (claunch-az237.16)
+                            frame["undecided"] = 0
+                            value = {"woken": frame.get("woken"), "exit": code,
+                                     "output": output}
+                            if checks is not None:
+                                value["checks"] = checks
+                            _complete(r, iid, ir.OUTCOME_WOKEN, value)
                             fired = True
                             break
                         if verdict == PROBE_UNDECIDED:
@@ -7702,6 +7724,95 @@ def _lost_verifies(r: Run) -> bool:
             _reject(r, rec, ["the verify of the delegated tasks never reported back"])
             moved = True
     return moved
+
+
+#: State key of each ``wait.seconds`` fibonacci pace's step (claunch-az237.16),
+#: by :func:`node_key`: how many times in a row the wait ended ``timeout``.
+#: Any other outcome starts it over -- the next window is the base one.
+WAIT_SECONDS_STEPS = "wait_seconds_steps"
+
+
+def _seconds_step_after(r: Run, node: ir.Node, outcome: str) -> None:
+    steps = r.state.setdefault(WAIT_SECONDS_STEPS, {})
+    key = node_key(node)
+    if outcome == ir.OUTCOME_TIMEOUT:
+        steps[key] = int(steps.get(key) or 0) + 1
+    else:
+        steps.pop(key, None)
+
+
+def _wake_senders(r: Run, node: ir.Node) -> List[str]:
+    """The handles ``wait.wake.from`` names now: a handle as written,
+    ``landing-owner`` as the run's last routed landing request's owner,
+    ``parent`` as the driver's parent. A word with no session behind it
+    names nobody."""
+    out: List[str] = []
+    for word in (node.get("wake") or {}).get("from") or []:
+        if word == "landing-owner":
+            owner = str(((r.state.get("landing_request") or {}).get("owner")) or "")
+            if owner:
+                out.append(owner)
+        elif word == "parent":
+            parent = driver_parent_of(r.state)
+            if parent:
+                out.append(parent)
+        else:
+            out.append(word)
+    return out
+
+
+def wake_matches(r: Run, node: ir.Node, msg: Dict[str, Any]) -> bool:
+    """Whether a delivered mesh message ``{from, type}`` ends ``node``'s wait
+    (``wait.wake``): its type is one of ``types`` or its sender one of
+    ``from``."""
+    wake = node.get("wake") or {}
+    kind = str(msg.get("type") or "").strip().lower()
+    if kind and kind in (wake.get("types") or []):
+        return True
+    sender = str(msg.get("from") or "").strip()
+    return bool(sender) and sender in _wake_senders(r, node)
+
+
+def mesh_wake(msgs: List[Dict[str, Any]], now: Optional[float] = None, *,
+              cwd: Optional[str] = None, scope: Optional[str] = None) -> List[str]:
+    """Mesh messages ``[{id, from, type}]`` were delivered to this run's
+    driver (claunch-az237.16). Every probing wait with ``wake`` that one of
+    them matches is marked woken and its probe made due now: the clock's next
+    pass measures once more and the wait finishes ``ok`` if the probe holds,
+    ``woken`` otherwise. Returns the instances marked; reads without the lock
+    and writes only when one matches."""
+    st = RunStore(cwd, scope)
+    if not st.exists() or not msgs:
+        return []
+    try:
+        state = st.load_state()
+    except StoreError:
+        return []
+    if state.get("status") not in LIVE_STATUSES:
+        return []
+    if not any(inst.get("await") == AW_WAIT for inst in (state.get("inst") or {}).values()):
+        return []
+    marked: List[str] = []
+
+    def op(r: Run) -> None:
+        for iid, inst in list(r.inst.items()):
+            if inst.get("await") != AW_WAIT:
+                continue
+            node = r.chart.node(inst["node"])
+            if not node.get("wake") or inst["frame"].get("woken"):
+                continue
+            hit = next((m for m in msgs if wake_matches(r, node, m)), None)
+            if hit is None:
+                continue
+            woken = {"id": hit.get("id"), "from": hit.get("from"),
+                     "type": hit.get("type"), "at": store_mod.utcnow()}
+            inst["frame"]["woken"] = woken
+            inst["frame"]["last_poll"] = None  # measure on the next pass
+            r.emit("wait_woken", node=node.id, instance=iid, **woken)
+            marked.append(iid)
+
+    _mutate(cwd, scope, now, op)
+    return marked
 
 
 def wake_parked(since: float, now: Optional[float] = None, *, cwd: Optional[str] = None,
@@ -8412,6 +8523,11 @@ def describe(r: Run) -> Dict[str, Any]:
                 # (gds6-4f38): a wait that has been polled for hours says why
                 "last_output": inst["frame"].get("waiting_output"),
             })
+            if node.get("wake"):
+                # what ends it early (claunch-az237.16), and whether it has
+                waits[-1]["wake"] = node.get("wake")
+                if inst["frame"].get("woken"):
+                    waits[-1]["woken"] = inst["frame"].get("woken")
             if node.get("poll_pace"):
                 # the interval to the next poll (claunch-az237.15)
                 waits[-1]["poll_pace"] = node.get("poll_pace")
@@ -11084,6 +11200,12 @@ def _push_data_keys(push: Dict[str, Any]) -> List[str]:
     return sorted(keys)
 
 
+#: State key: how many daemon reminders (trigger ``landing-nudge``) each
+#: landing request has had, by its ``landing_request.trigger_id``
+#: (claunch-az237.16).
+LANDING_NUDGES = "landing_nudges"
+
+
 def _queue_triggers(r: "Run", iid: str, node: ir.Node, at: str,
                     outcome: Optional[str] = None) -> None:
     """Record the node's triggers for ``at`` (``trigger_queued``); the daemon
@@ -11116,6 +11238,18 @@ def _queue_triggers(r: "Run", iid: str, node: ir.Node, at: str,
                                "instance": iid, "at": at, "do": do,
                                "round": _trigger_round(r),
                                "queued_at": store_mod.utcnow()}
+        if do == "landing-nudge":
+            # what the daemon's reminder says, as the run stands now
+            # (claunch-az237.16): who the request went to, the frozen tip,
+            # and how many reminders this request has had before this one
+            req = r.state.get("landing_request") or {}
+            nudges = r.state.setdefault(LANDING_NUDGES, {})
+            key = str(req.get("trigger_id") or "")
+            nudges[key] = int(nudges.get(key) or 0) + 1
+            rec["landing"] = {"request": copy.deepcopy(req), "nudge": nudges[key],
+                              "mesh": r.state.get("mesh"),
+                              "issue": ((r.state.get("data") or {}).get("claim") or {}).get("issue")
+                              or ((r.state.get("data") or {}).get("inputs") or {}).get("issue")}
         if push is not None:
             rec["push"] = copy.deepcopy(push)
             # $data.<key> in a push expression reads the run's data as it is
@@ -11454,7 +11588,8 @@ def record_landing_route(*, cwd: str, scope: str, tid: str, route: Dict[str, Any
         latest = r.state.get("landing_request_trigger")
         if latest and latest != tid:
             raise FlowError("landing trigger was superseded by a newer submission")
-        route.update(trigger_id=tid, worker_run=r.state["run_id"], worker_round=round_of(r.state, r.chart))
+        route.update(trigger_id=tid, worker_run=r.state["run_id"], worker_round=round_of(r.state, r.chart),
+                     routed_at=store_mod.utcnow())
         r.state["landing_request"] = route
         r.emit("landing_request_routed", **route)
     _mutate(cwd, scope, None, fn)

@@ -1940,6 +1940,11 @@ class MeshManager:
         self.manager = manager
         self.settle = settle
         self.busy_hold = busy_hold
+        # Called with (session name, [{id, from, type}]) after a block was
+        # typed into a member's terminal (claunch-az237.16): the cflow2 clock
+        # ends a ``wait.wake`` wait of that session's runs on it. A hook
+        # records only; it must not block the loop.
+        self.delivered_hooks: List[Callable[[str, List[dict]], None]] = []
         # Storage root override (tests run several daemons in one process);
         # None = the daemon's global mesh directory.
         self._root = root
@@ -11378,6 +11383,7 @@ class MeshManager:
         self._mark_delivered(mesh, member, pending)
         self._record_receipts(mesh, member.handle, pending)
         self._watch_delivered_responses(mesh, member.handle, pending)
+        self._note_delivered(member, pending)
         now = time.monotonic()
         st = mesh.activity.setdefault(member.handle, {"anchor": now})
         st["last_delivered"] = now
@@ -11394,6 +11400,21 @@ class MeshManager:
             "mesh %r: delivered %d message(s) to %r (session %r)",
             mesh.name, len(pending), member.handle, member.session,
         )
+
+    def _note_delivered(self, member: Member, pending: List[dict]) -> None:
+        """Tell :attr:`delivered_hooks` what was just typed into ``member``'s
+        terminal: each message's id, sender and the type this recipient got
+        (a sectioned message may carry its own). A failing hook is logged and
+        never undoes the delivery."""
+        if not self.delivered_hooks:
+            return
+        msgs = [{"id": m.get("id"), "from": m.get("from"),
+                 "type": msg_type_for(m, member.handle)} for m in pending]
+        for hook in list(self.delivered_hooks):
+            try:
+                hook(member.session, msgs)
+            except Exception:
+                log.exception("mesh delivered hook failed for %r", member.session)
 
     def _mark_delivered(self, mesh: Mesh, member: Member, pending: List[dict]) -> None:
         """Move ``member``'s cursor past ``pending`` -- everything it had

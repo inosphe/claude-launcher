@@ -233,7 +233,7 @@ MOMENT_ENTER = "enter"
 MOMENT_LEAVE = "leave"
 MOMENTS = (MOMENT_ENTER, MOMENT_LEAVE)
 #: ``triggers:`` actions (2.8). ``push`` is spelled as a ``push:`` key.
-TRIGGER_ACTIONS = ("briefing", "checks", "enqueue-landing", "plan-round")
+TRIGGER_ACTIONS = ("briefing", "checks", "enqueue-landing", "plan-round", "landing-nudge")
 TRIGGER_PUSH = "push"
 COMBINATORS = (
     "seq", "waterfall", "cond", "choose", "foreach", "loop", "par", "retry",
@@ -2782,11 +2782,48 @@ def _wait_pause_props(ctx: _Ctx, file: str, spec: Dict[str, Any], node: Any,
         node.props["park"] = _expr_text(ctx, file, spec["park"], "wait.park", pline)
 
 
+#: ``wait.wake.from`` words that name a session by its place in the run
+#: rather than by handle (claunch-az237.16): ``landing-owner`` is the session
+#: the run's last landing request routed to, ``parent`` the driver's parent.
+WAKE_FROM_WORDS = ("landing-owner", "parent")
+WAKE_KEYS = ("from", "types")
+
+
+def _wait_wake(ctx: _Ctx, file: str, value: Any, line: int) -> Dict[str, Any]:
+    """``wait.wake: {from: [...], types: [...]}`` (claunch-az237.16): a mesh
+    message delivered to the driver ends the wait early when its sender is
+    one of ``from`` (a handle, or a word of :data:`WAKE_FROM_WORDS`) or its
+    type is one of ``types``. The wait measures once more first: a probe
+    that holds then finishes ``ok`` as usual, otherwise the wait finishes
+    ``woken``. IR: ``{"from": [...], "types": [...]}``, both lists of
+    strings, at least one of them non-empty."""
+    spec = _need_map(ctx, file, value, "wait.wake", line)
+    _check_keys(ctx, file, spec, WAKE_KEYS, "wait.wake")
+    out: Dict[str, Any] = {}
+    for key in WAKE_KEYS:
+        raw = spec.get(key)
+        if raw is None:
+            raw = []
+        elif isinstance(raw, str):
+            raw = [raw]
+        raw = _need_list(ctx, file, raw, f"wait.wake.{key}", line)
+        items = []
+        for item in raw:
+            if not isinstance(item, str) or not item.strip():
+                raise ctx.err(file, line, f"wait.wake.{key} takes non-empty strings")
+            items.append(item.strip().lower() if key == "types" else item.strip())
+        out[key] = items
+    if not out["from"] and not out["types"]:
+        raise ctx.err(file, line, "wait.wake needs from or types (what may end the wait)")
+    return out
+
+
 def _b_wait(ctx, sc, node, value, m, line):
     node.type = ir.T_WAIT
     spec = _need_map(ctx, sc.file, value, "wait", line)
     _check_keys(ctx, sc.file, spec, ("probe", "poll", "seconds", "describe", "undecided_max",
-                                     "until", "consume", "checks", "backoff", "park"), "wait")
+                                     "until", "consume", "checks", "backoff", "park", "wake"),
+                "wait")
     until = spec.get("until")
     if spec.get("probe") is None and spec.get("seconds") is None and until is None \
             and spec.get("checks") is None:
@@ -2821,14 +2858,30 @@ def _b_wait(ctx, sc, node, value, m, line):
     if poll_pace is not None and not probing:
         raise ctx.err(sc.file, _key_line(spec, "poll", line),
                       "wait.poll strategy: fibonacci applies to a probe or checks")
+    seconds, seconds_pace = (None, None)
+    if spec.get("seconds") is not None:
+        seconds, seconds_pace = _paced_seconds(ctx, sc.file, spec["seconds"], "wait.seconds",
+                                               _key_line(spec, "seconds", line))
+        if seconds_pace is not None and not probing:
+            raise ctx.err(sc.file, _key_line(spec, "seconds", line),
+                          "wait.seconds strategy: fibonacci applies to a probe or checks "
+                          "(a plain pause grows with wait.backoff)")
     node.props = {
         "probe": probe,
         "undecided_max": undecided,
         "poll": poll,
-        "seconds": _number(ctx, sc.file, spec["seconds"], "wait.seconds", line)
-        if spec.get("seconds") is not None else None,
+        "seconds": seconds,
         "describe": spec.get("describe"),
     }
+    if seconds_pace is not None:
+        node.props["seconds_pace"] = seconds_pace
+    if spec.get("wake") is not None:
+        if not probing:
+            raise ctx.err(sc.file, _key_line(spec, "wake", line),
+                          "wait.wake applies to a probe or checks (a woken wait measures "
+                          "once more before it ends)")
+        node.props["wake"] = _wait_wake(ctx, sc.file, spec["wake"],
+                                        _key_line(spec, "wake", line))
     if checks is not None:
         node.props["checks"] = checks
     if poll_pace is not None:
@@ -3166,8 +3219,8 @@ def _do_list(ctx: _Ctx, file: str, value: Any, line: int) -> List[Dict[str, Any]
 
 def _triggers(ctx: _Ctx, file: str, value: Any, line: int) -> List[Dict[str, Any]]:
     """``triggers:`` -> ``[{do, at}]``, plus ``push: {to, each, item}`` when
-    ``do`` is ``push`` (and ``when``, an expression the engine evaluates as it
-    records the trigger). A bare name means ``{do: <name>, at: enter}`` (v1)."""
+    ``do`` is ``push``. Any entry may carry ``when``, an expression the engine
+    evaluates as it records the trigger (a ``leave`` one sees ``$outcome``). A bare name means ``{do: <name>, at: enter}`` (v1)."""
     entries = _need_list(ctx, file, value, "triggers", line)
     lines = getattr(entries, "item_lines", None) or []
     out: List[Dict[str, Any]] = []
@@ -3199,7 +3252,7 @@ def _triggers(ctx: _Ctx, file: str, value: Any, line: int) -> List[Dict[str, Any
                 rec["when"] = _expr_text(ctx, file, entry["when"], "trigger when", eline)
             out.append(rec)
             continue
-        _check_keys(ctx, file, entry, ("do", "at"), "a triggers entry")
+        _check_keys(ctx, file, entry, ("do", "at", "when"), "a triggers entry")
         do = entry.get("do")
         if do not in TRIGGER_ACTIONS:
             raise ctx.err(file, eline, f"unknown trigger {do!r} (use {', '.join(TRIGGER_ACTIONS)}, "
@@ -3208,7 +3261,10 @@ def _triggers(ctx: _Ctx, file: str, value: Any, line: int) -> List[Dict[str, Any
         if (do, at) in seen:
             raise ctx.err(file, eline, f"trigger {do!r} is declared twice for at: {at}")
         seen.add((do, at))
-        out.append({"do": do, "at": at})
+        rec = {"do": do, "at": at}
+        if entry.get("when") is not None:
+            rec["when"] = _expr_text(ctx, file, entry["when"], f"trigger {do} when", eline)
+        out.append(rec)
     return out
 
 

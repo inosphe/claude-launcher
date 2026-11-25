@@ -56,6 +56,7 @@ DO_CHECKS = "checks"
 DO_PUSH = "push"
 DO_ENQUEUE_LANDING = "enqueue-landing"
 DO_PLAN_ROUND = "plan-round"
+DO_LANDING_NUDGE = "landing-nudge"
 
 #: The collection name that also reaches a v1 run's ``landing_queue:``.
 LANDING = "landing"
@@ -982,6 +983,8 @@ async def perform(manager: Any, cwd: str, scope: str, trig: Dict[str, Any], *,
         return await cflow_clock.recompose_briefing(session)
     if do == DO_PLAN_ROUND:
         return await asyncio.to_thread(plan_round, driver, trig, cwd=cwd, scope=scope)
+    if do == DO_LANDING_NUDGE:
+        return await landing_nudge(mesh, driver, trig)
     if do in (DO_PUSH, DO_ENQUEUE_LANDING):
         if not driver:
             return False, "the run has no driver session"
@@ -993,6 +996,66 @@ async def perform(manager: Any, cwd: str, scope: str, trig: Dict[str, Any], *,
             facts_fn or session_facts(manager), trigger_tid(cwd, scope, trig),
             trig.get("data"), mesh, scope)
     return False, f"this daemon has no trigger action named {do!r}"
+
+
+def _minutes_since(iso: Any) -> Optional[int]:
+    if not iso:
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        at = datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        return max(0, int((datetime.now(timezone.utc) - at).total_seconds() // 60))
+    except ValueError:
+        return None
+
+
+def landing_nudge_text(driver: str, trig: Dict[str, Any]) -> Optional[str]:
+    """The two-line reminder the daemon sends for ``landing-nudge``
+    (claunch-az237.16), in the shape the workflow's agent reminder used
+    (improv-worker-v2 ``landing-nudge``, 「두 번째부터」); ``None`` when the
+    record names no owner to send it to."""
+    landing = trig.get("landing") or {}
+    req = landing.get("request") or {}
+    owner = str(req.get("owner") or "")
+    if not owner or req.get("failure"):
+        return None
+    issues = [str(i) for i in (req.get("issues") or []) if i] or \
+        ([str(landing["issue"])] if landing.get("issue") else [])
+    what = ", ".join(issues) or "(이슈 없음)"
+    tip = str(req.get("tip") or "?")
+    n = int(landing.get("nudge") or 1)
+    minutes = _minutes_since(req.get("routed_at"))
+    since = f"요청 후 {minutes}분" if minutes is not None else "요청 시각 모름"
+    return (f"{driver} -> {owner} [nudge] {what} in_review — LANDING REQUEST @ {tip}.\n"
+            f"{n}번째 재촉(데몬 송신), {since}. 착지 아직(프로브 기준). "
+            f"바뀐 값 없음.")
+
+
+async def landing_nudge(mesh: Any, driver: Optional[str], trig: Dict[str, Any]) -> Result:
+    """``landing-nudge``: send the landing request's owner a reminder from
+    the driver (claunch-az237.16). Not sent -- and said why -- when the run
+    has no driver, no mesh, or its request did not queue (``NOT queued``:
+    the agent's own landing-nudge step tells the person and the leader)."""
+    if not driver:
+        return False, "the run has no driver session"
+    landing = trig.get("landing") or {}
+    req = landing.get("request") or {}
+    if req.get("failure"):
+        return False, f"the landing request was not queued: {req['failure']}"
+    text = landing_nudge_text(driver, trig)
+    if text is None:
+        return False, "the landing request has not routed yet (no owner to remind)"
+    name = str(landing.get("mesh") or "")
+    if mesh is None or not name:
+        return False, "the run has no mesh to send the reminder on"
+    try:
+        sent = await mesh.send(name, driver, str(req["owner"]), text, type="nudge")
+    except Exception as exc:  # noqa: BLE001 - a failed send is reported, not raised
+        return False, f"reminder to {req['owner']} not sent: {exc}"
+    return True, f"reminder #{landing.get('nudge')} sent to {req['owner']} ({sent.get('id')})"
 
 
 def plan_round(driver: Optional[str], trig: Dict[str, Any], store: Any = None, *,
