@@ -184,25 +184,40 @@ def repository_hosts(cwd: str) -> List[dict]:
     return rows
 
 
-# Characters a shell acts on: `&` backgrounds, `$` and a backtick expand, `;`
-# and `|` split, `<`/`>` redirect, quotes end the word. A path holding one of
-# them cannot be pasted back as it was printed (claunch-5xqhd.2).
-_SHELL_SPECIAL = re.compile(r"[&$;`\"'|<>()]")
+# A character a POSIX shell still acts on *inside double quotes*: `$` and a
+# backtick expand there, `"` ends the word, and a backslash escapes the
+# character after it (so `\$`, ``\ ``, `\"`, `\\`, and a backslash at the end,
+# which would escape the closing quote). Only those paths need POSIX single
+# quotes. `&` `;` `|` `<` `>` `( )` `'` and whitespace are literal inside
+# double quotes, and cmd.exe reads double quotes while it reads nothing of
+# single quotes -- so sending such a path to single quotes broke a path that
+# used to work on Windows (claunch-5xqhd.2).
+_SINGLE_QUOTE_SPECIAL = re.compile(r'[$`"]|\\["$`\\]|\\$')
+
+# A bare word one of the shells would split or eat: whitespace and `& ; | < >`
+# on sh, quotes ending the word, and an unquoted backslash escaping the
+# character after it -- which a Windows path is made of. All of them are
+# literal inside double quotes on sh and cmd alike, so double quotes are the
+# form to reach for (claunch-5xqhd.2).
+_NEEDS_DOUBLE_QUOTES = re.compile(r'[\s\\&;|<>()\']')
 
 
 def _quote(path: str) -> str:
     """One path as a single shell word.
 
-    Whitespace alone gets double quotes -- the one form sh and cmd read the
-    same way. A path holding a character the shell acts on gets POSIX single
-    quotes instead: nothing inside them expands, and an embedded ``'`` becomes
-    ``'\\''`` (close, an escaped quote, reopen). cmd.exe quotes differently;
-    that is out of scope here (claunch-5xqhd.2).
+    A path the shell would leave alone is printed as it is. One with
+    whitespace or a backslash gets double quotes -- the one form sh and cmd
+    read the same way. A path holding a character that still expands inside
+    double quotes gets POSIX single quotes instead: nothing there expands,
+    and an embedded ``'`` becomes ``'\\''`` (close, an escaped quote, reopen).
+    cmd.exe does not read single quotes, so such a path stays broken there;
+    those characters are shell syntax, and a Windows reader pasting an
+    ordinary drive path never meets them (claunch-5xqhd.2).
     """
     path = str(path or "")
-    if _SHELL_SPECIAL.search(path):
+    if _SINGLE_QUOTE_SPECIAL.search(path):
         return "'" + path.replace("'", "'\\''") + "'"
-    return f'"{path}"' if re.search(r"\s", path) else path
+    return f'"{path}"' if _NEEDS_DOUBLE_QUOTES.search(path) else path
 
 
 def _suggest_remote(names: Iterable[str]) -> Optional[str]:
