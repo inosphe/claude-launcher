@@ -55,7 +55,10 @@
                   (claunch-p9wes, claunch-p9wes.1).
      rail      -- 🗪 threads lights while the session has an open thread, and
                   carries has-news when the session wrote past what this
-                  browser saw; a session never seen here starts caught up.
+                  browser saw; a session never seen here starts caught up;
+                  a poll whose nudge read failed keeps its cards and the next
+                  successful poll settles them even with identical rows
+                  (claunch-7fad0).
      wired     -- the button and script in index.html (before app.js), the
                   split pane opens/closes ThreadsPane, the poll and boot read
                   the rail, and threads-pane.js never assigns HTML. */
@@ -1324,6 +1327,9 @@ const bubbleFire = (node, type = "click") => {
   const rail = {sessions: {}};
   const appStore = new Map();
   const noticed = [], cleared = [];
+  // What each sync was told about the nudge read (claunch-7fad0): `false`
+  // means the poll's nudge query failed, so it takes no card down.
+  const settled = [];
   const actx = vm.createContext({
     BASE: "/", currentPage: "terminal", currentName: "s1", sessionSimCache: [], cflow2RailCache: {},
     sessionsCache: [], sessCflowRun: () => null, isPiDurable: () => false,
@@ -1335,7 +1341,7 @@ const bubbleFire = (node, type = "click") => {
     talkShows: (pane, what) => pane === what || pane === "both",
     localStorage: {getItem: (k) => (appStore.has(k) ? appStore.get(k) : null), setItem: (k, v) => appStore.set(k, String(v))},
     api: async () => ({ok: true, json: async () => rail}),
-    threadNoticeSync: (rows) => noticed.push(Object.keys(rows)),
+    threadNoticeSync: (rows, o) => { noticed.push(Object.keys(rows)); settled.push(o && o.nudgeSettled); },
     threadNoticeClear: (name) => cleared.push(name),
     JSON,
   });
@@ -1360,6 +1366,24 @@ const bubbleFire = (node, type = "click") => {
   rail.sessions = {s1: {open: 0, agent_seq: 8}};
   await actx.refreshThreadsRail();
   assert.ok(!btn.classList.contains("has-resource"), "all closed: dark");
+
+  /* a failed nudge read does not silence the next successful poll
+     (claunch-7fad0): the rail answers `nudges_error: true` with no `nudges`
+     key at all, so those rows are not the shape a settled ask leaves — and
+     they must not become the signature the next poll compares equal to. An
+     ask settling in between changes nothing else in the row, so a poll that
+     skipped the sync there would leave its card up until the session's rail
+     row changed for some other reason. */
+  noticed.length = 0; settled.length = 0;
+  rail.sessions = {s1: {open: 2, agent_seq: 9}};
+  rail.nudges_error = true;
+  await actx.refreshThreadsRail();
+  assert.ok(!settled.includes(true), "a poll whose nudge read failed takes no card down");
+  noticed.length = 0; settled.length = 0;
+  delete rail.nudges_error;
+  await actx.refreshThreadsRail();
+  assert.deepEqual(settled, [true], "the next successful poll settles, identical rows or not");
+  assert.deepEqual(noticed, [["s1"]], "and it is still the same rows that reach the sync");
 
   /* guests (claunch-p9wes) */
   {

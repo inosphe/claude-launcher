@@ -9289,6 +9289,12 @@ function syncSessionResourceButtons() {
    browser and per session; a session never seen here starts caught up. */
 let threadsRailCache = {};
 let threadsRailSig = null;
+// The last poll's nudge read failed (claunch-7fad0). Such an answer carries no
+// `nudges` at all, so its rows are not the settled shape the signature exists
+// for; while this is set the next poll goes through the sync even when its rows
+// are identical, so an ask that settled in between still has its card taken
+// down.
+let threadsRailNudgeStale = false;
 // Functions, not constants: BASE is read when they are used.
 const threadsSeenKey = () => `claunch_threadsseen:${BASE}`;
 const threadsReadKey = () => `claunch_threadread:${BASE}`;
@@ -9329,11 +9335,19 @@ async function refreshThreadsRail() {
     return;
   }
   const rows = (data && data.sessions) || {};
+  const nudgeFailed = !!(data && data.nudges_error);
   // A revision, not the rows' text: see jsonSame (claunch-1aayg).
-  if (threadsRailSig !== null && (typeof jsonSame === "function" ? jsonSame(threadsRailCache, rows) : JSON.stringify(threadsRailCache) === JSON.stringify(rows))) return;
+  // A poll whose nudge read failed is not an answer about any ask (the rail
+  // sends `nudges_error` and no `nudges`), and it must not become the shape
+  // the next poll compares equal to: an ask settling changes nothing else in
+  // the row, so skipping the sync there would leave its card up until this
+  // session's rail row changed for some other reason (claunch-7fad0).
+  if (threadsRailSig !== null && !nudgeFailed && !threadsRailNudgeStale
+      && (typeof jsonSame === "function" ? jsonSame(threadsRailCache, rows) : JSON.stringify(threadsRailCache) === JSON.stringify(rows))) return;
+  threadsRailNudgeStale = nudgeFailed;
   threadsRailSig = (threadsRailSig || 0) + 1;
   threadsRailCache = rows;
-  threadNoticeSync(rows, { nudgeSettled: !(data && data.nudges_error) });
+  threadNoticeSync(rows, { nudgeSettled: !nudgeFailed });
   if (typeof applyTalkRows === "function") applyTalkRows();
   // A pane open on the threads is caught up with them.
   const lay = currentPage === "terminal" && currentName ? sessLayoutFor(currentName) : null;
