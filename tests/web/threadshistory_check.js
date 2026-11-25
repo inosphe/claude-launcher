@@ -462,6 +462,24 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   await settle();
   assert.ok(view.byClass('thh-msg')[0].textContent.includes('사용자 질문 취소'), 'a cancelled ask says so');
 
+  // A read that answers with no thread is an error, not a conversation
+  // (claunch-6djkn.2 rework): every reader of `state.detail.thread` assumes a
+  // detail has one, so such a body must not be stored. The page says so and
+  // draws no conversation from it.
+  {
+    const bare = { id: 'th-bare', session: 's1', title: 'Bare', status: 'open',
+                   updated_at: '2026-10-14T10:00:00+00:00', omitted: 0, messages: [] };
+    reply = (url) => (url.startsWith('/api/threads/th-bare?')
+      ? {}                                   // a 200 whose body has no thread
+      : { threads: [bare], total: 1, page: 1, per_page: 20, pages: 1, sessions });
+    page.open('tree', 'th-bare');
+    await settle();
+    assert.ok(view.byClass('wf-warning').some((n) => n.textContent.includes('returned no thread')),
+              'a read with no thread is shown as an error');
+    assert.strictEqual(view.byClass('thh-msg').length, 0,
+                       'and no conversation is drawn from it');
+  }
+
   // ---- the composer (claunch-1qj0b) ----
   const posts = [];
   let postReply = () => ({ status: 200, data: { delivered: true } });
