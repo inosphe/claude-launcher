@@ -333,6 +333,24 @@ class Collector:
                 "payload": {"deadline": r.get("deadline"), "spec": {k: spec.get(k) for k in ("name", "handle", "role", "workflow")}, "status": st,
                             "kind": r.get("kind"), "scope": r.get("scope"), "target": r.get("target")},
             })
+        # An agent's request to adopt a session as its child (claunch-v5cav.2.1).
+        # The daemon's adopt gate has no timer: the row carries no deadline, so
+        # the card reads 「마감 없음」. ``moving`` is the approved request while
+        # the reparent runs; it is still open until the daemon settles it.
+        adopts = (await self.c.get("/api/adopt-requests")).get("requests") or []
+        for r in adopts:
+            st = r.get("status")
+            state = "open" if st in ("pending", "moving") else ("user" if r.get("decided_by") in ("web", "user", "cli") else "other")
+            rows.append({
+                "key": f"adopt:{r['id']}", "kind": "decision", "source": "adopt",
+                "session": r.get("target") or r.get("session") or "",
+                "t": norm_t(r.get("requested_at")) or now_iso(),
+                "t_close": norm_t(r.get("decided_at")) if state != "open" else None,
+                "state": state, "closer": None if state == "open" else f"{st} ({r.get('decided_by') or '주체 미기록'})",
+                "title": f"adopt 승인 요청: {r.get('session')} → {r.get('target')}", "body": r.get("reason") or "",
+                "payload": {"requester": r.get("session"), "status": st,
+                            "target_role": r.get("target_role"), "target_parent": r.get("target_parent")},
+            })
         rr = (await self.c.get("/api/daemon/restart-request")).get("request")
         if isinstance(rr, dict) and rr:
             rid = rr.get("id") or rr.get("requested_at") or "current"
@@ -362,6 +380,7 @@ class Collector:
         # button would have answered whichever request holds the slot now.
         for source, closer in (("kill", "kill 요청 목록에서 사라짐 (주체 미기록)"),
                                ("spawn", "spawn 요청 목록에서 사라짐 (주체 미기록)"),
+                               ("adopt", "adopt 요청 목록에서 사라짐 (주체 미기록)"),
                                ("restart", "재기동 요청 슬롯에서 사라짐 (주체 미기록)")):
             seen = {r["key"] for r in rows if r["source"] == source and r["state"] == "open"}
             n += self.l.close_missing(source, seen, now_iso(), closer)

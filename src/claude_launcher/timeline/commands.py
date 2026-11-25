@@ -7,8 +7,11 @@ the option is one the record offers) and builds the daemon call itself. A
 command not listed in :data:`COMMANDS` is refused (claunch-al7b9 D3 Q5).
 
 Approval requests (th-4c735a 2026-11-10, claunch-al7b9.2): ``kill.answer``,
-``spawn.answer`` (spawn and resume) and ``restart.answer`` post to the same
-daemon paths the dashboard's notice cards do. Plan and wrapup decisions are
+``spawn.answer`` (spawn and resume), ``restart.answer`` and ``adopt.answer``
+(claunch-v5cav.2.1) post to the same daemon paths the dashboard's notice
+cards do. ``adopt.answer`` is taken only from the user: a command whose
+declared actor is anything else is refused with 403 before the daemon is
+called (the daemon's approve endpoint itself does not tell callers apart). Plan and wrapup decisions are
 taken in the session's own panes; the page opens those panes instead.
 Still not listed: reposync approvals and mesh join/wire requests (the ledger
 does not collect them).
@@ -179,6 +182,23 @@ def spawn_answer(ledger: Ledger, body: dict):
     return f"/api/spawn-requests/{_q(rid)}/{decision}", {}, row["key"], row["session"]
 
 
+def adopt_answer(ledger: Ledger, body: dict):
+    """Approve or reject an agent's request to adopt a session as its child
+    (claunch-v5cav.2.1). Same daemon paths as the dashboard's adopt card
+    (``app.js`` adoptGatePost); the ledger must still hold it as open."""
+    row, _ = _open_decision(ledger, body.get("key"), "adopt")
+    decision = str(body.get("decision") or "")
+    if decision not in ("approve", "reject"):
+        raise CommandError(400, "decision must be 'approve' or 'reject'")
+    rid = row["key"].split(":", 1)[1]
+    return f"/api/adopt-requests/{_q(rid)}/{decision}", {}, row["key"], row["session"]
+
+
+# Commands a person alone may give. The actor is what the timeline request
+# declared (``service.request_actor``; no declaration is the dashboard user).
+USER_ONLY = frozenset({"adopt.answer"})
+
+
 def restart_answer(ledger: Ledger, body: dict):
     """A session's request to restart the daemon. The daemon holds one at a
     time, so the path names no id; the ledger still has to hold this one as
@@ -220,6 +240,7 @@ COMMANDS: Dict[str, Callable] = {
     "kill.answer": kill_answer,
     "spawn.answer": spawn_answer,
     "restart.answer": restart_answer,
+    "adopt.answer": adopt_answer,
 }
 
 
@@ -227,6 +248,12 @@ async def run(client: DaemonClient, ledger: Ledger, name: str, body: dict) -> di
     builder = COMMANDS.get(name)
     if builder is None:
         raise CommandError(403, f"command {name!r} is not on the allow-list")
+    if name in USER_ONLY:
+        from ..daemon import actors
+        declared = actors.parse_header(getattr(client, "actor", actors.USER))
+        if declared is None or declared["kind"] != actors.USER:
+            raise CommandError(403, f"command {name!r} is taken only from the user "
+                                    f"(actor {getattr(client, 'actor', None)!r})")
     path, dbody, key, target = builder(ledger, body)
     if path is None:  # local-only command
         seq = ledger.log_command(name, target or "", key, dbody, True, {"local": True})

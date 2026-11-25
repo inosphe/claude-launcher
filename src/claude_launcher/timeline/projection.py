@@ -37,9 +37,9 @@ SYSTEM_LANE = "system"
 
 
 
-# Daemon approval requests (kill / spawn / restart): addressed to the user, not
+# Daemon approval requests (kill / spawn / restart / adopt): addressed to the user, not
 # to the session they name, so the focus filter keeps them on the line.
-ALWAYS_SHOWN = frozenset({"kill", "spawn", "restart"})
+ALWAYS_SHOWN = frozenset({"kill", "spawn", "restart", "adopt"})
 
 def _iso(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -68,7 +68,7 @@ def decision_words(ev: dict, now: datetime) -> Dict[str, Any]:
     words = set(w for w in card.get("criteria") or [] if isinstance(w, str))
     if card.get("urgent"):
         words.add("urgent")
-    if ev["source"] in ("gate", "qa", "ask", "kill", "spawn", "restart", "plan", "wrapup"):
+    if ev["source"] in ("gate", "qa", "ask", "kill", "spawn", "restart", "adopt", "plan", "wrapup"):
         words.add("blocking")
     deadline = p.get("deadline")
     if deadline:
