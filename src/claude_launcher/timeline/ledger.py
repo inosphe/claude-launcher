@@ -210,6 +210,16 @@ class Ledger:
                 "SELECT key,kind,source,session,t,t_close,state,title,payload FROM events"
                 " WHERE kind='decision' AND state='open' ORDER BY t, key").fetchall()
 
+    def open_user_waits(self) -> List[sqlite3.Row]:
+        """Every person's thread message no agent has answered yet, whatever
+        its time: the waits list's other direction, the person waiting on an
+        agent (claunch-5cijd.27). Not a decision -- nobody is asked to pick --
+        so the decision counts and the bands never see it."""
+        with self.lock:
+            return self.db.execute(
+                "SELECT key,kind,source,session,t,t_close,state,title,body,payload FROM events"
+                " WHERE kind='user' AND state='open' ORDER BY t, key").fetchall()
+
     def event(self, key: str) -> Optional[sqlite3.Row]:
         with self.lock:
             return self.db.execute("SELECT * FROM events WHERE key=?", (key,)).fetchone()

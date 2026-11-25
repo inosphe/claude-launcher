@@ -506,6 +506,9 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
         "now": now_s, "from": t_from, "hours": hours, "version": ledger.version,
         "bands": ordered, "events": [e for e in events if e["kind"] not in ("decision", "landing", "span")],
         "decisions": decisions, "segments": segments, "edges": edges,
+        # the person's unanswered thread messages, whatever their time
+        # (claunch-5cijd.27): the waits list's other direction
+        "user_waits": user_waits(ledger, sessions, active_from, focus),
         # A leader's landing-queue transitions, and every session's test-window
         # intervals (wait / hold, ``t_close`` NULL while still open). Both are
         # lane marks the page draws over the lanes (claunch-mlarx); they are
@@ -538,6 +541,31 @@ SHAPES = {
 }
 
 
+#: How much of a person's message a user wait carries: the list shows its
+#: start, not the message (claunch-5cijd.27).
+USER_WAIT_BODY = 140
+
+
+def user_waits(ledger: Ledger, sessions: Dict[str, dict], active_from: str,
+               focus: bool) -> List[Dict[str, Any]]:
+    """The person's thread messages no agent has answered (state 'open', set
+    by the threads collector), oldest first, through the same focus filter as
+    the decisions: the other direction of the waits list, the person waiting
+    on an agent (claunch-5cijd.27). Kept out of ``decisions`` -- nobody is
+    asked to pick, and the decision counts and band order must not move."""
+    out = []
+    for r in ledger.open_user_waits():
+        if focus and row_hidden(r, sessions, active_from):
+            continue
+        p = json.loads(r["payload"] or "{}")
+        body = " ".join((r["body"] or "").split())
+        out.append({"key": r["key"], "session": r["session"], "t": r["t"], "title": r["title"],
+                    "body": body[:USER_WAIT_BODY] + ("…" if len(body) > USER_WAIT_BODY else ""),
+                    "thread": p.get("thread"), "thread_title": p.get("thread_title"),
+                    "seq": p.get("seq")})
+    return out
+
+
 def build_waits(ledger: Ledger, hours: float, focus: bool = True,
                 active_hours: float = 24) -> Dict[str, Any]:
     """The open decisions :func:`build_view` would answer, read alone: the
@@ -560,9 +588,10 @@ def build_waits(ledger: Ledger, hours: float, focus: bool = True,
                           "state": r["state"], "title": r["title"], "ignored": r["key"] in ignored,
                           "payload": json.loads(r["payload"] or "{}")})
     decisions.sort(key=lambda e: (e["t"], e["key"]))
-    named = {d["session"] for d in decisions}
+    users = user_waits(ledger, sessions, active_from, focus)
+    named = {d["session"] for d in decisions} | {u["session"] for u in users}
     return {"now": _iso(now), "from": _iso(now - timedelta(hours=hours)), "hours": hours,
-            "version": ledger.version, "decisions": decisions,
+            "version": ledger.version, "decisions": decisions, "user_waits": users,
             "sessions": {n: {"status": (sessions.get(n) or {}).get("status")} for n in named
                          if n in sessions}}
 
@@ -584,6 +613,8 @@ def shape_view(view: Dict[str, Any], shape: str) -> Dict[str, Any]:
     out: Dict[str, Any] = {k: view.get(k) for k in ("now", "from", "hours", "version")}
     out["shape"] = shape
     out["decisions"] = [decision(d) for d in decs]
+    # the person's unanswered thread messages: both shapes draw the waits list
+    out["user_waits"] = list(view.get("user_waits") or [])
     keep = spec["sessions"]
     out["sessions"] = {n: {k: s.get(k) for k in keep} for n, s in (view.get("sessions") or {}).items()}
     if spec.get("activity"):

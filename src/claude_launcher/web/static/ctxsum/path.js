@@ -22,7 +22,9 @@
      GET /api/refgraph/edges     reference edges, with owners=1 (claunch-5cijd.15)
      GET /api/refgraph/stats     edge counts per rel and the unresolved tally
      GET /api/timeline/view      open decisions and activity per session
-                                 (shape=path; shape=waits first, for the list)
+                                 (shape=path; shape=waits first, for the list),
+                                 and user_waits: the person's thread messages
+                                 no agent answered (claunch-5cijd.27)
 
    The branch state (working / waiting on the person / idle) is an
    estimate: the daemon keeps no history of a session's state
@@ -104,7 +106,7 @@ const PANE_KO = { threads: "thread", thread: "thread", qa: "QA", plan: "plan", r
   beadstree: "보드", ask: "게이트", gate: "게이트", spawn: "spawn 승인", kill: "kill 승인", terminal: "터미널",
   canvas: "캔버스", fault: "오류" };
 const SOURCE_KO = { thread: "thread", ask: "게이트", gate: "게이트", wrapup: "마무리", kill: "kill",
-  plan: "plan", qa: "QA", spawn: "spawn" };
+  plan: "plan", qa: "QA", spawn: "spawn", mine: "내 메시지" };
 
 /* Where the page is drawn, set by mount() (claunch-5cijd.19): the element it
    draws in (the standalone page's <body>, or the dashboard panel's body),
@@ -1013,9 +1015,15 @@ function eventDest(e) {
    shape "waits" or "path" (claunch-5cijd.28). */
 function openWaitsOf(tl) {
   const alive = (s) => { const r = (tl.sessions || {})[s]; return !r || r.status !== "exited"; };
-  return (tl.decisions || []).filter((d) => !d.ignored && d.state === "open" && d.session && alive(d.session))
-    .map((d) => ({ session: d.session, source: d.source, title: d.title || "", t: toEpoch(d.t), key: d.key, payload: d.payload || null }))
-    .filter((d) => d.t != null).sort((a, b) => a.t - b.t);
+  const asks = (tl.decisions || []).filter((d) => !d.ignored && d.state === "open" && d.session && alive(d.session))
+    .map((d) => ({ session: d.session, source: d.source, title: d.title || "", t: toEpoch(d.t), key: d.key, payload: d.payload || null }));
+  // the other direction (claunch-5cijd.27): the person's thread messages no
+  // agent has answered yet -- the person waits on the agent. The daemon sends
+  // them apart from the decisions (timeline/projection.py user_waits)
+  const mine = (tl.user_waits || []).filter((u) => u.session && alive(u.session))
+    .map((u) => ({ session: u.session, source: "mine", mine: true, title: u.body || u.title || "", t: toEpoch(u.t), key: u.key,
+      payload: { thread: u.thread, thread_title: u.thread_title, seq: u.seq } }));
+  return asks.concat(mine).filter((d) => d.t != null).sort((a, b) => a.t - b.t);
 }
 /* a wait: the timeline's panelFocus rule over the decision it was drawn from */
 function waitDest(mk) {
@@ -1492,7 +1500,12 @@ function drawWaits(waits, since, until) {
   goReg.w = [];
   const waitLi = (w) => {
     const d = waitDest(w);
-    return `<li data-session="${esc(w.session)}"><span class="w-src">${tipLink(d, esc(SOURCE_KO[w.source] || w.source), "w")}</span> <b>${tipLink({ session: w.session }, esc(w.session), "w")}</b> <span class="muted">${esc(span(until - w.t))} 전부터</span><div class="w-title">${tipLink(d, esc(trunc(w.title, 90)), "w")}</div></li>`;
+    // who waits on whom (claunch-5cijd.27): "ask" -- an agent waits on the
+    // person; "mine" -- the person's own message waits on an agent, with the
+    // thread it is in
+    const dir = w.mine ? "mine" : "ask";
+    const where = w.mine && d && d.tid ? ` <span class="w-thread">${tipLink(d, esc(trunc((w.payload && w.payload.thread_title) || d.tid, 40)), "w")}</span>` : "";
+    return `<li data-session="${esc(w.session)}" data-dir="${dir}"><span class="w-src">${tipLink(d, esc(SOURCE_KO[w.source] || w.source), "w")}</span> <b>${tipLink({ session: w.session }, esc(w.session), "w")}</b>${where} <span class="muted">${esc(span(until - w.t))} 전부터</span><div class="w-title">${tipLink(d, esc(trunc(w.title, 90)), "w")}</div></li>`;
   };
   const recent = waits.filter((w) => w.t >= since).reverse();
   const older = waits.filter((w) => w.t < since);

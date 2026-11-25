@@ -817,6 +817,13 @@ claunch-5cijd.17. 범위 전체를 그림 하나로 그린다. 행은 방문한 
   브라우저 기본 동작대로 새 탭에서 연다(claunch-5cijd.29). canvas가 화면을 덮고 있을 때 세션 링크의 일반 클릭은
   그 세션의 floating tile을 연다(d21-dest, `attnpanel.js` `openDest`). 노드·표지에는 이동이 없고 툴팁의 링크로 이동한다.
 - 오른쪽 「열린 기다림」: 살아 있는 세션의 열린 결정. 이 기간에 열린 것을 최근 순으로, 그 전부터 열린 것은 접힌 묶음 하나로 둔다.
+  사용자가 thread에 쓴 메시지 가운데 에이전트가 아직 답하지 않은 것도 같은 목록에 「내 메시지」 항목으로 둔다(claunch-5cijd.27).
+  항목은 세션 링크, thread 이름, 경과 시간, 메시지 앞부분(140자)을 싣고 그 thread로 이동한다. 에이전트가 사용자를 기다리는 항목과
+  구분하도록 다른 색(`--mine`)의 배지와 왼쪽 세로선을 쓴다(`data-dir="mine"` / `"ask"`). 답의 판정은 thread 단위다: 그 메시지
+  뒤에 어느 에이전트든 같은 thread에 메시지나 질문을 쓰면 답을 받은 것으로 보고, thread가 닫히면 남은 것도 닫힌다
+  (plan d27, reply_to는 보지 않는다). 원천은 timeline 원장의 `umsg:<thread>:<seq>` 행(kind `user`)이고 collector가 그 상태를
+  `open`·`agent`·`other`로 적는다. 결정이 아니므로 `decisions`에 넣지 않고 뷰의 별도 목록 `user_waits`로 보낸다
+  (`shape=waits`·`shape=path` 모두, `timeline/projection.py` `user_waits`).
 - 「주의 경로가 지나지 않은 그 밖 N개 세션」: 범위 안 사건이 있으나 사람 사건이 없고 방문한 조상도 없는 세션. 접혀 있다.
 - 「미확인 참조(그리지 않음)」: `stats.unresolved`의 kind별 합.
 

@@ -119,6 +119,16 @@ const FOLD = {
     decisions: [{ key: "d-k3", session: "k3", source: "ask", t: iso(F0 + 200), t_close: null, state: "open", title: "k3의 질문" }] },
 };
 
+// 12. the person's own thread messages no agent answered (claunch-5cijd.27):
+// the daemon's user_waits, apart from the decisions -- one on a in this
+// range, one on a from an earlier day, one on the exited d (not listed)
+const uw = (key, session, t, body, thread, title) => ({ key, session, t: iso(t), title: `[${title}] 사용자`, body, thread, thread_title: title, seq: Number(key.split(":")[2]) });
+const MINE = { ...TIMELINE, user_waits: [
+  uw("umsg:th-9:4", "a", T + 900, "사용자가 쓴 메시지 앞부분", "th-9", "작업 스레드"),
+  uw("umsg:th-8:2", "a", T - 2 * 86400, "이틀 전 메시지", "th-8", "옛 스레드"),
+  uw("umsg:th-7:1", "d", T + 900, "종료된 세션에 쓴 메시지", "th-7", "끝난 스레드"),
+] };
+
 // the daemon's shape_view (timeline/projection.py SHAPES): what a shaped
 // read leaves of the whole view
 const DECISION_FIELDS = ["key", "source", "session", "t", "t_close", "state", "title", "ignored"];
@@ -129,6 +139,7 @@ const shapeView = (tl, shape) => {
   let decs = tl.decisions || [];
   if (shape === "waits") decs = decs.filter((d) => d.state === "open" && !d.ignored);
   const out = { shape, decisions: decs.map((d) => ({ ...pick(d, DECISION_FIELDS), payload: pick(d.payload || {}, PAYLOAD_FIELDS) })),
+    user_waits: tl.user_waits || [],
     sessions: Object.fromEntries(Object.entries(tl.sessions || {}).map(([n, v]) => [n, pick(v, shape === "waits" ? ["status"] : ["status", "issue", "task", "parent"])])) };
   if (shape === "path") for (const k of ["events", "spans"]) out[k] = (tl[k] || []).map((e) => pick(e, ["session", "t"]));
   return out;
@@ -168,7 +179,7 @@ const server = http.createServer((req, res) => {
     }
     if (p === "/api/refgraph/stats") return json(STATS);
     if (p === "/api/timeline/view") {
-      const whole = mode === "fold" ? FOLD.timeline : TIMELINE;
+      const whole = mode === "fold" ? FOLD.timeline : mode === "mine" ? MINE : TIMELINE;
       return json(mode === "noshape" ? whole : shapeView(whole, url.searchParams.get("shape")));
     }
     res.writeHead(404); res.end("{}"); return;
@@ -613,6 +624,39 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     mode = "base";
     assert.ok(shaped.rows.length > 0 && shaped.count === "2");
     assert.deepEqual(whole, shaped, "the whole view draws what the shaped answers draw");
+
+    // 12. the person's unanswered thread messages are waits of their own
+    // direction (claunch-5cijd.27): the 「내 메시지」 badge, its session, the
+    // thread, the message's start, all leading to that thread; its own colour;
+    // an exited session's is out; an earlier day's folds with the older ones
+    mode = "mine";
+    {
+      const c = await newCtx();
+      const pg = await open(c, "?range=1");
+      const li = await pg.$$eval("#ap-waits-list li[data-session]", (els) => els.map((e) => ({
+        session: e.dataset.session, dir: e.dataset.dir, src: e.querySelector(".w-src").textContent,
+        title: e.querySelector(".w-title").textContent, thread: e.querySelector(".w-thread")?.textContent || null,
+        older: !!e.closest("li.older"),
+        hrefs: [...e.querySelectorAll("a.tip-link")].map((a) => a.getAttribute("href")) })));
+      const mine = li.filter((w) => w.dir === "mine");
+      assert.deepEqual(mine.map((w) => [w.session, w.title, w.thread, w.older]),
+        [["a", "사용자가 쓴 메시지 앞부분", "작업 스레드", false], ["a", "이틀 전 메시지", "옛 스레드", true]],
+        `the person's open messages, an exited session's left out: ${JSON.stringify(li)}`);
+      assert.ok(mine.every((w) => w.src === "내 메시지"));
+      assert.ok(li.filter((w) => w.dir === "ask").length === 2, "the agents' waits stay, marked the other way");
+      const [now] = mine;
+      assert.ok(now.hrefs.some((h) => h.endsWith("#/s/a?pane=threads&item=th-9")), `the badge, thread and text lead to the thread: ${now.hrefs}`);
+      assert.ok(now.hrefs.some((h) => h.endsWith("#/s/a")), "the session name leads to the session page");
+      assert.equal(await pg.$eval("#ap-waits-count", (e) => e.textContent), "4");
+      const col = await pg.evaluate(() => {
+        const css = (sel, p) => getComputedStyle(document.querySelector(sel))[p];
+        return { mine: css('#ap-waits-list li[data-dir="mine"] .w-src', "color"), ask: css('#ap-waits-list li[data-dir="ask"] .w-src', "color"),
+          rule: css('#ap-waits-list li[data-dir="mine"]', "borderLeftWidth") };
+      });
+      assert.ok(col.mine !== col.ask && col.rule === "3px", `the person's direction has its own colour and rule: ${JSON.stringify(col)}`);
+      await pg.close(); await c.close();
+    }
+    mode = "base";
 
     assert.deepEqual(errors, []);
     console.log("attnpath_browser: ok");

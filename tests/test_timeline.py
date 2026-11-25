@@ -148,7 +148,8 @@ def test_view_shapes_answer_one_callers_fields(home, tmp_path):
 
             waits = await (await client.get(q + "&shape=waits", headers=AUTH)).json()
             assert waits["shape"] == "waits"
-            assert set(waits) == {"now", "from", "hours", "version", "shape", "decisions", "sessions"}
+            assert set(waits) == {"now", "from", "hours", "version", "shape", "decisions",
+                                  "user_waits", "sessions"}
             [d] = waits["decisions"]
             assert d["key"] == "qa:q1" and "body" not in d
             assert set(d) == set(projection.DECISION_FIELDS) | {"payload"}
@@ -204,6 +205,90 @@ def test_the_waits_read_answers_what_the_view_does(home, tmp_path):
         ("qa:old", False), ("qa:ign", True), ("kill:g", False), ("qa:a", False)]
     shaped = projection.shape_view(light, "waits")
     assert [d["key"] for d in shaped["decisions"]] == ["qa:old", "kill:g", "qa:a"]
+
+
+def test_the_persons_unanswered_messages_are_waits_of_their_own(home, tmp_path):
+    """claunch-5cijd.27: a person's thread message no agent has answered is a
+    user wait -- in both views and both shapes whatever its time, through the
+    same focus filter, kept out of ``decisions`` (nobody picks it), with the
+    start of the message, not all of it."""
+    from datetime import datetime, timedelta, timezone
+
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    now = datetime.now(timezone.utc)
+    iso = lambda h: (now - timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    led.put_ref("sessions", "w1", {"status": "running", "category": "running", "last_activity_at": iso(0.1)})
+    led.put_ref("sessions", "idle", {"status": "running", "category": "running", "last_activity_at": iso(100)})
+
+    def umsg(key, state, session="w1", h=0.2, body="사용자 메시지"):
+        return {"key": key, "kind": "user", "source": "thread", "session": session, "t": iso(h),
+                "state": state, "title": "[T] 사용자", "body": body,
+                "payload": {"thread": "th-1", "thread_title": "T", "seq": int(key.rsplit(":", 1)[1]),
+                            "author": "user"}}
+
+    led.upsert_events([
+        umsg("umsg:th-1:1", "open", h=300, body="오래된 " + "가" * 300),
+        umsg("umsg:th-1:2", "agent"),
+        umsg("umsg:th-1:3", "open"),
+        umsg("umsg:th-1:4", "open", session="idle"),
+        {**_decision("qa:a"), "t": iso(0.3)},
+    ])
+    for focus in (True, False):
+        whole = projection.build_view(led, 1.0, {}, {}, focus, 24.0, "session")
+        light = projection.build_waits(led, 1.0, focus, 24.0)
+        assert [d["key"] for d in whole["decisions"]] == ["qa:a"], "a user wait is no decision"
+        for shape in ("waits", "path"):
+            assert projection.shape_view(whole, shape)["user_waits"] == whole["user_waits"]
+        assert projection.shape_view(light, "waits")["user_waits"] == whole["user_waits"]
+        assert {u["session"] for u in light["user_waits"]} <= set(light["sessions"])
+    keys = lambda v: [u["key"] for u in v["user_waits"]]
+    assert keys(projection.build_waits(led, 1.0, True, 24.0)) == ["umsg:th-1:1", "umsg:th-1:3"]
+    assert keys(projection.build_waits(led, 1.0, False, 24.0)) == ["umsg:th-1:1", "umsg:th-1:3", "umsg:th-1:4"]
+    [old, cur] = projection.build_waits(led, 1.0, True, 24.0)["user_waits"]
+    assert len(old["body"]) == projection.USER_WAIT_BODY + 1 and old["body"].endswith("…")
+    assert (cur["thread"], cur["seq"], cur["session"], cur["body"]) == ("th-1", 3, "w1", "사용자 메시지")
+
+
+def test_a_persons_message_waits_until_an_agent_writes_after_it(tmp_path):
+    """claunch-5cijd.27, plan d27: the collector opens a person's message and
+    closes it at the first agent message or ask written after it (any agent,
+    reply_to or not); a closed thread closes what is left."""
+    from datetime import datetime, timedelta, timezone
+
+    from claude_launcher.timeline.collect import Collector
+
+    now = datetime.now(timezone.utc)
+    stamp = lambda m: (now - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    stub = _StubClient()
+    messages = [
+        {"seq": 1, "kind": "message", "author": "user", "body": "질문 하나", "at": stamp(30), "data": None},
+        {"seq": 2, "kind": "message", "author": "user", "body": "질문 둘", "at": stamp(25), "data": None},
+        {"seq": 3, "kind": "ask", "author": "agent", "body": "확인", "at": stamp(20), "data": {}},
+        {"seq": 4, "kind": "message", "author": "user", "body": "아직 답 없음", "at": stamp(10), "data": None},
+    ]
+
+    def run(status, updated):
+        stub.answers["/api/threads/index"] = {"threads": [
+            {"id": "th-1", "session": "w1", "title": "T", "status": status, "updated_at": updated}]}
+        stub.answers["/api/threads/th-1"] = {
+            "thread": {"id": "th-1", "session": "w1", "status": status}, "messages": messages}
+        asyncio.run(Collector(stub, led).threads())
+
+    run("open", stamp(10))
+    for seq in (1, 2):
+        row = led.event(f"umsg:th-1:{seq}")
+        assert (row["kind"], row["state"], row["t_close"], row["closer"]) == (
+            "user", "agent", stamp(20), "에이전트가 thread에 답함")
+    assert led.event("umsg:th-1:4")["state"] == "open"
+    assert [r["key"] for r in led.open_user_waits()] == ["umsg:th-1:4"]
+    messages.append({"seq": 5, "kind": "message", "author": "agent", "body": "답", "at": stamp(5), "data": None})
+    run("open", stamp(5))
+    assert (led.event("umsg:th-1:4")["state"], led.event("umsg:th-1:4")["t_close"]) == ("agent", stamp(5))
+    messages.append({"seq": 6, "kind": "message", "author": "user", "body": "마지막", "at": stamp(2), "data": None})
+    run("closed", stamp(1))
+    assert (led.event("umsg:th-1:6")["state"], led.event("umsg:th-1:6")["closer"]) == ("other", "thread 닫힘")
+    assert led.open_user_waits() == []
 
 
 def test_collectors_stop_after_the_idle_window(home, tmp_path, monkeypatch):
