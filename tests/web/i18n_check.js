@@ -64,9 +64,26 @@ function table(name) {
 const TABLES = ["WINDOW_ENFORCEMENT_ROWS", "REDUCE_SETTINGS_ROWS", "PROVIDER_FORM_FIELDS",
   "MESH_STRATEGY_TYPES", "RAIL_CARD_KEYS", "KEY_HELP_EXTRA", "NOTICE_DELIVERY_KIND_NOTES"];
 const t = new Function(TABLES.map(table).join("\n") + `\nreturn {${TABLES.join(",")}};`)();
-const keyHelpSrc = app.slice(app.indexOf("function keyHelpId("));
-const keyHelpId = new Function(keyHelpSrc.slice(0, keyHelpSrc.indexOf("\n}\n") + 3)
-  + "\nreturn keyHelpId;")();
+// The function's own source, cut at its closing brace by counting braces.
+// Searching for a "\n}\n" line does not survive a CRLF checkout (claunch-5xqhd.1):
+// there is no "\n}\n" in it, so the slice came back empty. Brace depth does not
+// care which line ending the checkout has. The table-driven harnesses already
+// cut this way (see autocompact_check.js's slice()).
+function slice(name) {
+  const start = app.indexOf(`function ${name}(`);
+  assert(start >= 0, `app.js has no ${name}`);
+  const body = app.indexOf(") {", start) + 2;
+  let depth = 0;
+  for (let i = body; i < app.length; i++) {
+    if (app[i] === "{") depth++;
+    else if (app[i] === "}") {
+      depth--;
+      if (!depth) return app.slice(start, i + 1);
+    }
+  }
+  throw new Error(`unbalanced ${name}`);
+}
+const keyHelpId = new Function(slice("keyHelpId") + "\nreturn keyHelpId;")();
 
 const dynamic = new Map(); // key -> the original text the call site falls back to
 for (const [k, , , note] of t.WINDOW_ENFORCEMENT_ROWS) dynamic.set(`settings.windowEnforcement.row.${k}`, note);
