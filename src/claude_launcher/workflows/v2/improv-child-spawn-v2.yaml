@@ -1,0 +1,146 @@
+cflow: 2
+name: improv-child-spawn-v2
+kind: procedure
+forkable: true
+description: >-
+  improv-coordinator-v2가 멤버 일감에 자식 워커 세션을 세우는 절차(claunch-az237.17).
+  난이도 파라미터(design|hard|easy)가 고르는 라우팅 slot을
+  `claunch route-slot resolve`로 해석해 그 profile·model로 MCP spawn을 부르고,
+  spawn-request 승인 대기와 착지 간선까지 마친 뒤 세션 이름을 돌려준다.
+  자식 재사용 판정·난이도·관계는 부르는 쪽(coordinate-issue의 assign)이 정한다.
+params:
+  board:
+    type: str
+    required: true
+    description: 일감이 있는 beads 보드의 절대 정규 경로(워크트리 경로가 아니다)
+  issue:
+    type: str
+    required: true
+    description: 자식을 세울 일감의 이슈 id
+  difficulty:
+    type: str
+    required: true
+    description: >-
+      조율자가 고른 난이도. design(정말 어려운 설계·Decision) | hard(다소 어려운 과제) |
+      easy(쉬운 과제). improv-coordinator-v2의 routing_slots에서 같은 이름의 slot을 고른다
+  relation:
+    type: str
+    required: true
+    description: >-
+      자식 런의 시작 입력 relation. independent(기준 master, 리더에게 착지) |
+      stacked(기준 부모의 스택 브랜치, 부모에게 착지). 생략하지 않는다 —
+      improv-worker-v2의 기본값은 stacked다
+
+returns:
+  ok: {owner: str, evidence: str, slot: "str?", profile: "str?", model: "str?",
+       reused: "bool?", route_failed: "bool?"}
+
+# 라우팅 해석 결과다(bind: child_route). spawn 노드의 프롬프트가 읽는다.
+data:
+  child_route: {slot: "", profile: null, model: "", source: null, failed: false, note: null}
+
+nodes:
+  route:
+    title: 난이도 slot 해석
+    prompt: |
+      이 런은 improv-coordinator-v2의 assign 작업이 부른 자식 생성 sub procedure다
+      (claunch-az237.17). 일감은 ${params.board}의 ${params.issue}, 난이도는
+      「${params.difficulty}」다.
+
+      라우팅 slot을 해석한다. 값을 직접 고르지 않고 이 명령의 답을 쓴다:
+
+          claunch route-slot resolve improv-coordinator-v2/${params.difficulty} --json
+
+      · 종료 코드 0 — JSON의 `selector`(profile[:harness])가 profile, `model`이
+        model이다. `selector`가 비면 profile은 넘기지 않는다(이 세션의 profile을
+        물려받는다). `source`(input/setting/default)와 `skipped`(사용 불가로 거른
+        엔트리)를 그대로 적는다. rotation 전략이면 이 호출이 커서를 한 칸 옮기므로
+        한 일감에 한 번만 부른다.
+      · 종료 코드 1(쓸 수 있는 엔트리 없음)·2(이 설치본이 slot을 선언하지 않음)이거나
+        명령이 없으면 failed=true로 보고한다. 이때도 **model은 비우지 않고** 그
+        난이도의 기본 등급을 쓴다: design=large, hard=medium, easy=small.
+        model을 비운 spawn은 데몬이 사람 승인 대기로 보내고 무응답이면 취소하므로
+        (spawn_gate.expire), 비우는 것이 곧 실패다. profile은 이때 넘기지 않는다.
+      · model이 preset 이름(small·medium·large 등)이면 그대로 둔다 — spawn이 자식
+        profile의 그 자리 모델로 바꾼다.
+
+      mode가 manual이고 그 엔트리가 쓸 수 없으면 종료 1이다 — 사용자가 고정한
+      엔트리라 대신 고르지 않는다(위 기본 등급으로 내려간다).
+    done_when: |
+      slot id와 resolve 결과(source·profile·model·skipped)가 보고에 있거나,
+      failed와 그 이유(종료 코드·오류) 및 대신 쓸 기본 등급이 보고에 있다.
+    returns:
+      ok: {slot: str, profile: "str?", model: str, source: "str?", failed: bool, note: "str?"}
+    effects: [fs.read]
+
+  spawn:
+    title: 자식 세션 생성
+    prompt: |
+      앞 작업이 해석한 라우팅 값으로 자식 워커를 세운다. 일감은 ${params.board}의
+      ${params.issue}, 난이도 「${params.difficulty}」, 관계 「${params.relation}」이다.
+
+      라우팅 해석 결과: slot 「${data.child_route.slot}」, profile
+      「${data.child_route.profile}」, model 「${data.child_route.model}」,
+      출처 「${data.child_route.source}」, 실패 「${data.child_route.failed}」
+      (메모 「${data.child_route.note}」).
+
+      1. 세우기 전에 확인한다 — ${params.board}에서
+         `claunch beads show ${params.issue} --json`으로 이슈를 읽고, `children`으로
+         살아 있는 자식을 본다. 이 이슈를 이미 맡은 살아 있는 자식이 있으면 세우지
+         않고 그 자식에게 다음 작업을 보내며 reused=true로 보고한다.
+      2. spawn — MCP `spawn`에 다음을 준다. 이름은 자식이 정하게 두지 않고
+         세션 접두사 요지(`worktree` 이름)를 준다.
+         · `task`: 이슈 id·보드 경로·목표·완료 기준·보고 대상(이 세션)·질문 채널을
+           적는다. 자식 런의 시작 이슈가 된다.
+         · `workflow: improv-worker-v2`, `role: worker`, `issue: ${params.issue}`,
+           `cflow_inputs: {issue: ${params.issue}, relation: ${params.relation}}`.
+           relation을 생략하지 않는다 — improv-worker-v2의 기본값은 stacked다.
+         · profile 「${data.child_route.profile}」, model 「${data.child_route.model}」.
+           profile이 비었으면 넘기지 않는다(이 세션의 profile을 물려받는다).
+           라우팅 해석이 실패했으면(failed=true) profile 없이 model만 넘긴다.
+         · `worktree`: 이 세션 이름을 접두사로 둔 요지. 같은 워크트리를 두 세션이
+           쓰지 않는다.
+      3. ASSIGN 기록 — ${params.board}의 ${params.issue}에 한 코멘트로 남긴다:
+         `ASSIGN: <세션 이름> — 난이도 <design|hard|easy> → slot
+         improv-coordinator-v2/<난이도> (source <출처>, profile <…>, model <…>)
+         — relation <관계> — 근거: <한 줄>`. 라우팅 해석이 실패했으면
+         `ROUTED: improv-coordinator-v2/${params.difficulty} 해석 실패 → 기본 등급 <tier>: <이유>`를
+         같은 코멘트에 함께 적는다. 이 줄이 나중에 「왜 이 등급으로 섰는가」의 근거다.
+      4. 자식 spawn은 승인 대기로 돌아온다 (claunch-iw5i8.16) — role이 worker면
+         spawn은 사람 승인 카드를 거치고 응답이 `pending`과 요청 id로 온다. 세션
+         이름은 터미널에 오는 `[claunch spawn-request <id>]` 블록에서 읽는다. 블록을
+         받기 전에는 자식에게 send·connect·kill을 하지 않고, 자식 런 status를 조회하지
+         않으며, 보고·코멘트에 세션 이름을 적지 않는다. 기다리는 동안 같은 일로 다시
+         spawn하지 않는다. 블록이 거절이면 자식 없이 끝내고 그 사실을 보고에 적는다.
+         사람이 manual로 만들어 top-level이 됐으면 블록이 그렇게 말한다 — 그 세션은
+         내 자식이 아니다.
+      5. 착지 간선 — 세워진 자식과 착지 요청 수신자를 잇는다. 수신자는
+         `claunch gate landing-target --scope <자식> --repo <자식 cwd> --relation
+         ${params.relation} --json`의 `owner`다. `claunch mesh members <메시>`의
+         connected pairs에 그 둘(자식 핸들 ↔ 수신자 핸들)이 없으면 MCP `connect`로
+         잇는다(자식이 이 세션의 자식이라 권한이 있다). 수신자가 그 메시에 없거나
+         연결이 거절되면 그 사실을 이슈에 `LANDING CHANNEL:` 코멘트로 남긴다 —
+         자식은 land 직전에 `claunch gate landing-target --connect`로 한 번 더 잇는다.
+      6. 보고 — owner는 세션 이름, evidence는 ASSIGN 코멘트의 첫 줄(난이도·slot·
+         profile·model·관계)이다. slot·profile·model·reused·route_failed도 함께 낸다.
+    done_when: |
+      세션 이름(또는 reused=true와 그 세션, 또는 거절 사유)이 보고에 있고,
+      이슈에 ASSIGN 코멘트(난이도·slot·resolve 결과·relation·근거)가 있다.
+      착지 간선을 확인했거나 그 사실을 LANDING CHANNEL로 남겼다.
+    returns:
+      ok: {owner: str, evidence: str, slot: "str?", profile: "str?", model: "str?",
+           reused: "bool?", route_failed: "bool?"}
+    effects: [session.spawn, board.write, mesh.send]
+
+body:
+  - {seq: [route], bind: child_route}
+  - spawn
+  - return: ok
+    value:
+      owner: "$result['spawn'].value.owner"
+      evidence: "$result['spawn'].value.evidence"
+      slot: "$data.child_route.slot"
+      profile: "$data.child_route.profile"
+      model: "$data.child_route.model"
+      reused: "$result['spawn'].value.reused"
+      route_failed: "$data.child_route.failed"

@@ -5313,6 +5313,8 @@ def test_a_child_spawn_waits_for_the_spawn_request_block():
         "improv-work-v2": ("implement", "found-handoff"),
         "stack-v2": ("open",),
         "improv-leader-v2": ("handle-regression",),
+        # the coordinator's member worker (claunch-az237.17)
+        "improv-child-spawn-v2": ("spawn",),
     }
     for name, labels in spawning.items():
         labelled = {n.label: n for n in layers.load(name).nodes.values() if n.label}
