@@ -406,15 +406,27 @@ def test_stop_runner_ends_the_group_and_the_tree(home):
     runner = subprocess.Popen(
         [sys.executable, "-c",
          "import subprocess,sys,time;"
-         "subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']);"
-         "time.sleep(120)"],
-        stdin=subprocess.DEVNULL, start_new_session=True)
+         "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']);"
+         "print(p.pid, flush=True); time.sleep(120)"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True,
+        text=True)
+    # Reap the runner as soon as it exits. Left unreaped it stays a zombie in
+    # its own group, `killpg(pgid, 0)` keeps answering, and stop_runner waits
+    # out the whole STOP_GRACE (5 s) before its SIGKILL -- a real runner's
+    # parent is the daemon, which reaps it.
+    reaper = threading.Thread(target=runner.wait, daemon=True)
+    reaper.start()
     try:
-        time.sleep(1.0)
+        tree_pid = int(runner.stdout.readline().strip())   # the tree is up
         assert os.getpgid(runner.pid) == runner.pid
+        assert os.getpgid(tree_pid) == runner.pid
         assert mod.stop_runner(runner.pid) == runner.pid
-        runner.wait(timeout=15)
+        reaper.join(timeout=15)
         assert runner.poll() is not None
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and _alive(tree_pid):
+            time.sleep(0.05)
+        assert not _alive(tree_pid), "the runner's tree survived the stop"
     finally:
         if runner.poll() is None:
             runner.kill()
@@ -439,12 +451,10 @@ def test_stop_runner_refuses_a_pid_that_does_not_lead_its_group(home):
     parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
                               stdin=subprocess.DEVNULL, start_new_session=True)
     try:
-        time.sleep(0.5)
         # The parent leads its group; a plain child of ours does not.
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
                                  stdin=subprocess.DEVNULL)
         try:
-            time.sleep(0.5)
             assert os.getpgid(child.pid) != child.pid
             assert mod.stop_runner(child.pid) == 0
             assert child.poll() is None      # left alone
