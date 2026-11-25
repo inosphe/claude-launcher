@@ -1069,12 +1069,33 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         await asyncio.to_thread(thread_images.unkeep, images)
         await asyncio.to_thread(uploads.unkeep_thread, files)
 
+    def settled_gate_asks(session=None) -> set:
+        """The open asks whose run no longer waits on their gate
+        (claunch-8aw16.1).
+
+        A thread ask may carry a run gate (``data["gate"]``); when the run
+        answers it another way, times out, or moves on, the card inside the
+        thread says so but the 「답변 대기」 lists and counts kept it -- the
+        message has no answer of its own, so the database's predicate cannot
+        tell the two apart. The run is the authority for that, so the same
+        judgement the thread read draws its cards with
+        (:func:`thread_gates.states_of`) decides here which asks have settled,
+        and the stores take those message ids back as ``exclude_asks``.
+        """
+        try:
+            rows = threads.open_gate_asks(session=session)
+        except Exception:  # noqa: BLE001 - a read that cannot prove a gate closed keeps it
+            return set()
+        states = thread_gates.states_of([r["gate"] for r in rows])
+        return {r["id"] for r, waited in zip(rows, thread_gates.still_waited(states)) if not waited}
+
     async def h_list(request):
         session = request.query.get("session") or ""
         if not session:
             return web.json_response({"error": "session is required"}, status=400)
         closed = request.query.get("closed", "1") not in ("0", "false", "no")
-        res, err = await call(threads.list, session, closed=closed)
+        settled = await asyncio.to_thread(settled_gate_asks, session)
+        res, err = await call(threads.list, session, closed=closed, exclude_asks=settled)
         if err:
             return err
         await asyncio.to_thread(link, res["threads"], session)
@@ -1102,8 +1123,10 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     async def h_index(request):
         q = request.query
+        settled = await asyncio.to_thread(settled_gate_asks, q.get("session") or None)
         res, err = await call(threads.index, session=q.get("session") or None,
-                              status=q.get("status") or None, since=q.get("since") or None)
+                              status=q.get("status") or None, since=q.get("since") or None,
+                              exclude_asks=settled)
         return err or web.json_response(res)
 
     def fork_blocked(name: str) -> str:
@@ -1392,7 +1415,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                 kind, choices = _ask_kind(body)
             except thread_store.ThreadError as exc:
                 return web.json_response({"error": str(exc)}, status=exc.status)
-        if await asyncio.to_thread(threads.open_asks, actor) >= thread_store.MAX_OPEN_ASKS:
+        settled = await asyncio.to_thread(settled_gate_asks, actor)
+        if await asyncio.to_thread(threads.open_asks, actor, exclude=settled) >= thread_store.MAX_OPEN_ASKS:
             return web.json_response(
                 {"error": f"{thread_store.MAX_OPEN_ASKS} unanswered asks; wait for the user before asking more"},
                 status=400)
