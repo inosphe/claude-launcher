@@ -600,6 +600,9 @@ async def _serve(
         cflow2_clock.start()
         # A session's side runs end with it (docs/cflow-v2.md 2.9).
         manager.exit_hooks.append(cflow2_clock.session_exited)
+        # A failed record's resource-table entries go when a person settles it
+        # (docs/cflow-v2.md 2.17.2).
+        manager.settle_hooks.append(cflow2_clock.session_settled)
     app["cflow2_clock"] = cflow2_clock
     # The gates already waiting on a person when the registry came in are
     # recorded once (claunch-6vq2m.1); a registry that has done so skips it.

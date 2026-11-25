@@ -3547,6 +3547,101 @@ yaml 전환(.11.7)은 이 절의 범위가 아니다.
 `pending`)가 실린다. `calls` 항목에는 `handle`·`async`·`awaited_by`·`preempt`·
 `masked_fail`이 더해진다. 런 페이지의 Calls 표에 `async` 열이 있다.
 
+#### 2.17.2 `mutex`: 임계 구역 (claunch-az237.11.2)
+
+`do`는 이 블록 인스턴스가 이름 있는 키를 쥐는 동안에만 돈다. 키는 머신 하나에 하나인
+자원 표 `<base home>/daemon/cflow2-resources.json`에 있고, 그 파일은 OS 파일 잠금
+(`cflow2-resources.lock`)으로 직렬화된다. 엔진의 `_mutate`가 데몬 클록과 MCP·CLI 프로세스
+양쪽에서 돌기 때문에 표는 데몬 메모리가 아닌 파일에 둔다(window의 claunch-afmzw와 같은
+이유). 구현은 `cflow2/resources.py`다. 설계 근거는 claunch-az237.11 설계 문서 3.2·3.5·4·5절이다.
+
+```yaml
+- mutex:
+    name: "index:${data.workspace_move.worktree}"   # 렌더 결과가 키 이름
+    scope: repo        # run | session | repo | machine (기본 run)
+    wait: 600          # 필수. 대기 상한(초)
+    do: [slice-merge]
+    else: [index-busy] # 선택. 없으면 결과 lock_timeout
+```
+
+**키.** `mutex:<scope>:<한정자>:<name>`이다. 한정자는 scope마다 다르다.
+
+| scope | 한정자 |
+|---|---|
+| `run` | 런 slot 디렉터리 |
+| `session` | 런의 드라이버 세션 |
+| `repo` | `git rev-parse --git-common-dir`의 실경로(git 밖이면 디렉터리 실경로) |
+| `machine` | 빈 값 |
+
+`name`의 `${...}`는 진입할 때 렌더된다. 렌더되지 않는 참조(null, 실패)가 남으면 블록은
+`fail`로 끝난다.
+
+**소유자와 재진입(d-lock-owner).** 소유자는 키를 얻은 블록 인스턴스(런 slot + 인스턴스)다.
+같은 런에서 이 블록을 감싼 mutex가 이미 쥔 키를 요청하면 기다리지 않고 `lock_reentry`로
+끝난다. 같은 런이라도 par 분기 둘은 서로 다른 소유자이므로 차례로 실행된다. callee 런이
+잡은 키는 그 callee 런의 것이다.
+
+**대기.** 자리가 없으면 키별 대기열의 끝에 선다(엄격한 FIFO). 인스턴스는 `await:
+resource`로 기다린다. 해제는 같은 표 쓰기에서 맨 앞 대기자를 보유자로 옮기고, 그 런은
+클록의 다음 틱이나 그 런을 바꾸는 다음 호출에서 `do`로 간다. `wait`초가 지나면 대기열에서
+빠지고 `else`로 간다. `else`가 없으면 `lock_timeout`(비-ok)으로 끝난다. `wait: 0`이면
+대기열에 서지 않는다.
+
+**교착(d-deadlock, DECISION B).** 대기를 표에 등록하는 같은 잠금 구간에서 대기 그래프를
+따라간다: 요청한 키 → 그 보유자 → 그 보유자 안에서 기다리는 블록의 키 → … 이 경로가
+요청자를 감싼 보유 블록으로 돌아오면 사이클이다. 그때 대기를 등록하지 않고, 기한이 지난
+대기와 같이 `else`로 간다(없으면 `lock_timeout`). 사이클 전용 outcome 이름은 두지 않는다.
+저널에 `resource_deadlock {cycle: [{key, holder}…]}`가 남는다. 식 이름으로 생긴 교착도 이
+검사가 잡는다. 이 검사는 mutex에만 있다. semaphore(acquire, .11.3)의 교착 탐지는
+claunch-az237.11.9의 범위다.
+
+**해제.**
+
+- **블록 이탈.** ok·비-ok·취소·`return`·런 중단·step out 모두 인스턴스가 사라지는 경로
+  (`_forget`)를 지나고, 그 트랜잭션의 save가 commit 직전에 표에서 지운다. 블록의 결과가
+  정해지면 블록 자신의 `on` 처리기보다 먼저 해제한다. 트랜잭션이 거절되면(예외) 해제도 쓰이지
+  않는다.
+- **쓰기 실패.** 표를 쓰지 못하면 런 상태에 `release_pending [{key, owner, instance,
+  error}]`이 남고 저널에 `resource_release_pending`이 남는다. 살아 있는 런은 다음 틱에서,
+  끝난 런은 클록이 그 slot을 지날 때(`runtime.retry_release_pending`) 다시 쓴다. 남아 있는
+  동안 런은 quiescent가 아니다.
+- **세션 종료(d-release).** 데몬 `exit_hooks`(`Cflow2Clock.session_exited` →
+  `end_sides`)가 그 세션이 드라이버인 보유와 대기를 지운다. failed로 끝난 기록은 지우지 않고,
+  사람이 그 기록을 kill·archive·remove할 때 `settle_hooks`(`session_settled`)로 지운다.
+  pause는 종료가 아니다. 대기열에서 빠진 대기는 그 런의 다음 틱에서 기한이 지난 대기와 같이
+  끝난다(`resource_timeout {lost: true}`).
+- **데몬 재기동.** 표는 파일로 남고 재기동 때 지우지 않는다. 클록의 첫 패스와 그 뒤 60 s마다
+  (`RESOURCE_RECHECK`) 보유자마다 소유 런을 다시 읽어, slot이 없거나 다른 런이거나 런이
+  끝났거나 그 인스턴스가 키를 기록하지 않으면 지운다. 대기자는 기동 뒤 300 s
+  (`WAITER_GRACE`, window의 `REATTACH_GRACE`와 같은 값)가 지난 패스부터 같은 검사를 받는다.
+  쓴 지 60 s(`FRESH`) 안 된 항목은 아직 commit되지 않은 트랜잭션의 것일 수 있어 건너뛴다.
+
+**강제 해제와 `lock_lost`**는 claunch-az237.11.5의 범위다. 세션 종료로 보유가 지워져도
+`do`는 계속 돈다.
+
+**컴파일 검사(설계 3.5).**
+
+| 검사 | 판정 |
+|---|---|
+| `wait` 없음 | 오류 |
+| `scope`가 네 값 밖 | 오류 |
+| 같은 정적 이름(같은 scope)의 mutex를 그 `do` 안에서 다시 잡음 | 오류 `mutex-reentry` |
+| par 분기, group의 `do`와 `member`가 정적 이름 둘 이상을 서로 다른 순서로 잡음 | 오류 `mutex-order` |
+| `name`이 식(`${...}`) | 경고 `mutex-dynamic-name` |
+
+중첩 검사는 어휘적 포함에만 걸린다. `else` 안이나 다른 par 분기의 같은 이름은 중첩이 아니다.
+동적 호출(invoke) callee 안의 mutex는 정적으로 보이지 않는다. 오류는 컴파일(`compile_text`)이
+거절하고, 같은 판정이 `claunch cflow2 check`에도 나온다. 강제 이동(2.11)의 대상은 mutex
+안에 둘 수 없다(이동이 키를 얻지 않는다).
+
+**표시.** status의 `waits`에 `{kind: resource, key, holder, position, granted, deadline}`이
+실린다. `position`은 1부터 센다. 저널 이벤트는 `resource_requested`, `resource_granted`,
+`resource_released`, `resource_timeout`, `resource_reentry`, `resource_deadlock`,
+`resource_release_pending`이다. 세션 레일 칩, Window 페이지 Resources 탭,
+`claunch cflow2 resources`는 claunch-az237.11.5의 범위다.
+
+**반영.** 엔진과 데몬 코드이므로 착지 뒤 사용자가 데몬을 재기동해야 반영된다.
+
 ## 3. IR
 
 IR은 JSON으로 직렬화되는 statechart다. 버전은 `ir_version`(현재 1)으로 표시한다.

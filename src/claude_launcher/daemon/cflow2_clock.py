@@ -95,6 +95,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .. import store
 from ..cflow2 import asks, executors, ir, runtime
+from ..cflow2 import resources as cresources
 from ..cflow2 import store as cstore
 from . import actors, cflow2_exec, cflow2_triggers, instance_manifest, paths, pools, session_fault
 from .session import STATUS_IDLE, delivery_wake
@@ -209,6 +210,11 @@ RECEIPT_SETTLE = 30.0
 #: files have not changed (:meth:`Cflow2Clock._still_quiet`): a safety net
 #: for a move :func:`..cflow2.runtime.quiescent` does not know about.
 HELD_RECHECK = 600.0
+#: Seconds between revalidations of the machine's resource table
+#: (:meth:`Cflow2Clock.resources_pass`): a holder whose run no longer holds
+#: its key -- the slot removed, the run ended without a pass of its own --
+#: is dropped within this.
+RESOURCE_RECHECK = 60.0
 #: Probe wall clock.
 PROBE_TIMEOUT = 60.0
 #: A collection watch probe's wall clock (docs 2.7, watch).
@@ -419,6 +425,16 @@ class Cflow2Clock:
         #: pass also settles restarts of the previous boot -- ticks every
         #: slot once.
         self._quiet: Dict[Tuple[str, str], Tuple[Any, float]] = {}
+        #: Sessions whose failed record a person settled (kill, archive,
+        #: remove -- ``SessionManager.settle_hooks``): what they hold in the
+        #: resource table is released at the next pass (docs 2.17.2).
+        self._settled: "collections.deque[str]" = collections.deque()
+        #: When this clock began, and when the resource table was last
+        #: revalidated (:meth:`resources_pass`). ``None``: not yet -- the
+        #: first pass after a start rechecks every holder.
+        self._started_at = time.time()
+        self._resources_checked: Optional[float] = None
+        self._resource_waiters_checked = False
 
     # -- lifecycle -------------------------------------------------------
     def start(self) -> None:
@@ -626,6 +642,51 @@ class Cflow2Clock:
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(wake.set)
 
+    def session_settled(self, session: Any) -> None:
+        """Settle hook (``SessionManager.settle_hooks``): a failed record a
+        person ended. Its exit kept its resource-table entries (a failed
+        session may come back); now they go, at the next pass."""
+        name = str(getattr(getattr(session, "sdef", None), "name", "") or "")
+        if name:
+            self._settled.append(name)
+
+    def _release_resources(self, name: str) -> None:
+        try:
+            dropped = cresources.release_session(name)
+        except cresources.TableError as exc:
+            log.warning("cflow2 clock could not release the resources of %r: %s", name, exc)
+            self._settled.append(name)  # tried again at the next pass
+            return
+        for key, entry in dropped:
+            log.info("cflow2 clock: session %s ended; released %s (%s)", name, key,
+                     entry.get("instance"))
+
+    def resources_pass(self, now: Optional[float] = None) -> None:
+        """The resource table after restarts and endings (docs 2.17.2):
+        settled failed records release theirs; holders whose run no longer
+        holds the key are dropped -- at the first pass after a start and every
+        :data:`RESOURCE_RECHECK` seconds; waiters likewise once
+        :data:`cresources.WAITER_GRACE` has passed since the start."""
+        while self._settled:
+            name = self._settled.popleft()
+            if self._live(name) is None:
+                self._release_resources(name)
+        clock_now = time.time() if now is None else float(now)
+        if self._resources_checked is not None \
+                and clock_now - self._resources_checked < RESOURCE_RECHECK:
+            return
+        self._resources_checked = clock_now
+        waiters = clock_now - self._started_at >= cresources.WAITER_GRACE
+        try:
+            dropped = cresources.revalidate(waiters=waiters)
+        except cresources.TableError as exc:
+            log.warning("cflow2 clock could not revalidate the resource table: %s", exc)
+            self._resources_checked = None
+            return
+        for key, entry in dropped:
+            log.info("cflow2 clock: released %s held by %s|%s (run gone)", key,
+                     entry.get("scope"), entry.get("instance"))
+
     def end_sides(self, now: Optional[float] = None) -> List[Tuple[str, str]]:
         """End what a session's exit leaves behind: its live side runs are
         aborted, and a run still standing at an end gate is finished.
@@ -653,6 +714,10 @@ class Cflow2Clock:
                 # sessions were only refused a restore.
                 log.info("cflow2 clock: %r failed; its run is left at its gate", name)
             else:
+                # what it holds or waits for in the resource table goes with
+                # it; a failed record keeps it until a person settles it
+                # (:meth:`session_settled`, docs 2.17.2)
+                self._release_resources(name)
                 self._end_run_at_gate(name, cwd, now=now)
             # An ending can settle a gate (the end gate above): the ended
             # session's run is compared once more, since no pass drives it now.
@@ -869,6 +934,7 @@ class Cflow2Clock:
             self._cwds = cwds
             self._beat(force=True)
             self.end_sides(now)
+            self.resources_pass(now)
             self._mark()
             for cwd in cwds:
                 for scope in cstore.list_scopes(cwd):
@@ -993,6 +1059,10 @@ class Cflow2Clock:
             self._driver_nudge_done.pop((cwd, scope), None)
             self._renudge_step.pop((cwd, scope), None)
             self._batch_told.pop((cwd, scope), None)
+            if first.get("release_pending"):
+                # a resource-table release its last save could not write
+                # (docs 2.17.2): a finished run has no tick of its own
+                runtime.retry_release_pending(cwd, scope, now)
             if (first.get("next_round") or {}).get("auto") and not self.stop.is_set():
                 started = runtime.start_next_round(cwd, scope, now)
                 if started:

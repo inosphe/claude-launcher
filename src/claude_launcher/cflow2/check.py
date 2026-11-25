@@ -190,6 +190,10 @@ def _possible_outcomes(node: ir.Node) -> Set[str]:
             outs.add(ir.OUTCOME_UNDECIDABLE)
         if node.type == ir.T_WAIT and node.get("until"):
             outs.add(OUTCOME_ABSENT)
+        if node.type == ir.T_MUTEX:
+            outs.add(ir.OUTCOME_LOCK_REENTRY)
+            if not node.get("else_child"):
+                outs.add(ir.OUTCOME_LOCK_TIMEOUT)
     return outs
 
 
@@ -441,6 +445,20 @@ class _Builder:
             for a in _atomics_under(chart, child):
                 for target in fire:
                     add(v(a), target)
+        elif t == ir.T_MUTEX:
+            # in -> the body (key held), or -> else / lock_timeout (the wait
+            # ran out, or would have closed a cycle), or -> lock_reentry
+            child, other = p["child"], p.get("else_child")
+            add(v(_in(nid)), v(_in(child)))
+            add(v(_out(child)), v(_done(nid)))
+            if other:
+                add(v(_in(nid)), v(_in(other)))
+                add(v(_out(other)), v(_done(nid)))
+            else:
+                for target in self.propagate(sp, nid, ir.OUTCOME_LOCK_TIMEOUT, skip_on=False):
+                    add(v(_in(nid)), target)
+            for target in self.propagate(sp, nid, ir.OUTCOME_LOCK_REENTRY, skip_on=False):
+                add(v(_in(nid)), target)
         elif t == ir.T_TRY:
             child, fin = p["child"], p.get("finally_child")
             after = v(_in(fin)) if fin else v(_done(nid))
@@ -705,10 +723,97 @@ def _input_checks(chart: ir.Chart) -> List[Finding]:
     return out
 
 
+def _mutex_ident(node: ir.Node) -> Optional[Tuple[str, str]]:
+    """``(scope, name)`` of a mutex whose name is fixed text; ``None`` for
+    a name that is an expression (``${...}``)."""
+    name = str(node.get("name") or "")
+    if "${" in name:
+        return None
+    return (str(node.get("scope") or "run"), name)
+
+
+def _mutex_pairs(chart: ir.Chart, root: str) -> Set[Tuple[Tuple[str, str], Tuple[str, str]]]:
+    """Static name pairs ``(outer, inner)`` the subtree at ``root`` takes in
+    that order: an inner mutex lexically inside an outer one's body."""
+    pairs: Set[Tuple[Tuple[str, str], Tuple[str, str]]] = set()
+
+    def walk(nid: str, held: Tuple[Tuple[str, str], ...]) -> None:
+        node = chart.node(nid)
+        inner = held
+        if node.type == ir.T_MUTEX:
+            ident = _mutex_ident(node)
+            if ident is not None:
+                pairs.update((h, ident) for h in held)
+                inner = held + (ident,)
+            for c in _kids(node, "child"):
+                walk(c, inner)
+            for c in chart.children(nid):
+                if c != node.get("child"):
+                    walk(c, held)
+            return
+        for c in chart.children(nid):
+            walk(c, held)
+
+    walk(root, ())
+    return pairs
+
+
+def _kids(node: ir.Node, key: str) -> List[str]:
+    v = node.get(key)
+    return [v] if isinstance(v, str) else []
+
+
+def _mutex_checks(chart: ir.Chart, nodes: List[ir.Node]) -> List[Finding]:
+    """docs 2.17.2 / design 3.5: a mutex waits a bounded time, does not take
+    a key its own body already holds, and parallel siblings take fixed
+    names in one order. An expression name is only a warning: the runtime
+    bounds it (wait) and finds a cycle when one forms."""
+    out: List[Finding] = []
+    for n in nodes:
+        if n.type != ir.T_MUTEX:
+            continue
+        if n.get("wait") is None:
+            out.append(Finding(ERROR, "mutex-unbounded", f"mutex {n.id} has no wait", n.id))
+        ident = _mutex_ident(n)
+        if ident is None:
+            out.append(Finding(WARNING, "mutex-dynamic-name",
+                               f"mutex {n.id} name {n.get('name')!r} is an expression: its order "
+                               f"against other locks is not checked before the run", n.id))
+            continue
+        cur = n.parent
+        below = n.id
+        while cur is not None:
+            parent = chart.node(cur)
+            if parent.type == ir.T_MUTEX and parent.get("child") == below \
+                    and _mutex_ident(parent) == ident:
+                out.append(Finding(ERROR, "mutex-reentry",
+                                   f"mutex {n.id} takes {ident[1]!r} ({ident[0]}) inside mutex "
+                                   f"{parent.id}, which already holds it", n.id))
+                break
+            below, cur = cur, parent.parent
+    for n in nodes:
+        if n.type == ir.T_PAR:
+            regions = [(str(k), c) for k, c in (n.get("branches") or {}).items()]
+        elif n.type == ir.T_GROUP:
+            regions = [(k, n.get(k)) for k in ("child", "member") if n.get(k)]
+        else:
+            continue
+        seen: Dict[Tuple[Tuple[str, str], Tuple[str, str]], str] = {}
+        for label, root in regions:
+            for a, b in sorted(_mutex_pairs(chart, root)):
+                if (b, a) in seen and seen[(b, a)] != label:
+                    out.append(Finding(ERROR, "mutex-order",
+                                       f"{n.type} {n.id}: {seen[(b, a)]} takes {b[1]!r} before "
+                                       f"{a[1]!r}, {label} takes them the other way round", n.id))
+                seen.setdefault((a, b), label)
+    return out
+
+
 def check(chart: ir.Chart) -> List[Finding]:
     out: List[Finding] = []
     nodes = list(chart.walk())
     tasks = [n for n in nodes if n.type == ir.T_TASK]
+    out.extend(_mutex_checks(chart, nodes))
 
     for n in nodes:
         if n.type == ir.T_LOOP:
