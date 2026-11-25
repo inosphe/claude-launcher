@@ -1020,6 +1020,14 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
         force = bool(args.get("force"))
         if force:
             runtime.authorize(cwd=cwd, scope=own, session=session)
+        # One live run per session across both engines (claunch-9hq34): a
+        # live v1 main run is this session's run, force or not. Not a start
+        # failure either -- the slot is not left runless, the v1 run holds it.
+        from .. import cflow_engines
+
+        other = cflow_engines.v1_live(cwd, cflow_engines.session_of(own))
+        if other is not None:
+            raise runtime.FlowError(cflow_engines.start_refusal(other, workflow))
         try:
             chart = runtime.load_definition(workflow, cwd)
             mesh = str(args.get("mesh") or "").strip()
@@ -1040,12 +1048,13 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
         if authority == runtime.CALLER_PARENT:
             # a parent reads its child's run to decide its gates; ticking it
             # would let the reader advance somebody else's run
-            return runtime.status(cwd=cwd, scope=scope, tick=False)
+            return _other_engine(runtime.status(cwd=cwd, scope=scope, tick=False),
+                                 cwd, scope)
         st = store.RunStore(cwd, scope)
         if st.exists() and st.load_state().get("status") in runtime.LIVE_STATUSES:
             return runtime.wait_tick(probe_runner=runtime.default_probe_runner,
                                      cwd=cwd, scope=scope)
-        return runtime.status(cwd=cwd, scope=scope)
+        return _other_engine(runtime.status(cwd=cwd, scope=scope), cwd, scope)
     if name == "flow_report":
         cwd, scope = _where(args)
         return runtime.report(
@@ -1266,6 +1275,20 @@ def _nudge(args: dict, session: str) -> Dict[str, Any]:
     except daemon_client.DaemonClientError as exc:
         raise runtime.FlowError(f"nudge not raised: {exc}") from None
     return flow_nudge.reply(result)
+
+
+def _other_engine(payload: Dict[str, Any], cwd: str, scope: Any) -> Dict[str, Any]:
+    """An idle ``flow_status`` names the session's live cflow v1 run instead
+    of advising ``flow_start`` (claunch-9hq34)."""
+    if not isinstance(payload, dict) or payload.get("status") != "idle":
+        return payload
+    from .. import cflow_engines
+
+    other = cflow_engines.v1_live(cwd, cflow_engines.session_of(
+        payload.get("scope") or scope or store.normalize_scope(None)))
+    if other is None:
+        return payload
+    return {**payload, "other_engine": other, "note": cflow_engines.idle_note(other)}
 
 
 def _start_failed(cwd: str, scope: str, session: str, workflow: str,

@@ -620,6 +620,21 @@ def inherited_mesh_name(parent: str, mesh_mgr) -> str:
     return found[1] if found else ""
 
 
+#: The engine line of the opening's "run assigned at creation" blocks
+#: (claunch-9hq34). A session's MCP server carries both engines' tools, and
+#: each engine's status used to read only its own runs: an agent that asked
+#: the other engine's status was told to start a run, and started a second.
+_ENGINE_LINE_V1 = (
+    "engine: cflow v1. The flow_* tools are cflow v2 and do not reach this "
+    "run; do not call flow_start -- this session already holds its run.\n"
+)
+_ENGINE_LINE_V2 = (
+    "engine: cflow v2. The cflow v1 tools (status, start, report, next, "
+    "select) do not reach this run; do not call 'start' -- this session "
+    "already holds its run.\n"
+)
+
+
 def preflight(
     body: dict,
     *,
@@ -1363,19 +1378,22 @@ async def arrange(plan: Plan, *, name: str, cwd: str, mesh_mgr,
                 "run (an open question's new-task option, or "
                 "flow_request_move to a force_target node) and stop until a "
                 "person answers.\n"
-                "---"
+                + _ENGINE_LINE_V2
+                + "---"
             )
         elif started.get("ok"):
             sections.append(
                 "---\n"
                 "# claunch cflow: run assigned at creation -- machine-generated\n"
-                f"workflow: {plan.workflow}\n"
+                f"workflow: {plan.workflow} (cflow v1)\n"
                 f"scope: {started.get('scope')}\n"
                 + (f"context: {plan.context}\n" if plan.context else "")
                 + "protocol: this run is yours to drive. Follow /cflow — call "
-                "the cflow 'status' tool to see where it stands, then "
-                "continue from there.\n"
-                "---"
+                "the cflow 'status' tool (the MCP tool named 'status', not "
+                "flow_status) to see where it stands, then continue from "
+                "there with 'report', 'next' and 'select'.\n"
+                + _ENGINE_LINE_V1
+                + "---"
             )
         else:
             # Say so in the terminal too. A run that failed to start is

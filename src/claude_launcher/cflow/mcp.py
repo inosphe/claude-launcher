@@ -41,7 +41,7 @@ import os
 import threading
 from typing import Dict, Optional
 
-from .. import mcp_rpc
+from .. import cflow_engines, mcp_rpc
 from . import engine, model, state as state_mod
 
 # Sent both at initialization and with each tool, since permission reviewers
@@ -804,6 +804,13 @@ def _call_tool(name: str, args: dict) -> dict:
     run = _run_arg(name, args)
     _check_fence(name, run)
     v2_landing = _v2_landing(run) if name == "landing_queue" else None
+    if name == "start" and not run:
+        # One live run per session across both engines (claunch-9hq34).
+        other = cflow_engines.v2_live(None, _session())
+        if other is not None:
+            raise engine.CflowError(
+                cflow_engines.start_refusal(other, str(args.get("workflow") or ""))
+            )
     if name == "start":
         inputs = args.get("inputs")
         if inputs is not None and not isinstance(inputs, dict):
@@ -828,6 +835,12 @@ def _call_tool(name: str, args: dict) -> dict:
         )
     elif name == "status":
         payload = engine.status(run=run)
+        if not run and payload.get("status") == "idle":
+            # The v2 engine's live run is this session's run (claunch-9hq34).
+            other = cflow_engines.v2_live(None, _session())
+            if other is not None:
+                payload["other_engine"] = other
+                payload["note"] = cflow_engines.idle_note(other)
     elif name == "landing_queue" and v2_landing is not None:
         payload = _landing_queue_v2(v2_landing, args)
     elif name == "landing_queue":
