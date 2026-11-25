@@ -82,4 +82,9 @@ markers = [
     # with -m "not slow_tail"; the full sweep (T2) has no -m and runs it all.
     # See CLAUDE.md, "테스트 계층".
     "slow_tail: the slow tail left to the full sweep; set by conftest",
+    # tests/conftest.py's disk_sync_off turns SQLite synchronous and os.fsync
+    # off for every test (claunch-brr7b). A test that checks durability itself
+    # (the pragma values, fsync calls, crash recovery) carries this marker and
+    # runs with the real flushes. Not a tier marker: it selects nothing.
+    "durable_disk: keeps real SQLite synchronous and os.fsync flushes for this test",
 ]

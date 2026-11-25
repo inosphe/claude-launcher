@@ -10,6 +10,10 @@ import pytest
 
 from claude_launcher.cflow2 import checkpoint, frontend, ir, runtime, store
 
+# The checkpoint's durability is what this module tests (pragma values, fsync
+# failures, crash boundaries): keep the real flushes (tests/_no_disk_sync.py).
+pytestmark = pytest.mark.durable_disk
+
 
 @pytest.fixture
 def run_store(tmp_path, monkeypatch):
