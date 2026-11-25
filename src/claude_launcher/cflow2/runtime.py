@@ -1957,6 +1957,7 @@ def _complete(r: Run, iid: str, outcome: str, value: Any, handled: bool = False)
         own = value
         outcome, value = _ensures(r, iid, node, outcome, value)
         r.state["result"][key] = {"outcome": outcome, "value": value}
+        _count_agent_landing_nudge(r, node, outcome, value)
         for sid in _result_scopes(r, inst.get("parent")):
             r.inst[sid].setdefault("results", {})[key] = {"outcome": outcome, "value": value}
         if node.bind and not (node.type == ir.T_INVOKE and node.get("async")):
@@ -11231,10 +11232,33 @@ def _push_data_keys(push: Dict[str, Any]) -> List[str]:
     return sorted(keys)
 
 
-#: State key: how many daemon reminders (trigger ``landing-nudge``) each
+#: State key: how many nudges (the agent's queued ``landing-nudge`` reports and
+#: the daemon's reminders, trigger ``landing-nudge``) each
 #: landing request has had, by its ``landing_request.trigger_id``
 #: (claunch-az237.16).
 LANDING_NUDGES = "landing_nudges"
+
+#: The agent task that sends a landing request's nudges itself
+#: (improv-worker-v2 ``landing-nudge``).
+LANDING_NUDGE_LABEL = "landing-nudge"
+
+
+def _count_agent_landing_nudge(r: "Run", node: ir.Node, outcome: str, value: Any) -> None:
+    """The agent's own ``landing-nudge`` task reported a nudge that reached the
+    request's queue (``route: queued``): count it in :data:`LANDING_NUDGES`
+    under the same request, so the daemon's next reminder numbers itself
+    after it -- the first daemon reminder is the 2nd nudge of that request,
+    not the 1st (claunch-az237.16.2). Called once per completion of the
+    instance; a repeated report of the same instance is refused before it
+    gets here, so nothing is counted twice."""
+    if (node.label or "") != LANDING_NUDGE_LABEL or outcome != ir.OUTCOME_OK:
+        return
+    if not isinstance(value, dict) or value.get("route") != "queued":
+        return
+    req = r.state.get("landing_request") or {}
+    key = str(req.get("trigger_id") or "")
+    nudges = r.state.setdefault(LANDING_NUDGES, {})
+    nudges[key] = int(nudges.get(key) or 0) + 1
 
 
 def _queue_triggers(r: "Run", iid: str, node: ir.Node, at: str,
