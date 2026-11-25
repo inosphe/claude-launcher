@@ -88,7 +88,7 @@
   /* answered (claunch-5cijd.27 SCOPE ADD): the same colour, dimmed, kept
      in the list and out of its count */
   #ap-waits li[data-done] { opacity: 0.55; }
-  #ap-waits li[data-done] .w-done { color: var(--mine); font-size: 11px; }
+  #ap-waits li[data-done] .w-done { color: var(--mine); font-size: 11px; white-space: nowrap; }
   .w-title { color: var(--muted); font-size: 12px; }
   .empty { padding: 24px 16px; color: var(--muted); }
   @container (max-width: 900px) {

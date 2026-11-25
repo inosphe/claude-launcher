@@ -665,6 +665,7 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
         title: e.querySelector(".w-title").textContent, thread: e.querySelector(".w-thread")?.textContent || null,
         older: !!e.closest("li.older"), done: e.dataset.done === "1",
         doneText: e.querySelector(".w-done")?.textContent || null, opacity: Number(getComputedStyle(e).opacity),
+        doneLines: e.querySelector(".w-done")?.getClientRects().length || 0,
         hrefs: [...e.querySelectorAll("a.tip-link")].map((a) => a.getAttribute("href")) })));
       const mine = li.filter((w) => w.dir === "mine" && !w.done);
       // the answered one stays, dimmed, with how long its answer took
@@ -672,6 +673,8 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
       assert.deepEqual(done.map((w) => [w.session, w.title, w.thread, w.older, w.doneText]),
         [["a", "답을 받은 메시지", "작업 스레드", false, "답 받음 · 25분"]], `the answered message: ${JSON.stringify(done)}`);
       assert.ok(done[0].opacity < 0.7 && mine[0].opacity === 1, "the answered message is dimmed, the waiting one is not");
+      // a narrow list wrapped it mid-word (「답 받 / 음 · 0분」, the live capture)
+      assert.equal(done[0].doneLines, 1, "the answered label stays on one line");
       assert.ok(done[0].hrefs.some((h) => h.endsWith("#/s/a?pane=threads&item=th-9")), "it leads to its thread too");
       assert.deepEqual(mine.map((w) => [w.session, w.title, w.thread, w.older]),
         [["a", "사용자가 쓴 메시지 앞부분", "작업 스레드", false], ["a", "이틀 전 메시지", "옛 스레드", true]],
