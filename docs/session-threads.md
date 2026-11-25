@@ -158,8 +158,9 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 
 ### 미답변 ask 모아 보기 — 패널의 ask 탭 (claunch-6djkn)
 
-`GET /api/threads?session=` 응답과 MCP `thread_list`는 `asks`를 싣는다: 그 세션의 미답변·미철회 ask를
-오래된 순으로 한 줄씩(`thread`·`title`·`status`·`seq`·`id`·`at`·`type`·`choices`·`gate`·`text`) 담는다. 술어는
+`GET /api/threads?session=` 응답과 MCP `thread_list`는 `asks`를 싣는다: 그 세션의 미답변·미철회 ask 가운데
+**런이 더 기다리지 않는 게이트 ask를 뺀** 것을 오래된 순으로 한 줄씩(`thread`·`title`·`status`·`seq`·`id`·`at`·`type`·`choices`·`gate`·`text`) 담는다
+(claunch-8aw16.1 — 사용자: 처리 완료된 쓰레드가 「답변 대기」에 보이지 않아야 한다). 술어는
 `open_asks`가 세는 것과 같으므로, 목록의 길이가 `MAX_OPEN_ASKS`(50)가 세는 수와 같다 — ask를 더 올릴
 수 없는 세션은 슬롯을 잡고 있는 카드를 이 목록에서 그대로 본다.
 
@@ -167,7 +168,10 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 칩, 시각, 본문 한 줄)를 고른다. 카드를 누르면 그 쓰레드를 열고, 대화는 끝에서부터 읽히므로 ask가 첫
 페이지보다 오래됐으면 앞 페이지를 더 읽어 그 메시지까지 내려간 뒤 잠깐 강조한다(`.th-jump-hit`).
 게이트 카드의 상태는 이 목록에서 주석하지 않는다 — 패널이 3초마다 읽는 응답이라 scope마다 런 상태를
-읽는 비용이 크고, 카드를 열면 그 쓰레드의 게이트 카드가 상태를 보여 준다.
+읽는 비용이 크고, 카드를 열면 그 쓰레드의 게이트 카드가 상태를 보여 준다. 다만 **닫힌 게이트 ask를
+목록과 개수에서 빼는 데는 그 판정이 필요해서**(claunch-8aw16.1) 서버가 후보(게이트가 붙은 미답변 ask)만
+모아 `(cwd, scope)` 쌍마다 런 상태를 한 번씩 읽고(`daemon/thread_gates.py`의 `states_of`) 닫힌 것을
+뺀다. 런을 읽지 못한 게이트는 「닫혔다」로 세지 않는다 — 판정할 수 없으면 그 ask는 목록에 남는다.
 
 카드는 **답변 컨트롤**을 직접 싣는다(claunch-6djkn.2): 선택지 버튼·텍스트 입력·「질문 취소」가 카드
 안에 있고, 답은 말풍선과 같은 `POST /api/threads/<id>/asks/<seq>/answer`·`/withdraw`로 간다. 선택지
@@ -183,7 +187,7 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
 
 | 축 | 값 |
 |---|---|
-| 서버 | `GET /api/threads/index`의 스레드 행이 `open_asks`(수), `open_ask_seq`·`open_ask_id`(가장 오래된 미답변 ask)를 싣는다. 술어는 패널의 `asks`와 같다(답변 없음·철회 없음, `author = 'agent'`) |
+| 서버 | `GET /api/threads/index`의 스레드 행이 `open_asks`(수), `open_ask_seq`·`open_ask_id`(가장 오래된 미답변 ask)를 싣는다. 술어는 패널의 `asks`와 같다(답변 없음·철회 없음, `author = 'agent'`, 닫힌 게이트 ask 제외 — claunch-8aw16.1) |
 | 화면 | 목록 행(`.thh-rowsub`)과 대화 머리글에 `.thh-ask-open` 칩「답변 대기 N」 |
 | 이동 | 칩을 누르면 그 쓰레드를 열고 위 페이지를 최대 20번 읽어 가장 오래된 미답변 ask 카드로 내려간 뒤 잠깐 강조한다(`.th-jump-hit`). 패널의 `jumpToAsk`와 같은 한도다 |
 | 답변 | ask 카드가 답변 컨트롤(선택지·텍스트·질문 취소)을 직접 싣고, `POST /api/threads/<id>/asks/<seq>/answer`·`/withdraw`로 답한 뒤 그 스레드를 다시 읽는다(claunch-6djkn.2 — 사용자가 두 화면 모두에서 답하기로 결정). 게이트 ask는 읽을 때 붙는 런의 선택지로 같은 컨트롤을 그린다 |
