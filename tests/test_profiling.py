@@ -30,6 +30,7 @@ import subprocess
 import sys
 import time
 import types
+from pathlib import Path
 
 import pytest
 
@@ -96,12 +97,16 @@ def test_find_py_spy_falls_back_to_the_pip_user_bin(home, monkeypatch, tmp_path)
     # list finds nothing under it (the system paths are not this test's).
     monkeypatch.setattr(profiling.shutil, "which", lambda name: None)
     monkeypatch.setenv("HOME", str(tmp_path))
+    # os.path.expanduser reads USERPROFILE on Windows, HOME elsewhere.
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     assert profiling.find_py_spy() in (None, "/usr/local/bin/py-spy", "/usr/bin/py-spy")
     local = tmp_path / ".local" / "bin" / "py-spy"
     local.parent.mkdir(parents=True)
     local.write_text("#!/bin/sh\n")
     local.chmod(0o755)
-    assert profiling.find_py_spy() == str(local)
+    # expanduser keeps the "/" of "~/.local/bin" after a "\\" home on
+    # Windows, so the path is compared, not the string.
+    assert Path(profiling.find_py_spy()) == local
 
 
 def test_the_launcher_attaches_by_pid_instead_of_wrapping_the_daemon(monkeypatch):
@@ -184,6 +189,9 @@ def test_a_profiled_spawn_marks_the_child_and_leaves_its_argv_alone(home, monkey
     launch relationship is what decides whether the daemon survives the end
     of its own capture.
     """
+    # The spawn's own logic, on every host: availability() refuses off Linux
+    # before the marker is set (test_profiling_is_linux_only measures that).
+    monkeypatch.setattr(profiling, "availability", lambda: (True, ""))
     monkeypatch.setattr(profiling, "find_py_spy", lambda: "/opt/py-spy")
     recorded = _record_spawn(monkeypatch)
     daemon_client.spawn_daemon(reason="test", profiling=True)
@@ -202,6 +210,9 @@ def test_a_plain_spawn_is_not_wrapped_and_carries_no_marker(home, monkeypatch):
 
 
 def test_a_profiled_spawn_still_scrubs_the_session_identity(home, monkeypatch):
+    # The spawn's own logic, on every host: availability() refuses off Linux
+    # before the marker is set (test_profiling_is_linux_only measures that).
+    monkeypatch.setattr(profiling, "availability", lambda: (True, ""))
     monkeypatch.setattr(profiling, "find_py_spy", lambda: "/opt/py-spy")
     recorded = _record_spawn(monkeypatch)
     monkeypatch.setenv("CLAUNCH_SESSION", "s1")

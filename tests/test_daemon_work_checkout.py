@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -823,6 +824,8 @@ def test_a_tilde_reason_names_the_same_repository(repo, tmp_path, monkeypatch):
     origin.mkdir()
     _git(origin, "init", "-q")
     monkeypatch.setenv("HOME", str(selected.parent))
+    # os.path.expanduser reads USERPROFILE on Windows, HOME elsewhere.
+    monkeypatch.setenv("USERPROFILE", str(selected.parent))
     state = {
         "status": "running",
         "data": {"workspace_move": {"repository": str(selected), "worktree": str(tree),
@@ -830,7 +833,10 @@ def test_a_tilde_reason_names_the_same_repository(repo, tmp_path, monkeypatch):
         "result": {"workspace-gate": {"value": {
             "by": "user", "decision": "new-worktree", "reason": f"  ~/{selected.name} "}}},
     }
-    assert work_checkout.selected_repository(f"~/{selected.name}") == str(selected)
+    # expanduser keeps the "/" of "~/<name>" after a "\\" home on Windows;
+    # the move compares repositories by git common dir, not by spelling.
+    assert (os.path.normpath(work_checkout.selected_repository(f"~/{selected.name}"))
+            == os.path.normpath(str(selected)))
     assert work_checkout.approved_move(state, str(origin)) == str(tree)
     # a relative path is still not a repository the person named
     state["result"]["workspace-gate"]["value"]["reason"] = selected.name

@@ -64,6 +64,14 @@ def _rows(tmp_path: Path) -> list:
     return [json.loads(line) for line in text.splitlines() if line]
 
 
+def _row_names(tmp_path: Path) -> set:
+    """History path names, or an empty set while the file is being replaced."""
+    try:
+        return {Path(r["path"]).name for r in _rows(tmp_path)}
+    except (OSError, ValueError):
+        return set()
+
+
 def _session(name: str) -> SimpleNamespace:
     return SimpleNamespace(sdef=SimpleNamespace(name=name))
 
@@ -919,7 +927,10 @@ def test_exits_queue_while_a_pass_holds_the_lock_and_use_no_pool_thread(tmp_path
         assert reaper._worker is not None and reaper._worker.name == "basetemp-reaper"
 
     assert _until(lambda: not any(t.exists() for t in trees))
-    assert {Path(r["path"]).name for r in _rows(tmp_path)} == {t.name for t in trees}
+    # reap() appends a batch's rows after its last rmtree (basetemp_reaper.
+    # reap), so the trees are gone a moment before the history says so.
+    want = {t.name for t in trees}
+    assert _until(lambda: _row_names(tmp_path) == want), _row_names(tmp_path)
 
 
 def test_queued_exits_fold_into_one_pass_and_passes_never_overlap(tmp_path, monkeypatch):

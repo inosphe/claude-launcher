@@ -20,6 +20,7 @@ D8 merge_ready takes a train prefix as the candidate's preview once the
 
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
 import sys
@@ -59,9 +60,22 @@ def repo(tmp_path):
     return r
 
 
+def _shell(argv):
+    """``argv`` as a command line for the shell the tool hands it to.
+
+    preview_land runs ``--measure-cmd`` with ``shell=True``: ``/bin/sh`` on
+    POSIX, ``cmd.exe`` on Windows. cmd does not read POSIX single quotes, so
+    ``shlex.join`` split ``-c 'open(...)'`` into words there and Python saw a
+    stray ``'`` (SyntaxError, exit 1 for every measurement).
+    """
+    if os.name == "nt":
+        return subprocess.list2cmdline(argv)
+    return shlex.join(argv)
+
+
 # `true` / `false` are not on every host's PATH (the sweep's Windows process has none).
-PASS = shlex.join([Path(sys.executable).as_posix(), "-c", "pass"])
-FAIL = shlex.join([Path(sys.executable).as_posix(), "-c", "raise SystemExit(1)"])
+PASS = _shell([Path(sys.executable).as_posix(), "-c", "pass"])
+FAIL = _shell([Path(sys.executable).as_posix(), "-c", "raise SystemExit(1)"])
 
 
 def run_preview(repo, scratch, branch, measure=PASS, base="master"):
@@ -124,7 +138,7 @@ def counting(tmp_path, body=""):
     """A measure command that logs each run, optionally failing on ``body``."""
     log = tmp_path / "runs.log"
     code = f"open({str(log)!r}, 'a').write('x'); " + (body or "pass")
-    return log, shlex.join([Path(sys.executable).as_posix(), "-c", code])
+    return log, _shell([Path(sys.executable).as_posix(), "-c", code])
 
 
 def test_a_bundle_is_measured_once_and_each_candidate_gets_its_own_ref(repo, tmp_path):
@@ -216,7 +230,7 @@ def test_worktree_measures_the_uncommitted_work_on_the_base_and_writes_no_ref(re
     git(repo, "switch", "-q", "a")                        # the branch is behind
     (repo / "a.txt").write_text("a uncommitted\n")       # tracked, modified
     (repo / "new.txt").write_text("untracked\n")         # untracked, not ignored
-    probe = shlex.join([Path(sys.executable).as_posix(), "-c",
+    probe = _shell([Path(sys.executable).as_posix(), "-c",
                         "import pathlib,sys; ok = pathlib.Path('m.txt').exists() and "
                         "pathlib.Path('new.txt').exists() and "
                         "pathlib.Path('a.txt').read_text() == 'a uncommitted\\n'; "
@@ -281,7 +295,7 @@ def listing(tmp_path, body=""):
     code = (f"import os; open({str(log)!r}, 'a').write("
             f"','.join(sorted(f for f in os.listdir('.') if f.endswith('.txt'))) + '\\n'); "
             + (body or "pass"))
-    return log, shlex.join([Path(sys.executable).as_posix(), "-c", code])
+    return log, _shell([Path(sys.executable).as_posix(), "-c", code])
 
 
 def branch(repo, name, path, text):
@@ -413,7 +427,7 @@ def test_a_measurement_a_person_skipped_leaves_the_ref_and_names_the_verdict(rep
         " 'exit_code': 0, 'counts': {}, 'ran': False, 'human_verdict': {'verdict': 'skip',"
         " 'by': 'user (web)', 'at': 'now', 'reason': ''}}))\n",
         encoding="utf-8")
-    measure = shlex.join([Path(sys.executable).as_posix(), script.as_posix()])
+    measure = _shell([Path(sys.executable).as_posix(), script.as_posix()])
     done = run_preview(repo, tmp_path / "scratch", "a", measure=measure)
     assert done.returncode == 0, done.stdout + done.stderr
     git(repo, "rev-parse", "refs/claunch/preview/a")

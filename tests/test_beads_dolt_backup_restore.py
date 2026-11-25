@@ -27,7 +27,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from _dolt_reaper import ServerReaper
+from _dolt_reaper import ServerReaper, kill_servers, server_pids
 
 from claude_launcher import beads_service
 
@@ -73,6 +73,9 @@ def _env(home: Path, port: int) -> dict:
         cfg.write_text("")
     return {
         "HOME": str(home),
+        # Windows resolves ``~`` from USERPROFILE, not HOME: without this bd
+        # reads the machine's ~/.beads/shared-server (its real server on 3308).
+        "USERPROFILE": str(home),
         "BEADS_SHARED_SERVER_DIR": str(home / ".beads" / "shared-server"),
         "BEADS_DOLT_PORT": str(port),
         "BD_NON_INTERACTIVE": "1",
@@ -105,9 +108,68 @@ def _child_env(env: dict) -> dict:
 
 
 def _run(argv, cwd, env, timeout=300):
+    # bd and dolt write UTF-8; the locale codec (cp949 on a Korean Windows)
+    # fails in the reader thread and leaves stdout as None.
     p = subprocess.run(argv, cwd=cwd, env=_child_env(env),
-                       capture_output=True, text=True, timeout=timeout)
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=timeout)
     return p.returncode, p.stdout, p.stderr
+
+
+def _stop_server(rig) -> None:
+    """The runbook's step 1: the server is down before its data dir moves.
+
+    On POSIX a running sql-server does not stop ``mv``/``rm`` of its files, so
+    skipping this step went unnoticed; on Windows the server's open handles
+    refuse the move (WinError 32) and leave ``rmtree`` half done. Only the
+    fixture's own server is stopped: ``kill_servers`` matches the config path
+    under the throwaway home, never the machine's shared server. bd starts it
+    again on the next command.
+    """
+    import time
+    shared = rig["home"] / ".beads" / "shared-server"
+    killed = kill_servers(shared)
+    assert killed, "the fixture's dolt server was not found to stop"
+    if os.name == "nt":
+        # No /proc: server_pids reads the pid file, which outlives the
+        # process. Wait on the process handle instead.
+        for pid in killed:
+            assert _wait_exit_nt(pid, 30.0), f"dolt server {pid} did not exit"
+        return
+    deadline = time.monotonic() + 30
+    while server_pids(shared) and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert not server_pids(shared), "the fixture's dolt server did not exit"
+
+
+def _wait_exit_nt(pid: int, timeout: float) -> bool:
+    import ctypes
+    synchronize = 0x00100000
+    k32 = ctypes.windll.kernel32
+    handle = k32.OpenProcess(synchronize, False, pid)
+    if not handle:
+        return True          # already gone
+    try:
+        return k32.WaitForSingleObject(handle, int(timeout * 1000)) == 0
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _clear_readonly(func, path, _exc) -> None:
+    """``rmtree`` hook: git writes its objects read-only, which Windows
+    refuses to unlink (WinError 5) until the bit is cleared."""
+    import stat
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def _url(path: Path) -> str:
+    """A ``file://`` URL dolt can parse on every OS.
+
+    ``f"file://{path}"`` is ``file://C:\t\...`` on Windows, which dolt reads
+    as host ``C`` and port ``\t\...`` and refuses ("invalid port").
+    """
+    return Path(path).as_uri()
 
 
 def _axes(export_jsonl: Path) -> dict:
@@ -209,7 +271,7 @@ def test_register_write_push_carries_the_four_axes(backup_rig):
     assert "on" in out, out
 
     rc, out, err = _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                                     f"file://{rig['remote']}"],
+                                     _url(rig['remote'])],
                         rig["root"], rig["env"])
     assert rc == 0, err
     rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
@@ -231,7 +293,7 @@ def test_obstacle_1_board_dot_beads_deletion_does_not_delete_the_data(backup_rig
     """
     rig = backup_rig
     _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+                      _url(rig['remote'])], rig["root"], rig["env"])
     _run(rig["db"] + ["dolt", "push", "--no-adopt", "--remote", "origin"],
          rig["root"], rig["env"])
 
@@ -258,7 +320,7 @@ def test_obstacle_2_dropping_the_database_alone_leaves_a_stale_cache(backup_rig)
     """
     rig = backup_rig
     _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+                      _url(rig['remote'])], rig["root"], rig["env"])
     _run(rig["db"] + ["dolt", "push", "--no-adopt", "--remote", "origin"],
          rig["root"], rig["env"])
 
@@ -301,7 +363,7 @@ def test_obstacle_3_clearing_the_data_root_clones_but_reads_empty(backup_rig):
     rig = backup_rig
     before = _export(rig, "before.jsonl")
     _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+                      _url(rig['remote'])], rig["root"], rig["env"])
     rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
                                      "--remote", "origin"],
                         rig["root"], rig["env"])
@@ -434,14 +496,14 @@ def test_obstacle_3_answer_the_dolt_cli_reads_the_SAME_ref_fine(backup_rig):
     rig = backup_rig
     before = _export(rig, "before.jsonl")
     _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+                      _url(rig['remote'])], rig["root"], rig["env"])
     rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
                                      "--remote", "origin"],
                         rig["root"], rig["env"])
     assert rc == 0, (out, err)
 
     clone_dir = rig["root"].parent / "dolt-clone"
-    rc, out, err = _dolt("clone", f"file://{rig['remote']}",
+    rc, out, err = _dolt("clone", _url(rig['remote']),
                          str(clone_dir), cwd=rig["root"], env=rig["env"])
     assert rc == 0, (out, err)
 
@@ -474,7 +536,7 @@ def test_obstacle_3_answer_cli_clone_lands_where_the_server_expects(backup_rig):
     rig = backup_rig
     before = _export(rig, "before.jsonl")
     _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+                      _url(rig['remote'])], rig["root"], rig["env"])
     rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
                                      "--remote", "origin"],
                         rig["root"], rig["env"])
@@ -485,8 +547,9 @@ def test_obstacle_3_answer_cli_clone_lands_where_the_server_expects(backup_rig):
     assert server_db.exists(), "the server's data dir is not where expected"
 
     import shutil
-    shutil.rmtree(server_db, ignore_errors=True)
-    rc, out, err = _dolt("clone", f"file://{rig['remote']}", str(server_db),
+    _stop_server(rig)
+    shutil.rmtree(server_db, onerror=_clear_readonly)
+    rc, out, err = _dolt("clone", _url(rig['remote']), str(server_db),
                          cwd=rig["root"], env=rig["env"])
     assert rc == 0, (out, err)
 
@@ -651,7 +714,7 @@ def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
     rig = backup_rig
     before = _export(rig, "doc-before.jsonl")
     rc, out, err = _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                                     f"file://{rig['remote']}"],
+                                     _url(rig['remote'])],
                         rig["root"], rig["env"])
     assert rc == 0, (out, err)
     rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
@@ -665,15 +728,23 @@ def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
 
     # Step 2 is mv, not rm -- the runbook promises the aside copy survives.
     kept = data_root / "rb.before-restore-test"
+    _stop_server(rig)
     server_db.rename(kept)
     assert kept.exists(), "the aside copy must survive; the runbook says mv"
 
     # Fill the document's placeholders and run ITS command, unaltered.
-    script = command.replace("file://<repo>.git", f"file://{rig['remote']}")
-    script = script.replace("$SHARED/<db>", str(server_db))
+    script = command.replace("file://<repo>.git", _url(rig['remote']))
+    script = script.replace("$SHARED/<db>", server_db.as_posix())
     assert "<" not in script, (
         f"a placeholder the test does not know survived: {script!r}")
-    rc, out, err = _run(["bash", "-lc", script], rig["root"], rig["env"])
+    # The bash on PATH, resolved here: Windows' CreateProcess looks in
+    # System32 before PATH, and System32\bash.exe is WSL's, whose PATH has no
+    # ``dolt`` (exit 127) and whose paths are not this checkout's.
+    import shutil
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not installed here")
+    rc, out, err = _run([bash, "-lc", script], rig["root"], rig["env"])
     assert rc == 0, (
         f"the runbook's own command failed: {script}\n{out}\n{err}")
 
