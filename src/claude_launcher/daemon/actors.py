@@ -35,8 +35,8 @@ mesh link routes).
 
 from __future__ import annotations
 
-import os
 from typing import Any, Mapping, Optional
+from claude_launcher import request_context
 
 HEADER = "X-Claunch-Actor"
 
@@ -102,7 +102,7 @@ def header_value(kind: str, name: Optional[str] = None) -> str:
 def env_header(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
     """What ``daemon_client`` declares by default: the managed session whose
     shell this is, or nothing (a person's own shell)."""
-    session = ((env if env is not None else os.environ).get("CLAUNCH_SESSION") or "").strip()
+    session = ((env if env is not None else request_context.environ_view()).get("CLAUNCH_SESSION") or "").strip()
     return header_value(AGENT, session) if session else None
 
 

@@ -12,10 +12,10 @@ claunch-vgzxn).
 from __future__ import annotations
 
 import json
-import os
 import urllib.parse
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 _ID = {"id": {"type": "string", "description": "draft id (wd-xxxxxxxx)"}}
 _REV = {"revision": {"type": "integer", "description": "the draft's revision as you last read it"}}
@@ -83,7 +83,7 @@ def _client():
 
 
 def _session() -> str:
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise WrapupMcpError("no $CLAUNCH_SESSION -- wrap-up drafts only work inside a managed claunch session")
     return session

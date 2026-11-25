@@ -8,10 +8,10 @@ the rest with the reason.
 
 from __future__ import annotations
 
-import os
 from urllib.parse import quote, urlencode
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 INSTRUCTIONS = """\
 Watching other sessions' runs (runs/subscribe family): follow another
@@ -114,7 +114,7 @@ class CflowWatchMcpError(Exception):
 
 
 def _client():
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise CflowWatchMcpError("cflow watch tools require a managed CLAUNCH_SESSION")
     client, why = daemon_client.connect_with_diagnosis()

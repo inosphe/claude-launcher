@@ -106,6 +106,7 @@ from . import collections as col_mod
 from . import question as q_mod
 from . import resources as res_mod
 from .inputs import RULES_HEADER
+from claude_launcher import request_context
 
 ST_RUNNING = "running"
 ST_WAITING = "waiting_approval"
@@ -3134,7 +3135,7 @@ def default_driver(scope: Optional[str] = None) -> str:
     For a starter that is a session (its MCP server, its CLI). A process that
     starts runs for others -- the daemon -- passes :func:`scope_driver`
     instead: its environment names no caller (claunch-2yiij)."""
-    env = os.environ.get(store_mod.SESSION_ENV, "").strip()
+    env = request_context.getenv(store_mod.SESSION_ENV, "").strip()
     if env:
         return env
     return scope_driver(scope)
@@ -3428,7 +3429,7 @@ def _receipt_ok(r: Run, path: Path) -> bool:
     except (OSError, ValueError):
         return False
     roots = [r.store.receipts_dir]
-    scratch = os.environ.get("CLAUNCH_SCRATCH", "").strip()
+    scratch = request_context.getenv("CLAUNCH_SCRATCH", "").strip()
     if scratch:
         roots.append(Path(scratch))
     for root in roots:
@@ -3513,7 +3514,7 @@ def verify_env(r: Run, iid: str, node: Optional[ir.Node] = None,
     it out for the v1 verify and the v2 probe; this is the same rule for
     cflow2's verify, which was the one caller left out (claunch-v3d4i)."""
     node = node or r.node_of(iid)
-    env = dict(os.environ)
+    env = request_context.environ()
     # The import stays inside the function, the way this module's other
     # daemon reaches do (:func:`default_probe_runner`): importing it at
     # module scope would make every ``cflow2`` user pay for a daemon module
@@ -3593,7 +3594,7 @@ def shell_command(command: Any) -> Tuple[Any, bool]:
     """
     if not isinstance(command, str):
         return command, False
-    override = (os.environ.get(SHELL_ENV) or "").strip()
+    override = (os.environ.get(SHELL_ENV) or "").strip()  # mcp-env: process-global verify shell override, one value per process
     if override.lower() in _PLATFORM_SHELLS:
         return command, True
     if override:
@@ -7303,7 +7304,7 @@ def default_probe_runner(probe: Any, cwd: str, timeout: float = 60.0,
         run_probe = None
     if run_probe is not None:
         return run_probe(probe, cwd, timeout, env=env)
-    full = dict(os.environ)
+    full = request_context.environ()
     full.update(env or {})
     cmd = expand_argv(probe, full) if isinstance(probe, list) else str(probe)
     cmd, shell = shell_command(cmd)
@@ -8687,7 +8688,7 @@ def resolve_caps(profile: Optional[str] = None, harness: Optional[str] = None) -
     from .. import config
 
     if not profile:
-        cfg = os.environ.get("CLAUDE_CONFIG_DIR")
+        cfg = request_context.getenv("CLAUDE_CONFIG_DIR")
         if cfg:
             try:
                 p = Path(cfg).resolve()

@@ -11,10 +11,10 @@ against a question that moved is refused with the current question.
 from __future__ import annotations
 
 import json
-import os
 import urllib.parse
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 INSTRUCTIONS = """\
 Session QA (qa_* tools): ask the user through records in your dashboard QA
@@ -99,7 +99,7 @@ def _client():
 
 
 def _session() -> str:
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise QaMcpError("no $CLAUNCH_SESSION -- session QA only works inside a managed claunch session")
     return session

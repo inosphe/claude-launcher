@@ -25,6 +25,7 @@ from typing import Optional
 
 from . import request_spool
 from .daemon import actors, paths, runtime_state
+from claude_launcher import request_context
 
 #: How long auto-start waits for the daemon to come up when it cannot see
 #: the process it spawned (a monkeypatched spawn, or one that already exited
@@ -119,7 +120,7 @@ class DaemonSpooled(DaemonClientError):
 
 def _in_session() -> str:
     """The managed session whose shell this is, or ''."""
-    return os.environ.get("CLAUNCH_SESSION", "").strip()
+    return request_context.getenv("CLAUNCH_SESSION", "").strip()
 
 
 class DaemonClient:
@@ -458,7 +459,7 @@ def spawn_record(reason: str) -> str:
     return (
         f"{time.strftime('%Y-%m-%d %H:%M:%S')} claunch.spawn INFO "
         f"spawn_daemon: pid={os.getpid()} ppid={ppid} "
-        f"session={os.environ.get('CLAUNCH_SESSION') or '-'} "
+        f"session={request_context.getenv('CLAUNCH_SESSION') or '-'} "
         f"cmd={' '.join(sys.argv)!r} parent={_parent_command(ppid)!r} "
         f"reason={reason}\n"
     )
@@ -481,7 +482,7 @@ def daemon_cwd(start: Optional[str] = None) -> str:
 
     if start is None:
         try:
-            start = os.getcwd()
+            start = request_context.cwd()
         except OSError:  # the caller's directory was removed under it
             start = ""
     try:
@@ -535,7 +536,7 @@ def spawn_daemon(
         # that cannot write its file has recorded nothing the person can
         # read.
         os.makedirs(os.path.dirname(output), exist_ok=True)
-        env = dict(os.environ if env is None else env)
+        env = dict(os.environ if env is None else env)  # mcp-env: process-global spawns the daemon from this process
         env[profiling_mod.ENV_OUTPUT] = output
     # The daemon acts for every session, so it must not carry any one
     # session's identity. Spawned from a session's shell (an

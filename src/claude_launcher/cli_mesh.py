@@ -11,12 +11,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from typing import Optional
 from urllib.parse import quote
 
 from . import daemon_client, projects, stdio
+from claude_launcher import request_context
 
 #: The roster partitions ``--state`` accepts, spelled here rather than
 #: imported: ``daemon.mesh`` pulls aiohttp in, and this module is loaded by
@@ -79,7 +79,7 @@ def _print_relay(relay: Optional[dict]) -> None:
 
 def _own_session(args: argparse.Namespace) -> Optional[str]:
     """The session this command speaks for: --session, else $CLAUNCH_SESSION."""
-    return getattr(args, "session", None) or os.environ.get("CLAUNCH_SESSION")
+    return getattr(args, "session", None) or request_context.getenv("CLAUNCH_SESSION")
 
 
 def _mesh_as_me(client, mesh: str, session: str = "") -> dict:
@@ -1237,7 +1237,7 @@ def _print_role_packs(roles) -> None:
     required = prompt_packs.required_for([r for r in roles if r])
     if not required:
         return
-    owner = workspaces.owning(os.getcwd())
+    owner = workspaces.owning(request_context.cwd())
     root = Path(owner.path) if owner is not None else None
     for pack_id, by in required.items():
         print()
@@ -1440,7 +1440,7 @@ def _cmd_receipts(args: argparse.Namespace) -> int:
     else:
         sender = args.sender
         if not sender:
-            session = os.environ.get("CLAUNCH_SESSION") or ""
+            session = request_context.getenv("CLAUNCH_SESSION") or ""
             members = client.get(f"/api/mesh/{args.mesh}").get("members", [])
             sender = next(
                 (m.get("handle") for m in members if m.get("session") == session and session),

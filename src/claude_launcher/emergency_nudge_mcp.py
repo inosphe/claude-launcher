@@ -11,9 +11,9 @@ run is doing, or when there is none. The daemon half is
 
 from __future__ import annotations
 
-import os
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 TOOLS = [
     {
@@ -57,7 +57,7 @@ def call_tool(name: str, args: dict) -> dict:
     if name != "emergency_nudge":
         raise EmergencyNudgeError(f"unknown tool {name!r}")
     args = args or {}
-    session = os.environ.get("CLAUNCH_SESSION", "")
+    session = request_context.getenv("CLAUNCH_SESSION", "")
     if not session:
         raise EmergencyNudgeError("emergency_nudge works inside a managed claunch session "
                                   "($CLAUNCH_SESSION is not set)")
@@ -69,7 +69,7 @@ def call_tool(name: str, args: dict) -> dict:
     if client is None:
         raise EmergencyNudgeError(
             f"cannot reach the claunch daemon: {daemon_client.unreachable_reason(why)}")
-    body = {"session": session, "cwd": os.getcwd(), "scope": session, "message": message,
+    body = {"session": session, "cwd": request_context.cwd(), "scope": session, "message": message,
             "emergency": True}
     if cancel:
         body["cancel"] = True

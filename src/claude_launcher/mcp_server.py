@@ -22,7 +22,6 @@ reinstalled yet.
 
 from __future__ import annotations
 
-import os
 
 from . import (
     category_mcp, glossary_mcp, knowledge_mcp, observer_mcp, plan_mcp, qa_mcp, sim_mcp, operator_v2_mcp, mcp_rpc, mesh_mcp, reposync_mcp, search_mcp, status_checks_mcp, wait_mcp,
@@ -31,6 +30,7 @@ from . import (
 )
 from .cflow import mcp as cflow_mcp
 from .cflow2 import mcp as cflow2_mcp
+from claude_launcher import request_context
 
 
 def _operator_session() -> bool:
@@ -40,7 +40,7 @@ def _operator_session() -> bool:
     writes the variable into its spec, ``session_env.OPERATOR_ENV``), so the
     answer needs no daemon call at a moment the binding may not be written.
     """
-    return bool(os.environ.get(session_env.OPERATOR_ENV))
+    return bool(request_context.getenv(session_env.OPERATOR_ENV))
 
 
 def _operator_qa() -> bool:
@@ -52,7 +52,7 @@ def _operator_qa() -> bool:
     authority (``daemon/qa_api.py`` reads it); this variable only carries its
     answer to the surface, which was built before this process could ask.
     """
-    return bool(os.environ.get(session_env.OPERATOR_QA_ENV))
+    return bool(request_context.getenv(session_env.OPERATOR_QA_ENV))
 
 
 def _hidden_tools() -> tuple:
@@ -86,7 +86,7 @@ TOOLS_ENV = "CLAUNCH_MCP_TOOLS"
 
 def allowed_tools() -> "frozenset | None":
     """The names :data:`TOOLS_ENV` allows, or None when it is unset/empty."""
-    raw = os.environ.get(TOOLS_ENV, "")
+    raw = request_context.getenv(TOOLS_ENV, "")
     names = frozenset(n.strip() for n in raw.split(",") if n.strip())
     return names or None
 

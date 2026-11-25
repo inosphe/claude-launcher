@@ -78,6 +78,7 @@ from typing import List, NamedTuple, Optional, Sequence, Tuple
 import yaml
 
 from . import atomic, beads_db, beads_service, workspaces
+from claude_launcher import request_context
 
 #: The board's directory and file names. ``bd`` keeps its Dolt database in
 #: ``<beads dir>/embeddeddolt`` (:data:`claude_launcher.beads_db.DOLT_DIR_NAME`)
@@ -1524,7 +1525,7 @@ def repo_root(cwd: Optional[str] = None) -> Optional[Path]:
     fallback for a directory git does not claim — ``workspaces.owning`` was
     written for the same containment question.
     """
-    here = cwd or os.getcwd()
+    here = cwd or request_context.cwd()
     try:
         proc = subprocess.run(
             ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -1576,7 +1577,7 @@ def resolve(cwd: Optional[str] = None) -> Optional[beads_db.BoardRef]:
     board can be derived from. Registering the directory as a workspace is
     what gives it one.
     """
-    here = cwd or os.getcwd()
+    here = cwd or request_context.cwd()
     owner = workspaces.owning(here)
     if owner is not None:
         return beads_db.workspace_ref(owner)
@@ -3120,7 +3121,7 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
     if ref.exists() and needs_declaration(args):
         for cmd in declaration_commands(ref, _subprocess_runner):
             proc = subprocess.run(
-                cmd, cwd=cwd or os.getcwd(), check=False,
+                cmd, cwd=cwd or request_context.cwd(), check=False,
                 capture_output=True, text=True,
                 encoding="utf-8", errors="replace",
             )
@@ -3133,7 +3134,7 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
                 )
                 break
     commands = plan(
-        list(args), root, os.environ.get(SESSION_ENV) or None,
+        list(args), root, request_context.getenv(SESSION_ENV) or None,
         db_exists=ref.exists(),
         jsonl_exists=(beads_dir / JSONL_NAME).is_file(),
         db=ref.db,
@@ -3153,7 +3154,7 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
         # answer.
         last = i == len(commands) - 1
         proc = subprocess.run(
-            cmd, cwd=cwd or os.getcwd(), check=False,
+            cmd, cwd=cwd or request_context.cwd(), check=False,
             capture_output=not last, text=True,
             encoding="utf-8", errors="replace",
         )
@@ -3227,7 +3228,7 @@ def _cmd(args: argparse.Namespace) -> int:
     try:
         board_cwd = getattr(args, "board_cwd", None)
         expected_db = None
-        session = os.environ.get(SESSION_ENV, "")
+        session = request_context.getenv(SESSION_ENV, "")
         if session:
             from .daemon import work_location
             try:

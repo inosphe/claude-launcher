@@ -9,10 +9,10 @@ any simulation.
 
 from __future__ import annotations
 
-import os
 import urllib.parse
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 _ID = {"sim": {"type": "string", "description": "simulation id (sim-xxxxxx)"}}
 
@@ -171,7 +171,7 @@ def _client():
 
 
 def _session() -> str:
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise SimMcpError("no $CLAUNCH_SESSION -- simulation changes only work inside a managed claunch session")
     return session

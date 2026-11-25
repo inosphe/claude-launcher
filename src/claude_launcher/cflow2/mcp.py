@@ -20,11 +20,11 @@ and has no tool.
 from __future__ import annotations
 
 import json
-import os
 from typing import Any, Dict
 
 from .. import mcp_rpc
 from . import ir, reply_delta, runtime, store
+from claude_launcher import request_context
 
 AUTHORITY = (
     "cflow v2 (flow_*) tools are the intended agent interface for a v2 workflow "
@@ -633,7 +633,7 @@ def _scope(args: dict) -> Any:
 
 
 def _session() -> str:
-    return os.environ.get(store.SESSION_ENV, "").strip()
+    return request_context.getenv(store.SESSION_ENV, "").strip()
 
 
 def _input_catalog() -> Any:
@@ -648,7 +648,7 @@ def _input_catalog() -> Any:
 def _where(args: dict) -> tuple:
     """``(cwd, scope)`` a tool works on, refused unless the caller may drive
     that run (:func:`runtime.authorize`)."""
-    cwd = str(args.get("cwd") or "").strip() or os.getcwd()
+    cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
     scope = _scope(args)
     runtime.authorize(cwd=cwd, scope=scope, session=_session())
     return cwd, scope
@@ -660,7 +660,7 @@ def _where_gate(args: dict) -> tuple:
     caller is the parent of. ``authority`` is ``runtime.CALLER_AGENT`` for the
     driver and ``runtime.CALLER_PARENT`` for the parent; any other session is
     refused by :func:`runtime.authorize` as before."""
-    cwd = str(args.get("cwd") or "").strip() or os.getcwd()
+    cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
     scope = _scope(args)
     authority = runtime.authorize(cwd=cwd, scope=scope, session=_session(), gate=True)
     return cwd, scope, authority
@@ -881,7 +881,7 @@ def _foreign_run(args: dict) -> bool:
     scope = _scope(args)
     if scope is None:
         return False
-    cwd = str(args.get("cwd") or "").strip() or os.getcwd()
+    cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
     try:
         state = store.RunStore(cwd, scope).load_state()
     except Exception:  # noqa: BLE001 - no run there: nothing to route either
@@ -898,7 +898,7 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
                 "flow_move", "flow_call", "flow_extend",
                 "flow_approve", "flow_delegate", "flow_collection", "flow_input") and isinstance(out, dict) and "run" in out:
         if not _foreign_run(args):
-            cwd = str(args.get("cwd") or "").strip() or os.getcwd()
+            cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
             out = _route(cwd, _scope(args), out)
         keep = args.get("results")
         keep = keep if isinstance(keep, list) else ()
@@ -996,7 +996,7 @@ def _brief_task(task: Any) -> Any:
 def _call(name: str, args: dict) -> Dict[str, Any]:
     session = _session()
     if name == "flow_start":
-        cwd = os.getcwd()
+        cwd = request_context.cwd()
         own = store.normalize_scope(None)
         side = str(args.get("side") or "").strip()
         if side:
@@ -1115,7 +1115,7 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
         # in its own directory (often its own worktree) under its own name:
         # it names the run's slot explicitly. The runtime checks it is that
         # delegation's assignee (or, for a subagent, the run's driver).
-        cwd = str(args.get("cwd") or "").strip() or os.getcwd()
+        cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
         scope = _scope(args)
         did = str(args.get("delegation") or "").strip() or None
         submitting = any(args.get(k) is not None for k in ("outcome", "value", "receipt_path"))
@@ -1270,7 +1270,7 @@ def _nudge(args: dict, session: str) -> Dict[str, Any]:
                                 f"{daemon_client.unreachable_reason(why)}")
     try:
         result = client.post("/api/flow-nudges", {
-            "session": session, "cwd": os.getcwd(), "scope": scope, "message": message,
+            "session": session, "cwd": request_context.cwd(), "scope": scope, "message": message,
         })
     except daemon_client.DaemonClientError as exc:
         raise runtime.FlowError(f"nudge not raised: {exc}") from None

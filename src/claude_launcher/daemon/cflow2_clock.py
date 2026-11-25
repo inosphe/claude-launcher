@@ -245,7 +245,7 @@ def run_probe(probe: Any, cwd: str, timeout: float = PROBE_TIMEOUT,
     # The process environment without the daemon's instance identity, with
     # the session's instance given back (claunch-7iub9; this daemon's, the
     # driver's own since the clock only ticks its sessions' runs).
-    full_env = instance_manifest.engine_env(dict(os.environ), paths.instance())
+    full_env = instance_manifest.engine_env(dict(os.environ), paths.instance())  # mcp-env: process-global the daemon clock's own engine environment
     if env:
         full_env.update({str(k): str(v) for k, v in env.items()})
     cmd = runtime.expand_argv(probe, full_env) if isinstance(probe, list) else str(probe)

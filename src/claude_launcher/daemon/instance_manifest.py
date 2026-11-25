@@ -263,9 +263,9 @@ def check_conflicts(m: Manifest) -> None:
 
 def _undo() -> None:
     """Restore the variables a previously applied manifest replaced."""
-    raw = os.environ.pop(PREV_ENV, None)
-    os.environ.pop(APPLIED_ENV, None)
-    os.environ.pop(BASE_ENV, None)
+    raw = os.environ.pop(PREV_ENV, None)  # mcp-env: process-global instance selection at process start
+    os.environ.pop(APPLIED_ENV, None)  # mcp-env: process-global instance selection at process start
+    os.environ.pop(BASE_ENV, None)  # mcp-env: process-global instance selection at process start
     if not raw:
         return
     try:
@@ -274,9 +274,9 @@ def _undo() -> None:
         return
     for var, value in prev.items():
         if value is None:
-            os.environ.pop(var, None)
+            os.environ.pop(var, None)  # mcp-env: process-global instance selection at process start
         else:
-            os.environ[var] = value
+            os.environ[var] = value  # mcp-env: process-global instance selection at process start
 
 
 def apply() -> Optional[Manifest]:
@@ -288,7 +288,7 @@ def apply() -> Optional[Manifest]:
     has it undone. Raises :class:`InstanceManifestError` on a bad manifest.
     """
     name = paths.instance()
-    applied = os.environ.get(APPLIED_ENV)
+    applied = os.environ.get(APPLIED_ENV)  # mcp-env: process-global instance selection at process start
     if applied is not None:
         if applied == name:
             return None
@@ -300,11 +300,11 @@ def apply() -> Optional[Manifest]:
     base = str(config.launcher_home())
     prev = {}
     for var, value in m.env().items():
-        prev[var] = os.environ.get(var)
-        os.environ[var] = value
-    os.environ[PREV_ENV] = json.dumps(prev)
-    os.environ[BASE_ENV] = base
-    os.environ[APPLIED_ENV] = name
+        prev[var] = os.environ.get(var)  # mcp-env: process-global instance selection at process start
+        os.environ[var] = value  # mcp-env: process-global instance selection at process start
+    os.environ[PREV_ENV] = json.dumps(prev)  # mcp-env: process-global instance selection at process start
+    os.environ[BASE_ENV] = base  # mcp-env: process-global instance selection at process start
+    os.environ[APPLIED_ENV] = name  # mcp-env: process-global instance selection at process start
     return m
 
 

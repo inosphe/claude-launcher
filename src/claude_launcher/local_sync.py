@@ -18,6 +18,7 @@ import time
 import uuid
 
 from . import reposync
+from claude_launcher import request_context
 
 
 class PolicyError(reposync.SyncError):
@@ -347,13 +348,13 @@ def main(argv: list | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     try:
         if argv == ["allow-local"]:
-            session = os.environ.get("CLAUNCH_SESSION", "")
+            session = request_context.getenv("CLAUNCH_SESSION", "")
             record = work_location.read(session) if session else None
-            repo = work_location.validated(session, record["run_cwd"]) if record else os.getcwd()
+            repo = work_location.validated(session, record["run_cwd"]) if record else request_context.cwd()
             allow_local(repo)
         elif argv == ["receipt"]:
-            active = json.loads(os.environ["CFLOW_DATA_ACTIVE"])
-            verify_receipt(os.getcwd(), active["request_id"], active["epoch"])
+            active = json.loads(request_context.environ_view()["CFLOW_DATA_ACTIVE"])
+            verify_receipt(request_context.cwd(), active["request_id"], active["epoch"])
         else:
             print("usage: claunch reposync verify allow-local|receipt", file=sys.stderr)
             return 2

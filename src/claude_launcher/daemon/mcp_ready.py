@@ -26,12 +26,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence
+from claude_launcher import request_context
 
 log = logging.getLogger(__name__)
 
@@ -110,7 +110,7 @@ def _flag_servers(args: Sequence[str]) -> Dict[str, dict]:
 
 
 def _project_files(cwd: str) -> Iterable[Path]:
-    here = Path(cwd).resolve() if cwd else Path.cwd()
+    here = Path(cwd).resolve() if cwd else Path(request_context.cwd())
     for folder in (here, *here.parents):
         yield folder / ".mcp.json"
 
@@ -202,7 +202,7 @@ def announce() -> None:
 
     Off the stdio loop: the daemon call must never delay an MCP reply.
     """
-    name = os.environ.get("CLAUNCH_SESSION")
+    name = request_context.getenv("CLAUNCH_SESSION")
     if not name:
         return
 

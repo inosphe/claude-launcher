@@ -36,7 +36,6 @@ directory only, so pack files never appear as plain definitions.
 
 from __future__ import annotations
 
-import os
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,6 +43,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
+from .. import atomic
 from . import ir, layers
 
 PACKS_DIR = "packs"
@@ -349,7 +349,9 @@ def set_roles(workspace: str, pack_id: str, roles: Any) -> Pack:
                         f"install it before editing its roles")
     meta = parse_manifest(manifest.read_text(encoding="utf-8"), pack_id)
     meta["roles"] = check_roles(roles)
-    tmp = manifest.with_name(f".{MANIFEST}.{os.getpid()}.tmp")
-    tmp.write_text(dump_manifest(meta), encoding="utf-8")
-    os.replace(tmp, manifest)
+    # A pid is not unique per writer once one process serves many sessions
+    # (claunch-2tt2r): draw a private scratch name.
+    with atomic.scratch(manifest) as tmp:
+        tmp.write_text(dump_manifest(meta), encoding="utf-8")
+        atomic.replace(tmp, manifest)
     return _read_pack(layers.LAYER_PROJECT, dest)

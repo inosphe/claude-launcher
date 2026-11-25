@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Optional
+from claude_launcher import request_context
 
 #: Environment variable Claude Code reads to locate its config/credentials.
 CLAUDE_CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"
@@ -51,7 +52,7 @@ class RealHomeInTest(RuntimeError):
 
 
 def _real_homes() -> tuple:
-    raw = os.environ.get(TEST_REAL_HOMES_ENV, "")
+    raw = os.environ.get(TEST_REAL_HOMES_ENV, "")  # mcp-env: process-global launcher configuration, one value per process
     return tuple(os.path.normcase(os.path.abspath(p)) for p in raw.split(os.pathsep) if p)
 
 
@@ -79,7 +80,7 @@ def guard_config(path: Path) -> Path:
 
 def launcher_home() -> Path:
     """Base directory holding launcher state (profiles, metadata)."""
-    override = os.environ.get(LAUNCHER_HOME_ENV)
+    override = os.environ.get(LAUNCHER_HOME_ENV)  # mcp-env: process-global launcher configuration, one value per process
     return guard_home(Path(override).expanduser() if override else _DEFAULT_HOME)
 
 
@@ -90,12 +91,12 @@ def profiles_dir() -> Path:
 
 def claude_bin() -> str:
     """Name or path of the ``claude`` executable to invoke."""
-    return os.environ.get(LAUNCHER_BIN_ENV, "claude")
+    return os.environ.get(LAUNCHER_BIN_ENV, "claude")  # mcp-env: process-global launcher configuration, one value per process
 
 
 def usage_url() -> str:
     """Endpoint queried for subscription usage / rate-limit info."""
-    return os.environ.get(
+    return os.environ.get(  # mcp-env: process-global launcher configuration, one value per process
         LAUNCHER_USAGE_URL_ENV,
         "https://api.anthropic.com/api/oauth/usage",
     )
@@ -103,12 +104,12 @@ def usage_url() -> str:
 
 def usage_model() -> str:
     """Model for the minimal call that reads rate-limit headers (setup-token fallback)."""
-    return os.environ.get("CLAUDE_LAUNCHER_USAGE_MODEL", "claude-haiku-4-5-20251001")
+    return os.environ.get("CLAUDE_LAUNCHER_USAGE_MODEL", "claude-haiku-4-5-20251001")  # mcp-env: process-global launcher configuration, one value per process
 
 
 def default_config_dir() -> Path:
     """Claude Code's default config dir (the source for seeding new profiles)."""
-    override = os.environ.get(CLAUDE_CONFIG_DIR_ENV)
+    override = request_context.getenv(CLAUDE_CONFIG_DIR_ENV)
     return Path(override).expanduser() if override else Path.home() / ".claude"
 
 
@@ -121,7 +122,7 @@ def user_claude_json() -> Path:
     would be silently ignored, which is why this is not simply
     ``default_config_dir() / ".claude.json"``.
     """
-    override = os.environ.get(CLAUDE_CONFIG_DIR_ENV)
+    override = request_context.getenv(CLAUDE_CONFIG_DIR_ENV)
     if override:
         return Path(override).expanduser() / ".claude.json"
     return Path.home() / ".claude.json"
@@ -129,7 +130,7 @@ def user_claude_json() -> Path:
 
 def seed_source_dir() -> Path:
     """Config dir a freshly created profile copies its global settings from."""
-    override = os.environ.get(LAUNCHER_SEED_ENV)
+    override = os.environ.get(LAUNCHER_SEED_ENV)  # mcp-env: process-global launcher configuration, one value per process
     return Path(override).expanduser() if override else default_config_dir()
 
 
@@ -178,21 +179,21 @@ def sync_base_file() -> Path:
 
 def sync_server_dir() -> Path:
     """Where ``claunch sync-server`` keeps its documents and user list."""
-    override = os.environ.get(SYNC_SERVER_DIR_ENV)
+    override = os.environ.get(SYNC_SERVER_DIR_ENV)  # mcp-env: process-global launcher configuration, one value per process
     return Path(override).expanduser() if override else launcher_home() / "sync-server"
 
 
 def sync_url() -> Optional[str]:
     """Env override for the sync server URL (``None`` if unset)."""
-    return os.environ.get(SYNC_URL_ENV) or None
+    return os.environ.get(SYNC_URL_ENV) or None  # mcp-env: process-global launcher configuration, one value per process
 
 
 def sync_token() -> Optional[str]:
     """Env override for the sync auth token (``None`` if unset)."""
-    return os.environ.get(SYNC_TOKEN_ENV) or None
+    return os.environ.get(SYNC_TOKEN_ENV) or None  # mcp-env: process-global launcher configuration, one value per process
 
 
 def sync_namespace() -> Optional[str]:
     """Env override for the synced document's namespace (``None`` if unset)."""
-    return os.environ.get(SYNC_NAMESPACE_ENV) or None
+    return os.environ.get(SYNC_NAMESPACE_ENV) or None  # mcp-env: process-global launcher configuration, one value per process
 

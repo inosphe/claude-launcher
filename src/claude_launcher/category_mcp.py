@@ -1,10 +1,10 @@
 """Agents read the workspace category tree and place sessions in it."""
 from __future__ import annotations
 
-import os
 from urllib.parse import quote, urlencode
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 
 class CategoryMcpError(Exception):
@@ -122,7 +122,7 @@ def call_tool(name, args):
         raise CategoryMcpError(f"unknown tool {name!r}")
     args = args or {}
     client = _client()
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if name == "category_assign":
         if not session:
             raise CategoryMcpError("category_assign needs a claunch session (CLAUNCH_SESSION)")
@@ -130,7 +130,7 @@ def call_tool(name, args):
                                  "items")
                 if args.get(k)}
         return client.post("/api/category/agent-assign", {**body, "session": session})
-    selection = {"workspace": args["workspace"]} if args.get("workspace") else {"cwd": os.getcwd()}
+    selection = {"workspace": args["workspace"]} if args.get("workspace") else {"cwd": request_context.cwd()}
     # The registered session's cwd is authoritative for the default workspace.
     if session and not args.get("workspace"):
         selection = {"cwd": client.get("/api/sessions/" + quote(session, safe=""))["cwd"]}

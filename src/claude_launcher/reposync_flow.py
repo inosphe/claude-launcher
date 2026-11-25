@@ -30,6 +30,7 @@ from typing import Callable, Dict, Iterable, Iterator, List, Optional, Sequence,
 
 from . import atomic, config, daemon_client, reposync, store, workspaces
 from .daemon.paths import daemon_dir, session_scratch_dir
+from claude_launcher import request_context
 
 ASK = "ask"
 AUTO = "auto"
@@ -49,7 +50,7 @@ def resolve_repo(target: Optional[str] = None) -> Tuple[str, Optional[str]]:
         ws = workspaces.find(target)
         path = ws.path if ws else target
     else:
-        path = os.getcwd()
+        path = request_context.cwd()
     try:
         root = reposync.toplevel(path)
     except reposync.SyncError as exc:
@@ -67,7 +68,7 @@ def resolve_repo(target: Optional[str] = None) -> Tuple[str, Optional[str]]:
 
 
 def scratch() -> str:
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if session:
         return str(session_scratch_dir(session))
     # The launcher home, not a hard-coded ~/.claude-launcher: that bypassed
@@ -663,7 +664,7 @@ def file_request(c: Optional[daemon_client.DaemonClient], card: dict) -> dict:
         raise FlowError("approval needs the daemon's web UI, and no daemon is running")
     try:
         return c.post("/api/reposync/requests", {
-            "session": os.environ.get("CLAUNCH_SESSION", ""), "plan": card,
+            "session": request_context.getenv("CLAUNCH_SESSION", ""), "plan": card,
         })["request"]
     except daemon_client.DaemonClientError as exc:
         raise FlowError(
@@ -754,7 +755,7 @@ def annotate_board(repo: str, rewritten: Dict[str, str], *, remote: str, branch:
     proof the rebase replaced. The close reason itself stays as written: a
     closed issue's record is not rewritten, it is annotated."""
     done = []
-    actor = os.environ.get("CLAUNCH_SESSION")
+    actor = request_context.getenv("CLAUNCH_SESSION")
     for issue, old in board_citations(repo, rewritten):
         new = rewritten[old]
         text = f"REBASED {old[:8]} -> {new[:8]} (reposync onto {remote}/{branch})"
@@ -804,7 +805,7 @@ def repo_identity(repo: str) -> str:
 
 def actor() -> str:
     """Who ran it: the managed session, or a person at their own shell."""
-    return os.environ.get("CLAUNCH_SESSION") or "terminal"
+    return request_context.getenv("CLAUNCH_SESSION") or "terminal"
 
 
 def history_entry(repo: str, *, kind: str, workspace: Optional[str], remote: str,

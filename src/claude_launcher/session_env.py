@@ -219,7 +219,7 @@ def session_names(env: Mapping[str, str]) -> List[str]:
 def scrub(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
     """A copy of ``env`` (default: this process's) without any session's
     variables, and without the session header in the request-header ones."""
-    out = dict(os.environ if env is None else env)
+    out = dict(os.environ if env is None else env)  # mcp-env: process-global scrubs this process's own environment
     edits = _header_edits(out)
     for name in session_names(out):
         out.pop(name, None)
@@ -231,7 +231,7 @@ def scrub_in_place(env: Optional[MutableMapping[str, str]] = None) -> List[str]:
     """Remove the session variables from ``env`` (default: ``os.environ``),
     and the session header from the request-header ones; return the names
     removed or rewritten."""
-    target = os.environ if env is None else env
+    target = os.environ if env is None else env  # mcp-env: process-global scrubs this process's own environment
     removed = session_names(target)
     edits = _header_edits(target)
     for name in removed:

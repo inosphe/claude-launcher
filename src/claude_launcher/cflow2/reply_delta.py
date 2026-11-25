@@ -46,11 +46,11 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import threading
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from .. import store
+from claude_launcher import request_context
 
 CONSUMER_PREFIX = "flow"
 
@@ -66,7 +66,7 @@ DEFAULT_FULL_EVERY = 8
 NOTE = "unchanged: as in your previous reply (same_as: as that instance); full=true returns all"
 
 _lock = threading.Lock()
-_cache: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
+_cache: Dict[Tuple[str, ...], Dict[str, Any]] = {}
 
 
 def reset() -> None:
@@ -88,14 +88,23 @@ def policy(cfg: Optional[dict] = None) -> dict:
     return {"reduce": bool(cfg.get("flow_reply_reduce", False)), "full_every": max(0, every)}
 
 
-def _key(args: dict, payload: dict) -> Tuple[str, str, str, str]:
-    cwd = str(args.get("cwd") or "").strip() or os.getcwd()
-    return (cwd, str(args.get("scope") or payload.get("scope") or ""),
-            str(args.get("side") or ""), str(payload.get("run") or ""))
+#: ``(session, connection id, cwd, scope, side, run)``. The first two are
+#: ``request_context.connection_key()``: the previous reply is the one THIS
+#: conversation saw, so one process serving many sessions -- or one session
+#: over two connections -- must not answer a delta against another's reply
+#: (claunch-2tt2r). In a stdio server they are constant for the process.
+Key = Tuple[str, str, str, str, str, str]
 
 
-def consumer_name(key: Tuple[str, str, str, str]) -> str:
-    _cwd, scope, side, run = key
+def _key(args: dict, payload: dict) -> Key:
+    cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
+    return request_context.connection_key() + (
+        cwd, str(args.get("scope") or payload.get("scope") or ""),
+        str(args.get("side") or ""), str(payload.get("run") or ""))
+
+
+def consumer_name(key: Key) -> str:
+    _session, _conn, _cwd, scope, side, run = key
     return f"{CONSUMER_PREFIX}:{scope}{'+' + side if side else ''}:{run}"
 
 
@@ -278,7 +287,7 @@ def _size(obj: Any) -> int:
     return len(json.dumps(obj, ensure_ascii=False))
 
 
-def _store(key: Tuple[str, str, str, str], payload: Dict[str, Any], why: Optional[str], *,
+def _store(key: Key, payload: Dict[str, Any], why: Optional[str], *,
            reduced: int, bodies: Dict[str, str]) -> Dict[str, Any]:
     """Remember the reply. A whole one goes out as it is, with no meta: a
     reply without ``reply`` is whole (:func:`last_why` says why).

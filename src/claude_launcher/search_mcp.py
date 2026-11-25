@@ -29,10 +29,10 @@ lexical fallback, instead of pretending the board is empty.
 from __future__ import annotations
 
 import json
-import os
 import urllib.parse
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 #: The corpora, under their current names. ``unified`` is the combined one;
 #: it was called ``all`` until the rename, and that name is no longer
@@ -249,7 +249,7 @@ def search(args: dict) -> dict:
         "rerank": "0" if args.get("rerank") is False else "1", "wait": "2",
     }
     if kind == "beads":
-        params["cwd"] = os.getcwd()
+        params["cwd"] = request_context.cwd()
     try:
         view = _client().get("/api/search?" + urllib.parse.urlencode(params), timeout=180.0)
     except daemon_client.DaemonClientError as exc:

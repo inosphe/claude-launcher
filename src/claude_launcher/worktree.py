@@ -53,6 +53,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
 from . import herdr
+from claude_launcher import request_context
 
 #: Where worktrees are created, relative to the repository root. The same path
 #: Claude Code's own worktree tool uses, so both kinds list together.
@@ -303,7 +304,7 @@ def pane_token() -> str:
         token = herdr.sanitize_fragment(pane)
         if token:
             return token
-    session = herdr.sanitize_fragment(os.environ.get(SESSION_ENV, ""))
+    session = herdr.sanitize_fragment(request_context.getenv(SESSION_ENV, ""))
     return session or "wt"
 
 
@@ -371,7 +372,7 @@ def validate_name(name: str) -> str:
 # --------------------------------------------------------------------------- #
 def worktrees_dir(root: Path) -> Path:
     """Directory holding this repository's launcher worktrees."""
-    override = os.environ.get(WORKTREE_DIR_ENV)
+    override = os.environ.get(WORKTREE_DIR_ENV)  # mcp-env: process-global worktree root override, one value per process
     if override:
         expanded = Path(override).expanduser()
         return expanded if expanded.is_absolute() else root / expanded
@@ -662,7 +663,7 @@ def _run_create_hook(
     must then be a registered worktree of this repository, or the launch would
     land in a directory git does not know.
     """
-    env = dict(os.environ)
+    env = request_context.environ()
     env.update({
         "CLAUNCH_WT_ROOT": str(root),
         "CLAUNCH_WT_PATH": str(path),
@@ -1019,7 +1020,7 @@ def interactive() -> bool:
     same check keeps the daemon, the web UI and any script out of the question
     too: none of them set it, but none of them have a tty either.
     """
-    if os.environ.get(SESSION_ENV):
+    if request_context.getenv(SESSION_ENV):
         return False
     try:
         # ``sys.stdin is None`` is checked here rather than left to the

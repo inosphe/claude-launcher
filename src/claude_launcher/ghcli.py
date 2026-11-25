@@ -28,13 +28,13 @@ to fill in (claunch-5xqhd).
 
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from claude_launcher import request_context
 
 #: The executable, resolved on the daemon's PATH (``shutil.which`` honours
 #: PATHEXT, so ``gh.exe`` on Windows resolves from the bare name).
@@ -266,7 +266,7 @@ _ACCOUNT = re.compile(r"[Ll]ogged in to \S+ (?:account|as) (\S+)")
 def auth_status(gh_path: str, host: str) -> dict:
     """``gh auth status --hostname <host>``, read for the two things that
     matter: did it succeed, and as whom."""
-    env = dict(os.environ)
+    env = request_context.environ()
     env.setdefault("GH_NO_UPDATE_NOTIFIER", "1")
     env.setdefault("NO_COLOR", "1")
     code, out, err = _run([gh_path, "auth", "status", "--hostname", host], env=env)
@@ -286,7 +286,7 @@ def auth_status(gh_path: str, host: str) -> dict:
 def token_env_set() -> bool:
     """Whether a non-interactive token is in the daemon's environment. Only
     the fact; the value never leaves the process."""
-    return bool(os.environ.get("GH_ENTERPRISE_TOKEN") or os.environ.get("GH_TOKEN"))
+    return bool(request_context.getenv("GH_ENTERPRISE_TOKEN") or request_context.getenv("GH_TOKEN"))
 
 
 def status(
@@ -388,7 +388,7 @@ def daemon_repositories() -> List[Tuple[str, str]]:
     from . import workspaces
 
     seen: Dict[str, str] = {}
-    own = str(Path(os.getcwd()).resolve())
+    own = str(Path(request_context.cwd()).resolve())
     seen[own] = "(daemon directory)"
     for w in workspaces.list_all():
         key = str(Path(w.path).resolve())

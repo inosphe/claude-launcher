@@ -37,12 +37,14 @@ refused rather than silently applied to a run this agent has never read.
 
 from __future__ import annotations
 
-import os
+import sys
 import threading
-from typing import Dict, Optional
+import types
+from typing import Dict, Optional, Tuple
 
 from .. import cflow_engines, mcp_rpc
 from . import engine, model, state as state_mod
+from claude_launcher import request_context
 
 # Sent both at initialization and with each tool, since permission reviewers
 # may see only the selected tool's description (claunch-56b9, session s549).
@@ -509,15 +511,65 @@ _MUTATING = (
 #: were never about this slot), and their payloads never re-arm it.
 _FOREIGN = ("asks", "answer", "request_child_goto")
 
-#: The run id last handed to this agent. ``None`` = nothing read yet, so the
-#: next call adopts whatever is on disk.
-_seen_run: Optional[str] = None
+class _Fence:
+    """One MCP conversation's fence.
 
-#: The same fence, one per SUB run this agent has driven, keyed by the sub
-#: run's name. Kept apart from ``_seen_run`` so a sub run replaced under the
-#: agent is noticed for that sub run only, and the main run's fence stays
-#: what every existing reader of it expects.
-_seen_subs: Dict[str, str] = {}
+    ``run`` is the run id last handed to this agent (``None`` = nothing read
+    yet, so the next call adopts whatever is on disk). ``subs`` is the same
+    fence, one per SUB run this agent has driven, keyed by the sub run's name
+    -- kept apart from ``run`` so a sub run replaced under the agent is noticed
+    for that sub run only.
+    """
+
+    __slots__ = ("run", "subs")
+
+    def __init__(self) -> None:
+        self.run: Optional[str] = None
+        self.subs: Dict[str, str] = {}
+
+
+#: Fences by ``request_context.connection_key()`` -- ``(session, connection
+#: id)``. A stdio server process has one key for its whole life (one process =
+#: one conversation, as before); in the daemon two sessions, or two
+#: connections of one session, each keep their own (claunch-2tt2r).
+_fences: Dict[Tuple[str, str], _Fence] = {}
+_fences_guard = threading.Lock()
+
+
+def _fence() -> _Fence:
+    key = request_context.connection_key()
+    with _fences_guard:
+        fence = _fences.get(key)
+        if fence is None:
+            fence = _fences[key] = _Fence()
+        return fence
+
+
+def forget_connection(key: Tuple[str, str]) -> None:
+    """Drop a finished connection's fence."""
+    with _fences_guard:
+        _fences.pop(key, None)
+
+
+class _FenceModule(types.ModuleType):
+    """``_seen_run`` / ``_seen_subs`` as attributes of the calling conversation.
+
+    They were plain module globals while one process was one conversation, and
+    tests (and readers) still address them that way; the property keeps that
+    spelling and answers the current connection's fence.
+    """
+
+    @property
+    def _seen_run(self) -> Optional[str]:
+        return _fence().run
+
+    @_seen_run.setter
+    def _seen_run(self, value: Optional[str]) -> None:
+        _fence().run = value
+
+    @property
+    def _seen_subs(self) -> Dict[str, str]:
+        return _fence().subs
 
 
 def _run_arg(name: str, args: dict) -> Optional[str]:
@@ -536,16 +588,16 @@ def _check_fence(name: str, run: Optional[str] = None) -> None:
     already answers "no active cflow run here", which says the same thing and
     is what the protocol handles.
     """
-    global _seen_run
     if name not in _MUTATING:
         return
+    fence = _fence()
     if run:
-        seen = _seen_subs.get(run)
+        seen = fence.subs.get(run)
         if seen is None:
             return
         actual = engine.current_run_id(run=run)
         if actual is None:
-            _seen_subs.pop(run, None)
+            fence.subs.pop(run, None)
             return
         if actual == seen:
             return
@@ -555,16 +607,16 @@ def _check_fence(name: str, run: Optional[str] = None) -> None:
             f"while you worked. Nothing was applied. Call 'status' with "
             f"run={run!r} to re-read it before doing anything else"
         )
-    if _seen_run is None:
+    if fence.run is None:
         return
     actual = engine.current_run_id()
     if actual is None:
-        _seen_run = None
+        fence.run = None
         return
-    if actual == _seen_run:
+    if actual == fence.run:
         return
     raise engine.CflowError(
-        f"the run you were driving ({_seen_run}) is not the run here any more "
+        f"the run you were driving ({fence.run}) is not the run here any more "
         f"({actual} is) — it was archived and replaced while you worked. "
         f"Nothing was applied. Call 'status' to re-read the current position "
         f"before doing anything else, and tell the user the run changed "
@@ -580,7 +632,7 @@ def _session() -> str:
     attributable to whoever claimed it would not be an answer at all (see
     :func:`engine.answer`).
     """
-    return str(os.environ.get(state_mod.SESSION_ENV) or "").strip()
+    return str(request_context.getenv(state_mod.SESSION_ENV) or "").strip()
 
 
 def _answer_any_family(ask_id: str, decision: str, reason: Optional[str], *,
@@ -780,14 +832,26 @@ def _v2_run_here(run: Optional[str]) -> bool:
 
 
 #: ``claunch mcp`` runs tool calls on worker threads (``mcp_rpc.Server.serve``).
-#: The fence above is a read-check-write on module state, so this server's
-#: calls still go one at a time.
-_lock = threading.Lock()
+#: The fence above is a read-check-write on the session's state, so one
+#: session's calls still go one at a time -- but only that session's: a v1
+#: ``report`` holding its lock through a 900 s verify does not stall another
+#: session's v1 tools once one process serves many (claunch-2tt2r).
+_locks: Dict[str, threading.Lock] = {}
+_locks_guard = threading.Lock()
+
+
+def _session_lock() -> threading.Lock:
+    session = request_context.session()
+    with _locks_guard:
+        lock = _locks.get(session)
+        if lock is None:
+            lock = _locks[session] = threading.Lock()
+        return lock
 
 
 def call_tool(name: str, args: dict) -> dict:
     try:
-        with _lock:
+        with _session_lock():
             return _call_tool(name, args)
     except state_mod.StateError as exc:
         if "no active cflow run" not in str(exc) or not _v2_run_here(_run_arg(name, args)):
@@ -800,7 +864,6 @@ def call_tool(name: str, args: dict) -> dict:
 
 
 def _call_tool(name: str, args: dict) -> dict:
-    global _seen_run
     run = _run_arg(name, args)
     _check_fence(name, run)
     v2_landing = _v2_landing(run) if name == "landing_queue" else None
@@ -904,16 +967,17 @@ def _call_tool(name: str, args: dict) -> dict:
     # one that asked. Adopting that id would fence this agent's own tools
     # against a run it never drove, and the next 'report' here would be
     # refused for a replacement that never happened.
+    fence = _fence()
     if run:
         if name not in _FOREIGN and payload.get("run"):
-            _seen_subs[run] = str(payload["run"])
+            fence.subs[run] = str(payload["run"])
         elif name == "status" and payload.get("status") == "idle":
-            _seen_subs.pop(run, None)
+            fence.subs.pop(run, None)
         return payload
     if name not in _FOREIGN and payload.get("run"):
-        _seen_run = str(payload["run"])
+        fence.run = str(payload["run"])
     elif name == "status" and payload.get("status") == "idle":
-        _seen_run = None
+        fence.run = None
     return payload
 
 
@@ -934,3 +998,6 @@ def _handle(msg: dict):
 def serve() -> int:
     """Blocking stdio loop; returns when stdin closes."""
     return SERVER.serve()
+
+
+sys.modules[__name__].__class__ = _FenceModule

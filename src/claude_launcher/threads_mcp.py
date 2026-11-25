@@ -80,11 +80,11 @@ reads ``user_reads``) read them directly.
 
 from __future__ import annotations
 
-import os
 import urllib.parse
 from pathlib import Path
 
 from . import daemon_client, mcp_rpc, store
+from claude_launcher import request_context
 
 INSTRUCTIONS = """\
 Session threads (thread_* tools): answer a "[claunch thread th-... ]" block
@@ -352,7 +352,7 @@ def _client():
 
 
 def _session() -> str:
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise ThreadMcpError("no $CLAUNCH_SESSION -- threads only work inside a managed claunch session")
     return session
@@ -583,7 +583,7 @@ def _write(c, me: str, name: str, args: dict) -> dict:
             # same one its flow_* tools read the run from; a child's gate is
             # read from that child's own directory by the daemon, so the scope
             # is what the parent sends (claunch-sfyz8).
-            body = {"session": me, "gate": gate, "cwd": os.getcwd()}
+            body = {"session": me, "gate": gate, "cwd": request_context.cwd()}
             scope = str(args.get("scope") or "").strip()
             if scope:
                 body["scope"] = scope

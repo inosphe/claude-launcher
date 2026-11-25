@@ -38,12 +38,12 @@ What each list holds -- what the value will be accepted as further on:
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from . import harness_policy, harnesses, lineage, provider_spec, providers, store
 from . import profile as profile_mod
+from claude_launcher import request_context
 
 #: What a profile cannot be read as, for every list below: the list is
 #: "cannot say" (None) rather than empty, and the profile's own input reports
@@ -190,7 +190,7 @@ def profile_from_env(env: Optional[Dict[str, str]] = None) -> Optional[str]:
     """The profile this process's session runs on, read from the directory
     its harness was pointed at (:data:`_PROFILE_ENV`); ``None`` outside a
     profile's directory."""
-    env = os.environ if env is None else env
+    env = request_context.environ_view() if env is None else env
     dirs = []
     for var in _PROFILE_ENV:
         value = str(env.get(var) or "").strip()

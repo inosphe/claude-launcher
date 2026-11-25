@@ -55,13 +55,13 @@ def test_acquire_remembers_the_epoch_and_cua_calls_carry_it(client):
 def test_a_held_vm_does_not_store_an_epoch(client):
     client.answer = {"ok": False, "held_by": "s1", "epoch": 9}
     vm_mcp.call_tool("vm_acquire", {"vm": "a"})
-    assert "a" not in vm_mcp._epochs
+    assert ("s7", "a") not in vm_mcp._epochs
 
 
 def test_release_forgets_the_epoch(client):
     vm_mcp.call_tool("vm_acquire", {"vm": "a"})
     vm_mcp.call_tool("vm_release", {"vm": "a"})
-    assert "a" not in vm_mcp._epochs
+    assert ("s7", "a") not in vm_mcp._epochs
 
 
 def test_a_screenshot_is_a_view_call_to_get_desktop_state(client):

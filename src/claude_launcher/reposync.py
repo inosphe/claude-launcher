@@ -45,6 +45,7 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .ghcli import parse_remote_url
+from claude_launcher import request_context
 
 #: Branch names tried, in order, when the caller does not name one.
 DEFAULT_BRANCHES = ("master", "main")
@@ -279,7 +280,7 @@ def git(cwd: str, *args: str, check: bool = True,
     the MCP server writes this message to the session's ``mcp-server.log``.
     """
     limit = timeout if timeout is not None else timeout_for(args)
-    env = dict(os.environ)
+    env = request_context.environ()
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     started = time.monotonic()
     try:

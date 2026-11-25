@@ -15,10 +15,10 @@ is in the tool descriptions below and in the workflows that call for a plan.
 
 from __future__ import annotations
 
-import os
 import urllib.parse
 
 from . import daemon_client, mcp_rpc
+from claude_launcher import request_context
 
 # claunch-lp7c6: the plan pane is read by the user, who reads Korean. Every
 # tool that writes text into it carries this sentence.
@@ -206,7 +206,7 @@ def _client():
 
 
 def _session() -> str:
-    session = os.environ.get("CLAUNCH_SESSION")
+    session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise PlanMcpError("no $CLAUNCH_SESSION -- session plans only work inside a managed claunch session")
     return session

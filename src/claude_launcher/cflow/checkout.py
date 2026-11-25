@@ -25,13 +25,13 @@ must never fail because a best-effort lookup did.
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 from .. import daemon_client
 from . import state as state_mod
+from claude_launcher import request_context
 
 #: Ceiling on the daemon call. The check is advisory and sits in front of
 #: ``verify``; it may not add meaningful latency to a run.
@@ -318,7 +318,7 @@ def own_checkout(
     # was launched from the run directory or the daemon is unavailable. An
     # invalid saved record must never fall back to the run's checkout.
     from ..daemon import work_location
-    selected_session = session if session is not None else os.environ.get("CLAUNCH_SESSION", "")
+    selected_session = session if session is not None else request_context.getenv("CLAUNCH_SESSION", "")
     if selected_session:
         record = work_location.read(selected_session)
         if record is not None:
