@@ -1188,8 +1188,8 @@
       ko: "아직 한도를 배포한 메인 데몬이 없어 이 데몬은 자기 설정을 씁니다. 바꾸려면 메인 데몬의 Window 페이지에서 바꿉니다.",
     },
     "window.limits.n-one-note": {
-      en: "Why most runs say -n 1: a run's width is the smallest of its class width, the width it asked for and the free room in the lane its class uses, and never below 1. Once targeted runs have taken lane A (and C), the next one starts with one worker even when the budget still has workers left. With the lanes off, the third term becomes the cores-based advisory width and what is left of the worker budget.",
-      ko: "실행이 -n 1로 보이는 이유: 한 실행의 폭은 「그 종류의 폭」, 「요청한 폭」, 「그 종류가 쓰는 레인의 빈 자리」 가운데 가장 작은 값이고, 최소 1입니다. 표적 실행이 레인 A(와 C)를 다 쓰면 예산이 남아 있어도 다음 실행은 1로 시작합니다. 레인을 끄면 셋째 항이 코어 수 기준 권고 폭과 작업자 예산의 남은 양으로 바뀝니다.",
+      en: "Why most runs say -n 1: RECOMMENDED WORKERS is the -n the next grant would get. A new grant's width is the smallest of its class width, the width it asked for and the free room in the lane its class uses, and never below 1. A targeted run uses lanes A and C together, so once those are full the next targeted run starts at 1 even when WORKER BUDGET still has workers left. It also becomes 1 when the workers in use (the first number of WORKER BUDGET) reach or pass the budget (the second). The budget only narrows new grants and never takes workers back from a grant already held, so that state lasts until the long-held grants end. To run wider, raise Worker budget or lane A (a change applies to the next grant), Skip a long-held grant in Holders to release it, or run fewer things at once. This paragraph is read-only and changes no value.",
+      ko: "실행이 -n 1로 보이는 이유: RECOMMENDED WORKERS가 다음 부여가 받을 -n입니다. 새 부여의 폭은 「그 종류의 폭」, 「요청한 폭」, 「그 종류가 쓰는 레인의 빈 자리」 가운데 가장 작은 값이고, 최소 1입니다. 표적 실행은 레인 A와 C를 함께 쓰므로 그 자리가 다 차면 WORKER BUDGET이 남아 있어도 다음 표적 실행은 1로 시작합니다. 사용 중인 작업자 수(WORKER BUDGET의 앞 숫자)가 예산(뒤 숫자)에 닿거나 넘어도 1이 됩니다. 예산은 새 부여의 폭만 줄이고 이미 잡힌 부여를 회수하지 않으므로, 그 상태는 오래 잡힌 부여가 끝날 때까지 유지됩니다. 더 넓게 돌리려면 Worker budget이나 레인 A 값을 올리거나(바꾼 값은 다음 부여부터 적용됩니다), Holder에서 오래 잡힌 부여를 Skip으로 회수하거나, 동시에 도는 실행 수를 줄입니다. 이 문단은 읽기 전용 설명이며 어떤 값도 바꾸지 않습니다.",
     },
     "window.limits.group.cap": {
       en: "How many run at once",
