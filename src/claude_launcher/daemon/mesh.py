@@ -6430,7 +6430,14 @@ class MeshManager:
         * ``other`` holds ``role`` now (primary or subrole);
         * ``other`` is local and its session can answer (not exited, missing
           or remote) — an edge to a responder who cannot answer buys nothing
-          and outlives the run;
+          and outlives the run. A held ``other`` (exited with a hold record,
+          :meth:`_asleep`) can answer: a delivery down the edge wakes it, the
+          same reading the roster gives it (``held``, :meth:`_reachability`).
+          Refusing it left ``cflow2 responders`` reporting a held sibling
+          reviewer the route could never wire, so a reuse a person accepted
+          went to the next group instead (claunch-az237.18). The asker
+          ``me`` gets no such allowance — a held asker is not running the
+          run that asks;
         * the pair is not blacklisted: an explicit cut is somebody's decision,
           and a run's own rule does not overrule it.
 
@@ -6459,6 +6466,8 @@ class MeshManager:
                 f"{other!r} does not hold role {role!r} (holds {'+'.join(target.roles)})"
             )
         state = self._member_state(mesh, other)
+        if state == "exited" and self._asleep(target.session):
+            state = "held"
         if state in ("remote", "missing", "exited", ""):
             raise MeshError(f"{other!r} cannot answer: its session is {state or 'unknown'}")
         entry = mesh.link_strategy.entry(me, other)
