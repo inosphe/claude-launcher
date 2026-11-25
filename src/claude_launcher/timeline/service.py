@@ -4,6 +4,8 @@ Routes, all under the dashboard's ``/api/`` gate (login cookie or Bearer):
 
 =====================================  ===================================
 ``GET  /api/timeline/view``            the projection the page draws
+                                       (``shape=waits|path``: one caller's
+                                       fields, projection.SHAPES)
 ``GET  /api/timeline/version``         ledger version + static hash
 ``GET  /api/timeline/event/{key}``     one ledger event, whole
 ``GET  /api/timeline/session/{name}``  one session's recent events
@@ -36,7 +38,7 @@ from aiohttp import web
 from . import collect, commands
 from .client import DaemonClient, DaemonError
 from .ledger import Ledger
-from .projection import build_view
+from .projection import SHAPES, build_view, build_waits, shape_view
 
 log = logging.getLogger(__name__)
 
@@ -169,8 +171,20 @@ class TimelineService:
         # (the page's default since th-b8af04); pm/cat keep the issue tree.
         group = q.get("group") if q.get("group") in ("session", "pm", "cat") else "session"
         meta = {"relay": {}, "dashboard": "../", "static": static_hash(), "boot": self.boot}
-        data = await asyncio.to_thread(build_view, self.ledger, hours, self.collect_status(),
-                                       meta, focus, active, group)
+        # shape: one caller's fields only (projection.SHAPES); none is the
+        # whole view the timeline page draws
+        shape = q.get("shape")
+        if shape is not None and shape not in SHAPES:
+            return web.json_response({"error": f"unknown shape {shape!r}",
+                                      "shapes": sorted(SHAPES)}, status=400)
+
+        def view() -> dict:
+            if shape == "waits":  # the open decisions alone: no range read
+                return shape_view(build_waits(self.ledger, hours, focus, active), shape)
+            data = build_view(self.ledger, hours, self.collect_status(), meta, focus, active, group)
+            return shape_view(data, shape) if shape else data
+
+        data = await asyncio.to_thread(view)
         resp = web.Response(text=json.dumps(data, ensure_ascii=False),
                             content_type="application/json")
         resp.enable_compression()

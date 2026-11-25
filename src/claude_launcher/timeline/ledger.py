@@ -202,6 +202,14 @@ class Ledger:
                 " OR (kind='span' AND t_close IS NULL)"
                 " ORDER BY t, key", (t_from,)).fetchall()
 
+    def open_decisions(self) -> List[sqlite3.Row]:
+        """Every open decision, whatever its time: the part of
+        :meth:`events_since` the attention path's waits list reads."""
+        with self.lock:
+            return self.db.execute(
+                "SELECT key,kind,source,session,t,t_close,state,title,payload FROM events"
+                " WHERE kind='decision' AND state='open' ORDER BY t, key").fetchall()
+
     def event(self, key: str) -> Optional[sqlite3.Row]:
         with self.lock:
             return self.db.execute("SELECT * FROM events WHERE key=?", (key,)).fetchone()

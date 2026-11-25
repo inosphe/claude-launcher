@@ -680,9 +680,27 @@ iframe 없이 자기 문서 안의 패널 하나(아래 「패널」 절)에 그
 | `GET /api/attention/events?since=&until=&limit=5000` | 사람의 사건(`src`가 `daemon`이 아니고 `session`이 있는 것)이 노드와 경로다. `session.spawn`·`session.exit`은 표지다 |
 | `GET /api/refgraph/edges?since=&until=&owners=1&limit=5000` | 참조 표지. `owners`로 `thread`·`tmsg` 끝을 세션에 놓는다 |
 | `GET /api/refgraph/stats` | rel별 간선 수(체크박스 옆 숫자, 0이면 회색·비활성)와 미확인 참조의 kind별 건수 |
-| `GET /api/timeline/view?hours=` | 결정(대기 구간, 열린 기다림 목록)과 세션별 활동 시각(작업 중 추정) |
+| `GET /api/timeline/view?hours=&shape=path` | 결정(대기 구간, 열린 기다림 목록)과 세션별 활동 시각(작업 중 추정) |
+| `GET /api/timeline/view?hours=&shape=waits` | 첫 읽기와 범위를 바꾼 읽기에서만. 열린 기다림 목록을 그림보다 먼저 그린다 |
 
 `attention/events`가 실패하면 화면 전체가 실패한다. 나머지 셋의 실패는 안내 줄에 적고 그 부분 없이 그린다.
+
+`shape`(claunch-5cijd.28): `timeline/view`의 전체 응답은 1시간 범위에서 0.7 MB였고 그 대부분은 주의 경로가 읽지 않는 결정 본문과
+레인 밴드였다. `shape`가 있으면 데몬은 그 호출자가 읽는 필드만 답한다(`timeline/projection.py`의 `SHAPES`, `shape_view`). 없으면
+timeline 페이지가 쓰는 전체 응답 그대로다. 알 수 없는 값은 400이다.
+
+- `path`: 결정 전부(`key`·`source`·`session`·`t`·`t_close`·`state`·`title`·`ignored`, `payload`는 `item`·`id`·`thread`·`cwd`·`scope`),
+  `events`·`spans`의 `session`·`t`, 세션의 `status`·`issue`·`task`·`parent`. 1시간 범위에서 0.1 MB다.
+- `waits`: 무시하지 않은 열린 결정과 그 세션의 `status`. 범위의 사건을 읽지 않는다(`build_waits`, `Ledger.open_decisions`).
+  열린 결정은 시각과 관계없이 전체 응답에 들어가므로 범위와 무관하게 같은 목록이다. 포커스 필터는 전체 응답과 같은 함수
+  (`row_hidden`)이고, 두 경로의 결과가 같다는 것을 `tests/test_timeline.py`가 확인한다.
+
+첫 읽기(또는 범위를 바꾼 읽기)는 `waits`를 따로 보내고, 그 응답이 오면 나머지 네 읽기를 기다리지 않고 목록을 그린다(`drawWaits`).
+그 뒤 그림을 그릴 때 `path` 응답으로 목록을 다시 쓴다. 폴링 같은 이후의 읽기는 목록이 이미 있으므로 `waits`를 보내지 않는다.
+
+`shape`를 모르는 데몬(정적 파일은 새것이고 서버 코드는 기동 시점의 것인 editable 설치)은 두 요청 모두에 전체 응답을 준다.
+목록과 그림은 전체 응답의 필드를 그대로 읽으므로 같게 그려진다(하네스 `attnpath_browser.cjs` 11절). 그 데몬에서는 첫 읽기와
+범위를 바꾼 읽기마다 전체 응답을 한 번 더 만든다. 폴링은 `path` 하나만 보내므로 늘지 않는다.
 
 ### 범위
 

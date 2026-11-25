@@ -22,6 +22,7 @@
      GET /api/refgraph/edges     reference edges, with owners=1 (claunch-5cijd.15)
      GET /api/refgraph/stats     edge counts per rel and the unresolved tally
      GET /api/timeline/view      open decisions and activity per session
+                                 (shape=path; shape=waits first, for the list)
 
    The branch state (working / waiting on the person / idle) is an
    estimate: the daemon keeps no history of a session's state
@@ -677,10 +678,7 @@ function buildModel(data, rels, opts) {
     const [a, b] = span0(d);
     if (a != null && a < since && b > since) { priorWaits += 1; priorBy.add(d.session); }
   }
-  const alive = (s) => { const r = (tl.sessions || {})[s]; return !r || r.status !== "exited"; };
-  const openWaits = decisions.filter((d) => d.state === "open" && d.session && alive(d.session))
-    .map((d) => ({ session: d.session, source: d.source, title: d.title || "", t: toEpoch(d.t), key: d.key, payload: d.payload || null }))
-    .filter((d) => d.t != null).sort((a, b) => a.t - b.t);
+  const openWaits = openWaitsOf(tl);
   const relCounts = {};
   const st = data.stats || {};
   for (const src of Object.keys(st.edges || {})) for (const [rel, n] of Object.entries(st.edges[src])) relCounts[rel] = (relCounts[rel] || 0) + n;
@@ -1006,6 +1004,15 @@ function eventDest(e) {
   for (const [pre, p] of [["plan:", "plan"], ["wrapup:", "wrapup"], ["gate:", "run"]]) if (ref.startsWith(pre)) return { session, pane: p };
   if (PANE_OF[pane] && PANE_OF[pane] !== "threads" && PANE_OF[pane] !== "qa") return { session, pane: PANE_OF[pane] };
   return { session };
+}
+/* The waits list's lines: the open, unignored decisions of a session that
+   has not exited, oldest first. tl is a timeline/view answer, whole or of
+   shape "waits" or "path" (claunch-5cijd.28). */
+function openWaitsOf(tl) {
+  const alive = (s) => { const r = (tl.sessions || {})[s]; return !r || r.status !== "exited"; };
+  return (tl.decisions || []).filter((d) => !d.ignored && d.state === "open" && d.session && alive(d.session))
+    .map((d) => ({ session: d.session, source: d.source, title: d.title || "", t: toEpoch(d.t), key: d.key, payload: d.payload || null }))
+    .filter((d) => d.t != null).sort((a, b) => a.t - b.t);
 }
 /* a wait: the timeline's panelFocus rule over the decision it was drawn from */
 function waitDest(mk) {
@@ -1344,12 +1351,22 @@ async function load(parts) {
   const soft = (p, what, key) => p.catch((e) => { notes[key] = (notes[key] || []).concat(`${what}: ${e.message}`); return null; });
   for (const r of ["events", "edges", "stats", "timeline"]) if (want(r)) delete notes[r];
   const keep = Symbol("keep");
+  // a first read (or a new range) has no list on the page yet: the light
+  // answer draws it while the picture's reads are still on the way; a later
+  // read redraws the list with the picture
+  let settled = false;
+  if (want("timeline") && (!prev || prev.hours !== hours)) {
+    get(`timeline/view?hours=${hours}&shape=waits`)
+      .then((w) => { if (!settled && w) { drawWaits(openWaitsOf(w), since, until); st.waitsEarly = (st.waitsEarly || 0) + 1; } })
+      .catch(() => {});
+  }
   const [ev, edges, stats, tl] = await Promise.all([
     want("events") ? readEvents(since, until) : keep,
     want("edges") ? soft(readEdges(since, until), "참조 그래프", "edges") : keep,
     want("stats") ? soft(get(`refgraph/stats?${w}`), "참조 통계", "stats") : keep,
-    want("timeline") ? soft(get(`timeline/view?hours=${hours}`), "세션 상태", "timeline") : keep,
+    want("timeline") ? soft(get(`timeline/view?hours=${hours}&shape=path`), "세션 상태", "timeline") : keep,
   ]);
+  settled = true;
   if (ev !== keep) {
     const en = [];
     if (ev.full) en.push(`주의 사건이 ${PAGE * EVENT_PAGES}건을 넘어 ${hours}시간 전체를 읽지 못했습니다(앞부분만 그림)`);
@@ -1451,7 +1468,19 @@ function draw() {
     ? `<details><summary>주의 경로가 지나지 않은 그 밖 ${m.folded.length}개 세션</summary><div class="folded-list">${m.folded.map(esc).join(", ")}</div></details>` : "";
   const un = Object.entries(m.unresolved);
   $("#ap-unresolved").textContent = un.length ? `미확인 참조(그리지 않음): ${un.map(([k, n]) => `${k} ${n}`).join(" · ")}` : "";
-  $("#ap-waits-count").textContent = String(m.openWaits.length);
+  drawWaits(m.openWaits, m.since, m.until);
+  const notice = $("#ap-notice");
+  notice.hidden = !(st.notes && st.notes.length);
+  notice.textContent = (st.notes || []).join(" · ");
+  animate(before);
+}
+
+/* The waits column from waits (openWaitsOf) over the range since..until.
+   draw() writes it with the picture; a first read writes it as soon as the
+   light "waits" answer comes, before the picture's four reads
+   (claunch-5cijd.28: the whole view of an hour took 0.13 to 5.4 s). */
+function drawWaits(waits, since, until) {
+  $("#ap-waits-count").textContent = String(waits.length);
   // waits opened in this period first; the ones open since an earlier day
   // are folded under one line (they are still open, only older)
   // each line leads where the wait's tooltip does: its source and title to
@@ -1459,16 +1488,12 @@ function draw() {
   goReg.w = [];
   const waitLi = (w) => {
     const d = waitDest(w);
-    return `<li data-session="${esc(w.session)}"><span class="w-src">${tipLink(d, esc(SOURCE_KO[w.source] || w.source), "w")}</span> <b>${tipLink({ session: w.session }, esc(w.session), "w")}</b> <span class="muted">${esc(span(m.until - w.t))} 전부터</span><div class="w-title">${tipLink(d, esc(trunc(w.title, 90)), "w")}</div></li>`;
+    return `<li data-session="${esc(w.session)}"><span class="w-src">${tipLink(d, esc(SOURCE_KO[w.source] || w.source), "w")}</span> <b>${tipLink({ session: w.session }, esc(w.session), "w")}</b> <span class="muted">${esc(span(until - w.t))} 전부터</span><div class="w-title">${tipLink(d, esc(trunc(w.title, 90)), "w")}</div></li>`;
   };
-  const recent = m.openWaits.filter((w) => w.t >= m.since).reverse();
-  const older = m.openWaits.filter((w) => w.t < m.since);
+  const recent = waits.filter((w) => w.t >= since).reverse();
+  const older = waits.filter((w) => w.t < since);
   $("#ap-waits-list").innerHTML = (recent.map(waitLi).join("") || `<li class="muted">이 기간에 열린 기다림이 없습니다.</li>`)
     + (older.length ? `<li class="older"><details><summary>이전부터 열린 기다림 ${older.length}건</summary><ol>${older.map(waitLi).join("")}</ol></details></li>` : "");
-  const notice = $("#ap-notice");
-  notice.hidden = !(st.notes && st.notes.length);
-  notice.textContent = (st.notes || []).join(" · ");
-  animate(before);
 }
 
 /* One read at a time: a change that comes while a read runs is kept and

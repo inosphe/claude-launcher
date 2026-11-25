@@ -32,7 +32,14 @@
         reference and no row under them fold, per parent, into one row
         (+N개 자식, each child's fork and line drawn on it, a tooltip listing
         them); ▸ opens a parent's, ▾ folds them again, the opened parents
-        kept in localStorage (claunch-5cijd.26 SCOPE ADD 2). */
+        kept in localStorage (claunch-5cijd.26 SCOPE ADD 2);
+    10. the waits list fills from the light timeline/view?shape=waits answer
+        while the other reads (the events, the edges, the stats and the
+        picture's shape=path view) are still on the way (claunch-5cijd.28);
+    11. a daemon that predates shape (its static files moved on, its code
+        did not) answers both reads with the whole view: the list and the
+        picture are the ones the shaped answers draw. The fixture answers
+        shape as the daemon does (projection.SHAPES) except in that mode. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -112,11 +119,34 @@ const FOLD = {
     decisions: [{ key: "d-k3", session: "k3", source: "ask", t: iso(F0 + 200), t_close: null, state: "open", title: "k3의 질문" }] },
 };
 
+// the daemon's shape_view (timeline/projection.py SHAPES): what a shaped
+// read leaves of the whole view
+const DECISION_FIELDS = ["key", "source", "session", "t", "t_close", "state", "title", "ignored"];
+const PAYLOAD_FIELDS = ["item", "id", "thread", "cwd", "scope"];
+const pick = (o, ks) => Object.fromEntries(ks.filter((k) => o && o[k] !== undefined).map((k) => [k, o[k]]));
+const shapeView = (tl, shape) => {
+  if (shape !== "waits" && shape !== "path") return tl;
+  let decs = tl.decisions || [];
+  if (shape === "waits") decs = decs.filter((d) => d.state === "open" && !d.ignored);
+  const out = { shape, decisions: decs.map((d) => ({ ...pick(d, DECISION_FIELDS), payload: pick(d.payload || {}, PAYLOAD_FIELDS) })),
+    sessions: Object.fromEntries(Object.entries(tl.sessions || {}).map(([n, v]) => [n, pick(v, shape === "waits" ? ["status"] : ["status", "issue", "task", "parent"])])) };
+  if (shape === "path") for (const k of ["events", "spans"]) out[k] = (tl[k] || []).map((e) => pick(e, ["session", "t"]));
+  return out;
+};
+
 let mode = "base";
 const log = [];
+// mode "slow": every read but the waits list's light one answers SLOW_MS late
+const SLOW_MS = 1500;
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture");
   const p = url.pathname;
+  if (mode === "slow" && p.startsWith("/api/") && !req.slowed
+      && !(p === "/api/timeline/view" && url.searchParams.get("shape") === "waits")) {
+    req.slowed = true;
+    setTimeout(() => server.emit("request", req, res), SLOW_MS);
+    return;
+  }
   const q = (k) => Number(url.searchParams.get(k));
   const json = (obj) => { res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(obj)); };
   if (p.startsWith("/api/")) {
@@ -137,7 +167,10 @@ const server = http.createServer((req, res) => {
       return json({ edges: EDGES.filter((e) => e.at >= since && e.at <= until), nodes: {}, owners: {} });
     }
     if (p === "/api/refgraph/stats") return json(STATS);
-    if (p === "/api/timeline/view") return json(mode === "fold" ? FOLD.timeline : TIMELINE);
+    if (p === "/api/timeline/view") {
+      const whole = mode === "fold" ? FOLD.timeline : TIMELINE;
+      return json(mode === "noshape" ? whole : shapeView(whole, url.searchParams.get("shape")));
+    }
     res.writeHead(404); res.end("{}"); return;
   }
   const file = p.startsWith("/static/") ? path.join(root, p.slice("/static/".length)) : null;
@@ -525,6 +558,61 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
     await page.close();
     mode = "base";
     await ctx.close();
+
+    // 10. the waits list before the picture: the light answer draws it while
+    // the four reads wait SLOW_MS
+    mode = "slow"; log.length = 0;
+    ctx = await newCtx();
+    page = await ctx.newPage();
+    page.on("pageerror", (e) => errors.push(String(e)));
+    const t0 = Date.now();
+    await page.goto(base + "?range=1");
+    await page.waitForFunction(() => document.querySelectorAll("#ap-waits-list li[data-session]").length > 0);
+    const early = await page.evaluate(() => ({
+      waits: [...document.querySelectorAll("#ap-waits-list > li")].map((e) => e.className || e.dataset.session),
+      count: document.querySelector("#ap-waits-count").textContent,
+      chart: !!document.querySelector("#ap-chart svg"),
+      booted: document.documentElement.dataset.booted || "",
+    }));
+    assert.ok(Date.now() - t0 < SLOW_MS, `the list came before the slow reads (${Date.now() - t0} ms)`);
+    assert.deepEqual(early, { waits: ["a", "older"], count: "2", chart: false, booted: "" }, "the list is drawn, the picture is not yet");
+    await page.waitForFunction(() => document.documentElement.dataset.booted === "1" && window.attnPath.st.busy === 0);
+    assert.ok(await page.$("#ap-chart svg"), "the picture follows");
+    assert.deepEqual(await page.$$eval("#ap-waits-list > li", (els) => els.map((e) => e.className || e.dataset.session)), ["a", "older"], "the picture's draw keeps the same list");
+    assert.equal(await page.evaluate(() => window.attnPath.st.waitsEarly), 1);
+    const views = log.filter((u) => u.startsWith("/api/timeline/view?")).map((u) => new URLSearchParams(u.split("?")[1]).get("shape")).sort();
+    assert.deepEqual(views, ["path", "waits"], "one light read and the picture's");
+    // a later read (a poll's) reads no light answer: the list is on the page
+    log.length = 0;
+    await page.evaluate(() => window.attnPath.refresh(["timeline"]));
+    assert.deepEqual(log.filter((u) => u.startsWith("/api/timeline/view?")).map((u) => new URLSearchParams(u.split("?")[1]).get("shape")), ["path"]);
+    await page.close();
+    mode = "base";
+    await ctx.close();
+
+    // 11. a daemon that ignores shape: both reads get the whole view
+    const drawn = async () => {
+      const c = await newCtx();
+      const pg = await open(c, "?range=1");
+      const out = await pg.evaluate(() => ({
+        waits: document.querySelector("#ap-waits-list").innerHTML,
+        count: document.querySelector("#ap-waits-count").textContent,
+        rows: window.attnPath.st.model.rows.map((r) => [r.session, r.y, !!r.thin, r.parent || null]),
+        nodes: window.attnPath.st.model.nodes.length,
+        marks: window.attnPath.st.model.marks.map((m) => [m.kind, m.session, Math.round(m.x)]),
+        early: window.attnPath.st.waitsEarly,
+      }));
+      await pg.close(); await c.close();
+      return out;
+    };
+    log.length = 0;
+    const shaped = await drawn();
+    assert.ok(log.some((u) => u.includes("shape=waits")) && log.some((u) => u.includes("shape=path")));
+    mode = "noshape";
+    const whole = await drawn();
+    mode = "base";
+    assert.ok(shaped.rows.length > 0 && shaped.count === "2");
+    assert.deepEqual(whole, shaped, "the whole view draws what the shaped answers draw");
 
     assert.deepEqual(errors, []);
     console.log("attnpath_browser: ok");
