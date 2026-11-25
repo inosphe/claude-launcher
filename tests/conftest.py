@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+import _no_disk_sync
 from claude_launcher import config, harnesses, provider_presets, pytest_venv, test_tiers, test_window
 from claude_launcher.daemon import bd_serve as beads_serve
 
@@ -264,6 +265,21 @@ def pytest_unconfigure(config):
     # Sessionfinish is skipped by some early pytest failures. Release is
     # idempotent, so this is the process-exit backstop.
     _release_test_window()
+
+
+@pytest.fixture(autouse=True)
+def disk_sync_off(request, monkeypatch):
+    """No test waits for SQLite commits or ``os.fsync`` to reach the disk.
+
+    Every connection the test process opens runs with ``synchronous=OFF`` and
+    ``os.fsync`` is a no-op until the test ends (tests/_no_disk_sync.py,
+    claunch-brr7b). A test that checks durability itself carries
+    ``@pytest.mark.durable_disk`` and keeps the real flushes. The name sorts
+    before ``home`` so the connections that fixture's setup opens are covered
+    too (pytest orders same-scope autouse fixtures by name).
+    """
+    if request.node.get_closest_marker(_no_disk_sync.MARKER) is None:
+        _no_disk_sync.apply(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
