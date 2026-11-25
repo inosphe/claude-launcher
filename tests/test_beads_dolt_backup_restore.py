@@ -70,9 +70,19 @@ def _env(home: Path, port: int) -> dict:
     """
     cfg = home / "gitconfig"
     if not cfg.exists():
-        cfg.write_text("")
+        # dolt pushes a git remote through a cache under
+        # ``.dolt/git-remote-cache/<64 hex>/repo.git/refs/dolt/blobstore/...``,
+        # 176 characters below the server directory. Past Windows' 260-character
+        # limit git fails with "Filename too long"; core.longpaths lifts that
+        # (measured with git 2.48.1.windows.1: a 263-character ref lock then
+        # works, a 278-character one still fails with "couldn't set", cause
+        # unknown). backup_rig keeps the prefix short as well.
+        cfg.write_text("[core]\n\tlongpaths = true\n" if os.name == "nt" else "")
     return {
         "HOME": str(home),
+        # Windows resolves ``~`` from USERPROFILE, not HOME: without this bd
+        # reads the machine's ~/.beads/shared-server (its real server on 3308).
+        "USERPROFILE": str(home),
         "BEADS_SHARED_SERVER_DIR": str(home / ".beads" / "shared-server"),
         "BEADS_DOLT_PORT": str(port),
         "BD_NON_INTERACTIVE": "1",
@@ -105,9 +115,21 @@ def _child_env(env: dict) -> dict:
 
 
 def _run(argv, cwd, env, timeout=300):
+    # bd and dolt write UTF-8; the locale codec (cp949 on a Korean Windows)
+    # fails in the reader thread and leaves stdout as None.
     p = subprocess.run(argv, cwd=cwd, env=_child_env(env),
-                       capture_output=True, text=True, timeout=timeout)
+                       capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=timeout)
     return p.returncode, p.stdout, p.stderr
+
+
+def _url(path: Path) -> str:
+    """A ``file://`` URL dolt can parse on every OS.
+
+    ``f"file://{path}"`` is ``file://C:\t\...`` on Windows, which dolt reads
+    as host ``C`` and port ``\t\...`` and refuses ("invalid port").
+    """
+    return Path(path).as_uri()
 
 
 def _axes(export_jsonl: Path) -> dict:
@@ -125,13 +147,20 @@ def _axes(export_jsonl: Path) -> dict:
 
 
 @pytest.fixture
-def backup_rig(tmp_path):
+def backup_rig(tmp_path_factory):
     """An isolated home, a bare git remote, and a board with a known shape."""
     import shutil
     if shutil.which("bd") is None:
         pytest.skip("bd is not installed here")
     if shutil.which("git") is None:
         pytest.skip("git is not installed here")
+
+    # ``<basetemp>/d<N>`` instead of ``tmp_path`` (``<basetemp>/<test name
+    # truncated to 30>0``): dolt's git-remote cache adds 176 characters below
+    # the server directory, and with a gate basetemp
+    # (``C:/t/<session>c<MMDDHHMMSS>/popen-gwN``) the test-name segment pushed
+    # the ref lock to 278 characters on Windows, where git refuses it.
+    tmp_path = tmp_path_factory.mktemp("d")
 
     home = tmp_path / "home"
     shared = home / ".beads" / "shared-server"
@@ -209,7 +238,7 @@ def test_register_write_push_carries_the_four_axes(backup_rig):
     assert "on" in out, out
 
     rc, out, err = _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                                     f"file://{rig['remote']}"],
+                                     _url(rig['remote'])],
                         rig["root"], rig["env"])
     assert rc == 0, err
     rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
@@ -231,7 +260,7 @@ def test_obstacle_1_board_dot_beads_deletion_does_not_delete_the_data(backup_rig
     """
     rig = backup_rig
     _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+                      _url(rig['remote'])], rig["root"], rig["env"])
     _run(rig["db"] + ["dolt", "push", "--no-adopt", "--remote", "origin"],
          rig["root"], rig["env"])
 
@@ -258,7 +287,7 @@ def test_obstacle_2_dropping_the_database_alone_leaves_a_stale_cache(backup_rig)
     """
     rig = backup_rig
     _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+                      _url(rig['remote'])], rig["root"], rig["env"])
     _run(rig["db"] + ["dolt", "push", "--no-adopt", "--remote", "origin"],
          rig["root"], rig["env"])
 
@@ -301,7 +330,7 @@ def test_obstacle_3_clearing_the_data_root_clones_but_reads_empty(backup_rig):
     rig = backup_rig
     before = _export(rig, "before.jsonl")
     _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+                      _url(rig['remote'])], rig["root"], rig["env"])
     rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
                                      "--remote", "origin"],
                         rig["root"], rig["env"])
@@ -434,14 +463,14 @@ def test_obstacle_3_answer_the_dolt_cli_reads_the_SAME_ref_fine(backup_rig):
     rig = backup_rig
     before = _export(rig, "before.jsonl")
     _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+                      _url(rig['remote'])], rig["root"], rig["env"])
     rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
                                      "--remote", "origin"],
                         rig["root"], rig["env"])
     assert rc == 0, (out, err)
 
     clone_dir = rig["root"].parent / "dolt-clone"
-    rc, out, err = _dolt("clone", f"file://{rig['remote']}",
+    rc, out, err = _dolt("clone", _url(rig['remote']),
                          str(clone_dir), cwd=rig["root"], env=rig["env"])
     assert rc == 0, (out, err)
 
@@ -474,7 +503,7 @@ def test_obstacle_3_answer_cli_clone_lands_where_the_server_expects(backup_rig):
     rig = backup_rig
     before = _export(rig, "before.jsonl")
     _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      f"file://{rig['remote']}"], rig["root"], rig["env"])
+                      _url(rig['remote'])], rig["root"], rig["env"])
     rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
                                      "--remote", "origin"],
                         rig["root"], rig["env"])
@@ -486,7 +515,7 @@ def test_obstacle_3_answer_cli_clone_lands_where_the_server_expects(backup_rig):
 
     import shutil
     shutil.rmtree(server_db, ignore_errors=True)
-    rc, out, err = _dolt("clone", f"file://{rig['remote']}", str(server_db),
+    rc, out, err = _dolt("clone", _url(rig['remote']), str(server_db),
                          cwd=rig["root"], env=rig["env"])
     assert rc == 0, (out, err)
 
@@ -651,7 +680,7 @@ def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
     rig = backup_rig
     before = _export(rig, "doc-before.jsonl")
     rc, out, err = _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                                     f"file://{rig['remote']}"],
+                                     _url(rig['remote'])],
                         rig["root"], rig["env"])
     assert rc == 0, (out, err)
     rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
@@ -669,11 +698,18 @@ def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
     assert kept.exists(), "the aside copy must survive; the runbook says mv"
 
     # Fill the document's placeholders and run ITS command, unaltered.
-    script = command.replace("file://<repo>.git", f"file://{rig['remote']}")
-    script = script.replace("$SHARED/<db>", str(server_db))
+    script = command.replace("file://<repo>.git", _url(rig['remote']))
+    script = script.replace("$SHARED/<db>", server_db.as_posix())
     assert "<" not in script, (
         f"a placeholder the test does not know survived: {script!r}")
-    rc, out, err = _run(["bash", "-lc", script], rig["root"], rig["env"])
+    # The bash on PATH, resolved here: Windows' CreateProcess looks in
+    # System32 before PATH, and System32\bash.exe is WSL's, whose PATH has no
+    # ``dolt`` (exit 127) and whose paths are not this checkout's.
+    import shutil
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is not installed here")
+    rc, out, err = _run([bash, "-lc", script], rig["root"], rig["env"])
     assert rc == 0, (
         f"the runbook's own command failed: {script}\n{out}\n{err}")
 
