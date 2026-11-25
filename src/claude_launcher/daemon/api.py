@@ -14804,10 +14804,11 @@ async def h_sessions_check(request: web.Request) -> web.Response:
             checked_body["mesh"] = settled
     # The secondary meshes (claunch-lrdva): read exactly as the create reads
     # them, so a name the create would refuse is refused here too. Resolving a
-    # workspace or a profile is deliberately NOT done — those are the create's
-    # own refusals and reproducing them here would make this route a second
-    # implementation of the create, which is the drift this route exists to
-    # avoid.
+    # profile is deliberately NOT done — that is the create's own refusal and
+    # reproducing it here would make this route a second implementation of the
+    # create, which is the drift this route exists to avoid. The workspace IS
+    # resolved below, through the create's own function, because it decides
+    # which directory the landing precheck reads (claunch-d3m9i).
     main_mesh = str(checked_body.get("mesh") or "").strip()
     try:
         extra = onboard._extra_meshes(
@@ -14821,24 +14822,44 @@ async def h_sessions_check(request: web.Request) -> web.Response:
     # inputs; empty means this session files no landing request at all and
     # there is nothing to grade.
     cwd = str(body.get("cwd") or "").strip()
-    if not cwd:
+    # A `workspace` (the Spawn child form's directory pick, an agent's spawn)
+    # is the directory the create would start in, resolved by the create's
+    # own function (`spawn.resolve_workspace`, which `spawn.check` calls) and
+    # ahead of the project default and the parent's directory, in the
+    # create's order (claunch-d3m9i). One it cannot resolve is the create's
+    # refusal, said here in the create's words; the precheck is then not run
+    # at all, because falling back to the parent's directory would grade a
+    # repository the session would never be in.
+    workspace = str(body.get("workspace") or "").strip()
+    unresolved = ""
+    if workspace:
+        try:
+            if cwd:
+                raise spawn_mod.SpawnDenied(spawn_mod.BOTH_DIRS)
+            cwd = spawn_mod.resolve_workspace(workspace)
+        except spawn_mod.SpawnDenied as exc:
+            unresolved = str(exc)
+            errors.append(unresolved)
+    if not cwd and not unresolved:
         project = str(body.get("project") or "").strip()
         try:
             cwd = (projects.default_cwd(projects.require(project).name)
                    if project else "") or ""
         except projects.ProjectError:
             cwd = ""
-    if not cwd:
+    if not cwd and not unresolved:
         cwd = manager.get(parent).sdef.cwd if parent else ""
-    try:
-        precheck = await asyncio.to_thread(
-            onboard.landing_precheck, manager, mesh_mgr,
-            cwd=cwd, name=name, parent=parent,
-            relation=str(body.get("relation") or ""), body=checked_body,
-        )
-    except Exception:  # noqa: BLE001 - a check must not become a failure
-        log.warning("landing precheck failed for %s", name, exc_info=True)
-        precheck = None
+    precheck = None
+    if not unresolved:
+        try:
+            precheck = await asyncio.to_thread(
+                onboard.landing_precheck, manager, mesh_mgr,
+                cwd=cwd, name=name, parent=parent,
+                relation=str(body.get("relation") or ""), body=checked_body,
+            )
+        except Exception:  # noqa: BLE001 - a check must not become a failure
+            log.warning("landing precheck failed for %s", name, exc_info=True)
+            precheck = None
     if precheck is not None:
         out["landing"] = precheck
         message = onboard.precheck_message(precheck, name)
