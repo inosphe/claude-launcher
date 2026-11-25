@@ -1411,15 +1411,19 @@ class ThreadStore:
     # only what lets the guest's own thread_* tools find it again.
 
     def remote_guest_put(self, session: str, machine: str, tid: str, *, owner: str = "",
-                         title: str = "", status: str = "open", topic_summary: str = "",
-                         topic_by: str = "") -> dict:
+                         title: str = "", status: str = "open",
+                         topic_summary: Optional[str] = None,
+                         topic_by: Optional[str] = None) -> dict:
         """Record (or refresh) that ``session`` is a guest of ``machine``'s
         thread ``tid``.
 
         ``topic_summary``/``topic_by`` are what the host said the thread is
-        about (claunch-xf9wv). A peer that does not send them (an older
-        daemon) leaves the stored value as it was -- and a fresh row keeps
-        both empty, which is how the pane knows to draw no summary line."""
+        about (claunch-xf9wv). ``None`` means the peer said nothing about it --
+        an older daemon that does not send the fields -- and the stored value
+        stays as it was. A string, **including the empty one**, is what the peer
+        said: an empty summary is the host clearing it, and it clears here too
+        (claunch-xf9wv rework). A fresh row keeps both empty either way, which
+        is how the pane knows to draw no summary line."""
         session, machine, tid = str(session or ""), str(machine or ""), str(tid or "")
         if not (session and machine and tid):
             raise ThreadError("session, machine and thread are required")
@@ -1432,13 +1436,12 @@ class ThreadStore:
                 " owner = CASE WHEN excluded.owner != '' THEN excluded.owner ELSE owner END,"
                 " title = CASE WHEN excluded.title != '' THEN excluded.title ELSE title END,"
                 " status = excluded.status,"
-                " topic_summary = CASE WHEN excluded.topic_summary != '' THEN excluded.topic_summary"
-                " ELSE topic_summary END,"
-                " topic_by = CASE WHEN excluded.topic_summary != '' THEN excluded.topic_by"
-                " ELSE topic_by END,"
+                " topic_summary = CASE WHEN ? THEN excluded.topic_summary ELSE topic_summary END,"
+                " topic_by = CASE WHEN ? THEN excluded.topic_by ELSE topic_by END,"
                 " updated_at = excluded.updated_at",
                 (session, machine, tid, str(owner or "")[:MAX_TITLE], str(title or "")[:MAX_TITLE],
-                 status, str(topic_summary or "")[:MAX_TOPIC], str(topic_by or "")[:16], _now()))
+                 status, str(topic_summary or "")[:MAX_TOPIC], str(topic_by or "")[:16], _now(),
+                 topic_summary is not None, topic_by is not None))
         return self.remote_guest_get(session, tid) or {}
 
     def remote_guest_drop(self, session: str, machine: str, tid: str) -> bool:

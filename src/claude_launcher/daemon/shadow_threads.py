@@ -285,12 +285,15 @@ def _refresh_pointer(app, actor: str, pointer: dict, res) -> None:
                                         owner=str(t.get("session") or ""),
                                         title=str(t.get("title") or ""),
                                         status=str(t.get("status") or "open"),
-                                        # A host that does not send them leaves
-                                        # the stored summary as it was, and a
-                                        # fresh pointer without them draws no
-                                        # summary line (claunch-xf9wv).
-                                        topic_summary=str(t.get("topic_summary") or ""),
-                                        topic_by=str(t.get("topic_by") or ""))
+                                        # A key the host did not send is None --
+                                        # an older daemon, keep what is stored.
+                                        # A key it sent with an empty value is
+                                        # the host clearing its summary, and the
+                                        # clear travels (claunch-xf9wv rework).
+                                        topic_summary=(str(t.get("topic_summary") or "")
+                                                       if "topic_summary" in t else None),
+                                        topic_by=(str(t.get("topic_by") or "")
+                                                  if "topic_by" in t else None))
     except thread_store.ThreadError:
         pass
 
@@ -512,10 +515,13 @@ def install(app, core: dict) -> None:
                                         title=str(meta.get("title") or ""),
                                         status=str(meta.get("status") or "open"),
                                         # The host's summary, when it sends one
-                                        # (claunch-xf9wv). A host that does not
-                                        # leaves what the pointer holds alone.
-                                        topic_summary=str(meta.get("topic_summary") or ""),
-                                        topic_by=str(meta.get("topic_by") or ""))
+                                        # (claunch-xf9wv). A key it left out is
+                                        # None -- keep what the pointer holds; a
+                                        # key it sent empty is a clear.
+                                        topic_summary=(str(meta.get("topic_summary") or "")
+                                                       if "topic_summary" in meta else None),
+                                        topic_by=(str(meta.get("topic_by") or "")
+                                                  if "topic_by" in meta else None))
             except thread_store.ThreadError as exc:
                 return _json_error(400, str(exc))
         block = framed_block(machine, meta, text, removed=body.get("removed") is True)

@@ -508,6 +508,14 @@ def test_remote_guest_pointer_keeps_the_hosts_summary(tmp_path):
     assert row["title"] == "renamed"
     assert row["topic_summary"] == "로그 형식 결정을 기다리는 중\n둘째 줄은 대기 이유"
 
+    # The host clears its summary: it sends the key with an empty value, and
+    # the clear travels (claunch-xf9wv rework). Saying nothing (None) and
+    # saying "empty" are different things.
+    threads.remote_guest_put("sb", "pcA", "th-1", topic_summary="", topic_by="")
+    row = threads.remote_guest_get("sb", "th-1")
+    assert row["topic_summary"] == "" and row["topic_by"] == ""
+    assert row["title"] == "renamed"       # the rest of the pointer is untouched
+
     # A thread whose host wrote no summary draws none ('' -- not None, so the
     # pane's `if (t.topic_summary)` sees a plain empty value).
     threads.remote_guest_put("sb", "pcA", "th-2", title="no summary here")
@@ -583,6 +591,17 @@ def test_a_remote_guests_list_shows_the_hosts_summary(home, tmp_path):
             resp = await client_b.get("/api/threads?session=sb", headers=BEARER_B)
             rows = (await resp.json())["guest_threads"]
             assert rows[0]["topic_summary"] == moved
+            assert rows[0]["title"] == "review me"
+
+            # The host clears the summary: the clear reaches the guest's
+            # pointer and its list stops drawing one (claunch-xf9wv rework).
+            threads_a.set_topic("sa", tid, "")
+            resp = await client_b.get(f"/api/threads/{tid}?reader=sb", headers=BEARER_B)
+            assert resp.status == 200, await resp.text()
+            assert await _wait_for(lambda: threads_b.remote_guest_get("sb", tid)["topic_summary"] == "")
+            resp = await client_b.get("/api/threads?session=sb", headers=BEARER_B)
+            rows = (await resp.json())["guest_threads"]
+            assert rows[0]["topic_summary"] == ""
             assert rows[0]["title"] == "review me"
         finally:
             await client_a.close()
