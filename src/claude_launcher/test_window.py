@@ -335,10 +335,6 @@ def _runner_grant() -> Optional[WindowGrant]:
         return None
     _runner_state.clear()
     _runner_state.update({"done": spec.get("done") or "", "grant_id": grant_id})
-    pid_file = spec.get("pid") or ""
-    if pid_file:
-        with contextlib.suppress(OSError):
-            Path(pid_file).write_text(f"{os.getpid()}\n", encoding="ascii")
     if spec.get("watch") == "stdin":
         _watch_root(sys.stdin.fileno())
     return WindowGrant(
@@ -445,7 +441,7 @@ def run_deferrable(grant: WindowGrant, argv: Sequence[str], *,
     env = dict(os.environ)
     env[WINDOW_DEFER_RUNNER_ENV] = json.dumps({
         "grant_id": grant.grant_id, "cls": grant.cls, "advisory_n": grant.advisory_n,
-        "wait_seconds": grant.wait_seconds, "done": str(done), "pid": str(pid_file),
+        "wait_seconds": grant.wait_seconds, "done": str(done),
         "watch": "stdin",
     })
     kw: dict = {}
@@ -458,6 +454,16 @@ def run_deferrable(grant: WindowGrant, argv: Sequence[str], *,
     # The runner's stdin is a pipe only this root writes: its EOF tells the
     # runner the root died before a handoff (see ``_watch_root``).
     proc = subprocess.Popen(list(argv), env=env, stdin=subprocess.PIPE, **kw)
+    # The pid file names the pid the grant is handed to (proc.pid), written
+    # here before the poll loop, so before any exit 75. The runner does not
+    # write it: on Windows a venv's python.exe is a launcher that starts the
+    # interpreter as its child, so the runner's os.getpid() is not proc.pid
+    # (claunch-5xqhd.3.4). On POSIX Popen execs argv in the forked child, so
+    # proc.pid is the runner's own pid and the file's content is unchanged.
+    with contextlib.suppress(OSError):
+        tmp = Path(str(pid_file) + ".tmp")
+        tmp.write_text(f"{proc.pid}\n", encoding="ascii")
+        os.replace(tmp, pid_file)
     tried = False
     try:
         while True:
