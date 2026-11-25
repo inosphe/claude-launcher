@@ -29,6 +29,8 @@ the landing request, and ``confirm-landed`` (a daemon probe in the real file).
 from __future__ import annotations
 
 import contextlib
+import copy
+import functools
 import io
 import json
 from pathlib import Path
@@ -42,10 +44,17 @@ from claude_launcher.cflow2 import frontend, layers, runtime
 V2 = Path(claude_launcher.__file__).parent / "workflows" / "v2" / "improv-worker-v2.yaml"
 
 
+@functools.lru_cache(maxsize=None)
+def _parsed_doc(text: str) -> Dict[str, Any]:
+    return yaml.safe_load(text)
+
+
 def _doc() -> Dict[str, Any]:
     # plain mappings: the drive chart is re-dumped with safe_dump. None of the
     # pieces read here carries a bare ``on:`` key (YAML 1.1 reads it as True).
-    return yaml.safe_load(V2.read_text(encoding="utf-8"))
+    # The package file is parsed once per process (keyed by its text, so an
+    # edit is re-read) and each caller gets its own copy to mutate.
+    return copy.deepcopy(_parsed_doc(V2.read_text(encoding="utf-8")))
 
 
 def _find(tree: Any, key: str, value: Any) -> Any:
