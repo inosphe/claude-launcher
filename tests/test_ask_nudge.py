@@ -7,9 +7,12 @@ T2 the clock stamps an unanswered ask when its nudge is due and lays the next
 T3 the stop button's mark is on the ask entry, so a store opened again on the
    same file (a daemon restart) still does not nudge it -- the question itself
    keeps waiting and can still be answered
-T4 an answered, withdrawn or gate-closed ask is never nudged, and neither is
-   one whose gate still waits (which is nudged)
+T4 an answered, withdrawn or gate-closed ask is never nudged; a gate whose
+   run cannot be read is still nudged (8aw16.1's rule: unknown is waited on)
 T5 the rail carries the asks a nudge went out for, per session, with the count
+T6 an ask posted before this feature has no schedule block; its message time
+   dates it, so a long-waiting card is nudged at the next tick and the
+   schedule continues from there
 """
 
 import pytest
@@ -95,17 +98,55 @@ def test_t4_settled_and_closed_asks_are_not_nudged(st, tmp_path, monkeypatch):
     st.withdraw(S.USER, tid, withdrawn["seq"], kind="cancel")
     assert st.due_asks(START + 24 * 3600) == []
 
-    # A gate entry whose run cannot be read is not an open gate: no nudge.
-    closed = _ask(st, tid, gate={"kind": "ask", "ask": "ask2-dead", "cwd": "/nope", "scope": "s1@main"})
-    assert ask_nudge.tick(st, now=START + 30 * 60) == []
+    # A gate entry whose run cannot be READ is not closed: 8aw16.1's rule
+    # (thread_gates.states_of) calls that state "unknown", and a person still
+    # waits on it -- so the nudge keeps going rather than going quiet when the
+    # daemon is in trouble.
+    def _boom(**_kw):
+        raise RuntimeError("run store unreadable")
+    monkeypatch.setattr(cflow_runtime, "status", _boom)
+    unknown = _ask(st, tid, gate={"kind": "ask", "ask": "ask2-x", "cwd": "/run", "scope": "s1@main"})
+    sent = ask_nudge.tick(st, now=START + 30 * 60)
+    assert [(s["seq"], s["count"]) for s in sent] == [(unknown["seq"], 1)]
+    assert ask_nudge.gate_open({"data": {"gate": {"kind": "ask", "ask": "ask2-x",
+                                                  "cwd": "/run", "scope": "s1@main"}}})
 
-    # The run still waits on this one, so it is nudged like a plain ask.
+    # A run that says it moved past the gate closes it; one that still waits
+    # is nudged like a plain ask.
     monkeypatch.setattr(cflow_runtime, "status", lambda **_kw: {
         "status": "running", "asks": [{"ask": "ask2-live"}], "choices": []})
     live = _ask(st, tid, gate={"kind": "ask", "ask": "ask2-live", "cwd": "/run", "scope": "s1@main"})
+    stale = _ask(st, tid, gate={"kind": "ask", "ask": "ask2-gone", "cwd": "/run", "scope": "s1@main"})
     sent = ask_nudge.tick(st, now=START + 30 * 60)
     assert [(s["seq"], s["count"]) for s in sent] == [(live["seq"], 1)]
-    assert closed["seq"] not in [s["seq"] for s in sent]
+    assert stale["seq"] not in [s["seq"] for s in sent]
+
+    # The run ended: nothing it posted still waits.
+    monkeypatch.setattr(cflow_runtime, "status", lambda **_kw: {"status": "done", "asks": [], "choices": []})
+    assert not ask_nudge.gate_open({"data": {"gate": {"kind": "ask", "ask": "ask2-live",
+                                                     "cwd": "/run", "scope": "s1@main"}}})
+
+
+def test_t6_an_ask_from_before_the_schedule_is_dated_by_its_message(st, monkeypatch):
+    """The cards that waited longest are the ones posted before this feature,
+    and they carry no ``nudge`` block at all. Its message time dates it, so
+    the person is told once at the next tick and the schedule runs from there."""
+    tid = _thread(st)
+    old = st.post("s1", tid, "예전 질문", kind="ask",
+                  data={"type": "text", "choices": [], "answer": None})["message"]
+    assert "nudge" not in (old.get("data") or {})
+
+    # Its message time is the clock's origin: nothing before it plus the base.
+    at = S.nudge_due_at(old)
+    assert at is not None
+    assert ask_nudge.tick(st, now=START + 60) == [], "the message is dated long before START"
+    sent = ask_nudge.tick(st, now=at + 1)
+    assert [(s["seq"], s["count"]) for s in sent] == [(old["seq"], 1)]
+
+    row = [m for m in st.read(tid)["messages"] if m["kind"] == "ask"][0]
+    assert row["data"]["nudge"]["count"] == 1
+    assert row["data"]["nudge"]["next_at"] == at + 1 + S.NUDGE_BASE
+    assert st.rail_nudges()["s1"][0]["count"] == 1
 
 
 def test_t5_the_rail_carries_what_was_nudged(st):

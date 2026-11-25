@@ -206,6 +206,8 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
 | 보내는 자리 | 데몬의 `daemon/ask_nudge.py`가 1분마다 훑어 due인 ask에 다음 시각을 도장 찍는다. 도장이 곧 발송이다 — 대시보드는 쓰레드 rail(`GET /api/threads/rail`)의 `nudges`로 그 ask의 `count`를 읽어 알림 카드를 세운다(기존 thread reply 카드와 같은 경로, 알림 기록·벨 포함) |
 | 끄기 | 카드의 「nudge 끄기」가 `POST /api/threads/<id>/asks/<seq>/nudge-stop`. 질문 자체는 계속 대기하고, 끈 ask는 버튼 대신 「nudge 꺼짐」을 보인다. 답변·철회된 ask는 409 |
 | 멈추는 조건 | 답변(`answer.at`)·철회(`withdrawal`)·끈 ask(`nudge.stopped_at`)에는 나가지 않고, 게이트 ask는 런이 더 기다리지 않으면(닫힘) 나가지 않는다 — 판정은 `thread_gates.annotate`와 같다 |
+| 이전에 올라온 ask | 이 기능 전에 올라온 ask에는 `nudge` 블록이 없다. 그 카드들이야말로 가장 오래 기다린 것이다 — 메시지 시각을 일정의 기준으로 삼아(`nudge_due_at`, `at + 30분`) 다음 주기에 한 번 알리고, 그때부터 수열이 이어진다 |
+| 런을 읽지 못할 때 | 게이트 ask의 런을 읽지 못하면 **여전히 기다리는 것**으로 본다(claunch-8aw16.1의 `states_of`가 그 상태를 `unknown`, `still_waited`가 대기로 읽는 것과 같은 규칙). 읽지 못한 것을 닫힘으로 읽으면 데몬이 곤란할 때 정확히 알림이 멎는다 |
 
 - 서버 술어와 화면 표시가 어긋나지 않게, ask 목록(`_open_ask_list`)이 `nudge`(count·stopped_at)를 함께 싣는다.
 - 하네스: `tests/web/threadspane_check.js`(버튼·끄기 표시), `tests/web/noticehistory_check.js`(count별 카드 한 번), `tests/test_ask_nudge.py`(간격·재기동·제외).

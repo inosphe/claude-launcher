@@ -42,10 +42,9 @@ log = logging.getLogger(__name__)
 #: How often the clock looks for due asks. A nudge is minutes apart, so a
 #: minute of slack matters to nobody; the store query is cheap.
 POLL = 60.0
-#: An ask with a stop recorded is skipped by the store; a gate ask whose run
-#: no longer waits is skipped here. Nothing else holds an ask back -- an ask
-#: with no ``nudge`` block at all (written before this feature) is due only
-#: once it has one, which the store's query already requires.
+#: An ask with a stop recorded is skipped by the store, and an ask posted
+#: before this feature has no schedule block: the store dates it from its own
+#: message time, so the cards that waited longest are the first nudged.
 PACE = {"strategy": "fibonacci", "max": thread_store.NUDGE_MAX}
 
 
@@ -64,7 +63,14 @@ def next_at(base: float, step: int, *, now: float) -> float:
 def gate_open(row: dict) -> bool:
     """Whether a gate entry still waits on the person. A plain ask (no
     ``data["gate"]``) always does; a gate entry is judged by its run, the same
-    way ``thread_gates.annotate`` marks a card (claunch-1kd6q)."""
+    way ``thread_gates.annotate`` marks a card (claunch-1kd6q).
+
+    A run that cannot be read is **still waited on** (claunch-8aw16.1's rule,
+    ``thread_gates.states_of``: an unreadable run is ``unknown``, and
+    ``still_waited`` keeps it). Reading it as closed would silence the nudge
+    exactly when the daemon is in trouble -- and a nudge is the one message
+    that should survive that. Only a run that says it is no longer live, or
+    no longer lists this gate, closes it."""
     gate = (row.get("data") or {}).get("gate")
     if not isinstance(gate, dict):
         return True
@@ -74,9 +80,11 @@ def gate_open(row: dict) -> bool:
         return True
     try:
         payload = cflow_runtime.status(cwd=cwd, scope=scope, tick=False)
-    except Exception:  # noqa: BLE001 -- an unreadable run is not an open gate
-        return False
-    if not payload or payload.get("status") not in cflow_runtime.LIVE_STATUSES:
+    except Exception:  # noqa: BLE001 -- an unreadable run is not a closed gate
+        return True
+    if not payload:
+        return True
+    if payload.get("status") not in cflow_runtime.LIVE_STATUSES:
         return False
     if gate.get("kind") == thread_gates.KIND_ASK:
         return gate.get("ask") in {a.get("ask") for a in payload.get("asks") or []}

@@ -243,6 +243,31 @@ def new_nudge(at: float) -> dict:
             "last_at": None, "stopped_at": None}
 
 
+def nudge_due_at(msg: dict) -> Optional[float]:
+    """When the ask's next nudge is due (epoch seconds), or None when its own
+    message time cannot be read.
+
+    An ask posted before this feature has no schedule block at all, and those
+    are exactly the cards that sat unanswered for days -- giving them no
+    nudge would keep the oldest problems quietest. Its message time stands in
+    as the schedule's origin, so such an ask is due at the first tick after
+    ``at + NUDGE_BASE``."""
+    nudge = (msg.get("data") or {}).get("nudge") or {}
+    when = nudge.get("next_at")
+    if isinstance(when, (int, float)) and not isinstance(when, bool):
+        return float(when)
+    at = msg.get("at")
+    if not at:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.timestamp() + NUDGE_BASE
+
+
 class ThreadError(Exception):
     status = 400
 
@@ -1970,24 +1995,27 @@ class ThreadStore:
 
     def due_asks(self, now: float) -> list:
         """The asks whose nudge is due at ``now`` (claunch-8aw16.2): an
-        unanswered, un-withdrawn agent ask whose ``nudge.next_at`` has come
-        and whose nudges the user has not stopped. The clock reads this and
-        stamps each one (:meth:`stamp_nudge`); whether a *gate* entry still
-        waits on the person is the caller's check (daemon/ask_nudge.py),
+        unanswered, un-withdrawn agent ask that is not stopped and whose next
+        firing has come -- the stored ``nudge.next_at``, or, for an ask that
+        predates the schedule (the cards that waited longest), its message
+        time plus ``NUDGE_BASE`` (:func:`nudge_due_at`). The clock reads this
+        and stamps each one (:meth:`stamp_nudge`); whether a *gate* entry
+        still waits on the person is the caller's check (daemon/ask_nudge.py),
         because the run is the authority for that and the entry is not."""
         with self._connect() as db:
             rows = db.execute(
                 "SELECT * FROM messages WHERE kind = 'ask' AND author = 'agent'"
                 " AND json_extract(data, '$.answer') IS NULL"
                 " AND json_extract(data, '$.withdrawal') IS NULL"
-                " AND json_extract(data, '$.nudge.next_at') IS NOT NULL"
                 " AND json_extract(data, '$.nudge.stopped_at') IS NULL"
-                " AND CAST(json_extract(data, '$.nudge.next_at') AS REAL) <= ?"
-                " ORDER BY seq", (float(now),),
+                " ORDER BY seq",
             ).fetchall()
         out = []
         for r in rows:
             msg = _message(r)
+            due = nudge_due_at(msg)
+            if due is None or due > float(now):
+                continue
             msg["session"] = r["session"]   # who is waiting, for the nudge card
             out.append(msg)
         return out
