@@ -172,8 +172,9 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 카드는 **답변 컨트롤**을 직접 싣는다(claunch-6djkn.2): 선택지 버튼·텍스트 입력·「질문 취소」가 카드
 안에 있고, 답은 말풍선과 같은 `POST /api/threads/<id>/asks/<seq>/answer`·`/withdraw`로 간다. 선택지
 ask의 옵션은 목록의 `choices`로 오므로 카드가 스레드를 다시 읽지 않고 답한다. 게이트 ask만 예외다 —
-그 선택지는 런에서 오고(읽을 때 `thread_gates.annotate`가 붙인다) 이 목록은 패널의 폴링에 실리므로,
-게이트 카드는 「카드로 이동해 답하기」를 눌러 메시지로 가서 답한다.
+그 선택지는 런에서 오고(`thread_gates.resolve`가 게이트 dict에 실어 저장된 `data.gate`의 `options`;
+읽기에서 붙는 것은 `thread_gates.annotate`의 `state`뿐이다) 이 목록은 게이트의 `kind`·`scope`·`child`만
+싣는 패널의 폴링이므로, 게이트 카드는 「카드로 이동해 답하기」를 눌러 메시지로 가서 답한다.
 
 ### 전체 쓰레드 페이지의 「답변 대기 N」 (claunch-8a47v)
 
