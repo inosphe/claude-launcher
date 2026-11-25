@@ -353,12 +353,36 @@ def load(name: str, cwd: Optional[str] = None) -> ir.Chart:
         )
     path = find(str(name), cwd)
     if path is None:
-        names = ", ".join(sorted(_candidates(cwd))) or "(none)"
+        candidates = _candidates(cwd)
+        names = ", ".join(sorted(candidates)) or "(none)"
         raise frontend.FrontendError(
             f"no v2 definition named {name!r} (available: {names}; searched "
             f"{', '.join(str(d) for _, d in search_dirs(cwd))})"
+            f"{v1_hint(str(name), cwd, candidates)}"
         )
     return _compile(path, cwd)
+
+
+def v1_hint(name: str, cwd: Optional[str], candidates: Optional[dict] = None) -> str:
+    """The sentence a "no v2 definition" refusal ends with when ``name`` is a
+    cflow v1 workflow (claunch-9hq34): it names the v1 engine, the v2
+    counterpart when the layers have ``<name>-v2``, and the session's run that
+    is likely already there. ``""`` when ``name`` is no v1 workflow either."""
+    try:
+        from ..cflow import state as cflow_state
+
+        v1 = {n for n, _ in cflow_state.list_workflows(cwd or None)}
+    except Exception:  # noqa: BLE001 - a hint never breaks the refusal
+        return ""
+    if name not in v1:
+        return ""
+    if candidates is None:
+        candidates = _candidates(cwd)
+    twin = f"{name}-v2"
+    counterpart = (f"; its v2 counterpart is {twin!r}" if twin in candidates else "")
+    return (f". {name!r} is a cflow v1 workflow{counterpart}. A session created "
+            f"with a v1 run already holds it: call the cflow v1 'status' tool "
+            f"rather than starting another run")
 
 
 def load_file(path: Union[str, Path], cwd: Optional[str] = None) -> ir.Chart:

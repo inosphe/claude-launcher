@@ -13,6 +13,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from claude_launcher import lineage, profile, store, workspaces
 from claude_launcher.cflow import engine as cflow_engine
 from claude_launcher.cflow import state as cflow_state
@@ -1159,6 +1161,70 @@ def test_the_opening_block_leads_with_the_parent(home, tmp_path):
         assert opening.endswith("take the API")
 
     asyncio.run(run())
+
+
+V2_ONE_TASK = (
+    "cflow: 2\n"
+    "name: look2\n"
+    "description: one task\n"
+    "nodes:\n"
+    "  look: {prompt: look at it}\n"
+    "body: look\n"
+)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_the_opening_run_block_names_its_engine_and_tools(home, tmp_path, version):
+    """claunch-9hq34: the block says which engine holds the run and which
+    tools reach it, so an agent does not ask the other engine's status, hear
+    "start one", and start a second run beside the one it was given."""
+    _register_py_harness()
+    if version == 1:
+        _declare_review_workflow(tmp_path)
+        workflow = "review"
+    else:
+        d = tmp_path / ".claunch" / "workflows" / "v2"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "look2.yaml").write_text(V2_ONE_TASK, encoding="utf-8")
+        workflow = "look2"
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        seen: dict = {}
+        real_build = harness_mod.build_command
+
+        def spy(sdef, **kw):
+            if sdef.name == "w1":
+                seen["opening"] = kw.get("opening", "")
+            return real_build(sdef, **kw)
+
+        try:
+            mm.create("team")
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            await mm.join("team", "lead", handle="lead")
+            harness_mod.build_command = spy
+            resp = await client.post(
+                "/api/sessions/lead/children",
+                json={"name": "w1", "workflow": workflow, "task": "take the API"},
+                headers=BEARER,
+            )
+            assert resp.status == 201, await resp.text()
+        finally:
+            harness_mod.build_command = real_build
+            await mgr.shutdown_all()
+            await client.close()
+        return seen["opening"]
+
+    opening = asyncio.run(run())
+    if version == 1:
+        assert "workflow: review (cflow v1)" in opening
+        assert "the MCP tool named 'status', not flow_status" in opening
+        assert "engine: cflow v1." in opening and "do not call flow_start" in opening
+    else:
+        assert "workflow: look2 (cflow v2)" in opening
+        assert "engine: cflow v2." in opening and "do not call 'start'" in opening
 
 
 class _FakeMeshMgr:
