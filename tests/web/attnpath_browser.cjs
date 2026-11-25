@@ -675,6 +675,13 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
       assert.ok(done[0].opacity < 0.7 && mine[0].opacity === 1, "the answered message is dimmed, the waiting one is not");
       // a narrow list wrapped it mid-word (「답 받 / 음 · 0분」, the live capture)
       assert.equal(done[0].doneLines, 1, "the answered label stays on one line");
+      // the open ones first, the answered under every open one of the range
+      // (th-8ee12f m-90564f09): by time alone the answered one (T+600) would
+      // sit above the open ask (T+500)
+      const range = li.filter((w) => !w.older);
+      const lastOpen = Math.max(...range.map((w, i) => (w.done ? -1 : i)));
+      const firstDone = range.findIndex((w) => w.done);
+      assert.ok(firstDone > lastOpen, `the answered come after every open one: ${JSON.stringify(range.map((w) => [w.dir, w.title, w.done]))}`);
       assert.ok(done[0].hrefs.some((h) => h.endsWith("#/s/a?pane=threads&item=th-9")), "it leads to its thread too");
       assert.deepEqual(mine.map((w) => [w.session, w.title, w.thread, w.older]),
         [["a", "사용자가 쓴 메시지 앞부분", "작업 스레드", false], ["a", "이틀 전 메시지", "옛 스레드", true]],

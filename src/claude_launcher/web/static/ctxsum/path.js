@@ -1543,7 +1543,11 @@ function drawWaits(waits, since, until, done = []) {
       : `<span class="muted">${esc(span(until - w.t))} 전부터</span>`;
     return `<li data-session="${esc(w.session)}" data-dir="${dir}"${w.done ? ` data-done="1"` : ""}><span class="w-src">${tipLink(d, esc(SOURCE_KO[w.source] || w.source), "w")}</span> <b>${tipLink({ session: w.session }, esc(w.session), "w")}</b>${where} ${when}<div class="w-title">${tipLink(d, esc(trunc(w.title, 90)), "w")}</div></li>`;
   };
-  const recent = waits.filter((w) => w.t >= since).concat(done.filter((w) => w.t >= since)).sort((a, b) => b.t - a.t);
+  // the open ones first, the answered ones gathered under them: answered
+  // messages at the top hid the gates and threads still waiting (th-8ee12f
+  // m-90564f09); newest first inside each group
+  const newest = (a, b) => b.t - a.t;
+  const recent = waits.filter((w) => w.t >= since).sort(newest).concat(done.filter((w) => w.t >= since).sort(newest));
   const older = waits.filter((w) => w.t < since);
   $("#ap-waits-list").innerHTML = (recent.map(waitLi).join("") || `<li class="muted">이 기간에 열린 기다림이 없습니다.</li>`)
     + (older.length ? `<li class="older"><details><summary>이전부터 열린 기다림 ${older.length}건</summary><ol>${older.map(waitLi).join("")}</ol></details></li>` : "");

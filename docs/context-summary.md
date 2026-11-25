@@ -829,7 +829,8 @@ claunch-5cijd.17. 범위 전체를 그림 하나로 그린다. 행은 방문한 
   `open`·`agent`·`other`로 적는다. 결정이 아니므로 `decisions`에 넣지 않고 뷰의 별도 목록 `user_waits`로 보낸다
   (`shape=waits`·`shape=path` 모두, `timeline/projection.py` `user_waits`).
   답을 받은 메시지 가운데 선택한 범위(1h/3h/...) 안에 쓴 것도 목록에 남는다: 같은 색을 흐리게(`data-done`) 쓰고
-  「답 받음 · <답까지 걸린 시간>」을 붙이며 「열린 기다림 N」 건수에는 넣지 않는다. 그 항목은 `user_waits`에
+  「답 받음 · <답까지 걸린 시간>」을 붙이며 「열린 기다림 N」 건수에는 넣지 않는다. 범위 구역 안에서는 열린 항목을
+  먼저 놓고 답 받은 항목을 그 아래에 모은다(시각 순서는 각 묶음 안에서만). 그 항목은 `user_waits`에
   `answered`(첫 답 시각)를 싣고, 답 대기 항목은 `answered`가 `null`이다(claunch-5cijd.27 SCOPE ADD).
 - 「주의 경로가 지나지 않은 그 밖 N개 세션」: 범위 안 사건이 있으나 사람 사건이 없고 방문한 조상도 없는 세션. 접혀 있다.
 - 「미확인 참조(그리지 않음)」: `stats.unresolved`의 kind별 합.
