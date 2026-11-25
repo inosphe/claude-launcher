@@ -350,6 +350,7 @@ const dropAll = () => { for (const s of sockets) s.destroy(); sockets.clear(); }
     // answer alone is read every pollMs and moves it; none at 0
     const fabBadge = () => page.evaluate(() => { const b = AttnPanel.fab().querySelector(".attn-panel-fab-badge");
       return { shown: !b.hidden && getComputedStyle(b).display !== "none", text: b.textContent, label: AttnPanel.fab().getAttribute("aria-label") }; });
+    const pollMs0 = await page.evaluate(() => AttnPanel.conf.pollMs);
     await page.evaluate(() => AttnPanel.configure({ pollMs: 300 }));
     assert.equal((await fabBadge()).shown, false, "no open waits: no badge");
     const nowS = Math.floor(Date.now() / 1000);
@@ -368,7 +369,7 @@ const dropAll = () => { for (const s of sockets) s.destroy(); sockets.clear(); }
     await page.waitForFunction(() => AttnPanel.fab().querySelector(".attn-panel-fab-badge").hidden, null, { timeout: HARNESS_TIMEOUT })
       .catch(async () => assert.fail(`at 0 the badge goes: ${JSON.stringify(await fabBadge())}`));
     TIMELINE.user_waits = [];
-    await page.evaluate(() => AttnPanel.configure({ pollMs: 15000 }));
+    await page.evaluate((ms) => AttnPanel.configure({ pollMs: ms }), pollMs0);
 
     // #/context shows it
     await page.evaluate(() => { location.hash = "#/context"; });
