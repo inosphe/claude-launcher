@@ -237,7 +237,7 @@ TRIGGER_ACTIONS = ("briefing", "checks", "enqueue-landing", "plan-round")
 TRIGGER_PUSH = "push"
 COMBINATORS = (
     "seq", "waterfall", "cond", "choose", "foreach", "loop", "par", "retry",
-    "timeout", "try", "call", "wait", "group", "invoke", "await",
+    "timeout", "try", "call", "wait", "group", "invoke", "await", "mutex",
 )
 CONTROLS = ("continue", "break", "raise", "return")
 #: Sibling keys a combinator/control takes besides the common ones.
@@ -2488,6 +2488,34 @@ def _b_timeout(ctx, sc, node, value, m, line):
         node.props["else_child"] = _sub(ctx, sc, node, spec["else"], "else", line)
 
 
+MUTEX_KEYS = ("name", "scope", "wait", "do", "else")
+
+
+def _b_mutex(ctx, sc, node, value, m, line):
+    """``mutex: {name, scope, wait, do, else}`` (docs 2.17.2): ``do`` runs
+    while this block instance holds the key; ``wait`` (required) bounds the
+    queue, past it ``else`` runs or the block ends ``lock_timeout``."""
+    node.type = ir.T_MUTEX
+    spec = _need_map(ctx, sc.file, value, "mutex", line)
+    _check_keys(ctx, sc.file, spec, MUTEX_KEYS, "mutex")
+    name = _require(ctx, sc, spec, "name", "mutex", line)
+    if not isinstance(name, str) or not name.strip():
+        raise ctx.err(sc.file, line, "mutex.name must be a non-empty string")
+    if spec.get("wait") is None:
+        raise ctx.err(sc.file, line, "mutex needs wait (seconds): every wait for a lock is bounded")
+    wait = _number(ctx, sc.file, spec["wait"], "mutex.wait", line)
+    if wait < 0:
+        raise ctx.err(sc.file, line, "mutex.wait must not be negative")
+    scope = spec.get("scope", "run")
+    if scope not in ir.MUTEX_SCOPES:
+        raise ctx.err(sc.file, line, f"mutex.scope {scope!r}: use {', '.join(ir.MUTEX_SCOPES)}")
+    node.props = {"name": name.strip(), "scope": scope, "wait": wait,
+                  "child": None, "else_child": None}
+    node.props["child"] = _sub(ctx, sc, node, _require(ctx, sc, spec, "do", "mutex", line), "do", line)
+    if spec.get("else") is not None:
+        node.props["else_child"] = _sub(ctx, sc, node, spec["else"], "else", line)
+
+
 def _b_try(ctx, sc, node, value, m, line):
     node.type = ir.T_TRY
     catch = m.get("catch")
@@ -2974,7 +3002,7 @@ _BUILDERS: Dict[str, Callable[..., None]] = {
     "seq": _b_seq, "waterfall": _b_waterfall, "cond": _b_cond, "choose": _b_choose,
     "foreach": _b_foreach, "loop": _b_loop, "par": _b_par, "retry": _b_retry,
     "timeout": _b_timeout, "try": _b_try, "call": _b_call, "wait": _b_wait,
-    "group": _b_group, "invoke": _b_invoke, "await": _b_await,
+    "group": _b_group, "invoke": _b_invoke, "await": _b_await, "mutex": _b_mutex,
 }
 
 
@@ -3447,6 +3475,17 @@ def compile_text(text: str, *, source: str = "",
         ir.validate(chart)
     except ir.IRError as exc:  # a frontend bug, but say where
         raise FrontendError(f"{file}: compiled chart is invalid: {exc}") from None
+    if any(n.type == ir.T_MUTEX for n in chart.nodes.values()):
+        # design 3.5: a mutex inside one of the same fixed name, and parallel
+        # siblings taking fixed names in opposite orders, are refused before
+        # the run; an expression name is a warning (docs 2.17.2)
+        from . import check as _check
+
+        for f in _check._mutex_checks(chart, list(chart.walk())):
+            where = (chart.node(f.node).src if f.node else None) or file
+            if f.level == _check.ERROR:
+                raise FrontendError(f"{where}: {f.code}: {f.message}")
+            chart.warnings.append(f"{where}: {f.code}: {f.message}")
     return chart
 
 

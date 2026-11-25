@@ -588,6 +588,10 @@ def node_view(node: ir.Node, prompts: bool = False) -> dict:
             f"{node.get('seconds')}s" if node.get("seconds") else None)
     elif t == ir.T_TIMEOUT:
         out["seconds"] = node.get("seconds")
+    elif t == ir.T_MUTEX:
+        out["name"] = node.get("name")
+        out["scope"] = node.get("scope")
+        out["wait"] = node.get("wait")
     if prompts and t == ir.T_TASK and node.get("prompt"):
         out["prompt"] = node.get("prompt")
     return out
@@ -611,7 +615,7 @@ def _child_roles(chart: ir.Chart, node: ir.Node) -> List[Tuple[str, str]]:
         out.append((node.get("child"), "do"))
         if node.get("between"):
             out.append((node.get("between"), "between"))
-    elif t == ir.T_TIMEOUT:
+    elif t in (ir.T_TIMEOUT, ir.T_MUTEX):
         out.append((node.get("child"), "do"))
         if node.get("else_child"):
             out.append((node.get("else_child"), "else"))
@@ -1006,6 +1010,11 @@ NODE_HOW = {
               "(all, any, ...).",
     ir.T_TIMEOUT: "Runs its body with a deadline; when it passes, the body is cancelled "
                   "and the node ends 'timeout'.",
+    ir.T_MUTEX: "A critical section: the body runs while this block holds the named key "
+                "of the machine's resource table (one holder, waiters in arrival order). "
+                "Past 'wait' seconds in the queue -- or when waiting would close a cycle of "
+                "locks -- 'else' runs, or the node ends 'lock_timeout'; a key an enclosing "
+                "block of the same run holds ends it 'lock_reentry'.",
     ir.T_TRY: "Runs its body; an outcome named under 'catch' runs that handler instead "
               "of ending the run, 'finally' runs either way.",
     ir.T_WAIT: "Waits on the outside: a probe command, checks or a pause. The daemon's "

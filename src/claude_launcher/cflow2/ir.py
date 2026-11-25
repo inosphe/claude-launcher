@@ -85,10 +85,20 @@ T_SCOPE = "scope"
 T_INVOKE = "invoke"
 #: The join of ``invoke async`` handles of the same block (docs 2.17.1).
 T_AWAIT = "await"
+#: A critical section (docs 2.17.2, claunch-az237.11.2): the body runs while
+#: the block instance holds a named key of the machine's resource table.
+T_MUTEX = "mutex"
 NODE_TYPES = (
     T_TASK, T_SEQ, T_COND, T_CHOOSE, T_LOOP, T_PAR, T_TIMEOUT, T_TRY,
-    T_WAIT, T_GROUP, T_CONTROL, T_SCOPE, T_INVOKE, T_AWAIT,
+    T_WAIT, T_GROUP, T_CONTROL, T_SCOPE, T_INVOKE, T_AWAIT, T_MUTEX,
 )
+#: ``mutex.scope`` values: what qualifies the key (docs 2.17.2).
+MUTEX_SCOPES = ("run", "session", "repo", "machine")
+#: Outcomes of a ``mutex`` block that did not run its body: an enclosing
+#: block of the same run holds the key, or the wait ran out (or would have
+#: closed a wait-graph cycle) with no ``else``.
+OUTCOME_LOCK_REENTRY = "lock_reentry"
+OUTCOME_LOCK_TIMEOUT = "lock_timeout"
 #: ``invoke`` modes: ``auto`` forks when the callee is forkable, ``fork``
 #: asks for a fork (a callee that is not forkable runs inline, recorded as a
 #: fallback), ``inline`` never forks.
@@ -391,6 +401,7 @@ CHILD_KEYS: Dict[str, Tuple[str, ...]] = {
     T_SCOPE: ("child",),
     T_INVOKE: (),
     T_AWAIT: (),
+    T_MUTEX: ("child", "else_child"),
 }
 
 
@@ -732,6 +743,8 @@ def force_slot(chart: Chart, parent_id: str, child_id: str) -> Tuple[Optional[Di
         return None, f"{child_id} is a catch/finally/else of {t} {parent_id}"
     elif t == T_SCOPE:
         return {"role": "body"}, ""
+    elif t == T_MUTEX:
+        return None, f"{child_id} is inside mutex {parent_id}: a move cannot take its lock"
     elif t in (T_PAR, T_GROUP):
         return None, f"{child_id} is under {t} {parent_id}, whose siblings a move cannot rebuild"
     return None, f"{child_id} cannot be seated under {t} {parent_id}"
@@ -823,6 +836,13 @@ def validate(chart: Chart) -> None:
                               f"{node.get('settle')!r}")
             if not node.get("of"):
                 raise IRError(f"{chart.name}: await {nid!r} names no handle")
+        if node.type == T_MUTEX:
+            if not isinstance(node.get("name"), str) or not node.get("name"):
+                raise IRError(f"{chart.name}: mutex {nid!r} has no name")
+            if node.get("scope") not in MUTEX_SCOPES:
+                raise IRError(f"{chart.name}: mutex {nid!r} has unknown scope {node.get('scope')!r}")
+            if not isinstance(node.get("wait"), (int, float)) or isinstance(node.get("wait"), bool):
+                raise IRError(f"{chart.name}: mutex {nid!r} needs a wait in seconds")
         if node.type == T_CONTROL and node.get("op") not in CONTROL_OPS:
             raise IRError(f"{chart.name}: control {nid!r} has unknown op {node.get('op')!r}")
         if node.get(FORCE_TARGET):

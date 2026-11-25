@@ -104,6 +104,7 @@ except ImportError:  # pragma: no cover
 from . import expr as expr_mod
 from . import collections as col_mod
 from . import question as q_mod
+from . import resources as res_mod
 from .inputs import RULES_HEADER
 
 ST_RUNNING = "running"
@@ -130,6 +131,9 @@ AW_VERIFY = "verifying"
 AW_CALL = "calling"
 #: An ``await`` node waiting on ``invoke async`` handles (docs 2.17.1).
 AW_AWAIT = "awaiting"
+#: A ``mutex`` block queued for its key in the machine's resource table
+#: (docs 2.17.2): granted by a release elsewhere, seen at the next pass.
+AW_RESOURCE = "resource"
 
 #: Hold kinds (``state["approvals"]``). ``monitor_violation`` holds the whole
 #: run; the others hold one instance.
@@ -272,6 +276,10 @@ class Run:
         self.after: List[Callable[[], Any]] = []
         #: Nested delegation runs to abort with this run's save.
         self.nested_aborts: List[Dict[str, Any]] = []
+        #: Resource-table releases of the instances this transaction left
+        #: (``(key, owner id, instance)``): written by :meth:`save` before the
+        #: commit, so a refused operation releases nothing (docs 2.17.2).
+        self.resource_releases: List[Tuple[str, str, str]] = []
         #: The chart this run's definition is being replaced with
         #: (:func:`update_definition`, claunch-f1og0). ``save`` hands it to
         #: the store's replacement door and clears it.
@@ -286,6 +294,7 @@ class Run:
         if any(ev.get("event") in PEER_VISIBLE for ev in self.events) and _has_peers(self):
             cwd, scope, now = str(self.store.cwd), self.store.scope, self.now
             self.after.append(lambda: poke_peers(cwd, scope, now))
+        _apply_resource_releases(self)
         _sync_waiting(self)
         self.state["active"] = sorted(
             iid for iid, inst in self.state["inst"].items() if inst.get("await")
@@ -1112,6 +1121,201 @@ def _en_timeout(r: Run, iid: str, node: ir.Node) -> None:
     _enter_child(r, iid, node.get("child"), "body")
 
 
+# -- mutex (docs 2.17.2, claunch-az237.11.2) -------------------------------------
+
+
+def _resource_owner(r: Run, iid: str) -> Dict[str, Any]:
+    return {"cwd": str(r.store.cwd), "scope": r.store.scope, "instance": iid,
+            "run": r.state.get("run_id"), "session": acting_session(r.state)}
+
+
+def _resource_oid(r: Run, iid: str) -> str:
+    return res_mod.owner_id(r.store.cwd, r.store.scope, iid)
+
+
+def _mutex_ancestors(r: Run, iid: str) -> List[str]:
+    """Owner ids of the mutex blocks of this run that enclose ``iid`` and
+    hold their key: what a re-entry and the wait-graph cycle are read from."""
+    out: List[str] = []
+    held = r.state.get("resources") or {}
+    cur = r.inst[iid].get("parent")
+    while cur is not None and cur in r.inst:
+        if (held.get(cur) or {}).get("status") == "held":
+            out.append(_resource_oid(r, cur))
+        cur = r.inst[cur].get("parent")
+    return out
+
+
+def _mutex_key(r: Run, iid: str, node: ir.Node) -> Optional[str]:
+    """The table key of this entry, or ``None`` when the name does not
+    render (a reference that is null or fails)."""
+    name = render(str(node.get("name") or ""), r.env(iid)).strip()
+    if not name or "${" in name:
+        return None
+    return res_mod.make_key(str(node.get("scope") or res_mod.SCOPE_RUN), name,
+                            cwd=r.store.cwd, slot=str(r.store.dir),
+                            session=acting_session(r.state) or store_mod.session_of(r.store.scope))
+
+
+def _en_mutex(r: Run, iid: str, node: ir.Node) -> None:
+    frame = r.inst[iid]["frame"]
+    key = _mutex_key(r, iid, node)
+    if key is None:
+        _complete(r, iid, ir.OUTCOME_FAIL,
+                  {"reason": f"mutex name {node.get('name')!r} does not render to a key"})
+        return
+    wait = float(node.get("wait") or 0)
+    deadline = r.now + wait
+    frame.update({"key": key, "deadline": deadline, "phase": "wait"})
+    ancestors = _mutex_ancestors(r, iid)
+    r.emit("resource_requested", node=node.id, instance=iid, key=key, wait=wait)
+    try:
+        ans = res_mod.request(key, _resource_owner(r, iid), ancestors=ancestors,
+                              deadline=deadline)
+    except res_mod.TableError as exc:
+        _complete(r, iid, ir.OUTCOME_FAIL, {"reason": str(exc), "key": key})
+        return
+    result = ans.get("result")
+    if result == res_mod.GRANTED:
+        _mutex_granted(r, iid, node)
+    elif result == res_mod.REENTRY:
+        r.emit("resource_reentry", node=node.id, instance=iid, key=key)
+        _complete(r, iid, ir.OUTCOME_LOCK_REENTRY, {"key": key})
+    elif result == res_mod.DEADLOCK:
+        # DECISION B: no wait is registered; it ends the way a wait that ran
+        # out ends (else, or lock_timeout) -- no outcome name of its own
+        r.emit("resource_deadlock", node=node.id, instance=iid, key=key, cycle=ans.get("cycle"))
+        _mutex_no_lock(r, iid, node, {"key": key, "deadlock": ans.get("cycle")})
+    elif wait <= 0:
+        # ``wait: 0``: no queue -- the request just written is withdrawn
+        r.resource_releases.append((key, _resource_oid(r, iid), iid))
+        r.emit("resource_timeout", node=node.id, instance=iid, key=key, wait=wait)
+        _mutex_no_lock(r, iid, node, {"key": key, "wait": wait})
+    else:
+        r.state.setdefault("resources", {})[iid] = {"key": key, "status": "waiting",
+                                                     "since": r.now, "deadline": deadline}
+        r.inst[iid]["await"] = AW_RESOURCE
+        r.emit("waiting", node=node.id, instance=iid, kind=AW_RESOURCE, key=key,
+               position=ans.get("position"), holder=ans.get("holder"))
+
+
+def _mutex_granted(r: Run, iid: str, node: ir.Node) -> None:
+    inst = r.inst[iid]
+    frame = inst["frame"]
+    inst["await"] = None
+    r.state.setdefault("resources", {})[iid] = {"key": frame["key"], "status": "held",
+                                                 "since": r.now}
+    frame["phase"] = "body"
+    r.emit("resource_granted", node=node.id, instance=iid, key=frame["key"])
+    _enter_child(r, iid, node.get("child"), "body")
+
+
+def _mutex_no_lock(r: Run, iid: str, node: ir.Node, value: Dict[str, Any]) -> None:
+    """The body will not run: ``else`` when declared, else ``lock_timeout``."""
+    inst = r.inst[iid]
+    inst["await"] = None
+    frame = inst["frame"]
+    frame["phase"] = "else"
+    if node.get("else_child"):
+        _enter_child(r, iid, node.get("else_child"), "else", {"prev": value})
+    else:
+        _complete(r, iid, ir.OUTCOME_LOCK_TIMEOUT, value)
+
+
+def _resource_leave(r: Run, iid: str) -> None:
+    """``iid`` is leaving (any way: ok, non-ok, cancel, return, abort): its
+    hold or place in the queue goes with this transaction's save."""
+    rec = (r.state.get("resources") or {}).pop(iid, None)
+    if not rec:
+        return
+    r.resource_releases.append((rec["key"], _resource_oid(r, iid), iid))
+    if rec.get("status") == "held":
+        r.emit("resource_released", instance=iid, key=rec["key"])
+
+
+def _apply_resource_releases(r: Run) -> None:
+    """Write this transaction's releases to the table (called by save,
+    before the commit). One that cannot be written stays on the run as
+    ``release_pending`` and the clock's next pass tries it again."""
+    todo, r.resource_releases = r.resource_releases, []
+    if not todo:
+        return
+    pending = r.state.setdefault("release_pending", [])
+    for key, oid, iid in todo:
+        try:
+            res_mod.release(key, oid)
+        except res_mod.TableError as exc:
+            if not any(p.get("key") == key and p.get("owner") == oid for p in pending):
+                pending.append({"key": key, "owner": oid, "instance": iid,
+                                "error": str(exc), "since": r.now})
+                r.emit("resource_release_pending", instance=iid, key=key, error=str(exc))
+    if not pending:
+        r.state.pop("release_pending", None)
+
+
+def _retry_release_pending(r: Run) -> int:
+    pending = r.state.get("release_pending") or []
+    if not pending:
+        return 0
+    left = []
+    for rec in pending:
+        try:
+            res_mod.release(rec["key"], rec["owner"])
+        except res_mod.TableError as exc:
+            rec["error"] = str(exc)
+            left.append(rec)
+            continue
+        r.emit("resource_released", instance=rec.get("instance"), key=rec["key"], retried=True)
+    if left:
+        r.state["release_pending"] = left
+    else:
+        r.state.pop("release_pending", None)
+    return len(pending) - len(left)
+
+
+def retry_release_pending(cwd: Optional[str], scope: Optional[str],
+                          now: Optional[float] = None) -> int:
+    """The clock's retry of a finished run's ``release_pending`` (a live
+    run retries at its own tick). Returns how many were written."""
+    st = RunStore(cwd, scope)
+    with st.lock():
+        r = Run.load(st, now)
+        done = _retry_release_pending(r)
+        if done:
+            r.save()
+    return done
+
+
+def _mutex_tick(r: Run, iid: str, node: ir.Node) -> bool:
+    """A queued mutex at a pass: granted -> the body; past its deadline ->
+    else / lock_timeout. True when it moved."""
+    frame = r.inst[iid]["frame"]
+    key = frame.get("key")
+    oid = _resource_oid(r, iid)
+    try:
+        ans = res_mod.poll(key, oid)
+    except res_mod.TableError:
+        return False
+    if ans.get("result") == res_mod.GRANTED:
+        _mutex_granted(r, iid, node)
+        return True
+    if r.now >= float(frame.get("deadline") or 0):
+        (r.state.get("resources") or {}).pop(iid, None)
+        r.resource_releases.append((key, oid, iid))
+        r.emit("resource_timeout", node=node.id, instance=iid, key=key, wait=node.get("wait"))
+        _mutex_no_lock(r, iid, node, {"key": key, "wait": node.get("wait")})
+        return True
+    if ans.get("result") == res_mod.MISSING:
+        # the queue dropped it (its session ended, or a revalidation found
+        # the run not waiting): the wait is over, the way a wait that ran
+        # out is -- asking again would queue a run nobody drives
+        (r.state.get("resources") or {}).pop(iid, None)
+        r.emit("resource_timeout", node=node.id, instance=iid, key=key, lost=True)
+        _mutex_no_lock(r, iid, node, {"key": key, "lost": True})
+        return True
+    return False
+
+
 def _en_try(r: Run, iid: str, node: ir.Node) -> None:
     r.inst[iid]["frame"]["phase"] = "body"
     _enter_child(r, iid, node.get("child"), "body")
@@ -1708,6 +1912,10 @@ def _complete(r: Run, iid: str, outcome: str, value: Any, handled: bool = False)
     inst = r.inst[iid]
     node = r.chart.node(inst["node"])
     inst["await"] = None
+    if node.type == ir.T_MUTEX:
+        # the block's outcome is final: its key goes now, before an ``on``
+        # handler of its own runs (docs 2.17.2)
+        _resource_leave(r, iid)
     if not handled:
         key = node_key(node)
         r.state.setdefault("result", {})[key] = {"outcome": outcome, "value": value}
@@ -1768,7 +1976,7 @@ def _child_done(r: Run, iid: str, child: str, role: str, outcome: str, value: An
         _loop_child_done(r, iid, role, outcome, value)
     elif t == ir.T_PAR:
         _par_child_done(r, iid, role, outcome, value)
-    elif t == ir.T_TIMEOUT:
+    elif t in (ir.T_TIMEOUT, ir.T_MUTEX):
         _complete(r, iid, outcome, value)
     elif t == ir.T_TRY:
         _try_child_done(r, iid, role, outcome, value)
@@ -1911,6 +2119,7 @@ def _release_holds(r: Run, iid: str) -> None:
     for c in r.state.get("calls", {}).values():
         if c.get("instance") == iid and c.get("status") == CALL_OPEN:
             _cancel_call(r, c, "the calling node or block was left")
+    _resource_leave(r, iid)
     r.state["approvals"] = [a for a in r.state.get("approvals", []) if a.get("instance") != iid]
     for rec in (r.state.get("asks") or {}).values():
         if rec.get("instance") == iid and rec.get("status") == "open":
@@ -2384,6 +2593,8 @@ def _abort_nested(link: Dict[str, Any], locked: bool = False, _depth: int = 0) -
             if child.status in LIVE_STATUSES:
                 _abort(child, "its delegation or call was cancelled in the parent run")
             child.state["delivered"] = True
+            # a mutex the callee run held goes with it (docs 2.17.2)
+            _apply_resource_releases(child)
             child.store.commit(child.state, child.events)
             below.extend(child.nested_aborts)
 
@@ -7333,6 +7544,7 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
     moved = 0
     if _lost_verifies(r):
         moved += 1
+    moved += _retry_release_pending(r)
     for _ in range(1000):
         fired = False
         for iid in sorted(r.inst, key=lambda k: int(k.rsplit("@", 1)[1])):
@@ -7356,6 +7568,9 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                 if _release_hold(r, iid, node):
                     fired = True
                     break
+            if inst.get("await") == AW_RESOURCE and _mutex_tick(r, iid, node):
+                fired = True
+                break
             if inst.get("await") == AW_AWAIT and frame.get("due") is not None \
                     and r.now >= frame["due"]:
                 _await_timeout(r, iid)
@@ -7625,6 +7840,8 @@ def quiescent(r: Run) -> bool:
     state = r.state
     if state.get("triggers"):
         return False
+    if state.get("release_pending"):
+        return False  # the clock retries it (docs 2.17.2), finished or not
     if r.status not in LIVE_STATUSES:
         return not (state.get("next_round") or {}).get("auto")
     if (state.get("acceptance") or {}).get("status") == "failed":
@@ -8228,6 +8445,17 @@ def describe(r: Run) -> Dict[str, Any]:
                           "handle": node.get("async"),
                           "fork": (rec.get("fork") or {}).get("status"),
                           "scope": (rec.get("nested") or {}).get("scope")})
+        elif aw == AW_RESOURCE:
+            # a mutex in the queue (docs 2.17.2): the key, who holds it, and
+            # this block's place in arrival order
+            key = inst["frame"].get("key")
+            stand = res_mod.standing(key, res_mod.owner_id(r.store.cwd, r.store.scope, iid))
+            waits.append({"instance": iid, "node": node.id, "kind": "resource",
+                          "key": key, "holder": stand.get("holder"),
+                          "position": stand.get("position"),
+                          "granted": stand.get("result") == res_mod.GRANTED,
+                          "deadline": _iso(inst["frame"]["deadline"])
+                          if inst["frame"].get("deadline") is not None else None})
         elif aw == AW_PAUSE:
             waits.append({"instance": iid, "node": node.id, "kind": "pause",
                           "resume_at": inst["frame"].get("resume_at")})
@@ -11465,7 +11693,7 @@ class HolderIndex:
 _ENTER: Dict[str, Callable[[Run, str, ir.Node], None]] = {
     ir.T_TASK: _en_task, ir.T_WAIT: _en_wait, ir.T_SEQ: _en_seq, ir.T_COND: _en_cond,
     ir.T_CHOOSE: _en_choose, ir.T_LOOP: _en_loop, ir.T_PAR: _en_par,
-    ir.T_TIMEOUT: _en_timeout, ir.T_TRY: _en_try, ir.T_GROUP: _en_group,
+    ir.T_TIMEOUT: _en_timeout, ir.T_MUTEX: _en_mutex, ir.T_TRY: _en_try, ir.T_GROUP: _en_group,
     ir.T_SCOPE: _en_scope, ir.T_CONTROL: _en_control,
     ir.T_INVOKE: _en_invoke, ir.T_AWAIT: _en_await,
 }

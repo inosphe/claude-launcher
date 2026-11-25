@@ -112,6 +112,8 @@ def _tree_lines(chart: ir.Chart, nid: str, depth: int = 0, role: str = "") -> Li
         desc = f"wait {node.get('describe') or node.get('probe') or node.get('seconds')}"
     elif node.type == ir.T_TIMEOUT:
         desc = f"timeout {node.get('seconds')}s"
+    elif node.type == ir.T_MUTEX:
+        desc = f"mutex {node.get('name')} scope={node.get('scope')} wait={node.get('wait')}s"
     else:
         desc = node.type
     if node.executor:
@@ -140,7 +142,7 @@ def _tree_lines(chart: ir.Chart, nid: str, depth: int = 0, role: str = "") -> Li
         out += _tree_lines(chart, node.get("child"), depth + 1, "do")
         if node.get("between"):
             out += _tree_lines(chart, node.get("between"), depth + 1, "between")
-    elif t == ir.T_TIMEOUT:
+    elif t in (ir.T_TIMEOUT, ir.T_MUTEX):
         out += _tree_lines(chart, node.get("child"), depth + 1, "do")
         if node.get("else_child"):
             out += _tree_lines(chart, node.get("else_child"), depth + 1, "else")
