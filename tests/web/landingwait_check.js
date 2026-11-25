@@ -206,13 +206,26 @@ assert.equal(b.summary.textContent, '');
 
 // A press on a tile's control is the tile's: the capture listener stops it
 // before the tile header's forward path (which set location.hash) sees it.
+// This models the real propagation order -- capture first, then the tile
+// header's bubble listener -- and counts the one thing that used to happen:
+// the forward that sets location.hash. If the press is not stopped the
+// header's listener runs and the count moves.
+let forwardedHash = 0;
+const tileHeaderForward = (e) => { if (!e.stopped) forwardedHash += 1; };
 const press = {target: a.summary, stopped: false, stopPropagation() { this.stopped = true; }};
 docListeners.click[0](press);
+tileHeaderForward(press);
 assert.equal(press.stopped, true, 'a tile control press stops at the tile');
+assert.equal(forwardedHash, 0, 'location.hash is never set by a tile control press');
 // The screen's own control is left alone: the screen has no forward path.
+// Its press does reach a bubble listener if one were installed, which is what
+// makes the tile assertion above bite rather than pass for want of a listener.
 const screenPress = {target: screen.summary, stopped: false, stopPropagation() { this.stopped = true; }};
 docListeners.click[0](screenPress);
 assert.equal(screenPress.stopped, false, 'the screen control press is not swallowed');
+tileHeaderForward(screenPress);
+assert.equal(forwardedHash, 1,
+  'the forward path runs for an unstoppable press -- the tile count of 0 is a measurement');
 
 // The primed mount IS the screen's copy; the tile walk must not touch it.
 ui.header();
