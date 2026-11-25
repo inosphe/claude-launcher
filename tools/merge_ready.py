@@ -1141,6 +1141,30 @@ def _advance_verdict(
         anchor = None
     if not base or measured is None:
         return UNSURE, ["advance check: cannot find what the candidate was measured on"], None
+    landing, _ = _landing_tree(repo, tip, target_tip)
+    return _advance_from(repo, base, measured, landing, target_tip, anchor, ref)
+
+
+def train_advance(
+    repo: Path, base: str, measured: str, landing: Optional[str], target_tip: str, anchor: str
+) -> Tuple[str, List[str], Optional[List[str]]]:
+    """:func:`_advance_verdict` for a merge train (claunch-ary2g.1.5).
+
+    A train measured on ``base`` stands for the tree ``measured`` (its last
+    prefix); ``landing`` is the same tips merged in the same order onto
+    ``target_tip``. The question is the one a preview answers: does the
+    target's advance ``base..target_tip`` reach nothing the train's selection
+    reads? ``anchor`` names the train's measurement, so no receipt is looked
+    up for it."""
+    return _advance_from(repo, base, measured, landing, target_tip, anchor, "")
+
+
+def _advance_from(
+    repo: Path, base: str, measured: str, landing: Optional[str], target_tip: str,
+    anchor: Optional[str], ref: str,
+) -> Tuple[str, List[str], Optional[List[str]]]:
+    """The advance rules on explicit trees: what was measured on ``base`` and
+    what lands on ``target_tip``. :func:`_advance_verdict` documents them."""
     if _git(repo, "merge-base", "--is-ancestor", base, target_tip).returncode != 0:
         return UNSURE, [
             f"advance check: {base[:12]} is not an ancestor of the target "
@@ -1148,7 +1172,6 @@ def _advance_verdict(
         ], None
     advance = _code_paths(repo, base, target_tip)
     candidate = _code_paths(repo, base, measured)
-    landing, _ = _landing_tree(repo, tip, target_tip)
     if advance is None or candidate is None or landing is None:
         return UNSURE, ["advance check: git could not list the two diffs"], None
     adv = sorted({p for _, paths in advance for p in paths})

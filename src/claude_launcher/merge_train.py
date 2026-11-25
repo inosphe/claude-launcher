@@ -27,7 +27,20 @@ Candidate states (DESIGN §3.2):
                request); measured again from the new tip.
 
 ``stale`` and ``invalid`` are waiting states like ``queued``: a train takes
-them. Every transition is also appended to ``events``, the record the V3
+them.
+
+A moved base does not by itself undo a measurement (claunch-ary2g.1.5, user
+decision d-cancel). When the checkout's tool can answer ``--advance-to``,
+:meth:`Store.reconcile` leaves a running train and its greens alone, and the
+clock asks the tool whether the advance reaches what the train reads (the
+rule ``merge_ready.py`` applies to a moved preview): no -- the train keeps
+running, a green is carried to the new base (``valid_base``); yes or cannot
+tell -- the train is stopped and its members are ``stale``, a green is
+``stale``. A checkout without that mode keeps the old rule (any move undoes).
+
+One tip is one prefix (claunch-ary2g.1.5): candidates stay one row per issue,
+but the rows that share a tip (a PR carrying several issues) are one member
+of a train, and its verdict is applied to each of them. Every transition is also appended to ``events``, the record the V3
 shadow aggregation reads.
 
 The tool is called across one subprocess boundary (:func:`run_tool`), so the
@@ -64,6 +77,13 @@ TOOL_PATH = "tools/preview_land.py"
 PRINCIPAL = "merge-train"
 #: Seconds the tool may run for one train before it is stopped.
 TOOL_TIMEOUT = 3600.0
+#: Seconds the tool may take to answer one ``--advance-to`` question.
+ADVANCE_TIMEOUT = 600.0
+#: The window priority a train asks with: below the default, as the post-merge
+#: sweep does, so a shadow measurement never queues ahead of a session's run
+#: (claunch-ary2g.1.5, user decision d-prio). ``WORKERS`` is its xdist width.
+PRIORITY = -1
+WORKERS = 1
 
 _LINE = re.compile(r"^train:\s+(\d+)\s+(\S+)\s+->\s+(\S+)\s+exit\s+(-?\d+)\s*$")
 
@@ -91,8 +111,9 @@ def judge(members: Sequence[Dict[str, Any]], lines: Sequence[Dict[str, Any]],
           exit_code: int) -> List[Dict[str, Any]]:
     """Each member's verdict from one train run, in member order.
 
-    ``members`` are ``{issue, tip}`` in train order (prefix n is member n).
-    Returns ``{issue, tip, verdict, ref, tree, note}`` where ``verdict`` is
+    ``members`` are ``{issue, tip, issues?}`` in train order (prefix n is
+    member n; ``issues`` are every candidate sharing that tip). Returns
+    ``{issue, issues, tip, verdict, ref, tree, note}`` where ``verdict`` is
     green, red, conflict or queued (not measured: the train stopped in front
     of it, or the tool could not run). Red is attributed to the first failed
     prefix only: the tool stops there, so the prefix before it passed."""
@@ -101,7 +122,8 @@ def judge(members: Sequence[Dict[str, Any]], lines: Sequence[Dict[str, Any]],
     stopped = None
     for i, member in enumerate(members, 1):
         line = by_n.get(i)
-        row = {"issue": member["issue"], "tip": member["tip"], "ref": None, "tree": None}
+        row = {"issue": member["issue"], "tip": member["tip"], "ref": None, "tree": None,
+               "issues": list(member.get("issues") or [member["issue"]])}
         if stopped is not None or line is None:
             if exit_code == 2 and not lines:
                 note = "tool could not run (exit 2)"
@@ -154,6 +176,25 @@ def run_tool(argv: Sequence[str], *, cwd: str, env: Optional[Dict[str, str]] = N
         return {"exit": 2, "output": f"merge-train: tool did not start: {exc}"}
     output = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
     return {"exit": int(proc.returncode), "output": output}
+
+
+def supports_advance(checkout: str) -> bool:
+    """Whether the checkout's tool answers ``--train --advance-to`` (claunch-ary2g.1.5)."""
+    try:
+        text = (Path(checkout) / TOOL_PATH).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return '"--advance-to"' in text
+
+
+def advance_argv(command: Sequence[str], old_base: str, target: str, tips: Sequence[str],
+                 scratch: Optional[str] = None) -> List[str]:
+    argv = [*command, "--train", "--base", old_base, "--advance-to", target]
+    for tip in tips:
+        argv += ["--branch", tip]
+    if scratch:
+        argv += ["--scratch", str(scratch)]
+    return argv
 
 
 def supports_train(checkout: str) -> bool:
@@ -271,6 +312,12 @@ class Store:
                     updated REAL NOT NULL
                 );
             """)
+            # claunch-ary2g.1.5: a store from before it lacks these columns.
+            for table, column in (("candidates", "valid_base"), ("trains", "checked_base")):
+                have = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+                if column not in have:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT NOT NULL "
+                               "DEFAULT ''")
 
     @contextmanager
     def connect(self):
@@ -294,6 +341,8 @@ class Store:
 
     def _set(self, db, row, state, *, now, note="", **fields):
         cols = {"state": state, "note": note, "updated": now, **fields}
+        if state != "green":
+            cols.setdefault("valid_base", "")
         db.execute(f"UPDATE candidates SET {','.join(k + '=?' for k in cols)} "
                    "WHERE repo=? AND issue=?", (*cols.values(), row["repo"], row["issue"]))
         self._event(db, row["repo"], row["issue"], fields.get("tip", row["tip"]), state,
@@ -309,13 +358,15 @@ class Store:
                        (repo, checkout, target, base or "", note, now or time.time()))
 
     def reconcile(self, repo: str, checkout: str, target: str, base: str,
-                  rows: Sequence[Dict[str, Any]], now: Optional[float] = None) -> List[str]:
+                  rows: Sequence[Dict[str, Any]], now: Optional[float] = None,
+                  defer_moved: bool = False) -> List[str]:
         """Bring the candidates of ``repo`` in line with its landing rows and
         the target's current tip ``base``.
 
         Returns the ids of running trains that must be stopped: a member's tip
         changed (invalid), a member left the queue, or the base moved (stale).
-        Rows are ``{issue, tip, seq, branch?, status?, leader?, at?}``; settled
+        With ``defer_moved`` a moved base undoes nothing here: the clock asks
+        :meth:`advance_jobs` which measurements the advance reaches. Rows are ``{issue, tip, seq, branch?, status?, leader?, at?}``; settled
         rows (landed, rejected) are not candidates."""
         now = now or time.time()
         live = {}
@@ -332,7 +383,8 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             running = {t["id"]: t for t in db.execute(
                 "SELECT * FROM trains WHERE repo=? AND status='running'", (repo,))}
-            moved = {t["id"] for t in running.values() if t["base"] != base}
+            moved = set() if defer_moved else {
+                t["id"] for t in running.values() if t["base"] != base}
             cancel |= moved
             existing = {r["issue"]: r for r in db.execute(
                 "SELECT * FROM candidates WHERE repo=?", (repo,))}
@@ -372,7 +424,8 @@ class Store:
                               ref=None, train=None, receipt=None, remeasures=0,
                               note=f"tip changed {cand['tip'][:12]} -> {row['tip'][:12]} "
                                    "after the request")
-                elif cand["state"] == "green" and cand["base"] != base:
+                elif (cand["state"] == "green" and not defer_moved
+                      and base not in (cand["base"], cand["valid_base"])):
                     self._set(db, cand, "stale", now=now, train=None,
                               note=f"base moved {cand['base'][:12]} -> {base[:12]}")
                 elif cand["state"] == "measuring" and cand["train"] in moved:
@@ -395,7 +448,7 @@ class Store:
             db.execute("UPDATE candidates SET pos=? WHERE repo=? AND issue=?",
                        (pos, repo, r["issue"]))
 
-    def _cancel(self, db, tid, detail, now):
+    def _cancel(self, db, tid, detail, now, state="queued"):
         t = db.execute("SELECT * FROM trains WHERE id=?", (tid,)).fetchone()
         if t is None or t["status"] != "running":
             return
@@ -403,25 +456,41 @@ class Store:
                    (now, detail, tid))
         for cand in db.execute("SELECT * FROM candidates WHERE train=? AND state='measuring'",
                                (tid,)).fetchall():
-            self._set(db, cand, "queued", now=now, train=None, note=f"train {tid} {detail}")
+            self._set(db, cand, state, now=now, train=None, note=f"train {tid} {detail}")
 
     # -- trains --
 
     def next_members(self, repo: str, base: str, length: int = DEFAULT_LENGTH
                      ) -> List[Dict[str, Any]]:
-        """The next train of ``repo``: the first ``length`` candidates in queue
-        order that are waiting or green, or [] when none of them is waiting.
+        """The next train of ``repo``: the first ``length`` tips in queue order
+        whose candidates are waiting or green, or [] when none of them is
+        waiting.
 
-        Red and conflict candidates are out of the train until their tip
-        changes. A green candidate in front of a waiting one is measured again
-        as part of the prefix (the train starts from ``base``)."""
+        One member per tip: the candidates sharing a tip are listed in its
+        ``issues`` (in queue order) and measured once. Red and conflict
+        candidates are out of the train until their tip changes. A green
+        candidate in front of a waiting one is measured again as part of the
+        prefix (the train starts from ``base``) unless it is valid on it."""
         with self.connect() as db:
             rows = db.execute("SELECT * FROM candidates WHERE repo=? AND state IN "
                               "('queued','stale','invalid','green') ORDER BY pos",
                               (repo,)).fetchall()
-        members = [dict(r) for r in rows[:max(1, int(length))]]
-        if not any(m["state"] in WAITING or m["base"] != base for m in members):
+        by_tip: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            r = dict(r)
+            member = by_tip.get(r["tip"])
+            if member is None:
+                if len(by_tip) >= max(1, int(length)):
+                    continue
+                member = by_tip[r["tip"]] = dict(r, issues=[], rows=[])
+            member["issues"].append(r["issue"])
+            member["rows"].append(r)
+        members = list(by_tip.values())
+        if not any(c["state"] in WAITING or base not in (c["base"], c["valid_base"])
+                   for m in members for c in m["rows"]):
             return []
+        for m in members:
+            m.pop("rows")
         return members
 
     def begin(self, repo: str, base: str, members: Sequence[Dict[str, Any]],
@@ -429,18 +498,21 @@ class Store:
         now = now or time.time()
         tid = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now)) + "-" + secrets.token_hex(3)
         first = members[0]
-        body = [{"issue": m["issue"], "tip": m["tip"], "branch": m.get("branch") or ""}
-                for m in members]
+        body = [{"issue": m["issue"], "tip": m["tip"], "branch": m.get("branch") or "",
+                 "issues": list(m.get("issues") or [m["issue"]])} for m in members]
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("INSERT INTO trains (id,repo,checkout,target,base,members,status,created) "
                        "VALUES (?,?,?,?,?,?,'running',?)",
                        (tid, repo, first["checkout"], first["target"], base, json.dumps(body), now))
-            for n, m in enumerate(members, 1):
-                cand = db.execute("SELECT * FROM candidates WHERE repo=? AND issue=?",
-                                  (repo, m["issue"])).fetchone()
-                self._set(db, cand, "measuring", now=now, train=tid, base=base,
-                          note=f"prefix {n} of train {tid}")
+            for n, m in enumerate(body, 1):
+                for issue in m["issues"]:
+                    cand = db.execute("SELECT * FROM candidates WHERE repo=? AND issue=?",
+                                      (repo, issue)).fetchone()
+                    if cand is None:
+                        continue
+                    self._set(db, cand, "measuring", now=now, train=tid, base=base,
+                              note=f"prefix {n} of train {tid}")
         return self.train(tid)
 
     def spawned(self, tid: str, pid: int, now: Optional[float] = None):
@@ -489,22 +561,110 @@ class Store:
             db.execute("UPDATE trains SET status=?,finished=?,exit=?,output=?,receipt=?,detail=? "
                        "WHERE id=?", (status, now, int(exit_code), output[-20000:], receipt,
                                       detail, tid))
+            carried = t["checked_base"] or ""
             for v in verdicts:
-                cand = db.execute("SELECT * FROM candidates WHERE repo=? AND issue=?",
-                                  (t["repo"], v["issue"])).fetchone()
-                if cand is None or cand["train"] != tid or cand["tip"] != v["tip"]:
-                    continue  # left, or changed tip while measured: reconcile owns it
-                if v["verdict"] == "red" and cand["remeasures"] < AUTO_REMEASURE_LIMIT:
-                    self._set(db, cand, "queued", now=now, train=None, tree=v["tree"],
-                              receipt=receipt, remeasures=cand["remeasures"] + 1,
-                              note="auto remeasure after a red: " + v["note"])
-                    continue
-                fields = {"train": None if v["verdict"] == "queued" else tid,
-                          "receipt": receipt}
-                if v["verdict"] in ("green", "red", "conflict"):
-                    fields.update(tree=v["tree"], ref=v["ref"])
-                self._set(db, cand, v["verdict"], now=now, note=v["note"], **fields)
+                for issue in v["issues"]:
+                    cand = db.execute("SELECT * FROM candidates WHERE repo=? AND issue=?",
+                                      (t["repo"], issue)).fetchone()
+                    if cand is None or cand["train"] != tid or cand["tip"] != v["tip"]:
+                        continue  # left, or changed tip while measured: reconcile owns it
+                    if v["verdict"] == "red" and cand["remeasures"] < AUTO_REMEASURE_LIMIT:
+                        self._set(db, cand, "queued", now=now, train=None, tree=v["tree"],
+                                  receipt=receipt, remeasures=cand["remeasures"] + 1,
+                                  note="auto remeasure after a red: " + v["note"])
+                        continue
+                    fields = {"train": None if v["verdict"] == "queued" else tid,
+                              "receipt": receipt}
+                    if v["verdict"] in ("green", "red", "conflict"):
+                        fields.update(tree=v["tree"], ref=v["ref"])
+                    note = v["note"]
+                    if v["verdict"] == "green" and carried:
+                        # The advance to ``carried`` was judged while it ran: the
+                        # green stands there too (advance_result).
+                        fields["valid_base"] = carried
+                        note += f"; valid on {carried[:12]} (advance checked while measuring)"
+                    self._set(db, cand, v["verdict"], now=now, note=note, **fields)
         return verdicts
+
+    # -- a moved base (claunch-ary2g.1.5) --
+
+    def advance_jobs(self, repo: str, base: str) -> List[Dict[str, Any]]:
+        """The measurements of ``repo`` the advance to ``base`` has not been
+        judged against yet, one question each for the tool's ``--advance-to``:
+
+        * ``{kind: train, train, old, tips}`` -- a running train on another base;
+        * ``{kind: green, train, old, tips, issues}`` -- the greens one train
+          left on another base, with the tips of its prefixes up to the last of
+          them (a prefix stands for everything below it)."""
+        jobs: List[Dict[str, Any]] = []
+        for t in self.running():
+            if t["repo"] == repo and t["base"] != base and t.get("checked_base") != base:
+                jobs.append({"kind": "train", "train": t["id"], "old": t["base"],
+                             "tips": [m["tip"] for m in t["members"]]})
+        with self.connect() as db:
+            greens = [dict(r) for r in db.execute(
+                "SELECT * FROM candidates WHERE repo=? AND state='green' AND base!=? "
+                "AND valid_base!=? ORDER BY pos", (repo, base, base))]
+        by_train: Dict[Any, List[Dict[str, Any]]] = {}
+        for c in greens:
+            by_train.setdefault((c["train"], c["base"]), []).append(c)
+        for (tid, old), cands in by_train.items():
+            train = self.train(tid) if tid else None
+            tips = [m["tip"] for m in train["members"]] if train else []
+            wanted = {c["tip"] for c in cands}
+            last = max((i for i, tip in enumerate(tips) if tip in wanted), default=-1)
+            jobs.append({"kind": "green", "train": tid, "old": old,
+                         "tips": tips[:last + 1], "issues": [c["issue"] for c in cands]})
+        return jobs
+
+    def advance_result(self, repo: str, job: Dict[str, Any], base: str, code: int,
+                       note: str = "", now: Optional[float] = None) -> Optional[str]:
+        """Apply the tool's answer to one :meth:`advance_jobs` question.
+
+        ``0`` (the advance reaches nothing the measurement read): a train keeps
+        running and its greens will be valid on ``base``; greens are carried
+        there. Anything else: the train is stopped (returns its id, whose
+        runner the caller stops) and its members are ``stale``; greens are
+        ``stale``. A green job without its train's tips is ``stale`` too."""
+        now = now or time.time()
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if job["kind"] == "train":
+                t = db.execute("SELECT * FROM trains WHERE id=?", (job["train"],)).fetchone()
+                if t is None or t["status"] != "running":
+                    return None
+                if int(code) == 0:
+                    db.execute("UPDATE trains SET checked_base=?,detail=? WHERE id=?",
+                               (base, f"advance to {base[:12]} reaches nothing: {note}"[:2000],
+                                job["train"]))
+                    return None
+                self._cancel(db, job["train"], f"stopped: base moved to {base[:12]} and the "
+                                               f"advance reaches the train (exit {code})",
+                             now, state="stale")
+                return job["train"]
+            for issue in job.get("issues") or []:
+                cand = db.execute("SELECT * FROM candidates WHERE repo=? AND issue=? AND "
+                                  "state='green'", (repo, issue)).fetchone()
+                if cand is None:
+                    continue
+                if int(code) == 0 and job.get("tips"):
+                    db.execute("UPDATE candidates SET valid_base=?,updated=? WHERE repo=? AND "
+                               "issue=?", (base, now, repo, issue))
+                    self._event(db, repo, issue, cand["tip"], "carried", base=base,
+                                train=cand["train"], row_status=cand["row_status"],
+                                note=f"green on {cand['base'][:12]} stands on {base[:12]}: "
+                                     f"{note}"[:500], now=now)
+                else:
+                    self._set(db, cand, "stale", now=now, train=None,
+                              note=f"base moved {cand['base'][:12]} -> {base[:12]} (exit {code}); "
+                                   f"{note}"[:500])
+        return None
+
+    def kept_bases(self, repo: str) -> set:
+        """Bases whose train refs a green still stands on (do not prune them)."""
+        with self.connect() as db:
+            return {r["base"] for r in db.execute(
+                "SELECT DISTINCT base FROM candidates WHERE repo=? AND state='green'", (repo,))}
 
     # -- reads --
 
@@ -543,7 +703,8 @@ class Store:
         for common, cands in by_repo.items():
             base = current_base(cands[0]["checkout"], cands[0]["target"])
             for c in cands:
-                if c["state"] != "green" or not base or c["base"] != base:
+                if c["state"] != "green" or not base or base not in (c["base"],
+                                                                     c["valid_base"]):
                     break
                 out.append({"repo": common, "issue": c["issue"], "tip": c["tip"],
                             "train_ref": c["ref"], "tree": c["tree"], "base": c["base"]})
@@ -599,7 +760,7 @@ def run_train(store: Store, tid: str, scratch: str, *,
         try:
             grant = (acquire or test_window.acquire)(
                 test_window.TARGETED, label=f"merge-train {tid}", session=None,
-                wait=timeout)
+                wait=timeout, priority=PRIORITY, workers=WORKERS)
         except test_window.WindowUnavailable as exc:
             result = {"exit": 2, "output": f"merge-train: no window grant: {exc}"}
         else:
