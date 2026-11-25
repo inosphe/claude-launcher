@@ -890,6 +890,14 @@ DAEMON_DEFAULTS = {
     # One child session per batch tip watches it and is nudged on a timer.
     "delayed_sweep_batch_size": 5,
     "delayed_sweep_batch_settle": 300.0,
+    # Bounds on the waiting queue (claunch-flg0f.2). A sweep is worth running
+    # for the tip it verifies; a queue that never drains is a list of merges
+    # that will not be swept. delayed_sweep_queue_max keeps the newest N
+    # waiting background jobs per repository and delayed_sweep_max_age drops
+    # one that has waited longer; both cancel with a reason, and 0 turns the
+    # bound off.
+    "delayed_sweep_queue_max": 20,
+    "delayed_sweep_max_age": 86400.0,
     # Merge train, shadow mode (daemon/merge_train.py, claunch-ary2g.1.2): the
     # daemon measures the leader runs' landing rows as trains of
     # merge_train_length with tools/preview_land.py --train and records the

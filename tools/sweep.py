@@ -165,6 +165,13 @@ from claude_launcher import pytest_basetemp, test_window
 
 CANNOT_TELL = 2
 
+#: Seconds this runner waits for a window grant (claunch-flg0f.2). The daemon
+#: claims a job only after ``sweep_room`` saw lane B free, so a short wait
+#: covers the race between that read and this request; waiting MAX_WAIT
+#: (1800s) spent the job's attempt on a window somebody else took and ended
+#: it in a failure that counted toward RETRY_LIMIT.
+SWEEP_WAIT = 120.0
+
 #: This repository's sweep: the whole suite, no marker filter. The worker's
 #: gate is deliberately *not* this (see ``tools/changed_tests.py``) -- only
 #: the leader's batch sweep runs everything.
@@ -1129,6 +1136,12 @@ def cmd_run(args) -> int:
             test_window.SWEEP,
             label=f"sweep.py run --branch {args.branch}",
             priority=getattr(args, "priority", 0),
+            # The daemon claimed this job only after it saw room for a sweep
+            # (daemon/delayed_sweep.sweep_room), so a wait beyond a short
+            # race is time spent holding the job instead of running it: the
+            # old default waited MAX_WAIT (1800s) and then failed, and six of
+            # those parked the job as stuck (claunch-flg0f.2).
+            wait=SWEEP_WAIT,
             **borrow,
             # This root reads a person's verdict (cmd_run below); a package
             # from before claunch-az237.8 takes no such argument.

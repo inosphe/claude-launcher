@@ -1168,7 +1168,10 @@ def test_re_enqueueing_a_covered_merge_leaves_it_covered(repo, tmp_path):
 
 def test_a_background_job_is_never_claimed_on_a_busy_window(repo, tmp_path):
     # claunch-xavjh.2: the starve promotion is gone. However long a background
-    # job has waited, it starts only when the window is idle.
+    # job has waited, ``Queue.claim(background=False)`` takes nothing. What
+    # counts as a busy window is the daemon's call (``sweep_room``: lane B has
+    # a free worker, or with the lanes off, no holder and no waiter --
+    # claunch-flg0f.2); this keeps the Queue half of the gate.
     q = queue(tmp_path)
     job, _ = enqueue(q, repo, "a")
     with q.connect() as db:
@@ -2011,10 +2014,13 @@ def test_the_clock_reads_and_claims_the_queue_off_the_event_loop(repo, tmp_path)
 
 
 def test_the_clock_claims_a_background_job_only_on_an_idle_window(repo, tmp_path, monkeypatch):
+    # While the worker lanes are off, the rule is unchanged: no holder and no
+    # waiter (claunch-flg0f.2 keeps it as the fallback). The row is backdated
+    # a minute, not a day: a day-old row is what the age bound cancels now.
     q = queue(tmp_path)
     job, _ = enqueue(q, repo, "a")
     with q.connect() as db:
-        db.execute("UPDATE jobs SET created=created-86400 WHERE id=?", (job["id"],))
+        db.execute("UPDATE jobs SET created=created-60 WHERE id=?", (job["id"],))
     launched = []
 
     async def launch(*args, **kwargs):
@@ -2470,3 +2476,175 @@ def test_a_browser_regression_is_delivered_once_to_the_owner(repo, tmp_path):
     assert "opens no fix issue" in notices[0] and "claunch-ayxtq" in notices[0]
     assert job["sha"] in notices[0] and "a_browser.cjs (passed on abc): TimeoutError" in notices[0]
     assert q.get(job["id"])["browser_notified"] == 1
+
+
+# --- the waiting queue's bounds and the lane-B claim rule (claunch-flg0f.2) ---
+
+
+def test_a_background_sweep_starts_while_lane_a_runs_targeted_tests(repo, tmp_path, monkeypatch):
+    # The old rule asked for a window with no holder and no waiter; a machine
+    # that always runs targeted tests never gives one, and no sweep started in
+    # 50 hours. Under lanes the rule is lane B's free width, and the sweep's
+    # grant is held to lane B, so lane A keeps running beside it.
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    launched = []
+
+    async def launch(*args, **kwargs):
+        launched.append(args)
+        return SimpleNamespace(pid=os.getpid(), returncode=None)
+
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
+    targeted = SimpleNamespace(status=lambda: {
+        "holders": [{"cls": "targeted"}], "queue": [{"cls": "targeted"}],
+        "lanes": {"targeted": 3, "sweep": 4, "shared": 1,
+                  "targeted_used": 3, "sweep_used": 0}})
+    asyncio.run(Clock(SimpleNamespace(), q, window=targeted).tick())
+    assert launched and q.get(job["id"])["status"] == "running"
+
+
+def test_a_full_lane_b_leaves_the_sweep_waiting(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    launched = []
+
+    async def launch(*args, **kwargs):
+        launched.append(args)
+        return SimpleNamespace(pid=os.getpid(), returncode=None)
+
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
+    full = SimpleNamespace(status=lambda: {
+        "holders": [{"cls": "sweep"}], "queue": [],
+        "lanes": {"targeted": 3, "sweep": 4, "shared": 1,
+                  "targeted_used": 0, "sweep_used": 4}})
+    asyncio.run(Clock(SimpleNamespace(), q, window=full).tick())
+    assert not launched and q.get(job["id"])["status"] == "queued"
+
+
+def test_the_lane_refusal_is_logged_once_per_transition(repo, tmp_path, caplog):
+    # Where the sweep stops is the first question an operator asks; the old
+    # rule answered it in silence (claunch-flg0f.2).
+    q = queue(tmp_path)
+    enqueue(q, repo, "a")
+    full = SimpleNamespace(status=lambda: {
+        "holders": [], "queue": [],
+        "lanes": {"targeted": 3, "sweep": 4, "shared": 1,
+                  "targeted_used": 0, "sweep_used": 4}})
+    with caplog.at_level("INFO", logger="claunch.daemon.delayed_sweep"):
+        clock = Clock(SimpleNamespace(), q, window=full)
+        for _ in range(3):
+            asyncio.run(clock.tick())
+    lines = [r for r in caplog.records if "lane B has no free worker" in r.getMessage()]
+    assert len(lines) == 1
+
+
+def test_the_queue_cap_cancels_the_oldest_waiting_merges(repo, tmp_path):
+    q = queue(tmp_path)
+    jobs = merges(q, repo, list("abcd"))
+    out = q.trim(keep=2, max_age=0)
+    assert out["capped"] == 2 and out["expired"] == 0
+    assert [q.get(j["id"])["status"] for j in jobs] == ["cancelled", "cancelled", "queued", "queued"]
+    detail = q.get(jobs[0]["id"])["detail"]
+    assert detail.startswith("cancelled: queue cap:") and "newest 2" in detail
+
+
+def test_the_age_bound_cancels_what_waited_too_long(repo, tmp_path):
+    q = queue(tmp_path)
+    old, _ = enqueue(q, repo, "old")
+    fresh, _ = enqueue(q, repo, "fresh")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-90000 WHERE id=?", (old["id"],))
+    out = q.trim(keep=0, max_age=86400)
+    assert out["expired"] == 1 and out["capped"] == 0
+    assert q.get(old["id"])["status"] == "cancelled"
+    assert "expired: waited" in q.get(old["id"])["detail"]
+    assert q.get(fresh["id"])["status"] == "queued"
+
+
+def test_a_dropped_tip_takes_the_merges_it_covered_with_it(repo, tmp_path):
+    # ``cancel`` hands a tip's covered merges back to the pool; the bound must
+    # not, or the cap would only move the same work one row down.
+    q = queue(tmp_path)
+    jobs = merges(q, repo, list("abc"))
+    q.dispatch(3, 0)
+    assert {q.get(j["id"])["status"] for j in jobs[:2]} == {"covered"}
+    with q.connect() as db:  # the tip is the row the age bound has to reach
+        db.execute("UPDATE jobs SET created=created-90000 WHERE id=?", (jobs[2]["id"],))
+    out = q.trim(keep=0, max_age=86400)
+    assert out["covered"] == 2
+    assert [q.get(j["id"])["status"] for j in jobs] == ["cancelled"] * 3
+    assert "its batch tip" in q.get(jobs[0]["id"])["detail"]
+
+
+def test_a_repair_row_survives_both_bounds(repo, tmp_path):
+    # A repair (priority >= 0) is an operator's ask, not a waiting merge.
+    q = queue(tmp_path)
+    bad = failed_on(q, repo)
+    q.remeasure(repo, bad["id"], "looks intermittent")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-90000 WHERE id=?", (bad["id"],))
+    q.trim(keep=0, max_age=3600)
+    assert q.get(bad["id"])["status"] == "queued"
+
+
+def test_a_trimmed_job_keeps_the_reason_the_operator_reads(repo, tmp_path):
+    q = queue(tmp_path)
+    jobs = merges(q, repo, list("ab"))
+    q.trim(keep=1, max_age=86400)
+    asked = q.bounds(keep=1, max_age=86400, limit=10)
+    assert asked["queue_max"] == 1 and asked["max_age"] == 86400
+    dropped = {row["id"]: row["detail"] for row in asked["dropped"]}
+    assert jobs[0]["id"] in dropped and "queue cap" in dropped[jobs[0]["id"]]
+    common = q.common(repo)
+    assert asked["waiting"][common]["waiting"] == 1
+
+
+def test_queue_policy_reads_the_settings_and_zero_turns_a_bound_off(monkeypatch):
+    assert mod.queue_policy({}) == (mod.QUEUE_MAX, mod.QUEUE_MAX_AGE)
+    assert mod.queue_policy({"delayed_sweep_queue_max": 0}) == (0, mod.QUEUE_MAX_AGE)
+    assert mod.queue_policy({"delayed_sweep_queue_max": 0,
+                             "delayed_sweep_max_age": 0}) is None
+    # A typo must not start cancelling work.
+    assert mod.queue_policy({"delayed_sweep_queue_max": "many"}) is None
+    from claude_launcher import store
+    assert store.DAEMON_DEFAULTS["delayed_sweep_queue_max"] == mod.QUEUE_MAX
+    assert store.DAEMON_DEFAULTS["delayed_sweep_max_age"] == mod.QUEUE_MAX_AGE
+
+
+def test_the_clock_drops_what_the_bounds_refuse_and_runs_the_rest(repo, tmp_path, monkeypatch):
+    # The bounds are only real if the tick applies them: an old row is
+    # cancelled with its reason and the fresh one is claimed.
+    q = queue(tmp_path)
+    old, _ = enqueue(q, repo, "old")
+    fresh, _ = enqueue(q, repo, "fresh")
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET created=created-90000 WHERE id=?", (old["id"],))
+    launched = []
+
+    async def launch(*args, **kwargs):
+        launched.append(args)
+        return SimpleNamespace(pid=os.getpid(), returncode=None)
+
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
+    idle = SimpleNamespace(status=lambda: {"holders": [], "queue": []})
+    asyncio.run(Clock(SimpleNamespace(), q, window=idle).tick())
+    assert q.get(old["id"])["status"] == "cancelled"
+    assert q.get(old["id"])["detail"].startswith("cancelled: expired:")
+    assert q.get(fresh["id"])["status"] == "running" and launched
+
+
+def test_the_runner_waits_only_a_short_time_for_its_window():
+    # The daemon claims a job only after it saw room; waiting the full
+    # MAX_WAIT spent the attempt on a race and parked the job as stuck.
+    tree = ast.parse(TOOL.read_text(encoding="utf-8"))
+    waits = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
+             and getattr(n.func, "attr", "") == "acquire"]
+    assert waits, "tools/sweep.py must ask the window for a grant"
+    passed = {k.arg: k.value for k in waits[0].keywords}["wait"]
+    assert isinstance(passed, ast.Name), "the wait must be a named constant"
+    values = {t.id: ast.literal_eval(n.value) for n in tree.body
+              if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
+              for t in n.targets if isinstance(t, ast.Name)}
+    assert values[passed.id] == 120
+    from claude_launcher.daemon import window as window_mod
+    assert values[passed.id] < window_mod.MAX_WAIT

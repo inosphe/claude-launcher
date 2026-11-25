@@ -23,7 +23,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .delayed_sweep import Queue, git, run_one
+from .delayed_sweep import Queue, git, queue_policy, run_one
 
 
 def check_commit(repo, sha):
@@ -320,7 +320,8 @@ def nudge_text(queue, ident):
                 "window queue (sweeps rank below unit tests, so the wait can be long). "
                 "Nothing is wrong and nothing needs doing. Stay in the workflow's wait.")
     return (f"QUEUED: {head} is {row['status']} and not yet in the window queue; the daemon starts "
-            "it when the window is idle. Nothing needs doing. Stay in the workflow's wait.")
+            "it once lane B of the window has a free worker. Nothing needs doing. "
+            "Stay in the workflow's wait.")
 
 
 def sweep_tool(repo, explicit=None):
@@ -405,6 +406,10 @@ def main(argv=None):
                    help="queue the job again instead of leaving it cancelled")
     p = sub.add_parser("list", help="the running and waiting sweeps, every owner")
     p.add_argument("--limit", type=int, default=50)
+    p = sub.add_parser("bounds",
+                       help="the queue's cap and age limit, what waits per repository, "
+                            "and the most recent jobs the bounds dropped, with reasons")
+    p.add_argument("--limit", type=int, default=10)
     p = sub.add_parser("retry-watcher",
                        help="ask again for the watching session a final refusal denied")
     p.add_argument("--job", required=True)
@@ -466,6 +471,9 @@ def main(argv=None):
             result = queue.operator_stop(args.job, args.reason, requeue=args.requeue)
         elif args.action == "list":
             result = queue.operator_view(limit=args.limit)
+        elif args.action == "bounds":
+            keep, age = queue_policy() or (0, 0.0)
+            result = queue.bounds(keep, age, limit=args.limit)
         elif args.action == "retry-watcher":
             queue.retry_watcher(args.job)
             row = queue.get(args.job)

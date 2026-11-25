@@ -44,11 +44,49 @@ PAUSES_REMOVED = ("regression pauses were removed (claunch-xavjh.4): a failed sw
 #: for the batch, and a failure is narrowed afterwards with ``unbatch``.
 BATCH_SIZE = 5
 BATCH_SETTLE = 300.0
-#: A background job (priority < 0) is claimed only when the test window has no
-#: holder and no waiter (claunch-xavjh.2). It used to be claimed anyway after
-#: ``delayed_sweep_starve`` seconds and run at priority 0; the operator ruled
-#: that a post-merge sweep runs only on an idle machine, and its grant is held
-#: to lane B so targeted runs keep lanes A and C beside it.
+#: Bounds on the waiting queue (claunch-flg0f.2). A post-merge sweep is worth
+#: running for the tip it verifies, and that value falls as the tip ages: on
+#: 2026-11-25 one queue held 112 waiting jobs, none ever started, the oldest
+#: 50.6 hours. The operator's rule is to keep a narrow path and cut the rest,
+#: with a reason, so the queue says why a merge was not swept instead of
+#: listing merges that never will be. Two bounds, both per repository:
+#:   ``QUEUE_MAX`` waiting background jobs kept -- the newest win, the rest
+#:   are cancelled as past the cap;
+#:   ``QUEUE_MAX_AGE`` seconds a job may wait before it is dropped instead of
+#:   run.
+#: A repair row (``priority >= 0``) is an operator's ask and is never dropped
+#: by either bound. ``0`` turns one bound off; ``delayed_sweep_queue_max`` and
+#: ``delayed_sweep_max_age`` are the settings (store.DAEMON_DEFAULTS).
+QUEUE_MAX = 20
+QUEUE_MAX_AGE = 24 * 3600.0
+
+
+def queue_policy(cfg=None):
+    """``(keep, max_age)`` -- how many waiting background sweeps a repository
+    keeps, and how long one may wait -- or None when both bounds are off.
+
+    ``delayed_sweep_queue_max`` 0 turns the cap off and ``delayed_sweep_max_age``
+    0 the age bound (claunch-flg0f.2). Unreadable values leave the queue
+    unbounded: a typo in the settings must not start cancelling work."""
+    from . import store
+
+    cfg = store.daemon_config() if cfg is None else cfg
+    try:
+        keep = int(cfg.get("delayed_sweep_queue_max", QUEUE_MAX) or 0)
+        age = float(cfg.get("delayed_sweep_max_age", QUEUE_MAX_AGE) or 0)
+    except (TypeError, ValueError):
+        return None
+    keep, age = max(0, keep), max(0.0, age)
+    return (keep, age) if keep or age else None
+
+
+#: A background job (priority < 0) is claimed when the window has room for it:
+#: lane B has a free worker, or -- while the worker lanes are off -- the window
+#: has no holder and no waiter (claunch-flg0f.2). It used to be claimed only on
+#: a window with no holder and no waiter at all (claunch-xavjh.2), which a
+#: machine that always runs targeted tests never gives: no sweep started in
+#: 50 hours. Its grant is still held to lane B, so targeted runs keep lanes A
+#: and C beside it.
 #: Results the originating session is told about.
 NOTIFIED = ("passed", "failed", "stuck", "skipped")
 #: A person's verdict from the test window (claunch-az237.8, d3): ``skip`` ends
@@ -901,6 +939,98 @@ class Queue:
     def browser_notified_mark(self, ident):
         with self.connect() as db:
             db.execute("UPDATE jobs SET browser_notified=1 WHERE id=?", (ident,))
+
+    #: Statuses a waiting job can hold before a runner starts it: what
+    #: :meth:`trim` may drop. A ``covered`` member is not waiting -- it rides
+    #: on its tip -- and is handled through that tip.
+    WAITING = ("pending", "queued", "retry")
+
+    def trim(self, keep=QUEUE_MAX, max_age=QUEUE_MAX_AGE, now=None):
+        """Cancel the waiting background jobs that will not be run.
+
+        Two bounds, both per repository (claunch-flg0f.2): ``keep`` waiting
+        background jobs are kept, the newest by enqueue time, and a job that
+        has waited longer than ``max_age`` seconds is dropped whatever its
+        place. ``0``/falsy turns a bound off.
+
+        A merge whose tip this drops is not handed back to the pool the way
+        :meth:`cancel` does: the point of the bound is that the merge will not
+        be swept, and a member left ``queued`` would be the same work one row
+        further down. The members a dropped tip covered are cancelled with it,
+        and every reason names what happened, so ``delayed-sweep list`` and the
+        row itself answer "why was this merge not swept".
+
+        A repair row (``priority >= 0``) is an operator's ask and is never
+        dropped. Returns ``{"cancelled": n, "expired": n, "capped": n,
+        "covered": n}`` -- all zeros when nothing went.
+        """
+        keep, max_age = max(0, int(keep or 0)), max(0.0, float(max_age or 0))
+        now = time.time() if now is None else float(now)
+        out = {"cancelled": 0, "expired": 0, "capped": 0, "covered": 0}
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            marks = ",".join("?" * len(self.WAITING))
+            rows = [dict(r) for r in db.execute(
+                "SELECT id,common,created FROM jobs WHERE status IN (" + marks + ") "
+                "AND priority<0 ORDER BY created,rowid", self.WAITING)]
+            reasons = {}
+            by_common = {}
+            for row in rows:
+                by_common.setdefault(row["common"], []).append(row)
+            for group in by_common.values():
+                dropout = {}
+                for row in group:
+                    if max_age and now - float(row["created"] or 0) > max_age:
+                        dropout[row["id"]] = (f"expired: waited "
+                                              f"{(now - float(row['created'])) / 3600:.1f}h, "
+                                              f"limit {max_age / 3600:.1f}h")
+                kept = [r for r in group if r["id"] not in dropout]
+                if keep and len(kept) > keep:
+                    for row in kept[:len(kept) - keep]:
+                        dropout[row["id"]] = (f"queue cap: kept the newest {keep} waiting "
+                                              f"sweep(s) for this repository")
+                reasons.update(dropout)
+            for ident, reason in reasons.items():
+                db.execute("UPDATE jobs SET status='cancelled',pid=0,available=0,detail=? "
+                           "WHERE id=? AND status IN (" + marks + ")",
+                           (f"cancelled: {reason}", ident, *self.WAITING))
+                out["cancelled"] += 1
+                out["expired" if reason.startswith("expired") else "capped"] += 1
+                # The merges this tip covered share its fate (:meth:`cancel`
+                # releases them; here they are dropped with the tip).
+                out["covered"] += db.execute(
+                    "UPDATE jobs SET status='cancelled',pid=0,available=0,detail=? "
+                    "WHERE covered_by=? AND status='covered'",
+                    (f"cancelled: its batch tip {ident} was dropped: {reason}", ident)).rowcount
+        out["cancelled"] += out["covered"]
+        return out
+
+    def bounds(self, keep=QUEUE_MAX, max_age=QUEUE_MAX_AGE, limit=10, now=None):
+        """What :meth:`trim` would bound, and what it already dropped.
+
+        The read side of the bounds (claunch-flg0f.2): the policy in force, how
+        many jobs wait per repository, and the most recent rows trim cancelled,
+        with their reasons -- "why was this merge not swept" is answered from
+        the queue, not from a log that has rotated."""
+        keep, max_age = max(0, int(keep or 0)), max(0.0, float(max_age or 0))
+        now = time.time() if now is None else float(now)
+        marks = ",".join("?" * len(self.WAITING))
+        with self.connect() as db:
+            waiting = {}
+            for row in db.execute(
+                    "SELECT common, COUNT(*) AS n, MIN(created) AS oldest FROM jobs "
+                    "WHERE status IN (" + marks + ") AND priority<0 GROUP BY common",
+                    self.WAITING):
+                waiting[row["common"]] = {"waiting": int(row["n"]),
+                                          "oldest_hours": round((now - float(row["oldest"] or now))
+                                                                / 3600, 1)}
+            dropped = [dict(r) for r in db.execute(
+                "SELECT id,common,sha,issue,owner,created,detail FROM jobs "
+                "WHERE status='cancelled' AND (detail LIKE 'cancelled: queue cap:%' "
+                "OR detail LIKE 'cancelled: expired:%') "
+                "ORDER BY created DESC, rowid DESC LIMIT ?", (max(0, int(limit)),))]
+        return {"queue_max": keep, "max_age": max_age,
+                "waiting": waiting, "dropped": dropped}
 
     def cancel(self, job, reason):
         """Operator escape hatch: drop a job that will never reach a verdict.

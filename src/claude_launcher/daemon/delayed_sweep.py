@@ -10,7 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from ..delayed_sweep import BATCH_SETTLE, BATCH_SIZE, NOTIFIED, Queue
+from ..delayed_sweep import BATCH_SETTLE, BATCH_SIZE, NOTIFIED, Queue, queue_policy
 from .. import config, store, test_window
 from . import instance_manifest, paths, pools, spawn_events
 from .session import delivery_wake
@@ -175,6 +175,28 @@ def batch_policy(cfg=None):
     except (TypeError, ValueError):
         return None
     return (size, max(0.0, settle)) if size > 0 else None
+
+
+def sweep_room(window):
+    """Whether a background sweep may start now, and why not.
+
+    Returns ``(room, why)``. Under worker lanes the rule is lane B's free
+    width: a background grant is held to lane B, and lane A keeps running
+    targeted tests beside it, so a sweep no longer waits for a window with no
+    holder and no waiter -- a machine that always runs targeted tests never
+    gave one (claunch-flg0f.2). While the lanes are off (both lane limits 0,
+    or the budget off) the older rule stands: no holder and no waiter."""
+    lanes = window.get("lanes") if isinstance(window, dict) else None
+    if not isinstance(lanes, dict):
+        held, waiting = window.get("holders") or [], window.get("queue") or []
+        return (not held and not waiting), "the window has a holder or a waiter"
+    try:
+        used, width = int(lanes.get("sweep_used") or 0), int(lanes.get("sweep") or 0)
+    except (TypeError, ValueError):
+        return False, "the window's lane sizes are unreadable"
+    if width > 0 and used < width:
+        return True, ""
+    return False, f"lane B has no free worker (in use: sweep {used} of {width})"
 
 
 #: The routing slot whose setting picks the watcher's profile (claunch-cvife.1):
@@ -373,8 +395,9 @@ class Clock:
         # unanswered (claunch-6oxg6).
         self._reap()
         queue = self.queue or await pools.background(Queue)
-        needs_cfg = self.batch and self.policy is None
-        cfg = await pools.background(store.daemon_config) if needs_cfg else {}
+        # Read every tick, not only when batching: the queue's bounds
+        # (claunch-flg0f.2) live in the same settings file.
+        cfg = await pools.background(store.daemon_config)
         for job in (await pools.background(queue.status))["jobs"]:
             if job["status"] not in NOTIFIED or job["notified"]:
                 continue
@@ -435,9 +458,24 @@ class Clock:
         # Queue.claim persists runner leases and permits one repair to wait
         # ahead of the background runner. Resource exclusivity belongs to Window.
         window = self.window.status() if self.window is not None else {}
-        idle = not window.get("holders") and not window.get("queue")
-        # A background job starts only on an idle window (claunch-xavjh.2).
-        job = await pools.background(queue.claim, background=idle, batch=policy)
+        room, blocked_by = sweep_room(window)
+        # Where the sweep stops is the question every operator asks first, and
+        # the old rule answered it in silence: a busy window refused every
+        # background job for 50 hours and the log named only memory pressure
+        # (claunch-flg0f.2). Logged once per transition, like the memory gate.
+        if not room and not getattr(self, "_window_blocked", False):
+            log.info("delayed sweep: not claiming a job: %s", blocked_by)
+        elif room and getattr(self, "_window_blocked", False):
+            log.info("delayed sweep: the window has room for a sweep again")
+        self._window_blocked = not room
+        # Bound the queue before taking from it: a job past the cap or the age
+        # limit is cancelled with its reason, never run (claunch-flg0f.2).
+        bounds = queue_policy(cfg)
+        if bounds:
+            trimmed = await pools.background(queue.trim, *bounds)
+            if trimmed.get("cancelled"):
+                log.warning("delayed sweep: trimmed the waiting queue: %s", trimmed)
+        job = await pools.background(queue.claim, background=room, batch=policy)
         if not job:
             return
         origin = json.loads(job["origin"])
