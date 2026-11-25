@@ -104,24 +104,24 @@ class _Seq(list):
     item_lines: List[int]
 
 
-class _Loader(yaml.SafeLoader):
+class _PyLoader(yaml.SafeLoader):
     """SafeLoader with line tracking and YAML 1.2 booleans: only
     ``true``/``false`` are booleans, so the common key ``on:`` (and ``yes``,
     ``no``, ``off`` as option names) stay strings."""
 
 
-_Loader.yaml_implicit_resolvers = {
+_PyLoader.yaml_implicit_resolvers = {
     first: [(tag, rx) for tag, rx in resolvers if tag != "tag:yaml.org,2002:bool"]
     for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
 }
-_Loader.add_implicit_resolver(
+_PyLoader.add_implicit_resolver(
     "tag:yaml.org,2002:bool",
     re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$"),
     list("tTfF"),
 )
 
 
-def _construct_map(loader: _Loader, node: yaml.MappingNode) -> _Map:
+def _construct_map(loader: _PyLoader, node: yaml.MappingNode) -> _Map:
     loader.flatten_mapping(node)
     out = _Map()
     out.line = node.start_mark.line + 1
@@ -143,15 +143,33 @@ def _construct_map(loader: _Loader, node: yaml.MappingNode) -> _Map:
     return out
 
 
-def _construct_seq(loader: _Loader, node: yaml.SequenceNode) -> _Seq:
+def _construct_seq(loader: _PyLoader, node: yaml.SequenceNode) -> _Seq:
     out = _Seq(loader.construct_object(v, deep=True) for v in node.value)
     out.line = node.start_mark.line + 1
     out.item_lines = [v.start_mark.line + 1 for v in node.value]
     return out
 
 
-_Loader.add_constructor("tag:yaml.org,2002:map", _construct_map)
-_Loader.add_constructor("tag:yaml.org,2002:seq", _construct_seq)
+_PyLoader.add_constructor("tag:yaml.org,2002:map", _construct_map)
+_PyLoader.add_constructor("tag:yaml.org,2002:seq", _construct_seq)
+
+#: The same loader on libyaml's parser when PyYAML ships it (claunch-krs4a):
+#: the scanner and parser are C, the resolvers and constructors above are the
+#: same Python ones, so the document, its line attributes and the
+#: duplicate-key refusal are the same -- about ten times faster on the large
+#: definitions (improv-worker-v2: 375 -> 39 ms). A syntax error names the same
+#: line; its ``problem`` wording is libyaml's. Without libyaml, the pure one.
+_CLoader: Optional[type] = None
+if getattr(yaml, "CSafeLoader", None) is not None:
+    class _CLoader(yaml.CSafeLoader):  # type: ignore[no-redef]
+        """:class:`_PyLoader`'s resolvers and constructors on libyaml."""
+
+    _CLoader.yaml_implicit_resolvers = {
+        first: list(resolvers) for first, resolvers in _PyLoader.yaml_implicit_resolvers.items()
+    }
+    _CLoader.yaml_constructors = dict(_PyLoader.yaml_constructors)
+
+_Loader = _CLoader or _PyLoader
 
 
 def _load_yaml(text: str, file: str) -> Any:
