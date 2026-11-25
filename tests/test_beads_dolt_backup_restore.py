@@ -27,6 +27,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from _dolt_reaper import ServerReaper
 
 from claude_launcher import beads_service
 
@@ -133,7 +134,19 @@ def backup_rig(tmp_path):
         pytest.skip("git is not installed here")
 
     home = tmp_path / "home"
-    (home / ".beads" / "shared-server").mkdir(parents=True)
+    shared = home / ".beads" / "shared-server"
+    shared.mkdir(parents=True)
+    # Before anything can start a server: the reaper kills it at teardown,
+    # when this fixture fails before its yield, and when pytest itself is
+    # killed and no teardown runs at all (claunch-7qowo).
+    reaper = ServerReaper(shared).start()
+    try:
+        yield from _backup_rig_body(tmp_path, home)
+    finally:
+        reaper.close()
+
+
+def _backup_rig_body(tmp_path, home):
     port = _free_port()
     env = _env(home, port)
 
@@ -172,13 +185,6 @@ def backup_rig(tmp_path):
 
     yield {"home": home, "env": env, "port": port, "remote": remote,
            "root": root, "db": db}
-
-    pid_file = home / ".beads" / "shared-server" / "dolt-server.pid"
-    try:
-        import os
-        os.kill(int(pid_file.read_text().strip()), 9)
-    except (OSError, ValueError):
-        pass
 
 
 def _export(rig, name):
