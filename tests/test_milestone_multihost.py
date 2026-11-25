@@ -23,8 +23,8 @@ BRANCH = PLANNER["integration_branch"]
 #: A candidate test that passes on every host. ``integrate`` runs it with
 #: ``shell=True``, which is cmd.exe on Windows: a bare ``true`` resolves only
 #: when Git's usr/bin is on PATH, and the sweep runner's PATH does not carry it
-#: (sweep 497592a6: both merging tests read ``failed``). test_milestone.py uses
-#: the same interpreter-based form.
+#: (sweep 497592a6: both merging tests read ``failed``). test_milestone.py
+#: passes the same interpreter-based form through its ``_py("pass")`` helper.
 PASS = f'"{sys.executable}" -c "pass"'
 
 
