@@ -433,6 +433,47 @@ def test_stop_runner_ends_the_group_and_the_tree(home):
             runner.wait()
 
 
+@pytest.mark.skipif(os.name == "nt",
+                    reason="POSIX process groups and signals; Windows uses taskkill /T")
+def test_stop_runner_kills_a_group_that_ignores_sigterm(home, monkeypatch):
+    # The SIGKILL after STOP_GRACE (claunch-vdmki): a runner and a tree that
+    # ignore SIGTERM outlive the first signal, so only the second one ends
+    # them. SIG_IGN survives fork and exec, so the tree inherits it.
+    import signal
+    import subprocess
+    import sys
+
+    monkeypatch.setattr(mod, "STOP_GRACE", 0.3)
+    runner = subprocess.Popen(
+        [sys.executable, "-c",
+         "import signal,subprocess,sys,time;"
+         "signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+         "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(120)']);"
+         "print(p.pid, flush=True); time.sleep(120)"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True,
+        text=True)
+    reaper = threading.Thread(target=runner.wait, daemon=True)
+    reaper.start()
+    try:
+        tree_pid = int(runner.stdout.readline().strip())   # the tree is up
+        assert os.getpgid(tree_pid) == runner.pid
+        started = time.monotonic()
+        assert mod.stop_runner(runner.pid) == runner.pid
+        elapsed = time.monotonic() - started
+        # SIGTERM alone ended nothing: the whole grace ran out first.
+        assert elapsed >= 0.3, elapsed
+        reaper.join(timeout=5)
+        assert runner.returncode == -signal.SIGKILL
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _alive(tree_pid):
+            time.sleep(0.02)
+        assert not _alive(tree_pid), "the tree survived the SIGKILL"
+    finally:
+        if runner.poll() is None:
+            runner.kill()
+            runner.wait()
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
 def test_stop_runner_reports_nothing_for_a_pid_that_is_gone(home):
     # Nothing to end: no pid, and a number no process wears. Neither may be
