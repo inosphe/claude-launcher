@@ -303,28 +303,16 @@ globalThis.Toolbar = (() => {
     setSqueeze(0);
     describe();
     const shown = (el) => el && getComputedStyle(el).display !== "none";
-    // A control that is a line of the bar of its own right now is not a row
-    // item: the landing detail (claunch-pens8) opens the header into a
-    // second row, and while it is up the strip's width is the header's — so
-    // counting it here would squeeze every other control into a glyph and
-    // then into the menu. landing-wait.js sets `landing-open` on this header
-    // and style.css wraps on the same name; the row premise this fitter
-    // works on still holds for the line it does fit, because that class and
-    // `landingq-open` (below) are the only states in which anything wraps,
-    // and each takes its own line off the row.
-    // In that state the strip is a box again (style.css gives it
-    // `display: flex` under `landing-open`), so it is not flattened either:
-    // its children ride the second row with it. Closed, it is
-    // `display: contents` and FLATTEN hands its children to the fit
-    // (claunch-mlarx.1.3).
-    // The leader's queue line (`#term-landingq`) is the other line of its
-    // own: while it shows, app.js sets `landingq-open` and style.css gives
-    // it the header's full-width second row (claunch-mlarx.1.3, user
-    // decision line-width ④), so it is never a row item -- only its button
-    // is, and that one iconifies and overflows in MINIMIZE_ORDER. Hidden,
-    // it is `display: none` and the filter below drops it anyway.
-    const open = header.classList.contains("landing-open");
-    const rowItem = (el) => (open && key(el) === "term-landing-strip") || key(el) === "term-landingq";
+    // A row item takes a line of its own, so `fit()` must not count it. The
+    // landing detail no longer grows one (claunch-y3fxf.1: that detail is a
+    // row BELOW the bar now, so the old `landing-open` branch on the strip is
+    // gone). The leader's queue line (`#term-landingq`) still is one: while it
+    // shows, `app.js` sets `landingq-open` and style.css reserves a band under
+    // the menu row for it, so counting its full band width as a row item
+    // pushed other controls into glyphs and the menu (claunch-mlarx.1.3).
+    // The landing strip stays `display: contents`, so `flat` hands its children
+    // to the fit.
+    const rowItem = (el) => key(el) === "term-landingq";
     const flat = (el) => !rowItem(el) && FLATTEN.some(cls => el.classList.contains(cls));
     const items = [...header.children].flatMap(el => flat(el) ? [...el.children] : [el])
       .filter(el => el !== more && key(el) !== "term-details" && !rowItem(el) && shown(el));

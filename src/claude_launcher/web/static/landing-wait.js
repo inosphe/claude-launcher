@@ -1,18 +1,33 @@
-/* Landing progress is independent of person gates. All remote prose is text. */
+/* Landing progress is independent of person gates. All remote prose is text.
+
+   Where the landing line lives (claunch-y3fxf, claunch-y3fxf.1, th-e4f8bf):
+
+   - The header keeps ONE button-sized control, on the session screen and on a
+     canvas tile alike. It says the short form (`대기 3/7`) and carries the
+     whole sentence in `title`.
+   - The detail is a ROW under the header, opened by pressing that control and
+     closed by pressing it again: `#term-landing-row` on the session screen,
+     `#mobile-landing-row` on the phone, and a `.tile-landing-row` inside a
+     tile's header copy. Both kinds are drawn by `status-row.js`.
+   - The old inline panel (`<pre>` under a `<details>` inside the bar) and the
+     `landing-open` second row (claunch-pens8) are gone: the bar does not grow. */
 globalThis.LandingWaitUi = (() => {
   const phases = {routing: "라우팅 확인 중", failed: "큐 등록 실패", unacknowledged: "리더 접수 대기",
     queued: "착지 대기", preflight: "심사 중", preview: "미리보기 중", merging: "머지 처리 중",
     deferred: "보류", landed: "착지 확인됨", rejected: "요청 거절", unavailable: "접수 정보 없음",
     unsupported: "접수 정보 미지원", "owner-changed": "큐 소유 실행 변경"};
-  /* A canvas tile's header has no room for the screen's sentence: the tile is
-     as narrow as a window and the line used to push the toolbar buttons aside
-     (claunch-y3fxf). The tile draws this short form inside a fixed-size
-     control instead, and the whole summary lives in the tile's expand view
-     (the <pre> panel) and in the control's `title`. */
+  /* The button's words: a short phase and the position. A tile is as narrow as
+     a window and the screen's sentence pushed the toolbar buttons aside
+     (claunch-y3fxf); the two surfaces now say the same short thing so the
+     control reads the same wherever it is drawn. */
   const shortPhases = {routing: "라우팅", failed: "실패", unacknowledged: "접수 대기",
     queued: "대기", preflight: "심사", preview: "미리보기", merging: "머지",
     deferred: "보류", landed: "착지", rejected: "거절", unavailable: "정보 없음",
     unsupported: "미지원", "owner-changed": "소유 변경", partial: "부분 등록"};
+  /* The row a copy's detail stands in. The session screen and the phone name
+     theirs; a canvas tile has no id-bearing row, so one is made inside the
+     tile's own header host the first time it is needed. */
+  const SCREEN_ROWS = {"term-landing": "term-landing-row", "mobile-landing": "mobile-landing-row"};
   let disconnected = false;
   function describe(v, now) {
     if (!v) return null;
@@ -32,9 +47,6 @@ globalThis.LandingWaitUi = (() => {
     }
     const position = pos ? ` ${pos.index}/${pos.total}${pos.provisional ? "(등록 순)" : ""}` : "";
     const message = String(v.message || "");
-    /* The tile's compact form: a short state word and, when the position is
-       known, " N/M". No message text -- a tile is not wide enough for prose
-       and the message is one click away in the panel. */
     const label = `${shortPhases[v.partial ? "partial" : v.state] || "착지"}`
       + (pos ? ` ${pos.index}/${pos.total}` : "");
     return {summary: `${state}${position} · ${eta}${suffix}`, label, message,
@@ -51,30 +63,68 @@ globalThis.LandingWaitUi = (() => {
         "예상 시간은 처리 시작까지이며, 머지 완료 시각은 별도입니다.",
       ].filter(Boolean).join("\n")};
   }
-  /* Write one landing line into one <details>. The same call serves the
-     session screen's copies (ids) and a canvas tile's copy (data-sh): the
-     element is found by its owner, never here. `open` is the caller's -- a
-     screen copy collapses when the selected session changes; a tile's copy
-     is its own tile's and nothing has to be reset for it. `compact` picks the
-     tile's fixed-size form (`d.label`) over the screen's full sentence
-     (claunch-y3fxf). */
-  function paint(box, d, compact) {
+  function isTileBox(el) {
+    return !!(el && el.dataset && !el.id && el.dataset.sh === "term-landing");
+  }
+  function tileMounts() {
+    if (typeof SessionHeader === "undefined" || !SessionHeader) return [];
+    const mounts = SessionHeader.mounts;
+    /* `primed` is the session screen's own copy: it keeps the ids and is
+       already filled above. Only the anonymised copies are left. */
+    return Array.isArray(mounts) ? mounts.filter((m) => m && !m.primed && m.find) : [];
+  }
+  function headerHostOf(box) {
+    let el = box;
+    while (el) {
+      if (el.classList && el.classList.contains("canvas-tile-head")) return el;
+      el = el.parentElement || null;
+    }
+    return null;
+  }
+  function rowFor(box) {
+    const screen = SCREEN_ROWS[box.id];
+    if (screen) return document.getElementById(screen);
+    const host = headerHostOf(box);
+    if (!host) return null;
+    let row = host.querySelector(".tile-landing-row");
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "status-line tile-landing-row hidden";
+      host.appendChild(row);
+    }
+    return row;
+  }
+  function showRow(box, d) {
+    const row = rowFor(box);
+    if (!row) return;
+    if (!globalThis.StatusRow) return;
+    if (!d || !box.open || box.classList.contains("hidden")) {
+      globalThis.StatusRow.hide(row);
+      return;
+    }
+    /* The whole sentence leads: the compact button dropped it, and a touch
+       device has no hover for the `title` (th-08f517). The message follows it
+       on the same line; the rest of the detail stays in `title`. */
+    StatusRow.apply(row, {
+      kind: "landing",
+      tone: d.warning ? "warn" : "neutral",
+      text: d.message ? `${d.summary} · ${d.message}` : d.summary,
+      title: `${d.summary}\n${d.detail}`,
+      dismiss: "none",
+    });
+  }
+  /* Paint one copy: the button's label and title, then the row its `open`
+     state selects. The element is found by its owner, never here. */
+  function paint(box, d) {
     box.classList.toggle("hidden", !d);
     box.classList.toggle("landing-warning", !!d?.warning);
     const summary = box.querySelector("summary");
-    const detail = box.querySelector("pre");
     if (summary) {
-      summary.textContent = d ? (compact ? d.label : `${d.summary} · ${d.message.slice(0, 80)}`) : "";
-      /* The truncated control still answers a hover with the whole summary,
-         and the panel below carries the rest. */
-      if (compact && summary.setAttribute) summary.setAttribute("title", d?.summary || "");
+      summary.textContent = d ? d.label : "";
+      if (d) summary.setAttribute("title", d.summary); else summary.removeAttribute("title");
     }
-    /* The tile's control carries only the short label, so the panel has to
-       carry the whole line the screen copy still shows inline: the state
-       sentence (ETA, `갱신 필요` / `소유 세션 중지` / `연결 끊김`) above the
-       message and the rest (claunch-y3fxf rework, th-08f517). `title` keeps
-       it for a hover, but a touch device has none. */
-    if (detail) detail.textContent = d ? (compact ? `${d.summary}\n${d.detail}` : d.detail) : "";
+    if (!d) box.open = false;
+    showRow(box, d);
   }
   function header() {
     const name = typeof currentName === "undefined" ? null : currentName;
@@ -97,11 +147,7 @@ globalThis.LandingWaitUi = (() => {
        (session-header.js) -- so the id lookups above never reach it. The copy
        belongs to the tile's session, not to the selected one: the tile's node
        carries `data-session` (canvas-page.js:addTile), and the walk below
-       climbs from the copy's root to it. The line is the same one and it is
-       read the same way; what the tile keeps is its floating panel for the
-       detail, so no `landing-open` row is set here (`syncOpenRow` is the
-       screen's bar). A page without SessionHeader (a reduced harness) has no
-       tiles to fill. */
+       climbs from the copy's root to it. */
     for (const m of tileMounts()) {
       const box = m.find("term-landing");
       if (!box) continue;
@@ -112,42 +158,8 @@ globalThis.LandingWaitUi = (() => {
       if (box.dataset.session !== owner) box.open = false;
       box.dataset.session = owner || "";
       box.dataset.sig = row;
-      paint(box, t, true);
-      if (box.open) placeTilePanel(box);
+      paint(box, t);
     }
-    syncOpenRow();
-  }
-  /* A tile's header copy sits inside `.float-win`, and that window clips
-     (`overflow: hidden`, style.css): its landing detail would be cut off at
-     the window's edge, which on a 380px tile is most of it. The panel is
-     therefore fixed to the viewport for tile copies (style.css,
-     `.canvas-tile-head .term-landing pre`) and clamped into the viewport
-     here -- above the summary when there is no room below. Fixed ignores an
-     ancestor's overflow, and nothing on the canvas is transformed. */
-  function placeTilePanel(box) {
-    if (typeof window === "undefined" || !window) return;
-    const pre = box.querySelector("pre");
-    const summary = box.querySelector("summary");
-    if (!pre || !summary || !pre.style || typeof pre.getBoundingClientRect !== "function") return;
-    const s = summary.getBoundingClientRect();
-    const p = pre.getBoundingClientRect();
-    const pad = 8, gap = 6;
-    let top = s.bottom + gap;
-    if (top + p.height > window.innerHeight - pad) top = s.top - p.height - gap;
-    top = Math.min(Math.max(pad, top), Math.max(pad, window.innerHeight - p.height - pad));
-    const left = Math.min(Math.max(pad, s.left), Math.max(pad, window.innerWidth - p.width - pad));
-    pre.style.left = Math.round(left) + "px";
-    pre.style.top = Math.round(top) + "px";
-  }
-  function isTileBox(el) {
-    return !!(el && el.dataset && !el.id && el.dataset.sh === "term-landing");
-  }
-  function tileMounts() {
-    if (typeof SessionHeader === "undefined" || !SessionHeader) return [];
-    const mounts = SessionHeader.mounts;
-    /* `primed` is the session screen's own copy: it keeps the ids and is
-       already filled above. Only the anonymised copies are left. */
-    return Array.isArray(mounts) ? mounts.filter((m) => m && !m.primed && m.find) : [];
   }
   function tileSession(...roots) {
     for (const start of roots) {
@@ -159,49 +171,33 @@ globalThis.LandingWaitUi = (() => {
     }
     return null;
   }
-  /* The header bar grows while this detail is open (claunch-pens8): the
-     `landing-open` class on #term-header is the one switch the stylesheet
-     (style.css, the open-state rules), the header's wrap and the width fitter
-     (toolbar.js) read. Set from the disclosure's own state so a person's
-     click -- not the poll -- decides when the bar grows, and only for the
-     session screen's bar: a canvas tile's copy has no ids and keeps its
-     floating panel. */
-  function syncOpenRow() {
-    if (typeof document === "undefined") return;
-    const box = document.getElementById("term-landing");
-    const bar = document.getElementById("term-header");
-    if (!box || !bar) return;
-    bar.classList.toggle("landing-open", box.open && !box.classList.contains("hidden"));
-  }
   /* `toggle` does not bubble; a capture listener on the document still sees
      it, and it is the only way to hear a disclosure whose header app.js
-     mounts later than this script runs. A tile's copy opens its detail the
-     same way and needs its panel placed (placeTilePanel); a panel left open
-     while its tile is dragged would float over the wrong tile, so a press
-     anywhere outside it closes it. */
+     mounts later than this script runs. The press is the platform's (the
+     native disclosure opens and closes); this listener only mirrors that
+     state into the row. */
   if (typeof document !== "undefined") {
     document.addEventListener("toggle", (e) => {
-      if (!e.target) return;
-      if (e.target.id === "term-landing") syncOpenRow();
-      else if (isTileBox(e.target) && e.target.open) placeTilePanel(e.target);
+      const box = e.target;
+      if (!box || !box.classList || !box.classList.contains("term-landing")) return;
+      const name = box.dataset && box.dataset.session ? box.dataset.session : null;
+      const cache = typeof cflow2RailCache === "object" ? cflow2RailCache : {};
+      const skew = typeof railClockSkew === "number" && Number.isFinite(railClockSkew) ? railClockSkew : 0;
+      const now = Date.now() / 1000 - skew;
+      /* A tile's copy reads its own session; the screen and phone copies read
+         the selected one. */
+      const owner = isTileBox(box) ? (name || null) : (typeof currentName === "undefined" ? null : currentName);
+      showRow(box, describe(owner ? cache[owner]?.landing_wait : null, now));
     }, true);
-    document.addEventListener("pointerdown", (e) => {
-      for (const m of tileMounts()) {
-        const box = m.find("term-landing");
-        if (!box || !box.open || !isTileBox(box)) continue;
-        if (box.contains && box.contains(e.target)) continue;
-        box.open = false;
-      }
+    /* A press on a canvas tile's landing control is the tile's own: without
+       this it fell through to the tile header's forward path, which set
+       location.hash and took the reader off the canvas (th-e4f8bf m-9af756d3).
+       The default action is left alone so the native toggle still happens. */
+    document.addEventListener("click", (e) => {
+      const el = e.target && e.target.closest ? e.target.closest(".term-landing") : null;
+      if (!el || !isTileBox(el)) return;
+      e.stopPropagation();
     }, true);
-    /* The panel is sized against the viewport, so a window resize can leave it
-       outside: the poll's signature compare would skip it (the line's text did
-       not change), so the placement runs here instead. */
-    document.defaultView?.addEventListener?.("resize", () => {
-      for (const m of tileMounts()) {
-        const box = m.find("term-landing");
-        if (box && box.open && isTileBox(box)) placeTilePanel(box);
-      }
-    });
   }
   function connection(ok) { disconnected = !ok; header(); }
   // Recompute expiry and ETA locally. No network request or agent turn.

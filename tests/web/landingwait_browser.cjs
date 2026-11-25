@@ -1,4 +1,10 @@
-/* Real header geometry, keyboard disclosure, and phone layout. */
+/* Real header geometry, the disclosure, the row under the bar, and the phone.
+
+   The header keeps one button-sized control and the detail is a row BELOW the
+   bar (claunch-y3fxf.1, th-e4f8bf): this measures that the bar's height does
+   not move when the control opens, that the row stands up with the whole
+   sentence and the message, that closing takes it away, and that the phone's
+   row pushes the content down rather than covering it. */
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { chromium } = require('playwright');
@@ -12,14 +18,19 @@ const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
     const errors = [];
     page.on('pageerror', e => errors.push(String(e)));
     const html = indexHtml();
-    const mobile = html.match(/<details id="mobile-landing"[\s\S]*?<\/details>/)[0];
-    await page.setContent(`<div id="layout">${headerMarkup(html)}${mobile}<main id="content">content</main></div>`);
+    const pick = (re) => { const m = html.match(re); return m ? m[0] : ""; };
+    const mobile = pick(/<details id="mobile-landing"[\s\S]*?<\/details>/);
+    const mobileRow = pick(/<div id="mobile-landing-row"[^>]*><\/div>/);
+    const rows = pick(/<div id="term-fatal-row"[^>]*><\/div>/) + pick(/<div id="term-landing-row"[^>]*><\/div>/);
+    assert.ok(rows.includes("term-landing-row"), 'the landing row is in the page');
+    await page.setContent(
+      `<div id="layout">${headerMarkup(html)}${rows}${mobile}${mobileRow}<main id="content">content</main></div>`);
     await page.addStyleTag({path: path.join(ROOT, 'style.css')});
     // The page's #layout is a full-height flex row (style.css), so every child
     // is viewport-tall and a height reading says nothing. This harness reads
-    // the bar's own height: the header stacked over the content is the
-    // arrangement whose second line the open detail takes (claunch-pens8).
+    // the bar's own height, stacked over the content.
     await page.addStyleTag({content: "#layout { display: block; height: auto; }"});
+    await page.addScriptTag({path: path.join(ROOT, 'status-row.js')});
     await page.addScriptTag({path: path.join(ROOT, 'landing-wait.js')});
     await page.evaluate(() => {
       document.getElementById('term-header').classList.remove('hidden');
@@ -38,70 +49,49 @@ const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
     await page.waitForTimeout(100);
     const chip = page.locator('#term-landing');
     assert.equal(await chip.isVisible(), true, 'toolbar must retain landing progress');
-    assert.match(await chip.locator('summary').innerText(), /착지 대기 2\/4.*처리 시작 예상/);
-    // The class the bar grows on is set from the disclosure's own `toggle`
-    // event, which the browser runs as a task -- so a reading taken in the
-    // same turn as the key press can still see the previous state (measured
-    // by the reviewer: 6 of 10 closes read the open height, 1 of 10 opens
-    // read no class). Read every height only after the class has settled, in
-    // both directions. The assertions are unchanged; only the moment of the
-    // reading is. A drift in the product still reddens the height or menu
-    // assertion below rather than this wait, because the class is set by
-    // landing-wait.js and not by the stylesheet being mutated.
-    const settled = (open) => page.waitForFunction(
-      (want) => document.getElementById('term-header').classList.contains('landing-open') === want,
-      open);
-    await settled(false);
+    // The control is button-sized and says the short form; the whole sentence
+    // is on its title and in the row it opens.
+    assert.equal((await chip.locator('summary').innerText()).trim(), '대기 2/4');
+    assert.match(await chip.locator('summary').getAttribute('title'), /착지 대기 2\/4.*처리 시작 예상/);
+    const controlBox = await chip.locator('summary').boundingBox();
+    assert.ok(controlBox.width <= 90 && controlBox.height <= 24,
+      `the control stays button-sized (${controlBox.width}x${controlBox.height})`);
     const barClosed = await page.locator('#term-header').boundingBox();
+    assert.equal(await page.locator('#term-landing-row').isVisible(), false,
+      'the row is down while the control is closed');
     await chip.locator('summary').focus();
     await page.keyboard.press('Enter');
-    assert.equal(await chip.locator('pre').isVisible(), true);
-    assert.match(await chip.locator('pre').innerText(), /<img src=x onerror=alert\(1\)>/);
-    assert.equal(await chip.locator('img').count(), 0);
-    // The detail opens INSIDE the header bar (claunch-pens8). Before that
-    // change the <pre> was `position: absolute` -- a panel painted over the
-    // content below the bar -- so the bar's height never moved and the
-    // panel's box sat entirely below the bar's bottom edge. Both readings
-    // are the difference this measures, and each alone would miss a
-    // regression that kept the panel inside the box by pinning it over it.
-    await settled(true);
-    assert.equal(await page.locator('#term-header').evaluate(el => el.classList.contains('landing-open')),
-      true, 'opening the disclosure must mark the header row as taken');
+    const row = page.locator('#term-landing-row');
+    await row.waitFor({state: 'visible'});
+    const rowText = await row.innerText();
+    assert.match(rowText, /착지 대기 2\/4/, 'the row leads with the whole summary the control dropped');
+    assert.match(rowText, /처리 시작 예상 \d+–\d+분/, 'the ETA is read in the row, not in a hover');
+    assert.match(rowText, /<img src=x onerror=alert\(1\)>/, 'the message follows on the same line');
+    assert.equal(await row.locator('img').count(), 0, 'the message stays text');
+    assert.match(await row.getAttribute('title'), /이슈: c-1/, 'the rest of the detail is the row title');
+    // The bar does NOT grow: the detail has its own row below it now, and the
+    // `landing-open` second row (claunch-pens8) is what this replaces.
     const barOpen = await page.locator('#term-header').boundingBox();
-    assert.ok(barOpen.height > barClosed.height + 8,
-      `the open detail must grow the header bar (closed ${barClosed.height}px, open ${barOpen.height}px)`);
-    const panelBox = await chip.locator('pre').boundingBox();
-    assert.ok(panelBox.y >= barOpen.y - 0.5 && panelBox.y + panelBox.height <= barOpen.y + barOpen.height + 0.5,
-      'the open detail must be drawn inside the header bar, not over the terminal');
-    // Closing puts the bar back where it was: the row is the disclosure's,
-    // not a one-way growth.
+    assert.ok(Math.abs(barOpen.height - barClosed.height) <= 1,
+      `opening the control must not grow the bar (closed ${barClosed.height}px, open ${barOpen.height}px)`);
+    // The second press is the removal.
     await page.keyboard.press('Enter');
-    await settled(false);
-    const barShut = await page.locator('#term-header').boundingBox();
-    assert.ok(Math.abs(barShut.height - barClosed.height) <= 1,
-      `closing the detail must give the height back (closed ${barClosed.height}px, after ${barShut.height}px)`);
-    // The row is the disclosure's AND the data's: with nothing to show the
-    // disclosure is hidden, and opening it must not mark the bar (`open &&
-    // !hidden`). Without this path a hidden disclosure could grow the bar
-    // for an empty detail and nothing would say so.
+    await row.waitFor({state: 'hidden'});
+    // A control with nothing to show stays hidden, and opening it shows no row.
     await page.evaluate(() => { currentName = 'nobody'; LandingWaitUi.header(); });
     assert.equal(await page.evaluate(() => document.getElementById('term-landing').classList.contains('hidden')),
-      true, 'no landing data leaves the disclosure hidden');
+      true, 'no landing data leaves the control hidden');
     await page.evaluate(() => { document.getElementById('term-landing').open = true; });
     await page.waitForTimeout(150);
-    assert.equal(await page.evaluate(() => document.getElementById('term-header').classList.contains('landing-open')),
-      false, 'a hidden disclosure must not mark the header row');
+    assert.equal(await row.isVisible(), false, 'a hidden control opens nothing');
     await page.evaluate(() => {
       document.getElementById('term-landing').open = false;
       currentName = 'worker';
       LandingWaitUi.header();
     });
     await page.waitForTimeout(100);
-    // A narrow bar, where the row has to give something up: the open row is a
-    // line of the header, not a row item, so the other controls must not lose
-    // room to it. Without the fitter's exclusion the strip's full width is
-    // counted as a row item, every control is squeezed to a glyph and the
-    // menu fills (measured 13 -> 24 controls in the menu on that mutation).
+    // A narrow bar: the control is one item and the row is not in the bar at
+    // all, so the strip stays put and the other controls keep their room.
     await page.evaluate(() => { document.getElementById('layout').style.width = '760px'; });
     await page.waitForTimeout(200);
     const crowd = () => page.evaluate(() => ({
@@ -110,12 +100,12 @@ const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
     }));
     const shutNarrow = await crowd();
     await page.evaluate(() => { document.getElementById('term-landing').open = true; });
-    await settled(true);
+    await page.waitForTimeout(150);
     const openNarrow = await crowd();
-    assert.ok(openNarrow.over <= shutNarrow.over,
-      `the open row must not push more controls into the menu (${shutNarrow.over} -> ${openNarrow.over})`);
-    assert.ok(openNarrow.glyphs <= shutNarrow.glyphs,
-      `the open row must not iconify more controls (${shutNarrow.glyphs} -> ${openNarrow.glyphs})`);
+    assert.equal(openNarrow.over, shutNarrow.over,
+      `the open row must not push controls into the menu (${shutNarrow.over} -> ${openNarrow.over})`);
+    assert.equal(openNarrow.glyphs, shutNarrow.glyphs,
+      `the open row must not iconify controls (${shutNarrow.glyphs} -> ${openNarrow.glyphs})`);
     assert.equal(await page.evaluate(
       () => document.getElementById('term-landing-strip').classList.contains('toolbar-overflow')),
       false, 'the landing strip stays on the bar');
@@ -123,23 +113,25 @@ const { headerMarkup, indexHtml, ROOT } = require('./header_fixture.cjs');
       document.getElementById('term-landing').open = false;
       document.getElementById('layout').style.width = '';
     });
-    await settled(false);
     await page.waitForTimeout(200);
     await page.setViewportSize({width: 390, height: 800});
     const phone = page.locator('#mobile-landing');
     assert.equal(await phone.isVisible(), true);
     await phone.locator('summary').click();
-    assert.equal(await phone.locator('pre').isVisible(), true);
-    const panel = await phone.boundingBox();
+    const phoneRow = page.locator('#mobile-landing-row');
+    await phoneRow.waitFor({state: 'visible'});
+    const panel = await phoneRow.boundingBox();
     const content = await page.locator('#content').boundingBox();
-    assert.ok(content.y >= panel.y + panel.height, 'phone progress must reserve layout space');
+    assert.ok(content.y >= panel.y + panel.height - 1, 'phone progress must reserve layout space');
     await page.evaluate(() => { LandingWaitUi.connection(false); });
-    assert.match(await phone.locator('summary').innerText(), /연결 끊김/);
-    assert.doesNotMatch(await phone.locator('summary').innerText(), /처리 시작 예상/);
+    assert.match(await phoneRow.innerText(), /연결 끊김/);
+    assert.doesNotMatch(await phoneRow.innerText(), /처리 시작 예상 \d/);
+    assert.equal((await phone.locator('summary').innerText()).trim(), '대기 2/4',
+      'the phone control says the same short form');
     await page.evaluate(() => { currentName = 'other'; LandingWaitUi.header(); });
     assert.equal(await phone.isVisible(), false);
     assert.deepEqual(errors, []);
-    console.log('landing wait: desktop toolbar, keyboard, phone, text safety and offline passed');
+    console.log('landing wait: button-sized control, row under the bar, no growth, phone, text safety passed');
   } finally {
     await browser.close();
   }

@@ -32,6 +32,7 @@ class Element {
   appendChild(i) { this.append(i); return i; }
   replaceChildren(...items) { this.children = []; this.append(...items); }
   setAttribute(name, value) { this.attributes[name] = value; }
+  getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
   contains(other) { for (let n = other; n; n = n.parent) if (n === this) return true; return false; }
   remove() { if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this); this.parent = null; }
   get nextSibling() { if (!this.parent) return null; const k = this.parent.children; return k[k.indexOf(this) + 1] || null; }
@@ -140,9 +141,16 @@ vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/
   vm.runInContext('cflow2RailCache = {s1: ' + JSON.stringify({ cwd: '/w', scope: 's1@main', subprocs: [fell] }) + '};', ctx);
   ctx.SubprocUi.header();
   assert.ok(!chip.classList.contains('hidden') && chip.classList.contains('fallback'));
-  assert.ok(chip.textContent.includes('fork→inline') && chip.textContent.endsWith('⚠'), chip.textContent);
+  // The bar carries the glyph, never the label (claunch-y3fxf.1.3): the row
+  // under the bar (subprocrow_check.js) holds the words.
+  assert.strictEqual(chip.textContent, '⤷⚠', chip.textContent);
+  assert.ok(chip.title.includes('fork→inline') && chip.title.includes('harness has no conversation'), chip.title);
+  // This harness's document has no row band (and a phone hides the bar and
+  // its rows): with nowhere to put the sentence the control keeps its old
+  // job. The row path is subprocrow_check.js's.
   chip.fire('click');
-  assert.deepStrictEqual(toggled, ['subprocs']);
+  assert.deepStrictEqual(toggled, ['subprocs'], 'no row to toggle -> the press opens the pane');
+  assert.strictEqual(chip.getAttribute('aria-expanded'), 'false');
 
   // -- the picker ---------------------------------------------------------------
   const target = new Element('div');
