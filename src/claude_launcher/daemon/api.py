@@ -121,6 +121,7 @@ from . import reposync_gate
 from . import resume_gate
 from . import kill_gate
 from . import adopt_gate
+from . import parent_notice
 from . import broadcast_gate
 from . import flow_nudge
 from . import spawn_gate
@@ -16004,9 +16005,8 @@ async def h_session_reparent(request: web.Request) -> web.Response:
     if not parent:
         return json_error(400, "'parent' is required")
     try:
-        result = await _reparent_and_link(
-            request.app, child, parent, actor=str(body.get("actor") or "")
-        )
+        actor = str(body.get("actor") or "")
+        result = await _reparent_and_link(request.app, child, parent, actor=actor)
     except ManagerError as exc:
         msg = str(exc)
         if "no session named" in msg:
@@ -16014,7 +16014,22 @@ async def h_session_reparent(request: web.Request) -> web.Response:
         if "does not command" in msg or "cannot move itself" in msg:
             return json_error(403, msg)
         return json_error(400, msg)
+    result["told"] = _tell_parent_change(request.app, result, actor=actor)
     return json_response(result)
+
+
+def _tell_parent_change(app, result: dict, *, actor: str) -> dict:
+    """Type the parent-change notice into the new parent, the former parent
+    and the moved child (claunch-v5cav.3) -- the reparent and detach routes'
+    one call. An approved adopt request does not come here: adopt_gate tells
+    the same three sessions itself."""
+    return parent_notice.tell(
+        functools.partial(_deliver_to_session, app["manager"]),
+        child=str(result.get("session") or ""),
+        parent=result.get("parent"),
+        previous=result.get("previous"),
+        actor=actor,
+    )
 
 
 async def _reparent_and_link(app, child: str, parent: str, *, actor: str) -> dict:
@@ -16047,8 +16062,9 @@ async def h_session_detach(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
     child = request.match_info["name"]
     body = await _json_body(request)
+    actor = str(body.get("actor") or "")
     try:
-        result = manager.detach(child, actor=str(body.get("actor") or ""))
+        result = manager.detach(child, actor=actor)
     except ManagerError as exc:
         msg = str(exc)
         if "no session named" in msg:
@@ -16058,6 +16074,9 @@ async def h_session_detach(request: web.Request) -> web.Response:
         return json_error(400, msg)
     mm = request.app.get("mesh")
     result["cut"] = await mm.unlink_lineage(child, result["previous"]) if mm else []
+    result["told"] = _tell_parent_change(
+        request.app, {**result, "parent": None}, actor=actor
+    )
     return json_response(result)
 
 
