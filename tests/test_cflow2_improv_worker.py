@@ -2092,9 +2092,12 @@ def test_triggers_mirror_v1_at_the_corresponding_tasks():
     for node in chart.nodes.values():
         # plan-round has no v1 counterpart: v1 has no per-round plan
         # (claunch-r3j1o). It is declared once, at intake.
+        # landing-nudge neither: v1's reminder is the agent's landing-nudge
+        # step, v2 has the daemon send it after a quiet window (claunch-az237.16)
         v2_only += [(node.label, t["do"]) for t in node.get("triggers") or []
-                    if t["do"] == "plan-round"]
-        trig = [t for t in node.get("triggers") or [] if t["do"] != "plan-round"]
+                    if t["do"] in ("plan-round", "landing-nudge")]
+        trig = [t for t in node.get("triggers") or []
+                if t["do"] not in ("plan-round", "landing-nudge")]
         if not trig:
             continue
         assert node.label in v1, node.id
@@ -2108,7 +2111,8 @@ def test_triggers_mirror_v1_at_the_corresponding_tasks():
         assert got == v1[node.label], node.id
         seen.add(node.label)
     assert seen == set(v1)
-    assert v2_only == [("intake", "plan-round")]
+    assert sorted(v2_only) == [("intake", "plan-round"),
+                               ("landing-watch-remind", "landing-nudge")]
 
 
 def test_landing_queue_item_records_who_passed_the_review():
@@ -2640,8 +2644,9 @@ def test_every_branch_that_lands_records_the_merged_status():
     # already-merged branch (the agent's ``landed`` answer re-measures the
     # named commit, then records the same status as every other landing),
     # plus claunch-az237.6's landing-target-landed-recheck (the landing-target
-    # question's answer is not applied when the commit landed meanwhile).
-    assert seen == 7, f"expected the seven landed branches, found {seen}"
+    # question's answer is not applied when the commit landed meanwhile),
+    # plus claunch-az237.16's landing-watch (the daemon's probe saw the merge).
+    assert seen == 8, f"expected the eight landed branches, found {seen}"
 
 
 # -- landing-review asks whoever takes the landing request (claunch-yq80p.12) -
@@ -4249,6 +4254,13 @@ def _await_flow():
         if name != "nudge":
             nodes[f"stub-{name}"] = {"prompt": name}
             opt["then"] = [f"stub-{name}", {"return": "ok"}]
+    # the daemon's watch after a queued nudge (claunch-az237.16): its landed
+    # path calls procedures this flow does not carry -- one stub task instead
+    watch = _find_id(opts["nudge"]["then"], "landing-watch-loop")
+    if watch is not None:
+        nodes["stub-watch-landed"] = {"prompt": "landed"}
+        watch["loop"]["do"] = [watch["loop"]["do"][0], "stub-watch-landed",
+                               {"return": "ok"}]
     flow = {"cflow": 2, "name": "await-flow",
             "inputs": {"relation": doc["inputs"]["relation"]},
             "returns": {"ok": {}}, "nodes": nodes, "body": [loop]}
@@ -4261,7 +4273,11 @@ def test_the_landing_wait_paces_only_the_nudge():
     nudge = loop["loop"]["do"]["choose"]["options"]["nudge"]
     # 600 s, growing by fibonacci (claunch-az237.15; the cadence and the
     # hand-over point are measured in tests/test_cflow2_fibonacci_pace.py)
-    assert nudge["interval"]["seconds"] == 600 and nudge["then"] == ["landing-nudge"]
+    assert nudge["interval"]["seconds"] == 600 and nudge["then"][0] == "landing-nudge"
+    # after it, the daemon's watch -- only for a request that queued
+    gate = nudge["then"][1]
+    assert gate["id"] == "landing-watch-gate"
+    assert gate["cond"][0]["if"] == "$result['landing-nudge'].value.route == 'queued'"
 
 
 def test_landed_can_be_chosen_while_a_nudge_is_held(tmp_path, monkeypatch):

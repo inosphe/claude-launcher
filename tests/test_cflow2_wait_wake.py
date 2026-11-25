@@ -345,3 +345,107 @@ def test_the_limit_stands_after_the_paced_windows_and_self_answer_reopens_it(tmp
                                   runner=lambda p, cwd: (0, "landed"), **kw)
     st = runtime.wait_tick(at + 3, probe, **kw)
     assert st.get("waits") and not st.get("loop_limits")
+
+
+# --------------------------------------------------------------------------- #
+# improv-worker-v2's await loop (the definition as packaged)
+# --------------------------------------------------------------------------- #
+def _worker_await(tmp_path):
+    import json
+
+    import yaml
+
+    from test_cflow2_improv_worker import V2, _await_flow
+
+    loop, _ = _await_flow()
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    flow = json.loads(json.dumps({"cflow": 2, "name": "await-flow",
+                                  "inputs": {"relation": doc["inputs"]["relation"]},
+                                  "returns": {"ok": {}}, "body": [loop]}, ensure_ascii=False))
+    nodes = {"landing-nudge": {k: v for k, v in doc["nodes"]["landing-nudge"].items()
+                               if k in ("title", "prompt", "done_when", "effects", "returns")}}
+    for name in loop["loop"]["do"]["choose"]["options"]:
+        if name != "nudge":
+            nodes[f"stub-{name}"] = {"prompt": name}
+    nodes["stub-watch-landed"] = {"prompt": "landed"}
+    flow["nodes"] = nodes
+    kw = {"cwd": str(tmp_path), "scope": "m"}
+    runtime.start(frontend.compile_text(json.dumps(flow, ensure_ascii=False)),
+                  caps={}, now=T0, **kw)
+    st = RunStore(**kw)
+    with st.lock():
+        state = st.load_state()
+        state["landing_request"] = {"owner": "s29", "tip": "abc", "trigger_id": "r/t1"}
+        st.commit(state, [])
+    return kw
+
+
+def _nudge_then(kw, route, now=T0):
+    st = runtime.select(None, "nudge", "no answer yet", now=now, **kw)
+    task = [t for t in st["tasks"] if t["label"] == "landing-nudge"]
+    assert task, st
+    return runtime.report(task[0]["instance"], value={"route": route}, now=now, **kw)
+
+
+def test_a_queued_request_waits_with_no_agent_choice_and_the_daemon_reminds(tmp_path):
+    kw = _worker_await(tmp_path)
+    _nudge_then(kw, "queued")
+    probe = lambda p, cwd: (1, "not yet")  # noqa: E731
+    st = runtime.wait_tick(T0, probe, **kw)
+    assert [w["node"] for w in st["waits"]] and not st["tasks"] and not st["choices"]
+    assert st["waits"][0]["wake"] == {"from": ["landing-owner"], "types": ["say", "ask"]}
+    due = st["waits"][0]["due"]
+    assert due - T0 == 600
+    st = runtime.wait_tick(due, probe, **kw)
+    assert st["waits"] and not st["tasks"] and not st["choices"]
+    trig = [t for t in RunStore(**kw).load_state().get("triggers") or []
+            if t["do"] == "landing-nudge"]
+    assert len(trig) == 1 and trig[0]["landing"]["request"]["owner"] == "s29"
+    # an unrelated fyi: still nothing for the agent
+    assert runtime.mesh_wake([{"id": "f", "from": "s7", "type": "fyi"}], due + 5, **kw) == []
+    st = runtime.wait_tick(due + 5, probe, **kw)
+    assert st["waits"] and not st["choices"]
+    # the owner answers: measured once more, still not landed -> the five branches
+    assert runtime.mesh_wake([{"id": "a", "from": "s29", "type": "fyi"}], due + 6, **kw)
+    st = runtime.wait_tick(due + 6, probe, **kw)
+    assert not st["waits"]
+    assert [c["label"] for c in st["choices"]] == ["await-landing"]
+
+
+def test_a_say_from_anyone_reopens_the_branches(tmp_path):
+    kw = _worker_await(tmp_path)
+    _nudge_then(kw, "queued")
+    runtime.wait_tick(T0, lambda p, cwd: (1, "not yet"), **kw)
+    assert runtime.mesh_wake([{"id": "s", "from": "s7435", "type": "say"}], T0 + 9, **kw)
+    st = runtime.wait_tick(T0 + 9, lambda p, cwd: (1, "not yet"), **kw)
+    assert [c["label"] for c in st["choices"]] == ["await-landing"]
+
+
+def test_probe_exit_0_goes_to_the_landed_path_without_a_choice(tmp_path):
+    kw = _worker_await(tmp_path)
+    _nudge_then(kw, "queued")
+    st = runtime.wait_tick(T0 + 1, lambda p, cwd: (0, "landed"), **kw)
+    assert [t["label"] for t in st["tasks"]] == ["stub-watch-landed"] and not st["choices"]
+
+
+def test_the_watch_hands_over_at_2400_s_with_its_self_answer(tmp_path):
+    kw = _worker_await(tmp_path)
+    _nudge_then(kw, "queued")
+    probe = lambda p, cwd: (1, "not yet")  # noqa: E731
+    at, windows = T0, []
+    for _ in range(3):
+        st = runtime.wait_tick(at, probe, **kw)
+        windows.append(st["waits"][0]["due"] - at)
+        at = st["waits"][0]["due"]
+    st = runtime.wait_tick(at, probe, **kw)
+    assert windows == [600, 600, 1200] and at - T0 == 2400
+    limits = st.get("loop_limits") or []
+    assert limits and limits[0].get("self_answer"), st.get("status")
+
+
+@pytest.mark.parametrize("route", ["not_queued", "pending", "unsendable"])
+def test_a_request_that_did_not_queue_keeps_the_agents_nudge_loop(tmp_path, route):
+    kw = _worker_await(tmp_path)
+    st = _nudge_then(kw, route)
+    assert not st.get("waits")
+    assert [c["label"] for c in st["choices"]] == ["await-landing"]

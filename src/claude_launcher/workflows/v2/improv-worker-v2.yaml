@@ -5588,6 +5588,15 @@ nodes:
         상한에 선 뒤 착지가 실렸다는 통지를 받아 깨어났다면 세션이
         `flow_extend`로 그 상한을 스스로 닫는다(await-landing의 「상한에 선 뒤
         깨어났을 때」 — 엔진이 착지 판정을 먼저 돌린다).
+      · 요청이 큐에 실린 경우(route queued)의 두 번째 이후 재촉은 데몬이
+        보낸다(claunch-az237.16, 트리거 landing-nudge) — 이 스텝은 그 시점에
+        돌지 않으므로 위의 「3번째 재촉」·「4번째 재촉」 사용자 알림도
+        서지 않는다. 그 경로에서 사람에게 넘기는 신호는 watch 루프의
+        loop_limit(요청 후 약 2400 s)이다. NOT queued의 첫 재촉 알림과 리더
+        ask는 지금처럼 이 스텝의 일이다.
+      · 보고 value의 route에 라우팅 결과를 적는다: `queued`(큐 소유 세션에
+        실렸고 재촉이 나갔다), `not_queued`, `pending`(라우팅 대기),
+        `unsendable`(보낼 수 없었다). queued일 때만 데몬의 watch가 선다.
       이 스텝에서 하지 않는 것부터 적는다.
 
       · 브랜치를 건드리지 않는다. 동결은 그대로다 — 커밋도, rebase도,
@@ -5639,7 +5648,12 @@ nodes:
       실패를 그대로 적고 터미널 사용자에게 알린다. 상위가 이미 끝난
       세션이면 이 요청을 이어받을 자리가 없으므로, 다음을 정하는 것은
       사용자다.
+    returns:
+      ok: {route: str}
     done_when: |
+      보고 value의 route가 라우팅 결과를 적는다: queued(큐 소유 세션에 실렸다),
+      not_queued(NOT queued), pending(라우팅 대기), unsendable(보낼 수 없었다).
+      queued이면 이 뒤의 침묵은 데몬이 지킨다 — 에이전트는 턴을 끝낸다.
       라우팅 결과(큐 소유 세션, 또는 skip 사유)와 그것을 읽은 자리(블록 또는
       저널)가 보고에 있다. 큐 소유 세션에 요청 nudge 또는 재촉 메시지가
       나갔고 그 메시지 id와 이번이 몇 번째인지가 보고에 있다. 라우팅이 아직
@@ -10037,6 +10051,15 @@ procedures:
                             돌리고 이 세션을 깨운다. 그러니 여기서 할 일은 하나다: **nudge를
                             고르고 턴을 끝낸다.** 시계를 보는 것은 데몬이지 네가 아니다.
 
+                            landing-nudge가 route queued로 끝나면(요청이 큐에 실렸다) 그 뒤의
+                            침묵은 데몬이 지킨다(claunch-az237.16): watch 대기가 착지 프로브와
+                            메시 도착을 함께 기다리고, 창(600·600·1200 s)이 답 없이 끝날 때마다
+                            데몬이 네 이름으로 재촉을 보낸다. 이 선택은 착지 수신자의 메시지나
+                            say·ask 메시지가 와서 프로브가 아직 아니라고 답했을 때만 다시 열린다
+                            — 다른 멤버의 fyi·ack로는 열리지 않는다. 프로브가 착지를 보면 이
+                            선택 없이 confirm-landed로 간다. 그래서 다시 열렸다면 무엇인가 답이
+                            왔다는 뜻이다: 다섯 갈래를 먼저 보고, 답이 아니면 nudge를 다시 고른다.
+
                             보류 중에도 이 선택은 열려 있다. 그사이 상위의 답이 와서 깨어났으면
                             위의 다섯 갈래를 다시 본다: 그중 하나를 고르면 nudge 보류는
                             취소되고 그 갈래가 바로 처리된다. 답이 아니면(다른 일의 fyi 등)
@@ -10080,7 +10103,8 @@ procedures:
                               통지의 출처(세션·머지 해시)를 사용자에게 알린다.
                             · 상한에 서기 전에는 부르지 않는다. 이 도구는 대기를 연장하는
                               수단이 아니라, 이미 끝난 대기를 기계의 답으로 닫는 문이다.
-                            이 자리에는 착지를 따로 재는 프로브가 걸려 있지 않다. 깨어날
+                            queued 요청의 watch 대기에는 착지 프로브가 걸려 있다. 그 밖의
+                            경로(NOT queued, 라우팅 대기)에서는 깨어날
                             때마다(창 열림 포함) 위의 조상 확인을 한 번 돌린다 — 상위의 착지
                             통지가 이 세션에 닿지 않는 경우가 실제로 있었다(이슈가 in_progress로
                             남아 in_review 대상 통지에서 빠졌다, claunch-dlq0o). 참이면 통지를
@@ -10106,11 +10130,67 @@ procedures:
                               # 충돌이 생겼으면 그 merge-ready가 3을 내 submit으로 간다.
                               then: {continue: request-cycle}
                             nudge:
-                              description: 답이 아직 없다 — 상위에 재촉 한 줄을 보내고 이 대기로 돌아온다(간격 600·600·1200 s로 늘어남)
+                              description: 답이 아직 없다 — 상위에 재촉 한 줄을 보낸다. 요청이 큐에 실렸으면 그 뒤는 데몬이 착지 프로브·메시 도착을 지키며 재촉한다(600·600·1200 s), 아니면 이 대기로 돌아온다
                               # 같은 답 없음이 이어질수록 재촉 사이를 늘린다(claunch-az237.15).
                               # 다른 갈래를 고르면 다음 대기는 600 s부터 다시 시작한다.
                               interval: {seconds: 600, strategy: fibonacci, max: 1800}
-                              then: [landing-nudge]
+                              then:
+                                - landing-nudge
+                                # 재촉 이후의 침묵은 데몬이 지킨다(claunch-az237.16). 요청이
+                                # 큐에 실렸으면(route queued) 에이전트는 여기서 턴을 끝내고,
+                                # 아래 watch 루프가 착지 프로브와 메시 도착을 함께 기다린다:
+                                # · 프로브 exit 0 → 착지 확인(confirm-landed)으로 간다.
+                                # · 착지 수신자가 보낸 메시지, 또는 say·ask 메시지가 드라이버에게
+                                #   전달되면 프로브를 한 번 더 재고, 아직이면 woken으로 끝나
+                                #   이 선택(다섯 갈래)이 다시 열린다. 다른 멤버의 fyi·ack는
+                                #   대기를 끝내지 않는다 — 턴이 들지 않는다.
+                                # · 창(600·600·1200 s)이 답 없이 끝나면 데몬이 드라이버
+                                #   이름으로 재촉을 보낸다(트리거 landing-nudge). 넘김 시점은
+                                #   요청 nudge(0 s) 뒤 600·1200·2400 s의 재촉과 2400 s의
+                                #   loop_limit로 바꾸기 전과 같다.
+                                # route가 queued가 아니면(NOT queued, 라우팅 대기, 보낼 수 없음)
+                                # watch를 세우지 않는다 — 사람·리더에게 알리는 일이 에이전트의
+                                # 것이므로 이 선택의 nudge 간격(보류 창)으로 돌아간다.
+                                - id: landing-watch-gate
+                                  cond:
+                                    - if: "$result['landing-nudge'].value.route == 'queued'"
+                                      then:
+                                        - id: landing-watch-loop
+                                          loop:
+                                            while: "true"
+                                            # 창 셋(600·600·1200 s)이 답 없이 지나면 2400 s에
+                                            # 상한에 선다 — 바꾸기 전 await 루프의 넘김 시점이다.
+                                            # 상한에서는 await와 같은 self_answer가 착지를 기계로
+                                            # 확인한 뒤에만 한 번 더 연다.
+                                            max: 3
+                                            self_answer:
+                                              probe: 'claunch gate landed-check --landing'
+                                              describe: >-
+                                                동결된 tip이 통합 대상에 실렸는가 — 참이면 watch를 한 번 더
+                                                열고, 그 첫 프로브가 착지 확인으로 보낸다
+                                            do:
+                                              - id: landing-watch
+                                                wait:
+                                                  probe: 'claunch gate landed-check --landing'
+                                                  poll: {seconds: 60, strategy: fibonacci, max: 300}
+                                                  seconds: {seconds: 600, strategy: fibonacci, max: 1800}
+                                                  wake: {from: [landing-owner], types: [say, ask]}
+                                                  undecided_max: 3
+                                                  describe: 착지 수신자의 답이나 착지를 기다린다(데몬이 재촉한다)
+                                                on:
+                                                  timeout:
+                                                    id: landing-watch-remind
+                                                    seq: [{continue: landing-watch-loop}]
+                                                    triggers: [{do: landing-nudge, at: enter}]
+                                                  woken: {break: landing-watch-loop}
+                                                  undecidable: {break: landing-watch-loop}
+                                              - call: confirm-landed
+                                              - call: landing-status
+                                                bind: landing
+                                                with: {landing: "$data.landing", status: merged}
+                                              - return: landed
+                                                value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
+                                    - else: []
                             declined:
                               description: 상위가 이 회차에 싣지 않기로 했다(HOLD / CHANGES REQUESTED) — 거절을 정산하고 재작업으로(예산 3회까지 자율, 그 뒤는 사용자 승인)
                               then:
