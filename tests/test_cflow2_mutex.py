@@ -497,6 +497,42 @@ def test_a_callee_asking_for_its_callers_key_ends_lock_reentry(tmp_path, invoke,
     assert not _table()[KEY].get("waiters")
 
 
+LATEPROC = """
+cflow: 2
+name: lateproc
+kind: procedure
+nodes:
+  first: {prompt: F}
+  inner: {prompt: I}
+  busy: {prompt: B}
+body:
+  - first
+  - mutex: {name: k, scope: machine, wait: 30, do: [inner], else: [busy]}
+  - {return: ok, value: {}}
+"""
+
+
+def test_a_stale_copy_of_the_callers_holders_is_no_reentry(tmp_path):
+    """The link's ``mutex_holders`` is a copy from when the call opened. The
+    re-entry check matches it against the table's current holders, so once
+    the caller's hold is gone (a session end, a revalidation) a holder id
+    left in the copy matches nobody: the callee queues behind whoever holds
+    the key now."""
+    v2 = tmp_path / "proj" / ".claunch" / "workflows" / "v2"
+    (v2 / "lateproc.yaml").write_text(textwrap.dedent(LATEPROC), encoding="utf-8")
+    _start(tmp_path, _caller(", mode: inline").replace("lockproc", "lateproc"), "w1")
+    (rec,) = _state(tmp_path, "w1")["calls"].values()
+    callee = rec["nested"]["scope"]
+    (held,) = _table()[KEY]["holders"]
+    assert _state(tmp_path, callee)["parent"][runtime.LINK_MUTEX_HOLDERS] == [
+        resources.entry_id(held)]
+    resources.release(KEY, resources.entry_id(held))  # the caller's hold is gone
+    _start(tmp_path, ONE, "w2")  # somebody else takes k
+    assert _labels(_report(tmp_path, callee, "first")) == []  # the callee waits
+    assert _who(_table()[KEY]["waiters"]) == [callee.split("@", 1)[0]]
+    assert not _journal(tmp_path, callee, "resource_reentry")
+
+
 def test_an_async_invoke_that_forks_carries_no_holders(tmp_path):
     """A forked async callee runs beside its caller, whose block goes on and
     may release the key: its link carries no holders, the callee is another
