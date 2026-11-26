@@ -388,11 +388,16 @@ async function aRequestNobodyAnswersStillSettles() {
   // settles, and an `await` on it would end this file silently rather than
   // failing it (the pass line is printed at the end, and node exits 0 when
   // the loop drains).
+  // The guard is cleared once the race is decided: left pending it held the
+  // process open for its full 2 s after the request had already been cut
+  // (claunch-1tzhf).
+  let guard;
   const outcome = await Promise.race([
     app.api("/api/hangs", { method: "GET", noBatch: true })
       .then((resp) => `answered ${resp.status}`, (err) => `rejected ${err.message}`),
-    new Promise((resolve) => setTimeout(() => resolve("never settled"), 2000)),
+    new Promise((resolve) => { guard = setTimeout(() => resolve("never settled"), 2000); }),
   ]);
+  clearTimeout(guard);
   assert.strictEqual(outcome, "rejected aborted",
     "a request that is never answered is cut at the deadline");
   assert.ok(delays.includes(Number(API_TIMEOUT[1])),

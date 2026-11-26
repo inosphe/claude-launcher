@@ -304,6 +304,30 @@ const fleet = (prefix, n) => Array.from({ length: n }, (_, i) => ({
   name: `${prefix}${i}`, status: "idle", profile: "nc", parent: null,
 }));
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/* The sliced page code reaches the global setTimeout (the scroll handler's
+   RAIL_WINDOW_SCROLL_MS debounce, the pass's slice yields). Counting the
+   pending ones lets `quiet()` wait for the handler's timer and the pass it
+   starts instead of a fixed 250 ms (claunch-1tzhf). The delays are the page's
+   own; nothing here shortens them. */
+const pendingTimers = new Set();
+const untrackedSetTimeout = global.setTimeout;
+{
+  const realSet = global.setTimeout, realClear = global.clearTimeout;
+  global.setTimeout = (fn, ms, ...rest) => {
+    const id = realSet(() => { pendingTimers.delete(id); fn(...rest); }, ms);
+    pendingTimers.add(id);
+    return id;
+  };
+  global.clearTimeout = (id) => { pendingTimers.delete(id); realClear(id); };
+}
+const quiet = async () => {
+  const limit = Date.now() + 250;   // the fixed wait this replaces
+  let calm = 0;
+  while (calm < 5 && Date.now() < limit) {
+    if (pendingTimers.size) { calm = 0; await new Promise((r) => untrackedSetTimeout(r, 5)); }
+    else { calm++; await new Promise((r) => setImmediate(r)); }
+  }
+};
 const resetWindow = () => {
   list._railRows = null;
   list._railWindowPlan = null;
@@ -362,7 +386,7 @@ const resetWindow = () => {
   for (const stop of stops) {
     list.scrollTop = stop.at;
     scrollListeners[0]();
-    await wait(250);                      // past the 80 ms debounce and a pass
+    await quiet();                      // past the 80 ms debounce and a pass
     const after = list._railWindowPlan;
     check(`a scroll to ${stop.what} after a quiet poll redraws a slice`,
           !!after, true);
@@ -475,7 +499,7 @@ const resetWindow = () => {
   list.scrollTop = planned;
   const intended = thumb();
   scrollListeners[0]();
-  await wait(250);
+  await quiet();
   check("a scroll into an unmeasured region lands on the row the scrollbar pointed at",
         onScreen(), { name: `q${target}`, at: 0 });
   /* The bound on one scroll's thumb movement: the height this pass's
@@ -512,13 +536,13 @@ const resetWindow = () => {
      again. Inside the drawn slice, the scroll handler must not ask. */
   const planBefore = list._railWindowPlan;
   scrollListeners[0]();
-  await wait(250);
+  await quiet();
   check("a scroll event at the settled position draws nothing new",
         list._railWindowPlan === planBefore, true);
   // A small move inside the slice is not a reason either.
   list.scrollTop = settledTop + 120;
   scrollListeners[0]();
-  await wait(250);
+  await quiet();
   check("a scroll of 120px inside the slice draws nothing new",
         list._railWindowPlan === planBefore, true);
   list.scrollTop = settledTop;
@@ -568,7 +592,7 @@ const resetWindow = () => {
     await refresh();
     list.scrollTop = railOffsets(list._railRows).offsets[at];
     scrollListeners[0]();
-    await wait(250);
+    await quiet();
     return sessions;
   };
   const screenTop = (name) => {
@@ -680,7 +704,7 @@ const resetWindow = () => {
   list.scrollTop = zOffsets[100];
   topWrites = 0;                       // the animation's own step does not count
   scrollListeners[0]();
-  await wait(250);
+  await quiet();
   check("the handler leaves a marked press alone mid-animation",
         list._railWindowPlan === zPlan, true);
 
@@ -698,7 +722,7 @@ const resetWindow = () => {
   list.scrollTop = 0;
   topWrites = 0;
   scrollListeners[0]();
-  await wait(250);
+  await quiet();
   check("reaching the top ends the wait", list._railScrollTopUntil, 0);
   const zTop = list._railWindowPlan;
   check("...and a fresh slice around the top is drawn",
