@@ -302,13 +302,35 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
 
 ## 게스트 (claunch-p9wes)
 
-쓰레드 하나에 다른 세션을 게스트로 초대할 수 있다. 게스트의 역할은 리뷰와 조언이다. 게스트는 그 쓰레드의 작업을
-직접 수행하지 않고(파일 수정·커밋·명령·자식 세션 없음), 그 쓰레드에 관해 QA 도구(`qa_*`)를 쓰지 않는다. 작업과
-사용자에게 하는 질문은 소유 세션이 맡는다.
+쓰레드 하나에 다른 세션을 게스트로 초대할 수 있다. 게스트의 역할은 게스트마다 저장되는 역할 지시문(brief)이
+정한다(claunch-c6uni). 지시문이 비어 있으면 리뷰·조언 역할이다: 게스트는 그 쓰레드의 작업을 직접 수행하지
+않고(파일 수정·커밋·명령·자식 세션 없음), 그 쓰레드에 관해 QA 도구(`qa_*`)를 쓰지 않는다. 지시문과 무관하게
+저장소가 모든 게스트에게 강제하는 제한은 그대로다 — 닫기·제목 변경·초대·`thread_ask`는 게스트가 할 수 없다.
+
+- 프리셋(`threads/guest_brief.PRESETS`): `reviewer`(리뷰·조언, 기본), `investigator`(조사·측정 — 읽기 전용
+  명령·측정·재현으로 근거를 모아 보고, 소유 세션 체크아웃은 고치지 않음), `collaborator`(협업 — 요청받은 부분을
+  자기 워크트리·브랜치에서 직접 구현·커밋하고 브랜치·커밋을 보고), `custom`(직접 입력). 프리셋 문구의
+  `{owner}`는 블록을 만들 때 소유 세션 이름으로 바뀐다. 지시문은 최대 `MAX_BRIEF`(4000)자다.
+- 정규화(`guest_brief.normalise`): 지시문 없이 프리셋만 주면 그 프리셋 문구가 저장되고, 프리셋 없이 지시문만
+  주면 `custom`이다. 모르는 프리셋, 문자열이 아닌 지시문, 길이 초과, 지시문 없는 `custom`은 400이다.
+- 지정: 초대 요청의 `brief`·`preset`(웹 패널의 초대 상자, MCP `thread_invite`). 변경: `POST
+  /api/threads/{id}/guests/{guest}/brief {session?, brief?, preset?}`, MCP `thread_guest_brief` — 사용자와 소유
+  세션만 할 수 있고 게스트 자신은 403, 게스트가 아닌 세션은 404다. 둘 다 비우면 리뷰·조언으로 돌아간다.
+- 변경 전달: 지시문이 바뀌면 게스트 세션에 이전·새 역할 이름과 새 역할 문단이 담긴 블록이 전달되고, 그 블록은
+  이후 이 역할을 따르라고 적는다. 사용자가 바꿨으면 소유 세션에도 블록이 전달된다. 같은 내용으로 저장하면
+  아무것도 전달하지 않는다(`changed: false`). 이후 게스트에게 가는 멘션 블록도 저장된 지시문을 싣는다.
+- 목록: 게스트 항목(`guests[]`, 게스트 자신의 `guest_threads[].guest`)은 `brief`, `preset`, `role`(한국어 이름),
+  `brief_by`, `brief_at`을 싣는다. 프리셋 목록은 `GET /api/threads/guest-presets`(`presets`, `default`,
+  `max_brief`)이다.
+- 저장: 스키마 v12에서 `guests`에 `brief`·`preset`·`brief_by`·`brief_at`(모두 빈 문자열 기본) 열이 생긴다. v11
+  표는 열을 더하기만 하므로 기존 게스트는 리뷰·조언으로 읽힌다.
+- 포크·자식 게스트 경로는 지시문 없이 초대하므로 그 게스트는 리뷰·조언이다. 원격 데몬 게스트의 `thread_list`
+  행(`remote_guests` 포인터)은 지시문을 싣지 않는다. 원격 게스트도 변경 블록은 받는다.
 
 | 동작 | 경로 | 할 수 있는 쪽 |
 |---|---|---|
-| 초대 | `POST /api/threads/{id}/guests {session?, guest}`, MCP `thread_invite` | 사용자, 소유 세션 |
+| 초대 | `POST /api/threads/{id}/guests {session?, guest, brief?, preset?}`, MCP `thread_invite` | 사용자, 소유 세션 |
+| 역할 변경 | `POST /api/threads/{id}/guests/{guest}/brief {session?, brief?, preset?}`, MCP `thread_guest_brief` | 사용자, 소유 세션 |
 | 해제 | `POST /api/threads/{id}/guests/{guest}/remove {session?}`, MCP `thread_uninvite` | 사용자, 소유 세션, 게스트 자신(나가기) |
 | 읽기·쓰기 | `thread_read` / `thread_reply` | 게스트(메시지 `author`가 `guest`, `guest`에 세션 이름) |
 
@@ -351,7 +373,8 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
   그중 소유 세션이 쓴 수(`owner_unread`, 게스트의 `read_seq` 뒤의 소유 세션 메시지)가 있다.
   모든 쓰레드는 `guests`(게스트 목록)를 싣는다.
 - 웹 패널: 목록 아래 「초대된 쓰레드」 구획에 `guest_threads`를 소유 세션 이름과 함께 표시한다. 대화 머리의
-  「게스트 초대」가 세션 이름 입력 상자를 열고, 게스트마다 칩과 ×(해제)를 표시한다. 입력 상자 옆에는 쓰레드 소유
+  「게스트 초대」가 세션 이름 입력 상자와 역할 편집기(프리셋 선택 + 지시문 textarea)를 열고, 게스트마다 칩과
+  ×(해제)를 표시한다. 칩의 역할 버튼이 그 게스트의 역할 편집기를 열고 「역할 저장」이 변경 경로를 부른다. 입력 상자 옆에는 쓰레드 소유
   세션의 부모와 자식 세션이 「부모 · <이름>」「자식 · <이름>」 버튼으로 나오고, 누르면 그 세션을 바로 초대한다
   (claunch-y8fxa). 후보는 웹 UI의 세션 목록에서 읽으며 종료·보관된 세션, 소유 세션, 이미 게스트인 세션은 빠진다.
   일시 정지·hold된 세션도 빠진다: `Session.pause`·`Session.hold`가 `paused_at`·`held_at`을 세운 뒤 프로세스를
