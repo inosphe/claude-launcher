@@ -811,3 +811,31 @@ def repo_history_guard(pytestconfig):
         yield guard
     finally:
         guard.uninstall()
+
+
+
+@pytest.fixture
+def marked_bd_on_path(tmp_path, monkeypatch):
+    """Put a marked ``bd`` first on PATH, for a test that starts a REAL serve.
+
+    Opt-in, not autouse (s7445-f, claunch-j27nu P1): every ``bd`` call under
+    it passes through one ``exec``, and only a fixture that starts a real
+    ``bd serve`` needs its command line to name the run. The wrapper
+    (``_proc_tree.write_marked_wrapper``) re-executes the real binary in the
+    same pid with argv[0] set to ``<tmp>/<SERVE_MARK>/bd``, so ``ps`` alone
+    tells a serve this test left from a daemon's (claunch-4d3qx). The real
+    ``bd`` refuses an unknown flag, which is why the mark is a path. A child
+    process inherits the PATH, so a test daemon's serve is marked too.
+    Yields the wrapper's path, or skips without ``bd`` or ``bash``.
+    """
+    import _proc_tree
+
+    real = shutil.which("bd")
+    if real is None or os.name == "nt":
+        pytest.skip("no bd on PATH")
+    try:
+        wrapper = _proc_tree.write_marked_wrapper(tmp_path, os.path.realpath(real))
+    except FileNotFoundError as exc:
+        pytest.skip(str(exc))
+    monkeypatch.setenv("PATH", f"{wrapper.parent}{os.pathsep}{os.environ.get('PATH', '')}")
+    yield wrapper

@@ -39,6 +39,7 @@ from pathlib import Path
 
 import pytest
 
+import _proc_tree
 from claude_launcher import beads_db
 from claude_launcher.daemon import bd_serve
 
@@ -255,31 +256,74 @@ def test_stopping_the_primary_tells_the_alias_its_serve_is_gone(tmp_path):
 # --------------------------------------------------------------------------- #
 # the record is matched to its process
 # --------------------------------------------------------------------------- #
+#: Seconds between the fake ``bd``'s looks at its parent pid. A sleep, so the
+#: watch costs no CPU; the parent's loss is seen within one period.
+ORPHAN_POLL = 1.0
+
+#: Set in the environment of a fake ``bd`` that must survive its parent: the
+#: end-to-end reaper test below SIGKILLs a trial daemon and needs its serves to
+#: be orphans for the next boot to reap.
+KEEP_ORPHAN_ENV = "CLAUNCH_FAKE_BD_KEEP_ORPHAN"
+
+#: Set only by :func:`test_a_sigkilled_pytest_leaves_no_fake_serve` for the
+#: pytest it starts: ``live_serve`` writes the serve's pid there, and
+#: :func:`test_hold_live_serve_until_killed` then waits to be SIGKILLed.
+HOLD_ENV = "CLAUNCH_TEST_HOLD_LIVE_SERVE"
+
+
 def _fake_bd(tmp_path) -> Path:
     """A ``bd`` script: ``version`` prints one, ``serve`` answers readiness.
 
     ``serve`` also starts a child in its own group, the way ``bd serve`` starts
     ``bd db-proxy-child``, so a reap that kills only the leader shows up.
+
+    **It ends itself when its parent changes** (claunch-4d3qx A'). The parent
+    pid is recorded at start and compared every :data:`ORPHAN_POLL` seconds:
+    a pytest that was SIGKILLed runs no ``finally``, so nothing else would
+    end the serve its fixture started (pid 12371 on 2026-11-26 was one).
+    ``getppid() == 1`` is not the test: on this machine an orphan is
+    re-parented to a subreaper (``bd_serve._is_orphan_leader``). The child
+    watches the serve the same way. :data:`KEEP_ORPHAN_ENV` turns the watch
+    off for a test that needs an orphan.
     """
     path = tmp_path / "bin" / "bd"
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"#!{sys.executable}\n" + textwrap.dedent("""\
-        import http.server, subprocess, sys, time
+    path.write_text(f"#!{sys.executable}\n" + textwrap.dedent(f"""\
+        import http.server, os, subprocess, sys, threading, time
+        POLL = {ORPHAN_POLL!r}
+        WATCH = not os.environ.get({KEEP_ORPHAN_ENV!r})
+        CHILD = (
+            "import os, sys, time\\n"
+            "parent = os.getppid()\\n"
+            "end = time.monotonic() + 600\\n"
+            "while time.monotonic() < end:\\n"
+            "    time.sleep(" + repr(POLL) + ")\\n"
+            "    if sys.argv[1] == 'watch' and os.getppid() != parent:\\n"
+            "        break\\n"
+        )
         if sys.argv[1:2] == ["version"]:
             print("bd version 1.3.4"); sys.exit(0)
         if sys.argv[1:2] != ["serve"]:
             sys.exit(2)
-        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)",
-                          sys.argv[0], "db-proxy-child"],
+        mark = sys.argv[sys.argv.index("--claunch-test"):][:2] if "--claunch-test" in sys.argv else []
+        subprocess.Popen([sys.executable, "-c", CHILD, "watch" if WATCH else "keep",
+                          sys.argv[0], "db-proxy-child", *mark],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
+        if WATCH:
+            parent = os.getppid()
+            def watch():
+                while os.getppid() == parent:
+                    time.sleep(POLL)
+                os._exit(0)
+            threading.Thread(target=watch, daemon=True).start()
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 self.send_response(200); self.end_headers(); self.wfile.write(b"[]")
             def log_message(self, *a):
                 pass
         srv = http.server.HTTPServer(("127.0.0.1", 0), H)
-        print(f"bd serve: listening on http://127.0.0.1:{srv.server_port}", flush=True)
+        print(f"bd serve: listening on http://127.0.0.1:{{srv.server_port}}", flush=True)
         srv.serve_forever()
         """))
     path.chmod(0o755)
@@ -287,15 +331,21 @@ def _fake_bd(tmp_path) -> Path:
 
 
 def _spawn_fake_serve(binary: Path, cwd: Path) -> subprocess.Popen:
-    return subprocess.Popen(
-        [str(binary), "serve", "--addr", "127.0.0.1:0"], cwd=str(cwd),
+    """Start the fake serve with this run's mark on its command line."""
+    return _proc_tree.track(subprocess.Popen(
+        [str(binary), "serve", "--addr", "127.0.0.1:0",
+         _proc_tree.MARK_FLAG, _proc_tree.SERVE_MARK], cwd=str(cwd),
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, start_new_session=True)
+        text=True, start_new_session=True))
 
 
 @pytest.fixture
 def live_serve(tmp_path):
-    """A running fake serve and the record that names it."""
+    """A running fake serve and the record that names it.
+
+    Ended by :func:`_proc_tree.release` (descendants, group SIGTERM, grace,
+    start-time check, SIGKILL), not by one group kill.
+    """
     binary = _fake_bd(tmp_path)
     workspace = tmp_path / "ws"
     (workspace / ".beads").mkdir(parents=True)
@@ -303,7 +353,11 @@ def live_serve(tmp_path):
     try:
         # Everything after the spawn sits inside the try: a setup that raises
         # (an attribute the module under test lacks) must still kill the group.
-        proc.stdout.readline()
+        line = proc.stdout.readline()
+        if os.environ.get(HOLD_ENV):
+            Path(os.environ[HOLD_ENV]).write_text(json.dumps({
+                "pid": proc.pid, "line": line,
+                "child": sorted(_proc_tree.descendants([proc.pid]))}))
         record = {
             "url": "http://127.0.0.1:1", "pid": proc.pid, "pgid": os.getpgid(proc.pid),
             "board": "alpha", "started_at": bd_serve._utc_now(), "bd_version": "1.3.4",
@@ -311,9 +365,92 @@ def live_serve(tmp_path):
         }
         yield record, workspace / ".beads", binary
     finally:
-        with contextlib.suppress(OSError):
-            os.killpg(proc.pid, signal.SIGKILL)
-        proc.wait(timeout=10)
+        _proc_tree.release(proc, grace=2.0)
+
+
+def _cmdline(pid: int) -> list:
+    return [a for a in Path(f"/proc/{pid}/cmdline").read_bytes().decode().split("\0") if a]
+
+
+@posix_only
+def test_the_fake_serve_and_its_child_carry_the_test_mark(live_serve):
+    """``ps`` alone names the test run that started a fake serve
+    (claunch-4d3qx 1): pid 12371 was found with no such mark."""
+    record, _beads, _binary = live_serve
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not _proc_tree.descendants([record["pid"]]):
+        time.sleep(0.05)
+    for pid in [record["pid"], *_proc_tree.descendants([record["pid"]])]:
+        argv = _cmdline(pid)
+        i = argv.index(_proc_tree.MARK_FLAG)
+        assert argv[i + 1] == _proc_tree.SERVE_MARK, argv
+    assert _proc_tree.SERVE_MARK.startswith("claunch-test-")
+    assert str(os.getpid()) in _proc_tree.SERVE_MARK
+
+
+@posix_only
+def test_hold_live_serve_until_killed(live_serve):
+    """Not a test of its own: the body of the pytest that
+    :func:`test_a_sigkilled_pytest_leaves_no_fake_serve` starts and kills."""
+    if not os.environ.get(HOLD_ENV):
+        pytest.skip(f"runs only under {HOLD_ENV}")
+    time.sleep(120)
+
+
+@posix_only
+def test_a_sigkilled_pytest_leaves_no_fake_serve(tmp_path):
+    """A pytest holding ``live_serve`` is SIGKILLed: no ``finally`` runs, and
+    the fake serve and its child still end within the grace (claunch-4d3qx).
+
+    Before the fake watched its parent, both outlived the run -- the
+    shape of pid 12371 from a merge-train run on 2026-11-26. One process per
+    path (claunch-j27nu P2): the order of the cleanup is measured without
+    processes in ``tests/test_proc_tree.py``.
+    """
+    held = tmp_path / "held.json"
+    env = dict(os.environ)
+    env[HOLD_ENV] = str(held)
+    env.pop("PYTEST_XDIST_WORKER", None)
+    env.pop("PYTEST_XDIST_TESTRUNUID", None)
+    inner = subprocess.Popen(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:xdist",
+         "--basetemp", str(tmp_path / "inner"),
+         f"{__file__}::test_hold_live_serve_until_killed"],
+        cwd=str(Path(__file__).resolve().parents[1]), env=env,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True)
+    pids = []
+    try:
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline and inner.poll() is None:
+            if held.exists() and held.read_text():
+                info = json.loads(held.read_text())
+                if info["child"]:
+                    pids = [info["pid"], *info["child"]]
+                    break
+            time.sleep(0.1)
+        if not pids and held.exists():
+            info = json.loads(held.read_text())
+            pids = [info["pid"], *info["child"]]
+        assert pids, f"the inner pytest never held a serve (exit {inner.poll()})"
+        assert all(_alive(p) for p in pids)
+
+        inner.send_signal(signal.SIGKILL)
+        inner.wait(timeout=10)
+        deadline = time.monotonic() + 3 * ORPHAN_POLL + 5
+        while time.monotonic() < deadline and any(_alive(p) for p in pids):
+            time.sleep(0.1)
+        left = [p for p in pids if _alive(p)]
+        assert left == [], f"the fake serve outlived its SIGKILLed pytest: {left}"
+    finally:
+        if inner.poll() is None:
+            with contextlib.suppress(OSError):
+                os.killpg(inner.pid, signal.SIGKILL)
+            inner.wait(timeout=10)
+        for pid in pids:
+            if _alive(pid):
+                with contextlib.suppress(OSError):
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
 
 
 @posix_only
@@ -541,7 +678,9 @@ def _boot(tmp_path, rows_path, binary) -> tuple:
         [sys.executable, str(script), str(rows_path), str(binary),
          "claude_launcher.daemon.trial"],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
-        env=dict(os.environ))
+        # The serves must outlive the SIGKILLed trial daemon: that orphan is
+        # what the next boot is measured reaping.
+        env={**os.environ, KEEP_ORPHAN_ENV: "1"})
     line = proc.stdout.readline()
     assert line, "the trial daemon exited before it served anything"
     return proc, json.loads(line)
