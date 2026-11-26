@@ -1,0 +1,216 @@
+"""The beads listing and the rag search path do no synchronous I/O on the loop.
+
+The daemon serves every request on one asyncio loop. py-spy over the live
+daemon (claunch-0ephi) put the board's ``br`` path at 18 s and the rag search
+path (``embed``/``_post``, the ``llm_usage`` ledger append, ``rag._sync``'s
+``resolve_root``) at 10-11 s of loop-thread time. What these pin, with the
+``loop_io_guard`` of claunch-0ephi.7:
+
+- ``Board.issues``, a cold ``issues_or_stale`` refresh and ``Board.br`` (read
+  and write) stat, read and spawn only from worker threads;
+- ``RagService.resolve_root`` and ``search`` read the settings file, the
+  active-selection record and the board's files, and append to the usage
+  ledger, only from worker threads;
+- the answers and the order of the ledger lines are what they were: the
+  ledger lines of one request land in request order, and a write and a
+  listing running together leave the listing after the write.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+from claude_launcher import store
+from claude_launcher.daemon import beads as beads_mod
+from claude_launcher.daemon import llm_usage, rag
+from test_beads_daemon import FakeBr as DaemonFakeBr
+from test_rag import Endpoint, FakeBr, _board, _cfg, _issues, _start_endpoint, repo  # noqa: F401
+
+#: Disk reads that the default guard list leaves out, and the ledger append
+#: (``llm_usage.record`` swallows every exception, so its own file calls cannot
+#: report: the guard goes on the entry function).
+EXTRA = (
+    "pathlib.Path.is_file", "pathlib.Path.exists", "pathlib.Path.is_dir",
+    "pathlib.Path.mkdir", "pathlib.Path.stat", "pathlib.Path.read_bytes",
+    "pathlib.Path.write_bytes",
+    "claude_launcher.daemon.llm_usage.record",
+)
+
+
+@pytest.fixture(autouse=True)
+def _settings_parse_outlives_the_test(monkeypatch):
+    """``store.load`` keeps its parse for ``_DISK_TTL`` (100 ms) and re-reads
+    the file after that. The code under test reads it once in a worker thread
+    and answers later lookups from that parse; a loaded CI machine must not
+    let the window lapse between the two."""
+    monkeypatch.setattr(store, "_DISK_TTL", 600.0)
+
+
+def test_listing_a_board_does_no_io_on_the_loop(loop_io_guard, repo):
+    board = _board(FakeBr(_issues()), repo)
+
+    async def run():
+        rows = await board.issues(repo)
+        assert [r["id"] for r in rows] == ["x-1", "x-2", "x-3"]
+
+    with loop_io_guard(*EXTRA):
+        asyncio.run(run())
+
+
+def test_a_stale_listing_is_refreshed_off_the_loop(loop_io_guard, repo):
+    br = FakeBr(_issues())
+    now = [100.0]
+    board = beads_mod.Board(br, root_for=lambda cwd: repo, clock=lambda: now[0])
+
+    async def run():
+        await board.issues(repo)
+        now[0] += beads_mod.CACHE_TTL + 0.1
+        # Past the TTL, inside STALE_TTL: answered at once, refreshed behind.
+        assert len(await board.issues_or_stale(repo)) == 3
+        await asyncio.gather(*list(board._tasks))  # the background refresh
+        assert sum(1 for c in br.calls if "list" in c) == 2
+
+    with loop_io_guard(*EXTRA):
+        asyncio.run(run())
+
+
+def test_a_write_and_a_listing_together_do_no_io_on_the_loop(loop_io_guard, tmp_path):
+    root = tmp_path / "repo"
+    (root / ".beads").mkdir(parents=True)
+    (root / ".beads" / "beads.db").write_bytes(b"")
+    br = DaemonFakeBr()
+    board = beads_mod.Board(br, root_for=lambda cwd: root if cwd else None)
+
+    async def run():
+        await board.issues(root)
+        # The write holds the board's lock; the listing is a lock-free read.
+        # The listing that follows the write sees it (the write invalidated
+        # the cache), however the two were interleaved.
+        await asyncio.gather(board.br(root, ["create", "x"], actor="s1"),
+                             board.issues(root))
+        after = await board.issues(root)
+        assert any(c[0:1] == ["create"] or "create" in c for c in br.calls)
+        return after
+
+    with loop_io_guard(*EXTRA):
+        asyncio.run(run())
+    created = [c for c in br.calls if "create" in c]
+    listed_after = [i for i, c in enumerate(br.calls) if "list" in c]
+    assert created and listed_after[-1] > br.calls.index(created[0])
+
+
+def test_the_rag_search_path_does_no_io_on_the_loop(loop_io_guard, tmp_path, repo):
+    ep = Endpoint()
+    br = FakeBr(_issues())
+
+    async def run():
+        server = await _start_endpoint(ep)
+        try:
+            cfg = _cfg(server)
+            svc = rag.RagService(board=_board(br, repo), config=lambda: cfg,
+                                 root_dir=tmp_path / "rag")
+            assert await svc.resolve_root(str(repo)) == repo
+            assert await svc.resolve_root(str(tmp_path / "elsewhere")) is None
+            view = await svc.search("beads", "pytest permission", root=repo, limit=2)
+            assert view["results"]
+            await svc.drain(5)
+            await svc.shutdown()
+        finally:
+            await server.close()
+
+    with loop_io_guard(*EXTRA):
+        asyncio.run(run())
+    # The ledger got its lines (the guard above forbids the loop thread from
+    # writing them, so a worker did).
+    lines = [json.loads(l) for l in
+             (llm_usage.ledger_dir() / next(p.name for p in llm_usage.ledger_dir().iterdir())
+              ).read_text(encoding="utf-8").splitlines()]
+    assert {l["feature"] for l in lines} >= {"embedding", "rerank"}
+
+
+def test_ledger_lines_keep_request_order(tmp_path):
+    """One request per chunk, one ledger line per owner: the lines come out
+    in the order the requests finished, as when the append ran on the loop."""
+    ep = Endpoint()
+
+    async def run():
+        server = await _start_endpoint(ep)
+        try:
+            client = rag.RagClient(_cfg(server, batch=1))
+            await client.embed(["kanban a", "pytest b", "relay c", "beads d"],
+                               owners=["s1", "s2", "s3", "s4"])
+        finally:
+            await server.close()
+
+    asyncio.run(run())
+    path = next(llm_usage.ledger_dir().iterdir())
+    lines = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines()]
+    assert [l["session"] for l in lines] == ["s1", "s2", "s3", "s4"]
+    assert [l["ts"] for l in lines] == sorted(l["ts"] for l in lines)
+
+
+def test_the_real_br_spawn_runs_off_the_loop(loop_io_guard, tmp_path):
+    """``_run_with_deadline`` (what ``LocalBackend.run`` calls) forks in a
+    worker thread; the fake runners above never reach it, so this one does."""
+    import sys
+
+    async def run():
+        return await beads_mod._run_with_deadline(
+            [sys.executable, "-c", "print('ok')"], str(tmp_path), 30.0)
+
+    with loop_io_guard():
+        code, out, _err = asyncio.run(run())
+    assert (code, out.strip()) == (0, "ok")
+
+
+def test_concurrent_calls_declare_the_policy_once(monkeypatch, tmp_path):
+    """The stamp and the write run in worker threads, so two calls for one
+    board could both find it unlooked-at. One lock per board keeps the count
+    at what it was when the check and the write ran back to back on the loop."""
+    root = tmp_path / "repo"
+    (root / ".beads").mkdir(parents=True)
+    (root / ".beads" / "beads.db").write_bytes(b"")
+    real = beads_mod.cli_beads.ensure_policy
+    writes = []
+
+    def counted(beads_dir):
+        writes.append(beads_dir)
+        return real(beads_dir)
+
+    monkeypatch.setattr(beads_mod.cli_beads, "ensure_policy", counted)
+    board = beads_mod.Board(DaemonFakeBr(), root_for=lambda cwd: root if cwd else None)
+
+    async def run():
+        await asyncio.gather(*(board._ensure_policy(root / ".beads", root)
+                               for _ in range(8)))
+
+    asyncio.run(run())
+    assert len(writes) == 1
+
+
+def test_concurrent_ledger_appends_keep_whole_lines():
+    """``llm_usage.record`` appends under ``llm_usage._lock``, so appends from
+    several worker threads never interleave inside a line. No reader depends on
+    line order: ``load`` filters on each line's own ``ts`` and the overview
+    sums."""
+    import threading
+
+    def write(owner):
+        for n in range(50):
+            llm_usage.record("embedding", model="m", session=owner,
+                             usage={"prompt_tokens": 2, "total_tokens": 2})
+
+    threads = [threading.Thread(target=write, args=(f"s{i}",)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    path = next(llm_usage.ledger_dir().iterdir())
+    lines = [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 300
+    for i in range(6):
+        assert sum(1 for l in lines if l["session"] == f"s{i}") == 50
+    assert sum(l["total"] for l in lines) == 600

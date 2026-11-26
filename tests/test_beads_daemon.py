@@ -394,6 +394,20 @@ def _opts(args):
     return dict(_opt_pairs(args))
 
 
+async def _until(predicate, *, budget: float = 5.0) -> None:
+    """Yield to the loop until ``predicate()`` holds.
+
+    The board's ``br`` path hops to a worker thread for its file checks
+    (claunch-0ephi.4), so a background read reaches the runner after a few
+    loop turns and a worker's answer, not after a fixed number of
+    ``sleep(0)`` yields.
+    """
+    deadline = asyncio.get_running_loop().time() + budget
+    while not predicate():
+        assert asyncio.get_running_loop().time() < deadline, "condition never held"
+        await asyncio.sleep(0.005)
+
+
 @pytest.fixture
 def repo(tmp_path):
     """A directory with a board in it (the db file is all the daemon checks)."""
@@ -4073,9 +4087,7 @@ def test_the_queues_view_answers_a_stale_listing_and_rereads_it_behind(repo):
         # answered from what it had, and one read started behind it
         assert await ids() == ["a"]
         assert await ids() == ["a"]
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        assert lists() == 2
+        await _until(lambda: lists() == 2)
         assert await ids() == ["a", "b"]
         # too old to answer with: read first
         br.add(id="c", assignee="s1", status="open")
@@ -4114,9 +4126,7 @@ def test_the_session_view_answers_stale_only_when_asked(repo):
         now[0] += beads_mod.CACHE_TTL + 1
         # answered from what it had; the reread runs behind it
         assert await ids(stale_ok=True) == ["a"]
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-        assert lists() == 2
+        await _until(lambda: lists() == 2)
         assert await ids(stale_ok=True) == ["a", "b"]
         # the default waits on a fresh listing
         br.add(id="c", assignee="s1", status="open")
@@ -4384,7 +4394,7 @@ def test_a_hung_br_does_not_hold_the_board_for_the_next_read(repo):
             runner, root_for=lambda cwd: repo if cwd else None, deadline=0.2
         )
         first = asyncio.ensure_future(board.br(repo, ["show", "t-1"]))
-        await asyncio.sleep(0)
+        await _until(lambda: len(calls) == 1)  # the first command is the hung one
         second = await asyncio.wait_for(board.br(repo, ["show", "t-1"]), 5)
         with pytest.raises(beads_mod.cli_beads.BeadsError, match="did not finish"):
             await first

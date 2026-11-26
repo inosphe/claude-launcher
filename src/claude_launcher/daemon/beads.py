@@ -1860,10 +1860,11 @@ class LocalBackend:
             ) from None
 
     async def exists(self, ref: beads_db.BoardRef) -> bool:
-        return ref.exists()
+        # Several stats and a read of the board's mode files: off the loop.
+        return await asyncio.to_thread(ref.exists)
 
     async def ensure(self, beads_dir: Path) -> bool:
-        return cli_beads.ensure_policy(beads_dir)
+        return await asyncio.to_thread(cli_beads.ensure_policy, beads_dir)
 
     def available(self) -> bool:
         """Whether ``br`` can be run at all (a fake runner counts).
@@ -2909,6 +2910,10 @@ class Board:
         #: Per board directory, how its ``policy.yaml`` looked when the custom
         #: statuses were last made sure of (:meth:`_ensure_policy`).
         self._policy_seen: Dict[str, tuple] = {}
+        #: Per board directory, one :meth:`_ensure_policy` at a time: its
+        #: stamp and write run in worker threads, so two calls for one board
+        #: would otherwise both see "not looked at" and both write.
+        self._policy_locks: Dict[str, asyncio.Lock] = {}
         #: roots whose board was already asked for (and given) claunch's
         #: custom status/type declarations. See :meth:`_ensure_declared`.
         self._declared: Dict[str, bool] = {}
@@ -3091,6 +3096,34 @@ class Board:
         ref = beads_db.ref_for_root(root, doc) or beads_db.plain_ref(root)
         self._refs[key] = (now, ref)
         return ref
+
+    def _read_settings_and_ref(self, root: Path) -> None:
+        store.load()
+        self.ref_for(root)
+
+    async def warm_ref(self, root: Optional[Path]) -> None:
+        """Read the settings file and resolve ``root``'s board in a worker
+        thread, so the lookups that follow are served from memory.
+
+        :meth:`ref_for`, :meth:`backend_for` (the remote and ``bd serve``
+        registries) and ``cli_beads.plan`` all read the settings file
+        (``store.load``), which keeps its parse for ``_DISK_TTL`` and re-reads
+        the file after that. A re-read on the loop thread stalled every request
+        for the read (claunch-0ephi.4); the read happens here, and the
+        synchronous lookups that follow in the same call land inside that
+        window.
+        """
+        if root is None:
+            return
+        await asyncio.to_thread(self._read_settings_and_ref, root)
+
+    async def has_board_async(self, root: Optional[Path],
+                              doc: Optional[dict] = None) -> bool:
+        """:meth:`has_board` in a worker thread: it loads the settings file and
+        stats the board's files."""
+        if root is None:
+            return False
+        return await asyncio.to_thread(self.has_board, root, doc)
 
     def forget_paths(self) -> None:
         """Drop every resolved directory, board and listing.
@@ -3313,7 +3346,12 @@ class Board:
                 return (beads_dir.is_dir(), None)
 
         key = str(beads_dir)
-        now = stamp()
+        async with self._policy_locks.setdefault(key, asyncio.Lock()):
+            await self._ensure_policy_locked(beads_dir, root, key, target, stamp)
+
+    async def _ensure_policy_locked(self, beads_dir: Path, root: Optional[Path],
+                                    key: str, target: Path, stamp) -> None:
+        now = await asyncio.to_thread(stamp)  # two stats: off the loop (claunch-0ephi.4)
         if self._policy_seen.get(key) == now:
             return
         backend = self.backend_for(root) if root is not None else self._backend
@@ -3334,7 +3372,7 @@ class Board:
             await backend.ensure(beads_dir)
         except OSError as exc:
             log.warning("beads: could not declare statuses in %s: %s", target, exc)
-        self._policy_seen[key] = stamp()
+        self._policy_seen[key] = await asyncio.to_thread(stamp)
 
     async def _ensure_declared(self, ref: beads_db.BoardRef,
                                root: Optional[Path]) -> None:
@@ -3421,6 +3459,7 @@ class Board:
         the database: a write, a read of a board whose database is gone
         (``br`` rebuilds it from the tracked JSONL), and ``init``.
         """
+        await self.warm_ref(root)
         backend = self.backend_for(root)
         marked = self.unusable_reason(root, ref)
         if marked:
@@ -3460,6 +3499,8 @@ class Board:
             await drain.enter()
             admitted = drain
         try:
+            if admitted is not None:
+                await self.warm_ref(root)  # the door may have parked this call
             return await self._br_admitted(
                 root, args, actor, ref, backend)
         finally:
@@ -3490,8 +3531,9 @@ class Board:
                 # that each read "missing" outside the lock would both run it.
                 if (
                     not await backend.exists(ref)
-                    and not (beads_dir / cli_beads.JSONL_NAME).is_file()
-                    and cli_beads.autocreatable(ref)
+                    and not await asyncio.to_thread(
+                        (beads_dir / cli_beads.JSONL_NAME).is_file)
+                    and await asyncio.to_thread(cli_beads.autocreatable, ref)
                     and args[:1] != ["init"]
                 ):
                     await self.create_board(ref)
@@ -3605,14 +3647,19 @@ class Board:
                 )
             return out
         beads_dir = Path(ref.root) / cli_beads.BEADS_DIR
-        commands = cli_beads.plan(
-            list(args) + (["--json"] if "--json" not in args else []),
-            Path(ref.root),
-            actor,
-            db_exists=ref.exists(),
-            jsonl_exists=(beads_dir / cli_beads.JSONL_NAME).is_file(),
-            db=ref.db,
-        )
+        def compose() -> List[List[str]]:
+            # The existence checks stat and read the board's files, and
+            # ``plan`` may too: off the loop (claunch-0ephi.4).
+            return cli_beads.plan(
+                list(args) + (["--json"] if "--json" not in args else []),
+                Path(ref.root),
+                actor,
+                db_exists=ref.exists(),
+                jsonl_exists=(beads_dir / cli_beads.JSONL_NAME).is_file(),
+                db=ref.db,
+            )
+
+        commands = await asyncio.to_thread(compose)
         if any(cli_beads.creates_shared_board(cmd) for cmd in commands):
             # Off the loop: starting a supervisor waits for its pid.
             await asyncio.to_thread(cli_beads.require_supervisor, ref.root)
