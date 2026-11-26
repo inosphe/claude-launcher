@@ -218,8 +218,9 @@ SWEEP_EXPR = getattr(test_tiers, "SWEEP_EXPR", "not browser")
 #: left out, and it stays a single ``--deselect`` rather than a marker for
 #: exactly that reason -- a marker is a knob anyone can widen by adding a
 #: name to it later, a literal node id is not. (``browser`` is a marker, and
-#: its width is pinned by ``tests/test_test_tiers.py``: only the harnesses
-#: carry it.)
+#: its width is pinned by ``tests/test_test_tiers.py``'s
+#: ``test_only_the_harness_test_carries_the_browser_marker``: only the
+#: harnesses carry it.)
 #: ``claunch-rl2x.1``: under ``-n 8`` this test's xdist *worker process*
 #: crashes (Windows ``0xc0000374`` heap corruption, cause unknown) at a rate
 #: that reached 13/13 across two batches (2026-09-18, sessions s469/s572/

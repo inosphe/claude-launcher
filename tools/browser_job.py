@@ -42,8 +42,9 @@ The rule (per harness, N = repeats)
   null``) that passed 0 times at the tip: no base noise to blame (D6).
 * ``unstable`` -- everything else, including a new harness that passed 1 or 2
   of N times. Recorded, not a failure: a flaky harness or a partial
-  failure is the T2 sweep's and the harness owner's to chase, and the user
-  chose that it does not block a landing.
+  failure is the harness owner's to chase, and the user chose that it does
+  not block a landing. The T2 sweep no longer runs the harnesses
+  (claunch-x221m), so this job is the one run that judges them.
 * ``cannot_tell`` -- a run on either side skipped the harness or did not
   report it. Exit 2 when any harness is here: the job did not measure.
 
