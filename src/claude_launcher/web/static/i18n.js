@@ -563,6 +563,10 @@
       en: "Applied {name}. Applies to the next delivery; no restart.",
       ko: "{name}을(를) 적용했습니다. 다음 전달부터 적용되며 재기동은 필요 없습니다.",
     },
+    "settings.deliveryPreset.conflict": {
+      en: "Not applied: the delivery block changed after this screen read it (the CLI or another window wrote it). The current values were read again; press the preset again to apply it to them.",
+      ko: "적용하지 않았습니다. 이 화면이 값을 읽은 뒤 delivery 블록이 바뀌었습니다(CLI 또는 다른 창에서 저장함). 현재 값을 다시 읽었습니다. 그 값에 적용하려면 프리셋을 다시 누르세요.",
+    },
     "settings.deliveryPreset.unsaved": {
       en: "Save or discard the unsaved changes before applying a preset.",
       ko: "프리셋을 적용하기 전에 저장하지 않은 변경을 저장하거나 버리세요.",
