@@ -807,6 +807,10 @@ DAEMON_DEFAULTS = {
     "window_lane_sweep": 4,
     "window_sweep_min_width": 4,
     "window_aging_seconds": 600,
+    # The longest one acquire may queue (daemon/window.py MAX_WAIT): a longer
+    # client wait is cut to this. 1800 until claunch-wz0zd, when the first
+    # waiter expired behind 36-48 min holders; values <= 0 read as 5400.
+    "window_max_wait": 5400.0,
     # Test load outside the window (2026-11-17, daemon/window_unwindowed.py):
     # every window_unwindowed_scan seconds (0 = off) a thread walks /proc for
     # this uid's test runners whose environment has CLAUNCH_SESSION and no

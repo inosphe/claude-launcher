@@ -648,11 +648,12 @@ def test_a_wait_that_times_out_leaves_no_queue_entry(tmp_path):
     asyncio.run(run())
 
 
-def test_window_wait_is_capped_at_thirty_minutes(tmp_path):
+def test_window_wait_is_capped_at_ninety_minutes(tmp_path):
+    # 30 min until claunch-wz0zd; tests/test_window_max_wait.py holds the key.
     w = _make(tmp_path)
     status = w.status()
-    assert window_mod.MAX_WAIT == 30 * 60
-    assert status["max_wait"] == 30 * 60
+    assert window_mod.MAX_WAIT == 90 * 60
+    assert status["max_wait"] == 90 * 60
 
 
 MIN = 60.0
@@ -929,7 +930,7 @@ def test_window_api_status_acquire_release_and_cancel(home, tmp_path):
             assert (await client.get("/api/window")).status == 401
             status = await (await client.get("/api/window", headers=headers)).json()
             assert status["caps"] == {"sweep": 1, "targeted": 0}
-            assert status["max_wait"] == 30 * 60
+            assert status["max_wait"] == 90 * 60
             assert status["reminder_interval"] == 30 * 60
             assert status["reminder_schedule"] == [1800.0, 3600.0, 7200.0,
                                                    14400.0, 18000.0]

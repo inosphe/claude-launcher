@@ -160,6 +160,7 @@ import asyncio
 import contextlib
 import functools
 import json
+import math
 import logging
 import os
 import re
@@ -252,10 +253,16 @@ LOCK_WAIT = 10.0
 #: daemon's view (claunch-afmzw.2).
 LOOP_LOCK_WAIT = 0.5
 
-#: Server-side ceiling on an acquire's wait.  A client may choose a shorter
-#: wait at assignment time, but no request may keep a daemon connection open
-#: for more than 30 minutes.
-MAX_WAIT = 1800.0
+#: Server-side ceiling on an acquire's wait, by default (config key
+#: ``window_max_wait``). A client may choose a shorter wait at assignment
+#: time; a longer one is cut to this. 3412e95f7 set it to 1800 s; claunch-wz0zd
+#: (user decision th-850b89) raised it to 5400 s after holders of all three
+#: targeted slots ran 36-48 min and the first waiter in the queue expired at
+#: 1800 s and went to the back. A long wait holds one connection, but nothing
+#: on it has a shorter limit: the client's read timeout is the wait + 5 s
+#: (``test_window._post_acquire``), a broken long-poll is noticed every
+#: ``GONE_POLL`` and kept for ``REATTACH_GRACE``.
+MAX_WAIT = 5400.0
 
 #: A holder reminder is deliberately independent from the session reminder
 #: service.  It concerns a machine-wide resource, including sessions without
@@ -721,6 +728,7 @@ class WindowManager:
         instance: Optional[str] = None,
         owns_limits: Optional[bool] = None,
         borrow_timeout: Optional[float] = None,
+        max_wait: Optional[float] = None,
         unwindowed=None,
     ) -> None:
         self._manager = manager
@@ -735,6 +743,12 @@ class WindowManager:
             self._borrow_timeout_src = lambda: BORROW_TIMEOUT
         else:
             self._borrow_timeout_src = self._borrow_timeout_from_config
+        if max_wait is not None:
+            self._max_wait_src = lambda: float(max_wait)
+        elif caps is not None:
+            self._max_wait_src = lambda: MAX_WAIT
+        else:
+            self._max_wait_src = self._max_wait_from_config
         if limits is not None:
             self._limits_src = limits
         elif caps is not None:
@@ -923,6 +937,18 @@ class WindowManager:
         except (TypeError, ValueError):
             return BORROW_TIMEOUT
         return value if value > 0 else BORROW_TIMEOUT
+
+    @staticmethod
+    def _max_wait_from_config() -> float:
+        try:
+            value = float(store.daemon_config().get("window_max_wait", MAX_WAIT))
+        except (TypeError, ValueError):
+            return MAX_WAIT
+        return value if value > 0 and math.isfinite(value) else MAX_WAIT
+
+    def max_wait(self) -> float:
+        """The ceiling on one acquire's wait now (``window_max_wait``)."""
+        return self._max_wait_src()
 
     @staticmethod
     def _limits_from_config() -> dict:
@@ -2035,9 +2061,12 @@ class WindowManager:
                 "error": "force is an operator action; a session-held request "
                 "cannot be forced (ask the operator to run `claunch window force`)",
             }
+        # The ceiling is read once per request (``window_max_wait``), so the
+        # deadlines below agree even if the config changes meanwhile.
+        ceiling = self.max_wait()
         rid = request_id if isinstance(request_id, str) and _REQUEST_ID.fullmatch(request_id) else None
         if rid and wait > 0 and bound and pid > 0 and not force:
-            back = await self._rejoin(rid, pid, wait, gone)
+            back = await self._rejoin(rid, pid, min(wait, ceiling), gone)
             if back is not None:
                 return back
         if cls == SWEEP:
@@ -2079,13 +2108,13 @@ class WindowManager:
             if min_wait and min_wait > 0:
                 # Wall clock, like ``wait_deadline``: the floor holds until
                 # then and lapses to the default (claunch-xavjh.9).
-                entry["min_until"] = time.time() + min(float(min_wait), MAX_WAIT)
+                entry["min_until"] = time.time() + min(float(min_wait), ceiling)
         if isinstance(borrow, dict) and borrow:
             entry["borrow_info"] = borrow
         if wait > 0:
             # Wall clock, in the entry: the await calls that follow a borrow
             # are other connections, possibly on another daemon instance.
-            entry["wait_deadline"] = time.time() + min(wait, MAX_WAIT)
+            entry["wait_deadline"] = time.time() + min(wait, ceiling)
         grant_id = entry["grant_id"]
         with self._locked():
             changed = self._reap()
@@ -2142,7 +2171,7 @@ class WindowManager:
             answer, token = lent
             self._pool_lent(grant_id, token)
             return answer
-        deadline = time.monotonic() + min(wait, MAX_WAIT)
+        deadline = time.monotonic() + min(wait, ceiling)
         return await self._wait_for(grant_id, cls, workers, event, deadline, gone)
 
     def _known_id(self, grant_id: str) -> bool:
@@ -2188,7 +2217,7 @@ class WindowManager:
             entry.pop("detached_at", None)
             entry["daemon_pid"] = self._daemon_pid
             entry["instance"] = self._instance
-            limit = time.time() + min(wait, MAX_WAIT)
+            limit = time.time() + min(wait, self.max_wait())
             entry["wait_deadline"] = min(float(entry.get("wait_deadline") or limit), limit)
             event = asyncio.Event()
             self._granted_events[rid] = event
@@ -2971,7 +3000,7 @@ class WindowManager:
             "holders": list(self._holders),
             "queue": [self._public(q) for q in self._queue],
             "caps": {"sweep": sweep_cap, "targeted": targeted_cap},
-            "max_wait": MAX_WAIT,
+            "max_wait": self.max_wait(),
             "borrow_timeout": self._borrow_timeout_src(),
             "reminder_interval": REMINDER_INTERVAL,
             "reminder_schedule": list(REMINDER_SCHEDULE),

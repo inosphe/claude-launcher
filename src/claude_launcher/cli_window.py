@@ -582,10 +582,11 @@ def register(sub) -> None:
         "--wait",
         type=float,
         nargs="?",
-        const=1800.0,
+        const=5400.0,  # test_window.DEFAULT_WAIT
         default=0.0,
         metavar="SECONDS",
-        help="queue and wait (default with no value: up to 30 minutes; omitted: ask once)",
+        help="queue and wait (default with no value: up to 90 minutes, the "
+        "daemon's window_max_wait cuts a longer wait; omitted: ask once)",
     )
     p.add_argument("--label", help="what the window is being used for")
     p.add_argument("--priority", type=int, default=0,
@@ -619,8 +620,10 @@ def register(sub) -> None:
                    default="targeted",
                    help="targeted (default) shares the window up to the cap; "
                    "sweep runs alone")
-    p.add_argument("--wait", type=float, default=1800.0, metavar="SECONDS",
-                   help="how long to queue for the grant (default 1800)")
+    p.add_argument("--wait", type=float, default=5400.0,  # test_window.DEFAULT_WAIT
+                   metavar="SECONDS",
+                   help="how long to queue for the grant (default 5400; the "
+                   "daemon's window_max_wait cuts a longer wait)")
     p.add_argument("--label", help="what runs (default: the command line)")
     p.add_argument("--workers", type=int, metavar="N",
                    help="the parallel width the command uses (default: the class "

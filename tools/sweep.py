@@ -167,8 +167,8 @@ CANNOT_TELL = 2
 
 #: Seconds this runner waits for a window grant (claunch-flg0f.2). The daemon
 #: claims a job only after ``sweep_room`` saw lane B free, so a short wait
-#: covers the race between that read and this request; waiting MAX_WAIT
-#: (1800s) spent the job's attempt on a window somebody else took and ended
+#: covers the race between that read and this request; waiting the daemon's
+#: ceiling (MAX_WAIT, then 1800s; now ``window_max_wait``) spent the job's attempt on a window somebody else took and ended
 #: it in a failure that counted toward RETRY_LIMIT.
 SWEEP_WAIT = 120.0
 
@@ -1310,7 +1310,7 @@ def cmd_run(args) -> int:
             # The daemon claimed this job only after it saw room for a sweep
             # (daemon/delayed_sweep.sweep_room), so a wait beyond a short
             # race is time spent holding the job instead of running it: the
-            # old default waited MAX_WAIT (1800s) and then failed, and six of
+            # old default waited MAX_WAIT (then 1800s) and then failed, and six of
             # those parked the job as stuck (claunch-flg0f.2).
             wait=SWEEP_WAIT,
             **borrow,
