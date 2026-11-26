@@ -6599,22 +6599,34 @@ def _test_output_dir_state() -> dict:
     """``daemon.test_output_dir`` as saved and the root it resolves to now."""
     from .. import pytest_basetemp
 
+    from .. import testout_guide
+
     configured = store.daemon_config().get("test_output_dir")
+    resolved = str(pytest_basetemp.root())
+    on_windows = testout_guide.windows()
     return {
         "configured": configured if isinstance(configured, str) else "",
-        "resolved": str(pytest_basetemp.root()),
+        "resolved": resolved,
+        "platform": "windows" if on_windows else "posix",
+        # claunch-gb7db: the Defender / Dev Drive guidance, Windows only. The
+        # fsutil query in it is read-only; nothing here changes a setting.
+        "windows": testout_guide.windows_block(resolved) if on_windows else None,
     }
 
 
 async def h_test_output_dir(request: web.Request) -> web.Response:
     """``daemon.test_output_dir`` (claunch-pyv3d.1), read-only on purpose.
 
-    Answers the saved setting ("" when unset) and the root it resolves to
-    now: the built-in per-platform default when empty, the launcher home
-    plus the value when relative. There is deliberately no PUT — the
-    operator edits ``~/.claude-launcher/.claunch.yaml``."""
+    Answers the saved setting ("" when unset), the root it resolves to
+    now (the built-in per-platform default when empty, the launcher home
+    plus the value when relative), the daemon's ``platform`` and, on a
+    Windows daemon, ``windows``: the Defender / Dev Drive commands for that
+    root and whether its drive is a trusted Dev Drive (claunch-gb7db,
+    ``testout_guide``). There is deliberately no PUT — the operator edits
+    ``~/.claude-launcher/.claunch.yaml``."""
     try:
-        return json_response(_test_output_dir_state())
+        # A thread: on Windows the state runs ``fsutil devdrv query``.
+        return json_response(await asyncio.to_thread(_test_output_dir_state))
     except store.StoreError as exc:
         return json_error(500, str(exc))
 

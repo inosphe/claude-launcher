@@ -49323,8 +49323,94 @@ function ptyHostSettingCard() {
    ~/.claude-launcher/.claunch.yaml to change it. The card shows the saved value (or that
    the default root is in use) and where that root is now -- the directory
    every session's pytest basetemp and $CLAUNCH_TEST_DIR (<root>/<session>)
-   live under, reaped when the session ends. */
-let testOutputDir = { configured: "", resolved: "", loaded: false, error: "" };
+   live under, reaped when the session ends.
+   On a Windows daemon the answer also carries `windows` (claunch-gb7db,
+   testout_guide.py): the Defender / Dev Drive commands with the root's drive
+   and path already filled in, and whether that drive is a trusted Dev Drive
+   (trusted / no / unknown, read with `fsutil devdrv query`). The card shows
+   them in a collapsible block -- A (Dev Drive + performance mode) first, B
+   (scan exclusion) as the fallback -- for the user to copy; it runs nothing. */
+let testOutputDir = { configured: "", resolved: "", platform: "", windows: null,
+                      loaded: false, error: "" };
+
+/* One copyable command: the command in a code block and a Copy button. */
+function testOutputCommand(cmd) {
+  const row = el("div", "testout-cmd");
+  const code = el("code", null, cmd);
+  const pre = el("pre", null);
+  pre.appendChild(code);
+  row.appendChild(pre);
+  const btn = el("button", "btn-mini", tx("settings.testOutputDirCard.copy"));
+  btn.type = "button";
+  btn.addEventListener("click", async () => {
+    const ok = typeof copyToBrowserClipboard === "function"
+      ? await copyToBrowserClipboard(cmd, row) : false;
+    btn.textContent = ok ? tx("settings.testOutputDirCard.copied")
+                         : tx("settings.testOutputDirCard.copy-failed");
+  });
+  row.appendChild(btn);
+  return row;
+}
+
+function testOutputDocLink(href, label) {
+  const a = el("a", null, label);
+  a.href = href;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  return a;
+}
+
+/* The Windows-only guidance (claunch-gb7db). `win` is the API's `windows`. */
+function testOutputWindowsGuide(win) {
+  const box = el("details", "testout-windows");
+  box.appendChild(el("summary", null, tx("settings.testOutputDirCard.win-summary")));
+  const state = (win.dev_drive && win.dev_drive.state) || "unknown";
+  const detail = (win.dev_drive && win.dev_drive.detail) || "";
+  const vars = { drive: win.drive || "?" };
+  const stateText = state === "trusted" ? tx("settings.testOutputDirCard.devdrive-trusted", vars)
+    : state === "no" ? tx("settings.testOutputDirCard.devdrive-no", vars)
+    : tx("settings.testOutputDirCard.devdrive-unknown", vars);
+  box.appendChild(el("p", `wf-note testout-devdrive testout-devdrive-${state}`,
+    stateText + (detail ? ` (${detail})` : "")));
+  const c = win.commands || {};
+  box.appendChild(el("h4", null, tx("settings.testOutputDirCard.a-title")));
+  box.appendChild(el("p", "wf-note", tx("settings.testOutputDirCard.a-intro")));
+  const steps = [
+    [tx("settings.testOutputDirCard.a-step-query"), c.devdrv_query],
+    [tx("settings.testOutputDirCard.a-step-trust"), c.devdrv_trust],
+    [tx("settings.testOutputDirCard.a-step-perf"), c.perf_get],
+    [tx("settings.testOutputDirCard.a-step-perf-set"), c.perf_set],
+    [tx("settings.testOutputDirCard.a-step-rtp"), c.rtp_get],
+    [tx("settings.testOutputDirCard.a-step-root"), c.config_line],
+  ];
+  for (const [text, cmd] of steps) {
+    box.appendChild(el("p", "wf-note", text));
+    if (cmd) box.appendChild(testOutputCommand(cmd));
+  }
+  box.appendChild(el("p", "wf-note", tx("settings.testOutputDirCard.a-notes")));
+  box.appendChild(el("h4", null, tx("settings.testOutputDirCard.b-title")));
+  box.appendChild(el("p", "wf-note", tx("settings.testOutputDirCard.b-intro", { path: win.path || "" })));
+  for (const [text, cmd] of [[tx("settings.testOutputDirCard.b-add"), c.exclusion_add],
+                              [tx("settings.testOutputDirCard.b-get"), c.exclusion_get],
+                              [tx("settings.testOutputDirCard.b-remove"), c.exclusion_remove]]) {
+    box.appendChild(el("p", "wf-note", text));
+    if (cmd) box.appendChild(testOutputCommand(cmd));
+  }
+  const docs = win.docs || {};
+  const links = el("p", "wf-note testout-docs");
+  links.appendChild(el("span", null, tx("settings.testOutputDirCard.docs") + " "));
+  if (docs.dev_drive) links.appendChild(testOutputDocLink(docs.dev_drive, "Dev Drive"));
+  if (docs.performance_mode) {
+    links.appendChild(el("span", null, " · "));
+    links.appendChild(testOutputDocLink(docs.performance_mode, "Defender performance mode"));
+  }
+  if (docs.exclusion) {
+    links.appendChild(el("span", null, " · "));
+    links.appendChild(testOutputDocLink(docs.exclusion, "Windows Security exclusions"));
+  }
+  box.appendChild(links);
+  return box;
+}
 
 async function refreshTestOutputDir() {
   try {
@@ -49333,6 +49419,7 @@ async function refreshTestOutputDir() {
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     Object.assign(testOutputDir, {
       configured: data.configured || "", resolved: data.resolved || "",
+      platform: data.platform || "", windows: data.windows || null,
       loaded: true, error: "",
     });
   } catch (err) {
@@ -49357,6 +49444,7 @@ function testOutputDirCard() {
       ? `daemon.test_output_dir: ${st.configured}`
       : "daemon.test_output_dir: (not set — the built-in default root)"));
   card.appendChild(el("p", "wf-note", `Root now: ${st.resolved}`));
+  if (st.platform === "windows" && st.windows) card.appendChild(testOutputWindowsGuide(st.windows));
   return card;
 }
 
