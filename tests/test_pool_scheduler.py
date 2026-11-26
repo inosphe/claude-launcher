@@ -1,0 +1,665 @@
+"""The test worker pool's scheduler (claunch-i5bqz.4, daemon/pool_scheduler.py,
+docs/test-worker-pool.md section 10).
+
+A window (``WindowManager``) and a registry (``WorkerPool``) in this test's
+temporary directory, a fake worker client driving the registry's own
+methods, and a local bare repository as the remote: nothing reaches a real
+daemon, a real worker process (claunch-i5bqz.2) or a real remote.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from claude_launcher import test_window
+from claude_launcher.daemon import pool_scheduler, window_borrow
+from claude_launcher.daemon import window as window_mod
+from claude_launcher.daemon.pool_scheduler import PoolScheduler
+from claude_launcher.daemon.window import WindowManager
+from claude_launcher.daemon.worker_pool import WorkerPool
+
+LINUX = {"os": "linux", "arch": "x86_64", "wsl": True, "python": "3.12.4"}
+WINDOWS = {"os": "windows", "arch": "x86_64", "python": "3.12.4"}
+SECRET = "s" * 40
+POOL_CFG = {"enabled": True, "heartbeat": 15.0, "lease_timeout": 60.0, "worker_timeout": 60.0}
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.offset = 0.0
+
+    def __call__(self) -> float:
+        return time.time() + self.offset
+
+
+def _git(cwd, *args):
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=master",
+         "-C", str(cwd), *args],
+        check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _commit(repo: Path, name: str, text: str) -> str:
+    (repo / name).write_text(text, encoding="utf-8")
+    _git(repo, "add", name)
+    _git(repo, "commit", "-q", "-m", name)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A clone whose origin is a bare repository on disk, master pushed."""
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "master", str(bare)], check=True)
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(bare), str(clone)], check=True, capture_output=True)
+    (clone / "tests").mkdir()
+    _commit(clone, "tests/test_ok.py", "def test_ok():\n    assert True\n")
+    _git(clone, "push", "-q", "origin", "HEAD:master")
+    _git(clone, "fetch", "-q", "origin")
+    return clone, bare
+
+
+class Rig:
+    """A window, a registry and the scheduler between them."""
+
+    def __init__(self, tmp_path, repo_top: Path, **cfg) -> None:
+        shape = dict(window_mod.DEFAULT_LIMITS, lane_targeted=0, lane_sweep=0)
+        self.window = WindowManager(None, caps=lambda: (1, 0), limits=lambda: shape,
+                                    state_path=tmp_path / "window.json", cores=8)
+        self.pool_cfg = dict(POOL_CFG)
+        self.pool = WorkerPool(tmp_path / "pool" / "workers.json", clock=time.time,
+                               daemon_name=lambda: "d1", config=lambda: dict(self.pool_cfg))
+        self.cfg = dict(pool_scheduler.DEFAULTS, enabled=True, heartbeat=15.0,
+                        push_protected=["master", "main"], **cfg)
+        self.clock = Clock()
+        self.top = str(repo_top.resolve())
+        self.sched = self.scheduler()
+
+    def scheduler(self) -> PoolScheduler:
+        def config():
+            out = dict(self.cfg)
+            out["enabled"] = self.pool_cfg["enabled"] and self.cfg["enabled"]
+            return out
+
+        sched = PoolScheduler(self.window, self.pool, config=config, clock=self.clock,
+                              workspace_of=lambda top: "claunch" if top == self.top else None)
+        self.pool.on_done = sched.on_done
+        self.pool.on_requeue = sched.on_requeue
+        self.window.pool_router = sched
+        return sched
+
+    def worker(self, name="w1", platform=LINUX, *, total=1, eligible=True):
+        wid = self.pool.register({"protocol": 1, "name": name, "platform": dict(platform),
+                                  "version": "0.1", "workspaces": ["claunch"],
+                                  "enroll_secret": SECRET})["worker_id"]
+        self.pool.approve(wid)
+        token = self.pool.register_status({"protocol": 1, "worker_id": wid,
+                                           "enroll_secret": SECRET})["token"]
+        rec = self.pool.authenticate(f"Bearer {token}")
+        self.beat(rec, total=total, eligible=eligible)
+        return rec
+
+    def beat(self, rec, *, total=1, eligible=True):
+        self.pool.heartbeat(rec, {"protocol": 1, "budget": {"total": total},
+                                  "policy_state": {"mode": "dedicated", "eligible": eligible,
+                                                   "reasons": []}})
+
+    def info(self, args=("tests", "-q"), **over) -> dict:
+        info = test_window.borrow_info(list(args), cwd=self.top)
+        info.update(over)
+        return info
+
+
+async def _claim(rig: Rig, rec) -> dict:
+    return await rig.pool.claim(rec, {"protocol": 1, "wait": 0})
+
+
+def _result(rig: Rig, rec, lease, *, outcome="passed", code=0, platform=WINDOWS, **extra):
+    body = {"protocol": 1, "outcome": outcome, "exit_code": code, "platform": platform,
+            "commit": lease["job"]["commit"], "tree": lease["job"]["tree"], "duration": 3.5,
+            "counts": {"passed": 2, "failed": 0 if outcome == "passed" else 1,
+                       "skipped": 0, "errors": 0},
+            "output_tail": "2 passed in 3.5s\n", "junit": "<testsuite/>",
+            "origin": lease["job"]["origin"], **extra}
+    return rig.pool.result(rec, lease["lease_id"], body)
+
+
+async def _sweep(rig: Rig, info=None, wait=30.0):
+    """A sweep acquisition with borrow info, as tools/sweep.py and the
+    conftest send it."""
+    return await rig.window.acquire("sweep", session=None, pid=os.getpid(), label="sweep",
+                                    wait=wait, borrow=info if info is not None else rig.info())
+
+
+async def _queued_targeted(rig: Rig, info=None):
+    task = asyncio.create_task(rig.window.acquire(
+        "targeted", session=None, pid=os.getpid(), label="pytest t", wait=30.0,
+        borrow=info if info is not None else rig.info(("tests/test_ok.py",))))
+    for _ in range(200):
+        await asyncio.sleep(0.01)
+        queue = rig.window.status()["queue"]
+        if queue:
+            return task, queue[-1]["grant_id"]
+    raise AssertionError("never queued")
+
+
+def _entry(rig: Rig, gid: str) -> dict:
+    return next(q for q in rig.window.status()["queue"] if q["grant_id"] == gid)
+
+
+# ---- the default: nothing changes when no worker can take it ---------------- #
+
+def _shape(answer: dict) -> dict:
+    return {k: answer.get(k) for k in ("granted", "advisory_n", "borrowed")}
+
+
+@pytest.mark.parametrize("setup", ["no-worker", "pool-off", "schedule-off", "no-router"])
+def test_acquisition_is_unchanged_when_the_pool_cannot_take_it(tmp_path, repo, setup):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        if setup != "no-worker":
+            rig.worker()
+        if setup == "pool-off":
+            rig.pool_cfg["enabled"] = False
+        elif setup == "schedule-off":
+            rig.cfg["schedule"] = False
+        elif setup == "no-router":
+            rig.window.pool_router = None
+        first = await _sweep(rig)
+        # Behind the held sweep, a targeted waiter: the queue reads as before.
+        waiter, gid = await _queued_targeted(rig)
+        await rig.sched.run_once()
+        queue = rig.window.status()["queue"]
+        waiter.cancel()
+        return first, [q["grant_id"] for q in queue], [q.get("borrow") for q in queue], gid
+
+    first, order, borrows, gid = asyncio.run(run())
+    assert first["granted"] is True and first.get("borrowed") is None
+    assert order == [gid] and borrows == [None]
+
+
+# ---- sweep: worker first, the result back to the requester ------------------ #
+
+def test_a_sweep_goes_to_a_free_worker_and_its_result_comes_back(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker(platform=WINDOWS)
+        answer = await _sweep(rig)
+        # Worker first: not granted here although the window is free.
+        assert answer["granted"] is False and answer["borrowed"]["machine"] == "pool"
+        gid = answer["grant_id"]
+        await rig.sched.run_once()
+        lease = await _claim(rig, rec)
+        job = lease["job"]
+        info = rig.info()
+        assert job["kind"] == "sweep" and job["commit"] == info["head"]
+        assert job["tree"] == info["tree"] and job["ref"] == "master"
+        assert job["args"] == ["tests", "-q"] and job["workspace"] == "claunch"
+        assert "require_platform" not in job or job["require_platform"] is None
+        await rig.sched.run_once()
+        assert _entry(rig, gid)["borrow"]["machine"] == "pool:w1"
+        assert _result(rig, rec, lease)["accepted"]
+        done = await rig.window.await_entry(gid, wait=1)
+        return rig, done["remote"], gid
+
+    rig, remote, gid = asyncio.run(run())
+    assert remote["exit_code"] == 0 and remote["output"].startswith("2 passed")
+    assert remote["machine"] == "pool:w1" and remote["worker"] == "w1"
+    assert remote["platform"] == "windows-py3.12" and remote["junit"] == "<testsuite/>"
+    assert remote["window_result"]["outcome"] == "passed"
+    line = rig.window.history()["entries"][0]
+    assert line["end"] == "borrowed" and line["borrowed_by"] == "pool:w1"
+    assert rig.pool.pending_results() == [] and rig.sched.loans == {}
+
+
+def test_the_requesters_receipt_names_the_worker_and_its_platform(tmp_path, repo):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "sweep_tool", Path(__file__).resolve().parents[1] / "tools" / "sweep.py")
+    sweep = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sweep)
+    remote = PoolScheduler.remote_result(
+        {"job_id": "g.1", "kind": "sweep", "args": ["tests"], "tree": "t"},
+        {"outcome": "failed", "exit_code": 1, "platform": WINDOWS, "worker": "w1",
+         "worker_id": "w-1", "output_tail": "1 failed\n", "duration": 2.0,
+         "counts": {"failed": 1}})
+    _, proc, _, _, window = sweep._remote_run(remote)
+    assert proc.returncode == 1
+    assert window["borrowed"]["machine"] == "pool:w1"
+    assert window["borrowed"]["platform"] == "windows-py3.12"
+    assert window["borrowed"]["worker"] == "w1"
+
+
+def test_a_sweep_queued_before_a_worker_was_free_goes_at_the_next_pass(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        held = await rig.window.acquire("sweep", session=None, pid=os.getpid())
+        task = asyncio.create_task(_sweep(rig))
+        await asyncio.sleep(0.1)
+        gid = rig.window.status()["queue"][0]["grant_id"]
+        assert rig.window.status()["queue"][0].get("borrow") is None
+        rec = rig.worker()
+        await rig.sched.run_once()
+        answer = await asyncio.wait_for(task, 5)
+        assert answer["borrowed"]["machine"] == "pool"
+        lease = await _claim(rig, rec)
+        assert lease["job"]["origin"]["grant_id"] == gid
+        rig.window.release(held["grant_id"])
+
+    asyncio.run(run())
+
+
+# ---- targeted: here first ----------------------------------------------------- #
+
+def test_a_targeted_run_is_granted_here_even_with_a_free_worker(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        return await rig.window.acquire("targeted", session=None, pid=os.getpid(), wait=30,
+                                        borrow=rig.info(("tests/test_ok.py",)))
+
+    assert asyncio.run(run())["granted"] is True
+
+
+def test_a_targeted_run_goes_to_the_pool_only_after_it_waited(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, targeted_after=120.0)
+        rec = rig.worker()
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
+        waiter, gid = await _queued_targeted(rig)
+        await rig.sched.run_once()
+        assert _entry(rig, gid).get("borrow") is None
+        rig.clock.offset = 121.0
+        await rig.sched.run_once()
+        assert _entry(rig, gid)["borrow"]["machine"] == "pool"
+        lease = await _claim(rig, rec)
+        assert lease["job"]["kind"] == "targeted"
+        assert lease["job"]["args"] == ["tests/test_ok.py"]
+        _result(rig, rec, lease, outcome="failed", code=1)
+        answer = await asyncio.wait_for(waiter, 5)
+        assert answer["borrowed"]
+        done = await rig.window.await_entry(gid, wait=1)
+        return done["remote"]
+
+    remote = asyncio.run(run())
+    assert remote["exit_code"] == 1 and remote["window_result"]["failed"] == 1
+
+
+# ---- shard ------------------------------------------------------------------ #
+
+def test_a_shard_carries_its_files_and_a_peer_borrow_still_refuses_it(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        info = rig.info(("@shard-files", "-q"), files=["tests/test_ok.py"],
+                        shard={"index": 1, "total": 4})
+        # What a peer's borrow page would answer for the same request.
+        assert "reads its arguments from a file" in window_borrow.vet_borrow(info)
+        answer = await _sweep(rig, info)
+        assert answer["borrowed"]["machine"] == "pool"
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    job = asyncio.run(run())
+    assert job["kind"] == "shard" and job["files"] == ["tests/test_ok.py"]
+    assert job["shard"] == {"index": 1, "total": 4} and job["args"] == ["-q"]
+
+
+def test_test_window_sends_shard_files_and_the_pool_opt_out(monkeypatch, repo):
+    clone, _ = repo
+    sent = {}
+
+    def post(client, body, wait, started):
+        sent.update(body)
+        return {"granted": True, "grant_id": "g1", "advisory_n": 2}, client
+
+    # Not the grant of the window run that started this pytest.
+    for name in (test_window.WINDOW_MODE_ENV, test_window.WINDOW_GRANT_ENV,
+                 test_window.WINDOW_CLASS_ENV, test_window.WINDOW_WORKERS_ENV,
+                 test_window.WINDOW_BORROW_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda *a, **k: object())
+    monkeypatch.setattr(test_window, "_post_acquire", post)
+    monkeypatch.setenv(test_window.WINDOW_POOL_ENV, "0")
+    try:
+        test_window.acquire("sweep", wait=5, borrow_args=["@x", "-q"], borrow_cwd=str(clone),
+                            borrow_files=["tests/test_ok.py"],
+                            borrow_shard={"index": 0, "total": 4})
+    except Exception:  # noqa: BLE001 -- only the request body is under test
+        pass
+    assert sent["borrow"]["files"] == ["tests/test_ok.py"]
+    assert sent["borrow"]["shard"] == {"index": 0, "total": 4}
+    assert sent["borrow"]["pool"] is False
+    sent.clear()
+    monkeypatch.delenv(test_window.WINDOW_POOL_ENV)
+    try:
+        test_window.acquire("sweep", wait=5, borrow_args=["tests"], borrow_cwd=str(clone))
+    except Exception:  # noqa: BLE001
+        pass
+    assert "pool" not in sent["borrow"] and "files" not in sent["borrow"]
+
+
+# ---- what may go, and the push at assignment -------------------------------- #
+
+def test_a_dirty_tree_or_an_opted_out_run_is_not_lent(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        dirty = await _sweep(rig, rig.info(dirty=True))
+        rig.window.release(dirty["grant_id"])
+        opted = await _sweep(rig, rig.info(pool=False))
+        return dirty, opted
+
+    dirty, opted = asyncio.run(run())
+    assert dirty["granted"] is True and opted["granted"] is True
+
+
+def test_assignment_pushes_the_recorded_head_under_the_branch_name(tmp_path, repo):
+    clone, bare = repo
+    _git(clone, "switch", "-q", "-c", "s1-feature")
+    recorded = _commit(clone, "tests/test_new.py", "def test_new():\n    pass\n")
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        info = rig.info()
+        # The session moves on after asking: the recorded head is pushed.
+        _commit(clone, "tests/test_later.py", "def test_later():\n    pass\n")
+        await _sweep(rig, info)
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    job = asyncio.run(run())
+    assert job["ref"] == "s1-feature" and job["commit"] == recorded
+    assert _git(bare, "rev-parse", "refs/heads/s1-feature") == recorded
+
+
+def _local_after_refusal(tmp_path, clone):
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        answer = await _sweep(rig)
+        assert answer["borrowed"]
+        gid = answer["grant_id"]
+        await rig.sched.run_once()
+        back = await rig.window.await_entry(gid, wait=1)
+        assert back["granted"] is True, back
+        return rig, gid
+
+    rig, gid = asyncio.run(run())
+    assert rig.pool.list_leases()["jobs"] == []
+    return rig, gid
+
+
+def test_a_non_fast_forward_push_runs_the_request_here(tmp_path, repo):
+    clone, bare = repo
+    other = tmp_path / "other"
+    subprocess.run(["git", "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
+    _git(other, "switch", "-q", "-c", "s1-feature")
+    _commit(other, "tests/test_theirs.py", "x = 1\n")
+    _git(other, "push", "-q", "origin", "s1-feature")
+    _git(clone, "switch", "-q", "-c", "s1-feature")
+    _commit(clone, "tests/test_mine.py", "y = 1\n")
+    seen = {}
+
+    real_note = WindowManager.pool_note
+
+    def note(self, gid, value):
+        seen[gid] = value
+        return real_note(self, gid, value)
+
+    WindowManager.pool_note = note
+    try:
+        _, gid = _local_after_refusal(tmp_path, clone)
+    finally:
+        WindowManager.pool_note = real_note
+    assert "push of s1-feature to origin refused" in seen[gid]["refused"]
+
+
+def test_a_detached_head_on_no_remote_runs_here(tmp_path, repo):
+    clone, _ = repo
+    _commit(clone, "tests/test_d.py", "z = 1\n")
+    _git(clone, "switch", "-q", "--detach", "HEAD")
+    seen = {}
+    real_note = WindowManager.pool_note
+    WindowManager.pool_note = lambda self, gid, value: seen.setdefault(gid, value) and \
+        real_note(self, gid, value)
+    try:
+        _, gid = _local_after_refusal(tmp_path, clone)
+    finally:
+        WindowManager.pool_note = real_note
+    assert "HEAD is detached" in seen[gid]["refused"]
+
+
+def test_a_protected_branch_is_never_pushed(tmp_path, repo):
+    clone, bare = repo
+    before = _git(bare, "rev-parse", "refs/heads/master")
+    _commit(clone, "tests/test_m.py", "m = 1\n")
+    _local_after_refusal(tmp_path, clone)
+    assert _git(bare, "rev-parse", "refs/heads/master") == before
+
+
+# ---- giving back: the window queue's own place, and the attempt cap ---------- #
+
+def test_a_silent_lease_returns_the_request_to_its_place_then_it_runs_here(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, max_attempts=2)
+        rec = rig.worker(total=1)  # one at a time: each claim is the first request's
+        held = await rig.window.acquire("sweep", session=None, pid=os.getpid())  # no info
+        waiter, first = await _queued_targeted(rig)
+        _, second = await _queued_targeted(rig, rig.info(("tests",)))
+        rig.clock.offset = 500.0
+        await rig.sched.run_once()
+        assert _entry(rig, first)["borrow"]["machine"] == "pool"
+        # One free lease: the second due request waits, lent in the same pass or not.
+        assert _entry(rig, second).get("borrow") is None
+        lease = await _claim(rig, rec)
+        assert lease["job"]["job_id"] == f"{first}.1"
+        rig.pool.clock = lambda: time.time() + 120.0
+        rig.pool.reap()  # silent for longer than pool_lease_timeout
+        queue = rig.window.status()["queue"]
+        assert [q["grant_id"] for q in queue][:2] == [first, second]
+        assert queue[0].get("borrow") is None
+        assert queue[0]["pool"]["attempts"] == 1 and "expired" in queue[0]["pool"]["last"]
+        assert queue[0]["borrows"][-1]["end"].startswith("released: pool: lease expired")
+        rig.pool.clock = time.time
+        rig.beat(rec, total=1)
+        await rig.sched.run_once()
+        jobs = {j["job_id"] for j in rig.pool.list_leases()["jobs"]}
+        assert f"{first}.2" in jobs
+        lease = await _claim(rig, rec)
+        rig.pool.release(rec, lease["lease_id"], {"protocol": 1, "reason": "policy"})
+        entry = _entry(rig, first)
+        assert entry["pool"]["refused"] and entry.get("borrow") is None
+        await rig.sched.run_once()
+        assert _entry(rig, first).get("borrow") is None  # runs here from now on
+        rig.window.release(held["grant_id"])
+        answer = await asyncio.wait_for(waiter, 5)
+        assert answer["granted"] is True
+
+    asyncio.run(run())
+
+
+def test_revoking_the_worker_gives_its_request_back(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())
+        task = asyncio.create_task(_sweep(rig))
+        await asyncio.sleep(0.1)
+        await rig.sched.run_once()
+        await task
+        gid = rig.window.status()["queue"][0]["grant_id"]
+        await _claim(rig, rec)
+        rig.pool.revoke(rec["worker_id"])
+        entry = _entry(rig, gid)
+        assert entry.get("borrow") is None and "revoked" in entry["pool"]["last"]
+
+    asyncio.run(run())
+
+
+def test_a_job_no_worker_takes_goes_back_after_the_claim_timeout(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, claim_timeout=120.0)
+        rig.worker()
+        answer = await _sweep(rig)
+        gid = answer["grant_id"]
+        await rig.sched.run_once()
+        assert [j["job_id"] for j in rig.pool.list_leases()["jobs"]] == [f"{gid}.1"]
+        rig.clock.offset = 121.0
+        await rig.sched.run_once()
+        back = await rig.window.await_entry(gid, wait=1)
+        assert back["granted"] is True
+        assert rig.pool.jobs[f"{gid}.1"]["state"] == "withdrawn"
+
+    asyncio.run(run())
+
+
+def test_a_worker_that_could_not_prepare_gives_the_request_back(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())
+        task = asyncio.create_task(_sweep(rig))
+        await asyncio.sleep(0.1)
+        await rig.sched.run_once()
+        await task
+        gid = rig.window.status()["queue"][0]["grant_id"]
+        lease = await _claim(rig, rec)
+        _result(rig, rec, lease, outcome="error", code=None, output_tail="tree mismatch")
+        entry = _entry(rig, gid)
+        assert entry.get("borrow") is None and "tree mismatch" in entry["pool"]["last"]
+        assert rig.pool.pending_results() == []
+
+    asyncio.run(run())
+
+
+def test_a_cancelled_waiter_withdraws_its_job(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        answer = await _sweep(rig)
+        gid = answer["grant_id"]
+        await rig.sched.run_once()
+        rig.window.cancel(gid)
+        await rig.sched.run_once()
+        return rig, gid
+
+    rig, gid = asyncio.run(run())
+    assert rig.pool.jobs[f"{gid}.1"]["state"] == "withdrawn" and rig.sched.loans == {}
+
+
+# ---- restart: unacknowledged results ------------------------------------------- #
+
+def test_a_result_missed_by_on_done_is_delivered_by_the_next_scheduler(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        answer = await _sweep(rig)
+        gid = answer["grant_id"]
+        await rig.sched.run_once()
+        lease = await _claim(rig, rec)
+        rig.pool.on_done = None  # the daemon went down before the hook ran
+        _result(rig, rec, lease)
+        assert len(rig.pool.pending_results()) == 1
+        rig.sched = rig.scheduler()  # a new process reads scheduler.json
+        await rig.sched.run_once()
+        done = await rig.window.await_entry(gid, wait=1)
+        return rig, done
+
+    rig, done = asyncio.run(run())
+    assert done["remote"]["machine"] == "pool:w1"
+    assert rig.pool.pending_results() == []
+
+
+def test_a_job_the_scheduler_did_not_offer_is_left_alone(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        rig.pool.offer({"job_id": "other-1", "kind": "sweep", "workspace": "claunch",
+                        "commit": "c" * 40, "tree": "t" * 40, "args": ["-q"],
+                        "origin": {"grant_id": "g1"}})
+        lease = await _claim(rig, rec)
+        _result(rig, rec, lease)
+        await rig.sched.run_once()
+        return rig
+
+    rig = asyncio.run(run())
+    assert [j["job_id"] for j in rig.pool.pending_results()] == ["other-1"]
+    assert rig.pool.result_body("other-1")["outcome"] == "passed"
+
+
+# ---- platform limit ------------------------------------------------------------ #
+
+def test_pool_require_platform_narrows_the_workers(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, require_platform={"os": "windows"})
+        rig.worker("lin", LINUX)
+        first = await _sweep(rig)
+        assert first["granted"] is True
+        rig.window.release(first["grant_id"])
+        win = rig.worker("win", WINDOWS)
+        second = await _sweep(rig)
+        assert second["borrowed"]
+        await rig.sched.run_once()
+        return (await _claim(rig, win))["job"]
+
+    job = asyncio.run(run())
+    assert job["require_platform"] == {"os": "windows"}
+
+
+def test_a_worker_whose_policy_says_no_or_without_budget_takes_nothing(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker(eligible=False)
+        a = await _sweep(rig)
+        rig.window.release(a["grant_id"])
+        rig.beat(rec, total=1, eligible=True)
+        b = await _sweep(rig)  # lent: the one slot is now promised
+        await rig.sched.run_once()
+        c = await rig.window.acquire("sweep", session=None, pid=os.getpid(), wait=0,
+                                     borrow=rig.info())
+        return a, b, c
+
+    a, b, c = asyncio.run(run())
+    assert a["granted"] is True and b.get("borrowed") and c.get("borrowed") is None

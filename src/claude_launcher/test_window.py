@@ -50,6 +50,11 @@ WINDOW_RESULT_FILE_ENV = "CLAUNCH_WINDOW_RESULT_FILE"
 WINDOW_REQUESTED_BY_ENV = "CLAUNCH_WINDOW_REQUESTED_BY"
 #: ``0`` keeps a run from being offered to other machines (claunch-ohsyx).
 WINDOW_BORROW_ENV = "CLAUNCH_WINDOW_BORROW"
+#: ``0`` keeps a run from the daemon's test worker pool (claunch-i5bqz.4)
+#: while still letting another machine's operator borrow it. The pool takes
+#: a run through the same borrow path, so ``CLAUNCH_WINDOW_BORROW=0`` keeps
+#: it from the pool too.
+WINDOW_POOL_ENV = "CLAUNCH_WINDOW_POOL"
 #: Set by a deferrable root on the runner it starts (claunch-az237.8.1):
 #: JSON naming the grant the runner takes instead of acquiring one, and the
 #: done/pid files it writes. Read once and removed from the environment, so
@@ -543,6 +548,8 @@ def acquire(
     priority: int = 0,
     borrow_args: Optional[Sequence[str]] = None,
     borrow_cwd: Optional[str] = None,
+    borrow_files: Optional[Sequence[str]] = None,
+    borrow_shard: Optional[Mapping] = None,
     verdict_signal: bool = False,
     verdict_aware: bool = False,
     defer_aware: bool = False,
@@ -562,6 +569,9 @@ def acquire(
     request may be borrowed by another machine (claunch-ohsyx): the answer
     is then that machine's result, raised as :class:`RemoteResult`.
     ``borrow_cwd`` is where the run runs (default: this process's cwd).
+    ``borrow_files`` and ``borrow_shard`` describe a sweep shard to the
+    daemon's test worker pool (claunch-i5bqz.4): the test files it runs and
+    ``{index, total}``. ``CLAUNCH_WINDOW_POOL=0`` keeps the run from the pool.
 
     A person may judge the run while it waits: the answer is then
     :class:`HumanVerdict` and the tests are not run. ``verdict_signal``
@@ -649,6 +659,14 @@ def acquire(
         if borrow_args is not None and wait > 0 and _borrow_on():
             info = borrow_info(borrow_args, cwd=borrow_cwd)
             if info is not None:
+                if borrow_files is not None:
+                    # A sweep shard (claunch-i5bqz.4): the files a pool
+                    # worker runs, beside arguments a peer borrow refuses.
+                    info["files"] = [str(f) for f in borrow_files]
+                if borrow_shard:
+                    info["shard"] = dict(borrow_shard)
+                if not _pool_on():
+                    info["pool"] = False
                 body["borrow"] = info
         # Said before the POST, which blocks until the grant or the budget runs
         # out. Without it a run that queues on the machine's window and is then
@@ -764,6 +782,10 @@ _MACHINE_OPTIONS = ("--basetemp", "--junit-xml", "--junitxml", "--result-log")
 
 def _borrow_on() -> bool:
     return os.environ.get(WINDOW_BORROW_ENV, "").strip().lower() not in ("0", "off", "no", "false")
+
+
+def _pool_on() -> bool:
+    return os.environ.get(WINDOW_POOL_ENV, "").strip().lower() not in ("0", "off", "no", "false")
 
 
 def _git_out(cwd: Path, *args: str) -> Optional[str]:

@@ -773,6 +773,12 @@ class WindowManager:
                 != (paths.base_home() / "daemon").resolve()
             )
         self._owns_limits = bool(owns_limits)
+        #: The test worker pool's scheduler (daemon/pool_scheduler.py,
+        #: claunch-i5bqz.4), or None. A sweep that a pool worker can take is
+        #: lent to it at acquisition instead of granted here (``wants``), and
+        #: the scheduler is told of the loan (``lent``). None, or a ``wants``
+        #: that answers None, leaves acquisition exactly as it was.
+        self.pool_router = None
         self._lock_handle = None
         self._lock_depth = 0
         self._thread_lock = threading.RLock()
@@ -2096,37 +2102,46 @@ class WindowManager:
                     "advisory_n": holder["workers"],
                     "forced": True,
                 }
-            ahead = self._ahead_of(priority)
-            blocker = self._blocker(cls, session, ahead, entry=entry)
-            # Under lanes the blocker already reads ``ahead`` (a queued sweep
-            # closes lane C, sweeps keep their order), so an entry of the
-            # other class waiting ahead does not hold this one off -- the
-            # same answer _process_queue would give it a moment later.
-            if blocker is None and (not ahead or self._lanes() is not None):
-                holder = self._grant(entry)
+            # A sweep a pool worker can take goes there first (claunch-i5bqz.4,
+            # worker first): it waits in the queue lent to the pool, and the
+            # client awaits its remote result as for a borrow.
+            lent = self._pool_lend(entry) if wait > 0 else None
+            if lent is None:
+                ahead = self._ahead_of(priority)
+                blocker = self._blocker(cls, session, ahead, entry=entry)
+                # Under lanes the blocker already reads ``ahead`` (a queued
+                # sweep closes lane C, sweeps keep their order), so an entry of
+                # the other class waiting ahead does not hold this one off --
+                # the same answer _process_queue would give it a moment later.
+                if blocker is None and (not ahead or self._lanes() is not None):
+                    holder = self._grant(entry)
+                    self._save()
+                    return {
+                        "granted": True,
+                        "grant_id": grant_id,
+                        "advisory_n": holder["workers"],
+                    }
+                reason = blocker or f"{len(ahead)} request(s) are queued ahead"
+                if wait <= 0:
+                    return {
+                        "granted": False,
+                        "position": len(ahead) + 1,
+                        "reason": reason,
+                        "window": self.status(),
+                    }
+                event = asyncio.Event()
+                self._granted_events[grant_id] = event
+                self._queue.append(entry)
+                self._sort_queue()
+                # Entries ahead may be blocked by a rule that does not bind
+                # this one (another session's per-session limit); the queue
+                # decides, in order.
+                self._process_queue()
                 self._save()
-                return {
-                    "granted": True,
-                    "grant_id": grant_id,
-                    "advisory_n": holder["workers"],
-                }
-            reason = blocker or f"{len(ahead)} request(s) are queued ahead"
-            if wait <= 0:
-                return {
-                    "granted": False,
-                    "position": len(ahead) + 1,
-                    "reason": reason,
-                    "window": self.status(),
-                }
-            event = asyncio.Event()
-            self._granted_events[grant_id] = event
-            self._queue.append(entry)
-            self._sort_queue()
-            # Entries ahead may be blocked by a rule that does not bind this
-            # one (another session's per-session limit); the queue decides,
-            # in order.
-            self._process_queue()
-            self._save()
+        if lent is not None:
+            answer, token = lent
+            self._pool_lent(grant_id, token)
+            return answer
         deadline = time.monotonic() + min(wait, MAX_WAIT)
         return await self._wait_for(grant_id, cls, workers, event, deadline, gone)
 
@@ -2668,6 +2683,15 @@ class WindowManager:
         if entry.get("borrow"):
             return {"ok": False, "error": (
                 f"already borrowed by {entry['borrow'].get('machine')}")}
+        token = self._lend(entry, machine)
+        # A borrowed sweep no longer holds back the targeted runs behind it.
+        self._process_queue()
+        self._save()
+        log.info("window: %s borrowed by %s", grant_id, machine)
+        return {"ok": True, "token": token, "entry": self._public(entry)}
+
+    def _lend(self, entry: dict, machine: str) -> str:
+        """Mark ``entry`` borrowed by ``machine``; the borrow's token."""
         now = time.time()
         deadline = entry.get("wait_deadline")
         token = secrets.token_hex(16)
@@ -2679,16 +2703,65 @@ class WindowManager:
             "phase": "claimed",
             "paused_left": (float(deadline) - now) if deadline else None,
         }
-        # A borrowed sweep no longer holds back the targeted runs behind it.
+        return token
+
+    def _pool_lend(self, entry: dict) -> Optional[Tuple[dict, str]]:
+        """Lend a new request to the worker pool at acquisition, or None.
+
+        Asked before a local grant (worker first, claunch-i5bqz.4); only the
+        scheduler's ``wants`` decides which requests (a sweep with a commit a
+        worker can run, and a worker free to take it). The entry joins the
+        queue at its place, borrowed by the pool, and the answer is the one
+        a borrowed waiter gets (``borrowed``)."""
+        router = self.pool_router
+        if router is None or not entry.get("borrow_info"):
+            return None
+        try:
+            machine = router.wants(entry)
+        except Exception:  # noqa: BLE001 -- the pool must never break acquisition
+            log.exception("window: pool router failed; granting here")
+            return None
+        if not machine:
+            return None
+        self._queue.append(entry)
+        self._sort_queue()
+        token = self._lend(entry, machine)
         self._process_queue()
         self._save()
-        log.info("window: %s borrowed by %s", grant_id, machine)
-        return {"ok": True, "token": token, "entry": self._public(entry)}
+        log.info("window: %s lent to the worker pool", entry["grant_id"])
+        return ({"granted": False, "grant_id": entry["grant_id"],
+                 "borrowed": self._borrow_brief(entry["borrow"])}, token)
+
+    def _pool_lent(self, grant_id: str, token: str) -> None:
+        router = self.pool_router
+        if router is None:
+            return
+        try:
+            router.lent(grant_id, token)
+        except Exception:  # noqa: BLE001
+            log.exception("window: pool router could not take loan %s", grant_id)
 
     @_shared
-    def borrow_beat(self, grant_id: str, token: str, phase: str = "") -> str:
+    def pool_note(self, grant_id: str, note: Optional[dict]) -> bool:
+        """Keep the pool's word on one waiting request (``entry["pool"]``):
+        why it runs here instead (``refused``), the attempts made. None
+        clears it. False = no such waiter."""
+        entry = self._queued(grant_id)
+        if entry is None:
+            return False
+        if note:
+            entry["pool"] = dict(note)
+        else:
+            entry.pop("pool", None)
+        self._save()
+        return True
+
+    @_shared
+    def borrow_beat(self, grant_id: str, token: str, phase: str = "",
+                    machine: str = "") -> str:
         """The borrower is alive: ``ok``, else ``revoked``/``unknown`` and the
-        borrower stops (D5, D12)."""
+        borrower stops (D5, D12). ``machine`` renames the borrower: the pool
+        lends to itself first and names the worker once one takes the lease."""
         if self._reap():
             self._process_queue()
             self._save()
@@ -2698,6 +2771,8 @@ class WindowManager:
         entry["borrow"]["last_beat"] = time.time()
         if phase:
             entry["borrow"]["phase"] = str(phase)[:40]
+        if machine:
+            entry["borrow"]["machine"] = str(machine)[:80]
         self._save()
         return "ok"
 
