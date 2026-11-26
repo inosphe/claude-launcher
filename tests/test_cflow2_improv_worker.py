@@ -1581,7 +1581,8 @@ def test_user_questions_call_ask_user_with_fixed_choices_and_reasons():
             # (claunch-rbn72): a person who walked away does not hold the
             # child's slot for ever
             assert w["from"] == {"lit": [{"role": "parent"}]}, label
-            assert w["delegate"] == {"lit": {"allow": ["end", "new-task"]}}, label
+            # hold is the parent's too (claunch-oggj8, user instruction th-451b16)
+            assert w["delegate"] == {"lit": {"allow": ["end", "hold", "new-task"]}}, label
         else:
             assert "from" not in w, f"{label}: a user question has no other responder"
     for label in PR_QUESTIONS:
@@ -4075,6 +4076,63 @@ def test_hold_keeps_the_run_open_and_asks_again_under_a_new_ask(
     # the reposed question is still an end gate: ending the session answers it
     done = runtime.end_on_session_exit(cwd=kw["cwd"], scope=kw["scope"], now=5.0)
     assert done["finished"] is True and done["ask"] == second, done
+    assert runtime.status(**kw)["status"] == "done"
+
+
+def test_the_parent_answers_hold_and_the_question_comes_back_under_a_new_ask(
+        tmp_path, monkeypatch):
+    """claunch-oggj8 (user instruction th-451b16): hold is in delegate.allow of
+    both end questions, so the driver's parent may answer it. Its hold takes
+    the same road as a person's -- auto-release and end-hold from end-decision,
+    end-hold from release-decision -- and each time the question is posed
+    again under a new ask id, so a person can still answer it."""
+    from claude_launcher.cflow2 import runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    chart = _end_flow(tmp_path)
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    st = runtime.start(chart, caps={}, driver="w1", driver_parent="boss", **kw)
+    st = _pose(st, _brief("end", "hold", "new-task", "self-improve", "auto-release"), **kw)
+    # with a parent the ask is the parent's first, so the run is not yet
+    # waiting on a person -- the open ask is what both hands answer
+    assert [a["node"] for a in st["asks"]]
+
+    def parent_holds():
+        before = runtime.status(**kw)["asks"][0]["ask"]
+        out = runtime.approve(None, decision="hold", reason="child idle; keep it",
+                              caller=runtime.CALLER_PARENT, by="boss", **kw)
+        assert out["answered"]["decision"] == "hold"
+        answered = [e for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+                    if e["event"] == "ask_answered"][-1]
+        assert answered["by"] == "boss" and answered["channel"] == "parent"
+        assert not [e for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+                    if e["event"] == "ask_delegated_refused"]
+        return before
+
+    first = parent_holds()
+    st = runtime.status(**kw)
+    assert _end_labels(st) == ["auto-release"], _end_labels(st)
+    st = runtime.report(st["tasks"][0]["instance"], "ok", {}, **kw)
+    assert _end_labels(st) == ["end-hold"], _end_labels(st)
+    st = runtime.report(st["tasks"][0]["instance"], "ok", {}, **kw)
+    assert _end_labels(st) == ["ask-frame"], _end_labels(st)
+    st = _pose(st, _brief("end", "hold", "new-task"), **kw)
+    # with a parent the ask is the parent's first, so the run is not yet
+    # waiting on a person -- the open ask is what both hands answer
+    assert [a["node"] for a in st["asks"]]
+    second = parent_holds()
+    assert second != first
+    st = runtime.status(**kw)
+    assert _end_labels(st) == ["end-hold"], _end_labels(st)
+    st = runtime.report(st["tasks"][0]["instance"], "ok", {}, **kw)
+    assert _end_labels(st) == ["ask-frame"], _end_labels(st)
+    st = _pose(st, _brief("end", "hold", "new-task"), **kw)
+    # with a parent the ask is the parent's first, so the run is not yet
+    # waiting on a person -- the open ask is what both hands answer
+    assert [a["node"] for a in st["asks"]]
+    third = st["asks"][0]["ask"]
+    assert third not in (first, second)
+    # the run is still open on the person's question: a person ends it
+    runtime.approve(None, decision="end", reason="r", **kw)
     assert runtime.status(**kw)["status"] == "done"
 
 

@@ -6560,7 +6560,7 @@ nodes:
       `flow_gates`로 이 런의 열린 질문을 보고 `flow_approve`(`scope=<자식 런>`)로
       고른다(hold된 자식도 살아 있는 자식으로 세어진다, claunch-7vf2z;
       부모의 문은 `flow_select`가 아니라 `flow_approve`다, claunch-rbn72). 부모가
-      고를 수 있는 것은 end와 new-task뿐이고, 그 밖을 고르면 답이 적용되지 않고
+      고를 수 있는 것은 end·hold·new-task이고(claunch-oggj8), 그 밖을 고르면 답이 적용되지 않고
       질문은 사람에게 남는다. 부모가 답하면 그
       reason에 작업 이슈 id와 근거를 싣는다 — new-task는 새 작업을 그 reason에서
       읽는다. 에이전트는 reason을 적극적으로 쓴다(docs/cflow-v2.md 2.11).
@@ -11706,15 +11706,19 @@ procedures:
                       # thread th-2b312a). 자식 워커가 회차를 끝내고 서 있는데
                       # 사람이 자리를 비운 경우, 그 워커를 띄운 부모가 회수를
                       # 판단할 수 있어야 한다 — 끝내거나(end) 새 작업을 주거나
-                      # (new-task). hold·self-improve·auto-release는 사람의
-                      # 판단으로 남긴다: 보류와 자기 회고는 보존 기간·개선 범위에
-                      # 관한 결정이고, auto-release는 답이 아니라 정리다.
+                      # (new-task), 보류하거나(hold). hold는 처음에는 사람 몫이었다
+                      # (claunch-rbn72). 사용자 지시(thread th-451b16, m-5420e616,
+                      # claunch-oggj8)로 부모에게도 열었다 — 부모가 hold로 답해도 같은
+                      # end-hold 경로를 돌고 질문은 새 ask id로 다시 열리므로, 사람은
+                      # 여전히 그 질문에 답할 수 있다. self-improve·auto-release는
+                      # 사람의 판단으로 남긴다: 자기 회고는 개선 범위에 관한 결정이고,
+                      # auto-release는 답이 아니라 정리다.
                       # 기한은 이 ask에 두지 않는다 — 바깥 end-deadline(300초)이
                       # 이미 부모와 사람 모두의 창을 닫고, 그 뒤에는 지금까지대로
                       # auto-release로 간다. 부모가 답하는 동안에도 사람의 카드는
                       # 남는다(daemon/cflow2_web.py의 owed).
                       from: [{role: parent}]
-                      delegate: {allow: [end, new-task]}
+                      delegate: {allow: [end, hold, new-task]}
                       # 종료 질문은 회차가 끝난 뒤에 서고, 답이 늦어도 잃는 것이 없다 —
                       # 그래서 대시보드 알림을 만들지 않는다(사용자 지시, 2026-11-12):
                       # `silent`는 코너 카드·알림 기록·알림 창의 대기 목록·종 배지
@@ -11826,10 +11830,13 @@ procedures:
                       # 부모 세션이 이 질문도 답한다(claunch-rbn72). end-decision과
                       # 같은 이유이고, 이 질문에는 기한이 없어 부모가 답하지 않으면
                       # 회차가 슬롯을 쥔 채 무한정 서므로 필요성은 더 크다.
-                      # 부모에게 여는 것은 end와 new-task뿐이다 — hold는 사람이
-                      # 자리를 비운 동안 세션을 붙잡아 두는 결정이라 사람 몫이다.
+                      # 부모에게 end·hold·new-task 셋을 연다. hold는 처음에는 사람
+                      # 몫이었으나(claunch-rbn72) 사용자 지시(thread th-451b16,
+                      # m-5420e616, claunch-oggj8)로 부모에게도 열었다. 부모의 hold도
+                      # end-hold를 돌고 같은 질문을 새 ask id로 다시 올리므로, 사람의
+                      # 카드는 남는다.
                       from: [{role: parent}]
-                      delegate: {allow: [end, new-task]}
+                      delegate: {allow: [end, hold, new-task]}
                       # 이 질문은 회차가 이미 끝난 뒤에 서고, 답이 늦어도 잃는 것이
                       # 없다(런은 이 자리에서 기다린다). 그래서 대시보드 알림을 만들지
                       # 않는다(사용자 지시, 2026-11-12): `silent`는 코너 카드·알림
@@ -11877,7 +11884,7 @@ procedures:
                         이 질문은 부모 세션도 답할 수 있다(claunch-rbn72) — 부모는
                         `flow_gates`로 이 런의 열린 질문을 보고, `flow_approve`
                         (`scope=<자식 런>`) 또는 라우팅된 질문에 대한 `flow_answer`로
-                        답한다. 부모가 고를 수 있는 것은 end와 new-task뿐이고
+                        답한다. 부모가 고를 수 있는 것은 end·hold·new-task이고
                         (delegate.allow), 그 밖을 고르면 그 답은 적용되지 않고
                         질문은 사람에게 그대로 남는다. 부모가 답하면 그 reason에
                         작업 이슈 id와 근거를 싣는다 — new-task는 새 작업을
