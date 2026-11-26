@@ -19,6 +19,8 @@ user and a session, held in the session's threads pane.
   POST /api/threads/{id}/unmute                  unmute  {session?}
   POST /api/threads/{id}/guests                  invite  {session?, guest}
   POST /api/threads/{id}/guests/{guest}/remove   uninvite (or leave) {session?}
+  POST /api/threads/{id}/guests/{guest}/brief    rewrite a guest's role {brief?, preset?, session?}
+  GET  /api/threads/guest-presets                the built-in guest role presets
   POST /api/threads/images                       stage one image (raw body)
   GET  /api/threads/{id}/images/{name}           an image a message carries
   GET  /api/threads/{id}/files/{fid}/{name}      a file a message carries
@@ -91,9 +93,15 @@ thread is about and who owns it, ``from`` says where it came from.
 
 Guests (claunch-p9wes). The user or the owner may invite another session
 into a thread as a guest; the guest is told with a block that names its
-role -- reviewer and advisor only: it reads the thread and writes advice in
-it, and it does not do the thread's work or use the QA tools for it. The
-owner's own replies are not typed into the guests -- they read them with
+role. The role is the guest's brief (claunch-c6uni, threads/guest_brief.py):
+a preset (reviewer and advisor, investigator, collaborator) or words the
+inviter wrote, given on the invite and rewritable later with
+``POST .../guests/{guest}/brief`` -- the guest is typed the new brief in full
+when it changes, and the owner is told when the user changed it. No brief is
+the reviewer and advisor role every guest had before: it reads the thread
+and writes advice in it, and does not do the thread's work or use the QA
+tools for it. Whatever the brief, a guest cannot close, rename or invite
+into the thread, or ask the user through it. The owner's own replies are not typed into the guests -- they read them with
 thread_read -- so two agents never answer each other in a loop. The guest's
 session lists the thread apart from its own (``guest_threads`` of the list
 route).
@@ -160,6 +168,7 @@ from urllib.parse import quote
 
 from aiohttp import web
 
+from ..threads import guest_brief
 from ..threads import store as thread_store
 from . import actors, paths, shadow_threads, talk_links, thread_gates, thread_images, thread_notices, uploads
 
@@ -426,12 +435,28 @@ def fork_origin_note(copy: str) -> str:
             "something.")
 
 
-def _guest_role(tid: str, owner: str) -> str:
-    return (f"Your role here is reviewer and advisor only: read the conversation (thread_read(thread_id=\"{tid}\")) "
-            f"and give review comments and advice with thread_reply(thread_id=\"{tid}\", text=...). "
-            f"Do not carry out the thread's work yourself -- no edits, commits, commands or child sessions "
-            f"for it; {owner} does the work. Do not use the QA tools (qa_*) for this thread: a question for "
-            "the user goes into your reply here.")
+def _guest_role(tid: str, owner: str, brief: str = "") -> str:
+    """The role paragraph every block typed into a guest carries: its brief
+    (claunch-c6uni, threads/guest_brief.py), or the reviewer and advisor
+    role when it has none, after the two tools it works the thread with."""
+    return (f"Read the conversation with thread_read(thread_id=\"{tid}\") and write with "
+            f"thread_reply(thread_id=\"{tid}\", text=...). " + guest_brief.render(brief, owner))
+
+
+def guest_brief_of(thread: dict, guest: str) -> str:
+    """Guest ``guest``'s brief as the thread record carries it ("" for the
+    default role, or when the record names no such guest)."""
+    for g in (thread or {}).get("guests") or []:
+        if isinstance(g, dict) and g.get("session") == guest:
+            return str(g.get("brief") or "")
+    return ""
+
+
+def _guest_role_name(thread: dict, guest: str) -> str:
+    for g in (thread or {}).get("guests") or []:
+        if isinstance(g, dict) and g.get("session") == guest:
+            return guest_brief.role_name(g.get("preset"), g.get("brief"))
+    return guest_brief.role_name(None, "")
 
 
 def _named_line() -> str:
@@ -442,13 +467,17 @@ def _named_line() -> str:
             "how many you have not read.")
 
 
-def guest_invited_text(thread: dict, by: str) -> str:
+def guest_invited_text(thread: dict, by: str, guest: str = "") -> str:
     tid, owner = thread["id"], thread["session"]
     inviter = "the user" if by == thread_store.USER else f"session {by}"
+    brief = guest_brief_of(thread, guest)
     return "\n".join([
         f"{PREFIX} {tid} \"{thread['title']}\"] You are invited by {inviter} as a guest to this thread of "
-        f"session {owner}.",
-        _guest_role(tid, owner),
+        f"session {owner}" + (f", with a role written for you ({_guest_role_name(thread, guest)}):"
+                              if brief else "."),
+        _guest_role(tid, owner, brief),
+        "Your role is this brief: it may be rewritten while you are a guest, and the new one is typed in "
+        "here when it is. Whatever it says, you cannot close, rename or invite into the thread.",
         "A message is typed in here only when it names you (@<your session>) or names everyone (@all); the rest "
         f"-- {owner}'s replies included -- you read with thread_read, which with no cursor gives what came "
         "after the last message you read (and the 5 before it). To answer the user alone, write @user: "
@@ -514,14 +543,41 @@ def guest_ended_text(thread: dict, guest: str) -> str:
 
 def owner_invited_text(thread: dict, guest: str) -> str:
     tid = thread["id"]
-    return (f"{PREFIX} {tid} \"{thread['title']}\"] The user invited session {guest} into this thread as a guest "
-            f"reviewer and advisor. Its messages are typed in here as advice: you decide what to act on, and "
-            f"the work stays yours. Your replies here are not typed into {guest} unless you name it "
-            f"(@{guest}, or @all); otherwise it reads the thread.")
+    brief = guest_brief_of(thread, guest)
+    role = (f"as a guest with the role {_guest_role_name(thread, guest)}. Its brief:\n"
+            + _quote(guest_brief.render(brief, thread["session"])) + "\n"
+            if brief else "as a guest reviewer and advisor. ")
+    return (f"{PREFIX} {tid} \"{thread['title']}\"] The user invited session {guest} into this thread {role}"
+            f"Its messages are typed in here; you decide what to act on, and the thread stays yours. Your "
+            f"replies here are not typed into {guest} unless you name it (@{guest}, or @all); otherwise it "
+            "reads the thread.")
+
+
+def guest_brief_changed_text(thread: dict, guest: str, by: str, previous: dict) -> str:
+    """The block typed into a guest whose brief was rewritten
+    (claunch-c6uni): the new role in full, so the guest acts on it from this
+    message on, and the role it replaces by name."""
+    tid, owner = thread["id"], thread["session"]
+    who = "The user" if by == thread_store.USER else f"Session {by}"
+    old = guest_brief.role_name((previous or {}).get("preset"), (previous or {}).get("brief"))
+    return "\n".join([
+        f"{PREFIX} {tid} \"{thread['title']}\"] {who} changed your role as a guest of this thread of session "
+        f"{owner} (was: {old}; now: {_guest_role_name(thread, guest)}). From this message on, act on the new "
+        "role below; where it differs from what you were told before, this one counts.",
+        _guest_role(tid, owner, guest_brief_of(thread, guest)),
+        "You still cannot close, rename or invite into the thread."])
+
+
+def owner_brief_changed_text(thread: dict, guest: str) -> str:
+    """The line the owner gets when the user rewrote a guest's brief."""
+    tid = thread["id"]
+    return (f"{PREFIX} {tid} \"{thread['title']}\"] The user changed guest {guest}'s role in this thread to "
+            f"{_guest_role_name(thread, guest)}. Its brief now:\n"
+            + _quote(guest_brief.render(guest_brief_of(thread, guest), thread["session"])))
 
 
 def guest_user_wrote_text(thread: dict, message: dict, *, reopened: bool = False,
-                          note: str = "") -> str:
+                          note: str = "", guest: str = "") -> str:
     tid = thread["id"]
     head = "The user reopened this thread and wrote:" if reopened else "The user wrote in this thread:"
     lines = [block_head(thread, message,
@@ -529,7 +585,7 @@ def guest_user_wrote_text(thread: dict, message: dict, *, reopened: bool = False
     if note:
         lines.append(note)
     lines += [_body_lines(message), *_reply_lines(message), *_image_lines(message), *_file_lines(message),
-              _named_line(), _guest_role(tid, thread["session"])]
+              _named_line(), _guest_role(tid, thread["session"], guest_brief_of(thread, guest))]
     return "\n".join(lines)
 
 
@@ -538,33 +594,33 @@ def guest_wrote_text(thread: dict, message: dict, guest: str) -> str:
     who = f"Guest {guest}"
     return "\n".join([
         block_head(thread, message,
-                   f"Guest session {guest} (reviewer and advisor) wrote in this thread:"),
+                   f"Guest session {guest} ({_guest_role_name(thread, guest)}) wrote in this thread:"),
         _body_lines(message), *_reply_lines(message), *_image_lines(message, who), *_file_lines(message, who),
-        f"It is advice: you decide what to act on. If it needs an answer, thread_reply(thread_id=\"{tid}\", "
+        f"The thread stays yours: you decide what to act on. If it needs an answer, thread_reply(thread_id=\"{tid}\", "
         f"text=...); name it (@{guest} or @all) in that reply to type it into {guest}'s terminal, otherwise it "
         "reads the thread."])
 
 
-def guest_mentioned_text(thread: dict, message: dict, guest: str) -> str:
-    """A guest named another guest: typed into the one named
-    (claunch-p9wes.1.1)."""
+def guest_mentioned_text(thread: dict, message: dict, guest: str, to: str = "") -> str:
+    """A guest named another guest: typed into the one named (``to``,
+    claunch-p9wes.1.1)."""
     tid, owner = thread["id"], thread["session"]
     who = f"Guest {guest}"
     return "\n".join([
         block_head(thread, message, f"Guest session {guest} named you in this thread of session {owner}:"),
         _body_lines(message), *_reply_lines(message), *_image_lines(message, who), *_file_lines(message, who),
-        _named_line(), _guest_role(tid, owner)])
+        _named_line(), _guest_role(tid, owner, guest_brief_of(thread, to))])
 
 
-def owner_mentioned_text(thread: dict, message: dict, owner: str) -> str:
-    """The owner named a guest in its message: typed into that guest."""
+def owner_mentioned_text(thread: dict, message: dict, owner: str, to: str = "") -> str:
+    """The owner named a guest (``to``) in its message: typed into that guest."""
     tid = thread["id"]
     who = f"Session {owner}"
     return "\n".join([
         block_head(thread, message,
                    f"Session {owner}, the owner of this thread, named you in a message:"),
         _body_lines(message), *_reply_lines(message), *_image_lines(message, who), *_file_lines(message, who),
-        _named_line(), _guest_role(tid, owner)])
+        _named_line(), _guest_role(tid, owner, guest_brief_of(thread, to))])
 
 
 def ask_answered_text(thread: dict, message: dict) -> str:
@@ -931,7 +987,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         images = (res.get("message") or {}).get("images")
         delivered = {g["session"]: deliver(g["session"], guest_user_wrote_text(thread, res["message"],
                                                                               reopened=res.get("reopened", False),
-                                                                              note=note),
+                                                                              note=note, guest=g["session"]),
                                            images, notice=notice, thread=thread["id"])
                      for g in thread.get("guests") or [] if g["session"] in targets}
         if delivered:
@@ -951,8 +1007,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         for g in thread.get("guests") or []:
             if g["session"] not in route["targets"]:
                 continue
-            text = (guest_mentioned_text(thread, res["message"], actor) if guest
-                    else owner_mentioned_text(thread, res["message"], actor))
+            text = (guest_mentioned_text(thread, res["message"], actor, g["session"]) if guest
+                    else owner_mentioned_text(thread, res["message"], actor, g["session"]))
             out[g["session"]] = deliver(g["session"], text, images, thread=thread["id"])
         if out:
             res["guests_delivered"] = out
@@ -1750,13 +1806,14 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return web.json_response(res)
         return handler
 
-    async def invite_guest(actor: str, tid: str, guest: str) -> dict:
-        """Shared by the HTTP invite and session creation's on_created hook."""
-        res = await asyncio.to_thread(threads.invite, actor, tid, guest)
+    async def invite_guest(actor: str, tid: str, guest: str, *, brief=None, preset=None) -> dict:
+        """Shared by the HTTP invite and session creation's on_created hook.
+        ``brief``/``preset`` set the guest's role (claunch-c6uni)."""
+        res = await asyncio.to_thread(threads.invite, actor, tid, guest, brief=brief, preset=preset)
         t = res["thread"]
         await asyncio.to_thread(link, [t], t["session"])
         if res["added"]:
-            text = guest_invited_text(t, actor)
+            text = guest_invited_text(t, actor, guest)
             if thread_store.split_remote(guest):
                 text += "\n" + remote_guest_note(t)
                 await asyncio.to_thread(tell, res, guest, text, thread=t["id"])
@@ -1843,9 +1900,42 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         elif guest and not known(guest):
             return web.json_response({"error": f"no session {guest!r} on this daemon"}, status=404)
         try:
-            res = await invite_guest(actor, tid, guest)
+            res = await invite_guest(actor, tid, guest, brief=body.get("brief"), preset=body.get("preset"))
         except thread_store.ThreadError as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
+        return web.json_response(res)
+
+    async def h_guest_presets(_request):
+        """``GET /api/threads/guest-presets`` (claunch-c6uni): the built-in
+        role presets the invite form and the guest chips offer."""
+        return web.json_response({"presets": guest_brief.catalogue(), "default": guest_brief.REVIEWER,
+                                  "max_brief": guest_brief.MAX_BRIEF})
+
+    async def h_guest_brief(request):
+        """``POST /api/threads/{id}/guests/{guest}/brief`` ``{brief?, preset?,
+        session?}`` (claunch-c6uni): the user or the owner rewrites a guest's
+        role. A change is typed into the guest in full; when the user made it,
+        the owner is told in one block too. ``changed: false`` (same words)
+        tells nobody."""
+        body = await body_of(request)
+        actor = actor_of(body)
+        tid, guest = request.match_info["id"], request.match_info["guest"]
+        err = await asyncio.to_thread(operator_thread, tid)
+        if err:
+            return err
+        res, err = await call(threads.set_guest_brief, actor, tid, guest,
+                              brief=body.get("brief"), preset=body.get("preset"))
+        if err:
+            return err
+        t = res["thread"]
+        if res["changed"]:
+            text = guest_brief_changed_text(t, guest, actor, res.get("previous") or {})
+            if thread_store.split_remote(guest):
+                await asyncio.to_thread(tell, res, guest, text, thread=t["id"])
+            else:
+                tell(res, guest, text, thread=t["id"])
+            if actor == thread_store.USER:
+                res["owner_delivered"] = deliver(t["session"], owner_brief_changed_text(t, guest))
         return web.json_response(res)
 
     async def h_uninvite(request):
@@ -1911,6 +2001,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     r.add_get("/api/threads/history", h_history)
     r.add_get("/api/threads/index", h_index)
     r.add_get("/api/threads/forkable", h_forkable)
+    r.add_get("/api/threads/guest-presets", h_guest_presets)
     r.add_post("/api/threads", h_open)
     r.add_post("/api/threads/parent-channel", h_parent_channel)
     r.add_get("/api/threads/{id}", h_read)
@@ -1929,6 +2020,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     r.add_post("/api/threads/{id}/unmute", mute_route(False))
     r.add_post("/api/threads/{id}/guests", h_invite)
     r.add_post("/api/threads/{id}/guests/{guest}/remove", h_uninvite)
+    r.add_post("/api/threads/{id}/guests/{guest}/brief", h_guest_brief)
     r.add_get("/api/threads/{id}/images/{name}", h_image)
     r.add_get("/api/threads/{id}/files/{fid}/{name}", h_file)
     return threads

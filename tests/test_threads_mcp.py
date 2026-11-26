@@ -213,10 +213,35 @@ def test_invite_and_uninvite_carry_the_session(monkeypatch):
     tools = {t["name"]: t for t in threads_mcp.TOOLS}
     assert "guest_threads" in tools["thread_list"]["description"]
     assert "owner_unread" in tools["thread_list"]["description"]      # claunch-p9wes.1
-    assert "QA tools" in tools["thread_invite"]["description"]
+    assert "reviewer" in tools["thread_invite"]["description"]
     body = prompt_packs.shipped("mcp-threads").body
     assert "thread_invite" in body and "guest_threads" in body and "reviewer and advisor" in body
     assert "owner_unread" in body and "guest's session ends" in body
+
+
+def test_invite_and_brief_carry_the_role(monkeypatch):
+    """claunch-c6uni: thread_invite passes the role (preset, brief) and
+    thread_guest_brief rewrites it; the pack tells a guest its brief is its
+    role and that a rewritten one counts."""
+    client = Client()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    threads_mcp.call_tool("thread_invite", {"thread_id": "th-1", "session": "s8", "preset": "collaborator"})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/guests",
+                                {"session": "s7", "guest": "s8", "preset": "collaborator"})
+    threads_mcp.call_tool("thread_guest_brief", {"thread_id": "th-1", "session": "s8", "brief": "do step 2"})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/guests/s8/brief", {"session": "s7", "brief": "do step 2"})
+    threads_mcp.call_tool("thread_guest_brief", {"thread_id": "th-1", "session": "s8"})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/guests/s8/brief", {"session": "s7"})
+    with pytest.raises(threads_mcp.ThreadMcpError, match="session is required"):
+        threads_mcp.call_tool("thread_guest_brief", {"thread_id": "th-1"})
+    tools = {t["name"]: t for t in threads_mcp.TOOLS}
+    assert tools["thread_invite"]["inputSchema"]["properties"]["preset"]["enum"] == [
+        "reviewer", "investigator", "collaborator", "custom"]
+    assert "thread_guest_brief" in {t["name"] for t in mcp_server.TOOLS}
+    body = prompt_packs.shipped("mcp-threads").body
+    assert "role brief" in body and "thread_guest_brief" in body and "guest.brief" in body
+    assert "do not refuse work it" in body
 
 
 def test_mentions_are_told_to_the_agent(monkeypatch):

@@ -45,10 +45,13 @@ direction -- a question filed out of a thread -- lives on the question
 
 Guests (claunch-p9wes). The user or the owning session may invite other
 sessions into one thread as guests (table ``guests``, at most
-``MAX_GUESTS`` per thread). A guest reviews and advises: it reads the
-thread and writes in it (``author`` ``guest``, the guest's name in
-``guest``), and that is all -- it may not close, rename or invite, and the
-work stays the owner's. A guest may leave (uninvite itself). ``read_seq``
+``MAX_GUESTS`` per thread). A guest reads the thread and writes in it in
+the role its brief gives it (claunch-c6uni: ``guests.brief``/``preset``,
+threads/guest_brief.py; empty is the reviewer and advisor role every guest
+had before; the user or the owner rewrites it with
+:meth:`ThreadStore.set_guest_brief`). Its messages carry ``author``
+``guest`` and the guest's name in ``guest``. Whatever the brief says, a
+guest may not close, rename or invite into the thread. A guest may leave (uninvite itself). ``read_seq``
 is how far the guest has read, the way ``agent_read`` is the owner's.
 :meth:`ThreadStore.list` reports the threads a session is a guest in apart
 from its own (``guest_threads``), each saying how many messages of the
@@ -109,11 +112,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .. import sqlite_shared
+from . import guest_brief
 
 USER = "user"
 AGENT = "agent"
 GUEST = "guest"
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 MAX_TITLE = 200
 MAX_TOPIC = 500
@@ -338,6 +342,10 @@ CREATE TABLE IF NOT EXISTS guests (
     invited_by TEXT NOT NULL,
     invited_at TEXT NOT NULL,
     read_seq INTEGER NOT NULL DEFAULT 0,
+    brief TEXT NOT NULL DEFAULT '',
+    preset TEXT NOT NULL DEFAULT '',
+    brief_by TEXT NOT NULL DEFAULT '',
+    brief_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (thread, session)
 );
 CREATE INDEX IF NOT EXISTS guests_session ON guests (session);
@@ -503,6 +511,19 @@ def _default_title(db, session: str) -> str:
 
 def _author(actor: str) -> str:
     return USER if actor == USER else AGENT
+
+
+def _brief_fields(r) -> dict:
+    """A guest row's role (claunch-c6uni): ``brief`` as stored ("" is the
+    reviewer role), ``preset``, ``role`` (the preset's label, for the pane),
+    and who set it when (empty for a guest that kept the default)."""
+    keys = r.keys() if hasattr(r, "keys") else ()
+    brief = (r["brief"] if "brief" in keys else "") or ""
+    pid = (r["preset"] if "preset" in keys else "") or ""
+    return {"brief": brief, "preset": pid or (guest_brief.REVIEWER if not brief else guest_brief.CUSTOM),
+            "role": guest_brief.label(pid, brief),
+            "brief_by": (r["brief_by"] if "brief_by" in keys else "") or "",
+            "brief_at": (r["brief_at"] if "brief_at" in keys else "") or ""}
 
 
 def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
@@ -723,6 +744,13 @@ class ThreadStore:
                 db.execute("ALTER TABLE threads ADD COLUMN topic_by TEXT")
                 db.execute("ALTER TABLE threads ADD COLUMN topic_at TEXT")
                 cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
+            gcols = {r[1] for r in db.execute("PRAGMA table_info(guests)")}
+            if gcols and "brief" not in gcols:
+                # v12 (claunch-c6uni): each guest's role brief, the preset it
+                # came from, and who last set it when. Empty is the reviewer
+                # role guests always had, so existing rows read as before.
+                for col in ("brief", "preset", "brief_by", "brief_at"):
+                    db.execute(f"ALTER TABLE guests ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
             rcols = {r[1] for r in db.execute("PRAGMA table_info(remote_guests)")}
             if rcols and "topic_summary" not in rcols:
                 # v11 (claunch-xf9wv): the host's summary, kept with the rest of
@@ -791,7 +819,8 @@ class ThreadStore:
 
     @staticmethod
     def _guests(db, tid: str) -> list[dict]:
-        return [{"session": r["session"], "invited_by": r["invited_by"], "invited_at": r["invited_at"]}
+        return [{"session": r["session"], "invited_by": r["invited_by"], "invited_at": r["invited_at"],
+                 **_brief_fields(r)}
                 for r in db.execute("SELECT * FROM guests WHERE thread = ? ORDER BY invited_at, session", (tid,))]
 
     @staticmethod
@@ -1145,17 +1174,61 @@ class ThreadStore:
             self._check_invite(db, row, actor, guest)
             return self._view(db, row)
 
-    def invite(self, actor: str, tid: str, guest) -> dict:
+    def invite(self, actor: str, tid: str, guest, *, brief=None, preset=None) -> dict:
         """Make session ``guest`` a guest of thread ``tid``: the user or the
-        owner may. ``added`` is false when it already was one."""
+        owner may. ``added`` is false when it already was one.
+
+        ``brief``/``preset`` (claunch-c6uni) set the guest's role; both empty
+        is the reviewer role. Inviting a session that already is a guest
+        changes nothing -- its brief is rewritten with :meth:`set_guest_brief`,
+        which tells the guest."""
         guest = str(guest or "").strip()
+        try:
+            text, pid = guest_brief.normalise(brief, preset)
+        except guest_brief.BriefError as exc:
+            raise ThreadError(str(exc)) from None
         with self._write() as db:
             row = self._row(db, tid)
             added = self._check_invite(db, row, actor, guest)
             if added:
-                db.execute("INSERT INTO guests (thread, session, invited_by, invited_at) VALUES (?,?,?,?)",
-                           (tid, guest, _author(actor) if actor == USER else actor, _now()))
+                by, now = (_author(actor) if actor == USER else actor), _now()
+                db.execute("INSERT INTO guests (thread, session, invited_by, invited_at, brief, preset,"
+                           " brief_by, brief_at) VALUES (?,?,?,?,?,?,?,?)",
+                           (tid, guest, by, now, text, pid, by if (text or pid) else "", now if (text or pid) else ""))
             return {"thread": self._view(db, row), "guest": guest, "added": added}
+
+    def set_guest_brief(self, actor: str, tid: str, guest, *, brief=None, preset=None) -> dict:
+        """Rewrite guest ``guest``'s role brief in thread ``tid``
+        (claunch-c6uni): the user or the owner may; the guest may not set
+        its own. ``changed`` is false when the brief and preset are the same
+        as before. ``previous`` is what it was, for the notice."""
+        guest = str(guest or "").strip()
+        try:
+            text, pid = guest_brief.normalise(brief, preset)
+        except guest_brief.BriefError as exc:
+            raise ThreadError(str(exc)) from None
+        with self._write() as db:
+            row = self._row(db, tid)
+            self._may(row, actor)
+            g = self._guest_row(db, tid, guest)
+            if g is None:
+                raise NotFound(f"{guest or '(nobody)'} is not a guest of thread {tid}")
+            previous = _brief_fields(g)
+            changed = (g["brief"] or "") != text or (g["preset"] or "") != pid
+            if changed:
+                db.execute("UPDATE guests SET brief = ?, preset = ?, brief_by = ?, brief_at = ?"
+                           " WHERE thread = ? AND session = ?",
+                           (text, pid, _author(actor) if actor == USER else actor, _now(), tid, guest))
+            current = _brief_fields(self._guest_row(db, tid, guest))
+            return {"thread": self._view(db, row), "guest": guest, "changed": changed,
+                    "brief": current, "previous": previous}
+
+    def brief_of(self, tid: str, guest: str) -> Optional[dict]:
+        """Guest ``guest``'s brief fields in thread ``tid`` (None when it is
+        no guest there)."""
+        with self._connect() as db:
+            g = self._guest_row(db, str(tid or ""), str(guest or ""))
+            return _brief_fields(g) if g is not None else None
 
     def uninvite(self, actor: str, tid: str, guest) -> dict:
         """Remove guest ``guest`` from thread ``tid``: the user, the owner,
@@ -1469,7 +1542,8 @@ class ThreadStore:
         invited it, when, how far it has read, how many messages of the
         others it has not (``unread``) and how many of those the owner wrote
         (``owner_unread``, claunch-p9wes.1)."""
-        sql = ("SELECT t.*, g.invited_by AS g_by, g.invited_at AS g_at, g.read_seq AS g_read"
+        sql = ("SELECT t.*, g.invited_by AS g_by, g.invited_at AS g_at, g.read_seq AS g_read,"
+               " g.brief AS brief, g.preset AS preset, g.brief_by AS brief_by, g.brief_at AS brief_at"
                " FROM guests g JOIN threads t ON t.id = g.thread WHERE g.session = ?")
         if not closed:
             sql += " AND t.status = 'open'"
@@ -1483,7 +1557,7 @@ class ThreadStore:
                 "SELECT COUNT(*) FROM messages WHERE thread = ? AND seq > ? AND author = 'agent'",
                 (r["id"], r["g_read"])).fetchone()[0]
             t["guest"] = {"invited_by": r["g_by"], "invited_at": r["g_at"], "read_seq": r["g_read"],
-                          "unread": int(unread), "owner_unread": int(owner_unread)}
+                          "unread": int(unread), "owner_unread": int(owner_unread), **_brief_fields(r)}
             out.append(t)
         return out
 

@@ -79,8 +79,12 @@
 
    Guests (claunch-p9wes): "게스트 초대" in the conversation head opens a box
    for a session name; 초대 posts {guest} to /api/threads/<id>/guests, and
-   each guest is a chip whose × posts to .../guests/<name>/remove. A guest
-   reviews and advises only; its messages show under its own name. The
+   each guest is a chip whose × posts to .../guests/<name>/remove. A guest's
+   role is its brief (claunch-c6uni): the box offers the daemon's presets
+   (GET /api/threads/guest-presets) and the words they fill, which the
+   person may rewrite; each chip shows the role and opens the same editor,
+   whose 저장 posts .../guests/<name>/brief and the daemon tells the guest.
+   Its messages show under its own name. The
    threads another session invited this one into (`guest_threads` of the
    list) are listed apart, under 「초대된 쓰레드」, each with the session it
    belongs to; choosing one opens it like any other thread.
@@ -141,6 +145,8 @@ function ThreadsPaneModule(deps) {
   let quotedFrom = null;
   let renaming = "";         // the thread whose title is being edited
   let inviting = "";         // the thread whose guest box is open
+  let briefing = "";         // "<thread>\u0000<guest>": the guest whose role editor is open (claunch-c6uni)
+  const briefDrafts = new Map(); // INVITE or briefing key -> {preset, text}: the role being written
   let notice = "";
   // {kind, who, text, extra?}: a hold note kept against the session's live
   // hold instead of the post's one-time answer (claunch-pb2gk). It follows
@@ -768,6 +774,70 @@ function ThreadsPaneModule(deps) {
     if (host && inviting) { drawn.main = ""; render(); }
   }
 
+  /* The guest role presets (claunch-c6uni): GET /api/threads/guest-presets,
+     read once per page. null until asked, [] when it failed or the pane
+     shows another daemon's member (roles are not set across daemons). */
+  let guestPresets = null;
+  async function loadGuestPresets() {
+    if (!api || remote) { guestPresets = []; return; }
+    guestPresets = [];
+    try {
+      const resp = await api("/api/threads/guest-presets");
+      const doc = await resp.json().catch(() => ({}));
+      guestPresets = (resp.ok && doc.presets) || [];
+    } catch { guestPresets = []; }
+    if (host && (inviting || briefing)) { drawn.main = ""; render(); }
+  }
+
+  /* A preset's words as the guest reads them, the owner named. */
+  function presetText(pid, owner, list = guestPresets) {
+    const p = (list || []).find((x) => x && x.id === pid);
+    return p && p.text ? p.text.split("{owner}").join(owner || "the owner") : "";
+  }
+
+  /* What a role editor posts: nothing for the reviewer preset in its own
+     words (the default role, stored as no brief), the preset alone while
+     its words are the preset's own, `custom` with the words once they were
+     changed, and nothing when both are empty. */
+  function briefBody(draft, owner, list = guestPresets) {
+    const pid = (draft && draft.preset) || "";
+    const text = ((draft && draft.text) || "").trim();
+    const own = presetText(pid, owner, list).trim();
+    if (pid && pid !== "custom" && (!text || text === own)) return pid === "reviewer" ? {} : {preset: pid};
+    if (!text) return {};
+    return {preset: "custom", brief: text};
+  }
+
+  /* The role editor under the invite box or a guest chip: a preset select
+     and the brief it fills, which the person may rewrite. */
+  function briefEditor(key, owner) {
+    if (guestPresets === null) loadGuestPresets();
+    const draft = briefDrafts.get(key) || {preset: "reviewer", text: presetText("reviewer", owner)};
+    if (!briefDrafts.has(key)) briefDrafts.set(key, draft);
+    const wrap = node("div", "th-brief");
+    const sel = node("select", "th-brief-preset");
+    sel.title = "게스트의 역할 프리셋 — 고르면 아래 지시문이 그 문구로 바뀌고, 문구는 고칠 수 있습니다";
+    for (const p of guestPresets || []) {
+      const o = node("option", "", p.label);
+      o.value = p.id;
+      o.title = p.summary || "";
+      if (p.id === draft.preset) o.selected = true;
+      sel.append(o);
+    }
+    const area = node("textarea", "th-brief-text");
+    area.rows = 4;
+    area.placeholder = "게스트에게 줄 역할 지시문 (비우면 기본 역할: 리뷰·조언)";
+    area.value = draft.text || "";
+    sel.addEventListener("change", () => {
+      draft.preset = sel.value;
+      if (sel.value !== "custom") draft.text = presetText(sel.value, owner);
+      area.value = draft.text || "";
+    });
+    area.addEventListener("input", () => { draft.text = area.value; });
+    wrap.append(sel, area);
+    return wrap;
+  }
+
   /* A local /api/threads path as the remote-shadow route that serves it,
      or null when the action does not cross to another daemon. */
   function remotePath(path, body) {
@@ -1255,14 +1325,16 @@ function ThreadsPaneModule(deps) {
   const RENAME = "\u0000rename";   // drafts key of the title being edited
   const INVITE = "\u0000invite";   // drafts key of the guest being invited
 
-  function invite(tid, guest) {
-    if (!guest) { inviting = ""; drafts.delete(INVITE); render(); return undefined; }
+  function invite(tid, guest, owner = "") {
+    if (!guest) { inviting = ""; drafts.delete(INVITE); briefDrafts.delete(INVITE); render(); return undefined; }
     // The box lets go of the focus, so the redraw after the answer is not
     // held back for a box that is still being typed in.
     if (typeof document !== "undefined" && document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    // The role written in the box (claunch-c6uni); none is the reviewer role.
+    const role = briefBody(briefDrafts.get(INVITE), owner);
     return once(INVITE, () => act(async () => {
-      const res = await request(`/api/threads/${encodeURIComponent(tid)}/guests`, {guest});
-      if (inviting === tid) { inviting = ""; drafts.delete(INVITE); }
+      const res = await request(`/api/threads/${encodeURIComponent(tid)}/guests`, {guest, ...role});
+      if (inviting === tid) { inviting = ""; drafts.delete(INVITE); briefDrafts.delete(INVITE); }
       notice = res.added === false ? `${guest}는 이미 이 쓰레드의 게스트입니다.` : deliveryNotice(res, guest);
     }));
   }
@@ -1281,6 +1353,22 @@ function ThreadsPaneModule(deps) {
       if (c && !taken.has(c)) { out.push(["child", c]); taken.add(c); }
     }
     return out;
+  }
+
+  /* Rewrite a guest's role (claunch-c6uni): the daemon types the new brief
+     into the guest, and into the owner as one block since the person made
+     the change. */
+  function saveBrief(tid, guest, owner) {
+    const key = `${tid}\u0000${guest}`;
+    const role = briefBody(briefDrafts.get(key), owner);
+    if (typeof document !== "undefined" && document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    return once(key, () => act(async () => {
+      const res = await request(`/api/threads/${encodeURIComponent(tid)}/guests/${encodeURIComponent(guest)}/brief`, role);
+      if (briefing === key) { briefing = ""; briefDrafts.delete(key); }
+      notice = res.changed === false ? `${guest}의 역할은 그대로입니다.`
+        : res.delivered === false ? `${guest}의 역할을 바꿨지만 그 세션에 알리지 못했습니다. 세션이 다시 열리면 thread_list에서 새 역할을 읽습니다.`
+        : `${guest}의 역할을 바꾸고 그 세션에 알렸습니다.`;
+    }));
   }
 
   function uninvite(tid, guest) {
@@ -2862,7 +2950,7 @@ function ThreadsPaneModule(deps) {
     if (guestOf.length) {
       const sec = node("div", "th-guest-sec");
       sec.append(node("h4", "th-guest-head", `초대된 쓰레드 ${guestOf.length}`));
-      sec.append(node("p", "th-guest-note", "다른 세션이 이 세션을 게스트(리뷰·조언)로 초대한 쓰레드입니다."));
+      sec.append(node("p", "th-guest-note", "다른 세션이 이 세션을 게스트로 초대한 쓰레드입니다. 역할은 각 쓰레드의 지시문을 따릅니다."));
       sec.append(listOf(guestOf, fresh, true));
       side.append(sec);
     }
@@ -3064,13 +3152,37 @@ function ThreadsPaneModule(deps) {
       // reader sees whose thread this is before the sessions it invited, and
       // each name is a button that writes its mention into the composer.
       if (t.session) guests.append(partyName(main, t.session, false));
-      if (t.session !== name) guests.append(node("span", "th-guest-role", `${t.session}의 쓰레드 · ${name}는 게스트(리뷰·조언)`));
+      if (t.session !== name) {
+        const me = (t.guests || []).find((g) => g && g.session === name);
+        const role = node("span", "th-guest-role", `${t.session}의 쓰레드 · ${name}는 게스트(${(me && me.role) || "리뷰·조언"})`);
+        if (me && me.brief) role.title = me.brief;
+        guests.append(role);
+      }
+      let editing = null;   // the guest whose role editor is open in this thread
       for (const g of t.guests || []) {
         const chip = node("span", "th-guest-chip");
         const mark = guestMark(tags.get(g.session));
         if (mark) chip.append(mark);
         chip.append(partyName(main, g.session, true));
         chip.title = `게스트 · ${g.invited_by === "user" ? "사용자가" : g.invited_by + "가"} 초대`;
+        // Its role (claunch-c6uni): the preset's name, the brief on hover,
+        // and a click opens the editor that rewrites it.
+        const roleKey = `${t.id}\u0000${g.session}`;
+        const rb = node("button", "th-guest-role-btn", g.role || "리뷰·조언");
+        rb.type = "button";
+        rb.title = (g.brief ? g.brief + "\n\n" : "기본 역할(리뷰·조언)\n\n") + "눌러서 이 게스트의 역할 지시문을 바꿉니다 — 바꾸면 게스트 세션에 새 지시문이 전달됩니다";
+        rb.disabled = !!remote;
+        rb.addEventListener("click", () => {
+          if (briefing === roleKey) { briefing = ""; briefDrafts.delete(roleKey); }
+          else {
+            briefing = roleKey;
+            const pid = g.preset || "reviewer";
+            briefDrafts.set(roleKey, {preset: pid, text: g.brief ? g.brief.split("{owner}").join(t.session) : presetText(pid, t.session)});
+          }
+          render();
+        });
+        chip.append(rb);
+        if (briefing === roleKey) editing = g;
         const x = node("button", "th-guest-x", "×");
         x.type = "button";
         x.title = `${g.session}를 게스트에서 뺍니다`;
@@ -3078,6 +3190,20 @@ function ThreadsPaneModule(deps) {
         x.addEventListener("click", () => uninvite(t.id, g.session));
         chip.append(x);
         guests.append(chip);
+      }
+      if (editing) {
+        const key = `${t.id}\u0000${editing.session}`;
+        const row = node("div", "th-brief-row");
+        row.append(node("span", "th-brief-head", `${editing.session}의 역할`), briefEditor(key, t.session));
+        const save = node("button", "term-btn th-brief-save", inflight.has(key) ? "저장 중…" : "역할 저장");
+        save.type = "button";
+        save.disabled = inflight.has(key);
+        save.addEventListener("click", () => saveBrief(t.id, editing.session, t.session));
+        const cancel = node("button", "term-btn th-brief-cancel", "취소");
+        cancel.type = "button";
+        cancel.addEventListener("click", () => { briefing = ""; briefDrafts.delete(key); render(); });
+        row.append(save, cancel);
+        guests.append(row);
       }
       if (inviting === t.id) {
         const box = node("input", "th-invite-input");
@@ -3095,7 +3221,7 @@ function ThreadsPaneModule(deps) {
         if (remoteCands === null) loadRemoteCands();
         box.value = drafts.get(INVITE) || "";
         box.addEventListener("input", () => drafts.set(INVITE, box.value));
-        const go = () => invite(t.id, box.value.trim());
+        const go = () => invite(t.id, box.value.trim(), t.session);
         box.addEventListener("keydown", (e) => {
           if (sendKey(e)) { e.preventDefault(); go(); }
           else if (e.key === "Escape") { e.preventDefault(); inviting = ""; drafts.delete(INVITE); render(); }
@@ -3105,6 +3231,9 @@ function ThreadsPaneModule(deps) {
         ok.disabled = inflight.has(INVITE);
         ok.addEventListener("click", go);
         guests.append(box, ok, cands);
+        // The guest's role (claunch-c6uni): a preset and its editable words.
+        // Not offered for another daemon's member -- roles stay on this one.
+        if (!remote) guests.append(briefEditor(INVITE, t.session));
         // The owner's parent and children, one click each (claunch-y8fxa).
         for (const [rel, who] of kinCandidates(t)) {
           const b = node("button", "term-btn th-kin-invite", `${rel === "parent" ? "부모" : "자식"} · ${who}`);
@@ -3112,7 +3241,7 @@ function ThreadsPaneModule(deps) {
           b.dataset.session = who;
           b.title = `${t.session}의 ${rel === "parent" ? "부모" : "자식"} 세션 ${who}를 게스트로 초대합니다`;
           b.disabled = inflight.has(INVITE);
-          b.addEventListener("click", () => invite(t.id, who));
+          b.addEventListener("click", () => invite(t.id, who, t.session));
           guests.append(b);
         }
         setTimeout(() => box.focus(), 0);
@@ -3351,6 +3480,10 @@ function ThreadsPaneModule(deps) {
     const mainSig = JSON.stringify(convo ? [convo.id, t.title, t.status, !!t.muted, t.links || [], t.guests || [],
                                             inviting === convo.id, inflight.has(INVITE), convo.messages.length,
                                             inviting === convo.id ? kinCandidates(t) : null,
+                                            // the open role editor and the presets it lists (claunch-c6uni)
+                                            briefing.startsWith(convo.id + "\u0000") ? briefing : "",
+                                            briefing ? inflight.has(briefing) : false,
+                                            (guestPresets || []).length,
                                             entrySig(convo.messages),
                                             askInflightSig(convo),
                                             inflight.has(convo.id), pending.get(convo.id) || null,
@@ -3563,7 +3696,7 @@ function ThreadsPaneModule(deps) {
     render();
   }
 
-  return {mount, unmount, remotePath: (path, body, where) => { const was = remote; remote = where; try { return remotePath(path, body); } finally { remote = was; } }, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
+  return {mount, unmount, remotePath: (path, body, where) => { const was = remote; remote = where; try { return remotePath(path, body); } finally { remote = was; } }, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, presetText, briefBody, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
           imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY,
           GATE_FOLD_KEY, gateSettled, gateFoldedOnArrival, gateFoldSet, gateFoldRemember, askControls};
 }
