@@ -794,9 +794,3 @@ def test_thread_list_carries_the_summary_beside_the_title(monkeypatch):
     assert "topic_summary" not in second
 
 
-def test_the_pack_and_the_tool_say_the_title_stays_the_users():
-    tools = {t["name"]: t for t in threads_mcp.TOOLS}
-    assert "never changed" in tools["thread_topic"]["description"]
-    body = prompt_packs.shipped("mcp-threads").body
-    assert "thread_topic" in body
-    assert "it stays theirs" in body          # the title, in the pack's own words

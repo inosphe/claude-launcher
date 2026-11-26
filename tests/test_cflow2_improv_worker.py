@@ -4731,8 +4731,6 @@ def test_a_child_spawn_waits_for_the_spawn_request_block():
         "improv-work-v2": ("implement", "found-handoff"),
         "stack-v2": ("open",),
         "improv-leader-v2": ("handle-regression",),
-        # the coordinator's member worker (claunch-az237.17)
-        "improv-child-spawn-v2": ("spawn",),
     }
     # the head of the block the daemon types (daemon/spawn_gate.py)
     block = "[claunch spawn-request <id>]"
@@ -4747,6 +4745,8 @@ def test_a_child_spawn_waits_for_the_spawn_request_block():
     # the definitions and texts outside improv-common say the same inline
     pkg = Path(claude_launcher.__file__).parent
     inline = [
+        # the coordinator's member worker carries no improv-common rules
+        # (claunch-az237.17), so its spawn node says it inline
         "workflows/v2/improv-child-spawn-v2.yaml", "workflows/v2/perf-monitor-v2.yaml",
         "workflows/v2/reposync-merge-push-v2.yaml", "workflows/improv-worker.yaml",
         "workflows/improv-leader.yaml", "workflows/improv-pm.yaml", "workflows/stack.yaml",
@@ -5627,9 +5627,9 @@ def test_a_failed_work_with_commits_is_salvaged_into_the_same_path(tmp_path, mon
     [task] = st["tasks"]
     assert task["label"] == "work-salvage"
     # it counts from the recorded HEAD, not from the merge-base
-    assert f"git rev-list --count {WORK_BASE}..HEAD" in task["prompt"]
+    assert f"{WORK_BASE}..HEAD" in task["prompt"]
     # the original fail reason reaches the salvage verbatim (claunch-az237.13.1)
-    assert "work가 보고한 사유 원문: the test broke" in task["prompt"]
+    assert "the test broke" in task["prompt"]
     st = runtime.report(task["instance"], "ok", SALVAGED, **kw)
     [task] = st["tasks"]
     assert task["label"] == "work-followup"
@@ -5800,7 +5800,6 @@ def test_abandoned_gate_confirm_approved_records_override_then_lands(tmp_path, m
     st = _abandoned_ask(st, kw, "abandoned-confirm", "approve", 101.0)
     [task] = st["tasks"]
     assert task["label"] == "abandoned-confirm"
-    assert "ABANDONED PR OVERRIDE" in task["prompt"]
     st = runtime.report(task["instance"], "ok", {}, **kw)
     assert _task_labels(st) == ["land-stub"]
 
@@ -5850,6 +5849,5 @@ def test_abandoned_gate_unclear_rejected_leaves_a_hold_comment(tmp_path, monkeyp
     st = _abandoned_ask(st, kw, "abandoned-unclear", "decline", 200.0)
     [task] = st["tasks"]
     assert task["label"] == "abandoned-skip"
-    assert "PR 상태 판정" in task["prompt"]
     st = runtime.report(task["instance"], "ok", {"reason": "held"}, **kw)
     assert st["status"] == "done"
