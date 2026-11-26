@@ -328,26 +328,29 @@ class RagClient:
                     meter: Optional[Callable[..., None]] = None) -> Any:
         started = time.monotonic()
 
-        def done(data=None, error: str = "") -> None:
+        async def done(data=None, error: str = "") -> None:
+            # The ledger write is a file append: in a worker thread, awaited so
+            # the lines land in the order the requests finished (claunch-0ephi.4).
             if meter is not None:
-                meter(usage=(data.get("usage") if isinstance(data, dict) else None),
-                      ok=not error, error=error, seconds=time.monotonic() - started)
+                await asyncio.to_thread(
+                    meter, usage=(data.get("usage") if isinstance(data, dict) else None),
+                    ok=not error, error=error, seconds=time.monotonic() - started)
 
         try:
             async with http.post(self.base + path, json=body) as resp:
                 if resp.status != 200:
                     snippet = (await resp.text())[:300]
-                    done(error=f"HTTP {resp.status}")
+                    await done(error=f"HTTP {resp.status}")
                     raise RagError(f"rag endpoint answered {resp.status} on {path}: {snippet}")
                 try:
                     data = await resp.json(content_type=None)
                 except ValueError as exc:
-                    done(error="response is not JSON")
+                    await done(error="response is not JSON")
                     raise RagError(f"rag response on {path} is not JSON: {exc}") from exc
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            done(error=type(exc).__name__)
+            await done(error=type(exc).__name__)
             raise RagError(f"rag call failed on {path}: {exc}") from exc
-        done(data)
+        await done(data)
         return data
 
     def _meter(self, feature: str, model: str, purpose: str,
@@ -1565,6 +1568,8 @@ class RagService:
         #: The last selection written to ``active.json`` -- compared to skip
         #: rewriting a file whose content already matches.
         self._active_recorded: Optional[dict] = None
+        #: Serialises :meth:`_record_active`, which runs in worker threads.
+        self._active_lock = threading.Lock()
         #: Set by :meth:`shutdown`; a hook that fires after it (a late board
         #: write) must not start a consumer on a loop that is closing.
         self._closed = False
@@ -1629,7 +1634,8 @@ class RagService:
         dims = int(cfg.get("dimensions") or 0)
         signature = content_hash(str(cfg.get("base_url") or ""), model, str(dims))
         self._roots[key] = root
-        self._record_active(cfg)
+        # A file read and an atomic write: off the loop (claunch-0ephi.4).
+        await asyncio.to_thread(self._record_active, cfg)
         while True:
             index = self._indexes.get(key)
             if _index_fits(index, model, dims, signature, store_key):
@@ -1705,6 +1711,10 @@ class RagService:
         """
         if not store.rag_configured(cfg):
             return
+        with self._active_lock:
+            self._write_active(cfg)
+
+    def _write_active(self, cfg: dict) -> None:
         record = {
             "model_key": str(cfg.get("model_key") or ""),
             "db": str(cfg.get("db") or ""),
@@ -1827,7 +1837,7 @@ class RagService:
         if self.board is None or not cwd:
             return None
         root = await self.board.root_for(cwd)
-        if root is None or not self.board.has_board(root):
+        if root is None or not await self.board.has_board_async(root):
             return None
         return root
 
