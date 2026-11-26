@@ -10,12 +10,15 @@ check run here against a table; one real process path is measured in
 from __future__ import annotations
 
 import os
+import shutil
 import signal
+import subprocess
+import time
+from pathlib import Path
 
 import pytest
 
 import _proc_tree
-from claude_launcher.daemon import bd_serve
 
 posix_only = pytest.mark.skipif(os.name == "nt", reason="process groups are POSIX")
 
@@ -114,47 +117,40 @@ def test_the_mark_names_session_worker_and_pid(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# the real serve's argv[0] (bd_serve.TEST_BINARY_ENV)
+# the real serve's argv[0]: a marked wrapper first on PATH (tests only)
 # --------------------------------------------------------------------------- #
-ARGV = ["bd", "serve", "--addr", "127.0.0.1:0"]
+def test_the_wrapper_runs_the_real_binary_with_the_marked_argv0(tmp_path):
+    """One process: a stand-in ``real`` binary named ``bd`` (``sleep``),
+    found on PATH through the wrapper, shows the marked path as argv[0] in
+    the same pid; the base name the reaper compares stays ``bd``."""
+    sleep = shutil.which("sleep")
+    if sleep is None or os.name == "nt" or shutil.which("bash") is None:
+        pytest.skip("needs sleep and bash")
+    real = tmp_path / "real" / "bd"
+    real.parent.mkdir()
+    real.symlink_to(sleep)
+    wrapper = _proc_tree.write_marked_wrapper(tmp_path / "marks", real)
+    env = {**os.environ, "PATH": f"{wrapper.parent}{os.pathsep}{os.environ['PATH']}"}
+    proc = subprocess.Popen(["bd", "30"], env=env, stdin=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 5
+        argv = []
+        while time.monotonic() < deadline:
+            raw = Path(f"/proc/{proc.pid}/cmdline").read_bytes()
+            argv = [a for a in raw.decode().split("\0") if a]
+            if argv[:1] == [str(wrapper)]:
+                break
+            time.sleep(0.02)
+        assert argv == [str(wrapper), "30"], argv
+        assert wrapper.parent.name == _proc_tree.SERVE_MARK
+        assert os.path.basename(argv[0]) == "bd"
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
-def test_unset_leaves_the_production_argv(monkeypatch):
-    monkeypatch.delenv(bd_serve.TEST_BINARY_ENV, raising=False)
-    assert bd_serve.argv_with_test_mark(list(ARGV)) == ARGV
-
-
-def test_set_puts_the_marked_path_in_argv0(monkeypatch, tmp_path):
-    marked = str(tmp_path / "claunch-test-s1-gw0-42" / "bd")
-    monkeypatch.setenv(bd_serve.TEST_BINARY_ENV, marked)
-    assert bd_serve.argv_with_test_mark(list(ARGV)) == [marked, *ARGV[1:]]
-
-
-@pytest.mark.parametrize("argv0", ["/opt/fake/bin/bd", "bd-other"])
-def test_a_path_or_another_name_is_kept(monkeypatch, tmp_path, argv0):
-    monkeypatch.setenv(bd_serve.TEST_BINARY_ENV, str(tmp_path / "m" / "bd"))
-    assert bd_serve.argv_with_test_mark([argv0, "serve"]) == [argv0, "serve"]
-
-
-def test_the_spawn_runs_the_marked_argv(monkeypatch, tmp_path):
-    marked = str(tmp_path / "claunch-test-x" / "bd")
-    monkeypatch.setenv(bd_serve.TEST_BINARY_ENV, marked)
-    seen = []
-    monkeypatch.setattr(bd_serve.subprocess, "Popen",
-                        lambda argv, **kw: seen.append(argv) or object())
-    bd_serve._popen_serve(list(ARGV), str(tmp_path), {})
-    assert seen == [[marked, *ARGV[1:]]]
-
-
-def test_the_marked_serve_still_passes_the_name_check():
-    """The reaper compares base names; the marked path's is ``bd``."""
-    assert os.path.basename("/x/claunch-test-s1-gw0-42/bd") == "bd"
-
-
-def test_conftest_exports_the_marked_link_when_bd_is_installed(marked_bd_serve_binary):
-    if marked_bd_serve_binary is None:
-        pytest.skip("no bd on PATH, or no symlinks here")
-    assert os.environ[bd_serve.TEST_BINARY_ENV] == str(marked_bd_serve_binary)
-    assert marked_bd_serve_binary.name == "bd"
-    assert marked_bd_serve_binary.parent.name == _proc_tree.SERVE_MARK
-    assert os.path.realpath(marked_bd_serve_binary) != str(marked_bd_serve_binary)
+def test_the_fixture_puts_the_wrapper_first_on_path(marked_bd_on_path):
+    assert shutil.which("bd") == str(marked_bd_on_path)
+    assert marked_bd_on_path.parent.name == _proc_tree.SERVE_MARK
+    out = subprocess.run(["bd", "version"], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0 and "bd version" in out.stdout

@@ -813,40 +813,29 @@ def repo_history_guard(pytestconfig):
         guard.uninstall()
 
 
-@pytest.fixture(scope="session", autouse=True)
-def marked_bd_serve_binary(tmp_path_factory):
-    """Every real ``bd serve`` a test daemon starts names this test run.
 
-    ``bd_serve.TEST_BINARY_ENV`` points the daemon's spawn at
-    ``<basetemp>/claunch-test-<session>-<worker>-<pid>/bd``, a link to the
-    real ``bd``, so the serve's argv[0] carries the mark (claunch-4d3qx: pid
-    12371 and eleven unrecorded serves were found on 2026-11-26 with nothing
-    on their command lines to say who started them). Set in ``os.environ``
-    for the whole session so a daemon subprocess inherits it. No ``bd`` on
-    PATH, or no symlinks (Windows without the privilege): nothing is set and
-    the spawn runs ``bd`` as before.
+@pytest.fixture
+def marked_bd_on_path(tmp_path, monkeypatch):
+    """Put a marked ``bd`` first on PATH, for a test that starts a REAL serve.
+
+    Opt-in, not autouse (s7445-f, claunch-j27nu P1): every ``bd`` call under
+    it passes through one ``exec``, and only a fixture that starts a real
+    ``bd serve`` needs its command line to name the run. The wrapper
+    (``_proc_tree.write_marked_wrapper``) re-executes the real binary in the
+    same pid with argv[0] set to ``<tmp>/<SERVE_MARK>/bd``, so ``ps`` alone
+    tells a serve this test left from a daemon's (claunch-4d3qx). The real
+    ``bd`` refuses an unknown flag, which is why the mark is a path. A child
+    process inherits the PATH, so a test daemon's serve is marked too.
+    Yields the wrapper's path, or skips without ``bd`` or ``bash``.
     """
     import _proc_tree
 
     real = shutil.which("bd")
     if real is None or os.name == "nt":
-        yield None
-        return
-    link_dir = tmp_path_factory.getbasetemp() / _proc_tree.SERVE_MARK
-    link_dir.mkdir(parents=True, exist_ok=True)
-    link = link_dir / "bd"
+        pytest.skip("no bd on PATH")
     try:
-        if not link.exists():
-            link.symlink_to(os.path.realpath(real))
-    except OSError:
-        yield None
-        return
-    previous = os.environ.get(beads_serve.TEST_BINARY_ENV)
-    os.environ[beads_serve.TEST_BINARY_ENV] = str(link)
-    try:
-        yield link
-    finally:
-        if previous is None:
-            os.environ.pop(beads_serve.TEST_BINARY_ENV, None)
-        else:
-            os.environ[beads_serve.TEST_BINARY_ENV] = previous
+        wrapper = _proc_tree.write_marked_wrapper(tmp_path, os.path.realpath(real))
+    except FileNotFoundError as exc:
+        pytest.skip(str(exc))
+    monkeypatch.setenv("PATH", f"{wrapper.parent}{os.pathsep}{os.environ.get('PATH', '')}")
+    yield wrapper

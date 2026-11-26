@@ -34,6 +34,8 @@ from __future__ import annotations
 
 import atexit
 import os
+import shlex
+import shutil
 import signal
 import subprocess
 import time
@@ -45,7 +47,7 @@ TERM_GRACE = 5.0
 #: The flag the fake ``bd`` takes on its command line. The real ``bd`` refuses
 #: an unknown flag (measured, 1.3.4: ``Error: unknown flag: --claunch-test``),
 #: so a real serve carries the mark in its argv[0] path instead
-#: (``bd_serve.TEST_BINARY_ENV``).
+#: (:func:`write_marked_wrapper`, conftest's ``marked_bd_on_path``).
 MARK_FLAG = "--claunch-test"
 
 
@@ -57,6 +59,24 @@ def _serve_mark() -> str:
 
 #: This pytest process's mark: session, xdist worker and pid.
 SERVE_MARK = _serve_mark()
+
+
+def write_marked_wrapper(where, real) -> Path:
+    """``<where>/<SERVE_MARK>/bd``: a script that becomes ``real`` in the same
+    pid with argv[0] set to its own (marked) path.
+
+    Nothing but ``exec -a``: the kernel hands the interpreter the script's
+    full path as ``$0``, so a ``bd`` found on PATH shows that path on its
+    command line. ``exec -a`` is bash's (dash has none), hence bash.
+    """
+    bash = shutil.which("bash")
+    if bash is None:
+        raise FileNotFoundError("no bash for the marked bd wrapper")
+    path = Path(where) / SERVE_MARK / os.path.basename(real)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'#!{bash}\nexec -a "$0" {shlex.quote(str(real))} "$@"\n')
+    path.chmod(0o755)
+    return path
 
 
 def proc_stat(pid):
