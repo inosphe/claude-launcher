@@ -775,6 +775,7 @@ CHECKS = [
         "ptyhostsetting_check.js",
         "testoutputdir_check.js",
         "looplagsetting_check.js",
+        "bgrendersetting_check.js",
         # the reminder/reply reduction and compaction card (claunch-2ybw3.9)
         "reducesettings_check.js",
         # the mesh delivery strategies editor (claunch-2ybw3.12)

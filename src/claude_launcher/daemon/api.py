@@ -1425,6 +1425,8 @@ def build_app(
     r.add_delete("/api/planner-token", h_planner_token_clear)
     r.add_get("/api/loop-lag-setting", h_loop_lag_setting_get)
     r.add_put("/api/loop-lag-setting", h_loop_lag_setting_set)
+    r.add_get("/api/background-render-setting", h_background_render_setting_get)
+    r.add_put("/api/background-render-setting", h_background_render_setting_set)
     # How long a browser login lasts (daemon/web_login_lifetime_days,
     # claunch-vagw7). Read live; the login screen reads the same answer from
     # /api/health, which needs no credential.
@@ -6888,6 +6890,97 @@ async def h_loop_lag_setting_set(request: web.Request) -> web.Response:
     try:
         store.update(_mutate)
         return json_response(_loop_lag_setting_state(request.app))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+def _background_render_setting_state(app: web.Application) -> dict:
+    """``daemon.background_render_budget_kib`` / ``background_render_delay``
+    as saved, their defaults, and what this daemon is rendering with now.
+    ``enabled`` is False for a budget of 0 (background rendering off)."""
+    cfg = store.daemon_config()
+    defaults = {
+        "budget_kib": float(store.DAEMON_DEFAULTS["background_render_budget_kib"]),
+        "delay": float(store.DAEMON_DEFAULTS["background_render_delay"]),
+    }
+
+    def _num(key: str, fallback: float) -> float:
+        try:
+            value = float(cfg.get(key, fallback))
+        except (TypeError, ValueError):
+            return fallback
+        return value if math.isfinite(value) and value >= 0 else fallback
+
+    manager = app.get("manager")
+    running = None
+    if manager is not None:
+        running = {
+            "budget_kib": manager.render_budget.rate / 1024.0,
+            "delay": float(manager.background_render_delay),
+            "enabled": bool(manager.render_budget.enabled),
+        }
+    budget = _num("background_render_budget_kib", defaults["budget_kib"])
+    return {
+        "budget_kib": budget,
+        "delay": _num("background_render_delay", defaults["delay"]),
+        "enabled": budget > 0,
+        "defaults": defaults,
+        "running": running,
+    }
+
+
+async def h_background_render_setting_get(request: web.Request) -> web.Response:
+    """The background render settings (see the state function). Unlike the
+    loop-lag settings these apply live: ``running`` follows a saved change
+    at once."""
+    try:
+        return json_response(_background_render_setting_state(request.app))
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_background_render_setting_set(request: web.Request) -> web.Response:
+    """Set either field (``{"budget_kib": number >= 0, "delay": number >= 0}``).
+
+    ``budget_kib`` is the ceiling on the sum of rendering done for sessions
+    nobody is attached to, in KiB per second; 0 switches background
+    rendering off (attached sessions are unaffected and a viewer that
+    arrives gets the parked output rendered). Saved to the config file and
+    applied to the running daemon without a restart."""
+    body = await _json_body(request)
+    fields = {}
+    for name, key in (("budget_kib", "background_render_budget_kib"), ("delay", "background_render_delay")):
+        if name not in body:
+            continue
+        value = body.get(name)
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or value < 0
+        ):
+            return json_error(400, f"'{name}' must be a number >= 0")
+        fields[key] = float(value)
+    if not fields:
+        return json_error(400, "give 'budget_kib' or 'delay'")
+
+    def _mutate(doc: dict) -> None:
+        block = doc.get("daemon")
+        if not isinstance(block, dict):
+            block = {}
+            doc["daemon"] = block
+        block.update(fields)
+
+    try:
+        store.update(_mutate)
+        state = _background_render_setting_state(request.app)
+        manager = request.app.get("manager")
+        if manager is not None:
+            manager.apply_background_render(
+                delay=state["delay"], budget_kib=state["budget_kib"]
+            )
+            state = _background_render_setting_state(request.app)
+        return json_response(state)
     except store.StoreError as exc:
         return json_error(500, str(exc))
 

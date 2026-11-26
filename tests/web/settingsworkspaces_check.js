@@ -60,7 +60,7 @@ const CARDS = [
   "statusCheckCard", "ragCard", "ghCard", "relaySettingsCard", "wslRegStubCard", "windowEnforcementCard",
   "sessionUsageMovedCard",
   "ptyHostSettingCard",
-  "testOutputDirCard", "plannerTokenCard", "loopLagSettingCard",
+  "testOutputDirCard", "plannerTokenCard", "loopLagSettingCard", "bgRenderSettingCard",
   "loginLifetimeCard", "sweepBatchSettingCard",
   "keySwitchSettingCard",
   "webdebugSettingCard", "modelTiersCard", "routingSlotsCard",
@@ -179,7 +179,7 @@ const REFRESHERS = [
   "refreshProjects", "refreshProfileSettings", "refreshInstallOverview",
   "refreshVscode", "refreshWsGitSummary", "refreshWsUsage",
   "refreshRoleWorkflowSettings", "refreshWslRegStub", "refreshPtyHostSetting",
-  "refreshTestOutputDir", "refreshPlannerToken", "refreshLoopLagSetting",
+  "refreshTestOutputDir", "refreshPlannerToken", "refreshLoopLagSetting", "refreshBgRenderSetting",
   "refreshLoginLifetime", "refreshSweepBatchSetting", "refreshWindowEnforcement",
   "refreshReduceSettings",
   "refreshMeshStrategySettings",
@@ -251,6 +251,8 @@ assert.equal(called.includes("refreshMeshStrategySettings"), false,
              "General no longer fetches the delivery strategies card's state (moved to Session usage)");
 assert.equal(called.includes("refreshLoopLagSetting"), true,
              "General fetches the event loop stall log card's data (claunch-1o4bz.4)");
+assert.equal(called.includes("refreshBgRenderSetting"), true,
+             "General fetches the background rendering card's data (claunch-0ephi.1)");
 assert.equal(called.includes("refreshKeySwitchSetting"), true,
              "General fetches the automatic key switch card's retry cap (claunch-d2t79)");
 assert.equal(called.includes("refreshRagDisk"), true,

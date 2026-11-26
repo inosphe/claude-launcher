@@ -2105,6 +2105,24 @@ class SessionManager:
         except KeyError:
             raise ManagerError(f"no session named {name!r}") from None
 
+    def apply_background_render(self, *, delay: float, budget_kib: float) -> None:
+        """Apply ``daemon.background_render_delay`` and
+        ``daemon.background_render_budget_kib`` to the running daemon.
+
+        The budget is one shared :class:`RenderBudget`, so changing its rate
+        reaches every feeder; a budget of 0 switches background rendering
+        off for all sessions. Each session is then re-paced and woken so a
+        tail parked while the budget was 0 starts rendering again (bounded
+        by ``BACKGROUND_PENDING_MAX``, paced by the budget like any other
+        background output). Sessions that are attached are not affected.
+        """
+        self.background_render_delay = max(0.0, float(delay))
+        self.render_budget.set_rate(float(budget_kib) * 1024)
+        for session in list(self._sessions.values()):
+            apply = getattr(session, "apply_background_render", None)
+            if apply is not None:
+                apply(self.background_render_delay)
+
     def _spawn_target(self, name: str) -> Optional[AnySession]:
         """The session a spawn event is filed on, or ``None``.
 

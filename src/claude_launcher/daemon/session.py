@@ -891,7 +891,7 @@ class Session:
         entry = harness_registry.get(sdef.harness)
         #: Harness-declared: whether the grid is kept current while nobody is
         #: attached (see ``Harness.background_render``).
-        self.background_render = entry.background_render if entry else True
+        harness_background_render = entry.background_render if entry else True
         #: ``time.monotonic()`` of the last PTY chunk; the idle signal for a
         #: parked (attached-only, unattended) grid, see ``_heuristic_status``.
         self._last_output_mono = 0.0
@@ -908,7 +908,7 @@ class Session:
             background_delay=background_render_delay,
             on_overflow=self._on_render_overflow,
             budget=render_budget,
-            background_render=self.background_render,
+            background_render=harness_background_render,
         )
         self.tracker = IdleTracker()
         #: (monotonic change time, rendered stamp) of the last
@@ -1672,6 +1672,34 @@ class Session:
             await seeding.wait()
         self._render_parked_tail()
         await self._feeder.drained()
+
+    @property
+    def background_render(self) -> bool:
+        """Whether the grid is kept current while nobody is attached: the
+        harness declares it (``Harness.background_render``) and the daemon's
+        background render budget is not 0 (``daemon.background_render_budget_kib``,
+        applied live by :meth:`apply_background_render`). False means the grid
+        is parked: output is queued as a bounded tail and rendered when a
+        viewer arrives, a capture reads it, or the budget is raised again.
+        Every place that trusts line hashes of the grid asks this."""
+        feeder = self.__dict__.get("_feeder")  # test doubles skip __init__
+        if feeder is None:
+            return self.__dict__.get("_harness_background_render", True)
+        return feeder.renders_in_background
+
+    @background_render.setter
+    def background_render(self, value: bool) -> None:
+        self.__dict__["_harness_background_render"] = bool(value)
+        feeder = self.__dict__.get("_feeder")
+        if feeder is not None:
+            feeder.background_render = bool(value)
+
+    def apply_background_render(self, delay: float) -> None:
+        """Take a changed ``background_render_delay`` / budget (the shared
+        :class:`RenderBudget` was already updated) without a restart: re-pace
+        the feeder, and restart the pump if a parked tail can render again."""
+        self._feeder.set_background_delay(delay)
+        self._feeder.wake()
 
     def _render_parked_tail(self) -> None:
         """An attached-only harness (``background_render: false``) parks its
