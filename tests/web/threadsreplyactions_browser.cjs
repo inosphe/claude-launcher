@@ -20,7 +20,7 @@
         a real hit target;
      4. the focus-within rule still reveals it (the keyboard path). */
 const { chromium } = require("playwright");
-const { budgeted } = require("./harness_timeout.cjs");
+const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const fs = require("fs");
 const path = require("path");
 const assert = require("assert");
@@ -75,7 +75,7 @@ const at = (page, sel) => page.evaluate((s) => {
         return route.fulfill({ body: fs.readFileSync(path.join(root, "style.css")), contentType: "text/css" });
       return route.fulfill({ body: REPLICA, contentType: "text/html" });
     });
-    await page.goto("http://threply.test/");
+    await page.goto("http://threply.test/", { timeout: HARNESS_TIMEOUT });
 
     // the stylesheet actually applied (the All-threads user bubble's navy)
     assert.equal(await page.evaluate(() =>
