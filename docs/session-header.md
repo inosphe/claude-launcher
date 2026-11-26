@@ -136,6 +136,28 @@ error|success`), 닫기는 `dismiss` 하나가 정한다(`click` 줄 전체 클�
 터미널 위 띠(`#term-notice`)도 같은 컴포넌트를 쓴다 — 받은 문장을 싣고,
 클릭하면 즉시 닫히며, 잘린 문장 전체는 `title`에 남는다.
 
+**여러 줄을 그리는 strip 네 개는 `StatusRow.frame(box, {kind, tone, title,
+dismiss, palette, role})`를 쓴다**(`claunch-y3fxf.1.2`): `#term-queued`(대기
+알림 띠 + 펼침 목록 + `deliver now`), `#term-window`(창 행 + 판정 버튼 +
+부하 줄), `#term-timers`(타이머 칩 여럿), `#term-cflow`(질문 + 답변 버튼).
+이 넷은 각자 `#term-*` 규칙으로 배치되고 바뀐 부분만 다시 그리므로, 자식을
+컴포넌트에 넘기면 배치가 바뀐다 — 그래서 `frame`은 furniture만 가진다:
+`kind-<kind>` 클래스, `tone`이 정하는 role(`error`만 `alert`, `role: "keep"`은
+마크업이 선언한 role을 그대로 둔다 — `#term-cflow`는 `region`이라 그 자리를
+빼앗으면 랜드마크에서 빠진다), `hidden` 토글, `title`, 그리고 누르면 닫히는
+배선(`dismiss: "click"`). 색은 각자의 `#term-*` 규칙이 정하므로 `frame`은
+`palette: true`를 받았을 때만 `status-line-<tone>`을 붙인다 — 이 넷은 붙이지
+않는다. 내리는 것은 `StatusRow.hide(box)`다.
+
+두 호출 모두 `typeof StatusRow.frame === "function"` 가드를 인라인으로 두고
+`else`에서 예전처럼 `hidden`을 직접 만진다. 이유는 둘이다: 캐시된 옛
+`status-row.js`를 쓰는 페이지에서도 띠가 서고 사라져야 하고, 이 네 렌더러를
+함수 단위로 잘라 쓰는 하네스(`queued_check`·`termwindow_check`·
+`termtimers_check`·`termcflow_check`)의 컨텍스트에는 `StatusRow`가 없다.
+헬퍼 함수 하나로 묶지 않은 것도 그 하네스 때문이다 — 헬퍼를 쓰면 네 하네스의
+의존 목록에 그것을 더해야 하고, 그러면 그 하네스들이 기준 커밋에서는 돌지
+않는다(`statusframes_check.js`가 이 가드 자체를 잰다).
+
 같은 strip의 옆자리 `#term-landingq`(버튼 `#term-landingqbtn`)는 반대 방향으로,
 리더가 쥔 착지 요청 큐(「나에게 무엇이 쌓였나」)를 보여 준다 — `app.js`의
 `renderTermLandingQ`가 rail 행의 `landing_queue`로 그린다. 두 표시를 한
@@ -165,6 +187,13 @@ error|success`), 닫기는 `dismiss` 하나가 정한다(`click` 줄 전체 클�
   과 브라우저 하네스 `tests/web/landingwait_browser.cjs`.
 - 한 줄 상태 컴포넌트의 계약(tone→클래스·role, title, dismiss 네 가지,
   action과 닫기의 구분, ttl 하나): `tests/web/statusrow_check.js`(node 전용).
+- 여러 줄 strip이 쓰는 `frame`의 계약(자식·배치를 건드리지 않음, `kind-*`,
+  tone→role, `role: "keep"`, `palette` opt-in, 누르면 닫기)과 네 렌더러가
+  실제로 그 호출을 지나는지, `NOTICE_BARS` 등재가 유지되는지:
+  `tests/web/statusframes_check.js`(node 전용). 네 strip의 동작 자체는
+  `queued_check`·`termwindow_check`·`termtimers_check`·`termcflow_check`가
+  계속 잰다 — 이번 변경은 그 넷의 단언을 고치지 않았고, 기준 커밋
+  `44cbbf9c5`와 옮긴 뒤 트리에서 같은 파일이 green이다.
 - `rowItem`이 리더 큐 줄(`#term-landingq`)을 행 항목에서 빼는지(그 줄이 선
   동안 fitter가 그 폭을 세지 않는지): `tests/web/toolbarreach_check.js`(node 전용).
 - sub procedure 컨트롤이 **막대에 라벨을 두지 않는지**(글리프 2자 이하, 고정 폭,

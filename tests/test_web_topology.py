@@ -948,6 +948,7 @@ CHECKS = [
         "subprocrow_check.js",
         "landingwait_check.js",
         "statusrow_check.js",
+        "statusframes_check.js",
         "landingstrip_check.js",
         "simpage_check.js",
         "durableflow_check.js",
