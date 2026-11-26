@@ -1189,3 +1189,195 @@ def test_recall_finds_a_task_by_the_id_of_its_split_prompt():
     tid = reply_delta.with_text_ids(raw)["tasks"][0]["text_id"]
     got = reply_delta.recall(raw, [tid])["recall"][0]
     assert got["status"] == "recalled" and RULE_A not in got["prompt"]
+
+
+# -- claunch-trh9f.11: settled records and folded choices --------------------
+
+def _jobs(done, active):
+    items = [{"key": f"d{i}", "status": "done", "evidence": "e" * 400, "seq": i}
+             for i in range(done)]
+    items += [{"key": f"a{i}", "status": "active", "seq": done + i} for i in range(active)]
+    return {"kind": "queue", "key": "key", "count": len(items), "seq": len(items),
+            "items": items, "statuses": {"done": done, "active": active},
+            "settled": ["done", "deferred"]}
+
+
+def _with_jobs(done, active):
+    p = _payload()
+    p["collections"] = {
+        "jobs": _jobs(done, active),
+        "registered": {"kind": "log", "count": 3, "seq": 3, "cursor": 1, "fresh": 2,
+                       "items": [{"name": f"n{i}", "seq": i + 1} for i in range(3)]},
+        "plain": {"kind": "queue", "key": "key", "count": 1, "items": [{"key": "p", "seq": 1}]},
+    }
+    return p
+
+
+def test_brief_leaves_settled_records_out_and_names_them_while_few():
+    out = cflow2_mcp.brief(_with_jobs(done=3, active=2))
+    jobs = out["collections"]["jobs"]
+    assert [i["key"] for i in jobs["items"]] == ["a0", "a1"]
+    assert jobs["omitted"] == {"settled": 3, "keys": ["d0", "d1", "d2"]}
+    # the counts the driver reads are the whole collection's
+    assert jobs["count"] == 5 and jobs["statuses"] == {"done": 3, "active": 2}
+    # a log keeps its count, seq and cursor, not its records
+    log = out["collections"]["registered"]
+    assert log["items"] == [] and log["omitted"] == {"records": 3}
+    assert (log["count"], log["seq"], log["cursor"], log["fresh"]) == (3, 3, 1, 2)
+    # a queue without a status has nothing settled
+    assert out["collections"]["plain"]["items"] == [{"key": "p", "seq": 1}]
+    assert "flow_collection" in out["collections_omitted"]
+    assert "full=true" in out["collections_omitted"]
+
+
+def test_brief_counts_settled_records_past_names_max():
+    n = reply_delta.NAMES_MAX + 1
+    jobs = cflow2_mcp.brief(_with_jobs(done=n, active=0))["collections"]["jobs"]
+    assert jobs["items"] == [] and jobs["omitted"] == {"settled": n}
+
+
+def test_brief_keeps_collections_whole_when_nothing_is_settled():
+    p = _with_jobs(done=0, active=2)
+    p["collections"].pop("registered")
+    out = cflow2_mcp.brief(copy.deepcopy(p))
+    assert out["collections"] == p["collections"] and "collections_omitted" not in out
+
+
+def test_settled_records_come_back_through_full_and_flow_collection(monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    monkeypatch.setattr(reply_delta, "_daemon_consult", lambda *a: None)
+    monkeypatch.setattr(cflow2_mcp, "_foreign_run", lambda args: True)
+    p = _with_jobs(done=3, active=1)
+    monkeypatch.setattr(cflow2_mcp, "_call", lambda name, args: copy.deepcopy(p))
+    brief = cflow2_mcp.call_tool("flow_status", {})
+    assert len(brief["collections"]["jobs"]["items"]) == 1
+    whole = cflow2_mcp.call_tool("flow_status", {"full": True})
+    assert whole["collections"] == p["collections"]
+    listed = cflow2_mcp.call_tool("flow_collection", {"action": "list"})
+    assert listed["collections"] == p["collections"]
+    assert "collections_omitted" not in listed
+
+
+def _choice(instance, issue, extra=""):
+    prompt = (f"/repo / {issue}의 다음 행동을 고른다.\n" + "보드와 수신을 읽고 판정한다. " * 20
+              + "\n" + extra + "완료는 보드 검사를 충족해야 한다.\n")
+    return {"instance": instance, "node": "m/issue-action", "label": "issue-action",
+            "prompt": prompt, "chooser": "agent", "require_reason": True,
+            "options": [{"name": n, "description": f"{n} 설명 " * 5}
+                        for n in ("investigate", "assign", "review", "complete")],
+            "opened_at": float(instance.rsplit("@", 1)[1])}
+
+
+def _choices(*issues):
+    p = _payload()
+    p["choices"] = [_choice(f"m/issue-action@{i}", iss) for i, iss in enumerate(issues, 1)]
+    return reply_delta.with_text_ids(p)
+
+
+def _unfold(out):
+    """The choices as the driver reads a folded reply: each same_as one is
+    its base with the prompt the diff makes."""
+    by = {c["instance"]: c for c in out["choices"] if "prompt" in c}
+    whole = []
+    for c in out["choices"]:
+        if "same_as" not in c or "prompt_diff" not in c:
+            whole.append(c)
+            continue
+        base = by[c["same_as"]]
+        lines, at = base["prompt"].splitlines(), 0
+        new, pos = [], 0
+        for h in c["prompt_diff"]:
+            if h.startswith("@@"):
+                old = h.split()[1][1:].split(",")
+                start, size = int(old[0]), int(old[1]) if len(old) > 1 else 1
+                start = start - 1 if size else start
+                new += lines[pos:start]
+                pos = start + size
+            elif h.startswith("+"):
+                new.append(h[1:])
+        new += lines[pos:]
+        tail = "\n" if base["prompt"].endswith("\n") else ""
+        whole.append({**{k: v for k, v in base.items() if k not in reply_delta.FOLD_OWN},
+                      **{k: c[k] for k in ("instance", "opened_at", "text_id")},
+                      "prompt": "\n".join(new) + tail})
+    return whole
+
+
+def test_fold_choices_sends_one_prompt_and_each_instances_diff():
+    p = _choices("x-1", "x-2", "x-3")
+    out = reply_delta.fold_choices(copy.deepcopy(p))
+    first, second, third = out["choices"]
+    assert first == p["choices"][0]
+    for c in (second, third):
+        assert c["same_as"] == "m/issue-action@1" and "prompt" not in c and "options" not in c
+        assert c["text_id"] and c["opened_at"]
+    assert any("x-2" in line for line in second["prompt_diff"])
+    assert "same_as" in out["choices_folded"]
+    assert _unfold(out) == p["choices"]
+    assert len(json.dumps(out)) < len(json.dumps(p))
+
+
+def test_fold_choices_keeps_a_choice_whole_when_options_differ_or_the_diff_is_longer():
+    p = _choices("x-1", "x-2")
+    p["choices"][1]["options"] = p["choices"][1]["options"][:2]
+    assert reply_delta.fold_choices(copy.deepcopy(p)) == p
+    short = _payload()
+    short["choices"] = [dict(_choice("m/issue-action@1", "x-1"), prompt="a\nb\n"),
+                        dict(_choice("m/issue-action@2", "x-2"), prompt="c\nd\n")]
+    assert reply_delta.fold_choices(copy.deepcopy(short)) == short
+
+
+def test_a_delta_never_folds_onto_a_choice_it_left_out():
+    """The base of a fold is a choice whose prompt this reply carries: the
+    delta stubs an unchanged choice, so a new sibling goes out whole."""
+    daemon = Daemon()
+    first = _choices("x-1")
+    out = reply_delta.fold_choices(_shape(copy.deepcopy(first), daemon, tool="flow_status"))
+    assert "choices_folded" not in out
+    cur = _choices("x-1", "x-2")
+    out = reply_delta.fold_choices(_shape(copy.deepcopy(cur), daemon, tool="flow_status"))
+    assert _mode(out) == "delta"
+    stub, new = out["choices"]
+    assert stub.get("unchanged") is True and "prompt" not in stub
+    assert "prompt_diff" not in new and new["prompt"] == cur["choices"][1]["prompt"]
+    # two new siblings: the first is whole, the second folds onto it
+    cur3 = _choices("x-1", "x-2", "x-3")
+    cur3["choices"][1]["opened_at"] = 99.0  # x-2 changed: carried again whole
+    out = reply_delta.fold_choices(_shape(copy.deepcopy(cur3), daemon, tool="flow_status"))
+    names = {c["instance"]: c for c in out["choices"]}
+    folded = [c for c in out["choices"] if "prompt_diff" in c]
+    for c in folded:
+        assert "prompt" in names[c["same_as"]]
+
+
+def test_a_folded_choice_is_not_recorded_as_sent_in_full():
+    """A folded choice went out as a diff: after a restart (reset) the first
+    whole reply sends its prompt again, or folds it again -- it never says
+    the text went out in full before (claunch-trh9f.11 review)."""
+    daemon = Daemon()
+    p = _choices("x-1", "x-2")
+    base_id, folded_id = (c["text_id"] for c in p["choices"])
+    out = reply_delta.fold_choices(_shape(copy.deepcopy(p), daemon, tool="flow_status"),
+                                   session="s1")
+    assert out["choices"][1]["same_as"] == "m/issue-action@1"
+    sent = reply_delta.sent_ids("s1")
+    assert base_id in sent and folded_id not in sent
+    reply_delta.reset()
+    again = reply_delta.fold_choices(_shape(copy.deepcopy(p), daemon, tool="flow_status"),
+                                     session="s1")
+    second = again["choices"][1]
+    assert second.get("prompt_omitted") is not True
+    assert folded_id not in ((again.get("reply") or {}).get("prompt_omitted") or [])
+    # the base's text went out before, so it is omitted and the second
+    # choice is no longer folded: it goes out whole and is sent now
+    assert again["choices"][0].get("prompt_omitted") is True
+    assert second["prompt"] == p["choices"][1]["prompt"] and "same_as" not in second
+    assert folded_id in reply_delta.sent_ids("s1")
+
+
+def test_unfolding_keeps_an_id_a_whole_prompt_still_carries():
+    p = _choices("x-1", "x-1")  # same prompt, so the same text id
+    reply_delta.record_sent("s1", [p["choices"][0]["text_id"]])
+    out = reply_delta.fold_choices(copy.deepcopy(p), session="s1")
+    assert out["choices"][1]["same_as"] == "m/issue-action@1"
+    assert reply_delta.sent_ids("s1") == [p["choices"][0]["text_id"]]

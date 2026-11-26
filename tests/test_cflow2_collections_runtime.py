@@ -663,3 +663,19 @@ def test_a_leave_effect_reads_the_nodes_own_result(tmp_path):
     items = _state(tmp_path)["collections"]["prs"]["items"]
     assert [(i["number"], i["url"], i["status"]) for i in items] == [
         (7, "https://h/o/r/pull/7", "open")]
+
+
+def test_status_collections_add_settled_and_keep_the_rest(tmp_path):
+    """claunch-trh9f.11: the status payload names a queue's settled values
+    (the MCP brief leaves those records out); every other key is as before."""
+    _start(tmp_path, TWO)
+    runtime.collection_op("push", "landing", principal="driver", item={"issue": "i1"},
+                          **_kw(tmp_path))
+    cols = runtime.status(**_kw(tmp_path))["collections"]
+    landing = cols["landing"]
+    assert set(landing) == {"kind", "count", "seq", "items", "key", "statuses", "settled"}
+    assert landing["settled"] == ["landed", "rejected"]
+    assert (landing["kind"], landing["count"], landing["key"]) == ("queue", 1, "issue")
+    assert landing["statuses"] == {"requested": 1}
+    assert [i["issue"] for i in landing["items"]] == ["i1"]
+    assert set(cols["signals"]) == {"kind", "count", "seq", "items", "cursor", "fresh"}
