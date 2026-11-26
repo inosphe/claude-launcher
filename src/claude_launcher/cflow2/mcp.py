@@ -936,7 +936,9 @@ def brief(payload: Dict[str, Any], keep: Any = ()) -> Dict[str, Any]:
     output from flow_status), a failure its reason. A rule whose text the task prompt
     already carries (the compiler appends it under ``── 규칙 ──``) keeps only
     its id. ``data.inputs`` is dropped when it equals the top-level
-    ``inputs``. :func:`runtime.status` itself is unchanged: the web UI, CLI
+    ``inputs``. A finished call keeps only :data:`FINISHED_CALL_KEYS`, and
+    an open one's ``fork.cause`` goes when ``fallback.cause`` says the same
+    (:func:`_brief_call`). :func:`runtime.status` itself is unchanged: the web UI, CLI
     and daemon read the whole payload."""
     out = dict(payload)
     keep = {str(k) for k in keep or ()}
@@ -973,10 +975,39 @@ def brief(payload: Dict[str, Any], keep: Any = ()) -> Dict[str, Any]:
     tasks = out.get("tasks")
     if isinstance(tasks, list):
         out["tasks"] = [_brief_task(t) for t in tasks]
+    calls = out.get("calls")
+    if isinstance(calls, list):
+        out["calls"] = [_brief_call(c) for c in calls]
     data = out.get("data")
     if isinstance(data, dict) and "inputs" in data and data.get("inputs") == out.get("inputs"):
         out["data"] = {k: v for k, v in data.items() if k != "inputs"}
     return out
+
+
+#: What a finished call keeps in a brief payload (claunch-trh9f.1). The
+#: packaged prompts read ``calls`` only for an open call (its ``scope`` to
+#: drive it, its ``mode`` after a fallback, whether one is open at all); a
+#: finished call's result reaches the task as ``call_result``. Its scope,
+#: fork and timing stay in :func:`runtime.status` and with ``full=true``.
+FINISHED_CALL_KEYS = ("id", "instance", "label", "procedure", "status", "outcome",
+                      "finished", "masked_fail")
+
+
+def _brief_call(call: Any) -> Any:
+    """A call as the driver needs it: a finished one in brief, an open one
+    whole -- except ``fork.cause``, which a fallback writes again as
+    ``fallback.cause`` (runtime ``fork_fallback``): it is kept once there."""
+    if not isinstance(call, dict):
+        return call
+    from . import reply_delta
+
+    if reply_delta.call_finished(call):
+        return {k: call[k] for k in FINISHED_CALL_KEYS if k in call}
+    fork, fallback = call.get("fork"), call.get("fallback")
+    if (isinstance(fork, dict) and isinstance(fallback, dict) and "cause" in fork
+            and fork.get("cause") == fallback.get("cause")):
+        call = {**call, "fork": {k: v for k, v in fork.items() if k != "cause"}}
+    return call
 
 
 def _brief_task(task: Any) -> Any:
