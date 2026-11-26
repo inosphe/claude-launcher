@@ -914,7 +914,8 @@ def test_the_worker_workflow_opens_its_end_questions_to_the_parent():
         seen[nid] = (with_.get("from"), with_.get("delegate"))
     for nid, (frm, dg) in seen.items():
         assert frm == {"lit": [{"role": "parent"}]}, nid
-        assert dg == {"lit": {"allow": ["end", "new-task"]}}, nid
+        # hold is the parent's too (claunch-oggj8, user instruction th-451b16)
+        assert dg == {"lit": {"allow": ["end", "hold", "new-task"]}}, nid
 
 
 def test_a_run_with_no_parent_hands_the_question_to_a_person_at_once(tmp_path):

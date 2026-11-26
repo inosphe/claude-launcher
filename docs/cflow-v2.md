@@ -2842,7 +2842,7 @@ yaml 산문에 적은 「부모가 `flow_select`로 고른다」는 ask에 `choo
     `no choice is active right now`(또는 이미 닫힌 ask)로 거절되고, 적용은 한 번만
     일어난다. 어느 쪽이 이기든 저널에는 그 손이 남는다.
 - **정의 쪽 선언**: `improv-worker-v2`의 `end-decision`·`release-decision`이
-  `from: [{role: parent}]`와 `delegate: {allow: [end, new-task]}`를 선언한다. 이
+  `from: [{role: parent}]`와 `delegate: {allow: [end, hold, new-task]}`를 선언한다. 이
   선언이 `flow_approve`의 부모 분기를 여는 것이다(claunch-rbn72.3): 질문이 부모
   터미널에 타이핑되고 `flow_answer`·`flow_approve` 어느 쪽으로도 답할 수 있으며,
   부모가 쥐고 있는 동안 레일 카드가 그 사실을 표시한다. 선언이 없으면 질문은 곧바로
@@ -2852,8 +2852,10 @@ yaml 산문에 적은 「부모가 `flow_select`로 고른다」는 ask에 `choo
   `resolution: routing`에 서면 그 ask는 `waiting_approval`이 아니라 사람의 카드가
   서지 않으므로, 건너뛴 그룹을 `skipped`에 남기고 바로 `human`이 된다 — 선언이
   없던 때와 같은 상태다. `_gate_routable`이 라우팅된 게이트에 대해 같은 판정을 한다.
-  `hold`·`self-improve`·`auto-release`는 사람 몫으로 남는다 — 보류·회고·정리는
-  보존 기간과 개선 범위에 관한 결정이다.
+  `self-improve`·`auto-release`는 사람 몫으로 남는다 — 회고·정리는 개선 범위에
+  관한 결정이다. `hold`는 처음에는 사람 몫이었으나(claunch-rbn72) 사용자 지시
+  (thread th-451b16, claunch-oggj8)로 부모에게도 열었다: 부모의 hold도 end-hold를
+  돌고 같은 질문을 새 ask id로 다시 올리므로, 사람은 그 질문에 계속 답할 수 있다.
 
 #### chooser의 표기: `[user, parent]` (claunch-rbn72.3)
 
