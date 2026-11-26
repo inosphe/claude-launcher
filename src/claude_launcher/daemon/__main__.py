@@ -253,6 +253,10 @@ def _register_stack_dump() -> Optional[Path]:
       with ~200 threads.
     * ``chain=True`` then runs the Python handler, which writes every thread
       (main first, no cap) as soon as the main thread executes Python again.
+      Limit: while the main thread sits in a C-level call that does not
+      return (a blocking file write, a subprocess wait, sqlite), only its own
+      stack is written; the other threads follow when it returns, and never
+      if it never returns.
 
     The Python handler needs the main thread to install; elsewhere (tests that
     run ``main`` in a worker) only the faulthandler part is set up. No-op

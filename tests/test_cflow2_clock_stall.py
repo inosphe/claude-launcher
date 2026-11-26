@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 
@@ -264,6 +265,52 @@ def test_sigusr1_appends_every_threads_stack_under_the_daemon_dir(monkeypatch, t
         assert "filler-0" in text and "filler-119" in text
     finally:
         release.set()
+        daemon_main._unregister_stack_dump()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="pthread mutex via libc")
+def test_sigusr1_writes_the_main_stack_while_main_is_stuck_in_a_c_call(monkeypatch, tmp_path):
+    """The main thread waits on a pthread mutex (a C call that restarts after a signal and
+    never returns to bytecode). faulthandler writes its stack at once; the all-thread dump
+    comes from the Python handler, so it appears only after the main thread runs Python."""
+    import ctypes
+
+    from claude_launcher.daemon import __main__ as daemon_main
+
+    monkeypatch.setattr(daemon_main, "stack_dump_path", lambda: tmp_path / "stacks.log")
+    libc = ctypes.CDLL(None)
+    mutex = ctypes.create_string_buffer(128)
+    assert libc.pthread_mutex_init(mutex, None) == 0
+    assert libc.pthread_mutex_lock(mutex) == 0  # held by the main thread
+    seen = {}
+
+    def send_and_watch():
+        path = tmp_path / "stacks.log"
+        os.kill(os.getpid(), signal.SIGUSR1)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            text = path.read_text() if path.exists() else ""
+            if "Stack (most recent call first)" in text:
+                break
+            time.sleep(0.02)
+        seen["while_stuck"] = path.read_text() if path.exists() else ""
+        libc.pthread_mutex_unlock(mutex)  # release the main thread (a normal mutex)
+
+    helper = threading.Thread(target=send_and_watch, name="send-and-watch", daemon=True)
+    try:
+        daemon_main._register_stack_dump()
+        helper.start()
+        libc.pthread_mutex_lock(mutex)  # blocks in C until the helper unlocks it
+        helper.join(5)
+        stuck = seen["while_stuck"]
+        assert "Stack (most recent call first)" in stuck
+        assert "test_sigusr1_writes_the_main_stack_while_main_is_stuck_in_a_c_call" in stuck
+        assert "MainThread" not in stuck  # the all-thread dump waits for Python bytecode
+        deadline = time.time() + 5
+        while "MainThread" not in (tmp_path / "stacks.log").read_text() and time.time() < deadline:
+            time.sleep(0.02)
+        assert "MainThread" in (tmp_path / "stacks.log").read_text()
+    finally:
         daemon_main._unregister_stack_dump()
 
 
