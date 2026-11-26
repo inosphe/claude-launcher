@@ -80,11 +80,15 @@
     // the page says so once instead of scrolling nowhere.
     jump: null, jumpMiss: "",
     // A conversation opened at its end (claunch-8aw16.5): set by open() when
-    // the address names no message, spent by the first render that draws a
-    // conversation -- the read that answers, not the "Loading…" paint. A
-    // redraw of an entry already drawn keeps the reader's place
-    // (claunch-br084.1), so this is cleared as soon as it is used.
+    // the address names no message, spent by the first render after a read
+    // moved `detailSeq`. A kept conversation is drawn at the height it had
+    // when it was last read, so the paint that draws it must not spend this --
+    // the read behind it may answer with newer messages below that
+    // (bottomSeq is the read sequence open() saw). A redraw of an entry
+    // already drawn keeps the reader's place (claunch-br084.1), so the mark is
+    // gone by then.
     bottomNext: false,
+    bottomSeq: 0,
   };
   // The sent drafts outlive the page (localStorage): a reload during the
   // window above draws them again. A draft is dropped when a read shows a
@@ -1140,7 +1144,13 @@
     if (!id || !d || !d.thread || d.thread.id !== id) return;   // nothing drawn yet
     const view = document.getElementById("threads-view");
     if (view) view.scrollTop = view.scrollHeight;
-    state.bottomNext = false;
+    // The mark is spent only in a render after a read moved `detailSeq`. A
+    // conversation drawn from the kept copy is at the height it had when it
+    // was last read, and the read behind it can answer with newer messages
+    // below that; a paint before the read must not spend the mark, or the
+    // newest message stays under the fold (claunch-8aw16.5 rework, review
+    // s7443-c).
+    if (state.detailSeq > state.bottomSeq) state.bottomNext = false;
   }
 
   /* Whether the pages read so far hold message `mid`. */
@@ -1543,6 +1553,7 @@
     // goes to that message instead (claunch-6t2m1.1.1) -- the message it
     // names is the one the reader asked for.
     state.bottomNext = !mid;
+    state.bottomSeq = state.detailSeq;
     startPoll();
     restoreSent();
     restoreDetail();

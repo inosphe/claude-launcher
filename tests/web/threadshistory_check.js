@@ -333,9 +333,9 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   view.scrollHeight = 900;
   view.clientHeight = 300;
   view.scrollTop = 0;
-  page.open('tree', 'th-1');
-  assert.ok(view.textContent.includes('Loading') ? view.scrollTop === 0 : true,
-            'the Loading paint decides nothing');
+  page.open('tree', 'th-3');   // not read in this page yet: nothing kept to draw
+  assert.ok(view.textContent.includes('Loading'), 'the conversation is not drawn until the read answers');
+  assert.strictEqual(view.scrollTop, 0, 'the Loading paint decides nothing');
   await settle();
   assert.strictEqual(view.scrollTop, 900, 'the first entry lands on the newest message');
 
@@ -353,9 +353,25 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   await settle();
   assert.strictEqual(view.scrollTop, 0, 'a message address is not sent to the bottom');
 
+  // Back to a thread this page read before: the kept copy paints at once, and
+  // the read behind it answers with newer messages and so a taller
+  // conversation. The mark has to survive that first paint and land on the
+  // height the read drew -- if the kept paint spent it, the newest message
+  // stays below the fold (claunch-8aw16.5 rework, review s7443-c).
+  view.scrollHeight = 900;
+  view.scrollTop = 0;
+  page.open('tree', 'th-1');
+  assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-1',
+                     'the kept copy paints before the read answers');
+  assert.strictEqual(view.scrollTop, 900, 'the kept copy is put at its own end first');
+  view.scrollHeight = 1200;    // the read answers with messages below the kept ones
+  await settle();
+  assert.strictEqual(view.scrollTop, 1200, 'the end is the height the read drew');
+  view.scrollHeight = 900;
+  view.scrollTop = 0;
+
   // Picking another thread in the list, and switching mode, are first entries
   // too (s7450's note): each opens the conversation it shows at its end.
-  view.scrollTop = 0;
   page.open('tree', 'th-2');
   await settle();
   assert.strictEqual(view.scrollTop, 900, 'another thread picked while one is open opens at its end');
