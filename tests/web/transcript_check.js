@@ -30,7 +30,16 @@ const src = fs.readFileSync(
   "utf8"
 );
 
+/* build() runs once per case and cuts the same functions out of the same
+   source each time; the cut depends only on the name, so it is kept
+   (claunch-lefli). */
+const sliced = new Map();
 function slice(name) {
+  let hit = sliced.get(name);
+  if (hit === undefined) { hit = cut(name); sliced.set(name, hit); }
+  return hit;
+}
+function cut(name) {
   let start = src.indexOf(`async function ${name}(`);
   if (start < 0) start = src.indexOf(`function ${name}(`);
   if (start < 0) throw new Error(`cannot locate ${name} in app.js`);

@@ -150,7 +150,9 @@ const literals = [...src.matchAll(/^const (\w+) = [{[]/gm)].map((x) => x[1]);
 const writtenInPlace = (v) => {
   const acc = String.raw`(?:\.\w+|\[[^\]\n]*\])`;
   const w = new RegExp(String.raw`(?<![\w$.])${v}${acc}+\s*(?:=(?![=>])|\+=|-=|\|\|=|&&=|\?\?=|\+\+|--)|(?<![\w$.])${v}${acc}*\.(?:push|splice|pop|shift|unshift|sort|reverse|set|add|delete|clear|fill)\(|delete\s+${v}${acc}`);
-  for (const body of defs.values()) if (w.test(codeOf(body))) return true;
+  // every alternative of `w` spells `v` out, and blanking never joins two
+  // pieces into a name, so a body without `v` cannot match
+  for (const body of defs.values()) if (body.includes(v) && w.test(codeOf(body))) return true;
   return false;
 };
 const mutableLiterals = literals.filter(writtenInPlace);
@@ -179,14 +181,33 @@ function codeOf(body) {
   if (hit === undefined) { hit = blankText(body); codeOfCache.set(body, hit); }
   return hit;
 }
+/* Runs, not characters (claunch-lefli): plain code outside any template
+   literal is copied a slice at a time and a stretch of template text becomes
+   one run of spaces -- one space per step, and an escape is one step over two
+   characters, as before. The state machine and its output are unchanged. */
 function blankText(body) {
   let out = "", i = 0;
   const tpl = [];
-  while (i < body.length) {
+  const n = body.length;
+  while (i < n) {
     const c = body[i];
+    if (!tpl.length && c !== "`" && c !== '"' && c !== "'" && c !== "/") {
+      let j = i + 1;
+      while (j < n) {
+        const d = body[j];
+        if (d === "`" || d === '"' || d === "'" || d === "/") break;
+        j++;
+      }
+      out += body.slice(i, j); i = j; continue;
+    }
     if (tpl.length && tpl[tpl.length - 1] === 0 && c !== "`" && !(c === "$" && body[i + 1] === "{")) {
-      if (c === "\\") i++;
-      i++; out += " "; continue;
+      let j = i, steps = 0;
+      while (j < n) {
+        const d = body[j];
+        if (d === "`" || (d === "$" && body[j + 1] === "{")) break;
+        j += d === "\\" ? 2 : 1; steps++;
+      }
+      out += " ".repeat(steps); i = j; continue;
     }
     if (c === "`") {
       if (tpl.length && tpl[tpl.length - 1] === 0) tpl.pop(); else tpl.push(0);
@@ -203,16 +224,18 @@ function blankText(body) {
     }
     if (c === '"' || c === "'") {
       let j = i + 1;
-      while (j < body.length && body[j] !== c && body[j] !== "\n") j += body[j] === "\\" ? 2 : 1;
+      while (j < n && body[j] !== c && body[j] !== "\n") j += body[j] === "\\" ? 2 : 1;
       out += " ".repeat(j - i + 1); i = j + 1; continue;
     }
     if (c === "/" && body[i + 1] === "/") {
-      while (i < body.length && body[i] !== "\n") { out += " "; i++; }
+      const end = body.indexOf("\n", i);
+      const stop = end < 0 ? n : end;
+      out += " ".repeat(stop - i); i = stop;
       continue;
     }
     if (c === "/" && body[i + 1] === "*") {
       const end = body.indexOf("*/", i + 2);
-      const stop = end < 0 ? body.length : end + 2;
+      const stop = end < 0 ? n : end + 2;
       out += " ".repeat(stop - i); i = stop; continue;
     }
     out += c; i++;
@@ -319,6 +342,7 @@ for (const [root, want] of Object.entries(STATE)) {
   for (const f of reach) {
     const body = codeOf(defs.get(f));
     for (const v of lets) {
+      if (!body.includes(v)) continue;   // the pattern below spells `v` out
       if (!new RegExp(`(?<![.\\w$])${v}\\b`).test(body)) continue;
       // a local of the same name (traceHead's `const term`) is not the module's
       if (new RegExp(`\\b(?:const|let|var)\\s+${v}\\b`).test(body)) continue;
@@ -373,6 +397,14 @@ function partsTexts(text) {
   for (const q of text.matchAll(/M\.same\((\w+), \[/g)) out.push([`M.same at ${q.index}`, codeOf(bal(q.index + q[0].length - 1))]);
   return out;
 }
+// The whole names in a body ([\w$] runs), kept by the body's text: the three
+// inPlaceGaps() calls share all but the one function a mutant changes.
+const namesKept = new Map();
+function namesOf(body) {
+  let hit = namesKept.get(body);
+  if (hit === undefined) { hit = new Set(body.match(/[\w$]+/g) || []); namesKept.set(body, hit); }
+  return hit;
+}
 function inPlaceGaps(text) {
   const fns = new Map();
   const fre = /^(?:async )?function (\w+)\(/gm;
@@ -404,7 +436,11 @@ function inPlaceGaps(text) {
     for (const w of body.matchAll(del)) writes.push([base.v, base.d + nOf(w[1]), base.p + w[1], fn]);
   };
   for (const [fn, body] of fns) {
-    for (const v of mods) if (body.includes(v)) scan(body, fn, v, { v, d: 0, p: "" });
+    // Every pattern scan() builds needs `v` as a whole name (nothing of
+    // [\w$.] before it, `.`/`[` after it), so the body's names are the
+    // candidates; mods' order is kept (claunch-lefli).
+    const names = namesOf(body);
+    for (const v of mods) if (names.has(v)) scan(body, fn, v, { v, d: 0, p: "" });
     for (const a of body.matchAll(/(?:const|let) (\w+) = (\w+)\(/g)) {
       if (getters.has(a[2])) scan(body, fn, a[1], { v: getters.get(a[2]), d: 1, p: "[]" });
     }
@@ -412,6 +448,7 @@ function inPlaceGaps(text) {
   const gaps = [];
   for (const [label, parts] of partsTexts(text)) {
     for (const v of mods) {
+      if (!parts.includes(v)) continue;   // both patterns below spell `v` out
       const re = new RegExp(String.raw`(?<![\w$])${v}\b`, "g");
       let hit, copy = null;
       const sub = [];
