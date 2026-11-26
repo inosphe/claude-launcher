@@ -752,6 +752,10 @@ def build_app(
     # daemon/shared_reads.py.
     app["shared_reads"] = shared_reads.SharedReads(shared_read_max_age)
     app["mesh"] = mesh if mesh is not None else MeshManager(manager)
+    # the cflow2 start check reads a session's ro/rw in-process (claunch-fnu6g C)
+    from ..cflow2 import access_gate
+
+    access_gate.set_provider(functools.partial(session_access, app))
     from . import mesh_chat, observer, operators_v2
     observer.install(app)
     mesh_chat.install(app)
