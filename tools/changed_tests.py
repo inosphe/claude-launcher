@@ -1863,6 +1863,9 @@ def describe(receipt: dict) -> str:
             f"; {len(preexisting)} failure(s) preexisting at base "
             f"{(receipt.get('base_commit') or '?')[:12]}, 0 new"
         )
+    known = sweep.known_failures_note(receipt)
+    if known:
+        text += f"; {known}"
     human = receipt.get(sweep.HUMAN_VERDICT) or {}
     if sweep.human_verdict(receipt):
         text += (

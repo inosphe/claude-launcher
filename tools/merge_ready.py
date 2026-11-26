@@ -2366,6 +2366,9 @@ def _answer(argv: Optional[List[str]] = None) -> int:
             f"  {summary} -- swept by {receipt.get('session', '?')} "
             f"at {receipt.get('finished_at', '?')}",
         ]
+        known = sweep.known_failures_note(receipt)
+        if known:
+            head.append(f"  {known}")
         judged = human_verdict_note(receipt)
         if judged:
             head.append(f"  {judged}")

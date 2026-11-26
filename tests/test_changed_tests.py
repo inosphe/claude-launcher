@@ -4668,6 +4668,27 @@ def test_a_rejected_run_exits_red_whatever_pytest_said(repo, tmp_path):
     assert changed_tests.find_receipt(repo, "r" * 40, files, receipts) is None
 
 
+def test_describe_names_the_known_failures_a_pool_receipt_excluded():
+    """claunch-i5bqz.11: a green receipt whose ``counts`` still hold the
+    platform's known failures says how many were taken out, and on which
+    baseline. Without the pool's record -- none, or the ``--known-failures``
+    path a targeted run files under the same key -- the line is as before."""
+    plain = {"counts": {"failed": 2, "passed": 5}, "seconds": 1.0, "session": "s",
+             "finished_at": "t", "commit": "c" * 40}
+    before = changed_tests.describe(plain)
+    assert "known failure" not in before
+    assert changed_tests.describe({**plain, "known_failures": "tests/known.txt"}) == before
+    one = {**plain, "known_failures": {"excluded": 2, "key": "claunch/linux-wsl-py3.12"}}
+    assert changed_tests.describe(one) == (
+        before + "; 2 known failure(s) excluded (baseline claunch/linux-wsl-py3.12)"
+    )
+    shards = {**plain, "known_failures": {"excluded": 2, "keys": ["a/win-py3.12", "a/mac-py3.12"]}}
+    assert changed_tests.describe(shards).endswith(
+        "; 2 known failure(s) excluded (baseline a/win-py3.12, a/mac-py3.12)"
+    )
+    assert changed_tests.describe({**plain, "known_failures": {"excluded": 0}}) == before
+
+
 def test_a_known_failures_run_is_found_again(repo, tmp_path):
     """A run given ``--known-failures`` files the file's path under
     ``known_failures``; the same run asked again finds its green receipt.

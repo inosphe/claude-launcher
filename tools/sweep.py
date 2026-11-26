@@ -645,6 +645,26 @@ def _known_excluded(receipt: dict) -> int:
         return 0
 
 
+def known_failures_note(receipt) -> Optional[str]:
+    """What a receipt's summary says about the known failures it took out
+    of its verdict (claunch-i5bqz.11), or None when it took none.
+
+    ``counts`` keeps every failure, so a green receipt can read "2 failed";
+    this names how many of them were the platform's known failures and on
+    which baseline. A worker's receipt has one ``key``, an assembled one the
+    ``keys`` of its shards.
+    """
+    excluded = _known_excluded(receipt)
+    if not excluded:
+        return None
+    known = _known_failures(receipt)
+    keys = known.get("keys")
+    if not isinstance(keys, list):
+        keys = [known["key"]] if known.get("key") else []
+    where = ", ".join(str(k) for k in keys) or "?"
+    return f"{excluded} known failure(s) excluded (baseline {where})"
+
+
 def is_green(receipt: dict) -> bool:
     """A receipt that judged a clean tree and found nothing wrong.
 
