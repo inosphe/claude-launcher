@@ -1833,6 +1833,11 @@ def _alive(pid):
     try:
         with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
             return fh.read().split(") ")[-1][:1] != "Z"
+    except FileNotFoundError:
+        # The zombie was reaped between the probe above and this read
+        # (claunch-niq69): with /proc mounted, a missing entry is a process
+        # that has ended. Without /proc (macOS) the probe is the only answer.
+        return not Path("/proc").is_dir()
     except OSError:
         return True
 
@@ -1904,6 +1909,36 @@ def test_a_descendant_started_during_the_grace_is_killed_too(tmp_path):
     for pid in left:
         _signal_quietly(os.kill, pid, signal.SIGKILL)
     assert not left, f"outlived the killed harness: {left}"
+
+
+@pytest.mark.skipif(os.name == "nt" or not Path("/proc").is_dir(), reason="POSIX /proc read")
+def test_alive_says_no_for_a_zombie_reaped_between_its_two_probes(monkeypatch):
+    # claunch-niq69: the test above once failed in 8.05 s, as fast as a pass,
+    # so its wait loop had seen both pids dead; the next _alive call then said
+    # one was alive. A zombie reaped after kill(0) succeeds and before
+    # /proc/<pid>/stat is opened did that: the open fails and the old
+    # `except OSError: return True` answered "alive" for a pid that is gone.
+    proc = subprocess.Popen(["true"])
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        stat = Path(f"/proc/{proc.pid}/stat")
+        if stat.exists() and stat.read_text().split(") ")[-1][:1] == "Z":
+            break
+        time.sleep(0.01)
+    else:
+        proc.kill()
+        proc.wait()
+        pytest.fail(f"{proc.pid} never became a zombie")
+    real_kill = os.kill
+
+    def probe_then_reap(pid, sig):
+        real_kill(pid, sig)
+        if pid == proc.pid and sig == 0 and proc.returncode is None:
+            proc.wait()
+
+    monkeypatch.setattr(os, "kill", probe_then_reap)
+    assert not _alive(proc.pid)
+    assert proc.returncode == 0, "the reap was not injected between the probes"
 
 
 @pytest.mark.skipif(not Path("/proc").is_dir(), reason="reads /proc")
