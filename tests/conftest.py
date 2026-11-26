@@ -552,6 +552,40 @@ def restored_cwd():
             os.chdir(before)
 
 
+@contextlib.contextmanager
+def restored_environ():
+    """Put the process environment back as it was when the block began.
+
+    The daemon's boot strips session variables from the real ``os.environ``
+    (``session_env.scrub_in_place``), and a test that runs
+    ``daemon.__main__.main()`` in process takes that removal with it: a later
+    test on the same worker loses its window grant id (claunch-08dgt). The
+    whole mapping is put back, not a list of keys, so a variable added to the
+    scrub list later is restored too.
+    """
+    before = dict(os.environ)
+    try:
+        yield before
+    finally:
+        os.environ.clear()
+        os.environ.update(before)
+
+
+@pytest.fixture
+def environ_restore(home):
+    """A test that boots the daemon in process leaves ``os.environ`` as it
+    found it (claunch-08dgt).
+
+    Not autouse: only the tests that call ``daemon.__main__.main()`` take it,
+    so the whole-mapping restore does not interleave with every other test's
+    monkeypatch. It depends on ``home`` so the snapshot is taken after the
+    isolation variables are set, and the restore runs before ``home``'s
+    monkeypatch is undone.
+    """
+    with restored_environ() as before:
+        yield before
+
+
 @pytest.fixture(autouse=True)
 def cwd_restore():
     """No test leaves the worker in another directory (claunch-2yiij.1)."""

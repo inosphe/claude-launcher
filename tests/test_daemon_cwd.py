@@ -128,6 +128,7 @@ class _Booted(Exception):
 
 
 @pytest.mark.usefixtures("daemon_config")
+@pytest.mark.usefixtures("environ_restore")
 def test_a_daemon_started_by_hand_in_a_worktree_moves_to_the_main_checkout(
         repo, linked, monkeypatch):
     """A start that did not go through spawn_daemon (``python -m
@@ -160,6 +161,7 @@ def test_a_cwd_less_fallback_answers_the_main_checkout(repo, linked, monkeypatch
 
 
 @pytest.mark.usefixtures("daemon_config")
+@pytest.mark.usefixtures("environ_restore")
 def test_a_test_that_boots_the_daemon_in_process_leaves_the_directory_alone(
         repo, linked, monkeypatch, request):
     """``main()`` moves the process; in a test that move would outlive the
@@ -185,3 +187,25 @@ def test_a_test_that_boots_the_daemon_in_process_leaves_the_directory_alone(
         assert os.getcwd() == before
     finally:
         os.chdir(request.config.invocation_params.dir)
+
+
+@pytest.mark.usefixtures("daemon_config")
+def test_a_boot_in_process_leaves_the_real_environment_as_it_found_it(repo, monkeypatch):
+    """claunch-08dgt: the boot strips session variables from the real
+    ``os.environ``; after the restore block it equals the snapshot."""
+    from conftest import restored_environ, restored_cwd
+
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(instance_manifest, "apply", lambda: None)
+    monkeypatch.setattr(instance_manifest, "pinned_port", lambda: None)
+    monkeypatch.setenv("CLAUNCH_WINDOW_GRANT_ID", "g-08dgt")
+
+    def booted(_foreground):
+        raise _Booted
+
+    monkeypatch.setattr(daemon_main, "_setup_logging", booted)
+    with restored_cwd(), restored_environ() as before:
+        with pytest.raises(_Booted):
+            daemon_main.main([])
+        assert "CLAUNCH_WINDOW_GRANT_ID" not in os.environ
+    assert dict(os.environ) == before
