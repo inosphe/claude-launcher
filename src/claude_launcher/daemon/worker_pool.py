@@ -128,6 +128,18 @@ def leases_path(workers: Path) -> Path:
     return workers.with_name("leases.json")
 
 
+def results_dir(workers: Path) -> Path:
+    """Where result bodies live, one file per job: kept out of leases.json,
+    which is rewritten on every grant, progress report and reap."""
+    return workers.with_name("results")
+
+
+#: The result fields that stay on the job (and in leases.json); the rest
+#: (output_tail, junit) is the body, in :func:`results_dir`.
+SUMMARY_FIELDS = ("outcome", "exit_code", "platform", "commit", "tree", "duration",
+                  "counts", "origin", "worker_id", "worker", "submitted_at")
+
+
 def _str_list(value) -> List[str]:
     if not isinstance(value, list):
         return []
@@ -683,15 +695,21 @@ class WorkerPool:
         outcome = body.get("outcome")
         if outcome not in OUTCOMES:
             raise PoolError(400, "bad_request", f"outcome must be one of {', '.join(OUTCOMES)}")
-        result = {k: body.get(k) for k in ("outcome", "exit_code", "platform", "commit", "tree",
-                                           "duration", "counts", "output_tail", "junit", "origin")}
-        result["worker_id"] = rec["worker_id"]
-        result["worker"] = rec.get("name")
+        full = {k: body.get(k) for k in ("outcome", "exit_code", "platform", "commit", "tree",
+                                         "duration", "counts", "output_tail", "junit", "origin")}
+        full["worker_id"] = rec["worker_id"]
+        full["worker"] = rec.get("name")
+        full["submitted_at"] = _iso(self.clock())
         job = self.jobs.get(lease["job_id"])
+        if job is not None:
+            # The body first: a job marked done whose body is not on disk
+            # would be a result nobody can read back.
+            self._write_result(job["job_id"], full)
         self._end_lease(lease, "done", requeue=False)
         if job is not None:
             job["state"] = "done"
-            job["result"] = result
+            job["result"] = {k: full.get(k) for k in SUMMARY_FIELDS}
+            job["acked"] = False
             self._save_leases()
             if self.on_done is not None:
                 try:
@@ -699,6 +717,46 @@ class WorkerPool:
                 except Exception:  # noqa: BLE001 -- the scheduler's failure is not the worker's
                     log.exception("worker pool: on_done failed for %s", job["job_id"])
         return {"accepted": True}
+
+    def _result_file(self, job_id: str) -> Path:
+        return results_dir(self.path) / f"{job_id}.json"
+
+    def _write_result(self, job_id: str, full: dict) -> None:
+        path = self._result_file(job_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with atomic.scratch(path) as tmp:
+            tmp.write_text(json.dumps(full, ensure_ascii=False), encoding="utf-8")
+            atomic.replace(tmp, path)
+
+    def result_body(self, job_id: str) -> Optional[dict]:
+        """A finished job's whole result (output_tail and junit included), or
+        None once it was acknowledged or was never submitted."""
+        try:
+            return json.loads(atomic.read_text(self._result_file(job_id)))
+        except (FileNotFoundError, ValueError):
+            return None
+
+    def pending_results(self) -> List[dict]:
+        """Jobs with a result the scheduler has not acknowledged yet, oldest
+        first. They survive a restart: the scheduler reads this on start and
+        after a missed ``on_done``, and calls :meth:`ack` once it has the result."""
+        out = [dict(job) for job in self.jobs.values()
+               if job.get("state") == "done" and job.get("acked") is False]
+        return sorted(out, key=lambda j: (j.get("result") or {}).get("submitted_at") or "")
+
+    def ack(self, job_id: str) -> bool:
+        """The scheduler has the result of ``job_id``: drop its body."""
+        job = self.jobs.get(job_id)
+        if job is None or job.get("state") != "done" or job.get("acked") is not False:
+            return False
+        job["acked"] = True
+        try:
+            self._result_file(job_id).unlink()
+        except FileNotFoundError:
+            pass
+        self._trim()
+        self._save_leases()
+        return True
 
     def release(self, rec: dict, lease_id: str, body: dict) -> dict:
         check_protocol(body)
@@ -727,7 +785,9 @@ class WorkerPool:
         ended = [lid for lid, lease in self.leases.items() if lease["state"] != "active"]
         for lid in ended[:-KEEP_FINISHED] if len(ended) > KEEP_FINISHED else []:
             del self.leases[lid]
-        finished = [j for j, job in self.jobs.items() if job["state"] in ("done", "withdrawn")]
+        # A result nobody acknowledged is kept whatever its age (pending_results).
+        finished = [j for j, job in self.jobs.items()
+                    if job["state"] == "withdrawn" or (job["state"] == "done" and job.get("acked") is not False)]
         live = {lease["job_id"] for lease in self.leases.values()}
         for jid in finished[:-KEEP_FINISHED] if len(finished) > KEEP_FINISHED else []:
             if jid not in live:
@@ -770,8 +830,13 @@ def install(app, router) -> None:
         return web.json_response({"error": exc.message, "code": exc.code}, status=exc.status)
 
     async def body_of(request) -> dict:
+        # The app-wide client_max_size is smaller than a result may be (junit
+        # up to 4 MiB): read with the pool's own ceiling, as the borrow's
+        # result route does (api.h_peer_window_result).
         try:
-            body = await request.json()
+            body = await request.clone(client_max_size=RESULT_BODY_MAX).json()
+        except web.HTTPRequestEntityTooLarge:
+            raise PoolError(413, "too_large", f"the body is over {RESULT_BODY_MAX} bytes") from None
         except Exception:  # noqa: BLE001
             raise PoolError(400, "bad_request", "the body must be a JSON object") from None
         if not isinstance(body, dict):

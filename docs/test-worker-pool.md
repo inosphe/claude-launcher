@@ -314,9 +314,22 @@ worker 하나가 lease 여러 개를 동시에 쥘 수 있다. 몇 개를 쥘지
 
 - `outcome`: `passed` | `failed` | `error`(실행 준비 실패: fetch·tree 불일치·uv
   실패 등) | `timeout`.
-- 본문 상한은 8 MiB다(borrow의 `RESULT_BODY_MAX`와 같다).
-- 응답 `200` `{"accepted": true}`. lease는 `done`, job은 `done`이 되고, 등록부는
-  결과를 job에 붙여 스케줄러의 완료 콜백에 넘긴다.
+- 본문 상한은 8 MiB다(borrow의 `RESULT_BODY_MAX`와 같다). 데몬 앱 전체의
+  `client_max_size`는 이보다 작으므로 `/pool/*` 핸들러는 본문을
+  `request.clone(client_max_size=8 MiB)`로 읽는다(borrow의 결과 라우트
+  `api.h_peer_window_result`와 같은 방식). 넘으면 `413 too_large`.
+- 응답 `200` `{"accepted": true}`. lease는 `done`, job은 `done`이 된다.
+- 결과 본문 전체(`output_tail`, `junit` 포함)는 job별 파일
+  `<데몬 디렉터리>/pool/results/<job_id>.json`에 쓴다. job(과 `leases.json`)에는
+  요약(`outcome`, `exit_code`, `platform`, `commit`, `tree`, `duration`, `counts`,
+  `origin`, `worker_id`, `worker`, `submitted_at`)만 남는다.
+- 결과 전달(스케줄러 claunch-i5bqz.4와의 계약): 등록부는 완료 콜백(`on_done`)을 한
+  번 부르지만, 그것만으로는 전달을 보장하지 않는다(결과 수락과 스케줄러의 처리
+  사이에 데몬이 재기동될 수 있다). 그래서 완료된 job은 `acked: false`로 남고,
+  스케줄러는 `pending_results()`(수령 확인 전의 완료 job, 제출 순)로 결과를 읽고
+  `result_body(job_id)`로 본문 전체를 읽은 뒤 `ack(job_id)`를 부른다. `ack` 전까지
+  결과 본문 파일과 job은 정리(`KEEP_FINISHED`) 대상이 아니며, `ack`가 본문 파일을
+  지운다. 스케줄러는 기동할 때 `pending_results()`를 한 번 읽는다.
 
 ### 4.5 반납
 
@@ -463,6 +476,9 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
   해시로만 저장한다. 토큰도 인증에는 해시만 쓰고, 평문은 첫 인증 전까지만(2.3)
   레코드에 있다. 데몬 디렉터리는 런처 홈 아래이므로 테스트 격리 가드
   (`config.RealHomeInTest`)가 적용된다.
+- 결과 본문은 `pool/results/<job_id>.json`에 따로 쓴다(4.4). `leases.json`은
+  grant·진행 보고·반납·회수마다 다시 쓰이므로 본문을 싣지 않는다. 수령 확인
+  (`ack`) 전의 결과는 재기동 뒤에도 `pending_results()`로 다시 읽힌다.
 - heartbeat가 lease 만료 시각만 연장할 때는 파일을 다시 쓰지 않는다. 재기동 뒤의
   만료 시각은 4.6의 유예가 정한다.
 - 스케줄러(.4)가 재기동 뒤 같은 요청을 다시 `offer`하면 job이 둘이 된다. 그래서

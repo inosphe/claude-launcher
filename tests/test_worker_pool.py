@@ -434,6 +434,93 @@ def test_http_fake_worker_end_to_end(tmp_path):
     asyncio.run(run())
 
 
+def test_result_body_lives_outside_leases_json_and_waits_for_ack(tmp_path):
+    clock = Clock()
+    done = []
+    pool = _pool(tmp_path, clock, on_done=done.append)
+    wid, token, rec = _approved(pool)
+    jid = pool.offer(dict(JOB))
+    lid = _claim(pool, rec)["lease_id"]
+    leases = tmp_path / "pool" / "leases.json"
+    before = leases.stat().st_size
+    junit = "<testsuite>" + "x" * (3 * 1024 * 1024) + "</testsuite>"
+    pool.result(rec, lid, {"protocol": 1, "outcome": "failed", "exit_code": 1,
+                           "platform": PLATFORM, "counts": {"failed": 1},
+                           "output_tail": "y" * 200_000, "junit": junit})
+    # leases.json carries the summary only; the body is the job's own file.
+    assert leases.stat().st_size < before + 4096
+    assert "junit" not in done[0]["result"] and done[0]["result"]["counts"] == {"failed": 1}
+    assert pool.result_body(jid)["junit"] == junit
+    # The daemon restarts before the scheduler took the result: it is still there.
+    again = _pool(tmp_path, clock)
+    pending = again.pending_results()
+    assert [j["job_id"] for j in pending] == [jid]
+    assert again.result_body(jid)["output_tail"] == "y" * 200_000
+    assert again.ack(jid) is True
+    assert again.pending_results() == [] and again.result_body(jid) is None
+    assert again.ack(jid) is False
+    assert _pool(tmp_path, clock).pending_results() == []
+
+
+def test_unacked_results_are_not_trimmed(tmp_path, monkeypatch):
+    monkeypatch.setattr(worker_pool, "KEEP_FINISHED", 1)
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    ids = []
+    for n in range(3):
+        ids.append(pool.offer({**JOB, "job_id": f"j-{n}"}))
+        lid = _claim(pool, rec)["lease_id"]
+        pool.result(rec, lid, {"protocol": 1, "outcome": "passed"})
+    assert [j["job_id"] for j in pool.pending_results()] == ids
+    for jid in ids:
+        pool.ack(jid)
+    assert len([j for j in pool.jobs.values() if j["state"] == "done"]) <= 1
+
+
+def test_http_large_result_is_accepted_and_oversize_refused(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        person = {"Authorization": "Bearer secret"}
+        try:
+            reg = await (await client.post("/pool/register", json={
+                "protocol": 1, "name": "big", "platform": PLATFORM,
+                "workspaces": ["claunch"], "enroll_secret": SECRET})).json()
+            wid = reg["worker_id"]
+            await client.post(f"/api/pool/workers/{wid}/approve", headers=person)
+            token = (await (await client.post("/pool/register/status", json={
+                "protocol": 1, "worker_id": wid, "enroll_secret": SECRET})).json())["token"]
+            auth = {"Authorization": f"Bearer {token}"}
+            pool = app["worker_pool"]
+            for n in range(2):
+                pool.offer({**JOB, "job_id": f"j-big-{n}"})
+            lease = (await (await client.post("/pool/lease", headers=auth,
+                                              json={"protocol": 1, "wait": 0})).json())["lease"]
+            junit = "<t>" + "x" * (4 * 1024 * 1024 - 16) + "</t>"
+            resp = await client.post(f"/pool/lease/{lease['lease_id']}/result", headers=auth, json={
+                "protocol": 1, "outcome": "passed", "exit_code": 0, "platform": PLATFORM,
+                "output_tail": "y" * (256 * 1024), "junit": junit})
+            assert resp.status == 200, await resp.text()
+            assert pool.result_body(lease["job"]["job_id"])["junit"] == junit
+            lease = (await (await client.post("/pool/lease", headers=auth,
+                                              json={"protocol": 1, "wait": 0})).json())["lease"]
+            resp = await client.post(f"/pool/lease/{lease['lease_id']}/result", headers=auth, json={
+                "protocol": 1, "outcome": "passed", "junit": "x" * (worker_pool.RESULT_BODY_MAX + 10)})
+            assert resp.status == 413 and (await resp.json())["code"] == "too_large"
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_http_pool_disabled(tmp_path, monkeypatch):
     from aiohttp.test_utils import TestClient, TestServer
 
