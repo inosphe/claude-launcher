@@ -1411,6 +1411,33 @@ def _pgid_of(proc: subprocess.Popen) -> int:
         return 0
 
 
+#: The test suite's marked path to ``bd`` (claunch-4d3qx). ``tests/conftest.py``
+#: makes ``<pytest basetemp>/claunch-test-<session>-<worker>-<pid>/bd``, a link
+#: to the real binary, and exports its path here; a serve a test daemon starts
+#: then runs with that path as argv[0], so ``ps`` alone names the test run
+#: that left it. The real ``bd`` refuses an unknown flag (1.3.4: ``Error:
+#: unknown flag``), which is why the mark is a path and not an argument, and a
+#: process's environment cannot be read from another namespace, which is why
+#: it is on the command line at all. **Nothing in production sets it**: unset,
+#: the argv is the one the daemon has always run.
+TEST_BINARY_ENV = "CLAUNCH_TEST_BD_SERVE_BINARY"
+
+
+def argv_with_test_mark(argv: list) -> list:
+    """``argv`` with its bare ``bd`` replaced by :data:`TEST_BINARY_ENV`'s path.
+
+    Only a bare name is replaced, and only by a path whose file name is the
+    same: a test that hands the manager its own fake (an absolute path) keeps
+    it, and the identity check (``_not_the_recorded_serve`` compares base
+    names) reads the marked serve as the same binary.
+    """
+    marked = os.environ.get(TEST_BINARY_ENV, "")
+    if (marked and argv and os.sep not in argv[0] and "/" not in argv[0]
+            and os.path.basename(marked) == argv[0]):
+        return [marked, *argv[1:]]
+    return argv
+
+
 def _popen_serve(argv: list, cwd: str, extra_env: dict) -> subprocess.Popen:
     """Start ``bd serve`` as a CHILD OF ITS OWN GROUP.
 
@@ -1429,6 +1456,7 @@ def _popen_serve(argv: list, cwd: str, extra_env: dict) -> subprocess.Popen:
     child whose stderr nobody reads stops inside ``write()`` and answers
     nothing (claunch-k4trz).
     """
+    argv = argv_with_test_mark(argv)
     env = dict(os.environ)
     env.update(extra_env or {})
     kwargs: dict = {

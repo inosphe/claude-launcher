@@ -811,3 +811,42 @@ def repo_history_guard(pytestconfig):
         yield guard
     finally:
         guard.uninstall()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def marked_bd_serve_binary(tmp_path_factory):
+    """Every real ``bd serve`` a test daemon starts names this test run.
+
+    ``bd_serve.TEST_BINARY_ENV`` points the daemon's spawn at
+    ``<basetemp>/claunch-test-<session>-<worker>-<pid>/bd``, a link to the
+    real ``bd``, so the serve's argv[0] carries the mark (claunch-4d3qx: pid
+    12371 and eleven unrecorded serves were found on 2026-11-26 with nothing
+    on their command lines to say who started them). Set in ``os.environ``
+    for the whole session so a daemon subprocess inherits it. No ``bd`` on
+    PATH, or no symlinks (Windows without the privilege): nothing is set and
+    the spawn runs ``bd`` as before.
+    """
+    import _proc_tree
+
+    real = shutil.which("bd")
+    if real is None or os.name == "nt":
+        yield None
+        return
+    link_dir = tmp_path_factory.getbasetemp() / _proc_tree.SERVE_MARK
+    link_dir.mkdir(parents=True, exist_ok=True)
+    link = link_dir / "bd"
+    try:
+        if not link.exists():
+            link.symlink_to(os.path.realpath(real))
+    except OSError:
+        yield None
+        return
+    previous = os.environ.get(beads_serve.TEST_BINARY_ENV)
+    os.environ[beads_serve.TEST_BINARY_ENV] = str(link)
+    try:
+        yield link
+    finally:
+        if previous is None:
+            os.environ.pop(beads_serve.TEST_BINARY_ENV, None)
+        else:
+            os.environ[beads_serve.TEST_BINARY_ENV] = previous
