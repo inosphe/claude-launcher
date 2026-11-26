@@ -59,6 +59,7 @@ from .. import threads_mcp
 from .. import commit_detail, session_commits
 from .. import beads_db, beads_meta
 from .. import beads_backup
+from . import tree_access
 from .. import beads_service
 from .. import ghcli, prflow, projects, reposync, reposync_flow, spawn as spawn_mod, store, workspaces
 from .. import workspace_usage
@@ -1858,6 +1859,9 @@ def build_app(
     r.add_post("/api/sessions/{name}/handoff", h_session_handoff)
     r.add_delete("/api/sessions/{name}/handoff", h_session_handoff_cancel)
     r.add_post("/api/sessions/{name}/self-merge", h_session_self_merge)
+    r.add_get("/api/sessions/{name}/access", h_session_access)
+    r.add_post("/api/sessions/{name}/access", h_session_access_set)
+    r.add_get("/api/trees", h_trees)
     r.add_post("/api/sessions/{name}/pause", h_session_pause)
     r.add_post("/api/sessions/{name}/hold", h_session_idle_hold)
     r.add_post("/api/sessions/{name}/wake", h_session_wake)
@@ -18884,6 +18888,82 @@ async def h_session_self_merge(request: web.Request) -> web.Response:
         msg = str(exc)
         return json_error(404 if "no session" in msg.lower() else 400, msg)
     return json_response({**session.info(), "self_merge_allowed": bool(on)})
+
+
+def session_roles(app: web.Application, name: str) -> List[str]:
+    """``name``'s primary role in each local mesh it is in (claunch-fnu6g B)."""
+    mesh = app.get("mesh")
+    if mesh is None:
+        return []
+    try:
+        return [str(row.get("role") or "") for row in mesh.meshes_for_session(name)]
+    except Exception:
+        log.debug("mesh roles of %r unreadable", name, exc_info=True)
+        return []
+
+
+def session_access(app: web.Application, name: str) -> Optional[Dict[str, Any]]:
+    """What the start check reads (cflow2/access_gate.py): the session's
+    effective ro/rw with its reason, and whether this daemon enforces it
+    (``enforced`` -- this process has run the deploy backfill). None: no
+    such session."""
+    manager: SessionManager = app["manager"]
+    try:
+        session = manager.get(name)
+    except ManagerError:
+        return None
+    info = tree_access.resolve_access(session.sdef, session_roles(app, name))
+    return {**info, "session": name, "enforced": tree_access.STATE.enforced,
+            "change": tree_access.CHANGE_HOW}
+
+
+async def h_session_access(request: web.Request) -> web.Response:
+    """A session's ro/rw (claunch-fnu6g B): ``{access, source, reason,
+    default, location, explicit, enforced, trees}``."""
+    name = request.match_info["name"]
+    info = await asyncio.to_thread(session_access, request.app, name)
+    if info is None:
+        return json_error(404, f"no session {name!r}")
+    trees = await asyncio.to_thread(tree_access.owned_by, name)
+    return json_response({**info, "trees": trees})
+
+
+async def h_session_access_set(request: web.Request) -> web.Response:
+    """Set a session's ro/rw (body ``{"access": "ro"|"rw"|null}``; null
+    returns it to the default rule). A person's lever: only a dashboard
+    login may call it. A token-authenticated request -- every session holds
+    the token, so it would be a session granting itself write access -- is
+    403 whatever actor it declares (claunch-fnu6g B)."""
+    if request.get(actors.AUTH_VIA_KEY) != actors.AUTH_COOKIE:
+        return json_error(
+            403, "a session's ro/rw is set from the dashboard only (the session's detail "
+                 "panel); a token-authenticated request (a shell or an agent session) "
+                 "cannot change it")
+    if actors.from_request(request).get("kind") == actors.AGENT:
+        return json_error(403, "an agent session cannot change a session's ro/rw")
+    manager: SessionManager = request.app["manager"]
+    name = request.match_info["name"]
+    body = await _json_body(request)
+    value = body.get("access")
+    if value is not None and value not in tree_access.ACCESS_VALUES:
+        return json_error(400, f"access must be one of {', '.join(tree_access.ACCESS_VALUES)} "
+                               f"or null")
+    try:
+        manager.set_access(name, value, by="user")
+    except ManagerError as exc:
+        msg = str(exc)
+        return json_error(404 if "no session" in msg.lower() else 400, msg)
+    info = await asyncio.to_thread(session_access, request.app, name)
+    return json_response(info or {})
+
+
+async def h_trees(request: web.Request) -> web.Response:
+    """Every linked-worktree ownership record and the deploy backfill's
+    report (claunch-fnu6g A)."""
+    trees = await asyncio.to_thread(tree_access.load_trees)
+    return json_response({"trees": list(trees.values()),
+                          "backfill": tree_access.STATE.report,
+                          "enforced": tree_access.STATE.enforced})
 
 
 async def h_session_handoff_cancel(request: web.Request) -> web.Response:
