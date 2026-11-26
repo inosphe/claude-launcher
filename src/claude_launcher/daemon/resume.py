@@ -490,6 +490,7 @@ class ResumeNudge:
                 self._waiting[name] = WAIT_WORKING
                 return False
             log.info("resume nudge for %r dropped: it is working again", name)
+            self._settle_recent(name)
             return True
 
         if name in self._blank:
@@ -525,6 +526,7 @@ class ResumeNudge:
                     "resume nudge for %r held: %s", name,
                     "no run waits on it" if recent else "its cflow run is parked",
                 )
+                self._settle_recent(name)
                 return True
             block = idle_block(name) if recent else nudge_block(name)
 
@@ -539,7 +541,23 @@ class ResumeNudge:
             self._waiting[name] = WAIT_PASTE
             return False
         self.delivered.append(name)
+        self._settle_recent(name)
         return True
+
+    def _settle_recent(self, name: str) -> None:
+        """A recently-active session has had this restart's decision: the
+        long turn that put it on the list is spent (claunch-trh9f.5 review).
+        Left alone when the window closes on it, or it never came up -- the
+        turn is still owed its resume then."""
+        if name not in self._recent:
+            return
+        consume = getattr(self.manager, "consume_long_turn", None)
+        if consume is None:
+            return
+        try:
+            consume(name)
+        except Exception:  # noqa: BLE001 -- the nudge itself already settled
+            log.debug("consuming %r's long turn failed", name, exc_info=True)
 
     def _event(self, name: str) -> str:
         """What this session's notice is, for a ``session_resume`` entry of

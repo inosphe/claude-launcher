@@ -4407,6 +4407,18 @@ class SessionManager:
                           exc_info=True)
         return {"last_long_turn_at": at, "turns_observed": seen}
 
+    def consume_long_turn(self, name: str) -> None:
+        """The resume nudge has settled ``name``'s restored long turn
+        (delivered, held, or the session was working again): stop carrying
+        that turn forward, so the next restart does not count it a second
+        time (claunch-trh9f.5 review). A long turn this process's detector
+        sees later is new work and is recorded as before."""
+        work = self._restored_turns.get(name)
+        if not work or not work.get("long_turn_at"):
+            return
+        work["long_turn_at"] = None
+        self.persist_soon()
+
     def _note_restored_turns(self, name: str, entry: dict) -> Dict[str, Any]:
         """Keep the long-turn record ``entry`` carries for ``name`` and
         return it in the shape :attr:`resumed_idle_work` holds."""

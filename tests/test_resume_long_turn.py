@@ -198,3 +198,116 @@ def test_a_restore_fills_the_idle_work_record(home, tmp_path):
         "resting": {"long_turn_at": _iso(NOW - 600), "turns_seen": True}}
     assert resume.recent_idle(mgr.resumed_idle, now=NOW,
                               work=mgr.resumed_idle_work) == ["resting"]
+
+
+# -- a settled resume spends the restored long turn (review of be1148480) ---------
+
+class _Idle:
+    """A restored idle session as the resume nudge reads one."""
+
+    def __init__(self, name: str, cwd: str, *, deliver_ok: bool = True) -> None:
+        self.sdef = SessionDef(name=name, cwd=cwd)
+        self.exited = False
+        self.screen = type("S", (), {"bracketed_paste": True})()
+        self.delivered: list = []
+        self.deliver_ok = deliver_ok
+        self._activity = activity.Detector("claude")
+
+    def status(self, threshold=None) -> str:
+        return "idle"
+
+    async def deliver(self, text: str) -> bool:
+        if not self.deliver_ok:
+            return False
+        self.delivered.append(text)
+        return True
+
+
+class _Mgr(SessionManager):
+    def __init__(self, sessions: dict) -> None:
+        super().__init__(idle_threshold=0.5, scrollback=100, restore_default=True)
+        self._sessions.update(sessions)
+        self.persisted = 0
+
+    def persist_soon(self) -> None:
+        self.persisted += 1
+
+
+def _restart_with(mgr: _Mgr, name: str, at: float) -> None:
+    mgr._note_restored_turns(name, {"last_long_turn_at": _iso(at),
+                                    "turns_observed": True})
+
+
+def _run_nudge(mgr, recent, monkeypatch, *, gate_answer=True, window=5.0):
+    import asyncio
+
+    monkeypatch.setattr(resume, "INPUT_SETTLE", 0.0)
+    monkeypatch.setattr(resume, "gate", lambda cwd, scope, require_run=False: gate_answer)
+    nudge = resume.ResumeNudge(mgr, [], recent=recent, poll=0.01, window=window)
+
+    async def drain():
+        nudge.start()
+        if nudge._task is not None:
+            await asyncio.wait_for(nudge._task, 5.0)
+    asyncio.run(drain())
+    return nudge
+
+
+@pytest.mark.parametrize("gate_answer", [True, False], ids=["delivered", "held"])
+def test_a_settled_resume_is_not_repeated_at_the_next_restart(
+        home, tmp_path, monkeypatch, gate_answer):
+    """A 10-minute turn ended 5 min before restart 1; restart 1 resumes (or
+    holds) the idle session; restart 2 comes 25 min later, still inside
+    RECENT_OUTPUT of that turn. The turn was spent at restart 1, so restart 2
+    leaves it alone -- while the record still says turns are observed."""
+    session = _Idle("w", str(tmp_path))
+    mgr = _Mgr({"w": session})
+    _restart_with(mgr, "w", NOW - 300)
+    nudge = _run_nudge(mgr, ["w"], monkeypatch, gate_answer=gate_answer)
+    assert (nudge.delivered == ["w"]) is gate_answer
+    assert len(session.delivered) == int(gate_answer)
+    assert mgr.persisted == 1
+
+    rec = mgr._long_turn_record(session)
+    assert rec == {"last_long_turn_at": None, "turns_observed": True}
+    later = NOW + 1500
+    idle = {"w": _iso(later - 30)}
+    work = {"w": {"long_turn_at": rec["last_long_turn_at"],
+                  "turns_seen": rec["turns_observed"]}}
+    assert resume.recent_idle(idle, now=later, work=work) == []
+
+
+def test_an_undelivered_resume_keeps_the_long_turn(home, tmp_path, monkeypatch):
+    """The control: the paste never lands before the window closes, so the
+    turn is still owed its resume and the next restart counts it again."""
+    session = _Idle("w", str(tmp_path), deliver_ok=False)
+    mgr = _Mgr({"w": session})
+    _restart_with(mgr, "w", NOW - 300)
+    nudge = _run_nudge(mgr, ["w"], monkeypatch, window=0.2)
+    assert nudge.delivered == [] and session.delivered == []
+    assert mgr.persisted == 0
+
+    rec = mgr._long_turn_record(session)
+    assert rec == {"last_long_turn_at": _iso(NOW - 300), "turns_observed": True}
+    later = NOW + 1500
+    work = {"w": {"long_turn_at": rec["last_long_turn_at"], "turns_seen": True}}
+    assert resume.recent_idle({"w": _iso(later - 30)}, now=later, work=work) == ["w"]
+
+
+def test_a_new_long_turn_after_the_consumed_one_is_recorded(home, tmp_path, monkeypatch):
+    session = _Idle("w", str(tmp_path))
+    mgr = _Mgr({"w": session})
+    _restart_with(mgr, "w", NOW - 300)
+    _run_nudge(mgr, ["w"], monkeypatch)
+    # the fake clock only after the nudge: it patches time.monotonic, which
+    # the event loop reads too
+    clock = _Clock()
+    monkeypatch.setattr(activity.time, "monotonic", clock)
+    _turn(session._activity, clock, 400)
+    assert mgr._long_turn_record(session)["last_long_turn_at"] is not None
+
+
+def test_consume_long_turn_on_a_session_without_a_record_is_a_no_op(home):
+    mgr = _Mgr({})
+    mgr.consume_long_turn("nobody")
+    assert mgr.persisted == 0
