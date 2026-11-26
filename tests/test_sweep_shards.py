@@ -570,6 +570,46 @@ def test_known_failures_on_a_worker_shard_leave_the_commit_receipt_green(
     assert _check(repo, receipts) == 0
 
 
+def test_run_and_check_summaries_name_the_known_failures_they_excluded(
+        repo, receipts, tmp_path, monkeypatch, capsys):
+    """The shard run's receipt summary and check's green line carry the
+    same note as describe and merge_ready (claunch-i5bqz.14)."""
+    excluded = ["tests/test_m00.py::test_k", "tests/test_m01.py::test_k"]
+    _mixed(monkeypatch, _pool_remote(2, excluded))
+    command = _fake_pytest(tmp_path)
+    note = "2 known failure(s) excluded (baseline claunch/windows-py3.12)"
+    capsys.readouterr()
+    assert _run_shard(repo, receipts, command, 0) == 0
+    run_out = capsys.readouterr().out
+    receipt_line = run_out[run_out.index("receipt: "):]
+    assert f"\n  {note}" in receipt_line
+    for index in range(1, 4):
+        assert _run_shard(repo, receipts, command, index) == 0
+    assert note not in capsys.readouterr().out
+    assert _assemble(repo, receipts) == 0
+    capsys.readouterr()
+    assert _check(repo, receipts) == 0
+    lines = capsys.readouterr().out.splitlines()
+    green = next(i for i, line in enumerate(lines) if " green: " in line)
+    assert lines[green + 1] == f"  {note}"
+    assert lines[green + 2].startswith("command: ")
+
+
+def test_run_and_check_summaries_without_known_failures_add_no_note(
+        repo, receipts, tmp_path, capsys, local_sweep_grant):
+    command = _fake_pytest(tmp_path)
+    capsys.readouterr()
+    for index in range(4):
+        assert _run_shard(repo, receipts, command, index) == 0
+    assert _assemble(repo, receipts) == 0
+    assert _check(repo, receipts) == 0
+    out = capsys.readouterr().out
+    assert "known failure" not in out
+    lines = out.splitlines()
+    green = next(i for i, line in enumerate(lines) if " green: " in line)
+    assert lines[green + 1].startswith("command: ")
+
+
 def test_an_unknown_failure_on_a_worker_shard_keeps_the_commit_receipt_red(
         repo, receipts, tmp_path, monkeypatch):
     excluded = ["tests/test_m00.py::test_k", "tests/test_m01.py::test_k"]
