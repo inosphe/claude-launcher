@@ -169,7 +169,17 @@ const sameCall = (fn) => {
 // A body with its string text and comments blanked, so a class name
 // ("beads-detail-ws") or a label ("claunch notices") does not read as the
 // module variable of that name. The ${...} of a template literal stay code.
+/* The same body is blanked many times over (once per candidate literal in
+   writtenInPlace, again for each part below); the result depends only on the
+   text, so it is kept (claunch-1tzhf). */
+var codeOfCache;
 function codeOf(body) {
+  if (!codeOfCache) codeOfCache = new Map();
+  let hit = codeOfCache.get(body);
+  if (hit === undefined) { hit = blankText(body); codeOfCache.set(body, hit); }
+  return hit;
+}
+function blankText(body) {
   let out = "", i = 0;
   const tpl = [];
   while (i < body.length) {

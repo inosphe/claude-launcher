@@ -75,6 +75,18 @@ async function api(raw, opts = {}) {
   throw Error('unexpected body ' + JSON.stringify(body));
 }
 
+/* The composer's timers (its 160 ms analyze debounce) go through these, so
+   `settle` can wait for the timers the composer actually set rather than for
+   a fixed 250 ms (claunch-1tzhf). The delays are the composer's own: nothing
+   here shortens them. */
+const pendingTimers = new Set();
+const trackedSetTimeout = (fn, ms, ...rest) => {
+  const id = setTimeout(() => { pendingTimers.delete(id); fn(...rest); }, ms);
+  pendingTimers.add(id);
+  return id;
+};
+const trackedClearTimeout = (id) => { pendingTimers.delete(id); clearTimeout(id); };
+
 const store = new Map();
 const localStorage = {
   getItem: key => store.has(key) ? store.get(key) : null,
@@ -89,7 +101,7 @@ const ctx = vm.createContext({
   document: {createElement: tag => new Element(tag),
     getElementById: id => id === 'term-glossary-open' ? trigger : null},
   api, localStorage, Event: class { constructor(type, opts) { this.type = type; this.bubbles = !!(opts || {}).bubbles; } },
-  setTimeout, clearTimeout, console,
+  setTimeout: trackedSetTimeout, clearTimeout: trackedClearTimeout, console,
 });
 vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/claude_launcher/web/static/glossary-composer.js'), 'utf8'), ctx);
 const composer = ctx.GlossaryComposer;
@@ -99,7 +111,18 @@ const panel = () => all(form).find(n => n.tag === 'section');
 const buttons = () => all(form).filter(n => n.tag === 'button');
 const labelled = label => buttons().find(b => textOf(b) === label);
 const choice = needle => buttons().find(b => b.className.split(' ').includes('gc-choice') && textOf(b).includes(needle));
-const settle = async () => { for (let i = 0; i < 10; i++) await new Promise(resolve => setTimeout(resolve, 25)); };
+// Settled: no composer timer is pending, and none was set during a few more
+// event-loop turns (the analyze answer resolves in a microtask chain after
+// the timer fires). Bounded by the old fixed wait, 250 ms.
+const turn = () => new Promise(resolve => setImmediate(resolve));
+const settle = async () => {
+  const limit = Date.now() + 250;
+  let quiet = 0;
+  while (quiet < 5 && Date.now() < limit) {
+    if (pendingTimers.size) { quiet = 0; await new Promise(resolve => setTimeout(resolve, 5)); }
+    else { quiet++; await turn(); }
+  }
+};
 const type = value => { field.value = value; field.setSelectionRange(value.length, value.length); composer.refresh(); };
 const switchTo = name => { currentName = name; composer.refresh(); };
 

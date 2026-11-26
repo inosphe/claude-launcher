@@ -257,9 +257,21 @@ function matchStep(node, st) {
   return true;
 }
 
+/* A selector is parsed once, not once per node it is tried against: query()
+   walks the whole document, and the parse was most of this file's run time
+   (claunch-1tzhf). The parsed steps are read only. */
+const parsedSelectors = new Map();
+function parseSelector(sel) {
+  let groups = parsedSelectors.get(sel);
+  if (!groups) {
+    groups = sel.split(",").map((one) => one.trim().split(/\s+/).map(parseStep));
+    parsedSelectors.set(sel, groups);
+  }
+  return groups;
+}
+
 function matches(node, sel) {
-  return sel.split(",").some((one) => {
-    const steps = one.trim().split(/\s+/).map(parseStep);
+  return parseSelector(sel).some((steps) => {
     const last = steps[steps.length - 1];
     if (!matchStep(node, last)) return false;
     let i = steps.length - 2;
