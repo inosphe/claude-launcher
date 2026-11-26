@@ -17,6 +17,7 @@ def test_history_is_bounded_durable_and_isolated_by_creation(tmp_path, monkeypat
     events = session_events.Events(tmp_path)
     for action in ("pause", "resume", "kill", "archive"):
         events.record(session, action, action)
+    events.flush()
     restored = session_events.Events(tmp_path)
     assert [e["kind"] for e in restored.rows(session)] == ["resume", "kill", "archive"]
     assert restored.rows(session) == events.rows(session)
@@ -108,6 +109,7 @@ def test_history_write_failure_does_not_change_control_result(tmp_path, monkeypa
         raise OSError("disk unavailable")
     monkeypatch.setattr(session_events.atomic, "replace", fail)
     event = events.record(session, "kill", "세션 종료 요청")
+    events.flush()
     assert events.rows(session) == [event]
     assert "could not persist session event" in caplog.text
 
@@ -130,6 +132,7 @@ def test_index_failure_does_not_change_control_result(tmp_path, monkeypatch, cap
 
     monkeypatch.setattr(search_records, "remember", fail)
     event = events.record(session, "kill", "세션 종료 요청")
+    events.flush()
 
     assert events.rows(session) == [event]
     restored = session_events.Events(tmp_path)
@@ -167,6 +170,7 @@ def test_a_locked_index_database_does_not_change_control_result(
 
     monkeypatch.setattr(search_records, "remember", locked)
     event = events.record(session, "kill", "세션 종료 요청")
+    events.flush()
 
     # The control operation returned, its row is on disk, and the failure was
     # reported rather than swallowed silently.
@@ -224,6 +228,7 @@ def test_a_reader_does_not_wait_on_the_index_write(tmp_path, monkeypatch):
     reader.start()
     writer.join(timeout=15)
     reader.join(timeout=15)
+    events.flush(timeout=60)
 
     assert not writer.is_alive(), "the writer never returned"
     assert not reader.is_alive(), "the reader never returned"
@@ -316,6 +321,7 @@ def test_two_threads_recording_the_first_event_of_one_session_keep_both(
     assert failures == [], f"record() raised: {failures}"
 
     # Both writers' rows are in the file, not just the one that wrote last.
+    events.flush()
     restored = session_events.Events(tmp_path)
     kinds = sorted(row["kind"] for row in restored.rows(session))
     assert kinds == ["fail", "kill"], (
@@ -336,3 +342,115 @@ def test_kill_records_request_then_exit_and_noop_is_silent(home, monkeypatch):
     mgr.shutting_down = True
     mgr._session_exited(session)
     assert len(mgr.events.rows(session)) == 2
+
+
+
+def _session(name="s1", created="first"):
+    return SimpleNamespace(sdef=SimpleNamespace(name=name), created_at=created)
+
+
+def test_record_returns_while_the_index_write_is_still_blocked(tmp_path, monkeypatch):
+    """``record`` must not wait for the file or the index (claunch-0ephi.3).
+
+    The index write is held open on the writer thread; ``record`` has to return
+    and the cache has to show the row before it is released.
+    """
+    from claude_launcher.daemon import search_records
+
+    gate, entered = threading.Event(), threading.Event()
+
+    def blocked(name, batch):
+        entered.set()
+        gate.wait(timeout=10)
+
+    monkeypatch.setattr(search_records, "remember", blocked)
+    events = session_events.Events(tmp_path)
+    session = _session()
+    try:
+        event = events.record(session, "kill", "요청")
+        assert events.rows(session) == [event]
+        assert entered.wait(timeout=5), "the writer never started the index write"
+    finally:
+        gate.set()
+        assert events.flush(timeout=60)
+
+
+def test_the_loop_thread_never_touches_the_file_or_the_index(tmp_path, monkeypatch):
+    from claude_launcher.daemon import search_records
+
+    loop_thread = threading.get_ident()
+    touched = []
+    original_replace = session_events.atomic.replace
+
+    def replace(*args):
+        touched.append(("replace", threading.get_ident()))
+        return original_replace(*args)
+
+    def remember(name, batch):
+        touched.append(("remember", threading.get_ident()))
+
+    monkeypatch.setattr(session_events.atomic, "replace", replace)
+    monkeypatch.setattr(search_records, "remember", remember)
+    events = session_events.Events(tmp_path)
+
+    async def scenario():
+        events.record(_session(), "kill", "요청")
+        await asyncio.to_thread(events.flush)
+
+    asyncio.run(scenario())
+    assert {kind for kind, _ in touched} == {"replace", "remember"}
+    assert all(ident != loop_thread for _, ident in touched)
+
+
+def test_index_writes_keep_one_call_per_record_in_recorded_order(tmp_path, monkeypatch):
+    """File rewrites coalesce; index writes must not -- ``remember`` sends only
+    the row it is given, so a merged call would drop rows from the index."""
+    from claude_launcher.daemon import search_records
+
+    calls = []
+    monkeypatch.setattr(search_records, "remember", lambda name, batch: calls.append((name, [e["kind"] for e in batch])))
+    events = session_events.Events(tmp_path)
+    one, two = _session("a"), _session("b")
+    for action, session in (("pause", one), ("resume", two), ("kill", one), ("archive", two)):
+        events.record(session, action, action)
+    assert events.flush(timeout=60)
+    assert calls == [("a", ["pause"]), ("b", ["resume"]), ("a", ["kill"]), ("b", ["archive"])]
+    restored = session_events.Events(tmp_path)
+    assert [e["kind"] for e in restored.rows(one)] == ["pause", "kill"]
+    assert [e["kind"] for e in restored.rows(two)] == ["resume", "archive"]
+
+
+def test_the_writer_survives_an_unexpected_exception(tmp_path, monkeypatch, caplog):
+    from claude_launcher.daemon import search_records
+
+    seen = []
+
+    def remember(name, batch):
+        seen.append(batch[0]["kind"])
+        if batch[0]["kind"] == "first":
+            raise RuntimeError("unexpected")
+
+    monkeypatch.setattr(search_records, "remember", remember)
+    events = session_events.Events(tmp_path)
+    session = _session()
+    events.record(session, "first", "첫")
+    events.record(session, "second", "둘")
+    assert events.flush(timeout=60)
+    assert seen == ["first", "second"]
+    assert "session events writer failed" in caplog.text
+
+
+def test_close_drains_the_queue_and_a_later_record_restarts_the_writer(tmp_path, monkeypatch):
+    from claude_launcher.daemon import search_records
+
+    seen = []
+    monkeypatch.setattr(search_records, "remember", lambda name, batch: seen.append(batch[0]["kind"]))
+    events = session_events.Events(tmp_path)
+    session = _session()
+    events.record(session, "one", "1")
+    assert events.close(timeout=60)
+    assert seen == ["one"]
+    assert [e["kind"] for e in session_events.Events(tmp_path).rows(session)] == ["one"]
+    events.record(session, "two", "2")
+    assert events.flush(timeout=60)
+    assert seen == ["one", "two"]

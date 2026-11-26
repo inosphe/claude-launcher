@@ -7,9 +7,11 @@ session definitions belong in this store.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
+import queue
 import sqlite3
 import threading
 import uuid
@@ -57,6 +59,14 @@ class Events:
     reentrant lock because :meth:`record` reads through :meth:`rows` -- the
     same thread takes it twice, and a plain ``Lock`` would deadlock there.
 
+    **The file rewrite and the index mirror run on one writer thread**
+    (claunch-0ephi.3): ``record`` appends to the cache under ``_lock`` and
+    returns, so the event loop does no disk or SQLite call here. File rewrites
+    coalesce (the writer dumps the newest cache once); index writes do not --
+    one ``remember`` per record, in the order recorded. :meth:`flush` waits for
+    the queue (tests, and anything that must read its own write back) and
+    :meth:`close` drains it at shutdown.
+
     The lock **ends before the index mirror** (claunch-tsmqd).
     :func:`search_records.remember` opens SQLite and commits, and that is the
     dominant cost of a ``record`` call -- on this host the index write alone
@@ -83,6 +93,14 @@ class Events:
         self.root = root / "session-events"
         self.cache = {}
         self._lock = threading.RLock()
+        # One writer thread owns every disk and SQLite write this class makes
+        # (claunch-0ephi.3): ``record`` may run on the event loop, so the file
+        # rewrite and the index mirror move behind a FIFO queue. A single
+        # consumer keeps the index writes in the order they were recorded.
+        self._jobs = queue.Queue()
+        self._writer = None
+        self._start_lock = threading.Lock()
+        self._dirty = set()
 
     def _key(self, session):
         return (session.sdef.name, getattr(session, "created_at", None))
@@ -91,17 +109,20 @@ class Events:
         digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()
         return self.root / (digest + ".json")
 
+    def _read(self, key):
+        try:
+            rows = json.loads(self._path(key).read_text(encoding="utf-8"))
+            if not isinstance(rows, list):
+                raise ValueError("invalid event history")
+            return [r for r in rows if isinstance(r, dict)][-LIMIT:]
+        except (OSError, ValueError):
+            return []
+
     def rows(self, session):
         key = self._key(session)
         with self._lock:
             if key not in self.cache:
-                try:
-                    rows = json.loads(self._path(key).read_text(encoding="utf-8"))
-                    if not isinstance(rows, list):
-                        raise ValueError("invalid event history")
-                    self.cache[key] = [r for r in rows if isinstance(r, dict)][-LIMIT:]
-                except (OSError, ValueError):
-                    self.cache[key] = []
+                self.cache[key] = self._read(key)
             return self.cache[key]
 
     def record(self, session, action, text, **details):
@@ -109,27 +130,78 @@ class Events:
                  "text": text, "at": datetime.now(timezone.utc).isoformat(),
                  "needs_action": False, "source": "session:" + session.sdef.name,
                  "details": details}
+        key = self._key(session)
         with self._lock:
             rows = self.rows(session)
             rows.append(event)
             del rows[:-LIMIT]
+            # The cache is current from here, so a reader sees the row at once.
+            # The file and the index are written by the writer thread.
+            first = key not in self._dirty
+            self._dirty.add(key)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        self._ensure_writer()
+        if first:
+            self._jobs.put(("file", key))
+        self._jobs.put(("index", session.sdef.name, event, loop))
+        return event
+
+    # -- writer thread ------------------------------------------------------
+
+    def _ensure_writer(self):
+        with self._start_lock:
+            if self._writer is None or not self._writer.is_alive():
+                self._writer = threading.Thread(target=self._drain, name="session-events-writer",
+                                                daemon=True)
+                self._writer.start()
+
+    def _drain(self):
+        while True:
+            job = self._jobs.get()
             try:
-                self.root.mkdir(parents=True, exist_ok=True)
-                path = self._path(self._key(session))
-                with atomic.scratch(path) as tmp:
-                    tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
-                    atomic.replace(tmp, path)
-            except OSError:
-                # A successful control operation must not appear to fail because
-                # its history could not be persisted (which would invite retries).
-                log.exception("could not persist session event for %s", session.sdef.name)
-        # Mirrored outside the lock: the row is in the cache and the file by now,
-        # and this call is the slow part (SQLite open + commit). The event loop
-        # reads through ``rows``, which takes the same lock, so doing this inside
-        # would park the loop behind this worker's disk write (claunch-tsmqd).
+                if job[0] == "stop":
+                    return
+                if job[0] == "file":
+                    self._write_file(job[1])
+                elif job[0] == "index":
+                    self._index(job[1], job[2], job[3])
+                elif job[0] == "flush":
+                    job[1].set()
+            except Exception:
+                # An exception must not end the thread: every later event of
+                # every session would then stay out of its file and the index.
+                log.exception("session events writer failed on %s", job[0])
+            finally:
+                self._jobs.task_done()
+
+    def _write_file(self, key):
+        # Coalesced: every record since the last write is in the cache, so one
+        # rewrite carries them all. The dump runs under the lock, because an
+        # append from another thread during ``json.dumps`` would serialize a
+        # list that is changing underneath it; the disk write runs outside it.
+        with self._lock:
+            self._dirty.discard(key)
+            text = json.dumps(self.cache[key], ensure_ascii=False)
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            path = self._path(key)
+            with atomic.scratch(path) as tmp:
+                tmp.write_text(text, encoding="utf-8")
+                atomic.replace(tmp, path)
+        except OSError:
+            # A successful control operation must not appear to fail because
+            # its history could not be persisted (which would invite retries).
+            log.exception("could not persist session event for %s", key[0])
+
+    def _index(self, name, event, loop):
+        # One call per record, in the order recorded: ``remember`` sends only
+        # the row it is given, so merging calls would drop rows from the index.
         try:
             from . import search_records
-            search_records.remember(session.sdef.name, [event])
+            search_records.remember(name, [event])
         except (OSError, sqlite3.Error):
             # The index is a mirror, so losing one write costs only an entry
             # until something rewrites it -- and it must not turn a completed
@@ -137,5 +209,36 @@ class Events:
             # ``OSError`` (its MRO is OperationalError -> DatabaseError ->
             # Error -> Exception), so a locked or full index database would
             # escape an ``OSError``-only guard (claunch-mxar3).
-            log.exception("could not index session event for %s", session.sdef.name)
-        return event
+            log.exception("could not index session event for %s", name)
+            return
+        if loop is not None:
+            # The change hooks queue work on the event loop (``enqueue`` returns
+            # at once with no running loop, so ``remember``'s own call from this
+            # thread does nothing); a new event is always a change.
+            try:
+                loop.call_soon_threadsafe(_notify)
+            except RuntimeError:
+                pass
+
+    def flush(self, timeout=None):
+        """Wait until every write queued so far is on disk and in the index."""
+        if self._writer is None or not self._writer.is_alive():
+            return True
+        done = threading.Event()
+        self._jobs.put(("flush", done))
+        return done.wait(timeout)
+
+    def close(self, timeout=5.0):
+        """Drain the queue and stop the writer (daemon shutdown)."""
+        writer = self._writer
+        if writer is None or not writer.is_alive():
+            return True
+        self._jobs.put(("stop",))
+        writer.join(timeout)
+        return not writer.is_alive()
+
+
+def _notify():
+    from . import search_records
+    for hook in list(search_records.change_hooks):
+        hook()
