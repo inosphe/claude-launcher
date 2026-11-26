@@ -14458,6 +14458,18 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
   body.rail-open #mobile-landing { display: none; }
 }
 
+/* Client → server board dump (claunch-6hhbz.3), in a Beads boards row. */
+.board-dump { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+.board-dump-bar, .board-dump-bulk { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.board-dump-conflict { border: 1px solid var(--border, #444); border-radius: 4px; padding: 6px; }
+.board-dump-conflict-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.board-dump-pick { display: inline-flex; gap: 4px; align-items: center; cursor: pointer; }
+.board-dump-diff { width: 100%; border-collapse: collapse; margin-top: 4px; table-layout: fixed; }
+.board-dump-diff th, .board-dump-diff td { text-align: left; padding: 2px 6px; vertical-align: top;
+  white-space: pre-wrap; overflow-wrap: anywhere; border-top: 1px solid var(--border, #444); }
+.board-dump-diff th:first-child, .board-dump-diff td:first-child { width: 8em; }
+.board-dump-list summary { cursor: pointer; }
+
 /* ---- The same header, mounted again (a canvas tile) ----
    A canvas tile mounts a second copy of the header, and that copy
    carries `data-sh="term-x"` instead of the ids (an id may appear once
@@ -14545,15 +14557,3 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 .term-header.landingq-open [data-sh="term-landingq"] {position: absolute; left: 14px; right: var(--tb-reserve, 96px); bottom: 8px;
   max-width: none; height: var(--lq-row); align-items: center;}
 .term-header.landingq-open [data-sh="term-details"] {top: calc(50% - (var(--lq-row) + 8px) / 2);}
-
-/* Client → server board dump (claunch-6hhbz.3), in a Beads boards row. */
-.board-dump { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
-.board-dump-bar, .board-dump-bulk { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.board-dump-conflict { border: 1px solid var(--border, #444); border-radius: 4px; padding: 6px; }
-.board-dump-conflict-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-.board-dump-pick { display: inline-flex; gap: 4px; align-items: center; cursor: pointer; }
-.board-dump-diff { width: 100%; border-collapse: collapse; margin-top: 4px; table-layout: fixed; }
-.board-dump-diff th, .board-dump-diff td { text-align: left; padding: 2px 6px; vertical-align: top;
-  white-space: pre-wrap; overflow-wrap: anywhere; border-top: 1px solid var(--border, #444); }
-.board-dump-diff th:first-child, .board-dump-diff td:first-child { width: 8em; }
-.board-dump-list summary { cursor: pointer; }
