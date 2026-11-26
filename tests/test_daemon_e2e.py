@@ -1120,14 +1120,35 @@ def test_scheduled_cflow_start_nudge_is_forced(home, tmp_path):
 
 def test_api_session_meta_and_workflow_request(home, tmp_path, monkeypatch):
     """A session's own page: its definition, its mesh memberships, and the
-    cflow slot it owns — plus the two ways to create a run in that slot."""
+    cflow slot it owns — plus the two ways to create a run in that slot.
+
+    The page also carries the session's board view, and ``tmp_path`` is a
+    registered workspace with no board yet, so the first read creates one
+    (``Board._br_admitted`` → ``create_board``). Since claunch-f9sd1 every
+    board is made with ``bd init --shared-server``, which reaches this
+    machine's shared Dolt server; ``tests/conftest.py``'s
+    ``no_real_shared_server_init`` refuses that fork and the route answered
+    500 (claunch-fy38u). The board is therefore given a recording runner:
+    this test is about the session page and the cflow slot, and board
+    creation has its own tests (``test_workspace_board_init``,
+    ``test_beads_daemon``).
+    """
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     _register_py_harness()
     from aiohttp.test_utils import TestClient, TestServer
 
     from claude_launcher import workspaces
     from claude_launcher.cflow import engine as cflow_engine
+    from claude_launcher.daemon import beads as beads_mod
     from claude_launcher.daemon import session as session_mod
+
+    br_calls = []
+
+    async def recording_br(argv, cwd):
+        # Every bd call is recorded and answered as an empty board: `init`
+        # and `config set` succeed, a listing is `[]`.
+        br_calls.append(list(argv))
+        return 0, "[]", ""
 
     monkeypatch.setattr(session_mod, "INPUT_READY_TIMEOUT", 0.2)
     monkeypatch.setattr(session_mod, "INPUT_SETTLE", 0.0)
@@ -1143,7 +1164,8 @@ def test_api_session_meta_and_workflow_request(home, tmp_path, monkeypatch):
 
     async def run():
         mgr = _manager()
-        app = build_app(mgr, "sekrit", started_at=time.monotonic())
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(),
+                        beads=beads_mod.Board(recording_br))
         client = TestClient(TestServer(app))
         await client.start_server()
         try:
@@ -1158,7 +1180,12 @@ def test_api_session_meta_and_workflow_request(home, tmp_path, monkeypatch):
             assert resp.status == 401  # authed like the rest of /api
 
             resp = await client.get("/api/sessions/s1/meta", headers=bearer)
+            assert resp.status == 200
             meta = await resp.json()
+            # The board read reached creation, and creation went to the
+            # recorder: the shared-server init was composed, not run.
+            inits = [a for a in br_calls if "init" in a]
+            assert inits and all("--shared-server" in a for a in inits)
             assert meta["session"]["harness"] == "py"
             assert meta["workspace"]["name"] == "proj"
             assert meta["meshes"] == []
