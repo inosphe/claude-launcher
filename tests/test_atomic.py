@@ -405,7 +405,12 @@ def test_the_probe_sees_the_overlap_the_lock_removes(tmp_path, monkeypatch):
 
 def test_the_backoff_sleep_is_taken_outside_the_lock(tmp_path, monkeypatch):
     """A writer waiting out a holder must not keep its stripe locked: the other
-    destinations that hash to it would wait for a holder they do not have."""
+    destinations that hash to it would wait for a holder they do not have.
+
+    The lock-versus-sleep order is not Windows-specific, so this runs on every
+    platform: outside Windows ``OSError`` drops the fourth constructor argument
+    and has no ``winerror`` attribute, so it is set on the instance here to
+    put the refusal on the retry path (claunch-y3fxf.1.4)."""
     dest = tmp_path / "doc.yaml"
     src = tmp_path / "doc.tmp"
     src.write_text("new", encoding="utf-8")
@@ -416,7 +421,9 @@ def test_the_backoff_sleep_is_taken_outside_the_lock(tmp_path, monkeypatch):
     def flaky(a, b):
         if state["left"] > 0:
             state["left"] -= 1
-            raise _perm(5)
+            exc = _perm(5)
+            exc.winerror = 5
+            raise exc
         return real(a, b)
 
     lock = atomic._dest_lock(dest)
