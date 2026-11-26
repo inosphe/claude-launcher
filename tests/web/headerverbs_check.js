@@ -33,6 +33,8 @@ const VERBS = [
   // the viewer's controls that act the same on both hosts (claunch-1ltfz.3)
   "term-zoom-out", "term-zoom-in", "term-zoom-level",
   "term-procsbtn", "term-landingqbtn",
+  // the HTML view's line block header, one remembered fold (plan c3-view)
+  "term-blockbar",
   // the data chips and the move (claunch-1ltfz.4)
   "term-timer", "term-timer-skip", "term-hold", "term-defupdate", "term-reparent",
 ];
@@ -56,6 +58,7 @@ const stubs = {
   window: { open: rec("window.open") },
   setFontSize: rec("setFontSize"), setTermProcsOpen: rec("setTermProcsOpen"),
   setTermLandingQOpen: rec("setTermLandingQOpen"),
+  setTranscriptBlockbar: rec("setTranscriptBlockbar"),
   // The data chips' actions, recorded with the reading/name they act on.
   termTimerClick: rec("termTimerClick"), termTimerSkipClick: rec("termTimerSkipClick"),
   readTermTimer: (name) => ({ reading: name }),
@@ -63,7 +66,7 @@ const stubs = {
   globalThis: { DefinitionUpdateUi: { apply: rec("DefinitionUpdateUi.apply") } },
   // the page's state the viewer verbs read: a size of 14 and both lines open
   fontSize: 14, FONT_STEP: 1, FONT_DEFAULT: 13,
-  termProcsOpen: true, termLandingQOpen: true,
+  termProcsOpen: true, termLandingQOpen: true, transcriptBlockbar: true,
 };
 const names = Object.keys(stubs);
 let ctx = { HEADER_VERBS: {}, runHeaderVerb: () => false };
@@ -74,7 +77,7 @@ try {
   check("the table evaluates", false, String(err));
 }
 
-check("the table holds the fifteen header verbs, five viewer verbs and five data-chip verbs",
+check("the table holds the fifteen header verbs, six viewer verbs and five data-chip verbs",
       JSON.stringify(Object.keys(ctx.HEADER_VERBS).sort()) === JSON.stringify(VERBS.slice().sort()),
       Object.keys(ctx.HEADER_VERBS));
 
@@ -104,6 +107,7 @@ const EXPECT = {
   "term-zoom-level": { session: ["setFontSize", 13], canvas: ["setFontSize", 13] },
   "term-procsbtn": { session: ["setTermProcsOpen", false], canvas: ["setTermProcsOpen", false] },
   "term-landingqbtn": { session: ["setTermLandingQOpen", false], canvas: ["setTermLandingQOpen", false] },
+  "term-blockbar": { session: ["setTranscriptBlockbar", false], canvas: ["setTranscriptBlockbar", false] },
   // The data chips (claunch-1ltfz.4): the session screen's press acts on the
   // attached session's reading (no argument, the painter's own state); a
   // tile's acts on a reading of the tile's session, or on its name.
@@ -147,7 +151,7 @@ for (const id of VERBS.filter((v) => !v.startsWith("term-zoom-") && !PAINTER_WIR
 // The tile routes the same fifteen ids to hooks.verb.
 const set = /const TILE_VERBS = new Set\(\[([\s\S]*?)\]\);/.exec(canvas);
 const tileIds = set ? set[1].match(/"term-[a-z-]+"/g).map((s) => s.slice(1, -1)).sort() : [];
-check("canvas tile: TILE_VERBS is the same twenty-five ids",
+check("canvas tile: TILE_VERBS is the same twenty-six ids",
       JSON.stringify(tileIds) === JSON.stringify(VERBS.slice().sort()), tileIds);
 check("canvas tile: a verb press calls hooks.verb with the tile's session",
       /hooks\.verb\(name, sessionName, el\)/.test(canvas));
@@ -218,12 +222,19 @@ check("fleet and briefing are drawable as canvas windows",
      zoom −/px/+   the page's size, in place      (verbs above)
      procs, landing the tile session's own lines   (verbs above + below)
      take size, link the tile's own grid / channel (TILE_OWN, paintTileLink)
-     conn, CLI/HTML, blockbar  hidden on a tile    (paintHeaderViewer)
-   None of them is forwarded to the session screen any more. */
+     conn          the tile's channel: its grade, and the page's one panel
+                   about that channel             (TILE_OWN, paintConnChip)
+     CLI/HTML      the tile's body: terminal or its own HTML view
+                   (the copy's change listener, setTileMode, paintTileViewSwitch)
+     blockbar      the HTML view row's one fold, up over a tile's HTML view
+   conn and CLI/HTML·blockbar are the user's choices (plan c3-conn, c3-view,
+   2026-11-26). None of them is forwarded to the session screen any more. */
 const own = /const TILE_OWN = \{([\s\S]*?)\n  \};/.exec(canvas);
 const ownIds = own ? (own[1].match(/^\s*"term-[a-z-]+":/gm) || []).map((s) => s.trim().slice(1, -2)).sort() : [];
-check("canvas tile: take size and link act on the tile's own grid and channel",
-      JSON.stringify(ownIds) === JSON.stringify(["term-link", "term-size"]), ownIds);
+check("canvas tile: take size, link and conn act on the tile's own grid and channel",
+      JSON.stringify(ownIds) === JSON.stringify(["term-conn", "term-link", "term-size"]), ownIds);
+check("canvas tile: conn opens the page's panel about the tile's own link",
+      !!own && /"term-conn": \(t\) => \{\s*if \(t && hooks\.connPanel\) hooks\.connPanel\(t\.session, \(\) => t\.link \|\| null\);\s*\}/.test(own[1]));
 check("canvas tile: link attaches the tile's channel again",
       !!own && /"term-link": \(t\) => \{ if \(t && !t\.link\) attachTile\(t, \{ focused: true, wake: true \}\); \}/.test(own[1]));
 
@@ -235,27 +246,45 @@ function sliceFn(text, head) {
   if (i < 0) return "";
   return text.slice(i, text.indexOf("\n}\n", i) + 3);
 }
-const hv = src.indexOf("const TILE_HIDDEN_VIEWER =");
-const viewerSrc = hv < 0 ? "" : src.slice(hv, src.indexOf("\n}\n", hv) + 3);
+const viewerSrc = [
+  sliceFn(src, "function paintHeaderViewer("), sliceFn(src, "function paintTileViewSwitch("),
+  sliceFn(src, "function channelLinkGrade("), sliceFn(src, "function paintConnChip("),
+].join("");
 const zoomSrc = sliceFn(src, "function syncZoomControls(");
-check("app.js declares paintHeaderViewer and syncZoomControls(find)", !!viewerSrc && !!zoomSrc);
+check("app.js declares paintHeaderViewer and syncZoomControls(find)",
+      !!zoomSrc && viewerSrc.includes("function paintHeaderViewer(")
+        && viewerSrc.includes("function paintTileViewSwitch(")
+        && viewerSrc.includes("function channelLinkGrade(") && viewerSrc.includes("function paintConnChip("));
+check("app.js no longer hides conn, CLI/HTML and blockbar on a tile", !/TILE_HIDDEN_VIEWER/.test(src));
 const vcalls = [];
 function bar() {
   const els = {};
   const mk = (id) => ({
-    id, textContent: "", disabled: false, cls: new Set(),
+    id, textContent: "", title: "", disabled: false, cls: new Set(), attrs: {},
     classList: {
       add: (c) => els[id].cls.add(c),
+      remove: (c) => els[id].cls.delete(c),
       toggle: (c, on) => (on ? els[id].cls.add(c) : els[id].cls.delete(c)),
       contains: (c) => els[id].cls.has(c),
     },
+    setAttribute: (k, v) => { els[id].attrs[k] = String(v); },
+    getAttribute: (k) => (k in els[id].attrs ? els[id].attrs[k] : null),
+    // the CLI|HTML pair's two radios, on the fieldset only
+    radios: id === "term-view" ? [{ value: "cli", checked: true }, { value: "html", checked: false }] : [],
+    querySelectorAll: () => els[id].radios,
   });
   for (const id of ["term-zoom-out", "term-zoom-in", "term-zoom-level", "term-conn",
                     "term-view", "term-blockbar", "term-procsbtn", "term-landingqbtn",
                     "term-landingq", "term-procs", "m-zoom-out", "m-zoom-in",
                     "term-timer", "term-timer-skip", "term-hold", "term-defupdate"]) els[id] = mk(id);
+  // the template's blockbar starts hidden (index.html)
+  els["term-blockbar"].cls.add("hidden");
   return els;
 }
+// The page state the conn chip and the view switch read: the connection
+// panel's source and whether it is open, the control socket, the fold.
+const page = { linkPanelOpen: false, linkPanelSource: null, control: true, transcriptBlockbar: true };
+const WS = { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 };
 let viewer = null;
 const screen = bar();
 const $ = (id) => screen[id] || null;
@@ -264,7 +293,13 @@ try {
     "paintLandingQLine", "tileProcsFor", "readTermLandingQ",
     "paintTimerChip", "readTermTimer", "paintHoldChip", "tileFetched", "tileQueued",
     "termTimerBusy", "termTimerSkipBusy", "holdBusy", "globalThis",
-    zoomSrc + viewerSrc + "\nreturn { paintHeaderViewer };")(
+    "page", "WebSocket",
+    "const controlUp = () => page.control;\n"
+      + zoomSrc
+      + viewerSrc.replace(/\blinkPanelOpen\b/g, "page.linkPanelOpen")
+          .replace(/\blinkPanelSource\b/g, "page.linkPanelSource")
+          .replace(/\btranscriptBlockbar\b/g, "page.transcriptBlockbar")
+      + "\nreturn { paintHeaderViewer, channelLinkGrade };")(
     $, 14, 8, 28,
     (v, at) => { vcalls.push(["procs", v, at.name, at.live, at.box && at.box.id, at.button && at.button.id]); return true; },
     (v, at) => { vcalls.push(["landing", v, at.live, at.box && at.box.id, at.button && at.button.id]); return { changed: false }; },
@@ -276,7 +311,8 @@ try {
     (chip, q) => vcalls.push(["hold", chip && chip.id, q]),
     (cache, name, read, route) => { vcalls.push(["fetch", cache === "QUEUED", name, read, route]); return { queued: name }; },
     "QUEUED", false, false, false,
-    { DefinitionUpdateUi: { paint: (chip, name) => vcalls.push(["defupdate", chip && chip.id, name]) } });
+    { DefinitionUpdateUi: { paint: (chip, name) => vcalls.push(["defupdate", chip && chip.id, name]) } },
+    page, WS);
 } catch (err) {
   check("paintHeaderViewer evaluates", false, String(err));
 }
@@ -294,9 +330,15 @@ if (viewer) {
   check("canvas tile: the zoom pill shows the page's size", tile["term-zoom-level"].textContent === "14px",
         tile["term-zoom-level"].textContent);
   check("canvas tile: the zoom pill leaves the phone's mirrors alone", screen["m-zoom-out"].disabled === false);
-  for (const id of ["term-conn", "term-view", "term-blockbar"]) {
-    check(`canvas tile: ${id} is hidden`, tile[id].cls.has("hidden"));
-  }
+  // conn (plan c3-conn): shown, graded by the tile's own channel.
+  check("canvas tile: the conn chip is shown", !tile["term-conn"].cls.has("hidden"), [...tile["term-conn"].cls]);
+  check("canvas tile: a tile with no channel grades warn",
+        tile["term-conn"].cls.has("warn") && !tile["term-conn"].cls.has("ok"), [...tile["term-conn"].cls]);
+  // CLI/HTML (plan c3-view): the pair says the tile's body; terminal by default.
+  check("canvas tile: the CLI|HTML pair is shown", !tile["term-view"].cls.has("hidden"));
+  check("canvas tile: a terminal tile's pair is on CLI",
+        tile["term-view"].radios[0].checked === true && tile["term-view"].radios[1].checked === false);
+  check("canvas tile: the blockbar stays hidden over the terminal", tile["term-blockbar"].cls.has("hidden"));
   check("canvas tile: the focused tile reads its own session's procs",
         JSON.stringify(vcalls.find((c) => c[0] === "read")) === JSON.stringify(["read", "s2", true]), vcalls);
   check("canvas tile: the procs line is the tile session's, in the tile's box",
@@ -317,6 +359,39 @@ if (viewer) {
         one("hold") === JSON.stringify(["hold", "term-hold", { queued: "s2" }]), vcalls);
   check("canvas tile: the definition chip draws the tile session's rail row",
         one("defupdate") === JSON.stringify(["defupdate", "term-defupdate", "s2"]), vcalls);
+  // Per tile: two tiles, one on HTML with an open channel, one on CLI with a
+  // closed one, painted with the panel open on the first.
+  page.linkPanelOpen = true;
+  page.linkPanelSource = { name: "s4", link: () => null };
+  const t4 = bar(), t5 = bar();
+  viewer.paintHeaderViewer("s4", "canvas", (id) => t4[id] || null,
+                           { focused: true, mode: "html", link: { readyState: WS.OPEN } });
+  viewer.paintHeaderViewer("s5", "canvas", (id) => t5[id] || null,
+                           { focused: false, mode: "cli", link: { readyState: WS.CLOSED } });
+  check("conn: an open channel on a live control socket grades ok",
+        t4["term-conn"].cls.has("ok") && !t4["term-conn"].cls.has("warn"), [...t4["term-conn"].cls]);
+  check("conn: a closed channel grades down", t5["term-conn"].cls.has("down"), [...t5["term-conn"].cls]);
+  check("conn: the chip of the tile the panel reads is open, the other is not",
+        t4["term-conn"].cls.has("open") && t4["term-conn"].attrs["aria-expanded"] === "true"
+          && !t5["term-conn"].cls.has("open") && t5["term-conn"].attrs["aria-expanded"] === "false");
+  check("conn: the tile chips leave the session screen's chip alone",
+        screen["term-conn"].cls.size === 0, [...screen["term-conn"].cls]);
+  check("view: an HTML tile's pair is on HTML",
+        t4["term-view"].radios[1].checked === true && t4["term-view"].radios[0].checked === false);
+  check("view: the blockbar is up over an HTML tile, pressed while its row shows",
+        !t4["term-blockbar"].cls.has("hidden") && t4["term-blockbar"].attrs["aria-pressed"] === "true");
+  check("view: the other tile keeps its CLI pair and hidden blockbar",
+        t5["term-view"].radios[0].checked === true && t5["term-blockbar"].cls.has("hidden"));
+  page.transcriptBlockbar = false;
+  viewer.paintHeaderViewer("s4", "canvas", (id) => t4[id] || null,
+                           { focused: true, mode: "html", link: { readyState: WS.OPEN } });
+  check("view: a folded row unpresses the tile's blockbar", t4["term-blockbar"].attrs["aria-pressed"] === "false");
+  page.control = false;
+  check("conn: an open channel with the control socket down grades warn",
+        viewer.channelLinkGrade({ readyState: WS.OPEN }, 0).grade === "warn");
+  check("conn: a channel still attaching grades warn",
+        (page.control = true, viewer.channelLinkGrade({ readyState: WS.CONNECTING }, 0).grade) === "warn");
+  page.linkPanelOpen = false; page.linkPanelSource = null; page.transcriptBlockbar = true;
   vcalls.length = 0;
   viewer.paintHeaderViewer("s3", "canvas", (id) => bar()[id], { focused: false });
   check("canvas tile: a tile not being read draws the last answer without a request",
@@ -326,8 +401,8 @@ if (viewer) {
 // over the tile's procs box) and whether it is the one being read.
 check("app.js hands a tile's bar to paintHeaderState as the canvas host",
       src.includes('header: (name, status, find, opts) => paintHeaderState(name, status, find, "canvas", opts),'));
-check("canvas tile: the bar is painted through tileFind with the tile's focus",
-      canvas.includes("hooks.header(t.session, status, tileFind(t), { focused: focused === t.session })")
+check("canvas tile: the bar is painted through tileFind with the tile's focus, link and body",
+      /hooks\.header\(t\.session, status, tileFind\(t\), \{\s*focused: focused === t\.session,[\s\S]*?link: t\.link \|\| null,\s*mode: t\.mode === "html" \? "html" : "cli",\s*\}\)/.test(canvas)
         && canvas.includes('(id) => (id === "term-procs" ? t.procs || null : t.header.find(id))'));
 
 // paintTileLink, sliced from canvas-page.js: up only while the tile has a
@@ -376,14 +451,17 @@ check("defupdate: the chip paints and applies for a named session",
   const paneIds = Object.keys(PANES);
   const own2 = ["term-landing"];   // landing-wait.js paints and opens each mount's own
   const loose = ids.filter((id) => !tileIds.includes(id) && !ownIds.includes(id)
-    && !paneIds.includes(id) && !["term-conn", "term-view", "term-blockbar"].includes(id)
+    && !paneIds.includes(id) && !["term-view"].includes(id)
     && !own2.includes(id));
   check("every header control is handled on a tile", loose.length === 0 && ids.length > 40,
         { loose, count: ids.length });
 }
+// The CLI|HTML pair is a pair of radios: the tile acts on its change.
+check("canvas tile: the CLI|HTML pair's change sets the tile's body",
+      /root\.addEventListener\("change", \(ev\) => \{[\s\S]*?closest\('\[data-sh="term-view"\]'\)[\s\S]*?setTileMode\(tiles\.get\(sessionName\), input\.value === "html" \? "html" : "cli"\);/.test(canvas));
 // The viewer controls a tile shows are verbs or the tile's own.
 for (const id of ["term-zoom-out", "term-zoom-level", "term-zoom-in", "term-size", "term-link",
-                  "term-procsbtn", "term-landingqbtn"]) {
+                  "term-procsbtn", "term-landingqbtn", "term-conn", "term-blockbar"]) {
   check(`canvas tile: ${id} is handled on the canvas`, tileIds.includes(id) || ownIds.includes(id));
 }
 

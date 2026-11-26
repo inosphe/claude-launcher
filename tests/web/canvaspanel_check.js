@@ -51,6 +51,8 @@ function matches(n, sel) {
   if (!sel || !n || !n.classes) return false;
   if (sel.includes(",")) return sel.split(",").some((s) => matches(n, s.trim()));
   if (sel === "[data-sh]") return n.dataset && n.dataset.sh != null;
+  const sh = /^\[data-sh="([^"]+)"\]$/.exec(sel);
+  if (sh) return !!n.dataset && n.dataset.sh === sh[1];
   if (sel.startsWith("[")) return false;
   if (sel.startsWith(".")) return n.classes.has(sel.slice(1));
   return n.tag === sel || n.classes.has(sel);
@@ -192,12 +194,26 @@ function build(o = {}) {
     mount(host) {
       const root = node("div");
       const byId = {};
-      for (const id of [...Object.keys(PANE_BUTTONS), "term-title"]) {
+      for (const id of [...Object.keys(PANE_BUTTONS), "term-title", "term-conn", "term-blockbar"]) {
         const b = node("button");
         b.dataset.sh = id;
         byId[id] = b;
         root.append(b);
       }
+      // The CLI|HTML pair: a fieldset with two radios, as index.html has it.
+      const view = node("fieldset");
+      view.dataset.sh = "term-view";
+      for (const value of ["cli", "html"]) {
+        const label = node("label");
+        const input = node("input");
+        input.type = "radio";
+        input.value = value;
+        input.checked = value === "cli";
+        label.append(input);
+        view.append(label);
+      }
+      byId["term-view"] = view;
+      root.append(view);
       host.append(root);
       return { root, find: (id) => byId[id] || null };
     },
@@ -241,6 +257,7 @@ function build(o = {}) {
     panes: () => HEADER_PANES,
     openPane: (id, name) => ctx.CanvasPage.togglePanel(name, HEADER_PANES[id]),
   };
+  Object.assign(spec, o.spec || {});
   if (!o.noPane) {
     spec.pane = paneHook;
     spec.paneKinds = () => KINDS.slice();
@@ -490,6 +507,79 @@ const live = (mounts, kind, name) => mounts.filter((m) => m.live && m.kind === k
   const again = JSON.parse(store.get("claunch_canvaslayout:/"));
   check("the next save writes format 2 with the window",
         again.v === 2 && again.projects.claunch.presets[0].panels.length === 1, again);
+}
+
+/* ---- the viewer's per-tile controls (claunch-1ltfz.3, plan c3-view and
+   c3-conn, the user's choices of 2026-11-26) -------------------------------
+   CLI|HTML switches the tile's body to the session's HTML view in the tile's
+   own box (hooks.transcript) and back; the body is saved with the preset; the
+   HTML view stops with the page and comes back with it. conn opens the
+   page's connection panel about the tile's own channel (hooks.connPanel). */
+{
+  const views = [];
+  const conns = [];
+  const store = new Map();
+  const spec = {
+    transcript: (box, name) => {
+      const v = { box, name, live: true };
+      views.push(v);
+      box.replaceChildren(node("div"));
+      return { stop: () => { v.live = false; box.replaceChildren(); } };
+    },
+    connPanel: (name, link) => conns.push({ name, link }),
+  };
+  const b = build({ store, spec });
+  const { page } = b;
+  page.open("claunch");
+  page.openTile("s1");
+  page.openTile("s2");
+  const tile = tileNode(b.nodes["canvas-view"], "s1");
+  const root = findAll(tile, "canvas-tile-head")[0].kids[0];
+  const radios = findAll(root, "input");
+  const choose = (value) => {
+    for (const r of radios) r.checked = r.value === value;
+    root.fire("change", { target: radios.find((r) => r.value === value) });
+  };
+  const log = findAll(tile, "canvas-tile-log")[0];
+  check("a tile has an HTML view box, hidden on the terminal", !!log && log.hidden === true);
+  choose("html");
+  const liveViews = () => views.filter((v) => v.live).map((v) => v.name);
+  check("CLI|HTML on HTML draws the tile session's HTML view in the tile's box",
+        JSON.stringify(liveViews()) === '["s1"]' && views[0].box === log, liveViews());
+  check("...shows that box and marks the tile", log.hidden === false && tile.classes.has("canvas-tile-html"));
+  check("...and leaves the other tile on its terminal",
+        !tileNode(b.nodes["canvas-view"], "s2").classes.has("canvas-tile-html"));
+  check("...and the address does not move", b.loc.hash === "#/canvas?project=claunch", b.loc.hash);
+  choose("html");
+  check("a second change to the same body opens no second view", views.length === 1, views.length);
+  const blob = JSON.parse(store.get("claunch_canvaslayout:/"));
+  const saved = blob.projects.claunch.presets[0].members;
+  check("the preset saves the tile's body",
+        saved.find((m) => m.session === "s1").mode === "html"
+          && !("mode" in saved.find((m) => m.session === "s2")), saved);
+  page.stop();
+  check("leaving the canvas stops the HTML view", liveViews().length === 0, liveViews());
+  page.open("claunch");
+  check("coming back draws it again", JSON.stringify(liveViews()) === '["s1"]', liveViews());
+  const b2 = build({ store: new Map(store), spec });
+  b2.page.open("claunch");
+  check("a reload restores the tile on its HTML view",
+        tileNode(b2.nodes["canvas-view"], "s1").classes.has("canvas-tile-html")
+          && views.filter((v) => v.live && v.name === "s1").length === 2,
+        views.map((v) => [v.name, v.live]));
+  choose("cli");
+  check("CLI|HTML on CLI stops the view and hides its box",
+        views[1].live === false && log.hidden === true && !tile.classes.has("canvas-tile-html"),
+        views.map((v) => [v.name, v.live]));
+  // conn: the press goes to the page's panel, about this tile's own link.
+  const conn = root.kids.find((k) => k.dataset.sh === "term-conn");
+  root.fire("click", { target: conn, preventDefault() {} });
+  check("conn opens the connection panel about the tile's session",
+        conns.length === 1 && conns[0].name === "s1" && typeof conns[0].link === "function", conns);
+  check("...reading the tile's channel (none while it is not attached)", conns[0].link() === null);
+  check("...and nothing is forwarded", b.forwarded.length === 0, b.forwarded);
+  page.closeTile && page.closeTile("s1");
+  b2.page.stop();
 }
 
 /* ---- modules: one instance per create() ---------------------------------- */
