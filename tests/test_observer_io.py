@@ -159,3 +159,18 @@ def test_adopt_does_not_replace_a_row_the_loop_installed_meanwhile(served):
     service.data["sessions"]["s1"] = {"summary": "newer"}
     service.adopt(rows)
     assert service.data["sessions"]["s1"] == {"summary": "newer"}
+
+
+def test_an_exited_session_is_not_read_into_the_caches_unless_ended_is_asked(served):
+    tmp_path, session, manager, mesh = served
+    session.exited = True
+    manager.events = session_events.Events(tmp_path)
+    service = observer.Observer(manager, mesh)
+    rows = service.warm([session], ended=False)
+    # The light row still needs the observer file; the two timeline readers stay cold.
+    assert "s1" in rows
+    assert service.reports.cache == {}
+    assert manager.events.cache == {}
+    service.warm([session], ended=True)
+    assert "s1" in service.reports.cache
+    assert manager.events.cache

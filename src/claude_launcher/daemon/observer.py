@@ -470,13 +470,17 @@ class Observer:
                 _index(name, row.get("events", []))
         return self.data["sessions"].get(name, {})
 
-    def warm(self, sessions):
+    def warm(self, sessions, ended=True):
         """Every blocking read the snapshot route needs, for a worker thread.
 
         Reads each unloaded session's file and mirrors it into the index,
         imports the pre-upgrade records once, and fills the report and session
-        event caches. It changes no state the loop writes: the rows come back
-        for :meth:`adopt` to install on the loop (claunch-0ephi.3).
+        event caches. With ``ended=False`` an exited session gets only its file
+        (its light row reads the summary and usage), as :meth:`snapshot` skips
+        the other two readers for it: the first request must not read and keep
+        every killed and archived session's reports and events. It changes no
+        state the loop writes: the rows come back for :meth:`adopt` to install
+        on the loop (claunch-0ephi.3).
         """
         if not self.records_imported:
             search_records.import_current()
@@ -489,8 +493,9 @@ class Observer:
                 rows[name] = row
                 if row is not None:
                     _index(name, row.get("events", []))
-            self.reports.preload(name)
-            self.session_events.rows(session)
+            if ended or not session.exited:
+                self.reports.preload(name)
+                self.session_events.rows(session)
         return rows
 
     def adopt(self, rows):
@@ -871,7 +876,7 @@ def install(app):
         # the next request, rather than getting a timeline with missing records.
         sessions = list(observer.manager.list())
         names = {s.sdef.name for s in sessions}
-        observer.adopt(await asyncio.to_thread(observer.warm, sessions))
+        observer.adopt(await asyncio.to_thread(observer.warm, sessions, ended))
         timeline_names = [s.sdef.name for s in sessions if ended or not s.exited]
         recorded = await asyncio.to_thread(
             lambda: {name: _recorded(name) for name in timeline_names})
@@ -883,6 +888,9 @@ def install(app):
                        and s.sdef.name not in recorded]
             if not missing:
                 break
+            # It was exited when warmed and is live now: its caches are cold.
+            resumed = [s for s in observer.manager.list() if s.sdef.name in missing]
+            observer.adopt(await asyncio.to_thread(observer.warm, resumed, ended))
             recorded.update(await asyncio.to_thread(
                 lambda: {name: _recorded(name) for name in missing}))
         # ``snapshot`` now only reads memory: every file was read above. The
