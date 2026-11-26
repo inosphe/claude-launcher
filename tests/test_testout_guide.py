@@ -116,3 +116,42 @@ def test_windows_block_shape():
     assert block["commands"]["exclusion_add"].endswith("'F:\\t'")
     assert set(block["docs"]) == {"dev_drive", "performance_mode", "exclusion"}
     assert all(u.startswith("https://") for u in block["docs"].values())
+
+
+TRUSTED_KO = "신뢰할 수 있는 개발자 볼륨입니다.\r\n연결된 필터: WdFilter\r\n"
+
+
+def test_query_runs_fsutil_for_bytes_not_text():
+    run = _runner(TRUSTED_KO.encode("utf-8"))
+    g.query_dev_drive("F:", run)
+    _argv, kw = run.calls[0]
+    assert "text" not in kw and "encoding" not in kw
+
+
+def test_query_reads_cp949_bytes_as_trusted():
+    """A Korean Windows console program writes a pipe in CP949 (claunch-gb7db
+    review): read as UTF-8 that sentence was mojibake and the state unknown.
+    ``oem`` is Windows-only, so the code page is pinned as a candidate here."""
+    raw = TRUSTED_KO.encode("cp949")
+    with pytest.raises(UnicodeDecodeError):
+        raw.decode("utf-8")
+    assert g.decode_output(raw, ("utf-8", "oem", "cp949")) == TRUSTED_KO
+
+
+def test_query_with_cp949_bytes_reaches_trusted_through_the_candidates(monkeypatch):
+    monkeypatch.setattr(g, "DECODE_CANDIDATES", ("utf-8", "oem", "cp949"))
+    got = g.query_dev_drive("F:", _runner(TRUSTED_KO.encode("cp949")))
+    assert got["state"] == "trusted"
+
+
+def test_decode_output_utf8_bytes_and_str_and_none():
+    assert g.decode_output(TRUSTED_KO.encode("utf-8")) == TRUSTED_KO
+    assert g.decode_output("already text") == "already text"
+    assert g.decode_output(None) == ""
+
+
+def test_decode_output_skips_an_unknown_codec_and_falls_back_with_replacement():
+    raw = b"\xff\xfe broken"
+    out = g.decode_output(raw, ("no-such-codec", "utf-8"))
+    assert "�" in out
+    assert g.classify(out) == "unknown"

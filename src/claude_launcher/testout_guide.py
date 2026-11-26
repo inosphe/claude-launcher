@@ -37,6 +37,7 @@ first output line, so an unrecognized wording never reads as "no".
 
 from __future__ import annotations
 
+import locale
 import os
 import re
 import subprocess
@@ -45,6 +46,13 @@ from typing import Callable, Optional
 
 #: Seconds the read-only ``fsutil`` query may take before it counts as unknown.
 QUERY_TIMEOUT = 5.0
+
+#: The encodings fsutil's piped output is tried in, in order. A Windows
+#: console program writes a pipe in the console code page (CP949 on a Korean
+#: Windows), not UTF-8 (claunch-gb7db review). UTF-8 goes first because a
+#: CP949 Hangul byte sequence almost never decodes as strict UTF-8; ``oem``
+#: exists only on Windows and is skipped where it is unknown.
+DECODE_CANDIDATES = ("utf-8", "oem", None)  # None: the locale's preferred encoding
 
 DEV_DRIVE_DOC = "https://learn.microsoft.com/windows/dev-drive/"
 PERFORMANCE_MODE_DOC = (
@@ -108,6 +116,28 @@ def classify(output: str) -> str:
 Runner = Callable[..., subprocess.CompletedProcess]
 
 
+def decode_output(raw, candidates=None) -> str:
+    """``raw`` (fsutil's stdout or stderr bytes) as text.
+
+    ``candidates`` defaults to :data:`DECODE_CANDIDATES`, read at call time.
+    Each candidate is tried strictly; ``None`` stands for
+    ``locale.getpreferredencoding(False)``, and a codec this host does not
+    have (``oem`` off Windows) is skipped. When none decodes, UTF-8 with
+    replacement characters -- the sentence then matches nothing and the
+    state is ``unknown``, never ``no``.
+    """
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    for name in DECODE_CANDIDATES if candidates is None else candidates:
+        try:
+            return raw.decode(name or locale.getpreferredencoding(False))
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def query_dev_drive(drive: Optional[str], run: Optional[Runner] = None) -> dict:
     """Whether ``drive`` is a trusted Dev Drive, read with ``fsutil devdrv query``.
 
@@ -126,14 +156,11 @@ def query_dev_drive(drive: Optional[str], run: Optional[Runner] = None) -> dict:
         proc = run(
             ["fsutil", "devdrv", "query", drive],
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=QUERY_TIMEOUT,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return {"state": "unknown", "detail": f"fsutil did not run: {exc}"}
-    output = (proc.stdout or "") + (proc.stderr or "")
+    output = decode_output(proc.stdout) + decode_output(proc.stderr)
     first = next((line.strip() for line in output.splitlines() if line.strip()), "")
     if proc.returncode != 0:
         return {"state": "unknown", "detail": f"fsutil exit {proc.returncode}: {first}"}
@@ -143,7 +170,8 @@ def query_dev_drive(drive: Optional[str], run: Optional[Runner] = None) -> dict:
 def commands(resolved: str, drive: Optional[str]) -> dict:
     """Every command the card shows, with the root filled in.
 
-    Drive-letter commands are ``None`` when the root has no drive letter.
+    When the root has no drive letter, the drive-letter commands carry the
+    placeholder ``<drive>:`` for the user to fill in.
     """
     path = ps_quote(windows_path(resolved))
     letter = drive or "<drive>:"
