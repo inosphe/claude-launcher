@@ -48,12 +48,29 @@ class View:
         self.known = None
         self.seen = {}  # instance -> (reply number, task or choice) it arrived whole in
         self.texts = {}  # text_id -> the prompt it arrived with (claunch-trh9f.2)
+        self.rules = {}  # text_id -> the rule text it arrived with (claunch-trh9f.10)
         self.n = 0
 
     def forget(self):
         self.known = None
         self.seen = {}
         self.texts = {}
+        self.rules = {}
+
+    def _restore_rules(self, got):
+        """Rule texts left out (sent before, or above in this reply), in
+        reply order: a text is known from the first task that carries it."""
+        for field in ("tasks", "choices"):
+            for t in got.get(field) or []:
+                for r in t.get("rules") or []:
+                    if not isinstance(r, dict) or not r.get("text_id"):
+                        continue
+                    how = r.pop("text_omitted", None)
+                    if how is None:
+                        self.rules[r["text_id"]] = r["text"]
+                        continue
+                    assert r["text_id"] in self.rules, ("omitted, never sent", r["text_id"], how)
+                    r["text"] = self.rules[r["text_id"]]
 
     def _remember(self, got):
         for field in ("tasks", "choices"):
@@ -76,6 +93,7 @@ class View:
         meta = reply.pop("reply", None) or {}
         if meta.get("mode") != "delta":
             self._restore_prompts(reply)
+            self._restore_rules(reply)
             self.known = reply
             self._remember(reply)
             return reply
@@ -110,6 +128,7 @@ class View:
                     rebuilt.append(t)
             if field in got:
                 got[field] = rebuilt
+        self._restore_rules(got)
         for field in ("calls", "delegations"):
             listed = unchanged.get(field)
             if not listed:
@@ -754,6 +773,7 @@ class Walk:
         brief = cflow2_mcp.brief(reply_delta.with_text_ids(st))
         out = reply_delta.shape(tool, args, copy.deepcopy(brief), session="s1", cfg=ON,
                                 consult=self.daemon)
+        out = reply_delta.dedupe_rules(out)
         self.sizes["brief"].append(len(json.dumps(brief, ensure_ascii=False)))
         self.sizes["reply"].append(len(json.dumps(out, ensure_ascii=False)))
         self.modes.append(_mode(out))
@@ -1012,3 +1032,160 @@ def test_brief_keeps_why_a_finished_call_failed():
     assert out["calls"][0]["reason"] == "callee aborted"
     assert "value" not in out["calls"][0]
     assert "reason" not in out["calls"][1]
+
+
+# -- rule texts (claunch-trh9f.10) -------------------------------------------
+
+RULE_A = "rule A: " + "keep the issues apart. " * 10
+RULE_B = "rule B: " + "only the leader integrates. " * 5
+
+
+def _ruled_task(instance, head):
+    """A task as runtime.status gives it: the compiler appended the rule
+    texts to the prompt under the rules header, and lists them in 'rules'."""
+    prompt = f"{head}\n\n{reply_delta.RULES_HEADER}\n{RULE_A}\n{RULE_B}\n"
+    return {"instance": instance, "node": instance.split("@")[0], "label": "t",
+            "title": "T", "prompt": prompt,
+            "rules": [{"id": "a", "text": RULE_A}, {"id": "b", "text": RULE_B}]}
+
+
+def _ruled(*heads):
+    p = _payload()
+    p["tasks"] = [_ruled_task(f"t{i}@{i}", h) for i, h in enumerate(heads, 1)]
+    return p
+
+
+def _reply(payload, daemon, args=None):
+    """mcp.call_tool's order: ids, brief, shape, then once per reply."""
+    p = reply_delta.with_text_ids(payload)
+    p = cflow2_mcp.brief(p)
+    return reply_delta.dedupe_rules(_shape(p, daemon, args=args))
+
+
+def _rule_texts(out):
+    return [(t["instance"], r["id"], r.get("text"), r.get("text_omitted"))
+            for t in out["tasks"] for r in t.get("rules") or []]
+
+
+def test_the_header_is_the_compilers():
+    from claude_launcher.cflow2 import frontend, inputs
+    assert reply_delta.RULES_HEADER == frontend._RULES_HEADER == inputs.RULES_HEADER
+
+
+def test_rule_texts_leave_the_prompt_for_rules_with_their_own_ids():
+    raw = _ruled("issue x-1: assign it.")
+    out = reply_delta.with_text_ids(raw)
+    task = out["tasks"][0]
+    assert RULE_A not in task["prompt"] and RULE_B not in task["prompt"]
+    assert reply_delta.RULES_HEADER not in task["prompt"]
+    assert task["prompt"].startswith("issue x-1: assign it.\n\n")
+    assert reply_delta.RULES_MARK.format(ids="a, b") in task["prompt"]
+    assert "flow_rule" in task["prompt"]
+    assert [(r["id"], r["text"], r["text_id"]) for r in task["rules"]] == [
+        ("a", RULE_A, ir.text_id("rule", "a", RULE_A)),
+        ("b", RULE_B, ir.text_id("rule", "b", RULE_B))]
+    # the task's own id is of what the driver reads: the prompt without them
+    assert task["text_id"] == ir.text_id("T", task["prompt"], "")
+    # the payload runtime.status gave is not changed
+    assert raw["tasks"][0]["prompt"].endswith(f"{RULE_A}\n{RULE_B}\n")
+    assert "text_id" not in raw["tasks"][0]["rules"][0]
+
+
+def test_a_rule_text_the_section_does_not_hold_word_for_word_stays():
+    """Rendered differently (a ${...} filled in): that text is not cut, and
+    the brief keeps marking it in_prompt; the prompt keeps every word of it."""
+    raw = _ruled("head.")
+    raw["tasks"][0]["rules"] = [{"id": "a", "text": RULE_A},
+                                {"id": "b", "text": "rule B: ${data.x}"}]
+    out = cflow2_mcp.brief(reply_delta.with_text_ids(raw))
+    task = out["tasks"][0]
+    assert RULE_B in task["prompt"] and RULE_A not in task["prompt"]
+    # nothing matched at all: the prompt is the compiler's, unchanged
+    none = _ruled("head.")
+    none["tasks"][0]["rules"] = [{"id": "a", "text": "other words"}]
+    kept = reply_delta.with_text_ids(none)["tasks"][0]
+    assert kept["prompt"] == none["tasks"][0]["prompt"]
+    lone = _ruled("head.")
+    lone["tasks"][0]["rules"] = [{"id": "b", "text": RULE_B}]
+    task = cflow2_mcp.brief(reply_delta.with_text_ids(lone))["tasks"][0]
+    assert RULE_A in task["prompt"]  # not listed: never cut, never half cut
+    assert task["prompt"].count("keep the issues apart.") == 10
+
+
+def test_a_rule_text_goes_once_per_reply():
+    daemon = Daemon()
+    out = _reply(_ruled("issue x-1", "issue x-2", "issue x-3"), daemon)
+    texts = _rule_texts(out)
+    assert texts[:2] == [("t1@1", "a", RULE_A, None), ("t1@1", "b", RULE_B, None)]
+    assert all(t[2] is None and t[3] == "above" for t in texts[2:])
+    assert len(texts) == 6
+    full = reply_delta.with_text_ids(_ruled("issue x-1", "issue x-2"))
+    assert sum(1 for t in full["tasks"] for r in t["rules"] if r.get("text")) == 4
+
+
+def test_a_rule_text_sent_before_goes_as_its_id():
+    daemon = Daemon()
+    _reply(_ruled("issue x-1"), daemon)
+    out = _reply(_ruled("issue x-1", "issue x-2"), daemon)
+    assert _mode(out) == "delta"
+    new = out["tasks"][1]
+    assert [(r["id"], r.get("text"), r["text_omitted"]) for r in new["rules"]] == [
+        ("a", None, True), ("b", None, True)]
+    ids = [ir.text_id("rule", "a", RULE_A), ir.text_id("rule", "b", RULE_B)]
+    assert out["reply"]["rule_text_omitted"] == ids
+    assert out["reply"]["rule_note"] == reply_delta.RULE_NOTE
+    assert "flow_rule" in reply_delta.RULE_NOTE
+    # a restart: the whole 'first' reply leaves the sent rule texts out too
+    reply_delta.reset()
+    again = _reply(_ruled("issue x-3"), daemon)
+    assert again["reply"]["why"] == "first"
+    assert again["reply"]["rule_text_omitted"] == ids
+    assert all(r.get("text") is None for r in again["tasks"][0]["rules"])
+
+
+def test_a_session_that_never_got_a_rule_text_gets_it_whole():
+    daemon = Daemon()
+    out = _reply(_ruled("issue x-1"), daemon)
+    assert _full(out, "first")
+    assert [r["text"] for r in out["tasks"][0]["rules"]] == [RULE_A, RULE_B]
+
+
+@pytest.mark.parametrize("why", ["compaction", "uncertain", "requested"])
+def test_rule_texts_go_whole_when_the_context_may_be_lost(why):
+    daemon = Daemon()
+    _reply(_ruled("issue x-1"), daemon)
+    args = {}
+    if why == "requested":
+        args = {"full": True}
+    else:
+        daemon.answers = [why]
+    p = reply_delta.with_text_ids(_ruled("issue x-1", "issue x-2"))
+    if not args:
+        p = cflow2_mcp.brief(p)
+    out = _shape(p, daemon, args=args)
+    if not args:
+        out = reply_delta.dedupe_rules(out)
+    assert out["tasks"][0]["rules"][0]["text"] == RULE_A
+    assert "rule_text_omitted" not in (out.get("reply") or {})
+
+
+def test_only_the_mcp_reply_moves_rule_texts(monkeypatch):
+    """runtime.status -- what the web run panel, the CLI, routed asks and the
+    journal read -- keeps the compiler's prompt; only call_tool's reply moves
+    the rule texts out of it."""
+    raw = _ruled("issue x-1")
+    monkeypatch.setattr(cflow2_mcp, "_call", lambda name, args: copy.deepcopy(raw))
+    monkeypatch.setattr(cflow2_mcp, "_foreign_run", lambda args: True)
+    out = cflow2_mcp.call_tool("flow_status", {})
+    assert RULE_A not in out["tasks"][0]["prompt"]
+    assert out["tasks"][0]["rules"][0]["text"] == RULE_A
+    assert raw["tasks"][0]["prompt"].endswith(f"{RULE_A}\n{RULE_B}\n")
+    import inspect
+    assert "split_rules" not in inspect.getsource(runtime)
+
+
+def test_recall_finds_a_task_by_the_id_of_its_split_prompt():
+    raw = _ruled("issue x-1")
+    tid = reply_delta.with_text_ids(raw)["tasks"][0]["text_id"]
+    got = reply_delta.recall(raw, [tid])["recall"][0]
+    assert got["status"] == "recalled" and RULE_A not in got["prompt"]

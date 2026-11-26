@@ -128,8 +128,9 @@ TOOLS = [
             "'result' holds completed nodes' {outcome, value} in brief: one entry per "
             "distinct record ('same' lists the other keys holding it), a value field "
             "over 80 characters elided as '<elided: N chars>'; 'results' or 'full' "
-            "reads them whole. A rule whose text the task's prompt already carries is "
-            "listed by id with 'in_prompt' (flow_rule reads it). Every flow_* call "
+            "reads them whole. A rule's text is in 'rules' beside its own 'text_id', "
+            "not in the prompt; a rule text this reply or an earlier one already "
+            "carried has 'text_omitted' instead (flow_rule reads it). Every flow_* call "
             "that returns this payload returns it in brief. When the daemon's "
             "flow_reply_reduce is on, a reply that carries 'reply' is a delta: it "
             "leaves out what your previous flow_* reply already carried and names "
@@ -928,6 +929,10 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
         # claunch-2ybw3.8: what changed since this run's previous reply, when
         # daemon.flow_reply_reduce is on (off: the brief payload as before).
         out = reply_delta.shape(name, args, out, session=_session(), keep=keep)
+        if not args.get("full"):
+            # claunch-trh9f.10: a rule text once per reply -- after shape, so
+            # "above" never points at a task the delta left out
+            out = reply_delta.dedupe_rules(out)
     return out
 
 
@@ -969,8 +974,8 @@ def brief(payload: Dict[str, Any], keep: Any = ()) -> Dict[str, Any]:
     is not ``ok``: a wait's timeout carries the checks the next prompt reads
     (improv-leader-v2 reflect-pregate reads ``deployed-wait``'s exit and
     output from flow_status), a failure its reason. A rule whose text the task prompt
-    already carries (the compiler appends it under ``── 규칙 ──``) keeps only
-    its id. ``data.inputs`` is dropped when it equals the top-level
+    still carries (the compiler appends it under ``── 규칙 ──``; one
+    :func:`reply_delta.split_rules` could not move) keeps only its id. ``data.inputs`` is dropped when it equals the top-level
     ``inputs``. A finished call keeps only :data:`FINISHED_CALL_KEYS`, and
     an open one's ``fork.cause`` goes when ``fallback.cause`` says the same
     (:func:`_brief_call`). :func:`runtime.status` itself is unchanged: the web UI, CLI

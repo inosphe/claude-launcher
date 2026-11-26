@@ -9,6 +9,7 @@ import pytest
 
 from claude_launcher import mcp_server
 from claude_launcher.cflow2 import mcp as cflow2_mcp
+from claude_launcher.cflow2 import reply_delta
 
 FLOW_TOOLS = {"flow_start", "flow_status", "flow_report", "flow_select", "flow_fork", "flow_call",
               "flow_delegate", "flow_rule", "flow_collection", "flow_input",
@@ -222,7 +223,7 @@ def brief_project(project):
 
 def test_brief_payload_folds_aliases_and_elides_long_values(brief_project):
     """claunch-ejvoy.1: a flow_* call returns completed results once each, long
-    value fields elided, and rule text the prompt carries by id only; the
+    value fields elided, and rule text moved from the prompt to rules; the
     task's prompt, done_when, returns and the collections stay whole."""
     long_note = "x" * 500
     st, err = _call("flow_start", {"workflow": "brief2"})
@@ -239,8 +240,13 @@ def test_brief_payload_folds_aliases_and_elides_long_values(brief_project):
     assert "results=[key]" in st["result_elided"]
     task = st["tasks"][0]
     assert task["label"] == "second"
-    assert "be careful with the shared branch" in task["prompt"]
-    assert task["rules"] == [{"id": "careful", "in_prompt": True}]
+    # claunch-trh9f.10: the rule text left the prompt for 'rules', once, with
+    # its own id; the prompt keeps a line saying so
+    assert "be careful with the shared branch" not in task["prompt"]
+    assert "── 규칙: rules[] (careful)" in task["prompt"]
+    assert task["rules"] == [{"id": "careful", "text": "be careful with the shared branch",
+                              "text_id": reply_delta.rule_text_id(
+                                  {"id": "careful", "text": "be careful with the shared branch"})}]
     assert task["done_when"] == "done" and task["returns"] == {"ok": {"n": "int"}}
     assert st["collections"]["prs"]["kind"] == "queue"
     assert "inputs" not in st["data"] or st.get("inputs") is None
