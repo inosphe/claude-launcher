@@ -75,6 +75,7 @@ text or ``stale_id``.
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -260,6 +261,71 @@ def _map_rules(payload: dict, fn: Callable[[dict], Optional[dict]]) -> dict:
 
 def _rule_stub(rule: dict, how: Any) -> dict:
     return {**{k: v for k, v in rule.items() if k != "text"}, "text_omitted": how}
+
+
+#: What a choice may differ in from another instance of its node and still
+#: be folded onto it (claunch-trh9f.11): its id, when it opened, its prompt
+#: (carried as a diff) and that prompt's text id.
+FOLD_OWN = ("instance", "opened_at", "prompt", "text_id")
+
+
+def _fold_shape(choice: dict) -> str:
+    return json.dumps({k: v for k, v in choice.items() if k not in FOLD_OWN},
+                      ensure_ascii=False, sort_keys=True)
+
+
+def prompt_diff(base: str, prompt: str) -> List[str]:
+    """``prompt`` as the lines that change ``base`` into it: a unified diff
+    with no context lines and no file header."""
+    return [line for line in difflib.unified_diff(
+        base.splitlines(), prompt.splitlines(), lineterm="", n=0)
+        if not line.startswith(("---", "+++"))]
+
+
+def fold_choices(payload: Any) -> Any:
+    """Open choices of one node that differ only in their prompt, sent once
+    (claunch-trh9f.11 D3): the first that carries its prompt in this reply
+    stays whole and each later one keeps its ``instance``, ``opened_at`` and
+    ``text_id`` with ``same_as`` (that first instance) and ``prompt_diff``
+    (:func:`prompt_diff` from its prompt). A choice whose other fields
+    (options, chooser, ...) differ stays whole, and so does one whose diff
+    would be no shorter than its prompt. Run on the reply as it goes out --
+    after :func:`shape` -- so ``same_as`` always names a prompt this reply
+    carries: a choice the delta left out or whose prompt was omitted is no
+    base and is not folded."""
+    if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list):
+        return payload
+    bases: Dict[Tuple[str, str], dict] = {}
+    out, folded = [], False
+    for c in payload["choices"]:
+        if not (isinstance(c, dict) and isinstance(c.get("prompt"), str)
+                and c.get("instance") and c.get("node")):
+            out.append(c)
+            continue
+        group = (str(c["node"]), _fold_shape(c))
+        base = bases.get(group)
+        if base is None:
+            bases[group] = c
+            out.append(c)
+            continue
+        delta = prompt_diff(base["prompt"], c["prompt"])
+        if len(json.dumps(delta, ensure_ascii=False)) >= len(json.dumps(c["prompt"], ensure_ascii=False)):
+            out.append(c)
+            continue
+        slim = {k: c[k] for k in ("instance", "node", "label", "opened_at", "text_id") if k in c}
+        slim["same_as"] = base["instance"]
+        slim["prompt_diff"] = delta
+        out.append(slim)
+        folded = True
+    if not folded:
+        return payload
+    return {**payload, "choices": out, "choices_folded": FOLD_NOTE}
+
+
+#: The line a reply carries when it folded choices.
+FOLD_NOTE = ("a choice with same_as is that instance's choice (same options, chooser and "
+             "criteria) with its prompt changed by prompt_diff (unified diff lines, no "
+             "context); flow_status(full=true) returns it whole")
 
 
 def dedupe_rules(payload: Any) -> Any:

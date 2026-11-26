@@ -11564,6 +11564,9 @@ def _col_summary(r: "Run") -> Dict[str, Any]:
             for rec in recs:
                 counts[str(rec.get("status"))] = counts.get(str(rec.get("status")), 0) + 1
             entry["statuses"] = counts
+            if spec["status"].get("settled"):
+                # claunch-trh9f.11: the MCP brief leaves settled records out
+                entry["settled"] = list(spec["status"]["settled"])
         if spec["kind"] == "log":
             entry["cursor"] = cursors.get(name)
             entry["fresh"] = sum(1 for rec in recs

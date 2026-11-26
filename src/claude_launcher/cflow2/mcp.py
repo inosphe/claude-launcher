@@ -925,7 +925,9 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
         # claunch-trh9f.2: the id of each task's text, whole or brief
         out = reply_delta.with_text_ids(out)
         if not args.get("full"):
-            out = brief(out, keep=keep)
+            # claunch-trh9f.11: flow_collection is where the settled records
+            # are read back, so its own reply keeps them
+            out = brief(out, keep=keep, settled=name != "flow_collection")
         # claunch-2ybw3.8: what changed since this run's previous reply, when
         # daemon.flow_reply_reduce is on (off: the brief payload as before).
         out = reply_delta.shape(name, args, out, session=_session(), keep=keep)
@@ -933,6 +935,9 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
             # claunch-trh9f.10: a rule text once per reply -- after shape, so
             # "above" never points at a task the delta left out
             out = reply_delta.dedupe_rules(out)
+            # claunch-trh9f.11: after shape, so same_as names a choice whose
+            # prompt this very reply carries
+            out = reply_delta.fold_choices(out)
     return out
 
 
@@ -959,7 +964,7 @@ def _brief_field(v: Any) -> Any:
     return v if len(text) <= BRIEF_LIMIT else f"<elided: {len(text)} chars>"
 
 
-def brief(payload: Dict[str, Any], keep: Any = ()) -> Dict[str, Any]:
+def brief(payload: Dict[str, Any], keep: Any = (), settled: bool = True) -> Dict[str, Any]:
     """The status payload an agent tool returns (claunch-ejvoy.1): the run's
     status with completed results in brief and nothing carried twice.
 
@@ -978,7 +983,9 @@ def brief(payload: Dict[str, Any], keep: Any = ()) -> Dict[str, Any]:
     :func:`reply_delta.split_rules` could not move) keeps only its id. ``data.inputs`` is dropped when it equals the top-level
     ``inputs``. A finished call keeps only :data:`FINISHED_CALL_KEYS`, and
     an open one's ``fork.cause`` goes when ``fallback.cause`` says the same
-    (:func:`_brief_call`). :func:`runtime.status` itself is unchanged: the web UI, CLI
+    (:func:`_brief_call`). With ``settled`` a collection leaves out its
+    settled records and a log its records (:func:`_brief_collections`).
+    :func:`runtime.status` itself is unchanged: the web UI, CLI
     and daemon read the whole payload."""
     out = dict(payload)
     keep = {str(k) for k in keep or ()}
@@ -1021,7 +1028,53 @@ def brief(payload: Dict[str, Any], keep: Any = ()) -> Dict[str, Any]:
     data = out.get("data")
     if isinstance(data, dict) and "inputs" in data and data.get("inputs") == out.get("inputs"):
         out["data"] = {k: v for k, v in data.items() if k != "inputs"}
+    if settled and isinstance(out.get("collections"), dict):
+        cols, left_out = _brief_collections(out["collections"])
+        if left_out:
+            out["collections"] = cols
+            out["collections_omitted"] = COLLECTIONS_NOTE
     return out
+
+
+#: The line a brief payload carries when it left collection records out.
+COLLECTIONS_NOTE = ("collections leave out settled queue records (omitted) and log records "
+                    "(count only): flow_collection(action='list') or full=true returns them")
+
+
+def _brief_collections(cols: Dict[str, Any]) -> tuple:
+    """``cols`` as a brief payload carries them (claunch-trh9f.11): a queue
+    without the records whose status is settled -- their number, and their
+    keys while there are no more than :data:`reply_delta.NAMES_MAX`, under
+    ``omitted`` -- and a log with its count, seq and cursor but no records.
+    A finished job's evidence is what the coordinator's replies repeated;
+    the open records are the ones a driver acts on. Returns the collections
+    and whether anything was left out."""
+    from . import reply_delta
+
+    out: Dict[str, Any] = {}
+    left_out = False
+    for name, entry in cols.items():
+        items = entry.get("items") if isinstance(entry, dict) else None
+        if not isinstance(items, list) or not items:
+            out[name] = entry
+            continue
+        if entry.get("kind") == "log":
+            out[name] = {**entry, "items": [], "omitted": {"records": len(items)}}
+            left_out = True
+            continue
+        settled = set(entry.get("settled") or ())
+        done = [i for i in items if isinstance(i, dict) and i.get("status") in settled]
+        if not done:
+            out[name] = entry
+            continue
+        omitted: Dict[str, Any] = {"settled": len(done)}
+        key = entry.get("key")
+        if key and len(done) <= reply_delta.NAMES_MAX:
+            omitted["keys"] = [i.get(key) for i in done]
+        out[name] = {**entry, "items": [i for i in items if not (
+            isinstance(i, dict) and i.get("status") in settled)], "omitted": omitted}
+        left_out = True
+    return out, left_out
 
 
 #: What a finished call keeps in a brief payload (claunch-trh9f.1). The

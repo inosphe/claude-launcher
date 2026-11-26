@@ -4125,7 +4125,23 @@ kill-on-end는 끝난 런의 id와 같은 `after_run` 기록이 있으면 세션
   `prompt`에 남고 `{id, in_prompt: true}`로 표시한다. `runtime.status`(웹·CLI·저널)는
   컴파일러의 `prompt`를 그대로 둔다.
 - `data.inputs`: 최상위 `inputs`와 같으면 뺀다.
-- 작업의 `prompt`·`done_when`·`returns`, `collections`, `choices`, `asks`는 줄이지 않는다.
+- `collections`(claunch-trh9f.11): status를 선언한 queue는 status가 `settled` 값인
+  레코드를 `items`에서 빼고 `omitted`에 그 수(`settled`)와, `reply_delta.NAMES_MAX` 이하이면
+  그 키(`keys`)를 적는다. `count`·`statuses`는 컬렉션 전체 값 그대로다. log는 `items`를
+  비우고 `omitted.records`에 수를 적으며 `count`·`seq`·`cursor`·`fresh`는 그대로 둔다.
+  무엇이든 뺐으면 `collections_omitted` 한 줄이 `flow_collection(action='list')`와
+  `full=true`로 되찾는다고 적는다. `flow_collection`의 응답은 레코드를 빼지 않는다.
+  판정에 쓰는 `settled` 목록은 `runtime.status`의 컬렉션 항목에 같은 이름의 키로 실린다
+  (spec의 `status.settled`, 기존 키·값은 그대로).
+- `choices`(claunch-trh9f.11): 같은 `node`의 choice가 여러 인스턴스로 열려 있고
+  `instance`·`opened_at`·`prompt`·`text_id` 밖의 필드(options, chooser 등)가 같으면, 이
+  응답에서 prompt를 싣는 첫 인스턴스만 전문으로 두고 나머지는 `instance`·`opened_at`·
+  `text_id`와 `same_as`(그 첫 인스턴스), `prompt_diff`(첫 인스턴스 prompt에서 이 prompt로
+  가는 unified diff 줄, 문맥 줄과 파일 머리 없음)로 싣는다(`reply_delta.fold_choices`).
+  접기는 delta 처리(`shape`) 뒤에 하므로 `same_as`는 언제나 같은 응답 안에서 prompt를 싣는
+  choice를 가리킨다. diff가 prompt보다 짧지 않으면 접지 않는다. 접었으면
+  `choices_folded` 한 줄이 그 형식을 적는다. `full=true`는 접지 않는다.
+- 작업의 `prompt`·`done_when`·`returns`, `asks`는 줄이지 않는다.
 - `flow_status(results=[키])`는 그 키의 레코드를 전문으로, `flow_status(full=true)`는
   전체 payload를 돌려준다.
 
