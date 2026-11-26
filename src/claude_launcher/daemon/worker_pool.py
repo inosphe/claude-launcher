@@ -1,0 +1,965 @@
+"""The test worker pool's registry: workers, their tokens, jobs and leases
+(claunch-i5bqz.1).
+
+The protocol is ``docs/test-worker-pool.md``; this module is the daemon's half
+of it. A test worker (``claunch worker``, a separate process on another
+machine or launcher home) asks to register, a person approves it on this
+daemon, and from then on the worker beats, long-polls for a lease, reports
+progress and posts a result -- every request outbound from the worker, over
+the LAN or through a relay's ``PEER_OPEN`` bridge.
+
+* Worker records (``pending`` / ``approved`` / ``rejected`` / ``revoked``) and
+  the pending remote config change of each are kept in
+  ``<daemon dir>/pool/workers.json``. Tokens and enrolment secrets are stored
+  as SHA-256 hashes only; the token's plain text is handed to the worker once.
+* Jobs and leases are kept in ``<daemon dir>/pool/leases.json``, so a daemon
+  restart does not drop a run a worker is in the middle of: on load every
+  active lease's expiry is pushed to ``max(pool_lease_timeout,
+  window.REATTACH_GRACE)`` seconds after start. Putting a job on the queue is the
+  scheduler's (claunch-i5bqz.4): :meth:`WorkerPool.offer` /
+  :meth:`WorkerPool.withdraw`. A lease without a beat or a progress report for
+  ``pool_lease_timeout`` seconds is reclaimed by :meth:`WorkerPool.reap` and
+  its job goes back on the queue.
+
+The worker routes sit under ``/pool/`` -- outside ``/api/``, so the daemon's
+Bearer middleware does not apply -- and check the worker token themselves,
+like ``/peer/*``: the relay does not say who sent a request. The routes a
+person uses sit under ``/api/pool/`` behind the usual Bearer/cookie gate, and
+a session's approve/reject/revoke/config request is refused the way a borrow
+is (``api.h_window_borrow``).
+
+Nothing here touches the borrow runner (``daemon/window_borrow.py``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import re
+import secrets
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+from .. import atomic, store
+from . import paths
+
+log = logging.getLogger("claunch.daemon.worker_pool")
+
+PROTOCOL = 1
+#: The long-poll ceiling: a relay call gives up at 30s (``RelayUplink.peer_http``).
+MAX_WAIT = 25.0
+#: A result body's ceiling, the borrow's ``RESULT_BODY_MAX``.
+RESULT_BODY_MAX = 8 * 1024 * 1024
+#: Registration requests waiting for a person at once; more are refused.
+MAX_PENDING = 32
+#: Finished leases (and finished jobs) kept for the page.
+KEEP_FINISHED = 50
+#: How long a lease outlives a daemon restart before the reaper may take it:
+#: the window's own reattach grace (``daemon/window.py``), so a worker and a
+#: window waiter get the same time to come back.
+RESTART_GRACE = 300.0
+
+STATUSES = ("pending", "approved", "rejected", "revoked")
+JOB_KINDS = ("sweep", "shard", "targeted")
+PHASES = ("fetching", "checkout", "setup", "testing", "reporting")
+OUTCOMES = ("passed", "failed", "error", "timeout")
+OS_NAMES = ("windows", "linux", "macos")
+
+#: Fields a daemon may ask a worker to change (docs/test-worker-pool.md 5.1,
+#: claunch-i5bqz.3 CONTRACT). Range checks are the worker's.
+REMOTE_FIELDS = ("mode", "min_idle_seconds", "min_free_memory_mb", "min_free_cpu_pct",
+                 "cpu_count", "cpu_multiplier", "budget")
+BUDGET_FIELDS = ("total", "sweep_width", "targeted_width")
+REASON_CODES = ("unknown_field", "out_of_range", "not_remote_editable", "remote_edit_disabled",
+                "daemon_not_registered", "bad_request")
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+class PoolError(Exception):
+    """A protocol refusal: the HTTP status and the code of the doc's table 6."""
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+def _hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _iso(ts: Optional[float]) -> Optional[str]:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _num(value, default: float) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return out if out > 0 else default
+
+
+def settings(doc: Optional[dict] = None) -> dict:
+    """The pool's daemon settings (``store.DAEMON_DEFAULTS`` ``pool_*``), read live."""
+    cfg = store.daemon_config(doc)
+    return {
+        "enabled": bool(cfg.get("pool_enabled", True)),
+        "heartbeat": _num(cfg.get("pool_heartbeat"), 15.0),
+        "lease_timeout": _num(cfg.get("pool_lease_timeout"), 60.0),
+        "worker_timeout": _num(cfg.get("pool_worker_timeout"), 60.0),
+    }
+
+
+def pool_path() -> Path:
+    return paths.daemon_dir() / "pool" / "workers.json"
+
+
+def leases_path(workers: Path) -> Path:
+    return workers.with_name("leases.json")
+
+
+def results_dir(workers: Path) -> Path:
+    """Where result bodies live, one file per job: kept out of leases.json,
+    which is rewritten on every grant, progress report and reap."""
+    return workers.with_name("results")
+
+
+#: The result fields that stay on the job (and in leases.json); the rest
+#: (output_tail, junit) is the body, in :func:`results_dir`.
+SUMMARY_FIELDS = ("outcome", "exit_code", "platform", "commit", "tree", "duration",
+                  "counts", "origin", "worker_id", "worker", "submitted_at")
+
+
+def _str_list(value) -> List[str]:
+    if not isinstance(value, list):
+        return []
+    return [str(v) for v in value if isinstance(v, (str, int)) and str(v)]
+
+
+def _platform(value) -> dict:
+    if not isinstance(value, dict):
+        raise PoolError(400, "bad_request", "platform must be an object")
+    os_name = str(value.get("os") or "")
+    if os_name not in OS_NAMES:
+        raise PoolError(400, "bad_request", f"platform.os must be one of {', '.join(OS_NAMES)}")
+    python = str(value.get("python") or "")
+    if not re.match(r"^\d+\.\d+(\.\d+)?", python):
+        raise PoolError(400, "bad_request", "platform.python must be a version like 3.12.4")
+    out = {"os": os_name, "arch": str(value.get("arch") or ""), "python": python}
+    if value.get("release"):
+        out["release"] = str(value["release"])
+    if value.get("wsl"):
+        out["wsl"] = True
+    return out
+
+
+def _minor(version: str) -> str:
+    return ".".join(str(version or "").split(".")[:2])
+
+
+def platform_key(platform: dict) -> str:
+    """``<os>[-wsl]-py<major.minor>``: the key the per-platform baseline
+    (claunch-i5bqz.5) groups known failures by."""
+    platform = platform or {}
+    wsl = "-wsl" if platform.get("wsl") else ""
+    return f"{platform.get('os') or 'unknown'}{wsl}-py{_minor(platform.get('python') or '')}"
+
+
+def platform_matches(platform: dict, required: Optional[dict]) -> bool:
+    """Whether a worker on ``platform`` may take a job asking for ``required``."""
+    if not required:
+        return True
+    platform = platform or {}
+    if required.get("os") and required["os"] != platform.get("os"):
+        return False
+    if "wsl" in required and bool(required["wsl"]) != bool(platform.get("wsl")):
+        return False
+    if required.get("python") and _minor(required["python"]) != _minor(platform.get("python") or ""):
+        return False
+    return True
+
+
+def _safe_file(path: str) -> bool:
+    p = str(path).replace("\\", "/")
+    return bool(p) and not p.startswith("/") and not re.match(r"^[A-Za-z]:", p) \
+        and ".." not in p.split("/")
+
+
+def check_protocol(body: dict) -> None:
+    if body.get("protocol") != PROTOCOL:
+        raise PoolError(400, "protocol_unsupported",
+                        f"protocol {body.get('protocol')!r} is not supported (this daemon speaks {PROTOCOL})")
+
+
+def check_remote_set(change: object) -> dict:
+    """The ``set`` of a person's remote config change, keys checked against
+    :data:`REMOTE_FIELDS` (values are the worker's to range-check)."""
+    if not isinstance(change, dict) or not change:
+        raise PoolError(400, "bad_request", "set must be a non-empty object")
+    bad = [k for k in change if k not in REMOTE_FIELDS]
+    if bad:
+        raise PoolError(400, "not_remote_editable",
+                        f"cannot be changed remotely: {', '.join(sorted(map(str, bad)))}")
+    if "budget" in change:
+        budget = change["budget"]
+        if not isinstance(budget, dict) or not budget:
+            raise PoolError(400, "bad_request", "budget must be a non-empty object")
+        bad = [k for k in budget if k not in BUDGET_FIELDS]
+        if bad:
+            raise PoolError(400, "not_remote_editable",
+                            f"cannot be changed remotely: budget.{', budget.'.join(sorted(bad))}")
+    return dict(change)
+
+
+class WorkerPool:
+    """The registry. One per daemon (``app["worker_pool"]``).
+
+    ``clock`` is injectable for tests; ``daemon_name`` names this daemon in a
+    config change it sends (``config_change.daemon``); ``on_done`` /
+    ``on_requeue`` are the scheduler's hooks (claunch-i5bqz.4), called with the
+    job dict.
+    """
+
+    def __init__(self, path: Optional[Path] = None, *,
+                 clock: Callable[[], float] = time.time,
+                 daemon_name: Callable[[], str] = lambda: "",
+                 config: Optional[Callable[[], dict]] = None,
+                 on_done: Optional[Callable[[dict], None]] = None,
+                 on_requeue: Optional[Callable[[dict], None]] = None) -> None:
+        self.path = Path(path) if path is not None else pool_path()
+        self.clock = clock
+        self.daemon_name = daemon_name
+        # Looked up at call time so the daemon's settings are read live.
+        self.config = config or (lambda: settings())
+        self.on_done = on_done
+        self.on_requeue = on_requeue
+        self.workers: Dict[str, dict] = {}
+        self.jobs: Dict[str, dict] = {}
+        self.leases: Dict[str, dict] = {}
+        self._queue: List[str] = []
+        self._cond: Optional[asyncio.Condition] = None
+        self._load()
+        self._load_leases()
+
+    # ---- persistence ---------------------------------------------------- #
+
+    def _load(self) -> None:
+        try:
+            doc = json.loads(atomic.read_text(self.path))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            log.warning("worker pool: unreadable %s, starting empty", self.path, exc_info=True)
+            return
+        workers = doc.get("workers") if isinstance(doc, dict) else None
+        if isinstance(workers, dict):
+            self.workers = {k: v for k, v in workers.items() if isinstance(v, dict)}
+
+    def _load_leases(self) -> None:
+        path = leases_path(self.path)
+        try:
+            doc = json.loads(atomic.read_text(path))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError):
+            log.warning("worker pool: unreadable %s, no jobs kept", path, exc_info=True)
+            return
+        if not isinstance(doc, dict):
+            return
+        self.jobs = {k: v for k, v in (doc.get("jobs") or {}).items() if isinstance(v, dict)}
+        self.leases = {k: v for k, v in (doc.get("leases") or {}).items() if isinstance(v, dict)}
+        self._queue = [j for j in doc.get("queue") or [] if j in self.jobs
+                       and self.jobs[j].get("state") == "queued"]
+        floor = self.clock() + max(self.config()["lease_timeout"], RESTART_GRACE)
+        for lease in self.leases.values():
+            if lease.get("state") == "active":
+                lease["expires"] = max(float(lease.get("expires") or 0), floor)
+
+    def _save_leases(self) -> None:
+        path = leases_path(self.path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = json.dumps({"version": 1, "queue": self._queue, "jobs": self.jobs,
+                           "leases": self.leases}, ensure_ascii=False)
+        with atomic.scratch(path) as tmp:
+            tmp.write_text(data, encoding="utf-8")
+            atomic.replace(tmp, path)
+
+    def _save(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        data = json.dumps({"version": 1, "workers": self.workers}, ensure_ascii=False, indent=1)
+        with atomic.scratch(self.path) as tmp:
+            tmp.write_text(data, encoding="utf-8")
+            atomic.replace(tmp, self.path)
+
+    # ---- views ---------------------------------------------------------- #
+
+    def liveness(self, rec: dict) -> str:
+        beat = rec.get("last_heartbeat")
+        if beat is None:
+            return "never"
+        if rec.get("status") == "approved" and self.clock() - beat <= self.config()["worker_timeout"]:
+            return "online"
+        return "offline"
+
+    def public(self, rec: dict) -> dict:
+        out = {k: v for k, v in rec.items() if k not in ("token_hash", "secret_hash", "token_plain")}
+        out["liveness"] = self.liveness(rec)
+        out["platform_key"] = platform_key(rec.get("platform") or {})
+        out["last_heartbeat_at"] = _iso(rec.get("last_heartbeat"))
+        out["leases"] = [lid for lid, lease in self.leases.items()
+                         if lease["worker_id"] == rec["worker_id"] and lease["state"] == "active"]
+        return out
+
+    def list_workers(self) -> List[dict]:
+        return [self.public(r) for r in sorted(self.workers.values(),
+                                               key=lambda r: r.get("created", 0))]
+
+    def list_leases(self) -> dict:
+        return {
+            "jobs": [dict(self.jobs[j]) for j in self._queue if j in self.jobs],
+            "leases": [self._lease_view(lease) for lease in self.leases.values()],
+        }
+
+    def _lease_view(self, lease: dict) -> dict:
+        out = {k: v for k, v in lease.items() if k != "result"}
+        out["expires_at"] = _iso(lease.get("expires"))
+        out["issued_at"] = _iso(lease.get("issued"))
+        return out
+
+    # ---- registration --------------------------------------------------- #
+
+    def _worker(self, worker_id: str) -> dict:
+        rec = self.workers.get(str(worker_id or ""))
+        if rec is None:
+            raise PoolError(404, "unknown_worker", f"no worker {worker_id!r}")
+        return rec
+
+    def register(self, body: dict) -> dict:
+        check_protocol(body)
+        name = str(body.get("name") or "")
+        if not _NAME_RE.match(name):
+            raise PoolError(400, "bad_request", "name must be 1-64 of [A-Za-z0-9._-]")
+        secret = body.get("enroll_secret")
+        if not isinstance(secret, str) or len(secret) < 32:
+            raise PoolError(400, "bad_request", "enroll_secret must be a string of 32+ characters")
+        platform = _platform(body.get("platform"))
+        pending = sum(1 for r in self.workers.values() if r.get("status") == "pending")
+        if pending >= MAX_PENDING:
+            raise PoolError(429, "too_many_pending",
+                            f"{pending} registrations already wait for a person")
+        worker_id = "w-" + secrets.token_hex(4)
+        while worker_id in self.workers:
+            worker_id = "w-" + secrets.token_hex(4)
+        now = self.clock()
+        self.workers[worker_id] = {
+            "worker_id": worker_id,
+            "name": name,
+            "status": "pending",
+            "platform": platform,
+            "version": str(body.get("version") or ""),
+            "workspaces": _str_list(body.get("workspaces")),
+            "budget": body.get("budget") if isinstance(body.get("budget"), dict) else {},
+            "policy_state": None,
+            "config": None,
+            "last_change": None,
+            "remote_edit": None,
+            "config_change": None,
+            "created": now,
+            "created_at": _iso(now),
+            "decided_at": None,
+            "last_heartbeat": None,
+            "secret_hash": _hash(secret),
+            "token_hash": None,
+            "token_delivered": False,
+        }
+        self._save()
+        return {"worker_id": worker_id, "status": "pending"}
+
+    def register_status(self, body: dict) -> dict:
+        check_protocol(body)
+        rec = self._worker(body.get("worker_id"))
+        secret = body.get("enroll_secret")
+        if not isinstance(secret, str) or not hmac.compare_digest(_hash(secret), rec["secret_hash"]):
+            raise PoolError(401, "token_mismatch", "enroll_secret does not match")
+        out = {"worker_id": rec["worker_id"], "status": rec["status"]}
+        plain = rec.get("token_plain")
+        if rec["status"] == "approved" and plain:
+            # Handed out again on every ask until the token is first used
+            # (authenticate drops it): a lost answer must not cost a second
+            # approval.
+            out["token"] = plain
+            rec["token_delivered"] = True
+            self._save()
+        return out
+
+    def _decide(self, worker_id: str, frm: Tuple[str, ...], to: str) -> dict:
+        rec = self._worker(worker_id)
+        if rec["status"] not in frm:
+            raise PoolError(409, "not_approved",
+                            f"worker {worker_id} is {rec['status']}, cannot become {to}")
+        rec["status"] = to
+        rec["decided_at"] = _iso(self.clock())
+        return rec
+
+    def approve(self, worker_id: str) -> dict:
+        rec = self._decide(worker_id, ("pending",), "approved")
+        token = secrets.token_urlsafe(32)
+        rec["token_hash"] = _hash(token)
+        # Held until the worker first authenticates with it (authenticate).
+        # It is on disk in the meantime so a restart between approval and
+        # collection does not strand the worker.
+        rec["token_plain"] = token
+        rec["token_delivered"] = False
+        self._save()
+        return self.public(rec)
+
+    def reject(self, worker_id: str) -> dict:
+        rec = self._decide(worker_id, ("pending",), "rejected")
+        self._save()
+        return self.public(rec)
+
+    def revoke(self, worker_id: str) -> dict:
+        rec = self._decide(worker_id, ("approved",), "revoked")
+        rec.pop("token_plain", None)
+        if rec.get("config_change"):
+            rec["config_change"]["status"] = "superseded"
+            rec["config_change"] = None
+        self._save()
+        for lease in list(self.leases.values()):
+            if lease["worker_id"] == worker_id and lease["state"] == "active":
+                self._end_lease(lease, "revoked", requeue=True)
+        return self.public(rec)
+
+    def authenticate(self, authorization: Optional[str]) -> dict:
+        """The approved worker behind an ``Authorization: Bearer`` header."""
+        auth = str(authorization or "")
+        if not auth.startswith("Bearer ") or not auth[7:].strip():
+            raise PoolError(401, "token_required", "Authorization: Bearer <worker token> is required")
+        digest = _hash(auth[7:].strip())
+        for rec in self.workers.values():
+            stored = rec.get("token_hash")
+            if stored and hmac.compare_digest(stored, digest):
+                if rec["status"] != "approved":
+                    raise PoolError(403, "not_approved", f"worker {rec['worker_id']} is {rec['status']}")
+                if rec.get("token_plain"):
+                    rec.pop("token_plain", None)
+                    rec["token_used_at"] = _iso(self.clock())
+                    self._save()
+                return rec
+        raise PoolError(401, "token_mismatch", "the worker token matches no approved worker")
+
+    # ---- heartbeat ------------------------------------------------------ #
+
+    def heartbeat(self, rec: dict, body: dict) -> dict:
+        check_protocol(body)
+        now = self.clock()
+        rec["last_heartbeat"] = now
+        if body.get("version"):
+            rec["version"] = str(body["version"])
+        if body.get("platform") is not None:
+            rec["platform"] = _platform(body["platform"])
+        if isinstance(body.get("workspaces"), list):
+            rec["workspaces"] = _str_list(body["workspaces"])
+        for key in ("budget", "policy_state", "config", "last_change"):
+            if isinstance(body.get(key), dict):
+                rec[key] = body[key]
+        if isinstance(body.get("remote_edit"), bool):
+            rec["remote_edit"] = body["remote_edit"]
+        cancel = []
+        reported = body.get("leases") if isinstance(body.get("leases"), list) else []
+        for item in reported:
+            lid = str(item.get("lease_id") or "") if isinstance(item, dict) else ""
+            lease = self.leases.get(lid)
+            if lease is None or lease["worker_id"] != rec["worker_id"] or lease["state"] != "active":
+                cancel.append(lid)
+                continue
+            lease["expires"] = now + self.config()["lease_timeout"]
+            if item.get("phase") in PHASES:
+                lease["phase"] = item["phase"]
+        self._save()
+        out = {"interval": self.config()["heartbeat"], "status": rec["status"], "cancel": cancel}
+        change = rec.get("config_change")
+        if change and change.get("status") == "pending":
+            out["config_change"] = {"change_id": change["change_id"], "daemon": change["daemon"],
+                                    "set": change["set"]}
+        return out
+
+    # ---- remote config -------------------------------------------------- #
+
+    def request_config(self, worker_id: str, body: dict) -> dict:
+        rec = self._worker(worker_id)
+        change = check_remote_set(body.get("set"))
+        if rec["status"] != "approved":
+            raise PoolError(409, "not_approved", f"worker {worker_id} is {rec['status']}")
+        if rec.get("remote_edit") is False:
+            raise PoolError(409, "remote_edit_disabled",
+                            f"worker {worker_id} does not allow this daemon to edit its settings")
+        old = rec.get("config_change")
+        if old and old.get("status") == "pending":
+            old["status"] = "superseded"
+        now = self.clock()
+        rec["config_change"] = {
+            "change_id": "c-" + secrets.token_hex(4),
+            "daemon": self.daemon_name() or "",
+            "set": change,
+            "status": "pending",
+            "requested_at": _iso(now),
+            "answered_at": None,
+            "reasons": [],
+        }
+        self._save()
+        return {"change_id": rec["config_change"]["change_id"], "status": "pending"}
+
+    def config_result(self, rec: dict, body: dict) -> dict:
+        check_protocol(body)
+        change = rec.get("config_change")
+        cid = str(body.get("change_id") or "")
+        if not change or change.get("change_id") != cid:
+            raise PoolError(404, "unknown_change", f"no pending change {cid!r} for this worker")
+        applied = body.get("applied")
+        if not isinstance(applied, bool):
+            raise PoolError(400, "bad_request", "applied must be true or false")
+        reasons = body.get("reasons") if isinstance(body.get("reasons"), list) else []
+        change["status"] = "applied" if applied else "rejected"
+        change["reasons"] = [r for r in reasons if isinstance(r, dict)]
+        change["answered_at"] = _iso(self.clock())
+        if isinstance(body.get("config"), dict):
+            rec["config"] = body["config"]
+        if isinstance(body.get("last_change"), dict):
+            rec["last_change"] = body["last_change"]
+        rec["config_change_last"] = change
+        rec["config_change"] = None
+        self._save()
+        return {"recorded": True}
+
+    # ---- jobs and leases ------------------------------------------------ #
+
+    def _condition(self) -> asyncio.Condition:
+        if self._cond is None:
+            self._cond = asyncio.Condition()
+        return self._cond
+
+    def _notify(self) -> None:
+        cond = self._cond
+        if cond is None:
+            return
+
+        async def wake() -> None:
+            async with cond:
+                cond.notify_all()
+
+        try:
+            asyncio.get_running_loop().create_task(wake())
+        except RuntimeError:
+            pass  # no loop: nobody can be waiting
+
+    def offer(self, job: dict) -> str:
+        """Put a job on the queue (the scheduler's call); its ``job_id``."""
+        kind = job.get("kind")
+        if kind not in JOB_KINDS:
+            raise ValueError(f"job kind must be one of {JOB_KINDS}")
+        for key in ("workspace", "commit", "tree"):
+            if not job.get(key):
+                raise ValueError(f"job wants {key}")
+        args = [str(a) for a in job.get("args") or []]
+        if any(a.startswith("@") for a in args):
+            raise ValueError("job args may not read arguments from a file (@file); use files")
+        files = job.get("files")
+        if files is not None:
+            if not isinstance(files, list) or not all(isinstance(f, str) and _safe_file(f) for f in files):
+                raise ValueError("job files must be repository-relative paths")
+        required = job.get("require_platform")
+        if required is not None and not isinstance(required, dict):
+            raise ValueError("require_platform must be an object")
+        job_id = str(job.get("job_id") or "j-" + secrets.token_hex(5))
+        # The id names the result file (results/<job_id>.json), so it may not
+        # carry a path separator out of that directory.
+        if not _NAME_RE.match(job_id):
+            raise ValueError("job_id must match [A-Za-z0-9._-]{1,64}")
+        if job_id in self.jobs and self.jobs[job_id]["state"] in ("queued", "leased"):
+            return job_id
+        rec = {
+            "job_id": job_id, "kind": kind, "workspace": str(job["workspace"]),
+            "commit": str(job["commit"]), "tree": str(job["tree"]),
+            "ref": job.get("ref"), "args": args,
+            "files": list(files) if files is not None else None,
+            "shard": job.get("shard"), "timeout": job.get("timeout"),
+            "require_platform": dict(required) if required else None,
+            "origin": job.get("origin") if isinstance(job.get("origin"), dict) else {},
+            "state": "queued", "offered_at": _iso(self.clock()), "result": None,
+        }
+        self.jobs[job_id] = rec
+        self._queue.append(job_id)
+        self._save_leases()
+        self._notify()
+        return job_id
+
+    def withdraw(self, job_id: str) -> bool:
+        job = self.jobs.get(job_id)
+        if job is None or job["state"] in ("done", "withdrawn"):
+            return False
+        if job_id in self._queue:
+            self._queue.remove(job_id)
+        for lease in self.leases.values():
+            if lease["job_id"] == job_id and lease["state"] == "active":
+                self._end_lease(lease, "cancelled", requeue=False)
+        job["state"] = "withdrawn"
+        self._save_leases()
+        return True
+
+    def _match(self, rec: dict, kinds: List[str], workspaces: List[str]) -> Optional[str]:
+        for job_id in self._queue:
+            job = self.jobs[job_id]
+            if job["kind"] in kinds and job["workspace"] in workspaces \
+                    and platform_matches(rec.get("platform") or {}, job.get("require_platform")):
+                return job_id
+        return None
+
+    def _grant(self, rec: dict, job_id: str) -> dict:
+        self._queue.remove(job_id)
+        job = self.jobs[job_id]
+        job["state"] = "leased"
+        now = self.clock()
+        lease_id = "l-" + secrets.token_hex(5)
+        lease = {
+            "lease_id": lease_id, "job_id": job_id, "worker_id": rec["worker_id"],
+            "state": "active", "phase": None, "detail": None,
+            "issued": now, "expires": now + self.config()["lease_timeout"], "ended_at": None,
+        }
+        self.leases[lease_id] = lease
+        self._save_leases()
+        public_job = {k: v for k, v in job.items() if k not in ("state", "result", "offered_at")}
+        return {"lease_id": lease_id, "job": public_job,
+                "issued_at": _iso(lease["issued"]), "expires_at": _iso(lease["expires"])}
+
+    async def claim(self, rec: dict, body: dict) -> Optional[dict]:
+        """Long-poll for a lease: the lease, or None when ``wait`` ran out."""
+        check_protocol(body)
+        try:
+            wait = min(max(float(body.get("wait", MAX_WAIT)), 0.0), MAX_WAIT)
+        except (TypeError, ValueError):
+            raise PoolError(400, "bad_request", "wait must be a number") from None
+        kinds = [k for k in _str_list(body.get("kinds")) if k in JOB_KINDS] \
+            if body.get("kinds") is not None else list(JOB_KINDS)
+        allowed = rec.get("workspaces") or []
+        workspaces = [w for w in _str_list(body.get("workspaces")) if w in allowed] \
+            if body.get("workspaces") is not None else list(allowed)
+        cond = self._condition()
+        deadline = time.monotonic() + wait
+        async with cond:
+            while True:
+                if rec["status"] != "approved":
+                    raise PoolError(403, "not_approved", f"worker {rec['worker_id']} is {rec['status']}")
+                job_id = self._match(rec, kinds, workspaces)
+                if job_id is not None:
+                    return self._grant(rec, job_id)
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                try:
+                    await asyncio.wait_for(cond.wait(), timeout=left)
+                except asyncio.TimeoutError:
+                    pass
+
+    def _lease(self, rec: dict, lease_id: str) -> dict:
+        lease = self.leases.get(str(lease_id or ""))
+        if lease is None:
+            raise PoolError(404, "unknown_lease", f"no lease {lease_id!r}")
+        if lease["worker_id"] != rec["worker_id"]:
+            raise PoolError(409, "lease_not_yours", f"lease {lease_id} belongs to another worker")
+        if lease["state"] != "active":
+            raise PoolError(410, "lease_gone", f"lease {lease_id} is {lease['state']}")
+        return lease
+
+    def progress(self, rec: dict, lease_id: str, body: dict) -> dict:
+        check_protocol(body)
+        lease = self._lease(rec, lease_id)
+        phase = body.get("phase")
+        if phase not in PHASES:
+            raise PoolError(400, "bad_request", f"phase must be one of {', '.join(PHASES)}")
+        lease["phase"] = phase
+        lease["detail"] = str(body.get("detail") or "")[:200] or None
+        lease["expires"] = self.clock() + self.config()["lease_timeout"]
+        self._save_leases()
+        return {"expires_at": _iso(lease["expires"]), "cancel": False}
+
+    def result(self, rec: dict, lease_id: str, body: dict) -> dict:
+        check_protocol(body)
+        lease = self._lease(rec, lease_id)
+        outcome = body.get("outcome")
+        if outcome not in OUTCOMES:
+            raise PoolError(400, "bad_request", f"outcome must be one of {', '.join(OUTCOMES)}")
+        full = {k: body.get(k) for k in ("outcome", "exit_code", "platform", "commit", "tree",
+                                         "duration", "counts", "output_tail", "junit", "origin")}
+        full["worker_id"] = rec["worker_id"]
+        full["worker"] = rec.get("name")
+        full["submitted_at"] = _iso(self.clock())
+        job = self.jobs.get(lease["job_id"])
+        if job is not None:
+            # The body first: a job marked done whose body is not on disk
+            # would be a result nobody can read back.
+            self._write_result(job["job_id"], full)
+        self._end_lease(lease, "done", requeue=False)
+        if job is not None:
+            job["state"] = "done"
+            job["result"] = {k: full.get(k) for k in SUMMARY_FIELDS}
+            job["acked"] = False
+            self._save_leases()
+            if self.on_done is not None:
+                try:
+                    self.on_done(job)
+                except Exception:  # noqa: BLE001 -- the scheduler's failure is not the worker's
+                    log.exception("worker pool: on_done failed for %s", job["job_id"])
+        return {"accepted": True}
+
+    def _result_file(self, job_id: str) -> Path:
+        return results_dir(self.path) / f"{job_id}.json"
+
+    def _write_result(self, job_id: str, full: dict) -> None:
+        path = self._result_file(job_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with atomic.scratch(path) as tmp:
+            tmp.write_text(json.dumps(full, ensure_ascii=False), encoding="utf-8")
+            atomic.replace(tmp, path)
+
+    def result_body(self, job_id: str) -> Optional[dict]:
+        """A finished job's whole result (output_tail and junit included), or
+        None once it was acknowledged or was never submitted."""
+        try:
+            return json.loads(atomic.read_text(self._result_file(job_id)))
+        except (FileNotFoundError, ValueError):
+            return None
+
+    def pending_results(self) -> List[dict]:
+        """Jobs with a result the scheduler has not acknowledged yet, oldest
+        first. They survive a restart: the scheduler reads this on start and
+        after a missed ``on_done``, and calls :meth:`ack` once it has the result."""
+        out = [dict(job) for job in self.jobs.values()
+               if job.get("state") == "done" and job.get("acked") is False]
+        return sorted(out, key=lambda j: (j.get("result") or {}).get("submitted_at") or "")
+
+    def ack(self, job_id: str) -> bool:
+        """The scheduler has the result of ``job_id``: drop its body."""
+        job = self.jobs.get(job_id)
+        if job is None or job.get("state") != "done" or job.get("acked") is not False:
+            return False
+        job["acked"] = True
+        try:
+            self._result_file(job_id).unlink()
+        except FileNotFoundError:
+            pass
+        self._trim()
+        self._save_leases()
+        return True
+
+    def release(self, rec: dict, lease_id: str, body: dict) -> dict:
+        check_protocol(body)
+        lease = self._lease(rec, lease_id)
+        lease["reason"] = str(body.get("reason") or "")[:200] or None
+        self._end_lease(lease, "released", requeue=True)
+        return {"released": True}
+
+    def _end_lease(self, lease: dict, state: str, *, requeue: bool) -> None:
+        lease["state"] = state
+        lease["ended_at"] = _iso(self.clock())
+        job = self.jobs.get(lease["job_id"])
+        if requeue and job is not None and job["state"] == "leased":
+            job["state"] = "queued"
+            self._queue.insert(0, job["job_id"])
+            if self.on_requeue is not None:
+                try:
+                    self.on_requeue(job)
+                except Exception:  # noqa: BLE001
+                    log.exception("worker pool: on_requeue failed for %s", job["job_id"])
+            self._notify()
+        self._trim()
+        self._save_leases()
+
+    def _trim(self) -> None:
+        ended = [lid for lid, lease in self.leases.items() if lease["state"] != "active"]
+        for lid in ended[:-KEEP_FINISHED] if len(ended) > KEEP_FINISHED else []:
+            del self.leases[lid]
+        # A result nobody acknowledged is kept whatever its age (pending_results).
+        finished = [j for j, job in self.jobs.items()
+                    if job["state"] == "withdrawn" or (job["state"] == "done" and job.get("acked") is not False)]
+        live = {lease["job_id"] for lease in self.leases.values()}
+        for jid in finished[:-KEEP_FINISHED] if len(finished) > KEEP_FINISHED else []:
+            if jid not in live:
+                del self.jobs[jid]
+
+    def reap(self) -> List[str]:
+        """Reclaim every active lease past its expiry; their ids."""
+        now = self.clock()
+        out = []
+        for lease in list(self.leases.values()):
+            if lease["state"] == "active" and lease["expires"] < now:
+                self._end_lease(lease, "expired", requeue=True)
+                out.append(lease["lease_id"])
+        if out:
+            log.info("worker pool: reclaimed %d lease(s): %s", len(out), ", ".join(out))
+        return out
+
+
+# ---- HTTP ------------------------------------------------------------------ #
+
+def install(app, router) -> None:
+    """Create ``app["worker_pool"]``, add the routes, and run the reaper."""
+    from aiohttp import web
+
+    from . import actors
+
+    def _name() -> str:
+        import socket
+
+        try:
+            state = app["relay_state"]() if "relay_state" in app else None
+        except Exception:  # noqa: BLE001
+            state = None
+        return str((state or {}).get("name") or socket.gethostname())
+
+    pool = WorkerPool(daemon_name=_name)
+    app["worker_pool"] = pool
+
+    def error(exc: PoolError) -> web.Response:
+        return web.json_response({"error": exc.message, "code": exc.code}, status=exc.status)
+
+    async def body_of(request) -> dict:
+        # The app-wide client_max_size is smaller than a result may be (junit
+        # up to 4 MiB): read with the pool's own ceiling, as the borrow's
+        # result route does (api.h_peer_window_result).
+        try:
+            body = await request.clone(client_max_size=RESULT_BODY_MAX).json()
+        except web.HTTPRequestEntityTooLarge:
+            raise PoolError(413, "too_large", f"the body is over {RESULT_BODY_MAX} bytes") from None
+        except Exception:  # noqa: BLE001
+            raise PoolError(400, "bad_request", "the body must be a JSON object") from None
+        if not isinstance(body, dict):
+            raise PoolError(400, "bad_request", "the body must be a JSON object")
+        return body
+
+    def worker_route(fn, *, auth: bool = True):
+        async def handler(request):
+            try:
+                if not pool.config()["enabled"]:
+                    raise PoolError(503, "pool_disabled", "the test worker pool is off (daemon.pool_enabled)")
+                if request.content_length and request.content_length > RESULT_BODY_MAX:
+                    raise PoolError(413, "too_large", f"the body is over {RESULT_BODY_MAX} bytes")
+                body = await body_of(request)
+                rec = pool.authenticate(request.headers.get("Authorization")) if auth else None
+                out = await fn(request, rec, body)
+            except PoolError as exc:
+                return error(exc)
+            if out is None:
+                return web.Response(status=204)
+            status, payload = out
+            return web.json_response(payload, status=status)
+        return handler
+
+    async def h_register(request, rec, body):
+        return 202, pool.register(body)
+
+    async def h_register_status(request, rec, body):
+        return 200, pool.register_status(body)
+
+    async def h_heartbeat(request, rec, body):
+        return 200, pool.heartbeat(rec, body)
+
+    async def h_lease(request, rec, body):
+        lease = await pool.claim(rec, body)
+        return None if lease is None else (200, {"lease": lease})
+
+    async def h_progress(request, rec, body):
+        return 200, pool.progress(rec, request.match_info["lease_id"], body)
+
+    async def h_result(request, rec, body):
+        return 200, pool.result(rec, request.match_info["lease_id"], body)
+
+    async def h_release(request, rec, body):
+        return 200, pool.release(rec, request.match_info["lease_id"], body)
+
+    async def h_config_result(request, rec, body):
+        return 200, pool.config_result(rec, body)
+
+    router.add_post("/pool/register", worker_route(h_register, auth=False))
+    router.add_post("/pool/register/status", worker_route(h_register_status, auth=False))
+    router.add_post("/pool/heartbeat", worker_route(h_heartbeat))
+    router.add_post("/pool/lease", worker_route(h_lease))
+    router.add_post("/pool/lease/{lease_id}/progress", worker_route(h_progress))
+    router.add_post("/pool/lease/{lease_id}/result", worker_route(h_result))
+    router.add_post("/pool/lease/{lease_id}/release", worker_route(h_release))
+    router.add_post("/pool/config/result", worker_route(h_config_result))
+
+    def person_route(fn):
+        async def handler(request):
+            if actors.from_request(request).get("kind") in (actors.AGENT, actors.CFLOW):
+                return error(PoolError(403, "agent_refused",
+                                       "a worker is approved, rejected, revoked or reconfigured "
+                                       "by a person, not by a session"))
+            try:
+                status, payload = await fn(request)
+            except PoolError as exc:
+                return error(exc)
+            return web.json_response(payload, status=status)
+        return handler
+
+    async def h_workers(request):
+        return web.json_response({"workers": pool.list_workers(), "settings": pool.config()})
+
+    async def h_leases(request):
+        return web.json_response(pool.list_leases())
+
+    async def h_approve(request):
+        return 200, {"worker": pool.approve(request.match_info["worker_id"])}
+
+    async def h_reject(request):
+        return 200, {"worker": pool.reject(request.match_info["worker_id"])}
+
+    async def h_revoke(request):
+        return 200, {"worker": pool.revoke(request.match_info["worker_id"])}
+
+    async def h_config(request):
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        if not isinstance(body, dict):
+            raise PoolError(400, "bad_request", "the body must be a JSON object")
+        return 202, pool.request_config(request.match_info["worker_id"], body)
+
+    router.add_get("/api/pool/workers", h_workers)
+    router.add_get("/api/pool/leases", h_leases)
+    router.add_post("/api/pool/workers/{worker_id}/approve", person_route(h_approve))
+    router.add_post("/api/pool/workers/{worker_id}/reject", person_route(h_reject))
+    router.add_post("/api/pool/workers/{worker_id}/revoke", person_route(h_revoke))
+    router.add_post("/api/pool/workers/{worker_id}/config", person_route(h_config))
+
+    async def reaper() -> None:
+        while True:
+            await asyncio.sleep(pool.config()["heartbeat"])
+            try:
+                pool.reap()
+            except Exception:  # noqa: BLE001 -- one bad pass must not end the loop
+                log.exception("worker pool: reap failed")
+
+    async def start(app_) -> None:
+        app_["worker_pool_reaper"] = asyncio.ensure_future(reaper())
+
+    async def stop(app_) -> None:
+        task = app_.get("worker_pool_reaper")
+        if task is not None:
+            task.cancel()
+            with __import__("contextlib").suppress(asyncio.CancelledError, Exception):
+                await task
+
+    app.on_startup.append(start)
+    app.on_cleanup.append(stop)
