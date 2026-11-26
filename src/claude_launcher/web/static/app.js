@@ -41598,6 +41598,8 @@ async function refreshWindow() {
           caps: data.caps || {},
           max_wait: data.max_wait,
           reminder_interval: data.reminder_interval,
+          reminder_schedule: Array.isArray(data.reminder_schedule)
+            ? data.reminder_schedule : null,
           cores: data.cores,
           advisory_n_now: data.advisory_n_now,
           limits: data.limits || {},
@@ -42454,10 +42456,18 @@ function renderWindowInto(view) {
   summary.appendChild(windowSummary(
     "Maximum queue wait", Number.isFinite(maxWait) ? fmtAge(maxWait) : "?", null,
     "set with claunch window acquire --wait"));
+  // The reminder backs off (claunch-trh9f.4): 30m, 1h, 2h, 4h, 5h, then
+  // every 5h. An older daemon sends only the fixed interval.
+  const schedule = (windowCache.reminder_schedule || [])
+    .map(Number).filter(Number.isFinite);
   const reminder = Number(windowCache.reminder_interval);
+  const reminderText = schedule.length
+    ? `${schedule.map(fmtAge).join(", ")}, then every ${fmtAge(schedule[schedule.length - 1])}`
+    : (Number.isFinite(reminder) ? `every ${fmtAge(reminder)}` : "?");
   summary.appendChild(windowSummary(
-    "Release reminder", Number.isFinite(reminder) ? `every ${fmtAge(reminder)}` : "?", null,
-    "sent to session-held grants"));
+    "Release reminder", reminderText, null,
+    "sent to session-held grants, counted from held since; "
+    + "a bound grant whose process ended is released"));
   view.appendChild(summary);
 
   const section = (title, rows, empty, queued) => {

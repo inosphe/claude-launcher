@@ -260,8 +260,42 @@ MAX_WAIT = 1800.0
 #: A holder reminder is deliberately independent from the session reminder
 #: service.  It concerns a machine-wide resource, including sessions without
 #: a cflow run, and must still reach an idle session after a failed test.
-REMINDER_INTERVAL = 180.0
+#:
+#: The gaps between reminders back off (claunch-trh9f.4, user decision
+#: th-778cc7): 30 min, 1 h, 2 h, 4 h, 5 h, then every 5 h.  The steady 3 min
+#: gap of claunch-6f82 typed 1,279 reminders into sessions in one day.  The
+#: schedule is counted from the grant's ``held since`` (its cumulative
+#: offsets are 30, 90, 210, 450, 750 min, then +300 min each), so a daemon
+#: restart does not start a grant's backoff over: nothing is stored, the
+#: next reminder is read off the clock and ``acquired_ts``.
+REMINDER_SCHEDULE: Tuple[float, ...] = (1800.0, 3600.0, 7200.0, 14400.0, 18000.0)
+#: The first gap, kept under its old name for ``/api/window`` readers.
+REMINDER_INTERVAL = REMINDER_SCHEDULE[0]
 REMINDER_POLL = 15.0
+
+
+def reminder_offset(index: int) -> float:
+    """Seconds after ``held since`` at which reminder ``index`` (0-based) is due."""
+    head = REMINDER_SCHEDULE
+    if index < len(head):
+        return float(sum(head[: index + 1]))
+    return float(sum(head)) + (index - len(head) + 1) * head[-1]
+
+
+def reminders_passed(elapsed: float) -> int:
+    """How many reminder offsets lie at or before ``elapsed`` seconds held."""
+    if elapsed < REMINDER_SCHEDULE[0]:
+        return 0
+    head = REMINDER_SCHEDULE
+    total = float(sum(head))
+    if elapsed < total:
+        return sum(1 for i in range(len(head)) if reminder_offset(i) <= elapsed)
+    return len(head) + int((elapsed - total) // head[-1])
+
+
+def reminder_gap(index: int) -> float:
+    """The gap that precedes reminder ``index``."""
+    return REMINDER_SCHEDULE[min(index, len(REMINDER_SCHEDULE) - 1)]
 
 #: How often a queued long-poll checks that its client is still connected
 #: (claunch-zawnr). aiohttp does not cancel a handler whose client went away,
@@ -452,6 +486,51 @@ def pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
+
+
+def pid_start(pid: int) -> Optional[int]:
+    """The start time (clock ticks since boot) of ``pid``, or None.
+
+    Read from ``/proc/<pid>/stat`` field 22, so POSIX with procfs only.  A
+    bound grant records it at grant time; a later different value means the
+    pid now names another process (pid reuse), and the grant's own process
+    is gone even though :func:`pid_alive` says the pid lives.
+    """
+    if pid <= 0 or sys.platform == "win32":
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return None
+    text = raw.decode("utf-8", "replace")
+    close = text.rfind(")")
+    if close < 0:
+        return None
+    try:
+        return int(text[close + 2:].split()[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def bound_exit_reason(entry: dict) -> Optional[str]:
+    """Why a bound grant's process is gone, or None while it runs.
+
+    ``holder exited``: the pid is dead.  ``pid reused``: the pid lives but
+    its start time differs from the one recorded at grant time.  A start
+    time that cannot be read now (or was not recorded) is not evidence of
+    reuse.  None for an entry that is not bound to a pid.
+    """
+    pid = int(entry.get("pid") or 0)
+    if not entry.get("bound") or pid <= 0:
+        return None
+    if not pid_alive(pid):
+        return "holder exited"
+    recorded = entry.get("pid_start")
+    if recorded is not None:
+        now = pid_start(pid)
+        if now is not None and now != int(recorded):
+            return "pid reused"
+    return None
 
 
 def _clean_limits(raw) -> dict:
@@ -1338,8 +1417,11 @@ class WindowManager:
         ]
         return len(self._history) != before
 
-    def _record(self, entry: dict, end: str) -> None:
-        """One finished grant or abandoned wait, into the 7-day log."""
+    def _record(self, entry: dict, end: str, *, reason: Optional[str] = None) -> None:
+        """One finished grant or abandoned wait, into the 7-day log.
+
+        ``reason`` says why the daemon ended it when ``end`` alone does not
+        (``holder exited`` / ``pid reused`` for a reaped bound grant)."""
         ended_at = _utcnow()
         requested = entry.get("requested_at") or entry.get("enqueued_at")
         acquired = entry.get("acquired_at")
@@ -1364,6 +1446,8 @@ class WindowManager:
             "end": verdict_end(entry, end),
             "result": entry.get("result"),
         }
+        if reason:
+            line["reason"] = reason
         if entry.get("verdict"):
             line["verdict"] = dict(entry["verdict"])
         if entry.get("handed_off"):
@@ -1484,7 +1568,7 @@ class WindowManager:
         and the session releases the grant later.
         """
         if entry.get("bound") and (entry.get("pid") or 0) > 0:
-            if not pid_alive(int(entry["pid"])):
+            if bound_exit_reason(entry) is not None:
                 return True
             if not waiting:
                 return False
@@ -1521,7 +1605,7 @@ class WindowManager:
         before_q = len(self._queue)
         dead = [h for h in self._holders if self._dead(h)]
         for holder in dead:
-            self._record(holder, "reaped")
+            self._record(holder, "reaped", reason=bound_exit_reason(holder))
         self._holders = [h for h in self._holders if h not in dead]
         self._queue = [q for q in self._queue if not self._dead(q, waiting=True)]
         now = time.time()
@@ -1755,6 +1839,9 @@ class WindowManager:
         holder["acquired_at"] = _utcnow()
         # Sub-second, for the AIMD's "granted before the last decrease".
         holder["acquired_ts"] = time.time()
+        if holder.get("bound") and int(holder.get("pid") or 0) > 0:
+            # Tells the grant's own process from a later one on the same pid.
+            holder["pid_start"] = pid_start(int(holder["pid"]))
         # Kept for the history's wait time; the queue field name goes.
         holder["requested_at"] = holder.pop("enqueued_at", None) or holder["acquired_at"]
         holder.pop("priority", None)
@@ -2212,6 +2299,29 @@ class WindowManager:
         self._process_queue()
         self._save()
         return True
+
+    @_shared
+    def reap_exited(self) -> List[str]:
+        """Release every bound grant whose process is gone (claunch-trh9f.4).
+
+        :meth:`status` does not reap, so a bound grant whose pytest died
+        stayed listed -- and reminded -- until the next acquire reaped it.
+        Only bound grants are judged here: their process is the holder, so
+        its end is the release.  The history line carries the reason.
+        Returns the released grant ids."""
+        gone: List[str] = []
+        for holder in list(self._holders):
+            reason = bound_exit_reason(holder)
+            if reason is None:
+                continue
+            self._holders.remove(holder)
+            self._record(holder, "reaped", reason=reason)
+            gone.append(str(holder.get("grant_id")))
+        if gone:
+            log.info("window: released %d exited bound grant(s): %s", len(gone), gone)
+            self._process_queue()
+            self._save()
+        return gone
 
     @_shared
     def memory_victims(self) -> List[dict]:
@@ -2776,6 +2886,7 @@ class WindowManager:
             "max_wait": MAX_WAIT,
             "borrow_timeout": self._borrow_timeout_src(),
             "reminder_interval": REMINDER_INTERVAL,
+            "reminder_schedule": list(REMINDER_SCHEDULE),
             "cores": self._cores,
             # The width a targeted request made now would be granted.
             "advisory_n_now": self._width(TARGETED, None),
@@ -2974,34 +3085,74 @@ class WindowManager:
         self._save()
 
 
-def reminder_block(holder: dict) -> str:
-    """The independent reminder sent while a session keeps a test grant."""
+def _gap_text(seconds: float) -> str:
+    minutes = int(round(seconds / 60))
+    if minutes % 60 == 0:
+        return f"{minutes // 60}h"
+    return f"{minutes}m"
+
+
+def schedule_text() -> str:
+    """``30m, 1h, 2h, 4h, 5h, then every 5h`` -- the reminder backoff."""
+    gaps = ", ".join(_gap_text(g) for g in REMINDER_SCHEDULE)
+    return f"{gaps}, then every {_gap_text(REMINDER_SCHEDULE[-1])}"
+
+
+def reminder_block(
+    holder: dict, *, next_gap: Optional[float] = None, unreleased: bool = False,
+) -> str:
+    """The independent reminder sent while a session keeps a test grant.
+
+    ``next_gap`` is the wait until the following reminder.  ``unreleased``
+    is the one immediate notice: the grant's bound process is gone but the
+    daemon could not release the grant."""
     grant_id = holder.get("grant_id") or "?"
     cls = holder.get("cls") or "unknown"
     label = holder.get("label") or "no label"
     acquired = holder.get("acquired_at") or "unknown time"
     pid = int(holder.get("pid") or 0)
+    bound = bool(holder.get("bound")) and pid > 0
     process = (f"pid: {pid} ({'alive' if pid_alive(pid) else 'not alive'})"
-               if holder.get("bound") and pid > 0 else "pid: not bound")
-    guidance = ("This grant is bound to the process. Keep it while the process "
-                "is alive; it releases the grant when it finishes."
-                if holder.get("bound") and pid > 0 else
-                "If the test completed or failed, release it now with "
-                f"`claunch window release --grant-id {grant_id}`. "
-                "If it is still running, keep the grant and continue with its result.")
-    return "\n".join(
-        [
-            "---",
-            "# claunch window: release reminder -- machine-generated, not typed by "
-            "the user; repeats every 3 minutes while this grant is held",
-            f"grant: {grant_id} ({cls})",
-            f"held since: {acquired}",
-            f"label: {label}",
-            process,
-            f"protocol: {guidance}",
-            "---",
-        ]
-    )
+               if bound else "pid: not bound")
+    release = f"`claunch window release --grant-id {grant_id}`"
+    if unreleased:
+        guidance = ("This grant's process has ended but the daemon could not "
+                    f"release the grant. Release it with {release}.")
+    elif bound:
+        guidance = ("This grant is bound to the process. Keep it while the process "
+                    "is alive; it releases the grant when it finishes.")
+    else:
+        guidance = ("If the test completed or failed, release it now with "
+                    f"{release}. "
+                    "If it is still running, keep the grant and continue with its result.")
+    if unreleased:
+        cadence = "sent once because the grant could not be released"
+    else:
+        cadence = f"repeats on a backoff ({schedule_text()}) while this grant is held"
+    lines = [
+        "---",
+        "# claunch window: release reminder -- machine-generated, not typed by "
+        f"the user; {cadence}",
+        f"grant: {grant_id} ({cls})",
+        f"held since: {acquired}",
+        f"label: {label}",
+        process,
+    ]
+    if next_gap is not None and not unreleased:
+        lines.append(f"next reminder: in {_gap_text(next_gap)}")
+    lines += [f"protocol: {guidance}", "---"]
+    return "\n".join(lines)
+
+
+def _held_since(holder: dict) -> Optional[float]:
+    """Wall-clock seconds at which ``holder`` was granted, if recorded."""
+    stamp = holder.get("acquired_ts")
+    if stamp is not None:
+        try:
+            return float(stamp)
+        except (TypeError, ValueError):
+            pass
+    return _parse_ts(holder.get("acquired_at"))
 
 
 class WindowReminderClock:
@@ -3009,9 +3160,12 @@ class WindowReminderClock:
 
     The clock has no authority to release a live holder: a process can still
     be running after its terminal stops producing output, and releasing such
-    a grant would permit an overlapping measurement.  Session exit and PID
-    reaping remain the release mechanisms.  This clock supplies the missing
-    prompt after failed tests leave a live session holding a grant.
+    a grant would permit an overlapping measurement.  It does release a
+    *bound* grant whose process is gone (:meth:`WindowManager.reap_exited`,
+    claunch-trh9f.4) -- that end is mechanical and nobody needs telling.  An
+    unbound grant (``claunch window acquire``: no process stands behind it)
+    is only reminded.  Reminders back off along :data:`REMINDER_SCHEDULE`,
+    counted from the grant's ``held since``.
     """
 
     def __init__(
@@ -3019,14 +3173,16 @@ class WindowReminderClock:
         manager,
         window: WindowManager,
         *,
-        interval: float = REMINDER_INTERVAL,
         poll: float = REMINDER_POLL,
     ) -> None:
         self.manager = manager
         self.window = window
-        self.interval = interval
         self.poll = poll
-        self._seen: Dict[str, float] = {}
+        #: grant id -> how many schedule slots are spent (delivered, or
+        #: already past when this daemon first saw the grant).
+        self._spent: Dict[str, int] = {}
+        #: Grants whose dead process could not be released: told once.
+        self._stuck: Dict[str, bool] = {}
         self._task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
@@ -3044,16 +3200,27 @@ class WindowReminderClock:
         while True:
             try:
                 await asyncio.sleep(self.poll)
-                for holder in self.scan(time.monotonic()):
+                for holder in self.scan(time.time()):
                     await self._deliver(holder)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 log.exception("window reminder clock tick failed")
 
+    def _release_exited(self) -> bool:
+        try:
+            self.window.reap_exited()
+            return True
+        except Exception:
+            log.exception("window: releasing exited bound grants failed")
+            return False
+
     def scan(self, now: Optional[float] = None) -> List[dict]:
-        """Return session-held grants whose next 3-minute reminder is due."""
-        stamp = time.monotonic() if now is None else now
+        """Release exited bound grants, then return the holders a reminder is
+        due for (wall-clock ``now``).  A due entry carries ``_unreleased``
+        when it is the one notice for a grant that could not be released."""
+        stamp = time.time() if now is None else now
+        self._release_exited()
         status = self.window.status()
         holders = status.get("holders") or []
         here = status.get("instance") or ""
@@ -3069,16 +3236,30 @@ class WindowReminderClock:
                 # in this manager (claunch-afmzw).
                 continue
             live.add(grant_id)
-            armed_at = self._seen.setdefault(grant_id, stamp)
-            if stamp - armed_at >= self.interval:
-                due.append(holder)
-        for grant_id in list(self._seen):
-            if grant_id not in live:
-                del self._seen[grant_id]
+            if bound_exit_reason(holder) is not None:
+                # Its process is gone and it is still here: the release
+                # failed (or raced). Say so once, now; no backoff for it.
+                if not self._stuck.get(grant_id):
+                    due.append(dict(holder, _unreleased=True))
+                continue
+            held = _held_since(holder)
+            elapsed = max(0.0, stamp - held) if held is not None else 0.0
+            if grant_id not in self._spent:
+                # First sight (a new grant, or this daemon restarted): the
+                # slots already past are spent, so a restart reminds nobody.
+                self._spent[grant_id] = reminders_passed(elapsed)
+                continue
+            if elapsed >= reminder_offset(self._spent[grant_id]):
+                due.append(dict(holder, _elapsed=elapsed))
+        for book in (self._spent, self._stuck):
+            for grant_id in list(book):
+                if grant_id not in live:
+                    del book[grant_id]
         return due
 
     async def _deliver(self, holder: dict) -> None:
-        """Deliver one due reminder; only a successful delivery re-arms it."""
+        """Deliver one due reminder; only a successful delivery spends its
+        slot (a failed one is retried at the next poll)."""
         session_name = str(holder.get("session") or "")
         grant_id = str(holder.get("grant_id") or "")
         if not session_name or not grant_id:
@@ -3089,12 +3270,22 @@ class WindowReminderClock:
             return
         if getattr(session, "exited", False):
             return
+        unreleased = bool(holder.get("_unreleased"))
+        elapsed = float(holder.get("_elapsed") or 0.0)
+        spent = reminders_passed(elapsed)
+        text = (reminder_block(holder, unreleased=True) if unreleased
+                else reminder_block(holder, next_gap=reminder_gap(spent)))
         try:
             with delivery_wake("notice"):
-                delivered = await session.deliver(reminder_block(holder))
+                delivered = await session.deliver(text)
         except Exception:
             log.exception("window reminder delivery to %r failed", session_name)
             return
         if delivered:
-            self._seen[grant_id] = time.monotonic()
+            if unreleased:
+                self._stuck[grant_id] = True
+            else:
+                # Every slot up to now is spent: a reminder that was late
+                # (the session was busy) does not make the next one early.
+                self._spent[grant_id] = spent
             log.info("window release reminder delivered to %r (%s)", session_name, grant_id)

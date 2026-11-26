@@ -313,6 +313,17 @@ const snapshot = {
         { state: ctx.state(), rows: withClass("window-row").length });
   ctx.stop();
 
+  // claunch-trh9f.4: a daemon that sends the backoff shows the schedule,
+  // not the first gap as a fixed interval.
+  ctx.setCache({ holders: [], queue: [], caps: { sweep: 1 }, max_wait: 1800,
+                 reminder_interval: 1800,
+                 reminder_schedule: [1800, 3600, 7200, 14400, 18000],
+                 cores: 8, advisory_n_now: 8 });
+  ctx.render();
+  check("the release reminder shows its backoff schedule",
+        /Release reminder \| 30m, 1h(00m)?, 2h(00m)?, 4h(00m)?, 5h(00m)?, then every 5h(00m)? \|/
+          .test(view.words()) && !view.words().includes("every 30m"), view.words());
+
   ctx.setCache({ holders: [], queue: [], caps: { sweep: 1 },
                  max_wait: 1800, reminder_interval: 180, cores: 8, advisory_n_now: 8 });
   ctx.render();
