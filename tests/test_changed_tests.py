@@ -1037,6 +1037,94 @@ def test_a_receipt_records_what_the_file_name_does_not_say(repo, gate):
     assert len(reuse["key"]) == 12
 
 
+def test_map_one_is_the_modules_map_one_rules_labels(repo):
+    """The selection and the receipt's ``selection_rules`` read one mapping
+    (claunch-va4j5), so a module the receipt explains is a module the gate
+    ran, and each rule that reached it is named in the docstring's numbering.
+    """
+    _write(repo, "tests/test_reads_mesh.py", "from pkg import mesh\n")
+    _write(repo, "tests/test_names_mesh.py", 'PIN = "mesh.py"\n')
+    _write(repo, "src/claude_launcher/workflows/flow-x.yaml", "name: flow-x\n")
+    guard = changed_tests.EXPLICIT_GUARDS[0][1][0]
+    _write(repo, guard, "x = 1\n")
+    for rel in ["src/pkg/mesh.py", "tests/test_mesh.py", "tests/test_gone.py",
+                "src/claude_launcher/workflows/flow-x.yaml"]:
+        rules = changed_tests.map_one_rules(repo, rel)
+        assert changed_tests.map_one(repo, rel) == sorted(rules)
+    assert changed_tests.map_one_rules(repo, "src/pkg/mesh.py") == {
+        "tests/test_mesh.py": {"2"},
+        "tests/test_reads_mesh.py": {"2b"},
+        "tests/test_names_mesh.py": {"2c/3a"},
+    }
+    assert changed_tests.map_one_rules(repo, "tests/test_mesh.py") == {
+        "tests/test_mesh.py": {"1"}}
+    assert changed_tests.map_one_rules(repo, "tests/test_gone.py") == {}
+    guards = changed_tests.map_one_rules(repo, "src/claude_launcher/workflows/flow-x.yaml")
+    assert "3b" in guards[guard]
+
+
+def test_selection_rules_is_the_union_over_paths_plus_includes(repo):
+    _write(repo, "tests/test_names_mesh.py", 'PIN = "mesh.py"\n')
+    rules = changed_tests.selection_rules(
+        repo, ["src/pkg/mesh.py", "tests/test_names_mesh.py"],
+        included=["tests/test_unrelated.py", "tests/test_mesh.py"],
+    )
+    assert rules == {
+        "tests/test_mesh.py": ["2"],          # reached, so not "include"
+        "tests/test_names_mesh.py": ["1", "2c/3a"],
+        "tests/test_unrelated.py": ["include"],
+    }
+    assert sorted(rules) == sorted(set(changed_tests.select(
+        repo, ["src/pkg/mesh.py", "tests/test_names_mesh.py"])) | {"tests/test_unrelated.py"})
+
+
+def test_the_receipt_says_which_paths_and_rules_selected_each_module(repo, gate):
+    """claunch-va4j5: without these a reader of the receipt cannot tell why a
+    module ran. ``module_seconds`` is None here because the stand-in writes no
+    junit report: unknown, not zero."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert gate() == 0
+    receipt, _ = _receipt_of(repo, gate)
+    assert receipt["changed_paths"] == ["src/pkg/mesh.py"]
+    assert receipt["selection_rules"] == {"tests/test_mesh.py": ["2"]}
+    assert sorted(receipt["selection_rules"]) == receipt["selection"]
+    assert receipt["module_seconds"] is None
+
+
+def test_the_new_fields_do_not_move_the_receipt_key_or_its_reuse(
+    repo, gate, capsys, monkeypatch
+):
+    """The three fields describe a run; they are not part of what makes two
+    runs the same. A receipt filed before them (fields absent) and one with
+    them both answer ``--check`` and the next run, and merge_ready's lookup."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert gate() == 0
+    receipt, path = _receipt_of(repo, gate)
+    assert set(receipt["reuse"]) == {"tree", "base_commit", "selection", "environment", "key"}
+    assert gate("--check") == 0
+    assert gate() == 0 and gate.runs() == 1
+
+    for field in ("changed_paths", "selection_rules", "module_seconds"):
+        del receipt[field]
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert gate("--check") == 0
+    assert gate() == 0 and gate.runs() == 1, "an older receipt is still reused"
+
+    spec = importlib.util.spec_from_file_location(
+        "merge_ready_for_va4j5", Path(__file__).resolve().parents[1] / "tools" / "merge_ready.py")
+    merge_ready = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(merge_ready)
+    tree = changed_tests.worktree_tree(repo)
+    # merge_ready looks in the default directory; this gate filed elsewhere.
+    monkeypatch.setattr(changed_tests, "receipts_dir", lambda r, override=None: path.parent)
+    for body in (receipt, {**receipt, "changed_paths": ["x"], "selection_rules": {},
+                           "module_seconds": {"tests/test_mesh.py": 1.0}}):
+        path.write_text(json.dumps(body), encoding="utf-8")
+        found = merge_ready._candidate_receipt(
+            changed_tests, repo, tree, set(receipt["selection"]))
+        assert found == path
+
+
 @pytest.mark.parametrize("element", ["base_commit", "environment"])
 def test_a_green_receipt_is_not_reused_once_one_key_element_moves(
     repo, gate, monkeypatch, capsys, element
@@ -1215,6 +1303,11 @@ def test_a_test_module_added_while_waiting_is_in_the_selection(
         "the module committed during the wait is not in the run's selection"
     )
     assert "tests/test_mesh.py" in receipt["selection"]
+    # The receipt explains the change the run read, not the pre-wait one
+    # (claunch-va4j5).
+    assert "tests/test_late.py" in receipt["changed_paths"]
+    assert receipt["selection_rules"]["tests/test_late.py"] == ["1"]
+    assert sorted(receipt["selection_rules"]) == receipt["selection"]
     assert receipt["selection"] == _select(repo), (
         "the receipt's selection is not what this tree derives"
     )
@@ -3571,6 +3664,8 @@ _RECEIPT_KEYS = {
     "started_at", "finished_at", "seconds", "deselected", "included",
     "known_failures", "commit", "tail_excluded", "tail_counts", "browser",
 }
+#: claunch-va4j5's fields: why the selection is what it is, and per-module time.
+_WHY_KEYS = {"changed_paths", "selection_rules", "module_seconds"}
 
 
 def test_the_receipt_names_each_skipped_node_and_its_reason(repo, tmp_path):
@@ -3599,7 +3694,9 @@ def test_the_receipt_names_each_skipped_node_and_its_reason(repo, tmp_path):
         {"nodeid": "tests/test_skip.py::test_harness[a.cjs]", "reason": reason},
         {"nodeid": "tests/test_skip.py::test_harness[b.cjs]", "reason": reason},
     ]
-    assert set(receipt) - _RECEIPT_KEYS == {"skips", "reuse", "variant"}
+    assert set(receipt) - _RECEIPT_KEYS == {"skips", "reuse", "variant", *_WHY_KEYS}
+    assert receipt["module_seconds"].keys() == {"tests/test_skip.py"}
+    assert receipt["changed_paths"] is None and receipt["selection_rules"] is None
     assert receipt["command"] == cmd, "the junit request rides in the environment"
     assert receipt["counts"] == {"passed": 1, "skipped": 2}
     assert str(basetemp) not in json.dumps(receipt["skips"])
@@ -3613,7 +3710,8 @@ def test_a_run_without_a_basetemp_files_skips_as_unknown(repo, tmp_path):
     receipt = json.loads(changed_tests.receipt_path(
         repo, "u" * 40, files, receipts).read_text(encoding="utf-8"))
     assert receipt["skips"] is None
-    assert set(receipt) - _RECEIPT_KEYS == {"skips", "reuse", "variant"}
+    assert receipt["module_seconds"] is None
+    assert set(receipt) - _RECEIPT_KEYS == {"skips", "reuse", "variant", *_WHY_KEYS}
 
 
 def test_deselect_flag_reaches_the_real_pytest_command():
@@ -3812,6 +3910,8 @@ def test_sampling_green_first_pass_is_the_verdict(repo, sampled_gate, capsys):
     receipt = next(sampled_gate.receipts.rglob("*.json"))
     body = json.loads(receipt.read_text())
     assert body["variant"] == "sampling:0.25" and body["sample"]["picked"] == 6
+    assert body["changed_paths"] == ["src/pkg/mesh.py"]
+    assert body["selection_rules"] == {"tests/test_mesh.py": ["2"]}
 
 
 def test_sampling_red_first_pass_expands_to_the_failed_node(repo, sampled_gate, capsys):
@@ -3829,6 +3929,7 @@ def test_sampling_red_first_pass_expands_to_the_failed_node(repo, sampled_gate, 
     )
     assert found is not None and found["pass"] == 2
     assert found["first_pass_failures"] == ["tests/test_mesh.py::test_00"]
+    assert found["changed_paths"] == ["src/pkg/mesh.py"], "pass 2 carries them too"
 
 
 def test_sampling_red_second_pass_fails_the_gate(repo, sampled_gate):

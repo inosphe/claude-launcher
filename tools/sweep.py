@@ -971,6 +971,32 @@ def parse_skips(path: Path) -> Optional[list]:
     return sorted(skips, key=lambda s: s["nodeid"])
 
 
+def parse_module_seconds(path: Path) -> Optional[dict]:
+    """``{test module path: seconds}`` from the junit report at ``path``;
+    ``None`` when there is no readable report, which is not the same as no
+    time spent (claunch-va4j5).
+
+    Each module's value adds its tests' own junit time (setup, call and
+    teardown). It is measured under whatever else the machine ran, and with
+    ``-n`` workers the values add up to more than the run's wall time.
+    """
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return None
+    modules: dict = {}
+    for case in root.iter("testcase"):
+        # ``junit_env`` asks for xunit1, which writes ``file``; the classname
+        # fallback is :func:`junit_summary`'s, for a report written without it.
+        file = (case.get("file") or "").replace("\\", "/") or (
+            (case.get("classname") or "").rsplit(".", 1)[0]
+        )
+        modules[file] = modules.get(file, 0.0) + float(case.get("time") or 0.0)
+    return {m: round(t, 3) for m, t in sorted(modules.items())}
+
+
 def junit_path(repo: Path, commit: str, override: Optional[Path] = None) -> Path:
     """Where a run keeps the junit report that times its tests, gzipped.
 

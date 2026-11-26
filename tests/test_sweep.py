@@ -739,6 +739,29 @@ def test_parse_skips_tells_no_report_from_nothing_skipped(tmp_path):
     assert sweep.parse_skips(tmp_path / "none.xml") == []
 
 
+def test_parse_module_seconds_sums_each_modules_junit_time(tmp_path):
+    """claunch-va4j5: setup, call and teardown are one ``time`` per testcase in
+    xunit1; a module's value adds its cases. A case without ``file`` falls
+    back to the classname, as ``junit_summary`` does."""
+    (tmp_path / "r.xml").write_text(
+        "<testsuites><testsuite>"
+        '<testcase classname="tests.test_a" name="x" file="tests/test_a.py" time="1.25"/>'
+        '<testcase classname="tests.test_a.C" name="y" file="tests\\test_a.py" time="0.5"/>'
+        '<testcase classname="tests.test_b.C" name="z" time="2"/>'
+        '<testcase classname="tests.test_c" name="w" file="tests/test_c.py"/>'
+        "</testsuite></testsuites>", encoding="utf-8")
+    assert sweep.parse_module_seconds(tmp_path / "r.xml") == {
+        "tests.test_b": 2.0, "tests/test_a.py": 1.75, "tests/test_c.py": 0.0}
+
+
+def test_parse_module_seconds_tells_no_report_from_no_time(tmp_path):
+    assert sweep.parse_module_seconds(tmp_path / "absent.xml") is None
+    (tmp_path / "half.xml").write_text("<testsuites><testsu", encoding="utf-8")
+    assert sweep.parse_module_seconds(tmp_path / "half.xml") is None
+    (tmp_path / "empty.xml").write_text("<testsuites/>", encoding="utf-8")
+    assert sweep.parse_module_seconds(tmp_path / "empty.xml") == {}
+
+
 def test_junit_env_asks_for_the_hundred_slowest_durations(tmp_path):
     env = sweep.junit_env({}, tmp_path / "r.xml")
     assert "--durations=100" in env["PYTEST_ADDOPTS"]

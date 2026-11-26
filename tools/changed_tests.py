@@ -261,7 +261,7 @@ import time
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 # A gate runs the tree it is checking. This checkout's ``src`` goes in front of
 # every installed copy, so the ``claude_launcher`` imports below resolve HERE --
@@ -706,24 +706,50 @@ def map_one(repo: Path, rel: str) -> List[str]:
     audible.
 
     Deriving both halves from one mapping makes the silent case unreachable:
-    a path either names test modules here, or it is reported.
+    a path either names test modules here, or it is reported. The mapping
+    itself is :func:`map_one_rules`, which also says which rule spoke; this is
+    its keys, so the receipt's ``selection_rules`` and the selection cannot
+    disagree either (claunch-va4j5).
+    """
+    return sorted(map_one_rules(repo, rel))
+
+
+#: Rule labels a receipt's ``selection_rules`` uses, in the docstring's
+#: numbering. ``include`` is a module named by ``--include`` that no rule
+#: reached.
+RULE_SELF, RULE_TWIN, RULE_IMPORT, RULE_NAMED, RULE_GUARD, RULE_INCLUDE = (
+    "1", "2", "2b", "2c/3a", "3b", "include",
+)
+
+
+def map_one_rules(repo: Path, rel: str) -> Dict[str, Set[str]]:
+    """``{test module: {rule label}}`` for one changed path.
+
+    The one mapping :func:`map_one` and :func:`select` read; a module that two
+    rules reach carries both labels.
     """
     p = Path(rel)
     if _is_test_module(p):                                # 1
-        return [rel] if (repo / rel).is_file() else []    # deleted: not runnable
-    picked = set(named_by(repo, rel))                     # 2c / 3a
+        return {rel: {RULE_SELF}} if (repo / rel).is_file() else {}
+    picked: Dict[str, Set[str]] = {}
+
+    def add(mods, rule: str) -> None:
+        for m in mods:
+            picked.setdefault(m, set()).add(rule)
+
+    add(named_by(repo, rel), RULE_NAMED)                  # 2c / 3a
     if _is_source(p):
         twin = Path("tests") / f"test_{p.stem}.py"
         if (repo / twin).is_file():                       # 2
-            picked.add(twin.as_posix())
+            add([twin.as_posix()], RULE_TWIN)
         mod = module_name(rel)                            # 2b
         if mod:
-            picked.update(importers(repo, mod))
+            add(importers(repo, mod), RULE_IMPORT)
     posix = p.as_posix()
     for prefixes, guards in EXPLICIT_GUARDS:              # 3b
         if posix.startswith(prefixes):
-            picked.update(g for g in guards if (repo / g).is_file())
-    return sorted(picked)
+            add((g for g in guards if (repo / g).is_file()), RULE_GUARD)
+    return picked
 
 
 def select(repo: Path, paths: List[str]) -> List[str]:
@@ -732,6 +758,32 @@ def select(repo: Path, paths: List[str]) -> List[str]:
     for rel in paths:
         picked.update(map_one(repo, rel))
     return sorted(picked)
+
+
+def selection_rules(
+    repo: Path, paths: List[str], included: List[str] = ()
+) -> Dict[str, List[str]]:
+    """``{test module: sorted rule labels}`` for the receipt (claunch-va4j5).
+
+    Its keys are :func:`select` of ``paths`` plus ``included``; a module
+    ``--include`` named that the change also reached keeps only the change's
+    labels, the way the receipt's ``included`` field counts it.
+    """
+    out: Dict[str, Set[str]] = {}
+    for rel in paths:
+        for mod, rules in map_one_rules(repo, rel).items():
+            out.setdefault(mod, set()).update(rules)
+    return with_includes({mod: sorted(rules) for mod, rules in out.items()}, included)
+
+
+def with_includes(rules: Dict[str, List[str]], included=()) -> Dict[str, List[str]]:
+    """``rules`` plus ``include`` for each included module no rule reached,
+    sorted by module. ``main`` maps the change once and reads both the
+    selection (the keys) and the receipt's field from that one answer."""
+    out = dict(rules)
+    for mod in included:
+        out.setdefault(mod, [RULE_INCLUDE])
+    return dict(sorted(out.items()))
 
 
 def resolve_includes(repo: Path, include: List[str]) -> Tuple[List[str], Optional[str]]:
@@ -2619,6 +2671,15 @@ def run_and_record(
         # Callers that know the change pass the filled record in ``extra``;
         # without it ``required`` is None (unknown), never False.
         "browser": test_tiers.browser_record(None),
+        # Why each module was selected, and from which changed paths
+        # (claunch-va4j5). Callers that know the change pass both in
+        # ``extra``; without it they are None (unknown), never empty.
+        "changed_paths": None,
+        "selection_rules": None,
+        # Each module's junit time in this run, ``{path: seconds}``. Measured
+        # under whatever else the machine ran, and summed per test across
+        # workers, so it is not wall time. None when there is no report.
+        "module_seconds": sweep.parse_module_seconds(junit) if junit else None,
     }
     if extra:
         receipt.update(extra)
@@ -2848,6 +2909,7 @@ def run_sampled(
     seed: Optional[str],
     tail_reason: Optional[str] = None,
     browser: Optional[dict] = None,
+    why: Optional[dict] = None,
 ) -> int:
     """The ``sampling`` mode: a sampled pass, then the failed nodes in full.
 
@@ -2885,7 +2947,7 @@ def run_sampled(
             included=included, known_failures=known_failures,
             compare_at=compare_at, reuse=reuse, variant=variant,
             extra={"mode": test_tree.SAMPLING, "sample": None, "tail_reason": tail_reason,
-                   **({"browser": browser} if browser is not None else {})},
+                   **({"browser": browser} if browser is not None else {}), **(why or {})},
         )
 
     sample_record = {
@@ -2914,7 +2976,7 @@ def run_sampled(
             compare_at=None, reuse=reuse, variant=variant,
             extra={"mode": test_tree.SAMPLING, "pass": 1, "sample": sample_record,
                    "tail_reason": tail_reason,
-                   **({"browser": browser} if browser is not None else {})},
+                   **({"browser": browser} if browser is not None else {}), **(why or {})},
             output_lines=lines,
         )
     finally:
@@ -2965,7 +3027,7 @@ def run_sampled(
             "mode": test_tree.SAMPLING, "pass": 2, "sample": sample_record,
             "first_pass_failures": failed, "expanded_nodes": nodes,
             "expanded_modules": modules, "tail_reason": tail_reason,
-            **({"browser": browser} if browser is not None else {}),
+            **({"browser": browser} if browser is not None else {}), **(why or {}),
         },
     )
 
@@ -3254,7 +3316,10 @@ def main(argv: Optional[list] = None) -> int:
         print(f"cannot tell: {exc}")
         return CANNOT_TELL
 
-    files = select(repo, paths)
+    # One mapping for both the selection and the receipt's ``selection_rules``
+    # (claunch-va4j5): its keys are ``select(repo, paths)``.
+    rules = selection_rules(repo, paths)
+    files = list(rules)
     # Widened before anything reads the selection -- the hop list, the
     # command, the receipt's `selection`, its key, and `--check`'s lookup all
     # stand on this one list, so an included module is covered by the run or
@@ -3384,6 +3449,14 @@ def main(argv: Optional[list] = None) -> int:
     # one run on this machine flips, so it may not decide a landing gate. The
     # receipt says so, and says whether this change reaches the harnesses.
     browser = test_tiers.browser_record(paths)
+    # Why the selection is what it is, for the receipt (claunch-va4j5): the
+    # paths it was derived from and the rule that reached each module. Read
+    # from the same mapping ``select`` used. Under ``--full``/``--only`` it
+    # still describes what the change selected; ``selection`` is what ran.
+    why = {
+        "changed_paths": list(paths),
+        "selection_rules": with_includes(rules, included),
+    }
     if browser["required"]:
         print(
             "browser: required, not run here: separate job -- the delayed sweep "
@@ -3618,7 +3691,7 @@ def main(argv: Optional[list] = None) -> int:
                 not_run_receipt(
                     repo, files, tree, args.base, exc.verdict,
                     deselect=deselect, included=tuple(included), variant=variant,
-                    extra={"mode": mode, "tail_reason": tail_reason, "browser": browser},
+                    extra={"mode": mode, "tail_reason": tail_reason, "browser": browser, **why},
                 ),
                 tree, files, args.receipts, deselect, variant,
             )
@@ -3673,7 +3746,8 @@ def main(argv: Optional[list] = None) -> int:
         # unmoved tree cannot have moved it.
         try:
             late_paths = changed_paths(repo, base)
-            late_files = select(repo, late_paths)
+            late_rules = selection_rules(repo, late_paths)
+            late_files = list(late_rules)
         except (LookupError, OSError) as exc:
             print(
                 f"WARNING: cannot re-derive the selection after the window "
@@ -3681,6 +3755,13 @@ def main(argv: Optional[list] = None) -> int:
                 file=sys.stderr,
             )
         else:
+            # The receipt explains the change this tree gives, the same one
+            # the selection below is re-derived from.
+            why = {
+                "changed_paths": list(late_paths),
+                "selection_rules": with_includes(
+                    late_rules, [f for f in named if f not in late_rules]),
+            }
             late_derived = set(late_files)
             late_files = sorted(late_derived | set(named))
             if mode == test_tree.FULL:
@@ -3738,7 +3819,7 @@ def main(argv: Optional[list] = None) -> int:
                 ),
                 compare_at=compare_at, reuse=reuse,
                 rate=args.sample_rate, seed=args.seed, tail_reason=tail_reason,
-                browser=browser,
+                browser=browser, why=why,
             )
         finally:
             grant.release()
@@ -3770,7 +3851,7 @@ def main(argv: Optional[list] = None) -> int:
             reuse=reuse,
             with_tail=with_tail,
             variant=variant,
-            extra={"mode": mode, "tail_reason": tail_reason, "browser": browser},
+            extra={"mode": mode, "tail_reason": tail_reason, "browser": browser, **why},
         )
     finally:
         grant.release()

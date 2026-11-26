@@ -271,6 +271,10 @@
 - 테스트 트리 선언: `tests/test_tree.yaml`(형식: `src/claude_launcher/test_tree.py`).
   지금 선언은 게이트 자신의 테스트(`test_changed_tests.py` 등)를 `critical`로 둔다.
 - 마커 목록과 `-m` 표현식의 정본: `src/claude_launcher/test_tiers.py`.
+- 표적 영수증의 `changed_paths`·`selection_rules`·`module_seconds`(claunch-va4j5)의
+  뜻은 팩에 있다. 이 저장소의 크기 실측(최근 master 머지 중 선택 300–531모듈인 12건):
+  세 필드가 영수증을 74–138% 늘린다. `selection_rules`가 모듈당 약 60바이트,
+  `module_seconds`가 약 43바이트다.
 
 ## 브라우저 하네스는 playwright를 찾지 못하면 skip된다
 
