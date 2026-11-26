@@ -261,20 +261,17 @@ procedures:
           난이도가 routing_slots의 design·hard·easy 중 어느 slot이 자식의 profile·모델을
           정할지 가른다. 다른 저장소면 spawn이 그 저장소를 선택할 수 있는지 확인한다 —
           불가능하면 procedure를 부르지 말고 사용자에게 필요한 세션 생성을 요청한다.
-          통합 대상과 구현 담당은 별도로 정한다. 독립 변경은 relation: independent로
-          해당 저장소 리더에게 착지한다. 아직 착지되지 않은 변경에 의존하면 그 변경을
-          소유한 워커가 stacked 자식을 두도록 요청한다. coordinator를 스택 통합 대상으로
-          지정하지 않는다. 기존 워커의 stack-v2가 그 통합을 처리한다.
-          정한 relation은 보드 코멘트로만 전하지 않고 새 런의 시작 입력으로 준다
-          (claunch-az237.7). improv-worker-v2의 relation 기본값은 stacked이므로, 시작
-          입력에 없으면 ASSIGN 코멘트가 independent라고 적어도 런은 stacked로 선다.
+          관계(relation): 독립 변경은 independent로 해당 저장소 리더에게 착지한다.
+          아직 착지되지 않은 변경에 의존하면 그 변경을 소유한 워커가 stacked 자식을
+          두도록 요청한다(그 통합은 그 워커의 stack-v2가 한다). coordinator를 스택 통합
+          대상으로 지정하지 않는다. 정한 relation은 새 런의 시작 입력으로 준다 — 보드
+          코멘트만으로는 런에 닿지 않고, 없으면 기본값 stacked로 선다(claunch-az237.7).
           2. 재사용이면 여기서 끝낸다 — 그 자식에게 다음 작업을 mesh로 보내고, 그 세션
           이름과 「재사용 — <근거>」를 evidence로 보고한다. procedure를 부르지 않는다.
           · 재사용(살아 있는 자식의 end-decision·release-decision에 new-task로 답할 때):
             그 답의 reason에 독립된 한 줄 `relation: independent`(또는 `relation:
-            stacked`)를 넣는다. 자식의 end-new-task는 이 형식의 줄만 읽고, 줄이 없으면
-            끝나는 런의 relation을 그대로 쓴다 — 앞 런이 잘못 stacked로 섰으면 그 값이
-            다음 런으로 넘어가므로, 재사용 때는 언제나 이 줄을 적는다.
+            stacked`)를 넣는다. 자식의 end-new-task는 이 줄만 읽고, 없으면 끝나는
+            런의 relation을 그대로 쓴다 — 재사용 때는 언제나 이 줄을 적는다.
           · 이미 선 런의 relation은 flow_input으로 바꿀 수 없다(채워진 입력은 거절된다).
             어긋났으면 사람의 force 재시작이 필요하다.
           3. 새 자식이면 부른다 — `flow_call`(procedure: `improv-child-spawn-v2`,
@@ -282,12 +279,9 @@ procedures:
           고른 난이도>, relation: <정한 관계>}). `flow_status`의 `calls`에 이 작업의 열린
           호출이 있으면 다시 부르지 않는다. procedure가 ASSIGN 코멘트·자식 task·착지
           간선·spawn-request 대기를 맡는다.
-          4. 진행한다 — 이 호출은 inline이다. 이 작업에 `fork_calls`가 없고 procedure에도
-          `forkable`이 없으므로 데몬은 quick-fork 사본을 띄우지 않는다. 사본이 세운
-          자식은 그 사본이 부모가 되어, callee가 끝날 때 자식의 게이트
-          (parent-plan-accept·end-decision·peer-review)가 조율자에게 오지 않는다.
-          그래서 `calls[].scope`를 주고 `flow_status`·`flow_report`로 callee의 작업을
-          직접 진행한다.
+          4. 진행한다 — 이 호출은 inline이다(quick-fork 사본이 세운 자식은 게이트가
+          조율자에게 오지 않는다, claunch-az237.17). `calls[].scope`를 주고
+          `flow_status`·`flow_report`로 callee의 작업을 직접 진행한다.
           5. 옮긴다 — call_result가 오면 그 value의 owner·evidence를 이 작업의 보고로
           낸다. fail이면 value.reason을 보고에 적고 자식 없이 진행한다.
         done_when: 담당자가 이 이슈의 규격과 완료·질문 경로를 받았고 세션 id가 보고에 있다.
