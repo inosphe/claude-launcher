@@ -19395,6 +19395,9 @@ async def h_config_doc_post(request: web.Request) -> web.Response:
         return json_error(400, "base_hash is required (the hash GET /api/config/doc returned)")
     if not isinstance(body.get("ops"), list):
         return json_error(400, "ops must be a list")
+    install_new = body.get("install", True)
+    if not isinstance(install_new, bool):
+        return json_error(400, "install must be true or false")
     async with _config_doc_lock:
         data = config_doc.file_bytes()
         now = config_doc.digest(data)
@@ -19425,9 +19428,34 @@ async def h_config_doc_post(request: web.Request) -> web.Response:
             store.save(updated)
         except store.StoreError as exc:
             return json_error(500, str(exc))
+        # A profile the ops declared that has no directory on this machine is
+        # created here and finished as 'claunch create' finishes one
+        # (claunch-b7xml): parent's skills/MCP, shared plugins, and -- unless
+        # the request says install: false -- the MCP server and skills. The
+        # write above stands whatever happens to these steps; failures come
+        # back per profile. Still under the lock and before the answer's read:
+        # creating a profile registers it in the store (profile.create ->
+        # store.ensure_profile), which rewrites the file, and a hash read
+        # before that would answer the page's next POST with a 409.
+        created = await asyncio.to_thread(_config_doc_materialize, install_new)
         _config_facts_changed(request)
         saved = config_doc.read()
-    return json_response({"doc": config_doc.jsonable(saved["doc"]), "hash": saved["hash"]})
+    return json_response({
+        "doc": config_doc.jsonable(saved["doc"]),
+        "hash": saved["hash"],
+        "created_profiles": created,
+    })
+
+
+def _config_doc_materialize(install_new: bool) -> list:
+    from .. import bootstrap, profile_init
+
+    try:
+        made = bootstrap.reconcile()
+    except Exception as exc:  # noqa: BLE001 -- the config write already stands
+        log.warning("config doc: could not create the new profiles: %s", exc)
+        return [{"profile": None, "error": f"could not create profiles: {exc}"}]
+    return [row.as_dict() for row in profile_init.finish(made, install_too=install_new)]
 
 
 def _config_token_profile(request: web.Request):

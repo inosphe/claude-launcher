@@ -151,3 +151,14 @@ def test_clean_install_noop(home, config_file):
     # No legacy files, no declared profiles: bootstrap does nothing surprising.
     bootstrap.run()
     assert store.profiles() == {}
+
+
+def test_reconcile_returns_the_profiles_it_created(home):
+    """claunch-b7xml: callers finish exactly the profiles reconcile made."""
+    from claude_launcher import bootstrap, profile, store
+
+    store.save({"profiles": {"old": {}, "new": {}}})
+    profile.create("old")
+    made = bootstrap.reconcile()
+    assert [p.name for p in made] == ["new"]
+    assert bootstrap.reconcile() == []

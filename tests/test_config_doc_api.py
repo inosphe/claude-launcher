@@ -194,8 +194,11 @@ def test_post_does_not_read_the_document_again_before_the_write(home, monkeypatc
         "ops": [{"op": "set", "path": ["profiles", "web"], "value": {}}],
     })
     assert status == 200, body
-    # the only read is the answer's, after the write
-    assert events == ["save", "read"]
+    # the only read is the answer's, after the write -- and after the saves
+    # that registering the newly created profile directories makes
+    # (claunch-b7xml), so the hash it answers is the file's final one
+    assert events[0] == "save"
+    assert events.count("read") == 1 and events[-1] == "read"
     assert set(body["doc"]["profiles"]) == {"a", "web"}
 
 
@@ -393,3 +396,93 @@ def test_a_cross_site_cookie_request_is_refused(home):
         app_cookies=[cookie],
     )
     assert status == 403
+
+
+# --------------------------------------------------------------------------- #
+# a profile the ops declare is created and installed (claunch-b7xml)
+# --------------------------------------------------------------------------- #
+@pytest.fixture(autouse=True)
+def installs(monkeypatch):
+    """Record installs instead of writing the MCP server and skills.
+
+    Autouse: the older POST tests above declare profiles too, and the handler
+    now installs into a profile it creates.
+    """
+    from claude_launcher import install as install_mod
+
+    calls = []
+
+    def fake(p):
+        calls.append(p.name)
+        return [f"mcp -> {p.name}"]
+
+    monkeypatch.setattr(install_mod, "install_into_profile", fake)
+    return calls
+
+
+def _declare(name, **extra):
+    digest = write_config({"version": 2, "profiles": {"have": {}}})
+    profile.create("have")
+    body = {"base_hash": digest, "ops": [{"op": "set", "path": ["profiles", name], "value": {}}]}
+    body.update(extra)
+    return call("POST", "/api/config/doc", json=body)
+
+
+def test_post_creates_a_declared_profile_and_installs_by_default(home, installs):
+    status, body = _declare("relayed")
+    assert status == 200
+    p = profile.resolve("relayed")
+    assert p.exists()
+    assert installs == ["relayed"]
+    [row] = body["created_profiles"]
+    assert row["profile"] == "relayed"
+    assert row["config_dir"] == str(p.config_dir)
+    assert row["installed"] == ["mcp -> relayed"]
+    assert row["error"] is None
+    # the answered hash is the file's final one, so the page's next POST is not a 409
+    assert body["hash"] == hashlib.sha256(store.path().read_bytes()).hexdigest()
+
+
+def test_post_with_install_false_creates_without_installing(home, installs):
+    status, body = _declare("relayed", install=False)
+    assert status == 200
+    assert profile.resolve("relayed").exists()
+    assert installs == []
+    assert body["created_profiles"][0]["installed"] is None
+
+
+def test_post_that_creates_no_profile_reports_none(home, installs):
+    digest = write_config({"version": 2, "profiles": {"have": {}}})
+    profile.create("have")
+    ops = [{"op": "set", "path": ["profiles", "have", "env"], "value": {"K": "v"}}]
+    status, body = call("POST", "/api/config/doc", json={"base_hash": digest, "ops": ops})
+    assert status == 200
+    assert body["created_profiles"] == []
+    assert installs == []
+
+
+def test_post_with_a_non_bool_install_is_400_and_writes_nothing(home, installs):
+    before = write_config({"version": 2})
+    status, _ = call("POST", "/api/config/doc", json={
+        "base_hash": before,
+        "ops": [{"op": "set", "path": ["profiles", "x"], "value": {}}],
+        "install": "yes",
+    })
+    assert status == 400
+    assert hashlib.sha256(store.path().read_bytes()).hexdigest() == before
+    assert not profile.resolve("x").exists()
+
+
+def test_a_failed_install_is_reported_and_the_write_stands(home, monkeypatch):
+    from claude_launcher import install as install_mod
+
+    def boom(p):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(install_mod, "install_into_profile", boom)
+    status, body = _declare("relayed")
+    assert status == 200
+    assert "relayed" in store.load()["profiles"]
+    row = body["created_profiles"][0]
+    assert row["installed"] is None
+    assert "disk full" in row["error"]

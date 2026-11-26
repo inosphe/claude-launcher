@@ -60,11 +60,32 @@ def _print_result(result: SyncResult) -> None:
         print(f"note: {what} (run 'claunch prune' to {how})", file=sys.stderr)
 
 
+def _finish_created(names, install) -> None:
+    """Finish each profile the sync created the way ``claunch create`` does.
+
+    Reconcile gave it a directory and seeded config; this adds the parent's
+    skills/MCP servers and the shared plugins (profile_init.setup), then offers
+    the install with create's own question (cli._install_after_create:
+    ``[Y/n]`` on a terminal, skipped with a hint in a managed session or
+    without a terminal, ``--install``/``--no-install`` answer it).
+    """
+    from . import cli, profile, profile_init
+
+    for name in names:
+        p = profile.resolve(name)
+        print(f"created profile {p.name!r} at {p.config_dir}")
+        for line in profile_init.setup(p):
+            print(f"  {line}")
+        cli._install_after_create(p, install)
+
+
 def _cmd_sync(args: argparse.Namespace) -> int:
     if args.status:
         return _print_status()
     result = sync_mod.run(args.mode, prefer=args.prefer, dry_run=args.dry_run)
     _print_result(result)
+    if result.created_profiles and not result.dry_run:
+        _finish_created(result.created_profiles, args.install)
     if result.conflicts and args.prefer == "local":
         # Not a failure — the merge did resolve them — but the losing side is
         # only recoverable from the server, so point at the other resolution.
@@ -231,6 +252,22 @@ def register(sub) -> None:
         action="store_true",
         help="show the local sync config and pending changes without contacting "
         "the server",
+    )
+    install = p.add_mutually_exclusive_group()
+    install.add_argument(
+        "--install",
+        dest="install",
+        action="store_true",
+        default=None,
+        help="install the MCP server and skills into every profile this sync "
+        "creates, without asking",
+    )
+    install.add_argument(
+        "--no-install",
+        dest="install",
+        action="store_false",
+        help="do not install into profiles this sync creates (run "
+        "'claunch install <profile>' later)",
     )
     p.set_defaults(func=_cmd_sync)
 

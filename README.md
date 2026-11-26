@@ -2168,7 +2168,14 @@ harness reads `.launcher-token`, `oauth` when the harness keeps its own login.
 mappings). A `base_hash` that no longer matches the file is 409 with the
 current hash; a result that fails the config file's load checks is 422 and
 nothing is written; otherwise the file is saved atomically and the new
-`{"doc", "hash"}` comes back. `GET`/`PUT /api/config/profiles/<profile>/token`
+`{"doc", "hash", "created_profiles"}` comes back. A profile the ops declare
+that has no directory here is created and finished as `claunch create`
+finishes one (seed, parent's skills/MCP, shared plugins) and, unless the body
+says `"install": false`, gets the MCP server and skills (`claunch install
+<profile>`); `created_profiles` has one `{"profile", "config_dir", "setup",
+"installed", "error"}` row per profile created (`installed` is `null` when the
+install did not run). A failed step is reported in its row and does not undo
+the write. `install` other than `true`/`false` is 400. `GET`/`PUT /api/config/profiles/<profile>/token`
 reads and stores a token-kind profile's `.launcher-token` (`{"token"}`); an
 `oauth` profile is 400. On a profile with a key pool the `PUT` replaces the
 selected key's token inside the pool, as `claunch set-token` does, so the next
@@ -2219,6 +2226,15 @@ claunch sync --status           # local config + pending changes, no network
 | `merge` | both | Three-way merge, then push the result. The default. |
 | `up`    | local → server | Replaces the server document with this machine's sections. |
 | `down`  | server → local | Replaces the local sections with the server's. Local-only edits are discarded. |
+
+**A pulled profile is finished like `claunch create`.** When a sync brings in a
+profile this machine has no directory for, it creates the directory, seeds
+Claude's global config, copies the parent's skills and MCP servers (Claude
+harness with a `parent`), applies the shared plugins, and then asks create's
+question — `install the MCP server and skills into 'lab'? [Y/n]` — once per new
+profile. In a managed session or without a terminal it does not ask and prints
+`run 'claunch install lab'` instead; `--install` / `--no-install` answer it for
+every new profile.
 
 ### How `merge` decides
 

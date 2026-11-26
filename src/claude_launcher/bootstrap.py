@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import List
 
 from . import (
     config,
@@ -57,7 +58,7 @@ def _marker_path() -> Path:
     return config.launcher_home() / MARKER_FILENAME
 
 
-def reconcile() -> None:
+def reconcile() -> List[profile.Profile]:
     """Materialize profiles the store declares but that have no directory here.
 
     The store is the source of truth, but a profile only *works* with a real
@@ -65,6 +66,10 @@ def reconcile() -> None:
     hand-edited ``~/.claude-launcher/.claunch.yaml``) can name a profile whose directory does not
     exist yet — create it on demand, seeding only Claude profiles, so commands work without an
     explicit step. Idempotent: once the directory exists this does nothing.
+
+    Returns the profiles this call created, in store order, so a caller that
+    pulled them in (``claunch sync``, the config doc API) can finish them the
+    way ``claunch create`` does (:mod:`profile_init`).
     """
     created = []
     for name in store.profiles():
@@ -79,6 +84,7 @@ def reconcile() -> None:
     for p in created:
         if lineage.effective_harness(p) == harnesses.CLAUDE_HARNESS:
             seed.seed_profile(p)
+    return created
 
 
 def run() -> None:
