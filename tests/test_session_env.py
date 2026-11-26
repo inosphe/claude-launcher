@@ -124,6 +124,7 @@ class _Booted(Exception):
 
 
 @pytest.mark.usefixtures("daemon_config")
+@pytest.mark.usefixtures("environ_restore")
 def test_the_daemon_removes_them_from_its_own_environment_at_boot(monkeypatch):
     """A daemon not started through spawn_daemon (by hand, or by a
     predecessor on older code) still drops them before anything runs."""
@@ -229,6 +230,7 @@ def test_spawn_daemon_hands_the_child_no_session_header(monkeypatch):
 
 
 @pytest.mark.usefixtures("daemon_config")
+@pytest.mark.usefixtures("environ_restore")
 def test_the_daemon_drops_the_session_header_at_boot(monkeypatch):
     import os
 
@@ -256,3 +258,29 @@ def test_a_session_off_the_shim_gets_no_inherited_session_header(home, tmp_path,
     _, env, _ = harness_mod.build_command(sdef)
     assert "s1388" not in env.get("ANTHROPIC_CUSTOM_HEADERS", "")
     assert "s1388" not in env.get("CLAUNCH_PI_HEADERS", "")
+
+
+@pytest.mark.usefixtures("daemon_config")
+def test_a_boot_in_process_leaves_the_real_environment_as_it_found_it(monkeypatch):
+    """claunch-08dgt: the boot strips session variables from the real
+    ``os.environ``. Inside the block the strip is visible; after it the
+    environment equals the snapshot, so a later test on the same worker keeps
+    its window grant id."""
+    import os
+
+    from conftest import restored_environ
+
+    _pollute(monkeypatch)
+    monkeypatch.setattr(instance_manifest, "apply", lambda: None)
+    monkeypatch.setattr(instance_manifest, "pinned_port", lambda: None)
+
+    def booted(_foreground):
+        raise _Booted
+
+    monkeypatch.setattr(daemon_main, "_setup_logging", booted)
+    with restored_environ() as before:
+        with pytest.raises(_Booted):
+            daemon_main.main([])
+        assert set(S609) & set(before)
+        assert not set(S609) & set(os.environ)
+    assert dict(os.environ) == before

@@ -129,11 +129,13 @@ def _drive_main(monkeypatch, code: int, *, bound_port: int = 0) -> list:
 
 
 @pytest.mark.usefixtures("daemon_config")
+@pytest.mark.usefixtures("environ_restore")
 def test_a_restart_exit_spawns_the_successor(home, monkeypatch):
     assert len(_drive_main(monkeypatch, daemon_main.RESTART_CODE)) == 1
 
 
 @pytest.mark.usefixtures("daemon_config")
+@pytest.mark.usefixtures("environ_restore")
 def test_a_plain_exit_spawns_nothing(home, monkeypatch):
     assert _drive_main(monkeypatch, 0) == []
 
@@ -142,6 +144,7 @@ def test_a_plain_exit_spawns_nothing(home, monkeypatch):
 # the address: a restart the browser can follow
 # --------------------------------------------------------------------------- #
 @pytest.mark.usefixtures("daemon_config")
+@pytest.mark.usefixtures("environ_restore")
 def test_a_named_instance_hands_its_port_to_the_successor(home, monkeypatch):
     """An instance binds an ephemeral port, so nothing but this would put the
     successor back on the address the page that asked for the restart is on.
@@ -160,6 +163,7 @@ def test_a_named_instance_hands_its_port_to_the_successor(home, monkeypatch):
 
 
 @pytest.mark.usefixtures("daemon_config")
+@pytest.mark.usefixtures("environ_restore")
 def test_the_successor_binds_the_handed_port_and_keeps_it_from_its_sessions(
     home, monkeypatch
 ):
@@ -191,6 +195,7 @@ def test_the_successor_binds_the_handed_port_and_keeps_it_from_its_sessions(
 
 
 @pytest.mark.usefixtures("daemon_config")
+@pytest.mark.usefixtures("environ_restore")
 def test_a_pinned_port_is_left_alone(home, monkeypatch):
     """Already pinned: the successor inherits that pin as-is, so there is
     nothing for this to override — it hands over no environment at all."""
@@ -203,6 +208,7 @@ def test_a_pinned_port_is_left_alone(home, monkeypatch):
 
 
 @pytest.mark.usefixtures("daemon_config")
+@pytest.mark.usefixtures("environ_restore")
 def test_the_default_daemon_pins_nothing(home, monkeypatch):
     """Its port is fixed in the config; the successor rebinds it by itself,
     and an env pin would outlive a later config edit."""
@@ -217,6 +223,7 @@ def test_the_default_daemon_pins_nothing(home, monkeypatch):
 # the lock is free before the loop's teardown joins the executor
 # --------------------------------------------------------------------------- #
 @pytest.mark.usefixtures("daemon_config")
+@pytest.mark.usefixtures("environ_restore")
 def test_the_lock_is_released_while_an_executor_thread_is_still_blocked(
     home, monkeypatch
 ):
@@ -405,3 +412,16 @@ def test_health_names_the_dashboard_files_it_serves(home):
             await client.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.usefixtures("daemon_config")
+def test_a_boot_in_process_leaves_the_real_environment_as_it_found_it(home, monkeypatch):
+    """claunch-08dgt: ``main()`` rewrites the real ``os.environ`` (session
+    scrub, successor port); after the restore block it equals the snapshot."""
+    from conftest import restored_environ
+
+    monkeypatch.setenv("CLAUNCH_WINDOW_GRANT_ID", "g-08dgt")
+    with restored_environ() as before:
+        _drive_main(monkeypatch, 0)
+        assert "CLAUNCH_WINDOW_GRANT_ID" not in os.environ
+    assert dict(os.environ) == before
