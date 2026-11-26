@@ -1,0 +1,469 @@
+"""The test worker pool's registry and routes (claunch-i5bqz.1,
+docs/test-worker-pool.md), driven by a fake worker client."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import pytest
+
+from claude_launcher.daemon import worker_pool
+from claude_launcher.daemon.worker_pool import PoolError, WorkerPool
+
+PLATFORM = {"os": "linux", "arch": "x86_64", "wsl": True, "python": "3.12.4"}
+SECRET = "s" * 40
+
+
+class Clock:
+    def __init__(self, now: float = 1_000_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+CFG = {"enabled": True, "heartbeat": 15.0, "lease_timeout": 60.0, "worker_timeout": 60.0}
+
+
+def _pool(tmp_path, clock=None, **kw) -> WorkerPool:
+    return WorkerPool(tmp_path / "pool" / "workers.json", clock=clock or Clock(),
+                      daemon_name=lambda: "d1", config=lambda: dict(CFG), **kw)
+
+
+def _register(pool, name="w1", platform=PLATFORM, secret=SECRET):
+    return pool.register({"protocol": 1, "name": name, "platform": dict(platform),
+                          "version": "0.1", "workspaces": ["claunch"], "enroll_secret": secret})
+
+
+def _approved(pool, **kw):
+    wid = _register(pool, **kw)["worker_id"]
+    pool.approve(wid)
+    token = pool.register_status({"protocol": 1, "worker_id": wid,
+                                  "enroll_secret": kw.get("secret", SECRET)})["token"]
+    rec = pool.authenticate(f"Bearer {token}")
+    return wid, token, rec
+
+
+JOB = {"kind": "sweep", "workspace": "claunch", "commit": "c" * 40, "tree": "t" * 40,
+       "args": ["-q"], "origin": {"grant": "g1"}}
+
+
+def _claim(pool, rec, **body):
+    return asyncio.run(pool.claim(rec, {"protocol": 1, "wait": 0, **body}))
+
+
+# ---- registration, approval, tokens ---------------------------------------- #
+
+def test_register_is_pending_and_secret_is_stored_hashed(tmp_path):
+    pool = _pool(tmp_path)
+    out = _register(pool)
+    assert out["status"] == "pending"
+    disk = (tmp_path / "pool" / "workers.json").read_text()
+    assert SECRET not in disk
+    status = pool.register_status({"protocol": 1, "worker_id": out["worker_id"],
+                                   "enroll_secret": SECRET})
+    assert status == {"worker_id": out["worker_id"], "status": "pending"}
+
+
+def test_token_is_redelivered_until_first_use_then_dropped(tmp_path):
+    pool = _pool(tmp_path)
+    wid = _register(pool)["worker_id"]
+    pool.approve(wid)
+    ask = {"protocol": 1, "worker_id": wid, "enroll_secret": SECRET}
+    first = pool.register_status(ask)["token"]
+    # The first answer was lost: the same token comes again.
+    assert pool.register_status(ask)["token"] == first
+    pool.authenticate(f"Bearer {first}")
+    assert "token" not in pool.register_status(ask)
+    assert first not in (tmp_path / "pool" / "workers.json").read_text()
+
+
+def test_wrong_enroll_secret_and_wrong_token_are_refused(tmp_path):
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    with pytest.raises(PoolError) as exc:
+        pool.register_status({"protocol": 1, "worker_id": wid, "enroll_secret": "x" * 40})
+    assert (exc.value.status, exc.value.code) == (401, "token_mismatch")
+    with pytest.raises(PoolError) as exc:
+        pool.authenticate("Bearer not-the-token")
+    assert (exc.value.status, exc.value.code) == (401, "token_mismatch")
+    with pytest.raises(PoolError) as exc:
+        pool.authenticate(None)
+    assert exc.value.code == "token_required"
+
+
+def test_reject_and_revoke(tmp_path):
+    pool = _pool(tmp_path)
+    wid = _register(pool, name="r1")["worker_id"]
+    assert pool.reject(wid)["status"] == "rejected"
+    with pytest.raises(PoolError) as exc:
+        pool.approve(wid)
+    assert (exc.value.status, exc.value.code) == (409, "not_approved")
+
+    wid2, token, rec = _approved(pool, name="r2")
+    pool.offer(dict(JOB))
+    lease = _claim(pool, rec)
+    pool.revoke(wid2)
+    with pytest.raises(PoolError) as exc:
+        pool.authenticate(f"Bearer {token}")
+    assert (exc.value.status, exc.value.code) == (403, "not_approved")
+    assert pool.leases[lease["lease_id"]]["state"] == "revoked"
+    assert pool.list_leases()["jobs"][0]["state"] == "queued"
+
+
+def test_register_validation_and_pending_ceiling(tmp_path, monkeypatch):
+    pool = _pool(tmp_path)
+    for bad, code in [
+        ({"protocol": 2}, "protocol_unsupported"),
+        ({"name": "bad name"}, "bad_request"),
+        ({"enroll_secret": "short"}, "bad_request"),
+        ({"platform": {"os": "linux", "arch": "x"}}, "bad_request"),  # no python
+        ({"platform": {"os": "beos", "python": "3.12"}}, "bad_request"),
+    ]:
+        body = {"protocol": 1, "name": "w", "platform": PLATFORM, "enroll_secret": SECRET, **bad}
+        with pytest.raises(PoolError) as exc:
+            pool.register(body)
+        assert exc.value.code == code, bad
+    monkeypatch.setattr(worker_pool, "MAX_PENDING", 2)
+    _register(pool, name="a")
+    _register(pool, name="b")
+    with pytest.raises(PoolError) as exc:
+        _register(pool, name="c")
+    assert (exc.value.status, exc.value.code) == (429, "too_many_pending")
+
+
+def test_records_survive_a_reload(tmp_path):
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    again = _pool(tmp_path)
+    assert again.authenticate(f"Bearer {token}")["worker_id"] == wid
+
+
+# ---- heartbeat and liveness ------------------------------------------------ #
+
+def test_heartbeat_records_state_and_liveness(tmp_path):
+    clock = Clock()
+    pool = _pool(tmp_path, clock)
+    wid, token, rec = _approved(pool)
+    assert pool.liveness(rec) == "never"
+    out = pool.heartbeat(rec, {"protocol": 1, "version": "0.2",
+                               "policy_state": {"mode": "workstation", "eligible": False,
+                                                "reasons": ["idle"]},
+                               "remote_edit": True})
+    assert out["interval"] == 15.0 and out["cancel"] == []
+    view = pool.list_workers()[0]
+    assert view["version"] == "0.2" and view["liveness"] == "online"
+    assert view["policy_state"]["eligible"] is False
+    assert view["platform_key"] == "linux-wsl-py3.12"
+    assert "token_hash" not in view and "secret_hash" not in view
+    clock.now += 61
+    assert pool.list_workers()[0]["liveness"] == "offline"
+
+
+# ---- leases ---------------------------------------------------------------- #
+
+def test_full_lease_cycle_to_result(tmp_path):
+    done = []
+    pool = _pool(tmp_path, on_done=done.append)
+    wid, token, rec = _approved(pool)
+    job_id = pool.offer(dict(JOB))
+    lease = _claim(pool, rec)
+    assert lease["job"]["job_id"] == job_id and lease["job"]["origin"] == {"grant": "g1"}
+    lid = lease["lease_id"]
+    assert pool.progress(rec, lid, {"protocol": 1, "phase": "testing", "detail": "1/2"})["cancel"] is False
+    pool.result(rec, lid, {"protocol": 1, "outcome": "passed", "exit_code": 0,
+                           "platform": PLATFORM, "commit": JOB["commit"], "tree": JOB["tree"]})
+    assert pool.leases[lid]["state"] == "done"
+    assert done[0]["result"]["platform"] == PLATFORM and done[0]["state"] == "done"
+    with pytest.raises(PoolError) as exc:
+        pool.result(rec, lid, {"protocol": 1, "outcome": "passed"})
+    assert (exc.value.status, exc.value.code) == (410, "lease_gone")
+
+
+def test_no_job_returns_none_and_long_poll_wakes_on_offer(tmp_path):
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    assert _claim(pool, rec) is None
+
+    async def run():
+        waiter = asyncio.ensure_future(pool.claim(rec, {"protocol": 1, "wait": 5}))
+        await asyncio.sleep(0.05)
+        started = time.monotonic()
+        pool.offer(dict(JOB))
+        lease = await waiter
+        return lease, time.monotonic() - started
+
+    lease, took = asyncio.run(run())
+    assert lease is not None and took < 2
+
+
+def test_lease_matching_by_workspace_kind_and_platform(tmp_path):
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    pool.offer({**JOB, "workspace": "other"})
+    pool.offer({**JOB, "require_platform": {"os": "windows"}})
+    pool.offer({**JOB, "require_platform": {"os": "linux", "python": "3.11"}})
+    assert _claim(pool, rec) is None
+    assert _claim(pool, rec, kinds=["targeted"]) is None
+    good = pool.offer({**JOB, "require_platform": {"os": "linux", "wsl": True, "python": "3.12"}})
+    assert _claim(pool, rec)["job"]["job_id"] == good
+
+
+def test_platform_helpers():
+    assert worker_pool.platform_key({"os": "windows", "python": "3.13.1"}) == "windows-py3.13"
+    assert worker_pool.platform_matches(PLATFORM, None)
+    assert worker_pool.platform_matches(PLATFORM, {"python": "3.12.9"})
+    assert not worker_pool.platform_matches(PLATFORM, {"wsl": False})
+
+
+def test_offer_validates_files_and_args(tmp_path):
+    pool = _pool(tmp_path)
+    with pytest.raises(ValueError):
+        pool.offer({**JOB, "args": ["@/tmp/x"]})
+    for bad in (["../x.py"], ["/abs.py"], ["C:/x.py"], [3]):
+        with pytest.raises(ValueError):
+            pool.offer({**JOB, "kind": "shard", "files": bad})
+    jid = pool.offer({**JOB, "kind": "shard", "files": ["tests/test_a.py"],
+                      "shard": {"index": 0, "total": 2}})
+    assert pool.jobs[jid]["files"] == ["tests/test_a.py"]
+    # Offering the same job id again does not make a second job.
+    assert pool.offer({**JOB, "job_id": jid}) == jid
+    assert len(pool.jobs) == 1
+
+
+def test_unanswered_lease_is_reclaimed_and_requeued(tmp_path):
+    clock = Clock()
+    requeued = []
+    pool = _pool(tmp_path, clock, on_requeue=requeued.append)
+    wid, token, rec = _approved(pool)
+    pool.offer(dict(JOB))
+    lid = _claim(pool, rec)["lease_id"]
+    clock.now += 30
+    pool.heartbeat(rec, {"protocol": 1, "leases": [{"lease_id": lid, "phase": "setup"}]})
+    clock.now += 59
+    assert pool.reap() == []
+    clock.now += 2
+    assert pool.reap() == [lid]
+    assert pool.leases[lid]["state"] == "expired" and requeued
+    # The worker learns of it on its next beat, and its report is refused.
+    assert pool.heartbeat(rec, {"protocol": 1, "leases": [{"lease_id": lid}]})["cancel"] == [lid]
+    with pytest.raises(PoolError) as exc:
+        pool.progress(rec, lid, {"protocol": 1, "phase": "testing"})
+    assert exc.value.code == "lease_gone"
+    # The job is offered to the next claim.
+    assert _claim(pool, rec)["job"]["job_id"] == requeued[0]["job_id"]
+
+
+def test_release_requeues_and_withdraw_cancels(tmp_path):
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    jid = pool.offer(dict(JOB))
+    lid = _claim(pool, rec)["lease_id"]
+    pool.release(rec, lid, {"protocol": 1, "reason": "policy"})
+    assert pool.jobs[jid]["state"] == "queued"
+    lid2 = _claim(pool, rec)["lease_id"]
+    assert pool.withdraw(jid)
+    assert pool.leases[lid2]["state"] == "cancelled" and pool.jobs[jid]["state"] == "withdrawn"
+    assert pool.heartbeat(rec, {"protocol": 1, "leases": [{"lease_id": lid2}]})["cancel"] == [lid2]
+
+
+def test_another_workers_lease_is_refused(tmp_path):
+    pool = _pool(tmp_path)
+    _, _, a = _approved(pool, name="a", secret="a" * 40)
+    _, _, b = _approved(pool, name="b", secret="b" * 40)
+    pool.offer(dict(JOB))
+    lid = _claim(pool, a)["lease_id"]
+    with pytest.raises(PoolError) as exc:
+        pool.result(b, lid, {"protocol": 1, "outcome": "passed"})
+    assert (exc.value.status, exc.value.code) == (409, "lease_not_yours")
+
+
+def test_leases_survive_a_restart_with_grace(tmp_path):
+    clock = Clock()
+    pool = _pool(tmp_path, clock)
+    wid, token, rec = _approved(pool)
+    jid = pool.offer(dict(JOB))
+    queued = pool.offer({**JOB, "job_id": "j-second"})
+    lid = _claim(pool, rec)["lease_id"]
+    # The daemon goes down and comes back 100 s later -- past the 60 s lease timeout.
+    clock.now += 100
+    again = _pool(tmp_path, clock)
+    assert again.reap() == []
+    rec2 = again.authenticate(f"Bearer {token}")
+    assert again.progress(rec2, lid, {"protocol": 1, "phase": "testing"})
+    assert again.jobs[queued]["state"] == "queued"
+    # A lease nobody comes back for is reclaimed once the grace runs out.
+    lid2 = _claim(again, rec2)["lease_id"]
+    clock.now += 10
+    third = _pool(tmp_path, clock)
+    clock.now += worker_pool.RESTART_GRACE + 1
+    assert set(third.reap()) == {lid, lid2}
+    assert third.jobs[jid]["state"] == "queued"
+
+
+# ---- remote config --------------------------------------------------------- #
+
+def test_remote_config_change_round_trip(tmp_path):
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    pool.heartbeat(rec, {"protocol": 1, "remote_edit": True})
+    out = pool.request_config(wid, {"set": {"mode": "dedicated", "budget": {"total": 2}}})
+    beat = pool.heartbeat(rec, {"protocol": 1})
+    assert beat["config_change"] == {"change_id": out["change_id"], "daemon": "d1",
+                                     "set": {"mode": "dedicated", "budget": {"total": 2}}}
+    pool.config_result(rec, {"protocol": 1, "change_id": out["change_id"], "applied": True,
+                             "reasons": [], "config": {"mode": "dedicated"},
+                             "last_change": {"by": "d1", "at": "2026-11-26T13:00:00Z"}})
+    view = pool.list_workers()[0]
+    assert view["config"] == {"mode": "dedicated"} and view["last_change"]["by"] == "d1"
+    assert view["config_change"] is None and view["config_change_last"]["status"] == "applied"
+    assert "config_change" not in pool.heartbeat(rec, {"protocol": 1})
+
+
+def test_remote_config_refusals(tmp_path):
+    pool = _pool(tmp_path)
+    wid, token, rec = _approved(pool)
+    for change, code in [({"daemons": {"d1": {"remote_edit": False}}}, "not_remote_editable"),
+                         ({"budget": {"nope": 1}}, "not_remote_editable"),
+                         ({}, "bad_request")]:
+        with pytest.raises(PoolError) as exc:
+            pool.request_config(wid, {"set": change})
+        assert exc.value.code == code
+    first = pool.request_config(wid, {"set": {"mode": "disabled"}})["change_id"]
+    second = pool.request_config(wid, {"set": {"mode": "dedicated"}})["change_id"]
+    assert pool.heartbeat(rec, {"protocol": 1, "remote_edit": False})["config_change"]["change_id"] == second
+    assert first != second
+    with pytest.raises(PoolError) as exc:
+        pool.request_config(wid, {"set": {"mode": "dedicated"}})
+    assert (exc.value.status, exc.value.code) == (409, "remote_edit_disabled")
+    pool.config_result(rec, {"protocol": 1, "change_id": second, "applied": False,
+                             "reasons": [{"code": "remote_edit_disabled", "field": "daemon"}]})
+    assert pool.list_workers()[0]["config_change_last"]["status"] == "rejected"
+    with pytest.raises(PoolError) as exc:
+        pool.config_result(rec, {"protocol": 1, "change_id": second, "applied": True})
+    assert exc.value.code == "unknown_change"
+
+
+# ---- HTTP: a fake worker against the daemon app ---------------------------- #
+
+def test_http_fake_worker_end_to_end(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import actors
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        person = {"Authorization": "Bearer secret"}
+        agent = {**person, actors.HEADER: "agent:s1"}
+        try:
+            reg = await client.post("/pool/register", json={
+                "protocol": 1, "name": "fake", "platform": PLATFORM, "version": "0.1",
+                "workspaces": ["claunch"], "enroll_secret": SECRET})
+            assert reg.status == 202
+            wid = (await reg.json())["worker_id"]
+            # A worker route never takes the daemon's Bearer token as a worker token.
+            resp = await client.post("/pool/heartbeat", json={"protocol": 1}, headers=person)
+            assert resp.status == 401 and (await resp.json())["code"] == "token_mismatch"
+            # A session may list but not approve.
+            assert (await client.get("/api/pool/workers", headers=agent)).status == 200
+            resp = await client.post(f"/api/pool/workers/{wid}/approve", headers=agent)
+            assert resp.status == 403 and (await resp.json())["code"] == "agent_refused"
+            # The person routes stay behind the daemon's own auth.
+            assert (await client.post(f"/api/pool/workers/{wid}/approve")).status == 401
+            assert (await client.post(f"/api/pool/workers/{wid}/approve", headers=person)).status == 200
+            st = await client.post("/pool/register/status", json={
+                "protocol": 1, "worker_id": wid, "enroll_secret": SECRET})
+            token = (await st.json())["token"]
+            auth = {"Authorization": f"Bearer {token}"}
+            beat = await client.post("/pool/heartbeat", headers=auth,
+                                     json={"protocol": 1, "remote_edit": True})
+            assert beat.status == 200
+            resp = await client.post("/pool/lease", headers=auth, json={"protocol": 1, "wait": 0})
+            assert resp.status == 204
+            jid = app["worker_pool"].offer(dict(JOB))
+            resp = await client.post("/pool/lease", headers=auth, json={"protocol": 1, "wait": 1})
+            lease = (await resp.json())["lease"]
+            assert lease["job"]["job_id"] == jid
+            lid = lease["lease_id"]
+            resp = await client.post(f"/pool/lease/{lid}/progress", headers=auth,
+                                     json={"protocol": 1, "phase": "testing"})
+            assert resp.status == 200
+            resp = await client.post(f"/pool/lease/{lid}/result", headers=auth, json={
+                "protocol": 1, "outcome": "failed", "exit_code": 1, "platform": PLATFORM})
+            assert resp.status == 200 and (await resp.json())["accepted"] is True
+            resp = await client.post(f"/pool/lease/{lid}/result", headers=auth,
+                                     json={"protocol": 1, "outcome": "passed"})
+            assert resp.status == 410
+            resp = await client.post("/pool/lease/l-none/progress", headers=auth,
+                                     json={"protocol": 1, "phase": "testing"})
+            assert resp.status == 404 and (await resp.json())["code"] == "unknown_lease"
+            # Remote config, from a person; refused to a session.
+            resp = await client.post(f"/api/pool/workers/{wid}/config", headers=agent,
+                                     json={"set": {"mode": "dedicated"}})
+            assert resp.status == 403
+            resp = await client.post(f"/api/pool/workers/{wid}/config", headers=person,
+                                     json={"set": {"mode": "dedicated"}})
+            assert resp.status == 202
+            beat = await (await client.post("/pool/heartbeat", headers=auth,
+                                            json={"protocol": 1})).json()
+            assert beat["config_change"]["set"] == {"mode": "dedicated"}
+            resp = await client.post("/pool/config/result", headers=auth, json={
+                "protocol": 1, "change_id": beat["config_change"]["change_id"], "applied": True,
+                "config": {"mode": "dedicated"}, "last_change": {"by": "x", "at": "t"}})
+            assert resp.status == 200
+            leases = await (await client.get("/api/pool/leases", headers=person)).json()
+            assert leases["leases"][0]["state"] == "done"
+            # Revoke: the token stops working.
+            assert (await client.post(f"/api/pool/workers/{wid}/revoke", headers=person)).status == 200
+            resp = await client.post("/pool/heartbeat", headers=auth, json={"protocol": 1})
+            assert resp.status == 403 and (await resp.json())["code"] == "not_approved"
+            # A body that is not JSON.
+            resp = await client.post("/pool/register", data=b"nope")
+            assert resp.status == 400 and (await resp.json())["code"] == "bad_request"
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_http_pool_disabled(tmp_path, monkeypatch):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    monkeypatch.setattr(worker_pool, "settings",
+                        lambda doc=None: {**CFG, "enabled": False})
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            resp = await client.post("/pool/register", json={"protocol": 1})
+            assert resp.status == 503 and (await resp.json())["code"] == "pool_disabled"
+            resp = await client.get("/api/pool/workers", headers={"Authorization": "Bearer secret"})
+            assert resp.status == 200
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_defaults_carry_the_pool_keys():
+    from claude_launcher import store
+
+    for key in ("pool_enabled", "pool_heartbeat", "pool_lease_timeout", "pool_worker_timeout"):
+        assert key in store.DAEMON_DEFAULTS
+    assert worker_pool.settings({})["lease_timeout"] == 60.0
+    assert json.dumps(worker_pool.settings({}))

@@ -1305,6 +1305,12 @@ def build_app(
     r.add_post("/api/window/borrow", h_window_borrow)
     r.add_get("/api/window/borrows", h_window_borrows)
     r.add_post("/api/window/borrows/{run_id}/stop", h_window_borrow_stop)
+    # The test worker pool (daemon/worker_pool.py, docs/test-worker-pool.md,
+    # claunch-i5bqz.1): /pool/* is the workers' side, outside /api/ and
+    # authenticated by the worker token like /peer/*; /api/pool/* is a
+    # person's (list, approve, reject, revoke, remote config).
+    from . import worker_pool
+    worker_pool.install(app, r)
     r.add_get("/api/window/limits", h_window_limits)
     r.add_put("/api/window/limits", h_window_set_limits)
     r.add_post("/api/auth/session", h_auth_session)

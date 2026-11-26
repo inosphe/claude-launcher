@@ -1,0 +1,483 @@
+# test worker 풀 프로토콜 (claunch-i5bqz)
+
+데몬과 별개 프로세스인 test worker(`claunch worker`)가 데몬에 등록하고, 데몬이
+발급하는 lease로 테스트 실행을 받아 결과를 돌려주는 계약이다. 이 문서가 정본이고,
+후속 일감(claunch-i5bqz.2 worker 프로세스, .4 자동 배정, .6 웹 UI)과 worker 설정
+모듈(claunch-i5bqz.3)이 이 문서의 필드 이름과 오류 코드를 따른다.
+
+데몬 쪽 구현은 `src/claude_launcher/daemon/worker_pool.py`(등록부)와
+`daemon/api.py`의 `/pool/*`·`/api/pool/*` 라우트다. 기존 borrow 실행기
+(`daemon/window_borrow.py`, `/peer/window/*`)와는 별도 경로이고, 그 동작은
+바꾸지 않는다.
+
+## 1. 연결 경로
+
+연결은 언제나 worker → 데몬 방향이다. 데몬은 worker에 먼저 연결하지 않는다.
+데몬이 worker에 보낼 것(설정 변경 요청, lease 취소)은 worker의 요청에 대한 응답에
+싣는다.
+
+### 1.1 LAN 직접 연결
+
+worker 설정에 데몬 주소를 직접 적는다(`claunch worker add-daemon <url>`, 사용자
+결정 d-lan). worker는 `<url>/pool/...`로 HTTP 요청을 보낸다.
+
+- 데몬의 기본 바인드 주소는 `127.0.0.1`(`store.DAEMON_DEFAULTS["host"]`)이다. 다른
+  머신의 worker가 LAN으로 닿으려면 운영자가 `daemon.host`를 LAN 인터페이스 주소
+  (또는 `0.0.0.0`)로 바꾸고 데몬을 재기동해야 한다. 재기동은 사용자의 명령이다.
+- 발견(discovery)은 없다. 주소는 사람이 입력한다.
+
+### 1.2 relay 경유 (결정: relay backend 등록 후 PEER_OPEN)
+
+**결정**: worker는 relay에 자기 이름으로 backend 등록(REGISTER)을 하고, 데몬의
+backend 이름으로 `PEER_OPEN`을 열어 HTTP/1.1 요청 하나를 보낸다. relay 서버는
+바꾸지 않는다.
+
+근거:
+
+- daemon 간 peer 호출이 이미 이 방식이다. `RelayUplink.peer_http`
+  (`daemon/relay_uplink.py:458`)가 `PEER_OPEN`으로 스트림을 받아 raw HTTP 요청
+  하나(`Connection: close` + `Content-Length`)를 보내고, 받는 데몬은 relay가 연
+  스트림을 자기 loopback HTTP 포트로 그대로 잇는다(`relay_uplink.py` 모듈 docstring).
+  경로를 거르지 않으므로 `/pool/*`도 같은 길로 닿는다. borrow의 `/peer/window/*`
+  가 이 길로 동작한다(`daemon/window_borrow.py` docstring).
+- 필요한 relay 기능은 `CAP_PEERING`(REGISTER_OK caps bit, `relay_wire.py:41`)과
+  relay 쪽 `allow_backend_peering`이다. 둘 다 mesh·borrow가 이미 요구하는 것이다
+  (`docs/mesh-design.md` 「Federation」 절의 Transport).
+- worker는 데몬의 relay 설정과 같은 모양(`url`, `token`, `name`,
+  `store.relays_config`)으로 relay를 설정한다. `token`은 그 relay의 backend
+  토큰이다. relay 하나는 운영자 하나라는 신뢰 모델(`docs/mesh-design.md`, 「one
+  relay = one operator (single backend token)」)을 그대로 따른다.
+
+채택하지 않은 경로: relay의 `/t/<name>/` HTTP 경유. 이 경로는 브라우저가 relay에
+로그인한 뒤 쓰는 바깥 관문이고(`relay_uplink.py:1-8`), 비대화형 클라이언트가 relay
+로그인을 통과하는 방식은 이 저장소에 구현되어 있지 않다(확인 범위: `relay_uplink.py`,
+`docs/mesh-design.md`, `docs/pr-tab.md`). 이 경로를 쓰려면 relay 서버 쪽 확인이나
+변경이 필요하므로 채택하지 않는다.
+
+이 결정의 결과:
+
+- worker의 backend 이름은 `claunch-worker-<worker 이름>`으로 한다. relay의
+  `PEER_LIST`에 worker가 데몬과 함께 나오므로, 데몬 화면은 이 접두사로 worker를
+  구분한다.
+- relay는 요청을 보낸 backend를 받는 쪽에 알려 주지 않는다(`window_borrow.py`
+  docstring). 그래서 승인 뒤의 모든 요청은 worker 토큰으로 인증한다(2.3).
+- worker에 들어오는 스트림(다른 backend의 `PEER_OPEN`)에 worker는 HTTP 404로
+  답하고 닫는다.
+- 한 번의 relay 호출 상한은 30 s다(`relay_uplink.peer_http`의 `timeout`). long-poll
+  대기(4.2의 `wait`)는 그보다 짧아야 한다.
+- worker 머신이 relay의 backend 토큰을 가지므로, 그 머신은 같은 relay에 등록된
+  모든 데몬의 `/peer/*`(세션·저장소 목록, borrow의 queue·borrow 등)를 호출할 수
+  있다. 신뢰 범위가 데몬 머신에서 worker 머신으로 넓어진다. 이 범위 확대의 수용
+  여부는 사용자 결정 사항이다(s7463의 plan 결정). 결정이 바뀌기 전까지 이 문서와
+  구현은 backend 등록 방식을 따른다.
+
+## 2. 등록·승인·토큰
+
+### 2.1 worker 레코드 상태
+
+| 상태 | 뜻 | 다음 상태 |
+|---|---|---|
+| `pending` | 등록 요청이 들어왔고 사람이 아직 판정하지 않았다 | `approved`, `rejected` |
+| `approved` | 사람이 승인했다. 토큰이 발급됐다 | `revoked` |
+| `rejected` | 사람이 거절했다 | (끝) |
+| `revoked` | 승인 뒤 사람이 회수했다. 토큰이 무효다 | (끝) |
+
+`rejected`·`revoked` 레코드는 목록에 남는다. 같은 이름으로 다시 등록하면 새
+`pending` 레코드가 생기고, 앞 레코드는 그대로 남는다.
+
+생존 여부(`liveness`)는 상태와 별개로 계산한다: `approved`이고 마지막 heartbeat가
+`pool_worker_timeout`초 안이면 `online`, 아니면 `offline`. 한 번도 heartbeat가
+없었으면 `never`.
+
+### 2.2 등록 요청
+
+`POST /pool/register`
+
+```json
+{
+  "protocol": 1,
+  "name": "build-pc-3",
+  "platform": {"os": "windows", "arch": "x86_64", "release": "10.0.22631", "python": "3.12.4"},
+  "version": "0.42.0",
+  "workspaces": ["claunch"],
+  "budget": {"total": 4, "sweep_width": 4, "targeted_width": 2},
+  "enroll_secret": "<worker가 만든 임의 문자열, 32자 이상>"
+}
+```
+
+- `name`: 1–64자, `[A-Za-z0-9._-]`. 사람이 목록에서 알아보는 이름이다.
+- `platform.os`: `windows` | `linux` | `macos`. WSL은 `linux`이고
+  `platform.wsl: true`를 더한다. 결과의 실행 플랫폼 기록은 이 값을 쓴다.
+- `platform.python`: worker가 테스트를 돌리는 Python 버전(`major.minor.micro`,
+  필수). uv가 받는 인터프리터의 버전이다.
+- 플랫폼 키: `<os>[-wsl]-py<major.minor>`(예: `linux-wsl-py3.12`,
+  `windows-py3.12`). 플랫폼별 기준 실행(claunch-i5bqz.5)이 이 키로 기존 실패
+  목록을 나눈다. 등록부의 `platform_key(platform)`가 이 규칙의 구현이다.
+- `workspaces`: worker가 받겠다는 워크스페이스 이름 목록(worker 설정의 허용
+  워크스페이스).
+- `enroll_secret`: 승인 결과를 받아 갈 때 쓰는 비밀이다. 데몬은 SHA-256 해시만
+  저장한다.
+
+응답 `202`:
+
+```json
+{"worker_id": "w-3f9a1c2d", "status": "pending"}
+```
+
+### 2.3 승인 결과 수령과 토큰
+
+`POST /pool/register/status`
+
+```json
+{"protocol": 1, "worker_id": "w-3f9a1c2d", "enroll_secret": "<등록 때 보낸 값>"}
+```
+
+응답 `200`: `{"worker_id", "status", "token"?}`.
+
+- `status`가 `approved`이고 그 토큰으로 인증된 요청이 아직 없으면 `token`을
+  싣는다. 응답이 유실되어도 worker는 같은 `enroll_secret`으로 다시 물어 같은 토큰을
+  받는다. 그 토큰으로 인증된 첫 요청(heartbeat 등)이 오면 데몬은 평문을 버리고, 그
+  뒤의 `register/status`는 `token`을 싣지 않는다. 평문은 그때까지만 레코드에 있고,
+  데몬은 인증에 토큰의 SHA-256 해시만 쓴다. worker는 받은 토큰을 자기 설정의 그
+  데몬 항목에 저장한다.
+- 첫 인증 뒤에 토큰을 잃은 worker는 다시 등록한다(새 승인이 필요하다).
+- `pending`이면 worker는 `pool_heartbeat`초 간격으로 다시 묻는다.
+- `rejected`·`revoked`면 worker는 그 데몬에 대한 요청을 멈추고 사람에게 표시한다.
+
+승인 뒤의 모든 `/pool/*` 요청(아래 3·4·5절)은 헤더
+`Authorization: Bearer <worker token>`을 싣는다. 이 헤더는 `/api/*`의 데몬
+Bearer 토큰과 다른 값이다. `/pool/*`은 `/api/` 밖에 있어 데몬의 인증 미들웨어
+(`api.build_auth_middleware`)가 적용되지 않고, 각 핸들러가 worker 토큰을 직접
+검사한다(`/peer/*`와 같은 방식).
+
+### 2.4 사람용 API (데몬 Bearer·쿠키 인증 아래)
+
+| 메서드·경로 | 동작 |
+|---|---|
+| `GET /api/pool/workers` | worker 레코드 목록 (`tokens`·`enroll_secret` 해시는 싣지 않는다) |
+| `POST /api/pool/workers/{worker_id}/approve` | `pending` → `approved`, 토큰 발급 |
+| `POST /api/pool/workers/{worker_id}/reject` | `pending` → `rejected` |
+| `POST /api/pool/workers/{worker_id}/revoke` | `approved` → `revoked`, 그 worker의 lease를 모두 회수 |
+| `POST /api/pool/workers/{worker_id}/config` | 설정 변경 요청 등록 (5절) |
+| `GET /api/pool/leases` | 대기 job과 lease 목록 |
+
+에이전트 세션의 요청(`actors.from_request(request)["kind"]`가 `agent` 또는
+`cflow`)은 approve·reject·revoke·config 모두 `403`으로 거절한다. 기준은 borrow
+라우트(`api.h_window_borrow`)와 같다. 목록 조회(GET)는 거절하지 않는다.
+
+## 3. heartbeat
+
+`POST /pool/heartbeat` (worker 토큰)
+
+```json
+{
+  "protocol": 1,
+  "version": "0.42.0",
+  "platform": {"os": "linux", "arch": "x86_64", "wsl": true, "python": "3.12.4"},
+  "workspaces": ["claunch"],
+  "budget": {"total": 4, "sweep_width": 4, "targeted_width": 2},
+  "policy_state": {
+    "mode": "workstation",
+    "eligible": false,
+    "reasons": ["idle 42s < min_idle_seconds 300"]
+  },
+  "config": { "...": "5.1의 설정 (daemons 제외)" },
+  "last_change": {"by": "local", "at": "2026-11-26T12:00:00Z"},
+  "remote_edit": true,
+  "leases": [{"lease_id": "l-...", "phase": "testing"}]
+}
+```
+
+- `policy_state.eligible`: worker 정책(.3)이 지금 새 일을 받을 수 있다고 판정했는가.
+  `reasons`는 받을 수 없는 이유(사람이 읽는 문장) 목록이다.
+- `remote_edit`: 이 데몬에 대한 worker 쪽 「원격 편집 허용」 값
+  (`daemons[<이 데몬>].remote_edit`).
+- `leases`: worker가 지금 쥐고 있다고 믿는 lease. 각 lease의 만료 시각이 연장된다.
+
+응답 `200`:
+
+```json
+{
+  "interval": 15,
+  "status": "approved",
+  "cancel": ["l-..."],
+  "config_change": {"change_id": "c-...", "daemon": "yusanghyun-d06", "set": {"mode": "dedicated"}}
+}
+```
+
+- `interval`: 다음 heartbeat까지의 초(`pool_heartbeat`).
+- `cancel`: worker가 쥐고 있다고 보고했지만 데몬 쪽에서는 이미 회수·반납·완료된
+  lease. worker는 그 실행을 멈추고 결과를 보내지 않는다.
+- `config_change`: 처리되지 않은 원격 설정 변경 요청(5.2). 없으면 키가 없다.
+
+데몬은 heartbeat를 받을 때마다 레코드의 `last_heartbeat`, `version`, `platform`,
+`budget`, `policy_state`, `config`, `last_change`, `remote_edit`를 갱신한다.
+
+## 4. lease
+
+### 4.1 job과 lease
+
+등록부는 실행할 일(job)의 대기열과 발급된 lease를 가진다. job을 대기열에 넣는
+것은 스케줄러(claunch-i5bqz.4)의 몫이고, 등록부는 `offer(job)`·`withdraw(job_id)`
+함수를 제공한다. 이 일감에는 HTTP로 job을 넣는 경로가 없다.
+
+job 필드:
+
+| 필드 | 형식 | 뜻 |
+|---|---|---|
+| `job_id` | str | 데몬이 붙이는 id (`j-...`) |
+| `kind` | `sweep` \| `shard` \| `targeted` | 일의 종류 |
+| `workspace` | str | 워크스페이스 이름. worker의 `workspaces`에 있어야 배정된다 |
+| `commit` | str | 실행할 commit SHA |
+| `tree` | str | 기대 tree hash. worker는 체크아웃 뒤 같은지 확인한다 |
+| `ref` | str? | worker가 fetch할 원격 브랜치 이름 (d-push: 세션 작업 브랜치와 같은 이름) |
+| `args` | list[str] | pytest 인자. `@file` 인자는 넣지 않는다(`offer`가 거절한다) |
+| `files` | list[str]? | 실행할 테스트 파일 목록(저장소 루트 기준 상대 경로). shard가 쓴다 |
+| `shard` | {index, total}? | shard일 때 |
+| `require_platform` | {os?, wsl?, python?}? | 이 플랫폼의 worker에만 배정. 생략하면 조건 없음 |
+| `timeout` | int? | 실행 상한(초) |
+| `origin` | dict | 요청자 정보 (window grant id 등). worker는 해석하지 않고 결과에 그대로 돌려준다 |
+
+- `files`: 스윕 shard는 `tools/sweep.py`의 `shard_plan`이 나눈 파일 목록을
+  `pytest @argsfile`로 받는다(Windows의 명령 줄 길이 8191자 제한 때문). `@file`
+  인자는 worker로 넘어가지 않는다 — borrow도 `@file` 인자를 거절한다
+  (`window_borrow.vet_borrow`). 그래서 job은 목록 자체를 `files`로 싣고, worker가
+  자기 체크아웃 밖의 임시 디렉터리에 argsfile을 써서 `@<그 파일>`을 `args` 뒤에
+  붙인다. 각 항목은 저장소 안의 상대 경로여야 하고(`..`·절대 경로 거절), worker는
+  실행 전에 다시 확인한다.
+- `require_platform`: 기본은 조건 없음이다(모든 OS의 worker를 대체 가능한 용량으로
+  본다, 상위 이슈의 사용자 결정). 기준 실행(claunch-i5bqz.5)처럼 특정 플랫폼에서만
+  의미가 있는 job만 이 필드를 단다. 준 키마다 worker의 `platform`과 같아야 배정된다.
+  `python`은 `major.minor`로 비교한다(`"3.12"`는 `3.12.4`와 맞다). `wsl`을 주지
+  않으면 WSL 여부를 보지 않는다.
+- 워크스페이스별 준비 명령(claunch 저장소는 `uv sync --extra test`)은 job에 싣지
+  않는다. worker 쪽 워크스페이스 설정에 두며 claunch-i5bqz.2의 몫이다.
+
+job 상태: `queued` → `leased` → `done` (또는 회수·반납 시 `queued`로 돌아감,
+`withdraw` 시 `withdrawn`).
+
+lease 상태: `active` → `done` | `released` | `expired` | `revoked` | `cancelled`.
+
+### 4.2 lease 수령 (long-poll)
+
+`POST /pool/lease` (worker 토큰)
+
+```json
+{"protocol": 1, "wait": 25, "kinds": ["sweep", "shard", "targeted"], "workspaces": ["claunch"]}
+```
+
+- `wait`: 대기 상한(초). 0–25. relay 호출 상한(30 s) 안에 들어가게 25로 자른다.
+- `kinds`·`workspaces`: 지금 받을 수 있는 종류와 워크스페이스. worker가 budget과
+  정책으로 줄여 보낸다. 생략하면 레코드의 값 전체다.
+
+응답:
+
+- `200` `{"lease": {"lease_id", "job": {...4.1의 job...}, "expires_at", "issued_at"}}`
+- `204` (본문 없음): `wait` 동안 맞는 job이 없었다. worker는 바로 다시 요청한다.
+
+worker 하나가 lease 여러 개를 동시에 쥘 수 있다. 몇 개를 쥘지는 worker의 budget이
+정한다(요청을 몇 개 동시에 열어 두는가).
+
+### 4.3 진행 보고
+
+`POST /pool/lease/{lease_id}/progress` (worker 토큰)
+
+```json
+{"protocol": 1, "phase": "testing", "detail": "412/1123"}
+```
+
+- `phase`: `fetching` | `checkout` | `setup` | `testing` | `reporting`.
+- 응답 `200` `{"expires_at", "cancel": false}`. `cancel: true`면 worker는 실행을
+  멈춘다(job이 철회됐다).
+- 진행 보고와 heartbeat 모두 lease 만료 시각을 `now + pool_lease_timeout`으로
+  연장한다.
+
+### 4.4 결과 제출
+
+`POST /pool/lease/{lease_id}/result` (worker 토큰)
+
+```json
+{
+  "protocol": 1,
+  "outcome": "passed",
+  "exit_code": 0,
+  "platform": {"os": "windows", "arch": "x86_64"},
+  "commit": "<실행한 SHA>",
+  "tree": "<체크아웃에서 잰 tree hash>",
+  "duration": 512.3,
+  "counts": {"passed": 1120, "failed": 0, "skipped": 3, "errors": 0},
+  "output_tail": "<마지막 256 KiB>",
+  "junit": "<junit XML, 4 MiB 이하>?",
+  "origin": {"...": "job.origin 그대로"}
+}
+```
+
+- `outcome`: `passed` | `failed` | `error`(실행 준비 실패: fetch·tree 불일치·uv
+  실패 등) | `timeout`.
+- 본문 상한은 8 MiB다(borrow의 `RESULT_BODY_MAX`와 같다).
+- 응답 `200` `{"accepted": true}`. lease는 `done`, job은 `done`이 되고, 등록부는
+  결과를 job에 붙여 스케줄러의 완료 콜백에 넘긴다.
+
+### 4.5 반납
+
+`POST /pool/lease/{lease_id}/release` (worker 토큰)
+
+```json
+{"protocol": 1, "reason": "policy: user became active"}
+```
+
+lease는 `released`, job은 `queued`로 돌아간다. 응답 `200` `{"released": true}`.
+
+### 4.6 회수
+
+- **무응답 회수**: lease의 만료 시각이 지나면(진행 보고·heartbeat 모두 없이
+  `pool_lease_timeout`초) 등록부의 `reap()`이 lease를 `expired`로, job을
+  `queued`로 돌린다. 데몬은 `pool_heartbeat`초마다 `reap()`을 돈다.
+- **worker 회수**: 사람이 worker를 revoke하면 그 worker의 active lease가 모두
+  `revoked`, job은 `queued`가 된다.
+- **job 철회**: 스케줄러가 `withdraw(job_id)`를 부르면 active lease는
+  `cancelled`, job은 `withdrawn`이 된다. worker는 다음 진행 보고·heartbeat의
+  `cancel`로 알게 된다.
+- 회수·철회·반납된 lease에 worker가 보내는 진행 보고·결과는 `410 lease_gone`이다.
+  결과는 버려진다.
+- **데몬 재기동**: job과 lease는 영속되므로(8절) 재기동 뒤에도 같은 `lease_id`가
+  유효하다. 데몬은 기동할 때 active lease의 만료 시각을 모두
+  `기동 시각 + max(pool_lease_timeout, 300)`초 이후로 미룬다. 300 s는 window 대기자가
+  재기동 뒤 다시 붙을 때까지 자리를 지키는 시간(`daemon/window.py`의
+  `REATTACH_GRACE`)과 같은 값이다. 그 안에 worker의 heartbeat·진행 보고·결과가
+  오면 lease는 이어지고, 오지 않으면 다음 `reap()`이 회수한다.
+
+## 5. worker 설정 조회와 원격 변경
+
+규칙(claunch-i5bqz.1 「범위 변경」 코멘트): 설정의 정본은 worker의 설정 파일
+하나다. 원격 편집은 승인된 데몬이 변경을 요청하고, worker가 적용한 뒤 적용된 값을
+보고한다. 여러 데몬과 localhost의 편집이 겹치면 마지막에 적용된 값이 유효하다.
+
+### 5.1 설정 필드 (claunch-i5bqz.3과 합의, 그 이슈의 CONTRACT 코멘트)
+
+파일: `<런처 홈>/worker/config.json` (worker 머신의 런처 홈).
+
+| 필드 | 형식·범위 | 기본값 | 원격 변경 |
+|---|---|---|---|
+| `mode` | `dedicated` \| `workstation` \| `disabled` | `workstation` | 가능 |
+| `min_idle_seconds` | int ≥ 0 | 300 | 가능 |
+| `min_free_memory_mb` | int ≥ 0 | 4096 | 가능 |
+| `min_free_cpu_pct` | 0–100 | 70 | 가능 |
+| `cpu_count` | int ≥ 1 | 논리 코어 수 | 가능 |
+| `cpu_multiplier` | float > 0 | 1.0 | 가능 |
+| `budget.total` | int ≥ 1 | (.3이 정함) | 가능 |
+| `budget.sweep_width` | int ≥ 1 | (.3이 정함) | 가능 |
+| `budget.targeted_width` | int ≥ 1 | (.3이 정함) | 가능 |
+| `daemons[<데몬 이름>].remote_edit` | bool | true | **불가** (localhost에서만) |
+| `last_change` | `{by: <데몬 이름> \| "local", at: ISO8601 UTC}` | — | worker가 기록 |
+
+값 범위 검사와 적용은 worker 쪽 `worker_config.apply_remote_change(config,
+request) -> (새 config, 거절 사유 목록)`이 한다(claunch-i5bqz.3).
+
+### 5.2 변경 요청과 전달
+
+사람이 데몬 화면에서 바꾸면 `POST /api/pool/workers/{worker_id}/config`
+`{"set": {"mode": "dedicated", "budget": {"total": 2}}}`.
+
+- 데몬은 `set`의 키가 위 표에서 원격 변경 가능한 필드인지만 확인한다(범위 검사는
+  worker가 한다). 아닌 키가 있으면 `400 not_remote_editable`.
+- 그 worker의 마지막 heartbeat가 `remote_edit: false`였으면 `409 remote_edit_disabled`.
+- worker가 `approved`가 아니면 `409 not_approved`.
+- 받아들이면 `202` `{"change_id": "c-...", "status": "pending"}`. worker당 대기
+  중인 변경은 하나이고, 새 요청은 앞의 대기 요청을 대체한다(앞 요청은
+  `superseded`).
+- 데몬은 다음 heartbeat 응답의 `config_change`로 요청
+  `{"change_id", "daemon": <이 데몬 이름>, "set"}`을 싣는다. worker 쪽 요청 형식
+  `{"daemon", "set"}`(.3 CONTRACT)과 같고 `change_id`가 더해진다.
+
+### 5.3 적용 결과 보고
+
+`POST /pool/config/result` (worker 토큰)
+
+```json
+{
+  "protocol": 1,
+  "change_id": "c-...",
+  "applied": false,
+  "reasons": [{"code": "out_of_range", "field": "min_free_cpu_pct", "detail": "120 > 100"}],
+  "config": { "...": "적용 후(또는 거절 후) 설정 전체, daemons 제외" },
+  "last_change": {"by": "yusanghyun-d06", "at": "2026-11-26T13:00:00Z"}
+}
+```
+
+거절 사유 `code`:
+
+| code | 뜻 |
+|---|---|
+| `unknown_field` | 설정에 없는 필드 |
+| `out_of_range` | 범위 밖 값 또는 형식 불일치 |
+| `not_remote_editable` | 원격에서 바꿀 수 없는 필드(`daemons.*`, `last_change`) |
+| `remote_edit_disabled` | 이 데몬의 `remote_edit`가 false |
+| `daemon_not_registered` | 요청한 데몬이 worker 설정에 등록되어 있지 않음(`field`: `daemon`) |
+| `bad_request` | 요청 형태 불량(`set`이 비었거나 객체가 아님 등) |
+
+거절이 하나라도 있으면 요청 전체를 적용하지 않는다(부분 적용 없음).
+`change_id`는 worker 설정 모듈의 `apply_remote_change`가 보지 않고, 그 함수를 부르는
+worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `200`
+`{"recorded": true}`. 등록부는 변경 요청을 `applied` 또는 `rejected`로 닫고,
+레코드의 `config`·`last_change`를 보고 값으로 바꾼다.
+
+## 6. 오류 형식과 코드
+
+모든 오류 응답은 `{"error": "<사람이 읽는 문장>", "code": "<코드>"}`다.
+
+| HTTP | code | 상황 |
+|---|---|---|
+| 400 | `bad_request` | 본문이 JSON이 아니거나 필수 필드 누락·형식 오류 |
+| 400 | `protocol_unsupported` | `protocol`이 데몬이 아는 값(지금 1)이 아님 |
+| 400 | `not_remote_editable` | 사람용 config 요청에 원격 변경 불가 필드 |
+| 401 | `token_required` | `Authorization: Bearer` 헤더 없음 |
+| 401 | `token_mismatch` | 어떤 approved worker의 토큰과도 맞지 않음, 또는 `enroll_secret` 불일치 |
+| 403 | `not_approved` | 토큰은 맞지만 worker가 `revoked` |
+| 403 | `agent_refused` | 에이전트 세션의 사람용 변경 요청 |
+| 404 | `unknown_worker` | 없는 `worker_id` |
+| 404 | `unknown_lease` | 없는 `lease_id` (완료 뒤 목록에서 정리된 lease 포함) |
+| 404 | `unknown_change` | 그 worker에 대기 중인 `change_id`가 없음 |
+| 409 | `lease_not_yours` | 다른 worker의 lease |
+| 409 | `not_approved` | 사람용 approve/reject/revoke/config가 현재 상태에서 불가 |
+| 409 | `remote_edit_disabled` | 그 worker가 이 데몬의 원격 편집을 껐다 |
+| 410 | `lease_gone` | 이미 `expired`·`released`·`revoked`·`cancelled`·`done`인 lease |
+| 413 | `too_large` | 결과 본문이 8 MiB 초과 |
+| 429 | `too_many_pending` | `pending` 레코드가 32개 이상 (등록 요청 거절) |
+| 503 | `pool_disabled` | `pool_enabled`가 false |
+
+## 7. 데몬 설정 키 (`store.DAEMON_DEFAULTS`)
+
+| 키 | 기본값 | 뜻 |
+|---|---|---|
+| `pool_enabled` | `true` | false면 `/pool/*`이 모두 `503 pool_disabled`. 사람용 목록 API는 동작한다 |
+| `pool_heartbeat` | `15` | worker의 heartbeat·pending 재문의 간격(초), 데몬의 `reap()` 간격 |
+| `pool_lease_timeout` | `60` | 진행 보고·heartbeat 없이 이 초가 지나면 lease 회수 |
+| `pool_worker_timeout` | `60` | heartbeat 없이 이 초가 지나면 `liveness: offline` |
+
+## 8. 영속 저장
+
+- worker 레코드와 대기 중인 설정 변경은 `<데몬 디렉터리>/pool/workers.json`에,
+  job과 lease는 `<데몬 디렉터리>/pool/leases.json`에 원자적 쓰기
+  (`atomic.scratch` + `atomic.replace`)로 저장한다. `enroll_secret`은 SHA-256
+  해시로만 저장한다. 토큰도 인증에는 해시만 쓰고, 평문은 첫 인증 전까지만(2.3)
+  레코드에 있다. 데몬 디렉터리는 런처 홈 아래이므로 테스트 격리 가드
+  (`config.RealHomeInTest`)가 적용된다.
+- heartbeat가 lease 만료 시각만 연장할 때는 파일을 다시 쓰지 않는다. 재기동 뒤의
+  만료 시각은 4.6의 유예가 정한다.
+- 스케줄러(.4)가 재기동 뒤 같은 요청을 다시 `offer`하면 job이 둘이 된다. 그래서
+  `offer`는 `job_id`를 받을 수 있고, 같은 `job_id`의 job이 이미 있으면 새로 만들지
+  않고 그 id를 돌려준다.
+
+## 9. 상태 전이 요약
+
+```
+worker:  (register) -> pending --approve--> approved --revoke--> revoked
+                              \--reject--> rejected
+job:     offer -> queued --lease--> leased --result--> done
+                    ^                 |
+                    +--release/expire/revoke--+
+         queued|leased --withdraw--> withdrawn
+lease:   active -> done | released | expired | revoked | cancelled
+change:  pending -> applied | rejected | superseded
+```

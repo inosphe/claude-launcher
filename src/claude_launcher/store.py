@@ -816,6 +816,17 @@ DAEMON_DEFAULTS = {
     "window_borrow": True,
     "window_borrow_heartbeat": 15,
     "window_borrow_timeout": 60,
+    # The test worker pool (claunch-i5bqz.1, daemon/worker_pool.py,
+    # docs/test-worker-pool.md). pool_enabled off answers every /pool/*
+    # request 503 pool_disabled. A worker beats every pool_heartbeat seconds
+    # (also the reaper's pass); a lease with neither a beat nor a progress
+    # report for pool_lease_timeout seconds is reclaimed and its job queued
+    # again; a worker without a beat for pool_worker_timeout seconds shows
+    # offline.
+    "pool_enabled": True,
+    "pool_heartbeat": 15,
+    "pool_lease_timeout": 60,
+    "pool_worker_timeout": 60,
     # Window guard (daemon/window_guard.py): a managed claude session's Bash call
     # that starts a non-pytest test runner (npm test, node --test, playwright,
     # vitest, cargo/go test ...) outside `claunch window run` is refused with the
