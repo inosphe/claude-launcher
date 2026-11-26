@@ -127,16 +127,102 @@ def because_lines(rec: Dict[str, Any]) -> List[str]:
     return [head + (":" if reason else "."), *([reason] if reason else []), ""]
 
 
+#: The capability a responder's harness declares when its sessions get the
+#: claunch MCP tools (``harnesses.yaml``), i.e. ``flow_asks`` to read a
+#: question by id and ``flow_answer`` to answer it.
+MCP_CAPABILITY = "mcp.claunch"
+
+#: ``session -> harness name`` (``""`` when it cannot be read):
+#: :func:`default_harness_of`. Tests replace it.
+HarnessFn = Callable[[str], str]
+
+
+def default_harness_of(session: str) -> str:
+    """The harness ``session`` was created with, read from this daemon
+    instance's session registry (``sessions.db``, opened read-only), or ""
+    when there is no such row or the registry cannot be read."""
+    import sqlite3
+
+    from ..daemon import paths
+
+    name = str(session or "").strip()
+    if not name:
+        return ""
+    try:
+        db = paths.sessions_db()
+        if not db.is_file():
+            return ""
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
+        try:
+            row = conn.execute("SELECT data FROM sessions WHERE name = ?", (name,)).fetchone()
+        finally:
+            conn.close()
+        sdef = (json.loads(row[0]) or {}).get("def") or {} if row else {}
+    except (OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
+        return ""
+    return str(sdef.get("harness") or "") if isinstance(sdef, dict) else ""
+
+
+#: The door :func:`reads_by_id` goes through; tests replace it.
+HARNESS_FN: HarnessFn = default_harness_of
+
+
+def reads_by_id(session: str, *, harness_fn: Optional[HarnessFn] = None) -> bool:
+    """Whether ``session`` can read a question by its id (``flow_asks``):
+    its harness is known and declares :data:`MCP_CAPABILITY`. A harness that
+    cannot be read, or one that does not declare it (pi has no MCP client;
+    kimi, Cursor Agent and devin declare nothing), reads ``False`` -- the
+    mesh message is then the only place it sees the question."""
+    from .. import harnesses
+    from . import caps
+
+    name = (harness_fn or HARNESS_FN)(session)
+    if not name:
+        return False
+    try:
+        entry = harnesses.get(name)
+    except Exception:  # noqa: BLE001 - an unreadable registry is "cannot tell"
+        return False
+    return bool(entry) and caps.enabled(getattr(entry, "capabilities", None) or {},
+                                        MCP_CAPABILITY)
+
+
+def carries_prompt(rec: Dict[str, Any], *, harness_fn: Optional[HarnessFn] = None) -> bool:
+    """Whether the ``decide`` message for ``rec`` carries the question's text
+    (claunch-trh9f.8). The text is sent once, by ``flow_asks``; the message
+    points there. It carries the text when any session asked cannot read it
+    by id (:func:`reads_by_id`), or when nobody asked names a session."""
+    sessions = [str(e.get("session") or "") for e in rec.get("asked") or []]
+    if not any(sessions):
+        return True
+    return not all(s and reads_by_id(s, harness_fn=harness_fn) for s in sessions)
+
+
 def question_text(rec: Dict[str, Any], *, workflow: str, sender: str, cwd: str,
-                  scope: str) -> str:
-    """The message a responder receives: the question, the answers, the tool."""
+                  scope: str, with_prompt: bool = True) -> str:
+    """The message a responder receives: the question, the answers, the tool.
+
+    With ``with_prompt`` false the question's text is left out and the
+    message says where it is read once: ``flow_asks`` (the MCP tool), or the
+    run's ``claunch cflow2 status --json`` for a session whose MCP process is
+    down. The head line, the ask id, why it opened, the answers and the
+    answer tool stay (claunch-trh9f.8)."""
     opts = "\n".join(f"  - {o['name']}: {o.get('description') or ''}".rstrip()
                      for o in runtime._ask_choices(rec))
+    if with_prompt:
+        body = [str(rec.get("prompt") or "").strip()]
+    else:
+        body = [
+            f"Question {rec['id']!r}: read its text with the claunch 'flow_asks' tool (its "
+            f"'prompt' field) -- it is sent there once and not repeated here.",
+            f"Without the claunch MCP tools: 'claunch cflow2 status --scope {scope} --json' "
+            f"in {cwd} (asks[] with ask {rec['id']!r}, field prompt).",
+        ]
     lines = [
         f"{sender} needs a decision on cflow2 workflow {workflow!r}, task "
         f"{rec.get('label') or rec.get('node')!r}.",
         "",
-        str(rec.get("prompt") or "").strip(),
+        *body,
         "",
         *because_lines(rec),
         "Answer with one of:",
@@ -244,7 +330,8 @@ def default_deliver(rec: Dict[str, Any], ctx: Dict[str, Any]) -> Optional[str]:
             f"/api/mesh/{ctx['mesh']}/messages",
             {"from": ctx["sender"], "to": [e.get("handle") for e in rec.get("asked") or []],
              "body": question_text(rec, workflow=ctx.get("workflow") or "",
-                                   sender=ctx["sender"], cwd=ctx["cwd"], scope=ctx["scope"]),
+                                   sender=ctx["sender"], cwd=ctx["cwd"], scope=ctx["scope"],
+                                   with_prompt=carries_prompt(rec)),
              "type": "decide",
              "ref": {"kind": "cflow2.ask", "id": rec["id"], "task": rec.get("label")
                      or rec.get("node")}},
@@ -613,7 +700,8 @@ def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
             # typed into its terminal. Its answer comes back through
             # ``flow_answer`` like any responder's (the index above names it).
             text = question_text(rec, workflow=ctx["workflow"] or "", sender=ctx["sender"],
-                                 cwd=ctx["cwd"], scope=ctx["scope"])
+                                 cwd=ctx["cwd"], scope=ctx["scope"],
+                                 with_prompt=carries_prompt(rec))
             target = str((rec.get("asked") or [{}])[0].get("session") or "")
             try:
                 (nudge_fn or default_nudge)(target, text, str(st.cwd))
