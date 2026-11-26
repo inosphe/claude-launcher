@@ -1512,8 +1512,13 @@ def test_a_manager_built_while_the_daemon_serves_keeps_its_waiters(tmp_path):
     async def run():
         w = _make(tmp_path)
         held = await w.acquire("sweep", session=None, pid=os.getpid())
+        # The waiter's own wait is not what this test pins, and it also covers
+        # the subprocess's start-up: at wait=10 a start-up past ~8.8s ended
+        # the waiter by its timeout before the check (claunch-qf4vx, call
+        # 11.11s). The release below grants it at once, so a long wait costs
+        # nothing when the test passes.
         waiter = asyncio.create_task(
-            w.acquire("targeted", session=None, pid=os.getpid(), wait=10))
+            w.acquire("targeted", session=None, pid=os.getpid(), wait=120))
         await asyncio.sleep(0.05)
         assert len(w.status()["queue"]) == 1
         proc = await asyncio.create_subprocess_exec(

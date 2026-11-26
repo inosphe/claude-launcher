@@ -301,10 +301,13 @@ def test_the_handoff_api_checks_the_tree_and_the_verdict_api_takes_defer(home, t
 class _Grant(test_window.WindowGrant):
     """A daemon grant whose verdict and handoff are this test's."""
 
-    def __init__(self, *, verdict_after: float, handoff_error=None):
+    def __init__(self, *, verdict_after: float, handoff_error=None, go_on_handoff=None):
         super().__init__("targeted", "g-defer", 3, "daemon", 1.5, "s-test")
         self._after = time.monotonic() + verdict_after
         self._handoff_error = handoff_error
+        #: The runner's go file, written once the root asks for the handoff:
+        #: the runner then cannot exit before the root has tried it.
+        self._go = go_on_handoff
         self.handed = []
 
     def verdict(self):
@@ -314,6 +317,8 @@ class _Grant(test_window.WindowGrant):
 
     def handoff(self, pid):
         self.handed.append(pid)
+        if self._go is not None:
+            self._go.write_text("")
         return self._handoff_error
 
 
@@ -402,13 +407,17 @@ def test_a_deferred_root_exits_75_and_the_runner_finishes(tmp_path, capsys):
 
 
 def test_a_refused_handoff_waits_for_the_tests(tmp_path, capsys):
+    # The go file is written by the handoff, not before the run: a runner
+    # that may exit at once (~0.14s) was gone before a loaded root's first
+    # poll came back, so the root returned its exit without trying the
+    # handoff and printed nothing (claunch-qf4vx).
     seen, go = tmp_path / "seen.json", tmp_path / "go"
-    go.write_text("")
-    grant = _Grant(verdict_after=0.0, handoff_error="refused")
+    grant = _Grant(verdict_after=0.0, handoff_error="refused", go_on_handoff=go)
     code = test_window.run_deferrable(
         grant, [sys.executable, "-c", RUNNER, str(seen), str(go)],
         poll=0.05, state_dir=tmp_path)
     assert code == 3, "no 75 without the daemon's answer: the root waits for the runner"
+    assert len(grant.handed) == 1
     assert "could not be handed to its runner (refused)" in capsys.readouterr().err
     assert (tmp_path / "g-defer.done").read_text().strip() == "3"
 

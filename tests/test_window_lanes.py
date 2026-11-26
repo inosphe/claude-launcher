@@ -250,15 +250,21 @@ def test_overlap_workers_records_the_peak_beside_each_grant(tmp_path):
 
 def test_aging_lifts_a_background_sweep_past_newer_requests(tmp_path):
     async def run():
-        # aging_seconds is 600 by default; 1 keeps the test short. The queue
+        # aging_seconds is 600 by default; 2 keeps the test short. The queue
         # lives in the shared state file, so the wait is real, not a
         # backdated field (a reload would undo that).
-        w = _make(tmp_path, caps=(1, 0), aging_seconds=1)
+        # The newer request ages too: it must still be below aging_seconds
+        # when the holder is released, or it outranks the background sweep
+        # and takes the window. enqueued_at is kept to the second, so it ages
+        # up to 1s early; at aging_seconds=1 that left (1 - the second's
+        # fraction) of margin and the test failed about as often as the gap
+        # below was long (claunch-x93nc). At 2 the margin is at least 1s.
+        w = _make(tmp_path, caps=(1, 0), aging_seconds=2)
         holder = await w.acquire("sweep", session="s0", pid=_pid())
         background = asyncio.create_task(
             w.acquire("sweep", session="bg", pid=_pid(), priority=-1, wait=10)
         )
-        await asyncio.sleep(1.2)
+        await asyncio.sleep(2.2)
         # The background sweep has waited past aging_seconds: a new default
         # request no longer outranks it and queues behind it.
         normal = asyncio.create_task(
