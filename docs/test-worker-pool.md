@@ -236,6 +236,7 @@ job 필드:
 | `shard` | {index, total}? | shard일 때 |
 | `require_platform` | {os?, wsl?, python?}? | 이 플랫폼의 worker에만 배정. 생략하면 조건 없음 |
 | `timeout` | int? | 실행 상한(초) |
+| `exclude_workers` | list[str]? | 이 job을 배정하지 않을 worker id. 반납(4.5)한 worker가 더해진다(claunch-i5bqz.8). worker에게 주는 job에는 싣지 않는다 |
 | `origin` | dict | 요청자 정보 (window grant id 등). worker는 해석하지 않고 결과에 그대로 돌려준다 |
 
 - `files`: 스윕 shard는 `tools/sweep.py`의 `shard_plan`이 나눈 파일 목록을
@@ -340,6 +341,9 @@ worker 하나가 lease 여러 개를 동시에 쥘 수 있다. 몇 개를 쥘지
 ```
 
 lease는 `released`, job은 `queued`로 돌아간다. 응답 `200` `{"released": true}`.
+반납한 worker의 id가 그 job의 `exclude_workers`에 더해져, 같은 job은 그 worker에
+다시 배정되지 않는다(claunch-i5bqz.8). 다른 worker가 받거나, 받을 worker가 없으면
+대기열에 남는다. 만료·회수(4.6)는 제외 목록에 더하지 않는다.
 
 ### 4.6 회수
 
@@ -497,3 +501,78 @@ job:     offer -> queued --lease--> leased --result--> done
 lease:   active -> done | released | expired | revoked | cancelled
 change:  pending -> applied | rejected | superseded
 ```
+
+## 10. 스케줄러 (claunch-i5bqz.4, `daemon/pool_scheduler.py`)
+
+스케줄러는 window queue의 요청을 등록부 job으로 바꿔 worker에 넘기고, 결과를 그
+요청의 대기자에게 돌려준다. 클라이언트(`test_window.acquire`, `tools/sweep.py`)는
+바뀌지 않는다. 스케줄러는 window의 borrow 경로(`WindowManager.borrow` /
+`borrow_beat` / `borrow_result` / `borrow_release`)를 내부 차용자 `pool`로 쓰고,
+대기자는 지금까지 peer borrow 결과를 받던 경로(`RemoteResult`, `replay_remote`)로
+결과를 받는다.
+
+### 10.1 넘기는 요청
+
+- 넘길 수 있는 요청: `borrow_info`가 있고 dirty가 아니며 head·tree·toplevel이 있고
+  `rel_cwd`가 비었으며, toplevel이 등록된 workspace에 속하는 요청. `info.pool`이
+  false(`CLAUNCH_WINDOW_POOL=0`)이거나 이미 `refused` 표시가 붙은 요청은 넘기지
+  않는다.
+- 종류: `info.files`가 있으면 shard, 명령 분류가 sweep이면 sweep, 나머지는 표적.
+  sweep은 acquire 시점에 바로, 대기 중이면 다음 회차에 넘긴다. shard도 대기 중인
+  즉시 넘긴다. 표적은 로컬 우선이라 `pool_targeted_after`초 대기한 뒤에만 넘긴다.
+- shard는 `pytest_args`에 `@shard-files`를 두고 파일 목록을 `info.files`로 보낸다.
+  `@` 인자는 peer borrow가 거절하므로(`window_borrow.vet_borrow`) shard는 풀만
+  가져간다. job에는 `@` 인자를 빼고 파일 목록을 붙인다.
+- 용량: 승인되고 online이며 그 workspace를 허용하고 정책상 eligible이고
+  `pool_require_platform`에 맞는 worker의 `budget.total`에서 진행 중 lease와
+  대기 중 job을 뺀 값. 0이면 넘기지 않는다. OS는 조건이 아니다.
+
+### 10.2 push
+
+- 배정이 확정된 뒤(용량 있는 worker가 있고 window의 borrow가 성립한 뒤), offer
+  직전에 기록된 head SHA를 `git push <pool_push_remote> <sha>:refs/heads/<branch>`로
+  보낸다. 강제 push는 하지 않는다. `GIT_TERMINAL_PROMPT=0`과 `pool_push_timeout`을
+  건다.
+- head가 이미 remote ref에 포함되어 있으면 push하지 않고 그 ref를 job의 `ref`로 쓴다.
+- detached HEAD, `pool_push_protected`의 브랜치(기본 master·main), push 거절·
+  시간 초과는 그 요청을 `refused`로 표시하고 borrow를 풀어 로컬에서 실행하게 한다.
+
+### 10.3 회수와 재시도
+
+- lease 만료·반납·회수(`on_requeue`), `error` 결과, `pool_claim_timeout`초 안에
+  아무 worker도 가져가지 않은 job은 withdraw하고 borrow를 풀어 요청을 window
+  queue의 원래 자리로 돌린다. 이것은 시도 1회로 센다.
+- job id는 `<grant_id>.<시도>`다. 시도가 `pool_max_attempts`에 이르면 그 요청을
+  `refused`로 표시하고 이후 로컬에서만 실행한다.
+- 반납(4.5)으로 돌아온 요청은 반납한 worker를 기억한다(claunch-i5bqz.8). 다음
+  시도의 job은 그 worker들을 `exclude_workers`로 싣고, 용량 계산도 그 worker를
+  빼고 센다. 남는 worker가 없으면 그 요청은 넘기지 않으므로 window queue에서
+  로컬 grant를 받는다. 만료·회수·`error` 결과는 제외하지 않는다.
+- 대기자가 취소되면(window의 borrow beat가 실패하면) job을 withdraw한다.
+
+### 10.4 결과 전달
+
+- 결과 본문을 window 결과 형식으로 바꿔 `borrow_result`에 넘긴다. `machine`은
+  `pool:<worker 이름>`이고 `worker`·`worker_id`·`pool{job_id, kind, platform,
+  outcome}`을 덧붙인다. `tools/sweep.py`의 영수증 `borrowed`가 `worker`·
+  `worker_id`·`pool`을 싣는다.
+- window가 결과를 받으면 `ack`한다. 대기자가 아직 받을 수 없으면 ack하지 않고 다음
+  회차에 다시 넘긴다. 데몬 기동 시 `pending_results()`를 먼저 처리한다.
+- 스케줄러가 만든 job은 `origin.by: "window"`를 싣는다. 그 표시가 없는 job(다른 offer 주체)의 결과·반납은 건드리지 않고 ack하지 않는다.
+- 대여 상태는 `<pool 디렉터리>/scheduler.json`에 남는다.
+
+### 10.5 설정 키
+
+| 키 | 기본값 | 뜻 |
+|---|---|---|
+| `pool_schedule` | `true` | false면 스케줄러가 아무 요청도 넘기지 않는다 |
+| `pool_targeted_after` | `120` | 표적 요청을 넘기기 전 로컬 대기 시간(초) |
+| `pool_max_attempts` | `2` | 요청 하나를 worker에 넘기는 최대 횟수 |
+| `pool_claim_timeout` | `120` | offer한 job을 아무도 가져가지 않으면 돌려받는 시간(초) |
+| `pool_push_remote` | `"origin"` | push할 remote |
+| `pool_push_protected` | `["master", "main"]` | push하지 않는 브랜치 |
+| `pool_push_timeout` | `60` | push 시간 상한(초) |
+| `pool_require_platform` | `{}` | 모든 job에 싣는 `require_platform`. 형식은 4.1의 객체 하나 `{os?, wsl?, python?}`(목록 아님). 빈 객체·미설정이면 조건 없음(모든 플랫폼). 객체가 아닌 값은 빈 객체로 읽는다. 판정 규칙은 .5 |
+
+`pool_enabled` true(기본값)라도 승인된 worker가 없으면 window queue는 지금과 같이
+로컬에서 돈다(`tests/test_pool_scheduler.py`가 고정한다).

@@ -1311,6 +1311,10 @@ def build_app(
     # person's (list, approve, reject, revoke, remote config).
     from . import worker_pool
     worker_pool.install(app, r)
+    # Its scheduler (daemon/pool_scheduler.py, claunch-i5bqz.4): window queue
+    # requests lent to the pool's workers, their results carried back.
+    from . import pool_scheduler
+    pool_scheduler.install(app)
     r.add_get("/api/window/limits", h_window_limits)
     r.add_put("/api/window/limits", h_window_set_limits)
     r.add_post("/api/auth/session", h_auth_session)

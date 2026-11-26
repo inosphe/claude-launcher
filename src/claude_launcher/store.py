@@ -833,6 +833,24 @@ DAEMON_DEFAULTS = {
     "pool_heartbeat": 15,
     "pool_lease_timeout": 60,
     "pool_worker_timeout": 60,
+    # The pool's scheduler (claunch-i5bqz.4, daemon/pool_scheduler.py,
+    # docs/test-worker-pool.md section 10). pool_schedule off lends nothing
+    # to the pool. A sweep or shard goes to a free worker at once; a targeted
+    # run only after pool_targeted_after seconds in the window queue. A job no
+    # worker takes within pool_claim_timeout seconds goes back to its place;
+    # after pool_max_attempts give-backs the request runs here. A commit on no
+    # remote is pushed to pool_push_remote under its branch's name, never for
+    # a branch in pool_push_protected, within pool_push_timeout seconds.
+    # pool_require_platform ({os?, wsl?, python?}, empty = any) narrows the
+    # workers a job may go to.
+    "pool_schedule": True,
+    "pool_targeted_after": 120,
+    "pool_max_attempts": 2,
+    "pool_claim_timeout": 120,
+    "pool_push_remote": "origin",
+    "pool_push_protected": ["master", "main"],
+    "pool_push_timeout": 60,
+    "pool_require_platform": {},
     # Window guard (daemon/window_guard.py): a managed claude session's Bash call
     # that starts a non-pytest test runner (npm test, node --test, playwright,
     # vitest, cargo/go test ...) outside `claunch window run` is refused with the
