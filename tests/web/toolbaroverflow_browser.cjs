@@ -181,10 +181,8 @@ const header = headerMarkup(html);
     // The same value was raised once before for term-subprocbtn (the 2400
     // that met the squeeze in its first column, claunch-jc99t.1); when it
     // moves again, say here which control grew the row and by how much.
-    // The sweep runs all the way down to 160 and the overflow assertion
-    // skips below FLOOR (see below), so 332..339 is still MEASURED AND
-    // ASSERTED while 331 and under is merely collected. Raising TO instead
-    // would stop measuring that band.
+    // The sweep runs all the way down to 160 and every width is asserted
+    // (claunch-mlarx.1.1 removed the FLOOR exemption below 332).
     const [FROM, TO, PARTS] = [3400, 160, 4];
     const cut = Math.ceil((FROM - TO + 1) / PARTS);
     const pages = await Promise.all(Array.from({ length: PARTS }, open));
@@ -204,44 +202,13 @@ const header = headerMarkup(html);
     for (let i = 1; i < rows.length; i++) {
       const a = rows[i - 1];
       const b = rows[i];
-      // Below ~332px the header overflows its own box on this repository's
-      // CLEAN master too, and the landing strip (claunch-mlarx.1) adds no
-      // minimum width to that: measured on 794a89453 with the landing display
-      // VISIBLE at threshold 331px over 52 widths, and identically on the
-      // branch that added the strip (same 331px, same 52 widths).
-      //
-      // THE CONDITION MATTERS: 331px is the threshold only while
-      // `#term-landing` is VISIBLE, which is how this harness sets it up
-      // above. With it hidden, master does not overflow even at 280px, so a
-      // reader who measures this constant on a page without the display up
-      // will find no overflow at all and must not move the constant.
-      //
-      // The defect is tracked as claunch-mlarx.1.1, confirmed against three
-      // trees with the same script and the same lower bound: 70566dd9d^,
-      // 794a89453 and the branch that added the landing strip all measure
-      // threshold 331px over 52 widths with the display visible, and none
-      // overflows with it hidden. So this constant names a real limit of this
-      // header rather than covering one commit.
-      //
-      // FLOOR MUST COME DOWN WITH THE FIX. When the header is changed so that
-      // it no longer overflows at 332 or above with the landing display
-      // visible, this constant is no longer needed: delete it and assert every
-      // width, or lower it to the new measured threshold. Nothing here tells a
-      // future session that -- closing claunch-mlarx.1.1 is the signal, and its
-      // completion criteria name this deletion. Until then FLOOR is correct,
-      // and a change to the header that fixes only part of that range shows up
-      // as red at 332..threshold-1 rather than as a stale constant.
-      //
-      // FLOOR is a LOWER bound, and that is its remaining weakness: it bites
-      // in both directions while the threshold is at or above 332 (a wider
-      // header reddens 332..threshold-1), but if the header is ever fixed so
-      // that nothing overflows at 332 or above, this harness stays GREEN and
-      // the constant is merely stale. There is no signal for that case -- only
-      // a fresh control-tree measurement finds it, and FLOOR may then be
-      // lowered or removed. A green run here is not evidence that FLOOR is
-      // right.
-      const FLOOR = 332;
-      if (b.at >= FLOOR && b.overflowsBox) problems.push(`${b.at}px: the row overflows its box`);
+      // Every width, down to 160. Below 332px the row used to overflow its
+      // own box while `#term-landing` was visible (claunch-mlarx.1.1: threshold
+      // 331px on 70566dd9d^, 794a89453 and 13dc3cef7 alike, none with it
+      // hidden); that range was exempted by a FLOOR constant here. The fix
+      // lets the landing progress leave the row last (ROW_LAST in toolbar.js),
+      // so the exemption is gone and every width is asserted.
+      if (b.overflowsBox) problems.push(`${b.at}px: the row overflows its box`);
       if (b.gap < a.gap - 2) problems.push(`${b.at}px: the gap jumped ${a.gap} -> ${b.gap}`);
       if (b.gap > a.gap + 0.01) problems.push(`${b.at}px: the gap grew ${a.gap} -> ${b.gap}`);
       if (b.gap < 10) squeezed = true;
@@ -330,7 +297,11 @@ const header = headerMarkup(html);
     // again as it was before #1380: the strip around it is `display:
     // contents`, a container the fitter flattens, not a row item
     // (claunch-mlarx.1.3).
-    const ROW_PINNED = ["term-goto", "term-landing"];
+    const ROW_PINNED = ["term-goto"];
+    // Pinned, but it may still leave, and only last (claunch-mlarx.1.1, user
+    // decision d-how): once every other control that can leave is in the
+    // menu and the row still overflows, the landing progress goes too.
+    const ROW_LAST = ["term-landing"];
     // Pinned controls whose text must survive at every width. This is a
     // separate list from ROW_PINNED because it answers a different question:
     // ROW_PINNED says "never leaves the row", this says "never becomes a
@@ -350,7 +321,7 @@ const header = headerMarkup(html);
     // measured fact: a name added to ORDER without being shown fails here,
     // and so does a listed control that starts showing. These twelve were in
     // ORDER on master without ever being measured; showing them widens the
-    // full row and moves FLOOR, which is claunch-mlarx.1.1's measurement.
+    // full row and moves the width the landing progress leaves at (ROW_LAST).
     const NOT_SHOWN = ["term-fork", "term-merge", "term-blockbar", "term-procsbtn", "term-chartbtn",
       "term-fleetbtn", "term-link", "term-scroll", "term-size", "term-tps", "term-note", "term-handle"];
     assert.deepEqual(ORDER.filter(k => !seen.includes(k)), NOT_SHOWN, "every name in the order is on the measured row, except NOT_SHOWN");
@@ -385,11 +356,29 @@ const header = headerMarkup(html);
       const glyphs = present.filter(k => !neverGlyph.has(k));
       if (!prefix(glyphs, k => r.row[k].state !== "label"))
         orderProblems.push(`${r.at}px: glyphs ${glyphs.filter(k => r.row[k].state !== "label")} are not a prefix of the order`);
-      const leave = present.filter(k => k !== "term-details" && !ROW_PINNED.includes(k));
+      const leave = present.filter(k => k !== "term-details" && !ROW_PINNED.includes(k) && !ROW_LAST.includes(k));
       if (!prefix(leave, k => r.row[k].state === "menu"))
         orderProblems.push(`${r.at}px: menu ${leave.filter(k => r.row[k].state === "menu")} is not a prefix of the order`);
     }
     assert.deepEqual(orderProblems.slice(0, 5), [], `${orderProblems.length} widths off the order`);
+    // ROW_LAST: it leaves only after every other control that can leave, and
+    // once gone it stays gone at every narrower width. The rows run from wide
+    // to narrow.
+    for (const k of ROW_LAST) {
+      assert(full.row[k], `${k} is on the full row`);
+      const early = rows.filter(r => r.row[k] && r.row[k].state === "menu"
+        && ORDER.some(o => o !== k && o !== "term-details" && !ROW_PINNED.includes(o) && r.row[o] && r.row[o].state !== "menu"));
+      assert.deepEqual(early.map(r => r.at).slice(0, 5), [], `${k} left the row before every other control did`);
+      const first = rows.findIndex(r => r.row[k] && r.row[k].state === "menu");
+      assert(first >= 0, `${k} never left the row: the narrowest widths did not need it to (re-measure, the ROW_LAST rule may be dead)`);
+      const back = rows.slice(first).filter(r => r.row[k] && r.row[k].state !== "menu").map(r => r.at);
+      assert.deepEqual(back.slice(0, 5), [], `${k} came back to the row at narrower widths`);
+      // Where it leaves is the fitter's own room model, not the box: that
+      // model counts the details lane's reserve, so it calls the row full
+      // before the box overflows. Measured at 13dc3cef7 + this change: the
+      // progress leaves at 381px; the box with it pinned overflowed only at
+      // 331px. This harness asserts the order, not that width.
+    }
     // A pinned control stays on the row at every width. Two kinds sit there:
     // ones that give up their label for a glyph (claunch-xbhbg.1: goto
     // vanished into the menu once), and ones whose label IS the answer and so
@@ -415,7 +404,7 @@ const header = headerMarkup(html);
     // the landing summary instead of abbreviating it, and nothing else in this
     // harness would notice (claunch-mlarx.1).
     for (const k of MUST_KEEP_LABEL) {
-      const iconAt = rows.filter(r => r.row[k] && r.row[k].state !== "label").map(r => r.at);
+      const iconAt = rows.filter(r => r.row[k] && r.row[k].state !== "label" && r.row[k].state !== "menu").map(r => r.at);
       assert.deepEqual(iconAt.slice(0, 5), [],
         `${k} must keep its label at every width: a glyph sets font-size: 0 and erases its text`);
       assert(rows[rows.length - 1].row[k], `${k} is on the narrowest row`);

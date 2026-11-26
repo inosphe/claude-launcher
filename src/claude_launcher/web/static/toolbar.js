@@ -13,12 +13,13 @@
  *   3. overflow — only once every control is a glyph and the row still does
  *      not fit, controls leave for the `⋯` menu one at a time, in the same
  *      order — all but the ROW_PINNED ones, which stay on the row as glyphs
- *      at any width (claunch-xbhbg.1).
+ *      at any width (claunch-xbhbg.1), except ROW_LAST: it leaves after every
+ *      other leavable control, only while the row still overflows.
  *
  * The iconified and the overflowed controls are always a prefix of the order
- * (the overflowed ones of the order without ROW_PINNED), so a narrower column
- * never makes any control wider: every width is one position on one ordered
- * list. */
+ * (the overflowed ones of the order without ROW_PINNED, then ROW_LAST), so a
+ * narrower column never makes any control wider: every width is one position
+ * on one ordered list. */
 globalThis.Toolbar = (() => {
   /* One fitter per header. A canvas tile mounts a second copy of the header
      (contract `claunch-canvas-view-mode-e6w1s` 4절 단계 A), and each copy
@@ -62,7 +63,8 @@ globalThis.Toolbar = (() => {
   ];
   // Controls that iconify but never leave the row: the goto button is how a
   // session is reached at all, so a narrow column keeps it as `⇱`.
-  // Landing progress remains readable while the other controls overflow.
+  // Landing progress remains readable while the other controls overflow;
+  // it is the one pinned control that still leaves last (ROW_LAST below).
   // The fatal badge (claunch-jlr6m) is an alarm: in the overflow menu it
   // would be up where nobody sees it.
   // `#term-landing` sits inside `#term-landing-strip` (claunch-mlarx.1), a
@@ -71,6 +73,13 @@ globalThis.Toolbar = (() => {
   // leader's queue pair as separate items. Pinning the strip instead made
   // the queue button and line unreachable to the fitter (claunch-mlarx.1.3).
   const ROW_PINNED = new Set(["term-goto", "term-landing", "term-fatal"]);
+  // The one pinned control that may still leave, and only last: when every
+  // other control is already in the menu and the row still overflows, the
+  // landing progress goes too (claunch-mlarx.1.1, the user's decision d-how).
+  // Title, goto and the menu button are then all that is left, and they fit
+  // down to 160px; with the progress kept, the row overflowed at 331px and
+  // below. In the menu it reads as its summary line, its full text the title.
+  const ROW_LAST = ["term-landing"];
   // Header children that are containers, not items: the fitter works on
   // their children. Each one is `display: contents` in style.css, so its
   // children are the row's flex items. toolbarreach_check.js reads this
@@ -163,6 +172,13 @@ globalThis.Toolbar = (() => {
         proxy.textContent = source.textContent.trim() || source.getAttribute("aria-label");
         proxy.setAttribute("aria-label", source.getAttribute("aria-label") || source.textContent);
         proxy.title = source.title;
+        // A `<details>` (the landing progress, ROW_LAST) reads as its summary
+        // line; the whole text, summary and body, stays its title and label.
+        const summary = source.matches("details") ? source.querySelector("summary") : null;
+        if (summary) {
+          proxy.title = source.title || proxy.textContent;
+          proxy.textContent = summary.textContent.trim() || proxy.textContent;
+        }
         if (source.matches("button")) {
           proxy.type = "button";
           proxy.disabled = source.disabled;
@@ -354,7 +370,8 @@ globalThis.Toolbar = (() => {
       ...list.filter(el => rank(el) >= 0).sort((a, b) => rank(a) - rank(b))];
     const movable = items.filter(el => key(el) !== "term-title");
     const glyphOrder = byRank(lane ? [...movable, lane] : movable);
-    const leaveOrder = byRank(movable.filter(el => !ROW_PINNED.has(key(el))));
+    const leaveOrder = [...byRank(movable.filter(el => !ROW_PINNED.has(key(el)))),
+      ...ROW_LAST.map(k => movable.find(el => key(el) === k)).filter(Boolean)];
     const slack = measure().room;
     if (slack < -0.5) {
       // 1. Squeeze. The row's room is linear in the squeeze — the column gap,
