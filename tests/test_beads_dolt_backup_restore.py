@@ -199,20 +199,85 @@ def _alive(pid: int) -> bool:
         return True
 
 
+#: The files of a built rig that name where it was built, or its port.
+#: Measured (claunch-pfqla): after ``_backup_rig_body`` and a stop, a byte
+#: search of the whole rig finds the build directory only in the board's git
+#: config (the ``origin`` url) and the server config (``cfg_dir``), and the
+#: port only in the server config, ``metadata.json`` and the server log.
+#: The git-remote cache, which also holds a path, appears only after a push,
+#: and every push is a test's, after the relocation.
+_LOCATED = ("board/.git/config",
+            "home/.beads/shared-server/dolt-server-config.yaml")
+_METADATA = "board/.beads/metadata.json"
+
+
+def _build_rig(staging: Path) -> None:
+    """Build the rig in ``staging``, stopped, and record where and on which
+    port it was built (``rig.json``) so a copy can be moved."""
+    home = staging / "home"
+    shared = home / ".beads" / "shared-server"
+    shared.mkdir(parents=True)
+    # Before anything can start a server (claunch-7qowo).
+    reaper = ServerReaper(shared).start()
+    try:
+        rig = next(_backup_rig_body(staging, home))
+        _stop_server(rig)
+    finally:
+        reaper.close()
+    (staging / "rig.json").write_text(
+        json.dumps({"root": str(staging), "port": rig["port"]}),
+        encoding="utf-8")
+
+
+def _relocate(tree: Path, built: dict, root: Path, port: int) -> None:
+    """Rewrite a copied rig at ``tree`` so it names ``root`` and ``port``.
+
+    Then assert that no file under ``tree`` still names the build
+    directory: a path this list missed would point a test's bd at another
+    worker's rig, and this check is what says the list is complete."""
+    olds = {built["root"], Path(built["root"]).as_posix()}
+    for rel in _LOCATED:
+        path = tree / rel
+        text = path.read_text(encoding="utf-8")
+        for old in olds:
+            text = text.replace(old, str(root))
+        text = text.replace(f"port: {built['port']}\n", f"port: {port}\n")
+        path.write_text(text, encoding="utf-8")
+    meta = tree / _METADATA
+    data = json.loads(meta.read_text(encoding="utf-8"))
+    data["dolt_server_port"] = port
+    meta.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    (tree / "rig.json").unlink()
+    needles = [old.encode() for old in olds]
+    stale = [str(f.relative_to(tree)) for f in tree.rglob("*")
+             if f.is_file() and not f.name.endswith(".log")
+             and any(n in f.read_bytes() for n in needles)]
+    assert not stale, f"files still naming the build directory: {stale}"
+
+
 @pytest.fixture(scope="module")
 def _rig_template(tmp_path_factory):
-    """Build the rig once per module, stopped, plus a pristine copy of it.
+    """The run's rig, moved into this worker's directory, plus a pristine
+    copy of it.
 
-    Measured (claunch-pkd0f): ``bd init`` is ~50 s of each rig's ~55 s --
-    creating the ``rb`` and ``beads_global`` schemas -- while restoring a
-    copy and restarting the server is ~2.5 s. A live server cannot be shared
-    instead: the tests drop its database, delete its data directory and
-    re-init over it, so every test needs a board nobody else has touched.
+    Measured (claunch-pfqla, on /dev/shm): building the rig is ~17 s of CPU,
+    ``bd init`` 14 s of it, while restoring a copy and restarting the
+    server is ~1.5 s. A live server cannot be shared instead: the tests drop
+    its database, delete its data directory and re-init over it, so every
+    test needs a board nobody else has touched.
 
-    The copy is restored at the SAME absolute path, which keeps the port
-    and every path bd wrote valid: ``.beads/metadata.json`` holds the port,
-    and ``.beads/config.yaml``, the server config, ``rb/.dolt/repo_state.json``
-    and the git-remote cache hold absolute paths.
+    **Built once per run** (claunch-pfqla). A module-scoped fixture runs once
+    per xdist worker the module's tests land on, and the sweep's ``-n 8``
+    spreads this module's ten rig tests over up to eight workers, each of
+    which built its own rig. The rig is now built once, with the lock
+    ``tests/_bd_template.py`` uses for the board template (``_obtain``),
+    and each worker copies it and rewrites the build directory and port in
+    the files that hold them (``_LOCATED``, ``_METADATA``). Each worker's
+    copy keeps a port of its own, so the workers' servers do not collide.
+
+    Each test's restore is then at the SAME absolute path as this worker's
+    pristine copy names, which keeps every path bd writes during a test
+    valid.
     """
     import shutil
     if shutil.which("bd") is None:
@@ -227,23 +292,35 @@ def _rig_template(tmp_path_factory):
     # the ref lock to 278 characters on Windows, where git refuses it.
     # On ``/dev/shm`` where ``tests/_bd_template.py`` puts boards
     # (claunch-jkpmf); off Linux these are the two ``mktemp`` as before.
-    from _bd_template import board_dir, release
+    from _bd_template import _obtain, board_dir, board_root, release
+    shared_root = board_root(tmp_path_factory) / "dolt-rig"
+    shared_root.mkdir(exist_ok=True)
+    try:
+        built_dir = _obtain(shared_root, build=_build_rig)
+    except (RuntimeError, TimeoutError) as exc:
+        pytest.fail(f"the shared dolt rig failed to build: {exc}")
+    built = json.loads((built_dir / "rig.json").read_text(encoding="utf-8"))
+
     tmp_path = board_dir(tmp_path_factory, "d")
     pristine = board_dir(tmp_path_factory, "p")
+    port = _free_port()
+    _rmtree(pristine)
+    shutil.copytree(built_dir, pristine, symlinks=True)
+    _relocate(pristine, built, tmp_path, port)
 
     home = tmp_path / "home"
     shared = home / ".beads" / "shared-server"
-    shared.mkdir(parents=True)
+    shared.mkdir(parents=True, exist_ok=True)
     # Before anything can start a server: the reaper kills it at teardown,
     # when this fixture fails before its yield, and when pytest itself is
     # killed and no teardown runs at all (claunch-7qowo). It covers every
     # server the per-test restores start, since they run on the same config.
     reaper = ServerReaper(shared).start()
+    root = tmp_path / "board"
+    db = ["bd", "--db", str(root / ".beads" / "beads.db")]
+    rig = {"home": home, "env": _env(home, port), "port": port,
+           "remote": tmp_path / "remote.git", "root": root, "db": db}
     try:
-        rig = next(_backup_rig_body(tmp_path, home))
-        _stop_server(rig)
-        _rmtree(pristine)
-        shutil.copytree(tmp_path, pristine, symlinks=True)
         yield tmp_path, pristine, rig
     finally:
         reaper.close()
@@ -417,7 +494,7 @@ def test_obstacle_2_dropping_the_database_alone_leaves_a_stale_cache(backup_rig)
         "bd's own post-clone bootstrap can open a restored store, and the "
         "measurement says it cannot. The working restore path (dolt CLI clone "
         "placed in <shared>/dolt/<db>) is pinned green by "
-        "test_obstacle_3_answer_cli_clone_lands_where_the_server_expects. "
+        "test_the_clone_command_in_the_runbook_restores_a_board. "
         "Restore implementation is HELD pending the user's decision -- see "
         "claunch-v9bpb comment 9, 'Restore procedure (awaiting the user's "
         "decision)' and comment 8 '(나)(가)(라) results'. strict=False on "
@@ -455,8 +532,7 @@ def test_obstacle_3_clearing_the_data_root_clones_but_reads_empty(backup_rig):
         f"bootstrap said: {(out + err)[:600]}\nbefore={before} after={after}")
 
 
-def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatch,
-                                                          tmp_path):
+def test_the_fixture_never_reaches_the_machines_gitconfig(monkeypatch, tmp_path):
     """The incident pin (claunch-v9bpb).
 
     A fixture that isolated only HOME wrote ``[user] name=t email=t@t`` into
@@ -494,7 +570,30 @@ def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatc
     never created or written (the no-real-write rule below still holds).
     ``_child_env`` reads ``os.environ`` at call time, so those are exactly
     what an inheriting layer would leak, and nothing in ``env`` masks them.
+
+    **No rig (claunch-pfqla).** The env under test is ``_env()``'s dict, which
+    is exactly what ``backup_rig`` hands out as ``rig["env"]``; building it
+    needs only a home directory, not a running bd server. The former
+    ``test_a_hereditary_path_does_not_survive_into_the_child_env`` is merged
+    in below: its three assertions run first, on the inherited environment
+    as the launcher left it, before this test clears and plants keys.
     """
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _env(home, _free_port())
+
+    # ``BEADS_DIR`` and friends must be GONE, not blanked: an empty
+    # ``BEADS_DIR`` is a path to bd, and ``GIT_DIR`` set at all changes which
+    # repository git sees. Deliberately NOT "child = _child_env(...)" in this
+    # part: a failing assertion would make pytest render that dict, and it
+    # holds credentials. Every value below is a scalar.
+    leaked = _leaked_keys(env)
+    assert leaked == (), (
+        "hereditary variables carried into the child env: "
+        + ", ".join(leaked))
+    assert _child_env(env).get("GIT_CONFIG_NOSYSTEM") == "1"
+    assert _child_env(env).get("HOME") != os.environ.get("HOME")
+
     for key in HEREDITARY:
         monkeypatch.delenv(key, raising=False)
     planted = {
@@ -502,12 +601,12 @@ def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatc
         "BEADS_DIR": str(tmp_path / "machine-beads-dir-never-created"),
     }
     for key, value in planted.items():
-        assert key not in backup_rig["env"], (
+        assert key not in env, (
             f"{key} is set by _env(), so a planted value would be masked")
         monkeypatch.setenv(key, value)
 
     # The exact composition subprocess will receive.
-    handed = _child_env(backup_rig["env"])
+    handed = _child_env(env)
     leaked = [key for key in HEREDITARY
               if os.environ.get(key) is not None
               and handed.get(key) == os.environ.get(key)]
@@ -530,24 +629,6 @@ def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatc
     # have a real-home path as a write target. The merge assertion above is
     # therefore the whole pin: it is on the layer that leaked, and it needs no
     # write anywhere.
-
-
-def test_a_hereditary_path_does_not_survive_into_the_child_env(backup_rig):
-    """``BEADS_DIR`` and friends must be GONE, not blanked.
-
-    An empty ``BEADS_DIR`` is a path to bd, and ``GIT_DIR`` set at all changes
-    which repository git sees -- so the fixture removes them rather than
-    setting them to "".
-    """
-    # Deliberately NOT "env = _child_env(...)" here: a failing assertion in
-    # this frame would make pytest render that dict, and it holds credentials.
-    # Every value below is a scalar.
-    leaked = _leaked_keys(backup_rig["env"])
-    assert leaked == (), (
-        "hereditary variables carried into the child env: "
-        + ", ".join(leaked))
-    assert _child_env(backup_rig["env"]).get("GIT_CONFIG_NOSYSTEM") == "1"
-    assert _child_env(backup_rig["env"]).get("HOME") != os.environ.get("HOME")
 
 
 def _dolt(*args, cwd, env, timeout=300):
@@ -591,43 +672,6 @@ def test_obstacle_3_answer_the_dolt_cli_reads_the_SAME_ref_fine(backup_rig):
                          cwd=clone_dir, env=rig["env"])
     assert rc == 0, (out, err)
     assert "1" in out, out
-
-
-def test_obstacle_3_answer_cli_clone_lands_where_the_server_expects(backup_rig):
-    """(가): can a dolt-CLI clone BE the restored board?
-
-    (나) showed the CLI reads the pushed ref fine while bd's own post-clone
-    init does not. So the wrapper's route would be: clone with the CLI into
-    the server's data directory, then let bd open it. This test asks whether
-    that placement is enough -- i.e. whether bd then reads the rows without
-    running its broken store init.
-
-    It asserts on the OUTCOME (the four axes), not on which command was used.
-    """
-    rig = backup_rig
-    before = _export(rig, "before.jsonl")
-    _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      _url(rig['remote'])], rig["root"], rig["env"])
-    rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
-                                     "--remote", "origin"],
-                        rig["root"], rig["env"])
-    assert rc == 0, (out, err)
-
-    data_root = rig["home"] / ".beads" / "shared-server" / "dolt"
-    server_db = data_root / "rb"
-    assert server_db.exists(), "the server's data dir is not where expected"
-
-    import shutil
-    shutil.rmtree(server_db, ignore_errors=True)
-    rc, out, err = _dolt("clone", _url(rig['remote']), str(server_db),
-                         cwd=rig["root"], env=rig["env"])
-    assert rc == 0, (out, err)
-
-    after = _export(rig, "after.jsonl")
-    assert after == before, (
-        f"a CLI clone placed in the server's data dir did not give bd a "
-        f"readable board: before={before} after={after}\n"
-        f"export said: {after}")
 
 
 @pytest.mark.xfail(
@@ -730,6 +774,15 @@ def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
     from under the document. So the document's OWN step-3 line is extracted,
     its placeholders filled, and that literal command is handed to bash. If
     the verb or a flag in the document stops working, this fails here.
+
+    It also answers (가) -- can a dolt-CLI clone placed in the server's data
+    directory BE the restored board? -- which had its own test,
+    ``test_obstacle_3_answer_cli_clone_lands_where_the_server_expects``,
+    merged here (claunch-pfqla, j27nu P3). Every assertion of that test is
+    below: the push succeeds, the server's data dir exists, a ``dolt clone``
+    into that dir exits 0, and the four axes after equal the four before.
+    The one difference is that the old store is moved aside (``mv``, the
+    runbook's step 2) instead of removed (``rm``).
     """
     import re
     blocks = _runbook_shell()
