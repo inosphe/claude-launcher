@@ -3327,11 +3327,11 @@ def _cmd_daemon_notice_delivery(args: argparse.Namespace) -> int:
         raw = store.daemon_config().get("notice_delivery")
         try:
             value = ds.normalize_notice_delivery(raw)
-        except ds.StrategyError:
-            value = None
-        print(_json.dumps(ds.normalize_notice_delivery(raw), indent=2, ensure_ascii=False))
-        print(f"preset: {ds.notice_preset_of(value) if value else ds.PRESET_CUSTOM}",
-              file=sys.stderr)
+        except ds.StrategyError as exc:
+            print(f"error: daemon.notice_delivery is unreadable: {exc}", file=sys.stderr)
+            return 1
+        print(_json.dumps(value, indent=2, ensure_ascii=False))
+        print(f"preset: {ds.notice_preset_of(value)}", file=sys.stderr)
         return 0
     # The same write path as PUT /api/notice-delivery (claunch-2ybw3.11): the
     # patch is merged over the block the file holds at write time.

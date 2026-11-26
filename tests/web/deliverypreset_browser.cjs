@@ -140,6 +140,9 @@ const server = http.createServer((req, res) => {
           calls.push({ path: url.pathname, body: json });
           const table = MESH_PRESETS[json.name];
           if (!table) return send(400, { error: `bad policy: unknown preset '${json.name}'` });
+          if (!json.dry_run && json.expect && JSON.stringify(json.expect) !== JSON.stringify(policies[mesh].delivery)) {
+            return send(409, { error: 'mesh delivery changed since it was read; nothing was written', conflict: true, current: clone(policies[mesh].delivery) });
+          }
           const rows = changes(policies[mesh].delivery.strategies, table, MESH_TYPES);
           if (!json.dry_run) {
             policies[mesh].delivery = { ...policies[mesh].delivery, enabled: true, by_role: {}, strategies: clone(table) };
@@ -246,8 +249,12 @@ const server = http.createServer((req, res) => {
     assert.deepEqual((await mcard.locator('.delivery-preset-confirm li').allTextContents()).map((l) => l.split(':')[0]),
       ['ack', 'fyi']);
     assert.equal(calls.length, sent + 1);
+    const meshShown = clone(policies.claunch.delivery);
     await press(mcard.locator('button[data-action="preset-apply"]'));
     await page.waitForFunction(() => document.querySelector('.mesh-strategy-settings .delivery-preset-badge')?.dataset.presetBadge === 'eco', null, POLL);
+    const meshApply = calls[calls.length - 1];
+    assert.equal(meshApply.body.dry_run, false);
+    assert.deepEqual(meshApply.body.expect, meshShown, 'the mesh apply carries the block the page showed (claunch-trh9f.6.2)');
     assert.deepEqual(policies.claunch.delivery.strategies.fyi, { mode: 'window', window_secs: 300 });
     assert.equal(await mcard.locator('select[data-strategy="fyi"]').inputValue(), 'window', 'the rows show the applied table');
 

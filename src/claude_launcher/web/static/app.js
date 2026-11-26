@@ -73410,10 +73410,14 @@ function meshDeliveryStrategiesEditor(mesh, opts = {}) {
     ));
     if (readOnly && opts.readOnlyNote) box.appendChild(el("p", "wf-note", opts.readOnlyNote));
 
+    // A write carries the delivery block this editor showed (claunch-trh9f.6.2):
+    // when another writer changed it since, the daemon answers 409 and
+    // writes nothing — the same check the notice_delivery card makes.
     const presetBody = (name, dryRun) => ({
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, dry_run: dryRun }),
+      body: JSON.stringify({ name, dry_run: dryRun,
+        expect: dryRun ? undefined : ((state.policy || {}).delivery || {}) }),
     });
     box.appendChild(deliveryPresetBar({
       current: state.preset,

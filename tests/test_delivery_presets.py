@@ -314,3 +314,82 @@ def test_the_mesh_preset_route(home):
         assert resp.status == 400
 
     _serve(body)
+
+
+# --------------------------------------------------------------------- #
+# claunch-trh9f.6.2: the mesh preset write checks what the page showed,
+# and the notice CLI read normalizes once
+# --------------------------------------------------------------------- #
+def test_a_mesh_preset_write_refuses_a_stale_expect(home, tmp_path):
+    from claude_launcher.daemon.mesh import PolicyConflict
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        mm.create("team")
+        shown = dict(mm.get("team").policy["delivery"])
+        mm.set_policy("team", {"delivery": {"strategies": {"fyi": {"mode": "window", "window_secs": 60}}}})
+        held = mm.get("team").policy["delivery"]
+        with pytest.raises(PolicyConflict) as err:
+            mm.apply_delivery_preset("team", "eco", expect=shown)
+        assert err.value.current == ds.normalize_mesh_delivery(held)
+        assert mm.get("team").policy["delivery"] == held           # nothing written
+        assert len(mm.policy_history("team")) == 1                 # only set_policy's
+
+        # A dry run is a read: expect does not stand in its way.
+        dry = mm.apply_delivery_preset("team", "eco", dry_run=True, expect=shown)
+        assert dry["dry_run"] is True
+
+        done = mm.apply_delivery_preset("team", "eco", expect=held)
+        assert done["preset"] == "eco"
+        with pytest.raises(MeshError, match="bad expect"):
+            mm.apply_delivery_preset("team", "performance", expect={"strategies": "x"})
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_the_mesh_preset_route_answers_409_on_a_stale_expect(home):
+    async def body(client, mesh):
+        mesh.create("team")
+        resp = await client.get("/api/mesh/team/policy", headers=BEARER)
+        stale = (await resp.json())["policy"]["delivery"]
+        mesh.set_policy("team", {"delivery": {"strategies": {"fyi": {"mode": "window", "window_secs": 60}}}})
+
+        resp = await client.post("/api/mesh/team/policy/preset", headers=BEARER,
+                                 json={"name": "eco", "expect": stale})
+        assert resp.status == 409
+        data = await resp.json()
+        assert data["conflict"] is True
+        assert data["current"]["strategies"]["fyi"] == {"mode": "window", "window_secs": 60.0}
+        assert ds.mesh_preset_of(mesh.get("team").policy["delivery"]) == ds.PRESET_CUSTOM
+
+        resp = await client.get("/api/mesh/team/policy", headers=BEARER)
+        fresh = (await resp.json())["policy"]["delivery"]
+        resp = await client.post("/api/mesh/team/policy/preset", headers=BEARER,
+                                 json={"name": "eco", "expect": fresh})
+        assert resp.status == 200
+        assert (await resp.json())["delivery_preset"] == "eco"
+
+        resp = await client.post("/api/mesh/team/policy/preset", headers=BEARER,
+                                 json={"name": "eco", "expect": "x"})
+        assert resp.status == 400
+
+    _serve(body)
+
+
+def test_the_notice_cli_read_reports_an_unreadable_block(home, capsys):
+    cfg = store.load()
+    cfg.setdefault("daemon", {})["notice_delivery"] = {"kinds": "not a table"}
+    store.save(cfg)
+    code, out = _notice_cli(capsys)
+    assert code == 1
+    assert out.err.startswith("error: daemon.notice_delivery is unreadable:")
+    assert out.out == ""
+
+
+def test_the_notice_cli_read_prints_the_normalized_block(home, capsys):
+    code, out = _notice_cli(capsys)
+    assert code == 0
+    assert "preset: performance" in out.err
+    assert out.out.strip().startswith("{")

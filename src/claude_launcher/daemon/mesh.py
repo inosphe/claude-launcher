@@ -39,7 +39,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 import yaml
 
@@ -690,6 +690,16 @@ class MeshError(Exception):
 
 class MeshConflict(MeshError):
     """Raised when a mesh or handle already exists (HTTP 409)."""
+
+
+class PolicyConflict(MeshConflict):
+    """Raised when a policy write names the block it expects to replace
+    (``expect``) and the mesh no longer holds that block (claunch-trh9f.6.2).
+    Nothing was written; ``current`` is the block the mesh holds now."""
+
+    def __init__(self, message: str, current: dict):
+        super().__init__(message)
+        self.current = current
 
 
 #: The shape of a session name: ``s`` and a digit (``s7111``, and what is
@@ -5606,12 +5616,16 @@ class MeshManager:
         return mesh.policy
 
     def apply_delivery_preset(self, name: str, preset: str, *, dry_run: bool = False,
-                              by: str = "") -> dict:
+                              by: str = "", expect: Any = None) -> dict:
         """Replace the mesh's ``delivery`` block with preset ``preset``
         (claunch-trh9f.6, ``delivery_strategy.MESH_PRESETS``), recorded in
         the history like any other change so ``revert_policy`` undoes it.
         With ``dry_run`` nothing is written: the answer only says what would
-        change. Returns ``{policy, preset, changes, dry_run}``."""
+        change. ``expect`` is the ``delivery`` block the caller showed before
+        asking (claunch-trh9f.6.2): when a write finds the mesh holding a
+        different block, it raises :class:`PolicyConflict` and writes nothing,
+        the check ``notice_delivery`` presets already make. Returns
+        ``{policy, preset, changes, dry_run}``."""
         mesh = self.get(name)
         if mesh.primary and not dry_run:
             raise MeshError(
@@ -5624,6 +5638,15 @@ class MeshManager:
         except delivery_strategy.StrategyError as exc:
             raise MeshError(f"bad policy: {exc}") from None
         changes = delivery_strategy.preset_changes(before, after, "strategies")
+        if not dry_run and expect is not None:
+            try:
+                shown = delivery_strategy.normalize_mesh_delivery(expect)
+            except delivery_strategy.StrategyError as exc:
+                raise MeshError(f"bad expect: {exc}") from None
+            if shown != before:
+                raise PolicyConflict(
+                    f"mesh {name!r} delivery changed since it was read; "
+                    "nothing was written", before)
         if not dry_run:
             merged = copy.deepcopy(mesh.policy)
             merged["delivery"] = after
