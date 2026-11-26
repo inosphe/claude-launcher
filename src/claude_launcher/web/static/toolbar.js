@@ -64,7 +64,8 @@ globalThis.Toolbar = (() => {
   // Controls that iconify but never leave the row: the goto button is how a
   // session is reached at all, so a narrow column keeps it as `⇱`.
   // Landing progress remains readable while the other controls overflow;
-  // it is the one pinned control that still leaves last (ROW_LAST below).
+  // it and the fatal badge are the pinned controls that still leave last
+  // (ROW_LAST below).
   // The fatal badge (claunch-jlr6m) is an alarm: in the overflow menu it
   // would be up where nobody sees it.
   // `#term-landing` sits inside `#term-landing-strip` (claunch-mlarx.1), a
@@ -79,7 +80,11 @@ globalThis.Toolbar = (() => {
   // Title, goto and the menu button are then all that is left, and they fit
   // down to 160px; with the progress kept, the row overflowed at 331px and
   // below. In the menu it reads as its summary line, its full text the title.
-  const ROW_LAST = ["term-landing"];
+  // The fatal badge follows it, last of all (claunch-mlarx.1.2, the user's
+  // decision d-fatal): with the badge pinned the row overflowed at 425px and
+  // below. In the menu it reads as its `.fatal-text`; the row under the
+  // header (#term-fatal-row) still carries the whole error sentence.
+  const ROW_LAST = ["term-landing", "term-fatal"];
   // Header children that are containers, not items: the fitter works on
   // their children. Each one is `display: contents` in style.css, so its
   // children are the row's flex items. toolbarreach_check.js reads this
@@ -179,6 +184,8 @@ globalThis.Toolbar = (() => {
           proxy.title = source.title || proxy.textContent;
           proxy.textContent = summary.textContent.trim() || proxy.textContent;
         }
+        const fatalText = source.querySelector(":scope > .fatal-text");
+        if (fatalText) proxy.textContent = fatalText.textContent.trim() || proxy.textContent;
         if (source.matches("button")) {
           proxy.type = "button";
           proxy.disabled = source.disabled;
