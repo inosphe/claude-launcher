@@ -22,6 +22,13 @@ class Node {
     this._text = '';
     this.value = '';
     this.disabled = false;
+    // The scroll boxes the page reads: the list panel's scroll is saved and
+    // put back (claunch-jfb6u), and a first entry sets the page scroller's
+    // (claunch-8aw16.5). A real box clamps scrollTop to scrollHeight itself,
+    // so the test sets both and reads what the page wrote.
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 0;
     // Real class bookkeeping: a gate card's fold is read back off
     // `classList.contains("folded")` (claunch-jljmw), so a stub whose add and
     // remove do nothing would make the fold look applied either way. The page
@@ -102,6 +109,12 @@ const thread = (id, session, status, messages, omitted = 0) => ({
 const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
 
 (async () => {
+  // A check that never reaches the end must not read as a pass. Several
+  // blocks here hold a read open and release it later; a promise awaited
+  // while nothing else is pending lets Node empty the event loop and exit
+  // 0 with no output at all (review s7443-c). This timer keeps the process
+  // alive until the last line clears it, so a stall fails instead.
+  const watchdog = setTimeout(() => { console.error('harness did not finish'); process.exit(1); }, 60000);
   // First page: two threads, three pages in all.
   reply = () => ({ threads: [
     thread('th-a', 's1', 'open', [['user', 'hello'], ['agent', 'hi back'], ['guest', 'try B'],
@@ -315,6 +328,103 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   page.stop();
   page.open('tree', 'th-2');
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-2', 'kept th-2 drawn by open()');
+  await settle();
+
+  // A conversation opens at its end (claunch-8aw16.5): an entry that names no
+  // message lands on the newest one. The scroll is the page's own scroller
+  // (#threads-view); the conversation grows downward inside it, so its bottom
+  // is the last message. The read answers asynchronously, so the position is
+  // decided by the render that draws the conversation, not by the "Loading…"
+  // paint that comes before it (s7450's note on the plan).
+  view.scrollHeight = 900;
+  view.clientHeight = 300;
+  view.scrollTop = 0;
+  page.open('tree', 'th-3');   // not read in this page yet: nothing kept to draw
+  assert.ok(view.textContent.includes('Loading'), 'the conversation is not drawn until the read answers');
+  assert.strictEqual(view.scrollTop, 0, 'the Loading paint decides nothing');
+  await settle();
+  assert.strictEqual(view.scrollTop, 900, 'the first entry lands on the newest message');
+
+  // A redraw of that entry keeps the reader's place (claunch-br084.1): the
+  // one-shot mark is spent, so the poll and the redraws it causes do not drag
+  // the page back to the end.
+  view.scrollTop = 120;
+  page.render();
+  assert.strictEqual(view.scrollTop, 120, 'a redraw keeps the scroll');
+
+  // An address that names a message goes to that message, not to the end
+  // (claunch-6t2m1.1.1): the message it names is the one that was asked for.
+  view.scrollTop = 0;
+  page.open('tree', 'th-1', 'm-deadbeef');
+  await settle();
+  assert.strictEqual(view.scrollTop, 0, 'a message address is not sent to the bottom');
+
+  // Back to a thread this page read before: the kept copy paints at once, and
+  // the read behind it answers with newer messages and so a taller
+  // conversation. The mark has to survive that first paint and land on the
+  // height the read drew -- if the kept paint spent it, the newest message
+  // stays below the fold (claunch-8aw16.5 rework, review s7443-c).
+  view.scrollHeight = 900;
+  view.scrollTop = 0;
+  page.open('tree', 'th-1');
+  assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-1',
+                     'the kept copy paints before the read answers');
+  assert.strictEqual(view.scrollTop, 900, 'the kept copy is put at its own end first');
+  view.scrollHeight = 1200;    // the read answers with messages below the kept ones
+  await settle();
+  assert.strictEqual(view.scrollTop, 1200, 'the end is the height the read drew');
+  view.scrollHeight = 900;
+  view.scrollTop = 0;
+
+  // A read still in flight does not decide the end (review s7443-c, second
+  // round): the page polls the list every few seconds, and a tick that finds
+  // the list changed redraws while that read is out. That redraw must not
+  // spend the mark at the height of the conversation drawn from the kept
+  // copy -- the read behind it answers with messages below those.
+  view.scrollHeight = 900;
+  view.scrollTop = 0;
+  const unheldPoll = ctx.api;
+  let releasePoll;
+  const heldPoll = new Promise(r => { releasePoll = r; });
+  // The list moved: its rows come back newer than the ones the page holds, so
+  // poll()'s list-changed branch redraws instead of skipping as "unchanged".
+  const movedIndex = {...index, threads: index.threads.map(t => ({...t,
+    updated_at: t.id === 'th-1' ? '2026-10-15T10:09:00+00:00' : t.updated_at}))};
+  ctx.api = async url => {
+    if (url.startsWith('/api/threads/th-')) return heldPoll.then(() => unheldPoll(url));
+    if (url.startsWith('/api/threads/index')) return {ok: true, status: 200, json: async () => movedIndex};
+    return unheldPoll(url);
+  };
+  page.open('tree', 'th-1');    // the kept copy paints; its read is held
+  assert.strictEqual(view.scrollTop, 900, 'the kept copy is put at its own end before the read answers');
+  // The tick redraws on the list change and then reads the stale conversation,
+  // so it cannot be awaited before the held read is released: the redraw lands
+  // first, and the await below is the tick's own read coming back.
+  const polled = page.poll();
+  await tick();
+  // The height is the kept copy's either way, so the mark itself is what
+  // says the redraw left the position for the read to spend (review s7443-c).
+  assert.strictEqual(page.state.bottomNext, true, 'the poll redraw leaves the mark unspent');
+  view.scrollHeight = 1500;     // the held read answers with messages below the kept ones
+  releasePoll();
+  await polled;
+  await settle();
+  ctx.api = unheldPoll;
+  assert.strictEqual(view.scrollTop, 1500, 'the end is the height the held read drew');
+  view.scrollHeight = 900;
+  view.scrollTop = 0;
+
+  // Picking another thread in the list, and switching mode, are first entries
+  // too (s7450's note): each opens the conversation it shows at its end.
+  page.open('tree', 'th-2');
+  await settle();
+  assert.strictEqual(view.scrollTop, 900, 'another thread picked while one is open opens at its end');
+  view.scrollTop = 0;
+  page.open('newest', 'th-1');
+  await settle();
+  assert.strictEqual(view.scrollTop, 900, 'a mode switch opens at its end too');
+  // Back to how this block found the page: tree, th-2 picked.
+  page.open('tree', 'th-2');
   await settle();
 
   // newest: the whole thread list stays (flat, with sessions), and only the newest shows.
@@ -1303,4 +1413,5 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.strictEqual(page.state.view, 'tree');
   page.stop();
   console.log('ok');
+  clearTimeout(watchdog);
 })().catch(e => { console.error(e); process.exit(1); });
