@@ -12102,6 +12102,12 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
    and gains the same amber edge the row carries. */
 .thh-msg.thh-unreadmsg { box-shadow: inset 3px 0 0 #d29922; }
 .thh-unreadonly.active { border-color: #d29922; color: #d29922; }
+/* The person's favorite mark (claunch-8aw16.12): the row's ☆/★ and the
+   「즐겨찾기만」 view over the same list. */
+.thh-fav { cursor: pointer; color: #8b949e; padding: 0 2px; line-height: 1; }
+.thh-fav.on { color: #e3b341; }
+.thh-fav:hover, .thh-fav:focus-visible { color: #e3b341; outline: none; }
+.thh-favonly.active { border-color: #e3b341; color: #e3b341; }
 .thh-detail { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .thh-msgs { display: flex; flex-direction: column; gap: 6px; }
 /* The page before the one shown, and the end of the conversation
@@ -12306,7 +12312,7 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 /* A member of another daemon (claunch-zh0l8): read and reply only. */
 .th-pane.th-remote :is(.th-new, .th-invite, .th-invite-go, .th-guest-x, .th-child-guest, .th-rename-btn,
   .th-status-toggle, .th-resend, .th-act-resend, .th-act-revert, .th-act-quote, .th-ask-btn, .th-ask-withdraw,
-  .th-ask-qa, .th-fork-owner, .th-fleet-open, .th-fleet-decline, .th-attach) { display: none; }
+  .th-ask-qa, .th-fork-owner, .th-fleet-open, .th-fleet-decline, .th-attach, .th-fav-toggle) { display: none; }
 /* The phone breakpoint (#rail-split's): the bar goes and the list keeps the
    stylesheet's width, with the 10px the bar used to occupy between the two
    halves. Here, after the rules it overrides, so it wins at equal weight. */
@@ -12331,6 +12337,8 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-mute { display: flex; align-items: baseline; gap: 6px; font-size: 12px; color: #8b949e; cursor: pointer; }
 .th-mute-box { margin: 0; accent-color: #58a6ff; }
 .th-mute-toggle[aria-pressed="true"] { color: #d29922; }
+.th-fav-toggle[aria-pressed="true"] { color: #e3b341; }
+.th-fav-mark { color: #e3b341; margin-right: 4px; }
 /* Fork mode (claunch-uaxp8): the thread starts in a copy of this session's
    conversation. The row reads as one line -- box, label -- and the reason it
    is off folds underneath when the copy cannot be made. */

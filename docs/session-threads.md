@@ -434,6 +434,26 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
   `review-report-thread` 노드가 여는 리뷰어 쓰레드. `parent-channel`이 기존 쓰레드를 다시 쓰거나 다시 열 때는
   그 쓰레드의 `muted` 값을 바꾸지 않는다.
 
+## 즐겨찾기 (claunch-8aw16.12)
+
+사람이 다시 찾을 쓰레드에 즐겨찾기 표시를 단다. 표시는 쓰레드 단위이고(사용자 결정 d-unit), 데몬의 표
+`thread_favorites(thread, at)`에 쓰레드 id를 키로 저장한다. 그래서 브라우저·기기를 바꿔도 남고, 로컬 쓰레드·이
+데몬의 세션이 게스트인 쓰레드·다른 데몬의 쓰레드(`remote_guests`, 이 데몬에 `threads` 행이 없다)를 같은 방식으로
+표시한다. `threads` 테이블에 컬럼을 더하지 않았으므로 스키마 버전은 그대로다(표는 `CREATE TABLE IF NOT EXISTS`).
+
+| 항목 | 내용 |
+|---|---|
+| 바꾸는 쪽 | 사람만. `POST /api/threads/{id}/favorite`·`/unfavorite`. 에이전트 actor(`X-Claunch-Actor: agent:...`)나 본문의 `session`은 403(`mark_read`와 같은 판정). MCP·CLI 쓰기 도구는 없다 |
+| 받는 id | 이 데몬의 쓰레드, 또는 이 데몬이 포인터(`remote_guests`)를 가진 다른 데몬의 쓰레드. 그 밖은 404 |
+| 읽는 곳 | 쓰레드 응답의 `favorite`(read, `GET /api/threads`의 `threads`·`guest_threads`, index, history). 원격 게스트 행은 이 데몬의 표를 읽는다. 에이전트의 `thread_list`·`thread_read`는 `full=true`일 때만 이 값을 싣는다(기본 brief 응답 `threads_mcp._brief_thread`는 `muted`처럼 빼고, 바꾸는 도구는 없다) |
+| 변경 감지 | 패널의 목록 커서 `rev`(claunch-8aw16.9)는 응답 해시라서 토글 직후 바뀐다. 쓰레드 페이지의 `stamp()`는 표의 id 목록을 집계에 넣는다. 한 쓰레드를 빼고 다른 쓰레드를 넣어 개수가 같아도 바뀐다 |
+| 삭제 | `delete_thread`, `delete_owner`, `remote_guest_drop`이 같은 트랜잭션에서 표의 행도 지운다. `remote_guest_drop`은 같은 id의 다른 `remote_guests` 행과 로컬 `threads` 행이 모두 없을 때만 지운다 |
+| 세션 쓰레드 패널 | 쓰레드 헤더의 「☆ 즐겨찾기」/「★ 즐겨찾기」 버튼이 로컬 경로로 보낸다. 목록 행에는 ★가 붙는다. 다른 데몬 멤버의 패널(`.th-remote`)에서는 버튼을 숨긴다 |
+| 쓰레드 페이지 | tree·newest 목록 행마다 ☆/★(행 안의 `role=button` span). 「★ 즐겨찾기만」은 받은 index 답을 걸러 그리므로 데몬에 다시 묻지 않는다. 세션을 가로질러 모으고, 닫힌 쓰레드도 닫힘 표시와 함께 남긴다(사용자 결정 d-closed). 「안 읽은 것만」과 함께 켜면 두 조건을 모두 만족하는 행만 남는다 |
+
+시험: `tests/test_threads_favorite.py`(F1–F6), `tests/web/threadsfavorite_check.js`(쓰레드 페이지),
+`tests/web/threadspane_check.js`의 favorite 절(패널).
+
 ## 주제 요약 (claunch-f9q9z)
 
 쓰레드마다 에이전트가 스스로 쓰는 요약이 있다(`topic_summary`, 작성자 `topic_by`, 시각 `topic_at`, 스키마 v10).
@@ -797,7 +817,7 @@ id는 무시한다(거절하지 않는다). 판정은 `talk_links.subject_in`이
 
 | 단계 | 위치 | 내용 |
 |---|---|---|
-| 변경 표시 | `ThreadStore.stamp()` | threads 테이블 집계 1회(쓰레드 수, `updated_at` 최댓값, `last_seq` 합, open 수, 제목 길이 합)의 해시. 메시지 추가·닫기·다시 열기·이름 변경·ask 응답에서 바뀌고, 읽음 위치 이동에서는 바뀌지 않는다. 운영자 대화는 포함하지 않는다 |
+| 변경 표시 | `ThreadStore.stamp()` | threads 테이블 집계 1회(쓰레드 수, `updated_at` 최댓값, `last_seq` 합, open 수, 제목 길이 합, 읽음 위치 합)와 즐겨찾기 id 목록(claunch-8aw16.12)의 해시. 메시지 추가·닫기·다시 열기·이름 변경·ask 응답·사람의 읽음 위치 이동(claunch-8aw16.6)·즐겨찾기 토글에서 바뀐다. 운영자 대화는 포함하지 않는다 |
 | 조건부 응답 | `GET /api/threads/index`, `GET /api/threads/history`의 `since` | 응답마다 `stamp`를 싣는다. `since`가 지금 stamp와 같으면 목록을 만들지 않고 `{"unchanged": true, "stamp"}`만 돌려준다 |
 | 폴링 | `threads-history.js` `poll()` | app.js의 `visiblePoll`로 숨은 탭에서는 건너뛴다. 페이지 자신의 읽기·게시가 진행 중이면 건너뛴다. 받은 목록이 이전과 같으면 다시 그리지 않고, 오른쪽 대화는 그 쓰레드의 행(`last_seq`·`updated_at`·status·제목)이 바뀐 경우에만 다시 읽는다. 다시 그릴 때 목록 패널의 스크롤 위치와 입력창의 커서 위치를 유지한다 |
 

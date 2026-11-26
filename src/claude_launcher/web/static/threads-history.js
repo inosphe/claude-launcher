@@ -54,6 +54,15 @@
     // count per thread (`user_unread`), so the filter recomputes nothing --
     // it only draws fewer rows.
     unreadOnly: false,
+    // 「즐겨찾기만」 (claunch-8aw16.12): the list keeps the threads the person
+    // marked, across every session. Each index row carries the store's
+    // `favorite`, so this too only draws fewer rows. Closed favorites stay
+    // (user decision d-closed): the mark leaves only when the person
+    // clears it.
+    favoriteOnly: false,
+    // Favorite marks posted from this page and not yet read back: the row
+    // shows the pressed state until the next index answer carries it.
+    favoriting: new Map(),
     // Where the conversation on screen starts being unread (claunch-8aw16.6).
     // The first answer for a thread carries `user_read_before` -- where the
     // person stood when they opened it -- and that is what the marks are drawn
@@ -732,6 +741,17 @@
         render();
       });
       bar.append(only);
+      const favs = node("button", "wf-btn clear thh-favonly" + (state.favoriteOnly ? " active" : ""),
+        state.favoriteOnly ? "★ 즐겨찾기만 ✓" : "★ 즐겨찾기만");
+      favs.type = "button";
+      favs.setAttribute?.("aria-pressed", String(state.favoriteOnly));
+      favs.title = "즐겨찾기한 쓰레드만 모든 세션에서 모아 보기(닫힌 쓰레드 포함)";
+      favs.addEventListener("click", () => {
+        state.favoriteOnly = !state.favoriteOnly;
+        state.listShown = 0;
+        render();
+      });
+      bar.append(favs);
     }
     bar.append(reload);
     return bar;
@@ -1162,6 +1182,58 @@
   // One thread row of the list panel. In both reading modes a row picks that
   // thread for the mode it stands in (claunch-8aw16.3): tree's pick and
   // newest's are separate, so the newest tab never takes the tree's away.
+  /* The person's favorite mark of a row (claunch-8aw16.12): the index
+     answer's `favorite`, or the state a press of this page has posted and
+     the next answer has not brought back yet. */
+  function isFavorite(t) {
+    return state.favoriting.has(t.id) ? state.favoriting.get(t.id) : !!t.favorite;
+  }
+
+  async function setFavorite(t, on) {
+    if (state.favoriting.has(t.id)) return;
+    state.favoriting.set(t.id, on);
+    state.notice = null;
+    render();
+    try {
+      const resp = await globalThis.api(
+        `/api/threads/${encodeURIComponent(t.id)}/${on ? "favorite" : "unfavorite"}`,
+        { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      t.favorite = !!(res.thread && res.thread.favorite);
+    } catch (error) {
+      state.notice = { tid: t.id, text: error.message || String(error) };
+    } finally {
+      state.favoriting.delete(t.id);
+    }
+    if (!state.open) return;
+    render();
+    return load();
+  }
+
+  /* The row's ☆/★. A span with the button role -- the row is a button
+     itself, and a button inside a button is invalid markup (the ask chip
+     beside it does the same). */
+  function favoriteStar(t) {
+    const on = isFavorite(t);
+    const star = node("span", "thh-fav" + (on ? " on" : ""), on ? "★" : "☆");
+    star.setAttribute?.("role", "button");
+    star.setAttribute?.("tabindex", "0");
+    star.setAttribute?.("aria-pressed", String(on));
+    star.title = on ? "즐겨찾기에서 빼기" : "즐겨찾기에 넣기";
+    star.dataset.thread = t.id;
+    const press = (ev) => {
+      if (ev && ev.stopPropagation) ev.stopPropagation();
+      if (ev && ev.preventDefault) ev.preventDefault();
+      setFavorite(t, !on);
+    };
+    star.addEventListener("click", press);
+    star.addEventListener("keydown", (ev) => {
+      if (ev && (ev.key === "Enter" || ev.key === " ")) press(ev);
+    });
+    return star;
+  }
+
   function threadRow(t, { withSession = false, newest = false } = {}) {
     // What the person has not read (claunch-8aw16.6): the store's count over
     // its stored read position, drawn as the row's mark. Two browsers read
@@ -1173,6 +1245,7 @@
     row.dataset.thread = t.id;
     if (unseen) row.dataset.unread = String(unseen);
     const line = node("div", "thh-rowline");
+    line.append(favoriteStar(t));
     if (newest) line.append(node("span", "thh-badge", "newest"));
     if (withSession) line.append(node("span", "thh-sess", t.session));
     line.append(node("span", "thh-title", t.title), node("span", `thh-state thh-${t.status}`, t.status));
@@ -1401,9 +1474,12 @@
       // Under the unread-only filter the head counts what the reader is
       // looking at (the threads of this session that hold unread messages),
       // not every thread the session has (claunch-8aw16.6).
+      const mine = (index.threads || []).filter((t) => t.session === s.session).length;
       const count = state.unreadOnly
-        ? `${(index.threads || []).filter((t) => t.session === s.session).length} 안 읽음`
-        : `${s.threads} thread(s) · ${s.open} open`;
+        ? `${mine} 안 읽음`
+        : state.favoriteOnly
+          ? `즐겨찾기 ${mine}`
+          : `${s.threads} thread(s) · ${s.open} open`;
       head.append(node("span", "thh-caret", shut ? "▸" : "▾"), node("span", "thh-sess", s.session),
         node("span", "wf-note thh-count", count));
       head.addEventListener("click", () => {
@@ -1616,6 +1692,15 @@
       listed = { ...index, threads: kept };
       view.append(node("p", "wf-note" + (kept.length ? "" : " thh-modenote"),
         kept.length ? `안 읽은 쓰레드 ${kept.length}개만 보는 중입니다.` : "안 읽은 쓰레드가 없습니다."));
+    }
+    // 「즐겨찾기만」 (claunch-8aw16.12): the same kind of view over the same
+    // answer, across sessions; closed threads stay in it. Both filters may
+    // be on: then a row has to pass both.
+    if (state.favoriteOnly) {
+      const kept = listed.threads.filter(isFavorite);
+      listed = { ...listed, threads: kept };
+      view.append(node("p", "wf-note thh-favnote" + (kept.length ? "" : " thh-modenote"),
+        kept.length ? `즐겨찾기한 쓰레드 ${kept.length}개만 보는 중입니다.` : "즐겨찾기한 쓰레드가 없습니다."));
     }
     const split = node("div", `thh-split thh-split-${state.view}`);
     split.append(state.view === "tree" ? treeList(listed) : flatList(listed), detail());

@@ -365,6 +365,14 @@ CREATE TABLE IF NOT EXISTS remote_guests (
     PRIMARY KEY (session, machine, thread)
 );
 CREATE INDEX IF NOT EXISTS remote_guests_thread ON remote_guests (thread);
+-- claunch-8aw16.12: the threads the person marked as favorites. Keyed by the
+-- thread id alone, so a local thread, a thread a session here is a guest in
+-- and a remote guest thread (whose row lives on another daemon and has no
+-- ``threads`` row here) are marked the same way. Only the person writes it.
+CREATE TABLE IF NOT EXISTS thread_favorites (
+    thread TEXT PRIMARY KEY,
+    at TEXT NOT NULL
+);
 """
 
 
@@ -528,7 +536,7 @@ def _brief_fields(r) -> dict:
 
 def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
             guests: Optional[list] = None, reads: Optional[list] = None,
-            user_unread: int = 0) -> dict:
+            user_unread: int = 0, favorite: bool = False) -> dict:
     out = {
         "id": r["id"],
         "session": r["session"],
@@ -553,6 +561,9 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
         # the person gets no notice card for its messages (claunch-1a6ol);
         # its list row, unread marks and content stay as they are
         "muted": bool(r["muted"]) if "muted" in r.keys() else False,
+        # the person marked it as a favorite (claunch-8aw16.12); the threads
+        # page gathers these across sessions
+        "favorite": bool(favorite),
         # what the thread is about now, as its agent wrote it (claunch-f9q9z):
         # a separate field from ``title`` so the pane shows the person's name
         # and the agent's summary side by side
@@ -841,7 +852,13 @@ class ThreadStore:
         if last is None and find_last:
             last = self._last(db, row["id"])
         return _thread(row, self._unread(db, row), last, self._guests(db, row["id"]),
-                       self._reads(db, row["id"]), self._user_unread(db, row))
+                       self._reads(db, row["id"]), self._user_unread(db, row),
+                       self._favorite(db, row["id"]))
+
+    @staticmethod
+    def _favorite(db, tid: str) -> bool:
+        """Whether the person marked ``tid`` as a favorite (claunch-8aw16.12)."""
+        return db.execute("SELECT 1 FROM thread_favorites WHERE thread = ?", (tid,)).fetchone() is not None
 
     @staticmethod
     def _user_unread(db, row) -> int:
@@ -1143,6 +1160,33 @@ class ThreadStore:
             if int(row["muted"] or 0) != flag:
                 db.execute("UPDATE threads SET muted = ? WHERE id = ?", (flag, tid))
                 row = self._row(db, tid)
+            return {"thread": self._view(db, row)}
+
+    def set_favorite(self, actor: str, tid: str, favorite) -> dict:
+        """Mark or unmark ``tid`` as one of the person's favorites
+        (claunch-8aw16.12). Only the person may -- a session's call is
+        refused, owner or guest alike: the mark is the person's way of
+        finding a thread again, not something an agent decides. ``tid`` is a
+        thread of this daemon or a remote guest thread it holds a pointer to;
+        anything else is NotFound. ``updated_at`` is not touched: marking is
+        not activity in the conversation. The answer is the thread as a read
+        returns it; for a remote guest thread, which has no row here, it is
+        ``{"id", "favorite", "remote": true}``."""
+        if actor != USER:
+            raise Forbidden("a thread's favorite mark is the person's; a session may not set it")
+        tid = str(tid or "")
+        flag = bool(as_flag(favorite))
+        with self._write() as db:
+            row = db.execute("SELECT * FROM threads WHERE id = ?", (tid,)).fetchone()
+            if row is None and db.execute(
+                    "SELECT 1 FROM remote_guests WHERE thread = ? LIMIT 1", (tid,)).fetchone() is None:
+                raise NotFound(f"no thread {tid!r}")
+            if flag:
+                db.execute("INSERT OR IGNORE INTO thread_favorites (thread, at) VALUES (?, ?)", (tid, _now()))
+            else:
+                db.execute("DELETE FROM thread_favorites WHERE thread = ?", (tid,))
+            if row is None:
+                return {"thread": {"id": tid, "favorite": flag, "remote": True}}
             return {"thread": self._view(db, row)}
 
     def _check_invite(self, db, row, actor: str, guest: str) -> bool:
@@ -1610,6 +1654,13 @@ class ThreadStore:
         with self._write() as db:
             cur = db.execute("DELETE FROM remote_guests WHERE session = ? AND machine = ? AND thread = ?",
                              (str(session or ""), str(machine or ""), str(tid or "")))
+            # The favorite mark goes with the last pointer to the thread
+            # (claunch-8aw16.12): another guest session here, or a thread of
+            # this daemon under the same id, still shows it.
+            db.execute("DELETE FROM thread_favorites WHERE thread = ?"
+                       " AND NOT EXISTS (SELECT 1 FROM remote_guests WHERE thread = ?)"
+                       " AND NOT EXISTS (SELECT 1 FROM threads WHERE id = ?)",
+                       (str(tid or ""),) * 3)
             return cur.rowcount > 0
 
     def remote_guest_get(self, session: str, tid: str) -> Optional[dict]:
@@ -1631,8 +1682,9 @@ class ThreadStore:
         with self._connect() as db:
             rows = db.execute(sql + " ORDER BY status = 'closed', updated_at DESC", (str(session or ""),)
                               ).fetchall()
+            favs = {r[0] for r in db.execute("SELECT thread FROM thread_favorites")}
         return [{"id": r["thread"], "session": r["owner"], "title": r["title"], "status": r["status"],
-                 "updated_at": r["updated_at"], "remote": r["machine"],
+                 "updated_at": r["updated_at"], "remote": r["machine"], "favorite": r["thread"] in favs,
                  "topic_summary": r["topic_summary"] or "", "topic_by": r["topic_by"] or "",
                  "guest": {"remote": True, "unread": None, "owner_unread": None}} for r in rows]
 
@@ -1733,6 +1785,14 @@ class ThreadStore:
                 " COALESCE(SUM(user_read), 0)"
                 " FROM threads WHERE session NOT LIKE ?", (OPERATOR_PREFIX + "%",),
             ).fetchone()
+            # The favorite marks (claunch-8aw16.12): the page draws ☆ per row
+            # and filters on it, so a mark set or cleared -- in this browser
+            # or another -- is a change the page has to see. The ids
+            # themselves, not a count: unmarking one thread and marking
+            # another keeps the count.
+            fav = db.execute("SELECT COALESCE(group_concat(thread, ','), '') FROM"
+                             " (SELECT thread FROM thread_favorites ORDER BY thread)").fetchone()
+            r = (*r, *fav)
         # Hashed: short, and safe in a query string as it is (the raw
         # timestamp's "+" would read back as a space).
         return hashlib.blake2b("|".join(str(v) for v in r).encode(), digest_size=8).hexdigest()
@@ -1778,7 +1838,7 @@ class ThreadStore:
             threads = []
             for r in rows:
                 t = _thread(r, self._unread(db, r), self._last(db, r["id"]), self._guests(db, r["id"]),
-                            user_unread=self._user_unread(db, r))
+                            user_unread=self._user_unread(db, r), favorite=self._favorite(db, r["id"]))
                 recent = db.execute(
                     "SELECT * FROM messages WHERE thread = ? ORDER BY seq DESC LIMIT ?",
                     (r["id"], messages),
@@ -1849,6 +1909,9 @@ class ThreadStore:
                 # single conversation
                 " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id AND m.author <> 'user'"
                 "  AND m.seq > t.user_read) AS user_unread,"
+                # the person's favorite mark (claunch-8aw16.12): the page's
+                # 「즐겨찾기만」 view filters on it without another request
+                " EXISTS (SELECT 1 FROM thread_favorites f WHERE f.thread = t.id) AS favorite,"
                 " (SELECT body FROM messages m WHERE m.thread = t.id ORDER BY m.seq DESC LIMIT 1) AS last_body,"
                 " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id AND m.kind = 'ask'"
                 "  AND m.author = 'agent' AND json_extract(m.data, '$.answer') IS NULL"
@@ -1870,7 +1933,8 @@ class ThreadStore:
                 " ORDER BY MAX(updated_at) DESC, session", (OPERATOR_PREFIX + "%",))]
         threads, groups = [], {}
         for r in rows:
-            t = _thread(r, int(r["unread"]), user_unread=int(r["user_unread"] or 0))
+            t = _thread(r, int(r["unread"]), user_unread=int(r["user_unread"] or 0),
+                        favorite=bool(r["favorite"]))
             del t["last"]
             t["messages"] = int(r["n"])
             t["excerpt"] = _excerpt(r["last_body"]) if r["last_body"] else ""
@@ -2411,6 +2475,7 @@ class ThreadStore:
             self._row(db, tid)
             db.execute("DELETE FROM messages WHERE thread = ?", (tid,))
             db.execute("DELETE FROM guests WHERE thread = ?", (tid,))
+            db.execute("DELETE FROM thread_favorites WHERE thread = ?", (tid,))
             db.execute("DELETE FROM threads WHERE id = ?", (tid,))
 
     def delete_owner(self, owner: str) -> int:
@@ -2419,4 +2484,6 @@ class ThreadStore:
         with self._write() as db:
             db.execute("DELETE FROM messages WHERE session = ?", (owner,))
             db.execute("DELETE FROM guests WHERE thread IN (SELECT id FROM threads WHERE session = ?)", (owner,))
+            db.execute("DELETE FROM thread_favorites WHERE thread IN (SELECT id FROM threads WHERE session = ?)",
+                       (owner,))
             return db.execute("DELETE FROM threads WHERE session = ?", (owner,)).rowcount
