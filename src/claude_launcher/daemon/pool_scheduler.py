@@ -64,6 +64,10 @@ POOL_MACHINE = "pool"
 #: What of a worker's output the window keeps (window_borrow.OUTPUT_TAIL).
 OUTPUT_TAIL = 256 * 1024
 GIT_TIMEOUT = 60.0
+#: Seconds between the window beats kept up while a push runs: the window
+#: revokes a borrow silent for window_borrow_timeout (60 s by default), as
+#: long as pool_push_timeout.
+PREPARE_BEAT = 10.0
 
 #: ``job.origin.by`` of the jobs this scheduler offers.
 ORIGIN_BY = "window"
@@ -566,12 +570,20 @@ class PoolScheduler:
                 self.refuse(gid, why)
                 continue
             try:
-                placed = await asyncio.to_thread(self.prepare, entry["borrow_info"])
+                placed = await self._beating(gid, loan, asyncio.to_thread(
+                    self.prepare, entry["borrow_info"]))
             except Refused as exc:
                 self.refuse(gid, str(exc))
                 continue
             if self.loans.get(gid) is not loan:
                 continue  # answered or given back while git ran
+            # The window may have revoked the borrow (or the waiter left)
+            # while git ran: then the request is no longer the pool's.
+            if self.window.borrow_beat(gid, loan["token"], "pool:offering") != "ok":
+                self.loans.pop(gid, None)
+                self._save()
+                log.info("pool scheduler: %s left the pool before its offer", gid)
+                continue
             attempt = self.attempts.get(gid, 0) + 1
             job = self.job_for(entry, attempt, placed["ref"])
             try:
@@ -583,6 +595,16 @@ class PoolScheduler:
                         offered=self.clock(), ref=placed["ref"], pushed=placed["pushed"])
             self._save()
             self.window.borrow_beat(gid, loan["token"], "pool:offered")
+
+    async def _beating(self, gid: str, loan: dict, work):
+        """Await ``work``, beating the loan's borrow meanwhile."""
+        task = asyncio.ensure_future(work)
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=PREPARE_BEAT)
+            if done:
+                return task.result()
+            if self.loans.get(gid) is loan:
+                self.window.borrow_beat(gid, loan["token"], "pool:pushing")
 
     async def loop(self) -> None:
         self._wake = asyncio.Event()

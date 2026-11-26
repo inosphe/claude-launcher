@@ -548,6 +548,51 @@ def test_a_released_request_goes_to_another_worker(tmp_path, repo):
     asyncio.run(run())
 
 
+def test_a_borrow_revoked_while_the_push_ran_is_not_offered(tmp_path, repo, monkeypatch):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # keeps it queued
+        gid = (await _sweep(rig))["grant_id"]
+        rig.window._borrow_timeout_src = lambda: 0.05
+        monkeypatch.setattr(pool_scheduler, "PREPARE_BEAT", 100.0)
+
+        def slow(info):
+            time.sleep(0.3)  # longer than the window waits for a beat
+            return {"ref": "master", "pushed": None}
+
+        rig.sched.prepare = slow
+        await rig.sched.run_once()
+        assert rig.pool.list_leases()["jobs"] == [] and gid not in rig.sched.loans
+        assert _entry(rig, gid).get("borrow") is None
+
+    asyncio.run(run())
+
+
+def test_a_long_push_keeps_its_borrow_alive(tmp_path, repo, monkeypatch):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        gid = (await _sweep(rig))["grant_id"]
+        rig.window._borrow_timeout_src = lambda: 0.2
+        monkeypatch.setattr(pool_scheduler, "PREPARE_BEAT", 0.05)
+
+        def slow(info):
+            time.sleep(0.6)
+            return {"ref": "master", "pushed": None}
+
+        rig.sched.prepare = slow
+        await rig.sched.run_once()
+        assert [j["job_id"] for j in rig.pool.list_leases()["jobs"]] == [f"{gid}.1"]
+        assert _entry(rig, gid)["borrow"]["machine"] == "pool"
+
+    asyncio.run(run())
+
+
 def test_revoking_the_worker_gives_its_request_back(tmp_path, repo):
     clone, _ = repo
 
