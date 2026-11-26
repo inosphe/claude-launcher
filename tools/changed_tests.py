@@ -3657,15 +3657,14 @@ def main(argv: Optional[list] = None) -> int:
                     ltree, args.sample_rate, seed,
                 )
                 if with_tail:
-                    tail_ids = collect_nodeids(
-                        repo, files, deselect=deselect,
-                        expr=test_tiers.PROMOTED_TAIL_EXPR,
-                    )
+                    # Not collected here: --list holds no window grant, so each
+                    # collection queues for the test window on its own, and a
+                    # second one would double the wait for a count. The run
+                    # prints it, and the receipt's ``sample.tail`` keeps it.
                     print(
-                        "sampling: promoted -- "
-                        + (f"the selection's {len(tail_ids)} tail test(s)"
-                           if tail_ids is not None else "the selection's tail (count unknown)")
-                        + f" ({test_tiers.PROMOTED_TAIL_EXPR}) run in full beside the sample"
+                        "sampling: promoted -- the selection's tail tests "
+                        f"({test_tiers.PROMOTED_TAIL_EXPR}) run in full beside "
+                        "the sample (counted when the run collects them)"
                     )
         # Shell-quoted: this line is pasted into ``claunch window run`` by hand
         # (the v9bpb round did), and an unquoted ``-m not browser`` hands

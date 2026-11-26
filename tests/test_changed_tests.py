@@ -4039,6 +4039,20 @@ def test_a_promoted_run_whose_tail_cannot_be_collected_runs_the_whole_selection(
     assert sampled_gate("--check", "--sampling") == 0
 
 
+def test_the_list_of_a_promoted_sampling_run_collects_the_core_once(repo, sampled_gate, capsys):
+    """``--list`` holds no window grant, so every collection queues for the
+    test window by itself: the tail is named, not collected a second time."""
+    _write_harness_change(repo)
+    sampled_gate.state["tail"] = list(_TAIL_IDS)
+
+    assert sampled_gate("--sampling", "--list") == 0
+    assert sampled_gate.state["exprs"] == [test_tiers.CORE_EXPR]
+    assert sampled_gate.runs() == [], "--list runs nothing"
+    out = capsys.readouterr().out
+    assert "first pass runs" in out
+    assert "sampling: promoted -- the selection's tail tests" in out
+
+
 def test_a_promoted_sample_and_a_promoted_whole_run_do_not_answer_for_each_other(
     repo, sampled_gate
 ):
