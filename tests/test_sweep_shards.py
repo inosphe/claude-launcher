@@ -506,3 +506,99 @@ def test_a_snapshot_without_the_verdict_reader_runs_as_before(repo, tmp_path):
     queue_mod.run_shards(q, row["id"], row, tool, args, 4)
     assert q.get(row["id"])["status"] == "passed"
 
+
+
+# -- a shard a pool worker ran, with its platform's known failures --------------
+
+def _pool_remote(failed: int, excluded: list, passed: int = 3) -> dict:
+    """A pool worker's result as the scheduler hands it over (claunch-i5bqz.5):
+    the output keeps every failure, ``pool.baseline`` names the known ones it
+    took out of the verdict (exit 1 became 0 when nothing else failed)."""
+    lines = [f"FAILED tests/test_m0{i}.py::test_k - AssertionError" for i in range(failed)]
+    lines.append(f"{failed} failed, {passed} passed in 0.1s")
+    counted = [] if failed == len(excluded) else ["tests/test_m09.py::test_new"]
+    return {"exit_code": 0 if not counted else 1, "output": "\n".join(lines) + "\n",
+            "junit": None, "machine": "pool:w1", "platform": "windows-py3.12",
+            "python": "3.12.4", "recipe": "commit", "tree": "t" * 40, "duration": 0.1,
+            "argv": ["python", "-m", "pytest"], "worker": "w1", "worker_id": "w-1",
+            "pool": {"job_id": "g-1.1", "kind": "shard", "outcome": "passed",
+                     "baseline": {"key": "claunch/windows-py3.12", "commit": "b" * 40,
+                                  "raw_exit_code": 1, "excluded": excluded,
+                                  "counted": counted, "skipped": None}}}
+
+
+def _mixed(monkeypatch, remote: dict):
+    """Shard 0 is lent to a pool worker; the others run here."""
+    for key in (sweep.test_window.WINDOW_GRANT_ENV, sweep.test_window.WINDOW_CLASS_ENV,
+                sweep.test_window.WINDOW_WORKERS_ENV):
+        monkeypatch.delenv(key, raising=False)
+    calls = []
+
+    def acquire(cls, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise sweep.test_window.RemoteResult(remote)
+        return sweep.test_window.WindowGrant(cls, f"g-{len(calls)}", 1, "test", 0.0, None)
+
+    monkeypatch.setattr(sweep.test_window, "acquire", acquire)
+
+
+def test_known_failures_on_a_worker_shard_leave_the_commit_receipt_green(
+        repo, receipts, tmp_path, monkeypatch):
+    excluded = ["tests/test_m00.py::test_k", "tests/test_m01.py::test_k"]
+    _mixed(monkeypatch, _pool_remote(2, excluded))
+    command = _fake_pytest(tmp_path)
+    commit = _git(repo, "rev-parse", "HEAD")
+    for index in range(4):
+        assert _run_shard(repo, receipts, command, index) == 0
+    shard0 = json.loads(sweep.shard_receipt_path(repo, commit, 0, 4, receipts).read_text())
+    # Every failure stays on the receipt; the known ones are named beside them.
+    assert shard0["counts"]["failed"] == 2 and len(shard0["failures"]) == 2
+    assert shard0["known_failures"] == {"excluded": 2, "nodeids": excluded,
+                                        "key": "claunch/windows-py3.12", "commit": "b" * 40}
+    assert sweep.is_green(shard0)
+    local = json.loads(sweep.shard_receipt_path(repo, commit, 1, 4, receipts).read_text())
+    assert "known_failures" not in local and sweep.is_green(local)
+
+    assert _assemble(repo, receipts) == 0
+    receipt = json.loads(sweep.receipt_path(repo, commit, receipts).read_text())
+    assert receipt["counts"]["failed"] == 2
+    assert receipt["known_failures"]["excluded"] == 2
+    assert receipt["known_failures"]["keys"] == ["claunch/windows-py3.12"]
+    # Read again as the gates read it (check, merge_ready via find_receipt_by_tree).
+    assert sweep.is_green(receipt)
+    assert _check(repo, receipts) == 0
+
+
+def test_an_unknown_failure_on_a_worker_shard_keeps_the_commit_receipt_red(
+        repo, receipts, tmp_path, monkeypatch):
+    excluded = ["tests/test_m00.py::test_k", "tests/test_m01.py::test_k"]
+    _mixed(monkeypatch, _pool_remote(3, excluded))
+    command = _fake_pytest(tmp_path)
+    commit = _git(repo, "rev-parse", "HEAD")
+    assert _run_shard(repo, receipts, command, 0) == 1
+    for index in range(1, 4):
+        assert _run_shard(repo, receipts, command, index) == 0
+    shard0 = json.loads(sweep.shard_receipt_path(repo, commit, 0, 4, receipts).read_text())
+    assert shard0["known_failures"]["excluded"] == 2 and not sweep.is_green(shard0)
+    assert _assemble(repo, receipts) == 1
+    receipt = json.loads(sweep.receipt_path(repo, commit, receipts).read_text())
+    assert not sweep.is_green(receipt) and _check(repo, receipts) == 1
+
+
+def test_a_receipt_without_known_failures_is_judged_as_before():
+    base = {"dirty": False, "exit_code": 0}
+    assert sweep.is_green({**base, "counts": {"passed": 3}})
+    assert not sweep.is_green({**base, "counts": {"passed": 3, "failed": 1}})
+    assert not sweep.is_green({**base, "counts": {"passed": 3, "error": 1}})
+    # A count the known failures do not cover is red, and so is one they over-cover.
+    known = {"known_failures": {"excluded": 1}}
+    assert sweep.is_green({**base, **known, "counts": {"failed": 1}})
+    assert not sweep.is_green({**base, **known, "counts": {"failed": 2}})
+    assert not sweep.is_green({**base, **known, "counts": {"passed": 1}})
+    assert not sweep.is_green({**base, "exit_code": 1, **known, "counts": {"failed": 1}})
+    # A pool result whose exclusion was skipped carries none.
+    window = {"borrowed": {"pool": {"baseline": {"excluded": ["a"], "skipped": "no junit"}}}}
+    assert sweep.known_failures_of(window) is None
+    assert sweep.known_failures_of({"borrowed": {"pool": {}}}) is None
+    assert sweep.known_failures_of(None) is None

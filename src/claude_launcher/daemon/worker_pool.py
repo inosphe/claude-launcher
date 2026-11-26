@@ -914,12 +914,11 @@ def install(app, router) -> None:
     router.add_post("/pool/lease/{lease_id}/release", worker_route(h_release))
     router.add_post("/pool/config/result", worker_route(h_config_result))
 
-    def person_route(fn):
+    def person_route(fn, what: str = "a worker is approved, rejected, revoked or reconfigured"):
         async def handler(request):
             if actors.from_request(request).get("kind") in (actors.AGENT, actors.CFLOW):
                 return error(PoolError(403, "agent_refused",
-                                       "a worker is approved, rejected, revoked or reconfigured "
-                                       "by a person, not by a session"))
+                                       f"{what} by a person, not by a session"))
             try:
                 status, payload = await fn(request)
             except PoolError as exc:
@@ -951,6 +950,48 @@ def install(app, router) -> None:
             raise PoolError(400, "bad_request", "the body must be a JSON object")
         return 202, pool.request_config(request.match_info["worker_id"], body)
 
+    # Per-platform baselines (claunch-i5bqz.5, docs 10.6): kept by the
+    # scheduler (daemon/pool_scheduler.py), installed after this module.
+    def scheduler():
+        sched = app.get("pool_scheduler")
+        if sched is None:
+            raise PoolError(503, "no_scheduler", "the pool scheduler is not running")
+        return sched
+
+    async def h_baselines(request):
+        from . import pool_baseline
+
+        sched = app.get("pool_scheduler")
+        if sched is None:
+            return web.json_response({"baselines": []})
+        out = []
+        for doc in sched.baselines.all():
+            behind = await asyncio.to_thread(sched.behind, doc)
+            out.append(pool_baseline.view(doc, behind))
+        return web.json_response({"baselines": out})
+
+    async def h_baseline_rerun(request):
+        from . import pool_baseline
+
+        sched = scheduler()
+        workspace, key = request.match_info["workspace"], request.match_info["platform"]
+        who = actors.from_request(request)
+        try:
+            doc = sched.request_baseline(workspace, key,
+                                         by=f"{who.get('kind') or '?'}:{who.get('name') or who.get('via') or '?'}")
+        except KeyError:
+            raise PoolError(404, "unknown_baseline",
+                            f"no baseline of {workspace} on {key} to run again") from None
+        if doc is None:
+            raise PoolError(409, "already_running",
+                            f"a baseline of {workspace} on {key} is already asked for or running")
+        if getattr(sched, "_wake", None) is not None:
+            sched._wake.set()
+        return 202, {"baseline": pool_baseline.view(doc)}
+
+    router.add_get("/api/pool/baselines", h_baselines)
+    router.add_post("/api/pool/baselines/{workspace}/{platform}/rerun",
+                    person_route(h_baseline_rerun, "a baseline is run again"))
     router.add_get("/api/pool/workers", h_workers)
     router.add_get("/api/pool/leases", h_leases)
     router.add_post("/api/pool/workers/{worker_id}/approve", person_route(h_approve))

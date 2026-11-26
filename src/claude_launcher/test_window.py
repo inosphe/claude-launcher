@@ -846,6 +846,10 @@ def borrow_info(args: Sequence[str], cwd: Optional[str] = None) -> Optional[dict
     status = _git_out(top, "status", "--porcelain")
     if not head or not tree or status is None:
         return None
+    # The branch the request was made on (claunch-i5bqz.10): the pool pushes
+    # the head under this name, not under whatever the checkout holds by the
+    # time the request is lent. None when HEAD is detached.
+    branch = _git_out(top, "symbolic-ref", "-q", "--short", "HEAD") or None
     try:
         rel = here.relative_to(top).as_posix()
     except ValueError:
@@ -857,6 +861,7 @@ def borrow_info(args: Sequence[str], cwd: Optional[str] = None) -> Optional[dict
         "head": head,
         "tree": tree,
         "dirty": bool(status),
+        "branch": branch,
         "pytest_args": portable_args(args, here, top),
     }
 

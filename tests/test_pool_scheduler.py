@@ -14,11 +14,12 @@ import os
 import subprocess
 import time
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
 from claude_launcher import test_window
-from claude_launcher.daemon import pool_scheduler, window_borrow
+from claude_launcher.daemon import pool_baseline, pool_scheduler, window_borrow, worker_pool
 from claude_launcher.daemon import window as window_mod
 from claude_launcher.daemon.pool_scheduler import PoolScheduler
 from claude_launcher.daemon.window import WindowManager
@@ -80,6 +81,10 @@ class Rig:
                         push_protected=["master", "main"], **cfg)
         self.clock = Clock()
         self.top = str(repo_top.resolve())
+        #: other checkouts of the workspace (a session's worktree)
+        self.tops: tuple = ()
+        #: the workspace's registered path (workspaces.get), None when unregistered
+        self.registered: Optional[str] = None
         self.sched = self.scheduler()
 
     def scheduler(self) -> PoolScheduler:
@@ -89,13 +94,26 @@ class Rig:
             return out
 
         sched = PoolScheduler(self.window, self.pool, config=config, clock=self.clock,
-                              workspace_of=lambda top: "claunch" if top == self.top else None)
+                              workspace_of=lambda top: "claunch" if top in (self.top, *self.tops)
+                              else None,
+                              workspace_path=lambda name: self.registered if name == "claunch" else None)
         self.pool.on_done = sched.on_done
         self.pool.on_requeue = sched.on_requeue
         self.window.pool_router = sched
         return sched
 
-    def worker(self, name="w1", platform=LINUX, *, total=1, eligible=True):
+    def seed_baseline(self, platform, failures=None, workspace="claunch"):
+        """A ready baseline of ``platform`` (claunch-i5bqz.5), as if its run
+        had finished: the tests that would take no job before it."""
+        key = worker_pool.platform_key(platform)
+        store = self.sched.baselines
+        store.request(workspace, key, platform_info=dict(platform), toplevel=self.top,
+                      args=["tests"], by="test")
+        store.update_run(workspace, key, state="running", job_id="b-seed.1",
+                         commit="c" * 40, tree="t" * 40, branch="master")
+        return store.finish(workspace, key, failures=dict(failures or {}), worker="seed")
+
+    def worker(self, name="w1", platform=LINUX, *, total=1, eligible=True, baseline=True):
         wid = self.pool.register({"protocol": 1, "name": name, "platform": dict(platform),
                                   "version": "0.1", "workspaces": ["claunch"],
                                   "enroll_secret": SECRET})["worker_id"]
@@ -104,6 +122,8 @@ class Rig:
                                            "enroll_secret": SECRET})["token"]
         rec = self.pool.authenticate(f"Bearer {token}")
         self.beat(rec, total=total, eligible=eligible)
+        if baseline and self.sched.baselines.ready("claunch", worker_pool.platform_key(platform)) is None:
+            self.seed_baseline(platform)
         return rec
 
     def beat(self, rec, *, total=1, eligible=True):
@@ -461,6 +481,103 @@ def test_a_protected_branch_is_never_pushed(tmp_path, repo):
     assert _git(bare, "rev-parse", "refs/heads/master") == before
 
 
+
+def _refusal_of(tmp_path, clone, info_edit=None, after_ask=None):
+    seen = {}
+    real_note = WindowManager.pool_note
+
+    def note(self, gid, value):
+        seen.setdefault(gid, value)
+        return real_note(self, gid, value)
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        info = rig.info()
+        if info_edit is not None:
+            info_edit(info)
+        if after_ask is not None:
+            after_ask()
+        answer = await _sweep(rig, info)
+        await rig.sched.run_once()
+        return rig, answer["grant_id"]
+
+    WindowManager.pool_note = note
+    try:
+        rig, gid = asyncio.run(run())
+    finally:
+        WindowManager.pool_note = real_note
+    return rig, seen.get(gid) or {}
+
+
+def test_the_branch_is_recorded_when_the_request_is_made(tmp_path, repo):
+    """claunch-i5bqz.10: the checkout moving to another branch while the
+    request waits does not change the name the head is pushed under."""
+    clone, bare = repo
+    _git(clone, "switch", "-q", "-c", "s1-asked")
+    recorded = _commit(clone, "tests/test_asked.py", "a = 1\n")
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        info = rig.info()
+        assert info["branch"] == "s1-asked"
+        _git(clone, "switch", "-q", "-c", "s1-elsewhere")
+        await _sweep(rig, info)
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    job = asyncio.run(run())
+    assert job["ref"] == "s1-asked" and job["commit"] == recorded
+    assert _git(bare, "rev-parse", "refs/heads/s1-asked") == recorded
+    assert subprocess.run(["git", "-C", str(bare), "rev-parse", "--verify", "-q",
+                           "refs/heads/s1-elsewhere"], capture_output=True).returncode != 0
+
+
+def test_a_recorded_branch_that_dropped_the_head_runs_here(tmp_path, repo):
+    clone, bare = repo
+    _git(clone, "switch", "-q", "-c", "s1-reset")
+    base = _git(clone, "rev-parse", "HEAD")
+    _commit(clone, "tests/test_gone.py", "g = 1\n")
+    rig, note = _refusal_of(tmp_path, clone,
+                            after_ask=lambda: _git(clone, "reset", "-q", "--hard", base))
+    assert "s1-reset no longer contains it" in note.get("refused", ""), note
+    assert rig.pool.list_leases()["jobs"] == []
+    assert subprocess.run(["git", "-C", str(bare), "rev-parse", "--verify", "-q",
+                           "refs/heads/s1-reset"], capture_output=True).returncode != 0
+
+
+def test_a_request_from_a_detached_head_records_no_branch_and_runs_here(tmp_path, repo):
+    clone, _ = repo
+    _commit(clone, "tests/test_det.py", "d = 1\n")
+    _git(clone, "switch", "-q", "--detach", "HEAD")
+    recorded = {}
+    _, note = _refusal_of(tmp_path, clone, info_edit=lambda info: recorded.update(info))
+    assert recorded["branch"] is None
+    assert "HEAD is detached" in note.get("refused", ""), note
+
+
+def test_an_old_client_without_the_branch_field_reads_the_checkout(tmp_path, repo):
+    """A request from a client before claunch-i5bqz.10 carries no ``branch``:
+    the checkout's branch stands in, as before."""
+    clone, bare = repo
+    _git(clone, "switch", "-q", "-c", "s1-old")
+    recorded = _commit(clone, "tests/test_old.py", "o = 1\n")
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        info = rig.info()
+        info.pop("branch")
+        await _sweep(rig, info)
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    job = asyncio.run(run())
+    assert job["ref"] == "s1-old"
+    assert _git(bare, "rev-parse", "refs/heads/s1-old") == recorded
+
+
 # ---- giving back: the window queue's own place, and the attempt cap ---------- #
 
 def test_a_silent_lease_returns_the_request_to_its_place_then_it_runs_here(tmp_path, repo):
@@ -752,3 +869,444 @@ def test_a_worker_whose_policy_says_no_or_without_budget_takes_nothing(tmp_path,
 
     a, b, c = asyncio.run(run())
     assert a["granted"] is True and b.get("borrowed") and c.get("borrowed") is None
+
+
+# ---- per-platform baselines (claunch-i5bqz.5) -------------------------------- #
+
+def _junit(failed=(), errors=(), passed=()) -> str:
+    """A junit report as pytest (xunit2) writes it: classname is the dotted
+    module path, then the classes."""
+    def case(nodeid, child=""):
+        path, _, rest = nodeid.partition("::")
+        parts = rest.split("::")
+        classname = ".".join([path[:-3].replace("/", "."), *parts[:-1]])
+        return f'<testcase classname="{classname}" name="{parts[-1]}">{child}</testcase>'
+    cases = [case(n, '<failure message="x"/>') for n in failed]
+    cases += [case(n, '<error message="x"/>') for n in errors]
+    cases += [case(n) for n in passed]
+    return f'<testsuites><testsuite name="pytest">{"".join(cases)}</testsuite></testsuites>'
+
+
+def _failing_result(rig, rec, lease, failed=(), errors=(), passed=("tests/test_ok.py::test_ok",),
+                    platform=LINUX, code=1, outcome=None, output=None, junit=True, counts=None):
+    n_bad = len(failed) + len(errors)
+    outcome = outcome or ("failed" if n_bad else "passed")
+    parts = [f"{len(failed)} failed" if failed else "", f"{len(passed)} passed",
+             f"{len(errors)} errors" if errors else ""]
+    summary = ", ".join(p for p in parts if p) + " in 1.0s"
+    body = {"protocol": 1, "outcome": outcome, "exit_code": code, "platform": platform,
+            "commit": lease["job"]["commit"], "tree": lease["job"]["tree"], "duration": 1.0,
+            "counts": counts or {"passed": len(passed), "failed": len(failed),
+                                 "errors": len(errors), "skipped": 0},
+            "output_tail": output if output is not None else
+            "".join(f"FAILED {n} - x\n" for n in failed) + summary + "\n",
+            "junit": _junit(failed, errors, passed) if junit else None,
+            "origin": lease["job"]["origin"]}
+    return rig.pool.result(rec, lease["lease_id"], body)
+
+
+def test_junit_testcases_become_pytest_node_ids():
+    report = _junit(failed=["tests/test_a.py::TestX::test_one"], errors=["tests/sub/test_b.py::test_two"],
+                    passed=["tests/test_a.py::test_three"])
+    parsed = pool_baseline.parse_junit(report)
+    assert parsed["failed"] == {"tests/test_a.py::TestX::test_one": "failure",
+                                "tests/sub/test_b.py::test_two": "error"}
+    assert parsed["passed"] == ["tests/test_a.py::test_three"]
+    collection = '<testsuite><testcase classname="" name="tests.test_broken"><error/></testcase></testsuite>'
+    assert pool_baseline.parse_junit(collection)["failed"] == {"tests/test_broken.py": "error"}
+    assert pool_baseline.parse_junit("<not xml") is None and pool_baseline.parse_junit(None) is None
+
+
+def test_xunit1_testcases_name_their_file():
+    """``claunch worker`` runs ``junit_family=xunit1`` (worker_lease), which
+    names each testcase's file. These rows are pytest 8's own xunit1 output for
+    the node ids its FAILED/ERROR lines printed; the module path comes from
+    ``file``, so a parameter id with a dot and a lower-case class keep their
+    places."""
+    rows = [("tests.sub.test_b", "test_two", "tests/sub/test_b.py", "<error/>"),
+            ("tests.sub.test_b", "test_p[a.b]", "tests/sub/test_b.py", "<failure/>"),
+            ("tests.sub.test_b", "test_p[c]", "tests/sub/test_b.py", ""),
+            ("tests.test_a.TestX", "test_one", "tests/test_a.py", "<failure/>"),
+            ("tests.test_a.lower_case", "test_q", "tests/test_a.py", "<failure/>"),
+            ("tests.test_a", "test_three", "tests/test_a.py", ""),
+            ("", "tests.test_broken", "tests/test_broken.py", "<error/>")]
+    report = "<testsuites><testsuite>" + "".join(
+        f'<testcase classname="{c}" name="{n}" file="{f}">{k}</testcase>' for c, n, f, k in rows
+    ) + "</testsuite></testsuites>"
+    parsed = pool_baseline.parse_junit(report)
+    assert parsed["failed"] == {"tests/sub/test_b.py::test_two": "error",
+                                "tests/sub/test_b.py::test_p[a.b]": "failure",
+                                "tests/test_a.py::TestX::test_one": "failure",
+                                "tests/test_a.py::lower_case::test_q": "failure",
+                                "tests/test_broken.py": "error"}
+    assert parsed["passed"] == ["tests/sub/test_b.py::test_p[c]", "tests/test_a.py::test_three"]
+
+
+def test_the_first_sweep_of_a_new_platform_asks_for_its_baseline(tmp_path, repo):
+    """No baseline: the sweep runs here, and the platform's baseline is
+    offered at the remote's default branch, pinned to that platform."""
+    clone, _ = repo
+    tip = _git(clone, "rev-parse", "refs/remotes/origin/master")
+    _git(clone, "switch", "-q", "-c", "s1-work")
+    _commit(clone, "tests/test_w.py", "w = 1\n")
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker(platform=LINUX, baseline=False)
+        answer = await _sweep(rig, rig.info(("tests", "-q", "-m", "not browser")))
+        # Before its baseline the platform takes no job: the sweep runs here.
+        assert answer["granted"] is True and not answer.get("borrowed")
+        await rig.sched.run_once()
+        doc = rig.sched.baselines.get("claunch", "linux-wsl-py3.12")
+        lease = await _claim(rig, rec)
+        return rig, doc, lease["job"]
+
+    rig, doc, job = asyncio.run(run())
+    assert doc["run"]["state"] == "running" and doc["ready"] is None
+    assert doc["run"]["branch"] == "master" and doc["run"]["commit"] == tip
+    assert job["job_id"] == doc["run"]["job_id"] and job["commit"] == tip and job["ref"] == "master"
+    assert job["args"] == ["tests", "-q", "-m", "not browser"]
+    assert job["require_platform"] == {"os": "linux", "wsl": True, "python": "3.12.4"}
+    assert job["origin"]["by"] == pool_baseline.ORIGIN_BY
+    assert rig.sched.baselines.path("claunch", "linux-wsl-py3.12").parent.parent == \
+        tmp_path / "pool" / "baselines"
+
+
+def test_a_shard_asks_for_a_baseline_of_the_whole_suite():
+    info = {"pytest_args": ["@/scratch/shard-0.txt", "-q", "-m", "not browser"],
+            "files": ["tests/test_a.py"]}
+    assert PoolScheduler.baseline_args(info) == ["-q", "-m", "not browser"]
+
+
+def test_a_baseline_result_becomes_the_known_failure_list_and_opens_the_platform(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker(platform=LINUX, baseline=False)
+        await _sweep(rig)
+        await rig.sched.run_once()
+        # Waiting for its baseline, the platform takes no sweep (and the
+        # queued baseline job holds its one lease).
+        assert rig.sched.capacity("claunch") <= 0
+        assert not rig.sched._baseline_ready("claunch", rec)
+        lease = await _claim(rig, rec)
+        _failing_result(rig, rec, lease, failed=["tests/test_ok.py::test_unix"],
+                        errors=["tests/test_ok.py::test_tmp"])
+        await rig.sched.run_once()
+        doc = rig.sched.baselines.get("claunch", "linux-wsl-py3.12")
+        answer = await _sweep(rig)
+        return rig, doc, answer
+
+    rig, doc, answer = asyncio.run(run())
+    assert doc["run"] is None and doc["ready"]["failures"] == {
+        "tests/test_ok.py::test_unix": "failure", "tests/test_ok.py::test_tmp": "error"}
+    assert doc["ready"]["worker"] == "w1" and doc["history"][-1]["state"] == "ready"
+    assert rig.pool.pending_results() == []
+    # Ready: the next sweep is lent to it.
+    assert answer["borrowed"]["machine"] == "pool"
+
+
+async def _lent_sweep(rig, rec):
+    answer = await _sweep(rig)
+    assert answer["borrowed"], answer
+    await rig.sched.run_once()
+    return answer["grant_id"], await _claim(rig, rec)
+
+
+def test_known_failures_are_taken_out_of_the_verdict(tmp_path, repo):
+    clone, _ = repo
+    known = ["tests/test_ok.py::test_unix", "tests/test_ok.py::test_tmp"]
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.seed_baseline(LINUX, {known[0]: "failure", known[1]: "error"})
+        rec = rig.worker(platform=LINUX)
+        gid, lease = await _lent_sweep(rig, rec)
+        _failing_result(rig, rec, lease, failed=[known[0]], errors=[known[1]])
+        await rig.sched.run_once()
+        return (await rig.window.await_entry(gid, wait=1))["remote"]
+
+    remote = asyncio.run(run())
+    assert remote["exit_code"] == 0 and remote["window_result"]["outcome"] == "passed"
+    base = remote["pool"]["baseline"]
+    assert base["excluded"] == sorted(known) and base["counted"] == [] and base["skipped"] is None
+    assert base["all_failures"] == sorted(known) and base["raw_exit_code"] == 1
+    assert base["key"] == "claunch/linux-wsl-py3.12" and base["commit"] == "c" * 40
+    # The output still names every failure.
+    assert "FAILED tests/test_ok.py::test_unix" in remote["output"]
+
+
+def test_a_failure_not_on_the_list_is_counted(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.seed_baseline(LINUX, {"tests/test_ok.py::test_unix": "failure"})
+        rec = rig.worker(platform=LINUX)
+        gid, lease = await _lent_sweep(rig, rec)
+        _failing_result(rig, rec, lease,
+                        failed=["tests/test_ok.py::test_unix", "tests/test_ok.py::test_new"])
+        await rig.sched.run_once()
+        return (await rig.window.await_entry(gid, wait=1))["remote"]
+
+    remote = asyncio.run(run())
+    assert remote["exit_code"] == 1 and remote["window_result"]["outcome"] == "failed"
+    assert remote["pool"]["baseline"]["excluded"] == ["tests/test_ok.py::test_unix"]
+    assert remote["pool"]["baseline"]["counted"] == ["tests/test_ok.py::test_new"]
+
+
+@pytest.mark.parametrize("case, why", [
+    ({"code": 2, "outcome": "failed"}, "exit 2"),
+    ({"code": 1, "outcome": "timeout"}, "not a test failure"),
+    ({"junit": False}, "no junit report"),
+    ({"counts": {"passed": 1, "failed": 2, "errors": 0}}, "the worker counted 2"),
+    ({"output": "truncated, no summary line\n"}, "the output's summary None"),
+])
+def test_no_exclusion_unless_every_count_agrees(tmp_path, repo, case, why):
+    clone, _ = repo
+    known = "tests/test_ok.py::test_unix"
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.seed_baseline(LINUX, {known: "failure"})
+        rec = rig.worker(platform=LINUX)
+        gid, lease = await _lent_sweep(rig, rec)
+        _failing_result(rig, rec, lease, failed=[known], **case)
+        await rig.sched.run_once()
+        return (await rig.window.await_entry(gid, wait=1))["remote"]
+
+    remote = asyncio.run(run())
+    assert remote["exit_code"] == case.get("code", 1)
+    assert remote["pool"]["baseline"]["excluded"] == []
+    assert why in remote["pool"]["baseline"]["skipped"]
+
+
+def test_a_targeted_run_keeps_every_failure(tmp_path, repo):
+    clone, _ = repo
+    known = "tests/test_ok.py::test_unix"
+
+    async def run():
+        rig = Rig(tmp_path, clone, targeted_after=120.0)
+        rig.seed_baseline(LINUX, {known: "failure"})
+        rec = rig.worker(platform=LINUX)
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
+        waiter, gid = await _queued_targeted(rig)
+        rig.clock.offset = 121.0
+        await rig.sched.run_once()
+        lease = await _claim(rig, rec)
+        assert lease["job"]["kind"] == "targeted"
+        _failing_result(rig, rec, lease, failed=[known])
+        await asyncio.wait_for(waiter, 5)
+        return (await rig.window.await_entry(gid, wait=1))["remote"]
+
+    remote = asyncio.run(run())
+    assert remote["exit_code"] == 1
+    assert remote["pool"]["baseline"]["skipped"] == "a targeted run keeps every failure"
+
+
+def test_a_listed_test_that_passes_is_marked_now_passing(tmp_path, repo):
+    clone, _ = repo
+    known = "tests/test_ok.py::test_ok"
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.seed_baseline(LINUX, {known: "failure", "tests/test_ok.py::test_unix": "failure"})
+        rec = rig.worker(platform=LINUX)
+        gid, lease = await _lent_sweep(rig, rec)
+        _failing_result(rig, rec, lease, failed=["tests/test_ok.py::test_unix"], passed=[known])
+        await rig.sched.run_once()
+        return rig, lease["job"]["commit"]
+
+    rig, commit = asyncio.run(run())
+    ready = rig.sched.baselines.ready("claunch", "linux-wsl-py3.12")
+    assert ready["now_passing"] == {known: {"commit": commit, "at": ready["now_passing"][known]["at"],
+                                            "worker": "w1"}}
+    # It stays on the list until a person runs the baseline again.
+    assert known in ready["failures"]
+
+
+def test_a_baseline_that_cannot_run_is_retried_then_failed(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, max_attempts=2)
+        rec = rig.worker(platform=LINUX, baseline=False)
+        await _sweep(rig)
+        await rig.sched.run_once()
+        for _ in range(2):
+            lease = await _claim(rig, rec)
+            assert lease is not None and lease["job"]["origin"]["by"] == pool_baseline.ORIGIN_BY
+            _failing_result(rig, rec, lease, code=2, outcome="failed",
+                            failed=["tests/test_ok.py::test_x"], output="Interrupted\n")
+            await rig.sched.run_once()
+        return rig
+
+    rig = asyncio.run(run())
+    doc = rig.sched.baselines.get("claunch", "linux-wsl-py3.12")
+    assert doc["ready"] is None and doc["run"]["state"] == "failed"
+    assert "exit 2" in doc["run"]["reason"] and doc["run"]["attempts"] == 2
+    # No new run starts by itself: a person asks for it.
+    assert rig.sched.capacity("claunch") == 0
+    assert rig.pool.list_leases()["jobs"] == [] or all(
+        j["state"] != "queued" for j in rig.pool.list_leases()["jobs"])
+
+
+def test_the_default_branch_follows_the_remote_head_then_the_protected_list(tmp_path, repo):
+    clone, _ = repo
+    rig = Rig(tmp_path, clone)
+    tip = _git(clone, "rev-parse", "refs/remotes/origin/master")
+    _git(clone, "remote", "set-head", "origin", "master")
+    assert rig.sched.default_branch(rig.top) == ("master", tip)
+    _git(clone, "remote", "set-head", "origin", "-d")
+    assert rig.sched.default_branch(rig.top) == ("master", tip)
+    rig.cfg["push_protected"] = ["trunk"]
+    assert rig.sched.default_branch(rig.top) == (None, None)
+
+
+def test_a_person_runs_a_baseline_again_and_the_old_list_stays_in_use(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.seed_baseline(LINUX, {"tests/test_ok.py::test_unix": "failure"})
+        rec = rig.worker(platform=LINUX)
+        doc = rig.sched.request_baseline("claunch", "linux-wsl-py3.12", by="user:cli")
+        assert rig.sched.request_baseline("claunch", "linux-wsl-py3.12", by="user:cli") is None
+        with pytest.raises(KeyError):
+            rig.sched.request_baseline("claunch", "darwin-py3.11", by="user:cli")
+        await rig.sched.run_once()
+        # The old list is in use while the new run waits: the platform
+        # stays open, and the jobs offered do not exclude its worker.
+        assert rig.sched._baseline_ready("claunch", rec)
+        entry = {"grant_id": "g-x", "borrow_info": rig.info()}
+        assert "exclude_workers" not in rig.sched.job_for(entry, 1, "master")
+        lease = await _claim(rig, rec)
+        assert lease["job"]["origin"]["by"] == pool_baseline.ORIGIN_BY
+        view = pool_baseline.view(rig.sched.baselines.get("claunch", "linux-wsl-py3.12"))
+        _failing_result(rig, rec, lease)
+        await rig.sched.run_once()
+        return rig, doc, view
+
+    rig, doc, view = asyncio.run(run())
+    assert doc["run"]["state"] == "requested" and doc["run"]["args"] == ["tests"]
+    assert view["state"] == "ready" and view["rerun"]["state"] == "running"
+    assert view["failures"] == [{"nodeid": "tests/test_ok.py::test_unix", "kind": "failure"}]
+    ready = rig.sched.baselines.ready("claunch", "linux-wsl-py3.12")
+    assert ready["failures"] == {} and ready["by"] == "user:cli"
+
+
+def test_http_baselines_list_and_rerun_refuses_a_session(tmp_path, repo):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import actors
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    clone, _ = repo
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        rig = Rig(tmp_path, clone)
+        rig.seed_baseline(LINUX, {"tests/test_ok.py::test_unix": "failure"})
+        app["pool_scheduler"] = rig.sched
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        person = {"Authorization": "Bearer secret"}
+        agent = {**person, actors.HEADER: "agent:s1"}
+        try:
+            listed = await (await client.get("/api/pool/baselines", headers=person)).json()
+            url = "/api/pool/baselines/claunch/linux-wsl-py3.12/rerun"
+            refused = await client.post(url, headers=agent)
+            refused_body = await refused.json()
+            ok = await client.post(url, headers=person)
+            ok_body = await ok.json()
+            again = await client.post(url, headers=person)
+            unknown = await client.post("/api/pool/baselines/claunch/darwin-py3.11/rerun",
+                                        headers=person)
+            return (listed, refused.status, refused_body, ok.status, ok_body,
+                    again.status, (await again.json())["code"],
+                    unknown.status, (await unknown.json())["code"])
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    (listed, refused, refused_body, ok, ok_body, again, again_code,
+     unknown, unknown_code) = asyncio.run(run())
+    [item] = listed["baselines"]
+    assert item["workspace"] == "claunch" and item["platform"] == "linux-wsl-py3.12"
+    assert item["state"] == "ready" and item["failures"][0]["nodeid"] == "tests/test_ok.py::test_unix"
+    assert item["rerun"] is None and "behind" in item
+    assert refused == 403 and refused_body["code"] == "agent_refused"
+    assert ok == 202 and ok_body["baseline"]["rerun"]["state"] == "requested"
+    assert again == 409 and again_code == "already_running"
+    assert unknown == 404 and unknown_code == "unknown_baseline"
+
+
+def test_a_worker_of_a_platform_without_a_baseline_takes_no_sweep(tmp_path, repo):
+    """d-pre: next to a worker that may take it, the job offered excludes
+    the worker whose platform's baseline is not ready."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        ready = rig.worker("w1", platform=LINUX)
+        fresh = rig.worker("w2", platform=WINDOWS, baseline=False)
+        gid, lease = await _lent_sweep(rig, ready)
+        return rig, fresh, lease["job"]
+
+    rig, fresh, job = asyncio.run(run())
+    assert job["origin"]["by"] == pool_scheduler.ORIGIN_BY
+    assert rig.pool.jobs[job["job_id"]]["exclude_workers"] == [fresh["worker_id"]]
+    # Its baseline was asked for by that sweep, for exactly that platform:
+    # a non-WSL key says wsl false, so no WSL worker takes it.
+    run = rig.sched.baselines.get("claunch", "windows-py3.12")["run"]
+    assert run["state"] == "running"
+    baseline_job = rig.pool.jobs[run["job_id"]]
+    assert baseline_job["require_platform"] == {"os": "windows", "wsl": False, "python": "3.12.4"}
+    assert not worker_pool.platform_matches(dict(WINDOWS, wsl=True), baseline_job["require_platform"])
+
+
+
+def test_a_baseline_outlives_the_worktree_that_asked_for_it(tmp_path, repo):
+    """R1: the request that asks for a baseline comes from a session's
+    worktree, removed when the session ends. Its rerun and its ``behind``
+    read the workspace's registered checkout."""
+    clone, _ = repo
+    tip = _git(clone, "rev-parse", "refs/remotes/origin/master")
+    tree = tmp_path / "wt"
+    _git(clone, "worktree", "add", "-q", "-b", "s1-wt", str(tree))
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.tops = (str(tree.resolve()),)
+        rig.registered = rig.top
+        rec = rig.worker(platform=LINUX, baseline=False)
+        await _sweep(rig, test_window.borrow_info(["tests", "-q"], cwd=str(tree)))
+        await rig.sched.run_once()
+        lease = await _claim(rig, rec)
+        _failing_result(rig, rec, lease)
+        await rig.sched.run_once()
+        doc = rig.sched.baselines.get("claunch", "linux-wsl-py3.12")
+        assert doc["toplevel"] == str(tree.resolve()) and doc["ready"] is not None
+        _git(clone, "worktree", "remove", "--force", str(tree))
+        assert not tree.exists()
+        behind = rig.sched.behind(doc)
+        rig.sched.request_baseline("claunch", "linux-wsl-py3.12", by="user:cli")
+        await rig.sched.run_once()
+        again = rig.sched.baselines.get("claunch", "linux-wsl-py3.12")
+        # Neither the registered checkout nor the worktree: failed, and says so.
+        rig.registered = None
+        rig.sched.baselines.update_run("claunch", "linux-wsl-py3.12", state="requested",
+                                       job_id=None)
+        await rig.sched.run_once()
+        lost = rig.sched.baselines.get("claunch", "linux-wsl-py3.12")
+        return behind, again, lost
+
+    behind, again, lost = asyncio.run(run())
+    assert behind == {"tip": tip, "commits": 0, "seconds": behind["seconds"]}
+    assert again["run"]["state"] == "running" and again["run"]["commit"] == tip
+    assert lost["run"]["state"] == "failed" and "no checkout of claunch" in lost["run"]["reason"]
+    # The ready list stays in use through a failed rerun.
+    assert lost["ready"] is not None

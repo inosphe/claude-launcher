@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
 from .. import atomic, store, workspaces
-from . import worker_pool
+from . import pool_baseline, worker_pool
 
 log = logging.getLogger("claunch.daemon.pool_scheduler")
 
@@ -126,6 +126,11 @@ def _workspace_of(toplevel: str) -> Optional[str]:
     return ws.name if ws is not None else None
 
 
+def _workspace_path(name: str) -> Optional[str]:
+    ws = workspaces.get(name)
+    return ws.path if ws is not None else None
+
+
 class Refused(Exception):
     """This request cannot go to the pool; it runs here, for this reason."""
 
@@ -154,12 +159,15 @@ class PoolScheduler:
                  config: Optional[Callable[[], dict]] = None,
                  clock: Callable[[], float] = time.time,
                  workspace_of: Callable[[str], Optional[str]] = _workspace_of,
-                 instance: Optional[str] = None) -> None:
+                 workspace_path: Callable[[str], Optional[str]] = _workspace_path,
+                 instance: Optional[str] = None,
+                 baselines: Optional[pool_baseline.BaselineStore] = None) -> None:
         self.window = window
         self.pool = pool
         self.config = config or settings
         self.clock = clock
         self.workspace_of = workspace_of
+        self.workspace_path = workspace_path
         self.instance = getattr(window, "_instance", "") if instance is None else instance
         self.state_path = Path(state_path) if state_path is not None \
             else Path(pool.path).parent / "scheduler.json"
@@ -172,6 +180,12 @@ class PoolScheduler:
         self.released_by: Dict[str, List[str]] = {}
         #: grant_id -> workspace, from wants() to the lent() that follows it
         self._wanted: Dict[str, Optional[str]] = {}
+        #: per-platform known failures (claunch-i5bqz.5, daemon/pool_baseline.py)
+        self.baselines = baselines if baselines is not None else pool_baseline.BaselineStore(
+            Path(pool.path).parent / "baselines", clock=clock)
+        #: (workspace, platform key) -> what a baseline of it runs, from the
+        #: sweep or shard request that asked for one (wants/_pass to _baseline_pass)
+        self._demand: Dict[tuple, dict] = {}
         self._wake: Optional[asyncio.Event] = None
         self._busy: Optional[asyncio.Lock] = None
         self._load()
@@ -263,6 +277,8 @@ class PoolScheduler:
                 continue
             if not worker_pool.platform_matches(rec.get("platform") or {}, required):
                 continue
+            if not self._baseline_ready(workspace, rec):
+                continue  # its platform's baseline is not ready (claunch-i5bqz.5)
             total = int(((rec.get("budget") or {}).get("total")) or 1)
             busy = sum(1 for lease in self.pool.leases.values()
                        if lease["worker_id"] == rec["worker_id"] and lease["state"] == "active")
@@ -287,6 +303,7 @@ class PoolScheduler:
         shard a worker can take now (worker first); never a targeted run."""
         if not self.active() or entry.get("cls") != "sweep":
             return None
+        self._note_demand(entry)
         if not self._can_take(entry):
             return None
         # lent() follows with the token (window.acquire, no await between).
@@ -319,6 +336,9 @@ class PoolScheduler:
     def on_requeue(self, job: dict) -> None:
         """A lease ended without a result: the request goes back to its place
         in the window queue (not the registry's)."""
+        if (job.get("origin") or {}).get("by") == pool_baseline.ORIGIN_BY:
+            self._baseline_retry(job, "its lease ended without a result")
+            return
         if not self.ours(job):
             return
         gid, loan = self._loan_of(job)
@@ -338,6 +358,9 @@ class PoolScheduler:
         self._deliver(job)
 
     def _deliver(self, job: dict) -> None:
+        if (job.get("origin") or {}).get("by") == pool_baseline.ORIGIN_BY:
+            self._deliver_baseline(job)
+            return
         if not self.ours(job):
             return
         job_id = job["job_id"]
@@ -355,6 +378,7 @@ class PoolScheduler:
             self.pool.ack(job_id)
             return
         remote = self.remote_result(job, body)
+        self._judge(job, body, remote)
         verdict = self.window.borrow_result(gid, loan["token"], remote)
         if verdict == "unkept":
             return  # the window could not write it; pending_results again next tick
@@ -443,7 +467,15 @@ class PoolScheduler:
         remote = cfg["push_remote"]
         if _out(top, "remote", "get-url", remote) is None:
             raise Refused(f"the repository has no remote {remote!r}")
-        branch = _out(top, "symbolic-ref", "-q", "--short", "HEAD") or None
+        # The branch recorded when the request was made (claunch-i5bqz.10);
+        # a client from before the field leaves it out, and then the
+        # checkout's current branch stands in.
+        if "branch" in info:
+            branch = str(info["branch"]) if info["branch"] else None
+        else:
+            branch = _out(top, "symbolic-ref", "-q", "--short", "HEAD") or None
+        moved = branch is not None and _git(
+            top, "merge-base", "--is-ancestor", head, f"refs/heads/{branch}").returncode != 0
         listed = _out(top, "for-each-ref", "--contains", head, "--format=%(refname)",
                       f"refs/remotes/{remote}/") or ""
         prefix = f"refs/remotes/{remote}/"
@@ -453,6 +485,10 @@ class PoolScheduler:
             return {"ref": branch if branch in on_remote else on_remote[0], "pushed": None}
         if branch is None:
             raise Refused(f"{head[:12]} is on no remote and HEAD is detached: no branch to push")
+        if moved:
+            # The branch went on without this commit (a reset, another line):
+            # pushing ``head`` under its name would move it back.
+            raise Refused(f"{head[:12]} is on no remote and {branch} no longer contains it")
         if branch in cfg["push_protected"]:
             raise Refused(f"{head[:12]} is on no remote and {branch} is a protected branch")
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
@@ -490,9 +526,227 @@ class PoolScheduler:
             job["shard"] = dict(info["shard"])
         if required:
             job["require_platform"] = dict(required)
-        if self.released_by.get(entry["grant_id"]):
-            job["exclude_workers"] = list(self.released_by[entry["grant_id"]])
+        exclude = list(self.released_by.get(entry["grant_id"]) or [])
+        # A worker whose platform has no ready baseline for this workspace
+        # takes no job of it (claunch-i5bqz.5, d-pre).
+        exclude += [wid for wid, rec in self.pool.workers.items()
+                    if rec.get("status") == "approved" and wid not in exclude
+                    and job["workspace"] in (rec.get("workspaces") or [])
+                    and not self._baseline_ready(job["workspace"], rec)]
+        if exclude:
+            job["exclude_workers"] = exclude
         return job
+
+    # ---- per-platform baselines (claunch-i5bqz.5) ------------------------ #
+
+    @staticmethod
+    def _key(rec: dict) -> str:
+        return worker_pool.platform_key(rec.get("platform") or {})
+
+    def _baseline_ready(self, workspace: str, rec: dict) -> bool:
+        return self.baselines.ready(workspace, self._key(rec)) is not None
+
+    @staticmethod
+    def baseline_args(info: dict) -> List[str]:
+        """What a baseline asked for by this request runs: its arguments
+        without the ``@file`` that names a shard's files, so a shard asks
+        for the whole suite (pytest's configured ``testpaths``)."""
+        return [str(a) for a in info.get("pytest_args") or [] if not str(a).startswith("@")]
+
+    def _note_demand(self, entry: dict) -> None:
+        """A sweep or shard request a worker of a platform without a
+        baseline for its workspace could take: ask for that baseline."""
+        if self.ineligible(entry) is not None:
+            return
+        info = entry["borrow_info"]
+        workspace = self.workspace_of(str(info["toplevel"]))
+        if workspace is None:
+            return
+        required = self.config()["require_platform"] or None
+        for rec in self.pool.workers.values():
+            if rec.get("status") != "approved" or self.pool.liveness(rec) != "online":
+                continue
+            if workspace not in (rec.get("workspaces") or []):
+                continue
+            if not worker_pool.platform_matches(rec.get("platform") or {}, required):
+                continue
+            key = self._key(rec)
+            if (workspace, key) in self._demand or self.baselines.get(workspace, key) is not None:
+                continue
+            self._demand[(workspace, key)] = {
+                "platform_info": dict(rec.get("platform") or {}),
+                "toplevel": str(info["toplevel"]), "args": self.baseline_args(info),
+                "by": f"demand:{entry.get('grant_id')}"}
+
+    def request_baseline(self, workspace: str, key: str, *, by: str) -> Optional[dict]:
+        """A person's new baseline for a pair the store knows: the document,
+        or None when a run is already open. Raises KeyError for an unknown pair."""
+        doc = self.baselines.get(workspace, key)
+        if doc is None:
+            raise KeyError(f"{workspace}/{key}")
+        last = doc.get("ready") or doc.get("run") or {}
+        return self.baselines.request(workspace, key, platform_info=doc.get("platform_info") or {},
+                                      toplevel=doc.get("toplevel") or "",
+                                      args=last.get("args") or [], by=by)
+
+    def default_branch(self, top: str) -> "tuple[Optional[str], Optional[str]]":
+        """The remote's default branch and its tip in the checkout ``top``:
+        ``refs/remotes/<remote>/HEAD``, else the first ``pool_push_protected``
+        branch the remote has. Blocking (git)."""
+        cfg = self.config()
+        remote = cfg["push_remote"]
+        target = _out(top, "symbolic-ref", "-q", f"refs/remotes/{remote}/HEAD") or ""
+        names = [target.rsplit("/", 1)[-1]] if target.startswith(f"refs/remotes/{remote}/") else []
+        names += [b for b in cfg["push_protected"] if b not in names]
+        for name in names:
+            tip = _out(top, "rev-parse", "--verify", "-q", f"refs/remotes/{remote}/{name}^{{commit}}")
+            if tip:
+                return name, tip
+        return None, None
+
+    def checkout_of(self, doc: dict) -> Optional[str]:
+        """Where a baseline's git calls run: the workspace's registered
+        checkout, else the checkout of the request that asked for it. That
+        one is often a session's worktree, gone once the session ends."""
+        for top in (self.workspace_path(str(doc.get("workspace") or "")), doc.get("toplevel")):
+            if top and Path(top).is_dir():
+                return str(top)
+        return None
+
+    def behind(self, doc: dict) -> Optional[dict]:
+        """How far the baseline's commit is behind its branch's tip, as this
+        checkout's remote-tracking ref knows it. Blocking (git)."""
+        ready = doc.get("ready") or {}
+        top, commit, branch = self.checkout_of(doc), ready.get("commit"), ready.get("branch")
+        if not (top and commit and branch):
+            return None
+        tip = _out(str(top), "rev-parse", "--verify", "-q",
+                   f"refs/remotes/{self.config()['push_remote']}/{branch}^{{commit}}")
+        if not tip:
+            return None
+        count = _out(str(top), "rev-list", "--count", f"{commit}..{tip}")
+        finished = _ts(ready.get("finished_at"))
+        return {"tip": tip, "commits": int(count) if count and count.isdigit() else None,
+                "seconds": None if finished is None else round(self.clock() - finished)}
+
+    def _baseline_job_id(self, workspace: str, key: str, attempt: int) -> str:
+        import hashlib
+
+        digest = hashlib.sha256(f"{workspace}/{key}".encode("utf-8")).hexdigest()[:10]
+        return f"b-{digest}-{int(self.clock())}.{attempt}"
+
+    async def _baseline_pass(self) -> None:
+        for (workspace, key), want in list(self._demand.items()):
+            self._demand.pop((workspace, key), None)
+            if self.baselines.request(workspace, key, platform_info=want["platform_info"],
+                                      toplevel=want["toplevel"], args=want["args"],
+                                      by=want["by"]) is not None:
+                log.info("pool scheduler: baseline of %s on %s asked for (%s)",
+                         workspace, key, want["by"])
+        for doc in self.baselines.all():
+            run = doc.get("run") or {}
+            if run.get("state") != "requested":
+                continue
+            workspace, key = doc["workspace"], doc["platform"]
+            top = self.checkout_of(doc)
+            if top is None:
+                self.baselines.fail(workspace, key, (
+                    f"no checkout of {workspace} to read its default branch from: neither its "
+                    f"registered path nor {doc.get('toplevel') or '?'} exists"))
+                continue
+            branch, tip = await asyncio.to_thread(self.default_branch, top)
+            if tip is None:
+                self.baselines.fail(workspace, key, (
+                    f"no default branch of {self.config()['push_remote']!r} in {top}: "
+                    "neither its HEAD nor a pool_push_protected branch"))
+                continue
+            tree = await asyncio.to_thread(_out, top, "rev-parse", f"{tip}^{{tree}}")
+            attempt = int(run.get("attempts") or 0) + 1
+            info = doc.get("platform_info") or {}
+            job = {"job_id": self._baseline_job_id(workspace, key, attempt), "kind": "sweep",
+                   "workspace": workspace, "commit": tip, "tree": tree or "", "ref": branch,
+                   "args": list(run.get("args") or []),
+                   # ``wsl`` always: a non-WSL key must not go to a WSL worker.
+                   "require_platform": {"os": info.get("os") or "", "wsl": bool(info.get("wsl")),
+                                        "python": info.get("python") or ""},
+                   "origin": {"by": pool_baseline.ORIGIN_BY, "workspace": workspace,
+                              "platform": key, "attempt": attempt}}
+            try:
+                job_id = self.pool.offer(job)
+            except ValueError as exc:
+                self.baselines.fail(workspace, key, f"the registry refused the job: {exc}")
+                continue
+            self.baselines.update_run(workspace, key, state="running", job_id=job_id,
+                                      attempts=attempt, branch=branch, commit=tip, tree=tree)
+            log.info("pool scheduler: baseline of %s on %s offered at %s/%s %s",
+                     workspace, key, self.config()["push_remote"], branch, tip[:12])
+
+    def _baseline_of(self, job: dict) -> "tuple[str, str, Optional[dict]]":
+        origin = job.get("origin") or {}
+        workspace, key = str(origin.get("workspace") or ""), str(origin.get("platform") or "")
+        doc = self.baselines.get(workspace, key)
+        run = (doc or {}).get("run") or {}
+        return workspace, key, run if run.get("job_id") == job.get("job_id") else None
+
+    def _baseline_retry(self, job: dict, reason: str) -> None:
+        workspace, key, run = self._baseline_of(job)
+        if run is None:
+            self.pool.withdraw(job["job_id"])
+            return
+        if int(run.get("attempts") or 0) >= self.config()["max_attempts"]:
+            self.baselines.fail(workspace, key, f"{reason} ({run.get('attempts')} attempt(s))")
+        else:
+            self.baselines.update_run(workspace, key, state="requested", job_id=None,
+                                      reason=reason)
+        log.info("pool scheduler: baseline of %s on %s: %s", workspace, key, reason)
+
+    def _deliver_baseline(self, job: dict) -> None:
+        job_id = job["job_id"]
+        body = self.pool.result_body(job_id)
+        workspace, key, run = self._baseline_of(job)
+        if run is None:
+            self.pool.ack(job_id)  # superseded: nobody waits for it
+            return
+        parsed = pool_baseline.parse_junit((body or {}).get("junit"))
+        code = (body or {}).get("exit_code")
+        worker = (body or {}).get("worker") or "?"
+        if body is None or body.get("outcome") not in ("passed", "failed") \
+                or code not in pool_baseline.USABLE_EXITS:
+            tail = str((body or {}).get("output_tail") or "")[-200:].strip()
+            self._baseline_retry(job, f"worker {worker} ended it with outcome "
+                                      f"{(body or {}).get('outcome')!r}, exit {code}"
+                                      + (f": {tail}" if tail else ""))
+        elif parsed is None:
+            self._baseline_retry(job, f"worker {worker} sent no junit report that parses")
+        else:
+            self.baselines.finish(workspace, key, failures=parsed["failed"], worker=worker)
+            log.info("pool scheduler: baseline of %s on %s ready, %d known failure(s)",
+                     workspace, key, len(parsed["failed"]))
+        self.pool.ack(job_id)
+
+    def _judge(self, job: dict, body: dict, remote: dict) -> None:
+        """Take the platform's known failures out of a result (docs 10.6)."""
+        workspace = str(job.get("workspace") or "")
+        platform = body.get("platform") or (self.pool.workers.get(
+            str(body.get("worker_id") or "")) or {}).get("platform") or {}
+        key = worker_pool.platform_key(platform)
+        ready = self.baselines.ready(workspace, key)
+        if job.get("kind") == "targeted":
+            # A targeted run ends as the borrowed pytest's own exit
+            # (test_window.replay_remote) and its gate reads that pytest's
+            # junit: it keeps every failure.
+            remote.setdefault("pool", {})["baseline"] = {
+                "key": f"{workspace}/{key}", "commit": (ready or {}).get("commit"),
+                "raw_exit_code": remote.get("exit_code"), "excluded": [], "counted": [],
+                "all_failures": [], "skipped": "a targeted run keeps every failure"}
+            return
+        pool_baseline.judge(remote, body, ready, f"{workspace}/{key}")
+        if ready:
+            parsed = pool_baseline.parse_junit(body.get("junit"))
+            if parsed is not None:
+                self.baselines.mark_passing(workspace, key, parsed["passed"],
+                                            commit=job.get("commit"),
+                                            worker=body.get("worker"))
 
     # ---- the loop -------------------------------------------------------- #
 
@@ -519,6 +773,11 @@ class PoolScheduler:
         cfg = self.config()
         now = self.clock()
         entries = self._entries()
+        if self.active():
+            for entry in entries.values():
+                if entry.get("cls") == "sweep":
+                    self._note_demand(entry)
+            await self._baseline_pass()
         # Keep each loan alive in the window; drop the ones nobody waits for.
         for gid, loan in list(self.loans.items()):
             job = self.pool.jobs.get(loan.get("job_id") or "") or {}
