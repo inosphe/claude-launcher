@@ -129,7 +129,27 @@ for (const [key, original] of dynamic) {
   assert.equal(CATALOG[key].en, original, `${key}: en drifted from the table's text`);
 }
 
-const read = new Set([...literal, ...dynamic.keys()]);
+// Delivery preset names (claunch-cl3tg): deliveryPresetBar asks for
+// tx(`settings.deliveryPreset.name.${name}`) for every name in the one-line
+// DELIVERY_PRESETS table, and for "custom", the value the bar shows when the
+// daemon matches neither preset (`opts.current || "custom"`). Those call sites
+// fall back to the bare name, so the keys have no table text for the en drift
+// check above; they are counted as read and nothing more. Only these names are
+// credited: a catalog entry for a name outside the table stays unread.
+const presetDecl = app.match(/^const DELIVERY_PRESETS = (\[[^\]\n]*\]);\r?$/m);
+assert(presetDecl, "app.js has no one-line DELIVERY_PRESETS table");
+const PRESETS = JSON.parse(presetDecl[1]);
+assert(PRESETS.length >= 1 && PRESETS.every((n) => typeof n === "string" && n),
+  `DELIVERY_PRESETS: ${presetDecl[1]}`);
+assert(app.includes("tx(`settings.deliveryPreset.name.${name}`"),
+  "app.js no longer reads settings.deliveryPreset.name.${name}");
+assert(app.includes('opts.current || "custom"'), "deliveryPresetBar no longer falls back to \"custom\"");
+assert(app.includes("tx(`settings.deliveryPreset.name.${current}`"),
+  "the preset badge no longer reads settings.deliveryPreset.name.${current}");
+const presetNames = [...PRESETS, "custom"].map((n) => `settings.deliveryPreset.name.${n}`);
+for (const key of presetNames) assert(key in CATALOG, `preset name without a catalog entry: ${key}`);
+
+const read = new Set([...literal, ...dynamic.keys(), ...presetNames]);
 const unread = keys.filter((k) => !read.has(k));
 assert.deepEqual(unread, [], "catalog entries no call site reads");
 
