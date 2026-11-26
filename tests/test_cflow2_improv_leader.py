@@ -455,6 +455,20 @@ def test_standby_and_handle_regression_describe_the_fix_issue_route():
     assert "delayed-sweep repair" not in handle
 
 
+def test_handle_regression_names_the_spawn_model_and_the_retry():
+    # claunch-gpglp: a spawn without 'model' waits on a person for the default
+    # model and is cancelled after 5 minutes (r103, request cd87ae588cfb).
+    # The model field is gated by spawn.allow_args (off by default), so the
+    # step follows children's model_rule and has a branch for it being off.
+    handle = _chart().node("handle-regression").get("prompt")
+    for needle in ("`model_rule`", "`spawn.allow_args`",
+                   "`model: 'large'`", "`'small'`", "`'medium'`",
+                   "같은 필드에", "다시 spawn한다",
+                   "`may_choose`에 `model`이 없으면", "`model` 없이 spawn한다",
+                   "SpawnDenied"):
+        assert needle in handle, needle
+
+
 def test_an_empty_preflight_or_dropped_batch_returns_to_standby(tmp_path):
     ld = Leader(tmp_path)
     ld.report("intake")
