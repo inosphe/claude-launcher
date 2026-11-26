@@ -2090,6 +2090,9 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     return threads
 
 
+EMBED_EXCERPT = 240
+
+
 def resolve_embeds(app, threads, reader: str, messages: list) -> None:
     """Attach the card each embed reference resolves to (claunch-8aw16.10).
 
