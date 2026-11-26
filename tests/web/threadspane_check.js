@@ -1386,6 +1386,11 @@ const bubbleFire = (node, type = "click") => {
   assert.deepEqual(noticed, [["s1"]], "and it is still the same rows that reach the sync");
 
   /* guests (claunch-p9wes) */
+  const GUEST_PRESETS = [
+    {id: "reviewer", label: "리뷰·조언", text: "Review only; {owner} does the work."},
+    {id: "investigator", label: "조사·측정", text: "Investigate for {owner}."},
+    {id: "collaborator", label: "협업(직접 작업)", text: "Work in your own worktree, never in {owner}'s checkout."},
+    {id: "custom", label: "직접 입력", text: ""}];
   {
     const own = {id: "th-o", session: "s2", title: "Own", status: "open", last_seq: 1, guests: [],
                  last: {author: "user", body: "mine"}};
@@ -1398,6 +1403,8 @@ const bubbleFire = (node, type = "click") => {
       gcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
       if (p.startsWith("/api/threads?session=")) doc = {session: "s2", threads: [own], guest_threads: [guestT], open: 1, agent_seq: 0};
+      else if (p === "/api/threads/guest-presets") doc = {presets: GUEST_PRESETS, default: "reviewer"};
+      else if (p.endsWith("/brief")) doc = {thread: guestT, guest: "s2", changed: true, delivered: true};
       else if (p.startsWith("/api/threads/th-g?")) doc = {thread: guestT, messages: [
         {seq: 2, author: "agent", body: "plan A", at: "2026-10-20T00:00:00+00:00"},
         {seq: 3, author: "guest", guest: "s2", body: "try B", at: "2026-10-20T00:00:01+00:00"}]};
@@ -1439,6 +1446,10 @@ const bubbleFire = (node, type = "click") => {
     // claunch-zh0l8: members of linked daemons are offered as session@machine
     await settle();
     ibox = gh.querySelector(".th-invite-input");
+    // The page's first editor is drawn before the presets arrive; once they
+    // do its brief holds the reviewer's words (claunch-c6uni review).
+    assert.equal(gh.querySelector(".th-brief-text").value, "Review only; s1 does the work.",
+                 "the first editor of the page fills its brief when the presets arrive");
     assert.ok(gcalls.some((c) => c[1] === "/api/shadows"), "the box asks for the other daemons' members");
     assert.equal(ibox.attrs.list, "th-invite-cands");
     assert.deepEqual(gh.querySelectorAll(".th-invite-cands option").map((o) => o.value), ["s29@pcB"],
@@ -1471,6 +1482,74 @@ const bubbleFire = (node, type = "click") => {
     gh.querySelector(".th-guest-x").fire("click");
     await settle();
     assert.deepEqual(gcalls.find((c) => c[1].endsWith("/remove")), ["POST", "/api/threads/th-g/guests/s2/remove", {}]);
+
+    /* claunch-c6uni: the guest's role. The pure helpers first: the reviewer
+       preset in its own words posts nothing (the stored default), another
+       preset posts its id, changed words post `custom` with the words. */
+    assert.equal(P.presetText("collaborator", "s1", GUEST_PRESETS), "Work in your own worktree, never in s1's checkout.");
+    assert.equal(JSON.stringify(P.briefBody({preset: "reviewer", text: "Review only; s1 does the work."}, "s1", GUEST_PRESETS)),
+                 JSON.stringify({}));
+    assert.equal(JSON.stringify(P.briefBody({preset: "investigator", text: "Investigate for s1."}, "s1", GUEST_PRESETS)),
+                 JSON.stringify({preset: "investigator"}));
+    assert.equal(JSON.stringify(P.briefBody({preset: "investigator", text: " Fix it too. "}, "s1", GUEST_PRESETS)),
+                 JSON.stringify({preset: "custom", brief: "Fix it too."}));
+    assert.equal(JSON.stringify(P.briefBody({preset: "custom", text: ""}, "s1", GUEST_PRESETS)),
+                 JSON.stringify({}));
+    // A stored custom brief shown with {owner} filled in posts its stored
+    // words when saved unchanged, so the daemon sees no change.
+    const storedDraft = {preset: "custom", text: "Help s1 here.", stored: "Help {owner} here.",
+                         storedPreset: "custom", shown: "Help s1 here."};
+    assert.equal(JSON.stringify(P.briefBody(storedDraft, "s1", GUEST_PRESETS)),
+                 JSON.stringify({preset: "custom", brief: "Help {owner} here."}));
+    assert.equal(JSON.stringify(P.briefBody({...storedDraft, text: "Help s1 there."}, "s1", GUEST_PRESETS)),
+                 JSON.stringify({preset: "custom", brief: "Help s1 there."}));
+    // The invite box offers the presets and posts the one picked.
+    gh.querySelector(".th-invite").fire("click");
+    await settle();
+    assert.ok(gcalls.some((c) => c[1] === "/api/threads/guest-presets"), "the box reads the daemon's presets");
+    let sel = gh.querySelector(".th-brief-preset");
+    assert.deepEqual(sel.querySelectorAll("option").map((o) => o.value),
+                     ["reviewer", "investigator", "collaborator", "custom"]);
+    assert.equal(gh.querySelector(".th-brief-text").value, "Review only; s1 does the work.",
+                 "the default is the reviewer's words, the owner named");
+    sel.value = "collaborator";
+    sel.fire("change");
+    assert.equal(gh.querySelector(".th-brief-text").value, "Work in your own worktree, never in s1's checkout.");
+    let box = gh.querySelector(".th-invite-input");
+    box.value = "s5";
+    box.fire("input");
+    box.fire("keydown", {key: "Enter"});
+    await settle();
+    assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/guests")).at(-1),
+                     ["POST", "/api/threads/th-g/guests", {guest: "s5", preset: "collaborator"}]);
+    // Rewritten words go as the guest's own brief.
+    gh.querySelector(".th-invite").fire("click");
+    await settle();
+    const area = gh.querySelector(".th-brief-text");
+    area.value = "Fix the parser and commit on your branch.";
+    area.fire("input");
+    box = gh.querySelector(".th-invite-input");
+    box.value = "s6";
+    box.fire("input");
+    box.fire("keydown", {key: "Enter"});
+    await settle();
+    assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/guests")).at(-1),
+                     ["POST", "/api/threads/th-g/guests",
+                      {guest: "s6", preset: "custom", brief: "Fix the parser and commit on your branch."}]);
+    // A guest's chip shows its role and opens the editor; 역할 저장 posts it.
+    const rb = gh.querySelector(".th-guest-role-btn");
+    assert.equal(rb.textContent, "리뷰·조언", "a guest with no brief shows the default role");
+    rb.fire("click");
+    await settle();
+    sel = gh.querySelector(".th-brief-row .th-brief-preset");
+    assert.ok(sel, "the chip opens the role editor");
+    sel.value = "investigator";
+    sel.fire("change");
+    gh.querySelector(".th-brief-save").fire("click");
+    await settle();
+    assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/brief")).at(-1),
+                     ["POST", "/api/threads/th-g/guests/s2/brief", {preset: "investigator"}]);
+    assert.ok(!gh.querySelector(".th-brief-row"), "saving closes the editor");
     P.unmount();
   }
 

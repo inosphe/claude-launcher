@@ -12705,6 +12705,19 @@ body.split-max #term-wf { flex: 1 1 0; }
   background: #0d1117; border: 1px solid #30363d; border-radius: 4px; }
 /* The owner's parent and children as one-click invites (claunch-y8fxa). */
 .th-kin-invite { font-size: 11px; padding: 1px 8px; color: #d2a8ff; border-color: #4b3477; }
+/* A guest's role (claunch-c6uni): the chip's role button, and the editor
+   (a preset select and the brief it fills) under the invite box or a chip. */
+.th-guest-role-btn { font: inherit; font-size: 10px; color: #e3b341; background: #2a2210;
+  border: 1px solid #6b5320; border-radius: 7px; padding: 0 5px; margin-left: 4px; cursor: pointer; }
+.th-guest-role-btn:hover:not(:disabled) { border-color: #e3b341; }
+.th-guest-role-btn:disabled { cursor: default; opacity: 0.7; }
+.th-brief-row { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: flex-start; flex-basis: 100%; }
+.th-brief-head { font-size: 11px; color: #d2a8ff; flex-basis: 100%; }
+.th-brief { display: flex; flex-direction: column; gap: 4px; flex-basis: 100%; min-width: 0; }
+.th-brief-preset { font: inherit; font-size: 12px; align-self: flex-start; color: inherit;
+  background: #0d1117; border: 1px solid #30363d; border-radius: 4px; padding: 2px 4px; }
+.th-brief-text { font: inherit; font-size: 12px; width: 100%; box-sizing: border-box; resize: vertical;
+  color: inherit; background: #0d1117; border: 1px solid #30363d; border-radius: 4px; padding: 4px 6px; }
 .th-guest-sec { margin-top: 10px; border-top: 1px solid #30363d; padding-top: 6px; }
 .th-guest-head { margin: 0 0 2px; font-size: 12px; color: #d2a8ff; }
 .th-guest-note { margin: 0 0 4px; font-size: 11px; color: #7d8590; }

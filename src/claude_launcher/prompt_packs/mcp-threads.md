@@ -180,8 +180,16 @@ yours, so the user tells the subject and the name apart at a glance.
 ### Guests: another session in a thread
 
 The user, or you as the owner, may invite another session into one thread
-as a guest (`thread_invite`; `thread_uninvite` removes it). A guest is a
-reviewer and advisor in that thread and nothing more.
+as a guest (`thread_invite`; `thread_uninvite` removes it). What the guest
+does there is its **role brief**: the inviter picks a preset or writes its
+own words (`thread_invite` `preset` / `brief`), and the user or the owner may
+rewrite it later (`thread_guest_brief`, or the guest chip in the pane).
+The presets are `reviewer` (the default: reads and advises, does not do the
+work), `investigator` (gathers evidence with commands and measurements, does
+not edit the owner's checkout) and `collaborator` (does the pieces of the
+work it is asked for in its own worktree and branch, and reports them).
+Whatever the brief says, a guest cannot close, reopen, rename or invite into
+the thread, and does not ask the user through it (`thread_ask`).
 
 The guest is named by its **session name** — the `sNNNN` short name, not the
 handle it wears in a mesh. `thread_invite` resolves it against this daemon's
@@ -224,8 +232,9 @@ thread and no session.
   `@bob@example.com` is no mention (claunch-e3j7m).
 
 - As the owner: a guest's message is typed into your terminal as a thread
-  block. It is advice: you decide what to act on, and the work stays
-  yours. Your replies are not typed into the guest unless you name it
+  block. You decide what to act on, and the thread stays yours -- a
+  collaborator's work is a branch you merge or build on, not a change made
+  in your checkout. Your replies are not typed into the guest unless you name it
   (`@<guest>` or `@all`); otherwise it reads the thread.
 - As the owner, when a guest's session ends: each thread it was in gets a
   system message saying so, and you get one line here. Its messages stay;
@@ -244,10 +253,15 @@ thread and no session.
   session you are answering (`@<session>` or `@all`); with no mention at all
   your answer is typed into the owner alone, so name the session you mean. To
   answer the user alone, write `@user`: nobody's terminal, the owner
-  included, is typed into. Do not carry
-  out the thread's work yourself (no edits, commits, commands or child
-  sessions for it), and do not use the QA tools
-  (`qa_*`) for it: a question for the user goes into your reply. You cannot
+  included, is typed into. **Your role is the brief** the invite block
+  gave you, and `thread_list` repeats it in the row's `guest.brief` (with
+  `guest.preset` and `guest.role`; an empty `brief` is the
+  reviewer and advisor role: do not carry out the thread's work yourself -- no edits,
+  commits, commands or child sessions for it -- and do not use the QA tools
+  for it). When the brief is rewritten a `[claunch thread ...]` block tells
+  you the new one in full: act on it from then on, and do not refuse work it
+  asks for by quoting the role you had before. Whatever the brief, a
+  question for the user goes into your reply, not the QA tools. You cannot
   close, reopen or rename the thread (a reply in a closed one is kept and
   the thread stays closed); `thread_uninvite` with only the thread id
   leaves it.

@@ -651,6 +651,85 @@ def test_a_guest_is_invited_told_its_role_and_listed_apart(tmp_path):
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
 
 
+def test_a_guest_invited_with_a_brief_is_told_that_role(tmp_path):
+    """claunch-c6uni: the invite carries a role. A preset is typed into the
+    guest in its own words with the owner named, the owner is told the
+    role, and the guest's list row and the thread's guests carry it."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Plan", "text": "draft"}))["thread"]["id"]
+        res = await req("POST", f"/api/threads/{tid}/guests", {"guest": "s2", "preset": "collaborator"})
+        assert res["added"] is True
+        block = mgr.sessions["s2"].delivered[-1]
+        assert "role written for you (collaborator)" in block
+        assert "Your role here is collaborator" in block and "never in s1's checkout" in block
+        assert "reviewer and advisor only" not in block and "{owner}" not in block
+        assert "cannot close, rename or invite" in block
+        owner = mgr.sessions["s1"].delivered[-1]
+        assert "with the role collaborator" in owner and "reviewer and advisor" not in owner
+        doc = await req("GET", "/api/threads?session=s2")
+        g = doc["guest_threads"][0]["guest"]
+        assert g["preset"] == "collaborator" and g["role"] == "협업(직접 작업)" and "{owner}" in g["brief"]
+        assert g["brief_by"] == "user" and g["brief_at"]
+        # own words: kept as written, the preset read as custom
+        tid2 = (await req("POST", "/api/threads", {"to": "s1", "title": "B", "text": "x"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid2}/guests", {"guest": "s3", "brief": "Fix the parser yourself."})
+        assert "Fix the parser yourself." in mgr.sessions["s3"].delivered[-1]
+        row = (await req("GET", f"/api/threads/{tid2}"))["thread"]["guests"][0]
+        assert row["preset"] == "custom" and row["brief"] == "Fix the parser yourself."
+        # unknown preset, empty custom, oversize brief: refused, nobody seated
+        await req("POST", f"/api/threads/{tid2}/guests", {"guest": "s2", "preset": "boss"}, status=400)
+        await req("POST", f"/api/threads/{tid2}/guests", {"guest": "s2", "preset": "custom"}, status=400)
+        await req("POST", f"/api/threads/{tid2}/guests", {"guest": "s2", "brief": "x" * 4001}, status=400)
+        assert [g["session"] for g in (await req("GET", f"/api/threads/{tid2}"))["thread"]["guests"]] == ["s3"]
+        presets = await req("GET", "/api/threads/guest-presets")
+        assert [p["id"] for p in presets["presets"]] == ["reviewer", "investigator", "collaborator", "custom"]
+        assert presets["default"] == "reviewer"
+    run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
+def test_a_rewritten_brief_is_typed_into_the_guest(tmp_path):
+    """claunch-c6uni: rewriting a guest's role mid-thread tells the guest the
+    new role in full (and that it overrides the old one); the user's change
+    is also told to the owner; the same words again tell nobody; later
+    mention blocks carry the new role; only the user or the owner may."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Plan", "text": "draft"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"guest": "s2"})
+        n2, n1 = len(mgr.sessions["s2"].delivered), len(mgr.sessions["s1"].delivered)
+        res = await req("POST", f"/api/threads/{tid}/guests/s2/brief", {"preset": "investigator"})
+        assert res["changed"] is True and res["delivered"] is True and res["owner_delivered"] is True
+        assert res["previous"]["preset"] == "reviewer" and res["brief"]["preset"] == "investigator"
+        block = mgr.sessions["s2"].delivered[-1]
+        assert len(mgr.sessions["s2"].delivered) == n2 + 1
+        assert "changed your role" in block and "was: reviewer and advisor; now: investigator" in block
+        assert "this one counts" in block and "Your role here is investigator" in block
+        assert len(mgr.sessions["s1"].delivered) == n1 + 1
+        assert "changed guest s2's role in this thread to investigator" in mgr.sessions["s1"].delivered[-1]
+        same = await req("POST", f"/api/threads/{tid}/guests/s2/brief", {"preset": "investigator"})
+        assert same["changed"] is False and "delivered" not in same
+        assert len(mgr.sessions["s2"].delivered) == n2 + 1
+        # the owner rewrites it: the guest is told, the owner is not told its own change
+        n1 = len(mgr.sessions["s1"].delivered)
+        await req("POST", f"/api/threads/{tid}/guests/s2/brief", {"session": "s1", "brief": "Implement step 3."})
+        assert "Session s1 changed your role" in mgr.sessions["s2"].delivered[-1]
+        assert "Implement step 3." in mgr.sessions["s2"].delivered[-1]
+        assert len(mgr.sessions["s1"].delivered) == n1
+        # a later block that names the guest carries the new role, not the reviewer's
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "@s2 go ahead"})
+        g = mgr.sessions["s2"].delivered[-1]
+        assert "Implement step 3." in g and "reviewer and advisor only" not in g
+        # empty: back to the default reviewer role
+        await req("POST", f"/api/threads/{tid}/guests/s2/brief", {})
+        assert "Your role here is reviewer and advisor only" in mgr.sessions["s2"].delivered[-1]
+        # the guest may not set its own role; a stranger may not; a non-guest is 404
+        await req("POST", f"/api/threads/{tid}/guests/s2/brief", {"session": "s2", "preset": "collaborator"},
+                  status=403)
+        await req("POST", f"/api/threads/{tid}/guests/s2/brief", {"session": "s3", "preset": "collaborator"},
+                  status=403)
+        await req("POST", f"/api/threads/{tid}/guests/s3/brief", {"preset": "collaborator"}, status=404)
+    run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
 def test_a_mesh_handle_is_not_a_session_name(tmp_path):
     """claunch-u3hmg: the invite fence is the SESSION NAME, not a mesh handle.
 

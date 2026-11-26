@@ -14,7 +14,9 @@ them with the thread and the pane shows them on the agent's message. Every
 file is checked before the first upload, so a bad path posts nothing.
 
 Guests (claunch-p9wes). thread_invite asks another session into one of this
-session's threads as a guest reviewer and advisor; thread_uninvite removes
+session's threads as a guest, in the role its brief gives it (claunch-c6uni:
+a preset or the owner's own words; the default is reviewer and advisor) and
+thread_guest_brief rewrites that role later; thread_uninvite removes
 it, or -- called by the guest on itself -- leaves. A guest reads and replies
 in the thread with the same thread_read / thread_reply, and thread_list
 returns the threads it is a guest in apart from its own (guest_threads),
@@ -177,6 +179,16 @@ _IMAGES = {"images": {"type": "array", "items": {"type": "string"},
                                      f"{MAX_IMAGES}) to attach to the message -- a screenshot, a chart you "
                                      "rendered; the pane shows them under the text"}}
 
+#: A guest's role on thread_invite / thread_guest_brief (claunch-c6uni).
+_BRIEF = {
+    "preset": {"type": "string", "enum": ["reviewer", "investigator", "collaborator", "custom"],
+               "description": "a built-in role: reviewer (default), investigator, collaborator, or custom "
+                              "(your own 'brief')"},
+    "brief": {"type": "string",
+              "description": "the guest's role in your own words (replaces the preset's text; at most "
+                             "4000 characters). Name the owner as {owner} if you like"},
+}
+
 TOOLS = [
     {"name": "thread_list",
      "description": "Your threads with the user: id, title, status, the last message, how many user "
@@ -283,15 +295,26 @@ TOOLS = [
                                   "the workflow opens by rote (a review report); default false"}, **_FULL},
          "required": ["title"]}},
     {"name": "thread_invite",
-     "description": "Invite another session into one of your threads as a guest: a reviewer and advisor "
-                    "that reads the conversation and writes advice in it, and does not do the work or use "
-                    "the QA tools for it. It is told so. Nothing is typed into it unless a message in the "
-                    "thread names it (@<session> or @all); its messages are typed into you as advice, and "
-                    "naming it in your reply is how your answer reaches its terminal.",
+     "description": "Invite another session into one of your threads as a guest. Its role is the brief you "
+                    "give it: a preset ('reviewer' -- the default: reads and advises, does not do the work; "
+                    "'investigator' -- gathers evidence with commands and measurements, does not edit; "
+                    "'collaborator' -- does pieces of the work in its own worktree and reports them) or "
+                    "your own words in 'brief'. It is told its role. Nothing is typed into it unless a "
+                    "message in the thread names it (@<session> or @all); its messages are typed into you, "
+                    "and naming it in your reply is how your answer reaches its terminal. thread_guest_brief "
+                    "changes the role later.",
      "inputSchema": {"type": "object", "properties": {
          **_TID, "session": {"type": "string", "description": "the session to invite: its session name on this daemon, "
                                                      "or <session>@<daemon> for a mesh member of a linked daemon"},
-         **_FULL},
+         **_BRIEF, **_FULL},
+         "required": ["thread_id", "session"]}},
+    {"name": "thread_guest_brief",
+     "description": "Change the role of a guest of one of your threads (its brief). The guest is typed the "
+                    "new role in full and acts on it from then on. Give 'preset', 'brief' or both; with "
+                    "neither the guest goes back to the default reviewer role.",
+     "inputSchema": {"type": "object", "properties": {
+         **_TID, "session": {"type": "string", "description": "the guest whose role to change"},
+         **_BRIEF, **_FULL},
          "required": ["thread_id", "session"]}},
     {"name": "thread_open_child",
      "description": "As a parent session: open your parent-child thread in a child's conversation and take "
@@ -607,7 +630,20 @@ def _write(c, me: str, name: str, args: dict) -> dict:
         guest = str(args.get("session") or "").strip()
         if not guest:
             raise ThreadMcpError("session is required: the session to invite")
-        return c.post(f"/api/threads/{_tid(args)}/guests", {"session": me, "guest": guest})
+        body = {"session": me, "guest": guest}
+        for k in ("brief", "preset"):
+            if args.get(k):
+                body[k] = args[k]
+        return c.post(f"/api/threads/{_tid(args)}/guests", body)
+    if name == "thread_guest_brief":
+        guest = str(args.get("session") or "").strip()
+        if not guest:
+            raise ThreadMcpError("session is required: the guest whose role to change")
+        body = {"session": me}
+        for k in ("brief", "preset"):
+            if args.get(k):
+                body[k] = args[k]
+        return c.post(f"/api/threads/{_tid(args)}/guests/{urllib.parse.quote(guest, safe='')}/brief", body)
     if name == "thread_open_child":
         child = str(args.get("child") or "").strip()
         if not child:

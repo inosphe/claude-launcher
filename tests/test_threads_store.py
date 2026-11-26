@@ -532,7 +532,7 @@ def test_t10_a_v5_database_is_rebuilt_to_v6_with_its_rows(tmp_path):
     S.ThreadStore(path)                                           # a second open is a no-op
     assert len(st.read("th-aaaaaa")["messages"]) == 3
     with sqlite3.connect(str(path)) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 11
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 12
     # v7 (claunch-vkkmp): the rows written before the column existed get an
     # id too, derived from their seq so the backfill cannot collide.
     ids = [m["id"] for m in st.read("th-aaaaaa")["messages"]]
@@ -1326,7 +1326,7 @@ def test_a_v8_database_gains_the_muted_column_with_every_row_off(tmp_path):
     assert store.get("th-old")["muted"] is False
     with sqlite3.connect(str(path)) as raw:
         assert raw.execute("SELECT muted FROM threads WHERE id = 'th-old'").fetchone()[0] == 0
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 12
 
 
 def test_open_takes_muted_and_set_muted_turns_it_both_ways(st):
@@ -1450,3 +1450,48 @@ def test_a_previous_database_gains_the_topic_columns(tmp_path):
     assert old["topic_summary"] is None and old["topic_by"] is None
     assert old["muted"] is True          # the earlier columns still hold
     assert old["title"] == "예전 쓰레드"
+
+
+# -- guest briefs (claunch-c6uni) --------------------------------------------
+
+
+def test_a_v11_guests_table_gains_the_brief_columns_read_as_the_reviewer(tmp_path):
+    """A guests table written before briefs existed is altered in place; its
+    guest reads as the reviewer role it always had, and can be rewritten."""
+    import sqlite3
+
+    path = tmp_path / "threads.sqlite3"
+    S.ThreadStore(path)
+    with sqlite3.connect(str(path)) as raw:
+        raw.executescript("""
+          DROP TABLE guests;
+          CREATE TABLE guests (thread TEXT NOT NULL, session TEXT NOT NULL, invited_by TEXT NOT NULL,
+              invited_at TEXT NOT NULL, read_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (thread, session));
+          INSERT INTO threads (id, session, title, opened_by, created_at, updated_at)
+            VALUES ('th-old', 's1', 'Old', 'user', 't', 't');
+          INSERT INTO guests VALUES ('th-old', 's2', 'user', 't', 0);
+          PRAGMA user_version = 11;
+        """)
+    st = S.ThreadStore(path)
+    g = st.get("th-old")["guests"][0]
+    assert (g["brief"], g["preset"], g["role"], g["brief_by"]) == ("", "reviewer", "리뷰·조언", "")
+    res = st.set_guest_brief(S.USER, "th-old", "s2", preset="investigator")
+    assert res["changed"] is True and res["previous"]["preset"] == "reviewer"
+    assert st.brief_of("th-old", "s2")["preset"] == "investigator"
+    with sqlite3.connect(str(path)) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 12
+
+
+def test_guest_brief_normalise_and_render():
+    from claude_launcher.threads import guest_brief as B
+    assert B.normalise(None, None) == ("", "")
+    assert B.normalise("  mine  ", "") == ("mine", "custom")
+    text, pid = B.normalise("", "investigator")
+    assert pid == "investigator" and "{owner}" in text
+    assert B.normalise("mine", "collaborator") == ("mine", "collaborator")
+    for bad in (("", "custom"), ("", "boss"), ("x" * (B.MAX_BRIEF + 1), ""), (3, "")):
+        with pytest.raises(B.BriefError):
+            B.normalise(*bad)
+    assert "reviewer and advisor only" in B.render("", "s1") and "s1 does the work" in B.render("", "s1")
+    assert B.render("Help {owner}.", "s9") == "Help s9."
+    assert B.label("", "") == "리뷰·조언" and B.label("", "x") == "직접 입력"
