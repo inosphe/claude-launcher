@@ -93,7 +93,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from .. import store
+from .. import atomic, store
 from ..cflow2 import asks, executors, ir, runtime
 from ..cflow2 import resources as cresources
 from ..cflow2 import store as cstore
@@ -125,6 +125,15 @@ DEFERRED_KEY = "_deferred_attempts"
 #: ``cflow2_renudge_interval`` (store.DAEMON_DEFAULTS); 0 or less disables the
 #: re-nudge.
 DEFAULT_RENUDGE_INTERVAL = 600.0
+#: The file under the daemon directory that keeps the re-nudge records across
+#: a daemon restart (claunch-trh9f.5): without it every restart forgot which
+#: wait already had its one nudge and told the same wait again.
+RENUDGE_STORE = "cflow2_renudge.json"
+#: Records older than this (seconds since the slot's last nudge or wait start)
+#: are dropped when the file is read: a slot whose run ended is cleared at
+#: once by :meth:`Cflow2Clock.tick_slot`, and this only catches what that
+#: never reached (a run directory removed while the daemon was down).
+RENUDGE_STORE_TTL = 7 * 24 * 3600.0
 #: Running fork-mode calls one driver session holds at once, the pool
 #: ``quick_fork:<session>`` (docs 2.17.1, DECISION A).
 FORK_POOL_CAPACITY = 3
@@ -300,6 +309,7 @@ class Cflow2Clock:
         fork: Optional[Callable[[str, Dict[str, Any]], str]] = None,
         context_left: Optional[Callable[[Any], Tuple[Optional[int], str]]] = None,
         fork_min_context: Optional[int] = None,
+        renudge_store: Optional[Path] = None,
     ) -> None:
         self.manager = manager
         #: The mesh manager a landing request's leader fallback reads
@@ -406,9 +416,11 @@ class Cflow2Clock:
         #: (None: ``cflow2_renudge_interval`` from the daemon config).
         self.renudge_interval = renudge_interval
         #: ``(cwd, scope) -> when the driver was last told (or the wait began
-        #: and the first interval started)``. In memory only, like
-        #: ``_open_delegations``: a restart forgets it and the resume nudge
-        #: covers the down time.
+        #: and the first interval started)``. Kept with the two records below
+        #: in :attr:`renudge_store` when one is given, so a daemon restart
+        #: does not tell the same wait again (claunch-trh9f.5: 24 hours of
+        #: run-moved nudges cost 537M tokens on one host, most of them the
+        #: same waits retold after each of the day's restarts).
         self._driver_nudged: Dict[Tuple[str, str], float] = {}
         #: ``(cwd, scope) -> the wait (``_wait_identity``) that already had its
         #: one re-nudge``. The same wait is never told twice; a different one
@@ -418,6 +430,13 @@ class Cflow2Clock:
         #: re-nudge, for the backoff (claunch-2ybw3.7): the next wait of the
         #: same nodes in the same state waits one step longer.
         self._renudge_step: Dict[Tuple[str, str], Tuple[Tuple[str, ...], str, int]] = {}
+        #: Where the three re-nudge records live across restarts (None: in
+        #: memory only -- tests, and a clock built without a daemon home).
+        self.renudge_store = renudge_store
+        #: The serialised records last written, so a pass that changed
+        #: nothing writes nothing.
+        self._renudge_saved: Optional[str] = None
+        self._load_renudge()
         #: ``(cwd, scope) -> the batch windows already announced`` -- each a
         #: ``(choice instance, option, oldest arrival)`` whose window opened
         #: while the driver had not picked it (claunch-1brxe). In memory
@@ -1109,6 +1128,9 @@ class Cflow2Clock:
             # same instance ids, and it is owed its own single nudge.
             self._driver_nudge_done.pop((cwd, scope), None)
             self._renudge_step.pop((cwd, scope), None)
+            # and off the file at once: the 7-day TTL is only for what this
+            # never reaches (claunch-trh9f.5)
+            self._save_renudge()
             self._batch_told.pop((cwd, scope), None)
             if first.get("release_pending"):
                 # a resource-table release its last save could not write
@@ -1484,6 +1506,99 @@ class Cflow2Clock:
 
     def _renudge(self, cwd: str, scope: str, payload: Dict[str, Any],
                  clock_now: float, notices: List[Notice], told: bool) -> None:
+        """:meth:`_renudge_once`, then the records written to
+        :attr:`renudge_store` if they changed (claunch-trh9f.5)."""
+        try:
+            self._renudge_once(cwd, scope, payload, clock_now, notices, told)
+        finally:
+            self._save_renudge()
+
+    # -- re-nudge records across restarts (claunch-trh9f.5) ------------------
+
+    @staticmethod
+    def _slot_key(key: Tuple[str, str]) -> str:
+        return json.dumps([key[0], key[1]])
+
+    def _load_renudge(self, now: Optional[float] = None) -> None:
+        """Read the records :meth:`_save_renudge` wrote. A file that is
+        missing starts empty; one that cannot be read or parsed starts empty
+        too, with one log line -- the clock must start either way, and the
+        cost of an empty record is one more nudge per wait."""
+        path = self.renudge_store
+        if path is None:
+            return
+        try:
+            raw = Path(path).read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            log.warning("cflow2 re-nudge records %s unreadable (%s); starting empty", path, exc)
+            return
+        try:
+            doc = json.loads(raw)
+            slots = doc["slots"]
+            if not isinstance(slots, dict):
+                raise TypeError("slots is not an object")
+            at = time.time() if now is None else float(now)
+            for k, rec in slots.items():
+                cwd, scope = json.loads(k)
+                key = (str(cwd), str(scope))
+                nudged = rec.get("nudged")
+                if nudged is not None:
+                    nudged = float(nudged)
+                    if at - nudged > RENUDGE_STORE_TTL:
+                        continue
+                    self._driver_nudged[key] = nudged
+                if rec.get("done") is not None:
+                    self._driver_nudge_done[key] = tuple(str(x) for x in rec["done"])
+                step = rec.get("step")
+                if step is not None:
+                    labels, mark, n = step
+                    self._renudge_step[key] = (tuple(str(x) for x in labels), str(mark), int(n))
+        except Exception as exc:  # noqa: BLE001 -- any damage: start empty
+            log.warning("cflow2 re-nudge records %s damaged (%s); starting empty", path, exc)
+            self._driver_nudged.clear()
+            self._driver_nudge_done.clear()
+            self._renudge_step.clear()
+            return
+        self._renudge_saved = self._renudge_doc()
+
+    def _renudge_doc(self) -> str:
+        keys = set(self._driver_nudged) | set(self._driver_nudge_done) | set(self._renudge_step)
+        slots: Dict[str, Dict[str, Any]] = {}
+        for key in sorted(keys):
+            step = self._renudge_step.get(key)
+            done = self._driver_nudge_done.get(key)
+            slots[self._slot_key(key)] = {
+                "nudged": self._driver_nudged.get(key),
+                "done": list(done) if done is not None else None,
+                "step": [list(step[0]), step[1], step[2]] if step is not None else None,
+            }
+        return json.dumps({"v": 1, "slots": slots}, sort_keys=True)
+
+    def _save_renudge(self) -> None:
+        """Write the records when they changed since the last write. A
+        failed write is logged and retried at the next change; it never
+        stops the tick."""
+        path = self.renudge_store
+        if path is None:
+            return
+        doc = self._renudge_doc()
+        if doc == self._renudge_saved:
+            return
+        try:
+            dest = Path(path)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(doc, encoding="utf-8")
+            atomic.replace(tmp, dest)
+        except OSError as exc:
+            log.warning("cflow2 re-nudge records %s not written: %s", path, exc)
+            return
+        self._renudge_saved = doc
+
+    def _renudge_once(self, cwd: str, scope: str, payload: Dict[str, Any],
+                      clock_now: float, notices: List[Notice], told: bool) -> None:
         """Tell a run's driver once more when the run has waited on it past the
         re-nudge interval -- once per wait, never repeatedly (claunch-slia4.1,
         claunch-3sen5).
@@ -1509,7 +1624,9 @@ class Cflow2Clock:
         first pass after the fault's window (a usage limit's reset) tells it
         once and the run picks up again (claunch-ijot0)."""
         key = (cwd, scope)
-        if not _waits_on_driver(payload):
+        # A standby task (a standing intake loop) is waiting for events, not
+        # on its driver: it is never re-nudged (claunch-trh9f.5).
+        if not _waits_on_driver(payload, standby=False):
             self._driver_nudged.pop(key, None)
             self._driver_nudge_done.pop(key, None)
             self._renudge_step.pop(key, None)
@@ -2206,10 +2323,22 @@ def _driver_choice(choice: Dict[str, Any]) -> bool:
             and not choice.get("held") and not choice.get("quiet"))
 
 
-def _waits_on_driver(payload: Dict[str, Any]) -> bool:
+def _driver_task(task: Dict[str, Any], standby: bool = True) -> bool:
+    """An active task the driver is waited on for. A ``standby`` task (a
+    standing intake loop: "no event, end the turn and wait for input",
+    claunch-trh9f.5) counts only when ``standby`` is true."""
+    return standby or not task.get("standby")
+
+
+def _waits_on_driver(payload: Dict[str, Any], standby: bool = True) -> bool:
     """The run now needs its driver: an active task, an agent's choice, or a
-    sub-agent delegation only the driver can run (claunch-7u8as)."""
-    if payload.get("tasks"):
+    sub-agent delegation only the driver can run (claunch-7u8as).
+
+    ``standby=False`` leaves out tasks declared ``standby: true``: a run whose
+    only wait is such a task is waiting for events, not on its driver -- the
+    re-nudge and an idle session's resume do not count it (claunch-trh9f.5).
+    A notice about the run actually moving still counts it."""
+    if any(_driver_task(t, standby) for t in payload.get("tasks") or []):
         return True
     if any(_driver_choice(c) for c in payload.get("choices") or []):
         return True
@@ -2228,6 +2357,8 @@ def _wait_identity(payload: Dict[str, Any]) -> Tuple[str, ...]:
     """
     at: List[str] = []
     for task in payload.get("tasks") or []:
+        if task.get("standby"):
+            continue  # never re-nudged (_renudge), so never part of the wait
         at.append(str(task.get("instance") or task.get("id")
                       or task.get("label") or ""))
     for choice in payload.get("choices") or []:

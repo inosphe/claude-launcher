@@ -8461,6 +8461,9 @@ def describe(r: Run) -> Dict[str, Any]:
                 tasks[-1]["calls"] = list(node.get("calls"))
             if node.get("fork_calls"):
                 tasks[-1]["fork_calls"] = True
+            if node.get("standby"):
+                # a standing intake task: never re-nudged (claunch-trh9f.5)
+                tasks[-1]["standby"] = True
             packs = _pack_calls(r)
             if packs:
                 # every task may call an installed pack's procedures

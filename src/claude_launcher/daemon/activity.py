@@ -16,6 +16,10 @@ _OSC = re.compile(rb"\x1b\]([^\x07\x1b]*)(?:\x07|\x1b\\)")
 _TITLE_SPINNERS = {"claude": "◐◑", "codex": "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"}
 _PI_PREFIX = b"777;claunch;activity;"
 _MAX_PENDING = 2048
+#: How long a turn must run, in seconds, to count as work (claunch-trh9f.5,
+#: user decision m-bfe7a74b). A reply to a daemon notice takes a few seconds;
+#: the resume nudge counts only the end of a turn at least this long.
+LONG_TURN = 180.0
 
 
 class Detector:
@@ -30,6 +34,19 @@ class Detector:
         # Keep the idle -> busy edge separately from continuing spinner
         # frames. A running turn is not evidence that a new input was sent.
         self._turn_started: float | None = None
+        # When the latest turn of at least LONG_TURN seconds ended (its last
+        # busy frame), monotonic. Short turns after it do not move it
+        # (claunch-trh9f.5, :meth:`last_long_turn_end`).
+        self._long_turn_end: float | None = None
+
+    def _note_idle(self) -> None:
+        self._close_turn()
+        self._last_busy = None
+
+    def _close_turn(self) -> None:
+        if (self._last_busy is not None and self._turn_started is not None
+                and self._last_busy - self._turn_started >= LONG_TURN):
+            self._long_turn_end = self._last_busy
 
     def _note_busy(self) -> None:
         now = time.monotonic()
@@ -49,14 +66,14 @@ class Detector:
                 if payload == _PI_PREFIX + b"busy":
                     self._note_busy()
                 elif payload == _PI_PREFIX + b"idle":
-                    self._last_busy = None
+                    self._note_idle()
             elif payload.startswith((b"0;", b"2;")):
                 title = payload[2:].decode("utf-8", "replace")
                 busy = len(title) >= 2 and title[0] in _TITLE_SPINNERS[self.harness] and title[1] == " "
                 if busy:
                     self._note_busy()
                 else:
-                    self._last_busy = None
+                    self._note_idle()
         # Retain only an unfinished escape, never an already-consumed title:
         # unrelated output must not refresh a previously observed busy signal.
         start = data.rfind(b"\x1b]", end)
@@ -83,3 +100,17 @@ class Detector:
         Repeated busy frames from the same turn never advance this timestamp.
         """
         return self._turn_started is not None and self._turn_started >= at
+
+    def last_long_turn_end(self) -> float | None:
+        """Monotonic time the latest turn of at least :data:`LONG_TURN`
+        seconds ended (its last busy frame); a turn still running that is
+        already that long counts up to its latest frame. ``None`` when this
+        process saw no such turn.
+
+        The resume nudge reads it across a restart (claunch-trh9f.5): only a
+        stretch of continuous work counts as activity a restart could have
+        cut off. Short turns after a long one -- replies to daemon notices --
+        leave the long one's end in place.
+        """
+        self._close_turn()
+        return self._long_turn_end

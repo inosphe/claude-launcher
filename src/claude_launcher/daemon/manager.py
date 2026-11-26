@@ -317,6 +317,8 @@ class HostRelaunch:
     running: List[str] = field(default_factory=list)
     busy: List[str] = field(default_factory=list)
     idle: Dict[str, Optional[str]] = field(default_factory=dict)
+    #: The same names' long-turn record (:attr:`SessionManager.resumed_idle_work`).
+    idle_work: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     blank: List[str] = field(default_factory=list)
 
 
@@ -513,6 +515,17 @@ class SessionManager:
         #: the stamp to tell such a session from one that finished long ago
         #: (claunch-ccoof).
         self.resumed_idle: Dict[str, Optional[str]] = {}
+        #: The same idle names' record of continuous work (claunch-trh9f.5):
+        #: ``{"long_turn_at": <ISO end of the latest turn of at least
+        #: activity.LONG_TURN seconds, or None>, "turns_seen": <whether the
+        #: harness showed a turn signal at all>}``. The resume nudge counts an
+        #: idle session as cut off only when a long turn ended shortly before
+        #: the restart; a harness without a turn signal keeps the PTY stamp.
+        self.resumed_idle_work: Dict[str, Dict[str, Any]] = {}
+        #: The long-turn record each restored record came back with, so a
+        #: session that ran no turn in this process still writes it at the
+        #: next persist (:meth:`_long_turn_record`).
+        self._restored_turns: Dict[str, Dict[str, Any]] = {}
         #: Names :meth:`restore_all` relaunched whose conversation was *not*
         #: on disk yet, so the restore opened an empty one
         #: (:func:`harness.restores_blank`). Kept apart from
@@ -3370,8 +3383,10 @@ class SessionManager:
             if name not in failed:
                 if entry.get("was_busy"):
                     out.busy.append(name)
+                    self._note_restored_turns(name, entry)
                 else:
                     out.idle[name] = entry.get("last_output_at")
+                    out.idle_work[name] = self._note_restored_turns(name, entry)
                 if name in self.resumed_blank[blanked:]:
                     out.blank.append(name)
             # As restore_all_async does: the loop answers between records.
@@ -4371,6 +4386,35 @@ class SessionManager:
         self._persist_handle = None
         self.persist()
 
+    def _long_turn_record(self, session: AnySession) -> Dict[str, Any]:
+        """``last_long_turn_at`` / ``turns_observed`` for the record: what
+        this process's activity detector saw, else what the record came back
+        with at restore (claunch-trh9f.5)."""
+        prev = self._restored_turns.get(session.sdef.name) or {}
+        at = prev.get("long_turn_at")
+        seen = bool(prev.get("turns_seen"))
+        activity = getattr(session, "_activity", None)
+        if activity is not None:
+            try:
+                end = activity.last_long_turn_end()
+                if end is not None:
+                    at = datetime.fromtimestamp(
+                        time.time() - (time.monotonic() - end), timezone.utc
+                    ).isoformat(timespec="seconds")
+                seen = seen or bool(activity.observes_turns)
+            except Exception:  # noqa: BLE001 -- a record must still be written
+                log.debug("long-turn record of %r unreadable", session.sdef.name,
+                          exc_info=True)
+        return {"last_long_turn_at": at, "turns_observed": seen}
+
+    def _note_restored_turns(self, name: str, entry: dict) -> Dict[str, Any]:
+        """Keep the long-turn record ``entry`` carries for ``name`` and
+        return it in the shape :attr:`resumed_idle_work` holds."""
+        work = {"long_turn_at": entry.get("last_long_turn_at"),
+                "turns_seen": bool(entry.get("turns_observed"))}
+        self._restored_turns[name] = work
+        return work
+
     def _registry_entry(self, session: AnySession) -> dict:
         """The record :meth:`persist` writes for ``session`` -- also what
         :meth:`relaunch_host_ended` hands :meth:`_restore_entry`, so a
@@ -4410,6 +4454,9 @@ class SessionManager:
             "pid": session.pid,
             "created_at": session.created_at,
             "last_output_at": session.last_output_at,
+            # The end of the latest turn of continuous work and whether the
+            # harness shows turns at all (claunch-trh9f.5, daemon/resume.py).
+            **self._long_turn_record(session),
             # When a person last looked in and last typed. Kept across
             # the restart because that is exactly when the question
             # gets asked: the sessions worth finding after a daemon
@@ -4890,8 +4937,11 @@ class SessionManager:
                 self.events.record(restored, "resume", f"{why} 후 세션 복원")
                 if entry.get("was_busy"):
                     self.resumed_busy.append(sdef.name)
+                    self._note_restored_turns(sdef.name, entry)
                 else:
                     self.resumed_idle[sdef.name] = entry.get("last_output_at")
+                    self.resumed_idle_work[sdef.name] = self._note_restored_turns(
+                        sdef.name, entry)
                 if not blank:
                     # Codex's blank restore is decided by the launch
                     # that just ran, not by the transcript the previous
@@ -5050,8 +5100,11 @@ class SessionManager:
         # actually fires, and a choose has none (claunch-slia4).
         if entry.get("was_busy"):
             self.resumed_busy.append(session.sdef.name)
+            self._note_restored_turns(session.sdef.name, entry)
         else:
             self.resumed_idle[session.sdef.name] = entry.get("last_output_at")
+            self.resumed_idle_work[session.sdef.name] = self._note_restored_turns(
+                session.sdef.name, entry)
         self.events.record(session, "adopt", "데몬 재시작 후 PTY 호스트의 세션 인수",
                            pid=session.pid, replayed=len(work.replay),
                            gap=int(reply.get("gap") or 0))
@@ -5085,8 +5138,10 @@ class SessionManager:
         if entry.get("was_busy"):
             self.resumed_busy.append(sdef.name)
             self._delayed_busy.add(sdef.name)
+            self._note_restored_turns(sdef.name, entry)
         else:
             self.resumed_idle[sdef.name] = entry.get("last_output_at")
+            self.resumed_idle_work[sdef.name] = self._note_restored_turns(sdef.name, entry)
         self.events.record(dead, "delayed", f"{why} 후 복원 대기열에 등록")
         return dead
 

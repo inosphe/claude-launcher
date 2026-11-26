@@ -23,11 +23,18 @@ hears it, and both are narrowing:
   and the restart killed that command, so the notice that would have started
   its next turn never comes. Measured on 2026-10-09: s934 and s933 sat 77 and
   43 minutes on a cflow task after the 15:57 and 16:22 restarts. Such a
-  session is told apart by two facts together: its PTY wrote something
-  within :data:`RECENT_OUTPUT` of the restore (an agent that finished hours
-  ago did not), and its run is waiting on it — a run is required here, unlike
-  for a busy session, so an idle session with no run or a parked one is never
-  typed into. It hears :func:`idle_block`, which says what was lost.
+  session is told apart by two facts together: a stretch of continuous work
+  -- a turn of at least :data:`LONG_TURN` seconds -- ended within
+  :data:`RECENT_OUTPUT` of the restore (an agent that finished hours ago did
+  not; a seconds-long reply to a daemon notice is no such stretch,
+  claunch-trh9f.5), and its run is waiting on it — a run is required here,
+  unlike for a busy session, so an idle session with no run or a parked one
+  is never typed into. A run whose only wait is a ``standby`` task (a
+  standing intake loop such as improv-coordinator-v2's ``coordinate``) is not
+  waiting on it for this purpose: such a run always waits, so it would make
+  every short reply look cut off. A harness without a turn signal keeps the
+  older test, its PTY having written within the window. It hears
+  :func:`idle_block`, which says what was lost.
 
 * **Its cflow run is not parked.** The same rule the reminder clock uses
   (:func:`cflow_clock._actionable`; for a v2 run, the cflow2 clock's
@@ -118,7 +125,7 @@ from .. import store
 from ..cflow import engine as cflow_engine, state as cflow_state
 from ..cflow2 import runtime as cflow2_runtime
 from ..harnesses import CLAUDE_HARNESS
-from . import cflow2_clock, cflow_clock, rebrief, restart_wait
+from . import activity, cflow2_clock, cflow_clock, rebrief, restart_wait
 from . import delivery_strategy
 from .session import INPUT_SETTLE, STATUS_BUSY, STATUS_IDLE, STATUS_STARTING, delivery_wake
 
@@ -141,6 +148,9 @@ WINDOW = 600.0
 #: own downtime (a few minutes) plus a test run the agent was waiting on; a
 #: session that finished its work is quiet for much longer than this.
 RECENT_OUTPUT = 1800.0
+#: The shortest turn that counts as work for :func:`recent_idle`
+#: (claunch-trh9f.5): a turn must run this long for its end to count.
+LONG_TURN = activity.LONG_TURN
 
 #: Why a session is still on the pending list. Reported when the window
 #: closes, because these are not one event and they do not call for one
@@ -197,7 +207,9 @@ def gate(cwd: str, scope: str, *, require_run: bool = False) -> Optional[bool]:
         log.debug("resume nudge: v2 run state for %r unreadable: %s", scope, exc)
         return None
     if payload2.get("status") in cflow2_runtime.LIVE_STATUSES:
-        return cflow2_clock._waits_on_driver(payload2)
+        # An idle session's run (``require_run``) must wait on more than a
+        # standby task: a standing intake loop always waits (claunch-trh9f.5).
+        return cflow2_clock._waits_on_driver(payload2, standby=not require_run)
     try:
         payload = cflow_engine.status(cflow_state.resolve_cwd(cwd), scope=scope)
     except Exception as exc:  # noqa: BLE001 — CflowError, StateError, OSError
@@ -208,20 +220,41 @@ def gate(cwd: str, scope: str, *, require_run: bool = False) -> Optional[bool]:
     return bool(cflow_clock._actionable(payload))
 
 
+def _stamp_seconds(stamp: Any) -> Optional[float]:
+    if not stamp:
+        return None
+    try:
+        return datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def recent_idle(idle: Dict[str, Optional[str]], now: Optional[float] = None,
-                within: float = RECENT_OUTPUT) -> List[str]:
-    """The idle restored sessions whose PTY wrote within ``within`` seconds
-    of ``now`` (wall clock) -- the ones a restart may have cut off."""
+                within: float = RECENT_OUTPUT,
+                work: Optional[Dict[str, Dict[str, Any]]] = None) -> List[str]:
+    """The idle restored sessions a restart may have cut off.
+
+    Counted by continuous work (claunch-trh9f.5, user decision m-bfe7a74b):
+    a session whose harness shows turns (``work[name]["turns_seen"]``) counts
+    only when a turn of at least :data:`activity.LONG_TURN` seconds ended
+    within ``within`` seconds of ``now`` (``work[name]["long_turn_at"]``).
+    A few-second reply to a daemon notice writes output but is no such turn,
+    so the restart after it does not count it again -- the s7388 loop of 40+
+    resumes, each answered by such a reply. Short replies after a long turn
+    leave the long turn's end in place, so they do not hide it either.
+
+    A session with no turn record (``work`` not given, a record written
+    before this rule, a harness that never showed a turn) keeps the PTY
+    stamp: its output within ``within`` seconds counts (claunch-ccoof)."""
     at = time.time() if now is None else now
     out = []
     for name, stamp in idle.items():
-        if not stamp:
-            continue
-        try:
-            written = datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
-        except ValueError:
-            continue
-        if 0 <= at - written <= within:
+        record = (work or {}).get(name) or {}
+        if record.get("turns_seen"):
+            written = _stamp_seconds(record.get("long_turn_at"))
+        else:
+            written = _stamp_seconds(stamp)
+        if written is not None and 0 <= at - written <= within:
             out.append(name)
     return out
 

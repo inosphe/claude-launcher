@@ -153,6 +153,9 @@ nodes:
     effects: [fs.read, board.write]
   coordinate:
     title: 사용자 조율과 일감 접수
+    # 상시 수신 대기 작업이다 — 데몬은 이 작업 때문에 재 nudge를 보내지 않는다
+    # (claunch-trh9f.5, docs/cflow-v2.md 「choose fields·quiet」 끝 단락).
+    standby: true
     prompt: |
       대화·보드·자식 보고를 받아 목표와 진행 상황을 사용자 관점에서 설명한다.
       멤버 작업은 이 작업과 병행한다. 사건이 없으면 턴을 끝내고 입력을 기다린다.
