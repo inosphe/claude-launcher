@@ -1049,11 +1049,80 @@ def _recorded_pid() -> Optional[int]:
 
 
 def _pid_is_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        # Not os.kill(pid, 0) (claunch-r59y7). On Windows signal 0 is
+        # CTRL_C_EVENT, so that call is not a query: it failed on a live
+        # supervisor started in its own process group, which made detach()
+        # report "did not come up within 5s" for a supervisor that was running
+        # (2026-11-25 11:47, pid 62048), and made the stale-pid cleanup above
+        # delete a live supervisor's pid file.
+        from .daemon_client import process_alive
+
+        return bool(process_alive(pid))
     try:
         os.kill(pid, 0)
     except OSError:
         return False
     return True
+
+
+#: How long :func:`ensure_supervisor` waits for the supervisor it started to
+#: record a live pid. Longer than :data:`DETACH_WAIT`: the board-creation
+#: paths run from a daemon and from session shells, where an interpreter
+#: start on Windows has been measured past 5s, and a false "did not come up"
+#: here refuses a board instead of only printing a line.
+ENSURE_WAIT = 30.0
+
+
+def ensure_supervisor(from_dir: Path, *,
+                      out: Callable[[str], None] = None,
+                      lock_held: Callable[[], bool] = None,
+                      detacher: Callable[..., int] = None,
+                      ) -> Optional[str]:
+    """Make sure a ``claunch beads service`` supervisor is running before a
+    shared-server board is created. Returns ``None`` when one is running (or
+    was just started), or the sentence saying why none could be started.
+
+    A board made by ``bd init --shared-server`` reads through the one Dolt
+    server on 3308, and ``bd init`` starts that server itself -- but nothing
+    watches it. On 2026-11-25 a board was switched at 01:59 with no
+    supervisor running, the server ``bd init`` had started died after 02:10
+    (cause unknown), and nothing noticed until the next daemon start refused
+    with exit 4 (claunch-r59y7).
+
+    So the creation paths call this first. Two outcomes:
+
+    * **auto-start**: nobody holds the supervisor lock, so a detached
+      supervisor is started from ``from_dir`` (:func:`detach`). It needs no
+      server-mode board yet: the detached child keeps polling
+      (``--keep-polling``) and starts the server once the board exists.
+    * **block**: the started supervisor did not record a live pid within
+      :data:`ENSURE_WAIT`. The caller refuses to create the board, with this
+      sentence, rather than make one nothing will keep reachable.
+    """
+    lock_held = lock_held or _somebody_holds_the_lock
+    detacher = detacher or detach
+    if lock_held():
+        return None
+    out = out or (lambda line: print(line, file=sys.stderr, flush=True))
+    out(f"beads service: no supervisor holds {lock_path()}; starting one "
+        f"(from {from_dir}) before the shared-server board is created")
+    args = argparse.Namespace(poll=POLL_SECONDS)
+    code = detacher(Path(from_dir), args, out=out, spawn_wait=ENSURE_WAIT)
+    if code == 0:
+        return None
+    # detach() also answers 1 when another invocation won the race and its
+    # child holds the lock now. Asked through the pid file, not the lock: a
+    # probe that takes the lock while a child is coming up makes that child
+    # die with AlreadyRunning (see _somebody_holds_the_lock).
+    pid = _recorded_pid()
+    if pid is not None and _pid_is_alive(pid):
+        return None
+    return (f"no 'claunch beads service' supervisor is running and the one "
+            f"started now did not come up within {ENSURE_WAIT:.0f}s (see "
+            f"{log_path()}); a shared-server board needs it to keep "
+            f"{SHARED_HOST}:{SHARED_PORT} answering. Start it with "
+            f"'claunch beads service --from {from_dir}' and try again")
 
 
 def run(args: argparse.Namespace, *,
