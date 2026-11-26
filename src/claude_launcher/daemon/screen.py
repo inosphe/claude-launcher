@@ -749,6 +749,8 @@ BACKGROUND_HISTORY = 500
 #: Per-session pacing (``background_render_delay``) bounds one session at
 #: ~80 KiB/s; thirty flooding sessions still add up to more than pyte can do
 #: (~660 KiB/s here). This is the daemon-wide ceiling, well under that.
+#: A rate of 0 switches background rendering off for every session (see
+#: :attr:`RenderBudget.enabled`).
 BACKGROUND_RENDER_BUDGET = 256 * 1024
 
 
@@ -759,14 +761,41 @@ class RenderBudget:
     out the deficit at ``rate`` bytes per second. Burst is one second of
     rate, so a quiet daemon renders a fresh burst immediately and a busy one
     settles at the rate. Foreground feeders never take from it.
+
+    A rate of 0 (or less) is "off": :attr:`enabled` is False and every
+    feeder leaves its background tail unrendered until a viewer focuses the
+    session or the rate is raised again (:meth:`set_rate`, which the daemon
+    calls when ``daemon.background_render_budget_kib`` is saved).
     """
 
     def __init__(self, rate: float = BACKGROUND_RENDER_BUDGET) -> None:
-        self.rate = max(1.0, float(rate))
-        self._tokens = self.rate
+        self.rate = 0.0
+        self._tokens = 0.0
+        self._stamp = time.monotonic()
+        self.set_rate(rate)
+
+    @property
+    def enabled(self) -> bool:
+        return self.rate > 0
+
+    def set_rate(self, rate: float) -> None:
+        """Change the rate in place; every feeder shares this object, so the
+        new value reaches sessions that are already running."""
+        try:
+            rate = float(rate)
+        except (TypeError, ValueError):
+            rate = BACKGROUND_RENDER_BUDGET
+        if not (rate > 0):  # 0, negative and NaN: off
+            self.rate = 0.0
+            self._tokens = 0.0
+        else:
+            self.rate = max(1.0, rate)
+            self._tokens = min(self._tokens, self.rate)
         self._stamp = time.monotonic()
 
     def _refill(self) -> None:
+        if not self.enabled:
+            return
         now = time.monotonic()
         self._tokens = min(self.rate, self._tokens + (now - self._stamp) * self.rate)
         self._stamp = now
@@ -777,6 +806,8 @@ class RenderBudget:
         # the rate. (Zeroing the balance instead let every taker re-spend
         # the same refill; four feeders finished 160 KiB in 1.6 s at a
         # 20 KiB/s budget in the first version of this test.)
+        if not self.enabled:
+            return
         self._refill()
         self._tokens -= n
         if self._tokens < 0:
@@ -841,6 +872,13 @@ class ScreenFeeder:
         self._pace_changed = asyncio.Event()
 
     @property
+    def renders_in_background(self) -> bool:
+        """Whether this feeder renders while nobody is attached: the harness
+        declares it (:attr:`background_render`) and the daemon-wide budget is
+        not switched off."""
+        return self.background_render and (self._budget is None or self._budget.enabled)
+
+    @property
     def pending_bytes(self) -> int:
         return self._pending_size
 
@@ -898,7 +936,7 @@ class ScreenFeeder:
                 self._overflowing = True
                 if self._on_overflow is not None:
                     self._on_overflow(dropped)
-        if not foreground and not self.background_render:
+        if not foreground and not self.renders_in_background:
             return  # tail kept; rendered when a viewer arrives (see wake)
         self._ensure_pump()
 
@@ -946,7 +984,7 @@ class ScreenFeeder:
                     continue
                 # Background from here. A harness that renders only while
                 # attached stops now and keeps its tail for the next viewer.
-                if not self.background_render:
+                if not self.renders_in_background:
                     return
                 # The daemon-wide budget first (every background session
                 # shares it), then this session's own pacing.
@@ -970,6 +1008,11 @@ class ScreenFeeder:
     async def drained(self) -> None:
         """Wait until everything submitted so far has been rendered."""
         await self._idle.wait()
+
+    def set_background_delay(self, delay: float) -> None:
+        """Change the per-slice background pacing of a running feeder."""
+        self._background_delay = max(0.0, float(delay))
+        self._pace_changed.set()
 
     def wake(self) -> None:
         """Reconsider background pacing after a session focus change.

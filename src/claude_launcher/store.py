@@ -416,6 +416,12 @@ DAEMON_DEFAULTS = {
     # to, in KiB per second (a token bucket shared by all of them). Attached
     # sessions are not subject to it. pyte manages ~660 KiB/s on this class
     # of machine; thirty unattended pi sessions asked for more than that.
+    # 0 switches background rendering off: output of unattended sessions is
+    # parked as a bounded tail and rendered when a viewer attaches. (Before
+    # 2026-11-26 a 0 was clamped to 1 B/s, i.e. "almost stopped".)
+    # background_render_delay and this one apply live when saved from the
+    # Settings page (PUT /api/background-render-setting); a hand-edited
+    # config is read at daemon start.
     "background_render_budget_kib": 256,
     "restore": True,
     # Seconds of event-loop lateness at or above which the daemon writes a

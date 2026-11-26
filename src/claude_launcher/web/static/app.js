@@ -38404,6 +38404,7 @@ function openSettings(section) {
   refreshTestOutputDir();
   refreshPlannerToken();
   refreshLoopLagSetting();
+  refreshBgRenderSetting();
   refreshLoginLifetime();
   refreshSweepBatchSetting();
   refreshKeySwitchSetting();
@@ -46888,6 +46889,7 @@ function renderWorkspaces() {
   view.appendChild(testOutputDirCard());
   view.appendChild(plannerTokenCard());
   view.appendChild(loopLagSettingCard());
+  view.appendChild(bgRenderSettingCard());
   view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
   view.appendChild(keySwitchSettingCard());
@@ -50189,6 +50191,135 @@ function plannerTokenCard() {
   });
   row.appendChild(clear);
   card.appendChild(row);
+  return card;
+}
+
+/* Background session rendering (claunch-0ephi.1) -- daemon.background_render_budget_kib
+   and daemon.background_render_delay, read and written with GET/PUT
+   /api/background-render-setting. The budget is the ceiling, in KiB per second, on
+   the screen rendering done for sessions nobody is looking at (all of them
+   together); 0 switches that rendering off: their output is parked as a
+   bounded tail and rendered when a viewer opens the session. The delay is
+   the per-session pause between 4 KiB slices. Both apply to the running
+   daemon at once; running is what it renders with now. A budget of 0 used
+   to be clamped to 1 B/s ("almost stopped"); it now means off. */
+let bgRenderSetting = {
+  budget: 256, delay: 0.05, defaults: null, running: null,
+  draft: null, loaded: false, error: "", busy: false,
+};
+
+function takeBgRenderSetting(data) {
+  Object.assign(bgRenderSetting, {
+    budget: Number(data.budget_kib), delay: Number(data.delay),
+    defaults: data.defaults || null, running: data.running || null,
+    draft: null, loaded: true, error: "",
+  });
+}
+
+async function refreshBgRenderSetting() {
+  try {
+    const resp = await api("/api/background-render-setting");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeBgRenderSetting(data);
+  } catch (err) {
+    bgRenderSetting.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveBgRenderSetting(body) {
+  bgRenderSetting.busy = true;
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/background-render-setting", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takeBgRenderSetting(data);
+  } catch (err) {
+    bgRenderSetting.error = String(err);
+  }
+  bgRenderSetting.busy = false;
+  renderWorkspaces();
+}
+
+/* A field's text: a number >= 0, or null. */
+function bgRenderParse(text) {
+  const t = String(text ?? "").trim();
+  if (t === "") return null;
+  const n = Number(t);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function bgRenderNowLine(run) {
+  if (!run) return "Now: unknown.";
+  if (!run.enabled) return "Now: background rendering is off; unattended sessions render when a viewer opens them.";
+  return `Now: unattended sessions render at up to ${run.budget_kib} KiB/s in total, ` +
+    `pausing ${run.delay}s between slices.`;
+}
+
+function bgRenderSettingCard() {
+  const st = bgRenderSetting;
+  const card = el("section", "ws-add bg-render-settings");
+  card.appendChild(el("h3", null, "Background session rendering"));
+  card.appendChild(el("p", "wf-note",
+    "The daemon draws each session's screen from its output. For sessions nobody " +
+    "is looking at, that drawing is limited to the budget below, shared by all of them. " +
+    "A budget of 0 turns it off: their output is kept as a bounded tail and drawn when you " +
+    "open the session. Applies at once, no restart. Same as " +
+    "daemon.background_render_budget_kib and daemon.background_render_delay. " +
+    "A 0 saved before this change meant 1 B/s; it now means off."));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", "Reading…"));
+    return card;
+  }
+  const row = el("div", "ws-add-row");
+  const field = (labelText, id, value, step) => {
+    const label = el("label", null, labelText);
+    const input = document.createElement("input");
+    input.type = "number";
+    input.id = id;
+    input.min = "0";
+    input.step = step;
+    input.value = value;
+    input.disabled = st.busy;
+    label.appendChild(input);
+    row.appendChild(label);
+    return input;
+  };
+  const budget = field("Budget (KiB/s, 0 = off) ", "bg-render-budget",
+    st.draft && st.draft.budget !== undefined ? st.draft.budget : String(st.budget), "1");
+  const delay = field("Pause between slices (seconds) ", "bg-render-delay",
+    st.draft && st.draft.delay !== undefined ? st.draft.delay : String(st.delay), "0.01");
+  const remember = () => { st.draft = { budget: budget.value, delay: delay.value }; };
+  budget.addEventListener("input", remember);
+  delay.addEventListener("input", remember);
+  const save = el("button", null, "Save");
+  save.type = "button";
+  save.disabled = st.busy;
+  save.addEventListener("click", () => {
+    const b = bgRenderParse(budget.value);
+    const d = bgRenderParse(delay.value);
+    if (b === null || d === null) {
+      st.error = "The budget and the pause must be numbers >= 0.";
+      renderWorkspaces();
+      return;
+    }
+    st.error = "";
+    saveBgRenderSetting({ budget_kib: b, delay: d });
+  });
+  row.appendChild(save);
+  card.appendChild(row);
+  if (st.defaults) {
+    card.appendChild(el("p", "wf-note",
+      `Defaults: ${st.defaults.budget_kib} KiB/s, ${st.defaults.delay}s.`));
+  }
+  card.appendChild(el("p", "wf-note", bgRenderNowLine(st.running)));
   return card;
 }
 
