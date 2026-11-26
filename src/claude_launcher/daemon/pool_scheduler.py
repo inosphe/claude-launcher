@@ -443,7 +443,15 @@ class PoolScheduler:
         remote = cfg["push_remote"]
         if _out(top, "remote", "get-url", remote) is None:
             raise Refused(f"the repository has no remote {remote!r}")
-        branch = _out(top, "symbolic-ref", "-q", "--short", "HEAD") or None
+        # The branch recorded when the request was made (claunch-i5bqz.10);
+        # a client from before the field leaves it out, and then the
+        # checkout's current branch stands in.
+        if "branch" in info:
+            branch = str(info["branch"]) if info["branch"] else None
+        else:
+            branch = _out(top, "symbolic-ref", "-q", "--short", "HEAD") or None
+        moved = branch is not None and _git(
+            top, "merge-base", "--is-ancestor", head, f"refs/heads/{branch}").returncode != 0
         listed = _out(top, "for-each-ref", "--contains", head, "--format=%(refname)",
                       f"refs/remotes/{remote}/") or ""
         prefix = f"refs/remotes/{remote}/"
@@ -453,6 +461,10 @@ class PoolScheduler:
             return {"ref": branch if branch in on_remote else on_remote[0], "pushed": None}
         if branch is None:
             raise Refused(f"{head[:12]} is on no remote and HEAD is detached: no branch to push")
+        if moved:
+            # The branch went on without this commit (a reset, another line):
+            # pushing ``head`` under its name would move it back.
+            raise Refused(f"{head[:12]} is on no remote and {branch} no longer contains it")
         if branch in cfg["push_protected"]:
             raise Refused(f"{head[:12]} is on no remote and {branch} is a protected branch")
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0")

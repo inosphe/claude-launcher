@@ -461,6 +461,103 @@ def test_a_protected_branch_is_never_pushed(tmp_path, repo):
     assert _git(bare, "rev-parse", "refs/heads/master") == before
 
 
+
+def _refusal_of(tmp_path, clone, info_edit=None, after_ask=None):
+    seen = {}
+    real_note = WindowManager.pool_note
+
+    def note(self, gid, value):
+        seen.setdefault(gid, value)
+        return real_note(self, gid, value)
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        info = rig.info()
+        if info_edit is not None:
+            info_edit(info)
+        if after_ask is not None:
+            after_ask()
+        answer = await _sweep(rig, info)
+        await rig.sched.run_once()
+        return rig, answer["grant_id"]
+
+    WindowManager.pool_note = note
+    try:
+        rig, gid = asyncio.run(run())
+    finally:
+        WindowManager.pool_note = real_note
+    return rig, seen.get(gid) or {}
+
+
+def test_the_branch_is_recorded_when_the_request_is_made(tmp_path, repo):
+    """claunch-i5bqz.10: the checkout moving to another branch while the
+    request waits does not change the name the head is pushed under."""
+    clone, bare = repo
+    _git(clone, "switch", "-q", "-c", "s1-asked")
+    recorded = _commit(clone, "tests/test_asked.py", "a = 1\n")
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        info = rig.info()
+        assert info["branch"] == "s1-asked"
+        _git(clone, "switch", "-q", "-c", "s1-elsewhere")
+        await _sweep(rig, info)
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    job = asyncio.run(run())
+    assert job["ref"] == "s1-asked" and job["commit"] == recorded
+    assert _git(bare, "rev-parse", "refs/heads/s1-asked") == recorded
+    assert subprocess.run(["git", "-C", str(bare), "rev-parse", "--verify", "-q",
+                           "refs/heads/s1-elsewhere"], capture_output=True).returncode != 0
+
+
+def test_a_recorded_branch_that_dropped_the_head_runs_here(tmp_path, repo):
+    clone, bare = repo
+    _git(clone, "switch", "-q", "-c", "s1-reset")
+    base = _git(clone, "rev-parse", "HEAD")
+    _commit(clone, "tests/test_gone.py", "g = 1\n")
+    rig, note = _refusal_of(tmp_path, clone,
+                            after_ask=lambda: _git(clone, "reset", "-q", "--hard", base))
+    assert "s1-reset no longer contains it" in note.get("refused", ""), note
+    assert rig.pool.list_leases()["jobs"] == []
+    assert subprocess.run(["git", "-C", str(bare), "rev-parse", "--verify", "-q",
+                           "refs/heads/s1-reset"], capture_output=True).returncode != 0
+
+
+def test_a_request_from_a_detached_head_records_no_branch_and_runs_here(tmp_path, repo):
+    clone, _ = repo
+    _commit(clone, "tests/test_det.py", "d = 1\n")
+    _git(clone, "switch", "-q", "--detach", "HEAD")
+    recorded = {}
+    _, note = _refusal_of(tmp_path, clone, info_edit=lambda info: recorded.update(info))
+    assert recorded["branch"] is None
+    assert "HEAD is detached" in note.get("refused", ""), note
+
+
+def test_an_old_client_without_the_branch_field_reads_the_checkout(tmp_path, repo):
+    """A request from a client before claunch-i5bqz.10 carries no ``branch``:
+    the checkout's branch stands in, as before."""
+    clone, bare = repo
+    _git(clone, "switch", "-q", "-c", "s1-old")
+    recorded = _commit(clone, "tests/test_old.py", "o = 1\n")
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        info = rig.info()
+        info.pop("branch")
+        await _sweep(rig, info)
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    job = asyncio.run(run())
+    assert job["ref"] == "s1-old"
+    assert _git(bare, "rev-parse", "refs/heads/s1-old") == recorded
+
+
 # ---- giving back: the window queue's own place, and the attempt cap ---------- #
 
 def test_a_silent_lease_returns_the_request_to_its_place_then_it_runs_here(tmp_path, repo):

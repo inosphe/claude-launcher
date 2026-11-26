@@ -539,9 +539,16 @@ change:  pending -> applied | rejected | superseded
   직전에 기록된 head SHA를 `git push <pool_push_remote> <sha>:refs/heads/<branch>`로
   보낸다. 강제 push는 하지 않는다. `GIT_TERMINAL_PROMPT=0`과 `pool_push_timeout`을
   건다.
+- `<branch>`는 요청 시점의 브랜치다(claunch-i5bqz.10). 클라이언트가
+  `borrow_info.branch`에 `symbolic-ref --short HEAD`를 싣고, detached HEAD면 `null`을
+  싣는다. 요청이 큐에서 기다리는 동안 체크아웃이 다른 브랜치로 옮겨 가도 push 이름은
+  바뀌지 않는다. 그 필드가 없는 옛 클라이언트의 요청은 push 시점의 체크아웃 브랜치를 쓴다.
+- push 전에 `refs/heads/<branch>`가 head를 포함하는지(`merge-base --is-ancestor`)
+  확인한다. 포함하지 않으면(reset, 다른 갈래로 이동) push하지 않는다.
 - head가 이미 remote ref에 포함되어 있으면 push하지 않고 그 ref를 job의 `ref`로 쓴다.
-- detached HEAD, `pool_push_protected`의 브랜치(기본 master·main), push 거절·
-  시간 초과는 그 요청을 `refused`로 표시하고 borrow를 풀어 로컬에서 실행하게 한다.
+- 다음 경우에는 그 요청을 `refused`로 표시하고 borrow를 풀어 로컬에서 실행하게 한다:
+  detached HEAD, `pool_push_protected`의 브랜치(기본 master·main), head를 더는
+  포함하지 않는 브랜치, push 거절·시간 초과.
 
 ### 10.3 회수와 재시도
 
