@@ -18,6 +18,10 @@
      with `expect` = the block the page showed) and the badge follows;
    - a preset pressed while the card has unsaved edits is refused in the
      page, nothing sent;
+   - a mesh apply answered 409 (another writer changed the block) writes
+     nothing, reads the policy again and shows it, keeps it across a
+     re-render of the Settings card, and a second press applies with the
+     block read again as `expect` (claunch-trh9f.6.2.2);
    - the mesh page reads the preset applied on Settings back, and the other
      way round;
    - a mirror mesh's preset buttons are disabled;
@@ -257,6 +261,42 @@ const server = http.createServer((req, res) => {
     assert.deepEqual(meshApply.body.expect, meshShown, 'the mesh apply carries the block the page showed (claunch-trh9f.6.2)');
     assert.deepEqual(policies.claunch.delivery.strategies.fyi, { mode: 'window', window_secs: 300 });
     assert.equal(await mcard.locator('select[data-strategy="fyi"]').inputValue(), 'window', 'the rows show the applied table');
+
+    // ---- a 409 reads the policy again, and the retry carries the new block (claunch-trh9f.6.2.2) ----
+    // Another writer (the CLI, another window) puts the performance table in
+    // after this card read the eco one.
+    const stale = clone(policies.claunch.delivery);
+    policies.claunch.delivery = { ...clone(policies.claunch.delivery), strategies: clone(MESH_PRESETS.performance) };
+    await press(mcard.locator('button[data-action="preset-eco"]'));
+    await mcard.locator('.delivery-preset-confirm').waitFor();
+    sent = calls.length;
+    await press(mcard.locator('button[data-action="preset-apply"]'));
+    await view.locator('.mesh-strategy-settings .mesh-strategies-error').waitFor();
+    assert.equal(calls.length, sent + 1, 'one apply sent');
+    assert.deepEqual(calls.at(-1).body.expect, stale, 'the refused apply carried the block the page had read');
+    assert.deepEqual(policies.claunch.delivery.strategies, MESH_PRESETS.performance, 'the 409 wrote nothing');
+    mcard = view.locator('.mesh-strategy-settings');
+    assert.match(await mcard.locator('.mesh-strategies-error').textContent(), /changed after this screen read it/);
+    assert.equal(await mcard.locator('.delivery-preset-confirm').count(), 0, 'the confirm box is closed');
+    assert.equal(await badge(mcard), 'performance', 'the badge follows the block read again');
+    assert.equal(await mcard.locator('select[data-strategy="fyi"]').inputValue(), '', 'the rows show the block read again (fyi follows default in performance)');
+    // The Settings card rebuilds the editor from its own copy: it must hold
+    // the block read again too, or a re-render puts the stale one back. A
+    // plain re-render (no fetch): openSettings() would read the server again
+    // and hide a stale copy.
+    await page.evaluate(() => renderWorkspaces());
+    mcard = view.locator('.mesh-strategy-settings');
+    assert.equal(await badge(mcard), 'performance', 'a re-render keeps the block read again');
+    // The retry is a plain second press: its expect is the current block and it is applied.
+    await press(mcard.locator('button[data-action="preset-eco"]'));
+    await mcard.locator('.delivery-preset-confirm').waitFor();
+    const current = clone(policies.claunch.delivery);
+    await press(mcard.locator('button[data-action="preset-apply"]'));
+    await page.waitForFunction(() => document.querySelector('.mesh-strategy-settings .delivery-preset-badge')?.dataset.presetBadge === 'eco', null, POLL);
+    assert.equal(calls.at(-1).body.dry_run, false);
+    assert.deepEqual(calls.at(-1).body.expect, current, 'the retry carries the block read after the 409');
+    assert.deepEqual(policies.claunch.delivery.strategies, MESH_PRESETS.eco, 'the retry is applied');
+    assert.equal(await view.locator('.mesh-strategy-settings .mesh-strategies-error').count(), 0, 'the conflict line is gone after the retry');
 
     // ---- the mesh page reads it back and applies the other preset ----
     const openMeshPage = async () => {

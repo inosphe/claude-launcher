@@ -73501,7 +73501,11 @@ function meshDeliveryStrategiesEditor(mesh, opts = {}) {
   const send = async (path, init) => {
     const resp = await api(url + path, init);
     const doc = await resp.json().catch(() => ({}));
-    if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
+    if (!resp.ok) {
+      const err = new Error(doc.error || `HTTP ${resp.status}`);
+      err.status = resp.status;
+      throw err;
+    }
     return doc;
   };
   const loadHistory = async () => {
@@ -73565,7 +73569,27 @@ function meshDeliveryStrategiesEditor(mesh, opts = {}) {
         return pickPreset(name);
       },
       onApply: (name) => run(async () => {
-        const doc = await send("/preset", presetBody(name, false));
+        let doc;
+        try {
+          doc = await send("/preset", presetBody(name, false));
+        } catch (err) {
+          if (err.status !== 409) throw err;
+          // 409: the delivery block changed since this editor read it and
+          // nothing was written (claunch-trh9f.6.2.2). Read the policy again
+          // so the next apply carries the current block as its `expect`,
+          // and hand it to the host screen: a host that rebuilds the editor
+          // from its own copy (the Settings card) would otherwise put the
+          // stale block back.
+          const fresh = await send("");
+          state.policy = fresh.policy || state.policy;
+          if (fresh.delivery_preset) state.preset = fresh.delivery_preset;
+          state.presetConfirm = null;
+          state.notice = "";
+          state.history = null;
+          if (typeof opts.onSaved === "function") opts.onSaved(state.policy);
+          state.error = tx("settings.deliveryPreset.conflict");
+          return;
+        }
         settle(doc, tx("settings.deliveryPreset.applied", {
           name: tx(`settings.deliveryPreset.name.${name}`, null, name) }));
       }),
