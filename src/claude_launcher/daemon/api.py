@@ -12645,7 +12645,10 @@ async def _spawn_gate_create(app, spec: dict, asker: str, record: dict) -> Tuple
     request filed before the guard was consulted: a spawn is gated before it
     is created, so the person may approve while memory is already over the
     limit, and their approval is the permission the guard exists to ask for
-    -- demoting it to a wait would ask the same person twice."""
+    -- demoting it to a wait would ask the same person twice. A create the
+    clock runs from that same wait (its release, its deadline) is measured
+    again at the launch: the wait moves back to pending if the pressure
+    returned in between (claunch-gdy6i.1)."""
     actor = actors.make(actors.AGENT, asker, via="spawn-gate",
                         reason=f"setup:{record.get('setup') or spawn_gate.SETUP_APPROVED}")
     request = _GateRequest(app, asker, actor)
@@ -12658,9 +12661,13 @@ async def _spawn_gate_create(app, spec: dict, asker: str, record: dict) -> Tuple
     # not a hole an agent could use to start a session over the memory
     # limit; if `retry` is ever opened to agents, it has to leave this
     # condition first. `SETUP_AGENT` (the clock's own create, a time-out or
-    # a release) is NOT here: while pressure holds those wait instead.
-    if (record.get("memory_wait")
-            or record.get("setup") == spawn_gate.SETUP_APPROVED):
+    # a release) is NOT here: those are measured at the launch, so a
+    # pressure that came back after the wait's own check refuses them and
+    # the request stays the wait (claunch-gdy6i.1). A `memory_wait` row is
+    # not an answer by itself -- the release and the deadline run through
+    # this same condition, and an override there would start the session on
+    # the reading that has already been overtaken.
+    if record.get("setup") == spawn_gate.SETUP_APPROVED:
         extra["memory_override"] = True
     if record.get("id"):
         extra["memory_wait_record"] = str(record["id"])
