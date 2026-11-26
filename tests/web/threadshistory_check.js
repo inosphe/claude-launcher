@@ -215,6 +215,43 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.strictEqual(orphan.byClass('th-quote-go').length, 0);
   assert.strictEqual(mmsgs[0].byClass('th-quote').length, 0);      // a plain message quotes nothing
 
+  // An embedded message (claunch-8aw16.10): the page draws the cards from the
+  // shared pane renderer, so the session pane and this page are one renderer.
+  // All three resolved shapes are drawn, and each card keeps an address to
+  // its place -- one whose original cannot be read still links there (the
+  // user's 「실패하는 경우에도 이동 가능한 링크는 만들어줘」).
+  reply = () => ({ threads: [
+    thread('th-e', 's1', 'open', [
+      ['user', 'quoting', { id: 'm-44444444', embed_cards: [
+        { thread: 'th-a1b2c3', id: 'm-11111111', status: 'ok', author: 'agent', session: 's1',
+          title: 'Source', at: '2026-10-14T10:00:00+00:00', excerpt: 'the original text' },
+        { thread: 'th-a1b2c3', id: 'm-22222222', status: 'remote', session: 's9', title: 'Elsewhere' },
+        { thread: 'th-a1b2c3', id: 'm-33333333', status: 'missing' },
+      ] }],
+    ]),
+  ], total: 1, page: 1, per_page: 20, pages: 1, sessions });
+  page.state.page = 1;
+  page.load();
+  await tick();
+  const [embeded] = view.byClass('thh-thread');
+  const [carrying] = embeded.byClass('thh-msg');
+  const ecards = carrying.byClass('th-embed');
+  assert.strictEqual(ecards.length, 3,
+                     `three embed cards are drawn on the all-threads page (got ${ecards.length})`);
+  assert.deepStrictEqual(ecards.map(a => a.className),
+                         ['th-embed th-embed-ok', 'th-embed th-embed-remote', 'th-embed th-embed-missing']);
+  assert.deepStrictEqual(ecards.map(a => a.href), [
+    '#/threads/tree/th-a1b2c3/m-11111111',
+    '#/threads/tree/th-a1b2c3/m-22222222',
+    '#/threads/tree/th-a1b2c3/m-33333333',
+  ]);
+  assert.ok(ecards[0].textContent.includes('the original text'), 'the ok card shows the original text');
+  assert.ok(ecards[0].byClass('th-embed-at').length === 1, 'the ok card shows when the original was written');
+  assert.ok(ecards[1].textContent.includes('Elsewhere'), 'the remote card names its title');
+  assert.ok(ecards[1].textContent.includes('제목만'), 'the remote card says only the title is shown');
+  assert.ok(!ecards[1].textContent.includes('the original text'), 'the remote card shows no text it never read');
+  assert.ok(ecards[2].textContent.includes('찾을 수 없습니다'), 'the missing card says the original is gone');
+
   // An error is shown, and a closed page does not redraw.
   reply = () => ({ error: 'boom' });
   ctx.api = async url => { calls.push(url); return { ok: false, status: 500, json: async () => reply(url) }; };

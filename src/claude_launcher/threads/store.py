@@ -640,8 +640,11 @@ def _embeds(value) -> Optional[str]:
     from the original, so an edited or deleted message shows through instead
     of leaving a stale copy. A reference is written ``m-xxxxxxxx`` (the
     owning thread is looked up here when this store holds it) or
-    ``<th-id>/m-xxxxxxxx``; an id this store does not hold keeps the empty
-    thread, and the read reports it as missing or resolves it remotely."""
+    ``<th-id>/m-xxxxxxxx``. A bare ``m-xxxxxxxx`` this store does not hold is
+    reported missing on the read -- there is no thread id to ask about it. A
+    ``<th-id>/m-xxxxxxxx`` this store does not hold is resolved remotely when
+    the reader is a guest of that thread on another daemon (title and owner
+    session only), and reported missing otherwise."""
     if value in (None, [], ()):
         return None
     if not isinstance(value, list):

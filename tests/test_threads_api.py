@@ -2428,6 +2428,30 @@ def test_a_message_embeds_another_threads_message_as_a_card(tmp_path):
         assert named["embeds"] == [{"thread": source_tid, "id": src_mid}]
         assert named["embed_cards"][0]["status"] == "ok"
 
+        # A reference to a thread of another daemon (the user's permission
+        # branch): the reader holds a guest pointer for it here, so the card
+        # is the remote shape -- title and owner session only, no text this
+        # daemon never read. Without the pointer the same reference is
+        # missing, so the two branches are told apart by the store row.
+        S.ThreadStore(tmp_path / "threads.sqlite3").remote_guest_put(
+            "s2", "pcB", "th-abcdef01", owner="s9", title="Elsewhere")
+        await req("POST", f"/api/threads/{host_tid}/messages",
+                  {"session": "s2", "text": "remote", "embeds": ["th-abcdef01/m-5a6b7c8d"]})
+        await req("POST", f"/api/threads/{host_tid}/messages",
+                  {"session": "s2", "text": "no pointer",
+                   "embeds": ["th-baadf00d/m-5a6b7c8d"]})
+        host = await req("GET", f"/api/threads/{host_tid}?reader=s2")
+        far = [m for m in host["messages"]
+               if (m.get("embeds") or [{}])[0].get("thread") == "th-abcdef01"][-1]
+        card = far["embed_cards"][0]
+        assert card["status"] == "remote"
+        assert card["thread"] == "th-abcdef01" and card["id"] == "m-5a6b7c8d"
+        assert card["session"] == "s9" and card["title"] == "Elsewhere"
+        assert "excerpt" not in card and "author" not in card     # nothing it never read
+        lone = [m for m in host["messages"]
+                if (m.get("embeds") or [{}])[0].get("thread") == "th-baadf00d"][-1]
+        assert lone["embed_cards"][0]["status"] == "missing"
+
         # A reference that names no message is refused where it is written.
         await req("POST", f"/api/threads/{host_tid}/messages",
                   {"session": "s2", "text": "bad", "embeds": ["th-abcdef"]}, status=400)
