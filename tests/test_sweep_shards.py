@@ -602,3 +602,30 @@ def test_a_receipt_without_known_failures_is_judged_as_before():
     assert sweep.known_failures_of(window) is None
     assert sweep.known_failures_of({"borrowed": {"pool": {}}}) is None
     assert sweep.known_failures_of(None) is None
+
+
+def test_a_string_known_failures_takes_nothing_out(repo, receipts, tmp_path):
+    """A targeted receipt keeps its ``--known-failures`` file path under the
+    same key (claunch-wuaup). That string is not the pool's record: it is
+    judged as a receipt without known failures, and reading it does not
+    raise (claunch-i5bqz.13)."""
+    base = {"dirty": False, "exit_code": 0, "known_failures": "tests/known.txt"}
+    assert sweep.is_green({**base, "counts": {"passed": 3}})
+    assert not sweep.is_green({**base, "counts": {"passed": 3, "failed": 1}})
+    assert sweep._known_excluded(base) == 0
+    for odd in (["a"], 3, None):
+        assert sweep._known_excluded({"known_failures": odd}) == 0
+
+    # The shard merge gathers only the pool's records: a shard receipt
+    # carrying a string assembles as one without known failures.
+    command = _fake_pytest(tmp_path)
+    commit = _git(repo, "rev-parse", "HEAD")
+    for index in range(4):
+        assert _run_shard(repo, receipts, command, index) == 0
+    path = sweep.shard_receipt_path(repo, commit, 0, 4, receipts)
+    shard0 = json.loads(path.read_text())
+    shard0["known_failures"] = "tests/known.txt"
+    path.write_text(json.dumps(shard0))
+    assert _assemble(repo, receipts) == 0
+    receipt = json.loads(sweep.receipt_path(repo, commit, receipts).read_text())
+    assert "known_failures" not in receipt and sweep.is_green(receipt)

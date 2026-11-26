@@ -626,9 +626,21 @@ def known_failures_of(window: Optional[dict]) -> Optional[dict]:
             "key": baseline.get("key"), "commit": baseline.get("commit")}
 
 
+def _known_failures(receipt) -> dict:
+    """The receipt's pool ``known_failures`` record, or ``{}``.
+
+    A targeted receipt (``tools/changed_tests.py``) has used the same key
+    since claunch-wuaup for the path of its ``--known-failures`` file, a
+    string. That is not this record and takes nothing out of the verdict;
+    reading it as one raised ``AttributeError`` (claunch-i5bqz.13).
+    """
+    known = receipt.get("known_failures") if isinstance(receipt, dict) else None
+    return known if isinstance(known, dict) else {}
+
+
 def _known_excluded(receipt: dict) -> int:
     try:
-        return max(0, int((receipt.get("known_failures") or {}).get("excluded") or 0))
+        return max(0, int(_known_failures(receipt).get("excluded") or 0))
     except (TypeError, ValueError):
         return 0
 

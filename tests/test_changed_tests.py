@@ -4668,6 +4668,25 @@ def test_a_rejected_run_exits_red_whatever_pytest_said(repo, tmp_path):
     assert changed_tests.find_receipt(repo, "r" * 40, files, receipts) is None
 
 
+def test_a_known_failures_run_is_found_again(repo, tmp_path):
+    """A run given ``--known-failures`` files the file's path under
+    ``known_failures``; the same run asked again finds its green receipt.
+    Since the pool's ``known_failures`` record (claunch-i5bqz.5) the judge
+    read that string as the record and raised (claunch-i5bqz.13)."""
+    cmd = [sys.executable, "-c", "print('3 passed')"]
+    receipts = tmp_path / "receipts"
+    files = ["tests/test_mesh.py"]
+    deselect = ("tests/test_mesh.py::test_known",)
+    code = changed_tests.run_and_record(
+        repo, files, cmd, "k" * 40, "master", receipts,
+        deselect=deselect, known_failures="tests/known.txt",
+    )
+    assert code == 0
+    found = changed_tests.find_receipt(repo, "k" * 40, files, receipts, deselect=deselect)
+    assert found is not None and found["known_failures"] == "tests/known.txt"
+    assert changed_tests.receipt_passes(found)
+
+
 def test_a_run_judged_in_the_queue_files_a_receipt_that_did_not_run(
     repo, gate, monkeypatch, capsys
 ):
