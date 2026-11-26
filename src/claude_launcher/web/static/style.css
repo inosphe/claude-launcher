@@ -12027,6 +12027,17 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .thh-rowsub { display: flex; gap: 8px; font-size: 11px; min-width: 0; }
 .thh-excerpt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thh-badge { font-size: 10px; text-transform: uppercase; letter-spacing: .04em; padding: 0 5px; border-radius: 6px; background: #1f6feb; color: #fff; }
+/* What the person has not read yet (claunch-8aw16.6). The row keeps the
+   session's place and gains a left rule plus a stronger title; the count is
+   the store's number, so it matches in every browser. */
+.thh-row.thh-unread { box-shadow: inset 2px 0 0 #d29922; }
+.thh-row.thh-unread.thh-trow .thh-title { font-weight: 700; }
+.thh-row:hover.thh-unread { background: #1c1a12; }
+.thh-unreadn { font-size: 10px; padding: 0 6px; border-radius: 8px; border: 1px solid #d29922; color: #d29922; white-space: nowrap; }
+/* A message the person has not read: the bubble keeps its author's colours
+   and gains the same amber edge the row carries. */
+.thh-msg.thh-unreadmsg { box-shadow: inset 3px 0 0 #d29922; }
+.thh-unreadonly.active { border-color: #d29922; color: #d29922; }
 .thh-detail { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .thh-msgs { display: flex; flex-direction: column; gap: 6px; }
 /* The page before the one shown, and the end of the conversation

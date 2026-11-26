@@ -66,7 +66,18 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   움직이고, 그 요청이 타임라인 수집기를 깨워 다음 주기를 기다리지 않는다. 타임라인은 그 위치에 닿은 thread 보고
   결정을 「사용자가 thread를 읽음」으로 닫는다(`docs/timeline.md`). `mark_read` 없는 읽기 — 에이전트의 문맥 조회,
   타임라인의 thread 페이지, 재전송 — 는 읽음이 아니고, 에이전트가 `mark_read=1`을 붙이면 403이다.
-  브라우저는 그와 별도로 이 브라우저가 본 마지막 seq를 `localStorage`에 둔다(패널의 새 글 표시용이며 서버로 가지 않는다).
+- 사용자가 아직 읽지 않은 것(`user_unread`, claunch-8aw16.6)은 그 저장된 `user_read`를 기준으로 센다:
+  `messages` 가운데 `seq > user_read`이고 작성자가 `user`가 아닌 행의 수다. 저장된 값과의 비교뿐이라
+  화면을 그릴 때 다시 계산하지 않고, 시각·렌더 순서는 보지 않는다. 그래서 두 브라우저가 같은 수를 본다.
+  - `GET /api/threads/index`의 각 쓰레드와 `GET /api/threads`(패널 목록)·`GET /api/threads/{id}`(상세)의
+    `thread`가 `user_unread`를 함께 싣는다. 메시지별 읽음 여부는 응답의 `thread.user_read`와 각 `seq`를
+    비교해 정한다 — 메시지 레코드에는 읽음 필드를 따로 두지 않는다.
+  - 쓰레드 기록 화면(`threads-history.js`)은 그 수로 목록 행을 강조하고(`.thh-unread`) 「N 안 읽음」을 적으며,
+    대화 안에서 `seq > user_read`인 메시지에 `.thh-unreadmsg`를 붙인다. 작성자가 `user`인 메시지는 언제나
+    읽음이다. 「안 읽은 것만」 토글은 이미 받은 목록 답을 걸러 그리므로 데몬에 다시 묻지 않는다.
+  - 대시보드 thread 패널(`threads-pane.js`)의 새 글 점은 이제 이 서버 값(`user_unread > 0`)을 쓴다.
+    브라우저가 본 마지막 seq를 두던 `claunch_threadread:<세션>` localStorage 항목은 더 이상 읽지 않고
+    (지우지도 않는다 — 구버전 데몬은 `user_unread`를 답하지 않으므로 그때는 그 값으로 되돌아간다).
 
 ## 메시지 재전송·revert (claunch-tpbqz)
 

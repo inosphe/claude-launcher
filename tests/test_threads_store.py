@@ -1076,6 +1076,36 @@ def test_t16_the_persons_read_position_moves_only_for_the_panel(st):
     assert st.read(tid, after=2, mark_read=True)["thread"]["user_read"] == 3
 
 
+def test_t16b_the_persons_unread_count_is_the_stored_position(st):
+    """claunch-8aw16.6: the list panel marks and filters by what the person
+    has not read, and it must not recompute that from clocks or render order.
+    The count is the rows after the stored ``user_read`` that the person did
+    not write, so the person's own messages are never unread and the mark
+    goes away exactly when the mark-read read moves the position."""
+    opened = st.open(S.USER, "s1", "plan", "first")
+    tid = opened["thread"]["id"]
+    st.post("s1", tid, "the agent answers")
+    st.post(S.USER, tid, "and the person types too")
+
+    row = next(t for t in st.index()["threads"] if t["id"] == tid)
+    assert row["user_unread"] == 1, "the agent's answer is unread; the person's own is not"
+    assert row["user_read"] == 0
+
+    listed = next(t for t in st.list("s1")["threads"] if t["id"] == tid)
+    assert listed["user_unread"] == 1, "the session's own list answers the same count"
+
+    # The panel's read is the only thing that moves the position, so it is the
+    # only thing that clears the mark.
+    marked = st.read(tid, mark_read=True)["thread"]
+    assert marked["user_unread"] == 0
+    assert marked["user_read"] == marked["last_seq"]
+    assert next(t for t in st.index()["threads"] if t["id"] == tid)["user_unread"] == 0
+
+    # a new agent message is unread again, and only that one
+    st.post("s1", tid, "one more")
+    assert next(t for t in st.index()["threads"] if t["id"] == tid)["user_unread"] == 1
+
+
 def test_t17_each_read_keeps_the_position_and_the_moment_it_reached(st):
     """claunch-ue1q6.3.1: the timeline closes a thread report when the person's
     reading reaches it, so it needs the moment EACH read reached a position --

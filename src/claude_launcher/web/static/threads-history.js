@@ -49,6 +49,11 @@
     // How many rows of the list panel are drawn so far, and where the panel
     // was scrolled when it last grew (claunch-jfb6u).
     listShown: 0, listScroll: 0, detailBusy: false,
+    // 「안 읽은 것만」 (claunch-8aw16.6): the list keeps the threads the
+    // person's stored read position has not reached. The store answers that
+    // count per thread (`user_unread`), so the filter recomputes nothing --
+    // it only draws fewer rows.
+    unreadOnly: false,
     // The feed's opened conversations (claunch-8aw16.4): a page carries only
     // each thread's newest messages (the server's HISTORY_PREVIEW), so a card
     // whose thread has more offers them behind 「이전 메시지」. What was opened
@@ -382,6 +387,14 @@
     return {...data, messages: kept.concat(fresh), has_older: prev.has_older === true};
   }
 
+  /* The person reads a thread only while the page is on screen
+     (claunch-8aw16.6). A tab in the background keeps polling so its list
+     stays current when it comes back, but its reads are looks, not reads:
+     without this the page would mark a thread read for a person who never
+     saw it. The store only ever moves the position forward, so a stale tab
+     cannot walk it back either. */
+  const markSuffix = () => (globalThis.document && globalThis.document.hidden ? "" : "&mark_read=1");
+
   async function loadDetail() {
     const id = target();
     const seq = ++state.detailSeq;
@@ -396,7 +409,8 @@
       // is the conversation's last page (claunch-jfb6u); older pages come
       // from loadOlderDetail. `before=0` is explicit: without it the route
       // reads forward from the start.
-      const data = await fetchJson(`/api/threads/${encodeURIComponent(id)}?before=0&limit=${DETAIL_PAGE}&mark_read=1`);
+      const data = await fetchJson(
+        `/api/threads/${encodeURIComponent(id)}?before=0&limit=${DETAIL_PAGE}${markSuffix()}`);
       if (seq !== state.detailSeq || !state.open) return;
       // Every place that reads `state.detail.thread` assumes a detail has
       // one. A read that answers with no thread (`{}` from a route that was
@@ -430,7 +444,7 @@
     state.detailBusy = true;
     try {
       const more = await fetchJson(
-        `/api/threads/${encodeURIComponent(id)}?before=${d.messages[0].seq}&limit=${DETAIL_PAGE}&mark_read=1`);
+        `/api/threads/${encodeURIComponent(id)}?before=${d.messages[0].seq}&limit=${DETAIL_PAGE}${markSuffix()}`);
       if (seq !== state.detailSeq || !state.open || !state.detail || state.detail.thread.id !== id) return;
       const seen = new Set((state.detail.messages || []).map((m) => m.seq));
       const older = (more.messages || []).filter((m) => !seen.has(m.seq));
@@ -652,7 +666,24 @@
     const reload = node("button", "wf-btn clear", "Refresh");
     reload.type = "button";
     reload.addEventListener("click", load);
-    bar.append(who, status, reload);
+    bar.append(who, status);
+    if (state.view !== "feed") {
+      // Reading only what is new (claunch-8aw16.6). The filter is a view over
+      // the answer the page already has: each thread carries the store's
+      // `user_unread`, so switching it costs a redraw, never a read.
+      const only = node("button", "wf-btn clear thh-unreadonly" + (state.unreadOnly ? " active" : ""),
+        state.unreadOnly ? "안 읽은 것만 ✓" : "안 읽은 것만");
+      only.type = "button";
+      only.setAttribute?.("aria-pressed", String(state.unreadOnly));
+      only.title = "사용자가 아직 열지 않은 메시지가 있는 쓰레드만 보기";
+      only.addEventListener("click", () => {
+        state.unreadOnly = !state.unreadOnly;
+        state.listShown = 0;
+        render();
+      });
+      bar.append(only);
+    }
+    bar.append(reload);
     return bar;
   }
 
@@ -844,6 +875,15 @@
     const msg = node("div", `thh-msg thh-${m.author}`);
     msg.dataset.seq = m.seq;
     if (m.id) msg.dataset.mid = m.id;
+    // A message the person has not read (claunch-8aw16.6): past the thread's
+    // stored read position, and not the person's own -- the person's messages
+    // are never unread to itself. The read that opening the thread makes moves
+    // the position, so the mark goes on the next redraw.
+    const seen = Number(thread && thread.user_read) || 0;
+    if (thread && thread.user_read !== undefined && m.author !== "user" && m.seq > seen) {
+      msg.classList.add("thh-unreadmsg");
+      msg.dataset.unread = "1";
+    }
     const meta = node("div", "thh-meta");
     const who = whoOf(m, thread);
     const tag = m.author === "guest" && tags ? tags.get(m.guest) : null;
@@ -1012,13 +1052,24 @@
   // thread for the mode it stands in (claunch-8aw16.3): tree's pick and
   // newest's are separate, so the newest tab never takes the tree's away.
   function threadRow(t, { withSession = false, newest = false } = {}) {
-    const row = node("button", "thh-row thh-trow" + (t.id === target() ? " active" : ""));
+    // What the person has not read (claunch-8aw16.6): the store's count over
+    // its stored read position, drawn as the row's mark. Two browsers read
+    // the same number because it comes from the server, not from this tab.
+    const unseen = Number(t.user_unread) || 0;
+    const row = node("button", "thh-row thh-trow" + (t.id === target() ? " active" : "")
+      + (unseen ? " thh-unread" : ""));
     row.type = "button";
     row.dataset.thread = t.id;
+    if (unseen) row.dataset.unread = String(unseen);
     const line = node("div", "thh-rowline");
     if (newest) line.append(node("span", "thh-badge", "newest"));
     if (withSession) line.append(node("span", "thh-sess", t.session));
     line.append(node("span", "thh-title", t.title), node("span", `thh-state thh-${t.status}`, t.status));
+    if (unseen) {
+      const mark = node("span", "thh-unreadn", `${unseen} 안 읽음`);
+      mark.title = "사용자가 아직 열지 않은 메시지";
+      line.append(mark);
+    }
     row.append(line);
     const sub = node("div", "thh-rowsub wf-note");
     sub.append(threadId(t),
@@ -1236,8 +1287,14 @@
       const head = node("button", "thh-row thh-srow" + (shut ? " collapsed" : ""));
       head.type = "button";
       head.setAttribute?.("aria-expanded", String(!shut));
+      // Under the unread-only filter the head counts what the reader is
+      // looking at (the threads of this session that hold unread messages),
+      // not every thread the session has (claunch-8aw16.6).
+      const count = state.unreadOnly
+        ? `${(index.threads || []).filter((t) => t.session === s.session).length} 안 읽음`
+        : `${s.threads} thread(s) · ${s.open} open`;
       head.append(node("span", "thh-caret", shut ? "▸" : "▾"), node("span", "thh-sess", s.session),
-        node("span", "wf-note thh-count", `${s.threads} thread(s) · ${s.open} open`));
+        node("span", "wf-note thh-count", count));
       head.addEventListener("click", () => {
         if (state.collapsed.has(s.session)) state.collapsed.delete(s.session);
         else state.collapsed.add(s.session);
@@ -1439,8 +1496,19 @@
     if (index.truncated) {
       view.append(node("p", "wf-note", `Showing the ${index.threads.length} most recent of ${index.total} threads.`));
     }
+    // 「안 읽은 것만」 draws fewer rows of the same answer (claunch-8aw16.6).
+    // The mode's own pick stays as it was: a thread the filter hides is still
+    // the one the right side shows, so pressing the filter does not move the
+    // reader's place.
+    let listed = index;
+    if (state.unreadOnly) {
+      const kept = index.threads.filter((t) => (Number(t.user_unread) || 0) > 0);
+      listed = { ...index, threads: kept };
+      view.append(node("p", "wf-note" + (kept.length ? "" : " thh-modenote"),
+        kept.length ? `안 읽은 쓰레드 ${kept.length}개만 보는 중입니다.` : "안 읽은 쓰레드가 없습니다."));
+    }
     const split = node("div", `thh-split thh-split-${state.view}`);
-    split.append(state.view === "tree" ? treeList(index) : flatList(index), detail());
+    split.append(state.view === "tree" ? treeList(listed) : flatList(listed), detail());
     view.append(split);
     wireListScroll(view);
     const box = view.querySelector?.(".thh-compose textarea");
