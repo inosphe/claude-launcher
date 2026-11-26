@@ -697,6 +697,62 @@ def test_a_replaced_ledger_file_is_read_again_from_the_start():
     assert out["totals"]["calls"] == 1 and out["totals"]["input"] == 10
 
 
+
+def _og(n, now, **kw):
+    llm_usage.record("ctxsum", provider="og", session=f"s{n}",
+                     usage={"prompt_tokens": n}, at=now, **kw)
+
+
+def test_provider_lines_keep_one_provider_and_read_only_what_was_appended():
+    now = MIDDAY
+    _og(1, now)
+    llm_usage.record("embedding", provider="omlx", session="s9",
+                     usage={"prompt_tokens": 50}, at=now)
+    # A provider whose name starts with the same letters is another provider.
+    llm_usage.record("briefing", provider="og-2", usage={"prompt_tokens": 70}, at=now)
+    got = llm_usage.provider_lines("og", now - 10, now + 10)
+    assert [l["input"] for l in got] == [1]
+    path = llm_usage._month_file(datetime.fromtimestamp(now).astimezone())
+    tail = llm_usage._tails[(str(path), "og")]
+    assert tail.offset == path.stat().st_size
+    _og(2, now)
+    whole = json.dumps({"ts": now, "at": "x", "feature": "ctxsum", "provider": "og",
+                        "ok": True, "reported": True, "input": 3, "total": 3})
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(whole[:25])  # a write still in progress
+    got = llm_usage.provider_lines("og", now - 10, now + 10)
+    assert [l["input"] for l in got] == [1, 2]
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(whole[25:] + "\n")
+    got = llm_usage.provider_lines("og", now - 10, now + 10)
+    assert [l["input"] for l in got] == [1, 2, 3]
+    # The window still bounds what comes back.
+    assert llm_usage.provider_lines("og", now + 1, now + 10) == []
+
+
+def test_provider_lines_read_a_replaced_or_shorter_file_from_the_start():
+    now = MIDDAY
+    for n in (1, 2, 3):
+        _og(n, now)
+    assert len(llm_usage.provider_lines("og", now - 10, now + 10)) == 3
+    path = llm_usage._month_file(datetime.fromtimestamp(now).astimezone())
+    first = path.read_text(encoding="utf-8").splitlines()[0]
+    fresh = path.with_name(path.name + ".new")
+    fresh.write_text(first + "\n", encoding="utf-8")
+    fresh.replace(path)
+    assert [l["input"] for l in llm_usage.provider_lines("og", now - 10, now + 10)] == [1]
+    path.write_text("", encoding="utf-8")  # same inode, shorter
+    assert llm_usage.provider_lines("og", now - 10, now + 10) == []
+
+
+def test_provider_lines_equal_load_narrowed_to_the_provider():
+    now = MIDDAY
+    for n in range(1, 6):
+        _og(n, now + n, ok=(n != 4), error=("HTTP 402" if n == 4 else ""))
+        llm_usage.record("embedding", provider="omlx", usage={"prompt_tokens": n}, at=now + n)
+    want = [l for l in llm_usage.load(now, now + 10) if l.get("provider") == "og"]
+    assert llm_usage.provider_lines("og", now, now + 10) == want
+
 def test_a_now_before_the_last_line_reads_the_window_afresh():
     now = MIDDAY
     llm_usage.record("observer", provider="ds", session="s1", usage={"prompt_tokens": 5}, at=now - 60)

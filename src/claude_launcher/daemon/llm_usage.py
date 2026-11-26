@@ -444,6 +444,91 @@ def _cached_cells(start: float, end: float, days: List[str]) -> Optional[Dict[tu
     return out
 
 
+
+class _ProviderTail:
+    """One month file read incrementally, keeping only one provider's lines
+    (claunch-8jcu5.1).
+
+    A usage card reads a single account's calls line by line -- it splits them
+    into its own windows, counts refused statuses and prices each model -- so
+    the per-day cells of :class:`_Ledger` cannot answer it, and reading the
+    whole month with :func:`load` parses every feature's lines (embedding
+    calls are nearly all of them) on every read. This keeps the byte offset it
+    reached, as :class:`_Ledger` does, and looks for the provider's name in the
+    raw bytes before parsing a line: :func:`record` writes ``json.dumps`` with
+    its default separators, so a line of that provider carries the exact bytes
+    ``"provider": "<name>"`` (the closing quote keeps ``og`` from matching
+    ``og-2``; a quote inside another field's value is escaped, so it cannot
+    form those bytes). A parsed line is still checked by value."""
+
+    def __init__(self, path: Path, provider: str):
+        self.path = path
+        self.provider = provider
+        self.needle = ('"provider": ' + json.dumps(provider, ensure_ascii=False)).encode("utf-8")
+        self.ino: Optional[int] = None
+        self.offset = 0
+        self.lines: List[dict] = []
+
+    def _reset(self, ino: Optional[int]) -> None:
+        self.ino, self.offset, self.lines = ino, 0, []
+
+    def refresh(self) -> None:
+        try:
+            st = self.path.stat()
+        except OSError:
+            self._reset(None)
+            return
+        if st.st_ino != self.ino or st.st_size < self.offset:
+            self._reset(st.st_ino)
+        if st.st_size == self.offset:
+            return
+        try:
+            with self.path.open("rb") as fh:
+                fh.seek(self.offset)
+                chunk = fh.read()
+        except OSError:
+            return
+        end = chunk.rfind(b"\n")
+        if end < 0:
+            return
+        self.offset += end + 1
+        needle, provider = self.needle, self.provider
+        for raw in chunk[:end].split(b"\n"):
+            if needle not in raw:
+                continue
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue  # a torn write in the middle of the file
+            if not isinstance(line, dict) or str(line.get("provider") or "") != provider:
+                continue
+            if isinstance(line.get("ts"), (int, float)):
+                self.lines.append(line)
+
+
+_tails: Dict[tuple, _ProviderTail] = {}
+_tails_lock = threading.Lock()
+
+
+def provider_lines(provider: str, start: float, end: float) -> List[dict]:
+    """The lines of ``provider`` stamped in ``[start, end]``, oldest file
+    first -- :func:`load` narrowed to one provider, read incrementally.
+
+    The lines are the reader's own dicts; a caller does not change them."""
+    lo = datetime.fromtimestamp(start).astimezone()
+    hi = datetime.fromtimestamp(end).astimezone()
+    out: List[dict] = []
+    with _tails_lock:
+        for month in _months(lo, hi):
+            path = ledger_dir() / f"{month}.jsonl"
+            key = (str(path), provider)
+            tail = _tails.get(key)
+            if tail is None:
+                tail = _tails[key] = _ProviderTail(path, provider)
+            tail.refresh()
+            out.extend(line for line in tail.lines if start <= line["ts"] <= end)
+    return out
+
 def _blank() -> dict:
     return {"calls": 0, "errors": 0, "unreported": 0, "total": 0,
             **{k: 0 for k in PARTS},

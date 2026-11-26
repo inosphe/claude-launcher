@@ -977,15 +977,16 @@ def _daemon_records(provider: str, now: Optional[datetime] = None) -> List[dict]
     account that left them out would fall short of what it was charged
     (claunch-8jcu5). A ledger line names the provider the feature's profile
     selects, which is the same name :func:`providers.resolve_name` gives here.
+    The month is read through :func:`llm_usage.provider_lines`, which keeps
+    only this provider's lines and parses what was appended since the last
+    read: the month file is mostly other features' lines (claunch-8jcu5.1).
     """
     from .daemon import llm_usage
 
     moment = (now or datetime.now(timezone.utc)).astimezone()
     start = moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     out: List[dict] = []
-    for line in llm_usage.load(start.timestamp(), moment.timestamp()):
-        if str(line.get("provider") or "") != provider:
-            continue
+    for line in llm_usage.provider_lines(provider, start.timestamp(), moment.timestamp()):
         error = str(line.get("error") or "")
         found = _HTTP_STATUS.search(error)
         if line.get("ok"):
