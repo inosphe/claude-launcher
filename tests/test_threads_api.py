@@ -97,7 +97,9 @@ def run(tmp_path, scenario, names=("s1", "s2"), sessions=None):
                     assert status == 304, dict(resp.headers)
                     body = await resp.read()               # and the socket says so
                     assert body == b"", body
-                    return dict(resp.headers)
+                    # header names are case-insensitive and the client
+                    # canonicalises them (`ETag` arrives as `Etag`)
+                    return {k.lower(): v for k, v in resp.headers.items()}
                 data = await resp.json()
                 assert resp.status == status, data
                 return data
@@ -516,7 +518,7 @@ def test_the_list_answers_an_unchanged_cursor_without_the_rows(tmp_path):
         # (claunch-8aw16.9 review finding 1).
         heads = await req("GET", "/api/threads?session=s1",
                           headers={"If-None-Match": f'"{rev}"'}, status=304)
-        assert heads["ETag"] == f'"{rev}"'
+        assert heads["etag"] == f'"{rev}"'
         # and a short answer is only ever given to a caller that sent `since`:
         # a cursor-less read comes back whole even when it carries the header
         whole = await req("GET", "/api/threads?session=s1",
