@@ -760,7 +760,10 @@ class RenderBudget:
     ``take(n)`` returns once ``n`` bytes of budget are available, waiting
     out the deficit at ``rate`` bytes per second. Burst is one second of
     rate, so a quiet daemon renders a fresh burst immediately and a busy one
-    settles at the rate. Foreground feeders never take from it.
+    settles at the rate. A bucket built with a rate starts full; one switched
+    on later by :meth:`set_rate` starts empty, so the tails parked while it
+    was off render at the rate instead of in one burst. Foreground feeders
+    never take from it.
 
     A rate of 0 (or less) is "off": :attr:`enabled` is False and every
     feeder leaves its background tail unrendered until a viewer focuses the
@@ -773,6 +776,7 @@ class RenderBudget:
         self._tokens = 0.0
         self._stamp = time.monotonic()
         self.set_rate(rate)
+        self._tokens = self.rate  # a fresh bucket holds one second of burst
 
     @property
     def enabled(self) -> bool:
