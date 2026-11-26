@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, Optional
 from . import worker_config as wc
 from . import worker_measure as wm
 from . import worker_policy as wp
+from . import worker_status as ws
 
 STATIC = Path(__file__).with_name("worker_settings_static")
 MEASURE_TTL = 2.0
@@ -50,8 +51,10 @@ class State:
 
     def __init__(self, *, file: Optional[Path] = None,
                  measure: Callable[[], wp.Reading] = wm.measure,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 status: Callable[[], Optional[Dict[str, Any]]] = ws.fresh) -> None:
         self.file = file
+        self._status = status
         self._measure = measure
         self._clock = clock
         self._lock = threading.Lock()
@@ -69,17 +72,25 @@ class State:
         cfg = wc.load(self.file)
         policy = wc.to_policy(cfg)
         reading = self.reading()
-        decision = wp.evaluate(policy, reading)
+        # A running ``claunch worker run`` knows its own leases and load;
+        # this process does not, so its decision is shown when it is fresh
+        # (worker_status), and this page's own only when no worker runs.
+        running = self._status()
+        if running and isinstance(running.get("decision"), dict):
+            decision_doc = running["decision"]
+        else:
+            decision_doc = wp.evaluate(policy, reading).to_dict()
         budget = wp.resolve_budget(policy, reading.cpus)
         return {
-            "config": cfg,
+            "config": wc.public(cfg),
+            "worker": _worker_view(running),
             "effective": {
                 "cpu_allowance": wp.cpu_allowance(policy, reading.cpus),
                 "budget": {"total": budget.total, "sweep_width": budget.sweep_width,
                            "targeted_width": budget.targeted_width},
             },
             "defaults": wc.defaults(),
-            "decision": decision.to_dict(),
+            "decision": decision_doc,
             "reading": {
                 "cpu_pct": reading.cpu_pct, "mem_available_mb": reading.mem_available_mb,
                 "idle_seconds": reading.idle_seconds, "cpus": reading.cpus,
@@ -92,21 +103,48 @@ class State:
     def set_daemon_edit(self, name: str, allowed: Any) -> Dict[str, Any]:
         if not isinstance(allowed, bool):
             return {"ok": False, "errors": ["remote_edit must be true or false"]}
-        cfg = wc.load(self.file)
-        try:
-            new = wc.set_remote_edit(cfg, name, allowed)
-        except KeyError:
+        missing = []
+
+        def edit(cfg):
+            try:
+                return wc.set_remote_edit(cfg, name, allowed)
+            except KeyError:
+                missing.append(name)
+                return None
+
+        wc.update(edit, self.file)
+        if missing:
             return {"ok": False, "errors": [f"unknown daemon {name!r}"]}
-        wc.save(new, self.file)
         return {"ok": True}
 
     def change(self, values: Any) -> Dict[str, Any]:
-        cfg = wc.load(self.file)
-        new, errors = wc.apply_local_change(cfg, values)
+        errors: list = []
+
+        def edit(cfg):
+            new, refused = wc.apply_local_change(cfg, values)
+            errors.extend(refused)
+            return None if refused else new
+
+        wc.update(edit, self.file)
         if errors:
             return {"ok": False, "errors": [e["detail"] for e in errors], "rejections": errors}
-        wc.save(new, self.file)
         return {"ok": True}
+
+
+def _worker_view(status: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """What the page shows about ``claunch worker run``: whether it runs,
+    and then its budget use, daemons and leases (worker_status)."""
+    if not status:
+        return {"running": False}
+    return {
+        "running": True,
+        "pid": status.get("pid"),
+        "written_at": status.get("written_at"),
+        "active_workers": status.get("active_workers"),
+        "budget": status.get("budget"),
+        "daemons": status.get("daemons") or {},
+        "leases": status.get("leases") or [],
+    }
 
 
 def _loopback_host(header: str) -> bool:
@@ -196,7 +234,14 @@ def make_handler(state: State):
                 return
             if daemon is not None:
                 allowed = values.get("remote_edit") if isinstance(values, dict) else None
-                result = state.set_daemon_edit(daemon, allowed)
+                # Same as /api/config below: an unusable settings file is a
+                # 500 with a JSON body, not a dropped connection
+                # (claunch-i5bqz.7).
+                try:
+                    result = state.set_daemon_edit(daemon, allowed)
+                except wc.ConfigError as exc:
+                    self._json(500, {"ok": False, "errors": [str(exc)]})
+                    return
                 self._json(200 if result["ok"] else 422, result)
                 return
             try:

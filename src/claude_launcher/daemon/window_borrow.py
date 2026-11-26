@@ -42,17 +42,23 @@ import json
 import logging
 import os
 import platform
-import posixpath
 import secrets
-import shutil
-import signal
-import subprocess
 import time
 from datetime import datetime, timezone
-from pathlib import Path, PurePosixPath, PureWindowsPath
+from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from .. import atomic, pytest_basetemp, reposync, store, test_window, workspaces
+from .. import atomic, pytest_basetemp, reposync, store, test_window, test_exec, workspaces
+# The run pieces shared with the test worker (claunch-i5bqz.2) live in
+# test_exec; they keep their names here so this module and its tests read
+# as before.
+from ..test_exec import (  # noqa: F401 -- re-exported
+    _LONG_FLAGS, _LONG_PATHS, _LONG_VALUED, _SCOPE_OPTIONS, _SHORT_FLAGS,
+    _SHORT_SCOPE, _SHORT_VALUED, GIT_TIMEOUT, JUNIT_MAX, OUTPUT_TAIL,
+    SETUP_TIMEOUT, SUITE_DROPPED_VARS, _arg_paths, _escapes, _kill, _lent_cwd,
+    _link_scan, _python, _run_proc, _short_bundle, _uncancelled, setup_command,
+    suite_env, vet_borrow,
+)
 from . import paths
 from . import window as window_mod
 
@@ -64,14 +70,8 @@ log = logging.getLogger(__name__)
 RECIPE_TTL = 60.0
 #: One peer call's ceiling (the relay's own is 30s).
 PEER_TIMEOUT = 15.0
-#: What of a borrowed run travels back. The output's tail carries pytest's
-#: summary and short failure lines, which is what ``tools/sweep.py`` reads.
-OUTPUT_TAIL = 256 * 1024
-JUNIT_MAX = 4 * 1024 * 1024
 #: The lender's request body ceiling for a result (output + junit + JSON).
 RESULT_BODY_MAX = 8 * 1024 * 1024
-GIT_TIMEOUT = 300.0
-SETUP_TIMEOUT = 1800.0
 #: Finished borrow records kept on the page.
 KEEP_RUNS = 20
 
@@ -125,111 +125,6 @@ def _remote_ref_of(repo: str, sha: str, keyed: Dict[str, str]) -> Optional[dict]
 
 
 _recipes: Dict[tuple, tuple] = {}
-
-#: pytest options that change which configuration, conftest files or plugins
-#: a run loads. The lender's arguments select tests; they may not reach past
-#: the borrower's checkout or swap its plugins (claunch-onqp6).
-_SCOPE_OPTIONS = ("--config-file", "--rootdir", "--confcutdir", "--override-ini")
-# The long options a lent run may carry, by what follows them: nothing, a
-# value that is not a path, or a path the checkout check applies to. A value
-# comes after ``=`` or as the next token. Any other long option -- a
-# plugin's ``--tx``/``--px``, ``--pdbcls``, ``--pythonwarnings`` -- is
-# refused rather than guessed at.
-_LONG_FLAGS = frozenset((
-    "--lf", "--last-failed", "--ff", "--failed-first", "--nf", "--new-first",
-    "--sw", "--stepwise", "--sw-skip", "--strict-markers", "--no-header",
-    "--no-summary", "--quiet", "--verbose", "--exitfirst", "--showlocals",
-    "--runxfail", "--disable-warnings"))
-_LONG_VALUED = frozenset((
-    "--tb", "--maxfail", "--durations", "--durations-min", "--capture",
-    "--numprocesses", "--maxprocesses", "--dist", "--color", "--verbosity"))
-_LONG_PATHS = frozenset(("--deselect", "--ignore", "--ignore-glob"))
-# The short options a lent run may carry, read the way pytest reads a bundle
-# such as ``-xvs``: a flag takes nothing, a valued option takes the rest of
-# its token or else the next one. Any other letter -- ``-p``, ``-c`` and
-# ``-o`` among them -- is refused rather than guessed at.
-_SHORT_FLAGS = frozenset("xqvsl")
-_SHORT_VALUED = frozenset("kmrn")
-_SHORT_SCOPE = frozenset("pco")
-
-
-def _escapes(path: str, base: str = "") -> bool:
-    """``path`` is absolute (on either OS) or leaves the checkout when read
-    from ``base``, both relative to the checkout's top."""
-    path = path.replace("\\", "/")
-    if PurePosixPath(path).is_absolute() or PureWindowsPath(path).drive:
-        return True
-    joined = posixpath.normpath(posixpath.join(base, path)) if path else base
-    return joined == ".." or joined.startswith("../")
-
-
-def _short_bundle(raw: str) -> "tuple[Optional[str], bool]":
-    """The letter of ``raw`` (``-xvs``) a borrow refuses, or None, and
-    whether the bundle's last option takes the next token as its value."""
-    for i, letter in enumerate(raw[1:], 1):
-        if letter in _SHORT_VALUED:
-            return None, i == len(raw) - 1
-        if letter not in _SHORT_FLAGS:
-            return letter, False
-    return None, False
-
-
-def vet_borrow(info: dict) -> Optional[str]:
-    """Why the borrower must not run ``info``'s pytest, or None.
-
-    ``rel_cwd`` must name a directory inside the checkout; every argument's
-    path (a positional test id or an ``--opt=value`` value, before ``::``)
-    must stay inside it from there; the options that move pytest's
-    configuration or plugins (``-p``, ``-c``, ``-o``, ``--config-file``,
-    ``--rootdir``, ``--confcutdir``, ``--override-ini``) are refused
-    outright, and so is any short option outside ``_SHORT_FLAGS`` and
-    ``_SHORT_VALUED``, bundled or not, and any long option outside
-    ``_LONG_FLAGS``, ``_LONG_VALUED`` and ``_LONG_PATHS``. An ``@file``
-    token is refused wherever it stands: pytest expands it into arguments
-    this check never sees.
-    """
-    rel = str(info.get("rel_cwd") or "")
-    if _escapes(rel):
-        return f"rel_cwd {rel!r} is outside the checkout"
-    base = posixpath.normpath(rel.replace("\\", "/")) if rel else ""
-    base = "" if base == "." else base
-    value_next = False
-    path_next = False
-    for raw in [str(a) for a in info.get("pytest_args") or []]:
-        if raw.startswith("@"):
-            return f"pytest argument {raw!r} reads its arguments from a file"
-        if value_next:
-            value_next = False
-            if path_next and _escapes(raw.split("::", 1)[0], base):
-                return f"pytest argument {raw!r} names a path outside the checkout"
-            path_next = False
-            continue
-        if len(raw) > 1 and raw.startswith("-") and not raw.startswith("--"):
-            letter, value_next = _short_bundle(raw)
-            if letter in _SHORT_SCOPE:
-                return f"pytest option {raw!r} changes the run's configuration or plugins"
-            if letter is not None:
-                return f"pytest option {raw!r} is not one a borrowed run may carry"
-            continue
-        name, eq, value = raw.partition("=")
-        if name in _SCOPE_OPTIONS:
-            return f"pytest option {raw!r} changes the run's configuration or plugins"
-        if raw.startswith("--"):
-            if name in _LONG_FLAGS and not eq:
-                continue
-            if name in _LONG_VALUED or name in _LONG_PATHS:
-                if not eq:
-                    value_next, path_next = True, name in _LONG_PATHS
-                    continue
-                if name in _LONG_VALUED:
-                    continue
-            else:
-                return f"pytest option {raw!r} is not one a borrowed run may carry"
-        target = value if (eq and raw.startswith("-")) else ("" if raw.startswith("-") else raw)
-        if _escapes(target.split("::", 1)[0], base):
-            return f"pytest argument {raw!r} names a path outside the checkout"
-    return None
-
 
 def recipe(info: dict) -> dict:
     """How another machine rebuilds the waiter's tree, or why it cannot.
@@ -347,54 +242,6 @@ def match_repo(recipe_doc: dict, repos: List[dict]) -> Optional[dict]:
         if all(k in repo["keys"] for k in wanted):
             return repo
     return None
-
-
-def _python(checkout: Path) -> Path:
-    return checkout / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-
-
-def setup_command(checkout: Path) -> Optional[List[str]]:
-    """``uv sync`` for the checkout, with the ``test`` extra when it has one;
-    None when the checkout is not a uv project."""
-    if not (checkout / "uv.lock").exists() or not (checkout / "pyproject.toml").exists():
-        return None
-    try:
-        import tomllib
-    except ImportError:  # Python < 3.11
-        tomllib = None
-    extras = {}
-    if tomllib is not None:
-        with contextlib.suppress(OSError, ValueError):
-            doc = tomllib.loads((checkout / "pyproject.toml").read_text(encoding="utf-8"))
-            extras = (doc.get("project") or {}).get("optional-dependencies") or {}
-    return ["uv", "sync", "--extra", "test"] if "test" in extras else ["uv", "sync"]
-
-
-#: Launcher variables the borrowed suite does not inherit (tools/sweep.py's
-#: ``_SUITE_DROPPED_VARS`` plus the session's): it runs in a throwaway
-#: launcher home and reaches no daemon.
-SUITE_DROPPED_VARS = (
-    "CLAUNCH_SESSION", "CLAUNCH_INSTANCE", "CLAUNCH_DAEMON", "CLAUNCH_INSTANCE_APPLIED",
-    "CLAUNCH_INSTANCE_PREV", "CLAUNCH_DAEMON_PORT", "VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT",
-    "PYTEST_ADDOPTS",
-)
-
-
-def suite_env(home: Path, *, grant_id: str, cls: str, width: int, result_file: Path) -> dict:
-    env = dict(os.environ)
-    for name in SUITE_DROPPED_VARS:
-        env.pop(name, None)
-    env["CLAUDE_LAUNCHER_HOME"] = str(home)
-    env["CLAUNCH_INSTANCE_BASE"] = str(home)
-    env["CLAUDE_LAUNCHER_SYNC_FILE"] = str(home / ".claunch.yaml")
-    # The grant B's window gave this run: the suite's conftest treats it as
-    # inherited, clamps -n to its width and writes its result to the file.
-    env[test_window.WINDOW_GRANT_ENV] = grant_id
-    env[test_window.WINDOW_CLASS_ENV] = cls
-    env[test_window.WINDOW_WORKERS_ENV] = str(width)
-    env[test_window.WINDOW_REPORT_ENV] = "1"
-    env[test_window.WINDOW_RESULT_FILE_ENV] = str(result_file)
-    return env
 
 
 class BorrowStopped(Exception):
@@ -642,20 +489,7 @@ class BorrowRunner:
                 self._tasks.pop(run["id"], None)
 
     def _cleanup(self, run: dict, workdir: Path) -> None:
-        checkout = workdir / "checkout"
-        if run.get("repo") and checkout.exists():
-            subprocess.run(["git", "-C", run["repo"], "worktree", "remove", "--force",
-                            str(checkout)], capture_output=True)
-        # A process killed a moment ago still holds its working directory on
-        # Windows, so the first removal can fail silently; retry briefly.
-        for attempt in range(25 if os.name == "nt" else 1):
-            shutil.rmtree(workdir, ignore_errors=True)
-            if not workdir.exists():
-                break
-            time.sleep(0.2)
-        if run.get("repo"):
-            subprocess.run(["git", "-C", run["repo"], "worktree", "prune"],
-                           capture_output=True)
+        test_exec.remove_checkout(run.get("repo"), workdir, workdir / "checkout")
 
     async def _run(self, run: dict, workdir: Path, state: dict) -> None:
         made = run["recipe"]
@@ -770,31 +604,18 @@ class BorrowRunner:
 
     @staticmethod
     def _fetch(repo: str, remote: str, ref: dict) -> None:
-        sha = ref["sha"]
-        if reposync._ok(repo, "cat-file", "-e", f"{sha}^{{commit}}"):
-            return
-        reposync.git(repo, "fetch", "--no-tags", remote, ref["branch"],
-                     check=False, timeout=GIT_TIMEOUT)
-        if reposync._ok(repo, "cat-file", "-e", f"{sha}^{{commit}}"):
-            return
-        # The branch moved on and dropped it; a remote that serves reachable
-        # commits by id still has it.
-        reposync.git(repo, "fetch", "--no-tags", remote, sha, check=False,
-                     timeout=GIT_TIMEOUT)
-        if not reposync._ok(repo, "cat-file", "-e", f"{sha}^{{commit}}"):
-            raise RuntimeError(f"{sha[:12]} could not be fetched from {remote} {ref['branch']}")
+        test_exec.fetch_commit(repo, remote, ref["sha"], ref["branch"])
 
     @staticmethod
     def _checkout(repo: str, checkout: Path, made: dict) -> None:
         refs = made["refs"]
-        reposync.git(repo, "worktree", "add", "--detach", str(checkout), refs[0]["sha"],
-                     timeout=GIT_TIMEOUT)
+        test_exec.add_detached(repo, checkout, refs[0]["sha"])
         if made["kind"] == "merge":
             reposync.git(str(checkout), "-c", "user.name=claunch borrow",
                          "-c", "user.email=borrow@claunch.invalid",
                          "merge", "--no-ff", "--no-edit", "--no-verify",
                          *[r["sha"] for r in refs[1:]], timeout=GIT_TIMEOUT)
-        tree = reposync.git(str(checkout), "rev-parse", "HEAD^{tree}")
+        tree = test_exec.tree_of(checkout)
         if tree != made["tree"]:
             raise RuntimeError(
                 f"the rebuilt tree {tree[:12]} is not the lender's {made['tree'][:12]}")
@@ -822,152 +643,3 @@ class BorrowRunner:
             await asyncio.gather(*self._tasks.values(), return_exceptions=True)
 
 
-def _kill(proc) -> None:
-    with contextlib.suppress(ProcessLookupError, OSError):
-        if os.name != "nt":
-            os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            proc.kill()
-
-
-async def _uncancelled(awaitable):
-    """Await ``awaitable`` to its end even if the caller is cancelled
-    meanwhile, then pass the cancel on. The cleanup thread cannot be stopped
-    anyway; returning early would let the run's terminal status be written
-    while its checkout is still being removed (claunch-whm4e.1.1.1.1).
-
-    Once a cancel has arrived the await ends in CancelledError whatever the
-    awaitable ended with: an error it raised is logged and kept as the
-    cancel's ``__context__``, and does not replace the cancel
-    (claunch-whm4e.1.1.1.1.1). ``asyncio.wait`` leaves ``inner`` running
-    when the waiter is cancelled, as ``shield`` did, without leaving a
-    cancelled shield whose late error asyncio reports as never retrieved."""
-    inner = asyncio.ensure_future(awaitable)
-    cancelled = False
-    while not inner.done():
-        try:
-            await asyncio.wait({inner})
-        except asyncio.CancelledError:
-            cancelled = True
-    if not cancelled:
-        return inner.result()
-    try:
-        inner.result()
-    except Exception as exc:  # noqa: BLE001 — the cancel wins; keep the error
-        log.warning("cleanup failed after a cancel: %s", exc)
-        raise asyncio.CancelledError
-    raise asyncio.CancelledError
-
-
-def _arg_paths(args: list) -> "list[tuple[str, str]]":
-    """Each path argument of an already vetted ``args`` as ``(raw, path)``:
-    a positional test id or a ``_LONG_PATHS`` value (``--opt=v`` or the
-    next token), cut before ``::``."""
-    found = []
-    value_next = path_next = False
-    for raw in [str(a) for a in args]:
-        if value_next:
-            if path_next:
-                found.append((raw, raw.split("::", 1)[0]))
-            value_next = path_next = False
-            continue
-        if len(raw) > 1 and raw.startswith("-") and not raw.startswith("--"):
-            value_next = _short_bundle(raw)[1]
-            continue
-        name, eq, value = raw.partition("=")
-        if raw.startswith("--"):
-            if name in _LONG_PATHS and eq:
-                found.append((raw, value.split("::", 1)[0]))
-            elif (name in _LONG_VALUED or name in _LONG_PATHS) and not eq:
-                value_next, path_next = True, name in _LONG_PATHS
-            continue
-        if raw and raw != "-":
-            found.append((raw, raw.split("::", 1)[0]))
-    return found
-
-
-def _lent_cwd(checkout: Path, info: dict) -> Path:
-    """The lent ``rel_cwd`` under ``checkout``, refused if it or one of the
-    pytest path arguments read from it resolves outside the checkout
-    (through a symlink in the checkout) or into a virtualenv the link scan
-    skipped, or if any symlink in the checkout leads outside it."""
-    top = checkout.resolve()
-    cwd = checkout / (info.get("rel_cwd") or "")
-    try:
-        cwd.resolve().relative_to(top)
-    except ValueError:
-        raise RuntimeError(f"rel_cwd {info.get('rel_cwd')!r} resolves outside the checkout")
-    paths = []
-    for raw, path in _arg_paths(info.get("pytest_args") or []):
-        try:
-            (cwd / path).resolve().relative_to(top)
-        except ValueError:
-            raise RuntimeError(f"pytest argument {raw!r} resolves outside the checkout")
-        paths.append((raw, (cwd / path).resolve()))
-    # A directory argument, or none, is walked by pytest, and pytest follows
-    # a symlinked directory it meets on the way (claunch-vur61.1).
-    link, venvs = _link_scan(top)
-    if link is not None:
-        raise RuntimeError(f"symlink {link!r} in the checkout resolves outside it")
-    # pytest skips a virtualenv it meets on the way but collects one it is
-    # pointed at, so the scan's skip holds only for a walk from above it.
-    for venv in venvs:
-        rel = venv.relative_to(top).as_posix()
-        if cwd.resolve().is_relative_to(venv):
-            raise RuntimeError(f"rel_cwd {info.get('rel_cwd')!r} is inside the virtualenv {rel!r}")
-        for raw, path in paths:
-            if path.is_relative_to(venv):
-                raise RuntimeError(f"pytest argument {raw!r} is inside the virtualenv {rel!r}")
-    return cwd
-
-
-def _link_scan(top: Path) -> "tuple[Optional[str], list[Path]]":
-    """The first symlink under ``top`` (relative, posix) whose target is
-    outside ``top`` (or None), and the virtualenvs the scan skipped. Skips
-    ``.git`` and virtualenvs (a directory holding ``pyvenv.cfg``, as
-    ``uv sync`` makes): pytest does not collect in a virtualenv it walks
-    into without ``--collect-in-virtualenv``, and its ``python`` links to
-    an interpreter outside the checkout."""
-    venvs = []
-    for root, dirs, files in os.walk(top, followlinks=False):
-        here = Path(root)
-        kept = []
-        for d in dirs:
-            if d == ".git":
-                continue
-            if not (here / d).is_symlink() and (here / d / "pyvenv.cfg").exists():
-                venvs.append(here / d)
-                continue
-            kept.append(d)
-        dirs[:] = kept
-        for name in [*dirs, *files]:
-            path = here / name
-            if not path.is_symlink():
-                continue
-            try:
-                path.resolve().relative_to(top)
-            except ValueError:
-                return path.relative_to(top).as_posix(), venvs
-    return None, venvs
-
-
-async def _run_proc(argv, *, cwd, env, state: dict, timeout: Optional[float] = None):
-    """Run ``argv`` with stdout and stderr together; the process is kept in
-    ``state`` so a stop kills it (with its xdist workers, as a group)."""
-    kwargs = {"start_new_session": True} if os.name != "nt" else {}
-    proc = await asyncio.create_subprocess_exec(
-        *[str(a) for a in argv], cwd=str(cwd), env=env,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **kwargs)
-    state["proc"] = proc
-    try:
-        out = await asyncio.wait_for(proc.communicate(), timeout)
-    except asyncio.TimeoutError:
-        _kill(proc)
-        raise RuntimeError(f"{argv[0]} did not finish in {timeout:.0f}s") from None
-    except asyncio.CancelledError:
-        _kill(proc)
-        raise
-    finally:
-        if state.get("proc") is proc and proc.returncode is not None:
-            state.pop("proc", None)
-    return proc.returncode, (out[0] or b"").decode("utf-8", errors="replace")

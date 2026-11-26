@@ -91,7 +91,12 @@ class Reading:
     cpus: Optional[int] = None
     #: Load the worker's own running leases cause. The workstation CPU and
     #: memory thresholds are judged without it, so one running lease does not
-    #: block the next one inside the budget. The process work supplies it.
+    #: block the next one inside the budget. ``worker_usage.UsageMeter``
+    #: supplies it (claunch-i5bqz.2). Units: ``own_cpu_pct`` is percent of
+    #: the whole machine's CPU, the same scale as ``cpu_pct`` (CPU time of
+    #: the lease process trees / wall time / logical CPUs * 100), so the two
+    #: subtract directly; ``own_mem_mb`` is their resident set in MiB, the
+    #: unit of ``mem_available_mb`` (claunch-i5bqz.7).
     own_cpu_pct: float = 0.0
     own_mem_mb: float = 0.0
 
