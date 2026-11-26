@@ -704,6 +704,16 @@ ask:
   `skipped`(사유 문자열 목록)는 그대로 둔다. 응답자 메시지(`asks.question_text`)는
   `because`를 `Why this question is open:` 줄로, 웹 UI의 ask 카드는 둘을 「Why this
   is open」·「Who was asked before you」 칸으로 그린다(`cf2AskWhy`).
+- 응답자에게 보내는 본문(claunch-trh9f.8): ask의 `prompt`는 응답자에게 `flow_asks`
+  응답으로 한 번 간다. 메시 decide 메시지와 부모에게 직접 타이핑하는 질문
+  (`asks.question_text(with_prompt=False)`)은 본문 대신 ask id, 「`flow_asks`로
+  읽는다」 줄, MCP를 쓸 수 없을 때의 `claunch cflow2 status --scope <scope> --json`
+  (런 cwd에서, `asks[].prompt`) 줄을 싣는다. 머리 줄·`because`·답 목록·
+  `flow_answer` 안내·기한·연장·위임 줄은 그대로다. 물은 세션 가운데 하나라도
+  harness가 `mcp.claunch`를 선언하지 않았거나(`harnesses.yaml` — pi는 MCP가 없고,
+  kimi·agent·devin은 선언이 없다) 그 세션의 harness를 데몬의 `sessions.db`에서 읽을
+  수 없으면 본문을 그대로 싣는다(`asks.carries_prompt`). `flow_answer`의 응답은
+  `prompt`를 되돌려 주지 않는다 — ask·decision·reason·as·workflow·task·note다.
 - 질문과 선택지를 앞 작업의 결과에서 만드는 형태(`brief`, `format`, `choices`)와
   답 `reframe`은 2.10에 있다.
 - 위임 실행 단위 아래의 작업에 `ask`가 있거나 `chooser: user` 선택이 있으면 정적
@@ -2310,7 +2320,9 @@ Finding이다.
   `question_text`를 이은 것이라 `question`을 모르는 화면도 질문 전체를 보인다.
 - CLI `claunch cflow2 status`는 `question_text` 전체와 답 목록을 출력한다.
 - 메시 decide 메시지(`asks.question_text`): brief가 있으면 질문 본문 자리에
-  `render_text`를 넣고 답 목록에 선택지와 `reframe`을 싣는다.
+  `render_text`를 넣고 답 목록에 선택지와 `reframe`을 싣는다. 본문을 싣는 것은
+  아래 「응답자에게 보내는 본문」의 폴백일 때뿐이다 — 그 밖에는 본문(레코드의
+  `prompt`, `render_text` 포함)을 `flow_asks`에서 읽으라는 줄이 그 자리에 선다.
 - `flow_answer`·`flow_approve`·`POST /api/cflow2/approve`·`claunch cflow2 approve
   --option`이 선택지 이름과 `reframe`을 받는다. `reframe`에 reason이 없으면 거절한다.
 
