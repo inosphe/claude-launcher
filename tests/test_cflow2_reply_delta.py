@@ -934,6 +934,23 @@ def test_a_whole_reply_for_a_possibly_lost_context_carries_every_prompt(why):
     assert out["tasks"][0]["prompt"] == LONG and "reply" not in out
 
 
+@pytest.mark.parametrize("why", ["compaction", "uncertain"])
+def test_a_daemon_verdict_after_a_restart_outranks_first(why):
+    """Right after an MCP restart the reply is whole for 'first'; a daemon
+    answer of compaction or uncertain still wins and keeps every prompt."""
+    daemon = Daemon()
+    other = LONG + " other."
+    _shape(_ided(task_prompt=other), daemon)
+    _shape(_ided(), daemon)
+    reply_delta.reset()
+    daemon.answers = [why]
+    out = _shape(_ided(), daemon)
+    assert out["tasks"][0]["prompt"] == LONG and "reply" not in out
+    assert reply_delta.last_why({}, out) == why
+    expect = [_tid()] if why == "compaction" else [_tid(other), _tid()]
+    assert reply_delta.sent_ids("s1") == expect
+
+
 def test_a_compaction_forgets_the_sent_texts():
     daemon = Daemon()
     other = LONG + " other."

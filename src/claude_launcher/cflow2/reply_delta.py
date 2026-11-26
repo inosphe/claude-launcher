@@ -529,7 +529,11 @@ def shape(tool: str, args: dict, payload: Dict[str, Any], *, session: str,
     elif pol["full_every"] and prev["reduced"] >= pol["full_every"]:
         why = "full_every"
     asked = consult(session, consumer_name(key), why is not None)
-    why = why or asked
+    if why is None or (why in OMIT_WHY and asked and asked not in OMIT_WHY):
+        # The daemon's verdict (compaction, uncertain) says the driver may have
+        # lost the texts: it outranks a restart's or the periodic whole reply,
+        # which would leave the sent prompts out (claunch-trh9f.2 review).
+        why = asked or why
     if why is not None:
         _store(key, payload, why, reduced=0, bodies=bodies_of(payload))
         return _whole(payload, why, session)
