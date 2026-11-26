@@ -255,8 +255,8 @@ thread and no session.
   answer the user alone, write `@user`: nobody's terminal, the owner
   included, is typed into. **Your role is the brief** the invite block
   gave you, and `thread_list` repeats it in the row's `guest.brief` (with
-  `guest.preset` and `guest.role`; an empty `brief` is the reviewer and
-  advisor role: do not carry out the thread's work yourself -- no edits,
+  `guest.preset` and `guest.role`; an empty `brief` is the
+  reviewer and advisor role: do not carry out the thread's work yourself -- no edits,
   commits, commands or child sessions for it -- and do not use the QA tools
   for it). When the brief is rewritten a `[claunch thread ...]` block tells
   you the new one in full: act on it from then on, and do not refuse work it

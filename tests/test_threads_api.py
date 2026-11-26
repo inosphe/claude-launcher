@@ -665,7 +665,7 @@ def test_a_guest_invited_with_a_brief_is_told_that_role(tmp_path):
         assert "reviewer and advisor only" not in block and "{owner}" not in block
         assert "cannot close, rename or invite" in block
         owner = mgr.sessions["s1"].delivered[-1]
-        assert "with the role 협업(직접 작업)" in owner and "reviewer and advisor" not in owner
+        assert "with the role collaborator" in owner and "reviewer and advisor" not in owner
         doc = await req("GET", "/api/threads?session=s2")
         g = doc["guest_threads"][0]["guest"]
         assert g["preset"] == "collaborator" and g["role"] == "협업(직접 작업)" and "{owner}" in g["brief"]
