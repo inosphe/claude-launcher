@@ -14,10 +14,18 @@ past what the test allows, so only the wake-up can end the wait in time.
 from __future__ import annotations
 
 import socket
+import sys
 import threading
 import time
 
+import pytest
+
 from claude_launcher.daemon.ptyhost import pid_path, server
+
+# The host listens on an AF_UNIX socket, which Windows' socket module does
+# not offer: the same skip as test_ptyhost.py and test_ptyhost_adopt.py
+# (claunch-5xqhd.3.4.2.1.2.1).
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the PTY host is POSIX only")
 
 #: The stretched poll. Without the wake-up, a stop would take up to this long.
 SLOW_POLL = 5.0

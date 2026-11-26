@@ -838,19 +838,22 @@ def test_an_allow_list_does_not_migrate_a_legacy_relay_block():
     assert store.allow_boards("relay1") == ["one"]
 
 
-def test_removing_a_workspace_drops_its_board_settings():
+def test_removing_a_workspace_drops_its_board_settings(tmp_path):
     """Defect 3 of the issue: the third cleanup site is the dangerous one.
 
     ``workspaces.remove`` used to drop the registry entry only, so
     re-registering the same name later resurrected the old override AND the
     old remote declaration — and, worst, put the board back on the wire
     without anyone re-deciding it.
+
+    The .db paths come from ``tmp_path``: ``set_db`` takes an absolute path
+    only, and ``/tmp/gone.db`` has no drive on Windows (claunch-5xqhd.3.4.2.1.2.1).
     """
     store.add_relay("relay1", url="wss://relay.example/", name="host")
     store.set_allow_boards("relay1", ["gone", "stays"])
-    beads_db.set_db("gone", str(Path("/tmp/gone.db")))
+    beads_db.set_db("gone", str(tmp_path / "gone.db"))
     beads_db.set_remote("gone", "some-machine")
-    beads_db.set_db("stays", str(Path("/tmp/stays.db")))
+    beads_db.set_db("stays", str(tmp_path / "stays.db"))
 
     store.drop_board_settings("gone")
 
