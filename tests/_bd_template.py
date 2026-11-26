@@ -344,9 +344,22 @@ def _owner_pid() -> int:
     return os.getppid() if os.environ.get("PYTEST_XDIST_WORKER") else os.getpid()
 
 
+def _user_tag() -> str:
+    """Who runs this pytest when no session is named. Windows has no
+    ``os.getuid`` (claunch-jkpmf review)."""
+    getuid = getattr(os, "getuid", None)
+    if getuid is not None:
+        return f"uid{getuid()}"
+    return f"user-{os.environ.get('USERNAME') or os.environ.get('USER') or 'unknown'}"
+
+
+def _linux(platform: str | None) -> bool:
+    return (sys.platform if platform is None else platform).startswith("linux")
+
+
 def _run_name(root: Path) -> str:
     import hashlib
-    who = os.environ.get("CLAUNCH_SESSION") or f"uid{os.getuid()}"
+    who = os.environ.get("CLAUNCH_SESSION") or _user_tag()
     who = "".join(c if c.isalnum() or c in "-_." else "_" for c in who)[:40]
     key = hashlib.sha1(str(root.resolve()).encode()).hexdigest()[:12]
     return f"{SHM_PREFIX}{who}-{key}"
@@ -372,11 +385,17 @@ def run_dir(root: Path, shm: Path = SHM) -> Path:
     return target
 
 
-def reclaim_stale(shm: Path = SHM) -> list[Path]:
+def reclaim_stale(shm: Path = SHM, platform: str | None = None) -> list[Path]:
     """Remove the run directories whose owner no longer runs. A directory
     whose owner record cannot be read is left alone: it may be one being
-    made right now, or someone else's."""
+    made right now, or someone else's.
+
+    Linux only, and on Linux regardless of ``shm_usable``: a run that went
+    to the old path (``CLAUNCH_TEST_BD_SHM=0``, too little room) still
+    clears what an earlier killed run left on /dev/shm."""
     gone = []
+    if not _linux(platform):
+        return gone
     try:
         entries = list(shm.iterdir())
     except OSError:
@@ -445,9 +464,13 @@ def release(path: Path, shm: Path = SHM) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def finish_run(basetemp: Path, shm: Path = SHM) -> None:
+def finish_run(basetemp: Path, shm: Path = SHM,
+               platform: str | None = None) -> None:
     """Remove the run's directory on ``shm`` (the pytest process that owns
-    the run calls this at session finish; ``basetemp`` is its base temp)."""
+    the run calls this at session finish; ``basetemp`` is its base temp).
+    Off Linux there is none, and nothing is done."""
+    if not _linux(platform):
+        return
     target = shm / _run_name(basetemp)
     if target.is_dir():
         shutil.rmtree(target, ignore_errors=True)
