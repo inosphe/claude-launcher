@@ -1530,6 +1530,99 @@ def test_a_manager_built_while_the_daemon_serves_keeps_its_waiters(tmp_path):
     asyncio.run(run())
 
 
+class _RestoringManager(_Manager):
+    """A SessionManager whose boot restore has not run yet: ``get`` knows no
+    session, and ``restore_pending`` says the fleet is still coming back."""
+
+    def __init__(self):
+        super().__init__()
+        self.restore_pending = True
+
+
+def test_a_restart_keeps_waiters_while_their_sessions_are_restored(tmp_path):
+    """claunch-qzomq: the next daemon kept the waiters for their clients
+    (``kept 13``) and the first reap, before the restore had added their
+    sessions, dropped every one as a dead session (``reaped 13``) -- so each
+    client that came back found no place and queued again at the end."""
+    async def run():
+        mgr = _Manager()
+        mgr.set("a", False)
+        mgr.set("b", False)
+        mgr.set("c", False)
+        w = _make(tmp_path, manager=mgr)
+        w._daemon_pid = _dead_pid()           # the previous daemon has exited
+        held = await w.acquire("sweep", session="a", pid=os.getpid())
+        waiter = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=30, bound=True, request_id=RID))
+        await asyncio.sleep(0.05)
+        # The next daemon process, before its restore has run.
+        booting = _RestoringManager()
+        w2 = _make(tmp_path, manager=booting)
+        [kept] = w2.status()["queue"]
+        assert kept["grant_id"] == RID and kept["detached_at"]
+        # Another session asks first: the reap it runs keeps the waiter.
+        late = asyncio.create_task(w2.acquire("sweep", session="c", pid=os.getpid(), wait=30))
+        await asyncio.sleep(0.05)
+        assert [q["grant_id"] for q in w2.status()["queue"]][0] == RID
+        assert [h["grant_id"] for h in w2.status()["holders"]] == [held["grant_id"]]
+        assert "reaped" not in _ends(w2)
+        # The restore brings the sessions back; the client rejoins its place.
+        booting.states.update({"a": False, "b": False, "c": False})
+        booting.restore_pending = False
+        back = asyncio.create_task(w2.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=30, bound=True, request_id=RID))
+        await asyncio.sleep(0.05)
+        w2.release(held["grant_id"])
+        result = await asyncio.wait_for(back, 2)
+        assert result["granted"] and result["grant_id"] == RID and result["rejoined"]
+        w2.release(RID)
+        assert (await asyncio.wait_for(late, 3))["granted"]
+        waiter.cancel()
+
+    asyncio.run(run())
+
+
+def test_a_session_unknown_after_the_restore_is_reaped_and_recorded(tmp_path):
+    """Once the restore is over a name the daemon never heard of is gone, as
+    before -- and the waiter it drops now leaves a history row
+    (claunch-jif51: the reap used to drop waiters without one)."""
+    async def run():
+        mgr = _Manager()
+        mgr.set("a", False)
+        mgr.set("b", False)
+        w = _make(tmp_path, manager=mgr)
+        held = await w.acquire("sweep", session="a", pid=os.getpid())
+        waiter = asyncio.create_task(w.acquire("sweep", session="b", pid=os.getpid(), wait=30))
+        await asyncio.sleep(0.05)
+        del mgr.states["b"]                   # the daemon no longer knows it
+        mgr.restore_pending = False
+        # The next acquire reaps before it decides.
+        refused = await w.acquire("sweep", session="a", pid=os.getpid(), wait=0)
+        assert not refused["granted"]
+        assert w.status()["queue"] == []
+        rows = [r for r in w.history()["entries"] if r["session"] == "b"]
+        assert [r["end"] for r in rows] == ["reaped"]
+        w.release(held["grant_id"])
+        waiter.cancel()
+
+    asyncio.run(run())
+
+
+def test_a_holder_of_a_session_not_restored_yet_is_kept(tmp_path):
+    """An unbound grant (``claunch window acquire``) is judged by its
+    session; during the restore that session is not known yet."""
+    async def run():
+        mgr = _Manager()
+        mgr.set("a", False)
+        w = _make(tmp_path, manager=mgr)
+        held = await w.acquire("targeted", session="a", pid=os.getpid())
+        w2 = _make(tmp_path, manager=_RestoringManager())
+        assert [h["grant_id"] for h in w2.status()["holders"]] == [held["grant_id"]]
+        assert "reaped" not in _ends(w2)
+
+    asyncio.run(run())
+
+
 def test_the_api_drops_a_long_poll_whose_client_hung_up(home, tmp_path, monkeypatch):
     """End to end over a real socket, served the way the daemon serves
     (``daemon/__main__``: ``web.AppRunner`` with aiohttp's default
