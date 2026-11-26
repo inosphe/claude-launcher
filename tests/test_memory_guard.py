@@ -764,3 +764,151 @@ def test_the_daemon_wires_the_gate_into_the_memory_clock():
     assert "spawn_gate" in source and ".install(memory_guard_clock)" in source, (
         "the daemon no longer wires the spawn gate into the memory guard clock; "
         "memory waits would never be released without a person's answer")
+
+
+# ---- the top-level create path, and the release's own re-read (gdy6i.1) --- #
+
+def _register_py_profile():
+    """A ``py`` profile on the py harness: a create through the form takes
+    its harness from the profile, and refuses a body that names one."""
+    from claude_launcher import lineage, profile
+
+    if not profile.resolve("py").exists():
+        lineage.set_harness(profile.create("py"), "py")
+
+
+def test_a_top_level_create_the_guard_refuses_becomes_its_own_wait(home, tmp_path):
+    """The gate's top-level create -- ``_create_session``, the path a root
+    request takes, not the child one -- folds the refusal into the request
+    that drove it: the request stays pending with ``memory_wait``, nothing is
+    left staged, and a later low reading creates the session as top-level
+    (claunch-gdy6i.1)."""
+    from claude_launcher.daemon import spawn_gate
+
+    _register_py_harness()
+    _register_py_profile()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        app, client = _spawn_app(mgr, mm)
+        await client.start_server()
+        try:
+            gate = app["spawn_gate"]
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            _use(88)
+            record = gate.submit_spawn(
+                session="lead",
+                spec={"name": "w7", "profile": "py", "cwd": str(tmp_path),
+                      "beads": False},
+                reason="no one does it", scope=spawn_gate.ROOT)
+            # What the release reaches once its own look at memory said yes:
+            # the stored row, aimed at the top-level spec (as_child=False).
+            row = await gate._create_from(gate.records[record["id"]], "memory",
+                                          as_child=False, setup=spawn_gate.SETUP_AGENT)
+            assert row["status"] == "pending", row
+            assert row.get("memory_wait") is True, row
+            assert "memory pressure" in (row.get("memory") or ""), row
+            assert "w7" not in mgr._sessions
+
+            _use(40)
+            assert await gate.release_memory_waits(40) == [record["id"]]
+            assert "w7" in mgr._sessions
+            done = gate.get(record["id"])
+            assert done["status"] == "approved" and done["created"] == "w7"
+            assert done["created_as"] == spawn_gate.ROOT
+
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_person_s_own_create_gets_the_reason_instead_of_a_wait(home, tmp_path):
+    """A top-level create no request drives is somebody's own form: under
+    pressure it is refused with the guard's reason, and nothing is filed on
+    the gate -- there is no request whose wait it could become, and filing
+    one would ask the person to approve what they just asked for."""
+    _register_py_harness()
+    _register_py_profile()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        app, client = _spawn_app(mgr, mm)
+        await client.start_server()
+        try:
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            _use(88)
+            resp = await client.post(
+                "/api/sessions",
+                json={"name": "w8", "profile": "py", "cwd": str(tmp_path),
+                      "beads": False},
+                headers=BEARER)
+            assert resp.status == 409, await resp.text()
+            body = await resp.json()
+            assert "memory pressure" in body["error"], body
+            assert "w8" not in mgr._sessions
+            assert app["spawn_gate"].list() == []
+
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_pressure_that_returns_before_the_launch_keeps_the_wait(home, tmp_path):
+    """The release decides on one reading and creates on the next call; the
+    launch takes its own, fresh reading. A pressure that came back between
+    them refuses the launch, and the refusal folds into the same request --
+    without the fresh read the guard's 2 s cache would answer the launch with
+    the reading that has already been overtaken (claunch-gdy6i.1)."""
+    from claude_launcher.daemon import spawn_gate
+
+    _register_py_harness()
+    _register_py_profile()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        app, client = _spawn_app(mgr, mm)
+        await client.start_server()
+        try:
+            gate = app["spawn_gate"]
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            _use(85)
+            refusal = memory_guard.admission_refusal("a new session")
+            assert refusal is not None
+            record = gate.submit_spawn(
+                session="lead",
+                spec={"name": "w9", "profile": "py", "cwd": str(tmp_path),
+                      "beads": False},
+                reason="no one does it", scope=spawn_gate.ROOT)
+            gate.mark_memory_wait(record["id"], refusal)
+
+            # 30% in use when the release looks, 90% by the time it launches.
+            total = 100 * GIB
+            readings = [(total, int(total * 0.70)), (total, int(total * 0.10))]
+            memory_guard.set_reader(
+                lambda: readings.pop(0) if readings else (total, int(total * 0.10)))
+            assert await gate.release_memory_waits() == []
+            assert "w9" not in mgr._sessions
+            row = gate.get(record["id"])
+            assert row["status"] == "pending", row
+            assert row.get("memory_wait") is True
+            assert "memory pressure" in (row.get("memory") or "")
+            assert row["extensions"] >= 2
+
+            # The wait is still live: a reading that really is low creates it.
+            _use(35)
+            assert await gate.release_memory_waits(35) == [record["id"]]
+            assert "w9" in mgr._sessions
+            assert gate.get(record["id"])["created"] == "w9"
+
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())

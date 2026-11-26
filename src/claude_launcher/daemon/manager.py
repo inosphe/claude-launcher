@@ -1233,7 +1233,13 @@ class SessionManager:
 
         ``memory_override`` is the spawn gate's: a person answered the
         request the refusal filed, so the create goes ahead and is logged
-        rather than measured again (claunch-gdy6i)."""
+        rather than measured again (claunch-gdy6i).
+
+        The reading is taken fresh rather than reused from the guard's short
+        cache. The spawn gate's release decides on one reading and creates on
+        the next call; a pressure that returns between them must refuse this
+        launch and put the request back to waiting instead of starting a
+        session on evidence that has already been overtaken (claunch-gdy6i.1)."""
         from . import memory_guard
 
         name = session.sdef.name
@@ -1241,7 +1247,8 @@ class SessionManager:
         if not memory_override:
             refusal = memory_guard.admission_refusal(
                 f"a restore of session {name!r}" if restoring
-                else f"a new session {name!r}"
+                else f"a new session {name!r}",
+                fresh=True,
             )
         if refusal:
             self._note_memory_refusal(name, refusal)

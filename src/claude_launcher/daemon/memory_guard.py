@@ -119,10 +119,16 @@ def used_pct(*, fresh: bool = False) -> Optional[float]:
     return pct
 
 
-def admission_refusal(action: str) -> Optional[str]:
+def admission_refusal(action: str, *, fresh: bool = False) -> Optional[str]:
     """Why ``action`` (a new session, a restore, a new sweep) is refused
-    under memory pressure, or None when it may go ahead."""
-    pct = used_pct()
+    under memory pressure, or None when it may go ahead.
+
+    ``fresh`` reads the machine now instead of reusing a reading up to
+    :data:`CACHE_TTL` seconds old. The launch takes the reading that way
+    (:meth:`manager.SessionManager._admit_launch`): a wait released on a low
+    reading must not start its session on that same reading if the pressure
+    came back before the spawn (claunch-gdy6i.1)."""
+    pct = used_pct(fresh=fresh)
     if pct is None or pct < ADMIT_PCT:
         return None
     return (
