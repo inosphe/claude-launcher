@@ -2387,3 +2387,56 @@ def test_the_topic_route_records_the_summary_beside_the_title(tmp_path):
         assert cleared["thread"]["topic_summary"] is None
         await req("POST", "/api/threads/th-none/topic", {"summary": "x"}, status=404)
     run(tmp_path, scenario, names=("s1", "s2"))
+
+
+def test_a_message_embeds_another_threads_message_as_a_card(tmp_path):
+    """claunch-8aw16.10: an embed keeps the reference and the read resolves it.
+
+    The user chose a live reference over a snapshot, so the card is built on
+    the read path -- and only there: the list answer is hashed into the
+    8aw16.9 change cursor, and a card in it would move that cursor whenever
+    the original changed shape between polls."""
+
+    async def scenario(req, mgr):
+        a = await req("POST", "/api/threads", {"to": "s1", "title": "Source", "text": "the original text"})
+        source_tid = a["thread"]["id"]
+        src = await req("GET", f"/api/threads/{source_tid}")
+        src_mid = src["messages"][0]["id"]
+
+        b = await req("POST", "/api/threads", {"to": "s2", "title": "Host", "text": "look at this"})
+        host_tid = b["thread"]["id"]
+        await req("POST", f"/api/threads/{host_tid}/messages",
+                  {"session": "s2", "text": "quoting it", "embeds": [src_mid, "m-deadbeef"]})
+
+        # The stored message carries references only -- no copy of the text.
+        host = await req("GET", f"/api/threads/{host_tid}?reader=s2")
+        msg = [m for m in host["messages"] if m.get("embeds")][0]
+        assert msg["embeds"] == [{"thread": "", "id": src_mid}, {"thread": "", "id": "m-deadbeef"}]
+        cards = msg["embed_cards"]
+        assert [c["status"] for c in cards] == ["ok", "missing"]
+        assert cards[0]["thread"] == source_tid and cards[0]["session"] == "s1"
+        assert cards[0]["excerpt"].startswith("the original text")
+        assert "excerpt" not in cards[1]                   # nothing to show, but the place is named
+        assert cards[1]["id"] == "m-deadbeef"
+
+        # A reference to a message of a thread named explicitly resolves too,
+        # and a body that is only a reference is still a message.
+        await req("POST", f"/api/threads/{host_tid}/messages",
+                  {"session": "s2", "text": "named", "embeds": [f"{source_tid}/{src_mid}"]})
+        host = await req("GET", f"/api/threads/{host_tid}?reader=s2")
+        named = [m for m in host["messages"] if m.get("embeds")][-1]
+        assert named["embeds"] == [{"thread": source_tid, "id": src_mid}]
+        assert named["embed_cards"][0]["status"] == "ok"
+
+        # A reference that names no message is refused where it is written.
+        await req("POST", f"/api/threads/{host_tid}/messages",
+                  {"session": "s2", "text": "bad", "embeds": ["th-abcdef"]}, status=400)
+
+        # The list keeps the deterministic shape: two polls of the same state
+        # answer the same rev, because resolution never runs on that path.
+        one = await req("GET", "/api/threads?session=s2")
+        two = await req("GET", "/api/threads?session=s2")
+        assert one["rev"] and one["rev"] == two["rev"]
+        assert all("embed_cards" not in m for t in one["threads"] for m in (t.get("last") or {},))
+
+    run(tmp_path, scenario)
