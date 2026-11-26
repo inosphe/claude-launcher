@@ -37,10 +37,10 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
 
 from ..cflow import landing as cflow_landing
-from . import ctxsize
+from . import ctxsize, paths
 from .harness import CLAUDE_HARNESS
 
 #: Branches a round is never worked on: the integration branch itself, and
@@ -70,6 +70,13 @@ REPO_MISS_TTL = 30.0
 #: the branch's HEAD before using the answer.
 _checkout_cache: Dict[str, Tuple[List[Tuple[str, Optional[str]]], float]] = {}
 CHECKOUTS_TTL = 5.0
+
+#: sessions root -> (session names, when). The names decide which session a
+#: round branch belongs to when names share a prefix (:func:`_own_branch`);
+#: :func:`attach` asks once per row, so the directory is listed at most once
+#: per :data:`NAMES_TTL`.
+_names_cache: Dict[str, Tuple[FrozenSet[str], float]] = {}
+NAMES_TTL = 5.0
 
 
 def _cwd_of(entry: dict) -> Optional[str]:
@@ -177,7 +184,8 @@ def _checkouts(home: str, *, include_main: bool = False) -> List[Tuple[str, Opti
     return [(p, b) for p, b in hit[0] if _norm(p) != _norm(home)]
 
 
-def _own_branch(branch: Optional[str], session: str) -> bool:
+def _own_branch(branch: Optional[str], session: str,
+                sessions: Iterable[str] = ()) -> bool:
     """Whether ``branch`` is one this session cut for a round.
 
     ``branch-setup`` names every round branch ``<session>-<gist>``, so the
@@ -185,12 +193,47 @@ def _own_branch(branch: Optional[str], session: str) -> bool:
     what makes it the session's: without it a session ``s2`` would claim the
     round branch of ``s2-something`` only, but a session ``s2-r`` would take
     ``s2-round`` by plain string prefix, which is a different session's round.
+
+    The separator alone is not enough when session names themselves share a
+    prefix: a child ``s6451-qf5-10`` of ``s6451-qf5`` cuts
+    ``s6451-qf5-10-<gist>``, which also starts with ``s6451-qf5-``
+    (claunch-uw23d). ``sessions`` are the other session names known; the
+    longest one that matches the branch owns it, so a longer name that
+    extends ``session`` and also matches takes the branch away from it.
+    With no names (none passed, or the directory unreadable) the separator
+    rule is the whole answer, as before.
     """
     if not branch or not session:
         return False
     if branch in TRUNKS:
         return False
-    return branch == session or branch.startswith(session + "-")
+    if not (branch == session or branch.startswith(session + "-")):
+        return False
+    for other in sessions:
+        if (len(other) > len(session) and other.startswith(session + "-") and
+                (branch == other or branch.startswith(other + "-"))):
+            return False
+    return True
+
+
+def _session_names(*, fresh: bool = False) -> FrozenSet[str]:
+    """The names of the sessions this daemon knows: the directories under
+    :func:`paths.sessions_root`. An exited session keeps its directory; an
+    archived one or one cleared with ``clear-sessions --logs`` does not, so
+    its branches fall back to the separator rule. Unreadable is empty."""
+    root = paths.sessions_root()
+    key = str(root)
+    now = time.monotonic()
+    hit = _names_cache.get(key)
+    if not fresh and hit is not None and now - hit[1] < NAMES_TTL:
+        return hit[0]
+    try:
+        with os.scandir(root) as entries:
+            names = frozenset(e.name for e in entries if e.is_dir())
+    except OSError:
+        names = frozenset()
+    _names_cache[key] = (names, now)
+    return names
 
 
 def by_branch(home: str, session: str) -> Optional[str]:
@@ -221,7 +264,8 @@ def by_branch(home: str, session: str) -> Optional[str]:
     # one of its own round branches, IS where it works -- searching further
     # would answer with an older round's checkout left behind by a previous
     # round of this same session.
-    if _own_branch(cflow_landing.branch(home), session):
+    names = _session_names()
+    if _own_branch(cflow_landing.branch(home), session, names):
         return None
     # Only a session that inherited ANOTHER checkout is searched for. A session
     # started at the repository's main checkout works there until a recorded
@@ -240,7 +284,7 @@ def by_branch(home: str, session: str) -> Optional[str]:
         return None
     best: Optional[Tuple[float, str]] = None
     for path, branch in _checkouts(home):
-        if not _own_branch(branch, session):
+        if not _own_branch(branch, session, names):
             continue
         if _repo(path) != mine:
             continue
