@@ -530,8 +530,9 @@ change:  pending -> applied | rejected | superseded
   `@` 인자는 peer borrow가 거절하므로(`window_borrow.vet_borrow`) shard는 풀만
   가져간다. job에는 `@` 인자를 빼고 파일 목록을 붙인다.
 - 용량: 승인되고 online이며 그 workspace를 허용하고 정책상 eligible이고
-  `pool_require_platform`에 맞는 worker의 `budget.total`에서 진행 중 lease와
-  대기 중 job을 뺀 값. 0이면 넘기지 않는다. OS는 조건이 아니다.
+  `pool_require_platform`에 맞고 그 플랫폼의 기준이 ready인(10.6) worker의
+  `budget.total`에서 진행 중 lease와 대기 중 job을 뺀 값. 0이면 넘기지 않는다.
+  OS는 조건이 아니다.
 
 ### 10.2 push
 
@@ -585,10 +586,89 @@ change:  pending -> applied | rejected | superseded
 | `pool_push_remote` | `"origin"` | push할 remote |
 | `pool_push_protected` | `["master", "main"]` | push하지 않는 브랜치 |
 | `pool_push_timeout` | `60` | push 시간 상한(초) |
-| `pool_require_platform` | `{}` | 모든 job에 싣는 `require_platform`. 형식은 4.1의 객체 하나 `{os?, wsl?, python?}`(목록 아님). 빈 객체·미설정이면 조건 없음(모든 플랫폼). 객체가 아닌 값은 빈 객체로 읽는다. 판정 규칙은 .5 |
+| `pool_require_platform` | `{}` | 모든 job에 싣는 `require_platform`. 형식은 4.1의 객체 하나 `{os?, wsl?, python?}`(목록 아님). 빈 객체·미설정이면 조건 없음(모든 플랫폼). 객체가 아닌 값은 빈 객체로 읽는다. 판정 규칙: `os`가 있으면 같아야 하고, `wsl` 키가 있으면 참·거짓이 같아야 하고, `python`이 있으면 major.minor가 같아야 한다(`worker_pool.platform_matches`). 기준 job은 이 규칙으로 자기 플랫폼 키에 고정된다(10.6) |
 
 `pool_enabled` true(기본값)라도 승인된 worker가 없으면 window queue는 지금과 같이
 로컬에서 돈다(`tests/test_pool_scheduler.py`가 고정한다).
+
+### 10.6 플랫폼별 기준 실행과 기존 실패 목록 (claunch-i5bqz.5)
+
+worker의 플랫폼에서만 실패하는 테스트가 있으면 그 worker가 돌린 스윕이 회차 변경과
+무관하게 red가 된다. 그래서 플랫폼마다 기본 브랜치 tip을 한 번 돌려 그 실패를
+**기존 실패 목록**으로 두고, 그 플랫폼의 결과에서는 목록 밖 실패만 판정에 센다.
+코드는 `daemon/pool_baseline.py`(저장소·junit 판독·판정)와
+`daemon/pool_scheduler.py`(요청·배정·전달)에 있다.
+
+**플랫폼 키.** `worker_pool.platform_key`: `<os>[-wsl]-py<major.minor>`
+(예: `windows-py3.12`, `linux-wsl-py3.12`). 등록·heartbeat의 `platform`(4.1)에서 만든다.
+목록의 단위는 (workspace, 플랫폼 키)다. 인자는 키에 들어가지 않는다 — 인자가 다른
+스윕·shard도 같은 목록을 쓰고, 기준이 어떤 인자로 돌았는지는 기록만 한다(사용자 결정
+d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 테스트의 실패는 항상 센다.
+
+**기준 실행의 계기와 내용.**
+- 스케줄러가 sweep·shard 요청을 볼 때(acquire의 `wants`, 매 회차) 그 요청의
+  workspace를 허용하는 승인·online worker 중 그 (workspace, 키)의 문서가 없는 것이
+  있으면 기준을 요청한다. 요청이 한 번도 오지 않은 workspace에는 기준이 생기지 않는다.
+- 인자: 계기가 된 요청의 `pytest_args`에서 `@file`을 뺀 것. shard가 계기면 파일
+  목록 없이 돌므로 pytest의 `testpaths` 전체를 돈다.
+- 커밋: workspace 체크아웃의 `refs/remotes/<pool_push_remote>/HEAD`가 가리키는
+  브랜치, 없으면 `pool_push_protected` 순서로 처음 있는 원격 브랜치의 tip. fetch는
+  하지 않는다(그 체크아웃이 마지막으로 받은 값). 어느 것도 없으면 `failed`.
+- job: `kind: sweep`, `ref`는 그 브랜치, `require_platform`은 그 플랫폼의
+  `{os, wsl, python}`(wsl은 항상 싣는다), `origin.by: "pool-baseline"`.
+- 결과가 `passed`/`failed`이고 exit 0·1이며 junit이 읽히면 junit의 `failure`·`error`
+  testcase가 목록이 된다(state `ready`). 그 밖(error·timeout·exit 2 이상·junit 없음)
+  이나 lease가 결과 없이 끝나면 `pool_max_attempts`까지 다시 offer하고, 그 뒤
+  `failed`(사유 `reason`). `failed`는 스스로 다시 돌지 않는다 — 사람이 재요청한다.
+
+**기준이 ready가 되기 전.** 그 플랫폼의 worker는 그 workspace의 일반 job을 받지
+않는다: 용량(10.1)에서 빠지고, 스케줄러가 offer하는 job의 `exclude_workers`에 들어간다.
+기준 job만 받는다. 그 동안 요청은 다른 플랫폼 worker나 로컬에서 돈다(사용자 결정 d-pre).
+
+**판정.** 결과를 window에 넘기기 전(10.4) 그 플랫폼의 ready 목록으로 판정한다.
+- 대상: sweep·shard job. 표적 job은 빌려 준 pytest의 exit와 junit으로 끝나므로
+  (`test_window.replay_remote`) 모든 실패를 그대로 둔다.
+- 제외 조건(모두): worker exit 1, outcome `failed`, junit 파싱 성공, junit의
+  failure+error testcase 수 = worker `counts`의 failed+errors = 출력 요약줄의
+  failed+error. testcase id는 junit의 classname·name에서 만든 pytest node id다
+  (`pool_baseline.parse_junit`).
+- 남은 실패가 0이면 `exit_code` 0, `window_result.outcome` `passed`, `pool.outcome`
+  `passed`. 하나라도 남으면 원래 exit.
+- 결과의 `pool.baseline`: `key`(`<workspace>/<플랫폼 키>`), `commit`(기준 커밋),
+  `raw_exit_code`, `all_failures`, `excluded`, `counted`, `skipped`(제외하지 않은 사유,
+  예: exit 2·junit 없음·개수 불일치·ready 목록 없음, 제외했으면 null).
+- `tools/sweep.py`는 이것을 영수증 최상위 `known_failures`
+  `{excluded, nodeids, key, commit}`로 싣는다. `counts`·`failures`는 원문 출력 그대로
+  둔다(모든 실패가 남는다). `is_green`은 exit 0이고 counts의 failed+error가
+  `known_failures.excluded`와 같을 때 green이다(필드가 없으면 0, 종전 식과 같다).
+  shard 합산(`assemble`)은 shard별 값을 더해 commit 영수증의 `known_failures`
+  `{excluded, nodeids, keys}`로 싣는다.
+
+**통과하기 시작한 테스트.** 같은 플랫폼의 sweep·shard 결과 junit에서 목록의 테스트가
+통과로 나오면 `now_passing`에 commit·시각·worker를 적는다. 목록에서 빼지는 않는다.
+
+**갱신.** 목록은 사람이 재요청할 때만 바뀐다. 재요청 중에는 직전 ready 목록을 계속
+쓰고 그 플랫폼 worker도 계속 배정한다(사용자 결정 d-rerun). 새 결과가 ready가 되면
+목록이 바뀌고 `now_passing`은 비워진다. 조회 응답의 `behind`가 기준 커밋과 그 브랜치의
+현재 tip 차이(커밋 수, 기준 나이 초)를 낸다.
+
+**저장.** `<pool 디렉터리>/baselines/<workspace>/<플랫폼 키>.json` 한 파일에 한 쌍
+(이름이 `[A-Za-z0-9._-]{1,64}` 밖이면 해시). `ready`(쓰는 목록), `run`(열린 요청),
+`history`(최근 10건)를 담는다.
+
+**API.**
+
+| 메서드·경로 | 응답 |
+|---|---|
+| `GET /api/pool/baselines` | `{baselines: [항목]}` |
+| `POST /api/pool/baselines/<workspace>/<platform>/rerun` | `202 {baseline: 항목}`. 에이전트 세션 요청은 `403 agent_refused`, 문서가 없는 쌍은 `404 unknown_baseline`, 이미 요청·실행 중이면 `409 already_running`, 스케줄러가 없으면 `503 no_scheduler` |
+
+항목(`pool_baseline.view`): `workspace`, `platform`, `platform_info`, `state`
+(`requested`|`running`|`ready`|`failed`, 쓰는 목록이 있으면 `ready`), `branch`, `commit`,
+`tree`, `args`, `requested_at`, `finished_at`, `worker`, `reason`, `failures`
+`[{nodeid, kind: failure|error}]`, `now_passing` `[{nodeid, commit, at, worker}]`, `behind`
+`{tip, commits, seconds}`|null, `rerun` `{state, requested_at, by, reason}`|null(ready
+목록을 쓰는 동안 열린 재요청), `history`.
 
 ## 11. worker 프로세스 (`claunch worker`, claunch-i5bqz.2)
 
