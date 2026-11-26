@@ -1090,6 +1090,8 @@ BROWSER_CHECKS = [
         "meshstrategies_browser.cjs",
         # Settings ▸ Session usage: notice_delivery save, 409 and re-read (claunch-2ybw3.11)
         "sessionusage_browser.cjs",
+        # performance / eco delivery presets on Settings and the mesh page (claunch-trh9f.6)
+        "deliverypreset_browser.cjs",
         "settingsi18n_browser.cjs",
         "sysperf_browser.cjs",
         "ptyhostsetting_browser.cjs",

@@ -5605,6 +5605,36 @@ class MeshManager:
         self._commit_policy(mesh, merged, by=by)
         return mesh.policy
 
+    def apply_delivery_preset(self, name: str, preset: str, *, dry_run: bool = False,
+                              by: str = "") -> dict:
+        """Replace the mesh's ``delivery`` block with preset ``preset``
+        (claunch-trh9f.6, ``delivery_strategy.MESH_PRESETS``), recorded in
+        the history like any other change so ``revert_policy`` undoes it.
+        With ``dry_run`` nothing is written: the answer only says what would
+        change. Returns ``{policy, preset, changes, dry_run}``."""
+        mesh = self.get(name)
+        if mesh.primary and not dry_run:
+            raise MeshError(
+                f"mesh {name!r} is a mirror — policy is owned by the primary "
+                f"daemon ({mesh.primary}); edit it there"
+            )
+        try:
+            before = delivery_strategy.normalize_mesh_delivery(mesh.policy.get("delivery") or {})
+            after = delivery_strategy.preset_mesh_delivery(preset, before)
+        except delivery_strategy.StrategyError as exc:
+            raise MeshError(f"bad policy: {exc}") from None
+        changes = delivery_strategy.preset_changes(before, after, "strategies")
+        if not dry_run:
+            merged = copy.deepcopy(mesh.policy)
+            merged["delivery"] = after
+            try:
+                merged = mesh_policy.merge_policy(mesh_policy.default_policy(), merged)
+            except mesh_policy.PolicyError as exc:
+                raise MeshError(f"bad policy: {exc}") from None
+            self._commit_policy(mesh, merged, by=by)
+        return {"policy": mesh.policy, "preset": delivery_strategy.mesh_preset_of(after),
+                "changes": changes, "dry_run": bool(dry_run)}
+
     def policy_history(self, name: str) -> List[dict]:
         mesh = self.get(name)
         return delivery_strategy.history(f"mesh:{mesh.name}")
@@ -10985,6 +11015,9 @@ class MeshManager:
             "visibility": mesh.visibility if not mesh.primary else None,
             "offers": sorted(mesh.offers) if not mesh.primary else [],
             "policy": mesh.policy,
+            # Which delivery preset the policy's delivery block equals, or
+            # "custom" (claunch-trh9f.6) -- the mesh page's preset badge.
+            "delivery_preset": delivery_strategy.mesh_preset_of(mesh.policy.get("delivery")),
             # A summary only — the stance prose is fetched on demand from
             # /api/mesh/<name>/roles, so the 2s dashboard poll stays cheap.
             "roles": {

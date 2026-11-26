@@ -72033,6 +72033,7 @@ function renderMeshPolicy(info) {
   // ({delivery: ...} only), so neither save rewrites the other's sections.
   box.appendChild(meshDeliveryStrategiesEditor(info.name, {
     policy: pol,
+    preset: info.delivery_preset,
     readOnly: !!info.primary,
     onSaved: () => refreshMeshView(true),
   }));
@@ -72094,6 +72095,7 @@ function meshStrategyStateFor(mesh) {
     meshStrategyState[mesh] = {
       draft: {}, enabled: undefined, error: "", warnings: [], notice: "",
       busy: false, history: null, historyOpen: false, confirm: null, policy: null,
+      preset: "", presetConfirm: null,
     };
   }
   return meshStrategyState[mesh];
@@ -72205,9 +72207,83 @@ function meshPolicyChangeLines(row) {
   return lines;
 }
 
+/* Delivery presets (claunch-trh9f.6): two fixed tables, performance (the
+   default) and eco, defined once in delivery_strategy.MESH_PRESETS /
+   NOTICE_PRESETS. The daemon answers which one a block equals
+   (``delivery_preset`` on the mesh policy routes, ``preset`` on
+   /api/notice-delivery) — "custom" when it is neither — and a preset is
+   applied by POST .../preset {name, dry_run}. The bar first sends a dry run
+   and shows the rows that would change; nothing is written until the user
+   confirms. The write is recorded like any other change, so Revert undoes
+   it.
+
+   deliveryPresetBar(opts) -> element
+     opts.current     the matched preset name or "custom"
+     opts.confirm     {name, changes} while a dry run waits for the answer
+     opts.busy / opts.readOnly
+     opts.label(entry)  how an entry reads in the change list
+     opts.onPick(name) / opts.onApply(name) / opts.onCancel() */
+const DELIVERY_PRESETS = ["performance", "eco"];
+
+function deliveryPresetChangeLine(row, label) {
+  const show = (v) => (v !== null && typeof v === "object" && ("mode" in v)) ? label(v) : JSON.stringify(v);
+  return `${row.key}: ${show(row.before)} → ${show(row.after)}`;
+}
+
+function deliveryPresetBar(opts) {
+  const bar = el("div", "delivery-preset");
+  const current = opts.current || "custom";
+  bar.dataset.preset = current;
+  const head = el("div", "delivery-preset-head");
+  head.appendChild(el("span", "meta", tx("settings.deliveryPreset.title", null, "Preset")));
+  const badge = el("span", "delivery-preset-badge" + (current === "custom" ? " custom" : ""),
+    tx(`settings.deliveryPreset.name.${current}`, null, current));
+  badge.dataset.presetBadge = current;
+  head.appendChild(badge);
+  for (const name of DELIVERY_PRESETS) {
+    const b = el("button", "wf-btn delivery-preset-btn" + (name === current ? " active" : ""),
+      tx(`settings.deliveryPreset.name.${name}`, null, name));
+    b.dataset.action = `preset-${name}`;
+    b.disabled = !!opts.readOnly || !!opts.busy;
+    b.addEventListener("click", () => opts.onPick(name));
+    head.appendChild(b);
+  }
+  bar.appendChild(head);
+  bar.appendChild(el("p", "wf-note", tx("settings.deliveryPreset.note")));
+  const c = opts.confirm;
+  if (c) {
+    const box = el("div", "mesh-strategies-confirm delivery-preset-confirm");
+    box.dataset.presetConfirm = c.name;
+    const name = tx(`settings.deliveryPreset.name.${c.name}`, null, c.name);
+    if (!(c.changes || []).length) {
+      box.appendChild(el("p", "wf-note", tx("settings.deliveryPreset.same", { name })));
+      const ok = el("button", "wf-btn", "Close");
+      ok.dataset.action = "preset-cancel";
+      ok.addEventListener("click", () => opts.onCancel());
+      box.appendChild(ok);
+    } else {
+      box.appendChild(el("p", "wf-note", tx("settings.deliveryPreset.confirm", { name, n: c.changes.length })));
+      const list = el("ul", "mesh-strategies-change");
+      for (const row of c.changes) list.appendChild(el("li", "mono", deliveryPresetChangeLine(row, opts.label)));
+      box.appendChild(list);
+      const yes = el("button", "wf-btn approve", tx("settings.deliveryPreset.apply", { name }));
+      yes.dataset.action = "preset-apply";
+      yes.disabled = !!opts.busy;
+      yes.addEventListener("click", () => opts.onApply(c.name));
+      const no = el("button", "wf-btn", "Cancel");
+      no.dataset.action = "preset-cancel";
+      no.addEventListener("click", () => opts.onCancel());
+      box.append(yes, no);
+    }
+    bar.appendChild(box);
+  }
+  return bar;
+}
+
 function meshDeliveryStrategiesEditor(mesh, opts = {}) {
   const state = meshStrategyStateFor(mesh);
   if (opts.policy) state.policy = opts.policy;
+  if (opts.preset) state.preset = opts.preset;
   const box = el("div", "mesh-strategies");
   box.dataset.mesh = mesh;
   const url = `/api/mesh/${encodeURIComponent(mesh)}/policy`;
@@ -72226,6 +72302,8 @@ function meshDeliveryStrategiesEditor(mesh, opts = {}) {
   };
   const settle = (doc, notice) => {
     state.policy = doc.policy || state.policy;
+    if (doc.delivery_preset) state.preset = doc.delivery_preset;
+    state.presetConfirm = null;
     state.warnings = doc.warnings || [];
     state.notice = notice;
     state.draft = {};
@@ -72253,6 +72331,38 @@ function meshDeliveryStrategiesEditor(mesh, opts = {}) {
       tx("settings.meshDeliveryStrategiesEditor.scope", { mesh })
     ));
     if (readOnly && opts.readOnlyNote) box.appendChild(el("p", "wf-note", opts.readOnlyNote));
+
+    const presetBody = (name, dryRun) => ({
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, dry_run: dryRun }),
+    });
+    box.appendChild(deliveryPresetBar({
+      current: state.preset,
+      confirm: state.presetConfirm,
+      busy: state.busy,
+      readOnly,
+      label: meshStrategyLabel,
+      onPick: (name) => {
+        if (Object.keys(meshStrategyPatch(meshStrategyBlock(state.policy), state.draft, state.enabled)).length) {
+          state.error = tx("settings.deliveryPreset.unsaved");
+          paint();
+          return;
+        }
+        return pickPreset(name);
+      },
+      onApply: (name) => run(async () => {
+        const doc = await send("/preset", presetBody(name, false));
+        settle(doc, tx("settings.deliveryPreset.applied", {
+          name: tx(`settings.deliveryPreset.name.${name}`, null, name) }));
+      }),
+      onCancel: () => { state.presetConfirm = null; paint(); },
+    }));
+    const pickPreset = (name) => run(async () => {
+      const doc = await send("/preset", presetBody(name, true));
+      if (doc.delivery_preset) state.preset = doc.delivery_preset;
+      state.presetConfirm = { name, changes: doc.changes || [] };
+    });
 
     const enabledNow = state.enabled === undefined ? saved.enabled : state.enabled;
     const onLine = el("label", "mesh-strategies-enabled");
@@ -72500,6 +72610,7 @@ async function loadMeshStrategyPolicy() {
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
   meshStrategySettings.policy = data.policy || {};
+  meshStrategySettings.preset = data.delivery_preset || "";
 }
 
 async function selectMeshStrategySettings(name) {
@@ -72548,10 +72659,14 @@ function meshStrategySettingsCard() {
   }
   card.appendChild(meshDeliveryStrategiesEditor(chosen.name, {
     policy: meshStrategySettings.policy,
+    preset: meshStrategySettings.preset,
     readOnly: !!chosen.primary,
     readOnlyNote: chosen.primary
       ? `policy is owned by the primary daemon (${chosen.primary}) — edit it there` : "",
-    onSaved: (policy) => { meshStrategySettings.policy = policy; },
+    onSaved: (policy) => {
+      meshStrategySettings.policy = policy;
+      meshStrategySettings.preset = meshStrategyStateFor(chosen.name).preset;
+    },
   }));
   return card;
 }
@@ -72708,6 +72823,7 @@ const NOTICE_DELIVERY_MAX_SECS = 86400;
 let noticeDelivery = {
   doc: null, loaded: false, error: "", notice: "", busy: false,
   draft: {}, top: {}, history: null, historyOpen: false, conflict: false,
+  presetConfirm: null,
 };
 
 async function refreshNoticeDelivery() {
@@ -73019,6 +73135,34 @@ function noticeKindRow(info, saved, defaults) {
   return row;
 }
 
+/* A preset (claunch-trh9f.6): a dry run first, whose rows the card shows;
+   the apply sends ``expect`` like a save, so a block the CLI changed in
+   between is read again (409) instead of being overwritten. */
+async function noticeDeliveryPreset(name, dryRun) {
+  const state = noticeDelivery;
+  if (Object.keys(noticeDeliveryPatch(state.doc.value, state.draft, state.top)).length) {
+    state.error = tx("settings.deliveryPreset.unsaved");
+    renderWorkspaces();
+    return;
+  }
+  await noticeDeliveryRun(async () => {
+    const { resp, doc } = await noticeDeliverySend("/preset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, dry_run: dryRun, expect: dryRun ? undefined : state.doc.value }),
+    });
+    if (dryRun) {
+      if (!resp.ok) throw new Error(doc.error || `HTTP ${resp.status}`);
+      state.doc = doc;
+      state.presetConfirm = { name, changes: ((doc.applied || {}).changes) || [] };
+      return;
+    }
+    state.presetConfirm = null;
+    await noticeDeliveryAnswer(resp, doc, tx("settings.deliveryPreset.applied", {
+      name: tx(`settings.deliveryPreset.name.${name}`, null, name) }));
+  });
+}
+
 function noticeDeliveryCard() {
   const state = noticeDelivery;
   const card = el("section", "ws-add notice-delivery");
@@ -73036,6 +73180,17 @@ function noticeDeliveryCard() {
   const saved = doc.value;
   const defaults = doc.default || {};
   if (doc.error) card.appendChild(el("p", "wf-warning", tx("settings.noticeDelivery.unreadable", { error: doc.error })));
+
+  card.appendChild(deliveryPresetBar({
+    current: doc.preset,
+    confirm: state.presetConfirm,
+    busy: state.busy,
+    readOnly: false,
+    label: noticeEntryLabel,
+    onPick: (name) => noticeDeliveryPreset(name, true),
+    onApply: (name) => noticeDeliveryPreset(name, false),
+    onCancel: () => { state.presetConfirm = null; renderWorkspaces(); },
+  }));
 
   const top = el("div", "notice-delivery-top");
   const onLine = el("label", "qa-nudge-toggle");

@@ -527,6 +527,46 @@
       en: "the reminder to release the test window",
       ko: "테스트 창 반납 리마인더",
     },
+    "settings.deliveryPreset.title": {
+      en: "Preset",
+      ko: "프리셋",
+    },
+    "settings.deliveryPreset.name.performance": {
+      en: "performance (default)",
+      ko: "performance (기본)",
+    },
+    "settings.deliveryPreset.name.eco": {
+      en: "eco",
+      ko: "eco",
+    },
+    "settings.deliveryPreset.name.custom": {
+      en: "custom",
+      ko: "사용자 지정",
+    },
+    "settings.deliveryPreset.note": {
+      en: "A preset replaces the whole table with fixed values. The rows it changes are shown before anything is written; the change is recorded in the history, and Revert undoes it. Applies without a restart.",
+      ko: "프리셋은 표 전체를 고정값으로 바꿉니다. 쓰기 전에 바뀌는 항목을 먼저 보여 주고, 변경은 이력에 남으며 Revert로 되돌릴 수 있습니다. 재기동 없이 적용됩니다.",
+    },
+    "settings.deliveryPreset.confirm": {
+      en: "Applying {name} changes {n} row(s):",
+      ko: "{name}을(를) 적용하면 {n}개 항목이 바뀝니다:",
+    },
+    "settings.deliveryPreset.same": {
+      en: "The current values already equal {name}. Nothing to change.",
+      ko: "현재 값이 이미 {name}과(와) 같습니다. 바꿀 것이 없습니다.",
+    },
+    "settings.deliveryPreset.apply": {
+      en: "Apply {name}",
+      ko: "{name} 적용",
+    },
+    "settings.deliveryPreset.applied": {
+      en: "Applied {name}. Applies to the next delivery; no restart.",
+      ko: "{name}을(를) 적용했습니다. 다음 전달부터 적용되며 재기동은 필요 없습니다.",
+    },
+    "settings.deliveryPreset.unsaved": {
+      en: "Save or discard the unsaved changes before applying a preset.",
+      ko: "프리셋을 적용하기 전에 저장하지 않은 변경을 저장하거나 버리세요.",
+    },
     "settings.noticeDelivery.live": {
       en: "applies without a restart",
       ko: "재기동 없이 적용",

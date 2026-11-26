@@ -1401,6 +1401,7 @@ def build_app(
     r.add_put("/api/notice-delivery", h_notice_delivery_set)
     r.add_post("/api/notice-delivery/revert", h_notice_delivery_revert)
     r.add_get("/api/notice-delivery/history", h_notice_delivery_history)
+    r.add_post("/api/notice-delivery/preset", h_notice_delivery_preset)
     r.add_get("/api/wsl-reg-stub", h_wsl_reg_stub_get)
     r.add_put("/api/wsl-reg-stub", h_wsl_reg_stub_set)
     r.add_get("/api/pty-host-setting", h_pty_host_setting_get)
@@ -1580,6 +1581,7 @@ def build_app(
     r.add_put("/api/mesh/{mesh}/policy", h_mesh_policy_set)
     r.add_post("/api/mesh/{mesh}/policy/revert", h_mesh_policy_revert)
     r.add_get("/api/mesh/{mesh}/policy/history", h_mesh_policy_history)
+    r.add_post("/api/mesh/{mesh}/policy/preset", h_mesh_policy_preset)
     r.add_get("/api/mesh/{mesh}/roles", h_mesh_roles_get)
     r.add_put("/api/mesh/{mesh}/roles", h_mesh_roles_set)
     r.add_post("/api/mesh/{mesh}/invitations", h_mesh_invitation)
@@ -6417,6 +6419,10 @@ def _notice_delivery_state() -> dict:
             k: list(v) for k, v in delivery_strategy.DEFAULT_IMMEDIATE_ON.items()},
         # Read from the config file at each delivery (CONFIG_TTL): no restart.
         "live": True,
+        # The preset the block equals, or "custom", and the preset tables
+        # (claunch-trh9f.6).
+        "preset": delivery_strategy.notice_preset_of(value),
+        "presets": delivery_strategy.presets_view("notice"),
     }
 
 
@@ -6479,6 +6485,40 @@ async def h_notice_delivery_revert(request: web.Request) -> web.Response:
         return json_error(404, "no recorded notice_delivery change to revert")
     try:
         return await asyncio.to_thread(_notice_delivery_write, lambda _b: value, expect, "web")
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_notice_delivery_preset(request: web.Request) -> web.Response:
+    """Apply a delivery preset to ``daemon.notice_delivery`` (claunch-trh9f.6):
+    ``{"name": "performance"|"eco", "dry_run": bool, "expect": {...}}``.
+    ``dry_run`` writes nothing and answers what would change (``changes``),
+    which the Settings page shows before it applies. A write goes through
+    the same path as PUT (history, revert, the ``expect`` conflict check)."""
+    body = await _json_body(request)
+    name = body.get("name")
+    expect = body.get("expect")
+    if expect is not None and not isinstance(expect, dict):
+        return json_error(400, "'expect' must be an object")
+    dry_run = bool(body.get("dry_run"))
+
+    def work() -> web.Response:
+        try:
+            result = delivery_strategy.apply_notice_preset(
+                str(name or ""), dry_run=dry_run, expect=expect, by="web")
+        except delivery_strategy.NoticeConflict as exc:
+            return json_response({"error": str(exc), "conflict": True,
+                                  "current": exc.current}, status=409)
+        except delivery_strategy.StrategyError as exc:
+            return json_error(400, str(exc))
+        out = _notice_delivery_state()
+        out.update(applied=result)
+        if not dry_run:
+            out["saved_warnings"] = result["warnings"]
+        return json_response(out)
+
+    try:
+        return await asyncio.to_thread(work)
     except store.StoreError as exc:
         return json_error(500, str(exc))
 
@@ -11138,18 +11178,43 @@ async def h_mesh_owed_dismiss(request: web.Request) -> web.Response:
     return json_response(result)
 
 
+def _mesh_policy_answer(policy: dict, **extra) -> dict:
+    """A policy route's answer: the policy, its delivery warnings, the
+    delivery preset it equals (or "custom") and the preset tables
+    (claunch-trh9f.6)."""
+    return {"policy": policy,
+            "warnings": delivery_strategy.mesh_warnings(policy),
+            "delivery_preset": delivery_strategy.mesh_preset_of(policy.get("delivery")),
+            "delivery_presets": delivery_strategy.presets_view("mesh"),
+            **extra}
+
+
 async def h_mesh_policy_get(request: web.Request) -> web.Response:
     mm = _mesh_mgr(request)
     mesh = mm.get(request.match_info["mesh"])
-    return json_response({"policy": mesh.policy})
+    return json_response(_mesh_policy_answer(mesh.policy))
 
 
 async def h_mesh_policy_set(request: web.Request) -> web.Response:
     body = await _json_body(request)
     policy = _mesh_mgr(request).set_policy(
         request.match_info["mesh"], body, by="api")
-    return json_response({"policy": policy,
-                          "warnings": delivery_strategy.mesh_warnings(policy)})
+    return json_response(_mesh_policy_answer(policy))
+
+
+async def h_mesh_policy_preset(request: web.Request) -> web.Response:
+    """Apply a delivery preset to the mesh's ``delivery`` block
+    (claunch-trh9f.6): ``{"name": "performance"|"eco", "dry_run": bool}``.
+    ``dry_run`` writes nothing and answers the rows it would change
+    (``changes``); the write is recorded like any policy change, so
+    ``.../policy/revert`` undoes it."""
+    body = await _json_body(request)
+    result = _mesh_mgr(request).apply_delivery_preset(
+        request.match_info["mesh"], str(body.get("name") or ""),
+        dry_run=bool(body.get("dry_run")), by="api")
+    return json_response(_mesh_policy_answer(
+        result["policy"], changes=result["changes"], dry_run=result["dry_run"],
+        applied_preset=result["preset"]))
 
 
 async def h_mesh_policy_revert(request: web.Request) -> web.Response:
@@ -11157,8 +11222,7 @@ async def h_mesh_policy_revert(request: web.Request) -> web.Response:
     recorded change (claunch-2ybw3.1)."""
     policy = _mesh_mgr(request).revert_policy(
         request.match_info["mesh"], by="api")
-    return json_response({"policy": policy,
-                          "warnings": delivery_strategy.mesh_warnings(policy)})
+    return json_response(_mesh_policy_answer(policy))
 
 
 async def h_mesh_policy_history(request: web.Request) -> web.Response:
