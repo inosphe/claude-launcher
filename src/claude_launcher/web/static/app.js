@@ -62853,6 +62853,67 @@ function sessFlagButton(cls, label, on, title, press) {
   return button;
 }
 
+/* A session's ro/rw (claunch-fnu6g B). Read from GET
+   /api/sessions/<name>/access, which resolves the default rule (quick-fork,
+   reviewer/coordinator role, location record) the list poll does not carry;
+   kept per session so a redraw draws the last answer at once and asks again
+   at most every 10 s. Set from here only: the daemon refuses the same POST
+   from a session's token, so this panel is the one place a person changes
+   it. The button is repainted from the daemon's reply, as keep-alive is. */
+const sessAccessCache = new Map();
+
+async function loadSessAccess(name) {
+  const held = sessAccessCache.get(name);
+  if (held && (held.loading || Date.now() - held.at < 10000)) return;
+  sessAccessCache.set(name, { ...(held || {}), loading: true, at: Date.now() });
+  let info = null;
+  try {
+    const resp = await api(`/api/sessions/${encodeURIComponent(name)}/access`);
+    if (resp.ok) info = await resp.json().catch(() => null);
+  } catch (_err) {
+    info = null;
+  }
+  const before = held && held.info ? JSON.stringify(held.info) : "";
+  sessAccessCache.set(name, { info, at: Date.now(), loading: false });
+  if (info && JSON.stringify(info) !== before) refreshSession();
+}
+
+async function setSessAccess(name, value) {
+  const label = value === null ? "ro/rw 기본 규칙 복귀" : `ro/rw를 ${value}로 설정`;
+  try {
+    const resp = await api(`/api/sessions/${encodeURIComponent(name)}/access`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ access: value }),
+    });
+    const info = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      await modalInfo(`'${name}'의 ${label}에 실패했습니다`, info.error || `HTTP ${resp.status}`);
+      return;
+    }
+    sessAccessCache.set(name, { info, at: Date.now(), loading: false });
+  } catch (err) {
+    await modalInfo(`'${name}'의 ${label}에 실패했습니다`,
+                    err && err.message ? err.message : "request failed");
+  } finally {
+    refreshSession();
+  }
+}
+
+function sessAccessTitle(info) {
+  if (!info) return "ro/rw: not read yet (or this daemon predates the ro/rw check)";
+  const how = info.source === "explicit"
+    ? `set by a person (${info.reason}); the default rule would give ${info.default} ` +
+      `(${info.default_reason})`
+    : `default rule: ${info.reason}`;
+  const enforced = info.enforced
+    ? "A cflow v2 run that writes the working tree is refused at start for an ro session."
+    : "Not enforced yet: this daemon has not run its tree backfill since it started, so " +
+      "a start only warns.";
+  return `${info.access} — ${how}. ${enforced} Press to set it to ` +
+    `${info.access === "rw" ? "ro" : "rw"}; only this dashboard can change it.`;
+}
+
 function sessFlags(s) {
   const box = el("div", "sess-flags");
   const head = el("h3", null, "Flags");
@@ -62913,6 +62974,27 @@ function sessFlags(s) {
     "This list is held in this browser alone, so no other reader sees it",
     () => { toggleSessionPin(name); refreshSession(); }
   ));
+
+  // ro/rw (claunch-fnu6g B): whether a run that writes the working tree may
+  // start here. Lit is rw. The value is the daemon's resolved one, fetched
+  // apart from the list poll (loadSessAccess).
+  const held = sessAccessCache.get(name);
+  const access = held && held.info ? held.info : null;
+  loadSessAccess(name);
+  row.appendChild(sessFlagButton(
+    "sess-flag-access", access ? `✎ ${access.access}` : "✎ ro/rw",
+    !!access && access.access === "rw",
+    sessAccessTitle(access),
+    access ? () => setSessAccess(name, access.access === "rw" ? "ro" : "rw") : null
+  ));
+  if (access && access.source === "explicit") {
+    row.appendChild(sessFlagButton(
+      "sess-flag-access-default", "ro/rw default", false,
+      `drop the person's value and return to the default rule (${access.default}: ` +
+      `${access.default_reason})`,
+      () => setSessAccess(name, null)
+    ));
+  }
 
   box.appendChild(row);
   return box;

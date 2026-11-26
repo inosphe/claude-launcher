@@ -404,6 +404,30 @@ async def _serve(
         mesh_manager.compact_migrated_whitelists()
     except Exception:  # noqa: BLE001 - a boot step, never fatal
         log.exception("compacting migrated mesh whitelists failed")
+    # The deploy backfill of tree ownership and session locations
+    # (claunch-fnu6g A): after the restore, so the live sessions exist; in a
+    # thread, because it asks git about every session's checkout. Only once
+    # it has run does this daemon refuse an rw run to an ro session.
+    async def _tree_backfill() -> None:
+        from . import tree_access
+
+        try:
+            live = [s for s in manager.list() if not getattr(s, "exited", False)]
+            roles = {s.sdef.name: api_mod.session_roles(app, s.sdef.name) for s in live}
+            found: list = []
+            report = await asyncio.to_thread(
+                tree_access.backfill, live, roles_of=lambda n: roles.get(n, []),
+                set_location=lambda n, loc: found.append((n, loc)),
+                boot_id=str(app.get("boot_id") or ""), enforce=False)
+            for name, loc in found:  # the registry is written on the loop
+                with contextlib.suppress(Exception):
+                    manager.set_location(name, loc)
+            tree_access.STATE.enforced = True
+            log.warning("%s", tree_access.report_text(report))
+        except Exception:  # noqa: BLE001 - a boot step, never fatal
+            log.exception("tree ownership backfill failed; the start check stays off")
+
+    asyncio.ensure_future(_tree_backfill())
     # The boards whose settings already ask to be served (claunch-wjty1). It
     # runs AFTER the port answers, like the fleet restore above, because a
     # serve takes seconds to open a 1.4GB store and nothing reads it until a

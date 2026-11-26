@@ -93,6 +93,7 @@ v1(`src/claude_launcher/cflow/`)과 병행한다.
 | `sides` | side 런 선언 `{<이름>: <정의 이름>}`(2.9). IR의 `meta.sides` |
 | `gates` | 런 수준 gate의 위임 선언 `{move\|report: {from, timeout, delegate}}`(2.11). IR의 `meta.gates` |
 | `recur` | `true` 또는 `{auto: true}`. 끝난 회차 뒤에 다음 회차를 요청한다(아래 「recur」). IR의 `meta.recur`(`{auto: bool}`) |
+| `requires` | `ro` 또는 `rw`. 이 정의가 드라이버 세션에 요구하는 권한을 작업의 `effects` 계산 대신 선언한다(아래 「필요 권한」). IR의 `meta.requires` |
 
 #### recur
 
@@ -184,6 +185,33 @@ nodes:
   작업이 `calls`에 시뮬레이션 절차(`sim-run`)를 선언하면 검사기가
   `sims-deny-call` 오류로 거절한다. 정본 워크플로는 목표 수립 단계에 이 표시를
   붙인다. v1 단계도 같은 키를 받는다(`cflow/model.py`의 `Step.sims`).
+- `requires: ro|rw`(선택): 이 작업이 드라이버에 요구하는 권한을 `effects` 계산 대신
+  선언한다. IR 작업 노드의 `props["requires"]`. 다른 값은 컴파일 오류다.
+
+#### 필요 권한 (claunch-fnu6g)
+
+런을 시작할 때 `runtime.start`가 정의의 필요 권한(`ir.required_access`)을 계산한다.
+작업의 `effects` 가운데 `ir.TREE_WRITE_EFFECTS`(`fs.write`, `git.commit`,
+`git.branch`, `git.rebase`, `git.merge`, `git.push`)가 하나라도 있으면 `rw`다.
+`fs.write:<scope>`는 scope가 `ir.TREE_OUTSIDE_SCOPES`(`reports`, `scratch`)이면
+작업 트리 밖 쓰기로 보고 세지 않는다. `git.worktree`(워크트리 생성)는 쓰기 효과가
+아니다. 작업의 `requires`가 그 작업의 계산을, 최상위 `requires`가 정의 전체의 계산을
+대신한다.
+
+필요 권한이 `rw`이고 드라이버 세션의 권한이 `ro`이면 시작이 `FlowError`로 거절된다
+(`cflow2/access_gate.py`). 거절 문구는 세션의 현재 권한과 그 이유, 쓰기를 요구한
+작업과 effect, 권한을 바꾸는 방법(대시보드 세션 상세 패널의 ro/rw 버튼)을 적는다.
+세션 권한의 규칙은 `daemon/tree_access.py`가 정한다: 사람이 정한 값이 우선이고,
+기본값은 quick-fork·메시 역할 reviewer·pm이면 `ro`, 위치 기록이 있으면 `rw`, 없으면
+`ro`다. 권한은 대시보드 로그인(쿠키)만 바꿀 수 있고 세션 토큰의 요청은 403이다
+(`POST /api/sessions/<name>/access`).
+
+판정하는 세션은 데몬이 확인한 세션이다. 데몬 안의 MCP 호출은 envelope의 세션,
+stdio MCP·CLI는 `CLAUNCH_SESSION`이 같은 환경의 세션 토큰(`CLAUNCH_MCP_TOKEN`)과
+맞을 때의 그 세션이다. 맞지 않으면 신원 미확인으로 거절한다. 데몬 토큰 파일을 읽어
+다른 세션의 토큰을 계산하는 경우는 막지 못한다. 데몬이 답하지 않거나(데몬 없음, 이
+변경 전 데몬) 이 데몬 프로세스가 기동 backfill을 아직 돌리지 않았으면 거절하지 않고
+시작 응답의 `access_check`에 경고만 싣는다.
 
 #### verify
 

@@ -382,6 +382,19 @@ class SessionDef:
     #: change after creation. ``None`` writes no key: a record from before
     #: the field reads as unknown.
     created_by: Optional[Dict[str, str]] = None
+    #: Where this session works, as the daemon recorded it (claunch-fnu6g A):
+    #: ``{path, source, at}`` -- the checkout it was created in (``created``),
+    #: the worktree a spawn cut for it (``spawn-worktree``), or the place a
+    #: migrate or a confirmed location moved it to. Never inferred from the
+    #: transcript (``work_cwd`` is that inference, and it only ever warns).
+    #: ``None`` writes no key: a record from before the field has no location
+    #: until the deploy backfill fills it (daemon/tree_access.py).
+    location: Optional[Dict[str, str]] = None
+    #: A person's explicit ro/rw for this session (claunch-fnu6g B):
+    #: ``{value, by, at}``. Set only from the dashboard (a session's token is
+    #: refused); ``None`` means the default rule decides
+    #: (:func:`claude_launcher.daemon.tree_access.default_access`).
+    access: Optional[Dict[str, str]] = None
 
     def to_dict(self) -> dict:
         out = {
@@ -462,6 +475,10 @@ class SessionDef:
             out["kind"] = self.kind
         if self.created_by:
             out["created_by"] = dict(self.created_by)
+        if self.location:
+            out["location"] = dict(self.location)
+        if self.access:
+            out["access"] = dict(self.access)
         # Same rule as the note above: only a dismissal writes the key, so a
         # session that never dismissed the provider warning keeps the record
         # it had before the field existed.
@@ -524,7 +541,24 @@ class SessionDef:
             prompt_packs=_prompt_packs_field(data.get("prompt_packs")),
             kind=str(data.get("kind") or "").strip() or None,
             created_by=_created_by_field(data.get("created_by")),
+            location=_str_map_field(data.get("location"), "path"),
+            access=_access_field(data.get("access")),
         )
+
+
+def _str_map_field(value, required: str) -> Optional[Dict[str, str]]:
+    """A small ``{str: str}`` record that must carry ``required``; anything
+    else reads as absent, so a hand-edited row cannot make up a location."""
+    if not isinstance(value, dict) or not str(value.get(required) or "").strip():
+        return None
+    return {str(k): str(v) for k, v in value.items() if v is not None}
+
+
+def _access_field(value) -> Optional[Dict[str, str]]:
+    out = _str_map_field(value, "value")
+    if out is None or out["value"] not in ("ro", "rw"):
+        return None
+    return out
 
 
 def _created_by_field(value) -> Optional[Dict[str, str]]:

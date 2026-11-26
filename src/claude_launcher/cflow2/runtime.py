@@ -3274,6 +3274,14 @@ def start(chart: ir.Chart, *, cwd: Optional[str] = None, scope: Optional[str] = 
     values = _validate_params(chart, params)
     st = RunStore(cwd, scope)
     who = default_driver(st.scope) if driver is None else str(driver or "")
+    # claunch-fnu6g C: a run that writes the tree needs an rw driver
+    from . import access_gate
+
+    try:
+        access_note = access_gate.check_start(chart, driver=who, caller=caller,
+                                              trusted=caller == CALLER_USER)
+    except access_gate.AccessRefused as exc:
+        raise FlowError(str(exc)) from None
     previous: Optional[Dict[str, Any]] = None
     with st.lock():
         if st.exists():
@@ -3314,7 +3322,10 @@ def start(chart: ir.Chart, *, cwd: Optional[str] = None, scope: Optional[str] = 
                      context=context)
         r.save()
     r.run_after()
-    return status(cwd=cwd, scope=scope, now=now, tick=False)
+    out = status(cwd=cwd, scope=scope, now=now, tick=False)
+    if access_note:
+        out["access_check"] = access_note
+    return out
 
 
 def _find(r: Run, ref: Optional[str], kinds: Tuple[str, ...], what: str,

@@ -43,6 +43,7 @@ from .. import transcripts
 from .. import auto_compact as auto_compact_mod
 from .. import codex_mode
 from ..cflow2 import relocate as slot_relocate
+from . import tree_access
 from . import actors, briefing, codex_sessions, ctxsize, db, harness as harness_mod, pi_sessions
 from . import progress as progress_mod
 from . import line_sync, paths, pty_backend, search_records, session_events, session_input, spawn_events, vm_guard
@@ -762,6 +763,8 @@ class SessionManager:
         sdef = self._resolve_resume(
             SessionDef.from_dict({**sdef.to_dict(), "name": name})
         )
+        if not restoring:
+            sdef = self._record_location(sdef)
         if created_at is None:
             created_at = self._fresh_created_at()
         session = Session(
@@ -1660,6 +1663,7 @@ class SessionManager:
             if not keep_state:
                 line_sync.forget(name)
                 briefing.forget([name])
+                tree_access.release_owner(name)
 
     def _check_name(self, name: str) -> None:
         if not _NAME_RE.match(name):
@@ -3079,6 +3083,51 @@ class SessionManager:
         self.persist()
         return session
 
+    @staticmethod
+    def _record_location(sdef: SessionDef) -> SessionDef:
+        """A new session's location and tree ownership (claunch-fnu6g A).
+
+        The location is the checkout it is created in, or the worktree a
+        spawn cut for it (``spawn.make_worktree`` leaves that record on the
+        definition). A session that is not a quick-fork and stands in a linked
+        worktree nobody owns becomes its owner; one owned by another session
+        stays that session's (taking a tree over is a person's). Never raises:
+        a record that cannot be written leaves the session without one, and
+        the default rule reads that as read-only."""
+        try:
+            loc = sdef.location
+            if not loc and sdef.cwd:
+                loc = tree_access.location(sdef.cwd, tree_access.SOURCE_CREATED)
+                sdef = replace(sdef, location=loc)
+            if loc and not sdef.quick_fork_of:
+                tree_access.record_owner(
+                    loc["path"], sdef.name,
+                    source=loc.get("source") or tree_access.SOURCE_CREATED,
+                    base_branch=loc.get("base_branch") or "",
+                    base_commit=loc.get("base_commit") or "")
+        except Exception:  # a record must never stop a session from starting
+            log.warning("location record for %r failed", sdef.name, exc_info=True)
+        return sdef
+
+    def set_location(self, name: str, loc: Dict[str, str]) -> AnySession:
+        """Record ``name``'s location (the deploy backfill)."""
+        session = self.get(name)
+        session.sdef = replace(session.sdef, location=dict(loc))
+        self.persist()
+        return session
+
+    def set_access(self, name: str, value: Optional[str], *, by: str) -> AnySession:
+        """A person's ro/rw for ``name``; ``None`` returns it to the default
+        rule. The API lets only a dashboard login call this (claunch-fnu6g B)."""
+        if value is not None and value not in tree_access.ACCESS_VALUES:
+            raise ManagerError(f"access must be one of {', '.join(tree_access.ACCESS_VALUES)}")
+        session = self.get(name)
+        record = ({"value": value, "by": by, "at": tree_access._now()}
+                  if value is not None else None)
+        session.sdef = replace(session.sdef, access=record)
+        self.persist()
+        return session
+
     def set_self_merge_allowed(self, name: str, on: bool, *, actor: str = "") -> AnySession:
         """Set (or clear) whether a quick-fork may merge on its own.
 
@@ -4210,7 +4259,9 @@ class SessionManager:
             try:
                 moved_slots = slot_relocate.move_slots(old.cwd, new_cwd, name)
                 relaunched = self._recreate(
-                    name, session, replace(old, cwd=new_cwd, project=new_project)
+                    name, session, replace(
+                        old, cwd=new_cwd, project=new_project,
+                        location=tree_access.location(new_cwd, tree_access.SOURCE_MIGRATE))
                 )
             except Exception:
                 if moved_slots:

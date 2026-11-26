@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import MutableMapping
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -322,6 +323,81 @@ EFFECT_SESSION_SPAWN = "session.spawn"
 #: Effects that do not change anything outside the delegate -- a node whose
 #: effects are all in this set is a read-only delegation (doc 6.4).
 READ_ONLY_EFFECTS = frozenset({EFFECT_FS_READ, EFFECT_TEST_RUN})
+EFFECT_GIT_BRANCH = "git.branch"
+EFFECT_GIT_REBASE = "git.rebase"
+#: A node that makes its own tree (a new linked worktree) and works there
+#: (claunch-fnu6g C): it does not write the tree it starts in, so it is not a
+#: tree write. The node-entry check (claunch-fnu6g.2) exempts it and compares
+#: the original tree's HEAD, branch and index when it ends.
+EFFECT_GIT_WORKTREE = "git.worktree"
+#: Effects that write the session's working tree (claunch-fnu6g D1). A run
+#: with a node declaring one needs a read-write (``rw``) session. Kept apart
+#: from :data:`READ_ONLY_EFFECTS`, which answers another question (is a
+#: delegation read-only) and counts board/mesh writes as writes.
+TREE_WRITE_EFFECTS = frozenset({
+    EFFECT_FS_WRITE, EFFECT_GIT_COMMIT, EFFECT_GIT_BRANCH, EFFECT_GIT_REBASE,
+    EFFECT_GIT_MERGE, EFFECT_GIT_PUSH,
+})
+#: ``fs.write:<scope>`` scopes that live outside the working tree: the report
+#: store and the session scratch directory. Any other scope -- a path, a
+#: glob, a name not listed here -- is a tree write.
+TREE_OUTSIDE_SCOPES = frozenset({"reports", "scratch"})
+#: A session's permission and a run's requirement (claunch-fnu6g B, C).
+ACCESS_RO = "ro"
+ACCESS_RW = "rw"
+ACCESS_VALUES = (ACCESS_RO, ACCESS_RW)
+
+_EFFECT_RE = re.compile(r"^([^:()]+)(?::(.+)|\((.*)\))?$")
+
+
+def effect_parts(effect: str) -> Tuple[str, Optional[str]]:
+    """``fs.write:reports`` / ``fs.write(reports)`` -> (``fs.write``, ``reports``);
+    the same split as :func:`cflow2.check.split_effect`."""
+    m = _EFFECT_RE.match(str(effect).strip())
+    if not m:
+        return str(effect).strip(), None
+    target = m.group(2) if m.group(2) is not None else m.group(3)
+    return m.group(1).strip(), (target.strip() if target else None)
+
+
+def writes_tree(effect: str) -> bool:
+    """Whether one declared effect writes the working tree (claunch-fnu6g C)."""
+    name, scope = effect_parts(effect)
+    if name not in TREE_WRITE_EFFECTS:
+        return False
+    return not (name == EFFECT_FS_WRITE and scope in TREE_OUTSIDE_SCOPES)
+
+
+def node_access(node: "Node") -> Tuple[str, List[str]]:
+    """``(access, effects)`` one node needs: its ``requires:`` when declared,
+    else ``rw`` when an effect writes the tree. ``effects`` are the tree-write
+    effects found (also under an override, so a report can show them)."""
+    found = [str(e) for e in node.get("effects") or [] if writes_tree(e)]
+    declared = node.get("requires")
+    if declared in ACCESS_VALUES:
+        return declared, found
+    return (ACCESS_RW if found else ACCESS_RO), found
+
+
+def required_access(chart: "Chart") -> Dict[str, Any]:
+    """What a run of ``chart`` needs of its driver (claunch-fnu6g C, D1).
+
+    ``access`` is ``rw`` when a node needs ``rw`` (its effects or its own
+    ``requires:``), else ``ro``; a workflow-level ``requires:`` overrides the
+    whole computation. ``by`` lists ``{node, label, effects}`` for each node
+    that needs ``rw`` -- the evidence a refusal names -- and ``declared`` is
+    the workflow-level override (None when computed).
+    """
+    by: List[Dict[str, Any]] = []
+    for node in chart.walk():
+        access, effects = node_access(node)
+        if access == ACCESS_RW:
+            by.append({"node": node.id, "label": node.label or node.id,
+                       "effects": effects, "requires": node.get("requires")})
+    declared = chart.meta.get("requires")
+    if declared in ACCESS_VALUES:
+        return {"access": declared, "declared": declared, "by": by}
+    return {"access": ACCESS_RW if by else ACCESS_RO, "declared": None, "by": by}
 
 
 class IRError(Exception):

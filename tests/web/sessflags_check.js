@@ -124,16 +124,26 @@ function toggleSessionPin(name) {
 
 const sessionsCache = [];
 
+/* ro/rw (claunch-fnu6g B) is read apart from the list poll; the fetch is
+   stubbed so the keep-alive checks below see only their own writes. */
+const sessAccessCache = new Map();
+const accessLoads = [];
+function loadSessAccess(name) { accessLoads.push(name); }
+const accessWrites = [];
+async function setSessAccess(name, value) { accessWrites.push([name, value]); }
+
 const ctx = {};
 new Function(
   "exports", "document", "el", "api", "modalInfo", "refreshSession",
   "setObservePin", "observePinTitle", "isSessionPinned", "toggleSessionPin",
-  "sessionsCache",
-  slice("setKeepAlive") + slice("sessFlagButton") + slice("sessFlags") + `
+  "sessionsCache", "sessAccessCache", "loadSessAccess", "setSessAccess",
+  slice("setKeepAlive") + slice("sessFlagButton") + slice("sessAccessTitle") +
+  slice("sessFlags") + `
 Object.assign(exports, {
   flags: sessFlags, button: sessFlagButton, keepAlive: setKeepAlive,
 });`)(ctx, document, el, api, modalInfo, refreshSession, setObservePin,
-      observePinTitle, isSessionPinned, toggleSessionPin, sessionsCache);
+      observePinTitle, isSessionPinned, toggleSessionPin, sessionsCache,
+      sessAccessCache, loadSessAccess, setSessAccess);
 
 let failures = 0;
 function check(what, got, want) {
@@ -144,7 +154,9 @@ function check(what, got, want) {
   }
 }
 
-const buttons = (box) => box.find("sess-flag");
+// the three reader flags; the ro/rw control has its own checks below
+const buttons = (box) => box.find("sess-flag").filter(
+  (b) => !b.classes.has("sess-flag-access") && !b.classes.has("sess-flag-access-default"));
 const named = (box, cls) => box.find(cls)[0];
 const state = (b) => (b.find("sess-flag-state")[0] || {}).text;
 const flush = () => new Promise((r) => setImmediate(r));
@@ -333,6 +345,45 @@ check("...and pressing it writes nothing", posts, []);
 check("the other two stay live",
       [named(gone, "sess-flag-observe").disabled,
        named(gone, "sess-flag-pin").disabled], [false, false]);
+
+/* ---- ro/rw (claunch-fnu6g B) ------------------------------------------- */
+sessAccessCache.clear();
+accessLoads.length = 0;
+let acc = ctx.flags({ name: "s2", status: "running" });
+check("ro/rw is asked for apart from the list poll", accessLoads, ["s2"]);
+check("...and before the answer the control is drawn but not offered",
+      [named(acc, "sess-flag-access").text, named(acc, "sess-flag-access").disabled],
+      ["✎ ro/rw", true]);
+check("...after the three reader flags",
+      acc.find("sess-flag").map((b) => b.classes.has("sess-flag-access")).indexOf(true), 3);
+sessAccessCache.set("s2", { info: { access: "ro", source: "default",
+  reason: "mesh role reviewer", default: "ro", default_reason: "mesh role reviewer",
+  enforced: true }, at: Date.now() });
+acc = ctx.flags({ name: "s2", status: "running" });
+const ab = named(acc, "sess-flag-access");
+check("ro is drawn unlit with its value", [ab.classes.has("on"), ab.text], [false, "✎ ro"]);
+check("...the hover gives the reason and that only the dashboard changes it",
+      /mesh role reviewer/.test(ab.title) && /only this dashboard/.test(ab.title), true);
+check("...and no return-to-default control while the value is the default",
+      acc.find("sess-flag-access-default").length, 0);
+accessWrites.length = 0;
+ab.click();
+await flush();
+check("a press asks for the opposite of the daemon's value", accessWrites, [["s2", "rw"]]);
+sessAccessCache.set("s2", { info: { access: "rw", source: "explicit",
+  reason: "set by user at t", default: "ro", default_reason: "mesh role reviewer",
+  enforced: false }, at: Date.now() });
+acc = ctx.flags({ name: "s2", status: "running" });
+check("an explicit rw is lit", named(acc, "sess-flag-access").classes.has("on"), true);
+check("...and the hover says a start only warns before the backfill",
+      /Not enforced yet/.test(named(acc, "sess-flag-access").title), true);
+accessWrites.length = 0;
+named(acc, "sess-flag-access-default").click();
+await flush();
+check("an explicit value can be returned to the default rule",
+      accessWrites, [["s2", null]]);
+check("the box still holds the three reader flags first",
+      buttons(acc).length, 3);
 
 /* ---- where the box sits, and what draws it ----------------------------- */
 const body = slice("renderSession");

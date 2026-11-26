@@ -218,6 +218,9 @@ TOP_KEYS = (
     # ad-hoc layout metadata (cflow2/layouts.py): a reference to a separate
     # layout file, never the layout itself -- the workflow stays readable
     "layout",
+    # the run's required session permission, overriding the one computed
+    # from the nodes' effects (claunch-fnu6g C): ro | rw
+    "requires",
 )
 #: Top-level keys a ``kind: library`` file may carry (docs/cflow-v2.md 2.10).
 LIBRARY_KEYS = ("cflow", "name", "description", "kind", "include", "fragments", "rules",
@@ -238,6 +241,9 @@ TASK_KEYS = (
     # a standing intake task ("no event: end the turn and wait for input"):
     # the daemon never re-nudges its driver for it (claunch-trh9f.5)
     "standby",
+    # the session permission this task needs, overriding its effects
+    # (claunch-fnu6g C): ro | rw
+    "requires",
 )
 #: ``$data.inputs`` is the run's start inputs (docs 2.6): written by the start
 #: request and, for an input declared ``set_by: [agent]``, once by the driver
@@ -940,6 +946,19 @@ def _compile_list(ctx: _Ctx, sc: _Scope, items: List[Any], parent: str, line: in
     return out
 
 
+def _requires(ctx: _Ctx, file: str, raw: Any, what: str, line: int) -> Optional[str]:
+    """A ``requires:`` value (claunch-fnu6g C): the session permission a run
+    or a task needs, ``ro`` or ``rw``; None when the key is absent."""
+    value = raw.get("requires") if isinstance(raw, dict) else None
+    if value is None:
+        return None
+    if value not in ir.ACCESS_VALUES:
+        raise ctx.err(file, _key_line(raw, "requires", line),
+                      f"{what}: requires must be one of {', '.join(ir.ACCESS_VALUES)} "
+                      f"(got {value!r})")
+    return value
+
+
 def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line: int) -> str:
     if name not in sc.tasks:
         known = ", ".join(sorted(sc.tasks)) or "(none)"
@@ -1008,6 +1027,9 @@ def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line:
             "strict_budget": strict,
         },
     )
+    requires = _requires(ctx, tfile, raw, f"task {name!r}", tline)
+    if requires is not None:
+        node.props["requires"] = requires
     if session_workflow:
         node.props["session_workflow"] = session_workflow
     if routing_slot:
@@ -3455,6 +3477,7 @@ def compile_text(text: str, *, source: str = "",
             raise ctx.err(file, _line(fr), "filter_roles.type must be whitelist or blacklist")
         _str_list(ctx, file, fr.get("roles"), "filter_roles.roles", _line(fr))
         filter_roles = _plain(fr)
+    requires = _requires(ctx, file, doc, "requires", 0)
     forkable = doc.get("forkable")
     if forkable is not None:
         if not isinstance(forkable, bool):
@@ -3549,6 +3572,7 @@ def compile_text(text: str, *, source: str = "",
             "default_role": doc.get("default_role"),
             "filter_roles": filter_roles,
             **({"forkable": True} if forkable else {}),
+            **({"requires": requires} if requires is not None else {}),
             "default_child_cflow": doc.get("default_child_cflow"),
             "priority": priority,
             "max_visits": max_visits,
