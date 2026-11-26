@@ -532,8 +532,7 @@ def test_obstacle_3_clearing_the_data_root_clones_but_reads_empty(backup_rig):
         f"bootstrap said: {(out + err)[:600]}\nbefore={before} after={after}")
 
 
-def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatch,
-                                                          tmp_path):
+def test_the_fixture_never_reaches_the_machines_gitconfig(monkeypatch, tmp_path):
     """The incident pin (claunch-v9bpb).
 
     A fixture that isolated only HOME wrote ``[user] name=t email=t@t`` into
@@ -571,7 +570,30 @@ def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatc
     never created or written (the no-real-write rule below still holds).
     ``_child_env`` reads ``os.environ`` at call time, so those are exactly
     what an inheriting layer would leak, and nothing in ``env`` masks them.
+
+    **No rig (claunch-pfqla).** The env under test is ``_env()``'s dict, which
+    is exactly what ``backup_rig`` hands out as ``rig["env"]``; building it
+    needs only a home directory, not a running bd server. The former
+    ``test_a_hereditary_path_does_not_survive_into_the_child_env`` is merged
+    in below: its three assertions run first, on the inherited environment
+    as the launcher left it, before this test clears and plants keys.
     """
+    home = tmp_path / "home"
+    home.mkdir()
+    env = _env(home, _free_port())
+
+    # ``BEADS_DIR`` and friends must be GONE, not blanked: an empty
+    # ``BEADS_DIR`` is a path to bd, and ``GIT_DIR`` set at all changes which
+    # repository git sees. Deliberately NOT "child = _child_env(...)" in this
+    # part: a failing assertion would make pytest render that dict, and it
+    # holds credentials. Every value below is a scalar.
+    leaked = _leaked_keys(env)
+    assert leaked == (), (
+        "hereditary variables carried into the child env: "
+        + ", ".join(leaked))
+    assert _child_env(env).get("GIT_CONFIG_NOSYSTEM") == "1"
+    assert _child_env(env).get("HOME") != os.environ.get("HOME")
+
     for key in HEREDITARY:
         monkeypatch.delenv(key, raising=False)
     planted = {
@@ -579,12 +601,12 @@ def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatc
         "BEADS_DIR": str(tmp_path / "machine-beads-dir-never-created"),
     }
     for key, value in planted.items():
-        assert key not in backup_rig["env"], (
+        assert key not in env, (
             f"{key} is set by _env(), so a planted value would be masked")
         monkeypatch.setenv(key, value)
 
     # The exact composition subprocess will receive.
-    handed = _child_env(backup_rig["env"])
+    handed = _child_env(env)
     leaked = [key for key in HEREDITARY
               if os.environ.get(key) is not None
               and handed.get(key) == os.environ.get(key)]
@@ -607,24 +629,6 @@ def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatc
     # have a real-home path as a write target. The merge assertion above is
     # therefore the whole pin: it is on the layer that leaked, and it needs no
     # write anywhere.
-
-
-def test_a_hereditary_path_does_not_survive_into_the_child_env(backup_rig):
-    """``BEADS_DIR`` and friends must be GONE, not blanked.
-
-    An empty ``BEADS_DIR`` is a path to bd, and ``GIT_DIR`` set at all changes
-    which repository git sees -- so the fixture removes them rather than
-    setting them to "".
-    """
-    # Deliberately NOT "env = _child_env(...)" here: a failing assertion in
-    # this frame would make pytest render that dict, and it holds credentials.
-    # Every value below is a scalar.
-    leaked = _leaked_keys(backup_rig["env"])
-    assert leaked == (), (
-        "hereditary variables carried into the child env: "
-        + ", ".join(leaked))
-    assert _child_env(backup_rig["env"]).get("GIT_CONFIG_NOSYSTEM") == "1"
-    assert _child_env(backup_rig["env"]).get("HOME") != os.environ.get("HOME")
 
 
 def _dolt(*args, cwd, env, timeout=300):
@@ -668,43 +672,6 @@ def test_obstacle_3_answer_the_dolt_cli_reads_the_SAME_ref_fine(backup_rig):
                          cwd=clone_dir, env=rig["env"])
     assert rc == 0, (out, err)
     assert "1" in out, out
-
-
-def test_obstacle_3_answer_cli_clone_lands_where_the_server_expects(backup_rig):
-    """(가): can a dolt-CLI clone BE the restored board?
-
-    (나) showed the CLI reads the pushed ref fine while bd's own post-clone
-    init does not. So the wrapper's route would be: clone with the CLI into
-    the server's data directory, then let bd open it. This test asks whether
-    that placement is enough -- i.e. whether bd then reads the rows without
-    running its broken store init.
-
-    It asserts on the OUTCOME (the four axes), not on which command was used.
-    """
-    rig = backup_rig
-    before = _export(rig, "before.jsonl")
-    _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      _url(rig['remote'])], rig["root"], rig["env"])
-    rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
-                                     "--remote", "origin"],
-                        rig["root"], rig["env"])
-    assert rc == 0, (out, err)
-
-    data_root = rig["home"] / ".beads" / "shared-server" / "dolt"
-    server_db = data_root / "rb"
-    assert server_db.exists(), "the server's data dir is not where expected"
-
-    import shutil
-    shutil.rmtree(server_db, ignore_errors=True)
-    rc, out, err = _dolt("clone", _url(rig['remote']), str(server_db),
-                         cwd=rig["root"], env=rig["env"])
-    assert rc == 0, (out, err)
-
-    after = _export(rig, "after.jsonl")
-    assert after == before, (
-        f"a CLI clone placed in the server's data dir did not give bd a "
-        f"readable board: before={before} after={after}\n"
-        f"export said: {after}")
 
 
 @pytest.mark.xfail(
@@ -807,6 +774,15 @@ def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
     from under the document. So the document's OWN step-3 line is extracted,
     its placeholders filled, and that literal command is handed to bash. If
     the verb or a flag in the document stops working, this fails here.
+
+    It also answers (가) -- can a dolt-CLI clone placed in the server's data
+    directory BE the restored board? -- which had its own test,
+    ``test_obstacle_3_answer_cli_clone_lands_where_the_server_expects``,
+    merged here (claunch-pfqla, j27nu P3). Every assertion of that test is
+    below: the push succeeds, the server's data dir exists, a ``dolt clone``
+    into that dir exits 0, and the four axes after equal the four before.
+    The one difference is that the old store is moved aside (``mv``, the
+    runbook's step 2) instead of removed (``rm``).
     """
     import re
     blocks = _runbook_shell()
