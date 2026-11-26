@@ -10540,9 +10540,12 @@ def answer(ask_id: str, decision: str, reason: Optional[str] = None, *,
         handle = str(mine[0].get("handle") or session)
         choice = _ask_decision(rec, decision, allow_abstain=True)
         _ask_need_reason(rec, choice, reason)
+        # No "prompt": the responder read the question already (its mesh
+        # message or flow_asks), and the receipt only says what was recorded
+        # (claunch-trh9f.8).
         receipt.update({"ask": ask_id, "decision": choice, "reason": reason, "as": handle,
                         "workflow": r.state.get("workflow"), "task": rec.get("label")
-                        or rec["node"], "prompt": rec.get("prompt")})
+                        or rec["node"]})
         refused = _delegated_refusal(r, rec, choice, session=session)
         if choice == ASK_ABSTAIN or refused:
             channel = "responder"
