@@ -16,7 +16,12 @@ B5 delivery readiness reads the same parked path (output timing), so a
 B6 many sessions switching on at once render a bounded amount per wake
 B7 the manager applies delay and budget to the shared bucket and every
    session; the Settings endpoint validates, saves and applies live
-B8 a saved value is what the daemon builds its manager with at start
+B8 a saved value is what the daemon builds its manager with at start,
+   through the function the daemon itself calls (claunch-kxuyb)
+B9 a fresh bucket starts with one second of burst; one switched on by
+   set_rate starts empty (claunch-kxuyb)
+B10 applying the settings while the budget is off wakes no background
+    session, so saving 0 renders nothing (claunch-kxuyb)
 """
 
 from __future__ import annotations
@@ -74,6 +79,24 @@ def test_budget_default_and_garbage_rates():
     assert not budget.enabled
     budget.set_rate("not a number")
     assert budget.enabled and budget.rate == screen_mod.BACKGROUND_RENDER_BUDGET
+
+
+def test_a_fresh_bucket_holds_a_second_of_burst_and_a_switched_on_one_starts_empty():
+    rate = 64 * 1024
+
+    async def run():
+        fresh = RenderBudget(rate)
+        started = time.monotonic()
+        await asyncio.wait_for(fresh.take(rate), 0.5)  # the whole burst, no wait
+        assert time.monotonic() - started < 0.1
+
+        later = RenderBudget(0)
+        later.set_rate(rate)  # tails parked while it was off must not burst
+        started = time.monotonic()
+        await asyncio.wait_for(later.take(rate // 8), 2.0)
+        assert time.monotonic() - started >= 0.05  # paid at the rate
+
+    asyncio.run(run())
 
 
 # --------------------------------------------------------------------------- #
@@ -299,6 +322,41 @@ def test_manager_applies_delay_and_budget_to_the_bucket_and_every_session():
     assert mgr.render_budget.rate == 128 * 1024
 
 
+def test_applying_settings_while_off_wakes_no_background_session():
+    async def run():
+        budget = RenderBudget(0)
+        session = _session_double(budget)
+        session._feeder.submit(b"hello")
+        parked = session._feeder.pending_bytes
+        assert parked == 5
+
+        session.apply_background_render(0.05)  # what saving 0 does per session
+        await asyncio.sleep(0.1)
+        assert session._feeder.pending_bytes == parked  # not even one slice
+        assert "hello" not in _screen_text(session.screen)
+
+        # Back on: the same call wakes it and the tail renders.
+        budget.set_rate(10 * 1024 * 1024)
+        session.apply_background_render(0.0)
+        await asyncio.wait_for(session._feeder.drained(), 2.0)
+        assert "hello" in _screen_text(session.screen)
+
+    asyncio.run(run())
+
+
+def test_applying_settings_while_off_still_wakes_an_attached_session():
+    async def run():
+        budget = RenderBudget(0)
+        session = _session_double(budget)
+        session._focused_subscribers = {object()}  # a viewer is attached
+        session._feeder.submit(b"hello")
+        session.apply_background_render(0.0)
+        await asyncio.wait_for(session._feeder.drained(), 2.0)
+        assert "hello" in _screen_text(session.screen)
+
+    asyncio.run(run())
+
+
 def _with_client(body):
     async def run():
         mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
@@ -373,19 +431,14 @@ def test_put_rejects_bad_values_and_leaves_the_file_alone(home):
 # B8
 # --------------------------------------------------------------------------- #
 def test_a_saved_zero_is_what_the_next_start_builds_its_manager_with(home):
-    """daemon/__main__.py builds the manager from the same two keys."""
+    """The daemon builds its manager through ``_build_session_manager``; the
+    round trip calls that function."""
+    from claude_launcher.daemon import __main__ as daemon_main
 
     async def body(client, mgr):
         await client.put(URL, headers=BEARER, json={"budget_kib": 0, "delay": 0.25})
 
     _with_client(body)
-    cfg = store.daemon_config()
-    next_start = SessionManager(
-        idle_threshold=float(cfg["idle_threshold"]),
-        scrollback=int(cfg["scrollback_lines"]),
-        restore_default=bool(cfg["restore"]),
-        background_render_delay=float(cfg["background_render_delay"]),
-        background_render_budget=float(cfg["background_render_budget_kib"]) * 1024,
-    )
+    next_start = daemon_main._build_session_manager(store.daemon_config())
     assert not next_start.render_budget.enabled
     assert next_start.background_render_delay == 0.25

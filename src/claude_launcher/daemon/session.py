@@ -1697,9 +1697,15 @@ class Session:
     def apply_background_render(self, delay: float) -> None:
         """Take a changed ``background_render_delay`` / budget (the shared
         :class:`RenderBudget` was already updated) without a restart: re-pace
-        the feeder, and restart the pump if a parked tail can render again."""
+        the feeder, and restart the pump if a parked tail can render again.
+
+        Nothing is woken while the budget is off and nobody is attached: the
+        pump renders one slice before it checks whether it may keep going, so
+        a wake here would render a slice for every session that has output
+        pending each time the setting is saved as 0."""
         self._feeder.set_background_delay(delay)
-        self._feeder.wake()
+        if self._feeder.renders_in_background or self.is_focused():
+            self._feeder.wake()
 
     def _render_parked_tail(self) -> None:
         """An attached-only harness (``background_render: false``) parks its

@@ -276,6 +276,23 @@ def _close_pty_host(client, mode: str) -> None:
         client.close()
 
 
+def _build_session_manager(cfg: dict) -> SessionManager:
+    """The daemon's :class:`SessionManager`, built from the saved daemon config.
+
+    One function so the start-up path and the save-then-start round trip in
+    ``tests/test_background_render_setting.py`` build the manager the same way.
+    """
+    return SessionManager(
+        idle_threshold=float(cfg["idle_threshold"]),
+        scrollback=int(cfg["scrollback_lines"]),
+        restore_default=bool(cfg["restore"]),
+        focused_session_scheduling=bool(cfg["focused_session_scheduling"]),
+        background_render_delay=float(cfg["background_render_delay"]),
+        background_render_budget=float(cfg["background_render_budget_kib"]) * 1024,
+        restore_stagger=float(cfg.get("restore_stagger_seconds") or 0.0),
+    )
+
+
 async def _serve(
     host: str, port: int, cfg: dict, bound: Optional[dict] = None,
     plan: Optional[dict] = None,
@@ -297,15 +314,7 @@ async def _serve(
         else:
             log.info("free-threaded Python, GIL off")
     pty_host = _connect_pty_host(cfg)
-    manager = SessionManager(
-        idle_threshold=float(cfg["idle_threshold"]),
-        scrollback=int(cfg["scrollback_lines"]),
-        restore_default=bool(cfg["restore"]),
-        focused_session_scheduling=bool(cfg["focused_session_scheduling"]),
-        background_render_delay=float(cfg["background_render_delay"]),
-        background_render_budget=float(cfg["background_render_budget_kib"]) * 1024,
-        restore_stagger=float(cfg.get("restore_stagger_seconds") or 0.0),
-    )
+    manager = _build_session_manager(cfg)
     # Said now, before the window manager or any handler can ask about a
     # session: until the restore below has run, a name this manager does not
     # know is a session still coming back (claunch-qzomq).
