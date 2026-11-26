@@ -22,6 +22,13 @@ class Node {
     this._text = '';
     this.value = '';
     this.disabled = false;
+    // The scroll boxes the page reads: the list panel's scroll is saved and
+    // put back (claunch-jfb6u), and a first entry sets the page scroller's
+    // (claunch-8aw16.5). A real box clamps scrollTop to scrollHeight itself,
+    // so the test sets both and reads what the page wrote.
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 0;
     // Real class bookkeeping: a gate card's fold is read back off
     // `classList.contains("folded")` (claunch-jljmw), so a stub whose add and
     // remove do nothing would make the fold look applied either way. The page
@@ -315,6 +322,49 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   page.stop();
   page.open('tree', 'th-2');
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-2', 'kept th-2 drawn by open()');
+  await settle();
+
+  // A conversation opens at its end (claunch-8aw16.5): an entry that names no
+  // message lands on the newest one. The scroll is the page's own scroller
+  // (#threads-view); the conversation grows downward inside it, so its bottom
+  // is the last message. The read answers asynchronously, so the position is
+  // decided by the render that draws the conversation, not by the "Loading…"
+  // paint that comes before it (s7450's note on the plan).
+  view.scrollHeight = 900;
+  view.clientHeight = 300;
+  view.scrollTop = 0;
+  page.open('tree', 'th-1');
+  assert.ok(view.textContent.includes('Loading') ? view.scrollTop === 0 : true,
+            'the Loading paint decides nothing');
+  await settle();
+  assert.strictEqual(view.scrollTop, 900, 'the first entry lands on the newest message');
+
+  // A redraw of that entry keeps the reader's place (claunch-br084.1): the
+  // one-shot mark is spent, so the poll and the redraws it causes do not drag
+  // the page back to the end.
+  view.scrollTop = 120;
+  page.render();
+  assert.strictEqual(view.scrollTop, 120, 'a redraw keeps the scroll');
+
+  // An address that names a message goes to that message, not to the end
+  // (claunch-6t2m1.1.1): the message it names is the one that was asked for.
+  view.scrollTop = 0;
+  page.open('tree', 'th-1', 'm-deadbeef');
+  await settle();
+  assert.strictEqual(view.scrollTop, 0, 'a message address is not sent to the bottom');
+
+  // Picking another thread in the list, and switching mode, are first entries
+  // too (s7450's note): each opens the conversation it shows at its end.
+  view.scrollTop = 0;
+  page.open('tree', 'th-2');
+  await settle();
+  assert.strictEqual(view.scrollTop, 900, 'another thread picked while one is open opens at its end');
+  view.scrollTop = 0;
+  page.open('newest', 'th-1');
+  await settle();
+  assert.strictEqual(view.scrollTop, 900, 'a mode switch opens at its end too');
+  // Back to how this block found the page: tree, th-2 picked.
+  page.open('tree', 'th-2');
   await settle();
 
   // newest: the whole thread list stays (flat, with sessions), and only the newest shows.

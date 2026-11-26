@@ -79,6 +79,12 @@
     // message. `jumpMiss` holds the mid the read range could not reach, so
     // the page says so once instead of scrolling nowhere.
     jump: null, jumpMiss: "",
+    // A conversation opened at its end (claunch-8aw16.5): set by open() when
+    // the address names no message, spent by the first render that draws a
+    // conversation -- the read that answers, not the "Loading…" paint. A
+    // redraw of an entry already drawn keeps the reader's place
+    // (claunch-br084.1), so this is cleared as soon as it is used.
+    bottomNext: false,
   };
   // The sent drafts outlive the page (localStorage): a reload during the
   // window above draws them again. A draft is dropped when a read shows a
@@ -1117,6 +1123,26 @@
     hit.classList.add("th-jump-hit");
   }
 
+  /* Put a conversation opened without a message address at its end
+     (claunch-8aw16.5). The scroller is #threads-view: the conversation grows
+     downward inside it, so its bottom is the newest message.
+
+     It waits for the conversation itself -- the read answers asynchronously,
+     and a render that drew "Loading…" must not decide the position (the
+     harness measures the asynchronous case). An address that names a message
+     never gets here: open() marks only an entry without one, because that
+     message is what was asked for and settlePin() is what scrolls to it
+     (claunch-6t2m1.1.1). */
+  function settleBottom() {
+    if (!state.bottomNext) return;
+    const d = state.detail;
+    const id = target();
+    if (!id || !d || !d.thread || d.thread.id !== id) return;   // nothing drawn yet
+    const view = document.getElementById("threads-view");
+    if (view) view.scrollTop = view.scrollHeight;
+    state.bottomNext = false;
+  }
+
   /* Whether the pages read so far hold message `mid`. */
   function hasMessage(d, mid) {
     return !!(d && (d.messages || []).some((m) => m && m.id && String(m.id).toLowerCase() === mid));
@@ -1419,6 +1445,11 @@
     // (claunch-8a47v) -- the router re-opens the page on the hash change the
     // jump itself caused, and that redraw would otherwise reset the scroll.
     settlePin();
+    // A conversation opened without a message address lands at its newest
+    // message (claunch-8aw16.5). This runs here, after the read that draws
+    // the conversation has rendered, so the "Loading…" paint does not decide
+    // the position; a redraw keeps the reader's place (claunch-br084.1).
+    settleBottom();
   }
 
   /* Put back what the reader opened (claunch-8aw16.4): a history page carries
@@ -1505,6 +1536,13 @@
     const mid = next === "tree" && msg ? String(msg).toLowerCase() : "";
     state.jump = mid && state.selected ? {id: state.selected, mid} : null;
     if (!mid) state.jumpMiss = "";
+    // An entry that names no message opens the conversation at its end
+    // (claunch-8aw16.5): the direct address, a row pressed in the list, a
+    // reload, another thread picked while one is open, and a switch between
+    // tree and newest all come through here. An address that names a message
+    // goes to that message instead (claunch-6t2m1.1.1) -- the message it
+    // names is the one the reader asked for.
+    state.bottomNext = !mid;
     startPoll();
     restoreSent();
     restoreDetail();
