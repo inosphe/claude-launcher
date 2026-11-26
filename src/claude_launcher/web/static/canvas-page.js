@@ -271,6 +271,14 @@ globalThis.CanvasPage = (() => {
       pane: typeof s.pane === "function" ? s.pane : null,
       paneKinds: typeof s.paneKinds === "function" ? s.paneKinds : null,
       paneTitle: typeof s.paneTitle === "function" ? s.paneTitle : null,
+      // A tile's conn chip press (claunch-1ltfz.3, plan c3-conn):
+      // `connPanel(session, link)` opens the page's connection panel about
+      // the tile's channel, `link()` read when the panel draws.
+      connPanel: typeof s.connPanel === "function" ? s.connPanel : null,
+      // A tile's HTML view (plan c3-view): `transcript(box, session)` draws
+      // the session's conversation into the box and returns a handle with
+      // `stop()` (app.js createTranscriptView).
+      transcript: typeof s.transcript === "function" ? s.transcript : null,
     };
     return hooks;
   }
@@ -405,6 +413,9 @@ globalThis.CanvasPage = (() => {
       right: t.box.right,
       bottom: t.box.bottom,
       font: t.font,
+      // Which body the tile shows: its terminal, or its HTML view (plan
+      // c3-view). Left out for the terminal, the body every tile starts at.
+      ...(t.mode === "html" ? { mode: "html" } : {}),
       z: Number(t.node.style.zIndex) || 0,
       use: t.use,
     }));
@@ -733,6 +744,10 @@ globalThis.CanvasPage = (() => {
       use: typeof s.use === "number" ? s.use : (order += 1),
       maxed: false,
       before: null,
+      // "cli" (the terminal) or "html" (the session's HTML view, plan
+      // c3-view): the header's CLI|HTML pair sets it (setTileMode).
+      mode: s.mode === "html" ? "html" : "cli",
+      transcript: null,
     };
     tiles.set(name, t);
     pool.register(name, {
@@ -829,7 +844,13 @@ globalThis.CanvasPage = (() => {
     t.procs = el("div", "canvas-tile-procs hidden");
     t.procs.setAttribute("role", "status");
     t.procs.setAttribute("aria-label", "session processes");
-    frame.body.append(t.screen, t.termHost, t.procs);
+    // The tile's HTML view (plan c3-view): the session's conversation, drawn
+    // here while the header's CLI|HTML pair is on HTML. The terminal stays
+    // attached under it, as the session screen's is parked while its HTML
+    // view is up; the tile's class hides the grid and the capture.
+    t.log = el("div", "canvas-tile-log");
+    t.log.hidden = true;
+    frame.body.append(t.screen, t.termHost, t.log, t.procs);
     frame.grip.addEventListener("pointerdown", (ev) => startDrag(ev, t, "size"));
     frame.head.addEventListener("pointerdown", (ev) => startDrag(ev, t, "move"));
     node.addEventListener("pointerdown", () => {
@@ -854,6 +875,7 @@ globalThis.CanvasPage = (() => {
     if (!(Number.isFinite(Number(s.z)) && Number(s.z) > 0)) pool.touch(name);
     front([tileId(name)]);
     clampTile(t);
+    if (t.mode === "html") setTileMode(t, "html", { save: false, paint: false });
     paintState(t, pool.isSuspended(name));
     return t;
   }
@@ -889,7 +911,7 @@ globalThis.CanvasPage = (() => {
     // The viewer's controls that act the same on both hosts (claunch-1ltfz.3):
     // the page's one text size, and the procs and landing lines' fold.
     "term-zoom-out", "term-zoom-level", "term-zoom-in",
-    "term-procsbtn", "term-landingqbtn",
+    "term-procsbtn", "term-landingqbtn", "term-blockbar",
     // The data chips, on the tile's session (claunch-1ltfz.4), and the move.
     "term-timer", "term-timer-skip", "term-hold", "term-defupdate", "term-reparent",
   ]);
@@ -903,7 +925,45 @@ globalThis.CanvasPage = (() => {
     // again, as a press on the tile's body does — the session screen's chip
     // would reconnect the screen's socket instead.
     "term-link": (t) => { if (t && !t.link) attachTile(t, { focused: true, wake: true }); },
+    // `conn` is this tile's channel too (plan c3-conn, the user's choice):
+    // the page's one connection panel, about the tile's link.
+    "term-conn": (t) => {
+      if (t && hooks.connPanel) hooks.connPanel(t.session, () => t.link || null);
+    },
   };
+
+  /* Which body a tile shows (plan c3-view): "cli" its terminal, "html" the
+     session's HTML view in the tile's own box (hooks.transcript). The pair
+     in the header is the switch; the session screen's pair is a route and
+     stays one. The HTML view reads only while the canvas is on screen, as
+     the tile's channel does: `stop()` ends it and `open()` brings it back. */
+  function setTileMode(t, mode, opts) {
+    if (!t) return;
+    const o = opts || {};
+    const html = mode === "html" && !!hooks.transcript;
+    const was = t.mode;
+    t.mode = html ? "html" : "cli";
+    if (t.node && t.node.classList) t.node.classList.toggle("canvas-tile-html", html);
+    if (t.log) t.log.hidden = !html;
+    if (html && !t.transcript && active && t.log) {
+      t.transcript = hooks.transcript(t.log, t.session) || null;
+    }
+    if (!html) stopTileTranscript(t);
+    // The pair and the blockbar say the new body now, not on the next tick.
+    if (t.header && o.paint !== false) {
+      t.headerAt = 0;
+      paintState(t, pool.isSuspended(t.session));
+    }
+    if (!html && was === "html" && t.term && typeof t.term.refitSoon === "function") {
+      t.term.refitSoon(60);
+    }
+    if (o.save !== false && was !== t.mode) savePreset();
+  }
+  function stopTileTranscript(t) {
+    if (!t || !t.transcript) return;
+    try { t.transcript.stop(); } catch { /* a stub with no stop */ }
+    t.transcript = null;
+  }
   /* The header buttons that open one of the session's panes, by the page's
      own table (app.js HEADER_PANES, claunch-1ltfz.2): on the session screen
      each toggles that pane under (or beside) the terminal; on a tile each
@@ -922,6 +982,17 @@ globalThis.CanvasPage = (() => {
     const root = t.header.root;
     if (!root || typeof root.addEventListener !== "function") return;
     const sessionName = t.session;
+    // The CLI|HTML pair is a pair of radios: what moves is the checked one,
+    // so the tile listens for the change (a click on its label also clicks
+    // the radio, and would act twice).
+    root.addEventListener("change", (ev) => {
+      const input = ev.target;
+      if (!input || input.type !== "radio" || !input.checked) return;
+      const group = input.closest ? input.closest('[data-sh="term-view"]') : null;
+      if (!group) return;
+      focusTile(sessionName);
+      setTileMode(tiles.get(sessionName), input.value === "html" ? "html" : "cli");
+    });
     root.addEventListener("click", (ev) => {
       const el = ev.target && ev.target.closest ? ev.target.closest("[data-sh]") : null;
       if (!el) return;
@@ -1307,7 +1378,13 @@ globalThis.CanvasPage = (() => {
      paintHeaderState, host "canvas"). A line it opened or folded changes the
      box the grid has, so the grid refits. */
   function paintTileHeader(t, status) {
-    const resized = hooks.header(t.session, status, tileFind(t), { focused: focused === t.session });
+    const resized = hooks.header(t.session, status, tileFind(t), {
+      focused: focused === t.session,
+      // The viewer's per-tile values (plan c3-conn, c3-view): the channel the
+      // conn chip grades and the body the CLI|HTML pair shows.
+      link: t.link || null,
+      mode: t.mode === "html" ? "html" : "cli",
+    });
     paintTileLink(t);
     if (resized && t.term && typeof t.term.refitSoon === "function") t.term.refitSoon(60);
   }
@@ -1564,6 +1641,7 @@ globalThis.CanvasPage = (() => {
     // is no longer on the canvas is a viewer nobody is looking at, which is
     // exactly what the daemon's viewer count is not supposed to hold.
     detachTile(t, { keepTerm: false });
+    stopTileTranscript(t);
     if (t.header) {
       try { t.header.unmount(); } catch { /* the harness has no mounts */ }
       t.header = null;
@@ -2021,6 +2099,7 @@ globalThis.CanvasPage = (() => {
       restoreAttach();
       drawHead();
       for (const [, w] of panels) drawPanel(w);
+      for (const [, t] of tiles) if (t.mode === "html") setTileMode(t, "html", { save: false });
     }
   }
 
@@ -2034,6 +2113,9 @@ globalThis.CanvasPage = (() => {
     // screen's parked sockets follow). The tiles keep their DOM and their last
     // frame; coming back attaches them again with `wake: false`.
     for (const [, t] of tiles) detachTile(t, { keepTerm: true });
+    // A tile's HTML view stops reading with the page; the tile keeps its
+    // mode and `open()` starts the view again.
+    for (const [, t] of tiles) stopTileTranscript(t);
     // A pane window keeps its frame and box; what it draws (a poll, a shell
     // socket) stops with the page, as a tile's channel does, and comes back
     // when the canvas is on screen again.

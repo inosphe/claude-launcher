@@ -4816,6 +4816,44 @@ body.split-float #term-wf {
    in the session window: the box the fit measures is the box on screen. */
 .float-win-body > .canvas-tile-term { flex: 1 1 0; min-height: 0; overflow: hidden; }
 .canvas-tile-term[hidden] { display: none; }
+/* A tile's HTML view (claunch-1ltfz.3, plan c3-view; app.js
+   createTranscriptView): the session's conversation takes the body the grid
+   had, and the grid and the capture stay where they are under it, hidden —
+   the tile keeps its channel while its HTML view is up. The view is the
+   session screen's #log-view and #term-log-pane, scaled to a window: the
+   line block header (format, filter) above, folded by the blockbar's
+   remembered choice, and one scroller under it. */
+.canvas-tile.canvas-tile-html .canvas-tile-term,
+.canvas-tile.canvas-tile-html .canvas-tile-capture { display: none; }
+.float-win-body > .canvas-tile-log { flex: 1 1 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.canvas-tile-log[hidden] { display: none; }
+.log-view-tile { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.log-view-tile .log-format-tabs { align-self: flex-start; padding: 4px 10px; background: none; flex: none; }
+.log-view-tile .log-format-tabs label { flex: none; }
+.log-view-tile .log-format-tabs label > span { padding: 2px 10px; }
+.log-view-tile.blockbar-off .log-format-tabs { display: none; }
+.log-tile-pane {
+  position: relative; min-width: 0;
+  flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 6px 12px 24px; background: #14161a;
+  font-size: 13px; line-height: 1.5; color: #c6cdd5;
+}
+.log-tile-pane .md-pre { white-space: pre-wrap; overflow-wrap: anywhere; overflow: visible; }
+.log-tile-pane .md-table { display: table; overflow: visible; }
+.log-tile-pane .md-table th, .log-tile-pane .md-table td { overflow-wrap: anywhere; }
+.log-tile-pane [data-kind] { border-left: 2px solid transparent; padding-left: 8px; margin-left: -10px; }
+.log-tile-pane [data-kind="user"] { border-left-color: #4f8fd9; }
+.log-tile-pane [data-kind="thinking"] { border-left-color: #3a3f4a; }
+.log-tile-pane [data-kind="tool"] { border-left-color: #c99a3b; }
+.log-tile-pane [data-kind="result"] { border-left-color: #8a6fc9; }
+.log-tile-pane [data-kind="error"] { border-left-color: #d05a5a; }
+.log-tile-pane.log-hide-thinking [data-kind="thinking"],
+.log-tile-pane.log-hide-tools [data-kind="tool"],
+.log-tile-pane.log-hide-tools [data-kind="result"],
+.log-tile-pane.log-hide-tools [data-kind="error"],
+.log-tile-pane.log-hide-thinking .log-rec[data-only="thinking"],
+.log-tile-pane.log-hide-tools .log-rec[data-only="tools"],
+.log-tile-pane.log-hide-thinking.log-hide-tools .log-rec[data-only="quiet"] { display: none; }
 /* The session header, mounted per tile (contract 4절 단계 A/B), under the
    window's head. The copy carries `data-sh` names instead of ids, so
    `#term-header`'s own rules do not reach it — the generated mirror block

@@ -256,6 +256,12 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   // `opts.focused` says whether the tile is the one being read; the viewer's
   // lines that cost a request of their own are read for that tile only.
   header: (name, status, find, opts) => paintHeaderState(name, status, find, "canvas", opts),
+  // A tile's conn chip press: the page's one connection panel, about that
+  // tile's channel (`link()` reads it when the panel draws), plan c3-conn.
+  connPanel: (name, link) => toggleTileLinkPanel(name, link),
+  // A tile's HTML view: the session's conversation in the tile's own box
+  // (createTranscriptView), plan c3-view.
+  transcript: (box, name) => createTranscriptView(box, name),
   // The text-size rule the session window's pill keeps: the bounds, and the
   // reader's size a tile starts at. Read when a tile asks — these constants
   // are declared further down this script, after this call has run.
@@ -327,6 +333,11 @@ const HEADER_VERBS = {
   "term-zoom-level": () => setFontSize(FONT_DEFAULT),
   "term-procsbtn": () => setTermProcsOpen(!termProcsOpen),
   "term-landingqbtn": () => setTermLandingQOpen(!termLandingQOpen),
+  // The HTML view's line block header (#log-format): one remembered choice
+  // per browser, as the procs line's fold is. The session screen's button is
+  // wired by its own listener; a tile's copy folds the row of the tile's own
+  // HTML view (createTranscriptView) by the same choice (plan c3-view).
+  "term-blockbar": () => setTranscriptBlockbar(!transcriptBlockbar),
   // The data chips (claunch-1ltfz.4). Each acts on the session its header
   // shows: the session screen's chips are wired by their painters and act on
   // the attached session's reading; a tile's copy acts on the tile's own
@@ -1651,6 +1662,10 @@ class ChannelLink {
     this.binaryType = "arraybuffer";
     this.linkOpenedAt = null;
     this.linkReadyAt = null;
+    // When the attach was asked for and when the channel last carried a
+    // frame: what a tile's connection panel reads (channelLinkRows).
+    this.chStartedAt = Date.now();
+    this.chLastRx = null;
     this.onopen = null;
     this.onmessage = null;
     this.onclose = null;
@@ -1739,6 +1754,7 @@ function channelBinary(buf) {
   const ch = (view[0] << 8) | view[1];
   const link = channelLinks.get(ch);
   if (!link || !link.onmessage) return;
+  link.chLastRx = Date.now();
   link.onmessage({ data: view.slice(CHANNEL_HEADER).buffer });
 }
 
@@ -1747,6 +1763,7 @@ function channelBinary(buf) {
 function channelFrame(msg) {
   const link = channelLinks.get(msg.ch);
   if (!link) return;
+  link.chLastRx = Date.now();
   if (msg.type === "attached") {
     link.readyState = WebSocket.OPEN;
     link.linkOpenedAt = Date.now();
@@ -23722,19 +23739,22 @@ function paintHeaderState(name, status, find = $, host = "session", opts = null)
    syncTermHeader, renderTermProcs, renderTermLandingQ), so this does nothing
    there. On a tile:
    - zoom: the page's one size (m-637d2651), the same readout as the screen's;
-   - conn, the CLI/HTML switch and the blockbar: hidden — the connection panel
-     measures the session screen's socket only, and a tile draws the terminal
-     only;
+   - conn: the grade of the tile's own channel (channelLinkGrade, `opts.link`),
+     and a press opens the page's one connection panel about that channel
+     (plan c3-conn, the user's choice);
+   - the CLI/HTML switch: which body the tile shows (`opts.mode`, the tile's
+     terminal or its own HTML view), and the blockbar is up while that is the
+     HTML view (plan c3-view, the user's choice);
    - procs and landing: the tile's session's own lines, folded by the same
      remembered choice as the screen's;
    - take size and link are the tile's own grid and channel (canvas-page.js
      paintTileSize, paintTileLink). */
-const TILE_HIDDEN_VIEWER = ["term-conn", "term-view", "term-blockbar"];
 function paintHeaderViewer(name, host, find, opts) {
   if (host !== "canvas") return false;
   const o = opts || {};
   syncZoomControls(find);
-  for (const id of TILE_HIDDEN_VIEWER) find(id)?.classList.add("hidden");
+  paintConnChip(find("term-conn"), name, o.link || null, Date.now());
+  paintTileViewSwitch(find, o.mode === "html");
   const live = !!name;
   let resized = false;
   const procs = find("term-procs");
@@ -23757,6 +23777,27 @@ function paintHeaderViewer(name, host, find, opts) {
     holdBusy);
   globalThis.DefinitionUpdateUi?.paint?.(find("term-defupdate"), name);
   return resized;
+}
+
+/* A tile copy's CLI|HTML pair and its blockbar button, by the session
+   screen's rule (syncTermHeader): the pair says which body is up, and the
+   button is up only over the HTML view, pressed while its row is shown. */
+function paintTileViewSwitch(find, html) {
+  const view = find("term-view");
+  if (view) {
+    view.classList.remove("hidden");
+    const radios = typeof view.querySelectorAll === "function"
+      ? view.querySelectorAll('input[type="radio"]') : [];
+    for (const input of radios) input.checked = input.value === (html ? "html" : "cli");
+  }
+  const button = find("term-blockbar");
+  if (button) {
+    let bar = true;
+    try { bar = transcriptBlockbar; } catch {}
+    button.classList.toggle("hidden", !html);
+    if (button.getAttribute("aria-pressed") !== String(bar))
+      button.setAttribute("aria-pressed", String(bar));
+  }
 }
 
 /* A tile's procs line reads its own session's GET /api/sessions/<name>/procs.
@@ -26863,9 +26904,17 @@ function linkPanelVerdict() {
 /* The panel's rows as [section, [[key, value], ...]]: one source for the
    table on screen and the text the copy button hands out. */
 function linkPanelRows(now) {
+  const control = linkControlRows(now);
+  const term = linkTermRows(now);
+  const daemon = linkDaemonRows();
+  return [["control socket", control], ["terminal link", term], ["daemon / page", daemon]];
+}
+
+/* The control socket's rows: one socket per page, the same on every source. */
+function linkControlRows(now) {
   const sock = controlSock;
   const rtt = latencySamples.length ? latencySamples[latencySamples.length - 1] : null;
-  const control = [
+  return [
     ["state", sock ? linkPanelReady(sock.readyState) : "none"],
     ["via", sock ? (sock.transport || "ws") : "—"],
     ["opened", sock ? linkPanelAge(controlOpenedAt, now) : "—"],
@@ -26878,7 +26927,11 @@ function linkPanelRows(now) {
     ["channels", String(channelLinks.size)],
     ["p2p", p2pStopped ? "stopped" : p2pOff ? "off" : p2pLink ? "negotiating/live" : p2pLastFail ? `failed: ${p2pLastFail}` : "—"],
   ];
-  const term = [
+}
+
+/* The session screen's terminal link. */
+function linkTermRows(now) {
+  return [
     ["session", linkName || "—"],
     ["state", linkState + (sessionEnded ? " (session exited)" : "")],
     // What set the exited flag, and what the session line makes of it
@@ -26897,21 +26950,89 @@ function linkPanelRows(now) {
     ["retries", `${linkTry}/${LINK_BACKOFF.length}`],
     ["held keys", String(linkQueue.length)],
   ];
-  const daemon = [
+}
+
+function linkDaemonRows() {
+  return [
     ["poll verdict", daemonOnline ? "online" : "offline"],
     ["boot (poll)", daemonBoot || "—"],
     ["boot (terminal)", attachedBoot || "—"],
     ["page", `${linkLogPage} · ${BASE}`],
     ["tab", `${document.hidden ? "hidden" : "visible"} · ${navigator.onLine ? "online" : "offline"}`],
   ];
-  return [["control socket", control], ["terminal link", term], ["daemon / page", daemon]];
+}
+
+/* A canvas tile's connection (claunch-1ltfz.3, plan c3-conn): the same
+   grade and rows, about the tile's own channel on the control socket
+   instead of the session screen's link. A tile has no socket of its own and
+   no ping of its own (the control socket's latency probe is the page's), so
+   its reading is the channel's state, its two timing marks and the carrier
+   under it. A tile with no channel is `warn`, not `down`: the budget or a
+   stopped session takes a tile's channel by design, and its own state word
+   says which. */
+function channelLinkGrade(link, now) {
+  if (!link) return { grade: "warn", why: "no terminal channel" };
+  if (link.readyState === WebSocket.CONNECTING) return { grade: "warn", why: "terminal channel attaching" };
+  if (link.readyState !== WebSocket.OPEN) return { grade: "down", why: "terminal channel closed" };
+  if (!controlUp()) return { grade: "warn", why: "control socket down" };
+  return { grade: "ok", why: "" };
+}
+
+function channelLinkRows(link, name, now) {
+  const term = [
+    ["session", name || "—"],
+    ["via", link ? `channel ${link.ch}` : "—"],
+    ["channel", link ? linkPanelReady(link.readyState) : "none"],
+    ["started", link ? linkPanelAge(link.chStartedAt, now) : "—"],
+    ["attached", link ? (link.linkOpenedAt === null ? "not yet" : linkPanelAge(link.linkOpenedAt, now)) : "—"],
+    ["last frame", link ? linkPanelAge(link.chLastRx, now) : "—"],
+  ];
+  return [["control socket", linkControlRows(now)], ["tile channel", term],
+          ["daemon / page", linkDaemonRows()]];
+}
+
+/* Which link the panel reads: null is the session screen's (the header's own
+   chip), `{name, link()}` a canvas tile's (its copy's chip, TILE_OWN). One
+   panel on the page; pressing a chip of another source points it there. */
+let linkPanelSource = null;
+
+function linkPanelSourceGrade(now) {
+  return linkPanelSource ? channelLinkGrade(linkPanelSource.link(), now) : linkPanelGrade(now);
+}
+
+function linkPanelSourceRows(now) {
+  return linkPanelSource
+    ? channelLinkRows(linkPanelSource.link(), linkPanelSource.name, now) : linkPanelRows(now);
+}
+
+/* A tile copy's conn chip (paintHeaderViewer): the grade of that tile's
+   channel, and `open` while the panel reads that tile. */
+function paintConnChip(chip, name, link, now) {
+  if (!chip) return;
+  const g = channelLinkGrade(link, now);
+  const open = linkPanelOpen && !!linkPanelSource && linkPanelSource.name === name;
+  for (const grade of ["ok", "warn", "down"]) chip.classList.toggle(grade, grade === g.grade);
+  chip.classList.toggle("open", open);
+  chip.classList.remove("hidden");
+  chip.title = `connection status (debug) — this tile's channel${g.why ? ` — ${g.why}` : ""}`;
+  chip.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+/* A tile's chip press: the panel reads that tile, or closes when it already
+   does. */
+function toggleTileLinkPanel(name, link) {
+  const same = linkPanelOpen && !!linkPanelSource && linkPanelSource.name === name;
+  if (same) { toggleLinkPanel(false); return; }
+  linkPanelSource = { name, link: typeof link === "function" ? link : () => link || null };
+  toggleLinkPanel(true);
 }
 
 function linkPanelText(now) {
   const lines = [`claunch link panel @ ${new Date(now).toISOString()}`];
-  const g = linkPanelGrade(now);
+  if (linkPanelSource) lines.push(`source: canvas tile ${linkPanelSource.name}`);
+  const g = linkPanelSourceGrade(now);
   lines.push(`grade: ${g.grade}${g.why ? ` (${g.why})` : ""}`);
-  for (const [title, rows] of linkPanelRows(now)) {
+  for (const [title, rows] of linkPanelSourceRows(now)) {
     lines.push("", `[${title}]`);
     for (const [k, v] of rows) lines.push(`${k}: ${v}`);
   }
@@ -26929,18 +27050,24 @@ function renderLinkPanel() {
     // (toolbar-overflow) on the same button, and a whole-class write
     // every second took them off and set its measuring pass going again.
     for (const grade of ["ok", "warn", "down"]) chip.classList.toggle(grade, grade === g.grade);
-    chip.classList.toggle("open", linkPanelOpen);
+    const open = linkPanelOpen && !linkPanelSource;
+    chip.classList.toggle("open", open);
     chip.title = `connection status (debug)${g.why ? ` — ${g.why}` : ""}`;
-    chip.setAttribute("aria-expanded", linkPanelOpen ? "true" : "false");
+    chip.setAttribute("aria-expanded", open ? "true" : "false");
   }
   const panel = $("conn-panel");
   panel.classList.toggle("hidden", !linkPanelOpen);
+  // The panel's title names a tile it reads; the session screen's keeps the
+  // template's word.
+  const title = panel.querySelector ? panel.querySelector(".conn-panel-title") : null;
+  if (title) title.textContent = linkPanelSource ? `connection · ${linkPanelSource.name}` : "connection";
   if (!linkPanelOpen) return;
-  $("conn-panel-grade").textContent = g.grade + (g.why ? ` — ${g.why}` : "");
-  $("conn-panel-grade").className = `conn-panel-grade ${g.grade}`;
+  const sg = linkPanelSourceGrade(now);
+  $("conn-panel-grade").textContent = sg.grade + (sg.why ? ` — ${sg.why}` : "");
+  $("conn-panel-grade").className = `conn-panel-grade ${sg.grade}`;
   const body = $("conn-panel-rows");
   body.replaceChildren();
-  for (const [title, rows] of linkPanelRows(now)) {
+  for (const [title, rows] of linkPanelSourceRows(now)) {
     const head = document.createElement("tr");
     const th = document.createElement("th");
     th.colSpan = 2;
@@ -27005,6 +27132,9 @@ async function forceReconnect() {
 
 function toggleLinkPanel(open) {
   linkPanelOpen = typeof open === "boolean" ? open : !linkPanelOpen;
+  if (!linkPanelOpen) linkPanelSource = null;
+  // A tile's chip says whether the panel reads it.
+  globalThis.CanvasPage?.refreshHeaders?.();
   const panel = $("conn-panel");
   if (linkPanelPos) {
     panel.style.left = `${linkPanelPos.left}px`;
@@ -27015,11 +27145,23 @@ function toggleLinkPanel(open) {
   renderLinkPanel();
 }
 
+/* The session screen's chip: the panel opens and closes as it always has;
+   one that reads a canvas tile is pointed back at the screen instead of
+   closed. */
+function toggleScreenLinkPanel() {
+  if (linkPanelOpen && linkPanelSource) {
+    linkPanelSource = null;
+    toggleLinkPanel(true);
+    return;
+  }
+  toggleLinkPanel();
+}
+
 /* Wired only where the markup is: the link harness (tests/web) runs this
    block without it. */
 function wireLinkPanel() {
-  $("term-conn").addEventListener("click", () => toggleLinkPanel());
-  if ($("m-conn")) $("m-conn").addEventListener("click", () => toggleLinkPanel());
+  $("term-conn").addEventListener("click", () => toggleScreenLinkPanel());
+  if ($("m-conn")) $("m-conn").addEventListener("click", () => toggleScreenLinkPanel());
   $("conn-panel-close").addEventListener("click", () => toggleLinkPanel(false));
   /* The session screen's cover (syncLinkOffline) and the link panel's own
      button. There is no header chip any more: the cover is where a person
@@ -30499,6 +30641,12 @@ let transcriptGeneration = 0;
 let transcriptUnread = 0;          // turns appended below a reader who scrolled up
 let transcriptMinimapFrame = 0;    // a pending minimap redraw (one per frame)
 
+/* The HTML views a canvas tile holds (createTranscriptView): the format,
+   the filter and the blockbar are one remembered choice per browser, so a
+   change on any of them reaches these too. Declared before the setters
+   below run for the first time. */
+const tileTranscripts = new Set();
+
 /* How prose (text and thinking blocks) is drawn: "raw" as typed, or
    "markdown" through mdInto. Tool traffic stays preformatted in both, since
    it is output, not writing. Remembered per browser, like the session view. */
@@ -30520,6 +30668,7 @@ function setTranscriptFormat(format, remember = true) {
   document.querySelectorAll('input[name="log-format"]').forEach((input) => {
     input.checked = input.value === transcriptFormat;
   });
+  if (typeof tileTranscripts !== "undefined") for (const view of tileTranscripts) { view.sync(); view.redraw(); }
   const pane = $("term-log-pane");
   if (!pane) return;
   const recs = Array.from(pane.children).filter((node) =>
@@ -30558,6 +30707,7 @@ function applyTranscriptFilter(next, remember = true) {
   const think = $("log-show-thinking"), tools = $("log-show-tools");
   if (think) think.checked = transcriptFilter.thinking !== false;
   if (tools) tools.checked = transcriptFilter.tools !== false;
+  if (typeof tileTranscripts !== "undefined") for (const view of tileTranscripts) view.sync();
   const pane = $("term-log-pane");
   if (!pane) return;
   pane.classList.toggle("log-hide-thinking", transcriptFilter.thinking === false);
@@ -30585,10 +30735,14 @@ function setTranscriptBlockbar(on) {
   transcriptBlockbar = !!on;
   try { localStorage.setItem(TRANSCRIPT_BLOCKBAR_KEY, transcriptBlockbar ? "on" : "off"); } catch {}
   syncTermHeader();
+  // A tile's HTML view folds its row by the same choice, and its copy of
+  // the button says so.
+  if (typeof tileTranscripts !== "undefined") for (const view of tileTranscripts) view.sync();
+  globalThis.CanvasPage?.refreshHeaders?.();
   // The pane gains or loses the row's height; the minimap's box follows it.
   scheduleTranscriptMinimap();
 }
-$("term-blockbar")?.addEventListener("click", () => setTranscriptBlockbar(!transcriptBlockbar));
+$("term-blockbar")?.addEventListener("click", () => runHeaderVerb("term-blockbar", currentName));
 
 /* ---- session process line (#term-procs, claunch-ihwel) ----
    Processes the daemon started on the attached session's behalf that are
@@ -31012,6 +31166,171 @@ function openTranscript(name, machine = null) {
   renderTranscriptMinimap();
   loadTranscriptPage({ older: false });
   startTranscriptPoll();
+}
+
+/* One session's HTML view in a box of its own (claunch-1ltfz.3, plan
+   c3-view): what a canvas tile shows when its CLI|HTML pair is on HTML.
+   The page's view above is one per page (`#term-log-pane` and the
+   transcript* state); this is the same reading -- the same route
+   (transcriptPath), pages (TRANSCRIPT_PAGE), record renderer
+   (renderTranscriptRecord), follow rule and trim (TRANSCRIPT_FOLLOW_MAX),
+   and the same remembered format, filter and blockbar -- held per instance,
+   so two tiles read two conversations. What the page's view has besides
+   (the timeline minimap, the unread count, "load all") stays the page's.
+   Returns `{sync, redraw, load, stop}`; `stop()` ends its poll and empties
+   the box. */
+let transcriptViewSeq = 0;
+function createTranscriptView(box, name, machine = null) {
+  transcriptViewSeq += 1;
+  const key = transcriptViewSeq;
+  const root = el("div", "log-view-tile");
+  const bar = el("fieldset", "session-view-tabs log-format-tabs");
+  bar.appendChild(el("legend", "sr-only", "Transcript format"));
+  const formats = [];
+  for (const [value, label] of [["raw", "Raw text"], ["markdown", "Markdown"]]) {
+    const lab = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = `log-format--tile${key}`;
+    input.value = value;
+    input.addEventListener("change", () => { if (input.checked) setTranscriptFormat(value); });
+    lab.append(input, el("span", null, label));
+    bar.appendChild(lab);
+    formats.push(input);
+  }
+  const filters = {};
+  for (const [k, label, title] of [
+    ["thinking", "thinking", "show the assistant's thinking blocks"],
+    ["tools", "tool calls", "show tool calls and their results"],
+  ]) {
+    const lab = el("label", "log-filter");
+    lab.title = title;
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.addEventListener("change", () => applyTranscriptFilter({ [k]: input.checked }));
+    lab.append(input, el("span", null, label));
+    bar.appendChild(lab);
+    filters[k] = input;
+  }
+  const pane = el("div", "log-tile-pane");
+  root.append(bar, pane);
+  box.replaceChildren(root);
+
+  const st = { seen: -1, cursor: null, more: false, busy: false, gen: 0, timer: null, stopped: false };
+
+  function sync() {
+    for (const input of formats) input.checked = input.value === transcriptFormat;
+    filters.thinking.checked = transcriptFilter.thinking !== false;
+    filters.tools.checked = transcriptFilter.tools !== false;
+    pane.classList.toggle("log-hide-thinking", transcriptFilter.thinking === false);
+    pane.classList.toggle("log-hide-tools", transcriptFilter.tools === false);
+    let shown = true;
+    try { shown = transcriptBlockbar; } catch {}
+    root.classList.toggle("blockbar-off", !shown);
+  }
+
+  /* The format moved: redraw from the records the nodes carry, as
+     setTranscriptFormat does for the page's view. */
+  function redraw() {
+    const recs = Array.from(pane.children).filter((node) =>
+      node.classList.contains("log-rec") && node.transcriptRecord);
+    if (!recs.length) return;
+    const atEnd = transcriptAtEnd(pane);
+    for (const old of recs) pane.replaceChild(renderTranscriptRecord(old.transcriptRecord), old);
+    if (atEnd) pane.scrollTop = pane.scrollHeight;
+  }
+
+  function draw(data, older) {
+    const note = pane.querySelector(".log-note");
+    if (note) note.remove();
+    const records = (data.records || []).filter((r) => older || r.seq > st.seen);
+    if (older) {
+      st.more = !!data.has_more;
+      st.cursor = data.cursor === undefined ? st.cursor : data.cursor;
+    } else if (st.cursor === null) {
+      st.cursor = data.cursor === undefined ? null : data.cursor;
+      st.more = !!data.has_more;
+    }
+    for (const r of records) if (r.seq > st.seen) st.seen = r.seq;
+    if (!records.length) {
+      if (!pane.querySelector(".log-rec")) {
+        pane.appendChild(el("div", "log-note", data.source || data.available
+          ? "this conversation has nothing to show yet"
+          : "no conversation on file for this session"));
+      }
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const r of records) frag.appendChild(renderTranscriptRecord(r));
+    if (older) {
+      const before = pane.scrollHeight;
+      const top = pane.scrollTop;
+      pane.insertBefore(frag, pane.firstChild);
+      pane.scrollTop = top + (pane.scrollHeight - before);
+      return;
+    }
+    const follow = !pane.querySelector(".log-rec") || transcriptAtEnd(pane);
+    pane.appendChild(frag);
+    if (!follow) return;
+    const kept = Array.from(pane.children).filter((node) => node.classList.contains("log-rec"));
+    const excess = kept.length - TRANSCRIPT_FOLLOW_MAX;
+    if (excess > 0) {
+      for (const node of kept.slice(0, excess)) node.remove();
+      st.cursor = Number(kept[excess].dataset.seq);
+      st.more = true;
+    }
+    pane.scrollTop = pane.scrollHeight;
+  }
+
+  async function load(older) {
+    if (st.stopped || st.busy) return false;
+    st.busy = true;
+    const gen = st.gen;
+    if (!pane.children.length) pane.appendChild(el("div", "log-note", "reading the conversation…"));
+    try {
+      const q = `limit=${TRANSCRIPT_PAGE}`
+        + (older && st.cursor !== null ? `&before=${st.cursor}` : "");
+      const res = await api(`${transcriptPath(name, machine)}?${q}`);
+      if (!res.ok) {
+        const doc = await res.json().catch(() => ({}));
+        throw new Error(doc.error || `HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      if (st.stopped || gen !== st.gen) return false;
+      draw(data, !!older);
+      return true;
+    } catch (err) {
+      if (st.stopped || gen !== st.gen) return false;
+      if (!pane.querySelector(".log-rec")) {
+        pane.replaceChildren(el("div", "log-note",
+                                `could not read the conversation — ${err.message}`));
+      }
+      return false;
+    } finally {
+      st.busy = false;
+    }
+  }
+
+  pane.addEventListener("scroll", () => {
+    if (pane.scrollTop < TRANSCRIPT_NEAR_TOP && st.more && !st.busy) load(true);
+  });
+
+  function stop() {
+    if (st.stopped) return;
+    st.stopped = true;
+    st.gen += 1;
+    if (st.timer) clearInterval(st.timer);
+    st.timer = null;
+    tileTranscripts.delete(view);
+    root.remove();
+  }
+
+  const view = { name, root, pane, sync, redraw, load, stop };
+  tileTranscripts.add(view);
+  sync();
+  load(false);
+  st.timer = setInterval(visiblePoll(() => load(false), () => st.timer), TRANSCRIPT_POLL_MS);
+  return view;
 }
 
 /* Leaving the page. Called centrally by route(), like every other page's
