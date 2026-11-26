@@ -243,8 +243,38 @@ def _obtain(root: Path, build: Callable[[Path], None] | None = None,
     except Exception as exc:
         failed.write_text(str(exc), encoding="utf-8")
         raise
-    staging.rename(ready)
+    _publish(staging, ready)
     return ready
+
+
+RENAME_SECONDS = 60
+
+
+def _publish(staging: Path, ready: Path, seconds: float = RENAME_SECONDS
+             ) -> None:
+    """Rename the finished build into place, retrying a sharing violation.
+
+    On Windows a directory cannot be renamed while any process holds a file
+    under it open, and the rename then fails with WinError 32. Sweep
+    e68b502d (sha 08309bccaa) failed this rename right after a build that
+    had exited 0; which process held the file is unknown (원인 미상), and the
+    same build on this machine renamed at once when run alone. The holder
+    is not this process -- the build has returned -- so waiting for it to
+    let go is the remedy available here. A rename still refused after
+    ``seconds`` raises as before, and the waiters fail with it through
+    ``bd-template.failed``."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            staging.rename(ready)
+            return
+        except PermissionError as exc:
+            if time.monotonic() >= deadline:
+                (staging.parent / f"{NAME}.failed").write_text(
+                    f"rename {staging} -> {ready} refused for {seconds} s: "
+                    f"{exc}", encoding="utf-8")
+                raise
+            time.sleep(0.5)
 
 
 def template(tmp_path_factory) -> Path:

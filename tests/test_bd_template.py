@@ -58,6 +58,40 @@ def _wait_for(cond, seconds: float) -> None:
         time.sleep(0.05)
 
 
+def _started(root: Path, seconds: float = 30) -> int:
+    """The pid of the worker that has started building under ``root``.
+
+    Read from the ``started.<pid>`` file the build writes, not from
+    ``Popen.pid``: on Windows a venv's ``python.exe`` is a launcher that runs
+    the base interpreter as its own child, so the process that runs the
+    worker -- the one whose pid lands in ``builds``, ``mark`` and the lock's
+    owner record -- is not the process ``Popen`` started (measured: Popen pid
+    66124, worker ``os.getpid()`` 86316). On POSIX the two are the same."""
+    found: list[int] = []
+
+    def seen() -> bool:
+        found[:] = [int(p.name.split(".", 1)[1])
+                    for p in root.glob("started.*")]
+        return bool(found)
+
+    _wait_for(seen, seconds)
+    assert len(found) == 1, found
+    return found[0]
+
+
+def _kill(proc: subprocess.Popen, pid: int) -> None:
+    """Kill the worker ``proc`` runs as ``pid`` (see ``_started``) and wait
+    until the lock's liveness check reads it as gone."""
+    proc.kill()  # SIGKILL on POSIX, TerminateProcess on Windows
+    proc.wait(timeout=10)
+    if pid != proc.pid:  # the launcher's child: kill it too
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    _wait_for(lambda: not bt._owner_alive({"pid": pid}), 10)
+
+
 def _builds(root: Path) -> list[str]:
     f = root / "builds"
     return f.read_text(encoding="utf-8").split() if f.exists() else []
@@ -78,9 +112,8 @@ def test_two_concurrent_workers_build_once(tmp_path):
 
 def test_a_killed_builder_is_reclaimed_within_seconds(tmp_path):
     owner = _worker(tmp_path, 120)
-    _wait_for(lambda: (tmp_path / f"started.{owner.pid}").exists(), 30)
-    owner.kill()  # SIGKILL on POSIX, TerminateProcess on Windows
-    owner.wait(timeout=10)
+    owner_pid = _started(tmp_path)
+    _kill(owner, owner_pid)
     # The dead builder left its lock and a half-made build behind.
     assert (tmp_path / f"{bt.NAME}.lock").is_dir()
     assert (tmp_path / f"{bt.NAME}.build").is_dir()
@@ -92,10 +125,12 @@ def test_a_killed_builder_is_reclaimed_within_seconds(tmp_path):
     took = time.monotonic() - t0
     assert second.returncode == 0, err
     assert took < 15, took  # WAIT_SECONDS is 600
-    assert _builds(tmp_path) == [str(owner.pid), str(second.pid)]
+    builds = _builds(tmp_path)
+    assert len(builds) == 2 and builds[0] == str(owner_pid), builds
+    assert builds[1] != builds[0]  # the second worker built it again
     board = Path(out.strip())
     assert board == tmp_path / bt.NAME
-    assert (board / "mark").read_text(encoding="utf-8") == str(second.pid)
+    assert (board / "mark").read_text(encoding="utf-8") == builds[1]
     assert not (tmp_path / f"{bt.NAME}.build").exists()
     assert (tmp_path / f"{bt.NAME}.lock").is_dir()  # now the second's
 
@@ -103,16 +138,42 @@ def test_a_killed_builder_is_reclaimed_within_seconds(tmp_path):
 def test_a_live_builder_is_waited_for(tmp_path):
     owner = _worker(tmp_path, 3)
     try:
-        _wait_for(lambda: (tmp_path / f"started.{owner.pid}").exists(), 30)
+        owner_pid = _started(tmp_path)
         second = _worker(tmp_path, 0)
         out, err = second.communicate(timeout=60)
         assert second.returncode == 0, err
-        assert _builds(tmp_path) == [str(owner.pid)]
+        assert _builds(tmp_path) == [str(owner_pid)]
         assert (tmp_path / bt.NAME / "mark").read_text(encoding="utf-8") \
-            == str(owner.pid)
+            == str(owner_pid)
     finally:
         owner.kill()
         owner.wait(timeout=10)
+
+
+def test_the_rename_waits_out_a_file_held_open_under_the_build(tmp_path):
+    # Windows refuses to rename a directory while a file under it is open
+    # (WinError 32, sweep e68b502d); POSIX renames at once. Either way the
+    # board must land once the holder lets go.
+    import threading
+    staging = tmp_path / f"{bt.NAME}.build"
+    staging.mkdir()
+    held = open(staging / "held", "w", encoding="utf-8")
+    threading.Timer(1.0, held.close).start()
+    bt._publish(staging, tmp_path / bt.NAME, seconds=30)
+    assert (tmp_path / bt.NAME / "held").is_file()
+    assert not staging.exists()
+
+
+def test_a_rename_refused_past_the_deadline_fails_the_waiters(tmp_path):
+    if sys.platform != "win32":
+        pytest.skip("only Windows refuses the rename of a held directory")
+    staging = tmp_path / f"{bt.NAME}.build"
+    staging.mkdir()
+    with open(staging / "held", "w", encoding="utf-8"):
+        with pytest.raises(PermissionError):
+            bt._publish(staging, tmp_path / bt.NAME, seconds=1)
+    assert "refused" in (tmp_path / f"{bt.NAME}.failed").read_text(
+        encoding="utf-8")
 
 
 def test_a_failed_build_fails_the_waiters(tmp_path):

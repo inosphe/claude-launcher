@@ -33,6 +33,28 @@ from _dolt_reaper import ServerReaper, kill_servers, server_pids
 from claude_launcher import beads_service
 
 
+def _rmtree(path: Path) -> None:
+    """``shutil.rmtree`` that also removes read-only files.
+
+    The rig holds a bare git remote, and git writes its object files
+    read-only. On Windows ``os.unlink`` refuses a read-only file with
+    WinError 5, so a plain ``rmtree`` of the rig fails on the first object
+    (measured: sweep e68b502d, every ``backup_rig`` setup). Clearing the
+    read-only bit and retrying is what removing the file needs there; on
+    POSIX the bit does not stop an unlink and the handler never runs.
+    """
+    import shutil
+    import stat
+
+    def clear_and_retry(func, name, exc):
+        if not isinstance(exc, PermissionError):
+            raise exc
+        os.chmod(name, stat.S_IWRITE)
+        func(name)
+
+    shutil.rmtree(path, onexc=clear_and_retry)
+
+
 def _free_port() -> int:
     import socket
     s = socket.socket()
@@ -217,7 +239,7 @@ def _rig_template(tmp_path_factory):
     try:
         rig = next(_backup_rig_body(tmp_path, home))
         _stop_server(rig)
-        shutil.rmtree(pristine)
+        _rmtree(pristine)
         shutil.copytree(tmp_path, pristine, symlinks=True)
         yield tmp_path, pristine, rig
     finally:
@@ -235,7 +257,7 @@ def backup_rig(_rig_template):
     import shutil
     work, pristine, rig = _rig_template
     kill_servers(rig["home"] / ".beads" / "shared-server")
-    shutil.rmtree(work)
+    _rmtree(work)
     shutil.copytree(pristine, work, symlinks=True)
     # A clean stop removes ``dolt-server.port``, and ``bd dolt start`` then
     # ignores ``BEADS_DOLT_PORT`` and the board's metadata and takes 3308 --
