@@ -301,10 +301,13 @@ def test_the_handoff_api_checks_the_tree_and_the_verdict_api_takes_defer(home, t
 class _Grant(test_window.WindowGrant):
     """A daemon grant whose verdict and handoff are this test's."""
 
-    def __init__(self, *, verdict_after: float, handoff_error=None):
+    def __init__(self, *, verdict_after: float, handoff_error=None, go_on_handoff=None):
         super().__init__("targeted", "g-defer", 3, "daemon", 1.5, "s-test")
         self._after = time.monotonic() + verdict_after
         self._handoff_error = handoff_error
+        #: The runner's go file, written once the root asks for the handoff:
+        #: the runner then cannot exit before the root has tried it.
+        self._go = go_on_handoff
         self.handed = []
 
     def verdict(self):
@@ -314,11 +317,20 @@ class _Grant(test_window.WindowGrant):
 
     def handoff(self, pid):
         self.handed.append(pid)
+        if self._go is not None:
+            self._go.write_text("")
         return self._handoff_error
 
 
+#: The bound both handoff tests give the runner: the normal path writes go
+#: within the test's own deadlines (30 s for the root, 20 s for seen.json).
+GO_LIMIT = 60
+
 #: The runner: takes the handed grant through acquire(), says what it sees,
-#: waits for a file, and leaves its exit in the done file.
+#: waits for a file, and leaves its exit in the done file. An optional third
+#: argument bounds that wait in seconds: past it the runner exits 4 instead
+#: of 3, so a root that never hands off makes the test fail rather than wait
+#: forever (no pytest-timeout here; claunch-qf4vx review).
 RUNNER = (
     "import json, os, sys, time\n"
     "from claude_launcher import test_window\n"
@@ -330,7 +342,11 @@ RUNNER = (
     "out['sid'] = os.getsid(0) if hasattr(os, 'getsid') else None\n"
     "out['pid'] = os.getpid(); out['ppid'] = os.getppid()\n"
     "open(sys.argv[1], 'w').write(json.dumps(out))\n"
-    "while not os.path.exists(sys.argv[2]): time.sleep(0.05)\n"
+    "limit = time.monotonic() + float(sys.argv[3]) if len(sys.argv) > 3 else None\n"
+    "while not os.path.exists(sys.argv[2]):\n"
+    "    if limit is not None and time.monotonic() > limit:\n"
+    "        sys.exit(test_window.runner_exit(4))\n"
+    "    time.sleep(0.05)\n"
     "sys.exit(test_window.runner_exit(3))\n"
 )
 
@@ -360,7 +376,7 @@ def test_a_deferred_root_exits_75_and_the_runner_finishes(tmp_path, capsys):
     grant = _Grant(verdict_after=0.5)
     started = time.monotonic()
     code = test_window.run_deferrable(
-        grant, [sys.executable, "-c", RUNNER, str(seen), str(go)],
+        grant, [sys.executable, "-c", RUNNER, str(seen), str(go), str(GO_LIMIT)],
         poll=0.1, state_dir=tmp_path)
     assert code == test_window.DEFER_EXIT
     assert time.monotonic() - started < 30
@@ -402,13 +418,17 @@ def test_a_deferred_root_exits_75_and_the_runner_finishes(tmp_path, capsys):
 
 
 def test_a_refused_handoff_waits_for_the_tests(tmp_path, capsys):
+    # The go file is written by the handoff, not before the run: a runner
+    # that may exit at once (~0.14s) was gone before a loaded root's first
+    # poll came back, so the root returned its exit without trying the
+    # handoff and printed nothing (claunch-qf4vx).
     seen, go = tmp_path / "seen.json", tmp_path / "go"
-    go.write_text("")
-    grant = _Grant(verdict_after=0.0, handoff_error="refused")
+    grant = _Grant(verdict_after=0.0, handoff_error="refused", go_on_handoff=go)
     code = test_window.run_deferrable(
-        grant, [sys.executable, "-c", RUNNER, str(seen), str(go)],
+        grant, [sys.executable, "-c", RUNNER, str(seen), str(go), str(GO_LIMIT)],
         poll=0.05, state_dir=tmp_path)
     assert code == 3, "no 75 without the daemon's answer: the root waits for the runner"
+    assert len(grant.handed) == 1
     assert "could not be handed to its runner (refused)" in capsys.readouterr().err
     assert (tmp_path / "g-defer.done").read_text().strip() == "3"
 

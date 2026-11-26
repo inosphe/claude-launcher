@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time as _time
+from datetime import datetime, timezone
 
 from claude_launcher.daemon import window as window_mod
 from claude_launcher.daemon.window import WindowManager
@@ -248,19 +250,50 @@ def test_overlap_workers_records_the_peak_beside_each_grant(tmp_path):
     asyncio.run(run())
 
 
-def test_aging_lifts_a_background_sweep_past_newer_requests(tmp_path):
+class _WallClock:
+    """The wall clock ``daemon/window.py`` reads, held still by the test.
+
+    Aging compares ``time.time()`` with the entry's ``enqueued_at``; both come
+    from here, so the queue in the state file carries this clock's stamps and
+    a reload reads the same wait back. ``monotonic`` and the rest stay real.
+    """
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def time(self) -> float:
+        return self.now
+
+    def utcnow(self) -> str:
+        return datetime.fromtimestamp(self.now, timezone.utc).isoformat(timespec="seconds")
+
+    def __getattr__(self, name):
+        return getattr(_time, name)
+
+
+def test_aging_lifts_a_background_sweep_past_newer_requests(tmp_path, monkeypatch):
+    # The real wall clock made this test fail two ways (claunch-x93nc):
+    # enqueued_at is kept to the second, so the newer request aged up to 1s
+    # early and took the window (TimeoutError below); and this machine's wall
+    # clock steps back ~0.8s about every 31s, so the background sweep could
+    # read as not yet aged (the queue order assert). The test moves the clock
+    # itself instead of sleeping.
+    clock = _WallClock(1_800_000_000.0)  # a whole second: nothing truncated
+    monkeypatch.setattr(window_mod, "time", clock)
+    monkeypatch.setattr(window_mod, "_utcnow", clock.utcnow)
+
     async def run():
-        # aging_seconds is 600 by default; 1 keeps the test short. The queue
-        # lives in the shared state file, so the wait is real, not a
-        # backdated field (a reload would undo that).
+        # aging_seconds is 600 by default; 1 keeps the numbers small.
         w = _make(tmp_path, caps=(1, 0), aging_seconds=1)
         holder = await w.acquire("sweep", session="s0", pid=_pid())
         background = asyncio.create_task(
             w.acquire("sweep", session="bg", pid=_pid(), priority=-1, wait=10)
         )
-        await asyncio.sleep(1.2)
+        await asyncio.sleep(0.05)
+        clock.now += 1.5
         # The background sweep has waited past aging_seconds: a new default
-        # request no longer outranks it and queues behind it.
+        # request no longer outranks it and queues behind it. The clock stays
+        # still from here, so the newer request cannot age past it.
         normal = asyncio.create_task(
             w.acquire("sweep", session="s1", pid=_pid(), wait=10)
         )
