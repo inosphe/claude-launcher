@@ -134,7 +134,7 @@ from .harness import PI_HARNESS, HarnessError, SessionDef, carries_opening, chec
 from . import score_goal
 from .manager import MAX_NOTE, ManagerError, MemoryRefused, SessionManager
 from . import mesh as mesh_mod
-from .mesh import MeshBusy, MeshConflict, MeshError, MeshManager
+from .mesh import MeshBusy, MeshConflict, MeshError, MeshManager, PolicyConflict
 from .session import STATUS_IDLE, KeyboardHeld, SessionGone
 from . import session as session_mod
 from . import gate_registry
@@ -11333,14 +11333,24 @@ async def h_mesh_policy_set(request: web.Request) -> web.Response:
 
 async def h_mesh_policy_preset(request: web.Request) -> web.Response:
     """Apply a delivery preset to the mesh's ``delivery`` block
-    (claunch-trh9f.6): ``{"name": "performance"|"eco", "dry_run": bool}``.
-    ``dry_run`` writes nothing and answers the rows it would change
-    (``changes``); the write is recorded like any policy change, so
-    ``.../policy/revert`` undoes it."""
+    (claunch-trh9f.6): ``{"name": "performance"|"eco", "dry_run": bool,
+    "expect": {...}}``. ``dry_run`` writes nothing and answers the rows it
+    would change (``changes``); the write is recorded like any policy change,
+    so ``.../policy/revert`` undoes it. ``expect`` is the ``delivery`` block
+    the page showed (claunch-trh9f.6.2): when the mesh holds a different one,
+    nothing is written and the answer is 409 with the current block, the
+    contract of ``/api/notice-delivery/preset``."""
     body = await _json_body(request)
-    result = _mesh_mgr(request).apply_delivery_preset(
-        request.match_info["mesh"], str(body.get("name") or ""),
-        dry_run=bool(body.get("dry_run")), by="api")
+    expect = body.get("expect")
+    if expect is not None and not isinstance(expect, dict):
+        return json_error(400, "'expect' must be an object")
+    try:
+        result = _mesh_mgr(request).apply_delivery_preset(
+            request.match_info["mesh"], str(body.get("name") or ""),
+            dry_run=bool(body.get("dry_run")), by="api", expect=expect)
+    except PolicyConflict as exc:
+        return json_response({"error": str(exc), "conflict": True,
+                              "current": exc.current}, status=409)
     return json_response(_mesh_policy_answer(
         result["policy"], changes=result["changes"], dry_run=result["dry_run"],
         applied_preset=result["preset"]))
