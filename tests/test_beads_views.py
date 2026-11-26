@@ -297,13 +297,13 @@ def test_a_gate_write_drops_the_cached_answer(tmp_path, ws, repo):
             assert not view.computing and not view.stale
 
             resp = await client.put("/api/relays/relay1/allow-boards",
-                                    json={"boards": [beads_db.DEFAULT_BOARD]},
+                                    json={"boards": ["alpha"]},
                                     headers=BEARER)
             assert resp.status == 200, await resp.text()
             assert view.stale, "a gate write left the cached answer standing"
             after = await (await beads_get(client, "/api/beads/connection")).json()
             gates = {g["id"]: g for g in after["relays"]}
-            assert gates["relay1"]["allow_boards"] == [beads_db.DEFAULT_BOARD]
+            assert gates["relay1"]["allow_boards"] == ["alpha"]
         finally:
             await service.close()
             await client.close()
@@ -328,6 +328,10 @@ def test_the_issue_count_asks_bd_count(tmp_path, ws, repo):
     br.add(id="a")
     br.add(id="b", status="closed")
     board = _board(br, repo)
+    # The board that exists is the workspace's, pointed at the fake's store.
+    # (This used to read the ``claunch-default`` row ``build_app`` pinned to
+    # the same file; that board is retired, claunch-58gv7.)
+    beads_db.set_db("alpha", str(db_path))
 
     async def run():
         client, _app = _serve(tmp_path, board)
@@ -335,7 +339,7 @@ def test_the_issue_count_asks_bd_count(tmp_path, ws, repo):
         try:
             doc = await (await beads_get(client, "/api/beads/settings")).json()
             rows = {r["board"]: r for r in doc["boards"]}
-            assert rows["claunch-default"]["issues"] == 2
+            assert rows["alpha"]["issues"] == 2
             counted = [c for c in br.calls if "count" in c]
             assert counted, f"the count did not come from bd count: {br.calls}"
             # ...and the old shape is gone: no listing was asked for a total.

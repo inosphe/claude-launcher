@@ -16,9 +16,8 @@ registered **workspace** the caller's directory lives in (a worktree at
 registered). Its database is ``<workspace>/.beads/beads.db`` unless the
 settings point that board's name somewhere else
 (:mod:`claude_launcher.beads_db`). A checkout nobody registered keeps the
-board it already holds, and anything else files on
-:data:`claude_launcher.beads_db.DEFAULT_BOARD`, which is the board the
-daemon was using before workspaces had boards of their own.
+board it already holds, and anything else has no board until it is
+registered (the retired ``claunch-default`` fallback, claunch-58gv7).
 
 The rest of the job: stamp writes with the calling session's name as
 ``--actor`` so the audit trail says which agent did what, and hand the rest
@@ -1545,7 +1544,7 @@ def repo_root(cwd: Optional[str] = None) -> Optional[Path]:
 def resolve(cwd: Optional[str] = None) -> Optional[beads_db.BoardRef]:
     """The board a directory files its issues on, or ``None``.
 
-    Three rules, in this order:
+    Two rules, in this order:
 
     1. **The registered workspace the directory lives in.** Its board is
        ``<workspace>/.beads/beads.db`` unless ``beads.boards.<name>`` says
@@ -1559,19 +1558,16 @@ def resolve(cwd: Optional[str] = None) -> Optional[beads_db.BoardRef]:
     2. **A git repository that already holds a board.** A checkout nobody
        registered keeps the board it has rather than having its issues filed
        somewhere else.
-    3. **:data:`claude_launcher.beads_db.DEFAULT_BOARD`, for a directory
-       inside its root.** It is the board the daemon was already using,
-       pinned at startup
-       (:func:`claude_launcher.beads_db.ensure_default`), so a directory in
-       that tree that rules 1 and 2 do not claim keeps filing where it has
-       been filing and nothing that was filed before has moved.
-
-       The containment test is what keeps the rule from reaching further
-       than that. Without it every directory on the machine with no board of
-       its own — a scratch directory, a checkout of an unrelated project,
-       a test's temporary tree — would file its issues into this one board.
-       Refusing those is the answer they got before boards were per
-       workspace, and it is the answer they get now.
+    A directory neither rule claims has no board. There used to be a third
+    rule: ``claunch-default``, the board the daemon had been filing into,
+    for a directory inside that board's root. It is retired (claunch-58gv7):
+    the root it was pinned to is a registered workspace on every machine
+    that had one, so rule 1 already answered for every directory it covered.
+    A directory outside every workspace and checkout -- a scratch directory,
+    a test's temporary tree, an unrelated project -- still files nowhere,
+    which keeps its issues out of a board that has nothing to do with it.
+    The repository-external ``inbox`` board is reached by name, not by
+    where the caller stands.
 
     ``None`` means no rule matched: the caller is standing somewhere no
     board can be derived from. Registering the directory as a workspace is
@@ -1591,9 +1587,6 @@ def resolve(cwd: Optional[str] = None) -> Optional[beads_db.BoardRef]:
         if (beads_db.plain_ref(root).exists()
                 or (beads_dir / JSONL_NAME).is_file()):
             return beads_db.plain_ref(root)
-    fallback = beads_db.default_ref(root)
-    if fallback is not None and beads_db.within(here, fallback.root):
-        return fallback
     return None
 
 
@@ -2453,8 +2446,8 @@ def init_board(ref: beads_db.BoardRef, runner, *,
 
 
 def board_named(name: str, cwd: Optional[str] = None) -> Optional[beads_db.BoardRef]:
-    """The board called ``name`` — a registered workspace's, or
-    :data:`claude_launcher.beads_db.DEFAULT_BOARD` — or ``None``.
+    """The board called ``name`` — a registered workspace's, or a listed
+    repository-external board such as ``inbox`` — or ``None``.
 
     The same boards, resolved the same way, as the Settings page's list
     (:func:`claude_launcher.beads_db.listing`), so the command line and the
@@ -2486,11 +2479,9 @@ def autocreatable(ref: beads_db.BoardRef, doc: Optional[dict] = None) -> bool:
     Three kinds of root are left out. A plain repository root is wherever the
     caller happened to be standing, and a typo there must not grow a board
     of its own — that refusal is the one :func:`plan` has always given.
-    :data:`claude_launcher.beads_db.DEFAULT_BOARD` is left out for the same
-    reason: every directory in no registered workspace resolves to it, so
-    creating it on the spot would mean any such directory mints issues into
-    a board the operator has not asked for. When its database is genuinely
-    missing, the Settings page's own Create button builds it.
+    A repository-external board (``inbox``) has no workspace and is left out
+    too: it is created by whoever pins it, not by the first command that
+    happens to name it.
 
     A REMOTE board is left out, and so is any row with no resolved root
     (claunch-6hhbz.2 review ①). ``listing()`` draws a remote declaration with
@@ -2691,8 +2682,8 @@ def init_workspace(args: List[str], cwd: Optional[str] = None) -> int:
     parser.add_argument(
         WORKSPACE_OPTION, required=True, metavar="NAME",
         help=(
-            "a registered workspace (its name or directory), or "
-            f"{beads_db.DEFAULT_BOARD}"
+            "a registered workspace (its name or directory), or a listed "
+            f"board such as {beads_db.INBOX_BOARD}"
         ),
     )
     parser.add_argument("--json", action="store_true", help="answer in JSON")
@@ -2733,7 +2724,7 @@ def init_workspace(args: List[str], cwd: Optional[str] = None) -> int:
         names = [row["board"] for row in beads_db.listing(repo_root(cwd))]
         raise BeadsError(
             f"no board named {ns.workspace!r} — boards are the registered "
-            f"workspaces plus {beads_db.DEFAULT_BOARD!r} "
+            "workspaces and the listed repository-external boards "
             f"({', '.join(names) or 'none yet'}); register a directory with "
             "'claunch workspace add <dir>'"
         )
@@ -3085,12 +3076,21 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
     check_call_policy(args)
     if expected_db is None:
         ref = resolve(cwd)
+    if ref is None and args[:1] == ["init"]:
+        # A hand-typed ``init`` in a git checkout that holds no board yet
+        # makes that checkout's board, which rule 2 of :func:`resolve` then
+        # answers for. The retired ``claunch-default`` rule used to supply a
+        # ref here by accident (unpinned, it was rooted at the caller's own
+        # checkout), and without one the command stopped before
+        # :func:`refuse_embedded_init` could say what it needs (claunch-58gv7).
+        here_root = repo_root(cwd or os.getcwd())
+        if here_root is not None:
+            ref = beads_db.plain_ref(here_root)
     if ref is None:
         raise BeadsError(
-            "not inside a git repository or a registered workspace, and no "
-            f"'{beads_db.DEFAULT_BOARD}' board is set — register the "
-            "directory with 'claunch workspace add <dir>', or set a board "
-            "for it on the Settings page"
+            "not inside a registered workspace or a git repository that "
+            "holds a board — register the directory with 'claunch workspace "
+            "add <dir>'"
         )
     root = ref.root_path
     beads_dir = root / BEADS_DIR
@@ -3260,8 +3260,8 @@ def register(sub) -> None:
             "<workspace>/.beads/beads.db, or wherever the Settings page has "
             "pointed that board, so a worktree uses the same board as the "
             "main checkout. A directory in no registered workspace uses the "
-            "checkout's own board if it has one, and the 'claunch-default' "
-            "board otherwise. Writes are stamped --actor $CLAUNCH_SESSION. "
+            "checkout's own board if it has one, and has no board otherwise. "
+            "Writes are stamped --actor $CLAUNCH_SESSION. "
             "An optional leading --board-cwd PATH selects the directory "
             "whose board is used; the remaining arguments go to br as-is. "
             "'br --help' "

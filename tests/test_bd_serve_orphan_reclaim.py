@@ -4,7 +4,7 @@
 Two defects made one serve survive every boot sweep:
 
 **One directory, two names, two serves.** The registry carries two boards on
-one ``.beads`` (``claunch`` and ``claunch-default`` on this machine). There is
+one ``.beads`` (``claunch`` and the retired ``claunch-default`` on this machine). There is
 one address file per directory, so the second ``start`` spawned its own serve
 and overwrote the first one's record. The first serve then had no record
 anywhere, and the boot reaper -- which only knows serves from their records --
@@ -449,6 +449,32 @@ def test_the_reaper_reads_an_aliased_directory_once_under_either_name(monkeypatc
     reaped = bd_serve.reap_orphans(kill_group=lambda p: (killed.append(p), True)[1])
     assert killed == [5555]
     assert [r["board"] for r in reaped] == ["claunch-default"]
+
+
+def test_a_record_under_the_retired_alias_is_reaped_after_its_row_is_gone(
+    monkeypatch, tmp_path
+):
+    """The transition (claunch-58gv7): an older daemon wrote this directory's
+    record under ``claunch-default`` and was SIGKILLed; the next boot no
+    longer lists that name. The record is still this directory's serve, so it
+    is reaped -- refusing it as another board's would leave the one serve the
+    next ``start("claunch")`` cannot adopt, a second serve on one ``.beads``.
+    The identity checks still decide; only the name test is widened."""
+    beads = tmp_path / "ws" / ".beads"
+    beads.mkdir(parents=True)
+    bd_serve.write_record(beads, {
+        "url": "http://127.0.0.1:1", "pid": 5555, "pgid": 5555,
+        "board": beads_db.RETIRED_DEFAULT_BOARD,
+        "started_at": "2026-11-24T00:00:00Z", "bd_version": "1.3.4"})
+    monkeypatch.setattr(bd_serve, "_is_orphan_leader", lambda pid, pgid: True)
+    monkeypatch.setattr(bd_serve, "_not_the_recorded_serve", lambda *a: "")
+    monkeypatch.setattr(bd_serve.beads_db, "listing", lambda root=None: [
+        {"board": "claunch", "db": str(beads / "beads.db"), "root": str(beads.parent)}])
+    killed = []
+    reaped = bd_serve.reap_orphans(kill_group=lambda p: (killed.append(p), True)[1])
+    assert killed == [5555]
+    assert [r["board"] for r in reaped] == [beads_db.RETIRED_DEFAULT_BOARD]
+    assert not (beads / bd_serve.ADDR_FILE).exists()
 
 
 # --------------------------------------------------------------------------- #

@@ -33,8 +33,8 @@ def _real_board_dirs() -> list:
     registry from its cwd while the home it read was the test's.
 
     The registry is not the only source: this checkout's own board is a real
-    board whether or not a home resolved it (``listing`` draws
-    ``claunch-default`` from the process's cwd, and a runner may start
+    board whether or not a home resolved it (``listing`` used to draw the
+    retired ``claunch-default`` from the process's cwd, and a runner may start
     elsewhere — measured: a pytest started from a worktree, with a throwaway
     home inherited from a parent test, resolved NOTHING and marked NOTHING).
     So the structurally-known boards are added unconditionally.

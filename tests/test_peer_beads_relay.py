@@ -864,67 +864,16 @@ def test_removing_a_workspace_drops_its_board_settings(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# the one-time `claunch-default` backfill (step 4, D6=A)
+# the one-time `claunch-default` backfill is gone (claunch-58gv7)
 # --------------------------------------------------------------------------- #
-def test_the_backfill_enables_the_default_board_once():
-    """The board that was already going out keeps going out — and only once.
-
-    Before the gate, ``routes()`` served ``beads.boards`` overrides, so the
-    board actually leaving this daemon was ``claunch-default``. Turning the
-    gate off without this would cut the one live route; running this twice
-    would undo an operator who switched it off afterwards.
-    """
+def test_nothing_adds_the_retired_board_to_a_relay_any_more():
+    """The backfill (claunch-6hhbz.2, D6=A) put ``claunch-default`` on every
+    writable relay once. The board is retired, so the pass is gone: a fresh
+    machine's relay hands out nothing it was not told to."""
+    assert not hasattr(store, "migrate_default_board_allow")
     store.add_relay("relay1", url="wss://relay.example/", name="host")
+    store.migrate_inbox_allow()
     assert store.allow_boards("relay1") == []
-
-    first = store.migrate_default_board_allow()
-    assert first["ran"] is True
-    assert first["enabled"] == ["relay1"]
-    assert first["skipped"] == []
-    assert store.allow_boards("relay1") == [beads_db.DEFAULT_BOARD]
-
-    # The operator turns it back off...
-    store.set_allow_boards("relay1", [])
-    # ...and a restart must NOT turn it on again.
-    second = store.migrate_default_board_allow()
-    assert second["ran"] is False
-    assert store.allow_boards("relay1") == []
-    # The marker is a non-empty value in the file, NOT the empty/none default:
-    # a YAML ``null`` reads back as None and a bare equality check would
-    # disagree with it, re-running the pass.
-    assert str(store.daemon_config().get("beads_allow_migrated") or "").strip()
-
-
-def test_the_backfill_records_a_relay_with_no_row(monkeypatch):
-    """D6=A's whole obligation: skip it, and SAY so.
-
-    An environment-only uplink has no config row, so there is nowhere to put
-    ``allow_boards``. Widening the storage for that shape was refused (D6),
-    which leaves exactly one duty — the operator must be able to find out
-    which relay is out of the feature. The result carries
-    ``skipped: [{relay, reason: "no_row"}]``.
-    """
-    store.add_relay("relay1", url="wss://relay.example/", name="host")
-    # An environment-declared uplink is one ``relays_config`` reports and the
-    # FILE has no row for. Standing one up here would need a live pool, so
-    # the read is widened to two — the same mismatch the environment case
-    # produces.
-    real = store.relays_config
-
-    def both(doc=None):
-        return real(doc) + [{
-            "id": "from-env", "url": "wss://env.example/", "name": "env",
-            "allow_boards": [],
-        }]
-
-    monkeypatch.setattr(store, "relays_config", both)
-    result = store.migrate_default_board_allow()
-
-    assert result["ran"] is True
-    assert result["enabled"] == ["relay1"]
-    assert result["skipped"] == [{"relay": "from-env", "reason": "no_row"}]
-    # And nothing was written for the row that does not exist.
-    assert store.allow_boards("from-env") == []
 
 
 # --------------------------------------------------------------------------- #
@@ -933,21 +882,23 @@ def test_the_backfill_records_a_relay_with_no_row(monkeypatch):
 def test_the_listing_carries_a_remote_board_and_its_host():
     """A board the fleet draws and the settings page did not.
 
-    ``stray`` is neither ``claunch-default`` nor a registered workspace, so
+    ``stray`` is neither a listed board nor a registered workspace, so
     before this the only surface that knew about it was
     ``Board._group_by_root`` — which reads ``beads.remote`` directly. A gate
     an operator cannot see a board on is a gate they cannot turn on for it.
     """
     beads_db.set_remote("stray", "wsl-host")
-    # A fallback root makes the DEFAULT board row exist at all (it is derived
-    # from one while the setting is unpinned).
-    rows = {row["board"]: row for row in beads_db.listing(Path("/tmp/root"))}
+    # A pinned inbox is the local row here (no workspace is registered).
+    (beads_db.inbox_root() / ".beads").mkdir(parents=True)
+    beads_db.set_db(beads_db.INBOX_BOARD,
+                    str(beads_db.inbox_root() / ".beads" / "beads.db"))
+    rows = {row["board"]: row for row in beads_db.listing(None)}
     assert "stray" in rows
     assert rows["stray"]["transport"] == "remote"
     assert rows["stray"]["host"] == "wsl-host"
     # A local board carries the other value, and the field is on every row so
     # the card has one shape to render.
-    default_row = rows[beads_db.DEFAULT_BOARD]
+    default_row = rows[beads_db.INBOX_BOARD]
     assert default_row["transport"] == "local"
     assert default_row["host"] == ""
 
@@ -2242,14 +2193,14 @@ def test_the_inbox_migration_moves_the_old_allow_entry_to_claunch():
     split silently cuts a route nobody asked to cut.
     """
     store.add_relay("relay1", url="wss://relay.example/", name="host")
-    store.set_allow_boards("relay1", [beads_db.DEFAULT_BOARD, "other"])
+    store.set_allow_boards("relay1", [beads_db.RETIRED_DEFAULT_BOARD, "other"])
 
     result = store.migrate_inbox_allow()
     assert result["ran"] is True
     assert result["moved"] == ["relay1"]
     boards = store.allow_boards("relay1")
     assert store.DEFAULT_BOARD_TARGET in boards
-    assert beads_db.DEFAULT_BOARD not in boards, (
+    assert beads_db.RETIRED_DEFAULT_BOARD not in boards, (
         "the old name still hands out a board that is now local only")
     assert "other" in boards, "the move dropped a board it did not own"
     # `inbox` is NEVER added by the migration.
@@ -2269,7 +2220,7 @@ def test_a_relay_that_never_had_the_old_board_gains_nothing():
 def test_the_inbox_migration_runs_once():
     """An entry the operator removed afterwards stays removed."""
     store.add_relay("relay1", url="wss://relay.example/", name="host")
-    store.set_allow_boards("relay1", [beads_db.DEFAULT_BOARD])
+    store.set_allow_boards("relay1", [beads_db.RETIRED_DEFAULT_BOARD])
     store.migrate_inbox_allow()
     store.set_allow_boards("relay1", [])
 
@@ -2418,14 +2369,14 @@ def test_a_skipped_relay_is_not_marked_done(monkeypatch):
     stays away until a run has nothing to skip.
     """
     store.add_relay("relay1", url="wss://relay.example/", name="host")
-    store.set_allow_boards("relay1", [beads_db.DEFAULT_BOARD])
+    store.set_allow_boards("relay1", [beads_db.RETIRED_DEFAULT_BOARD])
 
     real = store.relays_config
 
     def both(doc=None):
         return real(doc) + [{
             "id": "from-env", "url": "wss://env.example/", "name": "env",
-            "allow_boards": [beads_db.DEFAULT_BOARD],
+            "allow_boards": [beads_db.RETIRED_DEFAULT_BOARD],
         }]
 
     monkeypatch.setattr(store, "relays_config", both)

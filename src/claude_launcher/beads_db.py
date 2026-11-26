@@ -25,11 +25,14 @@ setting:
     in ``.db`` and must have an existing parent directory is checked before
     it is stored (:func:`check_path`).
 
-:data:`DEFAULT_BOARD` is the board for a directory that belongs to no
-registered workspace. Its database is pinned into the same setting on first
-run (:func:`ensure_default`), to the board the daemon was already using, so
-every issue filed before workspaces had boards of their own stays exactly
-where it is and reads as that board's.
+:data:`RETIRED_DEFAULT_BOARD` (``claunch-default``) was once the board of a
+directory that belongs to no registered workspace, pinned at daemon startup.
+It is retired (claunch-58gv7): a directory no workspace and no checkout
+claims has no board, and the repository-external board is
+:data:`INBOX_BOARD`, reached by name. The name survives only so the startup
+migration (:func:`retire_default_pin`) and the relay allow migration
+(:func:`claude_launcher.store.migrate_inbox_allow`) can find what older
+builds wrote under it.
 
 The registry is machine-local for the same reason ``workspaces`` is: the
 values are absolute paths, which mean nothing on another machine. It is
@@ -49,15 +52,16 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional
+from typing import Dict, List, Optional
 
 from . import store, workspaces
 
-#: The board a directory belongs to when no registered workspace claims it.
-#: A reserved *name*, not a workspace: a board of this name is looked up in
-#: this module's own section, so a workspace could carry the same name
-#: without the two entries being the same row.
-DEFAULT_BOARD = "claunch-default"
+#: The retired reserved board name (claunch-58gv7). Nothing resolves to it
+#: and nothing lists it; it is spelled here for the code that has to find
+#: what an older build stored under it: :func:`retire_default_pin`, the relay
+#: allow migration, and the serve reaper (an address record an older daemon
+#: wrote under this alias).
+RETIRED_DEFAULT_BOARD = "claunch-default"
 
 #: The board that is LOCAL ONLY: it exists to hold the machine's own notes and
 #: must never be handed to another machine (claunch-k4trz item 4, user
@@ -163,7 +167,7 @@ class BoardRef:
     db: str
     root: str
     #: The registered workspace this board belongs to, or ``""`` for
-    #: :data:`DEFAULT_BOARD` and for a plain repository board.
+    #: :data:`INBOX_BOARD` and for a plain repository board.
     workspace: str = ""
     #: The path came from ``beads.boards`` rather than from the default rule.
     configured: bool = False
@@ -592,93 +596,75 @@ def inbox_ref(doc: Optional[dict] = None) -> Optional[BoardRef]:
     )
 
 
-def default_ref(
-    fallback_root: Optional[Path] = None, doc: Optional[dict] = None
-) -> Optional[BoardRef]:
-    """The :data:`DEFAULT_BOARD` board, or ``None`` when there is none.
+def retire_default_pin() -> dict:
+    """Drop the pin an older build wrote for :data:`RETIRED_DEFAULT_BOARD`.
 
-    ``fallback_root`` is used only while the setting is unpinned; once
-    :func:`ensure_default` has run there is a stored path and the answer no
-    longer depends on which process is asking.
+    Older daemons pinned ``beads.boards.claunch-default`` on every start
+    (``ensure_default``), and the serve manager wrote
+    ``beads.bd_serve.claunch-default`` beside it. Nothing reads either key
+    now, but a pin pointing at a workspace's database is the same store under
+    a second name, and that alias is what left an unrecorded ``bd serve``
+    behind (claunch-i852j / claunch-sh7sv). The settings routes cannot remove
+    it -- they find a board by its listing row, and the retired name has
+    none -- so the removal is this one startup pass (user approval th-a81164
+    m-1bb849ea).
+
+    The pin is removed only when it names the SAME database as a registered
+    workspace's board (:func:`same_path`): then the issues on it are that
+    board's and nothing is lost. A pin naming any other path is a board
+    nobody else lists, so it is KEPT with its serve key and a warning, for a
+    person to decide. A serve key with no pin is dropped: it names a board
+    that does not exist.
+
+    Returns ``{"ran", "removed": [keys], "kept": {key: value}, "matched"}``.
+    ``ran`` is False when neither key is there, so later boots change
+    nothing.
     """
-    raw = configured(DEFAULT_BOARD, doc)
-    if raw:
-        db = Path(raw)
-        return BoardRef(
-            name=DEFAULT_BOARD, db=str(db), root=str(root_of_db(db)),
-            workspace="", configured=True,
-        )
-    if fallback_root is None:
-        return None
-    root = Path(fallback_root)
-    return BoardRef(
-        name=DEFAULT_BOARD, db=str(default_db_for(root)), root=str(root),
-        workspace="", configured=False,
-    )
+    import logging
 
-
-def source_checkout() -> Optional[Path]:
-    """The git checkout this package is imported from, or ``None``.
-
-    An editable install runs straight out of a repository, and that
-    repository's board is the one the daemon has been filing into. An
-    installed wheel lives under ``site-packages``, which no ``.git`` encloses,
-    and answers ``None``.
-    """
-    here = Path(__file__).resolve().parent
-    for candidate in (here, *here.parents):
-        if (candidate / ".git").exists():
-            return candidate
-    return None
-
-
-def pick_default_root(candidates: Iterable[Optional[Path]]) -> Optional[Path]:
-    """The first candidate root that already holds a board database.
-
-    Pinning :data:`DEFAULT_BOARD` is meant to name a board that exists — the
-    one issues were already filed into. A candidate with no
-    ``.beads/beads.db`` is skipped rather than pinned, so a daemon started
-    from a directory that happens to be some other checkout does not name an
-    empty board as the home of everything filed so far.
-    """
-    for root in candidates:
-        if root is not None:
-            candidate = BoardRef(
-                name=Path(root).name, db=str(default_db_for(Path(root))),
-                root=str(root), workspace=str(root))
-            if candidate.exists():
-                return Path(root)
-    return None
-
-
-def ensure_default(root: Optional[Path]) -> Optional[str]:
-    """Pin :data:`DEFAULT_BOARD` to ``root``'s database if it is not set yet.
-
-    Called once at daemon startup with the board the daemon was already
-    using, so the issues filed before workspaces had boards of their own keep
-    reading as that board's without anything being copied or moved. Returns
-    the path that is now stored, or ``None`` when nothing could be pinned.
-    """
-    existing = configured(DEFAULT_BOARD)
-    if existing:
-        return existing
-    if root is None:
-        return None
-    db = str(default_db_for(Path(root)))
+    log = logging.getLogger(__name__)
+    name = RETIRED_DEFAULT_BOARD
+    doc = store.load()
+    pin = configured(name, doc)
+    serve = bd_serve_all(doc).get(name)
+    result = {"ran": False, "removed": [], "kept": {}, "matched": None}
+    if not pin and not serve:
+        return result
+    result["ran"] = True
+    if pin:
+        for ws in workspaces.list_all(doc):
+            if same_path(workspace_ref(ws, doc).db, pin):
+                result["matched"] = ws.name
+                break
+        if result["matched"] is None:
+            result["kept"][f"{BOARDS_KEY}.{name}"] = pin
+            if serve:
+                result["kept"][f"{BD_SERVE_KEY}.{name}"] = serve
+            log.warning(
+                "beads: kept the retired %r pin %s -- it names no registered "
+                "workspace's board, so removing it could orphan a board; "
+                "remove it by hand once its issues have a home", name, pin)
+            return result
 
     def _mutate(doc: dict) -> None:
         block = doc.get(SECTION)
         if not isinstance(block, dict):
-            block = {}
-            doc[SECTION] = block
-        boards = block.get(BOARDS_KEY)
-        if not isinstance(boards, dict):
-            boards = {}
-            block[BOARDS_KEY] = boards
-        boards.setdefault(DEFAULT_BOARD, db)
+            return
+        for key in (BOARDS_KEY, BD_SERVE_KEY):
+            rows = block.get(key)
+            if isinstance(rows, dict) and name in rows:
+                rows.pop(name, None)
+                result["removed"].append(f"{key}.{name}")
+                if not rows:
+                    block.pop(key, None)
+        if not block:
+            doc.pop(SECTION, None)
 
     store.update(_mutate)
-    return configured(DEFAULT_BOARD)
+    if result["removed"]:
+        log.info("beads: removed the retired %r keys %s (pin matched board %r)",
+                 name, ", ".join(result["removed"]), result["matched"])
+    return result
 
 
 def ref_for_root(
@@ -689,8 +675,7 @@ def ref_for_root(
     The inverse of the resolution in :func:`claude_launcher.cli_beads.resolve`,
     for the callers that already hold a root and need the database under it.
     The two must agree, so the rules are applied in the same order: a
-    registered workspace at exactly this path owns it, then
-    :data:`DEFAULT_BOARD` when its database sits here, then the plain
+    registered workspace at exactly this path owns it, then the plain
     repository rule.
     """
     if root is None:
@@ -700,9 +685,6 @@ def ref_for_root(
     for ws in workspaces.list_all(doc):
         if same_path(ws.path, str(root)):
             return workspace_ref(ws, doc)
-    fallback = default_ref(root, doc)
-    if fallback is not None and same_path(fallback.root, str(root)):
-        return fallback
     return plain_ref(root)
 
 
@@ -752,15 +734,20 @@ def prefix_for(name: str) -> str:
 # --------------------------------------------------------------------------- #
 def listing(fallback_root: Optional[Path] = None) -> List[dict]:
     """Every board the operator can point somewhere: one per registered
-    workspace, plus :data:`DEFAULT_BOARD`, plus every REMOTE declaration.
+    workspace, plus :data:`INBOX_BOARD` once it is pinned, plus every REMOTE
+    declaration.
 
     Each row carries the effective database, whether it came from a setting
     or from the default rule, whether the file is there, and the default the
     row would fall back to — so the page can offer "reset" without
     recomputing the rule in JavaScript. ``shared_with`` names the other
-    boards resolving to the same file, which is expected for
-    :data:`DEFAULT_BOARD` (it is pinned to a workspace's board) and a mistake
-    anywhere else.
+    boards resolving to the same file, which is always a mistake: two names
+    on one store are two serves on one ``.beads`` (claunch-i852j).
+
+    ``fallback_root`` is accepted and unused. It used to draw the retired
+    default board's row while that board was unpinned (claunch-58gv7); the
+    callers still hand over the root fixed at startup, and the parameter
+    stays so they do not have to change in the same step.
 
     ``transport`` is ``"local"`` or ``"remote"`` and ``host`` names the
     machine for a remote row (``beads.remote.<board>``). A remote board is a
@@ -775,16 +762,6 @@ def listing(fallback_root: Optional[Path] = None) -> List[dict]:
     doc = store.load()
     rows: List[dict] = []
     remote = _remote_section(doc)
-    default = default_ref(fallback_root, doc)
-    if default is not None:
-        rows.append({
-            **default.to_dict(),
-            "kind": "default",
-            "path": default.root,
-            "path_exists": Path(default.root).is_dir(),
-            "default_db": str(default_db_for(Path(default.root))),
-            "suggestions": suggestions(Path(default.root)),
-        })
     for ws in workspaces.list_all(doc):
         ref = workspace_ref(ws, doc)
         rows.append({

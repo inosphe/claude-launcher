@@ -164,10 +164,11 @@ def test_owning_finds_nothing_outside_every_workspace(home, tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# the reserved board name (claunch-6hhbz.2 defect 4)
+# the reserved board name (claunch-6hhbz.2 defect 4; inbox since claunch-58gv7)
 # --------------------------------------------------------------------------- #
-def test_the_default_board_name_is_not_a_workspace_name(home, tmp_path):
-    """``claunch-default`` is a reserved BOARD name, not a workspace.
+def test_the_inbox_board_name_is_not_a_workspace_name(home, tmp_path):
+    """``inbox`` is a reserved BOARD name, not a workspace (it took the
+    reservation over from the retired ``claunch-default``).
 
     ``listing()`` tells the two apart by ``kind`` and draws two rows, but
     ``/peer/beads/{board}`` takes ONE name — with the route widened past the
@@ -179,12 +180,12 @@ def test_the_default_board_name_is_not_a_workspace_name(home, tmp_path):
     d = tmp_path / "proj"
     d.mkdir()
     with pytest.raises(workspaces.WorkspaceError):
-        workspaces.add(str(d), name=beads_db.DEFAULT_BOARD)
-    assert workspaces.find(beads_db.DEFAULT_BOARD) is None
+        workspaces.add(str(d), name=beads_db.INBOX_BOARD)
+    assert workspaces.find(beads_db.INBOX_BOARD) is None
 
     # A name that merely contains it is fine.
-    workspaces.add(str(d), name=f"{beads_db.DEFAULT_BOARD}-2")
-    assert workspaces.find(f"{beads_db.DEFAULT_BOARD}-2") is not None
+    workspaces.add(str(d), name=f"{beads_db.INBOX_BOARD}-2")
+    assert workspaces.find(f"{beads_db.INBOX_BOARD}-2") is not None
 
 
 def test_a_directory_named_after_the_reserved_board_gets_a_suffix(home, tmp_path):
@@ -192,26 +193,25 @@ def test_a_directory_named_after_the_reserved_board_gets_a_suffix(home, tmp_path
 
     ``add`` calls ``check_name`` only for a name the CALLER supplied. Without
     ``--name`` it derives one from the directory's basename, so a directory
-    merely named ``claunch-default`` registered a workspace under the reserved
-    board name — measured on the reviewed tip: ``ADDED: claunch-default``.
-    ``listing()`` then drew two rows with one name and
-    ``route_for('claunch-default')`` answered for the default board, not the
-    workspace's.
+    merely named after the reserved board registered a workspace under that
+    name — measured on the reviewed tip for the retired ``claunch-default``:
+    ``ADDED: claunch-default``. ``listing()`` then drew two rows with one name
+    and ``route_for`` answered for the reserved board, not the workspace's.
 
     The directory is not at fault and must stay registrable, so this is the
     same numeric suffix a name clash earns, not a refusal.
     """
     from claude_launcher import beads_db
 
-    d = tmp_path / beads_db.DEFAULT_BOARD
+    d = tmp_path / beads_db.INBOX_BOARD
     d.mkdir()
     ws = workspaces.add(str(d))
-    assert ws.name == f"{beads_db.DEFAULT_BOARD}-2", ws.name
+    assert ws.name == f"{beads_db.INBOX_BOARD}-2", ws.name
     assert ws.path == workspaces.normalize_path(str(d))
-    # And no WORKSPACE row carries the reserved name any more (a default row
-    # needs a pinned root, so this checks the axis the leak was on).
+    # And no WORKSPACE row carries the reserved name (an inbox row needs a
+    # pin, so this checks the axis the leak was on).
     named = [
-        r for r in beads_db.listing(None) if r["board"] == beads_db.DEFAULT_BOARD
+        r for r in beads_db.listing(None) if r["board"] == beads_db.INBOX_BOARD
     ]
     assert [r["kind"] for r in named if r["kind"] == "workspace"] == [], [
         (r["kind"], r["root"]) for r in named
@@ -229,9 +229,19 @@ def test_an_existing_entry_carrying_the_reserved_name_is_left_alone(home, tmp_pa
 
     d = tmp_path / "proj"
     d.mkdir()
-    store.save({"workspaces": {beads_db.DEFAULT_BOARD: str(d)}})
-    found = workspaces.find(beads_db.DEFAULT_BOARD)
+    store.save({"workspaces": {beads_db.INBOX_BOARD: str(d)}})
+    found = workspaces.find(beads_db.INBOX_BOARD)
     assert found is not None
     # Re-adding the SAME directory by that name is a no-op, not a refusal.
-    again = workspaces.add(str(d), name=beads_db.DEFAULT_BOARD)
-    assert again.name == beads_db.DEFAULT_BOARD
+    again = workspaces.add(str(d), name=beads_db.INBOX_BOARD)
+    assert again.name == beads_db.INBOX_BOARD
+
+
+def test_the_retired_default_name_is_an_ordinary_workspace_name(home, tmp_path):
+    """``claunch-default`` names no board now (claunch-58gv7), so nothing
+    stops a directory from registering under it."""
+    from claude_launcher import beads_db
+
+    d = tmp_path / beads_db.RETIRED_DEFAULT_BOARD
+    d.mkdir()
+    assert workspaces.add(str(d)).name == beads_db.RETIRED_DEFAULT_BOARD

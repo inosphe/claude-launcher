@@ -706,7 +706,7 @@ def board_of(from_dir: Path) -> Optional[Path]:
       going to succeed -- the same defect as asking about the whole machine,
       one layer down. The walk is over ``(here, *here.parents)``, the idiom
       this repository already uses for the same question
-      (``beads_db.source_checkout``, ``cli_cflow``, ``cli_report``).
+      (``cli_cflow``, ``cli_report``).
     * ``resolve`` answers ``None`` for a directory that is neither a
       registered workspace nor inside a git repository that holds a board,
       and ``bd`` would still find a board above it. So the walk runs as a

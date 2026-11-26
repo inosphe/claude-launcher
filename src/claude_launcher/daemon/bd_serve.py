@@ -692,8 +692,8 @@ class ServeManager:
         #: pause must not lose the one fact resume needs.
         self._paused: Dict[str, Path] = {}
         #: alias board -> the board whose serve it shares. Two registry names
-        #: can point at ONE ``.beads`` directory (``claunch`` and
-        #: ``claunch-default`` on this machine), and that directory has ONE
+        #: can point at ONE ``.beads`` directory (``claunch`` and the retired
+        #: ``claunch-default`` were the case, claunch-58gv7), and that directory has ONE
         #: address file. Spawning a second serve for the alias overwrote the
         #: first one's record, so the first serve had no record anywhere and
         #: a SIGKILLed daemon left it behind for good (claunch-i852j: pid
@@ -1681,8 +1681,8 @@ def reap_orphans(
         log.warning("bd serve: cannot read the board registry to reap: %s", exc)
         return reaped
     # One address file per DIRECTORY, whatever the registry calls it: two
-    # names on one ``.beads`` (claunch / claunch-default) are one record, and
-    # the record may name either of them (claunch-i852j).
+    # names on one ``.beads`` are one record, and the record may name either
+    # of them (claunch-i852j).
     dirs: Dict[str, dict] = {}
     for row in rows:
         db = row.get("db")
@@ -1692,6 +1692,13 @@ def reap_orphans(
         key = _resolved(beads_dir)
         entry = dirs.setdefault(key, {"dir": beads_dir, "boards": set()})
         entry["boards"].add(str(row.get("board") or ""))
+        # The retired alias (claunch-58gv7). An older daemon could have written
+        # this directory's record under ``claunch-default`` while that name was
+        # pinned to the same store; the listing no longer has a row for it, so
+        # without this the record would be refused as another board's and a
+        # SIGKILLed daemon's serve would never be reaped. The identity checks
+        # below (group, start time, command line, cwd) still decide.
+        entry["boards"].add(beads_db.RETIRED_DEFAULT_BOARD)
     for key in sorted(dirs):
         beads_dir = dirs[key]["dir"]
         boards = dirs[key]["boards"]

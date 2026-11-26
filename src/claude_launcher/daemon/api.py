@@ -677,13 +677,13 @@ _UNSET = _Unset()
 
 
 def board_root_default() -> Optional[Path]:
-    """The root the board list draws ``claunch-default`` from, or ``None``.
+    """The daemon's own repository root, or ``None``.
 
-    ``None`` is an answer, not a failure: it is what
-    :func:`claude_launcher.cli_beads.repo_root` says for a directory no git
-    repository and no registered workspace claims, and
-    :func:`claude_launcher.beads_db.default_ref` then draws no row — there
-    is nowhere for that board to be. ``build_app`` calls this once and stores
+    The board list once drew the retired ``claunch-default`` row from it
+    (claunch-58gv7); it is still handed to :func:`beads_db.listing` and the
+    serve bootstrap, which accept it unused. ``None`` is an answer, not a
+    failure: it is what :func:`claude_launcher.cli_beads.repo_root` says for
+    a directory no git repository claims. ``build_app`` calls this once and stores
     the answer in ``app["beads_board_root"]``; nothing on a request path calls
     it again (claunch-6d3ih).
 
@@ -922,16 +922,10 @@ def build_app(
     # remote board -- ``None`` makes every such board answer "no relay link",
     # which is what the operator would see on a daemon with no mesh at all.
     board.bind_remote(getattr(app["mesh"], "peer_http_json", None))
-    # The root the board list draws ``claunch-default`` from while it is
-    # unpinned (claunch-6d3ih). Computed **once**, here, so every reader of
-    # the list agrees on it and none of them asks the process's directory at
-    # request time: the three Settings routes used to each call
-    # ``repo_root(os.getcwd())``, and a ``None`` from any of them dropped the
-    # row that reset and Create need. ``None`` is still the answer outside a
-    # repository, where there is no root to name; the row is then absent by
-    # design (beads_db.default_ref). It is *not* the pin: see
-    # ``beads_db.pick_default_root``, which requires a database that already
-    # exists and is left alone by this value.
+    # The daemon's repository root, computed **once** here (claunch-6d3ih) so
+    # no reader of the board list asks the process's directory at request
+    # time. It drew the retired ``claunch-default`` row while that board
+    # existed (claunch-58gv7); nothing reads it for a row now.
     app["beads_board_root"] = (
         board_root_default() if beads_board_root is _UNSET else beads_board_root
     )
@@ -971,33 +965,12 @@ def build_app(
     persist = getattr(manager, "persist", None)
     if persist is not None:
         board.swept_hooks.append(persist)
-    # The reserved default board. Pinned once, to the board this daemon was
-    # already using, so every issue filed before workspaces had boards of
-    # their own keeps reading as that one's -- nothing is copied and nothing
-    # moves. Afterwards it is an ordinary setting on the Settings page like
-    # any other board's.
-    #
-    # Two candidates, because the daemon's working directory alone is not
-    # enough: a daemon launched from the home directory has no checkout
-    # there, and pinned nothing at all. The checkout this code runs from is
-    # the second answer -- in an editable install it is the repository whose
-    # board every session was filing into. It goes through repo_root like the
-    # first, so a daemon running out of a linked worktree names the main
-    # checkout's board (a worktree holds no database of its own). Only a root
-    # that already holds a database is pinned.
-    try:
-        source = beads_db.source_checkout()
-        beads_db.ensure_default(beads_db.pick_default_root([
-            cli_beads.repo_root(os.getcwd()),
-            cli_beads.repo_root(str(source)) if source is not None else None,
-        ]))
-    except Exception:  # an unwritable config must not stop the daemon
-        log.exception("beads: could not pin the %s board", beads_db.DEFAULT_BOARD)
-    # The one-time `claunch-default` allow_boards backfill (claunch-6hhbz.2,
-    # D6=A) used to run here. It is in `daemon/__main__.py`'s startup now:
-    # `build_app` is called by every test, and a migration that writes the
-    # operator's config must not fire from a test harness. See
-    # `store.migrate_default_board_allow` and `_migrate_beads_allow` there.
+    # The retired default board (claunch-58gv7) used to be pinned here on
+    # every start (``ensure_default``). Nothing pins it now; the pin an older
+    # build left is removed once by ``beads_db.retire_default_pin`` in
+    # ``daemon/__main__.py`` -- not here, because ``build_app`` is what every
+    # test calls and a migration may not write the operator's config from a
+    # harness.
     # Pending merge/handoff requests (daemon/handoff.py): one per daemon, and
     # runtime-only like the board's wind-downs. An exit of any kind makes a
     # pending request on that session moot, so it rides the same hook.
@@ -21706,7 +21679,6 @@ async def h_beads_connection(request: web.Request) -> web.Response:
     value = got["value"] or {}
     answer = {
         "boards": value.get("boards") or [],
-        "default_board": value.get("default_board", beads_db.DEFAULT_BOARD),
         "available": value.get("available", request.app["beads"].available()),
         "serve": value.get("serve") or _beads_serve_shell(),
         "relays": value.get("relays") or [],
@@ -21764,7 +21736,6 @@ async def _compute_beads_connection(app) -> dict:
 
     return {
         "boards": rows,
-        "default_board": beads_db.DEFAULT_BOARD,
         "available": board.available(),
         "serve": _beads_serve_block(app, rows),
         "relays": _beads_gate_rows(app),
@@ -21837,7 +21808,7 @@ def _beads_serve_block(app, rows) -> dict:
     """
     serve = _beads_serve_shell()
     try:
-        serve["ready"] = bool(beads_relay_ready())
+        serve["ready"] = bool(beads_relay_ready(rows))
     except Exception:      # noqa: BLE001 -- Unsupported on the whole hop
         serve["ready"] = False
     # Per-board residency (claunch-wjty1). ADDED under the same ``serve``
@@ -22015,7 +21986,7 @@ async def h_beads_serve_set(request: web.Request) -> web.Response:
         return json_error(
             404,
             f"no board named {name!r} — boards are the registered workspaces "
-            f"plus {beads_db.DEFAULT_BOARD!r}",
+            "and the listed repository-external boards",
         )
     body = await _json_body(request)
     manager = _beads_serve_manager(request.app)
@@ -22086,7 +22057,7 @@ async def h_beads_serve_restart(request: web.Request) -> web.Response:
         return json_error(
             404,
             f"no board named {name!r} — boards are the registered workspaces "
-            f"plus {beads_db.DEFAULT_BOARD!r}",
+            "and the listed repository-external boards",
         )
     manager = _beads_serve_manager(request.app)
     ref = _beads_row_ref(row)
@@ -22145,20 +22116,27 @@ def beads_relay_serve_addr() -> str:
     return f"{host}:{port}"
 
 
-def beads_relay_ready() -> bool:
+def beads_relay_ready(rows=None) -> bool:
     """Whether this host's own ``bd serve`` answers right now.
 
     Asked ONLY when the tab asks for the connection view, so a loopback HTTP
     call does not run on the polling board view.
+
+    The dial goes to the address the environment configures (D3), on behalf
+    of the first LOCAL board in ``rows`` (the connection answer's own rows,
+    or the listing when none are given). It used to go on behalf of the
+    retired ``claunch-default`` pin, which made the answer ``False`` on every
+    machine without that pin (claunch-58gv7).
     """
     from . import beads_relay
 
-    db = beads_db.configured(beads_db.DEFAULT_BOARD)
-    if not db:
-        return False
-    return beads_relay.BoardRoute(
-        board=beads_db.DEFAULT_BOARD, db=db
-    ).ready()
+    if rows is None:
+        rows = beads_db.listing()
+    for row in rows:
+        if row.get("transport") == "remote" or not row.get("db"):
+            continue
+        return beads_relay.BoardRoute(board=row["board"], db=row["db"]).ready()
+    return False
 
 
 def _beads_gate_rows(app=None) -> list:
@@ -22172,13 +22150,13 @@ def _beads_gate_rows(app=None) -> list:
     third duty, and it was unreachable until this read model carried it
     (claunch-6hhbz.2 review ③). ``store.relays_config`` walks the file and an
     environment-only uplink has no file row by definition, so the very relay
-    ``store.migrate_default_board_allow`` RECORDS as skipped never appeared
+    ``store.migrate_inbox_allow`` RECORDS as skipped never appeared
     here; ``editable`` was the literal ``True`` and the tab's "declared by the
     environment" branch could never run. The list to merge is the live one
     (``RelaySettings.state``), which already reports these as
     ``environment_only``.
 
-    ``reason`` carries the same word the backfill wrote into its own record
+    ``reason`` carries the same word the migration writes into its own record
     (``"no_row"``), so the line the operator reads and the line in the log are
     the same fact said once.
     """
@@ -22275,7 +22253,7 @@ def _beads_remote_reason(board, name: str):
 async def h_beads_settings(request: web.Request) -> web.Response:
     """Which database every board is — the Settings page's Beads boards card.
 
-    One row per registered workspace plus ``claunch-default``, each carrying
+    One row per registered workspace plus a pinned ``inbox``, each carrying
     the database in effect, whether that path was set or derived, whether the
     file is there yet, and the default it would fall back to
     (:func:`claude_launcher.beads_db.listing`). ``suggestions`` lists the
@@ -22301,7 +22279,6 @@ async def h_beads_settings(request: web.Request) -> web.Response:
     value = got["value"] or {}
     return json_response({
         "boards": value.get("boards") or [],
-        "default_board": value.get("default_board", beads_db.DEFAULT_BOARD),
         "available": value.get("available", request.app["beads"].available()),
         "computed_at": got["computed_at"],
         "age": got["age"],
@@ -22330,7 +22307,6 @@ async def _compute_beads_settings(app) -> dict:
     await asyncio.gather(*(_beads_fill_row(board, r) for r in rows))
     return {
         "boards": rows,
-        "default_board": beads_db.DEFAULT_BOARD,
         "available": board.available(),
     }
 
@@ -22447,8 +22423,8 @@ async def h_beads_settings_set(request: web.Request) -> web.Response:
     passes but has no file yet is accepted — the board is created on first
     use, or now with the ``init`` route below.
 
-    404 for a name that is neither ``claunch-default`` nor a registered
-    workspace, 400 for a path that cannot be stored.
+    404 for a name that is not a listed board (a registered workspace or a
+    pinned ``inbox``), 400 for a path that cannot be stored.
 
     ``remote`` (claunch-6hhbz.2 step 4) declares the board hosted by a
     MACHINE — a relay backend name — and ``null``/``""`` makes it local
@@ -22466,17 +22442,19 @@ async def h_beads_settings_set(request: web.Request) -> web.Response:
     touched here: the row's chip carries the ``beads_relay.REASONS`` value, and
     that chip is the only durable channel for this fact.
 
-    :data:`beads_db.DEFAULT_BOARD` is the ONE name this cannot point elsewhere
-    (claunch-jydvt ②): a ``remote`` naming a machine for it answers **400**.
-    Clearing it (``null``) is still allowed — that is how an operator undoes a
-    declaration stored by an older build.
+    A local-only board (:data:`beads_db.LOCAL_ONLY_BOARDS`, i.e. ``inbox``)
+    cannot be declared remote: a ``remote`` naming a machine for it answers
+    **400**. Clearing it (``null``) is still allowed. The retired
+    ``claunch-default`` held this refusal before (claunch-jydvt ②); the
+    board for directories outside every repository is ``inbox`` now
+    (claunch-58gv7).
     """
     name = request.match_info["board"]
     if await _beads_board_row(request, name) is None:
         return json_error(
             404,
             f"no board named {name!r} — boards are the registered workspaces "
-            f"plus {beads_db.DEFAULT_BOARD!r}",
+            "and the listed repository-external boards",
         )
     body = await _json_body(request)
     if "remote" in body:
@@ -22511,26 +22489,24 @@ async def _beads_set_remote(
     the part with the three-way outcome, and reading it beside the path branch
     hides which refusal belongs to which.
 
-    :data:`beads_db.DEFAULT_BOARD` cannot be declared remote (claunch-jydvt
-    ②). It is the board of a directory that belongs to no workspace, and
-    ``daemon.beads.Board._group_by_root`` places every remote board under the
-    directory its local board would have — a default board has that directory
-    by definition on whichever machine is asking, so "hosted elsewhere" is a
-    statement about a board that has no single home to move. Measured before
-    this arm: ``PUT /api/beads/settings/claunch-default {"remote":
-    "wsl-host"}`` answered **200** and wrote the entry. The tab hid the input
-    (``app.js``'s ``b.kind !== "default"``), and a hidden input is not a
-    contract — the TEST-SUITE-side caller and any curl reach the route.
+    A local-only board (``inbox``) cannot be declared remote. It holds this
+    machine's own notes and is never handed to another machine
+    (claunch-k4trz item 4), so "hosted elsewhere" contradicts what it is.
+    The retired ``claunch-default`` carried the same refusal for its own
+    reason (claunch-jydvt ②: measured, ``PUT /api/beads/settings/
+    claunch-default {"remote": "wsl-host"}`` answered **200** and wrote the
+    entry while the tab hid the input). A hidden input is not a contract, so
+    the refusal is here, not in ``app.js``.
     """
     if raw is not None and not isinstance(raw, str):
         return json_error(400, "'remote' must be a machine name, or null")
     machine = str(raw or "").strip()
-    if machine and name == beads_db.DEFAULT_BOARD:
+    if machine and name in beads_db.LOCAL_ONLY_BOARDS:
         return json_error(
             400,
-            f"{name!r} cannot be hosted by another machine — it is the board "
-            f"of whatever directory belongs to no workspace, and every "
-            f"machine has its own. Declare a workspace board remote instead.",
+            f"{name!r} cannot be hosted by another machine — it is this "
+            f"machine's local-only board, and every machine has its own. "
+            f"Declare a workspace board remote instead.",
         )
     verified = False
     if machine:
@@ -22618,7 +22594,7 @@ async def h_beads_settings_init(request: web.Request) -> web.Response:
         return json_error(
             404,
             f"no board named {name!r} — boards are the registered workspaces "
-            f"plus {beads_db.DEFAULT_BOARD!r}",
+            "and the listed repository-external boards",
         )
     board = request.app["beads"]
     # Built from the row rather than resolved again, so the board that is set

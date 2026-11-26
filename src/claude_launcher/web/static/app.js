@@ -39969,7 +39969,7 @@ function beadsLanePager(status, count, paging) {
 }
 
 /* A board's name. Boards are named after the workspace they belong to, plus
-   'claunch-default' for a directory in no registered workspace; a board
+   'inbox' for the local-only board outside every repository; a board
    resolved from a bare checkout falls back to that directory's name. The page
    used to print the directory itself, which read the same for every workspace
    once the fleet had settled on the daemon's own board. */
@@ -51911,10 +51911,9 @@ async function projectRemove(p) {
    (beads_db.check_path), so a refusal arrives before the round trip and the
    daemon still refuses what a stale page would have sent.
 
-   'claunch-default' is the row for a directory that belongs to no registered
-   workspace. It is pinned to the board this daemon was already using, which
-   is why every issue filed before workspaces had boards of their own reads as
-   that board's. */
+   There is no row for a directory that belongs to no registered workspace:
+   the 'claunch-default' board that held that place is retired (claunch-58gv7),
+   and such a directory has no board until it is registered. */
 let beadsBoardsCache = [];
 // False until the first answer (or failure) arrives. Before it, an empty
 // cache means "not asked yet", and saying "no board yet" then reads as the
@@ -51924,7 +51923,6 @@ let beadsBoardsError = "";
 let beadsBoardsNotice = "";
 let beadsBoardsBusy = "";      // the board name a write is in flight for
 let beadsBoardsDraft = {};     // board name -> what is typed in its field
-let beadsDefaultBoardName = "claunch-default";
 //: The daemon computes the board rows in the background (claunch-z0lu6), so
 //: an answer may say `computing` with no rows yet. Kept per answer so the
 //: card can say "calculating" instead of "no boards", and the poll below
@@ -51951,7 +51949,6 @@ async function refreshBeadsBoards() {
     if (!stamp.computing || (data.boards || []).length || !beadsBoardsLoaded) {
       beadsBoardsCache = data.boards || [];
     }
-    beadsDefaultBoardName = data.default_board || beadsDefaultBoardName;
     beadsBoardsError = data.error ? String(data.error) : "";
   } catch (err) {
     beadsBoardsError = String(err);
@@ -52043,12 +52040,9 @@ function beadsBoardsCard() {
     "yet, or now with Create, which also writes the policy.yaml and " +
     ".gitignore lines br 0.7 needs beside it (the same as 'claunch beads " +
     "init --workspace <name>'). A board made before those shows Set up, " +
-    "which adds them and leaves its database as it is. '" +
-    beadsDefaultBoardName + "' is the board " +
-    "the daemon was already using: it holds everything filed before " +
-    "workspaces had boards of their own, and a directory inside its " +
-    "checkout that no workspace claims files there. A directory outside " +
-    "every board files nowhere until it is registered."
+    "which adds them and leaves its database as it is. A directory in no " +
+    "workspace files on the board of the checkout it is in, if that " +
+    "checkout has one, and nowhere otherwise until it is registered."
   ));
   if (beadsBoardsError) card.appendChild(el("p", "error", beadsBoardsError));
   if (beadsBoardsNotice) card.appendChild(el("p", "wf-note", beadsBoardsNotice));
@@ -52073,12 +52067,7 @@ function beadsBoardSettingsRow(b) {
   const row = el("div", "beads-board-row");
   const head = el("div", "beads-board-row-head");
   head.appendChild(el("span", "ws-name", b.board));
-  if (b.kind === "default") {
-    const badge = el("span", "badge idle", "default board");
-    badge.title = "the board issues were filed on before workspaces had " +
-      "boards of their own";
-    head.appendChild(badge);
-  } else if (b.kind === "inbox") {
+  if (b.kind === "inbox") {
     // claunch-k4trz item 4: this board is outside every repository and is
     // never handed to another machine, so the two things an operator needs
     // to know are on the row rather than inferred from its path.
@@ -52380,7 +52369,7 @@ function scheduleBeadsConnPoll() {
 function beadsConnectionPanel(view) {
   view.appendChild(el(
     "p", "wf-note",
-    tx("settings.beadsConnectionPanel.intro", { board: beadsDefaultBoardName })
+    tx("settings.beadsConnectionPanel.intro")
   ));
   if (beadsConnError) view.appendChild(el("p", "error", beadsConnError));
   const stampLine = beadsStampLine(beadsConnStamp);
@@ -52420,7 +52409,7 @@ function beadsConnectionPanel(view) {
    worth looking at is one whose answer differs from "local, default path,
    no problem": a set path, a remote host, or an error. */
 function beadsBoardIsNotable(b) {
-  return b.kind === "default" || b.configured || b.transport === "remote"
+  return b.configured || b.transport === "remote"
     || b.kind === "inbox"
     || !!b.error || b.path_exists === false || !!b.host_duplicate;
 }

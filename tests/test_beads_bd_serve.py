@@ -584,6 +584,41 @@ def test_bootstrap_drops_the_stored_entry_of_a_board_that_is_not_server_mode(
     assert stored == {}, f"the leftover entry survived: {stored}"
 
 
+def test_bootstrap_starts_one_serve_when_an_old_default_pin_aliases_the_board(
+        tmp_path, monkeypatch):
+    """The transition (claunch-58gv7): the config still carries the retired
+    ``claunch-default`` pin on the workspace's own store and its serve key,
+    because the startup pass has not run (or was refused). Bootstrap serves
+    the workspace board once and nothing under the retired name -- one serve
+    per ``.beads`` -- and leaves the retired keys for that pass."""
+    from claude_launcher import beads_db, store, workspaces
+
+    root = tmp_path / "trees" / "claunch"
+    (root / ".beads").mkdir(parents=True)
+    (root / ".beads" / "metadata.json").write_text(
+        json.dumps({"dolt_mode": "server"}), encoding="utf-8")
+    (root / ".beads" / "config.yaml").write_text(
+        "dolt:\n  shared-server: true\n", encoding="utf-8")
+    monkeypatch.setattr(workspaces, "list_all", lambda doc=None: [
+        workspaces.Workspace(name="claunch", path=str(root))])
+    retired = beads_db.RETIRED_DEFAULT_BOARD
+    doc = {"beads": {
+        "boards": {retired: str(root / ".beads" / "beads.db")},
+        "bd_serve": {retired: "http://127.0.0.1:1"}}}
+    monkeypatch.setattr(store, "load", lambda: doc)
+    monkeypatch.setattr(bd_serve, "dial_ready", lambda url, timeout=2.0: False)
+    started = []
+
+    class Recorder(bd_serve.ServeManager):
+        def start(self, board, ref):
+            started.append(board)
+            return bd_serve.ServeState(
+                board=board, state="running", url="http://127.0.0.1:46000")
+
+    bd_serve.bootstrap(Recorder(spawn=lambda *a: None, dial=lambda _u: True))
+    assert started == ["claunch"]
+
+
 def test_bootstrap_keeps_an_operators_own_serve_on_a_non_server_board(
         tmp_path, monkeypatch):
     """D3: the operator runs the serve; the daemon must not drop the address.

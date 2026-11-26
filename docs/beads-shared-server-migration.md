@@ -483,14 +483,19 @@ claunch beads migrate <board> --execute
 막힌다. 설정 화면은 그 상자를 비활성으로 그린다.
 
 `claunch-default` 의 relay allow 항목은 한 번 `claunch` 로 옮겨진다
-(`store.migrate_inbox_allow`) — 오늘 새어 나가던 보드가 `claunch` 이고,
+(`store.migrate_inbox_allow`, 이름은 `beads_db.RETIRED_DEFAULT_BOARD`) — 오늘 새어 나가던 보드가 `claunch` 이고,
 그 보드의 이슈가 거기 남기 때문이다. 옮길 수 없는 relay(환경 변수로만 선언된
 행)가 있으면 그 실행은 「이미 함」 표시를 남기지 않는다 — 표시를 남기면 그
 skip 이 영구 구멍이 된다.
 
-`beads.boards.claunch-default` 핀은 **그대로 둔다.** 이 머신에서는 그 핀이
-이미 `claunch` 와 같은 스토어를 가리키므로, 핀을 떼는 것은 보드 주소
-이전이고 실보드 이관은 사람 승인 없이 하지 않는다.
+`claunch-default` 는 은퇴했다(claunch-58gv7). 데몬은 더 이상 그 핀을 만들지
+않는다(`ensure_default` 삭제). 보드 목록에도 그 행이 없다. 어느 워크스페이스·저장소에도
+속하지 않는 디렉터리는 보드가 없다. `inbox` 는 위치로 해석되는 기본값이 아니고, 이름으로
+쓰는 보드다. 남은 핀은 은퇴 뒤 첫 기동에서 한 번 지운다(`beads_db.retire_default_pin`,
+사용자 승인 th-a81164 m-1bb849ea). 지우는 키는 `beads.boards.claunch-default` 와
+`beads.bd_serve.claunch-default` 이다. 핀이 등록 워크스페이스 보드와 같은 DB 를
+가리킬 때만 지운다. 다른 경로를 가리키면 보존하고 경고 로그를 남긴다. 설정 API 로는
+뗄 수 없다 — 행이 없는 이름은 404 다.
 
 ## 4. 옛 규칙 문면 대조표
 

@@ -82,7 +82,6 @@ const ctx = {
   BEADS_CONN_POLL_MS: 1500,
   beadsBoardsError: "",
   beadsBoardsStamp: null,
-  beadsDefaultBoardName: "claunch-default",
   renderWorkspaces: () => {},
   // The cards this harness does not measure.
   beadsServeCard: () => el("section", "serve"),
