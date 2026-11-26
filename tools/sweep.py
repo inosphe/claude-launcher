@@ -1627,9 +1627,12 @@ def cmd_run(args) -> int:
     _say(output)
 
     summary = ", ".join(f"{v} {k}" for k, v in sorted(counts.items())) or "no counts"
+    # A green receipt may count failures the pool's baseline took out of its
+    # verdict; say so beside the counts (claunch-i5bqz.14).
+    note = known_failures_note(receipt)
     print(
         f"receipt: {dest}\n  {summary} in {receipt['seconds']}s, "
-        f"exit {receipt['exit_code']}"
+        f"exit {receipt['exit_code']}" + (f"\n  {note}" if note else "")
     )
     return 0 if receipt["exit_code"] == 0 else 1
 
@@ -1871,9 +1874,12 @@ def cmd_check(args) -> int:
         print(f"WARNING: {receipt['output_error']}", file=sys.stderr)
     if receipt.get("stream_error"):
         print(f"WARNING: {receipt['stream_error']}", file=sys.stderr)
+    note = known_failures_note(receipt)
     print(
         f"sweep of {args.branch} tip {commit[:12]} green: {summary} "
-        f"in {receipt.get('seconds')}s\ncommand: {receipt.get('command')}\n"
+        f"in {receipt.get('seconds')}s"
+        + (f"\n  {note}" if note else "")
+        + f"\ncommand: {receipt.get('command')}\n"
         f"swept by {receipt.get('session')} at {receipt.get('finished_at')}"
         f"{via}"
     )
@@ -1897,8 +1903,10 @@ def cmd_assemble(args) -> int:
         return CANNOT_TELL
     summary = ", ".join(f"{v} {k}" for k, v in sorted(receipt["counts"].items())) or "no counts"
     missing = receipt.get("incomplete")
+    note = known_failures_note(receipt)
     print(f"receipt: {dest}\n  {summary} from {args.shards} shard(s)"
-          + (f"; shards never run: {missing}" if missing else ""))
+          + (f"; shards never run: {missing}" if missing else "")
+          + (f"\n  {note}" if note else ""))
     return 0 if is_green(receipt) else 1
 
 
