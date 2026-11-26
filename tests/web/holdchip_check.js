@@ -95,16 +95,20 @@ async function api(url, opts) {
 let renderTermQueuedCalls = [];
 function renderTermQueued(q) { renderTermQueuedCalls.push(q); }
 function refreshTermQueued() {}
+const tileQueued = new Map();
+let headerRefreshes = 0;
+const globalThis = { CanvasPage: { refreshHeaders: () => { headerRefreshes++; } } };
 `;
 
 const ctx = {};
 new Function(
   "exports", "$", "el",
   stubs
-  + slice("holdChipText") + slice("renderHoldChip") + slice("chipTitle")
+  + slice("holdChipText") + slice("renderHoldChip") + slice("paintHoldChip") + slice("chipTitle")
   + slice("toggleHold") + `
 Object.assign(exports, {
-  holdChipText, renderHoldChip, chipTitle, toggleHold,
+  holdChipText, renderHoldChip, paintHoldChip, chipTitle, toggleHold,
+  tileQueued: () => tileQueued, headerRefreshes: () => headerRefreshes,
   setPage: (p) => { currentPage = p; },
   posted: () => posted,
   setHoldReply: (r) => { holdReply = r; },
@@ -222,6 +226,32 @@ check("a live chip's tooltip offers HOLD, for the hands-off case",
   ctx.renderHoldChip(Q("settling"));
   check("the next poll lifts the disabled state again",
         !chip.disabled);
+
+  /* ---- two canvas tiles: each hold chip is its own session's (claunch-1ltfz.4) ----
+     A tile's copy draws the `queued` answer of the tile's session and its
+     press pins that session — never the attached one (s16). */
+  {
+    const a = node("button"), b = node("button");
+    ctx.paintHoldChip(a, Q("settling"), false);
+    ctx.paintHoldChip(b, Object.assign(Q("hold", [{ id: 1 }]), {}), false);
+    check("two tiles: the two chips say different delivery states",
+          a.text !== b.text && a.text.includes("live") && b.text.includes("held"), [a.text, b.text]);
+    check("two tiles: only the pinned one wears the pin",
+          !a.classes.has("hold-pinned") && b.classes.has("hold-pinned"));
+    ctx.paintHoldChip(a, null, false);
+    check("two tiles: no answer for a tile hides its chip", a.classes.has("hidden"));
+    const before = ctx.posted().length;
+    const screenText = chip.text;
+    ctx.setHoldReply({ ok: true, doc: { hold: true, queued: Q("hold") } });
+    await ctx.toggleHold("s20", b);
+    const sent = ctx.posted().slice(before);
+    check("two tiles: the tile's press pins the tile's session",
+          sent.length === 1 && sent[0][0] === "/api/sessions/s20/queued/hold", sent);
+    check("two tiles: ...keeps the answer for the tile's next paint",
+          ctx.tileQueued().get("s20") && ctx.tileQueued().get("s20").v.state === "hold");
+    check("two tiles: ...repaints the tiles' headers", ctx.headerRefreshes() === 1);
+    check("two tiles: ...and leaves the screen's chip alone", chip.text === screenText);
+  }
 
   if (failures) { console.log(`${failures} failure(s)`); process.exit(1); }
   console.log("holdchip_check ok");

@@ -219,10 +219,16 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   openChannel,
   setLinkFocus,
   // The verbs a tile's header may run against the tile's own session
-  // (`canvas-page.js` TILE_ACTIONS). Each one is already parameterised by
+  // (`canvas-page.js` TILE_VERBS). Each one is already parameterised by
   // name here; handing them over by name is what lets a tile's control act on
   // its own session instead of on whatever the session screen shows.
   verb: (id, name, btn) => runHeaderVerb(id, name, "canvas", btn),
+  // The pane buttons (claunch-1ltfz.2): the table a tile reads to know which
+  // of its controls open a pane, and the press itself, which opens a canvas
+  // window of the tile's session. Read when a press comes -- HEADER_PANES is
+  // declared further down this script.
+  panes: () => HEADER_PANES,
+  openPane: (id, name) => openHeaderPane(id, name, "canvas"),
   // A press on a tile is the reader going to that session: the session tab
   // bar records it as `showView("terminal")` does for the session's page
   // (th-0cdcb8 m-e3be14c1). Read when the press comes — `sessionTabHistory`
@@ -234,9 +240,6 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
     tabs.visit(name);
     renderSessionTabs();
   },
-  // Every other control of a tile's header: the press is carried to that
-  // session's own screen and made there, on the control it copies.
-  forward: (name, id, value) => forwardHeaderPress(name, id, value),
   // Whether this page's own session screen holds `name`'s size: a tile opened
   // on the same session takes the size from it, since both are this reader's
   // (th-0cdcb8 m-9bbe2df7 「canvas 세션의 tile window에서 ownership을」).
@@ -250,7 +253,15 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
   pause: (node, on, onPress) => paintWinPause(node, on, onPress),
   // A tile's header is painted by the session screen's own painter, about the
   // tile's session and through the tile mount's lookup (paintHeaderState).
-  header: (name, status, find) => paintHeaderState(name, status, find),
+  // `opts.focused` says whether the tile is the one being read; the viewer's
+  // lines that cost a request of their own are read for that tile only.
+  header: (name, status, find, opts) => paintHeaderState(name, status, find, "canvas", opts),
+  // A tile's conn chip press: the page's one connection panel, about that
+  // tile's channel (`link()` reads it when the panel draws), plan c3-conn.
+  connPanel: (name, link) => toggleTileLinkPanel(name, link),
+  // A tile's HTML view: the session's conversation in the tile's own box
+  // (createTranscriptView), plan c3-view.
+  transcript: (box, name) => createTranscriptView(box, name),
   // The text-size rule the session window's pill keeps: the bounds, and the
   // reader's size a tile starts at. Read when a tile asks — these constants
   // are declared further down this script, after this call has run.
@@ -269,32 +280,6 @@ if (globalThis.CanvasPage) globalThis.CanvasPage.create({
 });
 if (globalThis.PrPage) globalThis.PrPage.create({ api });
 if (globalThis.MergeStatus) globalThis.MergeStatus.create({ api });
-
-/* A press on a canvas tile's header control that reads `currentName` or opens
-   a pane of the session screen (canvas-page.js bindTileHeader). It is made on
-   that session's screen, so it acts on the tile's session: the page goes to
-   `#/s/<name>`, and once the screen shows that session the same control
-   (`id`, the tile copy's `data-sh`) is pressed there. `value` names the radio
-   of a group (the CLI/HTML switch). A screen that has not come up in
-   FORWARD_WAIT_MS — the session is gone, or another route was taken
-   meanwhile — gets no press. */
-const FORWARD_WAIT_MS = 5000;
-function forwardHeaderPress(name, id, value) {
-  if (!name || !id) return;
-  const hash = "#/s/" + encodeURIComponent(name);
-  location.hash = hash;
-  const until = Date.now() + FORWARD_WAIT_MS;
-  const tick = () => {
-    if (location.hash !== hash) return;
-    let el = currentName === name ? document.getElementById(id) : null;
-    if (el && value != null) {
-      el = el.querySelector(`input[value="${CSS.escape(String(value))}"]`) || null;
-    }
-    if (el) { el.click(); return; }
-    if (Date.now() < until) setTimeout(tick, 50);
-  };
-  setTimeout(tick, 0);
-}
 
 /* Whether the session screen is attached to `name` and holds its size: the
    size a canvas tile on the same session may take without asking anybody,
@@ -336,6 +321,36 @@ const HEADER_VERBS = {
   "term-observer": (name) => go("#/observer/session/" + encodeURIComponent(name)),
   "term-webdebug": (name) =>
     window.open(url("webdebug") + "?session=" + encodeURIComponent(name), "_blank"),
+  // The viewer's controls (claunch-1ltfz.3). The text size is one size for the
+  // whole page (the user's decision th-a90b54 m-637d2651), so both hosts step
+  // the same `fontSize`; a tile that set its own size in its window head
+  // keeps it. The procs and landing lines fold by one remembered choice per
+  // browser, and each host draws the line of the session it is about
+  // (paintHeaderViewer).
+  "term-zoom-out": () => setFontSize(fontSize - FONT_STEP),
+  "term-zoom-in": () => setFontSize(fontSize + FONT_STEP),
+  // The readout is the way back to the default size.
+  "term-zoom-level": () => setFontSize(FONT_DEFAULT),
+  "term-procsbtn": () => setTermProcsOpen(!termProcsOpen),
+  "term-landingqbtn": () => setTermLandingQOpen(!termLandingQOpen),
+  // The HTML view's line block header (#log-format): one remembered choice
+  // per browser, as the procs line's fold is. The session screen's button is
+  // wired by its own listener; a tile's copy folds the row of the tile's own
+  // HTML view (createTranscriptView) by the same choice (plan c3-view).
+  "term-blockbar": () => setTranscriptBlockbar(!transcriptBlockbar),
+  // The data chips (claunch-1ltfz.4). Each acts on the session its header
+  // shows: the session screen's chips are wired by their painters and act on
+  // the attached session's reading; a tile's copy acts on the tile's own
+  // session, read when it is pressed. `btn` is the pressed chip.
+  "term-timer": (name, host) =>
+    (host === "canvas" ? termTimerClick(readTermTimer(name)) : termTimerClick()),
+  "term-timer-skip": (name, host) =>
+    (host === "canvas" ? termTimerSkipClick(readTermTimer(name)) : termTimerSkipClick()),
+  "term-hold": (name, host, btn) => (host === "canvas" ? toggleHold(name, btn) : toggleHold()),
+  "term-defupdate": (name, host, btn) =>
+    globalThis.DefinitionUpdateUi?.apply?.(host === "canvas" ? name : undefined,
+      host === "canvas" ? btn : null),
+  "term-reparent": (name) => openReparentModal(name),
 };
 
 /* Run one header verb on `name` from `host`. A control with no verb, or no
@@ -344,6 +359,40 @@ function runHeaderVerb(id, name, host, btn) {
   const verb = HEADER_VERBS[id];
   if (!verb || !name) return false;
   verb(name, host || "session", btn || null);
+  return true;
+}
+
+/* The header's pane buttons, keyed by the control's id (claunch-1ltfz.2): the
+   pane each one opens. The two hosts read the same table. On the session
+   screen ("session") a press toggles that pane of the attached session beside
+   the terminal, or its window while the panels float (toggleSplitPane reads
+   the screen's own session, as it always has); the briefing button keeps its
+   strip under the header there (toggleBriefTop). On a canvas tile ("canvas")
+   a press toggles a canvas window of the tile's own session
+   (canvas-page.js togglePanel), so the page does not change. */
+const HEADER_PANES = {
+  "term-splitbtn": "run", "term-simsbtn": "sims", "term-categorybtn": "category",
+  "term-chartbtn": "chart", "term-rebrief": "packs", "term-subprocbtn": "subprocs",
+  "term-clibtn": "cli", "term-vmbtn": "vm", "term-wrapupbtn": "wrapup",
+  "term-planbtn": "plan", "term-chatbtn": "chat", "term-qabtn": "qa",
+  "term-threadsbtn": "threads", "term-beadstreebtn": "beadstree",
+  "term-fleetbtn": "fleet", "term-brief": "briefing",
+};
+
+/* Open (or close) the pane `id` names, for `name`, from `host`. A control
+   with no pane is a no-op, and so is a canvas press with no session -- the
+   caller falls back to its own handling. */
+function openHeaderPane(id, name, host) {
+  const kind = HEADER_PANES[id];
+  if (!kind) return false;
+  if (host === "canvas") {
+    const page = globalThis.CanvasPage;
+    if (!name || !page || typeof page.togglePanel !== "function") return false;
+    page.togglePanel(name, kind);
+    return true;
+  }
+  if (id === "term-brief") toggleBriefTop();
+  else toggleSplitPane(kind);
   return true;
 }
 
@@ -1613,6 +1662,10 @@ class ChannelLink {
     this.binaryType = "arraybuffer";
     this.linkOpenedAt = null;
     this.linkReadyAt = null;
+    // When the attach was asked for and when the channel last carried a
+    // frame: what a tile's connection panel reads (channelLinkRows).
+    this.chStartedAt = Date.now();
+    this.chLastRx = null;
     this.onopen = null;
     this.onmessage = null;
     this.onclose = null;
@@ -1701,6 +1754,7 @@ function channelBinary(buf) {
   const ch = (view[0] << 8) | view[1];
   const link = channelLinks.get(ch);
   if (!link || !link.onmessage) return;
+  link.chLastRx = Date.now();
   link.onmessage({ data: view.slice(CHANNEL_HEADER).buffer });
 }
 
@@ -1709,6 +1763,7 @@ function channelBinary(buf) {
 function channelFrame(msg) {
   const link = channelLinks.get(msg.ch);
   if (!link) return;
+  link.chLastRx = Date.now();
   if (msg.type === "attached") {
     link.readyState = WebSocket.OPEN;
     link.linkOpenedAt = Date.now();
@@ -10332,23 +10387,25 @@ function railTimerTitle(pick, state) {
    Reusing railTimerLine rather than writing a second one is the point: one
    vocabulary and one wording for one clock, tested through the chip. */
 
-/* The run the header's chip speaks for: the attached session's, or null. */
-function termTimerRun() {
-  if (typeof currentName !== "string" || !currentName) return null;
-  const run = sessCflowRun(currentName);
+/* The run the header's chip speaks for: session `name`'s (the attached
+   session's when it is not given), or null. A canvas tile's copy of the chip
+   speaks for its own session (claunch-1ltfz.4). */
+function termTimerRun(name = currentName) {
+  if (typeof name !== "string" || !name) return null;
+  const run = sessCflowRun(name);
   return run && run.timers ? run : null;
 }
 
 /* The session-level half of the header reading. It arrives on the session
    poll because Role has no cflow run to attach to. Older daemons omit it;
    those keep the cflow-only control below. */
-function termSessionReminder() {
-  if (typeof currentName !== "string" || !currentName) return null;
-  const session = (sessionsCache || []).find((s) => s.name === currentName);
+function termSessionReminder(name = currentName) {
+  if (typeof name !== "string" || !name) return null;
+  const session = (sessionsCache || []).find((s) => s.name === name);
   return (session && session.session_reminder) || null;
 }
 
-function termTimerSubject(run, sessionReminder) {
+function termTimerSubject(run, sessionReminder, name = currentName) {
   const timers = Object.assign({}, (run && run.timers) || {});
   if (sessionReminder && sessionReminder.role) {
     timers.role = Object.assign({}, sessionReminder.role);
@@ -10363,7 +10420,7 @@ function termTimerSubject(run, sessionReminder) {
   }
   if (!Object.keys(timers).length) return null;
   return {
-    scope: (run && run.scope) || currentName,
+    scope: (run && run.scope) || name,
     cwd: (run && run.cwd) || "",
     workflow: (run && run.workflow) || "session",
     timers,
@@ -10388,16 +10445,23 @@ let termTimerBusy = false;   // one flip at a time; a double-click is one flip
 let termTimerSkipBusy = false;  // same, for the skip beside it
 
 function renderTermTimer() {
-  const run = termTimerRun();
-  const sessionReminder = termSessionReminder();
-  const subject = termTimerSubject(run, sessionReminder);
+  termTimerRead = readTermTimer(currentName);
+  paintTermTimer();
+}
+
+/* One reading of session `name`'s clocks, stamped with that name: the
+   session screen keeps the attached session's in `termTimerRead`; a canvas
+   tile takes its own session's on each header paint (paintHeaderViewer). */
+function readTermTimer(name) {
+  const run = termTimerRun(name);
+  const sessionReminder = termSessionReminder(name);
+  const subject = termTimerSubject(run, sessionReminder, name);
   const at = Date.now();
-  termTimerRead = {
-    name: currentName, pick: railTimerPick(subject, at), at,
+  return {
+    name, pick: railTimerPick(subject, at), at,
     remind: (run && run.timers && run.timers.reminder) || null,
     sessionReminder,
   };
-  paintTermTimer();
 }
 
 /* What the chip's leading glyph means, and it is not what the strip's means.
@@ -10424,8 +10488,7 @@ const TERM_TIMER_HOLD_GLYPH = { on: "⏸", off: "▶" };
    reminder's standing. An older daemon that publishes timers without it
    still gets the strip's readout and the strip's click — a chip that
    silently did nothing would be worse than one that navigates. */
-function termTimerHold() {
-  const read = termTimerRead;
+function termTimerHold(read = termTimerRead) {
   if (!read || !read.pick) return null;
   // Role-bearing sessions use the service-level gate. Its sources (Role,
   // Prompt pack, Cflow, Score goal) retain independent clocks; this switch is at their shared delivery boundary.
@@ -10469,8 +10532,7 @@ const TERM_TIMER_SKIPPABLE = { counting: 1, due: 1, held: 1 };
    from the line would then be offered for a clock this button cannot touch
    (the ping is machine-wide) or hidden for one it can. Same split, and the
    same reason, as the switch's `remind` above. */
-function termTimerSkip() {
-  const read = termTimerRead;
+function termTimerSkip(read = termTimerRead) {
   if (!read || !read.pick) return null;
   if (read.sessionReminder && read.sessionReminder.role) {
     if (read.sessionReminder.paused) return null;
@@ -10513,13 +10575,31 @@ function paintTermTimer() {
   const box = $("term-timer");
   if (!box) return;
   const read = termTimerRead;
-  const line = read && read.name === currentName
+  const live = !!read && read.name === currentName;
+  paintTimerChip(box, $("term-timer-skip"), read, live, termTimerBusy, termTimerSkipBusy, true);
+  // Wired once: textContent in the painter wipes the children, not the box,
+  // so a listener added per repaint would stack. A tile's copy is pressed
+  // through the header's verb table instead (HEADER_VERBS "term-timer").
+  if (!box.dataset.wired) {
+    box.dataset.wired = "1";
+    box.addEventListener("click", () => termTimerClick());
+  }
+}
+
+/* The clock chip and the skip beside it, for one reading into one header's
+   pair of boxes: the session screen's (paintTermTimer) or a canvas tile's
+   copy (paintHeaderViewer). `live` says the reading is about the session the
+   header shows; `wire` that the skip box is the session screen's, which its
+   painter wires (a tile's copy is pressed through HEADER_VERBS). */
+function paintTimerChip(box, skipBox, read, live, busy, skipBusy, wire = false) {
+  if (!box) return;
+  const line = read && live
     ? railTimerLine(read.pick, (Date.now() - read.at) / 1000) : null;
   // Gated on `line`, not on the reading alone: a reading taken for the
   // session we just walked away from must not leave a live skip button
   // sitting on the new session's name any more than it may leave the
   // countdown there.
-  paintTermTimerSkip(line ? termTimerSkip() : null);
+  paintTermTimerSkipBox(skipBox, line ? termTimerSkip(read) : null, skipBusy, wire);
   if (!line) {
     box.className = "term-btn timer-chip hidden";
     box.textContent = "";
@@ -10528,7 +10608,7 @@ function paintTermTimer() {
     box.disabled = false;
     return;
   }
-  const hold = termTimerHold();
+  const hold = termTimerHold(read);
   // One write of the whole class: setting it without `timer-paused` and
   // toggling that back on was two class mutations a second on a paused
   // hold, which the toolbar answers with a full re-fit (claunch-i3es6).
@@ -10553,13 +10633,7 @@ function paintTermTimer() {
     if (glyphBox.textContent !== glyph) glyphBox.textContent = glyph;
     if (textBox.textContent !== line.text) textBox.textContent = line.text;
   }
-  box.disabled = termTimerBusy;
-  // Wired once: textContent above wipes the children, not the box, so a
-  // listener added per repaint would stack.
-  if (!box.dataset.wired) {
-    box.dataset.wired = "1";
-    box.addEventListener("click", termTimerClick);
-  }
+  box.disabled = !!busy;
 }
 
 /* The strip's hover text plus the two things a control owes a reader that a
@@ -10597,12 +10671,17 @@ function termTimerTitle(pick, line, hold) {
   return lines.join("\n");
 }
 
-async function termTimerClick() {
-  const hold = termTimerHold();
+/* The chip's press. `read` is the reading the pressed chip shows: the
+   attached session's (`termTimerRead`, the session screen) or a canvas
+   tile's session's (HEADER_VERBS "term-timer", claunch-1ltfz.4). */
+async function termTimerClick(read = termTimerRead) {
+  const screen = read === termTimerRead;
+  const repaint = () => (screen ? paintTermTimer() : globalThis.CanvasPage?.refreshHeaders?.());
+  const hold = termTimerHold(read);
   if (!hold) {
     // No switch to offer (an older daemon): the strip's destination, on this
     // chip's own reading — what this chip did before it had a switch.
-    const p = termTimerRead && termTimerRead.pick;
+    const p = read && read.pick;
     if (!p) return;
     location.hash =
       "#/wf/" + encodeURIComponent(`${p.scope || "default"}|${p.cwd}`);
@@ -10610,7 +10689,7 @@ async function termTimerClick() {
   }
   if (termTimerBusy) return;
   termTimerBusy = true;
-  paintTermTimer();
+  repaint();
   if (hold.session) {
     await cflowAction(
       `/api/sessions/${encodeURIComponent(hold.name)}/reminder`,
@@ -10626,13 +10705,14 @@ async function termTimerClick() {
         });
       }
     }
-    const run = termTimerRun();
+    const run = termTimerRun(hold.name);
     const reminder = run && run.timers && run.timers.reminder;
     if (!hold.on && reminder && reminder.interval) {
       run.timers.reminder = timerRearmed(reminder, reminder.interval);
     }
     termTimerBusy = false;
-    renderTermTimer();
+    if (screen) renderTermTimer();
+    else repaint();
     return;
   }
   // `enabled` alone: the override merges, so a run that had an interval set
@@ -10643,12 +10723,16 @@ async function termTimerClick() {
   termTimerBusy = false;
   // cflowAction re-polls, but the poll is up to 2s away and a switch that
   // takes two seconds to look flipped reads as a switch that did nothing.
-  if (termTimerRead && termTimerRead.remind) {
-    termTimerRead.remind = Object.assign(
-      {}, termTimerRead.remind, { enabled: !hold.on }
-    );
+  if (read && read.remind) {
+    read.remind = Object.assign({}, read.remind, { enabled: !hold.on });
   }
-  paintTermTimer();
+  // A tile reads its clocks again on its next paint, from the run's own
+  // record: flip that record's switch too, or the repaint undoes the flip.
+  const flipped = !screen && termTimerRun(read && read.name);
+  if (flipped && flipped.timers && flipped.timers.reminder) {
+    flipped.timers.reminder = Object.assign({}, flipped.timers.reminder, { enabled: !hold.on });
+  }
+  repaint();
 }
 
 /* The skip beside the switch: one press, one reminder let go by.
@@ -10659,6 +10743,13 @@ async function termTimerClick() {
    would push the countdown into its ellipsis to say nothing new. */
 function paintTermTimerSkip(skip) {
   const box = $("term-timer-skip");
+  paintTermTimerSkipBox(box, skip, termTimerSkipBusy, true);
+}
+
+/* The skip into one header's box (the session screen's or a tile's copy).
+   Only the session screen's box is wired here (`wire`); a tile's copy is
+   pressed through the header's verb table (HEADER_VERBS "term-timer-skip"). */
+function paintTermTimerSkipBox(box, skip, busy, wire) {
   if (!box) return;
   if (!skip) {
     box.className = "term-btn timer-skip hidden";
@@ -10675,10 +10766,10 @@ function paintTermTimerSkip(skip) {
   // Repainted every second with the clock beside it; the glyph never moves.
   if (box.textContent !== "⏭") box.textContent = "⏭";
   setTipOnChange(box, termTimerSkipTitle(skip));
-  box.disabled = termTimerSkipBusy;
-  if (!box.dataset.wired) {
+  box.disabled = !!busy;
+  if (wire && !box.dataset.wired) {
     box.dataset.wired = "1";
-    box.addEventListener("click", termTimerSkipClick);
+    box.addEventListener("click", () => termTimerSkipClick());
   }
 }
 
@@ -10708,11 +10799,17 @@ function termTimerSkipTitle(skip) {
   return lines.join("\n");
 }
 
-async function termTimerSkipClick() {
-  const skip = termTimerSkip();
+/* The skip's press, for the reading the pressed button shows (see
+   termTimerClick). A tile re-reads its clocks on its next paint, which the
+   poll this action starts brings up to date, so the local re-arm below is
+   the session screen's. */
+async function termTimerSkipClick(read = termTimerRead) {
+  const screen = read === termTimerRead;
+  const skip = termTimerSkip(read);
   if (!skip || termTimerSkipBusy) return;
   termTimerSkipBusy = true;
-  paintTermTimer();
+  if (screen) paintTermTimer();
+  else globalThis.CanvasPage?.refreshHeaders?.();
   // No body but the run: this door sets nothing, so there is nothing to
   // send it. `skipped: false` comes back when the daemon was keeping no
   // timer for the run — not an error, and the next poll says so in the
@@ -10725,11 +10822,11 @@ async function termTimerSkipClick() {
     skip.session ? refreshSessions : undefined
   );
   termTimerSkipBusy = false;
+  if (!screen) { globalThis.CanvasPage?.refreshHeaders?.(); return; }
   // Same reason the switch does this: the poll is up to 2s away, and a
   // countdown that goes on counting down for two seconds after a skip reads
   // as a skip that did nothing. Re-armed locally exactly as the daemon just
   // re-armed it — a full interval from now.
-  const read = termTimerRead;
   if (skip.session && read && read.sessionReminder && read.sessionReminder.role) {
     const role = read.sessionReminder.role;
     if (role.interval) {
@@ -13958,6 +14055,9 @@ function refreshRailSeen(list) {
    same idempotent shape as the cflow badge above. */
 const briefingOpen = new Set();     // session names whose card is folded open
 const briefingCache = new Map();    // name -> {phase, data?, error?}
+// The briefing cards drawn as canvas windows: {name, body}, added and removed
+// by mountPaneInstance; paintBriefingPanes redraws them with the others.
+const briefingInstances = new Set();
 /* Whether the daemon has an llm: block to summarise with — said by the
    session-list response the rail already polls. Optimistic until the first
    poll answers; a daemon too old to say is treated as configured, so the
@@ -14343,6 +14443,12 @@ function paintBriefingPanes() {
     const body = rec && rec.body;
     if (!body || typeof body.replaceChildren !== "function") continue;
     body.replaceChildren(renderBriefingCard(rec.name, briefingCache.get(rec.name)));
+  }
+  // The canvas's briefing windows (mountPaneInstance), one per tile session.
+  for (const w of briefingInstances) {
+    if (w.body && typeof w.body.replaceChildren === "function") {
+      w.body.replaceChildren(renderBriefingCard(w.name, briefingCache.get(w.name)));
+    }
   }
 }
 
@@ -22258,8 +22364,6 @@ async function pauseSession(name) {
   }
 }
 
-async function pauseCurrentSession() { await pauseSession(currentName); }
-
 if ($("term-pause")) $("term-pause").addEventListener("click", () => runHeaderVerb("term-pause", currentName));
 
 /* Hold (claunch-5l35i): free the program of a session you are done with for
@@ -22755,7 +22859,7 @@ async function resumeAttachedSession(name, btn) {
    Floating, the card is a window like the other panels (claunch-arhf5.5):
    the same press opens and closes that window, and the two ways of showing it
    are never up at once — the strip belongs to the column it was cut for. */
-$("term-brief").addEventListener("click", () => {
+function toggleBriefTop() {
   if (!currentName) return;
   if (sessLayoutFor(currentName).float) {
     toggleSplitPane("briefing");
@@ -22767,7 +22871,8 @@ $("term-brief").addEventListener("click", () => {
     return;
   }
   toggleBriefing(currentName);
-});
+}
+$("term-brief").addEventListener("click", () => openHeaderPane("term-brief", currentName));
 
 $("term-observer").addEventListener("click", () => runHeaderVerb("term-observer", currentName));
 
@@ -23506,9 +23611,7 @@ if ($("term-merge")) {
   $("term-merge").addEventListener("click", () => runHeaderVerb("term-merge", currentName));
 }
 if ($("term-reparent")) {
-  $("term-reparent").addEventListener("click", () => {
-    if (currentName) openReparentModal(currentName);
-  });
+  $("term-reparent").addEventListener("click", () => runHeaderVerb("term-reparent", currentName));
 }
 
 /* `q` on a rail card: the header's fork button on the card's session, and
@@ -23577,8 +23680,14 @@ function syncTermLife({ exited, paused, held, failed, archived }, find = $) {
    `$` for the session screen's bar, a tile's `SessionHeader` mount for its
    copy — and `name` is the session that mount is about, so a tile's bar is
    painted from ITS session and never from the one the screen is attached to.
-   setStatusBadge is this plus what only the session screen has. */
-function paintHeaderState(name, status, find = $) {
+   setStatusBadge is this plus what only the session screen has.
+
+   `host` is the mount: "session" for the session screen's bar, "canvas" for
+   a tile's copy. The viewer's controls differ between the two
+   (paintHeaderViewer, claunch-1ltfz.3); `opts.focused` is the canvas's word
+   on whether the tile is the one being read. The answer says whether what
+   was painted changed the bar's height, so the tile refits its grid. */
+function paintHeaderState(name, status, find = $, host = "session", opts = null) {
   const badge = find("term-status");
   // Every session is archivable — a live one is ended by the press (see
   // archiveSession). An archived record keeps resume while archive itself
@@ -23620,6 +23729,111 @@ function paintHeaderState(name, status, find = $) {
     paintPinChip(find("term-pin"), name);
     paintKillButton(find("term-kill"), name);
   }
+  return typeof paintHeaderViewer === "function"
+    ? paintHeaderViewer(name, host, find, opts) : false;
+}
+
+/* The viewer's controls on a tile's copy of the header (claunch-1ltfz.3,
+   per-control decisions in plan rev 236 of claunch-1ltfz.3). The session
+   screen paints its own (syncZoomControls, syncLinkChip, renderLinkPanel,
+   syncTermHeader, renderTermProcs, renderTermLandingQ), so this does nothing
+   there. On a tile:
+   - zoom: the page's one size (m-637d2651), the same readout as the screen's;
+   - conn: the grade of the tile's own channel (channelLinkGrade, `opts.link`),
+     and a press opens the page's one connection panel about that channel
+     (plan c3-conn, the user's choice);
+   - the CLI/HTML switch: which body the tile shows (`opts.mode`, the tile's
+     terminal or its own HTML view), and the blockbar is up while that is the
+     HTML view (plan c3-view, the user's choice);
+   - procs and landing: the tile's session's own lines, folded by the same
+     remembered choice as the screen's;
+   - take size and link are the tile's own grid and channel (canvas-page.js
+     paintTileSize, paintTileLink). */
+function paintHeaderViewer(name, host, find, opts) {
+  if (host !== "canvas") return false;
+  const o = opts || {};
+  syncZoomControls(find);
+  paintConnChip(find("term-conn"), name, o.link || null, Date.now());
+  paintTileViewSwitch(find, o.mode === "html");
+  const live = !!name;
+  let resized = false;
+  const procs = find("term-procs");
+  if (procs) {
+    resized = paintProcsLine(tileProcsFor(name, !!o.focused),
+      { box: procs, button: find("term-procsbtn"), name, live }) || resized;
+  }
+  const lq = find("term-landingq");
+  if (lq) {
+    resized = paintLandingQLine(readTermLandingQ(name),
+      { box: lq, button: find("term-landingqbtn"), live }).changed || resized;
+  }
+  // The data chips (claunch-1ltfz.4), each from the tile's own session: its
+  // clocks (the run and session records the page already polls), its
+  // delivery state (the focused tile reads `queued`, as the procs line does)
+  // and its run's definition verdict (the rail row).
+  paintTimerChip(find("term-timer"), find("term-timer-skip"), readTermTimer(name), live,
+    termTimerBusy, termTimerSkipBusy);
+  paintHoldChip(find("term-hold"), live ? tileFetched(tileQueued, name, !!o.focused, "queued") : null,
+    holdBusy);
+  globalThis.DefinitionUpdateUi?.paint?.(find("term-defupdate"), name);
+  return resized;
+}
+
+/* A tile copy's CLI|HTML pair and its blockbar button, by the session
+   screen's rule (syncTermHeader): the pair says which body is up, and the
+   button is up only over the HTML view, pressed while its row is shown. */
+function paintTileViewSwitch(find, html) {
+  const view = find("term-view");
+  if (view) {
+    view.classList.remove("hidden");
+    const radios = typeof view.querySelectorAll === "function"
+      ? view.querySelectorAll('input[type="radio"]') : [];
+    for (const input of radios) input.checked = input.value === (html ? "html" : "cli");
+  }
+  const button = find("term-blockbar");
+  if (button) {
+    let bar = true;
+    try { bar = transcriptBlockbar; } catch {}
+    button.classList.toggle("hidden", !html);
+    if (button.getAttribute("aria-pressed") !== String(bar))
+      button.setAttribute("aria-pressed", String(bar));
+  }
+}
+
+/* A tile's procs line reads its own session's GET /api/sessions/<name>/procs.
+   Only the tile being read asks (`read`), at most once per TILE_PROCS_MS; the
+   others draw the last answer. An answer that moved repaints the tiles'
+   headers at once instead of on the next header tick. */
+const TILE_PROCS_MS = 5000;
+const tileProcs = new Map();    // session -> { v, at, pending, sig }
+const tileQueued = new Map();   // the same, for GET /api/sessions/<name>/queued
+function tileProcsFor(name, read) {
+  return tileFetched(tileProcs, name, read, "procs");
+}
+/* One per-session read a tile's header draws (`procs`, `queued`): only the
+   tile being read asks, at most once per TILE_PROCS_MS, and an answer that
+   moved repaints the tiles' headers at once. */
+function tileFetched(cache, name, read, route) {
+  if (!name) return null;
+  let e = cache.get(name);
+  if (!e) { e = { v: null, at: 0, pending: false, sig: "" }; cache.set(name, e); }
+  if (read && !e.pending && Date.now() - e.at >= TILE_PROCS_MS) {
+    e.pending = true;
+    e.at = Date.now();
+    (async () => {
+      try {
+        const resp = await api(`/api/sessions/${encodeURIComponent(name)}/${route}`);
+        e.v = resp.ok ? await resp.json() : null;
+      } catch { /* offline: keep the last answer */ }
+      e.pending = false;
+      const sig = JSON.stringify(e.v);
+      if (sig !== e.sig) {
+        e.sig = sig;
+        globalThis.CanvasPage?.refreshHeaders?.();
+      }
+    })();
+  }
+  return e.v;
 }
 
 function setStatusBadge(status) {
@@ -26690,9 +26904,17 @@ function linkPanelVerdict() {
 /* The panel's rows as [section, [[key, value], ...]]: one source for the
    table on screen and the text the copy button hands out. */
 function linkPanelRows(now) {
+  const control = linkControlRows(now);
+  const term = linkTermRows(now);
+  const daemon = linkDaemonRows();
+  return [["control socket", control], ["terminal link", term], ["daemon / page", daemon]];
+}
+
+/* The control socket's rows: one socket per page, the same on every source. */
+function linkControlRows(now) {
   const sock = controlSock;
   const rtt = latencySamples.length ? latencySamples[latencySamples.length - 1] : null;
-  const control = [
+  return [
     ["state", sock ? linkPanelReady(sock.readyState) : "none"],
     ["via", sock ? (sock.transport || "ws") : "—"],
     ["opened", sock ? linkPanelAge(controlOpenedAt, now) : "—"],
@@ -26705,7 +26927,11 @@ function linkPanelRows(now) {
     ["channels", String(channelLinks.size)],
     ["p2p", p2pStopped ? "stopped" : p2pOff ? "off" : p2pLink ? "negotiating/live" : p2pLastFail ? `failed: ${p2pLastFail}` : "—"],
   ];
-  const term = [
+}
+
+/* The session screen's terminal link. */
+function linkTermRows(now) {
+  return [
     ["session", linkName || "—"],
     ["state", linkState + (sessionEnded ? " (session exited)" : "")],
     // What set the exited flag, and what the session line makes of it
@@ -26724,21 +26950,89 @@ function linkPanelRows(now) {
     ["retries", `${linkTry}/${LINK_BACKOFF.length}`],
     ["held keys", String(linkQueue.length)],
   ];
-  const daemon = [
+}
+
+function linkDaemonRows() {
+  return [
     ["poll verdict", daemonOnline ? "online" : "offline"],
     ["boot (poll)", daemonBoot || "—"],
     ["boot (terminal)", attachedBoot || "—"],
     ["page", `${linkLogPage} · ${BASE}`],
     ["tab", `${document.hidden ? "hidden" : "visible"} · ${navigator.onLine ? "online" : "offline"}`],
   ];
-  return [["control socket", control], ["terminal link", term], ["daemon / page", daemon]];
+}
+
+/* A canvas tile's connection (claunch-1ltfz.3, plan c3-conn): the same
+   grade and rows, about the tile's own channel on the control socket
+   instead of the session screen's link. A tile has no socket of its own and
+   no ping of its own (the control socket's latency probe is the page's), so
+   its reading is the channel's state, its two timing marks and the carrier
+   under it. A tile with no channel is `warn`, not `down`: the budget or a
+   stopped session takes a tile's channel by design, and its own state word
+   says which. */
+function channelLinkGrade(link, now) {
+  if (!link) return { grade: "warn", why: "no terminal channel" };
+  if (link.readyState === WebSocket.CONNECTING) return { grade: "warn", why: "terminal channel attaching" };
+  if (link.readyState !== WebSocket.OPEN) return { grade: "down", why: "terminal channel closed" };
+  if (!controlUp()) return { grade: "warn", why: "control socket down" };
+  return { grade: "ok", why: "" };
+}
+
+function channelLinkRows(link, name, now) {
+  const term = [
+    ["session", name || "—"],
+    ["via", link ? `channel ${link.ch}` : "—"],
+    ["channel", link ? linkPanelReady(link.readyState) : "none"],
+    ["started", link ? linkPanelAge(link.chStartedAt, now) : "—"],
+    ["attached", link ? (link.linkOpenedAt === null ? "not yet" : linkPanelAge(link.linkOpenedAt, now)) : "—"],
+    ["last frame", link ? linkPanelAge(link.chLastRx, now) : "—"],
+  ];
+  return [["control socket", linkControlRows(now)], ["tile channel", term],
+          ["daemon / page", linkDaemonRows()]];
+}
+
+/* Which link the panel reads: null is the session screen's (the header's own
+   chip), `{name, link()}` a canvas tile's (its copy's chip, TILE_OWN). One
+   panel on the page; pressing a chip of another source points it there. */
+let linkPanelSource = null;
+
+function linkPanelSourceGrade(now) {
+  return linkPanelSource ? channelLinkGrade(linkPanelSource.link(), now) : linkPanelGrade(now);
+}
+
+function linkPanelSourceRows(now) {
+  return linkPanelSource
+    ? channelLinkRows(linkPanelSource.link(), linkPanelSource.name, now) : linkPanelRows(now);
+}
+
+/* A tile copy's conn chip (paintHeaderViewer): the grade of that tile's
+   channel, and `open` while the panel reads that tile. */
+function paintConnChip(chip, name, link, now) {
+  if (!chip) return;
+  const g = channelLinkGrade(link, now);
+  const open = linkPanelOpen && !!linkPanelSource && linkPanelSource.name === name;
+  for (const grade of ["ok", "warn", "down"]) chip.classList.toggle(grade, grade === g.grade);
+  chip.classList.toggle("open", open);
+  chip.classList.remove("hidden");
+  chip.title = `connection status (debug) — this tile's channel${g.why ? ` — ${g.why}` : ""}`;
+  chip.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
+/* A tile's chip press: the panel reads that tile, or closes when it already
+   does. */
+function toggleTileLinkPanel(name, link) {
+  const same = linkPanelOpen && !!linkPanelSource && linkPanelSource.name === name;
+  if (same) { toggleLinkPanel(false); return; }
+  linkPanelSource = { name, link: typeof link === "function" ? link : () => link || null };
+  toggleLinkPanel(true);
 }
 
 function linkPanelText(now) {
   const lines = [`claunch link panel @ ${new Date(now).toISOString()}`];
-  const g = linkPanelGrade(now);
+  if (linkPanelSource) lines.push(`source: canvas tile ${linkPanelSource.name}`);
+  const g = linkPanelSourceGrade(now);
   lines.push(`grade: ${g.grade}${g.why ? ` (${g.why})` : ""}`);
-  for (const [title, rows] of linkPanelRows(now)) {
+  for (const [title, rows] of linkPanelSourceRows(now)) {
     lines.push("", `[${title}]`);
     for (const [k, v] of rows) lines.push(`${k}: ${v}`);
   }
@@ -26756,18 +27050,24 @@ function renderLinkPanel() {
     // (toolbar-overflow) on the same button, and a whole-class write
     // every second took them off and set its measuring pass going again.
     for (const grade of ["ok", "warn", "down"]) chip.classList.toggle(grade, grade === g.grade);
-    chip.classList.toggle("open", linkPanelOpen);
+    const open = linkPanelOpen && !linkPanelSource;
+    chip.classList.toggle("open", open);
     chip.title = `connection status (debug)${g.why ? ` — ${g.why}` : ""}`;
-    chip.setAttribute("aria-expanded", linkPanelOpen ? "true" : "false");
+    chip.setAttribute("aria-expanded", open ? "true" : "false");
   }
   const panel = $("conn-panel");
   panel.classList.toggle("hidden", !linkPanelOpen);
+  // The panel's title names a tile it reads; the session screen's keeps the
+  // template's word.
+  const title = panel.querySelector ? panel.querySelector(".conn-panel-title") : null;
+  if (title) title.textContent = linkPanelSource ? `connection · ${linkPanelSource.name}` : "connection";
   if (!linkPanelOpen) return;
-  $("conn-panel-grade").textContent = g.grade + (g.why ? ` — ${g.why}` : "");
-  $("conn-panel-grade").className = `conn-panel-grade ${g.grade}`;
+  const sg = linkPanelSourceGrade(now);
+  $("conn-panel-grade").textContent = sg.grade + (sg.why ? ` — ${sg.why}` : "");
+  $("conn-panel-grade").className = `conn-panel-grade ${sg.grade}`;
   const body = $("conn-panel-rows");
   body.replaceChildren();
-  for (const [title, rows] of linkPanelRows(now)) {
+  for (const [title, rows] of linkPanelSourceRows(now)) {
     const head = document.createElement("tr");
     const th = document.createElement("th");
     th.colSpan = 2;
@@ -26832,6 +27132,9 @@ async function forceReconnect() {
 
 function toggleLinkPanel(open) {
   linkPanelOpen = typeof open === "boolean" ? open : !linkPanelOpen;
+  if (!linkPanelOpen) linkPanelSource = null;
+  // A tile's chip says whether the panel reads it.
+  globalThis.CanvasPage?.refreshHeaders?.();
   const panel = $("conn-panel");
   if (linkPanelPos) {
     panel.style.left = `${linkPanelPos.left}px`;
@@ -26842,11 +27145,23 @@ function toggleLinkPanel(open) {
   renderLinkPanel();
 }
 
+/* The session screen's chip: the panel opens and closes as it always has;
+   one that reads a canvas tile is pointed back at the screen instead of
+   closed. */
+function toggleScreenLinkPanel() {
+  if (linkPanelOpen && linkPanelSource) {
+    linkPanelSource = null;
+    toggleLinkPanel(true);
+    return;
+  }
+  toggleLinkPanel();
+}
+
 /* Wired only where the markup is: the link harness (tests/web) runs this
    block without it. */
 function wireLinkPanel() {
-  $("term-conn").addEventListener("click", () => toggleLinkPanel());
-  if ($("m-conn")) $("m-conn").addEventListener("click", () => toggleLinkPanel());
+  $("term-conn").addEventListener("click", () => toggleScreenLinkPanel());
+  if ($("m-conn")) $("m-conn").addEventListener("click", () => toggleScreenLinkPanel());
   $("conn-panel-close").addEventListener("click", () => toggleLinkPanel(false));
   /* The session screen's cover (syncLinkOffline) and the link panel's own
      button. There is no header chip any more: the cover is where a person
@@ -28661,12 +28976,20 @@ function renderHoldChip(q) {
     // with that page absent (the stub DOMs in tests/web, which carry only the
     // elements they exercise). First render is also first real use.
     chip.dataset.holdBound = "1";
-    chip.addEventListener("click", toggleHold);
+    chip.addEventListener("click", () => toggleHold());
   }
   const show = !!q && currentPage === "terminal" && !!currentName;
-  if (!show) {
+  if (!show) holdBusy = false;
+  paintHoldChip(chip, show ? q : null, holdBusy);
+}
+
+/* One header's hold chip from one `queued` answer: the session screen's
+   (renderHoldChip) or a canvas tile's copy about the tile's session
+   (paintHeaderViewer, claunch-1ltfz.4). `q` null hides it. */
+function paintHoldChip(chip, q, busy) {
+  if (!chip) return;
+  if (!q) {
     chip.classList.add("hidden");
-    holdBusy = false;
     return;
   }
   const msgs = ((q && q.messages) || []).length;
@@ -28680,7 +29003,7 @@ function renderHoldChip(q) {
   chip.classList.toggle(
     "hold-shut", !!(q.backpressure || {}).congested && q.state !== "exited"
   );
-  chip.disabled = holdBusy;
+  chip.disabled = !!busy;
   chip.title = chipTitle(q);
 }
 
@@ -28716,15 +29039,19 @@ function chipTitle(q) {
   return lines.join("\n");
 }
 
-async function toggleHold() {
-  const chip = $("term-hold");
+/* Pin or release session `name`'s deliveries (the attached session when it
+   is not given); `btn` is the chip that was pressed — the session screen's,
+   or a canvas tile's copy (HEADER_VERBS "term-hold"). */
+async function toggleHold(name = currentName, btn = null) {
+  const screen = name === currentName && !btn;
+  const chip = btn || $("term-hold");
   if (holdBusy) return;
   holdBusy = true;
   if (chip) chip.disabled = true;
   let q = null;
   try {
     const resp = await api(
-      `/api/sessions/${encodeURIComponent(currentName)}/queued/hold`,
+      `/api/sessions/${encodeURIComponent(name)}/queued/hold`,
       { method: "POST", headers: { "content-type": "application/json" }, body: "{}" }
     );
     if (resp.ok) {
@@ -28737,6 +29064,14 @@ async function toggleHold() {
     // offline — the health poll owns saying so; re-poll to keep the last truth
   }
   holdBusy = false;
+  if (!screen) {
+    // The tile's next paint draws the answer; a pin on the session the
+    // screen is attached to moves the screen's chip too.
+    if (q) tileQueued.set(name, { v: q, at: Date.now(), pending: false });
+    if (chip) chip.disabled = false;
+    globalThis.CanvasPage?.refreshHeaders?.();
+    if (name !== currentName) return;
+  }
   if (q) { renderTermQueued(q); renderHoldChip(q); }
   else refreshTermQueued();
 }
@@ -28783,6 +29118,9 @@ function setFontSize(px) {
     if (canFit()) localFit();
   }
   syncZoomControls();
+  // The canvas's tiles that follow the page's size refit, and their copies of
+  // this pill repaint.
+  globalThis.CanvasPage?.fontChanged?.();
 }
 
 /* The size rules of the session screen's terminal live in term-fit.js
@@ -28864,22 +29202,32 @@ function stealSize() {
   screenFit().stealSize();
 }
 
-function syncZoomControls() {
-  $("term-zoom-level").textContent = `${fontSize}px`;
+/* The text-size pill of one header: the session screen's (`$`, with the
+   phone's mirrors), or a canvas tile's copy (its mount's lookup). The size is
+   the page's one size either way (claunch-1ltfz.3, m-637d2651). */
+function syncZoomControls(find = $) {
+  const level = find("term-zoom-level");
+  if (level) level.textContent = `${fontSize}px`;
   const atMin = fontSize <= FONT_MIN;
   const atMax = fontSize >= FONT_MAX;
-  $("term-zoom-out").disabled = atMin;
-  $("term-zoom-in").disabled = atMax;
+  const out = find("term-zoom-out");
+  const inn = find("term-zoom-in");
+  if (out) out.disabled = atMin;
+  if (inn) inn.disabled = atMax;
+  if (find !== $) return;
   // The phone's bar carries the same two buttons — see the mirrors below.
   $("m-zoom-out").disabled = atMin;
   $("m-zoom-in").disabled = atMax;
 }
 
-$("term-zoom-out").addEventListener("click", () => setFontSize(fontSize - FONT_STEP));
-$("term-zoom-in").addEventListener("click", () => setFontSize(fontSize + FONT_STEP));
+// Called straight from the table rather than through runHeaderVerb: the size
+// is the page's, so it needs no session (runHeaderVerb ignores a press with
+// none).
+$("term-zoom-out").addEventListener("click", () => HEADER_VERBS["term-zoom-out"]());
+$("term-zoom-in").addEventListener("click", () => HEADER_VERBS["term-zoom-in"]());
 // The readout is the way back: a size you stepped into and can't remember
 // leaving shouldn't need a click-count to undo.
-$("term-zoom-level").addEventListener("click", () => setFontSize(FONT_DEFAULT));
+$("term-zoom-level").addEventListener("click", () => HEADER_VERBS["term-zoom-level"]());
 // Mirrors on the phone's bar, which stands in for the header it hides. They
 // reach the header's buttons rather than call setFontSize themselves, so a
 // step means one thing wherever it is pressed.
@@ -30293,6 +30641,12 @@ let transcriptGeneration = 0;
 let transcriptUnread = 0;          // turns appended below a reader who scrolled up
 let transcriptMinimapFrame = 0;    // a pending minimap redraw (one per frame)
 
+/* The HTML views a canvas tile holds (createTranscriptView): the format,
+   the filter and the blockbar are one remembered choice per browser, so a
+   change on any of them reaches these too. Declared before the setters
+   below run for the first time. */
+const tileTranscripts = new Set();
+
 /* How prose (text and thinking blocks) is drawn: "raw" as typed, or
    "markdown" through mdInto. Tool traffic stays preformatted in both, since
    it is output, not writing. Remembered per browser, like the session view. */
@@ -30314,6 +30668,7 @@ function setTranscriptFormat(format, remember = true) {
   document.querySelectorAll('input[name="log-format"]').forEach((input) => {
     input.checked = input.value === transcriptFormat;
   });
+  if (typeof tileTranscripts !== "undefined") for (const view of tileTranscripts) { view.sync(); view.redraw(); }
   const pane = $("term-log-pane");
   if (!pane) return;
   const recs = Array.from(pane.children).filter((node) =>
@@ -30352,6 +30707,7 @@ function applyTranscriptFilter(next, remember = true) {
   const think = $("log-show-thinking"), tools = $("log-show-tools");
   if (think) think.checked = transcriptFilter.thinking !== false;
   if (tools) tools.checked = transcriptFilter.tools !== false;
+  if (typeof tileTranscripts !== "undefined") for (const view of tileTranscripts) view.sync();
   const pane = $("term-log-pane");
   if (!pane) return;
   pane.classList.toggle("log-hide-thinking", transcriptFilter.thinking === false);
@@ -30379,10 +30735,14 @@ function setTranscriptBlockbar(on) {
   transcriptBlockbar = !!on;
   try { localStorage.setItem(TRANSCRIPT_BLOCKBAR_KEY, transcriptBlockbar ? "on" : "off"); } catch {}
   syncTermHeader();
+  // A tile's HTML view folds its row by the same choice, and its copy of
+  // the button says so.
+  if (typeof tileTranscripts !== "undefined") for (const view of tileTranscripts) view.sync();
+  globalThis.CanvasPage?.refreshHeaders?.();
   // The pane gains or loses the row's height; the minimap's box follows it.
   scheduleTranscriptMinimap();
 }
-$("term-blockbar")?.addEventListener("click", () => setTranscriptBlockbar(!transcriptBlockbar));
+$("term-blockbar")?.addEventListener("click", () => runHeaderVerb("term-blockbar", currentName));
 
 /* ---- session process line (#term-procs, claunch-ihwel) ----
    Processes the daemon started on the attached session's behalf that are
@@ -30451,17 +30811,30 @@ function setTermProcsOpen(on) {
   termProcsOpen = !!on;
   try { localStorage.setItem(TERM_PROCS_KEY, termProcsOpen ? "on" : "off"); } catch {}
   renderTermProcs(termProcsView);
+  globalThis.CanvasPage?.refreshHeaders?.();
 }
-$("term-procsbtn")?.addEventListener("click", () => setTermProcsOpen(!termProcsOpen));
+$("term-procsbtn")?.addEventListener("click", () => runHeaderVerb("term-procsbtn", currentName));
 
 function renderTermProcs(v) {
   const box = $("term-procs");
-  const button = $("term-procsbtn");
   if (!box) return;
   if (v && v.session !== currentName) v = null;   // a previous session's read
   termProcsView = v;
+  const changed = paintProcsLine(v, {
+    box, button: $("term-procsbtn"), name: currentName,
+    live: currentPage === "terminal" && !!currentName,
+  });
+  if (changed) refitSoon(60);
+}
+
+/* One session's procs line and its header button, into the boxes `at` names
+   (the session screen's, or a canvas tile's): `name` is the session the kill
+   buttons end processes of, `live` whether the line belongs on screen at all.
+   Answers whether the box was redrawn. */
+function paintProcsLine(v, at) {
+  const { box, button, name, live } = at;
   const rows = v && Array.isArray(v.procs) ? v.procs : [];
-  const any = rows.length > 0 && currentPage === "terminal" && !!currentName;
+  const any = rows.length > 0 && !!live;
   if (button) {
     button.classList.toggle("hidden", !any);
     button.setAttribute("aria-pressed", termProcsOpen ? "true" : "false");
@@ -30471,11 +30844,10 @@ function renderTermProcs(v) {
   const sig = show ? rows.map((r) => `${r.pid}:${r.children}:${r.cmd}`).join(",") : "hidden";
   const changed = box.dataset.sig !== sig;
   box.dataset.sig = sig;
-  if (!changed) return;
+  if (!changed) return false;
   box.innerHTML = "";
   box.classList.toggle("hidden", !show);
   if (show) {
-    const name = currentName;
     for (const p of rows) {
       const line = el("div", "tp-line");
       line.title = procTitle(p);
@@ -30491,7 +30863,7 @@ function renderTermProcs(v) {
       box.appendChild(line);
     }
   }
-  refitSoon(60);
+  return true;
 }
 
 async function refreshTermProcs() {
@@ -30595,6 +30967,7 @@ function setTermLandingQOpen(on) {
   termLandingQOpen = !!on;
   try { localStorage.setItem(TERM_LANDINGQ_KEY, termLandingQOpen ? "on" : "off"); } catch {}
   renderTermLandingQ(termLandingQView);
+  globalThis.CanvasPage?.refreshHeaders?.();
 }
 
 /* Rewrite the age in place, once a second: the daemon's counts move only when
@@ -30622,16 +30995,30 @@ function readTermLandingQ(name) {
 
 function renderTermLandingQ(v) {
   const box = $("term-landingq");
-  const button = $("term-landingqbtn");
   if (!box) return;
   termLandingQView = v;
+  const { changed, ticking } = paintLandingQLine(v, {
+    box, button: $("term-landingqbtn"),
+    live: currentPage === "terminal" && !!currentName,
+  });
+  // A tile's copy has no clock: its age moves when its header is repainted.
+  if (ticking && !termLandingQTick) termLandingQTick = setInterval(tickTermLandingQ, 1000);
+  else if (!ticking && termLandingQTick) { clearInterval(termLandingQTick); termLandingQTick = null; }
+  if (changed) refitSoon(60);
+}
+
+/* One session's landing queue line and its header button, into the boxes
+   `at` names (the session screen's, or a canvas tile's copy). Answers whether
+   the line was rebuilt and whether it shows an age that moves. */
+function paintLandingQLine(v, at) {
+  const { box, button, live } = at;
   const row = v ? landingQRow(v) : null;
   // `row.count > 0` and not `!!row`: landingQRow returns an object at count 0
   // too, so `!!row` kept a permanent "landing 0" control on every leader
   // whose run declares a landing collection -- and the collection exists from
   // run start, so that is every leader session, always. The sweep line this
   // replaced gated on `rows.length > 0` for the same reason.
-  const any = !!row && row.count > 0 && currentPage === "terminal" && !!currentName;
+  const any = !!row && row.count > 0 && !!live;
   if (button) {
     button.classList.toggle("hidden", !any);
     button.setAttribute("aria-pressed", termLandingQOpen ? "true" : "false");
@@ -30653,11 +31040,7 @@ function renderTermLandingQ(v) {
   const changed = box.dataset.sig !== sig;
   box.dataset.sig = sig;
   const ticking = show && row.age !== null;
-  if (!changed) {
-    if (ticking && !termLandingQTick) termLandingQTick = setInterval(tickTermLandingQ, 1000);
-    else if (!ticking && termLandingQTick) { clearInterval(termLandingQTick); termLandingQTick = null; }
-    return;
-  }
+  if (!changed) return { changed: false, ticking };
   box.innerHTML = "";
   box.classList.toggle("hidden", !show);
   if (show) {
@@ -30670,9 +31053,7 @@ function renderTermLandingQ(v) {
     if (row.age !== null) line.appendChild(el("span", "lq-oldest", `oldest ${fmtAge(row.age)}`));
     box.appendChild(line);
   }
-  if (ticking && !termLandingQTick) termLandingQTick = setInterval(tickTermLandingQ, 1000);
-  else if (!ticking && termLandingQTick) { clearInterval(termLandingQTick); termLandingQTick = null; }
-  refitSoon(60);
+  return { changed: true, ticking };
 }
 
 /* Redrawn from the rail poll (refreshCflow2Rail) and when the page changes,
@@ -30682,7 +31063,7 @@ function refreshTermLandingQ() {
   renderTermLandingQ(currentPage === "terminal" && currentName
     ? readTermLandingQ(currentName) : null);
 }
-$("term-landingqbtn")?.addEventListener("click", () => setTermLandingQOpen(!termLandingQOpen));
+$("term-landingqbtn")?.addEventListener("click", () => runHeaderVerb("term-landingqbtn", currentName));
 
 /* The session header on the page on screen. It is up wherever the session
    line is (sessionLineOnPage): the terminal (the CLI view) and the attached
@@ -30785,6 +31166,171 @@ function openTranscript(name, machine = null) {
   renderTranscriptMinimap();
   loadTranscriptPage({ older: false });
   startTranscriptPoll();
+}
+
+/* One session's HTML view in a box of its own (claunch-1ltfz.3, plan
+   c3-view): what a canvas tile shows when its CLI|HTML pair is on HTML.
+   The page's view above is one per page (`#term-log-pane` and the
+   transcript* state); this is the same reading -- the same route
+   (transcriptPath), pages (TRANSCRIPT_PAGE), record renderer
+   (renderTranscriptRecord), follow rule and trim (TRANSCRIPT_FOLLOW_MAX),
+   and the same remembered format, filter and blockbar -- held per instance,
+   so two tiles read two conversations. What the page's view has besides
+   (the timeline minimap, the unread count, "load all") stays the page's.
+   Returns `{sync, redraw, load, stop}`; `stop()` ends its poll and empties
+   the box. */
+let transcriptViewSeq = 0;
+function createTranscriptView(box, name, machine = null) {
+  transcriptViewSeq += 1;
+  const key = transcriptViewSeq;
+  const root = el("div", "log-view-tile");
+  const bar = el("fieldset", "session-view-tabs log-format-tabs");
+  bar.appendChild(el("legend", "sr-only", "Transcript format"));
+  const formats = [];
+  for (const [value, label] of [["raw", "Raw text"], ["markdown", "Markdown"]]) {
+    const lab = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "radio";
+    input.name = `log-format--tile${key}`;
+    input.value = value;
+    input.addEventListener("change", () => { if (input.checked) setTranscriptFormat(value); });
+    lab.append(input, el("span", null, label));
+    bar.appendChild(lab);
+    formats.push(input);
+  }
+  const filters = {};
+  for (const [k, label, title] of [
+    ["thinking", "thinking", "show the assistant's thinking blocks"],
+    ["tools", "tool calls", "show tool calls and their results"],
+  ]) {
+    const lab = el("label", "log-filter");
+    lab.title = title;
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.addEventListener("change", () => applyTranscriptFilter({ [k]: input.checked }));
+    lab.append(input, el("span", null, label));
+    bar.appendChild(lab);
+    filters[k] = input;
+  }
+  const pane = el("div", "log-tile-pane");
+  root.append(bar, pane);
+  box.replaceChildren(root);
+
+  const st = { seen: -1, cursor: null, more: false, busy: false, gen: 0, timer: null, stopped: false };
+
+  function sync() {
+    for (const input of formats) input.checked = input.value === transcriptFormat;
+    filters.thinking.checked = transcriptFilter.thinking !== false;
+    filters.tools.checked = transcriptFilter.tools !== false;
+    pane.classList.toggle("log-hide-thinking", transcriptFilter.thinking === false);
+    pane.classList.toggle("log-hide-tools", transcriptFilter.tools === false);
+    let shown = true;
+    try { shown = transcriptBlockbar; } catch {}
+    root.classList.toggle("blockbar-off", !shown);
+  }
+
+  /* The format moved: redraw from the records the nodes carry, as
+     setTranscriptFormat does for the page's view. */
+  function redraw() {
+    const recs = Array.from(pane.children).filter((node) =>
+      node.classList.contains("log-rec") && node.transcriptRecord);
+    if (!recs.length) return;
+    const atEnd = transcriptAtEnd(pane);
+    for (const old of recs) pane.replaceChild(renderTranscriptRecord(old.transcriptRecord), old);
+    if (atEnd) pane.scrollTop = pane.scrollHeight;
+  }
+
+  function draw(data, older) {
+    const note = pane.querySelector(".log-note");
+    if (note) note.remove();
+    const records = (data.records || []).filter((r) => older || r.seq > st.seen);
+    if (older) {
+      st.more = !!data.has_more;
+      st.cursor = data.cursor === undefined ? st.cursor : data.cursor;
+    } else if (st.cursor === null) {
+      st.cursor = data.cursor === undefined ? null : data.cursor;
+      st.more = !!data.has_more;
+    }
+    for (const r of records) if (r.seq > st.seen) st.seen = r.seq;
+    if (!records.length) {
+      if (!pane.querySelector(".log-rec")) {
+        pane.appendChild(el("div", "log-note", data.source || data.available
+          ? "this conversation has nothing to show yet"
+          : "no conversation on file for this session"));
+      }
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const r of records) frag.appendChild(renderTranscriptRecord(r));
+    if (older) {
+      const before = pane.scrollHeight;
+      const top = pane.scrollTop;
+      pane.insertBefore(frag, pane.firstChild);
+      pane.scrollTop = top + (pane.scrollHeight - before);
+      return;
+    }
+    const follow = !pane.querySelector(".log-rec") || transcriptAtEnd(pane);
+    pane.appendChild(frag);
+    if (!follow) return;
+    const kept = Array.from(pane.children).filter((node) => node.classList.contains("log-rec"));
+    const excess = kept.length - TRANSCRIPT_FOLLOW_MAX;
+    if (excess > 0) {
+      for (const node of kept.slice(0, excess)) node.remove();
+      st.cursor = Number(kept[excess].dataset.seq);
+      st.more = true;
+    }
+    pane.scrollTop = pane.scrollHeight;
+  }
+
+  async function load(older) {
+    if (st.stopped || st.busy) return false;
+    st.busy = true;
+    const gen = st.gen;
+    if (!pane.children.length) pane.appendChild(el("div", "log-note", "reading the conversation…"));
+    try {
+      const q = `limit=${TRANSCRIPT_PAGE}`
+        + (older && st.cursor !== null ? `&before=${st.cursor}` : "");
+      const res = await api(`${transcriptPath(name, machine)}?${q}`);
+      if (!res.ok) {
+        const doc = await res.json().catch(() => ({}));
+        throw new Error(doc.error || `HTTP ${res.status}`);
+      }
+      const data = await res.json();
+      if (st.stopped || gen !== st.gen) return false;
+      draw(data, !!older);
+      return true;
+    } catch (err) {
+      if (st.stopped || gen !== st.gen) return false;
+      if (!pane.querySelector(".log-rec")) {
+        pane.replaceChildren(el("div", "log-note",
+                                `could not read the conversation — ${err.message}`));
+      }
+      return false;
+    } finally {
+      st.busy = false;
+    }
+  }
+
+  pane.addEventListener("scroll", () => {
+    if (pane.scrollTop < TRANSCRIPT_NEAR_TOP && st.more && !st.busy) load(true);
+  });
+
+  function stop() {
+    if (st.stopped) return;
+    st.stopped = true;
+    st.gen += 1;
+    if (st.timer) clearInterval(st.timer);
+    st.timer = null;
+    tileTranscripts.delete(view);
+    root.remove();
+  }
+
+  const view = { name, root, pane, sync, redraw, load, stop };
+  tileTranscripts.add(view);
+  sync();
+  load(false);
+  st.timer = setInterval(visiblePoll(() => load(false), () => st.timer), TRANSCRIPT_POLL_MS);
+  return view;
 }
 
 /* Leaving the page. Called centrally by route(), like every other page's
@@ -33319,7 +33865,8 @@ const PANE_INSTANCE_MODULES = {
   chat: "ChatMode",
 };
 function paneInstanceKinds() {
-  return ["run", "chart", "threads", "qa", "both", ...Object.keys(PANE_INSTANCE_MODULES)];
+  return ["run", "chart", "threads", "qa", "both", "briefing", "fleet",
+          ...Object.keys(PANE_INSTANCE_MODULES)];
 }
 
 /* One pane of one session, drawn into `body` as an instance of its own (the
@@ -33357,6 +33904,27 @@ function mountPaneInstance(kind, body, name, opts = {}) {
   if (kind === "chart") {
     const flow = globalThis.DurableFlow?.mount(body, name, { api }) || null;
     return { kind, unmount() { if (flow) flow.unmount(); } };
+  }
+  // The briefing card (claunch-1ltfz.2): drawn from the same cache as the
+  // session screen's strip and window, and redrawn with them when a briefing
+  // lands (paintBriefingPanes), so the ⟳ on any surface moves all of them.
+  if (kind === "briefing") {
+    const entry = { name, body };
+    briefingInstances.add(entry);
+    if (!briefingCache.has(name)) fetchBriefing(name, false);
+    body.replaceChildren(renderBriefingCard(name, briefingCache.get(name)));
+    return {
+      kind,
+      unmount() { briefingInstances.delete(entry); body.replaceChildren(); },
+    };
+  }
+  // The milestone fleet the session belongs to, as an instance of its own
+  // (fleet-pane.js create): its poll and state are this window's.
+  if (kind === "fleet") {
+    const inst = globalThis.FleetPane?.create ? globalThis.FleetPane.create() : null;
+    if (!inst) return null;
+    inst.mount(body, name);
+    return { kind, inst, unmount() { inst.unmount(); } };
   }
   if (isTalkPane(kind)) {
     const inst = globalThis.TalkPane?.create ? globalThis.TalkPane.create() : null;
@@ -33457,25 +34025,26 @@ async function refreshSplit(kind = "run", target) {
   renderSplit(rec, data);
 }
 
-/* The ⬒ button: writes the choice down; syncSplitPane (via the setter) is
-   what actually opens and closes the pane, so a press and a reload agree. */
-$("term-splitbtn").addEventListener("click", () => toggleSplitPane("run"));
-$("term-simsbtn").addEventListener("click", () => toggleSplitPane("sims"));
-$("term-categorybtn").addEventListener("click", () => toggleSplitPane("category"));
-$("term-rebrief").addEventListener("click", () => toggleSplitPane("packs"));
-$("term-subprocbtn").addEventListener("click", () => toggleSplitPane("subprocs"));
-$("term-chartbtn").addEventListener("click", () => toggleSplitPane("chart"));
+/* The pane buttons go through HEADER_PANES (openHeaderPane). The ⬒ button:
+   writes the choice down; syncSplitPane (via the setter) is what actually
+   opens and closes the pane, so a press and a reload agree. */
+$("term-splitbtn").addEventListener("click", () => openHeaderPane("term-splitbtn", currentName));
+$("term-simsbtn").addEventListener("click", () => openHeaderPane("term-simsbtn", currentName));
+$("term-categorybtn").addEventListener("click", () => openHeaderPane("term-categorybtn", currentName));
+$("term-rebrief").addEventListener("click", () => openHeaderPane("term-rebrief", currentName));
+$("term-subprocbtn").addEventListener("click", () => openHeaderPane("term-subprocbtn", currentName));
+$("term-chartbtn").addEventListener("click", () => openHeaderPane("term-chartbtn", currentName));
 // The session's own shell (cli-pane.js): always available — every session
 // has one, and the daemon spawns it on the pane's first viewer.
-$("term-clibtn").addEventListener("click", () => toggleSplitPane("cli"));
-$("term-vmbtn").addEventListener("click", () => toggleSplitPane("vm"));
-$("term-wrapupbtn").addEventListener("click", () => toggleSplitPane("wrapup"));
-$("term-planbtn").addEventListener("click", () => toggleSplitPane("plan"));
-$("term-chatbtn").addEventListener("click", () => toggleSplitPane("chat"));
-$("term-qabtn").addEventListener("click", () => toggleSplitPane("qa"));
-$("term-threadsbtn").addEventListener("click", () => toggleSplitPane("threads"));
-$("term-beadstreebtn").addEventListener("click", () => toggleSplitPane("beadstree"));
-$("term-fleetbtn").addEventListener("click", () => toggleSplitPane("fleet"));
+$("term-clibtn").addEventListener("click", () => openHeaderPane("term-clibtn", currentName));
+$("term-vmbtn").addEventListener("click", () => openHeaderPane("term-vmbtn", currentName));
+$("term-wrapupbtn").addEventListener("click", () => openHeaderPane("term-wrapupbtn", currentName));
+$("term-planbtn").addEventListener("click", () => openHeaderPane("term-planbtn", currentName));
+$("term-chatbtn").addEventListener("click", () => openHeaderPane("term-chatbtn", currentName));
+$("term-qabtn").addEventListener("click", () => openHeaderPane("term-qabtn", currentName));
+$("term-threadsbtn").addEventListener("click", () => openHeaderPane("term-threadsbtn", currentName));
+$("term-beadstreebtn").addEventListener("click", () => openHeaderPane("term-beadstreebtn", currentName));
+$("term-fleetbtn").addEventListener("click", () => openHeaderPane("term-fleetbtn", currentName));
 
 /* One pane, two contents: pressing the lit button closes it, pressing the
    other one switches what the open pane shows. */

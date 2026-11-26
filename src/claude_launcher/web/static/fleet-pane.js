@@ -64,102 +64,116 @@ globalThis.FleetPane = (() => {
   }
 
   // ------------------------------------------------------------ the pane
-  let P = null;   // { name, el, host, timer, seq, member, status, error, busy, notice, loading }
+  /* One pane: its own state, poll and host. The session screen's split pane
+     is the default instance below; a canvas window of a tile's session makes
+     one of its own (create, claunch-1ltfz.2), so two of them never stop each
+     other's poll or draw into each other's host. */
+  function makePane() {
+    let P = null;   // { name, el, host, timer, seq, member, status, error, busy, notice, loading }
 
-  const node = (tag, cls, text) => {
-    const n = document.createElement(tag);
-    if (cls) n.className = cls;
-    if (text != null) n.textContent = text;
-    return n;
+    const node = (tag, cls, text) => {
+      const n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text != null) n.textContent = text;
+      return n;
+    };
+
+    function draw() {
+      if (!P || !P.el) return;
+      const box = node("div", "fl-pane");
+      box.setAttribute("aria-label", "Fleet 창");
+      const m = P.member;
+      if (!m) {
+        box.appendChild(node("p", "fl-muted fl-pane-none", members === null
+          ? "읽는 중…" : `${P.name} 은 마일스톤 fleet 실행에 속하지 않는다`));
+        P.el.replaceChildren(box);
+        return;
+      }
+      const who = node("p", "fl-pane-role");
+      who.dataset.role = m.role;
+      who.textContent = `${P.name} · ${FLEET_ROLE_LABEL[m.role] || m.role} · ${m.launch}`;
+      box.appendChild(who);
+      if (P.error) box.appendChild(node("p", "wt-error", P.error));
+      if (!P.status) box.appendChild(node("p", "fl-muted", P.loading ? "읽는 중…" : ""));
+      else {
+        const view = globalThis.FleetPage && globalThis.FleetPage.statusView;
+        if (typeof view !== "function") box.appendChild(node("p", "wt-error", "fleet-page.js 가 없다"));
+        else for (const n of view(P.status, {
+          press, refresh: () => loadStatus({ quiet: true }), rerender: draw, busy: P.busy, notice: P.notice,
+          me: m.role === "worker" ? P.name : "",
+        })) box.appendChild(n);
+      }
+      P.el.replaceChildren(box);
+    }
+
+    async function loadStatus({ quiet = false } = {}) {
+      if (!P || !P.member) return;
+      const mine = ++P.seq, cur = P, id = P.member.launch;
+      if (!quiet) { P.loading = true; draw(); }
+      let got;
+      try { got = await json(`/api/fleet/launches/${encodeURIComponent(id)}/status`); }
+      catch (err) { got = { ok: false, status: 0, body: { error: String(err && err.message || err) } }; }
+      if (P !== cur || mine !== P.seq) return;
+      P.loading = false;
+      if (got.ok) { P.status = got.body; P.error = ""; }
+      else { P.error = got.body.error || `HTTP ${got.status}`; }
+      draw();
+    }
+
+    async function press(a) {
+      const cur = P;
+      if (!cur || !cur.member) return;
+      const notice = await globalThis.FleetPage.pressAction(cur.member.launch, a, (id) => {
+        if (P !== cur) return;
+        cur.busy = id;
+        if (id) cur.notice = "";
+        draw();
+      });
+      if (notice === null || P !== cur) return;
+      cur.notice = notice;
+      await loadStatus({ quiet: true });
+    }
+
+    async function open() {
+      const cur = P;
+      await loadMembers(true);
+      if (P !== cur) return;
+      P.member = (members || {})[P.name] || null;
+      draw();
+      if (P.member) await loadStatus();
+    }
+
+    function mount(target, session) {
+      if (P && P.host === target && P.name === session && target.contains(P.el)) return;
+      unmount();
+      const el = document.createElement("div");
+      el.className = "fleet-pane-host";
+      target.replaceChildren(el);
+      P = { name: session, el, host: target, timer: null, seq: 0, member: null, status: null,
+        error: "", busy: "", notice: "", loading: false };
+      draw();
+      open();
+      if (typeof setInterval === "function") {
+        const cur = P;
+        P.timer = setInterval(() => { if (P === cur) loadStatus({ quiet: true }); }, FLEET_PANE_EVERY);
+      }
+    }
+
+    function unmount() {
+      if (!P) return;
+      if (P.timer !== null && typeof clearInterval === "function") clearInterval(P.timer);
+      if (P.el) P.el.remove();
+      P = null;
+    }
+    return { mount, unmount, state: () => P };
+  }
+
+  const screen = makePane();
+  const create = () => {
+    const pane = makePane();
+    return { mount: pane.mount, unmount: pane.unmount };
   };
 
-  function draw() {
-    if (!P || !P.el) return;
-    const box = node("div", "fl-pane");
-    box.setAttribute("aria-label", "Fleet 창");
-    const m = P.member;
-    if (!m) {
-      box.appendChild(node("p", "fl-muted fl-pane-none", members === null
-        ? "읽는 중…" : `${P.name} 은 마일스톤 fleet 실행에 속하지 않는다`));
-      P.el.replaceChildren(box);
-      return;
-    }
-    const who = node("p", "fl-pane-role");
-    who.dataset.role = m.role;
-    who.textContent = `${P.name} · ${FLEET_ROLE_LABEL[m.role] || m.role} · ${m.launch}`;
-    box.appendChild(who);
-    if (P.error) box.appendChild(node("p", "wt-error", P.error));
-    if (!P.status) box.appendChild(node("p", "fl-muted", P.loading ? "읽는 중…" : ""));
-    else {
-      const view = globalThis.FleetPage && globalThis.FleetPage.statusView;
-      if (typeof view !== "function") box.appendChild(node("p", "wt-error", "fleet-page.js 가 없다"));
-      else for (const n of view(P.status, {
-        press, refresh: () => loadStatus({ quiet: true }), rerender: draw, busy: P.busy, notice: P.notice,
-        me: m.role === "worker" ? P.name : "",
-      })) box.appendChild(n);
-    }
-    P.el.replaceChildren(box);
-  }
-
-  async function loadStatus({ quiet = false } = {}) {
-    if (!P || !P.member) return;
-    const mine = ++P.seq, cur = P, id = P.member.launch;
-    if (!quiet) { P.loading = true; draw(); }
-    let got;
-    try { got = await json(`/api/fleet/launches/${encodeURIComponent(id)}/status`); }
-    catch (err) { got = { ok: false, status: 0, body: { error: String(err && err.message || err) } }; }
-    if (P !== cur || mine !== P.seq) return;
-    P.loading = false;
-    if (got.ok) { P.status = got.body; P.error = ""; }
-    else { P.error = got.body.error || `HTTP ${got.status}`; }
-    draw();
-  }
-
-  async function press(a) {
-    const cur = P;
-    if (!cur || !cur.member) return;
-    const notice = await globalThis.FleetPage.pressAction(cur.member.launch, a, (id) => {
-      if (P !== cur) return;
-      cur.busy = id;
-      if (id) cur.notice = "";
-      draw();
-    });
-    if (notice === null || P !== cur) return;
-    cur.notice = notice;
-    await loadStatus({ quiet: true });
-  }
-
-  async function open() {
-    const cur = P;
-    await loadMembers(true);
-    if (P !== cur) return;
-    P.member = (members || {})[P.name] || null;
-    draw();
-    if (P.member) await loadStatus();
-  }
-
-  function mount(target, session) {
-    if (P && P.host === target && P.name === session && target.contains(P.el)) return;
-    unmount();
-    const el = document.createElement("div");
-    el.className = "fleet-pane-host";
-    target.replaceChildren(el);
-    P = { name: session, el, host: target, timer: null, seq: 0, member: null, status: null,
-      error: "", busy: "", notice: "", loading: false };
-    draw();
-    open();
-    if (typeof setInterval === "function") {
-      const cur = P;
-      P.timer = setInterval(() => { if (P === cur) loadStatus({ quiet: true }); }, FLEET_PANE_EVERY);
-    }
-  }
-
-  function unmount() {
-    if (!P) return;
-    if (P.timer !== null && typeof clearInterval === "function") clearInterval(P.timer);
-    if (P.el) P.el.remove();
-    P = null;
-  }
-
-  return { mount, unmount, memberOf, loadMembers, _state: () => P };
+  return { mount: screen.mount, unmount: screen.unmount, create, memberOf, loadMembers,
+    _state: () => screen.state() };
 })();

@@ -121,10 +121,10 @@ new Function(
    slice("railTimerLine"), slice("scopeSession"), slice("sessCflowRun"),
    slice("termTimerRun"), slice("termSessionReminder"),
    slice("termTimerSubject"), table("TERM_TIMER_HOLD_GLYPH"),
-   slice("renderTermTimer"), slice("termTimerHold"), slice("termTimerTitle"),
+   slice("renderTermTimer"), slice("readTermTimer"), slice("termTimerHold"), slice("termTimerTitle"),
    table("TERM_TIMER_SKIPPABLE"), slice("termTimerSkip"),
-   slice("termTimerSkipTitle"), slice("paintTermTimerSkip"),
-   slice("paintTermTimer"), slice("setTipOnChange"),
+   slice("termTimerSkipTitle"), slice("paintTermTimerSkip"), slice("paintTermTimerSkipBox"),
+   slice("paintTermTimer"), slice("paintTimerChip"), slice("setTipOnChange"),
    // slice() cuts from the `function` keyword, so the modifier in front of
    // it has to be put back — and asserting it was there is the point: the
    // click writes to the daemon, and a synchronous version of it could not.
@@ -137,6 +137,11 @@ exports.render = renderTermTimer;
 exports.paint = paintTermTimer;
 exports.hold = termTimerHold;
 exports.read = () => termTimerRead;
+exports.readFor = (name) => readTermTimer(name);
+exports.paintInto = (box, skip, read, live) =>
+  paintTimerChip(box, skip, read, live, termTimerBusy, termTimerSkipBusy);
+exports.skipWith = (read) => termTimerSkipClick(read);
+exports.clickWith = (read) => termTimerClick(read);
 exports.age = (sec) => { termTimerRead.at -= sec * 1000; };
 exports.setWorld = (name, runs, reminder) => {
   currentName = name;
@@ -144,6 +149,7 @@ exports.setWorld = (name, runs, reminder) => {
   sessionsCache = name ? [{ name, ...(reminder
     ? { session_reminder: reminder } : {}) }] : [];
 };
+exports.addSession = (rec) => { sessionsCache.push(rec); };
 `)(ctx, $, el, location, cflowAction, () => Promise.resolve());
 
 let failures = 0;
@@ -728,9 +734,12 @@ check("...named as a group", /id="term-reminder"[^>]*role="group"/.test(html), t
 /* One repaint paints both, which is what puts the skip on the same 1s
    interval as the countdown it sits against. A skip painted only by the 2s
    poll would linger for two seconds on a run that has just gone quiet. */
+// The painter is paintTimerChip since a tile's copy draws the pair too
+// (claunch-1ltfz.4); the screen's repaint goes through it.
 check("the chip's own repaint paints it",
-      /paintTermTimerSkip\(line \? termTimerSkip\(\) : null\)/
-        .test(slice("paintTermTimer")), true);
+      /paintTermTimerSkipBox\(skipBox, line \? termTimerSkip\(read\) : null, skipBusy, wire\)/
+        .test(slice("paintTimerChip"))
+        && /paintTimerChip\(box, \$\("term-timer-skip"\)/.test(slice("paintTermTimer")), true);
 
 /* ---- the stylesheet -------------------------------------------------- */
 const rules = css.replace(/\/\*[\s\S]*?\*\//g, "");
@@ -781,6 +790,56 @@ check("...and the controls inside it draw no border of their own",
 for (const [state, colour] of [["due", "#4d3800"], ["held", "#3c2e5c"], ["stopped", "#8b2e2e"]])
   check(`...and the frame wears the ${state} border instead`,
         new RegExp(`\\.term-reminder:has\\(> [^)]*\\.${state}:not\\(\\.hidden\\)\\) \\{\\s*border-color:\\s*${colour}`).test(rules), true);
+
+/* ---- two canvas tiles: each chip is its own session's (claunch-1ltfz.4) --
+   A tile's copy of the header draws the clock of the tile's session, not of
+   the session the screen is attached to, and its presses act on that same
+   session. Two tiles, two runs with different clocks: each box must say its
+   own run's countdown, and the skip pressed on the second must reach the
+   second run's slot. The screen's own chip is left as it was. */
+{
+  const tileA = { chip: node("button"), skip: node("button") };
+  const tileB = { chip: node("button"), skip: node("button") };
+  const a = run("s19");
+  const b = Object.assign(run("s20"), { cwd: "F:/other" });
+  b.timers.reminder.due_in = 30;
+  ctx.setWorld("s19", [a, b]);
+  ctx.render();
+  const screenText = chip.kids.map((k) => k.text).join("");
+  const readA = ctx.readFor("s19");
+  const readB = ctx.readFor("s20");
+  ctx.paintInto(tileA.chip, tileA.skip, readA, true);
+  ctx.paintInto(tileB.chip, tileB.skip, readB, true);
+  const textOf = (t) => t.chip.kids.map((k) => k.text).join("");
+  check("two tiles: each reading is of its own session", [readA.name, readB.name], ["s19", "s20"]);
+  check("two tiles: the two chips say different clocks", textOf(tileA) !== textOf(tileB), true);
+  check("two tiles: the first tile's chip is the screen's (same session)", textOf(tileA), screenText);
+  check("two tiles: the second says its own run's 30 s countdown",
+        /0:30|30s/.test(textOf(tileB)), true);
+  check("two tiles: both skips are up (both reminders are counting)",
+        [tileA.skip.classList.contains("hidden"), tileB.skip.classList.contains("hidden")], [false, false]);
+  check("two tiles: a tile's skip box is not wired by the painter (HEADER_VERBS presses it)",
+        (tileB.skip.handlers.click || []).length, 0);
+  posts.length = 0;
+  holdPost = null;
+  await ctx.skipWith(readB);
+  check("two tiles: the second tile's skip reaches the second run",
+        posts, [{ path: "/api/cflow/reminder/skip", body: { cwd: "F:/other", scope: "s20" } }]);
+  posts.length = 0;
+  await ctx.clickWith(ctx.readFor("s20"));
+  check("two tiles: the second tile's switch reaches the second run",
+        posts, [{ path: "/api/cflow/reminder", body: { cwd: "F:/other", scope: "s20", enabled: false } }]);
+  check("two tiles: the second tile's switch flips that run's own record",
+        b.timers.reminder.enabled, false);
+  check("two tiles: ...and leaves the attached session's run alone", a.timers.reminder.enabled, true);
+  // A tile session with no run, only its session reminder: the reading's
+  // subject is named after the tile's session, not the attached one.
+  ctx.addSession({ name: "s30", session_reminder: { paused: false,
+    role: { running: true, enabled: true, interval: 300, due_in: 120, fired_ago: null, state: "counting" } } });
+  const readC = ctx.readFor("s30");
+  check("two tiles: a run-less tile's clock is named after its own session",
+        [readC.name, readC.pick && readC.pick.scope], ["s30", "s30"]);
+}
 
 if (failures) {
   console.error(`${failures} check(s) failed`);

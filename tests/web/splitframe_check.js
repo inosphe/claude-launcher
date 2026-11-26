@@ -246,7 +246,10 @@ function frameModule() {
   const toggles = ["term-splitbtn", "term-simsbtn", "term-categorybtn", "term-chartbtn", "term-rebrief", "term-qabtn", "term-threadsbtn", "term-clibtn", "term-vmbtn", "term-wrapupbtn", "term-planbtn", "term-chatbtn", "term-subprocbtn", "term-beadstreebtn", "term-fleetbtn"];
   for (const id of toggles) {
     assert.match(html, new RegExp(`<button id="${id}" class="term-btn split-btn[ "]`), `${id} carries .split-btn`);
-    assert.ok(app.includes(`$("${id}").addEventListener("click", () => toggleSplitPane(`), `${id} toggles the pane`);
+    // The press goes through the header's pane table (claunch-1ltfz.2),
+    // which toggles the pane on the session screen.
+    assert.ok(app.includes(`$("${id}").addEventListener("click", () => openHeaderPane("${id}", currentName));`), `${id} toggles the pane`);
+    assert.ok(new RegExp(`"${id}": "[a-z]+"`).test(app.slice(app.indexOf("const HEADER_PANES = {"))), `${id} is in HEADER_PANES`);
     assert.ok(new RegExp(`"${id}": "[^"]+"`).test(toolbar), `${id} has a compact-header glyph (toolbar.js)`);
   }
   for (const [kind, spec] of Object.entries(ctx.SPLIT_PANES)) {
@@ -262,7 +265,11 @@ function frameModule() {
     assert.ok(html.includes(`>${spec.title}</button>`), `${kind}: the head reads like its button`);
     assert.ok(spec.on && spec.off, kind);
   }
-  assert.ok(/\$\("term-brief"\)\.addEventListener\("click",[\s\S]{0,240}toggleSplitPane\("briefing"\)/.test(app),
+  // The press goes through the header's pane table (claunch-1ltfz.2) to
+  // toggleBriefTop, which opens the window while the panels float.
+  assert.ok(app.includes('$("term-brief").addEventListener("click", () => openHeaderPane("term-brief", currentName));'),
+            "the briefing button goes through openHeaderPane");
+  assert.ok(/function toggleBriefTop\(\) \{[\s\S]{0,240}toggleSplitPane\("briefing"\)/.test(app),
             "the briefing button opens its window while the panels float");
   assert.ok(/\.term-btn\.split-btn\[aria-pressed="true"\] \{/.test(css), "pressed is styled by class");
   assert.ok(/\.term-btn\.split-btn\.has-resource \{/.test(css), "lit is styled by class");

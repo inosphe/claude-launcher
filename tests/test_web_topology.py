@@ -840,6 +840,8 @@ CHECKS = [
         "railhome_check.js",
         "gotocard_check.js",
         "headerverbs_check.js",
+        "tiletranscript_check.js",
+        "connsource_check.js",
         "gotogate_check.js",
         "wfgoto_check.js",
         "typing_check.js",
@@ -2395,6 +2397,10 @@ def test_reparent_entry_points_are_wired():
                      r"\.\.\.\(plus \? \[plus\] : \[\]\),\s*"
                      r"\.\.\.\(pin \? \[pin\] : \[\]\)", app), \
         "rail actions are not ordered sess-move, sess-plus, pin"
-    # the header button opens the same dialog for the open session
-    assert re.search(r'\$\("term-reparent"\)\.addEventListener\("click", \(\) => \{\s*'
-                     r"if \(currentName\) openReparentModal\(currentName\);", app)
+    # the header button opens the same dialog for the open session, through
+    # the header's verb table (claunch-1ltfz.4: a canvas tile's copy runs the
+    # same entry on the tile's session; runHeaderVerb ignores a press with no
+    # session, as the old `if (currentName)` did)
+    assert re.search(r'\$\("term-reparent"\)\.addEventListener\("click", \(\) => '
+                     r'runHeaderVerb\("term-reparent", currentName\)\);', app)
+    assert '"term-reparent": (name) => openReparentModal(name),' in app

@@ -234,7 +234,6 @@ const HARNESS = [
         setLinkFocus: (link, on) => {
           if (link) window.__focusFrames.push({ name: link.name, on });
         },
-        action: (verb, name) => { window.__actions.push({ verb, name }); },
         verb: (id, name) => { window.__actions.push({ verb: id, name }); },
         forward: (name, id, value) => { window.__forwarded.push({ name, id, value }); },
         screenHoldsSize: (name) => name === window.__screenHolds,
@@ -836,8 +835,9 @@ const HARNESS = [
       order);
 
     // A press on the bar: a lifecycle control acts on the tile's session in
-    // place; any other control is carried to that session's screen
-    // (hooks.forward) and acts on nothing here.
+    // place. Nothing is carried to the session screen any more
+    // (claunch-1ltfz.4 removed hooks.forward): a control the tile's tables do
+    // not name keeps its own default action, and the page stays on the canvas.
     const presses = await page.evaluate(() => {
       window.__actions.length = 0;
       window.__forwarded.length = 0;
@@ -874,12 +874,8 @@ const HARNESS = [
        "term-retro", "term-observer", "term-webdebug"]
         .every((k) => presses.actions.some((a) => a.verb === k && a.name === "s2"))
         && !presses.forwarded.some((f) => f.id === "term-goto"), presses);
-    check("a tile's other presses go to its session's screen, by control",
-      presses.forwarded.length === 2
-        && presses.forwarded[0].name === "s2" && presses.forwarded[0].id === "term-brief"
-        && presses.forwarded[1].id === "term-view" && presses.forwarded[1].value === "html"
-        && presses.htmlChecked === false && presses.before === presses.after,
-      presses);
+    check("a tile's other presses are carried nowhere and the page stays put",
+      presses.forwarded.length === 0 && presses.before === presses.after, presses);
 
     /* ---- the grid's colour (th-0cdcb8 m-8872ca3c 「하단 흰색 바」) ----
 

@@ -131,7 +131,9 @@ def test_the_session_vm_pane_is_wired_into_the_dashboard_header():
     assert kindlist and '"vm"' in kindlist.group(1) and '"cli"' in kindlist.group(1)
     assert re.search(r'if \(kind === "vm"\) \{ globalThis\.VmSessionPane\?\.mount', app)
     assert re.search(r'if \(kind === "vm"\) globalThis\.VmSessionPane\?\.unmount', app)
-    assert 'toggleSplitPane("vm")' in app
+    # The button opens its pane through the header's pane table (claunch-1ltfz.2).
+    assert '"term-vmbtn": "vm"' in app
+    assert '$("term-vmbtn").addEventListener("click", () => openHeaderPane("term-vmbtn", currentName));' in app
     # the pane is the VM page in session mode: no route of its own, nothing written with innerHTML
     assert "vm?embed=1&session=" in pane and "innerHTML" not in pane and "fetch(" not in pane
 
