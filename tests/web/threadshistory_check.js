@@ -370,6 +370,42 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   view.scrollHeight = 900;
   view.scrollTop = 0;
 
+  // A read still in flight does not decide the end (review s7443-c, second
+  // round): the page polls the list every few seconds, and a tick that finds
+  // the list changed redraws while that read is out. That redraw must not
+  // spend the mark at the height of the conversation drawn from the kept
+  // copy -- the read behind it answers with messages below those.
+  view.scrollHeight = 900;
+  view.scrollTop = 0;
+  const unheldPoll = ctx.api;
+  let releasePoll;
+  const heldPoll = new Promise(r => { releasePoll = r; });
+  // The list moved: its rows come back newer than the ones the page holds, so
+  // poll()'s list-changed branch redraws instead of skipping as "unchanged".
+  const movedIndex = {...index, threads: index.threads.map(t => ({...t,
+    updated_at: t.id === 'th-1' ? '2026-10-15T10:09:00+00:00' : t.updated_at}))};
+  ctx.api = async url => {
+    if (url.startsWith('/api/threads/th-')) return heldPoll.then(() => unheldPoll(url));
+    if (url.startsWith('/api/threads/index')) return {ok: true, status: 200, json: async () => movedIndex};
+    return unheldPoll(url);
+  };
+  page.open('tree', 'th-1');    // the kept copy paints; its read is held
+  assert.strictEqual(view.scrollTop, 900, 'the kept copy is put at its own end before the read answers');
+  // The tick redraws on the list change and then reads the stale conversation,
+  // so it cannot be awaited before the held read is released: the redraw lands
+  // first, and the await below is the tick's own read coming back.
+  const polled = page.poll();
+  await tick();
+  assert.strictEqual(view.scrollTop, 900, 'the poll redraw does not spend the mark');
+  view.scrollHeight = 1500;     // the held read answers with messages below the kept ones
+  releasePoll();
+  await polled;
+  await settle();
+  ctx.api = unheldPoll;
+  assert.strictEqual(view.scrollTop, 1500, 'the end is the height the held read drew');
+  view.scrollHeight = 900;
+  view.scrollTop = 0;
+
   // Picking another thread in the list, and switching mode, are first entries
   // too (s7450's note): each opens the conversation it shows at its end.
   page.open('tree', 'th-2');

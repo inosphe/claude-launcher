@@ -80,15 +80,15 @@
     // the page says so once instead of scrolling nowhere.
     jump: null, jumpMiss: "",
     // A conversation opened at its end (claunch-8aw16.5): set by open() when
-    // the address names no message, spent by the first render after a read
-    // moved `detailSeq`. A kept conversation is drawn at the height it had
-    // when it was last read, so the paint that draws it must not spend this --
-    // the read behind it may answer with newer messages below that
-    // (bottomSeq is the read sequence open() saw). A redraw of an entry
-    // already drawn keeps the reader's place (claunch-br084.1), so the mark is
-    // gone by then.
+    // the address names no message, spent by the render the read answers --
+    // loadDetail() sets `bottomFresh` to the thread it read. The paints before
+    // that answer (the kept copy, the poll's redraw while the read is out)
+    // draw the conversation at the height it had when it was last read, and
+    // the read can bring newer messages below that, so they must not spend the
+    // mark. A redraw after it is spent keeps the reader's place
+    // (claunch-br084.1), so the mark and `bottomFresh` go together there.
     bottomNext: false,
-    bottomSeq: 0,
+    bottomFresh: false,
   };
   // The sent drafts outlive the page (localStorage): a reload during the
   // window above draws them again. A draft is dropped when a read shows a
@@ -406,6 +406,9 @@
       // any other failed read, so the next successful one clears the message.
       if (!data || !data.thread) throw new Error("the thread read returned no thread");
       state.detail = withOlderPages(state.detail, id, data);
+      // This read answered for `id`: the render below is the one a first entry
+      // waits for before it lands at the end (claunch-8aw16.5).
+      state.bottomFresh = id;
       keepDetail(state.detail);
       settleSent(id, state.detail.messages || []);
       state.detailError = "";
@@ -1144,13 +1147,14 @@
     if (!id || !d || !d.thread || d.thread.id !== id) return;   // nothing drawn yet
     const view = document.getElementById("threads-view");
     if (view) view.scrollTop = view.scrollHeight;
-    // The mark is spent only in a render after a read moved `detailSeq`. A
-    // conversation drawn from the kept copy is at the height it had when it
-    // was last read, and the read behind it can answer with newer messages
-    // below that; a paint before the read must not spend the mark, or the
-    // newest message stays under the fold (claunch-8aw16.5 rework, review
-    // s7443-c).
-    if (state.detailSeq > state.bottomSeq) state.bottomNext = false;
+    // The mark is spent only by the render the read answered: loadDetail() sets
+    // bottomFresh to the thread it read, and this checks that it is the thread
+    // drawn here. A conversation drawn from the kept copy, or redrawn by the
+    // poll while the read is still out, is at the height it had when it was
+    // last read -- spending the mark there leaves the newest message under the
+    // fold (claunch-8aw16.5, review s7443-c). bottomFresh goes with the mark so
+    // a later poll redraw keeps the reader's place (claunch-br084.1).
+    if (state.bottomFresh === id) { state.bottomNext = false; state.bottomFresh = false; }
   }
 
   /* Whether the pages read so far hold message `mid`. */
@@ -1553,7 +1557,7 @@
     // goes to that message instead (claunch-6t2m1.1.1) -- the message it
     // names is the one the reader asked for.
     state.bottomNext = !mid;
-    state.bottomSeq = state.detailSeq;
+    state.bottomFresh = false;
     startPoll();
     restoreSent();
     restoreDetail();
