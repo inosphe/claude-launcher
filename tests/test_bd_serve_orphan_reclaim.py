@@ -274,8 +274,10 @@ HOLD_ENV = "CLAUNCH_TEST_HOLD_LIVE_SERVE"
 def _fake_bd(tmp_path) -> Path:
     """A ``bd`` script: ``version`` prints one, ``serve`` answers readiness.
 
-    ``serve`` also starts a child in its own group, the way ``bd serve`` starts
-    ``bd db-proxy-child``, so a reap that kills only the leader shows up.
+    ``serve`` also starts a child, the way ``bd serve`` starts
+    ``bd db-proxy-child``. The child is in the serve's process group (the
+    serve leads it, :func:`_spawn_fake_serve`), so a reap that signals only
+    the leader's pid instead of its group leaves the child and shows up.
 
     **It ends itself when its parent changes** (claunch-4d3qx A'). The parent
     pid is recorded at start and compared every :data:`ORPHAN_POLL` seconds:
@@ -733,3 +735,162 @@ def test_a_sigkilled_daemon_leaves_no_serve_after_the_next_boot(tmp_path):
             with contextlib.suppress(OSError):
                 os.killpg(os.getpgid(pid), signal.SIGKILL)
     assert _processes_running(binary) == []
+
+
+# --------------------------------------------------------------------------- #
+# serves no record names (claunch-4d3qx.1): reported, never signalled
+# --------------------------------------------------------------------------- #
+def _no_signals(monkeypatch):
+    """Any signal from the scan fails the test."""
+    def refuse(*a):
+        raise AssertionError(f"the unrecorded-serve scan signalled {a}")
+
+    monkeypatch.setattr(bd_serve.os, "kill", refuse)
+    monkeypatch.setattr(bd_serve.os, "killpg", refuse)
+    monkeypatch.setattr(bd_serve, "kill_process_group", refuse)
+
+
+def _scan_table(monkeypatch, tmp_path, table, *, record_pid=None, daemons=()):
+    """``table``: pid -> (argv, ppid). A record naming ``record_pid`` is put
+    on one registered board; ``daemons`` are the pids that read as daemons."""
+    beads = tmp_path / "ws" / ".beads"
+    beads.mkdir(parents=True, exist_ok=True)
+    if record_pid is not None:
+        bd_serve.write_record(beads, {
+            "url": "http://127.0.0.1:1", "pid": record_pid, "pgid": record_pid,
+            "board": "alpha", "started_at": "2026-11-26T00:00:00Z", "bd_version": "1.3.4"})
+    monkeypatch.setattr(bd_serve.beads_db, "listing", lambda root=None: [
+        {"board": "alpha", "db": str(beads / "beads.db"), "root": str(beads.parent)}])
+    monkeypatch.setattr(bd_serve, "_proc_cmdline",
+                        lambda pid: table[pid][0] if pid in table else None)
+    monkeypatch.setattr(bd_serve, "_proc_stat",
+                        lambda pid: (table[pid][1], pid, 1000) if pid in table else None)
+    monkeypatch.setattr(bd_serve, "_is_a_daemon", lambda pid: pid in daemons)
+    _no_signals(monkeypatch)
+
+
+SERVE = ["bd", "serve", "--addr", "127.0.0.1:0"]
+
+
+@pytest.mark.parametrize("argv, ppid, record_pid, daemons, warned", [
+    (SERVE, 50, None, (), True),                                  # the three conditions
+    (["/usr/bin/python3", "/x/bin/bd", "serve"], 50, None, (), True),  # bd as a script
+    (SERVE, 50, 7, (), False),                                    # a record names it
+    (SERVE, 50, None, (50,), False),                              # a daemon parents it
+    (SERVE, 4242, None, (), False),                               # this process parents it
+    (["bd", "version"], 50, None, (), False),                     # not a serve
+    (["python3", "-c", "...", "watch", "/x/bin/bd", "db-proxy-child"], 50, None, (), False),
+    (["bdx", "serve"], 50, None, (), False),                      # another program
+])
+def test_the_scan_reports_only_an_unrecorded_serve_no_daemon_parents(
+        monkeypatch, tmp_path, caplog, argv, ppid, record_pid, daemons, warned):
+    _scan_table(monkeypatch, tmp_path, {7: (argv, ppid)},
+                record_pid=record_pid, daemons=daemons)
+    with caplog.at_level("WARNING", logger=bd_serve.log.name):
+        found = bd_serve.warn_unrecorded_serves(pids=lambda: [7], own_pid=4242, binary="bd")
+    assert [f["pid"] for f in found] == ([7] if warned else [])
+    lines = [r.getMessage() for r in caplog.records if "unrecorded serve" in r.getMessage()]
+    assert len(lines) == (1 if warned else 0)
+    if warned:
+        assert "pid 7 " in lines[0] and "parent 50" in lines[0]
+        assert " ".join(argv) in lines[0] and "not stopped" in lines[0]
+
+
+def test_a_pid_the_reaper_just_signalled_is_not_reported(monkeypatch, tmp_path):
+    _scan_table(monkeypatch, tmp_path, {7: (SERVE, 50)})
+    assert bd_serve.warn_unrecorded_serves(
+        pids=lambda: [7], own_pid=4242, binary="bd", known={7}) == []
+
+
+def test_an_unreadable_stat_leaves_the_process_out(monkeypatch, tmp_path):
+    _scan_table(monkeypatch, tmp_path, {7: (SERVE, 50)})
+    monkeypatch.setattr(bd_serve, "_proc_stat", lambda pid: None)
+    assert bd_serve.warn_unrecorded_serves(pids=lambda: [7], own_pid=4242, binary="bd") == []
+
+
+def test_an_unreadable_registry_reports_nothing(monkeypatch, tmp_path, caplog):
+    """Without the records every serve would read as unrecorded."""
+    _scan_table(monkeypatch, tmp_path, {7: (SERVE, 50)})
+
+    def boom(root=None):
+        raise RuntimeError("registry gone")
+
+    monkeypatch.setattr(bd_serve.beads_db, "listing", boom)
+    with caplog.at_level("WARNING", logger=bd_serve.log.name):
+        assert bd_serve.warn_unrecorded_serves(pids=lambda: [7], own_pid=4242) == []
+    assert any("registry gone" in r.getMessage() for r in caplog.records)
+
+
+def test_no_proc_directory_is_an_empty_scan_not_an_error(monkeypatch, tmp_path):
+    """A platform without ``/proc``: the listing fails, the scan answers ``[]``."""
+    _scan_table(monkeypatch, tmp_path, {})
+    real = os.listdir
+
+    def listdir(path="."):
+        if str(path) == "/proc":
+            raise FileNotFoundError(path)
+        return real(path)
+
+    monkeypatch.setattr(bd_serve.os, "listdir", listdir)
+    assert bd_serve.warn_unrecorded_serves(own_pid=4242) == []
+
+
+def test_bootstrap_scans_after_the_reap_and_passes_the_reaped_pids(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bd_serve.beads_db, "listing", lambda root=None: [])
+    monkeypatch.setattr(bd_serve.beads_db, "bd_serve_all", lambda doc=None: {})
+    monkeypatch.setattr(bd_serve, "reap_orphans", lambda root=None, binary=None: (
+        calls.append("reap"), [{"board": "a", "pid": 9, "pgid": 9}])[1])
+    monkeypatch.setattr(bd_serve, "warn_unrecorded_serves",
+                        lambda root=None, binary=None, known=(): calls.append(("scan", set(known))))
+    manager, _spawned, _killed = _manager([])
+    bd_serve.bootstrap(manager)
+    assert calls == ["reap", ("scan", {9})]
+
+
+@posix_only
+def test_an_orphaned_unrecorded_serve_is_reported_and_left_running(tmp_path, caplog):
+    """A real process: a fake serve whose starting shell exited, so it is
+    re-parented away from this pytest, and no record names it. The scan of
+    the whole ``/proc`` reports it with its mark, and it is still running."""
+    binary = _fake_bd(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    out = tmp_path / "serve.out"
+    # An intermediate process starts the serve as the leader of its own group
+    # (as ServeManager does) and exits, so the serve is re-parented away from
+    # this pytest.
+    starter = subprocess.run(
+        [sys.executable, "-c",
+         "import subprocess, sys\n"
+         "with open(sys.argv[2], 'w') as fh:\n"
+         "    p = subprocess.Popen([sys.argv[1], 'serve', '--addr', '127.0.0.1:0',"
+         " sys.argv[3], sys.argv[4]], stdin=subprocess.DEVNULL, stdout=fh,"
+         " stderr=subprocess.STDOUT, start_new_session=True)\n"
+         "print(p.pid)\n",
+         str(binary), str(out), _proc_tree.MARK_FLAG, _proc_tree.SERVE_MARK],
+        cwd=str(workspace), capture_output=True, text=True, timeout=30,
+        env={**os.environ, KEEP_ORPHAN_ENV: "1"})
+    pid = int(starter.stdout.strip())
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and "listening" not in (
+                out.read_text() if out.exists() else ""):
+            time.sleep(0.05)
+        assert "listening" in out.read_text()
+        assert bd_serve._proc_stat(pid)[0] != os.getpid()
+        with caplog.at_level("WARNING", logger=bd_serve.log.name):
+            found = bd_serve.warn_unrecorded_serves(binary=str(binary))
+        ours = [f for f in found if f["pid"] == pid]
+        assert len(ours) == 1, found
+        assert _proc_tree.SERVE_MARK in ours[0]["cmdline"]
+        assert any(f"pid {pid} " in r.getMessage() and _proc_tree.SERVE_MARK in r.getMessage()
+                   for r in caplog.records)
+        time.sleep(0.2)
+        assert _alive(pid), "the scan stopped the serve it only had to report"
+    finally:
+        _proc_tree.kill_tree(pid, grace=2.0)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _alive(pid):
+            time.sleep(0.05)
+    assert not _alive(pid)

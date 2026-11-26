@@ -1869,13 +1869,7 @@ def _not_the_recorded_serve(record: dict, beads_dir: Path, binary: str) -> str:
     if not argv:
         return "its command line cannot be read"
     name = os.path.basename(binary)
-    # ``bd serve ...`` for the binary; ``<interpreter> /path/bd serve ...``
-    # when ``bd`` is a script run through its shebang.
-    if not any(
-        len(argv) > i + 1 and os.path.basename(argv[i]) == name
-        and argv[i + 1] == "serve"
-        for i in (0, 1)
-    ):
+    if not _is_bd_serve(argv, binary):
         return f"it is not `{name} serve`: {' '.join(argv)[:120]}"
     cwd = _proc_cwd(pid)
     if cwd is not None and _resolved(cwd) != _resolved(Path(beads_dir).parent):
@@ -1952,6 +1946,126 @@ def _is_orphan_leader(pid: int, pgid: int) -> bool:
         # Ours, spawned moments ago by the bootstrap doing this check.
         return False
     return not _is_a_daemon(ppid)
+
+
+def _is_bd_serve(argv, binary: str) -> bool:
+    """Whether ``argv`` is ``<binary> serve ...``: the binary itself, or the
+    binary as a script run through its shebang (``<interpreter> <bd> serve``).
+    The same reading :func:`_not_the_recorded_serve` uses."""
+    name = os.path.basename(binary)
+    return any(
+        len(argv) > i + 1 and os.path.basename(argv[i]) == name
+        and argv[i + 1] == "serve"
+        for i in (0, 1)
+    )
+
+
+def _recorded_pids(board_root: Optional[Path] = None) -> set:
+    """Every pid an address file of a registered local board names.
+
+    Read straight from the file, without the board-name and readiness checks
+    of :func:`read_record`: a stale record or one naming another board still
+    says the pid was a serve somebody recorded, and the question here is only
+    whether a record exists.
+    """
+    from .. import beads_db
+
+    pids = set()
+    for row in beads_db.listing(board_root):
+        db = row.get("db")
+        if not db or row.get("transport") == "remote":
+            continue
+        with contextlib.suppress(Exception):
+            doc = json.loads(addr_path(Path(db).parent).read_text(encoding="utf-8"))
+            pids.add(int(doc["pid"]))
+    return pids
+
+
+def _started_at_text(start_ticks: int) -> str:
+    """A process start time (clock ticks since boot) as UTC ISO text, or
+    ``tick <n>`` when the boot time or the tick rate cannot be read."""
+    boot = _boot_time()
+    try:
+        hz = os.sysconf("SC_CLK_TCK")
+    except (ValueError, OSError, AttributeError):
+        hz = 0
+    if boot is None or not hz:
+        return f"tick {start_ticks}"
+    began = datetime.fromtimestamp(boot + start_ticks / hz, tz=timezone.utc)
+    return began.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _proc_pids() -> list:
+    """Every numeric entry of ``/proc``; empty where there is no ``/proc``."""
+    try:
+        return [int(e) for e in os.listdir("/proc") if e.isdigit()]
+    except OSError:
+        return []
+
+
+def warn_unrecorded_serves(
+    board_root: Optional[Path] = None,
+    *,
+    binary: Optional[str] = None,
+    pids: Optional[Callable[[], list]] = None,
+    own_pid: Optional[int] = None,
+    known=(),
+) -> list:
+    """Log every ``bd serve`` that no address file records and no live daemon
+    parents; signal none of them (claunch-4d3qx.1).
+
+    :func:`reap_orphans` only knows serves from their records, so a serve
+    without one -- a test's fake or real serve that outlived its pytest, an
+    operator's own, the loser of a record overwrite -- is never looked at.
+    This scan reports those, with the pid, the kernel start time and the
+    command line, so the line alone tells a test's serve (its mark,
+    ``tests/_proc_tree.SERVE_MARK``) from anyone else's. Killing them stays
+    out: with no record there is nothing to check the process against, and
+    the rule of :func:`reap_orphans` is that "cannot tell" never becomes a
+    kill.
+
+    A process is reported when all three hold: its command line is
+    ``<bd> serve``, no registered board's address file names its pid, and
+    its parent is neither this process (an in-process daemon's own child)
+    nor a live claunch daemon (:func:`_is_a_daemon`). A read that fails
+    leaves the process out. ``known`` adds pids to the recorded ones (the
+    serves :func:`reap_orphans` has just signalled and unrecorded). ``pids``
+    and ``own_pid`` are injected so a test decides which processes are looked
+    at and who counts as the owner.
+    """
+    if os.name == "nt":                             # pragma: no cover
+        return []
+    binary = binary or cli_beads.BINARY
+    own = os.getpid() if own_pid is None else own_pid
+    try:
+        recorded = _recorded_pids(board_root) | set(known)
+    except Exception as exc:                        # noqa: BLE001
+        # Without the records every serve would read as unrecorded.
+        log.warning("bd serve: cannot read the board registry to look for "
+                    "unrecorded serves: %s", exc)
+        return []
+    found = []
+    for pid in (pids or _proc_pids)():
+        if pid in recorded:
+            continue
+        argv = _proc_cmdline(pid)
+        if not argv or not _is_bd_serve(argv, binary):
+            continue
+        stat = _proc_stat(pid)
+        if stat is None:
+            continue
+        ppid, _pgrp, start_ticks = stat
+        if ppid == own or _is_a_daemon(ppid):
+            continue
+        started = _started_at_text(start_ticks)
+        cmdline = " ".join(argv)
+        log.warning(
+            "bd serve: unrecorded serve pid %s (started %s, parent %s), no "
+            "address file names it and no daemon parents it; not stopped: %s",
+            pid, started, ppid, cmdline[:400])
+        found.append({"pid": pid, "ppid": ppid, "started": started,
+                      "cmdline": cmdline})
+    return found
 
 
 def _board_mode(beads_dir: Path) -> str:
@@ -2074,8 +2188,16 @@ def bootstrap(manager: ServeManager, board_root: Optional[Path] = None) -> None:
     # are still there holding their stores. Sweep them BEFORE anything is
     # adopted: an adopted record would otherwise keep the orphan alive under
     # a new owner that never stops it (claunch-k4trz).
+    reaped = []
     with contextlib.suppress(Exception):
-        reap_orphans(board_root, binary=manager._binary)
+        reaped = reap_orphans(board_root, binary=manager._binary)
+    # What the reaper cannot see: serves with no record at all. Reported,
+    # never signalled (claunch-4d3qx.1). The reaper has just cleared the
+    # records of the serves it signalled, and a SIGKILLed process is still in
+    # /proc until it is collected, so those pids are passed as known.
+    with contextlib.suppress(Exception):
+        warn_unrecorded_serves(board_root, binary=manager._binary,
+                               known={r["pid"] for r in reaped})
     with contextlib.suppress(Exception):
         stored = beads_db.bd_serve_all()
     if not isinstance(stored, dict):
@@ -2164,5 +2286,6 @@ __all__ = [
     "ServeManager", "ServePauser", "ServeState", "addr_path", "bootstrap",
     "clear_record", "dial_ready", "is_real_board", "kill_process_group",
     "probe", "read_record", "reap_orphans", "real_board_dirs",
-    "servable", "serve_if_servable", "status_rows", "write_record",
+    "servable", "serve_if_servable", "status_rows", "warn_unrecorded_serves",
+    "write_record",
 ]
