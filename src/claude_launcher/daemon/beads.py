@@ -3613,6 +3613,9 @@ class Board:
             jsonl_exists=(beads_dir / cli_beads.JSONL_NAME).is_file(),
             db=ref.db,
         )
+        if any(cli_beads.creates_shared_board(cmd) for cmd in commands):
+            # Off the loop: starting a supervisor waits for its pid.
+            await asyncio.to_thread(cli_beads.require_supervisor, ref.root)
         out = ""
         for cmd in commands:
             code, out, err = await self._run(cmd, str(root), root)

@@ -2124,6 +2124,10 @@ def create_board(
     # Refused before the directory is made: a request for an embedded board
     # leaves nothing behind (claunch-f9sd1).
     plan_ = init_plan(ref, prefix=prefix, shared_server=shared_server)
+    # Before the directory is made, for the same reason as the refusal above
+    # (claunch-r59y7): a board nothing keeps reachable is not made at all.
+    if plan_.shared_server:
+        require_supervisor(ref.root)
     Path(ref.root).mkdir(parents=True, exist_ok=True)
     Path(ref.db).parent.mkdir(parents=True, exist_ok=True)
     made_on_server = plan_.shared_server
@@ -2161,6 +2165,34 @@ def create_board(
     # page's state report); bd ignores it, which is why the lines above are
     # what actually makes the statuses usable.
     ensure_policy(Path(ref.root) / BEADS_DIR)
+
+
+def require_supervisor(root) -> None:
+    """Refuse a shared-server ``bd init`` when no ``claunch beads service``
+    supervisor is running and one cannot be started (claunch-r59y7).
+
+    :func:`beads_service.ensure_supervisor` starts one when nobody holds the
+    lock; this turns its refusal into :class:`BeadsError`, so the CLI prints
+    it and the Settings page's Init button answers 409. Called before
+    anything is written, so a refused board leaves nothing behind.
+    """
+    why = beads_service.ensure_supervisor(Path(root))
+    if why is not None:
+        raise BeadsError(f"not creating a shared-server board: {why}")
+
+
+def creates_shared_board(cmd) -> bool:
+    """Whether one composed command is a shared-server ``bd init`` -- the
+    passthrough ``claunch beads init`` and :func:`plan`'s rebuild both put
+    one in their command list, and their executors ask this before running
+    it."""
+    words = list(cmd)[1:]
+    # The global flags plan() puts before the verb, each with its value.
+    while len(words) >= 2 and words[0] in ("--db", "--actor"):
+        words = words[2:]
+    return (words[:1] == ["init"]
+            and any(w == "--shared-server" or w.startswith("--shared-server=")
+                    for w in words))
 
 
 def _init_with_gate(plan_, runner, *, pauser=None):
@@ -2869,6 +2901,10 @@ def migrate_command(args: List[str]) -> int:
     # The backup moves the WHOLE `.beads`, not `embeddeddolt`: a `bd init`
     # on a directory that still describes itself refuses ("already
     # initialized", measured 2026-11-20), and the rebuild needs an empty one.
+    #
+    # The supervisor first (claunch-r59y7): before the backup, so a refusal
+    # leaves the embedded board exactly as it was.
+    require_supervisor(ref.root)
     backup_root.mkdir(parents=True, exist_ok=True)
     mover = lambda src, dst: __import__("shutil").move(src, dst)  # noqa: E731
     entries = beads_board_migrate.backup_board(
@@ -3146,6 +3182,8 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
     # compare against what the file holds. They cannot ride in ``plan``'s
     # answer, which is a list of argv words and nothing else.
     rebuilding = not ref.exists() and (beads_dir / JSONL_NAME).is_file()
+    if any(creates_shared_board(cmd) for cmd in commands):
+        require_supervisor(root)
     code = 0
     for i, cmd in enumerate(commands):
         # Bootstrap steps run quietly; only the caller's own command keeps

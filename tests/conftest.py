@@ -632,6 +632,24 @@ def no_real_shared_server_init(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_real_supervisor_start(monkeypatch):
+    """No test starts a real ``claunch beads service`` supervisor.
+
+    Every shared-server board creation asks
+    :func:`beads_service.ensure_supervisor` first (claunch-r59y7), and with
+    nobody holding the machine's supervisor lock that DETACHES a resident
+    process polling the machine's shared server -- one that outlives the
+    test. Here it answers "a supervisor is running". The tests of the guard
+    itself import the real function before this fixture replaces it
+    (``tests/test_beads_supervisor_guard.py``).
+    """
+    from claude_launcher import beads_service
+
+    monkeypatch.setattr(beads_service, "ensure_supervisor",
+                        lambda *a, **k: None)
+
+
+@pytest.fixture(autouse=True)
 def no_machine_memory_reading():
     """No test is refused because the machine running it is short of memory.
 
