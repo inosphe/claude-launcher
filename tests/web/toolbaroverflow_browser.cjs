@@ -78,6 +78,16 @@ const header = headerMarkup(html);
           const s = landing.querySelector("summary");
           if (s) s.textContent = "착지 대기 2/4 · 처리 시작 예상 2–5분";
         }
+        // The failed-run badge, for the same reason (claunch-mlarx.1.2): it is
+        // ROW_PINNED in toolbar.js and has no glyph, and while it stayed
+        // `hidden` here no assertion below ever met it. The markup is what
+        // app.js renderTermFatal writes.
+        const fatal = document.getElementById("term-fatal");
+        if (fatal) {
+          fatal.innerHTML = '<span class="fatal-text">fatal: run start failed (improv-worker-v2)</span>'
+            + '<button type="button" class="fatal-dismiss">×</button>';
+          fatal.classList.remove("hidden");
+        }
         // The leader's queue pair, for the same reason (claunch-mlarx.1.3):
         // #1380 moved it into the strip and this harness never showed it, so
         // the fitter's missing reach went unmeasured. The line's markup is
@@ -292,6 +302,7 @@ const header = headerMarkup(html);
       "term-qabtn", "term-threadsbtn", "term-brief", "term-details",
       "term-reminder", "term-hold", "term-link", "term-scroll", "term-size",
       "term-tps", "term-note", "term-handle", "term-status",
+      "term-fatal",
     ];
     // Controls that stay on the row at every width. `#term-landing` is pinned
     // again as it was before #1380: the strip around it is `display:
@@ -301,7 +312,9 @@ const header = headerMarkup(html);
     // Pinned, but it may still leave, and only last (claunch-mlarx.1.1, user
     // decision d-how): once every other control that can leave is in the
     // menu and the row still overflows, the landing progress goes too.
-    const ROW_LAST = ["term-landing"];
+    // The fatal badge follows it, last of all (claunch-mlarx.1.2, user
+    // decision d-fatal): pinned, it overflowed the box from 425px down.
+    const ROW_LAST = ["term-landing", "term-fatal"];
     // Pinned controls whose text must survive at every width. This is a
     // separate list from ROW_PINNED because it answers a different question:
     // ROW_PINNED says "never leaves the row", this says "never becomes a
@@ -310,7 +323,7 @@ const header = headerMarkup(html);
     // supposed to do. Derived `neverGlyph` below cannot carry this: a control
     // that wrongly iconified would drop out of that set and the assertion
     // would then expect the wrong thing.
-    const MUST_KEEP_LABEL = ["term-landing"];
+    const MUST_KEEP_LABEL = ["term-landing", "term-fatal"];
     const seen = Object.keys(full.row);
     assert.deepEqual(seen.filter(k => !ORDER.includes(k)), [], "every control on the row has a place in the order");
     // The reverse: every name in ORDER is a row item this run measured. A
@@ -332,7 +345,7 @@ const header = headerMarkup(html);
     // no rank in the product (pinned and glyphless); NOT_ON_ROW is ranked in
     // the product but this harness does not show it.
     const NOT_RANKED = ["term-landing"];
-    const NOT_ON_ROW = ["term-defupdate", "term-fatal"];
+    const NOT_ON_ROW = ["term-defupdate"];
     const product = (() => {
       const src = fs.readFileSync(path.join(root, "toolbar.js"), "utf8");
       const at = src.indexOf("const MINIMIZE_ORDER = [");
@@ -361,13 +374,15 @@ const header = headerMarkup(html);
         orderProblems.push(`${r.at}px: menu ${leave.filter(k => r.row[k].state === "menu")} is not a prefix of the order`);
     }
     assert.deepEqual(orderProblems.slice(0, 5), [], `${orderProblems.length} widths off the order`);
-    // ROW_LAST: it leaves only after every other control that can leave, and
-    // once gone it stays gone at every narrower width. The rows run from wide
-    // to narrow.
+    // ROW_LAST: each leaves only after every other control that can leave,
+    // ROW_LAST's earlier members included (the fatal badge after the landing
+    // progress), and once gone it stays gone at every narrower width. The
+    // rows run from wide to narrow.
     for (const k of ROW_LAST) {
       assert(full.row[k], `${k} is on the full row`);
+      const after = ROW_LAST.slice(ROW_LAST.indexOf(k));
       const early = rows.filter(r => r.row[k] && r.row[k].state === "menu"
-        && ORDER.some(o => o !== k && o !== "term-details" && !ROW_PINNED.includes(o) && r.row[o] && r.row[o].state !== "menu"));
+        && ORDER.some(o => !after.includes(o) && o !== "term-details" && !ROW_PINNED.includes(o) && r.row[o] && r.row[o].state !== "menu"));
       assert.deepEqual(early.map(r => r.at).slice(0, 5), [], `${k} left the row before every other control did`);
       const first = rows.findIndex(r => r.row[k] && r.row[k].state === "menu");
       assert(first >= 0, `${k} never left the row: the narrowest widths did not need it to (re-measure, the ROW_LAST rule may be dead)`);
@@ -492,6 +507,23 @@ const header = headerMarkup(html);
     const onRow = await lit(roomy, "term-qabtn", "has-resource");
     assert.equal(onRow.inMenu, false, `QA is on the row at ${roomy}px`);
     assert.deepEqual(onRow.more, [], "a lit control on the row does not light ⋯");
+    // The fatal badge in the menu reads as its wording and a dismiss button
+    // that says what it dismisses (claunch-mlarx.1.2, review @ 153b19b14):
+    // its only button is the ×, and taking that as the badge's proxy left the
+    // menu a bare "×" that resolved a failure it never named.
+    await page.locator("#layout").evaluate((el, px) => { el.style.width = `${px}px`; }, TO);
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r)))));
+    assert(await page.evaluate(() => document.getElementById("term-fatal").classList.contains("toolbar-overflow")),
+      `the fatal badge is in the menu at ${TO}px`);
+    await page.locator("#term-more").click();
+    const fatalMenu = await page.evaluate(() => [...document.querySelectorAll("#term-overflow-menu .term-btn")]
+      .map(el => ({ tag: el.tagName.toLowerCase(), text: el.textContent.trim() })));
+    await page.keyboard.press("Escape");
+    assert(fatalMenu.some(p => p.tag === "span" && p.text === "fatal: run start failed (improv-worker-v2)"),
+      `the menu carries the fatal badge's wording as a line: ${JSON.stringify(fatalMenu)}`);
+    assert(fatalMenu.some(p => p.tag === "button" && /dismiss/.test(p.text) && /start failure/.test(p.text)),
+      `the menu's dismiss item says what it dismisses: ${JSON.stringify(fatalMenu)}`);
+    assert(!fatalMenu.some(p => p.text === "×"), `no bare "×" in the menu: ${JSON.stringify(fatalMenu)}`);
     assert.deepEqual(errors, []);
 
     const glyphs = Object.values(at(rows[firstMenu].at - 0 + 0).row).filter(c => c.state === "icon").length;
