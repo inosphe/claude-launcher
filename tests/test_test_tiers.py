@@ -1,8 +1,10 @@
 """The test tiers leave no test unrun (claunch-ov4zr).
 
-T0 and T1 run ``-m "not slow_tail"``; T2 (the sweep) runs without ``-m``. The
-tiers are only safe if every collected test is in exactly one of "core" and
-"tail", and the sweep's command filters nothing. These checks read the
+T0 and T1 run ``-m "not slow_tail"``; T2 (the sweep) runs ``-m "not browser"``
+(claunch-x221m), and the browser harnesses are judged after landing by
+``tools/browser_job.py --post-landing``. The tiers are only safe if every
+collected test is in exactly one of "core" and "tail", and the sweep's
+command filters nothing but ``browser``. These checks read the
 session's own collected items (``request.session.items``), so under a full
 sweep they cover the whole suite and under a targeted run the selected modules.
 """
@@ -66,10 +68,64 @@ def test_the_tail_marker_is_registered(pytestconfig):
     assert {test_tiers.TAIL_MARKER, *test_tiers.SOURCE_MARKERS} <= registered
 
 
-def test_the_sweep_command_filters_nothing():
+def test_the_sweep_command_filters_only_the_browser_marker():
     sweep = _load("sweep")
-    assert not re.search(r"(^|\s)-m\b|--markers?\b", sweep.DEFAULT_COMMAND), sweep.DEFAULT_COMMAND
+    marks = re.findall(r"(?:^|\s)-m\s+\"([^\"]*)\"", sweep.DEFAULT_COMMAND)
+    assert marks == [test_tiers.SWEEP_EXPR], sweep.DEFAULT_COMMAND
+    assert len(re.findall(r"(?:^|\s)-m\b|--markers?\b", sweep.DEFAULT_COMMAND)) == 1
     assert test_tiers.TAIL_MARKER not in sweep.DEFAULT_COMMAND
+    # The value the sweep falls back to under an older installed package.
+    assert test_tiers.SWEEP_EXPR == f"not {test_tiers.BROWSER_MARKER}" == "not browser"
+
+
+def test_the_sweep_expression_drops_only_the_browser_harnesses(request):
+    """The sweep keeps the tail's other markers: it is still the only run
+    that covers ``worktree`` and ``slow_shim``."""
+    items = request.session.items
+    swept = _selected_by(test_tiers.SWEEP_EXPR, items)
+    dropped = {i.nodeid for i in items} - swept
+    # What the sweep drops must be the harnesses and nothing else: a test
+    # marked ``browser`` that is not a harness would be run by no tier, since
+    # ``tools/browser_job.py --post-landing`` runs only ``BROWSER_CHECKS``.
+    assert dropped == {i.nodeid for i in items if test_tiers.BROWSER_MARKER in _names(i)}
+    assert all(HARNESS_NODE in n for n in dropped), sorted(
+        n for n in dropped if HARNESS_NODE not in n)
+    other_tail = {
+        i.nodeid for i in items
+        if {"worktree", "slow_shim"} & _names(i) and test_tiers.BROWSER_MARKER not in _names(i)
+    }
+    assert other_tail <= swept
+
+
+#: The one test that carries ``browser``: each parameter is one harness of
+#: ``BROWSER_CHECKS``, which is what the post-landing job runs.
+HARNESS_NODE = "tests/test_web_topology.py::test_browser_harness["
+
+_BROWSER_DECORATOR = re.compile(
+    rf"^\s*(?:@pytest\.mark\.{test_tiers.BROWSER_MARKER}\b"
+    rf"|pytestmark\b.*\bmark\.{test_tiers.BROWSER_MARKER}\b)", re.M)
+
+
+def test_only_the_harness_test_carries_the_browser_marker():
+    """The sweep's ``-m "not browser"`` is safe only while ``browser`` marks
+    the harnesses alone (claunch-x221m review). This reads the source rather
+    than the session, so it holds under a targeted run that did not collect
+    ``tests/test_web_topology.py``."""
+    found = {
+        str(path.relative_to(ROOT)).replace("\\", "/"): len(_BROWSER_DECORATOR.findall(
+            path.read_text(encoding="utf-8")))
+        for path in (ROOT / "tests").rglob("*.py")
+    }
+    assert {p: n for p, n in found.items() if n} == {"tests/test_web_topology.py": 1}
+
+
+def test_the_sweep_receipt_record_reads_the_expression_off_the_command():
+    sweep = _load("sweep")
+    rec = test_tiers.sweep_browser_record(sweep.default_command("s9"))
+    assert rec == {"excluded": True, "expr": "not browser",
+                   "judged_by": "tools/browser_job.py --post-landing"}
+    for command in ("pytest tests -q", 'pytest -m "not browser and x"', "pytest -m not browser", None):
+        assert test_tiers.sweep_browser_record(command)["excluded"] is False, command
 
 
 def test_the_targeted_tiers_pass_the_core_expression_and_the_flag_lifts_it():

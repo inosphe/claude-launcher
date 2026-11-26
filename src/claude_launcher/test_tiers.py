@@ -5,12 +5,16 @@ The suite is run at three depths (the policy and the reasons are in
 
 * **T0** -- the targeted run of ``tools/changed_tests.py`` while working.
 * **T1** -- the same targeted run on the merge preview, before landing.
-* **T2** -- the full sweep after landing: every collected test, no ``-m``.
+* **T2** -- the full sweep after landing: every collected test except the
+  browser harnesses, ``-m`` :data:`SWEEP_EXPR`.
 
-T0 and T1 drop the slow tail; T2 never filters. The tail is one marker,
-:data:`TAIL_MARKER`, so one expression is the whole difference between the
-tiers and a test can only be in the tail or not -- there is no third state in
-which a test is excluded from the cheap tiers and also from the sweep.
+T0 and T1 drop the slow tail; T2 keeps it and drops only ``browser``, whose
+harnesses the delayed sweep judges after landing with
+``tools/browser_job.py --post-landing`` (claunch-x221m, user decision
+d-browser). The tail is one marker, :data:`TAIL_MARKER`, so one expression is
+the whole difference between T0/T1 and T2, and a test can only be in the tail
+or not. The one test set left out of both is ``browser``, and the
+post-landing job is the run that covers it.
 
 :data:`TAIL_MARKER` is not written on tests. ``tests/conftest.py`` adds it to
 every item that carries one of :data:`SOURCE_MARKERS`, which are the markers a
@@ -21,6 +25,7 @@ consistent and that tail plus core is the whole collection.
 
 from __future__ import annotations
 
+import re
 from typing import Iterable
 
 #: Selects the tail. T2 does not use it.
@@ -42,7 +47,8 @@ BROWSER_MARKER = "browser"
 #: harness promotion, ``full``). Every landing run of ``changed_tests`` passes
 #: either this or :data:`CORE_EXPR` -- never no ``-m`` at all -- so a lifted
 #: tail brings ``worktree`` and ``slow_shim`` back and leaves ``browser`` to
-#: the separate job. T2 (the sweep) passes neither.
+#: the separate job. T2 (the sweep) passes :data:`SWEEP_EXPR`, which has the
+#: same value and its own name: the two answer different questions.
 LIFTED_EXPR = f"not {BROWSER_MARKER}"
 
 #: Every ``-m`` expression a landing run may carry.
@@ -56,6 +62,37 @@ BROWSER_JOB = "tools/browser_job.py"
 #: longer waits for it: the delayed sweep runs ``--post-landing`` on the landed
 #: tip (claunch-rq1x6).
 BROWSER_JOB_COMMAND = f"uv run --no-sync python {BROWSER_JOB}"
+
+#: The ``-m`` expression of T2, ``tools/sweep.py``'s batch sweep
+#: (claunch-x221m). It keeps the tail and drops ``browser``: the sweep ran
+#: every harness with a 15 s budget and up to three retries, and the delayed
+#: sweep then ran the same harnesses again on the same tip with
+#: ``tools/browser_job.py --post-landing`` (claunch-nn4sa measured 287-462 s
+#: of one shard spent on them, and every one of four sweeps failed on a
+#: harness). The post-landing job is now the only run that judges them.
+SWEEP_EXPR = f"not {BROWSER_MARKER}"
+
+#: The command that judges the harnesses a sweep leaves out.
+BROWSER_POST_LANDING = f"{BROWSER_JOB} --post-landing"
+
+
+def sweep_browser_record(command: str) -> dict:
+    """The sweep receipt's ``browser`` field for a run of ``command``.
+
+    ``excluded`` is true when the command carries ``-m "<SWEEP_EXPR>"``. A
+    receipt that says so must not be read as "every test ran": the browser
+    harnesses are judged by :data:`BROWSER_POST_LANDING` on the landed tip.
+    A command without the expression (``--command`` given by hand) records
+    ``excluded: false`` and no judge.
+    """
+    excluded = bool(re.search(
+        rf"(?<!\S)-m\s+([\"']){re.escape(SWEEP_EXPR)}\1(?=\s|$)", command or ""))
+    return {
+        "excluded": excluded,
+        "expr": SWEEP_EXPR if excluded else None,
+        "judged_by": BROWSER_POST_LANDING if excluded else None,
+    }
+
 
 #: How a promoted run spells itself in the receipt key. A run that lifted the
 #: tail and one that left it must never answer for each other, and the file

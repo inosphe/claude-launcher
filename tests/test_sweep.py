@@ -763,7 +763,7 @@ def test_junit_env_keeps_the_callers_addopts(tmp_path):
     assert f"--junit-xml={(tmp_path / 'r.xml').as_posix()}" in env["PYTEST_ADDOPTS"]
 
 
-#: The receipt's keys before ``skips`` was added; the gate's readers
+#: The receipt's keys before ``skips`` and ``browser`` were added; the gate's readers
 #: (``is_green``, ``_newest_green``) read these and must find them unchanged.
 _RECEIPT_KEYS = {
     "commit", "tree", "code_tree", "branch", "repo", "command", "exit_code",
@@ -784,7 +784,7 @@ def test_the_sweep_receipt_names_what_was_skipped(repo, receipts):
         sweep.receipt_path(repo, commit, receipts).read_text(encoding="utf-8")
     )
     assert receipt["skips"] == _SKIPS
-    assert set(receipt) - _RECEIPT_KEYS == {"skips", "durations"}
+    assert set(receipt) - _RECEIPT_KEYS == {"skips", "durations", "browser"}
     assert receipt["command"] == command, "the junit request rides in the environment"
     assert receipt["counts"] == {"passed": 1, "skipped": 4, "xfailed": 1}
     assert _check(repo, receipts) == 0
@@ -804,7 +804,7 @@ def test_a_command_that_writes_no_report_files_skips_as_unknown(repo, receipts):
         sweep.receipt_path(repo, commit, receipts).read_text(encoding="utf-8")
     )
     assert receipt["skips"] is None
-    assert set(receipt) - _RECEIPT_KEYS == {"skips"}
+    assert set(receipt) - _RECEIPT_KEYS == {"skips", "browser"}
 
 
 def test_an_unreadable_branch_cannot_tell_rather_than_failing(tmp_path):
@@ -1650,32 +1650,45 @@ def test_the_sweep_does_not_resync_the_environment():
     assert "--no-sync" in sweep.DEFAULT_COMMAND
 
 
-def test_the_sweep_covers_the_whole_suite():
+def test_the_sweep_covers_the_whole_suite_but_the_browser_harnesses():
     """The leader's half of the division of labour.
 
     The worker deliberately runs a narrow selection now, which only works if
-    something eventually runs everything. This is that something, so it must
-    not grow a marker filter: ``-m "not worktree"`` here would silently drop
-    the slow tail from the only run that covers it.
+    something eventually runs everything. This is that something, so its one
+    marker filter is ``-m "not browser"`` and nothing wider: ``-m "not
+    worktree"`` here would silently drop the slow tail from the only run that
+    covers it. The browser harnesses are the exception (claunch-x221m, user
+    decision d-browser): the delayed sweep judges them after landing with
+    ``tools/browser_job.py --post-landing`` on the same tip, so running them
+    here as well cost one shard 287-462 s (claunch-nn4sa) for a verdict no
+    gate read.
 
-    The one permitted exception is a single, named ``--deselect`` for a test
-    that crashes the *xdist worker process* rather than failing an assertion
-    (``claunch-rl2x.1``: Windows heap corruption, cause unknown, reproducing
-    at the same rate on master and on every branch measured against it). A
-    crashed worker reports no verdict at all -- not for that test, and not
-    for whatever other test shared its worker -- so running it inside the
-    parallel gate does not give the batch sweep coverage of it. The node
-    still runs in every plain ``pytest tests`` and in CI's own suite; only
-    this one parallel gate skips it, and this test pins the exception to
-    exactly that one node id so a second one cannot be added silently.
+    The one permitted node exception is a single, named ``--deselect`` for a
+    test that crashes the *xdist worker process* rather than failing an
+    assertion (``claunch-rl2x.1``: Windows heap corruption, cause unknown,
+    reproducing at the same rate on master and on every branch measured
+    against it). A crashed worker reports no verdict at all -- not for that
+    test, and not for whatever other test shared its worker -- so running it
+    inside the parallel gate does not give the batch sweep coverage of it.
+    The node still runs in every plain ``pytest tests`` and in CI's own
+    suite; only this one parallel gate skips it, and this test pins the
+    exception to exactly that one node id so a second one cannot be added
+    silently.
     """
     import re
+    import shlex
 
-    assert " -m " not in sweep.DEFAULT_COMMAND, (
-        "the batch sweep must stay unfiltered by marker -- markers exist for "
-        "developers iterating locally, not for the one run that covers "
-        "everything"
+    from claude_launcher import test_tiers
+
+    words = shlex.split(sweep.DEFAULT_COMMAND)
+    marks = [words[i + 1] for i, w in enumerate(words) if w == "-m"]
+    assert marks == [test_tiers.SWEEP_EXPR] == ["not browser"], (
+        f"the batch sweep filters {marks!r} -- the only permitted marker "
+        f"filter is 'not browser' (claunch-x221m); any other one drops tests "
+        f"from the only run that covers them"
     )
+    assert not re.search(r"(^|\s)(-k|--markers?)\b", sweep.DEFAULT_COMMAND)
+    assert sweep.SWEEP_EXPR == test_tiers.SWEEP_EXPR
     deselected = re.findall(r"--deselect (\S+)", sweep.DEFAULT_COMMAND)
     permitted = [
         "tests/test_federation_integration.py::test_mesh_federation_over_real_relay"
@@ -1687,6 +1700,45 @@ def test_the_sweep_covers_the_whole_suite():
         f"catch"
     )
     assert "pytest tests" in sweep.DEFAULT_COMMAND
+
+
+def test_the_receipt_says_the_browser_harnesses_were_left_out(repo, receipts):
+    """A green sweep receipt is not a verdict on the harnesses
+    (claunch-x221m): the receipt says so, and says what judges them."""
+    assert _run(repo, receipts, "--command", f'{GREEN} -m "not browser"') == 0
+    commit = _git(repo, "rev-parse", "master").strip()
+    receipt = json.loads(
+        sweep.receipt_path(repo, commit, receipts).read_text(encoding="utf-8"))
+    assert receipt["browser"] == {
+        "excluded": True, "expr": "not browser",
+        "judged_by": "tools/browser_job.py --post-landing",
+    }
+    assert sweep.browser_record(sweep.default_command("s9"))["excluded"] is True
+
+
+def test_a_command_given_by_hand_does_not_claim_the_harnesses_were_left_out(
+        repo, receipts):
+    assert _run(repo, receipts, "--command", GREEN) == 0
+    commit = _git(repo, "rev-parse", "master").strip()
+    receipt = json.loads(
+        sweep.receipt_path(repo, commit, receipts).read_text(encoding="utf-8"))
+    assert receipt["browser"] == {"excluded": False, "expr": None, "judged_by": None}
+
+
+def test_a_borrowed_sweep_hands_pytest_the_expression_without_its_quotes():
+    """Windows splits the command with ``shlex``'s non-POSIX rules, which keep
+    quotes in the word: a borrowing machine would run ``-m '"not browser"'``
+    and pytest would refuse the expression. This machine cannot run the
+    Windows branch of ``pytest_args_of``, so the split is passed in."""
+    import shlex
+
+    command = sweep.default_command("s9")
+    posix = sweep.borrow_args(command, sweep.test_window.pytest_args_of)
+    windows = sweep.borrow_args(
+        command, lambda c: shlex.split(c, posix=False)[3:])
+    for args in (posix, windows):
+        assert args[args.index("-m") + 1] == "not browser", args
+    assert sweep.borrow_args("python -c 'print(1)'", lambda c: None) is None
 
 
 def test_the_script_runs_as_a_script_and_its_exit_status_reaches_the_shell():

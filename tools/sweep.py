@@ -161,7 +161,7 @@ from typing import Optional
 # Pinned by tests/test_gates_run_this_checkout.py.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from claude_launcher import pytest_basetemp, test_window
+from claude_launcher import pytest_basetemp, test_tiers, test_window
 
 CANNOT_TELL = 2
 
@@ -172,9 +172,25 @@ CANNOT_TELL = 2
 #: it in a failure that counted toward RETRY_LIMIT.
 SWEEP_WAIT = 120.0
 
-#: This repository's sweep: the whole suite, no marker filter. The worker's
-#: gate is deliberately *not* this (see ``tools/changed_tests.py``) -- only
-#: the leader's batch sweep runs everything.
+#: The sweep's ``-m``. Read through ``getattr``: the delayed-sweep runner
+#: loads a snapshot's copy of this file into a daemon whose installed
+#: ``test_tiers`` may predate the name, and the value it falls back to is the
+#: one ``tests/test_test_tiers.py`` pins the two to.
+SWEEP_EXPR = getattr(test_tiers, "SWEEP_EXPR", "not browser")
+
+#: This repository's sweep: the whole suite except the browser harnesses,
+#: one marker expression (:data:`SWEEP_EXPR`). The worker's gate is
+#: deliberately *not* this (see ``tools/changed_tests.py``) -- only the
+#: leader's batch sweep runs the slow tail.
+#:
+#: ``-m "not browser"`` (claunch-x221m, user decision d-browser): the
+#: harnesses are judged once, after landing, by the delayed sweep's
+#: ``tools/browser_job.py --post-landing`` run on the same tip. Running them
+#: here too cost one shard 287-462 s (claunch-nn4sa) and failed every one of
+#: four sweeps on a harness whose verdict flips between runs. The tail's
+#: other markers (``worktree``, ``slow_shim``) stay in: this is still the
+#: only run that covers them. The receipt says the harnesses were left out
+#: (``browser``, :func:`test_tiers.sweep_browser_record`).
 #:
 #: ``--no-sync``: uv would otherwise re-resolve the venv before running, and
 #: the daemon holds ``.venv/Scripts/claunch.exe`` open, so the replace fails
@@ -198,10 +214,13 @@ SWEEP_WAIT = 120.0
 #: root is the launcher home's ``basetemp`` directory
 #: (``src/claude_launcher/pytest_basetemp.py``, claunch-wt12o.5).
 #:
-#: ``--deselect ...test_mesh_federation_over_real_relay``: the one named
-#: exception to "no marker filter" above, and it stays a single ``--deselect``
-#: rather than a marker for exactly that reason -- a marker is a knob anyone
-#: can widen by adding a name to it later, a literal node id is not.
+#: ``--deselect ...test_mesh_federation_over_real_relay``: the one named node
+#: left out, and it stays a single ``--deselect`` rather than a marker for
+#: exactly that reason -- a marker is a knob anyone can widen by adding a
+#: name to it later, a literal node id is not. (``browser`` is a marker, and
+#: its width is pinned by ``tests/test_test_tiers.py``'s
+#: ``test_only_the_harness_test_carries_the_browser_marker``: only the
+#: harnesses carry it.)
 #: ``claunch-rl2x.1``: under ``-n 8`` this test's xdist *worker process*
 #: crashes (Windows ``0xc0000374`` heap corruption, cause unknown) at a rate
 #: that reached 13/13 across two batches (2026-09-18, sessions s469/s572/
@@ -216,12 +235,41 @@ SWEEP_WAIT = 120.0
 #: runs in every plain ``pytest tests`` (a developer's default, and CI's own
 #: suite) and passed 3/3 standalone in the same measurements; only this one
 #: parallel gate skips it. See ``tests/test_sweep.py::
-#: test_the_sweep_covers_the_whole_suite`` for the test that pins this to
-#: exactly one exception.
+#: test_the_sweep_covers_the_whole_suite_but_the_browser_harnesses`` for the
+#: test that pins this to exactly one exception and one marker.
 DEFAULT_COMMAND = (
-    'uv run --no-sync pytest tests -q -n 8 --basetemp="{root}/{session}w" '
+    f'uv run --no-sync pytest tests -q -m "{SWEEP_EXPR}" -n 8 '
+    '--basetemp="{root}/{session}w" '
     "--deselect tests/test_federation_integration.py::test_mesh_federation_over_real_relay"
 )
+
+
+def browser_record(command: str) -> dict:
+    """The receipt's ``browser`` field: whether ``command`` left the harnesses
+    out and what judges them instead (claunch-x221m)."""
+    record = getattr(test_tiers, "sweep_browser_record", None)
+    if record is not None:
+        return record(command)
+    excluded = f'-m "{SWEEP_EXPR}"' in (command or "")
+    return {"excluded": excluded, "expr": SWEEP_EXPR if excluded else None,
+            "judged_by": "tools/browser_job.py --post-landing" if excluded else None}
+
+
+def borrow_args(command: str, split) -> Optional[list]:
+    """``split(command)`` (``test_window.pytest_args_of``) with a quoted word
+    unquoted, or None when ``command`` runs no pytest.
+
+    On Windows ``pytest_args_of`` splits with ``shlex``'s non-POSIX rules,
+    which keep the quotes: ``-m "not browser"`` became the word
+    ``"not browser"``, quotes included, and a borrowing machine that runs it
+    as an argument hands pytest an expression it cannot parse. POSIX
+    splitting has already removed them, so this changes nothing there.
+    """
+    found = split(command)
+    if found is None:
+        return None
+    return [w[1:-1] if len(w) >= 2 and w[0] == w[-1] and w[0] in "\"'" else w
+            for w in found]
 
 
 #: Launcher variables the suite process does not inherit from the sweep's
@@ -719,6 +767,9 @@ def assemble(repo: Path, commit: str, count: int,
         # first start and the last finish also holds the window waits.
         "seconds": round(sum(float(d.get("seconds") or 0) for _, d in parts), 1),
         "skips": None if any(s is None for s in skips) else [x for s in skips for x in s],
+        # Every shard runs one command; a shard receipt from before the field
+        # has none, and then neither does the commit receipt.
+        "browser": first.get("browser"),
         "shards": [{
             "index": index, "count": count,
             "receipt": shard_receipt_path(repo, commit, index, count, override).name,
@@ -1126,7 +1177,7 @@ def cmd_run(args) -> int:
     # A borrowing machine runs the whole selection it is handed, which for a
     # shard would be the full suite filed under one shard's name.
     if pytest_args_of is not None and not dirty and shard is None:
-        found = pytest_args_of(args.command or default_command(session))
+        found = borrow_args(args.command or default_command(session), pytest_args_of)
         if found is not None:
             borrow = {"borrow_args": found, "borrow_cwd": str(repo)}
     remote = None
@@ -1274,6 +1325,9 @@ def cmd_run(args) -> int:
         "seconds": round((finished - started).total_seconds(), 1),
         # Which tests did not run, and why; ``counts`` only says how many.
         "skips": skips,
+        # Whether the browser harnesses were left to the post-landing job
+        # (claunch-x221m): a green here is not a verdict on them.
+        "browser": browser_record(command),
     }
     if judged is not None:
         receipt["exit_code"] = test_window.VERDICT_EXIT[judged["verdict"]]
