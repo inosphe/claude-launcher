@@ -20,9 +20,23 @@ instead of repeating them:
   key field) or ``unchanged_seqs`` (the record's ``seq``) -- a collection
   whose items no id names goes out whole;
 * ``inputs`` and ``context`` (the start's free text, claunch-s9f1t) --
-  dropped when unchanged.
+  dropped when unchanged;
+* ``calls`` / ``delegations`` (claunch-trh9f.1) -- a finished one (a call
+  no longer ``running``, a delegation no longer pending, queued or running)
+  that the previous reply carried the same is dropped and its ``id`` listed
+  in ``reply.unchanged.calls`` / ``.delegations``; an open one, or one whose
+  entry changed, goes out whole;
+* a ``result`` record whose outcome and value are the same and whose
+  ``same`` only grew carries ``same_added`` alone (claunch-trh9f.1).
 
-Waits, calls, asks and the rest stay whole.
+A list of names in ``reply.unchanged`` (and a collection's
+``unchanged_keys`` / ``unchanged_seqs``) longer than :data:`NAMES_MAX`
+becomes ``{"count": N}``, plus ``removed`` naming what the previous reply
+had and this one has not: every name the previous reply carried that this
+one neither shows nor removes is unchanged. Only a delta does this, so the
+driver holds the previous reply whenever it reads one.
+
+Waits, asks and the rest stay whole.
 
 A delta carries ``reply`` (``mode: delta``, ``unchanged``, ``note``); a
 reply without ``reply`` is whole, so reducing never makes a reply larger
@@ -63,7 +77,20 @@ DELTA_TOOLS = frozenset({
 
 DEFAULT_FULL_EVERY = 8
 
-NOTE = "unchanged: as in your previous reply (same_as: as that instance); full=true returns all"
+NOTE = ("unchanged: as in your previous reply (same_as: as that instance; {count}: every "
+        "name of your previous reply not shown here nor in removed; same_added: joins "
+        "that record's same); full=true returns all")
+
+#: A ``reply.unchanged`` list (or a collection's ``unchanged_keys``) longer
+#: than this goes out as a count (claunch-trh9f.1).
+NAMES_MAX = 8
+
+#: A call whose callee run has not finished (runtime ``CALL_OPEN``) and the
+#: delegation states that are still open (runtime ``OPEN_DELEGATION``);
+#: pinned against runtime by the tests, not imported (runtime imports this
+#: module's caller).
+CALL_OPEN = "running"
+OPEN_DELEGATION = ("pending", "queued", "running")
 
 _lock = threading.Lock()
 _cache: Dict[Tuple[str, ...], Dict[str, Any]] = {}
@@ -139,6 +166,39 @@ def _stub(task: dict, same_as: Optional[str] = None) -> dict:
     return out
 
 
+def call_finished(call: dict) -> bool:
+    return str(call.get("status") or CALL_OPEN) != CALL_OPEN
+
+
+def delegation_finished(rec: dict) -> bool:
+    return str(rec.get("status") or "pending") not in OPEN_DELEGATION
+
+
+def names(listed: list, before: Any, now: Any) -> Any:
+    """``listed`` as it goes out: the names, or past :data:`NAMES_MAX` their
+    count with ``removed`` (in ``before``, not in ``now``)."""
+    if len(listed) <= NAMES_MAX:
+        return listed
+    out: Dict[str, Any] = {"count": len(listed)}
+    gone = [k for k in before if k not in set(now)]
+    if gone:
+        out["removed"] = gone
+    return out
+
+
+def _same_grew(was: Any, now: Any) -> Optional[list]:
+    """The keys ``now``'s ``same`` adds when that is all that changed."""
+    if not isinstance(was, dict) or not isinstance(now, dict):
+        return None
+    rest = {k: v for k, v in now.items() if k != "same"}
+    if not _same(rest, {k: v for k, v in was.items() if k != "same"}):
+        return None
+    old, new = list(was.get("same") or []), list(now.get("same") or [])
+    if not set(old) < set(new):
+        return None
+    return [k for k in new if k not in set(old)]
+
+
 def body_hash(item: dict) -> str:
     """A task's or choice's content without its instance id: the same node
     opened again with the same prompt, rules and options hashes the same."""
@@ -174,15 +234,23 @@ def diff(prev: dict, cur: dict, keep: Any = (),
         if not isinstance(now, dict) or not isinstance(was, dict):
             continue
         slim, same = {}, []
+        grew = False
         for k, v in now.items():
             entry_keys = {k, *(v.get("same") or [])} if (field == "result" and isinstance(v, dict)) else {k}
-            if k in was and _same(was[k], v) and not keep.intersection(entry_keys):
+            added = _same_grew(was.get(k), v) if field == "result" and k in was else None
+            if keep.intersection(entry_keys):
+                slim[k] = v
+            elif k in was and _same(was[k], v):
                 same.append(k)
+            elif added:
+                slim[k] = {"same_added": added}
+                grew = True
             else:
                 slim[k] = v
-        if same:
+        if same or grew:
             out[field] = slim
-            unchanged[field] = same
+        if same:
+            unchanged[field] = names(same, was, now)
     for field in ("tasks", "choices"):
         now, was = cur.get(field), prev.get(field)
         if not isinstance(now, list):
@@ -227,8 +295,14 @@ def diff(prev: dict, cur: dict, keep: Any = (),
                 # Nothing to leave out, or an item no id names: send it whole.
                 slim_cols[name] = entry
                 continue
+            before = [i.get(ident) if isinstance(i, dict) else None for i in was_entry["items"]]
+            if len(ids) > NAMES_MAX and any(x is None for x in before):
+                # a count needs every earlier item named to say what went
+                slim_cols[name] = entry
+                continue
             slim = dict(entry, items=fresh, unchanged_items=len(old))
-            slim[field_name] = ids
+            slim[field_name] = names(ids, before,
+                                     [i.get(ident) for i in entry["items"] if isinstance(i, dict)])
             slim_cols[name] = slim
             touched.append(name)
         if touched:
@@ -238,6 +312,22 @@ def diff(prev: dict, cur: dict, keep: Any = (),
         if field in cur and field in prev and _same(cur[field], prev[field]):
             out.pop(field)
             unchanged[field] = True
+    for field, finished in (("calls", call_finished), ("delegations", delegation_finished)):
+        now, was = cur.get(field), prev.get(field)
+        if not isinstance(now, list) or not isinstance(was, list):
+            continue
+        before = {e.get("id"): e for e in was if isinstance(e, dict) and e.get("id")}
+        slim_list, same = [], []
+        for e in now:
+            if (isinstance(e, dict) and e.get("id") in before and finished(e)
+                    and _same(before[e["id"]], e)):
+                same.append(e["id"])
+            else:
+                slim_list.append(e)
+        if same:
+            out[field] = slim_list
+            unchanged[field] = names(same, list(before),
+                                     [e.get("id") for e in now if isinstance(e, dict)])
     return out, unchanged
 
 

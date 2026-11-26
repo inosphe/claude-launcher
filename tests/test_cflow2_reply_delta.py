@@ -70,7 +70,13 @@ class View:
         prev, got = self.known, reply
         unchanged = meta.get("unchanged") or {}
         for field in ("result", "data"):
-            for k in unchanged.get(field, []):
+            if field in got:
+                for k, v in list(got[field].items()):
+                    if isinstance(v, dict) and set(v) == {"same_added"}:
+                        assert k in prev[field], (field, k)
+                        old = prev[field][k]
+                        got[field][k] = dict(old, same=list(old.get("same") or []) + v["same_added"])
+            for k in _names(unchanged.get(field, []), prev.get(field) or {}, got.get(field) or {}):
                 assert k in prev[field], (field, k)
                 got[field][k] = prev[field][k]
         for field in ("inputs", "context"):
@@ -91,18 +97,46 @@ class View:
                     rebuilt.append(t)
             if field in got:
                 got[field] = rebuilt
+        for field in ("calls", "delegations"):
+            listed = unchanged.get(field)
+            if not listed:
+                continue
+            before = {e["id"]: e for e in prev.get(field) or []}
+            shown = {e["id"] for e in got.get(field) or []}
+            for cid in _names(listed, before, shown):
+                assert cid in before, (field, cid)
+                got.setdefault(field, []).append(before[cid])
         for name, entry in (got.get("collections") or {}).items():
             if "unchanged_items" not in entry:
                 continue
             ident = entry.get("key") or "seq"
             ids = entry.pop("unchanged_keys", None) or entry.pop("unchanged_seqs", None)
             n = entry.pop("unchanged_items")
-            old = [i for i in prev["collections"][name]["items"] if i.get(ident) in ids]
+            prev_items = prev["collections"][name]["items"]
+            if isinstance(ids, dict):
+                shown = {i.get(ident) for i in entry["items"]}
+                gone, count = set(ids.get("removed") or []), ids["count"]
+                ids = [i.get(ident) for i in prev_items
+                       if i.get(ident) not in shown and i.get(ident) not in gone]
+                assert len(ids) == count, (name, ids)
+            old = [i for i in prev_items if i.get(ident) in ids]
             assert len(old) == n
             entry["items"] = _ordered(prev["collections"][name]["items"], old, entry["items"], ident)
         self.known = got
         self._remember(got)
         return got
+
+
+def _names(listed, before, shown):
+    """A ``reply.unchanged`` list as the driver reads it: the names, or for a
+    ``{count, removed}`` every earlier name not shown and not removed."""
+    if isinstance(listed, list):
+        return listed
+    assert isinstance(listed, dict), listed
+    gone = set(listed.get("removed") or [])
+    out = [k for k in before if k not in set(shown) and k not in gone]
+    assert len(out) == listed["count"], (listed, out)
+    return out
 
 
 def _ordered(_prev, old, fresh, ident):
@@ -112,6 +146,12 @@ def _ordered(_prev, old, fresh, ident):
 def _norm(payload):
     out = copy.deepcopy(payload)
     out.pop("reply", None)
+    for rec in (out.get("result") or {}).values():
+        if isinstance(rec, dict) and isinstance(rec.get("same"), list):
+            rec["same"] = sorted(rec["same"])  # a set: same_added appends
+    for field in ("calls", "delegations"):
+        if isinstance(out.get(field), list):
+            out[field] = sorted(out[field], key=lambda e: str(e.get("id")))
     for entry in (out.get("collections") or {}).values():
         if isinstance(entry, dict) and isinstance(entry.get("items"), list):
             ident = entry.get("key") or "seq"
@@ -408,6 +448,166 @@ def test_collections_send_only_new_or_changed_items():
     _shape(copy.deepcopy(p), daemon)
     out = _shape(copy.deepcopy(p), daemon)
     assert out["collections"]["log"]["items"] == [{"name": "no seq"}]
+
+
+# -- finished calls and delegations, long name lists (claunch-trh9f.1) --------
+
+def _call_entry(cid, status="returned", **kw):
+    entry = {"id": cid, "instance": f"w@{cid}", "label": "work", "procedure": "p",
+             "status": status, "finished": "2026-11-26T00:00:00+00:00"}
+    if status == "running":
+        entry.update({"scope": f"s~{cid}", "mode": "inline", "finished": None})
+    else:
+        entry["outcome"] = "ok"
+    entry.update(kw)
+    return entry
+
+
+def _deleg(did, status="returned"):
+    return {"id": did, "node": "n", "label": "n", "executor": "fork", "status": status,
+            "receipt": f"/r/{did}.json", "started": "t0", "finished": None}
+
+
+def test_the_runtime_states_the_delta_reads_are_pinned():
+    assert reply_delta.CALL_OPEN == runtime.CALL_OPEN
+    assert tuple(reply_delta.OPEN_DELEGATION) == tuple(runtime.OPEN_DELEGATION)
+
+
+def test_finished_calls_and_delegations_go_once_open_and_changed_ones_go_whole():
+    daemon, view = Daemon(), View()
+    p = _payload(1)
+    p["calls"] = [_call_entry("c1"), _call_entry("c2"), _call_entry("c3", status="running")]
+    p["delegations"] = [_deleg("d1"), _deleg("d2", status="running")]
+    view.take(_shape(copy.deepcopy(p), daemon))
+    q = copy.deepcopy(p)
+    q["calls"][1]["outcome"] = "fail"  # changed since the previous reply
+    q["calls"].append(_call_entry("c4"))  # new, finished: the driver has not seen it
+    out = _shape(copy.deepcopy(q), daemon)
+    meta = out["reply"]["unchanged"]
+    assert meta["calls"] == ["c1"] and meta["delegations"] == ["d1"]
+    assert [c["id"] for c in out["calls"]] == ["c2", "c3", "c4"]
+    assert out["calls"][1] == q["calls"][2]  # the open one is whole, every field
+    assert [d["id"] for d in out["delegations"]] == ["d2"]
+    assert _norm(view.take(out)) == _norm(q)
+    # A running call is never left out, even when nothing about it changed.
+    out = _shape(copy.deepcopy(q), daemon)
+    assert "c3" not in out["reply"]["unchanged"]["calls"]
+    assert [c["id"] for c in out["calls"]] == ["c3"]
+    assert _norm(view.take(out)) == _norm(q)
+
+
+def test_a_long_unchanged_list_is_a_count_with_what_was_removed():
+    daemon, view = Daemon(), View()
+    p = _payload(20)
+    view.take(_shape(copy.deepcopy(p), daemon))
+    q = copy.deepcopy(p)
+    del q["result"]["step3"]
+    q["result"]["step7"]["value"] = {"n": 70}
+    q["result"]["new"] = {"outcome": "ok", "value": {"n": 99}}
+    out = _shape(copy.deepcopy(q), daemon)
+    listed = out["reply"]["unchanged"]["result"]
+    assert listed == {"count": 18, "removed": ["step3"]}
+    # A changed or new key goes out with its name and value.
+    assert out["result"] == {"step7": q["result"]["step7"], "new": q["result"]["new"]}
+    assert _norm(view.take(out)) == _norm(q)
+    # Up to NAMES_MAX the names stay; nothing removed carries no 'removed'.
+    small = _payload(reply_delta.NAMES_MAX)
+    _shape(copy.deepcopy(small), daemon, args={"side": "x"})
+    out = _shape(copy.deepcopy(small), daemon, args={"side": "x"})
+    assert out["reply"]["unchanged"]["result"] == [f"step{i}" for i in range(reply_delta.NAMES_MAX)]
+    big = _payload(reply_delta.NAMES_MAX + 1)
+    _shape(copy.deepcopy(big), daemon, args={"side": "y"})
+    out = _shape(copy.deepcopy(big), daemon, args={"side": "y"})
+    assert out["reply"]["unchanged"]["result"] == {"count": reply_delta.NAMES_MAX + 1}
+
+
+@pytest.mark.parametrize("why", ["first", "compaction", "full_every"])
+def test_a_whole_reply_never_carries_a_count(why):
+    """The count reads against the previous reply, so only a delta has one:
+    first, a compaction verdict and full_every send everything by name."""
+    cfg = {"flow_reply_reduce": True, "flow_reply_full_every": 2}
+    daemon, view = Daemon(), View()
+    p = _payload(20)
+    p["calls"] = [_call_entry(f"c{i}") for i in range(12)]
+    p["collections"]["jobs"]["items"] = [{"key": f"k{i}", "seq": i} for i in range(12)]
+    if why == "first":
+        out = _shape(copy.deepcopy(p), daemon, cfg=cfg)
+    else:
+        view.take(_shape(copy.deepcopy(p), daemon, cfg=cfg))
+        if why == "compaction":
+            daemon.answers = ["compaction"]
+        else:
+            for _ in range(2):
+                assert _mode(_shape(copy.deepcopy(p), daemon, cfg=cfg)) == "delta"
+        out = _shape(copy.deepcopy(p), daemon, cfg=cfg)
+    assert _full(out, why) and out == p
+    assert "{\"count\"" not in json.dumps(out) and "same_added" not in json.dumps(out)
+
+
+def test_collection_ids_past_the_limit_are_a_count():
+    """The coordinator's flow_fork: nothing changed, 31 keys and 31 seqs."""
+    daemon, view = Daemon(), View()
+    p = _payload(1, items=[{"key": f"b#{i}", "status": "active", "seq": i} for i in range(31)])
+    p["collections"]["log"]["items"] = [{"seq": i, "name": f"e{i}"} for i in range(31)]
+    view.take(_shape(copy.deepcopy(p), daemon))
+    out = _shape(copy.deepcopy(p), daemon)
+    jobs, log = out["collections"]["jobs"], out["collections"]["log"]
+    assert jobs["unchanged_keys"] == {"count": 31} and jobs["items"] == []
+    assert log["unchanged_seqs"] == {"count": 31} and log["items"] == []
+    assert _norm(view.take(out)) == _norm(p)
+    q = copy.deepcopy(p)
+    q["collections"]["jobs"]["items"] = [i for i in q["collections"]["jobs"]["items"]
+                                         if i["key"] != "b#4"]
+    q["collections"]["jobs"]["items"][0]["status"] = "done"
+    out = _shape(copy.deepcopy(q), daemon)
+    jobs = out["collections"]["jobs"]
+    assert jobs["unchanged_keys"] == {"count": 29, "removed": ["b#4"]}
+    assert jobs["items"] == [q["collections"]["jobs"]["items"][0]]
+    assert _norm(view.take(out)) == _norm(q)
+
+
+def test_a_record_whose_same_only_grew_carries_the_added_keys():
+    daemon, view = Daemon(), View()
+    p = _payload(1)
+    p["result"]["entry"] = {"outcome": "ok", "value": None, "same": [f"k{i}" for i in range(19)]}
+    view.take(_shape(copy.deepcopy(p), daemon))
+    q = copy.deepcopy(p)
+    q["result"]["entry"]["same"].insert(3, "gate")
+    q["result"]["entry"]["same"].append("x.else")
+    out = _shape(copy.deepcopy(q), daemon)
+    assert out["result"] == {"entry": {"same_added": ["gate", "x.else"]}}
+    assert _norm(view.take(out)) == _norm(q)
+    # A value that changed too goes out whole.
+    r = copy.deepcopy(q)
+    r["result"]["entry"]["same"].append("y")
+    r["result"]["entry"]["value"] = {"v": 1}
+    out = _shape(copy.deepcopy(r), daemon)
+    assert out["result"]["entry"] == r["result"]["entry"]
+    # 'results' keeps it whole.
+    s2 = copy.deepcopy(r)
+    s2["result"]["entry"]["same"].append("z")
+    out = _shape(copy.deepcopy(s2), daemon, keep=["entry"])
+    assert out["result"]["entry"] == s2["result"]["entry"]
+
+
+def test_brief_keeps_a_finished_call_short_and_an_open_ones_cause_once():
+    fork = {"status": "fallback", "cause": "no context left", "at": "t1", "session": "f1"}
+    st = {"run": "r", "calls": [
+        _call_entry("c1", scope="s~c1", mode="fork", started="t0", by="agent",
+                    fork={"status": "running", "session": "f"}),
+        _call_entry("c2", status="running", fork=fork,
+                    fallback={"cause": "no context left", "at": "t1", "fork_session": "f1"}),
+        _call_entry("c3", status="running", fork=dict(fork, cause="other"),
+                    fallback={"cause": "no context left", "at": "t1"}),
+    ]}
+    out = cflow2_mcp.brief(copy.deepcopy(st))
+    assert out["calls"][0] == {k: st["calls"][0][k] for k in
+                               ("id", "instance", "label", "procedure", "status", "outcome",
+                                "finished")}
+    assert "cause" not in out["calls"][1]["fork"]
+    assert out["calls"][1]["fallback"]["cause"] == "no context left"
+    assert out["calls"][1]["scope"] == "s~c2"  # an open call keeps what drives it
+    assert out["calls"][2]["fork"]["cause"] == "other"  # different: both stay
 
 
 def test_write_tools_take_full_and_results():

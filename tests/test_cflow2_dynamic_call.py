@@ -180,6 +180,23 @@ def test_call_runs_the_procedure_and_returns_to_the_same_task(tmp_path):
     assert "call_started" in kinds and "call_returned" in kinds
 
 
+def test_a_finished_call_is_brief_for_the_driver_and_whole_in_the_status(tmp_path):
+    """claunch-trh9f.1: the agent tools' brief payload keeps a finished call
+    short; runtime.status -- the web UI and ``cflow2 status --json`` -- keeps
+    every field (mcp.brief's 'runtime.status itself is unchanged')."""
+    _start(tmp_path)
+    _call(tmp_path, "probe", {"target": "x.py"})
+    _report(tmp_path, "w1~c1", "look", {"found": "bug"})
+    st = _status(tmp_path)
+    whole = st["calls"][0]
+    assert whole["status"] == "returned"
+    assert {"scope", "mode", "started", "node"} <= set(whole)
+    brief = cflow2_mcp.brief(st)["calls"][0]
+    assert brief == {k: whole[k] for k in cflow2_mcp.FINISHED_CALL_KEYS if k in whole}
+    assert "scope" not in brief and brief["outcome"] == "ok"
+    assert _status(tmp_path)["calls"][0] == whole  # brief did not touch the status
+
+
 def test_a_task_may_call_again_after_a_return(tmp_path):
     _start(tmp_path)
     _call(tmp_path, "probe", {"target": "a"})
