@@ -1471,6 +1471,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         # A gate entry says whether the run still waits on it (claunch-1kd6q):
         # answered in the run panel, or moved past, it stops offering buttons.
         await asyncio.to_thread(thread_gates.annotate, res["messages"])
+        await asyncio.to_thread(resolve_embeds, app, threads, q.get("reader") or thread_store.USER,
+                                res["messages"])
         await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
         return web.json_response(res)
 
@@ -1684,9 +1686,9 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         actor = actor_of(body)
         pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, actor, request.match_info["id"])
         if pointer:
-            if body.get("images") or body.get("files"):
-                return web.json_response({"error": "attachments do not cross to a thread of another daemon"},
-                                         status=400)
+            if body.get("images") or body.get("files") or body.get("embeds"):
+                return web.json_response(
+                    {"error": "attachments and embeds do not cross to a thread of another daemon"}, status=400)
             out = {"text": body.get("text")}
             if body.get("reply_to"):
                 out["reply_to"] = body["reply_to"]
@@ -1698,7 +1700,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         if err:
             return err
         res, err = await call(threads.post, actor, request.match_info["id"], body.get("text"), images=images,
-                              files=files, reply_to=body.get("reply_to"))
+                              files=files, reply_to=body.get("reply_to"), embeds=body.get("embeds"))
         if err:
             await unkeep_attachments(images, files)
             return err
@@ -2086,3 +2088,58 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     r.add_get("/api/threads/{id}/images/{name}", h_image)
     r.add_get("/api/threads/{id}/files/{fid}/{name}", h_file)
     return threads
+
+
+EMBED_EXCERPT = 240
+
+
+def resolve_embeds(app, threads, reader: str, messages: list) -> None:
+    """Attach the card each embed reference resolves to (claunch-8aw16.10).
+
+    The store keeps references, not copies (the user chose a live reference
+    over a snapshot), so the card is built here, on the read path: an edited
+    or deleted original shows through, and a thread of another daemon shows
+    only what the guest pointer holds -- title and owner session.
+
+    It is built **only** here, never in the thread list: the list answer is
+    hashed into the 8aw16.9 change cursor, and a card that carried a clock or
+    changed shape between polls would move that cursor on every poll
+    (claunch-8aw16.10 parent note)."""
+    for m in messages:
+        refs = m.get("embeds") or []
+        if not refs:
+            continue
+        cards = []
+        for ref in refs:
+            tid = str(ref.get("thread") or "")
+            mid = str(ref.get("id") or "")
+            src = None
+            try:
+                src = threads.by_mid(tid, mid) if tid else None
+                if src is None and not tid:
+                    src = threads.message_by_mid(mid)
+            except thread_store.ThreadError:
+                src = None
+            if src is not None:
+                owner, title = "", ""
+                try:
+                    t = threads.get(src["thread"])
+                    owner, title = t.get("session") or "", t.get("title") or ""
+                except thread_store.ThreadError:
+                    pass
+                cards.append({"thread": src["thread"], "id": mid, "status": "ok", "author": src.get("author"),
+                              "session": owner, "title": title, "at": src.get("at"),
+                              "excerpt": (src.get("body") or "")[:EMBED_EXCERPT]})
+                continue
+            pointer = None
+            if tid:
+                try:
+                    pointer = shadow_threads.remote_pointer(app, reader, tid)
+                except thread_store.ThreadError:
+                    pointer = None
+            if pointer:
+                cards.append({"thread": tid, "id": mid, "status": "remote",
+                              "session": pointer.get("owner") or "", "title": pointer.get("title") or ""})
+            else:
+                cards.append({"thread": tid, "id": mid, "status": "missing"})
+        m["embed_cards"] = cards

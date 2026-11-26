@@ -14587,6 +14587,26 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 .testout-devdrive-no {color: var(--life-hold);}
 .testout-docs a {margin-right: 12px;}
 
+/* An embedded message (claunch-8aw16.10): the card a stored reference
+   resolves to. A block of its own under the message text, and an anchor --
+   every card, resolved or not, leads to its place (사용자 지시). */
+.th-embeds { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.th-embed {
+  display: block; padding: 6px 8px; border-radius: 6px; text-decoration: none;
+  border: 1px solid var(--line, #3338); border-left: 3px solid var(--accent, #7aa2f7);
+  background: var(--panel-2, #ffffff08); color: inherit;
+}
+.th-embed:hover { background: var(--panel-3, #ffffff12); }
+.th-embed-remote, .th-embed-missing { border-left-color: var(--warn, #d6a04a); }
+.th-embed-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.th-embed-who { font-weight: 600; }
+.th-embed-title { opacity: .8; }
+.th-embed-at { opacity: .6; margin-left: auto; font-variant-numeric: tabular-nums; }
+.th-embed-body {
+  margin-top: 2px; opacity: .85; white-space: pre-wrap; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden;
+}
+
 /* ---- The same header, mounted again (a canvas tile) ----
    A canvas tile mounts a second copy of the header, and that copy
    carries `data-sh="term-x"` instead of the ids (an id may appear once

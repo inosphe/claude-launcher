@@ -963,6 +963,7 @@ CHECKS = [
         "threadsfavorite_check.js",
         "threadslink_check.js",
         "threadslistcache_check.js",
+        "threadsembed_check.js",
         "megathread_check.js",
         "talkpane_check.js",
         "wrapuppane_check.js",

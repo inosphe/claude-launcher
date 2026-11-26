@@ -1,0 +1,192 @@
+/* An embedded message's card in the threads pane (claunch-8aw16.10).
+
+   The user chose a live reference and asked that a card that cannot be
+   resolved still lead to its place, so what this harness pins is:
+
+     ok       -- the card shows the original's author, session and text,
+                 and its anchor names that message's address.
+     remote   -- another daemon's thread: title and session only, and the
+                 anchor is still there.
+     missing  -- the original is gone: the card says so and keeps the
+                 anchor (「실패하는 경우에도 이동 가능한 링크는 만들어줘」).
+     click    -- a plain click on a card of another session opens the
+                 floating window (the 8aw16.7 rule), not a page change.
+
+   The daemon side (references stored, cards resolved on read, list rev
+   unchanged) is measured in tests/test_threads_api.py.
+*/
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+class Node {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.dataset = {};
+    this.listeners = {};
+    this._text = '';
+    this._classes = new Set();
+    this.attrs = {};
+    this.style = {
+      _v: {},
+      setProperty(k, v) { this._v[k] = v; },
+      removeProperty(k) { delete this._v[k]; },
+      getPropertyValue(k) { return this._v[k] || ''; },
+    };
+    this.classList = {
+      add: (c) => { for (const x of String(c).split(/\s+/).filter(Boolean)) this._classes.add(x); },
+      remove: (c) => { this._classes.delete(c); },
+      contains: (c) => this._classes.has(c),
+      toggle: (c, on) => {
+        const want = on === undefined ? !this._classes.has(c) : !!on;
+        want ? this._classes.add(c) : this._classes.delete(c);
+        return want;
+      },
+    };
+  }
+  get className() { return [...this._classes].join(' '); }
+  set className(v) { this._classes = new Set(String(v || '').split(/\s+/).filter(Boolean)); }
+  get lastChild() { return this.children[this.children.length - 1] || null; }
+  get firstChild() { return this.children[0] || null; }
+  append(...nodes) { for (const n of nodes) { n.parent = this; this.children.push(n); } }
+  appendChild(n) { n.parent = this; this.children.push(n); return n; }
+  replaceChildren(...nodes) { this.children = nodes; for (const n of nodes) n.parent = this; }
+  remove() {
+    this._removed = true;
+    const p = this.parent;
+    if (p && p.children) p.children = p.children.filter(c => c !== this);
+  }
+  addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
+  setAttribute(k, v) {
+    this.attrs[k] = String(v);
+    if (k.startsWith('data-')) this.dataset[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = String(v);
+  }
+  set href(v) { this.attrs.href = String(v); }
+  get href() { return this.attrs.href || ''; }
+  getAttribute(k) { return this.attrs[k] === undefined ? null : this.attrs[k]; }
+  closest(sel) {
+    if (sel === 'a[href]' && this.tagName === 'A' && this.attrs.href) return this;
+    return this.parent && this.parent.closest ? this.parent.closest(sel) : null;
+  }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
+  all(pred, out = []) {
+    for (const c of this.children) { if (pred(c)) out.push(c); c.all(pred, out); }
+    return out;
+  }
+  byClass(cls) { return this.all(c => c.className.split(' ').includes(cls)); }
+  querySelectorAll(sel) { return this.byClass(sel.replace(/^\./, '')); }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+}
+
+const host = new Node('div');
+const calls = [];
+const timers = [];
+const trow = (id, session) => ({
+  id, session, title: `title ${id}`, status: 'open', updated_at: '2026-11-27T10:00:00+00:00',
+  last_seq: 2, agent_read: 1, user_read: 1, user_unread: 0, agent_unread: 0,
+  open_asks: 0, open_ask_seq: null, open_ask_id: null, messages: 2, excerpt: 'x', last: null,
+});
+const msg = (seq, id, thread, body, extra = {}) =>
+  ({seq, id, thread, body, author: 'agent', at: '2026-11-27T10:00:00+00:00', kind: 'message', ...extra});
+
+/* The host thread of this pane's session, its message carrying the three
+   card shapes a read resolves. */
+const hostTid = 'th-0000a1';
+const localTid = 'th-0000a1';          // the same session's other thread
+const remoteTid = 'th-0000b2';
+const embedCards = [
+  {thread: localTid, id: 'm-00000001', status: 'ok', author: 'agent', session: 's1',
+   title: 'Source', at: '2026-11-27T09:00:00+00:00', excerpt: 'the original text'},
+  {thread: remoteTid, id: 'm-00000002', status: 'remote', session: 's9', title: 'Elsewhere'},
+  {thread: 'th-0000c3', id: 'm-00000003', status: 'missing'},
+];
+
+const ctx = vm.createContext({
+  document: { hidden: false, addEventListener: () => {}, createElement: t => new Node(t) },
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  URLSearchParams, Date, Math, Number, String, JSON, Object, Array, Set, Map, Promise,
+  setInterval: (fn) => { timers.push(fn); return timers.length; },
+  clearInterval: () => {},
+  setTimeout: (fn) => { if (fn) fn(); return 0; },
+  CustomEvent: class { constructor(t, o) { this.type = t; this.detail = o && o.detail; } },
+  dispatchEvent: () => true,
+  api: async (url) => {
+    const u = String(url);
+    calls.push(u);
+    if (u.startsWith('/api/threads?')) {
+      return {ok: true, status: 200, json: async () => ({
+        session: 's1', threads: [trow(hostTid, 's1'), trow(localTid, 's1')], guest_threads: [], asks: [],
+        open: 2, agent_seq: 2, hold: null, rev: 'r1',
+      })};
+    }
+    const id = decodeURIComponent(u.replace('/api/threads/', '').split('?')[0]);
+    if (id === hostTid || id === localTid) {
+      const messages = id === hostTid
+        ? [msg(1, 'm-00000010', hostTid, 'look at this', {embed_cards: embedCards}),
+           msg(2, 'm-00000011', hostTid, 'second')]
+        : [msg(1, 'm-00000001', localTid, 'the original text')];
+      return {ok: true, status: 200, json: async () => ({
+        thread: trow(id, 's1'), messages, has_older: false, agent_seq: 2, hold: null,
+      })};
+    }
+    // a thread of another session, opened in the floating window
+    return {ok: true, status: 200, json: async () => ({
+      thread: trow(id, 's9'), messages: [msg(1, 'm-00000002', id, 'remote text')], has_older: false,
+    })};
+  },
+});
+ctx.globalThis = ctx;
+ctx.mdInto = (el, text) => { el.append(Object.assign(new Node('span'), {_text: String(text || '')})); };
+vm.runInContext(fs.readFileSync(
+  path.join(__dirname, '../../src/claude_launcher/web/static/threads-pane.js'), 'utf8'), ctx);
+const pane = ctx.ThreadsPane;
+const tick = () => new Promise(r => setImmediate(r));
+const settle = async () => { for (let i = 0; i < 8; i++) await tick(); };
+
+(async () => {
+  pane.mount(host, 's1', {api: ctx.api});
+  await settle();
+  const cards = host.byClass('th-embed');
+  assert.strictEqual(cards.length, 3, `three cards are drawn (got ${cards.length})`);
+
+  const [okCard, remoteCard, missingCard] = cards;
+  assert.ok(okCard.href.includes('/m-00000001'), `the ok card names its message (got ${okCard.href})`);
+  assert.ok(okCard.textContent.includes('the original text'), 'the ok card shows the original text');
+  assert.ok(okCard.textContent.includes('s1'), 'the ok card names the session');
+
+  assert.ok(remoteCard.href.includes(remoteTid) && remoteCard.href.includes('/m-00000002'),
+            `the remote card keeps a link to its place (got ${remoteCard.href})`);
+  assert.ok(remoteCard.textContent.includes('제목만'), 'the remote card says only the title is shown');
+  assert.ok(!remoteCard.textContent.includes('remote text'), 'the remote card shows no text it never read');
+
+  assert.ok(missingCard.href.includes('/m-00000003'),
+            `a card whose original is gone still links to its place (got ${missingCard.href})`);
+  assert.ok(missingCard.textContent.includes('찾을 수 없습니다'), 'the missing card says the original is gone');
+
+  // A plain click on a card of another session opens the floating window
+  // (the 8aw16.7 rule), and the read for it goes out with that thread's id.
+  const before = calls.length;
+  let prevented = 0;
+  remoteCard.listeners.click[0]({ctrlKey: false, metaKey: false, shiftKey: false, altKey: false,
+                                 target: remoteCard, preventDefault: () => { prevented += 1; }});
+  await settle();
+  assert.strictEqual(prevented, 1, 'the pane takes a plain click on the card');
+  const opened = calls.slice(before).filter(c => c.includes(remoteTid));
+  assert.ok(opened.length >= 1, `the card opened its thread (calls: ${calls.slice(before).join(' ')})`);
+
+  // Ctrl-click is the browser's: the pane does not take it.
+  const prevented2 = prevented;
+  missingCard.listeners.click[0]({ctrlKey: true, metaKey: false, shiftKey: false, altKey: false,
+                                  target: missingCard, preventDefault: () => { prevented += 1; }});
+  await settle();
+  assert.strictEqual(prevented, prevented2, 'a Ctrl-click is left to the browser');
+
+  pane.unmount();
+  process.stdout.write('ok\n');
+})().catch((e) => {
+  console.error(e && e.stack || String(e));
+  process.exit(1);
+});

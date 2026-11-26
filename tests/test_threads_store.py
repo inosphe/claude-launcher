@@ -532,7 +532,7 @@ def test_t10_a_v5_database_is_rebuilt_to_v6_with_its_rows(tmp_path):
     S.ThreadStore(path)                                           # a second open is a no-op
     assert len(st.read("th-aaaaaa")["messages"]) == 3
     with sqlite3.connect(str(path)) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 12
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 13
     # v7 (claunch-vkkmp): the rows written before the column existed get an
     # id too, derived from their seq so the backfill cannot collide.
     ids = [m["id"] for m in st.read("th-aaaaaa")["messages"]]
@@ -1326,7 +1326,7 @@ def test_a_v8_database_gains_the_muted_column_with_every_row_off(tmp_path):
     assert store.get("th-old")["muted"] is False
     with sqlite3.connect(str(path)) as raw:
         assert raw.execute("SELECT muted FROM threads WHERE id = 'th-old'").fetchone()[0] == 0
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == 13
 
 
 def test_open_takes_muted_and_set_muted_turns_it_both_ways(st):
@@ -1479,7 +1479,7 @@ def test_a_v11_guests_table_gains_the_brief_columns_read_as_the_reviewer(tmp_pat
     assert res["changed"] is True and res["previous"]["preset"] == "reviewer"
     assert st.brief_of("th-old", "s2")["preset"] == "investigator"
     with sqlite3.connect(str(path)) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 12
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 13
 
 
 def test_guest_brief_normalise_and_render():

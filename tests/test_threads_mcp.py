@@ -314,6 +314,28 @@ def test_a_reply_names_the_message_it_answers(monkeypatch):
     assert "m-xxxxxxxx" in body and "reply_to" in body
 
 
+def test_a_reply_carries_the_messages_it_embeds(monkeypatch):
+    """claunch-8aw16.10: thread_reply takes 'embeds' -- other threads' messages
+    to show as cards in this one -- and the handler passes the references
+    through as strings. The schema says what a reference looks like and that
+    the card is resolved when the thread is read (the user chose a live
+    reference), so a schema sentence that drifted or a handler that dropped
+    the field turns this red."""
+    client = Client()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    threads_mcp.call_tool("thread_reply", {"thread_id": "th-1", "text": "see this",
+                                           "embeds": ["m-1a2b3c4d", "th-9f8e7d/m-5a6b7c8d"]})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/messages",
+                                {"session": "s7", "text": "see this",
+                                 "embeds": ["m-1a2b3c4d", "th-9f8e7d/m-5a6b7c8d"]})
+    tools = {t["name"]: t for t in threads_mcp.TOOLS}
+    prop = tools["thread_reply"]["inputSchema"]["properties"]["embeds"]
+    assert prop["type"] == "array" and prop["items"]["type"] == "string"
+    assert "m-xxxxxxxx" in prop["description"] and "<th-id>/m-xxxxxxxx" in prop["description"]
+    assert "card" in prop["description"] and "read" in prop["description"]
+
+
 class MessageClient(Client):
     """A client whose reads answer with a message carrying both names, the
     way the daemon's own responses do."""

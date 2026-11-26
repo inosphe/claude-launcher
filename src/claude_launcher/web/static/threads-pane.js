@@ -1944,6 +1944,7 @@ function ThreadsPaneModule(deps) {
     // claunch-6djkn) can find the bubble even before the daemon gives it an
     // id; `data-mid` stays the message's name for replies.
     const extra = {id: m.id || "", seq: m.seq};
+    if (m.embed_cards && m.embed_cards.length) extra.cards = m.embed_cards;
     if (m.reply_to) {
       const origin = m.reply_to_message
         || (convo && convo.messages || []).find((x) => x.id === m.reply_to);
@@ -2047,6 +2048,56 @@ function ThreadsPaneModule(deps) {
     return mark;
   }
 
+  /* An embedded message (claunch-8aw16.10): the card a stored reference
+     resolves to on the read. The user chose a live reference over a snapshot,
+     so the text here is the original's as it stands now; the expanded card
+     says so and a deleted one says that too. A card that cannot be resolved
+     -- another daemon's thread (title and session only) or a reference whose
+     original is gone -- still carries the link to its place (사용자 지시:
+     「실패하는 경우에도 이동 가능한 링크는 만들어줘」). The link goes through
+     the same rules as a body reference (claunch-8aw16.7): a thread of this
+     pane's session opens in place, another one floats; on the threads page
+     the anchor's address does the work. */
+  function embedCards(cards, tid) {
+    const box = node("div", "th-embeds");
+    for (const c of cards || []) {
+      const proj = c.session ? projectOf.get(c.session) : "";
+      const link = node("a", `th-embed th-embed-${c.status || "ok"}`);
+      link.href = `#/threads/tree/${c.thread || ""}${c.id ? "/" + c.id : ""}`
+        + (proj ? `?project=${encodeURIComponent(proj)}` : "");
+      const head = node("div", "th-embed-head");
+      const who = [c.session, c.author].filter(Boolean).join(" · ");
+      head.append(node("span", "th-embed-who", who || c.thread || "?"));
+      if (c.title) head.append(node("span", "th-embed-title", c.title));
+      if (c.at) head.append(node("span", "th-embed-at", stamp(c.at)));
+      link.append(head);
+      if (c.status === "ok") {
+        link.append(node("div", "th-embed-body", c.excerpt || ""));
+        link.title = "인용한 메시지 — 클릭하면 원문으로 갑니다";
+      } else if (c.status === "remote") {
+        link.append(node("div", "th-embed-body", "다른 데몬의 쓰레드입니다 — 제목만 보입니다."));
+        link.title = "클릭하면 원문 자리로 갑니다";
+      } else {
+        link.append(node("div", "th-embed-body", "원문을 찾을 수 없습니다."));
+        link.title = "클릭하면 그 자리로 갑니다";
+      }
+      if (typeof link.addEventListener === "function") {
+        link.addEventListener("click", (e) => {
+          if (!plainClick(e) || !host) return;   // the threads page: the address does it
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          followThreadLink(c.thread || tid, c.id || "");
+        });
+      }
+      box.append(link);
+    }
+    return box;
+  }
+
+  /* An embedded message's cards, if any (bullets only need the one entry). */
+  function cardsOf(extra) {
+    return extra && extra.cards && extra.cards.length ? extra.cards : null;
+  }
+
   function bubble(author, text, when, state, images = [], files = [], tid = "", who = "", actions = [], flag = "", tag = null, extra = null, reply = null) {
     const row = node("div", `th-msg th-${author}`);
     if (state) row.classList.add(`th-${state}`);
@@ -2084,6 +2135,8 @@ function ThreadsPaneModule(deps) {
     row.append(meta);
     if (extra && extra.reply) row.append(quoteOf(extra.reply));
     if (text || !(images.length || files.length)) row.append(bodyOf(text, tid));
+    const cards = cardsOf(extra);
+    if (cards) row.append(embedCards(cards, tid));
     if (images.length) row.append(picturesOf(images));
     if (files.length) row.append(filesOf(tid, files));
     return row;
@@ -3790,7 +3843,7 @@ function ThreadsPaneModule(deps) {
 
   return {mount, unmount, remotePath: (path, body, where) => { const was = remote; remote = where; try { return remotePath(path, body); } finally { remote = was; } }, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, presetText, briefBody, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
           imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY,
-          GATE_FOLD_KEY, gateSettled, gateFoldedOnArrival, gateFoldSet, gateFoldRemember, askControls};
+          GATE_FOLD_KEY, gateSettled, gateFoldedOnArrival, gateFoldSet, gateFoldRemember, askControls, embedCards};
 }
 globalThis.ThreadsPane = ThreadsPaneModule();
 globalThis.ThreadsPane.create = (deps) => ThreadsPaneModule(deps);

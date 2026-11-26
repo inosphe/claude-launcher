@@ -242,6 +242,14 @@ TOOLS = [
                     "another subject than the thread's title, use thread_open for a new thread instead.",
      "inputSchema": {"type": "object", "properties": {
          **_TID, "text": {"type": "string", "description": "the message, in markdown"}, **_IMAGES,
+         "embeds": {"type": "array", "items": {"type": "string"},
+                    "description": "messages of other threads to embed in this one, as references: "
+                                   "'m-xxxxxxxx' or '<th-id>/m-xxxxxxxx'. Each renders as a card (author, "
+                                   "session, time, the start of the message) resolved when the thread is "
+                                   "read -- an edited original shows through, a thread of another daemon "
+                                   "shows title and session only, and a card that cannot be resolved "
+                                   "still links to its place. The body's plain th-/m- links stay links; "
+                                   "embeds are the cards."},
          "reply_to": {"type": "string",
                       "description": "id of the message this one answers (m-xxxxxxxx, from thread_read or the "
                                      "block); a reply that names no session is delivered to that message's "
@@ -594,6 +602,8 @@ def _write(c, me: str, name: str, args: dict) -> dict:
         body = {"session": me, "text": args.get("text") or ""}
         if args.get("reply_to"):
             body["reply_to"] = str(args["reply_to"]).strip()
+        if args.get("embeds"):
+            body["embeds"] = [str(e) for e in args["embeds"]]
         if images:
             body["images"] = _stage_images(c, images)
         return _masked(c.post(f"/api/threads/{tid}/messages", body))
