@@ -626,11 +626,43 @@ def known_failures_of(window: Optional[dict]) -> Optional[dict]:
             "key": baseline.get("key"), "commit": baseline.get("commit")}
 
 
+def _known_failures(receipt) -> dict:
+    """The receipt's pool ``known_failures`` record, or ``{}``.
+
+    A targeted receipt (``tools/changed_tests.py``) has used the same key
+    since claunch-wuaup for the path of its ``--known-failures`` file, a
+    string. That is not this record and takes nothing out of the verdict;
+    reading it as one raised ``AttributeError`` (claunch-i5bqz.13).
+    """
+    known = receipt.get("known_failures") if isinstance(receipt, dict) else None
+    return known if isinstance(known, dict) else {}
+
+
 def _known_excluded(receipt: dict) -> int:
     try:
-        return max(0, int((receipt.get("known_failures") or {}).get("excluded") or 0))
+        return max(0, int(_known_failures(receipt).get("excluded") or 0))
     except (TypeError, ValueError):
         return 0
+
+
+def known_failures_note(receipt) -> Optional[str]:
+    """What a receipt's summary says about the known failures it took out
+    of its verdict (claunch-i5bqz.11), or None when it took none.
+
+    ``counts`` keeps every failure, so a green receipt can read "2 failed";
+    this names how many of them were the platform's known failures and on
+    which baseline. A worker's receipt has one ``key``, an assembled one the
+    ``keys`` of its shards.
+    """
+    excluded = _known_excluded(receipt)
+    if not excluded:
+        return None
+    known = _known_failures(receipt)
+    keys = known.get("keys")
+    if not isinstance(keys, list):
+        keys = [known["key"]] if known.get("key") else []
+    where = ", ".join(str(k) for k in keys) or "?"
+    return f"{excluded} known failure(s) excluded (baseline {where})"
 
 
 def is_green(receipt: dict) -> bool:

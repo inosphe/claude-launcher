@@ -669,6 +669,29 @@ def test_a_green_sweep_receipt_for_the_landing_tree_clears_the_re_measurement(
     assert "swept green" in out
     assert f"via the receipt for {sha[:12]}" in out
     assert f"same tree {tree[:12]}" in out
+    # Nothing was taken out of this receipt's verdict, so nothing says so.
+    assert "known failure" not in out
+
+
+def test_a_swept_green_receipt_names_the_known_failures_it_excluded(repo, capsys):
+    """``counts`` keeps every failure, so a receipt the pool judged green
+    past its platform's known failures reads "2 failed": the summary says
+    how many were taken out and on which baseline (claunch-i5bqz.11)."""
+    tree = _landing_tree(repo, "clean-branch", "clean-target")
+    _file_receipt(
+        repo, "a" * 40, tree=tree, counts={"passed": 10, "failed": 2},
+        known_failures={"excluded": 2, "nodeids": ["t::a", "t::b"],
+                        "keys": ["claunch/windows-py3.12"]},
+    )
+    code, out = _verdict(
+        repo, capsys, "--branch", "clean-branch", "--target", "clean-target"
+    )
+    assert code == merge_ready.READY, out
+    lines = out.splitlines()
+    at = next(i for i, line in enumerate(lines) if "2 failed, 10 passed" in line)
+    assert lines[at + 1] == (
+        "  2 known failure(s) excluded (baseline claunch/windows-py3.12)"
+    )
 
 
 def test_a_receipt_for_a_board_only_difference_still_answers(repo, capsys):
