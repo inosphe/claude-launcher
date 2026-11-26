@@ -15,6 +15,7 @@ import pytest
 
 import _bd_template
 import _collect_only_args
+import _loop_io_guard
 import _no_disk_sync
 from claude_launcher import config, harnesses, provider_presets, pytest_venv, test_tiers, test_window
 from claude_launcher.daemon import bd_serve as beads_serve
@@ -315,6 +316,17 @@ def disk_sync_off(request, monkeypatch):
     """
     if request.node.get_closest_marker(_no_disk_sync.MARKER) is None:
         _no_disk_sync.apply(monkeypatch)
+
+
+@pytest.fixture
+def loop_io_guard():
+    """The ``forbid_loop_io`` context manager (tests/_loop_io_guard.py, claunch-0ephi.7).
+
+    Not autouse: a test asks for it and enters it around the code under test.
+    The block is entered in the test body, after the autouse fixtures, so its
+    ``os.fsync`` wrap sits on top of the no-op from ``disk_sync_off``.
+    """
+    return _loop_io_guard.forbid_loop_io
 
 
 @pytest.fixture(autouse=True)
