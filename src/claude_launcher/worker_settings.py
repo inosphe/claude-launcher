@@ -1,0 +1,193 @@
+"""The worker's localhost settings page (``claunch worker settings``).
+
+A small HTTP server bound to 127.0.0.1 that serves one static page and a JSON
+API over ``worker_config``. Three sections (Mode, Idle Detection, CPU
+Utilization), the current decision with its reason, the connected daemons and
+who changed the settings last. Everything is served from this package: no CDN,
+no external request.
+
+The server accepts requests for a loopback ``Host`` only (a page on another
+site cannot reach it through DNS rebinding) and rejects a cross-origin write.
+"""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
+
+from . import worker_config as wc
+from . import worker_measure as wm
+from . import worker_policy as wp
+
+STATIC = Path(__file__).with_name("worker_settings_static")
+MEASURE_TTL = 2.0
+MAX_BODY = 64 * 1024
+
+#: Help text per setting, served to the page so the wording has one home.
+HELP = {
+    "mode": "Dedicated takes work whether or not the machine is in use. "
+            "Workstation takes work only while the machine is idle. "
+            "Disabled takes no work.",
+    "min_idle_seconds": "Workstation: no keyboard or mouse input for at least this long.",
+    "min_free_memory_mb": "Workstation: at least this much memory must be available.",
+    "min_free_cpu_pct": "Workstation: at least this share of the CPU must be unused.",
+    "cpu_count": "Most CPUs the worker may use. The default is every logical CPU.",
+    "cpu_multiplier": "Scales the CPU count (for example 0.5 uses half of it).",
+    "budget": "Total pytest workers and the width of one sweep or targeted run. "
+              "Empty fields are derived from the CPU allowance.",
+}
+
+
+class State:
+    """Settings plus a cached measurement; shared by the request threads."""
+
+    def __init__(self, *, file: Optional[Path] = None,
+                 measure: Callable[[], wp.Reading] = wm.measure,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+        self.file = file
+        self._measure = measure
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._reading: Optional[wp.Reading] = None
+        self._at = 0.0
+
+    def reading(self) -> wp.Reading:
+        with self._lock:
+            if self._reading is None or self._clock() - self._at > MEASURE_TTL:
+                self._reading = self._measure()
+                self._at = self._clock()
+            return self._reading
+
+    def view(self) -> Dict[str, Any]:
+        cfg = wc.load(self.file)
+        policy = wc.to_policy(cfg)
+        reading = self.reading()
+        decision = wp.evaluate(policy, reading)
+        budget = wp.resolve_budget(policy, reading.cpus)
+        return {
+            "config": cfg,
+            "effective": {
+                "cpu_allowance": wp.cpu_allowance(policy, reading.cpus),
+                "budget": {"total": budget.total, "sweep_width": budget.sweep_width,
+                           "targeted_width": budget.targeted_width},
+            },
+            "defaults": wc.defaults(),
+            "decision": decision.to_dict(),
+            "reading": {
+                "cpu_pct": reading.cpu_pct, "mem_available_mb": reading.mem_available_mb,
+                "idle_seconds": reading.idle_seconds, "cpus": reading.cpus,
+            },
+            "platform": sys.platform,
+            "help": HELP,
+            "modes": list(wp.MODES),
+        }
+
+    def change(self, values: Any) -> Dict[str, Any]:
+        cfg = wc.load(self.file)
+        new, errors = wc.apply_local_change(cfg, values)
+        if errors:
+            return {"ok": False, "errors": [e["detail"] for e in errors], "rejections": errors}
+        wc.save(new, self.file)
+        return {"ok": True}
+
+
+def _loopback_host(header: str) -> bool:
+    host = header or ""
+    if host.startswith("["):
+        host = host.split("]", 1)[0] + "]"
+    else:
+        host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    return host in ("127.0.0.1", "localhost", "[::1]")
+
+
+def make_handler(state: State):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "claunch-worker-settings"
+
+        def log_message(self, *args) -> None:  # quiet
+            pass
+
+        def _send(self, code: int, body: bytes, ctype: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, code: int, payload: Any) -> None:
+            self._send(code, json.dumps(payload).encode(), "application/json")
+
+        def _guard(self) -> bool:
+            if not _loopback_host(self.headers.get("Host", "")):
+                self._json(403, {"ok": False, "errors": ["forbidden host"]})
+                return False
+            return True
+
+        def do_GET(self) -> None:
+            if not self._guard():
+                return
+            route = self.path.split("?", 1)[0]
+            if route == "/api/state":
+                try:
+                    self._json(200, state.view())
+                except wc.ConfigError as exc:
+                    self._json(500, {"ok": False, "errors": [str(exc)]})
+                return
+            name = "page.html" if route in ("/", "/page.html") else route.lstrip("/")
+            if "/" in name or name.startswith("."):
+                self._json(404, {"ok": False, "errors": ["not found"]})
+                return
+            file = STATIC / name
+            if not file.is_file():
+                self._json(404, {"ok": False, "errors": ["not found"]})
+                return
+            ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            if ctype.startswith("text/") or ctype.endswith("javascript"):
+                ctype += "; charset=utf-8"
+            self._send(200, file.read_bytes(), ctype)
+
+        def do_PUT(self) -> None:
+            if not self._guard():
+                return
+            if self.path.split("?", 1)[0] != "/api/config":
+                self._json(404, {"ok": False, "errors": ["not found"]})
+                return
+            origin = self.headers.get("Origin")
+            if origin and origin.split("://", 1)[-1] != self.headers.get("Host"):
+                self._json(403, {"ok": False, "errors": ["cross-origin write refused"]})
+                return
+            if "application/json" not in (self.headers.get("Content-Type") or ""):
+                self._json(415, {"ok": False, "errors": ["expected application/json"]})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if not 0 < length <= MAX_BODY:
+                self._json(400, {"ok": False, "errors": ["bad body size"]})
+                return
+            try:
+                values = json.loads(self.rfile.read(length))
+            except ValueError:
+                self._json(400, {"ok": False, "errors": ["body is not valid JSON"]})
+                return
+            try:
+                result = state.change(values)
+            except wc.ConfigError as exc:
+                self._json(500, {"ok": False, "errors": [str(exc)]})
+                return
+            self._json(200 if result["ok"] else 422, result)
+
+    return Handler
+
+
+def make_server(state: Optional[State] = None, *, port: int = 0) -> ThreadingHTTPServer:
+    """A server bound to 127.0.0.1 (port 0 picks a free one)."""
+    return ThreadingHTTPServer(("127.0.0.1", port), make_handler(state or State()))

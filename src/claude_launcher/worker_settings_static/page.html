@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>claunch worker settings</title>
+<link rel="stylesheet" href="/worker-page.css">
+</head>
+<body>
+<main>
+  <h1>Worker settings</h1>
+  <section id="status" aria-live="polite">
+    <h2>Current decision</h2>
+    <p id="decision"></p>
+    <p id="signal" class="muted"></p>
+    <p id="lastchange" class="muted"></p>
+  </section>
+  <form id="form" autocomplete="off">
+    <section>
+      <h2>Mode</h2>
+      <label for="mode">Mode</label>
+      <select id="mode" name="mode"></select>
+      <p class="help" data-help="mode"></p>
+    </section>
+    <section>
+      <h2>Idle Detection</h2>
+      <label for="min_idle_seconds">Minimum idle time (seconds)</label>
+      <input id="min_idle_seconds" name="min_idle_seconds" type="number" min="0" step="1">
+      <p class="help" data-help="min_idle_seconds"></p>
+      <label for="min_free_memory_mb">Minimum free memory (MB)</label>
+      <input id="min_free_memory_mb" name="min_free_memory_mb" type="number" min="0" step="1">
+      <p class="help" data-help="min_free_memory_mb"></p>
+      <label for="min_free_cpu_pct">Minimum free CPU (%)</label>
+      <input id="min_free_cpu_pct" name="min_free_cpu_pct" type="number" min="0" max="100" step="1">
+      <p class="help" data-help="min_free_cpu_pct"></p>
+    </section>
+    <section>
+      <h2>CPU Utilization</h2>
+      <label for="cpu_count">CPU count</label>
+      <input id="cpu_count" name="cpu_count" type="number" min="1" step="1">
+      <p class="help" data-help="cpu_count"></p>
+      <label for="cpu_multiplier">CPU multiplier</label>
+      <input id="cpu_multiplier" name="cpu_multiplier" type="number" min="0.1" max="16" step="0.1">
+      <p class="help" data-help="cpu_multiplier"></p>
+      <fieldset>
+        <legend>Budget</legend>
+        <label for="budget_total">Total workers</label>
+        <input id="budget_total" name="budget_total" type="number" min="1" step="1">
+        <label for="budget_sweep_width">Sweep width</label>
+        <input id="budget_sweep_width" name="budget_sweep_width" type="number" min="1" step="1">
+        <label for="budget_targeted_width">Targeted width</label>
+        <input id="budget_targeted_width" name="budget_targeted_width" type="number" min="1" step="1">
+        <p class="help" data-help="budget"></p>
+        <p class="muted" id="effective"></p>
+      </fieldset>
+    </section>
+    <div class="actions">
+      <button type="submit">Save</button>
+      <span id="message" role="status"></span>
+    </div>
+  </form>
+  <section>
+    <h2>Connected daemons</h2>
+    <p class="muted">Read-only. Remote editing per daemon is changed with <code>claunch worker config daemon-edit</code>.</p>
+    <ul id="daemons"></ul>
+  </section>
+</main>
+<script src="/worker-page.js"></script>
+</body>
+</html>

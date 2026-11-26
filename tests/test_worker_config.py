@@ -1,0 +1,155 @@
+"""Worker settings file and the remote change rules."""
+
+import json
+
+import pytest
+
+from claude_launcher import worker_config as wc
+
+
+def with_daemon(cfg, name="d1", remote_edit=True):
+    cfg["daemons"][name] = {"remote_edit": remote_edit}
+    return cfg
+
+
+def test_defaults_work_straight_after_install():
+    cfg = wc.load()
+    assert cfg["mode"] == "workstation" and cfg["min_free_cpu_pct"] == 70
+    assert cfg["cpu_count"] >= 1 and cfg["last_change"] is None
+    assert wc.path().parent.name == "worker"
+
+
+def test_save_and_reload_round_trip(home):
+    cfg = wc.load()
+    new, errors = wc.apply_local_change(cfg, {"mode": "dedicated", "budget": {"total": 3}},
+                                        now="2026-01-01T00:00:00Z")
+    assert errors == []
+    wc.save(new)
+    again = wc.load()
+    assert again["mode"] == "dedicated" and again["budget"]["total"] == 3
+    assert again["last_change"] == {"by": "local", "at": "2026-01-01T00:00:00Z"}
+    assert str(wc.path()).startswith(str(home))
+
+
+def test_a_corrupt_file_is_reported_not_replaced():
+    wc.path().parent.mkdir(parents=True)
+    wc.path().write_text("{nope", encoding="utf-8")
+    with pytest.raises(wc.ConfigError):
+        wc.load()
+    assert wc.path().read_text(encoding="utf-8") == "{nope"
+
+
+def test_an_invalid_value_in_the_file_is_rejected():
+    wc.path().parent.mkdir(parents=True)
+    wc.path().write_text(json.dumps({"min_free_cpu_pct": 500}), encoding="utf-8")
+    with pytest.raises(wc.ConfigError, match="min_free_cpu_pct"):
+        wc.load()
+
+
+@pytest.mark.parametrize("name,value", [
+    ("mode", "turbo"), ("mode", None),
+    ("min_idle_seconds", -1), ("min_idle_seconds", "5"), ("min_idle_seconds", True),
+    ("min_free_memory_mb", -0.1),
+    ("min_free_cpu_pct", 100.1), ("min_free_cpu_pct", -1), ("min_free_cpu_pct", float("nan")),
+    ("cpu_count", 0), ("cpu_count", 2.5),
+    ("cpu_multiplier", 0), ("cpu_multiplier", 17),
+    ("budget", {"total": 0}), ("budget", {"bogus": 1}), ("budget", 3),
+])
+def test_out_of_range_values_are_refused(name, value):
+    with pytest.raises(ValueError):
+        wc.validate_field(name, value)
+
+
+@pytest.mark.parametrize("name,value", [
+    ("mode", "disabled"), ("min_idle_seconds", 0), ("min_free_cpu_pct", 100),
+    ("min_free_cpu_pct", 0), ("cpu_count", None), ("cpu_multiplier", 16),
+    ("budget", {"total": None, "sweep_width": 2}),
+])
+def test_range_edges_are_accepted(name, value):
+    assert wc.validate_field(name, value) == value
+
+
+def test_remote_change_applies_and_records_the_daemon():
+    cfg = with_daemon(wc.defaults())
+    new, errors = wc.apply_remote_change(
+        cfg, {"daemon": "d1", "set": {"mode": "dedicated", "cpu_count": 4}},
+        now="2026-02-02T02:02:02Z")
+    assert errors == []
+    assert new["mode"] == "dedicated" and new["cpu_count"] == 4
+    assert new["last_change"] == {"by": "d1", "at": "2026-02-02T02:02:02Z"}
+    assert wc.remote_view(new)["mode"] == "dedicated"
+    assert "daemons" not in wc.remote_view(new)
+
+
+def test_one_bad_field_rejects_the_whole_request():
+    cfg = with_daemon(wc.defaults())
+    new, errors = wc.apply_remote_change(
+        cfg, {"daemon": "d1", "set": {"mode": "dedicated", "min_free_cpu_pct": 900}})
+    assert [e["code"] for e in errors] == ["out_of_range"]
+    assert errors[0]["field"] == "min_free_cpu_pct" and errors[0]["detail"]
+    assert new == cfg
+
+
+@pytest.mark.parametrize("field,code", [
+    ("daemons", "not_remote_editable"), ("last_change", "not_remote_editable"),
+    ("nonsense", "unknown_field"),
+])
+def test_remote_cannot_set_non_policy_fields(field, code):
+    cfg = with_daemon(wc.defaults())
+    new, errors = wc.apply_remote_change(cfg, {"daemon": "d1", "set": {field: {}}})
+    assert [(e["code"], e["field"]) for e in errors] == [(code, field)] and new == cfg
+
+
+def test_an_unregistered_daemon_is_refused():
+    cfg = wc.defaults()
+    new, errors = wc.apply_remote_change(cfg, {"daemon": "ghost", "set": {"mode": "disabled"}})
+    assert errors[0]["code"] == "daemon_not_registered" and new == cfg
+
+
+def test_remote_edit_off_refuses_the_daemon():
+    cfg = with_daemon(wc.defaults(), remote_edit=False)
+    new, errors = wc.apply_remote_change(cfg, {"daemon": "d1", "set": {"mode": "disabled"}})
+    assert errors[0]["code"] == "remote_edit_disabled" and new == cfg
+
+
+def test_remote_edit_defaults_to_allowed_for_a_daemon_entry_without_the_key():
+    cfg = wc.normalize({"daemons": {"d1": {"url": "http://x"}}})
+    assert cfg["daemons"]["d1"] == {"url": "http://x", "remote_edit": True}
+
+
+def test_local_switch_turns_remote_edit_off_and_keeps_other_keys():
+    cfg = wc.normalize({"daemons": {"d1": {"url": "http://x"}}})
+    off = wc.set_remote_edit(cfg, "d1", False)
+    assert off["daemons"]["d1"] == {"url": "http://x", "remote_edit": False}
+    with pytest.raises(KeyError):
+        wc.set_remote_edit(cfg, "nobody", False)
+
+
+@pytest.mark.parametrize("request_", [None, [], {}, {"daemon": "d1"}, {"daemon": "d1", "set": {}},
+                                      {"daemon": "local", "set": {"mode": "disabled"}},
+                                      {"daemon": "", "set": {"mode": "disabled"}}])
+def test_malformed_requests_are_refused(request_):
+    cfg = with_daemon(wc.defaults())
+    errors = wc.apply_remote_change(cfg, request_)[1]
+    assert errors and all(set(e) == {"code", "field", "detail"} for e in errors)
+
+
+def test_last_applied_value_wins_across_writers():
+    cfg = with_daemon(with_daemon(wc.defaults()), "d2")
+    cfg, _ = wc.apply_remote_change(cfg, {"daemon": "d1", "set": {"mode": "dedicated"}}, now="t1")
+    cfg, _ = wc.apply_remote_change(cfg, {"daemon": "d2", "set": {"mode": "disabled"}}, now="t2")
+    cfg, _ = wc.apply_local_change(cfg, {"mode": "workstation"}, now="t3")
+    assert cfg["mode"] == "workstation" and cfg["last_change"] == {"by": "local", "at": "t3"}
+
+
+def test_a_change_that_changes_nothing_keeps_the_last_change():
+    cfg = with_daemon(wc.defaults())
+    cfg, _ = wc.apply_remote_change(cfg, {"daemon": "d1", "set": {"mode": "disabled"}}, now="t1")
+    cfg, _ = wc.apply_remote_change(cfg, {"daemon": "d1", "set": {"mode": "disabled"}}, now="t2")
+    assert cfg["last_change"]["at"] == "t1"
+
+
+def test_to_policy_carries_every_field():
+    cfg = wc.normalize({"mode": "dedicated", "cpu_count": 3, "budget": {"total": 2}})
+    p = wc.to_policy(cfg)
+    assert (p.mode, p.cpu_count, p.budget.total) == ("dedicated", 3, 2)
