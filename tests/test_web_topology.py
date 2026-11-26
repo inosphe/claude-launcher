@@ -1008,6 +1008,7 @@ BROWSER_CHECKS = [
     "hive_browser.cjs",
     "megathread_browser.cjs",
     "resendactions_browser.cjs",
+    "threadsreplyactions_browser.cjs",
     "threadshead_browser.cjs",
     "sessionprs_browser.cjs",
     "commandcopy_browser.cjs",

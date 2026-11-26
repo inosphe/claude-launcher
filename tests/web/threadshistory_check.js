@@ -554,14 +554,26 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   // feed is the card list again, from the history route.
   page.state.session = '';
   calls.length = 0;
-  reply = () => ({ threads: [thread('th-a', 's1', 'open', [['user', 'hello']])], total: 1, page: 1, per_page: 20, pages: 1, sessions });
+  reply = () => ({ threads: [thread('th-a', 's1', 'open', [['user', 'hello', { id: 'm-1' }]])], total: 1, page: 1, per_page: 20, pages: 1, sessions });
   ctx.api = async url => { calls.push(url); return { ok: true, status: 200, json: async () => reply(url) }; };
   modeTabs()[2].listeners.click();
   await settle();
   assert.deepStrictEqual(calls, ['/api/threads/history?page=1']);
   assert.strictEqual(view.byClass('thh-split').length, 0);
   assert.deepStrictEqual(view.byClass('thh-thread').map(c => c.dataset.thread), ['th-a']);
-  assert.strictEqual(view.byClass('thh-compose').length, 0);   // feed stays read-only
+  // The feed answers where the message is read (claunch-8aw16.8): each card
+  // carries the messages' reply actions and ends in its own composer. That is
+  // the rule this harness used to pin the other way ("feed stays read-only",
+  // claunch-zny1o); the user asked for the reply on this page, in both modes.
+  assert.deepStrictEqual(view.byClass('thh-compose').map(c => c.dataset.thread), ['th-a']);
+  assert.strictEqual(view.byClass('th-act-reply').length, 1, 'the card offers 답장 on its message');
+  // Each message also says where its thread lives: the session page's
+  // threads pane at that message, not this page again.
+  const paneLink = view.byClass('thh-pane-link')[0];
+  assert.ok(paneLink, 'the message links to its session page');
+  assert.ok(String(paneLink.href).includes('#/s/s1?pane=threads&item=th-a'),
+            `the address names the session and the thread (${paneLink.href})`);
+  assert.ok(String(paneLink.href).includes('mid='), 'and the message inside it');
 
   // Images the user attached stay on the record (claunch-shl2r): an images-only
   // message draws its pictures, each linked to the full one, and no empty body.

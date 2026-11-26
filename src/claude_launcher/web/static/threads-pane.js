@@ -3403,7 +3403,15 @@ function ThreadsPaneModule(deps) {
     restoreDrafts();
     current = remembered(session);
     asked = missing = "";
-    if (wanted && wanted.session === session) { current = asked = wanted.tid; wanted = null; }
+    if (wanted && wanted.session === session) {
+      const w = wanted;
+      current = asked = w.tid;
+      wanted = null;
+      // A request that named a message (the All-threads page's per-message
+      // link, claunch-8aw16.8) lands on it once this mount has read the
+      // thread; the walk is the same one a mounted focus makes.
+      if (w.mid) jumpToMessage(w.tid, w.mid);
+    }
     if (wantedQuote && wantedQuote.session === session) {
       // The all-threads page asked for the form about a message: it could not
       // draw the form itself, so it left the request here.
@@ -3478,12 +3486,53 @@ function ThreadsPaneModule(deps) {
     load();
   }
 
-  /* Show thread `tid` of `session` (a notice card about its reply): now
-     if the pane is on that session, else as soon as it is mounted there. */
-  function focus(session, tid) {
+  /* Show thread `tid` of `session` (a notice card about its reply), and --
+     when the caller names a message -- bring that message into view
+     (claunch-8aw16.8): the All-threads page's per-message link opens this
+     pane at `#/s/<session>?pane=threads&item=<th>&mid=<m>` and this is the
+     half that reaches the message. Now if the pane is on that session, else
+     as soon as it is mounted there. */
+  function focus(session, tid, mid) {
     if (!session || !tid) return;
-    if (host && name === session) { wanted = null; select(tid); asked = tid; return; }
-    wanted = {session, tid};
+    if (host && name === session) { wanted = null; select(tid); asked = tid; if (mid) jumpToMessage(tid, mid); return; }
+    wanted = {session, tid, mid: mid || ""};
+  }
+
+  /* Show thread `tid` and land on message `mid`. The conversation is read
+     from its end, so a message older than the first page is not drawn yet:
+     the pages above are read until it is, then the row is scrolled into
+     view and lit for a moment -- the same walk jumpToAsk makes for an ask
+     card, without touching that card's pin (jumpTo/seenJump). */
+  async function jumpToMessage(tid, mid) {
+    if (!host || !tid || !mid) return;
+    composing = false;
+    quotedFrom = null;
+    if (current !== tid || (convo && convo.id !== tid)) { current = tid; convo = cachedConvo(tid); }
+    seenJump = null;
+    drawn.main = "";
+    render();
+    await load();
+    if (!convo || convo.id !== tid) convo = cachedConvo(tid);
+    for (let i = 0; i < 20; i++) {
+      if (!convo || convo.id !== tid) break;
+      if ((convo.messages || []).some((m) => m.id === mid)) break;
+      if (!convo.older) break;
+      const got = await loadOlder();
+      if (!got) break;
+      drawn.main = "";
+      render();
+    }
+    if (!convo || convo.id !== tid) convo = cachedConvo(tid);
+    if (!convo) return;
+    const m = (convo.messages || []).find((x) => x.id === mid);
+    if (!m) return;
+    const hit = bubbleAt(m.seq, mid);
+    if (!hit) return;
+    if (typeof hit.scrollIntoView === "function") hit.scrollIntoView({block: "center"});
+    if (hit.classList && hit.classList.add) {
+      hit.classList.add("th-jump-hit");
+      if (typeof setTimeout === "function") setTimeout(() => hit.classList.remove("th-jump-hit"), 1800);
+    }
   }
 
   /* The new-thread form about message `quote` ({session, thread, id, who,
