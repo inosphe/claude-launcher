@@ -127,6 +127,26 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
     모듈마다 더한 값이다. 같은 머신의 다른 부하가 섞인 값이고, `-n` 워커가 있으면 합이
     실행 벽시계 시간보다 크다. junit 보고가 없으면 `null`(모름)이고 `{}`와 다르다.
 
+### red 실행의 base 비교는 실패한 id만 base에서 돌린다
+
+- 표적 실행이 red이면 게이트는 merge base의 detached worktree에서 **이 실행이 실패한
+  node id만** 다시 돌린다(claunch-3j2lj.2). base에서도 실패한 id는 `preexisting`,
+  나머지는 `new_failures`이고 exit code는 `new_failures`가 정한다.
+- 실행 전에 base에서 그 id들의 모듈을 `--collect-only`로 수집한다. base가 수집하지
+  않는 id는 실행하지 않고 새 실패로 센다. 이 브랜치가 만든 테스트, 이름(parametrize
+  id 포함)이 바뀐 테스트가 여기에 해당한다. 모듈 단위 id(수집 오류)는 그 모듈 전체를
+  돌린다. 수집 자체가 실패하면 종전처럼 선택 전체를 base에서 돌린다.
+- 영수증의 `base_scope`가 어느 실행이 답했는지 적는다: `failed_ids`(id만 실행) 또는
+  `selection`(선택 전체). 이 필드가 없는 옛 영수증은 `selection`이다.
+- base 영수증 키: 선택 전체는 `base-<commit>-<선택 키>`, id 실행은
+  `base-<commit>-ids-<id 집합 키>`이고 뒤에 꼬리·인터프리터 축이 붙는다. 선택 전체의
+  캐시가 있으면 id 질문에도 그것을 읽는다. id 실행의 캐시는 같은 id 집합에만 쓰인다.
+- 근거(사전 측정, 영수증 29건, base 커밋 4개): 종전 판정과 new_failures가 29건 모두
+  같았고, 새 실패를 놓치는 방향(종전 new_failures id가 base 단독 실행에서 실패)은
+  0건이다. base 실행 시간은 선택 전체 634–1,293 s, id만 6–14 s였다. base 전체
+  실행에서만 실패하고 head에서 실패하지 않은 id 7건은 단독 실행에서 통과했다(원인
+  미상). 이 id들은 판정에 쓰이지 않는다.
+
 ### 브라우저 하네스는 playwright를 찾을 때만 돈다
 
 - `tests/web/*_browser.cjs` 하네스는 `test_browser_harness`가 playwright를 찾을 때만
