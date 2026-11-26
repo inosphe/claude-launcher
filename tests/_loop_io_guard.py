@@ -20,6 +20,13 @@ What is guarded by default (``DEFAULT_TARGETS``): ``builtins.open``,
 ``http.client.HTTPConnection.request``. A caller adds more with
 ``forbid_loop_io("module.Class.method")`` or ``forbid_loop_io("module.func")``.
 
+``asyncio.create_subprocess_exec`` is reported as well. It calls
+``subprocess.Popen`` on the loop thread (module ``asyncio.unix_events``), and the
+fork and exec block the loop until the child has execed. A caller that needs a
+subprocess on the loop passes ``allow_modules={"asyncio.unix_events"}`` or moves
+the call to ``asyncio.to_thread``. ``io.open`` is the same object as
+``builtins.open`` but is not patched; pass ``"io.open"`` when a path reaches it.
+
 Limits:
 
 * Only calls made while the block is active are checked. A connection or a

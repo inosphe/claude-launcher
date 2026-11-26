@@ -176,6 +176,26 @@ def test_a_connection_opened_in_the_block_is_checked(loop_io_guard, prepared):
             conn.close()
 
 
+def test_an_asyncio_subprocess_on_the_loop_is_reported(loop_io_guard):
+    # create_subprocess_exec forks and execs on the loop thread (Popen in asyncio.unix_events).
+    async def spawn():
+        proc = await asyncio.create_subprocess_exec("true")
+        await proc.wait()
+
+    with loop_io_guard():
+        with pytest.raises(LoopIOError, match="subprocess.Popen"):
+            asyncio.run(spawn())
+
+
+def test_an_asyncio_subprocess_passes_when_its_module_is_allowed(loop_io_guard):
+    async def spawn():
+        proc = await asyncio.create_subprocess_exec("true")
+        return await proc.wait()
+
+    with loop_io_guard(allow_modules={"asyncio.unix_events"}):
+        assert asyncio.run(spawn()) == 0
+
+
 def test_fsync_stays_guarded_after_the_no_disk_sync_no_op(loop_io_guard, prepared):
     # disk_sync_off has already made os.fsync a no-op for this test.
     fd = prepared["fd"]
