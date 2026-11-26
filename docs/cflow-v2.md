@@ -4086,8 +4086,16 @@ kill-on-end는 끝난 런의 id와 같은 `after_run` 기록이 있으면 세션
   키, 없으면 처음 기록된 키)에만 싣고, 같은 레코드를 가진 다른 키는 `same`에 적는다. value의 필드 중 JSON 길이가 80자를 넘는 것은
   `<elided: N chars>`로 바꾸고 `result_elided`에 그 사실을 적는다. outcome이 `ok`가 아닌
   레코드(wait의 `timeout`과 그 `checks`, 실패의 `reason` 등)는 줄이지 않는다.
-- `tasks[].rules`: 규칙 본문이 그 작업의 `prompt`에 이미 들어 있으면 `{id, in_prompt: true}`만
-  싣는다. 본문은 `flow_rule`로 읽는다.
+- `tasks[].rules`: 컴파일러가 `prompt` 끝 `── 규칙 ──` 절에 붙인 규칙 본문은 응답에서
+  `prompt` 밖으로 옮겨 `rules[]`에 `text`와 `text_id`(`ir.text_id("rule", id, text)`)로
+  싣는다(`reply_delta.split_rules`, claunch-trh9f.10). 그 자리에는
+  `── 규칙: rules[] (<id 목록>) ... ──` 한 줄이 남는다. 한 응답 안에서 같은 본문이 두 번째로
+  나오면 `text` 대신 `text_omitted: "above"`, 같은 세션에 이미 보낸 본문이면(delta와
+  `first`·`full_every` 전체 응답) `text_omitted: true`이고 `reply.rule_text_omitted`가 그
+  id를 적는다. `compaction`·`uncertain`·`requested`와 처음 받는 세션은 전문을 받는다. 본문은
+  `flow_rule(name=<id>)`로 다시 읽는다. 절에 글자 그대로 있지 않은 본문(렌더링이 다르다)은
+  `prompt`에 남고 `{id, in_prompt: true}`로 표시한다. `runtime.status`(웹·CLI·저널)는
+  컴파일러의 `prompt`를 그대로 둔다.
 - `data.inputs`: 최상위 `inputs`와 같으면 뺀다.
 - 작업의 `prompt`·`done_when`·`returns`, `collections`, `choices`, `asks`는 줄이지 않는다.
 - `flow_status(results=[키])`는 그 키의 레코드를 전문으로, `flow_status(full=true)`는

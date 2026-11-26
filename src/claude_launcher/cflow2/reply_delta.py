@@ -144,6 +144,11 @@ ID_NOTE = ("prompt_omitted: this task's prompt went to you in full before, besid
            "context was compacted), call flow_status with recall=[<text_id>]: it "
            "answers the current text, or stale_id with the ids open now")
 
+RULE_NOTE = ("text_omitted: this rule's text went to you in full before (true) or "
+             "earlier in this reply (\"above\"), beside the same text_id -- use that "
+             "text. If it is not in your conversation, call flow_rule with name=<the "
+             "rule's id>")
+
 _sent_lock = threading.Lock()
 
 
@@ -153,8 +158,65 @@ def text_id_of(item: dict) -> str:
                       str(item.get("done_when") or ""))
 
 
+def rule_text_id(rule: dict) -> str:
+    """The id of a rule's text as the driver reads it (claunch-trh9f.10)."""
+    return ir.text_id("rule", str(rule.get("id") or ""), str(rule.get("text") or ""))
+
+
+def _has_text(rule: Any) -> bool:
+    return isinstance(rule, dict) and isinstance(rule.get("text"), str)
+
+
+#: The header the compiler puts above the rule texts it appends to a prompt
+#: (``frontend._RULES_HEADER``, ``inputs.RULES_HEADER``; pinned by the tests).
+RULES_HEADER = "── 규칙 ──"
+
+#: What :func:`split_rules` leaves where the rule texts were.
+RULES_MARK = ("── 규칙: rules[] ({ids}) -- text beside each text_id; "
+              "text_omitted: flow_rule(name=<id>) ──")
+
+
+def split_rules(task: dict) -> dict:
+    """``task`` with the rule texts the compiler appended to its prompt (under
+    :data:`RULES_HEADER`) taken out of the prompt: each stays in ``rules`` with
+    its text, where it carries an id of its own (claunch-trh9f.10). A rule
+    text the section does not hold word for word (rendered differently)
+    stays where it is."""
+    prompt = task.get("prompt")
+    rules = task.get("rules")
+    if not isinstance(prompt, str) or not isinstance(rules, list):
+        return task
+    at = prompt.find(RULES_HEADER)
+    if at < 0:
+        return task
+    head, tail = prompt[:at], prompt[at + len(RULES_HEADER):]
+    moved: List[str] = []
+    for r in rules:
+        text = r.get("text") if _has_text(r) else None
+        body = text.strip() if text else ""
+        if body and body in tail:
+            tail = tail.replace(body, "", 1)
+            moved.append(str(r.get("id") or ""))
+    if not moved:
+        return task
+    rest = "\n".join(line for line in tail.split("\n") if line.strip())
+    # The line left in the section's place: the task has rules, and where.
+    mark = RULES_MARK.format(ids=", ".join(moved))
+    prompt = head.rstrip("\n") + "\n\n" + mark + "\n" + (f"{rest}\n" if rest else "")
+    return {**task, "prompt": prompt}
+
+
+def _with_rule_ids(task: dict) -> dict:
+    rules = task.get("rules")
+    if not isinstance(rules, list) or not any(_has_text(r) for r in rules):
+        return task
+    return {**task, "rules": [{**r, "text_id": rule_text_id(r)} if _has_text(r) else r
+                              for r in rules]}
+
+
 def with_text_ids(payload: Any) -> Any:
-    """``payload`` with ``text_id`` beside every task's and choice's prompt."""
+    """``payload`` with ``text_id`` beside every task's and choice's prompt,
+    and beside every rule text a task carries."""
     if not isinstance(payload, dict):
         return payload
     out = dict(payload)
@@ -162,11 +224,71 @@ def with_text_ids(payload: Any) -> Any:
         items = out.get(field)
         if not isinstance(items, list):
             continue
-        out[field] = [
-            {**t, "text_id": text_id_of(t)}
-            if isinstance(t, dict) and isinstance(t.get("prompt"), str) else t
-            for t in items]
+        out[field] = [_with_ids(t) if isinstance(t, dict) else t for t in items]
     return out
+
+
+def _with_ids(t: dict) -> dict:
+    t = split_rules(t)
+    if isinstance(t.get("prompt"), str):
+        t = {**t, "text_id": text_id_of(t)}
+    return _with_rule_ids(t)
+
+
+def _map_rules(payload: dict, fn: Callable[[dict], Optional[dict]]) -> dict:
+    """``payload`` with each rule text of its tasks passed through ``fn``
+    (in order; ``None`` keeps the rule as it is)."""
+    out = dict(payload)
+    for field in ("tasks", "choices"):
+        items = out.get(field)
+        if not isinstance(items, list):
+            continue
+        slim = []
+        for t in items:
+            rules = t.get("rules") if isinstance(t, dict) else None
+            if not isinstance(rules, list):
+                slim.append(t)
+                continue
+            new_rules = []
+            for r in rules:
+                got = fn(r) if _has_text(r) and r.get("text_id") else None
+                new_rules.append(r if got is None else got)
+            slim.append({**t, "rules": new_rules})
+        out[field] = slim
+    return out
+
+
+def _rule_stub(rule: dict, how: Any) -> dict:
+    return {**{k: v for k, v in rule.items() if k != "text"}, "text_omitted": how}
+
+
+def dedupe_rules(payload: Any) -> Any:
+    """``payload`` with a rule text that an earlier task of the same reply
+    already carries left out: ``text_omitted: "above"`` beside its ``text_id``
+    (claunch-trh9f.10)."""
+    if not isinstance(payload, dict):
+        return payload
+    seen: set = set()
+
+    def once(rule: dict) -> Optional[dict]:
+        if rule["text_id"] in seen:
+            return _rule_stub(rule, "above")
+        seen.add(rule["text_id"])
+        return None
+    return _map_rules(payload, once)
+
+
+def omit_sent_rules(payload: dict, sent: Iterable[str]) -> Tuple[dict, List[str]]:
+    """``payload`` without the rule texts whose id is in ``sent``."""
+    sent = set(sent)
+    omitted: List[str] = []
+
+    def drop(rule: dict) -> Optional[dict]:
+        if rule["text_id"] in sent:
+            omitted.append(str(rule["text_id"]))
+            return _rule_stub(rule, True)
+        return None
+    return _map_rules(payload, drop), list(dict.fromkeys(omitted))
 
 
 def sent_path(session: str) -> Optional[Path]:
@@ -219,12 +341,18 @@ def record_sent(session: str, ids: Iterable[str], *, forget: bool = False) -> No
 
 
 def _prompted_ids(payload: dict) -> List[str]:
-    """The text ids of the tasks and choices whose prompt ``payload`` carries."""
+    """The text ids of the tasks and choices whose prompt ``payload`` carries,
+    and of the rule texts it carries."""
     out = []
     for field in ("tasks", "choices"):
         for t in payload.get(field) or []:
-            if isinstance(t, dict) and isinstance(t.get("prompt"), str) and t.get("text_id"):
+            if not isinstance(t, dict):
+                continue
+            if isinstance(t.get("prompt"), str) and t.get("text_id"):
                 out.append(str(t["text_id"]))
+            for r in t.get("rules") or []:
+                if _has_text(r) and r.get("text_id"):
+                    out.append(str(r["text_id"]))
     return out
 
 
@@ -257,6 +385,7 @@ def recall(payload: dict, ids: Iterable[str]) -> Dict[str, Any]:
     for field in ("tasks", "choices"):
         for t in payload.get(field) or []:
             if isinstance(t, dict) and isinstance(t.get("prompt"), str):
+                t = split_rules(t)
                 open_now.setdefault(text_id_of(t), t)
     answers = []
     for raw in ids:
@@ -553,6 +682,10 @@ def shape(tool: str, args: dict, payload: Dict[str, Any], *, session: str,
         _store(key, payload, "not-smaller", reduced=count, bodies=bodies)
         return _whole(payload, "not-smaller", session)
     _store(key, payload, None, reduced=count, bodies=bodies)
+    out, rules_omitted = omit_sent_rules(out, sent_ids(session))
+    if rules_omitted:
+        reply["rule_text_omitted"] = rules_omitted
+        reply["rule_note"] = RULE_NOTE
     record_sent(session, _prompted_ids(out))
     return out
 
@@ -561,11 +694,17 @@ def _whole(payload: Dict[str, Any], why: str, session: str) -> Dict[str, Any]:
     """A whole reply: after a restart or the periodic one, without the prompts
     this session was sent in full before (claunch-trh9f.2)."""
     if why in OMIT_WHY:
-        out, omitted = omit_sent(payload, sent_ids(session))
+        sent = sent_ids(session)
+        out, omitted = omit_sent(payload, sent)
+        out, rules_omitted = omit_sent_rules(out, sent)
         record_sent(session, _prompted_ids(out))
-        if omitted:
-            out["reply"] = {"mode": "full", "why": why, "prompt_omitted": omitted,
-                            "note": ID_NOTE}
+        if omitted or rules_omitted:
+            reply: Dict[str, Any] = {"mode": "full", "why": why}
+            if omitted:
+                reply.update(prompt_omitted=omitted, note=ID_NOTE)
+            if rules_omitted:
+                reply.update(rule_text_omitted=rules_omitted, rule_note=RULE_NOTE)
+            out["reply"] = reply
             return out
         return payload
     record_sent(session, _prompted_ids(payload), forget=why in FORGET_WHY)
