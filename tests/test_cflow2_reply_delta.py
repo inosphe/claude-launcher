@@ -15,7 +15,7 @@ import json
 import pytest
 
 from claude_launcher import store
-from claude_launcher.cflow2 import layers, mcp as cflow2_mcp, reply_delta, runtime
+from claude_launcher.cflow2 import ir, layers, mcp as cflow2_mcp, reply_delta, runtime
 from claude_launcher.daemon import compaction_state
 from claude_launcher.daemon.harness import SessionDef
 
@@ -47,22 +47,35 @@ class View:
     def __init__(self):
         self.known = None
         self.seen = {}  # instance -> (reply number, task or choice) it arrived whole in
+        self.texts = {}  # text_id -> the prompt it arrived with (claunch-trh9f.2)
         self.n = 0
 
     def forget(self):
         self.known = None
         self.seen = {}
+        self.texts = {}
 
     def _remember(self, got):
         for field in ("tasks", "choices"):
             for t in got.get(field) or []:
                 self.seen[t["instance"]] = (self.n, t)
+                if t.get("text_id") and isinstance(t.get("prompt"), str):
+                    self.texts[t["text_id"]] = t["prompt"]
+
+    def _restore_prompts(self, got):
+        """A whole reply's omitted prompts, from the texts this driver holds."""
+        for field in ("tasks", "choices"):
+            for t in got.get(field) or []:
+                if t.pop("prompt_omitted", False):
+                    assert t["text_id"] in self.texts, ("omitted, never sent", t["text_id"])
+                    t["prompt"] = self.texts[t["text_id"]]
 
     def take(self, reply):
         self.n += 1
         reply = copy.deepcopy(reply)
         meta = reply.pop("reply", None) or {}
         if meta.get("mode") != "delta":
+            self._restore_prompts(reply)
             self.known = reply
             self._remember(reply)
             return reply
@@ -214,7 +227,8 @@ def test_off_through_call_tool_keeps_the_brief_payload(tmp_path, monkeypatch):
     monkeypatch.setattr(cflow2_mcp, "_call", lambda name, args: copy.deepcopy(p))
     monkeypatch.setattr(cflow2_mcp, "_foreign_run", lambda args: True)
     out = cflow2_mcp.call_tool("flow_report", {"node": "t"})
-    assert out == cflow2_mcp.brief(copy.deepcopy(p))
+    # text ids go on every reply, the setting off too (claunch-trh9f.2)
+    assert out == cflow2_mcp.brief(reply_delta.with_text_ids(copy.deepcopy(p)))
     assert "reply" not in out and calls == []
 
 
@@ -737,7 +751,7 @@ class Walk:
     def reply(self, tool, args=None):
         args = dict(args or {}, cwd=self.kw["cwd"], scope=self.kw["scope"])
         st = runtime.status(tick=False, cwd=self.kw["cwd"], scope=self.kw["scope"])
-        brief = cflow2_mcp.brief(st)
+        brief = cflow2_mcp.brief(reply_delta.with_text_ids(st))
         out = reply_delta.shape(tool, args, copy.deepcopy(brief), session="s1", cfg=ON,
                                 consult=self.daemon)
         self.sizes["brief"].append(len(json.dumps(brief, ensure_ascii=False)))
@@ -844,3 +858,140 @@ def test_coordinator_walk_with_five_jobs(tmp_path, monkeypatch):
     assert w.modes[-1] == "full"
     w.run(10)
     assert "delta" in w.modes
+
+
+# -- text ids (claunch-trh9f.2) ----------------------------------------------
+
+def _ided(n=1, task_prompt=LONG):
+    return reply_delta.with_text_ids(_payload(n, task_prompt=task_prompt))
+
+
+def _tid(prompt=LONG):
+    return ir.text_id("T", prompt, "")
+
+
+def test_every_prompted_task_carries_the_id_of_its_text():
+    p = _ided()
+    assert p["tasks"][0]["text_id"] == _tid()
+    assert p["tasks"][0]["prompt"] == LONG
+    assert reply_delta.with_text_ids({"tasks": [{"instance": "x"}]}) == {
+        "tasks": [{"instance": "x"}]}  # no prompt: no id
+
+
+def test_a_restart_replaces_a_text_already_sent_with_its_id():
+    """The sent ids are on disk: a new MCP process (reset) still knows the
+    driver holds the text, and its first whole reply leaves the prompt out."""
+    daemon, view = Daemon(), View()
+    first = _shape(_ided(), daemon)
+    assert _full(first, "first") and first["tasks"][0]["prompt"] == LONG
+    view.take(first)
+    assert reply_delta.sent_path("s1").is_file()
+    assert reply_delta.sent_ids("s1") == [_tid()]
+    reply_delta.reset()
+    out = _shape(_ided(), daemon)
+    assert "prompt" not in out["tasks"][0]
+    assert out["tasks"][0]["prompt_omitted"] is True
+    assert out["reply"] == {"mode": "full", "why": "first", "prompt_omitted": [_tid()],
+                            "note": reply_delta.ID_NOTE}
+    assert _norm(view.take(out)) == _norm(_ided())
+
+
+def test_a_new_text_or_a_new_session_goes_out_in_full():
+    daemon = Daemon()
+    _shape(_ided(), daemon)
+    reply_delta.reset()
+    other = LONG + " and one more line."
+    out = _shape(_ided(task_prompt=other), daemon)
+    assert out["tasks"][0]["prompt"] == other and "reply" not in out
+    assert reply_delta.sent_ids("s1") == [_tid(), _tid(other)]
+    fresh = reply_delta.shape("flow_report", {}, _ided(), session="s2", cfg=ON,
+                              consult=daemon)
+    assert fresh["tasks"][0]["prompt"] == LONG
+
+
+def test_the_periodic_whole_reply_omits_sent_texts():
+    daemon, view = Daemon(), View()
+    whys = []
+    for n in range(1, 11):
+        out = _shape(_ided(n), daemon)
+        whys.append((out.get("reply") or {}).get("why") or reply_delta.last_why({}, out))
+        assert _norm(view.take(out)) == _norm(_ided(n))
+    assert "full_every" in whys
+    i = whys.index("full_every")
+    assert whys[:i].count("first") == 1
+
+
+@pytest.mark.parametrize("why", ["compaction", "uncertain", "requested"])
+def test_a_whole_reply_for_a_possibly_lost_context_carries_every_prompt(why):
+    daemon = Daemon()
+    _shape(_ided(), daemon)
+    args = {}
+    if why == "requested":
+        args = {"full": True}
+    else:
+        daemon.answers = [why]
+    out = _shape(_ided(2), daemon, args=args)
+    assert out["tasks"][0]["prompt"] == LONG and "reply" not in out
+
+
+def test_a_compaction_forgets_the_sent_texts():
+    daemon = Daemon()
+    other = LONG + " other."
+    _shape(_ided(task_prompt=other), daemon)
+    daemon.answers = ["compaction"]
+    _shape(_ided(), daemon)
+    assert reply_delta.sent_ids("s1") == [_tid()]
+    reply_delta.reset()
+    out = _shape(_ided(task_prompt=other), daemon)
+    assert out["tasks"][0]["prompt"] == other  # forgotten: whole again
+
+
+def test_recall_answers_the_current_text_or_stale_id():
+    p = _ided()
+    out = reply_delta.recall(p, [_tid().upper(), "0123456789ab"])
+    assert "run" not in out and out["of_run"] == "r1"
+    hit, miss = out["recall"]
+    assert hit == {"status": "recalled", "id": _tid(), "instance": "t@1", "title": "T",
+                   "prompt": LONG, "done_when": None}
+    assert miss["status"] == "stale_id"
+    assert miss["current"] == [{"id": _tid(), "instance": "t@1", "title": "T"}]
+
+
+def test_call_tool_recall_reads_without_a_tick(monkeypatch):
+    seen = {}
+
+    def status(**kw):
+        seen.update(kw)
+        return _payload()
+
+    monkeypatch.setattr(cflow2_mcp, "_where_gate", lambda args: ("/w", "s", "agent"))
+    monkeypatch.setattr(runtime, "status", status)
+    monkeypatch.setattr(cflow2_mcp, "_call", lambda *a: pytest.fail("recall moved the run"))
+    out = cflow2_mcp.call_tool("flow_status", {"recall": [_tid()]})
+    assert seen["tick"] is False
+    assert out["recall"][0]["prompt"] == LONG
+    with pytest.raises(runtime.FlowError):
+        cflow2_mcp.call_tool("flow_status", {"recall": [1]})
+    schema = next(t for t in cflow2_mcp.TOOLS if t["name"] == "flow_status")
+    assert "recall" in schema["inputSchema"]["properties"]
+    assert "stale_id" in schema["description"] and "text_id" in schema["description"]
+
+
+def test_call_tool_gives_text_ids_with_full_too(monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    monkeypatch.setattr(cflow2_mcp, "_call", lambda name, args: _payload())
+    monkeypatch.setattr(cflow2_mcp, "_foreign_run", lambda args: True)
+    for args in ({}, {"full": True}):
+        out = cflow2_mcp.call_tool("flow_status", args)
+        assert out["tasks"][0]["text_id"] == _tid(), args
+
+
+def test_brief_keeps_why_a_finished_call_failed():
+    st = {"run": "r", "calls": [
+        _call_entry("c1", outcome="fail", value={"reason": "callee aborted", "big": "x" * 500}),
+        _call_entry("c2", outcome="ok", value={"reason": "not a failure"}),
+    ]}
+    out = cflow2_mcp.brief(copy.deepcopy(st))
+    assert out["calls"][0]["reason"] == "callee aborted"
+    assert "value" not in out["calls"][0]
+    assert "reason" not in out["calls"][1]
