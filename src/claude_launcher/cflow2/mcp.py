@@ -134,8 +134,22 @@ TOOLS = [
             "flow_reply_reduce is on, a reply that carries 'reply' is a delta: it "
             "leaves out what your previous flow_* reply already carried and names "
             "it (reply.unchanged, a task or choice with 'unchanged': true, a "
-            "collection's unchanged_items); full=true returns everything. A reply "
-            "without 'reply' is whole."
+            "collection's unchanged_items); full=true returns everything. A list "
+            "in reply.unchanged longer than 8 names is {count: N} with 'removed' "
+            "naming what the previous reply had and this one has not: every other "
+            "name of the previous reply is unchanged. reply.unchanged.calls / "
+            ".delegations list finished ones left out as before; a result record "
+            "with 'same_added' alone is the previous one whose 'same' grew. A "
+            "reply without 'reply' (or with reply.mode 'full') is whole. Every "
+            "task and choice carrying a prompt carries its 'text_id'. A whole "
+            "reply after this MCP process restarted (reply.why 'first') or the "
+            "periodic one ('full_every') leaves out the prompt of a text this "
+            "session was sent in full before: the task carries "
+            "'prompt_omitted': true and reply.prompt_omitted lists the ids -- use "
+            "the text from your conversation. When it is not there (a compaction "
+            "this process did not see), recall=[<text_id>] answers each id's "
+            "current full text (title, prompt, done_when), or 'stale_id' with the "
+            "ids open now; a recall does not move the run."
         ),
         "inputSchema": {"type": "object",
                         "properties": {
@@ -145,6 +159,9 @@ TOOLS = [
                             "full": {"type": "boolean", "description": "return the "
                                      "whole payload: every result value, rule text "
                                      "and data.inputs"},
+                            "recall": {"type": "array", "items": {"type": "string"},
+                                       "description": "text ids whose current full "
+                                       "text to return instead of the run's status"},
                             "scope": _SCOPE, "cwd": _CWD, "side": _SIDE}},
     },
     {
@@ -890,6 +907,8 @@ def _foreign_run(args: dict) -> bool:
 
 
 def call_tool(name: str, args: dict) -> Dict[str, Any]:
+    if name == "flow_status" and args.get("recall"):
+        return _recall(args)
     # claunch-2ybw3.15: the runtime tells the driver's own calls (which show it
     # the run) from everybody else's (whose time moves the clock announces).
     with runtime.acting_as(_session()):
@@ -902,12 +921,28 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
             out = _route(cwd, _scope(args), out)
         keep = args.get("results")
         keep = keep if isinstance(keep, list) else ()
+        # claunch-trh9f.2: the id of each task's text, whole or brief
+        out = reply_delta.with_text_ids(out)
         if not args.get("full"):
             out = brief(out, keep=keep)
         # claunch-2ybw3.8: what changed since this run's previous reply, when
         # daemon.flow_reply_reduce is on (off: the brief payload as before).
         out = reply_delta.shape(name, args, out, session=_session(), keep=keep)
     return out
+
+
+def _recall(args: dict) -> Dict[str, Any]:
+    """flow_status with ``recall`` (claunch-trh9f.2): the current text behind
+    each text id among the run's open tasks and choices, read without a tick
+    -- recalling a text does not move the run."""
+    ids = args.get("recall")
+    ids = [ids] if isinstance(ids, str) else ids
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise runtime.FlowError("'recall' must be a text id or a list of them")
+    cwd, scope, _authority = _where_gate(args)
+    with runtime.acting_as(_session()):
+        payload = runtime.status(cwd=cwd, scope=scope, tick=False)
+    return reply_delta.recall(payload, ids)
 
 
 # A value field longer than this (as JSON) is elided in brief payloads.
@@ -1002,12 +1037,28 @@ def _brief_call(call: Any) -> Any:
     from . import reply_delta
 
     if reply_delta.call_finished(call):
-        return {k: call[k] for k in FINISHED_CALL_KEYS if k in call}
+        out = {k: call[k] for k in FINISHED_CALL_KEYS if k in call}
+        reason = _failed_reason(call)
+        if reason is not None:
+            # a failed callee whose task does not wait for it (runtime
+            # masked_fail) has no call_result to carry why: keep it here
+            out["reason"] = reason
+        return out
     fork, fallback = call.get("fork"), call.get("fallback")
     if (isinstance(fork, dict) and isinstance(fallback, dict) and "cause" in fork
             and fork.get("cause") == fallback.get("cause")):
         call = {**call, "fork": {k: v for k, v in fork.items() if k != "cause"}}
     return call
+
+
+def _failed_reason(call: dict) -> Any:
+    """A finished call's failure reason, when its outcome is not ``ok``."""
+    if call.get("outcome", ir.OUTCOME_OK) == ir.OUTCOME_OK:
+        return None
+    value = call.get("value")
+    if isinstance(value, dict) and value.get("reason") is not None:
+        return value["reason"]
+    return call.get("reason")
 
 
 def _brief_task(task: Any) -> Any:

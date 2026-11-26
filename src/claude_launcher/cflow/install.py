@@ -519,6 +519,15 @@ unchanged; these are the parts that differ.
    `calls`). The calling task waits until the callee ends, then is back in
    `tasks` with `call_result` — report it as usual. A procedure not in the
    task's `calls` is refused: do not run its steps by hand instead.
+8. **A task's prompt may come as its `text_id` only.** Every task and
+   choice that carries a prompt carries its `text_id`. A whole reply after
+   the MCP process restarted (`reply.why: first`) or the periodic one
+   (`full_every`) leaves out the prompts this session was already sent in
+   full (`prompt_omitted: true`, listed in `reply.prompt_omitted`): use
+   that text from your conversation. If your context was compacted and it
+   is not there, call `flow_status {recall: [<text_id>]}` — it answers the
+   current full text, or `stale_id` with the ids open now. Do not work
+   from a prompt you do not have.
 
 ## Rules
 

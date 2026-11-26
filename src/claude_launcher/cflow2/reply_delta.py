@@ -54,16 +54,36 @@ nothing here runs and the reply is the brief payload as before.
 
 The previous reply lives in memory, per ``(cwd, scope, side, run)``: the
 MCP server is one process per session.
+
+Text ids (claunch-trh9f.2). Every task and choice that carries a ``prompt``
+carries ``text_id`` too (:func:`with_text_ids`): :func:`ir.text_id` of the
+rendered title, prompt and done_when -- the text the driver reads, so a
+change of run data is a new id, never the old id over new words. The ids
+whose text went out in full to this session are kept on disk
+(:func:`sent_path`, under the session's daemon directory), so they outlive
+the MCP process. A whole reply sent because the process restarted
+(``first``) or as the periodic one (``full_every``) leaves out the prompt
+of a task or choice whose id is in that set: it keeps ``text_id`` and
+``prompt_omitted: true``, and the reply carries ``reply`` with ``mode:
+full``, ``why`` and the omitted ids. A new instance's text, a new session,
+and every other reason (``compaction``, ``uncertain``, ``requested``,
+``tool``) get the prompt in full; ``compaction`` also forgets the set. The
+driver finds the id beside its text in its conversation, or calls
+``flow_status`` with ``recall`` (:func:`recall`), which answers the current
+text or ``stale_id``.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
-from typing import Any, Callable, Dict, Optional, Tuple
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from .. import store
+from . import ir
 from claude_launcher import request_context
 
 CONSUMER_PREFIX = "flow"
@@ -97,9 +117,165 @@ _cache: Dict[Tuple[str, ...], Dict[str, Any]] = {}
 
 
 def reset() -> None:
-    """Forget every previous reply (tests; a new process starts this way)."""
+    """Forget every previous reply (tests; a new process starts this way).
+    The sent text ids are on disk and stay: a restart does not forget them."""
     with _lock:
         _cache.clear()
+
+
+# ── text ids (claunch-trh9f.2) ──
+
+#: Whole-reply reasons after which the driver still holds the texts it was
+#: sent: the MCP process restarted (its memory, not the conversation, is
+#: empty) or the periodic whole reply came round.
+OMIT_WHY = frozenset({"first", "full_every"})
+
+#: Whole-reply reasons after which the conversation may have lost them.
+FORGET_WHY = frozenset({"compaction"})
+
+#: How many sent ids a session keeps (newest last); older ones are dropped,
+#: and their texts simply go out in full again.
+SENT_MAX = 512
+
+SENT_FILE = "flow-text-ids.json"
+
+ID_NOTE = ("prompt_omitted: this task's prompt went to you in full before, beside its "
+           "text_id -- use that text from your conversation. If it is not there (your "
+           "context was compacted), call flow_status with recall=[<text_id>]: it "
+           "answers the current text, or stale_id with the ids open now")
+
+_sent_lock = threading.Lock()
+
+
+def text_id_of(item: dict) -> str:
+    """The id of a task's or choice's text as the driver reads it."""
+    return ir.text_id(str(item.get("title") or ""), str(item.get("prompt") or ""),
+                      str(item.get("done_when") or ""))
+
+
+def with_text_ids(payload: Any) -> Any:
+    """``payload`` with ``text_id`` beside every task's and choice's prompt."""
+    if not isinstance(payload, dict):
+        return payload
+    out = dict(payload)
+    for field in ("tasks", "choices"):
+        items = out.get(field)
+        if not isinstance(items, list):
+            continue
+        out[field] = [
+            {**t, "text_id": text_id_of(t)}
+            if isinstance(t, dict) and isinstance(t.get("prompt"), str) else t
+            for t in items]
+    return out
+
+
+def sent_path(session: str) -> Optional[Path]:
+    """Where a session's sent text ids live, or None with no session."""
+    if not session:
+        return None
+    from ..daemon import paths
+
+    return paths.session_dir(session) / SENT_FILE
+
+
+def sent_ids(session: str) -> List[str]:
+    """The ids whose text went to ``session`` in full (oldest first)."""
+    path = sent_path(session)
+    if path is None:
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    ids = data.get("ids") if isinstance(data, dict) else None
+    return [str(i) for i in ids] if isinstance(ids, list) else []
+
+
+def _write_sent(session: str, ids: List[str]) -> None:
+    path = sent_path(session)
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps({"ids": ids[-SENT_MAX:]}), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        # Not recording only costs a whole prompt later: never fail a reply.
+        pass
+
+
+def record_sent(session: str, ids: Iterable[str], *, forget: bool = False) -> None:
+    """Add ``ids`` to the session's sent set (``forget``: start it afresh)."""
+    new = [i for i in ids if i]
+    if not session or (not new and not forget):
+        return
+    with _sent_lock:
+        have = [] if forget else sent_ids(session)
+        seen = set(have)
+        merged = have + [i for i in dict.fromkeys(new) if i not in seen]
+        if merged != have or forget:
+            _write_sent(session, merged)
+
+
+def _prompted_ids(payload: dict) -> List[str]:
+    """The text ids of the tasks and choices whose prompt ``payload`` carries."""
+    out = []
+    for field in ("tasks", "choices"):
+        for t in payload.get(field) or []:
+            if isinstance(t, dict) and isinstance(t.get("prompt"), str) and t.get("text_id"):
+                out.append(str(t["text_id"]))
+    return out
+
+
+def omit_sent(payload: dict, sent: Iterable[str]) -> Tuple[dict, List[str]]:
+    """``payload`` without the prompts whose text id is in ``sent``."""
+    sent = set(sent)
+    out = dict(payload)
+    omitted: List[str] = []
+    for field in ("tasks", "choices"):
+        items = out.get(field)
+        if not isinstance(items, list):
+            continue
+        slim = []
+        for t in items:
+            if (isinstance(t, dict) and isinstance(t.get("prompt"), str)
+                    and t.get("text_id") in sent):
+                slim.append({**{k: v for k, v in t.items() if k != "prompt"},
+                             "prompt_omitted": True})
+                omitted.append(str(t["text_id"]))
+            else:
+                slim.append(t)
+        out[field] = slim
+    return out, omitted
+
+
+def recall(payload: dict, ids: Iterable[str]) -> Dict[str, Any]:
+    """The current text behind each of ``ids`` among ``payload``'s open tasks
+    and choices, or ``stale_id`` with the ids open now."""
+    open_now: Dict[str, dict] = {}
+    for field in ("tasks", "choices"):
+        for t in payload.get(field) or []:
+            if isinstance(t, dict) and isinstance(t.get("prompt"), str):
+                open_now.setdefault(text_id_of(t), t)
+    answers = []
+    for raw in ids:
+        ident = str(raw or "").strip().lower()
+        t = open_now.get(ident)
+        if t is not None:
+            answers.append({"status": "recalled", "id": ident,
+                            "instance": t.get("instance"), "title": t.get("title"),
+                            "prompt": t.get("prompt"), "done_when": t.get("done_when")})
+        else:
+            answers.append({
+                "status": "stale_id", "id": ident,
+                "current": [{"id": i, "instance": t.get("instance"), "title": t.get("title")}
+                            for i, t in open_now.items()],
+                "note": ("no open task or choice of this run has that text now: its run "
+                         "data or definition changed, or it is done. Recall one of "
+                         "'current' (or call flow_status with full=true) and act on that "
+                         "text, not on what you remember")})
+    return {"recall": answers, "of_run": payload.get("run")}
 
 
 def policy(cfg: Optional[dict] = None) -> dict:
@@ -353,24 +529,47 @@ def shape(tool: str, args: dict, payload: Dict[str, Any], *, session: str,
     elif pol["full_every"] and prev["reduced"] >= pol["full_every"]:
         why = "full_every"
     asked = consult(session, consumer_name(key), why is not None)
-    why = why or asked
+    if why is None or (why in OMIT_WHY and asked and asked not in OMIT_WHY):
+        # The daemon's verdict (compaction, uncertain) says the driver may have
+        # lost the texts: it outranks a restart's or the periodic whole reply,
+        # which would leave the sent prompts out (claunch-trh9f.2 review).
+        why = asked or why
     if why is not None:
-        return _store(key, payload, why, reduced=0, bodies=bodies_of(payload))
+        _store(key, payload, why, reduced=0, bodies=bodies_of(payload))
+        return _whole(payload, why, session)
     bodies = dict(prev.get("bodies") or {})
     count = prev["reduced"] + 1
     reduced, unchanged = diff(prev["payload"], payload, keep=keep, bodies=bodies)
     for h, inst in bodies_of(payload).items():
         bodies.setdefault(h, inst)
     if not unchanged:
-        return _store(key, payload, "nothing-unchanged", reduced=count, bodies=bodies)
+        _store(key, payload, "nothing-unchanged", reduced=count, bodies=bodies)
+        return _whole(payload, "nothing-unchanged", session)
     reply: Dict[str, Any] = {"mode": "delta", "unchanged": unchanged, "note": NOTE}
     out = {**reduced, "reply": reply}
     if _size(out) >= _size(payload):
         # Leaving things out saved less than the meta costs: a reply never
         # outgrows the brief payload.
-        return _store(key, payload, "not-smaller", reduced=count, bodies=bodies)
+        _store(key, payload, "not-smaller", reduced=count, bodies=bodies)
+        return _whole(payload, "not-smaller", session)
     _store(key, payload, None, reduced=count, bodies=bodies)
+    record_sent(session, _prompted_ids(out))
     return out
+
+
+def _whole(payload: Dict[str, Any], why: str, session: str) -> Dict[str, Any]:
+    """A whole reply: after a restart or the periodic one, without the prompts
+    this session was sent in full before (claunch-trh9f.2)."""
+    if why in OMIT_WHY:
+        out, omitted = omit_sent(payload, sent_ids(session))
+        record_sent(session, _prompted_ids(out))
+        if omitted:
+            out["reply"] = {"mode": "full", "why": why, "prompt_omitted": omitted,
+                            "note": ID_NOTE}
+            return out
+        return payload
+    record_sent(session, _prompted_ids(payload), forget=why in FORGET_WHY)
+    return payload
 
 
 def _size(obj: Any) -> int:
