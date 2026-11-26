@@ -4578,19 +4578,15 @@ def test_the_continue_gate_opens_on_the_preview_path(tmp_path, monkeypatch):
     assert [t["label"] for t in st["tasks"]] == ["test-continued"]
 
 
-def test_targeted_test_says_when_to_pass_defer_aware():
+def test_targeted_test_declares_the_deferred_outcome():
+    """The schema a header-bar defer reports against, and the review field
+    the keep-continue guard reads (claunch-az237.8.3). The prose that tells
+    the agent when to pass ``--defer-aware`` is not pinned (claunch-3rngj);
+    the routing it leads to is measured by the runtime tests above."""
     doc = _tracked_yaml(V2)
     node = doc["nodes"]["targeted-test"]
-    prompt = _flat(node["prompt"])
-    assert "`--defer-aware`를 붙인다" in prompt
-    assert "mode가 main이거나 `preview`가 true면 `--defer-aware`를 붙이지 않는다" in prompt
-    assert "`HUMAN VERDICT: defer by <누구>`" in prompt
-    assert "비었으면 `(none)`이다" in prompt
-    assert "오지 않는다" not in prompt.split("헤더바 defer")[-1].split("──")[0]
     assert set(node["returns"]["deferred"]) == {"done", "pid", "reason", "by"}
     assert "preview" in doc["nodes"]["review"]["returns"]["ok"]
-    continued = _flat(doc["nodes"]["test-continued"]["prompt"])
-    assert "헤더바 defer" in continued and "keep-continue" in continued
 
 
 def _pending_run(tmp_path, monkeypatch):
