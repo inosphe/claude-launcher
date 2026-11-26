@@ -1145,7 +1145,10 @@ block equals is compared per type/kind by the entry it resolves to and
 reported as `delivery_preset` on the mesh policy routes and `preset` on
 `GET /api/notice-delivery` (`custom` when it equals neither); the routes are
 `POST /api/mesh/{mesh}/policy/preset` and `POST /api/notice-delivery/preset`
-(`{name, dry_run, expect?}`). The dashboard shows the badge and the two
+(`{name, dry_run, expect?}`). A write whose `expect` is no longer the held
+block (mesh `delivery`, or `daemon.notice_delivery`) writes nothing and
+answers 409 with `conflict` and `current` (claunch-trh9f.6.2); the dashboard
+sends the block it showed, the CLI sends none. The dashboard shows the badge and the two
 buttons on the mesh page's Delivery policy and on both Settings ▸ Session
 usage cards, and shows the rows that would change before it writes.
 
