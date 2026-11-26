@@ -638,8 +638,10 @@ d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 �
   (`test_window.replay_remote`) 모든 실패를 그대로 둔다.
 - 제외 조건(모두): worker exit 1, outcome `failed`, junit 파싱 성공, junit의
   failure+error testcase 수 = worker `counts`의 failed+errors = 출력 요약줄의
-  failed+error. testcase id는 junit의 classname·name에서 만든 pytest node id다
-  (`pool_baseline.parse_junit`).
+  failed+error. testcase id는 junit에서 만든 pytest node id다
+  (`pool_baseline.parse_junit`): `file`이 있으면(xunit1, `claunch worker`가 쓰는 형식)
+  그 경로 뒤에 classname에서 모듈 경로를 뺀 클래스와 name을 붙이고, 없으면(xunit2)
+  classname에서 첫 대문자 부분 앞까지를 모듈 경로로 읽는다.
 - 남은 실패가 0이면 `exit_code` 0, `window_result.outcome` `passed`, `pool.outcome`
   `passed`. 하나라도 남으면 원래 exit.
 - 결과의 `pool.baseline`: `key`(`<workspace>/<플랫폼 키>`), `commit`(기준 커밋),

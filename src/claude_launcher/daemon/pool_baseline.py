@@ -67,11 +67,20 @@ def _part(name: str) -> str:
 
 # ---- junit ---------------------------------------------------------------- #
 
-def _nodeid(classname: str, name: str) -> str:
-    """A pytest node id from a junit testcase (``junit_family`` xunit2 keeps
-    no ``file``): the dotted module path up to the first part that names a
-    class (an upper-case initial), then the classes, then the test. A
-    collection error has no class name and names the module itself."""
+def _nodeid(classname: str, name: str, file: str = "") -> str:
+    """A pytest node id from a junit testcase. ``junit_family`` xunit1 (what
+    ``claunch worker`` runs, ``worker_lease``) names the test's ``file``: the
+    classes are what ``classname`` holds after that module's dotted path.
+    xunit2 keeps no ``file``: the dotted module path up to the first part
+    that names a class (an upper-case initial), then the classes, then the
+    test. A collection error has no class name and names the module itself."""
+    file = (file or "").replace("\\", "/")
+    if file.endswith(".py"):
+        dotted = file[:-3].replace("/", ".")
+        rest = classname[len(dotted):] if classname.startswith(dotted) else None
+        if rest is not None and (rest == "" or rest.startswith(".")):
+            classes = [c for c in rest.split(".") if c]
+            return "::".join([file, *classes, name] if classname else [file])
     if not classname:
         parts = [p for p in name.split(".") if p]
         if parts and parts[-1] == "py":
@@ -96,7 +105,8 @@ def parse_junit(text: Optional[str]) -> Optional[dict]:
     failed: Dict[str, str] = {}
     passed: List[str] = []
     for case in root.iter("testcase"):
-        nodeid = _nodeid(case.get("classname") or "", case.get("name") or "")
+        nodeid = _nodeid(case.get("classname") or "", case.get("name") or "",
+                         case.get("file") or "")
         kinds = {child.tag for child in case}
         if "error" in kinds:
             failed[nodeid] = "error"

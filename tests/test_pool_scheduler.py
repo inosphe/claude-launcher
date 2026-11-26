@@ -917,6 +917,31 @@ def test_junit_testcases_become_pytest_node_ids():
     assert pool_baseline.parse_junit("<not xml") is None and pool_baseline.parse_junit(None) is None
 
 
+def test_xunit1_testcases_name_their_file():
+    """``claunch worker`` runs ``junit_family=xunit1`` (worker_lease), which
+    names each testcase's file. These rows are pytest 8's own xunit1 output for
+    the node ids its FAILED/ERROR lines printed; the module path comes from
+    ``file``, so a parameter id with a dot and a lower-case class keep their
+    places."""
+    rows = [("tests.sub.test_b", "test_two", "tests/sub/test_b.py", "<error/>"),
+            ("tests.sub.test_b", "test_p[a.b]", "tests/sub/test_b.py", "<failure/>"),
+            ("tests.sub.test_b", "test_p[c]", "tests/sub/test_b.py", ""),
+            ("tests.test_a.TestX", "test_one", "tests/test_a.py", "<failure/>"),
+            ("tests.test_a.lower_case", "test_q", "tests/test_a.py", "<failure/>"),
+            ("tests.test_a", "test_three", "tests/test_a.py", ""),
+            ("", "tests.test_broken", "tests/test_broken.py", "<error/>")]
+    report = "<testsuites><testsuite>" + "".join(
+        f'<testcase classname="{c}" name="{n}" file="{f}">{k}</testcase>' for c, n, f, k in rows
+    ) + "</testsuite></testsuites>"
+    parsed = pool_baseline.parse_junit(report)
+    assert parsed["failed"] == {"tests/sub/test_b.py::test_two": "error",
+                                "tests/sub/test_b.py::test_p[a.b]": "failure",
+                                "tests/test_a.py::TestX::test_one": "failure",
+                                "tests/test_a.py::lower_case::test_q": "failure",
+                                "tests/test_broken.py": "error"}
+    assert parsed["passed"] == ["tests/sub/test_b.py::test_p[c]", "tests/test_a.py::test_three"]
+
+
 def test_the_first_sweep_of_a_new_platform_asks_for_its_baseline(tmp_path, repo):
     """No baseline: the sweep runs here, and the platform's baseline is
     offered at the remote's default branch, pinned to that platform."""
