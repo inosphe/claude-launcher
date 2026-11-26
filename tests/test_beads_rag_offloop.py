@@ -41,12 +41,12 @@ EXTRA = (
 
 
 @pytest.fixture(autouse=True)
-def _settings_parse_outlives_the_test(monkeypatch):
+def _settings_parse_expires_at_once(monkeypatch):
     """``store.load`` keeps its parse for ``_DISK_TTL`` (100 ms) and re-reads
-    the file after that. The code under test reads it once in a worker thread
-    and answers later lookups from that parse; a loaded CI machine must not
-    let the window lapse between the two."""
-    monkeypatch.setattr(store, "_DISK_TTL", 600.0)
+    the file after that. With the window at zero every lookup re-reads: the
+    code under test must have read the settings in a worker thread and passed
+    the result down, whatever the loop's load does to the timing."""
+    monkeypatch.setattr(store, "_DISK_TTL", 0.0)
 
 
 def test_listing_a_board_does_no_io_on_the_loop(loop_io_guard, repo):
