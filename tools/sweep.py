@@ -1099,6 +1099,22 @@ def _say(text: str, *, file=None) -> None:
               file=stream, flush=True)
 
 
+#: What stands for a shard's file list in the arguments it offers the pool.
+SHARD_FILES_WORD = "@shard-files"
+
+
+def _takes_shard_files() -> bool:
+    """Whether this test_window can hand a shard's files to the pool. Looked
+    up: the delayed-sweep runner loads this file into a daemon whose
+    test_window may predate it."""
+    import inspect
+
+    try:
+        return "borrow_files" in inspect.signature(test_window.acquire).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def _remote_run(remote: dict):
     """A sweep another machine ran for this one (claunch-ohsyx), in the shape
     the local run leaves: the command, a finished process, the skips from
@@ -1129,7 +1145,8 @@ def _remote_run(remote: dict):
         "holder": f"borrowed by {machine}",
         "source": "borrowed",
         "borrowed": {k: remote.get(k) for k in
-                     ("machine", "platform", "python", "recipe", "tree", "output_truncated")},
+                     ("machine", "platform", "python", "recipe", "tree", "output_truncated",
+                      "worker", "worker_id", "pool")},
     }
     return command, proc, skips, started, window
 
@@ -1200,12 +1217,21 @@ def cmd_run(args) -> int:
     # a daemon whose test_window may predate borrowing.
     pytest_args_of = getattr(test_window, "pytest_args_of", None)
     borrow = {}
-    # A borrowing machine runs the whole selection it is handed, which for a
-    # shard would be the full suite filed under one shard's name.
-    if pytest_args_of is not None and not dirty and shard is None:
+    if pytest_args_of is not None and not dirty:
         found = borrow_args(args.command or default_command(session), pytest_args_of)
-        if found is not None:
+        if found is not None and shard is None:
             borrow = {"borrow_args": found, "borrow_cwd": str(repo)}
+        elif found is not None and _takes_shard_files():
+            # A borrowing machine runs the whole selection it is handed, which
+            # for a shard would be the full suite filed under one shard's
+            # name. The pool (claunch-i5bqz.4) runs the shard's files instead;
+            # the suite target becomes an @file word, which a peer's borrow
+            # refuses (window_borrow.vet_borrow), so only the pool takes it.
+            shard_args = [SHARD_FILES_WORD if w == "tests" else w for w in found]
+            if SHARD_FILES_WORD in shard_args:
+                borrow = {"borrow_args": shard_args, "borrow_cwd": str(repo),
+                          "borrow_files": shard_files,
+                          "borrow_shard": {"index": shard[0], "total": shard[1]}}
     remote = None
     judged = None
     try:
