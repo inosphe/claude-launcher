@@ -1060,9 +1060,10 @@ def capabilities(
         # (claunch-ie4cv): an agent that reads this report before spawning
         # learns that leaving the model out is the request that gets cancelled.
         "model_rule": (
-            "name 'model': 'large' (code changes, multi-step work) or 'small' "
-            "(lookups, light chores) on every spawn; no model, 'default', 'xlarge' "
-            "or an unverified name waits for the person and is cancelled unanswered"
+            "name 'model': 'large' (code changes, multi-step work), 'medium' "
+            "(somewhat hard tasks) or 'small' (lookups, light chores) on every "
+            "spawn; no model, 'default', 'xlarge' or an unverified name waits for "
+            "the person and is cancelled unanswered"
             if policy.allow_args else
             "you cannot name a model (spawn.allow_args is false), so every spawn "
             "you make waits for the person's approval and is cancelled unanswered"

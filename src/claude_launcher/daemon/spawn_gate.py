@@ -380,11 +380,13 @@ def model_retry_hint(scope: str = CHILD) -> str:
     if scope == ROOT:
         return ("Do not wait on it: a 'root' ask cannot carry a model, so ask again "
                 "WITHOUT 'root' (as your child) and WITH 'model': 'large' (code changes, "
-                "multi-step work) or 'small' (lookups, light chores), the other fields "
+                "multi-step work), 'medium' (somewhat hard tasks) or 'small' "
+                "(lookups, light chores), the other fields "
                 "unchanged. That retry is the expected fix, not a duplicate, and it is "
                 "created even if nobody answers.")
     return ("Do not wait on it: call spawn again with the same fields plus 'model': "
-            "'large' (code changes, multi-step work) or 'small' (lookups, light "
+            "'large' (code changes, multi-step work), 'medium' (somewhat hard "
+            "tasks) or 'small' (lookups, light "
             "chores). That retry is the expected fix, not a duplicate, and it is "
             "created even if nobody answers.")
 

@@ -5225,6 +5225,52 @@ routing_slots:
   있으면 그 설정을 두고 옛 키만 지운다. 값은 검증 없이 옮기므로, 없어진 profile은
   카드의 preview 오류로 보인다.
 
+## 10g. 난이도별 자식 생성 — improv-coordinator-v2 (claunch-az237.17)
+
+조율자가 멤버 일감에 자식 워커를 세우는 자리가 셋으로 갈린다. 일감마다 조율자가
+난이도를 고르고, 그 이름의 slot이 자식의 profile·모델을 정한다. 세 slot은 10f의
+선언·설정·API를 그대로 쓰므로 설정 페이지 Routing slots에 추가 UI 없이 나타난다.
+
+| slot | 뜻 | 내장 기본값 |
+|---|---|---|
+| `improv-coordinator-v2/design` | 정말 어려운 설계·Decision 과제 | 조율자의 profile `@large` |
+| `improv-coordinator-v2/hard` | 다소 어려운 과제 | 조율자의 profile `@medium` |
+| `improv-coordinator-v2/easy` | 쉬운 과제 | 조율자의 profile `@small` |
+
+- 선언은 `improv-coordinator-v2.yaml`의 `routing_slots:`다. 시작 입력은 두지 않는다 —
+  어느 slot을 쓸지는 런 시작 입력이 아니라 일감마다의 난이도 판정이 정한다.
+- 자식 생성은 sub procedure **`improv-child-spawn-v2`**(`kind: procedure`) 하나에 있다.
+  `forkable`은 두지 않는다 — 이 절차가 세운 자식의 부모는 부르는 세션이어야 하고,
+  quick-fork 사본이 부르면 자식의 부모가 사본이 되어 callee가 끝날 때 자식의 게이트
+  (parent-plan-accept·end-decision·peer-review)가 조율자에게 오지 않는다. 그래서 부르는
+  쪽(`assign`)도 `fork_calls`를 두지 않고 inline으로 진행한다. `coordinate-issue`의
+  `assign` 작업은 판단만 한다:
+  재사용/신규, 난이도(design|hard|easy), relation(independent|stacked). 새 자식이면
+  `flow_call {board, issue, difficulty, relation}`로 procedure를 부르고 그 `owner`·
+  `evidence`를 자기 보고로 옮긴다. spawn 지시 산문은 `assign`에 두지 않는다.
+- procedure의 노드 둘:
+  - `route` — `claunch route-slot resolve improv-coordinator-v2/<난이도> --json`을
+    실행해 `selector`(profile)·`model`·`source`·`skipped`를 보고한다. 값은 프롬프트가
+    `${data.child_route.*}`로 다음 노드에 넘기므로 에이전트가 모델 이름을 기억해
+    붙이지 않는다.
+  - `spawn` — 그 값으로 MCP `spawn`을 부르고(`profile`·`model`, `workflow:
+    improv-worker-v2`, `role: worker`, `cflow_inputs: {issue, relation}`,
+    세션 접두사 worktree), ASSIGN 코멘트에 `난이도 → slot → profile·model →
+    relation → 근거`를 남기고, `[claunch spawn-request <id>]` 승인 대기와 착지 간선
+    확인을 마친다.
+- 해석 실패(종료 1·2, 명령 없음)의 처리: **profile은 빼고 model은 그 난이도의 기본
+  등급**(design=large, hard=medium, easy=small)으로 세운다. model을 비운 spawn은
+  데몬이 사람 승인 대기로 보내고 무응답이면 취소하므로(`daemon/spawn_gate.expire`가
+  `permission_reason`이 있으면 `EXPIRED`로 끝낸다) 비우는 것이 곧 실패다. 이슈에는
+  `ROUTED: improv-coordinator-v2/<난이도> 해석 실패 → 기본 등급 <tier>: <이유>`를
+  남긴다. 같은 태도가 10c의 `route-delegate`(해석 실패 → direct)에 이미 있다.
+- 모델 등급: `daemon/api._spawn_model_permission`은 `small`·`medium`·`large`를 명시
+  프리셋으로 승인 없이 통과시킨다. MCP `spawn` 도구 설명·`spawn.model_rule`·
+  `spawn_gate.model_retry_hint`·설치되는 메시 스킬·`child-agents` 팩의 예시도 세 등급을
+  모두 말한다(claunch-az237.17.1).
+- 재사용 경로(살아 있는 자식의 end-decision·release-decision에 new-task로 답하는 것)는
+  바뀌지 않는다: `assign`이 `relation:` 줄을 답에 넣을 뿐 profile은 바꾸지 않는다.
+
 ## 11. 단계
 
 | 단계 | 내용 |
