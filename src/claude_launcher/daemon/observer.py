@@ -453,18 +453,54 @@ class Observer:
         self.save(name)
         log.warning("observer failed for %s", name)
 
+    def _read_session_file(self, name):
+        try:
+            row = json.loads(self.session_path(name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return row if isinstance(row, dict) else None
+
     def load_session(self, name):
         # Route construction must not enumerate sessions or load their files.
         if name not in self.loaded and name not in self.data["sessions"]:
             self.loaded.add(name)
-            try:
-                row = json.loads(self.session_path(name).read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                row = None
-            if isinstance(row, dict):
+            row = self._read_session_file(name)
+            if row is not None:
                 self.data["sessions"][name] = row
                 _index(name, row.get("events", []))
         return self.data["sessions"].get(name, {})
+
+    def warm(self, sessions):
+        """Every blocking read the snapshot route needs, for a worker thread.
+
+        Reads each unloaded session's file and mirrors it into the index,
+        imports the pre-upgrade records once, and fills the report and session
+        event caches. It changes no state the loop writes: the rows come back
+        for :meth:`adopt` to install on the loop (claunch-0ephi.3).
+        """
+        if not self.records_imported:
+            search_records.import_current()
+            self.records_imported = True
+        rows = {}
+        for session in sessions:
+            name = session.sdef.name
+            if name not in self.loaded and name not in self.data["sessions"]:
+                row = self._read_session_file(name)
+                rows[name] = row
+                if row is not None:
+                    _index(name, row.get("events", []))
+            self.reports.preload(name)
+            self.session_events.rows(session)
+        return rows
+
+    def adopt(self, rows):
+        """Install what :meth:`warm` read, unless the loop got there first."""
+        for name, row in rows.items():
+            if name in self.loaded or name in self.data["sessions"]:
+                continue
+            self.loaded.add(name)
+            if row is not None:
+                self.data["sessions"][name] = row
 
     def session_path(self, name):
         return self.path.parent / "observer" / (hashlib.sha256(name.encode()).hexdigest() + ".json")
@@ -533,6 +569,10 @@ class Observer:
                 await self.task
             except asyncio.CancelledError:
                 pass
+        # Drain the session-events writer queue before the daemon exits.
+        close = getattr(self.session_events, "close", None)
+        if close is not None:
+            await asyncio.to_thread(close, 5.0)
 
     async def pass_once(self, cfg):
         """One sweep over every session the current scope covers.
@@ -823,16 +863,15 @@ def install(app):
         # multi-megabyte answer never had. Imported here as api imports this
         # module.
         from .api import _dumps, json_text_response
-        # Load before reading the index: loading a row can itself index events.
+        # Everything that reads a file or the index is done on a worker thread
+        # (claunch-0ephi.3): each unloaded session's file, the import of the
+        # pre-upgrade records, the first read of every report and event cache.
+        # Loading a row can itself index events, so this precedes the index read.
         # Capture names once so sessions added during the await are included on
         # the next request, rather than getting a timeline with missing records.
         sessions = list(observer.manager.list())
         names = {s.sdef.name for s in sessions}
-        for name in names:
-            observer.load_session(name)
-        if not observer.records_imported:
-            search_records.import_current()
-            observer.records_imported = True
+        observer.adopt(await asyncio.to_thread(observer.warm, sessions))
         timeline_names = [s.sdef.name for s in sessions if ended or not s.exited]
         recorded = await asyncio.to_thread(
             lambda: {name: _recorded(name) for name in timeline_names})
@@ -846,9 +885,20 @@ def install(app):
                 break
             recorded.update(await asyncio.to_thread(
                 lambda: {name: _recorded(name) for name in missing}))
-        # Rows share nested usage and event objects with loop writers. Detach
-        # them before yielding to the encoder thread.
-        payload = copy.deepcopy(observer.snapshot(names=names, ended=ended, recorded_rows=recorded))
+        # ``snapshot`` now only reads memory: every file was read above. The
+        # payload holds fresh dicts and lists down to each event, so the loop
+        # copies only what a loop writer may change in place under the
+        # encoder: the per-row usage meters (a small dict each). Below the
+        # events the writers replace objects rather than change them --
+        # ``_observe`` swaps in a deep-copied row, ``acknowledge`` and
+        # ``reports.answer`` set top-level keys on the stored event (the
+        # payload holds a copy of it), and ``failed`` sets a scalar -- so the
+        # encoder thread can walk the rest without a deep copy on the loop.
+        payload = observer.snapshot(names=names, ended=ended, recorded_rows=recorded)
+        for row in payload["sessions"]:
+            for key in ("usage", "usage_totals", "usage_daily", "rotations"):
+                if isinstance(row.get(key), (dict, list)):
+                    row[key] = copy.deepcopy(row[key])
         return json_text_response(await asyncio.to_thread(_dumps, payload))
 
     async def settings(request):

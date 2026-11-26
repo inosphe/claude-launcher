@@ -39,6 +39,21 @@ class Reports:
                 self.cache[name] = []
         return self.cache[name]
 
+    def preload(self, name):
+        """Fill the cache for ``name`` from a worker thread (claunch-0ephi.3).
+
+        ``rows`` reads the file on a miss and installs the list it read; two
+        threads missing together would each install their own, and an append to
+        the loser would vanish. ``setdefault`` keeps whichever list got in first.
+        """
+        if name in self.cache:
+            return
+        try:
+            rows = json.loads(self.path(name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            rows = []
+        self.cache.setdefault(name, rows if isinstance(rows, list) else [])
+
     def save(self, name):
         from . import search_records
         try:
