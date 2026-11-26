@@ -3194,7 +3194,8 @@ def run(args: List[str], cwd: Optional[str] = None, expected_db: Optional[str] =
     # ``Board.write_hooks``; without both, the debounce has no input and no
     # board is ever due. Stamped only on a code 0 so a refused write does not
     # start a quiet window over a board that did not change. ``note_write``
-    # never raises -- a stamp must not fail the write that produced it.
+    # never raises -- a stamp must not fail the write that produced it --
+    # except ``config.RealHomeInTest`` in a test that lost its isolation.
     if code == 0 and ref is not None:
         from . import beads_backup
         if beads_backup.marks_a_write(args):
