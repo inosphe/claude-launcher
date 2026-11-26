@@ -995,12 +995,21 @@ function ThreadsPaneModule(deps) {
       // A poll of a thread already shown still waits for the list, which
       // says whether there is anything new to read.
       const early = current && !(convo && convo.id === current) ? readLastPage(current) : null;
-      const doc = await request(`/api/threads?session=${encodeURIComponent(want)}`);
+      // The cursor of the copy this pane holds (claunch-8aw16.9): the daemon
+      // answers `unchanged` when nothing since it moved, which is most polls.
+      const known = list && list.rev;
+      const doc = await request(`/api/threads?session=${encodeURIComponent(want)}`
+        + (known ? `&since=${encodeURIComponent(known)}` : ""));
       if (mine !== seq || want !== name) return;
       error = "";
-      list = doc;
-      syncHoldNote(doc);
-      cacheKeep(listCache, listKey(want), doc, CACHE_SESSIONS);
+      // An unchanged answer leaves the list on screen and in the cache alone.
+      // A full one replaces it whole -- that is also how a thread the store
+      // deleted leaves the pane, which a row merge would need tombstones for.
+      if (!(doc && doc.unchanged)) {
+        list = doc;
+        syncHoldNote(doc);
+        cacheKeep(listCache, listKey(want), doc, CACHE_SESSIONS);
+      }
       const all = allThreads(list);
       if (asked && current === asked && !all.some((t) => t.id === asked)) {
         missing = asked;

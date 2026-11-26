@@ -160,6 +160,8 @@ thread.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import time
 from pathlib import Path
@@ -1146,6 +1148,16 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         states = thread_gates.states_of([r["gate"] for r in rows])
         return {r["id"] for r, waited in zip(rows, thread_gates.still_waited(states)) if not waited}
 
+    def _list_rev(res: dict) -> str:
+        """The change cursor of one list answer (claunch-8aw16.9).
+
+        A hash over the answer itself, so nothing that the pane draws can
+        change without moving it. Short: it rides every poll's address.
+        """
+        body = {k: v for k, v in res.items() if k != "rev"}
+        raw = json.dumps(body, sort_keys=True, ensure_ascii=False, default=str).encode()
+        return hashlib.sha1(raw).hexdigest()[:16]
+
     async def h_list(request):
         session = request.query.get("session") or ""
         if not session:
@@ -1164,7 +1176,24 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         # null when nothing is in the way, so a reader can tell "none" from a
         # daemon that does not answer the field.
         res["hold"] = hold_of(session)
-        return web.json_response(res)
+        # The poll's answer carries a change cursor (claunch-8aw16.9): the pane
+        # sends back the `rev` it holds and a poll that finds nothing changed
+        # costs a short answer instead of the whole list. The cursor is a hash
+        # of the answer itself, so every part of it -- threads, guest threads,
+        # asks, hold -- moves it, and a deletion (the store does delete
+        # threads) is a change like any other: the client replaces its copy
+        # instead of merging rows, so no tombstone is needed here. A request
+        # without `since` (or with a stale one) still gets the full answer,
+        # byte for byte as before, plus `rev`.
+        rev = _list_rev(res)
+        etag = f'"{rev}"'
+        wanted = (request.query.get("since") or request.headers.get("If-None-Match") or "").strip('"')
+        headers = {"ETag": etag}
+        if wanted and wanted == rev:
+            return web.json_response({"session": session, "rev": rev, "unchanged": True},
+                                     headers=headers)
+        res["rev"] = rev
+        return web.json_response(res, headers=headers)
 
     async def h_rail(_request):
         res, err = await call(threads.rail)
