@@ -1219,6 +1219,14 @@
       en: "How many whole-suite sweeps may run at the same time; further sweep requests wait in the queue.",
       ko: "전체 스위트 스윕을 동시에 몇 건까지 돌릴지 정합니다. 넘는 요청은 큐에서 기다립니다.",
     },
+    "window.limit.targeted_cap.name": {
+      en: "Targeted grants at once (0 = off)",
+      ko: "동시에 도는 표적 실행 수 (0 = 제한 없음)",
+    },
+    "window.limit.targeted_cap.note": {
+      en: "How many targeted (changed-files) runs may hold the window at the same time across every session; further targeted requests wait in the queue. 0 leaves them uncapped, so the worker budget and the per-session limit are what bound them.",
+      ko: "표적(바뀐 파일) 실행을 모든 세션을 합쳐 동시에 몇 건까지 돌릴지 정합니다. 넘는 요청은 큐에서 기다립니다. 0이면 이 상한을 두지 않고, 전체 작업자 예산과 세션당 한도만 남습니다.",
+    },
     "window.limit.worker_budget.name": {
       en: "Worker budget (0 = off)",
       ko: "전체 작업자 예산 (0 = 제한 없음)",

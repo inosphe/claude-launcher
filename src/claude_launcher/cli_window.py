@@ -97,9 +97,11 @@ def _cmd_status(args) -> int:
     holders = status.get("holders") or []
     queue = status.get("queue") or []
     caps = status.get("caps") or {}
+    targeted_cap = caps.get("targeted") or 0
     print(
         f"window: {len(holders)} holder(s), {len(queue)} waiting "
-        f"(caps: sweep {caps.get('sweep', '?')}; targeted bounded by the worker budget; "
+        f"(caps: sweep {caps.get('sweep', '?')}; targeted "
+        f"{'bounded by the worker budget' if not targeted_cap else str(targeted_cap)}; "
         f"advisory -n {status.get('advisory_n_now', '?')}; "
         f"max wait {status.get('max_wait', '?')}s)"
     )

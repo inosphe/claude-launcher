@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -2671,6 +2672,61 @@ def test_the_clock_drops_what_the_bounds_refuse_and_runs_the_rest(repo, tmp_path
     assert q.get(old["id"])["status"] == "cancelled"
     assert q.get(old["id"])["detail"].startswith("cancelled: expired:")
     assert q.get(fresh["id"])["status"] == "running" and launched
+
+
+def test_a_memory_refused_tick_still_trims_the_queue(repo, tmp_path, monkeypatch,
+                                                     caplog):
+    """claunch-flg0f.2.1: the trim runs before the memory gate.
+
+    The gate used to return before ``Queue.trim``, so the ticks that could
+    claim nothing were exactly the ticks where the queue grew past its cap:
+    on 2026-11-25 the guard refused 27 claims while the queue reached 112
+    rows. A trim is one sqlite write and starts no runner, so it runs on a
+    refused tick too -- and the refusal is still logged once.
+    """
+    q = queue(tmp_path)
+    old, _ = enqueue(q, repo, "old")
+    fresh, _ = enqueue(q, repo, "fresh")
+    monkeypatch.setattr(daemon_sweep.store, "daemon_config",
+                        lambda: {"delayed_sweep_queue_max": 1,
+                                 "delayed_sweep_max_age": 0})
+    from claude_launcher.daemon import memory_guard
+    monkeypatch.setattr(memory_guard, "admission_refusal",
+                        lambda what: "the machine is over its memory limit")
+    started = []
+
+    async def launch(*args, **kwargs):
+        started.append(args)
+        return SimpleNamespace(pid=os.getpid(), returncode=None)
+
+    monkeypatch.setattr(daemon_sweep, "spawn_runner", launch)
+    clock = Clock(SimpleNamespace(), q)
+    with caplog.at_level(logging.WARNING, logger="claunch.daemon.delayed_sweep"):
+        asyncio.run(clock.tick())
+        asyncio.run(clock.tick())
+    # The cap held even though nothing could be claimed.
+    assert q.get(old["id"])["status"] == "cancelled"
+    assert q.get(fresh["id"])["status"] == "queued"
+    assert not started
+    refusals = [r for r in caplog.records if "not claiming a job" in r.getMessage()]
+    assert len(refusals) == 1, [r.getMessage() for r in refusals]
+    trimmed = [r for r in caplog.records if "trimmed the waiting queue" in r.getMessage()]
+    assert len(trimmed) == 1, [r.getMessage() for r in trimmed]
+
+
+def test_the_trim_keeps_running_when_the_window_is_full(repo, tmp_path, monkeypatch):
+    """The window gate is the other early return; the cap does not wait for it."""
+    q = queue(tmp_path)
+    old, _ = enqueue(q, repo, "old")
+    fresh, _ = enqueue(q, repo, "fresh")
+    monkeypatch.setattr(daemon_sweep.store, "daemon_config",
+                        lambda: {"delayed_sweep_queue_max": 1,
+                                 "delayed_sweep_max_age": 0})
+    busy = SimpleNamespace(status=lambda: {"holders": [{"cls": "targeted"}],
+                                           "queue": []})
+    asyncio.run(Clock(SimpleNamespace(), q, window=busy).tick())
+    assert q.get(old["id"])["status"] == "cancelled"
+    assert q.get(fresh["id"])["status"] == "queued"
 
 
 def test_the_runner_waits_only_a_short_time_for_its_window():

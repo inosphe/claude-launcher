@@ -767,8 +767,11 @@ DAEMON_DEFAULTS = {
     # 32 cores at 15% under 22 pytest processes). Read LIVE on every acquire.
     # A targeted cap (5, then 3 from 2026-09-28, claunch-8kald) stood here
     # until claunch-xavjh.5 removed it: with lanes and the worker budget it
-    # only queued runs the budget had room for.
+    # only queued runs the budget had room for. ``window_targeted_cap`` is
+    # the knob that bounds them by count again (claunch-eec8a); 0 -- the
+    # default -- keeps the post-xavjh.5 behaviour.
     "window_sweep_cap": 1,
+    "window_targeted_cap": 0,
     # What one grant may spend, and what the machine may spend in total
     # (claunch-8kald). A grant's xdist width is the smallest of its class
     # ceiling, the requester's own ask and what is left of the budget; the

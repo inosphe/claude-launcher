@@ -214,6 +214,10 @@ DEFAULT_LIMITS = {
 #: as in the config keys they override.
 LIMIT_BOUNDS = {
     "sweep_cap": (1, 8),
+    # How many targeted grants may be held at once (0 = no cap). The default
+    # keeps every run the lanes and the budget allow, as claunch-xavjh.5
+    # decided; the operator sets a number to bound them (claunch-eec8a).
+    "targeted_cap": (0, 4096),
     "sweep_width": (1, 512),
     "targeted_width": (1, 512),
     "worker_budget": (0, 4096),
@@ -224,10 +228,11 @@ LIMIT_BOUNDS = {
     "aging_seconds": (0, 86400),
 }
 
-#: The cap's config default, beside ``DEFAULT_LIMITS``. Targeted grants have
-#: no count cap: the worker budget (lanes A+C) and ``targeted_per_session``
-#: bound them (claunch-xavjh.5).
-DEFAULT_CAPS = {"sweep_cap": 1}
+#: The caps' config defaults, beside ``DEFAULT_LIMITS``. ``sweep_cap`` bounds
+#: sweeps; ``targeted_cap`` 0 leaves targeted grants uncapped, so the worker
+#: budget (lanes A+C) and ``targeted_per_session`` are what bound them
+#: (claunch-xavjh.5) until the operator sets a number (claunch-eec8a).
+DEFAULT_CAPS = {"sweep_cap": 1, "targeted_cap": 0}
 
 
 class LimitsNotEditable(Exception):
@@ -820,7 +825,11 @@ class WindowManager:
 
     @staticmethod
     def _caps_from_config() -> Tuple[int, ...]:
-        return (int(store.daemon_config().get("window_sweep_cap", 1)),)
+        cfg = store.daemon_config()
+        return (
+            int(cfg.get("window_sweep_cap", DEFAULT_CAPS["sweep_cap"])),
+            int(cfg.get("window_targeted_cap", DEFAULT_CAPS["targeted_cap"])),
+        )
 
     @staticmethod
     def _borrow_timeout_from_config() -> float:
@@ -841,7 +850,11 @@ class WindowManager:
     def _own_limits(self) -> dict:
         """The limits this daemon would enforce on its own: its config (or
         the injected values), with the Window page's overrides on top."""
-        merged = {"sweep_cap": int(tuple(self._caps_src())[0])}
+        caps = tuple(self._caps_src())
+        merged = {"sweep_cap": int(caps[0])}
+        # A source that predates the targeted cap (a one-item tuple) reads as
+        # "no cap", the value it stood for.
+        merged["targeted_cap"] = int(caps[1]) if len(caps) > 1 else DEFAULT_CAPS["targeted_cap"]
         merged.update({k: int(v) for k, v in dict(self._limits_src()).items()})
         merged.update(self._overrides)
         return merged
@@ -861,6 +874,11 @@ class WindowManager:
     def _sweep_cap(self) -> int:
         limits = self._all_limits()
         return max(1, int(limits.get("sweep_cap", DEFAULT_CAPS["sweep_cap"])))
+
+    def _targeted_cap(self) -> int:
+        """How many targeted grants may be held at once; 0 = no cap."""
+        limits = self._all_limits()
+        return max(0, int(limits.get("targeted_cap", DEFAULT_CAPS["targeted_cap"])))
 
     def _limits(self) -> dict:
         limits = self._all_limits()
@@ -1580,6 +1598,9 @@ class WindowManager:
             return "a sweep holds the window"
         if any(q["cls"] == SWEEP for q in ahead):
             return "a sweep is queued ahead (writer preference)"
+        capped = self._targeted_cap_blocker()
+        if capped:
+            return capped
         per_session = int(
             self._limits().get(
                 "targeted_per_session", DEFAULT_LIMITS["targeted_per_session"]
@@ -1656,6 +1677,9 @@ class WindowManager:
         per_session = self._per_session_blocker(session, instance)
         if per_session:
             return per_session
+        capped = self._targeted_cap_blocker()
+        if capped:
+            return capped
         present = sweep_ahead or any(
             h["cls"] == SWEEP and not self._background(h) for h in self._holders
         )
@@ -1665,6 +1689,24 @@ class WindowManager:
             unwindowed = self._unwindowed_reason()
             return (
                 f"{lane} are spent" + (f" ({unwindowed})" if unwindowed else "")
+            )
+        return None
+
+    def _targeted_cap_blocker(self) -> Optional[str]:
+        """Why a new targeted grant may not start now: the count cap is full.
+
+        A cap of 0 is off. The count is of held targeted grants across every
+        daemon instance on this machine -- the window is one machine's
+        (claunch-afmzw), so the cap counts what the budget also counts.
+        """
+        cap = self._targeted_cap()
+        if cap <= 0:
+            return None
+        held = sum(1 for h in self._holders if h.get("cls") == TARGETED)
+        if held >= cap:
+            return (
+                f"the targeted cap ({cap}) is reached: {held} targeted "
+                "grant(s) are running"
             )
         return None
 
@@ -2726,10 +2768,11 @@ class WindowManager:
         grant. Reaping happens where grants are decided (``acquire``).
         """
         sweep_cap = self._sweep_cap()
+        targeted_cap = self._targeted_cap()
         return {
             "holders": list(self._holders),
             "queue": [self._public(q) for q in self._queue],
-            "caps": {"sweep": sweep_cap},
+            "caps": {"sweep": sweep_cap, "targeted": targeted_cap},
             "max_wait": MAX_WAIT,
             "borrow_timeout": self._borrow_timeout_src(),
             "reminder_interval": REMINDER_INTERVAL,
@@ -2900,7 +2943,7 @@ class WindowManager:
                 "holders": holders,
                 "queued": len(self._queue),
                 "sweep_queued": any(q["cls"] == SWEEP for q in self._queue),
-                "caps": {"sweep": sweep_cap},
+                "caps": {"sweep": sweep_cap, "targeted": self._targeted_cap()},
                 "workers_in_use": self.workers_in_use(),
                 "worker_budget": budget if budget > 0 else None,
                 "unwindowed_charge": self.unwindowed_charge(),

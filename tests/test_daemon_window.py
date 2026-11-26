@@ -73,7 +73,7 @@ class _ReminderManager(_Manager):
         return self.session
 
 
-def _make(tmp_path, manager=None, caps=(1, 5), cores=32, **limits) -> WindowManager:
+def _make(tmp_path, manager=None, caps=(1, 0), cores=32, **limits) -> WindowManager:
     # This module pins the exclusive-sweep rule, which is the window with both
     # worker lanes at 0; the lanes (the default since claunch-xavjh) are
     # pinned in tests/test_window_lanes.py.
@@ -422,11 +422,12 @@ def test_limits_default_from_the_daemon_config(home, tmp_path):
 
     w = WindowManager(None, state_path=tmp_path / "window.json", cores=32)
     status = w.status()
-    assert status["caps"] == {"sweep": 1}
+    # The targeted cap is back as a configurable knob whose default is off
+    # (claunch-eec8a): the key exists, the count cap does not bind by default.
+    assert status["caps"] == {"sweep": 1, "targeted": 0}
     assert status["limits"] == window_mod.DEFAULT_LIMITS
-    # The targeted cap is gone (claunch-xavjh.5): no key, no limit.
-    assert "window_targeted_cap" not in store.DAEMON_DEFAULTS
-    assert "targeted_cap" not in window_mod.LIMIT_BOUNDS
+    assert store.DAEMON_DEFAULTS["window_targeted_cap"] == 0
+    assert window_mod.LIMIT_BOUNDS["targeted_cap"] == (0, 4096)
     for key, value in window_mod.DEFAULT_LIMITS.items():
         assert store.DAEMON_DEFAULTS[f"window_{key}"] == value
 
@@ -703,7 +704,7 @@ def test_window_api_status_acquire_release_and_cancel(home, tmp_path):
         try:
             assert (await client.get("/api/window")).status == 401
             status = await (await client.get("/api/window", headers=headers)).json()
-            assert status["caps"] == {"sweep": 1}
+            assert status["caps"] == {"sweep": 1, "targeted": 0}
             assert status["max_wait"] == 30 * 60
             assert status["reminder_interval"] == 3 * 60
 
@@ -1279,7 +1280,7 @@ def test_a_manager_built_while_the_daemon_serves_keeps_its_waiters(tmp_path):
         "import sys\n"
         "from pathlib import Path\n"
         "from claude_launcher.daemon.window import WindowManager\n"
-        "WindowManager(None, caps=lambda: (1, 5), state_path=Path(sys.argv[1]))\n"
+        "WindowManager(None, caps=lambda: (1, 0), state_path=Path(sys.argv[1]))\n"
     )
 
     async def run():

@@ -36,7 +36,7 @@ def _make(tmp_path, name="window.json", **kwargs) -> WindowManager:
     shape = dict(window_mod.DEFAULT_LIMITS, lane_targeted=0, lane_sweep=0)
     return WindowManager(
         None,
-        caps=lambda: (1, 3),
+        caps=lambda: (1, 0),
         limits=lambda: shape,
         state_path=tmp_path / name,
         cores=8,

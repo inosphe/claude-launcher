@@ -37,7 +37,7 @@ class _Manager:
         return SimpleNamespace(exited=self.states[name])
 
 
-def _make(path, instance="", manager=None, caps=(1, 5), **limits) -> WindowManager:
+def _make(path, instance="", manager=None, caps=(1, 0), **limits) -> WindowManager:
     # These tests pin mechanics written for the exclusive sweep, so they keep
     # worker lanes at 0; the lanes (the default since claunch-xavjh) are
     # pinned in tests/test_window_lanes.py.

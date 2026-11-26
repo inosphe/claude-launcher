@@ -42,7 +42,7 @@ def test_a_sub_daemon_enforces_what_the_main_daemon_published(tmp_path):
     assert view["source"] == "published" and not view["editable"]
     assert view["values"]["sweep_cap"] == 1
     assert view["values"]["worker_budget"] == 12
-    assert sub.status()["caps"] == {"sweep": 1}
+    assert sub.status()["caps"] == {"sweep": 1, "targeted": 0}
     assert main.limits_view()["editable"]
 
 
@@ -51,20 +51,31 @@ def test_a_sub_daemon_uses_its_own_config_until_something_is_published(tmp_path)
     view = sub.limits_view()
     assert view["source"] == "own"
     assert view["values"]["sweep_cap"] == 2
-    assert "targeted_cap" not in view["values"]
+    # A caps source with no targeted entry reads as "no cap" (claunch-eec8a).
+    assert view["values"]["targeted_cap"] == 0
 
 
-def test_a_legacy_two_item_caps_source_reads_only_the_sweep_cap(tmp_path):
-    """Callers that still pass (sweep_cap, targeted_cap) keep working."""
+def test_a_legacy_one_item_caps_source_leaves_targeted_uncapped(tmp_path):
+    """Callers that still pass (sweep_cap,) keep working."""
+    w = _make(tmp_path / "window.json", "", True, caps=(1,))
+    assert w.status()["caps"] == {"sweep": 1, "targeted": 0}
+    assert w.limits_view()["values"]["targeted_cap"] == 0
+
+
+def test_a_two_item_caps_source_reads_the_targeted_cap(tmp_path):
+    """Callers that pass (sweep_cap, targeted_cap) set both (claunch-eec8a)."""
     w = _make(tmp_path / "window.json", "", True, caps=(1, 3))
-    assert w.status()["caps"] == {"sweep": 1}
-    assert "targeted_cap" not in w.limits_view()["values"]
+    assert w.status()["caps"] == {"sweep": 1, "targeted": 3}
+    assert w.limits_view()["values"]["targeted_cap"] == 3
 
 
-def test_a_targeted_cap_override_is_refused(tmp_path):
+def test_a_targeted_cap_override_is_accepted(tmp_path):
     main = _make(tmp_path / "window.json", "", True)
-    with pytest.raises(ValueError):
-        main.set_limits({"targeted_cap": 2})
+    main.set_limits({"targeted_cap": 2})
+    assert main.limits_view()["values"]["targeted_cap"] == 2
+    # None drops the override and the config value (0) applies again.
+    main.set_limits({"targeted_cap": None})
+    assert main.limits_view()["values"]["targeted_cap"] == 0
 
 
 def test_only_the_main_daemon_sets_limits(tmp_path):
@@ -116,6 +127,8 @@ def test_the_main_daemons_config_edits_are_republished(tmp_path):
 @pytest.mark.parametrize("changes", [
     {"worker_budget": -1},
     {"sweep_cap": 99},
+    {"targeted_cap": -1},
+    {"targeted_cap": 4097},
     {"no_such_limit": 1},
     {"targeted_width": "wide"},
     {"targeted_width": 2.5},
@@ -126,6 +139,57 @@ def test_a_bad_request_changes_nothing(tmp_path, changes):
     with pytest.raises(ValueError):
         main.set_limits(changes)
     assert main.limits_view()["values"] == before
+
+
+def test_a_targeted_cap_refuses_past_the_count_and_a_raise_admits_it(tmp_path):
+    """claunch-eec8a: the count cap counts held targeted grants.
+
+    Lanes are off here, so the cap is the only thing that can refuse a
+    third run the budget has room for.
+    """
+    async def run():
+        main = _make(
+            tmp_path / "window.json", "", True, caps=(1, 2),
+            worker_budget=12, lane_targeted=0, lane_sweep=0,
+        )
+        assert main.status()["caps"] == {"sweep": 1, "targeted": 2}
+        held = [
+            await main.acquire("targeted", session=f"s{i}", pid=os.getpid(),
+                               workers=1)
+            for i in range(2)
+        ]
+        assert all(g["granted"] for g in held)
+        waiter = asyncio.create_task(
+            main.acquire("targeted", session="late", pid=os.getpid(), wait=5)
+        )
+        await asyncio.sleep(0.05)
+        assert not waiter.done()
+        main.set_limits({"targeted_cap": 3})
+        granted = await asyncio.wait_for(waiter, 5)
+        assert granted["granted"]
+
+    asyncio.run(run())
+
+
+def test_a_release_frees_a_slot_under_the_targeted_cap(tmp_path):
+    async def run():
+        main = _make(
+            tmp_path / "window.json", "", True, caps=(1, 1),
+            worker_budget=12, lane_targeted=0, lane_sweep=0,
+        )
+        first = await main.acquire("targeted", session="a", pid=os.getpid(),
+                                   workers=1)
+        assert first["granted"]
+        refused = await main.acquire("targeted", session="b", pid=os.getpid(),
+                                     workers=1)
+        assert not refused["granted"]
+        assert "targeted cap (1)" in refused["reason"]
+        main.release(first["grant_id"])
+        second = await main.acquire("targeted", session="b", pid=os.getpid(),
+                                    workers=1)
+        assert second["granted"]
+
+    asyncio.run(run())
 
 
 def test_raising_the_budget_admits_a_waiter(tmp_path):

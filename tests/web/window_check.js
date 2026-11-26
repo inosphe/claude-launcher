@@ -200,15 +200,17 @@ const snapshot = {
     { grant_id: "q2", cls: "sweep", session: null, pid: 55, requested_by: "s1",
       label: "release sweep", enqueued_at: "2026-08-31T06:03:00Z" },
   ],
-  caps: { sweep: 1 }, max_wait: 1800, reminder_interval: 180,
+  caps: { sweep: 1, targeted: 0 }, max_wait: 1800, reminder_interval: 180,
   cores: 32, advisory_n_now: 6,
   limits: { worker_budget: 12, targeted_width: 4, sweep_width: 8,
             targeted_per_session: 1 },
   limits_control: {
-    values: { sweep_cap: 2, targeted_width: 4, sweep_width: 8, worker_budget: 12,
+    values: { sweep_cap: 2, targeted_cap: 0, targeted_width: 4, sweep_width: 8,
+              worker_budget: 12,
               targeted_per_session: 1, lane_targeted: 4, lane_sweep: 4,
               sweep_min_width: 4, aging_seconds: 600 },
-    bounds: { sweep_cap: [1, 8], targeted_width: [1, 32], sweep_width: [1, 32],
+    bounds: { sweep_cap: [1, 8], targeted_cap: [0, 64],
+              targeted_width: [1, 32], sweep_width: [1, 32],
               worker_budget: [0, 64], targeted_per_session: [0, 8],
               lane_targeted: [0, 64], lane_sweep: [0, 64],
               sweep_min_width: [1, 32], aging_seconds: [0, 86400] },
@@ -266,7 +268,7 @@ const snapshot = {
   // Targeted has no count cap (claunch-xavjh.5): the held count alone;
   // the sweep keeps its cap.
   check("capacity, queue depth and recommended workers are visible",
-        view.words().includes("| Targeted | 1 | 1 waiting |") &&
+        view.words().includes("| Targeted | 1 | 1 waiting · no count cap |") &&
         view.words().includes("| Sweep | 1 / 1 |") && view.words().includes("1 waiting") &&
         view.words().includes("Recommended workers") && view.words().includes("6"),
         view.words());
@@ -555,7 +557,8 @@ const snapshot = {
   const notes = withClass("window-limit-note").map((n) => n.text);
   const groupTitles = withClass("window-limits-group-title").map((n) => n.text);
   check("the limits card renders every row of the table",
-        withClass("window-limit").length === 9 && names.length === 9 && notes.length === 9,
+        withClass("window-limit").length === 10 && names.length === 10 &&
+        notes.length === 10,
         [withClass("window-limit").length, names.length, notes.length]);
   check("the limits card is grouped by what the value governs",
         groupTitles.join("|") ===
@@ -566,6 +569,9 @@ const snapshot = {
         names);
   check("every limit row explains what changing it does",
         notes.every((t) => /[가-힣]/.test(t) && t.length > 20), notes);
+  check("the targeted count cap has a row that says 0 leaves it uncapped",
+        names.includes("동시에 도는 표적 실행 수 (0 = 제한 없음)") &&
+        notes.some((t) => t.includes("0이면 이 상한을 두지 않고")), names);
   check("the confusable labels say whose width or whose wait they are",
         names.includes("레인 A — 표적 실행 전용 작업자 (A+B가 0이면 스윕 독점)") &&
         names.includes("대기 요청의 순번이 오르는 시간 (초, 0 = 끔)") &&
@@ -625,7 +631,7 @@ const snapshot = {
   await ctx.refresh();
   check("another daemon's limits are read-only and say whose they are",
         view.words().includes("메인 데몬(main)이 정한 값입니다") &&
-        view.all().filter((n) => n.tag === "input" && n.disabled).length === 9 &&
+        view.all().filter((n) => n.tag === "input" && n.disabled).length === 10 &&
         !view.all().some((n) => n.text === "Save"), view.words());
   ctx.setAnswer({ ok: true, status: 200, body: snapshot });
 

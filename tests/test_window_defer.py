@@ -29,7 +29,7 @@ PROC = pytest.mark.skipif(not os.path.isdir("/proc"), reason="needs /proc for th
 def _make(tmp_path) -> WindowManager:
     shape = dict(window_mod.DEFAULT_LIMITS, lane_targeted=0, lane_sweep=0)
     return WindowManager(
-        None, caps=lambda: (1, 5), limits=lambda: shape,
+        None, caps=lambda: (1, 0), limits=lambda: shape,
         state_path=tmp_path / "window.json", cores=32,
     )
 

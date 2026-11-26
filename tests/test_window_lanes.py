@@ -17,7 +17,7 @@ from claude_launcher.daemon import window as window_mod
 from claude_launcher.daemon.window import WindowManager
 
 
-def _make(tmp_path, caps=(1, 8), cores=32, **limits) -> WindowManager:
+def _make(tmp_path, caps=(1, 0), cores=32, **limits) -> WindowManager:
     # Budget 12, lanes A 4 / B 4 / C 4 unless a test says otherwise.
     shape = dict(window_mod.DEFAULT_LIMITS, **limits)
     return WindowManager(
@@ -120,7 +120,7 @@ def test_a_holding_sweep_closes_lane_c_until_targeted_fall_back_to_lane_a(tmp_pa
 
 def test_a_queued_sweep_leaves_lane_a_open_to_new_targeted(tmp_path):
     async def run():
-        w = _make(tmp_path, caps=(1, 8))
+        w = _make(tmp_path, caps=(1, 0))
         first = await w.acquire("sweep", session="s1", pid=_pid())
         assert first["granted"]
         waiting = asyncio.create_task(
@@ -174,7 +174,7 @@ def test_min_workers_lets_a_sweep_start_narrower_or_insists_on_more(tmp_path):
 
 def test_the_sweep_cap_still_counts_grants(tmp_path):
     async def run():
-        w = _make(tmp_path, caps=(1, 8))
+        w = _make(tmp_path, caps=(1, 0))
         first = await w.acquire("sweep", session="s1", pid=_pid(), workers=4)
         assert first["granted"]
         second = await w.acquire("sweep", session="s2", pid=_pid(), workers=4)
@@ -253,7 +253,7 @@ def test_aging_lifts_a_background_sweep_past_newer_requests(tmp_path):
         # aging_seconds is 600 by default; 1 keeps the test short. The queue
         # lives in the shared state file, so the wait is real, not a
         # backdated field (a reload would undo that).
-        w = _make(tmp_path, caps=(1, 8), aging_seconds=1)
+        w = _make(tmp_path, caps=(1, 0), aging_seconds=1)
         holder = await w.acquire("sweep", session="s0", pid=_pid())
         background = asyncio.create_task(
             w.acquire("sweep", session="bg", pid=_pid(), priority=-1, wait=10)
@@ -314,7 +314,29 @@ def test_targeted_grants_have_no_count_cap_only_lanes_a_and_c(tmp_path):
         assert not sixth["granted"]
         assert "lanes A+C (5) are spent" in sixth["reason"]
         assert "targeted cap" not in sixth["reason"]
-        assert w.status()["caps"] == {"sweep": 1}
+        # The count cap is off by default (claunch-eec8a): the cap is
+        # reported, at 0, and the lanes are what refuse the sixth run.
+        assert w.status()["caps"] == {"sweep": 1, "targeted": 0}
+
+    asyncio.run(run())
+
+
+def test_a_targeted_cap_bounds_grants_before_the_lanes_do(tmp_path):
+    """claunch-eec8a: a set cap counts grants; 0 leaves the lanes to refuse."""
+    async def run():
+        w = _make(tmp_path, caps=(1, 3), worker_budget=12)
+        grants = [
+            await w.acquire("targeted", session=f"t{i}", pid=_pid(), workers=1)
+            for i in range(3)
+        ]
+        assert all(g["granted"] for g in grants), [g.get("reason") for g in grants]
+        refused = await w.acquire("targeted", session="t3", pid=_pid(), workers=1)
+        assert not refused["granted"]
+        # Lanes A+C are 8 and only 3 workers are spent: the cap is the refusal.
+        assert "targeted cap (3)" in refused["reason"]
+        w.release(grants[0]["grant_id"])
+        again = await w.acquire("targeted", session="t3", pid=_pid(), workers=1)
+        assert again["granted"]
 
     asyncio.run(run())
 
