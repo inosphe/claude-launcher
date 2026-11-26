@@ -307,6 +307,12 @@ const bubbleFire = (node, type = "click") => {
       t.muted = p.endsWith("/mute");
       doc = {thread: t};
     }
+    else if (/^\/api\/threads\/th-\d\/(un)?favorite$/.test(p)) {
+      // claunch-8aw16.12: the person's mark; the next list read carries it
+      const t = threads.find((x) => p.startsWith(`/api/threads/${x.id}/`));
+      t.favorite = p.endsWith("/favorite");
+      doc = {thread: t};
+    }
     else if (/^\/api\/threads\/th-\d\/title$/.test(p)) {
       const t = threads.find((x) => p === `/api/threads/${x.id}/title`);
       t.title = JSON.parse(opts.body).title;
@@ -831,7 +837,7 @@ const bubbleFire = (node, type = "click") => {
   const acts = host.querySelector(".th-convo-head .th-convo-acts");
   assert.ok(acts, "the head's actions are one group");
   assert.deepEqual([...acts.querySelectorAll(".term-btn")].map((b) => b.textContent),
-    ["닫기", "🔔 알림 켬", "QA로 정리 요청", "게스트 초대", "child guest 생성", "재전송"]);
+    ["닫기", "🔔 알림 켬", "☆ 즐겨찾기", "QA로 정리 요청", "게스트 초대", "child guest 생성", "재전송"]);
   assert.match(css, /\.th-convo-head \{[^}]*flex-wrap: wrap/, "the head row wraps");
   assert.match(css, /\.th-convo-acts \{[^}]*margin-left: auto/, "the group sits at the right end");
 
@@ -853,6 +859,29 @@ const bubbleFire = (node, type = "click") => {
   assert.equal(mbtn.textContent, "🔔 알림 켬");
   assert.ok(!host.querySelector(".th-item .th-chip-muted"), "the chip goes");
   assert.match(css, /\.th-mute \{/, "the form's mute row is styled");
+
+  // favorite (claunch-8aw16.12): the head's ☆ posts /favorite to this
+  // daemon, the list read after it brings the mark back -- the button reads
+  // ★ and the list row carries ★ -- and a second press posts /unfavorite.
+  calls.length = 0;
+  host.querySelector(".th-convo-head .th-fav-toggle").fire("click");
+  await settle();
+  assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/favorite"), "one press marks");
+  assert.ok(calls.some((c) => c[0] === "GET" && c[1].startsWith("/api/threads?session=s1")),
+            "and the list is read again for the mark");
+  let fbtn = host.querySelector(".th-convo-head .th-fav-toggle");
+  assert.equal(fbtn.textContent, "★ 즐겨찾기");
+  assert.equal(fbtn.attrs["aria-pressed"], "true");
+  assert.ok(host.querySelectorAll(".th-item").find((i) => i.dataset.id === "th-1").querySelector(".th-fav-mark"),
+            "the list row carries the mark");
+  fbtn.fire("click");
+  await settle();
+  assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/unfavorite"), "a second press clears");
+  fbtn = host.querySelector(".th-convo-head .th-fav-toggle");
+  assert.equal(fbtn.textContent, "☆ 즐겨찾기");
+  assert.ok(!host.querySelector(".th-item .th-fav-mark"), "the mark goes");
+  assert.match(css, /\.th-pane\.th-remote :is\([^)]*\.th-fav-toggle/,
+               "the remote-shadow view hides the toggle: the mark is this daemon's");
 
   // new thread: + opens the form, 시작 posts {to, title, text}; a failed delivery is said
   host.querySelector(".th-new").fire("click");

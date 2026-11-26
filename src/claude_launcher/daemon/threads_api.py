@@ -17,6 +17,8 @@ user and a session, held in the session's threads pane.
   POST /api/threads/{id}/topic                   topic   {session?, summary} — what the thread is about now (claunch-f9q9z)
   POST /api/threads/{id}/mute                    mute    {session?} — no notice cards for the person (claunch-1a6ol)
   POST /api/threads/{id}/unmute                  unmute  {session?}
+  POST /api/threads/{id}/favorite                favorite {} — the person's mark; a session is refused (claunch-8aw16.12)
+  POST /api/threads/{id}/unfavorite              unfavorite {}
   POST /api/threads/{id}/guests                  invite  {session?, guest}
   POST /api/threads/{id}/guests/{guest}/remove   uninvite (or leave) {session?}
   POST /api/threads/{id}/guests/{guest}/brief    rewrite a guest's role {brief?, preset?, session?}
@@ -1844,6 +1846,26 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return web.json_response(res)
         return handler
 
+    def favorite_route(favorite: bool):
+        """``POST /api/threads/{id}/favorite`` and ``/unfavorite``
+        (claunch-8aw16.12): the person marks a thread to find it again on the
+        threads page. Only the person: a request that comes as an agent (the
+        actor header, or a ``session`` in the body) is 403, the way an
+        agent's ``mark_read`` is. The id may be a thread of this daemon or a
+        remote guest thread it holds a pointer to; any other is 404."""
+        async def handler(request):
+            body = await body_of(request)
+            if actors.from_request(request).get("kind") != actors.USER:
+                return web.json_response({"error": "a thread's favorite mark is the person's"}, status=403)
+            err = await asyncio.to_thread(operator_thread, request.match_info["id"])
+            if err:
+                return err
+            res, err = await call(threads.set_favorite, actor_of(body), request.match_info["id"], favorite)
+            if err:
+                return err
+            return web.json_response(res)
+        return handler
+
     async def invite_guest(actor: str, tid: str, guest: str, *, brief=None, preset=None) -> dict:
         """Shared by the HTTP invite and session creation's on_created hook.
         ``brief``/``preset`` set the guest's role (claunch-c6uni)."""
@@ -2056,6 +2078,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     r.add_post("/api/threads/{id}/topic", h_topic)
     r.add_post("/api/threads/{id}/mute", mute_route(True))
     r.add_post("/api/threads/{id}/unmute", mute_route(False))
+    r.add_post("/api/threads/{id}/favorite", favorite_route(True))
+    r.add_post("/api/threads/{id}/unfavorite", favorite_route(False))
     r.add_post("/api/threads/{id}/guests", h_invite)
     r.add_post("/api/threads/{id}/guests/{guest}/remove", h_uninvite)
     r.add_post("/api/threads/{id}/guests/{guest}/brief", h_guest_brief)

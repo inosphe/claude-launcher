@@ -1337,6 +1337,22 @@ function ThreadsPaneModule(deps) {
     return act(() => request(`/api/threads/${encodeURIComponent(tid)}/${verb}`, {}));
   }
 
+  /* The person's favorite mark (claunch-8aw16.12). It is kept by this
+     daemon under the thread id, so it always goes to the local route --
+     a remote guest thread is marked here too -- and never through
+     `request`'s remote mapping (the remote-shadow view hides the button). */
+  function setFavorite(tid, on) {
+    return act(async () => {
+      const resp = await api(`/api/threads/${encodeURIComponent(tid)}/${on ? "favorite" : "unfavorite"}`, {
+        method: "POST", headers: {"Content-Type": "application/json"}, body: "{}",
+      });
+      if (!resp.ok) {
+        const res = await resp.json().catch(() => ({}));
+        throw Error(res.error || `HTTP ${resp.status}`);
+      }
+    });
+  }
+
   /* A user message re-typed into the sessions its mentions name
      (claunch-tpbqz). The pane offers this when the daemon accepted a
      message but the harness never got it -- a hung process or a daemon
@@ -2992,6 +3008,37 @@ function ThreadsPaneModule(deps) {
     }
   }
 
+  /* The header's ☆/★ (claunch-8aw16.12): one press marks or unmarks the
+     thread as the person's favorite. The list row is the answer: this
+     daemon keeps the mark, and the list is read again after every press.
+     The conversation's own read is the fallback only -- a remote guest
+     thread's read comes from its host, whose `favorite` is that host's
+     person's, not this one's. */
+  function favoriteOf(t) {
+    const row = allThreads(list).find((x) => x.id === (t && t.id));
+    if (row) return !!row.favorite;
+    return !!(t && t.favorite);
+  }
+
+  function favoriteButton(t) {
+    const on = favoriteOf(t);
+    const fav = node("button", "term-btn th-fav-toggle", on ? "★ 즐겨찾기" : "☆ 즐겨찾기");
+    fav.type = "button";
+    fav.title = on
+      ? "즐겨찾기한 쓰레드입니다. 누르면 즐겨찾기에서 뺍니다"
+      : "누르면 즐겨찾기에 넣습니다 — 쓰레드 페이지의 「즐겨찾기만」에서 모아 봅니다";
+    fav.setAttribute("aria-pressed", on ? "true" : "false");
+    fav.disabled = inflight.has(`fav:${t.id}`);
+    fav.addEventListener("click", () => {
+      const key = `fav:${t.id}`;
+      if (inflight.has(key)) return;
+      inflight.add(key);
+      render();
+      setFavorite(t.id, !on).finally(() => { inflight.delete(key); render(); });
+    });
+    return fav;
+  }
+
   function listOf(threads, fresh, guest = false) {
     const ul = node("ul", guest ? "th-list th-list-guest" : "th-list");
     for (const t of threads) {
@@ -3001,6 +3048,11 @@ function ThreadsPaneModule(deps) {
       li.classList.toggle("unseen", fresh.has(t.id));
       li.dataset.id = t.id;
       const top = node("div", "th-item-top");
+      if (t.favorite) {
+        const f = node("span", "th-fav-mark", "★");
+        f.title = "즐겨찾기 — 쓰레드 페이지의 「즐겨찾기만」에서 모아 봅니다";
+        top.append(f);
+      }
       top.append(node("span", "th-item-title", t.title));
       if (t.status === "closed") top.append(node("span", "th-chip", "닫힘"));
       if (t.muted) {
@@ -3144,6 +3196,7 @@ function ThreadsPaneModule(deps) {
       : "누르면 이 쓰레드의 메시지로 알림 카드를 띄우지 않습니다(질문과 @user 메시지는 예외)";
     mute.setAttribute("aria-pressed", t.muted ? "true" : "false");
     mute.addEventListener("click", () => setStatus(t.id, t.muted ? "unmute" : "mute"));
+    const fav = favoriteButton(t);
     const askQa = node("button", "term-btn th-ask-qa", "QA로 정리 요청");
     askQa.type = "button";
     askQa.title = "세션에게 이 쓰레드에서 결정할 것을 QA 질문으로 올리라고 요청합니다. " +
@@ -3178,7 +3231,7 @@ function ThreadsPaneModule(deps) {
     child.title = "Spawn child 폼에서 자식을 생성하고 이 쓰레드에 게스트로 초대합니다.";
     child.disabled = typeof globalThis.openThreadChildGuest !== "function";
     child.addEventListener("click", () => globalThis.openThreadChildGuest(t));
-    acts.append(toggle, mute, askQa, inv, child, again);
+    acts.append(toggle, mute, fav, askQa, inv, child, again);
     head.append(acts);
 
     let guests = null;
@@ -3516,7 +3569,7 @@ function ThreadsPaneModule(deps) {
     const t = convo && convo.thread;
     const editing = !!convo && renaming === convo.id;
     const lastUser = convo && [...convo.messages].reverse().find((m) => m.author === "user");
-    const mainSig = JSON.stringify(convo ? [convo.id, t.title, t.status, !!t.muted, t.links || [], t.guests || [],
+    const mainSig = JSON.stringify(convo ? [convo.id, t.title, t.status, !!t.muted, favoriteOf(t), t.links || [], t.guests || [],
                                             inviting === convo.id, inflight.has(INVITE), convo.messages.length,
                                             inviting === convo.id ? kinCandidates(t) : null,
                                             // the open role editor and the presets it lists (claunch-c6uni)
