@@ -786,6 +786,13 @@ function ThreadsPaneModule(deps) {
       const doc = await resp.json().catch(() => ({}));
       guestPresets = (resp.ok && doc.presets) || [];
     } catch { guestPresets = []; }
+    // An editor opened before the list arrived made its draft from an empty
+    // list: give a preset draft nobody has typed into the preset's words now,
+    // or the first editor of the page shows the reviewer selected over an
+    // empty brief (claunch-c6uni review).
+    for (const d of briefDrafts.values()) {
+      if (d && d.auto && !d.text && d.preset && d.preset !== "custom") d.text = presetText(d.preset, d.owner);
+    }
     if (host && (inviting || briefing)) { drawn.main = ""; render(); }
   }
 
@@ -803,6 +810,10 @@ function ThreadsPaneModule(deps) {
     const pid = (draft && draft.preset) || "";
     const text = ((draft && draft.text) || "").trim();
     const own = presetText(pid, owner, list).trim();
+    // A chip editor shows a stored brief with its {owner} filled in; saved
+    // unchanged it posts the stored words, not the filled ones, so the guest
+    // is not told of a change that is none.
+    if (draft && draft.stored && pid === draft.storedPreset && text === (draft.shown || "").trim()) return {preset: pid, brief: draft.stored};
     if (pid && pid !== "custom" && (!text || text === own)) return pid === "reviewer" ? {} : {preset: pid};
     if (!text) return {};
     return {preset: "custom", brief: text};
@@ -812,7 +823,7 @@ function ThreadsPaneModule(deps) {
      and the brief it fills, which the person may rewrite. */
   function briefEditor(key, owner) {
     if (guestPresets === null) loadGuestPresets();
-    const draft = briefDrafts.get(key) || {preset: "reviewer", text: presetText("reviewer", owner)};
+    const draft = briefDrafts.get(key) || {preset: "reviewer", text: presetText("reviewer", owner), owner, auto: true};
     if (!briefDrafts.has(key)) briefDrafts.set(key, draft);
     const wrap = node("div", "th-brief");
     const sel = node("select", "th-brief-preset");
@@ -830,10 +841,11 @@ function ThreadsPaneModule(deps) {
     area.value = draft.text || "";
     sel.addEventListener("change", () => {
       draft.preset = sel.value;
+      draft.auto = false;
       if (sel.value !== "custom") draft.text = presetText(sel.value, owner);
       area.value = draft.text || "";
     });
-    area.addEventListener("input", () => { draft.text = area.value; });
+    area.addEventListener("input", () => { draft.text = area.value; draft.auto = false; });
     wrap.append(sel, area);
     return wrap;
   }
@@ -3177,7 +3189,10 @@ function ThreadsPaneModule(deps) {
           else {
             briefing = roleKey;
             const pid = g.preset || "reviewer";
-            briefDrafts.set(roleKey, {preset: pid, text: g.brief ? g.brief.split("{owner}").join(t.session) : presetText(pid, t.session)});
+            const shown = g.brief ? g.brief.split("{owner}").join(t.session) : presetText(pid, t.session);
+            briefDrafts.set(roleKey, g.brief
+              ? {preset: pid, text: shown, owner: t.session, stored: g.brief, storedPreset: pid, shown}
+              : {preset: pid, text: shown, owner: t.session, auto: true});
           }
           render();
         });

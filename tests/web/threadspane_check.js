@@ -1446,6 +1446,10 @@ const bubbleFire = (node, type = "click") => {
     // claunch-zh0l8: members of linked daemons are offered as session@machine
     await settle();
     ibox = gh.querySelector(".th-invite-input");
+    // The page's first editor is drawn before the presets arrive; once they
+    // do its brief holds the reviewer's words (claunch-c6uni review).
+    assert.equal(gh.querySelector(".th-brief-text").value, "Review only; s1 does the work.",
+                 "the first editor of the page fills its brief when the presets arrive");
     assert.ok(gcalls.some((c) => c[1] === "/api/shadows"), "the box asks for the other daemons' members");
     assert.equal(ibox.attrs.list, "th-invite-cands");
     assert.deepEqual(gh.querySelectorAll(".th-invite-cands option").map((o) => o.value), ["s29@pcB"],
@@ -1491,6 +1495,14 @@ const bubbleFire = (node, type = "click") => {
                  JSON.stringify({preset: "custom", brief: "Fix it too."}));
     assert.equal(JSON.stringify(P.briefBody({preset: "custom", text: ""}, "s1", GUEST_PRESETS)),
                  JSON.stringify({}));
+    // A stored custom brief shown with {owner} filled in posts its stored
+    // words when saved unchanged, so the daemon sees no change.
+    const storedDraft = {preset: "custom", text: "Help s1 here.", stored: "Help {owner} here.",
+                         storedPreset: "custom", shown: "Help s1 here."};
+    assert.equal(JSON.stringify(P.briefBody(storedDraft, "s1", GUEST_PRESETS)),
+                 JSON.stringify({preset: "custom", brief: "Help {owner} here."}));
+    assert.equal(JSON.stringify(P.briefBody({...storedDraft, text: "Help s1 there."}, "s1", GUEST_PRESETS)),
+                 JSON.stringify({preset: "custom", brief: "Help s1 there."}));
     // The invite box offers the presets and posts the one picked.
     gh.querySelector(".th-invite").fire("click");
     await settle();
