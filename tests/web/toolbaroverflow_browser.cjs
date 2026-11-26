@@ -507,6 +507,23 @@ const header = headerMarkup(html);
     const onRow = await lit(roomy, "term-qabtn", "has-resource");
     assert.equal(onRow.inMenu, false, `QA is on the row at ${roomy}px`);
     assert.deepEqual(onRow.more, [], "a lit control on the row does not light ⋯");
+    // The fatal badge in the menu reads as its wording and a dismiss button
+    // that says what it dismisses (claunch-mlarx.1.2, review @ 153b19b14):
+    // its only button is the ×, and taking that as the badge's proxy left the
+    // menu a bare "×" that resolved a failure it never named.
+    await page.locator("#layout").evaluate((el, px) => { el.style.width = `${px}px`; }, TO);
+    await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r)))));
+    assert(await page.evaluate(() => document.getElementById("term-fatal").classList.contains("toolbar-overflow")),
+      `the fatal badge is in the menu at ${TO}px`);
+    await page.locator("#term-more").click();
+    const fatalMenu = await page.evaluate(() => [...document.querySelectorAll("#term-overflow-menu .term-btn")]
+      .map(el => ({ tag: el.tagName.toLowerCase(), text: el.textContent.trim() })));
+    await page.keyboard.press("Escape");
+    assert(fatalMenu.some(p => p.tag === "span" && p.text === "fatal: run start failed (improv-worker-v2)"),
+      `the menu carries the fatal badge's wording as a line: ${JSON.stringify(fatalMenu)}`);
+    assert(fatalMenu.some(p => p.tag === "button" && /dismiss/.test(p.text) && /start failure/.test(p.text)),
+      `the menu's dismiss item says what it dismisses: ${JSON.stringify(fatalMenu)}`);
+    assert(!fatalMenu.some(p => p.text === "×"), `no bare "×" in the menu: ${JSON.stringify(fatalMenu)}`);
     assert.deepEqual(errors, []);
 
     const glyphs = Object.values(at(rows[firstMenu].at - 0 + 0).row).filter(c => c.state === "icon").length;

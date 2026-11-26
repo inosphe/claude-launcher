@@ -157,8 +157,13 @@ globalThis.Toolbar = (() => {
       // buttons, together; a hidden one has nothing to offer there. The view
       // switch (CLI | HTML) goes in as one button per radio, pressed on the
       // view on screen.
+      // The fatal badge (ROW_LAST) goes in as its wording, a line that does
+      // nothing when pressed, then its dismiss button. Its only button is the
+      // ×, so without the wording the menu held a bare "×" that resolved a
+      // failure it never named (claunch-mlarx.1.2, review @ 153b19b14).
+      const fatalText = item.matches("button") ? null : item.querySelector(":scope > .fatal-text");
       const sources = item.matches("button") ? [item]
-        : item.querySelectorAll('button:not(.hidden), input[type="radio"]');
+        : [...(fatalText ? [fatalText] : []), ...item.querySelectorAll('button:not(.hidden), input[type="radio"]')];
       for (const source of sources.length ? sources : [item]) {
         if (source.matches('input[type="radio"]')) {
           const proxy = document.createElement("button");
@@ -184,8 +189,11 @@ globalThis.Toolbar = (() => {
           proxy.title = source.title || proxy.textContent;
           proxy.textContent = summary.textContent.trim() || proxy.textContent;
         }
-        const fatalText = source.querySelector(":scope > .fatal-text");
-        if (fatalText) proxy.textContent = fatalText.textContent.trim() || proxy.textContent;
+        if (source === fatalText) proxy.title = item.title || proxy.title;
+        if (source.matches(".fatal-dismiss")) {
+          proxy.textContent = "× dismiss the start failure";
+          proxy.setAttribute("aria-label", proxy.textContent);
+        }
         if (source.matches("button")) {
           proxy.type = "button";
           proxy.disabled = source.disabled;
