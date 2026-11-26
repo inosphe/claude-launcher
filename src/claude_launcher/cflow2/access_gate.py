@@ -69,11 +69,19 @@ def identity(driver: str, *, trusted: bool) -> Tuple[str, bool, str]:
 
     name = (request_context.getenv(SESSION_ENV) or "").strip()
     token = (request_context.getenv(mcp_forward.TOKEN_ENV) or "").strip()
-    if not name:
-        # a person's terminal (no session environment): the slot's driver is
-        # the session the run is for, named by the person
-        return driver, True, "a person's terminal"
     key = _daemon_key()
+    if not name:
+        if token:
+            # a session's shell with CLAUNCH_SESSION removed still carries its
+            # token: the token decides, and it must be the driver's
+            if key and mcp_forward.token_matches(key, driver, token):
+                return driver, True, "session token"
+            return driver, False, (f"{SESSION_ENV} is unset and the session token in this "
+                                   f"environment is not {driver!r}'s")
+        # a person's terminal (no session environment at all): the slot's
+        # driver is the session the run is for, named by the person. A session
+        # that removes its token too is not told apart from this (A5).
+        return driver, True, "a person's terminal"
     if key and token and mcp_forward.token_matches(key, name, token):
         return name, True, "session token"
     return name, False, "session token missing or not this session's"

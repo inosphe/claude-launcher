@@ -331,6 +331,37 @@ def test_renaming_claunch_session_does_not_borrow_access(monkeypatch):
         access_gate.check_start(_chart(RW_CHART), driver="w1", caller="agent")
 
 
+def test_unsetting_claunch_session_keeps_the_token_deciding(monkeypatch):
+    """A session's shell that drops CLAUNCH_SESSION but keeps its token is
+    judged by the token, not read as a person's terminal (review m-a254bd49)."""
+    _daemon_lookup(monkeypatch, {"rev": _info("ro"), "w1": _info("rw")})
+    key = "k" * 32
+    monkeypatch.setattr(access_gate, "_daemon_key", lambda: key)
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    # its own token, another (rw) session named as the driver: refused
+    monkeypatch.setenv(mcp_forward.TOKEN_ENV, mcp_forward.session_token(key, "rev"))
+    with pytest.raises(access_gate.AccessRefused, match="could not be identified"):
+        access_gate.check_start(_chart(RW_CHART), driver="w1", caller="agent")
+    # its own token naming itself: judged as itself (ro), refused by access
+    with pytest.raises(access_gate.AccessRefused, match="rev is read-only"):
+        access_gate.check_start(_chart(RW_CHART), driver="rev", caller="agent")
+    # the rw session's own token naming it: passes
+    monkeypatch.setenv(mcp_forward.TOKEN_ENV, mcp_forward.session_token(key, "w1"))
+    assert access_gate.check_start(_chart(RW_CHART), driver="w1", caller="agent") is None
+
+
+def test_no_session_environment_at_all_is_judged_by_the_driver(monkeypatch):
+    """No CLAUNCH_SESSION and no token: a person's terminal, and the driver's
+    own access decides (a session that removes both is the A5 limit)."""
+    _daemon_lookup(monkeypatch, {"rev": _info("ro"), "w1": _info("rw")})
+    monkeypatch.setattr(access_gate, "_daemon_key", lambda: "k" * 32)
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    monkeypatch.delenv(mcp_forward.TOKEN_ENV, raising=False)
+    with pytest.raises(access_gate.AccessRefused, match="rev is read-only"):
+        access_gate.check_start(_chart(RW_CHART), driver="rev", caller="user")
+    assert access_gate.check_start(_chart(RW_CHART), driver="w1", caller="user") is None
+
+
 def test_in_the_daemon_the_envelope_session_decides(monkeypatch):
     """A forwarded call is judged as the envelope's session, whatever its
     env snapshot or the slot's driver says."""
