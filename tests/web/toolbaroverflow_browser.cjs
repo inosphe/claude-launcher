@@ -147,6 +147,17 @@ const header = headerMarkup(html);
           gap: parseFloat(getComputedStyle(h).columnGap),
           more: !document.getElementById("term-more").classList.contains("hidden"),
           overflowsBox: h.scrollWidth > h.clientWidth + 0.5,
+          // `#term-details` is absolutely placed (right: 14px), so a flow
+          // item sliding under it moves neither scrollWidth nor clientWidth:
+          // `overflowsBox` cannot see it. The row items whose box reaches into
+          // the details button's box, read from both rectangles.
+          underDetails: (() => {
+            if (!details || getComputedStyle(details).display === "none") return [];
+            const d = details.getBoundingClientRect();
+            return items.filter(el => el !== details && !el.classList.contains("toolbar-overflow"))
+              .filter(el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.right > d.left + 0.5 && r.left < d.right - 0.5 && r.bottom > d.top && r.top < d.bottom; })
+              .map(key);
+          })(),
           line: (() => {
             // The queue line on its own row: below every row item, as wide as
             // the header's content box, and how much of its text is cut.
@@ -219,6 +230,7 @@ const header = headerMarkup(html);
       // lets the landing progress leave the row last (ROW_LAST in toolbar.js),
       // so the exemption is gone and every width is asserted.
       if (b.overflowsBox) problems.push(`${b.at}px: the row overflows its box`);
+      if (b.underDetails.length) problems.push(`${b.at}px: ${b.underDetails.join(", ")} under #term-details`);
       if (b.gap < a.gap - 2) problems.push(`${b.at}px: the gap jumped ${a.gap} -> ${b.gap}`);
       if (b.gap > a.gap + 0.01) problems.push(`${b.at}px: the gap grew ${a.gap} -> ${b.gap}`);
       if (b.gap < 10) squeezed = true;
@@ -315,6 +327,7 @@ const header = headerMarkup(html);
     // The fatal badge follows it, last of all (claunch-mlarx.1.2, user
     // decision d-fatal): pinned, it overflowed the box from 425px down.
     const ROW_LAST = ["term-landing", "term-fatal"];
+    const LEAVES_AT = { "term-landing": 563, "term-fatal": 475 };
     // Pinned controls whose text must survive at every width. This is a
     // separate list from ROW_PINNED because it answers a different question:
     // ROW_PINNED says "never leaves the row", this says "never becomes a
@@ -389,10 +402,20 @@ const header = headerMarkup(html);
       const back = rows.slice(first).filter(r => r.row[k] && r.row[k].state !== "menu").map(r => r.at);
       assert.deepEqual(back.slice(0, 5), [], `${k} came back to the row at narrower widths`);
       // Where it leaves is the fitter's own room model, not the box: that
-      // model counts the details lane's reserve, so it calls the row full
-      // before the box overflows. Measured at 13dc3cef7 + this change: the
-      // progress leaves at 381px; the box with it pinned overflowed only at
-      // 331px. This harness asserts the order, not that width.
+      // model counts the reserve `#term-details` floats in (absolute,
+      // right: 14px), so it calls the row full before the box overflows.
+      // The difference is that button's place, not slack: with the reserve
+      // left out of the ROW_LAST check the row slid under `#term-details` at
+      // 32 widths (529..520px first, claunch-mlarx.1.1.1), which
+      // `overflowsBox` cannot see and `underDetails` above does. Measured at
+      // f793b7aea on this fixture (the landing progress, the fatal badge and
+      // `#term-details` all shown; `aria-pressed` on details only recolours
+      // it, style.css): the progress leaves at 563px, the badge at 475px.
+      // Allowed off by 2px: the sweep steps 1px and the reserve is a ceil(),
+      // so the model can land a pixel either way (toolbar.js). A change past
+      // that moves where these leave and is re-measured here on purpose.
+      const at = rows[first].at;
+      assert(Math.abs(at - LEAVES_AT[k]) <= 2, `${k} leaves at ${at}px, measured ${LEAVES_AT[k]}px (re-measure if the row changed)`);
     }
     // A pinned control stays on the row at every width. Two kinds sit there:
     // ones that give up their label for a glyph (claunch-xbhbg.1: goto
