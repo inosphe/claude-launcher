@@ -56,8 +56,11 @@ class _ReminderSession:
     def __init__(self) -> None:
         self.exited = False
         self.delivered = []
+        self.deliver_ok = True
 
     async def deliver(self, text: str) -> bool:
+        if not self.deliver_ok:
+            return False
         self.delivered.append(text)
         return True
 
@@ -652,31 +655,252 @@ def test_window_wait_is_capped_at_thirty_minutes(tmp_path):
     assert status["max_wait"] == 30 * 60
 
 
-def test_window_holder_reminder_repeats_every_three_minutes(tmp_path):
+MIN = 60.0
+
+
+def test_reminder_schedule_backs_off_from_held_since():
+    """claunch-trh9f.4 (user decision th-778cc7): 30m, 1h, 2h, 4h, 5h, then
+    every 5h -- cumulative offsets 30, 90, 210, 450, 750, 1050, 1350 min."""
+    assert window_mod.REMINDER_SCHEDULE == (30 * MIN, 60 * MIN, 120 * MIN,
+                                           240 * MIN, 300 * MIN)
+    offsets = [window_mod.reminder_offset(i) / MIN for i in range(7)]
+    assert offsets == [30, 90, 210, 450, 750, 1050, 1350]
+    for i, at in enumerate(offsets):
+        assert window_mod.reminders_passed(at * MIN - 1) == i
+        assert window_mod.reminders_passed(at * MIN) == i + 1
+    assert window_mod.reminders_passed(0) == 0
+    assert [window_mod.reminder_gap(i) / MIN for i in range(7)] == [
+        30, 60, 120, 240, 300, 300, 300]
+    assert window_mod.schedule_text() == "30m, 1h, 2h, 4h, 5h, then every 5h"
+
+
+def _hold(w, grant_id, held_at):
+    """Pin a holder's ``held since`` (wall clock) for the reminder clock.
+
+    Public methods reload the state file, so the edit is saved."""
+    with w._locked():
+        for h in w._holders:
+            if h["grant_id"] == grant_id:
+                h["acquired_ts"] = held_at
+        w._save()
+
+
+def test_window_holder_reminder_follows_the_backoff(tmp_path):
     async def run():
         session = _ReminderSession()
         manager = _ReminderManager(session)
         w = _make(tmp_path, manager=manager)
         granted = await w.acquire("sweep", session="holder", pid=os.getpid())
+        gid = granted["grant_id"]
+        _hold(w, gid, 0.0)
         clock = window_mod.WindowReminderClock(manager, w)
 
-        assert clock.scan(now=0) == []
-        assert clock.scan(now=179) == []
-        due = clock.scan(now=180)
-        assert [entry["grant_id"] for entry in due] == [granted["grant_id"]]
+        assert clock.scan(now=0) == []            # first sight
+        assert clock.scan(now=30 * MIN - 1) == []
+        due = clock.scan(now=30 * MIN)
+        assert [e["grant_id"] for e in due] == [gid]
         await clock._deliver(due[0])
         assert len(session.delivered) == 1
-        assert "repeats every 3 minutes" in session.delivered[0]
-        assert granted["grant_id"] in session.delivered[0]
-        assert "completed or failed" in session.delivered[0]
+        text = session.delivered[0]
+        assert "repeats on a backoff (30m, 1h, 2h, 4h, 5h, then every 5h)" in text
+        assert "repeats every 3 minutes" not in text
+        assert "next reminder: in 1h" in text
+        assert gid in text and "completed or failed" in text
 
-        # Delivery re-arms only the independent holder clock.  The ordinary
-        # session reminder service is not constructed in this test.
-        clock._seen[granted["grant_id"]] = 180
-        assert clock.scan(now=359) == []
-        assert len(clock.scan(now=360)) == 1
-        assert w.release(granted["grant_id"])
-        assert clock.scan(now=361) == []
+        # The next is 60 min later (90 min held), not 30 min later.
+        assert clock.scan(now=89 * MIN) == []
+        due = clock.scan(now=90 * MIN)
+        assert len(due) == 1
+        await clock._deliver(due[0])
+        assert "next reminder: in 2h" in session.delivered[-1]
+        assert clock.scan(now=209 * MIN) == []
+        assert len(clock.scan(now=210 * MIN)) == 1
+
+        assert w.release(gid)
+        assert clock.scan(now=211 * MIN) == []
+
+    asyncio.run(run())
+
+
+def test_a_late_reminder_does_not_pull_the_next_one_forward(tmp_path):
+    """The schedule runs off held since: a reminder delivered late (the
+    session was busy) spends every slot already past."""
+    async def run():
+        session = _ReminderSession()
+        manager = _ReminderManager(session)
+        w = _make(tmp_path, manager=manager)
+        gid = (await w.acquire("sweep", session="holder", pid=os.getpid()))["grant_id"]
+        _hold(w, gid, 0.0)
+        clock = window_mod.WindowReminderClock(manager, w)
+        assert clock.scan(now=0) == []
+        due = clock.scan(now=100 * MIN)           # 30 and 90 both past
+        assert len(due) == 1
+        await clock._deliver(due[0])
+        assert len(session.delivered) == 1
+        assert "next reminder: in 2h" in session.delivered[0]
+        assert clock.scan(now=209 * MIN) == []
+        assert len(clock.scan(now=210 * MIN)) == 1
+
+    asyncio.run(run())
+
+
+def test_a_failed_delivery_is_retried_without_spending_its_slot(tmp_path):
+    async def run():
+        session = _ReminderSession()
+        manager = _ReminderManager(session)
+        w = _make(tmp_path, manager=manager)
+        gid = (await w.acquire("sweep", session="holder", pid=os.getpid()))["grant_id"]
+        _hold(w, gid, 0.0)
+        clock = window_mod.WindowReminderClock(manager, w)
+        clock.scan(now=0)
+        session.deliver_ok = False
+        await clock._deliver(clock.scan(now=30 * MIN)[0])
+        assert len(clock.scan(now=30 * MIN + 15)) == 1
+
+    asyncio.run(run())
+
+
+def test_a_daemon_restart_keeps_the_backoff(tmp_path):
+    """Before claunch-trh9f.4 the clock armed each grant when it first saw
+    it, so a daemon restarted every ~20 min reset every grant's cadence. A
+    new clock (a restarted daemon) reads the same schedule off held since:
+    slots already past are spent, nobody is reminded at once, and the next
+    reminder comes at the next offset."""
+    async def run():
+        session = _ReminderSession()
+        manager = _ReminderManager(session)
+        w = _make(tmp_path, manager=manager)
+        gid = (await w.acquire("sweep", session="holder", pid=os.getpid()))["grant_id"]
+        _hold(w, gid, 0.0)
+        first = window_mod.WindowReminderClock(manager, w)
+        first.scan(now=0)
+        await first._deliver(first.scan(now=30 * MIN)[0])
+        assert len(session.delivered) == 1
+
+        # The daemon restarts at 50 min: state file reloaded, clock new.
+        w2 = _make(tmp_path, manager=manager)
+        assert [h["grant_id"] for h in w2.status()["holders"]] == [gid]
+        second = window_mod.WindowReminderClock(manager, w2)
+        assert second.scan(now=50 * MIN) == []    # no reminder on restart
+        assert second.scan(now=89 * MIN) == []
+        due = second.scan(now=90 * MIN)            # 60 min after the first
+        assert len(due) == 1
+        await second._deliver(due[0])
+        assert "next reminder: in 2h" in session.delivered[-1]
+
+        # Restarting every 20 min still lets the schedule advance.
+        for t in (100, 120, 140, 160, 180, 200):
+            clock = window_mod.WindowReminderClock(manager, w2)
+            assert clock.scan(now=t * MIN) == []
+        clock = window_mod.WindowReminderClock(manager, w2)
+        clock.scan(now=205 * MIN)
+        assert len(clock.scan(now=210 * MIN)) == 1
+
+    asyncio.run(run())
+
+
+def test_the_clock_releases_a_bound_grant_whose_process_exited(tmp_path):
+    """status() does not reap, so a dead pytest's bound grant stayed held --
+    and was reminded -- until some acquire reaped it. The clock now releases
+    it, records why, and tells nobody."""
+    async def run():
+        session = _ReminderSession()
+        manager = _ReminderManager(session)
+        manager.set("holder", exited=False)
+        w = _make(tmp_path, manager=manager)
+        held = await w.acquire("sweep", session="holder", pid=_dead_pid(), bound=True)
+        assert held["granted"]
+        clock = window_mod.WindowReminderClock(manager, w)
+        assert clock.scan(now=time.time() + 10 * 3600) == []
+        assert w.status()["holders"] == []
+        assert session.delivered == []
+        line = w.history()["entries"][0]
+        assert line["grant_id"] == held["grant_id"]
+        assert line["end"] == "reaped"
+        assert line["reason"] == "holder exited"
+
+    asyncio.run(run())
+
+
+def _set_start(w, value):
+    with w._locked():
+        w._holders[0]["pid_start"] = value
+        w._save()
+
+
+def test_a_bound_grant_on_a_reused_pid_is_released(tmp_path, monkeypatch):
+    async def run():
+        w = _make(tmp_path)
+        held = await w.acquire("sweep", session="a", pid=os.getpid(), bound=True)
+        holder = w.status()["holders"][0]
+        start = window_mod.pid_start(os.getpid())
+        if start is None:
+            pytest.skip("no /proc starttime on this platform")
+        assert holder["pid_start"] == start
+        assert window_mod.bound_exit_reason(holder) is None
+        assert w.reap_exited() == []
+        _set_start(w, start + 1)                   # the pid now names another process
+        assert window_mod.bound_exit_reason(w.status()["holders"][0]) == "pid reused"
+        assert w.reap_exited() == [held["grant_id"]]
+        assert w.history()["entries"][0]["reason"] == "pid reused"
+
+    asyncio.run(run())
+
+
+def test_an_unreadable_start_time_is_not_taken_for_reuse(tmp_path, monkeypatch):
+    async def run():
+        w = _make(tmp_path)
+        await w.acquire("sweep", session="a", pid=os.getpid(), bound=True)
+        _set_start(w, 1)
+        monkeypatch.setattr(window_mod, "pid_start", lambda pid: None)
+        assert w.reap_exited() == []
+        monkeypatch.undo()
+        _set_start(w, None)                        # not recorded at grant time
+        assert w.reap_exited() == []
+
+    asyncio.run(run())
+
+
+def test_an_unbound_grant_is_reminded_not_released(tmp_path):
+    """``claunch window acquire`` binds no process: its pid exits at once and
+    the session releases later. The clock only reminds it."""
+    async def run():
+        session = _ReminderSession()
+        manager = _ReminderManager(session)
+        manager.set("holder", exited=False)
+        w = _make(tmp_path, manager=manager)
+        gid = (await w.acquire("sweep", session="holder", pid=_dead_pid()))["grant_id"]
+        _hold(w, gid, 0.0)
+        clock = window_mod.WindowReminderClock(manager, w)
+        assert clock.scan(now=0) == []
+        due = clock.scan(now=30 * MIN)
+        assert [e["grant_id"] for e in due] == [gid]
+        assert [h["grant_id"] for h in w.status()["holders"]] == [gid]
+
+    asyncio.run(run())
+
+
+def test_a_bound_grant_that_cannot_be_released_is_told_once_at_once(tmp_path, monkeypatch):
+    async def run():
+        session = _ReminderSession()
+        manager = _ReminderManager(session)
+        manager.set("holder", exited=False)
+        w = _make(tmp_path, manager=manager)
+        gid = (await w.acquire("sweep", session="holder", pid=_dead_pid(),
+                               bound=True))["grant_id"]
+
+        def broken():
+            raise OSError("disk full")
+
+        monkeypatch.setattr(w, "reap_exited", broken)
+        clock = window_mod.WindowReminderClock(manager, w)
+        now = time.time()
+        due = clock.scan(now=now)
+        assert [e["grant_id"] for e in due] == [gid]
+        await clock._deliver(due[0])
+        assert "could not release the grant" in session.delivered[0]
+        assert "sent once" in session.delivered[0]
+        assert clock.scan(now=now + 15) == []
 
     asyncio.run(run())
 
@@ -706,7 +930,9 @@ def test_window_api_status_acquire_release_and_cancel(home, tmp_path):
             status = await (await client.get("/api/window", headers=headers)).json()
             assert status["caps"] == {"sweep": 1, "targeted": 0}
             assert status["max_wait"] == 30 * 60
-            assert status["reminder_interval"] == 3 * 60
+            assert status["reminder_interval"] == 30 * 60
+            assert status["reminder_schedule"] == [1800.0, 3600.0, 7200.0,
+                                                   14400.0, 18000.0]
 
             acquired = await (
                 await client.post(
