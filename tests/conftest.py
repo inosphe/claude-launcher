@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+import _bd_template
 import _collect_only_args
 import _no_disk_sync
 from claude_launcher import config, harnesses, provider_presets, pytest_venv, test_tiers, test_window
@@ -195,6 +196,10 @@ def pytest_sessionstart(session):
     if os.environ.get("PYTEST_XDIST_WORKER"):
         return
     _session_started = time.monotonic()
+    # Run directories on /dev/shm whose pytest is gone (killed, crashed):
+    # memory, so they are reclaimed here, never another live run's
+    # (tests/_bd_template.py, claunch-jkpmf).
+    _bd_template.reclaim_stale()
     stranger = pytest_venv.foreign_interpreter(
         session.config.rootpath, sys.prefix, sys.executable
     )
@@ -269,8 +274,23 @@ def _release_test_window() -> None:
         os.environ.pop(test_window.WINDOW_WORKERS_ENV, None)
 
 
+def _finish_bd_boards(config) -> None:
+    """Give the run's /dev/shm directory back (tests/_bd_template.py)."""
+    # The base temp as it was made, not ``getbasetemp()``: a run that made
+    # none made no board either, and asking would create one.
+    basetemp = getattr(getattr(config, "_tmp_path_factory", None),
+                       "_basetemp", None)
+    if basetemp is None:
+        return
+    try:
+        _bd_template.finish_run(basetemp)
+    except OSError:
+        pass
+
+
 def pytest_sessionfinish(session, exitstatus):
     if not os.environ.get("PYTEST_XDIST_WORKER"):
+        _finish_bd_boards(session.config)
         test_window.apply_verdict(session, _test_window_grant)
         _report_to_the_window(session, exitstatus)
     _release_test_window()

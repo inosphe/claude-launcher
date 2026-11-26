@@ -225,8 +225,11 @@ def _rig_template(tmp_path_factory):
     # the server directory, and with a gate basetemp
     # (``C:/t/<session>c<MMDDHHMMSS>/popen-gwN``) the test-name segment pushed
     # the ref lock to 278 characters on Windows, where git refuses it.
-    tmp_path = tmp_path_factory.mktemp("d")
-    pristine = tmp_path_factory.mktemp("p")
+    # On ``/dev/shm`` where ``tests/_bd_template.py`` puts boards
+    # (claunch-jkpmf); off Linux these are the two ``mktemp`` as before.
+    from _bd_template import board_dir, release
+    tmp_path = board_dir(tmp_path_factory, "d")
+    pristine = board_dir(tmp_path_factory, "p")
 
     home = tmp_path / "home"
     shared = home / ".beads" / "shared-server"
@@ -244,6 +247,8 @@ def _rig_template(tmp_path_factory):
         yield tmp_path, pristine, rig
     finally:
         reaper.close()
+        release(tmp_path)
+        release(pristine)
 
 
 @pytest.fixture

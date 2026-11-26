@@ -58,10 +58,35 @@ back to waiting instead of taking a live lock. Before this, a worker killed
 mid-build (xdist ``--max-worker-restart``, a timeout kill) left every other
 worker waiting the full ``WAIT_SECONDS``.
 
+**On /dev/shm** (claunch-jkpmf). The template, the copies and the homes of
+the modules that run their own shared server (test_beads_board_migrate,
+test_beads_dolt_backup_restore) go to ``/dev/shm/claunch-test-<session or
+uid>-<hash of the run's base temp root>/`` when ``shm_usable`` allows it:
+Linux (WSL included), ``/dev/shm`` a writable directory with at least
+``SHM_MIN_FREE`` free, and ``CLAUNCH_TEST_BD_SHM`` not ``0``. Anywhere else
+-- Windows, macOS, no or a full ``/dev/shm`` -- every path is what it was
+before. Measured on this machine (claunch-jkpmf FOUND m1): a board is about
+2.1 MB, ``bd init`` 7.7 to 10.2 s on disk and 3.9 to 5.3 s on /dev/shm, and
+the six modules above took a median 14.9 s less with their base temp there.
+bd and Dolt have no setting that skips the disk sync (FOUND m2), so a
+memory file system is the remedy, and Windows has none without a RAM disk.
+
+The run's directory carries an ``owner`` record (the pid and start time of
+the pytest that owns the run -- an xdist worker's parent) and is made with
+the same atomic rename as the lock. It is memory, so it does not wait for
+pytest's base temp rotation: the owning pytest removes it at session finish
+(``finish_run``, from ``conftest.pytest_sessionfinish``), a test gives its
+own board back when it ends (``release``), and a run directory whose owner
+no longer runs -- a killed pytest -- is removed by the next run's
+``reclaim_stale``. A directory whose owner still runs is never removed, and
+one without a readable owner record is left alone. The path is outside the
+home, and every bd the template starts has ``BEADS_DIR`` pinned anyway.
+
 Do not write to the template itself: every caller gets a copy.
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
@@ -277,11 +302,162 @@ def _publish(staging: Path, ready: Path, seconds: float = RENAME_SECONDS
             time.sleep(0.5)
 
 
+# --------------------------------------------------------------------------- #
+# Where the boards live (claunch-jkpmf)
+# --------------------------------------------------------------------------- #
+SHM = Path("/dev/shm")
+SHM_ENV = "CLAUNCH_TEST_BD_SHM"
+SHM_PREFIX = "claunch-test-"
+SHM_MIN_FREE = 1 << 30  # bytes free on /dev/shm before a run may use it
+_OFF = ("0", "false", "no", "off")
+
+
+def shm_usable(platform: str | None = None, environ=None, shm: Path = SHM,
+               min_free: int = SHM_MIN_FREE) -> str | None:
+    """Why the boards may NOT go to ``shm``, or None when they may.
+
+    Linux only (WSL is Linux here); elsewhere -- Windows, macOS -- the boards
+    stay where they always were. ``CLAUNCH_TEST_BD_SHM=0`` turns it off."""
+    platform = sys.platform if platform is None else platform
+    environ = os.environ if environ is None else environ
+    if not platform.startswith("linux"):
+        return f"platform {platform}"
+    if str(environ.get(SHM_ENV, "")).strip().lower() in _OFF:
+        return f"{SHM_ENV}={environ.get(SHM_ENV)}"
+    if not shm.is_dir():
+        return f"{shm} is not a directory"
+    if not os.access(shm, os.W_OK | os.X_OK):
+        return f"{shm} is not writable"
+    try:
+        st = os.statvfs(shm)
+    except OSError as exc:
+        return f"statvfs {shm}: {exc}"
+    free = st.f_bavail * st.f_frsize
+    if free < min_free:
+        return f"{shm} has {free} bytes free (< {min_free})"
+    return None
+
+
+def _owner_pid() -> int:
+    """The process the run's directory belongs to: the pytest that started
+    the run. An xdist worker's parent is that process."""
+    return os.getppid() if os.environ.get("PYTEST_XDIST_WORKER") else os.getpid()
+
+
+def _run_name(root: Path) -> str:
+    import hashlib
+    who = os.environ.get("CLAUNCH_SESSION") or f"uid{os.getuid()}"
+    who = "".join(c if c.isalnum() or c in "-_." else "_" for c in who)[:40]
+    key = hashlib.sha1(str(root.resolve()).encode()).hexdigest()[:12]
+    return f"{SHM_PREFIX}{who}-{key}"
+
+
+def run_dir(root: Path, shm: Path = SHM) -> Path:
+    """The run's directory on ``shm`` for the run whose base temp root is
+    ``root``, made (with its owner record) when it does not exist yet. Every
+    xdist worker of one run derives the same name from the same root."""
+    target = shm / _run_name(root)
+    if target.is_dir():
+        return target
+    pid = _owner_pid()
+    mine = shm / f".{target.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    mine.mkdir(mode=0o700)
+    (mine / "owner").write_text(
+        json.dumps({"pid": pid, "start": _proc_start(pid), "root": str(root)}),
+        encoding="utf-8")
+    try:
+        mine.rename(target)
+    except OSError:  # another worker made it first
+        shutil.rmtree(mine, ignore_errors=True)
+    return target
+
+
+def reclaim_stale(shm: Path = SHM) -> list[Path]:
+    """Remove the run directories whose owner no longer runs. A directory
+    whose owner record cannot be read is left alone: it may be one being
+    made right now, or someone else's."""
+    gone = []
+    try:
+        entries = list(shm.iterdir())
+    except OSError:
+        return gone
+    for d in entries:
+        if not d.name.startswith(SHM_PREFIX) or not d.is_dir():
+            continue
+        try:
+            owner = json.loads((d / "owner").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if _owner_alive(owner):
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+        if not d.exists():
+            gone.append(d)
+    return gone
+
+
+@functools.lru_cache(maxsize=None)
+def _shm_reason() -> str | None:
+    """``shm_usable()`` once per process, so one run does not put half its
+    boards on ``/dev/shm`` and half on disk when the free space moves."""
+    return shm_usable()
+
+
+def on_shm() -> bool:
+    """Whether this process puts its boards on ``/dev/shm``."""
+    return _shm_reason() is None
+
+
+def board_root(tmp_path_factory) -> Path:
+    """Where this run's boards go: its directory on ``/dev/shm`` when
+    ``shm_usable`` allows it, the run's base temp root otherwise."""
+    root = _root(tmp_path_factory)
+    return run_dir(root) if on_shm() else root
+
+
+def board_dir(tmp_path_factory, name: str, fallback: Path | None = None
+              ) -> Path:
+    """A new, empty directory for one board (or one bd home) of a test.
+
+    On ``/dev/shm`` it is a fresh directory under the run's; elsewhere it is
+    what the caller used before -- ``fallback`` when given (a test's
+    ``tmp_path / ...``), else ``tmp_path_factory.mktemp(name)`` -- so off
+    Linux nothing about the path changes."""
+    if on_shm():
+        import tempfile
+        return Path(tempfile.mkdtemp(prefix=f"{name}-",
+                                     dir=run_dir(_root(tmp_path_factory))))
+    if fallback is not None:
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+    return tmp_path_factory.mktemp(name)
+
+
+def release(path: Path, shm: Path = SHM) -> None:
+    """Remove ``path`` when it is under a run directory on ``shm`` (memory,
+    not disk: a test gives its board back when it ends). Anywhere else
+    pytest's base temp rotation removes it, as before."""
+    try:
+        rel = Path(path).resolve().relative_to(shm.resolve())
+    except (OSError, ValueError):
+        return
+    if rel.parts and rel.parts[0].startswith(SHM_PREFIX) and len(rel.parts) > 1:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def finish_run(basetemp: Path, shm: Path = SHM) -> None:
+    """Remove the run's directory on ``shm`` (the pytest process that owns
+    the run calls this at session finish; ``basetemp`` is its base temp)."""
+    target = shm / _run_name(basetemp)
+    if target.is_dir():
+        shutil.rmtree(target, ignore_errors=True)
+
+
 def template(tmp_path_factory) -> Path:
     """The run's initialized board. Built by whichever worker asks first."""
     if shutil.which("bd") is None:
         pytest.skip("bd is not installed on this machine")
-    root = _root(tmp_path_factory)
+    root = board_root(tmp_path_factory)
     try:
         return _obtain(root)
     except (RuntimeError, TimeoutError) as exc:

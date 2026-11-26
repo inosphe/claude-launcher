@@ -217,23 +217,28 @@ def _built_bd_board(tmp_path_factory):
     """``_bd_board`` built once per module: ``bd init`` alone is ~19 s on this
     machine, and both real-board tests below only read the board. Each test
     gets its own copy (``bd_board``), so neither sees what the other did."""
-    from _bd_template import copy_board
+    from _bd_template import board_dir, copy_board
 
     # The board starts as a copy of the run's one initialized board
     # (``tests/_bd_template.py``); only the rows are this module's.
-    path = copy_board(tmp_path_factory, tmp_path_factory.mktemp("bd-board-template"))
+    path = copy_board(tmp_path_factory,
+                      board_dir(tmp_path_factory, "bd-board-template"))
     return path, _bd_board(path)
 
 
 @pytest.fixture
-def bd_board(_built_bd_board, tmp_path):
-    """A copy of the module's board in ``tmp_path / "board"`` and its ids.
+def bd_board(_built_bd_board, tmp_path, tmp_path_factory):
+    """A copy of the module's board in ``tmp_path / "board"`` (on
+    ``/dev/shm`` where ``tests/_bd_template.py`` puts boards) and its ids.
     A copied board is a board of its own: measured, an issue created in the
     copy is not in the original, and nothing in ``.beads`` names the path."""
+    from _bd_template import board_dir, release
+
     src, ids = _built_bd_board
-    dest = tmp_path / "board"
-    shutil.copytree(src, dest)
-    return dest, ids
+    dest = board_dir(tmp_path_factory, "board", fallback=tmp_path / "board")
+    shutil.copytree(src, dest, dirs_exist_ok=True)
+    yield dest, ids
+    release(dest)
 
 
 @needs_bd

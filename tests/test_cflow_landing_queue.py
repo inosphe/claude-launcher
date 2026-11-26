@@ -996,10 +996,11 @@ def test_nothing_in_review_reads_as_nothing_on_a_board_without_a_policy(
 
     if shutil.which(cli_beads.BINARY) is None:
         pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
-    from _bd_template import copy_board
+    from _bd_template import board_dir, copy_board
 
     # A copy of the run's one board that ``bd init --prefix t`` made in a
     # fresh git repository (``tests/_bd_template.py``): init is 20 to 50 s.
-    repo = copy_board(tmp_path_factory, tmp_path / "board")
+    repo = copy_board(tmp_path_factory, board_dir(
+        tmp_path_factory, "board", fallback=tmp_path / "board"))
     assert not (repo / ".beads" / cli_beads.POLICY_NAME).exists()
     assert landing.in_review_of(str(repo), "w1") == []
