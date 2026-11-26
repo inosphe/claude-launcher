@@ -599,7 +599,9 @@ async def _serve(
     cflow2_clock = None
     if cflow2_clock_mod.enabled():
         cflow2_clock = cflow2_clock_mod.Cflow2Clock(
-            manager, poll=cflow2_clock_mod.poll_from(), mesh=mesh_manager
+            manager, poll=cflow2_clock_mod.poll_from(), mesh=mesh_manager,
+            # the re-nudge records outlive a restart (claunch-trh9f.5)
+            renudge_store=paths.daemon_dir() / cflow2_clock_mod.RENUDGE_STORE,
         )
         cflow2_clock.start()
         # A session's side runs end with it (docs/cflow-v2.md 2.9).
@@ -684,7 +686,7 @@ async def _serve(
         blank=manager.resumed_blank,
         # Idle at the shutdown but writing shortly before it: a restart may
         # have killed the background command its agent was waiting on.
-        recent=resume.recent_idle(manager.resumed_idle),
+        recent=resume.recent_idle(manager.resumed_idle, work=manager.resumed_idle_work),
         # Operator sessions hear of every restart, whatever they were doing
         # (claunch-gi7g4): their runs park on purpose, so neither list above
         # reaches them.
@@ -739,7 +741,7 @@ async def _serve(
             manager,
             result.busy,
             blank=result.blank,
-            recent=resume.recent_idle(result.idle),
+            recent=resume.recent_idle(result.idle, work=result.idle_work),
             operators=resume.operator_sessions(
                 [*result.busy, *result.idle, *result.blank],
                 operators=app.get("operators_v2"),

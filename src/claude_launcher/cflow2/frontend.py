@@ -235,6 +235,9 @@ TASK_KEYS = (
     # a step's own layout reference (cflow2/layouts.py); overrides the
     # workflow's while that node is live
     "layout",
+    # a standing intake task ("no event: end the turn and wait for input"):
+    # the daemon never re-nudges its driver for it (claunch-trh9f.5)
+    "standby",
 )
 #: ``$data.inputs`` is the run's start inputs (docs 2.6): written by the start
 #: request and, for an input declared ``set_by: [agent]``, once by the driver
@@ -1018,6 +1021,16 @@ def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line:
     calls = _calls(ctx, tfile, name, raw, tline)
     if calls:
         node.props["calls"] = calls
+    standby = raw.get("standby")
+    if standby is not None:
+        if not isinstance(standby, bool):
+            raise ctx.err(tfile, _key_line(raw, "standby", tline),
+                          f"task {name!r}: standby must be true or false")
+        if standby:
+            # A standing intake task: waiting on it is waiting for events,
+            # so the daemon's re-nudge and an idle session's resume do not
+            # count it as the run waiting on its driver (claunch-trh9f.5).
+            node.props["standby"] = True
     fork_calls = raw.get("fork_calls")
     if fork_calls is not None:
         if not isinstance(fork_calls, bool):
