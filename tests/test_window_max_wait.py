@@ -163,3 +163,60 @@ def test_the_cli_waits_default_to_the_ceiling():
     assert acquire.wait == test_window.DEFAULT_WAIT
     run = parser.parse_args(["window", "run", "--", "true"])
     assert run.wait == test_window.DEFAULT_WAIT
+
+
+def test_the_client_read_timeout_outlasts_a_5400s_wait():
+    """The HTTP read limit is the wait + 5 s, so a 5400 s long-poll is not cut
+    by the client before the daemon answers it."""
+    sent = []
+
+    class _Client:
+        def post(self, path, body, timeout):
+            sent.append((path, body["wait"], timeout))
+            return {"granted": False, "timeout": True}
+
+    body = {"wait": test_window.DEFAULT_WAIT}
+    answer, _ = test_window._post_acquire(_Client(), body, test_window.DEFAULT_WAIT,
+                                          real_time.monotonic())
+    assert answer["timeout"]
+    assert sent == [("/api/window/acquire", 5400.0, 5405.0)]
+
+
+RID = "0123456789ab"
+
+
+def test_a_long_poll_past_1800s_still_notices_its_client_and_rejoins(tmp_path, monkeypatch):
+    """Past the old ceiling the connection check still runs: a client gone at
+    3000 s is detached with its place kept, and its rejoin keeps the deadline
+    of the first request (5400 s from the start), not a new one."""
+    clock = _Clock()
+    clock.install(monkeypatch)
+    monkeypatch.setattr(window_mod, "GONE_POLL", 0.05)
+
+    async def run():
+        w = _make(tmp_path)
+        assert (await w.acquire("sweep", session="a", pid=os.getpid()))["granted"]
+        left = {"gone": False}
+        waiter = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=test_window.DEFAULT_WAIT,
+            bound=True, request_id=RID, gone=lambda: left["gone"]))
+        await _until(lambda: _queued_sessions(w) == ["b"])
+        deadline = w._queued(RID)["wait_deadline"]
+
+        clock.offset = 3000.0
+        await asyncio.sleep(0.2)
+        assert not waiter.done()
+        left["gone"] = True
+        assert await asyncio.wait_for(waiter, 5) == {"granted": False, "disconnected": True}
+        assert w._queued(RID)["detached_at"]
+
+        back = asyncio.create_task(w.acquire(
+            "sweep", session="b", pid=os.getpid(), wait=test_window.DEFAULT_WAIT,
+            bound=True, request_id=RID))
+        await _until(lambda: "detached_at" not in w._queued(RID))
+        assert w._queued(RID)["wait_deadline"] == pytest.approx(deadline)
+        clock.offset = 5400.0 + 5.0
+        ended = await asyncio.wait_for(back, 10)
+        assert ended["granted"] is False and ended["timeout"] is True
+
+    asyncio.run(run())
