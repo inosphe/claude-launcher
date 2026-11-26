@@ -406,6 +406,16 @@ def _adoption_line(*, source: str, adopted: list) -> str:
     )
 
 
+def _merge_check_line(*, source: str, result: dict) -> str:
+    """The pre-merge reading of a self-merge, for the target's block: the
+    copy merged with nobody pressing, so this is where its commits, a branch
+    it changed and the checkout's uncommitted changes are told."""
+    return (
+        f"merge check ({source} merged on its own, no press): "
+        + " / ".join(result.get("lines") or [])
+    )
+
+
 def _kept_line(*, source: str, kept: list, why: str) -> str:
     """The line for children the merge could not move (claunch-dsqhp).
 
@@ -751,6 +761,22 @@ class Handoffs:
                 "was delivered and the session is kept. Say in your terminal "
                 "that the work is done and wait for that block."
             )
+        # A self-merge has no press and so no popup (claunch-fnu6g.5, plan
+        # G0 d-self): the pre-merge reading rides the block to the target
+        # instead, and the answer, and the completion goes on either way.
+        self_merged = (
+            src is not None and getattr(src.sdef, "quick_fork_of", None)
+            and may_self_merge(src.sdef) and source not in self.pending
+        )
+        merge_check = None
+        if self_merged:
+            from . import fork_merge_check
+            try:
+                merge_check = await asyncio.to_thread(fork_merge_check.check, src.sdef)
+            except Exception as exc:  # the reading is a report, never a gate
+                log.warning("handoff: merge check for %r failed: %s", source, exc)
+                merge_check = {"checked": False, "reason": f"검사 실패: {exc}", "findings": False}
+            merge_check["lines"] = fork_merge_check.summary_lines(merge_check)
         row = self.pending.get(source) or {}
         # The pending request fills in what the completion left unsaid — its
         # target only when the completion did not name a different kind: a
@@ -800,6 +826,9 @@ class Handoffs:
                 text=body, marker=marker, forked_at=_forked_at_of(manager, source),
                 origin=settled.get("origin", ""),
             )
+        if merge_check is not None:
+            block = _with_adoption_note(
+                block, _merge_check_line(source=source, result=merge_check))
         if adopted:
             block = _with_adoption_note(
                 block, _adoption_line(source=source, adopted=adopted))
@@ -884,6 +913,7 @@ class Handoffs:
             **settled, "marker": marker, "delivered": True, "ended": ended,
             "adopted": moved,
             **({"not_adopted": kept, "not_adopted_why": kept_why} if kept else {}),
+            **({"merge_check": merge_check} if merge_check is not None else {}),
             "completed_at": _utcnow(),
         }
 

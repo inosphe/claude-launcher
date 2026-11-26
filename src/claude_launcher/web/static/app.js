@@ -23513,11 +23513,48 @@ async function quickForkSession(name, task, options, view = {}) {
   return info;
 }
 
+/* The pre-merge reading of a quick-fork (GET /merge-check,
+   daemon/fork_merge_check.py) and, when it found anything or could not
+   check, a separate popup that only confirms or cancels. Nothing found:
+   true without a popup. The daemon writes the lines; this only shows them. */
+async function confirmForkMerge(name) {
+  let info = null;
+  let failed = "";
+  try {
+    const resp = await api(`/api/sessions/${encodeURIComponent(name)}/merge-check`);
+    info = await resp.json().catch(() => ({}));
+    if (!resp.ok) failed = info.error || `HTTP ${resp.status}`;
+  } catch (err) {
+    failed = err && err.message ? err.message : "request failed";
+  }
+  let lines;
+  if (failed) lines = [`검사 실패: ${failed}`];
+  else if (!info.checked || info.findings) lines = info.lines || [];
+  else return true;
+  const body = lines.map((l) => `• ${l}`).join("\n") +
+    (info && info.head ? `\n\n검사한 HEAD: ${String(info.head).slice(0, 12)}` : "");
+  return !!(await showModal({
+    title: `Merge ${name}: 머지 전 확인`,
+    body,
+    actions: [
+      { label: "취소", value: null },
+      { label: "확인하고 계속", value: true, danger: true },
+    ],
+  }));
+}
+
 /* The operator's press: ask the source for its wrap-up (merge) or its
    handoff (to `to`). A press on a session already asked is "stop now". */
 async function requestHandoff(name, to, kind) {
   if (!name) return null;
   const rec = sessionsCache.find((s) => s.name === name) || {};
+  // A quick-fork's merge, first press and second alike, reads the shared
+  // checkout first (claunch-fnu6g.5): asked again on every press, since the
+  // second one ends the copy at once and the first press's reading may be
+  // stale by then.
+  if (rec.quick_fork_of && !to && (!kind || kind === "merge")) {
+    if (!(await confirmForkMerge(name))) return null;
+  }
   if (rec.handoff) {
     // second press: end it without the report, the plain way
     return killSession(name);
