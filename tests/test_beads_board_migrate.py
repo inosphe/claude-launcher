@@ -1487,20 +1487,25 @@ def test_the_exclude_path_comes_from_git_not_from_the_cwd(tmp_path):
     info/exclude`` answers ``<main>/.git/info/exclude``, so the snapshot and
     the restore must both take the path from git. An assumed
     ``<cwd>/.git/info/exclude`` would snapshot one file and restore another.
+
+    The answer is an absolute path of this platform: ``/main/...`` has no
+    drive on Windows, so ``repo_state`` would join it onto the cwd
+    (claunch-5xqhd.3.4.2.1.2.1).
     """
     seen = []
+    common = str(tmp_path / "main" / ".git" / "info" / "exclude")
 
     def runner(argv, cwd, **kw):
         if "rev-parse" in argv and "--git-path" in argv:
             seen.append(argv)
-            return 0, "/main/.git/info/exclude\n", ""
+            return 0, common + "\n", ""
         if "rev-parse" in argv:
             return 0, "a" * 40 + "\n", ""
         return 1, "", ""
 
-    state = mig.repo_state(str(tmp_path), runner=runner)
+    state = mig.repo_state(str(tmp_path / "linked"), runner=runner)
     assert state is not None
-    assert state.exclude_path == "/main/.git/info/exclude"
+    assert state.exclude_path == common
     assert any("--git-path" in a for a in seen)
 
 
