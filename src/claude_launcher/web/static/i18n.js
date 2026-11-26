@@ -1127,9 +1127,113 @@
       en: "Largest group of merges one sweep covers; a group this large closes at once. Raising it means fewer sweeps (less test-window time) but a failed sweep implicates more merges, and the failed batch has to be split (claunch delayed-sweep unbatch) to find the merge. 0 turns batching off: every merge is swept alone. Range 0-100.",
       ko: "스윕 한 번이 다루는 머지 그룹의 최대 크기입니다. 그룹이 이 크기에 도달하면 즉시 닫힙니다. 값을 올리면 스윕 횟수가 줄지만(테스트 창 사용 시간 감소) 실패한 스윕에 연루되는 머지가 늘어나고, 원인 머지를 찾으려면 실패한 배치를 분할해야 합니다(claunch delayed-sweep unbatch). 0이면 배치를 끕니다: 모든 머지를 각각 따로 스윕합니다. 범위 0-100.",
     },
+    "settings.testOutputDirCard.a-intro": {
+      en: "Microsoft's recommendation: put the root on a trusted Dev Drive (ReFS). There Defender scans files asynchronously (performance mode) instead of being switched off.",
+      ko: "Microsoft 권장 방식입니다. 루트를 신뢰할 수 있는 Dev Drive(ReFS)에 두면 Defender가 검사를 끄지 않고, 파일 검사를 비동기로 실행합니다(성능 모드).",
+    },
+    "settings.testOutputDirCard.a-notes": {
+      en: "Notes: performance mode applies only to a volume created as a Dev Drive — a plain ReFS volume does not get it. An existing volume cannot be converted without formatting (formatting erases it). C: cannot be a Dev Drive. Requires Windows 11 (build 10.0.22621.2338 or later). Putting the repository checkout and worktrees on the Dev Drive as well applies the same to git operations.",
+      ko: "참고: 성능 모드는 Dev Drive로 만든 볼륨에만 적용되며, 일반 ReFS 볼륨에는 적용되지 않습니다. 기존 볼륨은 포맷 없이 Dev Drive로 바꿀 수 없습니다(포맷하면 내용이 지워집니다). C:는 Dev Drive가 될 수 없습니다. Windows 11(빌드 10.0.22621.2338 이상)이 필요합니다. 저장소 체크아웃과 워크트리도 Dev Drive에 두면 git 작업에도 같은 효과가 적용됩니다.",
+    },
+    "settings.testOutputDirCard.a-step-perf": {
+      en: "3. Check performance mode (Get-MpPreference reports PerformanceModeStatus 1 when enabled, 0 when disabled):",
+      ko: "3. 성능 모드 확인(Get-MpPreference는 켜져 있으면 PerformanceModeStatus 1, 꺼져 있으면 0을 표시합니다):",
+    },
+    "settings.testOutputDirCard.a-step-perf-set": {
+      en: "   Turn it on (administrator PowerShell). The same switch is in Windows Security → Virus & threat protection → Manage settings → Dev Drive protection:",
+      ko: "   켜기(관리자 PowerShell). 같은 설정이 Windows 보안 → 바이러스 및 위협 방지 → 설정 관리 → Dev Drive 보호에 있습니다:",
+    },
+    "settings.testOutputDirCard.a-step-query": {
+      en: "1. Check the volume — whether it is a Dev Drive, whether it is trusted, and the attached filters (WdFilter staying attached is normal):",
+      ko: "1. 볼륨 확인 — Dev Drive인지, 신뢰 지정이 되어 있는지, 연결된 필터(WdFilter가 남아 있는 것은 정상)를 봅니다:",
+    },
+    "settings.testOutputDirCard.a-step-root": {
+      en: "5. Point the root at the Dev Drive: the field above, or daemon.test_output_dir in ~/.claude-launcher/.claunch.yaml. Keep the path short (Windows 260-character path limit):",
+      ko: "5. 루트를 Dev Drive로 지정합니다: 위 입력란 또는 ~/.claude-launcher/.claunch.yaml의 daemon.test_output_dir. 경로는 짧게 둡니다(Windows 경로 260자 제한):",
+    },
+    "settings.testOutputDirCard.a-step-rtp": {
+      en: "4. Performance mode needs real-time protection on:",
+      ko: "4. 성능 모드는 실시간 보호가 켜져 있어야 동작합니다:",
+    },
+    "settings.testOutputDirCard.a-step-trust": {
+      en: "2. Mark it trusted (administrator prompt):",
+      ko: "2. 신뢰 지정(관리자 권한 프롬프트):",
+    },
+    "settings.testOutputDirCard.a-title": {
+      en: "A. Recommended: Dev Drive + Defender performance mode",
+      ko: "A. 권장: Dev Drive + Defender 성능 모드",
+    },
+    "settings.testOutputDirCard.applies": {
+      en: "Saving applies to the next test run and to sessions started after it, with no daemon restart. A session already running keeps the $CLAUNCH_TEST_DIR it was started with. Nothing under the old root is moved or deleted, and the reaper looks only under the current root, so what is left under the old root stays there until removed by hand.",
+      ko: "저장하면 다음 테스트 실행과 그 뒤에 시작하는 세션에 적용되며 데몬 재기동은 필요하지 않습니다. 이미 실행 중인 세션은 시작할 때 받은 $CLAUNCH_TEST_DIR를 그대로 씁니다. 이전 루트 아래의 내용은 옮기거나 지우지 않으며, 회수기는 현재 루트만 보므로 이전 루트에 남은 것은 손으로 지울 때까지 남습니다.",
+    },
+    "settings.testOutputDirCard.b-add": {
+      en: "Add (administrator PowerShell):",
+      ko: "추가(관리자 PowerShell):",
+    },
+    "settings.testOutputDirCard.b-get": {
+      en: "Check:",
+      ko: "확인:",
+    },
+    "settings.testOutputDirCard.b-intro": {
+      en: "Use this when a Dev Drive is not available. Files under {path} are then not scanned at all. Adding an exclusion needs administrator rights and may be blocked by your organization's policy.",
+      ko: "Dev Drive를 쓸 수 없을 때 사용합니다. 제외하면 {path} 아래 파일은 검사를 받지 않습니다. 제외 추가에는 관리자 권한이 필요하며, 조직 정책으로 막혀 있을 수 있습니다.",
+    },
+    "settings.testOutputDirCard.b-remove": {
+      en: "Remove:",
+      ko: "해제:",
+    },
+    "settings.testOutputDirCard.b-title": {
+      en: "B. Fallback: exclude the root from Defender scanning",
+      ko: "B. 대안: 루트를 Defender 검사에서 제외",
+    },
+    "settings.testOutputDirCard.copied": {
+      en: "Copied",
+      ko: "복사됨",
+    },
+    "settings.testOutputDirCard.copy": {
+      en: "Copy",
+      ko: "복사",
+    },
+    "settings.testOutputDirCard.copy-failed": {
+      en: "Copy failed — select the text",
+      ko: "복사 실패 — 텍스트를 직접 선택하십시오",
+    },
+    "settings.testOutputDirCard.devdrive-no": {
+      en: "Drive {drive} is not a Dev Drive.",
+      ko: "드라이브 {drive}는 Dev Drive가 아닙니다.",
+    },
+    "settings.testOutputDirCard.devdrive-trusted": {
+      en: "Drive {drive} is a trusted Dev Drive.",
+      ko: "드라이브 {drive}는 신뢰할 수 있는 Dev Drive입니다.",
+    },
+    "settings.testOutputDirCard.devdrive-unknown": {
+      en: "Whether drive {drive} is a Dev Drive could not be determined — run the query below yourself.",
+      ko: "드라이브 {drive}가 Dev Drive인지 확인하지 못했습니다(확인 불가). 아래 조회 명령을 직접 실행하십시오.",
+    },
+    "settings.testOutputDirCard.docs": {
+      en: "Microsoft documentation:",
+      ko: "Microsoft 문서:",
+    },
+    "settings.testOutputDirCard.placeholder": {
+      en: "empty = the built-in default root",
+      ko: "비우면 기본 루트",
+    },
+    "settings.testOutputDirCard.restore-default": {
+      en: "Restore default",
+      ko: "기본값으로",
+    },
     "settings.testOutputDirCard.root-every-session-s": {
-      en: "Root every session's test outputs are written under: pytest's basetemp and $CLAUNCH_TEST_DIR (<root>/<session>, reaped when the session ends). Same setting as daemon.test_output_dir in ~/.claude-launcher/.claunch.yaml — shown read-only here; edit the file to change it.",
-      ko: "모든 세션의 테스트 산출물이 기록되는 루트입니다: pytest의 basetemp와 $CLAUNCH_TEST_DIR(<root>/<session>, 세션이 끝나면 회수됨). ~/.claude-launcher/.claunch.yaml의 daemon.test_output_dir와 같은 설정이며, 여기서는 읽기 전용으로 표시됩니다. 바꾸려면 파일을 편집하십시오.",
+      en: "Root every session's test outputs are written under: pytest's basetemp and $CLAUNCH_TEST_DIR (<root>/<session>, reaped when the session ends). Same setting as daemon.test_output_dir in ~/.claude-launcher/.claunch.yaml; an absolute path, or one relative to the launcher home.",
+      ko: "모든 세션의 테스트 산출물이 기록되는 루트입니다: pytest의 basetemp와 $CLAUNCH_TEST_DIR(<root>/<session>, 세션이 끝나면 회수됨). ~/.claude-launcher/.claunch.yaml의 daemon.test_output_dir와 같은 설정입니다. 절대 경로나 런처 홈 기준 상대 경로를 씁니다.",
+    },
+    "settings.testOutputDirCard.save": {
+      en: "Save",
+      ko: "저장",
+    },
+    "settings.testOutputDirCard.win-summary": {
+      en: "Windows: reduce Microsoft Defender's cost on this root (the daemon runs none of these commands)",
+      ko: "Windows: 이 루트에서 Microsoft Defender 검사 부담 줄이기(데몬은 아래 명령을 실행하지 않습니다)",
     },
     "settings.vscodePanel.command-note": {
       en: "a code-server executable to run instead of the installed one",

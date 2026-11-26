@@ -14518,6 +14518,14 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
 .board-dump-diff th:first-child, .board-dump-diff td:first-child { width: 8em; }
 .board-dump-list summary { cursor: pointer; }
 
+/* Test output directory card, Windows guidance (claunch-gb7db). */
+.testout-windows {margin-top: 8px;}
+.testout-cmd {display: flex; align-items: flex-start; gap: 6px; margin: 4px 0;}
+.testout-cmd pre {flex: 1; min-width: 0; margin: 0; overflow-x: auto; white-space: pre;}
+.testout-devdrive-trusted {color: var(--life-running);}
+.testout-devdrive-no {color: var(--life-hold);}
+.testout-docs a {margin-right: 12px;}
+
 /* ---- The same header, mounted again (a canvas tile) ----
    A canvas tile mounts a second copy of the header, and that copy
    carries `data-sh="term-x"` instead of the ids (an id may appear once

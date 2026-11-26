@@ -1408,6 +1408,7 @@ def build_app(
     r.add_get("/api/pty-host-setting", h_pty_host_setting_get)
     r.add_put("/api/pty-host-setting", h_pty_host_setting_set)
     r.add_get("/api/test-output-dir", h_test_output_dir)
+    r.add_put("/api/test-output-dir", h_test_output_dir_save)
     r.add_get("/api/planner-token", h_planner_token)
     r.add_put("/api/planner-token", h_planner_token_save)
     r.add_delete("/api/planner-token", h_planner_token_clear)
@@ -6599,24 +6600,133 @@ def _test_output_dir_state() -> dict:
     """``daemon.test_output_dir`` as saved and the root it resolves to now."""
     from .. import pytest_basetemp
 
+    from .. import testout_guide
+
     configured = store.daemon_config().get("test_output_dir")
+    resolved = str(pytest_basetemp.root())
+    on_windows = testout_guide.windows()
     return {
         "configured": configured if isinstance(configured, str) else "",
-        "resolved": str(pytest_basetemp.root()),
+        "resolved": resolved,
+        "platform": "windows" if on_windows else "posix",
+        # claunch-gb7db: the Defender / Dev Drive guidance, Windows only. The
+        # fsutil query in it is read-only; nothing here changes a setting.
+        "windows": testout_guide.windows_block(resolved) if on_windows else None,
     }
 
 
 async def h_test_output_dir(request: web.Request) -> web.Response:
     """``daemon.test_output_dir`` (claunch-pyv3d.1), read-only on purpose.
 
-    Answers the saved setting ("" when unset) and the root it resolves to
-    now: the built-in per-platform default when empty, the launcher home
-    plus the value when relative. There is deliberately no PUT — the
-    operator edits ``~/.claude-launcher/.claunch.yaml``."""
+    Answers the saved setting ("" when unset), the root it resolves to
+    now (the built-in per-platform default when empty, the launcher home
+    plus the value when relative), the daemon's ``platform`` and, on a
+    Windows daemon, ``windows``: the Defender / Dev Drive commands for that
+    root and whether its drive is a trusted Dev Drive (claunch-gb7db,
+    ``testout_guide``). PUT changes the setting (claunch-gb7db.1)."""
     try:
-        return json_response(_test_output_dir_state())
+        # A thread: on Windows the state runs ``fsutil devdrv query``.
+        return json_response(await asyncio.to_thread(_test_output_dir_state))
     except store.StoreError as exc:
         return json_error(500, str(exc))
+
+
+#: Longest ``daemon.test_output_dir`` the Settings card saves. Windows caps a
+#: path at 260 characters and the root is spent twice against it (see
+#: ``pytest_basetemp``), so a root anywhere near the cap breaks the tests.
+TEST_OUTPUT_DIR_MAX = 240
+
+
+def _git_checkout_holding(path: Path) -> Optional[Path]:
+    """The nearest directory at or above ``path`` that holds a ``.git`` entry
+    (a directory in a checkout, a file in a linked worktree), or None."""
+    for candidate in (path, *path.parents):
+        with contextlib.suppress(OSError):
+            if (candidate / ".git").exists():
+                return candidate
+    return None
+
+
+def _check_test_output_dir(value: str) -> Optional[str]:
+    """Why ``value`` cannot be saved as ``daemon.test_output_dir``, or None.
+
+    Empty is fine (the built-in default). Otherwise the value must be one
+    line of printable text no longer than :data:`TEST_OUTPUT_DIR_MAX`, the
+    root it resolves to must not sit inside a git checkout or worktree (the
+    accident ``pytest_basetemp`` exists to prevent), and it must be a
+    writable directory or one that can be created. Creating it is the check; a directory created only to be
+    refused is removed again, and nothing else is touched -- the old root
+    and anything under it stay as they are (claunch-gb7db.1).
+    """
+    from .. import pytest_basetemp
+
+    if not value:
+        return None
+    if len(value) > TEST_OUTPUT_DIR_MAX:
+        return f"the path is {len(value)} characters; at most {TEST_OUTPUT_DIR_MAX}"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return "the path contains a line break or a control character"
+    target = pytest_basetemp.resolve(value)
+    checkout = _git_checkout_holding(target)
+    if checkout is not None:
+        return (f"{target} is inside the git checkout {checkout}; test outputs "
+                "there land in a tree under test (claunch-wt12o.5)")
+    if target.exists():
+        if not target.is_dir():
+            return f"{target} exists and is not a directory"
+        if not os.access(target, os.W_OK | os.X_OK):
+            return f"{target} is not writable"
+        return None
+    missing = []
+    probe = target
+    while not probe.exists():
+        missing.append(probe)
+        if probe.parent == probe:
+            break
+        probe = probe.parent
+    try:
+        target.mkdir(parents=True)
+    except OSError as exc:
+        for made in missing:  # deepest first
+            with contextlib.suppress(OSError):
+                made.rmdir()
+        return f"cannot create {target}: {exc.strerror or exc}"
+    return None
+
+
+async def h_test_output_dir_save(request: web.Request) -> web.Response:
+    """Save ``daemon.test_output_dir`` (body ``{"configured": "..."}``) from
+    the Settings card (claunch-gb7db.1); ``""`` restores the default root.
+
+    Dashboard only, like the planner token: the root's per-session
+    directories are reaped when each session ends, so an agent session
+    must not be able to point the root somewhere else. A refused value is
+    400 and nothing is written. The setting is read live -- the next test
+    run, sweep and new session use the new root; a running session keeps
+    the ``$CLAUNCH_TEST_DIR`` it was started with; no daemon restart. The
+    old root's contents are neither moved nor deleted, and the basetemp
+    reaper reads the root live, so what stays under the old root is no
+    longer reaped. Answers the GET state."""
+    if request.get(actors.AUTH_VIA_KEY) != actors.AUTH_COOKIE:
+        return json_error(
+            403, "daemon.test_output_dir is changed from this daemon's dashboard "
+                 "(Settings) only; a token-authenticated request (a shell or an "
+                 "agent session) cannot change it")
+    body = await _json_body(request)
+    value = body.get("configured") if isinstance(body, dict) else None
+    if not isinstance(value, str):
+        return json_error(400, "configured must be a string")
+    value = value.strip()
+    why = await asyncio.to_thread(_check_test_output_dir, value)
+    if why:
+        return json_error(400, why)
+    try:
+        store.set_daemon_field("test_output_dir", value or None)
+        state = await asyncio.to_thread(_test_output_dir_state)
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+    log.info("daemon.test_output_dir set to %r (root %s)", value, state["resolved"])
+    return json_response(state)
 
 
 def _planner_token_state() -> dict:
