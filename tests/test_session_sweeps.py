@@ -469,9 +469,13 @@ def test_stop_runner_kills_a_group_that_ignores_sigterm(home, monkeypatch):
             time.sleep(0.02)
         assert not _alive(tree_pid), "the tree survived the SIGKILL"
     finally:
-        if runner.poll() is None:
-            runner.kill()
-            runner.wait()
+        # Kill the whole group: runner.kill() alone leaves the tree, which
+        # ignores SIGTERM and would sleep out its 120 s after a failure.
+        try:
+            os.killpg(runner.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        runner.wait()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
