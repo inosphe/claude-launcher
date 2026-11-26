@@ -1024,6 +1024,17 @@
     msg.append(meta);
     if (m.reply_to) msg.append(quoteOf(m, thread));
     if (m.body) msg.append(body(node("div", "thh-body"), m.body, thread && thread.id));
+    // An embedded message (claunch-8aw16.10): the same card the pane draws,
+    // from the same module -- one renderer for both screens. Here the card's
+    // anchor is the whole click: its address opens the thread (and the message)
+    // in this page, so the pane's follow-the-reference branch stays out of it.
+    if (m.embed_cards && m.embed_cards.length && typeof pane().embedCards === "function") {
+      const cards = pane().embedCards(m.embed_cards, (thread && thread.id) || m.thread);
+      if (typeof cards.addEventListener === "function") {
+        cards.addEventListener("click", (e) => { if (typeof e.stopPropagation === "function") e.stopPropagation(); });
+      }
+      msg.append(cards);
+    }
     // An agent's ask (thread_ask, claunch-etw0s): the card shows the answer
     // state, and while the ask waits it carries the same answer controls the
     // pane's bubble has (claunch-6djkn.2 -- the reader answers where the card
