@@ -17,8 +17,22 @@ Fields (all optional in the file; a missing one takes its default):
     cpu_multiplier      > 0 and <= 16
     budget              {total, sweep_width, targeted_width}, each >= 1 or null
                         (null = derived, ``worker_policy.resolve_budget``)
-    daemons             {<name>: {remote_edit: bool, ...}} -- changed locally only
+    daemons             {<name>: {remote_edit: bool, ...}} -- changed locally only.
+                        The worker process keeps each daemon's connection here
+                        too (``url`` or ``relay``, ``worker_id``,
+                        ``enroll_secret``, ``token``, ``status``; see
+                        ``worker_process``); :func:`public` hides the secrets.
+    name                the worker's name on the daemons (1-64 of
+                        [A-Za-z0-9._-]); null: the host name
+    workspaces          {<name>: {path, clone_url?, remote?, setup?, python?}} -- the
+                        local checkout a lease of that workspace runs in
     last_change         {by: <daemon name> | "local", at: ISO-8601 UTC} | null
+
+Every writer -- the CLI, the settings page and ``claunch worker run`` -- is a
+separate process doing load, change, save. :func:`update` does that under a
+lock on ``config.lock`` and reads the file again inside it, so one writer
+never saves over a field another one has just written (a page save erasing
+the token the worker process received a moment before).
 
 A remote request is ``{"daemon": <name>, "set": {<field>: <value>}}`` (the
 protocol adds a ``change_id`` the worker echoes back; it plays no part here).
@@ -36,11 +50,17 @@ Rejections are ``{"code", "field", "detail"}`` objects (docs/test-worker-pool.md
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
+import logging
+import os
+import re
+import socket
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from . import atomic, config
 from . import worker_policy as wp
@@ -52,6 +72,13 @@ POLICY_FIELDS = (
 )
 BUDGET_FIELDS = ("total", "sweep_width", "targeted_width")
 MAX_MULTIPLIER = 16.0
+#: Keys of a daemon entry that are secrets: never shown, never sent.
+SECRET_KEYS = ("token", "enroll_secret")
+NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+#: How long a writer waits for another process's write before giving up.
+LOCK_TIMEOUT = 10.0
+
+log = logging.getLogger(__name__)
 
 
 class ConfigError(ValueError):
@@ -79,6 +106,8 @@ def defaults() -> Dict[str, Any]:
         "cpu_multiplier": wp.DEFAULT_CPU_MULTIPLIER,
         "budget": {"total": None, "sweep_width": None, "targeted_width": None},
         "daemons": {},
+        "workspaces": {},
+        "name": None,
         "last_change": None,
     }
 
@@ -130,6 +159,30 @@ def validate_field(name: str, value: Any) -> Any:
     raise ValueError(f"unknown field {name!r}")
 
 
+def validate_workspace(name: str, entry: Any) -> Dict[str, Any]:
+    """A workspace entry: ``path`` (required), ``clone_url``, ``setup`` (the
+    command list that prepares a checkout's test environment) and ``python``
+    (the interpreter to run pytest with instead of the checkout's venv)."""
+    if not isinstance(entry, dict):
+        raise ValueError(f"workspaces.{name}: expected an object")
+    path_ = entry.get("path")
+    if not isinstance(path_, str) or not path_.strip():
+        raise ValueError(f"workspaces.{name}.path: a directory is required")
+    out: Dict[str, Any] = {"path": path_}
+    for key in ("clone_url", "python", "remote"):
+        if entry.get(key) is not None:
+            if not isinstance(entry[key], str) or not entry[key].strip():
+                raise ValueError(f"workspaces.{name}.{key}: expected text")
+            out[key] = entry[key]
+    if entry.get("setup") is not None:
+        setup = entry["setup"]
+        if (not isinstance(setup, list) or not setup
+                or not all(isinstance(a, str) and a for a in setup)):
+            raise ValueError(f"workspaces.{name}.setup: expected a non-empty list of strings")
+        out["setup"] = list(setup)
+    return out
+
+
 # ------------------------------------------------------- load and save
 
 
@@ -159,6 +212,18 @@ def normalize(raw: Any) -> Dict[str, Any]:
         entry = dict(entry)
         entry["remote_edit"] = bool(entry.get("remote_edit", True))
         out["daemons"][str(dname)] = entry
+    if raw.get("name") is not None:
+        if not isinstance(raw["name"], str) or not NAME_RE.match(raw["name"]):
+            raise ConfigError("name: 1-64 of [A-Za-z0-9._-]")
+        out["name"] = raw["name"]
+    workspaces = raw.get("workspaces") or {}
+    if not isinstance(workspaces, dict):
+        raise ConfigError("workspaces: expected an object")
+    for wname, entry in workspaces.items():
+        try:
+            out["workspaces"][str(wname)] = validate_workspace(str(wname), entry)
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
     last = raw.get("last_change")
     if isinstance(last, dict) and last.get("by") and last.get("at"):
         out["last_change"] = {"by": str(last["by"]), "at": str(last["at"])}
@@ -181,12 +246,106 @@ def load(file: Optional[Path] = None) -> Dict[str, Any]:
 
 
 def save(cfg: Dict[str, Any], file: Optional[Path] = None) -> Path:
+    """Write ``cfg``. The file holds worker tokens, so on POSIX it is
+    readable by its owner only. A read-modify-write goes through
+    :func:`update` instead."""
     file = file or path()
     data = json.dumps(normalize(cfg), indent=2, ensure_ascii=False) + "\n"
     with atomic.scratch(file) as tmp:
         tmp.write_text(data, encoding="utf-8")
+        if os.name != "nt":
+            os.chmod(tmp, 0o600)
         atomic.replace(tmp, file)
     return file
+
+
+def lock_path(file: Optional[Path] = None) -> Path:
+    file = file or path()
+    return file.with_name(file.name.rsplit(".", 1)[0] + ".lock")
+
+
+@contextlib.contextmanager
+def locked(file: Optional[Path] = None, *, timeout: float = LOCK_TIMEOUT) -> Iterator[None]:
+    """Hold the settings lock (``config.lock`` beside the file) against
+    other processes: ``fcntl.flock`` on POSIX, ``msvcrt.locking`` on
+    Windows. ConfigError when another process holds it for ``timeout``
+    seconds: a lost update is worse than a refused one."""
+    lock = lock_path(file)
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            import msvcrt  # type: ignore[import-not-found]
+        except ImportError:
+            msvcrt = None  # type: ignore[assignment]
+        if msvcrt is not None:
+            def take() -> None:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+
+            def drop() -> None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            def take() -> None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            def drop() -> None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                take()
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise ConfigError(f"{lock} is held by another process") from None
+                time.sleep(0.05)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                drop()
+    finally:
+        os.close(fd)
+
+
+def update(change: Callable[[Dict[str, Any]], Optional[Dict[str, Any]]],
+           file: Optional[Path] = None) -> Dict[str, Any]:
+    """Read the file under the lock, apply ``change`` and save what it
+    returns (``None``: nothing to save). Returns the config now in force.
+    ``change`` sees the file as it is at this moment, not as the caller
+    read it earlier, so a field another process wrote in between stays."""
+    with locked(file):
+        cfg = load(file)
+        new = change(copy.deepcopy(cfg))
+        if new is None:
+            return cfg
+        save(new, file)
+        return normalize(new)
+
+
+def public(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """``cfg`` without its secrets: the daemon entries' token and enroll
+    secret and a relay's backend token become ``"set"`` (or are absent)."""
+    out = copy.deepcopy(cfg)
+    for entry in out.get("daemons", {}).values():
+        for key in SECRET_KEYS:
+            if entry.get(key):
+                entry[key] = "set"
+        relay = entry.get("relay")
+        if isinstance(relay, dict) and relay.get("token"):
+            relay["token"] = "set"
+    return out
+
+
+def worker_name(cfg: Dict[str, Any]) -> str:
+    """The configured name, else the host name made fit for the protocol."""
+    if cfg.get("name"):
+        return cfg["name"]
+    host = re.sub(r"[^A-Za-z0-9._-]", "-", socket.gethostname() or "worker")[:64]
+    return host or "worker"
 
 
 def to_policy(cfg: Dict[str, Any]) -> wp.Policy:

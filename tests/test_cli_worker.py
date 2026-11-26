@@ -45,3 +45,93 @@ def test_cli_show_names_the_missing_idle_signal_on_linux(capsys):
         pytest.skip("platform has an input signal")
     _, out, _ = run(capsys, "config")
     assert "no input-idle signal" in out
+
+
+# ---- connections and workspaces (claunch-i5bqz.2) ------------------------- #
+
+def test_cli_add_list_and_remove_a_lan_daemon(capsys):
+    assert run(capsys, "add-daemon", "http://10.0.0.5:8765/")[0] == 0
+    cfg = wc.load()
+    assert cfg["daemons"]["10.0.0.5-8765"] == {"url": "http://10.0.0.5:8765", "remote_edit": True}
+    # A second add of the same key is refused unless --replace.
+    rc, _, err = run(capsys, "add-daemon", "http://10.0.0.5:8765")
+    assert rc == 2 and "already" in err
+    assert run(capsys, "add-daemon", "http://10.0.0.5:8765", "--replace")[0] == 0
+    rc, out, _ = run(capsys, "daemons", "--json")
+    data = json.loads(out)
+    assert data["running"] is False and data["daemons"][0]["name"] == "10.0.0.5-8765"
+    assert run(capsys, "remove-daemon", "10.0.0.5-8765")[0] == 0
+    assert wc.load()["daemons"] == {}
+    assert run(capsys, "remove-daemon", "10.0.0.5-8765")[0] == 2
+
+
+def test_cli_add_a_relay_daemon_and_keep_its_token_out_of_listings(capsys):
+    rc, _, _ = run(capsys, "add-daemon", "--relay", "wss://relay.example/", "--relay-token", "s3cret",
+                   "--backend", "office-pc")
+    assert rc == 0
+    entry = wc.load()["daemons"]["office-pc"]
+    assert entry["relay"] == {"url": "wss://relay.example/", "token": "s3cret", "backend": "office-pc"}
+    for argv in (("daemons", "--json"), ("config", "--json"), ("daemons",)):
+        assert "s3cret" not in run(capsys, *argv)[1]
+
+
+@pytest.mark.parametrize("argv", [
+    (),                                                 # neither URL nor relay
+    ("ftp://x",),                                       # not http
+    ("--relay", "wss://r/"),                            # relay without token/backend
+    ("http://h:1", "--relay", "wss://r/", "--relay-token", "t", "--backend", "b"),  # both
+    ("http://h:1", "--name", "bad name"),               # name outside the protocol's set
+])
+def test_cli_add_daemon_refuses_bad_input(capsys, argv):
+    assert run(capsys, "add-daemon", *argv)[0] == 2
+    assert wc.load()["daemons"] == {}
+
+
+def test_cli_workspace_add_list_remove(capsys, tmp_path):
+    import subprocess
+
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "init", "-q", str(clone)], check=True)
+    rc, _, _ = run(capsys, "workspace", "add", "claunch", str(clone),
+                   "--setup", "uv sync --extra test", "--python", sys.executable)
+    assert rc == 0
+    entry = wc.load()["workspaces"]["claunch"]
+    assert entry["path"] == str(clone.resolve())
+    assert entry["setup"] == ["uv", "sync", "--extra", "test"] and entry["python"] == sys.executable
+    assert json.loads(run(capsys, "workspace", "list", "--json")[1])["claunch"]["path"]
+    assert run(capsys, "workspace", "remove", "claunch")[0] == 0
+    assert run(capsys, "workspace", "remove", "claunch")[0] == 2
+    # A path that is missing, or is not a git clone, is refused.
+    assert run(capsys, "workspace", "add", "x", str(tmp_path / "nope"))[0] == 2
+    (tmp_path / "plain").mkdir()
+    assert run(capsys, "workspace", "add", "x", str(tmp_path / "plain"))[0] == 2
+    assert wc.load()["workspaces"] == {}
+
+
+def test_cli_workspace_add_clones_when_asked(capsys, tmp_path):
+    import subprocess
+
+    src = tmp_path / "src"
+    subprocess.run(["git", "init", "-q", str(src)], check=True)
+    subprocess.run(["git", "-C", str(src), "-c", "user.email=t@x", "-c", "user.name=t",
+                    "commit", "-q", "--allow-empty", "-m", "i"], check=True)
+    dest = tmp_path / "dest"
+    assert run(capsys, "workspace", "add", "w", str(dest), "--clone", str(src))[0] == 0
+    assert (dest / ".git").exists()
+    assert wc.load()["workspaces"]["w"]["clone_url"] == str(src)
+
+
+def test_cli_show_uses_the_running_workers_status(capsys):
+    import os
+    import time
+
+    from claude_launcher import worker_status
+
+    worker_status.write({"pid": os.getpid(), "written_at": time.time(), "interval": 15,
+                         "worker": "w9", "active_workers": 2,
+                         "decision": {"accept": False, "code": "budget_full",
+                                      "reason": "budget full: 2 of 2 workers in use",
+                                      "input_idle_signal": False, "running_leases": "finish"},
+                         "daemons": {}, "leases": []})
+    rc, out, _ = run(capsys, "config")
+    assert rc == 0 and "budget full" in out and "worker run:" in out

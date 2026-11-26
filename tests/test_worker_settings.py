@@ -151,3 +151,56 @@ def test_remote_edit_toggle_rejects_bad_input_and_foreign_requests(server):
     assert call(base, "/api/daemons/d1", method="PUT", body={"remote_edit": True},
                 headers={"Host": "evil.example"})[0] == 403
     assert wc.load()["daemons"]["d1"]["remote_edit"] is False
+
+
+# ---- claunch-i5bqz.2 / .7 ---------------------------------------------------- #
+
+def test_a_broken_settings_file_on_the_daemon_toggle_is_a_json_500(server):
+    """claunch-i5bqz.7: PUT /api/daemons/<name> answered with a dropped
+    connection when the file could not be read."""
+    base, _ = server
+    wc.path().parent.mkdir(parents=True, exist_ok=True)
+    wc.path().write_text("{nope", encoding="utf-8")
+    status, body = call(base, "/api/daemons/d1", method="PUT", body={"remote_edit": True})
+    assert status == 500
+    assert json.loads(body)["errors"]
+    assert wc.path().read_text(encoding="utf-8") == "{nope"
+
+
+def test_state_never_carries_daemon_secrets(server):
+    base, _ = server
+    cfg = wc.load()
+    cfg["daemons"]["d1"] = {"url": "http://h:1", "token": "tok-123", "enroll_secret": "sec-456"}
+    wc.save(cfg)
+    _, body = call(base, "/api/state")
+    assert b"tok-123" not in body and b"sec-456" not in body
+    assert json.loads(body)["config"]["daemons"]["d1"]["token"] == "set"
+
+
+def test_state_shows_the_running_workers_decision_when_it_is_fresh():
+    running = {"pid": 1, "written_at": 0, "active_workers": 2,
+               "budget": {"total": 2, "sweep_width": 2, "targeted_width": 1},
+               "decision": {"accept": False, "code": "budget_full", "reason": "budget full",
+                            "input_idle_signal": True, "running_leases": "finish"},
+               "daemons": {"d1": {"status": "approved"}}, "leases": [{"lease_id": "l-1"}]}
+    view = ws.State(measure=fake_reading(), status=lambda: running).view()
+    assert view["decision"]["code"] == "budget_full"
+    assert view["worker"]["running"] is True and view["worker"]["active_workers"] == 2
+    alone = ws.State(measure=fake_reading(), status=lambda: None).view()
+    assert alone["worker"] == {"running": False}
+    assert alone["decision"]["code"] != "budget_full"
+
+
+def test_two_writers_through_the_page_and_the_worker_keep_both_fields(server):
+    """The page's save goes through the settings lock and re-reads the file,
+    so a token the worker process saved meanwhile stays."""
+    base, _ = server
+    cfg = wc.load()
+    cfg["daemons"]["d1"] = {"url": "http://h:1", "remote_edit": True}
+    wc.save(cfg)
+    call(base, "/api/state")
+    wc.update(lambda c: (c["daemons"]["d1"].update(token="t-9") or c))
+    status, _ = call(base, "/api/config", method="PUT", body={"mode": "dedicated"})
+    assert status == 200
+    after = wc.load()
+    assert after["mode"] == "dedicated" and after["daemons"]["d1"]["token"] == "t-9"

@@ -406,6 +406,12 @@ request) -> (새 config, 거절 사유 목록)`이 한다(claunch-i5bqz.3).
 - 데몬은 다음 heartbeat 응답의 `config_change`로 요청
   `{"change_id", "daemon": <이 데몬 이름>, "set"}`을 싣는다. worker 쪽 요청 형식
   `{"daemon", "set"}`(.3 CONTRACT)과 같고 `change_id`가 더해진다.
+- worker는 `config_change.daemon` 값 대신 그 요청이 도착한 연결의 설정 키
+  (`daemons[<키>]`, `claunch worker add-daemon --name`)를 데몬 이름으로 써서
+  `apply_remote_change`를 부른다(claunch-i5bqz.2 결정 d2). 인증된 연결이 출처의
+  근거이고, worker는 데몬이 스스로 부르는 이름(relay 이름 또는 hostname)을 모른다.
+  그래서 `last_change.by`에는 worker 쪽 설정 키가 기록된다. 두 이름을 같게 두려면
+  `add-daemon --name`에 데몬의 이름을 준다.
 
 ### 5.3 적용 결과 보고
 
@@ -576,3 +582,94 @@ change:  pending -> applied | rejected | superseded
 
 `pool_enabled` true(기본값)라도 승인된 worker가 없으면 window queue는 지금과 같이
 로컬에서 돈다(`tests/test_pool_scheduler.py`가 고정한다).
+
+## 11. worker 프로세스 (`claunch worker`, claunch-i5bqz.2)
+
+구현은 `worker_process.py`(연결·budget·순번·상태 파일), `worker_lease.py`(lease
+실행), `worker_transport.py`(LAN·relay), `worker_usage.py`(자기 부하),
+`worker_status.py`(상태 파일), `test_exec.py`(borrow와 공유하는 실행부)다.
+
+### 11.1 설정
+
+`<런처 홈>/worker/config.json`(5.1)에 다음이 더해진다.
+
+| 필드 | 뜻 |
+|---|---|
+| `name` | 등록 이름(2.2 `name`). 없으면 hostname |
+| `daemons[<키>].url` | LAN 주소 (`claunch worker add-daemon <url>`) |
+| `daemons[<키>].relay` | `{url, token, backend}`: relay 주소, relay의 backend 토큰, 데몬의 backend 이름 |
+| `daemons[<키>].worker_id`·`enroll_secret`·`token`·`status` | 등록 상태(worker가 쓴다) |
+| `workspaces[<이름>]` | `{path, clone_url?, remote?, setup?, python?}`: 워크스페이스 이름 → 로컬 clone |
+
+- 파일에 토큰이 있으므로 POSIX에서 0600으로 쓴다. 설정 페이지와 `worker config
+  --json`은 `token`·`enroll_secret`·relay `token`을 `"set"`으로 가린다.
+- 쓰는 프로세스(CLI, 설정 페이지, `worker run`)는 모두 `worker_config.update`를
+  지난다: `config.lock`의 프로세스 간 잠금(POSIX `flock`, Windows
+  `msvcrt.locking`) 안에서 파일을 다시 읽고 바꾼 뒤 저장한다.
+- `worker run`은 판정할 때마다 파일의 mtime·크기를 보고 바뀌었으면 다시 읽는다.
+  정책 변경은 실행 중인 lease를 멈추지 않는다(새 lease만 거절).
+
+### 11.2 연결과 순번
+
+- 데몬마다 연결 태스크 하나가 등록(2.2) → 승인 대기(2.3, `interval`마다) →
+  heartbeat(3)를 돈다. heartbeat는 lease 실행 중에도, budget이 찼거나 정책이
+  거절하는 동안에도 계속된다.
+- lease 루프 하나가 승인된 데몬에 차례로 묻는다(round robin, 결정 d1). 승인된
+  데몬이 하나면 `wait` 25, 여럿이면 데몬마다 `worker_process.SHORT_WAIT`(2)초다.
+  방금 물은 데몬은 차례의 맨 뒤로 간다.
+- 묻기 전에 `worker_policy.evaluate(policy, reading, active_workers=<사용 중 폭의
+  합>)`를 부른다. `reading.own_cpu_pct`·`own_mem_mb`는 실행 중 lease 프로세스
+  트리의 사용량이다(`worker_usage`, 머신 전체 대비 %). 거절이면 lease를 묻지 않는다.
+- lease의 폭은 `sweep`·`shard`가 `budget.sweep_width`, `targeted`가
+  `budget.targeted_width`다. 남은 budget이 담을 수 있는 종류만 `kinds`로 보내고,
+  담을 수 있는 것이 없으면 묻지 않는다.
+- 데몬에 `DISCONNECT_AFTER`(60)초 동안 닿지 못하면 그 데몬의 lease 실행을 멈춘다
+  (데몬은 `pool_lease_timeout` 뒤 이미 회수했다).
+- `401`(토큰 불일치)이면 다시 등록하고, `403`(revoked)·`rejected`면 그 데몬을 멈춘다.
+  승인됐는데 토큰을 잃었으면 다시 등록한다(2.3).
+
+### 11.3 lease 실행
+
+1. `fetching`: 워크스페이스 clone의 `remote`(기본 `origin`)에서 `ref`를, 없으면
+   SHA를 fetch한다.
+2. `checkout`: `<런처 홈>/worker/runs/<lease_id>/checkout`에 detached worktree를
+   만들고 tree hash를 비교한다.
+3. `setup`: 워크스페이스의 `setup`, 없으면 `uv sync`(`test` extra가 있으면
+   `--extra test`). `uv.lock`이 없는 프로젝트도 같다.
+4. `testing`: `python -m pytest <args> [@argsfile] --basetemp=… --junit-xml=…`.
+   `files`는 체크아웃 밖 `args.txt`에 한 줄씩 쓴다. 환경은 borrow의
+   `suite_env`(격리된 런처 홈, window 클래스와 폭 = lease 폭)다.
+5. `reporting`: 결과(4.4). `outcome`은 exit 0 `passed`, 1 `failed`, 그 밖
+   `error`, 시간 초과 `timeout`.
+6. 체크아웃, 작업 디렉터리, 그 lease의 pytest basetemp(`pool-<lease_id>w`)를
+   지운다(성공·실패·취소 모두).
+
+반납(4.5)과 오류 결과의 구분:
+
+| 상황 | 처리 |
+|---|---|
+| 워크스페이스가 이 worker에 없음, clone이 아님 | release |
+| SHA를 fetch하지 못함 | release `commit not available: …` |
+| tree hash 불일치 | release `tree mismatch: …` |
+| 인자·`files`가 거절됨, setup 실패, 인터프리터 없음 | result `outcome: error` |
+| heartbeat `cancel`·진행 보고 `cancel`/`410` | 프로세스 트리를 종료하고 결과를 보내지 않는다 |
+| `worker run` 종료 | 실행 중 lease를 멈추고 release |
+| 같은 데몬이 이 worker가 `RELEASE_COOLDOWN`(300 s) 안에 반납한 job을 다시 줌 | fetch 없이 바로 release `this worker released this job a moment ago …` |
+
+쿨다운은 claunch-i5bqz.8 이전 데몬과의 호환용이다. 그 데몬은 반납된 job을 큐 맨 앞에
+되돌리고 반납한 worker를 제외하지 않아, 그 job을 받을 수 있는 worker가 하나뿐이면 같은
+worker가 곧바로 다시 받는다. worker는 `(데몬 키, job_id)`를 기억해 두고 쿨다운 동안에는
+fetch·체크아웃 없이 반납만 한다. 반납 간격은 lease 루프의 대기(`IDLE_PAUSE` 2 s)다.
+.8 이후 데몬은 반납한 worker를 `exclude_workers`로 빼므로(10.3) 이 경로가 실행되지 않는다.
+
+프로세스 트리 종료는 `test_exec.kill_tree`다: POSIX는 세션 그룹 SIGKILL, Windows는
+`taskkill /T /F /PID` 뒤 `proc.kill()`. borrow의 `_kill`은 바꾸지 않았다.
+
+### 11.4 상태 파일
+
+`worker run`은 heartbeat마다 `<런처 홈>/worker/status.json`에 `pid`, `written_at`,
+`interval`, `decision`, `active_workers`, `budget`, `daemons`(키별 상태·오류),
+`leases`(id·데몬·종류·phase·폭)를 쓴다. heartbeat의 `policy_state`·`leases`와 같은
+값이다. 설정 페이지와 `claunch worker config`는 이 파일이 `interval`의 3배 안에
+쓰였고 그 pid가 살아 있으면 그 판정을 표시하고, 아니면 「worker run이 실행 중이
+아니다」를 표시하고 스스로 판정한다. 종료할 때 자기 파일을 지운다.

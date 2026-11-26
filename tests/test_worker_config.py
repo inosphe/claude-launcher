@@ -153,3 +153,114 @@ def test_to_policy_carries_every_field():
     cfg = wc.normalize({"mode": "dedicated", "cpu_count": 3, "budget": {"total": 2}})
     p = wc.to_policy(cfg)
     assert (p.mode, p.cpu_count, p.budget.total) == ("dedicated", 3, 2)
+
+
+# ---- concurrent writers, secrets, workspaces (claunch-i5bqz.2) ------------- #
+
+def test_update_keeps_a_field_another_writer_saved_in_between(tmp_path):
+    f = tmp_path / "config.json"
+    wc.save(wc.defaults(), f)
+    stale = wc.load(f)  # a caller read the file earlier...
+    # ...another process writes a daemon token meanwhile...
+    cfg = wc.load(f)
+    cfg["daemons"]["d1"] = {"url": "http://h:1", "token": "t1", "remote_edit": True}
+    wc.save(cfg, f)
+    # ...and the first caller changes the mode through update, not save(stale).
+    assert stale["daemons"] == {}
+    wc.update(lambda c: {**c, "mode": "dedicated"}, f)
+    after = wc.load(f)
+    assert after["mode"] == "dedicated" and after["daemons"]["d1"]["token"] == "t1"
+
+
+def test_update_returning_none_writes_nothing(tmp_path):
+    f = tmp_path / "config.json"
+    assert wc.update(lambda c: None, f) == wc.defaults()
+    assert not f.exists()
+
+
+_WRITER = """
+import sys
+from claude_launcher import worker_config as wc
+f, who, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
+from pathlib import Path
+for i in range(n):
+    def change(cfg, i=i):
+        cfg["daemons"].setdefault(who, {"url": "http://h:1"})["count"] = i + 1
+        return cfg
+    wc.update(change, Path(f))
+"""
+
+
+def test_two_processes_writing_at_once_lose_nothing(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    f = tmp_path / "config.json"
+    env = dict(os.environ)
+    src = str(Path(wc.__file__).resolve().parents[1])
+    env["PYTHONPATH"] = os.pathsep.join([src] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
+    procs = [subprocess.Popen([sys.executable, "-c", _WRITER, str(f), who, "40"], env=env)
+             for who in ("a", "b", "c")]
+    assert [p.wait(60) for p in procs] == [0, 0, 0]
+    daemons = wc.load(f)["daemons"]
+    assert {k: v["count"] for k, v in daemons.items()} == {"a": 40, "b": 40, "c": 40}
+
+
+def test_a_held_lock_times_out_as_a_config_error(tmp_path):
+    f = tmp_path / "config.json"
+    with wc.locked(f):
+        import threading
+
+        errors = []
+
+        def other():
+            try:
+                with wc.locked(f, timeout=0.3):
+                    pass
+            except wc.ConfigError as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=other)
+        t.start()
+        t.join(10)
+    assert errors
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="POSIX file modes")
+def test_the_file_holding_tokens_is_private(tmp_path):
+    f = tmp_path / "config.json"
+    wc.save(wc.defaults(), f)
+    assert f.stat().st_mode & 0o777 == 0o600
+
+
+def test_public_hides_secrets():
+    cfg = wc.defaults()
+    cfg["daemons"]["d1"] = {"url": "http://h:1", "token": "TOKEN-1", "enroll_secret": "SECRET-2"}
+    cfg["daemons"]["d2"] = {"relay": {"url": "wss://r/", "token": "RELAY-3", "backend": "b"}}
+    out = json.dumps(wc.public(cfg))
+    assert "TOKEN-1" not in out and "SECRET-2" not in out and "RELAY-3" not in out
+    assert wc.public(cfg)["daemons"]["d1"]["token"] == "set"
+    assert cfg["daemons"]["d1"]["token"] == "TOKEN-1"  # the input is untouched
+
+
+def test_workspaces_and_name_are_validated(tmp_path):
+    f = tmp_path / "config.json"
+    f.write_text(json.dumps({"name": "box-1", "workspaces": {
+        "claunch": {"path": "/src/claunch", "setup": ["uv", "sync"], "remote": "up", "junk": 1}}}))
+    cfg = wc.load(f)
+    assert cfg["name"] == "box-1"
+    assert cfg["workspaces"]["claunch"] == {"path": "/src/claunch", "setup": ["uv", "sync"], "remote": "up"}
+    for bad in ({"name": "has space"}, {"workspaces": {"w": {}}},
+                {"workspaces": {"w": {"path": "/x", "setup": []}}},
+                {"workspaces": {"w": {"path": "/x", "python": 3}}}):
+        f.write_text(json.dumps(bad))
+        with pytest.raises(wc.ConfigError):
+            wc.load(f)
+
+
+def test_worker_name_falls_back_to_a_protocol_safe_host_name(monkeypatch):
+    monkeypatch.setattr(wc.socket, "gethostname", lambda: "my host!")
+    assert wc.worker_name(wc.defaults()) == "my-host-"
+    assert wc.worker_name({**wc.defaults(), "name": "n1"}) == "n1"

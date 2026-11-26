@@ -1,0 +1,387 @@
+"""Running one lease on the test worker (docs/test-worker-pool.md section 4).
+
+A lease names a workspace, a commit and the tree hash the daemon expects. The
+worker runs it in a throwaway checkout of its own local clone of that
+workspace:
+
+    fetching   the commit from the clone's remote (``ref``, then the SHA)
+    checkout   a detached worktree under <launcher home>/worker/runs/<lease>,
+               its tree hash compared with the lease's
+    setup      the workspace's setup command (default ``uv sync``, with
+               ``--extra test`` when the project declares that extra)
+    testing    pytest with a junit report, in an isolated launcher home; the
+               job's ``files`` go in an argsfile outside the checkout
+    reporting  the result posted back
+
+and the checkout is removed whatever happened. The run pieces are the
+borrower's (``test_exec``).
+
+What goes back:
+
+* a lease this worker cannot take on -- the workspace is not set up here, the
+  commit cannot be fetched, the tree differs -- is released with the reason,
+  so the job returns to the queue for a worker that can;
+* a lease whose environment fails (the setup command, no interpreter, a
+  refused argument) is answered ``outcome: error``;
+* otherwise ``passed``, ``failed``, ``error`` (pytest's own errors, exit
+  codes above 1) or ``timeout``.
+
+A cancel (the daemon answered ``cancel``, or the daemon stayed unreachable
+past the lease's lifetime) stops the run where it is, kills the process tree
+and sends nothing: the daemon has already given the job back.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import platform as platform_mod
+import shutil
+import time
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, List, Optional
+
+from . import config, pytest_basetemp, test_exec, test_window
+
+log = logging.getLogger(__name__)
+
+KINDS = ("sweep", "shard", "targeted")
+
+
+def runs_root() -> Path:
+    return config.launcher_home() / "worker" / "runs"
+
+
+def window_class(kind: str) -> str:
+    """The window class a lease's suite runs as (the conftest reads it)."""
+    return test_window.SWEEP if kind in ("sweep", "shard") else test_window.TARGETED
+
+
+def default_setup(checkout: Path) -> Optional[List[str]]:
+    """The borrower's ``uv sync`` rule, and the same command for a uv
+    project without a committed ``uv.lock`` (this repository has none)."""
+    command = test_exec.setup_command(checkout)
+    if command is not None:
+        return command
+    if not (checkout / "pyproject.toml").exists():
+        return None
+    try:
+        import tomllib
+    except ImportError:  # Python < 3.11
+        return ["uv", "sync"]
+    try:
+        doc = tomllib.loads((checkout / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ["uv", "sync"]
+    extras = (doc.get("project") or {}).get("optional-dependencies") or {}
+    return ["uv", "sync", "--extra", "test"] if "test" in extras else ["uv", "sync"]
+
+
+def write_argsfile(path: Path, files: List[str]) -> Path:
+    """One test path per line, the form ``pytest @file`` reads."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(f"{f}\n" for f in files), encoding="utf-8")
+    return path
+
+
+def check_files(files: Any) -> Optional[str]:
+    """Why the job's ``files`` cannot be run, or None. Each must be a path
+    inside the checkout (no absolute path, no ``..``)."""
+    if files is None:
+        return None
+    if not isinstance(files, list) or not all(isinstance(f, str) and f for f in files):
+        return "files must be a list of paths"
+    for f in files:
+        if test_exec._escapes(f.split("::", 1)[0]):
+            return f"file {f!r} is outside the checkout"
+    return None
+
+
+def junit_counts(text: Optional[str]) -> Optional[Dict[str, int]]:
+    """``{passed, failed, skipped, errors}`` from a junit report."""
+    if not text:
+        return None
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return None
+    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
+    total = failed = errors = skipped = 0
+    for suite in suites:
+        try:
+            total += int(suite.get("tests") or 0)
+            failed += int(suite.get("failures") or 0)
+            errors += int(suite.get("errors") or 0)
+            skipped += int(suite.get("skipped") or 0)
+        except ValueError:
+            return None
+    return {"passed": max(0, total - failed - errors - skipped), "failed": failed,
+            "skipped": skipped, "errors": errors}
+
+
+def outcome_of(exit_code: int) -> str:
+    return "passed" if exit_code == 0 else "failed" if exit_code == 1 else "error"
+
+
+class Release(Exception):
+    """This worker gives the lease back: the job goes to another worker."""
+
+
+class Refuse(Exception):
+    """The lease cannot run anywhere as given: answered ``outcome: error``."""
+
+
+class LeaseRun:
+    """One lease from start to cleanup.
+
+    ``post(path, body)`` is the daemon call (``worker_process`` binds the
+    connection and the worker token); it returns ``(status, body)`` and
+    raises ``worker_transport.Unreachable``. ``workspace`` is the worker's
+    entry for the job's workspace (None when it has none). ``kill`` ends a
+    process tree (``test_exec.kill_tree``).
+    """
+
+    setup_of = staticmethod(default_setup)
+    python_of = staticmethod(test_exec._python)
+
+    def __init__(self, lease: dict, *, post: Callable[[str, dict], Awaitable[tuple]],
+                 workspace: Optional[dict], width: int, platform: dict,
+                 root: Optional[Path] = None, kill=test_exec.kill_tree,
+                 result_deadline: float = 60.0) -> None:
+        self.lease = lease
+        self.lease_id = str(lease["lease_id"])
+        self.job = dict(lease.get("job") or {})
+        self.kind = self.job.get("kind") or "targeted"
+        self.width = max(1, int(width))
+        self.phase = "fetching"
+        self.outcome: Optional[str] = None
+        self.note = ""
+        self._post = post
+        self._workspace = workspace
+        self._platform = platform
+        self._root = root or runs_root()
+        self._kill = kill
+        self._result_deadline = result_deadline
+        self.state: dict = {}
+
+    # ---- the process tree, for the usage meter ------------------------- #
+
+    def pids(self) -> List[int]:
+        proc = self.state.get("proc")
+        return [proc.pid] if proc is not None and proc.returncode is None else []
+
+    # ---- calls ------------------------------------------------------------ #
+
+    async def _progress(self, phase: str, detail: str = "") -> None:
+        self.phase = phase
+        from .worker_transport import Unreachable
+
+        try:
+            status, body = await self._post(
+                f"/pool/lease/{self.lease_id}/progress",
+                {"protocol": 1, "phase": phase, "detail": detail[:200]})
+        except Unreachable:
+            return  # the heartbeat decides whether the daemon is gone
+        if status == 410 or body.get("cancel"):
+            raise asyncio.CancelledError()
+
+    async def _release(self, reason: str) -> None:
+        from .worker_transport import Unreachable
+
+        with contextlib.suppress(Unreachable):
+            await self._post(f"/pool/lease/{self.lease_id}/release",
+                             {"protocol": 1, "reason": reason[:500]})
+
+    async def _send_result(self, body: dict) -> str:
+        """Post the result, retrying while the daemon may still take it."""
+        from .worker_transport import Unreachable
+
+        deadline = time.monotonic() + self._result_deadline
+        while True:
+            try:
+                status, answer = await self._post(f"/pool/lease/{self.lease_id}/result", body)
+            except Unreachable as exc:
+                last = f"unanswered: {exc}"
+            else:
+                if status == 200 and answer.get("accepted"):
+                    return "accepted"
+                if status in (404, 409, 410):
+                    return f"discarded ({answer.get('code') or status})"
+                last = f"HTTP {status} {answer.get('code') or ''}".strip()
+            if time.monotonic() >= deadline:
+                return last
+            await asyncio.sleep(2.0)
+
+    # ---- the run ---------------------------------------------------------- #
+
+    async def run(self) -> str:
+        """Run the lease to its end. Returns what became of it:
+        ``accepted``, ``discarded (...)``, ``released: <reason>`` or
+        ``cancelled``."""
+        workdir = self._root / self.lease_id
+        clock = time.monotonic()
+        try:
+            try:
+                body = await self._execute(workdir, clock)
+            except Release as exc:
+                self.outcome = "released"
+                self.note = str(exc)
+                await self._release(str(exc))
+                return f"released: {exc}"
+            except Refuse as exc:
+                body = self._result("error", None, f"{exc}\n", clock)
+            except test_exec.RunTimeout as exc:
+                body = self._result("timeout", None, f"{exc}\n", clock)
+            except asyncio.CancelledError:
+                self.outcome = "cancelled"
+                raise
+            except Exception as exc:  # noqa: BLE001 -- any failure is an error result
+                log.warning("lease %s failed: %s", self.lease_id, exc)
+                body = self._result("error", None, f"{exc}\n", clock)
+            self.outcome = body["outcome"]
+            self.phase = "reporting"
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._progress("reporting")
+            verdict = await self._send_result(body)
+            self.note = verdict
+            return verdict
+        finally:
+            proc = self.state.get("proc")
+            if proc is not None and proc.returncode is None:
+                self._kill(proc)
+            await test_exec._uncancelled(asyncio.to_thread(
+                self._cleanup, self.state.get("repo"), workdir, self.state.get("basetemp")))
+
+    @staticmethod
+    def _cleanup(repo: Optional[str], workdir: Path, basetemp: Optional[Path]) -> None:
+        """The checkout, the work directory and the lease's pytest basetemp.
+        The daemon's basetemp reaper sweeps by session name and has no
+        session for a pool lease on a worker machine, so nothing else
+        removes ``pool-<lease_id>w`` (claunch-i5bqz.2 review R1)."""
+        test_exec.remove_checkout(repo, workdir, workdir / "checkout")
+        if basetemp is not None:
+            shutil.rmtree(basetemp, ignore_errors=True)
+
+    def _result(self, outcome: str, exit_code: Optional[int], output: str,
+                clock: float, junit: Optional[str] = None) -> dict:
+        return {
+            "protocol": 1,
+            "outcome": outcome,
+            "exit_code": exit_code,
+            "platform": self._platform,
+            "commit": self.job.get("commit"),
+            "tree": self.state.get("tree"),
+            "duration": round(time.monotonic() - clock, 1),
+            "counts": junit_counts(junit),
+            "output_tail": output[-test_exec.OUTPUT_TAIL:],
+            "junit": junit,
+            "origin": self.job.get("origin") or {},
+        }
+
+    async def _execute(self, workdir: Path, clock: float) -> dict:
+        job = self.job
+        ws = self._workspace
+        if not ws:
+            raise Release(f"workspace {job.get('workspace')!r} is not set up on this worker")
+        repo = str(Path(ws["path"]))
+        if not (Path(repo) / ".git").exists():
+            raise Release(f"workspace {job.get('workspace')!r}: {repo} is not a git clone")
+        args = [str(a) for a in job.get("args") or []]
+        refused = test_exec.vet_borrow({"pytest_args": args, "rel_cwd": ""})
+        if refused:
+            raise Refuse(f"the worker refused the job: {refused}")
+        files = job.get("files")
+        refused = check_files(files)
+        if refused:
+            raise Refuse(f"the worker refused the job: {refused}")
+        commit = str(job.get("commit") or "")
+        expected = str(job.get("tree") or "")
+        if not commit or not expected:
+            raise Refuse("the lease names no commit or tree")
+
+        await self._progress("fetching", commit[:12])
+        remote = ws.get("remote") or "origin"
+        try:
+            await asyncio.to_thread(test_exec.fetch_commit, repo, remote, commit, job.get("ref"))
+        except RuntimeError as exc:
+            raise Release(f"commit not available: {exc}") from None
+
+        await self._progress("checkout")
+        workdir.mkdir(parents=True, exist_ok=True)
+        checkout = workdir / "checkout"
+        self.state["repo"] = repo
+        await asyncio.to_thread(test_exec.add_detached, repo, checkout, commit)
+        tree = await asyncio.to_thread(test_exec.tree_of, checkout)
+        self.state["tree"] = tree
+        if tree != expected:
+            raise Release(f"tree mismatch: checkout {tree[:12]}, lease {expected[:12]}")
+        info = {"pytest_args": args, "rel_cwd": ""}
+        await asyncio.to_thread(test_exec._lent_cwd, checkout, info)
+
+        await self._progress("setup")
+        command = ws.get("setup") or self.setup_of(checkout)
+        if command is None:
+            raise Refuse("the checkout is not a uv project and the workspace sets no setup command")
+        env = dict(os.environ)
+        for name in ("VIRTUAL_ENV", "UV_PROJECT_ENVIRONMENT", "CLAUNCH_SESSION"):
+            env.pop(name, None)
+        code, out = await test_exec._run_proc(command, cwd=checkout, env=env, state=self.state,
+                                              timeout=test_exec.SETUP_TIMEOUT, kill=self._kill)
+        if code != 0:
+            raise Refuse(f"{' '.join(command)} exit {code}: {out[-400:]}")
+        python = Path(ws["python"]) if ws.get("python") else self.python_of(checkout)
+        if not python.exists():
+            raise Refuse(f"no Python interpreter at {python}")
+        # Setup ran code in the checkout and could have moved a link.
+        await asyncio.to_thread(test_exec._lent_cwd, checkout, info)
+
+        await self._progress("testing")
+        home = workdir / "home"
+        home.mkdir(parents=True, exist_ok=True)
+        result_file = workdir / "result.json"
+        junit = workdir / "junit.xml"
+        basetemp = pytest_basetemp.ensure(pytest_basetemp.root()) / f"pool-{self.lease_id}w"
+        self.state["basetemp"] = basetemp
+        argv = [str(python), "-m", "pytest", *args]
+        if files:
+            argv.append("@" + str(write_argsfile(workdir / "args.txt", files)))
+        argv += [f"--basetemp={basetemp}", f"--junit-xml={junit}", "-o", "junit_family=xunit1"]
+        timeout = job.get("timeout")
+        code, output = await test_exec._run_proc(
+            argv, cwd=checkout, state=self.state, kill=self._kill,
+            timeout=float(timeout) if timeout else None,
+            env=test_exec.suite_env(home, grant_id=f"pool-{self.lease_id}",
+                                    cls=window_class(self.kind), width=self.width,
+                                    result_file=result_file))
+        junit_text = None
+        with contextlib.suppress(OSError):
+            if junit.stat().st_size <= test_exec.JUNIT_MAX:
+                junit_text = junit.read_text(encoding="utf-8", errors="replace")
+        return self._result(outcome_of(code), code, output, clock, junit_text)
+
+
+def platform_info(*, system: Optional[str] = None, release: Optional[str] = None,
+                  machine: Optional[str] = None, python: Optional[str] = None,
+                  proc_version: Optional[str] = None) -> dict:
+    """The ``platform`` the protocol carries (section 2.2). Every input is
+    injectable; WSL is read from ``/proc/version``."""
+    system = (system or platform_mod.system()).lower()
+    os_name = {"windows": "windows", "darwin": "macos"}.get(system, "linux")
+    out = {
+        "os": os_name,
+        "arch": (machine or platform_mod.machine() or "").lower() or "unknown",
+        "release": release or platform_mod.release(),
+        "python": python or platform_mod.python_version(),
+    }
+    if os_name == "linux":
+        if proc_version is None:
+            try:
+                proc_version = Path("/proc/version").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                proc_version = ""
+        if "microsoft" in proc_version.lower():
+            out["wsl"] = True
+    return out

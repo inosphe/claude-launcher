@@ -24,6 +24,10 @@
     }
     var d = state.decision;
     setText($("decision"), (d.accept ? "Accepting work: " : "Not accepting work: ") + d.reason, d.accept ? "accept" : "reject");
+    var w = state.worker || { running: false };
+    setText($("runner"), w.running
+      ? "claunch worker run is running: " + (w.active_workers || 0) + " of " + ((w.budget || {}).total || "?") + " workers in use, " + (w.leases || []).length + " lease(s)."
+      : "claunch worker run is not running; this decision leaves out the worker's own leases.", "muted");
     setText($("signal"), d.input_idle_signal ? "" : "No input-idle signal on this platform; only CPU and memory are checked.", "muted");
     var lc = cfg.last_change;
     setText($("lastchange"), lc ? "Last changed by " + lc.by + " at " + lc.at : "No changes recorded yet.", "muted");
