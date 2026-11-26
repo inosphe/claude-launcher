@@ -1081,8 +1081,8 @@
     }
     const pics = images(m);
     if (pics) msg.append(pics);
-    // Only the thread shown has a composer to answer from; the feed stays
-    // read-only, as it was (claunch-zny1o).
+    // The reply action goes wherever a composer is on the page -- the opened
+    // thread's detail and the feed card alike (claunch-8aw16.8)
     if (replyable && m.id) {
       const acts = node("div", "th-reply-actions");
       acts.append(replyButton(m, thread), quoteButton(m, thread));

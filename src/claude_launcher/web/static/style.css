@@ -12000,7 +12000,12 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .thh-state { font-size: 11px; padding: 0 6px; border-radius: 8px; border: 1px solid #30363d; color: #7d8590; }
 .thh-state.thh-open { color: #3fb950; border-color: #238636; }
 .thh-when { margin-left: auto; }
-.thh-msg { max-width: 85%; padding: 6px 10px; border-radius: 8px; font-size: 13px; overflow-wrap: anywhere; }
+/* `position: relative` is the containing block for the action strip this page
+   puts in the bubble (claunch-8aw16.8): `.th-reply-actions` is absolute, and
+   without it the strip anchored to BODY -- drawn at the document's top-left
+   corner (y = -9) wherever the bubble sat. `.th-msg` has carried the same
+   line since the resend/revert strip (claunch-tpbqz.2). */
+.thh-msg { position: relative; max-width: 85%; padding: 6px 10px; border-radius: 8px; font-size: 13px; overflow-wrap: anywhere; }
 .thh-msg.thh-user { align-self: flex-end; background: #10203a; border: 1px solid #1f6feb; }
 .thh-msg.thh-agent { align-self: flex-start; background: #161b22; border: 1px solid #30363d; }
 .thh-msg.thh-guest { align-self: flex-start; background: #1a1428; border: 1px solid #4b3477; }
