@@ -2659,6 +2659,21 @@ const bubbleFire = (node, type = "click") => {
               "the card it came from is the active one");
     P.unmount();
 
+    /* A per-message link lands on the message (claunch-8aw16.8): the
+       All-threads page opens `#/s/<session>?pane=threads&item=<th>&mid=<m>`,
+       app.js hands the message down to focus(), and the pane reads the pages
+       above until that message is drawn and marks it -- the ask card's walk,
+       reached by an id instead of a card.  The row is found by its seq: this
+       harness's element stub keeps `setAttribute` in `attrs`, not in
+       `dataset`, so `data-mid` is not on `dataset` here. */
+    const lh = document.createElement("div");
+    P.mount(lh, "s1", {api: aapi, storageKey: "lk"});
+    await settle();
+    P.focus("s1", "th-a", "m-00000002");
+    for (let i = 0; i < 8; i++) await settle();
+    const landed = lh.querySelectorAll(".th-msg").find((m) => m.dataset.seq === "2");
+    assert.ok(landed, "the pages above are read until the linked message is drawn");
+    assert.ok(landed.classList.contains("th-jump-hit"), "and it is marked as the landing");
     P.unmount();
   }
 
