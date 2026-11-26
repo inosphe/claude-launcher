@@ -1552,7 +1552,13 @@ class WindowManager:
         try:
             session = self._manager.get(name)
         except Exception:
-            return True  # the daemon never heard of it: gone
+            # Not known yet is not gone while the boot is still bringing the
+            # previous fleet back: those sessions are added one by one over a
+            # minute or more, and judging them before that reaped every
+            # waiter kept for its client to rejoin (claunch-qzomq, the
+            # mechanism of claunch-jif51). Once the restore is over, a name
+            # the daemon never heard of is gone.
+            return not getattr(self._manager, "restore_pending", False)
         return bool(getattr(session, "exited", False))
 
     def _dead(self, entry: dict, *, waiting: bool = False) -> bool:
@@ -1607,7 +1613,14 @@ class WindowManager:
         for holder in dead:
             self._record(holder, "reaped", reason=bound_exit_reason(holder))
         self._holders = [h for h in self._holders if h not in dead]
-        self._queue = [q for q in self._queue if not self._dead(q, waiting=True)]
+        # A waiter dropped here is recorded like a holder: before, it left the
+        # queue without a history row, so a run that lost its place to a
+        # restart could not be counted in ``claunch window history``
+        # (claunch-jif51).
+        gone = [q for q in self._queue if self._dead(q, waiting=True)]
+        for entry in gone:
+            self._record(entry, "reaped", reason=bound_exit_reason(entry))
+        self._queue = [q for q in self._queue if q not in gone]
         now = time.time()
         lapsed = [
             q for q in self._queue

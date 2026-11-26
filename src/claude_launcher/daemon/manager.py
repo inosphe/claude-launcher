@@ -487,6 +487,15 @@ class SessionManager:
         #: persist made meanwhile must upsert without pruning, or it would
         #: delete every record not loaded yet; relaunches skip theirs.
         self._loading = False
+        #: True from :meth:`expect_restore` (the daemon's boot, before the
+        #: port answers) until the first :meth:`restore_all` /
+        #: :meth:`restore_all_async` has finished. A name this manager does
+        #: not know yet is then a session still to be brought back, not one
+        #: that ended: the window kept its waiters for their clients to rejoin
+        #: and reaped them as dead sessions half a second into the restore
+        #: (claunch-qzomq: ``kept 13`` at 16:50:49, ``reaped 13`` at 16:50:56,
+        #: the fleet adopted at 16:52:31).
+        self.restore_pending = False
         #: Seconds the current :meth:`restore_all` spent per launch step.
         self._restore_clock = {
             "prepare": 0.0, "spawn": 0.0, "attach": 0.0, "adopt": 0.0,
@@ -4582,6 +4591,12 @@ class SessionManager:
             except Exception:  # one hook must not silence the next
                 log.exception("change hook %r failed", hook)
 
+    def expect_restore(self) -> None:
+        """Say that a restore of the previous fleet is coming
+        (:attr:`restore_pending`). The boot calls it before anything may ask
+        about a session, and the restore clears it when it ends."""
+        self.restore_pending = True
+
     def restore_all(self) -> List[str]:
         """Bring back everything the previous daemon knew about.
 
@@ -4602,9 +4617,12 @@ class SessionManager:
         and no opening task, which a restore does not replay — so "carry on"
         is not what they need and not what they are sent.
         """
-        for work in self._restore_steps():
-            if work is not None:
-                work.build()
+        try:
+            for work in self._restore_steps():
+                if work is not None:
+                    work.build()
+        finally:
+            self.restore_pending = False
         return self._restore_failed
 
     async def restore_all_async(self, progress=None) -> List[str]:
@@ -4624,6 +4642,12 @@ class SessionManager:
         tries to bring back; the rest are kept as exited records, which is
         cheap and happens in the same pass.
         """
+        try:
+            return await self._restore_all_async(progress)
+        finally:
+            self.restore_pending = False
+
+    async def _restore_all_async(self, progress) -> List[str]:
         # The registry is read and parsed on a worker thread (claunch-4p0st.3):
         # a few thousand JSON rows held the loop 1.6-2.9s at every boot. The
         # loading guard goes up first -- the port is already bound, and a

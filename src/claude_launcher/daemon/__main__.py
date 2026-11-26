@@ -306,6 +306,10 @@ async def _serve(
         background_render_budget=float(cfg["background_render_budget_kib"]) * 1024,
         restore_stagger=float(cfg.get("restore_stagger_seconds") or 0.0),
     )
+    # Said now, before the window manager or any handler can ask about a
+    # session: until the restore below has run, a name this manager does not
+    # know is a session still coming back (claunch-qzomq).
+    manager.expect_restore()
     # The fleet is restored *after* the port is bound (see below). Until
     # claunch-9akgh it ran here, and every client spent its whole duration
     # looking at a daemon that answered nothing -- measured on 2026-10-21 as
