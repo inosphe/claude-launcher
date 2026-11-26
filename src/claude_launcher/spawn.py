@@ -305,6 +305,14 @@ def resolve_workspace(token: str) -> str:
     return found.path
 
 
+#: The refusal for a request naming both directory keys, shared with the
+#: daemon's create check (``POST /api/sessions/check``) so the two answer alike.
+BOTH_DIRS = (
+    "give 'workspace' or 'cwd', not both — they set the same thing, "
+    "and which one won would be a coin toss"
+)
+
+
 def check(
     policy: SpawnPolicy,
     request: dict,
@@ -425,10 +433,7 @@ def check(
         )
 
     if request.get("workspace") and request.get("cwd"):
-        raise SpawnDenied(
-            "give 'workspace' or 'cwd', not both — they set the same thing, "
-            "and which one won would be a coin toss"
-        )
+        raise SpawnDenied(BOTH_DIRS)
 
     if request.get("null_token"):
         # Ungated on purpose: --null takes a credential away rather than
