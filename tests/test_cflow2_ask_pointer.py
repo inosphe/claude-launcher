@@ -175,3 +175,56 @@ def test_the_harness_is_read_from_this_daemons_session_registry():
     assert asks.default_harness_of("s-bad") == ""
     assert asks.default_harness_of("s-none") == ""
     assert asks.default_harness_of("") == ""
+
+
+PARENT_CHART = f"""
+    nodes:
+      accept:
+        prompt: wait
+        ask:
+          prompt: "{PROMPT}"
+          from: [{{role: parent}}]
+          otherwise: human
+          timeout: 60
+          options:
+            accept: {{outcome: ok, description: go}}
+            revise: {{outcome: revise, description: rework the plan}}
+        returns: {{ok: {{}}, revise: {{}}}}
+    body: [accept]
+"""
+
+
+def _typed_to_parent(tmp_path, monkeypatch, harness):
+    """Open a ``from: parent`` ask, whose question is typed into the parent's
+    terminal (asks.route's direct path), and return what was typed."""
+    monkeypatch.setattr(asks, "HARNESS_FN", lambda s: harness if s == "boss" else "")
+    chart = frontend.compile_text("cflow: 2\nname: t\n" + textwrap.dedent(PARENT_CHART))
+    runtime.start(chart, cwd=str(tmp_path), scope=SCOPE, caps={}, now=T0,
+                  driver=SCOPE, driver_parent="boss")
+    typed = []
+    asks.route(cwd=str(tmp_path), scope=SCOPE, now=T0,
+               pool_fn=lambda **_: responders.Pool(mesh="m", me=SCOPE, members={},
+                                                   reachable=set(), ancestors=[],
+                                                   siblings=set()),
+               deliver_fn=lambda rec, ctx: pytest.fail("a parent ask went to the mesh"),
+               nudge_fn=lambda session, text, cwd=None: typed.append((session, text)) or [session])
+    (rec,) = runtime.status(cwd=str(tmp_path), scope=SCOPE, now=T0)["asks"]
+    return rec, typed
+
+
+def test_the_question_typed_into_the_parent_points_to_flow_asks(tmp_path, monkeypatch):
+    rec, typed = _typed_to_parent(tmp_path, monkeypatch, "claude")
+    ((session, text),) = typed
+    assert session == "boss"
+    assert PROMPT not in text
+    assert f"Question {rec['ask']!r}" in text and "'flow_asks' tool" in text
+    assert "  - accept: go" in text and "'flow_answer' tool" in text
+    (listed,) = asks.pending_for("boss")
+    assert listed["prompt"] == PROMPT
+
+
+def test_a_parent_that_cannot_read_by_id_is_typed_the_text(tmp_path, monkeypatch):
+    _, typed = _typed_to_parent(tmp_path, monkeypatch, "pi")
+    ((_, text),) = typed
+    assert PROMPT in text
+    assert "'flow_asks' tool (its 'prompt' field)" not in text
