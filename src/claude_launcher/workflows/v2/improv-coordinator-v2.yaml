@@ -250,8 +250,9 @@ procedures:
         title: 담당 워커 배정 또는 재지시
         prompt: |
           ${params.board}의 ${params.issue}를 담당 워커에게 배정하거나 기존 담당자에게
-          구체적인 다음 작업을 보낸다. 이 작업은 판단만 하고, 자식 세션을 세우는 일은
-          sub procedure `improv-child-spawn-v2`가 한다(claunch-az237.17).
+          구체적인 다음 작업을 보낸다. 이 작업은 판단만 하고, 자식 세션 생성(ASSIGN
+          코멘트·자식 task·착지 간선·spawn-request 대기)은 sub procedure
+          `improv-child-spawn-v2`가 한다(claunch-az237.17).
           1. 판단 — children과 실제 런 상태를 확인한다. 같은 영역의 살아 있는 자식이
           있으면 재사용한다(종료 단계에 들어간 런이 새 큐를 읽는다고 가정하지 않는다).
           새 자식이면 난이도를 셋 중 하나로 고르고 근거를 한 줄로 남긴다:
@@ -264,8 +265,7 @@ procedures:
           관계(relation): 독립 변경은 independent로 해당 저장소 리더에게 착지한다.
           아직 착지되지 않은 변경에 의존하면 그 변경을 소유한 워커가 stacked 자식을
           두도록 요청한다(그 통합은 그 워커의 stack-v2가 한다). coordinator를 스택 통합
-          대상으로 지정하지 않는다. 정한 relation은 새 런의 시작 입력으로 준다 — 보드
-          코멘트만으로는 런에 닿지 않고, 없으면 기본값 stacked로 선다(claunch-az237.7).
+          대상으로 지정하지 않는다.
           2. 재사용이면 여기서 끝낸다 — 그 자식에게 다음 작업을 mesh로 보내고, 그 세션
           이름과 「재사용 — <근거>」를 evidence로 보고한다. procedure를 부르지 않는다.
           · 재사용(살아 있는 자식의 end-decision·release-decision에 new-task로 답할 때):
@@ -276,9 +276,8 @@ procedures:
             어긋났으면 사람의 force 재시작이 필요하다.
           3. 새 자식이면 부른다 — `flow_call`(procedure: `improv-child-spawn-v2`,
           with: {board: "${params.board}", issue: "${params.issue}", difficulty: <1에서
-          고른 난이도>, relation: <정한 관계>}). `flow_status`의 `calls`에 이 작업의 열린
-          호출이 있으면 다시 부르지 않는다. procedure가 ASSIGN 코멘트·자식 task·착지
-          간선·spawn-request 대기를 맡는다.
+          고른 난이도>, relation: <정한 관계>}). 이 작업의 호출이 이미 열려 있으면 다시
+          부르지 않는다.
           4. 진행한다 — 이 호출은 inline이다(quick-fork 사본이 세운 자식은 게이트가
           조율자에게 오지 않는다, claunch-az237.17). `calls[].scope`를 주고
           `flow_status`·`flow_report`로 callee의 작업을 직접 진행한다.
