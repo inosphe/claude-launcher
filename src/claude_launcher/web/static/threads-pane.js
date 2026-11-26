@@ -879,6 +879,11 @@ function ThreadsPaneModule(deps) {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
     };
     const resp = await api(path, opts);
+    // A 304 says the copy the caller holds is current -- the daemon's answer
+    // to a revalidation, or a proxy's (claunch-8aw16.9 review). It carries no
+    // body and is not a failure: the list poll reads it as "unchanged" and
+    // keeps what it has, cursor included.
+    if (resp && resp.status === 304) return {unchanged: true};
     const doc = await resp.json().catch(() => ({}));
     if (!resp.ok) throw Error(doc.error || `HTTP ${resp.status}`);
     return doc;
@@ -985,7 +990,7 @@ function ThreadsPaneModule(deps) {
     render();
   }
 
-  async function load() {
+  async function load(retried) {
     const mine = ++seq;
     const want = name;
     try {
@@ -1005,7 +1010,17 @@ function ThreadsPaneModule(deps) {
       // An unchanged answer leaves the list on screen and in the cache alone.
       // A full one replaces it whole -- that is also how a thread the store
       // deleted leaves the pane, which a row merge would need tombstones for.
-      if (!(doc && doc.unchanged)) {
+      //
+      // "Unchanged" is only usable against a copy this pane holds: one that
+      // arrives with no copy in hand (a proxy or a stub answering short)
+      // describes nothing the pane can draw, so the list is read once more.
+      // The retry carries no cursor, and a cursor-less read is answered whole.
+      const short = !!(doc && doc.unchanged);
+      if (short && !(known && list) && !retried) {
+        await load(true);
+        return;
+      }
+      if (!short) {
         list = doc;
         syncHoldNote(doc);
         cacheKeep(listCache, listKey(want), doc, CACHE_SESSIONS);

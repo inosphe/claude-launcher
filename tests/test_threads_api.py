@@ -93,6 +93,11 @@ def run(tmp_path, scenario, names=("s1", "s2"), sessions=None):
         async with TestClient(TestServer(app)) as client:
             async def req(method, path, body=None, status=200, headers=None):
                 resp = await client.request(method, path, json=body, headers=headers)
+                if resp.status == 304:                     # a 304 carries no body
+                    assert status == 304, dict(resp.headers)
+                    body = await resp.read()               # and the socket says so
+                    assert body == b"", body
+                    return dict(resp.headers)
                 data = await resp.json()
                 assert resp.status == status, data
                 return data
@@ -505,9 +510,18 @@ def test_the_list_answers_an_unchanged_cursor_without_the_rows(tmp_path):
 
         same = await req("GET", f"/api/threads?session=s1&since={rev}")
         assert same == {"session": "s1", "rev": rev, "unchanged": True}
-        # the header carries the same cursor
-        assert (await req("GET", "/api/threads?session=s1",
-                          headers={"If-None-Match": f'"{rev}"'}))["unchanged"] is True
+        # `If-None-Match` is the browser's revalidation, not a cursor a client
+        # hands over: it is answered with 304 and the browser serves its own
+        # copy, so a caller holding no copy can never be told "unchanged"
+        # (claunch-8aw16.9 review finding 1).
+        heads = await req("GET", "/api/threads?session=s1",
+                          headers={"If-None-Match": f'"{rev}"'}, status=304)
+        assert heads["ETag"] == f'"{rev}"'
+        # and a short answer is only ever given to a caller that sent `since`:
+        # a cursor-less read comes back whole even when it carries the header
+        whole = await req("GET", "/api/threads?session=s1",
+                          headers={"If-None-Match": '"stale-from-a-proxy"'})
+        assert "unchanged" not in whole and [t["id"] for t in whole["threads"]] == [tid]
 
         await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "because"})
         moved = await req("GET", f"/api/threads?session=s1&since={rev}")

@@ -1185,13 +1185,22 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         # instead of merging rows, so no tombstone is needed here. A request
         # without `since` (or with a stale one) still gets the full answer,
         # byte for byte as before, plus `rev`.
+        #
+        # Only `since` earns the short answer. A caller that holds no copy
+        # cannot send it, so the short form never reaches one that would have to
+        # read "unchanged" as "no threads"; `If-None-Match` is the browser's own
+        # revalidation, answered with 304 so the browser serves the body it
+        # cached (claunch-8aw16.9 review finding 1).
         rev = _list_rev(res)
         etag = f'"{rev}"'
-        wanted = (request.query.get("since") or request.headers.get("If-None-Match") or "").strip('"')
         headers = {"ETag": etag}
-        if wanted and wanted == rev:
+        since = (request.query.get("since") or "").strip('"')
+        inm = (request.headers.get("If-None-Match") or "").strip('"')
+        if since and since == rev:
             return web.json_response({"session": session, "rev": rev, "unchanged": True},
                                      headers=headers)
+        if inm and inm == rev:
+            return web.Response(status=304, headers=headers)
         res["rev"] = rev
         return web.json_response(res, headers=headers)
 

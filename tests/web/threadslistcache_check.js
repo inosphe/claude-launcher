@@ -11,6 +11,10 @@
                   and a new one appears, with no row merge in between.
      old daemon-- a full answer without `rev` drops the cursor, so the next
                   poll is a plain read again.
+     no copy   -- a short answer to a read that carried no cursor describes
+                  nothing the pane holds; it reads the list again, in full.
+     304       -- the daemon saying "your copy is current": rows and cursor
+                  stay, no error banner, the next poll carries on.
    The daemon side is untouched here; tests/test_threads_api.py measures the
    cursor itself.
 */
@@ -96,6 +100,12 @@ const msg = (seq, id, thread, body) =>
 let rev = 'r1';
 let rows = [trow('th-a', 's1')];
 let sendRev = true;
+// How many cursor-less reads to answer with the short form -- what a proxy or
+// a stub in front of the daemon can do to a caller that holds no copy.
+let shortBeforeFull = 0;
+// One poll answered 304 (a revalidation the daemon or a proxy serves from the
+// caller's own copy): no body, and not an error.
+let answer304 = false;
 
 const ctx = vm.createContext({
   document: { hidden: false, addEventListener: () => {}, createElement: t => new Node(t) },
@@ -111,7 +121,18 @@ const ctx = vm.createContext({
     calls.push(u);
     if (u.startsWith('/api/threads?')) {
       const since = /[?&]since=([^&]*)/.exec(u);
-      if (sendRev && since && decodeURIComponent(since[1]) === rev) {
+      const cursor = since ? decodeURIComponent(since[1]) : '';
+      if (answer304) {
+        answer304 = false;
+        // `ok` is false for a 304 (fetch: not 2xx) and there is no body at
+        // all -- json() throws here so a pane that parses it is caught.
+        return {ok: false, status: 304, json: async () => { throw Error('a 304 has no body'); }};
+      }
+      if (!cursor && shortBeforeFull > 0) {
+        shortBeforeFull--;
+        return {ok: true, status: 200, json: async () => ({session: 's1', rev, unchanged: true})};
+      }
+      if (sendRev && cursor && cursor === rev) {
         return {ok: true, status: 200, json: async () => ({session: 's1', rev, unchanged: true})};
       }
       const doc = {
@@ -142,12 +163,21 @@ const listCalls = () => calls.filter(c => c.startsWith('/api/threads?'));
 const titles = () => host.byClass('.th-item-title'.slice(1)).map(el => el.textContent);
 
 (async () => {
+  // --- a short answer with no copy in hand: the daemon answers `unchanged`
+  // to a read that carried no cursor (a proxy, or a daemon behind one, can do
+  // this). The pane holds nothing for that answer to describe, so it must not
+  // read it as an empty list -- it reads once more, in full, and draws it.
+  shortBeforeFull = 1;
   pane.mount(host, 's1', {api: ctx.api});
   await settle();
   assert.ok(host.querySelector('.th-pane'), 'the pane drew');
-  assert.deepStrictEqual(titles(), ['title th-a'], 'the first read draws the list');
+  assert.deepStrictEqual(titles(), ['title th-a'],
+                         'a short answer with no copy behind it does not empty the pane');
+  assert.strictEqual(listCalls().length, 2,
+                     `the pane read again after it (got ${listCalls().length} list calls)`);
+  assert.ok(!/since=/.test(listCalls()[0]) && !/since=/.test(listCalls()[1]),
+            'neither read carried a cursor: there was no copy to name one from');
   assert.strictEqual(rev, 'r1');
-  assert.ok(!/since=/.test(listCalls()[0]), 'the first read asks for the whole list');
 
   // --- unchanged: the same cursor comes back with no rows, and the copy on
   // screen is left exactly as it was.
@@ -166,6 +196,20 @@ const titles = () => host.byClass('.th-item-title'.slice(1)).map(el => el.textCo
   assert.ok(/since=r1/.test(listCalls()[listCalls().length - 1]), 'the poll sent the cursor it held');
   assert.deepStrictEqual(titles(), ['title th-b'],
                          'a changed answer replaces the list: the gone thread leaves and the new one is drawn');
+
+  // --- a 304 reached the pane: that says the copy it holds is current, so it
+  // keeps the rows and the cursor and shows no error banner; the next poll goes
+  // on as usual (claunch-8aw16.9 review, s7443-7).
+  answer304 = true;
+  timers[0]();
+  await settle();
+  assert.deepStrictEqual(titles(), ['title th-b'], 'a 304 keeps the rows on screen');
+  assert.ok(!/HTTP 304/.test(host.textContent), 'a 304 is not drawn as an error');
+  timers[0]();
+  await settle();
+  assert.ok(/since=r2/.test(listCalls()[listCalls().length - 1]),
+            'the poll after a 304 still carries the cursor it kept');
+  assert.deepStrictEqual(titles(), ['title th-b'], 'and the next answer is taken as usual');
 
   // --- an older daemon: a full answer without `rev` drops the cursor, so the
   // next poll is a plain read again.
