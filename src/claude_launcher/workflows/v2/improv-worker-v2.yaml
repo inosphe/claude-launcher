@@ -3694,6 +3694,7 @@ nodes:
       판정한다). 영수증의 `browser` 필드는 `run: false`, `reason: "separate job"`,
       `required`(변경이 하네스에 닿는가)다. `browser.required`를 보고의 env에
       옮긴다. 손으로 돌린 하네스 결과를 착지 근거로 쓰지 않는다.
+      착지 절차는 하네스를 기다리지 않는다(사용자 결정 th-19b1e5).
 
       ── 무엇을 검증했는가 ──
       · 런 cwd가 검증 대상 트리와 다르면 명령에 `--directory <절대경로>`를 준다.
