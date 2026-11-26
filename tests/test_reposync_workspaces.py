@@ -91,6 +91,23 @@ def world(home, tmp_path, repo_template):
     return {"remote": remote, "a": a, "b": b}
 
 
+@pytest.fixture
+def fake(home, tmp_path, monkeypatch):
+    """The same two clones of one remote as ``world``, held by the git fake
+    (``tests/_reposync_fake.py``, claunch-cyglq) instead of real repositories.
+    For the tests whose subject is a decision the routes take from what git
+    reports -- the approval card, a stale plan, the history line -- not git
+    itself. Each such decision keeps one real-clone test beside it."""
+    import _reposync_fake as reposync_fake
+
+    git = reposync_fake.install(monkeypatch)
+    remote = git.remote(str(tmp_path / "shared.git"))
+    a = git.clone(remote, str(tmp_path / "a"))
+    b = git.clone(remote, str(tmp_path / "b"))
+    workspaces.add(a.path, "proj")
+    return {"git": git, "remote": remote, "a": a, "b": b}
+
+
 def _with_app(fn, *, peers=None, me="pc-a"):
     """``peers``: machine -> repos list, or an Exception the stand-in relay
     raises for that machine."""
@@ -125,10 +142,10 @@ def _with_app(fn, *, peers=None, me="pc-a"):
     asyncio.run(run())
 
 
-def test_status_plans_without_any_peer(world):
-    a, b = world["a"], world["b"]
-    _commit(b, "theirs.txt")
-    _git(b, "push", "-q", "origin", "master")
+def test_status_plans_without_any_peer(fake):
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    b.commit()
+    b.push()
 
     async def body(client):
         resp = await client.get("/api/reposync/workspaces/proj/status", headers=AUTH)
@@ -141,10 +158,13 @@ def test_status_plans_without_any_peer(world):
         assert "master" in doc["branches"]
 
     _with_app(body)
+    # with no peer to name a remote, the plan stands on the clone's only one
+    assert [c[2] for c in git.ran("plan")] == ["origin"]
 
 
-def test_status_lists_peers_sharing_the_address_and_survives_an_unreadable_one(world):
-    _git(world["a"], "remote", "add", "gh", "https://git.example/Org/Proj.git")
+def test_status_lists_peers_sharing_the_address_and_survives_an_unreadable_one(fake):
+    git, a = fake["git"], fake["a"]
+    a.add_remote("gh", git.unreachable("https://git.example/Org/Proj.git"), fetch=False)
     peers = {
         "pc-b": [{"workspace": "proj", "remotes": [{"name": "up", "key": "git.example/org/proj"}],
                   "branches": {"master": "c" * 40}}],
@@ -162,6 +182,7 @@ def test_status_lists_peers_sharing_the_address_and_survives_an_unreadable_one(w
         assert doc["plan"]["remote"] == "origin"
 
     _with_app(body, peers=peers)
+    assert [c[2] for c in git.ran("plan")] == ["origin"], "the shared gh is not planned"
 
 
 def test_status_of_an_unknown_workspace_is_404(world):
@@ -193,7 +214,9 @@ def _agent_parent(client, world, monkeypatch):
     }))
     lineage.set_harness(profile.create("sync-test"), "sync-test")
     manager = client.app["manager"]
-    parent = manager.stage(SessionDef(name="sync-parent", profile="sync-test", cwd=str(world["a"])))
+    repo = world["a"]
+    cwd = str(getattr(repo, "path", repo))      # a real clone, or the git fake's checkout
+    parent = manager.stage(SessionDef(name="sync-parent", profile="sync-test", cwd=cwd))
     assignments = []
 
     async def onboard(request, child, body, *, parent):
@@ -204,11 +227,11 @@ def _agent_parent(client, world, monkeypatch):
     return parent, assignments
 
 
-def test_agent_parents_carry_mesh_and_role(world, monkeypatch):
+def test_agent_parents_carry_mesh_and_role(fake, monkeypatch):
     """The parent picker labels each candidate with its meshes and roles
     (claunch-7ez8s); a session in no mesh carries an empty list."""
     async def body(client):
-        parent, _ = _agent_parent(client, world, monkeypatch)
+        parent, _ = _agent_parent(client, fake, monkeypatch)
         url = "/api/reposync/workspaces/proj/status?peers=0&fetch=0"
         status = await (await client.get(url, headers=AUTH)).json()
         row = next(p for p in status["agent_parents"] if p["name"] == parent.sdef.name)
@@ -221,6 +244,7 @@ def test_agent_parents_carry_mesh_and_role(world, monkeypatch):
         assert row["meshes"] == [{"mesh": "team", "role": "leader"}]
 
     _with_app(body)
+    assert fake["git"].ran("fetch") == [], "fetch=0 fetches nothing"
 
 
 def test_sync_agent_a_stages_isolated_child_without_executing_or_pushing(world, monkeypatch):
@@ -361,11 +385,12 @@ def test_sync_agent_b_real_conflict_only_delegates_when_enabled(world, monkeypat
     _with_app(body)
 
 
-def test_sync_agent_b_success_rejection_and_stale_plan_do_not_spawn(world, monkeypatch):
-    mine = _commit(world["a"], "mine.txt")
+def test_sync_agent_b_success_rejection_and_stale_plan_do_not_spawn(fake, monkeypatch):
+    git, a, remote = fake["git"], fake["a"], fake["remote"]
+    mine = a.commit()
 
     async def body(client):
-        parent, assignments = _agent_parent(client, world, monkeypatch)
+        parent, assignments = _agent_parent(client, fake, monkeypatch)
         plan = await _status_plan(client)
         req = _shown(plan, agent_mode="on_failure", agent_parent=parent.sdef.name)
         # No fallback on a stale plan, for either agent mode.
@@ -379,15 +404,17 @@ def test_sync_agent_b_success_rejection_and_stale_plan_do_not_spawn(world, monke
         resp = await client.post("/api/reposync/workspaces/proj/sync",
                                  json={**req, "request": rid}, headers=AUTH)
         assert resp.status == 409 and not assignments
+        assert git.ran("execute") == [], "neither a stale plan nor a refused card ran"
         resp = await client.post("/api/reposync/workspaces/proj/sync", json=req, headers=AUTH)
         rid = (await resp.json())["request"]
         await client.post(f"/api/reposync/requests/{rid}/approve", headers=AUTH)
         resp = await client.post("/api/reposync/workspaces/proj/sync",
                                  json={**req, "request": rid}, headers=AUTH)
         assert resp.status == 200 and (await resp.json())["pushed"]
-        assert not assignments and _git(world["remote"], "rev-parse", "master") == mine
+        assert not assignments and remote.heads["master"] == mine
 
     _with_app(body)
+    assert [c[4] for c in git.ran("execute")] == ["push"]
 
 
 @pytest.mark.parametrize("mode", ["agent", "on_failure"])
@@ -425,7 +452,7 @@ def test_sync_agent_publish_preserves_destination_and_failure(world, monkeypatch
     _with_app(body)
 
 
-def test_sync_agent_preview_refuses_stale_or_invalid_request(world):
+def test_sync_agent_preview_refuses_stale_or_invalid_request(fake):
     async def body(client):
         plan = await _status_plan(client)
         resp = await client.post("/api/reposync/workspaces/proj/agent-preview", headers=AUTH,
@@ -438,6 +465,7 @@ def test_sync_agent_preview_refuses_stale_or_invalid_request(world):
         assert resp.status == 401
 
     _with_app(body)
+    assert fake["git"].ran("execute") == []
 
 
 @pytest.mark.parametrize("failure", ["policy", "onboarding"])
@@ -491,14 +519,14 @@ def test_sync_agent_invalid_options_do_not_execute(world, monkeypatch):
     _with_app(body)
 
 
-def test_a_push_without_an_approval_files_a_card_and_pushes_nothing(world):
+def test_a_push_without_an_approval_files_a_card_and_pushes_nothing(fake):
     """s469's decline of d641c8fe: a direct POST with the daemon token -- what
     any session could send -- must not push. It files the approval card."""
-    a, b = world["a"], world["b"]
-    _commit(b, "theirs.txt")
-    _git(b, "push", "-q", "origin", "master")
-    _commit(a, "mine.txt")
-    before = _git(world["remote"], "rev-parse", "master")
+    git, a, b, remote = fake["git"], fake["a"], fake["b"], fake["remote"]
+    b.commit()
+    b.push()
+    a.commit()
+    before = remote.heads["master"]
 
     async def body(client):
         plan = await _status_plan(client)
@@ -508,8 +536,8 @@ def test_a_push_without_an_approval_files_a_card_and_pushes_nothing(world):
         assert resp.status == 202, await resp.text()
         doc = await resp.json()
         assert doc["status"] == "waiting_approval" and doc["request"]
-        assert _git(world["remote"], "rev-parse", "master") == before
-        assert _git(a, "rev-parse", "master") == plan["local"], "nothing moved locally either"
+        assert remote.heads["master"] == before
+        assert a.heads["master"] == plan["local"], "nothing moved locally either"
         # the card is on the gate, bound to the tips that were shown
         listed = await (await client.get("/api/reposync/requests", headers=AUTH)).json()
         [card] = listed["requests"]
@@ -519,9 +547,15 @@ def test_a_push_without_an_approval_files_a_card_and_pushes_nothing(world):
         resp = await client.post("/api/reposync/workspaces/proj/sync",
                                  json=_shown(plan, request=doc["request"]), headers=AUTH)
         assert resp.status == 202
-        assert _git(world["remote"], "rev-parse", "master") == before
+        assert remote.heads["master"] == before
 
     _with_app(body)
+    # the status planned the default branch; each sync re-planned the branch
+    # it was shown, fetching first; none of them ran anything
+    assert [c[1:] for c in git.ran("plan")] == [
+        (a.path, "origin", None, True)] + [(a.path, "origin", "master", True)] * 2
+    assert git.ran("fetch") == [("fetch", a.path, "origin")] * 3
+    assert git.ran("execute") == []
 
 
 def test_sync_runs_once_a_person_approved_the_card(world):
@@ -549,10 +583,10 @@ def test_sync_runs_once_a_person_approved_the_card(world):
 
 
 @pytest.mark.parametrize("answer", ["reject", "expire"])
-def test_a_refused_or_expired_card_pushes_nothing(world, answer):
-    a = world["a"]
-    _commit(a, "mine.txt")
-    before = _git(world["remote"], "rev-parse", "master")
+def test_a_refused_or_expired_card_pushes_nothing(fake, answer):
+    git, a, remote = fake["git"], fake["a"], fake["remote"]
+    a.commit()
+    before = remote.heads["master"]
 
     async def body(client):
         plan = await _status_plan(client)
@@ -568,14 +602,15 @@ def test_a_refused_or_expired_card_pushes_nothing(world, answer):
         assert resp.status == 409
         doc = await resp.json()
         assert doc["status"] == ("rejected" if answer == "reject" else "expired")
-        assert _git(world["remote"], "rev-parse", "master") == before
+        assert remote.heads["master"] == before
 
     _with_app(body)
+    assert git.ran("execute") == []
 
 
-def test_an_approval_does_not_cover_a_plan_that_moved_after_it(world):
-    a, b = world["a"], world["b"]
-    _commit(a, "mine.txt")
+def test_an_approval_does_not_cover_a_plan_that_moved_after_it(fake):
+    git, a, b, remote = fake["git"], fake["a"], fake["b"], fake["remote"]
+    a.commit()
 
     async def body(client):
         plan = await _status_plan(client)
@@ -584,22 +619,25 @@ def test_an_approval_does_not_cover_a_plan_that_moved_after_it(world):
         await client.post(f"/api/reposync/requests/{rid}/approve", headers=AUTH)
         # the remote moves after the approval; the caller re-reads the plan
         # and sends its new tips with the old id
-        _commit(b, "theirs.txt")
-        _git(b, "push", "-q", "origin", "master")
+        b.commit()
+        b.push()
         moved = await _status_plan(client)
+        assert moved["upstream"] == b.heads["master"] != plan["upstream"]
         resp = await client.post("/api/reposync/workspaces/proj/sync",
                                  json=_shown(moved, request=rid), headers=AUTH)
         assert resp.status == 409
         assert (await resp.json())["status"] == "stale_approval"
-        assert _git(world["remote"], "rev-parse", "master") == _git(b, "rev-parse", "master")
+        assert remote.heads["master"] == b.heads["master"]
 
     _with_app(body)
+    assert git.ran("execute") == []
 
 
-def test_a_fast_forward_pushes_nothing_and_needs_no_card(world):
-    a, b = world["a"], world["b"]
-    tip = _commit(b, "theirs.txt")
-    _git(b, "push", "-q", "origin", "master")
+def test_a_fast_forward_pushes_nothing_and_needs_no_card(fake):
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    base = a.heads["master"]
+    tip = b.commit()
+    b.push()
 
     async def body(client):
         plan = await _status_plan(client)
@@ -608,49 +646,56 @@ def test_a_fast_forward_pushes_nothing_and_needs_no_card(world):
                                  headers=AUTH)
         assert resp.status == 200, await resp.text()
         assert (await resp.json())["pushed"] is False
-        assert _git(a, "rev-parse", "master") == tip
+        assert a.heads["master"] == tip
         listed = await (await client.get("/api/reposync/requests", headers=AUTH)).json()
         assert listed["requests"] == []
 
     _with_app(body)
+    # the plan that ran is the one shown, and the remote it ran through is
+    # what the next CLI/MCP call finds
+    [ran] = git.ran("execute")
+    assert ran[1:] == (a.path, "origin", "master", "ff", base, tip)
+    assert a.config["claunch.reposync.remote"] == "origin"
 
 
-def test_auto_mode_lifts_the_card(world, monkeypatch):
+def test_auto_mode_lifts_the_card(fake, monkeypatch):
     from claude_launcher import reposync_flow
     monkeypatch.setattr(reposync_flow, "approval_mode", lambda: reposync_flow.AUTO)
-    a = world["a"]
-    mine = _commit(a, "mine.txt")
+    git, a, remote = fake["git"], fake["a"], fake["remote"]
+    mine = a.commit()
 
     async def body(client):
         plan = await _status_plan(client)
         resp = await client.post("/api/reposync/workspaces/proj/sync", json=_shown(plan),
                                  headers=AUTH)
         assert resp.status == 200, await resp.text()
-        assert _git(world["remote"], "rev-parse", "master") == mine
+        assert remote.heads["master"] == mine
 
     _with_app(body)
+    assert [c[4] for c in git.ran("execute")] == ["push"]
 
 
-def test_sync_refuses_a_plan_that_moved_since_it_was_shown(world):
-    a, b = world["a"], world["b"]
-    _commit(a, "mine.txt")
+def test_sync_refuses_a_plan_that_moved_since_it_was_shown(fake):
+    git, a, b, remote = fake["git"], fake["a"], fake["b"], fake["remote"]
+    a.commit()
 
     async def body(client):
         plan = await _status_plan(client)
         assert plan["action"] == "push"
         # someone else pushes before the button is pressed
-        _commit(b, "theirs.txt")
-        _git(b, "push", "-q", "origin", "master")
+        b.commit()
+        b.push()
         resp = await client.post("/api/reposync/workspaces/proj/sync", json=_shown(plan),
                                  headers=AUTH)
         assert resp.status == 409
         doc = await resp.json()
         assert doc["stale"] is True and doc["plan"]["action"] == "rebase"
-        assert _git(world["remote"], "rev-parse", "master") == _git(b, "rev-parse", "master")
+        assert remote.heads["master"] == b.heads["master"]
         listed = await (await client.get("/api/reposync/requests", headers=AUTH)).json()
         assert listed["requests"] == [], "a stale plan files no card"
 
     _with_app(body)
+    assert git.ran("execute") == []
 
 
 def test_branch_push_waits_for_the_card_then_pull_on_the_other_machine(world):
@@ -846,12 +891,12 @@ def test_status_lists_local_branches_the_remote_master_does_not_hold(world):
 # --- Peer comparison table (claunch-gjjdp) --------------------------------
 
 
-def test_status_measures_each_peer_master_against_ours(world):
-    a, b = world["a"], world["b"]
-    ours = _git(a, "rev-parse", "master")
-    theirs = _commit(b, "theirs.txt")
-    _git(b, "push", "-q", "origin", "master")      # reaches this clone with the status fetch
-    _git(a, "remote", "add", "gh", "https://git.example/Org/Proj.git")
+def test_status_measures_each_peer_master_against_ours(fake):
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    ours = a.heads["master"]
+    theirs = b.commit()
+    b.push()                                       # reaches this clone with the status fetch
+    a.add_remote("gh", git.unreachable("https://git.example/Org/Proj.git"), fetch=False)
     shared = [{"name": "up", "key": "git.example/org/proj"}]
 
     def peer(sha):
@@ -878,6 +923,11 @@ def test_status_measures_each_peer_master_against_ours(world):
         assert doc["unreadable"] == ["pc-old"]
 
     _with_app(body, peers=peers)
+    # a tip this clone lacks is looked up and not counted; a known one is counted
+    looked = [c[4] for c in git.ran("ok") if c[2] == "cat-file"]
+    assert f"{'f' * 40}^{{commit}}" in looked
+    counted = [c[5] for c in git.ran("git") if c[2:4] == ("rev-list", "--left-right")]
+    assert counted == [f"{theirs}...{ours}"]
 
 
 def test_peer_distance_behind_and_diverged(world):
@@ -898,21 +948,18 @@ def test_peer_distance_behind_and_diverged(world):
 # --- The same facts from the CLI and the MCP status (claunch-1cvq4) -------
 
 
-def _status_world(world, monkeypatch):
+def _status_world(fake, monkeypatch):
     """pc-b pushed a master commit and published pc-b/s2-y; this clone has an
     unlanded, stamped branch. The relay is stood in for at the flow's seams."""
     from claude_launcher import reposync_flow
 
-    a, b = world["a"], world["b"]
-    theirs = _commit(b, "theirs.txt")
-    _git(b, "push", "-q", "origin", "master")
-    _git(b, "switch", "-q", "-c", "s2-y")
-    pub = _commit(b, "pub.txt")
-    _git(b, "push", "-q", "origin", "s2-y:refs/heads/pc-b/s2-y")
-    _git(a, "switch", "-q", "-c", "s1-open")
-    _git(a, "commit", "-q", "--allow-empty", "-m", "open work\n\nClaunch-Session: s42")
-    _git(a, "switch", "-q", "master")
-    _git(a, "remote", "add", "gh", "https://git.example/Org/Proj.git")
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    theirs = b.commit()
+    b.push()
+    pub = b.commit("s2-y")
+    b.push("s2-y", ref="pc-b/s2-y")
+    a.commit("s1-open", "open work", session="s42")
+    a.add_remote("gh", git.unreachable("https://git.example/Org/Proj.git"), fetch=False)
     shared = [{"name": "up", "key": "git.example/org/proj"}]
     peers = {"pc-b": [{"workspace": "proj", "remotes": shared,
                        "branches": {"master": {"sha": theirs, "tracking": []}}}]}
@@ -929,11 +976,11 @@ def _status_args(**kw):
     return argparse.Namespace(**{**base, **kw})
 
 
-def test_cli_status_reports_peer_distance_shared_and_unmerged(world, monkeypatch, capsys):
+def test_cli_status_reports_peer_distance_shared_and_unmerged(fake, monkeypatch, capsys):
     import json
     from claude_launcher import cli_reposync
 
-    theirs, pub = _status_world(world, monkeypatch)
+    theirs, pub = _status_world(fake, monkeypatch)
     assert cli_reposync._cmd_status(_status_args(json=True)) == 0
     doc = json.loads(capsys.readouterr().out)
     assert doc["fetched"] is True and doc["plan"]["action"] == "ff"
@@ -951,13 +998,15 @@ def test_cli_status_reports_peer_distance_shared_and_unmerged(world, monkeypatch
     assert "pc-b/s2-y" in text and pub[:8] in text
     assert "local branches origin/master does not hold (1):" in text
     assert "s1-open" in text and "[s42]" in text
+    git = fake["git"]
+    assert [c[1:] for c in git.ran("plan")] == [(fake["a"].path, "origin", None, True)] * 2
 
 
-def test_cli_status_without_fetch_plans_on_the_refs_as_they_are(world, monkeypatch, capsys):
+def test_cli_status_without_fetch_plans_on_the_refs_as_they_are(fake, monkeypatch, capsys):
     import json
     from claude_launcher import cli_reposync
 
-    _status_world(world, monkeypatch)
+    _status_world(fake, monkeypatch)
     assert cli_reposync._cmd_status(_status_args(no_fetch=True, json=True)) == 0
     doc = json.loads(capsys.readouterr().out)
     # nothing fetched: the push and the published branch are not here yet
@@ -967,19 +1016,23 @@ def test_cli_status_without_fetch_plans_on_the_refs_as_they_are(world, monkeypat
     assert [r["branch"] for r in doc["unmerged"]] == ["s1-open"]
     assert cli_reposync._cmd_status(_status_args(no_fetch=True)) == 0
     assert "(as of the last fetch)" in capsys.readouterr().out
+    git = fake["git"]
+    assert git.ran("fetch") == [], "--no-fetch fetches nothing"
+    assert {c[4] for c in git.ran("plan")} == {False}
 
 
-def test_mcp_status_carries_the_same_facts_without_fetching(world, monkeypatch):
+def test_mcp_status_carries_the_same_facts_without_fetching(fake, monkeypatch):
     from claude_launcher import reposync_mcp
 
-    theirs, pub = _status_world(world, monkeypatch)
-    _git(world["a"], "fetch", "-q", "origin")        # status itself does not fetch
+    theirs, pub = _status_world(fake, monkeypatch)
+    fake["a"].fetch()                                # status itself does not fetch
     doc = reposync_mcp.call_tool("repo_sync", {"action": "status", "workspace": "proj",
                                                "remote": "origin"})
     assert doc["fetched"] is False and doc["plan"]["action"] == "ff"
     assert doc["peers"][0]["distance"]["state"] == "ahead"
     assert [r["ref"] for r in doc["shared"]] == ["pc-b/s2-y"]
     assert [(r["branch"], r["session"]) for r in doc["unmerged"]] == [("s1-open", "s42")]
+    assert fake["git"].ran("fetch") == []
 
 
 # --- Worktrees per workspace (claunch-kjjta) ------------------------------
@@ -1028,12 +1081,12 @@ async def _history(client, name="proj"):
     return doc["history"]
 
 
-def test_history_records_what_ran_and_under_whose_approval(world):
+def test_history_records_what_ran_and_under_whose_approval(fake):
     """The approval card is in memory and says nothing about whether the
     push ran; the history keeps one line per operation that did, with the
     card a person answered. A refused card ran nothing and adds nothing."""
-    a, b = world["a"], world["b"]
-    mine = _commit(a, "mine.txt")
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    mine = a.commit()
 
     async def body(client):
         assert await _history(client) == []
@@ -1044,6 +1097,7 @@ def test_history_records_what_ran_and_under_whose_approval(world):
         await client.post("/api/reposync/workspaces/proj/sync",
                           json=_shown(plan, request=rid), headers=AUTH)
         assert await _history(client) == [], "a refused card ran nothing"
+        assert git.ran("execute") == []
 
         rid = (await (await client.post("/api/reposync/workspaces/proj/sync",
                                         json=_shown(plan), headers=AUTH)).json())["request"]
@@ -1061,9 +1115,9 @@ def test_history_records_what_ran_and_under_whose_approval(world):
         assert row["at"]
 
         # a fast-forward needs no card and says so
-        _git(b, "pull", "-q", "origin", "master")
-        tip = _commit(b, "theirs.txt")
-        _git(b, "push", "-q", "origin", "master")
+        b.pull()
+        tip = b.commit()
+        b.push()
         plan = await _status_plan(client)
         await client.post("/api/reposync/workspaces/proj/sync", json=_shown(plan), headers=AUTH)
         newest, older = await _history(client)
@@ -1072,17 +1126,18 @@ def test_history_records_what_ran_and_under_whose_approval(world):
         assert older["approval"]["request"] == rid
 
     _with_app(body)
+    assert [c[4] for c in git.ran("execute")] == ["push", "ff"]
 
 
-def test_history_records_a_branch_push_and_the_pull_on_the_other_side(world):
-    a, b = world["a"], world["b"]
-    _git(a, "switch", "-q", "-c", "s1-work")
-    tip = _commit(a, "work.txt")
-    workspaces.add(str(b), "proj-b")
+def test_history_records_a_branch_push_and_the_pull_on_the_other_side(fake):
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    tip = a.commit("s1-work")
+    workspaces.add(b.path, "proj-b")
 
     async def push(client):
         rid = (await (await client.post("/api/reposync/workspaces/proj/branch-push",
                                         json={"branch": "s1-work"}, headers=AUTH)).json())["request"]
+        assert git.ran("publish") == [], "no approval, no push"
         await client.post(f"/api/reposync/requests/{rid}/approve", headers=AUTH)
         resp = await client.post("/api/reposync/workspaces/proj/branch-push",
                                  json={"branch": "s1-work", "request": rid}, headers=AUTH)
@@ -1092,6 +1147,7 @@ def test_history_records_a_branch_push_and_the_pull_on_the_other_side(world):
             "publish", "s1-work", "pc-a/s1-work", tip)
         assert row["pushed"] is True and row["force"] is False
         assert row["approval"]["request"] == rid
+        assert git.ran("publish") == [("publish", a.path, "origin", "s1-work", "pc-a", False)]
 
     async def pull(client):
         resp = await client.post("/api/reposync/workspaces/proj-b/branch-pull",
@@ -1112,6 +1168,8 @@ def test_history_records_a_branch_push_and_the_pull_on_the_other_side(world):
 
     _with_app(push, me="pc-a")
     _with_app(pull, me="pc-b")
+    assert git.ran("receive") == [("receive", b.path, "origin", "pc-a", "s1-work"),
+                                  ("receive", b.path, "origin", "pc-a", "nope")]
 
 
 def test_history_from_the_cli_names_the_session_and_its_card(world, monkeypatch):
@@ -1211,7 +1269,7 @@ def test_history_gives_up_the_line_when_the_lock_is_held(tmp_path, monkeypatch):
     assert (tmp_path / "reposync-history.jsonl").read_text(encoding="utf-8").count("\n") == 1
 
 
-def test_history_entry_is_built_off_the_event_loop(world, monkeypatch):
+def test_history_entry_is_built_off_the_event_loop(fake, monkeypatch):
     """claunch-iaihd.2: history_entry runs git (repo_identity); the Sync
     panel's handlers build it inside the thread they hand to to_thread, so
     no git call blocks the daemon's event loop."""
@@ -1219,7 +1277,7 @@ def test_history_entry_is_built_off_the_event_loop(world, monkeypatch):
 
     from claude_launcher import reposync_flow
 
-    a, b = world["a"], world["b"]
+    a, b = fake["a"], fake["b"]
     real = reposync_flow.history_entry
     threads = []
 
@@ -1228,11 +1286,11 @@ def test_history_entry_is_built_off_the_event_loop(world, monkeypatch):
         return real(*args, **kw)
 
     monkeypatch.setattr(reposync_flow, "history_entry", spy)
-    _git(b, "pull", "-q", "origin", "master")
-    _commit(b, "theirs.txt")
-    _git(b, "push", "-q", "origin", "master")
-    _git(a, "branch", "s1-work")
-    workspaces.add(str(b), "proj-b")
+    b.pull()
+    b.commit()
+    b.push()
+    a.heads["s1-work"] = a.heads["master"]
+    workspaces.add(b.path, "proj-b")
     loop_threads = []
 
     async def body(client):
@@ -1415,26 +1473,24 @@ def test_usage_failure_keeps_the_last_number(world, monkeypatch):
     _with_app(second)
 
 
-def test_remote_comparisons_all_names_and_states(world, monkeypatch):
+def test_remote_comparisons_all_names_and_states(fake, monkeypatch):
     from claude_launcher import reposync, reposync_flow
-    a, b = world["a"], world["b"]
-    base = _git(a, "rev-parse", "HEAD")
-    ours = _commit(a, "ours-remote.txt")
-    theirs = _commit(b, "theirs-remote.txt")
-    _git(b, "push", "-q", "origin", "master")
-    _git(a, "fetch", "origin")
+    git, a, b, remote = fake["git"], fake["a"], fake["b"], fake["remote"]
+    base = a.heads["master"]
+    ours = a.commit()
+    theirs = b.commit()
+    b.push()
+    a.fetch()
     # Aliases of the same URL and filesystem remotes must all remain visible.
     for name in ("ahead", "equal", "behind", "missing", "unrelated"):
-        _git(a, "remote", "add", name, str(world["remote"]))
-    unrelated = _git(a, "commit-tree", f"{base}^{{tree}}", "-m", "unrelated root")
-    _git(a, "update-ref", "refs/remotes/unrelated/master", unrelated)
-    _git(a, "update-ref", "refs/remotes/ahead/master", base)
-    _git(a, "update-ref", "refs/remotes/equal/master", ours)
-    later = _commit(a, "later-remote.txt")
-    _git(a, "update-ref", "refs/remotes/behind/master", later)
-    _git(a, "reset", "--hard", ours)
+        a.add_remote(name, remote, fetch=False)
+    later = git.graph.commit(ours)
+    a.tracked["unrelated"]["master"] = git.graph.commit(None)
+    a.tracked["ahead"]["master"] = base
+    a.tracked["equal"]["master"] = ours
+    a.tracked["behind"]["master"] = later
     monkeypatch.setattr(reposync, "fetch", lambda *_: pytest.fail("cached view must not fetch"))
-    rows = {r["remote"]: r for r in reposync_flow.remote_comparisons(str(a), branch="master", do_fetch=False)}
+    rows = {r["remote"]: r for r in reposync_flow.remote_comparisons(a.path, branch="master", do_fetch=False)}
     assert set(rows) == {"origin", "ahead", "equal", "behind", "missing", "unrelated"}
     assert rows["origin"]["state"] == "diverged"
     assert (rows["origin"]["ahead"], rows["origin"]["behind"]) == (1, 1)
@@ -1445,24 +1501,27 @@ def test_remote_comparisons_all_names_and_states(world, monkeypatch):
     assert rows["missing"]["state"] == "missing-tracking"
     assert rows["unrelated"]["state"] == "unrelated"
     assert rows["missing"]["ahead"] is None
-    absent = reposync_flow.remote_comparisons(str(a), branch="absent", do_fetch=False)
+    absent = reposync_flow.remote_comparisons(a.path, branch="absent", do_fetch=False)
     assert all(r["state"] == "missing-local" for r in absent)
     assert all(not r["fetched"] for r in rows.values())
+    # diverged and unrelated are told apart by the merge base alone
+    bases = [c[3:] for c in git.ran("git") if c[2] == "merge-base"]
+    assert sorted(bases) == sorted([(ours, theirs), (ours, a.tracked["unrelated"]["master"])])
 
 
-def test_remote_comparisons_fetch_failure_and_api(world, monkeypatch):
+def test_remote_comparisons_fetch_failure_and_api(fake, monkeypatch):
     from claude_launcher import reposync
-    a = world["a"]
-    _git(a, "remote", "add", "alias", str(world["remote"]))
-    _git(a, "remote", "add", "broken", str(world["remote"]))
+    git, a, remote = fake["git"], fake["a"], fake["remote"]
+    a.add_remote("alias", remote)
+    a.add_remote("broken", remote)
     original = reposync.fetch
     fetched = []
 
-    def fetch(repo, remote):
-        fetched.append(remote)
-        if remote == "broken":
+    def fetch(repo, name):
+        fetched.append(name)
+        if name == "broken":
             raise reposync.SyncError("fetch failed for broken")
-        original(repo, remote)
+        original(repo, name)
 
     monkeypatch.setattr(reposync, "fetch", fetch)
 
@@ -1527,11 +1586,11 @@ def test_agent_parents_are_only_the_leader_when_the_repository_has_one(world, mo
     _with_app(body)
 
 
-def test_agent_parents_without_a_leader_are_sessions_in_no_mesh(world, monkeypatch):
+def test_agent_parents_without_a_leader_are_sessions_in_no_mesh(fake, monkeypatch):
     async def body(client):
-        parent, _ = _agent_parent(client, world, monkeypatch)
-        _extra_session(client, "member", world["a"])
-        _extra_session(client, "far-lead", world["b"])  # a leader of another repository
+        parent, _ = _agent_parent(client, fake, monkeypatch)
+        _extra_session(client, "member", fake["a"].path)
+        _extra_session(client, "far-lead", fake["b"].path)  # a leader of another repository
         mm = client.app["mesh"]
         mm.create("team")
         await mm.join("team", "member", handle="w1", role="worker")
@@ -1542,6 +1601,9 @@ def test_agent_parents_without_a_leader_are_sessions_in_no_mesh(world, monkeypat
         assert "member" not in rows and "far-lead" not in rows
 
     _with_app(body)
+    # the far leader was ruled out by comparing repositories, not by its role alone
+    asked = {c[1] for c in fake["git"].ran("common_dir")}
+    assert fake["b"].path in asked
 
 
 def test_pause_route_reports_the_sync_session_holding_the_repository(world, monkeypatch):
@@ -1575,24 +1637,23 @@ def test_pause_route_reports_the_sync_session_holding_the_repository(world, monk
 # --------------------------------------------------------------------------- #
 # several remotes at once (claunch-y3tuk)
 # --------------------------------------------------------------------------- #
-def _mirror(world, tmp_path):
-    """A second bare remote with the same history, fetched as ``mirror``."""
-    mirror = tmp_path / "mirror.git"
-    subprocess.run(["git", "clone", "-q", "--bare", str(world["remote"]), str(mirror)],
-                   check=True)
-    _git(world["a"], "remote", "add", "mirror", str(mirror))
-    _git(world["a"], "fetch", "-q", "mirror")
+def _fake_mirror(fake, tmp_path):
+    """A second remote with the same history, added to ``a`` as ``mirror``
+    and fetched (``git clone --bare`` + ``remote add`` + ``fetch``)."""
+    mirror = fake["git"].mirror(fake["remote"], str(tmp_path / "mirror.git"))
+    fake["a"].add_remote("mirror", mirror)
     return mirror
 
 
-def test_status_plans_each_checked_remote_and_orders_the_basis_first(world, tmp_path):
+def test_status_plans_each_checked_remote_and_orders_the_basis_first(fake, tmp_path):
     """The checked set is planned one remote at a time; the newest tip is the
     basis and the others follow as pushes (claunch-y3tuk). An unchecked
     remote is neither planned nor fetched into the comparison table."""
-    _mirror(world, tmp_path)
-    _git(world["a"], "remote", "add", "unused", "https://git.example/unused/repo")
-    _commit(world["b"], "theirs.txt")
-    _git(world["b"], "push", "-q", "origin", "master")
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    _fake_mirror(fake, tmp_path)
+    a.add_remote("unused", git.remote("https://git.example/unused/repo"), fetch=False)
+    b.commit()
+    b.push()
 
     async def body(client):
         resp = await client.get(
@@ -1612,17 +1673,21 @@ def test_status_plans_each_checked_remote_and_orders_the_basis_first(world, tmp_
         assert [r["remote"] for r in doc["remote_comparisons"]] == ["origin", "mirror"]
 
     _with_app(body)
+    # each checked remote is planned once, and the unchecked one is never fetched
+    assert [c[2] for c in git.ran("plan")] == ["origin", "mirror"]
+    assert {c[2] for c in git.ran("fetch")} == {"origin", "mirror"}
 
 
-def test_status_names_the_basis_candidates_and_refuses_an_older_pick(world, tmp_path):
+def test_status_names_the_basis_candidates_and_refuses_an_older_pick(fake, tmp_path):
     """The status says which checked remotes may be the basis and, for each
     other one, which candidate holds its tip; a requested basis that is behind
     is refused with the pick echoed back, so the panel can name both remotes
     instead of showing one basis in the picker and another in the order
     (claunch-j1894)."""
-    _mirror(world, tmp_path)
-    _commit(world["b"], "theirs.txt")
-    _git(world["b"], "push", "-q", "origin", "master")
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    _fake_mirror(fake, tmp_path)
+    b.commit()
+    b.push()
 
     async def body(client):
         doc = await (await client.get(
@@ -1642,13 +1707,14 @@ def test_status_names_the_basis_candidates_and_refuses_an_older_pick(world, tmp_
     _with_app(body)
 
 
-def test_status_names_remotes_that_are_not_on_one_line(world, tmp_path):
-    mirror = _mirror(world, tmp_path)
-    _commit(world["b"], "theirs.txt")
-    _git(world["b"], "push", "-q", "origin", "master")
-    c = _clone(mirror, tmp_path / "c", "origin")
-    _commit(c, "mirror-side.txt")
-    _git(c, "push", "-q", str(mirror), "master")
+def test_status_names_remotes_that_are_not_on_one_line(fake, tmp_path):
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    mirror = _fake_mirror(fake, tmp_path)
+    b.commit()
+    b.push()
+    c = git.clone(mirror, str(tmp_path / "c"))
+    c.commit()
+    c.push()
 
     async def body(client):
         doc = await (await client.get(
@@ -1659,16 +1725,21 @@ def test_status_names_remotes_that_are_not_on_one_line(world, tmp_path):
         assert doc["plan_error"]
 
     _with_app(body)
+    # the refusal is decided from the two tips: neither is an ancestor of the other
+    tips = {mirror.heads["master"], fake["remote"].heads["master"]}
+    assert any(c[2] == "merge-base" and {c[4], c[5]} == tips for c in git.ran("ok"))
+    assert git.ran("execute") == []
 
 
-def test_checked_remotes_converge_basis_first_then_push(world, tmp_path, monkeypatch):
+def test_checked_remotes_converge_basis_first_then_push(fake, tmp_path, monkeypatch):
     """Run what the panel would run: fast-forward onto the basis, then push
     the same master to the mirror. Both remotes end level."""
     from claude_launcher import reposync_flow
 
-    mirror = _mirror(world, tmp_path)
-    _commit(world["b"], "theirs.txt")
-    _git(world["b"], "push", "-q", "origin", "master")
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    mirror = _fake_mirror(fake, tmp_path)
+    b.commit()
+    b.push()
     monkeypatch.setattr(reposync_flow, "approval_mode", lambda: reposync_flow.AUTO)
 
     async def body(client):
@@ -1691,15 +1762,17 @@ def test_checked_remotes_converge_basis_first_then_push(world, tmp_path, monkeyp
         assert resp.status == 200, await resp.text()
         doc = await (await client.get(url, headers=AUTH)).json()
         assert all(r["plan"]["action"] == "up-to-date" for r in doc["plans"])
-        assert _git(mirror, "rev-parse", "master") == _git(world["remote"], "rev-parse", "master")
-        assert (_git(world["a"], "config", "--get", "claunch.reposync.remote")
+        assert mirror.heads["master"] == fake["remote"].heads["master"] == b.heads["master"]
+        assert (a.config["claunch.reposync.remote"]
                 == "origin"), "the basis, not the last mirror, is the remembered remote"
 
     _with_app(body)
+    assert [(c[2], c[4]) for c in git.ran("execute")] == [("origin", "ff"), ("mirror", "push")]
 
 
-def test_agent_preview_carries_the_checked_remotes_and_the_basis(world, tmp_path):
-    _mirror(world, tmp_path)
+def test_agent_preview_carries_the_checked_remotes_and_the_basis(fake, tmp_path):
+    git = fake["git"]
+    _fake_mirror(fake, tmp_path)
 
     async def body(client):
         doc = await (await client.get(
@@ -1723,18 +1796,20 @@ def test_agent_preview_carries_the_checked_remotes_and_the_basis(world, tmp_path
         assert "mirror" in out["prompt"]
 
     _with_app(body)
+    assert git.ran("execute") == [], "a preview runs nothing"
 
 
-def test_a_checked_remote_already_level_does_not_read_as_a_stale_plan(world, tmp_path):
+def test_a_checked_remote_already_level_does_not_read_as_a_stale_plan(fake, tmp_path):
     """Two checked remotes where one is already level is the ordinary case
     (the basis is the newest tip, so once the local branch is on it the basis
     is up to date). The panel sends every checked remote's tips; a remote it
     left out is not evidence that it moved, and a 409's fresh plans must be
     drawable by the same code as the panel's (claunch-y3tuk, CHANGES
     REQUESTED @ 90bf09d4)."""
-    _mirror(world, tmp_path)
-    _commit(world["b"], "theirs.txt")
-    _git(world["b"], "push", "-q", "origin", "master")
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    _fake_mirror(fake, tmp_path)
+    b.commit()
+    b.push()
 
     async def body(client):
         doc = await (await client.get(
@@ -1771,3 +1846,4 @@ def test_a_checked_remote_already_level_does_not_read_as_a_stale_plan(world, tmp
         assert [r["plan"]["repo"] for r in doc["plans"]] == [doc["repo"], doc["repo"]]
 
     _with_app(body)
+    assert git.ran("execute") == []
