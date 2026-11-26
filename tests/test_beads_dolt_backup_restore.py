@@ -199,20 +199,85 @@ def _alive(pid: int) -> bool:
         return True
 
 
+#: The files of a built rig that name where it was built, or its port.
+#: Measured (claunch-pfqla): after ``_backup_rig_body`` and a stop, a byte
+#: search of the whole rig finds the build directory only in the board's git
+#: config (the ``origin`` url) and the server config (``cfg_dir``), and the
+#: port only in the server config, ``metadata.json`` and the server log.
+#: The git-remote cache, which also holds a path, appears only after a push,
+#: and every push is a test's, after the relocation.
+_LOCATED = ("board/.git/config",
+            "home/.beads/shared-server/dolt-server-config.yaml")
+_METADATA = "board/.beads/metadata.json"
+
+
+def _build_rig(staging: Path) -> None:
+    """Build the rig in ``staging``, stopped, and record where and on which
+    port it was built (``rig.json``) so a copy can be moved."""
+    home = staging / "home"
+    shared = home / ".beads" / "shared-server"
+    shared.mkdir(parents=True)
+    # Before anything can start a server (claunch-7qowo).
+    reaper = ServerReaper(shared).start()
+    try:
+        rig = next(_backup_rig_body(staging, home))
+        _stop_server(rig)
+    finally:
+        reaper.close()
+    (staging / "rig.json").write_text(
+        json.dumps({"root": str(staging), "port": rig["port"]}),
+        encoding="utf-8")
+
+
+def _relocate(tree: Path, built: dict, root: Path, port: int) -> None:
+    """Rewrite a copied rig at ``tree`` so it names ``root`` and ``port``.
+
+    Then assert that no file under ``tree`` still names the build
+    directory: a path this list missed would point a test's bd at another
+    worker's rig, and this check is what says the list is complete."""
+    olds = {built["root"], Path(built["root"]).as_posix()}
+    for rel in _LOCATED:
+        path = tree / rel
+        text = path.read_text(encoding="utf-8")
+        for old in olds:
+            text = text.replace(old, str(root))
+        text = text.replace(f"port: {built['port']}\n", f"port: {port}\n")
+        path.write_text(text, encoding="utf-8")
+    meta = tree / _METADATA
+    data = json.loads(meta.read_text(encoding="utf-8"))
+    data["dolt_server_port"] = port
+    meta.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    (tree / "rig.json").unlink()
+    needles = [old.encode() for old in olds]
+    stale = [str(f.relative_to(tree)) for f in tree.rglob("*")
+             if f.is_file() and not f.name.endswith(".log")
+             and any(n in f.read_bytes() for n in needles)]
+    assert not stale, f"files still naming the build directory: {stale}"
+
+
 @pytest.fixture(scope="module")
 def _rig_template(tmp_path_factory):
-    """Build the rig once per module, stopped, plus a pristine copy of it.
+    """The run's rig, moved into this worker's directory, plus a pristine
+    copy of it.
 
-    Measured (claunch-pkd0f): ``bd init`` is ~50 s of each rig's ~55 s --
-    creating the ``rb`` and ``beads_global`` schemas -- while restoring a
-    copy and restarting the server is ~2.5 s. A live server cannot be shared
-    instead: the tests drop its database, delete its data directory and
-    re-init over it, so every test needs a board nobody else has touched.
+    Measured (claunch-pfqla, on /dev/shm): building the rig is ~17 s of CPU,
+    ``bd init`` 14 s of it, while restoring a copy and restarting the
+    server is ~1.5 s. A live server cannot be shared instead: the tests drop
+    its database, delete its data directory and re-init over it, so every
+    test needs a board nobody else has touched.
 
-    The copy is restored at the SAME absolute path, which keeps the port
-    and every path bd wrote valid: ``.beads/metadata.json`` holds the port,
-    and ``.beads/config.yaml``, the server config, ``rb/.dolt/repo_state.json``
-    and the git-remote cache hold absolute paths.
+    **Built once per run** (claunch-pfqla). A module-scoped fixture runs once
+    per xdist worker the module's tests land on, and the sweep's ``-n 8``
+    spreads this module's ten rig tests over up to eight workers, each of
+    which built its own rig. The rig is now built once, with the lock
+    ``tests/_bd_template.py`` uses for the board template (``_obtain``),
+    and each worker copies it and rewrites the build directory and port in
+    the files that hold them (``_LOCATED``, ``_METADATA``). Each worker's
+    copy keeps a port of its own, so the workers' servers do not collide.
+
+    Each test's restore is then at the SAME absolute path as this worker's
+    pristine copy names, which keeps every path bd writes during a test
+    valid.
     """
     import shutil
     if shutil.which("bd") is None:
@@ -227,23 +292,35 @@ def _rig_template(tmp_path_factory):
     # the ref lock to 278 characters on Windows, where git refuses it.
     # On ``/dev/shm`` where ``tests/_bd_template.py`` puts boards
     # (claunch-jkpmf); off Linux these are the two ``mktemp`` as before.
-    from _bd_template import board_dir, release
+    from _bd_template import _obtain, board_dir, board_root, release
+    shared_root = board_root(tmp_path_factory) / "dolt-rig"
+    shared_root.mkdir(exist_ok=True)
+    try:
+        built_dir = _obtain(shared_root, build=_build_rig)
+    except (RuntimeError, TimeoutError) as exc:
+        pytest.fail(f"the shared dolt rig failed to build: {exc}")
+    built = json.loads((built_dir / "rig.json").read_text(encoding="utf-8"))
+
     tmp_path = board_dir(tmp_path_factory, "d")
     pristine = board_dir(tmp_path_factory, "p")
+    port = _free_port()
+    _rmtree(pristine)
+    shutil.copytree(built_dir, pristine, symlinks=True)
+    _relocate(pristine, built, tmp_path, port)
 
     home = tmp_path / "home"
     shared = home / ".beads" / "shared-server"
-    shared.mkdir(parents=True)
+    shared.mkdir(parents=True, exist_ok=True)
     # Before anything can start a server: the reaper kills it at teardown,
     # when this fixture fails before its yield, and when pytest itself is
     # killed and no teardown runs at all (claunch-7qowo). It covers every
     # server the per-test restores start, since they run on the same config.
     reaper = ServerReaper(shared).start()
+    root = tmp_path / "board"
+    db = ["bd", "--db", str(root / ".beads" / "beads.db")]
+    rig = {"home": home, "env": _env(home, port), "port": port,
+           "remote": tmp_path / "remote.git", "root": root, "db": db}
     try:
-        rig = next(_backup_rig_body(tmp_path, home))
-        _stop_server(rig)
-        _rmtree(pristine)
-        shutil.copytree(tmp_path, pristine, symlinks=True)
         yield tmp_path, pristine, rig
     finally:
         reaper.close()
