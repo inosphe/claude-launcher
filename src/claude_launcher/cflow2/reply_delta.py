@@ -282,7 +282,7 @@ def prompt_diff(base: str, prompt: str) -> List[str]:
         if not line.startswith(("---", "+++"))]
 
 
-def fold_choices(payload: Any) -> Any:
+def fold_choices(payload: Any, *, session: str = "") -> Any:
     """Open choices of one node that differ only in their prompt, sent once
     (claunch-trh9f.11 D3): the first that carries its prompt in this reply
     stays whole and each later one keeps its ``instance``, ``opened_at`` and
@@ -292,7 +292,13 @@ def fold_choices(payload: Any) -> Any:
     would be no shorter than its prompt. Run on the reply as it goes out --
     after :func:`shape` -- so ``same_as`` always names a prompt this reply
     carries: a choice the delta left out or whose prompt was omitted is no
-    base and is not folded."""
+    base and is not folded.
+
+    :func:`shape` has already recorded every prompt it let through as sent
+    in full. A folded choice went out as a diff, so with ``session`` its
+    text id is taken back out of that set: a later whole reply then sends
+    its prompt again instead of pointing at a full text the driver never
+    got (claunch-trh9f.11 review)."""
     if not isinstance(payload, dict) or not isinstance(payload.get("choices"), list):
         return payload
     bases: Dict[Tuple[str, str], dict] = {}
@@ -319,6 +325,12 @@ def fold_choices(payload: Any) -> Any:
         folded = True
     if not folded:
         return payload
+    # an id a whole prompt in this reply still carries stays sent
+    whole = {str(c["text_id"]) for c in out
+             if isinstance(c, dict) and "prompt" in c and c.get("text_id")}
+    unrecord_sent(session, [str(c["text_id"]) for c in out
+                            if isinstance(c, dict) and "same_as" in c
+                            and c.get("text_id") and str(c["text_id"]) not in whole])
     return {**payload, "choices": out, "choices_folded": FOLD_NOTE}
 
 
@@ -404,6 +416,19 @@ def record_sent(session: str, ids: Iterable[str], *, forget: bool = False) -> No
         merged = have + [i for i in dict.fromkeys(new) if i not in seen]
         if merged != have or forget:
             _write_sent(session, merged)
+
+
+def unrecord_sent(session: str, ids: Iterable[str]) -> None:
+    """Take ``ids`` out of the session's sent set: their full text did not
+    reach the driver after all (a folded choice, claunch-trh9f.11)."""
+    gone = {i for i in ids if i}
+    if not session or not gone:
+        return
+    with _sent_lock:
+        have = sent_ids(session)
+        kept = [i for i in have if i not in gone]
+        if kept != have:
+            _write_sent(session, kept)
 
 
 def _prompted_ids(payload: dict) -> List[str]:

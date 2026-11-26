@@ -1348,3 +1348,36 @@ def test_a_delta_never_folds_onto_a_choice_it_left_out():
     folded = [c for c in out["choices"] if "prompt_diff" in c]
     for c in folded:
         assert "prompt" in names[c["same_as"]]
+
+
+def test_a_folded_choice_is_not_recorded_as_sent_in_full():
+    """A folded choice went out as a diff: after a restart (reset) the first
+    whole reply sends its prompt again, or folds it again -- it never says
+    the text went out in full before (claunch-trh9f.11 review)."""
+    daemon = Daemon()
+    p = _choices("x-1", "x-2")
+    base_id, folded_id = (c["text_id"] for c in p["choices"])
+    out = reply_delta.fold_choices(_shape(copy.deepcopy(p), daemon, tool="flow_status"),
+                                   session="s1")
+    assert out["choices"][1]["same_as"] == "m/issue-action@1"
+    sent = reply_delta.sent_ids("s1")
+    assert base_id in sent and folded_id not in sent
+    reply_delta.reset()
+    again = reply_delta.fold_choices(_shape(copy.deepcopy(p), daemon, tool="flow_status"),
+                                     session="s1")
+    second = again["choices"][1]
+    assert second.get("prompt_omitted") is not True
+    assert folded_id not in ((again.get("reply") or {}).get("prompt_omitted") or [])
+    # the base's text went out before, so it is omitted and the second
+    # choice is no longer folded: it goes out whole and is sent now
+    assert again["choices"][0].get("prompt_omitted") is True
+    assert second["prompt"] == p["choices"][1]["prompt"] and "same_as" not in second
+    assert folded_id in reply_delta.sent_ids("s1")
+
+
+def test_unfolding_keeps_an_id_a_whole_prompt_still_carries():
+    p = _choices("x-1", "x-1")  # same prompt, so the same text id
+    reply_delta.record_sent("s1", [p["choices"][0]["text_id"]])
+    out = reply_delta.fold_choices(copy.deepcopy(p), session="s1")
+    assert out["choices"][1]["same_as"] == "m/issue-action@1"
+    assert reply_delta.sent_ids("s1") == [p["choices"][0]["text_id"]]

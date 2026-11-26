@@ -937,7 +937,7 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
             out = reply_delta.dedupe_rules(out)
             # claunch-trh9f.11: after shape, so same_as names a choice whose
             # prompt this very reply carries
-            out = reply_delta.fold_choices(out)
+            out = reply_delta.fold_choices(out, session=_session())
     return out
 
 

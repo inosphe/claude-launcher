@@ -4141,6 +4141,8 @@ kill-on-end는 끝난 런의 id와 같은 `after_run` 기록이 있으면 세션
   접기는 delta 처리(`shape`) 뒤에 하므로 `same_as`는 언제나 같은 응답 안에서 prompt를 싣는
   choice를 가리킨다. diff가 prompt보다 짧지 않으면 접지 않는다. 접었으면
   `choices_folded` 한 줄이 그 형식을 적는다. `full=true`는 접지 않는다.
+  접은 choice의 `text_id`는 세션의 전송 기록(sent)에서 뺀다 — 드라이버가 받은 것은 diff이므로,
+  MCP 프로세스 재시작 뒤의 전체 응답은 그 prompt를 `prompt_omitted`로 생략하지 않는다.
 - 작업의 `prompt`·`done_when`·`returns`, `asks`는 줄이지 않는다.
 - `flow_status(results=[키])`는 그 키의 레코드를 전문으로, `flow_status(full=true)`는
   전체 payload를 돌려준다.
