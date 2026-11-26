@@ -4395,6 +4395,9 @@ def _to_review(tmp_path, monkeypatch):
 
 
 _REVIEWED = {"modules": ["tests/test_mesh.py"], "surfaces": "관련 표면 없음", "tried": []}
+#: A review that measured the branch behind its target: targeted-test runs
+#: preview_land, and the continue gate stands (claunch-az237.8.3).
+_REVIEWED_PREVIEW = {**_REVIEWED, "preview": True}
 
 
 def test_the_two_branch_race_settles_when_the_tests_finish(tmp_path, monkeypatch):
@@ -4477,13 +4480,16 @@ def test_the_continue_gate_is_a_persons_option_beside_the_tests():
     while guard.type != "try":
         guard = chart.node(guard.parent)
     assert "user-continued" in guard.get("catch")
+    # A header-bar defer of a changed_tests run lands in the same handler
+    # (claunch-az237.8.3).
+    assert "deferred" in guard.get("catch")
 
 
 def test_keep_continue_queues_the_run_and_goes_on_to_commit(tmp_path, monkeypatch):
     from claude_launcher.cflow2 import runtime
 
     st, kw = _to_review(tmp_path, monkeypatch)
-    st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
+    st = runtime.report(_one(st, "review"), "ok", _REVIEWED_PREVIEW, **kw)
     running = _one(st, "targeted-test")
     [gate] = _continue_gates(st)
     assert gate["chooser"] == "user"
@@ -4505,6 +4511,86 @@ def test_keep_continue_queues_the_run_and_goes_on_to_commit(tmp_path, monkeypatc
     [rec] = view["collections"]["pending_tests"]["items"]
     assert (rec["branch"], rec["status"], rec["done"], rec["pid"]) == \
         ("s1-x", "running", "/s/targeted-s1-x.exit", 4242)
+
+
+# -- claunch-az237.8.3: the header bar's Defer on the changed_tests path
+
+
+def test_a_header_bar_defer_goes_to_test_continued(tmp_path, monkeypatch):
+    """The path a person's defer takes: the root exits 75, targeted-test
+    reports ``deferred`` with the runner's done file and pid, the try sends
+    it to test-continued, and the run goes on to commit with the runner on
+    pending_tests -- no continue gate pressed."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_review(tmp_path, monkeypatch)
+    st = runtime.report(_one(st, "review"), "ok", {**_REVIEWED, "preview": False}, **kw)
+    [gate] = _continue_gates(st)
+    done = "/s/window-defer/0123456789ab.done"
+    st = runtime.report(_one(st, "targeted-test"), "deferred",
+                        {"done": done, "pid": 5151, "reason": "(none)",
+                         "by": "user (web)"}, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["test-continued"]
+    assert _continue_gates(st) == [], "the race settled on the tests branch"
+    assert st["result"]["targeted-test"]["outcome"] == "deferred"
+    st = runtime.report(_one(st, "test-continued"), "ok",
+                        {"branch": "s1-x", "base": "master", "done": done, "pid": 5151,
+                         "reason": "(none)", "issue": "claunch-x", "open": True}, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["commit"]
+    view = runtime.collection_view(cwd=kw["cwd"], scope=kw["scope"])
+    [rec] = view["collections"]["pending_tests"]["items"]
+    assert (rec["branch"], rec["status"], rec["done"], rec["pid"], rec["reason"]) == \
+        ("s1-x", "running", done, 5151, "(none)")
+    journal = runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+    left = [e for e in journal if e.get("event") == "left"
+            and e.get("instance") == gate["instance"]]
+    assert left and left[-1]["outcome"] == "cancelled"
+
+
+@pytest.mark.parametrize("review", [_REVIEWED, {**_REVIEWED, "preview": False}],
+                         ids=["no-preview-field", "preview-false"])
+def test_the_continue_gate_is_closed_on_the_changed_tests_path(tmp_path, monkeypatch, review):
+    """keep-continue stands only for a preview_land run: a changed_tests run
+    is deferred from the header bar instead (claunch-az237.8.3, d3)."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_review(tmp_path, monkeypatch)
+    st = runtime.report(_one(st, "review"), "ok", review, **kw)
+    [gate] = _continue_gates(st)
+    with pytest.raises(runtime.FlowError):
+        runtime.select(gate["instance"], "keep-continue", reason="later",
+                       caller="user", **kw)
+    assert [t["label"] for t in st["tasks"]] == ["targeted-test"]
+
+
+def test_the_continue_gate_opens_on_the_preview_path(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_review(tmp_path, monkeypatch)
+    [gate] = _continue_gates(st)
+    # Before review reports, nobody knows the path: the gate stays shut.
+    with pytest.raises(runtime.FlowError):
+        runtime.select(gate["instance"], "keep-continue", reason="early",
+                       caller="user", **kw)
+    st = runtime.report(_one(st, "review"), "ok", _REVIEWED_PREVIEW, **kw)
+    st = runtime.select(gate["instance"], "keep-continue", reason="behind master; later",
+                        caller="user", **kw)
+    assert [t["label"] for t in st["tasks"]] == ["test-continued"]
+
+
+def test_targeted_test_says_when_to_pass_defer_aware():
+    doc = _tracked_yaml(V2)
+    node = doc["nodes"]["targeted-test"]
+    prompt = _flat(node["prompt"])
+    assert "`--defer-aware`를 붙인다" in prompt
+    assert "mode가 main이거나 `preview`가 true면 `--defer-aware`를 붙이지 않는다" in prompt
+    assert "`HUMAN VERDICT: defer by <누구>`" in prompt
+    assert "비었으면 `(none)`이다" in prompt
+    assert "오지 않는다" not in prompt.split("헤더바 defer")[-1].split("──")[0]
+    assert set(node["returns"]["deferred"]) == {"done", "pid", "reason", "by"}
+    assert "preview" in doc["nodes"]["review"]["returns"]["ok"]
+    continued = _flat(doc["nodes"]["test-continued"]["prompt"])
+    assert "헤더바 defer" in continued and "keep-continue" in continued
 
 
 def _pending_run(tmp_path, monkeypatch):

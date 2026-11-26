@@ -2891,6 +2891,7 @@ async def h_window_acquire(request: web.Request) -> web.Response:
         # ... and may be deferred: it runs its tests in a runner it can hand
         # the grant to (claunch-az237.8.1). Off unless said, per run.
         defer_aware=bool(body.get("defer_aware")),
+        defer_queued=bool(body.get("defer_queued")),
     )
     if result.get("error"):
         return json_response(result, status=400)
@@ -3136,7 +3137,7 @@ async def h_window_handoff(request: web.Request) -> web.Response:
 
     ``{grant_id, pid}``: the root asks after it read ``defer``, and exits 75
     only on a 200 -- so the grant never names a dead root. Refused (409)
-    unless the run is held and deferred and ``pid`` is a process its root
+    unless the run is held or waiting and deferred and ``pid`` is a process its root
     started; a pid is only this machine's to check, so a remote caller is
     refused (403).
     """
@@ -3153,7 +3154,8 @@ async def h_window_handoff(request: web.Request) -> web.Response:
     from . import window_verdict
 
     window = request.app["window"]
-    holder = window.holder_view(grant_id) or {}
+    # A held run, or a waiting one deferred in the queue (claunch-az237.8.3).
+    holder = window.run_view(grant_id) or {}
     root = int(holder.get("pid") or 0)
     tree = await asyncio.to_thread(window_verdict.runner_descendants, root) if root > 0 else []
     answer = window.handoff(grant_id, pid, lambda _root: tree)

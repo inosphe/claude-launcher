@@ -5051,6 +5051,38 @@ def test_a_defer_aware_gate_hands_its_tests_to_a_runner(repo, gate, monkeypatch)
     assert seen[0]["defer_aware"] is False and handed == []
 
 
+
+def test_a_gate_deferred_while_waiting_hands_its_place_and_files_nothing(
+    repo, gate, monkeypatch
+):
+    """claunch-az237.8.3: a defer while the run waits is QueuedDefer. A
+    ``--defer-aware`` root hands the place to its runner (same argv) and
+    exits 75 with no receipt -- the runner files the measured one. Without
+    the flag nothing is handed and the run cannot tell (no receipt)."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    grant = changed_tests.test_window.WindowGrant(
+        "targeted", "g-q", 1, "daemon", 0.0, None, _owns=False)
+    exc = changed_tests.test_window.QueuedDefer(_DEFER, grant, wait=60, workers=1, label="x")
+
+    def deferred(*args, **kwargs):
+        raise exc
+
+    handed = []
+    monkeypatch.setattr(changed_tests.test_window, "acquire", deferred)
+    monkeypatch.setattr(changed_tests.test_window, "defer_waiting",
+                        lambda e, argv: handed.append((e, argv)) or 75)
+    assert gate("--defer-aware") == 75
+    assert gate.runs() == 0
+    [(got, argv)] = handed
+    assert got is exc and argv[-1] == "--defer-aware"
+    assert Path(argv[1]) == Path(changed_tests.__file__).resolve()
+    assert list(changed_tests.receipts_dir(repo, gate.receipts).glob("*.json")) == []
+
+    handed.clear()
+    assert gate() == changed_tests.CANNOT_TELL
+    assert handed == [] and gate.runs() == 0
+
+
 def test_the_runner_of_a_defer_aware_gate_runs_the_tests(repo, gate, monkeypatch):
     _write(repo, "src/pkg/mesh.py", "x = 2\n")
     monkeypatch.setattr(changed_tests.test_window, "acquire", lambda *a, **kw: _plain_grant())

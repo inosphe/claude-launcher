@@ -132,6 +132,26 @@ class HumanVerdict(WindowUnavailable):
         super().__init__(verdict_line(self.verdict, ran=False))
 
 
+class QueuedDefer(HumanVerdict):
+    """A person deferred this run while it waited (claunch-az237.8.3).
+
+    Raised by :func:`acquire` for a ``defer_aware`` request: the daemon kept
+    the run's place in the queue and waits for the root to hand it to a
+    runner (:func:`defer_waiting`). ``grant`` names that place; it holds
+    nothing yet, so releasing it is a no-op. A caller that knows only
+    :class:`HumanVerdict` exits 75 without a runner, and the place lapses
+    after the daemon's reattach grace.
+    """
+
+    def __init__(self, verdict: dict, grant: "WindowGrant", *, wait: float,
+                 workers: int, label: str):
+        super().__init__(verdict)
+        self.grant = grant
+        self.wait = float(wait)
+        self.workers = int(workers or 0)
+        self.label = label
+
+
 def verdict_line(verdict: Optional[Mapping], *, ran: bool = True) -> str:
     """One line for a run a person judged, as callers print it."""
     verdict = verdict or {}
@@ -326,8 +346,13 @@ def defer_state_dir() -> Path:
     return Path(tempfile.mkdtemp(prefix="claunch-defer-"))
 
 
-def _runner_grant() -> Optional[WindowGrant]:
-    """The grant a deferrable root handed this runner, or None."""
+def _runner_grant():
+    """The grant a deferrable root handed this runner, or None.
+
+    A run deferred while it waited was handed a place in the queue, not a
+    grant (claunch-az237.8.3): the answer is then the spec ``acquire`` asks
+    again with -- the request id, the pid the place names, the wait left.
+    """
     raw = os.environ.pop(WINDOW_DEFER_RUNNER_ENV, "")
     if not raw:
         return None
@@ -345,6 +370,10 @@ def _runner_grant() -> Optional[WindowGrant]:
     _runner_state.update({"done": spec.get("done") or "", "grant_id": grant_id})
     if spec.get("watch") == "stdin":
         _watch_root(sys.stdin.fileno())
+    if isinstance(spec.get("rejoin"), dict):
+        rejoin = dict(spec["rejoin"])
+        rejoin.update({"grant_id": grant_id, "cls": cls, "advisory_n": workers})
+        return rejoin
     return WindowGrant(
         cls=cls,
         grant_id=grant_id,
@@ -393,6 +422,9 @@ def _watch_root(fd: int) -> None:
     polling (no pid reuse, no poll delay)."""
     import threading
 
+    handed = threading.Event()
+    _runner_state["handed_event"] = handed
+
     def watch() -> None:
         # os.read on the raw fd: a thread blocked in the buffered
         # sys.stdin.read holds its lock, and the interpreter aborts on it at
@@ -403,6 +435,7 @@ def _watch_root(fd: int) -> None:
             got = b""
         if got == HANDOFF_BYTE:
             _runner_state["handed"] = True
+            handed.set()
             return
         print("the deferrable root ended before a handoff; ending its runner "
               "and its tests (they would run outside the window)",
@@ -441,37 +474,7 @@ def run_deferrable(grant: WindowGrant, argv: Sequence[str], *,
     verdict had come. The caller still releases ``grant`` afterwards (a
     no-op once it was handed off).
     """
-    import json
-
-    state = state_dir or defer_state_dir()
-    done = state / f"{grant.grant_id}.done"
-    pid_file = state / f"{grant.grant_id}.pid"
-    env = dict(os.environ)
-    env[WINDOW_DEFER_RUNNER_ENV] = json.dumps({
-        "grant_id": grant.grant_id, "cls": grant.cls, "advisory_n": grant.advisory_n,
-        "wait_seconds": grant.wait_seconds, "done": str(done),
-        "watch": "stdin",
-    })
-    kw: dict = {}
-    if os.name == "nt":
-        kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    else:
-        # Its own session: the root's caller (a shell, a ``timeout``) may end
-        # the root's process group once the root exits 75.
-        kw["start_new_session"] = True
-    # The runner's stdin is a pipe only this root writes: its EOF tells the
-    # runner the root died before a handoff (see ``_watch_root``).
-    proc = subprocess.Popen(list(argv), env=env, stdin=subprocess.PIPE, **kw)
-    # The pid file names the pid the grant is handed to (proc.pid), written
-    # here before the poll loop, so before any exit 75. The runner does not
-    # write it: on Windows a venv's python.exe is a launcher that starts the
-    # interpreter as its child, so the runner's os.getpid() is not proc.pid
-    # (claunch-5xqhd.3.4). On POSIX Popen execs argv in the forked child, so
-    # proc.pid is the runner's own pid and the file's content is unchanged.
-    with contextlib.suppress(OSError):
-        tmp = Path(str(pid_file) + ".tmp")
-        tmp.write_text(f"{proc.pid}\n", encoding="ascii")
-        os.replace(tmp, pid_file)
+    proc, done, pid_file = _start_runner(grant, argv, state_dir)
     tried = False
     try:
         while True:
@@ -501,21 +504,100 @@ def run_deferrable(grant: WindowGrant, argv: Sequence[str], *,
             # runner sees EOF and ends its tree although it holds the grant:
             # the grant is released with it (no window leak) and no done file
             # is written, so the deferred run reads as lost. That is intended.
-            with contextlib.suppress(OSError, ValueError):
-                proc.stdin.write(HANDOFF_BYTE)
-                proc.stdin.flush()
+            _release_runner(proc)
             print(verdict_line(verdict), flush=True)
             print(f"the tests go on in pid {proc.pid}; its exit will be "
                   f"written to {done} (pid file {pid_file}), and its receipt "
                   f"carries the result with this verdict", flush=True)
             return DEFER_EXIT
     except KeyboardInterrupt:
-        # The runner is in its own session and got no SIGINT: end it with us.
-        with contextlib.suppress(OSError):
-            proc.terminate()
-        with contextlib.suppress(Exception):
-            proc.wait(timeout=10)
+        _stop_runner(proc)
         raise
+
+
+def defer_waiting(exc: QueuedDefer, argv: Sequence[str], *,
+                  state_dir: Optional[Path] = None) -> int:
+    """The root's side of a defer that came while the run waited
+    (claunch-az237.8.3): start ``argv`` as the runner, hand it the run's
+    place in the queue, and return :data:`DEFER_EXIT`.
+
+    The runner asks again with the place's request id (``acquire``), waits
+    in that place, runs the tests and writes its exit -- a timeout or a
+    cancel in the queue included -- to the done file. A handoff the daemon
+    refuses ends the runner before it asked, and is raised as
+    :class:`WindowUnavailable`: nobody would wait in the place.
+    """
+    grant = exc.grant
+    rejoin = {"wait": max(1.0, exc.wait), "workers": exc.workers, "label": exc.label}
+    proc, done, pid_file = _start_runner(grant, argv, state_dir, rejoin=rejoin)
+    why = grant.handoff(proc.pid)
+    if why is not None:
+        _stop_runner(proc)
+        raise WindowUnavailable(
+            f"the deferred run could not hand its place in the queue to its "
+            f"runner ({why})")
+    _release_runner(proc)
+    print(verdict_line(exc.verdict, ran=False).replace(
+        " (the tests did not run)", " (while it waited)"), flush=True)
+    print(f"the run waits on in its place as pid {proc.pid}; its exit will be "
+          f"written to {done} (pid file {pid_file}), and its receipt carries "
+          f"the result with this verdict", flush=True)
+    return DEFER_EXIT
+
+
+def _release_runner(proc) -> None:
+    """Tell the runner the handoff is done (its root may now exit)."""
+    with contextlib.suppress(OSError, ValueError):
+        proc.stdin.write(HANDOFF_BYTE)
+        proc.stdin.flush()
+
+
+def _stop_runner(proc) -> None:
+    # The runner is in its own session and got no SIGINT: end it with us.
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    with contextlib.suppress(Exception):
+        proc.wait(timeout=10)
+
+
+def _start_runner(grant: WindowGrant, argv: Sequence[str],
+                  state_dir: Optional[Path], *, rejoin: Optional[dict] = None):
+    """Start ``argv`` as ``grant``'s runner; ``(proc, done, pid_file)``."""
+    import json
+
+    state = state_dir or defer_state_dir()
+    done = state / f"{grant.grant_id}.done"
+    pid_file = state / f"{grant.grant_id}.pid"
+    env = dict(os.environ)
+    spec = {
+        "grant_id": grant.grant_id, "cls": grant.cls, "advisory_n": grant.advisory_n,
+        "wait_seconds": grant.wait_seconds, "done": str(done),
+        "watch": "stdin",
+    }
+    if rejoin is not None:
+        spec["rejoin"] = dict(rejoin, pid_file=str(pid_file))
+    env[WINDOW_DEFER_RUNNER_ENV] = json.dumps(spec)
+    kw: dict = {}
+    if os.name == "nt":
+        kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        # Its own session: the root's caller (a shell, a ``timeout``) may end
+        # the root's process group once the root exits 75.
+        kw["start_new_session"] = True
+    # The runner's stdin is a pipe only this root writes: its EOF tells the
+    # runner the root died before a handoff (see ``_watch_root``).
+    proc = subprocess.Popen(list(argv), env=env, stdin=subprocess.PIPE, **kw)
+    # The pid file names the pid the grant is handed to (proc.pid), written
+    # here before the poll loop, so before any exit 75. The runner does not
+    # write it: on Windows a venv's python.exe is a launcher that starts the
+    # interpreter as its child, so the runner's os.getpid() is not proc.pid
+    # (claunch-5xqhd.3.4). On POSIX Popen execs argv in the forked child, so
+    # proc.pid is the runner's own pid and the file's content is unchanged.
+    with contextlib.suppress(OSError):
+        tmp = Path(str(pid_file) + ".tmp")
+        tmp.write_text(f"{proc.pid}\n", encoding="ascii")
+        os.replace(tmp, pid_file)
+    return proc, done, pid_file
 
 
 def inherited_grant() -> Optional[WindowGrant]:
@@ -592,10 +674,11 @@ def acquire(
     if isinstance(priority, bool) or not isinstance(priority, int):
         raise ValueError("priority must be an integer")
     runner = _runner_grant()
-    if runner is not None:
+    if isinstance(runner, WindowGrant):
         # A deferrable root acquired this run's grant and started us to run
         # its tests (run_deferrable): take that grant, queue for nothing.
         return runner
+    rejoin = runner  # a place in the queue handed to us (defer_waiting), or None
     inherited = inherited_grant()
     if inherited is not None:
         if priority < 0:
@@ -625,6 +708,11 @@ def acquire(
             )
             return WindowGrant(cls, "disabled", width, "disabled", 0.0, owner)
 
+    if rejoin is not None:
+        cls = str(rejoin.get("cls") or cls)
+        wait = float(rejoin.get("wait") or wait)
+        workers = int(rejoin.get("workers") or workers)
+        label = str(rejoin.get("label") or label)
     started = time.monotonic()
     client = daemon_client.connect()
     if client is not None:
@@ -648,6 +736,15 @@ def acquire(
             body["verdict_aware"] = True
         if defer_aware:
             body["defer_aware"] = True
+            # ... while it waits too: this client hands its place in the
+            # queue to a runner (defer_waiting; claunch-az237.8.3).
+            body["defer_queued"] = True
+        if rejoin is not None:
+            # The place the root handed us: its request id, and the pid it
+            # now names (the root's proc.pid -- on Windows a venv launcher
+            # is not os.getpid()).
+            body["request_id"] = str(rejoin["grant_id"])
+            body["pid"] = _handed_pid(rejoin)
         if workers:
             body["workers"] = max(1, int(workers))
         if min_workers:
@@ -693,6 +790,15 @@ def acquire(
                 raise WindowUnavailable("background tests require the daemon priority queue") from exc
             raise WindowUnavailable(f"daemon test window unavailable: {exc}") from exc
         if isinstance(result.get("verdict"), dict):
+            if result.get("deferred") and result.get("grant_id"):
+                raise QueuedDefer(
+                    result["verdict"],
+                    WindowGrant(cls=cls, grant_id=str(result["grant_id"]), advisory_n=1,
+                                source="daemon", wait_seconds=0.0, session=owner,
+                                _client=client, _owns=False),
+                    wait=wait - (time.monotonic() - started), workers=workers,
+                    label=label,
+                )
             raise HumanVerdict(result["verdict"])
         if result.get("borrowed"):
             result = _await_borrowed(client, result, cls, owner, started, wait, priority)
@@ -730,6 +836,21 @@ def acquire(
     if priority < 0:
         raise WindowUnavailable("background tests require the daemon priority queue")
     raise WindowUnavailable("daemon test window unavailable")
+
+
+def _handed_pid(rejoin: Mapping) -> int:
+    """The pid a handed place names, once the root's handoff is done.
+
+    The runner asks only after the root wrote :data:`HANDOFF_BYTE`: before
+    it, the place still names the root and the daemon would take this
+    request for a new one. The pid is the root's pid file (proc.pid)."""
+    handed = _runner_state.get("handed_event")
+    if handed is not None:
+        handed.wait()
+    pid_file = rejoin.get("pid_file") or ""
+    with contextlib.suppress(OSError, ValueError):
+        return int(Path(pid_file).read_text(encoding="ascii").strip())
+    return os.getpid()
 
 
 def _post_acquire(client, body: dict, wait: float, started: float):

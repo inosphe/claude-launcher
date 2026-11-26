@@ -27556,11 +27556,13 @@ function windowVerdictBlock(entry) {
   return "";
 }
 
-/* Is there a defer button for this entry at all? Only a held run whose
-   request said defer_aware can be deferred (claunch-az237.8.1): any other
-   root would end its tests, so the button is absent, not disabled. */
+/* Is there a defer button for this entry at all? Only a run whose request
+   said defer_aware can be deferred (claunch-az237.8.1): any other root would
+   end its tests, so the button is absent, not disabled. A waiting run also
+   needs defer_queued -- its root hands the place in the queue to a runner
+   (claunch-az237.8.3); a client from before that cannot. */
 function windowDeferShown(entry, queued = false) {
-  return !!(entry && entry.defer_aware && !queued);
+  return !!(entry && entry.defer_aware && (!queued || entry.defer_queued));
 }
 
 /* The verdict buttons one entry carries: [verdict, label, title]. */
@@ -27584,7 +27586,7 @@ async function windowJudge(entry, verdict) {
   const what = verdict === "skip"
     ? "Skip this run? It ends now and counts as PASSED."
     : verdict === "defer"
-      ? "Defer this run? The waiting caller goes on now and the run counts as DEFERRED; the tests run to the end and their receipt carries the result."
+      ? "Defer this run? The waiting caller goes on now and the run counts as DEFERRED; the tests run to the end (a run still waiting keeps its place in the queue) and their receipt carries the result."
       : "Reject this run? It ends now and counts as FAILED.";
   const reason = prompt(`${what}\n${entry.label || grantId}\n\nReason (optional):`, "");
   if (reason === null) return "";

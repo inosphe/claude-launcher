@@ -494,6 +494,10 @@ def _cmd_run(args) -> int:
         print("window run wants a command: claunch window run [options] -- <command>",
               file=sys.stderr)
         return 2
+    # The same command line as this process, run as its runner on a defer.
+    runner = [sys.executable, "-c",
+              "import sys; from claude_launcher.cli import main; sys.exit(main())",
+              *sys.argv[1:]]
     try:
         grant = test_window.acquire(
             args.cls,
@@ -504,6 +508,17 @@ def _cmd_run(args) -> int:
             verdict_aware=True,
             defer_aware=bool(getattr(args, "defer_aware", False)),
         )
+    except test_window.QueuedDefer as exc:
+        # Deferred while it waited (claunch-az237.8.3): the runner takes the
+        # place in the queue and runs the command; this root exits 75.
+        if not getattr(args, "defer_aware", False) or test_window.is_runner():
+            print(f"window run: {exc}", file=sys.stderr)
+            return 1
+        try:
+            return test_window.defer_waiting(exc, runner)
+        except test_window.WindowUnavailable as why:
+            print(f"window run: {why}", file=sys.stderr)
+            return 1
     except test_window.HumanVerdict as exc:
         print(f"window run: {exc}", file=sys.stderr)
         return exc.exit_code
@@ -512,9 +527,6 @@ def _cmd_run(args) -> int:
         return 1
     if getattr(args, "defer_aware", False) and grant.source == "daemon" \
             and not test_window.is_runner():
-        runner = [sys.executable, "-c",
-                  "import sys; from claude_launcher.cli import main; sys.exit(main())",
-                  *sys.argv[1:]]
         try:
             return test_window.run_deferrable(grant, runner)
         finally:

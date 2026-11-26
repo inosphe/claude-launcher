@@ -584,7 +584,7 @@ inputs:
       pane(Retrospection 탭)에서 확정할 때 기록한다
     group: 지식 기록
     set_by: [user]
-  # 결과 대기 실행의 상한(keep-continue, claunch-uucld). 사람이 표적 테스트를
+  # 결과 대기 실행의 상한(defer·keep-continue, claunch-uucld, claunch-az237.8.3). 사람이 표적 테스트를
   # 기다리지 않고 회차를 닫으면 그 실행은 pending_tests에 running으로 남는다.
   # running이 이 수에 닿으면 rounds가 다음 회차를 열지 않고 결과 하나를 기다린다.
   # window의 표적 실행은 세션당 하나이므로 이 수는 동시 실행 수가 아니라 결과가
@@ -594,7 +594,7 @@ inputs:
     default: 3
     label: 결과 대기 실행 상한
     help: >-
-      표적 테스트 결과를 기다리지 않고 닫은 회차(keep-continue)의 실행 가운데 결과가 아직
+      표적 테스트 결과를 기다리지 않고 닫은 회차(헤더바 defer·keep-continue)의 실행 가운데 결과가 아직
       오지 않은 것의 최대 수. 이 수에 닿으면 다음 회차를 열기 전에 결과 하나를 기다린다
     group: 테스트
     set_by: [user]
@@ -626,7 +626,7 @@ collections:
       reset_at: [finish]
       drop: settled
       inherit: true
-  # 결과를 기다리지 않고 닫은 회차의 표적 실행(keep-continue, claunch-uucld).
+  # 결과를 기다리지 않고 닫은 회차의 표적 실행(defer·keep-continue, claunch-uucld).
   # test-continued가 running으로 올리고, 데몬의 watch가 done 파일·pid로
   # finished/lost로 옮긴다. 회차 경계의 pending-collect가 finished를 green/red로
   # 판정하고 lost를 다시 띄운다. green은 land-only 회차가 착지시키고 landed로
@@ -1823,7 +1823,7 @@ nodes:
       지금 브랜치를 그대로 쓴다 — 이 회차의 산출물은 새 커밋이 아니라 이미
       있는 커밋이다.
 
-      ── 결과 대기 브랜치가 있을 때 (keep-continue, claunch-uucld) ──
+      ── 결과 대기 브랜치가 있을 때 (defer·keep-continue, claunch-uucld) ──
       이 런의 pending_tests 대기열에 settled가 아닌 항목이 있으면
       (`flow_collection` list) 그 브랜치들은 동결된 것으로 본다 — 그 tip이
       측정 대상이므로 거기에 커밋하지 않는다(위 조건 3과 같은 이유).
@@ -2183,10 +2183,11 @@ nodes:
     effects: [board.write, mesh.send]
 
   tests-pending-mark:
-    title: 결과 대기 마감 (keep-continue)
+    title: 결과 대기 마감 (defer·keep-continue)
     prompt: |
       이 회차는 표적 테스트 결과를 기다리지 않고 닫는다(claunch-uucld). 사람이
-      keep-continue를 골랐고 실행은 pending_tests 대기열에 있다:
+      헤더바 defer나 keep-continue로 결과를 기다리지 않기로 했고 실행은 pending_tests
+      대기열에 있다:
       ${data.pending}. 착지 요청은 세우지 않는다 — 착지는 결과가 green으로
       걷힌 뒤 land-only 회차가 한다. 이 스텝은 그때까지 브랜치를 잃지 않게
       두고 그 사실을 보드에 남긴다.
@@ -3367,7 +3368,7 @@ nodes:
         원래 이슈에 `TESTS @ <tip>: <명령> — red <수치> — fix <새 이슈 id>`를
         남긴다. 그 브랜치와 그 위에 쌓인 항목의 착지는 green이 덮을 때까지
         보류된다.
-      · 수정 회차가 keep-continue로 다시 결과 대기에 오르면 그 항목의 fix에
+      · 수정 회차가 defer·keep-continue로 다시 결과 대기에 오르면 그 항목의 fix에
         red 항목의 branch를 set한다(이 회차의 test-continued가 아니라 여기서,
         수정 이슈 본문의 `pending-fix:` 줄로 찾는다).
 
@@ -3391,12 +3392,20 @@ nodes:
       ok: {green: list, red: list, rerun: list, dropped: "list?", fixes: "list?"}
     effects: [fs.write, board.write, mesh.send]
   test-continued:
-    title: 표적 테스트 결과 대기 등록 (keep-continue)
+    title: 표적 테스트 결과 대기 등록 (defer·keep-continue)
     prompt: |
-      표적 테스트가 도는 동안 사람이 test-continue-gate의 keep-continue를
-      골랐다(claunch-uucld; flow_status의 `person_picks` 마지막 항목). 그
-      reason을 보고에 그대로 옮긴다. 이 회차는 테스트 결과를 기다리지 않고
-      커밋으로 가며, 결과는 뒤의 회차 경계(pending-collect)에서 걷는다.
+      사람이 표적 테스트의 결과를 기다리지 않기로 했다. 들어오는 길은 둘이다:
+      · **헤더바 defer**(claunch-az237.8.3): targeted-test가 `deferred`로 끝났다
+        (`${result['targeted-test'].value.done}`, pid
+        `${result['targeted-test'].value.pid}`, 사유
+        `${result['targeted-test'].value.reason}`). done·pid는 그 값(러너의 것)을
+        그대로 쓰고, reason도 그대로 옮긴다(빈 사유는 `(none)`). 아래 1의
+        「다시 띄운다」는 이 길에 해당하지 않는다 — 러너가 이미 돌고 있다.
+      · **keep-continue**(claunch-uucld, preview_land 실행): test-continue-gate의
+        keep-continue를 골랐다(flow_status의 `person_picks` 마지막 항목). 그
+        reason을 보고에 그대로 옮긴다.
+      어느 길이든 이 회차는 테스트 결과를 기다리지 않고 커밋으로 가며, 결과는 뒤의
+      회차 경계(pending-collect)에서 걷는다.
 
       ── 1. 실행을 살려 둔다 ──
       · 셸에서 돌고 있는 표적 실행은 멈추지 않는다. 런이 targeted-test 작업을
@@ -3445,8 +3454,8 @@ nodes:
       실행을 기다리지 않는다. 같은 트리를 다시 재지 않는다. 테스트 작성분은
       버리지 않는다 — 다음 commit이 싣는다.
     done_when: |
-      표적 실행이 done 파일 형식으로 셸에서 돌고 있거나 이미 끝났고, 보고에
-      branch·base·done·reason과 open: true가 있다.
+      표적 실행(defer면 그 러너)이 done 파일 형식으로 돌고 있거나 이미 끝났고,
+      보고에 branch·base·done·reason과 open: true가 있다.
     returns:
       ok: {branch: str, base: str, done: str, pid: "int?", reason: "str?",
            issue: "str?", open: bool}
@@ -3624,6 +3633,13 @@ nodes:
       줄에 붙인다. 바꾼 정의가 없으면(문서·주석만)
       「정의 참조: 바꾼 정의 없음」이다. 이 줄은 착지 요청 묶음에 그대로
       옮겨지고, 심사자는 그 줄로 이 검사가 돌았는지를 본다.
+
+      ── 뒤처진 브랜치: 어느 트리에서 잴 것인가 (claunch-ary2g.2, claunch-az237.8.3) ──
+      보고 전에 대상을 fetch하고 `git rev-list --count HEAD..<대상>`을 잰다(대상:
+      이 브랜치의 upstream, 없으면 master, 스택 기준이 있으면 그 브랜치). 0보다 크면
+      `preview: true`(targeted-test가 `tools/preview_land.py`로 착지 트리에서 잰다),
+      0이면 `preview: false`(표적 명령으로 자기 트리를 잰다)를 보고에 적는다.
+      master에 직접 커밋하는 회차(branch-setup의 mode=main)는 `preview: false`다.
     done_when: |
       바꾼 영역을 덮는 신규·확장 테스트가 존재하고, 골라 돌릴 **모듈 목록**이
       정해졌으며, 관련 표면 문장이 있다 — 「관련 표면 N개 중 M개 점검, 나머지는
@@ -3632,9 +3648,14 @@ nodes:
       이름 K개(생략 S개, 광범위 W개), 찾은 파일 N개 / 그중 실행한 파일 R개」(바꾼 정의가
       없으면 「정의 참조: 바꾼 정의 없음」), 그리고 찾은 파일은 고쳤거나
       modules에 들었거나 사유가 적혔다. 전체 스위트를 요청할 사유가 있으면
-      `SWEEP REQUESTED:` 코멘트가 남았다.
+      `SWEEP REQUESTED:` 코멘트가 남았다. 보고에 `preview`(착지 트리 측정 여부)가
+      있다.
     returns:
-      ok: {modules: list, surfaces: str, refs: "str?", tried: list, sweep_requested: "str?"}
+      # preview: 이번 targeted-test가 착지 트리(tools/preview_land.py)에서 재는가
+      # (claunch-az237.8.3). 아래 「뒤처진 브랜치」 측정이 정하고, targeted-test가
+      # 그 값을 따르며, test-continue-gate의 keep-continue가 이 값이 참일 때만 선다.
+      ok: {modules: list, surfaces: str, refs: "str?", tried: list, sweep_requested: "str?",
+           preview: "bool?"}
     effects: [fs.write, board.write]
 
   targeted-test:
@@ -3674,9 +3695,8 @@ nodes:
         코멘트를 남긴다.
 
       ── 뒤처진 브랜치는 착지 트리에서 잰다 (claunch-ary2g.2) ──
-      실행 전에 대상을 fetch하고 `git rev-list --count HEAD..<대상>`을 잰다(대상:
-      이 브랜치의 upstream, 없으면 master, 스택 기준이 있으면 그 브랜치). 0이면
-      표적 명령을 쓰고, 0보다 크면 대신 이것을 쓴다:
+      review가 잰 값(`preview: ${result.review.value.preview}`)을 따른다. false면
+      표적 명령을 쓰고, true면 대신 이것을 쓴다(대상은 review가 잰 대상):
         uv run --no-sync python tools/preview_land.py --worktree --base <대상>
       이 영수증은 착지의 merge-ready가 프리뷰 측정으로 인정한다(프리뷰 ref
       `refs/claunch/preview/<브랜치>`를 남기고, 리더의 `--allow-target-advance`가
@@ -3767,8 +3787,9 @@ nodes:
         (<done>은 같은 이름의 `.exit`, <pid>는 `.pid`). Git Bash면 첫 줄을
         `cat /proc/$BASHPID/winpid > <pid>`로 쓴다. 표적 명령 뒤에 파이프를 붙이지
         않는다(필요하면 `set -o pipefail`). done 경로와 pid 값을 보고에 남긴다.
-        keep-continue로 회차를 닫으면 이 실행은 끝날 때까지 targeted 창을 쥐고,
-        다음 회차의 실행은 그 뒤에 대기한다 — 창 밖에서 돌리는 사유가 되지 않는다.
+        defer(아래 「헤더바 defer」)나 keep-continue로 회차를 닫으면 이 실행은
+        끝날 때까지 targeted 창을 쥐고, 다음 회차의 실행은 그 뒤에 대기한다 — 창
+        밖에서 돌리는 사유가 되지 않는다.
         결과 대기 브랜치 위의 스택 회차도 표적 도구의 기준(master의 merge-base)을
         바꾸지 않는다.
       · pytest가 아닌 명령의 창 사용법은 팩 `non-pytest-project`에 있다.
@@ -3814,7 +3835,29 @@ nodes:
         붙인다. 뒤 단계는 이 `user — ` 마커를 재판정하지 않는다.
       · reject(exit 1): 실패로 센다. `failed`를 1 이상으로 적고, 다시 돌리기 전에
         판정의 reason을 고친다.
-      · defer: 이 노드의 명령은 `--defer-aware`를 주지 않으므로 오지 않는다.
+
+      ── 헤더바 defer: 결과를 기다리지 않고 회차를 넘긴다 (claunch-az237.8.3) ──
+      branch-setup의 mode가 main이 아니고 `preview`가 false면 표적 명령
+      (`tools/changed_tests.py`)에 `--defer-aware`를 붙인다. 그 실행은 테스트를 자기
+      러너에서 돌리고, 사람이 헤더바의 Defer를 누르면 — 실행 중이든 창을 기다리는
+      중이든 — 러너에 창(또는 대기 자리)을 넘기고 exit 75로 먼저 끝난다. 러너는
+      테스트를 끝까지 돌리고 영수증을 쓴 뒤 자기 exit를 자기 done 파일에 쓴다.
+      · mode가 main이거나 `preview`가 true면 `--defer-aware`를 붙이지 않는다
+        (preview_land 실행의 결과 대기는 test-continue-gate의 keep-continue다).
+      · 판정: 결과 대기 실행의 done 파일이 75이고 로그에 `HUMAN VERDICT: defer by
+        <누구>` 줄이 있으면 defer다. 다른 exit에서 75를 추정하지 않는다.
+      · 그때 이 작업은 `deferred`로 보고한다: `done`·`pid`는 로그의 「its exit will
+        be written to <done> (pid file <pid 파일>)」 줄이 가리키는 **러너의** done
+        파일 경로와 pid 파일의 값이다(결과 대기 실행 형식의 `.exit`·`.pid`가 아니다
+        — 그 실행은 75로 이미 끝났다). `reason`은 판정의 사유이고, 비었으면
+        `(none)`이다. `by`는 판정한 사람이다.
+      · 수치 칸은 비운다. 끝난 측정이 없다. 러너의 영수증은 끝난 뒤 영수증의
+        `human_verdict.verdict`가 `defer`로 남고, 회차 경계(pending-collect)가 그 done
+        파일과 영수증을 읽는다.
+      · 이 작업의 `deferred`는 tests-gate가 받아 test-continued로 보낸다.
+      · 데몬이 이 변경 전 코드로 돌면 대기 중 Defer는 거절되고(헤더바에도 버튼이
+        없다), 실행 중 Defer만 같은 exit 75로 온다. 판정은 위 두 가지(exit 75,
+        `HUMAN VERDICT: defer` 줄)로만 한다.
     done_when: |
       보고에 수치(M/M, 신규 K)와 **골라 돌린 모듈 목록**이 있다(전체 스위트를
       돌린 수치가 아니다 — 그것은 이 스텝의 것이 아니다). 수치에는 트리 해시와
@@ -3822,6 +3865,8 @@ nodes:
       wait_seconds·advisory_n)가 보고에 있다. 실패가 있었으면 새 실패 수
       (`new_failed`)와 기존 실패 목록(`preexisting`)이 보고에 있고, 기존
       실패가 있으면 이슈에 `PREEXISTING FAILURES @` 코멘트가 남았다.
+      헤더바 defer로 끝났으면(`deferred`) 수치 대신 러너의 done 경로·pid·reason이
+      보고에 있다.
     # 드라이버가 직접 한다(claunch-onbdf). 읽기 전용 headless 위임에서는 쓰기
     # 도구와 함께 Bash·MCP도 막혀 이 단계의 셸 명령·MCP search가 돌지 않았다
     # (시험 런에서 실패하거나 검색 없이 끝났다). 그 실행기는 claunch-xjbrh에서
@@ -3844,6 +3889,13 @@ nodes:
         seconds: "float?"
         # 영수증의 human_verdict(사람의 헤더바 판정), 없으면 비운다.
         human_verdict: "dict?"
+      # 사람이 헤더바에서 defer했다(claunch-az237.8.3): 러너의 done 파일과 pid.
+      # tests-gate의 catch가 test-continued로 보낸다.
+      deferred:
+        done: str
+        pid: "int?"
+        reason: str
+        by: "str?"
     effects: [test.run, fs.read]
 
   commit:
@@ -7473,7 +7525,10 @@ procedures:
                       # (claunch-uucld): 먼저 끝난 갈래가 다른 갈래를 취소한다. 루프가
                       # 끝나면 열린 문(chooser: user)이 취소되어 사라진다. 사람의 skip은
                       # 런의 문이 아니라 헤더바 판정이다(claunch-az237.8.1): 그 실행의
-                      # exit와 영수증 human_verdict를 targeted-test가 읽는다.
+                      # exit와 영수증 human_verdict를 targeted-test가 읽는다. 사람의
+                      # defer도 헤더바 판정이다(claunch-az237.8.3): changed_tests 실행은
+                      # targeted-test가 `deferred`로 끝나고, 계속 문은 헤더바 defer가 닿지
+                      # 않는 preview_land 실행(review의 preview)에만 선다.
                       try:
                         - id: tests-race
                           par:
@@ -7539,7 +7594,9 @@ procedures:
                                   criteria: [silent]
                                   prompt: |
                                     표적 테스트가 도는 동안 사람이 그 결과를 기다리지 않고 회차를 진행시키는
-                                    문이다(claunch-uucld). 에이전트와 부모 세션은 이 선택을 할 수 없다
+                                    문이다(claunch-uucld). 착지 트리 측정(tools/preview_land.py, review의
+                                    preview가 참)인 회차에만 선다 — changed_tests 실행은 헤더바의 Defer가
+                                    같은 일을 한다(claunch-az237.8.3). 에이전트와 부모 세션은 이 선택을 할 수 없다
                                     (chooser: [user]). 고르지 않으면 아무 일도 없다: 테스트 루프가 끝나는
                                     순간 이 문은 race로 정리되어 사라진다.
                                     keep-continue를 고르면 런의 review·targeted-test 작업은 취소되지만 셸의
@@ -7556,12 +7613,18 @@ procedures:
                                     keep-continue:
                                       description: 셸의 표적 테스트는 그대로 두고 결과를 기다리지 않은 채 커밋으로 간다 — 결과는 회차 경계에서 걷고, 착지는 green이 확인된 뒤에 한다.
                                       # master에 직접 커밋하는 회차(mode=main)에는 보류할 브랜치가 없다.
-                                      when: "$result['branch-setup'].value.mode != 'main'"
+                                      # preview_land 실행만(claunch-az237.8.3): 그 실행은 측정 뒤 임시
+                                      # 워크트리를 지우므로 러너에 넘길 수 없고, 헤더바 defer가 닿지
+                                      # 않는다. 넘기는 확장은 claunch-az237.8의 후속 이슈다.
+                                      when: "$result['branch-setup'].value.mode != 'main' and $result['review'].value.preview == true"
                                       then: {raise: user-continued}
                       catch:
                         # 사람이 결과를 기다리지 않기로 했다(claunch-uucld): 실행을 pending_tests에
                         # 올리고 커밋으로 간다. 묶인 pending.open이 land의 tests-pending-route를 연다.
                         user-continued: {seq: [test-continued], bind: pending}
+                        # 사람이 헤더바에서 defer했다(claunch-az237.8.3): targeted-test가
+                        # 러너의 done 파일로 끝났다. 같은 test-continued로 대기열에 올린다.
+                        deferred: {seq: [test-continued], bind: pending}
                         # 위임 재작업을 거절했다: 계획 재작성(plan-work의 다음 회차)으로
                         replan: {continue: plan-work}
                   skip:
@@ -8169,7 +8232,7 @@ procedures:
       착지 결정(깨끗하면 스스로 요청, 아니면 상위) -> 정렬·리뷰·통합 요청 ->
       착지 대기. 결과는 landed(머지 해시), held(동결로 마감), rework(작업으로
       되돌아감), blocked(차단으로 요청을 세우지 않음), pr-submitted(PR만 제출,
-      머지는 사용자가 함 — auto_merge=false), tests-pending(사람이 keep-continue로
+      머지는 사용자가 함 — auto_merge=false), tests-pending(사람이 defer·keep-continue로
       표적 테스트 결과를 기다리지 않음 — 착지는 green 뒤의 land-only 회차가 함)
       여섯 중 하나다.
     params:
@@ -8205,7 +8268,7 @@ procedures:
       # 결과가 fail로 탈출해 queue-recheck를 건너뛰기 때문이다(blocked가
       # 그랬던 경로).
       pr-submitted: {url: "str?", number: "int?", tip: "str?"}
-      # keep-continue로 표적 테스트 결과를 기다리지 않고 닫은 처분(claunch-uucld).
+      # defer·keep-continue로 표적 테스트 결과를 기다리지 않고 닫은 처분(claunch-uucld).
       # 착지 요청을 세우지 않았다 — 브랜치는 push됐고 draft PR이 열렸으며, 이슈는
       # in_progress + `TESTS PENDING @ <tip>` 마커로 남는다. 결과는 rounds의
       # pending-collect가 걷고, green이면 land-only 회차가 이 절차를 처음부터 다시
@@ -8239,7 +8302,7 @@ procedures:
               - return: landed
                 value: {merge: "$result['main-landed'].value.tip", tip: "$result['main-landed'].value.tip"}
           - else: []
-      # 결과 대기 갈래(claunch-uucld): 이 회차에서 사람이 keep-continue를 골랐으면
+      # 결과 대기 갈래(claunch-uucld): 이 회차에서 사람이 defer·keep-continue를 골랐으면
       # (test-continued가 pending.open을 세웠다) 착지 요청을 세우지 않는다.
       # tests-pending-mark가 브랜치를 push하고 draft PR을 열고 마커를 남긴 뒤 open을
       # 지운다(그 값이 data.pending을 덮는다). 착지는 결과가 green으로 걷힌 뒤
@@ -8340,7 +8403,7 @@ procedures:
           prompt: |
             이번 목표가 브랜치에 커밋됐고 표적 테스트가 green이다(또는 셀프
             게이트로 생략했고 이슈에 `TESTS SKIPPED @ <해시>:` 마커가 있다). 이슈에
-            `TESTS PENDING @ <tip>` 마커(keep-continue, claunch-uucld)가 있으면 같은
+            `TESTS PENDING @ <tip>` 마커(defer·keep-continue, claunch-uucld)가 있으면 같은
             tip의 `TESTS @ <tip>: ... green` 기록이 그 뒤에 있을 때만 green이다 —
             그 기록이 없으면 둘째 확인은 거짓이다. 결과 대기에서 온 land-only
             회차는 그 green 기록이 표적 근거이고, 정렬로 트리가 바뀌었으면
@@ -9875,7 +9938,7 @@ procedures:
           context: "'pending_tests: running 항목이 7200초 동안 끝나지 않았다'"
           require_reason: true
           topic: |
-            keep-continue로 남긴 표적 실행이 두 시간 동안 끝나지 않았다. 대기열
+            defer·keep-continue로 남긴 표적 실행이 두 시간 동안 끝나지 않았다. 대기열
             (`flow_collection` list의 pending_tests)의 running 항목마다 브랜치·tip·
             done 경로·pid·로그 끝부분을 근거로 싣는다.
             pid가 살아 있다는 것만으로 그 실행이 아직 돈다고 적지 않는다 — 실행이
@@ -10648,7 +10711,7 @@ procedures:
                       # fail로 탈출하고 queue-recheck가 통째로 건너뛰어진다(blocked와
                       # 같은 이유).
                       pr-submitted: {break: batch}
-                      # keep-continue로 결과를 기다리지 않고 닫은 회차(claunch-uucld). pr-submitted와
+                      # defer·keep-continue로 결과를 기다리지 않고 닫은 회차(claunch-uucld). pr-submitted와
                       # 같이 배치 루프를 나와 wrapup·회차 보고를 지난다. 결과는 rounds의
                       # pending-collect가 회차 경계에서 걷는다.
                       tests-pending: {break: batch}
@@ -10932,7 +10995,7 @@ procedures:
                       않아, 정상 종료로 읽으면 아무도 머지하지 않은 채 남는다(사례
                       PR #1380). 이전 런에서 제출한 PR도 이 런의 `prs`에 없으므로
                       미정산이고, 그 처분은 settle-stall 뒤 종료 결정에서 사람이 한다.
-                      `TESTS PENDING @` 마커가 있는 이슈(keep-continue, claunch-uucld)는
+                      `TESTS PENDING @` 마커가 있는 이슈(defer·keep-continue, claunch-uucld)는
                       예외가 아니다 — 같은 tip의 green 기록과 착지가 붙거나 사람이
                       버리기로(dropped) 할 때까지 미정산이다. 이 런의 pending_tests에
                       settled(landed·dropped)가 아닌 항목이 남아 있어도 같은 이유로
