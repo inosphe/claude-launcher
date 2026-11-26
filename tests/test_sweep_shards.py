@@ -587,7 +587,9 @@ def test_run_and_check_summaries_name_the_known_failures_they_excluded(
         assert _run_shard(repo, receipts, command, index) == 0
     assert note not in capsys.readouterr().out
     assert _assemble(repo, receipts) == 0
-    capsys.readouterr()
+    assembled = capsys.readouterr().out.splitlines()
+    shards = next(i for i, line in enumerate(assembled) if " from 4 shard(s)" in line)
+    assert assembled[shards + 1] == f"  {note}"
     assert _check(repo, receipts) == 0
     lines = capsys.readouterr().out.splitlines()
     green = next(i for i, line in enumerate(lines) if " green: " in line)
@@ -602,6 +604,8 @@ def test_run_and_check_summaries_without_known_failures_add_no_note(
     for index in range(4):
         assert _run_shard(repo, receipts, command, index) == 0
     assert _assemble(repo, receipts) == 0
+    assembled = capsys.readouterr().out
+    assert "known failure" not in assembled and " from 4 shard(s)" in assembled
     assert _check(repo, receipts) == 0
     out = capsys.readouterr().out
     assert "known failure" not in out

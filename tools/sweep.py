@@ -1903,8 +1903,10 @@ def cmd_assemble(args) -> int:
         return CANNOT_TELL
     summary = ", ".join(f"{v} {k}" for k, v in sorted(receipt["counts"].items())) or "no counts"
     missing = receipt.get("incomplete")
+    note = known_failures_note(receipt)
     print(f"receipt: {dest}\n  {summary} from {args.shards} shard(s)"
-          + (f"; shards never run: {missing}" if missing else ""))
+          + (f"; shards never run: {missing}" if missing else "")
+          + (f"\n  {note}" if note else ""))
     return 0 if is_green(receipt) else 1
 
 
