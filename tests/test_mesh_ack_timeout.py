@@ -491,6 +491,15 @@ def test_the_heartbeat_finally_has_a_condition_under_which_it_gives_up(
         # only ticks are the ones written out below.
         await mm.shutdown()
 
+        # Shutting the workers down does not undo what the last of their
+        # ticks did: a heartbeat they fired an instant earlier was typed into
+        # b1, which re-arms that session's activity clock -- so on a loaded
+        # machine the member is still "not idle" when the measured tick runs
+        # and the tick, which chases idle members only, fires nothing (seen
+        # as "the heartbeat never armed" under -n 4/-n 8). Quiet is part of
+        # what the measured tick decides on, so wait for it, bounded.
+        await mgr.get("b1").wait_for("idle", timeout=20.0, threshold=0.5)
+
         # Normalise what that worker left behind -- one chase under load,
         # none when the machine was quiet -- so the measured tick starts
         # from the same place either way.
