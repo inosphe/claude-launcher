@@ -613,6 +613,26 @@ def human_verdict(receipt: dict) -> Optional[str]:
     return None
 
 
+def known_failures_of(window: Optional[dict]) -> Optional[dict]:
+    """The receipt's ``known_failures`` from a pool worker's result
+    (claunch-i5bqz.5): the failures that worker's platform already had on its
+    baseline run, which the scheduler took out of the run's verdict. None
+    when nothing was taken out."""
+    baseline = ((((window or {}).get("borrowed") or {}).get("pool") or {}).get("baseline")) or {}
+    excluded = baseline.get("excluded")
+    if baseline.get("skipped") or not isinstance(excluded, list) or not excluded:
+        return None
+    return {"excluded": len(excluded), "nodeids": [str(n) for n in excluded],
+            "key": baseline.get("key"), "commit": baseline.get("commit")}
+
+
+def _known_excluded(receipt: dict) -> int:
+    try:
+        return max(0, int((receipt.get("known_failures") or {}).get("excluded") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 def is_green(receipt: dict) -> bool:
     """A receipt that judged a clean tree and found nothing wrong.
 
@@ -624,11 +644,17 @@ def is_green(receipt: dict) -> bool:
     if verdict is not None:
         return verdict == "skip" and not receipt.get("dirty")
     counts = receipt.get("counts") or {}
+    # ``counts`` keeps every failure the run had; ``known_failures`` says how
+    # many of them were its platform's known failures, taken out of the
+    # verdict (claunch-i5bqz.5). Without it both are zero, as before.
+    try:
+        bad = int(counts.get("failed") or 0) + int(counts.get("error") or 0)
+    except (TypeError, ValueError):
+        return False
     return (
         not receipt.get("dirty")
         and receipt.get("exit_code") == 0
-        and not counts.get("failed")
-        and not counts.get("error")
+        and bad == _known_excluded(receipt)
     )
 
 
@@ -779,6 +805,16 @@ def assemble(repo: Path, commit: str, count: int,
             "window": d.get("window"),
         } for index, d in parts],
     }
+    # Each shard's known failures are in the summed counts: so is their
+    # number here, or the commit receipt reads red to is_green.
+    known = [d["known_failures"] for _, d in parts if _known_excluded(d)]
+    if known:
+        receipt["known_failures"] = {
+            "excluded": sum(_known_excluded({"known_failures": k}) for k in known),
+            "nodeids": [n for k in known for n in (k.get("nodeids") or [])],
+            # Shards can come from workers of different platforms.
+            "keys": sorted({str(k.get("key")) for k in known if k.get("key")}),
+        }
     if missing:
         receipt["incomplete"] = missing
     if judged is not None:
@@ -1388,6 +1424,9 @@ def cmd_run(args) -> int:
             receipt["ran"] = False
     if shard is not None:
         receipt["shard"] = {"index": shard[0], "count": shard[1], "files": len(shard_files)}
+    known = known_failures_of(window_receipt)
+    if known is not None:
+        receipt["known_failures"] = known
     if home_writes:
         receipt["suite_home_writes"] = home_writes[:40]
         _say(f"WARNING: the suite wrote into the launcher home it was handed "
