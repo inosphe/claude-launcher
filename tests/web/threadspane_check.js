@@ -1161,7 +1161,7 @@ const bubbleFire = (node, type = "click") => {
   P.unmount();
   calls.length = 0;
   P.mount(host, "s1", {api, storageKey: "k"});
-  assert.ok(P.focus.length === 2, "focus(session, tid)");
+  assert.ok(P.focus.length === 3, "focus(session, tid, mid)");
   await settle();
   assert.equal(host.querySelector(".th-pane").style.props["--th-side-w"], "280px", "a kept width comes back at mount");
   // a click on a thread read before, and select() of one (a QA card's
@@ -2657,6 +2657,8 @@ const bubbleFire = (node, type = "click") => {
     assert.ok(hit.classList.contains("th-jump-hit"), "and is marked as the landing");
     assert.ok(ah.querySelectorAll(".th-askitem")[0].classList.contains("on"),
               "the card it came from is the active one");
+    P.unmount();
+
     P.unmount();
   }
 

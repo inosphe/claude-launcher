@@ -35140,7 +35140,7 @@ function route() {
       } else if (remembered) {
         rememberSessView(r.name, "cli");
       }
-      if (asked) openSessionPane(r.name, asked.pane, asked.item);
+      if (asked) openSessionPane(r.name, asked.pane, asked.item, asked.mid);
       break;
     }
     case "session": showView("session"); break;
@@ -35265,10 +35265,10 @@ function openSession(name, opts) {
    both surfaces -- on the canvas the session's tile and that pane's window,
    elsewhere the session screen with the pane -- so this only picks one. */
 const ADDRESS_PANES = ["qa", "threads", "plan", "wrapup", "run"];
-function openSessionPane(session, pane, item) {
+function openSessionPane(session, pane, item, mid) {
   if (!session) return;
   if (pane === "qa" && item) qaNoticeOpen(session, item);
-  else if (pane === "threads" && item) threadNoticeOpen(session, item);
+  else if (pane === "threads" && item) threadNoticeOpen(session, item, mid);
   else if (ADDRESS_PANES.includes(pane)) openTalkFromRail(session, pane);
   else openSession(session);
 }
@@ -35279,11 +35279,16 @@ function takePaneFromAddress(name) {
   const pane = q.get("pane");
   if (!pane) return null;
   const item = q.get("item") || "";
+  // `mid` is the message inside `item`'s thread (claunch-8aw16.8): the
+  // All-threads page's per-message link names both, and the pane lands on
+  // that message once the thread is read.
+  const mid = q.get("mid") || "";
   q.delete("pane");
   q.delete("item");
+  q.delete("mid");
   const rest = q.toString();
   history.replaceState(history.state, "", "#/s/" + encodeURIComponent(name) + (rest ? "?" + rest : ""));
-  return ADDRESS_PANES.includes(pane) ? { pane, item } : null;
+  return ADDRESS_PANES.includes(pane) ? { pane, item, mid } : null;
 }
 
 /* The links only write an `href` (contract 2.5: 22 of them), so one listener
@@ -79810,15 +79815,15 @@ const THREAD_NOTICED_KEY = "claunch.threadNoticed";
 let threadNoticed = null;    // session -> highest reply seq announced
 const threadNoticeKeys = new Map();   // session -> card keys still up
 
-function threadNoticeOpen(session, tid) {
+function threadNoticeOpen(session, tid, mid) {
   const win = typeof canvasShowPane === "function" && canvasShowPane(session, "threads");
   if (win) {
     // The thread is selected in that window's own threads pane.
     const talk = win.handle && win.handle.inst;
-    talk?.threads?.()?.focus(session, tid);
+    talk?.threads?.()?.focus(session, tid, mid);
     return;
   }
-  globalThis.ThreadsPane?.focus(session, tid);
+  globalThis.ThreadsPane?.focus(session, tid, mid);
   // Floating, the pane is a window on a canvas and the split layout below is
   // not what is on screen (syncSplitPane reads float first): the request has
   // to name the window itself, or the click changes the stored split that

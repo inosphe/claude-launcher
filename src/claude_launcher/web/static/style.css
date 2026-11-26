@@ -11990,6 +11990,13 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 /* A thread's own id (th-…), on every card and list row: muted, and it keeps
    its width while a long excerpt or title truncates. */
 .thh-id { font-family: monospace; font-size: 11px; color: #7d8590; flex: none; user-select: all; }
+/* The message's way out of this page (claunch-8aw16.8): the session page's
+   threads pane, on that thread and on that message. It sits in the meta row
+   beside the id badge -- always visible, because the reader has to find it
+   without hovering a bubble first. */
+.thh-pane-link { font-size: 11px; color: #7d8590; flex: none; text-decoration: none;
+  border: 1px solid #30363d; border-radius: 8px; padding: 0 6px; }
+.thh-pane-link:hover { border-color: #58a6ff; color: #58a6ff; }
 .thh-state { font-size: 11px; padding: 0 6px; border-radius: 8px; border: 1px solid #30363d; color: #7d8590; }
 .thh-state.thh-open { color: #3fb950; border-color: #238636; }
 .thh-when { margin-left: auto; }
@@ -12456,6 +12463,13 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-reply-actions { position: absolute; top: -9px; left: 8px; display: inline-flex; gap: 4px;
   padding: 1px 3px; background: #14161a; border-radius: 8px; z-index: 2; visibility: hidden; }
 .th-msg:hover .th-reply-actions, .th-msg:focus-within .th-reply-actions { visibility: visible; }
+/* The All-threads page builds its bubbles as `.thh-msg` (threads-history.js,
+   message()) but puts the pane's own action strip in them, so the reveal
+   above never matched there: the reply and quote buttons were drawn and
+   stayed `visibility: hidden` for good -- the user's 「답장을 쓸 수 없다」
+   (claunch-8aw16.8). Same class split as `.thh-msg.th-jump-hit` (12366);
+   mirrored here so both surfaces reply the same way. */
+.thh-msg:hover .th-reply-actions, .thh-msg:focus-within .th-reply-actions { visibility: visible; }
 .th-reply-actions .th-act { padding: 0 6px; border: 1px solid #30363d; border-radius: 8px;
   background: transparent; color: #9da5b0; font-size: 10px; cursor: pointer; }
 .th-reply-actions .th-act:hover { border-color: #58a6ff; color: #58a6ff; }

@@ -884,6 +884,24 @@
     return b;
   }
 
+  /* The way from a message to where the thread lives: the session page's
+     threads pane, opened on that thread and on that message
+     (claunch-8aw16.8). The address is the one `app.js`'s router already
+     reads (`#/s/<session>?pane=threads&item=<thread>`), extended with
+     `mid` so the pane lands on the message itself; the target is the
+     session the thread belongs to, not this page again. 8aw16.7's
+     `#/threads/tree/<th>/<m>` is the other direction (panel → this page). */
+  function paneLink(m, thread) {
+    const a = node("a", "thh-pane-link", "세션 패널");
+    const query = "?pane=threads&item=" + encodeURIComponent(thread.id)
+      + (m.id ? "&mid=" + encodeURIComponent(m.id) : "");
+    a.href = "#/s/" + encodeURIComponent(thread.session || "") + query;
+    a.title = m.id
+      ? "그 세션 페이지의 쓰레드 패널에서 이 메시지로 엽니다"
+      : "그 세션 페이지의 쓰레드 패널에서 이 쓰레드를 엽니다";
+    return a;
+  }
+
   /* The message thread `t` was started from, as the daemon wrote it onto the
      thread (claunch-vkkmp.1.1.1). It sits above the conversation, not on a
      message, so a thread opened with no first message still shows it. */
@@ -982,6 +1000,7 @@
       node("span", "thh-at", when(m.at)));
     const mid = messageId(m);
     if (mid) meta.append(mid);
+    if (thread && thread.session) meta.append(paneLink(m, thread));
     msg.append(meta);
     if (m.reply_to) msg.append(quoteOf(m, thread));
     if (m.body) msg.append(body(node("div", "thh-body"), m.body, thread && thread.id));
@@ -1130,7 +1149,13 @@
     }
     if (!t.messages.length) box.append(node("p", "wf-note", "no messages yet"));
     const tags = guestTags(t);
-    for (const m of t.messages) box.append(message(m, t, tags));
+    // The feed answers too (claunch-8aw16.8): the card's messages carry the
+    // same reply action the tree side's do, and the card ends in the same
+    // composer, so a reply is written where the message is read. That
+    // replaces the 「answer it elsewhere」 rule this page carried
+    // (claunch-zny1o) -- the user asked for the reply here, in both modes.
+    for (const m of t.messages) box.append(message(m, t, tags, true));
+    box.append(composer(t));
     return box;
   }
 
@@ -1572,8 +1597,7 @@
     const scrolled = view.querySelector?.(".thh-list")?.scrollTop || 0;
     view.replaceChildren(controls());
     const [, , note] = VIEWS.find(([name]) => name === state.view);
-    view.append(node("p", "wf-note thh-modenote",
-      note + (state.view === "feed" ? " Reply from Sessions › threads or the session's threads pane." : "")));
+    view.append(node("p", "wf-note thh-modenote", note));
     if (state.error) view.append(node("p", "wf-warning", state.error));
     if (state.view === "feed") return renderFeed(view);
     const index = state.index;
