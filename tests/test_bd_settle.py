@@ -88,11 +88,11 @@ def test_c_a_live_claim_surfaces_bds_refusal_and_never_forces():
 def bd_board(tmp_path_factory):
     if shutil.which("bd") is None:
         pytest.skip("bd is not installed here")
-    from _bd_template import copy_board
+    from _bd_template import board_dir, copy_board
 
     # A copy of the run's one initialized board (``tests/_bd_template.py``):
     # ``bd init`` is 20 to 50 s on this machine.
-    root = copy_board(tmp_path_factory, tmp_path_factory.mktemp("bdboard"))
+    root = copy_board(tmp_path_factory, board_dir(tmp_path_factory, "bdboard"))
     env = {**os.environ, "BD_NON_INTERACTIVE": "1"}
 
     def run(argv):

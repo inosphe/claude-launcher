@@ -541,17 +541,23 @@ def _initialized_board(tmp_path_factory):
 
 
 @pytest.fixture
-def fresh_board(_initialized_board, monkeypatch):
+def fresh_board(_initialized_board, monkeypatch, tmp_path_factory):
     """A just-initialized board of this test's own: a copy of the module's.
 
-    ``BEADS_DIR`` is set for the test here, once, so every ``bd`` the test
-    starts without its own ``env`` reads this board and no other."""
+    On ``/dev/shm`` where ``tests/_bd_template.py`` puts boards (outside
+    ``$HOME`` too), else ``_board_outside_home``; given back when the test
+    ends. ``BEADS_DIR`` is set for the test here, once, so every ``bd`` the
+    test starts without its own ``env`` reads this board and no other."""
     import shutil as _shutil
 
-    root = _board_outside_home("bd-board")
+    from _bd_template import board_dir, on_shm, release
+
+    root = (board_dir(tmp_path_factory, "bd-board") if on_shm()
+            else _board_outside_home("bd-board"))
     _shutil.copytree(_initialized_board, root, dirs_exist_ok=True)
     monkeypatch.setenv("BEADS_DIR", _bd_env(root)["BEADS_DIR"])
-    return root
+    yield root
+    release(root)
 
 BIND_FORMS = [
     # the shape that failed, and the two other spellings of the same option

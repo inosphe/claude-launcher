@@ -232,3 +232,203 @@ def test_a_waiter_does_not_take_a_lock_reclaimed_by_another(tmp_path):
     owner = json.loads((lock / "owner").read_text(encoding="utf-8"))
     assert owner["pid"] == os.getpid()
     assert not bt._reclaim_if_dead(tmp_path)  # a live owner stays
+
+
+# --------------------------------------------------------------------------- #
+# Where the boards live (claunch-jkpmf)
+# --------------------------------------------------------------------------- #
+class _Vfs:
+    def __init__(self, free: int):
+        self.f_bavail, self.f_frsize = free, 1
+
+
+@pytest.fixture
+def shm(tmp_path, monkeypatch):
+    """A stand-in for /dev/shm with plenty of room."""
+    d = tmp_path / "shm"
+    d.mkdir()
+    monkeypatch.setattr(bt.os, "statvfs", lambda p: _Vfs(8 << 30))
+    return d
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin", "cygwin", "msys"])
+def test_off_linux_the_boards_stay_where_they_were(platform, shm):
+    assert bt.shm_usable(platform, {}, shm) == f"platform {platform}"
+
+
+def test_linux_with_a_writable_roomy_shm_uses_it(shm):
+    assert bt.shm_usable("linux", {}, shm) is None
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", "off", " OFF "])
+def test_the_variable_turns_it_off(value, shm):
+    assert bt.shm_usable("linux", {bt.SHM_ENV: value}, shm) is not None
+
+
+def test_the_variable_set_to_one_leaves_it_on(shm):
+    assert bt.shm_usable("linux", {bt.SHM_ENV: "1"}, shm) is None
+
+
+def test_no_shm_directory_falls_back(tmp_path):
+    assert "not a directory" in bt.shm_usable("linux", {}, tmp_path / "none")
+
+
+@pytest.mark.skipif(sys.platform == "win32" or os.geteuid() == 0,
+                    reason="needs POSIX permissions and a non-root user")
+def test_a_read_only_shm_falls_back(shm):
+    shm.chmod(0o500)
+    try:
+        assert "not writable" in bt.shm_usable("linux", {}, shm)
+    finally:
+        shm.chmod(0o700)
+
+
+def test_a_full_shm_falls_back(shm, monkeypatch):
+    monkeypatch.setattr(bt.os, "statvfs", lambda p: _Vfs(bt.SHM_MIN_FREE - 1))
+    assert "bytes free" in bt.shm_usable("linux", {}, shm)
+
+
+def test_off_shm_board_dir_is_the_old_path(tmp_path_factory, tmp_path,
+                                           monkeypatch):
+    """Off Linux the path a caller gets is the one it used before."""
+    monkeypatch.setattr(bt, "_shm_reason", lambda: "platform win32")
+    assert bt.board_dir(tmp_path_factory, "x", fallback=tmp_path / "b") == \
+        tmp_path / "b"
+    made = bt.board_dir(tmp_path_factory, "bdboard")
+    assert made.parent == tmp_path_factory.getbasetemp()
+    assert made.name.startswith("bdboard")
+    assert bt.board_root(tmp_path_factory) == bt._root(tmp_path_factory)
+
+
+def test_workers_of_one_run_share_one_directory(shm, tmp_path):
+    root = tmp_path / "basetemp"
+    root.mkdir()
+    a, b = bt.run_dir(root, shm), bt.run_dir(root, shm)
+    assert a == b and a.parent == shm and a.name.startswith(bt.SHM_PREFIX)
+    owner = json.loads((a / "owner").read_text(encoding="utf-8"))
+    assert owner["pid"] == bt._owner_pid()
+    assert [p.name for p in shm.iterdir()] == [a.name]  # no staging left
+    other = tmp_path / "basetemp2"
+    other.mkdir()
+    assert bt.run_dir(other, shm) != a
+
+
+def test_a_dead_runs_directory_is_reclaimed_and_a_live_one_kept(shm):
+    dead = shm / f"{bt.SHM_PREFIX}x-dead"
+    live = shm / f"{bt.SHM_PREFIX}x-live"
+    unknown = shm / f"{bt.SHM_PREFIX}x-unknown"
+    stranger = shm / "not-ours"
+    for d in (dead, live, unknown, stranger):
+        (d / "board").mkdir(parents=True)
+    (dead / "owner").write_text(json.dumps({"pid": 2 ** 22 + 4321,
+                                            "start": "7"}), encoding="utf-8")
+    (live / "owner").write_text(json.dumps(
+        {"pid": os.getpid(), "start": bt._proc_start(os.getpid())}),
+        encoding="utf-8")
+    (stranger / "owner").write_text(json.dumps({"pid": 2 ** 22 + 4321}),
+                                    encoding="utf-8")
+    assert bt.reclaim_stale(shm, "linux") == [dead]
+    assert not dead.exists()
+    assert live.is_dir() and unknown.is_dir() and stranger.is_dir()
+
+
+def test_a_killed_pytests_directory_is_reclaimed(shm, tmp_path):
+    """The owner record names a real process that then dies."""
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        d = shm / f"{bt.SHM_PREFIX}x-killed"
+        d.mkdir()
+        (d / "owner").write_text(json.dumps(
+            {"pid": p.pid, "start": bt._proc_start(p.pid)}), encoding="utf-8")
+        assert bt.reclaim_stale(shm, "linux") == []
+    finally:
+        p.kill()
+        p.wait(timeout=30)
+    _wait_for(lambda: not bt._owner_alive({"pid": p.pid}), 10)
+    assert bt.reclaim_stale(shm, "linux") == [d]
+
+
+def test_release_removes_only_what_is_under_a_run_directory(shm, tmp_path):
+    run = shm / f"{bt.SHM_PREFIX}x-run"
+    board = run / "board-1"
+    board.mkdir(parents=True)
+    outside = tmp_path / "board"
+    outside.mkdir()
+    bt.release(outside, shm)
+    bt.release(run, shm)          # the run's own directory is finish_run's
+    bt.release(shm, shm)
+    assert outside.is_dir() and run.is_dir()
+    bt.release(board, shm)
+    assert not board.exists() and run.is_dir()
+
+
+def test_finish_run_removes_the_runs_directory(shm, tmp_path):
+    root = tmp_path / "basetemp"
+    root.mkdir()
+    d = bt.run_dir(root, shm)
+    (d / "board").mkdir()
+    bt.finish_run(root, shm, "linux")
+    assert not d.exists()
+    bt.finish_run(root, shm, "linux")  # nothing left: no error
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin"])
+def test_off_linux_finish_and_reclaim_do_nothing_without_getuid(
+        platform, shm, tmp_path, monkeypatch):
+    """Windows has no os.getuid; a pytest there outside a session
+    (CLAUNCH_SESSION unset) must finish without touching /dev/shm logic."""
+    monkeypatch.delattr(bt.os, "getuid", raising=False)
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    dead = shm / f"{bt.SHM_PREFIX}x-dead"
+    dead.mkdir()
+    (dead / "owner").write_text(json.dumps({"pid": 2 ** 22 + 4321,
+                                            "start": "7"}), encoding="utf-8")
+    root = tmp_path / "basetemp"
+    root.mkdir()
+    bt.finish_run(root, shm, platform)
+    assert bt.reclaim_stale(shm, platform) == []
+    assert dead.is_dir()
+
+
+def test_a_run_name_without_getuid_or_session_still_forms(tmp_path,
+                                                          monkeypatch):
+    monkeypatch.delattr(bt.os, "getuid", raising=False)
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    monkeypatch.setenv("USERNAME", "alice")
+    name = bt._run_name(tmp_path)
+    assert name.startswith(f"{bt.SHM_PREFIX}user-alice-")
+
+
+def test_reclaim_runs_on_linux_even_when_the_boards_stay_off_shm(
+        shm, monkeypatch):
+    """CLAUNCH_TEST_BD_SHM=0 moves this run's boards back, but a killed
+    earlier run's directory is still cleared."""
+    monkeypatch.setenv(bt.SHM_ENV, "0")
+    dead = shm / f"{bt.SHM_PREFIX}x-dead"
+    dead.mkdir()
+    (dead / "owner").write_text(json.dumps({"pid": 2 ** 22 + 4321,
+                                            "start": "7"}), encoding="utf-8")
+    assert bt.reclaim_stale(shm, "linux") == [dead]
+
+
+def test_windows_session_hooks_run_without_getuid(tmp_path, monkeypatch):
+    """The conftest hooks' own calls -- reclaim_stale() at sessionstart and
+    _finish_bd_boards(config) at sessionfinish, with their default
+    arguments -- on a platform that reports win32 and has no os.getuid,
+    outside a session."""
+    import conftest
+    monkeypatch.setattr(bt.sys, "platform", "win32")
+    monkeypatch.delattr(bt.os, "getuid", raising=False)
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    root = tmp_path / "basetemp"
+    root.mkdir()
+
+    class _Factory:
+        _basetemp = root
+
+    class _Config:
+        _tmp_path_factory = _Factory()
+
+    assert bt.reclaim_stale() == []
+    conftest._finish_bd_boards(_Config())
+    assert root.is_dir()

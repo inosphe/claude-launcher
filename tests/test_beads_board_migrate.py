@@ -771,12 +771,18 @@ def _stop_isolated_server(isolated_home: Path) -> None:
 
 
 @pytest.fixture
-def isolated_home(tmp_path):
-    """A throwaway HOME so bd's shared server is this test's own."""
+def isolated_home(tmp_path, tmp_path_factory):
+    """A throwaway HOME so bd's shared server is this test's own.
+
+    On ``/dev/shm`` where ``tests/_bd_template.py`` puts boards (claunch-jkpmf:
+    the Dolt work here is disk sync waits), else ``tmp_path`` as before."""
     import shutil as _shutil
+
+    from _bd_template import board_dir, release
     if _shutil.which("bd") is None:
         pytest.skip("bd is not installed here")
-    home = tmp_path / "home"
+    base = board_dir(tmp_path_factory, "mig", fallback=tmp_path)
+    home = base / "home"
     shared = home / ".beads" / "shared-server"
     shared.mkdir(parents=True)
     # The teardown below does not run when pytest is killed mid-test; the
@@ -787,6 +793,7 @@ def isolated_home(tmp_path):
     finally:
         _stop_isolated_server(home)
         reaper.close()
+        release(base)
 
 
 def test_live_migrate_then_revert(isolated_home, monkeypatch):
