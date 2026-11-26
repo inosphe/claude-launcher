@@ -35,14 +35,36 @@ const SRC = fs.readFileSync(path.join(__dirname, "..", "..", "src", "claude_laun
 
 // A body with its string text and comments blanked, so a class name or a
 // label does not read as a variable of that name. ${...} stay code.
+/* audit() blanks the whole of app.js once per call and is called eight
+   times, so this loop was most of the script's CPU and nearly all of its
+   garbage while it appended one character at a time. It now appends runs:
+   plain code outside any template literal is copied a slice at a time, and
+   a stretch of template text becomes one run of spaces (an escape still
+   blanks both of its characters). The state machine and its output are the
+   original's, character for character (claunch-lefli). */
 function codeOf(body) {
   let out = "", i = 0;
   const tpl = [];
-  while (i < body.length) {
+  const n = body.length;
+  while (i < n) {
     const c = body[i];
+    if (!tpl.length && c !== "`" && c !== '"' && c !== "'" && c !== "/") {
+      let j = i + 1;
+      while (j < n) {
+        const d = body[j];
+        if (d === "`" || d === '"' || d === "'" || d === "/") break;
+        j++;
+      }
+      out += body.slice(i, j); i = j; continue;
+    }
     if (tpl.length && tpl[tpl.length - 1] === 0 && c !== "`" && !(c === "$" && body[i + 1] === "{")) {
-      if (c === "\\") { out += " "; i++; }
-      i++; out += " "; continue;
+      let j = i;
+      while (j < n) {
+        const d = body[j];
+        if (d === "`" || (d === "$" && body[j + 1] === "{")) break;
+        j += d === "\\" ? 2 : 1;
+      }
+      out += " ".repeat(j - i); i = j; continue;
     }
     if (c === "`") {
       if (tpl.length && tpl[tpl.length - 1] === 0) tpl.pop(); else tpl.push(0);
@@ -59,16 +81,18 @@ function codeOf(body) {
     }
     if (c === '"' || c === "'") {
       let j = i + 1;
-      while (j < body.length && body[j] !== c && body[j] !== "\n") j += body[j] === "\\" ? 2 : 1;
+      while (j < n && body[j] !== c && body[j] !== "\n") j += body[j] === "\\" ? 2 : 1;
       out += " ".repeat(j - i + 1); i = j + 1; continue;
     }
     if (c === "/" && body[i + 1] === "/") {
-      while (i < body.length && body[i] !== "\n") { out += " "; i++; }
+      const end = body.indexOf("\n", i);
+      const stop = end < 0 ? n : end;
+      out += " ".repeat(stop - i); i = stop;
       continue;
     }
     if (c === "/" && body[i + 1] === "*") {
       const end = body.indexOf("*/", i + 2);
-      const stop = end < 0 ? body.length : end + 2;
+      const stop = end < 0 ? n : end + 2;
       out += " ".repeat(stop - i); i = stop; continue;
     }
     out += c; i++;
@@ -103,7 +127,16 @@ function args(inside) {
 }
 
 // Listener bodies blanked: what a handler reads, it reads when it fires.
+/* The same function bodies go through here once per site that reaches them
+   and again for each report, on every one of audit()'s eight calls; a
+   mutant changes one body, so the rest are kept by their text. */
+const drawTimeKept = new Map();
 function drawTime(code) {
+  let hit = drawTimeKept.get(code);
+  if (hit === undefined) { hit = blankListeners(code); drawTimeKept.set(code, hit); }
+  return hit;
+}
+function blankListeners(code) {
   let out = code;
   for (let at = out.indexOf(".addEventListener("); at >= 0; at = out.indexOf(".addEventListener(", at + 1)) {
     const open = at + ".addEventListener".length;
@@ -127,7 +160,8 @@ function audit(src) {
   const ACC = String.raw`(?:\.\w+|\[[^\]\n]*\])`;
   const writtenInPlace = (v) => {
     const w = new RegExp(String.raw`(?<![\w$.])${v}${ACC}+\s*(?:=(?![=>])|\+=|-=|\|\|=|&&=|\?\?=|\+\+|--)|(?<![\w$.])${v}${ACC}*\.(?:push|splice|pop|shift|unshift|sort|reverse|set|add|delete|clear|fill)\(|delete\s+${v}${ACC}`);
-    for (const body of defs.values()) if (w.test(body)) return true;
+    // every alternative of `w` spells `v` out, so a body without it cannot match
+    for (const body of defs.values()) if (body.includes(v) && w.test(body)) return true;
     return false;
   };
   const literals = [...code.matchAll(/^const (\w+) = [{[]/gm)].map((x) => x[1]).filter(writtenInPlace);
@@ -169,6 +203,7 @@ function audit(src) {
         if (defs.has(id) && !site.reach.has(id)) q.push(id);
       }
       for (const v of state) {
+        if (!body.includes(v)) continue;   // the pattern below spells `v` out
         if (!new RegExp(`(?<![.\\w$])${v}\\b`).test(body)) continue;
         if (new RegExp(`\\b(?:const|let|var)\\s+${v}\\b|[(,]\\s*${v}\\s*[,)=]`).test(body.slice(0, body.indexOf("{") + 1))) continue;
         if (new RegExp(`\\b(?:const|let|var)\\s+${v}\\b`).test(body)) continue;   // a local of that name

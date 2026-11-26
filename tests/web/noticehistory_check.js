@@ -87,7 +87,17 @@ const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8").replace(/\r\n/g
 const html = fs.readFileSync(path.join(STATIC, "index.html"), "utf8").replace(/\r\n/g, "\n");
 const css = fs.readFileSync(path.join(STATIC, "style.css"), "utf8").replace(/\r\n/g, "\n");
 
+/* build() runs once per case and cuts the same stretches out of the same
+   source each time; a cut depends only on its two markers, so it is kept
+   (claunch-lefli). */
+const sliced = new Map();
 function slice(from, to) {
+  const key = from + "\u0000" + to;
+  let hit = sliced.get(key);
+  if (hit === undefined) { hit = cut(from, to); sliced.set(key, hit); }
+  return hit;
+}
+function cut(from, to) {
   const a = src.indexOf(from);
   const b = src.indexOf(to, a + 1);
   if (a < 0 || b < 0 || b <= a) throw new Error(`cannot slice ${from} .. ${to}`);
