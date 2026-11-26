@@ -72,9 +72,11 @@ READING_TTL = 5.0
 IDLE_PAUSE = 2.0
 #: A job this worker released (no commit, tree mismatch, no workspace) is
 #: released again at once, without a fetch, when the same daemon grants it
-#: within this many seconds. The daemon puts a released job back at the head
-#: of its queue and does not exclude the worker that released it, so without
-#: this the worker would fetch and check out the same job in a loop.
+#: within this many seconds. Kept for daemons from before claunch-i5bqz.8:
+#: those put a released job back at the head of the queue without excluding
+#: the worker that released it (exclude_workers), so without this the worker
+#: would fetch and check out the same job in a loop. A daemon with .8 does
+#: not grant it back, and this never fires.
 RELEASE_COOLDOWN = 300.0
 
 

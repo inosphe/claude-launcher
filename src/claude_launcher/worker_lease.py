@@ -38,6 +38,7 @@ import contextlib
 import logging
 import os
 import platform as platform_mod
+import shutil
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -252,8 +253,17 @@ class LeaseRun:
             if proc is not None and proc.returncode is None:
                 self._kill(proc)
             await test_exec._uncancelled(asyncio.to_thread(
-                test_exec.remove_checkout, self.state.get("repo"), workdir,
-                workdir / "checkout"))
+                self._cleanup, self.state.get("repo"), workdir, self.state.get("basetemp")))
+
+    @staticmethod
+    def _cleanup(repo: Optional[str], workdir: Path, basetemp: Optional[Path]) -> None:
+        """The checkout, the work directory and the lease's pytest basetemp.
+        The daemon's basetemp reaper sweeps by session name and has no
+        session for a pool lease on a worker machine, so nothing else
+        removes ``pool-<lease_id>w`` (claunch-i5bqz.2 review R1)."""
+        test_exec.remove_checkout(repo, workdir, workdir / "checkout")
+        if basetemp is not None:
+            shutil.rmtree(basetemp, ignore_errors=True)
 
     def _result(self, outcome: str, exit_code: Optional[int], output: str,
                 clock: float, junit: Optional[str] = None) -> dict:
@@ -334,6 +344,7 @@ class LeaseRun:
         result_file = workdir / "result.json"
         junit = workdir / "junit.xml"
         basetemp = pytest_basetemp.ensure(pytest_basetemp.root()) / f"pool-{self.lease_id}w"
+        self.state["basetemp"] = basetemp
         argv = [str(python), "-m", "pytest", *args]
         if files:
             argv.append("@" + str(write_argsfile(workdir / "args.txt", files)))
