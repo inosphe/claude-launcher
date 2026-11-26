@@ -72,6 +72,8 @@ refusal.
 
 from __future__ import annotations
 
+import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -999,7 +1001,27 @@ def make_worktree(
     )
     if tree is not None:
         child["cwd"] = str(tree.path)
+        # The daemon's record of where this child works and what its tree was
+        # cut from (claunch-fnu6g A); the manager makes the child its owner.
+        base = str(request.get("rebase_onto") or request.get("branch_from") or "")
+        child["location"] = {
+            "path": str(tree.path),
+            "source": "spawn-worktree",
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            **({"base_branch": base} if base else {}),
+            "base_commit": _base_commit(str(tree.path)),
+        }
     return child
+
+
+def _base_commit(path: str) -> str:
+    """The commit a fresh checkout starts at (its HEAD when it was cut)."""
+    try:
+        out = subprocess.run(["git", "-C", path, "rev-parse", "HEAD"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
 
 def capabilities(
     policy: SpawnPolicy,
