@@ -31,6 +31,7 @@ import asyncio
 import json
 import sys
 import time
+from datetime import datetime, timezone
 
 from claude_launcher import lineage, profile, store
 from claude_launcher.daemon import db, paths
@@ -72,6 +73,28 @@ async def _wait_screen(session, needle: str, timeout: float = 15.0) -> None:
             return
         await asyncio.sleep(0.05)
     raise AssertionError(f"{needle!r} never appeared on screen")
+
+
+def _wall_seconds() -> str:
+    """The wall clock, cut the way ``last_visited_at`` cuts it."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+async def _cross_a_second(stamp: str, timeout: float = 20.0) -> None:
+    """Wait until the wall clock has left ``stamp``'s second.
+
+    The stamp is truncated to seconds, so "later" means a different second.
+    Sleeping for a second and a bit assumes the monotonic and the wall clock
+    advance together; on a loaded host they can drift apart and both stamps
+    then land inside one second (seen under ``-n 4``). The clock the
+    assertion is about is the wall clock, so wait on that clock, bounded.
+    """
+    deadline = time.monotonic() + timeout
+    while _wall_seconds() == stamp:
+        assert time.monotonic() < deadline, (
+            f"the wall clock stayed inside {stamp} for {timeout}s"
+        )
+        await asyncio.sleep(0.02)
 
 
 # --------------------------------------------------------------------------- #
@@ -171,7 +194,7 @@ def test_visit_is_stamped_on_open_and_again_on_close(home, tmp_path):
             # stamp taken in the past can say "still here".
             assert opened["viewers"] == 1
 
-            await asyncio.sleep(1.1)  # cross a whole second: the stamp is to seconds
+            await _cross_a_second(opened["last_visited_at"])
             s.unsubscribe(q)
             s.note_visit()
             closed = s.info()
