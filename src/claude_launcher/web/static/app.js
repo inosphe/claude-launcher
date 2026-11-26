@@ -49319,8 +49319,9 @@ function ptyHostSettingCard() {
 }
 
 /* Test output directory (claunch-pyv3d.1) -- daemon.test_output_dir, read
-   with GET /api/test-output-dir. Read-only on purpose: the operator edits
-   ~/.claude-launcher/.claunch.yaml to change it. The card shows the saved value (or that
+   with GET /api/test-output-dir and changed with PUT (claunch-gb7db.1; the
+   daemon takes the PUT from this dashboard only, a token request is a 403).
+   The card shows the saved value (or that
    the default root is in use) and where that root is now -- the directory
    every session's pytest basetemp and $CLAUNCH_TEST_DIR (<root>/<session>)
    live under, reaped when the session ends.
@@ -49331,7 +49332,7 @@ function ptyHostSettingCard() {
    them in a collapsible block -- A (Dev Drive + performance mode) first, B
    (scan exclusion) as the fallback -- for the user to copy; it runs nothing. */
 let testOutputDir = { configured: "", resolved: "", platform: "", windows: null,
-                      loaded: false, error: "" };
+                      loaded: false, error: "", busy: false, draft: null };
 
 /* One copyable command: the command in a code block and a Copy button. */
 function testOutputCommand(cmd) {
@@ -49412,20 +49413,47 @@ function testOutputWindowsGuide(win) {
   return box;
 }
 
+function testOutputDirTake(data) {
+  Object.assign(testOutputDir, {
+    configured: data.configured || "", resolved: data.resolved || "",
+    platform: data.platform || "", windows: data.windows || null,
+    loaded: true, error: "",
+  });
+}
+
 async function refreshTestOutputDir() {
   try {
     const resp = await api("/api/test-output-dir");
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
-    Object.assign(testOutputDir, {
-      configured: data.configured || "", resolved: data.resolved || "",
-      platform: data.platform || "", windows: data.windows || null,
-      loaded: true, error: "",
-    });
+    testOutputDirTake(data);
   } catch (err) {
     testOutputDir.error = String(err);
   }
   if (wsOpen) renderWorkspaces();
+}
+
+/* PUT the value ("" restores the default root). A refused value keeps the
+   draft in the field and shows the daemon's reason. */
+async function saveTestOutputDir(value) {
+  const st = testOutputDir;
+  st.busy = true;
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/test-output-dir", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ configured: value }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    testOutputDirTake(data);
+    st.draft = null;
+  } catch (err) {
+    st.error = String(err);
+  }
+  st.busy = false;
+  renderWorkspaces();
 }
 
 function testOutputDirCard() {
@@ -49444,6 +49472,31 @@ function testOutputDirCard() {
       ? `daemon.test_output_dir: ${st.configured}`
       : "daemon.test_output_dir: (not set — the built-in default root)"));
   card.appendChild(el("p", "wf-note", `Root now: ${st.resolved}`));
+  const row = el("div", "ws-add-row");
+  const input = document.createElement("input");
+  input.type = "text";
+  input.id = "test-output-dir-input";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.placeholder = tx("settings.testOutputDirCard.placeholder");
+  input.value = st.draft === null ? st.configured : st.draft;
+  input.disabled = st.busy;
+  input.addEventListener("input", () => { st.draft = input.value; });
+  row.appendChild(input);
+  const save = el("button", null, tx("settings.testOutputDirCard.save"));
+  save.type = "button";
+  save.id = "test-output-dir-save";
+  save.disabled = st.busy;
+  save.addEventListener("click", () => saveTestOutputDir(String(input.value || "").trim()));
+  row.appendChild(save);
+  const reset = el("button", null, tx("settings.testOutputDirCard.restore-default"));
+  reset.type = "button";
+  reset.id = "test-output-dir-reset";
+  reset.disabled = st.busy || !st.configured;
+  reset.addEventListener("click", () => saveTestOutputDir(""));
+  row.appendChild(reset);
+  card.appendChild(row);
+  card.appendChild(el("p", "wf-note", tx("settings.testOutputDirCard.applies")));
   if (st.platform === "windows" && st.windows) card.appendChild(testOutputWindowsGuide(st.windows));
   return card;
 }

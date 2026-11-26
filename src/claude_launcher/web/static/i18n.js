@@ -1163,6 +1163,10 @@
       en: "A. Recommended: Dev Drive + Defender performance mode",
       ko: "A. 권장: Dev Drive + Defender 성능 모드",
     },
+    "settings.testOutputDirCard.applies": {
+      en: "Saving applies to the next test run and to sessions started after it, with no daemon restart. A session already running keeps the $CLAUNCH_TEST_DIR it was started with. Nothing under the old root is moved or deleted, and the reaper looks only under the current root, so what is left under the old root stays there until removed by hand.",
+      ko: "저장하면 다음 테스트 실행과 그 뒤에 시작하는 세션에 적용되며 데몬 재기동은 필요하지 않습니다. 이미 실행 중인 세션은 시작할 때 받은 $CLAUNCH_TEST_DIR를 그대로 씁니다. 이전 루트 아래의 내용은 옮기거나 지우지 않으며, 회수기는 현재 루트만 보므로 이전 루트에 남은 것은 손으로 지울 때까지 남습니다.",
+    },
     "settings.testOutputDirCard.b-add": {
       en: "Add (administrator PowerShell):",
       ko: "추가(관리자 PowerShell):",
@@ -1211,9 +1215,21 @@
       en: "Microsoft documentation:",
       ko: "Microsoft 문서:",
     },
+    "settings.testOutputDirCard.placeholder": {
+      en: "empty = the built-in default root",
+      ko: "비우면 기본 루트",
+    },
+    "settings.testOutputDirCard.restore-default": {
+      en: "Restore default",
+      ko: "기본값으로",
+    },
     "settings.testOutputDirCard.root-every-session-s": {
-      en: "Root every session's test outputs are written under: pytest's basetemp and $CLAUNCH_TEST_DIR (<root>/<session>, reaped when the session ends). Same setting as daemon.test_output_dir in ~/.claude-launcher/.claunch.yaml — shown read-only here; edit the file to change it.",
-      ko: "모든 세션의 테스트 산출물이 기록되는 루트입니다: pytest의 basetemp와 $CLAUNCH_TEST_DIR(<root>/<session>, 세션이 끝나면 회수됨). ~/.claude-launcher/.claunch.yaml의 daemon.test_output_dir와 같은 설정이며, 여기서는 읽기 전용으로 표시됩니다. 바꾸려면 파일을 편집하십시오.",
+      en: "Root every session's test outputs are written under: pytest's basetemp and $CLAUNCH_TEST_DIR (<root>/<session>, reaped when the session ends). Same setting as daemon.test_output_dir in ~/.claude-launcher/.claunch.yaml; an absolute path, or one relative to the launcher home.",
+      ko: "모든 세션의 테스트 산출물이 기록되는 루트입니다: pytest의 basetemp와 $CLAUNCH_TEST_DIR(<root>/<session>, 세션이 끝나면 회수됨). ~/.claude-launcher/.claunch.yaml의 daemon.test_output_dir와 같은 설정입니다. 절대 경로나 런처 홈 기준 상대 경로를 씁니다.",
+    },
+    "settings.testOutputDirCard.save": {
+      en: "Save",
+      ko: "저장",
     },
     "settings.testOutputDirCard.win-summary": {
       en: "Windows: reduce Microsoft Defender's cost on this root (the daemon runs none of these commands)",

@@ -2,11 +2,15 @@
    against stub nodes.
 
    GET /api/test-output-dir answers the saved setting ("" when unset) and
-   the root it resolves to now; there is no PUT — the card is read-only.
+   the root it resolves to now; PUT changes it (claunch-gb7db.1).
    What is checked: the card reads "reading…" before the first answer; an
    empty setting shows the default-root note, a set value shows the saved
    line, both show the resolved "Root now:" line; a failed GET shows the
-   error; the card never writes.
+   error; rendering and refreshing never write.
+   claunch-gb7db.1: the field starts with the saved value; Save PUTs the
+   trimmed field and takes the answer; Restore default PUTs "" (and is
+   disabled when nothing is set); a refused PUT shows the daemon's reason
+   and keeps the typed draft; the card says when a value applies.
    claunch-gb7db: a Windows answer (platform "windows" with a `windows`
    block) adds the collapsible Defender / Dev Drive guidance -- A then B,
    every command as given with the root filled in, the Dev Drive state in
@@ -96,7 +100,7 @@ function build(answers) {
           texts(card).includes("daemon.test_output_dir: /data/test-output"), texts(card));
     check("set: the Root now line shows the resolved root",
           texts(card).includes("Root now: /data/test-output"), texts(card));
-    check("the card never writes", calls.every((c) => c.method === "GET"), calls);
+    check("rendering and refreshing never write", calls.every((c) => c.method === "GET"), calls);
   }
 
   {
@@ -178,6 +182,67 @@ function build(answers) {
     const all = walk(w.testOutputDirCard(), []);
     check("posix: no Windows guidance", !all.some((n) => n.tag === "details" || n.tag === "code"),
           all.map((n) => n.tag));
+  }
+
+  {
+    const { w, calls } = build([
+      { status: 200, body: { configured: "", resolved: "/home/u/.claude-launcher/basetemp", platform: "posix" } },
+      { status: 200, body: { configured: "/data/out", resolved: "/data/out", platform: "posix" } },
+    ]);
+    await w.refreshTestOutputDir();
+    let all = walk(w.testOutputDirCard(), []);
+    const byId = (id) => all.find((n) => n.id === id);
+    check("edit: the field starts empty when unset", byId("test-output-dir-input").value === "");
+    check("edit: Restore default is disabled when unset", byId("test-output-dir-reset").disabled === true);
+    check("edit: the card says when a value applies",
+          all.some((n) => n.tag === "p" && n.text.includes("no daemon restart")
+                     && n.text.includes("$CLAUNCH_TEST_DIR") && n.text.includes("old root")),
+          all.filter((n) => n.tag === "p").map((n) => n.text));
+    const input = byId("test-output-dir-input");
+    input.value = "  /data/out  ";
+    input.on.input[0]();
+    for (const fn of byId("test-output-dir-save").on.click) await fn();
+    check("edit: Save PUTs the trimmed field", calls[1] && calls[1].method === "PUT"
+          && calls[1].url === "/api/test-output-dir" && calls[1].body.configured === "/data/out", calls);
+    check("edit: the PUT answer is taken", w.testOutputDir.configured === "/data/out"
+          && w.testOutputDir.resolved === "/data/out" && !w.testOutputDir.busy && w.testOutputDir.draft === null,
+          w.testOutputDir);
+    all = walk(w.testOutputDirCard(), []);
+    check("edit: after save the field shows the saved value",
+          all.find((n) => n.id === "test-output-dir-input").value === "/data/out");
+    check("edit: Restore default is enabled once set",
+          all.find((n) => n.id === "test-output-dir-reset").disabled === false);
+  }
+
+  {
+    const { w, calls } = build([
+      { status: 200, body: { configured: "/data/out", resolved: "/data/out", platform: "posix" } },
+      { status: 200, body: { configured: "", resolved: "/home/u/.claude-launcher/basetemp", platform: "posix" } },
+    ]);
+    await w.refreshTestOutputDir();
+    const all = walk(w.testOutputDirCard(), []);
+    for (const fn of all.find((n) => n.id === "test-output-dir-reset").on.click) await fn();
+    check("edit: Restore default PUTs an empty value", calls[1] && calls[1].method === "PUT"
+          && calls[1].body.configured === "", calls);
+    check("edit: after restore the default is in use", w.testOutputDir.configured === "");
+  }
+
+  {
+    const { w } = build([
+      { status: 200, body: { configured: "", resolved: "/r", platform: "posix" } },
+      { status: 400, body: { error: "cannot create /nope: Permission denied" } },
+    ]);
+    await w.refreshTestOutputDir();
+    let all = walk(w.testOutputDirCard(), []);
+    const input = all.find((n) => n.id === "test-output-dir-input");
+    input.value = "/nope";
+    input.on.input[0]();
+    for (const fn of all.find((n) => n.id === "test-output-dir-save").on.click) await fn();
+    all = walk(w.testOutputDirCard(), []);
+    check("edit: a refused PUT shows the reason",
+          all.some((n) => n.cls === "error" && n.text.includes("Permission denied")), all.map((n) => n.text));
+    check("edit: a refused PUT keeps the draft and the saved value",
+          all.find((n) => n.id === "test-output-dir-input").value === "/nope" && w.testOutputDir.configured === "");
   }
 
   if (failures) {

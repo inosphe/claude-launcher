@@ -80,6 +80,17 @@ def root() -> Path:
         # to the built-in root, the same spirit as ensure() below.
         log.warning("test_output_dir unreadable (%s); using the default root", exc)
         configured = None
+    return resolve(configured)
+
+
+def resolve(configured) -> Path:
+    """The root a ``daemon.test_output_dir`` value names.
+
+    Empty (or not a string) is the built-in per-platform default; a relative
+    value is anchored at the launcher home. :func:`root` reads the setting
+    and calls this; the Settings card's PUT (claunch-gb7db.1) calls it on
+    the value it is about to save, so both agree on what a value means.
+    """
     if not isinstance(configured, str) or not configured.strip():
         return _default_root()
     path = Path(configured.strip()).expanduser()
