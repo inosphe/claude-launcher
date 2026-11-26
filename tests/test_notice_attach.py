@@ -340,6 +340,10 @@ class _Clock(cflow2_clock.Cflow2Clock):
         self._driver_nudged = {}
         self._driver_nudge_done = {}
         self._renudge_step = {}
+        # Records stay in memory, as for a clock built without a daemon
+        # home (claunch-trh9f.5 added the store; claunch-trh9f.2.1).
+        self.renudge_store = None
+        self._renudge_saved = None
 
     def _driver_idle(self, scope):
         return True
