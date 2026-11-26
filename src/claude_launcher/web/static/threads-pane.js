@@ -1501,7 +1501,11 @@ function ThreadsPaneModule(deps) {
                      its 확대 button goes to the all-threads page with the
                      project in the address (`?project=…`).
      A click the pane cannot place (no host, an unreadable read) keeps the
-     link's own navigation -- the page it named is still reachable. */
+     link's own navigation -- the page it named is still reachable.
+
+     Closed threads need no branch of their own: the list this pane reads is
+     `/api/threads?session=…`, whose `closed` default is 1, so a closed thread
+     of this session is in it and takes the same-session path like any other. */
   const THREAD_HREF = /^#\/threads\/tree\/([^/?#]+)(?:\/([^/?#]+))?/;
   let floatWin = null;                 // {tid, mid, loading, error, thread, messages, session, project}
   const projectOf = new Map();         // session -> project, for this page's lifetime
@@ -1516,6 +1520,13 @@ function ThreadsPaneModule(deps) {
     try { tid = decodeURIComponent(tid); } catch { /* the id as written */ }
     try { if (mid) mid = decodeURIComponent(mid); } catch { /* as written */ }
     return {tid, mid};
+  }
+
+  /* A click the reader aimed past the pane: Ctrl/Shift/Alt/Meta is how the
+     page has always opened a link in a tab or a window of its own, and the
+     pane does not take those (claunch-8aw16.7 rework). */
+  function plainClick(e) {
+    return !!e && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
   }
 
   /* Follow a reference the panel drew: same session in place, else floating. */
@@ -1615,14 +1626,6 @@ function ThreadsPaneModule(deps) {
     if (!floatWin || floatWin.tid !== tid) return;
     const thread = (doc && doc.thread) || null;
     const session = (thread && thread.session) || "";
-    // A closed thread of this session is not in the list, so the read is what
-    // says it was ours: it belongs in the pane, not in a window over it.
-    if (session && session === name) {
-      closeFloat();
-      if (mid) await jumpToMessage(tid, mid);
-      else select(tid);
-      return;
-    }
     floatWin.loading = false;
     floatWin.thread = thread;
     floatWin.messages = (doc && doc.messages) || [];
@@ -1701,6 +1704,7 @@ function ThreadsPaneModule(deps) {
     }
     if (typeof body.addEventListener === "function") {
       body.addEventListener("click", (e) => {
+        if (!plainClick(e)) return;
         const a = e && e.target && e.target.closest ? e.target.closest("a[href]") : null;
         const target = a ? threadHrefTarget(a) : null;
         if (!target) return;
@@ -1843,6 +1847,7 @@ function ThreadsPaneModule(deps) {
       // The same rule as a reference in a message body (claunch-8aw16.7):
       // this session's thread opens here, another session's floats over it.
       go.addEventListener("click", (e) => {
+        if (!plainClick(e)) return;
         if (typeof e.preventDefault === "function") e.preventDefault();
         followThreadLink(q.thread, "");
       });

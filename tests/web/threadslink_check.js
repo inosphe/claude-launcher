@@ -96,7 +96,8 @@ const host = new Node('div');
 const calls = [];
 const sessions = [];
 let listDoc = null;
-const reads = new Map();          // thread id -> {thread, messages}
+const reads = new Map();          // thread id -> {thread, messages, has_older}
+const olderPages = new Map();     // thread id -> {messages, has_older} for a `before=` read
 const sessionsDoc = [{ name: 's1', project: 'claunch' }, { name: 's2', project: 'gdc' }];
 
 const ctx = vm.createContext({
@@ -108,12 +109,22 @@ const ctx = vm.createContext({
   dispatchEvent: () => true,
   api: async (url) => {
     calls.push(String(url));
+    const u = String(url);
     let doc = {};
-    if (String(url).startsWith('/api/threads?')) doc = listDoc;
-    else if (String(url).startsWith('/api/sessions')) doc = sessionsDoc;
+    if (u.startsWith('/api/threads?')) doc = listDoc;
+    else if (u.startsWith('/api/sessions')) doc = sessionsDoc;
     else {
-      const id = decodeURIComponent(String(url).replace('/api/threads/', '').split('?')[0]);
-      doc = reads.get(id) || { error: `no thread ${id}` };
+      const id = decodeURIComponent(u.replace('/api/threads/', '').split('?')[0]);
+      // `before=0` is the first page (the route spells it explicitly); a
+      // `before=<seq>` is the page above the one held, which the pane asks for
+      // in `loadOlder` -- the walk an `m-` reference to an older message makes.
+      // Serving the held page back to that read would loop without progress.
+      const before = /[?&]before=(\d+)/.exec(u);
+      if (before && Number(before[1]) > 0 && olderPages.has(id)) {
+        doc = { ...(reads.get(id) || {}), ...olderPages.get(id) };
+      } else {
+        doc = reads.get(id) || { error: `no thread ${id}` };
+      }
     }
     return { ok: !doc.error, status: doc.error ? 404 : 200, json: async () => doc };
   },
@@ -148,26 +159,40 @@ const trow = (id, session, extra = {}) => ({
 });
 
 (async () => {
-  // s1's pane: two threads, the first open.
+  // s1's pane: two open threads and one closed. The closed one is in the list
+  // because the pane reads `/api/threads?session=…`, whose `closed` default is
+  // 1 -- the case that matters for a reference to this session's closed thread.
   const a = trow('th-a', 's1');
   const b = trow('th-b', 's1');
-  listDoc = { threads: [a, b], open: 2, guest_threads: [], asks: [] };
+  const c = trow('th-c', 's1', { status: 'closed' });
+  listDoc = { threads: [a, b, c], open: 2, guest_threads: [], asks: [] };
+  // th-a holds only its first message; the one the `m-` reference names is on
+  // the page above it, so the pane has to walk back for it (has_older: true).
   reads.set('th-a', {
     thread: { ...a, links: [], guests: [] },
+    messages: [msg(1, 'm-aaaa1111', 'th-a', 'LINK:#/threads/tree/th-b')],
+    has_older: true,
+  });
+  olderPages.set('th-a', {
     messages: [msg(1, 'm-aaaa1111', 'th-a', 'LINK:#/threads/tree/th-b'),
                msg(2, 'm-aaaa2222', 'th-a', 'plain text')],
-    older: false,
+    has_older: false,
   });
   reads.set('th-b', {
     thread: { ...b, links: [], guests: [] },
     messages: [msg(1, 'm-bbbb1111', 'th-b', 'in b')],
-    older: true,
+    has_older: false,
   });
   const x = trow('th-x', 's2');
   reads.set('th-x', {
     thread: { ...x, links: [], guests: [] },
     messages: [msg(1, 'm-xxxx1111', 'th-x', 'hello from s2')],
-    older: false,
+    has_older: false,
+  });
+  reads.set('th-c', {
+    thread: { ...c, links: [], guests: [] },
+    messages: [msg(1, 'm-cccc1111', 'th-c', 'closed one')],
+    has_older: false,
   });
 
   pane.mount(host, 's1', { api: ctx.api });
@@ -183,8 +208,8 @@ const trow = (id, session, extra = {}) => ({
     a2.setAttribute('href', href);
     return a2;
   };
-  const fire = (el, target) => {
-    const ev = { target, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  const fire = (el, target, extra) => {
+    const ev = { target, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, ...(extra || {}) };
     for (const fn of el.listeners.click || []) fn(ev);
     return ev;
   };
@@ -199,13 +224,17 @@ const trow = (id, session, extra = {}) => ({
   assert.ok(host.byClass('th-msg').some(r => r.dataset.mid === 'm-bbbb1111'),
             'the conversation on screen is th-b now');
 
-  // --- an m- reference inside this session jumps to the message.
+  // --- an m- reference inside this session jumps to the message, walking the
+  // page above when the message is not in the one held.
   const bodyB = host.byClass('th-msg-body')[0];
+  const beforeWalk = calls.filter(c => /before=/.test(c)).length;
   const evMsg = fire(bodyB, linkTo('#/threads/tree/th-a/m-aaaa2222'));
-  await tick(); await tick(); await tick();
+  for (let i = 0; i < 6; i++) await tick();
   assert.strictEqual(evMsg.defaultPrevented, true, 'an m- reference is taken by the pane');
+  assert.ok(calls.filter(c => /before=/.test(c)).length > beforeWalk,
+            'the pane read the page above for a message it did not hold');
   const jumped = host.byClass('th-msg').find(r => r.dataset.mid === 'm-aaaa2222');
-  assert.ok(jumped, 'the thread holding the message is on screen');
+  assert.ok(jumped, 'the message the reference named is on screen');
 
   // --- other session: the window, its title, and the expand address.
   const evOther = fire(host.byClass('th-msg-body')[0], linkTo('#/threads/tree/th-x'));
@@ -232,18 +261,26 @@ const trow = (id, session, extra = {}) => ({
   await tick();
   assert.ok(!host.querySelector('.th-float'), '닫기 closes the window');
 
-  // --- closed: not in the list, but the read says it is this session's.
-  const closed = trow('th-c', 's1', { status: 'closed' });
-  listDoc = { threads: [a, b], open: 2, guest_threads: [], asks: [] };
-  reads.set('th-c', { thread: { ...closed, links: [], guests: [] },
-                      messages: [msg(1, 'm-cccc1111', 'th-c', 'closed one')], older: false });
+  // --- closed: the list carries it (the API's `closed` default is 1), so a
+  // closed thread of this session opens in the pane like any other -- and the
+  // assertion has to be that the thread is ON SCREEN, not merely that no
+  // window appeared.
   const evClosed = fire(host.byClass('th-msg-body')[0], linkTo('#/threads/tree/th-c'));
-  await tick(); await tick(); await tick(); await tick();
+  for (let i = 0; i < 6; i++) await tick();
   assert.strictEqual(evClosed.defaultPrevented, true, 'the closed thread\'s reference is the pane\'s');
-  assert.deepStrictEqual(calls.filter(c => c.includes('/api/threads/th-c')).length > 0, true,
-                         'its read happened');
-  assert.ok(!host.querySelector('.th-float'),
-            'no window is left over a thread that turned out to be ours');
+  assert.ok(!host.querySelector('.th-float'), 'a closed thread of this session does not float');
+  assert.ok(host.byClass('th-msg').some(r => r.dataset.mid === 'm-cccc1111'),
+            'the closed thread itself is the conversation on screen');
+
+  // --- a modifier click belongs to the browser: the handler stands aside, so
+  // Ctrl/Shift+click still opens the link in a tab or a window of its own.
+  const evCtrl = fire(host.byClass('th-msg-body')[0], linkTo('#/threads/tree/th-x'), {ctrlKey: true});
+  await tick(); await tick();
+  assert.strictEqual(evCtrl.defaultPrevented, false, 'Ctrl+click keeps the browser\'s own navigation');
+  assert.ok(!host.querySelector('.th-float'), 'and opens no window over the pane');
+  const evShift = fire(host.byClass('th-msg-body')[0], linkTo('#/threads/tree/th-a'), {shiftKey: true});
+  await tick();
+  assert.strictEqual(evShift.defaultPrevented, false, 'Shift+click stands aside too');
 
   // --- another link is not the pane's: the handler stands aside.
   const evHttp = fire(host.byClass('th-msg-body')[0], linkTo('https://example.com/x'));
