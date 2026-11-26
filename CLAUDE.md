@@ -267,7 +267,10 @@
     하네스 승격 sampling `"sampling:0.3+tail"`(표본 실행이라 `"tail"` 실행의 판정으로
     쓰이지 않는다), `--with-tail` sampling `"tail"`(sampling을 끄고 선택 전체를 돈다).
     승격 sampling의 조회는 자기 키가 없을 때 `"tail"` 영수증도 읽는다 — 선택 전체와
-    꼬리를 돈 green은 그 표본과 꼬리를 포함한다.
+    꼬리를 돈 green은 그 표본과 꼬리를 포함한다. 영수증의 `reuse.selection`은 파일
+    이름의 variant로 기록되고(꼬리 수집이 실패해 선택 전체를 돈 승격 sampling 실행은
+    `"tail"`), 조회는 찾은 영수증의 variant로 비교한다(`changed_tests.rekey`). 그래서
+    `--with-tail`·승격 partial의 green과 그 폴백 영수증이 서로를 재사용한다.
     규칙은 `changed_tests.receipt_variant` 한 곳이다(claunch-3j2lj.1).
   - `count_tail_tests`의 수집 명령에 `-q`를 **두 번 넣지 않는다**. pytest는
     `-q`가 둘이면 `tests/test_x.py: 86` 형식으로 바꾸고 `collected` 낱말이 없어

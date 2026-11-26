@@ -4037,6 +4037,32 @@ def test_a_promoted_run_whose_tail_cannot_be_collected_runs_the_whole_selection(
     assert sampled_gate("--sampling") == 0
     assert len(sampled_gate.runs()) == 1, "the whole-selection green was stood on"
     assert sampled_gate("--check", "--sampling") == 0
+    # The receipt says the selection under the variant its file is named for,
+    # so the other runs filed under ``tail`` stand on it too (s7445-f-gsel-1,
+    # th-378bc8: it used to record the run's ``sampling:<rate>+tail``).
+    (path,) = sorted(sampled_gate.receipts.rglob("*.json"))
+    assert path.stem.endswith("-" + receipt["reuse"]["selection"])
+    assert sampled_gate("--sampling", "--with-tail") == 0
+    assert sampled_gate("--no-sampling") == 0
+    assert len(sampled_gate.runs()) == 1, "--with-tail and a promoted partial run stood on it"
+    assert sampled_gate("--check", "--sampling", "--with-tail") == 0
+    assert sampled_gate("--check", "--no-sampling") == 0
+
+
+def test_a_with_tail_green_answers_a_promoted_sampling_run(repo, sampled_gate):
+    """A ``--with-tail`` green (the whole selection with its tail) is a superset
+    of a promoted sample: the promoted sampling door stands on it, and the
+    receipt is compared under the variant it was filed under."""
+    _write_harness_change(repo)
+    sampled_gate.state["tail"] = list(_TAIL_IDS)
+
+    assert sampled_gate("--sampling", "--with-tail") == 0
+    (receipt,) = _promoted_receipts(sampled_gate)
+    assert receipt["variant"] == test_tiers.TAIL_VARIANT
+    assert sampled_gate("--sampling") == 0
+    assert len(sampled_gate.runs()) == 1, "the --with-tail green was stood on"
+    assert sampled_gate("--check", "--sampling") == 0
+    assert [r["variant"] for r in _promoted_receipts(sampled_gate)] == [test_tiers.TAIL_VARIANT]
 
 
 def test_the_list_of_a_promoted_sampling_run_collects_the_core_once(repo, sampled_gate, capsys):

@@ -1696,10 +1696,32 @@ def reuse_key(
         "selection": selection_key(files, deselect, variant),
         "environment": environment,
     }
+    return _with_digest(parts)
+
+
+def _with_digest(parts: dict) -> dict:
     digest = hashlib.sha1(
         json.dumps(parts, sort_keys=True).encode("utf-8")
     ).hexdigest()[:12]
     return {**parts, "key": digest}
+
+
+def rekey(
+    key: Optional[dict], files: List[str], deselect: tuple, variant: str
+) -> Optional[dict]:
+    """``key`` with its selection under ``variant``, the other parts kept.
+
+    A receipt filed under one variant records the selection under that same
+    variant (claunch-3j2lj.1: a promoted sampling run that runs the whole
+    selection files under ``tail``, and its lookup also reads ``tail``
+    receipts), so the key a receipt is written or compared with follows the
+    file name's variant, not the run's.
+    """
+    if key is None:
+        return None
+    parts = {name: key.get(name) for name in ("tree", "base_commit", "environment")}
+    parts["selection"] = selection_key(files, deselect, variant)
+    return _with_digest(parts)
 
 
 def reuse_mismatch(receipt: dict, wanted: dict) -> Optional[str]:
@@ -2984,7 +3006,9 @@ def run_sampled(
             environment=environment, window=grant.receipt(), deselect=deselect,
             verdict_of=grant.verdict,
             included=included, known_failures=known_failures,
-            compare_at=compare_at, reuse=reuse, variant=whole_variant,
+            compare_at=compare_at,
+            reuse=reuse if whole_variant == variant else rekey(reuse, files, deselect, whole_variant),
+            variant=whole_variant,
             with_tail=with_tail,
             extra={"mode": test_tree.SAMPLING, "sample": None, "tail_reason": tail_reason,
                    **({"browser": browser} if browser is not None else {}), **(why or {})},
@@ -3588,15 +3612,18 @@ def main(argv: Optional[list] = None) -> int:
         if tree is not None
         else None
     )
+    found_variant = variant
     if found is None and tree is not None and sampled and promoted:
-        # A promoted sampling run that fell back to the whole selection (its
-        # collection failed, or the sample was all of it) filed under the
-        # promoted-whole key, and a green of the whole selection with its tail
-        # answers for a sample of it plus that tail. Never the other way:
-        # a ``tail`` lookup does not read ``sampling:<rate>+tail``.
+        # A green of the whole selection with its tail (a --with-tail run, a
+        # promoted partial run, or a promoted sampling run that fell back to
+        # the whole selection) answers for a sample of it plus that tail.
+        # Never the other way: a ``tail`` lookup does not read
+        # ``sampling:<rate>+tail``.
         found = find_receipt(
             repo, tree, files, args.receipts, deselect, test_tiers.TAIL_VARIANT
         )
+        if found is not None:
+            found_variant = test_tiers.TAIL_VARIANT
 
     # The rest of the key: what the file name does not carry. Measured only
     # when there is a tree to key (no tree, no receipt, nothing to compare).
@@ -3609,7 +3636,12 @@ def main(argv: Optional[list] = None) -> int:
         )
     refusal: Optional[str] = None
     if found is not None and key_now is not None:
-        refusal = reuse_mismatch(found, key_now)
+        # Compared under the variant the receipt was filed under: its
+        # ``selection`` carries that variant, and the run's own key (kept in
+        # ``key_now`` for the receipt this run files) carries another.
+        refusal = reuse_mismatch(
+            found, rekey(key_now, files, deselect, found_variant)
+        )
 
     if args.check:
         # The reviewer's door. A peer-review responder is a different session
