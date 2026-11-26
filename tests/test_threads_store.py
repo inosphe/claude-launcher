@@ -812,7 +812,7 @@ def test_t12_the_stamp_moves_on_what_the_page_shows(st, monkeypatch):
     moved()
     st.open(S.USER, "s2", "other")
     moved()
-    st.read(tid, reader="s1")                      # a read position is not shown
+    st.read(tid, reader="s1")                      # an agent's read position is not shown
     assert st.stamp() == seen[-1]
     # An operator's conversation is not on the page.
     st.open(S.USER, S.OPERATOR_PREFIX + "op1", "talk", "x")

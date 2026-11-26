@@ -18,8 +18,18 @@
                  asks the daemon for nothing (the count rode the same answer),
                  and a store with nothing unread says so instead of an empty
                  panel.
+     hidden   -- a detail read without `mark_read` (the tab is hidden) marks
+                 nothing on the server, and the row keeps the count the answer
+                 carried. The page never writes 0 over a count it was not told
+                 to clear: one screen saying "read" in the row and "unread" in
+                 the conversation is how the two sides stop trusting each
+                 other.
+     reopen   -- the pinned position is per open: a poll of one open does not
+                 move it, but opening the same thread again takes the position
+                 its own first answer names.
    The store's own side -- that the count is the stored read position and
-   nothing else -- is tests/test_threads_store.py's test_t16b.
+   nothing else -- is tests/test_threads_store.py's test_t16b, and that the
+   answer says where a marking read started is test_t16c.
 */
 const assert = require('assert');
 const fs = require('fs');
@@ -70,10 +80,16 @@ class Option extends Node {
 
 const view = new Node('div');
 const calls = [];
+const docListeners = {};
 let reply = null;
 const local = new Map();
 const ctx = vm.createContext({
-  document: { createElement: tag => new Node(tag), getElementById: id => id === 'threads-view' ? view : null },
+  document: {
+    hidden: false,
+    addEventListener: (type, fn) => { (docListeners[type] = docListeners[type] || []).push(fn); },
+    createElement: tag => new Node(tag),
+    getElementById: id => id === 'threads-view' ? view : null,
+  },
   localStorage: {
     getItem: k => (local.has(k) ? local.get(k) : null),
     setItem: (k, v) => local.set(k, String(v)),
@@ -158,9 +174,10 @@ const index = (threads, stamp = 's1') => ({
 
   // A poll reads the same conversation again: its answer carries the moved
   // cursor, and the marks must stay (the pinned position, not the cursor, is
-  // what they are drawn from).
+  // what they are drawn from). The read goes through the page's own detail
+  // read, not through open() -- an open is a new visit and stands a new pin.
   cursor = 5; before = 4;
-  page.open('tree', 'th-a');
+  await page.loadDetail();
   await tick(); await tick();
   bubbles = view.byClass('thh-msg');
   marked = bubbles.filter(b => b.className.includes('thh-unreadmsg')).map(b => Number(b.dataset.seq));
@@ -199,6 +216,99 @@ const index = (threads, stamp = 's1') => ({
   assert.ok(view.textContent.includes('안 읽은 쓰레드가 없습니다'), 'a store with nothing unread says so');
   assert.ok(only, 'the toggle stays so the reader can come back');
   assert.ok(calls.length > keeping, 'the page still reads its answer');
+  // Leave the filter off for what follows: those cases are about the row's
+  // own mark, and a row filtered out of the list cannot be read.
+  view.byClass('thh-unreadonly')[0].click();
+  await tick();
+
+  // --- a hidden tab reads without marking, so the row keeps its badge.
+  // (The detail answer says what the server holds; the page must not write 0
+  // over a count it was never told to clear. claunch-8aw16.6, rework 2.)
+  const hiddenFrom = calls.length;
+  const hiddenThread = row('th-h', 's3', { userRead: 0, userUnread: 3 });
+  const threeUnread = [msg(1, 'agent', 'one'), msg(2, 'agent', 'two'), msg(3, 'agent', 'three')];
+  const plainList = (threads, stamp) => {
+    const doc = index(threads, stamp);
+    return { ...doc, sessions: doc.sessions, all_sessions: doc.all_sessions };
+  };
+  reply = (url) => {
+    const u = String(url);
+    if (u.startsWith('/api/threads/index')) return plainList([hiddenThread], 's10');
+    if (u.startsWith('/api/threads/history')) {
+      return { threads: [], total: 0, page: 1, per_page: 20, pages: 1, sessions: [] };
+    }
+    // The marked read (the tab is shown again, so the page asks with
+    // `mark_read`): the cursor moves to the end and nothing is left unread.
+    if (u.includes('mark_read')) {
+      return {
+        thread: { ...hiddenThread, user_read: 3, user_read_before: 0, user_unread: 0,
+                  messages: threeUnread, omitted: 0, more: 0 },
+        messages: threeUnread,
+      };
+    }
+    // The hidden tab's answer: no `mark_read`, so no movement -- the cursor is
+    // still 0, nothing says where a read started, and the count is still 3.
+    return {
+      thread: { ...hiddenThread, user_unread: 3, user_read: 0,
+                messages: threeUnread, omitted: 0, more: 0 },
+      messages: threeUnread,
+    };
+  };
+  ctx.document.hidden = true;            // set BEFORE the detail is asked for
+  page.open('feed');
+  await tick();
+  page.open('tree', 'th-h');
+  await tick(); await tick();
+  const hiddenAsks = calls.slice(hiddenFrom).filter(u => String(u).includes('/api/threads/th-h'));
+  assert.ok(hiddenAsks.length, 'the page read the hidden thread');
+  assert.ok(hiddenAsks.every(u => !String(u).includes('mark_read')),
+            'a hidden tab asks for the conversation without marking it read');
+  const hiddenRow = view.byClass('thh-trow').find(r => r.dataset.thread === 'th-h');
+  assert.ok(hiddenRow, 'the thread is listed');
+  assert.ok(hiddenRow.className.includes('thh-unread'),
+            'a read that marked nothing leaves the row marked');
+  const hiddenBadge = hiddenRow.byClass('thh-unreadn')[0];
+  assert.ok(hiddenBadge && hiddenBadge.textContent.includes('3'),
+            'and the badge keeps the count the server answered (3), not 0');
+
+  // --- the tab is shown: the conversation it opened is read for real.
+  // Without this the store never learns the person read it -- the poll only
+  // re-reads a conversation whose row moved, and nothing moved.
+  const shownFrom = calls.length;
+  ctx.document.hidden = false;
+  for (const fn of docListeners.visibilitychange || []) fn();
+  await tick(); await tick();
+  const shownAsks = calls.slice(shownFrom).filter(u => String(u).includes('/api/threads/th-h'));
+  assert.ok(shownAsks.some(u => String(u).includes('mark_read')),
+            'showing the tab reads the open conversation as the person reading it');
+  const shownRow = view.byClass('thh-trow').find(r => r.dataset.thread === 'th-h');
+  assert.ok(!shownRow.className.includes('thh-unread'),
+            'and the row clears from the answer that marked it');
+
+  // --- opening the same thread again stands a new baseline.
+  // The pin is per open: the polls of one open do not move it, but the next
+  // open does, so what the previous visit marked is not carried forward.
+  const five = [msg(1, 'agent', 'one'), msg(2, 'agent', 'two'), msg(3, 'agent', 'three'),
+                msg(4, 'agent', 'four'), msg(5, 'agent', 'five')];
+  reply = (url) => {
+    const u = String(url);
+    if (u.startsWith('/api/threads/index')) return plainList([hiddenThread], 's11');
+    if (u.startsWith('/api/threads/history')) {
+      return { threads: [], total: 0, page: 1, per_page: 20, pages: 1, sessions: [] };
+    }
+    return {
+      thread: { ...hiddenThread, user_read: 5, user_read_before: 4, user_unread: 1,
+                messages: five, omitted: 0, more: 0 },
+      messages: five,
+    };
+  };
+  ctx.document.hidden = false;           // the tab is shown: this read marks
+  page.open('tree', 'th-h');             // the same thread, opened again
+  await tick(); await tick();
+  const reopened = view.byClass('thh-msg')
+    .filter(b => b.className.includes('thh-unreadmsg')).map(b => Number(b.dataset.seq));
+  assert.deepStrictEqual(reopened, [5],
+                         're-opening the thread takes the position this answer says it started at (4)');
 
   console.log('threadsuserread_check: ok');
 })().catch(err => { console.error(err && err.stack || err); process.exit(1); });
