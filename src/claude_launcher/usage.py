@@ -948,6 +948,68 @@ def _budget_refused(record: dict) -> bool:
     )
 
 
+def _no_balance(record: dict) -> bool:
+    """Whether the gateway refused this request because the account has no
+    balance left.
+
+    OpenGateway answers ``402`` with "Your account has no available balance.
+    The API key is suspended for billing." -- every request fails until the
+    account is funded, so the count is named apart from ``failed``, the same
+    way a refused budget is (claunch-8jcu5).
+    """
+    try:
+        return int(record.get("status") or 0) == 402
+    except (TypeError, ValueError):
+        return False
+
+
+_HTTP_STATUS = re.compile(r"\bHTTP (\d{3})\b")
+
+
+def _daemon_records(provider: str, now: Optional[datetime] = None) -> List[dict]:
+    """The daemon's own calls to ``provider`` this month, shaped like
+    metering records.
+
+    The briefing card, the context summary and the other daemon features call
+    the model themselves, outside any session and outside the shim, so the
+    metering records do not hold them; :mod:`daemon.llm_usage` does
+    (claunch-60y0d). They are spent on the same account, so a reading of that
+    account that left them out would fall short of what it was charged
+    (claunch-8jcu5). A ledger line names the provider the feature's profile
+    selects, which is the same name :func:`providers.resolve_name` gives here.
+    The month is read through :func:`llm_usage.provider_lines`, which keeps
+    only this provider's lines and parses what was appended since the last
+    read: the month file is mostly other features' lines (claunch-8jcu5.1).
+    """
+    from .daemon import llm_usage
+
+    moment = (now or datetime.now(timezone.utc)).astimezone()
+    start = moment.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    out: List[dict] = []
+    for line in llm_usage.provider_lines(provider, start.timestamp(), moment.timestamp()):
+        error = str(line.get("error") or "")
+        found = _HTTP_STATUS.search(error)
+        if line.get("ok"):
+            status: Optional[int] = 200
+        else:
+            status = int(found.group(1)) if found else None
+            error = error or "failed"
+        out.append({
+            "ts": datetime.fromtimestamp(float(line["ts"])).astimezone().isoformat(),
+            "daemon": True,
+            "feature": line.get("feature"),
+            "extra": bool(line.get("extra")),
+            "model": line.get("model"),
+            "status": status,
+            "error": error or None,
+            "input_tokens": line.get("input"),
+            "cache_read": line.get("cache_read"),
+            "cache_write": line.get("cache_write"),
+            "output_tokens": line.get("output"),
+        })
+    return out
+
+
 def _opengateway_totals(records: List[dict]) -> dict:
     """Requests, the four token quantities and the budget signals of one
     bucket of records.
@@ -968,11 +1030,17 @@ def _opengateway_totals(records: List[dict]) -> dict:
         return not record.get("error") and (status is None or 200 <= int(status) < 300)
 
     warned = [str(r.get("budget_warn")) for r in records if r.get("budget_warn")]
+    calls = [r for r in records if not r.get("extra")]
     return {
-        "requests": len(records),
-        "failed": sum(1 for r in records if not answered(r)),
+        # A ledger line marked ``extra`` is a second share of one daemon
+        # request (``llm_usage.record_shared``): its tokens count, the call
+        # does not count again.
+        "requests": len(calls),
+        "daemon_requests": sum(1 for r in calls if r.get("daemon")),
+        "no_balance": sum(1 for r in calls if _no_balance(r)),
+        "failed": sum(1 for r in calls if not answered(r)),
         "budget_warn": warned[-1] if warned else None,
-        "budget_refused": sum(1 for r in records if _budget_refused(r)),
+        "budget_refused": sum(1 for r in calls if _budget_refused(r)),
         "input_tokens": sum(int(r.get("input_tokens") or 0) for r in records),
         "cache_read": sum(int(r.get("cache_read") or 0) for r in records),
         "cache_write": sum(int(r.get("cache_write") or 0) for r in records),
@@ -1020,7 +1088,8 @@ def _opengateway_cost(records: List[dict], provider: str, prices: object) -> dic
             "output_tokens": 0,
             "usd": None,
         })
-        row["requests"] += 1
+        if not record.get("extra"):
+            row["requests"] += 1
         for key in ("input_tokens", "cache_read", "cache_write", "output_tokens"):
             row[key] += int(record.get(key) or 0)
 
@@ -1098,8 +1167,11 @@ def _opengateway_detail(totals: dict, cost: Optional[dict] = None) -> str:
     counted apart from ``failed`` because a budget that ran out is a
     different problem from a backend that errored (claunch-smlcx.3).
     """
+    requests = f"{_compact_count(totals['requests'])} req"
+    if totals.get("daemon_requests"):
+        requests += f" (daemon {_compact_count(totals['daemon_requests'])})"
     line = (
-        f"{_compact_count(totals['requests'])} req · "
+        f"{requests} · "
         f"in {_compact_count(totals['input_tokens'])} · "
         f"cache {_compact_count(totals['cache_read'])} · "
         f"out {_compact_count(totals['output_tokens'])}"
@@ -1110,6 +1182,8 @@ def _opengateway_detail(totals: dict, cost: Optional[dict] = None) -> str:
         line += f" · {_compact_count(totals['failed'])} failed"
     if totals["budget_refused"]:
         line += f" · {_compact_count(totals['budget_refused'])} budget refused"
+    if totals.get("no_balance"):
+        line += f" · {_compact_count(totals['no_balance'])} no balance (402)"
     if totals["budget_warn"]:
         line += f" · budget warn {totals['budget_warn']}"
     if cost is not None and not cost["table_empty"]:
@@ -1180,7 +1254,9 @@ def _fetch_opengateway(profile: Profile, now: Optional[datetime] = None) -> Usag
 
     The records belong to the account rather than to a profile: two profiles
     pointing at the same gateway forward through the same shim, and what they
-    spend is one number.
+    spend is one number. The daemon's own calls to the same provider (the
+    briefing card, the context summary) are spent on that account too and are
+    added from its ledger (:func:`_daemon_records`, claunch-8jcu5).
 
     With metering switched off for the provider there are no records to
     total, and an empty total would be printed as "0 req" -- a measurement
@@ -1200,11 +1276,13 @@ def _fetch_opengateway(profile: Profile, now: Optional[datetime] = None) -> Usag
     # (``apis.opengateway.ai.example``) comes back with it; the host itself is
     # what makes a record this account's.
     records = [r for r in metering.load(upstream=upstream) if _from_opengateway(r)]
+    daemon_records = _daemon_records(provider, now)
     cfg = store.daemon_config()
     prices = cfg.get("model_prices")
     with_cost = bool(cfg.get("opengateway_price_fallback", True))
     windows, undated, costs = _opengateway_windows(
-        records, now, provider=provider, prices=prices, with_cost=with_cost
+        records + daemon_records, now, provider=provider, prices=prices,
+        with_cost=with_cost,
     )
     raw = {
         "upstream": upstream,
@@ -1215,7 +1293,14 @@ def _fetch_opengateway(profile: Profile, now: Optional[datetime] = None) -> Usag
         # a budget that ran out three days ago still explains today's 429s.
         "budget_warnings": sum(1 for r in records if r.get("budget_warn")),
         "budget_refused": sum(1 for r in records if _budget_refused(r)),
-        "accounts_for": "every session on this machine that forwarded to this gateway",
+        "daemon_records": len(daemon_records),
+        "daemon_features": sorted({str(r.get("feature") or "") for r in daemon_records} - {""}),
+        "no_balance": sum(1 for r in records + daemon_records
+                          if not r.get("extra") and _no_balance(r)),
+        "accounts_for": (
+            "every session on this machine that forwarded to this gateway, and "
+            "the daemon's own calls to it (briefing, ctxsum, ...) this month"
+        ),
     }
     if with_cost:
         # The estimate is a fallback, never the bill: what the gateway

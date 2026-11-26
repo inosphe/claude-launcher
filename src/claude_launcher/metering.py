@@ -224,6 +224,15 @@ class Meter:
     #: arguments). Only the live view reads it: it is what the rate of a call
     #: still in flight is estimated from, the usage block arriving at the end.
     out_chars: int = 0
+    #: Anthropic stream framing, for a record whose output count is 0
+    #: (claunch-8jcu5.1): ``message_start`` carries an output count of its
+    #: own (0 or 1) and ``message_delta`` replaces it with the real one, so a
+    #: 0 left on the record is either a stream that ended before
+    #: ``message_delta`` or an upstream that reported 0 there. These three
+    #: tell the two apart afterwards.
+    _message_start: bool = False
+    _final_usage: bool = False
+    _message_stop: bool = False
 
     def headers(self, status: int, headers) -> None:
         """Called once the upstream answered (before any body byte)."""
@@ -309,9 +318,12 @@ class Meter:
             return
         kind = doc.get("type")
         if kind == "message_start":
+            self._message_start = True
             message = doc.get("message")
             if isinstance(message, dict):
                 self._take_message(message)
+        elif kind == "message_stop":
+            self._message_stop = True
         elif kind == "content_block_delta":
             if self.first_token is None:
                 self.first_token = now
@@ -323,6 +335,7 @@ class Meter:
         elif kind == "message_delta":
             usage = doc.get("usage")
             if isinstance(usage, dict):
+                self._final_usage = True
                 self._merge_usage(usage)
 
     def _openai_chunk(self, doc: dict, now: float) -> None:
@@ -491,6 +504,13 @@ class Meter:
         # than a null a reader has to tell apart from a warning with no text.
         if self.budget_warn:
             record["budget_warn"] = self.budget_warn
+        # Written only for an Anthropic stream (one that sent
+        # ``message_start``), for the same reason: other records keep their
+        # shape. ``final_usage`` says whether a ``message_delta`` usage block
+        # arrived, ``message_stop`` whether the stream reached its end event.
+        if self.stream and self._message_start:
+            record["final_usage"] = self._final_usage
+            record["message_stop"] = self._message_stop
         return record
 
 
