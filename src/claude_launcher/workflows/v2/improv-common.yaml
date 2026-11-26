@@ -226,8 +226,8 @@ rules:
       승인 카드를 거친다. 응답은 세션 이름 대신 `pending`과 요청 id(HTTP 202)이고,
       결과는 터미널에 `[claunch spawn-request <id>]` 블록으로 온다. 승인·5분
       무응답·manual이면 블록이 만들어진 세션 이름을 적고(manual은 이름·worktree가
-      바뀔 수 있다), 거절이면 아무것도 만들어지지 않았다. 블록이 「top-level, not as
-      your child」라고 적으면(claunch-oaxni) 그 세션은 내 자식이 아니다 —
+      바뀔 수 있다), 거절이면 아무것도 만들어지지 않았다. 블록이
+      「top-level, not as your child」라고 적으면(claunch-oaxni) 그 세션은 내 자식이 아니다 —
       `children`·`kill`의 대상이 아니고 메시와 보드로 따라간다.
       · 블록을 받기 전에는 그 자식에게 send·connect·kill을 하지 않고, 자식 런
         status를 조회하지 않으며, 보고·코멘트에 자식 세션 이름을 적지 않는다. 블록에
