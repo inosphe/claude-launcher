@@ -112,6 +112,18 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 - sampling의 2단계 영수증은 선택의 sampling 키에 기록되고 `first_pass_failures`,
   `expanded_nodes`, `expanded_modules`를 싣는다. 1단계의 빨간 영수증은 그 옆에 보존된다.
 - `--list`는 sampling에서 수집만 해서 1단계가 실행할 건수를 모듈별로 출력한다.
+- 표적 영수증은 모든 모드에서 선택의 근거와 모듈별 시간을 싣는다(claunch-va4j5).
+  셋 다 실행을 설명하는 필드이고 영수증 키·재사용·판정·exit code에 들어가지 않는다.
+  읽는 쪽은 이 필드가 없는 옛 영수증도 그대로 읽는다.
+  - `changed_paths`: 선택을 만든 변경 경로 목록. 창 대기 뒤 선택을 다시 만들었으면
+    그때의 목록이다.
+  - `selection_rules`: `{모듈: [규칙]}`. 규칙 이름은 `tools/changed_tests.py`
+    docstring의 번호(`1`, `2`, `2b`, `2c/3a`, `3b`)와 `include`(`--include`로만
+    들어온 모듈)다. 선택과 같은 매핑(`map_one_rules`)에서 읽는다. `--full`·`--only`
+    에서도 변경이 고른 것을 적고, 실제로 돈 목록은 `selection`이다.
+  - `module_seconds`: `{모듈: 초}`, junit의 테스트별 `time`(setup·call·teardown)을
+    모듈마다 더한 값이다. 같은 머신의 다른 부하가 섞인 값이고, `-n` 워커가 있으면 합이
+    실행 벽시계 시간보다 크다. junit 보고가 없으면 `null`(모름)이고 `{}`와 다르다.
 
 ### 브라우저 하네스는 playwright를 찾을 때만 돈다
 
