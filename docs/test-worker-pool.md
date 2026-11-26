@@ -225,7 +225,7 @@ job 필드:
 
 | 필드 | 형식 | 뜻 |
 |---|---|---|
-| `job_id` | str | 데몬이 붙이는 id (`j-...`) |
+| `job_id` | str | 데몬이 붙이는 id (`j-...`). 스케줄러가 줄 때는 `[A-Za-z0-9._-]{1,64}`여야 하고, 아니면 `offer`가 거절한다(결과 파일 이름 `results/<job_id>.json`이 된다) |
 | `kind` | `sweep` \| `shard` \| `targeted` | 일의 종류 |
 | `workspace` | str | 워크스페이스 이름. worker의 `workspaces`에 있어야 배정된다 |
 | `commit` | str | 실행할 commit SHA |

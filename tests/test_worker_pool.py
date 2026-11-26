@@ -222,6 +222,10 @@ def test_offer_validates_files_and_args(tmp_path):
     pool = _pool(tmp_path)
     with pytest.raises(ValueError):
         pool.offer({**JOB, "args": ["@/tmp/x"]})
+    # job_id names the result file; a path in it would write outside pool/.
+    for bad_id in ("../../escaped", "a/b", "a\\b", "x" * 65):
+        with pytest.raises(ValueError):
+            pool.offer({**JOB, "job_id": bad_id})
     for bad in (["../x.py"], ["/abs.py"], ["C:/x.py"], [3]):
         with pytest.raises(ValueError):
             pool.offer({**JOB, "kind": "shard", "files": bad})

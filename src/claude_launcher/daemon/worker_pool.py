@@ -582,6 +582,10 @@ class WorkerPool:
         if required is not None and not isinstance(required, dict):
             raise ValueError("require_platform must be an object")
         job_id = str(job.get("job_id") or "j-" + secrets.token_hex(5))
+        # The id names the result file (results/<job_id>.json), so it may not
+        # carry a path separator out of that directory.
+        if not _NAME_RE.match(job_id):
+            raise ValueError("job_id must match [A-Za-z0-9._-]{1,64}")
         if job_id in self.jobs and self.jobs[job_id]["state"] in ("queued", "leased"):
             return job_id
         rec = {
