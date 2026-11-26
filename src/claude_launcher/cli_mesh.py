@@ -1099,7 +1099,22 @@ def _cmd_policy(args: argparse.Namespace) -> int:
         payload = client.get(f"/api/mesh/{args.mesh}/policy/history")
         print(_json.dumps(payload.get("history", []), indent=2, ensure_ascii=False))
         return 0
-    if getattr(args, "revert", False):
+    if getattr(args, "preset", None):
+        # claunch-trh9f.6: the preset's strategies table replaces the
+        # delivery block's; recorded like any change, --revert undoes it.
+        dry_run = bool(getattr(args, "dry_run", False))
+        payload = client.post(f"/api/mesh/{args.mesh}/policy/preset",
+                              {"name": args.preset, "dry_run": dry_run})
+        from .cli_sessions import _print_preset_changes
+
+        _print_preset_changes(payload.get("changes") or [], args.preset, dry_run)
+        _print_warnings(payload)
+        if dry_run:
+            return 0
+    elif getattr(args, "dry_run", False):
+        print("error: --dry-run goes with --preset", file=sys.stderr)
+        return 1
+    elif getattr(args, "revert", False):
         payload = client.post(f"/api/mesh/{args.mesh}/policy/revert", {})
         _print_warnings(payload)
     elif args.set:
@@ -1113,6 +1128,8 @@ def _cmd_policy(args: argparse.Namespace) -> int:
     else:
         payload = client.get(f"/api/mesh/{args.mesh}/policy")
     print(_json.dumps(payload.get("policy", {}), indent=2, ensure_ascii=False))
+    if payload.get("delivery_preset"):
+        print(f"delivery preset: {payload['delivery_preset']}", file=sys.stderr)
     return 0
 
 
@@ -1938,6 +1955,11 @@ def register(sub) -> None:
                         "the last recorded change")
     p.add_argument("--history", action="store_true",
                    help="print the recorded changes of the delivery/reply blocks")
+    p.add_argument("--preset", choices=("performance", "eco"),
+                   help="replace delivery.strategies with a fixed preset "
+                        "(recorded in the history; --revert undoes it)")
+    p.add_argument("--dry-run", action="store_true",
+                   help="with --preset: print what would change, write nothing")
     p.set_defaults(func=_cmd_policy)
 
     p = msub.add_parser(

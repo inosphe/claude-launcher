@@ -3278,6 +3278,23 @@ def _cmd_daemon_notice_delivery(args: argparse.Namespace) -> int:
     if args.history:
         print(_json.dumps(ds.history("notice_delivery"), indent=2, ensure_ascii=False))
         return 0
+    if getattr(args, "preset", None):
+        # claunch-trh9f.6: the preset's kinds table replaces the block's, on
+        # the same write path as --set (history, --revert undoes it).
+        try:
+            result = ds.apply_notice_preset(args.preset, dry_run=bool(getattr(args, "dry_run", False)))
+        except ds.StrategyError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        _print_preset_changes(result["changes"], result["preset"], result["dry_run"])
+        for line in result["warnings"]:
+            print(f"warning: {line}", file=sys.stderr)
+        if not result["dry_run"]:
+            print(_json.dumps(result["after"], indent=2, ensure_ascii=False))
+        return 0
+    if getattr(args, "dry_run", False):
+        print("error: --dry-run goes with --preset", file=sys.stderr)
+        return 1
     if args.revert:
         found, value = ds.previous_value("notice_delivery")
         if not found:
@@ -3308,7 +3325,13 @@ def _cmd_daemon_notice_delivery(args: argparse.Namespace) -> int:
             return ds.merge_block(before, patch)
     else:
         raw = store.daemon_config().get("notice_delivery")
+        try:
+            value = ds.normalize_notice_delivery(raw)
+        except ds.StrategyError:
+            value = None
         print(_json.dumps(ds.normalize_notice_delivery(raw), indent=2, ensure_ascii=False))
+        print(f"preset: {ds.notice_preset_of(value) if value else ds.PRESET_CUSTOM}",
+              file=sys.stderr)
         return 0
     # The same write path as PUT /api/notice-delivery (claunch-2ybw3.11): the
     # patch is merged over the block the file holds at write time.
@@ -3321,6 +3344,23 @@ def _cmd_daemon_notice_delivery(args: argparse.Namespace) -> int:
         print(f"warning: {line}", file=sys.stderr)
     print(_json.dumps(after, indent=2, ensure_ascii=False))
     return 0
+
+
+def _print_preset_changes(changes, preset: str, dry_run: bool) -> None:
+    """The rows a delivery preset changes, one per line, on stderr (stdout
+    keeps the JSON). Shared by ``claunch daemon notice-delivery --preset``
+    and ``claunch mesh policy --preset`` (claunch-trh9f.6)."""
+    import json as _json
+
+    head = "would change" if dry_run else "changed"
+    if not changes:
+        print(f"preset {preset}: nothing to change", file=sys.stderr)
+        return
+    print(f"preset {preset}: {head} {len(changes)} row(s)", file=sys.stderr)
+    for row in changes:
+        before = _json.dumps(row["before"], ensure_ascii=False, sort_keys=True)
+        after = _json.dumps(row["after"], ensure_ascii=False, sort_keys=True)
+        print(f"  {row['key']}: {before} -> {after}", file=sys.stderr)
 
 
 def _parse_value(raw: str):
@@ -4638,6 +4678,11 @@ def register(sub) -> None:
                       help="print the recorded changes")
     p_nd.add_argument("--kinds", action="store_true",
                       help="list the notice kinds and the headers they are read from")
+    p_nd.add_argument("--preset", choices=("performance", "eco"),
+                      help="replace the kinds table with a fixed preset "
+                           "(recorded in the history; --revert undoes it)")
+    p_nd.add_argument("--dry-run", action="store_true",
+                      help="with --preset: print what would change, write nothing")
     p_nd.set_defaults(func=_cmd_daemon_notice_delivery)
 
     p_relay = dsub.add_parser(

@@ -1177,6 +1177,189 @@ def mesh_history_view(policy: dict) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# presets (claunch-trh9f.6)
+# --------------------------------------------------------------------------- #
+#: The repeat spacing of the eco preset, in seconds: 600, 1200, 2400, then
+#: 3000 from there on. The cap stays under :data:`CACHE_TTL_SECS`, so the
+#: request after the longest wait still reads the prompt cache (a cap at
+#: 3600 draws the normalizer's cache warning). The one definition of these
+#: numbers: other code that wants the eco spacing (claunch-trh9f.5) reads it
+#: from here. User decision d-eco, 2026-11-26.
+ECO_BACKOFF: Dict[str, float] = {"base": 600.0, "factor": 2.0, "max": 3000.0}
+#: The fyi batching window of the eco preset (user decision d-eco).
+ECO_FYI_WINDOW_SECS = 300.0
+#: The preset names, in the order the screens show them. ``performance`` is
+#: the default.
+PRESET_NAMES: Tuple[str, ...] = ("performance", "eco")
+#: What the match reports when the block equals no preset.
+PRESET_CUSTOM = "custom"
+#: Per preset, the mesh ``delivery.strategies`` table. Applying a preset
+#: replaces the whole table (and turns the block on with no ``by_role``
+#: override); ``attach_max_delay`` is left as it is.
+MESH_PRESETS: Dict[str, Dict[str, dict]] = {
+    # Every type at once; an ack is recorded instead of typed in.
+    "performance": {"default": {"mode": "immediate"}, "ack": {"mode": "receipt"}},
+    "eco": {
+        "default": {"mode": "immediate"},
+        "fyi": {"mode": "window", "window_secs": ECO_FYI_WINDOW_SECS},
+        "ack": {"mode": "receipt"},
+    },
+}
+#: Per preset, the ``notice_delivery.kinds`` table, applied the same way.
+#: ``session_resume`` stays immediate under eco too (user decision d-eco).
+NOTICE_PRESETS: Dict[str, Dict[str, dict]] = {
+    "performance": {"default": {"mode": "immediate"}},
+    "eco": {
+        "default": {"mode": "immediate"},
+        "cflow_watch": {"mode": "attach"},
+        "cflow2_renudge": {"mode": "immediate", "backoff": dict(ECO_BACKOFF)},
+        "session_reminder": {"mode": "immediate", "backoff": dict(ECO_BACKOFF)},
+    },
+}
+#: The mesh message types a preset match compares (the types the dashboard's
+#: strategies editor lists). A table key outside them is compared too.
+MESH_PRESET_TYPES: Tuple[str, ...] = ("say", "ask", "decide", "fyi", "ack", "ping", "nudge")
+
+
+def _check_preset(name: str) -> str:
+    key = str(name or "").strip().lower()
+    if key not in PRESET_NAMES:
+        raise StrategyError(f"unknown preset {name!r} ({', '.join(PRESET_NAMES)})")
+    return key
+
+
+def _effective(table: dict, key: str) -> dict:
+    entry = table.get(key) or table.get("default") or {"mode": "immediate"}
+    return entry if isinstance(entry, dict) else {"mode": str(entry)}
+
+
+def _table_keys(*tables: dict) -> List[str]:
+    keys = {"default"}
+    for table in tables:
+        keys.update(table)
+    return sorted(keys)
+
+
+def _same_table(a: dict, b: dict, keys: Iterable[str]) -> bool:
+    return all(_effective(a, k) == _effective(b, k) for k in keys)
+
+
+def preset_mesh_delivery(name: str, block: Any = None) -> dict:
+    """The mesh ``delivery`` block after applying preset ``name`` to
+    ``block``: the preset's strategies table, ``enabled`` on, no ``by_role``
+    override, ``attach_max_delay`` kept. Normalized."""
+    key = _check_preset(name)
+    base = normalize_mesh_delivery(block if isinstance(block, dict) else {})
+    base["enabled"] = True
+    base["by_role"] = {}
+    base["strategies"] = copy.deepcopy(MESH_PRESETS[key])
+    return normalize_mesh_delivery(base)
+
+
+def preset_notice_delivery(name: str, block: Any = None) -> dict:
+    """The ``notice_delivery`` block after applying preset ``name``: the
+    preset's kinds table, ``enabled`` on, ``attach_max_delay`` kept."""
+    key = _check_preset(name)
+    base = normalize_notice_delivery(block)
+    base["enabled"] = True
+    base["kinds"] = copy.deepcopy(NOTICE_PRESETS[key])
+    return normalize_notice_delivery(base)
+
+
+def mesh_preset_of(block: Any) -> str:
+    """The preset a mesh ``delivery`` block carries out, compared per message
+    type by the entry each type resolves to (a type without a row of its own
+    resolves to ``default``), or :data:`PRESET_CUSTOM`. A block that is off,
+    has a ``by_role`` override or does not parse is custom."""
+    try:
+        block = normalize_mesh_delivery(block if isinstance(block, dict) else {})
+    except StrategyError:
+        return PRESET_CUSTOM
+    if not block["enabled"] or block["by_role"]:
+        return PRESET_CUSTOM
+    table = block["strategies"]
+    for name in PRESET_NAMES:
+        preset = normalize_mesh_delivery({"strategies": MESH_PRESETS[name]})["strategies"]
+        if _same_table(table, preset, _table_keys(table, preset, dict.fromkeys(MESH_PRESET_TYPES))):
+            return name
+    return PRESET_CUSTOM
+
+
+def notice_preset_of(block: Any) -> str:
+    """The preset a ``notice_delivery`` block carries out, compared per
+    notice kind, or :data:`PRESET_CUSTOM` (also when it is off)."""
+    try:
+        block = normalize_notice_delivery(block)
+    except StrategyError:
+        return PRESET_CUSTOM
+    if not block["enabled"]:
+        return PRESET_CUSTOM
+    table = block["kinds"]
+    for name in PRESET_NAMES:
+        preset = normalize_notice_delivery({"kinds": NOTICE_PRESETS[name]})["kinds"]
+        if _same_table(table, preset, _table_keys(table, preset, dict.fromkeys(NOTICE_KIND_NAMES))):
+            return name
+    return PRESET_CUSTOM
+
+
+def preset_changes(before: dict, after: dict, table_key: str) -> List[dict]:
+    """What applying a preset changes, for the confirmation a screen shows
+    first: ``[{key, before, after}]`` per kind/type whose resolved entry
+    differs (``before``/``after`` are entries), plus ``enabled`` and
+    ``by_role`` rows when those change. ``table_key`` is ``strategies`` or
+    ``kinds``."""
+    rows: List[dict] = []
+    if bool(before.get("enabled", True)) != bool(after.get("enabled", True)):
+        rows.append({"key": "enabled", "before": bool(before.get("enabled", True)),
+                     "after": bool(after.get("enabled", True))})
+    if (before.get("by_role") or {}) != (after.get("by_role") or {}):
+        rows.append({"key": "by_role", "before": before.get("by_role") or {},
+                     "after": after.get("by_role") or {}})
+    a = before.get(table_key) or {}
+    b = after.get(table_key) or {}
+    known = MESH_PRESET_TYPES if table_key == "strategies" else tuple(NOTICE_KIND_NAMES)
+    for key in _table_keys(a, b, dict.fromkeys(known)):
+        old, new = _effective(a, key), _effective(b, key)
+        if old != new:
+            rows.append({"key": key, "before": old, "after": new})
+    return rows
+
+
+def presets_view(scope: str) -> dict:
+    """The preset tables for a screen: ``{name: table}`` of ``mesh`` or
+    ``notice``."""
+    source = MESH_PRESETS if scope == "mesh" else NOTICE_PRESETS
+    return {name: copy.deepcopy(source[name]) for name in PRESET_NAMES}
+
+
+def apply_notice_preset(name: str, *, dry_run: bool = False, expect: Any = None,
+                        by: str = "") -> dict:
+    """Apply preset ``name`` to ``daemon.notice_delivery`` through
+    :func:`save_notice_delivery` (so it is recorded in the history and
+    ``--revert`` puts the previous block back), or with ``dry_run`` only
+    say what it would change. Returns ``{preset, before, after, changes,
+    warnings, dry_run}``."""
+    key = _check_preset(name)
+    if dry_run:
+        from .. import store
+
+        raw = store.daemon_config().get("notice_delivery")
+        try:
+            before = normalize_notice_delivery(raw)
+        except StrategyError:
+            before = default_notice_delivery()
+        after = preset_notice_delivery(key, before)
+        warnings: List[str] = []
+        normalize_notice_delivery(after, warnings)
+    else:
+        before, after, warnings = save_notice_delivery(
+            lambda b: preset_notice_delivery(key, b), expect=expect, by=by)
+    return {"preset": key, "before": before, "after": after,
+            "changes": preset_changes(before, after, "kinds"),
+            "warnings": warnings, "dry_run": bool(dry_run)}
+
+
+# --------------------------------------------------------------------------- #
 # statistics
 # --------------------------------------------------------------------------- #
 def _quantile(values: Sequence[float], q: float) -> Optional[float]:

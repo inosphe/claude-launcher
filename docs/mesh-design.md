@@ -1128,6 +1128,27 @@ shows them per strategy and per kind. Changes to `delivery`, `reply` and
 previous value (the same flags exist on `claunch daemon notice-delivery`).
 Values are read at delivery time, so no restart is needed.
 
+Two fixed presets (claunch-trh9f.6) replace a whole table at once:
+`claunch mesh policy <mesh> --preset performance|eco` sets
+`delivery.strategies` (and turns the block on with no `by_role`),
+`claunch daemon notice-delivery --preset performance|eco` sets
+`notice_delivery.kinds`; `--dry-run` prints the rows it would change and
+writes nothing. `performance` is every type immediate with `ack` as
+`receipt` (mesh) and every notice immediate. `eco` adds `fyi` → `window`
+300s on the mesh, and `cflow_watch` → `attach`, `cflow2_renudge` and
+`session_reminder` → `immediate` with backoff 600→1200→2400→3000s
+(`delivery_strategy.ECO_BACKOFF`, the one definition of those numbers);
+`session_resume` and `window_release` stay immediate. The tables are
+`MESH_PRESETS` / `NOTICE_PRESETS` in `daemon/delivery_strategy.py`. An apply
+is an ordinary recorded change, so `--revert` undoes it. Which preset a
+block equals is compared per type/kind by the entry it resolves to and
+reported as `delivery_preset` on the mesh policy routes and `preset` on
+`GET /api/notice-delivery` (`custom` when it equals neither); the routes are
+`POST /api/mesh/{mesh}/policy/preset` and `POST /api/notice-delivery/preset`
+(`{name, dry_run, expect?}`). The dashboard shows the badge and the two
+buttons on the mesh page's Delivery policy and on both Settings ▸ Session
+usage cards, and shows the rows that would change before it writes.
+
 The dashboard's Settings ▸ Session usage tab (`#/settings/usage`,
 claunch-2ybw3.11) edits the same values: `daemon.notice_delivery` through
 `GET/PUT /api/notice-delivery` (+ `/revert`, `/history`), the per-mesh table
