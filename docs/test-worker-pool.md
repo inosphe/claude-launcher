@@ -611,15 +611,23 @@ d-args). 목록은 제외에만 쓰이므로 기준에서 실패하지 않은 �
   있으면 기준을 요청한다. 요청이 한 번도 오지 않은 workspace에는 기준이 생기지 않는다.
 - 인자: 계기가 된 요청의 `pytest_args`에서 `@file`을 뺀 것. shard가 계기면 파일
   목록 없이 돌므로 pytest의 `testpaths` 전체를 돈다.
-- 커밋: workspace 체크아웃의 `refs/remotes/<pool_push_remote>/HEAD`가 가리키는
-  브랜치, 없으면 `pool_push_protected` 순서로 처음 있는 원격 브랜치의 tip. fetch는
-  하지 않는다(그 체크아웃이 마지막으로 받은 값). 어느 것도 없으면 `failed`.
+- 체크아웃: git을 부르는 자리는 workspace의 등록 경로(`workspaces.get`)이고, 없으면
+  계기가 된 요청의 체크아웃(문서의 `toplevel`)이다. 요청자는 대개 세션 워크트리라
+  세션이 끝나면 지워지므로 등록 경로를 먼저 쓴다. 둘 다 없으면 `failed`.
+- 커밋: 그 체크아웃의 `refs/remotes/<pool_push_remote>/HEAD`가 가리키는
+  브랜치, 없으면 `pool_push_protected` 순서로 처음 있는 원격 브랜치의 tip. 어느 것도
+  없으면 `failed`. fetch는 하지 않는다 — 기준 커밋은 로컬 remote-tracking ref의
+  값이므로, fetch가 오래된 저장소에서는 오래된 tip이 기준이 된다. `behind`도 같은
+  ref로 잰다.
 - job: `kind: sweep`, `ref`는 그 브랜치, `require_platform`은 그 플랫폼의
   `{os, wsl, python}`(wsl은 항상 싣는다), `origin.by: "pool-baseline"`.
 - 결과가 `passed`/`failed`이고 exit 0·1이며 junit이 읽히면 junit의 `failure`·`error`
   testcase가 목록이 된다(state `ready`). 그 밖(error·timeout·exit 2 이상·junit 없음)
   이나 lease가 결과 없이 끝나면 `pool_max_attempts`까지 다시 offer하고, 그 뒤
   `failed`(사유 `reason`). `failed`는 스스로 다시 돌지 않는다 — 사람이 재요청한다.
+  ready 목록 없이 `failed`로 끝난 플랫폼은 사람이 rerun할 때까지 그 workspace의
+  job을 받지 못한다. ready 목록이 있는 상태에서 재요청이 `failed`로 끝나면 그 목록을
+  계속 쓴다.
 
 **기준이 ready가 되기 전.** 그 플랫폼의 worker는 그 workspace의 일반 job을 받지
 않는다: 용량(10.1)에서 빠지고, 스케줄러가 offer하는 job의 `exclude_workers`에 들어간다.

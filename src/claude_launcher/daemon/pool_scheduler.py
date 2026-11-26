@@ -126,6 +126,11 @@ def _workspace_of(toplevel: str) -> Optional[str]:
     return ws.name if ws is not None else None
 
 
+def _workspace_path(name: str) -> Optional[str]:
+    ws = workspaces.get(name)
+    return ws.path if ws is not None else None
+
+
 class Refused(Exception):
     """This request cannot go to the pool; it runs here, for this reason."""
 
@@ -154,6 +159,7 @@ class PoolScheduler:
                  config: Optional[Callable[[], dict]] = None,
                  clock: Callable[[], float] = time.time,
                  workspace_of: Callable[[str], Optional[str]] = _workspace_of,
+                 workspace_path: Callable[[str], Optional[str]] = _workspace_path,
                  instance: Optional[str] = None,
                  baselines: Optional[pool_baseline.BaselineStore] = None) -> None:
         self.window = window
@@ -161,6 +167,7 @@ class PoolScheduler:
         self.config = config or settings
         self.clock = clock
         self.workspace_of = workspace_of
+        self.workspace_path = workspace_path
         self.instance = getattr(window, "_instance", "") if instance is None else instance
         self.state_path = Path(state_path) if state_path is not None \
             else Path(pool.path).parent / "scheduler.json"
@@ -597,11 +604,20 @@ class PoolScheduler:
                 return name, tip
         return None, None
 
+    def checkout_of(self, doc: dict) -> Optional[str]:
+        """Where a baseline's git calls run: the workspace's registered
+        checkout, else the checkout of the request that asked for it. That
+        one is often a session's worktree, gone once the session ends."""
+        for top in (self.workspace_path(str(doc.get("workspace") or "")), doc.get("toplevel")):
+            if top and Path(top).is_dir():
+                return str(top)
+        return None
+
     def behind(self, doc: dict) -> Optional[dict]:
         """How far the baseline's commit is behind its branch's tip, as this
         checkout's remote-tracking ref knows it. Blocking (git)."""
         ready = doc.get("ready") or {}
-        top, commit, branch = doc.get("toplevel"), ready.get("commit"), ready.get("branch")
+        top, commit, branch = self.checkout_of(doc), ready.get("commit"), ready.get("branch")
         if not (top and commit and branch):
             return None
         tip = _out(str(top), "rev-parse", "--verify", "-q",
@@ -632,11 +648,16 @@ class PoolScheduler:
             if run.get("state") != "requested":
                 continue
             workspace, key = doc["workspace"], doc["platform"]
-            top = str(doc.get("toplevel") or "")
-            branch, tip = await asyncio.to_thread(self.default_branch, top) if top else (None, None)
+            top = self.checkout_of(doc)
+            if top is None:
+                self.baselines.fail(workspace, key, (
+                    f"no checkout of {workspace} to read its default branch from: neither its "
+                    f"registered path nor {doc.get('toplevel') or '?'} exists"))
+                continue
+            branch, tip = await asyncio.to_thread(self.default_branch, top)
             if tip is None:
                 self.baselines.fail(workspace, key, (
-                    f"no default branch of {self.config()['push_remote']!r} in {top or '?'}: "
+                    f"no default branch of {self.config()['push_remote']!r} in {top}: "
                     "neither its HEAD nor a pool_push_protected branch"))
                 continue
             tree = await asyncio.to_thread(_out, top, "rev-parse", f"{tip}^{{tree}}")

@@ -14,6 +14,7 @@ import os
 import subprocess
 import time
 from pathlib import Path
+from typing import Optional
 
 import pytest
 
@@ -80,6 +81,10 @@ class Rig:
                         push_protected=["master", "main"], **cfg)
         self.clock = Clock()
         self.top = str(repo_top.resolve())
+        #: other checkouts of the workspace (a session's worktree)
+        self.tops: tuple = ()
+        #: the workspace's registered path (workspaces.get), None when unregistered
+        self.registered: Optional[str] = None
         self.sched = self.scheduler()
 
     def scheduler(self) -> PoolScheduler:
@@ -89,7 +94,9 @@ class Rig:
             return out
 
         sched = PoolScheduler(self.window, self.pool, config=config, clock=self.clock,
-                              workspace_of=lambda top: "claunch" if top == self.top else None)
+                              workspace_of=lambda top: "claunch" if top in (self.top, *self.tops)
+                              else None,
+                              workspace_path=lambda name: self.registered if name == "claunch" else None)
         self.pool.on_done = sched.on_done
         self.pool.on_requeue = sched.on_requeue
         self.window.pool_router = sched
@@ -1234,3 +1241,47 @@ def test_a_worker_of_a_platform_without_a_baseline_takes_no_sweep(tmp_path, repo
     baseline_job = rig.pool.jobs[run["job_id"]]
     assert baseline_job["require_platform"] == {"os": "windows", "wsl": False, "python": "3.12.4"}
     assert not worker_pool.platform_matches(dict(WINDOWS, wsl=True), baseline_job["require_platform"])
+
+
+
+def test_a_baseline_outlives_the_worktree_that_asked_for_it(tmp_path, repo):
+    """R1: the request that asks for a baseline comes from a session's
+    worktree, removed when the session ends. Its rerun and its ``behind``
+    read the workspace's registered checkout."""
+    clone, _ = repo
+    tip = _git(clone, "rev-parse", "refs/remotes/origin/master")
+    tree = tmp_path / "wt"
+    _git(clone, "worktree", "add", "-q", "-b", "s1-wt", str(tree))
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.tops = (str(tree.resolve()),)
+        rig.registered = rig.top
+        rec = rig.worker(platform=LINUX, baseline=False)
+        await _sweep(rig, test_window.borrow_info(["tests", "-q"], cwd=str(tree)))
+        await rig.sched.run_once()
+        lease = await _claim(rig, rec)
+        _failing_result(rig, rec, lease)
+        await rig.sched.run_once()
+        doc = rig.sched.baselines.get("claunch", "linux-wsl-py3.12")
+        assert doc["toplevel"] == str(tree.resolve()) and doc["ready"] is not None
+        _git(clone, "worktree", "remove", "--force", str(tree))
+        assert not tree.exists()
+        behind = rig.sched.behind(doc)
+        rig.sched.request_baseline("claunch", "linux-wsl-py3.12", by="user:cli")
+        await rig.sched.run_once()
+        again = rig.sched.baselines.get("claunch", "linux-wsl-py3.12")
+        # Neither the registered checkout nor the worktree: failed, and says so.
+        rig.registered = None
+        rig.sched.baselines.update_run("claunch", "linux-wsl-py3.12", state="requested",
+                                       job_id=None)
+        await rig.sched.run_once()
+        lost = rig.sched.baselines.get("claunch", "linux-wsl-py3.12")
+        return behind, again, lost
+
+    behind, again, lost = asyncio.run(run())
+    assert behind == {"tip": tip, "commits": 0, "seconds": behind["seconds"]}
+    assert again["run"]["state"] == "running" and again["run"]["commit"] == tip
+    assert lost["run"]["state"] == "failed" and "no checkout of claunch" in lost["run"]["reason"]
+    # The ready list stays in use through a failed rerun.
+    assert lost["ready"] is not None
