@@ -494,7 +494,7 @@ def test_obstacle_2_dropping_the_database_alone_leaves_a_stale_cache(backup_rig)
         "bd's own post-clone bootstrap can open a restored store, and the "
         "measurement says it cannot. The working restore path (dolt CLI clone "
         "placed in <shared>/dolt/<db>) is pinned green by "
-        "test_obstacle_3_answer_cli_clone_lands_where_the_server_expects. "
+        "test_the_clone_command_in_the_runbook_restores_a_board. "
         "Restore implementation is HELD pending the user's decision -- see "
         "claunch-v9bpb comment 9, 'Restore procedure (awaiting the user's "
         "decision)' and comment 8 '(나)(가)(라) results'. strict=False on "
