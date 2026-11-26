@@ -449,7 +449,9 @@ check("defupdate: the chip paints and applies for a named session",
   const ids = [...html.slice(head, html.indexOf("</template>", head)).matchAll(/<(?:button|summary|details|fieldset|select)[^>]*id="(term-[a-z0-9-]+)"/g)]
     .map((m) => m[1]).filter((id, i, all) => all.indexOf(id) === i);
   const paneIds = Object.keys(PANES);
-  const own2 = ["term-landing"];   // landing-wait.js paints and opens each mount's own
+  // Painted and pressed per mount by their own modules: landing-wait.js
+  // (term-landing) and subprocs.js (term-subproc, its row in the tile's head).
+  const own2 = ["term-landing", "term-subproc"];
   const loose = ids.filter((id) => !tileIds.includes(id) && !ownIds.includes(id)
     && !paneIds.includes(id) && !["term-view"].includes(id)
     && !own2.includes(id));
