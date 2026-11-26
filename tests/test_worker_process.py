@@ -305,45 +305,86 @@ def test_a_full_budget_asks_for_nothing_and_heartbeats_go_on(tmp_path):
 # release: SHA missing, tree mismatch
 # --------------------------------------------------------------------------- #
 
-def _released_with(tmp_path, make_job):
+def _pre_exclusion(pool):
+    """Make ``pool`` match jobs the way a daemon from before claunch-i5bqz.8
+    did: a released job goes back to the worker that released it."""
+    match = pool._match
+
+    def legacy(rec, kinds, workspaces):
+        saved = {j: pool.jobs[j].pop("exclude_workers", None) for j in pool._queue}
+        try:
+            return match(rec, kinds, workspaces)
+        finally:
+            for j, value in saved.items():
+                if value is not None:
+                    pool.jobs[j]["exclude_workers"] = value
+
+    pool._match = legacy
+
+
+def _released_with(tmp_path, make_job, legacy=False):
     repo, sha, tree = make_repo(tmp_path)
 
+    def released():
+        return [dict(lease) for lease in d.pool.leases.values() if lease["state"] == "released"]
+
     async def scenario():
+        nonlocal d
         d = await PoolDaemon(tmp_path / "d1").start()
+        if legacy:
+            _pre_exclusion(d.pool)
         write_config(tmp_path / "wcfg" / "config.json", {"d1": {"url": d.url}}, repo=repo)
         worker = make_worker(tmp_path, recorder=Recorder())
         task = await run_worker(worker)
         await until(lambda: d.workers(), "registration")
         d.approve_all()
         job_id = d.pool.offer(make_job(sha, tree))
-        # The daemon hands the released job straight back to this worker;
-        # the worker releases it again without another fetch.
-        await until(lambda: sum(1 for lease in d.pool.leases.values()
-                                if lease["state"] == "released") >= 3,
-                    "the job to be released and handed back", timeout=60)
-        ended = [dict(lease) for lease in d.pool.leases.values() if lease["state"] == "released"]
-        released = dict(worker.released)
+        if legacy:
+            # The old daemon hands the released job straight back to this
+            # worker; the worker releases it again without another fetch.
+            await until(lambda: len(released()) >= 3,
+                        "the job to be released and handed back", timeout=60)
+        else:
+            await until(lambda: released(), "the job to be released", timeout=60)
+            # Several lease rounds (IDLE_PAUSE 2 s) pass without the job
+            # coming back to the worker that released it.
+            await asyncio.sleep(5)
+        ended = released()
+        state = dict(d.pool.jobs[job_id])
+        worker_id = d.workers()[0]["worker_id"]
+        held = dict(worker.released)
         d.pool.withdraw(job_id)
         await finish(worker, task, d)
-        return ended, released, job_id, repo
+        return ended, held, job_id, repo, state, worker_id
 
+    d = None
     return asyncio.run(scenario())
 
 
-def test_a_missing_commit_is_released_and_not_fetched_again(tmp_path):
-    ended, released, job_id, _ = _released_with(tmp_path, lambda sha, tree: job("f" * 40, tree))
-    assert ended[0]["reason"].startswith("commit not available")
-    assert all("a moment ago" in lease["reason"] for lease in ended[1:])
-    assert ("d1", job_id) in released
+def test_a_missing_commit_is_released_and_not_handed_back(tmp_path):
+    ended, _, _, _, state, worker_id = _released_with(
+        tmp_path, lambda sha, tree: job("f" * 40, tree))
+    assert len(ended) == 1 and ended[0]["reason"].startswith("commit not available")
+    assert state["state"] == "queued" and state["exclude_workers"] == [worker_id]
 
 
 def test_a_tree_mismatch_is_released_and_the_checkout_removed(tmp_path):
-    ended, released, job_id, repo = _released_with(tmp_path, lambda sha, tree: job(sha, "e" * 40))
-    assert ended[0]["reason"].startswith("tree mismatch")
-    assert all("a moment ago" in lease["reason"] for lease in ended[1:])
+    ended, _, _, repo, state, worker_id = _released_with(
+        tmp_path, lambda sha, tree: job(sha, "e" * 40))
+    assert len(ended) == 1 and ended[0]["reason"].startswith("tree mismatch")
+    assert state["exclude_workers"] == [worker_id]
     listed = subprocess.run(["git", "-C", str(repo), "worktree", "list"],
                             capture_output=True, text=True).stdout
     assert len(listed.strip().splitlines()) == 1
+
+
+def test_a_daemon_before_the_exclusion_gets_the_job_back_without_a_fetch(tmp_path):
+    """RELEASE_COOLDOWN: kept for daemons from before claunch-i5bqz.8."""
+    ended, held, job_id, _, _, _ = _released_with(
+        tmp_path, lambda sha, tree: job("f" * 40, tree), legacy=True)
+    assert ended[0]["reason"].startswith("commit not available")
+    assert all("a moment ago" in lease["reason"] for lease in ended[1:])
+    assert ("d1", job_id) in held
 
 
 # --------------------------------------------------------------------------- #
