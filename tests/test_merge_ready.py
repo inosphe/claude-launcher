@@ -764,6 +764,34 @@ def test_a_landing_receipt_that_is_not_the_preview_does_not_count(tmp_path, caps
     assert "no passing targeted receipt for the landing tree" in out
 
 
+def test_a_promoted_sampled_landing_receipt_is_the_preview(tmp_path, capsys):
+    """claunch-3j2lj.1: a harness-promoted sampling run files under its own key.
+
+    The receipt the preview leaves for a promoted sampling run is keyed
+    ``sampling:<rate>+tail`` -- neither the core key nor the promoted-whole
+    ``tail`` -- and the landing lookup reads every key of the landing tree, so
+    that green is what the landing stands on, like any other sampled green.
+    """
+    repo, tip = _landing_layout(tmp_path)
+    ct = merge_ready._load_changed_tests()
+    tree = _file_landing_receipt(repo, tip)
+    (core,) = ct.receipts_dir(repo).glob(f"{tree}-*.json")
+    body = json.loads(core.read_text(encoding="utf-8"))
+    core.unlink()
+    variant = ct.receipt_variant("sampling", "sampling:0.25", True)
+    assert variant == "sampling:0.25+tail"
+    promoted = ct.receipt_path(repo, tree, body["selection"], variant=variant)
+    assert promoted != core
+    promoted.write_text(json.dumps({
+        **body, "variant": variant, "mode": "sampling", "pass": 1,
+        "tail_reason": "harness", "tail_excluded": False,
+    }), encoding="utf-8")
+
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert f"the landing tree {tree[:12]} was measured before the commit" in out
+
+
 def _landing_layout(tmp_path):
     return _layout_repo(
         tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},

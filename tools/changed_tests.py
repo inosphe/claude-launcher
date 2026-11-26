@@ -2778,8 +2778,14 @@ def collect_nodeids(
     *,
     deselect: tuple = (),
     environment: Optional[dict] = None,
+    expr: str = test_tiers.CORE_EXPR,
 ) -> Optional[List[str]]:
-    """The core-tier node ids of ``files``, by ``pytest --collect-only -q``.
+    """The node ids of ``files`` that ``-m expr`` keeps, by ``pytest --collect-only -q``.
+
+    ``expr`` is the core tier by default. A promoted sampling run also asks
+    for :data:`test_tiers.PROMOTED_TAIL_EXPR` over the same ``files``, so
+    the tail it adds to the sample is the selection's own tail and nothing
+    from outside it.
 
     None when pytest could not collect (exit other than 0 and 5): the caller
     then runs the whole selection, which is what the gate did before sampling
@@ -2787,7 +2793,7 @@ def collect_nodeids(
     """
     cmd = [
         "uv", "run", "--no-sync", "pytest", *files, "--collect-only", "-q",
-        "-m", test_tiers.CORE_EXPR, "-p", "no:cacheprovider",
+        "-m", expr, "-p", "no:cacheprovider",
     ]
     for nodeid in deselect:
         cmd += ["--deselect", nodeid]
@@ -2844,15 +2850,16 @@ def receipt_variant(mode: str, mode_variant: str, with_tail: bool) -> str:
     FULL``), so it keeps its own spelling -- appending ``+tail`` there would
     move every full run's key to say something the name already says.
 
-    ``sampling`` collapses rather than composes: a promoted sampling run is not
-    a sample. ``run_sampled`` is skipped when the tail is lifted and the whole
-    selection runs, so keeping the rate in the name would assert "this green
-    covers 30% of the selection" about a run that covered all of it
-    (``claunch-ce872``).
+    ``sampling`` composes when it is still a sample: a run the harness door
+    promoted keeps sampling (claunch-3j2lj.1) and files under
+    ``sampling:<rate>+tail``, so its green never answers for a promoted run of
+    the whole selection (``tail``) nor the other way round. ``--with-tail``
+    turns sampling off, which ``main`` spells as an empty ``mode_variant``,
+    and that run is the whole selection plus the tail: ``tail``.
     """
     if not with_tail or mode == test_tree.FULL:
         return mode_variant
-    if mode == test_tree.SAMPLING or not mode_variant:
+    if not mode_variant:
         return test_tiers.TAIL_VARIANT
     return f"{mode_variant}+{test_tiers.TAIL_VARIANT}"
 
@@ -2910,6 +2917,8 @@ def run_sampled(
     tail_reason: Optional[str] = None,
     browser: Optional[dict] = None,
     why: Optional[dict] = None,
+    with_tail: bool = False,
+    variant: Optional[str] = None,
 ) -> int:
     """The ``sampling`` mode: a sampled pass, then the failed nodes in full.
 
@@ -2920,8 +2929,20 @@ def run_sampled(
     its exit is the verdict. Pass 2 files its receipt under the selection's
     sampling key, so ``--check`` and ``merge_ready`` read the final verdict;
     pass 1's red receipt is kept beside it (``keep_earlier_receipt``).
+
+    ``with_tail`` is the harness door's promotion (claunch-3j2lj.1): the
+    selection's tail tests (:data:`test_tiers.PROMOTED_TAIL_EXPR`, collected
+    over ``files`` only) join pass 1 in full rather than by sample, and every
+    pass, and the base comparison beside it, runs with the lifted ``-m``.
+    ``variant`` is the key ``main`` derived (``sampling:<rate>+tail`` when
+    promoted). A promoted run that ends up running the whole selection -- a
+    collection failed, or the sample is all of it -- files under
+    :data:`test_tiers.TAIL_VARIANT` instead, because that is what it ran.
     """
-    variant = sampling_variant(rate, seed)
+    variant = variant or sampling_variant(rate, seed)
+    # What a pass over the whole selection is, when it comes to that: still
+    # the sampled key unpromoted (as before), the promoted-whole key promoted.
+    whole_variant = test_tiers.TAIL_VARIANT if with_tail else variant
     environment = grant.child_env()
     try:
         tree = test_tree.load_tree(repo)
@@ -2929,15 +2950,33 @@ def run_sampled(
         print(f"cannot tell: {test_tree.TREE_FILE}: {exc}")
         return CANNOT_TELL
     nodeids = collect_nodeids(repo, files, deselect=deselect, environment=environment)
+    tail_ids: List[str] = []
+    if with_tail and nodeids:
+        collected_tail = collect_nodeids(
+            repo, files, deselect=deselect, environment=environment,
+            expr=test_tiers.PROMOTED_TAIL_EXPR,
+        )
+        if collected_tail is None:
+            # The tail this run owes cannot be named, so a sample of the core
+            # would leave it out unseen: run the whole selection instead.
+            nodeids = None
+        else:
+            tail_ids = collected_tail
     used_seed = seed or measured or "0"
     smp = test_tree.sample(nodeids, tree, rate=rate, seed=used_seed) if nodeids else None
     if smp is not None:
         describe_sample(smp, tree, rate, used_seed)
+        if with_tail:
+            print(
+                f"sampling: promoted -- the selection's {len(tail_ids)} tail "
+                f"test(s) ({test_tiers.PROMOTED_TAIL_EXPR}) run in full beside the sample"
+            )
     if smp is None or smp.complete:
         if smp is not None:
             print("sampling: the sample is the whole selection; one pass.")
         cmd = apply_worker_advice(
-            build_command(files, basetemp=basetemp, deselect=deselect), grant.advisory_n,
+            build_command(files, basetemp=basetemp, deselect=deselect, with_tail=with_tail),
+            grant.advisory_n,
         )
         print(f"$ {' '.join(cmd)}", flush=True)
         return run_and_record(
@@ -2945,7 +2984,8 @@ def run_sampled(
             environment=environment, window=grant.receipt(), deselect=deselect,
             verdict_of=grant.verdict,
             included=included, known_failures=known_failures,
-            compare_at=compare_at, reuse=reuse, variant=variant,
+            compare_at=compare_at, reuse=reuse, variant=whole_variant,
+            with_tail=with_tail,
             extra={"mode": test_tree.SAMPLING, "sample": None, "tail_reason": tail_reason,
                    **({"browser": browser} if browser is not None else {}), **(why or {})},
         )
@@ -2955,13 +2995,15 @@ def run_sampled(
         "collected": smp.total,
         "modules": {m: list(v) for m, v in sorted(smp.modules.items())},
     }
-    argsfile = write_argsfile(smp.picked)
+    if with_tail:
+        sample_record["tail"] = len(tail_ids)
+    argsfile = write_argsfile(smp.picked + [n for n in tail_ids if n not in set(smp.picked)])
     lines: List[str] = []
     try:
         cmd1 = apply_worker_advice(
             build_command(
                 files, basetemp=basetemp, deselect=deselect,
-                args=[f"@{argsfile}"], units=len(smp.modules),
+                args=[f"@{argsfile}"], units=len(smp.modules), with_tail=with_tail,
             ),
             grant.advisory_n,
         )
@@ -3014,15 +3056,16 @@ def run_sampled(
     for module in modules:
         print(f"  {module}")
     cmd2 = apply_worker_advice(
-        build_command(modules, basetemp=basetemp, deselect=deselect), grant.advisory_n,
+        build_command(modules, basetemp=basetemp, deselect=deselect, with_tail=with_tail),
+        grant.advisory_n,
     )
     print(f"$ {' '.join(cmd2)}", flush=True)
     return run_and_record(
         repo, files, cmd2, measured, base, receipts,
         environment=environment, window=grant.receipt(), deselect=deselect,
-            verdict_of=grant.verdict,
+        verdict_of=grant.verdict,
         included=included, known_failures=known_failures,
-        compare_at=compare_at, reuse=reuse, variant=variant,
+        compare_at=compare_at, reuse=reuse, variant=variant, with_tail=with_tail,
         extra={
             "mode": test_tree.SAMPLING, "pass": 2, "sample": sample_record,
             "first_pass_failures": failed, "expanded_nodes": nodes,
@@ -3491,6 +3534,11 @@ def main(argv: Optional[list] = None) -> int:
     # The key has two axes here and they used to be one field; see
     # :func:`receipt_variant` for the table and the reasons behind it.
     variant = receipt_variant(mode, mode_variant, promoted)
+    # Whether this run samples. ``--with-tail`` turns sampling off, as it
+    # always has; the harness door's promotion does not (claunch-3j2lj.1):
+    # a promoted sampling run samples the core and adds the selection's tail
+    # in full, so the promotion costs a sample rather than the selection.
+    sampled = mode == test_tree.SAMPLING and not args.with_tail
 
     units = MAX_WORKERS if mode == test_tree.FULL else None
     cmd = build_command(
@@ -3540,6 +3588,15 @@ def main(argv: Optional[list] = None) -> int:
         if tree is not None
         else None
     )
+    if found is None and tree is not None and sampled and promoted:
+        # A promoted sampling run that fell back to the whole selection (its
+        # collection failed, or the sample was all of it) filed under the
+        # promoted-whole key, and a green of the whole selection with its tail
+        # answers for a sample of it plus that tail. Never the other way:
+        # a ``tail`` lookup does not read ``sampling:<rate>+tail``.
+        found = find_receipt(
+            repo, tree, files, args.receipts, deselect, test_tiers.TAIL_VARIANT
+        )
 
     # The rest of the key: what the file name does not carry. Measured only
     # when there is a tree to key (no tree, no receipt, nothing to compare).
@@ -3584,7 +3641,7 @@ def main(argv: Optional[list] = None) -> int:
         return 0
 
     if args.list_only:
-        if mode == test_tree.SAMPLING and not with_tail:
+        if sampled:
             # Collection only: what the first pass would run, so the mode's
             # cost can be read before anything is paid for it.
             try:
@@ -3599,6 +3656,17 @@ def main(argv: Optional[list] = None) -> int:
                     test_tree.sample(nodeids, ltree, rate=args.sample_rate, seed=seed),
                     ltree, args.sample_rate, seed,
                 )
+                if with_tail:
+                    tail_ids = collect_nodeids(
+                        repo, files, deselect=deselect,
+                        expr=test_tiers.PROMOTED_TAIL_EXPR,
+                    )
+                    print(
+                        "sampling: promoted -- "
+                        + (f"the selection's {len(tail_ids)} tail test(s)"
+                           if tail_ids is not None else "the selection's tail (count unknown)")
+                        + f" ({test_tiers.PROMOTED_TAIL_EXPR}) run in full beside the sample"
+                    )
         # Shell-quoted: this line is pasted into ``claunch window run`` by hand
         # (the v9bpb round did), and an unquoted ``-m not browser`` hands
         # pytest ``browser`` as a path while the filter reads ``not``
@@ -3621,7 +3689,7 @@ def main(argv: Optional[list] = None) -> int:
         print(
             f"not running: tree {tree[:12]} with this selection is already "
             f"green.\n  {describe(found)}\n"
-            f"  receipt: {receipt_path(repo, tree, files, args.receipts, deselect, variant)}\n"
+            f"  receipt: {receipt_path(repo, tree, files, args.receipts, deselect, found.get('variant', variant))}\n"
             f"  (--no-reuse runs it anyway; any edit changes the tree and so "
             f"the key)"
         )
@@ -3807,7 +3875,7 @@ def main(argv: Optional[list] = None) -> int:
         )
 
     compare_at = None if args.no_compare_base else merge_base(repo, base)
-    if mode == test_tree.SAMPLING and not with_tail:
+    if sampled:
         try:
             return run_sampled(
                 repo, files, grant=grant, measured=measured, base=args.base,
@@ -3819,7 +3887,7 @@ def main(argv: Optional[list] = None) -> int:
                 ),
                 compare_at=compare_at, reuse=reuse,
                 rate=args.sample_rate, seed=args.seed, tail_reason=tail_reason,
-                browser=browser, why=why,
+                browser=browser, why=why, with_tail=with_tail, variant=variant,
             )
         finally:
             grant.release()

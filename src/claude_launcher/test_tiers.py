@@ -54,6 +54,12 @@ LIFTED_EXPR = f"not {BROWSER_MARKER}"
 #: Every ``-m`` expression a landing run may carry.
 LANDING_EXPRS = (CORE_EXPR, LIFTED_EXPR)
 
+#: The tail a promoted sampling run adds to its sample in full: what
+#: :data:`LIFTED_EXPR` brings back over :data:`CORE_EXPR`. Used for
+#: collection only (``changed_tests.collect_nodeids``), never as a run's
+#: ``-m`` -- the run itself passes :data:`LIFTED_EXPR` (claunch-3j2lj.1).
+PROMOTED_TAIL_EXPR = f"{TAIL_MARKER} and not {BROWSER_MARKER}"
+
 #: What a landing receipt says about the browser tier. ``required`` is filled
 #: per change by :func:`browser_record`.
 BROWSER_NOT_RUN_REASON = "separate job"
@@ -111,8 +117,11 @@ TAIL_VARIANT = "tail"
 #: "which module covers this file"; this answers "does this change make the
 #: tail a part of the answer".
 #:
-#: Cost: promoting costs what the selection costs, and the condition only
-#: decides whether it is paid. The counts are **not** written here because they
+#: Cost: a promoted ``sampling`` run keeps sampling (claunch-3j2lj.1): it
+#: runs the sample of the selection's core tests plus every tail test of the
+#: selection, then the second pass if the first is red. A promoted
+#: ``partial`` run, and ``--with-tail`` in any mode, run the whole selection
+#: with its tail, and the condition only decides whether that is paid. The counts are **not** written here because they
 #: follow ``BROWSER_CHECKS`` -- a round that adds a harness moves them, and a
 #: number parked in a comment goes stale silently. Within this one round master
 #: added two harnesses (86 -> 89), and a receipt's ``tail_counts`` is the place

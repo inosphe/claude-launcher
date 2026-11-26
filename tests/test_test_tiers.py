@@ -267,7 +267,23 @@ def test_the_tail_variant_says_what_the_name_cannot():
     tailed = ct.selection_key(["tests/test_a.py"], variant=test_tiers.TAIL_VARIANT)
     full = ct.selection_key(["tests/test_a.py"], variant="full")
     sampled = ct.selection_key(["tests/test_a.py"], variant="sampling:0.3")
-    assert len({core, tailed, full, sampled}) == 4
+    # A harness-promoted sampling run is still a sample (claunch-3j2lj.1): its
+    # own key, neither the sample's nor the promoted-whole run's.
+    promoted_sample = ct.selection_key(
+        ["tests/test_a.py"], variant=ct.receipt_variant("sampling", "sampling:0.3", True)
+    )
+    assert len({core, tailed, full, sampled, promoted_sample}) == 5
+
+
+def test_the_promoted_tail_expression_is_what_lifting_adds():
+    """Collection of the tail a promoted sample runs in full: the lifted
+    expression minus the core one, so ``browser`` stays out of it too."""
+    assert test_tiers.PROMOTED_TAIL_EXPR == (
+        f"{test_tiers.TAIL_MARKER} and not {test_tiers.BROWSER_MARKER}"
+    )
+    assert test_tiers.PROMOTED_TAIL_EXPR not in test_tiers.LANDING_EXPRS, (
+        "a collection expression, never a landing run's -m"
+    )
 
 
 def test_the_source_markers_are_exactly_the_documented_three():

@@ -108,7 +108,9 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 - 영수증 키에 모드가 들어간다(`selection_key`의 `variant`). sampling으로 얻은 green은
   partial·full 실행의 판정으로 재사용되지 않는다. **`partial`의 키는 이전과 같다** —
   partial은 모드를 도입하기 전의 실행과 같은 판정이므로 그 영수증을 그대로 쓴다.
-  `--with-tail`은 sampling을 끄고 partial로 실행한다.
+  `--with-tail`은 sampling을 끄고 partial로 실행한다. 하네스 승격은 sampling을 끄지
+  않는다: 핵심 테스트는 표본으로, 선택 안의 꼬리(`worktree`·`slow_shim`)는 전부 1단계에
+  넣고, 키는 sampling 키에 `+tail`을 붙인 것이다.
 - sampling의 2단계 영수증은 선택의 sampling 키에 기록되고 `first_pass_failures`,
   `expanded_nodes`, `expanded_modules`를 싣는다. 1단계의 빨간 영수증은 그 옆에 보존된다.
 - `--list`는 sampling에서 수집만 해서 1단계가 실행할 건수를 모듈별로 출력한다.
