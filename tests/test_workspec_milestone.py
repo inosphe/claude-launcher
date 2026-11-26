@@ -472,20 +472,3 @@ def test_a_token_count_is_not_a_credential(key):
     doc = milestone_spec()
     doc["planner"][key] = 4096
     assert workspec.validate(doc) == []
-
-
-def test_the_documented_credential_names_are_the_codes():
-    """docs/work-spec.md lists the refused key segments; the list and the
-    code's set are the same, so neither drifts from the other."""
-    import pathlib
-    import re as _re
-    text = (pathlib.Path(__file__).resolve().parents[1]
-            / "docs" / "work-spec.md").read_text(encoding="utf-8")
-    para = text[text.index("**인증 정보는 받지 않는다**"):]
-    para = para[:para.index("워커는 인증 정보를")]
-    head, _, pairs = para.partition("연이은 두 마디가")
-    singles = set(_re.findall(r"`([a-z]+)`", head.split("마디(")[1]))
-    singles -= {"tokens"}
-    named_pairs = set(_re.findall(r"`([a-z]+_[a-z]+)`", pairs.split("이면")[0]))
-    assert singles == workspec._CREDENTIAL_SEGMENTS
-    assert {tuple(p.split("_")) for p in named_pairs} == workspec._CREDENTIAL_PAIRS

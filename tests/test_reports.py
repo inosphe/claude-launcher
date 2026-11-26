@@ -930,19 +930,6 @@ def wrapup_of(path: Path) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))["steps"]["wrapup"]
 
 
-@pytest.mark.parametrize("path", [BUNDLED, OVERRIDE], ids=["bundled", "override"])
-def test_improv_worker_wrapup_asks_for_the_report_in_both_layers(path):
-    text = wrapup_of(path)["instructions"]
-    assert "회차 보고서" in text
-    assert "claunch report path" in text
-    # the save/location detail moved into the round-report skill
-    # (claunch-mxxm); the yaml quotes the skill instead of carrying the spec
-    from claude_launcher import report_spec
-
-    assert "claunch report save" in report_spec.SKILL_MD
-    assert "claunch report ls" in wrapup_of(path)["done_when"]
-
-
 def test_the_prose_is_identical_in_both_layers():
     """The project copy shadows the bundled one, so prose changed in only one
     of them either does not take effect here or does not ship."""

@@ -147,25 +147,6 @@ def test_the_mark_resets_when_the_round_starts():
                 if isinstance(n, dict) and n.get("call") == "round-blocked-mark"]
 
 
-def test_queue_recheck_does_not_reopen_a_round_on_a_held_issue():
-    """feasibility-hold가 남긴 HOLD 이슈만 남으면 queue-recheck는 next-round가 아니다.
-
-    회차 시작 리셋 뒤 decline 회차는 blocked가 아니므로 queue-recheck를 지난다.
-    그 판정이 HOLD를 읽지 않으면 blocked-wait 대신 queue-recheck에서 같은
-    루프가 선다 — 그 판정은 에이전트의 선택이라 아래 경로 테스트는 스텁하고,
-    여기서 그 선택의 규칙 문구를 고정한다.
-    """
-    doc = _doc()
-    prompt = doc["procedures"]["queue-recheck"]["body"]["choose"]["prompt"]
-    assert "해소되지 않은 `HOLD:` 코멘트가 붙은 in_progress 이슈는" in prompt
-    assert "착수할 수 없다" in prompt
-    assert "그것만 남았으면 next-round가 아니고" in prompt
-    hold = doc["nodes"]["feasibility-hold"]["prompt"]
-    assert "HOLD: feasibility rejected by user" in hold
-    # 앞 회차의 미착지는 HOLD 코멘트에 실려 settle-check가 상위에게 묻는다.
-    assert "${data.round.blocked}" in hold
-
-
 # ── 2. 경로 판정: 실제 rounds 노드를 스텁 위에서 돌린다 ─────────────────────
 
 def _drive(tmp_path, blocked: bool):

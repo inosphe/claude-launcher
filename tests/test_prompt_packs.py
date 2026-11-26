@@ -53,20 +53,13 @@ def test_the_catalog_ships_the_packs_and_the_default_packs():
 def test_the_non_pytest_pack_is_opt_in_and_only_pointed_at(home):
     # claunch-ersj2.2: the `claunch window run` guidance ships as its own
     # pack, never a default for every workspace (a workspace whose root shows
-    # it tests without pytest gets it through prompt_packs.detected_for);
-    # common.md and the worker canonical name it without carrying its body.
+    # it tests without pytest gets it through prompt_packs.detected_for).
     pack = prompt_packs.shipped("non-pytest-project")
-    assert "claunch window run" in pack.body
+    assert pack.body.strip()
     assert not prompt_packs.is_on_demand("non-pytest-project")
     assert "non-pytest-project" not in prompt_packs.default_packs()
     assert all("non-pytest-project" not in packs
                for packs in prompt_packs.DEFAULT_ROLE_PACKS.values())
-    pkg = Path(prompt_packs.__file__).parent
-    for nudge in (pkg / "prompt_packs" / "common.md",
-                  pkg / "workflows" / "v2" / "improv-worker-v2.yaml"):
-        text = nudge.read_text(encoding="utf-8")
-        assert "`non-pytest-project`" in text
-        assert "claunch window run" not in text
 
 
 def test_the_test_policy_pack_ships_and_the_workflows_point_at_it():
@@ -889,9 +882,6 @@ def test_the_retrospective_ships_as_an_on_demand_pack():
     pack = prompt_packs.shipped(prompt_packs.RETROSPECTIVE)
     assert pack.on_demand and pack.delivery == prompt_packs.ON_DEMAND
     assert pack.to_dict()["delivery"] == "on-demand"
-    # Both halves the task asks for are in the text it sends.
-    assert "세션 회고" in pack.body and "cflow 정의 리뷰" in pack.body
-    assert "claunch retro" in pack.body
     assert prompt_packs.on_demand_ids() == [prompt_packs.RETROSPECTIVE]
     # Every other shipped pack is an opening pack and reads as before.
     assert all(not p.on_demand and "delivery" not in p.to_dict()

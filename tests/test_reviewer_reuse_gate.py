@@ -134,7 +134,6 @@ def test_an_orphan_is_named_on_the_card(tmp_path):
     st = r.ensure({**SIBLING, "orphan_of": "s7"})
     ask = st["asks"][0]
     assert ask["label"] == "reviewer-reuse-gate-orphan"
-    assert "**이 리뷰어는 고아다**" in ask["prompt"]
     assert "`s7`" in ask["prompt"]
     assert "`s10-rev`" in ask["prompt"] and "${" not in ask["prompt"]
 

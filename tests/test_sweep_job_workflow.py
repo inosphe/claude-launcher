@@ -23,13 +23,6 @@ def test_the_workflow_is_one_shot():
     assert not any(line.startswith(("recur:", "escalate:")) for line in top)
 
 
-def test_the_leader_and_the_worker_state_the_split():
-    leader = (WORKFLOWS / "improv-leader-v2.yaml").read_text(encoding="utf-8")
-    worker = (WORKFLOWS / "improv-worker-v2.yaml").read_text(encoding="utf-8")
-    assert "sweep-job-v2" in leader and "delayed_sweep_batch_size" in leader
-    assert "머지 5건 단위 배치" in worker
-
-
 def test_the_watch_ends_at_a_cap_without_waiting_for_a_person():
     """claunch-1rsgm: a job that never gets a verdict must not hold the session.
 

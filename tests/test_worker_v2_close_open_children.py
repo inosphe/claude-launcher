@@ -74,25 +74,6 @@ def test_the_rule_reaches_wrapup_in_every_round_kind():
     assert all(RULE in n.get("rules") for n in wrapup)
 
 
-def test_every_close_site_names_the_rule():
-    doc = _doc()
-    assert RULE in doc["rules"]["investigation-round"]["text"]
-    assert RULE in doc["rules"]["design-round"]["text"]
-    text = WORKER.read_text(encoding="utf-8")
-    landed = text.index('`claunch beads close <id> --reason "merged <머지 해시>"`')
-    assert RULE in text[landed:landed + 800]
-
-
-def test_the_rule_quotes_the_guard_and_forces_only_after_it():
-    text = _rule()["text"]
-    assert "open child issue(s)" in text
-    assert "close는 먼저 `--force` 없이 실행한다" in text
-    assert "거절 문구가 다르면" in text
-    # labels are not the test: another session's issue can carry them
-    assert "created_by" in text
-    assert "라벨은 다른 세션이 만든 이슈에도 붙으므로 쓰지 않는다" in text
-
-
 @pytest.mark.parametrize("wrap", [lambda r: r, lambda r: {"issues": r}],
                          ids=["list", "dict"])
 def test_all_children_of_this_session_go_to_force(wrap):
@@ -101,10 +82,6 @@ def test_all_children_of_this_session_go_to_force(wrap):
             {"id": "X.2", "created_by": "s1", "status": "in_progress",
              "assignee": "s1-h"}]
     assert _partition(wrap(rows), "s1") == {"mine": ["X.1", "X.2"], "other": []}
-    text = _rule()["text"]
-    assert "`other`가 `[]`이면" in text
-    assert "`--force`를 붙여 다시 닫고" in text
-    assert "; open children:" in text
 
 
 @pytest.mark.parametrize("wrap", [lambda r: r, lambda r: {"issues": r}],
@@ -114,10 +91,6 @@ def test_a_child_of_another_session_holds_instead_of_forcing(wrap):
             {"id": "X.3", "created_by": "s9"},
             {"id": "X.4"}]  # no creator recorded: not provably this session's
     assert _partition(wrap(rows), "s1") == {"mine": ["X.1"], "other": ["X.3", "X.4"]}
-    text = _rule()["text"]
-    assert "`other`가 비어 있지 않으면 `--force`를 쓰지 않는다" in text
-    assert "HOLD: open child <other의" in text
-    assert "not created by this session" in text
 
 
 def test_no_open_children_partitions_to_nothing():

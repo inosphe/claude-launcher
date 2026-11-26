@@ -34,22 +34,10 @@ def test_rule_is_delivered_and_names_real_tools(name, rule, nodes, tools):
     assert "claunch-7jzp8" in r["why"]
 
 
-def test_worker_rule_covers_closure_and_does_not_block_the_round():
-    text = yaml.safe_load((V2 / "improv-worker-v2.yaml").read_text(encoding="utf-8"))["rules"]["plan-panel"]["text"]
-    assert "verify" in text and "followup" in text and "[claunch plan]" in text
-    assert "회차를 막지 않는다" in text
-
-
 def test_leader_rule_names_the_joint_read():
     text = yaml.safe_load((V2 / "improv-leader-v2.yaml").read_text(encoding="utf-8"))["rules"]["worker-plans"]["text"]
     assert "joint=true" in text and "claunch-7jzp8.1" in text
     assert "plan_overview" in text
-
-
-def test_worker_rule_writes_the_plan_in_korean():
-    """claunch-lp7c6: the plan pane's text is written in Korean."""
-    text = yaml.safe_load((V2 / "improv-worker-v2.yaml").read_text(encoding="utf-8"))["rules"]["plan-panel"]["text"]
-    assert "한국어로 쓴다" in text and "claunch-lp7c6" in text
 
 
 def _coordinator():
@@ -81,20 +69,9 @@ def test_coordinator_plan_rule_is_delivered_and_names_real_tools():
 
 def test_coordinator_plan_rule_keeps_workflow_branches_on_cflow_ask():
     doc = _coordinator()
-    text = doc["rules"]["coordinator-plan"]["text"]
-    assert "ask-user" in text and "plan-wait를 두지 않는다" in text
-    assert "[claunch plan]" in text and "한국어로 쓴다" in text
     # the three workflow branches stay cflow asks
     body = yaml.safe_dump(doc, allow_unicode=True)
     assert body.count("call: ask-user") >= 2
-
-
-def test_coordinator_prompts_never_recommend_qa_ask():
-    doc = _coordinator()
-    for name, prompt in _coordinator_prompts(doc).items():
-        assert "qa_ask" not in prompt, name
-    # the rule itself only forbids it
-    assert "qa_ask를 쓰지 않는다" in doc["rules"]["coordinator-plan"]["text"]
 
 
 def test_coordinator_prompts_point_at_the_rule():

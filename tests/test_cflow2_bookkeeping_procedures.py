@@ -69,12 +69,6 @@ def test_the_five_tasks_are_thin_forkable_calls():
         assert not [f for f in check.check(callee) if f.level == "error"], proc
         # The caller reports what the callee returns, field for field.
         assert node.get("returns") == callee.returns, label
-        prompt = node.props["prompt"]
-        assert f"procedure: {proc}" in prompt, label
-        assert "fork 세션 이름으로 바꾸지 않는다" in prompt, label
-        # The thin task no longer carries the procedure's own steps.
-        assert "knowledge_search" not in prompt.split("기록 본문이 더 필요할 때만")[0], label
-        assert "category_tree" not in prompt, label
 
 
 def test_the_opt_in_and_the_candidate_procedures_are_gone():

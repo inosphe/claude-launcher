@@ -1046,15 +1046,6 @@ def test_the_commit_step_asks_for_the_stamp_in_both_layers(path):
     text = step["instructions"] + step["done_when"]
     assert session_commits.SESSION_TRAILER in text
     assert session_commits.WORKTREE_TRAILER in step["instructions"]
-    assert "claunch commits" in text
-
-
-@pytest.mark.parametrize("path", [BUNDLED, OVERRIDE], ids=["bundled", "override"])
-def test_the_commit_step_asks_for_a_comment_per_commit_in_both_layers(path):
-    step = commit_step_of(path)
-    assert "claunch beads comments add" in step["instructions"]
-    assert "COMMIT <해시>" in step["instructions"]
-    assert "COMMIT <해시>" in step["done_when"]
 
 
 def test_the_commit_step_prose_is_identical_in_both_layers():

@@ -127,11 +127,3 @@ def test_no_workflow_hard_codes_one_envelope(path: Path):
         f"(d = d.get('issues', []) if isinstance(d, dict) else d):\n"
         + "\n".join(offenders)
     )
-
-
-def test_the_prompt_pack_names_both_shapes():
-    """The pack is where a session is taught to read the board; it must say so."""
-    pack = (Path(__file__).resolve().parents[1] / "src" / "claude_launcher"
-            / "prompt_packs" / "beads.md").read_text(encoding="utf-8")
-    assert "isinstance(d, dict)" in pack
-    assert "맨 배열" in pack

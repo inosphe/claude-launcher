@@ -9,8 +9,7 @@ on rather than the prose:
 * it loads on its own -- no ``extends``, no ``verify``, no ``inputs`` (a
   standalone run starts with context) -- and volunteers for no role;
 * the round is intake -> watch (a daemon timer) -> check (an agent select)
-  -> conflict | landed | wrapup -> end, and the timer's budget closes it;
-* every step's prose keeps it report-only: no git write, no merge, no kill.
+  -> conflict | landed | wrapup -> end, and the timer's budget closes it.
 """
 
 from __future__ import annotations
@@ -66,22 +65,3 @@ def test_the_round_is_a_timed_watch_closed_by_its_budget():
     assert wf.steps["landed"].next == "wrapup"
     assert wf.steps["wrapup"].next is None         # end
 
-
-def test_every_step_keeps_it_report_only():
-    wf = _wf()
-    prose = "\n".join(
-        (s.instructions or "") + (s.select.prompt if s.select else "")
-        for s in wf.steps.values()
-    )
-    for phrase in ("보고 전용", "손대지 않는다", "gh pr view"):
-        assert phrase in prose
-    assert "세션을 죽이는 명령" in wf.steps["wrapup"].instructions
-    # the conflict goes UP as an ask; rebasing is the parent's job
-    assert "--type ask" in wf.steps["conflict"].instructions
-    assert "리베이스" in wf.steps["conflict"].instructions
-    # landed is the agent reading MERGED off gh, not a fetch of the parent's repo
-    assert "MERGED" in wf.steps["landed"].instructions
-    assert "mergeCommit" in wf.steps["landed"].instructions
-    # the leader's queue marker is not this run's to write
-    assert "LANDING REQUEST" in wf.steps["wrapup"].instructions
-    assert "PR MONITOR:" in wf.steps["wrapup"].instructions

@@ -130,7 +130,16 @@ def test_snapshot_mismatch_replans_from_inspect(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("given,shown", [(None, "rebase"), ("merge", "merge")])
 def test_conflict_repair_follows_the_integration_input(tmp_path, monkeypatch, given, shown):
+    """The repair prompt renders the ``integration`` input (default rebase).
+
+    The expected line is the definition's own template line with the
+    placeholder filled, so a rewording of the prompt does not move it."""
+    import yaml
     from claude_launcher.cflow2 import layers
+    placeholder = "${data.inputs.integration}"
+    source = Path(__file__).parents[1] / "src/claude_launcher/workflows/v2/reposync-conflict-v2.yaml"
+    template = yaml.safe_load(source.read_text("utf-8"))["nodes"]["repair"]["prompt"]
+    [line] = [ln for ln in template.splitlines() if placeholder in ln]
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     kw = {"cwd": str(tmp_path), "scope": "conflict-test"}
     inputs = {"assignment": "{}"}
@@ -140,8 +149,8 @@ def test_conflict_repair_follows_the_integration_input(tmp_path, monkeypatch, gi
     st = runtime.report(st["tasks"][0]["instance"], "ok", {}, **kw)
     repair = st["tasks"][0]
     assert repair["label"] == "repair"
-    assert f"{shown}을 따른다" in repair["prompt"]
-    assert "--rebase-merges로 재현" in repair["prompt"] and "`git merge`로 재현" in repair["prompt"]
+    assert placeholder not in repair["prompt"]
+    assert line.replace(placeholder, shown).strip() in repair["prompt"]
 
 
 # ── approval window, autonomous retry and sync-stall (claunch-dqgpt) ──

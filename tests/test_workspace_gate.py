@@ -128,9 +128,7 @@ def test_the_match_branch_is_re_measured_where_this_repository_arms_it(layer):
     In this repository the project layer grafts the command onto
     ``workspace-ok``, so a false ``match`` fails on the way out of that step.
     The packaged copy ships without it -- no other repository has
-    ``tools/`` -- and says so in its own text, which is what the second half
-    checks. A packaged copy that stopped saying it would leave the next
-    reader with a ``chooser: agent`` whose backstop is invisible.
+    ``tools/``.
     """
     which, path, wf = layer
     step = wf.steps["workspace-ok"]
@@ -146,7 +144,6 @@ def test_the_match_branch_is_re_measured_where_this_repository_arms_it(layer):
             "the packaged copy must not name a tools/ script -- it ships to "
             "repositories that do not have one"
         )
-        assert "verify" in step.instructions and "workspace_check.py" in step.instructions
 
 
 def test_the_match_branch_names_the_way_out_of_a_failed_verify(layer):
@@ -179,28 +176,3 @@ def test_the_mismatch_branch_is_a_person_and_nothing_opens_it_on_a_clock(layer):
     assert ask.delegate.otherwise == model.OTHERWISE_HUMAN
     assert ask.delegate.timeout is None, "this gate must not open by itself"
 
-
-def test_the_gate_prompt_carries_both_costs_and_the_way_to_answer(layer):
-    """What a person reads is the whole basis they have for answering.
-
-    They did not watch the round: the prompt has to say what approving does,
-    what holding costs (nothing yet -- no branch, no commits), and the command
-    that settles it either way.
-    """
-    _, path, wf = layer
-    prompt = wf.steps["workspace-gate"].ask.prompt
-    assert "허가하면" in prompt and "보류하면" in prompt
-    assert "claunch cflow abort" in prompt, "the third door -- retire the run -- is not named"
-
-
-def test_the_approved_override_is_written_to_the_board(layer):
-    """An approval that leaves no record is a branch nobody can explain later.
-
-    The round proceeds in a directory the machine called wrong. Six steps on,
-    at the integration request, the reason has to be readable from the issue
-    rather than from a run journal nobody opens.
-    """
-    _, path, wf = layer
-    step = wf.steps["workspace-gate"]
-    assert "WORKSPACE OVERRIDE" in step.instructions
-    assert "WORKSPACE OVERRIDE" in step.done_when

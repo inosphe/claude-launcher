@@ -569,10 +569,6 @@ def test_the_request_tool_and_the_guidance_pack_exist():
     tool = next(t for t in vm_mcp.TOOLS if t["name"] == "vm_request")
     assert tool["inputSchema"]["required"] == ["vm"]
     assert tool["inputSchema"]["properties"]["shares"]["maxItems"] == 4
-    body = prompt_packs.shipped("mcp-vm").body
-    for part in ("vm_request", "rsync -a --delete", "/Volumes/My Shared Files/", "Do not build or use `git` inside the shared folder",
-                 "swiftc", "next starts"):
-        assert part in body, part
     assert not prompt_packs.shipped("mcp-vm").on_demand
 
 

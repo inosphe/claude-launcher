@@ -504,22 +504,10 @@ def test_stacked_pr_wiring():
     tasks = {n.label: n for n in stack.nodes.values() if n.get("prompt")}
     for name in ("open", "land", "cut", "restack"):
         assert "git.push" in tasks[name].get("effects"), name
-    assert "--match-head-commit" in tasks["land"].get("prompt")
-    assert "--ff-only" in tasks["land"].get("prompt")
     assert "${data.inputs.remote}" in tasks["open"].get("prompt")
-    assert "--force-with-lease=<세션>-stack:<옛 tip>" in tasks["restack"].get("prompt")
     # the landing queue carries the PR fields the land task reads
     item = stack.meta["collections"]["landing"]["item"]
     assert {"pr_url", "pr_number", "base"} <= set(item)
-
-    worker = runtime.load_definition("improv-worker-v2")
-    wtasks = {n.label: n for n in worker.nodes.values() if n.get("prompt")}
-    assert "--base <기준 브랜치>" in wtasks["remote-setup"].get("prompt")
-    # the work prompt is the called procedure's implement (claunch-5h24e.2)
-    impl = {n.label: n for n in runtime.load_definition("improv-work-v2").nodes.values()
-            if n.get("prompt")}
-    assert "remote: <원격>, repo: <저장소>" in impl["implement"].get("prompt")
-    assert "Stacked on <부모 세션>-stack" in wtasks["pr-open"].get("prompt")
 
 
 ROUNDS = """

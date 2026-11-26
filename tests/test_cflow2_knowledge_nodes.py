@@ -96,53 +96,24 @@ def test_wrapup_nodes_draft_instead_of_writing_the_stores():
     """claunch-ar8jn: category, knowledge and glossary entries go to the
     session's wrap-up drafts; the stores are written by the user's confirm.
     claunch-az237.1: the text lives in the procedures and their library."""
-    frag = _raw("improv-bookkeeping-common")["fragments"]["category-tag"]
-    assert "wrapup_draft {kind: category" in frag and "직접 부르지 않는다" in frag
-    assert "즉시 반영이다" not in frag
-    assert "wrapup_draft {kind: knowledge" in _prompt("knowledge")
-    assert "직접 부르지 않는다" in _prompt("knowledge")
-    assert "wrapup_draft {kind: glossary" in _prompt("glossary")
     sch = layers.load("improv-worker-v2").meta["inputs"]
     assert sch["glossary_draft"]["default"] is True and sch["glossary_draft"]["set_by"] == ["user"]
 
 
-def test_category_drafts_are_confirmed_automatically_and_the_second_call_skips_a_same_placement():
-    """claunch-vgzxn: a category placement is filed with auto, so a round that
-    calls the fragment twice (category-tag, then category-refresh) writes the
-    tree once. The second call must not re-confirm an identical placement --
-    that is what '카테고리에 두번 access' was. Knowledge and glossary keep
-    waiting on the user (claunch-ar8jn)."""
+def test_both_category_tasks_read_the_one_fragment():
+    """claunch-vgzxn: both category tasks read the one fragment, so the rule
+    has one home, and the compiled prompt carries the fragment's text."""
     frag = _raw("improv-bookkeeping-common")["fragments"]["category-tag"]
-    for phrase in ("auto: true", "wrapup_list {settled: true}",
-                   "아무것도 남기지 않고", "settled_by: auto",
-                   'OPEN = ("draft", "failed")'):
-        assert phrase in frag, phrase
-    # The knowledge and glossary procedures must still send the user to the pane.
-    for key in ("knowledge", "glossary"):
-        prompt = _prompt(key)
-        assert "auto: true" not in prompt, key
-        assert "사용자가" in prompt and "확정" in prompt, key
-    # Both category tasks read the one fragment, so the rule has one home.
     for key in ("category-intake", "category-wrapup"):
         assert "${frag:category-tag}" in _prompt(key), key
-    assert "auto: true" in _compiled("category-intake")
+        compiled = _compiled(key)
+        assert "${frag:" not in compiled, key
+        assert frag.strip() in compiled, key
 
 
 def test_category_placement_names_the_owner_not_the_fork():
-    """claunch-az237.1 (parent review m-787c198e): until claunch-az237.3 the
-    daemon places the drafting session when a payload omits items, and the
-    drafting session of a forked call is the fork. The fragment makes every
-    payload name the owner and the round's issue, and the second call reads
-    the owner's placement off the tree -- a fork's wrapup_list does not show
-    an earlier call's confirmed draft."""
-    frag = _raw("improv-bookkeeping-common")["fragments"]["category-tag"]
-    assert "`items`는 생략하지 않는다." in frag
-    assert 'ref: "${params.owner}"' in frag and 'ref: "${params.issue}"' in frag
-    assert "items_for" in frag
-    assert "`items`를 생략하면 남기는 시점의 이 세션과 그 이슈가 대상이 된다" not in frag
-    assert "트리가 기준이다" in frag
-    compiled = _compiled("category-intake")
-    assert "${frag:" not in compiled and 'ref: "${params.owner}"' in compiled
+    """claunch-az237.1: the category procedure requires the owner, so a forked
+    call files its drafts for the owning session."""
     params = layers.load("improv-category-v2").params
     assert params["owner"]["required"] is True
 
@@ -152,29 +123,13 @@ def test_rounds_retroactively_fix_the_drafts_earlier_rounds_left():
     procedure, so a later round corrects or withdraws an earlier round's
     still-open draft instead of only appending a new one."""
     frag = _raw("improv-bookkeeping-common")["fragments"]["retro-fix"]
-    # full: the check compares each draft's payload, and wrapup_list answers
-    # with titles only without it (claunch-2ybw3.5)
-    for phrase in ('wrapup_list {settled: true, full: true}', 'wrapup_update {id, revision, payload}',
-                   'wrapup_withdraw {id, revision}', 'OPEN = ("draft", "failed")',
-                   '`wrapup_withdraw` 가운데'):
-        assert phrase in frag, phrase
-    # claunch-oqn6t review: supersedes takes the record id a confirm wrote
-    # (applied.id), not the draft id -- knowledge._supersede ignores an id it
-    # cannot find, so the old record would stay active and say nothing.
-    assert 'applied.id' in frag and 'wd-…' in frag
-    assert 'knowledge._supersede' in frag
-    assert 'supersedes: <그 id>' not in frag
-    # claunch-az237.1: a fork sees only its own drafts; the step says so.
-    assert "fork" in frag and "claunch-az237.3" in frag
     for key in ("category-wrapup", "knowledge", "glossary"):
         assert "${frag:retro-fix}" in _prompt(key), key
     # The reference alone proves nothing about what a session reads: the
     # compiled prompt must carry the procedure's text.
     for key in ("category-wrapup", "knowledge", "glossary"):
-        prompt = _compiled(key)
-        assert "소급 점검: 앞 회차가 남긴 임시본" in prompt, key
-        assert "wrapup_withdraw {id, revision}" in prompt, key
-    assert "소급 점검" not in _compiled("category-intake")
+        assert frag.strip() in _compiled(key), key
+    assert frag.strip() not in _compiled("category-intake")
 
 
 def _run(tmp_path, monkeypatch, values):

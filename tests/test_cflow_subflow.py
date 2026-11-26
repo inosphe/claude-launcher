@@ -751,11 +751,8 @@ def test_the_canonical_found_issue_definition_is_a_sub_definition():
     assert wf.warnings == []
 
 
-def test_the_worker_work_step_points_at_found_issue_and_waits_on_its_sub_runs():
-    bundled = model.load(BUNDLED / "improv-worker.yaml")
-    work = bundled.steps["work"]
-    assert "found-issue" in work.instructions and "sub-done --all" in work.instructions
-    # the wait itself is this repository's probe, grafted by the project layer
+def test_the_worker_work_step_waits_on_its_sub_runs():
+    # the wait is this repository's probe, grafted by the project layer
     project = model.load(ROOT / ".claunch" / "workflows" / "improv-worker.yaml")
     probe = project.steps["work"].awaits.command(project.steps["work"])
     assert probe == "uv run --no-sync python tools/sub_done.py --all --except stack"

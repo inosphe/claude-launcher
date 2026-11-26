@@ -916,16 +916,6 @@ def test_the_ps1_guide_puts_vcpkg_on_PATH_and_returns_to_the_repo_root():
     assert ".\\vcpkg install" in guide
 
 
-def test_the_readme_points_at_the_same_vcpkg_route():
-    text = (PS1.parents[1] / "README.md").read_text(encoding="utf-8")
-    assert "libsrtp2:x64-windows" not in text, "the vcpkg port is libsrtp[openssl]"
-    assert VCPKG_DOCS in text
-    # The install line needs vcpkg on PATH (or a `.\vcpkg` spelling); bootstrapping
-    # does not put it there (claunch-0vtm9 rework).
-    assert "does not add it to `PATH`" in text
-    assert ".\\vcpkg install" in text
-
-
 # -VcpkgRoot / CLAUNCH_FT_VCPKG_ROOT: the caller says where vcpkg is, the script
 # looks there instead of guessing C:\vcpkg and puts the tree's lib and include
 # directories on LIB and INCLUDE itself (claunch-0vtm9.1).

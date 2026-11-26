@@ -356,6 +356,23 @@ def test_a_pass_alone_lets_the_self_merge_through(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 # the landing record follows the rebase (gds6-zvwm.2)
 # --------------------------------------------------------------------------- #
+def _rendered(placeholder: str, value: str) -> List[str]:
+    """What ``self-merge-apply``'s packaged prompt reads once ``placeholder``
+    is ``value``: every source line that carries it, from the reference up
+    to the next reference or the line end, whitespace collapsed. The
+    expectation is read from the definition, so a reworded prompt does not
+    break it -- only a reference that stops being substituted does."""
+    out = []
+    for line in _doc()["nodes"]["self-merge-apply"]["prompt"].splitlines():
+        if placeholder in line:
+            tail = line[line.index(placeholder) + len(placeholder):]
+            if "${" in tail:
+                tail = tail[:tail.index("${")]
+            out.append(" ".join((value + tail).split()))
+    assert out, placeholder
+    return out
+
+
 def _until_apply(tmp_path, monkeypatch, prepared: List[Dict[str, Any]],
                  moved: int = 0):
     """Drive to the ``moved``-th+1 ``self-merge-apply``; return its status."""
@@ -399,9 +416,12 @@ def test_the_rebased_tip_replaces_the_reviewed_tip_in_the_landing_record(
     # apply's compare-and-swap is spelled with that tip, and the prompt shows
     # the reviewed tip and the range-diff it was checked with
     prompt = " ".join(task["prompt"].split())
-    assert "반영할 tip: b1 —" in prompt, prompt
-    assert "리뷰 tip b0" in prompt, prompt
-    assert PREPARED["range_diff"] in task["prompt"]
+    for ref, value in (("${data.landing.tip}", "b1"),
+                       ("${result['self-merge-prepare'].value.reviewed_tip}", "b0"),
+                       ("${result['self-merge-prepare'].value.range_diff}",
+                        PREPARED["range_diff"])):
+        for want in _rendered(ref, value):
+            assert want in prompt, (want, prompt)
 
 
 def test_a_second_attempt_carries_its_own_rebased_tip(tmp_path, monkeypatch):
@@ -492,19 +512,9 @@ def test_the_gate_answer_arms_the_round():
 
 def test_the_record_step_marks_the_unrun_sweep_and_tells_the_leader():
     """D4: the worker does not run T2, and says so where it is read back --
-    the issue (two markers) and the leader (one fyi). The markers avoid the
-    three words the landing's fourth check reads as a brake."""
+    the issue and the leader -- so the step declares both writes."""
     node = _doc()["nodes"]["self-merge-record"]
-    prompt = " ".join(node["prompt"].split())
-    assert "merged <머지 해시>" in prompt
-    assert "SWEEP NOT RUN: self-merge <머지 해시>" in prompt
-    assert "leader 역할 세션이 있으면 그 세션에 fyi" in prompt
-    assert "「SWEEP NOT RUN」" in prompt
-    done = " ".join(node["done_when"].split())
-    assert "`SWEEP NOT RUN: self-merge <머지 해시>`" in done
-    assert "fyi의 메시지 id나 리더가 없다는 사실" in done
     assert set(node["effects"]) >= {"board.write", "mesh.send"}, node["effects"]
-    assert "마커에 BLOCKED·HOLD·CHANGES REQUESTED를 넣지 않는다" in prompt
 
 
 def test_the_apply_step_declares_a_merge_without_a_fixed_target():
@@ -519,18 +529,6 @@ def test_the_apply_step_declares_a_merge_without_a_fixed_target():
     assert check._effect_hits("git.merge", "git.merge", "master")
 
 
-def test_the_merge_step_is_compare_and_swap():
-    prompt = " ".join(_doc()["nodes"]["self-merge-apply"]["prompt"].split())
-    assert "--match-head-commit" in prompt
-    assert "merge --ff-only M" in prompt
-    assert "git update-ref refs/heads/<기준> M T" in prompt
-    assert "moved" in prompt
-    prep = " ".join(_doc()["nodes"]["self-merge-prepare"]["prompt"].split())
-    assert "항상 `git rebase T`" in prep
-    assert "git range-diff" in prep
-    assert "claunch gate landing-target --connect --json" in prep  # claunch-0poel
-
-
 # --------------------------------------------------------------------------- #
 # claunch-pxir7.5: the pr merge re-reads the target right before it merges
 # --------------------------------------------------------------------------- #
@@ -538,22 +536,6 @@ def _pr_step(prompt: str) -> str:
     """The ``· pr:`` bullet of apply's prompt, up to the ``· local:`` one."""
     start = prompt.index("· pr:")
     return prompt[start:prompt.index("· local:", start)]
-
-
-def test_the_pr_merge_re_reads_the_target_before_it_merges():
-    """``--match-head-commit`` pins the head only. pxir7.3 merged while master
-    moved 93e896362 -> d1877e398, onto a base nobody had measured. The pr step
-    reads the target with ``git ls-remote`` first and answers ``moved`` when it
-    is not the T prepare pinned -- the procedure's next attempt then fixes a
-    new T and rebases, range-diffs and re-measures on it."""
-    pr = " ".join(_pr_step(_doc()["nodes"]["self-merge-apply"]["prompt"]).split())
-    check = pr.index("git ls-remote ${data.landing.remote} refs/heads/<기준>")
-    merge = pr.index("gh pr merge")
-    assert check < merge, pr
-    between = pr[check:merge]
-    assert "T와 다르면" in between and "**moved**" in between, between
-    # the merge is spelled once, after the check: no second path skips it
-    assert pr.count("gh pr merge") == 1, pr
 
 
 def test_the_pr_merge_reads_remote_and_target_from_the_run_not_a_fixed_name():
@@ -568,32 +550,28 @@ def test_the_pr_merge_reads_remote_and_target_from_the_run_not_a_fixed_name():
 def test_a_base_that_moved_inside_the_merge_is_recorded_and_not_undone():
     """GitHub has no base-pinning merge argument, so the seconds between the
     check and the merge stay open. When M^1 is not T the merge stands (an
-    undo is one more write to the target) and the drift is recorded on the
-    board, in apply's report and in the leader fyi."""
-    nodes = _doc()["nodes"]
-    apply = nodes["self-merge-apply"]
-    pr = " ".join(_pr_step(apply["prompt"]).split())
-    assert "M^1" in pr and "되돌리지 않는다" in pr, pr
-    assert "SELF-MERGE BASE DRIFT @ <M>" in pr, pr
+    undo is one more write to the target) and apply's report carries the
+    drift in an optional ``base_drift`` field."""
+    apply = _doc()["nodes"]["self-merge-apply"]
     assert apply["returns"]["ok"]["base_drift"] == "str?", apply["returns"]
-    assert "SELF-MERGE BASE DRIFT" in apply["done_when"]
-    record = " ".join(nodes["self-merge-record"]["prompt"].split())
-    assert "SELF-MERGE BASE DRIFT @ <머지 해시>" in record, record
 
 
 def test_apply_names_the_pinned_target_and_remote_of_its_own_attempt(
         tmp_path, monkeypatch):
     """The ls-remote compares against prepare's T of *this* attempt: after a
     moved, the second apply's prompt carries the second T."""
+    target_tip = "${result['self-merge-prepare'].value.target_tip}"
     st, task = _until_apply(tmp_path, monkeypatch, [PREPARED])
     prompt = " ".join(task["prompt"].split())
-    assert "고정한 대상 tip: t0" in prompt, prompt
-    assert "git ls-remote origin refs/heads/<기준>" in prompt, prompt
+    for want in _rendered(target_tip, "t0") + _rendered("${data.landing.remote}", "origin"):
+        assert want in prompt, (want, prompt)
     second = dict(PREPARED, target_tip="t1", tip="b2")
     again = tmp_path / "again"
     again.mkdir()
     st, task = _until_apply(again, monkeypatch, [PREPARED, second], moved=1)
-    assert "고정한 대상 tip: t1" in " ".join(task["prompt"].split())
+    prompt = " ".join(task["prompt"].split())
+    for want in _rendered(target_tip, "t1"):
+        assert want in prompt, (want, prompt)
 
 
 def test_a_base_moved_answer_reruns_rebase_range_diff_and_tests(tmp_path, monkeypatch):

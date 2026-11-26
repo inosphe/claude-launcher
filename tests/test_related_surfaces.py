@@ -2284,21 +2284,6 @@ def test_c():
     assert len(calls) == 2, calls
 
 
-def test_the_review_step_asks_for_the_sentence_and_names_the_tool():
-    sys.path.insert(0, str(ROOT / "src"))
-    from claude_launcher.cflow import model
-
-    for path in (
-        ROOT / "src" / "claude_launcher" / "workflows" / "improv-worker.yaml",
-        ROOT / ".claunch" / "workflows" / "improv-worker.yaml",
-    ):
-        wf = model.load(path)
-        review = wf.steps["review"]
-        assert "tools/related_surfaces.py --base auto" in review.instructions
-        assert "관련 표면 N개 중 M개 점검" in review.instructions
-        assert "관련 표면 N개 중 M개 점검" in review.done_when
-
-
 def test_the_review_step_counts_a_naming_test_the_gate_does_not_select():
     """The step's gloss on the summary line follows the tool: a naming test
     outside the gate's selection is ``test:unselected`` and counted in N, so

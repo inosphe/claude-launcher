@@ -11,7 +11,7 @@ sent.
 
 What this module pins is the shape of the fix, in the workflow itself:
 
-* a sixth check judged by a command, next to the five;
+* a sixth check, next to the five;
 * its ``1`` goes to ``no-target`` -- a person -- and **not** to
   ``escalate``, whose question goes to the session above, which in this
   arrangement is the very session that cannot merge;
@@ -67,10 +67,6 @@ def _doc() -> Dict[str, Any]:
 
 def _chart():
     return layers.load("improv-worker-v2")
-
-
-def _words(text: str) -> str:
-    return " ".join(text.split())
 
 
 def _landing():
@@ -149,46 +145,6 @@ def _retry_case() -> List[dict]:
         "landing-target-retry-now-probe", "landing-target-retry-now-route",
         "landing-target-retry-now-notify", "landing-target-retry-now-blocked"], body
     return body
-
-
-# --------------------------------------------------------------------------- #
-# the sixth check
-# --------------------------------------------------------------------------- #
-def test_the_sixth_check_names_the_command_that_answers_it():
-    """Five checks that each name a command, and a sixth that is an adjective,
-    would be decided by whoever is in a hurry -- the exact reason the first
-    five were written as commands (test_landing_fast_path.py)."""
-    prompt = _words(_landing().get("prompt") or "")
-    assert "claunch gate landing-target" in prompt
-    assert "0 대상 있음" in prompt
-    assert "1 대상 없음" in prompt
-    assert "2 판정 불가" in prompt
-    assert "1이면 request가 아니라 no-target" in prompt
-    assert "2면 escalate" in prompt
-
-
-def test_the_sixth_check_does_not_replace_the_other_five():
-    """A round whose tree is dirty must still escalate, whatever the routing
-    says. The sixth is an addition, not a gate of its own."""
-    prompt = _words(_landing().get("prompt") or "")
-    assert "여섯째는 다섯을 대신하지 않고 그 뒤에 붙는 확인" in prompt
-    for n in ("1. 작업 트리가 깨끗하다", "2. 그 표적 수치가", "3. 통합 대상 위로",
-              "4. 내 이슈에 열린 제동 마커가 없다", "5. 상위가 걸어 둔"):
-        assert n in prompt, f"the original check {n!r} is gone"
-
-
-def test_the_sixth_check_says_why_one_is_not_escalate():
-    """The distinction a future editor is most likely to undo.
-
-    ``escalate`` looks like the safe branch -- ask somebody. But the somebody
-    is the session above, and in the arrangement that fails, that session is
-    the one that cannot merge: the question walks the candidate groups empty
-    and lands on a person anyway, after the round has waited. The measured
-    cost of that walk is why this branch exists."""
-    prompt = _words(_landing().get("prompt") or "")
-    assert "escalate는 landing-review로 가서" in prompt
-    assert "상위는 바로 그 병합할 수 없는 세션" in prompt
-    assert "25회·약 4시간" in prompt
 
 
 # --------------------------------------------------------------------------- #
@@ -367,7 +323,6 @@ def test_rebase_and_repost_ends_the_round_instead_of_reworking():
     case = _answer_return("rebase-and-repost")
     assert case["return"] == "blocked", case
     assert "rework" not in case["value"], case["value"]
-    assert "다음 회차가 새 명부로 다시 잰다" in case["value"]["reason"]
 
 
 # --------------------------------------------------------------------------- #
@@ -422,11 +377,9 @@ def test_only_a_zero_among_the_retries_keeps_the_round():
     [missed, blind] = _retry_case()[3]["cond"]
     assert missed["if"] == "$result['landing-target-retry-now-probe'].outcome == 'timeout'", missed
     assert missed["then"]["return"] == "blocked", missed
-    assert "착지 요청을 받을 세션이 서지 않았다" in missed["then"]["value"]["reason"], missed
     assert "if" not in blind, blind
     assert blind["else"]["return"] == "blocked", blind
-    reason = blind["else"]["value"]["reason"]
-    assert "재지 못했다" in reason and "받을 세션이 없다는 뜻이 아니" in reason, blind
+    assert blind["else"]["value"]["reason"] != missed["then"]["value"]["reason"], blind
 
 
 def test_only_merge_by_agent_arms_the_self_landing():
@@ -531,19 +484,22 @@ def test_a_retry_that_never_sees_a_target_ends_the_round_blocked(
     """``timeout`` (three 1s) and ``undecidable`` (three 2s) both end the gate
     as ``blocked`` -- the round ends, and no second question is opened.
 
-    The sentences differ, and the test holds each to its own fact: a ``1`` on
-    every probe is 「no receiver」, a ``2`` is 「could not measure」."""
+    The sentences differ, and the test holds each to its own branch: a ``1``
+    on every probe ends through the ``timeout`` branch (「no receiver」), a
+    ``2`` through the ``else`` (「could not measure」). The expected sentence is
+    read from that branch of the packaged procedure."""
+    [missed, blind] = _retry_case()[3]["cond"]
     expected = {
-        1: "착지 요청을 받을 세션이 서지 않았다",
-        2: "재지 못했다",
+        1: missed["then"]["value"]["reason"],
+        2: blind["else"]["value"]["reason"],
     }
-    for code, needle in expected.items():
+    for code, reason in expected.items():
         where = tmp_path / str(code)
         where.mkdir()
         state = _retry_drive(where, monkeypatch, code)
         assert state["status"] == "failed", (code, state)
         assert state["outcome"] == "blocked", (code, state)
-        assert needle in state["value"]["reason"], (code, state["value"])
+        assert state["value"]["reason"] == reason, (code, state["value"])
 
 
 def _land_no_target() -> dict:
@@ -818,16 +774,6 @@ def test_the_re_measure_comes_after_the_replayed_decision():
         < ids.index("landing-target-reroute"), ids
 
 
-def test_the_sixth_check_tells_the_agent_the_answer_is_re_measured():
-    """The prompt is the agent's instruction. Told 「1이면 곧바로 사람」 the
-    agent waits on a question that the branch first spends three minutes
-    re-measuring."""
-    prompt = _words(_landing().get("prompt") or "")
-    assert "landing-target-retry" in prompt
-    assert "재측정 세 번이 끝난 뒤" in prompt
-    assert "1은 순간값이다" in prompt
-
-
 def test_the_two_rework_consumers_read_a_blocked_result_as_no_rework():
     """``land_out.rework`` is consulted in two places (``round/item``'s
     delegated rework route, and ``items-pass``'s "work again" test). Both
@@ -866,12 +812,8 @@ def test_the_question_carries_the_routing_reason_verbatim():
     """The evidence field is the Router's own sentence, not the agent's
     summary of it: ``landing-target-evidence`` reports the gate's ``why``
     and the person's question takes it from there."""
-    doc = _doc()
     assert _the_ask()["with"]["context"] == \
         "$result['landing-target-evidence'].value.why"
-    evidence = _words(doc["nodes"]["landing-target-evidence"]["prompt"])
-    assert "claunch gate landing-target --json" in evidence
-    assert "그대로" in evidence
 
 
 def test_the_gate_asks_a_person_and_only_the_parent_within_the_allow_list():
@@ -941,9 +883,6 @@ def test_the_round_files_no_request_on_this_path():
     leaves before ``integration-request`` runs at all."""
     labels = {n.label for n in _gate_subtree() if n.label}
     assert "integration-request" not in labels
-    prompts = _words(" ".join(n.get("prompt") or "" for n in _gate_subtree()))
-    assert "in_review로 전이하지 않" in prompts
-    assert "LANDING REQUEST" in prompts
 
 
 def test_the_board_marker_is_not_a_brake_marker():
@@ -956,9 +895,6 @@ def test_the_board_marker_is_not_a_brake_marker():
                   if "NO LANDING TARGET:" in line and line.strip().startswith("NO LANDING TARGET:"))
     for brake in ("CHANGES REQUESTED", "HOLD", "BLOCKED"):
         assert brake not in marker, (brake, marker)
-    # ...and the task tells its reader why, so the next editor does not
-    # "improve" the marker into one of them
-    assert "BLOCKED·HOLD·CHANGES REQUESTED를 넣지 않는다" in _words(evidence["prompt"])
 
 
 # --------------------------------------------------------------------------- #
@@ -1015,7 +951,8 @@ def test_no_answer_in_the_window_re_measures_and_notifies_the_leader_on_a_miss(
     assert [t["label"] for t in state["tasks"]] == ["after"], state["tasks"]
     route = (state.get("data") or {}).get("route") or {}
     assert route.get("decision") == "retry" and route.get("self_merge") is False, route
-    assert "300초 안에 답이 없어" in route["reason"], route
+    # the no-answer path, not a person's retry, kept the round
+    assert route["reason"] == _answer_return("timeout")["value"]["reason"], route
 
 
 def test_the_leader_notice_is_not_a_brake_marker():

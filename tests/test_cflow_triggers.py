@@ -465,11 +465,6 @@ def test_improv_worker_declares_the_triggers_it_stopped_asking_for_in_prose():
         "landed": {("checks", "leave")},
         "wrapup": {("briefing", "enter")},
     }
-    # The prose it replaces is gone: the step no longer tells the agent to
-    # call the two MCP tools off its own bat.
-    commit = workflow.steps["commit"].instructions
-    assert "요청이 도착하면" in commit
-    assert "커밋 또는 `--no-ff` 병합을 마칠 때마다 그" not in commit
 
 
 def test_checks_wake_a_held_driver(proj, monkeypatch):

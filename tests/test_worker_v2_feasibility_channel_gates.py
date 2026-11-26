@@ -118,22 +118,6 @@ def test_the_self_judgement_is_the_agents_with_a_reason(label, options):
     assert [o["name"] for o in node.get("options")] == options
 
 
-def test_the_channel_check_names_its_commands():
-    prompt = " ".join(_find(_doc()["procedures"]["land"]["body"],
-                            "landing-channel")["choose"]["prompt"].split())
-    for anchor in ("claunch gate landing-target --json", "claunch mesh members",
-                   "connected pairs"):
-        assert anchor in prompt
-    # the fix the old channel gate named now sits in the question's retry option
-    gate = " ".join(_gate_topic().split())
-    assert "claunch mesh connect" in gate and "claunch mesh wire-requests" in gate
-
-
-def _gate_topic() -> str:
-    gate = _doc()["procedures"]["landing-target-gate"]["body"]
-    return _find(gate, "landing-target-choice")["try"]["with"]["topic"]
-
-
 # The shape of `claunch mesh members` output: handle, role, <daemon>/<session>,
 # then "connected pairs" lines between handles. Here both handles differ from
 # their session names, as s511-rev (session s523) does on the live mesh.
@@ -180,8 +164,6 @@ def test_the_channel_check_maps_sessions_to_handles(tmp_path):
     # the same pattern filled with session names finds no edge
     by_name = grep.replace("<내 핸들>", "s5959").replace("<수신자 핸들>", "s29")
     assert sh("grep -E " + by_name) == ""
-    # the fix command the question names speaks handles too
-    assert "<이 세션의 핸들> <수신자의 핸들>" in " ".join(_gate_topic().split())
 
 
 @pytest.mark.parametrize("prefix", ["NO LANDING TARGET:", "NO LANDING CHANNEL:"])
@@ -285,10 +267,6 @@ def test_a_sim_recheck_rework_pass_does_not_judge_again(kw):
 # landing-channel: no channel asks the "no landing target" question
 # (claunch-0poel, user decision th-0fcb26 m-be5e5368)
 # --------------------------------------------------------------------------- #
-def _all_text(tree: Any) -> str:
-    return yaml.safe_dump(tree, allow_unicode=True)
-
-
 def test_the_human_only_channel_gate_is_gone():
     doc = _doc()
     assert "landing-channel-gate" not in doc["nodes"]
@@ -316,25 +294,9 @@ def test_no_channel_calls_the_no_target_question_then_reruns_submit():
     assert params["cause"]["default"] == "no-target"
 
 
-def test_the_question_names_both_cases():
-    topic = " ".join(_gate_topic().split())
-    assert "「수신자가 없음」" in topic
-    assert "「수신자는 있으나 메시 간선이 없음」" in topic
-    evidence = " ".join(_doc()["nodes"]["landing-target-evidence"]["prompt"].split())
+def test_the_evidence_reads_the_cause_param():
+    evidence = _doc()["nodes"]["landing-target-evidence"]["prompt"]
     assert "${params.cause}" in evidence
-    assert "claunch gate landing-target --connect --json" in evidence
-    # an exit 0 with no edge still asks: the evidence does not short-circuit
-    assert "1의 exit가 0이어도 이 경우는 질문이 선다" in evidence
-
-
-def test_self_merge_hands_back_only_when_the_receiver_is_reachable():
-    """With a receiver but no edge, ``target`` would go back to the channel
-    check, ask again, and a parent answering merge-by-agent would loop with
-    no person (claunch-0poel). target needs exit 0 and channel.connected."""
-    prep = " ".join(_doc()["nodes"]["self-merge-prepare"]["prompt"].split())
-    assert "claunch gate landing-target --connect --json" in prep
-    assert "종료 코드 0이고 `channel.connected`가 참이면" in prep
-    assert "`channel.connected`가 거짓이면" in prep and "target이 아니다" in prep
 
 
 def _stub(prompt, returns):
@@ -472,9 +434,6 @@ def test_the_join_gate_is_a_person_s_with_a_five_minute_default_approve():
     assert branch["try"][1] == "landing-channel-join-open"
     gate = doc["nodes"]["landing-channel-join-gate"]["ask"]
     assert gate["otherwise"] == "human" and "from" not in gate
-    assert "300초 안에 답하지 않으면 approve와 같이 진행한다" in gate["prompt"]
-    open_prompt = " ".join(doc["nodes"]["landing-channel-join-open"]["prompt"].split())
-    assert "claunch gate landing-target --connect --join --json" in open_prompt
 
 
 def test_join_approved_opens_the_channel_then_requests(kw):

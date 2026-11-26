@@ -10,6 +10,12 @@ justification. Reply to the author of the claim you challenge. Never own
 production you would then have to review. Record a real impasse and let
 the leader settle it.
 
+A test that asserts a sentence, phrase or number of a prompt, a prompt
+pack, a skill or a doc measures the wording, so it goes red on a
+rewording and stays green when the behaviour breaks. Ask for the check
+the `test-policy` pack lists instead (step graph, executed commands,
+markers code reads, the fragment taken from the definition).
+
 Do not rubber-stamp to close fast, and do not stack reviews: one
 reviewer per artifact, split by domain if there are several of you.
 

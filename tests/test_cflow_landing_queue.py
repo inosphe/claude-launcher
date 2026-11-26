@@ -931,26 +931,6 @@ def test_the_leader_tells_the_landed_before_every_round_end(layer):
     assert wf.steps["reflect-pregate"].select.options["close"].next == "landed-notice"
     notice = wf.steps["landed-notice"]
     assert notice.next is None  # `end`
-    text = notice.instructions
-    for anchor in (
-        "landing_queue",       # read from the queue, not from memory
-        "requested_by",        # addressed to who asked to land
-        "checklist_passed",    # deployed: the edge it came by is the verdict
-        "checklist_expired",   # not deployed
-        "DEPLOYED @",
-        "NOT DEPLOYED:",
-        "out-of-band",         # merges the integrate notice never carried
-    ):
-        assert anchor in text, f"landed-notice lost its {anchor!r} rule"
-    assert "`'*'`와 `@in_review`는 쓰지 않는다" in text
-    assert "통지하지 않는다" in text  # carried entries are not told
-    # Only MCP send splits a comma list (mesh_mcp.py); the CLI sends `to` as
-    # one handle, so the text must not offer `claunch mesh send ... s1,s2`.
-    assert "claunch mesh send <메시> s1,s2" not in text
-    assert "핸들마다" in text
-    # The daemon refuses the whole list when one handle is unknown or cut
-    # (daemon/mesh.py _resolve_recipients, strict) -- say what to do then.
-    assert "목록은 통째로 거절될 수 있다" in text
 
 
 STACKED = """

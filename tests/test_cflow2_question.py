@@ -4,9 +4,11 @@ shared renderer and the ask-user procedure (docs/cflow-v2.md 2.10)."""
 from __future__ import annotations
 
 import textwrap
+from pathlib import Path
 
 import pytest
 
+import claude_launcher
 from claude_launcher.cflow2 import asks, check, executors, frontend, layers, question, runtime
 from claude_launcher.cflow2.store import RunStore
 
@@ -387,6 +389,9 @@ DECISION = {
 }
 
 
+ASK_COMMON = Path(claude_launcher.__file__).parent / "workflows" / "v2" / "ask-common.yaml"
+
+
 def _caller(tmp_path):
     return _compile(CALLER, resolve=layers.resolver(str(tmp_path)))
 
@@ -396,7 +401,11 @@ def test_ask_user_frames_asks_and_branches(tmp_path):
     st = d.status()
     (t,) = st["tasks"]
     assert t["label"] == "ask-frame"
-    assert "결정할 것: 범위" in t["prompt"] and "- 문제(problem, text, 필수)" in t["prompt"]
+    # The topic is substituted into the library's own line for it.
+    topic_line = next(ln.strip() for ln in ASK_COMMON.read_text(encoding="utf-8").splitlines()
+                      if "${params.topic}" in ln)
+    assert topic_line.replace("${params.topic}", "범위") in t["prompt"]
+    assert "- 문제(problem, text, 필수)" in t["prompt"]
     assert '["narrow", "full"]' in t["prompt"]
     d.report("ask-frame", value={"brief": DECISION})
     (a,) = d.status()["asks"]

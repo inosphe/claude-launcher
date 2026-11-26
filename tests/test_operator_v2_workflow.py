@@ -105,18 +105,11 @@ def test_work_goes_to_the_session_already_doing_it(tmp_path):
 def test_heavy_work_is_delegated_to_a_spawned_child(tmp_path):
     """claunch-h9l3d: heavy work is not carried inline -- it is delegated to
     a spawned child whose workflow the delegator picks freely. The rule
-    rides every task and the role pack tells the operator the same."""
-    from claude_launcher import prompt_packs
-
+    rides every task."""
     run = Run(tmp_path)
     task = run.st["tasks"][0]
     rules = {r["id"] for r in task["rules"]}
     assert "heavy-work-delegate" in rules
-    rule = next(r for r in task["rules"] if r["id"] == "heavy-work-delegate")
-    for phrase in ("spawn", "on_behalf_of", "workflow"):
-        assert phrase in rule["text"]
-    pack = prompt_packs.shipped("role-operator").body
-    assert "heavy" in pack and "spawn a child session" in pack
 
 
 def test_landing_questions_go_to_opv2_landing(tmp_path):
@@ -135,21 +128,11 @@ def test_landing_questions_go_to_opv2_landing(tmp_path):
     assert "opv2_landing" in {t["name"] for t in operator_v2_mcp.TOOLS}
 
 
-def test_answers_go_to_the_thread_the_input_came_from(tmp_path):
+def test_answers_go_to_the_thread_the_input_came_from():
     """claunch-iw5i8.12: a post with neither thread nor reply_to lands in the
-    most recently active thread, so the task and the role pack tell the
-    operator to pass the inbox item's thread -- and no longer speak of a
-    single feed."""
-    from importlib import resources
-
+    most recently active thread, so the tools take the inbox item's thread."""
     from claude_launcher import operator_v2_mcp
 
-    prompt = Run(tmp_path).st["tasks"][0]["prompt"]
-    assert "`thread`" in prompt and "reply_to" in prompt and "opv2_thread_open" in prompt
-    assert "피드" not in prompt
-    pack = resources.files("claude_launcher").joinpath("prompt_packs/role-operator.md").read_text("utf-8")
-    assert "the thread it came from" in pack and "opv2_thread_open" in pack
-    assert "feed" not in pack
     tools = {t["name"]: t for t in operator_v2_mcp.TOOLS}
     assert "opv2_thread_open" in tools
     for name in ("opv2_post", "opv2_ask", "opv2_dispatch"):

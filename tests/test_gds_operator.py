@@ -3,10 +3,8 @@
 What has to hold (claunch-eyz0s):
   - ``gds-operator-v2`` compiles with no finding but the declared
     ``unbounded-visits`` (the same service loop operator-v2 runs), and its one
-    ``observe`` task carries the gds6 probes, the stage order and the nudge
-    rules — the operator nudges from the ledger's values, not from memory;
-  - the pack ``gds6-operator`` ships in the package, is not on-demand, and
-    says the same thing (stage order, read-only, the two question channels);
+    ``observe`` task carries the run's gds6 address and the nudge rules;
+  - the pack ``gds6-operator`` ships in the package and is not on-demand;
   - an operator record names its workflow (``operator-v2`` by default),
     whether its session keeps QA, and the gds6 address; an unknown workflow
     is a 400 rather than a run that half-works;
@@ -89,7 +87,7 @@ def test_the_gate_has_no_hourly_upper_bound(tmp_path):
 
 
 def test_the_observe_task_reads_the_ledger_and_nudges_from_it(tmp_path):
-    """The probes, the order and the nudge rules ride the one task that acts."""
+    """The run's address and the nudge rules ride the one task that acts."""
     from claude_launcher.cflow2 import runtime
 
     st = runtime.start(_chart(), cwd=str(tmp_path), scope="op", caps={},
@@ -106,39 +104,18 @@ def test_the_observe_task_reads_the_ledger_and_nudges_from_it(tmp_path):
     prompt = task["prompt"]
     rules = {r["id"] for r in task["rules"]}
 
-    # every stage the operator nudges along is read from the server, not guessed
-    for probe in ("/api/plane/progress", "/api/plane/frames", "/api/frames/summary",
-                  "/api/delivery?frame_id=", "/api/beads?frame_id=", "/api/scan",
-                  "/api/impl-decisions?frame_id="):
-        assert probe in prompt, probe
-    # A planning frame with no realization history is absent from the
-    # summary (issue-gen only lists frames found in works/issues/runs), so
-    # the list is read beside it and an empty summary is not "nothing to do".
-    assert "실현 이력이 있는 프레임만 담는다" in prompt
-    assert "`frames: {}`를 「할 일 없음」으로 읽지 않는다" in prompt
     assert "http://gds:8888" in prompt  # the run's own address, not a constant
     assert {"stage-order", "evidence-before-nudge", "review-before-nudge",
             "one-action-per-post", "qa-when", "no-decisions"} <= rules
     assert {"inbox-anytime", "dispatch-on-behalf", "existing-session-first",
             "markdown-body"} <= rules
-    # the review and nudge shapes are in the task, not only in a pack
-    assert "30분" in prompt and "이전→지금" in prompt
-    assert "opv2_ask" in prompt and "qa_ask" in prompt
 
 
 # -- the pack -----------------------------------------------------------------
-def test_the_pack_ships_with_the_stage_order_and_the_read_only_rule():
+def test_the_pack_ships_and_is_not_on_demand():
     pack = prompt_packs.shipped("gds6-operator")
+    assert pack.body.strip()
     assert not prompt_packs.is_on_demand("gds6-operator")
-    body = pack.body
-    for key in ("extract", "anchors", "catalog", "review", "scenarios", "decisions", "frames"):
-        assert f"`{key}`" in body, key
-    assert "읽기만" in body and "쓰기" in body
-    assert "opv2_ask" in body and "qa_ask" in body
-    assert "POST·PATCH·PUT·DELETE" in body
-    # the frame rule the review found missing: the summary is a subset
-    assert "/api/plane/frames" in body and "/api/frames/summary" in body
-    assert "`frames: {}`인 채로" in body
 
 
 def test_the_gds_workflow_names_the_pack_and_the_pack_ships():

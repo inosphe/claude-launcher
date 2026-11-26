@@ -276,8 +276,6 @@ def test_with_header_line_puts_the_line_inside_the_header():
     head, _, body = out.partition("\n---\n")
     assert head.endswith("auto record=true") and head.startswith("---\n# claunch prompt pack: retrospective")
     assert body == block.partition("\n---\n")[2]
-    # The pack's record step names the line and the wrap-up kind.
-    assert "auto record=" in body and "kind`: `retrospection`" in body
 
 
 class _Client:

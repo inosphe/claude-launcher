@@ -9,8 +9,8 @@ meet only at four milestones:
     main  -> stack  frozen       improv-worker integration-request
     main  -> stack  landed       improv-worker landed (checklist)
 
-What this file pins is the wiring the prose relies on — names, edges and the
-two sentences of the cut rule — not the prose itself. The handshake's
+What this file pins is the wiring the prose relies on — names and edges —
+not the prose itself. The handshake's
 semantics (counted consumption, goto publishes nothing) are pinned in
 ``tests/test_cflow_milestones.py``.
 """
@@ -74,13 +74,6 @@ def test_stack_standby_routes_every_event_and_seals(stack):
     assert stack.steps["seal"].next is None
 
 
-def test_the_cut_rule_is_written_where_the_cut_is_chosen(stack, worker):
-    prompt = stack.steps["standby"].select.prompt
-    assert "착지를 요청한 자식은 기다린다" in prompt
-    assert "다음 컷으로" in prompt and "사용자가 그렇게" in prompt
-    assert "사용자가 지시했을 때만" in worker.steps["stack-cut"].instructions
-
-
 def test_the_worker_meets_the_stack_only_where_a_stack_stands(worker):
     for step in ("stack-cut", "stack-merge"):
         assert worker.steps[step].skip, step
@@ -88,8 +81,6 @@ def test_the_worker_meets_the_stack_only_where_a_stack_stands(worker):
     assert worker.steps["queue-next"].select.options["drained"].next == "stack-cut"
     assert worker.steps["stack-cut"].next == "stack-merge"
     assert worker.steps["stack-merge"].next == "landing"
-    work = worker.steps["work"].instructions
-    assert "workflow: stack" in work and "sub: stack" in work and "rebase_onto: <내 세션>-stack" in work
 
 
 def test_await_landing_declares_reopen_for_the_agent(worker):
@@ -152,11 +143,3 @@ def test_every_milestone_wait_is_also_a_verify(stack, worker):
         cmd = _project(name).steps[step].verify.command
         assert cmd.startswith("uv run --no-sync python tools/published.py "), (name, step)
 
-
-def test_a_child_reviewer_is_not_a_stack_child(worker):
-    """reviewer-ensure's child reviewer lives until the run ends; counted as a
-    live child it would hold stack-round's release forever (claunch-zgidu
-    meets claunch-u8wjx.2)."""
-    recheck = worker.steps["queue-recheck"].select.prompt
-    assert "role이 worker인 자식만 센다" in recheck
-    assert "자식 리뷰어는" in worker.steps["stack-round"].select.prompt
