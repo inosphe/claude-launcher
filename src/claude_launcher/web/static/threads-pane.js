@@ -345,9 +345,19 @@ function ThreadsPaneModule(deps) {
      browser has seen in them. A thread this session is a guest in (it
      carries `guest`, claunch-v8plo) counts when the guest has messages of
      the others it has not read and the last one is not the user's own. */
-  function unseen(threads, read) {
+  function unseen(threads, read = {}) {
     const out = new Set();
     for (const t of threads || []) {
+      // The dot comes from the store's count now (claunch-8aw16.6): it is
+      // counted from the person's stored read position on the server, so a
+      // second browser, or this one after a reload, shows the same dot. The
+      // localStorage entry this used to read (the `read` map below) is left
+      // where it is and simply no longer consulted -- an older daemon that
+      // does not answer `user_unread` still falls back to it.
+      if (!t.guest && t.user_unread !== undefined) {
+        if ((Number(t.user_unread) || 0) > 0) out.add(t.id);
+        continue;
+      }
       if (!t.last || t.last_seq <= (read[t.id] || 0)) continue;
       const fresh = t.guest
         ? t.guest.unread > 0 && t.last.author !== "user"

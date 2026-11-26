@@ -955,6 +955,7 @@ CHECKS = [
         "qapane_check.js",
         "threadspane_check.js",
         "threadshistory_check.js",
+        "threadsuserread_check.js",
         "megathread_check.js",
         "talkpane_check.js",
         "wrapuppane_check.js",

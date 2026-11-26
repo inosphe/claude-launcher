@@ -506,7 +506,8 @@ def _author(actor: str) -> str:
 
 
 def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
-            guests: Optional[list] = None, reads: Optional[list] = None) -> dict:
+            guests: Optional[list] = None, reads: Optional[list] = None,
+            user_unread: int = 0) -> dict:
     out = {
         "id": r["id"],
         "session": r["session"],
@@ -518,6 +519,11 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
         # where the person stopped reading (dashboard thread panel, th-e526d4)
         "user_read": r["user_read"] if "user_read" in r.keys() else 0,
         "user_read_at": r["user_read_at"] if "user_read_at" in r.keys() else None,
+        # what the person has not read yet, counted from that stored position
+        # (claunch-8aw16.6): the rows after ``user_read`` that the person did
+        # not write itself. Derived, never recomputed from times -- a message
+        # is unread exactly while its ``seq`` is past the cursor.
+        "user_unread": user_unread,
         "agent_unread": unread,
         "qa": r["qa"],
         # the message of another thread this one was started from
@@ -806,7 +812,19 @@ class ThreadStore:
         if last is None and find_last:
             last = self._last(db, row["id"])
         return _thread(row, self._unread(db, row), last, self._guests(db, row["id"]),
-                       self._reads(db, row["id"]))
+                       self._reads(db, row["id"]), self._user_unread(db, row))
+
+    @staticmethod
+    def _user_unread(db, row) -> int:
+        """How many messages the person has not seen (claunch-8aw16.6): the
+        rows after the thread's stored ``user_read`` that the person did not
+        write itself. The position is the one a ``mark_read`` read keeps
+        (th-e526d4); nothing here looks at clocks or at render order, so two
+        browsers reading the same thread draw the same marks."""
+        return int(db.execute(
+            "SELECT COUNT(*) FROM messages WHERE thread = ? AND author <> ? AND seq > ?",
+            (row["id"], USER, row["user_read"]),
+        ).fetchone()[0])
 
     @staticmethod
     def _unread(db, row) -> int:
@@ -1260,6 +1278,7 @@ class ThreadStore:
                     "SELECT * FROM messages WHERE thread = ? AND seq > ? ORDER BY seq LIMIT ?", (tid, after, limit)
                 ).fetchall()
             messages = [_message(r) for r in rows]
+            moved_from: Optional[int] = None
             if reader == row["session"] and messages and messages[-1]["seq"] > row["agent_read"]:
                 db.execute("UPDATE threads SET agent_read = ? WHERE id = ?", (messages[-1]["seq"], tid))
                 row = self._row(db, tid)
@@ -1269,6 +1288,13 @@ class ThreadStore:
                            (messages[-1]["seq"], tid, reader))
             elif mark_read and reader == USER and messages and messages[-1]["seq"] > row["user_read"]:
                 reached = messages[-1]["seq"]
+                # Where the person stood BEFORE this read moved the cursor
+                # (claunch-8aw16.6): the answer that carries the moved cursor
+                # cannot say which of its messages the person had not seen --
+                # every one of them is past the new position. So the old
+                # value rides along, and the page marks `seq > user_read_before`
+                # for the conversation it is showing.
+                moved_from = int(row["user_read"])
                 # One moment for both rows. SQLite fixes 'now' within a single
                 # statement only; two statements that each ask for it can land
                 # on either side of a millisecond and disagree (claunch-0q62b).
@@ -1296,6 +1322,12 @@ class ThreadStore:
                 "SELECT 1 FROM messages WHERE thread = ? AND seq < ? LIMIT 1", (tid, oldest)
             ).fetchone() is not None
             view = self._view(db, row)
+            if moved_from is not None:
+                # Only a read that actually moved the position says where it
+                # was; a look (or a read that had nothing new) leaves the key
+                # out, so a page can tell "nothing was marked" from "marked,
+                # and here is what was unread before it" (claunch-8aw16.6).
+                view["user_read_before"] = moved_from
             if guest is not None:
                 g = self._guest_row(db, tid, reader)
                 view["guest"] = {"read_seq": int(g["read_seq"]) if g is not None else 0}
@@ -1613,14 +1645,18 @@ class ThreadStore:
         appended (``last_seq``), a status flip, a rename, an answered ask
         (``updated_at``). One aggregate over the threads table, so the page
         can poll it every few seconds and fetch the list only when it
-        changed. Read positions are left out: the page does not show them.
+        changed. Read positions ARE counted (``SUM(user_read)``,
+        claunch-8aw16.6): the page draws an unread mark per row from them, so
+        a read that clears one is a change the page has to see -- left out,
+        the row kept saying "N 안 읽음" until something else moved.
         A rename to a title of the same length within the same second as
         the thread's last change is the one change it misses; the next
         change of any kind carries it."""
         with self._connect() as db:
             r = db.execute(
                 "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(last_seq), 0),"
-                " COALESCE(SUM(status = 'open'), 0), COALESCE(SUM(LENGTH(title)), 0)"
+                " COALESCE(SUM(status = 'open'), 0), COALESCE(SUM(LENGTH(title)), 0),"
+                " COALESCE(SUM(user_read), 0)"
                 " FROM threads WHERE session NOT LIKE ?", (OPERATOR_PREFIX + "%",),
             ).fetchone()
         # Hashed: short, and safe in a query string as it is (the raw
@@ -1667,7 +1703,8 @@ class ThreadStore:
             ).fetchall()
             threads = []
             for r in rows:
-                t = _thread(r, self._unread(db, r), self._last(db, r["id"]), self._guests(db, r["id"]))
+                t = _thread(r, self._unread(db, r), self._last(db, r["id"]), self._guests(db, r["id"]),
+                            user_unread=self._user_unread(db, r))
                 recent = db.execute(
                     "SELECT * FROM messages WHERE thread = ? ORDER BY seq DESC LIMIT ?",
                     (r["id"], messages),
@@ -1733,6 +1770,11 @@ class ThreadStore:
                 " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id) AS n,"
                 " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id AND m.author IN ('user', 'guest')"
                 "  AND m.seq > t.agent_read) AS unread,"
+                # the person's side of the same comparison (claunch-8aw16.6):
+                # the list panel marks and filters by this without reading a
+                # single conversation
+                " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id AND m.author <> 'user'"
+                "  AND m.seq > t.user_read) AS user_unread,"
                 " (SELECT body FROM messages m WHERE m.thread = t.id ORDER BY m.seq DESC LIMIT 1) AS last_body,"
                 " (SELECT COUNT(*) FROM messages m WHERE m.thread = t.id AND m.kind = 'ask'"
                 "  AND m.author = 'agent' AND json_extract(m.data, '$.answer') IS NULL"
@@ -1754,7 +1796,7 @@ class ThreadStore:
                 " ORDER BY MAX(updated_at) DESC, session", (OPERATOR_PREFIX + "%",))]
         threads, groups = [], {}
         for r in rows:
-            t = _thread(r, int(r["unread"]))
+            t = _thread(r, int(r["unread"]), user_unread=int(r["user_unread"] or 0))
             del t["last"]
             t["messages"] = int(r["n"])
             t["excerpt"] = _excerpt(r["last_body"]) if r["last_body"] else ""

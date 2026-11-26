@@ -812,7 +812,7 @@ def test_t12_the_stamp_moves_on_what_the_page_shows(st, monkeypatch):
     moved()
     st.open(S.USER, "s2", "other")
     moved()
-    st.read(tid, reader="s1")                      # a read position is not shown
+    st.read(tid, reader="s1")                      # an agent's read position is not shown
     assert st.stamp() == seen[-1]
     # An operator's conversation is not on the page.
     st.open(S.USER, S.OPERATOR_PREFIX + "op1", "talk", "x")
@@ -1074,6 +1074,63 @@ def test_t16_the_persons_read_position_moves_only_for_the_panel(st):
     st.post("s1", tid, "third")
     assert st.read(tid)["thread"]["user_read"] == 2, "a new message is not read yet"
     assert st.read(tid, after=2, mark_read=True)["thread"]["user_read"] == 3
+
+
+def test_t16b_the_persons_unread_count_is_the_stored_position(st):
+    """claunch-8aw16.6: the list panel marks and filters by what the person
+    has not read, and it must not recompute that from clocks or render order.
+    The count is the rows after the stored ``user_read`` that the person did
+    not write, so the person's own messages are never unread and the mark
+    goes away exactly when the mark-read read moves the position."""
+    opened = st.open(S.USER, "s1", "plan", "first")
+    tid = opened["thread"]["id"]
+    st.post("s1", tid, "the agent answers")
+    st.post(S.USER, tid, "and the person types too")
+
+    row = next(t for t in st.index()["threads"] if t["id"] == tid)
+    assert row["user_unread"] == 1, "the agent's answer is unread; the person's own is not"
+    assert row["user_read"] == 0
+
+    listed = next(t for t in st.list("s1")["threads"] if t["id"] == tid)
+    assert listed["user_unread"] == 1, "the session's own list answers the same count"
+
+    # The panel's read is the only thing that moves the position, so it is the
+    # only thing that clears the mark.
+    marked = st.read(tid, mark_read=True)["thread"]
+    assert marked["user_unread"] == 0
+    assert marked["user_read"] == marked["last_seq"]
+    assert next(t for t in st.index()["threads"] if t["id"] == tid)["user_unread"] == 0
+
+    # a new agent message is unread again, and only that one
+    st.post("s1", tid, "one more")
+    assert next(t for t in st.index()["threads"] if t["id"] == tid)["user_unread"] == 1
+
+
+def test_t16c_a_marking_read_says_where_the_person_stood(st):
+    """claunch-8aw16.6, from the reviewer's measurement: the answer that marks
+    a thread read carries the cursor already moved, so `seq > user_read` can
+    never mark a message. The answer therefore carries ``user_read_before`` --
+    where the person stood when the read started -- and a read that moved
+    nothing leaves the key out, so a page can tell "nothing marked" from
+    "marked, and this is what was unread". The stamp moves too: the page draws
+    a per-row unread mark, so a read that clears one has to be a change it
+    sees (the reviewer's second measurement)."""
+    opened = st.open(S.USER, "s1", "plan", "first")
+    tid = opened["thread"]["id"]
+    st.post("s1", tid, "the agent answers")
+    st.post(S.USER, tid, "and the person types too")
+
+    was = st.stamp()
+    marked = st.read(tid, mark_read=True)["thread"]
+    assert marked["user_read"] == marked["last_seq"] == 3
+    assert marked["user_read_before"] == 0, "the answer says where the read started"
+    assert st.stamp() != was, "a read the page draws a mark from is a change the page sees"
+
+    # A read with nothing to mark leaves the key out entirely.
+    looked = st.read(tid)["thread"]
+    assert "user_read_before" not in looked
+    # And so does a marking read that had already reached the end.
+    assert "user_read_before" not in st.read(tid, mark_read=True)["thread"]
 
 
 def test_t17_each_read_keeps_the_position_and_the_moment_it_reached(st):
