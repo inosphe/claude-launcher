@@ -2095,6 +2095,22 @@ def _module_of(nodeid: str) -> str:
     return nodeid.split("::", 1)[0]
 
 
+def _in_selection(nodeid: str, present: List[str]) -> bool:
+    """Whether ``nodeid``'s module is one of ``present`` or lies under one.
+
+    A selection names modules (``tests/test_x.py``) or, in ``full`` mode, a
+    directory (``tests``); an id belongs to it either way. Comparing the
+    module path for equality alone left every id of a ``full`` run outside
+    its own selection, so none ran at the base and all counted as new.
+    """
+    module = _module_of(nodeid)
+    for entry in present:
+        root = entry.rstrip("/")
+        if module == root or module.startswith(root + "/"):
+            return True
+    return False
+
+
 def build_collect_command(
     modules: List[str], *, deselect: tuple = (), with_tail: bool = False,
 ) -> List[str]:
@@ -2262,7 +2278,7 @@ def base_failures(
     }
     targets: List[str] = present
     if requested is not None:
-        targets = [n for n in requested if _module_of(n) in present]
+        targets = [n for n in requested if _in_selection(n, present)]
         result.update(
             requested=requested,
             ran=sorted({_module_of(n) for n in targets}),

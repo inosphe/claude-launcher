@@ -3577,6 +3577,76 @@ def test_a_base_that_cannot_collect_runs_the_whole_selection(
     assert "could not collect at base" in capsys.readouterr().err
 
 
+def test_a_full_run_still_runs_its_failing_ids_at_the_base(repo, split_gate):
+    """``full`` selects the directory ``tests``; its ids still belong to it.
+
+    Matching the module path for equality alone left every failing id of a
+    ``full`` run outside ``["tests"]``: nothing ran at the base and every
+    failure counted as new, where the run of the whole tree had split them.
+    """
+    # ``main --full`` queues for a sweep-class window, which a targeted pytest
+    # session cannot grant ("a targeted parent grant cannot cover an exclusive
+    # sweep"); the comparison is called with the selection ``full`` builds.
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    commit = _git(repo, "rev-parse", "master").strip()
+    failing = ["tests/test_mesh.py::test_new", "tests/test_mesh.py::test_old"]
+
+    split = changed_tests.compare_with_base(repo, commit, ["tests"], failing)
+
+    assert split is not None
+    assert split_gate.command["calls"][-1]["files"] == ["tests/test_mesh.py::test_old"]
+    assert split_gate.command["collects"][-1]["modules"] == ["tests/test_mesh.py"]
+    assert split["base_scope"] == changed_tests.BASE_SCOPE_IDS
+    assert split["preexisting"] == ["tests/test_mesh.py::test_old"]
+    assert split["new_failures"] == ["tests/test_mesh.py::test_new"]
+    base_receipt = json.loads(Path(split["base_receipt"]).read_text("utf-8"))
+    assert base_receipt["selection"] == ["tests"]
+    assert base_receipt["not_collected"] == ["tests/test_mesh.py::test_new"]
+
+
+def test_an_id_belongs_to_a_directory_selection_only_below_it():
+    """``tests`` holds ``tests/test_x.py``; ``tests_extra/...`` is not under it."""
+    present = ["tests"]
+    assert changed_tests._in_selection("tests/test_x.py::test_a", present)
+    assert changed_tests._in_selection("tests/web/test_y.py::test_b", present)
+    assert not changed_tests._in_selection("tests_extra/test_z.py::test_c", present)
+    # a subdirectory selection holds what is below it, nothing beside it
+    assert changed_tests._in_selection("tests/web/test_y.py::test_b", ["tests/web/"])
+    assert not changed_tests._in_selection("tests/test_x.py::test_a", ["tests/web"])
+    assert not changed_tests._in_selection("tests/webx/test_y.py::t", ["tests/web"])
+    # a file selection holds that module only
+    assert changed_tests._in_selection(
+        "tests/test_x.py::test_a", ["tests/test_x.py"]
+    )
+    assert changed_tests._in_selection("tests/test_x.py", ["tests/test_x.py"])
+    assert not changed_tests._in_selection(
+        "tests/test_x.py::test_a", ["tests/test_xy.py"]
+    )
+
+
+def test_a_failing_id_outside_the_selection_stays_new(repo, split_gate, capsys):
+    """An id whose module the selection does not hold is not run at the base.
+
+    It cannot be the base's failure of that selection, so it counts as new --
+    the reading this gate gave before the directory rule, kept unchanged.
+    """
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _write(repo, "fails.txt", "tests/test_mesh.py::test_old\ntests/test_elsewhere.py::test_x\n")
+
+    assert split_gate() == 1
+
+    assert split_gate.command["calls"][0]["files"] == ["tests/test_mesh.py"]
+    assert split_gate.command["calls"][-1]["files"] == ["tests/test_mesh.py::test_old"]
+    assert split_gate.command["collects"][-1]["modules"] == ["tests/test_mesh.py"]
+    receipt = split_gate.receipt()
+    assert receipt["preexisting"] == ["tests/test_mesh.py::test_old"]
+    assert receipt["new_failures"] == ["tests/test_elsewhere.py::test_x"]
+    base_receipt = json.loads(Path(receipt["base_receipt"]).read_text("utf-8"))
+    assert base_receipt["not_collected"] == ["tests/test_elsewhere.py::test_x"]
+    assert base_receipt["ran"] == ["tests/test_mesh.py"]
+    assert "  tests/test_elsewhere.py::test_x" in capsys.readouterr().out
+
+
 def test_another_set_of_failing_ids_is_another_base_run(repo, split_gate):
     """An id-only receipt answers for its ids, never for a different set."""
     _write(repo, "src/pkg/mesh.py", "x = 2\n")
