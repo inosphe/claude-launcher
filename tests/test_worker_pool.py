@@ -267,10 +267,36 @@ def test_release_requeues_and_withdraw_cancels(tmp_path):
     lid = _claim(pool, rec)["lease_id"]
     pool.release(rec, lid, {"protocol": 1, "reason": "policy"})
     assert pool.jobs[jid]["state"] == "queued"
-    lid2 = _claim(pool, rec)["lease_id"]
+    # Another worker takes it: not the one that released it (claunch-i5bqz.8).
+    _, _, other = _approved(pool, name="w2", secret="b" * 40)
+    lid2 = _claim(pool, other)["lease_id"]
     assert pool.withdraw(jid)
     assert pool.leases[lid2]["state"] == "cancelled" and pool.jobs[jid]["state"] == "withdrawn"
-    assert pool.heartbeat(rec, {"protocol": 1, "leases": [{"lease_id": lid2}]})["cancel"] == [lid2]
+    assert pool.heartbeat(other, {"protocol": 1, "leases": [{"lease_id": lid2}]})["cancel"] == [lid2]
+
+
+def test_a_released_job_is_not_leased_again_to_the_worker_that_released_it(tmp_path):
+    """claunch-i5bqz.8: one worker would otherwise take it straight back."""
+    pool = _pool(tmp_path)
+    _, _, a = _approved(pool, name="a", secret="a" * 40)
+    jid = pool.offer(dict(JOB))
+    lid = _claim(pool, a)["lease_id"]
+    pool.release(a, lid, {"protocol": 1, "reason": "no sha"})
+    assert pool.jobs[jid]["state"] == "queued"
+    assert pool.jobs[jid]["exclude_workers"] == [a["worker_id"]]
+    assert _claim(pool, a) is None
+    _, _, b = _approved(pool, name="b", secret="b" * 40)
+    lease = _claim(pool, b)
+    assert lease["job"]["job_id"] == jid and "exclude_workers" not in lease["job"]
+
+
+def test_offer_carries_exclude_workers_and_checks_its_shape(tmp_path):
+    pool = _pool(tmp_path)
+    wid, _, rec = _approved(pool)
+    pool.offer({**JOB, "job_id": "j1", "exclude_workers": [wid]})
+    assert _claim(pool, rec) is None
+    with pytest.raises(ValueError):
+        pool.offer({**JOB, "job_id": "j2", "exclude_workers": wid})
 
 
 def test_another_workers_lease_is_refused(tmp_path):

@@ -504,6 +504,50 @@ def test_a_silent_lease_returns_the_request_to_its_place_then_it_runs_here(tmp_p
     asyncio.run(run())
 
 
+def test_a_released_request_is_not_offered_to_the_worker_that_released_it(tmp_path, repo):
+    """claunch-i5bqz.8: with one worker the request runs here instead."""
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, max_attempts=5)
+        rec = rig.worker()
+        gid = (await _sweep(rig))["grant_id"]
+        await rig.sched.run_once()
+        lease = await _claim(rig, rec)
+        rig.pool.release(rec, lease["lease_id"], {"protocol": 1, "reason": "no sha"})
+        await rig.sched.run_once()
+        assert rig.pool.list_leases()["jobs"] == []  # no second job for w1
+        assert await _claim(rig, rec) is None
+        # Back at its place in a free window: granted here.
+        [holder] = [h for h in rig.window.status()["holders"] if h["grant_id"] == gid]
+        assert holder.get("borrow") is None
+
+    asyncio.run(run())
+
+
+def test_a_released_request_goes_to_another_worker(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone, max_attempts=5)
+        one = rig.worker("w1")
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # keeps it queued
+        gid = (await _sweep(rig))["grant_id"]
+        await rig.sched.run_once()
+        lease = await _claim(rig, one)
+        two = rig.worker("w2")
+        rig.pool.release(one, lease["lease_id"], {"protocol": 1, "reason": "no sha"})
+        await rig.sched.run_once()
+        [job] = rig.pool.list_leases()["jobs"]
+        assert job["job_id"] == f"{gid}.2" and job["exclude_workers"] == [one["worker_id"]]
+        assert await _claim(rig, one) is None
+        lease = await _claim(rig, two)
+        assert lease["job"]["job_id"] == f"{gid}.2"
+        assert "exclude_workers" not in lease["job"]  # not the worker's business
+
+    asyncio.run(run())
+
+
 def test_revoking_the_worker_gives_its_request_back(tmp_path, repo):
     clone, _ = repo
 

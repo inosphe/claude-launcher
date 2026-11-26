@@ -52,7 +52,7 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence
 
 from .. import atomic, store, workspaces
 from . import worker_pool
@@ -163,6 +163,9 @@ class PoolScheduler:
         self.loans: Dict[str, dict] = {}
         #: grant_id -> attempts given back so far
         self.attempts: Dict[str, int] = {}
+        #: grant_id -> worker ids that released it (claunch-i5bqz.8): its next
+        #: job excludes them, and capacity does not count them for it
+        self.released_by: Dict[str, List[str]] = {}
         #: grant_id -> workspace, from wants() to the lent() that follows it
         self._wanted: Dict[str, Optional[str]] = {}
         self._wake: Optional[asyncio.Event] = None
@@ -183,11 +186,14 @@ class PoolScheduler:
             self.loans = {k: v for k, v in (doc.get("loans") or {}).items() if isinstance(v, dict)}
             self.attempts = {k: int(v) for k, v in (doc.get("attempts") or {}).items()
                              if isinstance(v, int)}
+            self.released_by = {k: [str(w) for w in v]
+                                for k, v in (doc.get("released_by") or {}).items()
+                                if isinstance(v, list)}
 
     def _save(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        data = json.dumps({"version": 1, "loans": self.loans, "attempts": self.attempts},
-                          ensure_ascii=False)
+        data = json.dumps({"version": 1, "loans": self.loans, "attempts": self.attempts,
+                           "released_by": self.released_by}, ensure_ascii=False)
         with atomic.scratch(self.state_path) as tmp:
             tmp.write_text(data, encoding="utf-8")
             atomic.replace(tmp, self.state_path)
@@ -235,7 +241,7 @@ class PoolScheduler:
             return "its repository is no registered workspace"
         return None
 
-    def capacity(self, workspace: str) -> int:
+    def capacity(self, workspace: str, exclude: "Sequence[str]" = ()) -> int:
         """Leases the pool could start now for ``workspace``, less the jobs
         already offered and not yet taken, and the requests lent in this pass
         and not offered yet (``lent``): without them one pass lends every
@@ -245,6 +251,8 @@ class PoolScheduler:
         for rec in self.pool.workers.values():
             if rec.get("status") != "approved" or self.pool.liveness(rec) != "online":
                 continue
+            if rec["worker_id"] in exclude:
+                continue  # it released this request (claunch-i5bqz.8)
             if workspace not in (rec.get("workspaces") or []):
                 continue
             if (rec.get("policy_state") or {}).get("eligible") is False:
@@ -265,7 +273,8 @@ class PoolScheduler:
         if self.ineligible(entry) is not None:
             return False
         workspace = self.workspace_of(str(entry["borrow_info"]["toplevel"]))
-        return workspace is not None and self.capacity(workspace) > 0
+        return workspace is not None and self.capacity(
+            workspace, self.released_by.get(str(entry["grant_id"])) or ()) > 0
 
     # ---- the window's router ------------------------------------------- #
 
@@ -315,6 +324,10 @@ class PoolScheduler:
         ended = [lease for lease in self.pool.leases.values() if lease["job_id"] == job["job_id"]]
         last = max(ended, key=lambda lease: lease.get("issued") or 0) if ended else {}
         worker = (self.pool.workers.get(last.get("worker_id") or "") or {}).get("name") or "?"
+        if last.get("state") == "released" and last.get("worker_id"):
+            gone = self.released_by.setdefault(gid, [])
+            if last["worker_id"] not in gone:
+                gone.append(last["worker_id"])
         self.give_back(gid, f"lease {last.get('state') or 'ended'} on worker {worker}")
 
     def on_done(self, job: dict) -> None:
@@ -344,6 +357,7 @@ class PoolScheduler:
         self.pool.ack(job_id)
         self.loans.pop(gid, None)
         self.attempts.pop(gid, None)
+        self.released_by.pop(gid, None)
         self._save()
 
     @staticmethod
@@ -472,6 +486,8 @@ class PoolScheduler:
             job["shard"] = dict(info["shard"])
         if required:
             job["require_platform"] = dict(required)
+        if self.released_by.get(entry["grant_id"]):
+            job["exclude_workers"] = list(self.released_by[entry["grant_id"]])
         return job
 
     # ---- the loop -------------------------------------------------------- #
@@ -518,9 +534,10 @@ class PoolScheduler:
                     and now - float(loan.get("offered") or now) > cfg["claim_timeout"]:
                 self.give_back(gid, f"no worker took it within {cfg['claim_timeout']:.0f}s")
         # Forget attempts of requests that left the queue.
-        stale = [g for g in self.attempts if g not in entries]
+        stale = [g for g in set(self.attempts) | set(self.released_by) if g not in entries]
         for gid in stale:
             self.attempts.pop(gid, None)
+            self.released_by.pop(gid, None)
         if stale:
             self._save()
         if self.active():

@@ -581,6 +581,10 @@ class WorkerPool:
         required = job.get("require_platform")
         if required is not None and not isinstance(required, dict):
             raise ValueError("require_platform must be an object")
+        exclude = job.get("exclude_workers")
+        if exclude is not None and (not isinstance(exclude, list)
+                                    or not all(isinstance(w, str) for w in exclude)):
+            raise ValueError("exclude_workers must be a list of worker ids")
         job_id = str(job.get("job_id") or "j-" + secrets.token_hex(5))
         # The id names the result file (results/<job_id>.json), so it may not
         # carry a path separator out of that directory.
@@ -595,6 +599,7 @@ class WorkerPool:
             "files": list(files) if files is not None else None,
             "shard": job.get("shard"), "timeout": job.get("timeout"),
             "require_platform": dict(required) if required else None,
+            "exclude_workers": list(exclude) if exclude else None,
             "origin": job.get("origin") if isinstance(job.get("origin"), dict) else {},
             "state": "queued", "offered_at": _iso(self.clock()), "result": None,
         }
@@ -620,6 +625,8 @@ class WorkerPool:
     def _match(self, rec: dict, kinds: List[str], workspaces: List[str]) -> Optional[str]:
         for job_id in self._queue:
             job = self.jobs[job_id]
+            if rec["worker_id"] in (job.get("exclude_workers") or ()):
+                continue  # it released this job (claunch-i5bqz.8)
             if job["kind"] in kinds and job["workspace"] in workspaces \
                     and platform_matches(rec.get("platform") or {}, job.get("require_platform")):
                 return job_id
@@ -638,7 +645,8 @@ class WorkerPool:
         }
         self.leases[lease_id] = lease
         self._save_leases()
-        public_job = {k: v for k, v in job.items() if k not in ("state", "result", "offered_at")}
+        public_job = {k: v for k, v in job.items()
+                      if k not in ("state", "result", "offered_at", "exclude_workers")}
         return {"lease_id": lease_id, "job": public_job,
                 "issued_at": _iso(lease["issued"]), "expires_at": _iso(lease["expires"])}
 
@@ -766,6 +774,13 @@ class WorkerPool:
         check_protocol(body)
         lease = self._lease(rec, lease_id)
         lease["reason"] = str(body.get("reason") or "")[:200] or None
+        # Not back to the worker that gave it up (claunch-i5bqz.8): with one
+        # worker it would take the same job again at once.
+        job = self.jobs.get(lease["job_id"])
+        if job is not None:
+            excluded = list(job.get("exclude_workers") or [])
+            if rec["worker_id"] not in excluded:
+                job["exclude_workers"] = excluded + [rec["worker_id"]]
         self._end_lease(lease, "released", requeue=True)
         return {"released": True}
 

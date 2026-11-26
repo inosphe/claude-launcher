@@ -236,6 +236,7 @@ job 필드:
 | `shard` | {index, total}? | shard일 때 |
 | `require_platform` | {os?, wsl?, python?}? | 이 플랫폼의 worker에만 배정. 생략하면 조건 없음 |
 | `timeout` | int? | 실행 상한(초) |
+| `exclude_workers` | list[str]? | 이 job을 배정하지 않을 worker id. 반납(4.5)한 worker가 더해진다(claunch-i5bqz.8). worker에게 주는 job에는 싣지 않는다 |
 | `origin` | dict | 요청자 정보 (window grant id 등). worker는 해석하지 않고 결과에 그대로 돌려준다 |
 
 - `files`: 스윕 shard는 `tools/sweep.py`의 `shard_plan`이 나눈 파일 목록을
@@ -340,6 +341,9 @@ worker 하나가 lease 여러 개를 동시에 쥘 수 있다. 몇 개를 쥘지
 ```
 
 lease는 `released`, job은 `queued`로 돌아간다. 응답 `200` `{"released": true}`.
+반납한 worker의 id가 그 job의 `exclude_workers`에 더해져, 같은 job은 그 worker에
+다시 배정되지 않는다(claunch-i5bqz.8). 다른 worker가 받거나, 받을 worker가 없으면
+대기열에 남는다. 만료·회수(4.6)는 제외 목록에 더하지 않는다.
 
 ### 4.6 회수
 
@@ -540,6 +544,10 @@ change:  pending -> applied | rejected | superseded
   queue의 원래 자리로 돌린다. 이것은 시도 1회로 센다.
 - job id는 `<grant_id>.<시도>`다. 시도가 `pool_max_attempts`에 이르면 그 요청을
   `refused`로 표시하고 이후 로컬에서만 실행한다.
+- 반납(4.5)으로 돌아온 요청은 반납한 worker를 기억한다(claunch-i5bqz.8). 다음
+  시도의 job은 그 worker들을 `exclude_workers`로 싣고, 용량 계산도 그 worker를
+  빼고 센다. 남는 worker가 없으면 그 요청은 넘기지 않으므로 window queue에서
+  로컬 grant를 받는다. 만료·회수·`error` 결과는 제외하지 않는다.
 - 대기자가 취소되면(window의 borrow beat가 실패하면) job을 withdraw한다.
 
 ### 10.4 결과 전달
