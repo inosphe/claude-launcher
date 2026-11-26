@@ -322,8 +322,15 @@ class _Grant(test_window.WindowGrant):
         return self._handoff_error
 
 
+#: The bound both handoff tests give the runner: the normal path writes go
+#: within the test's own deadlines (30 s for the root, 20 s for seen.json).
+GO_LIMIT = 60
+
 #: The runner: takes the handed grant through acquire(), says what it sees,
-#: waits for a file, and leaves its exit in the done file.
+#: waits for a file, and leaves its exit in the done file. An optional third
+#: argument bounds that wait in seconds: past it the runner exits 4 instead
+#: of 3, so a root that never hands off makes the test fail rather than wait
+#: forever (no pytest-timeout here; claunch-qf4vx review).
 RUNNER = (
     "import json, os, sys, time\n"
     "from claude_launcher import test_window\n"
@@ -335,7 +342,11 @@ RUNNER = (
     "out['sid'] = os.getsid(0) if hasattr(os, 'getsid') else None\n"
     "out['pid'] = os.getpid(); out['ppid'] = os.getppid()\n"
     "open(sys.argv[1], 'w').write(json.dumps(out))\n"
-    "while not os.path.exists(sys.argv[2]): time.sleep(0.05)\n"
+    "limit = time.monotonic() + float(sys.argv[3]) if len(sys.argv) > 3 else None\n"
+    "while not os.path.exists(sys.argv[2]):\n"
+    "    if limit is not None and time.monotonic() > limit:\n"
+    "        sys.exit(test_window.runner_exit(4))\n"
+    "    time.sleep(0.05)\n"
     "sys.exit(test_window.runner_exit(3))\n"
 )
 
@@ -365,7 +376,7 @@ def test_a_deferred_root_exits_75_and_the_runner_finishes(tmp_path, capsys):
     grant = _Grant(verdict_after=0.5)
     started = time.monotonic()
     code = test_window.run_deferrable(
-        grant, [sys.executable, "-c", RUNNER, str(seen), str(go)],
+        grant, [sys.executable, "-c", RUNNER, str(seen), str(go), str(GO_LIMIT)],
         poll=0.1, state_dir=tmp_path)
     assert code == test_window.DEFER_EXIT
     assert time.monotonic() - started < 30
@@ -414,7 +425,7 @@ def test_a_refused_handoff_waits_for_the_tests(tmp_path, capsys):
     seen, go = tmp_path / "seen.json", tmp_path / "go"
     grant = _Grant(verdict_after=0.0, handoff_error="refused", go_on_handoff=go)
     code = test_window.run_deferrable(
-        grant, [sys.executable, "-c", RUNNER, str(seen), str(go)],
+        grant, [sys.executable, "-c", RUNNER, str(seen), str(go), str(GO_LIMIT)],
         poll=0.05, state_dir=tmp_path)
     assert code == 3, "no 75 without the daemon's answer: the root waits for the runner"
     assert len(grant.handed) == 1
