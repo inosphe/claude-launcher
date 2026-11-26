@@ -91,6 +91,23 @@ def world(home, tmp_path, repo_template):
     return {"remote": remote, "a": a, "b": b}
 
 
+@pytest.fixture
+def fake(home, tmp_path, monkeypatch):
+    """The same two clones of one remote as ``world``, held by the git fake
+    (``tests/_reposync_fake.py``, claunch-cyglq) instead of real repositories.
+    For the tests whose subject is a decision the routes take from what git
+    reports -- the approval card, a stale plan, the history line -- not git
+    itself. Each such decision keeps one real-clone test beside it."""
+    import _reposync_fake as reposync_fake
+
+    git = reposync_fake.install(monkeypatch)
+    remote = git.remote(str(tmp_path / "shared.git"))
+    a = git.clone(remote, str(tmp_path / "a"))
+    b = git.clone(remote, str(tmp_path / "b"))
+    workspaces.add(a.path, "proj")
+    return {"git": git, "remote": remote, "a": a, "b": b}
+
+
 def _with_app(fn, *, peers=None, me="pc-a"):
     """``peers``: machine -> repos list, or an Exception the stand-in relay
     raises for that machine."""
@@ -491,14 +508,14 @@ def test_sync_agent_invalid_options_do_not_execute(world, monkeypatch):
     _with_app(body)
 
 
-def test_a_push_without_an_approval_files_a_card_and_pushes_nothing(world):
+def test_a_push_without_an_approval_files_a_card_and_pushes_nothing(fake):
     """s469's decline of d641c8fe: a direct POST with the daemon token -- what
     any session could send -- must not push. It files the approval card."""
-    a, b = world["a"], world["b"]
-    _commit(b, "theirs.txt")
-    _git(b, "push", "-q", "origin", "master")
-    _commit(a, "mine.txt")
-    before = _git(world["remote"], "rev-parse", "master")
+    git, a, b, remote = fake["git"], fake["a"], fake["b"], fake["remote"]
+    b.commit()
+    b.push()
+    a.commit()
+    before = remote.heads["master"]
 
     async def body(client):
         plan = await _status_plan(client)
@@ -508,8 +525,8 @@ def test_a_push_without_an_approval_files_a_card_and_pushes_nothing(world):
         assert resp.status == 202, await resp.text()
         doc = await resp.json()
         assert doc["status"] == "waiting_approval" and doc["request"]
-        assert _git(world["remote"], "rev-parse", "master") == before
-        assert _git(a, "rev-parse", "master") == plan["local"], "nothing moved locally either"
+        assert remote.heads["master"] == before
+        assert a.heads["master"] == plan["local"], "nothing moved locally either"
         # the card is on the gate, bound to the tips that were shown
         listed = await (await client.get("/api/reposync/requests", headers=AUTH)).json()
         [card] = listed["requests"]
@@ -519,9 +536,15 @@ def test_a_push_without_an_approval_files_a_card_and_pushes_nothing(world):
         resp = await client.post("/api/reposync/workspaces/proj/sync",
                                  json=_shown(plan, request=doc["request"]), headers=AUTH)
         assert resp.status == 202
-        assert _git(world["remote"], "rev-parse", "master") == before
+        assert remote.heads["master"] == before
 
     _with_app(body)
+    # the status planned the default branch; each sync re-planned the branch
+    # it was shown, fetching first; none of them ran anything
+    assert [c[1:] for c in git.ran("plan")] == [
+        (a.path, "origin", None, True)] + [(a.path, "origin", "master", True)] * 2
+    assert git.ran("fetch") == [("fetch", a.path, "origin")] * 3
+    assert git.ran("execute") == []
 
 
 def test_sync_runs_once_a_person_approved_the_card(world):
@@ -549,10 +572,10 @@ def test_sync_runs_once_a_person_approved_the_card(world):
 
 
 @pytest.mark.parametrize("answer", ["reject", "expire"])
-def test_a_refused_or_expired_card_pushes_nothing(world, answer):
-    a = world["a"]
-    _commit(a, "mine.txt")
-    before = _git(world["remote"], "rev-parse", "master")
+def test_a_refused_or_expired_card_pushes_nothing(fake, answer):
+    git, a, remote = fake["git"], fake["a"], fake["remote"]
+    a.commit()
+    before = remote.heads["master"]
 
     async def body(client):
         plan = await _status_plan(client)
@@ -568,14 +591,15 @@ def test_a_refused_or_expired_card_pushes_nothing(world, answer):
         assert resp.status == 409
         doc = await resp.json()
         assert doc["status"] == ("rejected" if answer == "reject" else "expired")
-        assert _git(world["remote"], "rev-parse", "master") == before
+        assert remote.heads["master"] == before
 
     _with_app(body)
+    assert git.ran("execute") == []
 
 
-def test_an_approval_does_not_cover_a_plan_that_moved_after_it(world):
-    a, b = world["a"], world["b"]
-    _commit(a, "mine.txt")
+def test_an_approval_does_not_cover_a_plan_that_moved_after_it(fake):
+    git, a, b, remote = fake["git"], fake["a"], fake["b"], fake["remote"]
+    a.commit()
 
     async def body(client):
         plan = await _status_plan(client)
@@ -584,22 +608,25 @@ def test_an_approval_does_not_cover_a_plan_that_moved_after_it(world):
         await client.post(f"/api/reposync/requests/{rid}/approve", headers=AUTH)
         # the remote moves after the approval; the caller re-reads the plan
         # and sends its new tips with the old id
-        _commit(b, "theirs.txt")
-        _git(b, "push", "-q", "origin", "master")
+        b.commit()
+        b.push()
         moved = await _status_plan(client)
+        assert moved["upstream"] == b.heads["master"] != plan["upstream"]
         resp = await client.post("/api/reposync/workspaces/proj/sync",
                                  json=_shown(moved, request=rid), headers=AUTH)
         assert resp.status == 409
         assert (await resp.json())["status"] == "stale_approval"
-        assert _git(world["remote"], "rev-parse", "master") == _git(b, "rev-parse", "master")
+        assert remote.heads["master"] == b.heads["master"]
 
     _with_app(body)
+    assert git.ran("execute") == []
 
 
-def test_a_fast_forward_pushes_nothing_and_needs_no_card(world):
-    a, b = world["a"], world["b"]
-    tip = _commit(b, "theirs.txt")
-    _git(b, "push", "-q", "origin", "master")
+def test_a_fast_forward_pushes_nothing_and_needs_no_card(fake):
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    base = a.heads["master"]
+    tip = b.commit()
+    b.push()
 
     async def body(client):
         plan = await _status_plan(client)
@@ -608,49 +635,56 @@ def test_a_fast_forward_pushes_nothing_and_needs_no_card(world):
                                  headers=AUTH)
         assert resp.status == 200, await resp.text()
         assert (await resp.json())["pushed"] is False
-        assert _git(a, "rev-parse", "master") == tip
+        assert a.heads["master"] == tip
         listed = await (await client.get("/api/reposync/requests", headers=AUTH)).json()
         assert listed["requests"] == []
 
     _with_app(body)
+    # the plan that ran is the one shown, and the remote it ran through is
+    # what the next CLI/MCP call finds
+    [ran] = git.ran("execute")
+    assert ran[1:] == (a.path, "origin", "master", "ff", base, tip)
+    assert a.config["claunch.reposync.remote"] == "origin"
 
 
-def test_auto_mode_lifts_the_card(world, monkeypatch):
+def test_auto_mode_lifts_the_card(fake, monkeypatch):
     from claude_launcher import reposync_flow
     monkeypatch.setattr(reposync_flow, "approval_mode", lambda: reposync_flow.AUTO)
-    a = world["a"]
-    mine = _commit(a, "mine.txt")
+    git, a, remote = fake["git"], fake["a"], fake["remote"]
+    mine = a.commit()
 
     async def body(client):
         plan = await _status_plan(client)
         resp = await client.post("/api/reposync/workspaces/proj/sync", json=_shown(plan),
                                  headers=AUTH)
         assert resp.status == 200, await resp.text()
-        assert _git(world["remote"], "rev-parse", "master") == mine
+        assert remote.heads["master"] == mine
 
     _with_app(body)
+    assert [c[4] for c in git.ran("execute")] == ["push"]
 
 
-def test_sync_refuses_a_plan_that_moved_since_it_was_shown(world):
-    a, b = world["a"], world["b"]
-    _commit(a, "mine.txt")
+def test_sync_refuses_a_plan_that_moved_since_it_was_shown(fake):
+    git, a, b, remote = fake["git"], fake["a"], fake["b"], fake["remote"]
+    a.commit()
 
     async def body(client):
         plan = await _status_plan(client)
         assert plan["action"] == "push"
         # someone else pushes before the button is pressed
-        _commit(b, "theirs.txt")
-        _git(b, "push", "-q", "origin", "master")
+        b.commit()
+        b.push()
         resp = await client.post("/api/reposync/workspaces/proj/sync", json=_shown(plan),
                                  headers=AUTH)
         assert resp.status == 409
         doc = await resp.json()
         assert doc["stale"] is True and doc["plan"]["action"] == "rebase"
-        assert _git(world["remote"], "rev-parse", "master") == _git(b, "rev-parse", "master")
+        assert remote.heads["master"] == b.heads["master"]
         listed = await (await client.get("/api/reposync/requests", headers=AUTH)).json()
         assert listed["requests"] == [], "a stale plan files no card"
 
     _with_app(body)
+    assert git.ran("execute") == []
 
 
 def test_branch_push_waits_for_the_card_then_pull_on_the_other_machine(world):
@@ -1028,12 +1062,12 @@ async def _history(client, name="proj"):
     return doc["history"]
 
 
-def test_history_records_what_ran_and_under_whose_approval(world):
+def test_history_records_what_ran_and_under_whose_approval(fake):
     """The approval card is in memory and says nothing about whether the
     push ran; the history keeps one line per operation that did, with the
     card a person answered. A refused card ran nothing and adds nothing."""
-    a, b = world["a"], world["b"]
-    mine = _commit(a, "mine.txt")
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    mine = a.commit()
 
     async def body(client):
         assert await _history(client) == []
@@ -1044,6 +1078,7 @@ def test_history_records_what_ran_and_under_whose_approval(world):
         await client.post("/api/reposync/workspaces/proj/sync",
                           json=_shown(plan, request=rid), headers=AUTH)
         assert await _history(client) == [], "a refused card ran nothing"
+        assert git.ran("execute") == []
 
         rid = (await (await client.post("/api/reposync/workspaces/proj/sync",
                                         json=_shown(plan), headers=AUTH)).json())["request"]
@@ -1061,9 +1096,9 @@ def test_history_records_what_ran_and_under_whose_approval(world):
         assert row["at"]
 
         # a fast-forward needs no card and says so
-        _git(b, "pull", "-q", "origin", "master")
-        tip = _commit(b, "theirs.txt")
-        _git(b, "push", "-q", "origin", "master")
+        b.pull()
+        tip = b.commit()
+        b.push()
         plan = await _status_plan(client)
         await client.post("/api/reposync/workspaces/proj/sync", json=_shown(plan), headers=AUTH)
         newest, older = await _history(client)
@@ -1072,17 +1107,18 @@ def test_history_records_what_ran_and_under_whose_approval(world):
         assert older["approval"]["request"] == rid
 
     _with_app(body)
+    assert [c[4] for c in git.ran("execute")] == ["push", "ff"]
 
 
-def test_history_records_a_branch_push_and_the_pull_on_the_other_side(world):
-    a, b = world["a"], world["b"]
-    _git(a, "switch", "-q", "-c", "s1-work")
-    tip = _commit(a, "work.txt")
-    workspaces.add(str(b), "proj-b")
+def test_history_records_a_branch_push_and_the_pull_on_the_other_side(fake):
+    git, a, b = fake["git"], fake["a"], fake["b"]
+    tip = a.commit("s1-work")
+    workspaces.add(b.path, "proj-b")
 
     async def push(client):
         rid = (await (await client.post("/api/reposync/workspaces/proj/branch-push",
                                         json={"branch": "s1-work"}, headers=AUTH)).json())["request"]
+        assert git.ran("publish") == [], "no approval, no push"
         await client.post(f"/api/reposync/requests/{rid}/approve", headers=AUTH)
         resp = await client.post("/api/reposync/workspaces/proj/branch-push",
                                  json={"branch": "s1-work", "request": rid}, headers=AUTH)
@@ -1092,6 +1128,7 @@ def test_history_records_a_branch_push_and_the_pull_on_the_other_side(world):
             "publish", "s1-work", "pc-a/s1-work", tip)
         assert row["pushed"] is True and row["force"] is False
         assert row["approval"]["request"] == rid
+        assert git.ran("publish") == [("publish", a.path, "origin", "s1-work", "pc-a", False)]
 
     async def pull(client):
         resp = await client.post("/api/reposync/workspaces/proj-b/branch-pull",
@@ -1112,6 +1149,8 @@ def test_history_records_a_branch_push_and_the_pull_on_the_other_side(world):
 
     _with_app(push, me="pc-a")
     _with_app(pull, me="pc-b")
+    assert git.ran("receive") == [("receive", b.path, "origin", "pc-a", "s1-work"),
+                                  ("receive", b.path, "origin", "pc-a", "nope")]
 
 
 def test_history_from_the_cli_names_the_session_and_its_card(world, monkeypatch):
@@ -1211,7 +1250,7 @@ def test_history_gives_up_the_line_when_the_lock_is_held(tmp_path, monkeypatch):
     assert (tmp_path / "reposync-history.jsonl").read_text(encoding="utf-8").count("\n") == 1
 
 
-def test_history_entry_is_built_off_the_event_loop(world, monkeypatch):
+def test_history_entry_is_built_off_the_event_loop(fake, monkeypatch):
     """claunch-iaihd.2: history_entry runs git (repo_identity); the Sync
     panel's handlers build it inside the thread they hand to to_thread, so
     no git call blocks the daemon's event loop."""
@@ -1219,7 +1258,7 @@ def test_history_entry_is_built_off_the_event_loop(world, monkeypatch):
 
     from claude_launcher import reposync_flow
 
-    a, b = world["a"], world["b"]
+    a, b = fake["a"], fake["b"]
     real = reposync_flow.history_entry
     threads = []
 
@@ -1228,11 +1267,11 @@ def test_history_entry_is_built_off_the_event_loop(world, monkeypatch):
         return real(*args, **kw)
 
     monkeypatch.setattr(reposync_flow, "history_entry", spy)
-    _git(b, "pull", "-q", "origin", "master")
-    _commit(b, "theirs.txt")
-    _git(b, "push", "-q", "origin", "master")
-    _git(a, "branch", "s1-work")
-    workspaces.add(str(b), "proj-b")
+    b.pull()
+    b.commit()
+    b.push()
+    a.heads["s1-work"] = a.heads["master"]
+    workspaces.add(b.path, "proj-b")
     loop_threads = []
 
     async def body(client):
