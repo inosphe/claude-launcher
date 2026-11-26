@@ -54,6 +54,13 @@
     // count per thread (`user_unread`), so the filter recomputes nothing --
     // it only draws fewer rows.
     unreadOnly: false,
+    // Where the conversation on screen starts being unread (claunch-8aw16.6).
+    // The first answer for a thread carries `user_read_before` -- where the
+    // person stood when they opened it -- and that is what the marks are drawn
+    // from. A poll's read moves the cursor, so following the answer would make
+    // the marks flash on and off; the value is pinned until another thread is
+    // opened (`loadDetail` sets it), and `{tid, seq}` is that pin.
+    seenAt: { tid: "", seq: null },
     // The feed's opened conversations (claunch-8aw16.4): a page carries only
     // each thread's newest messages (the server's HISTORY_PREVIEW), so a card
     // whose thread has more offers them behind 「이전 메시지」. What was opened
@@ -419,6 +426,20 @@
       // on `state.detail.thread.id` (claunch-6djkn.2 rework). Treated like
       // any other failed read, so the next successful one clears the message.
       if (!data || !data.thread) throw new Error("the thread read returned no thread");
+      // Pin the position this visit opened at (claunch-8aw16.6). The first
+      // answer that marked the thread carries `user_read_before`; later polls
+      // return the moved cursor and must not overwrite the pin, or the unread
+      // marks would show once and vanish. Another thread, or this one opened
+      // again, takes its own value.
+      if (state.seenAt.tid !== id) {
+        const opened = data.thread.user_read_before !== undefined
+          ? data.thread.user_read_before : data.thread.user_read;
+        state.seenAt = {tid: id, seq: Number(opened) || 0};
+      }
+      // The row this answer just cleared: draw it cleared now instead of
+      // waiting for the next list poll (the stamp moves too, so other
+      // browsers see it on theirs).
+      applyReadToRow(id, data.thread);
       state.detail = withOlderPages(state.detail, id, data);
       // This read answered for `id`: the render below is the one a first entry
       // waits for before it lands at the end (claunch-8aw16.5).
@@ -871,6 +892,31 @@
     return chip;
   }
 
+  /* Where this conversation's unread marks begin (claunch-8aw16.6): the
+     position the visit opened at, not the cursor the last answer carries.
+     A poll would otherwise move it on every three-second read and the marks
+     the person just earned would go out as fast as they came on. */
+  function readFloor(thread) {
+    if (thread && state.seenAt.tid === thread.id && state.seenAt.seq !== null) return state.seenAt.seq;
+    // An older daemon answers no position at all: then nothing is known to be
+    // unread, which is null rather than 0 (0 would mark every agent message).
+    return thread && thread.user_read !== undefined ? (Number(thread.user_read) || 0) : null;
+  }
+
+  /* A detail answer that moved the person's read position clears that
+     thread's row now (claunch-8aw16.6): the stamp moves as well, so other
+     browsers get the same row on their next poll, but the reader should not
+     wait three seconds to see the mark go. */
+  function applyReadToRow(tid, thread) {
+    if (!thread || thread.user_read === undefined) return;
+    const rows = (state.index && state.index.threads) || [];
+    const row = rows.find((t) => t.id === tid);
+    if (!row) return;
+    row.user_read = thread.user_read;
+    row.user_read_at = thread.user_read_at;
+    row.user_unread = 0;
+  }
+
   function message(m, thread, tags, replyable = false) {
     const msg = node("div", `thh-msg thh-${m.author}`);
     msg.dataset.seq = m.seq;
@@ -879,8 +925,8 @@
     // stored read position, and not the person's own -- the person's messages
     // are never unread to itself. The read that opening the thread makes moves
     // the position, so the mark goes on the next redraw.
-    const seen = Number(thread && thread.user_read) || 0;
-    if (thread && thread.user_read !== undefined && m.author !== "user" && m.seq > seen) {
+    const seen = readFloor(thread);
+    if (seen !== null && m.author !== "user" && m.seq > seen) {
       msg.classList.add("thh-unreadmsg");
       msg.dataset.unread = "1";
     }

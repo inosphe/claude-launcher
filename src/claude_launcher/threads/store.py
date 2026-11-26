@@ -1278,6 +1278,7 @@ class ThreadStore:
                     "SELECT * FROM messages WHERE thread = ? AND seq > ? ORDER BY seq LIMIT ?", (tid, after, limit)
                 ).fetchall()
             messages = [_message(r) for r in rows]
+            moved_from: Optional[int] = None
             if reader == row["session"] and messages and messages[-1]["seq"] > row["agent_read"]:
                 db.execute("UPDATE threads SET agent_read = ? WHERE id = ?", (messages[-1]["seq"], tid))
                 row = self._row(db, tid)
@@ -1287,6 +1288,13 @@ class ThreadStore:
                            (messages[-1]["seq"], tid, reader))
             elif mark_read and reader == USER and messages and messages[-1]["seq"] > row["user_read"]:
                 reached = messages[-1]["seq"]
+                # Where the person stood BEFORE this read moved the cursor
+                # (claunch-8aw16.6): the answer that carries the moved cursor
+                # cannot say which of its messages the person had not seen --
+                # every one of them is past the new position. So the old
+                # value rides along, and the page marks `seq > user_read_before`
+                # for the conversation it is showing.
+                moved_from = int(row["user_read"])
                 # One moment for both rows. SQLite fixes 'now' within a single
                 # statement only; two statements that each ask for it can land
                 # on either side of a millisecond and disagree (claunch-0q62b).
@@ -1314,6 +1322,12 @@ class ThreadStore:
                 "SELECT 1 FROM messages WHERE thread = ? AND seq < ? LIMIT 1", (tid, oldest)
             ).fetchone() is not None
             view = self._view(db, row)
+            if moved_from is not None:
+                # Only a read that actually moved the position says where it
+                # was; a look (or a read that had nothing new) leaves the key
+                # out, so a page can tell "nothing was marked" from "marked,
+                # and here is what was unread before it" (claunch-8aw16.6).
+                view["user_read_before"] = moved_from
             if guest is not None:
                 g = self._guest_row(db, tid, reader)
                 view["guest"] = {"read_seq": int(g["read_seq"]) if g is not None else 0}
@@ -1631,14 +1645,18 @@ class ThreadStore:
         appended (``last_seq``), a status flip, a rename, an answered ask
         (``updated_at``). One aggregate over the threads table, so the page
         can poll it every few seconds and fetch the list only when it
-        changed. Read positions are left out: the page does not show them.
+        changed. Read positions ARE counted (``SUM(user_read)``,
+        claunch-8aw16.6): the page draws an unread mark per row from them, so
+        a read that clears one is a change the page has to see -- left out,
+        the row kept saying "N 안 읽음" until something else moved.
         A rename to a title of the same length within the same second as
         the thread's last change is the one change it misses; the next
         change of any kind carries it."""
         with self._connect() as db:
             r = db.execute(
                 "SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(last_seq), 0),"
-                " COALESCE(SUM(status = 'open'), 0), COALESCE(SUM(LENGTH(title)), 0)"
+                " COALESCE(SUM(status = 'open'), 0), COALESCE(SUM(LENGTH(title)), 0),"
+                " COALESCE(SUM(user_read), 0)"
                 " FROM threads WHERE session NOT LIKE ?", (OPERATOR_PREFIX + "%",),
             ).fetchone()
         # Hashed: short, and safe in a query string as it is (the raw

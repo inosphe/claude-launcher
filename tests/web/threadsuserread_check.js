@@ -123,14 +123,19 @@ const index = (threads, stamp = 's1') => ({
     row('th-b', 's2', { userRead: 4, userUnread: 0 }),
     row('th-c', 's1', { userRead: 0, userUnread: 1 }),
   ];
+  const conversation = [msg(1, 'user', '내 말'), msg(2, 'agent', 'answer'),
+                        msg(3, 'agent', 'and this'), msg(4, 'user', 'mine too')];
+  // The shape the daemon really answers with: the read that marks the thread
+  // moves the cursor to the last message it returned, and says where the
+  // person stood before (`user_read_before`). A later read of the same thread
+  // -- the page's poll -- answers the moved cursor and nothing new to mark.
+  let cursor = 4, before = 1;
   reply = (url) => {
     if (String(url).startsWith('/api/threads/index')) return index(threads);
     return {
-      thread: { ...threads[0], messages: [msg(1, 'user', '내 말'), msg(2, 'agent', 'answer'),
-                                         msg(3, 'agent', 'and this'), msg(4, 'user', 'mine too')],
-                omitted: 0, more: 0 },
-      messages: [msg(1, 'user', '내 말'), msg(2, 'agent', 'answer'),
-                 msg(3, 'agent', 'and this'), msg(4, 'user', 'mine too')],
+      thread: { ...threads[0], user_read: cursor, user_read_before: before, user_unread: 0,
+                messages: conversation, omitted: 0, more: 0 },
+      messages: conversation,
     };
   };
   page.open('tree', 'th-a');
@@ -138,16 +143,28 @@ const index = (threads, stamp = 's1') => ({
 
   const rows = view.byClass('thh-trow');
   const byId = id => rows.find(r => r.dataset.thread === id);
-  assert.ok(byId('th-a').className.includes('thh-unread'), 'a thread with unread messages is marked');
-  assert.ok(!byId('th-b').className.includes('thh-unread'), 'a read thread is not marked');
   assert.ok(byId('th-c').className.includes('thh-unread'), 'one unread message is enough');
-  const badge = byId('th-a').byClass('thh-unreadn')[0];
-  assert.ok(badge && badge.textContent.includes('2'), 'the row says how many are unread');
+  assert.ok(!byId('th-b').className.includes('thh-unread'), 'a read thread is not marked');
+  const badge = byId('th-c').byClass('thh-unreadn')[0];
+  assert.ok(badge && badge.textContent.includes('1'), 'the row says how many are unread');
+  // th-a was opened, so its read answer cleared the row (the reader should not
+  // wait a poll to see the mark go); th-c was not opened and keeps its mark.
+  assert.ok(!byId('th-a').className.includes('thh-unread'), 'opening a thread clears its row');
 
-  const bubbles = view.byClass('thh-msg');
-  const marked = bubbles.filter(b => b.className.includes('thh-unreadmsg')).map(b => Number(b.dataset.seq));
+  let bubbles = view.byClass('thh-msg');
+  let marked = bubbles.filter(b => b.className.includes('thh-unreadmsg')).map(b => Number(b.dataset.seq));
   assert.deepStrictEqual(marked, [2, 3],
-                         'the messages past the stored read position are marked, the person\'s own are not');
+                         'the messages past the position the visit opened at are marked, and the person\'s own are not');
+
+  // A poll reads the same conversation again: its answer carries the moved
+  // cursor, and the marks must stay (the pinned position, not the cursor, is
+  // what they are drawn from).
+  cursor = 5; before = 4;
+  page.open('tree', 'th-a');
+  await tick(); await tick();
+  bubbles = view.byClass('thh-msg');
+  marked = bubbles.filter(b => b.className.includes('thh-unreadmsg')).map(b => Number(b.dataset.seq));
+  assert.deepStrictEqual(marked, [2, 3], 'a poll after the read does not take the marks away');
 
   const asked = calls.length;
   const toggle = view.byClass('thh-unreadonly')[0];
@@ -156,8 +173,8 @@ const index = (threads, stamp = 's1') => ({
   await tick();
   assert.strictEqual(calls.length, asked, 'the filter redraws; it asks the daemon for nothing');
   const after = view.byClass('thh-trow').map(r => r.dataset.thread);
-  assert.deepStrictEqual(after, ['th-a', 'th-c'], 'only the threads with unread messages are drawn');
-  assert.ok(view.textContent.includes('안 읽은 쓰레드 2개'), 'the page says how many it is showing');
+  assert.deepStrictEqual(after, ['th-c'], 'only the threads still holding unread messages are drawn');
+  // The filter stays on for the last case (a store with nothing unread).
 
   // --- nothing unread: the panel says so instead of drawing an empty list.
   // Switching between tree and newest keeps the list the page already has

@@ -1106,6 +1106,33 @@ def test_t16b_the_persons_unread_count_is_the_stored_position(st):
     assert next(t for t in st.index()["threads"] if t["id"] == tid)["user_unread"] == 1
 
 
+def test_t16c_a_marking_read_says_where_the_person_stood(st):
+    """claunch-8aw16.6, from the reviewer's measurement: the answer that marks
+    a thread read carries the cursor already moved, so `seq > user_read` can
+    never mark a message. The answer therefore carries ``user_read_before`` --
+    where the person stood when the read started -- and a read that moved
+    nothing leaves the key out, so a page can tell "nothing marked" from
+    "marked, and this is what was unread". The stamp moves too: the page draws
+    a per-row unread mark, so a read that clears one has to be a change it
+    sees (the reviewer's second measurement)."""
+    opened = st.open(S.USER, "s1", "plan", "first")
+    tid = opened["thread"]["id"]
+    st.post("s1", tid, "the agent answers")
+    st.post(S.USER, tid, "and the person types too")
+
+    was = st.stamp()
+    marked = st.read(tid, mark_read=True)["thread"]
+    assert marked["user_read"] == marked["last_seq"] == 3
+    assert marked["user_read_before"] == 0, "the answer says where the read started"
+    assert st.stamp() != was, "a read the page draws a mark from is a change the page sees"
+
+    # A read with nothing to mark leaves the key out entirely.
+    looked = st.read(tid)["thread"]
+    assert "user_read_before" not in looked
+    # And so does a marking read that had already reached the end.
+    assert "user_read_before" not in st.read(tid, mark_read=True)["thread"]
+
+
 def test_t17_each_read_keeps_the_position_and_the_moment_it_reached(st):
     """claunch-ue1q6.3.1: the timeline closes a thread report when the person's
     reading reaches it, so it needs the moment EACH read reached a position --
