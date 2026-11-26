@@ -125,3 +125,29 @@ def test_page_without_an_idle_signal_says_so(server):
     base, srv = server
     state = ws.State(measure=fake_reading(idle=None))
     assert state.view()["decision"]["input_idle_signal"] is False
+
+
+def test_page_toggles_remote_edit_per_daemon(server):
+    base, _ = server
+    cfg = wc.load()
+    cfg["daemons"]["d1"] = {"remote_edit": False}
+    wc.save(cfg)
+    status, _ = call(base, "/api/daemons/d1", method="PUT", body={"remote_edit": True})
+    assert status == 200
+    assert wc.load()["daemons"]["d1"]["remote_edit"] is True
+    call(base, "/api/daemons/d1", method="PUT", body={"remote_edit": False})
+    assert wc.load()["daemons"]["d1"]["remote_edit"] is False
+
+
+def test_remote_edit_toggle_rejects_bad_input_and_foreign_requests(server):
+    base, _ = server
+    cfg = wc.load()
+    cfg["daemons"]["d1"] = {"remote_edit": False}
+    wc.save(cfg)
+    assert call(base, "/api/daemons/nobody", method="PUT", body={"remote_edit": True})[0] == 422
+    assert call(base, "/api/daemons/d1", method="PUT", body={"remote_edit": "yes"})[0] == 422
+    assert call(base, "/api/daemons/d1", method="PUT", body={"remote_edit": True},
+                headers={"Origin": "http://evil.example"})[0] == 403
+    assert call(base, "/api/daemons/d1", method="PUT", body={"remote_edit": True},
+                headers={"Host": "evil.example"})[0] == 403
+    assert wc.load()["daemons"]["d1"]["remote_edit"] is False

@@ -23,6 +23,9 @@ Rules worth knowing:
 * A platform without an input-idle signal (WSL, headless Linux) is judged on
   CPU and memory alone and the decision says so (``input_idle_signal`` is
   False; claunch-i5bqz d-idle).
+* The worker's own load (``Reading.own_cpu_pct``, ``own_mem_mb``) is left out of
+  the memory and CPU comparison, so a running lease does not make the machine
+  look busy to the next lease. Idle time is unaffected.
 * A lease that is already running is never cancelled by a policy change or a
   failed condition: it runs to its end and only new leases are refused
   (``Decision.running_leases == "finish"``).
@@ -86,6 +89,11 @@ class Reading:
     mem_available_mb: float
     idle_seconds: Optional[float] = None
     cpus: Optional[int] = None
+    #: Load the worker's own running leases cause. The workstation CPU and
+    #: memory thresholds are judged without it, so one running lease does not
+    #: block the next one inside the budget. The process work supplies it.
+    own_cpu_pct: float = 0.0
+    own_mem_mb: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -142,13 +150,14 @@ def evaluate(policy: Policy, reading: Reading, *, active_workers: int = 0) -> De
             f"input {reading.idle_seconds:.0f}s ago, needs {policy.min_idle_seconds:.0f}s idle",
             signal,
         )
-    if reading.mem_available_mb < policy.min_free_memory_mb:
+    mem_free = reading.mem_available_mb + max(0.0, reading.own_mem_mb)
+    if mem_free < policy.min_free_memory_mb:
         return Decision(
             False, "low_memory",
-            f"{reading.mem_available_mb:.0f} MB free, needs {policy.min_free_memory_mb:.0f} MB",
+            f"{mem_free:.0f} MB free, needs {policy.min_free_memory_mb:.0f} MB",
             signal,
         )
-    free_cpu = 100.0 - reading.cpu_pct
+    free_cpu = 100.0 - max(0.0, reading.cpu_pct - max(0.0, reading.own_cpu_pct))
     if free_cpu < policy.min_free_cpu_pct:
         return Decision(
             False, "low_cpu",

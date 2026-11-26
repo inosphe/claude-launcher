@@ -90,3 +90,28 @@ def test_a_full_budget_blocks_new_leases_in_every_mode():
 def test_defaults_match_the_issue():
     p = Policy()
     assert (p.mode, p.min_free_cpu_pct) == ("workstation", 70)
+
+
+def test_own_load_is_left_out_of_the_cpu_and_memory_thresholds():
+    # One running lease uses 60% CPU and 6000 MB; the rest of the machine is quiet.
+    own_only = Reading(cpu_pct=60, mem_available_mb=1000, idle_seconds=900, cpus=8,
+                       own_cpu_pct=60, own_mem_mb=6000)
+    assert evaluate(Policy(), own_only, active_workers=1).accept
+    # Without the own-load fields the same machine reading is refused.
+    plain = Reading(cpu_pct=60, mem_available_mb=1000, idle_seconds=900, cpus=8)
+    assert evaluate(Policy(), plain, active_workers=1).code == "low_memory"
+
+
+def test_load_of_other_processes_is_still_refused_with_own_load_present():
+    other_cpu = Reading(cpu_pct=90, mem_available_mb=16000, idle_seconds=900, cpus=8,
+                        own_cpu_pct=20, own_mem_mb=0)
+    assert evaluate(Policy(), other_cpu).code == "low_cpu"
+    other_mem = Reading(cpu_pct=10, mem_available_mb=1000, idle_seconds=900, cpus=8,
+                        own_cpu_pct=0, own_mem_mb=2000)
+    assert evaluate(Policy(), other_mem).code == "low_memory"
+
+
+def test_own_load_does_not_change_idle_or_dedicated_or_budget():
+    not_idle = Reading(cpu_pct=0, mem_available_mb=16000, idle_seconds=5, cpus=8, own_cpu_pct=50)
+    assert evaluate(Policy(), not_idle).code == "not_idle"
+    assert evaluate(Policy(budget=Budget(total=1)), IDLE, active_workers=1).code == "budget_full"

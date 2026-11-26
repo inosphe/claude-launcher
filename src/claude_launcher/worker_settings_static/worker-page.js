@@ -34,9 +34,25 @@
     if (!names.length) { var li0 = document.createElement("li"); li0.textContent = "None connected."; ul.appendChild(li0); }
     names.forEach(function (n) {
       var li = document.createElement("li");
-      li.textContent = n + " (remote editing " + (cfg.daemons[n].remote_edit ? "allowed" : "off") + ")";
+      var box = document.createElement("input"); box.type = "checkbox"; box.className = "daemon-edit";
+      box.dataset.daemon = n; box.checked = !!cfg.daemons[n].remote_edit;
+      box.addEventListener("change", function () { setEdit(n, box); });
+      var lab = document.createElement("label");
+      lab.appendChild(box); lab.appendChild(document.createTextNode(" " + n + ": allow remote editing"));
+      li.appendChild(lab);
       ul.appendChild(li);
     });
+  }
+
+  function setEdit(name, box) {
+    var want = box.checked;
+    fetch("/api/daemons/" + encodeURIComponent(name), { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ remote_edit: want }) })
+      .then(function (r) { return r.json(); })
+      .then(function (res) {
+        if (res.ok) { setText($("message"), "Remote editing " + (want ? "allowed" : "turned off") + " for " + name + ".", "good"); }
+        else { box.checked = !want; setText($("message"), res.errors.join("; "), "bad"); }
+      })
+      .catch(function (e) { box.checked = !want; setText($("message"), "Save failed: " + e, "bad"); });
   }
 
   function load() {

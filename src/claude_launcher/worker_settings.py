@@ -13,6 +13,7 @@ site cannot reach it through DNS rebinding) and rejects a cross-origin write.
 from __future__ import annotations
 
 import json
+import urllib.parse
 import mimetypes
 import sys
 import threading
@@ -88,6 +89,17 @@ class State:
             "modes": list(wp.MODES),
         }
 
+    def set_daemon_edit(self, name: str, allowed: Any) -> Dict[str, Any]:
+        if not isinstance(allowed, bool):
+            return {"ok": False, "errors": ["remote_edit must be true or false"]}
+        cfg = wc.load(self.file)
+        try:
+            new = wc.set_remote_edit(cfg, name, allowed)
+        except KeyError:
+            return {"ok": False, "errors": [f"unknown daemon {name!r}"]}
+        wc.save(new, self.file)
+        return {"ok": True}
+
     def change(self, values: Any) -> Dict[str, Any]:
         cfg = wc.load(self.file)
         new, errors = wc.apply_local_change(cfg, values)
@@ -156,7 +168,11 @@ def make_handler(state: State):
         def do_PUT(self) -> None:
             if not self._guard():
                 return
-            if self.path.split("?", 1)[0] != "/api/config":
+            route = self.path.split("?", 1)[0]
+            daemon = None
+            if route.startswith("/api/daemons/"):
+                daemon = urllib.parse.unquote(route[len("/api/daemons/"):])
+            elif route != "/api/config":
                 self._json(404, {"ok": False, "errors": ["not found"]})
                 return
             origin = self.headers.get("Origin")
@@ -177,6 +193,11 @@ def make_handler(state: State):
                 values = json.loads(self.rfile.read(length))
             except ValueError:
                 self._json(400, {"ok": False, "errors": ["body is not valid JSON"]})
+                return
+            if daemon is not None:
+                allowed = values.get("remote_edit") if isinstance(values, dict) else None
+                result = state.set_daemon_edit(daemon, allowed)
+                self._json(200 if result["ok"] else 422, result)
                 return
             try:
                 result = state.change(values)
