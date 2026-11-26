@@ -1489,8 +1489,207 @@ function ThreadsPaneModule(deps) {
     });
   }
 
+  /* ---- References inside the panel (claunch-8aw16.7) ----
+     A `th-…` or `m-…` reference in a message body is drawn by the page's
+     markdown renderer as a link to the all-threads page. Inside this pane
+     that destination is wrong: the reader is in one session's conversation,
+     and the click took them off it. The two cases the issue names are handled
+     here:
+       same session  the pane opens that thread, and for `m-…` scrolls to the
+                     message, without leaving the page;
+       other session a floating window over the pane shows the thread, and
+                     its 확대 button goes to the all-threads page with the
+                     project in the address (`?project=…`).
+     A click the pane cannot place (no host, an unreadable read) keeps the
+     link's own navigation -- the page it named is still reachable. */
+  const THREAD_HREF = /^#\/threads\/tree\/([^/?#]+)(?:\/([^/?#]+))?/;
+  let floatWin = null;                 // {tid, mid, loading, error, thread, messages, session, project}
+  const projectOf = new Map();         // session -> project, for this page's lifetime
+
+  /* The thread and message a link names, from its `#/threads/tree/…` href. */
+  function threadHrefTarget(a) {
+    const href = a && typeof a.getAttribute === "function" ? a.getAttribute("href") || "" : "";
+    const m = THREAD_HREF.exec(href);
+    if (!m) return null;
+    let tid = m[1];
+    let mid = m[2] || "";
+    try { tid = decodeURIComponent(tid); } catch { /* the id as written */ }
+    try { if (mid) mid = decodeURIComponent(mid); } catch { /* as written */ }
+    return {tid, mid};
+  }
+
+  /* Follow a reference the panel drew: same session in place, else floating. */
+  async function followThreadLink(tid, mid) {
+    if (!host || !tid) return;
+    if (ownThread(tid)) {
+      if (mid) await jumpToMessage(tid, mid);
+      else select(tid);
+      return;
+    }
+    openThreadFloat(tid, mid);
+  }
+
+  function ownThread(tid) {
+    return allThreads(list).some((t) => t && t.id === tid);
+  }
+
+  /* Show `tid` and scroll to `mid` (the same walk jumpToAsk makes: the
+     conversation is read from its end, so an older message is not drawn
+     until its page is read). */
+  async function jumpToMessage(tid, mid) {
+    if (!host || !tid || !mid) return;
+    composing = false;
+    quotedFrom = null;
+    missing = "";
+    current = tid;
+    convo = cachedConvo(tid);
+    seenJump = null;
+    jumpTo = {tid, mid, seq: 0};
+    drawn.main = "";
+    render();
+    await load();
+    const target = jumpTo;
+    if (!target || target.tid !== tid) return;
+    for (let i = 0; i < 20; i++) {
+      if (!convo || convo.id !== tid) break;
+      if (convo.messages.some((m) => m.id === mid)) break;
+      if (!convo.older) break;
+      const got = await loadOlder();
+      if (!got) break;
+      drawn.main = "";
+      render();
+    }
+    if (jumpTo !== target) return;
+    jumpTo = null;
+    render();
+    const hit = bubbleAt(0, mid);
+    if (!hit) return;
+    if (typeof hit.scrollIntoView === "function") hit.scrollIntoView({block: "center"});
+    hit.classList.add("th-jump-hit");
+    if (typeof setTimeout === "function") setTimeout(() => hit.classList.remove("th-jump-hit"), 1800);
+  }
+
+  /* The all-threads page for a thread (and message), with the project the
+     thread's session is filed under. */
+  function expandHref(tid, mid, project) {
+    let href = "#/threads/tree/" + encodeURIComponent(tid);
+    if (mid) href += "/" + encodeURIComponent(mid);
+    return href + "?project=" + encodeURIComponent(project || "default");
+  }
+
+  /* The project a session is filed under -- the address the expanded page
+     carries. Asked once per session; a read that fails leaves "default",
+     which is how the daemon spells a record that never named one. */
+  async function sessionProject(session) {
+    if (!session) return "default";
+    if (projectOf.has(session)) return projectOf.get(session);
+    let project = "default";
+    try {
+      const resp = await api("/api/sessions");
+      const doc = await resp.json().catch(() => ({}));
+      const rows = Array.isArray(doc) ? doc : (doc && doc.sessions) || [];
+      const rec = rows.find((r) => r && (r.name === session || r.session === session));
+      project = String((rec && rec.project) || "").trim() || "default";
+    } catch { /* the page still opens without it */ }
+    projectOf.set(session, project);
+    return project;
+  }
+
+  /* Another session's thread, in a window over the pane rather than a route:
+     the reader keeps the conversation they were in. */
+  async function openThreadFloat(tid, mid) {
+    floatWin = {tid, mid, loading: true, error: "", thread: null, messages: [], session: "", project: ""};
+    drawFloat();
+    let doc = null;
+    try {
+      const resp = await api(`/api/threads/${encodeURIComponent(tid)}?limit=40`);
+      doc = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw Error(doc.error || `HTTP ${resp.status}`);
+    } catch (e) {
+      if (!floatWin || floatWin.tid !== tid) return;
+      floatWin.loading = false;
+      floatWin.error = (e && e.message) || String(e);
+      drawFloat();
+      return;
+    }
+    if (!floatWin || floatWin.tid !== tid) return;
+    const thread = (doc && doc.thread) || null;
+    const session = (thread && thread.session) || "";
+    // A closed thread of this session is not in the list, so the read is what
+    // says it was ours: it belongs in the pane, not in a window over it.
+    if (session && session === name) {
+      closeFloat();
+      if (mid) await jumpToMessage(tid, mid);
+      else select(tid);
+      return;
+    }
+    floatWin.loading = false;
+    floatWin.thread = thread;
+    floatWin.messages = (doc && doc.messages) || [];
+    floatWin.session = session;
+    floatWin.project = await sessionProject(session);
+    drawFloat();
+  }
+
+  function closeFloat() {
+    floatWin = null;
+    drawFloat();
+  }
+
+  /* Draw (or take down) the floating window. It hangs off `host`, beside the
+     `.th-pane` the rest of the drawing owns, so a poll's redraw of the
+     conversation never takes it with it. */
+  function drawFloat() {
+    if (!host) return;
+    let box = host.querySelector(".th-float");
+    if (!floatWin) {
+      if (box) box.remove();
+      return;
+    }
+    if (!box) {
+      box = node("div", "th-float");
+      if (box.setAttribute) box.setAttribute("role", "dialog");
+      // The window hangs over the pane it was opened from: a host that is not
+      // already a positioning context gets one, so the window belongs to the
+      // pane's box and not to the page's corner.
+      if (host.style && !host.style.position) host.style.position = "relative";
+      host.append(box);
+    }
+    const w = floatWin;
+    const thread = w.thread;
+    const head = node("div", "th-float-head");
+    head.append(node("span", "th-float-title",
+                     (thread && thread.title) || ("쓰레드 " + w.tid)));
+    if (w.session) head.append(node("span", "th-float-session", w.session));
+    const grow = node("a", "th-float-expand", "확대");
+    grow.href = expandHref(w.tid, w.mid, w.project || "default");
+    grow.title = "이 쓰레드를 전체 쓰레드 페이지에서 엽니다";
+    const shut = node("button", "term-btn th-float-close", "닫기");
+    shut.type = "button";
+    shut.addEventListener("click", closeFloat);
+    head.append(grow, shut);
+    const body = node("div", "th-float-body");
+    if (w.loading) body.append(node("p", "wf-note", "불러오는 중…"));
+    else if (w.error) body.append(node("p", "wf-warning", w.error));
+    else if (!w.messages.length) body.append(node("p", "wf-note", "메시지가 없습니다."));
+    else {
+      for (const m of w.messages) {
+        const row = node("div", "th-msg th-float-msg");
+        if (m.id && row.setAttribute) row.setAttribute("data-mid", m.id);
+        if (w.mid && m.id === w.mid) row.classList.add("th-jump-hit");
+        const meta = node("div", "th-msg-meta");
+        meta.append(node("span", "th-msg-who", speaker(m, w.session)),
+                    node("span", "th-msg-at", stamp(m.at)));
+        row.append(meta, bodyOf(m.body, w.tid));
+        body.append(row);
+      }
+    }
+    box.replaceChildren(head, body);
+  }
+
   /* A message body: markdown for both authors when the renderer is on the
-     page, plain text otherwise. */
+     page, plain text otherwise. A `th-…`/`m-…` link the renderer drew is
+     followed by the pane (above) instead of the browser. */
   function bodyOf(text, thread) {
     const body = node("div", "th-msg-body");
     if (typeof globalThis.mdInto === "function") {
@@ -1499,6 +1698,15 @@ function ThreadsPaneModule(deps) {
     } else {
       body.classList.add("plain");
       body.textContent = text;
+    }
+    if (typeof body.addEventListener === "function") {
+      body.addEventListener("click", (e) => {
+        const a = e && e.target && e.target.closest ? e.target.closest("a[href]") : null;
+        const target = a ? threadHrefTarget(a) : null;
+        if (!target) return;
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        followThreadLink(target.tid, target.mid);
+      });
     }
     return body;
   }
@@ -1632,6 +1840,12 @@ function ThreadsPaneModule(deps) {
       const go = node("a", "th-quote-go", "원문 쓰레드");
       go.href = "#/threads/tree/" + encodeURIComponent(q.thread);
       go.title = "이 메시지가 있는 쓰레드로 이동";
+      // The same rule as a reference in a message body (claunch-8aw16.7):
+      // this session's thread opens here, another session's floats over it.
+      go.addEventListener("click", (e) => {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        followThreadLink(q.thread, "");
+      });
       box.append(go);
     }
     return box;
@@ -3233,6 +3447,7 @@ function ThreadsPaneModule(deps) {
     sideMode = "threads";
     jumpTo = null;
     seenJump = null;
+    floatWin = null;          // a window over the pane goes with the pane
     forkCap = null;
     forkOn = false;
     forkOwner = "copy";

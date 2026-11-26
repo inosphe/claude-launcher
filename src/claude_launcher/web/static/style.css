@@ -12466,6 +12466,23 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
   color: #9da5b0; font-size: 10px; cursor: pointer; flex: 0 0 auto; white-space: nowrap;
   text-decoration: none; }
 .th-quote-go:hover { border-color: #58a6ff; color: #58a6ff; }
+/* Another session's thread, opened from a reference in this pane
+   (claunch-8aw16.7): a window over the conversation rather than a route, so
+   the reader keeps the thread they were in. Its 확대 button leaves for the
+   all-threads page with the project in the address. */
+.th-float { position: absolute; z-index: 24; top: 10px; right: 10px; width: min(420px, calc(100% - 20px));
+  max-height: calc(100% - 20px); display: flex; flex-direction: column; min-height: 0;
+  border: 1px solid #30363d; border-radius: 8px; background: #0d1117;
+  box-shadow: 0 8px 24px rgba(1, 4, 9, 0.7); }
+.th-float-head { display: flex; gap: 8px; align-items: baseline; padding: 6px 8px;
+  border-bottom: 1px solid #21262d; font-size: 12px; }
+.th-float-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  flex: 1 1 auto; min-width: 0; }
+.th-float-session { color: #7d8590; font-family: ui-monospace, monospace; flex: 0 0 auto; }
+.th-float-expand { padding: 0 6px; border: 1px solid #30363d; border-radius: 8px; color: #9da5b0;
+  font-size: 10px; text-decoration: none; flex: 0 0 auto; white-space: nowrap; }
+.th-float-expand:hover { border-color: #58a6ff; color: #58a6ff; }
+.th-float-body { overflow: auto; padding: 6px 8px; min-height: 0; }
 /* The message a thread was STARTED from (claunch-vkkmp.1.1.1): the same box
    a reply draws, marked as the thread's origin and sitting above the
    conversation rather than inside a bubble. */
