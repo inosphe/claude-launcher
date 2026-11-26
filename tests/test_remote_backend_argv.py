@@ -372,8 +372,13 @@ def test_the_family_pane_reads_both_ends(tmp_path, monkeypatch):
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("argv", [
     ["search", "q", "--all", "--limit", "5"],
-    ["comments", "sz-1"],
+    # ``comments <id>`` is carried since claunch-6hhbz.3 (the host answers it
+    # from its CLI); several ids or a flag still have no remote form.
+    ["comments", "sz-1", "sz-2"],
+    ["comments", "sz-1", "--limit", "5"],
     ["dep", "list", "sz-1", "--direction", "sideways"],
+    ["dep", "add", "sz-1"],
+    ["dep", "add", "sz-1", "sz-2", "--weight", "3"],
 ])
 def test_what_bd_serve_cannot_answer_stays_refused(argv):
     backend, host = _backend()

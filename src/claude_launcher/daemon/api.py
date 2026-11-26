@@ -68,6 +68,7 @@ from .. import worktree as worktree_mod
 from .. import wsl_reg_stub
 from . import actors, beads as beads_mod, channel, clipboard, connections, delivery_strategy
 from . import beads_views
+from . import board_dump
 from . import bd_serve
 from . import p2p
 from . import ledger_push
@@ -1967,6 +1968,10 @@ def build_app(
     r.add_get("/api/beads/settings", h_beads_settings)
     r.add_put("/api/beads/settings/{board}", h_beads_settings_set)
     r.add_post("/api/beads/settings/{board}/init", h_beads_settings_init)
+    # The client→server dump (claunch-6hhbz.3): the Workspaces page's
+    # 「Dump local → <host>」 on a board declared remote. preview reads only.
+    r.add_post("/api/beads/dump/{board}/preview", h_beads_dump_preview)
+    r.add_post("/api/beads/dump/{board}/apply", h_beads_dump_apply)
     # The Settings ▸ Beads tab's one read model (claunch-6hhbz.2 step A): a
     # board per row with its transport, host, the bd serve settings this
     # daemon runs under, and the relay gates. Assembled so the tab draws from
@@ -22691,6 +22696,93 @@ async def h_beads_settings_init(request: web.Request) -> web.Response:
         _beads_views_changed(request.app)
     result.pop("state", None)
     return json_response({"board": await _beads_board_row(request, name), **result})
+
+
+async def _beads_dump_root(request: web.Request, name: str):
+    """``(row, root)`` for a board the dump can run on, or an error response.
+
+    The dump reads this machine's LOCAL copy of a board that is DECLARED
+    REMOTE here, so both halves are required: a local board has no server to
+    dump into, and a remote declaration with no local workspace
+    (``unresolved``) has no local copy to read.
+    """
+    row = await _beads_board_row(request, name)
+    if row is None:
+        return None, json_error(404, f"no board named {name!r}")
+    if row.get("transport") != "remote" or not row.get("host"):
+        return None, json_error(
+            409, f"board {name!r} is not declared remote on this daemon "
+                 f"(beads.remote.{name}) — there is no host to dump into")
+    if not row.get("root") or row.get("unresolved"):
+        return None, json_error(
+            409, f"board {name!r} has no local copy on this machine to dump")
+    return row, Path(row["root"])
+
+
+async def h_beads_dump_preview(request: web.Request) -> web.Response:
+    """Classify every local issue of a remote-declared board against the host.
+
+    The dry run, and the only thing the page shows before the user acts:
+    nothing is written. Answers :func:`board_dump.preview`'s document plus
+    the board and its host. 404 no such board, 409 the board is not one the
+    dump runs on, 503 a board that cannot be read (no ``bd``, no relay link).
+    """
+    name = request.match_info["board"]
+    row, root = await _beads_dump_root(request, name)
+    if row is None:
+        return root
+    board = request.app["beads"]
+    try:
+        doc = await board_dump.preview(board, root)
+    except beads_mod.BeadsUnavailable as exc:
+        return json_error(503, str(exc))
+    except BeadsError as exc:
+        return json_error(409, str(exc))
+    return json_response({"board": name, "host": row["host"], **doc})
+
+
+async def h_beads_dump_apply(request: web.Request) -> web.Response:
+    """Write the dump the user chose.
+
+    Body: ``choices`` (``{id: "client"|"server"}`` for conflicts),
+    ``revisions`` (``{id: <server revision the preview showed>}``) and
+    ``force`` (the protected conflicts the user picked ``client`` for one by
+    one). The boards are read again here, and an issue whose server revision
+    moved since the preview is skipped for that issue. A per-issue failure is
+    a row in ``results``, not an error status: the answer is 200 whenever the
+    dump ran, and ``tally`` says how many failed.
+    """
+    name = request.match_info["board"]
+    row, root = await _beads_dump_root(request, name)
+    if row is None:
+        return root
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 -- a malformed body is a 400
+        return json_error(400, "body must be a JSON object")
+    if not isinstance(body, dict):
+        return json_error(400, "body must be a JSON object")
+    choices = body.get("choices") or {}
+    revisions = body.get("revisions") or {}
+    force = body.get("force") or []
+    if (not isinstance(choices, dict) or not isinstance(revisions, dict)
+            or not isinstance(force, list)):
+        return json_error(400, "choices and revisions are objects, force a list")
+    bad = sorted(k for k, v in choices.items() if v not in ("client", "server"))
+    if bad:
+        return json_error(400, f"a choice is 'client' or 'server' ({bad[0]})")
+    board = request.app["beads"]
+    try:
+        doc = await board_dump.apply(
+            board, root, {str(k): v for k, v in choices.items()},
+            {str(k): str(v) for k, v in revisions.items()},
+            [str(x) for x in force])
+    except beads_mod.BeadsUnavailable as exc:
+        return json_error(503, str(exc))
+    except BeadsError as exc:
+        return json_error(409, str(exc))
+    _beads_views_changed(request.app)
+    return json_response({"board": name, "host": row["host"], **doc})
 
 
 async def h_beads_create(request: web.Request) -> web.Response:

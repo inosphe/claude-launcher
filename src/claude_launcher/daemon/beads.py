@@ -2051,9 +2051,10 @@ class RemoteBackend:
     ``issues:list``, ``sort`` accepts ``created``/``priority`` and refuses
     ``updated_at``, and a write is a ``PATCH`` carrying a ``patch`` object
     rather than the flags ``br`` spells. :meth:`_operation` and :meth:`run`
-    reconcile the shapes claunch calls (claunch-6hhbz.1); what is still
-    unmapped -- ``search``, ``comments <id>``, a flag outside a verb's set --
-    raises :class:`RemoteUnsupported`.
+    reconcile the shapes claunch calls (claunch-6hhbz.1); ``comments <id>``
+    is answered by the board host's own CLI (``comments.list``,
+    claunch-6hhbz.3); what is still unmapped -- ``search``, a flag outside a
+    verb's set -- raises :class:`RemoteUnsupported`.
 
     **What a failure means.** :meth:`available` keeps the ``bool`` signature
     twelve call sites depend on, and :meth:`unavailable_reason` carries the
@@ -2132,6 +2133,13 @@ class RemoteBackend:
             doc = await self._list_local_order(rest)
         elif head == "dep" and rest[:1] == ["list"]:
             doc = await self._dep_list(rest[1:])
+        elif head == "comments" and rest[:1] != ["add"]:
+            # ``bd comments <id> --json`` prints a bare list; the relay
+            # answers ``{"items": [...]}``. Handed back as the list, so the
+            # readers parse a remote board's comments the way they parse a
+            # local one's.
+            op, payload = self._operation(argv)
+            doc = _envelope_rows(await self._call(op, payload))
         else:
             op, payload = self._operation(argv)
             doc = await self._call(op, payload)
@@ -2323,15 +2331,37 @@ class RemoteBackend:
             raise self._refuse(cleaned, "bd serve's issues:query takes an "
                                "equality expression, not a substring")
         if head == "comments":
-            raise self._refuse(cleaned, "bd serve has no comment read route "
-                               "(GET issues/<id> answers comments_omitted)")
+            # bd serve has no comment read route (GET issues/<id> answers
+            # comments_omitted); the board host answers this one from its own
+            # CLI instead (beads_relay.CLI_OPERATIONS, claunch-6hhbz.3).
+            if len(rest) != 1 or rest[0].startswith("-"):
+                raise self._refuse(cleaned, "comments reads exactly one id "
+                                   "and no flags")
+            return "comments.list", {"id": rest[0]}
+        if head == "dep" and rest[:1] == ["add"]:
+            flags, pos = _flags(rest[1:], _DEP_ADD_FLAGS, self, cleaned)
+            if len(pos) != 2:
+                raise self._refuse(cleaned, "dep add takes an issue and the "
+                                   "issue it depends on")
+            # bd serve takes an EDGES ARRAY of {issue_id, depends_on_id,
+            # type}; the flat {issue, depends_on} pair is a 400
+            # (beads_relay.WRITE_OPERATIONS). ``blocks`` is bd's own default.
+            return "dep.add", {"edges": [{
+                "issue_id": pos[0], "depends_on_id": pos[1],
+                "type": flags.get("--type") or "blocks",
+            }]}
         raise self._refuse(cleaned, "no bd serve operation is mapped for it")
 
     def _create_payload(self, rest: List[str], words: List[str]) -> dict:
         flags, pos = _flags(rest, _CREATE_FLAGS, self, words)
-        if len(pos) != 1:
+        # The title is a positional or ``--title=`` -- the flag form is what
+        # carries a title that starts with a dash, which ``_flags`` would
+        # otherwise read as a flag. Exactly one of the two.
+        titles = pos + ([flags["--title"]] if flags.get("--title") is not None
+                        else [])
+        if len(titles) != 1:
             raise self._refuse(words, "create takes exactly one title")
-        payload: dict = {"title": pos[0]}
+        payload: dict = {"title": titles[0]}
         # bd serve refuses a create without a type ("invalid issue type: ",
         # measured); the bd CLI's own default is ``task``.
         payload["issue_type"] = flags.get("--type") or "task"
@@ -2339,9 +2369,14 @@ class RemoteBackend:
             payload["priority"] = _int_or_refuse(flags["--priority"], self, words)
         if flags.get("--labels"):
             payload["labels"] = [x for x in flags["--labels"].split(",") if x]
+        # ``--id`` keeps the issue's own id (claunch-6hhbz.3's dump creates
+        # the server copy of a client issue under the same id). bd serve
+        # refuses an id outside the board's prefix (400 "send
+        # force_id_prefix", measured on 1.3.4), and that flag is not carried.
         for flag, field in (("--description", "description"),
                             ("--status", "status"), ("--parent", "parent_id"),
-                            ("--assignee", "assignee")):
+                            ("--assignee", "assignee"), ("--id", "id"),
+                            ("--notes", "notes")):
             if flags.get(flag) is not None:
                 payload[field] = flags[flag]
         return payload
@@ -2351,9 +2386,12 @@ class RemoteBackend:
         if len(pos) != 1:
             raise self._refuse(words, "update takes exactly one id")
         patch: dict = {}
+        # ``--type`` is ``patch.issue_type`` (bd serve's UpdateIssueRequest
+        # names it so; ``type`` is an unknown member, both measured on 1.3.4).
         for flag, field in (("--assignee", "assignee"), ("--status", "status"),
                             ("--description", "description"),
-                            ("--title", "title"), ("--notes", "notes")):
+                            ("--title", "title"), ("--notes", "notes"),
+                            ("--type", "issue_type")):
             if flags.get(flag) is not None:
                 patch[field] = flags[flag]
         if flags.get("--priority") is not None:
@@ -2499,12 +2537,14 @@ CAPS_TTL = 60.0
 #: the answer would say so.
 _COUNT_FLAGS = ("--status", "--priority", "--assignee")
 _CREATE_FLAGS = ("--type", "--priority", "--labels", "--description",
-                 "--status", "--parent", "--assignee")
+                 "--status", "--parent", "--assignee", "--id", "--title",
+                 "--notes")
 _UPDATE_FLAGS = ("--assignee", "--status", "--description", "--title",
                  "--notes", "--priority", "--add-label", "--remove-label",
-                 "--force")
+                 "--force", "--type")
 _CLOSE_FLAGS = ("--reason", "--force")
 _DEP_LIST_FLAGS = ("--direction", "--type")
+_DEP_ADD_FLAGS = ("--type",)
 #: The flags that take no value.
 _BARE_FLAGS = frozenset({"--force"})
 
@@ -3483,6 +3523,58 @@ class Board:
                 return json.loads(text[start:])
             except ValueError:
                 return None
+
+    async def br_local(self, root: Path, args: List[str]):
+        """READ the copy of ``root``'s board that lives on THIS machine.
+
+        :meth:`br` sends every call for a board declared remote
+        (``beads.remote.<board>``) to the host that owns it, and that is
+        right for everything except the one reader that wants the other copy:
+        the client→server dump (claunch-6hhbz.3) reads what this machine
+        managed locally BEFORE the board was declared remote, and that is the
+        local database :func:`beads_db.workspace_ref` still names.
+
+        Reads only. The dump leaves the local board as it is (user decision,
+        claunch-6hhbz.3 m-8cc1856c), and a write through this door would be a
+        second way to change a board the settings say lives elsewhere. The
+        call policy is checked here as in :meth:`br` -- one table for both
+        doors.
+        """
+        if not args or not _reads_only(args):
+            raise call_policy_refusal(
+                f"{' '.join(args[:2])!r}: the local copy of a board is read "
+                f"here, never written")
+        refused = call_policy_reason(args, self._backend.transport)
+        if refused is not None:
+            raise call_policy_refusal(refused)
+        if not self._backend.available():
+            raise BeadsUnavailable(
+                f"'{cli_beads.BINARY}' is not installed on the daemon machine")
+        ref = self.ref_for(root)
+        if ref is None or not await self._backend.exists(ref):
+            raise BeadsUnavailable(
+                f"no local copy of {root.name!r}'s board on this machine")
+        commands = cli_beads.plan(
+            list(args) + (["--json"] if "--json" not in args else []),
+            Path(ref.root), None, db_exists=True, jsonl_exists=False,
+            db=ref.db,
+        )
+        out = ""
+        for cmd in commands:
+            code, out, err = await self._backend.run(cmd, str(root))
+            if code != 0:
+                raise cli_beads.BeadsError(
+                    f"{Path(cmd[0]).name} {' '.join(cmd[3:])[:80]} failed "
+                    f"({code}): {(err or out).strip()}")
+        text = out.strip()
+        if not text:
+            return None
+        try:
+            return json.loads(text)
+        except ValueError:
+            start = min((p for p in (text.find("{"), text.find("["))
+                         if p >= 0), default=-1)
+            return json.loads(text[start:]) if start >= 0 else None
 
     async def _run_planned(
         self, ref: beads_db.BoardRef, root: Path, args: List[str],

@@ -52195,7 +52195,278 @@ function beadsBoardSettingsRow(b) {
   const problem = el("p", "error beads-board-row-problem",
     current === undefined ? "" : beadsBoardPathProblem(current));
   row.appendChild(problem);
+  // claunch-6hhbz.3: a board declared remote here may still have the local
+  // copy this machine managed before the switch. The dump carries it over.
+  if (boardDumpEligible(b)) row.appendChild(boardDumpBlock(b));
   return row;
+}
+
+/* ------------------------------------------------------------------ */
+/* Client → server board dump (claunch-6hhbz.3)                        */
+/* ------------------------------------------------------------------ */
+/* Preview (a dry run, nothing written) → conflicts side by side → a choice
+   per conflict, or 「모두 use client」 / 「모두 use server」 → run → summary.
+   State is kept per board name here, not in the DOM: the Workspaces page
+   redraws on every poll, and a choice that lived only in a radio button
+   would be lost on the next tick.
+
+   A PROTECTED conflict (the server copy is in_progress under someone) is
+   never set by the bulk 「모두 use client」: picking client for it is what
+   puts its id in `force`, and the daemon skips a protected client choice
+   that is not in `force` (board_dump.apply). */
+const boardDumpState = {};   // board -> {phase, preview, choices, force, result, error}
+
+function boardDumpEligible(b) {
+  return !!(b && b.transport === "remote" && b.host && b.root && !b.unresolved);
+}
+
+function boardDumpOf(name) {
+  if (!boardDumpState[name]) {
+    boardDumpState[name] = { phase: "idle", preview: null, choices: {},
+                             force: {}, result: null, error: "" };
+  }
+  return boardDumpState[name];
+}
+
+function boardDumpConflicts(st) {
+  return ((st.preview && st.preview.items) || [])
+    .filter((it) => it.kind === "conflict");
+}
+
+/* 「모두 use client」: every conflict but the protected ones, which keep
+   whatever the user picked for them one by one. */
+function boardDumpBulk(st, side) {
+  for (const it of boardDumpConflicts(st)) {
+    if (side === "client" && it.protected) continue;
+    st.choices[it.id] = side;
+    if (side === "server") delete st.force[it.id];
+  }
+}
+
+/* One row's own pick. A protected row picked client here is the one place
+   `force` is set. */
+function boardDumpPick(st, it, side) {
+  st.choices[it.id] = side;
+  if (it.protected && side === "client") st.force[it.id] = true;
+  else delete st.force[it.id];
+}
+
+/* The apply body, from the state. Pure, so the harness reads it. */
+function boardDumpBody(st) {
+  const revisions = {};
+  for (const it of boardDumpConflicts(st)) {
+    if (it.revision) revisions[it.id] = it.revision;
+  }
+  return {
+    choices: { ...st.choices },
+    revisions,
+    force: Object.keys(st.force).filter((id) => st.force[id]),
+  };
+}
+
+async function boardDumpCall(b, step, body) {
+  const resp = await api(
+    `/api/beads/dump/${encodeURIComponent(b.board)}/${step}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  return data;
+}
+
+async function boardDumpPreview(b) {
+  const st = boardDumpOf(b.board);
+  st.phase = "loading"; st.error = ""; st.result = null;
+  renderWorkspaces();
+  try {
+    st.preview = await boardDumpCall(b, "preview");
+    st.choices = {}; st.force = {};
+    st.phase = "preview";
+  } catch (err) {
+    st.error = String(err && err.message || err);
+    st.phase = "idle";
+  }
+  renderWorkspaces();
+}
+
+async function boardDumpApply(b) {
+  const st = boardDumpOf(b.board);
+  const c = (st.preview && st.preview.counts) || {};
+  const conflicts = boardDumpConflicts(st);
+  const chosen = conflicts.filter((it) => st.choices[it.id]).length;
+  const msg = `Dump ${b.board} to ${b.host}?\n` +
+    `create ${c.missing || 0}, merge comments/edges on ${c.same || 0} same, ` +
+    `conflicts chosen ${chosen} of ${conflicts.length}` +
+    (conflicts.length - chosen ? " (the rest are skipped)" : "") +
+    ".\nNothing is deleted on either board.";
+  if (!window.confirm(msg)) return;
+  st.phase = "applying"; st.error = "";
+  renderWorkspaces();
+  try {
+    st.result = await boardDumpCall(b, "apply", boardDumpBody(st));
+    st.phase = "done";
+  } catch (err) {
+    st.error = String(err && err.message || err);
+    st.phase = "preview";
+  }
+  renderWorkspaces();
+}
+
+function boardDumpValue(v) {
+  if (Array.isArray(v)) return v.length ? v.join(", ") : "—";
+  if (v === null || v === undefined || v === "") return "—";
+  return String(v);
+}
+
+function boardDumpConflictRow(b, st, it) {
+  const box = el("div", "board-dump-conflict");
+  box.dataset.issue = it.id;
+  const head = el("div", "board-dump-conflict-head");
+  head.appendChild(el("span", "mono", it.id));
+  head.appendChild(el("span", null, it.title || ""));
+  if (it.protected) {
+    const warn = el("span", "badge busy board-dump-protected",
+      `서버에서 ${it.server && it.server.assignee} 가 작업 중`);
+    warn.title = "the server copy is in_progress under this assignee. " +
+      "「모두 use client」 leaves this row alone; picking use client here " +
+      "overrides that claim (force).";
+    head.appendChild(warn);
+  }
+  for (const side of ["client", "server"]) {
+    const label = el("label", "board-dump-pick");
+    const radio = el("input");
+    radio.type = "radio";
+    radio.name = `board-dump-${b.board}-${it.id}`;
+    radio.value = side;
+    radio.checked = st.choices[it.id] === side;
+    radio.disabled = st.phase === "applying";
+    radio.addEventListener("change", () => {
+      boardDumpPick(st, it, side);
+      renderWorkspaces();
+    });
+    label.appendChild(radio);
+    label.appendChild(document.createTextNode(` use ${side}`));
+    head.appendChild(label);
+  }
+  box.appendChild(head);
+  const table = el("table", "board-dump-diff");
+  const hr = el("tr");
+  for (const h of ["field", "client", "server"]) hr.appendChild(el("th", null, h));
+  table.appendChild(hr);
+  for (const d of it.diff || []) {
+    const tr = el("tr", "board-dump-diff-row");
+    tr.appendChild(el("td", "mono", d.field));
+    tr.appendChild(el("td", "board-dump-client", boardDumpValue(d.client)));
+    tr.appendChild(el("td", "board-dump-server", boardDumpValue(d.server)));
+    table.appendChild(tr);
+  }
+  box.appendChild(table);
+  return box;
+}
+
+function boardDumpList(title, items, line) {
+  const det = el("details", "board-dump-list");
+  det.appendChild(el("summary", null, `${title} (${items.length})`));
+  for (const it of items) det.appendChild(el("div", "wf-note mono", line(it)));
+  return det;
+}
+
+function boardDumpBlock(b) {
+  const st = boardDumpOf(b.board);
+  const box = el("div", "board-dump");
+  box.dataset.board = b.board;
+  const bar = el("div", "board-dump-bar");
+  const go = el("button", "wf-btn clear board-dump-preview",
+    st.preview ? "Preview again" : `Dump local → ${b.host}`);
+  go.type = "button";
+  go.title = "reads this machine's local copy of the board and the host's " +
+    "board, and shows what a dump would do — nothing is written yet";
+  go.disabled = st.phase === "loading" || st.phase === "applying";
+  go.addEventListener("click", () => boardDumpPreview(b));
+  bar.appendChild(go);
+  if (st.phase === "loading") bar.appendChild(el("span", "wf-note", "reading both boards…"));
+  if (st.phase === "applying") bar.appendChild(el("span", "wf-note", "writing…"));
+  box.appendChild(bar);
+  if (st.error) box.appendChild(el("p", "error board-dump-error", st.error));
+
+  const pv = st.preview;
+  if (pv && (st.phase === "preview" || st.phase === "applying" || st.phase === "done")) {
+    const c = pv.counts || {};
+    box.appendChild(el("p", "wf-note board-dump-counts",
+      `not on server ${c.missing || 0} · same ${c.same || 0} · ` +
+      `conflict ${c.conflict || 0} · excluded ${c.excluded || 0}`));
+    if (pv.comments_supported === false) {
+      box.appendChild(el("p", "error board-dump-nocomments",
+        `${b.host} does not answer comment reads, so comments on issues it ` +
+        `already has are not sent (${pv.comments_why || "refused"})`));
+    }
+    const items = pv.items || [];
+    const missing = items.filter((it) => it.kind === "missing");
+    const same = items.filter((it) => it.kind === "same");
+    const excluded = items.filter((it) => it.kind === "excluded");
+    if (missing.length) box.appendChild(boardDumpList("created on the server",
+      missing, (it) => `${it.id}  ${it.client.status}  ${it.title}`));
+    if (same.length) box.appendChild(boardDumpList("same — comments and edges merged",
+      same, (it) => `${it.id}  +${(it.comments_to_add || []).length} comments ` +
+        `+${(it.edges_to_add || []).length} edges`));
+    if (excluded.length) box.appendChild(boardDumpList("excluded", excluded,
+      (it) => `${it.id}  ${it.reason || ""}`));
+    const conflicts = boardDumpConflicts(st);
+    if (conflicts.length) {
+      const bulk = el("div", "board-dump-bulk");
+      for (const side of ["client", "server"]) {
+        const btn = el("button", `wf-btn clear board-dump-all-${side}`,
+          `모두 use ${side}`);
+        btn.type = "button";
+        btn.disabled = st.phase === "applying";
+        if (side === "client") {
+          btn.title = "every conflict but the ones the server has in progress " +
+            "under someone — pick those one by one";
+        }
+        btn.addEventListener("click", () => {
+          boardDumpBulk(st, side);
+          renderWorkspaces();
+        });
+        bulk.appendChild(btn);
+      }
+      box.appendChild(bulk);
+      for (const it of conflicts) box.appendChild(boardDumpConflictRow(b, st, it));
+    }
+    if (st.phase !== "done") {
+      const run = el("button", "wf-btn board-dump-apply", "Run dump");
+      run.type = "button";
+      run.disabled = st.phase === "applying";
+      run.addEventListener("click", () => boardDumpApply(b));
+      box.appendChild(run);
+    }
+  }
+  if (st.result) box.appendChild(boardDumpResult(st.result));
+  return box;
+}
+
+function boardDumpResult(res) {
+  const box = el("div", "board-dump-result");
+  const t = res.tally || {};
+  box.appendChild(el("p", "wf-note board-dump-tally",
+    `written ${t.written || 0} · unchanged ${t.unchanged || 0} · ` +
+    `skipped ${t.skipped || 0} · failed ${t.failed || 0}`));
+  const rows = res.results || [];
+  const failed = rows.filter((r) => r.failed);
+  const skipped = rows.filter((r) => r.skipped && r.kind !== "excluded");
+  if (failed.length) {
+    const det = boardDumpList("failed", failed,
+      (r) => `${r.id}  at ${r.failed}` +
+        (r.done && r.done.length ? ` (done: ${r.done.join(", ")})` : "") +
+        ` — ${r.error || ""}`);
+    det.open = true;
+    det.classList.add("board-dump-failed");
+    box.appendChild(det);
+  }
+  if (skipped.length) box.appendChild(boardDumpList("skipped", skipped,
+    (r) => `${r.id}  ${r.skipped}`));
+  return box;
 }
 
 async function beadsBoardWrite(board, run) {
