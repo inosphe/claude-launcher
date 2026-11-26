@@ -117,7 +117,7 @@ from . import guest_brief
 USER = "user"
 AGENT = "agent"
 GUEST = "guest"
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
 
 MAX_TITLE = 200
 MAX_TOPIC = 500
@@ -595,6 +595,8 @@ def _message(r: sqlite3.Row) -> dict:
         out["ref"] = r["ref"]
     if r["data"] is not None:
         out["data"] = json.loads(r["data"])
+    if r["embeds"] is not None:
+        out["embeds"] = json.loads(r["embeds"])
     if r["guest"] is not None:
         out["guest"] = r["guest"]
     return out
@@ -622,6 +624,48 @@ def _quote(value) -> Optional[str]:
     for key in ("thread", "id"):
         if not out.get(key):
             raise ThreadError(f"quote.{key} is required: the message the thread was started from")
+    return json.dumps(out, ensure_ascii=False)
+
+
+THREAD_ID_RE = re.compile(r"th-[0-9a-f]{6,}")
+EMBED_MAX = 10
+
+
+def _embeds(value) -> Optional[str]:
+    """The messages of other threads this message embeds (claunch-8aw16.10).
+
+    References only -- ``[{"thread": "th-…", "id": "m-…"}]`` -- because the
+    user chose a live reference over a snapshot: a read resolves the card
+    from the original, so an edited or deleted message shows through instead
+    of leaving a stale copy. A reference is written ``m-xxxxxxxx`` (the
+    owning thread is looked up here when this store holds it) or
+    ``<th-id>/m-xxxxxxxx``; an id this store does not hold keeps the empty
+    thread, and the read reports it as missing or resolves it remotely."""
+    if value in (None, [], ()):
+        return None
+    if not isinstance(value, list):
+        raise ThreadError("embeds must be a list of message references")
+    if len(value) > EMBED_MAX:
+        raise ThreadError(f"embeds holds at most {EMBED_MAX} references")
+    out, seen = [], set()
+    for raw in value:
+        if isinstance(raw, dict):
+            tid = str(raw.get("thread") or "").strip()
+            mid = str(raw.get("id") or "").strip()
+        else:
+            token = str(raw or "").strip()
+            tid, sep, mid = token.partition("/")
+            if not sep:
+                tid, mid = "", token
+            tid, mid = tid.strip(), mid.strip()
+        if not _MID_RE.fullmatch(mid):
+            raise ThreadError(f"embed {raw!r} names no message: write m-xxxxxxxx or <th-id>/m-xxxxxxxx")
+        if tid and not THREAD_ID_RE.fullmatch(tid):
+            raise ThreadError(f"embed {raw!r} names no thread: {tid!r}")
+        if mid in seen:
+            continue
+        seen.add(mid)
+        out.append({"thread": tid, "id": mid})
     return json.dumps(out, ensure_ascii=False)
 
 
@@ -770,6 +814,15 @@ class ThreadStore:
                 # pane draws no summary line then.
                 db.execute("ALTER TABLE remote_guests ADD COLUMN topic_summary TEXT NOT NULL DEFAULT ''")
                 db.execute("ALTER TABLE remote_guests ADD COLUMN topic_by TEXT NOT NULL DEFAULT ''")
+            if mcols and "embeds" not in mcols:
+                # v13 (claunch-8aw16.10): the messages of other threads this
+                # message embeds, as references only. The store keeps the
+                # reference -- ``[{"thread": "th-…", "id": "m-…"}]`` -- and a
+                # read resolves it, so an edited or deleted original shows
+                # through rather than leaving a stale copy (the user chose a
+                # live reference over a snapshot).
+                db.execute("ALTER TABLE messages ADD COLUMN embeds TEXT")
+                mcols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
             if mcols and db.execute("SELECT 1 FROM messages WHERE mid IS NULL LIMIT 1").fetchone():
                 # Rows written before the column existed -- including the ones
                 # a rebuild above carried over with its {cols} list, which does
@@ -889,7 +942,8 @@ class ThreadStore:
                 kind: str = "message", ref: Optional[str] = None, data: Optional[str] = None,
                 author: Optional[str] = None, at: Optional[str] = None,
                 files: Optional[list] = None, guest: Optional[str] = None,
-                reply_to: Optional[str] = None, reopen: bool = True) -> dict:
+                reply_to: Optional[str] = None, reopen: bool = True,
+                embeds: Optional[str] = None) -> dict:
         """Append one message to ``row``'s thread. ``reopen`` false keeps a
         closed thread closed (a daemon notice is a record, not a reply);
         ``reply_to`` is the id of the message of this thread it answers."""
@@ -901,10 +955,10 @@ class ThreadStore:
             try:
                 cur = db.execute(
                     "INSERT INTO messages (thread, session, author, body, at, images, kind, ref, data, files,"
-                    " guest, mid, reply_to) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    " guest, mid, reply_to, embeds) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (row["id"], row["session"], author, body, now, json.dumps(images) if images else None,
                      kind, ref, data, json.dumps(files, ensure_ascii=False) if files else None, guest,
-                     mid, reply_to),
+                     mid, reply_to, embeds),
                 )
                 break
             except sqlite3.IntegrityError as exc:
@@ -1083,18 +1137,21 @@ class ThreadStore:
                     "message": message, "created": created, "reopened": reopened}
 
     def post(self, actor: str, tid: str, text, *, images=None, kind=None, ref=None, data=None,
-             system: bool = False, files=None, reply_to=None) -> dict:
+             system: bool = False, files=None, reply_to=None, embeds=None) -> dict:
         """A message: text, attached ``images``, or both. ``kind``, ``ref``
         and ``data`` give it an operator conversation's structure; ``system``
         writes it as the daemon (``author`` ``system``) on ``actor``'s
         authority. ``reply_to`` names the message of this thread it answers
         (``id`` of :meth:`entry`; ``seq`` is accepted too) -- one that names
         no message of this thread is refused, so a reply never points at a
-        conversation the thread does not hold."""
+        conversation the thread does not hold. ``embeds`` names messages of
+        **other** threads to show as cards (claunch-8aw16.10): references
+        only, resolved when the thread is read."""
         images = _images(images)
         files = _files(files)
         body = _text(text, "text", MAX_BODY, required=not (images or files))
         kind, data = _kind(kind), _data(data)
+        embeds = _embeds(embeds)
         with self._write() as db:
             row = self._row(db, tid)
             who = self._writer(db, row, actor)
@@ -1103,7 +1160,7 @@ class ThreadStore:
             message = self._append(db, row, actor, body, images, kind=kind, ref=ref or None, data=data,
                                    author=SYSTEM if system else who, files=files,
                                    guest=actor if who == GUEST and not system else None,
-                                   reply_to=origin["id"] if origin else None)
+                                   reply_to=origin["id"] if origin else None, embeds=embeds)
             row = self._row(db, tid)
             return {"thread": self._view(db, row, message), "message": message,
                     "reopened": reopened, "as": who}
@@ -1736,6 +1793,14 @@ class ThreadStore:
         with self._connect() as db:
             r = db.execute("SELECT * FROM messages WHERE mid = ? AND thread = ?",
                            (str(mid or ""), str(tid or ""))).fetchone()
+            return _message(r) if r is not None else None
+
+    def message_by_mid(self, mid: str) -> Optional[dict]:
+        """The message with this id in whichever thread of this store holds it
+        (claunch-8aw16.10): an embed may name only the message, and its thread
+        is then looked up here."""
+        with self._connect() as db:
+            r = db.execute("SELECT * FROM messages WHERE mid = ?", (str(mid or ""),)).fetchone()
             return _message(r) if r is not None else None
 
     def has_image(self, tid: str, name: str) -> bool:
