@@ -376,3 +376,92 @@ def test_an_empty_price_table_says_where_to_fill_it_in(capsys):
     out = capsys.readouterr().out
     assert "Settings" in out
     assert "providers.opengateway" in out
+
+
+# --------------------------------------------------------------------------- #
+# the daemon's own calls to the account (claunch-8jcu5)
+# --------------------------------------------------------------------------- #
+def _daemon_call(feature="briefing", *, provider="opengateway", ok=True, error="",
+                 at=None, extra=False, **usage_):
+    from claude_launcher.daemon import llm_usage
+
+    return llm_usage.record(
+        feature, provider=provider, model="deepseek/x", ok=ok, error=error,
+        usage=usage_ or None, at=at, extra=extra,
+    )
+
+
+def test_the_daemons_own_calls_to_the_gateway_are_added_to_the_reading():
+    """Briefing and ctxsum call the gateway outside the shim, on the same
+    account. A reading of the account without them falls short of what the
+    account was charged."""
+    prof = _gateway_profile()
+    now = datetime.now(timezone.utc)
+    _daemon_call(at=now.timestamp(), prompt_tokens=300, completion_tokens=20)
+    _daemon_call("ctxsum", at=now.timestamp(), prompt_tokens=100, completion_tokens=5)
+    # Another provider's daemon call is not this account's.
+    _daemon_call("jev", provider="api.typesafe.ai", at=now.timestamp(),
+                 prompt_tokens=9000, completion_tokens=900)
+    report = _read(prof, _record(_stamp(now=now), input_tokens=1000, output_tokens=10), now=now)
+
+    today, month = report.windows
+    assert today.detail == "3 req (daemon 2) · in 1.4k · cache 0 · out 35"
+    assert month.detail == today.detail
+    assert report.raw["records"] == 1
+    assert report.raw["daemon_records"] == 2
+    assert report.raw["daemon_features"] == ["briefing", "ctxsum"]
+
+
+def test_a_shared_daemon_request_counts_its_tokens_once_as_a_call():
+    """``record_shared`` writes one line per owner; only the first is a call."""
+    prof = _gateway_profile()
+    now = datetime.now(timezone.utc)
+    _daemon_call("ctxsum", at=now.timestamp(), prompt_tokens=60, completion_tokens=6)
+    _daemon_call("ctxsum", at=now.timestamp(), extra=True, prompt_tokens=40, completion_tokens=4)
+    report = _read(prof, now=now)
+
+    assert report.windows[0].detail == "1 req (daemon 1) · in 100 · cache 0 · out 10"
+
+
+def test_a_daemon_call_from_last_month_is_left_out():
+    prof = _gateway_profile()
+    now = datetime.now(timezone.utc)
+    _daemon_call(at=(now - timedelta(days=40)).timestamp(), prompt_tokens=5, completion_tokens=5)
+    report = _read(prof, _record(_stamp(now=now), input_tokens=1), now=now)
+
+    assert report.windows[1].detail == "1 req · in 1 · cache 0 · out 0"
+    assert report.raw["daemon_records"] == 0
+
+
+def test_a_gateway_with_no_balance_is_named_apart_from_the_failed_count():
+    """A 402 means the account has no balance and every call fails until it
+    is funded -- a different problem from a backend that errored."""
+    prof = _gateway_profile()
+    now = datetime.now(timezone.utc)
+    _daemon_call(at=now.timestamp(), ok=False, error="HTTP 402")
+    _daemon_call(at=now.timestamp(), ok=False, error="timed out")
+    report = _read(
+        prof,
+        _record(_stamp(now=now), status=402, error={
+            "type": "invalid_request_error",
+            "message": "Your account has no available balance.",
+        }),
+        now=now,
+    )
+
+    assert report.windows[0].detail == (
+        "3 req (daemon 2) · in 0 · cache 0 · out 0 · 3 failed · 2 no balance (402)"
+    )
+    assert report.raw["no_balance"] == 2
+
+
+def test_daemon_tokens_are_priced_with_the_session_tokens():
+    prof = _gateway_profile()
+    _set_prices({"opengateway": {"deepseek/x": {"input": 1.0, "output": 10.0}}})
+    now = datetime.now(timezone.utc)
+    _daemon_call(at=now.timestamp(), prompt_tokens=1_000_000, completion_tokens=100_000)
+    report = _read(prof, _record(_stamp(now=now), input_tokens=1_000_000), now=now)
+
+    month = report.raw["cost_estimate"]["windows"][1]
+    assert month["usd"] == pytest.approx(3.0)
+    assert month["models"][0]["requests"] == 2

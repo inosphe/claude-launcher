@@ -112,6 +112,42 @@ def test_reader_follows_an_sse_stream_split_at_arbitrary_points():
     assert rec["session"] == "s1" and rec["status"] == 200
 
 
+def _stream_record(events):
+    m = metering.Meter(session="s1", path="/v1/messages")
+    m.headers(200, _Headers({"content-type": "text/event-stream"}))
+    m.chunk(_sse(events))
+    return m.finish()
+
+
+def test_a_complete_anthropic_stream_records_its_final_usage_and_stop():
+    rec = _stream_record(STREAM)
+    assert (rec["final_usage"], rec["message_stop"]) == (True, True)
+
+
+def test_a_stream_cut_before_message_delta_says_so_on_the_record():
+    """An output count of 0 left by ``message_start`` reads the same as an
+    upstream that reported 0 in ``message_delta``; the two flags tell them
+    apart (claunch-8jcu5.1)."""
+    start = dict(STREAM[0], message=dict(STREAM[0]["message"], usage={
+        "input_tokens": 120, "output_tokens": 0}))
+    cut = _stream_record([start, STREAM[1], STREAM[2]])
+    assert cut["output_tokens"] == 0
+    assert (cut["final_usage"], cut["message_stop"]) == (False, False)
+
+    zero = dict(STREAM[4], usage={"output_tokens": 0})
+    reported = _stream_record([start, STREAM[1], STREAM[2], zero, STREAM[5]])
+    assert reported["output_tokens"] == 0
+    assert (reported["final_usage"], reported["message_stop"]) == (True, True)
+
+
+def test_a_record_that_is_not_an_anthropic_stream_grows_no_framing_fields():
+    m = metering.Meter(session="s1", path="/v1/chat/completions")
+    m.headers(200, _Headers({"content-type": "text/event-stream"}))
+    m.chunk(_openai_sse(OPENAI_STREAM))
+    rec = m.finish()
+    assert "final_usage" not in rec and "message_stop" not in rec
+
+
 def test_reader_measures_time_to_first_token_from_the_first_delta():
     m = metering.Meter(session=None, path="/v1/messages")
     m.headers(200, _Headers({"content-type": "text/event-stream"}))
