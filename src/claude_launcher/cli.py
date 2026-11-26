@@ -116,6 +116,7 @@ SUBCOMMAND_MODULES = (
         "spawn", "wait-for", "web",
     )),
     ("cli_basetemp", ("basetemp",)),
+    ("cli_worker", ("worker",)),
     ("cli_mesh", ("mesh",)),
     ("cli_cflow", ("cflow",)),
     ("cli_cflow2", ("cflow2",)),
