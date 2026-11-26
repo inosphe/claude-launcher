@@ -162,8 +162,9 @@ globalThis.Toolbar = (() => {
       // ×, so without the wording the menu held a bare "×" that resolved a
       // failure it never named (claunch-mlarx.1.2, review @ 153b19b14).
       const fatalText = item.matches("button") ? null : item.querySelector(":scope > .fatal-text");
-      const sources = item.matches("button") ? [item]
-        : [...(fatalText ? [fatalText] : []), ...item.querySelectorAll('button:not(.hidden), input[type="radio"]')];
+      const inner = item.matches("button") ? []
+        : item.querySelectorAll('button:not(.hidden), input[type="radio"]');
+      const sources = item.matches("button") ? [item] : [...(fatalText ? [fatalText] : []), ...inner];
       for (const source of sources.length ? sources : [item]) {
         if (source.matches('input[type="radio"]')) {
           const proxy = document.createElement("button");
