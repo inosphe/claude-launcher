@@ -162,7 +162,7 @@
     그 자리였다. pytest 안의 같은 격리는 `tests/conftest.py`의 autouse `home`
     픽스처가 맡는다.
 
-## 테스트 계층 — T0·T1은 느린 꼬리를 제외하고 T2는 전부 실행한다
+## 테스트 계층 — T0·T1은 느린 꼬리를 제외하고 T2는 browser 하네스를 뺀 전체를 실행한다
 
 **정책 전문은 prompt pack `test-policy`에 있다.** 계층 정의, 느린 꼬리 마커 규칙,
 실행 모드, 표본 비율, 브라우저 하네스의 기본 skip 성질이 그 팩에 있고, 이 절은
@@ -184,6 +184,13 @@
   합계 204건이고 나머지 10,873건이 T0·T1 대상이다. 소요 시간 근거는 아직 없다.
   `--durations` 데이터가 도착하기 전까지
   위 세 마커 이외의 느린 테스트는 후보로만 두며 마커를 붙이지 않았다.
+- T2(`tools/sweep.py`)의 명령은 `-m "not browser"` 하나를 단다(claunch-x221m, 사용자
+  결정 d-browser). 표현식의 정본은 `test_tiers.SWEEP_EXPR`이다. 하네스는 착지 후
+  `tools/browser_job.py --post-landing`만 판정한다. 근거는 claunch-nn4sa의 측정이다:
+  shard 2의 초과분 287–462 s가 하네스 137건이었고, 같은 tip에서 post-landing이 같은
+  하네스를 다시 실행했으며, 스윕 4건이 모두 하네스 실패로 failed였다. 스윕 영수증의
+  `browser`(`excluded`, `expr`, `judged_by`)가 제외 사실을 적는다. 그래서 green 스윕
+  영수증은 하네스에 대한 판정을 담지 않는다. `worktree`·`slow_shim`은 스윕에 남는다.
 - `tests/test_test_tiers.py`는 `SOURCE_MARKERS`를 위 표의 세 마커
   (`worktree`, `slow_shim`, `browser`)에 고정한다. 마커를 더하거나 빼려면 이 표와
   테스트를 함께 바꾼다.

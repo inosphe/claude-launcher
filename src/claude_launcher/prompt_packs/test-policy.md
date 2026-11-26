@@ -30,16 +30,22 @@ description: 이 저장소의 테스트를 언제 무엇으로 돌리는가. 계
 `non-pytest-project`를 반드시 함께 읽어라** — 이 팩은 pytest 기준으로 쓰였고,
 측정 창을 잡는 절차는 그 팩이 정한다.
 
-### 세 계층 — T0·T1은 느린 꼬리를 제외하고, T2는 전부 실행한다
+### 세 계층 — T0·T1은 느린 꼬리를 제외하고, T2는 browser 하네스를 뺀 전체를 실행한다
 
 | 계층 | 시점 | 명령 | 느린 꼬리 |
 |---|---|---|---|
 | T0 | 작업 중 | `tools/changed_tests.py` (변경 표적) | 제외 |
 | T1 | 머지 전 프리뷰 | `tools/preview_land.py`가 병합 트리에서 실행하는 `tools/changed_tests.py` | 제외 |
-| T2 | 머지 후 | `tools/sweep.py`의 `pytest tests` (`-m` 없음) | 포함 |
+| T2 | 머지 후 | `tools/sweep.py`의 `pytest tests -m "not browser"` | `worktree`·`slow_shim` 포함, `browser` 제외 |
 
 T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0만** 돌린다 —
 전체 스위트는 리더의 지속 큐가 머지 뒤에 격리된 스냅샷 워크트리에서 돌린다.
+
+T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같은 지연 스윕 job이
+스윕 판정 뒤에 돌리는 착지 후 실행(아래 「브라우저 하네스는 착지 게이트를 정하지
+않는다」)만 판정한다. 표현식의 정본은 `test_tiers.SWEEP_EXPR`이다. 스윕 영수증의
+`browser: {excluded, expr, judged_by}`가 제외 사실을 적으므로, green 스윕 영수증을
+하네스까지 통과한 것으로 읽지 않는다.
 
 ### 느린 꼬리 — 마커 하나로 정의한다
 
@@ -53,8 +59,9 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
   `worktree`·`slow_shim`만 돌고 `browser`는 아래 별도 job으로 간다.
 - 누락이 없다는 확인은 `tests/test_test_tiers.py`가 한다: 수집된 모든 테스트가
   `slow_tail`과 `not slow_tail` 중 정확히 하나에 속하고, 원천 마커를 가진 테스트는
-  모두 꼬리에 있고, `tools/sweep.py`의 명령에 `-m`이 없다. 그래서 T2는 T0·T1에서
-  제외한 테스트를 포함해 전체를 실행한다.
+  모두 꼬리에 있고, `tools/sweep.py`의 명령이 거는 마커 필터는 `-m "not browser"`
+  하나다. 그래서 T2는 T0·T1에서 제외한 테스트 가운데 `worktree`·`slow_shim`을
+  포함해 실행하고, `browser`는 착지 후 실행이 맡는다.
 - `SOURCE_MARKERS`는 위 세 마커에 고정된다. 마커를 더하거나 빼려면 저장소의 표와
   `tests/test_test_tiers.py`를 함께 바꾼다.
 
@@ -72,7 +79,7 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
 
 `tools/changed_tests.py`(T0, 그리고 T1에서 `preview_land.py`가 실행하는 같은 도구)는
 세 모드 중 하나로 실행한다. **T2(`tools/sweep.py`)는 이 모드를 읽지 않으며 계속
-전체를 실행한다.**
+`browser`를 뺀 전체를 실행한다.**
 
 | 모드 | 인자 | 실행 범위 |
 |---|---|---|
@@ -161,8 +168,8 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
 ### 브라우저 하네스는 착지 게이트를 정하지 않는다 — 착지 뒤에 판정한다
 
 하네스의 판정은 같은 트리에서도 실행마다 바뀐다(15 s `waitForFunction` 예산, 원인
-미상). 그래서 착지 경로(`changed_tests` 표적 실행, self-merge 게이트, `merge_ready`)는
-하네스를 돌리지 않고 기다리지도 않는다. 사용자 결정(th-19b1e5, claunch-rq1x6): job이
+미상). 그래서 착지 경로(`changed_tests` 표적 실행, self-merge 게이트, `merge_ready`)와
+T2 스윕(`tools/sweep.py`, claunch-x221m)은 하네스를 돌리지 않고 기다리지도 않는다. 사용자 결정(th-19b1e5, claunch-rq1x6): job이
 워크플로를 세우지 않는다. base 실행·3회 반복·재시도는 하지 않는다. 대기 시간에는
 상한을 둔다.
 
