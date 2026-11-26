@@ -54,9 +54,11 @@ def repo(tmp_path):
 def _fresh_caches():
     work_checkout._reads.clear()
     work_checkout._repos.clear()
+    work_checkout._names_cache.clear()
     yield
     work_checkout._reads.clear()
     work_checkout._repos.clear()
+    work_checkout._names_cache.clear()
 
 
 def _transcript(path: Path, *entries) -> Path:
@@ -841,3 +843,80 @@ def test_a_tilde_reason_names_the_same_repository(repo, tmp_path, monkeypatch):
     # a relative path is still not a repository the person named
     state["result"]["workspace-gate"]["value"]["reason"] = selected.name
     assert work_checkout.approved_move(state, str(origin)) is None
+
+
+# --------------------------------------------------------------------------- #
+# a parent and a child whose names share a prefix (claunch-uw23d)
+# --------------------------------------------------------------------------- #
+#: gds6, 2026-11-25: parent ``s6451-qf5`` and its child ``s6451-qf5-10``. The
+#: child's round branch ``s6451-qf5-10-kzz1-...`` starts with ``s6451-qf5-``,
+#: so the separator rule alone handed it to the parent and the child's
+#: workspace-check failed occupancy on its own parent. The longest session
+#: name that matches is the owner.
+
+PARENT, CHILD = "s6451-qf5", "s6451-qf5-10"
+CHILD_BRANCH = "s6451-qf5-10-kzz1-8-3-2-3-table-conflict-panel"
+
+
+def test_a_childs_branch_is_not_its_parents_when_the_child_is_known():
+    assert not work_checkout._own_branch(CHILD_BRANCH, PARENT, {PARENT, CHILD})
+
+
+def test_the_child_owns_its_branch_as_the_longest_match():
+    assert work_checkout._own_branch(CHILD_BRANCH, CHILD, {PARENT, CHILD})
+
+
+def test_a_parent_branch_not_under_the_longer_name_stays_the_parents():
+    assert work_checkout._own_branch("s6451-qf5-kzz1-8-3", PARENT, {PARENT, CHILD})
+
+
+def test_a_branch_named_exactly_for_the_session_is_its_own():
+    assert work_checkout._own_branch(PARENT, PARENT, {PARENT, CHILD})
+
+
+def test_without_a_session_list_the_separator_rule_stands():
+    assert work_checkout._own_branch(CHILD_BRANCH, PARENT)
+    assert work_checkout._own_branch(CHILD_BRANCH, PARENT, ())
+
+
+def test_session_names_are_the_session_directories(tmp_path):
+    from claude_launcher.daemon import paths
+    for name in (PARENT, CHILD):
+        (paths.session_dir(name) / "scratch").mkdir(parents=True)
+    (paths.sessions_root() / "stray.txt").write_text("x", encoding="utf-8")
+    assert {PARENT, CHILD} <= work_checkout._session_names(fresh=True)
+    assert "stray.txt" not in work_checkout._session_names(fresh=True)
+
+
+def test_an_unreadable_session_root_reads_as_no_sessions(monkeypatch, tmp_path):
+    from claude_launcher.daemon import paths
+    monkeypatch.setattr(paths, "sessions_root", lambda: tmp_path / "missing")
+    assert work_checkout._session_names(fresh=True) == frozenset()
+
+
+def test_the_parent_does_not_find_its_childs_checkout_by_branch(tmp_path, monkeypatch):
+    """The defect end to end: the parent inherited a non-main checkout, its
+    transcript never left it, and the only `s6451-qf5-...` worktree is the
+    child's. With the child's session directory present the parent's answer
+    is None; the child itself still finds it."""
+    from claude_launcher.daemon import paths
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "master")
+    _git(root, "config", "user.email", "t@example.com")
+    _git(root, "config", "user.name", "t")
+    (root / "a.txt").write_text("a\n", encoding="utf-8")
+    _git(root, "add", "a.txt")
+    _git(root, "commit", "-q", "-m", "base")
+    inherited = tmp_path / "other"
+    _git(root, "worktree", "add", "-q", "-b", "s1-round", str(inherited))
+    child = tmp_path / "child"
+    _git(root, "worktree", "add", "-q", "-b", CHILD_BRANCH, str(child))
+    for name in (PARENT, CHILD):
+        paths.session_dir(name).mkdir(parents=True)
+    path = _transcript(tmp_path / "t.jsonl", {"cwd": str(inherited)})
+    monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: path)
+    work_checkout._checkout_cache.clear()
+    work_checkout._names_cache.clear()
+    assert work_checkout.of(_spawned(PARENT, inherited)) is None
+    assert work_checkout.of(_spawned(CHILD, inherited, parent=PARENT)) == str(child)
