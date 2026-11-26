@@ -144,6 +144,8 @@ assert(PRESETS.length >= 1 && PRESETS.every((n) => typeof n === "string" && n),
 assert(app.includes("tx(`settings.deliveryPreset.name.${name}`"),
   "app.js no longer reads settings.deliveryPreset.name.${name}");
 assert(app.includes('opts.current || "custom"'), "deliveryPresetBar no longer falls back to \"custom\"");
+assert(app.includes("tx(`settings.deliveryPreset.name.${current}`"),
+  "the preset badge no longer reads settings.deliveryPreset.name.${current}");
 const presetNames = [...PRESETS, "custom"].map((n) => `settings.deliveryPreset.name.${n}`);
 for (const key of presetNames) assert(key in CATALOG, `preset name without a catalog entry: ${key}`);
 
