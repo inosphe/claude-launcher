@@ -233,6 +233,60 @@ def test_state_round_trips(tmp_path):
     assert bk.load_state(p) == {"a": {"last_push": 5}}
 
 
+def _away_from_the_real_home(tmp_path, monkeypatch):
+    """Point ``HOME`` at ``tmp_path`` too.
+
+    The ``home`` fixture moves ``CLAUDE_LAUNCHER_HOME`` but not ``HOME``. On
+    the code before claunch-qtycu, ``state_path()`` expanded
+    ``~/.claude-launcher`` itself, so running these tests against that code
+    would write the machine's real state file. Moving ``HOME`` keeps the red
+    run harmless.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    # The premise of the red run: the old default now lands under tmp_path.
+    import os
+    old_default = Path(os.path.expanduser("~/.claude-launcher"))
+    assert old_default == tmp_path / "user-home" / ".claude-launcher"
+    return old_default
+
+
+def test_each_launcher_home_gets_its_own_state_file(tmp_path, monkeypatch):
+    """Two daemon instances with different launcher homes keep separate
+    stamps (claunch-qtycu). Before the fix both wrote ~/.claude-launcher."""
+    _away_from_the_real_home(tmp_path, monkeypatch)
+    a, b = tmp_path / "home-a", tmp_path / "home-b"
+    monkeypatch.setenv("CLAUDE_LAUNCHER_HOME", str(a))
+    assert bk.note_write("board-a", now=1.0) is True
+    monkeypatch.setenv("CLAUDE_LAUNCHER_HOME", str(b))
+    assert bk.note_write("board-b", now=2.0) is True
+
+    assert bk.state_path() == b / "beads-backup.json"
+    assert set(bk.load_state(a / "beads-backup.json")) == {"board-a"}
+    assert set(bk.load_state(b / "beads-backup.json")) == {"board-b"}
+
+
+def test_a_real_launcher_home_is_refused_in_a_test(tmp_path, monkeypatch):
+    """The claunch-gziru guard covers the backup state file: a test whose
+    launcher home resolves to a home the suite marked as real fails instead
+    of stamping fake boards into the developer's state file (claunch-qtycu).
+    """
+    from claude_launcher import config
+
+    # The marked home is the very path the old code computed, so the old code
+    # walks into it and this test is red there.
+    real = _away_from_the_real_home(tmp_path, monkeypatch)
+    monkeypatch.setenv("CLAUDE_LAUNCHER_HOME", str(real))
+    monkeypatch.setenv(config.TEST_REAL_HOMES_ENV, str(real))
+
+    with pytest.raises(config.RealHomeInTest):
+        bk.state_path()
+    # note_write swallows ordinary failures; this one must surface, or a test
+    # that lost its isolation passes with only a log line.
+    with pytest.raises(config.RealHomeInTest):
+        bk.note_write("claunch-default", now=1.0)
+    assert not (real / "beads-backup.json").exists()
+
+
 def test_the_remote_is_registered_with_allow_git_origin(tmp_path):
     """Our URL IS the git origin on purpose, so the flag is the documented
     way through, not a workaround."""

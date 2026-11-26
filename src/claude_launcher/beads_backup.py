@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from . import cli_beads, beads_service
+from . import cli_beads, beads_service, config
 
 log = logging.getLogger(__name__)
 
@@ -101,8 +101,18 @@ class BoardBackup:
 
 
 def state_path(launcher_home: Optional[Path] = None) -> Path:
-    """Where the last-push state lives. Inside the launcher home, not a board."""
-    root = launcher_home or Path(os.path.expanduser("~/.claude-launcher"))
+    """Where the last-push state lives. Inside the launcher home, not a board.
+
+    The default is ``config.launcher_home()`` (``CLAUDE_LAUNCHER_HOME``), the
+    same home every other piece of daemon state uses (claunch-qtycu). It used
+    to expand ``~/.claude-launcher`` itself, so two daemon instances with
+    different launcher homes overwrote one file, and the test suite -- whose
+    ``home`` fixture moves only ``CLAUDE_LAUNCHER_HOME`` -- stamped fake boards
+    into the developer's real state file. Going through ``launcher_home()``
+    also brings the claunch-gziru guard: in a test process a real home is
+    refused with ``config.RealHomeInTest``.
+    """
+    root = launcher_home if launcher_home is not None else config.launcher_home()
     return Path(root) / "beads-backup.json"
 
 
@@ -435,7 +445,8 @@ def write_hook(board) -> Callable[[Path], None]:
 
 def note_write(name: str, *, now: Optional[float] = None,
                state_file: Optional[Path] = None) -> bool:
-    """Stamp ``name``'s write into the state file. Never raises.
+    """Stamp ``name``'s write into the state file. Never raises, except
+    ``config.RealHomeInTest`` in a test process that lost its isolation.
 
     **The one seam both write paths call**, so the debounce has an input at
     all. A probe (2026-11-21) found the trigger could not fire: nothing
@@ -453,6 +464,10 @@ def note_write(name: str, *, now: Optional[float] = None,
         record_write(name, state, time.time() if now is None else now)
         save_state(state, state_file)
         return True
+    except config.RealHomeInTest:
+        # Only a test process can see this (claunch-gziru): its isolation is
+        # gone, and a log line would let that test pass (claunch-qtycu).
+        raise
     except Exception as exc:                              # noqa: BLE001
         log.warning("beads backup: could not stamp a write on %r: %s",
                     name, exc)
