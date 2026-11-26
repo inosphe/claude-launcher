@@ -3860,17 +3860,29 @@ def sampled_gate(repo, tmp_path, monkeypatch):
     ``fail_again`` is set.
     """
     log = tmp_path / "runs.jsonl"
-    state = {"fail": [], "fail_again": False}
+    # ``tail`` is what collection answers for the promoted tail expression
+    # (a list, or None for a collection that failed); ``picked`` gets each
+    # pass-1 argsfile's node ids, read when the command is built.
+    state = {"fail": [], "fail_again": False, "tail": [], "picked": [], "exprs": []}
 
-    def collect(repo_, files, *, deselect=(), environment=None):
+    def collect(repo_, files, *, deselect=(), environment=None,
+                expr=test_tiers.CORE_EXPR):
+        state["exprs"].append(expr)
+        if expr == test_tiers.PROMOTED_TAIL_EXPR:
+            return None if state["tail"] is None else list(state["tail"])
         return [f"{f}::test_{i:02d}" for f in files for i in range(20)]
 
-    def stub(files, *, basetemp=None, args=None, **_):
+    def stub(files, *, basetemp=None, args=None, with_tail=False, **_):
         sampled = bool(args)
+        if sampled:
+            state["picked"].append(
+                Path(args[0][1:]).read_text(encoding="utf-8").split()
+            )
         lines = state["fail"] if (sampled or state["fail_again"]) else []
         body = (
             f"import json; open(r{str(log)!r}, 'a').write(json.dumps("
-            f"{{'files': {list(files)!r}, 'args': {list(args or [])!r}}}) + '\\n'); "
+            f"{{'files': {list(files)!r}, 'args': {list(args or [])!r}, "
+            f"'with_tail': {with_tail!r}}}) + '\\n'); "
             + "".join(f"print('FAILED {n} - AssertionError: boom'); " for n in lines)
             + ("print('1 failed'); raise SystemExit(1)" if lines else "print('1 passed')")
         )
@@ -3955,6 +3967,139 @@ def test_with_tail_turns_sampling_off(repo, sampled_gate):
     assert sampled_gate("--sampling", "--with-tail") == 0
     (run,) = sampled_gate.runs()
     assert not run["args"]
+
+
+# -- a harness change keeps sampling (claunch-3j2lj.1) ----------------------
+#
+# The harness door used to turn sampling off: a promoted run ran its whole
+# selection, and those runs were 73% of targeted time over 2026-11-12..26.
+# Now it samples the core like any sampling run and adds the selection's own
+# tail in full. ``--with-tail`` (above) is unchanged: a person's instruction
+# for the whole selection.
+
+_TAIL_IDS = ["tests/test_web_topology.py::test_browserless_slow"]
+
+
+def _promoted_receipts(gate):
+    return [json.loads(p.read_text(encoding="utf-8"))
+            for p in sorted(gate.receipts.rglob("*.json"))]
+
+
+def test_a_promoted_sampling_run_samples_and_runs_its_tail_in_full(repo, sampled_gate, capsys):
+    _write_harness_change(repo)
+    sampled_gate.state["tail"] = list(_TAIL_IDS)
+
+    assert sampled_gate("--sampling") == 0
+    (run,) = sampled_gate.runs()
+    assert run["args"][0].startswith("@"), "a promoted sampling run is a sample"
+    assert run["with_tail"] is True, "and its command lifts the tail"
+    (picked,) = sampled_gate.state["picked"]
+    assert set(_TAIL_IDS) <= set(picked), "every tail test of the selection runs"
+    assert len(picked) < 20 + len(_TAIL_IDS), "the core is sampled, not run whole"
+    # The tail is asked of the selection's own files, under its own expression.
+    assert sampled_gate.state["exprs"] == [test_tiers.CORE_EXPR, test_tiers.PROMOTED_TAIL_EXPR]
+    out = capsys.readouterr().out
+    assert "promoted:" in out and "tail test(s)" in out
+    (receipt,) = _promoted_receipts(sampled_gate)
+    assert receipt["variant"] == "sampling:0.25+tail"
+    assert receipt["tail_reason"] == "harness"
+    assert receipt["mode"] == "sampling" and receipt["pass"] == 1
+    assert receipt["sample"]["tail"] == len(_TAIL_IDS)
+
+
+def test_a_promoted_red_first_pass_expands_with_the_tail(repo, sampled_gate):
+    _write_harness_change(repo)
+    sampled_gate.state["tail"] = list(_TAIL_IDS)
+    sampled_gate.state["fail"] = ["tests/test_web_topology.py::test_00"]
+
+    assert sampled_gate("--sampling") == 0, "pass 2 is green, and is the verdict"
+    first, second = sampled_gate.runs()
+    assert first["args"] and not second["args"]
+    assert first["with_tail"] is True and second["with_tail"] is True
+    found = [r for r in _promoted_receipts(sampled_gate) if r.get("pass") == 2]
+    assert len(found) == 1 and found[0]["variant"] == "sampling:0.25+tail"
+
+
+def test_a_promoted_run_whose_tail_cannot_be_collected_runs_the_whole_selection(
+    repo, sampled_gate, capsys
+):
+    """No sample over a tail nobody could name: the whole selection, keyed ``tail``."""
+    _write_harness_change(repo)
+    sampled_gate.state["tail"] = None
+
+    assert sampled_gate("--sampling") == 0
+    (run,) = sampled_gate.runs()
+    assert not run["args"] and run["with_tail"] is True
+    (receipt,) = _promoted_receipts(sampled_gate)
+    assert receipt["variant"] == test_tiers.TAIL_VARIANT
+    assert receipt["sample"] is None and receipt["tail_reason"] == "harness"
+    # And that whole-selection green answers the promoted sampling door.
+    assert sampled_gate("--sampling") == 0
+    assert len(sampled_gate.runs()) == 1, "the whole-selection green was stood on"
+    assert sampled_gate("--check", "--sampling") == 0
+    # The receipt says the selection under the variant its file is named for,
+    # so the other runs filed under ``tail`` stand on it too (s7445-f-gsel-1,
+    # th-378bc8: it used to record the run's ``sampling:<rate>+tail``).
+    (path,) = sorted(sampled_gate.receipts.rglob("*.json"))
+    assert path.stem.endswith("-" + receipt["reuse"]["selection"])
+    assert sampled_gate("--sampling", "--with-tail") == 0
+    assert sampled_gate("--no-sampling") == 0
+    assert len(sampled_gate.runs()) == 1, "--with-tail and a promoted partial run stood on it"
+    assert sampled_gate("--check", "--sampling", "--with-tail") == 0
+    assert sampled_gate("--check", "--no-sampling") == 0
+
+
+def test_a_with_tail_green_answers_a_promoted_sampling_run(repo, sampled_gate):
+    """A ``--with-tail`` green (the whole selection with its tail) is a superset
+    of a promoted sample: the promoted sampling door stands on it, and the
+    receipt is compared under the variant it was filed under."""
+    _write_harness_change(repo)
+    sampled_gate.state["tail"] = list(_TAIL_IDS)
+
+    assert sampled_gate("--sampling", "--with-tail") == 0
+    (receipt,) = _promoted_receipts(sampled_gate)
+    assert receipt["variant"] == test_tiers.TAIL_VARIANT
+    assert sampled_gate("--sampling") == 0
+    assert len(sampled_gate.runs()) == 1, "the --with-tail green was stood on"
+    assert sampled_gate("--check", "--sampling") == 0
+    assert [r["variant"] for r in _promoted_receipts(sampled_gate)] == [test_tiers.TAIL_VARIANT]
+
+
+def test_the_list_of_a_promoted_sampling_run_collects_the_core_once(repo, sampled_gate, capsys):
+    """``--list`` holds no window grant, so every collection queues for the
+    test window by itself: the tail is named, not collected a second time."""
+    _write_harness_change(repo)
+    sampled_gate.state["tail"] = list(_TAIL_IDS)
+
+    assert sampled_gate("--sampling", "--list") == 0
+    assert sampled_gate.state["exprs"] == [test_tiers.CORE_EXPR]
+    assert sampled_gate.runs() == [], "--list runs nothing"
+    out = capsys.readouterr().out
+    assert "first pass runs" in out
+    assert "sampling: promoted -- the selection's tail tests" in out
+
+
+def test_a_promoted_sample_and_a_promoted_whole_run_do_not_answer_for_each_other(
+    repo, sampled_gate
+):
+    """The key condition of claunch-3j2lj.1, through ``--check``.
+
+    A sampled green over a harness change must not stand for ``--with-tail``
+    (the whole selection with its tail): different keys, and ``--check`` on
+    the whole-selection door abstains. The other direction is allowed -- the
+    whole selection is a superset of the sample -- and is asserted above.
+    """
+    _write_harness_change(repo)
+    sampled_gate.state["tail"] = list(_TAIL_IDS)
+    assert sampled_gate("--sampling") == 0
+    assert sampled_gate("--check", "--sampling") == 0
+    assert sampled_gate("--check", "--sampling", "--with-tail") == changed_tests.CANNOT_TELL
+    assert sampled_gate("--check", "--no-sampling") == changed_tests.CANNOT_TELL
+
+    assert sampled_gate("--sampling", "--with-tail") == 0
+    assert len(sampled_gate.runs()) == 2, "the sample did not stand for the whole run"
+    variants = sorted(r["variant"] for r in _promoted_receipts(sampled_gate))
+    assert variants == ["sampling:0.25+tail", "tail"]
 
 
 def test_full_mode_runs_the_suite_with_the_tail(repo, gate, monkeypatch, capsys):
@@ -4202,9 +4347,13 @@ def test_full_mode_keeps_its_variant_and_reports_no_excluded_tail(repo, gate, mo
     assert ct.receipt_variant("partial", "", False) == ""
     assert ct.receipt_variant("partial", "", True) == "tail"
     assert ct.receipt_variant("sampling", "sampling:0.3", False) == "sampling:0.3"
-    assert ct.receipt_variant("sampling", "sampling:0.3", True) == "tail", (
-        "a promoted sampling run is not a sample: run_sampled is skipped and "
-        "the whole selection runs"
+    assert ct.receipt_variant("sampling", "sampling:0.3", True) == "sampling:0.3+tail", (
+        "a harness-promoted sampling run is still a sample (claunch-3j2lj.1); "
+        "its key must not be the promoted-whole 'tail'"
+    )
+    assert ct.receipt_variant("sampling", "", True) == "tail", (
+        "--with-tail turns sampling off: main leaves mode_variant empty, and "
+        "the run is the whole selection with its tail"
     )
 
 

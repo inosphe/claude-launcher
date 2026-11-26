@@ -201,9 +201,17 @@
 - **하네스를 건드린 회차는 그 실행이 꼬리를 스스로 켠다**(claunch-swoah). 변경
   파일이 `tests/web/`, `src/claude_launcher/web/static/`,
   `tests/test_web_topology.py` 가운데 하나를 지나면 `test_tiers.promotes_tail`이
-  참이 되고, `changed_tests.py`가 그 실행을 `--with-tail` 로 돌린다. 조건 목록은
+  참이 되고, `changed_tests.py`가 그 실행의 `-m`을 `LIFTED_EXPR`로 올린다. 조건 목록은
   `test_tiers.HARNESS_PATHS` 한 곳에 있고 `EXPLICIT_GUARDS`의 웹 항목과 같은 쌍을
   반대에서 읽은 것이다.
+  - **승격된 sampling 실행은 표본을 유지한다**(claunch-3j2lj.1). 선택의 핵심 테스트는
+    다른 sampling 실행과 같이 표본 1차(red면 2차 확장)로 돌고, 선택 안의 꼬리 테스트
+    (`test_tiers.PROMOTED_TAIL_EXPR`, `slow_tail and not browser`)는 따로 수집해 1차에
+    전부 넣는다. 2차와 그 base 비교도 꼬리를 올린 `-m`으로 돈다. 꼬리 수집이 실패하면
+    선택 전체를 꼬리와 함께 한 번 돌리고 키는 `"tail"`이다. 손으로 준 `--with-tail`은
+    지금처럼 sampling을 끄고 선택 전체를 돈다. 근거: 2026-11-12~26 표적 실행 시간의
+    73%가 승격 실행이었고, 승격 실행 77개의 junit에 표본을 적용한 추정이 테스트 시간
+    0.37배였다(claunch-3j2lj.1 ESTIMATE 코멘트).
   - **꼬리를 올린 실행도 `browser`는 돌리지 않는다**(claunch-ry8in). 올린 실행의
     `-m`은 `not browser`(`test_tiers.LIFTED_EXPR`)이고, 승격이 돌리는 것은
     `worktree`·`slow_shim`이다. 하네스의 판정은 이 머신에서 실행마다 바뀌어(15 s
@@ -256,8 +264,14 @@
     접혔는데 계측 뒤 트리는 `fc46dde0` — 시험 37건이 빨개져 드러났다).
   - 표적 영수증 키가 꼬리 축을 갖는다: partial `""`, partial+tail `"tail"`,
     `full` `"full"`(꼬리를 내포하므로 안 움직인다), sampling `"sampling:0.3"`,
-    sampling+tail `"tail"`(승격된 표본 실행은 표본이 아니다 — `run_sampled`를
-    타지 않고 선택 전체를 돈다). 규칙은 `changed_tests.receipt_variant` 한 곳이다.
+    하네스 승격 sampling `"sampling:0.3+tail"`(표본 실행이라 `"tail"` 실행의 판정으로
+    쓰이지 않는다), `--with-tail` sampling `"tail"`(sampling을 끄고 선택 전체를 돈다).
+    승격 sampling의 조회는 자기 키가 없을 때 `"tail"` 영수증도 읽는다 — 선택 전체와
+    꼬리를 돈 green은 그 표본과 꼬리를 포함한다. 영수증의 `reuse.selection`은 파일
+    이름의 variant로 기록되고(꼬리 수집이 실패해 선택 전체를 돈 승격 sampling 실행은
+    `"tail"`), 조회는 찾은 영수증의 variant로 비교한다(`changed_tests.rekey`). 그래서
+    `--with-tail`·승격 partial의 green과 그 폴백 영수증이 서로를 재사용한다.
+    규칙은 `changed_tests.receipt_variant` 한 곳이다(claunch-3j2lj.1).
   - `count_tail_tests`의 수집 명령에 `-q`를 **두 번 넣지 않는다**. pytest는
     `-q`가 둘이면 `tests/test_x.py: 86` 형식으로 바꾸고 `collected` 낱말이 없어
     파싱이 「모름」이 된다. 그리고 `86/382 tests collected`의 꼬리는 앞 숫자다.
