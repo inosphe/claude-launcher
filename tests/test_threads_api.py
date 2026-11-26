@@ -93,6 +93,13 @@ def run(tmp_path, scenario, names=("s1", "s2"), sessions=None):
         async with TestClient(TestServer(app)) as client:
             async def req(method, path, body=None, status=200, headers=None):
                 resp = await client.request(method, path, json=body, headers=headers)
+                if resp.status == 304:                     # a 304 carries no body
+                    assert status == 304, dict(resp.headers)
+                    body = await resp.read()               # and the socket says so
+                    assert body == b"", body
+                    # header names are case-insensitive and the client
+                    # canonicalises them (`ETag` arrives as `Etag`)
+                    return {k.lower(): v for k, v in resp.headers.items()}
                 data = await resp.json()
                 assert resp.status == status, data
                 return data
@@ -486,6 +493,55 @@ PNG = bytes.fromhex("89504e470d0a1a0a") + b"a pretend png body"
 def _stage():
     from claude_launcher.daemon import opening_images
     return opening_images.stage([PNG], "image/png")
+
+
+def test_the_list_answers_an_unchanged_cursor_without_the_rows(tmp_path):
+    """claunch-8aw16.9: a poll that finds nothing changed costs a short answer
+    instead of the whole list, and anything that does change -- a message, a
+    close -- moves the cursor so the full answer comes back. A request with no
+    cursor keeps the shape it always had."""
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Log", "text": "why"}))["thread"]["id"]
+        full = await req("GET", "/api/threads?session=s1")
+        rev = full["rev"]
+        assert rev and "unchanged" not in full
+        # no cursor: every part of the answer is still there
+        for key in ("threads", "guest_threads", "asks", "open", "hold"):
+            assert key in full
+
+        same = await req("GET", f"/api/threads?session=s1&since={rev}")
+        assert same == {"session": "s1", "rev": rev, "unchanged": True}
+        # `If-None-Match` is the browser's revalidation, not a cursor a client
+        # hands over: it is answered with 304 and the browser serves its own
+        # copy, so a caller holding no copy can never be told "unchanged"
+        # (claunch-8aw16.9 review finding 1).
+        heads = await req("GET", "/api/threads?session=s1",
+                          headers={"If-None-Match": f'"{rev}"'}, status=304)
+        assert heads["etag"] == f'"{rev}"'
+        # and a short answer is only ever given to a caller that sent `since`:
+        # a cursor-less read comes back whole even when it carries the header
+        whole = await req("GET", "/api/threads?session=s1",
+                          headers={"If-None-Match": '"stale-from-a-proxy"'})
+        assert "unchanged" not in whole and [t["id"] for t in whole["threads"]] == [tid]
+
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "because"})
+        moved = await req("GET", f"/api/threads?session=s1&since={rev}")
+        assert "unchanged" not in moved and moved["rev"] != rev
+        assert [t["id"] for t in moved["threads"]] == [tid]
+
+        # a close is a change like any other: the pane replaces its copy, so
+        # nothing has to be tombstoned for it
+        await req("POST", f"/api/threads/{tid}/close", {})
+        closed = await req("GET", f"/api/threads?session=s1&since={moved['rev']}")
+        assert "unchanged" not in closed and closed["rev"] != moved["rev"]
+        assert closed["threads"][0]["status"] == "closed"
+
+        # another session's cursor never matches: the hash covers the answer,
+        # and the answer names its session
+        assert (await req("GET", "/api/threads?session=s2&since=" + closed["rev"]))["rev"] != closed["rev"]
+
+    run(tmp_path, scenario)
 
 
 def test_images_are_kept_listed_in_the_block_and_served(tmp_path):
