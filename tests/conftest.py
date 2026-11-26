@@ -317,6 +317,19 @@ def disk_sync_off(request, monkeypatch):
         _no_disk_sync.apply(monkeypatch)
 
 
+@pytest.fixture
+def loop_io_guard():
+    """The ``forbid_loop_io`` context manager (tests/_loop_io_guard.py, claunch-0ephi.7).
+
+    Not autouse: a test asks for it and enters it around the code under test.
+    The block is entered in the test body, after the autouse fixtures, so its
+    ``os.fsync`` wrap sits on top of the no-op from ``disk_sync_off``.
+    """
+    import _loop_io_guard  # imported here: conftest is copied alone into some scratch projects
+
+    return _loop_io_guard.forbid_loop_io
+
+
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
     """Point the launcher at a throwaway home, config file and (empty) seed.
