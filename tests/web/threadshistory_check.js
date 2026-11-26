@@ -109,6 +109,12 @@ const thread = (id, session, status, messages, omitted = 0) => ({
 const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
 
 (async () => {
+  // A check that never reaches the end must not read as a pass. Several
+  // blocks here hold a read open and release it later; a promise awaited
+  // while nothing else is pending lets Node empty the event loop and exit
+  // 0 with no output at all (review s7443-c). This timer keeps the process
+  // alive until the last line clears it, so a stall fails instead.
+  const watchdog = setTimeout(() => { console.error('harness did not finish'); process.exit(1); }, 60000);
   // First page: two threads, three pages in all.
   reply = () => ({ threads: [
     thread('th-a', 's1', 'open', [['user', 'hello'], ['agent', 'hi back'], ['guest', 'try B'],
@@ -396,7 +402,9 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   // first, and the await below is the tick's own read coming back.
   const polled = page.poll();
   await tick();
-  assert.strictEqual(view.scrollTop, 900, 'the poll redraw does not spend the mark');
+  // The height is the kept copy's either way, so the mark itself is what
+  // says the redraw left the position for the read to spend (review s7443-c).
+  assert.strictEqual(page.state.bottomNext, true, 'the poll redraw leaves the mark unspent');
   view.scrollHeight = 1500;     // the held read answers with messages below the kept ones
   releasePoll();
   await polled;
@@ -1405,4 +1413,5 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.strictEqual(page.state.view, 'tree');
   page.stop();
   console.log('ok');
+  clearTimeout(watchdog);
 })().catch(e => { console.error(e); process.exit(1); });
