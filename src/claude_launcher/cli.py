@@ -15,88 +15,170 @@ from typing import List, Optional
 
 from pathlib import Path
 
-from . import (
-    __version__,
-    bootstrap,
-    borrowing,
-    cli_basetemp,
-    cli_data_apply,
-    cli_beads,
-    cli_commits,
-    cli_cflow,
-    cli_cflow2,
-    cli_delayed_sweep,
-    cli_merge_train,
-    cli_connections,
-    cli_gate,
-    cli_keys,
-    cli_loops,
-    cli_milestone,
-    cli_mesh,
-    cli_operators,
-    cli_plugins,
-    cli_report,
-    cli_search,
-    cli_sessions,
-    cli_shell,
-    cli_sim,
-    cli_spec,
-    cli_sync,
-    cli_threads,
-    cli_transcript,
-    cli_vm,
-    cli_window,
-    cli_nudge,
-    cli_worktree,
-    cli_project,
-    cli_reposync,
-    cli_workspace,
-    config,
-    credentials,
-    harness_policy,
-    harnesses,
-    herdr,
-    lineage,
-    metering,
-    migrate as migrate_mod,
-    onboarding,
-    migrate_config,
-    pi_provider,
-    provider_spec,
-    plugins as plugins_mod,
-    profile,
-    profile_keys,
-    prompt_input,
-    providers,
-    routing,
-    prune as prune_mod,
-    runner,
-    seed,
-    settings,
-    stdio,
-    store,
-    template,
-    usage,
-    projects,
-    workspaces,
-    worktree,
-)
-from .cflow.engine import CflowError
-from .cflow.model import WorkflowError
-from .cflow.state import StateError as CflowStateError
-from .daemon import harness as harness_def
-from .daemon import paths as daemon_paths
+import importlib
+
+from . import __version__, bootstrap, stdio
 from .daemon import instance_manifest
-from .daemon_client import DaemonClientError, DaemonSpooled
-from .credentials import CredentialsError
-from .lineage import LineageError
-from .migrate import MigrateError
-from .prompt_input import PromptInputError
-from .providers import ProviderError
-from .routing import RoutingError
-from .sync import SyncError
-from .syncserver.docs import SyncServerError
-from .wizard import WizardUnavailable
+from .daemon import paths as daemon_paths
+
+
+class _LazyModule:
+    """A module of this package that is imported on first attribute access.
+
+    ``claunch <command>`` runs one handler, and most of what this module used
+    to import at the top serves the others: importing them all made every
+    command (and every CLI child process a test or the product starts) pay
+    for ``cflow.engine``, ``harnesses``, ``daemon.harness`` and the rest
+    (claunch-618ra measured ~0.25 s of a ~0.4 s start). Each name below
+    stands for its module and imports it the moment a handler reads an
+    attribute.
+
+    Nothing is cached here: every access goes through ``sys.modules``, so a
+    test that patches an attribute (``monkeypatch.setattr(cli.runner, ...)``
+    reaches the real module through ``__setattr__``) or swaps the module sees
+    the same object every other importer sees.
+    """
+
+    __slots__ = ("_lazy_name",)
+
+    def __init__(self, name: str) -> None:
+        object.__setattr__(self, "_lazy_name", name)
+
+    def _module(self):
+        name = object.__getattribute__(self, "_lazy_name")
+        return sys.modules.get(name) or importlib.import_module(name)
+
+    def __getattr__(self, attr: str):
+        return getattr(self._module(), attr)
+
+    def __setattr__(self, attr: str, value) -> None:
+        setattr(self._module(), attr, value)
+
+    def __delattr__(self, attr: str) -> None:
+        delattr(self._module(), attr)
+
+    def __dir__(self):
+        return dir(self._module())
+
+    def __repr__(self) -> str:
+        return f"<lazy module {object.__getattribute__(self, '_lazy_name')!r}>"
+
+
+def _lazy(name: str) -> _LazyModule:
+    return _LazyModule(f"{__package__}.{name}")
+
+
+borrowing = _lazy("borrowing")
+config = _lazy("config")
+credentials = _lazy("credentials")
+harness_policy = _lazy("harness_policy")
+harnesses = _lazy("harnesses")
+herdr = _lazy("herdr")
+lineage = _lazy("lineage")
+metering = _lazy("metering")
+migrate_mod = _lazy("migrate")
+onboarding = _lazy("onboarding")
+migrate_config = _lazy("migrate_config")
+pi_provider = _lazy("pi_provider")
+provider_spec = _lazy("provider_spec")
+plugins_mod = _lazy("plugins")
+profile = _lazy("profile")
+profile_keys = _lazy("profile_keys")
+prompt_input = _lazy("prompt_input")
+providers = _lazy("providers")
+routing = _lazy("routing")
+prune_mod = _lazy("prune")
+runner = _lazy("runner")
+seed = _lazy("seed")
+settings = _lazy("settings")
+store = _lazy("store")
+template = _lazy("template")
+usage = _lazy("usage")
+projects = _lazy("projects")
+workspaces = _lazy("workspaces")
+worktree = _lazy("worktree")
+harness_def = _lazy("daemon.harness")
+
+
+# The modules that add their own subcommands, in registration order (the
+# order ``claunch --help`` lists them in), and the top-level names each adds.
+# ``build_parser(argv)`` imports only the module whose name ``argv`` selects;
+# tests/test_cli_lazy.py checks this table against what each module's
+# ``register`` actually adds.
+SUBCOMMAND_MODULES = (
+    ("cli_sessions", (
+        "a", "attach", "attach-session", "capture-pane", "clear",
+        "clear-sessions", "daemon", "deliver-now", "delivery-hold", "detach",
+        "handoff", "hold", "keep-alive", "kill-session", "lss",
+        "migrate-session", "new", "new-session", "notice", "progress",
+        "quick-fork", "reborrow", "rebrief", "reparent", "resize", "respawn",
+        "retro", "send-keys", "sessions", "set-model", "skip-permissions",
+        "spawn", "wait-for", "web",
+    )),
+    ("cli_basetemp", ("basetemp",)),
+    ("cli_mesh", ("mesh",)),
+    ("cli_cflow", ("cflow",)),
+    ("cli_cflow2", ("cflow2",)),
+    ("cli_sync", ("sync", "sync-server")),
+    ("cli_workspace", ("workspace", "ws")),
+    ("cli_reposync", ("reposync",)),
+    ("cli_project", ("proj", "project")),
+    ("cli_beads", ("beads",)),
+    ("cli_keys", ("keys",)),
+    ("cli_search", ("rag", "search")),
+    ("cli_transcript", ("transcript",)),
+    ("cli_plugins", ("apply", "plugin", "shared")),
+    ("cli_report", ("report",)),
+    ("cli_gate", ("gate",)),
+    ("cli_delayed_sweep", ("delayed-sweep",)),
+    ("cli_merge_train", ("merge-train",)),
+    ("cli_spec", ("spec",)),
+    ("cli_milestone", ("milestone",)),
+    ("cli_sim", ("sim",)),
+    ("cli_shell", ("shell",)),
+    ("cli_data_apply", ("data-apply",)),
+    ("cli_commits", ("commits",)),
+    ("cli_window", ("window",)),
+    ("cli_nudge", ("nudge",)),
+    ("cli_threads", ("thread",)),
+    ("cli_worktree", ("worktree",)),
+    ("cli_vm", ("vm",)),
+    ("cli_connections", ("connections", "conns")),
+    ("cli_loops", ("loops",)),
+    ("cli_operators", ("operators",)),
+)
+_COMMAND_MODULE = {
+    command: module for module, commands in SUBCOMMAND_MODULES for command in commands
+}
+for _module_name, _commands in SUBCOMMAND_MODULES:
+    globals()[_module_name] = _lazy(_module_name)
+del _module_name, _commands
+
+# Names this module used to import eagerly, still readable as ``cli.<name>``.
+_LAZY_NAMES = {
+    "CflowError": ("cflow.engine", "CflowError"),
+    "WorkflowError": ("cflow.model", "WorkflowError"),
+    "CflowStateError": ("cflow.state", "StateError"),
+    "DaemonClientError": ("daemon_client", "DaemonClientError"),
+    "DaemonSpooled": ("daemon_client", "DaemonSpooled"),
+    "CredentialsError": ("credentials", "CredentialsError"),
+    "LineageError": ("lineage", "LineageError"),
+    "MigrateError": ("migrate", "MigrateError"),
+    "PromptInputError": ("prompt_input", "PromptInputError"),
+    "ProviderError": ("providers", "ProviderError"),
+    "RoutingError": ("routing", "RoutingError"),
+    "SyncError": ("sync", "SyncError"),
+    "SyncServerError": ("syncserver.docs", "SyncServerError"),
+    "WizardUnavailable": ("wizard", "WizardUnavailable"),
+}
+
+
+def __getattr__(name: str):
+    try:
+        module, attr = _LAZY_NAMES[name]
+    except KeyError:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
+    return getattr(importlib.import_module(f"{__package__}.{module}"), attr)
 
 
 # --------------------------------------------------------------------------- #
@@ -176,7 +258,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if args.parent:
         profile.require(args.parent)  # fail before creating if parent is missing
     if args.harness and harnesses.get(args.harness) is None:
-        raise LineageError(
+        raise lineage.LineageError(
             f"unknown harness {args.harness!r} (known: {', '.join(harnesses.names())})"
         )
     # Validate the would-be config before creating a directory. A denied
@@ -285,7 +367,7 @@ def _provider_cell(p: profile.Profile, doc: dict) -> str:
         return str(own)
     try:
         effective = providers.resolve_name(p, doc)
-    except LineageError:
+    except lineage.LineageError:
         return "?"
     if effective == providers.DEFAULT_PROVIDER:
         return "-"
@@ -314,13 +396,13 @@ def _cmd_list(_args: argparse.Namespace) -> int:
     for p, _ in rows:
         try:
             selected[p.name] = lineage.effective_harness(p)
-        except LineageError:
+        except lineage.LineageError:
             selected[p.name] = "?"
     hwidth = max(len(v) for v in selected.values())
     for p, depth in rows:
         try:
             flag = labels[lineage.login_state(p)]
-        except LineageError:  # broken lineage must not abort the listing
+        except lineage.LineageError:  # broken lineage must not abort the listing
             flag = "parent cycle"
         parent = lineage.get_parent(p)
         # the indent already shows a resolved parent; only call out broken links
@@ -584,7 +666,7 @@ def _credential_profile(value: str, command: str) -> profile.Profile:
     """Resolve the base profile used by the one shared credential file."""
     name, harness_override = profile.split_selector(value)
     if harness_override:
-        raise CredentialsError(
+        raise credentials.CredentialsError(
             f"{command} targets the base profile because all harness variants "
             f"share one token; use 'claunch {command} {name}'"
         )
@@ -595,7 +677,7 @@ def _cmd_set_token(args: argparse.Namespace) -> int:
     p = _credential_profile(args.name, "set-token")
     if args.clear:
         if args.token:
-            raise CredentialsError("give a token or --clear, not both")
+            raise credentials.CredentialsError("give a token or --clear, not both")
         removed = credentials.clear_token(p)
         if removed:
             print(f"cleared stored token for profile {p.name!r} ({', '.join(removed)})")
@@ -618,7 +700,7 @@ def _cmd_set_token(args: argparse.Namespace) -> int:
             )
             return 0
     except profile_keys.KeysError as exc:
-        raise CredentialsError(str(exc)) from exc
+        raise credentials.CredentialsError(str(exc)) from exc
     credentials.save_token(p, token)
     print(f"stored token for profile {p.name!r}")
     return 0
@@ -627,7 +709,7 @@ def _cmd_set_token(args: argparse.Namespace) -> int:
 def _cmd_set_harness(args: argparse.Namespace) -> int:
     p = profile.require(args.name)
     if args.clear and args.harness:
-        raise LineageError("give a harness name or --clear, not both")
+        raise lineage.LineageError("give a harness name or --clear, not both")
     if args.clear:
         lineage.clear_harness(p)
         effective, source = lineage.harness_with_source(p)
@@ -650,14 +732,14 @@ def _cmd_get_token(args: argparse.Namespace) -> int:
     if args.own:
         token = credentials.own_token(p)
         if not token:
-            raise CredentialsError(
+            raise credentials.CredentialsError(
                 f"profile {p.name!r} has no token of its own "
                 f"(run 'claunch login {p.name}' first)"
             )
     else:
         token = lineage.lookup_token(p)
         if not token:
-            raise CredentialsError(
+            raise credentials.CredentialsError(
                 f"no token for profile {p.name!r}; "
                 f"run 'claunch login {p.name}' first"
             )
@@ -794,21 +876,21 @@ def _cmd_tools(args: argparse.Namespace) -> int:
     harness_name = args.harness or "pi"
     entry = harnesses.get(harness_name)
     if entry is None:
-        raise LineageError(f"unknown harness {harness_name!r}")
+        raise lineage.LineageError(f"unknown harness {harness_name!r}")
     if not entry.tools:
         print(f"harness {harness_name!r} declares no builtin tools")
         return 0
     changes = {}
     for name in args.on or []:
         if name not in entry.tools:
-            raise LineageError(
+            raise lineage.LineageError(
                 f"unknown tool {name!r} for harness {harness_name!r} "
                 f"(known: {', '.join(entry.tools)})"
             )
         changes[name] = True
     for name in args.off or []:
         if name not in entry.tools:
-            raise LineageError(
+            raise lineage.LineageError(
                 f"unknown tool {name!r} for harness {harness_name!r} "
                 f"(known: {', '.join(entry.tools)})"
             )
@@ -932,7 +1014,7 @@ def _cmd_providers(_args: argparse.Namespace) -> int:
         try:
             ttl = providers.prompt_cache_ttl(name, doc)
             suffix += f"  [prompt cache: {ttl['ttl']}, {ttl['source']}]"
-        except ProviderError:
+        except providers.ProviderError:
             pass
         print(f"  {name}{suffix}")
         for line in _spec_lines(name, doc):
@@ -1588,7 +1670,47 @@ def _bar(pct: float, width: int = 20) -> str:
 # --------------------------------------------------------------------------- #
 # parser
 # --------------------------------------------------------------------------- #
-def build_parser() -> argparse.ArgumentParser:
+def _selected_command(argv: Optional[List[str]]) -> Optional[str]:
+    """The subcommand name ``argv`` selects, or None when that is not plain.
+
+    Only the top-level options are skipped: ``-L``/``--instance`` and its
+    value. Anything else before the command (``--help``, ``--version``, an
+    abbreviation argparse would accept) gives None, and the caller then
+    builds the whole parser -- the answer stays argparse's either way.
+    """
+    if argv is None:
+        return None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("-L", "--instance"):
+            i += 2
+            continue
+        if tok.startswith("--instance=") or (tok.startswith("-L") and len(tok) > 2):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return None
+        return tok
+    return None
+
+
+def _modules_to_register(argv: Optional[List[str]]) -> List[str]:
+    """Every subcommand module, or only the one ``argv`` names."""
+    module = _COMMAND_MODULE.get(_selected_command(argv) or "")
+    if module is not None:
+        return [module]
+    return [name for name, _ in SUBCOMMAND_MODULES]
+
+
+def build_parser(argv: Optional[List[str]] = None) -> argparse.ArgumentParser:
+    """The ``claunch`` parser.
+
+    With ``argv``, a command that belongs to a subcommand module registers
+    that module alone, so the others are never imported; without it (or for
+    a built-in command, ``--help`` or a name nobody registers) every module
+    registers, as ``claunch --help`` and the tests need.
+    """
     parser = argparse.ArgumentParser(
         prog="claunch",
         description="Run CLI agent harnesses under isolated profiles and authentication.",
@@ -2022,38 +2144,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mcp.set_defaults(func=_cmd_mcp)
 
-    cli_sessions.register(sub)
-    cli_basetemp.register(sub)
-    cli_mesh.register(sub)
-    cli_cflow.register(sub)
-    cli_cflow2.register(sub)
-    cli_sync.register(sub)
-    cli_workspace.register(sub)
-    cli_reposync.register(sub)
-    cli_project.register(sub)
-    cli_beads.register(sub)
-    cli_keys.register(sub)
-    cli_search.register(sub)
-    cli_transcript.register(sub)
-    cli_plugins.register(sub)
-    cli_report.register(sub)
-    cli_gate.register(sub)
-    cli_delayed_sweep.register(sub)
-    cli_merge_train.register(sub)
-    cli_spec.register(sub)
-    cli_milestone.register(sub)
-    cli_sim.register(sub)
-    cli_shell.register(sub)
-    cli_data_apply.register(sub)
-    cli_commits.register(sub)
-    cli_window.register(sub)
-    cli_nudge.register(sub)
-    cli_threads.register(sub)
-    cli_worktree.register(sub)
-    cli_vm.register(sub)
-    cli_connections.register(sub)
-    cli_loops.register(sub)
-    cli_operators.register(sub)
+    for module_name in _modules_to_register(argv):
+        importlib.import_module(f"{__package__}.{module_name}").register(sub)
 
     return parser
 
@@ -2063,9 +2155,58 @@ def _harden_console() -> None:
     stdio.harden_console()
 
 
+def _daemon_spooled():
+    from .daemon_client import DaemonSpooled
+
+    return DaemonSpooled
+
+
+def _handled_errors() -> tuple:
+    """The errors ``main`` prints as one ``error:`` line (exit 1).
+
+    A function so the modules that define them load only when an exception
+    actually reaches ``main`` -- an ``except`` clause evaluates its tuple
+    then, not when the ``try`` starts.
+    """
+    from .cflow.engine import CflowError
+    from .cflow.model import WorkflowError
+    from .cflow.state import StateError as CflowStateError
+    from .daemon_client import DaemonClientError
+    from .sync import SyncError
+    from .syncserver.docs import SyncServerError
+    from .wizard import WizardUnavailable
+
+    return (
+        profile.ProfileError,
+        harness_policy.HarnessPolicyError,
+        borrowing.BorrowError,
+        runner.RunnerError,
+        usage.UsageError,
+        credentials.CredentialsError,
+        lineage.LineageError,
+        migrate_mod.MigrateError,
+        prompt_input.PromptInputError,
+        providers.ProviderError,
+        routing.RoutingError,
+        store.StoreError,
+        SyncError,
+        SyncServerError,
+        DaemonClientError,
+        CflowError,
+        WorkflowError,
+        CflowStateError,
+        workspaces.WorkspaceError,
+        projects.ProjectError,
+        worktree.WorktreeError,
+        WizardUnavailable,
+    )
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     _harden_console()
-    parser = build_parser()
+    if argv is None:
+        argv = sys.argv[1:]
+    parser = build_parser(argv)
     args = parser.parse_args(argv)
     if getattr(args, "instance", None):
         try:
@@ -2094,35 +2235,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         # config, materialize declared-but-missing profile dirs) before running.
         bootstrap.run()
         return args.func(args)
-    except DaemonSpooled as exc:
+    except _daemon_spooled() as exc:
         # Queued for the daemon, not lost: a nonzero exit here would read
         # as "send again", and a resend is a second message (claunch-19liw.2.1).
         print(str(exc))
         return 0
-    except (
-        profile.ProfileError,
-        harness_policy.HarnessPolicyError,
-        borrowing.BorrowError,
-        runner.RunnerError,
-        usage.UsageError,
-        CredentialsError,
-        LineageError,
-        MigrateError,
-        PromptInputError,
-        ProviderError,
-        RoutingError,
-        store.StoreError,
-        SyncError,
-        SyncServerError,
-        DaemonClientError,
-        CflowError,
-        WorkflowError,
-        CflowStateError,
-        workspaces.WorkspaceError,
-        projects.ProjectError,
-        worktree.WorktreeError,
-        WizardUnavailable,
-    ) as exc:
+    except _handled_errors() as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
