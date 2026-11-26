@@ -1148,17 +1148,201 @@ BROWSER_CHECKS = [
 ]
 
 
+#: Seconds a harness may run, in the shared runner as in its own process.
+CHECK_TIMEOUT = 60
+#: Seconds past CHECK_TIMEOUT to wait for the runner's answer before it is
+#: taken as broken (it terminates a harness at CHECK_TIMEOUT itself).
+CHECK_RUNNER_GRACE = 30
+
+
+class CheckRunner:
+    """tests/web/check_runner.cjs: one node process per pytest process that
+    runs each ``*_check.js`` in a fresh worker thread (claunch-kj7f1).
+
+    A harness the runner ran is judged by the runner's answer, pass or fail.
+    Only a runner that cannot answer -- it did not start, died, wrote
+    something that is not an answer, or gave none in time -- sends that one
+    harness to its own node process (``run`` returns ``None``), and the runner
+    is restarted for the next one. So a failing harness is never run twice,
+    and a fallback can only follow a runner fault.
+    """
+
+    def __init__(self, node, argv=None):
+        self.node = node
+        self.argv = argv or [node, str(WEB / "check_runner.cjs")]
+        self.proc = None
+        self.lines = None
+
+    def _start(self):
+        import queue
+        import threading
+
+        self.proc = subprocess.Popen(
+            self.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+        )
+        lines = self.lines = queue.Queue()
+        out = self.proc.stdout
+
+        def read():
+            for line in out:
+                lines.put(line)
+            lines.put(None)
+
+        threading.Thread(target=read, daemon=True).start()
+
+    def close(self):
+        proc, self.proc = self.proc, None
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.stdin.close()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+
+    def run(self, path, timeout=CHECK_TIMEOUT):
+        """``CompletedProcess`` for the harness at ``path``, or ``None`` when the
+        runner could not answer. A harness past ``timeout`` raises
+        ``subprocess.TimeoutExpired``, as ``subprocess.run`` does."""
+        import queue
+
+        argv = [self.node, str(path)]
+        try:
+            if self.proc is None or self.proc.poll() is not None:
+                self._start()
+            self.proc.stdin.write(json.dumps(
+                {"file": str(path), "timeout_ms": int(timeout * 1000)}) + "\n")
+            self.proc.stdin.flush()
+            line = self.lines.get(timeout=timeout + CHECK_RUNNER_GRACE)
+            answer = json.loads(line) if line else None
+        except (OSError, ValueError, queue.Empty):
+            answer = None
+        if not isinstance(answer, dict) or "code" not in answer:
+            self.close()
+            return None
+        if answer.get("timed_out"):
+            raise subprocess.TimeoutExpired(argv, timeout, answer.get("stdout"), answer.get("stderr"))
+        return subprocess.CompletedProcess(
+            argv, answer["code"], answer.get("stdout", ""), answer.get("stderr", ""))
+
+
+_CHECK_RUNNER = {}
+
+
+def _check_runner(node):
+    runner = _CHECK_RUNNER.get(node)
+    if runner is None:
+        import atexit
+
+        runner = _CHECK_RUNNER[node] = CheckRunner(node)
+        atexit.register(runner.close)
+    return runner
+
+
 @pytest.mark.parametrize("script", CHECKS)
 def test_topology_diagram_logic(script):
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed")
     started = time.monotonic()
-    proc = _run_node(
-        [node, str(WEB / script)],
-        capture_output=True, text=True, encoding="utf-8", timeout=60,
-    )
+    proc = _check_runner(node).run(WEB / script)
+    if proc is None:   # the runner could not answer; the harness gets its own process
+        started = time.monotonic()
+        proc = _run_node(
+            [node, str(WEB / script)],
+            capture_output=True, text=True, encoding="utf-8", timeout=CHECK_TIMEOUT,
+        )
     assert proc.returncode == 0, _node_failure(script, proc, started)
+
+
+def _runner_or_skip():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    return CheckRunner(node)
+
+
+def test_the_check_runner_reports_each_harness_by_itself(tmp_path):
+    """One failing harness among passing ones is the one failure, and what a
+    harness leaves on its globals is not there for the next: each runs in its
+    own worker (claunch-kj7f1)."""
+    scripts = {
+        "a_check.js": "globalThis.leaked = 1; console.log('a ran');",
+        "b_check.js": "if (globalThis.leaked !== undefined) process.exit(9);"
+                      " require('assert').equal(1, 2);",
+        "c_check.js": "if (globalThis.leaked !== undefined) process.exit(9); console.log('c ran');",
+        "d_check.js": "process.exitCode = 3;",
+        "e_check.js": "setTimeout(() => { throw new Error('late'); }, 5);",
+    }
+    for name, body in scripts.items():
+        (tmp_path / name).write_text(body, encoding="utf-8")
+    runner = _runner_or_skip()
+    try:
+        got = {name: runner.run(tmp_path / name) for name in scripts}
+    finally:
+        runner.close()
+    assert all(p is not None for p in got.values()), "the runner answered every harness"
+    assert {n: p.returncode for n, p in got.items()} == {
+        "a_check.js": 0, "b_check.js": 1, "c_check.js": 0, "d_check.js": 3, "e_check.js": 1}
+    assert "a ran" in got["a_check.js"].stdout and "c ran" in got["c_check.js"].stdout
+    assert "AssertionError" in got["b_check.js"].stderr
+    assert "late" in got["e_check.js"].stderr
+
+
+def test_the_check_runner_reads_utf8_as_node_does(tmp_path):
+    """check_runner.cjs decodes `readFileSync(p, "utf8")` itself; the string is
+    the one node's own decoder gives, a BOM, a broken sequence and all, and
+    every other kind of read is node's untouched."""
+    data = tmp_path / "data.txt"
+    data.write_bytes(b"\xef\xbb\xbfa\xc3\xa9 \xe2\x86\x92 \xff\xfe end\n")
+    (tmp_path / "read_check.js").write_text(f"""
+const assert = require("assert");
+const fs = require("fs");
+const f = {json.dumps(str(data))};
+const want = new TextDecoder("utf-8", {{ ignoreBOM: true }}).decode(fs.readFileSync(f));
+assert.equal(fs.readFileSync(f, "utf8"), want);
+assert.equal(fs.readFileSync(f, "UTF-8"), want);
+assert.equal(fs.readFileSync(f, {{ encoding: "utf8", flag: "r" }}), want);
+assert.ok(Buffer.isBuffer(fs.readFileSync(f)));
+assert.equal(fs.readFileSync(f, "latin1"), fs.readFileSync(f).toString("latin1"));
+assert.throws(() => fs.readFileSync(f + ".missing", "utf8"), {{ code: "ENOENT" }});
+""", encoding="utf-8")
+    runner = _runner_or_skip()
+    try:
+        proc = runner.run(tmp_path / "read_check.js")
+    finally:
+        runner.close()
+    assert proc is not None and proc.returncode == 0, proc and proc.stderr
+
+
+def test_the_check_runner_ends_a_harness_at_its_timeout(tmp_path):
+    (tmp_path / "slow_check.js").write_text("setInterval(() => {}, 1000);", encoding="utf-8")
+    (tmp_path / "ok_check.js").write_text("", encoding="utf-8")
+    runner = _runner_or_skip()
+    try:
+        with pytest.raises(subprocess.TimeoutExpired):
+            runner.run(tmp_path / "slow_check.js", timeout=0.5)
+        assert runner.run(tmp_path / "ok_check.js").returncode == 0, "the runner goes on after a timeout"
+    finally:
+        runner.close()
+
+
+def test_a_runner_that_cannot_answer_hands_the_harness_back(tmp_path):
+    """``None`` is only for a broken runner: one that exits without an answer,
+    or answers with something that is not one. The test then runs the harness
+    in its own process."""
+    node = _runner_or_skip().node
+    script = tmp_path / "x_check.js"
+    script.write_text("", encoding="utf-8")
+    for body in ("process.exit(0);", "process.stdin.once('data', () => console.log('not json'));"):
+        broken = tmp_path / "broken.cjs"
+        broken.write_text(body, encoding="utf-8")
+        runner = CheckRunner(node, argv=[node, str(broken)])
+        try:
+            assert runner.run(script) is None, body
+        finally:
+            runner.close()
 
 
 def test_every_harness_is_registered():
