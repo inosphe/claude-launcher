@@ -144,23 +144,33 @@ def test_compaction_key_is_merged_into_the_files_block(home):
     assert block == {"hook": False, "custom_note": "kept", "measure": True}
 
 
-@pytest.mark.parametrize("bad", [
+#: Bad bodies sent through the endpoint: one per kind of refusal the handler
+#: has (unknown key, a nested block, bool slot, number slot given a string or
+#: a bool, int slot given a fraction, both range ends, a body whose second key
+#: is the bad one). Each starts an aiohttp server, so the rest of the table is
+#: checked against the same validator without one (claunch-7ygny.1).
+_BAD_OVER_HTTP = [
+    {"compaction": {"hook": False}},
     {"session_reminder_reduce": "yes"},
-    {"session_reminder_reduce": 1},
+    {"compaction.ctx_drop": "0.3"},
+    {"session_reminder_full_every": True},
+    {"session_reminder_full_every": 2.5},
     {"session_reminder_full_every": 0},
     {"session_reminder_full_every": 1001},
-    {"session_reminder_full_every": 2.5},
-    {"session_reminder_full_every": True},
+    {"compaction.ctx_cooltime": -1},
+    {"compaction.ctx_drop": 0.96},
+    {"flow_reply_reduce": True, "flow_reply_full_every": 99999},
+]
+
+#: The other rows: every one must still be refused by the check the handler
+#: runs per key, so a range or type that loosens for one key fails here.
+_BAD_BY_CHECK = [
+    {"session_reminder_reduce": 1},
     {"flow_reply_full_every": -1},
     {"compaction.ctx_drop": 0},
-    {"compaction.ctx_drop": 0.96},
-    {"compaction.ctx_drop": "0.3"},
-    {"compaction.ctx_cooltime": -1},
     {"compaction.hook": None},
-    {"compaction": {"hook": False}},
     {"compaction.not_a_key": True},
     {"window_guard": False},
-    {"flow_reply_reduce": True, "flow_reply_full_every": 99999},
     {"thread_read_context": -1},
     {"thread_read_context": 101},
     {"thread_guest_tail": 0},
@@ -179,7 +189,18 @@ def test_compaction_key_is_merged_into_the_files_block(home):
     {"sessions_default_limit": 10001},
     {"sessions_default_limit": 2.5},
     {"thread_read_context": 3, "sessions_default_limit": -1},
-])
+]
+
+
+def test_every_bad_row_is_refused_by_the_per_key_check():
+    from claude_launcher.daemon.api import _check_reduce_setting
+
+    accepted = [bad for bad in _BAD_BY_CHECK
+                if not any(_check_reduce_setting(k, v)[1] for k, v in bad.items())]
+    assert accepted == []
+
+
+@pytest.mark.parametrize("bad", _BAD_OVER_HTTP)
 def test_bad_values_are_refused_whole(home, bad):
     async def body(client):
         resp = await client.put("/api/reduce-settings", headers=BEARER, json={"values": bad})

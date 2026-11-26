@@ -329,32 +329,6 @@ def _export(rig, name):
     return _axes(path)
 
 
-def test_register_write_push_carries_the_four_axes(backup_rig):
-    """Obstacle-free half: register, write, push, and read it back remotely."""
-    rig = backup_rig
-    before = _export(rig, "before.jsonl")
-    assert before == {"issues": 2, "comments": 1, "edges": 1, "tombstones": 0}
-
-    # dolt.auto-commit defaults to on, so no explicit commit is needed --
-    # but assert it rather than assume, because push only sends commits.
-    rc, out, _ = _run(rig["db"] + ["config", "get", "dolt.auto-commit"],
-                      rig["root"], rig["env"])
-    assert "on" in out, out
-
-    rc, out, err = _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                                     _url(rig['remote'])],
-                        rig["root"], rig["env"])
-    assert rc == 0, err
-    rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
-                                     "--remote", "origin"],
-                        rig["root"], rig["env"])
-    assert rc == 0, (out, err)
-
-    refs = _run(["git", "-C", str(rig["remote"]), "for-each-ref",
-                 "--format=%(refname)"], rig["root"], rig["env"])[1]
-    assert "refs/dolt/data" in refs, refs
-
-
 def test_obstacle_1_board_dot_beads_deletion_does_not_delete_the_data(backup_rig):
     """OBSERVATION 1, re-measured: the data lives in the server's data root.
 
@@ -417,7 +391,7 @@ def test_obstacle_2_dropping_the_database_alone_leaves_a_stale_cache(backup_rig)
         "bd's own post-clone bootstrap can open a restored store, and the "
         "measurement says it cannot. The working restore path (dolt CLI clone "
         "placed in <shared>/dolt/<db>) is pinned green by "
-        "test_obstacle_3_answer_cli_clone_lands_where_the_server_expects. "
+        "test_the_clone_command_in_the_runbook_restores_a_board. "
         "Restore implementation is HELD pending the user's decision -- see "
         "claunch-v9bpb comment 9, 'Restore procedure (awaiting the user's "
         "decision)' and comment 8 '(나)(가)(라) results'. strict=False on "
@@ -455,7 +429,24 @@ def test_obstacle_3_clearing_the_data_root_clones_but_reads_empty(backup_rig):
         f"bootstrap said: {(out + err)[:600]}\nbefore={before} after={after}")
 
 
-def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatch,
+@pytest.fixture
+def rig_env(tmp_path):
+    """The env dict ``backup_rig`` carries, without the board behind it.
+
+    The two hereditary-env pins below read only ``backup_rig["env"]``, and
+    that dict is ``_env(home, port)`` -- the same call ``_backup_rig_body``
+    makes. Building the board for them restored and restarted a Dolt server
+    per test (2.0-2.3 s each, one worker, claunch-7ygny.1) to hand over a
+    dict that needs neither, and an xdist worker whose first rig test was
+    one of these also built the module template. Not checked here: that
+    ``_backup_rig_body`` still builds its env with ``_env()``.
+    """
+    home = tmp_path / "home"
+    home.mkdir()
+    return _env(home, _free_port())
+
+
+def test_the_fixture_never_reaches_the_machines_gitconfig(rig_env, monkeypatch,
                                                           tmp_path):
     """The incident pin (claunch-v9bpb).
 
@@ -502,12 +493,12 @@ def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatc
         "BEADS_DIR": str(tmp_path / "machine-beads-dir-never-created"),
     }
     for key, value in planted.items():
-        assert key not in backup_rig["env"], (
+        assert key not in rig_env, (
             f"{key} is set by _env(), so a planted value would be masked")
         monkeypatch.setenv(key, value)
 
     # The exact composition subprocess will receive.
-    handed = _child_env(backup_rig["env"])
+    handed = _child_env(rig_env)
     leaked = [key for key in HEREDITARY
               if os.environ.get(key) is not None
               and handed.get(key) == os.environ.get(key)]
@@ -532,7 +523,7 @@ def test_the_fixture_never_reaches_the_machines_gitconfig(backup_rig, monkeypatc
     # write anywhere.
 
 
-def test_a_hereditary_path_does_not_survive_into_the_child_env(backup_rig):
+def test_a_hereditary_path_does_not_survive_into_the_child_env(rig_env):
     """``BEADS_DIR`` and friends must be GONE, not blanked.
 
     An empty ``BEADS_DIR`` is a path to bd, and ``GIT_DIR`` set at all changes
@@ -542,12 +533,12 @@ def test_a_hereditary_path_does_not_survive_into_the_child_env(backup_rig):
     # Deliberately NOT "env = _child_env(...)" here: a failing assertion in
     # this frame would make pytest render that dict, and it holds credentials.
     # Every value below is a scalar.
-    leaked = _leaked_keys(backup_rig["env"])
+    leaked = _leaked_keys(rig_env)
     assert leaked == (), (
         "hereditary variables carried into the child env: "
         + ", ".join(leaked))
-    assert _child_env(backup_rig["env"]).get("GIT_CONFIG_NOSYSTEM") == "1"
-    assert _child_env(backup_rig["env"]).get("HOME") != os.environ.get("HOME")
+    assert _child_env(rig_env).get("GIT_CONFIG_NOSYSTEM") == "1"
+    assert _child_env(rig_env).get("HOME") != os.environ.get("HOME")
 
 
 def _dolt(*args, cwd, env, timeout=300):
@@ -591,43 +582,6 @@ def test_obstacle_3_answer_the_dolt_cli_reads_the_SAME_ref_fine(backup_rig):
                          cwd=clone_dir, env=rig["env"])
     assert rc == 0, (out, err)
     assert "1" in out, out
-
-
-def test_obstacle_3_answer_cli_clone_lands_where_the_server_expects(backup_rig):
-    """(가): can a dolt-CLI clone BE the restored board?
-
-    (나) showed the CLI reads the pushed ref fine while bd's own post-clone
-    init does not. So the wrapper's route would be: clone with the CLI into
-    the server's data directory, then let bd open it. This test asks whether
-    that placement is enough -- i.e. whether bd then reads the rows without
-    running its broken store init.
-
-    It asserts on the OUTCOME (the four axes), not on which command was used.
-    """
-    rig = backup_rig
-    before = _export(rig, "before.jsonl")
-    _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      _url(rig['remote'])], rig["root"], rig["env"])
-    rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
-                                     "--remote", "origin"],
-                        rig["root"], rig["env"])
-    assert rc == 0, (out, err)
-
-    data_root = rig["home"] / ".beads" / "shared-server" / "dolt"
-    server_db = data_root / "rb"
-    assert server_db.exists(), "the server's data dir is not where expected"
-
-    import shutil
-    shutil.rmtree(server_db, ignore_errors=True)
-    rc, out, err = _dolt("clone", _url(rig['remote']), str(server_db),
-                         cwd=rig["root"], env=rig["env"])
-    assert rc == 0, (out, err)
-
-    after = _export(rig, "after.jsonl")
-    assert after == before, (
-        f"a CLI clone placed in the server's data dir did not give bd a "
-        f"readable board: before={before} after={after}\n"
-        f"export said: {after}")
 
 
 @pytest.mark.xfail(
@@ -783,6 +737,16 @@ def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
 
     rig = backup_rig
     before = _export(rig, "doc-before.jsonl")
+    # The board the fixture built, axis by axis. Without it an export that
+    # reads nothing on both sides compares equal and the restore "passes".
+    assert before == {"issues": 2, "comments": 1, "edges": 1, "tombstones": 0}
+
+    # dolt.auto-commit defaults to on, so no explicit commit is needed --
+    # but assert it rather than assume, because push only sends commits.
+    rc, out, _ = _run(rig["db"] + ["config", "get", "dolt.auto-commit"],
+                      rig["root"], rig["env"])
+    assert "on" in out, out
+
     rc, out, err = _run(rig["db"] + ["dolt", "remote", "add", "origin",
                                      _url(rig['remote'])],
                         rig["root"], rig["env"])
@@ -791,6 +755,9 @@ def test_the_clone_command_in_the_runbook_restores_a_board(backup_rig):
                                      "--remote", "origin"],
                         rig["root"], rig["env"])
     assert rc == 0, (out, err)
+    refs = _run(["git", "-C", str(rig["remote"]), "for-each-ref",
+                 "--format=%(refname)"], rig["root"], rig["env"])[1]
+    assert "refs/dolt/data" in refs, refs
 
     data_root = rig["home"] / ".beads" / "shared-server" / "dolt"
     server_db = data_root / "rb"
