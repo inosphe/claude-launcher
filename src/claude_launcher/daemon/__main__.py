@@ -197,9 +197,12 @@ def _drain_abandoned(log_queue: "queue.Queue", real: list, lock_wait: float = 1.
 atexit.register(_stop_logging)
 
 
-# The dump thread, kept so a second registration replaces it.
-_stack_dump_thread = None
-_stack_dump_stop = threading.Event()
+# Kept open for the life of the process: faulthandler writes to its file
+# descriptor from the signal handler, so the file object must not be collected.
+_stack_dump_file = None
+#: What _register_stack_dump could not do, for main() to log once logging is up.
+_stack_dump_problem = ""
+_PREV_USR1 = None
 
 
 def stack_dump_path() -> Path:
@@ -225,71 +228,72 @@ def format_all_stacks() -> str:
     return "".join(out)
 
 
-def _register_stack_dump() -> Optional[Path]:
-    """Append every thread's stack to ``<daemon dir>/stacks.log`` on SIGUSR1
-    (claunch-2ybw3.14, claunch-0ephi.5).
+def _write_all_stacks(_signum=None, _frame=None) -> None:
+    """Python-level SIGUSR1 handler: the whole dump, once the main thread runs Python."""
+    try:
+        text = format_all_stacks()
+        with open(stack_dump_path(), "a", encoding="utf-8") as handle:
+            handle.write(text)
+    except Exception:  # noqa: BLE001 -- a dump must not end the daemon
+        log.warning("SIGUSR1 stack dump failed", exc_info=True)
 
-    The daemon runs on free-threaded Python, where py-spy cannot read the
-    stacks. SIGUSR1 is blocked in the calling thread (the main thread, before
-    the daemon starts others, which inherit the mask) and a dedicated thread
-    waits for it with ``sigwait``, so the dump does not depend on the event
-    loop thread running Python code. No-op where the platform has no SIGUSR1
-    (Windows).
+
+def _register_stack_dump() -> Optional[Path]:
+    """Append stacks to ``<daemon dir>/stacks.log`` on SIGUSR1 (claunch-2ybw3.14,
+    claunch-0ephi.5).
+
+    Two writers, both off a plain signal delivery (no signal mask, so child
+    processes keep SIGUSR1 unblocked):
+
+    * ``faulthandler`` (C level, works while the event loop is stuck in a
+      call) dumps the thread that receives the signal. Linux hands a
+      process-directed signal to the main thread first, so this is the main
+      thread's stack. ``all_threads=True`` is not used: it stops at 100
+      threads, lists the newest first and so lost the main thread on a daemon
+      with ~200 threads.
+    * ``chain=True`` then runs the Python handler, which writes every thread
+      (main first, no cap) as soon as the main thread executes Python again.
+
+    The Python handler needs the main thread to install; elsewhere (tests that
+    run ``main`` in a worker) only the faulthandler part is set up. No-op
+    where the platform has no SIGUSR1 (Windows).
     """
-    global _stack_dump_thread, _stack_dump_stop
+    global _stack_dump_file, _stack_dump_problem, _PREV_USR1
     sig = getattr(signal, "SIGUSR1", None)
-    if sig is None or not hasattr(signal, "sigwait"):
+    if sig is None:
         return None
     path = stack_dump_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # A thread started before this mask does not inherit it, and the kernel
-        # may pick it for a process-directed SIGUSR1, whose default action ends
-        # the process. A Python handler makes that delivery harmless (the dump
-        # is then lost, not the daemon).
+        handle = open(path, "a", encoding="utf-8")
         if threading.current_thread() is threading.main_thread():
-            signal.signal(sig, lambda *_: None)
-        signal.pthread_sigmask(signal.SIG_BLOCK, {sig})
-        early = [t.name for t in threading.enumerate() if t is not threading.current_thread()]
-        if early:
-            log.warning("SIGUSR1 mask set after %d thread(s) started (%s); a signal "
-                        "they receive is ignored, not dumped", len(early), ", ".join(early))
-    except (OSError, ValueError) as exc:
-        log.warning("could not register the SIGUSR1 stack dump (%s)", exc)
+            _PREV_USR1 = signal.signal(sig, _write_all_stacks)
+        faulthandler.register(sig, file=handle, all_threads=False, chain=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        _stack_dump_problem = f"could not register the SIGUSR1 stack dump ({exc})"
         return None
-    if _stack_dump_thread is not None:
-        _unregister_stack_dump()
-    stop = _stack_dump_stop = threading.Event()
-
-    def wait() -> None:
-        signal.pthread_sigmask(signal.SIG_BLOCK, {sig})
-        while not stop.is_set():
-            signal.sigwait({sig})
-            if stop.is_set():
-                return
-            try:
-                text = format_all_stacks()
-                with open(path, "a", encoding="utf-8") as handle:
-                    handle.write(text)
-            except Exception:  # noqa: BLE001 -- a dump must not end the waiter
-                log.warning("SIGUSR1 stack dump failed", exc_info=True)
-
-    thread = threading.Thread(target=wait, name="stack-dump", daemon=True)
-    _stack_dump_thread = thread
-    thread.start()
+    if _stack_dump_file is not None and _stack_dump_file is not handle:
+        with contextlib.suppress(OSError):
+            _stack_dump_file.close()
+    _stack_dump_file = handle
     return path
 
 
 def _unregister_stack_dump() -> None:
-    """Stop the dump thread (tests); SIGUSR1 stays blocked in this thread."""
-    global _stack_dump_thread
-    thread, _stack_dump_thread = _stack_dump_thread, None
-    if thread is None:
+    """Undo ``_register_stack_dump`` (tests)."""
+    global _stack_dump_file, _PREV_USR1
+    sig = getattr(signal, "SIGUSR1", None)
+    if sig is None:
         return
-    _stack_dump_stop.set()
-    if thread.ident is not None:
-        signal.pthread_kill(thread.ident, signal.SIGUSR1)  # wakes its sigwait
-    thread.join(5)
+    with contextlib.suppress(Exception):
+        faulthandler.unregister(sig)
+    if _PREV_USR1 is not None and threading.current_thread() is threading.main_thread():
+        signal.signal(sig, _PREV_USR1)
+    _PREV_USR1 = None
+    if _stack_dump_file is not None:
+        with contextlib.suppress(OSError):
+            _stack_dump_file.close()
+        _stack_dump_file = None
 
 
 def _quiet_reset_errors(loop: asyncio.AbstractEventLoop) -> None:
@@ -1549,12 +1553,13 @@ def main(argv=None) -> int:
         os.chdir(daemon_client.daemon_cwd())
     except OSError:
         pass
-    # The SIGUSR1 mask goes first: threads started after it inherit it.
     dump_path = _register_stack_dump()
     _setup_logging(args.foreground)
     if dump_path is not None:
         log.info("SIGUSR1 writes every thread's stack to %s (kill -USR1 %d)",
                  dump_path, os.getpid())
+    elif _stack_dump_problem:
+        log.warning("%s", _stack_dump_problem)
     if scrubbed:
         log.info("removed session variables from the daemon environment: %s",
                  ", ".join(scrubbed))

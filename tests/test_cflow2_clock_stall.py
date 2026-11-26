@@ -243,61 +243,48 @@ def test_sigusr1_appends_every_threads_stack_under_the_daemon_dir(monkeypatch, t
     from claude_launcher.daemon import __main__ as daemon_main
 
     monkeypatch.setattr(daemon_main, "stack_dump_path", lambda: tmp_path / "stacks.log")
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-    old_handler = signal.getsignal(signal.SIGUSR1)
-    # A thread started before the mask: a signal it receives must not end the process.
     release = threading.Event()
-    early = threading.Thread(target=release.wait, name="early-thread", daemon=True)
-    early.start()
-    stoppers = []
+    threads = [threading.Thread(target=release.wait, name=f"filler-{i}", daemon=True)
+               for i in range(120)]  # more than faulthandler's 100-thread cap
     try:
+        for t in threads:
+            t.start()
         path = daemon_main._register_stack_dump()
         assert path == tmp_path / "stacks.log"
-        # More than faulthandler's 100-thread cap.
-        for i in range(120):
-            t = threading.Thread(target=release.wait, name=f"filler-{i}", daemon=True)
-            t.start()
-            stoppers.append(t)
-        # Straight at the dump thread: a process-directed signal may be taken by
-        # a thread that predates the mask (the next test covers that case).
-        signal.pthread_kill(daemon_main._stack_dump_thread.ident, signal.SIGUSR1)
+        os.kill(os.getpid(), signal.SIGUSR1)
         deadline = time.time() + 5
-        while not (path.exists() and path.read_text()) and time.time() < deadline:
-            time.sleep(0.02)
+        while "MainThread" not in (path.read_text() if path.exists() else "") \
+                and time.time() < deadline:
+            time.sleep(0.02)  # the Python handler runs once the main thread is back in Python
         text = path.read_text()
+        assert "Stack (most recent call first)" in text  # faulthandler: the receiving (main) thread
         assert "MainThread" in text
         assert "test_sigusr1_appends_every_threads_stack_under_the_daemon_dir" in text
-        assert text.count("\nThread 0x") >= 122
-        assert text.index("MainThread") < text.index("early-thread")
+        assert text.count("\nThread 0x") >= 121
+        assert "filler-0" in text and "filler-119" in text
     finally:
         release.set()
         daemon_main._unregister_stack_dump()
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-        signal.signal(signal.SIGUSR1, old_handler)
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="no SIGUSR1 on this platform")
-def test_sigusr1_taken_by_an_unmasked_thread_does_not_end_the_process(monkeypatch, tmp_path):
-    """The handler is Python-level, so a thread that missed the mask survives the signal."""
+def test_registering_the_dump_leaves_sigusr1_unblocked_for_child_processes(monkeypatch, tmp_path):
+    """A signal mask is inherited across fork/exec; a blocked SIGUSR1 would reach every
+    session shell and window-verdict root the daemon starts."""
+    import subprocess
+    import sys
+
     from claude_launcher.daemon import __main__ as daemon_main
 
     monkeypatch.setattr(daemon_main, "stack_dump_path", lambda: tmp_path / "stacks.log")
-    old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
-    old_handler = signal.getsignal(signal.SIGUSR1)
     try:
         daemon_main._register_stack_dump()
-        assert signal.getsignal(signal.SIGUSR1) is not signal.SIG_DFL
-        hit = []
-        # pthread_kill to a thread whose mask is empty: the delivery the mask does not cover.
-        def target():
-            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGUSR1})
-            signal.pthread_kill(threading.get_ident(), signal.SIGUSR1)
-            hit.append(True)
-        t = threading.Thread(target=target)
-        t.start()
-        t.join(5)
-        assert hit == [True]
+        assert signal.SIGUSR1 not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        out = subprocess.run(
+            [sys.executable, "-c",
+             "import re;print(re.search(r'SigBlk:\\s*([0-9a-f]+)', open('/proc/self/status').read()).group(1))"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        assert not int(out, 16) & (1 << (signal.SIGUSR1 - 1))
     finally:
         daemon_main._unregister_stack_dump()
-        signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
-        signal.signal(signal.SIGUSR1, old_handler)
