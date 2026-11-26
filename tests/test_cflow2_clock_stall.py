@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import signal
+import sys
 import threading
 import time
 
@@ -240,23 +241,97 @@ def test_a_full_pool_stops_the_heartbeat_and_logs_the_stacks(monkeypatch, caplog
 
 @pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="no SIGUSR1 on this platform")
 def test_sigusr1_appends_every_threads_stack_under_the_daemon_dir(monkeypatch, tmp_path):
-    import faulthandler
-
     from claude_launcher.daemon import __main__ as daemon_main
 
     monkeypatch.setattr(daemon_main, "stack_dump_path", lambda: tmp_path / "stacks.log")
-    monkeypatch.setattr(daemon_main, "_stack_dump_file", None)
+    release = threading.Event()
+    threads = [threading.Thread(target=release.wait, name=f"filler-{i}", daemon=True)
+               for i in range(120)]  # more than faulthandler's 100-thread cap
     try:
+        for t in threads:
+            t.start()
         path = daemon_main._register_stack_dump()
         assert path == tmp_path / "stacks.log"
         os.kill(os.getpid(), signal.SIGUSR1)
         deadline = time.time() + 5
-        while not path.read_text() and time.time() < deadline:
-            time.sleep(0.02)
+        while "MainThread" not in (path.read_text() if path.exists() else "") \
+                and time.time() < deadline:
+            time.sleep(0.02)  # the Python handler runs once the main thread is back in Python
         text = path.read_text()
+        assert "Stack (most recent call first)" in text  # faulthandler: the receiving (main) thread
+        assert "MainThread" in text
         assert "test_sigusr1_appends_every_threads_stack_under_the_daemon_dir" in text
-        assert "Current thread" in text or "Thread 0x" in text
+        assert text.count("\nThread 0x") >= 121
+        assert "filler-0" in text and "filler-119" in text
     finally:
-        faulthandler.unregister(signal.SIGUSR1)
-        if daemon_main._stack_dump_file is not None:
-            daemon_main._stack_dump_file.close()
+        release.set()
+        daemon_main._unregister_stack_dump()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="pthread mutex via libc")
+def test_sigusr1_writes_the_main_stack_while_main_is_stuck_in_a_c_call(monkeypatch, tmp_path):
+    """The main thread waits on a pthread mutex (a C call that restarts after a signal and
+    never returns to bytecode). faulthandler writes its stack at once; the all-thread dump
+    comes from the Python handler, so it appears only after the main thread runs Python."""
+    import ctypes
+
+    from claude_launcher.daemon import __main__ as daemon_main
+
+    monkeypatch.setattr(daemon_main, "stack_dump_path", lambda: tmp_path / "stacks.log")
+    libc = ctypes.CDLL(None)
+    mutex = ctypes.create_string_buffer(128)
+    assert libc.pthread_mutex_init(mutex, None) == 0
+    assert libc.pthread_mutex_lock(mutex) == 0  # held by the main thread
+    seen = {}
+
+    def send_and_watch():
+        path = tmp_path / "stacks.log"
+        os.kill(os.getpid(), signal.SIGUSR1)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            text = path.read_text() if path.exists() else ""
+            if "Stack (most recent call first)" in text:
+                break
+            time.sleep(0.02)
+        seen["while_stuck"] = path.read_text() if path.exists() else ""
+        libc.pthread_mutex_unlock(mutex)  # release the main thread (a normal mutex)
+
+    helper = threading.Thread(target=send_and_watch, name="send-and-watch", daemon=True)
+    try:
+        daemon_main._register_stack_dump()
+        helper.start()
+        libc.pthread_mutex_lock(mutex)  # blocks in C until the helper unlocks it
+        helper.join(5)
+        stuck = seen["while_stuck"]
+        assert "Stack (most recent call first)" in stuck
+        assert "test_sigusr1_writes_the_main_stack_while_main_is_stuck_in_a_c_call" in stuck
+        assert "MainThread" not in stuck  # the all-thread dump waits for Python bytecode
+        deadline = time.time() + 5
+        while "MainThread" not in (tmp_path / "stacks.log").read_text() and time.time() < deadline:
+            time.sleep(0.02)
+        assert "MainThread" in (tmp_path / "stacks.log").read_text()
+    finally:
+        daemon_main._unregister_stack_dump()
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="no SIGUSR1 on this platform")
+def test_registering_the_dump_leaves_sigusr1_unblocked_for_child_processes(monkeypatch, tmp_path):
+    """A signal mask is inherited across fork/exec; a blocked SIGUSR1 would reach every
+    session shell and window-verdict root the daemon starts."""
+    import subprocess
+    import sys
+
+    from claude_launcher.daemon import __main__ as daemon_main
+
+    monkeypatch.setattr(daemon_main, "stack_dump_path", lambda: tmp_path / "stacks.log")
+    try:
+        daemon_main._register_stack_dump()
+        assert signal.SIGUSR1 not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        out = subprocess.run(
+            [sys.executable, "-c",
+             "import re;print(re.search(r'SigBlk:\\s*([0-9a-f]+)', open('/proc/self/status').read()).group(1))"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        assert not int(out, 16) & (1 << (signal.SIGUSR1 - 1))
+    finally:
+        daemon_main._unregister_stack_dump()

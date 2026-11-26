@@ -9,15 +9,19 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import contextlib
 import faulthandler
 import logging
+import logging.handlers
 import os
+import queue
 import signal
 import sys
 import sysconfig
 import threading
 import time
+import traceback
 from pathlib import Path
 from typing import Optional
 
@@ -66,39 +70,199 @@ NO_CONFIG_EXIT = 3
 SHARED_SERVER_EXIT = 4
 
 
+LOG_FORMAT = "%(asctime)s %(name)s %(levelname)s %(message)s"
+#: How long the exit waits for the log listener to write what is queued.
+LOG_STOP_GRACE = 5.0
+
+
+class _LogListener(logging.handlers.QueueListener):
+    """A listener whose stop gives up after a grace instead of joining forever."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.abandoned = threading.Event()
+
+    def dequeue(self, block: bool):
+        # Once abandoned it takes nothing more, so the stopper is the only
+        # reader of the queue. The record it is writing when the flag goes up
+        # may land after the ones the stopper writes; a thread already blocked
+        # inside get() could also take one more. Both are one record.
+        if self.abandoned.is_set():
+            return self._sentinel
+        return super().dequeue(block)
+
+    def stop(self, timeout: Optional[float] = None) -> bool:
+        """True when the thread ended within ``timeout``; else it is abandoned."""
+        thread = self._thread
+        if thread is None:
+            return True
+        self.enqueue_sentinel()
+        thread.join(timeout)
+        self._thread = None
+        if thread.is_alive():
+            self.abandoned.set()
+            return False
+        return True
+
+
+# (queue handler, listener, real handlers) while logging goes through the queue.
+_log_pipeline = None
+
+
 def _setup_logging(foreground: bool) -> None:
+    """Send every record to one queue; a listener thread writes the file/stderr.
+
+    The event loop thread only enqueues. A synchronous ``FileHandler.emit`` on
+    it stopped every request for as long as the disk took (claunch-0ephi.5:
+    ``flush`` 8.6 s inside ``mesh._sync_guest_once``). One queue keeps the
+    lines in call order across levels; ``StreamHandler.emit`` flushes after
+    each record, so a WARNING or above is in the file right after the listener
+    handles it. ``_stop_logging`` drains the queue at exit.
+    """
+    global _log_pipeline
+    _stop_logging()
     handlers = [logging.StreamHandler(sys.stderr)]
     try:
         paths.daemon_dir().mkdir(parents=True, exist_ok=True)
         handlers.append(logging.FileHandler(paths.log_file(), encoding="utf-8"))
     except OSError:
         pass
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
-        handlers=handlers if foreground else handlers[1:] or handlers,
-    )
+    real = handlers if foreground else handlers[1:] or handlers
+    formatter = logging.Formatter(LOG_FORMAT)
+    for handler in real:
+        handler.setFormatter(formatter)
+    root = logging.getLogger()
+    for old in list(root.handlers):
+        root.removeHandler(old)
+    root.setLevel(logging.INFO)
+    log_queue = queue.Queue()
+    queue_handler = logging.handlers.QueueHandler(log_queue)
+    listener = _LogListener(log_queue, *real, respect_handler_level=False)
+    root.addHandler(queue_handler)
+    listener.start()
+    _log_pipeline = (queue_handler, listener, real)
+
+
+def _stop_logging(grace: float = LOG_STOP_GRACE) -> None:
+    """Write what is queued, then log straight to the handlers again.
+
+    Safe to call twice and before ``_setup_logging``. Records logged after it
+    (the exit path) are written synchronously: nothing is serving by then.
+    """
+    global _log_pipeline
+    pipeline, _log_pipeline = _log_pipeline, None
+    if pipeline is None:
+        return
+    queue_handler, listener, real = pipeline
+    if not listener.stop(grace):
+        _drain_abandoned(queue_handler.queue, real)
+    root = logging.getLogger()
+    root.removeHandler(queue_handler)
+    for handler in real:
+        root.addHandler(handler)
+
+
+def _drain_abandoned(log_queue: "queue.Queue", real: list, lock_wait: float = 1.0) -> None:
+    """Write what the abandoned listener left in the queue, in queue order.
+
+    The listener is stuck, so the stopper is the only reader now. A handler
+    whose lock the listener still holds (it is inside that handler's write) is
+    not waited for past ``lock_wait``: its records are counted and reported on
+    stderr instead, so the exit stays bounded.
+    """
+    pending = []
+    while True:
+        try:
+            record = log_queue.get_nowait()
+        except queue.Empty:
+            break
+        if isinstance(record, logging.LogRecord):
+            pending.append(record)
+    for handler in real:
+        lock = getattr(handler, "lock", None)
+        if lock is not None and not lock.acquire(timeout=lock_wait):
+            if pending:
+                with contextlib.suppress(Exception):
+                    sys.stderr.write(f"log: {len(pending)} record(s) dropped, the log "
+                                     f"writer is stuck ({handler!r})\n")
+            continue
+        try:
+            for record in pending:
+                handler.handle(record)
+        finally:
+            if lock is not None:
+                lock.release()
+
+
+atexit.register(_stop_logging)
 
 
 # Kept open for the life of the process: faulthandler writes to its file
 # descriptor from the signal handler, so the file object must not be collected.
 _stack_dump_file = None
+#: What _register_stack_dump could not do, for main() to log once logging is up.
+_stack_dump_problem = ""
+_PREV_USR1 = None
 
 
 def stack_dump_path() -> Path:
     return paths.daemon_dir() / "stacks.log"
 
 
-def _register_stack_dump() -> Optional[Path]:
-    """Write every thread's stack to ``<daemon dir>/stacks.log`` on SIGUSR1
-    (claunch-2ybw3.14).
+def format_all_stacks() -> str:
+    """Every thread's Python stack, the main thread first, with no thread cap.
 
-    The daemon runs on free-threaded Python, where py-spy cannot read the
-    stacks; a stalled cflow2 clock pass left no trace of what its pool threads
-    waited on. ``kill -USR1 <pid>`` now appends one dump per signal. No-op
+    ``faulthandler`` stops at 100 threads and lists the newest first, so on a
+    daemon with ~200 threads the main thread (the event loop) was missing
+    (claunch-0ephi.5, 40 dumps on 2026-11-26).
+    """
+    names = {t.ident: t.name for t in threading.enumerate()}
+    main = threading.main_thread().ident
+    frames = sys._current_frames()
+    order = sorted(frames, key=lambda ident: (ident != main, ident))
+    out = [f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} pid {os.getpid()}: {len(frames)} thread(s) ---\n"]
+    for ident in order:
+        label = "MainThread " if ident == main else ""
+        out.append(f"\nThread 0x{ident:x} {label}({names.get(ident, '?')}):\n")
+        out.extend(traceback.format_stack(frames[ident]))
+    return "".join(out)
+
+
+def _write_all_stacks(_signum=None, _frame=None) -> None:
+    """Python-level SIGUSR1 handler: the whole dump, once the main thread runs Python."""
+    try:
+        text = format_all_stacks()
+        with open(stack_dump_path(), "a", encoding="utf-8") as handle:
+            handle.write(text)
+    except Exception:  # noqa: BLE001 -- a dump must not end the daemon
+        log.warning("SIGUSR1 stack dump failed", exc_info=True)
+
+
+def _register_stack_dump() -> Optional[Path]:
+    """Append stacks to ``<daemon dir>/stacks.log`` on SIGUSR1 (claunch-2ybw3.14,
+    claunch-0ephi.5).
+
+    Two writers, both off a plain signal delivery (no signal mask, so child
+    processes keep SIGUSR1 unblocked):
+
+    * ``faulthandler`` (C level, works while the event loop is stuck in a
+      call) dumps the thread that receives the signal. Linux hands a
+      process-directed signal to the main thread first, so this is the main
+      thread's stack. ``all_threads=True`` is not used: it stops at 100
+      threads, lists the newest first and so lost the main thread on a daemon
+      with ~200 threads.
+    * ``chain=True`` then runs the Python handler, which writes every thread
+      (main first, no cap) as soon as the main thread executes Python again.
+      Limit: while the main thread sits in a C-level call that does not
+      return (a blocking file write, a subprocess wait, sqlite), only its own
+      stack is written; the other threads follow when it returns, and never
+      if it never returns.
+
+    The Python handler needs the main thread to install; elsewhere (tests that
+    run ``main`` in a worker) only the faulthandler part is set up. No-op
     where the platform has no SIGUSR1 (Windows).
     """
-    global _stack_dump_file
+    global _stack_dump_file, _stack_dump_problem, _PREV_USR1
     sig = getattr(signal, "SIGUSR1", None)
     if sig is None:
         return None
@@ -106,16 +270,34 @@ def _register_stack_dump() -> Optional[Path]:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         handle = open(path, "a", encoding="utf-8")
-        faulthandler.register(sig, file=handle, all_threads=True, chain=False)
+        if threading.current_thread() is threading.main_thread():
+            _PREV_USR1 = signal.signal(sig, _write_all_stacks)
+        faulthandler.register(sig, file=handle, all_threads=False, chain=True)
     except (OSError, RuntimeError, ValueError) as exc:
-        log.warning("could not register the SIGUSR1 stack dump (%s)", exc)
+        _stack_dump_problem = f"could not register the SIGUSR1 stack dump ({exc})"
         return None
     if _stack_dump_file is not None and _stack_dump_file is not handle:
         with contextlib.suppress(OSError):
             _stack_dump_file.close()
     _stack_dump_file = handle
-    log.info("SIGUSR1 writes every thread's stack to %s (kill -USR1 %d)", path, os.getpid())
     return path
+
+
+def _unregister_stack_dump() -> None:
+    """Undo ``_register_stack_dump`` (tests)."""
+    global _stack_dump_file, _PREV_USR1
+    sig = getattr(signal, "SIGUSR1", None)
+    if sig is None:
+        return
+    with contextlib.suppress(Exception):
+        faulthandler.unregister(sig)
+    if _PREV_USR1 is not None and threading.current_thread() is threading.main_thread():
+        signal.signal(sig, _PREV_USR1)
+    _PREV_USR1 = None
+    if _stack_dump_file is not None:
+        with contextlib.suppress(OSError):
+            _stack_dump_file.close()
+        _stack_dump_file = None
 
 
 def _quiet_reset_errors(loop: asyncio.AbstractEventLoop) -> None:
@@ -1375,8 +1557,13 @@ def main(argv=None) -> int:
         os.chdir(daemon_client.daemon_cwd())
     except OSError:
         pass
+    dump_path = _register_stack_dump()
     _setup_logging(args.foreground)
-    _register_stack_dump()
+    if dump_path is not None:
+        log.info("SIGUSR1 writes every thread's stack to %s (kill -USR1 %d)",
+                 dump_path, os.getpid())
+    elif _stack_dump_problem:
+        log.warning("%s", _stack_dump_problem)
     if scrubbed:
         log.info("removed session variables from the daemon environment: %s",
                  ", ".join(scrubbed))
@@ -1552,6 +1739,7 @@ def finish_process(code: int, *, grace: float = EXIT_GRACE) -> None:
             faulthandler.dump_traceback(all_threads=True)
         except Exception:  # noqa: BLE001 -- a dump must never block the exit
             pass
+    _stop_logging()
     logging.shutdown()
     os._exit(code)
 
