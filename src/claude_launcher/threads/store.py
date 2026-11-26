@@ -330,6 +330,7 @@ CREATE TABLE IF NOT EXISTS messages (
     guest TEXT,
     mid TEXT,
     reply_to TEXT,
+    embeds TEXT,
     CHECK (length(body) > 0 OR images IS NOT NULL OR files IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread, seq);
@@ -710,6 +711,7 @@ CREATE TABLE messages (
     guest TEXT,
     mid TEXT,
     reply_to TEXT,
+    embeds TEXT,
     CHECK (length(body) > 0 OR images IS NOT NULL OR files IS NOT NULL)
 );
 INSERT INTO messages ({cols}) SELECT {cols} FROM messages_old ORDER BY seq;
