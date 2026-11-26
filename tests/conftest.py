@@ -15,7 +15,6 @@ import pytest
 
 import _bd_template
 import _collect_only_args
-import _loop_io_guard
 import _no_disk_sync
 from claude_launcher import config, harnesses, provider_presets, pytest_venv, test_tiers, test_window
 from claude_launcher.daemon import bd_serve as beads_serve
@@ -326,6 +325,8 @@ def loop_io_guard():
     The block is entered in the test body, after the autouse fixtures, so its
     ``os.fsync`` wrap sits on top of the no-op from ``disk_sync_off``.
     """
+    import _loop_io_guard  # imported here: conftest is copied alone into some scratch projects
+
     return _loop_io_guard.forbid_loop_io
 
 
