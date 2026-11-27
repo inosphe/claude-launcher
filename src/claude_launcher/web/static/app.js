@@ -6383,8 +6383,8 @@ const RAIL_CARD_KEYS = [
     keys: ["q"],
     label: "q",
     what: "quick-fork the session",
-    when: "a live Claude or Codex session with a conversation to copy — the copy "
-      + "opens, marked 'forked from here'",
+    when: "a live, held or paused Claude or Codex session with a conversation "
+      + "to copy — the copy opens, marked 'forked from here'",
     act: (name) => railCardQuickFork(name),
   },
   {
@@ -22985,18 +22985,31 @@ $("term-reviewreq").addEventListener("click", () =>
    text it is the agent's completion. The header only ever sends the request;
    the completion is the agent's, from inside its own terminal. */
 
-/* Whether the fork/merge buttons apply to a record: fork on a live Claude/Codex
+/* Whether the fork/merge buttons apply to a record: fork on a Claude/Codex
    session with a conversation to copy -- a quick-fork included, so a copy
-   can be forked again -- and merge on a live quick-fork. The daemon is the
-   authority (it refuses a fork with no transcript on disk), this only keeps
-   the button off records it would refuse outright. */
+   can be forked again -- and merge on a quick-fork.
+
+   Hold and pause end the program but keep the record and its conversation,
+   so both earn the fork button: a fork only reads the transcript on disk,
+   and a fork works the same whichever state the origin is in. Merge is
+   offered on a held copy (the daemon's request wakes it, and waking is
+   exactly what merging needs) and on a paused one, where the button is
+   drawn but withheld (handoffControlState) -- a paused copy runs nothing
+   to write the wrap-up, so a person resumes it first. Killed and archived
+   records get neither: a killed one has no conversation run behind it to
+   wake, and an archived one is filed. The daemon is the authority (it
+   refuses a fork with no transcript on disk), this only keeps the button
+   off records it would refuse outright. */
 function forkControlState(session) {
   const s = session || {};
   const live = !!s.name && s.status !== "exited";
+  const held = s.status === "exited" && !!s.held_at;
+  const paused = s.status === "exited" && !!s.paused_at;
+  const usable = (live || held || paused) && !s.archived_at;
   const forkable = ["claude", "codex"].includes(s.harness);
   return {
-    fork: live && forkable && !!s.conversation_id,
-    merge: live && !!s.quick_fork_of,
+    fork: usable && forkable && !!s.conversation_id,
+    merge: usable && !!s.quick_fork_of,
   };
 }
 
@@ -23037,29 +23050,45 @@ function quickForkMergeTarget(session, sessions) {
 
 /* The merge/hand-off button's face while a request is pending: the daemon
    typed the ask in and is waiting for the agent to hand its text in. A
-   second press is "stop now" — the plain kill, which clears the request. */
+   second press is "stop now" — the plain kill, which clears the request.
+
+   ``disabled`` is the paused-copy face: the button keeps its place and says
+   why it cannot be pressed, because a paused copy runs nothing to answer
+   the request. It is drawn through aria-disabled by syncSessionHandoffControls
+   rather than the disabled attribute — a natively disabled button swallows
+   the press, and the press has to be able to answer with that reason. */
 function handoffControlState(session) {
   const s = session || {};
   if (s.handoff) {
     const merge = s.handoff.kind === "merge";
     return {
-      label: merge ? "merging…" : "handing off…", pending: true,
+      label: merge ? "merging…" : "handing off…", pending: true, disabled: false,
       title: (merge ? "the copy was asked for its wrap-up; it goes to "
                     : "this session was asked for a handoff; it goes to ")
         + `'${s.handoff.target}' and the session ends then — press again to stop it now`,
     };
   }
   const where = quickForkMergeTarget(s, typeof sessionsCache === "undefined" ? [] : sessionsCache);
+  const paused = s.status === "exited" && !!s.paused_at;
+  if (paused) {
+    return {
+      label: "↩ merge", pending: false, disabled: true,
+      title: "merge is not available while this copy is paused — resume it first; "
+        + "a paused session runs nothing to write the wrap-up the merge needs",
+    };
+  }
+  const held = s.status === "exited" && !!s.held_at;
   return {
-    label: "↩ merge", pending: false,
+    label: "↩ merge", pending: false, disabled: false,
     title: "merge: ask this copy to write a wrap-up of everything since the fork; "
-      + (!where.origin || where.target === where.origin
-        ? "it goes to the origin and the copy ends"
-        : where.target
-          ? `the origin '${where.origin}' has ended, so it goes to '${where.target}', `
-            + "the nearest live session above it, and the copy ends"
-          : `the origin '${where.origin}' and every session above it have ended, `
-            + "so there is nowhere to merge — resume one of them, or hand off from the detail panel"),
+      + (held ? "it is on hold and wakes for the request, and the copy ends"
+        : (!where.origin || where.target === where.origin
+          ? "it goes to the origin and the copy ends"
+          : where.target
+            ? `the origin '${where.origin}' has ended, so it goes to '${where.target}', `
+              + "the nearest live session above it, and the copy ends"
+            : `the origin '${where.origin}' and every session above it have ended, `
+              + "so there is nowhere to merge — resume one of them, or hand off from the detail panel")),
   };
 }
 
@@ -23549,11 +23578,22 @@ async function confirmForkMerge(name) {
 async function requestHandoff(name, to, kind) {
   if (!name) return null;
   const rec = sessionsCache.find((s) => s.name === name) || {};
+  const mergeAsk = !!rec.quick_fork_of && !to && (!kind || kind === "merge");
+  // A paused copy runs nothing to answer the request, so the button is drawn
+  // withheld (handoffControlState's disabled face). A press that reached
+  // here anyway — the button is aria-disabled rather than natively disabled
+  // so this answer exists, and a programmatic click reaches it too — gets
+  // the same reason as an alert instead of a request the daemon would refuse.
+  if (mergeAsk && rec.status === "exited" && rec.paused_at) {
+    alert(`'${name}' is paused — resume it first; a paused copy cannot write `
+      + "the wrap-up a merge needs");
+    return null;
+  }
   // A quick-fork's merge, first press and second alike, reads the shared
   // checkout first (claunch-fnu6g.5): asked again on every press, since the
   // second one ends the copy at once and the first press's reading may be
   // stale by then.
-  if (rec.quick_fork_of && !to && (!kind || kind === "merge")) {
+  if (mergeAsk) {
     if (!(await confirmForkMerge(name))) return null;
   }
   if (rec.handoff) {
@@ -23639,6 +23679,10 @@ function syncSessionHandoffControls(name = currentName) {
     merge.textContent = state.label;
     merge.title = state.title;
     merge.classList.toggle("kill-winddown", state.pending);
+    // The paused copy's face (handoffControlState). aria-disabled, not the
+    // disabled attribute: the press must still reach requestHandoff, which
+    // answers it with the reason (a native disabled button fires nothing).
+    merge.setAttribute("aria-disabled", state.disabled ? "true" : "false");
   }
 }
 

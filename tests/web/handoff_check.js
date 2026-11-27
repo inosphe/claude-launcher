@@ -22,10 +22,11 @@ const code = src.slice(a, b);
 function button() {
   const classes = new Set();
   return {
-    textContent: "", title: "", handlers: {}, classes,
+    textContent: "", title: "", handlers: {}, classes, attrs: {},
     classList: {
       toggle(name, on) { on ? classes.add(name) : classes.delete(name); },
     },
+    setAttribute(name, value) { this.attrs[name] = String(value); },
     addEventListener(name, fn) { this.handlers[name] = fn; },
   };
 }
@@ -35,6 +36,10 @@ const calls = [];
 const replies = [];
 const errors = [];
 const kills = [];
+// A press on a paused copy's merge answers through the browser alert
+// (app.js requestHandoff) instead of posting a request the daemon refuses.
+const alerts = [];
+const alert = (message) => { alerts.push(message); };
 let refreshes = 0;
 const location = { hash: "" };
 
@@ -70,13 +75,17 @@ let roleOf = {};
 const ctx = {};
 new Function(
   "exports", "$", "api", "modalInfo", "refreshSessions", "killSession", "location",
-  "showModal", "meshOf", "runOf", "roleOf",
+  "alert", "showModal", "meshOf", "runOf", "roleOf",
   `let currentName = "a";
    ${src.slice(src.indexOf("const HEADER_VERBS = {"), src.indexOf("\n}\n", src.indexOf("function runHeaderVerb(")) + 2)}
    let sessionsCache = [
      {name: "a", status: "busy", harness: "claude", conversation_id: "u1"},
      {name: "a-qf1", status: "idle", harness: "claude", conversation_id: "u2", quick_fork_of: "a"},
      {name: "py", status: "busy", harness: "py"},
+     {name: "hq", status: "exited", held_at: "t", harness: "claude", conversation_id: "u3", quick_fork_of: "a"},
+     {name: "pq", status: "exited", paused_at: "t", harness: "claude", conversation_id: "u4", quick_fork_of: "a"},
+     {name: "kq", status: "exited", harness: "claude", conversation_id: "u5", quick_fork_of: "a"},
+     {name: "arq", status: "exited", archived_at: "t", harness: "claude", conversation_id: "u6", quick_fork_of: "a"},
    ];
    function railCardRecord(name) { return sessionsCache.find((s) => s.name === name) || null; }
    function sessMeshes(name) { return meshOf[name] ? [{mesh: meshOf[name], role: roleOf[name] || ""}] : []; }
@@ -96,7 +105,7 @@ new Function(
      setCurrent: (name) => { currentName = name; },
    });`
 )(ctx, $, api, modalInfo, refreshSessions, killSession, location,
-  showModal, meshOf, runOf, roleOf);
+  alert, showModal, meshOf, runOf, roleOf);
 
 let failures = 0;
 function check(name, actual, expected) {
@@ -160,9 +169,38 @@ const response = (body, ok = true, status = 200) => ({
         {fork: false, merge: false});
   check("a non-claude session gets neither",
         ctx.forkControlState(ctx.sessions()[2]), { fork: false, merge: false });
-  check("an exited record gets neither",
-        ctx.forkControlState({ name: "x", status: "exited", harness: "claude", conversation_id: "u", quick_fork_of: "a" }),
+  // Hold and pause end the program but keep the record and its transcript,
+  // so the fork button stays offered there; killed and archived get neither.
+  const held = { name: "h", status: "exited", held_at: "t", harness: "claude", conversation_id: "u" };
+  const paused = { name: "p", status: "exited", paused_at: "t", harness: "claude", conversation_id: "u" };
+  check("a held session can be forked",
+        ctx.forkControlState(held), { fork: true, merge: false });
+  check("a paused session can be forked",
+        ctx.forkControlState(paused), { fork: true, merge: false });
+  check("a killed record gets neither",
+        ctx.forkControlState({ name: "k", status: "exited", harness: "claude", conversation_id: "u", quick_fork_of: "a" }),
         { fork: false, merge: false });
+  check("an archived record gets neither, even while held",
+        ctx.forkControlState({ name: "ar", status: "exited", held_at: "t", archived_at: "t",
+                               harness: "claude", conversation_id: "u", quick_fork_of: "a" }),
+        { fork: false, merge: false });
+  check("a held copy keeps both: fork of the copy, merge that wakes it",
+        ctx.forkControlState({ ...held, quick_fork_of: "a" }), { fork: true, merge: true });
+  check("a paused copy keeps both on screen (merge is withheld by its face)",
+        ctx.forkControlState({ ...paused, quick_fork_of: "a" }), { fork: true, merge: true });
+
+  // The merge button's own face decides whether the press is offered: held
+  // wakes for the request, paused says resume first.
+  const heldFace = ctx.handoffControlState({ ...held, quick_fork_of: "a" });
+  check("a held copy's merge says it wakes for the request",
+        [heldFace.disabled, /on hold/.test(heldFace.title), /wakes/.test(heldFace.title)],
+        [false, true, true]);
+  const pausedFace = ctx.handoffControlState({ ...paused, quick_fork_of: "a" });
+  check("a paused copy's merge is withheld with a resume reason",
+        [pausedFace.disabled, pausedFace.pending, /resume/.test(pausedFace.title)],
+        [true, false, true]);
+  check("a live copy's merge is offered",
+        ctx.handoffControlState(ctx.sessions()[1]).disabled, false);
 
   ctx.syncSessionHandoffControls();
   check("the attached origin shows fork only",
@@ -184,8 +222,49 @@ const response = (body, ok = true, status = 200) => ({
   ctx.syncSessionHandoffControls();
   check("the attached copy shows both fork and merge, merge in its resting face",
         [buttons["term-fork"].classes.has("hidden"), buttons["term-merge"].classes.has("hidden"),
-         buttons["term-merge"].textContent],
-        [false, false, "↩ merge"]);
+         buttons["term-merge"].textContent, buttons["term-merge"].attrs["aria-disabled"]],
+        [false, false, "↩ merge", "false"]);
+
+  // The held copy: merge offered, and the press is a real one.
+  ctx.setCurrent("hq");
+  ctx.syncSessionHandoffControls();
+  check("a held copy shows both buttons and its merge is pressable",
+        [buttons["term-fork"].classes.has("hidden"), buttons["term-merge"].classes.has("hidden"),
+         buttons["term-merge"].attrs["aria-disabled"],
+         /on hold and wakes/.test(buttons["term-merge"].title)],
+        [false, false, "false", true]);
+
+  // The paused copy: merge on screen, withheld by aria-disabled (not the
+  // disabled attribute, which would swallow the press this check makes).
+  ctx.setCurrent("pq");
+  ctx.syncSessionHandoffControls();
+  check("a paused copy keeps its merge on screen, aria-disabled, with the resume tooltip",
+        [buttons["term-merge"].classes.has("hidden"),
+         buttons["term-merge"].attrs["aria-disabled"],
+         /resume/.test(buttons["term-merge"].title)],
+        [false, "true", true]);
+  const callsBeforePaused = calls.length;
+  const checksBeforePaused = mergeChecks.length;
+  const alertBeforePaused = alerts.length;
+  const pausedPress = await ctx.requestHandoff("pq", "", "merge");
+  check("a forced press on the paused copy's merge answers with the alert and posts nothing",
+        [pausedPress, calls.length - callsBeforePaused, mergeChecks.length - checksBeforePaused,
+         alerts.length - alertBeforePaused, /paused/.test(alerts.at(-1) || "")],
+        [null, 0, 0, 1, true]);
+
+  // Killed and archived copies have no button at all.
+  ctx.setCurrent("kq");
+  ctx.syncSessionHandoffControls();
+  check("a killed copy shows neither button",
+        [buttons["term-fork"].classes.has("hidden"), buttons["term-merge"].classes.has("hidden")],
+        [true, true]);
+  ctx.setCurrent("arq");
+  ctx.syncSessionHandoffControls();
+  check("an archived copy shows neither button",
+        [buttons["term-fork"].classes.has("hidden"), buttons["term-merge"].classes.has("hidden")],
+        [true, true]);
+  ctx.setCurrent("a-qf1");
+  ctx.syncSessionHandoffControls();
   const modalsBeforeMerge = modals.length;
   const merge = ctx.requestHandoff("a-qf1", "", "merge");
   await new Promise((r) => setTimeout(r, 0));
@@ -250,6 +329,10 @@ const response = (body, ok = true, status = 200) => ({
   check("q opens the reusable Fork view without posting",
         [viaKey, modals.at(-1).tab, modals.at(-1).source.name, calls.length],
         [true, "fork", "a", postsBefore]);
+  check("q opens Fork on a held session too", ctx.railCardQuickFork("hq"), true);
+  check("q opens Fork on a paused session", ctx.railCardQuickFork("pq"), true);
+  check("q refuses a killed record", ctx.railCardQuickFork("kq"), false);
+  check("q refuses an archived record", ctx.railCardQuickFork("arq"), false);
   check("no mesh exposes no inheritance", ctx.quickForkInheritance({name:"a"}),
         {mesh:"", role:"", parent:""});
   meshOf.a = "mesh-1"; runOf.a = "improv-leader"; roleOf.a = "leader";

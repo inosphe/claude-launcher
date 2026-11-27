@@ -10,7 +10,9 @@ spellings:
   *merges*: it writes a wrap-up of everything since the marker, the daemon
   types that into ``A``, and ``B`` ends. Merge is only offered to a session
   that IS a quick-fork (``SessionDef.quick_fork_of``), and it goes back to
-  that one session -- while it is live. A copy can itself be quick-forked
+  that one session while it is live or held — a held copy wakes to answer
+  the request, while a paused one is resumed first. A copy can itself be
+  quick-forked
   (``A`` -> ``B`` -> ``C``), so its origin may have ended first: then the
   merge goes to the nearest live session above it (:func:`merge_lineage`),
   and with none live the wrap-up is saved beside the copy's record instead
@@ -620,7 +622,17 @@ class Handoffs:
             src = manager.get(source)
         except ManagerError as exc:
             raise HandoffError(str(exc)) from None
-        if src.exited:
+        if src.exited and not getattr(src, "held_at", None):
+            # A held copy is asleep, not gone: delivering the request wakes
+            # it (session._deliver_after_hold), and waking is what answering
+            # needs. A paused one is the operator's stop, and resume is the
+            # only way back -- the web UI draws its merge button withheld
+            # for the same reason (app.js handoffControlState).
+            if getattr(src, "paused_at", None):
+                raise HandoffError(
+                    f"session {source!r} is paused — resume it before asking it "
+                    "for a wrap-up; a paused copy runs nothing to answer the request"
+                )
             raise HandoffError(f"session {source!r} has exited — nothing to hand off")
         origin = src.sdef.quick_fork_of or ""
         lineage = merge_lineage(manager, source) if origin else []

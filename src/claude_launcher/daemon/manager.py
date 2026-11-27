@@ -1805,6 +1805,7 @@ class SessionManager:
         person_fields: bool = False,
         place_under: Optional[str] = None,
         created_by: Optional[dict] = None,
+        parent_asleep: bool = False,
     ) -> Session:
         """:meth:`stage_child` with the checkout cut in a worker thread. On
         2026-11-20 ``git worktree add`` run by a spawn on the loop was about
@@ -1815,7 +1816,8 @@ class SessionManager:
             plan = self._plan_child(
                 parent, request, identity=identity, warnings=warnings,
                 exempt_depth=exempt_depth, person_fields=person_fields,
-                place_under=place_under, created_by=created_by)
+                place_under=place_under, created_by=created_by,
+                parent_asleep=parent_asleep)
             await asyncio.to_thread(self._cut_child, plan)
             return self._stage_planned_child(plan)
 
@@ -1830,6 +1832,7 @@ class SessionManager:
         person_fields: bool = False,
         place_under: Optional[str] = None,
         created_by: Optional[dict] = None,
+        parent_asleep: bool = False,
     ) -> "_ChildPlan":
         """Register a child of ``parent`` under the spawn policy, unstarted.
 
@@ -1871,7 +1874,13 @@ class SessionManager:
         which is how a throwaway worker says so.
         """
         session = self.get(parent)
-        if session.exited:
+        # A held or paused parent is asleep with its transcript and record
+        # kept. An ordinary spawn still refuses it (the child would report
+        # into a session nobody is reading), but a quick-fork only reads the
+        # transcript on disk, so it passes ``parent_asleep`` and the copy is
+        # staged under the sleeping record (s7466).
+        asleep = bool(getattr(session, "held_at", None) or getattr(session, "paused_at", None))
+        if session.exited and not (parent_asleep and asleep):
             raise ManagerError(
                 f"session {parent!r} has exited — an exited session cannot "
                 "spawn children"
