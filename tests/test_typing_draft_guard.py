@@ -469,6 +469,9 @@ def test_an_abandoned_composer_is_cleared_rather_than_typed_into(monkeypatch):
     cut off the session's own turn.
     """
     monkeypatch.setattr(session_mod, "DRAFT_GUARD", 0.1)
+    # Past DRAFT_GUARD the keystroke is also past TYPING_GUARD in practice
+    # (180 s vs 5 s); left at 5 s, deliver() would wait it out here.
+    monkeypatch.setattr(session_mod, "TYPING_GUARD", 0.1)
     monkeypatch.setattr(session_mod, "PASTE_ENTER_DELAY", 0.0)
     monkeypatch.setattr(session_mod, "delivery_stamp", lambda: "[T]")
     s, writes = _fake_session()
@@ -501,6 +504,9 @@ def test_an_abandoned_line_that_did_not_open_bash_mode_gets_no_extra_key(
     composer is already empty, so the head of the line decides.
     """
     monkeypatch.setattr(session_mod, "DRAFT_GUARD", 0.1)
+    # Past DRAFT_GUARD the keystroke is also past TYPING_GUARD in practice
+    # (180 s vs 5 s); left at 5 s, deliver() would wait it out here.
+    monkeypatch.setattr(session_mod, "TYPING_GUARD", 0.1)
     monkeypatch.setattr(session_mod, "PASTE_ENTER_DELAY", 0.0)
     monkeypatch.setattr(session_mod, "delivery_stamp", lambda: "[T]")
     s, writes = _fake_session()

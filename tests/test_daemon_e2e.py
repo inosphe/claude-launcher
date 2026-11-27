@@ -2033,8 +2033,13 @@ def test_api_cflow_actions(home, tmp_path, monkeypatch):
     asyncio.run(run())
 
 
-def test_api_end_to_end(home, tmp_path):
+def test_api_end_to_end(home, tmp_path, monkeypatch):
     _register_py_harness()
+    # The /keys call below stamps a keystroke, and /deliver then holds for
+    # TYPING_GUARD (5 s) after it; the hold is pinned in
+    # tests/test_typing_draft_guard.py, not here.
+    from claude_launcher.daemon import session as session_mod
+    monkeypatch.setattr(session_mod, "TYPING_GUARD", 0.2)
     from aiohttp.test_utils import TestClient, TestServer
 
     async def run():
