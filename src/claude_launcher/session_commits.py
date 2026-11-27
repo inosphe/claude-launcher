@@ -110,6 +110,15 @@ def _parse(out: str, session: str, limit: int) -> List[Dict[str, str]]:
     return commits
 
 
+#: (common dir, session, scan limit) -> {"stamp", "expires", "value"}.
+#: One walk per repository per refs state, like the rail's snapshot below:
+#: the detail panel polls ``/api/sessions/<name>/meta`` every two seconds, and
+#: this walk over every ref was ~440ms of that poll (s7468 measurement,
+#: 2026-11-27). ``_SESSION_TTL`` (defined with ``RAIL_TTL`` below) is the
+#: backstop for a commit on a detached HEAD, which moves no ref.
+_session_snaps: Dict[Tuple[str, str, int], Dict[str, object]] = {}
+
+
 def for_session(
     cwd: Optional[str | Path],
     session: str,
@@ -145,9 +154,22 @@ def for_session(
     # check below can still drop rows from it, so ask for more than we mean
     # to return rather than handing back a short list built from a full one.
     scan = max(limit * 2, limit + 20)
-    cmd = [
-        "git",
-        "-C",
+    # One walk per repository per refs state, like :func:`rail` and
+    # :func:`by_issue`. The refs are the change signal: a commit, fetch, merge
+    # or push moves one, and a snapshot taken before that move would answer
+    # with the list the panel already drew. ``_refs`` is one ``for-each-ref``;
+    # the walk it replaces is a ``git log --all`` over every stamped commit.
+    common = _common_dir(str(path))
+    refs = _refs(str(path)) if common else None
+    stamp = hash(tuple(sorted(refs.items()))) if refs is not None else None
+    key = (common or "", session, scan)
+    now = time.monotonic()
+    if stamp is not None:
+        with _rail_lock:
+            hit = _session_snaps.get(key)
+            if hit and hit["stamp"] == stamp and hit["expires"] > now:
+                return [dict(row) for row in hit["value"]]
+    out = _git(
         str(path),
         "log",
         "--all",
@@ -156,21 +178,20 @@ def for_session(
         "--extended-regexp",
         f"--grep=^{SESSION_TRAILER}:[ \t]*{session}[ \t]*$",
         f"--format={_FORMAT}",
-    ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=TIMEOUT,
-        )
-    except (OSError, subprocess.SubprocessError):
+    )
+    if out is None:
         return []
-    if proc.returncode != 0:
-        return []
-    return _parse(proc.stdout, session, limit)
+    rows = _parse(out, session, limit)
+    if stamp is not None:
+        with _rail_lock:
+            if len(_session_snaps) >= 4096:
+                _session_snaps.clear()
+            _session_snaps[key] = {
+                "stamp": stamp,
+                "expires": time.monotonic() + _SESSION_TTL,
+                "value": rows,
+            }
+    return [dict(row) for row in rows]
 
 
 def summary(commits: List[Dict[str, str]]) -> Dict[str, object]:
@@ -212,6 +233,12 @@ RAIL_LIMIT = 6
 #: a detached HEAD moves no ref). Short enough to self-heal, long enough that
 #: a fleet of rows in one repository shares one walk.
 RAIL_TTL = 60
+
+#: Seconds a session's commit list is trusted even when no ref moved. Same
+#: reasoning and same value as :data:`RAIL_TTL`: a new commit moves a ref and
+#: the stamp in :func:`for_session` invalidates the snapshot at once, so the
+#: TTL only has to cover a commit on a detached HEAD.
+_SESSION_TTL = RAIL_TTL
 
 #: The integration branch's names, in the order they are looked for.
 _BASE_NAMES = ("master", "main")
