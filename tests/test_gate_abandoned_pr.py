@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -181,3 +183,125 @@ def test_the_gate_is_registered():
     from claude_launcher import cli_gate
 
     assert cli_gate.GATES["abandoned-pr"] == "abandoned_pr"
+
+
+# ── the base without --base: the shared rule (claunch-05d2q) ────────────
+#
+# s7458-g's branch had no upstream; the default was the literal @{upstream},
+# 'git merge-base' failed with 'fatal: no upstream configured' and the wait
+# asked a person three exits-2 later. merge_ready falls back to master on the
+# same branch state; these hold the gate to the same rule.
+
+
+def _run_default(r, prs, capsys):
+    """``main`` the way the workflow probe calls it: no ``--base``."""
+    path = r.parent / "prs.json"
+    path.write_text(json.dumps(prs))
+    code = gate.main(["--repo", str(r), "--prs", str(path)])
+    out = capsys.readouterr()
+    return code, out.out, out.err
+
+
+@pytest.fixture
+def remote(tmp_path, repo):
+    """``repo`` with an ``origin`` holding master, the way a PR worker sees it."""
+    bare = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "master", str(bare))
+    _git(repo, "remote", "add", "origin", str(bare))
+    _git(repo, "push", "-q", "origin", "master")
+    _git(repo, "fetch", "-q", "origin")
+    return bare
+
+
+def test_no_upstream_falls_back_to_master_and_lands(repo, capsys):
+    _commit(repo, "1\n")
+    assert subprocess.run(["git", "-C", str(repo), "rev-parse", "@{upstream}"],
+                          capture_output=True).returncode != 0
+    code, out, err = _run_default(repo, [], capsys)
+    assert (code, out.splitlines()[0]) == (gate.DECIDED, "verdict: land"), err
+    assert "base: master (default)" in out
+    assert "1 commit(s)" in out
+
+
+def test_no_upstream_still_finds_a_closed_head(repo, capsys):
+    head = _commit(repo, "1\n")
+    code, out, _ = _run_default(repo, [_pr(1, "CLOSED", head)], capsys)
+    assert out.splitlines()[0] == "verdict: skip"
+    _commit(repo, "2\n")
+    code, out, _ = _run_default(repo, [_pr(1, "CLOSED", head)], capsys)
+    assert out.splitlines()[0] == "verdict: confirm"
+
+
+def test_never_pushed_and_no_pr_lands(repo, remote, capsys):
+    # the s7458-g shape: no remote branch, no upstream, 'gh pr list' empty
+    _commit(repo, "1\n")
+    assert _git(remote, "branch", "--list", "work") == ""
+    code, out, _ = _run_default(repo, [], capsys)
+    assert (code, out.splitlines()[0]) == (gate.DECIDED, "verdict: land")
+
+
+def test_the_upstream_is_used_when_set(repo, remote, capsys):
+    _git(repo, "branch", "--set-upstream-to=origin/master")
+    head = _commit(repo, "1\n")
+    code, out, _ = _run_default(repo, [_pr(1, "CLOSED", head)], capsys)
+    assert out.splitlines()[0] == "verdict: skip"
+    assert "base: origin/master (upstream)" in out
+
+
+def test_a_self_tracking_upstream_does_not_hide_a_closed_head(repo, remote, capsys):
+    # 'git push -u' points the upstream at origin/work, the branch's own copy:
+    # merge-base(origin/work, HEAD) is HEAD and the range is empty, which would
+    # read as 'land' over the very commits a person threw away
+    closed = _commit(repo, "1\n")
+    _git(repo, "push", "-q", "-u", "origin", "work")
+    assert _git(repo, "rev-parse", "--abbrev-ref", "@{upstream}") == "origin/work"
+    code, out, _ = _run_default(repo, [_pr(1, "CLOSED", closed)], capsys)
+    assert out.splitlines()[0] == "verdict: skip"
+    assert "base: master (self-tracking)" in out
+    _commit(repo, "2\n")
+    _git(repo, "push", "-q", "origin", "work")
+    code, out, _ = _run_default(repo, [_pr(1, "CLOSED", closed)], capsys)
+    assert out.splitlines()[0] == "verdict: confirm"
+
+
+def test_an_explicit_base_wins(repo, capsys):
+    _commit(repo, "1\n")
+    code, out = _run(repo, [], capsys)
+    assert "base: master (given)" in out
+
+
+def test_merge_ready_reads_the_same_rule():
+    # one rule, two gates: merge_ready's _target is the shared function
+    spec = importlib.util.spec_from_file_location("merge_ready_tool",
+                                                  ROOT / "tools" / "merge_ready.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    from claude_launcher.gates import integration_target
+
+    assert mod.DEFAULT_TARGET == integration_target.DEFAULT_TARGET
+    assert mod._same_branch("work", "origin/work")
+
+
+def test_merge_ready_target_without_an_upstream(repo):
+    spec = importlib.util.spec_from_file_location("merge_ready_tool",
+                                                  ROOT / "tools" / "merge_ready.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod._target(repo, "work") == ("master", "default")
+
+
+def test_merge_ready_imports_the_shared_module_from_its_own_checkout(tmp_path):
+    # tools/merge_ready.py puts this checkout's src first; a fresh interpreter
+    # started elsewhere must import the shared module from here, not from an
+    # installed copy
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    code = ("import importlib.util as u\n"
+            f"s=u.spec_from_file_location('m', {str(ROOT / 'tools' / 'merge_ready.py')!r})\n"
+            "m=u.module_from_spec(s); s.loader.exec_module(m)\n"
+            "print(m.integration_target.__file__)\n")
+    out = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
+                         capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert Path(out.stdout.strip()) == (ROOT / "src" / "claude_launcher" / "gates"
+                                        / "integration_target.py")

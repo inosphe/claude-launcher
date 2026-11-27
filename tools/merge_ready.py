@@ -228,6 +228,7 @@ def _load_sweep():
 sweep = _load_sweep()
 
 from claude_launcher import test_tiers  # noqa: E402  (after the sys.path insert)
+from claude_launcher.gates import integration_target  # noqa: E402
 
 READY = 0
 REMEASURE = 1
@@ -308,7 +309,9 @@ INCOMPLETE = ("unavailable", "missing")
 
 #: The target a branch integrates into when nothing says otherwise. A nested
 #: worker's target is its parent's branch, not this -- see :func:`_target`.
-DEFAULT_TARGET = "master"
+#: The value is the shared rule's (``gates/integration_target.py``), which
+#: ``claunch gate abandoned-pr`` reads too (claunch-05d2q).
+DEFAULT_TARGET = integration_target.DEFAULT_TARGET
 
 #: Where a preview merge is left for this gate to find. Under ``refs/claunch``
 #: rather than ``refs/heads`` so it is not a branch: it must not show up in
@@ -458,17 +461,13 @@ def _target(repo: Path, branch: str) -> Tuple[str, str]:
     first -- ``git branch --set-upstream-to=<base>`` costs the worker one
     command and turns the base into a fact the machine can read instead of a
     sentence in a report.
+
+    The rule (upstream, else ``master``) lives in
+    :mod:`claude_launcher.gates.integration_target`, shared with
+    ``claunch gate abandoned-pr`` so the two gates read one target on one
+    branch state (claunch-05d2q).
     """
-    up = _git(
-        repo,
-        "rev-parse",
-        "--abbrev-ref",
-        "--symbolic-full-name",
-        f"{branch}@{{upstream}}",
-    )
-    if up.returncode == 0 and up.stdout.strip():
-        return up.stdout.strip(), "upstream"
-    return DEFAULT_TARGET, "default"
+    return integration_target.integration_target(repo, branch)
 
 
 def _fetch_target(repo: Path, target: str) -> Tuple[Optional[str], str]:
@@ -515,8 +514,9 @@ def _same_branch(branch: str, target: str) -> bool:
     The suffix test is not a convenience about remotes. Asking "is X ready to
     merge into X" has no answer whichever spelling each side arrives in, and a
     branch tracking its own remote counterpart is that question too.
+    The test is :func:`claude_launcher.gates.integration_target.same_branch`.
     """
-    return branch == target or target.endswith("/" + branch)
+    return integration_target.same_branch(branch, target)
 
 
 def _count(repo: Path, rng: str) -> Optional[int]:
