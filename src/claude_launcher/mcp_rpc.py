@@ -232,6 +232,15 @@ class Server:
     #: differs (an operator v2 has no session QA) hides that family for
     #: itself by what its environment says it is.
     hide: Optional[Callable[[], Sequence[str]]] = None
+    #: When set, ``initialize`` answers this instead of :attr:`instructions`,
+    #: computed for the request: in the daemon one server answers every
+    #: session, so guidance that depends on the session (a hidden family's
+    #: paragraph) cannot be fixed at import (claunch-2tt2r.2).
+    instructions_for: Optional[Callable[[], str]] = None
+
+    def current_instructions(self) -> str:
+        """The guidance for this request's caller."""
+        return self.instructions_for() if self.instructions_for is not None else self.instructions
 
     def hidden(self) -> frozenset:
         """The tool names hidden from this process right now."""
@@ -253,7 +262,7 @@ class Server:
                     or PROTOCOL_VERSION,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": self.name, "version": __version__},
-                    **({"instructions": self.instructions} if self.instructions else {}),
+                    **({"instructions": text} if (text := self.current_instructions()) else {}),
                 },
             )
         if method == "notifications/initialized":
@@ -443,7 +452,8 @@ def detach_stdin():
 
 def merge(name: str, servers: Sequence[Server],
           hide: Optional[Callable[[], Sequence[str]]] = None,
-          instructions: Optional[str] = None) -> Server:
+          instructions: Optional[str] = None,
+          instructions_for: Optional[Callable[[], str]] = None) -> Server:
     """One server offering every tool of ``servers``, dispatched by name.
 
     Tool names stay as they are — no prefixing. The agent-facing names are
@@ -486,7 +496,7 @@ def merge(name: str, servers: Sequence[Server],
         name=name, tools=tuple(tools), dispatch=dispatch, errors=errors,
         instructions=(instructions if instructions is not None
                       else "\n\n".join(s.instructions for s in servers if s.instructions)),
-        hide=hide,
+        hide=hide, instructions_for=instructions_for,
     )
 
 

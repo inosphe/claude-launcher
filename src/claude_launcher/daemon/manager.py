@@ -1354,9 +1354,25 @@ class SessionManager:
                         )
                     else:
                         known_codex_sessions = codex_sessions.snapshot(codex_home)
+        if session.sdef.harness == harness_mod.CLAUDE_HARNESS:
+            # Claude Code reads its MCP entries when it starts: set the
+            # claunch entry to daemon.mcp_transport first (claunch-2tt2r.2).
+            from . import mcp_transport
+
+            try:
+                mcp_transport.align(session.sdef)
+            except Exception:  # noqa: BLE001 -- a session must not fail to start over it
+                log.warning("could not align the MCP transport of %r", session.sdef.name,
+                            exc_info=True)
         argv, env, cwd = harness_mod.build_command(
             session.sdef, restoring=restoring, opening=opening
         )
+        # The env and cwd the HTTP MCP transport runs this session's tool
+        # calls with (daemon/mcp_endpoint.py, claunch-2tt2r.2): with no
+        # ``claunch mcp`` process in between, the spawn's own values are the
+        # session's identity.
+        session.launch_env = dict(env)
+        session.launch_cwd = cwd
         # VM-only mode can be switched on only for a process that carries the hook.
         try:
             vm_guard.mark_hooked(

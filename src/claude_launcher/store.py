@@ -919,6 +919,13 @@ DAEMON_DEFAULTS = {
     "beads_auto_issue": True,
     "beads_winddown": True,
     "beads_winddown_grace": 120.0,
+    # How Claude Code reaches the claunch MCP server (claunch-2tt2r.2): "http"
+    # connects to the daemon's /mcp with no `claunch mcp` process per session,
+    # "stdio" spawns `claunch mcp` as before. Read at each claude spawn
+    # (daemon/mcp_transport.py rewrites the session's claunch entry), so a
+    # change moves new sessions and leaves running ones on what they started
+    # with; setting "stdio" back is the rollback.
+    "mcp_transport": "http",
     # The Fleet status view's planner links (claunch-n5fvj): a planner
     # server address (a milestone's ``planner.server``, e.g.
     # http://127.0.0.1:8888) -> the public address a person opens it at

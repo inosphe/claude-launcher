@@ -1515,6 +1515,10 @@ def build_command(
         env[mcp_forward.TOKEN_ENV] = mcp_token
     else:
         env.pop(mcp_forward.TOKEN_ENV, None)
+    # Where the HTTP MCP transport reaches this daemon (claunch-2tt2r.2): the
+    # server entry's url expands ${CLAUNCH_MCP_URL}, so a named instance on
+    # another port is reached without rewriting the config.
+    env[mcp_endpoint.URL_ENV] = mcp_endpoint.http_url()
     # The project the session is filed under, spelled out even for the
     # default one. ``claunch sessions`` reads it to narrow itself to the
     # caller's project (meshes span projects and are not narrowed,

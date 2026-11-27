@@ -1020,10 +1020,35 @@ def build_app(
     from . import knowledge_api
     knowledge_api.install(app)
     # Forwarded MCP tool calls (daemon/mcp_endpoint.py, claunch-2tt2r.1): the
-    # stdio proxy sends mcp_forward.FORWARD here. A session's snapshots and
-    # connections go when it exits.
+    # stdio proxy sends mcp_forward.FORWARD here, and a session on the HTTP
+    # transport talks to /mcp directly (claunch-2tt2r.2). A session's
+    # snapshots, connections and MCP sessions go when it exits.
     from . import mcp_endpoint
-    _mcp = mcp_endpoint.install(app)
+
+    def _mcp_session_source(name):
+        # The env and cwd the daemon spawned the session with (manager records
+        # them at launch): the HTTP transport's caller context
+        # (claunch-2tt2r.2). A session this daemon did not launch has none.
+        try:
+            sess = manager.get(name)
+        except Exception:  # noqa: BLE001 -- ManagerError: not ours
+            return None
+        env = getattr(sess, "launch_env", None)
+        if env is None:
+            return None
+        return env, getattr(sess, "launch_cwd", None) or getattr(sess.sdef, "cwd", "") or ""
+
+    def _mcp_initialized(name):
+        try:
+            sess = manager.get(name)
+        except Exception:  # noqa: BLE001 -- ManagerError: gone meanwhile
+            return
+        note = getattr(sess, "note_mcp_ready", None)
+        if note is not None:
+            note()
+
+    _mcp = mcp_endpoint.install(app, session_source=_mcp_session_source,
+                                on_initialized=_mcp_initialized)
     manager.exit_hooks.append(lambda s: _mcp.forget_session(s.sdef.name))
     from . import retrospection_api
     retrospection_api.install(app)
@@ -1421,6 +1446,10 @@ def build_app(
     r.add_post("/api/notice-delivery/revert", h_notice_delivery_revert)
     r.add_get("/api/notice-delivery/history", h_notice_delivery_history)
     r.add_post("/api/notice-delivery/preset", h_notice_delivery_preset)
+    # How Claude Code reaches the claunch MCP server (daemon.mcp_transport,
+    # claunch-2tt2r.2). Read at each claude spawn.
+    r.add_get("/api/mcp-transport", h_mcp_transport_get)
+    r.add_put("/api/mcp-transport", h_mcp_transport_set)
     r.add_get("/api/wsl-reg-stub", h_wsl_reg_stub_get)
     r.add_put("/api/wsl-reg-stub", h_wsl_reg_stub_set)
     r.add_get("/api/pty-host-setting", h_pty_host_setting_get)
@@ -6208,6 +6237,59 @@ async def h_prompter_set(request: web.Request) -> web.Response:
         return json_error(400, str(exc))
     except store.StoreError as exc:
         return json_error(500, str(exc))
+
+
+def _mcp_transport_state() -> dict:
+    """``daemon.mcp_transport``; the handlers add ``http_sessions``, the MCP
+    sessions open on ``/mcp`` right now."""
+    from .. import install
+    from . import mcp_endpoint
+
+    return {
+        "transport": install.configured_transport(),
+        "default": install.DEFAULT_TRANSPORT,
+        "choices": list(install.TRANSPORTS),
+        "http_sessions": None,
+        "url": mcp_endpoint.http_url(),
+    }
+
+
+async def h_mcp_transport_get(request: web.Request) -> web.Response:
+    """``daemon.mcp_transport`` (claunch-2tt2r.2)."""
+    try:
+        state = _mcp_transport_state()
+        endpoint = request.app.get(_mcp_endpoint_key())
+        state["http_sessions"] = endpoint.mcp_session_count() if endpoint is not None else None
+        return json_response(state)
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+async def h_mcp_transport_set(request: web.Request) -> web.Response:
+    """Set ``daemon.mcp_transport`` (``{"transport": "http"|"stdio"}``).
+
+    Applies to claude sessions spawned from now on; running ones keep the
+    transport they started with."""
+    from .. import install
+
+    body = await _json_body(request)
+    value = str(body.get("transport") or "").strip().lower()
+    if value not in install.TRANSPORTS:
+        return json_error(400, f"'transport' must be one of {list(install.TRANSPORTS)}")
+    try:
+        store.set_daemon_field(install.TRANSPORT_KEY, value)
+        state = _mcp_transport_state()
+        endpoint = request.app.get(_mcp_endpoint_key())
+        state["http_sessions"] = endpoint.mcp_session_count() if endpoint is not None else None
+        return json_response(state)
+    except store.StoreError as exc:
+        return json_error(500, str(exc))
+
+
+def _mcp_endpoint_key() -> str:
+    from . import mcp_endpoint
+
+    return mcp_endpoint.APP_KEY
 
 
 def _wsl_reg_stub_state() -> dict:

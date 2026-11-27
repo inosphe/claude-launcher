@@ -38533,6 +38533,7 @@ function openSettings(section) {
   refreshGhStatus();
   refreshRelaySettings();
   refreshWslRegStub();
+  refreshMcpTransport();
   refreshWindowEnforcement();
   refreshPtyHostSetting();
   refreshTestOutputDir();
@@ -47280,6 +47281,7 @@ function renderWorkspaces() {
 
   view.appendChild(ghCard());
   view.appendChild(relaySettingsCard());
+  view.appendChild(mcpTransportCard());
   view.appendChild(wslRegStubCard());
   view.appendChild(windowEnforcementCard());
   view.appendChild(sessionUsageMovedCard());
@@ -50120,6 +50122,81 @@ function reduceSettingsRowsCard(cls, title, intro, pick) {
     card.appendChild(row);
   }
   if (reduceSettings.notice && mine) card.appendChild(el("p", "wf-note", reduceSettings.notice));
+  return card;
+}
+
+/* MCP transport (claunch-2tt2r.2) -- daemon.mcp_transport, read and written
+   with GET/PUT /api/mcp-transport. "http" connects Claude Code to the
+   daemon's /mcp; "stdio" spawns `claunch mcp` per session. Read at each
+   claude spawn, so a change moves new sessions; running ones keep what they
+   started with. Setting "stdio" again is the rollback. */
+let mcpTransport = { transport: "http", default: "http", choices: ["http", "stdio"],
+  http_sessions: null, loaded: false, error: "", busy: false, notice: "" };
+
+async function refreshMcpTransport() {
+  try {
+    const resp = await api("/api/mcp-transport");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    Object.assign(mcpTransport, data, { loaded: true, error: "" });
+  } catch (err) {
+    mcpTransport.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+}
+
+async function saveMcpTransport(transport) {
+  mcpTransport.busy = true;
+  mcpTransport.notice = "";
+  renderWorkspaces();
+  try {
+    const resp = await api("/api/mcp-transport", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ transport }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    Object.assign(mcpTransport, data, { error: "" });
+    mcpTransport.notice = tx("settings.mcpTransportCard.saved");
+  } catch (err) {
+    mcpTransport.error = String(err);
+  }
+  mcpTransport.busy = false;
+  renderWorkspaces();
+}
+
+function mcpTransportCard() {
+  const st = mcpTransport;
+  const card = el("section", "ws-add mcp-transport-settings");
+  card.appendChild(el("h3", null, "MCP transport"));
+  card.appendChild(el("p", "wf-note", tx("settings.mcpTransportCard.what")));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
+    return card;
+  }
+  const row = el("div", "sweep-batch-row");
+  const select = document.createElement("select");
+  select.id = "mcp-transport";
+  select.disabled = st.busy;
+  for (const choice of st.choices) {
+    const opt = document.createElement("option");
+    opt.value = choice;
+    opt.textContent = choice === "http" ? "http (daemon /mcp)" : "stdio (claunch mcp)";
+    select.appendChild(opt);
+  }
+  select.value = st.transport;
+  select.addEventListener("change", () => saveMcpTransport(select.value));
+  const head = el("label", "sweep-batch-label", "Transport ");
+  head.appendChild(select);
+  row.appendChild(head);
+  card.appendChild(row);
+  if (st.http_sessions !== null && st.http_sessions !== undefined) {
+    card.appendChild(el("p", "wf-note",
+      tx("settings.mcpTransportCard.open", { n: String(st.http_sessions) })));
+  }
+  if (st.notice) card.appendChild(el("p", "wf-note", st.notice));
   return card;
 }
 

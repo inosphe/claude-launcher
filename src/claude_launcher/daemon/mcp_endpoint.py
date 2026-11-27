@@ -49,6 +49,59 @@ Environment snapshots (397do DESIGN ADDENDUM A6) are kept in memory only,
 keyed ``(session, sha256)``. No log line, error text or answer of this
 module carries a snapshot's values or its variable names; a snapshot is
 named by the first 8 characters of its key at most.
+
+The HTTP transport (claunch-2tt2r.2): ``/mcp``
+----------------------------------------------
+
+A session whose config names the server as ``{"type": "http", ...}``
+(``install.mcp_server_def``, ``daemon.mcp_transport: http``) talks to the
+daemon directly, with no ``claunch mcp`` process. The route speaks the
+Streamable HTTP transport of MCP in its JSON-response form:
+
+* ``POST /mcp`` carries one JSON-RPC message (or a batch). ``initialize``
+  opens an MCP session and the answer carries its id in ``Mcp-Session-Id``;
+  every later request must carry that header. A request without it answers
+  400 (Claude Code 2.1.332 sends ``server/discover`` before ``initialize``,
+  takes the 400 and initializes), a request whose id is unknown, expired or another claunch session's
+  answers **404** -- the one status on which Claude Code initializes again
+  (claunch-397do.1 measured it: 404 reconnects in the same call, 400 never
+  does). A notification answers 202 with no body.
+* ``DELETE /mcp`` ends the MCP session named by the header.
+* ``GET /mcp`` answers 405: no server-initiated stream is offered, so a tool's
+  ``notifications/progress`` is not delivered on this transport.
+
+Who calls: ``X-Claunch-Session: <session>`` and ``Authorization: Bearer
+<token>``, the token being :func:`mcp_forward.session_token` of that session
+(the daemon puts it in the session's environment as ``CLAUNCH_MCP_TOKEN``,
+and the server entry's headers expand ``${CLAUNCH_SESSION}`` and
+``${CLAUNCH_MCP_TOKEN}``). A missing header or a token of another session is
+refused with 403 before anything runs, and a session the daemon is not
+running answers 403 as well. The token stops a session from acting under
+another session's name by accident or by reusing another session's
+environment; like the stdio proxy's envelope token it does not stop a
+process that reads the daemon's token file (see :mod:`mcp_forward`).
+
+The caller's environment and cwd are not sent: they are the ones the daemon
+spawned the session with (``session.launch_env`` / ``launch_cwd``, recorded
+by ``manager``), looked up through ``session_source``.
+
+MCP sessions are bounded (plan decision d-expiry): at most
+:data:`MAX_MCP_SESSIONS` per claunch session (opening one more drops the one
+used least recently), none idle longer than :data:`MCP_SESSION_IDLE`
+seconds, and all of a claunch session's go when it ends
+(:meth:`Endpoint.forget_session`). A dropped one answers 404 like one that
+never existed, so the client initializes again.
+
+Long waits (:data:`LONG_TOOLS`) run on a pool of their own
+(:data:`LONG_POOL_SIZE` workers, :data:`PER_SESSION_LONG` per session), so a
+session sitting in ``wait`` neither takes a worker from short calls nor
+holds the event loop: every call runs in an executor and the loop only
+awaits it.
+
+While the daemon is down a call fails at once with a connection error
+(ECONNREFUSED) and Claude Code does not retry it. The first call after the
+daemon is back carries an id the new daemon never issued, gets 404, and the
+client initializes again (claunch-397do.1, scenario ``down``).
 """
 
 from __future__ import annotations
@@ -59,6 +112,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Mapping, Optional, Set, Tuple
@@ -73,6 +127,30 @@ PER_SESSION = 4
 QUEUE_TIMEOUT = 30.0
 #: Snapshots one session may hold at once; the oldest goes first.
 MAX_SNAPSHOTS_PER_SESSION = 8
+
+#: The HTTP transport's route (claunch-2tt2r.2).
+HTTP_PATH = "/mcp"
+#: The header naming the claunch session a ``/mcp`` request acts for.
+SESSION_HEADER = "X-Claunch-Session"
+#: The Streamable HTTP session header.
+MCP_SESSION_HEADER = "Mcp-Session-Id"
+#: MCP sessions one claunch session may hold; one more drops the least recently used.
+MAX_MCP_SESSIONS = 4
+#: Seconds an MCP session may go unused before it is dropped.
+MCP_SESSION_IDLE = 3600.0
+#: Seconds between two passes of the idle sweep.
+MCP_SWEEP_INTERVAL = 60.0
+#: Tools that may hold their worker for minutes: they run on :attr:`Endpoint.long_pool`.
+LONG_TOOLS = frozenset({"wait", "await_connect", "timer", "await_daemon_restart",
+                        "flow_report", "next"})
+#: Workers of the long-wait pool, for every session together.
+LONG_POOL_SIZE = 64
+#: Long waits of one session that run at once; a further one waits for a slot.
+PER_SESSION_LONG = 2
+#: The 403 a ``/mcp`` request without a valid session and token gets.
+HTTP_REFUSAL = ("claunch가 띄운 세션에서만 연결된다(CLAUNCH_SESSION·CLAUNCH_MCP_TOKEN 필요): "
+                "the request must carry X-Claunch-Session and Authorization: Bearer "
+                "<that session's CLAUNCH_MCP_TOKEN>")
 
 
 def pool_size(configured: int = 0) -> int:
@@ -89,6 +167,17 @@ class EndpointError(Exception):
         super().__init__(message)
         self.status = status
         self.code = code
+
+
+@dataclass
+class _McpSession:
+    """One MCP session of the HTTP transport."""
+
+    id: str
+    session: str
+    created: float
+    last_used: float
+    calls: Dict[object, threading.Event] = field(default_factory=dict)
 
 
 @dataclass
@@ -111,7 +200,9 @@ class Endpoint:
 
     def __init__(self, key: str, *, daemon_env: Optional[Callable[[], Mapping[str, str]]] = None,
                  server: Optional[Callable[[], object]] = None, workers: int = 0,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 session_source: Optional[Callable[[str], Optional[Tuple[Mapping[str, str], str]]]] = None,
+                 on_initialized: Optional[Callable[[str], None]] = None) -> None:
         self.key = key
         self._daemon_env = daemon_env or (lambda: os.environ)  # mcp-env: process-global the daemon's own home and instance, compared against the caller's
         self._server = server
@@ -120,7 +211,12 @@ class Endpoint:
         self._snapshots: Dict[Tuple[str, str], Dict[str, str]] = {}
         self._connections: Dict[str, _Connection] = {}
         self._slots: Dict[str, asyncio.Semaphore] = {}
+        self._long_slots: Dict[str, asyncio.Semaphore] = {}
+        self._mcp: Dict[str, _McpSession] = {}
+        self.session_source = session_source
+        self.on_initialized = on_initialized
         self.pool = ThreadPoolExecutor(max_workers=pool_size(workers), thread_name_prefix="mcp")
+        self.long_pool = ThreadPoolExecutor(max_workers=LONG_POOL_SIZE, thread_name_prefix="mcp-long")
 
     # ------------------------------------------------------------ checks
     def _check(self, body: Mapping) -> str:
@@ -226,6 +322,12 @@ class Endpoint:
         with self._lock:
             for k in [k for k in self._snapshots if k[0] == session]:
                 del self._snapshots[k]
+            ended = [m for m in self._mcp.values() if m.session == session]
+            for m in ended:
+                del self._mcp[m.id]
+        for m in ended:
+            for event in m.calls.values():
+                event.set()
 
     # ------------------------------------------------------------ calls
     def prepare(self, body: Mapping) -> dict:
@@ -252,8 +354,6 @@ class Endpoint:
 
     def run(self, call: Mapping) -> dict:
         """Run one prepared call on this thread; returns the JSON-RPC response."""
-        from .. import mcp_rpc
-
         cancel = threading.Event()
         conn, call_id = call["connection_id"], call["call_id"]
         with self._lock:
@@ -264,29 +364,40 @@ class Endpoint:
                 entry.calls[call_id] = cancel
         ctx = request_context.RequestContext(session=call["session"], cwd=call["cwd"],
                                              env=call["env"], connection_id=conn)
-        msg = call["msg"]
-        server = self._server() if self._server is not None else _merged_server()
         try:
-            with request_context.call_scope(), request_context.bind(ctx):
-                mcp_rpc._current.cancel = cancel
-                mcp_rpc._current.progress = None
-                try:
-                    return server.handle(msg)
-                except BaseException:  # noqa: BLE001 -- one call's bug, not the daemon's
-                    mcp_rpc._record_crash(getattr(server, "name", "claunch"), msg)
-                    log.exception("mcp: tool %s crashed for session %s", call["tool"], call["session"])
-                    return {"jsonrpc": "2.0", "id": msg.get("id"),
-                            "error": {"code": -32603,
-                                      "message": f"internal error in tool {call['tool']!r}; "
-                                                 "see the session's mcp-server.log"}}
-                finally:
-                    mcp_rpc._current.cancel = None
-                    mcp_rpc._current.progress = None
+            return self.execute(ctx, call["msg"], cancel, call["tool"])
         finally:
             with self._lock:
                 entry = self._connections.get(conn)
                 if entry is not None and entry.calls.get(call_id) is cancel:
                     del entry.calls[call_id]
+
+    def execute(self, ctx: request_context.RequestContext, msg: Mapping,
+                cancel: Optional[threading.Event] = None, tool: str = "") -> Optional[dict]:
+        """Answer one JSON-RPC message as ``ctx``'s call, on this thread.
+
+        Shared by the envelope route and ``/mcp``. An exception outside the
+        tools' error types is answered as ``-32603``; the daemon keeps running.
+        """
+        from .. import mcp_rpc
+
+        msg = dict(msg)
+        server = self._server() if self._server is not None else _merged_server()
+        with request_context.call_scope(), request_context.bind(ctx):
+            mcp_rpc._current.cancel = cancel or threading.Event()
+            mcp_rpc._current.progress = None
+            try:
+                return server.handle(msg)
+            except BaseException:  # noqa: BLE001 -- one call's bug, not the daemon's
+                mcp_rpc._record_crash(getattr(server, "name", "claunch"), msg)
+                log.exception("mcp: %s crashed for session %s", tool or msg.get("method"), ctx.session)
+                return {"jsonrpc": "2.0", "id": msg.get("id"),
+                        "error": {"code": -32603,
+                                  "message": f"internal error in tool {tool!r}; "
+                                             "see the session's mcp-server.log"}}
+            finally:
+                mcp_rpc._current.cancel = None
+                mcp_rpc._current.progress = None
 
     async def call(self, body: Mapping) -> dict:
         """Check, wait for the session's slot on the loop, run on the pool."""
@@ -303,9 +414,177 @@ class Endpoint:
         finally:
             slot.release()
 
+    # ------------------------------------------------------------ HTTP transport
+    def http_session(self, headers: Mapping[str, str]) -> str:
+        """The claunch session a ``/mcp`` request acts for, or 403."""
+        session = str(headers.get(SESSION_HEADER) or "").strip()
+        auth = str(headers.get("Authorization") or "")
+        token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if not session or not token or not mcp_forward.token_matches(self.key, session, token):
+            # Neither token is repeated back.
+            raise EndpointError(403, "token", HTTP_REFUSAL)
+        return session
+
+    def caller(self, session: str, mcp_id: str) -> request_context.RequestContext:
+        """The request context of ``session``: the env and cwd it was spawned with."""
+        found = self.session_source(session) if self.session_source is not None else None
+        if not found:
+            raise EndpointError(403, "session", f"session {session!r} is not running on this "
+                                                "daemon; " + HTTP_REFUSAL)
+        env, cwd = found
+        return request_context.RequestContext(session=session, cwd=str(cwd or ""),
+                                              env=dict(env), connection_id=mcp_id)
+
+    def open_mcp_session(self, session: str) -> str:
+        """A new MCP session id for ``session``; drops the least recently used past the cap."""
+        now = self._clock()
+        mcp_id = uuid.uuid4().hex
+        with self._lock:
+            mine = sorted((m for m in self._mcp.values() if m.session == session),
+                          key=lambda m: m.last_used)
+            dropped = mine[:max(0, len(mine) - MAX_MCP_SESSIONS + 1)]
+            for m in dropped:
+                del self._mcp[m.id]
+            self._mcp[mcp_id] = _McpSession(mcp_id, session, now, now)
+        for m in dropped:
+            for event in m.calls.values():
+                event.set()
+        if dropped:
+            log.info("mcp: session %s is at %d MCP sessions; dropped %d least recently used",
+                     session, MAX_MCP_SESSIONS, len(dropped))
+        return mcp_id
+
+    def mcp_session(self, session: str, mcp_id: str) -> _McpSession:
+        """The live MCP session ``mcp_id`` of ``session`` (marked used now), or 404."""
+        now = self._clock()
+        with self._lock:
+            entry = self._mcp.get(mcp_id)
+            if entry is not None and now - entry.last_used > MCP_SESSION_IDLE:
+                del self._mcp[mcp_id]
+                entry = None
+            if entry is None or entry.session != session:
+                # Another session's id answers like one that never existed.
+                raise EndpointError(404, "mcp-session",
+                                    f"MCP session {mcp_id[:8]!r} is not known to this daemon; "
+                                    "initialize again")
+            entry.last_used = now
+            return entry
+
+    def end_mcp_session(self, session: str, mcp_id: str) -> None:
+        entry = self.mcp_session(session, mcp_id)
+        with self._lock:
+            self._mcp.pop(entry.id, None)
+        for event in entry.calls.values():
+            event.set()
+
+    def sweep_mcp(self) -> int:
+        """Drop MCP sessions idle past :data:`MCP_SESSION_IDLE`; returns how many."""
+        now = self._clock()
+        with self._lock:
+            lapsed = [m for m in self._mcp.values() if now - m.last_used > MCP_SESSION_IDLE]
+            for m in lapsed:
+                del self._mcp[m.id]
+        for m in lapsed:
+            for event in m.calls.values():
+                event.set()
+        if lapsed:
+            log.info("mcp: %d idle MCP session(s) dropped", len(lapsed))
+        return len(lapsed)
+
+    def mcp_session_count(self, session: Optional[str] = None) -> int:
+        with self._lock:
+            return sum(1 for m in self._mcp.values() if session is None or m.session == session)
+
+    async def http_post(self, headers: Mapping[str, str], body) -> Tuple[int, object, Dict[str, str]]:
+        """Answer one ``POST /mcp``: ``(status, JSON body or None, extra headers)``."""
+        session = self.http_session(headers)
+        messages = body if isinstance(body, list) else [body]
+        if not messages or not all(isinstance(m, Mapping) for m in messages):
+            raise EndpointError(400, "bad-request", "body must be a JSON-RPC message or a batch")
+        extra: Dict[str, str] = {}
+        if any(m.get("method") == "initialize" for m in messages):
+            if len(messages) != 1:
+                raise EndpointError(400, "bad-request", "initialize must be sent alone")
+            ctx = self.caller(session, "")
+            mcp_id = self.open_mcp_session(session)
+            ctx = request_context.RequestContext(session=ctx.session, cwd=ctx.cwd, env=ctx.env,
+                                                 connection_id=mcp_id)
+            extra[MCP_SESSION_HEADER] = mcp_id
+            loop = asyncio.get_running_loop()
+            answer = await loop.run_in_executor(self.pool, self.execute, ctx, messages[0])
+            return 200, answer, extra
+        mcp_id = str(headers.get(MCP_SESSION_HEADER) or "").strip()
+        if not mcp_id:
+            raise EndpointError(400, "bad-request", f"{MCP_SESSION_HEADER} is required after initialize")
+        entry = self.mcp_session(session, mcp_id)
+        ctx = self.caller(session, mcp_id)
+        answers = [a for a in await asyncio.gather(*(self._http_one(entry, ctx, m) for m in messages))
+                   if a is not None]
+        if not answers:
+            return 202, None, extra
+        return 200, (answers if isinstance(body, list) else answers[0]), extra
+
+    async def _http_one(self, entry: _McpSession, ctx: request_context.RequestContext,
+                        msg: Mapping) -> Optional[dict]:
+        method = msg.get("method")
+        msg_id = msg.get("id")
+        if method == "notifications/initialized":
+            # The host finished its handshake: the session's opening may go out
+            # (claunch-xixag). The stdio server posts this to the daemon
+            # (mcp_ready.announce); here the daemon is the one told.
+            if self.on_initialized is not None:
+                try:
+                    self.on_initialized(entry.session)
+                except Exception:  # noqa: BLE001 -- the opening's wait is bounded
+                    log.debug("mcp: could not note %s ready", entry.session, exc_info=True)
+            return None
+        if method == "notifications/cancelled":
+            request_id = (msg.get("params") or {}).get("requestId")
+            with self._lock:
+                event = entry.calls.get(request_id) if isinstance(request_id, (str, int)) else None
+            if event is not None:
+                event.set()
+            return None
+        loop = asyncio.get_running_loop()
+        if method != "tools/call":
+            return await loop.run_in_executor(self.pool, self.execute, ctx, msg)
+        tool = str((msg.get("params") or {}).get("name") or "")
+        long = tool in LONG_TOOLS
+        slots = self._long_slots if long else self._slots
+        slot = slots.setdefault(entry.session, asyncio.Semaphore(PER_SESSION_LONG if long else PER_SESSION))
+        try:
+            await asyncio.wait_for(slot.acquire(), QUEUE_TIMEOUT)
+        except asyncio.TimeoutError:
+            limit = PER_SESSION_LONG if long else PER_SESSION
+            return {"jsonrpc": "2.0", "id": msg_id,
+                    "error": {"code": -32000,
+                              "message": f"session {entry.session!r} already has {limit} "
+                                         f"{'long waits' if long else 'calls'} running; "
+                                         f"waited {QUEUE_TIMEOUT:g}s"}}
+        cancel = threading.Event()
+        key = msg_id if isinstance(msg_id, (str, int)) else None
+        if key is not None:
+            with self._lock:
+                entry.calls[key] = cancel
+        try:
+            return await loop.run_in_executor(self.long_pool if long else self.pool,
+                                              self.execute, ctx, msg, cancel, tool)
+        except asyncio.CancelledError:
+            # The client dropped the request: tell the tool, as a
+            # notifications/cancelled would.
+            cancel.set()
+            raise
+        finally:
+            slot.release()
+            if key is not None:
+                with self._lock:
+                    if entry.calls.get(key) is cancel:
+                        del entry.calls[key]
+
     def in_flight(self) -> int:
         with self._lock:
-            return sum(len(e.calls) for e in self._connections.values())
+            return (sum(len(e.calls) for e in self._connections.values())
+                    + sum(len(m.calls) for m in self._mcp.values()))
 
 
 def _merged_server():
@@ -326,6 +605,29 @@ def session_key() -> str:
         return ""
 
 
+#: The session variable naming this daemon's ``/mcp`` URL (set by ``harness``).
+URL_ENV = "CLAUNCH_MCP_URL"
+
+
+def http_url(doc: Optional[Mapping] = None) -> str:
+    """This daemon's ``/mcp`` URL: from ``daemon.json`` when it is written,
+    else from the configured host and port."""
+    from .. import store
+    from . import runtime_state
+
+    if doc is None:
+        doc = runtime_state.read_daemon_json()
+    if not doc or not doc.get("port"):
+        try:
+            cfg = store.daemon_config()
+        except Exception:  # noqa: BLE001 -- an unreadable config: the default port
+            cfg = dict(store.DAEMON_DEFAULTS)
+        doc = {"host": cfg.get("host"), "port": cfg.get("port")}
+    host = str(doc.get("host") or "127.0.0.1")
+    host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    return f"http://{host}:{doc.get('port')}{HTTP_PATH}"
+
+
 def token_for(session: str) -> str:
     """``session``'s MCP token, or ``""`` when the daemon has no key."""
     key = session_key()
@@ -337,15 +639,21 @@ def token_for(session: str) -> str:
 APP_KEY = "mcp_endpoint"
 
 
-def install(app, endpoint: Optional[Endpoint] = None) -> Endpoint:
-    """Add the routes and the heartbeat sweeper to ``app``."""
+def install(app, endpoint: Optional[Endpoint] = None, *,
+            session_source: Optional[Callable[[str], Optional[Tuple[Mapping[str, str], str]]]] = None,
+            on_initialized: Optional[Callable[[str], None]] = None) -> Endpoint:
+    """Add the routes and the sweepers to ``app``."""
     from aiohttp import web
 
-    endpoint = endpoint or Endpoint(app["token"])
+    endpoint = endpoint or Endpoint(app["token"], session_source=session_source,
+                                    on_initialized=on_initialized)
     app[APP_KEY] = endpoint
 
     def _error(exc: EndpointError) -> "web.Response":
-        return web.json_response({"error": str(exc), "code": exc.code}, status=exc.status)
+        # Not ASCII-escaped: Claude Code shows the body of a refused /mcp
+        # request to the user as it is.
+        return web.json_response({"error": str(exc), "code": exc.code}, status=exc.status,
+                                 dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
     async def _body(request) -> Mapping:
         try:
@@ -370,6 +678,35 @@ def install(app, endpoint: Optional[Endpoint] = None) -> Endpoint:
     app.router.add_post("/api/mcp/close", route(endpoint.close))
     app.router.add_post("/api/mcp/cancel", route(endpoint.cancel))
 
+    def _dumps(o):
+        return json.dumps(o, ensure_ascii=False)
+
+    async def mcp_post(request):
+        try:
+            body = await _body(request)
+            status, answer, extra = await endpoint.http_post(request.headers, body)
+        except EndpointError as exc:
+            return _error(exc)
+        if answer is None:
+            return web.Response(status=status, headers=extra)
+        return web.json_response(answer, status=status, headers=extra, dumps=_dumps)
+
+    async def mcp_delete(request):
+        try:
+            session = endpoint.http_session(request.headers)
+            endpoint.end_mcp_session(session, str(request.headers.get(MCP_SESSION_HEADER) or ""))
+        except EndpointError as exc:
+            return _error(exc)
+        return web.Response(status=200)
+
+    async def mcp_get(request):
+        # No server-initiated stream (see the module docstring).
+        return web.Response(status=405, headers={"Allow": "POST, DELETE"})
+
+    app.router.add_post(HTTP_PATH, mcp_post)
+    app.router.add_delete(HTTP_PATH, mcp_delete)
+    app.router.add_get(HTTP_PATH, mcp_get)
+
     async def _sweeper(app_):
         async def loop():
             while True:
@@ -378,10 +715,20 @@ def install(app, endpoint: Optional[Endpoint] = None) -> Endpoint:
                     endpoint.sweep()
                 except Exception:  # noqa: BLE001 -- the sweeper must survive
                     log.exception("mcp: heartbeat sweep failed")
+        async def idle_loop():
+            while True:
+                await asyncio.sleep(MCP_SWEEP_INTERVAL)
+                try:
+                    endpoint.sweep_mcp()
+                except Exception:  # noqa: BLE001 -- the sweeper must survive
+                    log.exception("mcp: idle MCP session sweep failed")
         task = asyncio.ensure_future(loop())
+        idle = asyncio.ensure_future(idle_loop())
         yield
         task.cancel()
+        idle.cancel()
         endpoint.pool.shutdown(wait=False, cancel_futures=True)
+        endpoint.long_pool.shutdown(wait=False, cancel_futures=True)
 
     app.cleanup_ctx.append(_sweeper)
     return endpoint

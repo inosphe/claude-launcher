@@ -232,16 +232,74 @@ MCP_SESSION_ENV = (
 )
 
 
-def mcp_server_def() -> dict:
-    """The stdio server entry for the merged MCP bridge.
+#: ``daemon.mcp_transport``: how Claude Code reaches the claunch MCP server.
+TRANSPORT_KEY = "mcp_transport"
+STDIO = "stdio"
+HTTP = "http"
+TRANSPORTS = (STDIO, HTTP)
+#: The default (plan decision d-migrate: new sessions switch first).
+DEFAULT_TRANSPORT = HTTP
 
-    On Windows ``claunch`` on PATH is typically a ``.bat``/``.cmd`` shim,
-    which Claude Code's spawn (no shell) cannot exec directly — wrap in
-    ``cmd /c``.
+
+def configured_transport() -> str:
+    """``daemon.mcp_transport`` as set, or :data:`DEFAULT_TRANSPORT`."""
+    from . import store
+
+    try:
+        value = str(store.daemon_config().get(TRANSPORT_KEY) or "").strip().lower()
+    except Exception:  # noqa: BLE001 -- an unreadable config: the default
+        value = ""
+    return value if value in TRANSPORTS else DEFAULT_TRANSPORT
+
+
+def http_server_def(url: str = "") -> dict:
+    """The ``type: http`` entry: the daemon's ``/mcp`` route (claunch-2tt2r.2).
+
+    Claude Code expands ``${VAR}`` and ``${VAR:-default}`` in ``url`` and
+    ``headers`` from its own environment, which the daemon builds per session
+    (``CLAUNCH_SESSION``, ``CLAUNCH_MCP_TOKEN``, ``CLAUNCH_MCP_URL``). The
+    default after ``:-`` is the default daemon address, a constant so that
+    two daemon instances aligning the same file write the same bytes; it is
+    used only by a claude started without ``CLAUNCH_MCP_URL``, which has no
+    token either and is refused with 403. Empty defaults keep Claude Code
+    from rejecting the entry when a variable is unset.
     """
+    from . import store
+    from .daemon import mcp_endpoint
+
+    url = url or mcp_endpoint.http_url({"host": store.DAEMON_DEFAULTS["host"],
+                                        "port": store.DAEMON_DEFAULTS["port"]})
+    return {
+        "type": "http",
+        "url": "${%s:-%s}" % (mcp_endpoint.URL_ENV, url),
+        "headers": {
+            mcp_endpoint.SESSION_HEADER: "${CLAUNCH_SESSION:-}",
+            "Authorization": "Bearer ${CLAUNCH_MCP_TOKEN:-}",
+        },
+    }
+
+
+def mcp_server_def(transport: str = STDIO) -> dict:
+    """The server entry for the merged MCP bridge.
+
+    ``transport`` ``stdio`` (the default, and the only form harnesses other
+    than Claude Code are given) spawns ``claunch mcp``. On Windows
+    ``claunch`` on PATH is typically a ``.bat``/``.cmd`` shim, which Claude
+    Code's spawn (no shell) cannot exec directly — wrap in ``cmd /c``.
+    ``http`` is :func:`http_server_def`.
+    """
+    if transport == HTTP:
+        return http_server_def()
+    if transport != STDIO:
+        raise ValueError(f"mcp transport must be one of {TRANSPORTS}, not {transport!r}")
     if sys.platform == "win32":
         return {"command": "cmd", "args": ["/c", "claunch", "mcp"]}
     return {"command": "claunch", "args": ["mcp"]}
+
+
+def claude_mcp_server_def() -> dict:
+    """The entry Claude Code's config files get: per ``daemon.mcp_transport``."""
+    return mcp_server_def(configured_transport())
 
 
 def _guard_lines(settings_path: Path) -> List[str]:
@@ -470,7 +528,7 @@ def install_into_user() -> List[str]:
     """
     path = config.user_claude_json()
     settings.merge_mcp_servers_into(
-        path, {MCP_NAME: mcp_server_def()}, remove=LEGACY_MCP_NAMES
+        path, {MCP_NAME: claude_mcp_server_def()}, remove=LEGACY_MCP_NAMES
     )
     skills = config.default_config_dir() / "skills"
     return (
@@ -525,7 +583,7 @@ def _profile_lines(profile: Profile) -> List[str]:
         # the profile root, so it is the one harness whose files land there,
         # and the only one claunch knows the permission format of.
         settings.merge_mcp_servers(
-            profile, {MCP_NAME: mcp_server_def()}, remove=LEGACY_MCP_NAMES
+            profile, {MCP_NAME: claude_mcp_server_def()}, remove=LEGACY_MCP_NAMES
         )
         mcp_lines = [
             f"mcp server {MCP_NAME!r} -> "
@@ -610,7 +668,7 @@ def install_into_project(project_dir: Path) -> List[str]:
     if isinstance(servers, dict):
         for name in LEGACY_MCP_NAMES:
             servers.pop(name, None)
-        servers[MCP_NAME] = mcp_server_def()
+        servers[MCP_NAME] = claude_mcp_server_def()
     fsplan.write_text(mcp_path, json.dumps(doc, indent=2) + "\n")
     return (
         [f"mcp server {MCP_NAME!r} -> {mcp_path}"]
