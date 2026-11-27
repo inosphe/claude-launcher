@@ -1895,9 +1895,19 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         read position moves; the session answers in the thread when it has
         written the summary (or says the current one still holds).
 
+        Only the person: the button is theirs, the block it types says the user
+        pressed it, and a session asking for its own thread can write the
+        summary directly with ``thread_topic``. A request that comes as an
+        agent (the actor header, or a ``session`` in the body) is 403, the way
+        an agent's ``mark_read`` and ``favorite`` are.
+
         A press repeated inside :data:`TOPIC_REFRESH_COOLDOWN` types nothing
         and answers ``again: true`` -- the owner has to read every block, and
         a double press is one request."""
+        if actors.from_request(request).get("kind") != actors.USER:
+            return web.json_response(
+                {"error": "the topic refresh button is the person's; a session writes the summary "
+                          "with thread_topic"}, status=403)
         tid = request.match_info["id"]
         err = await asyncio.to_thread(operator_thread, tid)
         if err:

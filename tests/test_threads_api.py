@@ -2479,7 +2479,16 @@ def test_the_refresh_route_asks_the_owner_for_a_new_summary(tmp_path):
         await req("POST", f"/api/threads/{other}/topic", {"session": "s1", "summary": "지금 요약"})
         await req("POST", f"/api/threads/{other}/topic-refresh", {})
         assert "지금 요약" in mgr.sessions["s1"].delivered[-1]
-        await req("POST", "/api/threads/th-none/topic-refresh", {}, status=404)
+        # The button is the person's: the block says the user pressed it, and
+        # a session has thread_topic to write the summary itself. An agent
+        # actor -- the header, or a body naming its session -- is refused, the
+        # way an agent's mark_read and favorite are.
+        typed = len(mgr.sessions["s1"].delivered)
+        refused = await req("POST", f"/api/threads/{other}/topic-refresh", {},
+                            status=403, headers={"X-Claunch-Actor": "agent:s1"})
+        assert "thread_topic" in refused["error"]
+        assert len(mgr.sessions["s1"].delivered) == typed, "a refused request types nothing"
+        await req("POST", f"/api/threads/th-none/topic-refresh", {}, status=404)
     run(tmp_path, scenario)
 
 

@@ -482,7 +482,9 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
   `prompt_packs/mcp-threads.md`의 `thread_topic` 절과 `thread_topic` 도구 설명에 있다.
 - 사용자의 수동 갱신 (claunch-f9q9z.1): 헤드의 `↻`(제목 옆 `✎`와 같은 줄)가
   `POST /api/threads/{id}/topic-refresh {}`를 부른다. 이 경로는 소유 세션에 요청 블록을 **타이핑만** 하고
-  메시지를 쓰지 않는다 — 대화에 줄이 늘지 않고 읽기 위치도 움직이지 않는다. 응답은 `{ok, session,
+  메시지를 쓰지 않는다 — 대화에 줄이 늘지 않고 읽기 위치도 움직이지 않는다. **사람만** 부를 수 있다
+  (에이전트 액터는 403 — 블록이 「사용자가 눌렀다」고 말하고, 세션은 `thread_topic`으로 직접 쓴다).
+  응답은 `{ok, session,
   delivered, again}`이고, `delivered`는 그 세션에 전달됐는지, `again`은 같은 쓰레드의 앞선 요청이
   `TOPIC_REFRESH_COOLDOWN`(60초) 안이라 아무것도 타자하지 않았다는 뜻이다. 요약이 아직 없는 쓰레드에서도
   버튼은 보이며, 요약이 바뀌면 목록 폴의 `rev`가 움직여 헤드가 다시 그려진다. 다른 데몬의 게스트 화면은
