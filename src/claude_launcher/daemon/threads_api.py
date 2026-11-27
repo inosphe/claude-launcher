@@ -15,6 +15,7 @@ user and a session, held in the session's threads pane.
   POST /api/threads/{id}/reopen                  reopen  {session?}
   POST /api/threads/{id}/title                   rename  {session?, title}
   POST /api/threads/{id}/topic                   topic   {session?, summary} — what the thread is about now (claunch-f9q9z)
+  POST /api/threads/{id}/topic-refresh           refresh {} — the person asks the session to rewrite that summary (claunch-f9q9z.1)
   POST /api/threads/{id}/mute                    mute    {session?} — no notice cards for the person (claunch-1a6ol)
   POST /api/threads/{id}/unmute                  unmute  {session?}
   POST /api/threads/{id}/favorite                favorite {} — the person's mark; a session is refused (claunch-8aw16.12)
@@ -195,6 +196,11 @@ FIRST_REQUEST_MAX = 4000
 #: Background flushes of notices queued for an ended session (see
 #: :func:`flush_notices`); held so none is collected mid-flight.
 _flush_tasks: set = set()
+
+#: Seconds a second press of the pane's topic-refresh button types nothing
+#: (claunch-f9q9z.1): the first request is still fresh, and the owner reads
+#: every block typed into it.
+TOPIC_REFRESH_COOLDOWN = 60
 
 
 def notice_id(thread: dict, message: Optional[dict], kind: str = "m") -> str:
@@ -494,6 +500,28 @@ def guest_invited_text(thread: dict, by: str, guest: str = "") -> str:
         "thread_list lists this thread under "
         "guest_threads, whose guest.owner_unread counts messages since your last read. You cannot close or "
         f"rename it; thread_uninvite(thread_id=\"{tid}\") leaves it."])
+
+
+def topic_refresh_text(thread: dict, *, again: bool = False) -> str:
+    """The block the pane's ↻ button types into a thread's session
+    (claunch-f9q9z.1). The person pressed it, so a summary that still holds
+    is the only reason not to write one -- the pack's rule (mcp-threads)
+    makes an unchanged value a thing to say rather than to write."""
+    tid = thread["id"]
+    current = (thread.get("topic_summary") or "").strip()
+    lines = [
+        f"{PREFIX} {tid} \"{thread['title']}\"] The user pressed the topic refresh button on this thread: "
+        "rewrite what the thread is about now.",
+        f"Read it first -- thread_read(thread_id=\"{tid}\") with no cursor gives the whole conversation -- then "
+        f"write thread_topic(thread_id=\"{tid}\", summary=...): one or two lines in Korean, what the conversation "
+        "is about now rather than what you are doing this minute.",
+        (f"The summary it carries now: {current}" if current else "It carries no summary yet -- this is the "
+         "first one."),
+        f"If those lines still describe the thread, do not write the same value again: reply in the thread "
+        f"(thread_reply(thread_id=\"{tid}\", text=...)) saying the summary still holds."
+        + (" The request repeats one pressed a moment ago: nothing changed in between." if again else ""),
+    ]
+    return "\n".join(lines)
 
 
 def remote_guest_note(thread: dict) -> str:
@@ -1855,6 +1883,45 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
         return web.json_response(res)
 
+    #: When the pane last asked each thread's session to refresh its summary
+    #: (claunch-f9q9z.1), by thread id: the cooldown above.
+    topic_refreshed: dict[str, float] = {}
+
+    async def h_topic_refresh(request):
+        """``POST /api/threads/{id}/topic-refresh`` (claunch-f9q9z.1): the
+        person pressed the pane's ↻ button and asks the thread's session to
+        rewrite its summary. The request is typed into the owner and writes
+        no message, so the conversation is not padded with requests and no
+        read position moves; the session answers in the thread when it has
+        written the summary (or says the current one still holds).
+
+        A press repeated inside :data:`TOPIC_REFRESH_COOLDOWN` types nothing
+        and answers ``again: true`` -- the owner has to read every block, and
+        a double press is one request."""
+        tid = request.match_info["id"]
+        err = await asyncio.to_thread(operator_thread, tid)
+        if err:
+            return err
+        try:
+            row = await asyncio.to_thread(threads.get, tid)
+        except thread_store.ThreadError as exc:
+            return web.json_response({"error": str(exc)}, status=404)
+        owner = str(row["session"])
+        if thread_store.split_remote(owner):
+            return web.json_response(
+                {"error": f"thread {tid} is kept on another daemon; its session is told there"},
+                status=400)
+        now = time.monotonic()
+        last = topic_refreshed.get(tid)
+        again = last is not None and now - last < TOPIC_REFRESH_COOLDOWN
+        if again:
+            return web.json_response({"ok": True, "session": owner, "delivered": False, "again": True,
+                                      "why": "the same request was typed a moment ago"})
+        topic_refreshed[tid] = now
+        res: dict = {"ok": True, "session": owner, "again": False}
+        tell(res, owner, topic_refresh_text(row), notice=f"{tid}:topic-refresh:{int(now)}", thread=tid)
+        return web.json_response(res)
+
     def mute_route(muted: bool):
         """``POST /api/threads/{id}/mute`` and ``/unmute`` (claunch-1a6ol):
         the owner session or the person turns the thread's notice cards off
@@ -2131,6 +2198,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
     r.add_post("/api/threads/{id}/reopen", status_route("open"))
     r.add_post("/api/threads/{id}/title", h_title)
     r.add_post("/api/threads/{id}/topic", h_topic)
+    r.add_post("/api/threads/{id}/topic-refresh", h_topic_refresh)
     r.add_post("/api/threads/{id}/mute", mute_route(True))
     r.add_post("/api/threads/{id}/unmute", mute_route(False))
     r.add_post("/api/threads/{id}/favorite", favorite_route(True))

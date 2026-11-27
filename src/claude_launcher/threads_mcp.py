@@ -365,8 +365,11 @@ TOOLS = [
     {"name": "thread_topic",
      "description": "Record what one of your threads is about now, in one or two lines, so the user can tell "
                     "its subject at a glance. The summary is a field of its own: the title the user set is "
-                    "never changed by it, and the pane shows the two side by side. Write it again whenever "
-                    "the conversation's subject moves. An empty 'summary' clears it.",
+                    "never changed by it, and the pane shows the two side by side. Write it when the "
+                    "subject moves -- an answer that sets it out, a decision, a direction change -- and not "
+                    "on a follow-up question, a confirmation or a progress report on the same subject "
+                    "(claunch-f9q9z.1); write it whenever the user asks for a refresh, unless the value would "
+                    "be the one already there. An empty 'summary' clears it.",
      "inputSchema": {"type": "object", "properties": {
          **_TID, "summary": {"type": "string",
                              "description": "one or two lines on what the thread is about now; empty clears it"},

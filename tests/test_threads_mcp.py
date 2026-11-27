@@ -827,6 +827,17 @@ def test_thread_topic_writes_the_summary_and_not_the_title(monkeypatch):
     assert client.calls[-1][2] == {"session": "s7", "summary": ""}
 
 
+def test_the_pack_narrows_when_a_summary_is_written():
+    """claunch-f9q9z.1: the rule says which answers move the subject and
+    which do not, and that the person's own refresh request is always
+    written. Without the narrow half, a session rewrote the summary on every
+    turn and the field stopped telling the user anything new."""
+    body = prompt_packs.shipped("mcp-threads").body
+    assert "is not a subject move" in body, "a follow-up, a confirmation and a progress report are told apart"
+    assert "the pane's ↻ button" in body, "the refresh request is named where a session reads the rule"
+    assert "do not write — say" in body, "an unchanged value is said, not rewritten"
+
+
 def test_thread_list_carries_the_summary_beside_the_title(monkeypatch):
     client = TopicClient()
     monkeypatch.setattr(threads_mcp, "_client", lambda: client)
