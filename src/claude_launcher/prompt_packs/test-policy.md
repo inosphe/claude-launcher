@@ -127,7 +127,31 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
     모듈마다 더한 값이다. 같은 머신의 다른 부하가 섞인 값이고, `-n` 워커가 있으면 합이
     실행 벽시계 시간보다 크다. junit 보고가 없으면 `null`(모름)이고 `{}`와 다르다.
 
-### red 실행의 base 비교는 실패한 id만 base에서 돌린다
+### 느린 테스트의 유입 기준 — 표시하고 리뷰에서 근거를 요구한다
+
+- 표적 실행은 이번 변경이 추가하거나 수정한 테스트 가운데 건당 junit 시간이 기준을 넘는
+  것을 영수증 `slow_new_tests`와 출력의 `SLOW NEW TESTS` 블록에 적는다(claunch-dy7ze,
+  정책 claunch-j27nu P5). 실행을 실패시키지 않고 exit code를 바꾸지 않는다.
+- 기준: 기본 2.0 s. `--slow-test-seconds`가 `CLAUNCH_SLOW_TEST_SECONDS`보다 우선한다.
+  시간 축은 junit의 테스트별 wall 시간(setup·call·teardown)이다. 실행이 이미 쓰는 보고를
+  읽으므로 추가 실행이 없다.
+- 대상: merge base 대비 작업 트리(커밋·미커밋·untracked 테스트 모듈)의 diff가 닿은
+  테스트 함수. base 파일에 같은 이름이 없으면 `added`이고 자기 시간으로 판정한다.
+  있으면 `modified`이고, merge base의 first-parent 조상 중 가장 가까운 스윕 junit에
+  같은 node id가 있으면 그 값보다 기준 이상 늘었을 때만 적는다. base 값이 없으면
+  `base_seconds: null`로 적는다. 데코레이터(`parametrize`)도 함수 범위에 들어간다.
+  fixture만 바뀐 경우는 대상이 아니다.
+- 필드: `{threshold_seconds, checked, base_commit, tests: [{nodeid, seconds, change,
+  base_seconds}]}`. `checked`는 보고에 있는 대상 케이스 수다. junit 보고가 없거나 merge
+  base를 구하지 못하면 `null`(모름)이고 `tests: []`와 다르다.
+- **표시된 테스트가 있으면 워커는 이슈 코멘트에 테스트마다 근거를 적는다**: 실제
+  프로세스(git, bd, 데몬, node 등)가 필요한 이유, 대기·sleep이 있으면 그 시간의 근거,
+  mock이나 fixture 공유로 줄일 수 없는 이유. **리뷰어는 그 코멘트가 표시된 테스트를
+  모두 다루는지 확인한다.** 근거가 없으면 리뷰에서 수정을 요청한다.
+- 같은 테스트의 시간은 머신 부하에 따라 바뀐다(스윕 두 번의 1 s 이상 테스트 524건에서
+  max/min 비 p90 3.18). 기준 근처의 표시는 실행마다 달라질 수 있으므로, 근거를 적을 때
+  `--durations`나 단독 실행 값을 함께 적는다.
+
 
 - 표적 실행이 red이면 게이트는 merge base의 detached worktree에서 **이 실행이 실패한
   node id만** 다시 돌린다(claunch-3j2lj.2). base에서도 실패한 id는 `preexisting`,

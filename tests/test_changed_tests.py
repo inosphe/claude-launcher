@@ -3884,10 +3884,13 @@ _RECEIPT_KEYS = {
 }
 #: claunch-va4j5's fields: why the selection is what it is, and per-module time.
 _WHY_KEYS = {"changed_paths", "selection_rules", "module_seconds"}
+#: claunch-dy7ze: tests this change added or edited that ran past the threshold.
+_SLOW_KEYS = {"slow_new_tests"}
 
 
-def test_the_receipt_names_each_skipped_node_and_its_reason(repo, tmp_path):
+def test_the_receipt_names_each_skipped_node_and_its_reason(repo, tmp_path, monkeypatch):
     """``-rs`` would fold both cases into one ``SKIPPED [2] ...:3`` line."""
+    monkeypatch.delenv(changed_tests.SLOW_TEST_ENV, raising=False)
     _write(repo, "tests/test_skip.py", (
         "import pytest\n"
         "@pytest.mark.parametrize('h', ['a.cjs', 'b.cjs'])\n"
@@ -3912,12 +3915,47 @@ def test_the_receipt_names_each_skipped_node_and_its_reason(repo, tmp_path):
         {"nodeid": "tests/test_skip.py::test_harness[a.cjs]", "reason": reason},
         {"nodeid": "tests/test_skip.py::test_harness[b.cjs]", "reason": reason},
     ]
-    assert set(receipt) - _RECEIPT_KEYS == {"skips", "reuse", "variant", *_WHY_KEYS}
+    assert set(receipt) - _RECEIPT_KEYS == {"skips", "reuse", "variant", *_WHY_KEYS, *_SLOW_KEYS}
     assert receipt["module_seconds"].keys() == {"tests/test_skip.py"}
     assert receipt["changed_paths"] is None and receipt["selection_rules"] is None
     assert receipt["command"] == cmd, "the junit request rides in the environment"
     assert receipt["counts"] == {"passed": 1, "skipped": 2}
     assert str(basetemp) not in json.dumps(receipt["skips"])
+    # The module is new (untracked), so all three cases are checked against
+    # the default threshold, and none of them is anywhere near it.
+    assert receipt["slow_new_tests"] == {
+        "threshold_seconds": changed_tests.SLOW_TEST_SECONDS, "checked": 3,
+        "base_commit": None, "tests": [],
+    }
+
+
+def test_a_new_test_over_the_threshold_is_listed_and_the_run_stays_green(
+    repo, tmp_path, capsys
+):
+    """claunch-dy7ze: display only. ``slow_seconds`` below zero lists every
+    changed case without a test having to spend real seconds."""
+    _write(repo, "tests/test_mesh.py", "def test_edited():\n    pass\n")
+    _write(repo, "tests/test_new.py", "def test_fresh():\n    pass\n")
+    basetemp = tmp_path / "bt"
+    cmd = [sys.executable, "-m", "pytest", "tests/test_mesh.py", "tests/test_new.py",
+           "tests/test_unrelated.py", "-q", "-p", "no:cacheprovider", f"--basetemp={basetemp}"]
+    receipts = tmp_path / "receipts"
+    files = ["tests/test_mesh.py", "tests/test_new.py", "tests/test_unrelated.py"]
+
+    code = changed_tests.run_and_record(
+        repo, files, cmd, "s" * 40, "master", receipts, slow_seconds=-1.0)
+
+    assert code == 0
+    receipt = json.loads(changed_tests.receipt_path(
+        repo, "s" * 40, files, receipts).read_text(encoding="utf-8"))
+    slow = receipt["slow_new_tests"]
+    assert slow["threshold_seconds"] == -1.0 and slow["checked"] == 2
+    assert {(t["nodeid"], t["change"]) for t in slow["tests"]} == {
+        ("tests/test_mesh.py::test_edited", "added"),
+        ("tests/test_new.py::test_fresh", "added"),
+    }
+    out = capsys.readouterr().out
+    assert "tests/test_new.py::test_fresh" in out.split("SLOW NEW TESTS", 1)[1]
 
 
 def test_a_run_without_a_basetemp_files_skips_as_unknown(repo, tmp_path):
@@ -3929,7 +3967,8 @@ def test_a_run_without_a_basetemp_files_skips_as_unknown(repo, tmp_path):
         repo, "u" * 40, files, receipts).read_text(encoding="utf-8"))
     assert receipt["skips"] is None
     assert receipt["module_seconds"] is None
-    assert set(receipt) - _RECEIPT_KEYS == {"skips", "reuse", "variant", *_WHY_KEYS}
+    assert receipt["slow_new_tests"] is None
+    assert set(receipt) - _RECEIPT_KEYS == {"skips", "reuse", "variant", *_WHY_KEYS, *_SLOW_KEYS}
 
 
 def test_deselect_flag_reaches_the_real_pytest_command():
