@@ -26,6 +26,21 @@ bd 의 백업 경로 둘로는 보드를 되살릴 수 없다. 격리 환경에�
 「bd 만으로는 복원이 안 된다」는 기록이라 그대로 둔다 — 초록으로 바꾸려고 지우지
 않는다.
 
+### 0.1 bd 와 dolt 자체 동작의 관측 (시험 삭제 후 이 절에 남김)
+
+아래 셋은 bd·dolt 자체의 동작을 재던 시험이 고정하던 관측이다. 그 시험은
+claunch-pfqla.1 에서 지웠다(정책 claunch-j27nu P2·개정 P3: 외부 도구 자체의 동작은
+시험의 근거로 요구하지 않는다. 사용자 결정 th-850b89 「A」). 관측 내용은 이 절과
+claunch-v9bpb 코멘트(2026-11-21, 픽스처 재측정)에 남는다.
+
+관측 실행: 2026-11-26T17:36:20Z, bd 1.3.4 (7ef2fd05e), dolt 2.7.3. 지우기 직전의 시험 3건을 master `1383b3c9f10ec2cc1040a4280bd249779e7b376e` 에서 한 번 돌리고(3 passed) 각 명령의 종료 코드와 출력을 기록했다. 표의 「관측 결과」 칸은 그 실행의 값이다.
+
+| 관측 | 실행한 것 | 시험이 단언한 것 | 관측 결과 |
+|---|---|---|---|
+| 장애물 1 — `.beads` 를 지워도 데이터는 남는다 (`test_obstacle_1_board_dot_beads_deletion_does_not_delete_the_data`) | 원격 등록·push 뒤 `<shared>/dolt/<db>` 가 있는지 확인, `.beads` 삭제, `bd init --shared-server` 재실행, `bd bootstrap` | 데이터 디렉터리가 보드 디렉터리 밖(`<shared>/dolt/<db>`)에 있다. bootstrap 이 실패하거나 출력에 `exists` 가 있다 | `<shared>/dolt/rb` 가 있었다. 재 init 뒤 `bd bootstrap` 은 종료 코드 0 으로 `✓ Database already exists: <board>/.beads` · `Nothing to do.` 를 출력했다. 2026-11-21 기록(`can't create database rb; database exists` 로 실패)과 종료 코드가 다르다 — 이름 충돌은 그대로이고 bootstrap 은 기존 DB 를 쓴다 |
+| 장애물 2 — DB 만 DROP 하면 캐시가 남는다 (`test_obstacle_2_dropping_the_database_alone_leaves_a_stale_cache`) | 원격 등록·push 뒤 `<shared>/dolt/<db>/.dolt/git-remote-cache` 확인, `bd sql "DROP DATABASE IF EXISTS <db>"`, `bd bootstrap` | push 뒤 `git-remote-cache` 가 있다. bootstrap 이 성공하거나 출력에 `git-remote-cache` 가 있다 | `git-remote-cache` 가 있었다. DROP 은 `OK, 1 rows affected`, 그 뒤 `bd bootstrap` 은 종료 코드 1 이고 출력에 `not a git repository: '<shared>/dolt/rb/.dolt/git-remote-cache/<hash>/repo.git'` 가 있었다 |
+| (나) dolt CLI 로 같은 ref 를 읽는다 (`test_obstacle_3_answer_the_dolt_cli_reads_the_SAME_ref_fine`) | 원격 등록·push 뒤 `dolt clone file://<remote>` 를 임시 디렉터리로, `dolt sql -q "SELECT COUNT(*) AS n FROM issues"`, `dolt sql -q "SELECT version FROM schema_migrations"` | clone·두 SQL 모두 종료 코드 0. `issues` 건수가 push 전 export 의 이슈 수와 같고, `schema_migrations` 출력에 `1` 이 있다 | clone 종료 코드 0 (455 chunks). `issues` 건수 2 (push 전 export 의 이슈 수 2). `schema_migrations` 는 종료 코드 0 이고 version 값을 66 까지 출력했다 |
+
 ## 1. 단계표
 
 단계마다 셋을 적는다: 실패하면 멈출 자리, 되돌림 방법, 누가 하는지.
@@ -170,10 +185,13 @@ bd --db <board>/.beads/beads.db export --all
 
 ## 10. 시험이 이 문서를 어떻게 고정하는가
 
-`tests/test_beads_dolt_backup_restore.py` 의 (나)·(가) 시험이 이 절차의 2a·3·4
-단계를 실제 bd·dolt 로 돌린다. 절차서의 명령과 시험의 명령이 어긋나면 시험이
-빨강이 된다.
+`tests/test_beads_dolt_backup_restore.py` 의
+`test_the_clone_command_in_the_runbook_restores_a_board` 가 이 문서 3단계의
+`dolt clone` 줄을 문서에서 뽑아 실제 bd·dolt 로 실행하고, 2단계의 `mv` 와 4·5단계의
+네 축 대조를 함께 확인한다((가) 측정을 흡수한 시험이다). 절차서의 명령과 시험의
+명령이 어긋나면 시험이 빨강이 된다. (나) 를 재던 시험은 지웠고 그 관측은 0.1절에
+있다.
 
-절차서 자체의 문면은 `tests/test_beads_restore_runbook.py` 가 읽는다 — 단계
-여섯과 각 단계의 셋(멈출 자리·되돌림·누가)이 문서에 있는지, 이 문서가 복원
-버튼이나 명령을 만들지 않는다고 적고 있는지 본다.
+절차서 자체의 문면은 같은 파일의 `test_the_runbook_*` 시험이 읽는다 — 단계
+여섯이 문서에 있는지, 셸 블록에 고정 `/tmp` 경로가 없는지, 대조할 네 축을
+적고 있는지 본다.

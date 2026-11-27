@@ -8,8 +8,7 @@ scaffolding reasons. The scaffolding WAS the variable; the fixture here already
 runs a private bd shared server, so the measurement is of bd and not of the
 harness.
 
-The three obstacles an earlier hand-built rehearsal observed are re-measured
-here one at a time, so each is attributed either to bd or to that scaffold:
+An earlier hand-built rehearsal observed three obstacles:
 
 1. deleting a shared-server board's ``.beads`` does not delete its data
    (it lives in the server's data root);
@@ -17,6 +16,13 @@ here one at a time, so each is attributed either to bd or to that scaffold:
    clone;
 3. removing the data directory lets the clone finish, then reports a
    post-clone schema-skew warning and an empty read.
+
+Obstacles 1 and 2, and the (나) dolt-CLI read of the same ref, had tests here
+that measured bd's and dolt's own behaviour. Those tests were removed
+(claunch-pfqla.1, policy claunch-j27nu P2 and revised P3, user decision
+th-850b89 "A"); what they observed is recorded in
+``docs/beads-board-restore.md`` section 0 with the date and the bd version.
+Obstacle 3 and (라) stay as the two xfail tests below.
 
 Nothing here touches a real board: every remote is a ``file://`` bare repo in
 ``tmp_path``.
@@ -432,61 +438,6 @@ def test_register_write_push_carries_the_four_axes(backup_rig):
     assert "refs/dolt/data" in refs, refs
 
 
-def test_obstacle_1_board_dot_beads_deletion_does_not_delete_the_data(backup_rig):
-    """OBSERVATION 1, re-measured: the data lives in the server's data root.
-
-    Deleting ``.beads`` and re-initialising therefore occupies the same
-    database NAME and blocks a clone. Attribution: bd's storage model, not a
-    scaffold artifact -- the assertion is on the name collision.
-    """
-    rig = backup_rig
-    _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      _url(rig['remote'])], rig["root"], rig["env"])
-    _run(rig["db"] + ["dolt", "push", "--no-adopt", "--remote", "origin"],
-         rig["root"], rig["env"])
-
-    data_root = (rig["home"] / ".beads" / "shared-server" / "dolt")
-    assert (data_root / "rb").exists(), "the database is not in the board dir"
-
-    import shutil
-    shutil.rmtree(rig["root"] / ".beads")
-    (rig["root"] / ".beads" / "hooks").mkdir(parents=True)
-    _run(rig["db"] + ["init", "--non-interactive", "--shared-server",
-                      "--server-port", str(rig["port"]), "--prefix", "rb",
-                      "--skip-agents", "--skip-hooks", "--stealth"],
-         rig["root"], rig["env"])
-    rc, out, err = _run(rig["db"] + ["bootstrap"], rig["root"], rig["env"])
-    assert rc != 0 or "exists" in (out + err).lower(), (
-        "if re-init then bootstrap works, obstacle 1 does not reproduce")
-
-
-def test_obstacle_2_dropping_the_database_alone_leaves_a_stale_cache(backup_rig):
-    """OBSERVATION 2, re-measured in the fixture.
-
-    ``DROP DATABASE`` removes the store but not the ``git-remote-cache`` the
-    server keeps beside it, and the clone then fails naming a cache path.
-    """
-    rig = backup_rig
-    _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      _url(rig['remote'])], rig["root"], rig["env"])
-    _run(rig["db"] + ["dolt", "push", "--no-adopt", "--remote", "origin"],
-         rig["root"], rig["env"])
-
-    data_root = rig["home"] / ".beads" / "shared-server" / "dolt"
-    cache = data_root / "rb" / ".dolt" / "git-remote-cache"
-    assert cache.exists(), (
-        "no cache to stale: if bd keeps none, obstacle 2 is a scaffold "
-        "artifact and this test says so")
-
-    _run(rig["db"] + ["sql", "DROP DATABASE IF EXISTS rb"],
-         rig["root"], rig["env"])
-    rc, out, err = _run(rig["db"] + ["bootstrap"], rig["root"], rig["env"])
-    blob = (out + err)
-    # Either bd handles it (obstacle not real) or it names the cache.
-    assert rc == 0 or "git-remote-cache" in blob, (
-        f"neither clean nor the measured failure: {blob[:400]}")
-
-
 @pytest.mark.xfail(
     strict=False,
     reason=(
@@ -629,49 +580,6 @@ def test_the_fixture_never_reaches_the_machines_gitconfig(monkeypatch, tmp_path)
     # have a real-home path as a write target. The merge assertion above is
     # therefore the whole pin: it is on the layer that leaked, and it needs no
     # write anywhere.
-
-
-def _dolt(*args, cwd, env, timeout=300):
-    """Run the dolt CLI (not bd) under the fixture's isolated env."""
-    return _run(["dolt", *args], cwd, env, timeout=timeout)
-
-
-def test_obstacle_3_answer_the_dolt_cli_reads_the_SAME_ref_fine(backup_rig):
-    """(나): which LAYER fails -- bd, or dolt, or the data?
-
-    This is the cheapest axis that separates them: clone the same
-    ``refs/dolt/data`` with the dolt CLI, no bd involved, and read it. If the
-    data is whole here, the corruption is in bd's post-clone store init and a
-    wrapper can route around it. If it is broken here too, the fault is in
-    what Dolt wrote and no ordering saves it.
-    """
-    rig = backup_rig
-    before = _export(rig, "before.jsonl")
-    _run(rig["db"] + ["dolt", "remote", "add", "origin",
-                      _url(rig['remote'])], rig["root"], rig["env"])
-    rc, out, err = _run(rig["db"] + ["dolt", "push", "--no-adopt",
-                                     "--remote", "origin"],
-                        rig["root"], rig["env"])
-    assert rc == 0, (out, err)
-
-    clone_dir = rig["root"].parent / "dolt-clone"
-    rc, out, err = _dolt("clone", _url(rig['remote']),
-                         str(clone_dir), cwd=rig["root"], env=rig["env"])
-    assert rc == 0, (out, err)
-
-    rc, out, err = _dolt("sql", "-q", "SELECT COUNT(*) AS n FROM issues",
-                         cwd=clone_dir, env=rig["env"])
-    assert rc == 0, (out, err)
-    assert str(before["issues"]) in out, (
-        f"the dolt CLI clone does not carry the rows that were pushed; "
-        f"before={before}, sql said {out!r}")
-
-    # The schema bookkeeping is what bd's post-clone init complained about, so
-    # read it here: rows present and readable means the DATA is fine.
-    rc, out, err = _dolt("sql", "-q", "SELECT version FROM schema_migrations",
-                         cwd=clone_dir, env=rig["env"])
-    assert rc == 0, (out, err)
-    assert "1" in out, out
 
 
 @pytest.mark.xfail(
