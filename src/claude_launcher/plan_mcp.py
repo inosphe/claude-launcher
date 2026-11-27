@@ -191,6 +191,16 @@ TOOLS = [
                      "required": ["revision"]}},
 ]
 
+# Keep the reading prerequisite on every entry point, including read-only tools.
+PLAN_GUIDANCE = (
+    "Before using any plan_* tool, including reading a plan, first read the 'mcp-plan' "
+    "prompt pack via rebrief(pack='mcp-plan') (or prompt_pack(id='mcp-plan')). "
+    "Read it again after context compaction if its guidance is no longer in context. "
+    "Apply its inline explanations of technical terms to all user-facing plan text."
+)
+for tool in TOOLS:
+    tool["description"] = PLAN_GUIDANCE + "\n\n" + tool["description"]
+
 TOOL_NAMES = tuple(str(tool["name"]) for tool in TOOLS)
 
 
