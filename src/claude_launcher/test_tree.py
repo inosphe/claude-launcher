@@ -7,8 +7,9 @@ one of three modes (claunch-ce872):
   always did.
 * ``sampling`` -- per module, its representative tests plus a seeded sample of
   the rest, at a rate set by the module's importance. When anything in that
-  first pass fails, the gate runs a second pass over the whole of every module
-  whose node failed, the nodes below it, and the nodes that depend on it.
+  first pass fails, the gate runs a second pass over the failing modules and
+  the selected modules of their nodes, plus every module of a declared node
+  that failed, sits below one or depends on one (:func:`narrow_expansion`).
 * ``full``     -- ``pytest tests``, the slow tail included: the sweep's range.
 
 Which mode runs is :func:`resolve_mode`: the command line, then
@@ -294,32 +295,67 @@ def sample(
     )
 
 
-def expansion(
-    failed: Iterable[str], tree: Tree, modules: Iterable[str]
-) -> Tuple[List[str], List[str]]:
-    """``(nodes, modules)`` the second pass runs after ``failed`` node ids.
+#: Why a module is in the second pass (:func:`narrow_expansion`), as the
+#: receipt's ``expansion_rules`` records it.
+EXPANDED_FAILED = "failed"
+EXPANDED_SELECTION_NODE = "selection-node"
+EXPANDED_DECLARED = "declared"
 
-    ``modules`` is every test module the second pass may reach (the
-    repository's, not only the first pass's), so a dependent node outside the
-    change's selection is run too.
+
+def narrow_expansion(
+    failed: Iterable[str],
+    tree: Tree,
+    selection: Iterable[str],
+    modules: Iterable[str],
+) -> Tuple[List[str], List[str], Dict[str, str]]:
+    """``(nodes, modules, rules)`` the second pass runs after ``failed`` node ids.
+
+    The second pass of a sampling run (claunch-bq56v, option H). A module
+    runs when
+
+    * one of its tests failed (``failed``);
+    * it is in ``selection`` -- the modules the change selected, the first
+      pass's -- and its node is a failing node (``selection-node``);
+    * its node is a *declared* node (``tests/test_tree.yaml``) that is a
+      failing node, below one, or depends on one (``declared``). Here every
+      module of ``modules`` (the repository's) counts, as the second pass did
+      before claunch-bq56v: a declaration is a person saying these modules go together.
+
+    A derived node -- the file-name prefix a module no declaration names
+    gets -- is the case narrowed: ``test_daemon_x.py`` failing used to run
+    every ``test_daemon_*.py`` of the checkout, and now runs the ones the
+    change selected. Derived nodes have no children and nothing depends on
+    them, so nothing else reaches them.
+
+    ``rules`` maps each module to one of them: ``failed`` first, then
+    ``declared``, then ``selection-node`` -- a selected module of a declared
+    failing node is recorded as ``declared``.
     """
-    hit = []
+    failed = list(failed)
+    selected = {_posix(m) for m in selection}
+    hit: List[str] = []
+    failing_modules: List[str] = []
     for nid in failed:
-        name = tree.node_for(module_of(nid)).name
+        mod = module_of(nid)
+        if mod not in failing_modules:
+            failing_modules.append(mod)
+        name = tree.node_for(mod).name
         if name not in hit:
             hit.append(name)
     nodes = tree.affected(hit)
     wanted = set(nodes)
-    out = sorted({
-        _posix(m) for m in modules if tree.node_for(m).name in wanted
-    })
-    # A failing module is always in its own expansion, even when the module
-    # list given here does not hold it (a module outside tests/).
-    for nid in failed:
-        mod = module_of(nid)
-        if mod not in out:
-            out.append(mod)
-    return nodes, sorted(out)
+    rules: Dict[str, str] = {m: EXPANDED_FAILED for m in failing_modules}
+    for m in sorted({_posix(m) for m in modules} | selected):
+        if m in rules:
+            continue
+        node = tree.node_for(m)
+        if node.name not in wanted:
+            continue
+        if not node.derived:
+            rules[m] = EXPANDED_DECLARED
+        elif m in selected:
+            rules[m] = EXPANDED_SELECTION_NODE
+    return nodes, sorted(rules), {m: rules[m] for m in sorted(rules)}
 
 
 def repo_modules(repo: Path) -> List[str]:

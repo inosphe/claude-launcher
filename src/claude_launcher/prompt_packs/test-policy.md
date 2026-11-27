@@ -83,7 +83,7 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 
 | 모드 | 인자 | 실행 범위 |
 |---|---|---|
-| `sampling` | `--sampling` | 선택된 모듈마다 대표 테스트와 중요도별 비율의 표본. 실패가 있으면 실패한 노드의 모듈 전체, 그 하위 노드, 그 노드에 의존하는 노드를 2단계로 실행한다 |
+| `sampling` | `--sampling` | 선택된 모듈마다 대표 테스트와 중요도별 비율의 표본. 실패가 있으면 2단계로 실패한 모듈과 원래 선택 안의 같은 노드 모듈을 실행한다. 선언된 노드(`tests/test_tree.yaml`)가 실패 노드이거나 그 하위·의존 노드이면 그 노드의 모듈 전체를 실행한다. 파일 접두어로 만든 노드는 선택 밖으로 넓히지 않는다(claunch-bq56v). 영수증 `expansion_rules`가 모듈마다 `failed`·`selection-node`·`declared`를 적는다 |
 | `partial` | `--no-sampling` | 선택된 모듈의 테스트 전체 |
 | `full` | `--full` | `pytest tests` 전체, 느린 꼬리 포함. 측정 창은 sweep 클래스로 잡는다 |
 
@@ -112,7 +112,8 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
   않는다: 핵심 테스트는 표본으로, 선택 안의 꼬리(`worktree`·`slow_shim`)는 전부 1단계에
   넣고, 키는 sampling 키에 `+tail`을 붙인 것이다.
 - sampling의 2단계 영수증은 선택의 sampling 키에 기록되고 `first_pass_failures`,
-  `expanded_nodes`, `expanded_modules`를 싣는다. 1단계의 빨간 영수증은 그 옆에 보존된다.
+  `expanded_nodes`, `expanded_modules`, `expansion_rules`(모듈마다 2단계에 들어간 규칙.
+  실패 id를 읽지 못해 선택 전체를 돈 경우 `null`)를 싣는다. 1단계의 빨간 영수증은 그 옆에 보존된다.
 - `--list`는 sampling에서 수집만 해서 1단계가 실행할 건수를 모듈별로 출력한다.
 - 표적 영수증은 모든 모드에서 선택의 근거와 모듈별 시간을 싣는다(claunch-va4j5).
   셋 다 실행을 설명하는 필드이고 영수증 키·재사용·판정·exit code에 들어가지 않는다.

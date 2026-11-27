@@ -3476,10 +3476,11 @@ def run_sampled(
     """The ``sampling`` mode: a sampled pass, then the failed nodes in full.
 
     Pass 1 runs :func:`test_tree.sample` of the selection's core tests. Green
-    is the verdict. Red names the failing node ids; pass 2 runs every module
-    of their nodes, the nodes below them and the nodes that depend on them
-    (:func:`test_tree.expansion`, over the whole ``tests/`` directory), and
-    its exit is the verdict. Pass 2 files its receipt under the selection's
+    is the verdict. Red names the failing node ids; pass 2 runs the failing
+    modules, the selection's modules of their nodes, and every module of a
+    declared node that failed, sits below one or depends on one
+    (:func:`test_tree.narrow_expansion`, claunch-bq56v), and its exit is the
+    verdict. Pass 2 files its receipt under the selection's
     sampling key, so ``--check`` and ``merge_ready`` read the final verdict;
     pass 1's red receipt is kept beside it (``keep_earlier_receipt``).
 
@@ -3598,20 +3599,24 @@ def run_sampled(
 
     failed = failed_nodeids("".join(lines))
     if failed:
-        nodes, modules = test_tree.expansion(failed, tree, test_tree.repo_modules(repo))
+        nodes, modules, expansion_rules = test_tree.narrow_expansion(
+            failed, tree, files, test_tree.repo_modules(repo)
+        )
     else:
         # Red with no node id to follow (a crash, an interrupted run): the
         # whole selection is what the first pass stood for.
-        nodes, modules = [], list(files)
+        nodes, modules, expansion_rules = [], list(files), None
     print(
         f"sampling: first pass red ({len(failed)} failing node id(s)); second "
         f"pass runs {len(modules)} module(s) of {len(nodes)} node(s) "
-        f"(the failing nodes, the nodes below them, the nodes depending on them):"
+        f"(the failing modules, the selection's modules of their nodes, the "
+        f"declared nodes they reach):"
     )
     for name in nodes:
         print(f"  node {name}")
     for module in modules:
-        print(f"  {module}")
+        why_in = f"  [{expansion_rules[module]}]" if expansion_rules else ""
+        print(f"  {module}{why_in}")
     cmd2 = apply_worker_advice(
         build_command(modules, basetemp=basetemp, deselect=deselect, with_tail=with_tail),
         grant.advisory_n,
@@ -3627,7 +3632,10 @@ def run_sampled(
         extra={
             "mode": test_tree.SAMPLING, "pass": 2, "sample": sample_record,
             "first_pass_failures": failed, "expanded_nodes": nodes,
-            "expanded_modules": modules, "tail_reason": tail_reason,
+            "expanded_modules": modules,
+            # Why each module is in pass 2 (test_tree.EXPANDED_*); None when
+            # no node id was read and pass 2 is the whole selection.
+            "expansion_rules": expansion_rules, "tail_reason": tail_reason,
             **({"browser": browser} if browser is not None else {}), **(why or {}),
         },
     )
