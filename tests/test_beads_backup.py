@@ -234,15 +234,17 @@ def test_state_round_trips(tmp_path):
 
 
 def _away_from_the_real_home(tmp_path, monkeypatch):
-    """Point ``HOME`` at ``tmp_path`` too.
+    """Point ``HOME`` (and ``USERPROFILE``) at ``tmp_path`` too.
 
     The ``home`` fixture moves ``CLAUDE_LAUNCHER_HOME`` but not ``HOME``. On
     the code before claunch-qtycu, ``state_path()`` expanded
     ``~/.claude-launcher`` itself, so running these tests against that code
     would write the machine's real state file. Moving ``HOME`` keeps the red
-    run harmless.
+    run harmless. On Windows ``expanduser`` reads ``USERPROFILE``, not
+    ``HOME``, so both move (claunch-jtiaw.1.1.4).
     """
     monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "user-home"))
     # The premise of the red run: the old default now lands under tmp_path.
     import os
     old_default = Path(os.path.expanduser("~/.claude-launcher"))

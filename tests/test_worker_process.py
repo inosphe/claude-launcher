@@ -194,9 +194,12 @@ def test_a_separate_worker_process_serves_the_daemon_over_lan(tmp_path):
     assert result["outcome"] == "passed", out
     assert result["counts"]["passed"] == 2
     assert status["worker"] == "sep" and status["daemons"]["d1"]["status"] == "approved"
-    # SIGTERM shuts it down and it takes its status file with it.
-    assert not (worker_home / "worker" / "status.json").exists(), out
-    assert code == 0, out
+    # SIGTERM shuts it down and it takes its status file with it. On Windows
+    # ``terminate()`` is TerminateProcess: the worker is ended without running
+    # any shutdown, so neither holds there (claunch-jtiaw.1.1.4).
+    if os.name != "nt":
+        assert not (worker_home / "worker" / "status.json").exists(), out
+        assert code == 0, out
 
 
 # --------------------------------------------------------------------------- #

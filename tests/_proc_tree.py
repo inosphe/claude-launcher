@@ -133,18 +133,23 @@ def _quietly(fn, *args):
 
 
 def kill_tree(root, *, grace=TERM_GRACE, table=process_table, stat=proc_stat,
-              kill=os.kill, killpg=os.killpg, getpgid=os.getpgid,
+              kill=os.kill, killpg=None, getpgid=None,
               wait_exit=None, own_group=None):
     """End ``root`` (a pid leading its own group) and everything it started.
 
     The five steps are the module docstring's. ``wait_exit(timeout)`` waits
     for the root itself (a ``Popen.wait``); without one the root's
     ``/proc`` entry is polled. Every collaborator is a parameter so the order
-    and the reuse check can be measured without a process.
+    and the reuse check can be measured without a process. ``killpg`` and
+    ``getpgid`` default to the ``os`` functions at call time: Windows has
+    neither, and a default bound at import made the module unimportable
+    there (claunch-jtiaw.1.1.4).
     """
     if os.name == "nt":                             # pragma: no cover
         _quietly(kill, root, signal.SIGTERM)
         return
+    killpg = os.killpg if killpg is None else killpg
+    getpgid = os.getpgid if getpgid is None else getpgid
     own = os.getpgrp() if own_group is None else own_group
     first = descendants([root], table())
     root_start = (stat(root) or (None, None))[1]
@@ -199,7 +204,8 @@ def release(proc, *, grace=TERM_GRACE):
     else:
         # The leader is gone and its children were re-parented, so the tree
         # can no longer be walked; a member still in its group can be reached.
-        _quietly(os.killpg, proc.pid, signal.SIGKILL)
+        if os.name != "nt":
+            _quietly(os.killpg, proc.pid, signal.SIGKILL)
     try:
         proc.wait(timeout=grace)
     except subprocess.TimeoutExpired:
