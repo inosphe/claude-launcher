@@ -17,11 +17,11 @@ function slice(from, to) {
 }
 
 const code = [
-  slice("const RING = {", "let meshDrag"),
+  slice("const RING = {", "let meshBusy"),
   slice("function ringRadius", "function svg("),
   slice("function meshClusters", "function meshReachable"),
-  slice("function meshReachable", "function topoHint"),
-  slice("function boxExit", "function topoHint"),
+  slice("function meshReachable", "/* ---- the daemon order"),
+  slice("function boxExit", "/* ---- the daemon order"),
 ].join("\n");
 
 const ctx = {};

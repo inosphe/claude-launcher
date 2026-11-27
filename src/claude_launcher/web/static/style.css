@@ -6852,12 +6852,12 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 /* mesh detail view */
 #mesh-view, #flow-view { flex: 1; overflow-y: auto; padding: 18px 26px; min-height: 0; }
 .mesh-members, .mesh-send, .mesh-fed, .mesh-policy, .mesh-links, .mesh-roles,
-.mesh-owed, .mesh-wiring {
+.mesh-owed, .mesh-wiring, .mesh-order {
   margin: 14px 0; padding: 12px 16px; background: #1b1e24;
   border: 1px solid #2a2e36; border-radius: 8px; max-width: 760px;
 }
 .mesh-members h3, .mesh-send h3, .mesh-log h3, .mesh-fed h3, .mesh-policy h3,
-.mesh-links h3, .mesh-roles h3, .mesh-owed h3, .mesh-wiring h3 {
+.mesh-links h3, .mesh-roles h3, .mesh-owed h3, .mesh-wiring h3, .mesh-order h3 {
   font-size: 12px; text-transform: uppercase; color: #7d8590; margin-bottom: 10px;
 }
 /* The Members heading and its lifecycle filter share one row: the bar answers
@@ -7166,31 +7166,11 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 .mesh-owed-warn { font-size: 12px; color: #d29922; margin-top: 12px; }
 .mesh-member .meta.mesh-owes { color: #d29922; }
 
-/* topology diagram: the ranked peer graph (phase 7) */
-.mesh-topo { margin-top: 18px; max-width: 760px; }
-.mesh-topo-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
-.mesh-topo-head h3 {
-  font-size: 12px; text-transform: uppercase; color: #7d8590; letter-spacing: 0.5px;
-}
-.mesh-topo-head .wf-note { font-size: 11px; }
-/* No width here on purpose: the element carries width/height attributes
-   matching its viewBox, so it draws 1:1. Stretching it to the column would
-   blow a two-node diagram up to several times its natural size. min-width
-   only pads the panel — the default preserveAspectRatio centres the drawing
-   in it rather than scaling up, so a two-node graph is not a sliver. */
-.mesh-ring {
-  display: block; min-width: 240px; max-width: 100%; margin-top: 8px;
-  background: #1b1e24; border: 1px solid #2a2e36; border-radius: 8px;
-  touch-action: none;  /* pointerdown drags the node, not the page */
-}
+/* Cluster drawing, now drawn only by the flow view (renderFlowTopoInto). */
 .mesh-edge { stroke: #3fb950; stroke-width: 1.6; opacity: 0.75; }
 .mesh-edge.queued { stroke: #d29922; stroke-dasharray: 5 4; }
 .mesh-edge.down { stroke: #ff7b72; stroke-dasharray: 2 5; }
 .mesh-edge.cut { stroke: #4a5058; stroke-dasharray: 1 6; }
-/* The fat transparent line under each hairline: it used to make the edge
-   clickable, and now only makes it hoverable — the tooltip is the whole
-   interaction, since these edges are not edited from the diagram. */
-.mesh-edge-hit { stroke: transparent; stroke-width: 12; }
 .mesh-edge-group { pointer-events: stroke; }
 .mesh-edge-group:hover .mesh-edge { stroke-width: 3; opacity: 1; }
 /* one daemon and the agents it hosts */
@@ -7200,8 +7180,6 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 .mesh-cluster.self .mesh-cluster-box { stroke: #58a6ff; stroke-dasharray: none; }
 .mesh-cluster.authority .mesh-cluster-box { stroke: #3fb950; stroke-dasharray: none; }
 .mesh-cluster.down .mesh-cluster-box { stroke: #ff7b72; }
-.mesh-cluster.draggable { cursor: grab; }
-.mesh-cluster.dragging { cursor: grabbing; opacity: 0.55; }
 .mesh-cluster text { pointer-events: none; }
 .mesh-cluster-name {
   font-size: 11px; font-weight: 600; fill: #8b949e;
@@ -7209,7 +7187,6 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 }
 .mesh-cluster.self .mesh-cluster-name { fill: #58a6ff; }
 .mesh-cluster.authority .mesh-cluster-name { fill: #3fb950; }
-.mesh-cluster-empty { font-size: 10px; fill: #5c636b; text-anchor: middle; }
 
 /* who spawned whom — the skeleton, so it is quiet and always on */
 .mesh-spawn { fill: none; stroke: #454c56; stroke-width: 1.4; }
@@ -7218,60 +7195,7 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
    rule or by hand. Violet keeps it clear of the peer graph's green (daemons)
    and the spawn forest's grey (who made whom) — three layers, three hues. */
 .mesh-mlink line { stroke: #a371f7; stroke-width: 1.4; opacity: 0.75; }
-.mesh-reach { stroke: #58a6ff; stroke-width: 1.2; opacity: 0.5; }
 
-.mesh-agent { cursor: pointer; }
-.mesh-agent text { text-anchor: middle; pointer-events: none; }
-.mesh-agent-disc { fill: #22262d; stroke: #6e7681; stroke-width: 1.6; }
-.mesh-agent.idle .mesh-agent-disc { stroke: #3fb950; }
-.mesh-agent.busy .mesh-agent-disc { stroke: #d29922; }
-.mesh-agent.starting .mesh-agent-disc { stroke: #58a6ff; }
-.mesh-agent.exited .mesh-agent-disc { stroke: #6e7681; fill: #1e2126; }
-/* The session dot's grades (.dot.busy.lvl-N / .dot.idle.age-N), on the ring. */
-.mesh-agent.busy.lvl-1 .mesh-agent-disc { stroke: #9e6a03; }
-.mesh-agent.busy.lvl-2 .mesh-agent-disc { stroke: #d29922; }
-.mesh-agent.busy.lvl-3 .mesh-agent-disc { stroke: #f0883e; stroke-width: 2.6; }
-.mesh-agent.idle.age-1 .mesh-agent-disc { stroke: #2ea043; }
-.mesh-agent.idle.age-2 .mesh-agent-disc { stroke: #1f6f33; }
-.mesh-agent.idle.age-3 .mesh-agent-disc { stroke: #173d24; }
-.mesh-agent:hover .mesh-agent-disc { stroke-width: 2.6; }
-.mesh-agent.focus .mesh-agent-disc { fill: #17324f; stroke: #58a6ff; stroke-width: 2.6; }
-/* Dimmed rather than hidden: a member you cannot reach is the answer to the
-   question, so it has to stay on the page to be read. The dimming is on the
-   disc and the name and not on the group, because the group also carries the
-   connect switch — and an agent the selected one cannot reach is precisely
-   the one somebody is about to connect it to. */
-.mesh-agent.dim .mesh-agent-disc, .mesh-agent.dim .mesh-agent-name { opacity: 0.28; }
-/* the diagram's end of the Connections list's hover */
-.mesh-agent.hot .mesh-agent-disc { stroke: #58a6ff; stroke-width: 3; opacity: 1; }
-.mesh-agent.hot .mesh-agent-name { fill: #58a6ff; opacity: 1; }
-
-/* The connect/disconnect switch that rides on an agent's disc while another
-   agent is selected. Violet for '+' because that is the member graph's hue
-   throughout (the peer graph is green, the spawn forest grey); red only on
-   hovering an '×', so the destructive half announces itself under the
-   cursor rather than shouting from every connected agent at once. */
-.mesh-wire { cursor: pointer; }
-.mesh-wire-disc { fill: #22262d; stroke: #6e7681; stroke-width: 1.5; }
-.mesh-wire-glyph {
-  font-size: 13px; font-weight: 700; fill: #8b949e;
-  font-family: Cascadia Mono, Consolas, Menlo, monospace;
-}
-.mesh-wire.off .mesh-wire-disc { stroke: #a371f7; }
-.mesh-wire.off .mesh-wire-glyph { fill: #a371f7; }
-.mesh-wire:hover .mesh-wire-disc { fill: #2b3140; stroke-width: 2.4; }
-.mesh-wire.on:hover .mesh-wire-disc { stroke: #ff7b72; }
-.mesh-wire.on:hover .mesh-wire-glyph { fill: #ff7b72; }
-.mesh-wire:focus { outline: none; }
-.mesh-wire:focus-visible .mesh-wire-disc { stroke: #58a6ff; stroke-width: 2.6; }
-.mesh-agent-name {
-  font-size: 10px; fill: #c6cdd5; font-weight: 600;
-  font-family: Cascadia Mono, Consolas, Menlo, monospace;
-  /* the label sits where edges converge, so knock the panel colour out
-     behind the glyphs instead of letting a line run through them */
-  paint-order: stroke; stroke: #202429; stroke-width: 3px;
-}
-.mesh-agent.focus .mesh-agent-name { fill: #58a6ff; }
 .mesh-legend { display: flex; gap: 14px; margin-top: 6px; flex-wrap: wrap; }
 .mesh-legend-item {
   display: flex; align-items: center; gap: 5px; font-size: 11px; color: #7d8590;
@@ -7429,6 +7353,11 @@ a.wf-btn { display: inline-block; text-decoration: none; line-height: 1.5; }
 .mesh-notice.bad { background: #2b1a1c; color: #ff7b72; border-color: #4d2b2e; }
 
 /* the peer edges as a list: a status board, plus the repair button */
+.mesh-order .mesh-member .meta { color: #7d8590; }
+.mesh-order .mesh-order-rank { min-width: 2.5em; color: #7d8590; }
+.mesh-order .mesh-member.down .mesh-handle { color: #ff7b72; }
+.mesh-order .mesh-order-move { padding: 2px 9px; }
+.mesh-order .mesh-order-move:first-of-type { margin-left: auto; }
 .mesh-links .mesh-member .wf-note { margin-left: auto; font-size: 11px; }
 .mesh-links .mesh-member .meta { color: #7d8590; }
 .mesh-links .mesh-member .wf-btn { margin-left: auto; padding: 3px 12px; }
@@ -8563,7 +8492,7 @@ body.embed #main { width: 100%; }
   #msg-view { padding: 14px 12px 0; }
   .flow-waiting, .flow-detail,
   .mesh-members, .mesh-send, .mesh-fed, .mesh-policy, .mesh-links,
-  .mesh-roles, .mesh-owed, .wf-start, .mesh-log, .mesh-topo, .mesh-fold-closed,
+  .mesh-roles, .mesh-owed, .wf-start, .mesh-log, .mesh-order, .mesh-fold-closed,
   .sess-meta, .sess-meshes, .sess-wf, .sess-send, .sess-queued, .sess-bp,
   .sess-migrate, .sess-reborrow, .sess-perms, .sess-quickjob, .sess-kids,
   .sess-task, .sess-packs, .sess-note, .sess-flags,

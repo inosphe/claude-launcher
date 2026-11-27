@@ -74,8 +74,6 @@ check("no record, no tooltip (the caller falls back to the word)",
 
 /* ---- every drawing of a member's dot takes the grade ---- */
 const renderMesh = slice("renderMesh");
-check("the topology's agent ring is graded",
-  /"mesh-agent " \+ meshDotClass\(m\.reachability\) \+ \(typeof meshDotGrade === "function" \? meshDotGrade\(m\)/.test(src));
 {
   // Each call site (the call and the line after it, where a class string
   // continues) must add the grade; a new drawing of a member's dot that
@@ -98,7 +96,6 @@ check("the flow card's dot is graded",
 
 /* ---- and the stylesheet shades each grade on each shape ---- */
 for (const g of ["busy.lvl-1", "busy.lvl-2", "busy.lvl-3", "idle.age-1", "idle.age-2", "idle.age-3"]) {
-  check(`style.css shades .mesh-agent.${g}`, css.includes(`.mesh-agent.${g} .mesh-agent-disc {`));
   check(`style.css shades .flow-dot.${g}`, css.includes(`.flow-dot.${g} {`));
 }
 

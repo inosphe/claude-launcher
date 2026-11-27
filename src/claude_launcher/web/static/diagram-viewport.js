@@ -3,7 +3,7 @@
    Polls replace the SVG, so retain navigation by route, host and diagram slot. */
 (() => {
   "use strict";
-  const selector = "svg.wfd, svg.mesh-ring, svg.flow-ring";
+  const selector = "svg.wfd, svg.flow-ring";
   const states = new Map();
   const live = new Map();
   const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
@@ -167,7 +167,7 @@
       if (e.clientX >= rect.left + viewport.clientLeft + viewport.clientWidth ||
           e.clientY >= rect.top + viewport.clientTop + viewport.clientHeight) return;
       if (!pointers.size) { dragged = false; suppressUntil = 0; }
-      const node = e.target.closest(".wfd-node, .mesh-agent, .mesh-cluster.draggable, .flow-card, .flow-pip, .mesh-link-hit");
+      const node = e.target.closest(".wfd-node, .flow-card, .flow-pip, .mesh-link-hit");
       if (e.pointerType !== "touch" && e.button !== 1 && !space &&
           pan.getAttribute("aria-pressed") !== "true" && node) return;
       pointers.set(e.pointerId, point(e));
@@ -268,7 +268,7 @@
     const slots = new Map();
     document.querySelectorAll(selector).forEach((svg) => {
       const host = svg.closest("[id]");
-      const kind = ["wfd", "mesh-ring", "flow-ring"].find((c) => svg.classList.contains(c));
+      const kind = ["wfd", "flow-ring"].find((c) => svg.classList.contains(c));
       // The page's address without its `?detail=` rail: opening the rail
       // beside a diagram must not re-key (and so reset) that diagram.
       const prefix = `${location.hash.split("?")[0]}|${host ? host.id : "page"}|${kind}`;

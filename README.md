@@ -5969,18 +5969,19 @@ through the same authenticated human channel as the CLI; the agent still
 has no way to approve. A slot with a pending start request is listed there
 too, so the wait between asking and the agent picking it up is visible.
 
-A mesh's page (`#/mesh/<name>`) leads with the **topology diagram** — a
-cluster per daemon on the rank ring, each holding its spawn forest, with cuts
-overlaid and reachability on demand. Its **flow view** link opens the same
-mesh read a second way (`#/mesh/<name>/flows`), where every agent is a card
+A mesh's page (`#/mesh/<name>`) is a set of lists: **Connections** (who may
+message whom, edited per agent), **Daemon order** (which daemon holds rank 0,
+the authority, and the order the rest stand in — move a daemon up or down; a
+mirror points at the authority instead), **Peer links**, and the roster. It
+used to lead with a topology diagram; at a mesh of a hundred-odd members that
+was a canvas of hairlines at a few percent zoom, so it was removed
+(claunch-5rlvv). Its **flow view** link opens the mesh as a picture
+(`#/mesh/<name>/flows`), a cluster per daemon on the rank ring where every agent is a card
 carrying its whole [cflow](#cflow-declarative-agent-workflows) run as a
 track: one pip per step in the run page's own order, visited behind it, a
 haloed pip where it is now, hollow ahead; a diamond for a branch, bars either
 side of a pip for the gate you must be let through and the verify you must
 pass to leave, and an arc under the rail wherever the workflow loops back.
-The two pictures place the same mesh identically — the layout is literally
-the same code — so they read as two zoom levels of one thing rather than two
-diagrams.
 
 What it is *for* decides its styling: an agent waiting on a **human** is the
 loudest thing on the page, and those cards are repeated in a **Waiting on
