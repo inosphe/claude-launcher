@@ -91,9 +91,14 @@ const page = ctx.ThreadsHistoryPage;
 const tick = () => new Promise(r => setImmediate(r));
 
 
-const row = (id, session, { status = 'open', favorite = false, userUnread = 0 } = {}) => ({
+const row = (id, session, { status = 'open', favorite = false, userUnread = 0, newPosts = 0 } = {}) => ({
   id, session, title: `title ${id}`, status, updated_at: '2026-11-26T10:00:00+00:00',
   last_seq: 2, agent_read: 2, user_read: 2, user_unread: userUnread, favorite,
+  // A closed thread with nothing said since the close is folded out of the
+  // list (claunch-8aw16.16); this file's subject is the mark, so its closed
+  // row carries a new post and stays drawn. The fold itself is pinned in
+  // threads-pane/threads-history checks.
+  closed_seq: status === 'closed' && !newPosts ? 2 : 0, new_posts: newPosts,
   agent_unread: 0, open_asks: 0, open_ask_seq: null, open_ask_id: null,
   messages: 2, excerpt: 'last line', last: null,
 });
@@ -110,7 +115,7 @@ const index = (threads, stamp) => ({
   const threads = [
     row('th-a', 's1', { favorite: true, userUnread: 1 }),
     row('th-b', 's2'),
-    row('th-c', 's3', { status: 'closed', favorite: true }),
+    row('th-c', 's3', { status: 'closed', favorite: true, newPosts: 1 }),
     row('th-d', 's1', { userUnread: 2 }),
   ];
   let stamp = 1;

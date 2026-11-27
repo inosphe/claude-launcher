@@ -331,9 +331,21 @@ const bubbleFire = (node, type = "click") => {
   await settle();
   assert.equal(calls[0][1], "/api/threads?session=s1");
   const items = host.querySelectorAll(".th-item");
-  assert.deepEqual(items.map((i) => i.dataset.id), ["th-1", "th-2"]);
+  // A closed thread with nothing said since the close waits under the list
+  // behind one toggle (claunch-8aw16.16); the row is the same row when the
+  // section is opened.
+  assert.deepEqual(items.map((i) => i.dataset.id), ["th-1"], "the list holds the open thread");
   assert.ok(items[0].classList.contains("on"), "the first open thread is shown");
-  assert.ok(items[1].classList.contains("closed"));
+  const closedToggle = host.querySelector(".th-closed-toggle");
+  assert.ok(closedToggle, "the quiet closed thread waits behind a toggle");
+  closedToggle.fire("click");
+  await settle();
+  const folded = host.querySelectorAll(".th-item");
+  assert.deepEqual(folded.map((i) => i.dataset.id), ["th-1", "th-2"], "opening the section draws the closed thread");
+  assert.ok(folded[1].classList.contains("closed"));
+  closedToggle.fire("click");
+  await settle();   // and back shut: the rest of this harness reads the list as it was
+  assert.deepEqual(host.querySelectorAll(".th-item").map((i) => i.dataset.id), ["th-1"]);
   const msgs = host.querySelectorAll(".th-msg");
   assert.equal(msgs.length, 2);
   assert.equal(msgs[0].querySelector(".th-msg-body").textContent, "<b>why json?</b>", "user text stays text");
@@ -778,7 +790,13 @@ const bubbleFire = (node, type = "click") => {
   rbox = host.querySelector(".th-rename-input");
   rbox.value = "abandoned";
   rbox.fire("input");
+  // The other thread is a closed one, so it stands under the fold
+  // (claunch-8aw16.16): open the section to reach it, then shut it again.
+  host.querySelector(".th-closed-toggle").fire("click");
+  await settle();
   host.querySelectorAll(".th-item")[1].fire("click");
+  await settle();
+  host.querySelector(".th-closed-toggle").fire("click");
   await settle();
   assert.ok(!host.querySelector(".th-rename-input"), "another thread opens without a box");
   host.querySelectorAll(".th-item")[0].fire("click");
@@ -788,6 +806,8 @@ const bubbleFire = (node, type = "click") => {
   assert.equal(host.querySelector(".th-rename-input").value, "Log format v2", "the abandoned draft is gone");
   host.querySelector(".th-rename-cancel").fire("click");
   // a double click in the list opens that thread with its title in a box
+  host.querySelector(".th-closed-toggle").fire("click");   // the closed row lives under the fold
+  await settle();
   host.querySelectorAll(".th-item")[1].fire("dblclick");
   await settle();
   rbox = host.querySelector(".th-rename-input");

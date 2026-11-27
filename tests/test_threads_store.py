@@ -1430,7 +1430,7 @@ def test_a_v8_database_gains_the_muted_column_with_every_row_off(tmp_path):
     assert store.get("th-old")["muted"] is False
     with sqlite3.connect(str(path)) as raw:
         assert raw.execute("SELECT muted FROM threads WHERE id = 'th-old'").fetchone()[0] == 0
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 14
 
 
 def test_open_takes_muted_and_set_muted_turns_it_both_ways(st):
@@ -1609,7 +1609,7 @@ def test_a_v13_threads_table_gains_closed_seq_and_counts_nothing_new(tmp_path):
         raw.execute("ALTER TABLE threads DROP COLUMN closed_seq")
     st = S.ThreadStore(path)
     row = st.get("th-old")
-    assert row["closed_seq"] == 0 and row["new_posts"] == 0
+    assert row["closed_seq"] == 3 and row["new_posts"] == 0   # backfilled: nothing is "new" yet
     st.post("s1", "th-old", "after the close")          # an agent's post: kept, not reopened
     assert st.get("th-old")["status"] == "closed"
     assert st.get("th-old")["new_posts"] == 1           # counted from 0: every message is "after"
