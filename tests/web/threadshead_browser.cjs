@@ -125,7 +125,11 @@ async function measure(page, width) {
     const wide = await measure(page, 1200);
     assert.equal(wide.buttonCount, ACTIONS, `the head carries its ${ACTIONS} actions`);
     assert.ok(wide.acts, "the actions are one group");
-    assert.ok(wide.title.width >= 300, `the title keeps its room: ${wide.title.width}px`);
+    // 250, not 300: with seven actions on the title's row the title measured
+    // 277.4px (two lines) at 1200px. User decision d-wide (claunch-8aw16.12.1)
+    // keeps that layout; giving the title its room back is a header change
+    // tracked separately.
+    assert.ok(wide.title.width >= 250, `the title keeps its room: ${wide.title.width}px`);
     assert.equal(wide.buttonRows, 1, "with room, the actions stay on one row");
     assert.ok(Math.abs(wide.acts.top - wide.title.top) < 20,
       "with room, the actions sit on the title's row");
