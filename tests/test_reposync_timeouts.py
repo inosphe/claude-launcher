@@ -388,6 +388,24 @@ def test_threads_with_one_stack_are_written_once_with_their_count():
     for w in workers:
         w.start()
     try:
+        # claunch-i5bqz.5.1.1: a worker that has started but not yet reached
+        # its wait has another stack, so wait until all five read the same
+        import sys
+        import time
+        import traceback
+
+        deadline = time.monotonic() + 10
+        settled = False
+        while not settled and time.monotonic() < deadline:
+            frames = sys._current_frames()
+            stacks = {"".join(traceback.format_stack(frames[w.ident]))
+                      for w in workers if w.ident in frames}
+            settled = len(stacks) == 1 and all(w.ident in frames for w in workers)
+            if not settled:
+                time.sleep(0.01)
+        assert settled, (f"workers did not reach one stack within 10s: "
+                         f"{len(stacks)} distinct stacks, "
+                         f"{sum(w.ident in frames for w in workers)}/5 workers seen")
         text = reposync.thread_stacks()
     finally:
         stop.set()
