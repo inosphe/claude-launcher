@@ -271,6 +271,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from claude_launcher import pytest_basetemp, test_tiers, test_tree, test_window
+from claude_launcher.gates import integration_target
 
 
 def _load_sweep():
@@ -315,8 +316,10 @@ Read stdout to learn what the gate did and did not cover; a procedure that
 keeps only stdout loses nothing it needs.
 """
 
-#: What ``--base`` falls back to when nothing better is known.
-DEFAULT_BASE = "master"
+#: What ``--base`` falls back to when nothing better is known. The value is the
+#: shared rule's (``gates/integration_target.py``), which ``tools/merge_ready.py``
+#: and ``claunch gate abandoned-pr`` fall back to as well (claunch-05d2q.1).
+DEFAULT_BASE = integration_target.DEFAULT_TARGET
 
 #: ``--base auto``: ask git for the branch this one integrates into instead of
 #: pinning one -- which is not the same as asking for the upstream, since a
@@ -539,9 +542,11 @@ def resolve_base(repo: Path, base: str) -> tuple:
     The branch a worker integrates into is not something the workflow file can
     write down -- it differs per worker and per round -- but it is something
     git records, under the name the alignment gate already reads:
-    ``tools/merge_ready.py::_target`` resolves ``<branch>@{upstream}`` for
-    exactly this question. Reading the same ref means the selection and the
-    alignment check describe the same target instead of two.
+    ``<branch>@{upstream}``, resolved by the shared rule
+    :func:`claude_launcher.gates.integration_target.integration_target` that
+    ``tools/merge_ready.py`` and ``claunch gate abandoned-pr`` call too
+    (claunch-05d2q.1). Reading the same ref through the same function means the
+    selection and the alignment check describe the same target instead of two.
 
     Not every upstream is an integration branch, though. ``master@{upstream}``
     resolves to ``origin/master``, which is not a branch master integrates
@@ -592,18 +597,9 @@ def resolve_base(repo: Path, base: str) -> tuple:
         branch = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
     except LookupError:
         return DEFAULT_BASE, "no-upstream"
-    # Not through _git: no upstream is an ordinary answer here, not a failure.
-    proc = subprocess.run(
-        [
-            "git", "-C", str(repo), "rev-parse", "--abbrev-ref",
-            "--symbolic-full-name", f"{branch}@{{upstream}}",
-        ],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if proc.returncode == 0 and proc.stdout.strip():
+    # The shared rule answers "no upstream" as an ordinary value, not a failure.
+    target, how = integration_target.integration_target(repo, branch)
+    if how == integration_target.UPSTREAM:
         # Same reason: a branch with no ``merge`` configured is an ordinary
         # answer, and reading it must not turn into a failure.
         paired = subprocess.run(
@@ -615,7 +611,7 @@ def resolve_base(repo: Path, base: str) -> tuple:
         )
         if paired.stdout.strip() == f"refs/heads/{branch}":
             return DEFAULT_BASE, "self-tracking"
-        return proc.stdout.strip(), "upstream"
+        return target, "upstream"
     return DEFAULT_BASE, "no-upstream"
 
 
