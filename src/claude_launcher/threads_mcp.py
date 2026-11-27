@@ -310,10 +310,17 @@ TOOLS = [
                     "your own words in 'brief'. It is told its role. Nothing is typed into it unless a "
                     "message in the thread names it (@<session> or @all); its messages are typed into you, "
                     "and naming it in your reply is how your answer reaches its terminal. thread_guest_brief "
-                    "changes the role later.",
+                    "changes the role later. 'first_request' is the ask you want it to start with: once it "
+                    "is seated, that text is posted to the thread as the inviter's message naming the guest "
+                    "(@<session>), so the guest is typed it once as a mention and everyone else reads it in "
+                    "the history; the invite block itself does not carry it.",
      "inputSchema": {"type": "object", "properties": {
          **_TID, "session": {"type": "string", "description": "the session to invite: its session name on this daemon, "
                                                      "or <session>@<daemon> for a mesh member of a linked daemon"},
+         "first_request": {"type": "string",
+                           "description": "the guest's first request, in markdown: posted to the thread as "
+                                          "the inviter's message naming the guest once it is seated "
+                                          "(empty: none)"},
          **_BRIEF, **_FULL},
          "required": ["thread_id", "session"]}},
     {"name": "thread_guest_brief",
@@ -641,7 +648,7 @@ def _write(c, me: str, name: str, args: dict) -> dict:
         if not guest:
             raise ThreadMcpError("session is required: the session to invite")
         body = {"session": me, "guest": guest}
-        for k in ("brief", "preset"):
+        for k in ("brief", "preset", "first_request"):
             if args.get(k):
                 body[k] = args[k]
         return c.post(f"/api/threads/{_tid(args)}/guests", body)

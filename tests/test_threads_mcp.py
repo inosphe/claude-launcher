@@ -205,6 +205,28 @@ def test_invite_and_uninvite_carry_the_session(monkeypatch):
         threads_mcp.call_tool("thread_invite", {"thread_id": "th-1"})
 
 
+def test_invite_carries_the_guests_first_request(monkeypatch):
+    """claunch-8aw16.13: thread_invite takes the guest's first request and
+    passes it on; its description says the text is posted to the thread as a
+    message naming the guest (not carried by the invite block), and an empty
+    value sends no field."""
+    client = Client()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    threads_mcp.call_tool("thread_invite", {"thread_id": "th-1", "session": "s8",
+                                            "first_request": "review the plan"})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/guests",
+                                {"session": "s7", "guest": "s8", "first_request": "review the plan"})
+    threads_mcp.call_tool("thread_invite", {"thread_id": "th-1", "session": "s8", "first_request": ""})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/guests", {"session": "s7", "guest": "s8"})
+    tools = {t["name"]: t for t in threads_mcp.TOOLS}
+    prop = tools["thread_invite"]["inputSchema"]["properties"]["first_request"]
+    assert prop["type"] == "string"
+    desc = tools["thread_invite"]["description"]
+    assert "posted to the thread as the inviter's message naming the guest" in desc
+    assert "invite block itself does not carry it" in desc
+
+
 def test_invite_and_brief_carry_the_role(monkeypatch):
     """claunch-c6uni: thread_invite passes the role (preset, brief) and
     thread_guest_brief rewrites it."""
