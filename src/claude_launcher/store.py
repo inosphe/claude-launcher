@@ -87,6 +87,7 @@ import copy
 import datetime
 import logging
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -127,6 +128,18 @@ _parsed: Optional[Tuple[str, dict]] = None
 _DISK_TTL = 0.1
 _disk_read_at: Optional[float] = None
 _disk_read_path: Optional[Path] = None
+
+#: Guards the three cache globals above, and counts the saves this process
+#: has landed. A :func:`load` notes the count before it touches the file and
+#: writes its result into the cache only if no :func:`save` landed in between:
+#: a read that began before a save may have seen the file before it, and
+#: caching that read after the save would hand this process's next calls
+#: (for ``_DISK_TTL``) a document without what it just wrote -- a test that
+#: declared a harness and then created a session with it was refused
+#: ``unknown harness`` that way (claunch-1p7gg). The file I/O stays outside
+#: the lock; only the cache bookkeeping is inside it.
+_cache_lock = threading.Lock()
+_saves = 0
 
 
 #: Leaf types a YAML document shares safely between copies: nothing can change
@@ -197,32 +210,47 @@ def load() -> dict:
     empty — this is now the only state file, so a transient parse error must not
     let the next write clobber it.
     """
-    global _parsed, _disk_read_at, _disk_read_path
     p = path()
-    now = time.monotonic()
-    if (
-        _disk_read_at is not None
-        and _disk_read_path == p
-        and now - _disk_read_at < _DISK_TTL
-    ):
-        return _copy_doc(_parsed[1]) if _parsed is not None else {"version": VERSION}
+    with _cache_lock:
+        now = time.monotonic()
+        if (
+            _disk_read_at is not None
+            and _disk_read_path == p
+            and now - _disk_read_at < _DISK_TTL
+        ):
+            hit = _parsed
+            return _copy_doc(hit[1]) if hit is not None else {"version": VERSION}
+        saves = _saves
+        hit = _parsed
     if not p.is_file():
-        _parsed = None
-        _disk_read_at = now
-        _disk_read_path = p
+        _remember(saves, None, now, p)
         return {"version": VERSION}
     try:
         text = p.read_text(encoding="utf-8")
     except OSError as exc:
         raise StoreError(f"cannot read config file {p}: {exc}") from exc
-    _disk_read_at = now
-    _disk_read_path = p
-    hit = _parsed
     if hit is not None and hit[0] == text:
+        _remember(saves, hit, now, p)
         return _copy_doc(hit[1])
     data = parse_text(text, p)
-    _parsed = (text, _copy_doc(data))
+    _remember(saves, (text, _copy_doc(data)), now, p)
     return data
+
+
+def _remember(saves: int, parsed: Optional[Tuple[str, dict]], at: float, p: Path) -> None:
+    """Cache what a :func:`load` read, unless a :func:`save` landed since it began.
+
+    ``saves`` is ``_saves`` as that load found it. A save in between has already
+    cached the document it wrote, which is at least as new as anything this read
+    can have seen, so the read is returned to its caller and not cached.
+    """
+    global _parsed, _disk_read_at, _disk_read_path
+    with _cache_lock:
+        if _saves != saves:
+            return
+        _parsed = parsed
+        _disk_read_at = at
+        _disk_read_path = p
 
 
 def parse_text(text: str, p: Path) -> dict:
@@ -295,7 +323,7 @@ def save(doc: dict) -> None:
     broken". Every other failure (a read-only file, a wrong ACL) is still
     raised as the bare ``OSError`` it always was.
     """
-    global _parsed, _disk_read_at, _disk_read_path
+    global _parsed, _disk_read_at, _disk_read_path, _saves
     doc.setdefault("version", VERSION)
     p = path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -312,9 +340,11 @@ def save(doc: dict) -> None:
                 f"and could not be updated ({exc}); this is not a broken "
                 "config -- run the command again"
             ) from exc
-    _parsed = (text, _copy_doc(doc))
-    _disk_read_at = time.monotonic()
-    _disk_read_path = p
+    with _cache_lock:
+        _saves += 1
+        _parsed = (text, _copy_doc(doc))
+        _disk_read_at = time.monotonic()
+        _disk_read_path = p
 
 
 def update(mutator: Callable[[dict], None]) -> dict:

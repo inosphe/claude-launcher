@@ -338,3 +338,43 @@ def test_load_disk_ttl_ignores_a_stale_cache_from_a_different_path(
     store.load()
     monkeypatch.setenv("CLAUDE_LAUNCHER_HOME", str(home / "other-home"))
     assert store.load() == {"version": store.VERSION}
+
+
+@pytest.mark.parametrize("during", ["is_file", "read_text"])
+def test_a_read_that_began_before_a_save_does_not_cache_over_it(
+    config_file, monkeypatch, during
+):
+    """A load() that a save() lands in the middle of must not cache what it read.
+
+    Another thread's save() between this load()'s look at the file and its
+    write into the cache already cached the newer document; the load finishing
+    afterwards used to overwrite that with what it saw before the save (no file
+    at all, or the old text) and open a fresh ``_DISK_TTL`` window on it, so
+    the writer's own next calls read a document without what it had just
+    written -- a declared harness reported as ``unknown harness`` (claunch-1p7gg).
+    The interleaving is pinned by running the save inside the reader's file
+    call, and the clock is fixed so every later load() is inside the window.
+    """
+    monkeypatch.setattr(
+        store, "time", types.SimpleNamespace(monotonic=lambda: 1000.0)
+    )
+    if during == "read_text":
+        store.save({"profiles": {"a": {"env": {"X": "old"}}}})
+    newer = {"profiles": {"a": {"env": {"X": "new"}}}}
+    cls = type(config_file)
+    real = getattr(cls, during)
+    fired = []
+
+    def file_call(self, *args, **kwargs):
+        result = real(self, *args, **kwargs)
+        if self == config_file and not fired:
+            fired.append(True)
+            store.save(newer)  # the other thread's write, landing mid-read
+        return result
+
+    monkeypatch.setattr(cls, during, file_call)
+    monkeypatch.setattr(store, "_disk_read_at", None)  # force the reader to the file
+    store.load()
+    assert fired
+    monkeypatch.setattr(cls, during, real)
+    assert store.load()["profiles"]["a"]["env"] == {"X": "new"}
