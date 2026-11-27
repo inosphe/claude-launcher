@@ -956,7 +956,8 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
 
 
 #: Tools whose write answers with a receipt, not the run's whole state
-#: (claunch-trh9f.13).
+#: (claunch-trh9f.13). Receipts do not depend on ``flow_reply_reduce``: shrinking
+#: write answers is SCOPE 4 of the issue, while deltas and folds need the setting.
 RECEIPT_TOOLS = ("flow_approve", "flow_extend", "flow_delegate", "flow_collection")
 
 #: What a receipt leaves out of the status payload: the parts a driver reads

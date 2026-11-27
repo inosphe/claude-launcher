@@ -1540,3 +1540,35 @@ def test_two_tasks_of_one_reply_fold_onto_the_first(sent):
     a, b = _node_task("assign@1", "x-1"), _node_task("assign@2", "x-2")
     out = reply_delta.fold_tasks(_reply_with([a, b]), session="s1", cfg=ON)
     assert out["tasks"][0] == a and out["tasks"][1]["same_as"] == "assign@1"
+
+
+@pytest.mark.parametrize("why", ["compaction", "uncertain"])
+def test_a_verdict_on_a_tool_outside_the_delta_tools_outranks_tool(sent, why):
+    """flow_move is not a delta tool (``tool``) and its consult consumes the
+    verdict; the verdict must still be the stored ``why``, or fold_tasks keeps
+    a base the driver lost (claunch-trh9f.13 review)."""
+    daemon = Daemon()
+    a, b = _node_task("assign@1", "x-1"), _node_task("assign@2", "x-2")
+    other = _node_task("m@9", "x-9", node="other/node")
+    out = _shape(_reply_with([a]), daemon, tool="flow_status")
+    assert reply_delta.fold_tasks(out, session="s1", why=reply_delta.last_why({}, out), cfg=ON)["tasks"] == [a]
+    daemon.answers = [why]
+    out = _shape(_reply_with([other]), daemon, tool="flow_move")
+    assert reply_delta.last_why({}, out) == why
+    assert daemon.calls[-1][2] is True  # a non-delta tool still marks the verdict consumed
+    out = reply_delta.fold_tasks(out, session="s1", why=reply_delta.last_why({}, out), cfg=ON)
+    assert out["tasks"] == [other]
+    # the base is gone: the next task of the first node goes whole
+    out = _shape(_reply_with([b]), daemon, tool="flow_move")
+    out = reply_delta.fold_tasks(out, session="s1", why=reply_delta.last_why({}, out), cfg=ON)
+    assert out["tasks"] == [b]
+
+
+def test_a_compaction_verdict_on_a_non_delta_tool_forgets_the_sent_texts():
+    daemon = Daemon()
+    other = LONG + " other."
+    _shape(_ided(task_prompt=other), daemon, tool="flow_status")
+    assert reply_delta.sent_ids("s1") == [_tid(other)]
+    daemon.answers = ["compaction"]
+    _shape(_ided(), daemon, tool="flow_move")
+    assert reply_delta.sent_ids("s1") == [_tid()]  # the old id is gone, this reply's is recorded

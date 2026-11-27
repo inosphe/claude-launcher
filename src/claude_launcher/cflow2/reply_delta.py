@@ -355,6 +355,8 @@ BASES_MAX = 32
 #: may have lost it (``compaction``, ``uncertain``), or the driver asked for
 #: everything (``requested``).
 NO_FOLD_WHY = frozenset({"compaction", "uncertain", "requested"})
+# ("requested" is for a caller that passes ``why`` itself: call_tool never calls
+# fold_tasks on ``full=true``.)
 
 #: A task field a folded task never repeats: its prompt and the fields that
 #: name it. Everything else must equal the base's, or the task stays whole.
@@ -857,10 +859,13 @@ def shape(tool: str, args: dict, payload: Dict[str, Any], *, session: str,
     elif pol["full_every"] and prev["reduced"] >= pol["full_every"]:
         why = "full_every"
     asked = consult(session, consumer_name(key), why is not None)
-    if why is None or (why in OMIT_WHY and asked and asked not in OMIT_WHY):
+    if why is None or (why in OMIT_WHY | {"tool"} and asked and asked not in OMIT_WHY):
         # The daemon's verdict (compaction, uncertain) says the driver may have
         # lost the texts: it outranks a restart's or the periodic whole reply,
-        # which would leave the sent prompts out (claunch-trh9f.2 review).
+        # which would leave the sent prompts out (claunch-trh9f.2 review). It
+        # also outranks ``tool``: a reply to a tool outside DELTA_TOOLS
+        # consumes the verdict (mark), so a ``tool`` left standing would let
+        # fold_tasks keep a base the driver lost (claunch-trh9f.13 review).
         why = asked or why
     if why is not None:
         _store(key, payload, why, reduced=0, bodies=bodies_of(payload))
