@@ -845,6 +845,85 @@ def test_a_tilde_reason_names_the_same_repository(repo, tmp_path, monkeypatch):
     assert work_checkout.approved_move(state, str(origin)) is None
 
 
+def test_current_repository_is_the_main_checkout(repo, tmp_path):
+    """claunch-wulwa: an empty new-worktree answer means the repository the
+    run is stored in, read as its MAIN checkout -- from the main checkout and
+    from a linked worktree alike, never the linked worktree itself."""
+    root, tree = repo
+    assert os.path.normcase(work_checkout.current_repository(str(root))) == os.path.normcase(str(root))
+    assert os.path.normcase(work_checkout.current_repository(str(tree))) == os.path.normcase(str(root))
+    sub = tree / "pkg"
+    sub.mkdir()
+    assert os.path.normcase(work_checkout.current_repository(str(sub))) == os.path.normcase(str(root))
+    plain = tmp_path / "not-a-repo"
+    plain.mkdir()
+    assert work_checkout.current_repository(str(plain)) is None
+    assert work_checkout.current_repository(str(tmp_path / "missing")) is None
+    assert work_checkout.current_repository("") is None
+
+
+def test_selected_repository_reads_an_empty_reason_as_the_current_one(repo, tmp_path):
+    root, tree = repo
+    for empty in (None, "", "   "):
+        got = work_checkout.selected_repository(empty, str(tree))
+        assert os.path.normcase(got) == os.path.normcase(str(root))
+        # with no run directory there is nothing to read it from
+        assert work_checkout.selected_repository(empty) == ""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert work_checkout.selected_repository("", str(plain)) == ""
+    # a typed path is still the typed path, whatever the run directory is
+    assert work_checkout.selected_repository(f" {tmp_path} ", str(tree)) == str(tmp_path)
+
+
+def _empty_answer_state(run_cwd, tree, repository):
+    return {
+        "status": "running",
+        "data": {"workspace_move": {"repository": str(repository), "worktree": str(tree),
+                                     "branch": "w1-feature", "run_cwd": str(run_cwd)}},
+        "result": {"workspace-gate": {"value": {
+            "by": "user", "decision": "new-worktree", "reason": ""}}},
+    }
+
+
+def test_an_empty_reason_accepts_a_worktree_of_the_runs_repository(repo, tmp_path):
+    """The run stored in a linked worktree of the repository; the person
+    answered new-worktree with nothing typed. The move made in that
+    repository is accepted -- the run's own worktree and a fresh one alike are
+    checkouts of the main checkout's repository."""
+    root, tree = repo
+    run_home = tmp_path / "run-home"
+    _git(root, "worktree", "add", "-q", "-b", "w1-run", str(run_home))
+    state = _empty_answer_state(run_home, tree, root)
+    assert work_checkout.approved_move(state, str(run_home)) == str(tree)
+    state["result"]["workspace-gate"]["value"]["reason"] = "  "
+    assert work_checkout.approved_move(state, str(run_home)) == str(tree)
+    # the path answers keep working as before
+    state["result"]["workspace-gate"]["value"]["reason"] = str(root)
+    assert work_checkout.approved_move(state, str(run_home)) == str(tree)
+
+
+def test_an_empty_reason_refuses_a_worktree_of_another_repository(repo, tmp_path):
+    """Empty means the run's repository: a move made in some other repository
+    is not what the person chose, and neither is a run stored outside git."""
+    root, tree = repo
+    other = tmp_path / "other"
+    other.mkdir()
+    _git(other, "init", "-q", "-b", "master")
+    state = _empty_answer_state(other, tree, root)
+    assert work_checkout.approved_move(state, str(other)) is None
+    nogit = tmp_path / "nogit"
+    nogit.mkdir()
+    state = _empty_answer_state(nogit, tree, root)
+    assert work_checkout.approved_move(state, str(nogit)) is None
+    # an invalid typed path is still refused
+    state = _empty_answer_state(root, tree, root)
+    state["result"]["workspace-gate"]["value"]["reason"] = "relative/path"
+    assert work_checkout.approved_move(state, str(root)) is None
+    state["result"]["workspace-gate"]["value"]["reason"] = str(tmp_path / "missing")
+    assert work_checkout.approved_move(state, str(root)) is None
+
+
 # --------------------------------------------------------------------------- #
 # a parent and a child whose names share a prefix (claunch-uw23d)
 # --------------------------------------------------------------------------- #

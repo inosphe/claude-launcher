@@ -28204,6 +28204,13 @@ function termCflow2Answers(r, a, session) {
         out.reason = `${out.ask}\n\n${input.label || "이 선택지는 입력이 필요합니다"}:`;
         out.reasonRequired = true;
         out.inputLabel = input.label || "";
+      } else if (input.need === "optional") {
+        // `input: optional` (claunch-wulwa): the same box, and an empty one
+        // is an answer -- workspace-gate's new-worktree reads it as the
+        // current repository. The run accepts it; so does the page.
+        out.reason = `${out.ask}\n\n${input.label || "덧붙일 내용 (선택)"}:`;
+        out.inputOptional = true;
+        out.inputLabel = input.label || "";
       }
       return out;
     }));
@@ -57501,7 +57508,12 @@ function cf2LimitPresses(visitsKind, max) {
    shows. The run declares it on the option (`input:` / `input_label:`) and
    refuses a required one without text. A chart compiled before the key
    existed still carries workspace-gate's new-worktree without it, so that
-   one option keeps the requirement it had here before (claunch-bn7ij). */
+   one option keeps the requirement it had here before (claunch-bn7ij). A
+   chart that declares the key is read as declared: one compiled while it
+   said `required` still holds an empty answer here, and one that says
+   `optional` (claunch-wulwa: an empty path is the current repository) sends
+   it -- the page holds exactly what the run's `_option_input_check`
+   refuses. */
 const CF2_WORKTREE_INPUT = "새 워크트리를 만들 저장소 경로 (절대 경로 또는 ~/...)";
 function cf2OptionInput(o, gateLabel) {
   const name = o && typeof o === "object" ? o.name : String(o || "");
@@ -60153,9 +60165,10 @@ function renderCflow2Into(box, data, ui, force = false) {
       return b;
     });
     const { row, reason } = answerRow(key, presses);
-    const needs = (c.options || []).filter((o) => o.input === "required");
+    const needs = (c.options || []).filter((o) => o.input === "required" || o.input === "optional");
     if (needs.length) {
-      reason.placeholder = needs.map((o) => `${o.name}: ${o.input_label || "입력 필요"}`).join(" · ");
+      reason.placeholder = needs.map((o) => `${o.name}: ${o.input_label ||
+        (o.input === "optional" ? "입력 선택" : "입력 필요")}`).join(" · ");
     }
     for (const b of presses) {
       b.addEventListener("click", async () => {
@@ -60214,9 +60227,10 @@ function renderCflow2Into(box, data, ui, force = false) {
     const { row, reason } = answerRow(key, presses);
     if (q) reason.placeholder = "reason (optional; required for reframe)";
     const needs = opts.map((o) => [o.name, cf2OptionInput(o, a.label || a.node)])
-      .filter(([, i]) => i.need === "required");
+      .filter(([, i]) => i.need === "required" || i.need === "optional");
     if (needs.length) {
-      reason.placeholder = needs.map(([n, i]) => `${n}: ${i.label || "입력 필요"}`).join(" · ");
+      reason.placeholder = needs.map(([n, i]) => `${n}: ${i.label ||
+        (i.need === "optional" ? "입력 선택" : "입력 필요")}`).join(" · ");
     }
     for (const b of presses) {
       b.addEventListener("click", async () => {
@@ -83372,13 +83386,18 @@ function runGatePresses(rec) {
    under the card's buttons, with the press's own question, a Send that stays
    disabled while the box is empty, and a Cancel. Resolves with the trimmed
    text, or null when the reader cancelled. A card with no place to draw it
-   (no button row) falls back to the strip's prompt dialog. */
+   (no button row) falls back to the strip's prompt dialog. A press whose
+   option declares `input: optional` (`inputOptional`, claunch-wulwa) keeps
+   Send enabled on an empty box and resolves with "" for it. */
 function runGateInput(press, btn) {
   const host = btn && btn.parentNode;
+  const optional = !!press.inputOptional && !press.reasonRequired;
   const ask = String(press.inputLabel || press.reason || "입력이 필요합니다").trim();
   if (!host || typeof host.appendChild !== "function") {
     const why = prompt(press.reason || ask, "");
-    return Promise.resolve(why === null || !String(why).trim() ? null : String(why).trim());
+    if (why === null) return Promise.resolve(null);
+    if (!String(why).trim()) return Promise.resolve(optional ? "" : null);
+    return Promise.resolve(String(why).trim());
   }
   const old = host.querySelector ? host.querySelector(".run-gate-input") : null;
   if (old && old.parentNode) old.parentNode.removeChild(old);
@@ -83393,7 +83412,7 @@ function runGateInput(press, btn) {
     if (field.setAttribute) field.setAttribute("aria-label", ask);
     const send = el("button", "wf-btn approve run-gate-input-send", "보내기");
     send.type = "button";
-    send.disabled = true;
+    send.disabled = !optional;
     const cancel = el("button", "wf-btn run-gate-input-cancel", "취소");
     cancel.type = "button";
     const typed = () => String(field.value || "").trim();
@@ -83401,14 +83420,14 @@ function runGateInput(press, btn) {
       if (box.parentNode) box.parentNode.removeChild(box);
       resolve(value);
     };
-    field.addEventListener("input", () => { send.disabled = !typed(); });
+    field.addEventListener("input", () => { send.disabled = !optional && !typed(); });
     field.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter" && typed()) { ev.preventDefault(); done(typed()); }
+      if (ev.key === "Enter" && (optional || typed())) { ev.preventDefault(); done(typed()); }
       if (ev.key === "Escape") { ev.preventDefault(); done(null); }
     });
     send.addEventListener("click", (ev) => {
       if (ev && ev.stopPropagation) ev.stopPropagation();
-      if (typed()) done(typed());
+      if (optional || typed()) done(typed());
     });
     cancel.addEventListener("click", (ev) => {
       if (ev && ev.stopPropagation) ev.stopPropagation();
@@ -83429,7 +83448,7 @@ async function runGatePost(rec, press, btn) {
   // it, one with an ask confirms first -- a card press is the same act. A
   // press that needs text asks for it in the card itself (runGateInput).
   let payload = press.body || {};
-  if (press.reasonRequired) {
+  if (press.reasonRequired || press.inputOptional) {
     const why = await runGateInput(press, btn);
     if (why === null) return false;
     payload = { ...payload, reason: why };

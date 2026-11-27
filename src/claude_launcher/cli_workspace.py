@@ -128,6 +128,21 @@ def _cmd_activate(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_current_repository(args: argparse.Namespace) -> int:
+    """The workspace-gate's empty new-worktree answer, as the move reads it
+    (claunch-wulwa): workspace-prepare prints this instead of guessing, and
+    ``approved_move`` validates against the same function."""
+    from .daemon import work_checkout
+    cwd = os.path.abspath(args.cwd or os.getcwd())
+    repo = work_checkout.current_repository(cwd)
+    if not repo:
+        print(f"error: {cwd} is not in a git repository whose main checkout could be read",
+              file=sys.stderr)
+        return 2
+    print(repo)
+    return 0
+
+
 _LOCATION_FIELDS = ("worktree", "repository", "branch", "base", "base_hash", "board_cwd", "run_cwd")
 
 
@@ -324,6 +339,13 @@ def register(sub) -> None:
     p_verify_location.set_defaults(func=_cmd_verify_location)
     p_refresh_location = wsub.add_parser("refresh-location", help="record this round's selected branch")
     p_refresh_location.set_defaults(func=_cmd_refresh_location)
+    p_current = wsub.add_parser(
+        "current-repository",
+        help="print the repository a new-worktree answer with no path means "
+             "(the main checkout of this directory's repository)")
+    p_current.add_argument("--cwd", default=None,
+                           help="the run's directory (default: the current directory)")
+    p_current.set_defaults(func=_cmd_current_repository)
 
     p_add = wsub.add_parser(
         "add", help="register a directory as a workspace (it must exist)"

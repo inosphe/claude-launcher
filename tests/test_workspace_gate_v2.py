@@ -115,6 +115,31 @@ def test_new_worktree_is_bound_before_continuing(tmp_path):
     assert [task["label"] for task in state["tasks"]] == ["after-workspace"]
 
 
+def test_new_worktree_input_is_optional(tmp_path):
+    """claunch-wulwa: the chart declares the path optional (an empty answer
+    is the current repository), so every card reads it as optional."""
+    state, _kw = _open(tmp_path)
+    opts = {o["name"]: o for o in state["asks"][0]["options"]}
+    assert opts["new-worktree"]["input"] == "optional"
+    assert "비우면 현재 저장소" in opts["new-worktree"]["input_label"]
+    assert "input" not in opts["retry"]
+
+
+def test_new_worktree_without_a_path_reaches_prepare(tmp_path):
+    """A person answering new-worktree with nothing typed -- the CLI's
+    `cflow2 approve --option new-worktree` with no reason, or an empty card --
+    is accepted and goes to workspace-prepare, which reads the empty reason
+    as the current repository."""
+    for n, reason in enumerate((None, "", "  ")):
+        home = tmp_path / f"run{n}"
+        home.mkdir()
+        state, kw = _open(home)
+        state = _answer(state, kw, "new-worktree", reason)
+        assert len(state["tasks"]) == 1
+        assert state["tasks"][0]["label"].endswith("workspace-prepare")
+        assert "current-repository" in state["tasks"][0]["prompt"]
+
+
 def test_stop_does_not_reach_work(tmp_path):
     state, kw = _open(tmp_path)
     state = _answer(state, kw, "stop")

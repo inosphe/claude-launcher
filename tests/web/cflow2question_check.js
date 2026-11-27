@@ -189,6 +189,23 @@ check("cf2OptionInput: no declaration, no input",
       fns.cf2OptionInput({ name: "here" }, "x"), { need: "", label: "" });
 check("cf2OptionInput keeps the pre-declaration workspace-gate rule for an older chart",
       fns.cf2OptionInput({ name: "new-worktree" }, "round/workspace-gate").need, "required");
+/* claunch-wulwa: the page follows the chart's declaration, as the run does
+   (runtime._option_input_check refuses only `required` without text). An old
+   chart that declared new-worktree required still holds an empty answer; a
+   chart that declares it optional (empty = the current repository) sends it. */
+const oldChart = { name: "new-worktree", input: "required",
+                   input_label: "새 워크트리를 만들 저장소 경로 (절대 경로 또는 ~/...)" };
+const newChart = { name: "new-worktree", input: "optional",
+                   input_label: "새 워크트리를 만들 저장소 경로 (절대 경로 또는 ~/..., 비우면 현재 저장소)" };
+check("an old required chart holds an empty new-worktree answer",
+      !!fns.cf2AnswerHeld("new-worktree", false, "  ", "round/workspace-gate", oldChart), true);
+check("a new optional chart sends an empty new-worktree answer",
+      fns.cf2AnswerHeld("new-worktree", false, "", "round/workspace-gate", newChart), "");
+check("a new optional chart still sends a typed path",
+      fns.cf2AnswerHeld("new-worktree", false, "~/works/x", "round/workspace-gate", newChart), "");
+check("cf2OptionInput reads the optional declaration on workspace-gate",
+      fns.cf2OptionInput(newChart, "round/workspace-gate"),
+      { need: "optional", label: newChart.input_label });
 
 /* the run page's cards call these helpers, not a copy of them */
 const askCard = src.slice(src.indexOf("for (const a of run.asks || [])"),
