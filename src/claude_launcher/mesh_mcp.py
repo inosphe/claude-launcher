@@ -795,12 +795,25 @@ TOOLS = [
             "long catalogues -- 'meshes', 'profile_options', "
             "'profile_selectors' -- and names them in 'omitted': pass "
             "full=true for them (before naming 'meshes' or a profile "
-            "selector on spawn)."
+            "selector on spawn). It also lists every live or held child but "
+            "only the newest few exited ones ('exited_total' counts all, "
+            "'exited_omitted' the ones left out), and 'descendants_total' "
+            "counts the whole subtree instead of repeating its names; an "
+            "exited child's own children come as 'children_count', and "
+            "'live_descendants' names the running ones below your direct "
+            "children. A name missing from the list may be an exited child "
+            "left out: pass child=<name> for that one row's state, or "
+            "full=true for every row and the 'descendants' list."
         ),
         "inputSchema": {"type": "object", "properties": {
+            "child": {"type": "string",
+                      "description": "one direct child's name: answer with just that "
+                                     "child's row (found or not), even when the brief "
+                                     "answer left it out"},
             "full": {"type": "boolean",
-                     "description": "include the catalogues the brief answer leaves out "
-                                    "(meshes, profile_options, profile_selectors; default false)"},
+                     "description": "the unabridged answer: the catalogues the brief one leaves out "
+                                    "(meshes, profile_options, profile_selectors), every exited "
+                                    "child and the descendants list (default false)"},
         }, "required": []},
     },
     {
@@ -1586,11 +1599,90 @@ def _session() -> str:
 CHILDREN_CATALOGUES = ("meshes", "profile_options", "profile_selectors")
 
 
+#: How many exited children the brief ``children`` answer still lists
+#: (claunch-trh9f.14): the newest, because a parent looks for the child it
+#: just ended. The rest are counted in ``exited_omitted``; ``full=true``
+#: returns every row.
+CHILDREN_EXITED_KEEP = 5
+
+#: The most running descendants (below the direct children) the brief answer
+#: names; past it the names stop and ``live_descendants_total`` gives the count.
+CHILDREN_LIVE_NAMES_MAX = 20
+
+
+def _one_child(res, child):
+    """One named child's row, whether or not the brief answer lists it."""
+    if not isinstance(res, dict):
+        return res
+    for row in res.get("children") or []:
+        if isinstance(row, dict) and row.get("name") == child:
+            return {"session": res.get("session"), "child": row}
+    below = child in (res.get("descendants") or [])
+    return {"session": res.get("session"), "child": None, "name": child,
+            "found": False,
+            "note": ("a deeper descendant, not your direct child: read it with "
+                     "'sessions' or ask its parent" if below
+                     else "not in your subtree")}
+
+
 def _brief_children(res):
     if not isinstance(res, dict):
         return res
     omitted = [k for k in CHILDREN_CATALOGUES if k in res]
     out = {k: v for k, v in res.items() if k not in CHILDREN_CATALOGUES}
+    rows = out.get("children")
+    if isinstance(rows, list):
+        # A held child has no process but its run is live: it stays with the
+        # live ones. Rows come oldest first, so the newest are the last.
+        def ended(row):
+            return (
+                isinstance(row, dict)
+                and row.get("status") == "exited"
+                and not row.get("held")
+            )
+
+        exited = [r for r in rows if ended(r)]
+        cut = max(0, len(exited) - CHILDREN_EXITED_KEEP)
+        dropped = {id(r) for r in exited[:cut]}
+        kept = []
+        for row in rows:
+            if id(row) in dropped:
+                continue
+            if ended(row) and isinstance(row.get("children"), list):
+                # An ended child's own children are counted in
+                # descendants_total; their names are not repeated per row.
+                grand = len(row["children"])
+                row = {k: v for k, v in row.items() if k != "children"}
+                if grand:
+                    row["children_count"] = grand
+            kept.append(row)
+        out["children"] = kept
+        if cut:
+            # Only when rows were left out: otherwise the rows are the count.
+            out["exited_total"] = len(exited)
+            out["exited_omitted"] = cut
+            out["note"] = (
+                f"{cut} older exited children are not listed: a name missing "
+                "here may be one of them -- check it with child=<name> or "
+                "full=true"
+            )
+            omitted.append("exited_children")
+    if isinstance(out.get("descendants"), list):
+        # The names repeat the rows above and the rows' own children; the
+        # count says how large the tree is, and the live ones stay named.
+        names = out.pop("descendants")
+        if len(names) > len(rows or []):  # deeper sessions exist
+            out["descendants_total"] = len(names)
+            omitted.append("descendants")
+        live = out.pop("live_descendants", None)
+        if isinstance(live, list):
+            direct = {r.get("name") for r in out.get("children") or []
+                      if isinstance(r, dict)}
+            live = [d for d in live if d not in direct]
+            if live:
+                out["live_descendants"] = live[:CHILDREN_LIVE_NAMES_MAX]
+                if len(live) > CHILDREN_LIVE_NAMES_MAX:
+                    out["live_descendants_total"] = len(live)
     if omitted:
         out["omitted"] = omitted
     return out
@@ -1602,6 +1694,9 @@ def call_tool(name: str, args: dict) -> dict:
     # messaging tools share.
     if name == "children":
         res = _client().get(f"/api/sessions/{_session()}/children")
+        child = str(args.get("child") or "").strip()
+        if child:
+            return _one_child(res, child)
         return res if args.get("full") else _brief_children(res)
     if name == "daemon_prompt":
         op = str(args.get("op") or "get").strip()

@@ -314,6 +314,33 @@ def test_a_parent_in_no_mesh_gets_one_opened_for_the_pair(home, tmp_path):
     asyncio.run(run())
 
 
+def test_children_answer_names_the_live_descendants(home, tmp_path):
+    """claunch-trh9f.14: the MCP brief answer drops the descendants list but
+    keeps live ones by name, so the daemon answer carries them apart."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+            for child, parent in (("w1", "lead"), ("w1-r", "w1")):
+                resp = await client.post(
+                    f"/api/sessions/{parent}/children", json={"name": child},
+                    headers=BEARER,
+                )
+                assert resp.status == 201
+            body = await (await client.get("/api/sessions/lead/children", headers=BEARER)).json()
+            assert body["descendants"] == ["w1", "w1-r"]
+            assert body["live_descendants"] == ["w1", "w1-r"]
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def _increasing_joined_at(monkeypatch):
     """Stamp each join a second later than the one before it.
 

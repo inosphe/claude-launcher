@@ -2884,6 +2884,138 @@ def test_mesh_audience_reads_the_senders_board(tmp_path):
         asyncio.run(api_mod._mesh_audience(_Mgr(), _Board(), "ghost", "in_review"))
 
 
+def _children_fixture():
+    """A parent shaped like s7388 on 2026-11-27: 32 children, 31 of them
+    exited, each with a few exited children of its own (170+ descendants)."""
+    rows, desc = [], []
+    for i in range(32):
+        name = f"s7388-c{i:02d}"
+        grand = [f"{name}-g{j}" for j in range(5)]
+        desc += [name] + grand
+        rows.append({
+            "name": name,
+            "status": "exited" if i != 17 else "running",
+            "children": grand,
+            "held": i == 3,
+            "cflow": {"workflow": "improv-worker-v2", "state": "done"},
+        })
+    return {"session": "s7388", "parent": None, "children": rows,
+            "descendants": desc,
+            "live_descendants": ["s7388-c05-g1", "s7388-c17", "s7388-c17-g0"],
+            "can_spawn": True, "blocked_by": [],
+            "may_choose": ["fork"], "child_cflow": "improv-worker-v2"}
+
+
+def _call_children(monkeypatch, args):
+    from claude_launcher import mesh_mcp
+
+    doc = _children_fixture()
+
+    class C:
+        def get(self, path):
+            return dict(doc)
+
+    monkeypatch.setattr(mesh_mcp, "_client", lambda: C())
+    monkeypatch.setattr(mesh_mcp, "_session", lambda: "s7388")
+    return doc, mesh_mcp.call_tool("children", args)
+
+
+def test_children_brief_keeps_live_and_newest_exited(monkeypatch):
+    """claunch-trh9f.14: every live or held child stays, only the newest
+    exited ones are listed, the rest are counted, and the descendants names
+    (all repeats of the rows) become a count."""
+    import json
+    from claude_launcher import mesh_mcp
+
+    doc, out = _call_children(monkeypatch, {})
+    names = [r["name"] for r in out["children"]]
+    assert "s7388-c17" in names and "s7388-c03" in names  # running; held
+    exited = [r for r in out["children"] if r["status"] == "exited" and not r["held"]]
+    assert [r["name"] for r in exited] == [f"s7388-c{i:02d}" for i in range(27, 32)]
+    assert out["exited_total"] == 30 and out["exited_omitted"] == 25
+    assert all("children" not in r and r["children_count"] == 5 for r in exited)
+    live = next(r for r in out["children"] if r["name"] == "s7388-c17")
+    assert live["children"] == doc["children"][17]["children"]
+    assert "descendants" not in out and out["descendants_total"] == 192
+    # a live grandchild keeps its name; a live direct child is a row already
+    assert out["live_descendants"] == ["s7388-c05-g1", "s7388-c17-g0"]
+    assert "child=<name>" in out["note"]
+    assert "descendants" in out["omitted"] and "exited_children" in out["omitted"]
+    assert out["can_spawn"] is True and out["child_cflow"] == "improv-worker-v2"
+    before, after = len(json.dumps(doc)), len(json.dumps(out))
+    assert after < before * 0.25, (before, after)
+
+
+def test_children_brief_omits_keys_that_have_no_value():
+    """Each omitted key is pinned apart: a cut adds exited_total,
+    exited_omitted and the note; deeper sessions add descendants_total;
+    running ones below the rows add live_descendants."""
+    from claude_launcher import mesh_mcp
+
+    def rows(n, status="exited"):
+        return [{"name": f"c{i}", "status": status, "children": []} for i in range(n)]
+
+    keep = mesh_mcp.CHILDREN_EXITED_KEEP
+    even = mesh_mcp._brief_children({"children": rows(keep), "descendants": [f"c{i}" for i in range(keep)]})
+    for key in ("exited_total", "exited_omitted", "note", "descendants_total", "live_descendants"):
+        assert key not in even, key
+    cut = mesh_mcp._brief_children({"children": rows(keep + 1), "descendants": []})
+    assert cut["exited_total"] == keep + 1 and cut["exited_omitted"] == 1 and "note" in cut
+    deep = mesh_mcp._brief_children({"children": rows(1), "descendants": ["c0", "c0-g"],
+                                     "live_descendants": []})
+    assert deep["descendants_total"] == 2 and "live_descendants" not in deep
+    live = mesh_mcp._brief_children({"children": rows(1), "descendants": ["c0", "c0-g"],
+                                     "live_descendants": ["c0-g"]})
+    assert live["live_descendants"] == ["c0-g"] and "live_descendants_total" not in live
+
+
+def test_children_brief_caps_the_live_descendant_names():
+    from claude_launcher import mesh_mcp
+
+    many = [f"g{i}" for i in range(mesh_mcp.CHILDREN_LIVE_NAMES_MAX + 7)]
+    out = mesh_mcp._brief_children({"children": [], "descendants": many,
+                                    "live_descendants": many})
+    assert out["live_descendants"] == many[: mesh_mcp.CHILDREN_LIVE_NAMES_MAX]
+    assert out["live_descendants_total"] == len(many)
+
+
+def test_children_child_arg_reads_one_row_even_when_cut(monkeypatch):
+    doc, out = _call_children(monkeypatch, {"child": "s7388-c01"})
+    assert out["child"] == doc["children"][1] and out["child"]["status"] == "exited"
+    _, ghost = _call_children(monkeypatch, {"child": "s7388-c01-g2"})
+    assert ghost["found"] is False and "deeper" in ghost["note"]
+    _, nobody = _call_children(monkeypatch, {"child": "nobody"})
+    assert nobody["found"] is False and "subtree" in nobody["note"]
+
+
+def test_children_full_returns_the_whole_list(monkeypatch):
+    doc, out = _call_children(monkeypatch, {"full": True})
+    assert out["children"] == doc["children"]
+    assert out["descendants"] == doc["descendants"]
+    assert "exited_total" not in out and "descendants_total" not in out
+    assert out["live_descendants"] == doc["live_descendants"]
+
+
+def test_children_brief_with_few_exited_drops_nothing(monkeypatch):
+    from claude_launcher import mesh_mcp
+
+    doc = {"children": [{"name": "a", "status": "exited", "children": []},
+                        {"name": "b", "status": "running", "children": ["b1"]}],
+           "descendants": ["a", "b", "b1"]}
+    out = mesh_mcp._brief_children(doc)
+    assert [r["name"] for r in out["children"]] == ["a", "b"]
+    # nothing left out: no count, no note, and no empty live list
+    assert "exited_omitted" not in out and "exited_total" not in out
+    assert "note" not in out and "live_descendants" not in out
+    assert out["descendants_total"] == 3  # b1 is deeper than the two rows
+    flat = mesh_mcp._brief_children({"children": [{"name": "a", "status": "exited", "children": []}],
+                                     "descendants": ["a"]})
+    assert flat == {"children": [{"name": "a", "status": "exited"}]}
+    bare = mesh_mcp._brief_children({"children": [], "descendants": [],
+                                     "live_descendants": []})
+    assert bare == {"children": []}
+
+
 def test_children_leaves_out_the_catalogues_unless_asked(monkeypatch):
     """claunch-2ybw3.5: 'children' answers without the mesh and profile
     catalogues (most of its size) and names what it left out; full=true
