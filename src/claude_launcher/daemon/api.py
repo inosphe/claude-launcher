@@ -868,6 +868,8 @@ def build_app(
     # workspace name -> the disk-usage measurement running for it (claunch-2oait)
     app["ws_usage_tasks"] = {}
     app["ws_sync_locks"] = {}
+    # The create's worktree-and-name step (claunch-0ephi.2); see _create_session_held.
+    app["session_stage_lock"] = asyncio.Lock()
     app["goto_gate"] = goto_gate.GotoGate(
         app,
         manager=manager,
@@ -15019,6 +15021,22 @@ async def _create_session(request: web.Request, body: dict, *,
                           memory_wait_record: str = "") -> Tuple[int, dict]:
     """The body of :func:`h_sessions_create`, as (status, payload), so the
     operator's start button creates its session through the same checks."""
+    held = contextlib.AsyncExitStack()
+    try:
+        return await _create_session_held(
+            request, body, held,
+            memory_override=memory_override, memory_wait_record=memory_wait_record)
+    finally:
+        await held.aclose()
+
+
+async def _create_session_held(request: web.Request, body: dict,
+                               held: contextlib.AsyncExitStack, *,
+                               memory_override: bool,
+                               memory_wait_record: str) -> Tuple[int, dict]:
+    """The body of :func:`_create_session`. ``held`` takes the stage lock when
+    a worktree is cut; it is released once the session is staged, or by the
+    caller on any return before that."""
     manager: SessionManager = request.app["manager"]
     # The project is settled first: it is checked against the registry (a
     # session filed under an unknown name is reachable from no listing), and
@@ -15041,6 +15059,14 @@ async def _create_session(request: web.Request, body: dict, *,
     # name means the standard generated name; omitting the key means no
     # worktree.
     settled_auto = None
+    # Every create takes the lock, not only one that cuts a worktree: a create
+    # without one still reserves its name in stage(), and a worktree create
+    # awaiting its checkout on a worker thread would otherwise let that create
+    # settle the same candidate name (claunch-0ephi.2, review of 6daf6f923).
+    # The lock spans settle -> resolve -> stage. One lock for the daemon, not
+    # one per repository: two repositories asking for an automatic name settle
+    # the same candidate.
+    await held.enter_async_context(request.app["session_stage_lock"])
     if "worktree" in body:
         choice = body.pop("worktree")
         if choice is True or choice is None:
@@ -15074,8 +15100,10 @@ async def _create_session(request: web.Request, body: dict, *,
             choice = worktree_mod.default_name(token=body["name"])
         try:
             base = cflow_state.resolve_cwd(body.get("cwd") or None)
-            tree = worktree_mod.resolve(
-                base, str(choice),
+            # The checkout runs git (a subprocess, a disk write): on a worker
+            # thread, so the loop keeps serving the other requests meanwhile.
+            tree = await asyncio.to_thread(
+                worktree_mod.resolve, base, str(choice),
                 rebase_onto=str(body.pop("rebase_onto", "") or ""),
                 branch_from=str(body.pop("branch_from", "") or ""),
             )
@@ -15154,6 +15182,8 @@ async def _create_session(request: web.Request, body: dict, *,
         session = manager.stage(sdef, auto=settled_auto)
     except ManagerError as exc:
         return 409 if "already exists" in str(exc) else 400, {"error": str(exc)}
+    # The name is reserved now: the next create may settle its own.
+    await held.aclose()
     try:
         result = await _onboard_and_launch(request, session, body,
                                            memory_override=memory_override)
@@ -15379,24 +15409,30 @@ def _asked_prompt_packs(body: dict) -> List[str]:
     return [prompt_packs.check_id(str(x)) for x in raw]
 
 
-def _session_prompt_packs(
-    request: web.Request, body: dict, plan, *, name: str, cwd: str
-):
-    """The packs a session is given: the workspace's own prompt, ticked ones
-    and role-required ones.
-
-    Roles are matched by their canonical names on the mesh being joined, so
-    an alias the roleset knows brings the same packs as the role itself.
-    Read from the workspace that owns ``cwd``; see :func:`prompt_packs.choose`.
-    Every creation path comes through here (create, spawn, the web form), so
-    a workspace's ``delivery: always`` packs reach each of them unless the
-    request turned them off (``workspace_prompt: false``).
-    """
+def _session_prompt_roles(request: web.Request, plan, *, name: str) -> List[str]:
+    """The roles whose required packs a session gets, matched by their
+    canonical names on the mesh being joined (the loop reads the roleset; the
+    pack files are read later, by :func:`_session_prompt_packs`)."""
     roles = [r for r in (plan.role, *plan.subroles) if r]
     roleset = _plan_roleset(request, plan)
     if roleset is not None:
         roles = [_plan_primary_role(roleset, plan, name),
                  *(roleset.canonical(r) or r for r in plan.subroles)]
+    return roles
+
+
+def _session_prompt_packs(body: dict, roles: List[str], *, cwd: str):
+    """The packs a session is given: the workspace's own prompt, ticked ones
+    and role-required ones.
+
+    An alias the roleset knows brings the same packs as the role itself (see
+    :func:`_session_prompt_roles`). Read from the workspace that owns ``cwd``;
+    see :func:`prompt_packs.choose`. Every creation path comes through here
+    (create, spawn, the web form), so a workspace's ``delivery: always`` packs
+    reach each of them unless the request turned them off
+    (``workspace_prompt: false``). It reads files, so the caller runs it on a
+    worker thread (claunch-0ephi.2).
+    """
     asked = _asked_prompt_packs(body)
     required = prompt_packs.required_for(roles)
     # The daemon's own prompt comes first, for every role, unless the
@@ -15546,8 +15582,9 @@ async def _onboard_and_launch(
         # started without guidance it was promised. One the workspace has not
         # installed goes in as claunch's copy (prompt_packs.pack_copy).
         try:
-            packs, packs_required = _session_prompt_packs(
-                request, body, plan, name=name, cwd=cwd
+            packs, packs_required = await asyncio.to_thread(
+                _session_prompt_packs, body,
+                _session_prompt_roles(request, plan, name=name), cwd=cwd,
             )
             if body.get("prompter_prompts") is not None:
                 raise prompt_packs.PackError("Prompter prompts belong in Opening task; reopen the form")
