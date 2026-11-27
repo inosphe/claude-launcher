@@ -3,7 +3,7 @@
    stylesheet; only the daemon is a fixture.
 
    What happened without this rule: `.th-convo-title` breaks anywhere
-   (`overflow-wrap: anywhere`, `min-width: 0`) while the five action buttons
+   (`overflow-wrap: anywhere`, `min-width: 0`) while the action buttons
    are `white-space: nowrap` items whose minimum size is their whole label.
    In one unwrappable row the title was therefore the only item left to shrink,
    and once the pane's right half was narrower than the meta and the buttons
@@ -14,11 +14,16 @@
      1. the title keeps a readable box (it is not a sliver: width >= 100px and
         its height stays a few lines, not the head's whole height);
      2. nothing in the head is laid out past the pane's right edge;
-     3. the five actions are one group (`.th-convo-acts`), right-aligned at
+     3. the actions are one group (`.th-convo-acts`), right-aligned at
         the head's right end, so they read as the head's top-right controls
         whether they share the title's row or take their own;
      4. at a wide width they stay on the title's row (the group does not
         wrap away from the title while there is room).
+
+   The head's actions, in threads-pane.js order (`acts.append(...)`): close,
+   mute, favorite (claunch-8aw16.12), ask QA, invite guest, child guest,
+   resend. ACTIONS below is that count; a button added to or removed from the
+   head changes it here as well (claunch-8aw16.12.1).
 */
 const assert = require("node:assert/strict");
 const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
@@ -27,6 +32,8 @@ const http = require("node:http");
 const path = require("node:path");
 const { chromium } = require("playwright");
 const { safeListen } = require("./safe_listen.cjs");
+
+const ACTIONS = 7;
 
 const root = path.join(__dirname, "../../src/claude_launcher/web/static");
 const TYPES = { ".js": "application/javascript", ".css": "text/css", ".html": "text/html" };
@@ -116,8 +123,8 @@ async function measure(page, width) {
 
     // Wide: the actions stay beside the title, on its row.
     const wide = await measure(page, 1200);
-    assert.equal(wide.buttonCount, 5, "the head carries its five actions");
-    assert.ok(wide.acts, "the five actions are one group");
+    assert.equal(wide.buttonCount, ACTIONS, `the head carries its ${ACTIONS} actions`);
+    assert.ok(wide.acts, "the actions are one group");
     assert.ok(wide.title.width >= 300, `the title keeps its room: ${wide.title.width}px`);
     assert.equal(wide.buttonRows, 1, "with room, the actions stay on one row");
     assert.ok(Math.abs(wide.acts.top - wide.title.top) < 20,
@@ -136,7 +143,7 @@ async function measure(page, width) {
         `at ${width}px the action group ends inside the pane`);
       assert.ok(Math.abs(m.acts.right - m.pane.right) <= 2,
         `at ${width}px the action group is right-aligned: ${m.acts.right} vs ${m.pane.right}`);
-      assert.equal(m.buttonCount, 5, `at ${width}px all five actions are still there`);
+      assert.equal(m.buttonCount, ACTIONS, `at ${width}px all ${ACTIONS} actions are still there`);
       assert.ok(m.head.height <= 220, `at ${width}px the head is not a column: ${m.head.height}px`);
     }
 
