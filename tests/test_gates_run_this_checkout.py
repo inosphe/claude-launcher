@@ -192,8 +192,7 @@ def test_the_parser_sees_every_gate_field_the_files_spell(field):
         )
 
 
-@pytest.mark.parametrize("wf_file,step,cmd", _gates(), ids=lambda v: str(v)[:40])
-def test_no_gate_command_names_a_bare_executable(wf_file, step, cmd):
+def test_no_gate_command_names_a_bare_executable():
     """Failure mode (1): the gate runs whatever PATH happens to hold.
 
     The command must reach into this checkout by a *relative path to a file
@@ -201,7 +200,21 @@ def test_no_gate_command_names_a_bare_executable(wf_file, step, cmd):
     all fail this, and so does an absolute path into a different checkout --
     the spelling that would pass a prefix check while running someone else's
     tree.
-    """
+
+    Every case runs in one loop and every failing case is reported
+    (claunch-ucp1l: the cases take the same branch and differ only in input)."""
+    cases = list(_gates())
+    assert cases, "no cases collected -- did the source move?"
+    failures = []
+    for wf_file, step, cmd in cases:
+        try:
+            _check_no_gate_command_names_a_bare_executable(wf_file, step, cmd)
+        except AssertionError as exc:
+            failures.append(f"{wf_file}:{step}: {exc}")
+    assert not failures, "\n\n".join(failures)
+
+
+def _check_no_gate_command_names_a_bare_executable(wf_file, step, cmd):
     assert cmd.startswith(NO_SYNC), (
         f"{wf_file}:{step} must reach this checkout with '{NO_SYNC}...'; got {cmd!r}"
     )

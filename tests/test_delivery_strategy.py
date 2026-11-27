@@ -270,11 +270,25 @@ def test_the_notice_config_is_read_live_from_the_config_file():
 # --------------------------------------------------------------------- #
 # the notice kind table
 # --------------------------------------------------------------------- #
-@pytest.mark.parametrize("prefix,kind,module", ds.NOTICE_KINDS)
-def test_each_table_header_is_still_written_by_its_sender(prefix, kind, module):
+def test_each_table_header_is_still_written_by_its_sender():
     """A reworded header would leave its notices ``unclassified`` and its
     configured strategy unread, silently -- so the table is held against the
-    sender's source."""
+    sender's source.
+
+    Every case runs in one loop and every failing case is reported
+    (claunch-ucp1l: the cases take the same branch and differ only in input)."""
+    cases = list(ds.NOTICE_KINDS)
+    assert cases, "no cases collected -- did the source move?"
+    failures = []
+    for prefix, kind, module in cases:
+        try:
+            _check_each_table_header_is_still_written_by_its_sender(prefix, kind, module)
+        except AssertionError as exc:
+            failures.append(f"{prefix!r}: {exc}")
+    assert not failures, "\n\n".join(failures)
+
+
+def _check_each_table_header_is_still_written_by_its_sender(prefix, kind, module):
     text = (SRC / module).read_text(encoding="utf-8")
     assert prefix in text, f"{module} no longer writes {prefix!r} ({kind})"
 
