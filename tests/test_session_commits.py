@@ -170,6 +170,48 @@ def test_a_directory_that_is_no_repository_answers_empty_rather_than_raising(
     assert session_commits.for_session(None, "s1") == []
 
 
+@pytest.fixture
+def fresh_sessions(monkeypatch):
+    """Each test starts with an empty per-session snapshot; the module keeps
+    it across calls on purpose (one walk per session per refs state)."""
+    monkeypatch.setattr(session_commits, "_session_snaps", {})
+
+
+def test_for_session_reuses_one_walk_until_the_refs_move(
+    repo, fresh_sessions, monkeypatch
+):
+    """The detail panel polls ``/api/sessions/<name>/meta`` every two seconds,
+    and this walk over every ref was ~440ms of that poll (s7468). The refs are
+    the change signal: a new commit moves one and must be seen at once."""
+    commit(repo, "feat: one", session="s1")
+    walks = []
+    real = session_commits._git
+
+    def counting(cwd, *args, **kw):
+        if args and args[0] == "log":
+            walks.append(args)
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(session_commits, "_git", counting)
+    first = session_commits.for_session(repo, "s1")
+    session_commits.for_session(repo, "s1")
+    session_commits.for_session(repo, "s1")
+    assert len(walks) == 1
+    assert first
+    newer = commit(repo, "feat: two", session="s1")
+    assert session_commits.for_session(repo, "s1")[0]["short"] == newer
+    assert len(walks) == 2
+
+
+def test_for_session_hands_out_a_copy_not_its_snapshot(repo, fresh_sessions):
+    """A caller that edits a row must not edit the cached answer the next
+    poll reads."""
+    commit(repo, "feat: one", session="s1")
+    rows = session_commits.for_session(repo, "s1")
+    rows[0]["subject"] = "tampered"
+    assert session_commits.for_session(repo, "s1")[0]["subject"] != "tampered"
+
+
 def test_summary_is_the_shape_the_panel_reads(repo):
     commit(repo, "feat: one", session="s1", worktree="s1-thing")
     newest = commit(repo, "feat: two", session="s1", worktree="s1-thing")
