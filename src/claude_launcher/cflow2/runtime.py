@@ -10322,10 +10322,15 @@ def parent_ask_how(view: Dict[str, Any], *, parent: str, scope: str,
     a caller can pass the existing sentence straight through.
 
     ``scope`` is the child run's scope, which is the value ``flow_approve``
-    takes as ``scope=``. A reader that has no parent name passes ``parent=""``;
-    the routed branch then never fires, which is what a run without a parent
-    wants.
+    takes as ``scope=``. A reader that has no parent name passes ``parent=""``,
+    and that returns ``otherwise`` for *both* doors: the routed branch needs a
+    name to compare, and ``approve`` refuses a caller whose ``gate_authority``
+    is empty (``only the driving session's parent (none) answers it``), so a
+    sentence built without one would point at a door the engine shuts
+    (claunch-az237.21 peer review, 9ba2d121b).
     """
+    if not parent:
+        return otherwise
     aid = str(view.get("ask") or "")
     iid = view.get("instance")
     names = [str(o.get("name") if isinstance(o, dict) else o)
@@ -10342,7 +10347,7 @@ def parent_ask_how(view: Dict[str, Any], *, parent: str, scope: str,
         take = "|".join(allow) if allow else "|".join(names)
         tail = (f"an option outside {', '.join(allow)} is refused and stays with the person"
                 if allow else "a person may still answer it")
-        return (f"you ({parent or 'this run parent'}) may answer it: "
+        return (f"you ({parent}) may answer it: "
                 f"flow_approve(node={iid!r}, option=<{take}>, scope={scope!r}, reason=...); "
                 f"{tail}")
     return otherwise

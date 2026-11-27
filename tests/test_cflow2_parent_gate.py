@@ -1544,3 +1544,44 @@ def test_the_child_gate_block_leaves_a_person_only_ask_a_persons(tmp_path):
     block = same[0]["block"]
     assert "waiting on a person: ask:" in block
     assert "waiting on you (parent may answer)" not in block
+
+
+def test_parent_ask_how_without_a_parent_name_keeps_the_person_sentence():
+    """Both doors need the parent's name: the routed branch compares it, and
+    ``approve`` refuses a caller whose ``gate_authority`` is empty. A sentence
+    built without one would point at a door the engine shuts -- the regression
+    9ba2d121b had (peer review of claunch-az237.21)."""
+    view = {"ask": "ask2-x", "instance": "i@1", "resolution": runtime.RES_HUMAN,
+            "options": [{"name": "end"}, {"name": "hold"}],
+            "delegate": {"allow": ["end"]}, "names_parent": True, "asked": []}
+    assert runtime.parent_ask_how(view, parent="", scope="w1",
+                                  otherwise="PERSON") == "PERSON"
+    # with a name it does build the parent sentence
+    how = runtime.parent_ask_how(view, parent="boss", scope="w1", otherwise="PERSON")
+    assert "flow_approve(node='i@1'" in how and "boss" in how
+
+
+def test_flow_gates_keeps_a_persons_sentence_when_the_run_has_no_parent(tmp_path,
+                                                                       monkeypatch):
+    """A run whose ``driver_parent`` is empty: the ask names the parent in its
+    definition, but there is no parent edge to answer through, so the parent
+    gets the person's sentence -- not a ``flow_approve`` the engine refuses."""
+    d = AskDrv(tmp_path, parent="")
+    assert d.resolution() == runtime.RES_HUMAN
+    row = _gates(tmp_path, monkeypatch, d)["children"][0]
+    ask = row["asks"][0]
+    assert "a person decides" in ask["how"]
+    assert "flow_approve" not in ask["how"] and "flow_answer" not in ask["how"]
+
+
+def test_flow_gates_keeps_a_persons_sentence_for_a_stale_parent_edge(tmp_path,
+                                                                    monkeypatch):
+    """The run's ``driver_parent`` says ``boss`` but the reader is another
+    session (a reparent just landed, or a stale edge): the engine would refuse
+    that caller, so it gets the payload's own sentence, not a parent call."""
+    d = AskDrv(tmp_path)
+    d.route_to_parent()
+    assert d.resolution() == runtime.RES_ASKED
+    row = _gates(tmp_path, monkeypatch, d, session="s7435")["children"][0]
+    ask = row["asks"][0]
+    assert "flow_approve" not in ask["how"] and "flow_answer" not in ask["how"]
