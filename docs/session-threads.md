@@ -612,6 +612,7 @@ embed와 **같은 저장소·같은 렌더러**를 쓰고, 참조 형식만 넓�
 | 클릭 | 주소 하나가 일을 한다: `#/s/<session>?pane=plan&item=<item-id>`. `app.js` `openSessionPane`이 `planNoticeOpen`으로 넘기고, 캔버스 창이 떠 있으면 그 창의 plan 패널이, 아니면 세션 페이지의 plan 패널이 그 항목으로 `scrollIntoView`하고 1800ms 동안 `.plan-item-hit` 테두리를 켠다 |
 | 없는 항목 | 카드 쪽은 `missing` 카드(제목 없이 세션만)를 그리고 링크는 살아 있다. 받는 쪽은 패널에 「계획에서 그 항목을 찾지 못했습니다: <id>」를 `role="status"`로 띄운다 — 조용한 무시는 링크가 깨진 것과 구별되지 않는다 |
 | 마운트 전 요청 | 주소는 패널이 마운트되기 전에 읽힌다. `PlanPane.focus(session, id)`가 그 요청을 들고 있다가 그 세션 패널의 첫 오픈에서 적용한다 |
+| 다른 데몬 | 다른 데몬의 세션을 가리키는 참조는 이 데몬의 plan store에 그 세션이 없으므로 `missing` 카드가 되고, 링크는 이 데몬의 로컬 주소(`#/s/<session>?pane=plan&item=…`)로 간다 — 그 세션이 이 데몬에 없으면 페이지가 열리지 않는다(메시지 카드의 `remote` 같은 원격 해석은 plan 항목에 없다) |
 | 거절 | `plan:` 뒤가 `<session>/<item-id>` 꼴이 아니면(빈 세션·빈 item·슬래시가 더 있는 item) 400이다 |
 
 
