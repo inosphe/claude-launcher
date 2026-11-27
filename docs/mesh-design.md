@@ -1138,7 +1138,14 @@ writes nothing. `performance` is every type immediate with `ack` as
 300s on the mesh, and `cflow_watch` → `attach`, `cflow2_renudge` and
 `session_reminder` → `immediate` with backoff 600→1200→2400→3000s
 (`delivery_strategy.ECO_BACKOFF`, the one definition of those numbers);
-`session_resume` and `window_release` stay immediate. The tables are
+`session_resume` and `window_release` stay immediate. For `cflow2_renudge`
+the first wait is `cflow2_renudge_interval` (600 s by default, the same as
+the backoff `base`) and each later step is `min(base * factor**step, max)`
+(`Cflow2Clock._renudge_wait_seconds`). The step each wait has reached is
+kept in `cflow2_renudge.json` under the daemon directory
+(`cflow2_clock.RENUDGE_STORE`, claunch-trh9f.5), so a daemon restart
+resumes the sequence instead of starting it again at 600 s; records older
+than seven days are dropped when the file is read. The tables are
 `MESH_PRESETS` / `NOTICE_PRESETS` in `daemon/delivery_strategy.py`. An apply
 is an ordinary recorded change, so `--revert` undoes it. Which preset a
 block equals is compared per type/kind by the entry it resolves to and

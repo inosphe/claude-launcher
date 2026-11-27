@@ -74,6 +74,9 @@ nodes:
 
   answered:
     title: 사용자의 답 대기와 기록
+    # 상시 수신 대기 작업이다 — 데몬은 이 작업 때문에 재 nudge·session reminder를
+    # 보내지 않는다. 대기는 타이머가 끝낸다(claunch-trh9f.5.1).
+    standby: true
     prompt: |
       요청 ${result.pick.value.key} 에 대한 사용자의 답, 또는 요청 철회를 기다린다. 오면
       답대로 기록하고 이 작업을 보고한다. 사건이 없으면 턴을 끝내고 기다린다 — 1800초

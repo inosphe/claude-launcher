@@ -1078,10 +1078,15 @@ def reminder_block(payload: dict, interval: float) -> str:
 
 def _waits_on_driver(payload: dict) -> bool:
     """A v2 run's "the agent is the one who can move it": the cflow2
-    clock's own rule, so the two clocks cannot disagree about it."""
+    clock's own rule, so the two clocks cannot disagree about it.
+
+    A ``standby`` task (a standing intake loop such as the coordinator's
+    ``coordinate``) waits for events, not for its driver: the reminder leaves
+    it out the same way the cflow2 re-nudge does (claunch-trh9f.5.1), so a
+    run whose only wait is a standby task gets no session reminder."""
     from . import cflow2_clock
 
-    return cflow2_clock._waits_on_driver(payload)
+    return cflow2_clock._waits_on_driver(payload, standby=False)
 
 
 def _driver_delegations(payload: dict) -> list:

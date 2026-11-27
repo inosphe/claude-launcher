@@ -257,6 +257,9 @@ nodes:
 
   woke:
     title: 깨어날 사건 대기
+    # 상시 수신 대기 작업이다 — 데몬은 이 작업 때문에 재 nudge·session reminder를
+    # 보내지 않는다. 대기는 타이머가 끝낸다(claunch-trh9f.5.1).
+    standby: true
     prompt: |
       다음 사건을 기다린다: 워커의 메시 보고, 사용자의 지시, 또는 범위가 풀렸다는
       `[claunch milestone]` 줄(결정 대기·hold 해제 때 데몬이 보낸다)이 이 터미널에 오면
@@ -353,6 +356,9 @@ nodes:
 
   land-woke:
     title: 반영 사건 대기
+    # 상시 수신 대기 작업이다 — 데몬은 이 작업 때문에 재 nudge·session reminder를
+    # 보내지 않는다. 대기는 타이머가 끝낸다(claunch-trh9f.5.1).
+    standby: true
     prompt: |
       반영을 기다린다: 사람이 Fleet 창에서 승인했다는 `[claunch fleet]` 줄, 문제 있음으로
       후속 범위가 생겼다는 줄, PR 을 병합했다는 말, 또는
