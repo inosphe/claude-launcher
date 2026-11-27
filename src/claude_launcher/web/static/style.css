@@ -4749,6 +4749,26 @@ body.split-float #term-wf {
   flex: 1 1 0; min-height: 0; display: flex; flex-direction: column;
   overflow: hidden;
 }
+/* A window a click opened (app.js transientFloatWin, claunch-az237.22): the
+   bead page and the report page. Its head carries the target's name, 확대
+   and the way out; the body scrolls, because the page in it is long. */
+.transient-float .float-win-title {
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; color: #e6edf3; font-size: 12.5px; font-weight: 600;
+}
+.float-win-expand {
+  flex: none; padding: 0 6px; border: 1px solid #30363d; border-radius: 8px;
+  color: #9da5b0; font-size: 11px; line-height: 18px; text-decoration: none;
+}
+.float-win-expand:hover { border-color: #58a6ff; color: #58a6ff; }
+.transient-float-body { overflow: auto; overscroll-behavior: contain; }
+.transient-float-body > .beads-detail { border-left: 0; padding: 0 12px 12px; }
+/* The report page fills the window; it is its own document, so it scrolls
+   itself and the window only has to give it the height. */
+.transient-float-frame {
+  flex: 1 1 0; width: 100%; min-height: 0; border: 0; background: #0d1117;
+}
+.transient-float-body.has-frame { overflow: hidden; padding: 0; }
 .float-win-body > #terminal { flex: 1 1 0; min-height: 0; }
 /* The head drags the window; its own controls are presses, not a drag. */
 .float-win .split-frame-head,
@@ -5329,6 +5349,23 @@ body.split-float #term-wf {
    design. */
 .sess-beads .sess-reports { padding: 8px 9px 4px; }
 .sess-beads .sess-report { padding: 5px; margin: 0 -3px; }
+/* A report row inside a floating window is a press, not a link (app.js
+   sessReportRow): same row, same type, the browser's button skin removed. */
+button.sess-report {
+  width: 100%; background: transparent; border: 0; text-align: left;
+  font: inherit; color: inherit; cursor: pointer;
+}
+/* The Beads panel's two tabs (claunch-az237.22) — the conversation pane's
+   tab row read at the rail's density: same weights, tighter boxes. */
+.sess-beads-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 10px; }
+.sess-beads-tab {
+  cursor: pointer; border: 1px solid #30363d; background: #1b1e24;
+  color: #9da5b0; border-radius: 6px; padding: 4px 10px; font-size: 12px;
+}
+.sess-beads-tab:hover { border-color: #4d5566; color: #d8dbe0; }
+.sess-beads-tab.on {
+  background: #172947; border-color: #58a6ff; color: #cfe2ff; cursor: default;
+}
 /* The opening task: the operator's own words, so they are drawn as they
    were typed — wrapped, never reflowed, and never truncated with an
    ellipsis, which would hide the end of a sentence that is instructions.

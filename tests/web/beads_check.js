@@ -55,6 +55,7 @@ function node(tag) {
     value: "", disabled: false, placeholder: "", title: "", href: "", type: "",
     appendChild(c) { this.kids.push(c); return c; },
     addEventListener(k, fn) { (this.handlers[k] ||= []).push(fn); },
+    fire(k, ev) { for (const fn of this.handlers[k] || []) fn(ev || {}); },
     get textContent() { return this.text; },
     set textContent(v) { this.text = String(v); },
     get className() { return [...this.classes].join(" "); },
@@ -98,6 +99,12 @@ function setBoards(b) { beadsCache = b; }
 const gone = [];
 function go(h) { gone.push(h); }
 function stopBeadsPoll() {}
+/* A floating report row asks for a window instead of navigating
+   (claunch-az237.22). The window itself is floatpane_check's, so here the
+   call and its two arguments are the whole subject. */
+const floatCalls = [];
+function openReportFloat(src, label) { floatCalls.push([src, label]); return null; }
+let panesClosed = 0;
 async function api() { return { ok: true, json: async () => ({}) }; }
 function refreshSession() {}
 /* The page's base path. Real in app.js (derived from location.pathname);
@@ -122,7 +129,7 @@ new Function(
   + slice("localStamp") + slice("sessBeads") + slice("sessBeadsCreate")
   + slice("sessBeadsCreateForm") + slice("sessBeadsFiledNote")
   + slice("url")
-  + slice("sessReports") + slice("sessReportRow")
+  + slice("reportLabel") + slice("sessReports") + slice("sessReportRow")
   + slice("fmtReportSize") + slice("reportWhen")
   + slice("beadsHierarchy") + slice("beadsRelationBlock")
   + slice("beadsHierarchyBlock") + slice("countFamily") + slice("beadsListingFamily")
@@ -137,6 +144,9 @@ Object.assign(exports, {
   filter: beadsFilterIssues, sort: beadsSortIssues, row: beadsIssueRow,
   rail: sessBeads, reports: sessReports, pane: beadsDetailPane,
   tabs: beadsPageTabs, filedNote: sessBeadsFiledNote, setDetail, setFocus, setSection, setBoards, gone, setBase,
+  floats: () => floatCalls.slice(),
+  closed: () => panesClosed,
+  closePane: () => { panesClosed += 1; },
 });`)(ctx, document, el);
 
 let failures = 0;
@@ -551,6 +561,66 @@ check("the rail gets the same readable size",
       railBox.find("sess-report-bits")[0].text.includes("19 KB"), true);
 check("and its sentence is the one for a page that already names the session",
       railBox.find("sess-reports-what")[0].text.includes("this session left"), true);
+
+/* ---- a row inside a floating window (claunch-az237.22) ------------------
+   The same block, one branch further: the reader is standing in a window, so
+   a report opens in another one over it rather than leaving the session for
+   a tab. The row is a press, and what it asks for is the same page and label
+   the docked row links to. */
+const floatBox = ctx.reports(ROWS, { float: true });
+const floatRows = floatBox.find("sess-report-link");
+check("floating, every row is a button",
+      floatRows.map((r) => [r.tag, r.type]),
+      [["button", "button"], ["button", "button"]]);
+check("...with no navigation of its own to fire twice",
+      floatRows.map((r) => [r.href || "", r.target || ""]),
+      [["", ""], ["", ""]]);
+check("...and it keeps the docked row's look",
+      floatRows.every((r) => r.classes.has("sess-report")), true);
+floatRows[0].fire("click");
+check("a press asks for that page, labelled the way the row reads",
+      ctx.floats(), [[ROWS[0].url, "claunch-j31"]]);
+floatRows[1].fire("click");
+check("...each row names its own page",
+      ctx.floats().map((c) => c[0]), [ROWS[0].url, ROWS[1].url]);
+check("docked rows stay anchors, so the same block still leaves for a tab",
+      ctx.reports(ROWS).find("sess-report-link").map((r) => r.tag), ["a", "a"]);
+
+/* ---- the pane inside a click's window (claunch-az237.22) ----------------
+   The same component, drawn from the payload the window fetched instead of
+   the page's globals. `embed` drops the blocks that read those globals: a
+   window asked for issue X must not answer about whichever issue the board
+   tab happens to have open. */
+ctx.setDetail({ issue: { id: "page-issue", title: "page", comments: [] },
+                workspaces: [{ name: "w", root: "/r" }], workspace: "w" });
+const pagePane = ctx.pane();
+check("the page's pane draws the workspace, the start form and the family",
+      [pagePane.find("beads-detail-ws").length > 0,
+       pagePane.find("beads-detail-start").length > 0], [true, true]);
+const DETAIL = { issue: { id: "claunch-j31", title: "the round",
+                          description: "the issue's own words", comments: [] },
+                 reports: ROWS, root: "/r", board: "b" };
+const embedded = ctx.pane("claunch-j31", DETAIL, { embed: true, onClose: ctx.closePane });
+check("the window's pane drops the blocks that read the page's globals",
+      [embedded.find("beads-detail-ws").length, embedded.find("beads-detail-start").length,
+       embedded.find("beads-detail-rel").length, embedded.find("beads-related").length],
+      [0, 0, 0, 0]);
+check("...and draws what the issue itself says",
+      [embedded.find("beads-detail-title")[0].text,
+       embedded.find("beads-desc").length > 0],
+      ["the round", true]);
+check("its close button is the window's way out, not the page's route",
+      !!embedded.find("sess-close")[0], true);
+const before = ctx.closed();
+embedded.find("sess-close")[0].fire("click");
+check("...which calls the caller's onClose", ctx.closed() - before, 1);
+const beforeFloats = ctx.floats().length;
+const embeddedReports = embedded.find("sess-report-link");
+check("the window's own report rows open windows too (same branch, one level in)",
+      embeddedReports.map((r) => r.tag), ["button", "button"]);
+embeddedReports[0].fire("click");
+check("...and they carry the window's payload, not the page's",
+      ctx.floats().length - beforeFloats, 1);
 
 if (failures) process.exit(1);
 console.log("beads_check ok");

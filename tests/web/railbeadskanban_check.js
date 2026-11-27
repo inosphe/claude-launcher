@@ -57,6 +57,12 @@ function slice(name) {
 /* A `const` from app.js -- one line, or an object literal over several -- so
    the marks this panel draws are the app's own table and not a copy retyped
    here. */
+function lineOf(text) {
+  const at = src.indexOf(text);
+  if (at < 0) throw new Error("missing line " + text);
+  return src.slice(at, src.indexOf("\n", at) + 1);
+}
+
 function constBlock(name) {
   const start = src.indexOf(`const ${name} = `);
   if (start < 0) throw new Error("missing const " + name);
@@ -77,8 +83,10 @@ function constBlock(name) {
 function node(tag) {
   const n = {
     tag, children: [], text: "", classes: new Set(), handlers: {}, dataset: {},
-    style: {}, title: "", href: "", type: "",
+    attrs: {}, style: {}, title: "", href: "", type: "",
     appendChild(c) { this.children.push(c); return c; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] == null ? null : this.attrs[k]; },
     addEventListener(k, fn) { (this.handlers[k] ||= []).push(fn); },
     fire(k, ev) { for (const fn of this.handlers[k] || []) fn(ev || {}); },
     get textContent() { return this.text; },
@@ -102,7 +110,10 @@ function node(tag) {
   };
   return n;
 }
-const document = { createElement: (t) => node(t) };
+// The page's own class the tab reads (app.js beadsPanelFloats): the panel is
+// a window exactly while the details panel floats.
+const pageBody = node("body");
+const document = { createElement: (t) => node(t), body: pageBody };
 function el(tag, cls, text) {
   const n = node(tag);
   if (cls) n.className = cls;
@@ -120,8 +131,19 @@ let beadsWorkspace = "";
 const went = [];
 function go(h) { went.push(h); }
 function stopBeadsPoll() {}
+let refreshed = 0;
+function refreshSession() { refreshed++; }
 const created = [];
 function sessBeadsCreate(name, hasIssue) { created.push([name, hasIssue]); return el("div", "sess-beads-create"); }
+/* The panel's reports tab draws the same sessReports block the Details
+   section does; its rows are beads_reportfloat_check's and beads_check's to
+   pin, so here it only has to be a node the tab can hand back. */
+function sessReports(list, opts) {
+  const box = el("div", "sess-reports");
+  box.dataset.n = String((list || []).length);
+  box.dataset.float = opts && opts.float ? "1" : "";
+  return box;
+}
 `;
 
 const ctx = {};
@@ -131,6 +153,9 @@ new Function(
   + "const BEADS_STATUSES = " + JSON.stringify(["open", "in_ready", "in_progress", "in_review", "blocked", "closed"]) + ";\n"
   + "const BEADS_ACTIVE = new Set([\"open\", \"in_ready\", \"in_progress\", \"in_review\", \"blocked\"]);\n"
   + constBlock("RAIL_COMMIT_MARKS")
+  + lineOf("const SESS_BEADS_TABS = new Map();")
+  + slice("sessBeadsTabOf") + slice("setSessBeadsTab")
+  + slice("beadsPanelFloats")
   + slice("beadsPriBadge") + slice("beadsCard")
   + slice("beadsBoardWhere") + slice("sessBeadsBoardLine")
   + slice("localStamp") + slice("sessBeadsPanel") + slice("sessBeadsLane")
@@ -140,6 +165,10 @@ new Function(
 Object.assign(exports, {
   panel: sessBeadsPanel, lane: sessBeadsLane, created, went,
   session: () => beadsSession,
+  tabOf: sessBeadsTabOf, setTab: setSessBeadsTab,
+  refreshed: () => refreshed,
+  setFloat: (on) => { on ? document.body.classList.add("detail-float")
+                         : document.body.classList.remove("detail-float"); },
 });`)(ctx, document, el);
 
 let failures = 0;
@@ -322,6 +351,57 @@ const WIND = {
 };
 check("a session being wound down still says so here",
       ctx.panel(WIND).find("wf-warning").map((n) => /winding down since 2026-09-02 16:00:00/.test(n.text)),
+      [true]);
+
+/* ---- the panel's two tabs (claunch-az237.22) ---------------------------
+   The issues and the pages its rounds wrote are the two things this panel is
+   opened for; a reader who came for a write-up should not have to scroll the
+   board to find the one row of it. */
+const WITHREPORTS = {
+  session: { name: "s9", status: "running" },
+  beads: {
+    issue: "b2", issues: [issue("b1", "open")],
+    reports: [
+      { url: "/api/sessions/s9/reports/r1.html", session: "s9", issue: "b1", size: 9000,
+        at: "2026-11-27T00:00:00Z", name: null },
+      { url: "/api/sessions/s9/reports/r2.html", session: "s9", issue: "b1", size: 1200,
+        at: "2026-11-27T01:00:00Z", name: "design" },
+    ],
+  },
+};
+let tabBox = ctx.panel(WITHREPORTS);
+check("the panel heads its two tabs with what is in each",
+      tabBox.find("sess-beads-tab").map((n) => n.text),
+      ["Beads (1)", "Reports (2)"]);
+check("the issues are the tab it opens on, and the only one marked",
+      tabBox.find("sess-beads-tab").map((n) => n.classes.has("on")),
+      [true, false]);
+check("...so the lanes are drawn; the reports are not",
+      [tabBox.find("sess-beads-lane").length > 0, tabBox.find("sess-reports").length],
+      [true, 0]);
+const reportsTab = tabBox.find("sess-beads-tab")[1];
+reportsTab.fire("click");
+check("a press on Reports remembers the choice and redraws now",
+      [ctx.tabOf("s9"), ctx.refreshed()], ["reports", 1]);
+tabBox = ctx.panel(WITHREPORTS);
+check("...and the panel comes back on the reports, with the issues gone",
+      [tabBox.find("sess-reports").length, tabBox.find("sess-beads-lane").length],
+      [1, 0]);
+check("docked, its rows leave for a tab (no float on the block)",
+      tabBox.find("sess-reports")[0].dataset.float, "");
+ctx.setFloat(true);
+tabBox = ctx.panel(WITHREPORTS);
+check("floating, the same rows embed their page in a window instead",
+      tabBox.find("sess-reports")[0].dataset.float, "1");
+ctx.setFloat(false);
+const NOREPORTS = {
+  session: { name: "s8", status: "running" },
+  beads: { issue: null, issues: [issue("b7", "open")], reports: [] },
+};
+ctx.setTab("s8", "reports");
+check("a session with no page yet says so instead of drawing an empty list",
+      [/has not left a round report/.test(
+        ctx.panel(NOREPORTS).find("wf-note").map((n) => n.text).join(" "))],
       [true]);
 
 if (failures) process.exit(1);

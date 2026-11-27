@@ -82,6 +82,15 @@ globalThis.TalkPane = { setMode: (m) => talkModes.push(m), unmount() {} };
 /* ---- stub DOM ---------------------------------------------------------- */
 const MAIN_BOX = { width: 900, height: 620, top: 40, left: 260, right: 1160, bottom: 660 };
 
+/* `el` in this sandbox writes className, the markup fixture writes classList;
+   either spelling is the same node's classes for the checks below. */
+function hasClass(x, cls) {
+  if (!x) return false;
+  if (x.classList && x.classList.contains(cls)) return true;
+  const name = typeof x.className === "string" ? x.className : "";
+  return name.split(/\s+/).includes(cls);
+}
+
 function node(tag) {
   const n = {
     tag, attrs: {}, kids: [], text: "", classes: new Set(), handlers: {},
@@ -109,6 +118,20 @@ function node(tag) {
     remove: (...cs) => cs.forEach((c) => n.classes.delete(c)),
     toggle: (c, on) => (on ? n.classes.add(c) : n.classes.delete(c)),
     contains: (c) => n.classes.has(c),
+  };
+  // Just enough of a selector engine for the one lookup the page makes
+  // (a transient window's body): a single class name.
+  n.querySelector = (sel) => {
+    const cls = String(sel || "").replace(/^\./, "");
+    if (!cls || cls.includes(" ")) return null;
+    let hit = null;
+    const walk = (x) => {
+      if (hit || !x) return;
+      if (hasClass(x, cls)) { hit = x; return; }
+      for (const k of x.kids || []) walk(k);
+    };
+    for (const k of n.kids || []) walk(k);
+    return hit;
   };
   return n;
 }
@@ -165,6 +188,19 @@ globalThis.ThreadsPane = { focus(session, tid) { focusCalls.push([session, tid])
 const focusCalls = [];
 let openedSession = "";
 function openSession(name) { openedSession = name; }
+// The two windows a click opens (claunch-az237.22): the bead page is read
+// through api() and drawn with the page's own pane, so both are recorded here
+// and the checks below read what the window asked for.
+const beadApi = [];
+const api = async (path) => {
+  beadApi.push(path);
+  return { ok: true, json: async () => ({ issue: { id: "b1", title: "one" } }) };
+};
+const beadPanes = [];
+function beadsDetailPane(id, detail, opts) {
+  beadPanes.push([id, detail, opts]);
+  return el("div", "beads-detail");
+}
 `;
 const expose = `
 Object.assign(exports, {
@@ -180,6 +216,9 @@ Object.assign(exports, {
   // backticks in this comment: the block it sits in is a template literal.)
   floatFrontWanted: () => floatFrontWanted,
   openSessionWindow, closeSessionWindow, openSplit, closeSplitKind, closeSplit,
+  openBeadFloat, openReportFloat, dropTransientFloat, closeTransientFloats,
+  transientFloatKeys, followBeadLinkInFloat,
+  beadApi: () => beadApi.slice(), beadPanes: () => beadPanes.slice(),
   paneFor, paneKinds, splitPanes, pool: FloatPool,
   resizeObservers, paintFloatTop,
   floatPanes: () => [...splitPanes.keys()],
@@ -253,6 +292,11 @@ function build(o = {}) {
     sliceFn("setPaneMode") +
     sliceTo("/* ---- floating windows (claunch-xkw8o, claunch-arhf5) ----",
             "/* ------------------------------------------------------------------ */\n/* the rail's width") +
+    // The two windows a click opens (claunch-az237.22) live in the beads
+    // section, after the rail's drawing; their machinery is the canvas's, so
+    // it is measured here with the rest of it.
+    sliceFn("beadsPanelFloats") +
+    sliceTo("const BEAD_FLOAT = ", "/* The panel's one write") +
     expose
   )(ctx, (id) => nodes[id], { body }, "/", storage,
     { matches: !!o.narrow }, () => calls.refits++,
@@ -1232,5 +1276,116 @@ check("...moved, not rebuilt, and put back where it was",
                             { width: 400, height: 300 }, 0).w);
 }
 
-if (failures) { console.log(`${failures} check(s) failed`); process.exit(1); }
-console.log("all floating-mode checks passed");
+/* --- the windows a click opens (claunch-az237.22) ------------------------
+   The beads panel floats with the details panel. A card pressed there opens
+   the bead page in a window of its own, and a report row embeds its page in
+   one; 확대 is the page's own tab. They are windows of this machinery — the
+   same frame, head, grip, z band and budget — but no session-head button
+   opens them, so their keys are per-target and their boxes are not stored. */
+function findIn(n, cls) {
+  const out = [];
+  const walk = (x) => {
+    if (!x) return;
+    if (hasClass(x, cls)) out.push(x);
+    for (const k of x.kids || []) walk(k);
+  };
+  walk(n);
+  return out;
+}
+
+(async () => {
+  const w = build({});
+  w.body.classList.add("detail-float");
+  const src = "/api/sessions/s1/reports/r1.html";
+  const host = w.ctx.openReportFloat(src, "s1");
+  check("a report opens a window of its own",
+        host && host.dataset.kind === "report:" + src, host && host.dataset.kind);
+  check("...it is on the canvas, not hidden",
+        !host.classList.contains("hidden")
+          && (host.parentNode === w.nodes.main), host.parentNode && host.parentNode.tag);
+  const grow = findIn(host, "float-win-expand")[0];
+  check("...its 확대 is the page's own tab",
+        !!grow && grow.href === src && grow.target === "_blank",
+        grow && [grow.href, grow.target]);
+  const frame = findIn(host, "transient-float-frame")[0];
+  check("...and the page is embedded in the body",
+        !!frame && frame.src === src, frame && frame.src);
+  const again = w.ctx.openReportFloat(src, "s1");
+  check("the same report pressed twice is the same window",
+        again === host && w.ctx.transientFloatKeys().length === 1,
+        w.ctx.transientFloatKeys());
+
+  await w.ctx.openBeadFloat("b1");
+  check("a bead opens a window named for it",
+        w.ctx.transientFloatKeys().includes("bead:b1"),
+        w.ctx.transientFloatKeys());
+  const beadWin = w.ctx.pool.node("bead:b1");
+  const beadGrow = findIn(beadWin, "float-win-expand")[0];
+  check("...whose 확대 is the bead page, taken in this tab (the user asked to "
+        + "be moved there, not sent to a second one)",
+        !!beadGrow && beadGrow.href === "#/beads/b1"
+          && !beadGrow.target, beadGrow && [beadGrow.href, beadGrow.target]);
+  beadGrow.fire("click");
+  check("...and the window goes with the route it opened",
+        !w.ctx.transientFloatKeys().includes("bead:b1"),
+        w.ctx.transientFloatKeys());
+  check("...read by id and drawn with the page's own pane, embedded",
+        w.ctx.beadApi().join(",") === "/api/beads/b1"
+          && w.ctx.beadPanes().length === 1
+          && w.ctx.beadPanes()[0][0] === "b1"
+          && w.ctx.beadPanes()[0][2] && w.ctx.beadPanes()[0][2].embed === true,
+        { api: w.ctx.beadApi(), panes: w.ctx.beadPanes().map((p) => [p[0], p[2]]) });
+  check("its body is the bead pane, not the page's own node",
+        findIn(beadWin, "beads-detail").length === 1,
+        findIn(beadWin, "beads-detail").length);
+
+  // The layout store is not written: a key that never repeats would leave an
+  // entry per issue behind for a window nobody opens twice. Read the STORED
+  // document, right after the transient write: sessLayoutFor rebuilds
+  // `floats` from FLOAT_PANE_KINDS, so anything asserted on its output is
+  // true with the guard or without it (the reviewer's catch, claunch-az237.22).
+  w.ctx.writeWinBox(beadWin, w.ctx.winBox("s15", "bead:b1"));
+  const stored = JSON.parse(w.store.get("claunch_sesslayout:/") || "{}");
+  const storedFloats = (stored.s15 && stored.s15.floats) || {};
+  check("a click's window is not remembered between visits",
+        Object.keys(storedFloats).every((k) => !k.startsWith("bead:")
+          && !k.startsWith("report:")), Object.keys(storedFloats));
+  // ...and the same write for a PANE window does land, so the check above is
+  // about the transient keys and not about writeWinBox being inert here.
+  w.ctx.openSplit("s15", "run", { win: true });
+  const runHost = w.ctx.pool.node("run");
+  check("a pane opened for the comparison has a window", !!runHost);
+  if (runHost) {
+    w.ctx.writeWinBox(runHost, w.ctx.winBox("s15", "run"));
+    const after = JSON.parse(w.store.get("claunch_sesslayout:/") || "{}");
+    check("...while a pane's own box still is",
+          !!(after.s15 && after.s15.floats && after.s15.floats.run),
+          after.s15 && after.s15.floats && Object.keys(after.s15.floats));
+  }
+
+  // The click stands aside when the panel is docked, and for modifier presses.
+  const link = { getAttribute: () => "#/beads/b9" };
+  const ev = { target: { closest: () => link }, preventDefault() { ev.stopped = true; } };
+  w.body.classList.remove("detail-float");
+  check("docked, a bead link keeps its navigation",
+        w.ctx.followBeadLinkInFloat(ev) === false && !ev.stopped
+          && !w.ctx.transientFloatKeys().includes("bead:b9"));
+  w.body.classList.add("detail-float");
+  const ev2 = { target: { closest: () => link }, preventDefault() { ev2.stopped = true; } };
+  check("floating, it opens the page in a window instead",
+        w.ctx.followBeadLinkInFloat(ev2) === true && ev2.stopped === true
+          && w.ctx.transientFloatKeys().includes("bead:b9"),
+        w.ctx.transientFloatKeys());
+  const ev3 = { target: { closest: () => link }, ctrlKey: true, preventDefault() {} };
+  check("...and a Ctrl press is still the browser's",
+        w.ctx.followBeadLinkInFloat(ev3) === false);
+
+  w.ctx.closeTransientFloats();
+  check("closing the panel's moment closes every window it opened",
+        w.ctx.transientFloatKeys().length === 0
+          && w.nodes.main.kids.every((k) => !k.classList.contains("transient-float")),
+        w.ctx.transientFloatKeys());
+
+  if (failures) { console.log(`${failures} check(s) failed`); process.exit(1); }
+  console.log("all floating-mode checks passed");
+})();
