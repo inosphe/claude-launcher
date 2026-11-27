@@ -3213,6 +3213,20 @@ raise SystemExit(1 if ids else 0)
 """
 
 
+#: The stand-in for the base run's ``--collect-only``. It lists what
+#: ``collected.txt`` in its working directory names, or, without that file,
+#: what ``fails.txt`` names -- the ids a base that fails them must have.
+_COLLECT_STUB = """\
+import pathlib
+for name in ("collected.txt", "fails.txt"):
+    p = pathlib.Path(name)
+    if p.exists():
+        for i in p.read_text().split():
+            print(i)
+        break
+"""
+
+
 @pytest.fixture
 def split_gate(repo, tmp_path, monkeypatch):
     """A gate whose stand-in pytest fails what ``fails.txt`` in its cwd lists.
@@ -3232,7 +3246,14 @@ def split_gate(repo, tmp_path, monkeypatch):
         )
         return [sys.executable, "-c", _SPLIT_STUB, str(tally), str(repo), *deselect]
 
+    def collect_stub(modules, *, deselect=(), with_tail=False):
+        seen.setdefault("collects", []).append(
+            {"modules": list(modules), "with_tail": with_tail}
+        )
+        return [sys.executable, "-c", _COLLECT_STUB]
+
     monkeypatch.setattr(changed_tests, "build_command", stub)
+    monkeypatch.setattr(changed_tests, "build_collect_command", collect_stub)
     _seed_on_base(repo, {"fails.txt": "tests/test_mesh.py::test_old\n"})
 
     class Gate:
@@ -3439,6 +3460,203 @@ def test_the_base_cache_is_keyed_by_the_interpreter(repo, split_gate, monkeypatc
     )
     assert len(names) == 2, names
     assert any(n.endswith("-cpython-9.9.9-test.json") for n in names), names
+
+
+# --------------------------------------------------------------------------- #
+# claunch-3j2lj.2: the base run asks only about the ids that failed here
+# --------------------------------------------------------------------------- #
+def test_the_base_runs_only_the_ids_that_failed_here(repo, split_gate):
+    """The comparison asks one thing per failing id, so only those ids run.
+
+    Before this the base ran the whole selection -- 634 to 1,293 s on the
+    measured sample -- to answer for one or two failing ids.
+    """
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _write(repo, "fails.txt", "tests/test_mesh.py::test_old\ntests/test_mesh.py::test_new\n")
+
+    assert split_gate() == 1
+
+    head, base = split_gate.command["calls"][0], split_gate.command["calls"][-1]
+    assert head["files"] == ["tests/test_mesh.py"]
+    assert base["files"] == ["tests/test_mesh.py::test_old"], (
+        "test_new is not collected at the base, so it is not run there"
+    )
+    assert split_gate.command["collects"] == [
+        {"modules": ["tests/test_mesh.py"], "with_tail": False}
+    ]
+    receipt = split_gate.receipt()
+    assert receipt["base_scope"] == changed_tests.BASE_SCOPE_IDS
+    assert receipt["preexisting"] == ["tests/test_mesh.py::test_old"]
+    assert receipt["new_failures"] == ["tests/test_mesh.py::test_new"]
+    base_receipt = json.loads(Path(receipt["base_receipt"]).read_text("utf-8"))
+    assert base_receipt["scope"] == changed_tests.BASE_SCOPE_IDS
+    assert base_receipt["requested"] == [
+        "tests/test_mesh.py::test_new", "tests/test_mesh.py::test_old",
+    ]
+    assert base_receipt["not_collected"] == ["tests/test_mesh.py::test_new"]
+    assert Path(receipt["base_receipt"]).name.startswith(
+        f"base-{receipt['base_commit']}-ids-"
+    )
+
+
+def test_an_id_the_base_does_not_collect_counts_as_new(repo, split_gate, capsys):
+    """A renamed parametrize id is not the base's id: no run there, so new."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _write(repo, "fails.txt", "tests/test_mesh.py::test_p[b]\n")
+
+    assert split_gate() == 1
+
+    assert split_gate.runs() == "h", "nothing was collected, so nothing ran"
+    receipt = split_gate.receipt()
+    assert receipt["new_failures"] == ["tests/test_mesh.py::test_p[b]"]
+    assert receipt["preexisting"] == []
+    out = capsys.readouterr().out
+    assert "not collected at base" in out
+    assert "  tests/test_mesh.py::test_p[b]" in out
+
+
+def test_a_failing_id_that_passes_at_the_base_is_new(repo, split_gate):
+    """The direction that would hide a regression: it must stay new."""
+    _seed_on_base(repo, {"collected.txt": "tests/test_mesh.py::test_old\n"
+                                           "tests/test_mesh.py::test_new\n"})
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _write(repo, "fails.txt", "tests/test_mesh.py::test_old\ntests/test_mesh.py::test_new\n")
+
+    assert split_gate() == 1
+
+    assert split_gate.command["calls"][-1]["files"] == [
+        "tests/test_mesh.py::test_new", "tests/test_mesh.py::test_old",
+    ]
+    receipt = split_gate.receipt()
+    assert receipt["new_failures"] == ["tests/test_mesh.py::test_new"]
+    assert receipt["preexisting"] == ["tests/test_mesh.py::test_old"]
+
+
+def test_a_cached_run_of_the_whole_selection_answers_an_id_question(
+    repo, split_gate
+):
+    """The full-selection receipts already on disk are reused, not re-run."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    commit = _git(repo, "rev-parse", "master").strip()
+    files = changed_tests.select(repo, changed_tests.changed_paths(repo, "master"))
+    full = changed_tests.base_receipt_path(
+        repo, commit, files, split_gate.receipts,
+    )
+    full.parent.mkdir(parents=True, exist_ok=True)
+    full.write_text(json.dumps({
+        "kind": "changed_tests_base", "commit": commit,
+        "selection": sorted(files), "ran": sorted(files),
+        "failed": ["tests/test_mesh.py::test_old"], "exit_code": 1,
+    }), encoding="utf-8")
+
+    assert split_gate() == 0
+
+    assert split_gate.runs() == "h"
+    receipt = split_gate.receipt()
+    assert receipt["base_cached"] is True
+    assert receipt["base_scope"] == changed_tests.BASE_SCOPE_SELECTION
+    assert receipt["base_receipt"] == str(full)
+
+
+def test_a_base_that_cannot_collect_runs_the_whole_selection(
+    repo, split_gate, monkeypatch, capsys
+):
+    """No collection, no id list to trust: the comparison made before this."""
+    monkeypatch.setattr(
+        changed_tests, "build_collect_command",
+        lambda modules, **_: [sys.executable, "-c", "raise SystemExit(2)"],
+    )
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+
+    assert split_gate() == 0
+
+    assert split_gate.command["calls"][-1]["files"] == ["tests/test_mesh.py"]
+    receipt = split_gate.receipt()
+    assert receipt["base_scope"] == changed_tests.BASE_SCOPE_SELECTION
+    assert receipt["preexisting"] == ["tests/test_mesh.py::test_old"]
+    assert "could not collect at base" in capsys.readouterr().err
+
+
+def test_a_full_run_still_runs_its_failing_ids_at_the_base(repo, split_gate):
+    """``full`` selects the directory ``tests``; its ids still belong to it.
+
+    Matching the module path for equality alone left every failing id of a
+    ``full`` run outside ``["tests"]``: nothing ran at the base and every
+    failure counted as new, where the run of the whole tree had split them.
+    """
+    # ``main --full`` queues for a sweep-class window, which a targeted pytest
+    # session cannot grant ("a targeted parent grant cannot cover an exclusive
+    # sweep"); the comparison is called with the selection ``full`` builds.
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    commit = _git(repo, "rev-parse", "master").strip()
+    failing = ["tests/test_mesh.py::test_new", "tests/test_mesh.py::test_old"]
+
+    split = changed_tests.compare_with_base(repo, commit, ["tests"], failing)
+
+    assert split is not None
+    assert split_gate.command["calls"][-1]["files"] == ["tests/test_mesh.py::test_old"]
+    assert split_gate.command["collects"][-1]["modules"] == ["tests/test_mesh.py"]
+    assert split["base_scope"] == changed_tests.BASE_SCOPE_IDS
+    assert split["preexisting"] == ["tests/test_mesh.py::test_old"]
+    assert split["new_failures"] == ["tests/test_mesh.py::test_new"]
+    base_receipt = json.loads(Path(split["base_receipt"]).read_text("utf-8"))
+    assert base_receipt["selection"] == ["tests"]
+    assert base_receipt["not_collected"] == ["tests/test_mesh.py::test_new"]
+
+
+def test_an_id_belongs_to_a_directory_selection_only_below_it():
+    """``tests`` holds ``tests/test_x.py``; ``tests_extra/...`` is not under it."""
+    present = ["tests"]
+    assert changed_tests._in_selection("tests/test_x.py::test_a", present)
+    assert changed_tests._in_selection("tests/web/test_y.py::test_b", present)
+    assert not changed_tests._in_selection("tests_extra/test_z.py::test_c", present)
+    # a subdirectory selection holds what is below it, nothing beside it
+    assert changed_tests._in_selection("tests/web/test_y.py::test_b", ["tests/web/"])
+    assert not changed_tests._in_selection("tests/test_x.py::test_a", ["tests/web"])
+    assert not changed_tests._in_selection("tests/webx/test_y.py::t", ["tests/web"])
+    # a file selection holds that module only
+    assert changed_tests._in_selection(
+        "tests/test_x.py::test_a", ["tests/test_x.py"]
+    )
+    assert changed_tests._in_selection("tests/test_x.py", ["tests/test_x.py"])
+    assert not changed_tests._in_selection(
+        "tests/test_x.py::test_a", ["tests/test_xy.py"]
+    )
+
+
+def test_a_failing_id_outside_the_selection_stays_new(repo, split_gate, capsys):
+    """An id whose module the selection does not hold is not run at the base.
+
+    It cannot be the base's failure of that selection, so it counts as new --
+    the reading this gate gave before the directory rule, kept unchanged.
+    """
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _write(repo, "fails.txt", "tests/test_mesh.py::test_old\ntests/test_elsewhere.py::test_x\n")
+
+    assert split_gate() == 1
+
+    assert split_gate.command["calls"][0]["files"] == ["tests/test_mesh.py"]
+    assert split_gate.command["calls"][-1]["files"] == ["tests/test_mesh.py::test_old"]
+    assert split_gate.command["collects"][-1]["modules"] == ["tests/test_mesh.py"]
+    receipt = split_gate.receipt()
+    assert receipt["preexisting"] == ["tests/test_mesh.py::test_old"]
+    assert receipt["new_failures"] == ["tests/test_elsewhere.py::test_x"]
+    base_receipt = json.loads(Path(receipt["base_receipt"]).read_text("utf-8"))
+    assert base_receipt["not_collected"] == ["tests/test_elsewhere.py::test_x"]
+    assert base_receipt["ran"] == ["tests/test_mesh.py"]
+    assert "  tests/test_elsewhere.py::test_x" in capsys.readouterr().out
+
+
+def test_another_set_of_failing_ids_is_another_base_run(repo, split_gate):
+    """An id-only receipt answers for its ids, never for a different set."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert split_gate() == 0
+    _write(repo, "fails.txt", "tests/test_mesh.py::test_old\ntests/test_mesh.py::test_new\n")
+
+    assert split_gate() == 1
+
+    assert split_gate.runs() == "hbhb"
+    assert split_gate.receipt()["base_cached"] is False
 
 
 def test_deselected_node_ids_reach_the_run_and_the_receipt(repo, split_gate, tmp_path):

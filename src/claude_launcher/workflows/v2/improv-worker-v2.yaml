@@ -3654,9 +3654,10 @@ nodes:
       ── 기존 실패와 새 실패 (claunch-wuaup) ──
       tests 루프는 **새 실패 수**로 끝난다. 기존 실패는 기준 커밋(branch-setup의
       base_hash, 이 브랜치의 merge-base)에서도 실패하는 테스트다.
-      · 이 저장소의 표적 도구는 빨강이면 merge-base에서 같은 선택을 다시 돌려
-        가른다: 영수증의 `preexisting`·`new_failures`·`base_commit`·`base_seconds`·
-        `base_cached`. 새 실패가 0이면 종료 코드 0이다(영수증 `exit_code`는 1 그대로).
+      · 이 저장소의 표적 도구는 빨강이면 merge-base에서 실패한 id만 다시 돌려
+        가른다(claunch-3j2lj.2): 영수증의 `preexisting`·`new_failures`·`base_commit`·
+        `base_seconds`·`base_cached`·`base_scope`. 새 실패가 0이면 종료 코드 0이다(영수증
+        `exit_code`는 1 그대로).
         끄려면 `--no-compare-base`.
       · 그 비교가 없는 저장소에서는 실패한 node id만 `git worktree add --detach
         <임시 경로> <base_hash>`(임시 경로는 `$CLAUNCH_SCRATCH` 아래)에서 같은 명령으로

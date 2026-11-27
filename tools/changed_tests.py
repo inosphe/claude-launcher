@@ -2034,6 +2034,7 @@ def base_receipt_path(
     override: Optional[Path] = None,
     deselect: tuple = (),
     with_tail: bool = False,
+    ids: Optional[List[str]] = None,
 ) -> Path:
     # The tail changes which tests ran, so it is part of the key: a
     # ``--with-tail`` round must not read a receipt a core-only run left
@@ -2054,8 +2055,15 @@ def base_receipt_path(
     # the old files stay as what those runs actually measured
     # (claunch-3er6i.1).
     src = "-srcpath"
+    # ``ids-<key>`` names a run of only the listed node ids (claunch-3j2lj.2):
+    # it answers for those ids and nothing else, so it never shares a name
+    # with a run of the whole selection, which answers for every id in it.
+    scope = (
+        f"ids-{selection_key(list(ids), deselect)}" if ids is not None
+        else selection_key(files, deselect)
+    )
     return receipts_dir(repo, override) / (
-        f"base-{commit}-{selection_key(files, deselect)}"
+        f"base-{commit}-{scope}"
         f"{tail}{src}-{interpreter_tag()}.json"
     )
 
@@ -2082,6 +2090,116 @@ def _drop_base_worktree(repo: Path, where: Path, admin: Optional[Path]) -> None:
         )
 
 
+def _module_of(nodeid: str) -> str:
+    """``tests/test_x.py`` for ``tests/test_x.py::test_y[p]`` (and for itself)."""
+    return nodeid.split("::", 1)[0]
+
+
+def _in_selection(nodeid: str, present: List[str]) -> bool:
+    """Whether ``nodeid``'s module is one of ``present`` or lies under one.
+
+    A selection names modules (``tests/test_x.py``) or, in ``full`` mode, a
+    directory (``tests``); an id belongs to it either way. Comparing the
+    module path for equality alone left every id of a ``full`` run outside
+    its own selection, so none ran at the base and all counted as new.
+    """
+    module = _module_of(nodeid)
+    for entry in present:
+        root = entry.rstrip("/")
+        if module == root or module.startswith(root + "/"):
+            return True
+    return False
+
+
+def build_collect_command(
+    modules: List[str], *, deselect: tuple = (), with_tail: bool = False,
+) -> List[str]:
+    """``pytest --collect-only -q`` over ``modules`` under the landing ``-m``.
+
+    Collection never fails on a node id the tree lacks -- it lists what is
+    there -- which is why the id-only base run asks it first instead of
+    handing pytest ids that may not exist (an unknown id is exit 4 and the
+    run measures nothing).
+    """
+    cmd = [
+        "uv", "run", "--no-sync", "pytest", *modules, "--collect-only", "-q",
+        "-m", test_tiers.landing_expr(with_tail), "-p", "no:cacheprovider",
+    ]
+    for nodeid in deselect:
+        cmd += ["--deselect", nodeid]
+    return cmd
+
+
+def _collected_at(
+    where: Path, repo: Path, modules: List[str], *,
+    deselect: tuple, with_tail: bool, environment: Optional[dict],
+) -> Optional[set]:
+    """The node ids pytest collects from ``modules`` in the base worktree.
+
+    None when collection itself failed (exit other than 0 and 5); the caller
+    then falls back to running the whole selection.
+    """
+    cmd = _at_base(
+        build_collect_command(modules, deselect=deselect, with_tail=with_tail),
+        repo,
+    )
+    done = subprocess.run(
+        cmd, cwd=str(where), capture_output=True, text=True, errors="replace",
+        env=_base_environment(environment, where),
+    )
+    if done.returncode not in (0, _PYTEST_NO_TESTS):
+        return None
+    return {
+        line.strip() for line in done.stdout.splitlines()
+        if "::" in line and not line.startswith(" ")
+    }
+
+
+def _read_base_receipt(path: Path) -> Optional[dict]:
+    if not path.is_file():
+        return None
+    try:
+        out = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None                       # re-measure; the write replaces it
+    out.setdefault("scope", BASE_SCOPE_SELECTION)
+    return out
+
+
+#: ``scope`` of a base receipt: the whole selection ran at the base.
+BASE_SCOPE_SELECTION = "selection"
+#: ``scope`` of a base receipt: only the head run's failing ids ran there.
+BASE_SCOPE_IDS = "failed_ids"
+
+
+def base_cache_path(
+    repo: Path,
+    commit: str,
+    files: List[str],
+    override: Optional[Path] = None,
+    deselect: tuple = (),
+    with_tail: bool = False,
+    only: Optional[List[str]] = None,
+) -> Optional[Path]:
+    """The base receipt a comparison would read instead of running, or None.
+
+    A run of the whole selection answers for every id in it, so it is read
+    first whatever ``only`` asks; an id-only receipt answers only for the ids
+    it was run for.
+    """
+    full = base_receipt_path(repo, commit, files, override, deselect, with_tail)
+    if full.is_file():
+        return full
+    if only is not None:
+        ids = base_receipt_path(
+            repo, commit, files, override, deselect, with_tail,
+            ids=sorted(set(only)),
+        )
+        if ids.is_file():
+            return ids
+    return None
+
+
 def base_failures(
     repo: Path,
     commit: str,
@@ -2092,18 +2210,32 @@ def base_failures(
     environment: Optional[dict] = None,
     avoid: Optional[str] = None,
     with_tail: bool = False,
+    only: Optional[List[str]] = None,
 ) -> Optional[dict]:
-    """Run ``files`` at ``commit`` and return what failed there, or None.
+    """Run ``files`` (or only the ids ``only``) at ``commit``; what failed, or None.
 
     ``with_tail`` must match the run this is compared against: leaving the
     tail out here while the head run included it makes every tail failure
     look new (claunch-yydhs.1.1).
 
-    Cached by (commit, selection, interpreter, tail): a fix loop re-runs the gate after every
-    edit, the base does not move under it, and paying a second run each time
-    would double the cost of exactly the rounds that are already red.
-    Modules that do not exist at ``commit`` are left out -- they are this
-    branch's own, so nothing in them can be preexisting.
+    ``only`` is the head run's failing node ids (claunch-3j2lj.2). The
+    comparison asks one question per failing id -- does it fail at the base
+    too? -- so only those ids are run there, not the whole selection: the
+    measured sample (29 receipts) gave the same new failures either way and
+    the run fell from 634-1,293 s to 6-14 s. The ids are first collected at
+    the base; an id the base does not collect is not run and so cannot be
+    preexisting -- it is this branch's own, or a parametrize id this branch
+    renamed, and either way it counts as new. A module-level id (a collection
+    error) runs that whole module. When collection itself fails the run falls
+    back to the whole selection, the comparison this gate made before.
+
+    Cached by (commit, selection or ids, interpreter, tail): a fix loop
+    re-runs the gate after every edit, the base does not move under it, and
+    paying a second run each time would double the cost of exactly the rounds
+    that are already red. A receipt of the whole selection is read for an
+    id-only question too (:func:`base_cache_path`). Modules that do not exist
+    at ``commit`` are left out -- they are this branch's own, so nothing in
+    them can be preexisting.
 
     The run's environment is :func:`_base_environment`: this gate's own
     variables, with the base worktree's ``src`` first on ``PYTHONPATH`` so
@@ -2116,12 +2248,13 @@ def base_failures(
     every failure as new: the conservative reading, and the one this gate
     gave before the comparison existed.
     """
-    cached = base_receipt_path(repo, commit, files, override, deselect, with_tail)
-    if cached.is_file():
-        try:
-            return json.loads(cached.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass                          # re-measure; the write below replaces it
+    hit = base_cache_path(
+        repo, commit, files, override, deselect, with_tail, only,
+    )
+    if hit is not None:
+        found = _read_base_receipt(hit)
+        if found is not None:
+            return found
 
     present = []
     for rel in files:
@@ -2130,10 +2263,12 @@ def base_failures(
             present.append(rel)
         except LookupError:
             continue
+    requested = sorted(set(only)) if only is not None else None
     result = {
         "kind": "changed_tests_base",
         "commit": commit,
         "selection": sorted(files),
+        "scope": BASE_SCOPE_SELECTION if requested is None else BASE_SCOPE_IDS,
         "ran": present,
         "deselected": sorted(set(deselect)),
         "interpreter": interpreter_tag(),
@@ -2141,7 +2276,18 @@ def base_failures(
         "failed": [],
         "exit_code": 0,
     }
-    if present:
+    targets: List[str] = present
+    if requested is not None:
+        targets = [n for n in requested if _in_selection(n, present)]
+        result.update(
+            requested=requested,
+            ran=sorted({_module_of(n) for n in targets}),
+            not_collected=[n for n in requested if n not in targets],
+        )
+    cached = base_receipt_path(
+        repo, commit, files, override, deselect, with_tail, ids=requested,
+    )
+    if targets:
         session = os.environ.get("CLAUNCH_SESSION", "worker")
         scratch = os.environ.get("CLAUNCH_SCRATCH") or None
         if scratch:
@@ -2160,51 +2306,84 @@ def base_failures(
         except LookupError:
             admin = None
         try:
-            # Its own generation, so the head run's timeline survives; a run
-            # that finished inside the same second gets a suffix instead.
-            basetemp = session_basetemp(session)
-            if basetemp == avoid:
-                basetemp += "b"
-            pytest_basetemp.ensure(basetemp_root())
-            cmd = _at_base(
-                build_command(
-                    present, basetemp=basetemp, deselect=deselect,
-                    with_tail=with_tail,
-                ),
-                repo,
-            )
-            print(f"$ (at base {commit[:12]}) {' '.join(cmd)}", flush=True)
-            started = time.monotonic()
-            proc = subprocess.run(
-                cmd,
-                cwd=str(where),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                errors="replace",
-                env=_base_environment(environment, where),
-            )
+            if requested is not None:
+                collected = _collected_at(
+                    where, repo, sorted({_module_of(n) for n in targets}),
+                    deselect=deselect, with_tail=with_tail,
+                    environment=environment,
+                )
+                if collected is None:
+                    print(
+                        f"WARNING: could not collect at base {commit[:12]}; "
+                        f"running the whole selection there instead.",
+                        file=sys.stderr,
+                    )
+                    targets = present
+                    requested = None
+                    for key in ("requested", "not_collected"):
+                        result.pop(key, None)
+                    result.update(scope=BASE_SCOPE_SELECTION, ran=present)
+                    cached = base_receipt_path(
+                        repo, commit, files, override, deselect, with_tail,
+                    )
+                else:
+                    keep = [
+                        n for n in targets if "::" not in n or n in collected
+                    ]
+                    result["not_collected"] = sorted(
+                        set(result["not_collected"]) | (set(targets) - set(keep))
+                    )
+                    targets = keep
+                    result["ran"] = sorted({_module_of(n) for n in targets})
+            proc = None
+            if targets:
+                # Its own generation, so the head run's timeline survives; a run
+                # that finished inside the same second gets a suffix instead.
+                basetemp = session_basetemp(session)
+                if basetemp == avoid:
+                    basetemp += "b"
+                pytest_basetemp.ensure(basetemp_root())
+                cmd = _at_base(
+                    build_command(
+                        targets, basetemp=basetemp, deselect=deselect,
+                        with_tail=with_tail,
+                        units=len({_module_of(n) for n in targets}),
+                    ),
+                    repo,
+                )
+                print(f"$ (at base {commit[:12]}) {' '.join(cmd)}", flush=True)
+                started = time.monotonic()
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(where),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                    env=_base_environment(environment, where),
+                )
         finally:
             try:
                 _git(repo, "worktree", "remove", "--force", str(where))
             except LookupError:
                 _drop_base_worktree(repo, where, admin)
-        output = proc.stdout or ""
-        result.update(
-            exit_code=proc.returncode,
-            counts=sweep.parse_counts(output),
-            failed=failed_nodeids(output),
-            command=cmd,
-            seconds=round(time.monotonic() - started, 1),
-        )
-        if proc.returncode not in (0, 1):
-            print(
-                f"WARNING: the run at base {commit[:12]} ended with exit "
-                f"{proc.returncode}, not pass/fail; every failure is counted "
-                f"as new.",
-                file=sys.stderr,
+        if proc is not None:
+            output = proc.stdout or ""
+            result.update(
+                exit_code=proc.returncode,
+                counts=sweep.parse_counts(output),
+                failed=failed_nodeids(output),
+                command=cmd,
+                seconds=round(time.monotonic() - started, 1),
             )
-            return None
+            if proc.returncode not in (0, 1):
+                print(
+                    f"WARNING: the run at base {commit[:12]} ended with exit "
+                    f"{proc.returncode}, not pass/fail; every failure is counted "
+                    f"as new.",
+                    file=sys.stderr,
+                )
+                return None
     try:
         cached.parent.mkdir(parents=True, exist_ok=True)
         cached.write_text(json.dumps(result, indent=2), encoding="utf-8")
@@ -2747,13 +2926,14 @@ def compare_with_base(
     ``base_seconds``, and ``base_cached`` says when it was read from an
     earlier run instead.
     """
-    cached = base_receipt_path(
-        repo, commit, files, override, deselect, with_tail
-    ).is_file()
+    hit = base_cache_path(
+        repo, commit, files, override, deselect, with_tail, failing,
+    )
+    cached = hit is not None
     base = base_failures(
         repo, commit, files,
         deselect=deselect, override=override, environment=environment,
-        avoid=avoid, with_tail=with_tail,
+        avoid=avoid, with_tail=with_tail, only=failing,
     )
     if base is None:
         print(
@@ -2764,13 +2944,32 @@ def compare_with_base(
     at_base = set(base.get("failed") or [])
     preexisting = [n for n in failing if n in at_base]
     new = [n for n in failing if n not in at_base]
+    scope = base.get("scope") or BASE_SCOPE_SELECTION
+    if scope == BASE_SCOPE_IDS:
+        ran = len(base.get("requested") or []) - len(base.get("not_collected") or [])
+        where = (
+            f"{ran} of {len(failing)} failing id(s) collected there, "
+            f"only those ran"
+        )
+    else:
+        where = (
+            f"{len(base.get('ran') or [])} of {len(files)} module(s) exist "
+            f"there, the whole selection ran"
+        )
     print(
-        f"base comparison at {commit[:12]} ({len(base.get('ran') or [])} of "
-        f"{len(files)} module(s) exist there"
+        f"base comparison at {commit[:12]} ({where}"
         f"{', slow tail included' if with_tail else ''}"
         f"{', cached' if cached else ''}): "
         f"{len(preexisting)} preexisting, {len(new)} new."
     )
+    missing = [n for n in (base.get("not_collected") or []) if n in failing]
+    if missing:
+        print(
+            f"not collected at base {commit[:12]}: {len(missing)} -- counted "
+            f"as new (this branch's own, or a renamed parametrize id):"
+        )
+        for n in missing:
+            print(f"  {n}")
     if preexisting:
         print(
             f"preexisting: {len(preexisting)} failure(s) also fail at base "
@@ -2791,8 +2990,14 @@ def compare_with_base(
         "base_seconds": base.get("seconds"),
         "base_cached": cached,
         "base_with_tail": with_tail,
-        "base_receipt": str(base_receipt_path(
-            repo, commit, files, override, deselect, with_tail
+        # Which run answered: the whole selection at the base, or only this
+        # run's failing ids (claunch-3j2lj.2). A cached full receipt answers
+        # an id-only question too, so this can be ``selection`` on a gate
+        # that now runs ids.
+        "base_scope": scope,
+        "base_receipt": str(hit if hit is not None else base_receipt_path(
+            repo, commit, files, override, deselect, with_tail,
+            ids=sorted(set(failing)) if scope == BASE_SCOPE_IDS else None,
         )),
     }
 
