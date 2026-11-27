@@ -743,6 +743,57 @@ def test_a_guest_invited_with_a_brief_is_told_that_role(tmp_path):
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
 
 
+def test_an_invite_carries_the_guests_first_request_as_a_message(tmp_path):
+    """claunch-8aw16.13: the invite box's first request is posted to the
+    thread as a user message naming the guest once it is seated, so the guest
+    is typed it as a mention and everyone else reads it in the history. The
+    invite block does not repeat the words, and empty text invites as before."""
+    ask = "Review the plan and answer by tomorrow."
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Plan", "text": "draft"}))["thread"]["id"]
+        before = len(mgr.sessions["s2"].delivered)
+        res = await req("POST", f"/api/threads/{tid}/guests", {"guest": "s2", "first_request": ask})
+        assert res["added"] is True and res["first_request_delivered"] is True
+        assert res["first_request_message"]
+        # Seat then post: the message is the user's, and it names the guest.
+        thread = await req("GET", f"/api/threads/{tid}")
+        last = thread["messages"][-1]
+        assert last["id"] == res["first_request_message"] and last["author"] == "user"
+        assert last["body"] == f"@s2 {ask}"
+        # The guest is typed the invite block first, then the mention -- the
+        # request words appear once, in the mention block.
+        block, mention = mgr.sessions["s2"].delivered[before], mgr.sessions["s2"].delivered[-1]
+        assert block.startswith(f'{threads_api.PREFIX} {tid} "Plan"]')
+        assert ask not in block
+        assert "The user wrote in this thread:" in mention and ask in mention
+        assert sum(ask in text for text in mgr.sessions["s2"].delivered[before:]) == 1
+        # An invite with no text posts nothing and is typed as before.
+        tid2 = (await req("POST", "/api/threads", {"to": "s1", "title": "B", "text": "x"}))["thread"]["id"]
+        plain = await req("POST", f"/api/threads/{tid2}/guests", {"guest": "s2", "first_request": "   "})
+        assert plain["added"] is True and "first_request_message" not in plain
+        assert len((await req("GET", f"/api/threads/{tid2}"))["messages"]) == 1
+        # An invite that seats nobody posts nothing either.
+        again = await req("POST", f"/api/threads/{tid}/guests", {"guest": "s2", "first_request": ask})
+        assert again["added"] is False and "first_request_message" not in again
+        assert len((await req("GET", f"/api/threads/{tid}"))["messages"]) == 2
+        # Over the cap is refused before the seat: nobody joins, nothing posts.
+        tid3 = (await req("POST", "/api/threads", {"to": "s1", "title": "C", "text": "y"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid3}/guests",
+                  {"guest": "s3", "first_request": "x" * 4001}, status=400)
+        assert (await req("GET", f"/api/threads/{tid3}"))["thread"]["guests"] == []
+        assert len((await req("GET", f"/api/threads/{tid3}"))["messages"]) == 1
+        # An owner session that invites writes as the thread's agent, not the
+        # user -- the message is that session's, named by its `by`.
+        tid4 = (await req("POST", "/api/threads", {"to": "s1", "title": "D", "text": "z"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid4}/guests",
+                  {"session": "s1", "guest": "s2", "first_request": "do step 2"})
+        msg = (await req("GET", f"/api/threads/{tid4}"))["messages"][-1]
+        assert msg["author"] == "agent" and msg["body"] == "@s2 do step 2"
+
+    run(tmp_path, scenario, names=("s1", "s2", "s3"))
+
+
 def test_a_rewritten_brief_is_typed_into_the_guest(tmp_path):
     """claunch-c6uni: rewriting a guest's role mid-thread tells the guest the
     new role in full (and that it overrides the old one); the user's change

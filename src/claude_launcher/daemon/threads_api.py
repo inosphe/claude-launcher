@@ -187,6 +187,11 @@ ASK_CHOICE_MAX = 300
 ASK_CHOICES_MIN = 2
 ASK_CHOICES_MAX = 10
 
+#: An invite's first request (claunch-8aw16.13) is one box of the invite form:
+#: the role brief's cap keeps it one message the guest can take in at once, and
+#: it is checked before the guest is seated so a refused text seats nobody.
+FIRST_REQUEST_MAX = 4000
+
 #: Background flushes of notices queued for an ended session (see
 #: :func:`flush_notices`); held so none is collected mid-flight.
 _flush_tasks: set = set()
@@ -1031,6 +1036,23 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         tell_user_message(res, t)
         return res
 
+    def post_first_request(actor: str, thread: dict, guest: str, ask: str) -> dict:
+        """An invite's first request as a message (claunch-8aw16.13): the
+        inviter's words in the thread, naming the guest, so the guest is typed
+        them once as a mention and the history keeps the ask. The author is
+        whoever invited -- the user, or the owner session -- and the invite
+        block itself carries the words nowhere (the guest would read them
+        twice). Sync like :func:`owner_message`; callers run it off the loop,
+        where a remote guest's typing can wait for its answer."""
+        res = threads.post(actor, thread["id"], f"@{guest} {ask}")
+        t = res["thread"]
+        link([t], t["session"])
+        if actor == thread_store.USER:
+            tell_user_message(res, t)
+        else:
+            mention_delivery(res, t, actor, guest=False)
+        return res
+
     # Handed to daemon/megathread_api.py: a mega thread delivers by posting a
     # user message into one thread, and that path (store row, owner and guest
     # typing, QA links) belongs here (claunch-v5nhp).
@@ -1868,9 +1890,23 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return web.json_response(res)
         return handler
 
-    async def invite_guest(actor: str, tid: str, guest: str, *, brief=None, preset=None) -> dict:
+    async def invite_guest(actor: str, tid: str, guest: str, *, brief=None, preset=None,
+                           first_request=None) -> dict:
         """Shared by the HTTP invite and session creation's on_created hook.
-        ``brief``/``preset`` set the guest's role (claunch-c6uni)."""
+        ``brief``/``preset`` set the guest's role (claunch-c6uni).
+
+        ``first_request`` (claunch-8aw16.13) is the ask the inviter writes for
+        the guest in the invite box: once the guest is seated it is posted to
+        the thread as a user message naming the guest, so the guest is typed
+        it as a mention and everyone else reads it in the history. The invite
+        block itself does not carry it -- the guest would otherwise read the
+        same words twice. Empty text is no first request, and an invite that
+        seats nobody changes nothing (``added`` false)."""
+        ask = str(first_request or "").strip()
+        if len(ask) > FIRST_REQUEST_MAX:
+            # Checked before the seat: a refused text must not leave a guest
+            # behind with no request posted for it.
+            raise thread_store.ThreadError(f"first_request is longer than {FIRST_REQUEST_MAX} characters")
         res = await asyncio.to_thread(threads.invite, actor, tid, guest, brief=brief, preset=preset)
         t = res["thread"]
         await asyncio.to_thread(link, [t], t["session"])
@@ -1883,6 +1919,15 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                 tell(res, guest, text, thread=t["id"])
             if actor == thread_store.USER:
                 res["owner_delivered"] = deliver(t["session"], owner_invited_text(t, guest))
+            if ask:
+                # Seat first, post second: a mention reaches a guest only once
+                # it is one (session_mentions reads thread["guests"]), and the
+                # daemon types a guest only through a mention.
+                posted = await asyncio.to_thread(post_first_request, actor, t, guest, ask)
+                message = posted.get("message") or {}
+                res["first_request_message"] = message.get("id") or ""
+                res["first_request_delivered"] = bool(
+                    (posted.get("guests_delivered") or {}).get(guest))
         return res
 
     app["thread_invite"] = invite_guest
@@ -1962,7 +2007,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         elif guest and not known(guest):
             return web.json_response({"error": f"no session {guest!r} on this daemon"}, status=404)
         try:
-            res = await invite_guest(actor, tid, guest, brief=body.get("brief"), preset=body.get("preset"))
+            res = await invite_guest(actor, tid, guest, brief=body.get("brief"), preset=body.get("preset"),
+                                     first_request=body.get("first_request"))
         except thread_store.ThreadError as exc:
             return web.json_response({"error": str(exc)}, status=exc.status)
         return web.json_response(res)

@@ -1376,6 +1376,9 @@ function ThreadsPaneModule(deps) {
 
   const RENAME = "\u0000rename";   // drafts key of the title being edited
   const INVITE = "\u0000invite";   // drafts key of the guest being invited
+  // The guest's first request, as typed in the invite box (claunch-8aw16.13):
+  // posted as a message naming the guest once it is seated.
+  const requestDrafts = new Map();
 
   function invite(tid, guest, owner = "") {
     if (!guest) { inviting = ""; drafts.delete(INVITE); briefDrafts.delete(INVITE); render(); return undefined; }
@@ -1384,9 +1387,15 @@ function ThreadsPaneModule(deps) {
     if (typeof document !== "undefined" && document.activeElement && document.activeElement.blur) document.activeElement.blur();
     // The role written in the box (claunch-c6uni); none is the reviewer role.
     const role = briefBody(briefDrafts.get(INVITE), owner);
+    // The first request (claunch-8aw16.13): empty sends nothing and the
+    // invite behaves as before.
+    const ask = (requestDrafts.get(INVITE) || "").trim();
     return once(INVITE, () => act(async () => {
-      const res = await request(`/api/threads/${encodeURIComponent(tid)}/guests`, {guest, ...role});
-      if (inviting === tid) { inviting = ""; drafts.delete(INVITE); briefDrafts.delete(INVITE); }
+      const res = await request(`/api/threads/${encodeURIComponent(tid)}/guests`,
+                                {guest, ...role, ...(ask ? {first_request: ask} : {})});
+      if (inviting === tid) {
+        inviting = ""; drafts.delete(INVITE); briefDrafts.delete(INVITE); requestDrafts.delete(INVITE);
+      }
       notice = res.added === false ? `${guest}는 이미 이 쓰레드의 게스트입니다.` : deliveryNotice(res, guest);
     }));
   }
@@ -3376,6 +3385,16 @@ function ThreadsPaneModule(deps) {
         ok.disabled = inflight.has(INVITE);
         ok.addEventListener("click", go);
         guests.append(box, ok, cands);
+        // The guest's first request (claunch-8aw16.13): what it is asked to
+        // do, posted as a message naming it once it is seated. Optional --
+        // empty invites as before.
+        const ask = node("textarea", "th-invite-request");
+        ask.rows = 2;
+        ask.placeholder = "첫 요청 (선택) — 초대와 함께 게스트에게 전합니다";
+        ask.title = "적으면 게스트를 초대한 뒤 그 문구를 @게스트 멘션 메시지로 남깁니다";
+        ask.value = requestDrafts.get(INVITE) || "";
+        ask.addEventListener("input", () => requestDrafts.set(INVITE, ask.value));
+        guests.append(ask);
         // The guest's role (claunch-c6uni): a preset and its editable words.
         // Not offered for another daemon's member -- roles stay on this one.
         if (!remote) guests.append(briefEditor(INVITE, t.session));

@@ -12751,6 +12751,10 @@ body.split-max #term-wf { flex: 1 1 0; }
 .th-guest-x:hover { color: #f85149; }
 .th-invite-input { font: inherit; font-size: 12px; min-width: 0; width: 160px; padding: 2px 6px; color: inherit;
   background: #0d1117; border: 1px solid #30363d; border-radius: 4px; }
+/* The guest's first request beside the invite box (claunch-8aw16.13): a short
+   textarea under the name, so a longer ask is readable while it is written. */
+.th-invite-request { font: inherit; font-size: 12px; flex-basis: 100%; box-sizing: border-box; resize: vertical;
+  color: inherit; background: #0d1117; border: 1px solid #30363d; border-radius: 4px; padding: 4px 6px; }
 /* The owner's parent and children as one-click invites (claunch-y8fxa). */
 .th-kin-invite { font-size: 11px; padding: 1px 8px; color: #d2a8ff; border-color: #4b3477; }
 /* A guest's role (claunch-c6uni): the chip's role button, and the editor

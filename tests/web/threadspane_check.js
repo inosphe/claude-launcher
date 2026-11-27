@@ -1488,6 +1488,23 @@ const bubbleFire = (node, type = "click") => {
     ibox.fire("keydown", {key: "Enter"});
     await settle();
     assert.deepEqual(gcalls.find((c) => c[1].endsWith("/guests")), ["POST", "/api/threads/th-g/guests", {guest: "s3"}]);
+    // claunch-8aw16.13: the box also carries the guest's first request, and
+    // an empty one sends no field (the typed invite above had none).
+    gh.querySelector(".th-invite").fire("click");
+    await settle();
+    const iask = gh.querySelector(".th-invite-request");
+    assert.ok(iask, "the invite box offers the guest's first request");
+    assert.ok(iask.placeholder.includes("첫 요청"), "and says what it is for");
+    iask.value = "  review the plan  ";
+    iask.fire("input");
+    const iname = gh.querySelector(".th-invite-input");
+    iname.value = "s5";
+    iname.fire("input");
+    iname.fire("keydown", {key: "Enter"});
+    await settle();
+    assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/guests")).at(-1),
+                     ["POST", "/api/threads/th-g/guests", {guest: "s5", first_request: "review the plan"}],
+                     "the first request rides the invite, trimmed");
     // claunch-y8fxa: the owner's parent and children are one click each;
     // the owner and a current guest are not offered again.
     kinOf.s1 = {parent: "s0", children: ["s2", "s4", "s1"]};
