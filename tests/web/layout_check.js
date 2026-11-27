@@ -20,8 +20,8 @@ const code = [
   slice("const RING = {", "let meshBusy"),
   slice("function ringRadius", "function svg("),
   slice("function meshClusters", "function meshReachable"),
-  slice("function meshReachable", "/* ---- the daemon order"),
-  slice("function boxExit", "/* ---- the daemon order"),
+  slice("function meshReachable", "function meshMoveOrder"),
+  slice("function boxExit", "function meshMoveOrder"),
 ].join("\n");
 
 const ctx = {};
