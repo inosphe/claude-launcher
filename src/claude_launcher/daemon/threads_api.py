@@ -1897,11 +1897,12 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
         ``first_request`` (claunch-8aw16.13) is the ask the inviter writes for
         the guest in the invite box: once the guest is seated it is posted to
-        the thread as a user message naming the guest, so the guest is typed
-        it as a mention and everyone else reads it in the history. The invite
-        block itself does not carry it -- the guest would otherwise read the
-        same words twice. Empty text is no first request, and an invite that
-        seats nobody changes nothing (``added`` false)."""
+        the thread as the inviter's message naming the guest, so the guest is
+        typed it as a mention and everyone else reads it in the history. The
+        invite block itself does not carry it -- the guest would otherwise
+        read the same words twice. Empty text is no first request; an invite
+        that seats nobody posts nothing and answers ``first_request_skipped``
+        so the typed words are not dropped in silence."""
         ask = str(first_request or "").strip()
         if len(ask) > FIRST_REQUEST_MAX:
             # Checked before the seat: a refused text must not leave a guest
@@ -1928,6 +1929,12 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                 res["first_request_message"] = message.get("id") or ""
                 res["first_request_delivered"] = bool(
                     (posted.get("guests_delivered") or {}).get(guest))
+        elif ask:
+            # Nothing was posted, and the inviter is told so: an invite of a
+            # session that already is a guest seats nobody, and the words
+            # typed in the box must not vanish in silence (parent review,
+            # claunch-8aw16.13).
+            res["first_request_skipped"] = "already a guest"
         return res
 
     app["thread_invite"] = invite_guest

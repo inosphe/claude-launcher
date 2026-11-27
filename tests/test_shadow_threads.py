@@ -14,7 +14,7 @@ from __future__ import annotations
 import time
 
 from claude_launcher import store
-from claude_launcher.daemon import peer_client, shadow, shadow_threads
+from claude_launcher.daemon import peer_client, shadow, shadow_threads, threads_api
 from claude_launcher.daemon.api import build_app
 from claude_launcher.threads import store as thread_store
 from claude_launcher.threads.store import ThreadStore
@@ -253,6 +253,69 @@ def test_remote_guest_invite_mentions_both_ways(home, tmp_path):
             assert await _wait_for(lambda: threads_b.remote_guest_get("sb", tid) is None)
             resp = await client_b.get("/api/threads?session=sb", headers=BEARER_B)
             assert (await resp.json())["guest_threads"] == []
+        finally:
+            await client_a.close()
+            await client_b.close()
+            await mm_a.shutdown()
+            await mm_b.shutdown()
+
+    _run(run())
+
+
+def test_remote_guest_invite_carries_the_first_request(home, tmp_path):
+    """claunch-8aw16.13, user decision ``remote-decide`` = "the same way": the
+    first request written in the invite box reaches a guest of ANOTHER daemon.
+    The body ``@sb@pcB <ask>`` is one mention (the e-mail rule,
+    claunch-e3j7m), so it is typed into the remote guest and not read as an
+    address; the invite block carries the remote note but never the words."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, [])
+        app_a, app_b, client_a, client_b = await _apps(mgr, mm_a, mm_b, tmp_path)
+        try:
+            sa, sb = mgr.get("sa"), mgr.get("sb")
+            assert await _wait_for(lambda: "READY" in _screen(sa) and "READY" in _screen(sb))
+            threads_a = app_a["threads"]
+            tid = threads_a.open("sa", "sa", "first request", "the plan")["thread"]["id"]
+            ask = "read section two and answer"
+
+            resp = await client_a.post(f"/api/threads/{tid}/guests",
+                                       json={"guest": "sb@pcB", "first_request": ask},
+                                       headers=BEARER_A)
+            assert resp.status == 200, await resp.text()
+            res = await resp.json()
+            assert res["added"] is True and res["delivered"] is True
+            assert res["first_request_message"] and res["first_request_delivered"] is True
+
+            # The message is the inviter's, and the remote name in its body is
+            # one mention -- not an e-mail address.
+            doc = threads_a.read(tid)
+            msg = [m for m in doc["messages"] if m["id"] == res["first_request_message"]]
+            assert len(msg) == 1
+            assert msg[0]["body"] == f"@sb@pcB {ask}" and msg[0]["author"] == "user"
+            assert thread_store.parse_mentions(msg[0]["body"]) == ["sb@pcB"]
+            # The block a remote guest is typed on the invite is the same
+            # composer as a local guest's, plus the remote note -- neither
+            # carries the words, so the guest reads them only in the mention.
+            block = (threads_api.guest_invited_text(threads_a.get(tid), thread_store.USER, "sb@pcB")
+                     + "\n" + threads_api.remote_guest_note(threads_a.get(tid)))
+            assert "another daemon" in block and ask not in block
+
+            # sb is typed about this thread on its own daemon. What the
+            # capture holds cannot be counted: the py harness echoes each line
+            # it reads (``echo:``) and the capture interleaves that echo with
+            # the block, so one block can read as two. The once-only pin is
+            # above -- first_request_delivered is the daemon's record of one
+            # accepted delivery to this guest -- and the local test counts the
+            # blocks themselves; the invite block carries no words there.
+            assert await _wait_for(lambda: tid in _screen(sb))
+            # ...and its own read of the thread keeps the ask in the history.
+            resp = await client_b.get(f"/api/threads/{tid}?reader=sb", headers=BEARER_B)
+            assert resp.status == 200, await resp.text()
+            bodies = [m["body"] for m in (await resp.json())["messages"]]
+            assert f"@sb@pcB {ask}" in bodies
         finally:
             await client_a.close()
             await client_b.close()

@@ -1396,7 +1396,14 @@ function ThreadsPaneModule(deps) {
       if (inviting === tid) {
         inviting = ""; drafts.delete(INVITE); briefDrafts.delete(INVITE); requestDrafts.delete(INVITE);
       }
-      notice = res.added === false ? `${guest}는 이미 이 쓰레드의 게스트입니다.` : deliveryNotice(res, guest);
+      // The first request is not posted for an invite that seats nobody, and
+      // the person is told that here rather than left to wonder
+      // (claunch-8aw16.13).
+      notice = res.added === false
+        ? (res.first_request_skipped
+            ? `${guest}는 이미 이 쓰레드의 게스트입니다. 첫 요청은 보내지 않았습니다.`
+            : `${guest}는 이미 이 쓰레드의 게스트입니다.`)
+        : deliveryNotice(res, guest);
     }));
   }
 

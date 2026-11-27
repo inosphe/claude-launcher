@@ -1428,6 +1428,8 @@ const bubbleFire = (node, type = "click") => {
                     guest: {invited_by: "user", unread: 1, owner_unread: 2},
                     last: {author: "guest", guest: "s2", body: "try B"}};
     const gcalls = [];
+    // What the next invite answers; null keeps the plain {added: true}.
+    let dupGuest = null;
     const gapi = async (p, opts = {}) => {
       gcalls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
       let doc = {};
@@ -1438,7 +1440,7 @@ const bubbleFire = (node, type = "click") => {
         {seq: 2, author: "agent", body: "plan A", at: "2026-10-20T00:00:00+00:00"},
         {seq: 3, author: "guest", guest: "s2", body: "try B", at: "2026-10-20T00:00:01+00:00"}]};
       else if (p.startsWith("/api/threads/th-o?")) doc = {thread: own, messages: []};
-      else if (p.endsWith("/guests")) doc = {thread: guestT, guest: "s3", added: true, delivered: true};
+      else if (p.endsWith("/guests")) doc = dupGuest || {thread: guestT, guest: "s3", added: true, delivered: true};
       else if (p.endsWith("/remove")) doc = {thread: guestT, guest: "s2", removed: true};
       else if (p === "/api/shadows") doc = {shadows: [
         {machine: "pcB", session: "s29", meshes: [{mesh: "m", linked: true}]},
@@ -1505,6 +1507,23 @@ const bubbleFire = (node, type = "click") => {
     assert.deepEqual(gcalls.filter((c) => c[1].endsWith("/guests")).at(-1),
                      ["POST", "/api/threads/th-g/guests", {guest: "s5", first_request: "review the plan"}],
                      "the first request rides the invite, trimmed");
+    // ...and an invite that seats nobody posts no text: the box says so
+    // rather than dropping the typed words in silence.
+    gh.querySelector(".th-invite").fire("click");
+    await settle();
+    const dask = gh.querySelector(".th-invite-request");
+    dask.value = "do it now";
+    dask.fire("input");
+    const dname = gh.querySelector(".th-invite-input");
+    dname.value = "s2";
+    dname.fire("input");
+    dupGuest = {thread: guestT, guest: "s2", added: false, first_request_skipped: "already a guest"};
+    dname.fire("keydown", {key: "Enter"});
+    await settle();
+    dupGuest = null;
+    const dwarn = gh.querySelector(".wf-warning");
+    assert.ok(dwarn && dwarn.textContent.includes("첫 요청은 보내지 않았습니다"),
+              "an invite that seats nobody says the first request was not sent");
     // claunch-y8fxa: the owner's parent and children are one click each;
     // the owner and a current guest are not offered again.
     kinOf.s1 = {parent: "s0", children: ["s2", "s4", "s1"]};

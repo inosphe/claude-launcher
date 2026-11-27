@@ -311,15 +311,16 @@ TOOLS = [
                     "message in the thread names it (@<session> or @all); its messages are typed into you, "
                     "and naming it in your reply is how your answer reaches its terminal. thread_guest_brief "
                     "changes the role later. 'first_request' is the ask you want it to start with: once it "
-                    "is seated, that text is posted to the thread as a user message naming the guest "
+                    "is seated, that text is posted to the thread as the inviter's message naming the guest "
                     "(@<session>), so the guest is typed it once as a mention and everyone else reads it in "
                     "the history; the invite block itself does not carry it.",
      "inputSchema": {"type": "object", "properties": {
          **_TID, "session": {"type": "string", "description": "the session to invite: its session name on this daemon, "
                                                      "or <session>@<daemon> for a mesh member of a linked daemon"},
          "first_request": {"type": "string",
-                           "description": "the guest's first request, in markdown: posted to the thread as a "
-                                          "user message naming the guest once it is seated (empty: none)"},
+                           "description": "the guest's first request, in markdown: posted to the thread as "
+                                          "the inviter's message naming the guest once it is seated "
+                                          "(empty: none)"},
          **_BRIEF, **_FULL},
          "required": ["thread_id", "session"]}},
     {"name": "thread_guest_brief",

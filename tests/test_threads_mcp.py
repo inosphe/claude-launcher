@@ -223,7 +223,7 @@ def test_invite_carries_the_guests_first_request(monkeypatch):
     prop = tools["thread_invite"]["inputSchema"]["properties"]["first_request"]
     assert prop["type"] == "string"
     desc = tools["thread_invite"]["description"]
-    assert "posted to the thread as a user message naming the guest" in desc
+    assert "posted to the thread as the inviter's message naming the guest" in desc
     assert "invite block itself does not carry it" in desc
 
 

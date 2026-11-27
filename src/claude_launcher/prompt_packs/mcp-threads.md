@@ -186,9 +186,9 @@ own words (`thread_invite` `preset` / `brief`), and the user or the owner may
 rewrite it later (`thread_guest_brief`, or the guest chip in the pane). The
 invite may also carry the guest's **first request** (`thread_invite`
 `first_request`): once the guest is seated, that text is posted to the thread
-as a user message naming the guest (`@<session>`), so the guest is typed it
-once as a mention and everyone else reads it in the history; the invite block
-itself does not carry it.
+as the inviter's message naming the guest (`@<session>`), so the guest is
+typed it once as a mention and everyone else reads it in the history; the
+invite block itself does not carry it.
 The presets are `reviewer` (the default: reads and advises, does not do the
 work), `investigator` (gathers evidence with commands and measurements, does
 not edit the owner's checkout) and `collaborator` (does the pieces of the

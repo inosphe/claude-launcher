@@ -745,9 +745,10 @@ def test_a_guest_invited_with_a_brief_is_told_that_role(tmp_path):
 
 def test_an_invite_carries_the_guests_first_request_as_a_message(tmp_path):
     """claunch-8aw16.13: the invite box's first request is posted to the
-    thread as a user message naming the guest once it is seated, so the guest
-    is typed it as a mention and everyone else reads it in the history. The
-    invite block does not repeat the words, and empty text invites as before."""
+    thread as the inviter's message naming the guest once it is seated, so the
+    guest is typed it as a mention and everyone else reads it in the history.
+    The invite block does not repeat the words, empty text invites as before,
+    and an invite that seats nobody reports the words as skipped."""
     ask = "Review the plan and answer by tomorrow."
 
     async def scenario(req, mgr):
@@ -773,10 +774,15 @@ def test_an_invite_carries_the_guests_first_request_as_a_message(tmp_path):
         plain = await req("POST", f"/api/threads/{tid2}/guests", {"guest": "s2", "first_request": "   "})
         assert plain["added"] is True and "first_request_message" not in plain
         assert len((await req("GET", f"/api/threads/{tid2}"))["messages"]) == 1
-        # An invite that seats nobody posts nothing either.
+        # An invite that seats nobody posts nothing either -- and says so, so
+        # the typed words do not vanish in silence.
         again = await req("POST", f"/api/threads/{tid}/guests", {"guest": "s2", "first_request": ask})
         assert again["added"] is False and "first_request_message" not in again
+        assert again["first_request_skipped"] == "already a guest"
         assert len((await req("GET", f"/api/threads/{tid}"))["messages"]) == 2
+        # ...and an invite that carries no text reports nothing to skip.
+        quiet = await req("POST", f"/api/threads/{tid}/guests", {"guest": "s2"})
+        assert quiet["added"] is False and "first_request_skipped" not in quiet
         # Over the cap is refused before the seat: nobody joins, nothing posts.
         tid3 = (await req("POST", "/api/threads", {"to": "s1", "title": "C", "text": "y"}))["thread"]["id"]
         await req("POST", f"/api/threads/{tid3}/guests",
