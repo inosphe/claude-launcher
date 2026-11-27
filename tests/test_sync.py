@@ -696,3 +696,130 @@ def test_cli_sync_reports_what_it_pushed(server, home, capsys):
     assert "+ profiles" in out
     assert cli.main(["sync"]) == 0
     assert "already in sync" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# a pulled profile is finished like 'claunch create' (claunch-b7xml)
+# --------------------------------------------------------------------------- #
+class _Tty:
+    """A stdin that is a terminal, so create's [Y/n] question is asked."""
+
+    def isatty(self):
+        return True
+
+
+@pytest.fixture
+def installs(monkeypatch):
+    """Record installs instead of writing the MCP server and skills."""
+    from claude_launcher import install as install_mod
+
+    calls = []
+
+    def fake(p):
+        calls.append(p.name)
+        return [f"mcp -> {p.name}"]
+
+    monkeypatch.setattr(install_mod, "install_into_profile", fake)
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    return calls
+
+
+def _pull_new_profile(server, name="relayed"):
+    from claude_launcher import profile
+
+    token = server.users.add("alice")
+    store.save({"profiles": {"work": {}}})
+    profile.create("work")  # this machine's own profile already has its directory
+    _configure(server.url, token)
+    server.docs.write("alice", {"profiles": {"work": {}, name: {}}}, 0)
+
+
+def test_sync_result_names_the_profiles_it_created(server, home):
+    _pull_new_profile(server)
+    result = sync.run("merge")
+    assert result.created_profiles == ["relayed"]
+    assert (home / "profiles" / "relayed").is_dir()
+    # idempotent: the next sync creates nothing
+    assert sync.run("merge").created_profiles == []
+
+
+def test_dry_run_creates_no_profile(server, home):
+    _pull_new_profile(server)
+    result = sync.run("merge", dry_run=True)
+    assert result.created_profiles == []
+    assert not (home / "profiles" / "relayed").exists()
+
+
+def test_cli_sync_install_flag_installs_into_the_new_profile(server, home, installs, capsys):
+    from claude_launcher import cli
+
+    _pull_new_profile(server)
+    assert cli.main(["sync", "--install"]) == 0
+    out = capsys.readouterr().out
+    assert "created profile 'relayed'" in out
+    assert "installed: mcp -> relayed" in out
+    assert installs == ["relayed"]
+
+
+def test_cli_sync_no_install_flag_skips_with_a_hint(server, home, installs, capsys):
+    from claude_launcher import cli
+
+    _pull_new_profile(server)
+    assert cli.main(["sync", "--no-install"]) == 0
+    assert "run 'claunch install relayed' later" in capsys.readouterr().out
+    assert installs == []
+
+
+@pytest.mark.parametrize("answer, expected", [("", ["relayed"]), ("y", ["relayed"]), ("n", [])])
+def test_cli_sync_asks_create_s_question_on_a_terminal(
+    server, home, installs, monkeypatch, capsys, answer, expected
+):
+    from claude_launcher import cli
+
+    asked = []
+    monkeypatch.setattr("sys.stdin", _Tty())
+    monkeypatch.setattr("builtins.input", lambda q: asked.append(q) or answer)
+    _pull_new_profile(server)
+    assert cli.main(["sync"]) == 0
+    assert asked == ["install the MCP server and skills into 'relayed'? [Y/n]: "]
+    assert installs == expected
+
+
+def test_cli_sync_without_a_terminal_does_not_ask(server, home, installs, monkeypatch, capsys):
+    from claude_launcher import cli
+
+    monkeypatch.setattr("builtins.input", lambda q: pytest.fail("asked without a terminal"))
+    _pull_new_profile(server)
+    assert cli.main(["sync"]) == 0
+    assert "install: skipped (stdin is not a terminal)" in capsys.readouterr().out
+    assert installs == []
+
+
+def test_cli_sync_in_a_managed_session_does_not_ask(server, home, installs, monkeypatch, capsys):
+    from claude_launcher import cli
+
+    monkeypatch.setenv("CLAUNCH_SESSION", "s-test")
+    monkeypatch.setattr("sys.stdin", _Tty())
+    monkeypatch.setattr("builtins.input", lambda q: pytest.fail("asked in a managed session"))
+    _pull_new_profile(server)
+    assert cli.main(["sync"]) == 0
+    assert "install: skipped in a managed session" in capsys.readouterr().out
+    assert installs == []
+
+
+def test_cli_sync_copies_the_parent_s_skills_into_a_pulled_child(server, home, installs, capsys):
+    from claude_launcher import cli, profile
+
+    token = server.users.add("alice")
+    store.save({"profiles": {"base": {}}})
+    parent = profile.create("base")
+    skill = parent.config_dir / "skills" / "hello"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: hello\n---\n", encoding="utf-8")
+    _configure(server.url, token)
+    server.docs.write("alice", {"profiles": {"base": {}, "kid": {"parent": "base"}}}, 0)
+
+    assert cli.main(["sync", "--no-install"]) == 0
+    out = capsys.readouterr().out
+    assert "copied from parent 'base' (skills: hello)" in out
+    assert (profile.resolve("kid").config_dir / "skills" / "hello" / "SKILL.md").is_file()

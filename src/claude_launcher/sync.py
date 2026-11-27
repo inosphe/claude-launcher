@@ -508,6 +508,10 @@ class SyncResult:
     #: Profiles this sync stopped declaring locally. Their directories survive
     #: (only ``claunch prune`` deletes those), so the CLI calls them out.
     dropped_profiles: List[str] = field(default_factory=list)
+    #: Profile names whose directory this sync created (bootstrap.reconcile).
+    #: They have a storage root and seeded config but not what ``claunch
+    #: create`` adds after that; the CLI finishes them (profile_init).
+    created_profiles: List[str] = field(default_factory=list)
 
     @property
     def changed(self) -> bool:
@@ -572,7 +576,7 @@ def run(
     if result.local_changes:
         apply_subset(target, cfg.sections)
         # A pulled profile is only usable once it has a CLAUDE_CONFIG_DIR.
-        bootstrap.reconcile()
+        result.created_profiles += [p.name for p in bootstrap.reconcile()]
 
     revision = remote.revision
     if mode != "down" and result.remote_changes:
@@ -630,7 +634,7 @@ def _retry_after_conflict(
     result.dropped_profiles = _dropped_profiles(local, target)
     if result.local_changes:
         apply_subset(target, cfg.sections)
-        bootstrap.reconcile()
+        result.created_profiles += [p.name for p in bootstrap.reconcile()]
     if not result.remote_changes:
         return newer, target, result
     return client.push(target, newer.revision), target, result
