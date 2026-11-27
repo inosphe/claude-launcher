@@ -314,7 +314,7 @@ class Server:
         the call runs here. Cancellations and the end of stdin are passed on
         to it.
         """
-        stdin = sys.stdin.buffer
+        stdin = detach_stdin()
         stdout = sys.stdout.buffer
         write_lock = threading.Lock()
         pending: Dict[object, threading.Event] = {}
@@ -400,6 +400,45 @@ class Server:
         if proxy is not None:
             proxy.close()
         return 0
+
+
+def detach_stdin():
+    """The binary reader for the host's requests, with fd 0 moved off the pipe.
+
+    Every subprocess this process starts without ``stdin=`` inherits fd 0. On
+    Windows, a child that inherits the request pipe while :meth:`Server.serve`
+    has a read pending on it does not exit: ``git rev-parse`` with
+    ``capture_output=True`` ran into its timeout every time (claunch-jtiaw,
+    cause unknown). The call sites are many (claunch-jtiaw.1 lists them), so
+    instead of passing ``stdin=DEVNULL`` at each, the pipe is duplicated to a
+    new descriptor that only this reader uses, and fd 0 is pointed at the null
+    device. Children then inherit the null device whatever they pass.
+
+    Only a ``sys.stdin`` that really is fd 0 is moved. Anything else (a test's
+    stand-in, a closed or missing stdin) is read as before, and so is fd 0
+    itself when any step of the move fails.
+    """
+    stream = sys.stdin
+    fallback = getattr(stream, "buffer", stream)
+    try:
+        if stream is None or stream.fileno() != 0:
+            return fallback
+    except (AttributeError, ValueError, OSError):
+        return fallback
+    try:
+        keep = os.dup(0)
+    except OSError:
+        return fallback
+    try:
+        nul = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(nul, 0)
+        finally:
+            os.close(nul)
+    except OSError:
+        os.close(keep)
+        return fallback
+    return os.fdopen(keep, "rb")
 
 
 def merge(name: str, servers: Sequence[Server],
