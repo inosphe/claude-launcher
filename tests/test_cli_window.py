@@ -352,6 +352,46 @@ def test_window_run_defer_aware_hands_the_command_to_a_runner(monkeypatch, tmp_p
     assert seen[0]["defer_aware"] is False
 
 
+
+def test_window_run_deferred_while_waiting_hands_its_place_to_a_runner(monkeypatch, tmp_path):
+    # claunch-az237.8.3: a defer that comes while the run waits is raised as
+    # QueuedDefer; a --defer-aware root hands the place to the same command
+    # line and exits 75; without --defer-aware nothing is handed.
+    import sys
+    from claude_launcher import test_window
+
+    grant = test_window.WindowGrant("targeted", "g-q", 1, "daemon", 0.0, None, _owns=False)
+    exc = test_window.QueuedDefer({"verdict": "defer", "by": "user (web)"}, grant,
+                                  wait=60, workers=1, label="x")
+
+    def deferred(cls, **kw):
+        raise exc
+
+    handed = []
+    monkeypatch.setattr(test_window, "acquire", deferred)
+    monkeypatch.setattr(test_window, "defer_waiting",
+                        lambda e, argv: handed.append((e, argv)) or 75)
+    monkeypatch.setattr(sys, "argv", ["claunch", "window", "run", "--defer-aware", "--", "true"])
+    marker = tmp_path / "ran"
+    args = _run_args(sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')")
+    args.defer_aware = True
+    assert cli_window._cmd_run(args) == 75
+    assert not marker.exists()
+    [(got, argv)] = handed
+    assert got is exc and argv[3:] == ["window", "run", "--defer-aware", "--", "true"]
+
+    handed.clear()
+    args.defer_aware = False
+    assert cli_window._cmd_run(args) == 1
+    assert handed == [] and not marker.exists()
+
+    def refused(e, argv):
+        raise test_window.WindowUnavailable("no place")
+
+    monkeypatch.setattr(test_window, "defer_waiting", refused)
+    args.defer_aware = True
+    assert cli_window._cmd_run(args) == 1
+
 def test_window_run_as_a_runner_keeps_the_commands_exit_on_a_defer(monkeypatch, capsys):
     import sys
     from claude_launcher import test_window

@@ -26,10 +26,11 @@ from claude_launcher.daemon.window import WindowManager
 PROC = pytest.mark.skipif(not os.path.isdir("/proc"), reason="needs /proc for the tree")
 
 
-def _make(tmp_path) -> WindowManager:
+def _make(tmp_path, *, targeted: int = 0) -> WindowManager:
+    """``targeted`` is the targeted cap (0 = none): 1 makes a second run wait."""
     shape = dict(window_mod.DEFAULT_LIMITS, lane_targeted=0, lane_sweep=0)
     return WindowManager(
-        None, caps=lambda: (1, 0), limits=lambda: shape,
+        None, caps=lambda: (1, targeted), limits=lambda: shape,
         state_path=tmp_path / "window.json", cores=32,
     )
 
@@ -170,6 +171,11 @@ def test_a_handed_grant_outlives_its_root_and_ends_with_its_runner(tmp_path):
             root.wait()
             # The root is gone; the grant names the live runner, so it stays.
             assert [h["grant_id"] for h in w.status()["holders"]] == [gid]
+            # ... through a reap too: the start time moved with the pid, so
+            # the runner does not read as a reused pid (claunch-az237.8.3).
+            assert window_mod.bound_exit_reason(w._holder(gid)) is None
+            w._reap()
+            assert [h["grant_id"] for h in w.status()["holders"]] == [gid]
             assert w.release(gid, owner_pid=runner, protect_live=True)
             row = _history(tmp_path)[-1]
             assert row["grant_id"] == gid
@@ -224,6 +230,232 @@ def _zombie(pid: int) -> bool:
     return stat[stat.rfind(")") + 2:].split()[0] == "Z"
 
 
+# ---- a deferred waiter keeps its place (claunch-az237.8.3) ---------------- #
+
+def _spawn_root():
+    root = subprocess.Popen([sys.executable, "-c", ROOT], stdout=subprocess.PIPE, text=True)
+    return root, int(root.stdout.readline())
+
+
+def _end(root, runner):
+    import contextlib
+
+    with contextlib.suppress(OSError):
+        os.kill(root.pid, 9)
+    root.wait()
+    with contextlib.suppress(OSError):
+        os.kill(runner, 9)
+
+
+async def _queue_deferrable(w, root_pid, rid, **kw):
+    """A bound waiter that can hand its place on, behind a held run."""
+    task = asyncio.create_task(w.acquire(
+        "targeted", session=None, pid=root_pid, bound=True, wait=30, request_id=rid,
+        defer_aware=True, defer_queued=True, **kw))
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if w._queued(rid) is not None:
+            break
+    assert w._queued(rid) is not None
+    return task
+
+
+def test_only_a_waiter_that_can_hand_its_place_on_is_deferred(tmp_path):
+    async def run():
+        w = _make(tmp_path, targeted=1)
+        await w.acquire("targeted", session=None, pid=os.getpid())
+        me = os.getpid()
+        # defer_aware alone is a client from before claunch-az237.8.3.
+        old = asyncio.create_task(w.acquire(
+            "targeted", session=None, pid=me, bound=True, wait=30,
+            request_id="aaaaaaaaaaa1", defer_aware=True))
+        # defer_queued without a request id cannot be rejoined.
+        unbound = asyncio.create_task(w.acquire(
+            "targeted", session=None, pid=me, wait=30, defer_aware=True, defer_queued=True))
+        await asyncio.sleep(0.1)
+        queue = w.status()["queue"]
+        assert len(queue) == 2
+        for row in queue:
+            assert "has nothing to defer" in w.judge(row["grant_id"], "defer")["error"]
+            assert w.verdict_of(row["grant_id"]) is None
+            w.cancel(row["grant_id"])
+        await asyncio.wait_for(asyncio.gather(old, unbound), 5)
+
+    asyncio.run(run())
+
+
+@PROC
+def test_a_deferred_waiter_keeps_its_place_and_its_runner_takes_it(tmp_path):
+    """The queued half of defer: the root is answered ``deferred``, hands
+    the place to its runner and exits; the runner asks again with the
+    request id and is granted in that place, ahead of a later waiter."""
+    async def run():
+        root, runner = _spawn_root()
+        try:
+            w = _make(tmp_path, targeted=1)
+            held = await w.acquire("targeted", session=None, pid=os.getpid())
+            rid = "b0b0b0b0b0b1"
+            waiting = await _queue_deferrable(w, root.pid, rid)
+            later = asyncio.create_task(
+                w.acquire("targeted", session=None, pid=os.getpid(), wait=30))
+            await asyncio.sleep(0.05)
+            assert [q["grant_id"] for q in w.status()["queue"]][0] == rid
+            view = w.status()["queue"][0]
+            assert view["defer_queued"] is True and view["defer_aware"] is True
+
+            judged = w.judge(rid, "defer", by="user (web)", reason="")
+            assert judged["state"] == "queued"
+            answer = await asyncio.wait_for(waiting, 5)
+            assert answer["deferred"] is True and answer["granted"] is False
+            assert answer["verdict"]["verdict"] == "defer"
+            # Still first in the queue, detached for its runner.
+            assert w.status()["queue"][0]["grant_id"] == rid
+            assert w._queued(rid)["detached_at"]
+
+            tree = lambda r: [runner]  # noqa: E731
+            assert "not a process the run's root" in w.handoff(rid, os.getpid(), tree)["error"]
+            moved = w.handoff(rid, runner, tree)
+            assert moved == {"state": "queued", "grant_id": rid, "pid": runner,
+                             "from": root.pid}
+            assert "already handed off" in w.handoff(rid, runner, tree)["error"]
+
+            rejoin = asyncio.create_task(w.acquire(
+                "targeted", session=None, pid=runner, bound=True, wait=30,
+                request_id=rid, defer_aware=True, defer_queued=True))
+            await asyncio.sleep(0.1)
+            assert not rejoin.done(), "the runner waits in the place"
+            assert "detached_at" not in w._queued(rid)
+            w.release(held["grant_id"])
+            got = await asyncio.wait_for(rejoin, 5)
+            assert got["granted"] and got["grant_id"] == rid and got.get("rejoined")
+            holder = w._holder(rid)
+            assert holder["pid"] == runner and holder["verdict"]["verdict"] == "defer"
+            assert window_mod.bound_exit_reason(holder) is None
+            assert not later.done(), "the later waiter is still behind it"
+            w.release(rid, owner_pid=runner)
+            row = [r for r in _history(tmp_path) if r["grant_id"] == rid][-1]
+            assert row["end"] == "human_defer"
+            assert row["handed_off"]["from"] == root.pid
+            await asyncio.wait_for(later, 5)
+        finally:
+            _end(root, runner)
+
+    asyncio.run(run())
+
+
+@PROC
+def test_a_root_that_exits_before_its_runner_rejoins_leaves_the_place(tmp_path):
+    """The race: the daemon answered ``deferred``, the place was handed to
+    the runner, and the root exits 75 before the runner has asked again.
+    No reap, no dropped connection and no restart takes the place away."""
+    async def run():
+        root, runner = _spawn_root()
+        try:
+            w = _make(tmp_path, targeted=1)
+            held = await w.acquire("targeted", session=None, pid=os.getpid())
+            rid = "c0c0c0c0c0c1"
+            waiting = await _queue_deferrable(w, root.pid, rid)
+            behind = await _queue_deferrable(w, os.getpid(), "c0c0c0c0c0c2")
+            w.judge(rid, "defer")
+            assert (await asyncio.wait_for(waiting, 5))["deferred"]
+            assert w.handoff(rid, runner, lambda r: [runner])["state"] == "queued"
+            root.kill()
+            root.wait()
+
+            assert w._reap() is False or w._queued(rid) is not None
+            assert w._queued(rid) is not None, "reaped with its root"
+            assert w._detach(rid) is True and w._queued(rid) is not None
+            # A restarted daemon reads the place back (the machine's file).
+            again = _make(tmp_path, targeted=1)
+            again._daemon_pid = -1  # another daemon's state, as after a restart
+            assert again._queued(rid) is not None
+            assert [q["grant_id"] for q in w.status()["queue"]][:2] == [rid, "c0c0c0c0c0c2"]
+
+            rejoin = asyncio.create_task(w.acquire(
+                "targeted", session=None, pid=runner, bound=True, wait=30,
+                request_id=rid, defer_aware=True, defer_queued=True))
+            await asyncio.sleep(0.1)
+            assert w.status()["queue"][0]["grant_id"] == rid
+            w.release(held["grant_id"])
+            got = await asyncio.wait_for(rejoin, 5)
+            assert got["granted"] and got["grant_id"] == rid
+            assert not behind.done()
+            w.cancel("c0c0c0c0c0c2")
+            await asyncio.wait_for(behind, 5)
+        finally:
+            _end(root, runner)
+
+    asyncio.run(run())
+
+
+@PROC
+def test_a_deferred_place_nobody_takes_lapses(tmp_path):
+    """A root that never hands off (it died at the answer): the place is
+    detached and goes after REATTACH_GRACE, as a broken connection's."""
+    async def run():
+        root, runner = _spawn_root()
+        try:
+            w = _make(tmp_path, targeted=1)
+            await w.acquire("targeted", session=None, pid=os.getpid())
+            rid = "d0d0d0d0d0d1"
+            waiting = await _queue_deferrable(w, root.pid, rid)
+            w.judge(rid, "defer")
+            assert (await asyncio.wait_for(waiting, 5))["deferred"]
+            w._queued(rid)["detached_at"] = time.time() - window_mod.REATTACH_GRACE - 1
+            w._reap()
+            assert w._queued(rid) is None
+            # The verdict reached nobody but the history (verdict_end).
+            assert [r for r in _history(tmp_path) if r["grant_id"] == rid][-1]["end"] \
+                == "human_defer_forced"
+        finally:
+            _end(root, runner)
+
+    asyncio.run(run())
+
+
+@PROC
+def test_the_handoff_api_takes_a_deferred_waiter(home, tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        window = _make(tmp_path, targeted=1)
+        app = build_app(manager, "secret", started_at=time.monotonic(), window=window)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        headers = {"Authorization": "Bearer secret"}
+        root, runner = _spawn_root()
+        try:
+            await window.acquire("targeted", session=None, pid=os.getpid())
+            rid = "e0e0e0e0e0e1"
+            waiting = await _queue_deferrable(window, root.pid, rid)
+            given = await client.post(
+                "/api/window/verdict", json={"grant_id": rid, "verdict": "defer"},
+                headers=headers)
+            assert given.status == 200
+            assert (await given.json())["state"] == "queued"
+            assert (await asyncio.wait_for(waiting, 5))["deferred"]
+            stranger = await client.post(
+                "/api/window/handoff", json={"grant_id": rid, "pid": os.getpid()},
+                headers=headers)
+            assert stranger.status == 409
+            moved = await client.post(
+                "/api/window/handoff", json={"grant_id": rid, "pid": runner},
+                headers=headers)
+            assert moved.status == 200
+            assert (await moved.json())["state"] == "queued"
+            assert window._queued(rid)["pid"] == runner
+        finally:
+            _end(root, runner)
+            await client.close()
+            await manager.shutdown_all()
+
+    asyncio.run(run())
+
+
 # ---- the API ---------------------------------------------------------------- #
 
 @PROC
@@ -235,7 +467,7 @@ def test_the_handoff_api_checks_the_tree_and_the_verdict_api_takes_defer(home, t
 
     async def run():
         manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
-        window = _make(tmp_path)
+        window = _make(tmp_path, targeted=1)
         app = build_app(manager, "secret", started_at=time.monotonic(), window=window)
         client = TestClient(TestServer(app))
         await client.start_server()
@@ -548,3 +780,237 @@ def test_verdict_line_names_a_defer():
     line = test_window.verdict_line({"verdict": "defer", "by": "user (web)"})
     assert line == "HUMAN VERDICT: defer by user (web) — counted as deferred"
     assert test_window.VERDICT_EXIT["defer"] == 75 == window_mod.VERDICT_EXIT["defer"]
+
+
+# ---- the root and its runner, deferred while waiting (claunch-az237.8.3) --- #
+
+#: Points ``test_window`` at the test's daemon (argv[1] = its URL), then runs
+#: the rest of the script.
+_CONNECT = (
+    "import os, sys\n"
+    "from claude_launcher import daemon_client, test_window\n"
+    "_url = os.environ['DEFER_TEST_URL']\n"
+    "daemon_client.connect = lambda: daemon_client.DaemonClient(_url, 'secret', actor='')\n"
+)
+
+#: The root: queues defer_aware, and on a queued defer hands its place to a
+#: runner that is this same script with ``runner`` as argv[1].
+QUEUED_ROOT = _CONNECT + (
+    "import json, time\n"
+    "seen, go = sys.argv[2], sys.argv[3]\n"
+    "if sys.argv[1] == 'runner':\n"
+    "    g = test_window.acquire('targeted', wait=30, defer_aware=True)\n"
+    "    env = g.child_env()\n"
+    "    open(seen, 'w').write(json.dumps({'grant': env.get(test_window.WINDOW_GRANT_ENV),\n"
+    "        'runner': test_window.is_runner(), 'pid': os.getpid(),\n"
+    "        'handover': env.get(test_window.WINDOW_DEFER_RUNNER_ENV)}))\n"
+    "    while not os.path.exists(go): time.sleep(0.05)\n"
+    "    g.release()\n"
+    "    sys.exit(test_window.runner_exit(3))\n"
+    "try:\n"
+    "    test_window.acquire('targeted', wait=30, defer_aware=True)\n"
+    "except test_window.QueuedDefer as exc:\n"
+    "    print('QUEUED', exc.grant.grant_id, flush=True)\n"
+    "    code = test_window.defer_waiting(\n"
+    "        exc, [sys.executable, __file__, 'runner', seen, go])\n"
+    "    sys.exit(code)\n"
+    "sys.exit(9)\n"
+)
+
+
+class _Served:
+    """The daemon's app on a real port in a thread: the root and its runner
+    are other processes and talk HTTP to it."""
+
+    def __init__(self, home, tmp_path):
+        import threading
+
+        from aiohttp import web
+
+        from claude_launcher.daemon.api import build_app
+        from claude_launcher.daemon.manager import SessionManager
+
+        self.window = _make(tmp_path, targeted=1)
+        self.loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        async def start():
+            self.manager = SessionManager(idle_threshold=0.5, scrollback=100,
+                                          restore_default=False)
+            app = build_app(self.manager, "secret", started_at=time.monotonic(),
+                            window=self.window)
+            self.runner = web.AppRunner(app)
+            await self.runner.setup()
+            site = web.TCPSite(self.runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+            self.url = f"http://127.0.0.1:{port}"
+
+        def serve():
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_until_complete(start())
+            ready.set()
+            self.loop.run_forever()
+
+        self.thread = threading.Thread(target=serve, daemon=True)
+        self.thread.start()
+        assert ready.wait(20)
+        from claude_launcher import daemon_client
+
+        self.client = daemon_client.DaemonClient(self.url, "secret", actor="")
+
+    def close(self):
+        async def stop():
+            await self.runner.cleanup()
+            await self.manager.shutdown_all()
+
+        asyncio.run_coroutine_threadsafe(stop(), self.loop).result(20)
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(10)
+
+
+def _until(pred, within: float = 20.0):
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        got = pred()
+        if got:
+            return got
+        time.sleep(0.05)
+    raise AssertionError("timed out waiting")
+
+
+@PROC
+@pytest.mark.parametrize("stale_grant", [False, True], ids=["no-grant-env", "grant-env-dropped"])
+def test_a_root_deferred_while_waiting_exits_75_and_its_runner_takes_the_place(
+        home, tmp_path, stale_grant):
+    """End to end, over HTTP: a person defers a waiting run; the root exits
+    75 with a done file named, the runner rejoins the same place, is granted
+    it when the window frees, and writes its own exit to the done file.
+
+    The runner's pytest environment carries the place's grant id either way
+    -- whether the root's own environment had a grant id that was dropped
+    before acquire (``grant-env-dropped``: ``CLAUNCH_WINDOW_GRANT_ID`` of the
+    calling pytest, which the root must not inherit, or it never queues) or
+    had none at all."""
+    served = _Served(home, tmp_path)
+    seen, go = tmp_path / "seen.json", tmp_path / "go"
+    script = tmp_path / "root.py"
+    script.write_text(QUEUED_ROOT)
+    env = dict(os.environ, DEFER_TEST_URL=served.url, CLAUNCH_SCRATCH=str(tmp_path))
+    env.pop("CLAUNCH_SESSION", None)
+    for key in (test_window.WINDOW_GRANT_ENV, test_window.WINDOW_CLASS_ENV,
+                test_window.WINDOW_WORKERS_ENV, test_window.WINDOW_DEFER_RUNNER_ENV):
+        env.pop(key, None)
+    if stale_grant:
+        # What the parent pytest exported; the root's caller drops it (as
+        # changed_tests' own pytest children do not see it either).
+        env[test_window.WINDOW_GRANT_ENV] = ""
+    root = None
+    try:
+        held = served.client.post("/api/window/acquire", {
+            "class": "targeted", "session": None, "pid": os.getpid(), "wait": 0})
+        assert held["granted"]
+        # A file, not a pipe: the runner inherits the root's stdout and lives
+        # on, so a pipe would not reach EOF when the root exits.
+        log = tmp_path / "root.out"
+        with log.open("w") as sink:
+            root = subprocess.Popen([sys.executable, str(script), "root", str(seen), str(go)],
+                                    env=env, stdout=sink, text=True)
+        rid = _until(lambda: next((q["grant_id"] for q in served.window.status()["queue"]), None))
+        judged = served.client.post("/api/window/verdict",
+                                    {"grant_id": rid, "verdict": "defer"})
+        assert judged["state"] == "queued"
+        root.wait(timeout=30)
+        out = log.read_text()
+        assert root.returncode == test_window.DEFER_EXIT, out
+        assert f"QUEUED {rid}" in out
+        done = tmp_path / "window-defer" / f"{rid}.done"
+        pid_file = tmp_path / "window-defer" / f"{rid}.pid"
+        assert str(done) in out
+        runner = int(pid_file.read_text())
+        os.kill(runner, 0)
+        assert not done.exists()
+
+        # The place waits for the runner; it is not granted while the window is held.
+        entry = _until(lambda: (served.window._queued(rid) or {}).get("pid") == runner
+                       and "detached_at" not in served.window._queued(rid)
+                       and served.window._queued(rid))
+        assert entry["handed_off"]["from"] == root.pid
+        assert not seen.exists()
+        served.client.post("/api/window/release",
+                           {"grant_id": held["grant_id"], "owner_pid": os.getpid()})
+        view = json.loads(_until(lambda: seen.exists() and seen.read_text()))
+        assert view == {"grant": rid, "runner": True, "pid": runner, "handover": None}
+        assert served.window._holder(rid)["pid"] == runner
+        go.write_text("")
+        assert _read_done(done, time.monotonic() + 20).strip() == "3"
+        row = _until(lambda: next((r for r in _history(tmp_path) if r["grant_id"] == rid), None))
+        assert row["end"] == "human_defer"
+    finally:
+        go.write_text("")
+        if root is not None and root.poll() is None:
+            root.kill()
+            root.wait()
+        served.close()
+
+
+def test_a_caller_that_knows_only_human_verdict_still_exits_75():
+    """An old caller (``except HumanVerdict``) of a queued defer stops with
+    the verdict's exit; nothing runs outside the window."""
+    grant = test_window.WindowGrant("targeted", "g1", 1, "daemon", 0.0, None, _owns=False)
+    exc = test_window.QueuedDefer({"verdict": "defer", "by": "user"}, grant,
+                                  wait=10, workers=1, label="x")
+    assert isinstance(exc, test_window.HumanVerdict)
+    assert exc.exit_code == test_window.DEFER_EXIT
+    grant.release()  # holds nothing: a no-op
+
+
+def test_a_defer_aware_request_says_it_can_hand_its_place_on(monkeypatch):
+    sent = []
+
+    class _Client:
+        def post(self, path, body, **kwargs):
+            sent.append(dict(body))
+            return {"granted": True, "grant_id": "g2", "advisory_n": 1}
+
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: _Client())
+    monkeypatch.delenv(test_window.WINDOW_GRANT_ENV, raising=False)
+    test_window.acquire("targeted", wait=0, defer_aware=True).release()
+    test_window.acquire("targeted", wait=0, verdict_aware=True).release()
+    assert sent[0]["defer_queued"] is True and sent[0]["defer_aware"] is True
+    assert "defer_queued" not in sent[1]
+
+
+def test_a_queued_defer_answer_is_raised_with_its_place(monkeypatch):
+    class _Client:
+        def post(self, path, body, **kwargs):
+            return {"granted": False, "grant_id": body["request_id"], "deferred": True,
+                    "verdict": {"verdict": "defer", "by": "user (web)"}}
+
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: _Client())
+    monkeypatch.delenv(test_window.WINDOW_GRANT_ENV, raising=False)
+    with pytest.raises(test_window.QueuedDefer) as got:
+        test_window.acquire("targeted", wait=30, defer_aware=True, workers=2, label="L")
+    assert got.value.grant.grant_id and got.value.workers == 2 and got.value.label == "L"
+    assert 0 < got.value.wait <= 30
+
+
+def test_a_daemon_from_before_the_queued_defer_answers_as_before(monkeypatch):
+    """Old-daemon compatibility: a daemon that does not know ``defer_queued``
+    ignores it, never answers ``deferred``, and a verdict on a waiting run
+    stays a plain HumanVerdict (nothing is handed, nothing runs)."""
+    seen = []
+
+    class _Old:
+        def post(self, path, body, **kwargs):
+            seen.append(body)
+            return {"granted": False, "grant_id": body["request_id"],
+                    "verdict": {"verdict": "skip", "by": "user (web)"}}
+
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda: _Old())
+    monkeypatch.delenv(test_window.WINDOW_GRANT_ENV, raising=False)
+    with pytest.raises(test_window.HumanVerdict) as got:
+        test_window.acquire("targeted", wait=30, defer_aware=True)
+    assert not isinstance(got.value, test_window.QueuedDefer)
+    assert got.value.exit_code == 0
+    assert seen[0]["defer_queued"] is True

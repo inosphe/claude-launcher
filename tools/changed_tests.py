@@ -3988,6 +3988,20 @@ def main(argv: Optional[list] = None) -> int:
             verdict_aware=True,
             defer_aware=bool(args.defer_aware),
         )
+    except test_window.QueuedDefer as exc:
+        # A person deferred this run while it waited (claunch-az237.8.3): the
+        # same command, as this root's runner, takes the run's place in the
+        # queue, runs the tests and files the receipt; this root exits 75.
+        if not args.defer_aware or test_window.is_runner():
+            print(f"cannot run selected tests: {exc}", file=sys.stderr)
+            return CANNOT_TELL
+        runner = [sys.executable, str(Path(__file__).resolve()),
+                  *(sys.argv[1:] if argv is None else argv)]
+        try:
+            return test_window.defer_waiting(exc, runner)
+        except test_window.WindowUnavailable as why:
+            print(f"cannot run selected tests: {why}", file=sys.stderr)
+            return CANNOT_TELL
     except test_window.HumanVerdict as exc:
         # A person judged this run while it waited (claunch-az237.8): nothing
         # ran, and the receipt says so -- no counts, the verdict, its exit.

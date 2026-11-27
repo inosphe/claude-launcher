@@ -519,6 +519,20 @@ def pid_start(pid: int) -> Optional[int]:
         return None
 
 
+def _defer_queued(entry: dict) -> bool:
+    """May this waiter be deferred: its request said it can hand its place
+    to a runner (``defer_queued``) and that runner can ask again with the
+    same request id (``bound``, ``reattach``)."""
+    return bool(entry.get("defer_aware") and entry.get("defer_queued")
+                and entry.get("bound") and entry.get("reattach"))
+
+
+def _handed_defer(entry: dict) -> bool:
+    """A deferred waiter whose root handed its place to its runner."""
+    return (entry.get("verdict") or {}).get("verdict") == "defer" and bool(
+        entry.get("handed_off"))
+
+
 def bound_exit_reason(entry: dict) -> Optional[str]:
     """Why a bound grant's process is gone, or None while it runs.
 
@@ -1948,9 +1962,12 @@ class WindowManager:
                 # Running elsewhere: it neither takes a slot here nor blocks
                 # the entries behind it, and keeps its place for a revoke.
                 continue
-            if entry.get("verdict"):
+            if entry.get("verdict") and not _handed_defer(entry):
                 # A person ended it before it ran (claunch-az237.8): it is
-                # never granted, only answered.
+                # never granted, only answered. A deferred waiter is granted
+                # once its root handed the place to its runner
+                # (claunch-az237.8.3); until the runner rejoins it is
+                # detached and skipped below.
                 continue
             if entry.get("detached_at"):
                 # Its client is not connected to take a grant; it keeps its
@@ -2000,6 +2017,7 @@ class WindowManager:
         verdict_signal: bool = False,
         verdict_aware: bool = False,
         defer_aware: bool = False,
+        defer_queued: bool = False,
     ) -> dict:
         """Grant the window, or queue for it up to ``wait`` seconds.
 
@@ -2011,7 +2029,9 @@ class WindowManager:
         (claunch-az237.8.1) says the requester also runs its tests in a
         runner it can hand the grant to (:meth:`handoff`), so it may be
         deferred; it implies ``verdict_aware``. Off unless the request says
-        so, one run at a time.
+        so, one run at a time. ``defer_queued`` (claunch-az237.8.3, with
+        ``defer_aware``) says the requester can also hand a place in the
+        queue to its runner, so it may be deferred while it waits.
 
         ``bound`` marks a grant held for the requesting pid's lifetime
         (:meth:`_dead`). ``gone`` reports that the long-poll's client has
@@ -2095,6 +2115,8 @@ class WindowManager:
             entry["verdict_aware"] = True
         if defer_aware:
             entry["defer_aware"] = True
+            if defer_queued:
+                entry["defer_queued"] = True
         if bound:
             entry["bound"] = True
             if verdict_signal:
@@ -2443,7 +2465,10 @@ class WindowManager:
         the caller then ends the root's descendants (:func:`descendants`) --
         the root reads the verdict, exits 0 or 1 and releases. A waiting run
         never starts: the entry leaves the queue and its long-poll answers
-        with the verdict instead of a grant. A run borrowed by another
+        with the verdict instead of a grant. A waiting run that is deferred
+        keeps its place: its long-poll answers ``deferred``, its root hands
+        the place to its runner (:meth:`handoff`) and the runner waits on
+        in it (claunch-az237.8.3). A run borrowed by another
         machine is refused (claunch-az237.8.2 carries that).
 
         Returns ``{"state": "held"|"queued", "pid", "grant_id", "verdict"}``
@@ -2469,9 +2494,14 @@ class WindowManager:
             # leave the result to it; any other root would end its tests.
             return {"error": "this run cannot be deferred (its request did not "
                              "say defer_aware); skip or reject it instead"}
-        if verdict == "defer" and queued is not None:
-            return {"error": "a waiting run has nothing to defer: it has not "
-                             "started; skip or reject it instead"}
+        if verdict == "defer" and queued is not None and not _defer_queued(queued):
+            # A waiter is deferred by handing its place to a runner that asks
+            # again with the same request id (claunch-az237.8.3). A request
+            # that did not say it can (``defer_queued``, a client from before
+            # it) or cannot rejoin would leave the place to nobody.
+            return {"error": "a waiting run has nothing to defer: its request "
+                             "cannot hand its place in the queue to a runner; "
+                             "skip or reject it instead"}
         if not entry.get("verdict_aware"):
             # Its requester (tools/browser_job.py, a daemon cleanup, a shell's
             # ``claunch window acquire``, code from before claunch-az237.8)
@@ -2507,36 +2537,58 @@ class WindowManager:
         until the tests end (claunch-az237.8.1). The grant names one pid, and
         a bound grant whose pid is gone is reaped (:meth:`_dead`), so the
         root moves it to the runner first and exits only on this answer.
-        Refused unless the run is held here, judged ``defer``, not yet handed
-        off, and ``pid`` is a live descendant of the grant's pid
+        A waiting run is handed off the same way (claunch-az237.8.3): its
+        place names the runner, which then asks again with the request id
+        (:meth:`_rejoin`); until it does, the place is detached and kept for
+        :data:`REATTACH_GRACE`.
+
+        Refused unless the run is held or waits here, judged ``defer``, not
+        yet handed off, and ``pid`` is a live descendant of the grant's pid
         (``descendants(root)`` lists them -- ``memory_guard.process_tree``
         less the root): only the root can hand its own run on, and only to a
         process it started.
         """
         holder = self._holder(grant_id)
-        if holder is None:
+        queued = None if holder is not None else self._queued(grant_id)
+        entry = holder if holder is not None else queued
+        if entry is None:
             return {"error": "no such run in the window"}
-        if (holder.get("verdict") or {}).get("verdict") != "defer":
+        if (entry.get("verdict") or {}).get("verdict") != "defer":
             return {"error": "only a deferred run is handed off"}
-        if holder.get("handed_off"):
+        if entry.get("handed_off"):
             return {"error": "this run was already handed off",
-                    "pid": int(holder.get("pid") or 0)}
-        root = int(holder.get("pid") or 0)
-        if root <= 0 or not self._mine(holder):
+                    "pid": int(entry.get("pid") or 0)}
+        root = int(entry.get("pid") or 0)
+        if root <= 0 or not self._mine(entry):
             return {"error": "this run has no root process here to hand off from"}
+        if queued is not None and not self._reattachable(queued):
+            return {"error": "this waiting run cannot be rejoined by a runner"}
         if pid <= 0 or pid == root or pid not in descendants(root):
             return {"error": f"pid {pid} is not a process the run's root {root} started"}
-        holder["pid"] = int(pid)
-        holder["handed_off"] = {"from": root, "at": _utcnow()}
+        entry["pid"] = int(pid)
+        if holder is not None and holder.get("bound"):
+            # The recorded start time is the root's: left as it was, the
+            # runner reads as a reused pid and the grant is reaped at the
+            # next _reap (claunch-az237.8.3).
+            holder["pid_start"] = pid_start(int(pid))
+        entry["handed_off"] = {"from": root, "at": _utcnow()}
+        state = "held" if holder is not None else "queued"
         self._save()
-        log.info("window: %s deferred, handed from pid %s to %s", grant_id, root, pid)
-        return {"state": "held", "grant_id": grant_id, "pid": int(pid), "from": root}
+        log.info("window: %s deferred (%s), handed from pid %s to %s",
+                 grant_id, state, root, pid)
+        return {"state": state, "grant_id": grant_id, "pid": int(pid), "from": root}
 
     @_shared
     def holder_view(self, grant_id: str) -> Optional[dict]:
         """A copy of one held grant, or None."""
         holder = self._holder(grant_id)
         return dict(holder) if holder is not None else None
+
+    @_shared
+    def run_view(self, grant_id: str) -> Optional[dict]:
+        """A copy of one held or waiting run, or None."""
+        entry = self._holder(grant_id) or self._queued(grant_id)
+        return dict(entry) if entry is not None else None
 
     @_shared
     def verdict_of(self, grant_id: str) -> Optional[dict]:
@@ -2552,6 +2604,18 @@ class WindowManager:
         if entry is None or not entry.get("verdict"):
             return None
         verdict = clean_verdict(entry["verdict"])
+        if (verdict or {}).get("verdict") == "defer":
+            # A deferred waiter keeps its place (claunch-az237.8.3). Its root
+            # is answered ``deferred`` and hands the place to its runner;
+            # the runner's own request then waits on in it (None here).
+            if entry.get("handed_off"):
+                return None
+            # The root's long-poll ends with this answer: the place waits
+            # detached for the runner, as after a broken connection.
+            entry.setdefault("detached_at", time.time())
+            self._save()
+            return {"granted": False, "grant_id": grant_id, "verdict": verdict,
+                    "deferred": True}
         self._unqueue(grant_id, "judged")
         self._save()
         return {"granted": False, "grant_id": grant_id, "verdict": verdict}
@@ -3153,6 +3217,9 @@ class WindowManager:
                     "verdict": clean_verdict(entry.get("verdict")),
                     "verdict_aware": bool(entry.get("verdict_aware")),
                     "defer_aware": bool(entry.get("defer_aware")),
+                    # A waiter may be deferred only when its runner can take
+                    # its place (judge; claunch-az237.8.3).
+                    "defer_queued": _defer_queued(entry),
                     "estimate": self.estimate(entry["cls"], entry.get("label") or ""),
                 }
             )

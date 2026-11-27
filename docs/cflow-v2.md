@@ -2369,6 +2369,8 @@ Finding이다.
 choose(`proceed` | `act`, `require_reason`)이고, 남은 항목의 처분은 그 다음의
 `end-decision`이 사람에게 묻는다.
 예외는 `test-continue-gate`(claunch-uucld)다. 표적 테스트 루프 `tests`와 `settle: race`로 실행되며, `keep-continue`는 `user-continued`를 발생시켜 `test-continued`로 간다. 사용자만 고를 수 있고 사유가 필요하다. 응답이 없으면 루프가 끝날 때 선택지는 닫힌다. 허용 목록은 `tests/test_cflow2_improv_worker.py`의 `USER_CHOOSE_ALLOWED`다.
+
+`keep-continue`는 착지 트리 측정(`tools/preview_land.py`) 회차에만 선다(claunch-az237.8.3): 옵션의 `when`이 `review`의 `preview == true`를 요구한다. `tools/changed_tests.py`로 재는 회차는 결과 대기를 헤더바의 Defer로 한다. `targeted-test`가 그 명령에 `--defer-aware`를 붙이고(mode=main·preview 회차는 붙이지 않는다), 사람이 Defer를 누르면 실행 중이든 창을 기다리는 중이든 루트는 러너에 창이나 대기 자리를 넘기고 exit 75로 끝난다. `targeted-test`는 그때 `deferred {done, pid, reason, by}`(러너의 done 파일·pid, 빈 사유는 `(none)`)로 끝나고, `tests-gate`의 catch `deferred`가 같은 `test-continued`로 보낸다. pending_tests·pending_max·착지 요청의 계약은 그대로다. 대기 중 실행의 Defer는 요청이 `defer_queued`를 보낸 실행에만 열리고(`daemon/window.py` `judge`·`handoff`, `test_window.defer_waiting`), 이 변경 전의 데몬에서는 거절된다. preview_land 실행을 러너에 넘기는 확장은 claunch-az237.8의 후속 이슈다.
 실행 중인 표적 테스트나 통합 요청 직전 재측정을 사람이 생략하는 런의 선택(`test-skip-gate`, claunch-dsr4o; `integration-test-skip-gate`, claunch-h1xil)은 claunch-az237.8.1에서 없어졌다. 그 생략은 세션 헤더바·Window 페이지의 window 판정(skip/reject)이고, 판정된 실행의 exit 코드와 영수증 `human_verdict`를 `targeted-test`(재측정이면 `integration-validation`)가 읽는다.
 `workspace-gate`는 작업 위치의 불합치나 판정 불가에 대해 `current`,
 `new-worktree`, `retry`, `stop` 중 하나를 사람이 선택한다. `new-worktree`의

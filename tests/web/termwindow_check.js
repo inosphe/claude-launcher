@@ -310,6 +310,17 @@ ctx.setPage("terminal");
           return byClass(strip, "tw-defer").length === 0;
         })());
 
+  check("a waiting row whose runner can take its place has defer (claunch-az237.8.3)",
+        (() => {
+          ctx.renderTermWindow(VIEW({
+            waiting: [{ grant_id: "q7", cls: "targeted", label: "t", position: 1, ahead: 0,
+                        enqueued_at: ago(5), waited_seconds: 5, reason: "", estimate: null,
+                        verdict_aware: true, defer_aware: true, defer_queued: true }],
+          }));
+          const btn = byClass(strip, "tw-defer")[0];
+          return !!btn && !btn.disabled;
+        })());
+
   /* ---- a person's defer (claunch-az237.8.1) ---- */
   ctx.renderTermWindow(VIEW({ holding: [HOLD()] }));
   check("a run that cannot be deferred has no defer button (absent, not off)",
