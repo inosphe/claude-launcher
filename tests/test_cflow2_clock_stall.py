@@ -268,14 +268,51 @@ def test_sigusr1_appends_every_threads_stack_under_the_daemon_dir(monkeypatch, t
         daemon_main._unregister_stack_dump()
 
 
+#: ``futex`` syscall numbers by machine. Only x86_64 was measured (2026-11-27,
+#: ``/proc/self/task/<tid>/syscall`` read ``202 <mutex address> 0x80`` while the
+#: main thread waited in ``pthread_mutex_lock``); aarch64 is the generic table's
+#: number and was not measured on a machine.
+_FUTEX_SYSCALL = {"x86_64": 202, "aarch64": 98}
+
+
+def _waits_on_futex(syscall_path: str, futex_nr: int, address: int) -> bool:
+    """Whether the thread behind ``syscall_path`` sits in ``futex(address, ...)``.
+
+    The file reads ``running`` while the thread executes, and ``<nr> <arg1> ...``
+    (hex arguments) while it is blocked in a syscall.
+    """
+    with open(syscall_path) as handle:
+        fields = handle.read().split()
+    if len(fields) < 2 or fields[0] == "running":
+        return False
+    return int(fields[0]) == futex_nr and int(fields[1], 16) == address
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="pthread mutex via libc")
 def test_sigusr1_writes_the_main_stack_while_main_is_stuck_in_a_c_call(monkeypatch, tmp_path):
     """The main thread waits on a pthread mutex (a C call that restarts after a signal and
     never returns to bytecode). faulthandler writes its stack at once; the all-thread dump
-    comes from the Python handler, so it appears only after the main thread runs Python."""
+    comes from the Python handler, so it appears only after the main thread runs Python.
+
+    The helper sends the signal only once the main thread is seen blocked in the futex of
+    that mutex. Sent earlier, the signal reaches the main thread while it still runs
+    bytecode on its way into ``pthread_mutex_lock``, the Python handler writes the
+    all-thread dump at once, and ``MainThread`` is in the file before the helper reads it
+    (sweep 3d8476d2, claunch-0ephi.4.1)."""
     import ctypes
+    import platform
 
     from claude_launcher.daemon import __main__ as daemon_main
+
+    futex_nr = _FUTEX_SYSCALL.get(platform.machine())
+    if futex_nr is None:
+        pytest.skip(f"no futex syscall number recorded for {platform.machine()!r}")
+    syscall_path = f"/proc/self/task/{threading.main_thread().native_id}/syscall"
+    try:
+        with open(syscall_path) as handle:
+            handle.read()
+    except OSError as exc:
+        pytest.skip(f"cannot read {syscall_path} to see the main thread block ({exc})")
 
     monkeypatch.setattr(daemon_main, "stack_dump_path", lambda: tmp_path / "stacks.log")
     libc = ctypes.CDLL(None)
@@ -286,6 +323,14 @@ def test_sigusr1_writes_the_main_stack_while_main_is_stuck_in_a_c_call(monkeypat
 
     def send_and_watch():
         path = tmp_path / "stacks.log"
+        deadline = time.time() + 10
+        while not _waits_on_futex(syscall_path, futex_nr, ctypes.addressof(mutex)):
+            if time.time() > deadline:
+                with open(syscall_path) as handle:
+                    seen["not_blocked"] = handle.read().strip()
+                libc.pthread_mutex_unlock(mutex)
+                return
+            time.sleep(0.005)
         os.kill(os.getpid(), signal.SIGUSR1)
         deadline = time.time() + 5
         while time.time() < deadline:
@@ -302,6 +347,8 @@ def test_sigusr1_writes_the_main_stack_while_main_is_stuck_in_a_c_call(monkeypat
         helper.start()
         libc.pthread_mutex_lock(mutex)  # blocks in C until the helper unlocks it
         helper.join(5)
+        assert "not_blocked" not in seen, (
+            f"the main thread was not seen in the mutex futex within 10 s: {seen}")
         stuck = seen["while_stuck"]
         assert "Stack (most recent call first)" in stuck
         assert "test_sigusr1_writes_the_main_stack_while_main_is_stuck_in_a_c_call" in stuck
