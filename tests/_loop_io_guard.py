@@ -17,15 +17,23 @@ What is guarded by default (``DEFAULT_TARGETS``): ``builtins.open``,
 ``pathlib.Path.open``, ``pathlib.Path.read_text``, ``pathlib.Path.write_text``,
 ``subprocess.run``, ``subprocess.Popen``, ``sqlite3.connect``, ``os.replace``,
 ``os.rename``, ``os.fsync``, ``urllib.request.urlopen`` and
-``http.client.HTTPConnection.request``. A caller adds more with
-``forbid_loop_io("module.Class.method")`` or ``forbid_loop_io("module.func")``.
+``http.client.HTTPConnection.request``, plus ``asyncio.windows_utils.Popen`` on
+Windows only. A caller adds more with ``forbid_loop_io("module.Class.method")`` or
+``forbid_loop_io("module.func")``.
 
-``asyncio.create_subprocess_exec`` is reported as well. It calls
-``subprocess.Popen`` on the loop thread (module ``asyncio.unix_events``), and the
-fork and exec block the loop until the child has execed. A caller that needs a
-subprocess on the loop passes ``allow_modules={"asyncio.unix_events"}`` or moves
-the call to ``asyncio.to_thread``. ``io.open`` is the same object as
-``builtins.open`` but is not patched; pass ``"io.open"`` when a path reaches it.
+``asyncio.create_subprocess_exec`` is reported as well, on both platforms. The
+loop's subprocess transport starts the child on the loop thread, and the fork and
+exec (``CreateProcess`` on Windows) block the loop until the child has started.
+On POSIX the transport (module ``asyncio.unix_events``) calls
+``subprocess.Popen``. On Windows the transport (module ``asyncio.windows_events``)
+calls ``asyncio.windows_utils.Popen``, a subclass of ``subprocess.Popen`` made
+when asyncio is imported: replacing ``subprocess.Popen`` never reaches it, but the
+transport looks the name up in ``asyncio.windows_utils`` at call time, so that
+module attribute is guarded too. A caller that needs a subprocess on the loop
+passes ``allow_modules={SUBPROCESS_TRANSPORT_MODULE}`` (the module above for the
+running platform) or moves the call to ``asyncio.to_thread``. ``io.open`` is the
+same object as ``builtins.open`` but is not patched; pass ``"io.open"`` when a path
+reaches it.
 
 Limits:
 
@@ -74,7 +82,11 @@ import sqlite3
 import sys
 from typing import Callable, Iterable, Iterator, List, Tuple
 
-__all__ = ["DEFAULT_TARGETS", "LoopIOError", "forbid_loop_io"]
+__all__ = ["DEFAULT_TARGETS", "LoopIOError", "SUBPROCESS_TRANSPORT_MODULE", "forbid_loop_io"]
+
+#: The module whose asyncio subprocess transport starts a child on the loop thread
+#: (the ``__name__`` of the calling frame, for ``allow_modules``).
+SUBPROCESS_TRANSPORT_MODULE = "asyncio.windows_events" if sys.platform == "win32" else "asyncio.unix_events"
 
 #: The dotted names guarded in every block, in the order they are applied.
 DEFAULT_TARGETS: Tuple[str, ...] = (
@@ -91,6 +103,10 @@ DEFAULT_TARGETS: Tuple[str, ...] = (
     "urllib.request.urlopen",
     "http.client.HTTPConnection.request",
 )
+if sys.platform == "win32":
+    # asyncio.windows_events._WindowsSubprocessTransport._start calls windows_utils.Popen, a
+    # subclass of subprocess.Popen, so the subprocess.Popen entry above never sees it.
+    DEFAULT_TARGETS += ("asyncio.windows_utils.Popen",)
 
 # True while an allowed loop-thread call runs: the calls it makes are inside it
 # and are not checked again (subprocess.run calls Popen, for one).
