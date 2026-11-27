@@ -141,8 +141,11 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
   같은 node id가 있으면 그 값보다 기준 이상 늘었을 때만 적는다. base 값이 없으면
   `base_seconds: null`로 적는다. 데코레이터(`parametrize`)도 함수 범위에 들어간다.
   fixture만 바뀐 경우는 대상이 아니다.
-- 필드: `{threshold_seconds, checked, base_commit, tests: [{nodeid, seconds, change,
-  base_seconds}]}`. `checked`는 보고에 있는 대상 케이스 수다. junit 보고가 없거나 merge
+- 필드: `{threshold_seconds, checked, functions, unseen, base_commit, tests: [{nodeid,
+  seconds, change, base_seconds}]}`. `checked`는 보고에 있는 대상 케이스 수, `functions`는
+  변경이 닿은 테스트 함수 수, `unseen`은 그중 이 실행의 보고에 케이스가 없는 함수
+  (sampling 표본 밖, deselect, 선택 밖)다. `tests`가 비어도 `unseen`의 함수는 시간을
+  재지 않았으므로, 판정이 필요하면 그 함수를 따로 돌려 잰다. junit 보고가 없거나 merge
   base를 구하지 못하면 `null`(모름)이고 `tests: []`와 다르다.
 - **표시된 테스트가 있으면 워커는 이슈 코멘트에 테스트마다 근거를 적는다**: 실제
   프로세스(git, bd, 데몬, node 등)가 필요한 이유, 대기·sleep이 있으면 그 시간의 근거,

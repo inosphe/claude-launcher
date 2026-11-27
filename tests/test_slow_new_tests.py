@@ -110,7 +110,9 @@ def stubbed(monkeypatch):
 
 
 def test_an_added_test_is_judged_on_its_own_time(stubbed, tmp_path):
-    stubbed["touched"] = {"tests/test_x.py": {"test_slow": "added", "test_fast": "added"}}
+    stubbed["touched"] = {"tests/test_x.py": {
+        "test_slow": "added", "test_fast": "added", "test_sampled_out": "added",
+    }}
     junit = _write_junit(tmp_path / "j.xml", [
         ("tests/test_x.py", "tests.test_x", "test_slow[a]", "3.0"),
         ("tests/test_x.py", "tests.test_x", "test_slow[b]", "1.0"),
@@ -120,6 +122,7 @@ def test_an_added_test_is_judged_on_its_own_time(stubbed, tmp_path):
     record = ct.slow_new_tests(tmp_path, junit, "master", 2.0)
     assert record == {
         "threshold_seconds": 2.0, "checked": 3, "base_commit": None,
+        "functions": 3, "unseen": ["tests/test_x.py::test_sampled_out"],
         "tests": [{"nodeid": "tests/test_x.py::test_slow[a]", "seconds": 3.0,
                    "change": "added", "base_seconds": None}],
     }

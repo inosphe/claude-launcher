@@ -3925,7 +3925,7 @@ def test_the_receipt_names_each_skipped_node_and_its_reason(repo, tmp_path, monk
     # the default threshold, and none of them is anywhere near it.
     assert receipt["slow_new_tests"] == {
         "threshold_seconds": changed_tests.SLOW_TEST_SECONDS, "checked": 3,
-        "base_commit": None, "tests": [],
+        "functions": 2, "unseen": [], "base_commit": None, "tests": [],
     }
 
 

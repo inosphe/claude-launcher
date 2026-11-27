@@ -2929,7 +2929,8 @@ def slow_new_tests(
 
     ``None`` when there is no readable report or no merge base: unknown, not
     "none were slow". ``checked`` counts the changed tests' cases the report
-    holds. ``base_commit`` is the sweep the base times came from, or None when
+    holds; ``functions`` counts the touched test functions and ``unseen``
+    names those with no case in the report. ``base_commit`` is the sweep the base times came from, or None when
     no edited test needed one or none was found."""
     if junit is None:
         return None
@@ -2943,12 +2944,14 @@ def slow_new_tests(
         return None
     hits = []
     checked = 0
+    seen: Set[Tuple[str, str]] = set()
     for nodeid, seconds in cases.items():
         module, qualname = _function_key(nodeid)
         change = changed.get(module, {}).get(qualname)
         if change is None:
             continue
         checked += 1
+        seen.add((module, qualname))
         if seconds > threshold:
             hits.append({"nodeid": nodeid, "seconds": round(seconds, 3),
                          "change": change, "base_seconds": None})
@@ -2964,7 +2967,13 @@ def slow_new_tests(
             kept.append(h)
         hits = kept
     hits.sort(key=lambda h: (-h["seconds"], h["nodeid"]))
+    # A sampled pass, a deselect or a module outside the selection leaves a
+    # touched test out of the report; ``unseen`` names those, so an empty
+    # ``tests`` is read against what this run did not time.
+    touched = {(m, q) for m, names in changed.items() for q in names}
+    unseen = sorted(f"{m}::{q}" for m, q in touched - seen)
     return {"threshold_seconds": threshold, "checked": checked,
+            "functions": len(touched), "unseen": unseen,
             "base_commit": base_commit, "tests": hits}
 
 
