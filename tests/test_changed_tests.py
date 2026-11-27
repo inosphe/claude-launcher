@@ -4247,6 +4247,31 @@ def test_sampling_red_first_pass_expands_to_the_failed_node(repo, sampled_gate, 
     assert found["changed_paths"] == ["src/pkg/mesh.py"], "pass 2 carries them too"
 
 
+def test_pass_two_keeps_a_same_prefix_module_outside_the_selection_out(
+    repo, sampled_gate, capsys
+):
+    """claunch-bq56v: a derived node's pass 2 stops at the selection.
+
+    ``tests/test_mesh_other.py`` is in the ``mesh`` node by its prefix and is
+    on the base, but nothing in this change selects it; before, a failure in
+    ``tests/test_mesh.py`` ran it too.
+    """
+    _seed_on_base(repo, {"tests/test_mesh_other.py": "def test_unrelated():\n    pass\n"})
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    sampled_gate.state["fail"] = ["tests/test_mesh.py::test_00"]
+    assert sampled_gate("--sampling") == 0
+    _, second = sampled_gate.runs()
+    assert second["files"] == ["tests/test_mesh.py"]
+    assert "tests/test_mesh.py  [failed]" in capsys.readouterr().out
+    found = changed_tests.find_receipt(
+        repo, changed_tests.worktree_tree(repo), ["tests/test_mesh.py"],
+        sampled_gate.receipts, (), "sampling:0.25",
+    )
+    assert found["pass"] == 2
+    assert found["expanded_modules"] == ["tests/test_mesh.py"]
+    assert found["expansion_rules"] == {"tests/test_mesh.py": "failed"}
+
+
 def test_sampling_red_second_pass_fails_the_gate(repo, sampled_gate):
     _write(repo, "src/pkg/mesh.py", "x = 2\n")
     sampled_gate.state["fail"] = ["tests/test_mesh.py::test_00"]

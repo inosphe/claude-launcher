@@ -11,8 +11,10 @@ running the gate once:
   suite;
 * the sample is a function of the seed and the node ids, every module runs at
   least one test, and importance moves the share;
-* a failure expands to its node, the nodes below it and the nodes depending
-  on it;
+* a failure expands to its own module, the selection's modules of its node,
+  and every module of a declared node it reaches (below it, depending on it);
+  a derived (file-prefix) node does not widen past the selection
+  (claunch-bq56v);
 * a sampled receipt never answers for a partial run, and a partial key is the
   key every receipt on disk was filed under.
 """
@@ -182,26 +184,94 @@ def test_every_module_runs_at_least_one_test():
 
 
 def test_failure_expands_to_children_and_dependents():
+    """Declared nodes keep their whole reach, inside the selection or not."""
     tree = test_tree.parse_tree(DECL)
     modules = [
         "tests/test_cflow_store.py", "tests/test_cflow_rail_x.py",
         "tests/test_web_rail.py", "tests/test_mesh_a.py", "tests/test_gate.py",
     ]
-    nodes, mods = test_tree.expansion(
-        ["tests/test_cflow_store.py::test_x"], tree, modules
+    nodes, mods, rules = test_tree.narrow_expansion(
+        ["tests/test_cflow_store.py::test_x"], tree,
+        ["tests/test_cflow_store.py"], modules,
     )
     # cflow failed: its child cflow-rail, and web which depends on cflow-rail
     assert nodes == ["cflow", "cflow-rail", "web"]
     assert mods == ["tests/test_cflow_rail_x.py", "tests/test_cflow_store.py", "tests/test_web_rail.py"]
+    assert rules == {
+        "tests/test_cflow_rail_x.py": "declared",
+        "tests/test_cflow_store.py": "failed",
+        "tests/test_web_rail.py": "declared",
+    }
 
 
 def test_a_leaf_failure_does_not_widen_to_its_parent():
     tree = test_tree.parse_tree(DECL)
-    nodes, mods = test_tree.expansion(
-        ["tests/test_web_rail.py::test_y"], tree,
+    nodes, mods, _ = test_tree.narrow_expansion(
+        ["tests/test_web_rail.py::test_y"], tree, ["tests/test_web_rail.py"],
         ["tests/test_web_rail.py", "tests/test_cflow_store.py"],
     )
     assert nodes == ["web"] and mods == ["tests/test_web_rail.py"]
+
+
+# The three cases claunch-bq56v names. ``daemon`` is a derived node here: no
+# declaration names ``tests/test_daemon_*.py``, so its node is the prefix.
+_DAEMON = ["tests/test_daemon_a.py", "tests/test_daemon_b.py", "tests/test_daemon_c.py"]
+
+
+def test_a_same_prefix_module_outside_the_selection_stays_out():
+    tree = test_tree.parse_tree(DECL)
+    nodes, mods, _ = test_tree.narrow_expansion(
+        ["tests/test_daemon_a.py::test_x"], tree,
+        ["tests/test_daemon_a.py"], _DAEMON + ["tests/test_mesh_a.py"],
+    )
+    assert nodes == ["daemon"]
+    assert mods == ["tests/test_daemon_a.py"]
+
+
+def test_the_failing_module_and_selected_modules_of_its_node_come_in():
+    tree = test_tree.parse_tree(DECL)
+    selection = ["tests/test_daemon_a.py", "tests/test_daemon_b.py", "tests/test_mesh_a.py"]
+    nodes, mods, rules = test_tree.narrow_expansion(
+        ["tests/test_daemon_a.py::test_x"], tree, selection,
+        _DAEMON + ["tests/test_mesh_a.py"],
+    )
+    assert mods == ["tests/test_daemon_a.py", "tests/test_daemon_b.py"]
+    assert rules == {
+        "tests/test_daemon_a.py": "failed",
+        "tests/test_daemon_b.py": "selection-node",
+    }
+    # A failing module outside the module list (and the selection) still runs.
+    _, mods, rules = test_tree.narrow_expansion(
+        ["tools/test_x.py::test_y"], tree, [], _DAEMON,
+    )
+    assert mods == ["tools/test_x.py"] and rules == {"tools/test_x.py": "failed"}
+
+
+def test_a_critical_declared_node_keeps_every_module():
+    """A declared critical node runs whole in pass 2, selected or not."""
+    tree = test_tree.parse_tree({"nodes": [
+        {"name": "gates", "importance": "critical",
+         "modules": ["tests/test_gate.py", "tests/test_sweep.py"]},
+    ]})
+    nodes, mods, rules = test_tree.narrow_expansion(
+        ["tests/test_gate.py::test_x"], tree, ["tests/test_gate.py"],
+        ["tests/test_gate.py", "tests/test_sweep.py", "tests/test_gate_other.py"],
+    )
+    assert nodes == ["gates"]
+    assert mods == ["tests/test_gate.py", "tests/test_sweep.py"]
+    assert rules["tests/test_sweep.py"] == "declared"
+
+
+def test_the_repository_tree_keeps_its_critical_nodes_whole():
+    """The real declaration: a failure in one test-gates module runs them all."""
+    tree = test_tree.load_tree(ROOT)
+    every = test_tree.repo_modules(ROOT)
+    gates = sorted(m for m in every if tree.node_for(m).name == "test-gates")
+    assert len(gates) > 1
+    _, mods, _ = test_tree.narrow_expansion(
+        ["tests/test_sweep.py::test_x"], tree, ["tests/test_sweep.py"], every,
+    )
+    assert mods == gates
 
 
 # -- receipts -------------------------------------------------------------
