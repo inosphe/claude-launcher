@@ -18,18 +18,16 @@ import urllib.request
 
 import pytest
 
-from _loop_io_guard import LoopIOError
+from _loop_io_guard import DEFAULT_TARGETS, SUBPROCESS_TRANSPORT_MODULE, LoopIOError
 
 MODULE = __name__
 # A command that exits 0 on every platform; Windows has no ``true`` executable.
 NOOP = [sys.executable, "-c", "pass"]
-# asyncio.windows_utils.Popen subclasses subprocess.Popen when asyncio is imported, so the
-# guard's patch of the module attribute never sees an asyncio subprocess on Windows, and
-# asyncio.unix_events does not exist there. The two asyncio pins below are POSIX-only.
-posix_only = pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="claunch-b7xml.1.1: the guard does not see asyncio.windows_utils.Popen, a subclass made at import",
-)
+WINDOWS = sys.platform == "win32"
+# The name the guard reports for an asyncio subprocess. On Windows the transport calls
+# asyncio.windows_utils.Popen, a subclass of subprocess.Popen made when asyncio is imported,
+# so the guard patches that module attribute separately (claunch-b7xml.1.1).
+ASYNCIO_SPAWN_TARGET = "asyncio.windows_utils.Popen" if WINDOWS else "subprocess.Popen"
 
 
 def run_on_loop(call):
@@ -96,6 +94,16 @@ DEFAULT_NAMES = [
     "urllib.request.urlopen",
     "http.client.HTTPConnection.request",
 ]
+
+
+def test_the_default_targets_are_the_pinned_names_plus_the_platform_spawn():
+    # asyncio.windows_utils.Popen is guarded on Windows only: the module does not exist elsewhere.
+    expected = DEFAULT_NAMES + (["asyncio.windows_utils.Popen"] if WINDOWS else [])
+    assert list(DEFAULT_TARGETS) == expected
+
+
+def test_the_subprocess_transport_module_is_the_one_for_this_platform():
+    assert SUBPROCESS_TRANSPORT_MODULE == ("asyncio.windows_events" if WINDOWS else "asyncio.unix_events")
 
 
 @pytest.mark.parametrize("name", DEFAULT_NAMES)
@@ -186,26 +194,36 @@ def test_a_connection_opened_in_the_block_is_checked(loop_io_guard, prepared):
             conn.close()
 
 
-@posix_only
 def test_an_asyncio_subprocess_on_the_loop_is_reported(loop_io_guard):
-    # create_subprocess_exec forks and execs on the loop thread (Popen in asyncio.unix_events).
+    # create_subprocess_exec starts the child on the loop thread: Popen called from
+    # asyncio.unix_events on POSIX, asyncio.windows_utils.Popen from asyncio.windows_events on Windows.
     async def spawn():
         proc = await asyncio.create_subprocess_exec(*NOOP)
         await proc.wait()
 
     with loop_io_guard():
-        with pytest.raises(LoopIOError, match="subprocess.Popen"):
+        with pytest.raises(LoopIOError, match=ASYNCIO_SPAWN_TARGET.replace(".", r"\.")) as info:
             asyncio.run(spawn())
+    assert f"called from {SUBPROCESS_TRANSPORT_MODULE}" in str(info.value)
 
 
-@posix_only
 def test_an_asyncio_subprocess_passes_when_its_module_is_allowed(loop_io_guard):
     async def spawn():
         proc = await asyncio.create_subprocess_exec(*NOOP)
         return await proc.wait()
 
-    with loop_io_guard(allow_modules={"asyncio.unix_events"}):
+    with loop_io_guard(allow_modules={SUBPROCESS_TRANSPORT_MODULE}):
         assert asyncio.run(spawn()) == 0
+
+
+@pytest.mark.skipif(not WINDOWS, reason="asyncio.windows_utils exists on Windows only")
+def test_the_asyncio_popen_is_back_after_the_block(loop_io_guard):
+    from asyncio import windows_utils
+
+    before = windows_utils.Popen
+    with loop_io_guard():
+        assert windows_utils.Popen is not before
+    assert windows_utils.Popen is before
 
 
 def test_fsync_stays_guarded_after_the_no_disk_sync_no_op(loop_io_guard, prepared):
