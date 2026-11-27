@@ -893,12 +893,28 @@ class Importer:
         a = self.agents[act["agent"]]
         if act.get("subroles"):
             body["subroles"] = act["subroles"]
-        for key in ("profile", "model", "worktree"):
+        for key in ("profile", "model"):
             if a.get(key):
                 body[key] = a[key]
+        if a.get("worktree") is not None:
+            # auto | none | a name (claunch-ouvjx); spec check refused the rest.
+            from . import worktree as worktree_mod
+            choice = worktree_mod.spawn_choice(a["worktree"])
+            if act["parent"] is None:
+                # A top-level create (POST /api/sessions) spells "a new one,
+                # name generated" as "" and "none of its own" as no key.
+                if choice == worktree_mod.SPAWN_AUTO:
+                    body["worktree"] = ""
+                elif choice != worktree_mod.SPAWN_NONE:
+                    body["worktree"] = choice
+            else:
+                body["worktree"] = choice
+            explicit_tree = True
+        else:
+            explicit_tree = False
         if act["parent"] is None:
             body.pop("profile", None)  # _do_spawn settles it
-        if ("worktree" not in body and act["kind"] != "reviewer"
+        if (not explicit_tree and act["kind"] != "reviewer"
                 and self._worktree_keeps_board()):
             # Two code-editing children in one checkout overwrite each other.
             body["worktree"] = f"spec-{self.doc['name']}-{a['id']}"

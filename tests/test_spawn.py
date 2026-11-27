@@ -1279,6 +1279,102 @@ def test_cli_spawn_sends_the_gated_fields_it_grew(monkeypatch, tmp_path):
         assert absent not in reached["body"], absent
 
 
+def test_cli_spawn_sends_the_worktree_answer_as_typed(monkeypatch, tmp_path, capsys):
+    """claunch-ouvjx: `--worktree` travels as typed -- an empty one too,
+    which the payload filter used to drop (the child then landed in the
+    parent's directory without a word); the daemon's reading refuses it.
+    `auto` lands in a launcher worktree whose name the daemon chose, and
+    the post-spawn check does not call that a mismatch."""
+    from claude_launcher import cli, daemon_client
+
+    reached = {}
+    landed = {"cwd": str(tmp_path)}
+
+    class _Client:
+        base_url = "http://x"
+
+        def get(self, path):
+            return {}
+
+        def post(self, path, body=None):
+            reached["body"] = body
+            return {"session": {"name": "lead-1", **landed}}
+
+    monkeypatch.setattr(daemon_client, "ensure_running", lambda: _Client())
+
+    for typed in ("", "auto", "none", "kid-wt", "true"):
+        assert cli.main(["spawn", "--parent", "lead", "--worktree", typed]) == 0
+        assert reached["body"]["worktree"] == typed
+    assert cli.main(["spawn", "--parent", "lead"]) == 0
+    assert "worktree" not in reached["body"]
+
+    capsys.readouterr()
+    landed["cwd"] = str(tmp_path / ".claude" / "worktrees"
+                        / worktree.child_name("lead", "lead-1"))
+    assert cli.main(["spawn", "--parent", "lead", "--worktree", "auto"]) == 0
+    assert "warning: asked for worktree" not in capsys.readouterr().err
+    landed["cwd"] = str(tmp_path)
+    assert cli.main(["spawn", "--parent", "lead", "--worktree", "auto"]) == 0
+    assert "warning: asked for worktree 'auto'" in capsys.readouterr().err
+    assert cli.main(["spawn", "--parent", "lead", "--worktree", "none"]) == 0
+    assert "warning" not in capsys.readouterr().err
+
+
+def test_worktree_reserved_words_cannot_name_a_worktree():
+    """auto, none, true and false -- in any case -- are refused as names by
+    the shared validation, so no entry point can cut `.claude/worktrees/true`
+    again; `spawn_choice` names the right values."""
+    for word in ("auto", "none", "true", "false", "AUTO", "None", "True", "FALSE"):
+        with pytest.raises(worktree.WorktreeError, match="reserved"):
+            worktree.validate_name(word)
+    assert worktree.validate_name("true-kid") == "true-kid"
+    assert worktree.validate_name("s29-auto") == "s29-auto"
+    assert worktree.spawn_choice(" AUTO ") == "auto"
+    assert worktree.spawn_choice("None") == "none"
+    assert worktree.spawn_choice("kid-1") == "kid-1"
+    for bad in ("", "true", "False", True, False, 1, None):
+        with pytest.raises(worktree.WorktreeError, match="'auto'.*'none'"):
+            worktree.spawn_choice(bad)
+
+
+def test_a_top_level_reserved_name_is_refused_without_the_spawn_hint(tmp_path):
+    """The top-level paths (`claunch new --worktree auto`, POST /api/sessions,
+    the wizard) reach `validate_name` through `resolve`: there the refusal
+    says the word is reserved and does not tell the person to type the
+    word they just typed (claunch-ouvjx review @ 44385e58)."""
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    for word in ("auto", "None", "true"):
+        with pytest.raises(worktree.WorktreeError) as caught:
+            worktree.resolve(str(tmp_path), word)
+        text = str(caught.value)
+        assert "reserved word" in text
+        assert "use 'auto'" not in text
+        assert worktree.SPAWN_HINT not in text
+    assert not (tmp_path / ".claude" / "worktrees").exists()
+
+
+def test_no_internal_caller_sends_a_boolean_worktree():
+    """claunch-ouvjx completion criterion: the internal callers that used to
+    send `worktree: True` send the reserved word `auto`."""
+    from claude_launcher import quickjob
+    from claude_launcher.daemon import reposync_agent
+
+    assert quickjob.DEFAULTS["worktree"] == "auto"
+    card = {"local": "abc123", "repo": "/r", "workspace": "w", "remote": "origin",
+            "branch": "master"}
+    for mode in ("agent", "on_failure"):
+        assert reposync_agent.assignment(card, mode=mode)["worktree"] == "auto"
+    # and the dashboard's two senders: the spawn form and the quick-job
+    # panel's save (its default mirrors quickjob.DEFAULTS)
+    app = (Path(spawn.__file__).parent / "web" / "static" / "app.js").read_text(
+        encoding="utf-8")
+    assert 'body.worktree = typed || (parent ? "auto" : "");' in app
+    assert '? (qjWorktreeName(defaults.worktree) || "auto") : "none",' in app
+    assert 'role: "worker", workflow: "", worktree: "auto",' in app
+
+
 def test_cli_spawn_refuses_null_with_borrow_at_the_parser(capsys):
     from claude_launcher import cli
 
@@ -1439,28 +1535,57 @@ def test_the_refusal_translates_tools_with_its_gate(monkeypatch, capsys, tmp_pat
 # --------------------------------------------------------------------------- #
 # naming a child's worktree
 # --------------------------------------------------------------------------- #
-def test_worktree_true_is_recorded_as_the_auto_sentinel():
+def test_worktree_auto_is_recorded_as_the_auto_sentinel():
     """"One of its own, you name it" is a question `check` cannot answer.
 
     The name is `<parent>-<child>-<stamp>` and the child has no name until the
     manager stages it, so the request has to survive the policy as a marker
-    and be resolved where both session names are known. Read as a *name* --
-    which is what it used to be -- `True` cut a worktree called `True`, on a
-    branch called `True`.
+    and be resolved where both session names are known. `auto` is that
+    request's spelling (claunch-ouvjx), in any case.
     """
-    child = spawn.check(
-        _policy(), {"worktree": True}, parent=PARENT, depth=0, children=0
-    )
-    assert child["worktree"] == spawn.AUTO_WORKTREE
-    assert spawn.AUTO_WORKTREE != "True"
+    for spelled in ("auto", "AUTO", " Auto "):
+        child = spawn.check(
+            _policy(), {"worktree": spelled}, parent=PARENT, depth=0, children=0
+        )
+        assert child["worktree"] == spawn.AUTO_WORKTREE
 
 
-def test_worktree_false_asks_for_no_worktree_at_all():
-    """The other half of the same bug: `False` is not the name of anything."""
+def test_worktree_none_asks_for_no_worktree_at_all():
+    """`none` keeps the child in its parent's directory -- and asks the
+    policy for nothing, so it passes where allow_worktree is off."""
+    for policy in (_policy(), _policy(allow_worktree=False)):
+        child = spawn.check(
+            policy, {"worktree": "None"}, parent=PARENT, depth=0, children=0
+        )
+        assert "worktree" not in child
+    absent = spawn.check(_policy(), {}, parent=PARENT, depth=0, children=0)
+    assert "worktree" not in absent
+    null = spawn.check(_policy(), {"worktree": None}, parent=PARENT, depth=0, children=0)
+    assert "worktree" not in null
+
+
+def test_a_worktree_name_is_recorded_as_the_name():
     child = spawn.check(
-        _policy(), {"worktree": False}, parent=PARENT, depth=0, children=0
+        _policy(), {"worktree": "s45-detail"}, parent=PARENT, depth=0, children=0
     )
-    assert "worktree" not in child
+    assert child["worktree"] == "s45-detail"
+
+
+@pytest.mark.parametrize("value", ["", "  ", "true", "True", "TRUE", "false",
+                                   "False", True, False])
+def test_worktree_booleans_and_the_empty_string_are_refused(value):
+    """claunch-ouvjx: `worktree: "true"` used to be read as a NAME and cut one
+    checkout called `true` that every later child re-entered. Every spelling
+    of a boolean, and the empty string, is refused -- with the right values
+    named -- and nothing is recorded. A refusal is a WorktreeError (400), not
+    SpawnDenied (403): the request is impossible, not forbidden."""
+    with pytest.raises(worktree.WorktreeError) as exc:
+        spawn.check(_policy(), {"worktree": value}, parent=PARENT, depth=0, children=0)
+    assert "'auto'" in str(exc.value) and "'none'" in str(exc.value)
+    # Refused before the gate: a closed policy gives the same sentence.
+    with pytest.raises(worktree.WorktreeError):
+        spawn.check(_policy(allow_worktree=False), {"worktree": value},
+                    parent=PARENT, depth=0, children=0)
 
 
 def test_the_auto_sentinel_still_needs_the_policy():
@@ -1468,7 +1593,7 @@ def test_the_auto_sentinel_still_needs_the_policy():
     with pytest.raises(spawn.SpawnDenied) as exc:
         spawn.check(
             _policy(allow_worktree=False),
-            {"worktree": True},
+            {"worktree": "auto"},
             parent=PARENT, depth=0, children=0,
         )
     assert "allow_worktree" in str(exc.value)

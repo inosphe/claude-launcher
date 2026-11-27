@@ -97,16 +97,23 @@ check("a child's spec reaches every row it has", childSeed, {
   worktree: true, worktree_name: "kid-wt", branch_from: "master",
 });
 
-/* A child body's empty worktree is "none of its own" (it works in the
-   asker's checkout); a root body's empty worktree is "a new one, name
-   generated" — the same spelling, two answers. */
-check("a child's empty worktree seeds no checkout",
-      spawnRequestSeed({ worktree: "" }, { scope: "child" }).worktree, false);
+/* A child body speaks the reserved words (claunch-ouvjx): `none` is "none
+   of its own" (it works in the asker's checkout) and `auto` is "a new one,
+   name generated"; a root body still writes the empty string for the
+   latter. A refused value (`true`, "") seeds no checkout, and never a
+   worktree NAMED after it. */
+check("a child's `none` seeds no checkout",
+      spawnRequestSeed({ worktree: "none" }, { scope: "child" }).worktree, false);
 check("a root body's empty worktree seeds a new one",
       spawnRequestSeed({ worktree: "" }, { scope: "root" }).worktree, true);
-check("`true` seeds a new one with the generated name",
-      spawnRequestSeed({ worktree: true }, { scope: "child" }),
+check("`auto` seeds a new one with the generated name",
+      spawnRequestSeed({ worktree: "auto" }, { scope: "child" }),
       { name: "", task: "", worktree: true });
+for (const bad of [true, "true", "", "false"]) {
+  check(`a child's refused ${JSON.stringify(bad)} names no checkout`,
+        spawnRequestSeed({ worktree: bad }, { scope: "child" }),
+        { name: "", task: "", worktree: false });
+}
 check("a child's named worktree rides as its name",
       spawnRequestSeed({ worktree: "w1" }, { scope: "child" }),
       { name: "", task: "", worktree: true, worktree_name: "w1" });

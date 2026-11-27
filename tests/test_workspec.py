@@ -495,3 +495,25 @@ def test_start_issue_and_inputs_are_checked():
     doc = _coordinated()
     doc["agents"][2]["inputs"] = ["relation"]
     assert "inputs" in _errs(doc)
+
+
+# worktree: the spawn field's reserved words (claunch-ouvjx) ----------------
+
+def _agent(doc, aid):
+    return next(a for a in doc["agents"] if a["id"] == aid)
+
+
+@pytest.mark.parametrize("value", [True, False, "true", "False", ""])
+def test_an_agents_boolean_worktree_is_refused_at_check(doc, value):
+    """`worktree: true` in a spec used to reach the daemon and be refused
+    halfway through an import (or, as a string, cut a checkout called
+    `true`). spec check refuses it with the right values named."""
+    _agent(doc, "ue1")["worktree"] = value
+    errs = _errs(doc)
+    assert "agents.ue1.worktree" in errs and "'auto'" in errs, errs
+
+
+@pytest.mark.parametrize("value", ["auto", "none", "NONE", "ue1-tree"])
+def test_an_agents_reserved_word_or_name_worktree_is_valid(doc, value):
+    _agent(doc, "ue1")["worktree"] = value
+    assert ws.validate(doc) == []

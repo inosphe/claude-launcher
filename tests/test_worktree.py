@@ -271,7 +271,7 @@ def test_nothing_to_inherit_writes_nothing_and_own_settings_stand(repo):
     and a reused checkout's answers are its own -- including a later refusal.
     """
     assert not (repo / worktree.LOCAL_SETTINGS).exists()
-    wt = worktree.resolve(str(repo), "none")
+    wt = worktree.resolve(str(repo), "nothing")  # "none" is reserved (claunch-ouvjx)
     assert not (wt.path / worktree.LOCAL_SETTINGS).exists()
 
     for doc in ({}, {worktree.MCP_APPROVAL_KEY: []}, {"permissions": {}}):

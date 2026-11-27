@@ -122,7 +122,7 @@ check("...and a spawn from the open session refreshes its children list",
       /if \(parent && sessName === parent\.name\) refreshSessKids\(\);/
         .test(submit), true);
 check("a blank worktree name is the daemon's to fill, spelt per endpoint",
-      /body\.worktree = typed \|\| \(parent \? true : ""\);/.test(submit),
+      /body\.worktree = typed \|\| \(parent \? "auto" : ""\);/.test(submit),
       true);
 check("the picks the next opening starts from are written down",
       /saveSpawnRecall\(\{\s*parent: parent \? parent\.name : "",/.test(submit),

@@ -14,7 +14,9 @@ user's to set and survive the daemon::
       role: worker             # the child's role (stance at every spawn)
       workflow: ''             # cflow run started for the child; '' leaves it
                                # to the pair the parent's own run declares
-      worktree: true           # cut the child a checkout of its own
+      worktree: auto           # auto: a new checkout of its own; none: the
+                               # parent's directory; any other word: that
+                               # worktree (true/false are refused)
       name_prefix: job         # child names/worktrees are stamped after this
       task: ''                 # text placed before the typed job description
 
@@ -31,6 +33,7 @@ from __future__ import annotations
 from typing import Optional
 
 from . import store
+from . import worktree as worktree_mod
 
 #: What the form offers before anybody edits the config. ``workflow`` is
 #: empty on purpose: which run a child drives is the parent's pair to declare
@@ -42,7 +45,7 @@ from . import store
 DEFAULTS = {
     "role": "worker",
     "workflow": "",
-    "worktree": True,
+    "worktree": worktree_mod.SPAWN_AUTO,
     "name_prefix": "job",
     "task": "",
 }
@@ -57,6 +60,15 @@ def load(doc: Optional[dict] = None) -> dict:
     Unknown keys are dropped and wrongly-typed values fall back alone: the
     block is read on a dashboard poll, and one bad field must not take the
     other four defaults down with it.
+
+    ``worktree`` is read by :func:`claude_launcher.worktree.spawn_choice`,
+    the same reading every spawn entry point uses (claunch-ouvjx). A value
+    it refuses -- the ``worktree: true`` this block used to default to, a
+    ``false``, an empty string -- is not silently replaced: the field keeps
+    its default and the block carries ``worktree_error``, the refusal with
+    the file to fix, which the dashboard's quick-job panel shows instead of
+    its spawn button. A YAML left over from before the change is refused
+    the way a typed ``worktree: true`` is, rather than read as ``auto``.
     """
     raw = (doc if doc is not None else store.load()).get("quick_job")
     block = dict(DEFAULTS)
@@ -64,9 +76,20 @@ def load(doc: Optional[dict] = None) -> dict:
         for key in _STR_KEYS:
             if isinstance(raw.get(key), str):
                 block[key] = raw[key].strip()
-        if isinstance(raw.get("worktree"), bool):
-            block["worktree"] = raw["worktree"]
+        if "worktree" in raw:
+            try:
+                block["worktree"] = worktree_mod.spawn_choice(raw["worktree"])
+            except worktree_mod.WorktreeError as exc:
+                block["worktree_error"] = worktree_error(exc)
     return block
+
+
+def worktree_error(exc: Exception) -> str:
+    """The refusal of a stored ``quick_job.worktree``, with the file to fix."""
+    return (
+        f"quick_job.worktree in {store.path()}: {exc} -- set it to "
+        "'auto' (or 'none') and save, or edit the file"
+    )
 
 
 def save(values: dict) -> dict:
@@ -91,9 +114,10 @@ def save(values: dict) -> dict:
                 raise ValueError(f"quick_job.{key} must be a string")
             clean[key] = values[key].strip()
     if "worktree" in values:
-        if not isinstance(values["worktree"], bool):
-            raise ValueError("quick_job.worktree must be true or false")
-        clean["worktree"] = values["worktree"]
+        try:
+            clean["worktree"] = worktree_mod.spawn_choice(values["worktree"])
+        except worktree_mod.WorktreeError as exc:
+            raise ValueError(f"quick_job.worktree: {exc}") from None
 
     def put(doc: dict) -> None:
         block = doc.get("quick_job")

@@ -21755,11 +21755,12 @@ $("new-session").addEventListener("submit", async (e) => {
     // A blank name means "cut one and name it yourself", and the two
     // endpoints spell that differently. The create one reads an empty
     // string that way (api.py: "An empty name means the standard generated
-    // name"); the spawn one needs `true`, because the generated name is
-    // `<parent>-<child>-<stamp>` and the child has no name until the daemon
-    // stages it (spawn.AUTO_WORKTREE). An empty string sent to a child is
-    // refused outright — `validate_name` calls it an empty worktree name.
-    body.worktree = typed || (parent ? true : "");
+    // name"); the spawn one needs the reserved word `auto`, because the
+    // generated name is `<parent>-<child>-<stamp>` and the child has no name
+    // until the daemon stages it (spawn.AUTO_WORKTREE). An empty string, a
+    // boolean and "true"/"false" sent to a child are refused outright
+    // (worktree.spawn_choice, claunch-ouvjx).
+    body.worktree = typed || (parent ? "auto" : "");
     if (f.worktree_from && !f.worktree_from.disabled && f.worktree_from.value)
       body.branch_from = f.worktree_from.value;
   }
@@ -69553,9 +69554,23 @@ const QUICKJOB_FALLBACK = {
   // No workflow: which run a child drives is the parent's pair to declare
   // (default_child_cflow), and a name hard-coded here would hand it to the
   // children of a session driving something else. Mirrors quickjob.DEFAULTS.
-  role: "worker", workflow: "", worktree: true,
+  role: "worker", workflow: "", worktree: "auto",
   name_prefix: "job", task: "",
 };
+
+/* quick_job.worktree is a reserved word or a name (claunch-ouvjx):
+   "auto" = a new checkout of its own, "none" = the parent's directory, any
+   other string = that worktree. The panel's checkbox is "a checkout of its
+   own": on for auto and for a name, off for none. A value the daemon could
+   not read arrives as the default plus `worktree_error`. */
+function qjWorktreeOn(value) {
+  return String(value == null ? "auto" : value).trim().toLowerCase() !== "none";
+}
+
+function qjWorktreeName(value) {
+  const text = typeof value === "string" ? value.trim() : "";
+  return ["", "auto", "none"].includes(text.toLowerCase()) ? "" : text;
+}
 
 function qjStamp() {
   const d = new Date();
@@ -69647,6 +69662,9 @@ function sessQuickJob(data) {
 
   let defaults = { ...QUICKJOB_FALLBACK };
   let canSave = false;
+  // Set when the only thing holding the spawn button off was a stored
+  // quick_job.worktree the daemon refused; a save that fixes it frees it.
+  let heldByWorktree = false;
 
   // `labels` (optional) maps a value to the text shown for it -- the
   // workflow row's version markers.
@@ -69711,7 +69729,8 @@ function sessQuickJob(data) {
       return value;
     });
     fill(wfSel, wfValues, "(no workflow)", defaults.workflow, wfLabels);
-    wtBox.checked = !!defaults.worktree;
+    // quick_job.worktree is auto | none | a worktree name (claunch-ouvjx).
+    wtBox.checked = qjWorktreeOn(defaults.worktree);
     saveBtn.disabled = !canSave;
 
     // Same rule as the wizard's: a picker emptied by a failed fetch says so.
@@ -69733,6 +69752,15 @@ function sessQuickJob(data) {
     const hard = spawnHardBlocks(kids);
     if (hard.length) {
       say(hard.join("; ") || "this session may not spawn", "wf-warning");
+      return; // spawnBtn stays disabled
+    }
+    // A stored quick_job.worktree the spawn would refuse (a `true` left
+    // from before claunch-ouvjx): the daemon's sentence names the file and
+    // the value to write, and the button stays off until it is fixed —
+    // saving the panel writes the checkbox back as auto/none.
+    if (defaults.worktree_error) {
+      say(defaults.worktree_error, "wf-warning");
+      heldByWorktree = true;
       return; // spawnBtn stays disabled
     }
     const verdict = spawnPreflightNote(kids);
@@ -69762,6 +69790,8 @@ function sessQuickJob(data) {
       role: roleSel.value,
       workflow: wfSel.value,
       worktree: wtBox.checked,
+      ...(wtBox.checked && qjWorktreeName(defaults.worktree)
+        ? { worktree_name: qjWorktreeName(defaults.worktree) } : {}),
       task: defaults.task || "",
     } });
   });
@@ -69777,7 +69807,8 @@ function sessQuickJob(data) {
         body: JSON.stringify({
           role: roleSel.value,
           workflow: wfSel.value,
-          worktree: wtBox.checked,
+          worktree: wtBox.checked
+            ? (qjWorktreeName(defaults.worktree) || "auto") : "none",
         }),
       });
       doc = await resp.json().catch(() => ({}));
@@ -69791,7 +69822,13 @@ function sessQuickJob(data) {
       say(doc.error || `save refused (HTTP ${resp.status})`, "wf-warning");
       return;
     }
+    const fixed = doc.quick_job && !doc.quick_job.worktree_error;
     defaults = { ...defaults, ...(doc.quick_job || {}) };
+    if (fixed) delete defaults.worktree_error;
+    if (fixed && heldByWorktree) {
+      heldByWorktree = false;
+      spawnBtn.disabled = false;
+    }
     say("saved to ~/.claude-launcher/.claunch.yaml (quick_job)");
   });
 
@@ -82287,11 +82324,24 @@ function spawnGateSpecFact(rec, spec, key) {
   if (key === "worktree") {
     const raw = spec.worktree;
     let value = "";
-    // A top-level body's present-but-empty worktree is a new checkout, and
-    // a child body's `true` says the same with the name left to the daemon.
-    if (typeof raw === "string" && raw.trim()) value = raw.trim();
-    else if (raw === true || (rec.scope !== "child" && "worktree" in spec)) {
+    // A top-level body's present-but-empty worktree is a new checkout; a
+    // child body says the same with the reserved word `auto`, and `none`
+    // is no checkout of its own (claunch-ouvjx). Anything else a child body
+    // carries that is not a name is refused by the spawn, and the row says
+    // so — mirrors spawn_gate._worktree_row.
+    const word = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+    if (rec.scope !== "child") {
+      if (word) value = raw.trim();
+      else if ("worktree" in spec) value = "new (generated name)";
+    } else if (raw === undefined || raw === null || word === "none") {
+      value = "";
+    } else if (word === "auto") {
       value = "new (generated name)";
+    } else if (typeof raw === "string" && !["", "true", "false"].includes(word)) {
+      value = raw.trim();
+    } else {
+      const shown = typeof raw === "boolean" ? String(raw) : JSON.stringify(raw);
+      return `invalid: ${shown} (use auto or none)`;
     }
     const bits = value ? [value] : [];
     if (bits.length && spec.branch_from) bits.push(`from ${spec.branch_from}`);
@@ -82475,13 +82525,16 @@ function spawnRequestSeed(spec, rec) {
     if (spec.subroles) seed.subroles = spec.subroles;
   }
   if (spec.worktree !== undefined) {
-    // A string names the checkout — and on a CHILD body the empty string
-    // means "none of its own", while a top-level body writes the same empty
-    // string for "a new one, name generated" because the child's name is
-    // not known yet. `true` asks for the generated name outright.
+    // A top-level body writes an empty string for "a new one, name
+    // generated" because the child's name is not known yet. A CHILD body
+    // speaks the reserved words (claunch-ouvjx): `auto` asks for the
+    // generated name, `none` for no checkout of its own, any other string
+    // names the checkout.
     const kids = rec.scope === "child";
-    const named = typeof spec.worktree === "string" ? spec.worktree.trim() : "";
-    seed.worktree = spec.worktree === true
+    const text = typeof spec.worktree === "string" ? spec.worktree.trim() : "";
+    const word = text.toLowerCase();
+    const named = (kids && ["auto", "none", "true", "false"].includes(word)) ? "" : text;
+    seed.worktree = (kids && word === "auto")
       || (!kids && typeof spec.worktree === "string")
       || !!named;
     if (named) seed.worktree_name = named;

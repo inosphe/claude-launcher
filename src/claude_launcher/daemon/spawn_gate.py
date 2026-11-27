@@ -237,13 +237,14 @@ def _worktree_row(spec: dict, *, top_level: bool, asked: Optional[dict]) -> dict
 
     - a top-level body's ``worktree: ""`` present means a NEW checkout with
       the generated name (the root spec always carries the key);
-    - a child body's ``worktree: true`` means the same, because the child
+    - a child body's ``worktree: auto`` means the same, because the child
       has no name to build ``<parent>-<child>-<stamp>`` from before it is
-      staged;
-    - a non-empty string is that checkout — a new one of that name, or the
-      existing one it names, which is the daemon's call at create time;
-    - absent or empty on a child body means no checkout of its own: it runs
-      in the asker's working copy.
+      staged (``spawn.check`` refuses ``true``/``false``/``""`` on a child
+      body, claunch-ouvjx, so the card never offers them as answers);
+    - any other non-empty string is that checkout — a new one of that name,
+      or the existing one it names, which is the daemon's call at create time;
+    - absent, or ``none``, on a child body means no checkout of its own: it
+      runs in the asker's working copy.
 
     ``asked`` is the agent's own body when ``spec`` is the daemon's
     completion of it, so a ``new`` the daemon added reads as inherited.
@@ -251,11 +252,30 @@ def _worktree_row(spec: dict, *, top_level: bool, asked: Optional[dict]) -> dict
     own: they only qualify this one answer."""
     raw = spec.get("worktree")
     source = spec if asked is None else asked
-    if isinstance(raw, str) and raw.strip():
-        value = raw.strip()
-    elif raw is True or (top_level and "worktree" in spec):
+    word = raw.strip().lower() if isinstance(raw, str) else ""
+    if top_level:
+        if word:
+            value = raw.strip()
+        elif "worktree" in spec:
+            value = "new (generated name)"
+        else:
+            value = ""
+    elif raw is None:
+        value = ""
+    elif word == "auto":
         value = "new (generated name)"
+    elif word == "none":
+        value = ""
+    elif isinstance(raw, str) and word not in ("", "true", "false"):
+        value = raw.strip()
     else:
+        # "", a boolean or "true"/"false": spawn.check refuses it with the
+        # right spelling (claunch-ouvjx); the card says so rather than show
+        # an answer the daemon will not take.
+        shown = str(raw).lower() if isinstance(raw, bool) else repr(raw)
+        return {"value": f"invalid: {shown} (use auto or none)",
+                "inherited": False}
+    if not value:
         # No checkout of its own: it runs in the asker's working copy. The
         # blank row is that answer, the way an empty role or workflow reads.
         return {"value": "", "inherited": False}

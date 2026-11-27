@@ -148,7 +148,7 @@ _GATED_FIELDS = (
 #: the policy (:func:`check`'s ``person_fields``).
 PERSON_FIELDS = ("profile", "model", "effort")
 
-#: What ``worktree: true`` becomes between :func:`check` and
+#: What ``worktree: auto`` becomes between :func:`check` and
 #: :func:`make_worktree`. "A checkout of its own, you name it" is a question
 #: neither of them can answer alone: the name is ``<parent>-<child>-<stamp>``
 #: and the child has no name until the manager stages it, so the request
@@ -459,6 +459,19 @@ def check(
             # inherits the parent's choice.
             if key not in request or value is None:
                 continue
+        elif key == "worktree":
+            # Reserved words (claunch-ouvjx): only an absent key or null
+            # inherits. "", a boolean and "true"/"false" are refused here,
+            # before the gate, so the caller learns the right spelling
+            # whatever the policy says; "none" is the explicit "no checkout
+            # of its own", which asks the policy for nothing. A refusal is a
+            # WorktreeError (400, an impossible request), not SpawnDenied
+            # (403, a request the policy does not allow).
+            if value is None:
+                continue
+            value = worktree_mod.spawn_choice(value)
+            if value == worktree_mod.SPAWN_NONE:
+                continue
         elif value in (None, "", [], {}) or value is False:
             continue
         if not getattr(policy, gate) and not (person_fields and key in PERSON_FIELDS):
@@ -501,16 +514,12 @@ def check(
             # further down must not leave a checkout on disk behind it. See
             # `make_worktree`, which the manager calls once staging is sure.
             #
-            # `true` is "one of its own, you name it" -- the language the
-            # `quick_job` YAML default and the dashboard's quick-job form
-            # already speak, and the only answer available to a caller that
-            # cannot name the checkout because it does not yet know which
-            # session will get it. Read as a name it used to cut a worktree
-            # called `True`, on a branch called `True`.
+            # `auto` is "one of its own, you name it" -- the only answer
+            # available to a caller that cannot name the checkout because it
+            # does not yet know which session will get it. `value` was read
+            # by `worktree.spawn_choice` above, so it is `auto` or a name.
             child["worktree"] = (
-                AUTO_WORKTREE
-                if value is True
-                else worktree_mod.validate_name(str(value))
+                AUTO_WORKTREE if value == worktree_mod.SPAWN_AUTO else value
             )
         else:
             child[key] = str(value)

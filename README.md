@@ -2680,12 +2680,17 @@ already stands, not a path anybody typed (`spawn.allow_worktree`, on by
 default; the same reasoning as `allow_workspace`). The daemon cuts it from the
 parent's repository — or from the workspace the child was sent to — so it
 works with a remote daemon, and agents get the same field on their `spawn`
-tool. An unnamed one is auto-named after the child (`helper-20260818-2048`),
-since the daemon has no Herdr pane to name a checkout after. Reusing one
+tool. The spawn field takes three kinds of value: `auto` (a new checkout of
+its own, named `<parent>-<child>-<stamp>` since the daemon has no Herdr pane to
+name a checkout after), `none` (no checkout of its own — the parent's
+directory, the same as leaving it out) and any other word (the worktree of that
+name, re-entered when it exists). `""` and `true`/`false` — as a string or a
+boolean, in any case — are refused with that list, and `auto`, `none`, `true`
+and `false` cannot name a worktree anywhere (claunch-ouvjx). Reusing one
 offers the same **Update** rebase as `new-session`'s form, defaulting to the
 parent's own branch — and a rebase that cannot be done cleanly refuses the
-spawn with nothing created. By flag: `claunch spawn --worktree NAME
---rebase-onto BRANCH`. A new one offers **Branch from** — start the child's
+spawn with nothing created. By flag: `claunch spawn --worktree auto` (or
+`none`, or `--worktree NAME --rebase-onto BRANCH`). A new one offers **Branch from** — start the child's
 branch on another worktree or branch (`--branch-from REF`, `branch_from` on
 the agents' `spawn` tool).
 

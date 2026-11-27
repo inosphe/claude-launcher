@@ -15228,6 +15228,15 @@ async def h_sessions_check(request: web.Request) -> web.Response:
         return json_response(out)
 
     out["name"] = name
+    if parent and body.get("worktree") is not None:
+        # A child body's worktree is auto | none | a name (claunch-ouvjx);
+        # graded here with the create's own reading so step 1 says what
+        # step 2 would refuse. A top-level body keeps its "" = generated.
+        try:
+            worktree_mod.spawn_choice(body["worktree"])
+        except worktree_mod.WorktreeError as exc:
+            errors.append(str(exc))
+            out["ok"] = False
     # A child body naming no `mesh` is NOT a request for no main mesh: the
     # create settles it first (`onboard.inherit_mesh` — the parent's mesh, an
     # ancestor's, or one opened for the pair) and only then reads `meshes`,
@@ -16200,6 +16209,14 @@ async def _file_spawn_request(request: web.Request, parent: str, body: dict, *,
                               root: bool, reason) -> web.Response:
     gate: spawn_gate.SpawnGate = request.app["spawn_gate"]
     manager: SessionManager = request.app["manager"]
+    if body.get("worktree") is not None:
+        # Read now, not after the person approves the card (claunch-ouvjx):
+        # a `worktree: "true"` the spawn would refuse must not wait on a
+        # person first, and the agent learns the right spelling at once.
+        try:
+            worktree_mod.spawn_choice(body["worktree"])
+        except worktree_mod.WorktreeError as exc:
+            return json_error(400, str(exc))
     permission_reason = _spawn_model_permission(manager, parent, body)
     reason = spawn_gate.clean_reason(reason) or _first_line(body.get("task")) or (
         f"{parent} asks for a {'top-level session' if root else 'child session'}")

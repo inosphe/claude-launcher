@@ -284,7 +284,8 @@ def test_sync_agent_a_stages_isolated_child_without_executing_or_pushing(world, 
         assert child.sdef.profile == parent.sdef.profile
         assert Path(child.sdef.cwd) != world["a"]
         assert _git(Path(child.sdef.cwd), "rev-parse", "HEAD") == mine
-        assert assignment["worktree"] is True
+        # the spawn field's reserved word, not a boolean (claunch-ouvjx)
+        assert assignment["worktree"] == "auto"
         assert assignment["branch_from"] == mine and assignment["workflow"] == "reposync-merge-push-v2"
         assert '"remote": "origin"' in child.sdef.task
         assert "Delegation does not approve a push" in child.sdef.task

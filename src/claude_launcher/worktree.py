@@ -71,6 +71,25 @@ SESSION_ENV = "CLAUNCH_SESSION"
 #: narrowed to what is safe in a path and quote-free in a shell.
 _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 
+#: The spawn ``worktree`` field's two reserved words (claunch-ouvjx, user
+#: decision th-14411f): ``auto`` is "a new checkout of its own, named
+#: ``<parent>-<child>-<stamp>``" and ``none`` is "no checkout of its own, it
+#: runs in its parent's directory". Any other string names a worktree.
+SPAWN_AUTO = "auto"
+SPAWN_NONE = "none"
+
+#: Words no worktree may be named, in any case. ``auto``/``none`` because
+#: they mean something else in the spawn field; ``true``/``false`` because a
+#: boolean that travelled as a string (``worktree: "true"``) used to cut a
+#: worktree called ``true`` that every later child re-entered.
+RESERVED_NAMES = frozenset({SPAWN_AUTO, SPAWN_NONE, "true", "false"})
+
+#: The sentence every refused spawn ``worktree`` value ends with.
+SPAWN_HINT = (
+    "use 'auto' for a new checkout of its own, 'none' for the parent's "
+    "directory, or a worktree name"
+)
+
 #: A ``--worktree`` answer: a name, ``""`` for "yes, name it for me",
 #: :data:`NEVER` for ``--no-worktree``, :data:`ASK` for "nobody said".
 #: Spelled as a type because three commands hand it around.
@@ -364,7 +383,52 @@ def validate_name(name: str) -> str:
             f"invalid worktree name {name!r}: letters, digits, '.', '_', '-' "
             "and '/' only, starting with a letter or digit"
         )
+    if name.lower() in RESERVED_NAMES:
+        # No spawn hint here: a spawn's `auto`/`none` never reach this check
+        # (spawn_choice answers them first), so the callers that do are the
+        # top-level ones -- `claunch new --worktree`, POST /api/sessions, the
+        # wizard -- where "use 'auto'" would name the value just refused.
+        raise WorktreeError(
+            f"{name!r} is a reserved word and cannot name a worktree "
+            f"({', '.join(sorted(RESERVED_NAMES))}, in any case)"
+        )
     return name
+
+
+def spawn_choice(value: object) -> str:
+    """A spawn request's ``worktree`` value as ``auto``, ``none`` or a name.
+
+    The one reading every spawn entry point shares (MCP spawn, ``claunch
+    spawn --worktree``, the dashboard's forms, a spawn-request body, a work
+    spec, the ``quick_job`` block): ``auto`` and ``none`` are the reserved
+    words, compared case-insensitively and returned lower-case; any other
+    string must pass :func:`validate_name`. Refused with a
+    :class:`WorktreeError` that names the right values: the empty string
+    (no answer at all), a boolean, and ``true``/``false`` spelled as a
+    string -- the last used to be read as a NAME, which cut one checkout
+    called ``true`` that every later child re-entered (claunch-ouvjx).
+    """
+    if isinstance(value, bool):
+        raise WorktreeError(
+            f"worktree must be a string, not the boolean {str(value).lower()} "
+            f"-- {SPAWN_HINT}"
+        )
+    if not isinstance(value, str):
+        raise WorktreeError(
+            f"worktree must be a string, not {type(value).__name__} -- "
+            f"{SPAWN_HINT}"
+        )
+    text = value.strip()
+    if not text:
+        raise WorktreeError(f"worktree is empty -- {SPAWN_HINT}")
+    word = text.lower()
+    if word in (SPAWN_AUTO, SPAWN_NONE):
+        return word
+    if word in ("true", "false"):
+        raise WorktreeError(
+            f"worktree {text!r} is not a value -- {SPAWN_HINT}"
+        )
+    return validate_name(text)
 
 
 # --------------------------------------------------------------------------- #

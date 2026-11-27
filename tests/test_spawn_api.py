@@ -1842,16 +1842,33 @@ def test_by_default_a_child_may_cut_one(home, tmp_path, repo_template):
             ).json()
             assert "worktree" in report["may_choose"]
 
-            # `false` is not the name of a worktree. It used to be read as
-            # one, and cut a checkout called `False` on a branch called `False`.
+            # `false` and `"true"` are not the names of worktrees. `False`
+            # used to cut a checkout called `False`, and the string "true" one
+            # called `true` that every later child re-entered (claunch-ouvjx).
+            # Every spelling of a boolean, and "", is refused with the right
+            # values named, and nothing is created.
+            for bad in (False, True, "true", "True", "false", ""):
+                resp = await client.post(
+                    "/api/sessions/lead/children",
+                    json={"name": "w1", "worktree": bad},
+                    headers=BEARER,
+                )
+                assert resp.status == 400, bad
+                error = (await resp.json())["error"]
+                assert "'auto'" in error and "'none'" in error, error
+                assert "w1" not in [s.sdef.name for s in mgr.list()]
+            branches = _git("branch", cwd=repo).stdout.lower()
+            assert "true" not in branches and "false" not in branches
+            assert not (repo / ".claude" / "worktrees" / "true").exists()
+
+            # `none` is no checkout of its own: the parent's directory.
             resp = await client.post(
                 "/api/sessions/lead/children",
-                json={"name": "w1", "worktree": False},
+                json={"name": "w1", "worktree": "none"},
                 headers=BEARER,
             )
             assert resp.status == 201
             assert (await resp.json())["session"]["cwd"] == str(repo)
-            assert "False" not in _git("branch", cwd=repo).stdout
             await mgr.shutdown_all()
         finally:
             await client.close()
@@ -2231,7 +2248,7 @@ def test_an_unnamed_child_gets_a_worktree_named_after_both_sessions(home, tmp_pa
     child's `sN` is the daemon's to pick. It used to fall back to the PARENT's
     name, which is how a fleet of quick jobs leaves a repository full of
     `lead-<stamp>` checkouts that no longer say which worker each one is. So
-    the request travels as `worktree: true` and the daemon, which knows both
+    the request travels as `worktree: auto` and the daemon, which knows both
     session names by then, names it `<parent>-<child>-<stamp>`.
     """
     _register_py_harness()
@@ -2246,7 +2263,7 @@ def test_an_unnamed_child_gets_a_worktree_named_after_both_sessions(home, tmp_pa
 
             resp = await client.post(
                 "/api/sessions/lead/children",
-                json={"worktree": True},   # no name of its own, no name for it
+                json={"worktree": "auto"},   # no name of its own, no name for it
                 headers=BEARER,
             )
             assert resp.status == 201
@@ -2257,16 +2274,16 @@ def test_an_unnamed_child_gets_a_worktree_named_after_both_sessions(home, tmp_pa
             tree = Path(child["cwd"]).name
             assert tree.startswith(f"lead-{kid}-"), tree
             # A real checkout on a branch of the same name -- not just a
-            # directory, and not a branch called `True`.
+            # directory, and not a branch called `auto`.
             assert Path(child["cwd"], "a.txt").exists()
             assert tree in _git("worktree", "list", cwd=repo).stdout
             assert tree in _git("branch", "--list", tree, cwd=repo).stdout
-            assert "True" not in _git("branch", cwd=repo).stdout
+            assert "auto" not in _git("branch", "--list", "auto", cwd=repo).stdout
 
             # Two of them, and they do not collide or share a checkout.
             resp2 = await client.post(
                 "/api/sessions/lead/children",
-                json={"worktree": True},
+                json={"worktree": "auto"},
                 headers=BEARER,
             )
             assert resp2.status == 201
@@ -2305,7 +2322,7 @@ def test_a_child_named_after_a_leader_parent_does_not_inherit_the_leader_role(
             for _ in range(2):
                 resp = await client.post(
                     "/api/sessions/lead/children",
-                    json={"worktree": False},
+                    json={"worktree": "none"},
                     headers=BEARER,
                 )
                 assert resp.status == 201, await resp.text()
@@ -2320,7 +2337,7 @@ def test_a_child_named_after_a_leader_parent_does_not_inherit_the_leader_role(
             # An explicit role is still the caller's to choose.
             explicit = await client.post(
                 "/api/sessions/lead/children",
-                json={"worktree": False, "role": "worker"},
+                json={"worktree": "none", "role": "worker"},
                 headers=BEARER,
             )
             assert explicit.status == 201, await explicit.text()
