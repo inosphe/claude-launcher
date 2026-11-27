@@ -334,6 +334,17 @@ def test_children_answer_names_the_live_descendants(home, tmp_path):
             body = await (await client.get("/api/sessions/lead/children", headers=BEARER)).json()
             assert body["descendants"] == ["w1", "w1-r"]
             assert body["live_descendants"] == ["w1", "w1-r"]
+            # A held descendant has no process but its run is live: it stays
+            # listed, as a held direct child counts as live. An exited one
+            # that is not held drops out.
+            mgr.get("w1-r").exited = True
+            mgr.get("w1-r").held_at = "2026-11-27T00:00:00+00:00"
+            body = await (await client.get("/api/sessions/lead/children", headers=BEARER)).json()
+            assert body["live_descendants"] == ["w1", "w1-r"]
+            mgr.get("w1-r").held_at = None
+            body = await (await client.get("/api/sessions/lead/children", headers=BEARER)).json()
+            assert body["live_descendants"] == ["w1"]
+            mgr.get("w1-r").exited = False
             await mgr.shutdown_all()
         finally:
             await client.close()

@@ -1667,22 +1667,25 @@ def _brief_children(res):
                 "full=true"
             )
             omitted.append("exited_children")
-    if isinstance(out.get("descendants"), list):
+    if isinstance(out.get("descendants"), list) and isinstance(
+        out.get("live_descendants"), list
+    ):
         # The names repeat the rows above and the rows' own children; the
         # count says how large the tree is, and the live ones stay named.
+        # Without 'live_descendants' (a daemon from before this answer) the
+        # list is the only place a live grandchild is named: it stays.
         names = out.pop("descendants")
         if len(names) > len(rows or []):  # deeper sessions exist
             out["descendants_total"] = len(names)
             omitted.append("descendants")
-        live = out.pop("live_descendants", None)
-        if isinstance(live, list):
-            direct = {r.get("name") for r in out.get("children") or []
-                      if isinstance(r, dict)}
-            live = [d for d in live if d not in direct]
-            if live:
-                out["live_descendants"] = live[:CHILDREN_LIVE_NAMES_MAX]
-                if len(live) > CHILDREN_LIVE_NAMES_MAX:
-                    out["live_descendants_total"] = len(live)
+        live = out.pop("live_descendants")
+        direct = {r.get("name") for r in out.get("children") or []
+                  if isinstance(r, dict)}
+        live = [d for d in live if d not in direct]
+        if live:
+            out["live_descendants"] = live[:CHILDREN_LIVE_NAMES_MAX]
+            if len(live) > CHILDREN_LIVE_NAMES_MAX:
+                out["live_descendants_total"] = len(live)
     if omitted:
         out["omitted"] = omitted
     return out

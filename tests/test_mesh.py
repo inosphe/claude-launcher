@@ -2969,6 +2969,17 @@ def test_children_brief_omits_keys_that_have_no_value():
     assert live["live_descendants"] == ["c0-g"] and "live_descendants_total" not in live
 
 
+def test_children_brief_keeps_descendants_when_the_daemon_sends_no_live_list():
+    """A daemon from before live_descendants answers without the key: the
+    descendants list is then the only place a live grandchild is named."""
+    from claude_launcher import mesh_mcp
+
+    rows = [{"name": "c0", "status": "running", "children": ["c0-g"]}]
+    out = mesh_mcp._brief_children({"children": rows, "descendants": ["c0", "c0-g"]})
+    assert out["descendants"] == ["c0", "c0-g"]
+    assert "descendants_total" not in out and "live_descendants" not in out
+
+
 def test_children_brief_caps_the_live_descendant_names():
     from claude_launcher import mesh_mcp
 
@@ -3001,15 +3012,15 @@ def test_children_brief_with_few_exited_drops_nothing(monkeypatch):
 
     doc = {"children": [{"name": "a", "status": "exited", "children": []},
                         {"name": "b", "status": "running", "children": ["b1"]}],
-           "descendants": ["a", "b", "b1"]}
+           "descendants": ["a", "b", "b1"], "live_descendants": ["b1"]}
     out = mesh_mcp._brief_children(doc)
     assert [r["name"] for r in out["children"]] == ["a", "b"]
     # nothing left out: no count, no note, and no empty live list
     assert "exited_omitted" not in out and "exited_total" not in out
-    assert "note" not in out and "live_descendants" not in out
+    assert "note" not in out and out["live_descendants"] == ["b1"]
     assert out["descendants_total"] == 3  # b1 is deeper than the two rows
     flat = mesh_mcp._brief_children({"children": [{"name": "a", "status": "exited", "children": []}],
-                                     "descendants": ["a"]})
+                                     "descendants": ["a"], "live_descendants": []})
     assert flat == {"children": [{"name": "a", "status": "exited"}]}
     bare = mesh_mcp._brief_children({"children": [], "descendants": [],
                                      "live_descendants": []})
