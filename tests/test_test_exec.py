@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import signal
 import subprocess
 import sys
 
@@ -35,7 +34,7 @@ def test_kill_tree_on_posix_kills_the_process_group():
     proc = FakeProc()
     test_exec.kill_tree(proc, os_name="posix", killpg=lambda pid, sig: calls.append((pid, sig)),
                         run=lambda *a, **k: pytest.fail("no taskkill on POSIX"))
-    assert calls == [(4321, signal.SIGKILL)] and proc.killed == 0
+    assert calls == [(4321, test_exec.SIGKILL)] and proc.killed == 0
 
 
 def test_kill_tree_on_posix_ignores_a_process_already_gone():

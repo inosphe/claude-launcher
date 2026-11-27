@@ -245,6 +245,12 @@ def remove_checkout(repo: Optional[str], workdir: Path, checkout: Path) -> None:
         subprocess.run(["git", "-C", repo, "worktree", "prune"], capture_output=True)
 
 
+#: ``signal.SIGKILL``; Windows' ``signal`` has no such name, and the POSIX
+#: branch of :func:`kill_tree` is exercised there with an injected ``killpg``
+#: (claunch-jtiaw.1.1.4). 9 is SIGKILL on every POSIX system.
+SIGKILL = getattr(signal, "SIGKILL", 9)
+
+
 def _kill(proc) -> None:
     with contextlib.suppress(ProcessLookupError, OSError):
         if os.name != "nt":
@@ -266,7 +272,7 @@ def kill_tree(proc, *, os_name: Optional[str] = None, run=subprocess.run,
     its behaviour does not change)."""
     with contextlib.suppress(ProcessLookupError, OSError):
         if (os_name or os.name) != "nt":
-            (killpg or os.killpg)(proc.pid, signal.SIGKILL)
+            (killpg or os.killpg)(proc.pid, SIGKILL)
             return
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],

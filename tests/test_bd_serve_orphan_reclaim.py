@@ -746,7 +746,9 @@ def _no_signals(monkeypatch):
         raise AssertionError(f"the unrecorded-serve scan signalled {a}")
 
     monkeypatch.setattr(bd_serve.os, "kill", refuse)
-    monkeypatch.setattr(bd_serve.os, "killpg", refuse)
+    # Windows' ``os`` has no ``killpg``; set it anyway so a call would still
+    # be caught (claunch-jtiaw.1.1.4).
+    monkeypatch.setattr(bd_serve.os, "killpg", refuse, raising=False)
     monkeypatch.setattr(bd_serve, "kill_process_group", refuse)
 
 
@@ -772,6 +774,10 @@ def _scan_table(monkeypatch, tmp_path, table, *, record_pid=None, daemons=()):
 SERVE = ["bd", "serve", "--addr", "127.0.0.1:0"]
 
 
+#: ``warn_unrecorded_serves`` answers ``[]`` on Windows without scanning, so
+#: a test that expects a report or a log line holds on POSIX only
+#: (claunch-jtiaw.1.1.4).
+@posix_only
 @pytest.mark.parametrize("argv, ppid, record_pid, daemons, warned", [
     (SERVE, 50, None, (), True),                                  # the three conditions
     (["/usr/bin/python3", "/x/bin/bd", "serve"], 50, None, (), True),  # bd as a script
@@ -808,6 +814,7 @@ def test_an_unreadable_stat_leaves_the_process_out(monkeypatch, tmp_path):
     assert bd_serve.warn_unrecorded_serves(pids=lambda: [7], own_pid=4242, binary="bd") == []
 
 
+@posix_only
 def test_an_unreadable_registry_reports_nothing(monkeypatch, tmp_path, caplog):
     """Without the records every serve would read as unrecorded."""
     _scan_table(monkeypatch, tmp_path, {7: (SERVE, 50)})
