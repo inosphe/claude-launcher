@@ -2035,9 +2035,13 @@ nodes:
         --set-upstream-to=<remote>/<base>`로 되돌린다.
       · `git fetch <remote>` 뒤 `git branch --set-upstream-to=<remote>/<base>`
         (스택 자식이면 base는 `--base`로 준 기준 브랜치다).
-        정렬 게이트(tools/merge_ready.py)와 착지 게이트(`claunch gate landed-check
-        --target @{upstream}`)가 이 upstream을 통합 대상으로 읽는다. 원격 편성의
-        rebase 기준도 이것이다 — 로컬 master가 아니라 `<remote>/<base>`.
+        정렬 게이트(tools/merge_ready.py)와 착지 전 버린 PR 판정(`claunch gate
+        abandoned-pr`)이 이 upstream을 통합 대상으로 읽는다. upstream이 없으면 두
+        게이트 모두 master로 폴백하므로(공유 규칙 `gates/integration_target.py`,
+        claunch-05d2q) 판정은 서지만, 원격 base 대신 로컬 master를 잰 값이 된다.
+        착지 확인(`claunch gate landed-check --landing`)은 upstream이 아니라 이 단계가
+        남긴 착지 기록의 remote·base를 읽는다. 원격 편성의 rebase 기준도 이
+        upstream이다 — 로컬 master가 아니라 `<remote>/<base>`.
       · 원격 base가 로컬 통합 브랜치보다 뒤처졌는지 잰다: `git rev-list --count
         <remote>/<base>..master`(스택 자식이면 master 대신 부모가 알린 스택 tip). 0이 아니면 그 수와 두 tip을 상위에 알리고
         답을 기다린다(base를 push하는 것은 상위의 통합 단계다 — 워커는 base를
@@ -2045,7 +2049,10 @@ nodes:
     done_when: |
       보고에 pr-preflight 출력(ready·remote·repo·base·blockers)과 원격 편성
       여부가 있고, 판정(pr/local/blocked)과 그 이유가 그 사실에서 나온다. pr이면
-      push.default 값과 `git rev-parse --abbrev-ref @{upstream}` 출력이 있다.
+      push.default 값과 `git rev-parse --abbrev-ref @{upstream}` 출력이 있고, 그
+      출력이 `<remote>/<base>`(보고의 remote·base, 스택 자식이면 `--base`로 준 기준
+      브랜치)다 — 오류(`no upstream configured`)이거나 이 브랜치의 원격 사본
+      (`<remote>/<이 브랜치>`)이면 완료가 아니다(claunch-05d2q).
       local이면 `LANDING MEDIUM:` 코멘트가, blocked면 `BLOCKED:` 코멘트가 이슈에
       있다.
     returns:
@@ -3160,12 +3167,23 @@ nodes:
   abandoned-unclear:
     title: PR 상태를 읽지 못했다 — 사람 확인
     # abandoned-check가 30초 간격으로 세 번 판정 불가(exit 2)를 냈다. gh 인증·
-    # 네트워크 실패이고, 버린 커밋이 있다는 판정과는 다르다 — 문구를 나눈다.
+    # 네트워크 실패, 체크아웃이나 기준 ref를 읽지 못한 경우이고, 버린 커밋이
+    # 있다는 판정과는 다르다 — 문구를 나눈다. upstream이 없는 브랜치는 판정
+    # 불가가 아니다: 게이트가 master로 폴백한다(claunch-05d2q).
     ask:
       prompt: |
         착지 전에 이 브랜치의 PR 상태를 읽으려 했지만 30초 간격으로 세 번
-        실패했다(gh 인증·네트워크 등 — 버린 PR이 있다는 판정이 아니다). 마지막
-        출력:
+        실패했다 — 버린 PR이 있다는 판정이 아니다. 원인은 마지막 출력의
+        `cannot tell:` 줄이 말한다. 흔한 원인:
+        · gh 인증·네트워크(`HTTP 401`, `could not resolve host` 등)
+        · 체크아웃을 읽지 못함(세션 작업 위치가 없거나 저장소가 아님)
+        · 기준 ref를 해석하지 못함 — upstream이 가리키는 원격 ref가 없다
+          (`git fetch <remote>` 전이거나 원격 base 이름이 틀렸다). upstream이 아예
+          없는 브랜치는 게이트가 master로 폴백하므로 이 질문까지 오지 않는다;
+          remote-setup이 `git branch --set-upstream-to=<remote>/<base>`를 건너뛴
+          회차라면 그것을 실행한 뒤 승인 대신 게이트를 다시 돌려도 된다
+          (`claunch gate abandoned-pr`).
+        마지막 출력:
         ${result['abandoned-check'].value.output}
         이슈: ${data.claim.issue}
 

@@ -40,6 +40,20 @@ the wait's output, unstripped, into a ``git`` range, so nothing else is printed)
 before calling work so that a failed work counts only the commits it made
 (``<that sha>..HEAD``) -- not the commits an earlier round left on the branch.
 
+Where the range starts (claunch-05d2q): ``--base`` when given, otherwise the
+shared rule :func:`claude_launcher.gates.integration_target.integration_target`
+-- the branch's upstream, ``master`` when there is none -- the same target
+``tools/merge_ready.py`` reads on the same branch state. Before this the
+default was the literal ``@{upstream}``, so a branch with no upstream made
+``git merge-base`` fail with ``fatal: no upstream configured`` and the wait
+asked a person after three "cannot tell"s. One step further than merge_ready:
+an upstream that is the branch's own remote copy (``origin/<branch>``, left by
+``git push -u``) also falls back to ``master`` -- measured from its own pushed
+tip the range is empty, and an empty range is a false ``land``. The output names
+the base and how it was chosen (``given`` / ``upstream`` / ``default`` /
+``self-tracking``). A branch that was never pushed and has no pull request
+lands: the range has no closed-unmerged head in it.
+
 Where the pull requests come from: ``--prs`` takes the list as JSON (``-`` for
 stdin) -- objects with ``number``, ``state`` (``OPEN``/``CLOSED``/``MERGED``),
 ``headRefOid`` and ``url``, the shape ``gh pr list --json`` prints -- which is
@@ -55,7 +69,9 @@ import json
 import os
 import subprocess
 import sys
-from typing import Any, Dict, Iterable, List, Optional, Set
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+from . import integration_target
 
 #: Exit code of every verdict -- the verdict itself is on stdout.
 DECIDED = 0
@@ -101,6 +117,26 @@ def _git(cwd: str, *args: str) -> str:
     return out.stdout.strip()
 
 
+#: ``how`` of a base the caller named with ``--base``.
+GIVEN = "given"
+#: ``how`` of an upstream that is the branch's own remote copy, replaced by
+#: the default target.
+SELF_TRACKING = "self-tracking"
+
+
+def resolve_base(cwd: str, branch: str, given: Optional[str]) -> Tuple[str, str]:
+    """``(ref, how)`` the range starts from. ``given`` wins; otherwise the shared
+    rule, with an upstream that is ``branch``'s own remote copy replaced by the
+    default target (see the module docstring)."""
+    if given:
+        return given, GIVEN
+    target, how = integration_target.integration_target(cwd, branch)
+    if how == integration_target.UPSTREAM and branch != "HEAD" \
+            and integration_target.same_branch(branch, target):
+        return integration_target.DEFAULT_TARGET, SELF_TRACKING
+    return target, how
+
+
 def _gh_prs(cwd: str, branch: str, repo: Optional[str]) -> List[Dict[str, Any]]:
     cmd = ["gh", "pr", "list", "--head", branch, "--state", "all", "--limit", "100",
            "--json", PR_FIELDS]
@@ -141,9 +177,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         prog="claunch gate abandoned-pr",
         description="Does this branch carry commits of a closed-unmerged pull request?")
     parser.add_argument("--repo", help="the checkout to read (default: the session's own)")
-    parser.add_argument("--base", default="@{upstream}",
+    parser.add_argument("--base", default=None,
                         help="the integration target the range starts from "
-                             "(default: @{upstream})")
+                             "(default: the branch's upstream, master when there "
+                             "is none or it is the branch's own remote copy)")
     parser.add_argument("--branch", help="the PR head branch (default: the checkout's)")
     parser.add_argument("-R", "--gh-repo", dest="gh_repo",
                         help="<host>/<owner>/<repo> for gh (default: gh's own choice)")
@@ -167,10 +204,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.flush()
         return DECIDED
     try:
-        base = _git(cwd, "merge-base", args.base, "HEAD")
+        branch = args.branch or _git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
+        base_ref, base_how = resolve_base(cwd, branch, args.base)
+        base = _git(cwd, "merge-base", base_ref, "HEAD")
         listed = _git(cwd, "rev-list", f"{base}..HEAD")
         commits = {line.strip() for line in listed.splitlines() if line.strip()}
-        branch = args.branch or _git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
         prs = _read_prs(args.prs) if args.prs else _gh_prs(cwd, branch, args.gh_repo)
     except Exception as exc:  # noqa: BLE001
         why = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) \
@@ -178,12 +216,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"cannot tell: {why}", file=sys.stderr)
         return CANNOT_TELL
     answer = judge(tip, commits, prs)
-    answer.update({"tip": tip, "base": base, "branch": branch, "range": len(commits)})
+    answer.update({"tip": tip, "base": base, "base_ref": base_ref, "base_how": base_how,
+                   "branch": branch, "range": len(commits)})
     print(f"verdict: {answer['verdict']}")
     if args.json:
         print(json.dumps(answer, ensure_ascii=False))
     else:
         print(answer["why"])
+        print(f"base: {base_ref} ({base_how}) merge-base {base}, {len(commits)} commit(s)")
         for p in answer["prs"]:
             print(f"  #{p.get('number')} {p.get('state')} head {p.get('headRefOid')} "
                   f"{p.get('url') or ''}".rstrip())
