@@ -251,6 +251,23 @@ def test_another_files_lock_is_not_ours(tmp_path):
     assert beads_gate.holders(lock, locks=locks) == []
 
 
+@POSIX_LOCK_TABLE
+def test_one_lock_listed_twice_is_one_holder(tmp_path):
+    """The same lock at two ordinals is one holder (claunch-q9iu1).
+
+    ``/proc/locks`` is not read in one go: one ``read()`` returns about a
+    page (4044 of 84027 bytes, measured), and the kernel's lock list can
+    change between reads. A lock can then be listed again at a later ordinal.
+    Measured in scratch with one real ``flock -s`` (one fd) and other
+    processes churning flocks: ``351: ... 787733 ...`` and ``365: ... 787733
+    ...`` for one lock, and ``holders()`` returned the pid twice in 714 of
+    5000 calls. The reader names processes, so a pid counts once.
+    """
+    lock = _lockfile(tmp_path)
+    locks = _locks_file(tmp_path, lock, [(4242, "READ"), (4242, "READ")])
+    assert [h.pid for h in beads_gate.holders(lock, locks=locks)] == [4242]
+
+
 def test_a_missing_proc_locks_answers_empty_not_an_error(tmp_path):
     lock = _lockfile(tmp_path)
     assert beads_gate.holders(lock, locks=tmp_path / "nope") == []
