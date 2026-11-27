@@ -568,23 +568,36 @@ def test_rail_answers_carry_when_each_gate_opened(proj):
     Epoch seconds, not the ISO string the state stores, so the page never
     parses one; a kind the run cannot date carries no field at all and the
     card falls back to its arrival.
+
+    The stamps are handed in rather than read from the wall clock
+    (claunch-6l6tq.1, the same move claunch-6hv7n made for ``entered_at``):
+    ``r.now`` is ``time.time()``, and comparing it with a ``time.time()``
+    the test read itself fails whenever the machine's clock steps back
+    between the two reads -- observed once under load, the loop limit
+    stamped 0.61 s before the test's own start. Each move here gets its own
+    ``now``, so the assertion can name which move's stamp each gate carries
+    instead of only bounding it from below.
     """
     cwd = str(proj)
-    started = time.time()
-    runtime.start(layers.load("pick", cwd), cwd=cwd, scope="s1", caps={})
+    t0 = 1_795_674_134.9238002
+    runtime.start(layers.load("pick", cwd), cwd=cwd, scope="s1", caps={}, now=t0)
 
-    # A user choice: stamped when the node was entered.
+    # A user choice: stamped when the node was entered, i.e. by the start.
     (c,) = _rail(cwd, "s1")["s1"]["answers"]
     assert c["kind"] == "choose"
-    assert isinstance(c["opened_at"], float) and c["opened_at"] >= started
+    assert isinstance(c["opened_at"], float) and c["opened_at"] == pytest.approx(t0)
 
-    runtime.select(c["instance"], "left", cwd=cwd, scope="s1", caller=runtime.CALLER_USER)
-    for _ in range(2):
-        task = runtime.status(cwd=cwd, scope="s1")["tasks"][0]["instance"]
-        runtime.report(task, cwd=cwd, scope="s1")
+    runtime.select(c["instance"], "left", cwd=cwd, scope="s1", caller=runtime.CALLER_USER,
+                   now=t0 + 1)
+    moves = [t0 + 2, t0 + 3]
+    for at in moves:
+        task = runtime.status(cwd=cwd, scope="s1", now=at)["tasks"][0]["instance"]
+        runtime.report(task, cwd=cwd, scope="s1", now=at)
     (lim,) = _rail(cwd, "s1")["s1"]["answers"]
     assert lim["kind"] == "loop_limit"
-    assert isinstance(lim["opened_at"], float) and lim["opened_at"] >= started
+    # Stamped by the report that ran the loop into its max -- the last move
+    # -- and by none of the earlier ones.
+    assert isinstance(lim["opened_at"], float) and lim["opened_at"] == pytest.approx(moves[-1])
     # It is the moment the run started waiting, not the poll that read it: a
     # second poll a moment later must report the same stamp.
     assert _rail(cwd, "s1")["s1"]["answers"][0]["opened_at"] == lim["opened_at"]
