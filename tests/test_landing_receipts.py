@@ -1,5 +1,6 @@
 """Landing plans remain bound to the submitted attempt and owner transaction."""
 import copy
+import json
 
 import pytest
 
@@ -406,3 +407,39 @@ def test_route_checkpoint_can_follow_completion_but_rejects_another_run(runs):
     with pytest.raises(runtime.FlowError, match="another worker run"):
         runtime.record_landing_route(cwd=str(worker), scope="worker", tid="previous-run/submit", route=value)
     assert state(worker, "worker") == before
+
+
+# -- write replies are receipts (claunch-trh9f.13) ----------------------------
+
+def _drive(lead, monkeypatch, name, **args):
+    monkeypatch.setenv("CLAUNCH_SESSION", "lead")
+    return mcp.call_tool(name, dict(args, cwd=str(lead), scope="lead"))
+
+
+def test_a_collection_write_answers_with_the_changed_row_and_counts(runs, monkeypatch):
+    lead, _ = runs
+    for i in range(19):
+        push(lead, issue=f"i{i:02d}", token=f"t{i}")
+    out = _drive(lead, monkeypatch, "flow_collection", action="set", collection="landing",
+                 key="i03", fields={"status": "waiting"})
+    assert out["collection"]["row"]["issue"] == "i03" and out["collection"]["row"]["status"] == "waiting"
+    assert out["collection"]["count"] == 19
+    assert out["collection"]["statuses"] == {"requested": 18, "waiting": 1}
+    assert out["applied"] and "landing_receipts" not in out and "collections" not in out
+    assert len(json.dumps(out)) < 3000
+    # the whole state is one read away, in either form
+    listed = _drive(lead, monkeypatch, "flow_collection", action="list")
+    assert len(listed["collections"]["landing"]["items"]) == 19
+    assert len(listed["landing_receipts"]) == 19
+    full = _drive(lead, monkeypatch, "flow_collection", action="set", collection="landing",
+                  key="i04", fields={"status": "waiting"}, full=True)
+    assert len(full["collections"]["landing"]["items"]) == 19 and len(full["landing_receipts"]) == 19
+
+
+def test_a_push_receipt_carries_the_pushed_row_and_a_remove_none(runs, monkeypatch):
+    lead, _ = runs
+    out = _drive(lead, monkeypatch, "flow_collection", action="push", collection="landing",
+                 item={"issue": "i1", "tip": "abc", "branch": "b", "requested_by": "w"})
+    assert out["collection"]["row"]["issue"] == "i1"
+    gone = _drive(lead, monkeypatch, "flow_collection", action="remove", collection="landing", key="i1")
+    assert gone["collection"]["count"] == 0 and "row" not in gone["collection"]
