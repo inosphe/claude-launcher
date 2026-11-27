@@ -298,6 +298,22 @@ def _app(manager):
     return app
 
 
+async def _wait_for_title(hub, win, title: str) -> None:
+    """Wait until the window's document is the page titled ``title``.
+
+    A viewer's socket gets its first ``state`` from ``attach``, before the
+    ``url=`` navigation (a background task in ``h_ws``) has landed, so the
+    document at that moment can still be about:blank. A command sent then runs
+    in that blank document: sweep job 8e23fbf3 failed with ``no element matches
+    #i`` that way (claunch-i5bqz.11.1).
+    """
+    for _ in range(100):
+        if await hub.evaluate(win, "document.title") == title:
+            return
+        await asyncio.sleep(0.1)
+    raise AssertionError(f"the page titled {title!r} never loaded")
+
+
 def test_a_window_belongs_to_the_session_the_user_picked(tmp_path, monkeypatch):
     monkeypatch.setattr(webdebug, "image_folder", lambda: tmp_path)
 
@@ -575,6 +591,7 @@ def test_the_socket_carries_a_backspace_and_an_enter(tmp_path, monkeypatch):
                 if msg.type == WSMsgType.TEXT and json.loads(msg.data).get("type") == "state":
                     break
             hub = client.server.app["webdebug"]
+            await _wait_for_title(hub, hub.window_for("s1", "w-keys"), "keys")
             await hub.command("s1", "click", {"selector": "#i"}, window="w-keys")
             await ws.send_json({"type": "input", "event": {"kind": "text", "text": "abc"}})
             for key, code, vk, text in (("Backspace", "Backspace", 8, "\b"),
@@ -649,6 +666,8 @@ def test_the_socket_carries_the_screen_and_the_users_typing(tmp_path, monkeypatc
             assert state and state["type"] == "state"
 
             hub = client.server.app["webdebug"]
+            # the first frame can be about:blank's, like the first state
+            await _wait_for_title(hub, hub.window_for("s1", "w-abcd"), "form")
             await hub.command("s1", "click", {"selector": "#i"}, window="w-abcd")
             await ws.send_json({"type": "input", "event": {"kind": "text", "text": "hello"}})
             for _ in range(50):
@@ -760,13 +779,7 @@ def test_a_hover_reaches_the_page_as_no_button_held(tmp_path, monkeypatch):
                     break
             hub = client.server.app["webdebug"]
             win = hub.window_for("s1", "w-moves")
-            # the state message goes out at attach, before the navigation lands
-            for _ in range(100):
-                if await hub.evaluate(win, "document.title") == "moves":
-                    break
-                await asyncio.sleep(0.1)
-            else:
-                raise AssertionError("the page never loaded")
+            await _wait_for_title(hub, win, "moves")
 
             async def move(button, buttons, want):
                 await ws.send_json({"type": "input", "event": {
