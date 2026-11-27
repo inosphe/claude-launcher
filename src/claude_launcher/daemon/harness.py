@@ -321,6 +321,17 @@ class SessionDef:
     #: operator created (or later set) with the flag. Meaningless without
     #: :attr:`quick_fork_of`; written only when on.
     self_merge_allowed: bool = False
+    #: Where the origin's checkout stood when this quick-fork was made: the
+    #: branch name (``None`` for a detached HEAD) and the commit, read with
+    #: git in the directory the copy shares with the origin (claunch-fnu6g.5).
+    #: The merge press compares the checkout against them
+    #: (:mod:`daemon.fork_merge_check`): commits made since, a branch that
+    #: changed, a history that no longer contains the recorded commit. Written
+    #: only by the quick-fork route, and only when git answered; a fork made
+    #: before these fields existed, or outside a repository, has neither and
+    #: its merge says the check was skipped.
+    forked_branch: Optional[str] = None
+    forked_head: Optional[str] = None
     #: A person's own free-text annotation on this session, written from the
     #: web UI and read back in the rail row, the session header and the detail
     #: panel. It belongs to the *user*, not to the session: nothing injects it
@@ -453,6 +464,10 @@ class SessionDef:
             out["deep_think"] = dict(self.deep_think)
         if self.self_merge_allowed:
             out["self_merge_allowed"] = True
+        if self.forked_head:
+            out["forked_head"] = self.forked_head
+            if self.forked_branch:
+                out["forked_branch"] = self.forked_branch
         # Same rule as the two blocks above: a session with no note writes no
         # key, so the common record on disk is unchanged by this field.
         if self.note:
@@ -534,6 +549,8 @@ class SessionDef:
                 else None
             ),
             self_merge_allowed=bool(data.get("self_merge_allowed")),
+            forked_branch=str(data.get("forked_branch") or "").strip() or None,
+            forked_head=str(data.get("forked_head") or "").strip() or None,
             note=str(data.get("note") or "").strip() or None,
             reminder_note=str(data.get("reminder_note") or "").strip() or None,
             cflow_declined=_cflow_declined_field(data.get("cflow_declined")),

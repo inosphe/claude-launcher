@@ -38,7 +38,15 @@ const kills = [];
 let refreshes = 0;
 const location = { hash: "" };
 
+// The merge press reads GET /merge-check first (claunch-fnu6g.5); it is
+// answered here at once with "nothing found", so the press goes straight on
+// and `calls` keeps only the routes this check is about.
+const mergeChecks = [];
 const api = (url, options) => {
+  if (url.endsWith("/merge-check")) {
+    mergeChecks.push(url);
+    return Promise.resolve(response({ checked: true, findings: false, lines: [] }));
+  }
   calls.push({ url, options });
   return new Promise((resolve, reject) => replies.push({ resolve, reject }));
 };
@@ -178,7 +186,9 @@ const response = (body, ok = true, status = 200) => ({
         [buttons["term-fork"].classes.has("hidden"), buttons["term-merge"].classes.has("hidden"),
          buttons["term-merge"].textContent],
         [false, false, "↩ merge"]);
+  const modalsBeforeMerge = modals.length;
   const merge = ctx.requestHandoff("a-qf1", "", "merge");
+  await new Promise((r) => setTimeout(r, 0));
   check("merge posts the handoff route as a request (no text), kind merge",
         calls[1], { url: "/api/sessions/a-qf1/handoff", options: {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -197,6 +207,9 @@ const response = (body, ok = true, status = 200) => ({
   await ctx.requestHandoff("a-qf1", "", "merge");
   check("a press while pending is the plain kill, no second request",
         [kills, calls.length], [["a-qf1"], 2]);
+  check("both merge presses read the merge check first, nothing found, no popup",
+        [mergeChecks, modals.length - modalsBeforeMerge],
+        [["/api/sessions/a-qf1/merge-check", "/api/sessions/a-qf1/merge-check"], 0]);
 
   // withdrawing
   const cancel = ctx.cancelHandoff("a-qf1");

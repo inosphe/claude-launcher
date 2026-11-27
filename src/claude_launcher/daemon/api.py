@@ -76,6 +76,7 @@ from . import ledger_push
 from . import opening_contexts, opening_images
 from . import uploads
 from . import handoff as handoff_mod
+from . import fork_merge_check
 from . import loop_lag as loop_lag_mod
 from . import pools
 from . import line_sync
@@ -1878,6 +1879,7 @@ def build_app(
     r.add_get("/api/sessions/{name}/access", h_session_access)
     r.add_post("/api/sessions/{name}/access", h_session_access_set)
     r.add_get("/api/trees", h_trees)
+    r.add_get("/api/sessions/{name}/merge-check", h_session_merge_check)
     r.add_post("/api/sessions/{name}/pause", h_session_pause)
     r.add_post("/api/sessions/{name}/hold", h_session_idle_hold)
     r.add_post("/api/sessions/{name}/wake", h_session_wake)
@@ -18746,6 +18748,12 @@ async def stage_quick_fork(
     )
     marker = handoff_mod.new_marker()
     forked_at = handoff_mod._utcnow()
+    # Where the shared checkout stands now (claunch-fnu6g.5): the merge press
+    # compares against it. Read before anything is staged, so the record is
+    # the origin's state at the press and not after the copy's first turn.
+    forked_branch, forked_head = await asyncio.to_thread(
+        fork_merge_check.fork_point, str(origin.sdef.cwd or ""),
+    )
     # Three answers, not two. A spawn that names no mesh INHERITS the
     # parent's (``onboard.inherit_mesh``), so "the origin's" is spelled by
     # leaving the field out — and this route cannot simply leave it out,
@@ -18883,8 +18891,12 @@ async def stage_quick_fork(
         raise QuickForkError(400, f"bad quick-fork request: {exc}") from None
     except ManagerError as exc:
         raise QuickForkError(409 if "already exists" in str(exc) else 400, str(exc)) from None
-    if self_merge_allowed:
-        session.sdef = replace(session.sdef, self_merge_allowed=True)
+    if self_merge_allowed or forked_head:
+        session.sdef = replace(
+            session.sdef,
+            self_merge_allowed=bool(self_merge_allowed) or session.sdef.self_merge_allowed,
+            forked_branch=forked_branch, forked_head=forked_head,
+        )
         manager.persist()
     if before_launch is not None:
         before_launch(session)
@@ -18983,6 +18995,30 @@ async def h_session_handoff(request: web.Request) -> web.Response:
     except handoff_mod.HandoffError as exc:
         msg = str(exc)
         return json_error(404 if "no session named" in msg else 400, msg)
+
+
+async def h_session_merge_check(request: web.Request) -> web.Response:
+    """What changed in the checkout a quick-fork shares with its origin since
+    it was forked (:mod:`daemon.fork_merge_check`, claunch-fnu6g.5).
+
+    Read by the web UI on every merge press, the first and the second, before
+    the press goes through: the copy's commits, other commits since the fork,
+    a history that no longer holds the recorded commit, a changed branch and
+    uncommitted changes. Read-only, so it takes the same caller as the other
+    session reads (``/meta``, ``/children``). A session that is not a
+    quick-fork is refused: there is no merge to check.
+    """
+    manager: SessionManager = request.app["manager"]
+    name = request.match_info["name"]
+    try:
+        session = manager.get(name)
+    except ManagerError as exc:
+        return json_error(404, str(exc))
+    if not session.sdef.quick_fork_of:
+        return json_error(400, f"session {name!r} is not a quick-fork: there is no merge to check")
+    result = await asyncio.to_thread(fork_merge_check.check, session.sdef)
+    result["lines"] = fork_merge_check.summary_lines(result)
+    return json_response(result)
 
 
 async def h_session_self_merge(request: web.Request) -> web.Response:
