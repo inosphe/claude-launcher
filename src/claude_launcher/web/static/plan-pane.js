@@ -167,7 +167,8 @@ function makePlanPane({root, session, request, onChange, nested}) {
   const notes = {};      // node id -> the note being typed
   const told = {};       // node id -> the last write's message
   let focusWanted = "";  // the plan item an address asked for (claunch-8aw16.11)
-  let focusFound = false, focusMiss = "";
+  let focusMiss = "";
+  let focusAgain = false;  // a miss was decided during this draw: paint the message now
 
   async function load() {
     const mine = ++seq;
@@ -482,6 +483,13 @@ function makePlanPane({root, session, request, onChange, nested}) {
     el.replaceChildren();
     draw(el);
     settleFocus(el);
+    if (focusAgain) {
+      // The miss is decided after draw() has run (settleFocus reads the tree it
+      // drew): one more pass paints the message instead of waiting for the poll.
+      focusAgain = false;
+      el.replaceChildren();
+      draw(el);
+    }
     drawn = fingerprint();
     restoreView(state);
   }
@@ -496,15 +504,10 @@ function makePlanPane({root, session, request, onChange, nested}) {
     if (!id) return;
     focusWanted = id;
     focusMiss = "";
+    // settleFocus resolves it against the tree this draw produced: it lands,
+    // keeps the request armed while the plan is still loading, or reports the
+    // item as missing once the plan is here.
     render();
-    if (focusFound) { focusWanted = ""; return; }
-    // The plan is still loading: the request stays armed, and the next draw
-    // lands on the item (a link pressed before the poll answered must not be
-    // reported as a missing item).
-    if (!(data && data.plan)) return;
-    focusMiss = `계획에서 그 항목을 찾지 못했습니다: ${id}`;
-    render();
-    focusWanted = "";
   }
 
   /* The classes as a list, without assuming classList: the node harnesses
@@ -528,7 +531,6 @@ function makePlanPane({root, session, request, onChange, nested}) {
   }
 
   function settleFocus(el) {
-    focusFound = false;
     if (!focusWanted || !el) return;
     const want = focusWanted;
     let hit = null;
@@ -536,8 +538,20 @@ function makePlanPane({root, session, request, onChange, nested}) {
       const code = byClass(item, "plan-id")[0];
       if (code && code.textContent === want) { hit = item; break; }
     }
-    if (!hit) return;
-    focusFound = true;
+    if (!hit) {
+      // Still loading: the request stays armed and lands on the draw that has
+      // the plan (a link pressed before the poll answered is not a miss).
+      if (!(data && data.plan)) return;
+      // The plan is here and has no such item: say it, once.
+      focusWanted = "";
+      focusMiss = `계획에서 그 항목을 찾지 못했습니다: ${want}`;
+      focusAgain = true;
+      return;
+    }
+    // One landing, not one per draw: the pane re-renders on every poll, and a
+    // request left armed would scroll the reader back to the item each time.
+    focusWanted = "";
+    focusMiss = "";
     if (typeof hit.scrollIntoView === "function") {
       try { hit.scrollIntoView({ block: "center" }); } catch (_exc) { hit.scrollIntoView(); }
     }

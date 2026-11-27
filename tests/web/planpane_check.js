@@ -552,21 +552,47 @@ const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'PO
   runTimers();
   assert.strictEqual(lit().length, 0, 'the light goes out on its own');
 
-  paneF.focus('s1', 'nope'); await settle();
-  assert(flatText(hostF).includes('계획에서 그 항목을 찾지 못했습니다: nope'),
-         'an item the plan does not have is said out loud');
-  assert.strictEqual(all(hostF).filter(hitClass).length, 0, 'and nothing is lit');
-  paneF.unmount();
-
   // The request made before the mount waits for its session and lands on the
   // first open of that pane -- the address is read before the screen mounts.
+  // Its two "not once more" halves are checked here, before the mounted-pane
+  // cases above: a break in the request's bookkeeping must fail on the
+  // assertion that names it, not on an earlier one that shares the path.
   const host4 = new Element('div');
   const other = ctx.PlanPane.create({});
   other.focus('s1', 's1');
   other.mount(host4, 's1', {request}); await settle();
   const landed = all(host4).filter(hitClass);
   assert.strictEqual(landed.length, 1, 'a request made before the mount lands on the first open');
+  // ...once. A poll that does redraw (the plan changed, so the fingerprint
+  // moved) must not drag the reader back: the request is spent after its one
+  // landing. Without that, every such poll scrolled to the item and lit it
+  // again (claunch-8aw16.11 rework, review s7448-23).
+  plan = {...plan, title: 'Focus X — edited'};
+  other._view().open(); await settle();
+  assert.strictEqual(all(host4).filter(hitClass).length, 0,
+                     'a later redraw does not light the item again');
+  const redrawn = all(host4).find(n => n.tag === 'li'
+    && all(n).some(c => typeof c === 'object' && c.className === 'plan-id' && c.textContent === 's1'));
+  assert.ok(redrawn, 'the edited plan still draws the step');
+  assert.strictEqual(redrawn.scrolled, undefined, 'and the redraw does not scroll back to it');
   other.unmount();
+
+  // A request made before the mount for an item the plan does not have is said
+  // out loud too: the load draws the plan, and the miss is decided then.
+  const host5 = new Element('div');
+  const third = ctx.PlanPane.create({});
+  third.focus('s1', 'gone');
+  third.mount(host5, 's1', {request}); await settle();
+  assert(flatText(host5).includes('계획에서 그 항목을 찾지 못했습니다: gone'),
+         'a missing item requested before the mount is reported once the plan loads');
+  assert.strictEqual(all(host5).filter(hitClass).length, 0, 'and nothing is lit');
+  third.unmount();
+
+  paneF.focus('s1', 'nope'); await settle();
+  assert(flatText(hostF).includes('계획에서 그 항목을 찾지 못했습니다: nope'),
+         'an item the plan does not have is said out loud');
+  assert.strictEqual(all(hostF).filter(hitClass).length, 0, 'and nothing is lit');
+  paneF.unmount();
 
   console.log('ok');
 })().catch(error => { console.error(error); process.exit(1); });
