@@ -2801,8 +2801,14 @@ def function_ranges(source: str) -> Dict[str, Tuple[int, int]]:
     test function in ``source``; decorators count as part of the function, so
     a changed ``parametrize`` is an edit of that test. Unparsable source gives
     ``{}``."""
+    import warnings
+
     try:
-        tree = ast.parse(source)
+        with warnings.catch_warnings():
+            # A test module's own invalid escapes would print here, in the
+            # gate's stderr, as if this tool had the trouble.
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source)
     except (SyntaxError, ValueError):
         return {}
     found: Dict[str, Tuple[int, int]] = {}
