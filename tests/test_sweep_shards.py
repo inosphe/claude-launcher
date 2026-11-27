@@ -231,6 +231,61 @@ def test_assemble_without_any_shard_cannot_tell(repo, receipts, capsys):
     assert "no shard receipt" in capsys.readouterr().err
 
 
+# -- CPU time (claunch-0tm6c.1) -------------------------------------------------
+
+_BURN = ('"{py}" -c "import time; t = time.process_time(); '
+         'exec(\'while time.process_time() - t < 0.3: pass\'); print(\'1 passed in 0.3s\')"')
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no resource module")
+def test_a_run_records_the_cpu_time_of_the_suite_process(repo, receipts):
+    commit = _git(repo, "rev-parse", "HEAD")
+    assert sweep.main(["run", "--repo", str(repo), "--receipts", str(receipts),
+                       "--command", _BURN.format(py=sys.executable)]) == 0
+    receipt = json.loads(sweep.receipt_path(repo, commit, receipts).read_text())
+    assert receipt["cpu_seconds"] >= 0.2, receipt["cpu_seconds"]
+    assert receipt["exit_code"] == 0 and sweep.is_green(receipt)
+
+
+def test_a_run_without_rusage_records_null_cpu(repo, receipts, monkeypatch):
+    monkeypatch.setattr(sweep, "children_cpu", lambda: None)
+    commit = _git(repo, "rev-parse", "HEAD")
+    assert sweep.main(["run", "--repo", str(repo), "--receipts", str(receipts),
+                       "--command", _BURN.format(py=sys.executable)]) == 0
+    receipt = json.loads(sweep.receipt_path(repo, commit, receipts).read_text())
+    assert "cpu_seconds" in receipt and receipt["cpu_seconds"] is None
+    assert sweep.is_green(receipt), "an unknown CPU time does not change the verdict"
+
+
+def test_cpu_delta_keeps_unknown_apart_from_zero():
+    assert sweep.cpu_delta(None, 3.0) is None and sweep.cpu_delta(1.0, None) is None
+    assert sweep.cpu_delta(1.0, 1.0) == 0.0
+    assert sweep.cpu_delta(1.04, 3.5) == 2.5
+
+
+def test_assemble_sums_shard_cpu_and_an_unknown_shard_makes_it_null(repo, receipts, tmp_path):
+    command = _fake_pytest(tmp_path)
+    commit = _git(repo, "rev-parse", "HEAD")
+    for index in range(4):
+        assert _run_shard(repo, receipts, command, index) == 0
+    paths = [sweep.shard_receipt_path(repo, commit, i, 4, receipts) for i in range(4)]
+    for i, path in enumerate(paths):
+        data = json.loads(path.read_text())
+        data["cpu_seconds"] = [1.5, 2.0, 0.3, 4.0][i]
+        path.write_text(json.dumps(data))
+    assert _assemble(repo, receipts) == 0
+    receipt = json.loads(sweep.receipt_path(repo, commit, receipts).read_text())
+    assert receipt["cpu_seconds"] == 7.8
+    assert [s["cpu_seconds"] for s in receipt["shards"]] == [1.5, 2.0, 0.3, 4.0]
+
+    data = json.loads(paths[2].read_text())
+    del data["cpu_seconds"]  # a shard receipt from before the field
+    paths[2].write_text(json.dumps(data))
+    assert _assemble(repo, receipts) == 0
+    receipt = json.loads(sweep.receipt_path(repo, commit, receipts).read_text())
+    assert receipt["cpu_seconds"] is None and receipt["exit_code"] == 0
+
+
 def test_the_gate_scan_does_not_read_shard_receipts(repo, receipts, tmp_path, capsys):
     command = _fake_pytest(tmp_path)
     for index in range(4):
