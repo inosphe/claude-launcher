@@ -1118,9 +1118,13 @@ gds-job-v2의 give-up). 선택 하나에 구조화된 사유를 싣는다.
 작업의 `standby: true`(claunch-trh9f.5)는 상시 수신 대기 작업이다 — 「사건이 없으면
 턴을 끝내고 입력을 기다린다」(improv-coordinator-v2 `coordinate`). 드라이버가 보고하는
 작업이므로 드라이버 일로 세지만(`ir.is_driver_node` 그대로), 그 작업만 남은 대기는
-드라이버를 기다리는 대기로 보지 않는 자리가 둘이다: 데몬 clock의 재 nudge
-(`cflow2_clock._renudge`, 대기 하나당 한 번 보내는 `cflow2: the run moved`)와 데몬
-재기동 때 idle 세션의 resume 예외(`resume.gate(require_run=True)`). 런이 실제로 움직인
+드라이버를 기다리는 대기로 보지 않는 자리가 셋이다: 데몬 clock의 재 nudge
+(`cflow2_clock._renudge`, 대기 하나당 한 번 보내는 `cflow2: the run moved`), 데몬
+재기동 때 idle 세션의 resume 예외(`resume.gate(require_run=True)`), 세션 reminder
+(`cflow_clock._waits_on_driver`, claunch-trh9f.5.1). 표시된 작업은 coordinate와
+milestone-host-v2 `woke`, milestone-scheduler-v2 `woke`·`land-woke`,
+milestone-request-v2 `answered`다 — 뒤의 넷은 대기를 타이머가 끝내고 다시 돈다.
+choose에는 이 키가 없다: 드라이버에게 아무것도 치지 않는 choose는 `quiet`다. 런이 실제로 움직인
 알림(tick, 위임 종료)과 재기동 직전 바쁘던 세션의 resume은 그대로 간다. 값은 true/false
 이고 그 밖은 컴파일 오류다. `flow_status`의 작업 행에 `standby: true`가 실린다.
 
