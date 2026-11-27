@@ -341,7 +341,11 @@ def test_flow_extend_opens_the_drivers_own_limit(project, monkeypatch):
                         lambda probe, cwd, **kw: (0, "landed"))
     st, err = _call("flow_extend", {"reason": "s29 sent the merge hash 58d7d489"})
     assert err is None, err
-    assert st["status"] == "running" and st["tasks"][0]["label"] == "s"
+    # claunch-trh9f.13: the write answers with a receipt; the task is one flow_status away
+    assert st["status"] == "running" and "tasks" not in st and st["open"]["tasks"]
+    full, err = _call("flow_status", {})
+    assert err is None, err
+    assert full["tasks"][0]["label"] == "s" and full["tasks"][0]["instance"] == st["open"]["tasks"][0]
 
 
 def test_flow_extend_refuses_what_the_check_does_not_confirm(project, monkeypatch):
@@ -380,3 +384,21 @@ def test_flow_extend_is_not_the_parents_tool_either(project, monkeypatch):
     monkeypatch.setenv("CLAUNCH_SESSION", "boss")
     st, err = _call("flow_extend", {"reason": "the parent tries", "scope": "w1@main"})
     assert st is None and "not yours" in err
+
+
+def test_write_tools_answer_with_a_receipt_unless_full_or_a_read():
+    """claunch-trh9f.13: which calls get a receipt, and what it keeps."""
+    wanted = cflow2_mcp._receipt_wanted
+    assert wanted("flow_approve", {}) and wanted("flow_extend", {"reason": "r"})
+    assert not wanted("flow_approve", {"full": True})
+    assert wanted("flow_collection", {"action": "set"}) and not wanted("flow_collection", {"action": "list"})
+    assert wanted("flow_delegate", {"delegation": "d1", "outcome": "ok"})
+    assert not wanted("flow_delegate", {"delegation": "d1"})  # the brief is a read
+    assert not wanted("flow_status", {}) and not wanted("flow_report", {})
+    payload = {"run": "r1", "status": "running", "scope": "s", "answered": {"decision": "accept"},
+               "tasks": [{"instance": "t@1", "prompt": "x" * 5000}], "choices": [{"instance": "c@2"}],
+               "asks": [{"ask": "ask2-1"}], "waits": [{}], "data": {"big": "y" * 5000}}
+    out = cflow2_mcp.write_receipt("flow_approve", {}, payload)
+    assert out["answered"] == {"decision": "accept"} and out["status"] == "running"
+    assert out["open"] == {"tasks": ["t@1"], "choices": ["c@2"], "asks": ["ask2-1"], "waits": 1}
+    assert "data" not in out and "tasks" not in out and len(json.dumps(out)) < 600

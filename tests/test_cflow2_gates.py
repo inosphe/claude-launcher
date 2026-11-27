@@ -339,7 +339,9 @@ def test_self_fallthrough_lets_the_driver_approve(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CLAUNCH_SESSION", SCOPE)  # the driver's own MCP server
     out = cflow2_mcp.call_tool("flow_approve", {"node": "a", "reason": "nobody else"})
-    assert [t["label"] for t in out["tasks"]] == ["a"]
+    # claunch-trh9f.13: a write answers with a receipt; the next task is read back
+    assert "tasks" not in out and out["open"]["tasks"]
+    assert [t["label"] for t in d.status()["tasks"]] == ["a"]
     assert d.events("ask_answered")[0]["channel"] == "self"
 
 

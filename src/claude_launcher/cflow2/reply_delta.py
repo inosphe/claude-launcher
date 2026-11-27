@@ -122,6 +122,7 @@ def reset() -> None:
     The sent text ids are on disk and stay: a restart does not forget them."""
     with _lock:
         _cache.clear()
+        _task_bases.clear()
 
 
 # ── text ids (claunch-trh9f.2) ──
@@ -338,6 +339,112 @@ def fold_choices(payload: Any, *, session: str = "") -> Any:
 FOLD_NOTE = ("a choice with same_as is that instance's choice (same options, chooser and "
              "criteria) with its prompt changed by prompt_diff (unified diff lines, no "
              "context); flow_status(full=true) returns it whole")
+
+
+#: Whole task prompts this process sent a session, by task node and shape
+#: (claunch-trh9f.13): ``{session: {(node, shape): {instance, text_id, prompt,
+#: title, done_when}}}``. Like the previous reply it lives in memory: a new
+#: process starts empty, and a verdict that the driver may have lost its
+#: context drops it.
+_task_bases: Dict[str, Dict[Tuple[str, str], Dict[str, Any]]] = {}
+
+#: Bases kept per session.
+BASES_MAX = 32
+
+#: Whole-reply reasons after which no earlier prompt is a base: the context
+#: may have lost it (``compaction``, ``uncertain``), or the driver asked for
+#: everything (``requested``).
+NO_FOLD_WHY = frozenset({"compaction", "uncertain", "requested"})
+# ("requested" is for a caller that passes ``why`` itself: call_tool never calls
+# fold_tasks on ``full=true``.)
+
+#: A task field a folded task never repeats: its prompt and the fields that
+#: name it. Everything else must equal the base's, or the task stays whole.
+TASK_OWN = ("instance", "opened_at", "prompt", "text_id", "title", "done_when", "rules")
+
+
+def _task_shape(task: dict) -> str:
+    """What two tasks of one node share when only their text differs: every
+    field but :data:`TASK_OWN`, and which rules (id, text id) they carry --
+    not the rule texts, which a reply may carry or leave out."""
+    rules = [[r.get("id"), r.get("text_id")] for r in task.get("rules") or []
+             if isinstance(r, dict)]
+    body = {k: v for k, v in task.items() if k not in TASK_OWN}
+    return json.dumps({"body": body, "rules": rules}, ensure_ascii=False, sort_keys=True)
+
+
+def fold_tasks(payload: Any, *, session: str = "", why: Optional[str] = None,
+               cfg: Optional[dict] = None) -> Any:
+    """A task whose node this session was sent before, with only its text
+    changed, goes out as that task's ``prompt_diff`` (claunch-trh9f.13).
+
+    The base is the last task of the same node and shape whose prompt this
+    process sent this session whole -- in an earlier reply or earlier in this
+    one. The folded task keeps ``instance``, ``node``, ``label``, ``text_id``
+    and its ``title``/``done_when`` when they differ, with ``same_as`` (the
+    base instance) and ``prompt_diff``; every other field is the base's. A
+    task with no such base, whose diff would be no shorter than its prompt, or
+    that arrives in a reply after a verdict that the driver may have lost its
+    context (``why``, :data:`NO_FOLD_WHY`) goes out whole, and becomes the
+    base. A folded task's text id is taken out of the sent set: the driver
+    never got that text whole, so a later whole reply sends it again (and
+    ``flow_status(recall=[id])`` returns it now).
+
+    Only with ``daemon.flow_reply_reduce`` on: the verdicts that say the driver
+    may have lost a prompt come from the same daemon consult that setting turns
+    on. Run on the reply as it goes out, before :func:`dedupe_rules`."""
+    if not session or not isinstance(payload, dict) or not isinstance(payload.get("tasks"), list):
+        return payload
+    if not policy(cfg)["reduce"]:
+        return payload
+    if why in NO_FOLD_WHY:
+        with _lock:
+            _task_bases.pop(session, None)
+    with _lock:
+        bases = dict(_task_bases.get(session) or {})
+    out, folded = [], []
+    for t in payload["tasks"]:
+        if not (isinstance(t, dict) and isinstance(t.get("prompt"), str)
+                and t.get("instance") and t.get("node") and t.get("text_id")):
+            out.append(t)
+            continue
+        group = (str(t["node"]), _task_shape(t))
+        base = bases.get(group)
+        slim = None
+        if base is not None and base["text_id"] != t["text_id"]:
+            delta = prompt_diff(base["prompt"], t["prompt"])
+            if len(json.dumps(delta, ensure_ascii=False)) < len(json.dumps(t["prompt"], ensure_ascii=False)):
+                slim = {k: t[k] for k in ("instance", "node", "label", "opened_at", "text_id") if k in t}
+                slim["same_as"] = base["instance"]
+                slim["prompt_diff"] = delta
+                for k in ("title", "done_when"):
+                    if t.get(k) != base.get(k):
+                        slim[k] = t.get(k)
+        if slim is None:
+            bases.pop(group, None)
+            bases[group] = {"instance": t["instance"], "text_id": t["text_id"], "prompt": t["prompt"],
+                            "title": t.get("title"), "done_when": t.get("done_when")}
+            out.append(t)
+        else:
+            out.append(slim)
+            folded.append(str(t["text_id"]))
+    while len(bases) > BASES_MAX:
+        bases.pop(next(iter(bases)))
+    with _lock:
+        _task_bases[session] = bases
+    if not folded:
+        return payload
+    whole = {str(t["text_id"]) for t in out
+             if isinstance(t, dict) and "prompt" in t and t.get("text_id")}
+    unrecord_sent(session, [i for i in folded if i not in whole])
+    return {**payload, "tasks": out, "tasks_folded": TASK_FOLD_NOTE}
+
+
+#: The line a reply carries when it folded tasks.
+TASK_FOLD_NOTE = ("a task with same_as is that earlier task (same node, fields, rules) with its "
+                  "prompt changed by prompt_diff (unified diff lines, no context); title and "
+                  "done_when are the base's unless given; flow_status(recall=[text_id]) or "
+                  "full=true returns it whole")
 
 
 def dedupe_rules(payload: Any) -> Any:
@@ -708,22 +815,25 @@ def diff(prev: dict, cur: dict, keep: Any = (),
         if field in cur and field in prev and _same(cur[field], prev[field]):
             out.pop(field)
             unchanged[field] = True
-    for field, finished in (("calls", call_finished), ("delegations", delegation_finished)):
+    for field, ident, finished in (("calls", "id", call_finished),
+                                   ("delegations", "id", delegation_finished),
+                                   # claunch-trh9f.13: a receipt is whole until it changes
+                                   ("landing_receipts", "request_id", lambda _e: True)):
         now, was = cur.get(field), prev.get(field)
         if not isinstance(now, list) or not isinstance(was, list):
             continue
-        before = {e.get("id"): e for e in was if isinstance(e, dict) and e.get("id")}
+        before = {e.get(ident): e for e in was if isinstance(e, dict) and e.get(ident)}
         slim_list, same = [], []
         for e in now:
-            if (isinstance(e, dict) and e.get("id") in before and finished(e)
-                    and _same(before[e["id"]], e)):
-                same.append(e["id"])
+            if (isinstance(e, dict) and e.get(ident) in before and finished(e)
+                    and _same(before[e[ident]], e)):
+                same.append(e[ident])
             else:
                 slim_list.append(e)
         if same:
             out[field] = slim_list
             unchanged[field] = names(same, list(before),
-                                     [e.get("id") for e in now if isinstance(e, dict)])
+                                     [e.get(ident) for e in now if isinstance(e, dict)])
     return out, unchanged
 
 
@@ -749,10 +859,13 @@ def shape(tool: str, args: dict, payload: Dict[str, Any], *, session: str,
     elif pol["full_every"] and prev["reduced"] >= pol["full_every"]:
         why = "full_every"
     asked = consult(session, consumer_name(key), why is not None)
-    if why is None or (why in OMIT_WHY and asked and asked not in OMIT_WHY):
+    if why is None or (why in OMIT_WHY | {"tool"} and asked and asked not in OMIT_WHY):
         # The daemon's verdict (compaction, uncertain) says the driver may have
         # lost the texts: it outranks a restart's or the periodic whole reply,
-        # which would leave the sent prompts out (claunch-trh9f.2 review).
+        # which would leave the sent prompts out (claunch-trh9f.2 review). It
+        # also outranks ``tool``: a reply to a tool outside DELTA_TOOLS
+        # consumes the verdict (mark), so a ``tool`` left standing would let
+        # fold_tasks keep a base the driver lost (claunch-trh9f.13 review).
         why = asked or why
     if why is not None:
         _store(key, payload, why, reduced=0, bodies=bodies_of(payload))

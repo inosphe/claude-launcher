@@ -20,7 +20,7 @@ and has no tool.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from .. import mcp_rpc
 from . import ir, reply_delta, runtime, store
@@ -401,7 +401,9 @@ TOOLS = [
             "release-decision): an option outside the ask's delegate.allow is refused "
             "there and goes nowhere. For an approval give nothing (enter the task) or "
             "decline=true (the task finishes with its on_decline outcome); for an ask "
-            "with options give 'option'. Say why in 'reason'."
+            "with options give 'option'. Say why in 'reason'. Answers with a receipt "
+            "(what was recorded, the run's status, the ids now open); flow_status or "
+            "full=true returns the whole state."
         ),
         "inputSchema": {
             "type": "object",
@@ -425,7 +427,8 @@ TOOLS = [
             "is over, and then the loop's own options (e.g. the 'landed' branch) become "
             "reachable again. Use it when something woke you (a mesh message, a daemon "
             "notice) and the fact the check names is now true; do not call it to buy more "
-            "waiting. Say why in 'reason'."
+            "waiting. Say why in 'reason'. Answers with a receipt (the run's status, "
+            "the ids now open); flow_status or full=true returns the whole state."
         ),
         "inputSchema": {
             "type": "object",
@@ -502,7 +505,8 @@ TOOLS = [
             "'remove' deletes record 'key'. You act as the run's driver: the "
             "collection's 'access' decides what the driver may do (a status reserved "
             "for the daemon, such as 'landed', is refused). Fields must match the "
-            "declared item types."
+            "declared item types. A write answers with a receipt (the changed record, "
+            "the counts by status, what is open); list or full=true returns the whole state."
         ),
         "inputSchema": {
             "type": "object",
@@ -920,6 +924,11 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
         if not _foreign_run(args):
             cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
             out = _route(cwd, _scope(args), out)
+        if _receipt_wanted(name, args):
+            # claunch-trh9f.13: a write answers with a receipt; flow_status (or
+            # full=true) reads the state back. Nothing here is stored for the
+            # delta, so the driver's next reply still diffs against its last read.
+            return write_receipt(name, args, out)
         keep = args.get("results")
         keep = keep if isinstance(keep, list) else ()
         # claunch-trh9f.2: the id of each task's text, whole or brief
@@ -932,12 +941,88 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
         # daemon.flow_reply_reduce is on (off: the brief payload as before).
         out = reply_delta.shape(name, args, out, session=_session(), keep=keep)
         if not args.get("full"):
+            # claunch-trh9f.13: a task of a node sent before, as a diff of its
+            # prompt -- before dedupe_rules, so "above" never points at a task
+            # that carries no rules here
+            out = reply_delta.fold_tasks(out, session=_session(),
+                                         why=reply_delta.last_why(args, out))
             # claunch-trh9f.10: a rule text once per reply -- after shape, so
             # "above" never points at a task the delta left out
             out = reply_delta.dedupe_rules(out)
             # claunch-trh9f.11: after shape, so same_as names a choice whose
             # prompt this very reply carries
             out = reply_delta.fold_choices(out, session=_session())
+    return out
+
+
+#: Tools whose write answers with a receipt, not the run's whole state
+#: (claunch-trh9f.13). Receipts do not depend on ``flow_reply_reduce``: shrinking
+#: write answers is SCOPE 4 of the issue, while deltas and folds need the setting.
+RECEIPT_TOOLS = ("flow_approve", "flow_extend", "flow_delegate", "flow_collection")
+
+#: What a receipt leaves out of the status payload: the parts a driver reads
+#: back with flow_status (or ``full=true``) when it needs them.
+RECEIPT_DROP = frozenset({
+    "inputs", "context", "collections", "landing_receipts", "sides", "data", "result",
+    "result_elided", "tasks", "choices", "waits", "calls", "delegations", "asks", "groups",
+    "loop_limits", "visit_limits", "verifying", "waiting_window", "invoke_refusals",
+    "acceptance", "reply", "tasks_outline_only", "nested"})
+
+RECEIPT_NOTE = ("a write's receipt: what it recorded, the run's status and what is open "
+                "(ids only); flow_status or full=true returns the whole state")
+
+
+def _receipt_wanted(name: str, args: dict) -> bool:
+    if args.get("full") or name not in RECEIPT_TOOLS:
+        return False
+    if name == "flow_collection":
+        return str(args.get("action") or "list").strip() in ("push", "set", "remove")
+    if name == "flow_delegate":
+        # reading a delegation's brief is a read; only a submit is a write
+        return any(args.get(k) is not None for k in ("outcome", "value", "receipt_path"))
+    return True
+
+
+def _col_receipt(args: dict, cols: Any) -> Optional[Dict[str, Any]]:
+    """The collection a write touched: its counts by status and the record
+    the write changed (a remove has none)."""
+    name = str(args.get("collection") or "").strip()
+    entry = (cols or {}).get(name) if isinstance(cols, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    out: Dict[str, Any] = {"name": name, "kind": entry.get("kind"), "count": entry.get("count")}
+    if entry.get("statuses") is not None:
+        out["statuses"] = entry["statuses"]
+    key = entry.get("key")
+    wanted = args.get("key")
+    if wanted is None and isinstance(args.get("item"), dict) and key:
+        wanted = args["item"].get(key)
+    if key and wanted is not None:
+        row = next((i for i in entry.get("items") or []
+                    if isinstance(i, dict) and str(i.get(key)) == str(wanted)), None)
+        if row is not None:
+            out["row"] = row
+    return out
+
+
+def write_receipt(name: str, args: dict, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """The reply to a write tool: the payload's own answer (``applied``,
+    ``answered``, ...) and the run's status, with the state it carries left
+    for flow_status: ids of the tasks, choices, asks and waits now open, and
+    for a collection write the changed row and the counts by status."""
+    out = {k: v for k, v in payload.items() if k not in RECEIPT_DROP}
+    out["open"] = {
+        "tasks": [t.get("instance") for t in payload.get("tasks") or [] if isinstance(t, dict)],
+        "choices": [c.get("instance") for c in payload.get("choices") or [] if isinstance(c, dict)],
+        "asks": [a.get("ask") or a.get("instance") for a in payload.get("asks") or []
+                 if isinstance(a, dict)],
+        "waits": len(payload.get("waits") or []),
+    }
+    if name == "flow_collection":
+        col = _col_receipt(args, payload.get("collections"))
+        if col:
+            out["collection"] = col
+    out["receipt"] = RECEIPT_NOTE
     return out
 
 
