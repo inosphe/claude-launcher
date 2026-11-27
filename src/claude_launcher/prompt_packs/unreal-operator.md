@@ -1,12 +1,17 @@
 ---
 title: Unreal — operator 위임
-description: 코드만으로 끝낼 수 없는 Unreal 에디터 작업(에셋, Blueprint, Project Settings, PIE 검증)을 beads 이슈로 사람(operator)에게 넘기는 규칙.
+description: 무인 수단으로 끝낼 수 없는 Unreal 에디터 작업(사람의 판단이 필요한 에셋 선택, Blueprint 연결, Project Settings, 육안 검증)을 beads 이슈로 사람(operator)에게 넘기는 규칙.
 ---
 ## Unreal Operator 위임 지침
 
 이 Unreal 프로젝트에는 코딩 에이전트가 코드 수정만으로 안정적으로 끝낼 수 없는 작업이
 많다. 에셋 생성, Blueprint 연결, 실제 리소스 선택, PIE 테스트, Project Settings 설정처럼
 사람의 판단이나 에디터 조작이 필요한 작업은 beads 이슈로 `operator`에게 넘긴다.
+
+프로젝트가 무인 수단(PIE 드라이버, 에디터 MCP, 에디터 Python, 빌드 스크립트)을 갖추고 있으면
+그 수단으로 할 수 있는 일은 직접 하고, 넘기는 것은 사람의 판단이 필요한 선택과 육안 검증뿐이다.
+무인 수단을 쓰는 규칙은 prompt pack `unreal-runtime`에 있다. 아래 목록은 그 수단으로 처리할 수
+없는 경우에 적용한다.
 
 여기서 `operator`는 **사람**(에디터 작업자)의 assignee 이름이다. claunch의 operator
 세션(프로젝트를 지켜보는 에이전트)과는 다르다. 이 이슈를 에이전트 세션에 배정하지 않는다.
@@ -23,12 +28,13 @@ operator는 한국어 화자이므로, `operator`에게 배정하는 이슈의 �
   Gameplay Tag 같은 Unreal 에셋을 만들거나 실제 프로젝트 에셋 중 하나를 골라야 하는 경우
 - Blueprint 기본값, class reference, soft object reference, component reference, socket,
   widget class, montage section, animation notify, collision profile, input action을 에디터에서
-  연결해야 하는 경우
+  연결해야 하는 경우. 에디터 MCP로 대상과 값이 지시에서 특정되면 직접 하고 변경 내용을 보고한다
 - `UDeveloperSettings` 값을 `Project Settings`에서 설정해야 하는 경우
 - 여러 후보 에셋 중 어느 것이 실제 production/test map용 리소스인지 코드만으로 판단하기
   어려운 경우
-- Play/PIE/network PIE 실행, 맵 열기, viewport 확인, 로그 확인, 애니메이션·오디오·VFX·HUD
-  육안 검증이 필요한 경우
+- 애니메이션·오디오·VFX·HUD처럼 화면으로만 확인되는 육안 검증이 필요한 경우
+- 이 프로젝트에 무인 PIE 수단이 없을 때 Play/PIE/network PIE 실행, 맵 열기, viewport 확인이
+  필요한 경우. 로그(`Saved/Logs`)는 에이전트가 직접 읽는다
 - 에셋 교체, 마이그레이션, redirector 정리, 대량 resave처럼 되돌리기 어렵거나 에디터 상태에
   크게 의존하는 경우
 - MCP나 에디터 도구로 조작할 수는 있어도, 올바른 리소스 선택이 불명확해서 사람의 판단이

@@ -167,6 +167,14 @@ def test_the_package_ships_the_unreal_example_pack(monkeypatch, tmp_path):
         assert chart.kind == "procedure"
     handoff = procpacks.load("unreal:editor-handoff", str(tmp_path), installed_only=False)
     assert handoff.meta.get("forkable") is True
+    # build-check runs the project's own build command, given as a param: the
+    # package names no target or -MaxParallelActions value (claunch-uoniu).
+    check = procpacks.load("unreal:build-check", str(tmp_path), installed_only=False)
+    assert check.params["build_command"]["default"] == ""
+    assert not check.params["build_command"].get("required")
+    prompt = check.by_label("inspect").get("prompt")
+    assert "${params.build_command}" in prompt and "unity" in prompt
+    assert "UnrealBuildTool" in prompt
 
 
 # -- compile -----------------------------------------------------------------------

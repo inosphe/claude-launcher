@@ -3239,8 +3239,9 @@ roles: {type: whitelist, roles: [unreal]} # 생략하면 모든 역할
   쓴다.
 - 예시 팩: 패키지의 `packs/unreal`(whitelist `[unreal]`). `editor-handoff`(forkable)는
   에디터 전용 작업을 사람 `operator`에게 배정하는 beads 이슈로 만들고, `build-check`는
-  Build.cs 의존성·UHT 매크로·권위 경계를 점검한다. 규칙의 원문은 prompt pack
-  `unreal-operator`다.
+  Build.cs 의존성·UHT 매크로·권위 경계·unity 빌드 이름 충돌을 점검하고, 다른 UE 프로세스가
+  없을 때 `build_command` 파라미터로 받은 프로젝트의 빌드 명령을 실행한다. 규칙의 원문은 prompt
+  pack `unreal-runtime`과 `unreal-operator`다.
 - 예시 팩: 패키지의 `packs/demo`(역할 필터 없음). `demo:relay-demo`는 데몬 API 데모
   절차(2.15)를 다른 런 안에서 부르는 래퍼다. 본문은 레이어의 일반 프로시저이고 팩
   프로시저는 그것을 `call:` 하나로 부른다. 팩 파일은 `layers.load_file`로 컴파일되므로

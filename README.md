@@ -3945,7 +3945,8 @@ header (`title`, `description`). Shipped today:
 |---|---|
 | `common` | A workspace's common working rules (scratch files, daemon restarts, reporting). Meant to be edited after install. |
 | `beads` | Driving the board through `claunch beads`, issue writing rules, and picking work with `bv --robot-*` (never the bare TUI). Agent Mail is not covered. |
-| `unreal-operator` | Handing Unreal editor-only work (assets, Blueprint wiring, Project Settings, PIE checks) to a person as `--assignee operator` issues. |
+| `unreal-runtime` | Driving the Unreal editor, UBT builds and PIE directly: one UE process at a time, never closing an editor the agent did not start, PIE net mode by `-ini` override, unity-build name clashes, judging results from `Saved/Logs`, new worktrees, the editor MCP and fixing its plugin from the source repository. Project-specific values (build targets, `-MaxParallelActions`, driver names) stay in the project's own docs. |
+| `unreal-operator` | Handing to a person, as `--assignee operator` issues, the Unreal editor work the project's unattended tooling cannot do: choices that need a person's judgement and visual checks. |
 | `non-pytest-project` | For repositories whose tests or builds are not pytest (npm, cargo, go, make, scripts): run them under `claunch window run -- <command>` so they queue for the machine's test window. The daemon adds it to every opening in a workspace whose root holds `package.json`, `Cargo.toml`, `go.mod`, `CMakeLists.txt`, `Makefile`, `build.gradle(.kts)`, `pom.xml`, `Package.swift`, `*.sln` or `*.uproject` (`prompt_packs.detected_for`; the opening header names the file it found). Stating it `false` in `prompt_packs.default_packs` turns that off. Elsewhere add it with `--prompt-pack non-pytest-project` or a workspace install. `common` and the `improv-worker-v2` canonical only point at it. |
 | `code-engineering` | Code structure: prefer explicit type matching or `if`/`switch` branches over an early abstraction, and keep specialized code together (locality) instead of one file per case. Not a default; tick it at creation or add it with `--prompt-pack code-engineering`. |
 | `thread-reporting` | Report significant progress, findings, changes, waits and outcomes in topic-appropriate user threads. Optional; tick it at creation or add `--prompt-pack thread-reporting`. |
@@ -4151,7 +4152,7 @@ Two settings sit under the matrix, stored in `~/.claude-launcher/.claunch.yaml` 
   a role inferred from the handle count too. The default maps every packaged
   role to its `role-<name>` pack, and the `unreal` role (a domain subrole in
   the packaged role set, held beside a primary role:
-  `--role worker --subrole unreal`) to `unreal-operator`.
+  `--role worker --subrole unreal`) to `unreal-runtime` and `unreal-operator`.
 - The `merger` role is a capability subrole: a member holding it (in the
   worker's mesh) may take other workers' landing requests on a landing queue
   it drives (`daemon/landing_route.py`). A `leader` always counts as holding

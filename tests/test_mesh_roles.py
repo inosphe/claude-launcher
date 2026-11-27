@@ -132,6 +132,13 @@ def test_packaged_vocabulary_resolves_the_handles_people_actually_use():
 
     # Every packaged role says what it is; that text is the whole point.
     assert all(r.stance for r in rs.roles.values())
+    # The unreal stance is in every opening of that role, so it states no
+    # rule a project's tooling can make wrong: it hands to a person only what
+    # needs their judgement or eyes (claunch-uoniu), not all editor work.
+    unreal = " ".join(rs.get("unreal").stance.split())
+    assert "by the project's own tooling" in unreal
+    assert "judgement or their eyes" in unreal
+    assert "editor-only work goes to a person" not in unreal
 
 
 # --------------------------------------------------------------------------- #
