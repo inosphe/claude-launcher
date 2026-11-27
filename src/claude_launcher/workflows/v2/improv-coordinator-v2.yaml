@@ -262,21 +262,11 @@ procedures:
           난이도가 routing_slots의 design·hard·easy 중 어느 slot이 자식의 profile·모델을
           정할지 가른다. 다른 저장소면 spawn이 그 저장소를 선택할 수 있는지 확인한다 —
           불가능하면 procedure를 부르지 말고 사용자에게 필요한 세션 생성을 요청한다.
-          관계(relation): 독립 변경은 independent로 해당 저장소 리더에게 착지한다.
-          아직 착지되지 않은 변경에 의존하면 그 변경을 소유한 워커가 stacked 자식을
-          두도록 요청한다(그 통합은 그 워커의 stack-v2가 한다). coordinator를 스택 통합
-          대상으로 지정하지 않는다.
           2. 재사용이면 여기서 끝낸다 — 그 자식에게 다음 작업을 mesh로 보내고, 그 세션
           이름과 「재사용 — <근거>」를 evidence로 보고한다. procedure를 부르지 않는다.
-          · 재사용(살아 있는 자식의 end-decision·release-decision에 new-task로 답할 때):
-            그 답의 reason에 독립된 한 줄 `relation: independent`(또는 `relation:
-            stacked`)를 넣는다. 자식의 end-new-task는 이 줄만 읽고, 없으면 끝나는
-            런의 relation을 그대로 쓴다 — 재사용 때는 언제나 이 줄을 적는다.
-          · 이미 선 런의 relation은 flow_input으로 바꿀 수 없다(채워진 입력은 거절된다).
-            어긋났으면 사람의 force 재시작이 필요하다.
           3. 새 자식이면 부른다 — `flow_call`(procedure: `improv-child-spawn-v2`,
           with: {board: "${params.board}", issue: "${params.issue}", difficulty: <1에서
-          고른 난이도>, relation: <정한 관계>}). 이 작업의 호출이 이미 열려 있으면 다시
+          고른 난이도>, relation: independent}). 이 작업의 호출이 이미 열려 있으면 다시
           부르지 않는다.
           4. 진행한다 — 이 호출은 inline이다(quick-fork 사본이 세운 자식은 게이트가
           조율자에게 오지 않는다, claunch-az237.17). `calls[].scope`를 주고
@@ -287,8 +277,8 @@ procedures:
         returns:
           ok: {owner: str, evidence: str}
         effects: [session.spawn, board.write, mesh.send]
-        # 자식 생성은 sub procedure 하나에 있다(claunch-az237.17). 이 작업은 난이도·
-        # 관계를 정해 넘기고 그 결과를 옮기기만 한다 — spawn 지시 산문을 여기 두지 않는다.
+        # 자식 생성은 sub procedure 하나에 있다(claunch-az237.17). 이 작업은 난이도를
+        # 정해 넘기고(relation은 independent 고정) 그 결과를 옮기기만 한다 — spawn 지시 산문을 여기 두지 않는다.
         # fork_calls를 두지 않는다: quick-fork 사본이 부르면 그 자식의 부모가 사본이 되어
         # 멤버 워커의 게이트가 조율자에게 오지 않는다(procedure도 forkable이 아니다).
         calls: [improv-child-spawn-v2]
