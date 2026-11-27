@@ -16041,6 +16041,16 @@ async def h_session_children(request: web.Request) -> web.Response:
             "parent": manager.get(name).sdef.parent,
             "children": children,
             "descendants": manager.descendants(name),
+            # The descendants still running: the MCP brief answer keeps
+            # these names (a parent messages a live grandchild by name) and
+            # counts the rest (claunch-trh9f.14).
+            # A held session's process is gone but its run is live, so it is
+            # listed with the running ones, as a direct child's row is.
+            "live_descendants": [
+                d for d in manager.descendants(name)
+                if not manager.get(d).exited
+                or getattr(manager.get(d), "held_at", None)
+            ],
             # The other teams this spawn could put the child in, beside its
             # main mesh (claunch-lrdva). The names come from this daemon's
             # roster — that is the same list the create reads a `meshes` entry
