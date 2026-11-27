@@ -202,11 +202,21 @@ def holders(path: Optional[Path] = None,
     report that *something* held it. On a machine without ``/proc/locks``
     this answers empty and the caller says "no holder visible", never "no
     holder".
+
+    A pid counts once (claunch-q9iu1). The kernel hands ``/proc/locks`` out
+    about a page per ``read()`` (4044 of 84027 bytes, measured), and the lock
+    list can change between reads, so one lock can be listed again at a later
+    ordinal. Measured with one ``flock -s`` held through one fd while other
+    processes took and dropped flocks: the same pid twice in 180 of 2000
+    calls. The same shift can also skip a held lock's line (161 of 2000), and
+    no read of this file avoids that, so an empty or short answer here is
+    "not visible in this read", never proof that nothing holds the lock.
     """
     ident = _lock_id(Path(path) if path is not None else gate_path())
     if ident is None:
         return []
     found: List[Holder] = []
+    seen = set()
     try:
         fh = open(locks or Path("/proc/locks"), encoding="utf-8",
                   errors="replace")
@@ -224,6 +234,9 @@ def holders(path: Optional[Path] = None,
                 pid = int(parts[4])
             except ValueError:
                 continue
+            if pid in seen:
+                continue
+            seen.add(pid)
             found.append(Holder(pid=pid, mode=parts[3],
                                 command=_command_of(pid)))
     return found
