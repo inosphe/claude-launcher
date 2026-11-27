@@ -12319,6 +12319,7 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-pane.th-solo .th-split, .th-pane.th-folded .th-split { display: none; }
 /* A member of another daemon (claunch-zh0l8): read and reply only. */
 .th-pane.th-remote :is(.th-new, .th-invite, .th-invite-go, .th-guest-x, .th-child-guest, .th-rename-btn,
+  .th-topic-refresh,
   .th-status-toggle, .th-resend, .th-act-resend, .th-act-revert, .th-act-quote, .th-ask-btn, .th-ask-withdraw,
   .th-ask-qa, .th-fork-owner, .th-fleet-open, .th-fleet-decline, .th-attach, .th-fav-toggle) { display: none; }
 /* The phone breakpoint (#rail-split's): the bar goes and the list keeps the
@@ -12461,6 +12462,15 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 .th-rename-btn { background: none; border: 0; padding: 0 2px; color: #7d8590; cursor: pointer;
   font-size: 13px; line-height: 1; }
 .th-rename-btn:hover { color: inherit; }
+/* The person's refresh of the summary (claunch-f9q9z.1), beside ✎ and drawn
+   whether or not a summary exists: the same quiet mark as the rename one, so
+   the head keeps reading as a title rather than a toolbar. The line it
+   leaves when a request went out sits on the title row and stays quiet. */
+.th-topic-refresh { background: none; border: 0; padding: 0 2px; color: #7d8590; cursor: pointer;
+  font-size: 13px; line-height: 1; }
+.th-topic-refresh:hover { color: inherit; }
+.th-topic-refresh:disabled { cursor: progress; opacity: .6; }
+.th-topic-asked { font-size: 11px; color: #9da5b0; white-space: nowrap; }
 .th-rename-input { flex: 1 1 auto; min-width: 0; box-sizing: border-box; font: inherit; font-size: 14px;
   font-weight: 600; background: #0d1117; color: inherit; border: 1px solid #1f6feb; border-radius: 4px;
   padding: 2px 6px; }

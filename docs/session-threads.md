@@ -476,10 +476,26 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
   `thread_list`·`thread_read`의 쓰레드 응답에도 `topic_summary`·`topic_by`가 실린다.
 - 두 줄 요약: 요약의 줄바꿈은 저장소에서 보존되고, 헤드는 `white-space: pre-line`으로 그대로 그린다
   (claunch-6kemz). 목록 행은 한 줄 말줄임을 유지한다.
+- 언제 쓰는가 (claunch-f9q9z.1): 주제가 실제로 움직인 답 — 새 주제·결정·방향 전환 — 에서만 쓴다.
+  같은 주제의 후속 질문·확인·진행률 보고는 주제 이동이 아니므로 요약을 다시 쓰지 않는다. 사용자가 갱신을
+  요청하면 그때는 쓰되, 쓸 값이 지금 값과 같으면 쓰지 않고 「그대로다」라고 답한다. 규칙 본문은
+  `prompt_packs/mcp-threads.md`의 `thread_topic` 절과 `thread_topic` 도구 설명에 있다.
+- 사용자의 수동 갱신 (claunch-f9q9z.1): 헤드의 `↻`(제목 옆 `✎`와 같은 줄)가
+  `POST /api/threads/{id}/topic-refresh {}`를 부른다. 이 경로는 소유 세션에 요청 블록을 **타이핑만** 하고
+  메시지를 쓰지 않는다 — 대화에 줄이 늘지 않고 읽기 위치도 움직이지 않는다. **사람만** 부를 수 있다
+  (에이전트 액터는 403 — 블록이 「사용자가 눌렀다」고 말하고, 세션은 `thread_topic`으로 직접 쓴다).
+  응답은 `{ok, session,
+  delivered, again}`이고, `delivered`는 그 세션에 전달됐는지, `again`은 같은 쓰레드의 앞선 요청이
+  `TOPIC_REFRESH_COOLDOWN`(60초) 안이라 아무것도 타자하지 않았다는 뜻이다. 요약이 아직 없는 쓰레드에서도
+  버튼은 보이며, 요약이 바뀌면 목록 폴의 `rev`가 움직여 헤드가 다시 그려진다. 다른 데몬의 게스트 화면은
+  이 버튼을 숨긴다(`.th-pane.th-remote`).
 - 다른 데몬의 게스트 화면: 원격 쓰레드 meta가 `topic_summary`/`topic_by`를 싣고, 게스트 데몬이 쥐는
   pointer(`remote_guests`, 스키마 v11)에 저장되어 `thread_list`의 `guest_threads` 행에 그대로 나온다
   (claunch-xf9wv). 필드를 보내지 않는 구버전 피어에서는 저장된 값이 지워지지 않고, 새 pointer는 빈 값으로
   남아 요약 줄을 그리지 않는다.
+
+시험: `tests/test_threads_api.py`(주제·갱신 경로), `tests/test_threads_mcp.py`(도구와 팩 문구),
+`tests/web/threadspane_check.js`의 주제 요약 절(헤드·목록 행·`↻`).
 
 ## 멘션 (claunch-p9wes.1.1)
 

@@ -2446,6 +2446,52 @@ def test_the_topic_route_records_the_summary_beside_the_title(tmp_path):
     run(tmp_path, scenario, names=("s1", "s2"))
 
 
+def test_the_refresh_route_asks_the_owner_for_a_new_summary(tmp_path):
+    """claunch-f9q9z.1: ``POST /api/threads/{id}/topic-refresh`` is the
+    pane's ↻. It types the request into the thread's session and writes no
+    message -- the summary itself is the session's ``thread_topic`` -- and a
+    second press inside the cooldown types nothing, so the owner does not
+    read the same request twice."""
+    async def scenario(req, mgr):
+        res = await req("POST", "/api/threads", {"to": "s1", "title": "Log format", "text": "why json?"})
+        tid = res["thread"]["id"]
+        typed = len(mgr.sessions["s1"].delivered)
+        out = await req("POST", f"/api/threads/{tid}/topic-refresh", {})
+        assert out["ok"] is True and out["delivered"] is True and out["again"] is False
+        assert out["session"] == "s1"
+        assert len(mgr.sessions["s1"].delivered) == typed + 1
+        block = mgr.sessions["s1"].delivered[-1]
+        assert block.startswith(f'{threads_api.PREFIX} {tid} "Log format"]')
+        assert "topic refresh" in block and f'thread_topic(thread_id="{tid}"' in block
+        assert "no summary yet" in block, "a thread with none is asked for a first summary"
+        # Nothing is written: the request is not a message, so the
+        # conversation and its last_seq are where they were.
+        read = await req("GET", f"/api/threads/{tid}")
+        assert [m["body"] for m in read["messages"]] == ["why json?"]
+        assert read["thread"]["topic_summary"] is None
+        # The cooldown: the same press types nothing and says why.
+        again = await req("POST", f"/api/threads/{tid}/topic-refresh", {})
+        assert again["again"] is True and again["delivered"] is False
+        assert len(mgr.sessions["s1"].delivered) == typed + 1
+        # A thread that already carries one is asked to rewrite it, and the
+        # block says what it says now -- a fresh thread, so not in cooldown.
+        other = (await req("POST", "/api/threads", {"to": "s1", "title": "Second"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{other}/topic", {"session": "s1", "summary": "지금 요약"})
+        await req("POST", f"/api/threads/{other}/topic-refresh", {})
+        assert "지금 요약" in mgr.sessions["s1"].delivered[-1]
+        # The button is the person's: the block says the user pressed it, and
+        # a session has thread_topic to write the summary itself. An agent
+        # actor -- the header, or a body naming its session -- is refused, the
+        # way an agent's mark_read and favorite are.
+        typed = len(mgr.sessions["s1"].delivered)
+        refused = await req("POST", f"/api/threads/{other}/topic-refresh", {},
+                            status=403, headers={"X-Claunch-Actor": "agent:s1"})
+        assert "thread_topic" in refused["error"]
+        assert len(mgr.sessions["s1"].delivered) == typed, "a refused request types nothing"
+        await req("POST", f"/api/threads/th-none/topic-refresh", {}, status=404)
+    run(tmp_path, scenario)
+
+
 def test_a_message_embeds_another_threads_message_as_a_card(tmp_path):
     """claunch-8aw16.10: an embed keeps the reference and the read resolves it.
 

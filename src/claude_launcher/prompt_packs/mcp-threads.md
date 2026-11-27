@@ -164,9 +164,16 @@ summary: `thread_topic(thread_id, summary)` writes one or two lines on what
 the thread is about now, and the pane draws it under the title, labelled as
 yours, so the user tells the subject and the name apart at a glance.
 
-- Write it when the thread's subject moves: the first substantive answer, a
-  decision that narrows the question, a new line of work the user brought
-  into the thread. Rewriting an unchanged summary adds nothing.
+- Write it when the thread's subject moves, and only then: the answer that
+  sets out the subject, a decision that narrows or changes the question, a
+  direction change, a new line of work the user brought into the thread.
+  A follow-up question on the same subject, a confirmation, or a progress
+  report ("테스트 돌리는 중", "확인했습니다") is not a subject move — leave the
+  summary as it is.
+- When the user asks for a refresh (the pane's ↻ button sends one), write it
+  then, whatever the subject did: that request is the reason. If the value
+  you would write is the same as the one already there, do not write — say
+  in your reply that the summary still holds.
 - Say what the conversation is about, not what you are doing this minute
   ("데몬 재시작 이후 세션 복구가 되는지" rather than "테스트 실행 중").
   Korean, one or two lines, no markdown headings.

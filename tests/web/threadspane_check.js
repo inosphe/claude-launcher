@@ -254,6 +254,10 @@ const bubbleFire = (node, type = "click") => {
   let postGuestHold = null;  // a guest that cannot take the message yet
   let failPost = false;
   let failRename = false;
+  // POST /api/threads/<id>/topic-refresh (claunch-f9q9z.1): what the daemon
+  // answers -- `delivered` says the request reached the owner's terminal and
+  // `again` that the same request was typed a moment ago.
+  let topicRefreshDoc = {ok: true, session: "s1", delivered: true, again: false};
   const api = async (p, opts = {}) => {
     calls.push([opts.method || "GET", p, opts.body ? JSON.parse(opts.body) : undefined]);
     if (failCreate && p === "/api/threads") return {ok: false, status: 500, json: async () => ({error: "boom"})};
@@ -313,6 +317,7 @@ const bubbleFire = (node, type = "click") => {
       t.favorite = p.endsWith("/favorite");
       doc = {thread: t};
     }
+    else if (/^\/api\/threads\/th-\d\/topic-refresh$/.test(p)) doc = {...topicRefreshDoc};
     else if (/^\/api\/threads\/th-\d\/title$/.test(p)) {
       const t = threads.find((x) => p === `/api/threads/${x.id}/title`);
       t.title = JSON.parse(opts.body).title;
@@ -822,6 +827,50 @@ const bubbleFire = (node, type = "click") => {
                "the head keeps the agent's line breaks (`pre-line`)");
   assert.match(css, /\.th-item-topic \{[^}]*white-space: nowrap/,
                "the list row stays one line with its ellipsis");
+
+  // The person's own refresh of that summary (claunch-f9q9z.1): ↻ beside ✎
+  // asks the thread's session to write it again. The daemon types the request
+  // into the owner, so the pane only posts it and says it went out.
+  const refreshBtn = host.querySelector(".th-convo-head .th-topic-refresh");
+  assert.ok(refreshBtn, "the head carries the refresh button");
+  assert.equal(refreshBtn.textContent, "↻", "and it reads as the refresh mark");
+  refreshBtn.fire("click");
+  await settle();
+  assert.deepEqual(calls.filter((c) => c[0] === "POST").pop(),
+                   ["POST", "/api/threads/th-1/topic-refresh", {}],
+                   "the press asks the daemon for a refresh of this thread");
+  assert.match(host.querySelector(".th-convo-head").text(), /요청 보냄/,
+               "the head says the request went out");
+  assert.match(css, /\.th-topic-refresh \{/, "the button is styled");
+  assert.match(css, /\.th-pane\.th-remote :is\([^)]*\.th-topic-refresh/,
+               "another daemon's thread hides it with the rest");
+  // A request the daemon could not type into the session says that instead.
+  topicRefreshDoc = {ok: true, session: "s1", delivered: false, again: false};
+  host.querySelector(".th-convo-head .th-topic-refresh").fire("click");
+  await settle();
+  assert.match(host.querySelector(".th-convo-head").text(), /요청을 전달하지 못했습니다/);
+  // A second press inside the daemon's window types nothing: the answer says
+  // so and the head repeats it rather than looking like a fresh request.
+  topicRefreshDoc = {ok: true, session: "s1", delivered: false, again: true};
+  host.querySelector(".th-convo-head .th-topic-refresh").fire("click");
+  await settle();
+  assert.match(host.querySelector(".th-convo-head").text(), /이미 요청했습니다/,
+               "a repeated press inside the cooldown says the request is already out");
+  topicRefreshDoc = {ok: true, session: "s1", delivered: true, again: false};
+  // The threads that need it most have no summary yet, so the button is not
+  // tied to the summary's own line.
+  host.querySelectorAll(".th-item")[1].fire("click");
+  await settle();
+  assert.ok(!host.querySelector(".th-convo-head .th-topic"), "this thread has no summary");
+  assert.ok(host.querySelector(".th-convo-head .th-topic-refresh"),
+            "the button is there with no summary to refresh");
+  host.querySelector(".th-convo-head .th-topic-refresh").fire("click");
+  await settle();
+  assert.deepEqual(calls.filter((c) => c[0] === "POST").pop(),
+                   ["POST", "/api/threads/th-2/topic-refresh", {}],
+                   "it asks for the thread on screen");
+  host.querySelectorAll(".th-item")[0].fire("click");
+  await settle();
 
   // close
   const toggle = host.querySelector(".th-convo-head .term-btn");

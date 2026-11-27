@@ -1337,6 +1337,34 @@ function ThreadsPaneModule(deps) {
     return act(() => request(`/api/threads/${encodeURIComponent(tid)}/${verb}`, {}));
   }
 
+  /* The person's ↻ (claunch-f9q9z.1): ask this thread's session to rewrite
+     its topic summary. The daemon types the request into the owner and
+     writes no message, so the conversation gains no line and no read
+     position moves; the summary itself arrives on the normal list poll --
+     `rev` is a hash of the whole answer, so a topic change moves it like
+     any other change, and the head is drawn again with the new summary.
+     What the answer said (`delivered`, `again`) is held for a moment so the
+     head can tell "요청 보냄" from a request the session never took. */
+  const topicAskKey = (tid) => `topic-refresh:${tid}`;
+  const TOPIC_ASKED_MS = 90000;
+  const topicAsked = new Map();
+  function refreshTopic(tid) {
+    return once(topicAskKey(tid), () => act(async () => {
+      const res = await request(`/api/threads/${encodeURIComponent(tid)}/topic-refresh`, {});
+      topicAsked.set(tid, {at: Date.now(), delivered: !!(res && res.delivered), again: !!(res && res.again)});
+    }));
+  }
+  /* The line beside the button: what became of the last press, for as long
+     as that is news. Empty afterwards -- a refusal is also drawn as a
+     notice by act(). */
+  function topicAskedText(tid) {
+    const held = topicAsked.get(tid);
+    if (!held) return "";
+    if (Date.now() - held.at > TOPIC_ASKED_MS) { topicAsked.delete(tid); return ""; }
+    if (held.again) return "이미 요청했습니다";
+    return held.delivered ? "요청 보냄" : "요청을 전달하지 못했습니다";
+  }
+
   /* The person's favorite mark (claunch-8aw16.12). It is kept by this
      daemon under the thread id, so it always goes to the local route --
      a remote guest thread is marked here too -- and never through
@@ -3279,7 +3307,22 @@ function ThreadsPaneModule(deps) {
       edit.title = "주제 수정";
       edit.setAttribute("aria-label", "주제 수정");
       edit.addEventListener("click", () => startRename(t.id));
-      head.append(title, edit, node("span", "th-meta", t.id));
+      // The person's own refresh of the summary (claunch-f9q9z.1): the
+      // session rewrites what the thread is about, and the pane says the
+      // request went out. Drawn whether or not a summary exists yet -- the
+      // threads that need it most are the ones with nothing written, and
+      // this is the only way to ask for a first one. A remote guest's
+      // thread keeps its session on the other daemon, so the button is
+      // hidden there with the rest (style.css's `.th-pane.th-remote` rule).
+      const refresh = node("button", "th-topic-refresh", "↻");
+      refresh.type = "button";
+      refresh.title = "주제 요약을 다시 쓰라고 이 쓰레드의 세션에 요청합니다";
+      refresh.setAttribute("aria-label", "주제 요약 갱신 요청");
+      refresh.disabled = inflight.has(topicAskKey(t.id));
+      refresh.addEventListener("click", () => refreshTopic(t.id));
+      const asked = topicAskedText(t.id);
+      head.append(title, edit, refresh, node("span", "th-meta", t.id));
+      if (asked) head.append(node("span", "th-topic-asked", asked));
       // What the thread is about now, as its session wrote it (claunch-f9q9z).
       // A field of its own: the title above is the name the person (or the
       // opener) gave it and the session never rewrites it, so the two are
@@ -3690,6 +3733,11 @@ function ThreadsPaneModule(deps) {
     const editing = !!convo && renaming === convo.id;
     const lastUser = convo && [...convo.messages].reverse().find((m) => m.author === "user");
     const mainSig = JSON.stringify(convo ? [convo.id, t.title, t.status, !!t.muted, favoriteOf(t), t.links || [], t.guests || [],
+                                            // the summary the session keeps (claunch-f9q9z) and what
+                                            // the pane said about its own refresh (claunch-f9q9z.1):
+                                            // both draw in the head, neither moves a message
+                                            t.topic_summary || "", t.topic_by || "", t.topic_at || "",
+                                            topicAskedText(convo.id),
                                             inviting === convo.id, inflight.has(INVITE), convo.messages.length,
                                             inviting === convo.id ? kinCandidates(t) : null,
                                             // the open role editor and the presets it lists (claunch-c6uni)
