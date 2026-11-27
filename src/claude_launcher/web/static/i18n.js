@@ -240,8 +240,8 @@
       ko: "세션 빠른 포크",
     },
     "settings.keyHelp.rail.q.when": {
-      en: "a live Claude or Codex session with a conversation to copy — the copy opens, marked 'forked from here'",
-      ko: "복사할 대화가 있는 실행 중인 Claude 또는 Codex 세션 — 'forked from here' 표시가 붙은 사본이 열림",
+      en: "a live, held or paused Claude or Codex session with a conversation to copy — the copy opens, marked 'forked from here'",
+      ko: "복사할 대화가 있는 실행 중·보류·일시정지 Claude 또는 Codex 세션 — 'forked from here' 표시가 붙은 사본이 열림",
     },
     "settings.keyHelpCard.rail-card-keys-act": {
       en: "Rail card keys act on the card the keyboard is on, which need not be the session on screen: focus a row with Tab or a click, then press. A key whose condition the card does not meet does nothing. Shortcuts are fixed and cannot be rebound.",

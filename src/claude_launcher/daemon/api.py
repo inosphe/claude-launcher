@@ -18720,8 +18720,18 @@ def quick_fork_blocked(origin, parent: str) -> str:
     keeps out -- a pane offering a fork the spawn then refuses, or a refusal
     whose words do not match the checkbox's reason.
     """
-    if getattr(origin, "exited", False):
-        return f"session {parent!r} has exited — an exited session cannot be quick-forked"
+    if getattr(origin, "exited", False) and (
+        getattr(origin, "archived_at", None)
+        or not (getattr(origin, "held_at", None) or getattr(origin, "paused_at", None))
+    ):
+        # Hold and pause end the program but keep the record and the
+        # transcript on disk, and a fork only reads that transcript -- so
+        # both are forkable. A killed record has no conversation run behind
+        # it to wake, and an archived one is filed.
+        return (
+            f"session {parent!r} has exited — quick-fork needs a live, held or "
+            "paused session; a killed or archived record cannot be copied"
+        )
     definition = {}
     try:
         definition = origin.sdef.to_dict()
@@ -18903,6 +18913,9 @@ async def stage_quick_fork(
             parent, spawn_body, warnings=warnings,
             place_under=None if not sibling else placed,
             created_by=created_by or actors.from_request(request),
+            # The origin may be held or paused: the transcript on disk is
+            # still there, and a fork only reads it (s7466).
+            parent_asleep=True,
         )
     except spawn_mod.SpawnDenied as exc:
         raise QuickForkError(403, str(exc)) from None

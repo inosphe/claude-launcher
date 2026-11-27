@@ -1302,6 +1302,28 @@ async def _landing_leader(plan: Plan, name: str, handle: str, *, cwd: str,
     return out
 
 
+def _sleeping_parent(manager, parent: str) -> bool:
+    """Whether ``parent`` is a held or paused record rather than a running
+    session.
+
+    A quick-fork may be copied from one -- the transcript is on disk, and
+    the fork only reads it (s7466) -- but joining that parent into the
+    private parent/child channel would wake it. A hold is the operator's
+    memory decision and a pause is their stop, so the route is not made
+    here: the copy keeps its ``parent`` pointer, and a merge types into the
+    origin without this route. Any other exited parent is left to the join,
+    whose own refusal is the accurate one.
+    """
+    if manager is None or not parent:
+        return False
+    try:
+        rec = manager.get(parent)
+    except Exception:  # noqa: BLE001 - no record answers the same as awake
+        return False
+    return bool(getattr(rec, "exited", False)) and bool(
+        getattr(rec, "held_at", None) or getattr(rec, "paused_at", None))
+
+
 async def arrange(plan: Plan, *, name: str, cwd: str, mesh_mgr,
                   manager=None) -> Tuple[dict, str]:
     """Do every leg of a validated plan, for a session that does not exist yet.
@@ -1332,9 +1354,11 @@ async def arrange(plan: Plan, *, name: str, cwd: str, mesh_mgr,
             result["meshes_extra"] = await _join_extra(
                 plan, name, joined, mesh_mgr=mesh_mgr)
 
-    if plan.parent:
+    if plan.parent and not _sleeping_parent(manager, plan.parent):
         # Establish the route before launch; its reply command leads the
         # opening even when the requested team join failed or is pending.
+        # A sleeping parent is skipped: joining it would wake it (see
+        # _sleeping_parent).
         try:
             channel = await mesh_mgr.ensure_parent_channel(name, plan.parent)
         except Exception:

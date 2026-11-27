@@ -793,8 +793,10 @@
              marked "forked from here"; merge is the copy's way back (the
              wrap-up typed into the origin -- or the nearest live session
              above it when the origin has ended -- then the copy ends). Fork
-             is on a session with a conversation, merge on a session that is
-             a quick-fork; a copy has both, so it can be forked again. -->
+             is on a session with a conversation (live, held or paused: a
+             fork only reads the transcript), merge on a session that is a
+             quick-fork -- live or held, where the press wakes it, and paused,
+             where it is drawn withheld until a resume (syncSessionHandoffControls). -->
         <button id="term-fork" class="term-btn hidden" type="button"
                 title="quick-fork: start a copy of this session's conversation as a child, marked 'forked from here'">⑂ fork</button>
         <button id="term-merge" class="term-btn hidden" type="button"

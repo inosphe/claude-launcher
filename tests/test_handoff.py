@@ -26,7 +26,7 @@ from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import ManagerError, SessionManager
 from claude_launcher.daemon.mesh import MeshManager
-from claude_launcher.daemon.session import Session
+from claude_launcher.daemon.session import DeadSession, Session
 
 CHILD = (
     "import sys\n"
@@ -272,6 +272,83 @@ def test_quick_fork_refuses_a_session_with_nothing_to_copy(home, tmp_path, monke
             assert "no conversation to copy" in (await resp.json())["error"]
             resp = await client.post("/api/sessions/nope/quick-fork", headers=BEARER)
             assert resp.status == 404
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_quick_fork_copies_a_held_or_paused_record(home, tmp_path, forkable):
+    """Hold and pause end the program but keep the record and its transcript,
+    and a fork only reads that transcript — so both are forkable now
+    (s7466, user-direct 2026-11-27). Killed and archived records are not:
+    a killed one has no conversation run behind it to wake, and an archived
+    one is filed."""
+    _register_py_harness()
+    stamp = "2026-11-27T00:00:00+00:00"
+
+    async def run():
+        mgr = _mgr()
+        client = await _serve(mgr, MeshManager(mgr, root=tmp_path / "mesh"))
+        try:
+            for name, marked in (
+                ("held", {"held_at": stamp}),
+                ("paused", {"paused_at": stamp}),
+                ("killed", {}),
+                ("archived", {"archived_at": stamp}),
+            ):
+                mgr._sessions[name] = DeadSession(
+                    SessionDef(name=name, harness="py", cwd=str(tmp_path)),
+                    exit_code=0, **marked,
+                )
+            for name in ("held", "paused"):
+                resp = await client.post(f"/api/sessions/{name}/quick-fork", headers=BEARER)
+                doc = await resp.json()
+                assert resp.status == 201, (name, doc)
+                assert doc["session"]["quick_fork_of"] == name
+            for name in ("killed", "archived"):
+                resp = await client.post(f"/api/sessions/{name}/quick-fork", headers=BEARER)
+                assert resp.status == 400, (name, await resp.text())
+                assert "killed or archived" in (await resp.json())["error"]
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_held_copy_takes_the_merge_request_and_a_paused_one_is_refused(
+    home, tmp_path, forkable, typed
+):
+    """The merge button is offered on a held copy: delivering the request
+    wakes it (session._deliver_after_hold), and waking is what answering
+    needs. A paused copy is the operator's stop, so it is refused with the
+    reason the web UI's withheld button carries (s7466)."""
+    _register_py_harness()
+    stamp = "2026-11-27T00:00:00+00:00"
+
+    async def run():
+        mgr = _mgr()
+        client = await _serve(mgr, MeshManager(mgr, root=tmp_path / "mesh"))
+        try:
+            mgr.create(SessionDef(name="a", harness="py", cwd=str(tmp_path)))
+            for name, marked in (
+                ("a-hq1", {"held_at": stamp}),
+                ("a-pq1", {"paused_at": stamp}),
+            ):
+                mgr._sessions[name] = DeadSession(
+                    SessionDef(name=name, harness="py", cwd=str(tmp_path),
+                               parent="a", quick_fork_of="a"),
+                    exit_code=0, **marked,
+                )
+            resp = await client.post("/api/sessions/a-hq1/handoff", json={}, headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["kind"] == "merge" and doc["target"] == "a"
+            resp = await client.post("/api/sessions/a-pq1/handoff", json={}, headers=BEARER)
+            assert resp.status == 400, await resp.text()
+            assert "is paused — resume it before asking it for a wrap-up" in (await resp.json())["error"]
             await mgr.shutdown_all()
         finally:
             await client.close()
