@@ -384,10 +384,13 @@ def validate_name(name: str) -> str:
             "and '/' only, starting with a letter or digit"
         )
     if name.lower() in RESERVED_NAMES:
+        # No spawn hint here: a spawn's `auto`/`none` never reach this check
+        # (spawn_choice answers them first), so the callers that do are the
+        # top-level ones -- `claunch new --worktree`, POST /api/sessions, the
+        # wizard -- where "use 'auto'" would name the value just refused.
         raise WorktreeError(
             f"{name!r} is a reserved word and cannot name a worktree "
-            f"({', '.join(sorted(RESERVED_NAMES))}, in any case) -- "
-            f"{SPAWN_HINT}"
+            f"({', '.join(sorted(RESERVED_NAMES))}, in any case)"
         )
     return name
 

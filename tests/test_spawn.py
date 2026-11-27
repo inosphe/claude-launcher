@@ -1337,6 +1337,24 @@ def test_worktree_reserved_words_cannot_name_a_worktree():
             worktree.spawn_choice(bad)
 
 
+def test_a_top_level_reserved_name_is_refused_without_the_spawn_hint(tmp_path):
+    """The top-level paths (`claunch new --worktree auto`, POST /api/sessions,
+    the wizard) reach `validate_name` through `resolve`: there the refusal
+    says the word is reserved and does not tell the person to type the
+    word they just typed (claunch-ouvjx review @ 44385e58)."""
+    import subprocess
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    for word in ("auto", "None", "true"):
+        with pytest.raises(worktree.WorktreeError) as caught:
+            worktree.resolve(str(tmp_path), word)
+        text = str(caught.value)
+        assert "reserved word" in text
+        assert "use 'auto'" not in text
+        assert worktree.SPAWN_HINT not in text
+    assert not (tmp_path / ".claude" / "worktrees").exists()
+
+
 def test_no_internal_caller_sends_a_boolean_worktree():
     """claunch-ouvjx completion criterion: the internal callers that used to
     send `worktree: True` send the reserved word `auto`."""
