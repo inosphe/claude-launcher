@@ -262,13 +262,17 @@ function over(fg, bg, o) {
         line: { work: probe("line", "st st-work", "stroke"), wait: probe("line", "st st-wait", "stroke"), idle: probe("line", "st st-idle", "stroke"),
           attn: probe("path", "attn", "stroke"), ref: probe("path", "ref ref-code", "stroke"), spawn: probe("path", "fork", "stroke") },
         other: { irrev: probe("path", "nd nd-irrev", "fill"), refModel: probe("path", "ref ref-model", "stroke"),
-          exit: probe("line", "exit", "stroke") } };
+          exit: probe("line", "exit", "stroke") },
+        // the thread message marks (claunch-5cijd.32): the person ● filled,
+        // an agent □ and a guest ◇ outlined
+        msg: { user: probe("circle", "mk-msg mk-msg-user", "fill"), agent: probe("rect", "mk-msg mk-msg-agent", "stroke"),
+          guest: probe("path", "mk-msg mk-msg-guest", "stroke") } };
     });
     const table = {};
     for (const th of ["light", "dark"]) {
       await page.evaluate((x) => claunchTheme.set(x), th);
       const u = await uses();
-      const all = { ...u.line, irrev: u.other.irrev };
+      const all = { ...u.line, irrev: u.other.irrev, msgUser: u.msg.user, msgAgent: u.msg.agent, msgGuest: u.msg.guest };
       const shown = Object.fromEntries(Object.entries(all).map(([k, v]) => [k, over(v.c, u.bg, v.o)]));
       for (const [k, v] of Object.entries(all)) {
         for (const [where, bgc] of [["bg", u.bg], ["surface", u.surface]]) {
@@ -280,6 +284,12 @@ function over(fg, bg, o) {
       for (let i = 0; i < keys.length; i++) for (let j = i + 1; j < keys.length; j++) {
         const d = deltaE00(shown[keys[i]], shown[keys[j]]);
         assert.ok(d >= 15, `${th} ${keys[i]}–${keys[j]}: ΔE00 ${d.toFixed(1)} < 15`);
+      }
+      // the three writers of a thread message read apart, and the guest's
+      // apart from the wait marks it sits beside (claunch-5cijd.32)
+      for (const [p, q] of [["msgUser", "msgAgent"], ["msgUser", "msgGuest"], ["msgAgent", "msgGuest"], ["msgGuest", "wait"]]) {
+        const d = deltaE00(shown[p], shown[q]);
+        assert.ok(d >= 15, `${th} ${p}–${q}: ΔE00 ${d.toFixed(1)} < 15`);
       }
       // the families: a reference of either source is the one green, the
       // end of a session the work line's colour, thicker

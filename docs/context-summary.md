@@ -680,7 +680,7 @@ iframe 없이 자기 문서 안의 패널 하나(아래 「패널」 절)에 그
 | `GET /api/attention/events?since=&until=&limit=5000` | 사람의 사건(`src`가 `daemon`이 아니고 `session`이 있는 것)이 노드와 경로다. `session.spawn`·`session.exit`은 표지다 |
 | `GET /api/refgraph/edges?since=&until=&owners=1&limit=5000` | 참조 표지. `owners`로 `thread`·`tmsg` 끝을 세션에 놓는다 |
 | `GET /api/refgraph/stats` | rel별 간선 수(체크박스 옆 숫자, 0이면 회색·비활성)와 미확인 참조의 kind별 건수 |
-| `GET /api/timeline/view?hours=&shape=path` | 결정(대기 구간, 열린 기다림 목록)과 세션별 활동 시각(작업 중 추정) |
+| `GET /api/timeline/view?hours=&shape=path` | 결정(대기 구간, 열린 기다림 목록), 세션별 활동 시각(작업 중 추정), 범위의 thread 메시지(`thread_msgs`, 메시지 표지) |
 | `GET /api/timeline/view?hours=&shape=waits` | 첫 읽기와 범위를 바꾼 읽기에서만. 열린 기다림 목록을 그림보다 먼저 그린다 |
 
 `attention/events`가 실패하면 화면 전체가 실패한다. 나머지 셋의 실패는 안내 줄에 적고 그 부분 없이 그린다.
@@ -691,6 +691,15 @@ timeline 페이지가 쓰는 전체 응답 그대로다. 알 수 없는 값은 4
 
 - `path`: 결정 전부(`key`·`source`·`session`·`t`·`t_close`·`state`·`title`·`ignored`, `payload`는 `item`·`id`·`thread`·`cwd`·`scope`),
   `events`·`spans`의 `session`·`t`, 세션의 `status`·`issue`·`task`·`parent`. 1시간 범위에서 0.1 MB다.
+  `thread_msgs`(claunch-5cijd.32): 범위 안의 thread 메시지 전부 — 사람(`umsg`), 에이전트의 보고(`tmsg`)·질문(`ask`), guest
+  세션(`gmsg`). 항목은 `key`(`<접두>:<thread>:<seq>`, thread와 seq는 여기서 읽는다)·`session`·`t`·`author`(`user`·`agent`·
+  `guest`)·`body`(앞 80자)이고, guest의 항목에만 `by`(쓴 세션)와 `owner`(thread 소유 세션)가 붙는다. 다른 항목의 소유 세션은
+  `session`이다. thread 제목은 `thread_titles`(thread → 제목)에 한 번만 싣는다. 전체 응답의 `events`·`decisions`에서 만들고 원장을 따로 읽지 않는다
+  (`projection.thread_msgs`). 범위 전부터 열려 있는 결정은 범위의 메시지가 아니므로 넣지 않는다.
+  guest 메시지는 timeline 수집기가 `gmsg:<thread>:<seq>` 보고로 기록한다. `session`은 그 글을 쓴 guest 세션이고 소유 세션은
+  `payload.owner`다. 작성자 분류는 맥락 요약의 `ctxsum_events.thread_events`와 같은 규칙이다(`collect.thread_author`,
+  두 경로의 대응은 `tests/test_timeline.py`가 확인한다). guest 메시지는 사람 메시지의 답으로 세지 않는다(claunch-5cijd.27의
+  규칙 그대로).
 - `waits`: 무시하지 않은 열린 결정과 그 세션의 `status`. 범위의 사건을 읽지 않는다(`build_waits`, `Ledger.open_decisions`).
   열린 결정은 시각과 관계없이 전체 응답에 들어가므로 범위와 무관하게 같은 목록이다. 포커스 필터는 전체 응답과 같은 함수
   (`row_hidden`)이고, 두 경로의 결과가 같다는 것을 `tests/test_timeline.py`가 확인한다.
@@ -804,6 +813,14 @@ claunch-5cijd.17. 범위 전체를 그림 하나로 그린다. 행은 방문한 
   참조 간선의 끝은 세션으로 놓는다: `session:`은 그대로, `thread`·`tmsg`는 `owners`, `issue`는 `assigned`의 세션,
   `commit`은 `committed`의 세션, `mesh`는 `authored`의 세션, `gate`(`ask2-…`)는 타임라인 결정의 `payload.item`이
   같은 세션이다. 한 세션 안의 간선과, 그려진 부모 행과 자식 행(얇은 행 포함)을 잇는 `spawned` 간선(갈래 곡선과 같음)은 표지로 두지 않는다.
+- thread 메시지 표지(claunch-5cijd.32, 사용자 결정 d-form A·d-guest A): `thread_msgs`의 메시지마다 같은 표지 줄에 작성자별
+  모양을 둔다. 사람은 채운 ●(claunch-5cijd.27의 사람 메시지 색 `--mine`), 에이전트는 빈 □(작업 선 색), guest 세션은 빈
+  ◇(`--guest`)다. 사람과 에이전트의 메시지는 thread 소유 세션의 행에, guest의 메시지는 그 글을 쓴 guest 세션의 행에 둔다.
+  같은 행의 같은 작성자 표지끼리 `MERGE_PX` 안이면 하나로 묶고 `×N`을 붙인다(대기·참조 표지와는 묶지 않는다). 툴팁 첫 줄은
+  guest면 「쓴 세션 → 소유 세션의 thread」, 아니면 「사람(또는 에이전트) · 소유 세션의 thread」이고, 둘째 줄의 thread 제목이
+  소유 세션의 thread 패널로 가는 링크(panelFocus 규칙), 그 아래가 시각과 본문 앞부분이다. 대기 표지로 이미 그려진 메시지
+  (`tmsg`·`ask` 결정)는 메시지 표지로 다시 그리지 않고, 그 대기의 툴팁에 작성자와 thread 제목을 적는다. 행이 없는 세션의
+  메시지는 대기 표지와 같이 그리지 않는다. 오른쪽 열린 기다림 목록과 claunch-5cijd.27의 사람 메시지 항목은 바뀌지 않는다.
 - 기본으로 켜는 rel: `spawned`, `blocks`, 모델 rel(`decides`·`fixes`·`follows`·`caused-by`). `mentions`·`assigned`·
   `committed`·`parent_of` 등은 끈다(2026-11-18 하루 측정: mentions 114 이상, assigned 63, committed 62). 체크박스 선택은
   `localStorage`(`claunch.ctxsum.path`)에 남는다.
