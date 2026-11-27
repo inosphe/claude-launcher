@@ -93,6 +93,15 @@ def base(tmp_path, repo_template) -> Path:
     return repo_template("landed-base", _build_base, tmp_path / "base")
 
 
+def _verdicts(out: str) -> list:
+    """The verdict word of each verdict line (``landed`` / ``not yet``).
+    Read from the line's head, so a path in the line -- the checkout the
+    answer is about, under a basetemp that may itself hold "landed" -- is
+    not taken for a verdict (claunch-dy8vy)."""
+    return [line.split(":", 1)[0] for line in out.splitlines()
+            if line.startswith(("landed:", "not yet:"))]
+
+
 def _run(repo: Path, *extra: str) -> int:
     return landed_check.main(["--repo", str(repo), *extra])
 
@@ -1225,7 +1234,7 @@ def test_a_stale_tip_does_not_read_landed_for_a_commit_nobody_merged(
     monkeypatch.setattr(impl, "_record_worktrees", lambda: (rows, ""))
     assert _run(base, "--landing", _record(other, tip=frozen)) == 1
     out = capsys.readouterr().out
-    assert "landed" not in out
+    assert _verdicts(out) == ["not yet"]
     assert head[:12] in out
 
 
@@ -1261,7 +1270,7 @@ def test_a_merged_child_of_the_tip_listed_first_is_not_the_landing(
     monkeypatch.setattr(impl, "_record_worktrees", lambda: (rows, ""))
     assert _run(base, "--landing", _record(other, tip=frozen)) == 1
     out = capsys.readouterr().out
-    assert "landed" not in out
+    assert _verdicts(out) == ["not yet"]
     assert head[:12] in out
 
 
