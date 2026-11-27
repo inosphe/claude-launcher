@@ -2146,26 +2146,77 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 EMBED_EXCERPT = 240
 
 
+def _plan_item_card(plans, session: str, item: str) -> dict:
+    """The card a plan-item embed resolves to (claunch-8aw16.11).
+
+    A plan item is a live reference too: title, kind, status and the owner
+    come from the plan store as it stands now. A plan the daemon cannot read
+    (no such session, a store that refuses) is reported ``missing`` with only
+    the session the reference names -- the same shape 8aw16.10 gives a
+    message it cannot find, so the card still carries its link."""
+    card = {"plan": {"session": session, "item": item}, "status": "missing", "session": session}
+    if not plans or not session or not item:
+        return card
+    try:
+        doc = plans.get(session)
+    except Exception:  # noqa: BLE001 -- a store that refuses is a missing card
+        doc = None
+    if not doc:
+        return card
+    found = None
+    for key in ("steps", "closure"):
+        stack = list(doc.get(key) or [])
+        while stack and found is None:
+            node = stack.pop(0)
+            if str(node.get("id") or "") == item:
+                found = node
+                break
+            stack = list(node.get("children") or []) + stack
+        if found is not None:
+            break
+    if found is None:
+        return card
+    card.update({"status": "ok", "title": found.get("title") or "", "kind": found.get("kind") or "step",
+                 "state": found.get("status") or ""})
+    card["detail"] = (found.get("detail") or "")[:EMBED_EXCERPT]
+    card["round"] = doc.get("round")
+    return card
+
+
 def resolve_embeds(app, threads, reader: str, messages: list) -> None:
     """Attach the card each embed reference resolves to (claunch-8aw16.10).
 
     The store keeps references, not copies (the user chose a live reference
     over a snapshot), so the card is built here, on the read path: an edited
     or deleted original shows through, and a thread of another daemon shows
-    only what the guest pointer holds -- title and owner session.
+    only what the guest pointer holds -- title and owner session. A plan item
+    reference (claunch-8aw16.11) resolves the same way from the plan store.
 
     It is built **only** here, never in the thread list: the list answer is
     hashed into the 8aw16.9 change cursor, and a card that carried a clock or
     changed shape between polls would move that cursor on every poll
     (claunch-8aw16.10 parent note)."""
+    plans = None
     for m in messages:
         refs = m.get("embeds") or []
         if not refs:
             continue
         cards = []
         for ref in refs:
+            plan = ref.get("plan") if isinstance(ref, dict) else None
+            if isinstance(plan, dict):
+                if plans is None:
+                    try:
+                        from ..plan import store as plan_store
+                        plans = app.get("plans") or plan_store.PlanStore(paths.plan_db())
+                    except Exception:  # noqa: BLE001 -- no plan store: cards stay missing
+                        plans = None
+                cards.append(_plan_item_card(plans, str(plan.get("session") or ""),
+                                             str(plan.get("item") or "")))
+                continue
             tid = str(ref.get("thread") or "")
             mid = str(ref.get("id") or "")
+
             src = None
             try:
                 src = threads.by_mid(tid, mid) if tid else None

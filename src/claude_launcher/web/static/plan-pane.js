@@ -166,6 +166,9 @@ function makePlanPane({root, session, request, onChange, nested}) {
   const members = {};    // session -> {el, view} of an opened joint member
   const notes = {};      // node id -> the note being typed
   const told = {};       // node id -> the last write's message
+  let focusWanted = "";  // the plan item an address asked for (claunch-8aw16.11)
+  let focusMiss = "";
+  let focusAgain = false;  // a miss was decided during this draw: paint the message now
 
   async function load() {
     const mine = ++seq;
@@ -479,13 +482,87 @@ function makePlanPane({root, session, request, onChange, nested}) {
     const state = viewState();
     el.replaceChildren();
     draw(el);
+    settleFocus(el);
+    if (focusAgain) {
+      // The miss is decided after draw() has run (settleFocus reads the tree it
+      // drew): one more pass paints the message instead of waiting for the poll.
+      focusAgain = false;
+      el.replaceChildren();
+      draw(el);
+    }
     drawn = fingerprint();
     restoreView(state);
+  }
+
+  /* Land on one plan item (claunch-8aw16.11): a link's address
+     (`#/s/<session>?pane=plan&item=<id>`) names the item, and the pane
+     scrolls to it and lights it for a moment -- the same shape the threads
+     pane's jump gives a message (jumpToMessage / .th-jump-hit). An id the
+     plan does not have is said out loud: a quiet no-op would read as a broken
+     link (사용자 지시: 실패해도 이동은 되게, 그리고 왜 못 갔는지는 보이게). */
+  function focus(id) {
+    if (!id) return;
+    focusWanted = id;
+    focusMiss = "";
+    // settleFocus resolves it against the tree this draw produced: it lands,
+    // keeps the request armed while the plan is still loading, or reports the
+    // item as missing once the plan is here.
+    render();
+  }
+
+  /* The classes as a list, without assuming classList: the node harnesses
+     slice this file into a stub DOM that carries className only. */
+  function classes(el) { return String((el && el.className) || "").split(/\s+/).filter(Boolean); }
+  function byClass(root, name, out) {
+    out = out || [];
+    if (!root || typeof root !== "object") return out;
+    if (classes(root).includes(name)) out.push(root);
+    for (const child of root.children || []) byClass(child, name, out);
+    return out;
+  }
+  function light(el) {
+    if (el.classList && typeof el.classList.add === "function") {
+      el.classList.add("plan-item-hit");
+      return () => el.classList.remove("plan-item-hit");
+    }
+    const before = String(el.className || "");
+    el.className = (before ? before + " " : "") + "plan-item-hit";
+    return () => { el.className = before; };
+  }
+
+  function settleFocus(el) {
+    if (!focusWanted || !el) return;
+    const want = focusWanted;
+    let hit = null;
+    for (const item of byClass(el, "plan-item")) {
+      const code = byClass(item, "plan-id")[0];
+      if (code && code.textContent === want) { hit = item; break; }
+    }
+    if (!hit) {
+      // Still loading: the request stays armed and lands on the draw that has
+      // the plan (a link pressed before the poll answered is not a miss).
+      if (!(data && data.plan)) return;
+      // The plan is here and has no such item: say it, once.
+      focusWanted = "";
+      focusMiss = `계획에서 그 항목을 찾지 못했습니다: ${want}`;
+      focusAgain = true;
+      return;
+    }
+    // One landing, not one per draw: the pane re-renders on every poll, and a
+    // request left armed would scroll the reader back to the item each time.
+    focusWanted = "";
+    focusMiss = "";
+    if (typeof hit.scrollIntoView === "function") {
+      try { hit.scrollIntoView({ block: "center" }); } catch (_exc) { hit.scrollIntoView(); }
+    }
+    const unlight = light(hit);
+    if (typeof setTimeout === "function") setTimeout(unlight, 1800);
   }
 
   function draw(el) {
     const shell = node("div", null, "plan-pane");
     if (error) { const a = node("p", error, "plan-error"); a.setAttribute("role", "alert"); shell.append(a); }
+    if (focusMiss && !error) { const a = node("p", focusMiss, "plan-stale"); a.setAttribute("role", "status"); shell.append(a); }
     if (!data) { shell.append(node("p", error ? "" : "loading…", "wf-note")); el.append(shell); return; }
     const p = data.plan;
     readOnly = !!(p && p.sealed);
@@ -565,7 +642,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
     ++seq; clearTimeout(timer); timer = null;
     for (const name of Object.keys(members)) { members[name].view.stop(); delete members[name]; }
   }
-  return {open: load, stop, _state: () => ({data, notes, joint, rounds, viewing})};
+  return {open: load, stop, focus, _state: () => ({data, notes, joint, rounds, viewing})};
 }
 
 async function planRequest(path, method = "GET", body) {
@@ -581,6 +658,7 @@ async function planRequest(path, method = "GET", body) {
    kind never share a view, a poll or a selection. */
 function PlanPaneModule(deps) {
   let view = null, el = null, host = null, name = "";
+  let wanted = null;   // {session, id} asked for before the pane was mounted
   function mount(target, session, opts = {}) {
     if (view && host === target && name === session && target.contains(el)) return;
     unmount();
@@ -588,9 +666,22 @@ function PlanPaneModule(deps) {
     target.replaceChildren(el); name = session; host = target;
     view = makePlanPane({root: () => el, session, request: opts.request || planRequest, onChange: opts.onChange});
     view.open();
+    // A link's address may be read before the pane is mounted (the session
+    // screen mounts it after the address is consumed): the request waits here
+    // and lands on the first open of its own session (claunch-8aw16.11).
+    if (wanted && wanted.session === session) {
+      const id = wanted.id;
+      wanted = null;
+      view.focus(id);
+    }
+  }
+  function focus(session, id) {
+    if (!session || !id) return;
+    if (view && name === session) { wanted = null; view.focus(id); return; }
+    wanted = {session, id};
   }
   function unmount() { if (view) view.stop(); view = null; if (el) el.remove(); el = host = null; name = ""; }
-  return {mount, unmount, _view: () => view};
+  return {mount, unmount, focus, _view: () => view};
 }
 globalThis.PlanPane = PlanPaneModule();
 globalThis.PlanPane.create = (deps) => PlanPaneModule(deps);

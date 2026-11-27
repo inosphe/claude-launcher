@@ -2521,3 +2521,59 @@ def test_a_message_embeds_another_threads_message_as_a_card(tmp_path):
         assert all("embed_cards" not in m for t in one["threads"] for m in (t.get("last") or {},))
 
     run(tmp_path, scenario)
+
+
+def test_a_message_embeds_a_plan_item_as_a_card(tmp_path):
+    """claunch-8aw16.11: a plan item reference resolves to a live card.
+
+    The parent note's rule for 8aw16.10 applies to plan items too -- a live
+    reference (the item's own title, kind and state as they stand now), and a
+    card that cannot be resolved still names the session it was written for
+    so its link works. The reference grammar is `plan:<session>/<item-id>`,
+    and a malformed one is refused where it is written."""
+
+    from claude_launcher.daemon import paths as daemon_paths
+    from claude_launcher.plan import store as plan_store
+
+    async def scenario(req, mgr):
+        plans = plan_store.PlanStore(daemon_paths.plan_db())
+        plans.set("s1", "s1", 0, title="Ship X", steps=[
+            {"id": "p-read", "title": "기존 경로 읽기", "detail": "app.js 파서", "status": "doing"},
+        ])
+
+        b = await req("POST", "/api/threads", {"to": "s2", "title": "Host", "text": "look"})
+        host_tid = b["thread"]["id"]
+        await req("POST", f"/api/threads/{host_tid}/messages",
+                  {"session": "s2", "text": "the plan item",
+                   "embeds": ["plan:s1/p-read", "plan:s1/n-gone", {"plan": {"session": "s1", "item": "p-read"}}]})
+
+        host = await req("GET", f"/api/threads/{host_tid}?reader=s2")
+        msg = [m for m in host["messages"] if m.get("embeds")][0]
+        # References only, and the duplicate reference is folded: the same
+        # item named twice is one card.
+        assert msg["embeds"] == [{"plan": {"session": "s1", "item": "p-read"}},
+                                 {"plan": {"session": "s1", "item": "n-gone"}}]
+        cards = msg["embed_cards"]
+        assert [c["status"] for c in cards] == ["ok", "missing"]
+        assert cards[0]["title"] == "기존 경로 읽기"
+        assert cards[0]["kind"] == "step" and cards[0]["state"] == "doing"
+        assert cards[0]["detail"].startswith("app.js 파서")
+        # A card that cannot be resolved names its session and nothing it
+        # could not read, and the client still links it to that pane.
+        assert cards[1]["session"] == "s1" and "title" not in cards[1]
+        assert cards[1]["plan"] == {"session": "s1", "item": "n-gone"}
+
+        # An item the plan does not have is a missing card, not an error.
+        await req("POST", f"/api/threads/{host_tid}/messages",
+                  {"session": "s2", "text": "gone", "embeds": ["plan:s9/p-read"]})
+        host = await req("GET", f"/api/threads/{host_tid}?reader=s2")
+        gone = [m for m in host["messages"] if m.get("embeds")][-1]
+        assert gone["embed_cards"][0]["status"] == "missing"
+        assert gone["embed_cards"][0]["session"] == "s9"
+
+        # Malformed plan references are refused where they are written.
+        for bad in ("plan:", "plan:s1/", "plan:/p-read"):
+            await req("POST", f"/api/threads/{host_tid}/messages",
+                      {"session": "s2", "text": "bad", "embeds": [bad]}, status=400)
+
+    run(tmp_path, scenario, names=("s1", "s2"))

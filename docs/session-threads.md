@@ -597,6 +597,24 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
 | 렌더 | 카드 렌더는 한 함수(`ThreadsPane.embedCards`)이고 세션 패널과 `#/threads`가 같은 것을 쓴다 — plan 항목 embed(claunch-8aw16.11)가 이 렌더러를 이어 쓴다 |
 | 거절 | `m-xxxxxxxx` 꼴이 아닌 참조는 400이고, 다른 데몬의 쓰레드로 가는 글에 `embeds`를 실으면 400이다(첨부와 같은 규칙) |
 
+### 다른 세션의 plan 항목을 embed한다 (claunch-8aw16.11)
+
+`thread_reply(thread_id=…, text=…, embeds=["plan:<session>/<item-id>"])` — 위의 메시지
+embed와 **같은 저장소·같은 렌더러**를 쓰고, 참조 형식만 넓혔다. plan 항목 전용 표기나
+전용 렌더러는 없다(부모 노트 s7450: 형식을 확장하고 `embedCards`에 분기를 더한다).
+
+| 부분 | 내용 |
+|---|---|
+| 참조 | `plan:<session>/<item-id>` 또는 객체 `{"plan": {"session": …, "item": …}}`. item id는 plan store의 노드 id(`p-read`, `n-769536`)이고, 같은 항목을 두 번 적으면 카드 하나로 접는다 |
+| 저장 | 메시지 참조와 같은 열(`messages.embeds`, schema v13, `{"plan": {...}}`). 스냅샷은 저장하지 않는다 — 읽을 때 그 항목의 지금 상태를 본다 |
+| 해석 | `ok`(제목·`kind`·`status`·detail 앞 240자·plan의 round) / `missing`(plan이 없거나, 세션이 없거나, store가 거절하거나, 그 id가 없다 — 참조가 적은 세션만 남는다). 메시지 카드의 실시간 참조·실패해도 링크 유지 규칙을 그대로 따른다 |
+| 렌더 | `ThreadsPane.embedCards`의 plan 분기. 머리에 제목과 `종류 · 상태` 칩(단계·결정·사람 확인·후속 후보·메모 / 예정·진행 중·완료·건너뜀·막힘)을 달고, 본문에 detail을 보여 준다. 좌측 띠만 초록(`.th-embed-plan`)이고, 해석 실패 카드는 상태 규칙(`.th-embed-missing`)이 이겨 warn 색을 지킨다 |
+| 클릭 | 주소 하나가 일을 한다: `#/s/<session>?pane=plan&item=<item-id>`. `app.js` `openSessionPane`이 `planNoticeOpen`으로 넘기고, 캔버스 창이 떠 있으면 그 창의 plan 패널이, 아니면 세션 페이지의 plan 패널이 그 항목으로 `scrollIntoView`하고 1800ms 동안 `.plan-item-hit` 테두리를 켠다 |
+| 없는 항목 | 카드 쪽은 `missing` 카드(제목 없이 세션만)를 그리고 링크는 살아 있다. 받는 쪽은 패널에 「계획에서 그 항목을 찾지 못했습니다: <id>」를 `role="status"`로 띄운다 — 조용한 무시는 링크가 깨진 것과 구별되지 않는다 |
+| 마운트 전 요청 | 주소는 패널이 마운트되기 전에 읽힌다. `PlanPane.focus(session, id)`가 그 요청을 들고 있다가 그 세션 패널의 첫 오픈에서 적용한다 |
+| 다른 데몬 | 다른 데몬의 세션을 가리키는 참조는 이 데몬의 plan store에 그 세션이 없으므로 `missing` 카드가 되고, 링크는 이 데몬의 로컬 주소(`#/s/<session>?pane=plan&item=…`)로 간다 — 그 세션이 이 데몬에 없으면 페이지가 열리지 않는다(메시지 카드의 `remote` 같은 원격 해석은 plan 항목에 없다) |
+| 거절 | `plan:` 뒤가 `<session>/<item-id>` 꼴이 아니면(빈 세션·빈 item·슬래시가 더 있는 item) 400이다 |
+
 
 
 newest 모드의 오른쪽은 고른 스레드가 있으면 그것을, 없으면 목록의 첫 행(가장 최근 활동한 스레드)을 보인다.

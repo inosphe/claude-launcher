@@ -2077,27 +2077,50 @@ function ThreadsPaneModule(deps) {
   function embedCards(cards, tid) {
     const box = node("div", "th-embeds");
     for (const c of cards || []) {
+      const plan = c.plan && typeof c.plan === "object" ? c.plan : null;
       const proj = c.session ? projectOf.get(c.session) : "";
-      const link = node("a", `th-embed th-embed-${c.status || "ok"}`);
-      link.href = `#/threads/tree/${c.thread || ""}${c.id ? "/" + c.id : ""}`
-        + (proj ? `?project=${encodeURIComponent(proj)}` : "");
+      const link = node("a", `th-embed th-embed-${c.status || "ok"}${plan ? " th-embed-plan" : ""}`);
+      if (plan) {
+        // A plan item (claunch-8aw16.11): the card is the item, and its link
+        // is the session page's plan pane on that item. The address does the
+        // work on every surface (the pane and the threads page alike), so the
+        // click is not intercepted below -- the hash router opens the pane and
+        // focuses the item (app.js openSessionPane -> PlanPane.focus).
+        link.href = `#/s/${encodeURIComponent(plan.session || "")}`
+          + `?pane=plan&item=${encodeURIComponent(plan.item || "")}`
+          + (proj ? `&project=${encodeURIComponent(proj)}` : "");
+      } else {
+        link.href = `#/threads/tree/${c.thread || ""}${c.id ? "/" + c.id : ""}`
+          + (proj ? `?project=${encodeURIComponent(proj)}` : "");
+      }
       const head = node("div", "th-embed-head");
       const who = [c.session, c.author].filter(Boolean).join(" · ");
       head.append(node("span", "th-embed-who", who || c.thread || "?"));
       if (c.title) head.append(node("span", "th-embed-title", c.title));
-      if (c.at) head.append(node("span", "th-embed-at", stamp(c.at)));
+      if (plan) {
+        // The item's kind and state stand where a message's stamp does
+        // (제목·상태·종류, claunch-8aw16.11). A card that could not be
+        // resolved has neither, and shows only the session it names.
+        const chip = [planKindLabel(c.kind), planStateLabel(c.kind, c.state)].filter(Boolean).join(" · ");
+        if (chip) head.append(node("span", "th-embed-at", chip));
+      } else if (c.at) {
+        head.append(node("span", "th-embed-at", stamp(c.at)));
+      }
       link.append(head);
       if (c.status === "ok") {
-        link.append(node("div", "th-embed-body", c.excerpt || ""));
-        link.title = "인용한 메시지 — 클릭하면 원문으로 갑니다";
+        link.append(node("div", "th-embed-body", (plan ? c.detail : c.excerpt) || ""));
+        link.title = plan ? "인용한 계획 항목 — 클릭하면 그 항목으로 갑니다" : "인용한 메시지 — 클릭하면 원문으로 갑니다";
       } else if (c.status === "remote") {
         link.append(node("div", "th-embed-body", "다른 데몬의 쓰레드입니다 — 제목만 보입니다."));
         link.title = "클릭하면 원문 자리로 갑니다";
+      } else if (plan) {
+        link.append(node("div", "th-embed-body", "계획 항목을 찾을 수 없습니다 — 세션만 보입니다."));
+        link.title = "클릭하면 그 세션의 계획 패널로 갑니다";
       } else {
         link.append(node("div", "th-embed-body", "원문을 찾을 수 없습니다."));
         link.title = "클릭하면 그 자리로 갑니다";
       }
-      if (typeof link.addEventListener === "function") {
+      if (!plan && typeof link.addEventListener === "function") {
         link.addEventListener("click", (e) => {
           if (!plainClick(e) || !host) return;   // the threads page: the address does it
           if (typeof e.preventDefault === "function") e.preventDefault();
@@ -2107,6 +2130,18 @@ function ThreadsPaneModule(deps) {
       box.append(link);
     }
     return box;
+  }
+
+  /* A plan item's kind and state as the card's chip (claunch-8aw16.11): the
+     plan store's own words, so the card says what the pane would say. An
+     unknown or absent value draws nothing rather than a guess. */
+  const PLAN_KIND_LABEL = {step: "단계", decision: "결정", verify: "사람 확인", followup: "후속 후보", note: "메모"};
+  const PLAN_STATE_LABEL = {todo: "예정", doing: "진행 중", done: "완료", skipped: "건너뜀", blocked: "막힘"};
+  function planKindLabel(kind) { return PLAN_KIND_LABEL[kind] || ""; }
+  function planStateLabel(kind, state) {
+    if (kind === "verify") return state === "done" ? "확인됨" : state === "skipped" ? "보류" : "확인 대기";
+    if (kind === "followup") return state === "done" ? "처리됨" : "처분 대기";
+    return PLAN_STATE_LABEL[state] || "";
   }
 
   /* An embedded message's cards, if any (bullets only need the one entry). */

@@ -14601,7 +14601,19 @@ a.fl-pg-count, a.fl-pg-why { color: color-mix(in srgb, var(--fl-accent) 75%, var
   background: var(--panel-2, #ffffff08); color: inherit;
 }
 .th-embed:hover { background: var(--panel-3, #ffffff12); }
+/* A plan item's card (claunch-8aw16.11) keeps the same box; only the left
+   edge changes, so a reader can tell a plan item from a quoted message
+   without reading the head. It sits above the status rule below, which is
+   the stronger signal: a plan card that could not be resolved keeps the
+   missing edge. */
+.th-embed-plan { border-left-color: #7ec699; }
 .th-embed-remote, .th-embed-missing { border-left-color: var(--warn, #d6a04a); }
+
+/* The item a plan link landed on (claunch-8aw16.11): the same outline the
+   threads pane lights a message with (`.th-msg.th-jump-hit`), on the plan
+   tree's branch. The pane removes it after 1800 ms. */
+.plan-item-hit { outline: 2px solid #d29922; outline-offset: 2px; border-radius: 6px; }
+
 .th-embed-head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .th-embed-who { font-weight: 600; }
 .th-embed-title { opacity: .8; }
