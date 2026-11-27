@@ -27,6 +27,8 @@ What these pin:
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -235,16 +237,27 @@ def test_scaffold_verify_refuses_an_empty_demo_dir(tmp_path):
     _git(repo, "add", "-A")
     _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")
 
-    def exit_for(demo_dir: str) -> int:
-        env = {"PATH": "/usr/bin:/bin", "CFLOW_IN_DEMO_DIR": demo_dir}
-        return subprocess.run(["sh", "-c", run], cwd=repo, env=env,
-                              capture_output=True).returncode
+    # The host's own PATH: Git for Windows keeps git.exe outside /usr/bin, so a
+    # pinned "/usr/bin:/bin" left git unfound there and the dirty-tree check
+    # read the empty output of a failed `git status` as a clean tree.
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "CFLOW_"))}
+
+    def exit_for(demo_dir: str, path: str | None = None) -> int:
+        env = {**base, "CFLOW_IN_DEMO_DIR": demo_dir}
+        if path is not None:
+            env["PATH"] = path
+        return subprocess.run([shutil.which("sh") or "sh", "-c", run], cwd=repo,
+                              env=env, capture_output=True).returncode
 
     assert exit_for("") != 0
     assert exit_for("demos/timeline") != 0  # no README in the named directory
     assert exit_for("demos/other") == 0
     (repo / "stray.txt").write_text("x", encoding="utf-8")
     assert exit_for("demos/other") != 0  # uncommitted work
+    (repo / "stray.txt").unlink()
+    assert exit_for("demos/other") == 0
+    # git that cannot run is not a clean tree.
+    assert exit_for("demos/other", path=str(tmp_path / "no-git")) != 0
 
 
 CALLER = """

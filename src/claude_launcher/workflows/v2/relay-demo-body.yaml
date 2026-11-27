@@ -26,6 +26,8 @@ description: >
 #   -> relay-list가 개수를 보고하고, 둘 이상이면 relay-pick이 사람에게 고르게 한다.
 # - 회차가 커밋 없이 다음 요청으로 넘어가면 무엇이 반영됐는지 되짚을 수 없다
 #   -> iterate의 verify가 깨끗한 작업 트리(커밋 완료)를 요구한다.
+#   git status가 실패하면(git이 PATH에 없음 등) 빈 출력이 깨끗한 트리로 읽혔다
+#   -> verify는 git status의 종료 코드를 먼저 잰다.
 # - 반복 루프의 끝을 에이전트가 정하면 사용자의 남은 요청이 버려진다
 #   -> 끝은 end-confirm(사람의 답)만 연다.
 # - 본체 통합을 말로만 남기면 사라진다
@@ -173,7 +175,7 @@ nodes:
       골격이 커밋되어 있고, 로컬 서버의 첫 화면 측정(상태 코드, 스크린샷 경로)과
       실행 명령이 보고에 있다.
     verify: |
-      test -n "$CFLOW_IN_DEMO_DIR" && test -f "$CFLOW_IN_DEMO_DIR/README.md" && test -z "$(git status --porcelain)"
+      test -n "$CFLOW_IN_DEMO_DIR" && test -f "$CFLOW_IN_DEMO_DIR/README.md" && s=$(git status --porcelain) && test -z "$s"
     returns:
       ok: {files: list, run: str, measured: str, commit: str}
     effects: [fs.write, git.commit, test.run]
@@ -226,7 +228,7 @@ nodes:
       측정(상태 코드, 스크린샷 경로), 사용자에게 알린 thread id가 보고에 있다.
     returns:
       ok: {relay_id: str, tunnel: str, url: str, measured: str, thread: str}
-    verify: test -z "$(git status --porcelain)"
+    verify: 's=$(git status --porcelain) && test -z "$s"'
     effects: [fs.write, git.commit, test.run, mesh.send]
 
   iterate:
@@ -257,7 +259,7 @@ nodes:
     done_when: |
       요청 요지, 원인, 수정 요지, 측정 수치, 커밋 해시, thread 답장 id, 이슈 코멘트,
       미룬 일(있으면)이 보고에 있다.
-    verify: test -z "$(git status --porcelain)"
+    verify: 's=$(git status --porcelain) && test -z "$s"'
     returns:
       ok: {request: str, cause: str, change: str, measured: str, commit: str, thread: str, deferred: "list?"}
       ended: {quote: str}
