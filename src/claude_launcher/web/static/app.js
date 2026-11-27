@@ -42271,7 +42271,7 @@ function transientFloatWin(key, titleText, expandHref, expandOpts = {}) {
 /* A bead page in a window, drawn with the page's own pane. The payload is
    read by id, exactly as `#/beads/<id>` reads it; a failure is drawn in the
    window instead of leaving the reader with an empty frame. */
-async function openBeadFloat(id, fallback) {
+async function openBeadFloat(id) {
   if (!id) return;
   const key = BEAD_FLOAT + id;
   const host = transientFloatWin(key, id, "#/beads/" + encodeURIComponent(id), {
@@ -42287,7 +42287,6 @@ async function openBeadFloat(id, fallback) {
       onClose: () => dropTransientFloat(key),
     }));
   };
-  if (fallback) { draw(fallback); return; }
   body.appendChild(el("p", "wf-note", "불러오는 중…"));
   try {
     const resp = await api(`/api/beads/${encodeURIComponent(id)}`);

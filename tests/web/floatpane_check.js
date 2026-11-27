@@ -1340,12 +1340,28 @@ function findIn(n, cls) {
         findIn(beadWin, "beads-detail").length);
 
   // The layout store is not written: a key that never repeats would leave an
-  // entry per issue behind for a window nobody opens twice.
+  // entry per issue behind for a window nobody opens twice. Read the STORED
+  // document, right after the transient write: sessLayoutFor rebuilds
+  // `floats` from FLOAT_PANE_KINDS, so anything asserted on its output is
+  // true with the guard or without it (the reviewer's catch, claunch-az237.22).
   w.ctx.writeWinBox(beadWin, w.ctx.winBox("s15", "bead:b1"));
-  const lay = w.ctx.sessLayoutFor("s15");
+  const stored = JSON.parse(w.store.get("claunch_sesslayout:/") || "{}");
+  const storedFloats = (stored.s15 && stored.s15.floats) || {};
   check("a click's window is not remembered between visits",
-        Object.keys(lay.floats || {}).every((k) => !k.startsWith("bead:")
-          && !k.startsWith("report:")), Object.keys(lay.floats || {}));
+        Object.keys(storedFloats).every((k) => !k.startsWith("bead:")
+          && !k.startsWith("report:")), Object.keys(storedFloats));
+  // ...and the same write for a PANE window does land, so the check above is
+  // about the transient keys and not about writeWinBox being inert here.
+  w.ctx.openSplit("s15", "run", { win: true });
+  const runHost = w.ctx.pool.node("run");
+  check("a pane opened for the comparison has a window", !!runHost);
+  if (runHost) {
+    w.ctx.writeWinBox(runHost, w.ctx.winBox("s15", "run"));
+    const after = JSON.parse(w.store.get("claunch_sesslayout:/") || "{}");
+    check("...while a pane's own box still is",
+          !!(after.s15 && after.s15.floats && after.s15.floats.run),
+          after.s15 && after.s15.floats && Object.keys(after.s15.floats));
+  }
 
   // The click stands aside when the panel is docked, and for modifier presses.
   const link = { getAttribute: () => "#/beads/b9" };
