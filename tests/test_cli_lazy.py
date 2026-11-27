@@ -27,8 +27,21 @@ def _registered(module_name: str) -> list:
     return sorted(sub.choices)
 
 
-@pytest.mark.parametrize("module_name,commands", cli.SUBCOMMAND_MODULES)
-def test_the_table_names_what_each_module_registers(module_name, commands):
+def test_the_table_names_what_each_module_registers():
+    """Every case runs in one loop and every failing case is reported
+    (claunch-ucp1l: the cases take the same branch and differ only in input)."""
+    cases = list(cli.SUBCOMMAND_MODULES)
+    assert cases, "no cases collected -- did the source move?"
+    failures = []
+    for module_name, commands in cases:
+        try:
+            _check_the_table_names_what_each_module_registers(module_name, commands)
+        except AssertionError as exc:
+            failures.append(f"{module_name!r}: {exc}")
+    assert not failures, "\n\n".join(failures)
+
+
+def _check_the_table_names_what_each_module_registers(module_name, commands):
     assert sorted(commands) == _registered(module_name)
 
 

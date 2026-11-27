@@ -114,9 +114,23 @@ def test_every_board_listing_reads_both_envelope_shapes():
             )
 
 
-@pytest.mark.parametrize("path", WORKFLOW_FILES, ids=lambda p: p.relative_to(WORKFLOWS).as_posix())
-def test_no_workflow_hard_codes_one_envelope(path: Path):
-    """The one-shape spelling is the regression this whole file exists for."""
+def test_no_workflow_hard_codes_one_envelope():
+    """The one-shape spelling is the regression this whole file exists for.
+
+    Every case runs in one loop and every failing case is reported
+    (claunch-ucp1l: the cases take the same branch and differ only in input)."""
+    cases = list(WORKFLOW_FILES)
+    assert cases, "no cases collected -- did the source move?"
+    failures = []
+    for path in cases:
+        try:
+            _check_no_workflow_hard_codes_one_envelope(path)
+        except AssertionError as exc:
+            failures.append(f"{path!r}: {exc}")
+    assert not failures, "\n\n".join(failures)
+
+
+def _check_no_workflow_hard_codes_one_envelope(path: Path):
     text = path.read_text(encoding="utf-8")
     offenders = [
         line for line in text.splitlines()
