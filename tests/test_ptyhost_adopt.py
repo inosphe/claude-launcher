@@ -42,6 +42,7 @@ from claude_launcher.daemon.session import DeadSession  # noqa: E402
 #: daemon is attached), after ``quit-later`` exits with 3 -- each once a
 #: file named ``go`` appears in its cwd, which the test makes after the
 #: daemon let go. A fixed delay raced a slow shutdown on a loaded machine.
+#: After printing it makes ``wrote-X``, so a test can wait for the write.
 #: ``size`` prints the size the program's terminal has.
 CHILD = (
     "import os, sys, threading, time\n"
@@ -51,6 +52,7 @@ CHILD = (
     "    while not os.path.exists('go') and time.time() < deadline:\n"
     "        time.sleep(0.05)\n"
     "    print('late:' + text, flush=True)\n"
+    "    open('wrote-' + text, 'w').close()\n"
     "    if code is not None:\n"
     "        os._exit(code)\n"
     "for line in sys.stdin:\n"
@@ -198,7 +200,7 @@ def test_keep_restart_adopts_the_running_session(host, tmp_path, monkeypatch):
         assert "exit" not in [e.get("kind") for e in mgr.events.rows(s)]
         assert s.detached_pty["modes"]["bracketed_paste"] is True
         # The child writes while no daemon is attached.
-        await asyncio.sleep(1.0)
+        assert await _until_true(lambda: (tmp_path / "wrote-away").exists())
         assert _pid_alive(pid)
         assert b"late:away" not in paths.session_log("a1").read_bytes()
 
@@ -268,26 +270,45 @@ def test_the_boot_adopts_with_the_screen_built_off_the_loop(host, tmp_path, monk
     asyncio.run(run())
 
 
-async def _restore_with_slow_build(mgr, monkeypatch, during):
-    """Run the boot's restore with every screen build held for a second,
-    and call ``during(session)`` on the loop while the first one is held:
-    the window a verb can reach a staged, not yet attached session."""
+async def _restore_with_slow_build(mgr, monkeypatch, during, release_when=None):
+    """Run the boot's restore with every screen build held, and call
+    ``during(session)`` on the loop while the first one is held: the window a
+    verb can reach a staged, not yet attached session.
+
+    The build is held until ``during`` has run, the work it scheduled has had
+    0.1 s of the loop, and ``release_when()`` (if given) is true. A fixed
+    1.0 s hold paid that second on each of eight tests (claunch-t983v); the
+    hold still ends only after the verb has reached the staged session.
+    """
+    import threading
+
     from claude_launcher.daemon import manager as manager_mod
     real = manager_mod._Adoption.build
+    held, release = threading.Event(), threading.Event()
 
     def slow(self):
-        time.sleep(1.0)
+        held.set()
+        assert release.wait(30.0), "the test never released the held build"
         real(self)
 
     monkeypatch.setattr(manager_mod._Adoption, "build", slow)
     restore = asyncio.ensure_future(mgr.restore_all_async())
-    while True:
-        staged = mgr._sessions.get("t1")
-        if staged is not None and staged.pty is None and not staged.exited:
-            break
-        assert not restore.done(), "restore finished before the build was reached"
-        await asyncio.sleep(0.01)
-    during(staged)
+    try:
+        while True:
+            staged = mgr._sessions.get("t1")
+            if (held.is_set() and staged is not None and staged.pty is None
+                    and not staged.exited):
+                break
+            assert not restore.done(), "restore finished before the build was reached"
+            await asyncio.sleep(0.01)
+        during(staged)
+        # The tasks ``during`` started (a send, an archive) reach the staged
+        # session on the loop before the attach is let through.
+        await asyncio.sleep(0.1)
+        if release_when is not None:
+            assert await _until_true(release_when)
+    finally:
+        release.set()
     assert await restore == []
     return staged
 
@@ -522,6 +543,7 @@ def test_a_host_lost_while_the_screen_is_built_is_relaunched_by_the_watch(
         mgr2 = _manager()
         staged = await _restore_with_slow_build(
             mgr2, monkeypatch, lambda _s: os.kill(c2.host_pid, signal.SIGKILL),
+            release_when=c2.closed.is_set,
         )
         assert await _until_true(lambda: staged.exited)
         assert staged.ended_by_host and getattr(staged, "failed_at", None) is None

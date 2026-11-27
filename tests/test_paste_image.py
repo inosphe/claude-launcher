@@ -96,6 +96,21 @@ def _harness(image_paste_keys=None, image_paste_transport="clipboard"):
     store.update(lambda doc: doc.update({"harnesses": {"py": body}}))
 
 
+async def _drawn(session, timeout: float = 10.0) -> None:
+    """Wait until the child has printed READY: it then reads stdin.
+
+    The body needs the program started and reading. Waiting for idle on a
+    0.5 s threshold cost a second per test, for 23 tests (claunch-t983v).
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        await session.screen_synced()
+        if any("READY" in line for line in session.capture()):
+            return
+        assert time.monotonic() < deadline, f"READY never appeared: {session.capture()}"
+        await asyncio.sleep(0.02)
+
+
 def _run(tmp_path, body, image_paste_keys=None, image_paste_transport="clipboard"):
     """Boot a daemon with one session and hand it to ``body(client)``."""
     from aiohttp.test_utils import TestClient, TestServer
@@ -110,7 +125,7 @@ def _run(tmp_path, body, image_paste_keys=None, image_paste_transport="clipboard
         await client.start_server()
         try:
             mgr.create(SessionDef(name="s1", harness="py", cwd=str(tmp_path)))
-            await mgr.get("s1").wait_for("idle", timeout=10.0, threshold=0.5)
+            await _drawn(mgr.get("s1"))
             await body(client)
             await mgr.shutdown_all()
         finally:
