@@ -40,6 +40,8 @@ notes for procedure descriptions (claunch-qt475).
 
 from __future__ import annotations
 
+import copy
+import functools
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -61,8 +63,20 @@ except ImportError:  # pragma: no cover - pytest puts tests/ on sys.path
     ACCEPTED_WARNINGS = {("unbounded-visits", None)}
 
 
+@functools.lru_cache(maxsize=1)
+def _parsed(text: str) -> Dict[str, Any]:
+    return yaml.safe_load(text)
+
+
 def _doc() -> Dict[str, Any]:
-    return yaml.safe_load(V2.read_text(encoding="utf-8"))
+    """The packaged file, parsed once per content (claunch-r1c9e).
+
+    Parsing it was 75 of this module's 82 test seconds under cProfile: 78
+    calls of ~1 s each, the same bytes every time. The cache is keyed by the
+    text, so an edited file is parsed again, and each caller gets its own
+    deep copy because some tests build modified flows from it.
+    """
+    return copy.deepcopy(_parsed(V2.read_text(encoding="utf-8")))
 
 
 def _chart():
