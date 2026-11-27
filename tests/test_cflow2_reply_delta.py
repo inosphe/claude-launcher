@@ -129,12 +129,13 @@ class View:
             if field in got:
                 got[field] = rebuilt
         self._restore_rules(got)
-        for field in ("calls", "delegations"):
+        for field, ident in (("calls", "id"), ("delegations", "id"),
+                             ("landing_receipts", "request_id")):
             listed = unchanged.get(field)
             if not listed:
                 continue
-            before = {e["id"]: e for e in prev.get(field) or []}
-            shown = {e["id"] for e in got.get(field) or []}
+            before = {e[ident]: e for e in prev.get(field) or []}
+            shown = {e[ident] for e in got.get(field) or []}
             for cid in _names(listed, before, shown):
                 assert cid in before, (field, cid)
                 got.setdefault(field, []).append(before[cid])
@@ -181,9 +182,9 @@ def _norm(payload):
     for rec in (out.get("result") or {}).values():
         if isinstance(rec, dict) and isinstance(rec.get("same"), list):
             rec["same"] = sorted(rec["same"])  # a set: same_added appends
-    for field in ("calls", "delegations"):
+    for field in ("calls", "delegations", "landing_receipts"):
         if isinstance(out.get(field), list):
-            out[field] = sorted(out[field], key=lambda e: str(e.get("id")))
+            out[field] = sorted(out[field], key=lambda e: str(e.get("id") or e.get("request_id")))
     for entry in (out.get("collections") or {}).values():
         if isinstance(entry, dict) and isinstance(entry.get("items"), list):
             ident = entry.get("key") or "seq"
@@ -1381,3 +1382,51 @@ def test_unfolding_keeps_an_id_a_whole_prompt_still_carries():
     out = reply_delta.fold_choices(copy.deepcopy(p), session="s1")
     assert out["choices"][1]["same_as"] == "m/issue-action@1"
     assert reply_delta.sent_ids("s1") == [p["choices"][0]["text_id"]]
+
+
+# -- landing receipts (claunch-trh9f.13) ---------------------------------------
+
+def _receipt(i, status="requested", revision=0):
+    return {"request_id": f"lr-{i:02d}", "owner_run": "r1", "requested_by": f"w{i}",
+            "branch": f"b{i}", "tip": "a" * 40, "rows": {f"x-{i}": i}, "revision": revision,
+            "ack": None, "issues": [f"x-{i}"], "queue_status": status, "complete": True,
+            "target": "master", "pr_url": None, "note": None}
+
+
+def _with_receipts(recs):
+    p = _payload(1)
+    p["landing_receipts"] = [dict(r) for r in recs]
+    return p
+
+
+def test_an_unchanged_receipt_is_left_out_and_a_changed_one_goes_whole():
+    daemon, view = Daemon(), View()
+    recs = [_receipt(i) for i in range(3)]
+    view.take(_shape(_with_receipts(recs), daemon))
+    recs[1] = _receipt(1, status="landed", revision=1)  # queued -> landed
+    cur = _with_receipts(recs)
+    out = _shape(copy.deepcopy(cur), daemon)
+    assert [r["request_id"] for r in out["landing_receipts"]] == ["lr-01"]
+    assert out["landing_receipts"][0]["queue_status"] == "landed"
+    assert out["reply"]["unchanged"]["landing_receipts"] == ["lr-00", "lr-02"]
+    assert _norm(view.take(out)) == _norm(cur)
+
+
+def test_many_unchanged_receipts_are_a_count_and_the_rest_rebuilds():
+    daemon, view = Daemon(), View()
+    recs = [_receipt(i) for i in range(19)]
+    view.take(_shape(_with_receipts(recs), daemon))
+    recs = recs[1:] + [_receipt(19)]  # one settled away, one new
+    cur = _with_receipts(recs)
+    out = _shape(copy.deepcopy(cur), daemon)
+    assert [r["request_id"] for r in out["landing_receipts"]] == ["lr-19"]
+    assert out["reply"]["unchanged"]["landing_receipts"] == {"count": 18, "removed": ["lr-00"]}
+    assert _norm(view.take(out)) == _norm(cur)
+
+
+def test_a_whole_reply_carries_every_receipt():
+    daemon = Daemon()
+    recs = [_receipt(i) for i in range(5)]
+    _shape(_with_receipts(recs), daemon)
+    out = _shape(_with_receipts(recs), daemon, args={"full": True})
+    assert len(out["landing_receipts"]) == 5 and "reply" not in out

@@ -708,22 +708,25 @@ def diff(prev: dict, cur: dict, keep: Any = (),
         if field in cur and field in prev and _same(cur[field], prev[field]):
             out.pop(field)
             unchanged[field] = True
-    for field, finished in (("calls", call_finished), ("delegations", delegation_finished)):
+    for field, ident, finished in (("calls", "id", call_finished),
+                                   ("delegations", "id", delegation_finished),
+                                   # claunch-trh9f.13: a receipt is whole until it changes
+                                   ("landing_receipts", "request_id", lambda _e: True)):
         now, was = cur.get(field), prev.get(field)
         if not isinstance(now, list) or not isinstance(was, list):
             continue
-        before = {e.get("id"): e for e in was if isinstance(e, dict) and e.get("id")}
+        before = {e.get(ident): e for e in was if isinstance(e, dict) and e.get(ident)}
         slim_list, same = [], []
         for e in now:
-            if (isinstance(e, dict) and e.get("id") in before and finished(e)
-                    and _same(before[e["id"]], e)):
-                same.append(e["id"])
+            if (isinstance(e, dict) and e.get(ident) in before and finished(e)
+                    and _same(before[e[ident]], e)):
+                same.append(e[ident])
             else:
                 slim_list.append(e)
         if same:
             out[field] = slim_list
             unchanged[field] = names(same, list(before),
-                                     [e.get("id") for e in now if isinstance(e, dict)])
+                                     [e.get(ident) for e in now if isinstance(e, dict)])
     return out, unchanged
 
 
