@@ -140,7 +140,7 @@ def test_new_worktree_without_a_path_reaches_prepare(tmp_path):
         assert "current-repository" in state["tasks"][0]["prompt"]
 
 
-def test_stop_does_not_reach_work(tmp_path):def test_stop_does_not_reach_work(tmp_path):
+def test_stop_does_not_reach_work(tmp_path):
     state, kw = _open(tmp_path)
     state = _answer(state, kw, "stop")
     assert len(state["asks"]) == 1
