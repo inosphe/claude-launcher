@@ -28,6 +28,18 @@ PLATFORM = {"os": "linux", "wsl": False, "arch": "x86_64", "python": "3.12.1"}
 IDLE = wp.Reading(cpu_pct=1.0, mem_available_mb=64000.0, idle_seconds=None, cpus=8)
 
 
+@pytest.fixture(autouse=True)
+def fast_enrollment(monkeypatch):
+    """Ask for the approval verdict every 0.2 s instead of every 15 s.
+
+    Before approval a daemon names no interval, so a worker asks
+    ``/pool/register/status`` every ``DEFAULT_INTERVAL`` (15 s); each test
+    then waited up to 15 s after ``approve_all`` (claunch-g0c9c MEASURED:
+    15.0-16.9 s in 11 of 14 tests). The product default is unchanged; the
+    separate-process test below still runs with it."""
+    monkeypatch.setattr(wproc, "DEFAULT_INTERVAL", 0.2)
+
+
 def write_config(file: Path, daemons: dict, *, repo: Path = None, **fields) -> dict:
     cfg = wc.defaults()
     cfg.update({"mode": "dedicated", "budget": {"total": 2, "sweep_width": 2, "targeted_width": 1}})
@@ -279,8 +291,11 @@ def test_a_full_budget_asks_for_nothing_and_heartbeats_go_on(tmp_path):
         await until(lambda: HeldLease.instances, "the first lease")
         leases_before = rec.paths().count("/pool/lease")
         beats_before = rec.paths().count("/pool/heartbeat")
-        # The daemon asks for 0.3 s; the worker keeps at least 1 s between beats.
-        await asyncio.sleep(3.5)
+        # The daemon asks for 0.3 s; the worker keeps at least 1 s between beats,
+        # so two more beats span at least ~1 s of a full budget (the first may
+        # leave right after the count).
+        await until(lambda: rec.paths().count("/pool/heartbeat") >= beats_before + 2,
+                    "two more heartbeats")
         leases_after = rec.paths().count("/pool/lease")
         beats_after = rec.paths().count("/pool/heartbeat")
         decision = worker.decision
@@ -334,7 +349,8 @@ def _released_with(tmp_path, make_job, legacy=False):
         if legacy:
             _pre_exclusion(d.pool)
         write_config(tmp_path / "wcfg" / "config.json", {"d1": {"url": d.url}}, repo=repo)
-        worker = make_worker(tmp_path, recorder=Recorder())
+        rec = Recorder()
+        worker = make_worker(tmp_path, recorder=rec)
         task = await run_worker(worker)
         await until(lambda: d.workers(), "registration")
         d.approve_all()
@@ -346,9 +362,12 @@ def _released_with(tmp_path, make_job, legacy=False):
                         "the job to be released and handed back", timeout=60)
         else:
             await until(lambda: released(), "the job to be released", timeout=60)
-            # Several lease rounds (IDLE_PAUSE 2 s) pass without the job
-            # coming back to the worker that released it.
-            await asyncio.sleep(5)
+            # Several lease rounds pass without the job coming back to the
+            # worker that released it: three more lease requests are sent (the
+            # Recorder counts at sending, so two of them have been answered).
+            asked = rec.paths().count("/pool/lease")
+            await until(lambda: rec.paths().count("/pool/lease") >= asked + 3,
+                        "three more lease rounds")
         ended = released()
         state = dict(d.pool.jobs[job_id])
         worker_id = d.workers()[0]["worker_id"]
