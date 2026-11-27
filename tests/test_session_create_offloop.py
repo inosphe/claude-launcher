@@ -26,6 +26,7 @@ import asyncio
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -176,6 +177,56 @@ def test_a_name_taken_by_a_concurrent_create_is_refused_once(home, repo, daemon_
         trees = worktree.worktrees_dir(repo)
         names = [p.name for p in trees.iterdir()]
         assert len(names) == 1 and re.fullmatch(rf"same-{STAMP}", names[0]), names
+
+    _launching(scenario)
+
+
+@pytest.fixture
+def held_resolve(monkeypatch):
+    """Holds the first ``worktree.resolve`` on its worker thread until released,
+    so a create is in flight between its settle and its stage."""
+    real = worktree.resolve
+    started, release = threading.Event(), threading.Event()
+    first = [True]
+
+    def held(*args, **kwargs):
+        if first[0]:
+            first[0] = False
+            started.set()
+            release.wait(10)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(worktree, "resolve", held)
+    return started, release
+
+
+def test_a_create_without_a_worktree_waits_for_a_worktree_create_in_flight(
+        home, repo, daemon_env, held_resolve):
+    """The review of 6daf6f923: a worktree create settles its name, then waits
+    on git. A create with no worktree must not settle and reserve that same
+    name in the meantime; both must get their own sessions and checkouts."""
+    started, release = held_resolve
+
+    async def scenario(client, mgr):
+        first = asyncio.ensure_future(_post(client, cwd=str(repo)))
+        await asyncio.to_thread(started.wait, 10)
+        second = asyncio.ensure_future(client.post("/api/sessions", headers=BEARER, json={
+            "profile": "py", "cwd": str(repo), "beads": False,
+        }))
+        await asyncio.sleep(0.3)
+        assert not second.done(), "the no-worktree create ran while a create held the name"
+        release.set()
+        one, two = await asyncio.gather(first, second)
+        assert one.status == 201, await one.text()
+        assert two.status == 201, await two.text()
+        names = [(await one.json())["name"], (await two.json())["name"]]
+        assert names[0] != names[1]
+        cwd = Path(mgr.get(names[0]).sdef.cwd)
+        assert re.fullmatch(rf"{names[0]}-{STAMP}", cwd.name), cwd.name
+        # Only the worktree create cut a checkout: the no-worktree create left
+        # none behind, and the name was not refused after a checkout existed.
+        checkouts = list(worktree.worktrees_dir(repo).iterdir())
+        assert checkouts == [cwd], checkouts
 
     _launching(scenario)
 

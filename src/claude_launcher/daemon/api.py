@@ -15059,14 +15059,15 @@ async def _create_session_held(request: web.Request, body: dict,
     # name means the standard generated name; omitting the key means no
     # worktree.
     settled_auto = None
+    # Every create takes the lock, not only one that cuts a worktree: a create
+    # without one still reserves its name in stage(), and a worktree create
+    # awaiting its checkout on a worker thread would otherwise let that create
+    # settle the same candidate name (claunch-0ephi.2, review of 6daf6f923).
+    # The lock spans settle -> resolve -> stage. One lock for the daemon, not
+    # one per repository: two repositories asking for an automatic name settle
+    # the same candidate.
+    await held.enter_async_context(request.app["session_stage_lock"])
     if "worktree" in body:
-        # The worktree step of a create runs on a worker thread, so two creates
-        # can be in flight at once. Session names are global, and the name a
-        # create settles is only reserved by stage(), so the lock spans settle
-        # -> resolve -> stage. One lock for the daemon, not one per repository:
-        # two repositories asking for an automatic name settle the same
-        # candidate (claunch-0ephi.2).
-        await held.enter_async_context(request.app["session_stage_lock"])
         choice = body.pop("worktree")
         if choice is True or choice is None:
             choice = ""
