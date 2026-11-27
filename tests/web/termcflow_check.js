@@ -681,6 +681,25 @@ const RUN = {
             reason: "/repo/other" }, "after"]]), ctx.actions());
   ctx.reset();
 
+  /* claunch-wulwa: a chart that declares new-worktree `input: optional`
+     sends an empty answer (the current repository), as the run accepts it */
+  ctx.setRail({ s16: { ...ROW, status: "waiting_approval", gated: true,
+    owed: ["ask: workspace-gate"], answers: [
+    { kind: "ask", instance: "workspace@8", label: "round/workspace/workspace-gate",
+      options: [{ name: "new-worktree", input: "optional",
+                  input_label: "저장소 경로 (비우면 현재 저장소)" }, { name: "retry" }] }] } });
+  ctx.renderTermCflow();
+  bs = buttons(strip);
+  ctx.setPrompt("");
+  await bs[0].fire("click");
+  check("workspace (optional chart): the prompt names the input",
+        ctx.asked().some((q) => q.includes("비우면 현재 저장소")), ctx.asked());
+  check("workspace (optional chart): an empty path answers with an empty reason",
+        JSON.stringify(ctx.actions()) === JSON.stringify([["/api/cflow2/approve",
+          { cwd: "/repo", scope: "s16", node: "workspace@8", decision: "new-worktree",
+            reason: "" }, "after"]]), ctx.actions());
+  ctx.reset();
+
   /* a loop limit: the two raises scale with the loop's max (claunch-gpgw1) --
      a 5-max loop offers 1 and 3, not the 5 / 15 a 25-max loop gets */
   ctx.setRail({ s16: { ...ROW, status: "waiting_approval", gated: true,

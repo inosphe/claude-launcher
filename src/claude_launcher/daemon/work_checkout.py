@@ -301,14 +301,45 @@ def by_branch(home: str, session: str) -> Optional[str]:
     return os.path.abspath(best[1]) if best else None
 
 
-def selected_repository(reason: Any) -> str:
+def current_repository(run_cwd: Any) -> Optional[str]:
+    """The repository a ``new-worktree`` answer with no path means
+    (claunch-wulwa): the main checkout of the repository ``run_cwd`` belongs
+    to -- the first ``worktree`` entry of ``git worktree list --porcelain``
+    (the bare directory for a bare repository). ``run_cwd`` is the directory
+    the run is stored in; when it is a linked worktree (``.claude/worktrees/x``)
+    the answer is still the main checkout, never that worktree. None when
+    ``run_cwd`` is not a directory in a git repository or git does not answer.
+
+    Read without :data:`_checkout_cache`: the move is validated against what
+    git says now (see :func:`approved_move`)."""
+    where = str(run_cwd or "").strip()
+    if not where or not os.path.isdir(where):
+        return None
+    done = _git(where, "worktree", "list", "--porcelain")
+    if done is None or done.returncode != 0:
+        return None
+    for line in (done.stdout or "").splitlines():
+        key, _, value = line.partition(" ")
+        if key == "worktree" and value.strip():
+            path = value.strip()
+            return os.path.abspath(path) if os.path.isdir(path) else None
+    return None
+
+
+def selected_repository(reason: Any, run_cwd: Any = None) -> str:
     """The repository path a person typed as the reason of a ``new-worktree``
     answer, as the move reads it: surrounding whitespace dropped and a leading
     ``~`` / ``~user`` expanded to that home (claunch-9wghc -- an answer of
     ``~/works/claunch`` used to fail ``os.path.isabs`` and stop the move after
     the worktree was already made). Anything else is left as typed, so a
-    relative path still fails the absolute-path check."""
+    relative path still fails the absolute-path check.
+
+    An empty reason means the current repository (claunch-wulwa):
+    :func:`current_repository` of ``run_cwd``, or ``""`` when that cannot be
+    measured (or no ``run_cwd`` is given), which no check accepts."""
     text = str(reason or "").strip()
+    if not text:
+        return (current_repository(run_cwd) or "") if run_cwd else ""
     return os.path.expanduser(text) if text.startswith("~") else text
 
 
@@ -326,7 +357,9 @@ def approved_move(state: dict, home: str) -> Optional[str]:
         return None
     tree = str(move.get("worktree") or "")
     repository = str(move.get("repository") or "")
-    selected = selected_repository(answer.get("reason"))
+    # run_cwd was checked equal to home above: an empty reason is home's
+    # repository (claunch-wulwa).
+    selected = selected_repository(answer.get("reason"), home)
     if not all(os.path.isabs(p) and os.path.isdir(p) for p in (tree, repository, selected)):
         return None
     # Re-read the repository identity here: these paths may have been removed

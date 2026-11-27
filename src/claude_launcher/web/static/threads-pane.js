@@ -2422,9 +2422,12 @@ function ThreadsPaneModule(deps) {
        placeholder names what to type, and a press on such an option with
        the box empty sends nothing and points at the box instead. */
     const required = gate ? (gate.options || []).filter((o) => o.input === "required") : [];
+    // `input: optional` (claunch-wulwa) reads the box too, and may be sent empty.
+    const optional = gate ? (gate.options || []).filter((o) => o.input === "optional") : [];
     field.placeholder = type === "text" ? "답변을 입력하세요"
-      : required.length
-        ? `${required.map((o) => `${o.name}: ${o.input_label || "입력 필요"}`).join(" · ")} (그 밖의 선택은 덧붙일 말, 선택)`
+      : required.length || optional.length
+        ? `${[...required.map((o) => `${o.name}: ${o.input_label || "입력 필요"}`),
+             ...optional.map((o) => `${o.name}(선택): ${o.input_label || "입력 선택"}`)].join(" · ")} (그 밖의 선택은 덧붙일 말, 선택)`
         : "덧붙일 말 (선택)";
     field.value = askDrafts.get(draftKey) || "";
     field.setAttribute("aria-label", "질문에 대한 답변");
@@ -2709,9 +2712,12 @@ function ThreadsPaneModule(deps) {
     const field = node("textarea", "th-ask-note");
     field.rows = 1;
     const required = gate ? (gate.options || []).filter((o) => o.input === "required") : [];
+    // `input: optional` (claunch-wulwa) reads the box too, and may be sent empty.
+    const optional = gate ? (gate.options || []).filter((o) => o.input === "optional") : [];
     field.placeholder = type === "text" ? "답변을 입력하세요"
-      : required.length
-        ? `${required.map((o) => `${o.name}: ${o.input_label || "입력 필요"}`).join(" · ")} (그 밖의 선택은 덧붙일 말, 선택)`
+      : required.length || optional.length
+        ? `${[...required.map((o) => `${o.name}: ${o.input_label || "입력 필요"}`),
+             ...optional.map((o) => `${o.name}(선택): ${o.input_label || "입력 선택"}`)].join(" · ")} (그 밖의 선택은 덧붙일 말, 선택)`
         : "덧붙일 말 (선택)";
     field.setAttribute("aria-label", "질문에 대한 답변");
     const row = node("div", "th-ask-buttons");

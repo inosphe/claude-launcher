@@ -1632,6 +1632,31 @@ function gotoRec(rec) {
             posted[1].reason === "~/works/claunch", w.apiBodies);
   }
   {
+    // an option declaring `input: optional` (claunch-wulwa): the same box,
+    // Send is on while it is empty, and an empty Send posts an empty reason --
+    // workspace-gate's new-worktree reads it as the current repository
+    const w = build();
+    const p = (name, extra) => ({ label: name, path: "/api/cflow2/approve",
+      body: { cwd: "/w/s9", scope: "s9", node: "i1", decision: name, reason: "" }, ...(extra || {}) });
+    const rec = { id: "ask2-opt", session: "s9", cwd: "/w/s9", scope: "s9", version: 2,
+      kind: "ask", label: "workspace-gate", prompt: "where?",
+      presses: [p("new-worktree", { inputOptional: true, reason: "where?\n\npath:",
+                                    inputLabel: "repository path (empty: current)" })] };
+    w.api.runGateSync([rec], []);
+    const tick = () => new Promise((r) => setTimeout(r, 0));
+    w.press(w.nodes.notices, "new-worktree").click();
+    await tick();
+    const box = w.nodes.notices.querySelector(".run-gate-input");
+    const send = box && box.querySelector(".run-gate-input-send");
+    check("an optional-input press opens the box with Send enabled",
+          !!box && !!send && send.disabled === false, box && send && send.disabled);
+    if (send) send.click();
+    for (let k = 0; k < 10; k++) await tick();
+    const posted = w.apiBodies.find(([q]) => q === "/api/cflow2/approve");
+    check("an empty Send posts the answer with an empty reason",
+          !!posted && posted[1].decision === "new-worktree" && posted[1].reason === "", w.apiBodies);
+  }
+  {
     // an ask whose reframe needs text: every option is offered on the card
     const w = build();
     const p = (name, extra) => ({ label: name, path: "/api/cflow2/approve",
