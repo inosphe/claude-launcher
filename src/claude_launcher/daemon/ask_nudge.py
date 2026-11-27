@@ -47,6 +47,14 @@ POLL = 60.0
 #: message time, so the cards that waited longest are the first nudged.
 PACE = {"strategy": "fibonacci", "max": thread_store.NUDGE_MAX}
 
+#: Session categories whose ask is not told again (claunch-evjml). A paused,
+#: killed or archived session has ended and cannot answer, so a nudge would
+#: only put the same card up again. The names are the ones
+#: ``daemon.session.session_category`` returns; running, hold and delayed
+#: sessions are still going to answer (or are queued to come back), so they
+#: keep their schedule exactly as before.
+ENDED_CATEGORIES = frozenset({"paused", "killed", "archived"})
+
 
 def interval(base: float, step: int) -> float:
     """Seconds to wait after the ``step``-th nudge (1-based): ``base x
@@ -85,12 +93,37 @@ def still_waited_gates(gates: List[dict]) -> List[bool]:
     return thread_gates.still_waited(thread_gates.states_of(copies))
 
 
+def _ended(category_of: Any, name: Optional[str],
+           seen: Dict[str, Optional[str]]) -> bool:
+    """Whether ``name``'s session has ended and can no longer answer.
+
+    ``category_of`` is the daemon's lookup (``session.session_category``); a
+    tick without one -- a store-only caller, a test -- nudges every due ask as
+    it always did. A name the lookup cannot resolve is not evidence that the
+    session is gone (the same reason ``gate_open`` keeps ``unknown``), so it
+    is nudged."""
+    if category_of is None or not name:
+        return False
+    if name not in seen:
+        try:
+            seen[name] = category_of(name)
+        except Exception:  # noqa: BLE001 -- unknown is waited on
+            seen[name] = None
+    return seen[name] in ENDED_CATEGORIES
+
+
 def tick(threads: Any, *, now: Optional[float] = None,
-         base: float = thread_store.NUDGE_BASE) -> List[Dict[str, Any]]:
+         base: float = thread_store.NUDGE_BASE,
+         category_of: Any = None) -> List[Dict[str, Any]]:
     """Send the nudges that are due at ``now`` (default: the wall clock) and
     return what went out: one ``{thread, seq, session, count, at, next_at}``
     per ask. Injected for tests -- the clock is what the acceptance criterion
     pins down (30, 30, 60, 90, 150 minutes).
+
+    ``category_of(name)`` answers a session's category (``session_category``)
+    and lets an ask whose session has ended -- paused, killed, archived -- stop
+    being announced without being marked: the question keeps waiting for an
+    answer, and a session that is resumed starts being nudged again.
 
     Gate entries are judged in one batch, and one whose run no longer waits is
     marked closed on the entry: a settled gate must not come back as a due ask
@@ -103,10 +136,13 @@ def tick(threads: Any, *, now: Optional[float] = None,
     if indexes:
         answers = still_waited_gates([gates[i] for i in indexes])
         waited = {i: answers[n] for n, i in enumerate(indexes)}
+    categories: Dict[str, Optional[str]] = {}
     sent: List[Dict[str, Any]] = []
     for i, row in enumerate(due):
         if i in waited and not waited[i]:
             threads.mark_gate_closed(row["thread"], row["seq"], at=when)
+            continue
+        if _ended(category_of, row.get("session"), categories):
             continue
         nudge = (row.get("data") or {}).get("nudge") or {}
         count = int(nudge.get("count") or 0) + 1
@@ -124,10 +160,11 @@ class Clock:
     """The daemon's half: a thread that calls :func:`tick` every ``poll``."""
 
     def __init__(self, threads: Any, *, poll: float = POLL,
-                 clock=time.time) -> None:
+                 clock=time.time, category_of: Any = None) -> None:
         self._threads = threads
         self._poll = float(poll)
         self._clock = clock
+        self._category_of = category_of
         self._task: Optional[asyncio.Task] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -150,16 +187,39 @@ class Clock:
     async def _run(self) -> None:
         while True:
             try:
-                await asyncio.to_thread(tick, self._threads, now=self._clock())
+                await asyncio.to_thread(tick, self._threads, now=self._clock(),
+                                        category_of=self._category_of)
             except Exception:  # noqa: BLE001 -- the next tick tries again
                 log.exception("ask nudge: the tick failed")
             await asyncio.sleep(self._poll)
 
 
+def session_categories(manager: Any) -> Any:
+    """``name -> session_category`` over the daemon's registry, or ``None``
+    when there is no manager to read (a store-only caller keeps the old
+    behaviour). A name the registry does not know -- a record pruned or from
+    another daemon -- answers ``None`` rather than raising, so the tick ends
+    up nudging it (unknown is waited on)."""
+    if manager is None:
+        return None
+    from . import session as session_mod
+
+    def category_of(name: str) -> Optional[str]:
+        try:
+            record = manager.get(name)
+        except Exception:  # noqa: BLE001 -- unknown is waited on
+            return None
+        return session_mod.session_category(record)
+
+    return category_of
+
+
 def install(app) -> None:
     """The clock, started and stopped with the app. Needs ``app["threads"]``
-    (installed by daemon/threads_api.py, which runs before this)."""
-    clock = Clock(app["threads"])
+    (installed by daemon/threads_api.py, which runs before this) and, for
+    telling an ended session's ask apart, ``app["manager"]``. The manager is
+    optional: without it every due ask is nudged, as before."""
+    clock = Clock(app["threads"], category_of=session_categories(app.get("manager")))
     app["ask_nudge_clock"] = clock
 
     async def _start(_app) -> None:

@@ -35,11 +35,11 @@ def _thread(st, name="s1", title="T", text="hi"):
     return st.open(S.USER, name, title, text)["thread"]["id"]
 
 
-def _ask(st, tid, *, at=START, gate=None):
+def _ask(st, tid, *, at=START, gate=None, owner="s1"):
     data = {"type": "text", "choices": [], "answer": None, "nudge": S.new_nudge(at)}
     if gate is not None:
         data["gate"] = gate
-    return st.post("s1", tid, "이대로 갈까요?", kind="ask", data=data)["message"]
+    return st.post(owner, tid, "이대로 갈까요?", kind="ask", data=data)["message"]
 
 
 def test_t1_the_schedule_is_fibonacci_capped_at_six_hours():
@@ -142,6 +142,86 @@ def test_t4_settled_and_closed_asks_are_not_nudged(st, tmp_path, monkeypatch):
     monkeypatch.setattr(cflow_runtime, "status", lambda **_kw: {"status": "done", "asks": [], "choices": []})
     assert not ask_nudge.gate_open({"data": {"gate": {"kind": "ask", "ask": "ask2-live",
                                                      "cwd": "/run", "scope": "s1@main"}}})
+
+
+CATEGORIES = {
+    "s-live": "running", "s-hold": "hold", "s-delayed": "delayed",
+    "s-paused": "paused", "s-killed": "killed", "s-archived": "archived",
+}
+ENDED = ("s-paused", "s-killed", "s-archived")
+
+
+def _one_ask_each(st):
+    return {owner: _ask(st, _thread(st, name=owner), owner=owner)
+            for owner in CATEGORIES}
+
+
+def test_t8_an_ended_sessions_ask_is_not_nudged_again(st):
+    """A paused, killed or archived session has ended and cannot answer, so
+    its ask is not told again -- the question keeps waiting for an answer and
+    a resumed session is nudged again (claunch-evjml). A session that is still
+    going to answer (running) or that is queued to come back (hold, delayed)
+    keeps its schedule exactly as before."""
+    asks = _one_ask_each(st)
+    sent = ask_nudge.tick(st, now=START + 30 * 60, category_of=CATEGORIES.get)
+    nudged = {s["session"] for s in sent}
+    assert nudged == {"s-live", "s-hold", "s-delayed"}
+    assert {s["seq"] for s in sent} == {asks[n]["seq"] for n in nudged}
+
+    # Nothing was stamped on the ended ones: the ask still waits, so a session
+    # that comes back is nudged at the original time -- not lost, and not
+    # repeated while it was gone.
+    for owner in ENDED:
+        row = [m for m in st.read(asks[owner]["thread"])["messages"]
+               if m["seq"] == asks[owner]["seq"]][0]
+        assert (row["data"]["nudge"] or {}).get("last_at") is None
+
+
+def test_t8b_a_resumed_session_is_nudged_again(tmp_path):
+    st = S.ThreadStore(tmp_path / "resumed.sqlite3")
+    asks = _one_ask_each(st)
+    resumed = dict(CATEGORIES, **{"s-killed": "running"})
+    sent = ask_nudge.tick(st, now=START + 30 * 60, category_of=resumed.get)
+    assert "s-killed" in {s["session"] for s in sent}
+    assert asks["s-killed"]["seq"] in {s["seq"] for s in sent}
+
+
+def test_t8c_a_session_the_lookup_cannot_resolve_is_still_nudged(tmp_path):
+    """Unknown is waited on, the same rule ``gate_open`` keeps: a registry
+    that cannot answer is not evidence that the session ended."""
+    st = S.ThreadStore(tmp_path / "unknown.sqlite3")
+    _one_ask_each(st)
+
+    def _unknown(name):
+        raise RuntimeError("registry offline")
+
+    sent = ask_nudge.tick(st, now=START + 30 * 60, category_of=_unknown)
+    assert {s["session"] for s in sent} == set(CATEGORIES)
+
+
+def test_t9_the_clock_reads_the_daemons_session_category():
+    """The wiring ends at one question: this daemon's session of that name is
+    which category. ``install`` passes it ``app["manager"]``; a store-only
+    caller passes nothing and keeps nudging every due ask."""
+    from types import SimpleNamespace
+    from claude_launcher.daemon import ask_nudge, session as session_mod
+
+    killed = SimpleNamespace(archived_at=None, exited=True, held_at=None,
+                             delayed_at=None, failed_at=None, paused_at=None)
+    running = SimpleNamespace(archived_at=None, exited=False, held_at=None,
+                              delayed_at=None, failed_at=None, paused_at=None)
+    assert session_mod.session_category(killed) == "killed"
+    assert session_mod.session_category(running) == "running"
+
+    class Manager:
+        def get(self, name):
+            return {"s-killed": killed, "s-live": running}[name]
+
+    category_of = ask_nudge.session_categories(Manager())
+    assert category_of("s-killed") == "killed"
+    assert category_of("s-live") == "running"
+    assert category_of("s-elsewhere") is None, "unknown is not an ended session"
+    assert ask_nudge.session_categories(None) is None
 
 
 def test_t6_an_ask_from_before_the_schedule_is_dated_by_its_message(st, monkeypatch):
