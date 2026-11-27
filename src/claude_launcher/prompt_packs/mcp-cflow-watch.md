@@ -51,8 +51,11 @@ several watches stays attributable. Forms you will see, and what each means:
 
 - `<target> [<time>] reported node=... outcome=...` — a task's report was
   filed. The run moved.
-- `<target> [<time>] waiting kind=choose` (or `kind=ask`) — a gate: a person
-  or a peer must decide.
+- `<target> [<time>] waiting kind=choose` (or `kind=ask`) — a gate: a person,
+  or a session the gate was routed to (the driver's parent, a reviewer group),
+  must decide. Which hand it is, and the call that takes it, is in the
+  child-gate notice's "waiting on you" / "waiting on a person" lines and in
+  each ask's `how` from `flow_gates`.
 - `<target> gate: choose: <title>` — a v2 node whose chooser is `user`;
   `<target> gate: approval: <label>` — a v2 approval in state. v1 journals no
   gate on entry, so its gates come the same way: `gate: waiting_selection:
@@ -135,7 +138,13 @@ not events.
 Every live or held child of yours (the set `flow_gates` reads) gets a
 **close-only row** in your `loops.json` (`auto: "child"`, shown by
 `subscriptions`). It carries the `gate closed:` lines and nothing else. The
-opening of a child's gate reaches you as the child-gate notice; a child's run
+opening of a child's gate reaches you as the child-gate notice; that notice
+splits its items into **waiting on you** (asks you may answer — routed to you,
+or fallen to a person while the definition names you among its answerers, with
+`delegate.allow` bounding the options when it is declared) and
+**waiting on a person** (everything else), and gives each of yours the exact
+call — `flow_answer(ask_id, ...)` while it is routed to you, `flow_approve(node,
+option, scope=<child>, ...)` once it fell to a person. A child's run
 end and its exit do **not** come on this row — the run event clock tells a
 parent only of a round done, a crash and a kill-on-end, not of a one-shot
 child that finished normally. Subscribe to the child yourself when you need

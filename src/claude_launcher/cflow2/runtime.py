@@ -10299,6 +10299,55 @@ def _ask_how(iid: str, rec: Dict[str, Any]) -> str:
             f"{NUDGE_HINT}")
 
 
+def parent_ask_how(view: Dict[str, Any], *, parent: str, scope: str,
+                   otherwise: str = "") -> str:
+    """What the driving session's *parent* may do about one ask, from the ask's
+    own status view (``_describe_ask``'s dict, or a rail row carrying the same
+    keys) -- the parent-facing sibling of :func:`_ask_how` (claunch-az237.21).
+
+    Two doors exist and the state decides which one is live:
+
+    * ``resolution: asked`` and the parent among the asked sessions -- the
+      question was routed to it, so ``flow_answer(ask_id, decision, reason)``
+      is the call that is accepted (``asks.answer_by_id`` -> ``runtime.answer``
+      refuses anything not ``RES_ASKED``).
+    * ``resolution: human`` (or ``asked`` with the parent not in the group) and
+      the definition names the parent among its answerers (``from: [{role:
+      parent}]``) -- ``flow_approve(node, option, scope=<child>, reason)``
+      applies it through ``approve``'s ``CALLER_PARENT`` branch, and an option
+      outside ``delegate.allow`` is refused to the parent and stays with the
+      person (``_delegated_refusal``).
+
+    No door: ``otherwise`` (the person-facing ``how``) is returned unchanged, so
+    a caller can pass the existing sentence straight through.
+
+    ``scope`` is the child run's scope, which is the value ``flow_approve``
+    takes as ``scope=``. A reader that has no parent name passes ``parent=""``;
+    the routed branch then never fires, which is what a run without a parent
+    wants.
+    """
+    aid = str(view.get("ask") or "")
+    iid = view.get("instance")
+    names = [str(o.get("name") if isinstance(o, dict) else o)
+             for o in view.get("options") or []]
+    names = [n for n in names if n]
+    allow = [str(x) for x in (view.get("delegate") or {}).get("allow") or []]
+    asked = [str(x) for x in view.get("asked") or []]
+    res = view.get("resolution")
+    if res == RES_ASKED and parent and parent in asked:
+        return (f"you ({parent}) are one of the sessions it was routed to: answer it with "
+                f"flow_answer(ask_id={aid!r}, decision=<{'|'.join(names)}>, reason=...); "
+                f"the answer moves the run on its own, and a person may answer first")
+    if view.get("names_parent") and res in (RES_ASKED, RES_HUMAN):
+        take = "|".join(allow) if allow else "|".join(names)
+        tail = (f"an option outside {', '.join(allow)} is refused and stays with the person"
+                if allow else "a person may still answer it")
+        return (f"you ({parent or 'this run parent'}) may answer it: "
+                f"flow_approve(node={iid!r}, option=<{take}>, scope={scope!r}, reason=...); "
+                f"{tail}")
+    return otherwise
+
+
 def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
                   env: Dict[str, Any]) -> Dict[str, Any]:
     # The ask belongs to a task already under way, so its prompt comes from
@@ -10330,6 +10379,13 @@ def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
         # ``ask.delegate``; it is shown with the question so the parent's
         # answer is a choice within known bounds (user decision).
         "delegate": rec.get("delegate"),
+        # Whether the ask itself names the parent among its answerers
+        # (``from: [{role: parent}]``). The parent's ``flow_approve`` door is
+        # the definition's word, not the hierarchy's habit
+        # (claunch-rbn72.3), and a parent-facing reader needs this to tell an
+        # ask it may take from one that is the person's alone
+        # (claunch-az237.21).
+        "names_parent": _parent_declared(rec),
         # when the ask was opened (``_open_ask``): the notification's age is
         # this stamp, not when a browser first saw the card (claunch-l9znm.1)
         "opened_at": rec.get("opened_at"),

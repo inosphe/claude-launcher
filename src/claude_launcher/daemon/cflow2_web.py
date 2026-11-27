@@ -1676,6 +1676,33 @@ def _plan_wait_gate(node: Any) -> str:
     return PLAN_GATE_CLOSURE
 
 
+def _parent_how(a: dict, state: dict, scope: str) -> dict:
+    """The parent-facing ``how`` of one ask, read from the run's own records
+    (claunch-az237.21).
+
+    ``runtime.parent_ask_how`` decides which call the parent's hand actually
+    takes -- ``flow_answer`` while the ask is routed to it, ``flow_approve``
+    once it fell to a person and the definition names the parent. Carrying it
+    on the rail row lets the child-gate block tell the parent's items from the
+    person's; without it every ask read "waiting on a person", including the
+    ones the parent itself must answer. Empty when the run has no parent or the
+    ask has no parent door."""
+    from ..cflow2 import runtime
+
+    parent = runtime.driver_parent_of(state) or ""
+    if not parent:
+        return {}
+    # The call the line prints takes the child's *session* as `scope=` (the
+    # slot's qualifier is normalized away by every flow_* call, but the line
+    # the parent copies should already be the short name).
+    scope_name = store2.session_of(scope) or scope
+    how = runtime.parent_ask_how(a, parent=parent, scope=scope_name, otherwise="")
+    if not how:
+        return {}
+    allow = [str(x) for x in (a.get("delegate") or {}).get("allow") or []]
+    return {"how_parent": how, **({"allow": allow} if allow else {})}
+
+
 def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
     """What the terminal strip (#term-cflow) needs to answer each thing
     ``owed`` names, in the shape the run page posts: the instance to name,
@@ -1782,6 +1809,11 @@ def _rail_answers(cwd: str, scope: str, state: dict) -> List[dict]:
             "kind": "ask", "instance": a.get("instance"), "ask": a.get("ask"),
             "urgent": bool(a.get("urgent")),
             "held_by_parent": asked_by_parent,
+            # What the parent may do about this ask, in the call that works for
+            # its current state (claunch-az237.21). Empty when the ask has no
+            # parent door; the child-gate block reads it to tell the parent's
+            # items from the person's instead of calling every ask "a person's".
+            **_parent_how(a, state, scope),
             # Not before this moment on the notification channel (claunch-az237.9).
             **_rail_notice_at(a, asked_by_parent),
             # What the step declared about its own notice (ask.criteria):

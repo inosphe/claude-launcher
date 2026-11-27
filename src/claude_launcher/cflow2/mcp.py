@@ -846,10 +846,23 @@ def _child_gates(session: str) -> Dict[str, Any]:
         move_req = payload.get("move_request")
         if isinstance(move_req, dict) and move_req.get("decision"):
             move_req = None
+        # Who the run's own record says its parent is: a line for any other
+        # session would promise a door the engine refuses (a stale or empty
+        # edge), so the parent-facing `how` is only built for that session.
+        run_parent = str(payload.get("driver_parent") or "")
         asks = [{"instance": a.get("instance"), "label": a.get("label"),
                  "resolution": a.get("resolution"),
+                 # The options a delegated answerer may take (claunch-vjp4y.2):
+                 # without it the parent read "a person decides" and went to the
+                 # user about a question it could close itself (claunch-az237.21).
+                 "delegate": a.get("delegate"),
                  "options": [o.get("name") for o in a.get("options") or []],
-                 "how": a.get("how"),
+                 # The call that works for this ask's *state*: flow_answer while
+                 # it is routed to the parent, flow_approve once it fell to a
+                 # person and names the parent (runtime.parent_ask_how).
+                 "how": runtime.parent_ask_how(
+                     a, parent=session if run_parent == session else "",
+                     scope=name, otherwise=a.get("how") or ""),
                  **({"closes_at": a["closes_at"]} if a.get("closes_at") else {})}
                 for a in payload.get("asks") or []]
         gates = {
@@ -872,13 +885,16 @@ def _child_gates(session: str) -> Dict[str, Any]:
     return {"session": session or None, "children": children,
             "note": ("answer a choice with flow_select(node, option, reason, scope=<child>), "
                      "a move/report request with flow_move(decision approve|deny, "
-                     "scope=<child>, reason=...), and an ask (end-decision, "
-                     "release-decision) with flow_approve(node, option, scope=<child>, "
-                     "reason=...). An option outside the ask's delegate.allow is refused "
-                     "and stays with the person. A loop or visit limit is a person's: "
-                     "tell the user, no tool takes it. A gate with closes_at sits in a "
-                     "timeout window: past that time the child's run moves on without "
-                     "the answer")}
+                     "scope=<child>, reason=...), an ask that was routed to you with "
+                     "flow_answer(ask_id, decision, reason=...), and an ask that fell to a "
+                     "person but names you among its answerers with flow_approve(node, "
+                     "option, scope=<child>, reason=...). Each ask's `how` names the call "
+                     "that works in its current state -- use that one, and read "
+                     "`delegate.allow` for the options you may take there. An option "
+                     "outside the allow list is refused and stays with the person. A loop "
+                     "or visit limit is a person's: tell the user, no tool takes it. A gate "
+                     "with closes_at sits in a timeout window: past that time the child's "
+                     "run moves on without the answer")}
 
 
 def _route(cwd: str, scope: Any, payload: Dict[str, Any]) -> Dict[str, Any]:

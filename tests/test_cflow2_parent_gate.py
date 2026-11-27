@@ -1419,3 +1419,128 @@ def test_a_nudge_does_not_raise_the_withheld_ask(tmp_path):
     d2.route_to_parent()
     e2 = cflow2_web.rail_entry(d2.cwd, d2.scope)
     assert flow_nudge._not_withheld(list(e2["owed"]), e2, now=T0 + 10) == list(e2["owed"])
+
+
+# --------------------------------------------------------------------------- #
+# the parent-facing instruction names the call its hand actually takes
+# (claunch-az237.21)
+# --------------------------------------------------------------------------- #
+# The parent's door on an ask depends on its state: `flow_answer` while the
+# question is routed to it (`resolution: asked`), `flow_approve` once it fell
+# to a person while the definition still names it (`from: [{role: parent}]`).
+# Before this split the parent read `resolution: human` + "a person decides"
+# on a question it could close itself, and the daemon's child-gate block called
+# every ask "waiting on a person" -- the two sentences on one screen disagreed.
+def _gates(tmp_path, monkeypatch, d, session="boss"):
+    monkeypatch.setattr(mcp, "_live_children", lambda who: [("w1", d.cwd)])
+    monkeypatch.setenv("CLAUNCH_SESSION", session)
+    return mcp.call_tool("flow_gates", {})
+
+
+def test_flow_gates_names_flow_answer_while_the_ask_is_routed(tmp_path, monkeypatch):
+    d = AskDrv(tmp_path)
+    d.route_to_parent()
+    assert d.resolution() == runtime.RES_ASKED
+    row = _gates(tmp_path, monkeypatch, d)["children"][0]
+    ask = row["asks"][0]
+    assert ask["resolution"] == runtime.RES_ASKED
+    assert ask["delegate"] == {"allow": ["new-task"]}
+    assert "flow_answer(ask_id=" in ask["how"]
+    assert "a person decides" not in ask["how"]
+
+
+def test_flow_gates_names_flow_approve_once_it_fell_to_a_person(tmp_path, monkeypatch):
+    d = AskDrv(tmp_path, src=ASK_NOTIFY)
+    d.route_to_parent()
+    runtime.status(cwd=d.cwd, scope=d.scope, now=T0 + 1801, tick=True)
+    assert d.resolution() == runtime.RES_HUMAN
+    row = _gates(tmp_path, monkeypatch, d)["children"][0]
+    ask = row["asks"][0]
+    assert ask["resolution"] == runtime.RES_HUMAN
+    assert ask["delegate"] == {"allow": ["new-task"]}
+    assert "flow_approve(node=" in ask["how"] and "scope='w1'" in ask["how"]
+    assert "flow_answer" not in ask["how"]
+
+
+def test_flow_gates_keeps_a_person_only_ask_a_persons(tmp_path, monkeypatch):
+    d = AskDrv(tmp_path, src=ASK_PERSON_ONLY)
+    assert d.resolution() == runtime.RES_HUMAN
+    row = _gates(tmp_path, monkeypatch, d)["children"][0]
+    ask = row["asks"][0]
+    assert ask["delegate"] is None
+    assert "a person decides" in ask["how"]
+    assert "flow_approve" not in ask["how"]
+
+
+def _later(src: str) -> str:
+    """The same run, with a plain node in front of the ask: the gate then opens
+    on a report, so the daemon clock can arm its gate set *before* the gate
+    exists (the shape every real run has -- an ask opens from a task already
+    under way)."""
+    out = src.replace("nodes:\n  a:\n    prompt: a\n    ask:",
+                      "nodes:\n  boot: {prompt: boot}\n  a:\n    prompt: a\n    ask:")
+    return out.replace("body: {seq: [a, b]}", "body: {seq: [boot, a, b]}")
+
+
+def _open_the_ask(d):
+    """Report the node in front of the ask, so the ask opens at now=T0."""
+    st = runtime.status(**d.kw())
+    boot = [t["instance"] for t in st["tasks"] if t["label"] == "boot"]
+    assert boot
+    runtime.report(boot[0], "ok", None, **d.kw())
+
+
+def _child_gate_events(tmp_path, d, open_gate):
+    from claude_launcher.daemon import cflow_clock
+
+    (tmp_path / "boss").mkdir(exist_ok=True)
+    manager = _FakeManager({"w1": _FakeSession("w1", d.cwd, parent="boss"),
+                            "boss": _FakeSession("boss", str(tmp_path / "boss"))})
+    clock = cflow_clock.RunEventClock(manager)
+    assert clock.scan() == []                       # first sight arms
+    open_gate()
+    return clock.scan()
+
+
+def test_the_child_gate_block_says_waiting_on_you_for_a_routed_ask(tmp_path):
+    d = AskDrv(tmp_path, src=_later(ASK))
+
+    def open_gate():
+        _open_the_ask(d)
+        d.route_to_parent()
+
+    events = _child_gate_events(tmp_path, d, open_gate)
+    same = [e for e in events if e["kind"] == "child-gate"]
+    assert same, "the parent-routed ask is owed and announced"
+    block = same[0]["block"]
+    assert "waiting on you (parent may answer): ask:" in block
+    assert "flow_answer(ask_id=" in block
+    assert "waiting on a person: ask:" not in block
+
+
+def test_the_child_gate_block_says_waiting_on_you_for_a_delegated_ask(tmp_path):
+    d = AskDrv(tmp_path, src=_later(ASK_NOTIFY))
+
+    def open_gate():
+        _open_the_ask(d)
+        d.route_to_parent()
+        runtime.status(cwd=d.cwd, scope=d.scope, now=T0 + 1801, tick=True)
+        assert d.resolution() == runtime.RES_HUMAN
+
+    events = _child_gate_events(tmp_path, d, open_gate)
+    same = [e for e in events if e["kind"] == "child-gate"]
+    assert same
+    block = same[0]["block"]
+    assert "waiting on you (parent may answer): ask:" in block
+    assert "flow_approve(node=" in block
+    assert "waiting on a person: ask:" not in block
+
+
+def test_the_child_gate_block_leaves_a_person_only_ask_a_persons(tmp_path):
+    d = AskDrv(tmp_path, src=_later(ASK_PERSON_ONLY))
+    events = _child_gate_events(tmp_path, d, lambda: _open_the_ask(d))
+    same = [e for e in events if e["kind"] == "child-gate"]
+    assert same
+    block = same[0]["block"]
+    assert "waiting on a person: ask:" in block
+    assert "waiting on you (parent may answer)" not in block

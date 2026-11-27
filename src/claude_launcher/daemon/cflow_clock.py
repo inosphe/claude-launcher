@@ -3484,7 +3484,7 @@ class RunEventClock:
                     "block": child_gate_block(
                         scope, str(state.get("workflow") or "?"),
                         str(state.get("run_id") or "-"), owed,
-                        gate_deadlines(entry.get("answers"))),
+                        entry.get("answers")),
                 })
         for key in list(self._v2_gates):
             if key not in live:
@@ -4256,7 +4256,7 @@ def gate_deadlines(answers) -> List[Tuple[str, str]]:
 
 
 def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str],
-                     deadlines: Optional[List[Tuple[str, str]]] = None) -> str:
+                     answers: Optional[List[dict]] = None) -> str:
     """The line a parent session hears when its child's v2 run stops on a
     person gate (claunch-vjp4y).
 
@@ -4266,10 +4266,17 @@ def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str],
     user may answer too -- the delegation adds a hand, it does not take the
     person's away.
 
-    ``deadlines`` (:func:`gate_deadlines`) names the gates that sit in a
-    ``timeout`` window and when it shuts: past it the child's run moves on
-    without the answer, and a parent that only posted the gate to a person
-    would otherwise learn of the window when the ``gate closed`` line arrives
+    ``answers`` is the rail's answer list (:func:`cflow2_web.rail_entry`). An
+    ask row carries ``how_parent`` when the parent has a door on it -- routed
+    to it (``flow_answer``) or fallen to a person while naming it
+    (``flow_approve``). Those asks are listed under "waiting on you" and the
+    rest stay a person's (claunch-az237.21): before this split every ask,
+    including one the parent itself had to answer, read "waiting on a person".
+
+    ``answers`` also names the gates that sit in a ``timeout`` window and when
+    it shuts (:func:`gate_deadlines`): past it the child's run moves on without
+    the answer, and a parent that only posted the gate to a person would
+    otherwise learn of the window when the ``gate closed`` line arrives
     (claunch-xznwr; the child's own driver reads the same value as
     ``closes_at`` in ``flow_status``).
     """
@@ -4278,6 +4285,10 @@ def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str],
     # the slot is the session name with the instance suffix (``w1@main``); the
     # agent names the run by the session, and every flow_* call normalizes it
     session = v2_store.session_of(scope) or scope
+    answers = [a for a in (answers or []) if isinstance(a, dict)]
+    parent_items = [(str(a.get("label") or ""), str(a.get("how_parent")))
+                    for a in answers
+                    if a.get("kind") == "ask" and a.get("how_parent")]
     lines = [
         "---",
         "# claunch cflow2: a run you parent is waiting on you -- machine-generated",
@@ -4285,8 +4296,18 @@ def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str],
         f"run: {run_id} ({workflow})",
     ]
     if owed:
-        lines.append("waiting on a person: " + "; ".join(owed))
-    for item, at in deadlines or []:
+        yours = {f"ask: {label}" for label, _how in parent_items}
+        if parent_items:
+            lines.append("waiting on you (parent may answer): "
+                         + "; ".join(f"ask: {label}" for label, _how in parent_items))
+            rest = [item for item in owed if item not in yours]
+            if rest:
+                lines.append("waiting on a person: " + "; ".join(rest))
+        else:
+            lines.append("waiting on a person: " + "; ".join(owed))
+        for label, how in parent_items:
+            lines.append(f"your call -- ask: {label}: {how}")
+    for item, at in gate_deadlines(answers):
         lines.append(f"closes at: {item} -- {at}; past that time the run moves on "
                      "without the answer (an enclosing timeout)")
     lines.extend([
@@ -4294,7 +4315,11 @@ def child_gate_block(scope: str, workflow: str, run_id: str, owed: List[str],
         "user's. flow_gates lists every gate of your children; answer a choice "
         "with flow_select(node, option, reason, scope=" + repr(session) + "), a "
         "move/report request with flow_move(decision approve|deny, scope="
-        + repr(session) + ", reason=...). The user may still answer them -- if you "
+        + repr(session) + ", reason=...), an ask routed to you with "
+        "flow_answer(ask_id, decision, reason=...), and an ask that fell to a "
+        "person but names you with flow_approve(node, option, scope="
+        + repr(session) + ", reason=...). Each ask's 'your call' line above names "
+        "the one that works. The user may still answer them -- if you "
         "leave one, it stays on their dashboard.",
         "note: when the gate closes -- answered by anyone, or cancelled by a "
         "timeout -- a `" + session + " gate closed: ...` line reaches you from "
