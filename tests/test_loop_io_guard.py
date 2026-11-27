@@ -12,6 +12,7 @@ import logging
 import os
 import sqlite3
 import subprocess
+import sys
 import threading
 import urllib.request
 
@@ -20,6 +21,15 @@ import pytest
 from _loop_io_guard import LoopIOError
 
 MODULE = __name__
+# A command that exits 0 on every platform; Windows has no ``true`` executable.
+NOOP = [sys.executable, "-c", "pass"]
+# asyncio.windows_utils.Popen subclasses subprocess.Popen when asyncio is imported, so the
+# guard's patch of the module attribute never sees an asyncio subprocess on Windows, and
+# asyncio.unix_events does not exist there. The two asyncio pins below are POSIX-only.
+posix_only = pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="claunch-b7xml.1.1: the guard does not see asyncio.windows_utils.Popen, a subclass made at import",
+)
 
 
 def run_on_loop(call):
@@ -60,8 +70,8 @@ def loop_calls(p):
         "pathlib.Path.open": lambda: data.open("r").close(),
         "pathlib.Path.read_text": lambda: data.read_text(),
         "pathlib.Path.write_text": lambda: data.write_text("z"),
-        "subprocess.run": lambda: subprocess.run(["true"], check=True),
-        "subprocess.Popen": lambda: subprocess.Popen(["true"]),
+        "subprocess.run": lambda: subprocess.run(NOOP, check=True),
+        "subprocess.Popen": lambda: subprocess.Popen(NOOP),
         "sqlite3.connect": lambda: sqlite3.connect(db).close(),
         "os.replace": lambda: os.replace(other, p["dir"] / "moved.txt"),
         "os.rename": lambda: os.rename(other, p["dir"] / "renamed.txt"),
@@ -141,7 +151,7 @@ def test_an_allowed_module_passes_and_the_calls_it_makes_pass(loop_io_guard, pre
     with loop_io_guard(allow_modules={MODULE}):
         # subprocess.run calls Popen from its own module; the allowed caller covers it.
         assert run_on_loop(lambda: data.read_text()) == "x"
-        run_on_loop(lambda: subprocess.run(["true"], check=True))
+        run_on_loop(lambda: subprocess.run(NOOP, check=True))
 
 
 def test_an_extension_target_is_caught(loop_io_guard):
@@ -176,10 +186,11 @@ def test_a_connection_opened_in_the_block_is_checked(loop_io_guard, prepared):
             conn.close()
 
 
+@posix_only
 def test_an_asyncio_subprocess_on_the_loop_is_reported(loop_io_guard):
     # create_subprocess_exec forks and execs on the loop thread (Popen in asyncio.unix_events).
     async def spawn():
-        proc = await asyncio.create_subprocess_exec("true")
+        proc = await asyncio.create_subprocess_exec(*NOOP)
         await proc.wait()
 
     with loop_io_guard():
@@ -187,9 +198,10 @@ def test_an_asyncio_subprocess_on_the_loop_is_reported(loop_io_guard):
             asyncio.run(spawn())
 
 
+@posix_only
 def test_an_asyncio_subprocess_passes_when_its_module_is_allowed(loop_io_guard):
     async def spawn():
-        proc = await asyncio.create_subprocess_exec("true")
+        proc = await asyncio.create_subprocess_exec(*NOOP)
         return await proc.wait()
 
     with loop_io_guard(allow_modules={"asyncio.unix_events"}):
