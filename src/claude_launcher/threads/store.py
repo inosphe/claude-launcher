@@ -2285,7 +2285,10 @@ class ThreadStore:
         time plus ``NUDGE_BASE`` (:func:`nudge_due_at`). The clock reads this
         and stamps each one (:meth:`stamp_nudge`); whether a *gate* entry
         still waits on the person is the caller's check (daemon/ask_nudge.py),
-        because the run is the authority for that and the entry is not."""
+        because the run is the authority for that and the entry is not. The
+        same caller drops an ask whose session has ended (paused, killed,
+        archived): the store cannot read the daemon's session registry, so the
+        category check lives there too (claunch-evjml)."""
         with self._connect() as db:
             rows = db.execute(
                 "SELECT * FROM messages WHERE kind = 'ask' AND author = 'agent'"
