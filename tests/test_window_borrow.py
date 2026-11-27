@@ -29,6 +29,14 @@ INFO = {"v": 1, "toplevel": "/nowhere", "rel_cwd": "", "head": "a" * 40,
         "tree": "b" * 40, "dirty": False, "pytest_args": ["tests"]}
 
 
+@pytest.fixture(autouse=True)
+def fast_shared_poll(monkeypatch):
+    """A borrow sets no event, so a queued acquire sees it on its next
+    SHARED_POLL re-read (1 s in production); at 1 s each borrowed request
+    here waited out one poll. The poll's length is not what these tests pin."""
+    monkeypatch.setattr(window_mod, "SHARED_POLL", 0.1)
+
+
 def _make(tmp_path, name="window.json", **kwargs) -> WindowManager:
     # These tests pin mechanics written for the exclusive sweep, so they keep
     # worker lanes at 0; the lanes (the default since claunch-xavjh) are
@@ -133,14 +141,19 @@ def test_beat_result_and_await_hand_the_remote_result_over(tmp_path):
 
 def test_lost_heartbeat_revokes_and_the_request_waits_here_again(tmp_path):
     async def run():
-        # Above the acquire long-poll's 1s poll, which must see the borrow.
-        w = _make(tmp_path, borrow_timeout=1.5)
+        # Several SHARED_POLLs long, so the acquire long-poll sees the borrow
+        # before the missing heartbeat revokes it.
+        w = _make(tmp_path, borrow_timeout=0.5)
         held = await w.acquire("sweep", session=None, pid=os.getpid())
         waiter, gid = await _queued(w)
         token = w.borrow(gid, "b")["token"]
         assert (await waiter)["borrowed"]
-        await asyncio.sleep(1.6)
-        pending = await w.await_entry(gid, wait=0.05)
+        end = time.monotonic() + 10
+        while True:
+            pending = await w.await_entry(gid, wait=0.05)
+            if pending.get("borrowed") is None:
+                break
+            assert time.monotonic() < end, "the lost heartbeat never revoked"
         assert pending["pending"] and pending["borrowed"] is None
         entry = w.status()["queue"][0]
         assert entry["borrows"][-1]["end"] == "heartbeat-lost"
