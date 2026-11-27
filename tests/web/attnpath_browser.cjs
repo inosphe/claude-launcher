@@ -44,7 +44,8 @@
         agent □ and a guest session ◇ are marks of their own under the row
         of the session that wrote them (a guest's on the guest's row), one
         colour per writer kind (the person's the .27 colour); the same
-        writer kind within MERGE_PX is one mark ×N; a message drawn as a
+        writer kind within MERGE_PX is one mark ×N, and writers of different
+        kinds within MERGE_PX of each other stay one mark each; a message drawn as a
         wait is not drawn again, and that wait's tooltip names its writer
         and thread; a message's tooltip says 「writer → owner의 thread」,
         the thread's title leading to that thread, and its start. */
@@ -142,7 +143,8 @@ const MINE = { ...TIMELINE, user_waits: [
 
 // 13. thread messages (claunch-5cijd.32): the person's on a, two agent
 // reports on a 10 s apart (one mark ×2), b's as a guest in a's thread (on
-// b's row), an ask drawn as a wait (not drawn twice), one from two days ago
+// b's row), an ask drawn as a wait (not drawn twice), one from two days ago;
+// on c a person, an agent and a guest inside MERGE_PX (three marks)
 const tm = (key, session, t, author, body, extra = {}) => ({ key, session, t: iso(t), author, body, ...extra });
 const MSGS = { ...TIMELINE,
   decisions: [...TIMELINE.decisions,
@@ -154,8 +156,13 @@ const MSGS = { ...TIMELINE,
     tm("tmsg:th-5:4", "a", T + 910, "agent", "에이전트 보고 둘"),
     tm("ask:th-5:6", "a", T + 1200, "agent", "고르세요"),
     tm("umsg:th-5:0", "a", T - 2 * 86400, "user", "이틀 전"),
+    // the person, an agent and a guest on one row 4 s apart, inside
+    // MERGE_PX: one mark per writer kind, none hiding another
+    tm("umsg:th-6:1", "c", T + 1500, "user", "사람이 묻고"),
+    tm("tmsg:th-6:2", "c", T + 1504, "agent", "에이전트가 곧 답하고"),
+    tm("gmsg:th-6:3", "c", T + 1508, "guest", "손님도 거들고", { by: "c", owner: "d" }),
   ],
-  thread_titles: { "th-5": "작업 스레드" } };
+  thread_titles: { "th-5": "작업 스레드", "th-6": "가까운 스레드" } };
 
 // the daemon's shape_view (timeline/projection.py SHAPES): what a shaped
 // read leaves of the whole view
@@ -739,14 +746,28 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
         ["a", "agent", 2, ["tmsg:th-5:2", "tmsg:th-5:4"]],
         ["a", "user", 1, ["umsg:th-5:1"]],
         ["b", "guest", 1, ["gmsg:th-5:3"]],
+        ["c", "agent", 1, ["tmsg:th-6:2"]],
+        ["c", "guest", 1, ["gmsg:th-6:3"]],
+        ["c", "user", 1, ["umsg:th-6:1"]],
       ], `one mark per writer kind, the ask drawn as a wait only, the earlier day left out: ${JSON.stringify(marks)}`);
+      // c's three messages lie within MERGE_PX of each other and still make
+      // three marks, each its own shape (claunch-5cijd.32 review: the merge
+      // keys on the writer kind, not the row alone)
+      const near = await pg.evaluate(() => {
+        const ms = window.attnPath.st.model.marks.filter((mk) => mk.kind === "msg" && mk.session === "c");
+        return { span: Math.max(...ms.map((m) => m.x)) - Math.min(...ms.map((m) => m.x)), px: window.attnPath.MERGE_PX };
+      });
+      assert.ok(near.span < near.px, `c's messages are within MERGE_PX: ${JSON.stringify(near)}`);
+      const cDom = await pg.$$eval('g.mark.mk-msg[data-session="c"]', (gs) => gs.map((g) => [g.dataset.author, g.querySelector(".mk-msg").tagName, g.querySelector(".mk-n") ? g.querySelector(".mk-n").textContent : null]));
+      assert.deepEqual(cDom.sort(), [["agent", "rect", null], ["guest", "path", null], ["user", "circle", null]],
+        `a person, an agent and a guest close together are three marks, no ×N across kinds: ${JSON.stringify(cDom)}`);
       const dom = await pg.$$eval("g.mark.mk-msg", (gs) => gs.map((g) => {
         const sh = g.querySelector(".mk-msg");
         const cs = getComputedStyle(sh);
         return { session: g.dataset.session, author: g.dataset.author, tag: sh.tagName, fill: cs.fill, stroke: cs.stroke,
           n: g.querySelector(".mk-n")?.textContent || null };
       }));
-      const by = Object.fromEntries(dom.map((d) => [d.author, d]));
+      const by = Object.fromEntries(dom.filter((d) => d.session !== "c").map((d) => [d.author, d]));
       assert.deepEqual([by.user.tag, by.agent.tag, by.guest.tag], ["circle", "rect", "path"], "● □ ◇");
       assert.equal(by.agent.n, "×2", "the merged reports say ×2");
       assert.equal(by.guest.session, "b", "a guest's message is on the guest's row");
@@ -760,11 +781,11 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
         await pg.waitForSelector("#ap-tip");
         return pg.$eval("#ap-tip", (t) => ({ text: t.innerText, hrefs: [...t.querySelectorAll("a.tip-link")].map((a) => a.getAttribute("href")) }));
       };
-      const g = await tipOf('g.mark.mk-msg[data-author="guest"]');
+      const g = await tipOf('g.mark.mk-msg[data-author="guest"][data-session="b"]');
       assert.match(g.text, /b → a의 thread/, `the guest's tooltip names writer and owner: ${g.text}`);
       assert.match(g.text, /작업 스레드/); assert.match(g.text, /guest의 의견/);
       assert.ok(g.hrefs.some((h) => h.endsWith("#/s/a?pane=threads&item=th-5")), `the title leads to the owner's thread: ${g.hrefs}`);
-      const u = await tipOf('g.mark.mk-msg[data-author="user"]');
+      const u = await tipOf('g.mark.mk-msg[data-author="user"][data-session="a"]');
       assert.match(u.text, /사람 · a의 thread/); assert.match(u.text, /사람이 쓴 메시지/);
       const w = await pg.evaluate(() => {
         const m = window.attnPath.st.model.marks.find((mk) => mk.kind === "wait" && mk.key === "ask:th-5:6");
@@ -784,7 +805,7 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
       assert.deepEqual(lg, ["msg-user", "msg-agent", "msg-guest"], "the legend names the three marks");
       // ATTNPATH_SHOT=<dir>: the picture and a guest tooltip, for the record
       if (process.env.ATTNPATH_SHOT) {
-        await pg.focus('g.mark.mk-msg[data-author="guest"]');
+        await pg.focus('g.mark.mk-msg[data-author="guest"][data-session="b"]');
         await pg.waitForSelector("#ap-tip");
         await pg.screenshot({ path: path.join(process.env.ATTNPATH_SHOT, "attnpath-msgs.png"), fullPage: true });
       }
