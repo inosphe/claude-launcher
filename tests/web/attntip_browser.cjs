@@ -651,7 +651,7 @@ function over(fg, bg, o) {
     await tab.waitForFunction(() => location.hash === "#/s/s100-a", null, { timeout: HARNESS_TIMEOUT });
     const layT = await tab.evaluate(() => { const l = sessLayoutFor("s100-a"); return [l.split, l.pane]; });
     assert.ok(layT[0] && (layT[1] === "threads" || layT[1] === "both"), `the new tab opens s100-a with its threads pane: ${JSON.stringify(layT)}`);
-    assert.deepEqual(await tab.evaluate(() => globalThis.__asked || []), [["ThreadsPane", "s100-a", "th-abc"]], "the new tab's threads pane is asked for th-abc");
+    assert.deepEqual(await tab.evaluate(() => globalThis.__asked || []), [["ThreadsPane", "s100-a", "th-abc", ""]], "the new tab's threads pane is asked for th-abc");
     await tab.close();
     // an item the session does not have: the pane says so and puts no other item in its place
     // (s7341 th-3686b3 m-8282dc85); picking one from the list takes the note away
