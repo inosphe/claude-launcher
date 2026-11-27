@@ -102,6 +102,12 @@ const embedCards = [
    title: 'Source', at: '2026-11-27T09:00:00+00:00', excerpt: 'the original text'},
   {thread: remoteTid, id: 'm-00000002', status: 'remote', session: 's9', title: 'Elsewhere'},
   {thread: 'th-0000c3', id: 'm-00000003', status: 'missing'},
+  /* A plan item (claunch-8aw16.11): the card is the item, its head carries
+     kind and state, and its link is the session page's plan pane on it. An
+     item the plan no longer has keeps the link and shows the session only. */
+  {plan: {session: 's2', item: 'p-read'}, status: 'ok', session: 's2',
+   title: '기존 링크·포커스 경로 읽기', kind: 'step', state: 'doing', detail: 'app.js 파서'},
+  {plan: {session: 's3', item: 'n-gone'}, status: 'missing', session: 's3'},
 ];
 
 const ctx = vm.createContext({
@@ -150,9 +156,9 @@ const settle = async () => { for (let i = 0; i < 8; i++) await tick(); };
   pane.mount(host, 's1', {api: ctx.api});
   await settle();
   const cards = host.byClass('th-embed');
-  assert.strictEqual(cards.length, 3, `three cards are drawn (got ${cards.length})`);
+  assert.strictEqual(cards.length, 5, `five cards are drawn (got ${cards.length})`);
 
-  const [okCard, remoteCard, missingCard] = cards;
+  const [okCard, remoteCard, missingCard, planCard, planMissing] = cards;
   assert.ok(okCard.href.includes('/m-00000001'), `the ok card names its message (got ${okCard.href})`);
   assert.ok(okCard.textContent.includes('the original text'), 'the ok card shows the original text');
   assert.ok(okCard.textContent.includes('s1'), 'the ok card names the session');
@@ -165,6 +171,24 @@ const settle = async () => { for (let i = 0; i < 8; i++) await tick(); };
   assert.ok(missingCard.href.includes('/m-00000003'),
             `a card whose original is gone still links to its place (got ${missingCard.href})`);
   assert.ok(missingCard.textContent.includes('찾을 수 없습니다'), 'the missing card says the original is gone');
+
+  // A plan item's card (claunch-8aw16.11): the address of the session page's
+  // plan pane on that item, the item's own title, kind and state, and the
+  // detail the read resolved. Every card keeps a link (8aw16.10's rule).
+  assert.strictEqual(planCard.href,
+    '#/s/s2?pane=plan&item=p-read',
+    `the plan card names the plan pane on its item (got ${planCard.href})`);
+  assert.ok(planCard.textContent.includes('기존 링크·포커스 경로 읽기'), 'the plan card shows the item title');
+  assert.ok(planCard.textContent.includes('단계') && planCard.textContent.includes('진행 중'),
+            `the plan card shows kind and state (got ${planCard.textContent})`);
+  assert.ok(planCard.textContent.includes('app.js 파서'), 'the plan card shows the resolved detail');
+
+  assert.strictEqual(planMissing.href,
+    '#/s/s3?pane=plan&item=n-gone',
+    `a plan item the plan no longer has still links to the pane (got ${planMissing.href})`);
+  assert.ok(planMissing.textContent.includes('찾을 수 없습니다'),
+            'the missing plan card says the item is gone');
+  assert.ok(planMissing.textContent.includes('s3'), 'the missing plan card still names the session');
 
   // A plain click on a card of another session opens the floating window
   // (the 8aw16.7 rule), and the read for it goes out with that thread's id.

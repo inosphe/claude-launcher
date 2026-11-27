@@ -649,11 +649,22 @@ check("app.js names every module it instantiates",
 check("app.js hands the canvas its pane hook",
       /pane: \(kind, body, name, opts\) => mountPaneInstance\(/.test(app));
 for (const fn of ["openTalkFromRail", "qaNoticeOpen", "wrapupNoticeOpen", "threadNoticeOpen",
-                  "runGateOpenPlan"]) {
+                  "planNoticeOpen", "runGateOpenPlan"]) {
   const at = app.indexOf(`function ${fn}(`);
   const body = at >= 0 ? app.slice(at, at + 1500) : "";
   check(`${fn} goes to the canvas first`,
         /typeof canvasShowPane === "function" && canvasShowPane\(/.test(body), fn);
+}
+// A plan window's handle instance is the pane itself (mountPaneInstance
+// answers `{kind, inst}` for a plan), so the item is named through its own
+// focus(session, id) -- unlike a conversation window, whose inst hands out
+// its panes by name (claunch-8aw16.11). Asking the instance for a `.plan()`
+// pane finds nothing and drops the click back onto the session screen.
+{
+  const at = app.indexOf("function planNoticeOpen(");
+  const body = at >= 0 ? app.slice(at, at + 1500) : "";
+  check("planNoticeOpen focuses the canvas window's own plan instance",
+        /\.inst[\s\S]{0,80}?focus\(session, item\)/.test(body));
 }
 
 if (failures) {

@@ -631,44 +631,78 @@ def _quote(value) -> Optional[str]:
 THREAD_ID_RE = re.compile(r"th-[0-9a-f]{6,}")
 EMBED_MAX = 10
 
+#: A plan item reference (claunch-8aw16.11): ``plan:<session>/<item-id>``. The
+#: item id is the plan store's own (``p-read``, ``n-769536``, ...), so it is
+#: read as a plain token rather than the store's node grammar.
+PLAN_REF_RE = re.compile(r"([A-Za-z0-9_.\-]{1,80})/([A-Za-z0-9_.:\-]{1,120})")
+
 
 def _embeds(value) -> Optional[str]:
-    """The messages of other threads this message embeds (claunch-8aw16.10).
+    """The messages and plan items this message embeds (claunch-8aw16.10/11).
 
-    References only -- ``[{"thread": "th-…", "id": "m-…"}]`` -- because the
-    user chose a live reference over a snapshot: a read resolves the card
+    References only -- ``[{"thread": "th-…", "id": "m-…"}]`` for a message and
+    ``[{"plan": {"session": "…", "item": "…"}}]`` for a plan item -- because
+    the user chose a live reference over a snapshot: a read resolves the card
     from the original, so an edited or deleted message shows through instead
-    of leaving a stale copy. A reference is written ``m-xxxxxxxx`` (the
-    owning thread is looked up here when this store holds it) or
-    ``<th-id>/m-xxxxxxxx``. A bare ``m-xxxxxxxx`` this store does not hold is
-    reported missing on the read -- there is no thread id to ask about it. A
-    ``<th-id>/m-xxxxxxxx`` this store does not hold is resolved remotely when
-    the reader is a guest of that thread on another daemon (title and owner
-    session only), and reported missing otherwise."""
+    of leaving a stale copy, and a plan item shows its state as it stands now.
+
+    A message reference is written ``m-xxxxxxxx`` (the owning thread is looked
+    up here when this store holds it) or ``<th-id>/m-xxxxxxxx``. A bare
+    ``m-xxxxxxxx`` this store does not hold is reported missing on the read --
+    there is no thread id to ask about it. A ``<th-id>/m-xxxxxxxx`` this store
+    does not hold is resolved remotely when the reader is a guest of that
+    thread on another daemon (title and owner session only), and reported
+    missing otherwise.
+
+    A plan item reference is written ``plan:<session>/<item-id>``; the same
+    rules apply to it (live reference, 8aw16.10's decisions) -- the item is
+    read from the plan store on the read path, never copied here."""
     if value in (None, [], ()):
         return None
     if not isinstance(value, list):
-        raise ThreadError("embeds must be a list of message references")
+        raise ThreadError("embeds must be a list of message or plan references")
     if len(value) > EMBED_MAX:
         raise ThreadError(f"embeds holds at most {EMBED_MAX} references")
     out, seen = [], set()
     for raw in value:
+        if isinstance(raw, dict) and isinstance(raw.get("plan"), dict):  # plan item, object form
+            plan = raw["plan"]
+            sess = str(plan.get("session") or "").strip()
+            item = str(plan.get("item") or plan.get("id") or "").strip()
+            pair = PLAN_REF_RE.fullmatch(f"{sess}/{item}") if sess and item else None
+            if pair is None:
+                raise ThreadError(f"embed {raw!r} names no plan item: write plan:<session>/<item-id>")
+            if ("plan", sess, item) in seen:
+                continue
+            seen.add(("plan", sess, item))
+            out.append({"plan": {"session": pair.group(1), "item": pair.group(2)}})
+            continue
         if isinstance(raw, dict):
             tid = str(raw.get("thread") or "").strip()
             mid = str(raw.get("id") or "").strip()
         else:
             token = str(raw or "").strip()
+            if token.startswith("plan:"):
+                pair = PLAN_REF_RE.fullmatch(token[len("plan:"):])
+                if pair is None:
+                    raise ThreadError(f"embed {raw!r} names no plan item: write plan:<session>/<item-id>")
+                key = ("plan", pair.group(1), pair.group(2))
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append({"plan": {"session": pair.group(1), "item": pair.group(2)}})
+                continue
             tid, sep, mid = token.partition("/")
             if not sep:
                 tid, mid = "", token
             tid, mid = tid.strip(), mid.strip()
         if not _MID_RE.fullmatch(mid):
-            raise ThreadError(f"embed {raw!r} names no message: write m-xxxxxxxx or <th-id>/m-xxxxxxxx")
+            raise ThreadError(f"embed {raw!r} names no message: write m-xxxxxxxx, <th-id>/m-xxxxxxxx or plan:<session>/<item-id>")
         if tid and not THREAD_ID_RE.fullmatch(tid):
             raise ThreadError(f"embed {raw!r} names no thread: {tid!r}")
-        if mid in seen:
+        if ("msg", mid) in seen:
             continue
-        seen.add(mid)
+        seen.add(("msg", mid))
         out.append({"thread": tid, "id": mid})
     return json.dumps(out, ensure_ascii=False)
 

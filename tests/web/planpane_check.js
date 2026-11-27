@@ -42,6 +42,7 @@ class Element {
   remove() { if (this.parent) this.parent.children = this.parent.children.filter(c => c !== this); this.parent = null; }
   addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
   focus() { if (this.doc) this.doc.activeElement = this; }
+  scrollIntoView() { this.scrolled = (this.scrolled || 0) + 1; }
   blur() {
     if (this.doc && this.doc.activeElement === this) this.doc.activeElement = null;
     this.dispatch('focusout');
@@ -523,6 +524,49 @@ const posts = () => JSON.parse(JSON.stringify(calls.filter(c => c.method === 'PO
   assert(br3 > 0, 'the rejected reason\'s own line break survives');
   assert.strictEqual(rejected3[0].children[br3 + 1].textContent, 'and no rollback',
                      'the line after the break came out as its own text');
+
+  /* A plan item's link (claunch-8aw16.11): the address `#/s/<session>?pane=
+     plan&item=<id>` ends here, and the pane lands on that item -- the first
+     step's branch is lit and scrolled to, an item the plan does not have is
+     reported instead of silently ignored, and the request that arrives before
+     the pane is mounted waits for its own session. */
+  const hitClass = (n) => String(n.className || '').split(' ').includes('plan-item-hit');
+  // The harness emptied the plan earlier in this file (the "no plan" case):
+  // the focus test needs a plan of its own.
+  plan = {session: 's1', revision: 1, title: 'Focus X', goal: '', issue: null,
+          steps: [{id: 's1', kind: 'step', title: 'read code', detail: '', status: 'done', rev: 1, result: null, children: []}],
+          closure: [], summary: {steps: 1, done: 1, current: null, closable: true, waiting: 0, blockers: []}};
+  const hostF = new Element('div');
+  const paneF = ctx.PlanPane.create({});
+  paneF.mount(hostF, 's1', {request}); await settle();
+  const firstStep = all(hostF).find(n => n.tag === 'li'
+    && String(n.className || '').includes('plan-step')
+    && all(n).some(c => typeof c === 'object' && c.className === 'plan-id' && c.textContent === 's1'));
+  assert.ok(firstStep, 'the first step is drawn as a plan item named s1');
+  paneF.focus('s1', 's1'); await settle();
+  const lit = () => all(hostF).filter(hitClass);
+  assert.strictEqual(lit().length, 1, 'the landed item is lit');
+  assert.strictEqual(lit()[0].scrolled, 1, 'the item was scrolled to');
+  assert(all(lit()[0]).some(c => typeof c === 'object' && c.className === 'plan-id' && c.textContent === 's1'),
+         'the lit item is the one the link named');
+  runTimers();
+  assert.strictEqual(lit().length, 0, 'the light goes out on its own');
+
+  paneF.focus('s1', 'nope'); await settle();
+  assert(flatText(hostF).includes('계획에서 그 항목을 찾지 못했습니다: nope'),
+         'an item the plan does not have is said out loud');
+  assert.strictEqual(all(hostF).filter(hitClass).length, 0, 'and nothing is lit');
+  paneF.unmount();
+
+  // The request made before the mount waits for its session and lands on the
+  // first open of that pane -- the address is read before the screen mounts.
+  const host4 = new Element('div');
+  const other = ctx.PlanPane.create({});
+  other.focus('s1', 's1');
+  other.mount(host4, 's1', {request}); await settle();
+  const landed = all(host4).filter(hitClass);
+  assert.strictEqual(landed.length, 1, 'a request made before the mount lands on the first open');
+  other.unmount();
 
   console.log('ok');
 })().catch(error => { console.error(error); process.exit(1); });

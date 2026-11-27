@@ -35877,6 +35877,7 @@ function openSessionPane(session, pane, item, mid) {
   if (!session) return;
   if (pane === "qa" && item) qaNoticeOpen(session, item);
   else if (pane === "threads" && item) threadNoticeOpen(session, item, mid);
+  else if (pane === "plan" && item) planNoticeOpen(session, item);
   else if (ADDRESS_PANES.includes(pane)) openTalkFromRail(session, pane);
   else openSession(session);
 }
@@ -81100,6 +81101,36 @@ function threadNoticeOpen(session, tid, mid) {
       try {
         setSessLayout(session, {
           split: true, pane: lay.split && lay.pane === "qa" ? "both" : "threads",
+        });
+      } catch { /* storage off: the session still opens */ }
+    }
+  }
+  openSession(session);
+}
+
+/* A plan item's link (claunch-8aw16.11): `#/s/<session>?pane=plan&item=<id>`
+   opens the session with the plan pane on that item. Same shape as
+   threadNoticeOpen above -- the canvas window names itself, the page's own
+   pane gets the request before it mounts (PlanPane.focus holds it), and the
+   split layout is written so the pane is actually on screen. */
+function planNoticeOpen(session, item) {
+  const win = typeof canvasShowPane === "function" && canvasShowPane(session, "plan");
+  if (win) {
+    // A plan window's handle instance IS the pane (mountPaneInstance returns
+    // `{kind, inst}` for a plan, unlike a conversation window whose inst
+    // hands out its panes by name), and its focus takes (session, id).
+    const pane = win.handle && win.handle.inst;
+    if (pane && typeof pane.focus === "function") { pane.focus(session, item); return; }
+  }
+  globalThis.PlanPane?.focus(session, item);
+  const floating = typeof frontFloatPane === "function"
+    && frontFloatPane(session, "plan");
+  if (!floating) {
+    const lay = sessLayoutFor(session);
+    if (!(lay.split && talkShows(lay.pane, "plan"))) {
+      try {
+        setSessLayout(session, {
+          split: true, pane: lay.split && lay.pane === "qa" ? "both" : "plan",
         });
       } catch { /* storage off: the session still opens */ }
     }
