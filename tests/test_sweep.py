@@ -40,6 +40,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -1513,21 +1514,42 @@ def test_a_run_with_no_counts_is_still_recorded_when_nothing_stands(repo, receip
     assert not (sweep.receipts_dir(repo, receipts) / f"{tip}.invalid.json").exists()
 
 
-def test_one_broken_run_replaces_another(repo, receipts):
+class _SweepClock(datetime):
+    """``sweep.datetime`` with ``now()`` set by the test."""
+
+    at: datetime
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.at
+
+
+def test_one_broken_run_replaces_another(repo, receipts, monkeypatch):
     """What is protected is a verdict, and an empty receipt is not one.
 
     Two runs that both died leave one file, the newer -- otherwise the
     directory collects a copy per attempt and the rule stops being about
     verdicts at all.
+
+    Each run's clock is handed in: the two runs are milliseconds apart and
+    this machine's wall clock steps back by up to 0.611 s, which once filed
+    the second receipt 0.44 s before the first (claunch-qssp0).
     """
+    monkeypatch.setattr(sweep, "datetime", _SweepClock)
+    one = datetime(2026, 11, 27, 0, 0, 0, tzinfo=timezone.utc)
+    two = one + timedelta(seconds=1)
+
+    _SweepClock.at = one
     assert _run(repo, receipts, "--command", NEVER_STARTED) == 1
     tip = _git(repo, "rev-parse", "HEAD").strip()
     first = json.loads(sweep.receipt_path(repo, tip, receipts).read_text("utf-8"))
 
+    _SweepClock.at = two
     assert _run(repo, receipts, "--command", NEVER_STARTED) == 1
     second = json.loads(sweep.receipt_path(repo, tip, receipts).read_text("utf-8"))
 
-    assert second["started_at"] > first["started_at"]
+    assert first["started_at"] == one.isoformat()
+    assert second["started_at"] == two.isoformat()
     assert not (sweep.receipts_dir(repo, receipts) / f"{tip}.invalid.json").exists()
 
 
