@@ -233,6 +233,62 @@ def test_keep_restart_adopts_the_running_session(host, tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.skipif(not Path("/proc/self/environ").exists(), reason="reads procfs")
+def test_an_adopted_session_initializes_on_the_http_mcp_route(host, tmp_path, monkeypatch):
+    """A session taken over from the PTY host has no spawn on this daemon, so
+    its HTTP MCP caller context is read back from the process
+    (claunch-2tt2r.2 review, s7435-x-3): ``initialize`` answers 200 as that
+    session, with the env it was spawned with, instead of 403."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher import mcp_forward, mcp_rpc
+    from claude_launcher.daemon import mcp_endpoint, mcp_transport
+
+    _register()
+
+    async def run():
+        mgr = _manager()
+        s = mgr.create(SessionDef(name="a1", harness="ph", cwd=str(tmp_path)))
+        await _wait_screen(s, "READY")
+        spawned = dict(s.launch_env)
+        await _settle(s)
+        await mgr.shutdown_all(mode="keep")
+        host.close()
+
+        _reconnect(monkeypatch)
+        mgr2 = _manager()
+        assert mgr2.restore_all() == []
+        assert mgr2.adopted == ["a1"]
+        s2 = mgr2.get("a1")
+        assert s2.launch_env is not None and s2.launch_env["CLAUNCH_SESSION"] == "a1"
+        assert s2.launch_env == spawned
+        assert s2.launch_cwd == str(tmp_path) == s.launch_cwd
+
+        server = mcp_rpc.Server(
+            name="t", tools=(), dispatch=lambda n, a: None, errors=(),
+            instructions="x", instructions_for=lambda: "x")
+        endpoint = mcp_endpoint.Endpoint(
+            "k", server=lambda: server, workers=2,
+            session_source=mcp_transport.session_source(mgr2))
+        app = web.Application()
+        app["token"] = "k"
+        mcp_endpoint.install(app, endpoint)
+        headers = {mcp_endpoint.SESSION_HEADER: "a1",
+                   "Authorization": f"Bearer {mcp_forward.session_token('k', 'a1')}",
+                   "Accept": "application/json, text/event-stream"}
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post("/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"}})
+            assert resp.status == 200, await resp.text()
+            assert resp.headers[mcp_endpoint.MCP_SESSION_HEADER]
+        assert endpoint.caller("a1", "").env == spawned
+        await mgr2.shutdown_all(mode="stop")
+
+    asyncio.run(run())
+
+
 def test_the_boot_adopts_with_the_screen_built_off_the_loop(host, tmp_path, monkeypatch):
     """The boot's restore (restore_all_async) builds the adopted screen on a
     worker thread (claunch-opirg); what the session shows and accepts after

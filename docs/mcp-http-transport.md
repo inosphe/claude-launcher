@@ -59,6 +59,11 @@ Claude Code는 `url`과 `headers`의 `${VAR}`를 자기 환경변수로 펼친�
   (`mcp_forward` 모듈 문서와 같은 한계).
 - 호출의 세션·환경·cwd: 요청이 보내지 않는다. 데몬이 그 세션을 띄울 때 쓴 환경과
   cwd(`manager`가 `session.launch_env`·`launch_cwd`로 기록)로 실행한다.
+  PTY host가 재기동을 넘겨 데몬이 넘겨받은 세션(`manager._adopt_begin`)은 스폰을
+  거치지 않으므로, 데몬이 그 프로세스의 `/proc/<pid>/environ`을 읽어 `launch_env`로
+  쓴다(`mcp_transport.adopted_env`). 그 env의 `CLAUNCH_SESSION`이 세션 이름과 같을
+  때만 쓰고, env를 디스크에 쓰지 않는다. cwd는 세션 정의의 `cwd`(`sdef.cwd`)다 —
+  스폰도 같은 값을 쓴다(`harness.build_command`가 `sdef.cwd`를 돌려준다).
 
 ## MCP 세션의 만료 (결정 d-expiry)
 
@@ -93,6 +98,14 @@ claunch-397do.1의 `down` 시나리오 실측이다.
 2. 데몬이 다시 뜬 뒤 첫 호출은 이전 데몬이 발급한 `Mcp-Session-Id`를 싣고 오므로
    404를 받는다. Claude Code는 다시 `initialize`하고 같은 호출을 이어서 성공한다
    (실측 0.09 s).
+   PTY host가 넘긴 세션도 같다. 새 데몬이 그 세션의 env를 프로세스에서 다시 읽으므로
+   (위 「호출의 세션·환경·cwd」) 재초기화가 403 없이 200으로 끝난다
+   (`tests/test_ptyhost_adopt.py::test_an_adopted_session_initializes_on_the_http_mcp_route`).
+   **한계:** procfs가 없는 플랫폼(macOS)이나 `/proc/<pid>/environ`을 읽지 못한 경우,
+   또는 읽은 env의 `CLAUNCH_SESSION`이 그 세션이 아니면 데몬은 그 세션의 env를 갖지
+   못한다. 그 세션의 `initialize`는 404 뒤에 403으로 끝나고 Claude Code는 403을 다시
+   시도하지 않으므로, 세션이 다시 뜰 때까지 claunch 도구를 쓸 수 없다. 데몬 로그에
+   `no launch env for adopted session` 줄이 남는다.
 3. 새 데몬은 MCP 세션 표를 메모리에만 두므로 재기동 뒤에는 표가 비어 있다. 버려진
    MCP 세션은 위의 만료 규칙이 정리한다.
 

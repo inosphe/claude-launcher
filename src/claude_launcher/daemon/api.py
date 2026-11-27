@@ -1025,18 +1025,9 @@ def build_app(
     # snapshots, connections and MCP sessions go when it exits.
     from . import mcp_endpoint
 
-    def _mcp_session_source(name):
-        # The env and cwd the daemon spawned the session with (manager records
-        # them at launch): the HTTP transport's caller context
-        # (claunch-2tt2r.2). A session this daemon did not launch has none.
-        try:
-            sess = manager.get(name)
-        except Exception:  # noqa: BLE001 -- ManagerError: not ours
-            return None
-        env = getattr(sess, "launch_env", None)
-        if env is None:
-            return None
-        return env, getattr(sess, "launch_cwd", None) or getattr(sess.sdef, "cwd", "") or ""
+    from . import mcp_transport
+
+    _mcp_session_source = mcp_transport.session_source(manager)
 
     def _mcp_initialized(name):
         try:

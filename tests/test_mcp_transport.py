@@ -231,3 +231,45 @@ def test_await_daemon_restart_says_at_once_that_an_http_call_ends_with_the_daemo
         rc.set_mode(rc.PROCESS)
     assert answer["supported"] is False and answer["restarted"] is False
     assert "HTTP" in answer["reason"]
+
+
+# ------------------------------------------- an adopted session's env (review)
+def _proc(tmp_path, pid, env):
+    d = tmp_path / "proc" / str(pid)
+    d.mkdir(parents=True)
+    (d / "environ").write_bytes(b"".join(f"{k}={v}".encode() + b"\0" for k, v in env.items()))
+    return tmp_path / "proc"
+
+
+def test_an_adopted_process_env_is_read_back_when_it_is_that_session(tmp_path):
+    root = _proc(tmp_path, 4242, {"CLAUNCH_SESSION": "a1", "MARK": "x=y"})
+    assert mcp_transport.adopted_env(4242, "a1", proc_root=root) == {
+        "CLAUNCH_SESSION": "a1", "MARK": "x=y"}
+
+
+def test_a_process_of_another_session_or_no_process_gives_no_env(tmp_path):
+    root = _proc(tmp_path, 4242, {"CLAUNCH_SESSION": "other"})
+    assert mcp_transport.adopted_env(4242, "a1", proc_root=root) is None
+    assert mcp_transport.adopted_env(4243, "a1", proc_root=root) is None
+    assert mcp_transport.adopted_env(None, "a1", proc_root=root) is None
+    assert mcp_transport.adopted_env("x", "a1", proc_root=root) is None
+    assert mcp_transport.adopted_env(0, "a1", proc_root=root) is None
+
+
+def test_the_session_source_answers_from_launch_env_or_none():
+    class _S:
+        def __init__(self, env):
+            self.launch_env = env
+            self.launch_cwd = None
+            self.sdef = type("D", (), {"cwd": "/w"})()
+
+    class _M:
+        sessions = {"a": _S({"CLAUNCH_SESSION": "a"}), "b": _S(None)}
+
+        def get(self, name):
+            return self.sessions[name]
+
+    source = mcp_transport.session_source(_M())
+    assert source("a") == ({"CLAUNCH_SESSION": "a"}, "/w")
+    assert source("b") is None
+    assert source("missing") is None

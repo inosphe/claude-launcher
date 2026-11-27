@@ -129,3 +129,67 @@ def align(sdef) -> List[str]:
         log.info("session %s: claunch MCP entry set to %s in %s", getattr(sdef, "name", "?"),
                  install.configured_transport(), ", ".join(written))
     return written
+
+
+#: Where :func:`adopted_env` reads a process's environment (Linux procfs).
+PROC_ROOT = Path("/proc")
+
+
+def adopted_env(pid: object, session: str, *, proc_root: Optional[Path] = None) -> Optional[dict]:
+    """The env a session the daemon adopted was spawned with, or None.
+
+    A session the PTY host kept across a daemon restart is taken over
+    without a spawn (``manager._adopt_begin``), so the daemon never built
+    its env and has no ``launch_env`` for the HTTP transport's caller
+    context: every ``/mcp`` request from it would be refused with 403. The
+    PTY host runs the harness as the direct child it spawned, so the
+    process's own initial environment is that env; it is read from
+    ``/proc/<pid>/environ`` (procfs, kept in memory, never written).
+
+    It is accepted only when its ``CLAUNCH_SESSION`` is ``session``: a
+    recycled pid, or a process that is not this session's, gives None. No
+    procfs (macOS) or no permission gives None too, and that session keeps
+    the 403 until it is relaunched -- docs/mcp-http-transport.md.
+    """
+    try:
+        number = int(pid)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if number <= 0:
+        return None
+    root = Path(proc_root) if proc_root is not None else PROC_ROOT
+    try:
+        raw = (root / str(number) / "environ").read_bytes()
+    except OSError:
+        return None
+    env = {}
+    for item in raw.split(b"\0"):
+        if not item or b"=" not in item:
+            continue
+        key, _, value = item.partition(b"=")
+        env[key.decode("utf-8", "surrogateescape")] = value.decode("utf-8", "surrogateescape")
+    if env.get("CLAUNCH_SESSION") != session:
+        return None
+    return env
+
+
+def session_source(manager):
+    """``Endpoint.session_source`` over ``manager``: ``(env, cwd)`` or None.
+
+    The env and cwd the daemon spawned the session with (``_prepare_launch``
+    records them) or read back from the process it adopted
+    (:func:`adopted_env`): the HTTP transport's caller context
+    (claunch-2tt2r.2). A session this daemon has no env for gives None and
+    its ``/mcp`` requests are refused with 403.
+    """
+    def source(name):
+        try:
+            sess = manager.get(name)
+        except Exception:  # noqa: BLE001 -- ManagerError: not ours
+            return None
+        env = getattr(sess, "launch_env", None)
+        if env is None:
+            return None
+        return env, getattr(sess, "launch_cwd", None) or getattr(sess.sdef, "cwd", "") or ""
+
+    return source

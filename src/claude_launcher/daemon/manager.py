@@ -5195,6 +5195,17 @@ class SessionManager:
         handle, replay, reply = host.attach(sid, name=sdef.name, from_seq=from_seq)
         if clock is not None:
             clock["attach"] += _perf_counter() - t0
+        # No spawn here, so no env was built: the HTTP MCP transport's caller
+        # context is read back from the adopted process (claunch-2tt2r.2).
+        from . import mcp_transport
+
+        session.launch_env = mcp_transport.adopted_env(reply.get("pid"), sdef.name)
+        # The cwd a spawn uses is the definition's (harness.build_command
+        # returns ``sdef.cwd``), so the adopted process started there too.
+        session.launch_cwd = sdef.cwd
+        if session.launch_env is None:
+            log.info("no launch env for adopted session %r; its /mcp calls are "
+                     "refused until it is relaunched", sdef.name)
         # The loop runs while the screen is built: a persist keeps the host
         # session, and a kill, pause or hold is owed to the attach.
         session.adopting = dict(rec)
