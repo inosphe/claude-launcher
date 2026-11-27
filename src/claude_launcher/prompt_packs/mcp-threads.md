@@ -82,6 +82,15 @@ question is genuinely a different one. An ask that carries a run gate cannot
 be withdrawn here: the question is the run's, so answer it in the thread or
 in the run panel.
 
+You may call off your own ask too, once it no longer needs an answer — you
+got the answer another way, the work was reassigned, the situation changed:
+`thread_ask_withdraw` with the ask's message id and a `reason`. The user
+reads the reason on the card in place of the question, which shows it was
+withdrawn by you; its nudges stop and no notice is raised. Do it the moment
+the question stops mattering rather than leaving it to be answered or
+withdrawn by the user. An answered ask, a gate ask and another session's
+ask are refused. (QA questions have their own: `qa_close` with a note.)
+
 ### A cflow run's gate, answered from the thread
 
 When your cflow run waits on the person — an open ask, or a `chooser: user`

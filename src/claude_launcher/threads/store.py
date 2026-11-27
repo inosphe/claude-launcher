@@ -2490,28 +2490,39 @@ class ThreadStore:
 
     def withdraw(self, actor: str, tid: str, seq: int, *, kind: str = "cancel", text=None) -> dict:
         """Call off the agent's ask ``seq`` of thread ``tid`` without answering
-        it. Only the user withdraws (the same hand that answers), and only an
-        ask still waiting: an answered ask is a record the session acted on,
-        so withdrawing it is a conflict, not a rewrite.
+        it, and only an ask still waiting: an answered ask is a record the
+        session acted on, so withdrawing it is a conflict, not a rewrite.
+
+        Two hands may withdraw (claunch-8aw16.14): the user, who would have
+        answered it, and the session that asked it -- the thread's owner --
+        once the question stopped mattering (it got its answer elsewhere, the
+        work was reassigned). Any other session is refused, guests included.
 
         ``kind`` is one of :data:`WITHDRAW_KINDS`. ``cancel`` drops the
         question; ``rediscuss`` drops it and tells the asking session to
         rework it with the user, which takes the note saying why (the QA
-        pane's fixed rediscuss choice, qa/store.py). The record lives under
-        ``data["withdrawal"]`` beside the absent ``answer``, so every reader
-        that asks "is this ask still waiting" keeps one answer.
+        pane's fixed rediscuss choice, qa/store.py). The asking session only
+        cancels, and always says why: the note is what the user reads in
+        place of the question. The record lives under ``data["withdrawal"]``
+        beside the absent ``answer`` -- ``by`` names which hand it was
+        (``user`` or ``agent``) -- so every reader that asks "is this ask
+        still waiting" keeps one answer.
 
         Agreeing on the same kind again is idempotent; a different kind is a
         conflict. A gate entry cannot be withdrawn: the question is the run's,
         and calling it off here would leave the run waiting with no card to
         answer it on."""
-        if actor != USER:
-            raise Forbidden("only the user withdraws an ask; the asking session waits for them")
         if kind not in WITHDRAW_KINDS:
             raise ThreadError("kind is one of " + ", ".join(WITHDRAW_KINDS))
-        note = _text(text, "text", MAX_BODY, required=(kind == "rediscuss"))
+        by = USER if actor == USER else AGENT
+        if by == AGENT and kind != "cancel":
+            raise ThreadError("the asking session only cancels its ask; rediscuss is the user's")
+        note = _text(text, "text", MAX_BODY, required=(kind == "rediscuss" or by == AGENT))
         with self._write() as db:
             row = self._row(db, tid)
+            if by == AGENT and row["session"] != actor:
+                raise Forbidden(f"thread {row['id']} belongs to session {row['session']}; only it "
+                                "(or the user) withdraws its asks")
             self._may(row, actor)
             r = db.execute("SELECT * FROM messages WHERE seq = ? AND thread = ?", (int(seq), tid)).fetchone()
             if r is None or r["kind"] != "ask" or r["author"] != AGENT:
@@ -2527,7 +2538,7 @@ class ThreadStore:
                 if old.get("kind") != kind:
                     raise Conflict("ask already withdrawn")
                 return _message(r)
-            data["withdrawal"] = {"kind": kind, "text": note or None, "at": _now()}
+            data["withdrawal"] = {"kind": kind, "text": note or None, "at": _now(), "by": by}
             db.execute("UPDATE messages SET data = ? WHERE seq = ?", (_data(data), int(seq)))
             db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_now(), tid))
             return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())

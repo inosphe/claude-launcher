@@ -1200,7 +1200,7 @@ def test_the_user_withdraws_an_ask_and_the_session_is_told(tmp_path):
         ask = await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "이대로 갈까요?"})
         seq = ask["message"]["seq"]
 
-        await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw", {"session": "s1"}, status=403)
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw", {"session": "s9", "text": "x"}, status=403)
         await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw", {"kind": "rediscuss"}, status=400)
         await req("POST", f"/api/threads/{tid}/asks/{seq}/withdraw", {"kind": "nope"}, status=400)
 
@@ -1225,6 +1225,38 @@ def test_the_user_withdraws_an_ask_and_the_session_is_told(tmp_path):
         assert read["messages"][-2]["data"]["withdrawal"]["kind"] == "rediscuss"
         assert read["messages"][-2]["data"]["answer"] is None
     run(tmp_path, scenario)
+
+
+def test_the_asking_session_withdraws_its_ask_quietly(tmp_path):
+    """claunch-8aw16.14: the session that asked calls its ask off with a
+    reason, naming the entry by its message id (the only name the MCP tools
+    hand out). The withdrawal says it was the agent's; nothing is typed back
+    into the session and no notice is queued (the user's decision
+    d-notify: quiet). Another session, a missing reason and an unknown id
+    are refused."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Landing"}))["thread"]["id"]
+        ask = await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "이대로 갈까요?"})
+        mid, seq = ask["message"]["id"], ask["message"]["seq"]
+        before = len(mgr.sessions["s1"].delivered)
+
+        await req("POST", f"/api/threads/{tid}/asks/{mid}/withdraw", {"session": "s1"}, status=400)
+        await req("POST", f"/api/threads/{tid}/asks/{mid}/withdraw",
+                  {"session": "s2", "text": "x"}, status=403)
+        await req("POST", f"/api/threads/{tid}/asks/m-00000000/withdraw",
+                  {"session": "s1", "text": "x"}, status=404)
+
+        out = await req("POST", f"/api/threads/{tid}/asks/{mid}/withdraw",
+                        {"session": "s1", "kind": "cancel", "text": "다른 경로로 답을 얻음"})
+        wd = out["message"]["data"]["withdrawal"]
+        assert (wd["kind"], wd["text"], wd["by"]) == ("cancel", "다른 경로로 답을 얻음", "agent")
+        assert "delivered" not in out
+        assert len(mgr.sessions["s1"].delivered) == before        # not typed back to the asker
+
+        await req("POST", f"/api/threads/{tid}/asks/{seq}/answer", {"decision": "approve"}, status=409)
+        read = await req("GET", f"/api/threads/{tid}")
+        assert read["messages"][-1]["data"]["withdrawal"]["by"] == "agent"
+    run(tmp_path, scenario, names=("s1", "s2"))
 
 
 def test_the_user_stops_an_asks_nudges(tmp_path):

@@ -10,7 +10,7 @@ user and a session, held in the session's threads pane.
   POST /api/threads/{id}/messages                post    {session?, text, ask_qa?}
   POST /api/threads/{id}/asks                    ask     {session, text, type?, choices? | gate, cwd?, scope?} (thread_ask)
   POST /api/threads/{id}/asks/{seq}/answer       answer  {decision?, text?} — the user answers
-  POST /api/threads/{id}/asks/{seq}/withdraw     withdraw {kind?, text?} — the user calls it off (thread_ask 취소/재논의)
+  POST /api/threads/{id}/asks/{seq}/withdraw     withdraw {kind?, text?, session?} — the user calls it off (thread_ask 취소/재논의), or the asking session cancels it with a reason
   POST /api/threads/{id}/close                   close   {session?}
   POST /api/threads/{id}/reopen                  reopen  {session?}
   POST /api/threads/{id}/title                   rename  {session?, title}
@@ -1707,27 +1707,39 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         into the owning session as one thread block, so the session stops
         waiting on a question nobody will answer. A gate entry is refused:
         the question is the run's, and only the run panel or its card can
-        settle it."""
+        settle it.
+
+        The session that asked may withdraw it too (claunch-8aw16.14, the
+        ``thread_ask_withdraw`` tool), with the reason it no longer matters;
+        the store refuses any other session. That withdrawal is quiet (the
+        user's decision d-notify): nothing is typed into the session, which
+        did it itself, and no notice is raised -- the card turns into a
+        withdrawn one and the nudges stop. ``seq`` may be the entry's
+        message id (``m-xxxxxxxx``), the only name the MCP tools hand out."""
         body = await body_of(request)
         actor = actor_of(body)
         tid, seq = request.match_info["id"], request.match_info["seq"]
         err = await asyncio.to_thread(operator_thread, tid)
         if err:
             return err
-        if actor != thread_store.USER:
-            return web.json_response({"error": "only the user withdraws an ask"}, status=403)
+        if str(seq).startswith("m-"):
+            entry = await asyncio.to_thread(threads.by_mid, tid, seq)
+            if entry is None:
+                return web.json_response({"error": f"thread {tid} has no ask {seq}"}, status=404)
+            seq = entry.get("seq")
         try:
             seq = int(seq)
         except (TypeError, ValueError):
-            return web.json_response({"error": "seq must be an integer"}, status=400)
+            return web.json_response({"error": "seq must be an integer or a message id"}, status=400)
         msg, err = await call(threads.withdraw, actor, tid, seq,
                               kind=body.get("kind") or "cancel", text=body.get("text"))
         if err:
             return err
         res = {"message": msg}
         t = await asyncio.to_thread(threads.get, tid)
-        tell(res, t["session"], ask_withdrawn_text(t, msg),
-             notice=notice_id(t, msg, kind="w"), thread=tid)
+        if actor == thread_store.USER:
+            tell(res, t["session"], ask_withdrawn_text(t, msg),
+                 notice=notice_id(t, msg, kind="w"), thread=tid)
         await asyncio.to_thread(link, [t], t["session"])
         return web.json_response(res)
 

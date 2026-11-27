@@ -98,6 +98,9 @@ def test_t4_settled_and_closed_asks_are_not_nudged(st, tmp_path, monkeypatch):
     withdrawn = _ask(st, tid)
     st.answer(S.USER, tid, answered["seq"], text="응")
     st.withdraw(S.USER, tid, withdrawn["seq"], kind="cancel")
+    # claunch-8aw16.14: the asking session's own withdrawal stops it the same way
+    called_off = _ask(st, tid)
+    st.withdraw("s1", tid, called_off["seq"], kind="cancel", text="다른 경로로 답을 얻음")
     assert st.due_asks(START + 24 * 3600) == []
 
     # A gate entry whose run cannot be READ is not closed: 8aw16.1's rule
