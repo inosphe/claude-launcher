@@ -144,8 +144,15 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 - 필드: `{threshold_seconds, checked, functions, unseen, base_commit, tests: [{nodeid,
   seconds, change, base_seconds}]}`. `checked`는 보고에 있는 대상 케이스 수, `functions`는
   변경이 닿은 테스트 함수 수, `unseen`은 그중 이 실행의 보고에 케이스가 없는 함수
-  (sampling 표본 밖, deselect, 선택 밖)다. `tests`가 비어도 `unseen`의 함수는 시간을
-  재지 않았으므로, 판정이 필요하면 그 함수를 따로 돌려 잰다. junit 보고가 없거나 merge
+  (sampling 표본 밖, deselect, 선택 밖)다. skip·xfail 케이스는 시간을 재지 않은 것으로
+  센다. `unseen_cases`는 sampling 1차 실행에서 표본을 뽑은 수집 node id 가운데 변경이
+  닿았는데 보고에 없는 케이스 목록이다(parametrize 케이스 일부만 표본에 든 함수는
+  `unseen`에 없고 여기에 있다). sampling 1차가 아닌 실행에서는 `null`이다. `tests`가
+  비어도 `unseen`·`unseen_cases`의 테스트는 시간을 재지 않았으므로, 판정이 필요하면 그
+  테스트를 따로 돌려 잰다.
+- sampling 1차가 red이면 최종 영수증(2차)의 `slow_new_tests`는 2차가 돈 모듈의 junit만
+  본다. 1차에서 표시된 테스트가 2차 모듈 밖이면 최종 영수증에는 `unseen`으로만 남고,
+  표시는 옆에 보존된 1차 영수증에 있다. junit 보고가 없거나 merge
   base를 구하지 못하면 `null`(모름)이고 `tests: []`와 다르다.
 - **표시된 테스트가 있으면 워커는 이슈 코멘트에 테스트마다 근거를 적는다**: 실제
   프로세스(git, bd, 데몬, node 등)가 필요한 이유, 대기·sleep이 있으면 그 시간의 근거,
@@ -154,6 +161,8 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 - 같은 테스트의 시간은 머신 부하에 따라 바뀐다(스윕 두 번의 1 s 이상 테스트 524건에서
   max/min 비 p90 3.18). 기준 근처의 표시는 실행마다 달라질 수 있으므로, 근거를 적을 때
   `--durations`나 단독 실행 값을 함께 적는다.
+
+### red 실행의 base 비교는 실패한 id만 base에서 돌린다
 
 
 - 표적 실행이 red이면 게이트는 merge base의 detached worktree에서 **이 실행이 실패한

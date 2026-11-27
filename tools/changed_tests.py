@@ -2857,9 +2857,13 @@ def touched_tests(repo: Path, merge_base: str) -> Dict[str, Dict[str, str]]:
 
 
 def junit_cases(root) -> Dict[str, float]:
-    """``{node id: seconds}`` from a parsed junit (xunit1) report."""
+    """``{node id: seconds}`` from a parsed junit (xunit1) report. A skipped
+    case (``<skipped>``, which xfail also writes) is left out: it timed
+    nothing, so it must not count as a changed test this run measured."""
     cases: Dict[str, float] = {}
     for case in root.iter("testcase"):
+        if case.find("skipped") is not None:
+            continue
         file = (case.get("file") or "").replace("\\", "/")
         if not file.endswith(".py"):
             continue
@@ -2923,6 +2927,7 @@ def slow_new_tests(
     base: str,
     threshold: float,
     override: Optional[Path] = None,
+    collected: Optional[List[str]] = None,
 ) -> Optional[dict]:
     """The receipt's ``slow_new_tests``: which tests this change added or
     edited ran longer than ``threshold`` seconds in this run's junit report.
@@ -2930,7 +2935,12 @@ def slow_new_tests(
     ``None`` when there is no readable report or no merge base: unknown, not
     "none were slow". ``checked`` counts the changed tests' cases the report
     holds; ``functions`` counts the touched test functions and ``unseen``
-    names those with no case in the report. ``base_commit`` is the sweep the base times came from, or None when
+    names those with no case in the report. ``collected`` is the node ids a
+    sampled pass sampled from; with it, ``unseen_cases`` names each touched
+    case among them the report has no time for (a parametrize case left out
+    of the sample is one), and without it ``unseen_cases`` is None -- the run
+    was not sampled, so no list of the cases it skipped exists here.
+    ``base_commit`` is the sweep the base times came from, or None when
     no edited test needed one or none was found."""
     if junit is None:
         return None
@@ -2972,8 +2982,16 @@ def slow_new_tests(
     # ``tests`` is read against what this run did not time.
     touched = {(m, q) for m, names in changed.items() for q in names}
     unseen = sorted(f"{m}::{q}" for m, q in touched - seen)
+    unseen_cases = None
+    if collected is not None:
+        unseen_cases = sorted(
+            n for n in set(collected)
+            if n not in cases
+            and _function_key(n)[1] in changed.get(_function_key(n)[0], {})
+        )
     return {"threshold_seconds": threshold, "checked": checked,
             "functions": len(touched), "unseen": unseen,
+            "unseen_cases": unseen_cases,
             "base_commit": base_commit, "tests": hits}
 
 
@@ -3019,11 +3037,14 @@ def run_and_record(
     output_lines: Optional[List[str]] = None,
     verdict_of: Optional[Callable[[], Optional[dict]]] = None,
     slow_seconds: Optional[float] = None,
+    slow_collected: Optional[List[str]] = None,
 ) -> int:
     """Run the selection, and leave a receipt whatever the outcome.
 
     ``slow_seconds`` is the per-test threshold of ``slow_new_tests``
     (claunch-dy7ze); ``None`` reads :func:`slow_test_threshold`.
+    ``slow_collected`` is a sampled pass's collected node ids
+    (``slow_new_tests``' ``collected``).
 
     ``verdict_of`` is the grant's :meth:`WindowGrant.verdict`. A person who
     judged the run from the window (claunch-az237.8) ended pytest; the exit
@@ -3101,6 +3122,7 @@ def run_and_record(
             slow = slow_new_tests(
                 repo, junit, base,
                 slow_test_threshold(slow_seconds, environment), override,
+                collected=slow_collected,
             )
         except Exception as exc:            # display only: never the verdict
             print(f"WARNING: slow_new_tests not computed: {exc!r}", file=sys.stderr)
@@ -3548,7 +3570,7 @@ def run_sampled(
         print(f"$ {' '.join(cmd1)}", flush=True)
         code1 = run_and_record(
             repo, files, cmd1, measured, base, receipts,
-            slow_seconds=slow_seconds,
+            slow_seconds=slow_seconds, slow_collected=nodeids,
             environment=environment, window=grant.receipt(), deselect=deselect,
             verdict_of=grant.verdict,
             included=included, known_failures=known_failures,

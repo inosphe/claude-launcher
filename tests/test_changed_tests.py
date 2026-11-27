@@ -3921,11 +3921,12 @@ def test_the_receipt_names_each_skipped_node_and_its_reason(repo, tmp_path, monk
     assert receipt["command"] == cmd, "the junit request rides in the environment"
     assert receipt["counts"] == {"passed": 1, "skipped": 2}
     assert str(basetemp) not in json.dumps(receipt["skips"])
-    # The module is new (untracked), so all three cases are checked against
-    # the default threshold, and none of them is anywhere near it.
+    # The module is new (untracked). Its two skipped cases timed nothing, so
+    # only test_ok is checked, and test_harness is unseen.
     assert receipt["slow_new_tests"] == {
-        "threshold_seconds": changed_tests.SLOW_TEST_SECONDS, "checked": 3,
-        "functions": 2, "unseen": [], "base_commit": None, "tests": [],
+        "threshold_seconds": changed_tests.SLOW_TEST_SECONDS, "checked": 1,
+        "functions": 2, "unseen": ["tests/test_skip.py::test_harness"],
+        "unseen_cases": None, "base_commit": None, "tests": [],
     }
 
 

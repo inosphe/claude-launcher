@@ -28,17 +28,22 @@ def _load():
 ct = _load()
 
 
-def _junit(cases) -> str:
-    """An xunit1 report: ``cases`` is ``[(file, classname, name, seconds)]``."""
+def _junit(cases, skipped=()) -> str:
+    """An xunit1 report: ``cases`` is ``[(file, classname, name, seconds)]``;
+    ``skipped`` the same shape, written with a ``<skipped>`` child."""
     rows = "".join(
         f'<testcase classname="{c}" name="{n}" file="{f}" line="1" time="{t}"/>'
         for f, c, n, t in cases
+    ) + "".join(
+        f'<testcase classname="{c}" name="{n}" file="{f}" line="1" time="{t}">'
+        f'<skipped message="x"/></testcase>'
+        for f, c, n, t in skipped
     )
     return f'<testsuites><testsuite name="pytest">{rows}</testsuite></testsuites>'
 
 
-def _write_junit(path: Path, cases) -> Path:
-    path.write_text(_junit(cases), encoding="utf-8")
+def _write_junit(path: Path, cases, skipped=()) -> Path:
+    path.write_text(_junit(cases, skipped), encoding="utf-8")
     return path
 
 
@@ -123,6 +128,7 @@ def test_an_added_test_is_judged_on_its_own_time(stubbed, tmp_path):
     assert record == {
         "threshold_seconds": 2.0, "checked": 3, "base_commit": None,
         "functions": 3, "unseen": ["tests/test_x.py::test_sampled_out"],
+        "unseen_cases": None,
         "tests": [{"nodeid": "tests/test_x.py::test_slow[a]", "seconds": 3.0,
                    "change": "added", "base_seconds": None}],
     }
@@ -236,3 +242,25 @@ def test_touched_tests_reads_added_edited_and_untracked_tests(tmp_path):
                             "test_new": "added"},
         "tests/test_fresh.py": {"test_f": "added"},
     }
+
+
+def test_skipped_cases_and_cases_left_out_of_the_sample_are_unseen(stubbed, tmp_path):
+    """claunch-dy7ze review: a skipped case timed nothing, and a sample can
+    hold one parametrize case of a function and leave the slow one out."""
+    stubbed["touched"] = {"tests/test_x.py": {"test_skipped_new": "added", "test_param": "added"}}
+    junit = _write_junit(
+        tmp_path / "j.xml",
+        [("tests/test_x.py", "tests.test_x", "test_param[0]", "0.1")],
+        skipped=[("tests/test_x.py", "tests.test_x", "test_skipped_new", "0")],
+    )
+    collected = [
+        "tests/test_x.py::test_param[0]", "tests/test_x.py::test_param[1]",
+        "tests/test_x.py::test_skipped_new", "tests/test_x.py::test_untouched",
+    ]
+    record = ct.slow_new_tests(tmp_path, junit, "master", 0.2, collected=collected)
+    assert record["checked"] == 1 and record["functions"] == 2
+    assert record["unseen"] == ["tests/test_x.py::test_skipped_new"]
+    assert record["unseen_cases"] == [
+        "tests/test_x.py::test_param[1]", "tests/test_x.py::test_skipped_new",
+    ]
+    assert record["tests"] == []
