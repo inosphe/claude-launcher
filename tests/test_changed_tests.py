@@ -2654,6 +2654,51 @@ def test_an_explicit_base_is_left_exactly_as_given(stacked):
     )
 
 
+def test_the_fallback_base_is_the_shared_rules_default():
+    """One default for every gate that falls back (claunch-05d2q.1).
+
+    merge_ready, abandoned-pr and this selection all fall back to the same
+    branch when git records no upstream. Pinned against the shared module, so
+    a change to one side fails here instead of splitting the gates again.
+    """
+    from claude_launcher.gates import integration_target
+
+    assert changed_tests.DEFAULT_BASE == integration_target.DEFAULT_TARGET
+
+
+def test_base_auto_reads_the_upstream_through_the_shared_rule(stacked, monkeypatch):
+    """``resolve_base`` asks :mod:`claude_launcher.gates.integration_target`,
+    not its own copy of the lookup -- the third copy of the rule that this
+    round folded in (claunch-05d2q.1). The shared answer is what comes back."""
+    seen = []
+
+    def fake(repo, branch):
+        seen.append(branch)
+        return "integration", changed_tests.integration_target.UPSTREAM
+
+    monkeypatch.setattr(
+        changed_tests.integration_target, "integration_target", fake
+    )
+    assert changed_tests.resolve_base(stacked, changed_tests.BASE_AUTO) == (
+        "integration",
+        "upstream",
+    )
+    assert seen == ["worker"]
+
+    monkeypatch.setattr(
+        changed_tests.integration_target,
+        "integration_target",
+        lambda repo, branch: (
+            changed_tests.integration_target.DEFAULT_TARGET,
+            changed_tests.integration_target.DEFAULT,
+        ),
+    )
+    assert changed_tests.resolve_base(stacked, changed_tests.BASE_AUTO) == (
+        "master",
+        "no-upstream",
+    )
+
+
 # --------------------------------- an upstream that is only a push target (d4yo)
 
 
