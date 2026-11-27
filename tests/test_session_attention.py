@@ -81,18 +81,24 @@ def _wall_seconds() -> str:
 
 
 async def _cross_a_second(stamp: str, timeout: float = 20.0) -> None:
-    """Wait until the wall clock has left ``stamp``'s second.
+    """Wait until the wall clock reads a second later than ``stamp``.
 
-    The stamp is truncated to seconds, so "later" means a different second.
+    The stamp is truncated to seconds, so "later" means a later second.
     Sleeping for a second and a bit assumes the monotonic and the wall clock
     advance together; on a loaded host they can drift apart and both stamps
     then land inside one second (seen under ``-n 4``). The clock the
     assertion is about is the wall clock, so wait on that clock, bounded.
+
+    "Later", not "different": the wall clock can also step back. Sweep job
+    8e23fbf3 stamped ``23:59:00`` on open and ``23:58:59`` on close, after a
+    wait that only asked for a different second (claunch-i5bqz.11.1; why the
+    clock stepped back is unknown). ISO stamps of one zone and precision
+    order as strings, so ``<=`` is the comparison the assertion makes.
     """
     deadline = time.monotonic() + timeout
-    while _wall_seconds() == stamp:
+    while (now := _wall_seconds()) <= stamp:
         assert time.monotonic() < deadline, (
-            f"the wall clock stayed inside {stamp} for {timeout}s"
+            f"the wall clock stayed at or before {stamp} for {timeout}s (now {now})"
         )
         await asyncio.sleep(0.02)
 
