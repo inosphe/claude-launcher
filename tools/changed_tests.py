@@ -2713,6 +2713,309 @@ def not_run_receipt(
     return receipt
 
 
+# --- Slow entries: tests this change added or edited that run long --------
+#
+# claunch-dy7ze, policy claunch-j27nu P5: a test this change added or edited
+# whose junit time exceeds the per-test threshold is listed in the receipt
+# (``slow_new_tests``) and in one block of the output, and the review asks the
+# worker for the reason. Display only: nothing here changes the exit code.
+#
+# The axis is junit wall time per test (setup + call + teardown) -- the report
+# ``run_and_record`` already writes, so the check runs nothing extra. CPU time
+# per test is not in the report. Wall time moves with the machine's load (two
+# sweeps of the same tests: max/min ratio p90 3.18 for tests >= 1 s), so an
+# edited test that also exists at the base is listed only when it grew by more
+# than the threshold over the base's sweep time; a test the base does not have
+# is judged on its own time.
+
+#: Default per-test threshold, seconds (claunch-dy7ze: p99 of the last three
+#: sweeps was 1.14-1.54 s; 91-123 tests per sweep exceeded 2 s).
+SLOW_TEST_SECONDS = 2.0
+
+#: Environment override for the threshold; ``--slow-test-seconds`` wins over it.
+SLOW_TEST_ENV = "CLAUNCH_SLOW_TEST_SECONDS"
+
+#: How many first-parent ancestors of the merge base are searched for a sweep
+#: junit report to read base times from.
+SLOW_BASE_DEPTH = 50
+
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def slow_test_threshold(
+    cli: Optional[float] = None, environment: Optional[dict] = None
+) -> float:
+    """The threshold: ``cli``, else ``$CLAUNCH_SLOW_TEST_SECONDS``, else the
+    default. An unparsable environment value falls back to the default."""
+    if cli is not None:
+        return float(cli)
+    raw = (os.environ if environment is None else environment).get(SLOW_TEST_ENV)
+    if raw:
+        try:
+            return float(raw)
+        except ValueError:
+            print(f"WARNING: {SLOW_TEST_ENV}={raw!r} is not a number; "
+                  f"using {SLOW_TEST_SECONDS:g}", file=sys.stderr)
+    return SLOW_TEST_SECONDS
+
+
+def _hunk_lines(start: int, count: Optional[str]) -> Set[int]:
+    n = int(count) if count is not None else 1
+    return set(range(start, start + n))
+
+
+def changed_test_lines(
+    repo: Path, merge_base: str
+) -> Dict[str, Optional[Tuple[Set[int], Set[int]]]]:
+    """``{test module: (changed lines in the working tree, changed lines at
+    the base)}`` against ``merge_base``, committed or not. ``None`` means the
+    file is untracked. Both sides are kept because a hunk that only removes
+    lines has no line on the working-tree side, and one that replaces a test's
+    last lines can fall just outside that test's working-tree range."""
+    out: Dict[str, Optional[Tuple[Set[int], Set[int]]]] = {}
+    diff = _git(repo, "diff", "-U0", "--no-color", "--no-ext-diff",
+                "--no-renames", merge_base)
+    current = None
+    for line in diff.splitlines():
+        if line.startswith("+++ "):
+            path = line[4:]
+            current = path[2:] if path.startswith("b/") else None
+            if current is not None and not _is_test_module(Path(current)):
+                current = None
+            if current is not None:
+                out.setdefault(current, (set(), set()))
+            continue
+        match = _HUNK_RE.match(line)
+        if match and current is not None:
+            new, old = out[current]
+            old.update(_hunk_lines(int(match.group(1)), match.group(2)))
+            new.update(_hunk_lines(int(match.group(3)), match.group(4)))
+    for rel in _git(repo, "ls-files", "--others", "--exclude-standard").splitlines():
+        if rel and _is_test_module(Path(rel)):
+            out[rel] = None
+    return out
+
+
+def function_ranges(source: str) -> Dict[str, Tuple[int, int]]:
+    """``{"Class::test_x" or "test_x": (first line, last line)}`` for every
+    test function in ``source``; decorators count as part of the function, so
+    a changed ``parametrize`` is an edit of that test. Unparsable source gives
+    ``{}``."""
+    import warnings
+
+    try:
+        with warnings.catch_warnings():
+            # A test module's own invalid escapes would print here, in the
+            # gate's stderr, as if this tool had the trouble.
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return {}
+    found: Dict[str, Tuple[int, int]] = {}
+
+    def walk(body, prefix: str) -> None:
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+                first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+                found[prefix + node.name] = (first, node.end_lineno or node.lineno)
+            elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
+                walk(node.body, f"{prefix}{node.name}::")
+
+    walk(tree.body, "")
+    return found
+
+
+def touched_tests(repo: Path, merge_base: str) -> Dict[str, Dict[str, str]]:
+    """``{test module: {test qualname: "added" | "modified"}}`` for the tests
+    this change added or edited. ``added``: the base file has no test of that
+    name. ``modified``: it has one, and a changed line falls in its range on
+    either side of the diff."""
+    result: Dict[str, Dict[str, str]] = {}
+    for rel, lines in changed_test_lines(repo, merge_base).items():
+        try:
+            now = (repo / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue                       # deleted in the working tree
+        try:
+            before = function_ranges(_git(repo, "show", f"{merge_base}:{rel}"))
+        except LookupError:
+            before = {}
+        new_lines, old_lines = lines if lines is not None else (set(), set())
+        picked = {}
+        for name, (first, last) in function_ranges(now).items():
+            if name not in before:
+                picked[name] = "added"
+                continue
+            b_first, b_last = before[name]
+            if any(first <= n <= last for n in new_lines) or any(
+                b_first <= n <= b_last for n in old_lines
+            ):
+                picked[name] = "modified"
+        if picked:
+            result[rel] = picked
+    return result
+
+
+def junit_cases(root) -> Dict[str, float]:
+    """``{node id: seconds}`` from a parsed junit (xunit1) report. A skipped
+    case (``<skipped>``, which xfail also writes) is left out: it timed
+    nothing, so it must not count as a changed test this run measured."""
+    cases: Dict[str, float] = {}
+    for case in root.iter("testcase"):
+        if case.find("skipped") is not None:
+            continue
+        file = (case.get("file") or "").replace("\\", "/")
+        if not file.endswith(".py"):
+            continue
+        classname = case.get("classname") or ""
+        inner = classname[len(file[:-3].replace("/", ".")) + 1:]
+        parts = [file] + [p for p in inner.split(".") if p] + [case.get("name") or ""]
+        nodeid = "::".join(parts)
+        cases[nodeid] = cases.get(nodeid, 0.0) + float(case.get("time") or 0.0)
+    return cases
+
+
+def _read_junit(path: Path) -> Optional[Dict[str, float]]:
+    import gzip
+    import xml.etree.ElementTree as ET
+
+    try:
+        data = path.read_bytes()
+        if path.suffix == ".gz":
+            data = gzip.decompress(data)
+        return junit_cases(ET.fromstring(data))
+    except (OSError, EOFError, ET.ParseError):
+        return None
+
+
+def base_test_seconds(
+    repo: Path, merge_base: str, override: Optional[Path] = None,
+    depth: int = SLOW_BASE_DEPTH,
+) -> Tuple[Optional[str], Dict[str, float]]:
+    """``(commit, {node id: seconds})`` from the sweep junit report of the
+    nearest first-parent ancestor of ``merge_base`` (itself included) that has
+    one -- a whole-commit report or its shards. ``(None, {})`` when none of
+    ``depth`` commits has one."""
+    try:
+        commits = _git(repo, "rev-list", "--first-parent", f"-n{depth}",
+                       merge_base).split()
+    except LookupError:
+        return None, {}
+    shard_dir = sweep.shards_dir(repo, override)
+    for commit in commits:
+        reports = sorted(shard_dir.glob(f"{commit}.*of*.junit.xml.gz"))
+        whole = sweep.junit_path(repo, commit, override)
+        if not reports and whole.is_file():
+            reports = [whole]
+        times: Dict[str, float] = {}
+        for report in reports:
+            times.update(_read_junit(report) or {})
+        if times:
+            return commit, times
+    return None, {}
+
+
+def _function_key(nodeid: str) -> Tuple[str, str]:
+    """``(module, qualname)`` of a node id, parametrize id dropped."""
+    module, _, rest = nodeid.partition("::")
+    return module, rest.split("[", 1)[0]
+
+
+def slow_new_tests(
+    repo: Path,
+    junit: Optional[Path],
+    base: str,
+    threshold: float,
+    override: Optional[Path] = None,
+    collected: Optional[List[str]] = None,
+) -> Optional[dict]:
+    """The receipt's ``slow_new_tests``: which tests this change added or
+    edited ran longer than ``threshold`` seconds in this run's junit report.
+
+    ``None`` when there is no readable report or no merge base: unknown, not
+    "none were slow". ``checked`` counts the changed tests' cases the report
+    holds; ``functions`` counts the touched test functions and ``unseen``
+    names those with no case in the report. ``collected`` is the node ids a
+    sampled pass sampled from; with it, ``unseen_cases`` names each touched
+    case among them the report has no time for (a parametrize case left out
+    of the sample is one), and without it ``unseen_cases`` is None -- the run
+    was not sampled, so no list of the cases it skipped exists here.
+    ``base_commit`` is the sweep the base times came from, or None when
+    no edited test needed one or none was found."""
+    if junit is None:
+        return None
+    cases = _read_junit(junit)
+    if cases is None:
+        return None
+    try:
+        mb = _git(repo, "merge-base", base, "HEAD")
+        changed = touched_tests(repo, mb)
+    except LookupError:
+        return None
+    hits = []
+    checked = 0
+    seen: Set[Tuple[str, str]] = set()
+    for nodeid, seconds in cases.items():
+        module, qualname = _function_key(nodeid)
+        change = changed.get(module, {}).get(qualname)
+        if change is None:
+            continue
+        checked += 1
+        seen.add((module, qualname))
+        if seconds > threshold:
+            hits.append({"nodeid": nodeid, "seconds": round(seconds, 3),
+                         "change": change, "base_seconds": None})
+    base_commit = None
+    if any(h["change"] == "modified" for h in hits):
+        base_commit, times = base_test_seconds(repo, mb, override)
+        kept = []
+        for h in hits:
+            if h["change"] == "modified" and h["nodeid"] in times:
+                h["base_seconds"] = round(times[h["nodeid"]], 3)
+                if h["seconds"] - h["base_seconds"] <= threshold:
+                    continue               # already this slow at the base
+            kept.append(h)
+        hits = kept
+    hits.sort(key=lambda h: (-h["seconds"], h["nodeid"]))
+    # A sampled pass, a deselect or a module outside the selection leaves a
+    # touched test out of the report; ``unseen`` names those, so an empty
+    # ``tests`` is read against what this run did not time.
+    touched = {(m, q) for m, names in changed.items() for q in names}
+    unseen = sorted(f"{m}::{q}" for m, q in touched - seen)
+    unseen_cases = None
+    if collected is not None:
+        unseen_cases = sorted(
+            n for n in set(collected)
+            if n not in cases
+            and _function_key(n)[1] in changed.get(_function_key(n)[0], {})
+        )
+    return {"threshold_seconds": threshold, "checked": checked,
+            "functions": len(touched), "unseen": unseen,
+            "unseen_cases": unseen_cases,
+            "base_commit": base_commit, "tests": hits}
+
+
+def describe_slow_new_tests(record: Optional[dict]) -> List[str]:
+    """The output block for ``record``; empty when nothing is listed."""
+    if not record or not record.get("tests"):
+        return []
+    tests = record["tests"]
+    lines = [
+        f"SLOW NEW TESTS: {len(tests)} test(s) this change added or edited took "
+        f"more than {record['threshold_seconds']:g} s each (claunch-dy7ze). "
+        "Not a failure. Write the reason on the issue (why a real process or "
+        "wait is needed); the review checks it."
+    ]
+    for h in tests:
+        base = ""
+        if h.get("base_seconds") is not None:
+            base = f"  (base {h['base_seconds']:.2f} s at {(record.get('base_commit') or '')[:9]})"
+        elif h["change"] == "modified":
+            base = "  (base time unknown)"
+        lines.append(f"  {h['seconds']:8.2f} s  {h['change']:<8}  {h['nodeid']}{base}")
+    return lines
+
+
 def run_and_record(
     repo: Path,
     files: List[str],
@@ -2733,8 +3036,15 @@ def run_and_record(
     extra: Optional[dict] = None,
     output_lines: Optional[List[str]] = None,
     verdict_of: Optional[Callable[[], Optional[dict]]] = None,
+    slow_seconds: Optional[float] = None,
+    slow_collected: Optional[List[str]] = None,
 ) -> int:
     """Run the selection, and leave a receipt whatever the outcome.
+
+    ``slow_seconds`` is the per-test threshold of ``slow_new_tests``
+    (claunch-dy7ze); ``None`` reads :func:`slow_test_threshold`.
+    ``slow_collected`` is a sampled pass's collected node ids
+    (``slow_new_tests``' ``collected``).
 
     ``verdict_of`` is the grant's :meth:`WindowGrant.verdict`. A person who
     judged the run from the window (claunch-az237.8) ended pytest; the exit
@@ -2806,6 +3116,18 @@ def run_and_record(
         code = 0
     finished = datetime.now(timezone.utc)
     output = "".join(lines)
+    slow = None
+    if not human:
+        try:
+            slow = slow_new_tests(
+                repo, junit, base,
+                slow_test_threshold(slow_seconds, environment), override,
+                collected=slow_collected,
+            )
+        except Exception as exc:            # display only: never the verdict
+            print(f"WARNING: slow_new_tests not computed: {exc!r}", file=sys.stderr)
+        for line in describe_slow_new_tests(slow):
+            print(line)
     write_run_summary(basetemp, {
         "tree": tree,
         "selection": sorted(files),
@@ -2884,6 +3206,10 @@ def run_and_record(
         # under whatever else the machine ran, and summed per test across
         # workers, so it is not wall time. None when there is no report.
         "module_seconds": sweep.parse_module_seconds(junit) if junit else None,
+        # Tests this change added or edited that took longer than the
+        # per-test threshold (claunch-dy7ze). Display only; None is unknown
+        # (no report, no merge base, or a person ended the run).
+        "slow_new_tests": slow,
     }
     if extra:
         receipt.update(extra)
@@ -3149,6 +3475,7 @@ def run_sampled(
     why: Optional[dict] = None,
     with_tail: bool = False,
     variant: Optional[str] = None,
+    slow_seconds: Optional[float] = None,
 ) -> int:
     """The ``sampling`` mode: a sampled pass, then the failed nodes in full.
 
@@ -3211,6 +3538,7 @@ def run_sampled(
         print(f"$ {' '.join(cmd)}", flush=True)
         return run_and_record(
             repo, files, cmd, measured, base, receipts,
+            slow_seconds=slow_seconds,
             environment=environment, window=grant.receipt(), deselect=deselect,
             verdict_of=grant.verdict,
             included=included, known_failures=known_failures,
@@ -3242,6 +3570,7 @@ def run_sampled(
         print(f"$ {' '.join(cmd1)}", flush=True)
         code1 = run_and_record(
             repo, files, cmd1, measured, base, receipts,
+            slow_seconds=slow_seconds, slow_collected=nodeids,
             environment=environment, window=grant.receipt(), deselect=deselect,
             verdict_of=grant.verdict,
             included=included, known_failures=known_failures,
@@ -3294,6 +3623,7 @@ def run_sampled(
     print(f"$ {' '.join(cmd2)}", flush=True)
     return run_and_record(
         repo, files, cmd2, measured, base, receipts,
+        slow_seconds=slow_seconds,
         environment=environment, window=grant.receipt(), deselect=deselect,
         verdict_of=grant.verdict,
         included=included, known_failures=known_failures,
@@ -3518,7 +3848,18 @@ def main(argv: Optional[list] = None) -> int:
         default=None,
         help="sample seed (default: the tree hash, so each edit moves the sample)",
     )
+    ap.add_argument(
+        "--slow-test-seconds",
+        type=float,
+        default=None,
+        help=(
+            "per-test junit time above which a test this change added or "
+            "edited is listed in the receipt's slow_new_tests (display only; "
+            f"default ${SLOW_TEST_ENV} or {SLOW_TEST_SECONDS:g})"
+        ),
+    )
     args = ap.parse_args(argv)
+    slow_seconds = slow_test_threshold(args.slow_test_seconds)
     try:
         mode, how_mode = test_tree.resolve_mode(args.mode, os.environ)
     except ValueError as exc:
@@ -4141,6 +4482,7 @@ def main(argv: Optional[list] = None) -> int:
                 compare_at=compare_at, reuse=reuse,
                 rate=args.sample_rate, seed=args.seed, tail_reason=tail_reason,
                 browser=browser, why=why, with_tail=with_tail, variant=variant,
+                slow_seconds=slow_seconds,
             )
         finally:
             grant.release()
@@ -4173,6 +4515,7 @@ def main(argv: Optional[list] = None) -> int:
             with_tail=with_tail,
             variant=variant,
             extra={"mode": mode, "tail_reason": tail_reason, "browser": browser, **why},
+            slow_seconds=slow_seconds,
         )
     finally:
         grant.release()
