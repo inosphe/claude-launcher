@@ -65,7 +65,10 @@ DEFER_EXIT = 75
 #: Seconds between a deferrable root's looks at its verdict.
 DEFER_POLL = 2.0
 
-DEFAULT_WAIT = 1800.0
+#: The client's default wait: the daemon's default ceiling
+#: (``daemon/window.py`` ``MAX_WAIT``, config ``window_max_wait``), which cuts
+#: a longer one. 1800 until claunch-wz0zd.
+DEFAULT_WAIT = 5400.0
 DEFAULT_SWEEP_WORKERS = 8
 DEFAULT_TARGETED_WORKERS = 4
 

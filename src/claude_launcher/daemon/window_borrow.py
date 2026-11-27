@@ -532,7 +532,7 @@ class BorrowRunner:
             answer = await self._window.acquire(
                 run["cls"], session=None, pid=os.getpid(),
                 label=f"borrowed {run['machine']}: {run['label']}"[:200],
-                wait=window_mod.MAX_WAIT, workers=requested,
+                wait=self._window.max_wait(), workers=requested,
                 requested_by=f"borrow:{run['machine']}")
             if answer.get("granted"):
                 state["grant"] = answer["grant_id"]

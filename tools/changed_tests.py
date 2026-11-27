@@ -121,7 +121,7 @@ there it prints what it stood on and runs nothing; when it does run, it
 leaves the receipt behind.
 
 Between that lookup and the run sits the test window, and the wait can last
-up to its cap (1800 s). So the hash the receipt is filed under is taken
+up to its cap (``window_max_wait``, 5400 s by default). So the hash the receipt is filed under is taken
 again *after* the window is granted: a commit made during the wait would
 otherwise leave a green receipt for a tree the run never read, which is the
 false green ``--check`` carries to the next session (claunch-1cn7l). The
@@ -4021,7 +4021,7 @@ def main(argv: Optional[list] = None) -> int:
     # What pytest is about to read, measured after the wait. The key above was
     # taken before the window for the reuse decision -- standing on a receipt
     # starts no run, so it must not hold a slot. But the wait can run to the
-    # window's cap (1800 s), and a commit made inside it left this run's
+    # window's cap (``window_max_wait``, 5400 s by default), and a commit made inside it left this run's
     # receipt filed under the pre-wait tree: ``--check`` answered "green" for
     # content nobody read (claunch-1cn7l). So the key is re-measured here, and
     # the run is filed under what it reads. A failed measurement is no answer,
