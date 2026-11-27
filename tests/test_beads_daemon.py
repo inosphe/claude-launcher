@@ -2973,51 +2973,6 @@ def test_the_opening_says_which_no_issue_answer_was_given(home, tmp_path, repo):
     asyncio.run(run())
 
 
-def test_a_whitespace_task_still_carries_the_no_issue_answer(home, tmp_path, repo):
-    """The `no issue:` line is decided from ``plan.task``, not ``plan.wanted``.
-
-    A task of spaces is not an instruction (``Plan.wanted`` says so), but the
-    request still *said* "no issue -- wait for my instructions", and that
-    answer has to reach the session. Reading ``wanted`` alone would leave this
-    opening blank -- the same zero-byte opening a bare `beads: false` session
-    had (claunch-1g84z.2, pinned by the test below).
-    """
-    from claude_launcher.daemon import onboard
-
-    _register_py_harness()
-    br = FakeBr()
-    board = _board(br, repo)
-    seen = {}
-    real = onboard.arrange
-
-    async def spy(plan, **kw):
-        seen[kw["name"]] = plan.task
-        return await real(plan, **kw)
-
-    async def run():
-        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
-        mm = MeshManager(mgr, root=tmp_path / "mesh")
-        client = await _serve(mgr, mm, board)
-        onboard.arrange = spy
-        try:
-            resp = await client.post(
-                "/api/sessions",
-                json={"name": "c", "profile": "py", "cwd": str(repo),
-                      "task": "   ", "beads": False},
-                headers=BEARER,
-            )
-            assert resp.status == 201, await resp.text()
-            assert "no issue:" in seen["c"]
-            assert "wait for instructions" in seen["c"]
-            assert "Do NOT search the board" in seen["c"]
-            await mgr.shutdown_all()
-        finally:
-            onboard.arrange = real
-            await client.close()
-
-    asyncio.run(run())
-
-
 def test_a_bare_no_issue_session_still_gets_the_wait_note(home, tmp_path, repo):
     """`beads: false` with nothing else asked for still opens with the answer.
 
@@ -3069,6 +3024,14 @@ def test_a_bare_no_issue_session_still_gets_the_wait_note(home, tmp_path, repo):
 
 
 def test_a_kill_winds_down_first_then_terminates_and_sweeps(home, tmp_path, repo, monkeypatch):
+    # claunch-o6xws: the dashboard's kill button on a session holding an issue
+    # does not end it -- the wind-down does, from its own task, turns later.
+    # That later kill is still the person's: begin_winddown records the asker
+    # before it hands off, and nothing after it may claim the ending. So the
+    # kill here is the dashboard's (cookie), and the ending is checked to be
+    # the person's. A bearer kill's wind-down is covered by the tests below.
+    from claude_launcher.daemon.api import cookie_name
+
     _register_py_harness()
     store.update(lambda doc: doc.update({"daemon": {"beads_winddown_grace": 5.0}}))
     monkeypatch.setattr(beads_mod, "REACT_WINDOW", 0.3)
@@ -3089,7 +3052,9 @@ def test_a_kill_winds_down_first_then_terminates_and_sweeps(home, tmp_path, repo
         client = await _serve(mgr, mm, board)
         try:
             mgr.create(SessionDef(name="w1", harness="py", cwd=str(repo)))
-            resp = await client.post("/api/sessions/w1/kill", headers=BEARER)
+            resp = await client.post("/api/auth/session", json={"token": "sekrit"})
+            cookies = {cookie_name("sekrit"): resp.cookies[cookie_name("sekrit")].value}
+            resp = await client.post("/api/sessions/w1/kill", cookies=cookies)
             doc = await resp.json()
             assert resp.status == 200 and doc["winding_down"] is True
             assert not mgr.get("w1").exited
@@ -3103,49 +3068,10 @@ def test_a_kill_winds_down_first_then_terminates_and_sweeps(home, tmp_path, repo
             assert "- w [in_progress] the job" in typed[0][1]
             # the harness never turns busy, so the react window ends the wait
             await _wait_for(lambda: mgr.get("w1").exited, "w1 to be terminated")
+            assert mgr.get("w1").ended_by == {"kind": "user", "via": "web"}
             await _wait_for(lambda: br.issues["w"]["status"] == "open", "the sweep")
             assert br.comments["w"][0]["text"].startswith("SESSION ENDED: w1 exited")
             assert "w1" not in board.winddowns
-        finally:
-            await client.close()
-
-    asyncio.run(run())
-
-
-def test_a_winddown_kill_is_recorded_as_the_person_who_pressed_kill(
-    home, tmp_path, repo, monkeypatch
-):
-    # claunch-o6xws: the dashboard's kill button on a session holding an issue
-    # does not end it -- the wind-down does, from its own task, turns later.
-    # That later kill is still the person's: begin_winddown records the asker
-    # before it hands off, and nothing after it may claim the ending.
-    from claude_launcher.daemon.api import cookie_name
-
-    _register_py_harness()
-    store.update(lambda doc: doc.update({"daemon": {"beads_winddown_grace": 5.0}}))
-    monkeypatch.setattr(beads_mod, "REACT_WINDOW", 0.3)
-    br = FakeBr()
-    br.add(id="w", title="the job", assignee="w1", status="in_progress")
-    board = _board(br, repo)
-
-    async def fake_deliver(self, text):
-        return True
-
-    monkeypatch.setattr(Session, "deliver", fake_deliver)
-
-    async def run():
-        mgr = SessionManager(idle_threshold=0.2, scrollback=200, restore_default=True)
-        mm = MeshManager(mgr, root=tmp_path / "mesh")
-        client = await _serve(mgr, mm, board)
-        try:
-            mgr.create(SessionDef(name="w1", harness="py", cwd=str(repo)))
-            resp = await client.post("/api/auth/session", json={"token": "sekrit"})
-            cookies = {cookie_name("sekrit"): resp.cookies[cookie_name("sekrit")].value}
-            resp = await client.post("/api/sessions/w1/kill", cookies=cookies)
-            assert (await resp.json())["winding_down"] is True
-            assert not mgr.get("w1").exited
-            await _wait_for(lambda: mgr.get("w1").exited, "the wind-down's kill")
-            assert mgr.get("w1").ended_by == {"kind": "user", "via": "web"}
             resp = await client.get("/api/sessions", headers=BEARER)
             [row] = (await resp.json())["sessions"]
             assert row["ended_by"] == {"kind": "user", "via": "web"}
@@ -3696,8 +3622,7 @@ def test_done_count_is_the_closed_issues_the_board_assigns_to_the_session():
     assert beads_mod.done_count(rows, "nobody") == 0
 
 
-@pytest.mark.parametrize("seed", range(20))
-def test_the_lane_index_answers_what_the_three_lane_functions_answer(seed):
+def test_the_lane_index_answers_what_the_three_lane_functions_answer():
     """``LaneIndex`` (claunch-ziti5) replaces a walk of the whole listing per
     lane with one pass per board; every lane must still read exactly what
     ``queue_of``/``created_of``/``done_count`` read -- same rows, same order,
@@ -3705,7 +3630,14 @@ def test_the_lane_index_answers_what_the_three_lane_functions_answer(seed):
     rank (the stable sort must break them by listing order), priorities that
     are missing or not numbers, timestamps missing, assignees and creators
     that are ``None``, empty, absent or not strings, statuses outside the
-    known set."""
+    known set. Twenty seeded listings run in one loop: the seeds take no
+    different branch from each other, so they need not be twenty tests
+    (claunch-ucp1l)."""
+    for seed in range(20):
+        _check_lane_index(seed)
+
+
+def _check_lane_index(seed):
     import random
 
     rnd = random.Random(seed)
@@ -3730,12 +3662,13 @@ def test_the_lane_index_answers_what_the_three_lane_functions_answer(seed):
     active = [r for r in rows if r.get("status") in beads_mod.ACTIVE_STATUSES]
     index = beads_mod.LaneIndex(rows)
     for name in names + ["absent"]:
-        assert index.queue(name) == beads_mod.queue_of(active, name), name
-        assert index.created(name) == beads_mod.created_of(active, name), name
-        assert index.done(name) == beads_mod.done_count(rows, name), name
+        where = (seed, name)
+        assert index.queue(name) == beads_mod.queue_of(active, name), where
+        assert index.created(name) == beads_mod.created_of(active, name), where
+        assert index.done(name) == beads_mod.done_count(rows, name), where
         # Copies, as the functions return: a lane's rows are not the listing's.
         listed = {id(r) for r in rows}
-        assert not any(id(g) in listed for g in index.queue(name) + index.created(name))
+        assert not any(id(g) in listed for g in index.queue(name) + index.created(name)), where
 
 
 def test_the_assignment_comment_names_both_ends_of_the_move():

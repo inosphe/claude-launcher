@@ -905,13 +905,27 @@ def test_a_needle_cut_by_a_row_wrap_is_still_on_the_screen():
     assert not _on_screen("echo:[claunch status-check refresh] gone", text)
 
 
+def test_the_automatic_wakes_are_exactly_the_daemon_s_own():
+    """Every word a wake can carry that marks it the daemon's own, row by row:
+    a word dropped from the set turns a daemon wake into a person's, and a
+    person's word added to it turns a person's wake into the daemon's. The
+    wake itself is one membership test, run below for one word of each side
+    (claunch-ucp1l)."""
+    from claude_launcher.daemon import manager as manager_mod
+
+    assert manager_mod.AUTOMATIC_WAKES == {
+        "restore-queue", "mesh", "cflow", "cflow2", "status-checks", "deliver",
+        "cflow-checks", "cflow2-checks", "notice", "timer",
+    }
+    for word in ("attach", "input", "peer-input", "api", "message", "qa", "thread", ""):
+        assert word not in manager_mod.AUTOMATIC_WAKES, word
+
+
 @pytest.mark.parametrize("by, by_human", [
-    ("mesh", False), ("cflow", False), ("cflow2", False),
-    ("status-checks", False), ("deliver", False), ("restore-queue", False),
-    ("cflow-checks", False), ("cflow2-checks", False), ("notice", False),
-    ("attach", True), ("input", True), ("peer-input", True), ("api", True),
+    ("mesh", False),
+    ("attach", True),
     ("message", True),         # a delivery that does not name itself the daemon's
-    ("qa", True), ("thread", True), ("", True),
+    ("", True),
 ])
 def test_only_a_person_s_wake_marks_the_session_resumed_by_human(
         home, monkeypatch, by, by_human):
