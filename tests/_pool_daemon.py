@@ -15,6 +15,11 @@ from claude_launcher.daemon import worker_pool
 
 #: Short protocol timings so a test sees several heartbeats in a second.
 FAST = {"enabled": True, "heartbeat": 0.3, "lease_timeout": 5.0, "worker_timeout": 5.0}
+#: How long ``stop`` lets open requests finish before it cancels them. aiohttp
+#: waits 60 s by default, and a worker's lease long-poll (up to 25 s, held by
+#: the daemon) kept ``stop`` waiting ~24 s after a separate worker process was
+#: terminated (claunch-g0c9c MEASURED). This daemon is the test's own.
+SHUTDOWN_TIMEOUT = 0.5
 
 
 class PoolDaemon:
@@ -47,7 +52,7 @@ class PoolDaemon:
             worker_pool.pool_path = saved
         app["worker_pool"].config = lambda: dict(self.settings)
         self.app = app
-        self.runner = web.AppRunner(app)
+        self.runner = web.AppRunner(app, shutdown_timeout=SHUTDOWN_TIMEOUT)
         await self.runner.setup()
         site = web.TCPSite(self.runner, "127.0.0.1", port)
         await site.start()
