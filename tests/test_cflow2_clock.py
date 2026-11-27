@@ -721,6 +721,86 @@ def test_child_exit_without_result_fails_delegation(tmp_path):
                for e in _events(tmp_path, "delegate_failed"))
 
 
+def _running_child_delegation(tmp_path):
+    """A session delegation whose child ``kid`` is recorded and live."""
+    mgr = FakeManager(FakeSession("own", str(tmp_path)))
+
+    def spawn(parent_name, body):
+        mgr.sessions["kid"] = FakeSession("kid", str(tmp_path))
+        return "kid"
+
+    clock = _clock(mgr, spawn=spawn)
+    clock.scan()
+    st = _start(tmp_path, SESSION, caps=SESSION_CAPS)
+    did = st["delegations"][0]["id"]
+    clock.scan()
+    assert _deleg(tmp_path, did)["status"] == "running"
+    return mgr, clock, did
+
+
+def _deleg(tmp_path, did):
+    return RunStore(str(tmp_path), "own").load_state()["delegations"][did]
+
+
+def _restart_delay(kid):
+    """What a daemon restart leaves for a child the restore queue owes a
+    relaunch (manager._defer_restore): an exited record with held_at and
+    delayed_at set."""
+    kid.exited = True
+    kid.held_at = "2026-11-27T01:11:30+00:00"
+    kid.delayed_at = "2026-11-27T01:11:30+00:00"
+
+
+def test_child_waiting_in_restore_queue_does_not_fail_delegation(tmp_path):
+    # claunch-r8chk: the restore queue takes 1-9 minutes to start a delayed
+    # child; the delegation check ran in that window and failed the child.
+    mgr, clock, did = _running_child_delegation(tmp_path)
+    _restart_delay(mgr.sessions["kid"])
+    for _ in range(3):
+        clock.scan()
+    assert _deleg(tmp_path, did)["status"] == "running"
+    assert not _events(tmp_path, "delegate_failed")
+
+
+def test_child_restored_from_queue_keeps_delegation_running(tmp_path):
+    mgr, clock, did = _running_child_delegation(tmp_path)
+    _restart_delay(mgr.sessions["kid"])
+    clock.scan()
+    # the queue relaunches it: a live session replaces the record
+    mgr.sessions["kid"] = FakeSession("kid", str(tmp_path))
+    clock.scan()
+    assert _deleg(tmp_path, did)["status"] == "running"
+    assert not _events(tmp_path, "delegate_failed")
+
+
+def test_child_whose_restore_failed_fails_delegation(tmp_path):
+    mgr, clock, did = _running_child_delegation(tmp_path)
+    kid = mgr.sessions["kid"]
+    _restart_delay(kid)
+    clock.scan()
+    assert _deleg(tmp_path, did)["status"] == "running"
+    # manager.fail_delayed: held_at and delayed_at cleared, failed_at set
+    kid.held_at = None
+    kid.delayed_at = None
+    kid.failed_at = "2026-11-27T01:20:00+00:00"
+    clock.scan()
+    assert _deleg(tmp_path, did)["status"] == "failed"
+    assert any("ended without" in (e.get("reason") or "")
+               for e in _events(tmp_path, "delegate_failed"))
+
+
+def test_child_on_a_persons_hold_still_fails_delegation(tmp_path):
+    # a hold without delayed_at (a person's, or a pinned one) is not a
+    # relaunch anybody owes: it reads as ended, as before
+    mgr, clock, did = _running_child_delegation(tmp_path)
+    kid = mgr.sessions["kid"]
+    kid.exited = True
+    kid.held_at = "2026-11-27T01:11:30+00:00"
+    kid.delayed_at = None
+    clock.scan()
+    assert _deleg(tmp_path, did)["status"] == "failed"
+
+
 def test_child_receipt_file_is_submitted(tmp_path):
     keys = []
     clock, did, receipt = _receipt_setup(tmp_path, keys)  # no mcp.claunch

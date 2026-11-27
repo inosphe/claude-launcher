@@ -893,6 +893,36 @@ class Cflow2Clock:
             return None
         return None if getattr(session, "exited", True) else session
 
+    def _live_or_restoring(self, name: Optional[str]) -> bool:
+        """Whether ``name`` is live, or an exited record the restore queue
+        still owes a relaunch (``delayed_at``, manager._defer_restore).
+
+        Only the delegation check of a running child asks this (claunch-r8chk):
+        after a daemon restart the queue starts a delayed child 1-9 minutes
+        later, and :meth:`_live` reads it as ended in that window. Every other
+        caller of :meth:`_live` needs a running process or asks whether an
+        ending happened, so it stays as it is. A person's hold (``held_at``
+        without ``delayed_at``) still reads as ended.
+
+        No time cap is needed: every way out of the delayed state clears
+        ``delayed_at`` in manager.py -- the relaunch (``_delayed_woken``),
+        ``fail_delayed``, ``_pin_hold`` and ``unhold`` -- and the next check
+        then reads the record as it ends. A new path that leaves
+        ``delayed_at`` set on a record nobody relaunches would hold the
+        delegation until its route's ``budget.seconds`` (:meth:`_budget`), and
+        without one indefinitely -- improv-worker-v2 declares none.
+        """
+        if self._live(name) is not None:
+            return True
+        try:
+            if not name or not cstore.is_own(name):
+                return False
+            session = self.manager.get(cstore.session_of(name))
+        except Exception:
+            return False
+        return bool(getattr(session, "exited", True)
+                    and getattr(session, "delayed_at", None))
+
     def _find_child(self, parent: str, marker: str) -> Optional[str]:
         """A child of ``parent`` whose task carries ``marker`` (live first)."""
         try:
@@ -1992,7 +2022,7 @@ class Cflow2Clock:
         if self._child_receipt(cwd, scope, did, rec, notices):
             return
         child = rec.get("child")
-        if child and self._live(child) is None:
+        if child and not self._live_or_restoring(child):
             runtime.delegate_fail(
                 did, f"child session {child!r} ended without submitting a result",
                 cwd=cwd, scope=scope)
