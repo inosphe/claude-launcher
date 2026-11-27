@@ -1430,3 +1430,113 @@ def test_a_whole_reply_carries_every_receipt():
     _shape(_with_receipts(recs), daemon)
     out = _shape(_with_receipts(recs), daemon, args={"full": True})
     assert len(out["landing_receipts"]) == 5 and "reply" not in out
+
+
+# -- the same node's task, folded across replies (claunch-trh9f.13) -----------
+
+ASSIGN = ("assign this issue to a member.\n" + "step line that every issue shares.\n" * 20 +
+          "the issue is {issue}\nand the goal of {issue} is as filed.\n")
+
+
+def _node_task(instance, issue, node="member/assign", rules=("r1",)):
+    prompt = ASSIGN.format(issue=issue)
+    t = {"instance": instance, "node": node, "label": "assign", "title": "Assign",
+         "prompt": prompt, "done_when": "done", "returns": {"ok": {}}, "effects": ["board.write"],
+         "rules": [{"id": r, "text_id": f"tid-{r}", "text": "rule text " + r} for r in rules]}
+    t["text_id"] = reply_delta.text_id_of(t)
+    return t
+
+
+def _reply_with(tasks):
+    return {"run": "r1", "scope": "s", "status": "running", "tasks": tasks, "choices": [], "waits": []}
+
+
+@pytest.fixture
+def sent(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUNCH_SESSION", "sess")
+    monkeypatch.setattr(reply_delta, "sent_path", lambda session: tmp_path / "sent.json")
+
+
+def test_a_later_task_of_the_same_node_is_a_diff_of_the_one_sent_before(sent):
+    a, b = _node_task("assign@608", "x-13"), _node_task("assign@625", "x-14")
+    out = reply_delta.fold_tasks(_reply_with([a]), session="s1", cfg=ON)
+    assert out["tasks"][0]["prompt"] == a["prompt"]  # the first goes whole and becomes the base
+    out = reply_delta.fold_tasks(_reply_with([b]), session="s1", cfg=ON)
+    t = out["tasks"][0]
+    assert t["same_as"] == "assign@608" and "prompt" not in t and "rules" not in t
+    assert t["text_id"] == b["text_id"] and "title" not in t and "done_when" not in t
+    # the driver rebuilds the prompt from the base it holds and the diff
+    rebuilt = difflib_apply(a["prompt"], t["prompt_diff"])
+    assert rebuilt.splitlines() == b["prompt"].splitlines()
+    assert len(json.dumps(t)) < len(json.dumps(b)) / 3
+    assert "tasks_folded" in out
+
+
+def difflib_apply(base, diff):
+    """Apply a no-context unified diff (``@@ -a,b +c,d @@``) to ``base``."""
+    import re
+    lines, out, pos = base.splitlines(), [], 0
+    it = iter(diff)
+    for line in it:
+        m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+        assert m, line
+        start, count = int(m[1]), int(m[2] if m[2] is not None else 1)
+        start = start if count else start + 1  # a pure insert names the line before
+        out += lines[pos:start - 1]
+        pos = start - 1 + count
+        while True:
+            nxt = next(it, None)
+            if nxt is None:
+                break
+            if nxt.startswith("@@"):
+                it = iter([nxt, *it])
+                break
+            if nxt.startswith("+"):
+                out.append(nxt[1:])
+    out += lines[pos:]
+    return "\n".join(out)
+
+
+def test_a_task_with_no_base_or_other_fields_stays_whole(sent):
+    a = _node_task("assign@1", "x-1")
+    reply_delta.fold_tasks(_reply_with([a]), session="s1", cfg=ON)
+    other_node = _node_task("m@2", "x-2", node="other/node")
+    other_rules = _node_task("assign@3", "x-3", rules=("r1", "r2"))
+    other_session = _node_task("assign@4", "x-4")
+    for t, sess in ((other_node, "s1"), (other_rules, "s1"), (other_session, "s2")):
+        out = reply_delta.fold_tasks(_reply_with([t]), session=sess, cfg=ON)
+        assert out["tasks"] == [t]
+
+
+def test_a_folded_text_id_is_not_sent_and_recall_returns_the_prompt(sent):
+    a, b = _node_task("assign@1", "x-1"), _node_task("assign@2", "x-2")
+    reply_delta.record_sent("s1", [a["text_id"], b["text_id"]])
+    reply_delta.fold_tasks(_reply_with([a]), session="s1", cfg=ON)
+    out = reply_delta.fold_tasks(_reply_with([b]), session="s1", cfg=ON)
+    assert "same_as" in out["tasks"][0]
+    assert b["text_id"] not in reply_delta.sent_ids("s1") and a["text_id"] in reply_delta.sent_ids("s1")
+    rec = reply_delta.recall(_reply_with([b]), [b["text_id"]])["recall"][0]
+    assert rec["status"] == "recalled" and rec["prompt"] == b["prompt"]
+
+
+@pytest.mark.parametrize("why", ["compaction", "uncertain", "requested"])
+def test_a_verdict_that_the_context_may_be_lost_drops_the_bases(sent, why):
+    a, b = _node_task("assign@1", "x-1"), _node_task("assign@2", "x-2")
+    reply_delta.fold_tasks(_reply_with([a]), session="s1", cfg=ON)
+    out = reply_delta.fold_tasks(_reply_with([b]), session="s1", why=why, cfg=ON)
+    assert out["tasks"] == [b]
+    out = reply_delta.fold_tasks(_reply_with([_node_task("assign@3", "x-3")]), session="s1", cfg=ON)
+    assert out["tasks"][0]["same_as"] == "assign@2"  # b, sent whole, is the new base
+
+
+def test_folding_is_off_with_the_setting_off(sent):
+    a, b = _node_task("assign@1", "x-1"), _node_task("assign@2", "x-2")
+    off = dict(store.DAEMON_DEFAULTS)
+    reply_delta.fold_tasks(_reply_with([a]), session="s1", cfg=off)
+    assert reply_delta.fold_tasks(_reply_with([b]), session="s1", cfg=off)["tasks"] == [b]
+
+
+def test_two_tasks_of_one_reply_fold_onto_the_first(sent):
+    a, b = _node_task("assign@1", "x-1"), _node_task("assign@2", "x-2")
+    out = reply_delta.fold_tasks(_reply_with([a, b]), session="s1", cfg=ON)
+    assert out["tasks"][0] == a and out["tasks"][1]["same_as"] == "assign@1"

@@ -941,6 +941,11 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
         # daemon.flow_reply_reduce is on (off: the brief payload as before).
         out = reply_delta.shape(name, args, out, session=_session(), keep=keep)
         if not args.get("full"):
+            # claunch-trh9f.13: a task of a node sent before, as a diff of its
+            # prompt -- before dedupe_rules, so "above" never points at a task
+            # that carries no rules here
+            out = reply_delta.fold_tasks(out, session=_session(),
+                                         why=reply_delta.last_why(args, out))
             # claunch-trh9f.10: a rule text once per reply -- after shape, so
             # "above" never points at a task the delta left out
             out = reply_delta.dedupe_rules(out)
