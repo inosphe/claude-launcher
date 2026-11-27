@@ -17,6 +17,7 @@ import asyncio
 import json
 import sqlite3
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from aiohttp import web
@@ -250,7 +251,26 @@ def test_a_second_pass_files_nothing_twice_and_reads_only_what_is_new(
     assert floors == [{"after": 2}]   # the cursor: the last seq already filed
 
 
-def test_a_thread_ask_is_open_until_the_user_answers_it_in_place(threads, ledger, collector):
+class _ThreadClock(datetime):
+    """``thread_store.datetime`` with ``now()`` set by the test."""
+
+    at: datetime
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.at
+
+
+def test_a_thread_ask_is_open_until_the_user_answers_it_in_place(
+        threads, ledger, collector, monkeypatch):
+    # The ask and its answer are both stamped by thread_store._now(). The
+    # answer is taken 0.6 s *before* the ask on the wall clock -- this
+    # machine's time.time() steps back by up to 0.611 s (claunch-gkdp7,
+    # claunch-qssp0) -- and _now() must still not stamp it earlier.
+    asked = datetime(2026, 11, 27, 0, 0, 10, tzinfo=timezone.utc)
+    monkeypatch.setattr(thread_store, "datetime", _ThreadClock)
+    monkeypatch.setattr(thread_store, "_last_now", "")
+    _ThreadClock.at = asked
     tid = threads.open(S, S, "확인", "방향을 묻는다")["thread"]["id"]
     ask = threads.post(S, tid, "A안과 B안 가운데 어느 쪽인가?", kind="ask",
                        data={"type": "choice", "choices": ["A", "B"], "answer": None})["message"]
@@ -263,6 +283,7 @@ def test_a_thread_ask_is_open_until_the_user_answers_it_in_place(threads, ledger
     assert {e["key"] for e in ledger.unanswered_events(S)} == {ask["id"], text_ask["id"]}
     ledger.attach_event(row["id"], 3, 11.0)
 
+    _ThreadClock.at = asked - timedelta(seconds=0.6)
     threads.answer("user", tid, ask["seq"], decision="B", text="B가 단순하다")
     threads.withdraw("user", tid, text_ask["seq"], kind="rediscuss", text="질문이 이르다")
     out = collector.collect(S, FakeDef(), ledger, now=20.0)
@@ -271,7 +292,8 @@ def test_a_thread_ask_is_open_until_the_user_answers_it_in_place(threads, ledger
     assert after["id"] == row["id"] and after["segment_id"] == 3 and after["ts"] == row["ts"]
     assert (after["status"], after["answer"], after["answered_by"]) == (
         "answered", "B — B가 단순하다", "user")
-    assert after["answered_at"] >= after["ts"]
+    assert after["ts"] == asked.timestamp()
+    assert after["answered_at"] == after["ts"]
     gone = ledger.event(S, "thread_ask", text_ask["id"])
     assert (gone["status"], gone["answer"]) == ("withdrawn", "[rediscuss] — 질문이 이르다")
     assert ledger.unanswered_events(S) == []
