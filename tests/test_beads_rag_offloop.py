@@ -114,7 +114,13 @@ def test_the_rag_search_path_does_no_io_on_the_loop(loop_io_guard, tmp_path, rep
                                  root_dir=tmp_path / "rag")
             assert await svc.resolve_root(str(repo)) == repo
             assert await svc.resolve_root(str(tmp_path / "elsewhere")) is None
-            view = await svc.search("beads", "pytest permission", root=repo, limit=2)
+            # The index is empty, so search waits for the first sync -- by
+            # default 2 s. That sync takes ~0.3 s alone; sweep ff76cfb1 failed
+            # here with [] and the same traceback a 0.05 s budget reproduces,
+            # i.e. a sync not done in time (claunch-jtiaw.1.1). This test is
+            # about where the IO runs, not that budget.
+            view = await svc.search("beads", "pytest permission", root=repo, limit=2,
+                                    wait=60.0)
             assert view["results"]
             await svc.drain(5)
             await svc.shutdown()

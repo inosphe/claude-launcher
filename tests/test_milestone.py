@@ -467,6 +467,13 @@ def _py(code: str) -> str:
 BOTH_FAIL = _py("import os, sys; "
                 "sys.exit(os.path.isfile('b.txt') and os.path.isfile('c.txt'))")
 
+# Passes exactly when b.txt and c.txt are both present (only the merge has
+# both). ``test -f`` is no cmd.exe builtin: on Windows it runs only while
+# Git's usr\bin (test.exe) is on PATH, so a daemon started without it failed
+# every landing test at once (claunch-jtiaw.1.1).
+BOTH_PASS = _py("import os, sys; "
+                "sys.exit(not (os.path.isfile('b.txt') and os.path.isfile('c.txt')))")
+
 
 def _integrate(b, repo, test, **kw):
     return milestone.integrate(
@@ -498,7 +505,7 @@ def test_a_passing_candidate_moves_the_branch_closes_and_records_three_shas(repo
     b = milestone_board()
     milestone.assign(b, NAME, "s1", "w1")
     head = git(repo["wt"], "rev-parse", "HEAD")
-    out = _integrate(b, repo, "test -f b.txt && test -f c.txt")
+    out = _integrate(b, repo, BOTH_PASS)
     assert out["result"] == "merged"
     new = git(repo["wt"], "rev-parse", "refs/heads/milestone/shelter-M1")
     assert new == out["merge"] != head
@@ -623,7 +630,7 @@ def test_a_held_scope_is_not_merged_or_closed_until_released(repo):
     assert b.rows["s1"]["comments"][-1].startswith("HOLD: fresh design")
     head = git(repo["wt"], "rev-parse", "HEAD")
     before = len(b.writes())
-    held = _integrate(b, repo, "test -f b.txt && test -f c.txt")
+    held = _integrate(b, repo, BOTH_PASS)
     assert held["result"] == "held" and "question to the user" in held["why"]
     assert len(b.writes()) == before and b.rows["s1"]["status"] == "open"
     assert git(repo["wt"], "rev-parse", "HEAD") == head
@@ -632,7 +639,7 @@ def test_a_held_scope_is_not_merged_or_closed_until_released(repo):
     milestone.hold(b, NAME, "s1", "fresh design", release=True, by="s7326")
     assert milestone.LABEL_HOLD not in b.rows["s1"]["labels"]
     assert b.rows["s1"]["comments"][-1] == "HOLD RELEASED: fresh design (by s7326)"
-    assert _integrate(b, repo, "test -f b.txt && test -f c.txt")["result"] == "merged"
+    assert _integrate(b, repo, BOTH_PASS)["result"] == "merged"
 
 
 def test_a_held_unassigned_scope_is_not_ready_and_a_hold_needs_a_reason():
@@ -660,7 +667,7 @@ def test_commits_authored_before_the_assignment_are_held_until_adopted(repo):
     b.clock = None
     head = git(repo["wt"], "rev-parse", "HEAD")
     before = len(b.writes())
-    out = _integrate(b, repo, "test -f b.txt && test -f c.txt")
+    out = _integrate(b, repo, BOTH_PASS)
     assert out["result"] == "held" and out["older"] == [repo["worker"]]
     assert "claunch milestone adopt s1" in out["why"]
     assert len(b.writes()) == before and git(repo["wt"], "rev-parse", "HEAD") == head
@@ -671,7 +678,7 @@ def test_commits_authored_before_the_assignment_are_held_until_adopted(repo):
     milestone.adopt(b, NAME, "s1", [repo["worker"][:12]], by="user")
     assert b.rows["s1"]["comments"][-1] == \
         f"ADOPT APPROVED: {repo['worker'][:12]} (by user)"
-    assert _integrate(b, repo, "test -f b.txt && test -f c.txt")["result"] == "merged"
+    assert _integrate(b, repo, BOTH_PASS)["result"] == "merged"
 
 
 def test_commits_made_after_the_assignment_merge_without_approval(repo):
@@ -679,7 +686,7 @@ def test_commits_made_after_the_assignment_merge_without_approval(repo):
     b.clock = _iso(-3600)  # assigned an hour before the worker's commit
     milestone.assign(b, NAME, "s1", "w1")
     assert milestone.assigned_at(b, "s1") is not None
-    assert _integrate(b, repo, "test -f b.txt && test -f c.txt")["result"] == "merged"
+    assert _integrate(b, repo, BOTH_PASS)["result"] == "merged"
 
 
 def test_a_refused_design_waits_on_the_user_with_its_reason():
@@ -782,7 +789,7 @@ def _landing_board(repo, **planner):
     b = milestone_board(scopes=("s1",), planner={**PLANNER, "repo": str(repo["main"]),
                                                  **planner})
     milestone.assign(b, NAME, "s1", "w1")
-    out = _integrate(b, repo, "test -f b.txt && test -f c.txt")
+    out = _integrate(b, repo, BOTH_PASS)
     assert out["result"] == "merged"
     return b, out["merge"]
 
@@ -1612,7 +1619,7 @@ def test_the_outside_check_verb(monkeypatch, capsys):
 def test_an_unverified_result_merges_and_names_what_the_build_must_confirm(repo):
     b = milestone_board()
     milestone.assign(b, NAME, "s1", "w1")
-    out = _integrate(b, repo, "test -f b.txt && test -f c.txt",
+    out = _integrate(b, repo, BOTH_PASS,
                      unverified="컴파일 — 이 머신에 MSVC 없음")
     assert out["result"] == "merged" and out["unverified"] == "컴파일 — 이 머신에 MSVC 없음"
     assert b.rows["s1"]["status"] == "closed"
