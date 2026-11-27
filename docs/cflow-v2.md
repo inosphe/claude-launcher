@@ -171,6 +171,7 @@ nodes:
     verify: "uv run --no-sync pytest -q tests/test_x.py"
     executor: inline                  # 또는 선호 순서 목록 [session, subagent, inline]
     session_workflow: oneshot-job-v2  # session 자식이 받아 뜨는 v2 런(7절), executor에 session이 있을 때만
+    session_inputs: {mode: "$params.mode"}  # 그 런의 시작 입력(7절), session_workflow가 있을 때만
     needs: [tools.restrict]           # 실행 주체에 추가로 요구하는 capability
     returns:
       ok:   {files: list, summary: str}
@@ -1668,7 +1669,17 @@ inputs:
     셸에서 실행하면 거절한다. 멈춘 런에도 쓸 수 있고(아무것도 진행시키지 않는다),
     끝난 런은 거절한다. 쓰고 나면 드라이버 세션에 새 값을 알리는 한 줄이 타이핑된다.
     MCP에는 이 경로가 없다 — 에이전트가 사람이 켠 승인 게이트를 끌 수 없게 한다.
-  - 셋 모두 엔진 함수 `runtime.set_input` 하나를 부른다(`caller` agent/user).
+  - `set_by: [user]`만 선언한 입력(`inputs.user_only`)은 관리 세션이 `user` 경로로
+    바꾸지 못한다(claunch-yunqs). 판정 근거는 요청이 스스로 밝힌 세션이다:
+    `POST /api/cflow2/input`은 헤더 `X-Claunch-Actor`의 `agent:<세션>`(관리 세션
+    셸의 `daemon_client`가 보낸다), CLI `--user`는 셸의 `CLAUNCH_SESSION`이다. 그
+    세션이 런 드라이버의 부모(`runtime.gate_authority`가 `parent`)면 허용한다.
+    `set_by`에 `agent`도 있는 입력은 지금처럼 어느 호출자에게나 `user` 경로가
+    열려 있다. 이 검사는 선언을 읽을 뿐 증명하지 않는다: 헤더 없이 보낸 요청과
+    `CLAUNCH_SESSION`을 지운 셸은 사람으로 판정된다(데몬 재기동 게이트와 같은
+    한계, AGENTS.md).
+  - 셋 모두 엔진 함수 `runtime.set_input` 하나를 부른다(`caller` agent/user, 관리
+    세션이 밝힌 이름은 `agent`).
 - `agent`의 덮어쓰기 금지: 현재 값이 비어 있을 때(`null`, 빈 문자열, 빈 목록)만
   쓴다. 값이 있으면 거절하고 오류에 현재 값을 싣는다. 시작할 때 데몬이 넣은 Board
   이슈도 이 규칙으로 보호된다. `default`가 비어 있지 않은 입력은 시작 때 그 값을
@@ -5283,6 +5294,18 @@ fallback하게 한다(`Cflow2Clock.stalled`).
   `delegation_cwd`를 선언하면 위임 id, 위임한 런의 scope, 런 디렉터리가 채워진다
   (선언한 것만 보낸다 — 선언하지 않은 입력은 시작이 거절한다). 이름이 해석되지
   않거나 컴파일되지 않으면 spawn이 실패하고 위임은 다음 실행 주체로 넘어간다.
+  작업의 `session_inputs: {<입력>: <값>}`은 그 런의 시작 입력을 더 준다
+  (claunch-yunqs). 값은 `with:`와 같이 쓴다: `$`가 든 문자열은 식이고 자식을 띄우는
+  순간 위임된 작업의 자리에서 평가된다(`params`, `data`, `result` 등). 그 밖은
+  리터럴이고 `{lit: V}`/`{expr: E}`로 명시할 수 있다. `session_workflow` 없이 쓰거나
+  위의 세 이름을 쓰면 컴파일 오류다. 이름이 그 워크플로의 `inputs`에 없거나 값이
+  평가되지 않으면 자식을 띄우지 않고 위임을 다음 실행 주체로 넘긴다(routing slot이
+  해석되지 않을 때와 같다) — 선언된 세 입력과 달리 조용히 빼지 않는다. 값의 type은
+  그 런의 시작 검사가 본다.
+- `session` 자식의 부모는 위임한 런 슬롯의 세션이다(`store.session_of`): side 런
+  (`s15@main+sync`)과 호출된 procedure의 런(`s15@main~c2`)에서도 `s15`다
+  (claunch-yunqs). 정적 `call:`로 합친 procedure 파일의 작업이 그 파일의
+  `routing_slots`를 가리키면 slot id는 include와 같이 `<그 파일의 name>/<slot>`이다.
   패키지의 `oneshot-job-v2`가 이 용도의 워크플로다: job 하나(브리프 수행과 제출)
   뒤에 에이전트의 `finish` 선택이 있고, `done`을 고르면 런이 끝나 데몬이 종결
   기록을 남기고 세션을 종료한다.

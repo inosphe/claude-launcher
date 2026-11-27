@@ -236,7 +236,8 @@ LIBRARY_KEYS = ("cflow", "name", "description", "kind", "include", "fragments", 
 TASK_KEYS = (
     "title", "prompt", "done_when", "verify", "ask", "executor", "needs",
     "returns", "effects", "paths", "budget", "rules", "strict_budget",
-    "do", "triggers", "restart", "force_target", "session_workflow", "routing_slot", "calls",
+    "do", "triggers", "restart", "force_target", "session_workflow", "session_inputs",
+    "routing_slot", "calls",
     "sims",
     # the task may run a forkable callee in a quick-fork (docs 2.12.2)
     "fork_calls",
@@ -944,6 +945,10 @@ def _procedure(ctx: _Ctx, name: str, file: str, line: int) -> _Proc:
     if key not in ctx.included:
         ctx.included.add(key)
         _absorb(ctx, doc, path.name)
+        # A task the procedure defines may name one of its routing_slots, as
+        # a task of an included file does; without this the slot check found
+        # none declared and refused the caller (claunch-yunqs impl-0).
+        _absorb_slots(ctx, doc, path.name)
     proc = _Proc(
         name=name, body=doc["body"], tasks=_file_tasks(ctx, doc, path.name),
         params=_params(ctx, path.name, doc.get("params"), _key_line(doc, "params")),
@@ -1069,6 +1074,7 @@ def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line:
                 raise ctx.err(tfile, tline, f"task {name!r}: '{key}' needs somebody "
                               f"to run the task, and executor 'engine' finishes it here")
     session_workflow = _session_workflow(ctx, tfile, name, raw, executor, tline)
+    session_inputs = _session_inputs(ctx, tfile, name, raw, session_workflow, tline)
     routing_slot = _routing_slot(ctx, tfile, name, raw, executor, tline)
 
     nid = _alloc(ctx, sc.prefix + name)
@@ -1100,6 +1106,8 @@ def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line:
         node.props["requires"] = requires
     if session_workflow:
         node.props["session_workflow"] = session_workflow
+    if session_inputs:
+        node.props["session_inputs"] = session_inputs
     if routing_slot:
         node.props["routing_slot"] = routing_slot
         ctx.slot_refs.append((nid, routing_slot, tfile, tline))
@@ -1217,6 +1225,36 @@ def _session_workflow(ctx: _Ctx, file: str, name: str, raw: Dict[str, Any],
         raise ctx.err(file, where, f"task {name!r}: session_workflow names the run of a "
                                    f"'session' executor's child, and executor has no session")
     return value.strip()
+
+
+#: Start inputs the engine itself gives a ``session_workflow`` child
+#: (``daemon/cflow2_exec.DELEGATION_INPUTS``): ``session_inputs`` may not set
+#: them, or a chart could point a child at another run's delegation.
+ENGINE_SESSION_INPUTS = ("delegation", "delegation_scope", "delegation_cwd")
+
+
+def _session_inputs(ctx: _Ctx, file: str, name: str, raw: Dict[str, Any],
+                    session_workflow: Optional[str], line: int) -> Dict[str, Dict[str, Any]]:
+    """``session_inputs: {<input>: <value>}``: start inputs of the
+    ``session_workflow`` run the child is spawned on (claunch-yunqs), written
+    like ``with:`` -- a string holding ``$`` is an expression evaluated when
+    the child is spawned, anything else a literal. The names are checked
+    against that workflow's ``inputs`` when the child is spawned (the
+    workflow is resolved then, from the run's layers); an undeclared name
+    reroutes the delegation instead of being dropped."""
+    value = raw.get("session_inputs")
+    if value is None:
+        return {}
+    where = _key_line(raw, "session_inputs", line)
+    if not session_workflow:
+        raise ctx.err(file, where, f"task {name!r}: session_inputs are start inputs of the "
+                                   f"session_workflow run, and the task names none")
+    values = _values(ctx, file, value, f"task {name!r} session_inputs", where)
+    taken = sorted(set(values) & set(ENGINE_SESSION_INPUTS))
+    if taken:
+        raise ctx.err(file, where, f"task {name!r}: session_inputs may not set "
+                                   f"{', '.join(taken)} -- the engine gives the child those")
+    return values
 
 
 def _calls(ctx: _Ctx, file: str, name: str, raw: Dict[str, Any], line: int) -> List[str]:

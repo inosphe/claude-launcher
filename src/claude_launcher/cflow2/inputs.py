@@ -844,6 +844,12 @@ def check(schema_: Dict[str, Dict[str, Any]], raw: Optional[Dict[str, Any]],
     return values
 
 
+def user_only(decl: Optional[Dict[str, Any]]) -> bool:
+    """Whether an input declaration lets a person alone change it after the
+    start: ``set_by`` names ``user`` and nothing else (claunch-yunqs)."""
+    return list((decl or {}).get("set_by") or []) == [SETTER_USER]
+
+
 def settle(schema_: Dict[str, Dict[str, Any]], values: Dict[str, Any], name: str,
            raw: Any, setter: str,
            constraints_: Optional[List[Dict[str, Any]]] = None,

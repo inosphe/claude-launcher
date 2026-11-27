@@ -767,6 +767,13 @@ def _values(r: Run, iid: Optional[str], spec: Any) -> Dict[str, Any]:
     return out
 
 
+def eval_values(r: Run, iid: Optional[str], spec: Any) -> Dict[str, Any]:
+    """:func:`_values` for the daemon: a ``session`` task's ``session_inputs``
+    evaluated in the delegated task's scope when its child is spawned
+    (claunch-yunqs)."""
+    return _values(r, iid, spec)
+
+
 _REF = re.compile(r"\$\{([^}]*)\}")
 _CALL_START = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*\(")
 
@@ -6791,7 +6798,8 @@ def delegate_reroute(delegation: str, cause: str, *, cwd: Optional[str] = None,
 
 def set_input(name: str, value: Any, *, session: str = "", caller: str = CALLER_AGENT,
               cwd: Optional[str] = None, scope: Optional[str] = None,
-              now: Optional[float] = None, catalog: Any = None) -> Dict[str, Any]:
+              now: Optional[float] = None, catalog: Any = None,
+              agent: str = "") -> Dict[str, Any]:
     """Write a started run's start input ``name`` (docs/cflow-v2.md 2.6):
     ``data.inputs.<name>`` takes ``value``, checked by :func:`.inputs.settle`
     with the start's type, enum and constraint checks.
@@ -6804,10 +6812,21 @@ def set_input(name: str, value: Any, *, session: str = "", caller: str = CALLER_
     ``input_set {name, value, by, was}``. Returns the status payload.
 
     ``catalog`` checks an input with ``options:`` (:mod:`.inputs`); without
-    one it is checked as a plain string."""
+    one it is checked as a plain string.
+
+    ``agent`` is the managed session a ``user`` write declares it comes from
+    (the ``X-Claunch-Actor`` header of ``POST /api/cflow2/input``, the
+    ``CLAUNCH_SESSION`` of the shell running ``claunch cflow2 input --user``).
+    An input whose ``set_by`` names ``user`` alone is refused to it unless it
+    is the driver's parent, the one session that may answer this run's person
+    gates (:func:`gate_authority`) -- claunch-yunqs. Every other input keeps
+    the ``user`` path for any caller. The check reads a declaration, not a
+    proof: a caller that clears ``CLAUNCH_SESSION`` or sends no header is
+    taken for the person, like the daemon restart gate (AGENTS.md)."""
     from . import inputs as inputs_mod
 
     session = str(session or "").strip()
+    agent = str(agent or "").strip()
     person = caller == CALLER_USER
 
     def op(r: Run) -> None:
@@ -6818,6 +6837,13 @@ def set_input(name: str, value: Any, *, session: str = "", caller: str = CALLER_
                             f"{driver_of(r.state) or 'no session'}; "
                             f"{session or 'an unmanaged caller'} may not write its inputs")
         meta = r.chart.meta or {}
+        decl = (meta.get("inputs") or {}).get(name)
+        if (person and agent and inputs_mod.user_only(decl)
+                and gate_authority(r.state, agent) != CALLER_PARENT):
+            raise FlowError(f"input not written: {name!r} is set by a person only "
+                            f"(set_by: [user]), and this request comes from session "
+                            f"{agent}. Change it from the web UI or a terminal outside "
+                            f"the managed sessions")
         data = r.state.setdefault("data", {})
         current = dict(data.get("inputs") or {})
         setter = inputs_mod.SETTER_USER if person else inputs_mod.SETTER_AGENT

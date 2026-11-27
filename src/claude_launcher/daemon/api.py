@@ -11053,10 +11053,17 @@ async def h_cflow2_input(request: web.Request) -> web.Response:
     name = str(body.get("name") or "").strip()
     if not name:
         return json_error(400, "'name' required in the JSON body")
+    # A managed session's request names itself in X-Claunch-Actor
+    # (daemon_client sends agent:<$CLAUNCH_SESSION>); set_input refuses it an
+    # input only a person sets (claunch-yunqs). A declaration, not a proof:
+    # a request without the header is taken for the person (actors.py).
+    actor = actors.from_request(request)
+    agent = str(actor.get("name") or "") if actor.get("kind") == actors.AGENT else ""
     payload = await asyncio.to_thread(
         cflow2_runtime.set_input, name, body.get("value"),
         caller=cflow2_runtime.CALLER_USER, cwd=cwd, scope=scope,
         catalog=cflow2_web.input_catalog(_scope_profile(request.app["manager"], scope)),
+        agent=agent,
     )
     got = json.dumps((payload.get("inputs") or {}).get(name), ensure_ascii=False)
     payload["nudge_scheduled_sessions"] = await _nudge_sessions(

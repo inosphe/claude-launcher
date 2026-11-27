@@ -1023,10 +1023,17 @@ def _cmd_input(args: argparse.Namespace) -> int:
     cwd = _run_dir(args)
     if args.user:
         _refuse_own_session(cwd, args.scope, "input --user")
+        # A managed session's shell (other than the driver's, refused above)
+        # declares itself through CLAUNCH_SESSION: set_input refuses it an
+        # input only a person sets, unless it is the driver's parent
+        # (claunch-yunqs). A declaration, not a proof -- a shell that clears
+        # the variable is taken for the person, as for the restart gate.
+        agent = os.environ.get(store.SESSION_ENV, "").strip()
         # a person's shell is not the driver: its profile is not the run's
         payload = runtime.set_input(args.name, value, caller=runtime.CALLER_USER,
                                     cwd=cwd, scope=args.scope,
-                                    catalog=_input_catalog(None, from_env=False))
+                                    catalog=_input_catalog(None, from_env=False),
+                                    agent=agent)
     else:
         session = os.environ.get(store.SESSION_ENV, "").strip()
         runtime.authorize(cwd=cwd, scope=args.scope, session=session)
