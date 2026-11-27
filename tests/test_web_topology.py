@@ -1240,19 +1240,41 @@ def _check_runner(node):
     return runner
 
 
+#: An assignment to process.env.TZ (``process.env.TZ = ...`` or
+#: ``process.env["TZ"] = ...``, not a comparison).
+_SETS_TZ = re.compile(r"""process\.env(?:\.TZ|\[\s*["']TZ["']\s*\])\s*=(?!=)""")
+
+
+def _sets_time_zone(path):
+    """True when the harness sets its own time zone. In a worker thread
+    `process.env` is the thread's own copy, and assigning TZ there does not
+    change the time zone the thread's Date uses: with the host at TZ=UTC a
+    harness that sets Asia/Seoul sees offset 0 in the runner and -540 in its
+    own process (claunch-kj7f1 review). Such a harness runs in its own process."""
+    return bool(_SETS_TZ.search(Path(path).read_text(encoding="utf-8")))
+
+
+def _run_check(node, path, runner):
+    """(CompletedProcess, start time) for one ``*_check.js``: in ``runner``,
+    or in its own node process when it sets its time zone or the runner could
+    not answer."""
+    started = time.monotonic()
+    proc = None if _sets_time_zone(path) else runner.run(path)
+    if proc is None:
+        started = time.monotonic()
+        proc = _run_node(
+            [node, str(path)],
+            capture_output=True, text=True, encoding="utf-8", timeout=CHECK_TIMEOUT,
+        )
+    return proc, started
+
+
 @pytest.mark.parametrize("script", CHECKS)
 def test_topology_diagram_logic(script):
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed")
-    started = time.monotonic()
-    proc = _check_runner(node).run(WEB / script)
-    if proc is None:   # the runner could not answer; the harness gets its own process
-        started = time.monotonic()
-        proc = _run_node(
-            [node, str(WEB / script)],
-            capture_output=True, text=True, encoding="utf-8", timeout=CHECK_TIMEOUT,
-        )
+    proc, started = _run_check(node, WEB / script, _check_runner(node))
     assert proc.returncode == 0, _node_failure(script, proc, started)
 
 
@@ -1328,21 +1350,54 @@ def test_the_check_runner_ends_a_harness_at_its_timeout(tmp_path):
         runner.close()
 
 
+def test_a_harness_that_sets_its_time_zone_keeps_it(tmp_path, monkeypatch):
+    """A harness that sets process.env.TZ sees that zone whatever the host's:
+    it runs in its own process, and the runner is not asked. The same script
+    in the runner sees the host's zone, which is why (claunch-kj7f1 review)."""
+    script = tmp_path / "tz_check.js"
+    script.write_text(
+        'process.env.TZ = "Asia/Seoul";\n'
+        "const off = new Date(Date.UTC(2026, 0, 1)).getTimezoneOffset();\n"
+        "console.log(off);\n"
+        "if (off !== -540) process.exit(7);\n", encoding="utf-8")
+    monkeypatch.setenv("TZ", "UTC")
+    runner = _runner_or_skip()
+    try:
+        proc, _ = _run_check(runner.node, script, runner)
+        assert runner.proc is None, "a harness that sets TZ is not sent to the runner"
+        assert proc.returncode == 0 and proc.stdout.strip() == "-540", proc.stdout + proc.stderr
+        in_worker = runner.run(script)
+    finally:
+        runner.close()
+    assert in_worker is not None and in_worker.returncode == 7 and in_worker.stdout.strip() == "0", (
+        "in a worker the TZ assignment does not move the zone")
+    to_runner_naming_tz = [
+        s for s in CHECKS
+        if not _sets_time_zone(WEB / s) and re.search(r"\bTZ\b", (WEB / s).read_text(encoding="utf-8"))]
+    assert to_runner_naming_tz == [], "a harness sent to the runner names TZ; it would see the host's zone there"
+    cmp = tmp_path / "cmp_check.js"
+    cmp.write_text('if (process.env.TZ === "UTC") {}\n', encoding="utf-8")
+    assert not _sets_time_zone(cmp), "a comparison is not an assignment"
+
+
 def test_a_runner_that_cannot_answer_hands_the_harness_back(tmp_path):
     """``None`` is only for a broken runner: one that exits without an answer,
     or answers with something that is not one. The test then runs the harness
     in its own process."""
     node = _runner_or_skip().node
     script = tmp_path / "x_check.js"
-    script.write_text("", encoding="utf-8")
+    script.write_text("console.log('ran alone'); process.exitCode = 4;", encoding="utf-8")
     for body in ("process.exit(0);", "process.stdin.once('data', () => console.log('not json'));"):
         broken = tmp_path / "broken.cjs"
         broken.write_text(body, encoding="utf-8")
         runner = CheckRunner(node, argv=[node, str(broken)])
         try:
             assert runner.run(script) is None, body
+            proc, _ = _run_check(node, script, runner)
         finally:
             runner.close()
+        # the harness ran in its own process and its own verdict came back
+        assert proc.returncode == 4 and "ran alone" in proc.stdout, body
 
 
 def test_every_harness_is_registered():

@@ -19,6 +19,14 @@
    Only one harness runs at a time: the next line is read after the answer
    to the previous one is written. The process ends when stdin closes.
 
+   What a worker does not isolate: `process.env` in a worker is the thread's
+   own copy, and assigning `process.env.TZ` there does not change the time
+   zone its Date uses. With the host at TZ=UTC a harness that sets
+   Asia/Seoul sees offset 0 here and -540 in its own process. So
+   test_web_topology.py does not send a harness whose source assigns
+   process.env.TZ to this runner (`_sets_time_zone`); it runs in its own
+   process.
+
    The worker loads the harness through PRELUDE, which changes one thing:
    `fs.readFileSync(p, "utf8")` (or `{encoding: "utf8"}`) reads the bytes and
    decodes them with `Buffer#toString("utf8")`. Both decode the same way and
