@@ -292,7 +292,8 @@ def test_a_full_budget_asks_for_nothing_and_heartbeats_go_on(tmp_path):
         leases_before = rec.paths().count("/pool/lease")
         beats_before = rec.paths().count("/pool/heartbeat")
         # The daemon asks for 0.3 s; the worker keeps at least 1 s between beats,
-        # so two more beats span at least 2 s of a full budget.
+        # so two more beats span at least ~1 s of a full budget (the first may
+        # leave right after the count).
         await until(lambda: rec.paths().count("/pool/heartbeat") >= beats_before + 2,
                     "two more heartbeats")
         leases_after = rec.paths().count("/pool/lease")
@@ -362,7 +363,8 @@ def _released_with(tmp_path, make_job, legacy=False):
         else:
             await until(lambda: released(), "the job to be released", timeout=60)
             # Several lease rounds pass without the job coming back to the
-            # worker that released it: three more lease requests are answered.
+            # worker that released it: three more lease requests are sent (the
+            # Recorder counts at sending, so two of them have been answered).
             asked = rec.paths().count("/pool/lease")
             await until(lambda: rec.paths().count("/pool/lease") >= asked + 3,
                         "three more lease rounds")
