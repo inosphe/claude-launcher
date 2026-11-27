@@ -227,6 +227,9 @@ MCP_SESSION_ENV = (
     projects.SESSION_ENV,
     "CLAUNCH_SCRATCH",
     "CLAUNCH_TEST_DIR",
+    # the daemon's /mcp URL (daemon/mcp_endpoint.URL_ENV, claunch-2tt2r.2):
+    # set in every session, so a codex MCP process sees what its shell sees
+    "CLAUNCH_MCP_URL",
     daemon_paths.INSTANCE_ENV,
     *instance_manifest.ENV_VARS,
 )

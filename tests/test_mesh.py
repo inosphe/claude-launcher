@@ -1731,7 +1731,10 @@ def test_mesh_install_project(tmp_path, home):
     assert not [line for line in done if line.startswith("workflow ->")]
     doc = json.loads((tmp_path / ".mcp.json").read_text(encoding="utf-8"))
     server = doc["mcpServers"]["claunch"]
-    assert server["args"][-1] == "mcp"
+    # the entry daemon.mcp_transport names (http by default, claunch-2tt2r.2)
+    from claude_launcher import install
+
+    assert server == install.claude_mcp_server_def()
     skill = (tmp_path / ".claude" / "skills" / "mesh" / "SKILL.md").read_text(
         encoding="utf-8"
     )
