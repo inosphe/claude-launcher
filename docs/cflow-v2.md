@@ -367,7 +367,10 @@ ask:
     「사람은 사유 없이 답해도 된다」(2.11)의 유일한 예외다. 이 옵션을 고르면 대시보드의
     알림 카드와 스레드 카드가 보내기 전에 입력창을 띄운다. 터미널 빠른 선택과 run
     페이지도 사유 칸을 채워야 보낸다.
-  - `optional`: 글을 줄 수도 있고 비워 둘 수도 있다. 카드는 입력창 없이 바로 보낸다.
+  - `optional`: 글을 줄 수도 있고 비워 둘 수도 있다. 알림 카드와 터미널 빠른 선택은
+    같은 입력창을 띄우되 빈 칸으로도 보낸다(claunch-wulwa). 스레드 카드와 run 페이지는
+    칸이 비어도 보낸다. 웹은 차트가 선언한 값만 따른다 — `required`로 컴파일된 옛
+    차트는 계속 빈 답을 막는다.
   - `input_label`은 입력창에 보이는 한 줄이다. `input` 없이 쓰면 컴파일 오류다.
   - status 페이로드(`asks[].options[]`, `choices[].options[]`, 대시보드 rail,
     `thread_ask gate=`의 옵션)는 선언된 키만 싣는다. 선언하지 않은 옵션은 전과 같다.
@@ -2374,12 +2377,16 @@ choose(`proceed` | `act`, `require_reason`)이고, 남은 항목의 처분은 �
 실행 중인 표적 테스트나 통합 요청 직전 재측정을 사람이 생략하는 런의 선택(`test-skip-gate`, claunch-dsr4o; `integration-test-skip-gate`, claunch-h1xil)은 claunch-az237.8.1에서 없어졌다. 그 생략은 세션 헤더바·Window 페이지의 window 판정(skip/reject)이고, 판정된 실행의 exit 코드와 영수증 `human_verdict`를 `targeted-test`(재측정이면 `integration-validation`)가 읽는다.
 `workspace-gate`는 작업 위치의 불합치나 판정 불가에 대해 `current`,
 `new-worktree`, `retry`, `stop` 중 하나를 사람이 선택한다. `new-worktree`의
-사유에는 대상 저장소의 절대 경로를 적는다. 선택한 워크트리는 세션의 작업
+사유에는 대상 저장소의 절대 경로(또는 `~/...`)를 적는다. 비우면 현재 저장소 —
+런 저장 위치가 속한 저장소의 주 체크아웃(`git worktree list --porcelain`의 첫
+항목, `claunch workspace current-repository`, `work_checkout.current_repository`)
+— 에 만든다(claunch-wulwa, `input: optional`). 선택한 워크트리는 세션의 작업
 위치로 기록하고, 런 저장 위치와 이슈 보드는 유지한다. `stop`은 사람이
 `resume`을 선택할 때까지 기다린다. 저장된 위치가 Git 저장소나 브랜치와
 일치하지 않으면 검사와 착지 판정이 중단된다.
-터미널 빠른 선택은 `new-worktree`를 누르면 경로 입력창을 열고, 실행 화면은
-사유 입력란에 경로가 있어야 해당 선택을 전송한다.
+터미널 빠른 선택과 알림 카드는 `new-worktree`를 누르면 경로 입력창을 열고, 빈
+칸으로 보내면 현재 저장소다. `input: required`로 컴파일된 옛 차트에서는 지금처럼
+경로가 있어야 전송한다.
 같은 형태의 승인이 뒤에 더해졌다(claunch-101wi). 에이전트의 자체 판정
 (`chooser: agent`, `require_reason`)이 부정일 때만 서고, 거절(`decline`)은
 `on_decline` 결과로 끝나 감싸는 `try`가 받는다:
