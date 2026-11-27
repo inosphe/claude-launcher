@@ -16,6 +16,13 @@ _ITEMS = {"type": "array", "description": "items to place; default: the session 
           "items": {"type": "object", "properties": {
               "kind": {"type": "string", "enum": ["session", "issue"]}, "ref": {"type": "string"}},
               "required": ["kind", "ref"]}}
+#: What category_items returns by default (claunch-trh9f.15): this many items,
+#: each placement reason cut to this many characters. ``total`` and ``omitted``
+#: say what was left out; ``full=true`` returns everything.
+ITEMS_DEFAULT = 20
+REASON_BRIEF = 120
+
+
 TOOLS = [
     {"name": "category_tree", "description":
      "The workspace's category tree: a keyword index of what sessions and issues are about "
@@ -30,10 +37,17 @@ TOOLS = [
          "workspace": _WORKSPACE, "query": {"type": "string"},
          "limit": {"type": "integer", "minimum": 1, "maximum": 100}}, "required": ["query"]}},
     {"name": "category_items", "description":
-     "The sessions and issues placed in one category node (and, by default, the nodes below it).",
+     "The sessions and issues placed in one category node (and, by default, the nodes below it), "
+     f"newest placement first. The answer lists at most {ITEMS_DEFAULT} items ('total' is the whole "
+     f"count, 'omitted' what was left out) and cuts each placement 'reason' to {REASON_BRIEF} characters; "
+     "limit raises or lowers that cap and full=true returns every item with whole reasons.",
      "inputSchema": {"type": "object", "properties": {
          "workspace": _WORKSPACE, "node_id": {"type": "string"},
-         "descendants": {"type": "boolean"}}, "required": ["node_id"]}},
+         "descendants": {"type": "boolean"},
+         "limit": {"type": "integer", "minimum": 1, "description":
+                   f"at most this many items (default {ITEMS_DEFAULT}; none with full=true)"},
+         "full": {"type": "boolean", "description":
+                  "every item with its whole reason (default false)"}}, "required": ["node_id"]}},
     {"name": "category_assign", "description":
      "Place items in the category tree: {node_id} puts them in an existing node (moving them "
      "from wherever they were; an item sits in one node). {new: {parent_id, label, aliases, "
@@ -117,6 +131,36 @@ def _client():
     return client
 
 
+def _brief_items(doc, limit, *, cut_reasons):
+    """``doc`` with its items capped at ``limit`` (None: no cap) and, when
+    ``cut_reasons``, each reason cut; ``details`` keeps the kept items only."""
+    items = doc.get("items") if isinstance(doc, dict) else None
+    if not isinstance(items, list):
+        return doc
+    kept = items if limit is None else items[:limit]
+    cut = 0
+    rows = []
+    for it in kept:
+        reason = it.get("reason") if isinstance(it, dict) else None
+        if cut_reasons and isinstance(reason, str) and len(reason) > REASON_BRIEF:
+            it = {**it, "reason": reason[:REASON_BRIEF] + "\u2026", "reason_chars": len(reason)}
+            cut += 1
+        rows.append(it)
+    out = {**doc, "items": rows, "total": len(items)}
+    details = doc.get("details")
+    if isinstance(details, dict) and len(kept) < len(items):
+        names = {f"{it.get('kind')}:{it.get('ref')}" for it in kept if isinstance(it, dict)}
+        out["details"] = {k: v for k, v in details.items() if k in names}
+    omitted = len(items) - len(kept)
+    if omitted:
+        out["omitted"] = omitted
+    if omitted or cut:
+        out["note"] = ((f"{omitted} item(s) left out of {len(items)}; " if omitted else "") +
+                       (f"{cut} reason(s) cut to {REASON_BRIEF} characters; " if cut else "") +
+                       "pass full=true for everything, or limit for a larger page")
+    return out
+
+
 def call_tool(name, args):
     if name not in {tool["name"] for tool in TOOLS}:
         raise CategoryMcpError(f"unknown tool {name!r}")
@@ -139,8 +183,13 @@ def call_tool(name, args):
     if name == "category_search":
         return client.get("/api/category/search?" + urlencode({
             **selection, "q": args.get("query", ""), "limit": args.get("limit", 20)}))
-    return client.get("/api/category/nodes/" + quote(str(args.get("node_id", "")), safe="")
-                      + "/items?" + urlencode({**selection, "descendants": "0" if args.get("descendants") is False else "1"}))
+    doc = client.get("/api/category/nodes/" + quote(str(args.get("node_id", "")), safe="")
+                     + "/items?" + urlencode({**selection, "descendants": "0" if args.get("descendants") is False else "1"}))
+    full = bool(args.get("full"))
+    limit = args.get("limit")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        limit = None if full else ITEMS_DEFAULT
+    return _brief_items(doc, limit, cut_reasons=not full)
 
 
 SERVER = mcp_rpc.Server(name="claunch-category", tools=tuple(TOOLS), dispatch=call_tool,

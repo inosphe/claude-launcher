@@ -5,6 +5,10 @@ from . import daemon_client, mcp_rpc
 from claude_launcher import request_context
 
 
+#: A list inside an item's ``run`` longer than this is answered by its length
+#: (claunch-trh9f.15): one run's selected test files were 12,000 characters.
+LIST_BRIEF = 10
+
 TOOLS = [{
     "name": "artifact_cleanup",
     "description": (
@@ -22,10 +26,15 @@ TOOLS = [{
         "a schedule was standing before this call. A plan whose response carries "
         "'scheduled' means this session already has a cleanup waiting, so do not submit "
         "that plan_id. Any other denial must "
-        "be reported, not retried through shell commands or another tool."
+        "be reported, not retried through shell commands or another tool. An item's "
+        "'run' names the test run that produced it; a list in it longer than "
+        f"{LIST_BRIEF} entries (the selected test files) is answered as '<name>_count', "
+        "and full=true returns the lists."
     ),
     "inputSchema": {"type": "object", "additionalProperties": False,
-                    "properties": {"plan_id": {"type": "string"}}},
+                    "properties": {"plan_id": {"type": "string"},
+                                   "full": {"type": "boolean", "description":
+                                            "the whole run records, lists included (default false)"}}},
 }]
 
 
@@ -33,9 +42,30 @@ class CleanupMcpError(ValueError):
     pass
 
 
+def _brief_run(run):
+    out = {}
+    for key, value in run.items():
+        if isinstance(value, list) and len(value) > LIST_BRIEF:
+            out[key + "_count"] = len(value)
+        else:
+            out[key] = value
+    return out
+
+
+def _brief_plan(doc):
+    """A plan or apply answer with the long lists of each item's ``run`` named
+    by their length. Path, status, bytes, files, reason and the run's other
+    fields (tree, kind, seconds) stay: they are what a plan is read for."""
+    items = doc.get("items") if isinstance(doc, dict) else None
+    if not isinstance(items, list):
+        return doc
+    return {**doc, "items": [{**i, "run": _brief_run(i["run"])} if isinstance(i, dict) and isinstance(i.get("run"), dict)
+                             else i for i in items]}
+
+
 def call_tool(name, args):
-    if name != "artifact_cleanup" or set(args) - {"plan_id"}:
-        raise CleanupMcpError("only artifact_cleanup with optional plan_id is accepted")
+    if name != "artifact_cleanup" or set(args) - {"plan_id", "full"}:
+        raise CleanupMcpError("only artifact_cleanup with optional plan_id and full is accepted")
     session = request_context.getenv("CLAUNCH_SESSION")
     if not session:
         raise CleanupMcpError("artifact_cleanup requires $CLAUNCH_SESSION")
@@ -47,7 +77,8 @@ def call_tool(name, args):
     client, why = daemon_client.connect_with_diagnosis()
     if client is None:
         raise CleanupMcpError(daemon_client.unreachable_reason(why))
-    return client.post("/api/artifact-cleanup", body, timeout=120)
+    doc = client.post("/api/artifact-cleanup", body, timeout=120)
+    return doc if args.get("full") is True else _brief_plan(doc)
 
 
 SERVER = mcp_rpc.Server(name="claunch-artifact-cleanup", tools=tuple(TOOLS),

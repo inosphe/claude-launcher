@@ -549,6 +549,40 @@ def test_mcp_binds_session_and_rejects_paths(monkeypatch):
         mcp.call_tool("artifact_cleanup", {})
 
 
+def _plan_with_selection(n):
+    return {"plan_id": "t", "session": "s1", "items": [
+        {"path": "/b/s1-a", "status": "ready", "bytes": 10, "files": 2, "kind": "test",
+         "run": {"tree": "abc", "selection": [f"tests/test_{i}.py" for i in range(n)], "seconds": 9}},
+        {"path": "/b/s1-b", "status": "cleanup_pending", "reason": "unknown"}]}
+
+
+def test_mcp_names_long_run_lists_by_length_and_full_restores_them(monkeypatch):
+    plan = _plan_with_selection(300)
+    calls = []
+    client = SimpleNamespace(post=lambda *a, **kw: calls.append((a, kw)) or plan)
+    monkeypatch.setattr(mcp.daemon_client, "connect_with_diagnosis", lambda: (client, ""))
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    brief = mcp.call_tool("artifact_cleanup", {})
+    run = brief["items"][0]["run"]
+    assert run == {"tree": "abc", "selection_count": 300, "seconds": 9}
+    assert brief["items"][0]["path"] == "/b/s1-a" and brief["items"][1] == plan["items"][1]
+    assert mcp.call_tool("artifact_cleanup", {"full": True}) == plan
+    # full is the reader's view only: the daemon is asked for the same thing
+    assert calls[0][0][1] == calls[1][0][1] == {"session": "s1"}
+    mcp.call_tool("artifact_cleanup", {"plan_id": "t", "full": True})
+    assert calls[2][0][1] == {"session": "s1", "plan_id": "t"}
+
+
+def test_mcp_keeps_short_run_lists_and_answers_without_items(monkeypatch):
+    short = _plan_with_selection(mcp.LIST_BRIEF)
+    answers = iter([short, {"status": "scheduled", "reason": "busy"}])
+    client = SimpleNamespace(post=lambda *a, **kw: next(answers))
+    monkeypatch.setattr(mcp.daemon_client, "connect_with_diagnosis", lambda: (client, ""))
+    monkeypatch.setenv("CLAUNCH_SESSION", "s1")
+    assert mcp.call_tool("artifact_cleanup", {}) == short
+    assert mcp.call_tool("artifact_cleanup", {"plan_id": "t"}) == {"status": "scheduled", "reason": "busy"}
+
+
 def test_api_holds_exclusive_window_and_reports_busy(setup, monkeypatch):
     service, root, _, _ = setup
     mine = completed(root / "s1c1012000000")
