@@ -34830,12 +34830,50 @@ function closeDetailWindow() {
   if (!win || win.classList.contains("hidden")) return;
   win.classList.add("hidden");
   FloatPool.forget(DETAIL_WIN);
+  // The windows a click opened hang off the panel's floating moment: the
+  // panel going back into the rail ends it.
+  if (typeof closeTransientFloats === "function") closeTransientFloats();
   paintWinPause(win, false);
   win.classList.remove(WIN_SUSPENDED);
   const view = $("sess-view");
   if (view) view.classList.remove("float-body");
   refitSoon(60);
   syncRenderBudget();
+}
+
+/* A bead link pressed inside the panel while it floats opens the page in a
+   window of its own (claunch-az237.22). One listener on the panel's box
+   covers every surface that draws those links — the Beads panel, the Details
+   panel's beads section, and the issue pane itself — and it stands aside for
+   the links that are not the panel's (a session tag) and for the modifier
+   presses that have always meant "a tab of my own". Docked, the panel keeps
+   the navigation it has always had: there is no window to open into. */
+function followBeadLinkInFloat(e) {
+  if (!beadsPanelFloats()) return false;
+  const t = e && e.target;
+  if (!t || typeof t.closest !== "function") return false;
+  const a = t.closest("a[href^='#/beads/']");
+  if (!a) return false;
+  if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return false;
+  const href = a.getAttribute("href") || "";
+  let id = href.slice("#/beads/".length);
+  if (!id) return false;
+  try { id = decodeURIComponent(id); } catch { /* the id as written */ }
+  if (typeof e.preventDefault === "function") e.preventDefault();
+  openBeadFloat(id);
+  return true;
+}
+
+if ($("sess-view")) {
+  $("sess-view").addEventListener("click", followBeadLinkInFloat);
+}
+// A window a click opened belongs to the page it was opened on. A route
+// change (the window's own 확대 included) takes it down rather than leaving
+// it over whatever page comes next.
+if (typeof window !== "undefined" && window.addEventListener) {
+  window.addEventListener("hashchange", () => {
+    if (typeof closeTransientFloats === "function") closeTransientFloats();
+  });
 }
 
 function winBox(name, key) {
@@ -34955,6 +34993,10 @@ function writeWinBox(host, box) {
   const name = floatWinOwner(host);
   if (!name || !host) return;
   const key = host.dataset.kind;
+  // A click's window (bead:/report:) is not remembered: its key names one
+  // issue or one page, so a stored box would leave an entry per target behind
+  // for a window that never opens twice.
+  if (transientFloatKey(key)) return;
   if (key === SESSION_WIN) {
     setSessLayout(name, {
       termRect: { w: box.w, h: box.h, right: box.right, bottom: box.bottom },
@@ -40991,24 +41033,38 @@ function beadsStartBlock() {
   return box;
 }
 
-function beadsDetailPane() {
+/* The page's issue pane, and the same pane inside a floating window
+   (claunch-az237.22). The reader asked for the bead page in a window without
+   leaving the session, so the component is called with the id and payload to
+   draw instead of reading the page's globals: `focus`/`detail` default to
+   `beadsFocus`/`beadsDetail` (the page), and the window passes its own copy.
+   `opts.embed` drops the three page-level blocks (relation, related, the
+   workspace and start blocks): they read the page's globals and would answer
+   about whichever issue the board tab happens to have open. */
+function beadsDetailPane(focus, detail, opts = {}) {
+  const issueId = focus || beadsFocus;
+  const data = detail === undefined ? beadsDetail : detail;
+  const embed = !!opts.embed;
   const pane = el("div", "beads-detail");
   const head = el("div", "beads-detail-head");
-  head.appendChild(el("h3", null, beadsFocus));
+  head.appendChild(el("h3", null, issueId));
   const close = el("button", "sess-close", "×");
   close.title = "close";
-  close.addEventListener("click", () => { location.hash = "#/beads"; });
+  close.addEventListener("click", () => {
+    if (typeof opts.onClose === "function") opts.onClose();
+    else location.hash = "#/beads";
+  });
   head.appendChild(close);
   pane.appendChild(head);
-  if (!beadsDetail) {
+  if (!data) {
     pane.appendChild(el("p", "wf-note", "loading…"));
     return pane;
   }
-  if (beadsDetail.error) {
-    pane.appendChild(el("p", "wf-warning", beadsDetail.error));
+  if (data.error) {
+    pane.appendChild(el("p", "wf-warning", data.error));
     return pane;
   }
-  const i = beadsDetail.issue || {};
+  const i = data.issue || {};
   pane.appendChild(el("h2", "beads-detail-title", i.title || "(untitled)"));
   const meta = el("div", "beads-detail-meta");
   meta.appendChild(beadsStatusBadge(i.status));
@@ -41026,18 +41082,18 @@ function beadsDetailPane() {
   // Which board this issue is on. One id is unique on its own board and only
   // there, so with a board per workspace the answer belongs beside the id
   // rather than being inferred from whichever tab the reader came in on.
-  if (beadsDetail.root) {
+  if (data.root) {
     const onBoard = ((beadsCache && beadsCache.boards) || [])
-      .find((b) => b.root === beadsDetail.root);
+      .find((b) => b.root === data.root);
     const line = el(
       "p", "beads-bits beads-detail-board",
-      "board " + (beadsDetail.board || beadsNameOfRoot(beadsDetail.root)));
+      "board " + (data.board || beadsNameOfRoot(data.root)));
     line.title = onBoard
       ? beadsBoardWhere(onBoard)
-      : `directory: ${beadsDetail.root}`;
+      : `directory: ${data.root}`;
     pane.appendChild(line);
   }
-  const linked = beadsDetail.sessions || i.sessions ||
+  const linked = data.sessions || i.sessions ||
     ((beadsCache && beadsCache.boards) || []).flatMap((b) =>
       (b.issues || []).filter((row) => row.id === i.id).flatMap((row) => row.sessions || []));
   if (linked.length) {
@@ -41057,18 +41113,20 @@ function beadsDetailPane() {
         "The saved session and conversation files must still exist."));
     }
   }
-  const rel = beadsRelationBlock(i.id || beadsFocus);
-  if (rel) pane.appendChild(rel);
-  if (typeof beadsRelatedBlock === "function") {
-    const near = beadsRelatedBlock(i.id || beadsFocus);
-    if (near) pane.appendChild(near);
+  if (!embed) {
+    const rel = beadsRelationBlock(i.id || issueId);
+    if (rel) pane.appendChild(rel);
+    if (typeof beadsRelatedBlock === "function") {
+      const near = beadsRelatedBlock(i.id || issueId);
+      if (near) pane.appendChild(near);
+    }
+    // The third section of this pane, and the last one still drawn without a
+    // heading. Reports and Comments both announce themselves; the issue's own
+    // text just began, so a reader scrolling in landed in the middle of prose
+    // with nothing saying what it was. One rule draws all three now.
+    pane.appendChild(beadsWorkspaceBlock());
+    pane.appendChild(beadsStartBlock());
   }
-  // The third section of this pane, and the last one still drawn without a
-  // heading. Reports and Comments both announce themselves; the issue's own
-  // text just began, so a reader scrolling in landed in the middle of prose
-  // with nothing saying what it was. One rule draws all three now.
-  pane.appendChild(beadsWorkspaceBlock());
-  pane.appendChild(beadsStartBlock());
   if (i.description) {
     pane.appendChild(el("h4", null, "Description"));
     pane.appendChild(el("pre", "beads-desc", beadsStripMeta(i.description)));
@@ -41078,8 +41136,12 @@ function beadsDetailPane() {
   // every session, so a closed issue whose session ended long ago still hands
   // its write-up back — that reader is the whole point of keeping the pages
   // outside sessions/<name>/ in the first place.
-  const reports = beadsDetail.reports || [];
-  if (reports.length) pane.appendChild(sessReports(reports, { by: "session" }));
+  const reports = data.reports || [];
+  if (reports.length) {
+    pane.appendChild(sessReports(reports, embed
+      ? { by: "session", float: true }
+      : { by: "session" }));
+  }
   const comments = i.comments || [];
   pane.appendChild(el("h4", null, `Comments (${comments.length})`));
   for (const c of comments) {
@@ -41754,7 +41816,7 @@ function sessBeads(data) {
   // still has the pages its sessions wrote, and the one thing this panel can
   // still show must not be hidden behind the board being unreachable.
   const reports = b.reports || [];
-  if (reports.length) box.appendChild(sessReports(reports));
+  if (reports.length) box.appendChild(sessReports(reports, { float: beadsPanelFloats() }));
   if (b.error) {
     box.appendChild(el("p", "wf-note", b.error));
     return box;
@@ -41804,10 +41866,37 @@ function sessBeads(data) {
    Lanes are the five active statuses, plus `closed` only when something here
    IS closed -- a dead column on every session would cost the live ones a
    sixth of a narrow column for nothing. */
+/* Which tab of the Beads panel is up, per session (claunch-az237.22). The
+   rail polls and rebuilds the panel every 2 s, so the choice has to outlive a
+   render: a reader who moved to the reports keeps them across the tick. Keyed
+   by session, like the rest of the panel's per-session state. */
+const SESS_BEADS_TABS = new Map();
+function sessBeadsTabOf(name) {
+  const tab = SESS_BEADS_TABS.get(name);
+  return tab === "reports" ? "reports" : "beads";
+}
+function setSessBeadsTab(name, tab) {
+  if (!name) return;
+  if (tab === "reports") SESS_BEADS_TABS.set(name, "reports");
+  else SESS_BEADS_TABS.delete(name);
+}
+
+/* Is the panel a window right now? The details panel floats as a whole, so
+   the panel's own answer is the page's: body.detail-float is what
+   syncDetailPanel toggles for the window it moved the rail into. A click on a
+   card or a report means something different in the two modes, and this is
+   where that difference is read. */
+function beadsPanelFloats() {
+  return typeof document !== "undefined" && !!document.body &&
+    !!document.body.classList &&
+    document.body.classList.contains("detail-float");
+}
+
 function sessBeadsPanel(data) {
   const s = data.session || {};
   const b = data.beads || {};
   const issues = b.issues || [];
+  const reports = b.reports || [];
   const box = el("div", "sess-beads sess-beads-kanban");
   box.appendChild(el("h3", null, `Beads (${issues.length})`));
   box.appendChild(el("p", "wf-note",
@@ -41824,6 +41913,39 @@ function sessBeadsPanel(data) {
       `winding down since ${localStamp(b.winddown.since)} — ` +
       `asked to settle ${(b.winddown.issues || []).join(", ")}; terminated once ` +
       `idle or after ${Math.round(b.winddown.grace || 0)}s. Kill again to stop now.`));
+  }
+  // Two tabs, the way the conversation pane carries thread|qa: the issues
+  // this session names, and the pages its rounds wrote. They are the two
+  // things the panel is opened for, and a reader who came for a write-up
+  // should not have to scroll the board to find the one row of it.
+  const tab = sessBeadsTabOf(s.name);
+  const tabs = el("div", "sess-beads-tabs");
+  tabs.setAttribute("role", "tablist");
+  const tabDefs = [
+    ["beads", `Beads (${issues.length})`, "the issues that name this session"],
+    ["reports", `Reports (${reports.length})`, "the pages its rounds left behind"],
+  ];
+  for (const [id, label, title] of tabDefs) {
+    const btn = el("button", `sess-beads-tab ${id === tab ? "on" : ""}`, label);
+    btn.type = "button";
+    btn.title = title;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", id === tab ? "true" : "false");
+    btn.addEventListener("click", () => {
+      setSessBeadsTab(s.name, id);
+      refreshSession();   // redraw now, not at the poll's leisure
+    });
+    tabs.appendChild(btn);
+  }
+  box.appendChild(tabs);
+  if (tab === "reports") {
+    if (!reports.length) {
+      box.appendChild(el("p", "wf-note",
+        "this session has not left a round report on the board yet"));
+      return box;
+    }
+    box.appendChild(sessReports(reports, { float: beadsPanelFloats() }));
+    return box;
   }
   if (b.error) {
     box.appendChild(el("p", "wf-note", b.error));
@@ -41952,6 +42074,10 @@ function sessReports(reports, opts = {}) {
   // issue's page they all share the issue, so the session does. The label is
   // whichever half is not already the heading of the page you are on.
   const bySession = opts.by === "session";
+  // Inside a floating window (opts.float) a row embeds the page in a window of
+  // its own instead of leaving for a tab: the reader asked for the report
+  // where they were standing. The row's 확대 is what opens the tab.
+  const float = !!opts.float;
   const box = el("div", "sess-reports");
   // An h4, deliberately: this was an h3 while Comments beside it was an h4,
   // so two sections at the same level of the same pane were drawn at two
@@ -41964,12 +42090,14 @@ function sessReports(reports, opts = {}) {
   // What a row IS, said once for the block instead of not at all. Neither
   // half of a row ("s121", "19 KB") says it, and a reader who has not met one
   // of these pages cannot tell this link from any other link on the page.
+  const where = float
+    ? "one HTML page, embedded in a floating window here — its 확대 opens the " +
+      "page in its own tab."
+    : "one HTML page, opening in its own tab.";
   box.appendChild(el("p", "sess-reports-what", bySession
-    ? "The write-up each session left when its round on this issue ended — " +
-      "one HTML page, opening in its own tab."
-    : "The write-up this session left at the end of each round — one HTML " +
-      "page, opening in its own tab."));
-  for (const r of reports) box.appendChild(sessReportRow(r, bySession));
+    ? "The write-up each session left when its round on this issue ended — " + where
+    : "The write-up this session left at the end of each round — " + where));
+  for (const r of reports) box.appendChild(sessReportRow(r, bySession, {float}));
   return box;
 }
 
@@ -41993,23 +42121,202 @@ function sessReports(reports, opts = {}) {
    regex's shape, and mdLink() is exactly that — MD_SAFE_HREF admits a
    root-relative path, so a report body can still carry an unresolved one.
    That second site is claunch-xntk, not this change. */
-function sessReportRow(r, bySession) {
-  const row = el("a", "sess-report sess-report-link");
-  row.href = url(r.url);
-  row.target = "_blank";
-  row.rel = "noopener";
+function sessReportRow(r, bySession, opts = {}) {
+  // Floating: the row is a press that embeds the page in a window over the
+  // panel, and its 확대 (inside that window) is the tab. Docked: the row has
+  // always been the page's own tab, and stays one.
+  const row = opts.float
+    ? el("button", "sess-report sess-report-link")
+    : el("a", "sess-report sess-report-link");
+  if (opts.float) {
+    row.type = "button";
+    row.addEventListener("click", () => {
+      openReportFloat(url(r.url), reportLabel(r, bySession));
+    });
+  } else {
+    row.href = url(r.url);
+    row.target = "_blank";
+    row.rel = "noopener";
+  }
   row.title = bySession
     ? `the round ${r.session || "a session"} wrote up for this issue`
     : `this session's write-up of the round it spent on ${r.issue || "no issue"}`;
-  // An artifact (a page filed with `claunch report path --name`) carries its
-  // purpose name; without it the row would read as a second round report.
-  const label = (bySession ? r.session : r.issue) || (r.name ? "no issue" : "round report");
-  row.appendChild(el("span", "sess-report-name", r.name ? `${label} · ${r.name}` : label));
+  const label = reportLabel(r, bySession);
+  row.appendChild(el("span", "sess-report-name", label));
   // Never the raw byte count: 19591 is what the filesystem knows, and 19 KB
   // is what tells a reader whether this is a write-up or a stub.
   row.appendChild(el("span", "sess-report-bits",
     `${reportWhen(r.at)} · ${fmtReportSize(r.size)}`));
   return row;
+}
+
+/* The name a report row is read by. An artifact (a page filed with
+   `claunch report path --name`) carries its purpose name; without it the row
+   would read as a second round report. On a session's page the issue tells
+   the rows apart, on an issue's page the session does. */
+function reportLabel(r, bySession) {
+  const base = (bySession ? r.session : r.issue) || (r.name ? "no issue" : "round report");
+  return r.name ? `${base} · ${r.name}` : base;
+}
+
+/* ---- the two windows a click opens (claunch-az237.22) ----
+
+   The session's beads panel is a window of its own when the details panel
+   floats. Pressing a card there used to leave the session for the Beads page;
+   the reader asked for the page in a window instead, the way the threads pane
+   already follows a th- reference (claunch-8aw16.7). A report row does the
+   same: the page is embedded in a window rather than sent to a tab.
+
+   They are windows of the same machinery as every other one — moved by the
+   head, sized by the grip, raised by a press, counted by the render budget —
+   but they have no button on the session head: they exist only where a click
+   opened them, which is the hierarchy the user described. Their keys are
+   per-target (`bead:<id>`, `report:<src>`) so two of them stand side by side,
+   and their boxes are not remembered between sessions: a key that never
+   repeats would file one entry per issue in the layout store. */
+const BEAD_FLOAT = "bead:";
+const REPORT_FLOAT = "report:";
+
+function transientFloatKey(key) {
+  return typeof key === "string" &&
+    (key.startsWith(BEAD_FLOAT) || key.startsWith(REPORT_FLOAT));
+}
+
+/* Every floating window a click opened. Closed in one go when the panel that
+   held the click stops floating or another session takes the screen: they
+   belong to that panel's moment, not to the page. */
+function transientFloatKeys() {
+  return FloatPool.keys().filter(transientFloatKey);
+}
+
+function closeTransientFloats() {
+  for (const key of transientFloatKeys()) dropTransientFloat(key);
+}
+
+function dropTransientFloat(key) {
+  const host = FloatPool.node(key);
+  FloatPool.unregister(key);
+  if (host && host.parentNode && typeof host.parentNode.removeChild === "function") {
+    host.parentNode.removeChild(host);
+  }
+  syncRenderBudget();
+}
+
+function transientFloatMember(key, session) {
+  return {
+    session: () => session || currentName,
+    channelUse: false,
+    paint(on) {
+      const node = FloatPool.node(key);
+      if (node) paintWinPause(node, on);
+    },
+    suspend() {},
+    resume() {},
+  };
+}
+
+/* One window: the frame, its head (title, 확대, way out) and the body the
+   caller fills. The 확대 is an anchor: the page the window is showing is a
+   real route, and the reader who wants it full width gets the tab they have
+   always had. */
+function transientFloatWin(key, titleText, expandHref, expandOpts = {}) {
+  let host = FloatPool.node(key);
+  if (host) { raiseFloatWin(host); return host; }
+  const openBefore = transientFloatKeys().length;
+  host = el("div", "float-win transient-float");
+  host.dataset.kind = key;
+  const head = el("div", "float-win-head");
+  head.appendChild(el("span", "float-win-title", titleText || key));
+  if (expandHref) {
+    const grow = el("a", "float-win-expand", "확대");
+    grow.href = expandHref;
+    if (expandOpts.newTab) {
+      grow.target = "_blank";
+      grow.rel = "noopener";
+      grow.title = "전체 페이지를 새 탭에서 엽니다";
+    } else {
+      // The reader asked to be taken to the page: the window that showed it
+      // goes away as the route does, so the page does not open under it.
+      grow.title = "전체 페이지로 이동합니다";
+      grow.addEventListener("click", () => { if (expandOpts.close) expandOpts.close(); });
+    }
+    head.appendChild(grow);
+  }
+  const shut = el("button", "split-frame-btn float-win-close", "×");
+  shut.type = "button";
+  shut.title = "close";
+  shut.addEventListener("click", () => dropTransientFloat(key));
+  head.appendChild(shut);
+  const body = el("div", "float-win-body transient-float-body");
+  host.appendChild(head);
+  host.appendChild(body);
+  $("main").appendChild(host);
+  FloatPool.register(key, Object.assign({node: host},
+    transientFloatMember(key, currentName)));
+  // Each further window opens offset from the last (FLOAT_STEP), so the one
+  // under it still shows its head; the pool clamps the box into the canvas.
+  const step = openBefore ? FLOAT_STEP * Math.min(openBefore, 4) : 0;
+  const box = winBox(currentName, key);
+  if (step) {
+    const main = $("main").getBoundingClientRect();
+    const floor = floatFloor(main);
+    box.right = Math.max(0, Math.min(box.right - step, box.main.width - box.w - FLOAT_EDGE));
+    box.bottom = Math.max(0, Math.min(box.bottom + step, box.main.height - box.h - floor));
+  }
+  paintWinBox(host, box);
+  raiseFloatWin(host);
+  return host;
+}
+
+/* A bead page in a window, drawn with the page's own pane. The payload is
+   read by id, exactly as `#/beads/<id>` reads it; a failure is drawn in the
+   window instead of leaving the reader with an empty frame. */
+async function openBeadFloat(id, fallback) {
+  if (!id) return;
+  const key = BEAD_FLOAT + id;
+  const host = transientFloatWin(key, id, "#/beads/" + encodeURIComponent(id), {
+    close: () => dropTransientFloat(key),
+  });
+  const body = host.querySelector(".transient-float-body");
+  if (!body || body.dataset.drawn) { if (host) raiseFloatWin(host); return; }
+  body.dataset.drawn = "1";
+  const draw = (detail) => {
+    if (!FloatPool.node(key)) return;
+    body.replaceChildren(beadsDetailPane(id, detail, {
+      embed: true,
+      onClose: () => dropTransientFloat(key),
+    }));
+  };
+  if (fallback) { draw(fallback); return; }
+  body.appendChild(el("p", "wf-note", "불러오는 중…"));
+  try {
+    const resp = await api(`/api/beads/${encodeURIComponent(id)}`);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw Error(data.error || `HTTP ${resp.status}`);
+    draw(data);
+  } catch (e) {
+    draw({ error: (e && e.message) || String(e) });
+  }
+}
+
+/* A report page embedded in a window. The daemon serves the page sandboxed;
+   the frame is the same-origin dashboard's own request, so the cookie that
+   authenticates the tab authenticates it. 확대 is the page in a real tab. */
+function openReportFloat(src, label) {
+  if (!src) return null;
+  const key = REPORT_FLOAT + src;
+  const host = transientFloatWin(key, label || "report", src, { newTab: true });
+  const body = host.querySelector(".transient-float-body");
+  if (body && !body.dataset.drawn) {
+    body.dataset.drawn = "1";
+    body.classList.add("has-frame");
+    const frame = el("iframe", "transient-float-frame");
+    frame.src = src;
+    frame.title = label || "report";
+    frame.setAttribute("loading", "lazy");
+    body.appendChild(frame);
+  }
+  return host;
 }
 
 /* The panel's one write: an issue the person at the panel files for this

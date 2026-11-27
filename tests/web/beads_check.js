@@ -122,7 +122,7 @@ new Function(
   + slice("localStamp") + slice("sessBeads") + slice("sessBeadsCreate")
   + slice("sessBeadsCreateForm") + slice("sessBeadsFiledNote")
   + slice("url")
-  + slice("sessReports") + slice("sessReportRow")
+  + slice("reportLabel") + slice("sessReports") + slice("sessReportRow")
   + slice("fmtReportSize") + slice("reportWhen")
   + slice("beadsHierarchy") + slice("beadsRelationBlock")
   + slice("beadsHierarchyBlock") + slice("countFamily") + slice("beadsListingFamily")

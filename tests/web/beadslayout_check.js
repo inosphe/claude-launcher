@@ -41,6 +41,9 @@ function node(tag) {
     tag, children: [], text: "", classes: new Set(), handlers: {}, id: "",
     href: "", type: "", title: "", scrollTop: 0, dataset: {},
     appendChild(c) { this.children.push(c); return c; },
+    attrs: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] == null ? null : this.attrs[k]; },
     addEventListener(k, fn) { (this.handlers[k] ||= []).push(fn); },
     set innerHTML(v) { if (!v) this.children = []; },
     get innerHTML() { return ""; },
@@ -105,6 +108,14 @@ function setInterval() { return 1; }
 function go() { openBeads("", "board"); }
 function sessBeadsBoardLine() { return null; }
 function clearBeadsSearch() { beadsSearch = { q: "" }; }
+// The panel's two tabs and its reports block (claunch-az237.22) are
+// railbeadskanban_check's and beads_check's subject; here they only have to
+// exist so this file can go on measuring the panel's scroll.
+let __beadsTab = "beads";
+function sessBeadsTabOf() { return __beadsTab; }
+function setSessBeadsTab(name, tab) { __beadsTab = tab; }
+function beadsPanelFloats() { return false; }
+function sessReports() { return el("div", "sess-reports"); }
 `;
 
 const ctx = {};
