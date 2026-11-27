@@ -347,9 +347,12 @@ How:
 1. Use an existing thread only when it is about this subject.
    `thread_list` (add `closed=true` when an older topic may match); if a
    thread's title and subject are this same matter (the same issue, the
-   same decision), `thread_reply` there — a reply to a closed thread reopens
-   it. A thread about another matter is not reused for the alert (see
-   "One thread, one topic").
+   same decision), `thread_reply` there. A reply does not reopen a closed
+   thread (claunch-8aw16.16): the message is kept, the thread stays closed
+   and the answer says `stayed_closed` — only the user's own reply reopens
+   it. That is not a reason to open a second thread for the same subject:
+   the person reads it where the conversation is. A thread about another
+   matter is not reused for the alert (see "One thread, one topic").
 2. Otherwise `thread_open` with a title you choose: one line naming the
    subject (e.g. `Daemon restart needed to apply claunch-xxxx`), and the
    message as `text`.
