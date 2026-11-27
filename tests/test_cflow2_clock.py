@@ -13,6 +13,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import _wallclock
+
 from claude_launcher.cflow2 import executors, frontend, mcp, runtime
 from claude_launcher.cflow2.store import RunStore, StoreError
 from claude_launcher.daemon import cflow2_clock, cflow2_exec
@@ -1163,6 +1165,13 @@ def test_receipt_rename_failure_submits_nothing(tmp_path, monkeypatch):
 
 def test_heartbeat_refreshed_between_probes(tmp_path, monkeypatch):
     monkeypatch.setattr(cflow2_clock, "HEARTBEAT_EVERY", 0.0)
+    # The throttle and the stamp both read ``time.time()``. On this host it
+    # steps back 0.55-0.61 s about every 32 s (claunch-gkdp7); a step between
+    # the two probes made ``now - _last_beat`` negative, the second beat was
+    # skipped and both stamps read the same value (claunch-7df73). One second
+    # per reading, set by the test.
+    wall = _wallclock.set_wall_clock(monkeypatch, cflow2_clock, executors,
+                                     start=T0, step=1.0)
     _start(tmp_path, """
         nodes:
           a: {prompt: A}
@@ -1192,6 +1201,7 @@ def test_heartbeat_refreshed_between_probes(tmp_path, monkeypatch):
                    probe_runner=probe, heartbeat=True)
     clock.scan(now=T0 + 1)
     assert len(stamps) == 2 and stamps[1] > stamps[0]
+    assert stamps[1] < wall.now     # both stamps came from the set clock
 
 
 def test_stuck_pass_lets_heartbeat_go_stale(tmp_path, monkeypatch):

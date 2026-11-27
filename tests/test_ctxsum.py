@@ -16,6 +16,8 @@ import sqlite3
 import time
 
 import pytest
+
+import _wallclock
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -1515,7 +1517,9 @@ def test_a_switch_off_outside_the_put_still_gives_the_next_switch_on_a_fresh_tim
     run(clock.tick())
     out = _pass(s, close=True, ctxsum_backfill="none")
     assert out["exchanges"] == 0 and llm_fake["calls"] == []
-    assert ledger.state(ctxsum.ENABLED_AT_KEY) >= now
+    # the clock's own ``time.time()``, which may read up to one host step back
+    # earlier than ``now`` (claunch-gkdp7); an hour-old stamp is still refused
+    assert ledger.state(ctxsum.ENABLED_AT_KEY) >= now - _wallclock.BACKSTEP_S
 
 
 def test_the_put_validates_in_korean_and_tracks_the_switch(home, transcript, monkeypatch):
