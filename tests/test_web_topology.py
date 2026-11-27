@@ -8,8 +8,8 @@ the sidebar's own forest, which orders the session list by lineage.
 
 So the harnesses in ``tests/web`` slice the real functions out of the shipped
 ``app.js`` — not a copy of them — and exercise them: ``layout_check`` on the
-maths, ``render_check`` on the SVG the drawing code assembles against a stub
-DOM, ``lineage_check`` on the session list's tree ordering,
+maths, ``render_check`` on what the mesh page's Connections and Daemon order
+panels build and send against a stub DOM, ``lineage_check`` on the session list's tree ordering,
 ``railgroupdepth_check`` on what that ordering becomes once the rail is
 grouped — grouping cuts the forest up, and a row whose parent went under
 another heading must not keep the indent and the `└` tick that claim the

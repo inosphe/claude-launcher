@@ -762,6 +762,15 @@ same authority either way.
 
 ## Topology diagram (web)
 
+> **Removed (claunch-5rlvv, 2026-11-27).** The mesh page no longer draws this
+> diagram: at a mesh of a hundred-odd members it was a canvas of hairlines at
+> a few percent zoom and most of the page's DOM. Its reorder moved to the
+> **Daemon order** list (a move up / move down per daemon, the same
+> `PUT /api/mesh/<name>/peers {order}`, authority handover still confirmed),
+> and its wiring switches to the Connections list described below. The
+> section is kept as the design record; the flow view still draws clusters
+> on the rank ring with the same layout code.
+
 The mesh page gains a diagram above the existing boxes (which stay: they own
 the text-level detail and the enrolment forms). It is hand-rolled inline SVG
 in `app.js`, consistent with the rest of the dashboard — no build step, no

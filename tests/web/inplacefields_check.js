@@ -1,7 +1,7 @@
 /* The fields Morph.same leaves out are fields the views do not draw
    (claunch-t3v77).
 
-   The mesh topology, its flow view and the message sequence skip a draw when
+   The mesh page, its flow view and the message sequence skip a draw when
    what they draw from is unchanged. "What they draw from" is the answer less
    the fields that move on every poll and none of these views draws --
    drawnMeshInfo, drawnOwed and drawnTrace drop them -- plus the rail
@@ -19,7 +19,7 @@
    "Reach" is the call graph read off the source, starting at renderMesh,
    renderFlowTopoInto and renderTraceInto and following calls to functions
    whose names are the mesh pages' own (mesh*, seq*, trace*, flow*, msg*,
-   render{Mesh,Topology,Wiring,Peer,Flow,Trace,Outgoing,Remote,Publish}*).
+   render{Mesh,Wiring,Peer,Flow,Trace,Outgoing,Remote,Publish}*).
    Followed without that bound it reaches 2,116 functions -- the whole page,
    through the listeners -- and every rail reader with them. The bound is
    what makes the check say something; a helper outside it that a renderer
@@ -86,7 +86,7 @@ assert.equal(drawnMeshInfo(null), null);
 assert.equal(drawnTrace(null), null);
 
 /* ---- 2./3. what the renderers reach -------------------------------- */
-const OWN = /^(mesh|seq|trace|flow|msg|renderMesh|renderTopology|renderWiring|renderPeer|renderFlow|renderTrace|renderOutgoing|renderRemote|renderPublish)/i;
+const OWN = /^(mesh|seq|trace|flow|msg|renderMesh|renderWiring|renderPeer|renderFlow|renderTrace|renderOutgoing|renderRemote|renderPublish)/i;
 const roots = ["renderMesh", "renderFlowTopoInto", "renderTraceInto"];
 for (const r of roots) assert.ok(defs.has(r), `app.js defines ${r}`);
 const seen = new Set();
@@ -101,7 +101,7 @@ while (queue.length) {
 }
 // The walk reaches the builders it exists to read; a renamed root or a
 // changed bound that reaches nothing must not pass by saying nothing.
-for (const f of ["renderTopology", "renderMeshOwed", "seqMsgRow", "flowCardSvg", "meshDotGrade", "traceHead"]) {
+for (const f of ["renderPeerOrder", "renderMeshOwed", "seqMsgRow", "flowCardSvg", "meshDotGrade", "traceHead"]) {
   assert.ok(seen.has(f), `the walk reaches ${f} (reached ${seen.size})`);
 }
 
@@ -247,7 +247,6 @@ const STATE = {
     input: ["meshMemberFilter", "meshFocus", "meshNotice", "meshInviteCodes", "projectsCache"],
     other: {
       sessionsCache: "rail record, carried by meshEnrolSig and meshDotSig (part 3)",
-      meshDrag: "renderMesh returns before Morph.same while it is set; the drop redraws",
       meshBusy: "renderMesh returns before Morph.same while it is set; the edit ends with refreshMeshView(true)",
       rolesEditor: "every writer calls refreshMeshView(true)",
       meshMessageFilter: "the filter tabs call refreshMeshView(true); it also shapes the history answer",

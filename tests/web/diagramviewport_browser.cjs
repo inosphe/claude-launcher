@@ -163,7 +163,7 @@ const diagram = (kind = "wfd") => `<svg class="${kind}" viewBox="0 0 1600 2400" 
       assert.equal(await page.locator(".diagram-expanded").count(), 1); checks++;
       await page.keyboard.press("Escape");
       assert.equal(await page.locator(".diagram-expanded").count(), 0); checks++;
-      for (const kind of ["mesh-ring", "flow-ring"]) {
+      for (const kind of ["flow-ring"]) {
         await page.evaluate((markup) => { document.querySelector(".wf-diagram").innerHTML = markup; }, diagram(kind));
         await page.waitForTimeout(50);
         assert.equal(await page.locator(".diagram-viewer").count(), 1, `${kind} mounts once`); checks++;

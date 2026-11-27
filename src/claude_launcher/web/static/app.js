@@ -71394,34 +71394,18 @@ function renderInviteWizard(info, fed, members) {
   if (st.note) fed.appendChild(el("p", st.bad ? "wf-warning" : "wf-note", st.note));
 }
 
-/* ---- topology diagram --------------------------------------------------- */
-/* Three things are true about a mesh at once, and they live at three
-   different layers: which daemons are linked (the peer graph), who spawned
-   whom (the session tree), and who may message whom (the member graph). One
-   picture holds all three, because separate pictures make the reader do the
-   join — and the join is where the interesting questions are ("that agent is
-   isolated; is that the spawn, or a cut?").
-
-   So: a CLUSTER per daemon, laid out on the rank ring that used to hold bare
-   nodes — rank 0 at 12 o'clock, clockwise from there, position still reading
-   as precedence. Inside each cluster, its agents as a tidy spawn forest.
-   Between clusters, the peer edges, with the four states they always had.
-
-   What is NOT drawn is the point of the design. The member graph used to be
-   complete by default and was drawn as its exceptions — the cuts — because
-   every pair would have been n² hairlines saying nothing. A join now wires a
-   member to its parent and to whatever the mesh's rules match, and leaves the
-   rest closed, so the sparse side has swapped: the pairs that CAN message are
-   the few, and the ones that cannot are most of n² and carry no decision.
-   So the open pairs get the line and nothing else does. Everything further
-   answers on demand: click an agent and its reachable set lights up. And the
-   transport behind a cross-machine conversation is a property of the two
-   DAEMONS, not of the pair of agents — so it belongs on the cluster boundary,
-   drawn once, rather than smeared over every member pair that crosses it.
+/* ---- cluster layout ------------------------------------------------------ */
+/* A CLUSTER per daemon on the rank ring (rank 0 at 12 o'clock, clockwise),
+   its agents inside as a tidy spawn forest, the peer edges between cluster
+   boundaries. The flow view (renderFlowTopoInto) draws with these helpers.
+   The mesh page used to draw the same picture as its Topology section and
+   no longer does (claunch-5rlvv): at a mesh of a hundred-odd members it was
+   a canvas of hairlines at a few percent zoom, and 3.6 MB of the page. What
+   it was used for lives in lists now — wiring in Connections, the daemon
+   order in Daemon order.
 
    Hand-rolled inline SVG, like the rest of the dashboard — no build step and
-   no vendored library. Drawn 1:1 (one SVG unit is one CSS pixel) so the panel
-   stays the size the content needs instead of stretching to a fixed canvas. */
+   no vendored library. Drawn 1:1 (one SVG unit is one CSS pixel). */
 const RING = {
   /* Cluster chrome, and the gap the ring must clear between neighbours.
      pad.top holds the machine-name header AND the disc of the first row,
@@ -71435,31 +71419,16 @@ const RING = {
   /* Room under the deepest row for a disc and the handle hanging below it. */
   leaf: 40,
 };
-let meshDrag = null;   // {from: machine} while a cluster is being dragged
 let meshBusy = false;  // an edit is in flight; suppress the poll's redraw
 /* The agent whose reachable set is on show, or null. Module state, not DOM
    state, so the 2s poll rebuilding the whole panel does not drop the
    selection out from under whoever is reading it. */
 let meshFocus = null;
-/* The last edit's outcome, shown as a line under the diagram rather than as
-   an alert(): a modal for "connected a <-> b" interrupts the very reading
-   the edit was made to change, and a modal for a refusal takes the words
-   away while the graph they are about is still on screen. */
+/* The last edit's outcome, shown as a line at the top of the mesh page
+   rather than as an alert(): a modal for "connected a <-> b" interrupts the
+   very reading the edit was made to change, and a modal for a refusal takes
+   the words away while the list they are about is still on screen. */
 let meshNotice = null;   // {text, bad} | null
-
-/* A drag released anywhere but on a node is a cancel. Registered once, at
-   the window, because the node handlers only see drops that land on them —
-   without this a stray release would leave meshDrag set and freeze the
-   poll's redraw. The node's own pointerup runs first (bubbling), so the
-   deferred check only sees genuinely stray releases. */
-window.addEventListener("pointerup", () => {
-  if (!meshDrag) return;
-  setTimeout(() => {
-    if (!meshDrag) return;
-    meshDrag = null;
-    refreshMeshView(true);
-  }, 0);
-});
 
 /* Chord between neighbours is 2r·sin(pi/n); asking that to span one cell
    gives the radius directly. One cluster sits at the centre. The cell is the
@@ -71513,8 +71482,8 @@ function edgeClass(edge, byName) {
 }
 
 /* `what` is the sentence to show when it works — the edits here are small
-   and their effect is a line or a dot moving somewhere in a diagram, which
-   is easy to miss, so each one says what it just did. */
+   and their effect is a word changing in a long list, which is easy to
+   miss, so each one says what it just did. */
 async function meshEdit(path, options, what) {
   meshBusy = true;
   try {
@@ -71563,7 +71532,8 @@ function restoreEdge(info, edge, btn) {
 }
 
 /* One place decides what connecting or disconnecting two members means, so
-   the diagram's switches and the list's buttons cannot drift apart.
+   the Connections list's buttons and anything added later cannot drift
+   apart.
 
    Connecting applies on the click: it grants, and a grant made in error is
    one click back. Disconnecting asks first, because it is not the peer
@@ -71827,321 +71797,88 @@ function boxExit(box, tx, ty) {
   return { x: box.cx + dx * s, y: box.cy + dy * s };
 }
 
-function topoHint(info, clusters) {
-  const focus = meshFocus
-    ? ` · wiring ${meshFocus}: lit agents are the ones it can message, and `
-      + "the ⊕ / ⊗ on each other agent connects or disconnects the pair "
-      + `· click ${meshFocus} again to stop`
-    : " · click an agent to see who it can message, and to wire it up";
-  if (clusters.length < 2) {
-    return "one daemon — clusters appear as others join" + focus;
-  }
-  // Reordering is the authority's, so only it is told about the drag. The
-  // peer links themselves are no longer edited from here at all: they are a
-  // full interconnect, and the mesh's own wiring is the member graph.
-  return (info.primary === null
-    ? "rank 0 holds the authority · drag a cluster onto another to reorder"
-    : `rank 0 holds the authority — reorder on ${info.authority}`
-  ) + focus;
+/* ---- the daemon order --------------------------------------------------- */
+/* Which daemon holds rank 0 — the authority that sequences the mesh, keeps
+   its roster and runs its policy engine — and the order the rest stand in
+   behind it. It was a drag of one cluster onto another in the Topology
+   diagram; with the diagram gone it is a list with a move up and a move
+   down on each row (claunch-5rlvv). The daemon takes the whole order
+   (PUT /api/mesh/<name>/peers {order}), so a move is computed here and sent
+   whole, exactly as the drop was.
+
+   The order a move produces, or null when there is nothing to move: `from`
+   is not a peer, or it already stands at that end. */
+function meshMoveOrder(peers, from, delta) {
+  const order = peers.slice()
+    .sort((a, b) => (a.rank || 0) - (b.rank || 0))
+    .map((p) => p.machine);
+  const i = order.indexOf(from);
+  const j = i + delta;
+  if (i < 0 || j < 0 || j >= order.length || j === i) return null;
+  order.splice(i, 1);
+  order.splice(j, 0, from);
+  return order;
 }
 
-/* The connect/disconnect switch that rides on an agent's disc while another
-   agent is selected. A group of its own so it can carry its own hit area,
-   its own tooltip and its own keyboard stop: the glyph is a few pixels and
-   the ring around it is the target. Beside the disc rather than on it, so
-   the disc keeps meaning what it always meant — select this one instead. */
-function wireBadge(info, from, to, on) {
-  const g = svg("g", {
-    class: "mesh-wire " + (on ? "on" : "off"),
-    transform: `translate(${RING.node - 2} ${-RING.node + 2})`,
-    tabindex: "0", role: "button",
-    "aria-label": `${on ? "disconnect" : "connect"} ${from} and ${to}`,
-  });
-  g.appendChild(svg("circle", { r: 9, class: "mesh-wire-disc" }));
-  g.appendChild(svg(
-    "text", { class: "mesh-wire-glyph", y: 4 }, on ? "×" : "+"
+function renderPeerOrder(info) {
+  const peers = (info.peers || []).slice()
+    .sort((a, b) => (a.rank || 0) - (b.rank || 0));
+  const box = el("div", "mesh-order");
+  box.appendChild(el("h3", null, "Daemon order"));
+  // Reordering is the authority's call, so only the authority offers it; a
+  // mirror says where to go instead of showing buttons that would be refused.
+  const editable = info.primary === null;
+  box.appendChild(el(
+    "p", "wf-note",
+    "rank 0 holds the authority: it sequences messages, keeps the roster and "
+    + "runs the policy engine"
+    + (editable
+      ? " · move a daemon up or down to change the order"
+      : ` · reorder on ${info.authority}`)
   ));
-  g.appendChild(svg("title", {}, on
-    ? `disconnect ${from} ↔ ${to} — they stop being able to message `
-      + "each other"
-    : `connect ${from} ↔ ${to} — let them message each other`));
-  const act = (ev) => {
-    // The badge sits inside the agent group, whose own click moves the
-    // selection. Wiring a pair is not a change of selection.
-    if (ev && ev.stopPropagation) ev.stopPropagation();
-    if (ev && ev.preventDefault) ev.preventDefault();
-    setMemberLink(info, from, to, !on);
-  };
-  g.addEventListener("click", act);
-  g.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter" || ev.key === " ") act(ev);
-  });
-  return g;
-}
-
-function renderTopology(info) {
-  const peers = info.peers || [];
-  // A selection outliving the member it named would leave the panel claiming
-  // to show the reach of somebody who has left.
-  if (meshFocus && !(info.members || []).some((m) => m.handle === meshFocus)) {
-    meshFocus = null;
-  }
-  const clusters = meshClusters(info).map((c) => ({ ...c, ...measureCluster(c) }));
-  const box = el("div", "mesh-topo");
-  const head = el("div", "mesh-topo-head");
-  head.appendChild(el("h3", null, "Topology"));
-  head.appendChild(el("span", "wf-note", topoHint(info, clusters)));
-  box.appendChild(head);
-  // What the last edit did, where the reader's eyes already are. Click to
-  // dismiss; otherwise it stands until the next edit replaces it, because a
-  // refusal that vanished on a timer would be a refusal nobody read.
-  if (meshNotice) {
-    const line = el(
-      "p", "mesh-notice" + (meshNotice.bad ? " bad" : ""), meshNotice.text
-    );
-    line.title = "dismiss";
-    line.addEventListener("click", () => {
-      meshNotice = null;
-      refreshMeshView(true);
-    });
-    box.appendChild(line);
-  }
-
-  // Cluster centres on the rank ring. The cell is the widest box rather than
-  // a label, since that is what has to clear now; two clusters sit on a
-  // vertical diameter, where only their heights are ever side by side.
-  const cell = RING.gap + Math.max(...clusters.map(
-    (c) => (clusters.length === 2 ? c.h : Math.max(c.w, c.h))
-  ));
-  const radius = ringRadius(clusters.length, cell);
-  clusters.forEach((c, i) => {
-    const p = ringPoint(i, clusters.length, radius);
-    c.cx = p.x; c.cy = p.y;
-    c.left = p.x - c.w / 2; c.top = p.y - c.h / 2;
-  });
-
-  // Absolute position of every agent, so cuts and reachability can cross a
-  // cluster boundary without either side knowing about the other's layout.
-  const at = new Map();
-  for (const c of clusters) {
-    for (const n of c.nodes) {
-      at.set(n.handle, { x: c.left + n.x, y: c.top + n.y, cluster: c });
-    }
-  }
-
-  const vb = {
-    x: Math.min(...clusters.map((c) => c.left)) - 4,
-    y: Math.min(...clusters.map((c) => c.top)) - 4,
-  };
-  vb.w = Math.max(...clusters.map((c) => c.left + c.w)) - vb.x + 4;
-  vb.h = Math.max(...clusters.map((c) => c.top + c.h)) - vb.y + 4;
-  const canvas = svg("svg", {
-    viewBox: `${vb.x} ${vb.y} ${vb.w} ${vb.h}`,
-    width: Math.round(vb.w), height: Math.round(vb.h),
-    class: "mesh-ring" + (meshFocus ? " focusing" : ""),
-  });
-  // Clicking anywhere that is not an agent or a link clears the selection —
-  // the gesture people try first, and the cluster boxes cover most of the
-  // panel, so waiting for a click on bare canvas would rarely fire.
-  canvas.addEventListener("click", (ev) => {
-    if (!meshFocus || ev.target.closest(".mesh-agent")) return;
-    meshFocus = null;
-    refreshMeshView(true);
-  });
-
-  const byMachine = {};
-  for (const p of peers) byMachine[p.machine] = p;
-  const byName = Object.fromEntries(clusters.map((c) => [c.machine, c]));
-
-  /* 1. cluster boxes, behind everything they contain */
-  clusters.forEach((c, i) => {
-    const rank = c.peer ? c.peer.rank : 0;
-    const g = svg("g", {
-      class: "mesh-cluster"
-        + (c.peer && c.peer.self ? " self" : "")
-        + (rank === 0 && c.peer ? " authority" : "")
-        + (c.peer && c.peer.ok === false ? " down" : "")
-        + (meshDrag && meshDrag.from === c.machine ? " dragging" : ""),
-    });
-    g.appendChild(svg("rect", {
-      x: c.left, y: c.top, width: c.w, height: c.h, rx: 10,
-      class: "mesh-cluster-box",
-    }));
-    const label = c.machine || "this daemon";
-    g.appendChild(svg(
-      "text", { x: c.left + 12, y: c.top + 19, class: "mesh-cluster-name" },
-      (c.peer ? (rank === 0 ? "★ " : `${rank} · `) : "")
-        + (label.length > 20 ? `${label.slice(0, 19)}…` : label)
+  const agents = new Map(
+    meshClusters(info).map((c) => [c.machine, c.members.length])
+  );
+  peers.forEach((p, i) => {
+    const row = el("div", "mesh-member mesh-order-row"
+      + (p.ok === false ? " down" : ""));
+    row.setAttribute("data-machine", p.machine);
+    row.appendChild(el(
+      "span", "mesh-order-rank mono", i === 0 ? "★ 0" : String(p.rank)
     ));
-    if (!c.members.length) {
-      g.appendChild(svg(
-        "text",
-        { x: c.cx, y: c.cy + 6, class: "mesh-cluster-empty" },
-        "no agents"
-      ));
+    row.appendChild(el("span", "mesh-handle mono", p.machine || "this daemon"));
+    const n = agents.get(p.machine) || 0;
+    const marks = [i === 0 ? "authority" : "peer"];
+    if (p.self) marks.push("this daemon");
+    if (p.ok === false) marks.push(`unreachable: ${p.error || "?"}`);
+    marks.push(...peerBacklogMarks(p));
+    marks.push(`${n} agent${n === 1 ? "" : "s"}`);
+    row.appendChild(el("span", "meta", marks.join(" · ")));
+    if (editable) {
+      for (const [delta, glyph, word] of [[-1, "↑", "up"], [1, "↓", "down"]]) {
+        const btn = el("button", "wf-btn option mesh-order-move", glyph);
+        btn.title = `move ${p.machine} ${word}`;
+        btn.setAttribute("aria-label", btn.title);
+        const order = meshMoveOrder(peers, p.machine, delta);
+        if (!order) btn.disabled = true;
+        btn.addEventListener("click", () => {
+          if (!order) return;
+          if (order[0] !== info.authority && !confirm(
+            `Hand the mesh's authority to '${order[0]}'? It takes over ` +
+            "sequencing, the roster and the policy engine."
+          )) return;
+          btn.disabled = true;
+          meshEdit(
+            `/api/mesh/${encodeURIComponent(info.name)}/peers`,
+            { method: "PUT", body: JSON.stringify({ order }) },
+            `daemon order: ${order.join(" → ")}`
+          );
+        });
+        row.appendChild(btn);
+      }
     }
-    const marks = [];
-    if (c.peer) {
-      marks.push(`rank ${rank}`, rank === 0 ? "authority" : "peer");
-      if (c.peer.self) marks.push("this daemon");
-      if (c.peer.ok === false) marks.push(`unreachable: ${c.peer.error}`);
-      marks.push(...peerBacklogMarks(c.peer));
-    }
-    marks.push(`${c.members.length} agent${c.members.length === 1 ? "" : "s"}`);
-    g.appendChild(svg("title", {}, `${label} — ${marks.join(" · ")}`));
-
-    // Reordering is the authority's call, so only it offers the gesture. As
-    // before, no setPointerCapture: capturing would route the release back to
-    // the cluster the drag started on and no drop could ever land.
-    if (info.primary === null && clusters.length > 1) {
-      g.classList.add("draggable");
-      g.addEventListener("pointerdown", () => { meshDrag = { from: c.machine }; });
-      g.addEventListener("pointerup", () => {
-        const from = meshDrag && meshDrag.from;
-        meshDrag = null;
-        if (!from || from === c.machine) return refreshMeshView(true);
-        const order = peers.map((q) => q.machine).filter((m) => m !== from);
-        order.splice(i, 0, from);
-        if (order[0] !== info.authority && !confirm(
-          `Hand the mesh's authority to '${order[0]}'? It takes over ` +
-          "sequencing, the roster and the policy engine."
-        )) return refreshMeshView(true);
-        meshEdit(
-          `/api/mesh/${encodeURIComponent(info.name)}/peers`,
-          { method: "PUT", body: JSON.stringify({ order }) }
-        );
-      });
-    }
-    canvas.appendChild(g);
+    box.appendChild(row);
   });
-
-  /* 2. peer edges — the transport behind every conversation that crosses a
-        machine boundary, drawn once at the boundary rather than smeared over
-        each pair of agents that uses it. */
-  for (const edge of info.links || []) {
-    const a = byName[edge.a], b = byName[edge.b];
-    if (!a || !b) continue;
-    const cls = edgeClass(edge, byMachine);
-    const ea = boxExit(a, b.cx, b.cy), eb = boxExit(b, a.cx, a.cy);
-    const ends = { x1: ea.x, y1: ea.y, x2: eb.x, y2: eb.y };
-    const group = svg("g", { class: `mesh-edge-group ${cls}` });
-    // A 1.6px stroke is far too thin to hover (and a horizontal one has a
-    // zero-height box), so a transparent fat line underneath carries the
-    // tooltip while the visible one stays hairline. It is no longer a click
-    // target: these edges are not edited from the diagram, and a hairline
-    // that could sever a link on a stray click was the wrong thing to aim at.
-    group.appendChild(svg("line", { ...ends, class: "mesh-edge-hit" }));
-    group.appendChild(svg("line", { ...ends, class: `mesh-edge ${cls}` }));
-    group.appendChild(svg("title", {}, `${edge.a} <-> ${edge.b} — ${cls}`));
-    canvas.appendChild(group);
-  }
-
-  /* 3. spawn edges, inside their cluster. The pairs drawn here are recorded
-        so step 4 does not draw the same relationship a second time as a
-        straight line across the forest. */
-  const spawnPair = new Set();
-  for (const m of info.members || []) {
-    const child = at.get(m.handle), parent = m.parent && at.get(m.parent);
-    if (!child || !parent || parent.cluster !== child.cluster) continue;
-    spawnPair.add([m.handle, m.parent].sort().join("|"));
-    // An elbow rather than a diagonal: with several children the fan of
-    // straight lines is hard to follow back to one parent.
-    const mid = (parent.y + child.y) / 2;
-    canvas.appendChild(svg("path", {
-      class: "mesh-spawn",
-      d: `M ${parent.x} ${parent.y} V ${mid} H ${child.x} V ${child.y}`,
-    }));
-  }
-
-  /* 4. the member graph: who may message whom. Drawn as the pairs that CAN,
-        which is the inversion the wiring bought. A join now connects a member
-        to its parent and to whatever the mesh's rules match, and leaves the
-        rest closed — so the open set is the sparse one and the informative
-        one, while the closed set is most of n² and says only "nobody asked
-        for this". A pair that cannot speak gets no line at all.
-
-        The parent edge is skipped: it is already on the canvas as the spawn
-        elbow, and drawing it twice would put a straight line across the tidy
-        forest the elbows exist to keep. */
-  for (const e of info.member_links || []) {
-    if (!e.enabled) continue;
-    const a = at.get(e.a), b = at.get(e.b);
-    if (!a || !b) continue;
-    // Keyed sorted at both ends: the daemon happens to emit sorted pairs, but
-    // an edge is unordered and a suppression that only worked one way round
-    // would put a stray line across one arbitrary half of the forest.
-    if (spawnPair.has([e.a, e.b].sort().join("|"))) continue;
-    const g = svg("g", { class: "mesh-mlink" });
-    g.appendChild(svg("line", { x1: a.x, y1: a.y, x2: b.x, y2: b.y }));
-    g.appendChild(svg("title", {}, `${e.a} ↔ ${e.b} — may message each other`));
-    canvas.appendChild(g);
-  }
-
-  /* 5. the answer to "who can this one talk to", on demand */
-  const reachable = meshFocus ? meshReachable(info, meshFocus) : new Set();
-  if (meshFocus && at.has(meshFocus)) {
-    const from = at.get(meshFocus);
-    for (const handle of reachable) {
-      const to = at.get(handle);
-      if (!to) continue;
-      canvas.appendChild(svg("line", {
-        class: "mesh-reach", x1: from.x, y1: from.y, x2: to.x, y2: to.y,
-      }));
-    }
-  }
-
-  /* 6. the agents themselves, over everything */
-  for (const m of info.members || []) {
-    const p = at.get(m.handle);
-    if (!p) continue;
-    const lit = !meshFocus || m.handle === meshFocus || reachable.has(m.handle);
-    const g = svg("g", {
-      class: "mesh-agent " + meshDotClass(m.reachability) + (typeof meshDotGrade === "function" ? meshDotGrade(m) : "")
-        + (m.handle === meshFocus ? " focus" : "")
-        + (lit ? "" : " dim"),
-      transform: `translate(${p.x} ${p.y})`,
-      // What the Connections list points at when a row is hovered: the two
-      // panels show one graph, and a handle in a list is a poor way to find
-      // a dot in a forest.
-      "data-handle": m.handle,
-    });
-    g.appendChild(svg("circle", { r: RING.node, class: "mesh-agent-disc" }));
-    g.appendChild(svg(
-      "text", { class: "mesh-agent-name", y: RING.node + 14 },
-      m.handle.length > 14 ? `${m.handle.slice(0, 13)}…` : m.handle
-    ));
-    const owed = m.owed ? `${m.owed} unanswered` : null;
-    g.appendChild(svg("title", {}, [
-      `${m.handle} (${memberRoleLabel(m)})`, m.session, m.reachability,
-      m.parent ? `spawned by ${m.parent}` : "not spawned by a member",
-      owed,
-    ].filter(Boolean).join(" · ")));
-    g.addEventListener("click", () => {
-      meshFocus = meshFocus === m.handle ? null : m.handle;
-      refreshMeshView(true);
-    });
-    // While an agent is selected, every OTHER agent wears the switch for the
-    // pair. On the agent, because that is where the reader already is: the
-    // alternative is finding one pair in a list of n² of them.
-    if (meshFocus && m.handle !== meshFocus) {
-      g.appendChild(wireBadge(info, meshFocus, m.handle, reachable.has(m.handle)));
-    }
-    canvas.appendChild(g);
-  }
-  box.appendChild(canvas);
-
-  const legend = el("div", "mesh-legend");
-  for (const [cls, label] of [
-    ["ok", "linked"], ["queued", "queued"],
-    ["down", "unreachable"], ["cut", "cut"],
-    ["spawn", "spawned"], ["mlink", "may message"],
-  ]) {
-    const item = el("span", "mesh-legend-item");
-    item.appendChild(el("i", `mesh-legend-swatch ${cls}`));
-    item.appendChild(el("span", null, label));
-    legend.appendChild(item);
-  }
-  box.appendChild(legend);
   return box;
 }
 
@@ -72151,13 +71888,8 @@ function renderTopology(info) {
    Per agent and not per pair, because the pairs are n² and nobody arrives
    holding a question about the set of them: they arrive with "who can this
    worker reach?" or "why is the reviewer hearing nothing?". So the panel
-   borrows the diagram's selection — the same click, the same highlight — and
-   spends it on a row per other member with the switch on the row.
-
-   Two surfaces for one edit, which is the arrangement the peer graph always
-   had and the half of it worth keeping: the diagram is the quick one, and a
-   badge inside a dense forest is a small target, so the list is the one that
-   is always usable. Both call setMemberLink, so they cannot drift apart. */
+   takes one selected agent and spends it on a row per other member with the
+   switch on the row. */
 function renderWiring(info) {
   /* The mesh's link strategy (claunch-noib2): reach is computed from the
      spawn tree — parent/child, siblings (roots are siblings), the leader
@@ -72215,9 +71947,8 @@ function renderWiring(info) {
     return box;
   }
 
-  // The diagram's selection, reachable without the diagram: a long roster is
-  // easier to pick from a list than to find in a ring, and somebody who came
-  // here to fix one agent should not have to hunt for its dot first.
+  // The selection: a long roster is easier to pick from a list, and
+  // somebody who came here to fix one agent picks it by name.
   const pick = el("select", "mesh-wire-pick");
   const blank = el("option", null, "pick an agent…");
   blank.value = "";
@@ -72238,7 +71969,7 @@ function renderWiring(info) {
     // Nothing selected: show the wiring as it stands. The open pairs, not the
     // closed ones — a join wires a member to its parent and to whatever the
     // rules match and leaves the rest shut, so the open set is the short one
-    // and the one somebody chose. (The diagram and the CLI agree on this.)
+    // and the one somebody chose. (The CLI agrees on this.)
     const open = (info.member_links || []).filter((e) => e.enabled);
     // A pair is only as visible as both of its ends, so a filtered view loses
     // the pairs of every hidden member. Say how many, or the count below
@@ -72251,7 +71982,7 @@ function renderWiring(info) {
       "p", "wf-note",
       (open.length
         ? `${open.length} connected pair${open.length === 1 ? "" : "s"}. Pick an `
-          + "agent above, or click one in the diagram, to change what it reaches"
+          + "agent above to change what it reaches"
         : "no pair is connected — nobody here can message anybody. Pick an "
           + "agent above to wire it up") + hiddenPairs
     ));
@@ -72340,27 +72071,9 @@ function renderWiring(info) {
       "click", () => setMemberLink(info, meshFocus, m.handle, !linked, btn)
     );
     row.appendChild(btn);
-    hoverLink(row, m.handle);
     box.appendChild(row);
   }
   return box;
-}
-
-/* Hovering a row lights the agent it names in the diagram above.
-
-   Looked up at hover time rather than held as a reference, because the 2s
-   poll rebuilds both panels and a node captured at render time would soon be
-   lighting something that is no longer on the page. Guarded, because the
-   test harness's stub DOM has no query engine and this is decoration. */
-function hoverLink(row, handle) {
-  if (!document.querySelectorAll) return;
-  const mark = (lit) => {
-    for (const n of document.querySelectorAll(".mesh-agent")) {
-      if (n.getAttribute("data-handle") === handle) n.classList.toggle("hot", lit);
-    }
-  };
-  row.addEventListener("mouseenter", () => mark(true));
-  row.addEventListener("mouseleave", () => mark(false));
 }
 
 /* The send/add forms must survive the 2s poll: rebuild everything except a
@@ -72631,13 +72344,12 @@ function meshRosterLink(m, isLocal, machineLabel) {
    heading opens and closes it, and a closed section is not built at all —
    the wiring list of a 165-member roster is 13,530 rows (claunch mesh,
    2026-10-15), and a panel nobody opened should not cost its rows on every
-   poll. What is open by default is what the page is read for (the picture,
-   who is here, what is owed, the send box, the log); the administrative
+   poll. What is open by default is what the page is read for (who is here, what is owed, the send box, the log); the administrative
    panels start closed. The choice is remembered per browser, per section
    (claunch-qzhea). */
 const MESH_FOLD_KEY = "claunch_mesh_fold:" + (typeof BASE === "string" ? BASE : "");
 const MESH_FOLD_DEFAULTS = {
-  topology: true, wiring: false, links: false, members: true, owed: true,
+  order: false, wiring: false, links: false, members: true, owed: true,
   peers: false, policy: false, roles: false, send: true, log: true,
 };
 let meshFoldState = null;  // read from storage on first use
@@ -72667,8 +72379,8 @@ function meshFoldSet(key, open) {
    toggle; closed, the section is that heading alone (``title``), with
    ``hint`` beside it — a count or a waiting request, so that what a closed
    section holds is still visible without opening it. ``force`` opens it for
-   this render without touching the remembered choice: a selection made in
-   the diagram is answered in the wiring panel, which must then be there. */
+   this render without touching the remembered choice: a selected agent is
+   answered in the wiring panel, which must then be there. */
 function meshFold(key, title, build, hint, force = false) {
   const open = force || meshFoldOpen(key);
   let box;
@@ -72695,7 +72407,7 @@ function meshFold(key, title, build, hint, force = false) {
   head.setAttribute("aria-expanded", open ? "true" : "false");
   head.title = open ? "fold this section" : "open this section";
   const toggle = () => {
-    // Folding a section the diagram forced open lets go of the selection
+    // Folding a section the selection forced open lets go of the selection
     // too, or the next render would force it open again.
     if (force && open && key === "wiring") meshFocus = null;
     meshFoldSet(key, !open);
@@ -72714,12 +72426,12 @@ function meshFold(key, title, build, hint, force = false) {
 function renderMesh(info, history, force, owed, historyPage) {
   const live = $("mesh-view");
   if (!force && formInUse(live)) return; // don't wipe in-progress input
-  // ...nor yank the node out from under a drag, or race an in-flight edit
-  if (!force && (meshDrag || meshBusy)) return;
+  // ...nor race an in-flight edit
+  if (!force && meshBusy) return;
   // The same answers draw nothing (claunch-t3v77): this page removed 1.6 M
   // elements in 32 s of polls that brought nothing new. Anything else is
   // built detached and reconciled by section, so a section that did not
-  // move keeps its nodes, its scroll and the diagram's pan and zoom.
+  // move keeps its nodes and its scroll.
   const M = globalThis.Morph;
   if (M && M.same(live, [drawnMeshInfo(info), history, drawnOwed(owed), historyPage, meshMemberFilter,
     meshDotSig(info && info.members, owed && owed.members),
@@ -72785,8 +72497,8 @@ function renderMesh(info, history, force, owed, historyPage) {
     " (a worker's '*' is refused: workers name the handles)"
   ));
 
-  /* One filter decides what the graph, the wiring list and the roster below
-     show, so the three cannot disagree about who is here. */
+  /* One filter decides what the wiring list and the roster below show, so
+     the two cannot disagree about who is here. */
   const shown = meshVisibleInfo(info, meshMemberFilter);
   // A selection on a member the filter hides is dropped rather than kept
   // invisibly: the wiring panel speaks about the selected agent, and a panel
@@ -72795,20 +72507,31 @@ function renderMesh(info, history, force, owed, historyPage) {
     meshFocus = null;
   }
 
-  // the graph leads; the boxes below own the text-level detail and the forms
-  // The ring is nearly all of this view (3.6 MB of 3.7 MB serialized, ~66 k
-  // of ~69 k elements) and it moves with any member's reachability, which
-  // on a live mesh is most polls. Hashing it to find it changed cost more
-  // than drawing it: replaced without a hash (claunch-t3v77).
-  const topology = meshFold("topology", "Topology", () => renderTopology(shown));
-  topology.setAttribute("data-morph", "replace");
-  view.appendChild(topology);
+  // What the last edit did, where the reader's eyes return after the click.
+  // Click to dismiss; otherwise it stands until the next edit replaces it,
+  // because a refusal that vanished on a timer would be a refusal nobody read.
+  if (meshNotice) {
+    const line = el(
+      "p", "mesh-notice" + (meshNotice.bad ? " bad" : ""), meshNotice.text
+    );
+    line.title = "dismiss";
+    line.addEventListener("click", () => {
+      meshNotice = null;
+      refreshMeshView(true);
+    });
+    view.appendChild(line);
+  }
+
   // Who may message whom is the mesh's own shape and the thing an operator
-  // actually rewires, so it sits directly under the picture of it. The peer
-  // links are transport, and follow as a status board.
+  // actually rewires, so it leads. The daemon order and the peer links are
+  // transport, and follow.
   const pairs = shown.member_links.filter((e) => e.enabled).length;
   view.appendChild(meshFold("wiring", "Connections", () => renderWiring(shown),
     { text: `${pairs} connected pair${pairs === 1 ? "" : "s"}` }, !!meshFocus));
+  if ((info.peers || []).length > 1) {
+    view.appendChild(meshFold("order", "Daemon order", () => renderPeerOrder(info),
+      { text: `★ ${info.authority || (info.peers[0] && info.peers[0].machine) || "?"}` }));
+  }
   if ((info.links || []).length) {
     view.appendChild(meshFold("links", "Peer links", () => renderPeerLinks(info),
       { text: `${info.links.length}` }));
@@ -72953,7 +72676,7 @@ function renderMesh(info, history, force, owed, historyPage) {
     }
     for (const p of peers) {
       // Since phase 7 the peer list is the whole rank list, ourselves
-      // included — the diagram wants that, this box does not.
+      // included — the Daemon order list wants that, this box does not.
       if (p.self) continue;
       const row = el("div", "mesh-member");
       const ok = p.ok === true;

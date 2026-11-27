@@ -1,6 +1,9 @@
-/* Run the real renderTopology against a stub DOM and inspect what it built.
-   Complements layout_check.js: that one checks the maths, this one checks
-   that the drawing code actually assembles the SVG it is supposed to. */
+/* Run the real mesh-page panels (Connections, Daemon order) against a stub
+   DOM and inspect what they built and what they send. Complements
+   layout_check.js, which checks the cluster maths the flow view draws with.
+   The Topology diagram these checks used to cover was removed from the mesh
+   page (claunch-5rlvv); its wiring lives in Connections and its cluster
+   reorder in Daemon order, which are checked here. */
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(
@@ -11,7 +14,7 @@ const src = fs.readFileSync(
 
 const a = src.indexOf("const RING = {");
 const b = src.indexOf("/* The send/add forms must survive the 2s poll");
-if (a < 0 || b <= a) throw new Error("cannot locate the topology section");
+if (a < 0 || b <= a) throw new Error("cannot locate the mesh panel section");
 // The roster's role helpers live beside the rail code, outside this section.
 const h = src.indexOf("/* Every role a roster row holds");
 const hEnd = src.indexOf("/* The meshes a rail row speaks for", h);
@@ -57,7 +60,8 @@ const api = async (path, opts) => {
   sent.push({ path, ...(opts || {}) });
   return { ok: true, json: async () => ({}) };
 };
-const confirm = () => true;
+let confirmAnswer = true;
+const confirm = () => confirmAnswer;
 const alert = () => {};
 function meshDotClass(r) {
   if (r === "idle") return "idle";
@@ -71,7 +75,7 @@ new Function(
   "exports", "document", "window", "el", "refreshMeshView", "refreshMeshList",
   "api", "confirm", "alert", "meshDotClass",
   code +
-  "\nObject.assign(exports, {renderTopology, renderWiring," +
+  "\nObject.assign(exports, {renderWiring, renderPeerOrder, meshMoveOrder," +
   " setFocus: (v) => { meshFocus = v; }, getFocus: () => meshFocus});"
 )(ctx, document, window, el, refreshMeshView, refreshMeshList, api, confirm,
   alert, meshDotClass);
@@ -138,102 +142,7 @@ const info = {
   ],
 };
 
-{
-  ctx.setFocus(null);
-  const box = ctx.renderTopology(info);
-  const svgs = byTag(box, "svg");
-  check("one canvas", svgs.length === 1, svgs.length);
-  const canvas = svgs[0];
-
-  check("two clusters", withClass(canvas, "mesh-cluster").length === 2);
-  check("the authority cluster is marked",
-        withClass(canvas, "authority").length === 1);
-  check("five agents", withClass(canvas, "mesh-agent").length === 5,
-        withClass(canvas, "mesh-agent").length);
-  check("three spawn edges", withClass(canvas, "mesh-spawn").length === 3,
-        withClass(canvas, "mesh-spawn").length);
-  // Open pairs get a line — but not the three that are already spawn elbows,
-  // so what is left is lead<->scout and the hand-wired w-api<->scout.
-  check("open member pairs, minus the spawn edges",
-        withClass(canvas, "mesh-mlink").length === 2,
-        withClass(canvas, "mesh-mlink").length);
-  check("one peer edge", withClass(canvas, "mesh-edge-group").length === 1);
-  // Peer edges are drawn, hovered and read — not cut. The graph is a full
-  // interconnect by design, so the diagram offers no gesture that could take
-  // a link out of it by accident.
-  check("the peer edge is not a click target",
-        !(withClass(canvas, "mesh-edge-group")[0].handlers.click || []).length);
-  check("no wiring switches without a selection",
-        withClass(canvas, "mesh-wire").length === 0);
-  check("nothing dimmed without a selection",
-        withClass(canvas, "dim").length === 0);
-  check("no reach lines without a selection",
-        withClass(canvas, "mesh-reach").length === 0);
-
-  // the viewBox must contain every drawn cluster
-  const vb = canvas.attrs.viewBox.split(" ").map(Number);
-  check("viewBox is finite", vb.every(Number.isFinite), canvas.attrs.viewBox);
-  check("viewBox has area", vb[2] > 0 && vb[3] > 0, vb);
-  for (const rect of withClass(canvas, "mesh-cluster-box")) {
-    const x = Number(rect.attrs.x), y = Number(rect.attrs.y);
-    const w = Number(rect.attrs.width), h = Number(rect.attrs.height);
-    check("cluster sits inside the viewBox",
-          x >= vb[0] && y >= vb[1] && x + w <= vb[0] + vb[2] + 0.01
-            && y + h <= vb[1] + vb[3] + 0.01, { x, y, w, h, vb });
-  }
-  // a spawn edge must be a path with a real d
-  for (const p of withClass(canvas, "mesh-spawn")) {
-    check("spawn edge has a path", /^M [-\d.]+ [-\d.]+ V/.test(p.attrs.d), p.attrs.d);
-  }
-}
-
-/* ---- focus mode -------------------------------------------------------- */
-{
-  ctx.setFocus("w-api");
-  const canvas = byTag(ctx.renderTopology(info), "svg")[0];
-  const lit = withClass(canvas, "mesh-agent").filter((n) => !hasClass(n, "dim"));
-  // w-api reaches its parent and the peer it was wired to, plus itself —
-  // the sibling and the other cluster's child are strangers to it.
-  check("focus lights the reachable set", lit.length === 3, lit.length);
-  check("the unreachable peers are dimmed",
-        withClass(canvas, "dim").length === 2,
-        withClass(canvas, "dim").length);
-  check("reach lines are drawn",
-        withClass(canvas, "mesh-reach").length === 2,
-        withClass(canvas, "mesh-reach").length);
-  check("the focused agent is marked", withClass(canvas, "focus").length === 1);
-  // Every other agent wears the switch for its pair with the selected one,
-  // and which way the switch points is the pair's current state: '×' on the
-  // two w-api can already message, '+' on the two it cannot.
-  const wires = withClass(canvas, "mesh-wire");
-  check("a switch on every other agent", wires.length === 4, wires.length);
-  check("the connected pairs offer a disconnect",
-        wires.filter((n) => hasClass(n, "on")).length === 2);
-  check("the closed pairs offer a connect",
-        wires.filter((n) => hasClass(n, "off")).length === 2);
-  check("the selected agent carries no switch of its own",
-        withClass(canvas, "focus").every((n) => !withClass(n, "mesh-wire").length));
-  check("a switch is reachable by keyboard",
-        wires.every((n) => n.attrs.tabindex === "0" && n.handlers.keydown));
-
-  // ...and the switch must PATCH the pair it is drawn on, in the direction
-  // it is drawn in. A '+' beside w-web connects w-api to w-web.
-  sent.length = 0;
-  const stray = { stopPropagation() {}, preventDefault() {} };
-  wires.find((n) => hasClass(n, "off")).handlers.click[0](stray);
-  check("the switch PATCHes one member edge", sent.length === 1, sent);
-  check("...at the member-link route",
-        /\/api\/mesh\/team\/members\/w-api\/links\/(w-web|probe)$/.test(sent[0].path),
-        sent[0] && sent[0].path);
-  check("...asking for the state the glyph offered",
-        sent[0].method === "PATCH" && sent[0].body === '{"enabled":true}', sent[0]);
-  sent.length = 0;
-  wires.find((n) => hasClass(n, "on")).handlers.click[0](stray);
-  check("an '×' asks for the other direction",
-        sent.length === 1 && sent[0].body === '{"enabled":false}', sent);
-}
-
-/* ---- the Connections panel: the same edit as a list -------------------- */
+/* ---- the Connections panel: who may message whom ---------------------- */
 {
   ctx.setFocus(null);
   const box = ctx.renderWiring(info);
@@ -276,40 +185,62 @@ const info = {
         withClass(box, "mesh-member").length === 0
           && byTag(box, "select").length === 0);
 }
+/* ---- the daemon order: a move is the whole order, sent once ------------ */
 {
-  // A selection whose member has left must not survive the redraw.
-  ctx.setFocus("ghost");
-  ctx.renderTopology(info);
-  check("a stale selection is dropped", ctx.getFocus() === null, ctx.getFocus());
+  const peers = [
+    { machine: "a", rank: 0 }, { machine: "b", rank: 1 }, { machine: "c", rank: 2 },
+  ];
+  const order = (m, d) => JSON.stringify(ctx.meshMoveOrder(peers, m, d));
+  check("a move down swaps with the next", order("b", 1) === '["a","c","b"]', order("b", 1));
+  check("a move up swaps with the previous", order("b", -1) === '["b","a","c"]', order("b", -1));
+  check("the top cannot move up", ctx.meshMoveOrder(peers, "a", -1) === null);
+  check("the bottom cannot move down", ctx.meshMoveOrder(peers, "c", 1) === null);
+  check("an unknown daemon moves nowhere", ctx.meshMoveOrder(peers, "z", 1) === null);
+  // The daemon's list may arrive out of rank order; the move reads ranks.
+  const shuffled = [peers[2], peers[0], peers[1]];
+  check("the order follows rank, not the list's position",
+        JSON.stringify(ctx.meshMoveOrder(shuffled, "c", -1)) === '["a","c","b"]');
 }
-
-/* ---- a mesh that never federated --------------------------------------- */
 {
-  ctx.setFocus(null);
-  const local = {
-    name: "solo", self: "", primary: null, authority: null,
-    peers: [], links: [], member_links: [],
-    members: [
-      { handle: "lead", parent: null, machine: "", role: "lead",
-        session: "s0", reachability: "idle", owed: 0 },
-      { handle: "w1", parent: "lead", machine: "", role: "worker",
-        session: "s1", reachability: "idle", owed: 0 },
-    ],
-  };
-  const canvas = byTag(ctx.renderTopology(local), "svg")[0];
-  check("a local-only mesh still draws", canvas !== undefined);
-  check("one cluster", withClass(canvas, "mesh-cluster").length === 1);
-  check("its tree is drawn", withClass(canvas, "mesh-spawn").length === 1);
-  check("no peer edges", withClass(canvas, "mesh-edge-group").length === 0);
+  const box = ctx.renderPeerOrder(info);
+  const rows = withClass(box, "mesh-order-row");
+  check("a row per daemon, in rank order",
+        rows.map((r) => r.attrs["data-machine"]).join() === "work-pc,laptop",
+        rows.map((r) => r.attrs["data-machine"]));
+  const meta = rows.map((r) => withClass(r, "meta")[0].text);
+  check("each row counts its agents",
+        /3 agents/.test(meta[0]) && /2 agents/.test(meta[1]), meta);
+  check("rank 0 is named the authority", /authority/.test(meta[0]), meta[0]);
+  const buttons = rows.map((r) => byTag(r, "button"));
+  check("a move up and a move down on each row",
+        buttons.every((bs) => bs.length === 2), buttons.map((bs) => bs.length));
+  check("rank 0 cannot move up, the last cannot move down",
+        buttons[0][0].disabled === true && buttons[1][1].disabled === true
+          && !buttons[0][1].disabled && !buttons[1][0].disabled);
+
+  // Moving the laptop up hands it the authority: asked first, then the
+  // whole order is PUT to the peers route.
+  sent.length = 0;
+  confirmAnswer = false;
+  buttons[1][0].handlers.click[0]();
+  check("a declined handover sends nothing", sent.length === 0, sent);
+  confirmAnswer = true;
+  buttons[1][0].handlers.click[0]();
+  check("the move PUTs the new order once", sent.length === 1, sent);
+  check("...to the mesh's peers route",
+        sent[0] && sent[0].path === "/api/mesh/team/peers" && sent[0].method === "PUT",
+        sent[0]);
+  check("...carrying the whole order",
+        sent[0] && sent[0].body === '{"order":["laptop","work-pc"]}', sent[0] && sent[0].body);
 }
-
-/* ---- an empty mesh ------------------------------------------------------ */
 {
-  const empty = { name: "e", self: "", primary: null, peers: [], links: [],
-                  member_links: [], members: [] };
-  const canvas = byTag(ctx.renderTopology(empty), "svg")[0];
-  check("an empty mesh does not throw", canvas !== undefined);
-  check("it says so", withClass(canvas, "mesh-cluster-empty").length === 1);
+  // A mirror cannot reorder: the authority does. It says where, and offers
+  // no buttons that the daemon would refuse.
+  const mirror = { ...info, primary: "work-pc", authority: "work-pc" };
+  const box = ctx.renderPeerOrder(mirror);
+  check("a mirror shows no move buttons", byTag(box, "button").length === 0);
+  check("a mirror names the authority to reorder on",
+        withClass(box, "wf-note").some((n) => /reorder on work-pc/.test(n.text)));
 }
 
 console.log(failures ? `\n${failures} failure(s)` : "all render checks passed");

@@ -1,7 +1,7 @@
 /* A poll with the same answer leaves the converted pages alone; a poll with
    a new answer replaces what moved and keeps the rest (claunch-t3v77).
 
-   Four pages rebuilt their whole view on every poll: the mesh topology, the
+   Four pages rebuilt their whole view on every poll: the mesh page, the
    mesh's flow view, the message sequence (#/msg) and a session's stats
    detail. Measured on the live dashboard with the same answer replayed for
    32 s: 1.6 M, 1.2 M, 0.68 M and 0.11 M elements removed, and the message
@@ -189,7 +189,7 @@ const reading = {
       };
     }, [viewId, poll.toString()]);
 
-    /* ---- the mesh topology ------------------------------------------ */
+    /* ---- the mesh page ---------------------------------------------- */
     await page.evaluate(() => openMesh("claunch"));
     await page.locator("#mesh-view .mesh-members").waitFor();
     await page.evaluate(() => refreshMeshView());
