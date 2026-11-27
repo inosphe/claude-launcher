@@ -298,6 +298,81 @@ def test_a_persons_message_waits_until_an_agent_writes_after_it(tmp_path):
     assert led.user_waits("9999") == []
 
 
+def test_thread_msgs_carry_every_writer_of_the_range(tmp_path):
+    """claunch-5cijd.32: the collector keeps a guest session's message on the
+    session that wrote it (gmsg, the owner in the payload), and it answers
+    nobody; ``shape=path`` carries every thread message of the range -- the
+    person's, an agent's report and question, a guest's -- with its writer."""
+    from datetime import datetime, timedelta, timezone
+
+    from claude_launcher.timeline.collect import Collector
+
+    now = datetime.now(timezone.utc)
+    stamp = lambda m: (now - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    led = Ledger(tmp_path / "ledger.sqlite3")
+    stub = _StubClient()
+    messages = [
+        {"seq": 1, "kind": "message", "author": "agent", "body": "오래된 보고", "at": stamp(200), "data": None},
+        {"seq": 2, "kind": "message", "author": "user", "body": "사용자 질문", "at": stamp(30), "data": None},
+        {"seq": 3, "kind": "message", "author": "guest", "guest": "w2", "body": "guest 의견 " + "가" * 100,
+         "at": stamp(25), "data": None},
+        {"seq": 4, "kind": "message", "author": "system", "body": "알림", "at": stamp(24), "data": None},
+        {"seq": 5, "kind": "message", "author": "agent", "body": "에이전트 보고", "at": stamp(20), "data": None},
+        {"seq": 6, "kind": "ask", "author": "agent", "body": "고르세요", "at": stamp(15), "data": {"type": "text"}},
+    ]
+    stub.answers["/api/threads/index"] = {"threads": [
+        {"id": "th-1", "session": "w1", "title": "T", "status": "open", "updated_at": stamp(15)}]}
+    stub.answers["/api/threads/th-1"] = {
+        "thread": {"id": "th-1", "session": "w1", "status": "open"}, "messages": messages}
+    asyncio.run(Collector(stub, led).threads())
+
+    g = led.event("gmsg:th-1:3")
+    assert (g["kind"], g["source"], g["session"]) == ("report", "thread", "w2")
+    assert json.loads(g["payload"])["owner"] == "w1"
+    assert led.event("thread:th-1:4") is None and led.event("gmsg:th-1:4") is None
+    # the guest wrote after the person; only the agent's report answers her
+    assert (led.event("umsg:th-1:2")["state"], led.event("umsg:th-1:2")["t_close"]) == ("agent", stamp(20))
+
+    view = projection.build_view(led, 1.0, {}, {}, False, 24.0, "session")
+    path = projection.shape_view(view, "path")
+    msgs = path["thread_msgs"]
+    assert [(m["key"], m["author"], m["session"], m.get("owner"), m.get("by")) for m in msgs] == [
+        ("umsg:th-1:2", "user", "w1", None, None),
+        ("gmsg:th-1:3", "guest", "w2", "w1", "w2"),
+        ("tmsg:th-1:5", "agent", "w1", None, None),
+        ("ask:th-1:6", "agent", "w1", None, None),
+    ], "the range's four messages, the report before it and the notice left out; owner only on a guest's"
+    assert path["thread_titles"] == {"th-1": "T"}, "a thread's title is said once"
+    guest = msgs[1]
+    assert len(guest["body"]) == projection.THREAD_MSG_BODY + 1 and guest["body"].startswith("guest 의견")
+    assert msgs[3]["body"] == "고르세요"
+    assert "thread_msgs" not in projection.shape_view(view, "waits")
+    assert "thread_msgs" not in view, "the whole view the timeline page draws is unchanged"
+
+
+def test_thread_author_split_matches_the_context_summary(tmp_path):
+    """claunch-5cijd.32: the timeline collector and the context summary's
+    thread events split a thread message's writer the same way -- the person,
+    an agent, a guest session (named), and no event for a daemon notice."""
+    from claude_launcher.daemon import ctxsum_events
+    from claude_launcher.timeline.collect import thread_author
+
+    msgs = [
+        {"seq": 1, "kind": "message", "author": "user", "body": "a", "at": "2026-11-27T00:00:00Z"},
+        {"seq": 2, "kind": "message", "author": "agent", "body": "b", "at": "2026-11-27T00:00:01Z"},
+        {"seq": 3, "kind": "message", "author": "guest", "guest": "s9", "body": "c", "at": "2026-11-27T00:00:02Z"},
+        {"seq": 4, "kind": "message", "author": "system", "body": "d", "at": "2026-11-27T00:00:03Z"},
+        {"seq": 5, "kind": "dispatch", "author": "user", "body": "e", "at": "2026-11-27T00:00:04Z"},
+    ]
+    for m in msgs:
+        m.update(thread="th-1", id=f"m-{m['seq']}")
+    ctx = {e["ref"]: (e["author"], e["author_name"]) for e in ctxsum_events.thread_events(msgs)}
+    as_ctx = {"user": ctxsum_events.USER, "agent": ctxsum_events.AGENT, "guest": ctxsum_events.SESSION}
+    for m in msgs:
+        who, by = thread_author(m)
+        assert ctx.get(m["id"]) == ((as_ctx[who], by) if who else None), m
+
+
 def test_collectors_stop_after_the_idle_window(home, tmp_path, monkeypatch):
     monkeypatch.setattr(tl, "IDLE_STOP", 0.05)
 

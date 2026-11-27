@@ -39,7 +39,16 @@
     11. a daemon that predates shape (its static files moved on, its code
         did not) answers both reads with the whole view: the list and the
         picture are the ones the shaped answers draw. The fixture answers
-        shape as the daemon does (projection.SHAPES) except in that mode. */
+        shape as the daemon does (projection.SHAPES) except in that mode;
+    13. the range's thread messages (claunch-5cijd.32): the person ●, an
+        agent □ and a guest session ◇ are marks of their own under the row
+        of the session that wrote them (a guest's on the guest's row), one
+        colour per writer kind (the person's the .27 colour); the same
+        writer kind within MERGE_PX is one mark ×N, and writers of different
+        kinds within MERGE_PX of each other stay one mark each; a message drawn as a
+        wait is not drawn again, and that wait's tooltip names its writer
+        and thread; a message's tooltip says 「writer → owner의 thread」,
+        the thread's title leading to that thread, and its start. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -132,6 +141,29 @@ const MINE = { ...TIMELINE, user_waits: [
   uw("umsg:th-9:2", "a", T + 600, "답을 받은 메시지", "th-9", "작업 스레드", T + 600 + 1500),
 ] };
 
+// 13. thread messages (claunch-5cijd.32): the person's on a, two agent
+// reports on a 10 s apart (one mark ×2), b's as a guest in a's thread (on
+// b's row), an ask drawn as a wait (not drawn twice), one from two days ago;
+// on c a person, an agent and a guest inside MERGE_PX (three marks)
+const tm = (key, session, t, author, body, extra = {}) => ({ key, session, t: iso(t), author, body, ...extra });
+const MSGS = { ...TIMELINE,
+  decisions: [...TIMELINE.decisions,
+    { key: "ask:th-5:6", session: "a", source: "ask", t: iso(T + 1200), t_close: null, state: "open", title: "[작업 스레드] 고르세요", payload: { thread: "th-5" } }],
+  thread_msgs: [
+    tm("umsg:th-5:1", "a", T + 320, "user", "사람이 쓴 메시지"),
+    tm("gmsg:th-5:3", "b", T + 700, "guest", "guest의 의견", { by: "b", owner: "a" }),
+    tm("tmsg:th-5:2", "a", T + 900, "agent", "에이전트 보고 하나"),
+    tm("tmsg:th-5:4", "a", T + 910, "agent", "에이전트 보고 둘"),
+    tm("ask:th-5:6", "a", T + 1200, "agent", "고르세요"),
+    tm("umsg:th-5:0", "a", T - 2 * 86400, "user", "이틀 전"),
+    // the person, an agent and a guest on one row 4 s apart, inside
+    // MERGE_PX: one mark per writer kind, none hiding another
+    tm("umsg:th-6:1", "c", T + 1500, "user", "사람이 묻고"),
+    tm("tmsg:th-6:2", "c", T + 1504, "agent", "에이전트가 곧 답하고"),
+    tm("gmsg:th-6:3", "c", T + 1508, "guest", "손님도 거들고", { by: "c", owner: "d" }),
+  ],
+  thread_titles: { "th-5": "작업 스레드", "th-6": "가까운 스레드" } };
+
 // the daemon's shape_view (timeline/projection.py SHAPES): what a shaped
 // read leaves of the whole view
 const DECISION_FIELDS = ["key", "source", "session", "t", "t_close", "state", "title", "ignored"];
@@ -145,6 +177,7 @@ const shapeView = (tl, shape) => {
     user_waits: tl.user_waits || [],
     sessions: Object.fromEntries(Object.entries(tl.sessions || {}).map(([n, v]) => [n, pick(v, shape === "waits" ? ["status"] : ["status", "issue", "task", "parent"])])) };
   if (shape === "path") for (const k of ["events", "spans"]) out[k] = (tl[k] || []).map((e) => pick(e, ["session", "t"]));
+  if (shape === "path") { out.thread_msgs = tl.thread_msgs || []; out.thread_titles = tl.thread_titles || {}; }
   return out;
 };
 
@@ -182,7 +215,7 @@ const server = http.createServer((req, res) => {
     }
     if (p === "/api/refgraph/stats") return json(STATS);
     if (p === "/api/timeline/view") {
-      const whole = mode === "fold" ? FOLD.timeline : mode === "mine" ? MINE : TIMELINE;
+      const whole = mode === "fold" ? FOLD.timeline : mode === "mine" ? MINE : mode === "msgs" ? MSGS : TIMELINE;
       return json(mode === "noshape" ? whole : shapeView(whole, url.searchParams.get("shape")));
     }
     res.writeHead(404); res.end("{}"); return;
@@ -698,6 +731,84 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
           rule: css('#ap-waits-list li[data-dir="mine"]', "borderLeftWidth") };
       });
       assert.ok(col.mine !== col.ask && col.rule === "3px", `the person's direction has its own colour and rule: ${JSON.stringify(col)}`);
+      await pg.close(); await c.close();
+    }
+    mode = "base";
+
+    // 13. thread messages: every writer, its own mark, its own colour
+    mode = "msgs";
+    {
+      const c = await newCtx();
+      const pg = await open(c, "?range=1");
+      const marks = await pg.evaluate(() => window.attnPath.st.model.marks.filter((mk) => mk.kind === "msg")
+        .map((mk) => [mk.session, mk.author, mk.n, mk.items.map((x) => x.key)]));
+      assert.deepEqual(marks.sort(), [
+        ["a", "agent", 2, ["tmsg:th-5:2", "tmsg:th-5:4"]],
+        ["a", "user", 1, ["umsg:th-5:1"]],
+        ["b", "guest", 1, ["gmsg:th-5:3"]],
+        ["c", "agent", 1, ["tmsg:th-6:2"]],
+        ["c", "guest", 1, ["gmsg:th-6:3"]],
+        ["c", "user", 1, ["umsg:th-6:1"]],
+      ], `one mark per writer kind, the ask drawn as a wait only, the earlier day left out: ${JSON.stringify(marks)}`);
+      // c's three messages lie within MERGE_PX of each other and still make
+      // three marks, each its own shape (claunch-5cijd.32 review: the merge
+      // keys on the writer kind, not the row alone)
+      const near = await pg.evaluate(() => {
+        const ms = window.attnPath.st.model.marks.filter((mk) => mk.kind === "msg" && mk.session === "c");
+        return { span: Math.max(...ms.map((m) => m.x)) - Math.min(...ms.map((m) => m.x)), px: window.attnPath.MERGE_PX };
+      });
+      assert.ok(near.span < near.px, `c's messages are within MERGE_PX: ${JSON.stringify(near)}`);
+      const cDom = await pg.$$eval('g.mark.mk-msg[data-session="c"]', (gs) => gs.map((g) => [g.dataset.author, g.querySelector(".mk-msg").tagName, g.querySelector(".mk-n") ? g.querySelector(".mk-n").textContent : null]));
+      assert.deepEqual(cDom.sort(), [["agent", "rect", null], ["guest", "path", null], ["user", "circle", null]],
+        `a person, an agent and a guest close together are three marks, no ×N across kinds: ${JSON.stringify(cDom)}`);
+      const dom = await pg.$$eval("g.mark.mk-msg", (gs) => gs.map((g) => {
+        const sh = g.querySelector(".mk-msg");
+        const cs = getComputedStyle(sh);
+        return { session: g.dataset.session, author: g.dataset.author, tag: sh.tagName, fill: cs.fill, stroke: cs.stroke,
+          n: g.querySelector(".mk-n")?.textContent || null };
+      }));
+      const by = Object.fromEntries(dom.filter((d) => d.session !== "c").map((d) => [d.author, d]));
+      assert.deepEqual([by.user.tag, by.agent.tag, by.guest.tag], ["circle", "rect", "path"], "● □ ◇");
+      assert.equal(by.agent.n, "×2", "the merged reports say ×2");
+      assert.equal(by.guest.session, "b", "a guest's message is on the guest's row");
+      const mine = await pg.evaluate(() => getComputedStyle(document.querySelector(".attnpath")).getPropertyValue("--mine").trim());
+      const rgb = await pg.evaluate((c) => { const e = document.createElement("i"); e.style.color = c; document.body.appendChild(e); const v = getComputedStyle(e).color; e.remove(); return v; }, mine);
+      assert.equal(by.user.fill, rgb, "the person's mark is the .27 colour of the person's messages");
+      assert.ok(new Set([by.user.stroke, by.agent.stroke, by.guest.stroke]).size === 3, `one colour per writer kind: ${JSON.stringify(dom)}`);
+      // tooltips (keyboard focus shows one at once)
+      const tipOf = async (sel) => {
+        await pg.focus(sel);
+        await pg.waitForSelector("#ap-tip");
+        return pg.$eval("#ap-tip", (t) => ({ text: t.innerText, hrefs: [...t.querySelectorAll("a.tip-link")].map((a) => a.getAttribute("href")) }));
+      };
+      const g = await tipOf('g.mark.mk-msg[data-author="guest"][data-session="b"]');
+      assert.match(g.text, /b → a의 thread/, `the guest's tooltip names writer and owner: ${g.text}`);
+      assert.match(g.text, /작업 스레드/); assert.match(g.text, /guest의 의견/);
+      assert.ok(g.hrefs.some((h) => h.endsWith("#/s/a?pane=threads&item=th-5")), `the title leads to the owner's thread: ${g.hrefs}`);
+      const u = await tipOf('g.mark.mk-msg[data-author="user"][data-session="a"]');
+      assert.match(u.text, /사람 · a의 thread/); assert.match(u.text, /사람이 쓴 메시지/);
+      const w = await pg.evaluate(() => {
+        const m = window.attnPath.st.model.marks.find((mk) => mk.kind === "wait" && mk.key === "ask:th-5:6");
+        return m ? m.session : null;
+      });
+      assert.equal(w, "a", "the ask is a wait mark");
+      // the wait's tooltip names the message's writer and thread
+      let wt = null;
+      for (const el of await pg.$$("g.mark.mk-wait")) {
+        await el.focus();
+        await pg.waitForSelector("#ap-tip");
+        const t = await pg.$eval("#ap-tip", (x) => x.innerText);
+        if (/고르세요/.test(t)) { wt = t; break; }
+      }
+      assert.ok(wt && /작성/.test(wt) && /에이전트 · a의 thread/.test(wt) && /작업 스레드/.test(wt), `the wait drawn from a message names its writer and thread: ${wt}`);
+      const lg = await pg.$$eval("#ap-legend .lg[data-lg^='msg-']", (es) => es.map((e) => e.dataset.lg));
+      assert.deepEqual(lg, ["msg-user", "msg-agent", "msg-guest"], "the legend names the three marks");
+      // ATTNPATH_SHOT=<dir>: the picture and a guest tooltip, for the record
+      if (process.env.ATTNPATH_SHOT) {
+        await pg.focus('g.mark.mk-msg[data-author="guest"][data-session="b"]');
+        await pg.waitForSelector("#ap-tip");
+        await pg.screenshot({ path: path.join(process.env.ATTNPATH_SHOT, "attnpath-msgs.png"), fullPage: true });
+      }
       await pg.close(); await c.close();
     }
     mode = "base";

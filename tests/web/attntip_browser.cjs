@@ -262,13 +262,17 @@ function over(fg, bg, o) {
         line: { work: probe("line", "st st-work", "stroke"), wait: probe("line", "st st-wait", "stroke"), idle: probe("line", "st st-idle", "stroke"),
           attn: probe("path", "attn", "stroke"), ref: probe("path", "ref ref-code", "stroke"), spawn: probe("path", "fork", "stroke") },
         other: { irrev: probe("path", "nd nd-irrev", "fill"), refModel: probe("path", "ref ref-model", "stroke"),
-          exit: probe("line", "exit", "stroke") } };
+          exit: probe("line", "exit", "stroke") },
+        // the thread message marks (claunch-5cijd.32): the person ● filled,
+        // an agent □ and a guest ◇ outlined
+        msg: { user: probe("circle", "mk-msg mk-msg-user", "fill"), agent: probe("rect", "mk-msg mk-msg-agent", "stroke"),
+          guest: probe("path", "mk-msg mk-msg-guest", "stroke") } };
     });
     const table = {};
     for (const th of ["light", "dark"]) {
       await page.evaluate((x) => claunchTheme.set(x), th);
       const u = await uses();
-      const all = { ...u.line, irrev: u.other.irrev };
+      const all = { ...u.line, irrev: u.other.irrev, msgUser: u.msg.user, msgAgent: u.msg.agent, msgGuest: u.msg.guest };
       const shown = Object.fromEntries(Object.entries(all).map(([k, v]) => [k, over(v.c, u.bg, v.o)]));
       for (const [k, v] of Object.entries(all)) {
         for (const [where, bgc] of [["bg", u.bg], ["surface", u.surface]]) {
@@ -280,6 +284,12 @@ function over(fg, bg, o) {
       for (let i = 0; i < keys.length; i++) for (let j = i + 1; j < keys.length; j++) {
         const d = deltaE00(shown[keys[i]], shown[keys[j]]);
         assert.ok(d >= 15, `${th} ${keys[i]}–${keys[j]}: ΔE00 ${d.toFixed(1)} < 15`);
+      }
+      // the three writers of a thread message read apart, and the guest's
+      // apart from the wait marks it sits beside (claunch-5cijd.32)
+      for (const [p, q] of [["msgUser", "msgAgent"], ["msgUser", "msgGuest"], ["msgAgent", "msgGuest"], ["msgGuest", "wait"]]) {
+        const d = deltaE00(shown[p], shown[q]);
+        assert.ok(d >= 15, `${th} ${p}–${q}: ΔE00 ${d.toFixed(1)} < 15`);
       }
       // the families: a reference of either source is the one green, the
       // end of a session the work line's colour, thicker
@@ -641,7 +651,7 @@ function over(fg, bg, o) {
     await tab.waitForFunction(() => location.hash === "#/s/s100-a", null, { timeout: HARNESS_TIMEOUT });
     const layT = await tab.evaluate(() => { const l = sessLayoutFor("s100-a"); return [l.split, l.pane]; });
     assert.ok(layT[0] && (layT[1] === "threads" || layT[1] === "both"), `the new tab opens s100-a with its threads pane: ${JSON.stringify(layT)}`);
-    assert.deepEqual(await tab.evaluate(() => globalThis.__asked || []), [["ThreadsPane", "s100-a", "th-abc"]], "the new tab's threads pane is asked for th-abc");
+    assert.deepEqual(await tab.evaluate(() => globalThis.__asked || []), [["ThreadsPane", "s100-a", "th-abc", ""]], "the new tab's threads pane is asked for th-abc");
     await tab.close();
     // an item the session does not have: the pane says so and puts no other item in its place
     // (s7341 th-3686b3 m-8282dc85); picking one from the list takes the note away

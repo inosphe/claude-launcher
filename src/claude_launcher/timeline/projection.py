@@ -26,6 +26,7 @@ hands it the decisions in occurrence order.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -268,6 +269,11 @@ def build_view(ledger: Ledger, hours: float, collector_status: dict, extra: dict
             ev["excerpt"] = (r["body"] or "")[:240]
         else:
             ev["excerpt"] = (r["body"] or "")[:240]
+            if THREAD_MSG.match(r["key"] or ""):
+                # a thread message's thread and writer (claunch-5cijd.32): the
+                # attention path's thread_msgs reads them
+                p = json.loads(r["payload"] or "{}")
+                ev["payload"] = {k: p[k] for k in THREAD_PAYLOAD if p.get(k) not in (None, "")}
         events.append(ev)
         info = lanes_used.setdefault(lane, {"first": r["t"], "last": r["t"], "open": 0})
         info["first"] = min(info["first"], r["t"])
@@ -538,8 +544,61 @@ SHAPES = {
     # the attention path's picture: every decision, the activity times, and
     # the session fields a row's label (issue, task), its parent before the
     # range (parent) and the waits list (status) read
-    "path": {"decisions": "all", "activity": True, "sessions": ("status", "issue", "task", "parent")},
+    "path": {"decisions": "all", "activity": True, "threads": True,
+             "sessions": ("status", "issue", "task", "parent")},
 }
+
+#: A thread message's ledger key: the person's (umsg), an agent's report
+#: (tmsg) or question (ask), a guest session's (gmsg, claunch-5cijd.32).
+THREAD_MSG = re.compile(r"^(umsg|tmsg|ask|gmsg):(th-[0-9a-z]+):(\d+)$")
+#: who wrote it, by key prefix: the split of collect.thread_author
+THREAD_AUTHOR = {"umsg": "user", "tmsg": "agent", "ask": "agent", "gmsg": "guest"}
+#: the payload fields a thread message event keeps in the view
+THREAD_PAYLOAD = ("thread", "thread_title", "seq", "guest", "owner")
+#: how much of a message one thread_msgs entry carries: the tooltip line
+#: shows its start (claunch-5cijd.32)
+THREAD_MSG_BODY = 80
+
+
+def thread_msgs(view: Dict[str, Any]) -> Dict[str, Any]:
+    """Every thread message of the view's range, oldest first: the person's,
+    an agent's report or question, and a guest session's (claunch-5cijd.32),
+    each on the session its event is on -- the writer's for a guest, the
+    thread owner's otherwise. Read from the view's own events and decisions:
+    no ledger read of its own. A decision open from before the range (the
+    view keeps it whatever its time) is not a message of the range.
+
+    ``{"msgs": [...], "titles": {thread: title}}``. An entry is ``key``
+    (``<prefix>:<thread>:<seq>``: the thread and the seq are read from it),
+    ``session``, ``t``, ``author`` and ``body``; a guest's adds ``by`` and
+    ``owner``, everyone else's owner is its session. A thread's title is said
+    once in ``titles``: repeated on each entry it was a third of the list at
+    168 hours (measure on claunch-5cijd.32)."""
+    t_from = view.get("from") or ""
+    out, titles = [], {}
+    for e in list(view.get("events") or []) + list(view.get("decisions") or []):
+        m = THREAD_MSG.match(e.get("key") or "")
+        if not m or (e.get("t") or "") < t_from:
+            continue
+        p = e.get("payload") or {}
+        title = p.get("thread_title") or ""
+        if e.get("kind") == "decision":
+            text = e.get("title") or ""
+            if title and text.startswith(f"[{title}] "):
+                text = text[len(title) + 3:]
+        else:
+            text = e.get("excerpt") or ""
+        text = " ".join(text.split())
+        author = THREAD_AUTHOR[m.group(1)]
+        item = {"key": e["key"], "session": e.get("session"), "t": e.get("t"), "author": author,
+                "body": text[:THREAD_MSG_BODY] + ("…" if len(text) > THREAD_MSG_BODY else "")}
+        if author == "guest":
+            item.update(by=p.get("guest") or e.get("session"), owner=p.get("owner") or "")
+        if title:
+            titles[m.group(2)] = title
+        out.append(item)
+    out.sort(key=lambda x: (x["t"] or "", x["key"]))
+    return {"msgs": out, "titles": titles}
 
 
 #: How much of a person's message a user wait carries: the list shows its
@@ -623,6 +682,10 @@ def shape_view(view: Dict[str, Any], shape: str) -> Dict[str, Any]:
     out["user_waits"] = list(view.get("user_waits") or [])
     keep = spec["sessions"]
     out["sessions"] = {n: {k: s.get(k) for k in keep} for n, s in (view.get("sessions") or {}).items()}
+    if spec.get("threads"):
+        threads = thread_msgs(view)
+        out["thread_msgs"] = threads["msgs"]
+        out["thread_titles"] = threads["titles"]
     if spec.get("activity"):
         for k in ("events", "spans"):
             out[k] = [{"session": e.get("session"), "t": e.get("t")} for e in view.get(k) or []]

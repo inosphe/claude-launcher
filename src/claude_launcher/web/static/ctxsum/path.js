@@ -620,13 +620,35 @@ function buildModel(data, rels, opts) {
   // marks on a row: waits it opened, the reference edges with an end on it
   const marks = [];
   const rowOf = (s) => by.get(s) || foldOf.get(s);
+  // the range's thread messages (claunch-5cijd.32): a wait drawn from one
+  // carries it (its writer and thread in the wait's tooltip), and it is not
+  // drawn a second time as a message mark
+  const titles = tl.thread_titles || {};
+  const msgOf = new Map((tl.thread_msgs || []).map((x) => {
+    // the thread and the seq are in the key; a guest's carries its owner
+    const [, thread, seq] = String(x.key || "").split(":");
+    return [x.key, { ...x, thread, seq: Number(seq), owner: x.owner || x.session, thread_title: titles[thread] || "" }];
+  }));
+  const waitKeys = new Set();
   for (const d of decisions) {
     const r = rowOf(d.session);
     const [a, z] = span0(d);
     if (!r || a == null || a < since) continue;
     if (d.t_close && z - a < BUSY_GAP) continue;
+    if (d.key) waitKeys.add(d.key);
     marks.push({ kind: "wait", at: a, session: r.session, open: !d.t_close, source: d.source, dur: d.t_close ? z - a : null,
-      what: d.title || "", key: d.key || "", payload: d.payload || null, title: `${hhmm(a)} ${SOURCE_KO[d.source] || d.source} 대기 ${d.t_close ? span(z - a) : "중"} — ${d.title || ""}` });
+      what: d.title || "", key: d.key || "", payload: d.payload || null, msg: msgOf.get(d.key) || null,
+      title: `${hhmm(a)} ${SOURCE_KO[d.source] || d.source} 대기 ${d.t_close ? span(z - a) : "중"} — ${d.title || ""}` });
+  }
+  // every other thread message of the range, on the row of the session its
+  // event is on: the writer's for a guest (d-guest A), the thread owner's
+  // for the person and its agent (d-form A)
+  for (const x of msgOf.values()) {
+    const a = toEpoch(x.t), r = rowOf(x.session);
+    if (!r || a == null || a < since || a > until || waitKeys.has(x.key)) continue;
+    marks.push({ kind: "msg", at: a, session: r.session, author: x.author, writer: x.session, by: x.by || "",
+      owner: x.owner || x.session, thread: x.thread, thread_title: x.thread_title || "", body: x.body || "", key: x.key,
+      title: `${hhmm(a)} ${msgWho(x)} — [${x.thread_title || x.thread}] ${x.body || ""}` });
   }
   for (const rf of refs) {
     const r = by.get(rf.from) || by.get(rf.to);
@@ -645,10 +667,14 @@ function buildModel(data, rels, opts) {
     const r = by.get(mk.session);
     mk.x = Math.max(r.x0, Math.min(r.x1, xOf(mk.at)));
     mk.y = r.y;
-    const pm = lastMark.get(mk.session);
-    if (pm && mk.x < pm.x + MARK_DX) { pm.n += 1; pm.titles.push(mk.title); pm.items.push({ ...mk }); continue; }
+    // a thread message joins only the row's previous message of the same
+    // writer kind within MERGE_PX (d-form A: one shape per writer, ×N); the
+    // waits and references join each other within MARK_DX
+    const lane = mk.kind === "msg" ? `${mk.session}|msg|${mk.author}` : mk.session;
+    const pm = lastMark.get(lane);
+    if (pm && mk.x < pm.x + (mk.kind === "msg" ? MERGE_PX : MARK_DX)) { pm.n += 1; pm.titles.push(mk.title); pm.items.push({ ...mk }); continue; }
     mk.n = 1; mk.titles = [mk.title]; mk.items = [{ ...mk }];
-    lastMark.set(mk.session, mk);
+    lastMark.set(lane, mk);
     kept.push(mk);
   }
   for (const mk of kept) {
@@ -822,11 +848,12 @@ function renderTree(m) {
     const x = fmtN(mk.x), y = mk.y + 12;
     let g;
     if (mk.kind === "wait") g = `<line class="mk-wait" x1="${x}" y1="${y}" x2="${x}" y2="${y + 8}" stroke-dasharray="2 2"/>${mk.open ? `<circle class="mk-wait-open" cx="${x}" cy="${y + 9}" r="2"/>` : ""}`;
+    else if (mk.kind === "msg") g = msgGlyph(mk.author, mk.x, y + 4) + (mk.n > 1 ? `<text class="mk-n" x="${fmtN(mk.x + 5)}" y="${y + 7}">×${mk.n}</text>` : "");
     else {
       const op = mk.src === "model" ? Math.max(0.25, Math.min(1, mk.conf || 0.6)) : 1;
       g = `<path class="ref ref-${mk.src}" opacity="${op.toFixed(2)}" d="${mk.src === "model" ? wavy(x, y, y + 8, 2, 4) : `M${x},${y} L${x},${y + 8}`}"/>`;
     }
-    out.push(`<g class="mark mk-${mk.kind}" data-kind="${mk.kind}" data-session="${esc(mk.session)}" data-n="${mk.n}"${mk.rel ? ` data-rel="${esc(mk.rel)}" data-src="${mk.src}"` : ""}${markTips[k]}>${g}</g>`);
+    out.push(`<g class="mark mk-${mk.kind}" data-kind="${mk.kind}" data-session="${esc(mk.session)}" data-n="${mk.n}"${mk.rel ? ` data-rel="${esc(mk.rel)}" data-src="${mk.src}"` : ""}${mk.author ? ` data-author="${mk.author}"` : ""}${markTips[k]}>${g}</g>`);
   }
   // nodes; a label (what the node is about, ×N) sits above a visit's first
   // node and above a red ◆, only where it does not run into the row's
@@ -879,7 +906,7 @@ const TIP_DELAY = 300;
 const TIP_GRACE = 150;
 const TIP_MARGIN = 8;
 const TIP_LIST_MAX = 12;
-const TIP_VARS = ["--bg", "--surface", "--line", "--line-2", "--text", "--muted", "--faint", "--wait", "--irrev", "--attn", "--link", "--ref", "--spawn", "--halo", "--tip-shadow"];
+const TIP_VARS = ["--bg", "--surface", "--line", "--line-2", "--text", "--muted", "--faint", "--wait", "--irrev", "--attn", "--link", "--ref", "--spawn", "--mine", "--guest", "--halo", "--tip-shadow"];
 /* the destinations the links drawn now lead to: the tooltip's (refilled
    each time one shows) and the open waits list's (each draw), told apart
    by the data-go prefix */
@@ -955,10 +982,32 @@ const tipDl = (rows) => {
 };
 const tipList = (items, line) => `<ul class="tip-list">${items.slice(0, TIP_LIST_MAX).map((x) => `<li>${line(x)}</li>`).join("")}${items.length > TIP_LIST_MAX ? `<li class="tip-more">… 외 ${items.length - TIP_LIST_MAX}건</li>` : ""}</ul>`;
 const SHAPE_KO = { read: "읽음", change: "되돌릴 수 있는 변경", irreversible: "되돌릴 수 없는 승인" };
-const MARK_KO = { wait: "대기", ref: "참조" };
+const MARK_KO = { wait: "대기", ref: "참조", msg: "thread" };
+/* A thread message's writer (claunch-5cijd.32): the person, an agent (the
+   thread owner's), a guest session writing in another session's thread. */
+const MSG_KO = { user: "사람", agent: "에이전트", guest: "guest" };
+/* its mark: the person ● filled (the .27 colour of the person's messages),
+   an agent □, a guest ◇ (d-form A) */
+function msgGlyph(author, x, cy) {
+  const cls = `mk-msg mk-msg-${author}`;
+  if (author === "user") return `<circle class="${cls}" cx="${fmtN(x)}" cy="${cy}" r="3"/>`;
+  if (author === "guest") return `<path class="${cls}" d="M${fmtN(x)},${cy - 4} L${fmtN(x + 4)},${cy} L${fmtN(x)},${cy + 4} L${fmtN(x - 4)},${cy} Z"/>`;
+  return `<rect class="${cls}" x="${fmtN(x - 3)}" y="${cy - 3}" width="6" height="6"/>`;
+}
+/* who wrote it, as plain text: 「s7341-m → s7341의 thread」 for a guest
+   (d-guest A), the writer kind and the owner otherwise */
+const msgWho = (x) => (x.author === "guest" ? `${x.by || x.writer || x.session} → ${x.owner}의 thread`
+  : `${MSG_KO[x.author] || x.author} · ${x.owner || x.session}의 thread`);
+/* the same as html, each session linked */
+const msgWhoHtml = (x) => (x.author === "guest"
+  ? `${sessLink(x.by || x.writer)} → ${sessLink(x.owner)}의 thread`
+  : `${esc(MSG_KO[x.author] || x.author)} · ${sessLink(x.owner)}의 thread`);
+/* where it leads: the owner's thread pane at that thread (panelFocus) */
+const msgDest = (x) => (x && x.thread ? { session: x.owner || x.session, pane: "threads", tid: x.thread } : null);
 const refSrc = (src) => (src === "model" ? "모델 추정" : "코드 추출");
 /* one line of a group, its sessions and its wait linked (html) */
 const markLine = (mk) => {
+  if (mk.kind === "msg") return `${esc(hhmm(mk.at))} ${msgWhoHtml(mk)} ${tipLink(msgDest(mk), esc(mk.thread_title || mk.thread))}${mk.body ? ` — ${esc(mk.body)}` : ""}`;
   if (mk.kind === "wait") return `${esc(hhmm(mk.at))} ${tipLink(waitDest(mk), esc(SOURCE_KO[mk.source] || mk.source || ""))} ${esc(mk.dur != null ? span(mk.dur) : "대기 중")}${mk.what ? ` — ${esc(mk.what)}` : ""}`;
   return `${esc(hhmm(mk.at))} ${sessLink(mk.from)} ${esc(mk.rel)} ${sessLink(mk.to)}${mk.quote ? ` — ${esc(mk.quote)}` : ""}`;
 };
@@ -1083,8 +1132,15 @@ const TIP_RENDER = {
       + (n.members.length > 1 ? tipList(n.members, (e) => `${esc(hhmm(e.at))} ${tipLink(eventDest(e), esc(nodeLabel(e)))}${e.ref ? ` <span class="tip-muted">· ${esc(e.ref)}</span>` : ""}`) : "");
   },
   wait: (mk) => tipHeadHtml("wait", "대기", tipLink(waitDest(mk), esc(SOURCE_KO[mk.source] || mk.source || "")))
-    + tipDl([["시작", hhmm(mk.at)], ["지속", mk.dur != null ? span(mk.dur) : "대기 중"], ["세션", { html: sessLink(mk.session) }]])
+    + tipDl([["시작", hhmm(mk.at)], ["지속", mk.dur != null ? span(mk.dur) : "대기 중"], ["세션", { html: sessLink(mk.session) }],
+      // a wait drawn from a thread message says so (claunch-5cijd.32)
+      ["작성", mk.msg ? { html: msgWhoHtml(mk.msg) } : ""],
+      ["thread", mk.msg ? { html: tipLink(msgDest(mk.msg), esc(mk.msg.thread_title || mk.msg.thread)) } : ""]])
     + (mk.what ? `<p class="tip-body">${esc(mk.what)}</p>` : ""),
+  msg: (mk) => tipHeadHtml("msg", `thread · ${MSG_KO[mk.author] || mk.author}`, msgWhoHtml(mk))
+    + `<p class="tip-thread">${tipLink(msgDest(mk), esc(mk.thread_title || mk.thread))}</p>`
+    + tipDl([["시각", hhmm(mk.at)]])
+    + (mk.body ? `<p class="tip-body">${esc(mk.body)}</p>` : ""),
   ref: (mk) => tipHeadHtml("ref", "참조", `${sessLink(mk.from)} ${esc(mk.rel)} ${sessLink(mk.to)}`)
     + tipDl([["시각", hhmm(mk.at)], ["출처", refSrc(mk.src)], ["확신도", mk.src === "model" && mk.conf != null ? `${Math.round(mk.conf * 100)}%` : ""]])
     + (mk.quote ? `<p class="tip-body">${esc(mk.quote)}</p>` : ""),
@@ -1227,6 +1283,7 @@ const LG_SEL = {
   read: ".nd-read", change: ".nd-change", irrev: ".nd-irrev, .lbl-irreversible",
   exit: ".exit", fork: ".fork", thin: ".branch.thin, .lane-name.thin", fold: ".branch.fold, .lane-name.fold, .fold-btn", gap: ".gap",
   "wait-mark": ".mark.mk-wait", "ref-code": ".ref-code", "ref-model": ".ref-model",
+  "msg-user": ".mk-msg-user", "msg-agent": ".mk-msg-agent", "msg-guest": ".mk-msg-guest",
 };
 const lg = { timer: 0, key: null };
 function lgApply(key) {
@@ -1261,6 +1318,9 @@ function legendHtml(m, rels) {
     `<span class="lg" data-lg="scale">가로: 범위 ${m.hours}시간 선형(분당 ${fmtN(m.pxPerMin)}px)</span>`,
     `<span class="lg" data-lg="wait-mark"><svg width="10" height="16" aria-hidden="true"><line class="mk-wait" x1="5" y1="1" x2="5" y2="15" stroke-dasharray="3 2"/></svg>이 기간에 열린 대기</span>`,
     `<span class="lg" data-lg="ref-code"><svg width="14" height="16" aria-hidden="true"><path class="ref ref-code" d="M7,1 L7,15"/></svg>참조(코드 추출, 녹색 실선)</span>`,
+    `<span class="lg" data-lg="msg-user"><svg width="10" height="14" aria-hidden="true">${msgGlyph("user", 5, 7)}</svg>thread 메시지: 사람</span>`,
+    `<span class="lg" data-lg="msg-agent"><svg width="10" height="14" aria-hidden="true">${msgGlyph("agent", 5, 7)}</svg>thread 메시지: 에이전트</span>`,
+    `<span class="lg" data-lg="msg-guest"><svg width="12" height="14" aria-hidden="true">${msgGlyph("guest", 6, 7)}</svg>thread 메시지: guest(쓴 세션의 행, 툴팁에 「쓴 세션 → 소유 세션의 thread」)</span>`,
     `<span class="lg" data-lg="ref-model"><svg width="14" height="16" aria-hidden="true"><path class="ref ref-model" d="${wavy(7, 1, 15, 3, 4)}"/></svg>참조(모델 추정, 녹색 물결선, 투명도=확신도)</span>`,
   ];
   const all = [...new Set([...Object.keys(m.relCounts), ...DEFAULT_RELS])].sort();

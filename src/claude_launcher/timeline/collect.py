@@ -22,6 +22,9 @@ wrapup unresolved  decision  wrapup:<session>   (display only)
 thread message     report    tmsg:<thread>:<seq>   (agent) / user (user's)
 person's message   user      umsg:<thread>:<seq>   state open until an agent
                                                    writes after it (5cijd.27)
+guest's message    report    gmsg:<thread>:<seq>   on the WRITER's session,
+                                                   the owner in the payload
+                                                   (5cijd.32)
 transcript text    report    say:<session>:<seq>
 flow nudge         report    nudge:<id>
 session start/end  life      life:<session>:start|end
@@ -115,6 +118,20 @@ def session_category(s: dict) -> str:
 
 #: cflow v2 run states that mean the workflow has not finished.
 RUN_ACTIVE = ("running", "waiting_approval")
+
+
+def thread_author(m: dict) -> tuple:
+    """Who wrote thread message ``m``: ``("user" | "agent" | "guest", guest)``,
+    or ``(None, "")`` for a daemon notice. The same split as the context
+    summary's ``daemon/ctxsum_events.thread_events`` (user, agent, and any other
+    author a session whose name is ``m["guest"]``); tests/test_timeline.py
+    holds the two together (claunch-5cijd.32)."""
+    kind, author = m.get("kind") or "message", m.get("author")
+    if kind in ("system", "dispatch") or author == "system":
+        return None, ""
+    if author in ("user", "agent"):
+        return author, ""
+    return "guest", str(m.get("guest") or "")
 
 
 def first_line(text: Any, n: int = 140) -> str:
@@ -531,6 +548,18 @@ class Collector:
                                     "closer": closer,
                                     "title": f"[{title}] " + first_line(m.get("body"), 100)})
                     rows.append(row)
+                elif kind == "message" and thread_author(m)[0] == "guest":
+                    # a guest's message (claunch-5cijd.32): on the session that
+                    # wrote it -- its activity is that session's -- with the
+                    # thread's owner beside it. It answers nobody: the person's
+                    # message waits on the owner's agent (claunch-5cijd.27).
+                    by = thread_author(m)[1]
+                    if by:
+                        base["session"] = by
+                        base["payload"].update({"guest": by, "owner": t.get("session") or ""})
+                        rows.append({**base, "key": f"gmsg:{t['id']}:{m['seq']}", "kind": "report",
+                                     "source": "thread", "title": f"[{title}] {by}",
+                                     "body": m.get("body") or ""})
                 elif kind == "message" and author == "user":
                     reply = answered.get(m.get("seq"))
                     state, t_close, closer = (

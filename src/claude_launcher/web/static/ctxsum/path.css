@@ -20,6 +20,7 @@
   --wait: #c2410c; --irrev: #d0201f; --attn: #2b6cff; --gap: #e6e9ef;
   --tip-shadow: rgba(16, 24, 40, 0.18); --link: #1d5ae0;
   --ref: #15803d; --spawn: #9d2fc4; --mine: #0e7490; --halo: rgba(27, 33, 48, 0.55);
+  --guest: #9a6700;
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
@@ -29,6 +30,7 @@
   --wait: #ff8a3d; --irrev: #ff6b6b; --attn: #4f8bff; --gap: #1f242e;
   --tip-shadow: rgba(0, 0, 0, 0.5); --link: #8fb3ff;
   --ref: #3fbf6f; --spawn: #d58cff; --mine: #22c3e6; --halo: rgba(228, 232, 239, 0.6);
+  --guest: #e3b341;
   color-scheme: dark;
   }
 }
@@ -38,6 +40,7 @@
   --wait: #ff8a3d; --irrev: #ff6b6b; --attn: #4f8bff; --gap: #1f242e;
   --tip-shadow: rgba(0, 0, 0, 0.5); --link: #8fb3ff;
   --ref: #3fbf6f; --spawn: #d58cff; --mine: #22c3e6; --halo: rgba(228, 232, 239, 0.6);
+  --guest: #e3b341;
   color-scheme: dark;
 }
 @keyframes ap-enter { from { opacity: 0; } to { opacity: 1; } }
@@ -132,6 +135,14 @@
   .ep-sep::before, .ep-sep::after { content: ""; flex: 1; border-top: 1px dashed var(--line); }
   .mk-wait { stroke: var(--wait); stroke-width: 1.5; }
   .mk-wait-open { fill: var(--wait); }
+  /* thread messages (claunch-5cijd.32, d-form A): the person ● in the .27
+     colour of the person's messages, an agent □ in the work line's colour,
+     a guest session ◇ in its own */
+  .mk-msg { stroke-width: 1.5; }
+  .mk-msg-user { fill: var(--mine); stroke: var(--mine); }
+  .mk-msg-agent { fill: var(--surface); stroke: var(--text); }
+  .mk-msg-guest { fill: var(--surface); stroke: var(--guest); }
+  .mk-n { font-size: 8px; fill: var(--muted); }
   .count { font-size: 10px; fill: var(--muted); font-weight: 600; }
   .lbl-end { font-weight: 600; }
   #ap-folded summary { cursor: pointer; }
@@ -194,6 +205,8 @@
 .ap-tip .tip-kind[data-k="wait"] { color: var(--wait, #c2410c); border-color: var(--wait, #c2410c); }
 .ap-tip .tip-kind[data-k="node"] { color: var(--attn, #2b6cff); border-color: var(--attn, #2b6cff); }
 .ap-tip .tip-kind[data-k="ref"] { color: var(--ref, #15803d); border-color: var(--ref, #15803d); }
+.ap-tip .tip-kind[data-k="msg"] { color: var(--mine, #0e7490); border-color: var(--mine, #0e7490); }
+.ap-tip .tip-thread { margin: 4px 0 0; font-weight: 600; }
 .ap-tip .tip-dl { display: grid; grid-template-columns: auto 1fr; gap: 1px 10px; margin: 2px 0; }
 .ap-tip .tip-dl dt { color: var(--muted, #545d6c); }
 .ap-tip .tip-dl dd { margin: 0; }
