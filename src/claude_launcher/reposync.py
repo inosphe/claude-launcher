@@ -200,17 +200,30 @@ def thread_stacks(caller: Optional[int] = None) -> str:
     A child that does not exit is held by something in the calling process
     as often as by the child: the MCP server's main thread blocked in its
     stdin read was the evidence in claunch-jtiaw, and only a stack shows it.
+
+    Threads whose stacks are the same text are written once, under the first
+    of them, with the count of the others: a process that has run many thread
+    pools carries dozens of idle workers with one identical stack, and written
+    one by one they filled the cut and pushed the one thread that differed
+    out of the text (claunch-i5bqz.5.1).
     """
     try:
         caller = threading.get_ident() if caller is None else caller
         names = {t.ident: t.name for t in threading.enumerate()}
         frames = sys._current_frames()
         order = sorted(frames, key=lambda ident: (ident != caller, ident))
-        parts = []
+        groups: dict = {}
         for ident in order:
-            mark = " [caller]" if ident == caller else ""
-            parts.append(f"--- thread {names.get(ident, '?')} ({ident}){mark}\n"
-                         + "".join(traceback.format_stack(frames[ident])))
+            stack = "".join(traceback.format_stack(frames[ident]))
+            # the caller is never folded into another thread's entry
+            key = (ident == caller, stack)
+            groups.setdefault(key, []).append(ident)
+        parts = []
+        for (is_caller, stack), idents in groups.items():
+            first = idents[0]
+            mark = " [caller]" if is_caller else ""
+            more = f" and {len(idents) - 1} more with this stack" if len(idents) > 1 else ""
+            parts.append(f"--- thread {names.get(first, '?')} ({first}){mark}{more}\n" + stack)
         text = "".join(parts)
     except Exception as exc:  # a diagnostic must not replace the error it explains
         return f"thread stacks not taken ({exc})"

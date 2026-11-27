@@ -349,6 +349,55 @@ def test_a_timeout_carries_every_thread_stack_with_the_caller_marked(monkeypatch
     assert "--- thread" not in str(err.value)
 
 
+def test_idle_pool_workers_do_not_push_another_thread_out_of_the_cut(monkeypatch, tmp_path):
+    # claunch-i5bqz.5.1: in the sweep the same xdist worker held the idle
+    # pool threads earlier tests left behind; written one by one they passed
+    # DIAGNOSTIC_MAX_CHARS and parked-elsewhere fell in the cut part.
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    stop = threading.Event()
+    pools = []
+    real = reposync.thread_stacks
+
+    def crowded(*args, **kwargs):
+        pool = ThreadPoolExecutor(max_workers=200)
+        pools.append(pool)
+        for _ in range(200):
+            pool.submit(stop.wait, 30)
+        deadline = time.monotonic() + 10
+        while len(threading.enumerate()) < 200 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(reposync, "thread_stacks", crowded)
+    try:
+        test_a_timeout_carries_every_thread_stack_with_the_caller_marked(monkeypatch, tmp_path)
+    finally:
+        stop.set()
+        for pool in pools:
+            pool.shutdown()
+
+
+def test_threads_with_one_stack_are_written_once_with_their_count():
+    import threading
+
+    stop = threading.Event()
+    workers = [threading.Thread(target=stop.wait, args=(10,), name=f"same-{i}") for i in range(5)]
+    for w in workers:
+        w.start()
+    try:
+        text = reposync.thread_stacks()
+    finally:
+        stop.set()
+        for w in workers:
+            w.join(10)
+    assert text.count("--- thread same-") == 1
+    assert "and 4 more with this stack" in text
+    assert text.splitlines()[0].endswith("[caller]")
+
+
 def test_the_stdin_kind_is_one_word_and_never_raises(monkeypatch):
     assert reposync.stdin_kind() in {"pipe", "console", "file", "closed", "other"}
 
