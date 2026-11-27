@@ -718,6 +718,12 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
         )
         if v
     }
+    # An empty `--worktree ""` is an answer the daemon refuses with the right
+    # spelling (claunch-ouvjx: auto | none | a name); dropped by the
+    # comprehension above it would launch the child in the parent's
+    # directory without a word.
+    if args.worktree is not None and "worktree" not in payload:
+        payload["worktree"] = args.worktree
     # `beads: False` is a falsey answer, and the comprehension above keeps
     # only truthy values — it has to be set after, or "no issue" would read
     # as "you did not say". Its auto twin is a string and would survive the
@@ -771,9 +777,19 @@ def _cmd_spawn(args: argparse.Namespace) -> int:
     for warning in result.get("warnings") or ():
         print(f"warning: {warning}")
     print(f"spawned {child.get('name')} (child of {parent})")
-    if args.worktree:
+    wanted_tree = str(args.worktree or "").strip()
+    if wanted_tree.lower() == "none":
+        wanted_tree = ""
+    if wanted_tree:
         landed = os.path.basename(str(child.get("cwd") or "").rstrip("/\\"))
-        if landed != os.path.basename(str(args.worktree).rstrip("/")):
+        # `auto` is named by the daemon (worktree.child_name:
+        # <parent>-<child>-<stamp>), so only its prefix can be checked.
+        if wanted_tree.lower() == "auto":
+            prefix = worktree.child_name(parent, str(child.get("name") or ""))
+            mismatch = not landed.startswith(prefix.rsplit("-", 2)[0])
+        else:
+            mismatch = landed != os.path.basename(wanted_tree.rstrip("/"))
+        if mismatch:
             # A daemon older than this reads no 'worktree' key and ignores it
             # silently, which would leave the child in the shared checkout the
             # flag was used to escape -- the one failure worth being loud about.
@@ -4051,10 +4067,13 @@ def register(sub) -> None:
         help="attach this terminal to the child right away (detach: Ctrl+])",
     )
     p_spawn.add_argument(
-        "--worktree", metavar="NAME",
-        help="run the child in a git worktree of its parent's repository "
-        "(named, always -- the daemon cuts it and has no pane to name one "
-        "after). Needs spawn.allow_worktree, which is on by default",
+        "--worktree", metavar="auto|none|NAME",
+        help="the child's git checkout: 'auto' cuts a new worktree of its "
+        "parent's repository named <parent>-<child>-<stamp>, 'none' runs it "
+        "in the parent's directory, any other word is a worktree of that "
+        "name (re-entered when it exists). 'true', 'false' and '' are "
+        "refused. Needs spawn.allow_worktree (not for 'none'), which is on "
+        "by default",
     )
     p_spawn.add_argument(
         "--rebase-onto", dest="rebase_onto", metavar="BRANCH",

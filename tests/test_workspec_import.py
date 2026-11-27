@@ -468,3 +468,43 @@ def test_rerun_on_the_bd_shape_reports_existing_deps_and_adds_none():
     assert [c for c in fb.calls[before:] if c[0] == "add_dep"] == []
     deps = [r for r in log if r["do"] == "dep"]
     assert deps and {r["result"] for r in deps} == {wi.EXISTS}
+
+
+def test_an_agents_worktree_words_reach_the_spawn_as_the_api_reads_them(tmp_path):
+    """claunch-ouvjx: `auto`/`none` on a child agent travel as typed (the
+    spawn field reads them); `none` also stops the automatic
+    `spec-<name>-<id>` checkout."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    doc = example()
+    for a in doc["agents"]:
+        if a["id"] == "ue1":
+            a["worktree"] = "Auto"
+        if a["id"] == "sys1":
+            a["worktree"] = "none"
+    fb = FakeBackend()
+    wi.execute(doc, fb, leader_choice="shared:s29", base_dir=str(tmp_path))
+    sp = _spawns(fb)
+    assert sp["worker-ue1"][1]["worktree"] == "auto"
+    assert sp["worker-sys1"][1]["worktree"] == "none"
+
+
+@pytest.mark.parametrize("typed, sent", [("auto", ""), ("none", None), ("top-tree", "top-tree")])
+def test_a_top_level_agents_worktree_is_spelled_for_the_create_route(tmp_path, typed, sent):
+    """A `parent: none` agent goes to POST /api/sessions, whose body spells
+    "a new checkout, name generated" as "" and "none of its own" as no key.
+    The spec keeps one vocabulary (auto | none | a name) for both."""
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    doc = example()
+    for a in doc["agents"]:
+        if a["id"] == "sys1":
+            a["parent"] = "none"
+            a["worktree"] = typed
+    fb = FakeBackend()
+    wi.execute(doc, fb, leader_choice="shared:s29", profile="p",
+               base_dir=str(tmp_path))
+    parent, body = _spawns(fb)["worker-sys1"]
+    assert parent is None
+    if sent is None:
+        assert "worktree" not in body
+    else:
+        assert body["worktree"] == sent

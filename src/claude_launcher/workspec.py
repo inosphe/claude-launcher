@@ -575,6 +575,15 @@ def validate(doc: dict) -> List[str]:
                         f"leader to hang it under (parent: {TOP} makes it a "
                         "top-level session)")
         parents[aid] = parent
+        if a.get("worktree") is not None:
+            # The spawn field's reading (claunch-ouvjx): auto | none | a
+            # name. `worktree: true` is refused here, at check time, rather
+            # than by the daemon halfway through an import.
+            from . import worktree as worktree_mod
+            try:
+                worktree_mod.spawn_choice(a["worktree"])
+            except worktree_mod.WorktreeError as exc:
+                errs.append(f"{where}.worktree: {exc}")
         start = a.get("start_issue")
         if start is not None and start not in START_ISSUES:
             errs.append(f"{where}.start_issue: one of {', '.join(START_ISSUES)}")

@@ -1197,11 +1197,14 @@ def test_card_facts_read_a_top_level_body(home, tmp_path):
     assert named["project"] == {"value": "alpha", "inherited": False}
     assert named["workspace"]["inherited"] is False
     assert named["worktree"] == {"value": "new (generated name)", "inherited": False}
-    # a child body's empty worktree is no worktree of its own — it runs in
-    # the asker's working copy (not a second directory)
-    child = spawn_gate.card_facts({"worktree": ""}, asker)
+    # a child body's `none` is no worktree of its own — it runs in the
+    # asker's working copy (not a second directory). Its empty string, which
+    # used to mean the same, is refused by the spawn (claunch-ouvjx).
+    child = spawn_gate.card_facts({"worktree": "none"}, asker)
     assert child["workspace"] == {"value": "/w/op", "inherited": True}
     assert child["worktree"] == {"value": "", "inherited": False}
+    assert spawn_gate.card_facts({"worktree": ""}, asker)["worktree"]["value"] \
+        .startswith("invalid:")
 
 
 def test_card_facts_read_the_checkout_a_child_was_given(home, tmp_path):
@@ -1222,10 +1225,71 @@ def test_card_facts_read_the_checkout_a_child_was_given(home, tmp_path):
                                   asker)
     assert reuse["worktree"] == {"value": "old-1 rebased onto master",
                                  "inherited": False}
-    # `true` is the generated name, which a child body can ask for before it
-    # has a name to build one from.
-    auto = spawn_gate.card_facts({"worktree": True}, asker)
+    # `auto` is the generated name, which a child body can ask for before it
+    # has a name to build one from; `none` is no checkout of its own
+    # (claunch-ouvjx).
+    auto = spawn_gate.card_facts({"worktree": "auto"}, asker)
     assert auto["worktree"] == {"value": "new (generated name)", "inherited": False}
+    none = spawn_gate.card_facts({"worktree": "none"}, asker)
+    assert none["worktree"] == {"value": "", "inherited": False}
+    # A value the spawn refuses is shown as refused, not as a name or as the
+    # generated name it used to read as.
+    for bad, shown in ((True, "true"), ("true", "'true'"), ("", "''"),
+                       (False, "false")):
+        row = spawn_gate.card_facts({"worktree": bad}, asker)["worktree"]
+        assert row == {"value": f"invalid: {shown} (use auto or none)",
+                       "inherited": False}, bad
+    # A top-level body keeps its own spelling: "" is a new checkout.
+    top = spawn_gate.card_facts({"worktree": ""}, asker, top_level=True)
+    assert top["worktree"]["value"] == "new (generated name)"
+
+
+def test_an_agents_spawn_with_a_boolean_worktree_is_refused_before_the_card(
+        home, tmp_path, monkeypatch):
+    """claunch-ouvjx: `worktree: "true"` used to be filed, approved and then
+    read as a NAME. The request is refused at once (400) with the right
+    values named, no card is filed, and the two-step check grades it."""
+    from claude_launcher.daemon import api
+
+    made = []
+
+    async def spawn_child(request, parent, body, *, created_by):
+        made.append(dict(body))
+        return 201, {"name": "kid", "session": {"name": "kid"}, "parent": parent}
+
+    monkeypatch.setattr(api, "_spawn_child", spawn_child)
+
+    async def run():
+        op = _FakeSession("op")
+        op.sdef = SessionDef(name="op", harness="py", cwd="/w/op", profile="p")
+        mgr = _manager(op)
+        app = build_app(mgr, "sekrit", started_at=time.monotonic())
+        gate = app["spawn_gate"]
+        gate.path = tmp_path / spawn_gate.FILE
+        client = await _client(app)
+        agent = {**AUTH, "X-Claunch-Actor": "agent:op"}
+        try:
+            for bad in ("true", "True", "false", "", True, False):
+                resp = await client.post("/api/sessions/op/children", headers=agent,
+                                         json={"task": "t", "worktree": bad})
+                assert resp.status == 400, bad
+                error = (await resp.json())["error"]
+                assert "'auto'" in error and "'none'" in error, error
+                checked = await (await client.post(
+                    "/api/sessions/check", headers=agent,
+                    json={"parent": "op", "worktree": bad})).json()
+                assert checked["ok"] is False and any(
+                    "'auto'" in e for e in checked["errors"]), checked
+            assert gate.list() == [] and made == []
+
+            resp = await client.post("/api/sessions/op/children", headers=agent,
+                                     json={"task": "t", "worktree": "auto"})
+            assert resp.status == 202
+            assert (await resp.json())["request"]["spec"]["worktree"] == "auto"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
 
 
 def test_card_facts_resolve_a_harness_selector_and_a_shut_workspace_gate(home, tmp_path):

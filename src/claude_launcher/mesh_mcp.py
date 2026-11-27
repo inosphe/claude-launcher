@@ -643,15 +643,25 @@ TOOLS = [
                 "worktree": {
                     "type": "string",
                     "description": (
-                        "the git CHECKOUT the child works in, named: a second "
+                        "the git CHECKOUT the child works in: a second "
                         "checkout of the repository in its directory (its "
                         "'workspace', or your own when that is not moved), on "
-                        "a branch of its own. Use it whenever you spawn more "
-                        "than one child that will edit code — two agents in "
-                        "one checkout overwrite each other's edits mid-edit. "
-                        "Naming one that already exists returns to that "
-                        "checkout with its branch and work intact; a name the "
-                        "repository does not have is cut new"
+                        "a branch of its own. Three kinds of value: 'auto' — "
+                        "a NEW checkout of its own, named "
+                        "<parent>-<child>-<stamp> by the daemon (what you "
+                        "want when you do not need a particular name); "
+                        "'none' — no checkout of its own, the child runs in "
+                        "your directory (the same as leaving the field out); "
+                        "any other word — the worktree of that name: one that "
+                        "already exists is re-entered with its branch and "
+                        "work intact, a name the repository does not have is "
+                        "cut new. Use 'auto' (or a distinct name per child) "
+                        "whenever you spawn more than one child that will "
+                        "edit code — two agents in one checkout overwrite "
+                        "each other's edits mid-edit, and children given the "
+                        "SAME name share one checkout. Refused: '' and "
+                        "true/false (as a string or a boolean, any case); "
+                        "auto, none, true and false cannot name a worktree"
                     ),
                 },
                 "rebase_onto": {
@@ -2032,6 +2042,11 @@ def _spawn(args: dict) -> dict:
     checking at all, and the warnings would be decoration.
     """
     payload = {k: args[k] for k in _SPAWN_KEYS if args.get(k) not in (None, "")}
+    if args.get("worktree") == "":
+        # Refused by the daemon with the right spelling (claunch-ouvjx: auto |
+        # none | a name); dropped here it would leave the child in your
+        # directory without a word.
+        payload["worktree"] = ""
     for offered, (key, value) in _SPAWN_RENAMED.items():
         if args.get(offered):
             payload[key] = value

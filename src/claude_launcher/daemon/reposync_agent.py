@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 
+from .. import worktree as worktree_mod
 
 MARKER_PREFIX = "Workspace sync assignment "
 
@@ -38,7 +39,7 @@ def assignment(card: dict, *, mode: str, error: str = "") -> dict:
     if mode not in WORKFLOWS:
         raise ValueError("agent mode must be agent or on_failure")
     return {
-        "worktree": True, "branch_from": card["local"],
+        "worktree": worktree_mod.SPAWN_AUTO, "branch_from": card["local"],
         "workflow": WORKFLOWS[mode], "workflow_version": 2,
         "role": "sync-integrator" if mode == "agent" else "worker",
         "cflow_inputs": {"assignment": json.dumps(card, ensure_ascii=False),

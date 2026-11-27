@@ -122,6 +122,7 @@ new Function(
   "exports", "document", "el", "api",
   stubs
   + sliceConst("const QUICKJOB_FALLBACK = {")
+  + slice("qjWorktreeOn") + slice("qjWorktreeName")
   + slice("spawnReport") + slice("spawnPreflightNote") + slice("spawnHardBlocks")
   + slice("postSpawn")
   + slice("spawnMissingSources") + slice("spawnSourceNote")
@@ -151,7 +152,7 @@ const settle = () => new Promise((r) => setImmediate(r));
 
 const QJ_ROUTES = () => ({
   "GET /api/quickjob": { doc: { quick_job: {
-    role: "worker", workflow: "improv-worker", worktree: true,
+    role: "worker", workflow: "improv-worker", worktree: "auto",
     name_prefix: "job", task: "",
   } } },
   "GET /api/roles": { doc: { roles: [{ name: "leader" }, { name: "worker" }] } },
@@ -239,6 +240,9 @@ async function main() {
   check("save sends role/workflow/worktree and nothing else", put &&
     JSON.stringify(Object.keys(put.body).sort()) ===
     JSON.stringify(["role", "workflow", "worktree"]), put && put.body);
+  // the reserved word, never the checkbox's boolean (claunch-ouvjx)
+  check("save writes the checkbox as auto", put && put.body.worktree === "auto",
+    put && put.body);
   check("save names the yaml it wrote", texts(box).includes("~/.claude-launcher/.claunch.yaml"));
 
   /* a leader that may not spawn is told so before anything is dispatched */
@@ -257,6 +261,35 @@ async function main() {
   await settle();
   check("a blocked spawn opens no wizard", ctx.opens().length === 0,
     ctx.opens().length);
+
+  /* ---- a stored quick_job.worktree the spawn refuses (claunch-ouvjx) ----
+     A `worktree: true` left in the YAML arrives as the default plus the
+     daemon's refusal: the panel shows that sentence and keeps the button
+     dead; a save that writes auto/none frees it. */
+  ctx.drop();
+  routes = QJ_ROUTES();
+  routes["GET /api/quickjob"] = { doc: { quick_job: {
+    role: "worker", workflow: "improv-worker", worktree: "auto",
+    name_prefix: "job", task: "",
+    worktree_error: "quick_job.worktree in /h/.claunch.yaml: worktree must " +
+      "be a string, not the boolean true -- use 'auto' ...",
+  } } };
+  ctx.resetOpens();
+  const stale = ctx.sessQuickJob(data);
+  await settle();
+  check("a refused stored worktree keeps the button dead",
+    qjParts(stale).spawn.disabled === true);
+  check("...and quotes the refusal with the file",
+    texts(stale).includes("quick_job.worktree in /h/.claunch.yaml"));
+  routes["PUT /api/quickjob"] = { doc: { quick_job: {
+    role: "worker", workflow: "improv-worker", worktree: "auto" } } };
+  sent = [];
+  await qjParts(stale).save.fire("click");
+  await settle();
+  const fix = sent.find((s) => s.method === "PUT");
+  check("the fixing save writes auto", fix && fix.body.worktree === "auto",
+    fix && fix.body);
+  check("...and frees the button", qjParts(stale).spawn.disabled === false);
 
   /* ---- the child cap is a warning here, not a wall ----------------------
      spawn.py reports the SOFT cap in soft_blocked_by alone now: can_spawn

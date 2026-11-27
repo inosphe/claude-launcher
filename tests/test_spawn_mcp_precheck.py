@@ -222,3 +222,25 @@ def test_the_two_step_switches_never_reach_the_create_body(monkeypatch):
     assert "ignore_warnings" not in create
     assert "validate" not in create
 
+
+
+# ── worktree: the reserved words travel as typed (claunch-ouvjx) ──
+
+
+@pytest.mark.parametrize("value", ["auto", "none", "s1-kid", "", "true", True])
+def test_the_worktree_field_reaches_the_daemon_as_typed(monkeypatch, value):
+    """The tool forwards the worktree answer unchanged -- the empty string
+    too, which it used to drop, so that `spawn.check` (the one reading every
+    entry point shares) refuses it with the right spelling instead of the
+    child silently landing in the parent's directory."""
+    client = _FakeClient()
+    _tool(monkeypatch, client)({"task": "go", "worktree": value})
+    sent = [b for p, b in client.calls if p.endswith("/children")]
+    assert sent and sent[0]["worktree"] == value
+
+
+def test_the_worktree_schema_names_the_reserved_words():
+    schema = next(t for t in mesh_mcp.TOOLS if t["name"] == "spawn")
+    text = schema["inputSchema"]["properties"]["worktree"]["description"]
+    for word in ("'auto'", "'none'", "true/false", "Refused"):
+        assert word in text, word
