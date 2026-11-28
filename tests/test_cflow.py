@@ -349,9 +349,36 @@ def test_shared_target_needs_no_duplication():
     assert opts["auto"].next == opts["human"].next == "after"
 
 
-def test_unknown_target_rejected():
-    bad = "steps:\n  a:\n    instructions: x\n    next: nope\n"
-    with pytest.raises(WorkflowError, match="unknown step 'nope'"):
+@pytest.mark.parametrize("bad, missing", [
+    pytest.param(
+        "steps:\n  a:\n    instructions: x\n    next: nope\n",
+        "nope",
+        id="unknown_target_rejected",
+    ),
+    pytest.param(
+        """
+steps:
+  ship:
+    ask:
+      prompt: ok?
+      on_decline: nowhere
+    instructions: ship
+""",
+        "nowhere",
+        id="decline_target_must_exist",
+    ),
+])
+def test_an_edge_to_a_step_that_does_not_exist_is_refused(bad, missing):
+    """Both spellings of one rule: a route that names no step is refused.
+
+    ``next:`` is a step's own edge; ``on_decline:`` is the route an ``ask``
+    opens when the answer is no. One validator answers both, which the pair
+    used to hide: disabling its check turned the two old tests red together
+    and nothing else (claunch-mzp2z, mutation in that issue). The cases keep
+    the old test names as ids, so a failure report still says which spelling
+    was being read.
+    """
+    with pytest.raises(WorkflowError, match=f"unknown step {missing!r}"):
         model.parse(bad)
 
 
@@ -2351,19 +2378,6 @@ steps:
     instructions: ship
 """
     with pytest.raises(WorkflowError, match="both entry approvals"):
-        model.parse(bad)
-
-
-def test_decline_target_must_exist():
-    bad = """
-steps:
-  ship:
-    ask:
-      prompt: ok?
-      on_decline: nowhere
-    instructions: ship
-"""
-    with pytest.raises(WorkflowError, match="unknown step 'nowhere'"):
         model.parse(bad)
 
 
