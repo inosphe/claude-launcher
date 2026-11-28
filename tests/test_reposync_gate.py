@@ -51,9 +51,14 @@ def test_gate_settles_once():
 
 
 def test_gate_unanswered_expires_as_a_refusal():
-    gate = reposync_gate.ReposyncGate(timeout=0)
+    # The deadline is already a minute past, so the read below expires it
+    # with no dwell. The 1.1 s sleep that used to be here only crossed a
+    # second boundary -- the gate stores deadlines at whole seconds
+    # (reposync_gate._iso) -- and verified nothing about the product
+    # (claunch-cc1j6). A wall-clock step would have to exceed the minute to
+    # change the answer.
+    gate = reposync_gate.ReposyncGate(timeout=-60)
     rec = gate.submit(session="s1", plan=_card())
-    time.sleep(1.1)
     got = gate.get(rec["id"])
     assert got["status"] == "expired" and got["decided_by"] == "timeout"
     assert gate.approve(rec["id"]) is None
@@ -300,9 +305,10 @@ def test_approve_types_the_outcome_into_the_asking_session():
 
 def test_reject_and_expiry_are_told_once():
     sent, notify = _told()
-    gate = reposync_gate.ReposyncGate(timeout=0, notify=notify)
+    # A deadline already a minute past expires on the first read; see the
+    # note in test_gate_unanswered_expires_as_a_refusal (claunch-cc1j6).
+    gate = reposync_gate.ReposyncGate(timeout=-60, notify=notify)
     expired = gate.submit(session="s1", plan=_card())
-    time.sleep(1.1)
     gate.get(expired["id"])
     gate.list()
     assert len(sent) == 1 and "expired" in sent[0][1]
