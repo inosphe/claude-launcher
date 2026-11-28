@@ -237,7 +237,14 @@ def test_activity_stamp_holds_when_the_wall_clock_steps_back(home, tmp_path, mon
         try:
             s = mgr.create(SessionDef(name="steady", harness="py", cwd=str(tmp_path)))
             await _wait_screen(s, "READY")
-            await asyncio.sleep(1.0)
+            # The sampler's first look at a settled screen is the precondition
+            # this test needs; wait for it rather than sleeping a second past
+            # it. A sampler that never stamps now fails here, by name
+            # (claunch-cc1j6).
+            await _wait_for(
+                lambda: s.info()["last_activity_at"] is not None,
+                "the sampler to stamp an activity time",
+            )
             first = s.info()["last_activity_at"]
             assert first is not None
             real = _time.time
