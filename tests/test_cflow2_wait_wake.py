@@ -259,7 +259,11 @@ def test_a_message_that_arrived_before_the_wait_is_found_at_entry(tmp_path, monk
     woken = f.events("wait_woken")
     assert woken and woken[0]["why"] == "entry"
     assert woken[0]["id"] == "m1" and woken[0]["from"] == "s29"
-    assert woken[0]["signal"] == "rebase"   # the typed signal survives the lookup
+    # It carried on the type arm, and no signal is recorded with it: this wait
+    # declares ``from`` and names no live sender, so the signal is narrowed to
+    # nobody (claunch-az237.27) -- the same reading a delivery gives it. The
+    # signal that *does* survive the lookup is the boundary test's owner arm.
+    assert "signal" not in woken[0]
     st = f.tick(T0)                         # one measure, as a delivery would do
     assert st.get("tasks") and not st.get("waits")
 
@@ -361,17 +365,25 @@ def test_a_run_idle_past_the_cap_does_not_read_back_old_notices(tmp_path, monkey
     assert not [e for e in st.journal() if e.get("event") == "wait_woken"]
 
 
-#: The two messages the boundary with claunch-az237.27 turns on (s7435): a
-#: typed signal from a sender the wait does not name, and the owner's word
-#: with no signal at all.
+#: The boundary with claunch-az237.27 (s7435), now on the landed side of that
+#: change: what a stranger's signal does, what the owner's signal does, and
+#: what a type match from outside ``from`` may record.
 BOUNDARY_MESSAGES = [
-    {"id": "sig", "from": "s7435", "type": "fyi",
-     "body": "landing: rebase abc1234"},
-    {"id": "own", "from": "s29", "type": "fyi", "body": "hello"},
+    # a typed signal from a sender the wait does not name -- carries nowhere
+    ({"id": "stranger-signal", "from": "s7435", "type": "fyi",
+      "body": "landing: rebase abc1234"}, False, None),
+    # the landing owner's signal -- wakes on the signal arm, and records it
+    ({"id": "own-signal", "from": "s29", "type": "fyi",
+      "body": "landing: rebase abc1234"}, True, "rebase"),
+    # a type match from outside ``from`` -- wakes, but carries no signal
+    # (az237.27: the branch is the owner's to pick), and the entry lookup has
+    # to record that the same way a delivery does
+    ({"id": "type-match-stranger", "from": "s7435", "type": "say",
+      "body": "landing: decline abc1234"}, True, None),
 ]
 
-#: ``TASK_THEN_WAIT`` with both arms of the predicate a delivery uses: the
-#: landing owner's hand and the say/ask types.
+#: ``TASK_THEN_WAIT`` with every arm of the predicate: the landing owner's
+#: hand, the say/ask types, and the typed signals.
 TASK_THEN_WAKE = """
 nodes:
   ask: {prompt: P}
@@ -384,49 +396,61 @@ body:
           probe: 'check'
           poll: 60
           seconds: 600
-          wake: {from: [landing-owner], types: [say, ask]}
+          wake:
+            from: [landing-owner]
+            types: [say, ask]
+            signals: [rebase, decline]
         on:
           woken: [done]
           timeout: []
 """
 
 
-@pytest.mark.parametrize("msg", BOUNDARY_MESSAGES)
-def test_the_entry_lookup_accepts_what_a_delivery_accepts(tmp_path, monkeypatch, msg):
-    """The entry lookup and a delivery go through ``wake_matches``, so a change
-    to that predicate moves both (s7435 on claunch-az237.27).
-
-    Today the predicate is three arms in an OR: the type, the typed signal, and
-    the sender. A stranger's ``landing: rebase`` therefore carries on the
-    signal arm, and the owner's wordless ``fyi`` carries on the sender arm.
-    az237.27 narrows the signal arm to senders the wait names; this test asks
-    only that the two paths agree, so it holds on either side of that landing
-    and names the arm each message rides -- the signal, or the sender.
-    """
-    entry = {"cwd": str(tmp_path / "entry"), "scope": "w"}
-    runtime.start(_compile(TASK_THEN_WAKE), caps={}, now=T0, **entry)
-    store = RunStore(**entry)
+def _entered(tmp_path, name: str) -> tuple[dict, RunStore]:
+    """``TASK_THEN_WAKE`` started with ``s29`` the landing owner, before the
+    ``ask`` task is reported -- the same starting point on both paths; each
+    path then enters the wait itself."""
+    kw = {"cwd": str(tmp_path / name), "scope": "w"}
+    runtime.start(_compile(TASK_THEN_WAKE), caps={}, now=T0, **kw)
+    store = RunStore(**kw)
     with store.lock():                          # the last routed landing request
         state = store.load_state()
         state["landing_request"] = {"owner": "s29", "tip": "abc"}
         store.commit(state, [])
+    return kw, store
+
+
+@pytest.mark.parametrize("msg, wakes, signal", BOUNDARY_MESSAGES)
+def test_the_entry_lookup_accepts_what_a_delivery_accepts(
+        tmp_path, monkeypatch, msg, wakes, signal):
+    """The entry lookup and a delivery go through ``wake_matches``, so a change
+    to that predicate moves both (s7435 on claunch-az237.27).
+
+    The predicate is three arms in an OR: the type, the typed signal, and the
+    sender. az237.27 narrowed the signal arm to senders the wait names; this
+    test pins that narrowing on both paths, and the recording of
+    ``woken.signal`` with it -- a type match from outside ``from`` wakes the
+    wait without a signal, and the entry lookup has to say so too
+    (claunch-gbja0).
+    """
+    entry_kw, store = _entered(tmp_path, "entry")
     history = _recorder([dict(msg, ts=FUTURE)])
     monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
-    runtime.report("ask", "ok", {}, now=T0 + 1, **entry)   # the wait is entered
-    entry_woke = bool([e for e in store.journal() if e.get("event") == "wait_woken"])
+    runtime.report("ask", "ok", {}, now=T0 + 1, **entry_kw)   # wait is entered
+    entry_events = [e for e in store.journal() if e.get("event") == "wait_woken"]
 
-    delivery = Flow(tmp_path / "delivery")
-    delivery.owner("s29")
-    delivery.tick(T0)
-    delivered = bool(runtime.mesh_wake([msg], T0 + 30, **delivery.kw))
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", None)  # no lookup on this path
+    delivery_kw, delivery_store = _entered(tmp_path, "delivery")
+    runtime.report("ask", "ok", {}, now=T0 + 1, **delivery_kw)  # wait is entered
+    delivered = bool(runtime.mesh_wake([msg], T0 + 30, **delivery_kw))
+    delivery_events = [e for e in delivery_store.journal()
+                       if e.get("event") == "wait_woken"]
 
-    assert entry_woke == delivered
-    if msg["id"] == "sig":
-        assert runtime.wake_signal(msg) == "rebase", "carried by the signal arm"
-        assert msg["from"] != "s29", "a stranger's hand: the sender arm misses"
-    else:
-        assert runtime.wake_signal(msg) is None, "no signal to ride"
-        assert delivered, "the owner's word is what carries it"
+    assert bool(entry_events) == delivered == wakes
+    assert bool(entry_events) == bool(delivery_events)
+    if wakes:
+        assert entry_events[0].get("signal") == signal
+        assert delivery_events[0].get("signal") == signal
 
 
 # --------------------------------------------------------------------------- #

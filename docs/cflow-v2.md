@@ -1065,8 +1065,11 @@ probe·checks 대기는 `wake`를 받는다(claunch-az237.16). 드라이버 세�
   상태를 바꾼 시각**(`state.updated`, 이 진입의 커밋 전 값)이다. 상태에 커서를 새로
   저장하지 않는다. 조회는 전달과 **같은 술어**를 쓰므로, 그 술어가 좁아지면
   (신호를 발신자별로 받아들이는 claunch-az237.27) 두 경로가 함께 좁아진다 —
-  `tests/test_cflow2_wait_wake.py`의
-  `test_the_entry_lookup_accepts_what_a_delivery_accepts`가 그 경계를 잰다.
+  `woken.signal`의 기록도 같다: `from`을 선언한 대기에서 `types`로 매치된 낯선
+  발신자의 신호는 전달에서도 진입 조회에서도 신호로 적히지 않는다(양쪽 모두
+  `_wake_signal_accepted`를 쓴다). `tests/test_cflow2_wait_wake.py`의
+  `test_the_entry_lookup_accepts_what_a_delivery_accepts`가 그 경계를 세 갈래
+  (낯선 신호·소유자 신호·발신자 밖 types 매치)로 잰다.
   결과는 전달 때와 같다: 저널 `wait_woken`에 `why: entry`가 붙고,
   probe를 한 번 더 잰 뒤 `ok` 또는 `woken`으로 끝난다. 창이 요청 시각이 아니라
   마지막 변경 시각이라, 에이전트가 일하는 동안 엔진이 무엇이든 커밋하면(마감·트리거

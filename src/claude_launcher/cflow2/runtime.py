@@ -7916,7 +7916,12 @@ def _wake_on_entry(r: Run, iid: str, node: ir.Node) -> None:
       message does not wake it twice.
 
     Nothing is stored: the lookup reads the record each time, and the only
-    thing written is the frame's ``woken`` -- the same one a delivery writes.
+    thing written is the frame's ``woken`` -- the same one a delivery writes,
+    signal included: a wait that declares ``from`` records ``woken.signal``
+    only from a sender it names, by :func:`_wake_signal_accepted`, exactly as
+    :func:`mesh_wake` does (claunch-az237.27). A ``types`` match from a
+    stranger therefore reaches this path without a signal, as it does on
+    delivery.
     """
     fn = WAKE_HISTORY_FN
     if fn is None:
@@ -7938,7 +7943,9 @@ def _wake_on_entry(r: Run, iid: str, node: ir.Node) -> None:
         return
     woken = {"id": hit.get("id"), "from": hit.get("from"),
              "type": hit.get("type"), "at": store_mod.utcnow()}
-    signal = wake_signal(hit)
+    wake = node.get("wake") or {}
+    signal = _wake_signal_accepted(
+        hit, wake, _wake_senders(r, node) if wake.get("from") else [])
     if signal:
         woken["signal"] = signal
     frame = r.inst[iid]["frame"]
