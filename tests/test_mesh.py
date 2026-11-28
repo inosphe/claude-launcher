@@ -480,10 +480,7 @@ def test_delivery_holds_while_a_human_is_typing(home, tmp_path):
 
         b.note_human_input()  # a human keystroke just landed in bob's pane
         await mm.send("m4", "alice", "bob", "mid-typing message")
-        # Six ticks of the injected settle (0.1 s): the worker runs, and must
-        # still hold the cursor. 1.5 s bought the same proof for three times
-        # the wall (claunch-cc1j6).
-        await asyncio.sleep(0.6)
+        await asyncio.sleep(1.5)  # worker runs but must hold the cursor
         assert mm.get("m4").pending("bob")
         assert "mid-typing message" not in _screen_text(b)
 
@@ -518,7 +515,7 @@ def test_delivery_waits_for_respawn(home, tmp_path):
         await b.wait_for("exited", timeout=10.0, threshold=0.5)
 
         await mm.send("m2", "alice", "bob", "are you there")
-        await asyncio.sleep(0.6)  # six ticks of the injected 0.1 s settle
+        await asyncio.sleep(1.5)  # worker runs but must hold the cursor
         assert mm.get("m2").pending("bob")
 
         revived = mgr.respawn("dst")

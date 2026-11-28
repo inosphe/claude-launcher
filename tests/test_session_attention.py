@@ -71,7 +71,7 @@ async def _wait_for(predicate, what: str, timeout: float = 10.0) -> None:
     deadline = time.monotonic() + timeout
     while not predicate():
         assert time.monotonic() < deadline, f"{what} never happened"
-        await asyncio.sleep(0.02)
+        await asyncio.sleep(0.05)
 
 
 async def _wait_screen(session, needle: str, timeout: float = 15.0) -> None:
