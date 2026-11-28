@@ -99,12 +99,19 @@ class GateRefused(Exception):
         self.status = status
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _utcnow() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return _now().isoformat(timespec="milliseconds")
 
 
 def _stamp(when: datetime) -> str:
-    return when.isoformat(timespec="seconds")
+    # Milliseconds, not whole seconds: a deadline is now + the request's
+    # timeout, and truncating both to seconds dropped up to a second of it
+    # (claunch-wkju9).
+    return when.isoformat(timespec="milliseconds")
 
 
 def _parse(value) -> Optional[datetime]:
@@ -355,7 +362,7 @@ class ResumeGate:
             "decided_at": None,
         }
         if timeout is not None:
-            now = datetime.now(timezone.utc)
+            now = _now()
             record["timeout"] = timeout
             record["deadline"] = _stamp(now + timedelta(seconds=timeout))
         if origin:

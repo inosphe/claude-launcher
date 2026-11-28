@@ -1436,3 +1436,41 @@ def test_clock_marker_does_not_allow_force_or_all_from_session(home, monkeypatch
     setattr(args, flag, True)
     assert cli_sessions._cmd_daemon(args) == cli_sessions.RESTART_REFUSED
     assert fake.stop_calls == 0
+
+
+def test_the_deadline_keeps_the_fraction_of_a_sub_second_timeout(monkeypatch):
+    """A timeout below a second is honored to the millisecond (claunch-wkju9).
+
+    The clock is pinned to a whole second and the gate's timeout is 2.5 s, so
+    a seconds-truncated deadline is 2.0 s away (red) and a millisecond one is
+    exactly 2.5 s (green), wherever in the second the run lands.
+    """
+    from datetime import datetime, timezone
+
+    from claude_launcher.daemon import restart_gate
+    from aiohttp.test_utils import TestClient, TestServer
+
+    fixed = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(restart_gate, "_now", lambda: fixed)
+
+    async def run():
+        mgr = _manager()
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(), gate_timeout=2.5)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            resp = await client.post(
+                "/api/daemon/restart-request", json={"session": "s1"}, headers=AUTH
+            )
+            record = (await resp.json())["request"]
+            asked = datetime.fromisoformat(record["requested_at"])
+            deadline = datetime.fromisoformat(record["deadline"])
+            assert (deadline - asked).total_seconds() >= 2.5 - 0.05, (
+                "the deadline lost the gate's 2.5 s timeout: "
+                f"requested {record['requested_at']}, deadline {record['deadline']}"
+            )
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())

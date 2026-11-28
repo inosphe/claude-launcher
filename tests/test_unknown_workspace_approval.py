@@ -322,3 +322,26 @@ def test_the_cli_import_refuses_instead_of_importing_into_the_cwd(home,
     assert asked == []
     assert str(standing) not in err
 
+
+
+def test_the_deadline_keeps_the_fraction_of_a_sub_second_timeout(home, tmp_path,
+                                                                 monkeypatch):
+    """A timeout below a second is honored to the millisecond (claunch-wkju9).
+
+    The clock is pinned to a whole second and the gate is built with a 2.5 s
+    timeout, so a seconds-truncated deadline is 2.0 s away (red) and a
+    millisecond one is exactly 2.5 s (green), wherever in the second the run
+    lands.
+    """
+    from datetime import datetime, timezone
+
+    fixed = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(workspace_gate, "_now", lambda: fixed)
+    gate = workspace_gate.WorkspaceGate(web.Application(), timeout=2.5)
+    row = gate.submit(workspace="unregistered-ws",
+                      candidate=str(_board(tmp_path, "good")))
+    created = datetime.fromisoformat(row["created_at"])
+    deadline = datetime.fromisoformat(row["deadline"])
+    assert (deadline - created).total_seconds() >= 2.5 - 0.05, (
+        "the deadline lost the gate's 2.5 s timeout: "
+        f"created {row['created_at']}, deadline {row['deadline']}")
