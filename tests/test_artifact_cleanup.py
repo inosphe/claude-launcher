@@ -758,23 +758,48 @@ def test_api_plans_once_per_session_and_never_across_sessions(setup, monkeypatch
     import threading
     service, _, _, _ = setup
     release = threading.Event()
+    walking = threading.Event()
     walks = []
     original = ac.Cleanup.plan
     def slow_plan(self, session, *args):
         walks.append(session)
         if session == "s1":
+            walking.set()
             assert release.wait(10)
         return original(self, session, *args)
     monkeypatch.setattr(ac.Cleanup, "plan", slow_plan)
     async def scenario():
-        app = web.Application()
+        # The retry has to be *inside* the route's single-flight window before
+        # the first plan is released; scheduling the client task is not that
+        # (claunch-1kyme.1). The watcher reads each body, so the route's own
+        # ``request.json()`` is answered from the cache and its lookup runs
+        # without yielding between the count and the planning dict. Reading
+        # only the first arrival left a hole: with the loop slow to deliver
+        # the retry, the first plan was already gone from ``planning`` when
+        # the retry arrived, so it started a second walk -- 4 of 30 idle runs
+        # failed on different plan ids.
+        s1_arrivals = 0
+        both_inside = asyncio.Event()
+        @web.middleware
+        async def watch(request, handler):
+            nonlocal s1_arrivals
+            body = await request.json()
+            if isinstance(body, dict) and body.get("session") == "s1":
+                s1_arrivals += 1
+                if s1_arrivals == 2:
+                    both_inside.set()
+            return await handler(request)
+        app = web.Application(middlewares=[watch])
         app["manager"], app["window"] = service.manager, None
         artifact_cleanup_api.install(app)
         async with TestClient(TestServer(app)) as client:
             async def post(session):
                 return await (await client.post("/api/artifact-cleanup", json={"session": session})).json()
             first = asyncio.ensure_future(post("s1"))
+            # The retry is only a retry while s1's walk is running.
+            await asyncio.wait_for(_until(walking), 5)
             retry = asyncio.ensure_future(post("s1"))
+            await asyncio.wait_for(both_inside.wait(), 5)
             # s1's walk is stuck; s10's plan is answered regardless.
             other = await asyncio.wait_for(post("s10"), 5)
             assert other["session"] == "s10"
@@ -785,6 +810,12 @@ def test_api_plans_once_per_session_and_never_across_sessions(setup, monkeypatch
             assert (await client.post("/api/artifact-cleanup", json={"session": []})).status == 400
     asyncio.run(scenario())
     assert sorted(walks) == ["s1", "s10"]
+
+
+async def _until(event):
+    """Wait for a threading.Event from inside the test's loop."""
+    while not event.is_set():
+        await asyncio.sleep(0.01)
 
 
 # ---- scheduled applies (claunch-q4cqy.2) -----------------------------------
