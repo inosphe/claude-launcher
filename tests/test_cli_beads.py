@@ -1250,6 +1250,89 @@ def test_a_create_only_option_reaches_bd_as_written(repo, monkeypatch, args):
 
 
 # --------------------------------------------------------------------------- #
+# a positional that begins with '--' is refused, not stored
+#
+# The tables above carry every name ``bd create`` knows, so those reach bd and
+# are refused there. What no table can carry is a name no table knows -- a
+# misspelling (``--descripton``), or one bd never had (``--text``, ``-F``).
+# Those still arrive as a text slot, and moving one stores it: ``comments add
+# <id> -- --text hi`` is one comment whose body is ``--text hi``.
+#
+# Measured on this board's comments (``.beads/issues.jsonl``, 3,197 issues with
+# comments): 71 bodies begin with ``--`` and EVERY one is a flag name --
+# ``--body`` 42, ``--body-file`` 14, ``--text`` 14, ``--text-file`` 1 -- with no
+# legitimate body among them, while the ordinary dash-leading body is
+# ``- branch: x`` (one dash; 37 of those). So the cost of refusing here was
+# zero on this board, and the refusal replaces a silent loss (claunch-dwstn).
+# --------------------------------------------------------------------------- #
+def test_a_positional_that_begins_with_two_dashes_is_refused_with_the_way_out():
+    with pytest.raises(cli_beads.BeadsError) as excinfo:
+        cli_beads.flag_text_positionals(["comments", "add", "x-1", "--text", "hi"])
+    message = str(excinfo.value)
+    assert "--text" in message
+    # Both spellings that work are named: the caller has just learned that the
+    # shape they used does not, and this refusal is the first thing they read.
+    assert "'--'" in message and "-f <file>" in message
+
+
+def test_create_still_moves_a_two_dash_title_onto_its_flag():
+    """``create``'s destination is ``--title=``, where a ``--``-leading text is
+    a plain value that bd stores -- the refusal is ``comments add``'s alone."""
+    given = ["create", "--type", "task", "--007"]
+    assert cli_beads.flag_text_positionals(list(given)) == [
+        "create", "--type", "task", "--title=--007"]
+
+
+def test_the_separator_is_the_escape_hatch():
+    """``--`` says where the text begins, so it is left exactly as written --
+    and :func:`plan` passes it through untouched."""
+    call = ["comments", "add", "x-1", "--", "--body x"]
+    assert cli_beads.flag_text_positionals(list(call)) == call
+    (cmd,) = cli_beads.plan(list(call), Path("r"), None, True, True)
+    assert cmd[-3:] == ["x-1", "--", "--body x"]
+
+
+def test_bd_stores_a_two_dash_body_behind_the_separator(fresh_board):
+    """The escape hatch, against the real binary: behind ``--`` the text is the
+    comment, flag-looking or not."""
+    import json
+    import shutil as _shutil
+
+    if _shutil.which(cli_beads.BINARY) is None:
+        pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
+    root = fresh_board
+    db = str(root / ".beads" / "beads.db")
+
+    def br(args):
+        return REAL_RUN([cli_beads.BINARY, "--db", db, *args], cwd=str(root),
+                        capture_output=True, text=True, encoding="utf-8")
+
+    created = json.loads(br(["create", "a title", "--json"]).stdout)
+    body = "--body 한 줄"
+    added = br(["comments", "add", created["id"], "--json", "--", body])
+    assert added.returncode == 0, added.stderr
+    listed = br(["comments", created["id"], "--json"])
+    assert [c["text"] for c in json.loads(listed.stdout)] == [body]
+
+
+def test_the_refusal_reaches_the_caller_as_exit_2(repo, monkeypatch, capsys):
+    """``BeadsError`` is what the command turns into exit 2, so the way out is
+    on the terminal rather than in a traceback."""
+    beads = repo / ".beads"
+    beads.mkdir()
+    (beads / "beads.db").write_bytes(b"")
+    monkeypatch.setattr(cli_beads.shutil, "which", lambda name: r"C:\bin\bd.exe")
+    ns = type("NS", (), {
+        "args": ["comments", "add", "x-1", "--text", "hello"],
+        "board_cwd": str(repo),
+    })()
+    assert cli_beads._cmd(ns) == 2
+    err = capsys.readouterr().err
+    assert "--text" in err
+    assert "'--'" in err and "-f <file>" in err
+
+
+# --------------------------------------------------------------------------- #
 # br 0.7's engine writes files beside the database
 # --------------------------------------------------------------------------- #
 def test_the_gitignore_gains_only_the_missing_lines_once():
