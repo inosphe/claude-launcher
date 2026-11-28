@@ -71,45 +71,31 @@ def login(**headers):
 # --------------------------------------------------------------------------- #
 # what the browser shows rather than hands to a page: let through
 # --------------------------------------------------------------------------- #
-def test_a_cross_site_report_navigation_is_served(home):
-    """The report link, followed from another origin -- the case that broke."""
-    status, body = call("GET", headers=login(**{
+# One rule -- a cross-site request the browser shows rather than hands to a
+# page is let through -- so the destinations are cases, not tests. The image
+# has no route here: anything but the gate's 403 (a 404 from the router) is
+# the pass, and what the case names is that the gate did not refuse it.
+@pytest.mark.parametrize("method, url, mode, dest, status, body_has", [
+    pytest.param("GET", "/api/sessions/s7317/reports/r.html", "navigate",
+                 "document", 200, "report",
+                 id="cross_site_report_navigation_is_served"),
+    pytest.param("GET", "/api/sessions/s7317/opening/images/i.png", "no-cors",
+                 "image", 404, None, id="cross_site_image_is_served"),
+    pytest.param("GET", "/api/sessions/s7317/reports/r.html", "navigate",
+                 "iframe", 200, None, id="cross_site_frame_load_is_served"),
+    pytest.param("HEAD", "/api/sessions/s7317/reports/r.html", "navigate",
+                 "document", 200, None, id="cross_site_head_is_served"),
+])
+def test_a_request_the_browser_shows_rather_than_hands_to_a_page_is_served(
+        home, method, url, mode, dest, status, body_has):
+    got, body = call(method, url, headers=login(**{
         "Sec-Fetch-Site": "cross-site",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Dest": "document",
+        "Sec-Fetch-Mode": mode,
+        "Sec-Fetch-Dest": dest,
     }))
-    assert status == 200
-    assert "report" in body
-
-
-def test_a_cross_site_image_is_served(home):
-    status, _ = call("GET", "/api/sessions/s7317/opening/images/i.png",
-                     headers=login(**{
-                         "Sec-Fetch-Site": "cross-site",
-                         "Sec-Fetch-Mode": "no-cors",
-                         "Sec-Fetch-Dest": "image",
-                     }))
-    # No route for the image here: the gate is what this asserts, so anything
-    # but the gate's 403 (a 404 from the router) is the pass.
-    assert status == 404
-
-
-def test_a_cross_site_frame_load_is_served(home):
-    status, _ = call("GET", headers=login(**{
-        "Sec-Fetch-Site": "cross-site",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Dest": "iframe",
-    }))
-    assert status == 200
-
-
-def test_a_cross_site_head_is_served(home):
-    status, _ = call("HEAD", headers=login(**{
-        "Sec-Fetch-Site": "cross-site",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Dest": "document",
-    }))
-    assert status == 200
+    assert got == status
+    if body_has is not None:
+        assert body_has in body
 
 
 def test_a_same_origin_navigation_is_served(home):
