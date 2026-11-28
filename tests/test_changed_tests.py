@@ -2221,6 +2221,19 @@ def test_a_same_second_same_size_rewrite_still_changes_the_tree(repo):
     PRE-edit blob, and a green verdict answers for the edit that
     replaced it. The mtimes are pinned with os.utime so the race does
     not have to happen for the hole to be tested.
+
+    **The 1.1 s wait that used to sit here is gone, and the premise it was
+    said to buy is not asserted (claunch-j27nu, 30 runs at 6ea9a687b).** The
+    premise -- ``git status`` calling this tree clean -- held 28/30 with the
+    wait and 29/30 without it, so the wait was not what bought it; aligning
+    the setup to a second boundary made it worse (15/30), and aligning plus
+    touching the file to set its ctime reached 21/30. What remains is
+    unexplained (원인 미상): the guess is git re-reading everything when the
+    index's mtime is set into the future (the line below), and that is a
+    guess, not a measurement. Asserting the premise would fail 1 run in 30,
+    so the docstring records it instead -- and the assertion below never
+    leaned on it: ``worktree_tree`` hashes the worktree through an EMPTY
+    scratch index, so the stat cache is not consulted at all.
     """
     target = repo / "src/pkg/mesh.py"
     _git(repo, "add", "-A")          # cache the committed content's stat
@@ -2230,10 +2243,6 @@ def test_a_same_second_same_size_rewrite_still_changes_the_tree(repo):
     index = repo / ".git" / "index"
     later = time.time() + 5          # and the index reads as newer than
     os.utime(index, (later, later))  # the entry, so nothing is racy
-    time.sleep(1.1)                  # the scratch copy is made past the
-                                     # second boundary: without the fix
-                                     # this is stale EVERY run, not just
-                                     # when the clock happens to flip
 
     tree = changed_tests.worktree_tree(repo)
     assert tree != _git(repo, "rev-parse", "HEAD^{tree}").strip()
@@ -2250,16 +2259,23 @@ def test_a_restore_that_preserves_mtime_still_changes_the_tree(repo):
     tar -x, rsync -t, unzip -- here shutil.copystat) puts stale content
     behind a non-racy entry. Nothing below fabricates a state git would
     not write: add, commit, status, diff, and a file copy.
+
+    **The 1.1 s wait is gone** (claunch-j27nu): with it the ``git status``
+    below answered clean 10 times out of 10, and without it 10 of 10 as
+    well, so the wait bought nothing here. The clean answer is not asserted:
+    measured at 6ea9a687b, the same-second state is one git calls clean in
+    29 runs out of 30 (the miss is unexplained -- 원인 미상), and what this
+    test claims does not depend on it, because ``worktree_tree`` hashes the
+    worktree through an empty scratch index rather than trusting any stat.
     """
     target = repo / "src/pkg/mesh.py"
     head_tree = _git(repo, "rev-parse", "HEAD^{tree}").strip()
     backup = repo.parent / "mesh.py.backup"
     shutil.copy2(target, backup)     # any mtime-preserving tool
 
-    time.sleep(1.1)
     _git(repo, "status", "--porcelain")   # rehashes the entry and rewrites
-    _git(repo, "diff", "--name-only", "HEAD")   # the index a second later,
-                                                # so nothing is racy now
+    _git(repo, "diff", "--name-only", "HEAD")   # the index, so a stale stat
+                                                # is what is left to trust
     target.write_text("x = 9\n")     # same size, different content,
     shutil.copystat(backup, target)  # restored under the old mtime
 
