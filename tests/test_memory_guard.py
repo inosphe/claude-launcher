@@ -233,6 +233,12 @@ def test_an_unanswered_request_expires_unsent(tmp_path):
                                 notify=lambda s, m: told.append(m) or True, send=send)
         rec = gate.submit(mesh="m", session="s1", sender="s1", from_handle="lead",
                           to="*", body="x", recipients=[], session_count=9)
+        # Not a load margin: the gate stores its deadline through
+        # broadcast_gate._iso, which keeps whole seconds, so with a sub-second
+        # timeout the record can already read EXPIRED the moment it is
+        # submitted. The dwell covers that truncation; polling for the status
+        # instead makes this test fail 3 runs in 5 (claunch-cc1j6,
+        # claunch-wkju9).
         await asyncio.sleep(0.5)
         assert gate.get(rec["id"])["status"] == bg.EXPIRED
         assert told and "expired" in told[-1] and "nothing was sent" in told[-1]
