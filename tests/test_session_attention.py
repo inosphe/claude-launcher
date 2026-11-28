@@ -66,6 +66,14 @@ def _manager() -> SessionManager:
     return SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
 
 
+async def _wait_for(predicate, what: str, timeout: float = 10.0) -> None:
+    """Wait until ``predicate()`` holds, naming what was waited for."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        assert time.monotonic() < deadline, f"{what} never happened"
+        await asyncio.sleep(0.1)
+
+
 async def _wait_screen(session, needle: str, timeout: float = 15.0) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -260,16 +268,23 @@ def test_activity_time_comes_from_the_screen_not_the_byte_stream(home, tmp_path)
         try:
             s = mgr.create(SessionDef(name="moving", harness="py", cwd=str(tmp_path)))
             await _wait_screen(s, "READY")
-            # Let the sampler take at least one look at a settled screen.
-            await asyncio.sleep(1.0)
+            # Let the sampler take at least one look at a settled screen --
+            # waited on, not slept past (claunch-cc1j6).
+            await _wait_for(
+                lambda: s.info()["last_activity_at"] is not None,
+                "the sampler's first look at the screen",
+            )
             first = s.info()["last_activity_at"]
             assert first is not None  # the screen has painted at least once
 
             before_bytes = s.info()["last_output_at"]
             # Bytes that render to nothing: a cursor parked where it already
-            # is. Output happened; the screen did not.
+            # is. Output happened; the screen did not. This window is the
+            # negative half of the assertion, so it stays a wait: two sample
+            # intervals (session_mod.SAMPLE_INTERVAL is 0.4 s), inside which the
+            # sampler must have looked again.
             s._on_output(b"\x1b[1;1H")
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(2 * session_mod.SAMPLE_INTERVAL)
             after = s.info()
             assert after["last_output_at"] >= before_bytes
             assert after["last_activity_at"] == first
@@ -277,8 +292,10 @@ def test_activity_time_comes_from_the_screen_not_the_byte_stream(home, tmp_path)
             # ...and real content does move it.
             await s.send_keys(["hello", "Enter"])
             await _wait_screen(s, "echo:hello")
-            await asyncio.sleep(1.0)
-            assert s.info()["last_activity_at"] > first
+            await _wait_for(
+                lambda: s.info()["last_activity_at"] > first,
+                "the activity stamp to move with the screen",
+            )
         finally:
             await mgr.shutdown_all()
 
