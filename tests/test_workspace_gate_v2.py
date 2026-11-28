@@ -28,6 +28,29 @@ def _find(value, label):
     return None
 
 
+BRIEF_RISK = ("현재 위치가 잘못되었는데 current를 고르면 잘못된 저장소에 변경이 "
+              "생길 수 있다")
+
+
+def _flat(text):
+    """Whitespace-insensitive form: a sentence in a YAML block is wrapped."""
+    return " ".join(str(text).split())
+BRIEF = {"code": 1,
+         "axes": "issue repository: mismatch (expected other-repo, here claunch)\n"
+                 "session location: match\n"
+                 "worktree occupancy: could not tell",
+         "recommendation": "new-worktree",
+         "why": "the issue's repository axis is broken, and that axis is reversible "
+                "only by working in the right repository",
+         "risk": "a wrong target path makes the creation fail and the question is asked again"}
+
+
+def _brief(state, kw, value=None):
+    """Report the brief step the gate now waits behind (claunch-az237.23)."""
+    assert [task["label"] for task in state["tasks"]][0].endswith("workspace-brief")
+    return runtime.report(state["tasks"][0]["instance"], "ok", value or BRIEF, **kw)
+
+
 def _open(tmp_path):
     doc = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=frontend._Loader)
     attempts = _find(doc["procedures"]["worker-round"], "workspace-attempts")
@@ -42,8 +65,10 @@ def _open(tmp_path):
     state = runtime.start(chart, caps={}, **kw)
     choice = next(c for c in state["choices"] if c["label"] == "workspace-check")
     state = runtime.select(choice["instance"], "mismatch", reason="exit 1", **kw)
+    state = _brief(state, kw)
     assert len(state["asks"]) == 1
     return state, kw
+
 
 
 def test_recheck_choice_receives_saved_location(tmp_path):
@@ -83,10 +108,14 @@ def test_retry_rechecks_and_failed_preparation_reopens_choice(tmp_path):
     state = _answer(state, kw, "retry")
     assert [choice["label"] for choice in state["choices"]] == ["workspace-check"]
     state = runtime.select(state["choices"][0]["instance"], "mismatch", reason="exit 1", **kw)
+    state = _brief(state, kw)
     state = _answer(state, kw, "new-worktree", str(tmp_path))
     assert len(state["tasks"]) == 1
     assert state["tasks"][0]["label"].endswith("workspace-prepare")
     state = runtime.report(state["tasks"][0]["instance"], "retry", {"reason": "invalid"}, **kw)
+    # a failed preparation re-enters the decision loop, so the brief measures
+    # again before the question is asked again
+    state = _brief(state, kw)
     assert len(state["asks"]) == 1
     assert state["asks"][0]["label"].endswith("workspace-gate")
     assert not state.get("tasks")
@@ -125,6 +154,63 @@ def test_new_worktree_input_is_optional(tmp_path):
     assert "input" not in opts["retry"]
 
 
+def test_the_question_carries_the_brief(tmp_path):
+    """claunch-az237.23 (th-d13b6e): the person answering the gate used to have
+    to read the journal for the axes, and the card carried no recommendation.
+    The ask prompt now renders the brief the step before it reported."""
+    state, _kw = _open(tmp_path)
+    prompt = state["asks"][0]["prompt"]
+    assert str(BRIEF["code"]) in prompt
+    for line in BRIEF["axes"].splitlines():
+        assert line in prompt
+    assert BRIEF["recommendation"] in prompt
+    assert BRIEF["why"] in prompt
+    assert BRIEF["risk"] in prompt
+
+
+def test_a_current_recommendation_carries_its_risk_sentence(tmp_path):
+    """The one case the issue makes mandatory: recommending current must state
+    what going on in the wrong place can cost."""
+    brief = dict(BRIEF, recommendation="current", risk=BRIEF_RISK)
+    state, kw = _open(tmp_path)
+    # _open already reported the default brief; a second entry (retry from the
+    # gate re-enters the loop) is what a current recommendation looks like
+    state = _answer(state, kw, "retry")
+    state = runtime.select(state["choices"][0]["instance"], "mismatch",
+                           reason="exit 1", **kw)
+    state = _brief(state, kw, brief)
+    prompt = state["asks"][0]["prompt"]
+    assert "권장안: current" in prompt
+    assert BRIEF_RISK in prompt
+
+
+def test_the_gate_definition_keeps_its_shape():
+    """The option names, the outcome mapping, the optional path input, the
+    human-only responder and the missing timeout are the contract the rest of
+    the procedure reads (work_checkout.current_repository reads the empty
+    reason). The brief step was added in front of the gate; none of this moved.
+    """
+    doc = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    brief = doc["nodes"]["workspace-brief"]
+    ask = doc["nodes"]["workspace-gate"]["ask"]
+    assert ask.get("otherwise") == "human"
+    assert "timeout" not in ask
+    options = ask["options"]
+    assert list(options) == ["current", "new-worktree", "retry", "stop"]
+    assert {name: opt["outcome"] for name, opt in options.items()} == {
+        "current": "current", "new-worktree": "relocate", "retry": "retry",
+        "stop": "stopped"}
+    assert options["new-worktree"]["input"] == "optional"
+    for field in ("code", "axes", "recommendation", "why", "risk"):
+        assert f"${{result['workspace-brief'].value.{field}}}" in ask["prompt"]
+    assert set(brief["returns"]["ok"]) == {"code", "axes", "recommendation", "why", "risk"}
+    for field in ("code", "axes", "recommendation", "why", "risk"):
+        assert field in brief["done_when"]
+    assert _flat(BRIEF_RISK) in _flat(brief["prompt"]), (
+        "the brief must carry the current-recommendation risk sentence verbatim")
+
+
+
 def test_new_worktree_without_a_path_reaches_prepare(tmp_path):
     """A person answering new-worktree with nothing typed -- the CLI's
     `cflow2 approve --option new-worktree` with no reason, or an empty card --
@@ -148,6 +234,7 @@ def test_stop_does_not_reach_work(tmp_path):
     assert not state.get("tasks")
     assert not state.get("choices")
     state = _answer(state, kw, "resume")
+    state = _brief(state, kw)
     assert state["asks"][0]["label"].endswith("workspace-gate")
 
 

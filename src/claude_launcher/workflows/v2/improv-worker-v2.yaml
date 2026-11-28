@@ -84,7 +84,9 @@ routing_slots:
 #   issue-create          -> issue-create
 #   workspace-check       -> workspace-check        (choose, workspace)
 #   workspace-ok          -> workspace-ok           (mismatch -> on 핸들러)
-#   workspace-gate        -> workspace-gate         (ask: 사람)
+#   workspace-gate        -> workspace-brief, workspace-gate
+#                            (brief가 판정 결과·권장안·이유를 정리하고 그
+#                            값을 게이트 질문이 싣는다 — ask: 사람)
 #   branch-setup          -> branch-setup
 #   work                  -> work                   (group found 안)
 #   test-decision         -> test-decision          (choose)
@@ -1521,14 +1523,65 @@ nodes:
       mismatch: {code: int, output: str}
     effects: [fs.read]
 
+  workspace-brief:
+    title: 작업 위치 판정 결과와 권장안 정리
+    # 다음 스텝(workspace-gate)의 질문 본문이 이 보고를 그대로 싣는다
+    # (claunch-az237.23). 사용자가 journal을 따로 읽지 않고도 고를 수 있게
+    # 축별 결과·권장안·이유·위험을 여기서 만든다.
+    prompt: |
+      작업 위치 검사에서 불합치 또는 판정 불가가 나왔다. 다음 스텝이
+      사용자에게 이번 회차의 판정 결과와 권장안을 실어 묻는다. 이 스텝은
+      그 값을 만든다.
+
+      판정을 다시 잰다: 회차 이슈가 있으면 `claunch workspace check --issue
+      <회차 이슈 id>`, 없으면 `claunch workspace check --no-issue`. 앞 스텝이
+      `--cwd <worktree> --board-cwd <board_cwd>`를 줬으면 같은 인자를 준다.
+      종료 코드와 축별 출력 줄을 그대로 옮긴다. 다시 실행할 수 없으면 앞
+      스텝이 잰 종료 코드와 축별 줄을 쓰고, 그 사실을 summary에 적는다.
+
+      권장안을 하나 고른다. 이름은 다음 스텝의 선택지 이름과 같아야 한다:
+      `current`(지금 위치에서 진행) / `new-worktree`(선택한 저장소에 새
+      워크트리) / `retry`(다시 검사) / `stop`(회차 중단). 근거는 축별
+      결과다. 값을 낸 축이 전부 참이고 나머지 축만 재지 못했으면 current,
+      값을 낸 축 가운데 깨진 것이 있으면(일감의 저장소 밖이거나 다른
+      세션이 같은 링크 워크트리에 있으면) new-worktree, 세 축 가운데 둘
+      이상이 재지 못했으면 retry, 이번 회차를 이어 갈 수 없게 깨졌으면
+      stop이다. 세 축의 뜻은 앞 스텝의 프롬프트가 적는다.
+
+      why에는 그 권장안을 고른 이유를 쓴다: 어느 축의 어떤 값이 그 선택을
+      정했는지, 다른 선택지가 그 값에서 무엇을 잃는지를 위험과 가역성으로
+      한두 문장에 쓴다.
+
+      risk에는 권장안의 위험을 한 줄로 쓴다. 권장안이 current면 그 문장은
+      정해져 있다: 「현재 위치가 잘못되었는데 current를 고르면 잘못된
+      저장소에 변경이 생길 수 있다」. 이 문장을 요약하거나 빼지 말고 그대로
+      넣는다. 다른 권장안이면 그 선택의 위험을 한 줄로 쓴다(예: 대상 저장소
+      경로가 틀리면 생성이 실패해 다시 묻는다).
+    done_when: |
+      종료 코드(code), 축별 출력 줄(axes), 권장안 하나(recommendation), 그
+      이유(why), 권장안의 위험 한 줄(risk)이 보고에 있다. recommendation은
+      current·new-worktree·retry·stop 가운데 하나이고, current면 risk에 위
+      문장이 그대로 들어 있다.
+    returns:
+      ok: {code: int, axes: str, recommendation: str, why: str, risk: str}
+    effects: [fs.read]
+
   workspace-gate:
     title: 작업 위치 불합치 — 처리 선택
     # 응답자는 사람뿐이다(from 없음). timeout을 두지 않는다 — 시간으로
     # 저절로 열리면 틀린 위치의 회차가 승인 없이 돈다.
     ask:
       prompt: |
-        작업 위치 검사에서 불합치 또는 판정 불가가 나왔다. 판정의 각 축과
-        종료 코드는 앞 스텝의 보고에 있다. 처리 방법을 선택한다.
+        작업 위치 검사에서 불합치 또는 판정 불가가 나왔다. 이번 회차의 판정
+        결과와 권장안은 앞 스텝이 정리해 두었다.
+
+        - 종료 코드: ${result['workspace-brief'].value.code}
+        - 축별 결과: ${result['workspace-brief'].value.axes}
+        - 권장안: ${result['workspace-brief'].value.recommendation}
+        - 권장 이유: ${result['workspace-brief'].value.why}
+        - 권장안의 위험: ${result['workspace-brief'].value.risk}
+
+        처리 방법을 선택한다.
 
         - current: 현재 위치에서 진행한다. 이슈에 선택과 축별 결과를 기록한다.
         - new-worktree: 선택한 저장소에서 새 워크트리와 브랜치를 만든다.
@@ -1543,10 +1596,9 @@ nodes:
         응답하지 않으면 이 자리에서 대기한다. 현재 위치가 잘못되었는데
         current를 고르면 잘못된 저장소에 변경이 생길 수 있다.
 
-        판단 근거: 판정 명령의 출력이 앞 스텝의 보고에 축별로 들어 있다
-        (`claunch cflow2 journal -n 3`). 다시 재려면
-        `claunch workspace check`를 실행한다. 세 축은
-        일감의 저장소 / 세션의 등록 위치 / 링크된 워크트리의 점유다.
+        세 축은 일감의 저장소 / 세션의 등록 위치 / 링크된 워크트리의 점유다.
+        권장안은 이번 불합치의 축별 결과에서 나온 것이고, 답하기 전에
+        판정을 직접 다시 재려면 `claunch workspace check`를 실행한다.
       otherwise: human
       options:
         current: {outcome: current, description: 현재 작업 위치에서 진행하고 불합치와 선택을 기록한다}
@@ -7142,7 +7194,10 @@ procedures:
         while: "true"
         max: 10
         do:
-          try: [workspace-gate]
+          # workspace-brief가 이번 판정을 다시 재서 질문 본문에 실을 값을
+          # 만든다(claunch-az237.23). 그래서 다시 묻는 회차도 그때의 값을
+          # 싣는다.
+          try: [workspace-brief, workspace-gate]
           catch:
             current:
               - workspace-override

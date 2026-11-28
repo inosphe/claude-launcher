@@ -93,7 +93,7 @@ V1_TO_V2 = {
     "issue-create": ["issue-create"],
     "workspace-check": ["workspace-check"],
     "workspace-ok": ["workspace-ok"],
-    "workspace-gate": ["workspace-gate"],
+    "workspace-gate": ["workspace-brief", "workspace-gate"],
     "branch-setup": ["branch-setup"],
     "work": ["work"],
     "test-decision": ["test-decision"],
