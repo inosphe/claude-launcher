@@ -270,7 +270,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 # Pinned by tests/test_gates_run_this_checkout.py.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from claude_launcher import pytest_basetemp, test_tiers, test_tree, test_window
+from claude_launcher import config, pytest_basetemp, test_tiers, test_tree, test_window
 from claude_launcher.gates import integration_target
 
 
@@ -2528,12 +2528,134 @@ def collect_without_core_filter(cmd: List[str]) -> List[str]:
     return [*out, "--collect-only", "-q"]
 
 
+#: The directory under the launcher home where tail counts are remembered.
+TAIL_COUNT_CACHE = "tail-counts"
+
+#: The record kind, so a file that is not one of these is never read as one.
+TAIL_COUNT_KIND = "tail_count"
+
+
+def tail_count_key(
+    tree: str, files: List[str], expression: str, deselect: tuple = ()
+) -> dict:
+    """Everything a tail count stands on, as the cache record carries it.
+
+    The four parts are the tree the collection read (``worktree_tree`` of the
+    content, uncommitted work included), its selection, the ``-m`` expression
+    it was collected under, and its deselections. Every one of them changes
+    the answer, so every one of them has to be in the key: a count measured
+    for one selection must never answer for another, and a key that dropped
+    the expression would hand a ``not browser`` count to a tail-only one.
+
+    The expression is constant today (:data:`test_tiers.TAIL_MARKER`), and it
+    is in the key anyway: a cache whose key omits an input only stays correct
+    while that input happens not to move (claunch-mtfcz).
+    """
+    return {
+        "tree": tree,
+        "selection": sorted(files),
+        "expression": expression,
+        "deselected": sorted(set(deselect)),
+    }
+
+
+def tail_count_cache_path(repo: Path, key: dict) -> Optional[Path]:
+    """Where a count measured under ``key`` in ``repo`` is remembered.
+
+    Per repository as well as per key: two checkouts with byte-identical
+    content hash to the same tree, and a count measured in one is no
+    statement about the other -- its ``conftest.py`` is the same file but its
+    installed environment need not be. The path is a digest of the resolved
+    repository, so the two never share an entry.
+
+    Under the launcher home rather than ``$CLAUNCH_TEST_DIR``: the directory
+    is shared by every session on this host, and the collection this avoids
+    is the same one for all of them. ``$CLAUNCH_TEST_DIR`` is per session and
+    reaped at exit, so a cache there would be cold for the next round.
+
+    None when the repository cannot be resolved -- then there is no key, and
+    the caller measures instead of guessing.
+    """
+    try:
+        where = Path(repo).resolve()
+    except OSError:
+        return None
+    ident = hashlib.sha1(str(where).encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha1(
+        json.dumps(key, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:20]
+    return config.launcher_home() / "cache" / TAIL_COUNT_CACHE / ident / f"{digest}.json"
+
+
+def read_tail_count(path: Optional[Path], key: dict) -> Optional[int]:
+    """The count ``path`` records for exactly ``key``; None otherwise.
+
+    The body is checked part by part rather than trusted from the file name --
+    the same rule receipts are held to. A record naming another tree, another
+    selection, another expression or other deselections is not this
+    measurement, and answering it would be the stale value this cache must
+    never produce. A file that does not parse, or carries no whole number,
+    is "no answer": the caller collects and measures.
+    """
+    if path is None:
+        return None
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("kind") != TAIL_COUNT_KIND:
+        return None
+    if any(record.get(name) != value for name, value in key.items()):
+        return None
+    count = record.get("count")
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        return None
+    return count
+
+
+def write_tail_count(
+    path: Optional[Path], key: dict, count: int, seconds: float
+) -> None:
+    """Remember ``count`` for ``key``, atomically; never fatal.
+
+    Written beside the entry and swapped in with ``os.replace``: a session
+    killed mid-write leaves the earlier entry (or nothing) at the path, never
+    a truncated file that the next reader would have to tell apart from a
+    count. Two sessions measuring the same key at once write the same answer
+    to temp files of their own pids, so the last replace wins and the other's
+    work is wasted arithmetic, not corruption.
+    """
+    if path is None:
+        return
+    record = {
+        "kind": TAIL_COUNT_KIND,
+        **key,
+        "count": count,
+        "seconds": round(seconds, 1),
+        "measured_at": datetime.now(timezone.utc).isoformat(),
+    }
+    tmp: Optional[Path] = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+        tmp = None
+    except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass                      # nothing to clean up, or nothing we can do
+
+
 def count_tail_tests(
     repo: Path,
     files: List[str],
     *,
     deselect: tuple = (),
     environment: Optional[dict[str, str]] = None,
+    tree: Optional[str] = None,
 ) -> Optional[int]:
     """How many tests in ``files`` sit in the tail, by collection only.
 
@@ -2566,17 +2688,59 @@ def count_tail_tests(
     a receipt filed under ``94b92b1d`` while the tree read ``fc46dde0`` by the
     time the test looked). The receipt is keyed by the tree as it was before
     the count, so a counter that changes it is measuring something else.
+
+    **The count is remembered under its own key, not parked here** (claunch-
+    mtfcz). Collection imports the whole selection, and on a full one it
+    measured 80.5 s of a 114.9 s process at this repository -- paid once per
+    gate run for a number that the tree, the selection, the expression and
+    the deselections already determine. :func:`tail_count_key` is exactly
+    those four; a record whose body does not match the key asked for is not
+    read (:func:`read_tail_count`), and a key that differs in any part is
+    collected again. So the docstring's rule above still holds: nothing is
+    asserted from memory here, a measurement is reused only while every input
+    that produced it is unchanged, and the number is still measured from a
+    collection the first time any of them moves. Unknown answers (``None``)
+    are not remembered: they say the collection could not tell, which the
+    next run should ask again rather than inherit.
+
+    ``tree`` is the receipt's own pre-run tree when the caller has it. When
+    it is not given, it is measured here before the collection -- the same
+    value ``worktree_tree`` gives, taken before this function can touch
+    anything.
     """
     if not files:
         return None
+    if tree is None:
+        try:
+            tree = worktree_tree(repo)
+        except (LookupError, OSError):
+            tree = None
+    expression = test_tiers.TAIL_MARKER
+    cache_path: Optional[Path] = None
+    key: Optional[dict] = None
+    if tree is not None:
+        key = tail_count_key(tree, files, expression, deselect)
+        try:
+            cache_path = tail_count_cache_path(repo, key)
+        except OSError:
+            cache_path = None                # no cache; measure, as before
+        remembered = read_tail_count(cache_path, key)
+        if remembered is not None:
+            print(
+                f"tail count: {remembered} remembered for tree "
+                f"{tree[:12]} and this {len(files)}-module selection "
+                f"(no collection pass)"
+            )
+            return remembered
     collect = [
         "uv", "run", "--no-sync", "pytest", *files, "-q",
-        "-m", test_tiers.TAIL_MARKER, "--collect-only", "-p", "no:cacheprovider",
+        "-m", expression, "--collect-only", "-p", "no:cacheprovider",
     ]
     for nodeid in deselect:
         collect += ["--deselect", nodeid]
     counting_env = dict(os.environ if environment is None else environment)
     counting_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    started = time.monotonic()
     try:
         done = subprocess.run(
             collect, cwd=str(repo), capture_output=True, text=True,
@@ -2584,6 +2748,7 @@ def count_tail_tests(
         )
     except OSError:
         return None
+    seconds = time.monotonic() - started
     if done.returncode not in (0, _PYTEST_NO_TESTS):
         return None
     # ``86/382 tests collected``: the count is the *first* number. The slash
@@ -2592,8 +2757,14 @@ def count_tail_tests(
     # everything (measured: this read 382 for a real 86).
     found = re.search(r"(\d+)(?:/\d+)?\s+tests?\s+collected", done.stdout)
     if found is not None:
-        return int(found.group(1))
-    return 0 if "no tests ran" in done.stdout or done.returncode == _PYTEST_NO_TESTS else None
+        count = int(found.group(1))
+    elif "no tests ran" in done.stdout or done.returncode == _PYTEST_NO_TESTS:
+        count = 0
+    else:
+        return None
+    if key is not None:
+        write_tail_count(cache_path, key, count, seconds)
+    return count
 
 
 def selection_is_all_tail(
@@ -3184,8 +3355,12 @@ def run_and_record(
         # covers, and "nothing was left out" is the whole difference between a
         # harness edit answered and a harness edit skipped (claunch-swoah).
         "tail_excluded": tail_excluded,
+        # Counted over the receipt's own tree and selection, and remembered
+        # under them (count_tail_tests): passing the tree here means the
+        # count's key is the receipt's key even if the run wrote something
+        # into the working tree while it ran.
         "tail_counts": count_tail_tests(
-            repo, files, deselect=deselect, environment=environment
+            repo, files, deselect=deselect, environment=environment, tree=tree
         ),
         # The browser tier never runs in a landing run (claunch-ry8in); this
         # says so instead of letting the green read as covering it, and

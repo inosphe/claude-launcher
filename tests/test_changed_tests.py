@@ -4857,6 +4857,129 @@ def test_the_tail_count_survives_a_real_pytest(tmp_path, monkeypatch):
     )
 
 
+def _tail_count_files() -> list:
+    return ["tests/test_mesh.py", "tests/test_deploy_check.py"]
+
+
+def test_a_tail_count_is_remembered_for_the_tree_it_measured(repo, monkeypatch, capsys):
+    """claunch-mtfcz: the second call over the same key collects nothing.
+
+    Collection imports the whole selection, and on a full one it measured
+    80.5 s of a 114.9 s process (s7445-f, 2026-11-28) -- paid once per gate
+    run for a number the tree, the selection, the expression and the
+    deselections already determine. The second call must answer from what
+    the first filed, and the log must say so: "no collection pass" is the
+    evidence a reader of the gate log can check without a timer.
+    """
+    seen = _stub_collection(monkeypatch)
+    files = _tail_count_files()
+
+    first = changed_tests.count_tail_tests(repo, files)
+    second = changed_tests.count_tail_tests(repo, files)
+
+    assert first == second == 86
+    assert len(seen) == 1, f"the second call collected again: {seen}"
+    assert "no collection pass" in capsys.readouterr().out
+    key = changed_tests.tail_count_key(
+        changed_tests.worktree_tree(repo), files, test_tiers.TAIL_MARKER
+    )
+    path = changed_tests.tail_count_cache_path(repo, key)
+    assert path.is_file(), "nothing was remembered under the key it measured"
+    assert json.loads(path.read_text(encoding="utf-8"))["count"] == 86
+    assert not list(path.parent.glob("*.tmp")), (
+        "a partial write was left beside the entry"
+    )
+
+
+def test_a_count_is_measured_again_when_any_part_of_its_key_moves(repo, monkeypatch):
+    """Selection, deselection and tree each make it a different question.
+
+    Reusing here is the failure the cache is allowed to have once and never:
+    a count measured for two modules answering for one, or a count measured
+    before an edit answering after it. The expression is the fourth part and
+    is tested at the record level below, since this function holds it
+    constant.
+    """
+    seen = _stub_collection(monkeypatch)
+    files = _tail_count_files()
+
+    changed_tests.count_tail_tests(repo, files)
+    changed_tests.count_tail_tests(repo, files[:1])
+    changed_tests.count_tail_tests(
+        repo, files, deselect=("tests/test_mesh.py::test_x",)
+    )
+    _write(repo, "tests/test_mesh.py", "x = 2\n")
+    changed_tests.count_tail_tests(repo, files)
+
+    assert len(seen) == 4, f"a changed key answered from the earlier count: {seen}"
+
+
+def test_a_remembered_count_answers_only_for_its_own_key(tmp_path):
+    """The record's body is checked part by part, not trusted from its name."""
+    key = changed_tests.tail_count_key(
+        "abc123", ["tests/test_x.py"], test_tiers.TAIL_MARKER
+    )
+    path = tmp_path / "count.json"
+    changed_tests.write_tail_count(path, key, 86, seconds=0.4)
+
+    assert changed_tests.read_tail_count(path, key) == 86
+    for other in (
+        changed_tests.tail_count_key(
+            "def456", ["tests/test_x.py"], test_tiers.TAIL_MARKER
+        ),
+        changed_tests.tail_count_key(
+            "abc123", ["tests/test_y.py"], test_tiers.TAIL_MARKER
+        ),
+        changed_tests.tail_count_key(
+            "abc123", ["tests/test_x.py"], "slow_tail and not browser"
+        ),
+        changed_tests.tail_count_key(
+            "abc123", ["tests/test_x.py"], test_tiers.TAIL_MARKER,
+            deselect=("tests/test_x.py::test_a",),
+        ),
+    ):
+        assert changed_tests.read_tail_count(path, other) is None, other
+
+
+def test_a_half_written_or_foreign_record_is_no_answer(tmp_path):
+    """A partial write, another kind of record, or a non-count is not 0."""
+    key = changed_tests.tail_count_key(
+        "abc123", ["tests/test_x.py"], test_tiers.TAIL_MARKER
+    )
+    path = tmp_path / "count.json"
+    path.write_text('{"kind": "tail_count", "tree": "ab', encoding="utf-8")
+    assert changed_tests.read_tail_count(path, key) is None
+    path.write_text(json.dumps({"kind": "changed_tests", "count": 86}), encoding="utf-8")
+    assert changed_tests.read_tail_count(path, key) is None
+    record = {"kind": changed_tests.TAIL_COUNT_KIND, **key, "count": None}
+    path.write_text(json.dumps(record), encoding="utf-8")
+    assert changed_tests.read_tail_count(path, key) is None
+
+
+def test_the_receipts_tail_count_is_the_same_whether_measured_or_remembered(
+    repo, tail_gate, monkeypatch
+):
+    """Measured first, then read from the record: the receipt says one number.
+
+    This is the contract the receipt reader depends on -- ``tail_counts``
+    means the same thing on a cold and a warm cache, so a green filed before
+    the cache and a green filed after it are comparable.
+    """
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    seen = _stub_collection(monkeypatch)
+
+    assert tail_gate() == 0
+    receipt = tail_gate.receipt()
+    assert receipt["tail_counts"] == 86
+    assert len(seen) == 1
+
+    again = changed_tests.count_tail_tests(
+        repo, receipt["selection"], tree=receipt["tree"]
+    )
+    assert again == receipt["tail_counts"]
+    assert len(seen) == 1, "the remembered count collected again"
+
+
 def test_the_tail_reason_names_each_of_its_four_doors():
     """All four, unit-level: three of them are unreachable from ``main`` here.
 
