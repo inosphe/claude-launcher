@@ -353,7 +353,8 @@ CHILD_MARK_DELAY = 1.2
 #: not fire while a live child is still on its way to the marker. Measured
 #: over 20 runs at load 29-30 (claunch-cc1j6): the gap between the marker
 #: and ``.up`` minus the delay had a median of 0.020 s and a maximum of
-#: 0.102 s, so this is about three times the maximum.
+#: 0.102 s, so this is about three times the maximum. A busier window is
+#: the next place to re-measure if this ever fires on a loaded machine.
 MARK_MARGIN = 0.3
 
 _LEADER = r"""
@@ -433,7 +434,7 @@ def test_a_child_of_the_tab_shell_dies_with_it_unless_detached(home, tmp_path):
         # 2.5 s. Poll 20 ms; the cap is 10 s and reaching it fails rather
         # than falling through, or a child that never started would read as
         # a passing test.
-        due = (float(attached_up.read_text()) + CHILD_MARK_DELAY
+        due = (float(attached_up.read_text().strip()) + CHILD_MARK_DELAY
                + MARK_MARGIN)
         deadline = time.monotonic() + 10.0
         while (time.monotonic() < deadline
@@ -444,8 +445,8 @@ def test_a_child_of_the_tab_shell_dies_with_it_unless_detached(home, tmp_path):
             f"death; it writes one {CHILD_MARK_DELAY} s after its .up file"
         )
         assert time.monotonic() >= due, (
-            "the attached child's marker was due before the wait ended; the "
-            "10 s cap expired first"
+            "the 10 s cap expired before the attached child's marker was "
+            "due; the children did not start in time"
         )
     finally:
         pty.close()
