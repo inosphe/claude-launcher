@@ -345,6 +345,13 @@ def test_attach_bridge_roundtrip_and_detach(home, tmp_path, monkeypatch):
     original_quiet = session_mod.Session.await_keyboard_quiet
 
     async def spy_quiet(self, **kwargs):
+        # The keystroke that makes the keyboard busy is noted here, in the
+        # same synchronous stretch as the call's first ``keyboard_busy()``
+        # question. Noted outside instead, the two would race the event loop:
+        # a scheduling delay longer than the guard would leave the keyboard
+        # already quiet and the wait zero, and this test would fail
+        # intermittently under load.
+        self.note_human_input(at_terminal=True)
         started = time.monotonic()
         try:
             return await original_quiet(self, **kwargs)
@@ -404,20 +411,19 @@ def test_attach_bridge_roundtrip_and_detach(home, tmp_path, monkeypatch):
 
             # detach must leave the session running and responsive
             assert not session.exited
-            # A keystroke was forwarded at this terminal a moment ago (the
-            # attach path notes every one), which is the state send_keys holds
-            # for. Note one again so the hold is certain instead of hinging on
-            # how long the echo and the detach took; no ``data``, so this sets
-            # the recency only and opens no draft.
-            session.note_human_input(at_terminal=True)
+            # The attach forwarded a keystroke here and the spy notes one for
+            # the call it spies on, which is the state send_keys holds for.
             await session.send_keys(["again", "Enter"])
-            assert [kw.get("terminal_only") for kw, _ in waits] == [True], waits
+            assert len(waits) == 1, waits  # said apart from the next line so a
+            # failure reading [] (no wait at all) differs from two calls
+            kwargs, elapsed = waits[0]
+            assert kwargs.get("terminal_only") is True, waits
             # A loop that only sleeps while keyboard_busy() is true returns in
             # at least one guard; shorter means the wait was skipped. The upper
             # bound only says the guard was the shortened one, so it is drawn
             # well below the production value (5.0) rather than tightly around
             # this one: a loaded host stretches each 0.2 s poll.
-            assert guard - 0.05 <= waits[0][1] < 3.0, waits
+            assert guard - 0.05 <= elapsed < 3.0, waits
             assert session.keyboard_busy(terminal_only=True) is False
             await _wait_screen(session, "echo:again")
         finally:
