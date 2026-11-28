@@ -1551,6 +1551,32 @@ def test_policy_merge_validation():
     )
 
 
+def test_the_duration_bound_holds_by_default_and_a_test_can_lower_it(monkeypatch):
+    """The 1 s floor is production's, and only a test's run may pass under it.
+
+    The bound used to sit in ``_num``'s default arguments, bound once at
+    import, so no test could stand aside from it -- the meshes whose poll
+    intervals a test drives were stuck at 1 s of real waiting
+    (claunch-0e9rb). It is read at call time now; this pins both halves: the
+    default still refuses 0.5, and a monkeypatched ``MIN_SECS`` accepts it.
+    """
+    from claude_launcher.daemon import mesh_policy
+
+    base = mesh_policy.default_policy()
+    assert mesh_policy.MIN_SECS == 1.0 and mesh_policy.MAX_SECS == 86400.0
+    with pytest.raises(mesh_policy.PolicyError, match="out of range"):
+        mesh_policy.merge_policy(base, {"task_poll": {"interval": 0.5}})
+
+    monkeypatch.setattr(mesh_policy, "MIN_SECS", 0.05)
+    merged = mesh_policy.merge_policy(base, {"task_poll": {"interval": 0.5}})
+    assert merged["task_poll"]["interval"] == 0.5
+    # The explicit lower bounds ("0 disables") are not the default one.
+    assert mesh_policy.merge_policy(
+        base, {"stall_warn": {"warn_secs": 0}})["stall_warn"]["warn_secs"] == 0.0
+    with pytest.raises(mesh_policy.PolicyError, match="out of range"):
+        mesh_policy.merge_policy(base, {"task_poll": {"interval": 0.01}})
+
+
 def test_policy_set_and_persist(home, tmp_path):
     async def run():
         mgr = _manager()
@@ -1570,10 +1596,29 @@ def test_policy_set_and_persist(home, tmp_path):
     asyncio.run(run())
 
 
-def test_policy_engine_polls_warns_and_chases(home, tmp_path):
+def test_policy_engine_polls_warns_and_chases(home, tmp_path, monkeypatch):
     """The three policies on one pair of sessions: a task-poll to the idle
     worker, a stall warning to the leader, then the heartbeat -- which an fyi
     never arms and an unanswered ask does."""
+    # The policy engine runs on the intervals injected below, and the product
+    # floors a policy duration at 1 s (mesh_policy.MIN_SECS). This test is
+    # not about the floor, so it lowers it for its own run and drives the
+    # engine at 0.2 s: what it pins is that a poll, a stall warning and a
+    # heartbeat arrive, not how long the engine waits between looks
+    # (claunch-0e9rb). Production keeps 1 s.
+    from claude_launcher.daemon import mesh_policy as policy_mod
+
+    monkeypatch.setattr(policy_mod, "MIN_SECS", 0.05)
+    # The delivery worker that runs the policy tick wakes on an append or on
+    # its poll timeout, and that timeout turns a 0.2 s interval into up to a
+    # second of wall. It is read from the module on every pass, so it can be
+    # lowered for this run; production keeps 1 s (_POLL).
+    monkeypatch.setattr(mesh_mod, "_POLL", 0.05)
+    # Each delivered block waits PASTE_ENTER_DELAY (0.15 s) before its
+    # submitting Enter; eight deliveries is over a second that measures the
+    # product's pacing, not the policy engine.
+    monkeypatch.setattr(session_mod, "PASTE_ENTER_DELAY", 0.0)
+    tick = 0.2
     _register_py_harness()
 
     async def run():
@@ -1591,8 +1636,8 @@ def test_policy_engine_polls_warns_and_chases(home, tmp_path):
         mm.set_policy(
             "tp",
             {
-                "task_poll": {"enabled": True, "interval": 1},
-                "stall_warn": {"enabled": True, "warn_secs": 1},
+                "task_poll": {"enabled": True, "interval": tick},
+                "stall_warn": {"enabled": True, "warn_secs": tick},
             },
         )
         mm.start()
@@ -1621,7 +1666,7 @@ def test_policy_engine_polls_warns_and_chases(home, tmp_path):
             {
                 "task_poll": {"enabled": False},
                 "stall_warn": {"enabled": False},
-                "heartbeat": {"enabled": True, "interval": 1},
+                "heartbeat": {"enabled": True, "interval": tick},
                 "backpressure": {"min_gap": 0},
             },
         )
@@ -1629,7 +1674,10 @@ def test_policy_engine_polls_warns_and_chases(home, tmp_path):
         # member owing nothing
         await mm.send("tp", "leader", "worker_b", "status update", type="fyi")
         await _wait_screen(b, "status update")
-        await asyncio.sleep(3)
+        # Three injected heartbeat intervals: a heartbeat would have fired by
+        # now if the fyi had armed one, which is the whole claim
+        # (claunch-0e9rb).
+        await asyncio.sleep(3 * tick)
         assert "kind: heartbeat" not in _screen_text(b)
 
         await mm.send("tp", "leader", "worker_b", "please reply")
