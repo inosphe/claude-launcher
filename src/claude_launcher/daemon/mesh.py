@@ -5487,6 +5487,10 @@ class MeshManager:
         exactly that text. Addressing is re-derived with
         :meth:`Mesh.addressed_to`, the same door delivery and ``pending`` use,
         so an edge cut after the fact is honoured here too.
+
+        An ack the delivery strategy records as a receipt instead of typing in
+        is left out (see :meth:`_would_be_a_receipt`): such a message never
+        started a turn, so it must not end a wait either.
         """
         if not session or not since:
             return []
@@ -5494,19 +5498,48 @@ class MeshManager:
         for row in self.meshes_for_session(session):
             mesh = self._meshes.get(row["mesh"])
             handle = str(row.get("handle") or "")
+            role = str(row.get("role") or "")
             if mesh is None or not handle:
                 continue
             for msg in mesh.messages[-self.WAKE_HISTORY_SCAN:]:
                 ts = str(msg.get("ts") or "")
                 if ts < since or not mesh.addressed_to(msg, handle):
                     continue
+                kind = msg_type_for(msg, handle)
+                if self._would_be_a_receipt(mesh, kind, role):
+                    continue
                 key = str(msg.get("id") or "")
                 if not key:
                     continue
                 found[key] = (ts, {"id": msg.get("id"), "from": msg.get("from"),
-                                   "type": msg_type_for(msg, handle),
+                                   "type": kind,
                                    "body": recipient_body(msg, handle)})
         return [msg for _ts, msg in sorted(found.values(), key=lambda row: row[0])]
+
+    @staticmethod
+    def _would_be_a_receipt(mesh: Mesh, kind: str, role: str) -> bool:
+        """Whether a delivery holding only this message would be recorded as a
+        receipt instead of typed into the terminal (claunch-gbja0).
+
+        :meth:`_record_acks_as_receipt` decides per BLOCK and the receipt row
+        it writes keeps a count and the senders, not the message ids -- so the
+        record cannot say which ack was absorbed and a block cannot be rebuilt
+        from it. This is the per-message approximation of that answer.
+
+        It errs on the quiet side. An ack that rode in a mixed block (an ack
+        and a say addressed together) is typed in whole, and a delivery on it
+        wakes the wait today; this rule still leaves that ack out of the entry
+        lookup. The opposite error -- waking on something that was never typed
+        in -- is what the rule removes, and that is the one that costs a turn.
+        """
+        kind = str(kind or "").strip().lower()
+        if kind not in delivery_strategy.RECEIPT_TYPES:
+            return False
+        try:
+            res = delivery_strategy.resolve_mesh(mesh.policy, [kind], role)
+        except Exception:  # noqa: BLE001 - a broken policy delivers as before
+            return False
+        return res.applied == "receipt"
 
     def history_annotated(self, name: str, limit: int = 50) -> List[dict]:
         """:meth:`history`, with every message told where it got to.

@@ -475,6 +475,27 @@ def _build_session_manager(cfg: dict) -> SessionManager:
     )
 
 
+def _wire_cflow2_hooks(mesh_manager, cflow2_clock) -> None:
+    """Connect the cflow v2 engine to the mesh's deliveries and its record.
+
+    Two directions, both silent when they go missing -- the run simply never
+    wakes and nothing logs:
+
+    * a mesh block typed into a driver may end its ``wait.wake`` wait
+      (claunch-az237.16), through ``delivered_hooks``;
+    * a wait entered after its answer arrived reads the message record back
+      (claunch-gbja0), through :data:`claude_launcher.cflow2.runtime.
+      WAKE_HISTORY_FN`.
+
+    Kept in one function so a test can see both wired; ``_serve`` calls it
+    where the v2 clock starts.
+    """
+    from ..cflow2 import runtime as cflow2_runtime
+
+    mesh_manager.delivered_hooks.append(cflow2_clock.mesh_delivered)
+    cflow2_runtime.WAKE_HISTORY_FN = mesh_manager.wake_history
+
+
 async def _serve(
     host: str, port: int, cfg: dict, bound: Optional[dict] = None,
     plan: Optional[dict] = None,
@@ -828,15 +849,7 @@ async def _serve(
         # A failed record's resource-table entries go when a person settles it
         # (docs/cflow-v2.md 2.17.2).
         manager.settle_hooks.append(cflow2_clock.session_settled)
-        # A mesh block typed into a driver may end its wait.wake wait
-        # (claunch-az237.16).
-        mesh_manager.delivered_hooks.append(cflow2_clock.mesh_delivered)
-        # A wait entered after its answer arrived still wakes on it
-        # (claunch-gbja0): the entry reads the message record instead of the
-        # daemon keeping unmatched deliveries as state.
-        from ..cflow2 import runtime as cflow2_runtime
-
-        cflow2_runtime.WAKE_HISTORY_FN = mesh_manager.wake_history
+        _wire_cflow2_hooks(mesh_manager, cflow2_clock)
     app["cflow2_clock"] = cflow2_clock
     # The gates already waiting on a person when the registry came in are
     # recorded once (claunch-6vq2m.1); a registry that has done so skips it.

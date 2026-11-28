@@ -17,6 +17,7 @@ a ``push`` trigger does, so a ``leave`` trigger can fire only on a timeout.
 from __future__ import annotations
 
 import textwrap
+from datetime import datetime
 
 import pytest
 
@@ -329,6 +330,103 @@ def test_with_no_record_to_read_the_entry_changes_nothing(tmp_path, monkeypatch)
     f = Flow(tmp_path)
     assert not f.events("wait_woken")
     assert f.tick(T0).get("waits")
+
+
+#: A stamp before ``r.now`` by more than the cap: ``T0`` is 1,000,000 s, so
+#: the epoch itself is ~11 days earlier. The fake record has a row right after
+#: it, which is what the run must not wake on.
+LONG_IDLE = "1970-01-01T00:00:00+00:00"
+
+
+def test_a_run_idle_past_the_cap_does_not_read_back_old_notices(tmp_path, monkeypatch):
+    """``WAKE_ENTRY_MAX_AGE`` (3600 s, s7435's review): a run whose last change
+    is older than that looks from *now*, so a notice it sat through does not
+    wake it -- and the lookup stays bounded however long it idled."""
+    history = _recorder([{"id": "old", "from": "s29", "type": "say",
+                          "body": "landing: rebase abc",
+                          "ts": "1970-01-01T00:00:01+00:00"}])
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    kw = {"cwd": str(tmp_path), "scope": "w"}
+    runtime.start(_compile(TASK_THEN_WAIT), caps={}, now=T0, **kw)
+    st = RunStore(**kw)
+    with st.lock():
+        state = st.load_state()
+        state["updated"] = LONG_IDLE
+        st.commit(state, [])
+    runtime.report("ask", "ok", {}, now=T0 + 1, **kw)   # the wait is entered here
+    _session, since = history.calls[-1]
+    assert since != LONG_IDLE, "the cap moved the window off the idle run's stamp"
+    assert datetime.fromisoformat(since).timestamp() > T0 + 1
+    assert runtime.WAKE_ENTRY_MAX_AGE == 3600.0
+    assert not [e for e in st.journal() if e.get("event") == "wait_woken"]
+
+
+#: The two messages the boundary with claunch-az237.27 turns on (s7435): a
+#: typed signal from a sender the wait does not name, and the owner's word
+#: with no signal at all.
+BOUNDARY_MESSAGES = [
+    {"id": "sig", "from": "s7435", "type": "fyi",
+     "body": "landing: rebase abc1234"},
+    {"id": "own", "from": "s29", "type": "fyi", "body": "hello"},
+]
+
+#: ``TASK_THEN_WAIT`` with both arms of the predicate a delivery uses: the
+#: landing owner's hand and the say/ask types.
+TASK_THEN_WAKE = """
+nodes:
+  ask: {prompt: P}
+  done: {prompt: D}
+body:
+  - seq:
+      - ask
+      - id: watch
+        wait:
+          probe: 'check'
+          poll: 60
+          seconds: 600
+          wake: {from: [landing-owner], types: [say, ask]}
+        on:
+          woken: [done]
+          timeout: []
+"""
+
+
+@pytest.mark.parametrize("msg", BOUNDARY_MESSAGES)
+def test_the_entry_lookup_accepts_what_a_delivery_accepts(tmp_path, monkeypatch, msg):
+    """The entry lookup and a delivery go through ``wake_matches``, so a change
+    to that predicate moves both (s7435 on claunch-az237.27).
+
+    Today the predicate is three arms in an OR: the type, the typed signal, and
+    the sender. A stranger's ``landing: rebase`` therefore carries on the
+    signal arm, and the owner's wordless ``fyi`` carries on the sender arm.
+    az237.27 narrows the signal arm to senders the wait names; this test asks
+    only that the two paths agree, so it holds on either side of that landing
+    and names the arm each message rides -- the signal, or the sender.
+    """
+    entry = {"cwd": str(tmp_path / "entry"), "scope": "w"}
+    runtime.start(_compile(TASK_THEN_WAKE), caps={}, now=T0, **entry)
+    store = RunStore(**entry)
+    with store.lock():                          # the last routed landing request
+        state = store.load_state()
+        state["landing_request"] = {"owner": "s29", "tip": "abc"}
+        store.commit(state, [])
+    history = _recorder([dict(msg, ts=FUTURE)])
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    runtime.report("ask", "ok", {}, now=T0 + 1, **entry)   # the wait is entered
+    entry_woke = bool([e for e in store.journal() if e.get("event") == "wait_woken"])
+
+    delivery = Flow(tmp_path / "delivery")
+    delivery.owner("s29")
+    delivery.tick(T0)
+    delivered = bool(runtime.mesh_wake([msg], T0 + 30, **delivery.kw))
+
+    assert entry_woke == delivered
+    if msg["id"] == "sig":
+        assert runtime.wake_signal(msg) == "rebase", "carried by the signal arm"
+        assert msg["from"] != "s29", "a stranger's hand: the sender arm misses"
+    else:
+        assert runtime.wake_signal(msg) is None, "no signal to ride"
+        assert delivered, "the owner's word is what carries it"
 
 
 # --------------------------------------------------------------------------- #

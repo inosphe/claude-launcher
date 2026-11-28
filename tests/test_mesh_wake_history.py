@@ -90,3 +90,41 @@ def test_a_sectioned_batch_gives_the_session_its_own_text(home, tmp_path):
             await mgr.shutdown_all()
 
     asyncio.run(run())
+
+
+def test_an_ack_a_receipt_would_absorb_is_left_out_of_the_record(home, tmp_path):
+    """An ack the mesh records instead of typing in never started a turn, so it
+    must not end a wait either (claunch-gbja0).
+
+    The rule is per message and errs on the quiet side: an ack that rode in a
+    mixed block is typed in whole and a delivery on it does wake today, and
+    this still leaves it out of the entry lookup. Its senders are accepted by
+    ``wake_matches`` on the ``from`` arm alone, so without the rule an ack from
+    the landing owner would wake the wait at entry -- something a delivery
+    could never do.
+    """
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        mm.create("m")
+        for name in ("s7001", "s7002"):
+            mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+        try:
+            for name in ("s7001", "s7002"):
+                await mm.join("m", name)
+            since = _iso(-1)
+            await mm.send("m", "s7002", "s7001", "ack", type="ack")
+            await mm.send("m", "s7002", "s7001", "hello", type="say")
+            # The default mesh delivery types every block in, the ack included.
+            assert [r["type"] for r in mm.wake_history("s7001", since)] == ["ack", "say"]
+            mm.set_policy(
+                "m", {"delivery": {"strategies": {"ack": {"mode": "receipt"}}}})
+            # With receipts on, the ack is recorded rather than typed: it is no
+            # longer something the entry may wake on. The say is untouched.
+            assert [r["type"] for r in mm.wake_history("s7001", since)] == ["say"]
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
