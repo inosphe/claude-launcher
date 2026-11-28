@@ -659,6 +659,27 @@ collections:
     lifecycle:
       drop: settled
       inherit: true
+  # 이 회차가 같은 브랜치에 실은 주 이슈 밖의 일감(claunch-az237.28). 기록하는
+  # 자리는 일감을 실제로 구현한 `item` 절차이고(그 패스의 commit 보고 `issues`),
+  # 읽는 자리는 peer-review 질문과 `PR SUBMITTED` 마커 브리프다. 전에는 루프
+  # `items-pass`의 값이 그 자리였는데, 배치는 `item-intake`를 지나지 않고도
+  # work 한 패스에 실릴 수 있어(런 20261126-054729-7ad08a의 둘째 일감) 그 값이
+  # 빈 목록으로 남았다. 회차 경계는 회차 본문 첫머리의 `batch-clear` 노드가
+  # 만든다 — 노드에 들어갈 때의 `items('batch')` 스냅샷을 돌며 key로 지운다.
+  # `lifecycle.reset_at`을 쓰지 않는 이유: 이 컬렉션은
+  # `include: [improv-worker-v2]`로 callee 정의(improv-work/design/
+  # investigation-v2)에도 따라가는데, 그 차트에는 그 노드가 없어
+  # `claunch cflow2 check`가 unknown-collection 오류를 낸다(실측: 표적 실행
+  # `test_the_callees_are_procedures_that_check_clean` 3건 빨강). 앞 회차
+  # 목록이 새지 않는 것(claunch-0adj8)은 그대로다.
+  batch:
+    kind: queue
+    key: issue
+    item: {issue: str}
+    access:
+      push: [driver]
+      set: [driver]
+      remove: [driver]
 
 input_constraints:
   - assert: not ($inputs.force_pr and $inputs.force_no_pr)
@@ -2224,9 +2245,11 @@ nodes:
 
       ── 실린 이슈 ──
       주 이슈: ${data.claim.issue}
-      함께 실린 이슈: ${result['items-pass'].value}
-      이 값은 `items-pass` 노드의 것이고 회차마다 완료된다. `[]`면 이 회차는
-      단일 일감이다 — 대상은 주 이슈 하나다. 항목의 `issue`가 이슈 id다.
+      함께 실린 이슈: ${col.batch}
+      이 값은 이 회차가 같은 브랜치에 실은 주 이슈 밖의 일감 목록이고, 회차
+      첫머리의 batch-clear가 비우므로 앞 회차 목록이 섞이지 않는다
+      (claunch-az237.28). `[]`면 이 회차는 단일 일감이다 — 대상은 주 이슈
+      하나다. 항목의 `issue`가 이슈 id이고, 목록의 순서가 실린 순서다.
       이 목록의 id를 그대로 쓴다. 보드 목록에서 고르지 않는다 — 같은 세션이
       다른 이슈(HOLD된 앞 회차 이슈 등)를 in_progress로 쥐고 있을 수 있다.
       주 이슈가 null이면(이슈 없이 가기로 한 회차, claim.how=none) 보드에
@@ -4073,6 +4096,15 @@ nodes:
       **큐에 일감이 남아 있으면 이 nudge는 보내지 않는다** — 일감마다
       보내면 상위 터미널에 일감 수만큼 타이핑된다. 배치의 nudge는
       integration-request의 하나다.
+
+      ── 보고의 `issues` — 이 패스가 함께 구현한 일감 ──
+      보고 값의 `issues`에 **이 `item` 패스가 주 이슈 밖에서 함께 구현한
+      이슈 id 목록**을 적는다. 주 이슈(`${data.claim.issue}`)는 빼고, 없으면
+      `[]`다. 큐의 다음 일감을 이 패스에서 함께 구현했거나 커밋이 그 일감의
+      목표를 달성했으면 그 id가 여기 들어간다. 이 값이 「함께 실린 이슈」의
+      유일한 기록이다(claunch-az237.28): 배치는 `item-intake`를 지나지 않고도
+      work 한 패스에 실릴 수 있고, 그때 루프 `items-pass`의 값은 비어 있었다.
+      적지 않으면 peer-review 질문이 이 회차를 단일 일감으로 읽는다.
     done_when: |
       커밋(워크트리 작업이면 --no-ff 머지까지, 단 워크트리 브랜치가 이미
       master에 포함된 은퇴 상태면 접기 없이 피처 브랜치가 인계 단위이고
@@ -4093,7 +4125,7 @@ nodes:
     triggers:
       - {do: checks, at: leave}
     returns:
-      ok: {commits: list, tip: str}
+      ok: {commits: list, tip: str, issues: "list?"}
     effects: [git.commit, "git.merge:worktree-branch", board.write, mesh.send]
 
   item-intake:
@@ -4751,18 +4783,20 @@ nodes:
         질문을 보낸 세션이 그 워커다. 심사 대상은 이 회차가 확정한 값이다:
           주 이슈: ${data.claim.issue}
           브랜치: ${result['branch-setup'].value.branch}
-          이 브랜치에 함께 실린 이슈: ${result['items-pass'].value}
+          이 브랜치에 함께 실린 이슈: ${col.batch}
           보고 쓰레드: ${data.review_thread.thread_id}
           작업 위치와 원래 보드: ${data.workspace_move}
         `worktree`가 있으면 리뷰어의 현재 디렉터리와 관계없이 `git -C <worktree>`로
         브랜치·tip을 확인하고 diff를 읽는다. 이슈 조회와 판정 기록은 `claunch beads
         --board-cwd <board_cwd>`로 한다. 경로에 접근할 수 없거나 브랜치·tip이
         일치하지 않으면 심사 범위를 추측하지 말고 abstain한다.
-        「함께 실린 이슈」는 같은 회차가 같은 브랜치에 배치로 더 실은 일감이다
-        (claunch-7r1qr, claunch-0adj8). `[]`면 이 회차는 단일 일감이다 — 심사 범위는
-        주 이슈 하나다. 비어 있지
-        않으면 **그 전부가 이번 심사 범위**다: 항목의 `issue`가 이슈 id, `n`이 배치
-        순번이다. 항목마다 그 커밋이 그 이슈의 목표를 달성했는지 따로 보고,
+        「함께 실린 이슈」는 같은 회차가 같은 브랜치에 배치로 더 실은 일감이고,
+        **주 이슈는 들어 있지 않다** — 주 이슈는 위 「주 이슈」 줄이 따로 적는다.
+        이 목록은 회차 첫 노드에서 비므로 앞 회차 목록이 섞이지 않는다
+        (claunch-7r1qr, claunch-0adj8, claunch-az237.28). `[]`면 이 회차는
+        단일 일감이다 — 심사 범위는 주 이슈 하나다. 비어 있지
+        않으면 **그 전부가 이번 심사 범위**다: 항목의 `issue`가 이슈 id이고,
+        목록의 순서가 실린 순서다. 항목마다 그 커밋이 그 이슈의 목표를 달성했는지 따로 보고,
         판정 코멘트도 이슈마다 남긴다(claunch-peer-review-batch-scope-x05sq).
         이 id들을 그대로 쓴다. 보드 목록에서 고르지 않는다(claunch-106mn).
         위 줄이 `${...}` 그대로 보이면 이슈 없는 회차이거나 값이 아직 없다 — 그때만
@@ -10098,6 +10132,25 @@ procedures:
         call: round-blocked-mark
         with: {blocked: false}
         bind: blocked_round
+      # 「함께 실린 이슈」의 회차 경계(claunch-az237.28, claunch-0adj8): 이 회차가
+      # 앞 회차의 목록을 읽지 않도록 컬렉션 `batch`를 비운다. 지우는 자리가 회차의
+      # 첫머리인 이유는 위 표시(blocked_round)와 같다 — 여기는 회차 본문의 첫
+      # 자리라 stack-only 회차도 지난다. `items('batch')`는 노드에 들어갈 때의
+      # 스냅샷이고, 레코드마다 그 key로 지운다.
+      - id: batch-clear
+        foreach:
+          in: "items('batch')"
+          as: carried
+          max: 10
+          do:
+            - id: batch-clear-one
+              # 트리 노드에는 combinator/control 키가 하나 필요해 cond로 감쌌다.
+              cond:
+                - if: "true"
+                  then: []
+                - else: []
+              do:
+                - remove: {in: batch, key: "$carried.issue"}
       # 회차 성격의 기본값(claunch-5h24e.1): 두 갈래 모두 처음에 coding으로 되돌리고,
       # full 회차의 round-kind가 덮어쓴다. stack-only·landing 회차는 이 값으로
       # 작업 회차다.
@@ -10548,6 +10601,39 @@ procedures:
                                     call: item
                                     force_target: true
                                     with: {verify: "$params.verify"}
+                                  # 이 패스가 주 이슈 밖에서 함께 실은 일감을 컬렉션 `batch`에
+                                  # 남긴다(claunch-az237.28). 기록의 출처가 여기인 이유: 일감이
+                                  # 브랜치에 실리는 것은 이 패스이고, 배치는 `item-intake`를
+                                  # 지나지 않고도 실릴 수 있다(런 20261126-054729-7ad08a에서 둘째
+                                  # 일감이 intake 없이 첫 패스에 구현됐고 그 회차의 `items-pass`
+                                  # 값이 `[]`였다). 레코드는 이슈 id 하나이고 주 이슈는 들지 않는다
+                                  # — 브리프가 「주 이슈」를 따로 적는다. 컬렉션은 회차 첫머리의
+                                  # batch-clear가 비므로 앞 회차 목록이 새지 않는다
+                                  # (claunch-0adj8). 이 노드는 루프 몸의 마지막이 아니므로
+                                  # `items`가 모으는 값(queue-next의 기록)은 그대로다.
+                                  - id: batch-record
+                                    cond:
+                                      - if: "$result['item'].value.issues != null"
+                                        then:
+                                          id: batch-record-each
+                                          foreach:
+                                            in: "$result['item'].value.issues"
+                                            as: carried
+                                            max: 10
+                                            do:
+                                              - id: batch-record-one
+                                                # 트리 노드는 combinator/control 키가
+                                                # 하나 있어야 해서 cond로 감쌌다. 레코드가
+                                                # 하나뿐인 갈래와 빈 갈래를 함께 둔다.
+                                                cond:
+                                                  - if: "true"
+                                                    then: []
+                                                  - else: []
+                                                do:
+                                                  - push:
+                                                      to: batch
+                                                      item: {issue: "$carried"}
+                                      - else: []
                                   - id: queue-next
                                     choose:
                                       # 판정 재료가 전부 보드에 있다. 배치 상한(10)은 여기서 센다.
@@ -10595,25 +10681,18 @@ procedures:
                                         drained:
                                           description: 큐가 비었거나 배치 상한·무관 일감으로 여기서 끊는다 — 배치 전체를 착지 절차로 넘긴다
                                           then: {break: items}
-                          # stack-only 회차(위임 전용)에는 items가 돌지 않는다. 그런데
-                          # `result` 표는 라벨마다 한 칸이고 회차 경계에서 비워지지 않으므로
-                          # (cflow2/runtime.py의 node_key·_complete), 이 자리가 `[]`로 끝나면
-                          # 칸에는 앞 회차의 목록이 그대로 남는다. 그래서 peer-review ask가
-                          # `result['items'].value`를 읽으면 stack-only 회차의 「함께 실린
-                          # 이슈」가 이번 브랜치의 것이 아닌 목록으로 렌더된다(claunch-0adj8 —
-                          # 엔진 probe로 확인: full 회차 뒤의 stack-only 회차에서 앞 회차
-                          # 목록이 그대로 보였다).
-                          #
-                          # 답은 items-pass 자신이 회차마다 완료되는 것이다: cond의 두 갈래가
-                          # 모두 값을 내면 그 노드의 칸은 회차 안에서만 뜻이 있다. ask는 그
-                          # 칸(`result['items-pass'].value`)을 읽는다. else는 빈 foreach라
-                          # 값이 `[]`다 — 빈 목록이 「단일 일감」의 표기라는 ask의 문구가
-                          # 그대로 선다.
-                          - else:
-                              foreach:
-                                in: "[]"
-                                as: carried
-                                do: []
+                          # 「함께 실린 이슈」의 값은 이 노드가 아니라 컬렉션 `batch`다
+                          # (claunch-az237.28): `item` 절차가 구현한 일감을 회차 안에서
+                          # 쌓고, 회차 첫머리의 batch-clear가 비운다. 그래서
+                          # `result` 표의 회차 경계 성질(라벨마다 한 칸이고 비워지지
+                          # 않는다 — cflow2/runtime.py의 node_key·_complete)에 기대지
+                          # 않는다. 이 cond는 이제 배치 루프를 여는 스위치 하나다:
+                          # full·rework 회차는 `items` 루프를, stack-only 회차와 이 회차의
+                          # 구현이 없는 경우는 빈 갈래를 지난다.
+                          # `items-pass`(과 `items` 루프)의 값은 이제 읽는 곳이 없다 —
+                          # 남겨 두되 계약으로 읽지 않는다. 예전에 이 자리를 `[]`로
+                          # 만들던 else의 빈 foreach도 그 계약과 함께 없앴다(claunch-0adj8).
+                          - else: []
                       # 시뮬레이션 게이트(claunch-qrh0a, qa-008521b4): simulation=required면
                       # 착지 절차 전에 미결이 0이어야 한다. 구현을 고쳐야 하면 sim-recheck가
                       # rework로 끝나고 아래 catch가 일감을 작업부터 다시 돌린다(full 회차만 —

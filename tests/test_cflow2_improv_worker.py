@@ -2657,21 +2657,29 @@ def test_landing_leader_ask_wires_an_unwired_root_leader(monkeypatch):
 # -- claunch-106mn: the peer-review question names the round's issue --------
 
 
+def _batch_collection():
+    """The ``batch`` declaration the definition carries (claunch-az237.28).
+
+    Copied from the canon by the tests that build their own chart, so the
+    scripts here and the definition cannot drift on the key. The round
+    boundary is an effect node in the canon (``batch-clear``), so the
+    declaration itself carries no ``lifecycle``.
+    """
+    spec = {"kind": "queue", "key": "issue", "item": {"issue": "str"},
+            "access": {"push": ["driver"], "set": ["driver"], "remove": ["driver"]}}
+    return {"batch": spec}
+
+
 def _peer_review_ask(tmp_path, issue, items=None, workspace_move=None):
     """The peer-review node as it is in the definition, after a stub
     branch-setup, with data.claim set to ``issue``; returns the rendered
     question.
 
-    ``items`` stands for the batch this round carried: ``items-pass`` reports
-    the issues ``item-intake`` added beyond the claim issue as
-    ``[{issue, n}, ...]`` and ``[]`` for a single-item round. A stub node with
-    that id reports the value, so the rendered reference reads exactly what the
-    real cond would have written. Left at None no such node runs, which is what
-    a round looks like whose items pass never ran.
-
-    The id is ``items-pass``, not ``items``: the loop under ``items`` runs only
-    in rounds where the items pass runs, so its slot keeps a prior round's list
-    into a ``stack-only`` round (claunch-0adj8). The cond completes every round.
+    ``items`` stands for the batch this round carried beyond the claim issue:
+    the rendered question reads the ``batch`` collection, so the test seeds it
+    with one ``push`` per record from a stub node's ``do:`` (the same effect
+    the real ``batch-record`` nodes run). ``[]`` is a single-item round and
+    None is a chart that never declares the collection at all.
     """
     import json
 
@@ -2683,15 +2691,16 @@ def _peer_review_ask(tmp_path, issue, items=None, workspace_move=None):
              "peer-review": doc["nodes"]["peer-review"],
              "after": {"prompt": "after"}}
     body = ["branch-setup", "peer-review", "after"]
-    if items is not None:
-        # No ``returns``: an undeclared schema accepts any value, which is how
-        # a loop's list of item records can be reported here.
-        nodes["items-pass"] = {"prompt": "items-pass"}
-        body = ["branch-setup", "items-pass", "peer-review", "after"]
     flow = {"cflow": 2, "name": "peer-review-ask",
             "data": {"claim": {"issue": issue, "how": "claimed" if issue else "no-issue-wait"},
                      "workspace_move": workspace_move},
             "nodes": nodes, "body": body}
+    if items is not None:
+        flow["collections"] = _batch_collection()
+        nodes["batch-seed"] = {"prompt": "batch-seed", "do": [
+            {"push": {"to": "batch", "item": {"issue": "'%s'" % rec["issue"]}}}
+            for rec in items]}
+        flow["body"] = ["branch-setup", "batch-seed", "peer-review", "after"]
     chart = frontend.compile_text(json.dumps(flow, ensure_ascii=False))
     kw = dict(cwd=str(tmp_path), scope="m")
     st = runtime.start(chart, caps={}, now=1.0, **kw)
@@ -2699,7 +2708,7 @@ def _peer_review_ask(tmp_path, issue, items=None, workspace_move=None):
                         {"branch": "s1-gist", "base": "master", "base_hash": "0" * 40,
                          "shared": False}, now=2.0, **kw)
     if items is not None:
-        st = runtime.report(st["tasks"][0]["instance"], "ok", items, now=3.0, **kw)
+        st = runtime.report(st["tasks"][0]["instance"], "ok", {}, now=3.0, **kw)
     [ask] = st["asks"]
     assert ask["label"] == "peer-review"
     return ask["prompt"]
@@ -2767,10 +2776,12 @@ def test_peer_review_question_calls_a_single_item_round_single(tmp_path, monkeyp
 
 
 def test_peer_review_question_says_how_to_read_an_unrendered_item_list(tmp_path, monkeypatch):
-    """When the items pass never ran the reference stays as written."""
+    """When the chart declares no ``batch`` collection the reference stays as
+    written, and the question's own fallback is what the reader follows
+    (claunch-az237.28: the column is a collection now, not a result slot)."""
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     prompt = _peer_review_ask(tmp_path, "claunch-zzz")
-    assert "${result['items-pass'].value}" in prompt
+    assert "${col.batch}" in prompt
 
 
 # -- claunch-0adj8: the slot the ask reads belongs to this round ------------
@@ -2794,29 +2805,54 @@ def _batch_step(doc, step_id):
     return found[0]
 
 
-def _items_pass_chart(doc):
+def _batch_column_chart(doc):
     """The real ``items-pass`` node from the canon, with its surroundings
-    stubbed, called twice: ``full`` (a batch of one) then ``stack-only``."""
+    stubbed, called twice: ``full`` (a batch of two) then ``stack-only``.
+
+    The round opens with a stub ``round-blocked-reset`` and the canon's real
+    ``batch-clear`` node, so the clearing of the column at a round boundary is
+    the definition's own, and the recording node is the real ``batch-record``
+    under the ``items`` loop."""
     import json
 
     from claude_launcher.cflow2 import frontend, runtime
 
     ip = _batch_step(doc, "items-pass")
+    [clear] = [s for s in doc["procedures"]["worker-round"]["body"]
+               if isinstance(s, dict) and s.get("id") == "batch-clear"]
 
-    def task_of(name, src):
+    def task_of(name, src, prompt=None):
         keeps = ("title", "returns", "effects")
-        return {**{k: v for k, v in src.items() if k in keeps}, "prompt": name}
+        return {**{k: v for k, v in src.items() if k in keeps},
+                "prompt": name if prompt is None else prompt}
 
     flow = {
-        "cflow": 2, "name": "items-pass-rounds",
+        "cflow": 2, "name": "batch-column",
+        "collections": _batch_collection(),
+        "data": {"claim": {"issue": "CLAIM-0", "how": "claimed"}},
         "nodes": {"item-intake": task_of("item-intake", doc["nodes"]["item-intake"]),
-                  "peer-review": task_of("peer-review", doc["nodes"]["peer-review"])},
+                  # the brief's own line, so the rendered text is measured through
+                  # the engine rather than only the collection's contents
+                  "peer-review": task_of("peer-review", doc["nodes"]["peer-review"],
+                                         prompt="이 브랜치에 함께 실린 이슈: ${col.batch}"),
+                  # The item pass's report: the issues the pass carried beyond
+                  # the claim issue (the canon asks for exactly this in
+                  # ``commit``).
+                  "item-task": {"prompt": "item",
+                                "returns": {"ok": {"issues": "list?"}}}},
         "procedures": {
             "item": {"params": {"verify": {"type": "str", "default": ""}},
-                     "returns": {"ok": {}}, "body": [{"return": "ok", "value": {}}]},
+                     "body": ["item-task"]},
+            "round-blocked-mark": {
+                "params": {"blocked": {"type": "bool", "default": False}},
+                "returns": {"ok": {"blocked": "bool"}},
+                "body": [{"return": "ok", "value": {"blocked": False}}]},
             "worker-round": {"params": {"mode": {"type": "str", "default": "full"},
                                         "verify": {"type": "str", "default": ""}},
-                             "body": [ip, "peer-review"]},
+                             "body": [{"id": "round-blocked-reset",
+                                       "call": "round-blocked-mark",
+                                       "with": {"blocked": False}},
+                                      clear, ip, "peer-review"]},
         },
         "body": [{"id": "round-one", "call": "worker-round", "with": {"mode": "full"}},
                  {"id": "round-two", "call": "worker-round", "with": {"mode": "stack-only"}}],
@@ -2824,21 +2860,19 @@ def _items_pass_chart(doc):
     return frontend.compile_text(json.dumps(flow, ensure_ascii=False)), runtime
 
 
-def test_the_item_list_the_ask_reads_does_not_survive_into_a_stack_only_round(
-        tmp_path, monkeypatch):
-    """claunch-0adj8. ``result`` is one run-wide table keyed by node label
-    (``runtime.node_key``) and a round boundary does not clear it, so a slot
-    written only in the rounds where the items loop ran keeps its old value.
-    Measured with this exact chart: ``result['items']`` still held round one's
-    ``BATCH-1`` while round two was open, and the ask printed it under 「이
-    브랜치에 함께 실린 이슈」. ``items-pass`` completes every round, so its slot
-    is the one that says what this round carried."""
+def test_the_batch_column_records_what_the_item_pass_carried(tmp_path, monkeypatch):
+    """claunch-az237.28. ``items-pass``'s own value is empty in a batch round
+    whose extra issue never went through ``item-intake`` (run
+    20261126-054729-7ad08a: the second issue was implemented inside the first
+    ``item`` pass). The column the two briefs read is now the ``batch``
+    collection, written by the canonical ``batch-record`` node from the item
+    procedure's ``issues`` report — so it records what the pass actually
+    carried, not what the queue-next option chose."""
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    from claude_launcher.cflow2 import frontend
 
     doc = _tracked_yaml(V2)
-    chart, runtime = _items_pass_chart(doc)
-    kw = {"cwd": str(tmp_path), "scope": "ip"}
+    chart, runtime = _batch_column_chart(doc)
+    kw = {"cwd": str(tmp_path), "scope": "bc"}
     t = [1.0]
 
     def nxt():
@@ -2846,44 +2880,149 @@ def test_the_item_list_the_ask_reads_does_not_survive_into_a_stack_only_round(
         return t[0]
 
     st = runtime.start(chart, caps={}, **kw, now=nxt())
-    assert [c["label"].split("/")[-1] for c in st["choices"]] == ["queue-next"]
+    # iteration 1: the claim issue alone; nothing to record
+    st = runtime.report(st["tasks"][0]["instance"], "ok", {"issues": []}, **kw, now=nxt())
+    assert st["collections"]["batch"]["items"] == []
     [ch] = st["choices"]
     st = runtime.select(ch["instance"], "next", reason="a second issue is queued",
                         **kw, now=nxt())
     st = runtime.report(st["tasks"][0]["instance"], "ok",
-                        {"issue": "BATCH-1", "n": 1}, **kw, now=nxt())
+                        {"issue": "BATCH-1", "n": 2}, **kw, now=nxt())
+    # iteration 2: this pass carried BATCH-1 beside the claim issue
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issues": ["BATCH-1"]}, **kw, now=nxt())
+    [rec] = st["collections"]["batch"]["items"]
+    assert rec["issue"] == "BATCH-1"
+
     [ch] = st["choices"]
     st = runtime.select(ch["instance"], "drained", reason="queue empty", **kw, now=nxt())
-
-    assert [x["label"].split("/")[-1] for x in st["tasks"]] == ["peer-review"]
-    round_one = st["result"]["items-pass"]["value"]
-    assert round_one == [{"issue": "BATCH-1", "n": 1}]
-
-    st = runtime.report(st["tasks"][0]["instance"], "ok", {"decision": "pass"},
-                        **kw, now=nxt())
-    assert [x["label"].split("/")[-1] for x in st["tasks"]] == ["peer-review"]
-
-    # The defect: the loop's own slot is not round-local.
-    assert st["result"]["items"]["value"] == [{"issue": "BATCH-1", "n": 1}]
-    # The reference the ask reads is.
-    assert st["result"]["items-pass"]["value"] == []
+    [standing] = st["tasks"]
+    assert standing["label"].rsplit("/", 1)[-1] == "peer-review"
+    assert '"issue": "BATCH-1"' in standing["prompt"]
+    # the column is the issues carried *beyond* the claim issue: the claim
+    # issue is printed by its own line, never as a record of the list
+    assert '"issue": "CLAIM-0"' not in standing["prompt"]
 
 
-def test_items_pass_completes_in_a_stack_only_round_with_an_empty_list():
-    """The reason ``items-pass`` can carry the reference: its ``else`` arm is a
-    real node that reports ``[]``, so the cond finishes in every round instead
-    of skipping and leaving the slot untouched."""
-    from claude_launcher.cflow2 import frontend
+def test_the_batch_column_is_empty_again_in_the_next_round(tmp_path, monkeypatch):
+    """The other half of claunch-0adj8: the column is run state that outlives a
+    round unless something clears it. ``lifecycle.reset_at`` names the round's
+    first node, so a ``stack-only`` round prints ``[]`` — a single-item round —
+    instead of the list the previous round carried."""
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
 
     doc = _tracked_yaml(V2)
-    ip = _batch_step(doc, "items-pass")
-    arms = ip["cond"]
-    assert "if" in arms[0] and "then" in arms[0]
-    assert list(arms[1]) == ["else"]
-    empty = arms[1]["else"]
-    assert "foreach" in empty, empty
-    assert empty["foreach"]["in"] == "[]"
-    assert empty["foreach"]["do"] == []
+    chart, runtime = _batch_column_chart(doc)
+    kw = {"cwd": str(tmp_path), "scope": "bc2"}
+    t = [1.0]
+
+    def nxt():
+        t[0] += 1
+        return t[0]
+
+    st = runtime.start(chart, caps={}, **kw, now=nxt())
+    st = runtime.report(st["tasks"][0]["instance"], "ok", {"issues": []}, **kw, now=nxt())
+    [ch] = st["choices"]
+    st = runtime.select(ch["instance"], "next", reason="a second issue is queued",
+                        **kw, now=nxt())
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issue": "BATCH-1", "n": 2}, **kw, now=nxt())
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issues": ["BATCH-1"]}, **kw, now=nxt())
+    assert [r["issue"] for r in st["collections"]["batch"]["items"]] == ["BATCH-1"]
+    [ch] = st["choices"]
+    st = runtime.select(ch["instance"], "drained", reason="queue empty", **kw, now=nxt())
+    st = runtime.report(st["tasks"][0]["instance"], "ok", {"decision": "pass"},
+                        **kw, now=nxt())
+
+    # round two is stack-only: the batch loop does not run, and the column was
+    # cleared at the round's first node
+    assert st["collections"]["batch"]["items"] == []
+    [standing] = st["tasks"]
+    assert standing["label"].rsplit("/", 1)[-1] == "peer-review"
+    assert "BATCH-1" not in standing["prompt"]
+    assert "${col.batch}" not in standing["prompt"]
+    assert standing["prompt"].rstrip().endswith("[]")
+
+
+def test_the_batch_column_wiring_in_the_canon():
+    """The definition-side contract: one writer (the item procedure's report),
+    one reader pair, and a collection that is cleared at the round's first
+    node. Static, so a later edit cannot quietly re-point a brief at a value
+    nobody records."""
+    text = V2.read_text(encoding="utf-8")
+    doc = _tracked_yaml(V2)
+
+    spec = doc["collections"]["batch"]
+    assert spec["kind"] == "queue" and spec["key"] == "issue"
+    assert spec["item"] == {"issue": "str"}
+    assert "lifecycle" not in spec
+
+    # the round boundary is the canon's own node, right after the round's first
+    # one: a `do:` entry takes collection ops only, so the clear is a node
+    body = doc["procedures"]["worker-round"]["body"]
+    ids = [s.get("id") if isinstance(s, dict) else s for s in body]
+    assert ids.index("batch-clear") == ids.index("round-blocked-reset") + 1, ids
+    [clear] = [s for s in body if isinstance(s, dict) and s.get("id") == "batch-clear"]
+    sweep = clear["foreach"]
+    assert sweep["in"] == "items('batch')" and sweep["as"] == "carried"
+    assert sweep["do"][0]["do"][0]["remove"] == {"in": "batch", "key": "$carried.issue"}
+
+    # the item procedure reports the extras; nothing else judges them
+    assert doc["nodes"]["commit"]["returns"]["ok"]["issues"] == "list?"
+
+    loop = _batch_step(doc, "items-pass")["cond"][0]["then"]["loop"]
+    ids = [s.get("id") if isinstance(s, dict) else s for s in loop["do"]]
+    assert ids.index("batch-record") == ids.index("item") + 1, ids
+    record = next(s for s in loop["do"] if isinstance(s, dict) and s.get("id") == "batch-record")
+    foreach = record["cond"][0]["then"]["foreach"]
+    assert foreach["in"] == "$result['item'].value.issues"
+    push = foreach["do"][0]["do"][0]["push"]
+    assert push["to"] == "batch" and push["item"] == {"issue": "$carried"}
+
+    # the old column is gone from every reader, and the pass is only a switch
+    assert "result['items-pass'].value" not in text
+    assert text.count("${col.batch}") == 2
+    assert _batch_step(doc, "items-pass")["cond"][1] == {"else": []}
+
+
+def test_a_failed_item_pass_records_nothing(tmp_path, monkeypatch):
+    """``batch-record`` reads ``$result['item'].value.issues`` — the run-wide
+    result table keyed by node label, not a ``$prev`` binding. A pass whose
+    outcome is not ``ok`` stops the loop body's seq before that node, so the
+    failed pass records nothing and the previous pass's list is not pushed a
+    second time."""
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+
+    doc = _tracked_yaml(V2)
+    chart, runtime = _batch_column_chart(doc)
+    kw = {"cwd": str(tmp_path), "scope": "bf"}
+    t = [1.0]
+
+    def nxt():
+        t[0] += 1
+        return t[0]
+
+    st = runtime.start(chart, caps={}, **kw, now=nxt())
+    st = runtime.report(st["tasks"][0]["instance"], "ok", {"issues": []}, **kw, now=nxt())
+    [ch] = st["choices"]
+    st = runtime.select(ch["instance"], "next", reason="a second issue is queued",
+                        **kw, now=nxt())
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issue": "BATCH-1", "n": 2}, **kw, now=nxt())
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issues": ["BATCH-1"]}, **kw, now=nxt())
+    [ch] = st["choices"]
+    st = runtime.select(ch["instance"], "next", reason="a third issue is queued",
+                        **kw, now=nxt())
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issue": "BATCH-2", "n": 3}, **kw, now=nxt())
+    assert [r["issue"] for r in st["collections"]["batch"]["items"]] == ["BATCH-1"]
+
+    # the next pass fails: nothing is recorded for it
+    st = runtime.report(st["tasks"][0]["instance"], "fail",
+                        {"reason": "the work did not land"}, **kw, now=nxt())
+    assert [r["issue"] for r in st["collections"]["batch"]["items"]] == ["BATCH-1"]
 
 
 
