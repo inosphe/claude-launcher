@@ -75,8 +75,8 @@ def _module_files():
 
 
 #: Both scans below read the same files. One walk fills both offender lists
-#: and each test reads its own half: parsing and walking every module twice
-#: was 7.1 s of a 787-file tree (claunch-cc1j6).
+#: and each test reads its own half: run twice, every one of the 518 modules
+#: under ``src/claude_launcher`` was parsed and walked twice (claunch-cc1j6).
 _SCAN: dict = {}
 
 
