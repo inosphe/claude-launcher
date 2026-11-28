@@ -927,13 +927,29 @@ def test_a_longer_prefix_compares_each_candidate_with_the_previous_rows_tree():
     # later candidate was deferred -- a prefix of N merged one per train.
     by_label = {n.label: n for n in _chart().nodes.values() if n.label}
     text = _flat(by_label["integrate"].get("prompt"))
-    assert "k번째(k>1) 후보 직전" in text
-    assert "**k-1번째 행의 `tree`**" in text
-    assert "`refs/claunch/train/<base>/<k-1>`" in text
-    # the base is the standard for the first candidate only, and the text says
-    # why re-using it for the rest is wrong
+    assert "`p > 1`인 후보 직전" in text
+    assert "**`p-1`번째 행의 `tree`**" in text
+    assert "`refs/claunch/train/<base>/<p-1>`" in text
+    # the base is the standard for the first row only, and the text says why
+    # re-using it for the rest is wrong
     assert "master를 트레인 `base`와 다시 비교하지 않는다" in text
     assert "접두가 2 이상인" in text and "한 번에 하나씩만 머지된다" in text
+
+
+def test_a_batch_whose_first_row_is_not_prefix_row_one_merges_nothing():
+    # reviewer of claunch-ary2g.1.3.1 (s7431-m): preflight can drop the prefix's
+    # first row, which makes prefix row 2 the batch's first candidate. With the
+    # batch-ordinal reading the base check passed and master advanced before the
+    # tree check failed. The list must start at row 1, and integrate re-checks it.
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    integrate = _flat(by_label["integrate"].get("prompt"))
+    preflight = _flat(by_label["integrate-preflight"].get("prompt"))
+    for text in (integrate, preflight):
+        assert "prefix not contiguous from row 1" in text
+    assert "머지 목록은 트레인 접두의 1행부터 연속이어야 한다" in integrate
+    assert "`p > 1`이면 아무것도 머지하지 않는다" in integrate
+    assert "그 뒤 행들도" in preflight
+    assert "이 배치에서 함께 deferred로 둔다" in preflight
 
 
 def test_the_tree_mismatch_branch_names_the_skipped_row_case():
@@ -943,8 +959,9 @@ def test_the_tree_mismatch_branch_names_the_skipped_row_case():
     text = _flat(by_label["integrate"].get("prompt"))
     assert "건너뛰고 뒤 행부터 머지해도 같다" in text
     assert "멈출 자리는 건너뛴 행 **앞**" in text
-    # comparison 2 is what reveals it
-    assert "대조 2가 그 행의 누적 tree와 어긋나는" in text
+    # the first row is caught by the contiguity rule; a middle row by the tree
+    assert "대조 1이 그 배치를 1행부터의 연속이" in text
+    assert "대조 3이 그 행의 누적 tree와 어긋나는 것으로" in text
 
 
 def test_the_train_model_leaves_no_forward_reference_to_a_per_candidate_measure():
