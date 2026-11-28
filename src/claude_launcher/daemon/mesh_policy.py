@@ -92,7 +92,15 @@ POLICY_SENDER = "policy"
 #: gets both of them tried. Format with ``session=``.
 RESUME_HINT = "claunch respawn {session}"
 
-_MIN_SECS, _MAX_SECS = 1.0, 86400.0
+#: Bounds on a policy duration (seconds). The low end is 1 s because the
+#: timers these fields drive are meant for people: a mesh polled every tenth
+#: of a second is a hot loop, not a setting. Named rather than folded into
+#: :func:`_num` as default arguments so a test that is *not* about the bound
+#: can shrink it with monkeypatch while production keeps reading these
+#: values -- the arguments were bound at definition time and could not be
+#: patched (claunch-0e9rb).
+MIN_SECS = 1.0
+MAX_SECS = 86400.0
 
 
 def default_policy() -> dict:
@@ -169,7 +177,15 @@ class PolicyError(Exception):
     pass
 
 
-def _num(value, lo=_MIN_SECS, hi=_MAX_SECS) -> float:
+def _num(value, lo=None, hi=None) -> float:
+    """A duration, checked against this module's bounds unless one is given.
+
+    ``lo``/``hi`` default to :data:`MIN_SECS`/:data:`MAX_SECS` **at call
+    time**, which is what lets a test lower the bound for its own run; the
+    explicit ``lo=0.0`` callers ("0 disables") are unaffected.
+    """
+    lo = MIN_SECS if lo is None else lo
+    hi = MAX_SECS if hi is None else hi
     try:
         f = float(value)
     except (TypeError, ValueError):
@@ -472,7 +488,7 @@ async def tick(mm, mesh) -> None:
                     except Exception as exc:  # noqa: BLE001
                         log.debug("mesh %r: stall warn failed: %s", mesh.name, exc)
                     backoff = min(
-                        st.get("warn_backoff", sw["warn_secs"]) * 2, _MAX_SECS
+                        st.get("warn_backoff", sw["warn_secs"]) * 2, MAX_SECS
                     )
                     st["warn_backoff"] = backoff
                     st["warn_next"] = now + backoff
