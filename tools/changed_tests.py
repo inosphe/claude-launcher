@@ -430,11 +430,15 @@ RUNNER_LOCK_RE = re.compile(r"^uv-[0-9a-f]+\.lock$")
 MIN_STEM = 4
 
 
-def _git(repo: Path, *args: str, env: Optional[dict] = None) -> str:
+def _git(repo: Path, *args: str, env: Optional[dict] = None, raw: bool = False) -> str:
     # git writes UTF-8; the locale codec (cp949 here) would kill the reader
     # thread on a Korean path or subject and return partial output
     # (claunch-gds6-subprocess-decode-cp949-ja5ih). The two direct git calls
     # below read the same way.
+    #
+    # ``raw`` keeps the output unstripped: a ``-z`` listing is NUL-separated,
+    # and ``strip`` would take a trailing path's last character apart with it
+    # (or, for a path ending in whitespace, the whitespace itself).
     proc = subprocess.run(
         ["git", "-C", str(repo), *args], capture_output=True, text=True,
         encoding="utf-8", errors="replace", env=env,
@@ -444,7 +448,7 @@ def _git(repo: Path, *args: str, env: Optional[dict] = None) -> str:
             f"git {' '.join(args)} failed in {repo}: "
             f"{proc.stderr.strip() or 'no output'}"
         )
-    return proc.stdout.strip()
+    return proc.stdout if raw else proc.stdout.strip()
 
 
 def _resolve_repo(explicit) -> tuple:
@@ -615,14 +619,68 @@ def resolve_base(repo: Path, base: str) -> tuple:
     return DEFAULT_BASE, "no-upstream"
 
 
+def _status_changed_paths(repo: Path) -> List[str]:
+    """Tracked changes and untracked files, from one ``git status``.
+
+    The two questions ``diff HEAD`` and ``ls-files --others`` used to answer
+    separately are one listing: a porcelain entry's ``X`` is index-vs-HEAD and
+    its ``Y`` is worktree-vs-index, so any entry at all means the path differs
+    from HEAD, and ``??`` is an untracked file. One process instead of two,
+    which is the point (claunch-vkm3y): ``changed_paths`` runs on every gate
+    and twice inside one (there is a late re-read, :func:`main`).
+
+    ``--untracked-files=all`` because ``ls-files --others`` lists every file
+    in an untracked directory while status's default folds the directory into
+    one entry -- a new ``tests/pkg/test_x.py`` would otherwise arrive as
+    ``tests/pkg/`` and name no test module.
+
+    ``--no-renames`` because a rename reported as ``R`` is two NUL-separated
+    paths and a rename reported as ``D``+``A`` is two entries; this parser
+    reads entries only, so it is told to always get the second shape. It also
+    keeps the *source* of a rename in the answer. ``diff --name-only HEAD``
+    printed only the destination when git's rename detection fired, and both
+    paths when a content edit stopped it from firing -- an answer that
+    depended on similarity scoring. Both names are true (the old path is
+    gone), and the wider reading is the one this function is allowed to err
+    towards.
+
+    ``-z`` so no path is quoted or escaped: a Korean filename arrives as
+    itself, and a path with a newline or a trailing space survives. The
+    move from ``diff --name-only`` also ends its C-quoting: with
+    ``core.quotepath`` on (the default) that output quoted a non-ASCII path,
+    and the quoted string named no file, so such a change was silently
+    dropped from every selection.
+
+    ``--no-optional-locks`` because plain ``status`` refreshes and writes the
+    index. This gate only reads: it must not take a lock a person's git
+    command is about to want, and it must not leave a rewritten index behind
+    in a checkout it was asked to measure.
+    """
+    raw = _git(
+        repo, "--no-optional-locks", "status", "--porcelain=v1", "-z",
+        "--untracked-files=all", "--no-renames", raw=True,
+    )
+    return [entry[3:] for entry in raw.split("\0") if entry]
+
+
 def changed_paths(repo: Path, base: str) -> List[str]:
     """Every path this branch touches: committed since the merge base, or not yet.
 
-    Three sources, unioned. ``base...HEAD`` is the branch's own commits (three
-    dots, so a base that moved ahead does not drag its commits in). ``diff
-    HEAD`` is tracked-but-uncommitted. ``ls-files --others`` is new files that
-    are not staged yet -- a new test module is exactly that, and leaving it
-    out would let the gate miss the tests the round just wrote.
+    Two sources, unioned. ``base...HEAD`` is the branch's own commits (three
+    dots, so a base that moved ahead does not drag its commits in; git
+    computes the merge base itself, which is why the separate ``merge-base``
+    call is gone). :func:`_status_changed_paths` is everything else -- tracked
+    but uncommitted, staged or not, plus new files that are not staged yet.
+    A new test module is exactly that, and leaving it out would let the gate
+    miss the tests the round just wrote.
+
+    That is two git processes per call. It was four (``merge-base``, two
+    diffs, one listing) until claunch-vkm3y; this function is called by every
+    gate run and twice by one run, and the module that tests the gate spends
+    most of its git processes here.
+
+    ``core.quotepath=false`` on the diff for the same reason status reads
+    ``-z``: a quoted path names no file.
 
     Then ``sweep.NON_CODE_ENTRIES`` comes off, which is why "touches" here
     means "touches code". The board (``.beads``) is the case that forced it:
@@ -645,14 +703,15 @@ def changed_paths(repo: Path, base: str) -> List[str]:
     the checkout where it fires it fires on every single run, and a warning
     that is always there stops being read.
     """
-    merge_base = _git(repo, "merge-base", base, "HEAD")
-    out = set()
-    out.update(_git(repo, "diff", "--name-only", f"{merge_base}...HEAD").splitlines())
-    out.update(_git(repo, "diff", "--name-only", "HEAD").splitlines())
+    out = set(
+        _git(
+            repo, "-c", "core.quotepath=false",
+            "diff", "--name-only", f"{base}...HEAD",
+        ).splitlines()
+    )
     out.update(
-        rel
-        for rel in _git(repo, "ls-files", "--others", "--exclude-standard").splitlines()
-        if not RUNNER_LOCK_RE.match(rel)   # the runner's own scratch, see above
+        p for p in _status_changed_paths(repo)
+        if not RUNNER_LOCK_RE.match(p)   # the runner's own scratch, see above
     )
     # git reports forward slashes on every platform, so the first path
     # component is all that has to be looked at.
