@@ -2670,6 +2670,10 @@ verify가 사라져 작업이 `verifying`으로 남았다.
   런에 부모가 없으면 이벤트 자체가 서지 않으며, 부모 세션이 죽었으면 전달할 곳이 없어
   버려진다(둘 다 gate는 사람 몫으로 남는다). 첫 목격은 알리지 않고 다음 변화부터
   알린다(v1 `human-gate`와 같은 계약 — 데몬 재기동이 지난 gate를 다시 쏘지 않는다).
+  부모가 답할 수 있는 ask는 「waiting on you (parent may answer): …」, 나머지는
+  「waiting on a person: …」 줄로 나뉘어 실리고, 부모 몫 ask마다 그 상태에서 실제로
+  받아들여지는 호출(`flow_answer(ask_id)` / `flow_approve(node, option, scope)`)이
+  `your call -- ask: <label>: …` 줄로 붙는다(claunch-az237.21).
   알림도 `driver_parent` 갱신도 **세션의 자기 런**에만 적용된다. 중첩 런(`calls`·위임
   슬롯, scope `<main>~<id>`)의 상태에는 `parent`가 슬롯 링크로 들어 있고, 그 런은
   `rail_entry`도 `flow_gates`도 나열하지 않는다 — 알림을 내면 `session_of(scope)`가
@@ -4093,7 +4097,7 @@ v1 툴과 이름이 겹치지 않도록 `flow_` 접두어를 쓴다.
 | `flow_status` | 활성 구성, 렌더된 현재 작업 프롬프트, 고를 수 있는 옵션, 시작 입력, 진행 중인 verify, 대기 항목 |
 | `flow_report` | 작업 결과 보고(`node`, `outcome`, `value`, `text`). verify가 있으면 `verifying`으로 바로 돌아온다 |
 | `flow_select` | `choose` 노드의 옵션 선택(`node`, `option`, `reason`). 자기 런의 `chooser: user` 선택은 사람의 것이고, 부모 세션은 자식 런을 `scope`로 지목해 그 선택을 대신 답한다(2.11의 「부모 세션으로의 위임」) |
-| `flow_gates` | 이 세션의 살아 있거나 hold된 자식 세션 런이 사람에게 기다리는 것: 열린 `chooser: user` 선택(프롬프트·옵션·지금 가용한지), 열린 이동·보고 요청, 루프·방문 한도. 부모만 답할 수 있는 항목과, 사람 몫이라 정보로만 싣는 ask를 함께 보여 준다 |
+| `flow_gates` | 이 세션의 살아 있거나 hold된 자식 세션 런이 사람에게 기다리는 것: 열린 `chooser: user` 선택(프롬프트·옵션·지금 가용한지), 열린 이동·보고 요청, 루프·방문 한도, 열린 ask(`resolution`·`delegate.allow`·그 상태에서 부모가 쓸 수 있는 호출을 담은 `how`). 부모만 답할 수 있는 항목과, 사람 몫이라 정보로만 싣는 ask를 함께 보여 준다 |
 | `flow_move` | 자식 런의 열린 이동·보고 요청에 답함(`decision`: `approve`·`deny`, `reason`, `scope`, `cwd`). 부모 세션만 쓸 수 있고, 그 답은 `by: <부모 세션>`으로 저널에 남는다 |
 | `flow_fork` | `group`에 멤버 추가(`group`, `with`) |
 | `flow_call` | 활성 작업이 `calls`에 선언한 프로시저를 중첩 런으로 호출(`procedure`, `node`, `with`). 끝나면 같은 작업이 `call_result`와 함께 다시 활성이 된다(2.12) |
