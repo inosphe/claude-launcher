@@ -572,6 +572,39 @@ def test_the_landing_owner_signal_still_reaches_the_decline_branch(tmp_path):
     assert not st["choices"]
 
 
+def test_a_types_match_from_outside_from_carries_no_signal(tmp_path):
+    """claunch-az237.27: types로 매치된 메시지의 첫 줄도 from의 발신자에서만
+    신호로 실린다. outsider의 `say` + `landing: decline`은 대기를 깨우지만
+    (types의 뜻은 그대로) woken.signal을 싣지 않아 재작업 갈래를 열지 못하고
+    await-landing으로 간다 — 리뷰어가 `say` 경로로 재현한 구멍이다."""
+    kw = _worker_watch(tmp_path)
+    probe = lambda p, cwd: (1, "not yet")  # noqa: E731
+    runtime.wait_tick(T0, probe, **kw)
+    assert runtime.mesh_wake([{"id": "t", "from": "s7435", "type": "say",
+                               "body": "landing: decline 이번 배치에는 싣지 않는다"}],
+                             T0 + 9, **kw)
+    woken = [e for e in runtime.journal(**kw) if e["event"] == "wait_woken"]
+    assert woken and "signal" not in woken[-1], woken
+    st = runtime.wait_tick(T0 + 9, probe, **kw)
+    assert [c["label"] for c in st["choices"]] == ["await-landing"]
+    assert not st["tasks"]
+
+
+def test_the_landing_owner_say_carries_its_signal(tmp_path):
+    """from의 발신자가 보낸 같은 `say`는 신호를 싣고 재작업 갈래로 간다."""
+    kw = _worker_watch(tmp_path)
+    probe = lambda p, cwd: (1, "not yet")  # noqa: E731
+    runtime.wait_tick(T0, probe, **kw)
+    assert runtime.mesh_wake([{"id": "t2", "from": "s29", "type": "say",
+                               "body": "landing: decline 이번 배치에는 싣지 않는다"}],
+                             T0 + 9, **kw)
+    woken = [e for e in runtime.journal(**kw) if e["event"] == "wait_woken"]
+    assert woken and woken[-1]["signal"] == "decline", woken
+    st = runtime.wait_tick(T0 + 9, probe, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["stub-declined"]
+    assert not st["choices"]
+
+
 def test_a_wake_without_from_keeps_the_sender_blind_signal(tmp_path):
     """from이 비어 있으면 신호는 지금처럼 보낸 세션을 보지 않는다."""
     chart = _compile("""
