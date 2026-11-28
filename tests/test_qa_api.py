@@ -102,8 +102,8 @@ def run(tmp_path, scenario, sessions=None, operator_sessions=(), operator_qa=())
 
     async def go():
         async with TestClient(TestServer(app)) as client:
-            async def req(method, path, body=None, status=200):
-                resp = await client.request(method, path, json=body)
+            async def req(method, path, body=None, status=200, headers=None):
+                resp = await client.request(method, path, json=body, headers=headers)
                 data = await resp.json()
                 assert resp.status == status, data
                 return data
@@ -377,4 +377,17 @@ def test_a_rediscuss_answer_is_delivered_as_a_withdrawn_question(tmp_path):
         assert "> split it into two questions" in block
         assert "Do not act on the question as it was asked" in block and "qa_update" in block
         assert "answered your question" not in block
+    run(tmp_path, scenario)
+
+
+def test_a_declared_header_is_not_read_as_the_person(tmp_path):
+    """claunch-ra1vt.1: a request that declares its session in
+    X-Claunch-Actor and leaves ``session`` out of the body was judged the
+    user, so the question was filed as the person's own and the asking
+    session never owned it."""
+    async def scenario(req, mgr):
+        q = (await req("POST", "/api/qa", {"title": "which lane?", "options": ["a", "b"]},
+                       headers={"X-Claunch-Actor": "agent:s1"}))["question"]
+        assert q["session"] == "s1"
+        assert (await req("GET", "/api/qa/rail"))["sessions"]["s1"]["unresolved"] == 1
     run(tmp_path, scenario)

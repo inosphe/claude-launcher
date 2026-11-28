@@ -59,7 +59,7 @@ from aiohttp import web
 
 from .. import category, glossary, knowledge, retrospection, workspaces
 from ..wrapup import store as wrapup_store
-from . import category_assign, paths
+from . import actors, category_assign, paths
 from .qa_api import Outbox
 
 log = logging.getLogger(__name__)
@@ -208,9 +208,16 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
                 owner = nxt
         return owner
 
-    def actor_of(body: dict) -> str:
-        s = body.get("session")
-        return owner_of(s) if isinstance(s, str) and s else wrapup_store.USER
+    def actor_of(request, body: dict) -> str:
+        """Who acts on wrap-up drafts (claunch-ra1vt.1): the header's
+        declaration, else the body's ``session``, else the person -- then
+        folded onto the owner, because a quick-fork's drafts are its
+        origin's (claunch-az237.3). The fold is a value transform on whoever
+        was judged, so it applies to the header's answer too."""
+        name = actors.name_of(actors.for_request(request, body))
+        if not name or name == wrapup_store.USER:
+            return wrapup_store.USER
+        return owner_of(name)
 
     def dumps(doc) -> str:
         return json.dumps(doc, ensure_ascii=False)
@@ -265,7 +272,7 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
 
     async def h_draft(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         if actor == wrapup_store.USER:
             return web.json_response({"error": "drafts are filed by a session (give session)"}, status=403)
         # The workspace and "this session" of a category placement are the
@@ -273,7 +280,11 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
         s = session_of(actor)
         if s is None:
             return web.json_response({"error": f"no session {actor!r} on this daemon"}, status=404)
-        delegated = body["session"] != actor
+        # The body's own session names the filer when it differs from the
+        # judged (and folded) actor; a header-only call has none, so it is
+        # the actor's own filing (claunch-ra1vt.1).
+        ours = str(body.get("session") or "")
+        delegated = bool(ours) and ours != actor
         try:
             ws = _workspace_of(s)
         except wrapup_store.WrapupError as exc:
@@ -286,7 +297,7 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
         auto = body.get("auto", False)
         res, err = await call(wrap.draft, actor, kind=body.get("kind"), payload=payload,
                               workspace=ws, reason=body.get("reason"), auto=auto,
-                              revive=not delegated, author=body["session"] if delegated else None)
+                              revive=not delegated, author=ours if delegated else None)
         if err:
             return err
         if auto is True:
@@ -298,7 +309,7 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
 
     async def h_update(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         res, err = await call(wrap.update, actor, request.match_info["id"], body.get("revision"),
                               payload=body.get("payload"), reason=body.get("reason"))
         if err:
@@ -309,7 +320,7 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
 
     async def h_discard(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         res, err = await call(wrap.discard, actor, request.match_info["id"], body.get("revision"))
         if err:
             return err
@@ -319,7 +330,7 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
 
     async def h_confirm(request):
         body = await body_of(request)
-        claimed, err = await call(wrap.claim, actor_of(body), request.match_info["id"], body.get("revision"))
+        claimed, err = await call(wrap.claim, actor_of(request, body), request.match_info["id"], body.get("revision"))
         if err:
             return err
         res = await confirm_one(claimed)
@@ -332,7 +343,7 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
 
     async def h_confirm_all(request):
         body = await body_of(request)
-        if actor_of(body) != wrapup_store.USER:
+        if actor_of(request, body) != wrapup_store.USER:
             return web.json_response({"error": "only the user confirms wrap-up drafts"}, status=403)
         target = body.get("target")
         if not isinstance(target, str) or not target:

@@ -63,7 +63,7 @@ from typing import Callable, Optional
 from aiohttp import web
 
 from ..qa import store as qa_store
-from . import paths, talk_links
+from . import actors, paths, talk_links
 
 log = logging.getLogger(__name__)
 
@@ -378,9 +378,10 @@ def install(app, store: Optional[qa_store.QaStore] = None):
                                      content_type="application/json")
         return body
 
-    def actor_of(body: dict) -> str:
-        s = body.get("session")
-        return s if isinstance(s, str) and s else qa_store.USER
+    def actor_of(request, body: dict) -> str:
+        """Who acts on a question (claunch-ra1vt.1): the header's
+        declaration, else the body's ``session``, else the person."""
+        return actors.name_of(actors.for_request(request, body))
 
     async def call(fn, *args, **kw):
         try:
@@ -412,7 +413,7 @@ def install(app, store: Optional[qa_store.QaStore] = None):
 
     async def h_ask(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         refusal = no_session_qa(actor)
         if refusal is not None:
             return refusal
@@ -435,7 +436,7 @@ def install(app, store: Optional[qa_store.QaStore] = None):
 
     async def h_update(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         refusal = no_session_qa(actor)
         if refusal is not None:
             return refusal
@@ -446,7 +447,7 @@ def install(app, store: Optional[qa_store.QaStore] = None):
 
     async def h_close(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         refusal = no_session_qa(actor)
         if refusal is not None:
             return refusal
@@ -456,7 +457,7 @@ def install(app, store: Optional[qa_store.QaStore] = None):
 
     async def h_delete(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         refusal = no_session_qa(actor)
         if refusal is not None:
             return refusal
@@ -465,7 +466,7 @@ def install(app, store: Optional[qa_store.QaStore] = None):
 
     async def h_answer(request):
         body = await body_of(request)
-        res, err = await call(qa.answer, actor_of(body), request.match_info["id"], body.get("revision"),
+        res, err = await call(qa.answer, actor_of(request, body), request.match_info["id"], body.get("revision"),
                               text=body.get("text"), choices=body.get("choices"))
         if err:
             return err
@@ -480,7 +481,7 @@ def install(app, store: Optional[qa_store.QaStore] = None):
 
     async def h_recheck(request):
         body = await body_of(request)
-        res, err = await call(qa.recheck, actor_of(body), request.match_info["id"], body.get("revision"),
+        res, err = await call(qa.recheck, actor_of(request, body), request.match_info["id"], body.get("revision"),
                               note=body.get("note"))
         if err:
             return err
@@ -504,7 +505,7 @@ def install(app, store: Optional[qa_store.QaStore] = None):
             return web.json_response({"error": "to (the session to nudge) is required"}, status=400)
         if not known(to):
             return web.json_response({"error": f"no session {to!r} on this daemon"}, status=404)
-        res, err = await call(qa.nudge, actor_of(body), to)
+        res, err = await call(qa.nudge, actor_of(request, body), to)
         if err:
             return err
         text = nudge_text(res)
@@ -514,7 +515,7 @@ def install(app, store: Optional[qa_store.QaStore] = None):
 
     async def h_nothing(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         refusal = no_session_qa(actor)
         if refusal is not None:
             return refusal

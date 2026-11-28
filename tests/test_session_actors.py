@@ -450,6 +450,16 @@ def test_an_actor_is_the_header_then_the_body_session_then_the_person():
         "kind": actors.USER, "via": actors.VIA_WEB}
 
 
+def test_a_route_that_names_its_writer_in_another_body_field_says_so():
+    """plan_api's body carries ``by`` (the writer) and ``session`` (whose plan
+    it is, claunch-ra1vt.1): a header-less call is judged by ``by``, and a
+    body that names no writer is the person -- never the plan's owner."""
+    assert actors.for_request(_Request(), {"by": "s1", "session": "s2"}, field="by") == {
+        "kind": actors.AGENT, "name": "s1"}
+    assert actors.for_request(_Request(), {"session": "s2"}, field="by") == {
+        "kind": actors.USER, "via": actors.VIA_CLI}
+
+
 def test_the_actor_a_store_records_is_its_session_name_or_the_person():
     """``name_of``: what the thread routes hand the store as a bare string.
     A declaration that names nobody is the person, which is where a

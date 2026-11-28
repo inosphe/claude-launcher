@@ -62,8 +62,8 @@ def run(tmp_path, scenario):
     sim_api.install(app, S.SimStore(tmp_path / "sims", live=lambda n: sim_api._live(mgr, n)))
     async def go():
         async with TestClient(TestServer(app)) as client:
-            async def req(method, path, body=None, status=200):
-                resp = await client.request(method, path, json=body)
+            async def req(method, path, body=None, status=200, headers=None):
+                resp = await client.request(method, path, json=body, headers=headers)
                 data = await resp.json()
                 assert resp.status == status, data
                 return data
@@ -557,4 +557,16 @@ def test_user_created_source_check_without_sources_warns_the_owner(tmp_path):
         assert "purpose를 design으로 바꾸세요" in s2.delivered[-1]
         await req("POST", "/api/sims", {"title": "door", "owner": "s2", "settings": {"purpose": "design"}}, status=201)
         assert "purpose를" not in s2.delivered[-1]
+    run(tmp_path, scenario)
+
+
+def test_a_declared_header_is_not_read_as_the_person(tmp_path):
+    """claunch-ra1vt.1: a request that declares its session in
+    X-Claunch-Actor and leaves ``session`` out of the body was judged the
+    user, so the simulation was filed as the person's own."""
+    async def scenario(req, mgr, s1, s2):
+        made = await req("POST", "/api/sims", {"title": "door"},
+                         status=201, headers={"X-Claunch-Actor": "agent:s1"})
+        assert made["sim"]["owner"] == "s1"
+        assert not made["nudged"]          # the session asked for itself; nothing typed back
     run(tmp_path, scenario)

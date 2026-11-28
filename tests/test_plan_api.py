@@ -34,8 +34,8 @@ def run(tmp_path, scenario, cwd="/w/claunch"):
 
     async def go():
         async with TestClient(TestServer(app)) as client:
-            async def req(method, path, body=None, status=200):
-                resp = await client.request(method, path, json=body)
+            async def req(method, path, body=None, status=200, headers=None):
+                resp = await client.request(method, path, json=body, headers=headers)
                 data = await resp.json()
                 assert resp.status == status, data
                 return data
@@ -274,3 +274,32 @@ def test_a_paused_session_gets_no_plan_block_and_the_decision_still_lands(tmp_pa
         res = await req("POST", "/api/plan/feedback", {"session": "s1", "text": "still running"})
         assert res["delivered"] is True and len(mgr.sessions["s1"].delivered) == 2
     run(tmp_path, scenario, cwd=str(tmp_path))
+
+
+def test_the_writer_is_the_body_by_and_never_the_plans_owner(tmp_path):
+    """claunch-ra1vt.1: ``by`` names the writer and ``session`` whose plan it
+    is. A header-less call that names another session's plan is refused --
+    reading ``session`` as the actor would file it as that session's own
+    write."""
+    async def scenario(req, mgr):
+        await req("POST", "/api/plan", {**PLAN, "session": "s2", "by": "s1"}, status=403)
+        assert (await req("GET", "/api/plan?session=s2"))["plan"] is None
+        await req("POST", "/api/plan", {**PLAN, "session": "s1", "by": "s1"})
+        assert (await req("GET", "/api/plan?session=s1"))["plan"]["revision"] == 1
+    run(tmp_path, scenario)
+
+
+def test_a_declared_header_is_not_read_as_the_person(tmp_path):
+    """The issue's reproduction: a request that declares its session in
+    X-Claunch-Actor and leaves ``by`` out was judged the user -- ``plan_set``
+    answered 403 (the user cannot write a plan) and ``decide`` accepted it.
+    The header now wins both ways."""
+    async def scenario(req, mgr):
+        hdr = {"X-Claunch-Actor": "agent:s1"}
+        body = {k: v for k, v in PLAN.items() if k != "by"}
+        await req("POST", "/api/plan", body, headers=hdr)
+        assert (await req("GET", "/api/plan?session=s1"))["plan"]["revision"] == 1
+        # the user alone decides; an agent that says who it is is refused
+        await req("POST", "/api/plan/node/d1/decide",
+                  {"session": "s1", "rev": 1, "choice": "A"}, status=403, headers=hdr)
+    run(tmp_path, scenario)

@@ -64,7 +64,7 @@ from .. import atomic
 from ..plan import joint as plan_joint
 from ..plan import overview as plan_overview
 from ..plan import store as plan_store
-from . import paths
+from . import actors, paths
 from .qa_api import Outbox
 
 log = logging.getLogger(__name__)
@@ -434,9 +434,12 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
                                      content_type="application/json")
         return body
 
-    def actor_of(body: dict) -> str:
-        s = body.get("by")
-        return s if isinstance(s, str) and s else plan_store.USER
+    def actor_of(request, body: dict) -> str:
+        """Who writes this plan (claunch-ra1vt.1): the header's declaration,
+        else the body's ``by`` (the writer), else the person. ``session``
+        names whose plan it is and is never actor material here -- a caller
+        that leaves ``by`` out must not be recorded as the plan's owner."""
+        return actors.name_of(actors.for_request(request, body, field="by"))
 
     def session_of(body: dict) -> str:
         s = body.get("session")
@@ -627,7 +630,7 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
     async def h_set(request):
         body = await body_of(request)
         session = session_of(body)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         if actor != plan_store.USER and not known(actor):
             return web.json_response({"error": f"no session {actor!r} on this daemon"}, status=404)
         res, err = await call(plans.set, actor, session, body.get("revision"), title=body.get("title"),
@@ -641,7 +644,7 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
     async def h_patch(request):
         body = await body_of(request)
         fields = {k: body.get(k) for k in ("title", "detail", "status", "options")}
-        actor, session = actor_of(body), session_of(body)
+        actor, session = actor_of(request, body), session_of(body)
         res, err = await call(plans.patch, actor, session, request.match_info["id"],
                               reopen=body.get("reopen"), **fields)
         if err:
@@ -651,25 +654,25 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
 
     async def h_clear(request):
         body = await body_of(request)
-        res, err = await call(plans.clear, actor_of(body), session_of(body), body.get("revision"))
+        res, err = await call(plans.clear, actor_of(request, body), session_of(body), body.get("revision"))
         return err or web.json_response(res)
 
     async def h_round(request):
         body = await body_of(request)
         session = session_of(body)
-        res, err = await call(plans.new_round, actor_of(body), session, run=body.get("run"),
+        res, err = await call(plans.new_round, actor_of(request, body), session, run=body.get("run"),
                               round=body.get("round"), title=body.get("title"), goal=body.get("goal"),
                               issue=body.get("issue"), context=context_of(session),
                               leftover=body.get("leftover"))
         if err:
             return err
-        notify_change(session, actor_of(body), f"new round {body.get('round')}")
+        notify_change(session, actor_of(request, body), f"new round {body.get('round')}")
         return web.json_response(res)
 
     async def h_decide(request):
         body = await body_of(request)
         session = session_of(body)
-        res, err = await call(plans.decide, actor_of(body), session, request.match_info["id"], body.get("rev"),
+        res, err = await call(plans.decide, actor_of(request, body), session, request.match_info["id"], body.get("rev"),
                               choice=body.get("choice"), verdict=body.get("verdict"), action=body.get("action"),
                               note=body.get("note"))
         if err:
@@ -696,7 +699,7 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
     async def h_feedback(request):
         body = await body_of(request)
         session = session_of(body)
-        res, err = await call(plans.feedback, actor_of(body), session, text=body.get("text"),
+        res, err = await call(plans.feedback, actor_of(request, body), session, text=body.get("text"),
                               node=body.get("node") or None)
         if err:
             return err
