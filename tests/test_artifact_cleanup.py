@@ -1094,13 +1094,26 @@ def test_scheduling_over_an_unreadable_expiry_starts_a_fresh_record(setup, monke
     assert again["attempts"] == 0
 
 
-def test_run_scheduled_runs_a_record_with_an_unreadable_expiry(setup):
-    # Running the standing request is what heals the record: the run drops it,
-    # so a value nobody can read does not keep the session looping forever.
+@pytest.mark.parametrize("field, value", [
+    # Running the standing request is what heals the record: the run drops
+    # it, so a value nobody can read does not keep the session looping
+    # forever.
+    pytest.param("expires_at", "soon", id="a_record_with_an_unreadable_expiry"),
+    # claunch-tnmbk.1: an unreadable count reads as "not tried yet" (the
+    # other reading would drop a request that may still be live), and the
+    # run that follows writes the record away, so the value cannot keep the
+    # same record coming back for good.
+    pytest.param("attempts", "many",
+                 id="a_record_with_an_unreadable_attempt_count"),
+])
+def test_run_scheduled_heals_a_record_with_an_unreadable_value(setup, field, value):
+    """One rule over the two values read off disk: an unreadable one is read
+    as the safe default, the run still happens, and the run is what drops the
+    record. Each case's id is the name of the function it came from."""
     service, _, _, _ = setup
     service.schedule("s1", "busy")
     stale = service._schedule_record("s1")
-    stale["expires_at"] = "soon"
+    stale[field] = value
     service._write_schedule(stale)
 
     assert service.run_scheduled("s1")["status"] == "ran"
@@ -1128,20 +1141,6 @@ def test_scheduled_drops_an_expired_record_beside_an_unreadable_attempt_count(se
     assert service.scheduled() == ["s1"]
     assert service._schedule_file("s1").exists()
     assert not service._schedule_file("s10").exists()
-
-
-def test_run_scheduled_runs_a_record_with_an_unreadable_attempt_count(setup):
-    # An unreadable count reads as "not tried yet": the run still happens, and
-    # the run is what writes the record away -- so the value cannot keep the
-    # same record coming back for good.
-    service, _, _, _ = setup
-    service.schedule("s1", "busy")
-    stale = service._schedule_record("s1")
-    stale["attempts"] = "many"
-    service._write_schedule(stale)
-
-    assert service.run_scheduled("s1")["status"] == "ran"
-    assert service._schedule_record("s1") is None
 
 
 def test_scheduling_over_an_unreadable_attempt_count_writes_a_readable_one(setup, monkeypatch):
