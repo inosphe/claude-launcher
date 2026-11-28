@@ -532,9 +532,17 @@ def test_stop_runner_still_ends_a_tree_whose_runner_died(home):
     try:
         tree_pid = int(runner.stdout.readline().strip())
         pgid = runner.pid
+        assert ds._leads_own_group(pgid)         # it leads its own group ...
         os.kill(runner.pid, signal.SIGKILL)      # the runner dies; the tree does not
         runner.wait(timeout=10)
-        time.sleep(0.5)
+        # ... and the leadership is what the kill takes away. Poll for that
+        # state instead of sleeping a guessed 0.5 s. The assertion above says
+        # the predicate held before the death, so a wait that never sees it
+        # turn false cannot pass this: the 5 s cap expires and the assertion
+        # below fails (claunch-cc1j6).
+        deadline = time.monotonic() + 5
+        while ds._leads_own_group(pgid) and time.monotonic() < deadline:
+            time.sleep(0.01)
         assert not ds._leads_own_group(pgid)     # the pid is gone
         assert ds.group_alive(pgid)              # but its group still sweeps
         assert ds.stop_runner(pgid) == pgid
