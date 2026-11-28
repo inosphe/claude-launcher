@@ -209,32 +209,6 @@ def test_a_status_code_with_no_pattern_is_api_status_and_keeps_the_code():
     assert view["code"] == "503"
 
 
-@pytest.mark.parametrize("line, kind", [
-    ("API Error: 401", "auth"),
-    ("API Error: 412", "account_suspended"),
-    ("API Error: 429", "rate_limit"),
-    ("API Error: 529", "overloaded"),
-])
-def test_a_bare_status_code_keeps_its_own_reading_by_list_order(line, kind):
-    """Each of these codes starts at the same character as the generic
-    `API Error: <code>` fallback, and both are `fallback` entries, so nothing
-    but catalogue order separates them: the code's own entry is listed above
-    the generic one. Move it below and a bare 529 reads `api_status`."""
-    found = session_fault.default().match("codex", line)
-    assert found is not None, f"{line} matched nothing"
-    assert found[0].name == kind, f"{line} read {found[0].name}"
-
-
-OVERLOADED = "API Error: 529 Overloaded — retrying in 30s (attempt 3/10)"
-
-
-@pytest.mark.parametrize("harness", ["claude", "pi", "codex", "kimi", "agent"])
-def test_a_529_is_read_in_every_harness(harness):
-    """The status fallback lives in `common`, so a harness with no list of
-    its own still reads a 529 (it did not before claunch-pczoc.2)."""
-    found = session_fault.default().match(harness, OVERLOADED)
-    assert found is not None, f"{harness}: the 529 line matched nothing"
-    assert found[0].name == "overloaded"
 
 
 def test_overloaded_expires_sooner_than_api_status():
@@ -294,22 +268,6 @@ PI_TIMEOUT = "Error: Request timed out."
 PI_RETRIES_EXHAUSTED = "Error: Retry failed after 3 attempts: Request timed out."
 
 
-@pytest.mark.parametrize("harness", ["claude", "pi", "codex", "kimi", "agent"])
-def test_a_timed_out_request_is_read_in_every_harness(harness):
-    """pi (s1736) painted this line; until claunch-pczoc.2.1 the pattern sat
-    in `harnesses.claude`, so every other harness read nothing."""
-    found = session_fault.default().match(harness, PI_TIMEOUT)
-    assert found is not None, f"{harness}: the timeout line matched nothing"
-    assert found[0].name == "network"
-
-
-@pytest.mark.parametrize("harness", ["claude", "pi", "codex", "kimi", "agent"])
-def test_an_exhausted_retry_is_read_in_every_harness(harness):
-    found = session_fault.default().match(harness, PI_RETRIES_EXHAUSTED)
-    assert found is not None, f"{harness}: the exhausted-retry line matched nothing"
-    assert found[0].name == "network"
-
-
 def test_the_exhausted_retry_line_is_the_one_recorded():
     """Both lines are `network`, so the kind does not separate them; what
     does is position -- the screen that ends with "Retry failed after N
@@ -325,16 +283,6 @@ def test_the_exhausted_retry_line_is_the_one_recorded():
 
 
 API_WAIT = "* Waiting for API response · will retry in 1m 24s · check your network"
-
-
-@pytest.mark.parametrize("harness", ["claude", "pi", "codex", "kimi", "agent"])
-def test_the_api_wait_line_is_read_in_every_harness(harness):
-    """s3568 (2026-10-27) painted this line between attempts. The entry sits
-    in `common` like the timeout wording above it, so a harness added later
-    reads it without a list of its own."""
-    found = session_fault.default().match(harness, API_WAIT)
-    assert found is not None, f"{harness}: the wait line matched nothing"
-    assert found[0].name == "network"
 
 
 def test_the_api_wait_line_is_recorded_with_its_countdown():
@@ -388,13 +336,51 @@ def test_the_api_wait_line_and_a_bare_code_are_both_fallbacks_so_position_decide
 API_RETRYING = "✻ API error · Retrying in 0s · attempt 1/10"
 
 
+@pytest.mark.parametrize("line, kind", [
+    ("API Error: 401", "auth"),
+    ("API Error: 412", "account_suspended"),
+    ("API Error: 429", "rate_limit"),
+    ("API Error: 529", "overloaded"),
+])
+def test_a_bare_status_code_keeps_its_own_reading_by_list_order(line, kind):
+    """Each of these codes starts at the same character as the generic
+    `API Error: <code>` fallback, and both are `fallback` entries, so nothing
+    but catalogue order separates them: the code's own entry is listed above
+    the generic one. Move it below and a bare 529 reads `api_status`."""
+    found = session_fault.default().match("codex", line)
+    assert found is not None, f"{line} matched nothing"
+    assert found[0].name == kind, f"{line} read {found[0].name}"
+
+
+OVERLOADED = "API Error: 529 Overloaded — retrying in 30s (attempt 3/10)"
+
+
+@pytest.mark.parametrize("line, kind", [
+    # The status fallback lives in `common`: a harness with no list of its
+    # own read nothing before claunch-pczoc.2.
+    pytest.param(OVERLOADED, "overloaded", id="a_529_is_read_in_every_harness"),
+    # pi (s1736) painted this line; until claunch-pczoc.2.1 the pattern sat
+    # in `harnesses.claude`, so every other harness read nothing.
+    pytest.param(PI_TIMEOUT, "network", id="a_timed_out_request_is_read_in_every_harness"),
+    pytest.param(PI_RETRIES_EXHAUSTED, "network",
+                 id="an_exhausted_retry_is_read_in_every_harness"),
+    # s3568 (2026-10-27) painted this line between attempts, in `common`
+    # like the timeout wording above it.
+    pytest.param(API_WAIT, "network", id="the_api_wait_line_is_read_in_every_harness"),
+    # s6183 (2026-11-06) painted this spinner row with no status code, so the
+    # `API Error: <code>` entries do not read it (claunch-al4lg).
+    pytest.param(API_RETRYING, "api_status",
+                 id="the_api_error_retrying_line_is_read_in_every_harness"),
+])
 @pytest.mark.parametrize("harness", ["claude", "pi", "codex", "kimi", "agent"])
-def test_the_api_error_retrying_line_is_read_in_every_harness(harness):
-    """s6183 (2026-11-06) painted this spinner row with no status code, so
-    the `API Error: <code>` entries do not read it (claunch-al4lg)."""
-    found = session_fault.default().match(harness, API_RETRYING)
-    assert found is not None, f"{harness}: the retrying line matched nothing"
-    assert found[0].name == "api_status"
+def test_a_line_in_common_is_read_by_every_harness(line, kind, harness):
+    """One rule -- an entry in `common` reaches every harness -- over the five
+    lines that were once asked one function each; the cases are the lines and
+    the harnesses, and each case's id is the name of the function it came
+    from."""
+    found = session_fault.default().match(harness, line)
+    assert found is not None, f"{harness}: the line matched nothing"
+    assert found[0].name == kind
 
 
 def test_the_api_error_retrying_line_is_recorded_whole():
