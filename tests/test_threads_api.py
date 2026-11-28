@@ -918,6 +918,48 @@ def test_a_message_without_a_mention_reaches_the_owner_alone(tmp_path):
     run(tmp_path, scenario, names=("s1", "s2", "s3"))
 
 
+def test_a_closed_thread_still_delivers_and_keeps_its_replies(tmp_path):
+    """claunch-8aw16.16.2: closing a thread changes nothing about delivery.
+    A guest's @owner reply in a closed thread is typed into the owner's
+    terminal, stays in the closed thread (``new_posts`` grows) and comes back
+    in the read; the owner's @guest reply reaches the guest the same way.
+    Only the person's own message reopens the thread."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Design"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        await req("POST", f"/api/threads/{tid}/close", {"session": "s1"})
+
+        def counts():
+            return {n: len(s.delivered) for n, s in mgr.sessions.items()}
+
+        # the guest names the owner: it is typed there and the thread stays closed
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s2", "text": "@s1 닫힌 채로 답합니다"})
+        assert res["thread"]["status"] == "closed" and res["thread"]["new_posts"] == 1
+        assert res["message"]["author"] == "guest" and res["reopened"] is False
+        assert counts() == {**base, "s1": base["s1"] + 1}
+        assert "  > @s1 닫힌 채로 답합니다" in mgr.sessions["s1"].delivered[-1]
+        read = await req("GET", f"/api/threads/{tid}?reader=s2")
+        assert read["thread"]["status"] == "closed"
+        assert read["messages"][-1]["body"] == "@s1 닫힌 채로 답합니다"
+
+        # the owner names the guest: it reaches the guest, still closed
+        base = counts()
+        res = await req("POST", f"/api/threads/{tid}/messages",
+                        {"session": "s1", "text": "@s2 닫힌 채로 받았습니다"})
+        assert res["thread"]["status"] == "closed" and res["thread"]["new_posts"] == 2
+        assert res["guests_delivered"] == {"s2": True}
+        assert counts() == {**base, "s2": base["s2"] + 1}
+        assert "  > @s2 닫힌 채로 받았습니다" in mgr.sessions["s2"].delivered[-1]
+
+        # ...and the person's own message is the one that reopens it
+        res = await req("POST", f"/api/threads/{tid}/messages", {"text": "다시 엽니다"})
+        assert res["reopened"] is True and res["thread"]["status"] == "open"
+        assert res["thread"]["new_posts"] == 0
+    run(tmp_path, scenario, names=("s1", "s2"))
+
+
 def test_mentions_route_a_message_to_the_sessions_it_names(tmp_path):
     """claunch-p9wes.1.1: @<session> names one, @all names the owner and every
     guest; nobody hears its own message, a name that is no participant is

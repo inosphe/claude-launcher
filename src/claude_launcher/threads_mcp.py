@@ -370,11 +370,13 @@ TOOLS = [
          "required": ["thread_id", "session"]}},
     {"name": "thread_open_child",
      "description": "As a parent session: open your parent-child thread in a child's conversation and take "
-                    "your guest seat in it (claunch-pubfq). The thread a child got at spawn is reused, and "
-                    "reopened if it was closed; a child with none (an older session, a thread removed) gets "
-                    "a new one. Only an ancestor of the child may call it. Use it to discuss the child's "
-                    "plan before answering its parent-plan-accept. The child is told; your first message "
-                    "('text') is written as yours.",
+                    "your guest seat in it (claunch-pubfq). The thread a child got at spawn is reused; a "
+                    "child with none (an older session, a thread removed) gets a new one. A closed thread "
+                    "is not reopened -- only the person's own message reopens a thread (claunch-8aw16.16), "
+                    "so your message is kept in it and shows as new posts. Only an ancestor of the child "
+                    "may call it. Use it to discuss the child's plan before answering its "
+                    "parent-plan-accept. The child is told; your first message ('text') is written as "
+                    "yours.",
      "inputSchema": {"type": "object", "properties": {
          "child": {"type": "string", "description": "the child session"},
          "title": {"type": "string", "description": "title of a new thread (ignored when one is reused)"},

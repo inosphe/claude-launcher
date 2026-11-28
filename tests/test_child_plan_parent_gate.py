@@ -212,20 +212,30 @@ def test_a_run_without_a_parent_takes_no_parent_request(tmp_path):
 
 # -- the parent-child thread: store -------------------------------------------
 
-def test_store_opens_reuses_and_reopens_the_channel(tmp_path):
+def test_store_opens_and_reuses_the_channel_but_does_not_reopen_it(tmp_path):
+    """claunch-8aw16.16.1: the parent's call reuses the channel; a closed one
+    stays closed. Its text is kept there and shows as new posts, and only the
+    person's own message reopens it."""
     st = S.ThreadStore(tmp_path / "threads.sqlite3")
     res = st.open_for_parent("boss", "w1", "plan talk", "hello")
     t = res["thread"]
-    assert res["created"] and not res["reopened"]
+    assert res["created"] and "reopened" not in res
     assert t["session"] == "w1" and t["guests"][0]["session"] == "boss"
     assert t["guests"][0]["invited_by"] == "boss"          # the parent, not the user
     assert res["message"]["author"] == S.GUEST and res["message"]["guest"] == "boss"
     assert st.parent_channel("w1", "boss")["id"] == t["id"]
 
     st.set_status(S.USER, t["id"], "closed")
-    again = st.open_for_parent("boss", "w1", "ignored title")
-    assert again["thread"]["id"] == t["id"] and again["reopened"] and not again["created"]
-    assert again["thread"]["status"] == "open" and again["message"] is None
+    again = st.open_for_parent("boss", "w1", "ignored title", "are you there?")
+    assert again["thread"]["id"] == t["id"] and not again["created"]
+    assert again["thread"]["status"] == "closed"            # not reopened by the parent
+    assert again["message"]["body"] == "are you there?"     # kept in it
+    assert again["thread"]["new_posts"] == 1
+    read = st.read(t["id"], reader="boss")
+    assert [m["body"] for m in read["messages"]][-1] == "are you there?"
+    # the person's own message still reopens it
+    back = st.post(S.USER, t["id"], "reopen please")
+    assert back["reopened"] is True and back["thread"]["status"] == "open"
 
     assert st.parent_channel("w1", "nobody") is None
     with pytest.raises(S.ThreadError):
@@ -335,11 +345,17 @@ def test_route_lets_ancestors_in_and_tells_both(tmp_path):
         await req("POST", "/api/threads/parent-channel", {"session": "w2", "child": "w1"}, status=403)
         await req("POST", "/api/threads/parent-channel", {"child": "w1"}, status=400)
         await req("POST", "/api/threads/parent-channel", {"session": "boss", "child": "ghost"}, status=404)
-        # closed, then reopened by the same call
+        # closed, and the same call writes into it without reopening it
+        # (claunch-8aw16.16.1): the message is kept and shows as new posts
         await req("POST", f"/api/threads/{tid}/close", {})
-        again = await req("POST", "/api/threads/parent-channel", {"session": "boss", "child": "w1"})
-        assert again["thread"]["id"] == tid and again["reopened"]
-        assert "reopened your parent-child thread" in mgr.sessions["w1"].delivered[-1]
+        again = await req("POST", "/api/threads/parent-channel",
+                          {"session": "boss", "child": "w1", "text": "still here"})
+        assert again["thread"]["id"] == tid and not again["created"]
+        assert again["thread"]["status"] == "closed" and again["thread"]["new_posts"] == 1
+        assert "reopened" not in again
+        told = mgr.sessions["w1"].delivered[-1]
+        assert "boss wrote in your parent-child thread" in told
+        assert "This thread is closed" in told and "still here" in told
     _run(tmp_path, scenario, [_Sess("top"), _Sess("boss", "top"), _Sess("w1", "boss"),
                               _Sess("w2", "boss")])
 
@@ -501,9 +517,10 @@ def test_worker_coding_gates_do_not_name_the_parent():
 
 def test_the_parent_channel_opens_muted_and_keeps_what_the_person_set(tmp_path):
     """claunch-1a6ol: the plan channel the machinery opens -- at spawn and
-    through thread_open_child's route -- is muted. A reused or reopened one
-    keeps what the person set (user decision D2); a parent may open a new
-    one unmuted on purpose."""
+    through thread_open_child's route -- is muted. A reused one keeps what
+    the person set (user decision D2) -- a closed one included, since the
+    parent's call no longer reopens it (claunch-8aw16.16.1); a parent may open
+    a new one unmuted on purpose."""
     async def scenario(req, mgr, app):
         spawned = await app["thread_parent_channel"]("boss", "w1", title="plan", at_spawn=True, muted=True)
         tid = spawned["thread"]["id"]
@@ -512,8 +529,8 @@ def test_the_parent_channel_opens_muted_and_keeps_what_the_person_set(tmp_path):
         again = await req("POST", "/api/threads/parent-channel", {"session": "boss", "child": "w1"})
         assert again["thread"]["id"] == tid and again["thread"]["muted"] is False
         await req("POST", f"/api/threads/{tid}/close", {})
-        reopened = await req("POST", "/api/threads/parent-channel", {"session": "boss", "child": "w1"})
-        assert reopened["reopened"] and reopened["thread"]["muted"] is False
+        reused = await req("POST", "/api/threads/parent-channel", {"session": "boss", "child": "w1"})
+        assert reused["thread"]["status"] == "closed" and reused["thread"]["muted"] is False
         # The route's own new channel is muted by default...
         fresh = await req("POST", "/api/threads/parent-channel", {"session": "boss", "child": "w2"})
         assert fresh["created"] and fresh["thread"]["muted"] is True

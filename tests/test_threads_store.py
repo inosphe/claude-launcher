@@ -1473,8 +1473,9 @@ def test_reply_notifies_rule():
 
 
 def test_parent_channel_is_muted_only_when_new(st):
-    """D2: open_for_parent applies ``muted`` to a new channel; a reused or
-    reopened one keeps what the person set."""
+    """D2: open_for_parent applies ``muted`` to a new channel; a reused one
+    keeps what the person set -- and a closed one stays closed with that
+    setting (claunch-8aw16.16.1: the parent's call reopens nothing)."""
     first = st.open_for_parent("p", "c", "plan", muted=True)
     tid = first["thread"]["id"]
     assert first["created"] and first["thread"]["muted"] is True
@@ -1482,8 +1483,9 @@ def test_parent_channel_is_muted_only_when_new(st):
     again = st.open_for_parent("p", "c", muted=True)
     assert not again["created"] and again["thread"]["muted"] is False
     st.set_status(S.USER, tid, "closed")
-    reopened = st.open_for_parent("p", "c", muted=True)
-    assert reopened["reopened"] and reopened["thread"]["muted"] is False
+    reused = st.open_for_parent("p", "c", "ignored", "still there", muted=True)
+    assert not reused["created"] and reused["thread"]["muted"] is False
+    assert reused["thread"]["status"] == "closed" and reused["thread"]["new_posts"] == 1
 
 
 def test_a_quick_fork_copy_keeps_muted(st):
