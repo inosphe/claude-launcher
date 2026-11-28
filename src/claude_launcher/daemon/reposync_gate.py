@@ -62,7 +62,13 @@ def _now() -> datetime:
 
 
 def _iso(when: datetime) -> str:
-    return when.isoformat(timespec="seconds")
+    # Milliseconds, not whole seconds, for the same reason as
+    # ``broadcast_gate._iso``: the deadline is ``submitted_at`` plus the
+    # timeout, and truncating both to seconds dropped up to a second of it
+    # (claunch-wkju9). ``_expire`` compares these strings, which still orders
+    # correctly across the mixed shapes a persisted record may carry
+    # ("...:00+00:00" sorts before "...:00.500+00:00").
+    return when.isoformat(timespec="milliseconds")
 
 
 def outcome_message(record: dict) -> str:

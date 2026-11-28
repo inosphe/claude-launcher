@@ -53,15 +53,37 @@ def test_gate_settles_once():
 def test_gate_unanswered_expires_as_a_refusal():
     # The deadline is already a minute past, so the read below expires it
     # with no dwell. The 1.1 s sleep that used to be here only crossed a
-    # second boundary -- the gate stores deadlines at whole seconds
-    # (reposync_gate._iso) -- and verified nothing about the product
-    # (claunch-cc1j6). A wall-clock step would have to exceed the minute to
-    # change the answer.
+    # second boundary -- the gate stored deadlines at whole seconds -- and
+    # verified nothing about the product (claunch-cc1j6). A wall-clock step
+    # would have to exceed the minute to change the answer. Deadlines keep
+    # milliseconds now (reposync_gate._iso, claunch-wkju9), so no boundary
+    # remains to cross either.
     gate = reposync_gate.ReposyncGate(timeout=-60)
     rec = gate.submit(session="s1", plan=_card())
     got = gate.get(rec["id"])
     assert got["status"] == "expired" and got["decided_by"] == "timeout"
     assert gate.approve(rec["id"]) is None
+
+
+def test_the_deadline_keeps_the_fraction_of_a_sub_second_timeout(monkeypatch):
+    """The caller's timeout is honored to the millisecond (claunch-wkju9).
+
+    The clock is pinned to a whole second and the timeout is 2.5 s, so the
+    answer does not depend on where in the second the test happens to run: a
+    deadline stored to whole seconds is 2.0 s after the submission time
+    (red), a millisecond one is exactly 2.5 s (green).
+    """
+    from datetime import datetime, timezone
+
+    fixed = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(reposync_gate, "_now", lambda: fixed)
+    gate = reposync_gate.ReposyncGate(timeout=2.5)
+    rec = gate.submit(session="s1", plan=_card())
+    submitted = datetime.fromisoformat(rec["submitted_at"])
+    deadline = datetime.fromisoformat(rec["deadline"])
+    assert (deadline - submitted).total_seconds() >= 2.5 - 0.05, (
+        "the deadline lost the caller's 2.5 s timeout: "
+        f"submitted {rec['submitted_at']}, deadline {rec['deadline']}")
 
 
 def test_gate_keeps_only_the_card_fields():

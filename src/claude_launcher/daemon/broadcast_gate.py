@@ -75,7 +75,11 @@ def _now() -> datetime:
 
 
 def _iso(when: datetime) -> str:
-    return when.isoformat(timespec="seconds")
+    # Milliseconds, not whole seconds: the deadline is ``requested_at`` plus
+    # the caller's timeout, so truncating both to seconds dropped up to a
+    # second of it -- a timeout below a second could be past the moment the
+    # record was filed, and a caller's value meant nothing (claunch-wkju9).
+    return when.isoformat(timespec="milliseconds")
 
 
 def _parse(text) -> Optional[datetime]:
