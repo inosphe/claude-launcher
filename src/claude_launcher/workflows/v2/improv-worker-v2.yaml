@@ -664,8 +664,14 @@ collections:
   # 읽는 자리는 peer-review 질문과 `PR SUBMITTED` 마커 브리프다. 전에는 루프
   # `items-pass`의 값이 그 자리였는데, 배치는 `item-intake`를 지나지 않고도
   # work 한 패스에 실릴 수 있어(런 20261126-054729-7ad08a의 둘째 일감) 그 값이
-  # 빈 목록으로 남았다. `drop: all` + 회차 첫 노드(round-blocked-reset)에서의
-  # reset_at이 회차 경계를 만든다 — 앞 회차 목록이 새지 않는다(claunch-0adj8).
+  # 빈 목록으로 남았다. 회차 경계는 회차 본문 첫머리의 `batch-clear` 노드가
+  # 만든다 — 노드에 들어갈 때의 `items('batch')` 스냅샷을 돌며 key로 지운다.
+  # `lifecycle.reset_at`을 쓰지 않는 이유: 이 컬렉션은
+  # `include: [improv-worker-v2]`로 callee 정의(improv-work/design/
+  # investigation-v2)에도 따라가는데, 그 차트에는 그 노드가 없어
+  # `claunch cflow2 check`가 unknown-collection 오류를 낸다(실측: 표적 실행
+  # `test_the_callees_are_procedures_that_check_clean` 3건 빨강). 앞 회차
+  # 목록이 새지 않는 것(claunch-0adj8)은 그대로다.
   batch:
     kind: queue
     key: issue
@@ -674,9 +680,6 @@ collections:
       push: [driver]
       set: [driver]
       remove: [driver]
-    lifecycle:
-      reset_at: [round-blocked-reset]
-      drop: all
 
 input_constraints:
   - assert: not ($inputs.force_pr and $inputs.force_no_pr)
@@ -2244,7 +2247,7 @@ nodes:
       주 이슈: ${data.claim.issue}
       함께 실린 이슈: ${col.batch}
       이 값은 이 회차가 같은 브랜치에 실은 주 이슈 밖의 일감 목록이고, 회차
-      첫 노드(round-blocked-reset)에서 비므로 앞 회차 목록이 섞이지 않는다
+      첫머리의 batch-clear가 비우므로 앞 회차 목록이 섞이지 않는다
       (claunch-az237.28). `[]`면 이 회차는 단일 일감이다 — 대상은 주 이슈
       하나다. 항목의 `issue`가 이슈 id이고, 목록의 순서가 실린 순서다.
       이 목록의 id를 그대로 쓴다. 보드 목록에서 고르지 않는다 — 같은 세션이
@@ -10129,6 +10132,25 @@ procedures:
         call: round-blocked-mark
         with: {blocked: false}
         bind: blocked_round
+      # 「함께 실린 이슈」의 회차 경계(claunch-az237.28, claunch-0adj8): 이 회차가
+      # 앞 회차의 목록을 읽지 않도록 컬렉션 `batch`를 비운다. 지우는 자리가 회차의
+      # 첫머리인 이유는 위 표시(blocked_round)와 같다 — 여기는 회차 본문의 첫
+      # 자리라 stack-only 회차도 지난다. `items('batch')`는 노드에 들어갈 때의
+      # 스냅샷이고, 레코드마다 그 key로 지운다.
+      - id: batch-clear
+        foreach:
+          in: "items('batch')"
+          as: carried
+          max: 10
+          do:
+            - id: batch-clear-one
+              # 트리 노드에는 combinator/control 키가 하나 필요해 cond로 감쌌다.
+              cond:
+                - if: "true"
+                  then: []
+                - else: []
+              do:
+                - remove: {in: batch, key: "$carried.issue"}
       # 회차 성격의 기본값(claunch-5h24e.1): 두 갈래 모두 처음에 coding으로 되돌리고,
       # full 회차의 round-kind가 덮어쓴다. stack-only·landing 회차는 이 값으로
       # 작업 회차다.
@@ -10585,8 +10607,8 @@ procedures:
                                   # 지나지 않고도 실릴 수 있다(런 20261126-054729-7ad08a에서 둘째
                                   # 일감이 intake 없이 첫 패스에 구현됐고 그 회차의 `items-pass`
                                   # 값이 `[]`였다). 레코드는 이슈 id 하나이고 주 이슈는 들지 않는다
-                                  # — 브리프가 「주 이슈」를 따로 적는다. 컬렉션은 회차 첫 노드
-                                  # round-blocked-reset에서 비므로 앞 회차 목록이 새지 않는다
+                                  # — 브리프가 「주 이슈」를 따로 적는다. 컬렉션은 회차 첫머리의
+                                  # batch-clear가 비므로 앞 회차 목록이 새지 않는다
                                   # (claunch-0adj8). 이 노드는 루프 몸의 마지막이 아니므로
                                   # `items`가 모으는 값(queue-next의 기록)은 그대로다.
                                   - id: batch-record
@@ -10600,9 +10622,13 @@ procedures:
                                             max: 10
                                             do:
                                               - id: batch-record-one
+                                                # 트리 노드는 combinator/control 키가
+                                                # 하나 있어야 해서 cond로 감쌌다. 레코드가
+                                                # 하나뿐인 갈래와 빈 갈래를 함께 둔다.
                                                 cond:
                                                   - if: "true"
                                                     then: []
+                                                  - else: []
                                                 do:
                                                   - push:
                                                       to: batch
@@ -10657,7 +10683,7 @@ procedures:
                                           then: {break: items}
                           # 「함께 실린 이슈」의 값은 이 노드가 아니라 컬렉션 `batch`다
                           # (claunch-az237.28): `item` 절차가 구현한 일감을 회차 안에서
-                          # 쌓고, 회차 첫 노드(round-blocked-reset)에서 비운다. 그래서
+                          # 쌓고, 회차 첫머리의 batch-clear가 비운다. 그래서
                           # `result` 표의 회차 경계 성질(라벨마다 한 칸이고 비워지지
                           # 않는다 — cflow2/runtime.py의 node_key·_complete)에 기대지
                           # 않는다. 이 cond는 이제 배치 루프를 여는 스위치 하나다:

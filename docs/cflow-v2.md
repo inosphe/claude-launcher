@@ -5021,8 +5021,8 @@ PR은 닫고 브랜치는 지웠다.
   (`mode: stack-only`)에는 적용하지 않는다.
 - 마커를 쓰는 작업은 `nodes.pr-submitted-mark`다. 대상은 주 이슈와 컬렉션
   `batch`의 실린 이슈 전부이고(주 이슈가 증거 코멘트를 갖고 나머지는
-  `batch of <주 이슈>` 한 줄, `batch`는 회차 첫 노드 `round-blocked-reset`에서
-  비며 기록자는 `item` 패스의 `commit.issues`다 — claunch-az237.28),
+  `batch of <주 이슈>` 한 줄, `batch`는 회차 첫머리의 `batch-clear` 노드가 비우고
+  기록자는 `item` 패스의 `commit.issues`다 — claunch-az237.28),
   상태 전이는 `integration-request`가 하던 것과 같다 — 다른 점은 머지가 없다는
   것이다.
 - `pr-submitted`는 `land.returns`에 선언된 다섯째 결과다. `worker-round`의 배치

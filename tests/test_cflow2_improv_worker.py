@@ -2657,16 +2657,16 @@ def test_landing_leader_ask_wires_an_unwired_root_leader(monkeypatch):
 # -- claunch-106mn: the peer-review question names the round's issue --------
 
 
-def _batch_collection(reset_at=None):
+def _batch_collection():
     """The ``batch`` declaration the definition carries (claunch-az237.28).
 
     Copied from the canon by the tests that build their own chart, so the
-    scripts here and the definition cannot drift on the key or the lifecycle.
+    scripts here and the definition cannot drift on the key. The round
+    boundary is an effect node in the canon (``batch-clear``), so the
+    declaration itself carries no ``lifecycle``.
     """
     spec = {"kind": "queue", "key": "issue", "item": {"issue": "str"},
             "access": {"push": ["driver"], "set": ["driver"], "remove": ["driver"]}}
-    if reset_at:
-        spec["lifecycle"] = {"reset_at": list(reset_at), "drop": "all"}
     return {"batch": spec}
 
 
@@ -2809,16 +2809,17 @@ def _batch_column_chart(doc):
     """The real ``items-pass`` node from the canon, with its surroundings
     stubbed, called twice: ``full`` (a batch of two) then ``stack-only``.
 
-    The round opens with a stub ``round-blocked-reset`` — the node the
-    ``batch`` collection's ``lifecycle.reset_at`` names — so the clearing of
-    the column at a round boundary is the canon's, and the recording node is
-    the real ``batch-record`` under the ``items`` loop."""
+    The round opens with a stub ``round-blocked-reset`` and the canon's real
+    ``batch-clear`` node, so the clearing of the column at a round boundary is
+    the definition's own, and the recording node is the real ``batch-record``
+    under the ``items`` loop."""
     import json
 
     from claude_launcher.cflow2 import frontend, runtime
 
     ip = _batch_step(doc, "items-pass")
-    reset_at = doc["collections"]["batch"]["lifecycle"]["reset_at"]
+    [clear] = [s for s in doc["procedures"]["worker-round"]["body"]
+               if isinstance(s, dict) and s.get("id") == "batch-clear"]
 
     def task_of(name, src, prompt=None):
         keeps = ("title", "returns", "effects")
@@ -2827,7 +2828,7 @@ def _batch_column_chart(doc):
 
     flow = {
         "cflow": 2, "name": "batch-column",
-        "collections": _batch_collection(reset_at=reset_at),
+        "collections": _batch_collection(),
         "data": {"claim": {"issue": "CLAIM-0", "how": "claimed"}},
         "nodes": {"item-intake": task_of("item-intake", doc["nodes"]["item-intake"]),
                   # the brief's own line, so the rendered text is measured through
@@ -2851,7 +2852,7 @@ def _batch_column_chart(doc):
                              "body": [{"id": "round-blocked-reset",
                                        "call": "round-blocked-mark",
                                        "with": {"blocked": False}},
-                                      ip, "peer-review"]},
+                                      clear, ip, "peer-review"]},
         },
         "body": [{"id": "round-one", "call": "worker-round", "with": {"mode": "full"}},
                  {"id": "round-two", "call": "worker-round", "with": {"mode": "stack-only"}}],
@@ -2955,7 +2956,17 @@ def test_the_batch_column_wiring_in_the_canon():
     spec = doc["collections"]["batch"]
     assert spec["kind"] == "queue" and spec["key"] == "issue"
     assert spec["item"] == {"issue": "str"}
-    assert spec["lifecycle"] == {"reset_at": ["round-blocked-reset"], "drop": "all"}
+    assert "lifecycle" not in spec
+
+    # the round boundary is the canon's own node, right after the round's first
+    # one: a `do:` entry takes collection ops only, so the clear is a node
+    body = doc["procedures"]["worker-round"]["body"]
+    ids = [s.get("id") if isinstance(s, dict) else s for s in body]
+    assert ids.index("batch-clear") == ids.index("round-blocked-reset") + 1, ids
+    [clear] = [s for s in body if isinstance(s, dict) and s.get("id") == "batch-clear"]
+    sweep = clear["foreach"]
+    assert sweep["in"] == "items('batch')" and sweep["as"] == "carried"
+    assert sweep["do"][0]["do"][0]["remove"] == {"in": "batch", "key": "$carried.issue"}
 
     # the item procedure reports the extras; nothing else judges them
     assert doc["nodes"]["commit"]["returns"]["ok"]["issues"] == "list?"
