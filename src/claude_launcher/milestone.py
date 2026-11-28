@@ -134,6 +134,57 @@ def _rows(data) -> List[dict]:
     return []
 
 
+class _Snapshot:
+    """A board's reads, each queried once, for the span of one public call.
+
+    A scheduler step asks the same three questions several times: an epic's
+    ``list --label spec:<name>`` and ``show --include-dependents`` are read by
+    :func:`find_epic` and again by :func:`children`, and :func:`state` reaches
+    both twice more through :func:`clerk_checks`. Every read is a process and
+    a board query, so over a network board the repeat is the whole cost.
+
+    The board cannot change while one call is reading it (the entries that
+    take a snapshot -- :func:`state`, :func:`scope_rows`, and the checks
+    :func:`assign` makes before it writes -- are read-only), so the repeat
+    answers are the same. Writes are not cached and are not expected here: a
+    snapshot's life ends at the first write of its call. It is never kept
+    beyond that call -- not on the board, not on the module -- because a
+    cached read that outlives the write it should see is a stale answer
+    (claunch-cc1j6).
+
+    Rows are shared between the readers of one call, as the helpers already
+    treat them (they read fields and build new lists).
+    """
+
+    def __init__(self, board) -> None:
+        self._board = board
+        self._memo: Dict[tuple, object] = {}
+
+    def _once(self, key: tuple, read, *args):
+        if key not in self._memo:
+            self._memo[key] = read(*args)
+        return self._memo[key]
+
+    def list_label(self, label: str) -> List[dict]:
+        return self._once(("list_label", label), self._board.list_label, label)
+
+    def show(self, issue: str) -> dict:
+        return self._once(("show", issue), self._board.show, issue)
+
+    def ready(self, epic: str) -> List[dict]:
+        return self._once(("ready", epic), self._board.ready, epic)
+
+    def __getattr__(self, name):
+        # Everything else -- the writes included -- is the board's own.
+        return getattr(self._board, name)
+
+
+def _snapshot(board):
+    """``board`` with one call's reads memoized; a snapshot is reused as is,
+    so an entry that calls another (``assign`` -> ``state``) shares one."""
+    return board if isinstance(board, _Snapshot) else _Snapshot(board)
+
+
 class CliBoard:
     """The board through ``claunch beads`` in ``cwd`` (the repository whose
     board holds the milestone; a worktree resolves to its root's board)."""
@@ -568,7 +619,11 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
     per waiting scope. When the records cannot be read (GDS6 UNREACHABLE) the
     gate opens: nothing moves to ``clerk_wait`` and :func:`assign` records
     the assignment as unchecked. ``clerk`` may be passed in (one read per
-    pass; :func:`clerk_checks` answers)."""
+    pass; :func:`clerk_checks` answers).
+
+    The board is read through one :class:`_Snapshot`, so the questions this
+    answer needs are asked once each however many helpers ask them."""
+    board = _snapshot(board)
     epic = find_epic(board, name)
     kids = children(board, name, epic["id"])
     scopes = [r for r in kids if is_scope(r)]
@@ -714,7 +769,9 @@ def scope_rows(board, name: str, clerk: Optional[dict] = None) -> List[dict]:
     stale_wait, unchecked}`` -- why it waits, what clears it and who that is;
     a scope assigned while the records could not be read says so from its
     ``CLERK UNCHECKED`` comment. Reads only (the clerk read is one cached GET
-    pair unless ``clerk`` is passed in)."""
+    pair unless ``clerk`` is passed in); the board is read through one
+    :class:`_Snapshot`, so a scope's comments are asked for once."""
+    board = _snapshot(board)
     ck = clerk if clerk is not None else clerk_checks(board, name)
     epic = find_epic(board, name)
     scopes = sorted((r for r in children(board, name, epic["id"]) if is_scope(r)),
@@ -826,7 +883,10 @@ def ready(board, name: str) -> List[dict]:
     br's ``ready --parent`` answers direct children; bd 1.3.4's answers every
     descendant ("Filter to descendants", no direct-only flag), so the rows are
     kept to the epic's parent-child dependents (:func:`children`) -- a
-    worker's sub-issue under a scope is not handed out on either binary."""
+    worker's sub-issue under a scope is not handed out on either binary.
+
+    One :class:`_Snapshot` answers its three questions once each."""
+    board = _snapshot(board)
     epic = find_epic(board, name)
     direct = {r.get("id") for r in children(board, name, epic["id"])}
     return [r for r in board.ready(epic["id"]) if is_scope(r) and r.get("id") in direct]
@@ -894,8 +954,12 @@ def assign(board, name: str, scope: str, worker: str, *,
     host = str(host or "").strip()
     if host and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", host):
         raise MilestoneError(f"--host {host!r}: a host name (letters, digits, . _ -)")
-    row = _scope(board, name, scope)
-    st = state(board, name, concurrency=concurrency)
+    # The checks below read the epic, its children and the ready query four
+    # times over; one snapshot answers each once (claunch-cc1j6). Its life
+    # ends at the first write, which goes to the board itself.
+    snap = _snapshot(board)
+    row = _scope(snap, name, scope)
+    st = state(snap, name, concurrency=concurrency)
     clerk = st.get("clerk") or {}
     if scope in st.get("clerk_wait", []):
         why = str((clerk.get("text") or {}).get(scope) or (clerk.get("kinds") or {}).get(scope) or "")
