@@ -317,16 +317,29 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.strictEqual(view.byClass('thh-tree').length, 1);
   const groups = view.byClass('thh-group');
   assert.deepStrictEqual(groups.map(g => g.dataset.session), ['s2', 's1']);
-  assert.deepStrictEqual(groups[1].byClass('thh-trow').map(r => r.dataset.thread), ['th-2', 'th-1']);
+  // A closed thread with nothing said since the close waits under the list
+  // (claunch-8aw16.16): the group's rows are the open ones, and the folded
+  // section at the bottom of the list carries the closed one.
+  assert.deepStrictEqual(groups[1].byClass('thh-trow').map(r => r.dataset.thread), ['th-1']);
+  const fold = view.byClass('thh-closed-toggle');
+  assert.strictEqual(fold.length, 1, 'the closed thread waits behind one toggle');
+  assert.ok(fold[0].textContent.includes('닫힌 쓰레드 1개'), 'the toggle counts them');
+  fold[0].listeners.click();
+  await settle();
+  assert.deepStrictEqual(view.byClass('thh-closed-kids')[0].byClass('thh-trow').map(r => r.dataset.thread),
+                         ['th-2'], 'opening it draws the closed thread');
+  view.byClass('thh-closed-toggle')[0].listeners.click();
+  await settle();
+  assert.strictEqual(view.byClass('thh-closed-kids').length, 0, 'and shutting it folds them away again');
   assert.ok(groups[1].byClass('thh-srow')[0].textContent.includes('2 thread(s) · 1 open'));
   // Each list row carries its thread's id, not only the title.
   assert.deepStrictEqual(groups[1].byClass('thh-trow').map(r => r.byClass('thh-id')[0].textContent),
-                         ['th-2', 'th-1']);
+                         ['th-1']);
   assert.ok(view.byClass('thh-detail')[0].textContent.includes('Pick a thread'));
 
   // Picking a thread reads only that one; the list is not fetched again.
   calls.length = 0;
-  groups[1].byClass('thh-trow')[1].listeners.click();
+  groups[1].byClass('thh-trow')[0].listeners.click();
   await settle();
   assert.deepStrictEqual(calls, ['/api/threads/th-1?before=0&limit=20&mark_read=1']);
   const shown = view.byClass('thh-detail')[0];
@@ -339,15 +352,21 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   view.byClass('thh-group')[1].byClass('thh-srow')[0].listeners.click();
   assert.strictEqual(view.byClass('thh-group')[1].byClass('thh-trow').length, 0);
   view.byClass('thh-group')[1].byClass('thh-srow')[0].listeners.click();
-  assert.strictEqual(view.byClass('thh-group')[1].byClass('thh-trow').length, 2);
+  assert.strictEqual(view.byClass('thh-group')[1].byClass('thh-trow').length, 1);   // th-2 is folded
 
   // Back to a thread read before: its kept conversation shows at once, with
   // no Loading… in between, and is read again behind it (claunch-m793w).
-  view.byClass('thh-group')[1].byClass('thh-trow')[0].listeners.click();   // th-2
+  // th-2 is closed, so it is reached through the folded section
+  // (claunch-8aw16.16) and goes back into it before the next pick.
+  view.byClass('thh-closed-toggle')[0].listeners.click();
+  await settle();
+  view.byClass('thh-closed-kids')[0].byClass('thh-trow')[0].listeners.click();   // th-2
   await settle();
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-2');
+  view.byClass('thh-closed-toggle')[0].listeners.click();
+  await settle();
   calls.length = 0;
-  view.byClass('thh-group')[1].byClass('thh-trow')[1].listeners.click();   // th-1 again
+  view.byClass('thh-group')[1].byClass('thh-trow')[0].listeners.click();   // th-1 again
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-1', 'the kept conversation, before the read answers');
   assert.ok(view.byClass('thh-detail')[0].textContent.includes('body of th-1'));
   await settle();
@@ -472,7 +491,9 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.deepStrictEqual(calls, ['/api/threads/th-3?before=0&limit=20&mark_read=1']);
   assert.strictEqual(view.byClass('thh-tree').length, 0);
   const flat = view.byClass('thh-flat')[0];
-  assert.deepStrictEqual(flat.byClass('thh-trow').map(r => r.dataset.thread), ['th-3', 'th-2', 'th-1']);
+  // th-2 is closed and quiet, so newest folds it under the list too
+  // (claunch-8aw16.16): the flat list is the open ones.
+  assert.deepStrictEqual(flat.byClass('thh-trow').map(r => r.dataset.thread), ['th-3', 'th-1']);
   assert.strictEqual(flat.byClass('thh-badge').length, 1);
   assert.ok(flat.byClass('thh-trow')[0].textContent.includes('newest'));
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-3');
@@ -507,7 +528,12 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   // user's report was "누르면 다시 이 선택지로 돌아간다"; the committed harness
   // pinned the old behaviour, so this block is the reproduction of what it
   // actually did -- the mode changed under the reader.
-  view.byClass('thh-trow').find(r => r.dataset.thread === 'th-2').listeners.click();
+  // th-2 is closed, so it is drawn in the folded section (claunch-8aw16.16)
+  // -- opened here to press it, and the point of the block is the mode.
+  view.byClass('thh-closed-toggle')[0].listeners.click();
+  await settle();
+  view.byClass('thh-closed-kids')[0].byClass('thh-trow')
+    .find(r => r.dataset.thread === 'th-2').listeners.click();
   await settle();
   assert.strictEqual(page.state.view, 'newest', 'the mode stays newest');
   assert.strictEqual(view.byClass('thh-detail')[0].dataset.thread, 'th-2', 'the pressed thread is shown');
@@ -587,6 +613,74 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.deepStrictEqual(view.byClass('thh-group').map(g => g.dataset.session), ['s1']);
   assert.deepStrictEqual(view.byClass('thh-session')[0].children.map(o => o.value), ['', 's2', 's1']);
   assert.strictEqual(view.byClass('thh-session')[0].value, 's1');
+
+  // ---- a closed thread with posts since the close stays in the list ----
+  // (claunch-8aw16.16, review finding): every fixture above carries only the
+  // quiet closed thread (th-2), so the renderer's 「새 글 N」 chip and the rule
+  // that keeps such a thread OUT of the folded section were never exercised
+  // on this page. th-n2 took two messages after it was closed; th-n3 is quiet.
+  const npRow = (id, extra = {}) =>
+    ({ id, session: 's1', title: `title ${id}`, status: 'open',
+       updated_at: '2026-10-15T10:06:00+00:00', messages: 1, excerpt: id, ...extra });
+  const npIndex = {
+    threads: [
+      npRow('th-n1'),
+      npRow('th-n2', { status: 'closed', new_posts: 2 }),
+      npRow('th-n3', { status: 'closed', new_posts: 0 }),
+    ],
+    sessions: [{ session: 's1', threads: 3, open: 1, updated_at: '2026-10-15T10:06:00+00:00' }],
+    all_sessions: [{ session: 's1', threads: 3 }],
+    total: 3, truncated: false,
+  };
+  ctx.api = async url => {
+    calls.push(url);
+    const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
+    const data = url.startsWith('/api/threads/index') ? npIndex
+      : m ? { thread: { ...npIndex.threads.find(t => t.id === m[1]) },
+              messages: [{ seq: 1, thread: m[1], author: 'user', body: `body of ${m[1]}`,
+                           at: '2026-10-15T10:00:00+00:00' }], more: false }
+      : { error: 'unexpected ' + url };
+    return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
+  };
+  // stop() first: open() on an already-listed page keeps the index it has,
+  // and this block needs the one above.
+  page.stop();
+  page.open('tree', 'th-n1');
+  await settle();
+  // This block starts shut and puts the fold back as it found it: a later
+  // section reads a folded row and depends on it being open.
+  const foldWasOpen = view.byClass('thh-closed-kids').length > 0;
+  if (foldWasOpen) {
+    view.byClass('thh-closed-toggle')[0].listeners.click();
+    await settle();
+  }
+  assert.deepStrictEqual(view.byClass('thh-closed-toggle').map(b => b.textContent),
+                         ['닫힌 쓰레드 1개 펼치기 ▾'],
+                         'only the quiet closed thread is folded');
+  const treeLive = view.byClass('thh-tree')[0].byClass('thh-trow');
+  assert.deepStrictEqual(treeLive.map(r => r.dataset.thread), ['th-n1', 'th-n2'],
+                         'tree: a closed thread with new posts is a list row');
+  const np2 = treeLive.find(r => r.dataset.thread === 'th-n2');
+  assert.deepStrictEqual(np2.byClass('thh-newposts').map(s => s.textContent), ['새 글 2'],
+                         'tree: the row says how many came after the close');
+  view.byClass('thh-closed-toggle')[0].listeners.click();
+  await settle();
+  assert.deepStrictEqual(view.byClass('thh-closed-kids')[0].byClass('thh-trow').map(r => r.dataset.thread),
+                         ['th-n3'], 'the quiet one is the thread under the fold');
+  view.byClass('thh-closed-toggle')[0].listeners.click();
+  await settle();
+  modeTabs()[1].listeners.click();
+  await settle();
+  const flatLive = view.byClass('thh-flat')[0].byClass('thh-trow');
+  assert.deepStrictEqual(flatLive.map(r => r.dataset.thread), ['th-n1', 'th-n2'],
+                         'newest: the closed thread with new posts stays in the flat list');
+  assert.deepStrictEqual(flatLive.find(r => r.dataset.thread === 'th-n2')
+                           .byClass('thh-newposts').map(s => s.textContent),
+                         ['새 글 2'], 'newest: the chip is drawn on the flat row too');
+  if (foldWasOpen && !view.byClass('thh-closed-kids').length) {
+    view.byClass('thh-closed-toggle')[0].listeners.click();
+    await settle();
+  }
 
   // feed is the card list again, from the history route.
   page.state.session = '';

@@ -8,7 +8,7 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 
 | 부분 | 위치 | 내용 |
 |---|---|---|
-| 저장소 | `src/claude_launcher/threads/store.py` | 데몬 SQLite `daemon_dir()/threads.sqlite3`. 표 `threads`(세션, 제목, open/closed, 연 쪽, 마지막 seq, 에이전트가 읽은 seq, 사용자가 읽은 seq와 그 시각 `user_read`·`user_read_at`)와 `messages`(전역 seq, author `user`/`agent`, 본문, 첨부 이미지) |
+| 저장소 | `src/claude_launcher/threads/store.py` | 데몬 SQLite `daemon_dir()/threads.sqlite3`. 표 `threads`(세션, 제목, open/closed, 연 쪽, 마지막 seq, 에이전트가 읽은 seq, 사용자가 읽은 seq와 그 시각 `user_read`·`user_read_at`, 닫힌 순간의 seq `closed_seq`)와 `messages`(전역 seq, author `user`/`agent`, 본문, 첨부 이미지) |
 | HTTP | `src/claude_launcher/daemon/threads_api.py` | `/api/threads` 라우트. 사용자 메시지를 세션 터미널에 전달 |
 | MCP | `src/claude_launcher/threads_mcp.py` | `thread_list` / `thread_read` / `thread_reply` / `thread_ask` / `thread_open` / `thread_close` / `thread_invite` / `thread_uninvite` |
 | 웹 | `src/claude_launcher/web/static/threads-pane.js` | 터미널 헤더의 `🗪 threads` 버튼, 분할 영역(`#term-wf`)의 쓰레드 목록·대화·입력창 |
@@ -33,8 +33,14 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 
 - 사용자는 모든 세션의 쓰레드에 쓸 수 있다. 세션은 자기 쓰레드와 게스트로 초대된 쓰레드에만 쓸 수 있다(그 밖의 쓰레드는 403).
   게스트는 메시지만 쓸 수 있고 닫기·이름 변경·초대는 할 수 없다(아래 「게스트」).
-- 닫힌 쓰레드에 사용자나 소유 세션이 메시지를 쓰면 다시 열린다. 게스트의 메시지는 기록되지만 쓰레드는 닫힌 채로
-  남는다(claunch-mgh8x): 게스트는 닫기와 마찬가지로 다시 열기도 할 수 없다.
+- 닫힌 쓰레드를 다시 여는 것은 **사용자의 글뿐**이다(claunch-8aw16.16). 소유 세션의 답장과 게스트의 메시지는
+  기록되고 쓰레드는 닫힌 채로 남는다(게스트는 claunch-mgh8x). 닫힘은 사용자가 목록을 정리하는 수단이고, 에이전트의
+  답장은 그 쓰레드의 메시지이지 목록에 다시 올릴 이유가 아니다 — MCP `thread_reply`는 그때 응답에
+  `stayed_closed`(와 `closed_note`)를 실어 그 사실을 알린다.
+- 닫힌 뒤 들어온 글은 숨기지 않는다: 쓰레드 행이 `closed_seq`(닫힌 순간의 `last_seq`)와 `new_posts`
+  (`last_seq - closed_seq`, 열린 쓰레드는 0)를 싣고, 패널·쓰레드 페이지의 목록은 `new_posts > 0`인 닫힌 쓰레드를
+  접힘 구역에 넣지 않고 「닫힘 · 새 글 N」 칩과 함께 항상 보여 준다. 그 밖의 닫힌 쓰레드는 목록 아래
+  「닫힌 쓰레드 N개」 접힘 구역(기본 접힘)에 모인다.
 - 세션 하나당 열린 쓰레드는 50개까지다(`MAX_OPEN_PER_SESSION`).
 - 세션이 종료(exited) 상태면 메시지는 쓰레드에 남고, 전달 블록은 세션별 journal
   `<세션 디렉터리>/thread-notices.jsonl`(`daemon/thread_notices.py`)에 `queued`로 쌓인다. 그 세션이 respawn되거나

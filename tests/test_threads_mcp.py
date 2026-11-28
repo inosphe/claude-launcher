@@ -353,6 +353,34 @@ def test_a_reply_names_the_message_it_answers(monkeypatch):
     assert "m-xxxxxxxx" in body and "reply_to" in body
 
 
+def test_a_reply_to_a_closed_thread_says_it_stayed_closed(monkeypatch):
+    """claunch-8aw16.16: an agent's reply does not reopen a closed thread, so
+    the write's answer has to say that -- silence would read as "it is open
+    again". An open thread's answer gains nothing."""
+    class ClosedClient(Client):
+        def post(self, path, body):
+            self.calls.append(("POST", path, body))
+            return {"thread": {"id": "th-1", "status": "closed"}, "message": {"id": "m-1"}}
+
+    client = ClosedClient()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    res = threads_mcp.call_tool("thread_reply", {"thread_id": "th-1", "text": "메모"})
+    assert res["thread"]["status"] == "closed"
+    assert res["stayed_closed"] is True
+    assert "did not reopen it" in res["closed_note"] and "user" in res["closed_note"]
+    tools = {t["name"]: t for t in threads_mcp.TOOLS}
+    assert "does NOT reopen it" in tools["thread_reply"]["description"]
+    assert "stayed_closed" in tools["thread_reply"]["description"]
+    body = prompt_packs.shipped("mcp-threads").body
+    assert "does not reopen a closed" in body and "stayed_closed" in body   # the pack says the rule too
+
+    open_res = Client()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: open_res)
+    plain = threads_mcp.call_tool("thread_reply", {"thread_id": "th-1", "text": "메모"})
+    assert "stayed_closed" not in plain
+
+
 def test_a_reply_carries_the_messages_it_embeds(monkeypatch):
     """claunch-8aw16.10: thread_reply takes 'embeds' -- other threads' messages
     to show as cards in this one -- and the handler passes the references

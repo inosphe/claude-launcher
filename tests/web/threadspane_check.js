@@ -331,9 +331,21 @@ const bubbleFire = (node, type = "click") => {
   await settle();
   assert.equal(calls[0][1], "/api/threads?session=s1");
   const items = host.querySelectorAll(".th-item");
-  assert.deepEqual(items.map((i) => i.dataset.id), ["th-1", "th-2"]);
+  // A closed thread with nothing said since the close waits under the list
+  // behind one toggle (claunch-8aw16.16); the row is the same row when the
+  // section is opened.
+  assert.deepEqual(items.map((i) => i.dataset.id), ["th-1"], "the list holds the open thread");
   assert.ok(items[0].classList.contains("on"), "the first open thread is shown");
-  assert.ok(items[1].classList.contains("closed"));
+  const closedToggle = host.querySelector(".th-closed-toggle");
+  assert.ok(closedToggle, "the quiet closed thread waits behind a toggle");
+  closedToggle.fire("click");
+  await settle();
+  const folded = host.querySelectorAll(".th-item");
+  assert.deepEqual(folded.map((i) => i.dataset.id), ["th-1", "th-2"], "opening the section draws the closed thread");
+  assert.ok(folded[1].classList.contains("closed"));
+  closedToggle.fire("click");
+  await settle();   // and back shut: the rest of this harness reads the list as it was
+  assert.deepEqual(host.querySelectorAll(".th-item").map((i) => i.dataset.id), ["th-1"]);
   const msgs = host.querySelectorAll(".th-msg");
   assert.equal(msgs.length, 2);
   assert.equal(msgs[0].querySelector(".th-msg-body").textContent, "<b>why json?</b>", "user text stays text");
@@ -778,7 +790,13 @@ const bubbleFire = (node, type = "click") => {
   rbox = host.querySelector(".th-rename-input");
   rbox.value = "abandoned";
   rbox.fire("input");
+  // The other thread is a closed one, so it stands under the fold
+  // (claunch-8aw16.16): open the section to reach it, then shut it again.
+  host.querySelector(".th-closed-toggle").fire("click");
+  await settle();
   host.querySelectorAll(".th-item")[1].fire("click");
+  await settle();
+  host.querySelector(".th-closed-toggle").fire("click");
   await settle();
   assert.ok(!host.querySelector(".th-rename-input"), "another thread opens without a box");
   host.querySelectorAll(".th-item")[0].fire("click");
@@ -788,6 +806,8 @@ const bubbleFire = (node, type = "click") => {
   assert.equal(host.querySelector(".th-rename-input").value, "Log format v2", "the abandoned draft is gone");
   host.querySelector(".th-rename-cancel").fire("click");
   // a double click in the list opens that thread with its title in a box
+  host.querySelector(".th-closed-toggle").fire("click");   // the closed row lives under the fold
+  await settle();
   host.querySelectorAll(".th-item")[1].fire("dblclick");
   await settle();
   rbox = host.querySelector(".th-rename-input");
@@ -2753,6 +2773,51 @@ const bubbleFire = (node, type = "click") => {
     more.fire("click");
     await settle();
     assert.equal(nh.querySelectorAll(".th-item").length, 40, "the next page is drawn");
+    P.unmount();
+  }
+
+  /* the 「쓰레드 더 보기」 count is the live list's (claunch-8aw16.16 review):
+     the page is drawn from `live`, so the rows left out of it are live's
+     remainder. Counting the whole `threads` array added the folded closed
+     threads to a button that cannot draw them. Fixture: 25 open + 1 closed
+     with new posts (in the list) + 5 quiet closed (folded under it) -- 31
+     rows, 26 live, 20 drawn, so the button says 6; counting all of them
+     would say 11. */
+  {
+    const rows = [];
+    for (let i = 0; i < 25; i++) {
+      rows.push({id: `th-o${i}`, title: `O${i}`, status: "open", opened_by: "user", last_seq: 0, last: null});
+    }
+    rows.push({id: "th-cn", title: "C with posts", status: "closed", new_posts: 2,
+               opened_by: "user", last_seq: 3, last: null});
+    for (let i = 0; i < 5; i++) {
+      rows.push({id: `th-c${i}`, title: `C${i}`, status: "closed", new_posts: 0,
+                 opened_by: "user", last_seq: 0, last: null});
+    }
+    const capi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: rows.slice(), open: 26, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-")) doc = {thread: rows[0], messages: []};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const ch = document.createElement("div");
+    P.mount(ch, "s1", {api: capi, storageKey: "ck"});
+    await settle();
+    // An earlier block may have left the folded section open; this block
+    // counts the list's own rows, so it starts shut.
+    if (ch.querySelectorAll(".th-closed-sec").length) {
+      ch.querySelector(".th-closed-toggle").fire("click");
+      await settle();
+    }
+    assert.equal(ch.querySelectorAll(".th-item").length, 20, "twenty live rows first");
+    const more = ch.querySelector(".th-more");
+    assert.ok(more && more.textContent.includes("6개"),
+              "the button counts the live rows left (26 - 20), not the folded ones");
+    assert.ok(!more.textContent.includes("11개"),
+              "the five quiet closed threads are folded, so they are not in this count");
+    more.fire("click");
+    await settle();
+    assert.equal(ch.querySelectorAll(".th-item").length, 26, "the rest of the live rows are drawn");
     P.unmount();
   }
 

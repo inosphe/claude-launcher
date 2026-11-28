@@ -63,6 +63,10 @@
     // Favorite marks posted from this page and not yet read back: the row
     // shows the pressed state until the next index answer carries it.
     favoriting: new Map(),
+    // Whether the list's folded section of closed threads is open
+    // (claunch-8aw16.16). Shut by default; a closed thread with messages
+    // since the close is never in it.
+    closedOpen: false,
     // Where the conversation on screen starts being unread (claunch-8aw16.6).
     // The first answer for a thread carries `user_read_before` -- where the
     // person stood when they opened it -- and that is what the marks are drawn
@@ -1267,6 +1271,15 @@
     if (newest) line.append(node("span", "thh-badge", "newest"));
     if (withSession) line.append(node("span", "thh-sess", t.session));
     line.append(node("span", "thh-title", t.title), node("span", `thh-state thh-${t.status}`, t.status));
+    // A closed thread with messages since the close (claunch-8aw16.16) says
+    // how many; that is why it is in this list at all -- the quiet ones are
+    // folded under it.
+    const since = Number(t.new_posts) || 0;
+    if (t.status === "closed" && since > 0) {
+      const n = node("span", "thh-newposts", `새 글 ${since}`);
+      n.title = `닫힌 뒤 ${since}개의 글이 더 들어왔습니다 — 닫힘은 유지됩니다`;
+      line.append(n);
+    }
     if (unseen) {
       const mark = node("span", "thh-unreadn", `${unseen} 안 읽음`);
       mark.title = "사용자가 아직 열지 않은 메시지";
@@ -1475,10 +1488,47 @@
     });
   }
 
+  /* Closed threads with nothing said since the close wait under the list,
+     counted, behind one toggle (claunch-8aw16.16); a closed thread that took
+     messages stays where it is, with its 「새 글 N」 mark. One function for
+     both modes, and the same rule as the session pane's list, so the two
+     screens cannot drift. */
+  function splitClosed(threads) {
+    const live = [], quiet = [];
+    for (const t of threads || []) {
+      if (t.status === "closed" && !(Number(t.new_posts) > 0)) quiet.push(t);
+      else live.push(t);
+    }
+    return {live, quiet};
+  }
+
+  function closedFold(quiet, withSession) {
+    const open = !!state.closedOpen;
+    const box = node("div", "thh-closed-sec");
+    const toggle = node("button", "thh-row thh-closed-toggle",
+      open ? `닫힌 쓰레드 ${quiet.length}개 접기` : `닫힌 쓰레드 ${quiet.length}개 펼치기 ▾`);
+    toggle.type = "button";
+    toggle.setAttribute?.("aria-expanded", String(open));
+    toggle.title = "닫힌 쓰레드입니다 — 닫힌 뒤 새 글이 있는 쓰레드는 접히지 않고 목록에 남습니다";
+    toggle.addEventListener("click", () => {
+      state.closedOpen = !state.closedOpen;
+      render();
+    });
+    box.append(toggle);
+    if (open) {
+      const kids = node("div", "thh-closed-kids");
+      for (const t of quiet) kids.append(threadRow(t, {withSession}));
+      box.append(kids);
+    }
+    return box;
+  }
+
   function treeList(index) {
     const list = node("nav", "thh-list thh-tree");
+    const split = splitClosed(index.threads);
+    const quiet = split.quiet;
     const bySession = new Map(index.sessions.map(s => [s.session, []]));
-    const page = listPage(index.threads);
+    const page = listPage(split.live);
     for (const t of page.shown) bySession.get(t.session)?.push(t);
     for (const s of index.sessions) {
       const drawn = bySession.get(s.session) || [];
@@ -1513,16 +1563,21 @@
       }
       list.append(group);
     }
+    // Outside the session groups, so each folded row names its session --
+    // the group head above it does not cover these.
+    if (quiet.length) list.append(closedFold(quiet, true));
     return list;
   }
 
   function flatList(index) {
     const list = node("nav", "thh-list thh-flat");
-    const page = listPage(index.threads);
+    const split = splitClosed(index.threads);
+    const page = listPage(split.live);
     page.shown.forEach((t, i) => list.append(threadRow(t, { withSession: true, newest: i === 0 })));
     if (page.more) {
-      list.append(node("p", "wf-note thh-more", `Showing ${page.shown.length} of ${index.threads.length} threads — scroll for more.`));
+      list.append(node("p", "wf-note thh-more", `Showing ${page.shown.length} of ${split.live.length} threads — scroll for more.`));
     }
+    if (split.quiet.length) list.append(closedFold(split.quiet, true));
     return list;
   }
 

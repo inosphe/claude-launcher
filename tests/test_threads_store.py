@@ -477,6 +477,44 @@ def test_t10_a_guest_post_does_not_reopen_a_closed_thread(st):
     assert st.get(tid)["status"] == "open"
 
 
+def test_t11_an_agent_post_does_not_reopen_a_closed_thread(st):
+    # claunch-8aw16.16 (A+B): closing is the person tidying the list, so the
+    # owner's reply is a message in the thread and not a reason to bring it
+    # back. The user's own post still reopens it.
+    tid = st.open("s1", "s1", "Deploy notes", "first")["thread"]["id"]
+    st.set_status(S.USER, tid, "closed")
+    res = st.post("s1", tid, "one more note")
+    assert res["reopened"] is False and res["as"] == S.AGENT
+    assert res["thread"]["status"] == "closed"
+    assert st.get(tid)["status"] == "closed"
+    assert res["message"]["body"] == "one more note"      # the message itself is kept
+    # ... and the thread says how much came after the close, so the list can
+    # keep showing it instead of folding it away.
+    assert res["thread"]["new_posts"] == 1
+    st.post("s1", tid, "and another")
+    assert st.get(tid)["new_posts"] == 2
+    assert st.post(S.USER, tid, "back to it")["reopened"] is True
+    assert st.get(tid)["status"] == "open"
+    assert st.get(tid)["new_posts"] == 0                   # an open thread has nothing to count
+
+
+def test_t11_new_posts_are_counted_from_the_closing_moment(st):
+    tid = st.open("s1", "s1", "topic", "one")["thread"]["id"]
+    st.post("s1", tid, "two")
+    assert st.get(tid)["new_posts"] == 0                   # never closed: nothing was missed
+    closed = st.set_status(S.USER, tid, "closed")["thread"]
+    assert closed["new_posts"] == 0 and closed["closed_seq"] == closed["last_seq"]
+    st.post("s1", tid, "three")                            # after the close
+    assert st.get(tid)["new_posts"] == 1
+    # Reopening and closing again moves the mark: what was said while it was
+    # open is not "since the close" any more.
+    st.post(S.USER, tid, "four")
+    again = st.set_status(S.USER, tid, "closed")["thread"]
+    assert again["new_posts"] == 0
+    st.post("s1", tid, "five")
+    assert st.get(tid)["new_posts"] == 1
+
+
 def test_t10_an_ended_guest_is_dropped_everywhere(st):
     # claunch-tee5g: the exit hook's store call.
     a = st.open(S.USER, "s1", "A")["thread"]["id"]
@@ -553,7 +591,7 @@ def test_t10_a_v5_database_is_rebuilt_to_v6_with_its_rows(tmp_path):
     S.ThreadStore(path)                                           # a second open is a no-op
     assert len(st.read("th-aaaaaa")["messages"]) == 3
     with sqlite3.connect(str(path)) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 13
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 14
     # v7 (claunch-vkkmp): the rows written before the column existed get an
     # id too, derived from their seq so the backfill cannot collide.
     ids = [m["id"] for m in st.read("th-aaaaaa")["messages"]]
@@ -1392,7 +1430,7 @@ def test_a_v8_database_gains_the_muted_column_with_every_row_off(tmp_path):
     assert store.get("th-old")["muted"] is False
     with sqlite3.connect(str(path)) as raw:
         assert raw.execute("SELECT muted FROM threads WHERE id = 'th-old'").fetchone()[0] == 0
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 14
 
 
 def test_open_takes_muted_and_set_muted_turns_it_both_ways(st):
@@ -1545,7 +1583,38 @@ def test_a_v11_guests_table_gains_the_brief_columns_read_as_the_reviewer(tmp_pat
     assert res["changed"] is True and res["previous"]["preset"] == "reviewer"
     assert st.brief_of("th-old", "s2")["preset"] == "investigator"
     with sqlite3.connect(str(path)) as raw:
-        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 13
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 14
+
+
+def test_a_v13_threads_table_gains_closed_seq_and_counts_nothing_new(tmp_path):
+    """A threads table written before closing remembered where it stood is
+    altered in place (claunch-8aw16.16). Its closed rows read `closed_seq` 0,
+    so a thread closed before this version is not credited with the messages
+    it already had: `new_posts` is 0 until something is said after a close
+    this version recorded."""
+    import sqlite3
+
+    path = tmp_path / "threads.sqlite3"
+    S.ThreadStore(path)
+    with sqlite3.connect(str(path)) as raw:
+        raw.executescript("""
+          INSERT INTO threads (id, session, title, status, opened_by, last_seq, created_at, updated_at)
+            VALUES ('th-old', 's1', 'Old', 'closed', 'user', 3, 't', 't');
+          INSERT INTO messages (seq, thread, session, author, body, at)
+            VALUES (1, 'th-old', 's1', 'user', 'one', 't'),
+                   (2, 'th-old', 's1', 'agent', 'two', 't'),
+                   (3, 'th-old', 's1', 'user', 'three', 't');
+          PRAGMA user_version = 13;
+        """)
+        raw.execute("ALTER TABLE threads DROP COLUMN closed_seq")
+    st = S.ThreadStore(path)
+    row = st.get("th-old")
+    assert row["closed_seq"] == 3 and row["new_posts"] == 0   # backfilled: nothing is "new" yet
+    st.post("s1", "th-old", "after the close")          # an agent's post: kept, not reopened
+    assert st.get("th-old")["status"] == "closed"
+    assert st.get("th-old")["new_posts"] == 1           # counted from 0: every message is "after"
+    with sqlite3.connect(str(path)) as raw:
+        assert raw.execute("PRAGMA user_version").fetchone()[0] == S.SCHEMA_VERSION == 14
 
 
 def test_guest_brief_normalise_and_render():

@@ -24,10 +24,14 @@ Rows:
             ``reverted_at`` (claunch-tpbqz)
 
 Who may write. The user (the dashboard) may open, post, close and reopen in
-any session's threads; a session may do the same only in its own. Posting to
-a closed thread reopens it: a reply is a reason to talk again. A guest's post
-is the exception (claunch-mgh8x): a guest may not reopen a thread any more
-than close it, so its message is kept and the thread stays closed.
+any session's threads; a session may do the same only in its own. Only the
+person's post reopens a closed thread (claunch-8aw16.16): closing is how the
+person tidies the list, and an agent's reply is a message in the thread, not
+a reason to bring it back. A guest's post does not reopen it either
+(claunch-mgh8x) -- a guest may not reopen a thread any more than close it.
+What arrived after the close is not lost to the list: the thread says how
+many messages came since (``new_posts``), and the pane keeps such a thread
+in the open list.
 
 ``agent_read`` is the seq of the last message the owning session has seen
 (it read the thread, or replied in it); user messages past it are what the
@@ -117,7 +121,7 @@ from . import guest_brief
 USER = "user"
 AGENT = "agent"
 GUEST = "guest"
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 MAX_TITLE = 200
 MAX_TOPIC = 500
@@ -305,6 +309,7 @@ CREATE TABLE IF NOT EXISTS threads (
     topic_summary TEXT,
     topic_by TEXT,
     topic_at TEXT,
+    closed_seq INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -571,6 +576,13 @@ def _thread(r: sqlite3.Row, unread: int = 0, last: Optional[dict] = None,
         "topic_summary": r["topic_summary"] if "topic_summary" in r.keys() else None,
         "topic_by": r["topic_by"] if "topic_by" in r.keys() else None,
         "topic_at": r["topic_at"] if "topic_at" in r.keys() else None,
+        # what ``last_seq`` was when the thread was closed (claunch-8aw16.16),
+        # and the messages that arrived after it. A closed thread with
+        # ``new_posts`` is drawn in the list, never folded away; an open one
+        # reads 0. Counted from seqs, not from times.
+        "closed_seq": r["closed_seq"] if "closed_seq" in r.keys() else 0,
+        "new_posts": (max(0, int(r["last_seq"]) - int(r["closed_seq"]))
+                      if r["status"] == "closed" and "closed_seq" in r.keys() else 0),
         "last": last,
         "created_at": r["created_at"],
         "updated_at": r["updated_at"],
@@ -838,6 +850,18 @@ class ThreadStore:
                 db.execute("ALTER TABLE threads ADD COLUMN topic_by TEXT")
                 db.execute("ALTER TABLE threads ADD COLUMN topic_at TEXT")
                 cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
+            if cols and "closed_seq" not in cols:
+                # v13 (claunch-8aw16.16): the thread's ``last_seq`` at the
+                # moment it was closed, so a closed thread can say how many
+                # messages arrived after that (``new_posts``). 0 means never
+                # closed -- no row is closed without it after this.
+                db.execute("ALTER TABLE threads ADD COLUMN closed_seq INTEGER NOT NULL DEFAULT 0")
+                # A thread closed before this version had nothing said "after
+                # the close" that this table can tell apart from what was
+                # already there, so its mark starts at its last message: no
+                # old closed thread comes back with a count of old news.
+                db.execute("UPDATE threads SET closed_seq = last_seq WHERE status = 'closed'")
+                cols = {r[1] for r in db.execute("PRAGMA table_info(threads)")}
             gcols = {r[1] for r in db.execute("PRAGMA table_info(guests)")}
             if gcols and "brief" not in gcols:
                 # v12 (claunch-c6uni): each guest's role brief, the preset it
@@ -1011,11 +1035,15 @@ class ThreadStore:
             raise Conflict("could not draw a message id")
         seq = int(cur.lastrowid)
         # The agent writing in a thread has seen everything in it so far.
-        # A guest's message does not reopen it (claunch-mgh8x), and a notice
-        # that must not count as activity passes ``reopen`` false.
+        # Only the person reopens a closed thread (claunch-8aw16.16): an
+        # agent's reply stays in it and the thread stays closed, and so does a
+        # guest's (claunch-mgh8x) and a notice that passes ``reopen`` false.
+        # What came in after the close is visible as the thread's
+        # ``new_posts``, which is why the closing does not have to be undone
+        # to be seen.
         db.execute(
             "UPDATE threads SET last_seq = ?, updated_at = ?"
-            + (", status = 'open'" if author != GUEST and reopen else "")
+            + (", status = 'open'" if author == USER and reopen else "")
             + (", agent_read = ?" if author == AGENT else "") + " WHERE id = ?",
             (seq, now, seq, row["id"]) if author == AGENT else (seq, now, row["id"]),
         )
@@ -1195,7 +1223,10 @@ class ThreadStore:
             row = self._row(db, tid)
             who = self._writer(db, row, actor)
             origin = self._resolve_mid(db, row, reply_to)
-            reopened = row["status"] == "closed" and (system or who != GUEST)
+            # Only the person's own message reopens a closed thread
+            # (claunch-8aw16.16). The agent's reply and a guest's are kept in
+            # it and the thread stays closed; a daemon notice opens nothing.
+            reopened = row["status"] == "closed" and who == USER and not system
             message = self._append(db, row, actor, body, images, kind=kind, ref=ref or None, data=data,
                                    author=SYSTEM if system else who, files=files,
                                    guest=actor if who == GUEST and not system else None,
@@ -1211,7 +1242,16 @@ class ThreadStore:
             row = self._row(db, tid)
             self._may(row, actor)
             if row["status"] != status:
-                db.execute("UPDATE threads SET status = ?, updated_at = ? WHERE id = ?", (status, _now(), tid))
+                # Closing remembers where the conversation stood
+                # (claunch-8aw16.16): the messages after that point are what
+                # the list keeps showing, so a closed thread with new posts is
+                # never folded away. Reopening leaves the mark alone -- it is
+                # read only while the thread is closed, and the next close
+                # moves it.
+                db.execute(
+                    "UPDATE threads SET status = ?, updated_at = ?"
+                    + (", closed_seq = last_seq" if status == "closed" else "")
+                    + " WHERE id = ?", (status, _now(), tid))
                 row = self._row(db, tid)
             return {"thread": self._view(db, row)}
 

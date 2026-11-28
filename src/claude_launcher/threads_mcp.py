@@ -258,7 +258,9 @@ TOOLS = [
                     "and 'message: m-xxxxxxxx' in the block typed into your terminal). The reply quotes that "
                     "message, and when it names no session it goes to THAT message's author -- the guest who "
                     "asked, not the thread's owner. Replying to a "
-                    "closed thread reopens it, except as a guest (the thread stays closed). Only for the thread's own topic: when the text is about "
+                    "closed thread does NOT reopen it (claunch-8aw16.16): the message is kept, the thread "
+                    "stays closed and the answer says so ('stayed_closed'). Only the user's own reply "
+                    "reopens a closed thread. Only for the thread's own topic: when the text is about "
                     "another subject than the thread's title, use thread_open for a new thread instead.",
      "inputSchema": {"type": "object", "properties": {
          **_TID, "text": {"type": "string", "description": "the message, in markdown"}, **_IMAGES,
@@ -680,7 +682,18 @@ def _write(c, me: str, name: str, args: dict) -> dict:
             body["embeds"] = [str(e) for e in args["embeds"]]
         if images:
             body["images"] = _stage_images(c, images)
-        return _masked(c.post(f"/api/threads/{tid}/messages", body))
+        res = _masked(c.post(f"/api/threads/{tid}/messages", body))
+        # A closed thread is not reopened by a reply (claunch-8aw16.16). The
+        # write went through, and silence here would read as "it is open
+        # again": say that it stayed closed, and that the person's own reply
+        # is what reopens it.
+        thread = res.get("thread") if isinstance(res, dict) else None
+        if isinstance(thread, dict) and thread.get("status") == "closed":
+            res["stayed_closed"] = True
+            res["closed_note"] = ("this thread is closed and your message did not reopen it "
+                                  "-- only the user's reply reopens a closed thread; "
+                                  "its 'new_posts' counts what arrived since it was closed")
+        return res
     if name == "thread_ask":
         tid = _tid(args)
         gate = str(args.get("gate") or "").strip()

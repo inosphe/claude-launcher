@@ -169,6 +169,11 @@ function ThreadsPaneModule(deps) {
   const composers = new WeakMap(); // composer textarea -> its draft key
   const attached = new Map(); // thread id ("" = new thread) -> [{file, src, isFile?}]: attachments waiting to be sent
   const unfolded = new Set(); // thread ids whose closed question chips are shown
+  // The list's folded section of closed threads (claunch-8aw16.16): shut by
+  // default, so a tidied list stays short. A closed thread with messages
+  // posted after it was closed is never folded -- it stays in the list with
+  // its count, because closing is not "hide what came next".
+  let closedListOpen = false;
   const drawn = {side: "", main: ""};   // what each half last drew
   // The last answers, kept across mounts for this page load (claunch-m793w):
   // coming back to a session's pane draws its list and the thread it shows
@@ -3105,13 +3110,25 @@ function ThreadsPaneModule(deps) {
       side.append(askCards(asks));
       return;
     }
-    if (!threads.length) {
+    // Closed threads nothing was said in since the close (claunch-8aw16.16)
+    // are not part of the list: they wait under it, counted, behind one
+    // toggle. A closed thread that did take messages stays in the list with
+    // 「닫힘 · 새 글 N」 -- the person asked for that case to stay visible.
+    const quietClosed = threads.filter((t) => t.status === "closed" && !(Number(t.new_posts) > 0));
+    const live = threads.filter((t) => !(t.status === "closed" && !(Number(t.new_posts) > 0)));
+    if (!live.length && !quietClosed.length) {
       side.append(node("p", "wf-note", "쓰레드가 없습니다. 주제별로 쓰레드를 열면 세션과 따로 대화할 수 있습니다. 주제와 첫 메시지는 비워 두어도 됩니다."));
     } else {
-      const page = listPage(threads);
-      side.append(listOf(page.shown, fresh));
+      const page = listPage(live);
+      if (live.length) {
+        side.append(listOf(page.shown, fresh));
+      } else {
+        side.append(node("p", "wf-note", "열린 쓰레드가 없습니다 — 아래 「닫힌 쓰레드」에 있습니다."));
+      }
       if (page.more) {
-        const more = node("button", "term-btn th-more", `쓰레드 더 보기 (${threads.length - page.shown.length}개)`);
+        // Counted over `live`, like the page: the folded closed ones are not
+        // rows this button would add (claunch-8aw16.16 review finding).
+        const more = node("button", "term-btn th-more", `쓰레드 더 보기 (${live.length - page.shown.length}개)`);
         more.type = "button";
         // The button and the scroll both grow the page: whichever the reader
         // reaches first (claunch-jfb6u).
@@ -3127,6 +3144,30 @@ function ThreadsPaneModule(deps) {
         more.addEventListener("click", grow);
         side.append(more);
       }
+      // The folded section (claunch-8aw16.16). Shut by default: the point of
+      // closing a thread is a shorter list. Its rows are the same rows, so a
+      // press opens one as it always did; the toggle redraws only this list.
+      if (quietClosed.length) {
+        const open = closedListOpen;
+        const toggle = node("button", "term-btn th-closed-toggle",
+          open ? `닫힌 쓰레드 ${quietClosed.length}개 접기` : `닫힌 쓰레드 ${quietClosed.length}개 펼치기 ▾`);
+        toggle.type = "button";
+        toggle.setAttribute("aria-expanded", open ? "true" : "false");
+        toggle.title = "닫힌 쓰레드입니다. 닫힌 뒤 새 글이 있는 쓰레드는 여기 접히지 않고 위 목록에 남습니다";
+        toggle.addEventListener("click", () => {
+          closedListOpen = !closedListOpen;
+          drawn.side = "";
+          render();
+          const box = host && host.querySelector(".th-side");
+          if (box) box.scrollTop = sideScroll;
+        });
+        side.append(toggle);
+        if (open) {
+          const sec = node("div", "th-closed-sec");
+          sec.append(listOf(quietClosed, fresh));
+          side.append(sec);
+        }
+      }
       // The column scrolls to its end: draw the next page. Wired once per
       // column node -- replaceChildren leaves the node itself in the page,
       // so a listener added here on every redraw would stack.
@@ -3136,7 +3177,9 @@ function ThreadsPaneModule(deps) {
           const top = Number(side.scrollTop) || 0;
           const height = Number(side.scrollHeight) || 0;
           const seen = Number(side.clientHeight) || 0;
-          const all = (list && list.threads) || [];
+          // The page grows over the rows this list draws -- the folded
+          // closed ones are not among them (claunch-8aw16.16).
+          const all = live;
           if (!height || height <= seen || top + seen < height - SCROLL_SLACK) return;
           if (!listPage(all).more) return;
           listShown += PAGE_THREADS;
@@ -3201,7 +3244,19 @@ function ThreadsPaneModule(deps) {
         top.append(f);
       }
       top.append(node("span", "th-item-title", t.title));
-      if (t.status === "closed") top.append(node("span", "th-chip", "닫힘"));
+      if (t.status === "closed") {
+        // A closed thread that took messages after the close says so
+        // (claunch-8aw16.16): it is in this list for that reason, and the
+        // number is what the person would otherwise have to open it to find.
+        const n = Number(t.new_posts) || 0;
+        if (n > 0) {
+          const c = node("span", "th-chip th-chip-newposts", `닫힘 · 새 글 ${n}`);
+          c.title = `닫힌 뒤 ${n}개의 글이 더 들어왔습니다 — 닫힘은 유지됩니다(사용자가 답하면 다시 열립니다)`;
+          top.append(c);
+        } else {
+          top.append(node("span", "th-chip", "닫힘"));
+        }
+      }
       if (t.muted) {
         const m = node("span", "th-chip th-chip-muted", "🔕");
         m.title = "알림 끔 — 이 쓰레드의 메시지는 알림 카드를 띄우지 않습니다";
