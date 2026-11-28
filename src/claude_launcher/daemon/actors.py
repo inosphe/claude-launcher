@@ -140,6 +140,45 @@ def from_request(request) -> dict:
     return make(USER, via=VIA_WEB if via == AUTH_COOKIE else VIA_CLI)
 
 
+def for_request(request, body: Any = None) -> dict:
+    """The actor behind an API request that may also name one in its body.
+
+    The order is the rule (claunch-ra1vt):
+
+    1. the actor declared in :data:`HEADER` -- the canonical answer, and the
+       one ``daemon_client`` gives for a managed session;
+    2. a ``session`` named in the JSON body, judged as that session acting as
+       an agent. Routes that read a body may carry it there; before this
+       function, a request with no header and no body session fell to the
+       person's branch below, so one of our own callers that left the field
+       out was promoted to the user;
+    3. :func:`from_request`'s fallback: a cookie request is the dashboard and
+       a bearer one is a person's shell, both ``user``.
+
+    This undoes accidental promotions of our own callers; it is not a
+    boundary. The header is a declaration and the same token can send any of
+    them (see the module docstring). A managed session that sends no header
+    and no body session over a bearer request is still read as the person."""
+    headers = getattr(request, "headers", None) or {}
+    declared = parse_header(headers.get(HEADER))
+    if declared is not None:
+        return declared
+    session = body.get("session") if isinstance(body, Mapping) else None
+    if isinstance(session, str) and session.strip():
+        return make(AGENT, session.strip())
+    return from_request(request)
+
+
+def name_of(actor: Optional[Mapping]) -> str:
+    """The string a store records for an actor: the session it names, or
+    ``user`` when it names none (the person, and the kinds that carry no
+    session). Routes that hand an actor to a store as a bare string use
+    this, so the merged judgement above reaches them."""
+    actor = coerce(actor)
+    name = actor.get("name") if actor is not None else None
+    return name if name else USER
+
+
 def with_reason(actor: Optional[dict], reason: Optional[str]) -> Optional[dict]:
     if actor is None or not reason or actor.get("reason"):
         return actor

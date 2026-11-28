@@ -2671,3 +2671,25 @@ def test_a_message_embeds_a_plan_item_as_a_card(tmp_path):
                       {"session": "s2", "text": "bad", "embeds": [bad]}, status=400)
 
     run(tmp_path, scenario, names=("s1", "s2"))
+
+
+def test_the_persons_routes_read_a_session_in_the_body(tmp_path):
+    """claunch-ra1vt: ``mark_read``, ``topic-refresh`` and ``favorite`` decide
+    their 403 through ``actors.for_request``, which reads the body as well as
+    the header. Their docstrings say a request that names a session there is
+    that agent; two of the three never read a body before, so the rule was
+    unenforced wherever a caller sent one."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "hi"}))["thread"]["id"]
+
+        await req("POST", f"/api/threads/{tid}/favorite", {"session": "s1"}, status=403)
+        await req("POST", f"/api/threads/{tid}/topic-refresh", {"session": "s1"}, status=403)
+        await req("GET", f"/api/threads/{tid}?mark_read=1", {"session": "s1"}, status=403)
+
+        # the person names nothing: all three are theirs
+        await req("POST", f"/api/threads/{tid}/favorite", {})
+        await req("POST", f"/api/threads/{tid}/topic-refresh", {})
+        marked = await req("GET", f"/api/threads/{tid}?mark_read=1")
+        assert marked["thread"]["user_read"] == marked["thread"]["last_seq"]
+
+    run(tmp_path, scenario)

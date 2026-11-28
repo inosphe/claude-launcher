@@ -1103,9 +1103,27 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                                      content_type="application/json")
         return body
 
-    def actor_of(body: dict) -> str:
-        s = body.get("session")
-        return s if isinstance(s, str) and s else thread_store.USER
+    async def optional_body_of(request) -> dict:
+        """The JSON body when a route's body is optional, ``{}`` otherwise.
+
+        ``GET /api/threads/{id}`` takes its arguments in the query string, and
+        an ``empty body`` is the normal request; the body is read anyway
+        because a caller may name its actor there, and the documented 403 on
+        an agent's ``mark_read`` is decided from that (claunch-ra1vt)."""
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeError):
+            return {}
+        return body if isinstance(body, dict) else {}
+
+    def actor_of(request, body: dict) -> str:
+        """The actor as the string the store records (``actors.name_of``).
+
+        The judgement itself is ``actors.for_request``: the declared header,
+        then a ``session`` in the body read as that agent, then the person
+        (claunch-ra1vt). A request that names nothing used to be the user by
+        default; now only the absence in both places is."""
+        return actors.name_of(actors.for_request(request, body))
 
     async def call(fn, *args, **kw):
         try:
@@ -1370,7 +1388,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     async def h_open(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         target = actor if actor != thread_store.USER else str(body.get("to") or "")
         if not target:
             return web.json_response({"error": "to is required: the session the thread is with"}, status=400)
@@ -1480,6 +1498,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     async def h_read(request):
         q = request.query
+        body = await optional_body_of(request)
         # mark_read=1: this read is the person reading the thread in the
         # dashboard's thread panel, so it moves the thread's user read
         # position and the timeline closes what it has now seen (th-e526d4).
@@ -1501,7 +1520,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             if unread:
                 out["unread"] = True
             return await shadow_threads.relay_guest(app, q["reader"], pointer, "/peer/shadow/guest/read", out)
-        if mark and actors.from_request(request).get("kind") != actors.USER:
+        if mark and actors.for_request(request, body).get("kind") != actors.USER:
             return web.json_response({"error": "mark_read is the person's read"}, status=403)
         res, err = await call(threads.read, request.match_info["id"], after=q.get("after") or 0,
                               before=q.get("before") or None,
@@ -1539,7 +1558,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         session instead, so a parent hands a waiting child's question to the
         person here; the child must be one ``flow_gates`` lists for it."""
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         tid = request.match_info["id"]
         err = await asyncio.to_thread(operator_thread, tid)
         if err:
@@ -1606,7 +1625,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         answers -- an ask already answered or withdrawn is a conflict, since
         there is nothing left to nudge."""
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         tid, seq = request.match_info["id"], request.match_info["seq"]
         err = await asyncio.to_thread(operator_thread, tid)
         if err:
@@ -1638,7 +1657,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         reported as lost when the run has it -- the pane's next read annotates
         the card from the run and stops offering buttons."""
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         tid, seq = request.match_info["id"], request.match_info["seq"]
         err = await asyncio.to_thread(operator_thread, tid)
         if err:
@@ -1717,7 +1736,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         withdrawn one and the nudges stop. ``seq`` may be the entry's
         message id (``m-xxxxxxxx``), the only name the MCP tools hand out."""
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         tid, seq = request.match_info["id"], request.match_info["seq"]
         err = await asyncio.to_thread(operator_thread, tid)
         if err:
@@ -1745,7 +1764,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     async def h_post(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, actor, request.match_info["id"])
         if pointer:
             if body.get("images") or body.get("files") or body.get("embeds"):
@@ -1794,7 +1813,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         earlier copy -- deleting words already typed into a context is not
         possible, so the mark plus the note is the whole revert."""
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         tid = request.match_info["id"]
         err = await asyncio.to_thread(operator_thread, tid)
         if err:
@@ -1863,7 +1882,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             err = await asyncio.to_thread(operator_thread, request.match_info["id"])
             if err:
                 return err
-            res, err = await call(threads.set_status, actor_of(body), request.match_info["id"], status)
+            res, err = await call(threads.set_status, actor_of(request, body), request.match_info["id"], status)
             if err:
                 return err
             await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
@@ -1875,7 +1894,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         err = await asyncio.to_thread(operator_thread, request.match_info["id"])
         if err:
             return err
-        res, err = await call(threads.rename, actor_of(body), request.match_info["id"], body.get("title"))
+        res, err = await call(threads.rename, actor_of(request, body), request.match_info["id"], body.get("title"))
         if err:
             return err
         await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
@@ -1889,7 +1908,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         err = await asyncio.to_thread(operator_thread, request.match_info["id"])
         if err:
             return err
-        res, err = await call(threads.set_topic, actor_of(body), request.match_info["id"], body.get("summary"))
+        res, err = await call(threads.set_topic, actor_of(request, body), request.match_info["id"], body.get("summary"))
         if err:
             return err
         await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
@@ -1916,7 +1935,8 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         A press repeated inside :data:`TOPIC_REFRESH_COOLDOWN` types nothing
         and answers ``again: true`` -- the owner has to read every block, and
         a double press is one request."""
-        if actors.from_request(request).get("kind") != actors.USER:
+        body = await optional_body_of(request)
+        if actors.for_request(request, body).get("kind") != actors.USER:
             return web.json_response(
                 {"error": "the topic refresh button is the person's; a session writes the summary "
                           "with thread_topic"}, status=403)
@@ -1953,7 +1973,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             err = await asyncio.to_thread(operator_thread, request.match_info["id"])
             if err:
                 return err
-            res, err = await call(threads.set_muted, actor_of(body), request.match_info["id"], muted)
+            res, err = await call(threads.set_muted, actor_of(request, body), request.match_info["id"], muted)
             if err:
                 return err
             return web.json_response(res)
@@ -1968,12 +1988,12 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         remote guest thread it holds a pointer to; any other is 404."""
         async def handler(request):
             body = await body_of(request)
-            if actors.from_request(request).get("kind") != actors.USER:
+            if actors.for_request(request, body).get("kind") != actors.USER:
                 return web.json_response({"error": "a thread's favorite mark is the person's"}, status=403)
             err = await asyncio.to_thread(operator_thread, request.match_info["id"])
             if err:
                 return err
-            res, err = await call(threads.set_favorite, actor_of(body), request.match_info["id"], favorite)
+            res, err = await call(threads.set_favorite, actor_of(request, body), request.match_info["id"], favorite)
             if err:
                 return err
             return web.json_response(res)
@@ -2063,7 +2083,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         may call it (the session tree, ``manager.require_commands``); the user
         has the pane and its invite button instead."""
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         child = str(body.get("child") or "").strip()
         if actor == thread_store.USER:
             return web.json_response({"error": "this route is a parent session's: name it as 'session'"},
@@ -2090,7 +2110,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     async def h_invite(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         tid = request.match_info["id"]
         err = await asyncio.to_thread(operator_thread, tid)
         if err:
@@ -2122,7 +2142,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         the owner is told in one block too. ``changed: false`` (same words)
         tells nobody."""
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         tid, guest = request.match_info["id"], request.match_info["guest"]
         err = await asyncio.to_thread(operator_thread, tid)
         if err:
@@ -2144,7 +2164,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     async def h_uninvite(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         tid, guest = request.match_info["id"], request.match_info["guest"]
         err = await asyncio.to_thread(operator_thread, tid)
         if err:
