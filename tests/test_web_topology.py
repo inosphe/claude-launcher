@@ -504,7 +504,7 @@ def _signal_quietly(kill, *args):
         pass
 
 
-def _kill_tree(proc):
+def _kill_tree(proc, *, term_grace=None):
     """End a harness and everything it started.
 
     Windows: ``taskkill /F /T`` walks the parent-pid tree (Playwright does not
@@ -529,7 +529,7 @@ def _kill_tree(proc):
     tree = _descendants([proc.pid])
     _signal_quietly(os.killpg, proc.pid, signal.SIGTERM)
     try:
-        proc.wait(timeout=HARNESS_TERM_GRACE)
+        proc.wait(timeout=HARNESS_TERM_GRACE if term_grace is None else term_grace)
     except subprocess.TimeoutExpired:
         pass
     later = _descendants([proc.pid, *tree])
@@ -550,7 +550,7 @@ def _kill_tree(proc):
     _signal_quietly(proc.kill)
 
 
-def run_harness_process(argv, timeout, env=None, total=None):
+def run_harness_process(argv, timeout, env=None, total=None, term_grace=None):
     """Run one harness with a hard limit of ``timeout`` seconds.
 
     ``subprocess.run(timeout=)`` kills only the direct child: the browser a
@@ -587,7 +587,7 @@ def run_harness_process(argv, timeout, env=None, total=None):
         out, err = proc.communicate(timeout=timeout)
         return subprocess.CompletedProcess(argv, proc.returncode, out, err)
     except subprocess.TimeoutExpired:
-        _kill_tree(proc)
+        _kill_tree(proc, term_grace=term_grace)
         try:
             out, err = proc.communicate(timeout=HARNESS_DRAIN_SECONDS)
         except subprocess.TimeoutExpired:
@@ -2082,6 +2082,15 @@ def _alive(pid):
         return True
 
 
+#: How long the two kill-budget tests let a harness run before the tree kill,
+#: and the term grace they allow it. Measured on this machine over 20 runs:
+#: node boot to "CHILD <pid>" on stdout is 0.08 s median, 0.19 s max, and the
+#: tree is gone 0.08-0.14 s after SIGKILL (claunch-cc1j6). One second is more
+#: than five times the slowest boot, which is the margin a timing bound needs
+#: on a machine whose run-to-run noise is about 12%.
+KILL_TEST_SECONDS = 1.0
+
+
 def test_a_harness_past_its_limit_is_killed_with_what_it_started(tmp_path):
     node = shutil.which("node")
     if node is None:
@@ -2089,7 +2098,8 @@ def test_a_harness_past_its_limit_is_killed_with_what_it_started(tmp_path):
     script = tmp_path / "spawner.cjs"
     script.write_text(_SPAWNER_JS, encoding="utf-8")
     started = time.monotonic()
-    proc = run_harness_process([node, str(script)], 3)
+    proc = run_harness_process(
+        [node, str(script)], KILL_TEST_SECONDS, term_grace=KILL_TEST_SECONDS)
     elapsed = time.monotonic() - started
     match = re.search(r"CHILD (\d+)", proc.stdout)
     assert match, proc.stdout + proc.stderr
@@ -2103,8 +2113,9 @@ def test_a_harness_past_its_limit_is_killed_with_what_it_started(tmp_path):
     assert not alive, f"the detached child {child} outlived the killed harness"
     assert harness_outcome(proc) == "timeout"
     assert timed_out_only(proc.stdout + proc.stderr)
-    assert "Timeout 3000ms exceeded" in proc.stderr
-    assert elapsed < 3 + HARNESS_TERM_GRACE + HARNESS_DRAIN_SECONDS + 5
+    assert f"Timeout {int(KILL_TEST_SECONDS * 1000)}ms exceeded" in proc.stderr
+    assert elapsed < (KILL_TEST_SECONDS + KILL_TEST_SECONDS
+                      + HARNESS_DRAIN_SECONDS + 5)
 
 
 # A detached child that, on SIGTERM, starts one more detached process and
@@ -2138,7 +2149,9 @@ def test_a_descendant_started_during_the_grace_is_killed_too(tmp_path):
     script = tmp_path / "late.cjs"
     script.write_text(_LATE_SPAWNER_JS, encoding="utf-8")
     late_file = tmp_path / "late.pid"
-    proc = run_harness_process([node, str(script), str(late_file)], 3)
+    proc = run_harness_process(
+        [node, str(script), str(late_file)], KILL_TEST_SECONDS,
+        term_grace=KILL_TEST_SECONDS)
     child = int(re.search(r"CHILD (\d+)", proc.stdout).group(1))
     assert late_file.exists(), "the child never saw SIGTERM: " + proc.stderr
     late = int(late_file.read_text())
