@@ -225,7 +225,11 @@ def test_await_daemon_restart_says_at_once_that_an_http_call_ends_with_the_daemo
                         lambda *a: pytest.fail("an HTTP call must not register a wait"))
     rc.set_mode(rc.DAEMON)
     try:
-        with rc.bind(rc.RequestContext(session="s-a", cwd="/w", env={"CLAUNCH_SESSION": "s-a"})):
+        # A call the daemon serves: the endpoint enters call_scope around it
+        # (daemon/mcp_endpoint.execute). Outside that scope the mode alone
+        # does not make the call one the restart would end (claunch-trh9f.16.2).
+        ctx = rc.RequestContext(session="s-a", cwd="/w", env={"CLAUNCH_SESSION": "s-a"})
+        with rc.call_scope(), rc.bind(ctx):
             answer = restart_wait_mcp.call_tool(restart_wait_mcp.TOOL, {})
     finally:
         rc.set_mode(rc.PROCESS)

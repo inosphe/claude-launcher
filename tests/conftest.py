@@ -607,6 +607,27 @@ def cwd_restore():
 
 
 @pytest.fixture(autouse=True)
+def request_context_mode_restore():
+    """No test leaves the worker in daemon mode (claunch-trh9f.16.2).
+
+    ``daemon.__main__.main`` sets ``request_context``'s process-wide mode to
+    ``daemon`` at boot (``daemon/__main__.py``), and several tests call that
+    ``main`` in-process. The setting is a module global, so it survived the
+    test and every later test on the same xdist worker branched on it: the
+    delayed sweep's ``tests/test_restart_wait_mcp.py`` ran entirely in daemon
+    mode and hit the HTTP early return eleven times, while the same module
+    alone passed. Restore whatever mode the test found.
+    """
+    from claude_launcher import request_context
+
+    before = request_context.mode()
+    try:
+        yield
+    finally:
+        request_context.set_mode(before)
+
+
+@pytest.fixture(autouse=True)
 def no_installed_gate_registry(monkeypatch):
     """No test inherits the gate registry an earlier test's app installed.
 
