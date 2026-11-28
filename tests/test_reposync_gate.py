@@ -53,15 +53,75 @@ def test_gate_settles_once():
 def test_gate_unanswered_expires_as_a_refusal():
     # The deadline is already a minute past, so the read below expires it
     # with no dwell. The 1.1 s sleep that used to be here only crossed a
-    # second boundary -- the gate stores deadlines at whole seconds
-    # (reposync_gate._iso) -- and verified nothing about the product
-    # (claunch-cc1j6). A wall-clock step would have to exceed the minute to
-    # change the answer.
+    # second boundary -- the gate stored deadlines at whole seconds -- and
+    # verified nothing about the product (claunch-cc1j6). A wall-clock step
+    # would have to exceed the minute to change the answer. Deadlines keep
+    # milliseconds now (reposync_gate._iso, claunch-wkju9), so no boundary
+    # remains to cross either.
     gate = reposync_gate.ReposyncGate(timeout=-60)
     rec = gate.submit(session="s1", plan=_card())
     got = gate.get(rec["id"])
     assert got["status"] == "expired" and got["decided_by"] == "timeout"
     assert gate.approve(rec["id"]) is None
+
+
+def test_the_deadline_keeps_the_fraction_of_a_sub_second_timeout(monkeypatch):
+    """The caller's timeout is honored to the millisecond (claunch-wkju9).
+
+    The clock is pinned to a whole second and the timeout is 2.5 s, so the
+    answer does not depend on where in the second the test happens to run: a
+    deadline stored to whole seconds is 2.0 s after the submission time
+    (red), a millisecond one is exactly 2.5 s (green).
+    """
+    from datetime import datetime, timezone
+
+    fixed = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(reposync_gate, "_now", lambda: fixed)
+    gate = reposync_gate.ReposyncGate(timeout=2.5)
+    rec = gate.submit(session="s1", plan=_card())
+    submitted = datetime.fromisoformat(rec["submitted_at"])
+    deadline = datetime.fromisoformat(rec["deadline"])
+    assert (deadline - submitted).total_seconds() >= 2.5 - 0.05, (
+        "the deadline lost the caller's 2.5 s timeout: "
+        f"submitted {rec['submitted_at']}, deadline {rec['deadline']}")
+
+
+def test_a_record_stored_at_whole_seconds_expires_under_a_finer_clock():
+    """The upgrade path: a request an older daemon persisted carries a
+    seconds-shape deadline ("...:00+00:00") while ``_expire`` now builds its
+    ``now`` with milliseconds (claunch-wkju9). ``_expire`` compares these as
+    strings, so this pins the property that makes that safe -- the older
+    shape sorts before the newer one at the same second.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    gate = reposync_gate.ReposyncGate(timeout=300)
+    rec = gate.submit(session="s1", plan=_card())
+    past = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat(
+        timespec="seconds")
+    gate._requests[rec["id"]]["deadline"] = past
+    assert gate.get(rec["id"])["status"] == "expired"
+
+    # The sharp case: the seconds shape of *this* second, against a now that
+    # carries a fraction. '.' (0x2E) sorts after '+' (0x2B), so it expires.
+    again = gate.submit(session="s1", plan=_card())
+    this_second = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    gate._requests[again["id"]]["deadline"] = this_second
+    assert gate.get(again["id"])["status"] == "expired"
+
+
+def test_a_record_stored_at_whole_seconds_in_the_future_does_not_expire():
+    """The other half of the upgrade path: the older shape must not read as
+    already past just because today's stamps carry a fraction (claunch-wkju9).
+    """
+    from datetime import datetime, timedelta, timezone
+
+    gate = reposync_gate.ReposyncGate(timeout=300)
+    rec = gate.submit(session="s1", plan=_card())
+    later = (datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat(
+        timespec="seconds")
+    gate._requests[rec["id"]]["deadline"] = later
+    assert gate.get(rec["id"])["status"] == reposync_gate.PENDING
 
 
 def test_gate_keeps_only_the_card_fields():

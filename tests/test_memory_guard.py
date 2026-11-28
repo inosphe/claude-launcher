@@ -233,18 +233,44 @@ def test_an_unanswered_request_expires_unsent(tmp_path):
                                 notify=lambda s, m: told.append(m) or True, send=send)
         rec = gate.submit(mesh="m", session="s1", sender="s1", from_handle="lead",
                           to="*", body="x", recipients=[], session_count=9)
-        # Not a load margin: the gate stores its deadline through
-        # broadcast_gate._iso, which keeps whole seconds, so with a sub-second
-        # timeout the record can already read EXPIRED the moment it is
-        # submitted. The dwell covers that truncation; polling for the status
-        # instead makes this test fail 3 runs in 5 (claunch-cc1j6,
-        # claunch-wkju9).
+        # A margin for the timer, not for a rounding: since claunch-wkju9 the
+        # deadline keeps milliseconds, so a 0.2 s timeout expires 0.2 s after
+        # it was filed -- it used to be truncated to whole seconds and could
+        # read EXPIRED the moment the record landed.
         await asyncio.sleep(0.5)
         assert gate.get(rec["id"])["status"] == bg.EXPIRED
         assert told and "expired" in told[-1] and "nothing was sent" in told[-1]
 
     asyncio.run(run())
     assert bg.GATE_TIMEOUT == 300.0 and bg.MIN_SESSIONS == 5
+
+
+def test_the_deadline_keeps_the_fraction_of_a_sub_second_timeout(tmp_path, monkeypatch):
+    """The caller's timeout is honored to the millisecond (claunch-wkju9).
+
+    The clock is pinned to a whole second and the timeout is 2.5 s, so the
+    answer does not depend on where in the second the test happens to run: a
+    deadline stored to whole seconds is 2.0 s away (red), a millisecond one
+    is exactly 2.5 s (green). Reading the record back against the wall clock
+    would let the fraction decide and pass on the broken code now and then.
+    """
+    from datetime import datetime, timezone
+
+    fixed = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(bg, "_now", lambda: fixed)
+
+    async def send(record):
+        raise AssertionError("nothing is sent while the send waits")
+
+    gate = bg.BroadcastGate(path=tmp_path / "b.json", timeout=2.5,
+                            notify=lambda s, m: True, send=send)
+    rec = gate.submit(mesh="m", session="s1", sender="s1", from_handle="lead",
+                      to="*", body="x", recipients=[], session_count=6)
+    requested = datetime.fromisoformat(rec["requested_at"])
+    deadline = datetime.fromisoformat(rec["deadline"])
+    assert (deadline - requested).total_seconds() >= 2.5 - 0.05, (
+        "the deadline lost the caller's 2.5 s timeout: "
+        f"requested {rec['requested_at']}, deadline {rec['deadline']}")
 
 
 def test_an_agent_send_to_five_sessions_waits_and_four_do_not(home, tmp_path):
