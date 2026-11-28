@@ -342,23 +342,40 @@ def test_session_shell_env_lets_git_commit(home, monkeypatch, tmp_path):
 #: in three under load (s1262-rev, claunch-c1yst), so the window is real. When
 #: it expires the leader exits without ``ready`` and the test fails at its own
 #: message instead — "the leader must start both children before it is killed".
+#:
+#: How long each child waits between ``.up`` and its marker. The test reads it
+#: to know when the attached child *would* have written, so the negative
+#: assertion has a deadline instead of a guessed sleep (claunch-cc1j6).
+CHILD_MARK_DELAY = 1.2
+
+#: Slack added to that deadline before the negative assertion is read: the
+#: child's own ``time.sleep`` overshoots under load, and the assertion must
+#: not fire while a live child is still on its way to the marker. Measured
+#: over 20 runs at load 29-30 (claunch-cc1j6): the gap between the marker
+#: and ``.up`` minus the delay had a median of 0.020 s and a maximum of
+#: 0.102 s, so this is about three times the maximum. A busier window is
+#: the next place to re-measure if this ever fires on a loaded machine.
+MARK_MARGIN = 0.3
+
 _LEADER = r"""
 import os, subprocess, sys, time
 attached, detached, ready = sys.argv[1], sys.argv[2], sys.argv[3]
+delay = sys.argv[4]
 child = (
     "import signal, sys, time\n"
     "signal.signal(signal.SIGHUP, signal.SIG_DFL)\n"
-    "open(sys.argv[2], 'w').write('x')\n"
-    "time.sleep(1.2)\n"
+    "open(sys.argv[2], 'w').write(str(time.monotonic()))\n"
+    "time.sleep(float(sys.argv[3]))\n"
     "open(sys.argv[1], 'w').write('x')\n"
 )
 up = [attached + ".up", detached + ".up"]
-subprocess.Popen([sys.executable, "-c", child, attached, up[0]])
-subprocess.Popen([sys.executable, "-c", child, detached, up[1]], start_new_session=True)
-deadline = time.time() + 10.0
-while time.time() < deadline and not all(os.path.exists(p) for p in up):
+subprocess.Popen([sys.executable, "-c", child, attached, up[0], delay])
+subprocess.Popen([sys.executable, "-c", child, detached, up[1], delay], start_new_session=True)
+deadline = time.monotonic() + 10.0
+while time.monotonic() < deadline and not all(
+        os.path.exists(p) and os.path.getsize(p) for p in up):
     time.sleep(0.02)
-if not all(os.path.exists(p) for p in up):
+if not all(os.path.exists(p) and os.path.getsize(p) for p in up):
     sys.exit("children did not report their SIGHUP reset within 10s")
 open(ready, "w").write("x")
 time.sleep(30)
@@ -392,8 +409,13 @@ def test_a_child_of_the_tab_shell_dies_with_it_unless_detached(home, tmp_path):
     attached = tmp_path / "attached"
     detached = tmp_path / "detached"
     ready = tmp_path / "ready"
+    #: Each child stamps its own ``time.monotonic()`` into ``.up`` before it
+    #: sleeps, and the leader writes ``ready`` only once both files are
+    #: non-empty -- so the stamp is complete before the leader can be killed.
+    attached_up = attached.parent / (attached.name + ".up")
     pty = pty_backend.spawn_local(
-        [sys.executable, "-c", _LEADER, str(attached), str(detached), str(ready)],
+        [sys.executable, "-c", _LEADER, str(attached), str(detached), str(ready),
+         str(CHILD_MARK_DELAY)],
         env=dict(os.environ), cwd=str(tmp_path), cols=80, rows=24,
     )
     try:
@@ -402,11 +424,33 @@ def test_a_child_of_the_tab_shell_dies_with_it_unless_detached(home, tmp_path):
             time.sleep(0.02)
         assert ready.exists(), "the leader must start both children before it is killed"
         pty.terminate(force=False)   # the session leader dies here
-        time.sleep(2.5)          # both children's delays have passed
+        # The attached child would have written its marker CHILD_MARK_DELAY
+        # after the stamp it left in ``.up``. Both processes read the same
+        # system-wide monotonic clock (CLOCK_MONOTONIC), so that deadline is
+        # expressed on the monotonic clock from end to end and a wall-clock
+        # step -- forward or backward -- cannot move it (claunch-cc1j6).
+        # Waiting for it, and for the detached marker so this also fails
+        # when the one child that should survive did not, replaces the fixed
+        # 2.5 s. Poll 20 ms; the cap is 10 s and reaching it fails rather
+        # than falling through, or a child that never started would read as
+        # a passing test.
+        due = (float(attached_up.read_text().strip()) + CHILD_MARK_DELAY
+               + MARK_MARGIN)
+        deadline = time.monotonic() + 10.0
+        while (time.monotonic() < deadline
+               and (time.monotonic() < due or not detached.exists())):
+            time.sleep(0.02)
+        assert detached.exists(), (
+            "the detached child wrote no marker within 10 s of the leader's "
+            f"death; it writes one {CHILD_MARK_DELAY} s after its .up file"
+        )
+        assert time.monotonic() >= due, (
+            "the 10 s cap expired before the attached child's marker was "
+            "due; the children did not start in time"
+        )
     finally:
         pty.close()
 
-    assert detached.exists(), "the detached child must outlive the leader"
     assert not attached.exists(), "an ordinary child dies with the leader"
 
 
