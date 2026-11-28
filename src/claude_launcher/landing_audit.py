@@ -21,7 +21,17 @@ What it reports (``docs/cflow-v2.md`` 2.7 for the collection contract):
   request's ``baseRefName`` disagree. A row base equal to the PR base is
   normal for a stacked PR (the PR bases on the parent branch), so when the two
   agree but differ from the ``--base`` argument the row is listed under
-  ``row_base_info`` for information and does not make the audit a finding.
+  ``row_base_info`` for information and does not make the audit a finding; a
+  row that recorded no base is listed there too with ``row_base`` set to
+  ``unknown``.
+
+Rows whose collection status has settled (``landed`` / ``rejected``,
+``landing-queue.status.settled``) are listed under ``rows_settled`` and are
+not judged stale: the collection keeps them until the run's lifecycle drops
+them (``drop: settled``), so calling a finished landing a "closed PR" would
+report it on every run. ``row_missing_complete`` is false when a scope's rows
+could not be read, so a reader knows a non-empty ``row_missing`` may be missing
+the unread scope's side.
 
 Nothing here decides a landing. The exit code is 0 on every path -- this is a
 report, not a gate -- and anything the report could not measure is carried in
@@ -76,6 +86,15 @@ CANNOT_TELL = "cannot_tell"
 MERGED = "merged"
 CLOSED = "closed"
 UNKNOWN = "unknown"
+
+#: Landing statuses whose row has already settled (``improv-common.yaml``
+#: ``landing-queue.status.settled``). The collection keeps them until the run
+#: finishes and its lifecycle drops them (``drop: settled``), so they are not
+#: stale: a ``landed`` row's PR is merged and a ``rejected`` row's landing was
+#: declined. They are listed under ``rows_settled`` for information and are
+#: left out of ``row_stale_closed`` so a finished landing is not reported as a
+#: closed PR forever.
+SETTLED = ("landed", "rejected")
 
 RowsOf = Callable[[str], Tuple[List[Dict[str, Any]], Dict[str, str]]]
 PrsOf = Callable[..., Tuple[Optional[Dict[int, Dict[str, Any]]], Optional[str]]]
@@ -251,7 +270,11 @@ def compare(
     stale_closed: List[Dict[str, Any]] = []
     stale_base: List[Dict[str, Any]] = []
     base_info: List[Dict[str, Any]] = []
+    rows_settled: List[Dict[str, Any]] = []
     for row in _sort_rows(rows):
+        if str(row.get("status") or "") in SETTLED:
+            rows_settled.append(dict(row))
+            continue
         number = row.get("pr_number")
         if number is None:
             continue
@@ -271,9 +294,16 @@ def compare(
             # The row and the PR agree; only the --base argument differs. That
             # is a stacked PR's normal shape, so it is information, not a
             # finding.
-            base_info.append({**row, "pr_base": pr_base, "expected_base": base})
+            base_info.append({**row, "row_base": row_base or UNKNOWN,
+                              "pr_base": pr_base, "expected_base": base})
+        elif row_base is None:
+            # No base on the row to compare; the three values are still shown
+            # so a reader can tell "not recorded" from "recorded as master".
+            base_info.append({**row, "row_base": UNKNOWN, "pr_base": pr_base,
+                              "expected_base": base})
     return {"row_missing": row_missing, "row_stale_closed": stale_closed,
-            "row_stale_base": stale_base, "row_base_info": base_info}
+            "row_stale_base": stale_base, "row_base_info": base_info,
+            "rows_settled": rows_settled}
 
 
 def rows_without_pr(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -287,7 +317,7 @@ def rows_without_pr(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 # --------------------------------------------------------------------------- #
 def _empty() -> Dict[str, List[Dict[str, Any]]]:
     return {"row_missing": [], "row_stale_closed": [], "row_stale_base": [],
-            "row_base_info": []}
+            "row_base_info": [], "rows_settled": []}
 
 
 def audit(
@@ -313,10 +343,15 @@ def audit(
         cannot["gh"] = gh_error
     if row_errors:
         cannot["rows"] = dict(row_errors)
+    # A scope whose rows could not be read is a scope whose open PRs cannot be
+    # matched to rows, so ``row_missing`` is not a complete list in that case.
+    # A failed ``gh pr view`` on an already-stale row does not affect it.
+    row_missing_complete = not gh_error and not row_errors
     if open_prs is None:
         report: Dict[str, Any] = {
             "repo": _abs(repo), "base": base, "status": CANNOT_TELL,
-            "lands": len(rows), "rows_without_pr": rows_without_pr(rows),
+            "lands": len(rows), "row_missing_complete": row_missing_complete,
+            "rows_without_pr": rows_without_pr(rows),
             **_empty(), "cannot_tell": cannot,
         }
         return report
@@ -345,6 +380,7 @@ def audit(
         "status": status,
         "open_prs": len(open_prs),
         "lands": len(rows),
+        "row_missing_complete": row_missing_complete,
         **lists,
         "rows_without_pr": rows_without_pr(rows),
         "cannot_tell": cannot,

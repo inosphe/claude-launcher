@@ -105,6 +105,26 @@ def test_row_without_pr_is_not_in_any_list():
     assert [r["pr_number"] for r in la.rows_without_pr([_row("s1@main", None)])] == [None]
 
 
+def test_missing_row_base_is_listed_as_unknown_not_dropped():
+    row = _row("s1@main", 70, base=None)
+    report = la.compare({70: _pr(70, base="s1@main-stack")}, [row], "master")
+    assert report["row_stale_base"] == []
+    assert len(report["row_base_info"]) == 1
+    assert report["row_base_info"][0]["row_base"] == "unknown"
+    assert report["row_base_info"][0]["pr_base"] == "s1@main-stack"
+
+
+def test_settled_row_is_not_reported_as_stale():
+    # landing-queue keeps landed/rejected rows until the run's lifecycle drops
+    # them; a finished landing is not a closed PR.
+    rows = [_row("s1@main", 70, issue="done"), _row("s1@main", 71, issue="no")]
+    rows[0]["status"] = "landed"
+    rows[1]["status"] = "rejected"
+    report = la.compare({}, rows, "master")
+    assert report["row_stale_closed"] == []
+    assert {r["issue"] for r in report["rows_settled"]} == {"done", "no"}
+
+
 # --------------------------------------------------------------------------- #
 # (scope, pr_number) keying
 # --------------------------------------------------------------------------- #
@@ -141,6 +161,14 @@ def test_one_unreadable_scope_keeps_the_other_scopes_verdicts():
     assert report["status"] == la.FINDINGS
     assert [r["number"] for r in report["row_missing"]] == [77]
     assert report["cannot_tell"]["rows"] == {"s2@main": "corrupt"}
+    # The reader must know row_missing may not include the unread scope.
+    assert report["row_missing_complete"] is False
+
+
+def test_row_missing_is_marked_complete_without_row_errors():
+    report = la.audit("/repo", rows_of=_rows_of([]), prs_of=_prs_of({77: _pr(77)}),
+                      view_of=_view_of())
+    assert report["row_missing_complete"] is True
 
 
 def test_no_findings_but_unreadable_scope_is_not_clean():
