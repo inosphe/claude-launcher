@@ -75,8 +75,12 @@ class GateBusy(Exception):
     """This run already has a pending goto request; one question at a time."""
 
 
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _utcnow() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return _now().isoformat(timespec="milliseconds")
 
 
 class GotoGate:
@@ -180,7 +184,7 @@ class GotoGate:
             step, reason, by=session, via="leader", cwd=cwd, scope=scope
         )
         engine_request = filed["goto_request"]
-        now = datetime.now(timezone.utc)
+        now = _now()
         record = {
             "id": secrets.token_hex(6),
             "session": session,
@@ -192,9 +196,13 @@ class GotoGate:
             "step": step,
             "from": engine_request.get("from"),
             "reason": reason,
-            "requested_at": now.isoformat(timespec="seconds"),
+            "requested_at": now.isoformat(timespec="milliseconds"),
+            # Milliseconds: a deadline is the request time plus the caller's
+            # timeout, and truncating both to seconds dropped up to a second
+            # of it -- a sub-second timeout could read past on arrival
+            # (claunch-wkju9).
             "deadline": (now + timedelta(seconds=self.timeout)).isoformat(
-                timespec="seconds"
+                timespec="milliseconds"
             ),
             "status": "pending",
         }

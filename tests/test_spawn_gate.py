@@ -124,6 +124,27 @@ def test_filing_creates_nothing_and_sets_a_five_minute_deadline(home, tmp_path):
     assert world.created == [] and world.notes == []
 
 
+def test_the_deadline_keeps_the_fraction_of_a_sub_second_timeout(home, tmp_path,
+                                                                 monkeypatch):
+    """A timeout below a second is honored to the millisecond (claunch-wkju9).
+
+    The clock is pinned to a whole second and the gate's timeout is 2.5 s, so
+    a seconds-truncated deadline is 2.0 s away (red) and a millisecond one is
+    exactly 2.5 s (green), wherever in the second the run lands.
+    """
+    from datetime import datetime, timezone
+
+    fixed = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(spawn_gate, "_now", lambda: fixed)
+    world = _World(tmp_path, timeout=2.5)
+    record = _spawn(world)
+    asked = datetime.fromisoformat(record["requested_at"])
+    deadline = datetime.fromisoformat(record["deadline"])
+    assert (deadline - asked).total_seconds() >= 2.5 - 0.05, (
+        "the deadline lost the gate's 2.5 s timeout: "
+        f"requested {record['requested_at']}, deadline {record['deadline']}")
+
+
 @pytest.mark.parametrize("spec,reason", [({}, "r"), (SPEC, ""), (SPEC, "   ")])
 def test_a_request_needs_a_spec_and_a_reason(home, tmp_path, spec, reason):
     world = _World(tmp_path)

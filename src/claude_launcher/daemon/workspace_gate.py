@@ -84,7 +84,10 @@ def _now() -> datetime:
 
 
 def _stamp(moment: datetime) -> str:
-    return moment.isoformat(timespec="seconds")
+    # Milliseconds, not whole seconds: a deadline is the request time plus
+    # the caller's timeout, and truncating both to seconds dropped up to a
+    # second of it (claunch-wkju9).
+    return moment.isoformat(timespec="milliseconds")
 
 
 def state_path() -> Path:

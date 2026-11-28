@@ -174,7 +174,10 @@ def _now() -> datetime:
 
 
 def _stamp(when: Optional[datetime] = None) -> str:
-    return (when or _now()).isoformat(timespec="seconds")
+    # Milliseconds, not whole seconds: a deadline is now + the caller's
+    # timeout, and truncating both to seconds dropped up to a second of it
+    # (claunch-wkju9).
+    return (when or _now()).isoformat(timespec="milliseconds")
 
 
 def _parse(stamp) -> Optional[datetime]:

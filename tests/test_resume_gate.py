@@ -146,6 +146,30 @@ def test_only_an_exited_session_can_be_asked_for(home, tmp_path, target, reason,
     assert gate.list() == []
 
 
+def test_the_deadline_keeps_the_fraction_of_a_sub_second_timeout(home, tmp_path,
+                                                                  monkeypatch):
+    """A timeout below a second is honored to the millisecond (claunch-wkju9).
+
+    The clock is pinned to a whole second and the timeout is 2.5 s, so the
+    answer does not depend on where in the second the test runs: a deadline
+    stored to whole seconds is 2.0 s away (red), a millisecond one is exactly
+    2.5 s (green).
+    """
+    from datetime import datetime, timezone
+
+    fixed = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(resume_gate, "_now", lambda: fixed)
+    mgr = _manager(_FakeSession("lead"), _FakeSession("rev", exited=True))
+    gate = _gate(mgr, tmp_path)
+    record = gate.submit(session="lead", target="rev", reason="need its notes",
+                         timeout=2.5)
+    requested = datetime.fromisoformat(record["requested_at"])
+    deadline = datetime.fromisoformat(record["deadline"])
+    assert (deadline - requested).total_seconds() >= 2.5 - 0.05, (
+        "the deadline lost the caller's 2.5 s timeout: "
+        f"requested {record['requested_at']}, deadline {record['deadline']}")
+
+
 def test_one_pending_request_per_target(home, tmp_path):
     mgr = _manager(_FakeSession("a"), _FakeSession("b"), _FakeSession("rev", exited=True))
     gate = _gate(mgr, tmp_path)

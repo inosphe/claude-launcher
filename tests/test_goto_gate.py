@@ -801,3 +801,36 @@ def test_the_five_minute_default_is_pinned_in_both_places(home):
     assert goto_gate.GATE_TIMEOUT == 300.0
     assert store.DAEMON_DEFAULTS["goto_approval_timeout"] == 300.0
     assert store.daemon_config()["goto_approval_timeout"] == 300.0
+
+
+def test_the_deadline_keeps_the_fraction_of_a_sub_second_timeout(home, tmp_path,
+                                                                 monkeypatch):
+    """A timeout below a second is honored to the millisecond (claunch-wkju9).
+
+    The clock is pinned to a whole second and the gate is built with a 2.5 s
+    timeout, so a seconds-truncated deadline is 2.0 s away (red) and a
+    millisecond one is exactly 2.5 s (green), wherever in the second the run
+    lands.
+    """
+    from datetime import datetime, timezone
+
+    fixed = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(goto_gate, "_now", lambda: fixed)
+    proj = _child_run(tmp_path)
+
+    async def run():
+        mgr = _manager(("lead", None, ""), ("w1", "lead", str(proj)))
+        app = build_app(mgr, "sekrit", started_at=time.monotonic(), goto_timeout=2.5)
+        gate = app["goto_gate"]
+        record = gate.submit(
+            session="lead", target_session="w1", step="three", reason="verified",
+        )
+        asked = datetime.fromisoformat(record["requested_at"])
+        deadline = datetime.fromisoformat(record["deadline"])
+        assert (deadline - asked).total_seconds() >= 2.5 - 0.05, (
+            "the deadline lost the gate's 2.5 s timeout: "
+            f"requested {record['requested_at']}, deadline {record['deadline']}"
+        )
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
