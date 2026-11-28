@@ -295,12 +295,20 @@ def test_a_gate_write_drops_the_cached_answer(tmp_path, ws, repo):
             assert {g["id"]: g for g in first["relays"]}["relay1"]["allow_boards"] == []
             view = beads_views.views(app)["connection"]
             assert not view.computing and not view.stale
+            before = view.task
 
             resp = await client.put("/api/relays/relay1/allow-boards",
                                     json={"boards": ["alpha"]},
                                     headers=BEARER)
             assert resp.status == 200, await resp.text()
-            assert view.stale, "a gate write left the cached answer standing"
+            # The route calls ``refresh``: it drops the value and starts the
+            # recomputation at once, so by the time the response is read the
+            # new computation may already have finished and ``stale`` is False
+            # again (claunch-38y65, claunch-0ephi.4.1). ``ensure`` starts a
+            # task only for a stale view, and this one was fresh and idle
+            # above -- a new task is the proof that the write dropped it.
+            assert view.task is not None and view.task is not before, (
+                "a gate write left the cached answer standing")
             after = await (await beads_get(client, "/api/beads/connection")).json()
             gates = {g["id"]: g for g in after["relays"]}
             assert gates["relay1"]["allow_boards"] == ["alpha"]
