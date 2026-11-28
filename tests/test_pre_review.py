@@ -482,3 +482,27 @@ def test_the_pre_review_thread_is_opened_muted(tmp_path):
     assert _run(c, tmp_path).status == "posted"
     (opened,) = [call for call in c.posts("/api/threads") if call[1] == "/api/threads"]
     assert opened[2]["muted"] is True
+
+
+def test_the_thread_writes_declare_the_run_in_the_actor_header(tmp_path):
+    """claunch-ra1vt: the daemon judges an actor by its header before a body
+    ``session``, so the request carries ``agent:<session>`` -- a caller that
+    named another session with --session would otherwise be read as this
+    shell's own session."""
+    c = FakeClient()
+    assert _run(c, tmp_path).status == "posted"
+    assert c.actor == "agent:w1"
+
+
+def test_an_empty_session_declares_nothing(tmp_path):
+    """claunch-ra1vt.1: with no session there is nothing to declare. An
+    empty ``agent`` header would read as the person anyway and leave a
+    declaration that disagrees with the judgement, so the header is set only
+    for a named session -- pinned here on the one path that reaches the
+    client with a blank session."""
+    c = FakeClient()
+    out = pre_review.run(session="", reviewer="rv1", issue="claunch-x", phase="plan",
+                         client=c, plan_path=str(tmp_path / "none.sqlite3"))
+    assert out.status == "skipped" and "no session" in out.why
+    assert getattr(c, "actor", None) is None
+    assert c.calls == []

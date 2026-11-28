@@ -71,9 +71,9 @@ def run(tmp_path, scenario, sessions=None):
         app["manager"] = mgr
         wrapup_api.install(app, W.WrapupStore(tmp_path / "wrapup.sqlite3"))
         async with TestClient(TestServer(app)) as client:
-            async def call(path, body=None, status=200, method=None):
+            async def call(path, body=None, status=200, method=None, headers=None):
                 method = method or ("POST" if body is not None else "GET")
-                resp = await client.request(method, path, json=body)
+                resp = await client.request(method, path, json=body, headers=headers)
                 doc = await resp.json()
                 assert resp.status == status, doc
                 return doc
@@ -498,3 +498,29 @@ def test_author_is_a_column_added_in_place_and_the_version_stays_2(tmp_path):
     db.close()
     W.WrapupStore(path)             # opening again adds nothing twice
     assert st.get("wd-old2")["author"] is None
+
+
+def test_a_declared_header_is_not_read_as_the_person(tmp_path):
+    """claunch-ra1vt.1: a draft filed with only X-Claunch-Actor was refused
+    ("drafts are filed by a session") because the body was the only place
+    the filer was read from."""
+    async def scenario(call, mgr):
+        g = (await call("/api/wrapup", {"kind": "glossary",
+                                        "payload": {"term": "x", "definition": "y"}},
+                        headers={"X-Claunch-Actor": "agent:s1"}))["draft"]
+        assert g["session"] == "s1" and g["author"] is None
+    run(tmp_path, scenario)
+
+
+def test_a_quick_forks_draft_is_folded_onto_its_owner_even_with_a_header(tmp_path):
+    """The owner fold (claunch-az237.3) is a value transform on whoever was
+    judged: a quick-fork that declares itself in the header still files into
+    the origin's pane, and the fork stays the record's ``author``."""
+    sessions = [FakeSession("s1", str(tmp_path), issue="claunch-x1"),
+                FakeSession("s1-qf", str(tmp_path), quick_fork_of="s1")]
+    async def scenario(call, mgr):
+        g = (await call("/api/wrapup", {"kind": "glossary", "session": "s1-qf",
+                                        "payload": {"term": "x", "definition": "y"}},
+                        headers={"X-Claunch-Actor": "agent:s1-qf"}))["draft"]
+        assert g["session"] == "s1" and g["author"] == "s1-qf"
+    run(tmp_path, scenario, sessions=sessions)

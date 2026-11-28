@@ -421,9 +421,10 @@ def install(app, store: Optional[sim_store.SimStore] = None):
                                      content_type="application/json")
         return body
 
-    def actor_of(body: dict) -> str:
-        s = body.get("session")
-        return s if isinstance(s, str) and s else sim_store.USER
+    def actor_of(request, body: dict) -> str:
+        """Who acts on a simulation (claunch-ra1vt.1): the header's
+        declaration, else the body's ``session``, else the person."""
+        return actors.name_of(actors.for_request(request, body))
 
     def goal_gate(sid: str, actor: str) -> Optional[run_gate.Blocked]:
         """The calling session's cflow run stands on a ``sims: deny`` step
@@ -477,7 +478,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
 
     async def h_create(request):
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         owner = actor if actor != sim_store.USER else str(body.get("owner") or "")
         root, project = _session_where(manager, owner) if owner else ("", "")
         root = str(body.get("root") or root)
@@ -543,7 +544,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
     async def h_patch(request):
         sid = request.match_info["id"]
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         res, err = await call(sims.patch_model, sid, actor, body.get("patch") or {}, body.get("key"))
         if err:
             return err
@@ -572,7 +573,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
         sid = request.match_info["id"]
         body = await body_of(request)
         kw = {k: body[k] for k in ("settings", "title", "goal", "sources", "issue") if k in body}
-        sim, err = await call(sims.configure, sid, actor_of(body), **kw)
+        sim, err = await call(sims.configure, sid, actor_of(request, body), **kw)
         if err:
             return err
         return web.json_response({"sim": sim})
@@ -588,7 +589,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
     async def h_start(request):
         sid = request.match_info["id"]
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         sim, err = await call(sims.get, sid)
         if err:
             return err
@@ -624,7 +625,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
     async def h_round(request):
         sid = request.match_info["id"]
         body = await body_of(request)
-        actor = actor_of(body)
+        actor = actor_of(request, body)
         denied = await refuse_in_goal_step(sid, actor, "sim_round")
         if denied:
             return denied
@@ -636,7 +637,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
         sim, err = await call(sims.get, sid)
         if err:
             return err
-        resp = await run_and_report(sid, sims.stop, sid, actor_of(body), str(body.get("reason") or ""))
+        resp = await run_and_report(sid, sims.stop, sid, actor_of(request, body), str(body.get("reason") or ""))
         if resp.status == 200:
             kill_runner(sim)
         return resp
@@ -678,7 +679,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
     async def h_verdicts(request):
         sid = request.match_info["id"]
         body = await body_of(request)
-        res, err = await call(sims.judge, sid, actor_of(body), body.get("items") or [], body.get("key"))
+        res, err = await call(sims.judge, sid, actor_of(request, body), body.get("items") or [], body.get("key"))
         if err:
             return err
         return web.json_response(res)
@@ -694,7 +695,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
     async def h_propose(request):
         sid = request.match_info["id"]
         body = await body_of(request)
-        res, err = await call(sims.propose, sid, actor_of(body), body.get("items") or [], body.get("key"))
+        res, err = await call(sims.propose, sid, actor_of(request, body), body.get("items") or [], body.get("key"))
         if err:
             return err
         return web.json_response(res)
@@ -702,7 +703,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
     async def h_decide(request):
         sid = request.match_info["id"]
         body = await body_of(request)
-        if actor_of(body) != sim_store.USER:
+        if actor_of(request, body) != sim_store.USER:
             return web.json_response({"error": "edit proposals are accepted or rejected by the user"}, status=403)
         res, err = await call(sims.decide_proposal, sid, sim_store.USER, request.match_info["pid"],
                               bool(body.get("accept")), str(body.get("note") or ""))
@@ -717,7 +718,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
     async def h_triage(request):
         sid = request.match_info["id"]
         body = await body_of(request)
-        res, err = await call(sims.triage, sid, actor_of(body), body.get("items") or [], body.get("key"))
+        res, err = await call(sims.triage, sid, actor_of(request, body), body.get("items") or [], body.get("key"))
         if err:
             return err
         return web.json_response(res)
@@ -738,7 +739,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
     async def h_transfer(request):
         sid = request.match_info["id"]
         body = await body_of(request)
-        if actor_of(body) != sim_store.USER:
+        if actor_of(request, body) != sim_store.USER:
             return web.json_response({"error": "only the user transfers ownership"}, status=403)
         to = str(body.get("to") or "")
         sim, err = await call(sims.transfer, sid, sim_store.USER, to)
@@ -753,7 +754,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
     async def h_release(request):
         sid = request.match_info["id"]
         body = await body_of(request)
-        sim, err = await call(sims.release, sid, actor_of(body))
+        sim, err = await call(sims.release, sid, actor_of(request, body))
         if err:
             return err
         return web.json_response({"sim": sim})
@@ -791,7 +792,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
     async def h_resolve(request):
         sid = request.match_info["id"]
         body = await body_of(request)
-        res, err = await call(sims.resolve, sid, actor_of(body), body.get("items") or [], body.get("key"))
+        res, err = await call(sims.resolve, sid, actor_of(request, body), body.get("items") or [], body.get("key"))
         if err:
             return err
         return web.json_response(res)
@@ -799,7 +800,7 @@ def install(app, store: Optional[sim_store.SimStore] = None):
     async def h_answer(request):
         sid = request.match_info["id"]
         body = await body_of(request)
-        if actor_of(body) != sim_store.USER:
+        if actor_of(request, body) != sim_store.USER:
             return web.json_response({"error": "questions are answered by the user"}, status=403)
         res, err = await call(sims.answer, sid, sim_store.USER, str(body.get("key") or ""), str(body.get("text") or ""))
         if err:

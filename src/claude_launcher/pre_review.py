@@ -241,9 +241,13 @@ def run(*, session: str, reviewer: str, issue: str, phase: str, client=None,
     # The thread writes are ``session``'s (claunch-ra1vt): the daemon judges
     # an actor by its header before a body ``session``, so a caller that names
     # another session with --session is not read as the shell's own session.
+    # With no session there is nothing to declare: an empty ``agent`` header
+    # would read as the person anyway and leave a declaration that disagrees
+    # with the judgement (claunch-ra1vt.1), so the header stays unset.
     from .daemon import actors
 
-    client.actor = actors.header_value(actors.AGENT, session)
+    if session:
+        client.actor = actors.header_value(actors.AGENT, session)
     title = thread_title(issue, session)
     try:
         thread = find_thread(client, session, title)

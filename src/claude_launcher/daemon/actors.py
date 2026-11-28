@@ -140,15 +140,17 @@ def from_request(request) -> dict:
     return make(USER, via=VIA_WEB if via == AUTH_COOKIE else VIA_CLI)
 
 
-def for_request(request, body: Any = None) -> dict:
+def for_request(request, body: Any = None, *, field: str = "session") -> dict:
     """The actor behind an API request that may also name one in its body.
 
     The order is the rule (claunch-ra1vt):
 
     1. the actor declared in :data:`HEADER` -- the canonical answer, and the
        one ``daemon_client`` gives for a managed session;
-    2. a ``session`` named in the JSON body, judged as that session acting as
-       an agent. Routes that read a body may carry it there; before this
+    2. the writer named in the JSON body's ``field`` (``session`` by default;
+       ``plan_api`` passes ``by`` because there ``session`` is whose plan it
+       is), judged as that session acting as an agent, claunch-ra1vt.1.
+       Routes that read a body may carry it there; before this
        function, a request with no header and no body session fell to the
        person's branch below, so one of our own callers that left the field
        out was promoted to the user;
@@ -163,9 +165,9 @@ def for_request(request, body: Any = None) -> dict:
     declared = parse_header(headers.get(HEADER))
     if declared is not None:
         return declared
-    session = body.get("session") if isinstance(body, Mapping) else None
-    if isinstance(session, str) and session.strip():
-        return make(AGENT, session.strip())
+    named = body.get(field) if isinstance(body, Mapping) else None
+    if isinstance(named, str) and named.strip():
+        return make(AGENT, named.strip())
     return from_request(request)
 
 
