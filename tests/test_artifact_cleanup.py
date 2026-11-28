@@ -1014,6 +1014,68 @@ def test_scheduled_leaves_a_record_that_names_another_session(setup):
     assert (folder / ac.SCHEDULE_NAME).exists()
 
 
+def test_scheduled_skips_a_record_whose_expiry_cannot_be_read(setup):
+    # claunch-tnmbk: the sweep read expires_at with float() inside the pass, so
+    # one hand-edited value ("soon") raised ValueError out of scheduled() and
+    # scheduled_clock's catch skipped that whole minute -- for every session,
+    # again on the next one, with no self-healing. The unreadable record is
+    # treated as not expired (dropping it on a value nobody can read would be a
+    # guess) and the pass goes on.
+    service, _, _, registry = setup
+    service.schedule("s1", "busy")
+    corrupt = service._schedule_record("s1")
+    corrupt["expires_at"] = "soon"
+    service._write_schedule(corrupt)
+
+    service.schedule("s10", "busy")
+    stale = service._schedule_record("s10")
+    stale["expires_at"] = time.time() - 1
+    service._write_schedule(stale)
+
+    service.schedule("s1-child", "busy")
+    ended = service._schedule_record("s1-child")
+    ended["expires_at"] = "whenever"
+    service._write_schedule(ended)
+    registry["s1-child"].exited = True
+
+    # "s1" sorts first, so the sweep reached "s10" only by surviving it.
+    assert service.scheduled() == ["s1"]
+    assert service._schedule_file("s1").exists()
+    assert not service._schedule_file("s10").exists()
+    assert service._schedule_file("s1-child").exists()
+
+
+def test_scheduling_over_an_unreadable_expiry_starts_a_fresh_record(setup, monkeypatch):
+    # An unreadable clock cannot be inherited: carrying it forward would leave a
+    # record that never expires for the sweep and never gives up for the clock.
+    service, _, _, _ = setup
+    monkeypatch.setattr(ac, "SCHEDULE_TTL", 3600.0)
+    first = service.schedule("s1", "busy")
+    stale = service._schedule_record("s1")
+    stale["expires_at"] = "soon"
+    stale["attempts"] = 3
+    service._write_schedule(stale)
+
+    again = service.schedule("s1", "busy again")
+    assert isinstance(again["expires_at"], float)
+    assert again["expires_at"] > time.time()
+    assert again["expires_at"] != first["expires_at"]
+    assert again["attempts"] == 0
+
+
+def test_run_scheduled_runs_a_record_with_an_unreadable_expiry(setup):
+    # Running the standing request is what heals the record: the run drops it,
+    # so a value nobody can read does not keep the session looping forever.
+    service, _, _, _ = setup
+    service.schedule("s1", "busy")
+    stale = service._schedule_record("s1")
+    stale["expires_at"] = "soon"
+    service._write_schedule(stale)
+
+    assert service.run_scheduled("s1")["status"] == "ran"
+    assert service._schedule_record("s1") is None
+
+
 def test_a_refusal_that_merely_mentions_a_session_keeps_the_schedule(setup, monkeypatch):
     # Finding 5: "invalid session name in ..." also contains "session", and
     # matching it abandoned a cleanup that could still run.

@@ -101,6 +101,33 @@ SESSION_GONE = frozenset({
 })
 
 
+def _expires_at(record: dict):
+    """The record's expiry as a number, or None when it cannot be read.
+
+    ``expires_at`` is whatever is on disk: a hand-edited file, or one an older
+    version wrote, can carry anything there. ``float()`` used to raise on it
+    inside the 60-second pass, and ``scheduled_clock`` catches Exception around
+    the whole pass -- so one unreadable record stopped every session's cleanup
+    for that minute, again on the next one, with no self-healing
+    (claunch-tnmbk).
+    """
+    try:
+        return float(record.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _expired(record: dict, now: float) -> bool:
+    """Whether the record is past its TTL. An unreadable one is not expired.
+
+    Deleting a schedule on a value nobody can read would be a guess about a
+    request that may still be live, so the sweep leaves the record where it is
+    and costs one log line while it stays.
+    """
+    expires_at = _expires_at(record)
+    return expires_at is not None and expires_at <= now
+
+
 def _snapshot(path: Path, deadline: float | None = None) -> dict:
     _plain(path)
     # A preview worktree (a top-level .git file) keeps the strict rule: its
@@ -434,13 +461,17 @@ class Cleanup:
         A record that has already given up -- expired or out of attempts -- is
         not inherited: handing its clock to a new request would make the answer
         "scheduled" for a request the daemon will never run (claunch-q4cqy.2
-        review, finding 1).
+        review, finding 1). A record whose expiry cannot be read counts as
+        given up for the same reason: inheriting the value would carry it
+        forward, and neither the sweep nor the clock would ever settle it
+        (claunch-tnmbk).
         """
         self._context(session)  # a schedule belongs to a live session
         now = time.time()
         previous = self._schedule_record(session)
         spent = (not previous
-                 or float(previous.get("expires_at") or 0) <= now
+                 or _expires_at(previous) is None
+                 or _expired(previous, now)
                  or int(previous.get("attempts") or 0) >= SCHEDULE_MAX_ATTEMPTS)
         record = {
             "session": session,
@@ -506,8 +537,13 @@ class Cleanup:
             return
         for name in names:
             record = self._schedule_record(name)
-            if record and float(record.get("expires_at") or 0) <= now:
+            if not record:
+                continue
+            if _expired(record, now):
                 self.unschedule(name, "expired")
+            elif _expires_at(record) is None:
+                log.info("cleanup: schedule for %s has an unreadable expires_at"
+                         " (%r) -- left alone", name, record.get("expires_at"))
 
     def run_scheduled(self, session):
         """Plan and apply again, now that the caller holds the window.
@@ -519,7 +555,12 @@ class Cleanup:
         record = self._schedule_record(session)
         if not record:
             return {"status": "none", "session": session}
-        if (float(record.get("expires_at") or 0) <= time.time()
+        if _expires_at(record) is None:
+            # Not expired, so the request still stands: running it is what
+            # heals the record, since a run drops the schedule either way.
+            log.info("cleanup: schedule for %s has an unreadable expires_at"
+                     " (%r) -- running it now", session, record.get("expires_at"))
+        if (_expired(record, time.time())
                 or int(record.get("attempts") or 0) >= SCHEDULE_MAX_ATTEMPTS):
             self.unschedule(session, "expired")
             return {"status": "expired", "session": session,
