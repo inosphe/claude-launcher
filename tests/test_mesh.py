@@ -129,6 +129,41 @@ async def _wait_drained(mesh, handle: str, timeout: float = 10.0) -> None:
     raise AssertionError(f"{handle!r} still has pending: {mesh.pending(handle)}")
 
 
+def _watch_deliveries(monkeypatch) -> list:
+    """Record every recipient the delivery worker examines, and speed its poll.
+
+    The ``sleep(1.5)`` this replaces was waiting out the worker's own 1 s poll
+    (:data:`mesh._POLL`) so that one pass had certainly gone by. Counting the
+    passes lets the test wait for the event it actually needs — "the worker
+    looked and withheld" — instead of guessing how long that takes
+    (claunch-cc1j6). The poll timeout is read off the module on every pass,
+    so lowering it here does not touch production's 1 s.
+    """
+    seen: list = []
+    real = MeshManager._deliver_to
+
+    async def _spy(self, mesh, member):
+        seen.append(member.handle)
+        return await real(self, mesh, member)
+
+    monkeypatch.setattr(MeshManager, "_deliver_to", _spy)
+    monkeypatch.setattr(mesh_mod, "_POLL", 0.05)
+    return seen
+
+
+async def _wait_passes(seen: list, handle: str, count: int = 2,
+                       timeout: float = 10.0) -> None:
+    """Wait until the worker has examined ``handle`` ``count`` times."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if seen.count(handle) >= count:
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(
+        f"the worker never looked at {handle!r} {count}x (saw {seen.count(handle)})"
+    )
+
+
 # --------------------------------------------------------------------------- #
 # paste encoding
 # --------------------------------------------------------------------------- #
@@ -492,7 +527,7 @@ def test_delivery_injects_into_recipient_terminal(home, tmp_path):
     asyncio.run(run())
 
 
-def test_delivery_holds_while_a_human_is_typing(home, tmp_path):
+def test_delivery_holds_while_a_human_is_typing(home, tmp_path, monkeypatch):
     """A recipient whose keyboard is live is mid-composition: the worker holds
     the cursor exactly as it does for a busy turn, and delivers once the
     keyboard has been quiet for the guard window."""
@@ -501,6 +536,7 @@ def test_delivery_holds_while_a_human_is_typing(home, tmp_path):
     async def run():
         mgr = _manager()
         mm = MeshManager(mgr, settle=0.1, busy_hold=30.0)
+        seen = _watch_deliveries(monkeypatch)
         mm.start()
         mm.create("m4")
         a = mgr.create(SessionDef(name="talker", harness="py", cwd=str(tmp_path)))
@@ -511,8 +547,14 @@ def test_delivery_holds_while_a_human_is_typing(home, tmp_path):
         await mm.join("m4", "typist", handle="bob")
 
         b.note_human_input()  # a human keystroke just landed in bob's pane
+        # The worker already looked at bob while the joins and briefings went
+        # by, so the count to reach is relative to where it stands now: two
+        # more looks, both of them with this message pending.
+        base = seen.count("bob")
         await mm.send("m4", "alice", "bob", "mid-typing message")
-        await asyncio.sleep(1.5)  # worker runs but must hold the cursor
+        # Two looks at bob, not a guessed 1.5 s: the claim is that the worker
+        # came round and held the cursor, so wait for the looks themselves.
+        await _wait_passes(seen, "bob", count=base + 2)
         assert mm.get("m4").pending("bob")
         assert "mid-typing message" not in _screen_text(b)
 
@@ -527,13 +569,14 @@ def test_delivery_holds_while_a_human_is_typing(home, tmp_path):
     asyncio.run(run())
 
 
-def test_delivery_waits_for_respawn(home, tmp_path):
+def test_delivery_waits_for_respawn(home, tmp_path, monkeypatch):
     """Messages to an exited member stay queued and land after respawn."""
     _register_py_harness()
 
     async def run():
         mgr = _manager()
         mm = MeshManager(mgr, settle=0.1, busy_hold=5.0)
+        seen = _watch_deliveries(monkeypatch)
         mm.start()
         mm.create("m2")
         a = mgr.create(SessionDef(name="src", harness="py", cwd=str(tmp_path)))
@@ -546,8 +589,15 @@ def test_delivery_waits_for_respawn(home, tmp_path):
         await b.send_keys(["quit", "Enter"])
         await b.wait_for("exited", timeout=10.0, threshold=0.5)
 
+        # Same relative count as the typing test: the worker has looked at bob
+        # on earlier passes (the joins, then the exited session's first
+        # stranded scan), so only looks from here on say the message was seen
+        # and withheld.
+        base = seen.count("bob")
         await mm.send("m2", "alice", "bob", "are you there")
-        await asyncio.sleep(1.5)  # worker runs but must hold the cursor
+        # Two looks at bob, not a guessed 1.5 s: the claim is that the worker
+        # came round and held the message for the exited session.
+        await _wait_passes(seen, "bob", count=base + 2)
         assert mm.get("m2").pending("bob")
 
         revived = mgr.respawn("dst")
