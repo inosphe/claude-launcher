@@ -12,6 +12,7 @@ import asyncio
 import atexit
 import contextlib
 import faulthandler
+import functools
 import logging
 import logging.handlers
 import os
@@ -494,6 +495,25 @@ def _wire_cflow2_hooks(mesh_manager, cflow2_clock) -> None:
 
     mesh_manager.delivered_hooks.append(cflow2_clock.mesh_delivered)
     cflow2_runtime.WAKE_HISTORY_FN = mesh_manager.wake_history
+
+
+def _operator_keepalive(manager, app, mesh_manager) -> None:
+    """Grant keep-alive to operator sessions that have not been granted yet.
+
+    This is the daemon's one pre-pass (claunch-higqx, claunch-rbl1f): it runs
+    once at start, for the sessions restore brought back, and again at the top
+    of every idle-hold pass (:class:`hold.HoldClock`'s ``before`` hook), which
+    is what catches a mesh ``operator`` role given after the session was
+    created. The grant itself happens once per session -- see
+    :mod:`operator_keepalive` -- so a flag the user cleared stays cleared.
+
+    It is module-level, and ``_serve`` binds it with its arguments, so a test
+    drives the same function the daemon's boot and clock drive rather than a
+    copy of it.
+    """
+    operator_keepalive.ensure(
+        manager, operators=app.get("operators_v2"), mesh_mgr=mesh_manager
+    )
 
 
 async def _serve(
@@ -1013,15 +1033,13 @@ async def _serve(
     # moment somebody uses the harness's own model switch; this closes that.
     model_clock_task = asyncio.ensure_future(_model_reconcile_clock(manager))
     # Idle sessions give their program back and wake on use (claunch-5l35i).
-    # Operator sessions always carry keep-alive (claunch-higqx): set once now
-    # for the ones restore brought back, then before every hold pass.
-    def _operator_keepalive() -> None:
-        operator_keepalive.ensure(
-            manager, operators=app.get("operators_v2"), mesh_mgr=mesh_manager
-        )
-
-    _operator_keepalive()
-    hold_clock = hold_mod.HoldClock(manager, before=_operator_keepalive)
+    # Operator sessions carry keep-alive, granted once (claunch-higqx,
+    # claunch-rbl1f): grant now for the ones restore brought back, then before
+    # every hold pass. The grant is never repeated for a session that has it,
+    # so a flag the user cleared is left alone here.
+    keepalive = functools.partial(_operator_keepalive, manager, app, mesh_manager)
+    keepalive()
+    hold_clock = hold_mod.HoldClock(manager, before=keepalive)
     hold_clock.start()
     # A session stopped on a usage limit is paused (claunch-ijot0).
     fault_pause_clock = fault_pause.FaultPauseClock(manager)

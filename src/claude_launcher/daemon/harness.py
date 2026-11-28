@@ -263,6 +263,15 @@ class SessionDef:
     #: for the sake of a slot. Read live, right beside the kill, so a flag
     #: set while the end-sequence waits still protects the session.
     keep_alive: bool = False
+    #: Whether the daemon has already *granted* this session keep-alive once
+    #: (claunch-rbl1f). ``keep_alive`` says the flag is on now; this says the
+    #: grant was made, so the operator keep-alive pass grants it to a session
+    #: only while this is unset and never touches the flag again (a user who
+    #: turns it off keeps it off). Absent means "never granted": every record
+    #: written before this field existed reads as False, and the first pass
+    #: that sees it grants in place -- an already-set ``keep_alive`` is left as
+    #: it is and one that is off is turned on (it is that session's first).
+    keep_alive_granted: bool = False
     #: A person's "do not tell me again" for the provider warning: set when a
     #: session running the claude harness on a provider whose service is not
     #: Anthropic dismissed the warning at the top of its screen (see
@@ -439,6 +448,11 @@ class SessionDef:
             "issue": self.issue,
             "keep_alive": self.keep_alive,
         }
+        # Granted is a one-way history flag: it is written when it is true and
+        # never cleared, so a record that was never granted keeps the shape it
+        # had before the field existed.
+        if self.keep_alive_granted:
+            out["keep_alive_granted"] = True
         # Same rule as the note and the reminder pause below: a session that
         # was never pinned writes no key, so the common record on disk is
         # unchanged by this field.
@@ -533,6 +547,7 @@ class SessionDef:
             task=str(data.get("task") or "").strip() or None,
             issue=str(data.get("issue") or "").strip() or None,
             keep_alive=bool(data.get("keep_alive")),
+            keep_alive_granted=bool(data.get("keep_alive_granted")),
             provider_warning_ignored=bool(data.get("provider_warning_ignored")),
             reminder_paused=bool(data.get("reminder_paused")),
             observe_pin=bool(data.get("observe_pin")),
