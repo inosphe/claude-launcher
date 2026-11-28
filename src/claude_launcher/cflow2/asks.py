@@ -355,6 +355,14 @@ def default_invite(thread_id: str, *, owner: str, guest: str) -> Tuple[bool, Opt
     client, why = daemon_client.connect_with_diagnosis()
     if client is None:
         return False, f"the claunch {daemon_client.unreachable_reason(why)}"
+    if owner:
+        # The invite is the thread owner's (claunch-ra1vt): the daemon judges
+        # an actor by its header before a body ``session``, so a routing that
+        # runs in another session's process -- a parent driving its child's
+        # run -- would otherwise be written as that session and refused.
+        from ..daemon import actors
+
+        client.actor = actors.header_value(actors.AGENT, owner)
     try:
         res = client.post(f"/api/threads/{thread_id}/guests",
                           {"session": owner, "guest": guest},
