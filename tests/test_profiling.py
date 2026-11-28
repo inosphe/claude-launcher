@@ -449,11 +449,14 @@ import sys, time
 from claude_launcher.daemon import profiling
 
 output = sys.argv[1]
-state = profiling.start_capture(output, duration=5, rate=100, wait=10.0)
+state = profiling.start_capture(output, duration=2, rate=500, wait=10.0)
 print("state", state["active"], state["reason"], flush=True)
 # Burn CPU so the profiler actually collects stacks: an idle target is
-# sampled almost never, and an empty raw file would pass for a capture.
-end = time.time() + 7
+# sampled almost never, and an empty raw file would pass for a capture. The
+# window is 2 s and the burn 3 s -- long enough to outlive the window and to
+# collect samples at rate=500, short enough that the module is not paying for
+# a 5 s wait it does not need (claunch-cc1j6).
+end = time.time() + 3
 while time.time() < end:
     _ = sum(range(20000))
 print("survived", flush=True)
@@ -483,7 +486,7 @@ def test_a_profiled_process_outlives_the_capture_window(home, tmp_path):
     try:
         first = child.stdout.readline()
         assert "state True" in first, first
-        time.sleep(2.5)                       # inside the 5s window
+        time.sleep(1.0)                       # inside the 2 s window
         assert child.poll() is None, "the sampled process died with the capture"
     finally:
         try:
