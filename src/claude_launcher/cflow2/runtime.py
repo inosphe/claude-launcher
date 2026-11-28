@@ -7807,16 +7807,29 @@ def _wake_senders(r: Run, node: ir.Node) -> List[str]:
 def wake_matches(r: Run, node: ir.Node, msg: Dict[str, Any]) -> bool:
     """Whether a delivered mesh message ``{from, type, body}`` ends ``node``'s
     wait (``wait.wake``): its type is one of ``types``, its sender one of
-    ``from``, or its first line carries a signal named in ``signals``."""
+    ``from``, or its first line carries a signal named in ``signals``.
+
+    A typed signal follows a declared ``from`` (claunch-az237.27): with both
+    declared, the signal counts only from a sender ``from`` names, so a first
+    line someone else wrote cannot pick the branch (``landing: decline`` opens
+    the rework path). ``from`` declared but naming no live session narrows the
+    signal to nobody — the same reading the sender test already has, and the
+    wait still measures through its probe. With no ``from`` the signal keeps
+    its sender-blind reading. The predicate lives in
+    :func:`_wake_signal_accepted` because :func:`mesh_wake` records
+    ``woken.signal`` by the same rule — a ``types`` match reaches that path
+    without passing through this function."""
     wake = node.get("wake") or {}
     kind = str(msg.get("type") or "").strip().lower()
     if kind and kind in (wake.get("types") or []):
         return True
-    signal = wake_signal(msg)
+    sender = str(msg.get("from") or "").strip()
+    narrowed = bool(wake.get("from"))
+    senders = _wake_senders(r, node) if narrowed else []
+    signal = _wake_signal_accepted(msg, wake, senders)
     if signal and signal in (wake.get("signals") or []):
         return True
-    sender = str(msg.get("from") or "").strip()
-    return bool(sender) and sender in _wake_senders(r, node)
+    return bool(sender) and sender in senders
 
 
 #: The first line of a mesh message that carries a typed signal
@@ -7840,6 +7853,22 @@ def wake_signal(msg: Dict[str, Any]) -> Optional[str]:
     return hit.group(1).lower() if hit else None
 
 
+def _wake_signal_accepted(msg: Dict[str, Any], wake: Dict[str, Any],
+                          senders: List[str]) -> Optional[str]:
+    """The typed signal ``msg`` carries when ``wake`` counts it
+    (claunch-az237.27): a declared ``from`` narrows the signal to the senders
+    it names. One predicate for both readings — whether the signal wakes the
+    wait (:func:`wake_matches`) and whether it is recorded as ``woken.signal``
+    (:func:`mesh_wake`). Written once on purpose: two copies of the rule
+    drift, and the recording path is the one a ``types`` match reaches without
+    the matching path's help."""
+    signal = wake_signal(msg)
+    if not signal or not wake.get("from"):
+        return signal
+    sender = str(msg.get("from") or "").strip()
+    return signal if sender and sender in senders else None
+
+
 def mesh_wake(msgs: List[Dict[str, Any]], now: Optional[float] = None, *,
               cwd: Optional[str] = None, scope: Optional[str] = None) -> List[str]:
     """Mesh messages ``[{id, from, type, body}]`` were delivered to this run's
@@ -7848,8 +7877,11 @@ def mesh_wake(msgs: List[Dict[str, Any]], now: Optional[float] = None, *,
     pass measures once more and the wait finishes ``ok`` if the probe holds,
     ``woken`` otherwise. A message's typed signal is recorded with the woken
     frame (``woken.signal``) so the definition branches on it
-    (claunch-az237.20). Returns the instances marked; reads without the lock
-    and writes only when one matches."""
+    (claunch-az237.20), by the same sender predicate ``wake_matches`` uses
+    (claunch-az237.27) -- a ``types`` match from outside ``from`` wakes the
+    wait without carrying a signal, so it cannot pick the branch. Returns the
+    instances marked; reads without the lock and writes only when one
+    matches."""
     st = RunStore(cwd, scope)
     if not st.exists() or not msgs:
         return []
@@ -7875,7 +7907,9 @@ def mesh_wake(msgs: List[Dict[str, Any]], now: Optional[float] = None, *,
                 continue
             woken = {"id": hit.get("id"), "from": hit.get("from"),
                      "type": hit.get("type"), "at": store_mod.utcnow()}
-            signal = wake_signal(hit)
+            wake = node.get("wake") or {}
+            signal = _wake_signal_accepted(
+                hit, wake, _wake_senders(r, node) if wake.get("from") else [])
             if signal:
                 woken["signal"] = signal
             inst["frame"]["woken"] = woken

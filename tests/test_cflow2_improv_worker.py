@@ -4050,6 +4050,13 @@ def test_a_rebase_signal_routes_without_an_agent_choice(tmp_path):
     kw = {"cwd": str(tmp_path), "scope": "m"}
     t0 = 1_000_000.0
     runtime.start(chart, caps={}, now=t0, **kw)
+    # 신호는 from이 가리키는 발신자에서만 인정된다(claunch-az237.27) — 착지
+    # 요청이 라우팅된 뒤의 실제 상태처럼 소유자를 기록해 두고 s29가 보낸다.
+    st = runtime.RunStore(**kw)
+    with st.lock():
+        state = st.load_state()
+        state["landing_request"] = {"owner": "s29", "tip": "abc", "trigger_id": "r/t1"}
+        st.commit(state, [])
     runtime.wait_tick(t0, lambda probe, cwd: (1, "not yet"), **kw)
     marked = runtime.mesh_wake([{"id": "m1", "from": "s29", "type": "fyi",
                                  "body": "landing: rebase deadbeef\n본문은 자유 문장"}],
