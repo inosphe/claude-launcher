@@ -48,7 +48,42 @@ def repo(tmp_path, repo_template):
     return repo_template("delayed-sweep", _build_repo, tmp_path / "repo")
 
 
-def merge(repo, name):
+def _ident(kind):
+    """``name <email> <seconds> <offset>`` as git would write it for this
+    repository: the environment over the repository's own config, which
+    ``_build_repo`` sets to test/test@example.com (claunch-mwr5d)."""
+    name = os.environ.get(f"GIT_{kind}_NAME", "test")
+    email = os.environ.get(f"GIT_{kind}_EMAIL", "test@example.com")
+    return f"{name} <{email}> {int(time.time())} {time.strftime('%z')}"
+
+
+def _write_commit(gitdir, tree, parents, message):
+    """Store one commit as a loose object and return its sha."""
+    import hashlib
+    import zlib
+    body = "".join([f"tree {tree}\n", *(f"parent {p}\n" for p in parents),
+                    f"author {_ident('AUTHOR')}\n", f"committer {_ident('COMMITTER')}\n",
+                    f"\n{message}\n"]).encode()
+    raw = b"commit %d\0" % len(body) + body
+    sha = hashlib.sha1(raw).hexdigest()
+    path = gitdir / "objects" / sha[:2] / sha[2:]
+    if not path.exists():
+        path.parent.mkdir(exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_bytes(zlib.compress(raw))
+        os.replace(tmp, path)
+    return sha
+
+
+def _write_ref(gitdir, ref, sha):
+    path = gitdir / ref
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".lock")
+    tmp.write_text(sha + "\n")
+    os.replace(tmp, path)
+
+
+def _merge_porcelain(repo, name):
     git(repo, "switch", "-qc", name)
     (repo / name).write_text(name)
     git(repo, "add", ".")
@@ -57,6 +92,37 @@ def merge(repo, name):
     git(repo, "switch", "-q", "master")
     git(repo, "merge", "--no-ff", "-qm", "merge " + name, name)
     return git(repo, "rev-parse", "HEAD"), tip
+
+
+def merge(repo, name):
+    """Branch ``name`` off master with one file and merge it back with
+    ``--no-ff``; return (merge sha, branch tip).
+
+    Two git children instead of seven (claunch-mwr5d): ``add .`` and
+    ``write-tree`` make the tree from the index exactly as ``commit`` did
+    (anything else the test left in the work tree rides along, as before);
+    the branch commit and the merge commit (parents master and the branch,
+    the same tree) are written here as loose objects, and both refs as loose
+    ref files. The index already holds that tree and HEAD stays on master,
+    so the checkout ends where ``switch master`` + ``merge`` left it. Any
+    state this does not cover -- HEAD off master, master only in
+    packed-refs, the branch name taken -- takes the porcelain path instead.
+    """
+    gitdir = Path(repo) / ".git"
+    master = gitdir / "refs" / "heads" / "master"
+    branch = gitdir / "refs" / "heads" / name
+    if ((gitdir / "HEAD").read_text().strip() != "ref: refs/heads/master"
+            or not master.is_file() or branch.exists()):
+        return _merge_porcelain(repo, name)
+    base = master.read_text().strip()
+    (repo / name).write_text(name)
+    git(repo, "add", ".")
+    tree = git(repo, "write-tree")
+    tip = _write_commit(gitdir, tree, [base], name)
+    sha = _write_commit(gitdir, tree, [base, tip], "merge " + name)
+    _write_ref(gitdir, f"refs/heads/{name}", tip)
+    _write_ref(gitdir, "refs/heads/master", sha)
+    return sha, tip
 
 
 #: tmpfs, where it exists: the queue commits once per write, and on this
@@ -105,6 +171,48 @@ def queue(where):
 def enqueue(q, repo, name, issue=None):
     sha, tip = merge(repo, name)
     return q.enqueue(repo, sha, issue or name, "leader", TOOL), tip
+
+
+def test_the_fixture_merge_writes_what_a_real_no_ff_merge_writes(tmp_path, repo_template):
+    """``merge`` writes its commits itself (claunch-mwr5d); here it is held to
+    git's own ``switch -c`` / ``commit`` / ``merge --no-ff`` on twin copies:
+    the same trees, the same parent order, the same messages, a clean
+    checkout on master, and a repository ``git fsck --strict`` accepts. The
+    commit hashes are not compared: they carry author and committer times,
+    which differ whenever the two runs straddle a second."""
+    real = repo_template("delayed-sweep", _build_repo, tmp_path / "real")
+    ours = repo_template("delayed-sweep", _build_repo, tmp_path / "ours")
+    seen = {}
+    for where, make in ((real, _merge_porcelain), (ours, merge)):
+        (where / "left-behind").write_text("a test's own file rides along")
+        shas = [make(where, n) for n in ("a", "b")]
+        seen[where] = {
+            "trees": [git(where, "rev-parse", f"{ref}^{{tree}}")
+                      for ref in ("master", "master^1", "refs/heads/a", "refs/heads/b")],
+            "parents": [git(where, "rev-parse", f"master^{i}") for i in (1, 2)],
+            "messages": [git(where, "show", "-s", "--format=%B", ref)
+                         for ref in ("master", "refs/heads/b")],
+            "head": git(where, "symbolic-ref", "HEAD"),
+            "status": git(where, "status", "--porcelain"),
+        }
+        assert seen[where]["parents"] == [shas[0][0], shas[1][1]]
+        assert git(where, "rev-parse", "master") == shas[1][0]
+        assert subprocess.run(["git", "-C", str(where), "fsck", "--strict"],
+                              capture_output=True).returncode == 0
+    for key in ("trees", "messages", "head", "status"):
+        assert seen[ours][key] == seen[real][key], key
+
+
+def test_a_real_no_ff_merge_is_batched_like_the_fixture_merge(repo, tmp_path):
+    """The queue run on merges git itself made (P4 of claunch-j27nu: the rest
+    of this module enqueues ``merge``'s hand-written commits)."""
+    q = queue(tmp_path)
+    jobs = [q.enqueue(repo, _merge_porcelain(repo, n)[0], n, "leader", TOOL)
+            for n in "abc"]
+    claimed = q.claim(batch=(3, 3600))
+    assert claimed["id"] == jobs[-1]["id"]
+    assert [q.get(j["id"])["status"] for j in jobs[:-1]] == ["covered"] * 2
+    assert git(repo, "rev-parse", claimed["ref"]) == jobs[-1]["sha"]
 
 
 def test_each_merge_has_an_immutable_cumulative_checkpoint(repo, tmp_path):
