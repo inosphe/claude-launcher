@@ -209,6 +209,129 @@ def test_a_woken_window_starts_the_pace_over(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# the wait entered after its answer arrived (claunch-gbja0)
+# --------------------------------------------------------------------------- #
+TASK_THEN_WAIT = """
+nodes:
+  ask: {prompt: P}
+  done: {prompt: D}
+body:
+  - seq:
+      - ask
+      - id: watch
+        wait:
+          probe: 'check'
+          poll: 60
+          seconds: 600
+          wake: {types: [say]}
+        on:
+          woken: [done]
+          timeout: []
+"""
+
+#: A stamp the recorder's ``since`` (a real clock reading) always falls before.
+FUTURE = "2999-01-01T00:00:00+00:00"
+
+
+def _recorder(rows=()):
+    """A stand-in for ``MeshManager.wake_history``: what the record holds, read
+    the way the daemon reads it (at or after ``since``), and the calls kept so
+    a test can see the window the entry asked for."""
+    def history(session, since):
+        history.calls.append((session, since))
+        return [m for m in rows if str(m.get("ts") or "") >= since]
+    history.calls = []
+    return history
+
+
+def test_a_message_that_arrived_before_the_wait_is_found_at_entry(tmp_path, monkeypatch):
+    """The delivery that lands while the run is still finishing the request
+    had nobody to wake. The entry reads it back out of the record and wakes
+    on it -- probe measured once more, agent branch opened, no window burned."""
+    history = _recorder([{"id": "m1", "from": "s29", "type": "say",
+                          "body": "landing: rebase abc1234", "ts": FUTURE}])
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    f = Flow(tmp_path)
+    assert history.calls, "the entry asked the record"
+    session, since = history.calls[-1]
+    assert session and since
+    woken = f.events("wait_woken")
+    assert woken and woken[0]["why"] == "entry"
+    assert woken[0]["id"] == "m1" and woken[0]["from"] == "s29"
+    assert woken[0]["signal"] == "rebase"   # the typed signal survives the lookup
+    st = f.tick(T0)                         # one measure, as a delivery would do
+    assert st.get("tasks") and not st.get("waits")
+
+
+def test_the_entry_asks_for_the_run_s_last_change_as_its_window(tmp_path, monkeypatch):
+    """The window opens at the run's own last change: at a first entry that is
+    still the start stamp, because this entry's commit has not landed yet."""
+    history = _recorder()
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    f = Flow(tmp_path)
+    _session, since = history.calls[-1]
+    state = f.state()
+    assert since == (state.get("updated") or state.get("started"))
+
+
+def test_a_message_the_wake_does_not_name_leaves_the_entered_wait_running(tmp_path, monkeypatch):
+    """Others' messages are not reflected: a ``fyi`` from a hand the wake does
+    not name, and a ``say`` from nobody in ``from``, wake nothing."""
+    history = _recorder([{"id": "m1", "from": "s7435", "type": "fyi",
+                          "body": "landing: rebase abc", "ts": FUTURE}])
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    f = Flow(tmp_path)          # FLOW wakes on landing-owner or say/ask
+    assert not f.events("wait_woken")
+    st = f.tick(T0)
+    assert st.get("waits") and not st.get("tasks")
+
+
+def test_a_message_from_before_the_window_is_not_read(tmp_path, monkeypatch):
+    """The record is read from the window, not from its beginning: a message
+    stamped before the run's last change is out of it."""
+    history = _recorder([{"id": "old", "from": "s29", "type": "say",
+                          "body": "landing: rebase abc", "ts": "1999-01-01T00:00:00+00:00"}])
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    f = Flow(tmp_path)
+    assert not f.events("wait_woken")
+    assert f.tick(T0).get("waits")
+
+
+def test_a_later_change_mid_task_narrows_the_window(tmp_path, monkeypatch):
+    """The measured limit of the window (s7435's question): it is the run's
+    last change, so a commit made while the agent works -- a deadline, a
+    queued trigger -- moves it past a message that arrived before that commit,
+    and the entry then does not see that message."""
+    history = _recorder()
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    kw = {"cwd": str(tmp_path), "scope": "w"}
+    runtime.start(_compile(TASK_THEN_WAIT), caps={}, now=T0, **kw)  # the task opens
+    st = RunStore(**kw)
+    with st.lock():                                  # the anchor as it stood
+        state = st.load_state()
+        state["updated"] = "2026-01-01T00:00:00+00:00"
+        st.commit(state, [])
+    with st.lock():                                  # something else commits
+        state = st.load_state()
+        state["note"] = "a deadline or a queued trigger"
+        st.commit(state, [], touch="updated")
+    runtime.report("ask", "ok", {}, now=T0 + 1, **kw)  # the wait is entered here
+    _session, since = history.calls[-1]
+    assert since > "2026-01-01T00:00:00+00:00"
+    # a message stamped in the old window (00:00:01) is now before it
+    assert since > "2026-01-01T00:00:01+00:00"
+
+
+def test_with_no_record_to_read_the_entry_changes_nothing(tmp_path, monkeypatch):
+    """A run with no message record (the CLI, a test) looks nothing up: the
+    wait is entered exactly as before."""
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", None)
+    f = Flow(tmp_path)
+    assert not f.events("wait_woken")
+    assert f.tick(T0).get("waits")
+
+
+# --------------------------------------------------------------------------- #
 # the daemon: delivery -> wake, timeout -> reminder
 # --------------------------------------------------------------------------- #
 class _Manager:

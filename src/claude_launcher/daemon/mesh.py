@@ -5464,6 +5464,50 @@ class MeshManager:
         mesh = self.get(name)
         return mesh.messages[-limit:] if limit > 0 else list(mesh.messages)
 
+    #: How many of a mesh's newest log records :meth:`wake_history` reads. The
+    #: window a caller asks for is what bounds the answer; this only keeps a
+    #: busy room's whole history from being walked on a wait entry.
+    WAKE_HISTORY_SCAN = 4000
+
+    def wake_history(self, session: str, since: str) -> List[dict]:
+        """The messages typed into ``session`` at or after ``since``, oldest
+        first (claunch-gbja0).
+
+        A ``wait.wake`` wait is woken by a delivery that lands while it is
+        awaiting; a message that arrives while the run is still finishing the
+        step that asks for the answer is typed in before the wait exists. The
+        engine's wait entry reads this record rather than the daemon keeping
+        unmatched deliveries as state, and matches it with the rules a
+        delivery would have used.
+
+        Each row has the shape :meth:`_note_delivered` hands the delivery
+        hooks -- ``id``, ``from``, ``type``, ``body`` -- and both ``type`` and
+        ``body`` are the ones THIS member experienced: a sectioned batch gives
+        each recipient its own, and a typed signal lives on the first line of
+        exactly that text. Addressing is re-derived with
+        :meth:`Mesh.addressed_to`, the same door delivery and ``pending`` use,
+        so an edge cut after the fact is honoured here too.
+        """
+        if not session or not since:
+            return []
+        found: Dict[str, tuple] = {}
+        for row in self.meshes_for_session(session):
+            mesh = self._meshes.get(row["mesh"])
+            handle = str(row.get("handle") or "")
+            if mesh is None or not handle:
+                continue
+            for msg in mesh.messages[-self.WAKE_HISTORY_SCAN:]:
+                ts = str(msg.get("ts") or "")
+                if ts < since or not mesh.addressed_to(msg, handle):
+                    continue
+                key = str(msg.get("id") or "")
+                if not key:
+                    continue
+                found[key] = (ts, {"id": msg.get("id"), "from": msg.get("from"),
+                                   "type": msg_type_for(msg, handle),
+                                   "body": recipient_body(msg, handle)})
+        return [msg for _ts, msg in sorted(found.values(), key=lambda row: row[0])]
+
     def history_annotated(self, name: str, limit: int = 50) -> List[dict]:
         """:meth:`history`, with every message told where it got to.
 
