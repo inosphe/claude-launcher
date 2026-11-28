@@ -1,0 +1,347 @@
+"""The clerk's check records as the scheduler reads them (claunch-bf53p).
+
+The gds6 side is CONTRACT clerk-check-results v2 (gds6-o6zf.4): one recorded
+verdict per scope with the plan revision and design ref it covers, plus the
+live flag count. Here the records are read over one GET pair and classified
+for three uses -- the assignment gate, redesign staleness and the one-pass
+card -- and never written, and the clerk session is never messaged: a server
+that does not answer is GDS6 UNREACHABLE, not a scope failure.
+
+Nothing here reaches a real gds6: ``_read_clerk`` is replaced per test.
+"""
+from __future__ import annotations
+
+import io
+import json
+import time
+
+import pytest
+
+from claude_launcher import milestone, planner_http
+from test_milestone import NAME, milestone_board
+
+
+# --------------------------------------------------------------------------- #
+# the two reads
+# --------------------------------------------------------------------------- #
+
+def _fresh(stamp=None):
+    """An ISO time ``stamp`` seconds before now (the card's 24h line reads it)."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - (stamp or 0)))
+
+
+def _row(frame, **over):
+    row = {"frame_id": frame, "subject_kind": "scope", "subject_id": frame,
+           "state": "pass", "verdict": "pass", "plan_revision": 2,
+           "design_ref": "run-1/design-1", "current_design_ref": "run-1/design-1",
+           "open_flags": 0, "open_flags_now": 0, "fail_lines": [], "held_lines": [],
+           "checked_at": _fresh(60), "checked_by": "clerk-w-h-g3"}
+    row.update(over)
+    return row
+
+
+def _results(rows, plan_revision=2):
+    return {"state": "ok", "error": "",
+            "body": {"ok": True, "milestone": "M1", "plan_revision": plan_revision,
+                     "scopes": list(rows)}}
+
+
+def _session(generation=3, state="active", held=False, paused=False, row=True):
+    return {"state": "ok", "error": "", "body": {
+        "ok": True,
+        "row": ({"session": "clerk-w-h-g3", "generation": generation,
+                 "state": state, "daemon": "default"} if row else None),
+        "live": ({"status": "running", "held": held, "paused": paused} if row else None),
+        "error": None}}
+
+
+def _serve(monkeypatch, rows, *, plan_revision=2, session=None, results=None):
+    """Point every read at these records for the rest of the test."""
+    answer = results if results is not None else _results(rows, plan_revision)
+    monkeypatch.setattr(milestone, "_read_clerk",
+                        lambda planner: {"results": answer,
+                                         "session": session if session is not None else _session()})
+
+
+def _board(scopes=("s1",)):
+    return milestone_board(scopes=scopes)
+
+
+# --------------------------------------------------------------------------- #
+# the read path: the two paths, GET only
+# --------------------------------------------------------------------------- #
+
+class _Seen:
+    def __init__(self, body):
+        self.body = body
+        self.reqs = []
+
+    def __call__(self, req, timeout):
+        self.reqs.append(req)
+
+        class R(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        return R(json.dumps(self.body).encode())
+
+
+def test_the_two_clerk_paths_are_the_only_new_ones_and_are_get():
+    for path in (planner_http.CLERK_RESULTS_PATH, planner_http.CLERK_SESSION_PATH):
+        assert any(p.match(path) for p in planner_http.ENDPOINTS)
+        for off in (path + "/x", path + "x", "/api/clerk/check", "/api/clerk/pending"):
+            assert not any(p.match(off) for p in planner_http.ENDPOINTS), off
+    seen = _Seen({"ok": True, "milestone": "M1", "plan_revision": 1, "scopes": []})
+    planner_http.get("http://gds6.invalid", "w", planner_http.CLERK_RESULTS_PATH,
+                     {"milestone": "M1"}, opener=seen)
+    assert seen.reqs[0].get_method() == "GET"
+    assert "milestone=M1" in seen.reqs[0].full_url
+
+
+def test_an_answer_of_another_shape_is_refused_not_read_as_a_pass(monkeypatch):
+    planner = {"kind": "gds6", "server": "http://gds6.invalid", "workspace": "w", "milestone": "M1"}
+    seen = _Seen({"ok": True, "milestone": "M1", "plan_revision": 1})   # no scopes
+    got = planner_http.clerk_check_results(planner, opener=seen, ttl=0)
+    assert got["state"] == "refused"
+    planner_http.clerk_reset()
+
+
+# --------------------------------------------------------------------------- #
+# the classification
+# --------------------------------------------------------------------------- #
+
+def _ck(monkeypatch, rows, **kw):
+    _serve(monkeypatch, rows, **kw)
+    return milestone.clerk_checks(_board(), NAME)
+
+
+def test_the_five_wait_kinds_and_pass(monkeypatch):
+    rows = [
+        _row("s1", state="pass", open_flags_now=1),                      # live flags
+        _row("s2", state="check_pending", verdict="pass_held", held_lines=["artifact_unprocessed"]),
+        _row("s3", state="check_pending", verdict=None, checked_at=None,
+             plan_revision=None, design_ref=None),                       # never checked
+    ]
+    ck = _ck(monkeypatch, rows)
+    assert ck["state"] == "ok" and ck["plan_revision"] == 2
+    assert ck["scopes"]["s1"]["kind"] == milestone.CLERK_OPEN_FLAGS_NOW
+    assert ck["scopes"]["s2"]["kind"] == milestone.CLERK_HELD
+    assert ck["scopes"]["s3"]["kind"] == milestone.CLERK_NEVER_CHECKED
+    assert all(ck["scopes"][f]["wait"] for f in ("s1", "s2", "s3"))
+
+
+def test_the_plan_revision_makes_a_record_stale(monkeypatch):
+    ck = _ck(monkeypatch, [_row("s1", plan_revision=1)], plan_revision=2)
+    assert ck["scopes"]["s1"]["kind"] == milestone.CLERK_STALE
+
+
+def test_the_design_ref_makes_a_record_stale(monkeypatch):
+    ck = _ck(monkeypatch, [_row("s1", design_ref="run-1/design-1",
+                                current_design_ref="run-2/design-9")])
+    assert ck["scopes"]["s1"]["kind"] == milestone.CLERK_STALE
+    assert "설계 run-1/design-1/run-2/design-9" in ck["scopes"]["s1"]["text"]
+
+
+def test_the_two_meanings_of_check_pending_have_different_lines(monkeypatch):
+    rows = [_row("s1", state="check_pending", verdict="pass_held",
+                 held_lines=["consult_followed"]),
+            _row("s2", state="check_pending", verdict=None, checked_at=None,
+                 plan_revision=None, design_ref=None)]
+    ck = _ck(monkeypatch, rows, session=_session(state="stopped"))
+    never, held = ck["scopes"]["s2"], ck["scopes"]["s1"]
+    assert "아직 한 번도 확인하지 않았다" in never["text"]
+    assert "보류 줄: consult_followed" in held["text"]
+    assert "기다림만으로는 안 풀린다" in held["unlock"]
+    # Both name the unlocker: the generation and the state a person acts on.
+    for item in (never, held):
+        assert "해제 주체: 서기 g3" in item["text"]
+        assert "stopped(사람이 멈춤)" in item["text"]
+
+
+def test_the_unlocker_reads_held_from_the_session(monkeypatch):
+    ck = _ck(monkeypatch, [_row("s1", open_flags_now=2)], session=_session(held=True))
+    assert "상태 held(쉼)" in ck["scopes"]["s1"]["text"]
+    assert "깨우면 다음 확인" in ck["scopes"]["s1"]["text"]
+
+
+def test_the_unlocker_reads_absent_when_no_generation_exists(monkeypatch):
+    ck = _ck(monkeypatch, [_row("s1", open_flags_now=2)], session=_session(row=False))
+    assert "상태 absent(세대 없음)" in ck["scopes"]["s1"]["text"]
+    assert "사람이 다음 세대를 시작한다" in ck["scopes"]["s1"]["text"]
+
+
+def test_a_live_read_that_is_missing_reads_unknown_not_absent(monkeypatch):
+    # The row is there (a generation exists) and only the live read failed --
+    # no claunch connection on that server, or the session lookup threw. The
+    # card must not tell a person to start a generation that exists
+    # (review of eae9e9d8d, point 1).
+    live_none = {"state": "ok", "error": "", "body": {
+        "ok": True,
+        "row": {"session": "clerk-w-h-g3", "generation": 3, "state": "active"},
+        "live": None, "error": "이 서버에는 claunch 연결이 없다"}}
+    ck = _ck(monkeypatch, [_row("s1", open_flags_now=2)], session=live_none)
+    item = ck["scopes"]["s1"]
+    assert item["clerk_state"] == "unknown"
+    assert "상태 알 수 없음" in item["text"]
+    assert "상태를 읽지 못했다" in item["text"]
+    assert "이 서버에는 claunch 연결이 없다" in item["text"]
+    assert "다음 세대를 시작" not in item["text"]
+    assert "absent" not in item["text"]
+
+
+def test_the_blocker_says_the_state_was_unreadable_not_that_the_clerk_is_gone(monkeypatch):
+    from claude_launcher.daemon import fleet_status
+    live_none = {"state": "ok", "error": "", "body": {
+        "ok": True,
+        "row": {"session": "clerk-w-h-g3", "generation": 3, "state": "active"},
+        "live": None, "error": "이 서버에는 claunch 연결이 없다"}}
+    _serve(monkeypatch, [_row("s1", open_flags_now=1)], session=live_none)
+    rows = milestone.scope_rows(_board(), NAME)
+    st = milestone.state(_board(), NAME)
+    blocker = fleet_status._blocker({"state": "ok"}, "w", "", rows, None, st)
+    assert blocker["code"] == "clerk_wait" and blocker["turn"] == "human"
+    assert "서기 상태를 읽지 못했다" in blocker["message"]
+    assert "멈춰 있거나 세대가 없다" not in blocker["message"]
+
+
+def test_a_wait_older_than_a_day_is_raised_to_the_person(monkeypatch):
+    old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 25 * 3600))
+    ck = _ck(monkeypatch, [_row("s1", open_flags_now=1, checked_at=old)])
+    item = ck["scopes"]["s1"]
+    assert item["stale_wait"] is True
+    assert "24시간 넘게 재확인 없음" in item["text"]
+
+
+def test_a_pass_holds_nothing(monkeypatch):
+    ck = _ck(monkeypatch, [_row("s1")])
+    assert ck["scopes"]["s1"]["kind"] == milestone.CLERK_PASS
+    assert ck["scopes"]["s1"]["wait"] is False
+
+
+# --------------------------------------------------------------------------- #
+# the assignment gate
+# --------------------------------------------------------------------------- #
+
+def test_a_record_that_is_not_a_pass_leaves_ready_for_clerk_wait(monkeypatch):
+    _serve(monkeypatch, [_row("s1", open_flags_now=1), _row("s2"), _row("s3")])
+    st = milestone.state(_board(scopes=("s1", "s2", "s3")), NAME)
+    assert st["next"] == "assign"
+    assert st["ready"] == ["s2", "s3"] and st["clerk_wait"] == ["s1"]
+    assert st["clerk"]["kinds"] == {"s1": milestone.CLERK_OPEN_FLAGS_NOW}
+    assert "재확인 대기" in st["clerk"]["text"]["s1"]
+
+
+def test_a_clerk_wait_alone_is_wait_not_assign(monkeypatch):
+    _serve(monkeypatch, [_row("s1", plan_revision=1)])   # stale
+    st = milestone.state(_board(), NAME)
+    assert st["next"] == "wait" and st["ready"] == [] and st["clerk_wait"] == ["s1"]
+
+
+def test_assign_refuses_a_clerk_wait_with_the_card_line(monkeypatch):
+    _serve(monkeypatch, [_row("s1", state="open_flags", verdict="reject",
+                              fail_lines=["open_flags"])])
+    with pytest.raises(milestone.MilestoneError) as excinfo:
+        milestone.assign(_board(), NAME, "s1", "w1")
+    assert "서기 확인이 통과가 아니다" in str(excinfo.value)
+    assert "실패 줄: open_flags" in str(excinfo.value)
+
+
+def test_a_scope_with_no_frame_is_not_gated(monkeypatch):
+    b = _board()
+    b.rows["s1"]["external_ref"] = "direct"
+    _serve(monkeypatch, [_row("s1", open_flags_now=3)])
+    st = milestone.state(b, NAME)
+    assert st["clerk_wait"] == [] and st["ready"] == ["s1"]
+
+
+def test_a_framed_scope_with_no_row_waits_as_no_record(monkeypatch):
+    # The answer is readable and carries s1's row only: a record that is not
+    # there is not a pass, so s2 waits on its own card instead of being
+    # assigned without a trace (review of eae9e9d8d, point 2).
+    _serve(monkeypatch, [_row("s1")])
+    b = _board(scopes=("s1", "s2"))
+    st = milestone.state(b, NAME)
+    assert st["ready"] == ["s1"] and st["clerk_wait"] == ["s2"]
+    assert st["clerk"]["kinds"] == {"s2": milestone.CLERK_NO_RECORD}
+    assert milestone.CLERK_NO_RECORD in milestone.CLERK_WAITS
+    rows = {r["id"]: r for r in milestone.scope_rows(b, NAME)}
+    assert "서기 기록 없음" in rows["s2"]["clerk"]["text"]
+    assert "이 범위의 줄을 내지 않았다" in rows["s2"]["clerk"]["text"]
+    with pytest.raises(milestone.MilestoneError) as excinfo:
+        milestone.assign(b, NAME, "s2", "w1")
+    assert "서기 확인이 통과가 아니다" in str(excinfo.value)
+
+
+# --------------------------------------------------------------------------- #
+# the server that does not answer
+# --------------------------------------------------------------------------- #
+
+def test_unreachable_holds_nothing_and_the_assignment_says_unchecked(monkeypatch):
+    _serve(monkeypatch, [], results={"state": "unreachable", "error": "응답 없음", "body": None})
+    b = _board()
+    st = milestone.state(b, NAME)
+    assert st["next"] == "assign" and st["ready"] == ["s1"]
+    assert st["clerk"]["unread"] is True and st["clerk"]["state"] == "unreachable"
+    out = milestone.assign(b, NAME, "s1", "w1")
+    assert out["clerk_unchecked"] is True
+    assert any(t.startswith(milestone.CLERK_UNCHECKED) for t in b.rows["s1"]["comments"])
+    # It is not a scope failure: no counted failure, not deferred.
+    assert b.rows["s1"]["status"] == "open"
+    assert milestone.failures(b, "s1")["unreachable"] == 0
+    rows = {r["id"]: r for r in milestone.scope_rows(b, NAME)}
+    assert rows["s1"]["clerk"]["unchecked"] is True
+    assert rows["s1"]["clerk"]["text"].startswith("확인 못 한 채 배정됨")
+
+
+def test_the_fleet_blocker_names_the_clerk_wait_and_its_unlocker(monkeypatch):
+    from claude_launcher.daemon import fleet_status
+    _serve(monkeypatch, [_row("s1", open_flags_now=1)])
+    rows = milestone.scope_rows(_board(), NAME)
+    st = milestone.state(_board(), NAME)
+    blocker = fleet_status._blocker({"state": "ok"}, "w", "", rows, None, st)
+    assert blocker["code"] == "clerk_wait" and blocker["turn"] == "agent"
+    assert "s1(open_flags_now)" in blocker["message"]
+
+
+def test_the_blocker_turns_to_the_person_after_a_day(monkeypatch):
+    from claude_launcher.daemon import fleet_status
+    old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 25 * 3600))
+    _serve(monkeypatch, [_row("s1", open_flags_now=1, checked_at=old)])
+    rows = milestone.scope_rows(_board(), NAME)
+    st = milestone.state(_board(), NAME)
+    blocker = fleet_status._blocker({"state": "ok"}, "w", "", rows, None, st)
+    assert blocker["code"] == "clerk_wait" and blocker["turn"] == "human"
+    assert "하루 넘게" in blocker["message"]
+
+
+def test_the_blocker_is_the_persons_when_the_clerk_cannot_record_again(monkeypatch):
+    from claude_launcher.daemon import fleet_status
+    _serve(monkeypatch, [_row("s1", open_flags_now=1)], session=_session(state="stopped"))
+    rows = milestone.scope_rows(_board(), NAME)
+    st = milestone.state(_board(), NAME)
+    blocker = fleet_status._blocker({"state": "ok"}, "w", "", rows, None, st)
+    assert blocker["code"] == "clerk_wait" and blocker["turn"] == "human"
+    assert "멈춰 있거나 세대가 없다" in blocker["message"]
+
+
+# --------------------------------------------------------------------------- #
+# the one-pass card
+# --------------------------------------------------------------------------- #
+
+def test_the_one_pass_record_carries_the_clerk_summary(monkeypatch):
+    b = milestone_board()
+    for sid in ("s1", "s2", "s3"):
+        b.rows[sid]["status"] = "closed"
+    b.rows["check"]["blocked_by"] = []
+    _serve(monkeypatch, [_row("s1"), _row("s2", plan_revision=1), _row("s3", open_flags_now=1)])
+    step = milestone.check_request(
+        b, NAME, read_heads=lambda planner, mode: {"integration_head": "a" * 40,
+                                                   "master_head": "b" * 40, "error": ""})
+    assert step is not None and step["state"] == "not-requested"
+    frames = {row["frame"]: row["kind"] for row in step["clerk"]["scopes"]}
+    assert frames == {"s1": milestone.CLERK_PASS, "s2": milestone.CLERK_STALE,
+                      "s3": milestone.CLERK_OPEN_FLAGS_NOW}
+    assert step["clerk"]["plan_revision"] == 2
+    assert step["clerk"]["session"]["generation"] == 3

@@ -135,6 +135,43 @@ dependents)으로 거른다 — 워커가 범위 아래에 만든 손자 일감�
 다른 범위가 배정·진행된다. `hold` 인 범위는 ready 에 들지 않는다 — 배정 전이면 `blocked`, 배정
 뒤면 `active` 에 남고 둘 다 `held` 에도 나온다.
 
+### 서기 확인 기록이 배정을 막는다 (claunch-bf53p)
+
+gds6 서기(clerk)는 범위 하나를 설계안에 비추어 확인하고 결과를 gds6 DB 에 남긴다
+(gds6-o6zf.4, CONTRACT clerk-check-results v2). 스케줄러는 **그 기록만 읽는다** — 서기 세션에
+메시지·호출·깨우기를 하지 않고, gds6 DB 파일도 열지 않는다. 읽기는 `planner_http.ENDPOINTS`
+에 더한 GET 두 경로다: `/api/clerk/check-results?milestone=<id>`(기록)와
+`/api/clerk/session?milestone=<id>`(세대와 지금 상태). 30초 TTL 로 재사용한다.
+
+`claunch milestone state` 가 ready 범위를 아래 종류로 나누어 `clerk_wait` 으로 옮긴다.
+옮겨진 범위는 `ready` 에 없으므로 `next` 가 `wait` 이 되고, `claunch milestone assign` 은 같은
+판정으로 거절한다.
+
+| 종류 | 기록의 모양 | Fleet 카드 문구 | 무엇이 푸는가 |
+|---|---|---|---|
+| `open_flags_now` | state `pass` 인데 `open_flags_now > 0` | 「서기 재확인 대기 — 열린 짚기 N건(기록 시점 M건)」 | 서기가 다시 확인해 새 기록을 남길 때. 기다림만으로는 안 풀린다 |
+| `never_checked` | `check_pending` + `checked_at` null | 「서기 검사 전 — 아직 한 번도 확인하지 않았다」 | 서기의 첫 확인 기록 |
+| `held` | `pass_held` + `held_lines` | 「서기 검사 보류 — 보류 줄: …」 | 보류 줄이 채워진 뒤 서기가 다시 기록. 기다림만으로는 안 풀린다 |
+| `rejected` | state `open_flags`(`fail_lines`) | 「서기 확인 거절 — 실패 줄: …」 | 실패 줄을 고친 뒤 서기가 다시 기록 |
+| `stale` | 기록의 `plan_revision` 또는 `design_ref` 가 현재 값과 다름 | 「확인 낡음 — 기록 판 rN/현재 rM · 설계 …/…」 | 현재 판·설계로 서기가 다시 기록 |
+| `no_record` | 답은 `ok` 인데 `scopes[]` 에 이 프레임의 줄이 없다 | 「서기 기록 없음 — 서버가 이 범위의 줄을 내지 않았다」 | 서기가 이 범위를 확인해 새 기록을 남길 때(gds6 가 이 범위를 모르면 사람이 확인) |
+| `pass` | 그 밖 | 「서기 통과 (판 rN)」 | 막지 않는다 |
+
+`no_record` 는 프레임에서 온 범위(`external_ref` 가 `spec:<마일스톤>:<프레임>`)에만 선다 —
+요청으로 만든 프레임 없는 범위는 게이트 밖이다. 없는 기록은 통과가 아니다.
+
+기다림마다 카드가 **해제 주체**를 적는다: `서기 g<n>, 상태 active|held|stopped|absent|unknown` 과
+그 상태에서 사람이 할 일. `unknown` 은 행(세대)은 있는데 라이브 상태를 읽지 못한 경우다
+(그 서버에 claunch 연결이 없거나 세션 조회가 실패) — 카드는 「상태 알 수 없음 · 서버: <문구>」로
+적고 「다음 세대를 시작하라」고 하지 않는다. 열린 짚기가 24시간 넘게 재확인 없이 남거나, 서기가
+stopped·absent·unknown 이라 스스로 다시 기록할 수 없으면 막힌 이유의 차례가 사람으로 바뀐다(`stale_wait`, READER RULES
+addendum 3).
+
+서버에 닿지 못하면 그 범위는 기다리지 않는다 — `GDS6 UNREACHABLE` 이고 **범위 실패로 세지
+않는다**(그 창 안에서 나간 배정은 범위 코멘트와 Fleet 카드에 「확인 못 한 채 배정됨」으로
+남는다). 이 판정은 첫 마일스톤에서는 권고다: 통과는 배정을 앞당기지 않고, 비-통과만 막는다 —
+자동 배정은 gds6-o6zf.11 의 합치율 측정 뒤 사용자가 올린다.
+
 ## 3. 병합 (`integrate`)
 
 1. 범위의 기능이 일부만 끝났거나(`--partial`) `reconcile`·`decision-wait`·`hold` 라벨이 있으면

@@ -59,6 +59,7 @@ def _cmd_state(args) -> int:
     _emit(args, {"ok": True, **st},
           f"{st['next']}: ready {st['ready']} active {st['active']} "
           f"decision {st['decision']} held {st['held']} deferred {st['deferred']} "
+          f"clerk {st.get('clerk_wait') or []} "
           f"blocked {st['blocked']} closed {len(st['closed'])}/{st['scopes']}")
     return 0
 
