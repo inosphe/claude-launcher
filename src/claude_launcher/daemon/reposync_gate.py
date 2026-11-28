@@ -158,6 +158,16 @@ class ReposyncGate:
         return dict(record)
 
     def _expire(self) -> None:
+        # String comparison, not parsing: ISO-8601 with one timezone offset
+        # sorts the same way as the instants it spells, and that still holds
+        # while a persisted record carries the seconds shape an older daemon
+        # wrote ("...:00+00:00") beside today's milliseconds
+        # ("...:00.500+00:00") -- they first differ at '.' (0x2E) against
+        # '+', so the fractional one sorts later, as it should. Two shapes
+        # are the limit: a third one (another offset spelling, another digit
+        # count) would compare wrongly and silently. Parsing with _parse
+        # would lift that, and is the change to make if a shape is ever
+        # added.
         now = _iso(_now())
         for record in self._requests.values():
             if record["status"] == PENDING and record["deadline"] <= now:

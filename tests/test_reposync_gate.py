@@ -86,6 +86,44 @@ def test_the_deadline_keeps_the_fraction_of_a_sub_second_timeout(monkeypatch):
         f"submitted {rec['submitted_at']}, deadline {rec['deadline']}")
 
 
+def test_a_record_stored_at_whole_seconds_expires_under_a_finer_clock():
+    """The upgrade path: a request an older daemon persisted carries a
+    seconds-shape deadline ("...:00+00:00") while ``_expire`` now builds its
+    ``now`` with milliseconds (claunch-wkju9). ``_expire`` compares these as
+    strings, so this pins the property that makes that safe -- the older
+    shape sorts before the newer one at the same second.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    gate = reposync_gate.ReposyncGate(timeout=300)
+    rec = gate.submit(session="s1", plan=_card())
+    past = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat(
+        timespec="seconds")
+    gate._requests[rec["id"]]["deadline"] = past
+    assert gate.get(rec["id"])["status"] == "expired"
+
+    # The sharp case: the seconds shape of *this* second, against a now that
+    # carries a fraction. '.' (0x2E) sorts after '+' (0x2B), so it expires.
+    again = gate.submit(session="s1", plan=_card())
+    this_second = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    gate._requests[again["id"]]["deadline"] = this_second
+    assert gate.get(again["id"])["status"] == "expired"
+
+
+def test_a_record_stored_at_whole_seconds_in_the_future_does_not_expire():
+    """The other half of the upgrade path: the older shape must not read as
+    already past just because today's stamps carry a fraction (claunch-wkju9).
+    """
+    from datetime import datetime, timedelta, timezone
+
+    gate = reposync_gate.ReposyncGate(timeout=300)
+    rec = gate.submit(session="s1", plan=_card())
+    later = (datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat(
+        timespec="seconds")
+    gate._requests[rec["id"]]["deadline"] = later
+    assert gate.get(rec["id"])["status"] == reposync_gate.PENDING
+
+
 def test_gate_keeps_only_the_card_fields():
     gate = reposync_gate.ReposyncGate()
     rec = gate.submit(session="s1", plan={**_card(), "secret_url": "https://u:tok@h/o/r"})
