@@ -614,6 +614,74 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   assert.deepStrictEqual(view.byClass('thh-session')[0].children.map(o => o.value), ['', 's2', 's1']);
   assert.strictEqual(view.byClass('thh-session')[0].value, 's1');
 
+  // ---- a closed thread with posts since the close stays in the list ----
+  // (claunch-8aw16.16, review finding): every fixture above carries only the
+  // quiet closed thread (th-2), so the renderer's 「새 글 N」 chip and the rule
+  // that keeps such a thread OUT of the folded section were never exercised
+  // on this page. th-n2 took two messages after it was closed; th-n3 is quiet.
+  const npRow = (id, extra = {}) =>
+    ({ id, session: 's1', title: `title ${id}`, status: 'open',
+       updated_at: '2026-10-15T10:06:00+00:00', messages: 1, excerpt: id, ...extra });
+  const npIndex = {
+    threads: [
+      npRow('th-n1'),
+      npRow('th-n2', { status: 'closed', new_posts: 2 }),
+      npRow('th-n3', { status: 'closed', new_posts: 0 }),
+    ],
+    sessions: [{ session: 's1', threads: 3, open: 1, updated_at: '2026-10-15T10:06:00+00:00' }],
+    all_sessions: [{ session: 's1', threads: 3 }],
+    total: 3, truncated: false,
+  };
+  ctx.api = async url => {
+    calls.push(url);
+    const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
+    const data = url.startsWith('/api/threads/index') ? npIndex
+      : m ? { thread: { ...npIndex.threads.find(t => t.id === m[1]) },
+              messages: [{ seq: 1, thread: m[1], author: 'user', body: `body of ${m[1]}`,
+                           at: '2026-10-15T10:00:00+00:00' }], more: false }
+      : { error: 'unexpected ' + url };
+    return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
+  };
+  // stop() first: open() on an already-listed page keeps the index it has,
+  // and this block needs the one above.
+  page.stop();
+  page.open('tree', 'th-n1');
+  await settle();
+  // This block starts shut and puts the fold back as it found it: a later
+  // section reads a folded row and depends on it being open.
+  const foldWasOpen = view.byClass('thh-closed-kids').length > 0;
+  if (foldWasOpen) {
+    view.byClass('thh-closed-toggle')[0].listeners.click();
+    await settle();
+  }
+  assert.deepStrictEqual(view.byClass('thh-closed-toggle').map(b => b.textContent),
+                         ['닫힌 쓰레드 1개 펼치기 ▾'],
+                         'only the quiet closed thread is folded');
+  const treeLive = view.byClass('thh-tree')[0].byClass('thh-trow');
+  assert.deepStrictEqual(treeLive.map(r => r.dataset.thread), ['th-n1', 'th-n2'],
+                         'tree: a closed thread with new posts is a list row');
+  const np2 = treeLive.find(r => r.dataset.thread === 'th-n2');
+  assert.deepStrictEqual(np2.byClass('thh-newposts').map(s => s.textContent), ['새 글 2'],
+                         'tree: the row says how many came after the close');
+  view.byClass('thh-closed-toggle')[0].listeners.click();
+  await settle();
+  assert.deepStrictEqual(view.byClass('thh-closed-kids')[0].byClass('thh-trow').map(r => r.dataset.thread),
+                         ['th-n3'], 'the quiet one is the thread under the fold');
+  view.byClass('thh-closed-toggle')[0].listeners.click();
+  await settle();
+  modeTabs()[1].listeners.click();
+  await settle();
+  const flatLive = view.byClass('thh-flat')[0].byClass('thh-trow');
+  assert.deepStrictEqual(flatLive.map(r => r.dataset.thread), ['th-n1', 'th-n2'],
+                         'newest: the closed thread with new posts stays in the flat list');
+  assert.deepStrictEqual(flatLive.find(r => r.dataset.thread === 'th-n2')
+                           .byClass('thh-newposts').map(s => s.textContent),
+                         ['새 글 2'], 'newest: the chip is drawn on the flat row too');
+  if (foldWasOpen && !view.byClass('thh-closed-kids').length) {
+    view.byClass('thh-closed-toggle')[0].listeners.click();
+    await settle();
+  }
+
   // feed is the card list again, from the history route.
   page.state.session = '';
   calls.length = 0;

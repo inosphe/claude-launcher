@@ -2776,6 +2776,51 @@ const bubbleFire = (node, type = "click") => {
     P.unmount();
   }
 
+  /* the 「쓰레드 더 보기」 count is the live list's (claunch-8aw16.16 review):
+     the page is drawn from `live`, so the rows left out of it are live's
+     remainder. Counting the whole `threads` array added the folded closed
+     threads to a button that cannot draw them. Fixture: 25 open + 1 closed
+     with new posts (in the list) + 5 quiet closed (folded under it) -- 31
+     rows, 26 live, 20 drawn, so the button says 6; counting all of them
+     would say 11. */
+  {
+    const rows = [];
+    for (let i = 0; i < 25; i++) {
+      rows.push({id: `th-o${i}`, title: `O${i}`, status: "open", opened_by: "user", last_seq: 0, last: null});
+    }
+    rows.push({id: "th-cn", title: "C with posts", status: "closed", new_posts: 2,
+               opened_by: "user", last_seq: 3, last: null});
+    for (let i = 0; i < 5; i++) {
+      rows.push({id: `th-c${i}`, title: `C${i}`, status: "closed", new_posts: 0,
+                 opened_by: "user", last_seq: 0, last: null});
+    }
+    const capi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: rows.slice(), open: 26, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-")) doc = {thread: rows[0], messages: []};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const ch = document.createElement("div");
+    P.mount(ch, "s1", {api: capi, storageKey: "ck"});
+    await settle();
+    // An earlier block may have left the folded section open; this block
+    // counts the list's own rows, so it starts shut.
+    if (ch.querySelectorAll(".th-closed-sec").length) {
+      ch.querySelector(".th-closed-toggle").fire("click");
+      await settle();
+    }
+    assert.equal(ch.querySelectorAll(".th-item").length, 20, "twenty live rows first");
+    const more = ch.querySelector(".th-more");
+    assert.ok(more && more.textContent.includes("6개"),
+              "the button counts the live rows left (26 - 20), not the folded ones");
+    assert.ok(!more.textContent.includes("11개"),
+              "the five quiet closed threads are folded, so they are not in this count");
+    more.fire("click");
+    await settle();
+    assert.equal(ch.querySelectorAll(".th-item").length, 26, "the rest of the live rows are drawn");
+    P.unmount();
+  }
+
   /* ask cards (claunch-6djkn): the left column's ask tab lists the session's
      unanswered asks, and a card's click shows its thread and lands on the ask
      message -- reading the pages above the first one when the ask is older

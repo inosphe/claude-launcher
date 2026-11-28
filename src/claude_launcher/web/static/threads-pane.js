@@ -3126,7 +3126,9 @@ function ThreadsPaneModule(deps) {
         side.append(node("p", "wf-note", "열린 쓰레드가 없습니다 — 아래 「닫힌 쓰레드」에 있습니다."));
       }
       if (page.more) {
-        const more = node("button", "term-btn th-more", `쓰레드 더 보기 (${threads.length - page.shown.length}개)`);
+        // Counted over `live`, like the page: the folded closed ones are not
+        // rows this button would add (claunch-8aw16.16 review finding).
+        const more = node("button", "term-btn th-more", `쓰레드 더 보기 (${live.length - page.shown.length}개)`);
         more.type = "button";
         // The button and the scroll both grow the page: whichever the reader
         // reaches first (claunch-jfb6u).
