@@ -1076,6 +1076,81 @@ def test_run_scheduled_runs_a_record_with_an_unreadable_expiry(setup):
     assert service._schedule_record("s1") is None
 
 
+def test_scheduled_drops_an_expired_record_beside_an_unreadable_attempt_count(setup):
+    # claunch-tnmbk.1: the count was read with int() in schedule() and
+    # run_scheduled(), so one unreadable value raised ValueError there. A
+    # record whose count nobody can read is left where it is -- the sweep does
+    # not guess on it -- and it must not stop the pass from dropping another
+    # session's expired record.
+    service, _, _, _ = setup
+    service.schedule("s1", "busy")
+    corrupt = service._schedule_record("s1")
+    corrupt["attempts"] = "many"
+    service._write_schedule(corrupt)
+
+    service.schedule("s10", "busy")
+    stale = service._schedule_record("s10")
+    stale["expires_at"] = time.time() - 1
+    service._write_schedule(stale)
+
+    # "s1" sorts first, so the sweep reached "s10" only by surviving it.
+    assert service.scheduled() == ["s1"]
+    assert service._schedule_file("s1").exists()
+    assert not service._schedule_file("s10").exists()
+
+
+def test_run_scheduled_runs_a_record_with_an_unreadable_attempt_count(setup):
+    # An unreadable count reads as "not tried yet": the run still happens, and
+    # the run is what writes the record away -- so the value cannot keep the
+    # same record coming back for good.
+    service, _, _, _ = setup
+    service.schedule("s1", "busy")
+    stale = service._schedule_record("s1")
+    stale["attempts"] = "many"
+    service._write_schedule(stale)
+
+    assert service.run_scheduled("s1")["status"] == "ran"
+    assert service._schedule_record("s1") is None
+
+
+def test_scheduling_over_an_unreadable_attempt_count_writes_a_readable_one(setup, monkeypatch):
+    # The clock and expiry are still readable, so they are inherited; only the
+    # count is rewritten, which is what makes the next look at it work.
+    service, _, _, _ = setup
+    monkeypatch.setattr(ac, "SCHEDULE_TTL", 3600.0)
+    first = service.schedule("s1", "busy")
+    stale = service._schedule_record("s1")
+    stale["attempts"] = "many"
+    service._write_schedule(stale)
+
+    again = service.schedule("s1", "busy again")
+    assert again["created_at"] == first["created_at"]
+    assert again["expires_at"] == first["expires_at"]
+    assert again["attempts"] == 0
+    assert again["last_reason"] == "busy again"
+
+
+def test_an_unreadable_attempt_count_still_gives_up_at_the_bound(setup, monkeypatch):
+    # Folding an unreadable count to 0 hands out retries; it does not remove the
+    # bound. Each run writes a readable count back, so the record still gives up
+    # at SCHEDULE_MAX_ATTEMPTS instead of being retried on every pass.
+    service, _, _, _ = setup
+    monkeypatch.setattr(ac, "SCHEDULE_MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(ac.Cleanup, "plan", lambda self, session, **kw: (_ for _ in ()).throw(
+        ac.CleanupError("still busy")))
+    service.schedule("s1", "busy")
+    stale = service._schedule_record("s1")
+    stale["attempts"] = "many"
+    service._write_schedule(stale)
+
+    assert service.run_scheduled("s1")["status"] == "cleanup_pending"
+    assert service._schedule_record("s1")["attempts"] == 1
+    assert service.run_scheduled("s1")["status"] == "cleanup_pending"
+    result = service.run_scheduled("s1")
+    assert result["status"] == "expired" and result["attempts"] == 2
+    assert service._schedule_record("s1") is None
+
+
 def test_a_refusal_that_merely_mentions_a_session_keeps_the_schedule(setup, monkeypatch):
     # Finding 5: "invalid session name in ..." also contains "session", and
     # matching it abandoned a cleanup that could still run.

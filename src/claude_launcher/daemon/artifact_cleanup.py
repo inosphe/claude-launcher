@@ -128,6 +128,28 @@ def _expired(record: dict, now: float) -> bool:
     return expires_at is not None and expires_at <= now
 
 
+def _attempts(record: dict) -> int:
+    """How many times this schedule has been tried, or 0 when unreadable.
+
+    ``attempts`` comes off disk like ``expires_at``: a hand-edited file or one
+    an older version wrote can carry anything there. ``int()`` used to raise on
+    it in four places -- twice in ``schedule()`` (so the caller's request failed
+    and no record was written) and twice in ``run_scheduled()`` (so the bound
+    never advanced and the same record came back on every pass, with no
+    self-healing; claunch-tnmbk.1).
+
+    An unreadable count reads as "not tried yet". The other reading -- the bound
+    itself -- would drop a request that may still be live on a value nobody can
+    read, which is the guess the expiry rules refuse to make. Retries stay
+    bounded either way: each run writes a readable count back, so the record
+    still gives up at SCHEDULE_MAX_ATTEMPTS.
+    """
+    try:
+        return int(record.get("attempts") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _snapshot(path: Path, deadline: float | None = None) -> dict:
     _plain(path)
     # A preview worktree (a top-level .git file) keeps the strict rule: its
@@ -472,12 +494,12 @@ class Cleanup:
         spent = (not previous
                  or _expires_at(previous) is None
                  or _expired(previous, now)
-                 or int(previous.get("attempts") or 0) >= SCHEDULE_MAX_ATTEMPTS)
+                 or _attempts(previous) >= SCHEDULE_MAX_ATTEMPTS)
         record = {
             "session": session,
             "created_at": now if spent else previous["created_at"],
             "expires_at": now + SCHEDULE_TTL if spent else previous["expires_at"],
-            "attempts": 0 if spent else int(previous.get("attempts") or 0),
+            "attempts": 0 if spent else _attempts(previous),
             "last_reason": str(reason or ""),
         }
         self._write_schedule(record)
@@ -561,11 +583,11 @@ class Cleanup:
             log.info("cleanup: schedule for %s has an unreadable expires_at"
                      " (%r) -- running it now", session, record.get("expires_at"))
         if (_expired(record, time.time())
-                or int(record.get("attempts") or 0) >= SCHEDULE_MAX_ATTEMPTS):
+                or _attempts(record) >= SCHEDULE_MAX_ATTEMPTS):
             self.unschedule(session, "expired")
             return {"status": "expired", "session": session,
-                    "attempts": record.get("attempts")}
-        record["attempts"] = int(record.get("attempts") or 0) + 1
+                    "attempts": _attempts(record)}
+        record["attempts"] = _attempts(record) + 1
         try:
             self._write_schedule(record)
             plan = self.plan(session)
