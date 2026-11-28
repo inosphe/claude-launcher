@@ -91,7 +91,17 @@ def test_landing_channel_stands_right_before_the_request():
     assert ids.index("landing-channel") + 1 == ids.index("request-cycle")
     cycle = _find(seq, "request-cycle")["loop"]["do"]
     inner = [s.get("id") if isinstance(s, dict) else s for s in cycle]
-    assert inner == ["integration-validation-loop", "await"]
+    # claunch-az237.20: the request nudge is a step of its own and the wait that
+    # follows has no cap; the confirmation after it is the machine's check
+    assert inner[:3] == ["integration-validation-loop", "landing-nudge",
+                         "landing-watch-loop"]
+    tail = cycle[3:]
+    assert [s.get("call") for s in tail
+            if isinstance(s, dict) and s.get("call")] == [
+        "confirm-landed", "landing-status"]
+    assert tail[-1] == {"return": "landed",
+                        "value": {"merge": "$result.landed.value.merge",
+                                  "tip": "$result.landed.value.tip"}}
     validation = _find(seq, "integration-validation-loop")
     attempts = validation["loop"]["do"]
     assert any(isinstance(step, dict) and step.get("try") == ["integration-request"]

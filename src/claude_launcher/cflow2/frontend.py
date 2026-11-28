@@ -2839,17 +2839,20 @@ def _wait_pause_props(ctx: _Ctx, file: str, spec: Dict[str, Any], node: Any,
 #: rather than by handle (claunch-az237.16): ``landing-owner`` is the session
 #: the run's last landing request routed to, ``parent`` the driver's parent.
 WAKE_FROM_WORDS = ("landing-owner", "parent")
-WAKE_KEYS = ("from", "types")
+WAKE_KEYS = ("from", "types", "signals")
 
 
 def _wait_wake(ctx: _Ctx, file: str, value: Any, line: int) -> Dict[str, Any]:
-    """``wait.wake: {from: [...], types: [...]}`` (claunch-az237.16): a mesh
-    message delivered to the driver ends the wait early when its sender is
-    one of ``from`` (a handle, or a word of :data:`WAKE_FROM_WORDS`) or its
-    type is one of ``types``. The wait measures once more first: a probe
-    that holds then finishes ``ok`` as usual, otherwise the wait finishes
-    ``woken``. IR: ``{"from": [...], "types": [...]}``, both lists of
-    strings, at least one of them non-empty."""
+    """``wait.wake: {from: [...], types: [...], signals: [...]}``
+    (claunch-az237.16, claunch-az237.20): a mesh message delivered to the
+    driver ends the wait early when its sender is one of ``from`` (a handle,
+    or a word of :data:`WAKE_FROM_WORDS`), its type is one of ``types``, or
+    its first line carries a signal (``landing: rebase <sha>``) named in
+    ``signals``. The wait measures once more first: a probe that holds then
+    finishes ``ok`` as usual, otherwise the wait finishes ``woken``, and a
+    signal is carried into ``woken.signal`` so the definition can route on it
+    without reading the rest of the message. IR: ``{"from": [...], "types":
+    [...], "signals": [...]}``, lists of strings, at least one non-empty."""
     spec = _need_map(ctx, file, value, "wait.wake", line)
     _check_keys(ctx, file, spec, WAKE_KEYS, "wait.wake")
     out: Dict[str, Any] = {}
@@ -2864,10 +2867,16 @@ def _wait_wake(ctx: _Ctx, file: str, value: Any, line: int) -> Dict[str, Any]:
         for item in raw:
             if not isinstance(item, str) or not item.strip():
                 raise ctx.err(file, line, f"wait.wake.{key} takes non-empty strings")
-            items.append(item.strip().lower() if key == "types" else item.strip())
+            items.append(item.strip().lower() if key in ("types", "signals")
+                         else item.strip())
         out[key] = items
-    if not out["from"] and not out["types"]:
-        raise ctx.err(file, line, "wait.wake needs from or types (what may end the wait)")
+    if not out["from"] and not out["types"] and not out["signals"]:
+        raise ctx.err(file, line, "wait.wake needs from, types or signals "
+                                  "(what may end the wait)")
+    if not out["signals"]:
+        # A definition written before signals existed compiles to the chart
+        # it always did (claunch-az237.20).
+        del out["signals"]
     return out
 
 

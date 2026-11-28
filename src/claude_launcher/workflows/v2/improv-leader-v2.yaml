@@ -216,7 +216,8 @@ fragments:
     2. headRefOid가 착지 항목의 tip(40자)과 같아야 한다. 다르면 바로 판정하지
        않고 수 초 뒤 다시 조회한다(실측: force push 직후 headRefOid가 이전 SHA로
        남아 있었다 — UNKNOWN과 같은 처리). 재조회에도 다르면 머지하지 않고
-       워커에게 「tip 불일치: 큐 <tip>, PR head <headRefOid>」로 알린다.
+       워커에게 「landing: say tip 불일치: 큐 <tip>, PR head <headRefOid>」로 알린다
+       (첫 줄 규칙은 「워커에게 보내는 통지의 첫 줄」 절).
     3. `gh pr diff <pr_number>`로 변경을 읽고 판정을 `gh pr review <pr_number>
        --approve --body <근거>` 또는 `--request-changes --body <사유>`로 남긴다.
        request-changes면 그 항목은 rejected(사유를 워커와 보드에)다.
@@ -239,9 +240,9 @@ fragments:
        `gh pr merge <pr_number> --merge --match-head-commit <tip>`. 다른 tip이면
        gh가 거절한다(실측 `Head branch was modified`) — 그때는 1부터 다시 한다.
        다시 하는 것은 두 번까지다. 세 번째 거절이면 deferred로 두고 워커에게
-       「PR head가 계속 바뀐다: 마지막 headRefOid <sha>」로 알린다.
-       CONFLICTING/DIRTY면 머지하지 않고 워커에게 `<remote>/master @ <sha>` 기준
-       rebase를 요청한다(deferred).
+       「landing: say PR head가 계속 바뀐다: 마지막 headRefOid <sha>」로 알린다.
+       CONFLICTING/DIRTY면 머지하지 않고 워커에게 `landing: rebase <sha>`(기준은
+       `<remote>/master @ <sha>`)를 보낸다(deferred).
     5. `git fetch <remote>` 뒤 머지 커밋을 찾고(`gh pr view --json mergeCommit`)
        그 둘째 부모가 tip인지 `git log -1 --format=%P <merge>`로 확인한다.
        원격 base가 그 tip을 포함하는지 `tools/commit_check.py --remote <remote>
@@ -255,8 +256,28 @@ fragments:
        (`git log --oneline <remote>/master..master`)을 보고에 적고 integrate를
        결과 fail(reason, merges = 여기까지 머지된 것)로 끝낸다. 이미 원격에서
        머지된 PR 항목은 그 상태로 남고, batch-failed가 처리한다.
-    7. 워커에게 `<merge sha> @ <remote>/master`를 통지한다(landed-notice에서
+    7. 워커에게 `landing: landed <merge sha>`를 보낸다 — 본문 첫 줄에 그 한 줄을
+       쓰고 둘째 줄부터 `<remote>/master`와 검증 큐 상태를 적는다(landed-notice에서
        검증 큐 상태와 함께 한 번 더).
+    ── 워커에게 보내는 통지의 첫 줄 (claunch-az237.20) ──
+    워커의 착지 대기(landing-watch)는 메시지 첫 줄을 타입 신호로 읽는다. 갈래를
+    가르는 통지는 첫 줄을 아래 형식으로 쓰고 근거는 그 아래 줄에 적는다:
+
+        landing: rebase <재정렬 기준 sha>     미리 병합이 충돌한다 — 동결을 풀고 재정렬
+        landing: remeasure <대상 sha>        대상이 움직여 표적 수치가 낡았다 — 재측정
+        landing: decline <사유>              이 회차에 싣지 않는다
+        landing: landed <머지 sha>           머지했다
+
+    첫 줄이 이 형식이면 워커의 엔진이 그 한 단어로 갈래를 열고, 에이전트는
+    문장을 해석하지 않는다. 형식이 아니면 워커는 옛 경로(자유 문장 해석)로
+    돌아간다 — 실패하지는 않지만 판단이 사람 손에 남는다. 그러니 워커에게
+    가는 통지는 항상 이 첫 줄로 시작한다. tip 불일치·머지 재시도 같은
+    알림도 같은 규칙을 따른다(갈래가 없는 알림은 `landing: say`로 시작한다).
+    신호는 수신자가 받는 본문의 첫 줄이다. 섹션(공통 머리말 + 멤버별 본문)
+    배치에서 공통 머리말을 채우면 수신 본문이 머리말로 시작해 신호가 서지
+    않는다: 배치 하나로 갈래까지 열려면 공통 머리말을 비우고 자식마다 섹션
+    첫 줄을 신호로 쓰고, 머리말이 필요하면 갈래를 여는 자식에게 신호를 따로
+    한 통 보낸다.
   ahead-base-push: |
     ── 로컬 master가 origin보다 앞선 상태는 통합 심사 앞의 절차가 처리한다 (claunch-0qg16) ──
     근거: 라운드 704에서 다른 세션이 착지 요청 없이 로컬 master에 올린 22커밋 때문에
@@ -578,8 +599,8 @@ nodes:
       다음 후보의 fetch·admit을 시작하는 브리프를 쓰지 않는다). 배치는 리더가
       정한 순서대로 후보마다 호출을 하나씩 띄워 처리하고, 다음 호출은 앞
       호출의 머지 SHA와 enqueue 결과를 리더가 되확인한 뒤 띄운다. 충돌이 나면 그 후보는
-      머지하지 않고 deferred로 돌리고 워커에게 `master @ <sha>` 기준 rebase를
-      요청한다.
+      머지하지 않고 deferred로 돌리고 워커에게 `landing: rebase <sha>`(기준
+      `master @ <sha>`)를 보낸다.
       머지 뒤: master tip을 리더가 `git -C <대상 저장소> rev-parse master`로 되확인하고, 각 머지
       커밋의 둘째 부모가 큐의 tip과 같은지 `git log -1 --format=%P <merge>`로
       확인한다. landed 표시는 데몬의 watch가 한다 — 손으로 set하지 않는다.

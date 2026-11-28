@@ -11459,13 +11459,16 @@ class MeshManager:
 
     def _note_delivered(self, member: Member, pending: List[dict]) -> None:
         """Tell :attr:`delivered_hooks` what was just typed into ``member``'s
-        terminal: each message's id, sender and the type this recipient got
-        (a sectioned message may carry its own). A failing hook is logged and
-        never undoes the delivery."""
+        terminal: each message's id, sender, the type this recipient got
+        (a sectioned message may carry its own) and its body -- the first line
+        of a body is where a typed signal lives (``landing: rebase <sha>``,
+        claunch-az237.20). A failing hook is logged and never undoes the
+        delivery."""
         if not self.delivered_hooks:
             return
         msgs = [{"id": m.get("id"), "from": m.get("from"),
-                 "type": msg_type_for(m, member.handle)} for m in pending]
+                 "type": msg_type_for(m, member.handle),
+                 "body": recipient_body(m, member.handle)} for m in pending]
         for hook in list(self.delivered_hooks):
             try:
                 hook(member.session, msgs)

@@ -103,7 +103,7 @@ def test_wake_compiles_into_the_wait_and_adds_the_woken_outcome():
 
 @pytest.mark.parametrize("spec, message", [
     ("wait: {seconds: 10, wake: {types: [say]}}", "wait.wake applies to a probe"),
-    ("wait: {probe: x, wake: {}}", "wait.wake needs from or types"),
+    ("wait: {probe: x, wake: {}}", "wait.wake needs from, types or signals"),
     ("wait: {probe: x, wake: {to: [a]}}", "wake"),
     ("wait: {seconds: {seconds: 10, strategy: fibonacci, max: 20}}",
      "wait.seconds strategy: fibonacci applies to a probe"),
@@ -227,6 +227,96 @@ def _clock(monkeypatch):
     return clock
 
 
+LANDING_WAIT_FLOW = """
+nodes:
+  pick: {prompt: P}
+body:
+  - id: lp
+    loop:
+      while: "true"
+      max: 10000
+      do:
+        - id: landing-watch
+          wait:
+            probe: 'check'
+            poll: 60
+            seconds: 600
+          on:
+            ok: {break: lp}
+            timeout: {continue: lp}
+"""
+
+
+class _Notified:
+    """A session that only remembers what the daemon showed its person."""
+
+    def __init__(self):
+        self.shown = []
+
+    def notify(self, text, ttl=None, level="info"):
+        self.shown.append((text, level))
+        return 1
+
+
+def _landing_clock(monkeypatch, session):
+    from claude_launcher.daemon import cflow2_clock
+
+    class M:
+        def list(self):
+            return []
+
+        def get(self, name):
+            return session
+
+    clock = cflow2_clock.Cflow2Clock(M(), poll=5, probe_runner=None, threaded=False)
+    monkeypatch.setattr(clock, "owns", lambda scope: True)
+    return clock
+
+
+def test_a_landing_wait_that_stands_tells_the_person_at_the_session(tmp_path, monkeypatch):
+    """claunch-az237.20: 상한이 없어진 대신 사람이 시한이다. 30분이 지나면
+    세션을 보고 있는 사람에게 카드가 오르고, 그 뒤로는 2시간마다 한 번이다.
+    런은 멈추지 않고, 에이전트의 터미널에는 아무것도 타자되지 않는다."""
+    kw = {"cwd": str(tmp_path), "scope": "m"}
+    runtime.start(_compile(LANDING_WAIT_FLOW), caps={}, now=T0, **kw)
+    runtime.wait_tick(T0, lambda p, c: (1, "not yet"), **kw)
+    session = _Notified()
+    clock = _landing_clock(monkeypatch, session)
+    assert clock.landing_wait_notices(str(tmp_path), "m", T0) == 0   # the window starts here
+    assert session.shown == []
+    assert clock.landing_wait_notices(str(tmp_path), "m", T0 + 1799) == 0
+    assert clock.landing_wait_notices(str(tmp_path), "m", T0 + 1800) == 1
+    assert len(session.shown) == 1 and session.shown[0][1] == "warn"
+    text = session.shown[0][0]
+    assert "착지 대기 30분" in text and "런은 멈추지 않고" in text
+    # the interval holds until the next two hours are up
+    assert clock.landing_wait_notices(str(tmp_path), "m", T0 + 1800 + 7199) == 0
+    assert clock.landing_wait_notices(str(tmp_path), "m", T0 + 1800 + 7200) == 1
+    # and nothing was typed into the run: the wait is still the only thing standing
+    st = runtime.status(now=T0 + 9000, tick=False, **kw)
+    assert st["waits"] and not st["tasks"] and not st["choices"]
+
+
+def test_no_card_without_a_landing_wait(tmp_path, monkeypatch):
+    kw = {"cwd": str(tmp_path), "scope": "m"}
+    runtime.start(_compile("nodes:\n  pick: {prompt: P}\nbody: [pick]"), caps={}, now=T0, **kw)
+    session = _Notified()
+    clock = _landing_clock(monkeypatch, session)
+    assert clock.landing_wait_notices(str(tmp_path), "m", T0 + 9999) == 0
+    assert session.shown == []
+
+
+def test_wake_signal_reads_only_the_first_line():
+    """신호는 첫 줄에만 있다: 본문 어디에나 있는 `landing:` 낱말은 신호가 아니다."""
+    from claude_launcher.cflow2 import runtime as rt
+
+    assert rt.wake_signal({"body": "landing: rebase abc\n나머지"}) == "rebase"
+    assert rt.wake_signal({"body": "  Landing: REMEASURE abc"}) == "remeasure"
+    assert rt.wake_signal({"body": "안내: landing: rebase abc"}) is None
+    assert rt.wake_signal({"body": "머지했다"}) is None
+    assert rt.wake_signal({}) is None
+
+
 def test_the_clock_offers_a_delivery_to_the_runs_of_its_session(tmp_path, monkeypatch):
     f = Flow(tmp_path)
     f.owner("s29")
@@ -251,8 +341,12 @@ def test_the_mesh_tells_its_hooks_what_it_typed_in():
 
     class M:
         session, handle = "w", "w"
-    mgr._note_delivered(M(), [{"id": "m1", "from": "s29", "type": "say", "body": "x"}])
-    assert got == [("w", [{"id": "m1", "from": "s29", "type": "say"}])]
+    # the body travels with the message: its first line is where a typed
+    # signal lives (claunch-az237.20)
+    mgr._note_delivered(M(), [{"id": "m1", "from": "s29", "type": "say",
+                               "body": "landing: rebase abc"}])
+    assert got == [("w", [{"id": "m1", "from": "s29", "type": "say",
+                           "body": "landing: rebase abc"}])]
 
 
 class _Mesh:
@@ -350,24 +444,28 @@ def test_the_limit_stands_after_the_paced_windows_and_self_answer_reopens_it(tmp
 # --------------------------------------------------------------------------- #
 # improv-worker-v2's await loop (the definition as packaged)
 # --------------------------------------------------------------------------- #
-def _worker_await(tmp_path):
+def _worker_watch(tmp_path):
+    """The packaged ``landing-watch-loop`` with its surroundings stubbed."""
     import json
 
     import yaml
 
-    from test_cflow2_improv_worker import V2, _await_flow
+    from test_cflow2_improv_worker import V2, _watch_flow
 
-    loop, _ = _await_flow()
+    loop, _attempt, _choose, _chart = _watch_flow()
     doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
-    flow = json.loads(json.dumps({"cflow": 2, "name": "await-flow",
-                                  "inputs": {"relation": doc["inputs"]["relation"]},
-                                  "returns": {"ok": {}}, "body": [loop]}, ensure_ascii=False))
-    nodes = {"landing-nudge": {k: v for k, v in doc["nodes"]["landing-nudge"].items()
-                               if k in ("title", "prompt", "done_when", "effects", "returns")}}
-    for name in loop["loop"]["do"]["choose"]["options"]:
-        if name != "nudge":
-            nodes[f"stub-{name}"] = {"prompt": name}
-    nodes["stub-watch-landed"] = {"prompt": "landed"}
+    flow = json.loads(json.dumps({
+        "cflow": 2, "name": "watch-flow",
+        "inputs": {"relation": doc["inputs"]["relation"]},
+        "returns": {"ok": {}},
+        "body": [{"id": "submit", "loop": {"while": "true", "max": 5, "do": [
+            {"id": "request-cycle", "loop": {"while": "true", "max": 5, "do": [
+                loop, "stub-landed", {"break": "request-cycle"}]}},
+            {"break": "submit"}]}}, {"return": "ok"}]},
+        ensure_ascii=False))
+    nodes = {"stub-landed": {"prompt": "landed"}, "stub-declined": {"prompt": "declined"}}
+    for name in ("landed", "rebase", "remeasure", "declined", "reopen"):
+        nodes[f"stub-{name}"] = {"prompt": name}
     flow["nodes"] = nodes
     kw = {"cwd": str(tmp_path), "scope": "m"}
     runtime.start(frontend.compile_text(json.dumps(flow, ensure_ascii=False)),
@@ -380,32 +478,31 @@ def _worker_await(tmp_path):
     return kw
 
 
-def _nudge_then(kw, route, now=T0):
-    st = runtime.select(None, "nudge", "no answer yet", now=now, **kw)
-    task = [t for t in st["tasks"] if t["label"] == "landing-nudge"]
-    assert task, st
-    return runtime.report(task[0]["instance"], value={"route": route}, now=now, **kw)
+def test_a_queued_request_waits_with_no_agent_choice_and_no_reminder(tmp_path):
+    """claunch-az237.20: 요청 nudge 뒤의 대기는 상한도, 반복 재촉도 없다.
 
-
-def test_a_queued_request_waits_with_no_agent_choice_and_the_daemon_reminds(tmp_path):
-    kw = _worker_await(tmp_path)
-    _nudge_then(kw, "queued")
+    창이 닫히면 데몬은 대해 같은 wait를 다시 열 뿐이고(트리거 없음), 착지
+    수신자의 메시지가 와야 선택이 열린다. 사람 알림은 데몬 카드의 몫이다
+    (daemon/cflow2_clock.landing_wait_notices)."""
+    kw = _worker_watch(tmp_path)
     probe = lambda p, cwd: (1, "not yet")  # noqa: E731
     st = runtime.wait_tick(T0, probe, **kw)
     assert [w["node"] for w in st["waits"]] and not st["tasks"] and not st["choices"]
-    assert st["waits"][0]["wake"] == {"from": ["landing-owner"], "types": ["say", "ask"]}
+    assert st["waits"][0]["wake"] == {"from": ["landing-owner"], "types": ["say", "ask"],
+                                      "signals": ["landed", "rebase", "remeasure", "decline"]}
     due = st["waits"][0]["due"]
     assert due - T0 == 600
     st = runtime.wait_tick(due, probe, **kw)
     assert st["waits"] and not st["tasks"] and not st["choices"]
+    # no reminder is queued for the owner: the repeat nudge is gone
     trig = [t for t in RunStore(**kw).load_state().get("triggers") or []
             if t["do"] == "landing-nudge"]
-    assert len(trig) == 1 and trig[0]["landing"]["request"]["owner"] == "s29"
+    assert trig == []
     # an unrelated fyi: still nothing for the agent
     assert runtime.mesh_wake([{"id": "f", "from": "s7", "type": "fyi"}], due + 5, **kw) == []
     st = runtime.wait_tick(due + 5, probe, **kw)
     assert st["waits"] and not st["choices"]
-    # the owner answers: measured once more, still not landed -> the five branches
+    # the owner answers: measured once more, still not landed -> the branches
     assert runtime.mesh_wake([{"id": "a", "from": "s29", "type": "fyi"}], due + 6, **kw)
     st = runtime.wait_tick(due + 6, probe, **kw)
     assert not st["waits"]
@@ -413,116 +510,87 @@ def test_a_queued_request_waits_with_no_agent_choice_and_the_daemon_reminds(tmp_
 
 
 def test_a_say_from_anyone_reopens_the_branches(tmp_path):
-    kw = _worker_await(tmp_path)
-    _nudge_then(kw, "queued")
+    kw = _worker_watch(tmp_path)
     runtime.wait_tick(T0, lambda p, cwd: (1, "not yet"), **kw)
     assert runtime.mesh_wake([{"id": "s", "from": "s7435", "type": "say"}], T0 + 9, **kw)
     st = runtime.wait_tick(T0 + 9, lambda p, cwd: (1, "not yet"), **kw)
     assert [c["label"] for c in st["choices"]] == ["await-landing"]
 
 
+def test_a_typed_signal_skips_the_choice(tmp_path):
+    """첫 줄 `landing: rebase <sha>`는 신호로 갈래를 열고 선택을 열지 않는다
+    (claunch-az237.20). 유형이 fyi여도 신호가 있으면 깨운다."""
+    kw = _worker_watch(tmp_path)
+    runtime.wait_tick(T0, lambda p, cwd: (1, "not yet"), **kw)
+    assert runtime.mesh_wake([{"id": "b", "from": "s29", "type": "fyi",
+                               "body": "landing: rebase deadbeef\n자유 문장"}], T0 + 3, **kw)
+    st = runtime.wait_tick(T0 + 3, lambda p, cwd: (1, "not yet"), **kw)
+    assert not st["choices"] and not st["tasks"]
+    assert st["waits"], "the rebase branch must re-enter the watch after submit"
+    woken = [e for e in runtime.journal(**kw) if e["event"] == "wait_woken"]
+    assert woken and woken[-1]["signal"] == "rebase"
+
+
+def test_a_decline_signal_reaches_the_decline_branch(tmp_path):
+    kw = _worker_watch(tmp_path)
+    runtime.wait_tick(T0, lambda p, cwd: (1, "not yet"), **kw)
+    assert runtime.mesh_wake([{"id": "c", "from": "s29", "type": "fyi",
+                               "body": "landing: decline 이번 배치에는 싣지 않는다"}],
+                             T0 + 3, **kw)
+    st = runtime.wait_tick(T0 + 3, lambda p, cwd: (1, "not yet"), **kw)
+    assert [t["label"] for t in st["tasks"]] == ["stub-declined"], st
+    assert not st["choices"]
+
+
 def test_probe_exit_0_goes_to_the_landed_path_without_a_choice(tmp_path):
-    kw = _worker_await(tmp_path)
-    _nudge_then(kw, "queued")
+    kw = _worker_watch(tmp_path)
     st = runtime.wait_tick(T0 + 1, lambda p, cwd: (0, "landed"), **kw)
-    assert [t["label"] for t in st["tasks"]] == ["stub-watch-landed"] and not st["choices"]
+    assert [t["label"] for t in st["tasks"]] == ["stub-landed"] and not st["choices"]
 
 
-def test_the_watch_hands_over_at_2400_s_with_its_self_answer(tmp_path):
-    kw = _worker_await(tmp_path)
-    _nudge_then(kw, "queued")
-    probe = lambda p, cwd: (1, "not yet")  # noqa: E731
-    at, windows = T0, []
-    for _ in range(3):
-        st = runtime.wait_tick(at, probe, **kw)
-        windows.append(st["waits"][0]["due"] - at)
-        at = st["waits"][0]["due"]
-    st = runtime.wait_tick(at, probe, **kw)
-    assert windows == [600, 600, 1200] and at - T0 == 2400
-    limits = st.get("loop_limits") or []
-    assert limits and limits[0].get("self_answer"), st.get("status")
+def test_the_agent_queued_nudge_is_counted_once_and_no_daemon_trigger_is_queued(tmp_path):
+    """에이전트가 보낸 요청 nudge는 한 번 세어지고(재촉 순번 기록), 데몬은 그
+    뒤로 재촉 트리거를 세우지 않는다(claunch-az237.20)."""
+    kw = {"cwd": str(tmp_path), "scope": "m"}
+    import json
 
+    import yaml
 
-@pytest.mark.parametrize("route", ["not_queued", "pending", "unsendable"])
-def test_a_request_that_did_not_queue_keeps_the_agents_nudge_loop(tmp_path, route):
-    kw = _worker_await(tmp_path)
-    st = _nudge_then(kw, route)
-    assert not st.get("waits")
-    assert [c["label"] for c in st["choices"]] == ["await-landing"]
+    from test_cflow2_improv_worker import V2
 
-
-# --------------------------------------------------------------------------- #
-# the reminder's number counts the agent's own queued nudge (claunch-az237.16.2)
-# --------------------------------------------------------------------------- #
-def _nudges(kw):
-    return (RunStore(**kw).load_state().get(runtime.LANDING_NUDGES) or {}).get("r/t1")
-
-
-def _daemon_numbers(kw):
-    return [t["landing"]["nudge"] for t in RunStore(**kw).load_state().get("triggers") or []
-            if t["do"] == "landing-nudge"]
-
-
-def test_the_agents_queued_nudge_is_the_first_and_the_daemon_numbers_after_it(tmp_path):
-    kw = _worker_await(tmp_path)
-    _nudge_then(kw, "queued")
-    assert _nudges(kw) == 1
-    probe = lambda p, cwd: (1, "not yet")  # noqa: E731
-    at = T0
-    for _ in range(2):
-        st = runtime.wait_tick(at, probe, **kw)
-        at = st["waits"][0]["due"]
-    runtime.wait_tick(at, probe, **kw)
-    assert _daemon_numbers(kw) == [2, 3]
-
-
-@pytest.mark.parametrize("route", ["not_queued", "pending", "unsendable"])
-def test_a_nudge_that_did_not_queue_is_not_counted(tmp_path, route):
-    kw = _worker_await(tmp_path)
-    _nudge_then(kw, route)
-    assert not _nudges(kw)
-
-
-def test_a_second_agent_nudge_after_a_wake_counts_once_more(tmp_path):
-    kw = _worker_await(tmp_path)
-    _nudge_then(kw, "queued")
-    probe = lambda p, cwd: (1, "not yet")  # noqa: E731
-    st = runtime.wait_tick(T0, probe, **kw)
-    due = st["waits"][0]["due"]
-    runtime.wait_tick(due, probe, **kw)  # daemon reminder: the 2nd
-    assert runtime.mesh_wake([{"id": "a", "from": "s29", "type": "say"}], due + 1, **kw)
-    runtime.wait_tick(due + 1, probe, **kw)
-    _nudge_then(kw, "queued", now=due + 2000)  # the agent's 3rd
-    assert _nudges(kw) == 3
-    st = runtime.wait_tick(due + 2000, probe, **kw)
-    runtime.wait_tick(st["waits"][0]["due"], probe, **kw)
-    assert _daemon_numbers(kw) == [2, 4]
-
-
-def test_a_repeated_report_or_a_reload_does_not_count_twice(tmp_path):
-    kw = _worker_await(tmp_path)
-    st = runtime.select(None, "nudge", "no answer yet", now=T0, **kw)
+    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    node = {k: v for k, v in doc["nodes"]["landing-nudge"].items()
+            if k in ("title", "prompt", "done_when", "effects", "returns")}
+    flow = {"cflow": 2, "name": "nudge-count", "returns": {"ok": {}},
+            "nodes": {"landing-nudge": node}, "body": ["landing-nudge", {"return": "ok"}]}
+    runtime.start(frontend.compile_text(json.dumps(flow, ensure_ascii=False)),
+                  caps={}, now=T0, **kw)
+    st = RunStore(**kw)
+    with st.lock():
+        state = st.load_state()
+        state["landing_request"] = {"owner": "s29", "tip": "abc", "trigger_id": "r/t1"}
+        st.commit(state, [])
+    st = runtime.status(now=T0, tick=False, **kw)
     iid = [t for t in st["tasks"] if t["label"] == "landing-nudge"][0]["instance"]
     runtime.report(iid, value={"route": "queued"}, now=T0, **kw)
-    with pytest.raises(runtime.FlowError):
-        runtime.report(iid, value={"route": "queued"}, now=T0 + 1, **kw)
-    # the run reloaded from disk (a daemon restart resumes from the stored
-    # state): status and ticks re-read the count, they do not add to it
-    runtime.status(now=T0 + 2, **kw)
-    runtime.wait_tick(T0 + 3, lambda p, cwd: (1, "not yet"), **kw)
-    assert _nudges(kw) == 1 and _daemon_numbers(kw) == []
+    nudges = (RunStore(**kw).load_state().get(runtime.LANDING_NUDGES) or {}).get("r/t1")
+    assert nudges == 1
+    assert [t for t in RunStore(**kw).load_state().get("triggers") or []
+            if t["do"] == "landing-nudge"] == []
 
 
 def test_the_watch_probes_ask_only_landed_and_confirm_landed_asks_clean():
     import yaml
 
-    from test_cflow2_improv_worker import V2, _await_flow
+    from test_cflow2_improv_worker import V2, _find_id, _watch_flow
 
-    loop, _ = _await_flow()
-    watch = loop["loop"]["do"]["choose"]["options"]["nudge"]["then"][1]["cond"][0]["then"][0]
-    assert watch["loop"]["self_answer"]["probe"] == "claunch gate landed-check --landing"
-    assert watch["loop"]["do"][0]["wait"]["probe"] == "claunch gate landed-check --landing"
-    assert loop["loop"]["self_answer"]["probe"] == "claunch gate landed-check --landing"
+    loop, attempt, _choose, _chart = _watch_flow()
+    watch = _find_id(attempt["try"], "landing-watch")
+    # no cap to extend: the loop's max is a value it never reaches, and a
+    # self_answer would read as a cap that does exist (claunch-az237.20)
+    assert "self_answer" not in loop["loop"]
+    assert loop["loop"]["max"] >= 10000
+    assert watch["wait"]["probe"] == "claunch gate landed-check --landing"
     # landed-wait (confirm-landed) is the one that also asks for a clean tree
     doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
     probes = []

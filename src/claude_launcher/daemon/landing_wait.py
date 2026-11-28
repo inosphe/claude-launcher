@@ -16,7 +16,10 @@ def worker_route(state: dict, chart) -> dict | None:
             node = chart.node(inst.get("node"))
         except ir.IRError:
             continue
-        if node.label in ("await-landing", "landing-nudge") or (
+        # ``landing-watch`` is where the wait stands from claunch-az237.20 on;
+        # ``await-landing`` and the old ``await`` loop are what runs started
+        # before it stand on.
+        if node.label in ("landing-watch", "await-landing", "landing-nudge") or (
                 node.label == "await" and chart.by_label("await-landing") is not None):
             waiting = True
     if not waiting:
