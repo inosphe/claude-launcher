@@ -26,9 +26,43 @@ def _short(sha: Optional[str]) -> str:
     return (sha or "-")[:12]
 
 
+class UnknownRepository(ValueError):
+    """``--repo`` named a path that is not a git repository (claunch-naian)."""
+
+
+def _repo_key(repo: Optional[str]) -> Optional[str]:
+    """The store's repository key for ``--repo``: the git common dir of the
+    path given, so a checkout path and its ``.git`` answer the same rows
+    (claunch-naian). ``None`` means every repository: ``--repo`` was not
+    given.
+
+    A path that is not a git repository is an error, not every repository's
+    empty list -- the rows are keyed by the common dir, and it used to be
+    compared as typed, so ``--repo <checkout>`` silently answered ``[]``
+    while ``--repo <checkout>/.git`` answered the rows."""
+    if not repo:
+        return None
+    from .cflow import landing as cflow_landing
+
+    key = cflow_landing.common_dir(repo)
+    if not key:
+        raise UnknownRepository(repo)
+    return key
+
+
+def _unknown_repo(exc: UnknownRepository) -> int:
+    print(f"error: {exc} is not a git repository; --repo takes a checkout "
+          f"path or its git common dir", file=sys.stderr)
+    return 2
+
+
 def _status(args) -> int:
+    try:
+        repo = _repo_key(args.repo)
+    except UnknownRepository as exc:
+        return _unknown_repo(exc)
     store = merge_train.Store(args.database)
-    body = store.status(args.repo)
+    body = store.status(repo)
     rows = [{"repo": c["repo"], "issue": c["issue"], "tip": c["tip"], "pos": c["pos"],
              "state": c["state"], "base": c["base"], "measured_tree": c["tree"],
              "train_ref": c["ref"], "receipt": c["receipt"], "note": c["note"],
@@ -54,8 +88,12 @@ def _status(args) -> int:
 
 
 def _ready(args) -> int:
+    try:
+        repo = _repo_key(args.repo)
+    except UnknownRepository as exc:
+        return _unknown_repo(exc)
     store = merge_train.Store(args.database)
-    rows = store.ready(args.repo)
+    rows = store.ready(repo)
     if args.json:
         print(json.dumps(rows, indent=1))
         return 0
@@ -67,8 +105,12 @@ def _ready(args) -> int:
 
 
 def _events(args) -> int:
+    try:
+        repo = _repo_key(args.repo)
+    except UnknownRepository as exc:
+        return _unknown_repo(exc)
     store = merge_train.Store(args.database)
-    rows = store.events(args.repo, args.limit)
+    rows = store.events(repo, args.limit)
     if args.json:
         print(json.dumps(rows, indent=1))
         return 0
@@ -96,7 +138,8 @@ def parser() -> argparse.ArgumentParser:
                         help="the train store (default <base home>/daemon/merge-train.sqlite3)")
         if repo:
             sp.add_argument("--repo", default=None,
-                            help="one repository's git common dir (default: every repository)")
+                            help="one repository: a checkout path or its git common dir "
+                                 "(default: every repository)")
             sp.add_argument("--json", action="store_true")
 
     s = sub.add_parser("status", help="candidates in queue order and recent trains")

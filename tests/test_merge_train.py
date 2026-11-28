@@ -101,9 +101,9 @@ def test_repush_goes_to_the_back_of_the_queue(store):
     assert [c["issue"] for c in store.status(REPO)["candidates"]] == ["B", "A"]
 
 
-def _measure(store, output, code, length=3):
-    members = store.next_members(REPO, BASE, length)
-    train = store.begin(REPO, BASE, members)
+def _measure(store, output, code, length=3, repo=REPO):
+    members = store.next_members(repo, BASE, length)
+    train = store.begin(repo, BASE, members)
     store.finish(train["id"], code, output)
     return train
 
@@ -558,6 +558,82 @@ def test_claunch_merge_train_is_registered(store, capsys):
         code = exc.code
     assert code in (0, None)
     assert "no candidates" in capsys.readouterr().out
+
+
+# --- --repo: a checkout path and its git dir are the same repository -------
+
+def _scratch_repo(path):
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q")
+    (path / "f.txt").write_text("x")
+    git(path, "add", ".")
+    git(path, "-c", "user.email=t@example.com", "-c", "user.name=t",
+        "commit", "-q", "-m", "init")
+    return path
+
+
+def test_cli_repo_accepts_a_checkout_path_or_its_git_dir(store, tmp_path, capsys, monkeypatch):
+    """claunch-naian: the rows are keyed by the git common dir, and the leader's
+    prompt hands ``--repo`` the checkout path (``git rev-parse
+    --show-toplevel``). Measured on master e870bbc4e, the same command answered
+    ``[]`` for the checkout and two rows for ``<checkout>/.git``."""
+    from claude_launcher.cflow import landing as cflow_landing
+
+    repo = _scratch_repo(tmp_path / "co")
+    key = cflow_landing.common_dir(str(repo))
+    assert key and key != str(repo)
+    store.reconcile(key, str(repo), "master", BASE, rows(("A", TIP_A, "requested")))
+    _measure(store, line(1, "r1", "t1", 0), 0, repo=key)
+    monkeypatch.setattr(merge_train, "rev", lambda co, t: BASE)
+
+    def run(path, action="ready"):
+        code = merge_train_cli.main([action, "--json", "--database", str(store.database),
+                                     "--repo", str(path)])
+        assert code == 0
+        return json.loads(capsys.readouterr().out)
+
+    assert [r["issue"] for r in run(repo)] == ["A"]
+    assert [r["issue"] for r in run(repo / ".git")] == ["A"]
+    for path in (repo, repo / ".git"):
+        body = run(path, "status")
+        assert [c["issue"] for c in body["candidates"]] == ["A"]
+        assert [r["repo"] for r in body["repos"]] == [key]
+
+
+def test_cli_repo_unknown_path_is_an_error_not_an_empty_list(store, tmp_path, capsys):
+    """A path that is not a git repository is told apart from a repository with
+    no candidates: the former exits non-zero and says why, the latter stays an
+    empty answer (claunch-naian)."""
+    store.reconcile(REPO, "/co", "master", BASE, rows(("A", TIP_A, "requested")))
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    for path in (plain, tmp_path / "missing"):
+        for action in ("status", "ready", "events"):
+            code = merge_train_cli.main([action, "--json", "--database",
+                                         str(store.database), "--repo", str(path)])
+            assert code == 2
+            out, err = capsys.readouterr()
+            assert out == "" and "not a git repository" in err
+    # A repository the store knows, with nothing in it, is still an empty answer.
+    empty = _scratch_repo(tmp_path / "empty")
+    assert merge_train_cli.main(["ready", "--json", "--database", str(store.database),
+                                 "--repo", str(empty)]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+
+def test_cli_repo_absent_lists_every_repository(store, tmp_path, capsys):
+    """No ``--repo`` keeps its meaning: every repository in the store."""
+    from claude_launcher.cflow import landing as cflow_landing
+
+    for name, issue, tip in (("a", "A", TIP_A), ("b", "B", TIP_B)):
+        repo = _scratch_repo(tmp_path / name)
+        store.reconcile(cflow_landing.common_dir(str(repo)), str(repo), "master", BASE,
+                        rows((issue, tip, "requested")))
+    assert merge_train_cli.main(["status", "--json", "--database",
+                                 str(store.database)]) == 0
+    body = json.loads(capsys.readouterr().out)
+    assert sorted(c["issue"] for c in body["candidates"]) == ["A", "B"]
+    assert len(body["repos"]) == 2
 
 
 # --- integration: a scratch repository and a fake train tool ---------------
