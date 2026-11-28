@@ -1607,6 +1607,14 @@ def test_the_duration_bound_holds_by_default_and_a_test_can_lower_it(monkeypatch
         base, {"stall_warn": {"warn_secs": 0}})["stall_warn"]["warn_secs"] == 0.0
     with pytest.raises(mesh_policy.PolicyError, match="out of range"):
         mesh_policy.merge_policy(base, {"task_poll": {"interval": 0.01}})
+    # The upper bound is read at call time as well, or a test could only
+    # lower the floor while the ceiling stayed frozen at import.
+    with pytest.raises(mesh_policy.PolicyError, match="out of range"):
+        mesh_policy.merge_policy(base, {"task_poll": {"max_interval": 90000}})
+    monkeypatch.setattr(mesh_policy, "MAX_SECS", 90000.0)
+    assert mesh_policy.merge_policy(
+        base, {"task_poll": {"max_interval": 90000}}
+    )["task_poll"]["max_interval"] == 90000.0
 
 
 def test_policy_set_and_persist(home, tmp_path):
@@ -1676,11 +1684,13 @@ def test_policy_engine_polls_warns_and_chases(home, tmp_path, monkeypatch):
 
         # worker_b is idle and caught up: it gets a task-poll; the leader is
         # not a polled role, so its screen stays clean of poll blocks.
-        # The waits below read the history rather than the visible screen:
-        # the join briefing's echo is still printing when these land, and the
-        # delivered block can scroll off the 30-odd row screen while it does
-        # (measured: 6 of 15 runs failed on the visible-screen wait, with the
-        # text present in the history -- claunch-0e9rb review).
+        # The waits below read the whole terminal output (scrollback + what
+        # is on the screen), not just the visible rows: the join briefing's
+        # echo is still printing when these land, and the delivered block can
+        # scroll off the 30-odd row screen while it does (measured: 6 of 15
+        # runs failed on the visible-screen wait, with the text above the
+        # screen -- claunch-0e9rb review). The scrollback alone misses the
+        # other half (a block that has pushed nothing off yet).
         await _wait_history(b, "kind: task-poll")
         assert "kind: task-poll" not in _history_text(a)
 
