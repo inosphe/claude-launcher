@@ -54,13 +54,19 @@ SUBJECT = "이 게이트(`merge_ready.py`)는 자기 종료 코드를 출력 마
 #: cross-reference, not a second instruction, so it is deduplicated by command
 #: text below rather than listed here — the earlier draft of this file listed it
 #: as a site and the count was wrong.
+#:
+#: Also not counted: ``v2/improv-leader-v2.yaml``. It stopped invoking the gate
+#: when the leader's merge list became the merge train's green prefix
+#: (claunch-ary2g.1.3): the candidate review is a train read now, not a
+#: ``merge_ready.py --branch`` run, so the file has no exit code to carry the
+#: prescription for. The leader still names the gate in prose (the tree
+#: comparison it makes instead) and those mentions are not invocations.
 SITES = [
     ("improv-leader.yaml", "leader candidate review"),
     ("improv-leader.yaml", "leader per-merge re-check"),
     ("merge.yaml", "batch merge, before each candidate"),
     ("improv-worker.yaml", "worker, before requesting to land"),
     ("v2/improv-worker-v2.yaml", "v2 worker merge-ready step"),
-    ("v2/improv-leader-v2.yaml", "v2 leader candidate review"),
 ]
 
 #: The command each site is about. Two mentions of the same command in one file
