@@ -602,6 +602,34 @@ def test_only_the_edited_test_module_is_parsed_again(repo):
     assert "pkg.mesh" in again["tests/test_unrelated.py"]
 
 
+def test_a_change_that_keeps_the_stat_is_still_parsed_again(repo):
+    """``cp -p``, ``rsync -a``, ``touch -r`` and ``os.utime`` all hand a file
+    another file's stat, so ``(mtime_ns, size)`` agreeing is a hint rather
+    than proof. The entry is trusted by the contents' digest, and this is the
+    case that says so: same size, mtime put back, one import different."""
+    path = repo / "tests" / "test_unrelated.py"
+    _write(repo, "tests/test_unrelated.py", "import a\n")
+    _forget_parsed_imports()
+    first = changed_tests.test_imports(repo)
+    assert "a" in first["tests/test_unrelated.py"]
+
+    before = path.stat()
+    _write(repo, "tests/test_unrelated.py", "import b\n")
+    after = path.stat()
+    assert after.st_size == before.st_size
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    restored = path.stat()
+    assert (restored.st_mtime_ns, restored.st_size) == (
+        before.st_mtime_ns,
+        before.st_size,
+    )
+
+    _forget_parsed_imports()
+    again = changed_tests.test_imports(repo)
+    assert "b" in again["tests/test_unrelated.py"]
+    assert "a" not in again["tests/test_unrelated.py"]
+
+
 def test_a_change_to_the_parser_retires_every_entry(repo):
     """Names are only as good as the rule that extracted them. When
     :func:`_imported_names` itself changes, the recorded entries answer a

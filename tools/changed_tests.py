@@ -1202,13 +1202,16 @@ _TEST_IMPORTS: dict = {}
 
 #: Kept beside the index, one entry per test module, so the parse is paid by
 #: the first run in a checkout rather than by every run. An entry is trusted
-#: only while the file's ``(mtime_ns, size)`` still matches the one it was
-#: parsed at; ``parser`` is :func:`_imported_names`'s own source hash, so
-#: changing what the parser extracts retires every entry instead of leaving
-#: names the new rule would never have produced. Best effort throughout: a
-#: missing, unreadable, foreign or unwritable cache is a cold parse, never an
-#: error, and the selection cannot depend on it (measured warm: 0.06 s).
-IMPORT_CACHE_VERSION = 1
+#: only after the file's **contents** hash to what it was parsed from: the
+#: names decide which tests the gate runs, so a stale entry is a test that
+#: does not run. ``(mtime_ns, size)`` alone would be faster and is what git
+#: itself trusts, but ``cp -p``, ``rsync -a``, ``touch -r`` and ``os.utime``
+#: all produce a file with another file's stat; reading 788 test modules
+#: costs 0.05 s, so the hash is affordable (claunch-cc1j6.2). ``parser`` is
+#: :func:`_imported_names`'s own source hash, so changing what the parser
+#: extracts retires every entry too. Best effort throughout: a missing,
+#: unreadable, foreign or unwritable cache is a cold parse, never an error.
+IMPORT_CACHE_VERSION = 2
 
 
 def _git_dir(repo: Path) -> Optional[Path]:
@@ -1244,9 +1247,22 @@ def _parser_fingerprint() -> str:
     return hashlib.sha1(source.encode("utf-8")).hexdigest()[:16]
 
 
+def _content_digest(path: Path) -> Optional[str]:
+    """The digest an entry is trusted by, or ``None`` if the file cannot be read.
+
+    The same bytes :func:`_imported_names` parses -- ``errors="replace"`` so a
+    half-typed module digests consistently -- at 0.05 s for the whole tree.
+    """
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
 def _import_cache_path(repo: Path) -> Optional[Path]:
     git = _git_dir(repo)
-    return None if git is None else git / "claunch" / "test-imports-v1.json"
+    return None if git is None else git / "claunch" / "test-imports-v2.json"
 
 
 def _read_import_cache(repo: Path) -> Optional[dict]:
@@ -1296,11 +1312,12 @@ def test_imports(repo: Path) -> dict:
     """What each test module imports, parsed once per repository and checkout.
 
     The parse is reused across processes through the repository's git
-    directory (:data:`IMPORT_CACHE_VERSION`): an entry is trusted only while
-    its file's ``(mtime_ns, size)`` matches, and a change to
-    :func:`_imported_names` drops all of them. A file that no longer matches
-    is parsed again and only that entry is rewritten, so a round that edits
-    one test module pays for one module.
+    directory (:data:`IMPORT_CACHE_VERSION`): an entry is trusted only when
+    its file still hashes to what it was parsed from -- a stat that matches
+    is a hint, not the answer -- and a change to :func:`_imported_names`
+    drops all of them. A file that does not match is parsed again and only
+    that entry is rewritten, so a round that edits one test module pays for
+    one module.
     """
     key = str(repo.resolve())
     cached = _TEST_IMPORTS.get(key)
@@ -1316,11 +1333,16 @@ def test_imports(repo: Path) -> dict:
         except OSError:
             stat = None
         entry = stored.get(rel)
+        digest = _content_digest(path) if stat is not None else None
         hit = False
-        if stat is not None and isinstance(entry, list) and len(entry) == 3:
+        if stat is not None and digest is not None and isinstance(entry, list) and len(entry) == 4:
             try:
-                hit = entry[0] == stat.st_mtime_ns and entry[1] == stat.st_size
-                names = set(entry[2])
+                hit = (
+                    entry[0] == stat.st_mtime_ns
+                    and entry[1] == stat.st_size
+                    and entry[2] == digest
+                )
+                names = set(entry[3])
             except (TypeError, IndexError):
                 hit = False
             if hit:
@@ -1329,8 +1351,13 @@ def test_imports(repo: Path) -> dict:
         if hit:
             continue
         entries[rel] = _imported_names(path)
-        if stat is not None:
-            current[rel] = [stat.st_mtime_ns, stat.st_size, sorted(entries[rel])]
+        if digest is not None:
+            current[rel] = [
+                stat.st_mtime_ns,
+                stat.st_size,
+                digest,
+                sorted(entries[rel]),
+            ]
     _TEST_IMPORTS[key] = entries
     if current != stored:
         _write_import_cache(repo, current)
