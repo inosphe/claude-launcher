@@ -118,11 +118,21 @@ def _builds(root: Path) -> list[str]:
 
 
 def test_two_concurrent_workers_build_once(tmp_path):
-    procs = [_worker(tmp_path, 1.5) for _ in range(2)]
+    """Two workers start together; one build serves both.
+
+    Whichever takes the lock holds its build until the other says it is
+    waiting (``on_wait`` runs once per poll), so the wait is a condition,
+    not a guessed 1.5 s. What the test pins -- one build, both handed the
+    same board, no staging left behind -- is unchanged (claunch-cc1j6).
+    """
+    hold = tmp_path / "waiter"
+    procs = [_worker(tmp_path, 0, hold=str(hold), waiter=str(hold))
+             for _ in range(2)]
     outs = [p.communicate(timeout=60) for p in procs]
     for p, (out, err) in zip(procs, outs):
         assert p.returncode == 0, err
         assert Path(out.strip()) == tmp_path / bt.NAME
+    assert hold.exists(), "neither worker reached the wait"
     builds = _builds(tmp_path)
     assert len(builds) == 1
     assert (tmp_path / bt.NAME / "mark").read_text(encoding="utf-8") \
