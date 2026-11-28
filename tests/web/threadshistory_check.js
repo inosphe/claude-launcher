@@ -668,13 +668,13 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
 
   // An ask the user called off (claunch-c6wtt) is settled on the read-only
   // page too: its chip says which way, and a rediscuss comment shows under it.
-  const withdrawnThread = (kind, text) => ({
+  const withdrawnThread = (kind, text, by) => ({
     id: 'th-ask', session: 's1', title: 'Landing?', status: 'open',
     updated_at: '2026-10-14T10:00:00+00:00', omitted: 0,
     messages: [{ seq: 1, thread: 'th-ask', author: 'agent', kind: 'ask', body: '이대로 진행?',
                  at: '2026-10-14T10:00:00+00:00',
                  data: { type: 'approve', choices: [], answer: null,
-                         withdrawal: { kind, text, at: '2026-10-14T10:01:00+00:00' } } }],
+                         withdrawal: { kind, text, at: '2026-10-14T10:01:00+00:00', by } } }],
   });
   reply = () => ({ threads: [withdrawnThread('rediscuss', '다시 설계해 주세요')],
     total: 1, page: 1, per_page: 20, pages: 1, sessions });
@@ -690,6 +690,18 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   page.open('feed');
   await settle();
   assert.ok(view.byClass('thh-msg')[0].textContent.includes('사용자 질문 취소'), 'a cancelled ask says so');
+  // The asking session's own cancel (claunch-8aw16.14) names the agent and
+  // shows its reason where the question was.
+  reply = () => ({ threads: [withdrawnThread('cancel', '다른 경로로 답을 얻음', 'agent')],
+    total: 1, page: 1, per_page: 20, pages: 1, sessions });
+  page.open('feed');
+  await settle();
+  {
+    const byAgent = view.byClass('thh-msg')[0];
+    assert.ok(byAgent.textContent.includes('에이전트 질문 취소'), 'an agent cancel names the agent');
+    assert.ok(!byAgent.textContent.includes('사용자 질문 취소'), 'and does not say the user did it');
+    assert.ok(byAgent.textContent.includes('다른 경로로 답을 얻음'), 'its reason lands under it');
+  }
 
   // A read that answers with no thread is an error, not a conversation
   // (claunch-6djkn.2 rework): every reader of `state.detail.thread` assumes a

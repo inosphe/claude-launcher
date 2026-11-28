@@ -307,6 +307,20 @@ TOOLS = [
                    "description": "with 'gate': the child session whose gate to post (a live or held "
                                   "child, as flow_gates lists). Omitted, the gate is your own run's"}, **_FULL},
          "required": ["thread_id"]}},
+    {"name": "thread_ask_withdraw",
+     "description": "Call off one of your own thread_ask questions that no longer needs an answer -- you "
+                    "got the answer another way, the work moved elsewhere, the situation changed. Give "
+                    "'reason': the user reads it on the card in place of the question. The card turns "
+                    "into a withdrawn one (marked as withdrawn by you), its nudges stop, and no notice "
+                    "is raised. Refused for an ask already answered, a run gate ask (answer it in the "
+                    "run), and an ask of another session's thread.",
+     "inputSchema": {"type": "object", "properties": {
+         **_TID,
+         "message": {"type": "string",
+                     "description": "the ask's message id (m-xxxxxxxx, from thread_read or the ask's reply)"},
+         "reason": {"type": "string", "description": "why the question no longer matters, one or two lines"},
+         **_FULL},
+         "required": ["thread_id", "message", "reason"]}},
     {"name": "thread_open",
      "description": "Start a new thread with the user on a sub-topic, optionally with its first message. "
                     "Open one whenever what you have to say has diverged from an existing thread's "
@@ -685,6 +699,16 @@ def _write(c, me: str, name: str, args: dict) -> dict:
         if args.get("choices"):
             body["choices"] = args["choices"]
         return _masked(c.post(f"/api/threads/{tid}/asks", body))
+    if name == "thread_ask_withdraw":
+        tid = _tid(args)
+        mid = str(args.get("message") or "").strip()
+        if not mid.startswith("m-"):
+            raise ThreadMcpError("message is required: the ask's message id (m-xxxxxxxx)")
+        reason = str(args.get("reason") or "").strip()
+        if not reason:
+            raise ThreadMcpError("reason is required: why the question no longer matters")
+        return _masked(c.post(f"/api/threads/{tid}/asks/{urllib.parse.quote(mid, safe='')}/withdraw",
+                              {"session": me, "kind": "cancel", "text": reason}))
     if name == "thread_open":
         images = _read_images(args.get("images"))
         body = {"session": me, "title": args.get("title") or ""}

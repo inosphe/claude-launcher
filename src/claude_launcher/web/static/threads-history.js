@@ -215,6 +215,13 @@
   }
   // The threads pane's helpers (threads-pane.js loads first on the dashboard).
   const pane = () => globalThis.ThreadsPane || {};
+  /* Who called a withdrawn ask off, the pane's own words (claunch-8aw16.14);
+     the fallback keeps the user's label when the pane is not loaded. */
+  function withdrawnLabelOf(withdrawal) {
+    if (typeof pane().withdrawnLabel === "function") return pane().withdrawnLabel(withdrawal);
+    if (withdrawal.by === "agent") return "에이전트 질문 취소";
+    return `사용자 ${withdrawal.kind === "rediscuss" ? "재논의 요청" : "질문 취소"}`;
+  }
   const node = (tag, cls, text) => {
     const value = document.createElement(tag);
     if (cls) value.className = cls;
@@ -1080,7 +1087,7 @@
       const closed = !answer.at && gate && gate.state && gate.state !== "open";
       meta.append(node("span", answer.at ? "thh-ask-answered" : withdrawn ? "thh-ask-withdrawn" : "thh-ask-waiting",
                        answer.at ? ["사용자 답변", said].filter(Boolean).join(" · ")
-                         : withdrawn ? `사용자 ${withdrawn.kind === "rediscuss" ? "재논의 요청" : "질문 취소"}`
+                         : withdrawn ? withdrawnLabelOf(withdrawn)
                          : closed ? "게이트 처리됨" : "답변 대기"));
       if (answer.at && answer.text) msg.append(body(node("div", "thh-body thh-answer"), answer.text, thread && thread.id));
       if (withdrawn && withdrawn.text) {

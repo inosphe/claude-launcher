@@ -775,7 +775,7 @@ def test_t16_the_user_withdraws_an_ask_instead_of_answering_it(st):
     assert st.open_asks("s1") == 1
 
     with pytest.raises(S.Forbidden):
-        st.withdraw("s1", tid, ask["seq"], kind="cancel")          # the asking session waits
+        st.withdraw("s2", tid, ask["seq"], kind="cancel", text="x")  # another session is refused
     with pytest.raises(S.ThreadError):
         st.withdraw(S.USER, tid, ask["seq"], kind="maybe")         # a known kind only
     with pytest.raises(S.ThreadError):
@@ -811,6 +811,51 @@ def test_t16_the_user_withdraws_an_ask_instead_of_answering_it(st):
                          "gate": {"kind": "ask", "scope": "s1", "ask": "ask2-1", "state": "open"}})["message"]
     with pytest.raises(S.ThreadError):
         st.withdraw(S.USER, tid, gate["seq"])
+
+
+def test_t16b_the_asking_session_cancels_its_own_ask_with_a_reason(st):
+    """claunch-8aw16.14: the session that asked may call its ask off once the
+    question stopped mattering. It only cancels, always with the reason the
+    user reads in place of the question, and the record says it was the
+    agent. Answered asks, gate asks and other sessions stay refused."""
+    tid = st.open("s1", "s1", "ship it?")["thread"]["id"]
+    ask = st.post("s1", tid, "질문?", kind="ask",
+                  data={"type": "approve", "choices": [], "answer": None})["message"]
+    assert st.open_asks("s1") == 1
+
+    with pytest.raises(S.ThreadError):
+        st.withdraw("s1", tid, ask["seq"], kind="cancel")          # a reason is required
+    with pytest.raises(S.ThreadError):
+        st.withdraw("s1", tid, ask["seq"], kind="rediscuss", text="x")  # rediscuss is the user's
+    with pytest.raises(S.Forbidden):
+        st.withdraw("s2", tid, ask["seq"], kind="cancel", text="x")     # not s2's thread
+    st.invite("s1", tid, "s2")
+    with pytest.raises(S.Forbidden):
+        st.withdraw("s2", tid, ask["seq"], kind="cancel", text="x")     # a guest neither
+
+    out = st.withdraw("s1", tid, ask["seq"], kind="cancel", text="  다른 경로로 답을 얻음  ")
+    wd = out["data"]["withdrawal"]
+    assert (wd["kind"], wd["text"], wd["by"]) == ("cancel", "다른 경로로 답을 얻음", "agent")
+    assert wd["at"] and out["data"]["answer"] is None
+    assert st.open_asks("s1") == 0
+    with pytest.raises(S.Conflict):
+        st.answer(S.USER, tid, ask["seq"], decision="approve")     # withdrawn is not answerable
+
+    answered = st.post("s1", tid, "답한 질문", kind="ask",
+                       data={"type": "approve", "choices": [], "answer": None})["message"]
+    st.answer(S.USER, tid, answered["seq"], decision="approve")
+    with pytest.raises(S.Conflict):
+        st.withdraw("s1", tid, answered["seq"], kind="cancel", text="x")
+
+    gate = st.post("s1", tid, "gate?", kind="ask",
+                   data={"type": "approve", "choices": [], "answer": None,
+                         "gate": {"kind": "ask", "scope": "s1", "ask": "ask2-1", "state": "open"}})["message"]
+    with pytest.raises(S.ThreadError):
+        st.withdraw("s1", tid, gate["seq"], kind="cancel", text="x")
+
+    mine = st.post("s1", tid, "또 질문", kind="ask",
+                   data={"type": "approve", "choices": [], "answer": None})["message"]
+    assert st.withdraw(S.USER, tid, mine["seq"])["data"]["withdrawal"]["by"] == "user"
 
 
 def test_t12_the_stamp_moves_on_what_the_page_shows(st, monkeypatch):

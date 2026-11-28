@@ -2057,6 +2057,21 @@ const bubbleFire = (node, type = "click") => {
     assert.ok(wh.querySelector(".th-ask-withdrawn").text().includes("질문 취소"));
     P.unmount();
 
+    // The asking session's own cancel (claunch-8aw16.14): the card names the
+    // agent, shows its reason, and offers nothing to press.
+    withdrawal = {kind: "cancel", text: "다른 경로로 답을 얻음", at: "2026-11-01T00:00:03+00:00", by: "agent"};
+    wT.updated_at = "agent withdrew";
+    P.mount(wh, "s1", {api: wapi, storageKey: "wk-agent"});
+    await settle();
+    assert.ok(wh.querySelector(".th-ask-withdrawn").text().includes("에이전트 질문 취소"),
+              "an agent cancel names the agent");
+    assert.ok(!wh.querySelector(".th-ask-withdrawn").text().includes("사용자"),
+              "and does not say the user did it");
+    assert.ok(wh.text().includes("다른 경로로 답을 얻음"), "its reason shows on the card");
+    assert.ok(!wh.querySelector(".th-ask-cancel") && !wh.querySelector(".th-ask-btn"),
+              "an agent-withdrawn ask offers no buttons");
+    P.unmount();
+
     // A free-text answer has the same live empty/non-empty rule.
     withdrawal = null;
     askType = "text";

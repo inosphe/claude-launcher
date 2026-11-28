@@ -52,6 +52,23 @@ def test_calls_carry_the_session(monkeypatch):
     assert client.calls[-1] == ("POST", "/api/threads/th-1/close", {"session": "s7"})
 
 
+def test_thread_ask_withdraw_cancels_by_message_id_with_a_reason(monkeypatch):
+    """claunch-8aw16.14: the asking session calls its own ask off by the ask's
+    message id, always as a cancel carrying the reason."""
+    client = Client()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    assert "thread_ask_withdraw" in {t["name"] for t in mcp_server.TOOLS}
+    threads_mcp.call_tool("thread_ask_withdraw",
+                          {"thread_id": "th-1", "message": "m-1a2b3c4d", "reason": "다른 경로로 답을 얻음"})
+    assert client.calls[-1] == ("POST", "/api/threads/th-1/asks/m-1a2b3c4d/withdraw",
+                                {"session": "s7", "kind": "cancel", "text": "다른 경로로 답을 얻음"})
+    with pytest.raises(threads_mcp.ThreadMcpError, match="reason"):
+        threads_mcp.call_tool("thread_ask_withdraw", {"thread_id": "th-1", "message": "m-1a2b3c4d"})
+    with pytest.raises(threads_mcp.ThreadMcpError, match="message"):
+        threads_mcp.call_tool("thread_ask_withdraw", {"thread_id": "th-1", "message": "12", "reason": "x"})
+
+
 def test_needs_a_session_and_a_thread_id(monkeypatch):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     with pytest.raises(threads_mcp.ThreadMcpError, match="CLAUNCH_SESSION"):

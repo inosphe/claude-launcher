@@ -2333,7 +2333,7 @@ function ThreadsPaneModule(deps) {
   function entrySig(messages) {
     return messages.map((m) => {
       const d = m.data || {};
-      if (m.kind === "ask") return `${m.seq}:${(d.answer || {}).at || ""}:${(d.gate || {}).state || ""}:${(d.withdrawal || {}).kind || ""}:${(d.nudge || {}).stopped_at || ""}`;
+      if (m.kind === "ask") return `${m.seq}:${(d.answer || {}).at || ""}:${(d.gate || {}).state || ""}:${(d.withdrawal || {}).kind || ""}${(d.withdrawal || {}).by || ""}:${(d.nudge || {}).stopped_at || ""}`;
       if (d.fleet_proposal) return `${m.seq}:fp:${d.status || ""}`;
       if (d.reverted_at) return `${m.seq}:r:${d.reverted_at}`;
       const n = (d.resent_at || []).length;
@@ -2347,6 +2347,14 @@ function ThreadsPaneModule(deps) {
      in the card or in the run panel (`answer.at`), called the question off
      (`withdrawal`), or the run moved past it (`gate.state` is no longer
      "open", which the daemon annotates on every read -- claunch-1kd6q). */
+  /* The one-line label of a withdrawn ask, shared with #/threads
+     (threads-history.js): who called it off, and which way. The asking
+     session only cancels (claunch-8aw16.14). */
+  function withdrawnLabel(withdrawal) {
+    if (withdrawal && withdrawal.by === "agent") return "에이전트 질문 취소";
+    return `사용자 ${withdrawal && withdrawal.kind === "rediscuss" ? "재논의 요청" : "질문 취소"}`;
+  }
+
   function gateSettled(gate, answer, withdrawal) {
     if (answer && answer.at) return true;
     if (withdrawal) return true;
@@ -2456,12 +2464,13 @@ function ThreadsPaneModule(deps) {
       row.append(box);
       return row;
     }
-    /* The user called the ask off instead of answering (claunch-c6wtt): the
-       entry says which way, and the session was told so. No answer and no
-       buttons -- there is nothing left to press. */
+    /* The ask was called off instead of answered: by the user (claunch-c6wtt;
+       the entry says which way, and the session was told so) or by the
+       session that asked it (claunch-8aw16.14; `by` is "agent" and the text
+       is its reason). No answer and no buttons -- there is nothing left to
+       press. */
     if (withdrawal) {
-      const said = withdrawal.kind === "rediscuss" ? "재논의 요청" : "질문 취소";
-      box.append(node("small", "th-ask-withdrawn", `사용자 ${said}`));
+      box.append(node("small", "th-ask-withdrawn", withdrawnLabel(withdrawal)));
       if (withdrawal.text) box.append(bodyOf(withdrawal.text, t.id));
       row.append(box);
       return row;
@@ -3958,7 +3967,7 @@ function ThreadsPaneModule(deps) {
 
   return {mount, unmount, remotePath: (path, body, where) => { const was = remote; remote = where; try { return remotePath(path, body); } finally { remote = was; } }, refresh: () => host && load(), select, focus, compose, composeQuote: composeFrom, excerpt, unseen, speaker, guestTags, presetText, briefBody, allThreads, sendKey, newlineKey, pick, linkLabel, splitLinks, stamp,
           imageKind, imageFiles, imageSrc, fileSrc, sizeOf, lastLine, clampSideW, deliveryNotice, hasMention, fit, FOLD_KEY, SIDE_W_KEY,
-          GATE_FOLD_KEY, gateSettled, gateFoldedOnArrival, gateFoldSet, gateFoldRemember, askControls, embedCards};
+          GATE_FOLD_KEY, gateSettled, withdrawnLabel, gateFoldedOnArrival, gateFoldSet, gateFoldRemember, askControls, embedCards};
 }
 globalThis.ThreadsPane = ThreadsPaneModule();
 globalThis.ThreadsPane.create = (deps) => ThreadsPaneModule(deps);
