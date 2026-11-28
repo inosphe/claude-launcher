@@ -1130,9 +1130,16 @@ profiles:
   the bill: retries and rate limits count as the records show them, this
   gateway never reports cache writes, and the rates are whatever a person
   entered. A model with no row in the table is named (`· N 모델
-  미산정(<model>)`) rather than counted as free; with no table at all the
-  line stays as it was and the command prints where to fill one in.
-  `opengateway_price_fallback: false` puts the bare counts back.
+  미산정(<model>)`) rather than counted as free, and a second line says what
+  that leaves out of the estimate: the calls and tokens of each such model,
+  the daemon features that made them (`briefing`, `ctxsum`), and their share
+  of the bucket's tokens (`비용 미산정: briefing 902건 · 7.4M tokens ·
+  <model> · 전체 토큰의 0.4% — 단가가 없어 위 추정에 들어가지 않았다`). The
+  profile-usage page prints that line under the window and the stats page
+  keeps the count beside its cost cell, so a reader need not open a title to
+  learn the estimate is short. With no table at all the line stays as it was
+  and the command prints where to fill one in; `opengateway_price_fallback:
+  false` puts the bare counts back.
 - **A request can be attributed to a session: set `session_header`.** The
   gateway records the request headers it documents (`docs/gateway/headers`),
   including `x-opengateway-session-id`, and shows them with each request in

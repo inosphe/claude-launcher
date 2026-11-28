@@ -245,7 +245,11 @@ const names = (page) => page.$$eval("#stats-view .stats-row",
       llmSessions.join(" | "));
     const llmCosts = await page.$$eval("#stats-view .stats-llm-cost",
       (els) => els.map((e) => e.textContent));
-    assert.ok(llmCosts.includes("≈ $0.0052") && llmCosts.includes("—"), llmCosts.join(" | "));
+    assert.ok(llmCosts.includes("≈ $0.0052") && llmCosts.some((c) => c.startsWith("—")),
+      llmCosts.join(" | "));
+    // The tokens a row's models have no price row for are printed beside the
+    // figure, not only in the cell's title (claunch-8jcu5.1.1).
+    assert.ok(llmCosts.some((c) => c.includes("+800 unpriced")), llmCosts.join(" | "));
     const llmHeads = await page.$$eval("#stats-view .stats-llm-sub", (els) => els.map((e) => e.textContent));
     assert.ok(llmHeads.includes("By session (top 2 of 4,571)"), llmHeads.join(" | "));
     if (process.env.STATS_LLM_SHOT) {
