@@ -2581,6 +2581,96 @@ def test_an_untracked_file_that_is_not_the_lock_still_counts(repo):
     assert "uv-ae5a39a361c97824.lock" not in changed_paths_sorted
 
 
+# ---------------------------------- one listing instead of two commands (vkm3y)
+
+
+def test_changed_paths_asks_git_twice(repo, monkeypatch):
+    """The count the change is for: two processes, not four (claunch-vkm3y).
+
+    It was ``merge-base``, ``diff base...HEAD``, ``diff HEAD`` and ``ls-files
+    --others``. The three-dot diff computes the merge base itself, and one
+    porcelain listing carries both uncommitted questions.
+    """
+    real = changed_tests._git
+    calls = []
+
+    def counted(repo_path, *args, **kwargs):
+        calls.append(list(args))
+        return real(repo_path, *args, **kwargs)
+
+    monkeypatch.setattr(changed_tests, "_git", counted)
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+
+    changed_tests.changed_paths(repo, "master")
+
+    assert len(calls) == 2, calls
+    assert "diff" in calls[0] and calls[0][0] == "-c", calls[0]
+    assert "status" in calls[1], calls[1]
+
+
+def test_one_status_listing_carries_every_uncommitted_source(repo):
+    """Staged, unstaged, deleted and untracked -- and an ignored file stays out.
+
+    These are the four states the union had to see before the listing replaced
+    its two commands; the answer is asserted whole, so a source dropped in the
+    move fails here rather than in a selection nobody looked at.
+    """
+    _seed_on_base(repo, {".gitignore": "*.log\n"})
+    _write(repo, "src/pkg/staged.py")
+    _git(repo, "add", "src/pkg/staged.py")
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")          # unstaged edit
+    (repo / "tests/test_unrelated.py").unlink()          # unstaged deletion
+    _write(repo, "tests/pkg/test_new.py")                # untracked, nested
+    _write(repo, "debug.log")                            # ignored
+
+    assert changed_tests.changed_paths(repo, "master") == [
+        "src/pkg/mesh.py",
+        "src/pkg/staged.py",
+        "tests/pkg/test_new.py",
+        "tests/test_unrelated.py",
+    ]
+
+
+def test_an_untracked_directory_names_its_files_not_the_directory(repo):
+    """``--untracked-files=all``: status's default folds a new directory into
+    ``tests/pkg/``, which names no test module and would select nothing."""
+    _write(repo, "tests/pkg/test_new.py")
+    assert changed_tests.changed_paths(repo, "master") == ["tests/pkg/test_new.py"]
+
+
+def test_a_korean_filename_is_not_quoted_out_of_the_change_set(repo):
+    """``core.quotepath`` used to answer ``"src/pkg/\\355\\225\\234..."``.
+
+    A quoted string names no file, so such a change was dropped from every
+    selection without a word. Both halves of the function now ask git for raw
+    names (``-z`` for status, ``core.quotepath=false`` for the diff).
+    """
+    _write(repo, "src/pkg/한글모듈.py")
+    _write(repo, "tests/test_한글모듈.py")
+
+    paths = changed_tests.changed_paths(repo, "master")
+
+    assert "src/pkg/한글모듈.py" in paths
+    assert "tests/test_한글모듈.py" in paths
+    assert not [p for p in paths if p.startswith('"')], paths
+
+
+def test_a_rename_reports_both_of_its_names(repo):
+    """The old path is gone and the new one is here; both are true.
+
+    ``diff --name-only HEAD`` printed the destination alone when git's rename
+    detection fired, and both names when an edit stopped it from firing. The
+    listing disables rename pairing (``--no-renames``) so the answer does not
+    depend on similarity scoring, and the wider answer is the safe side: a
+    renamed-away module still gets its tests selected through its old path.
+    """
+    _git(repo, "mv", "src/pkg/mesh.py", "src/pkg/warp.py")
+    assert changed_tests.changed_paths(repo, "master") == [
+        "src/pkg/mesh.py",
+        "src/pkg/warp.py",
+    ]
+
+
 # ------------------------------------------------ the base a worker is on (eghh)
 
 
