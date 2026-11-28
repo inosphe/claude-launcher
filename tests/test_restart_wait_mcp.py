@@ -112,6 +112,25 @@ def test_the_description_says_it_does_not_restart_anything():
     assert "only waits" in text and "starts neither" in text
 
 
+def test_daemon_mode_alone_is_not_a_call_the_restart_would_end(monkeypatch, daemon, progress):
+    """The HTTP early return needs the call scope, not just daemon mode.
+
+    ``request_context.mode()`` is process-wide, and a test that boots
+    ``daemon.__main__.main`` in-process leaves it ``daemon`` for everything
+    that follows on the same worker. Only a call the MCP endpoint serves is
+    inside ``request_context.call_scope``, and only that call ends with the
+    daemon; a direct call in a daemon-mode process still registers and waits
+    (claunch-trh9f.16.2 -- this is the sweep's eleven failures).
+    """
+    from claude_launcher import request_context
+
+    monkeypatch.setattr(request_context, "_mode", request_context.DAEMON)
+    daemon.script += [(40, None), (55, _health("boot-b"))]
+    got = tool.call_tool("await_daemon_restart", {})
+    assert daemon.registered == [("s9", None)]
+    assert got["restarted"] is True and got["boot_id"] == "boot-b"
+
+
 # -- it returns when a different daemon answers --------------------------------------------
 
 def test_a_restart_is_returned_as_the_result(daemon, progress):

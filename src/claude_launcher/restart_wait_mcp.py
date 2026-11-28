@@ -184,10 +184,16 @@ def call_tool(name: str, args: dict) -> dict:
         raise RestartWaitMcpError(f"unknown tool {name!r}")
     asked = _timeout(args)
     session = _session()
-    if request_context.mode() == request_context.DAEMON:
+    if request_context.mode() == request_context.DAEMON and request_context.in_call_scope():
         # On the HTTP transport (claunch-2tt2r.2) this call runs inside the
         # daemon it would wait out: the restart ends the call with the daemon,
         # so say so now instead of registering a wait nothing can finish.
+        # The call scope is what says the daemon is running *this* call -- the
+        # MCP endpoint enters it around every call it serves
+        # (daemon/mcp_endpoint.execute). Daemon mode alone is a property of the
+        # process, and one it keeps: a test that boots ``daemon.__main__.main``
+        # in-process leaves it set (claunch-trh9f.16.2), and any other caller in
+        # that process is not a call the restart would end.
         return {
             "restarted": False,
             "supported": False,
