@@ -1458,6 +1458,19 @@ def _positional_slots(
     return slots
 
 
+#: The refusal for a ``comments add`` positional that begins with ``--``. It
+#: has to carry the way out: the callers who hit this believed the call
+#: succeeded (the text was stored as a flag and its value), so the first
+#: refusal they see is the first explanation they get. Both spellings that
+#: work are named -- the text after a ``--`` separator, or ``-f <file>``.
+_LONG_OPTION_REFUSAL = (
+    "comments add: {name} is not an option bd has, and reading it as text "
+    "would store the flag and its value AS the comment. If it is the text you "
+    "meant, put it after '--' (claunch beads comments add <id> -- \"{name} "
+    "...\") or pass it with -f <file>."
+)
+
+
 def flag_text_positionals(args: List[str]) -> List[str]:
     """``args`` with positional free text moved onto the flag ``br`` offers.
 
@@ -1484,6 +1497,17 @@ def flag_text_positionals(args: List[str]) -> List[str]:
     That is the deliberate fallback for an option this module's tables do
     not know: an unknown option lands in a slot, the shape stops matching,
     and nothing is rewritten.
+
+    **A ``comments add`` text slot that begins with ``--`` is refused, not
+    moved** (:data:`_LONG_OPTION_REFUSAL`). Moving it is what stores it: the
+    destination for this subcommand is ``-- <text>``, so the moved call looks
+    exactly like a comment whose body is a flag and its value, and bd stores
+    it (claunch-dwstn). The tables above cannot prevent this -- a misspelled
+    name is in no table by definition -- and no body on the board this was
+    measured against begins with ``--`` (71 do, and every one is a flag name;
+    the ordinary dash-leading body is ``- branch: x``, one dash). ``create``
+    is untouched: its destination is ``--title=``, where a ``--``-leading
+    title is a plain value.
 
     Text in several positionals is joined with one space, which is what
     ``br`` itself does with them (``comments add <id> "alpha" "beta"``
@@ -1531,6 +1555,23 @@ def flag_text_positionals(args: List[str]) -> List[str]:
         return args
     if text_slots != list(range(text_slots[0], text_slots[-1] + 1)):
         return args
+    if id_first:
+        # ``comments add`` only: a text slot beginning with ``--`` is the
+        # shape of an option this module does not know, and moving it would
+        # STORE it -- bd reads ``comments add <id> -- --body-file x`` as one
+        # comment whose text is ``--body-file x`` (measured). The board this
+        # was written against carries 71 comments with that shape and every
+        # one of them is a flag name -- 42 ``--body``, 14 ``--body-file``, 14
+        # ``--text``, 1 ``--text-file`` -- with no legitimate body among them;
+        # refusing costs no real body here and turns a silent loss into a
+        # refusal that names the two spellings that work (claunch-dwstn).
+        #
+        # ``create`` is left alone: its destination is ``--title=``, where a
+        # ``--``-leading title is a plain value and bd stores it.
+        long_options = [rest[i] for i in text_slots if rest[i].startswith("--")]
+        if long_options:
+            raise BeadsError(_LONG_OPTION_REFUSAL.format(
+                name=long_options[0].split("=", 1)[0]))
 
     joined = " ".join(rest[i] for i in text_slots)
     before = rest[: text_slots[0]]
