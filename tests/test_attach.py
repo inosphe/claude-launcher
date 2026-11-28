@@ -325,9 +325,33 @@ def test_attach_prints_codepage_note_after_detach(monkeypatch, capsys):
 
 def test_attach_bridge_roundtrip_and_detach(home, tmp_path, monkeypatch):
     """Typed bytes reach the PTY, output streams back, Ctrl+] detaches — and
-    the session must survive the detach (that is the point of attach)."""
+    the session must survive the detach (that is the point of attach).
+
+    The keystroke after the detach goes through ``send_keys``, which waits for
+    the keyboard to fall quiet first. How long that wait is comes from
+    ``TYPING_GUARD`` -- ``await_keyboard_quiet`` loops until ``keyboard_busy()``
+    turns false, and that turns false once the last input is ``TYPING_GUARD``
+    seconds old (its own ``timeout`` is the caller's cap, not the length) --
+    so the guard is what is shortened here, and a spy pins that the wait really
+    happened (claunch-cc1j6).
+    """
     _register_py_harness()
     from aiohttp.test_utils import TestClient, TestServer
+    from claude_launcher.daemon import session as session_mod
+
+    guard = 0.2
+    monkeypatch.setattr(session_mod, "TYPING_GUARD", guard)
+    waits = []
+    original_quiet = session_mod.Session.await_keyboard_quiet
+
+    async def spy_quiet(self, **kwargs):
+        started = time.monotonic()
+        try:
+            return await original_quiet(self, **kwargs)
+        finally:
+            waits.append((kwargs, time.monotonic() - started))
+
+    monkeypatch.setattr(session_mod.Session, "await_keyboard_quiet", spy_quiet)
 
     chunks = []
     ready = threading.Event()
@@ -380,7 +404,21 @@ def test_attach_bridge_roundtrip_and_detach(home, tmp_path, monkeypatch):
 
             # detach must leave the session running and responsive
             assert not session.exited
+            # A keystroke was forwarded at this terminal a moment ago (the
+            # attach path notes every one), which is the state send_keys holds
+            # for. Note one again so the hold is certain instead of hinging on
+            # how long the echo and the detach took; no ``data``, so this sets
+            # the recency only and opens no draft.
+            session.note_human_input(at_terminal=True)
             await session.send_keys(["again", "Enter"])
+            assert [kw.get("terminal_only") for kw, _ in waits] == [True], waits
+            # A loop that only sleeps while keyboard_busy() is true returns in
+            # at least one guard; shorter means the wait was skipped. The upper
+            # bound only says the guard was the shortened one, so it is drawn
+            # well below the production value (5.0) rather than tightly around
+            # this one: a loaded host stretches each 0.2 s poll.
+            assert guard - 0.05 <= waits[0][1] < 3.0, waits
+            assert session.keyboard_busy(terminal_only=True) is False
             await _wait_screen(session, "echo:again")
         finally:
             await mgr.shutdown_all()
