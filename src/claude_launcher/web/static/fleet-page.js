@@ -1484,7 +1484,8 @@ globalThis.FleetPage = (() => {
      whose title names the scope -- the questions put to the user. */
   function scopeNote(r) {
     const threads = r.threads || [];
-    if (!(r.held && r.hold_reason) && !threads.length) return null;
+    const clerk = r.clerk && r.clerk.text ? r.clerk : null;
+    if (!(r.held && r.hold_reason) && !threads.length && !clerk) return null;
     const tr = node("tr", "fl-scope-note");
     tr.setAttribute("aria-label", `범위 ${r.id} 보류와 스레드`);
     const td = node("td");
@@ -1492,6 +1493,11 @@ globalThis.FleetPage = (() => {
     if (r.held && r.hold_reason) {
       const p = node("p", "fl-hold-reason", `보류 사유: ${r.hold_reason}`);
       if (r.hold_by) p.appendChild(node("span", "fl-muted", ` — ${r.hold_by}`));
+      td.appendChild(p);
+    }
+    if (clerk) {
+      const p = node("p", "fl-hold-reason fl-clerk-wait", `서기: ${clerk.text}`);
+      if (clerk.unlock) p.appendChild(node("span", "fl-muted", ` — 해제: ${clerk.unlock}`));
       td.appendChild(p);
     }
     for (const th of threads) {
@@ -1662,6 +1668,16 @@ globalThis.FleetPage = (() => {
     fact("반영 방식", `${step.landing_mode} — ${step.effect}`);
     box.appendChild(facts);
     if (step.heads_error) box.appendChild(node("p", "wt-error", `HEAD 를 읽지 못했다: ${step.heads_error}`));
+    const ck = step.clerk || {};
+    if ((ck.scopes || []).length) {
+      const ul = node("ul", "fl-hs-items fl-clerk");
+      ul.appendChild(node("li", "fl-muted", `서기 확인 기록 (판 r${ck.plan_revision})`));
+      for (const row of ck.scopes) ul.appendChild(node("li", null, `${row.frame}: ${row.text}`));
+      box.appendChild(ul);
+    } else if (ck.state && ck.state !== "ok") {
+      box.appendChild(node("p", "wt-error",
+        `서기 확인 기록을 읽지 못했다(${ck.state}) — 기록 없이 승인하게 된다.`));
+    }
     if ((step.items || []).length) {
       const ul = node("ul", "fl-hs-items");
       for (const it of step.items) ul.appendChild(node("li", null, it));

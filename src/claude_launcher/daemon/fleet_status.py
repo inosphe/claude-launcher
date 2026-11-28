@@ -344,6 +344,36 @@ def _blocker(got: dict, ws: str, public: str, rows: List[dict], step: Optional[d
                     "message": f"{word}: {', '.join(r['id'] for r in hit)}",
                     "count": len(hit),
                     "link": str(first.get("decision_url") or "") if code == "scope_decision" else ""}
+    # The clerk's records (claunch-bf53p): a scope waiting on them is a wait
+    # with a named unlocker, so it is its own blocker rather than a silent
+    # ready scope. A wait left open a day, or a clerk that is stopped or
+    # absent, is the person's to clear; otherwise the clerk's next record
+    # clears it.
+    waiting = [r for r in rows if (r.get("clerk") or {}).get("wait")]
+    if waiting:
+        stale = any((r.get("clerk") or {}).get("stale_wait") for r in waiting)
+        # A clerk that is stopped or gone cannot record again on its own: the
+        # wait is the person's to clear even before it has been a day.
+        down = any(str((r.get("clerk") or {}).get("clerk_state") or "") in ("stopped", "absent")
+                   for r in waiting)
+        turn = "human" if (stale or down) else "agent"
+        word = "서기 확인 대기"
+        if stale:
+            word += " — 하루 넘게 재확인 없음"
+        elif down:
+            word += " — 서기가 멈춰 있거나 세대가 없다"
+        return {"stage": "landing", "code": "clerk_wait", "turn": turn,
+                "who": "사람" if turn == "human" else "에이전트",
+                "message": f"{word}: " + ", ".join(
+                    f"{r['id']}({(r.get('clerk') or {}).get('kind') or '?'})" for r in waiting),
+                "count": len(waiting), "link": ""}
+    unchecked = [r for r in rows if (r.get("clerk") or {}).get("unchecked")]
+    if unchecked:
+        return {"stage": "landing", "code": "clerk_unchecked", "turn": "human",
+                "who": "사람",
+                "message": "서기 확인 없이 배정됨(GDS6 UNREACHABLE): "
+                           + ", ".join(r["id"] for r in unchecked),
+                "count": len(unchecked), "link": ""}
     if step is None or step.get("error"):
         return None
     st = str(step.get("state") or "")
@@ -429,6 +459,13 @@ def card_text(step: dict) -> str:
     ]
     if step.get("items"):
         lines += ["", "확인 항목:"] + [f"- {it}" for it in step["items"]]
+    ck = step.get("clerk") or {}
+    if ck.get("scopes"):
+        lines += ["", "서기 확인 기록:"]
+        lines += [f"- {row['frame']}: {row['text']}" for row in ck["scopes"]]
+    elif ck and str(ck.get("state") or "") != "ok":
+        lines += ["", f"서기 확인 기록을 읽지 못했다({ck.get('state') or 'unknown'}) — "
+                      "기록 없이 승인하게 된다."]
     lines += ["", f"{milestone.APPROVE_WHERE}: 실행 기록 `{step.get('launch')}` 의 현황 "
                   "(#/fleet 현황 탭 또는 스케줄러 세션의 Fleet 창). 승인은 위 두 HEAD 에 묶인다."]
     return "\n".join(lines)

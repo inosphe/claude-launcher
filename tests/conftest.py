@@ -639,6 +639,27 @@ def no_installed_gate_registry(monkeypatch):
     monkeypatch.setattr("claude_launcher.daemon.gate_registry._ACTIVE", None)
 
 
+@pytest.fixture(autouse=True)
+def no_planner_for_the_milestone_clerk(monkeypatch):
+    """The milestone clerk read is not put on the network by tests.
+
+    ``milestone.state``/``assign``/``scope_rows`` read the gds6 clerk's check
+    records (claunch-bf53p), one GET pair with a 3 s timeout each. A test whose
+    fake epic names an address nothing listens on would wait that timeout on
+    every step, and a machine that does answer would change the answer per
+    test. So the read answers ``unset`` (no planner) here; tests of the read
+    itself (``tests/test_milestone_clerk.py``) replace ``_read_clerk`` with
+    their own answers after this fixture, which wins.
+    """
+    from claude_launcher import milestone, planner_http
+    monkeypatch.setattr(milestone, "_read_clerk", lambda planner: {
+        "results": {"state": "unset", "error": "test: not read", "body": None},
+        "session": {"state": "unset", "error": "test: not read", "body": None}})
+    planner_http.clerk_reset()
+    yield
+    planner_http.clerk_reset()
+
+
 def _is_shared_server_init(argv) -> bool:
     """A creating ``bd init --shared-server`` aimed at the machine's server.
 

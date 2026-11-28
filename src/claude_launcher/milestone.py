@@ -51,12 +51,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
 from typing import Dict, List, Optional
 
-from . import commit_ref, workspec, workspec_import
+from . import commit_ref, planner_http, workspec, workspec_import
 
 #: A scope whose design waits on a question only a person answers.
 LABEL_DECISION = "decision-wait"
@@ -322,18 +323,240 @@ def is_scope(row: dict) -> bool:
     return row.get("issue_type") == "task" and LABEL_HUMAN not in _labels(row)
 
 
-def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
+# --------------------------------------------------------------------------- #
+# the milestone clerk's check records (claunch-bf53p / gds6-o6zf.4)
+# --------------------------------------------------------------------------- #
+#
+# The clerk session reads a scope's design against the milestone and records a
+# verdict per scope in the gds6 DB (CONTRACT clerk-check-results v2). The
+# scheduler never talks to the clerk: it reads those records over one GET and
+# gates assignment on them. Every kind but ``pass`` holds assignment; a server
+# it cannot reach is GDS6 UNREACHABLE and holds nothing (it is not a scope
+# failure, and one outage must not stop every milestone).
+
+CLERK_PASS = "pass"
+#: Flags opened after the record: the record still says pass, the live count
+#: does not (state is built from the last record only).
+CLERK_OPEN_FLAGS_NOW = "open_flags_now"
+#: The recorded verdict itself was reject.
+CLERK_REJECTED = "rejected"
+#: Checked, and some lines were held (artifact or ledger empty): waiting alone
+#: does not clear it, so the card names the lines.
+CLERK_HELD = "held"
+#: ``check_pending`` with no record at all -- a different card from a hold.
+CLERK_NEVER_CHECKED = "never_checked"
+#: The record does not cover the plan revision or the design there now.
+CLERK_STALE = "stale"
+#: The kinds that hold assignment, in the order the card reads them.
+CLERK_WAITS = (CLERK_OPEN_FLAGS_NOW, CLERK_REJECTED, CLERK_HELD,
+               CLERK_NEVER_CHECKED, CLERK_STALE)
+#: Seconds after which an open-flag wait with no newer record is raised to the
+#: person (READER RULES addendum 3: a silently parked block is the failure).
+CLERK_STALE_WAIT = 24 * 3600.0
+#: The comment :func:`assign` leaves when it assigns a scope while the records
+#: could not be read; the Fleet card says so from it.
+CLERK_UNCHECKED = "CLERK UNCHECKED"
+#: How the clerk session's state reads on a card, with what clears it.
+CLERK_STATE_WORDS = {"active": "동작 중", "held": "held(쉼)",
+                     "stopped": "stopped(사람이 멈춤)", "absent": "absent(세대 없음)",
+                     "unknown": "상태 알 수 없음"}
+CLERK_STATE_NEXT = {"active": "서기가 스스로 다시 확인한다", "held": "깨우면 다음 확인을 한다",
+                    "stopped": "사람이 마일스톤 화면에서 시작한다",
+                    "absent": "사람이 다음 세대를 시작한다",
+                    "unknown": "서기 상태를 읽지 못했다 — 사람이 확인한다"}
+
+
+def _clerk_session(answer: dict) -> dict:
+    """``{generation, state, session, error}`` from ``GET /api/clerk/session``.
+    ``state``: active, held (the daemon holds it), stopped (a person stopped
+    it), absent (no row, or the row's session is not running) or unknown (the
+    answer itself could not be read)."""
+    if str(answer.get("state") or "") != "ok":
+        return {"generation": 0, "state": "unknown", "session": "",
+                "error": str(answer.get("error") or "")}
+    body = answer.get("body") or {}
+    row = body.get("row") if isinstance(body.get("row"), dict) else None
+    live = body.get("live") if isinstance(body.get("live"), dict) else None
+    if row is None:
+        state = "absent"
+    elif live and live.get("held"):
+        state = "held"
+    elif str(row.get("state") or "") == "stopped" or (live and live.get("paused")):
+        state = "stopped"
+    elif live is None:
+        state = "absent"
+    else:
+        state = "active"
+    try:
+        generation = int((row or {}).get("generation") or 0)
+    except (TypeError, ValueError):
+        generation = 0
+    return {"generation": generation, "state": state,
+            "session": str((row or {}).get("session") or ""),
+            "error": str(body.get("error") or "") if state == "absent" and live is None else ""}
+
+
+def _read_clerk(planner: dict) -> dict:
+    """Both reads of this milestone's clerk: the records and the session."""
+    return {"results": planner_http.clerk_check_results(planner),
+            "session": planner_http.clerk_session(planner)}
+
+
+def _clerk_kind(row: dict, plan_revision: int) -> str:
+    """The kind one record leaves a scope in, first match wins: never checked,
+    then stale (the plan revision or the design moved), then the live flag
+    count, then the recorded verdict."""
+    if row.get("checked_at") is None or row.get("plan_revision") is None:
+        return CLERK_NEVER_CHECKED
+    try:
+        recorded = int(row.get("plan_revision"))
+    except (TypeError, ValueError):
+        return CLERK_NEVER_CHECKED
+    if recorded != int(plan_revision):
+        return CLERK_STALE
+    if str(row.get("design_ref") or "") != str(row.get("current_design_ref") or ""):
+        return CLERK_STALE
+    if int(row.get("open_flags_now") or 0) > 0:
+        return CLERK_OPEN_FLAGS_NOW
+    state = str(row.get("state") or "")
+    if state == "open_flags":
+        return CLERK_REJECTED
+    if state == "check_pending":
+        return CLERK_HELD
+    return CLERK_PASS
+
+
+def _clerk_item(kind: str, row: dict, plan_revision: int, clerk: dict,
+                *, now: float) -> dict:
+    """One scope's card line: what the record says, what clears it, and who
+    that is."""
+    flags = int(row.get("open_flags") or 0)
+    flags_now = int(row.get("open_flags_now") or 0)
+    fail_lines = [str(x) for x in (row.get("fail_lines") or [])]
+    held_lines = [str(x) for x in (row.get("held_lines") or [])]
+    recorded = row.get("plan_revision")
+    stale_wait = False
+    if kind == CLERK_NEVER_CHECKED:
+        text = "서기 검사 전 — 아직 한 번도 확인하지 않았다"
+        unlock = "서기의 첫 확인 기록"
+    elif kind == CLERK_STALE:
+        text = (f"확인 낡음 — 기록 판 r{recorded}/현재 r{plan_revision} · 설계 "
+                f"{row.get('design_ref') or '없음'}/{row.get('current_design_ref') or '없음'}")
+        unlock = "현재 판·설계로 서기가 다시 기록"
+    elif kind == CLERK_OPEN_FLAGS_NOW:
+        text = f"서기 재확인 대기 — 열린 짚기 {flags_now}건(기록 시점 {flags}건)"
+        unlock = "서기가 다시 확인해 새 기록을 남겨야 풀린다"
+        stamp = _when(row.get("checked_at"))
+        if stamp is not None and now - stamp >= CLERK_STALE_WAIT:
+            stale_wait = True
+            text += " · 24시간 넘게 재확인 없음 — 사람: 서기를 깨우거나 다음 세대를 시작"
+    elif kind == CLERK_REJECTED:
+        text = "서기 확인 거절 — 실패 줄: " + (", ".join(fail_lines) or "-")
+        unlock = "실패 줄을 고친 뒤 서기가 다시 기록"
+    elif kind == CLERK_HELD:
+        text = "서기 검사 보류 — 보류 줄: " + (", ".join(held_lines) or "-")
+        unlock = "보류 줄이 채워진 뒤 서기가 다시 기록(기다림만으로는 안 풀린다)"
+    else:
+        text = f"서기 통과 (판 r{plan_revision})"
+        unlock = ""
+    session = clerk if isinstance(clerk, dict) else {}
+    if kind != CLERK_PASS:
+        who = CLERK_STATE_WORDS.get(str(session.get("state") or ""), str(session.get("state") or ""))
+        gen = f"g{session['generation']}" if session.get("generation") else "세대 기록 없음"
+        nxt = CLERK_STATE_NEXT.get(str(session.get("state") or ""), "")
+        text += f" · 해제 주체: 서기 {gen}, 상태 {who}" + (f" — {nxt}" if nxt else "")
+    return {"kind": kind, "wait": kind in CLERK_WAITS, "text": text, "unlock": unlock,
+            "fail_lines": fail_lines, "held_lines": held_lines,
+            "checked_at": row.get("checked_at") or "",
+            "open_flags": flags, "open_flags_now": flags_now,
+            "recorded_revision": recorded, "current_revision": int(plan_revision),
+            "design_ref": row.get("design_ref") or "",
+            "current_design_ref": row.get("current_design_ref") or "",
+            "clerk_state": str(session.get("state") or ""),
+            "stale_wait": stale_wait}
+
+
+def clerk_checks(board, name: str, *, read=None, now: Optional[float] = None) -> dict:
+    """The clerk's check records of milestone ``name``, one item per scope.
+
+    ``{state, error, plan_revision, clerk, scopes, counts}``: ``state`` is
+    ``ok`` or the read's failure (``unreachable`` -- GDS6 UNREACHABLE, not a
+    scope failure --, ``auth``, ``refused``, ``unset``); ``scopes`` maps a
+    frame id to :func:`_clerk_item`'s dict. ``read(planner)`` replaces
+    :func:`_read_clerk` in tests."""
+    try:
+        epic = find_epic(board, name)
+        planner = planner_of(board, epic["id"])
+    except MilestoneError as exc:
+        # A milestone whose epic records no planner block (a hand-made epic,
+        # a direct-only run) has no clerk records and nothing to gate on.
+        return {"state": "unset", "error": str(exc), "plan_revision": 0,
+                "clerk": {"generation": 0, "state": "unknown",
+                          "session": "", "error": ""},
+                "scopes": {}, "counts": {}}
+    if str(planner.get("kind") or "") != "gds6" or not planner.get("server"):
+        return {"state": "unset", "error": "planner 가 gds6 이 아니거나 server 가 없다",
+                "plan_revision": 0, "clerk": {"generation": 0, "state": "unknown",
+                                              "session": "", "error": ""},
+                "scopes": {}, "counts": {}}
+    got = (read or _read_clerk)(planner)
+    results = got.get("results") or {}
+    out: dict = {"state": str(results.get("state") or ""),
+                 "error": str(results.get("error") or ""), "plan_revision": 0,
+                 "clerk": _clerk_session(got.get("session") or {}),
+                 "scopes": {}, "counts": {}}
+    if out["state"] != "ok":
+        return out
+    body = results.get("body") or {}
+    try:
+        plan_revision = int(body.get("plan_revision") or 0)
+    except (TypeError, ValueError):
+        plan_revision = 0
+    out["plan_revision"] = plan_revision
+    clock = (now if now is not None else time.time())
+    for row in body.get("scopes") or []:
+        if not isinstance(row, dict):
+            continue
+        frame = str(row.get("frame_id") or row.get("subject_id") or "")
+        if not frame:
+            continue
+        item = _clerk_item(_clerk_kind(row, plan_revision), row, plan_revision,
+                           out["clerk"], now=clock)
+        out["scopes"][frame] = item
+        out["counts"][item["kind"]] = out["counts"].get(item["kind"], 0) + 1
+    return out
+
+
+def _frame_of(row: dict, name: str) -> str:
+    """The planner frame a scope was imported from (``spec:<name>:<frame>``);
+    ``""`` for a scope made from a request with no frame."""
+    ref = str(row.get("external_ref") or "")
+    prefix = f"spec:{name}:"
+    return ref[len(prefix):] if ref.startswith(prefix) else ""
+
+
+def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
+          clerk: Optional[dict] = None) -> dict:
     """Where the milestone stands and what the scheduler does next.
 
     ``next`` is ``assign`` (a ready scope and room under ``concurrency``),
-    ``wait`` (scopes remain open: active, deferred, decision-wait, blocked or
-    ready without room), ``confirm`` (every scope closed, the human check
-    open) or ``done``. Decision-wait and deferred scopes take no room: the
-    other scopes proceed past them. A held scope (``held``) is never ready:
-    an unassigned one waits in ``blocked`` until the hold is released.
+    ``wait`` (scopes remain open: active, deferred, decision-wait, blocked,
+    clerk-wait or ready without room), ``confirm`` (every scope closed, the
+    human check open) or ``done``. Decision-wait and deferred scopes take no
+    room: the other scopes proceed past them. A held scope (``held``) is never
+    ready: an unassigned one waits in ``blocked`` until the hold is released.
     ``direct`` lists the scopes made from a request with no planner frame
     (:data:`LABEL_DIRECT`), whatever their state, so a person can tell them
-    from the imported ones."""
+    from the imported ones.
+
+    ``clerk_wait`` holds the ready scopes whose clerk record is not a pass at
+    the plan revision and design there now (:func:`clerk_checks`); they leave
+    ``ready`` so the gate is this one place. ``clerk`` carries the read's
+    state, the clerk session (generation, held/stopped/absent) and one line
+    per waiting scope. When the records cannot be read (GDS6 UNREACHABLE) the
+    gate opens: nothing moves to ``clerk_wait`` and :func:`assign` records
+    the assignment as unchecked. ``clerk`` may be passed in (one read per
+    pass; :func:`clerk_checks` answers)."""
     epic = find_epic(board, name)
     kids = children(board, name, epic["id"])
     scopes = [r for r in kids if is_scope(r)]
@@ -342,7 +565,7 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
     order = [r.get("id") for r in board.ready(epic["id"])]
     out: Dict[str, List[str]] = {k: [] for k in (
         "closed", "deferred", "decision", "reconcile", "held", "active", "ready",
-        "blocked", "direct")}
+        "blocked", "direct", "clerk_wait")}
     for r in scopes:
         sid, status = r["id"], r.get("status")
         if is_direct(r):
@@ -363,6 +586,22 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
             out["ready"].append(sid)
         else:
             out["blocked"].append(sid)
+    out["ready"].sort(key=order.index)
+    # The clerk's records gate assignment (claunch-bf53p): a ready scope whose
+    # record is not a pass at the plan revision and design there now leaves
+    # ``ready`` for ``clerk_wait``. A read that failed holds nothing.
+    ck = clerk if clerk is not None else clerk_checks(board, name)
+    items: Dict[str, dict] = {}
+    if str(ck.get("state") or "") == "ok":
+        by_frame = {_frame_of(r, name): r["id"] for r in scopes if _frame_of(r, name)}
+        for sid in list(out["ready"]):
+            frame = next((f for f, i in by_frame.items() if i == sid), "")
+            item = (ck.get("scopes") or {}).get(frame) if frame else None
+            if isinstance(item, dict) and item.get("wait"):
+                items[sid] = item
+        if items:
+            out["clerk_wait"] = [sid for sid in out["ready"] if sid in items]
+            out["ready"] = [sid for sid in out["ready"] if sid not in items]
     check = checks[0] if checks else None
     open_scopes = len(scopes) - len(out["closed"])
     if out["ready"] and len(out["active"]) < max(1, concurrency):
@@ -373,7 +612,6 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
         nxt = "confirm"
     else:
         nxt = "done"
-    out["ready"].sort(key=order.index)
     # Who holds what (claunch-n5fvj): every open scope with an assignee,
     # under that worker, in the scopes' board order. Decision-wait and held
     # scopes stay under their worker -- they take no room, but the worker is
@@ -386,26 +624,39 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY) -> dict:
     # scope waits on a decision or a hold, no worker holds one and none is
     # ready or reconciling. A deferred or blocked scope can come free without
     # a person (an outside issue closes), so it keeps the scheduler's timer.
+    # A clerk wait keeps the timer too: the clerk records again on its own
+    # (the card names the person's move when it cannot).
     waiting_on_person = set(out["decision"]) | set(out["held"])
     open_ids = [r["id"] for r in scopes if r.get("status") != "closed"]
     parked = (nxt == "wait" and bool(open_ids) and not out["active"]
               and not out["ready"] and not out["reconcile"]
               and all(i in waiting_on_person for i in open_ids))
+    clerk_out = {"state": str(ck.get("state") or ""), "error": str(ck.get("error") or ""),
+                 "plan_revision": int(ck.get("plan_revision") or 0),
+                 "session": ck.get("clerk") or {},
+                 "unread": str(ck.get("state") or "") in ("unreachable", "auth", "refused"),
+                 "kinds": {sid: it["kind"] for sid, it in items.items()},
+                 "text": {sid: it["text"] for sid, it in items.items()},
+                 "counts": ck.get("counts") or {}}
     return {"spec": name, "epic": epic["id"], "next": nxt,
             "check": check["id"] if check else None,
             "check_status": check.get("status") if check else None,
             "scopes": len(scopes), "concurrency": max(1, concurrency),
-            "assignments": assignments, "parked": parked,
-            "digest": state_digest(nxt, out, assignments), **out}
+            "assignments": assignments, "parked": parked, "clerk": clerk_out,
+            "digest": state_digest(nxt, out, assignments,
+                                   extra={"clerk": {s: i["kind"] for s, i in items.items()}}),
+            **out}
 
 
 def state_digest(nxt: str, groups: Dict[str, List[str]],
-                 assignments: Dict[str, List[str]]) -> str:
+                 assignments: Dict[str, List[str]],
+                 extra: Optional[dict] = None) -> str:
     """A short hash of where the milestone stands: ``next``, every scope's
     group and who holds what. Equal digests mean a scheduler pass changed
     nothing it can see, and its wait may grow (wait.backoff, claunch-2ybw3.3)."""
     body = json.dumps({"next": nxt, "groups": {k: sorted(v) for k, v in groups.items()},
-                       "assignments": {k: sorted(v) for k, v in assignments.items()}},
+                       "assignments": {k: sorted(v) for k, v in assignments.items()},
+                       "extra": extra or {}},
                       sort_keys=True)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
 
@@ -420,7 +671,7 @@ _BASE_BRANCH = re.compile(r"브랜치\s+(\S+)")
 _SHA = re.compile(r"\b[0-9a-f]{7,40}\b")
 
 
-def scope_rows(board, name: str) -> List[dict]:
+def scope_rows(board, name: str, clerk: Optional[dict] = None) -> List[dict]:
     """One row per scope of milestone ``name`` for the Fleet status panel,
     in the board's priority order: what state it is in, who holds it and
     what the board says of its design and its result.
@@ -438,7 +689,13 @@ def scope_rows(board, name: str) -> List[dict]:
     WAIT`` while the label is on; ``hold_reason``/``hold_by`` from the
     newest ``HOLD: <reason> (by <who>)`` while the label is on, as written
     (what the scheduler asked the user); ``host`` from the newest assignment's
-    ``@ <host>`` (empty: the scheduler's machine). Reads only."""
+    ``@ <host>`` (empty: the scheduler's machine). ``clerk`` is the clerk's
+    record line of the scope (:func:`clerk_checks`): ``{kind, text, wait,
+    stale_wait, unchecked}`` -- why it waits, what clears it and who that is;
+    a scope assigned while the records could not be read says so from its
+    ``CLERK UNCHECKED`` comment. Reads only (the clerk read is one cached GET
+    pair unless ``clerk`` is passed in)."""
+    ck = clerk if clerk is not None else clerk_checks(board, name)
     epic = find_epic(board, name)
     scopes = sorted((r for r in children(board, name, epic["id"]) if is_scope(r)),
                     key=lambda r: (r.get("priority") if isinstance(r.get("priority"), int)
@@ -509,8 +766,33 @@ def scope_rows(board, name: str) -> List[dict]:
         if not row["held"]:
             row["hold_reason"] = row["hold_by"] = ""
         row["state"] = state
+        row["clerk"] = _clerk_row(row, ck, texts)
         rows.append(row)
     return rows
+
+
+def _clerk_row(row: dict, ck: dict, texts: List[str]) -> dict:
+    """The clerk line of one scope row: its wait (or pass) record, and
+    whether it was assigned while the records could not be read."""
+    unchecked = any(t.startswith(CLERK_UNCHECKED) for t in texts)
+    item = (ck.get("scopes") or {}).get(row.get("frame") or "") if row.get("frame") else None
+    if not isinstance(item, dict):
+        item = {}
+    text = str(item.get("text") or "")
+    if not text:
+        if str(ck.get("state") or "") == "unreachable":
+            text = "GDS6 UNREACHABLE — 확인 기록을 읽지 못했다(범위 실패 아님)"
+        elif unchecked:
+            text = "확인 기록 없음"
+        else:
+            return {}
+    if unchecked and not text.startswith("확인 못 한 채 배정됨"):
+        text = "확인 못 한 채 배정됨 — " + text
+    return {"kind": str(item.get("kind") or ("unchecked" if unchecked else "")),
+            "text": text, "wait": bool(item.get("wait")), "unchecked": unchecked,
+            "stale_wait": bool(item.get("stale_wait")),
+            "clerk_state": str(item.get("clerk_state") or ""),
+            "unlock": str(item.get("unlock") or "")}
 
 
 def ready(board, name: str) -> List[dict]:
@@ -589,6 +871,12 @@ def assign(board, name: str, scope: str, worker: str, *,
         raise MilestoneError(f"--host {host!r}: a host name (letters, digits, . _ -)")
     row = _scope(board, name, scope)
     st = state(board, name, concurrency=concurrency)
+    clerk = st.get("clerk") or {}
+    if scope in st.get("clerk_wait", []):
+        why = str((clerk.get("text") or {}).get(scope) or (clerk.get("kinds") or {}).get(scope) or "")
+        raise MilestoneError(
+            f"{scope}: 서기 확인이 통과가 아니다 — {why}. 배정하지 않는다"
+            "(서기가 현재 판·설계로 다시 기록해야 풀린다)")
     if scope not in st["ready"]:
         raise MilestoneError(f"{scope}: not ready (status {row.get('status')}, "
                              f"assignee {row.get('assignee') or '-'})")
@@ -598,7 +886,17 @@ def assign(board, name: str, scope: str, worker: str, *,
     board.update(scope, "--assignee", worker)
     board.comment(scope, f"{ASSIGNED}: {worker}" + (f" @ {host}" if host else "")
                   + (f" (by {by})" if by else ""))
-    return {"scope": scope, "worker": worker, **({"host": host} if host else {})}
+    # The records could not be read, so this assignment went out unchecked
+    # (decision d1: one outage does not stop every milestone). The comment is
+    # the trace the Fleet card reads back. ``unset`` -- no planner block, no
+    # server -- is not an outage: there is nothing that should have answered.
+    unchecked = str(clerk.get("state") or "") in ("unreachable", "auth", "refused")
+    if unchecked:
+        board.comment(scope, f"{CLERK_UNCHECKED}: 서기 확인 기록을 읽지 못한 채 배정됐다 "
+                              f"({clerk.get('state') or 'unknown'}"
+                              + (f": {clerk['error']}" if clerk.get("error") else "") + ")")
+    return {"scope": scope, "worker": worker, **({"host": host} if host else {}),
+            **({"clerk_unchecked": True} if unchecked else {})}
 
 
 def failures(board, scope: str) -> Dict[str, int]:
@@ -1202,6 +1500,17 @@ def check_request(board, name: str, *, read_heads=None, ledger=None) -> Optional
     else:
         state = "awaiting"
     build_line_ = rec["requested_build"]
+    # The clerk's records of the closed scopes, for the one-pass card
+    # (claunch-bf53p): the person reads what the clerk said about each scope
+    # before approving, and a stale or held record is named as such.
+    ck = clerk_checks(board, name)
+    frames = {r["id"]: _frame_of(r, name) for r in scopes if _frame_of(r, name)}
+    clerk_scopes = []
+    for sid in closed:
+        item = (ck.get("scopes") or {}).get(frames.get(sid, ""))
+        if isinstance(item, dict):
+            clerk_scopes.append({"frame": frames[sid], "kind": item["kind"],
+                                 "text": item["text"], "unlock": item["unlock"]})
     return {
         "kind": KIND_CHECK, "id": f"{KIND_CHECK}:{check['id']}", "spec": name,
         "epic": epic["id"], "milestone": str(planner.get("milestone") or ""),
@@ -1220,6 +1529,9 @@ def check_request(board, name: str, *, read_heads=None, ledger=None) -> Optional
         "request_stale": request_stale,
         "scopes": {"closed": closed, "split": split, "open": open_scopes,
                    "total": len(scopes)},
+        "clerk": {"state": ck.get("state"), "error": ck.get("error"),
+                  "plan_revision": ck.get("plan_revision"),
+                  "session": ck.get("clerk"), "scopes": clerk_scopes},
         "approval": approval, "approvals": len(rec["approvals"]), "stale": stale,
         "unsealed": len(rec["unsealed"]),
         "result": {"landed": landed_sha or "", "failed": failed or ""},

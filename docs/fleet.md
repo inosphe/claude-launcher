@@ -300,6 +300,26 @@ actions:
   그 행으로(`gateGoTo`), 확인은 같은 화면의 카드로 이동한다. 여기서 승인하지 않는다.
 - 시험: `tests/test_fleet_status.py` 의 progress 절, `tests/web/fleetprogress_browser.cjs`(다크·라이트).
 
+### 4f. 서기 확인 기록의 카드 줄 (claunch-bf53p)
+
+스케줄러는 gds6 서기의 범위별 정합성 확인 기록을 읽기만 해서 배정을 막고(규칙은
+docs/milestone.md 「서기 확인 기록이 배정을 막는다」), Fleet 은 그 판정을 두 자리에 그린다.
+
+- **범위 카드 사유 줄**: `milestone.scope_rows` 의 행마다 `clerk`(`kind`, `text`, `wait`,
+  `stale_wait`, `unchecked`, `unlock`)가 실리고, 표의 그 범위 아래 줄에 「서기: <문구> — 해제:
+  <무엇이 푸는가>」로 그린다. 보류 사유와 같은 자리다. 서버에 닿지 못한 실행은
+  「GDS6 UNREACHABLE — 확인 기록을 읽지 못했다(범위 실패 아님)」, 그 창 안에서 배정된 범위는
+  「확인 못 한 채 배정됨 — …」으로 시작한다(`CLERK UNCHECKED` 코멘트가 근거다).
+- **막힌 이유 한 줄**(4e절): 기다리는 범위가 있으면 `clerk_wait` 이 서고, 메시지가 범위 id 와
+  종류를 싣는다(`s1(open_flags_now)`). 하루 넘게 재확인 없는 열린 짚기가 있거나 서기가
+  stopped·absent 라 스스로 다시 기록할 수 없으면 차례가 사람으로 바뀐다. 확인 없이 배정된
+  범위만 남았으면 `clerk_unchecked`(사람 차례)다.
+- **「한 판 확인」 카드**: `check_request` 의 `clerk`(판 번호·서기 세션·닫힌 범위별 문구)를 카드가
+  「서기 확인 기록」 목록으로 그리고, 기록을 읽지 못했으면 「기록 없이 승인하게 된다」를 적는다.
+- 읽기는 `planner_http` 의 두 GET(30초 캐시)이고, 창이 다시 그려질 때마다 gds6 를 부르지 않는다.
+- 시험: `tests/test_milestone_clerk.py`.
+
+
 ## 5. 저장 위치와 HTTP
 
 사용자 프리셋은 `<런처 홈>/fleet-presets/<name>.yaml` 에 저장된다. 내장 프리셋과 같은 이름으로

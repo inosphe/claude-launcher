@@ -42,7 +42,16 @@ from . import planner_token
 #: The only paths a request may name (under ``/w/<workspace>``), all GET.
 ENDPOINTS = (re.compile(r"^/api/delivery/[^/?#]+$"), re.compile(r"^/api/delivery$"),
              # The milestone progress summary (gds6-8mndu CONTRACT v1, claunch-t9sda).
-             re.compile(r"^/api/milestone-progress$"))
+             re.compile(r"^/api/milestone-progress$"),
+             # The milestone clerk's per-scope check records, read-only
+             # (gds6-o6zf.4 CONTRACT clerk-check-results v2 + NOTE layers,
+             # claunch-bf53p). It answers from the gds6 DB alone: whether the
+             # clerk session is alive, held, stopped or absent.
+             re.compile(r"^/api/clerk/check-results$"),
+             # The clerk session's row and live state (gds6-o6zf.4): the
+             # generation and held/stopped/absent a wait card must name as its
+             # unlocker (claunch-bf53p READER RULES addendum).
+             re.compile(r"^/api/clerk/session$"))
 #: Seconds one GET may take before the server counts as unreachable.
 TIMEOUT = 3.0
 #: Planner kinds this panel can read.
@@ -380,6 +389,114 @@ def milestone_progress(planner: dict, *, opener: Opener = _open, timeout: float 
         else:
             out["row"] = row
     return out
+
+
+# --------------------------------------------------------------------------- #
+# the milestone clerk's records (claunch-bf53p / gds6-o6zf.4)
+# --------------------------------------------------------------------------- #
+
+#: The per-scope consistency-check records (CONTRACT clerk-check-results v2,
+#: NOTE layers). Answered from the gds6 DB only.
+CLERK_RESULTS_PATH = "/api/clerk/check-results"
+#: The clerk session's row and live state: generation, active|stopped, held.
+CLERK_SESSION_PATH = "/api/clerk/session"
+#: Seconds one clerk answer is reused for. The Fleet pane redraws every 30 s
+#: and ``milestone state`` reads the records for the assignment gate, so the
+#: same two GETs are not put on every redraw; a failed answer is kept as long
+#: (an unreachable server is not asked twice in one window either).
+CLERK_TTL = 30.0
+
+_clerk_cache: Dict[Tuple[str, str, str, str], Tuple[float, dict]] = {}
+_clerk_locks: Dict[Tuple[str, str, str, str], threading.Lock] = {}
+_clerk_guard = threading.Lock()
+
+
+def _clerk_lock(key: Tuple[str, str, str, str]) -> threading.Lock:
+    with _clerk_guard:
+        return _clerk_locks.setdefault(key, threading.Lock())
+
+
+def clerk_reset() -> None:
+    """Forget every cached clerk answer (tests)."""
+    with _clerk_guard:
+        _clerk_cache.clear()
+
+
+def _clerk_fetch(server: str, ws: str, path: str, milestone: str, *,
+                 opener: Opener, timeout: float) -> dict:
+    """One clerk ``GET`` as ``{state, error, body}``. ``state`` is ``ok``,
+    ``unreachable`` (no answer, a relay 502/504, the timeout -- the server is
+    down, not the scope failed), ``auth`` (401: the relay's login gate or gds6
+    refusing the machine token), ``refused`` (any other error, or an answer
+    that is not the contract's shape) or ``unset`` (no server/milestone to
+    ask)."""
+    if not server or not ws or not milestone:
+        return {"state": "unset", "error": "planner: server · workspace · milestone 가 필요하다",
+                "body": None}
+    try:
+        body = get(server, ws, path, {"milestone": milestone}, timeout=timeout, opener=opener)
+    except TokenError as exc:   # a ValueError: before the address check below
+        return {"state": "auth", "error": str(exc), "body": None}
+    except ValueError as exc:
+        return {"state": "refused", "error": str(exc), "body": None}
+    except Unreachable as exc:
+        return {"state": "unreachable", "error": str(exc) or "응답 없음", "body": None}
+    except Refused as exc:
+        return {"state": "auth" if exc.status == 401 else "refused", "error": str(exc),
+                "body": None}
+    if body.get("ok") is not True:
+        return {"state": "refused", "error": "the answer is not ok: true", "body": None}
+    if path == CLERK_RESULTS_PATH:
+        if not isinstance(body.get("scopes"), list) or not isinstance(body.get("milestone"), str):
+            return {"state": "refused",
+                    "error": "the answer is not clerk-check-results v2", "body": None}
+    elif "row" not in body:
+        return {"state": "refused", "error": "the answer is not a clerk session", "body": None}
+    return {"state": "ok", "error": "", "body": body}
+
+
+def _clerk_answer(planner: dict, path: str, *, opener: Opener, timeout: float,
+                  ttl: float, clock: Callable[[], float]) -> dict:
+    server = str(planner.get("server") or "")
+    ws = str(planner.get("workspace") or "")
+    milestone = str(planner.get("milestone") or "")
+    key = (server, ws, milestone, path)
+    with _clerk_lock(key):
+        hit = _clerk_cache.get(key)
+        cached = bool(hit and clock() - hit[0] < ttl)
+        if cached:
+            got = hit[1]
+        else:
+            got = _clerk_fetch(server, ws, path, milestone, opener=opener, timeout=timeout)
+            _clerk_cache[key] = (clock(), got)
+    return {**got, "cached": cached}
+
+
+def clerk_check_results(planner: dict, *, opener: Opener = _open, timeout: float = TIMEOUT,
+                        ttl: float = CLERK_TTL,
+                        clock: Callable[[], float] = time.monotonic) -> dict:
+    """The clerk's per-scope check records of ``planner.milestone``.
+
+    ``{state, error, body, cached}``; ``state`` as :func:`_clerk_fetch`'s.
+    The body is CONTRACT clerk-check-results v2: ``plan_revision`` and, per
+    scope, ``frame_id``, ``state`` (pass | open_flags | check_pending),
+    ``verdict`` (pass | pass_held | reject | null), the ``plan_revision`` and
+    ``design_ref`` the recorded result covers, ``current_design_ref``,
+    ``open_flags``, ``open_flags_now``, ``fail_lines``, ``held_lines``,
+    ``checked_at`` and ``checked_by``. Staleness is the reader's to judge:
+    the server never does."""
+    return _clerk_answer(planner, CLERK_RESULTS_PATH, opener=opener, timeout=timeout,
+                         ttl=ttl, clock=clock)
+
+
+def clerk_session(planner: dict, *, opener: Opener = _open, timeout: float = TIMEOUT,
+                  ttl: float = CLERK_TTL, clock: Callable[[], float] = time.monotonic) -> dict:
+    """The clerk session of ``planner.milestone``: ``{state, error, body,
+    cached}`` with the body's ``row`` (layer row: session, generation,
+    active|stopped) or ``None`` (no generation yet) and ``live`` (the daemon's
+    ``status``/``held``/``paused``, or ``None`` when it could not be read)."""
+    return _clerk_answer(planner, CLERK_SESSION_PATH, opener=opener, timeout=timeout,
+                         ttl=ttl, clock=clock)
 
 
 def public_path(public: str, path: str) -> str:
