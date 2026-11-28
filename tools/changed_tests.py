@@ -1142,11 +1142,26 @@ def _imported_names(path: Path, pkg: str = "") -> set:
     gate runs on working trees, and a half-typed module is a normal state for
     one. The tree it cannot parse is the tree pytest is about to reject
     anyway.
+
+    A thin shell over :func:`_imported_names_from_text`. Callers that already
+    hold the bytes -- :func:`test_imports`, whose cache key is a digest of
+    them -- must hand the same bytes to the parser: two reads can see two
+    versions of the file, and the entry would then record one version's
+    digest beside the other's names (claunch-cc1j6.2.1).
     """
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return set()
+    return _imported_names_from_text(text, pkg)
+
+
+def _imported_names_from_text(text: str, pkg: str = "") -> set:
+    """The parse half of :func:`_imported_names`, over text already read."""
     out = set()
     try:
-        tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
-    except (SyntaxError, ValueError, OSError):
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError):
         return out
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -1237,27 +1252,47 @@ def _git_dir(repo: Path) -> Optional[Path]:
 
 
 def _parser_fingerprint() -> str:
-    """A hash of :func:`_imported_names` itself, to retire stale entries."""
+    """A hash of the parse itself, to retire entries a rule change invalidates."""
     import inspect
 
     try:
-        source = inspect.getsource(_imported_names)
+        source = inspect.getsource(_imported_names_from_text)
     except (OSError, TypeError):
         return "unknown"
     return hashlib.sha1(source.encode("utf-8")).hexdigest()[:16]
 
 
-def _content_digest(path: Path) -> Optional[str]:
-    """The digest an entry is trusted by, or ``None`` if the file cannot be read.
+def _content_fingerprint(path: Path) -> Optional[Tuple[str, str]]:
+    """The digest an entry is trusted by, and the text it is parsed from.
 
-    The same bytes :func:`_imported_names` parses -- ``errors="replace"`` so a
-    half-typed module digests consistently -- at 0.05 s for the whole tree.
+    One read, and both come out of it: a file rewritten between two reads
+    would pair one version's digest with the other version's names, and the
+    entry would then be trusted for a file it never described
+    (claunch-cc1j6.2.1). ``errors="replace"`` decodes the way the parser used
+    to read, so a half-typed module digests and parses consistently.
     """
     try:
         data = path.read_bytes()
     except OSError:
         return None
-    return hashlib.blake2b(data, digest_size=16).hexdigest()
+    return (
+        hashlib.blake2b(data, digest_size=16).hexdigest(),
+        data.decode("utf-8", errors="replace"),
+    )
+
+
+def _entry_names(entry) -> Optional[List[str]]:
+    """The names stored in a cache entry, or ``None`` if its shape is not ours.
+
+    A foreign or truncated entry is dropped on its own -- the entry is the
+    unit -- so one bad record costs one parse rather than the whole map.
+    """
+    if not isinstance(entry, list) or len(entry) != 4:
+        return None
+    names = entry[3]
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        return None
+    return names
 
 
 def _import_cache_path(repo: Path) -> Optional[Path]:
@@ -1317,7 +1352,7 @@ def test_imports(repo: Path) -> dict:
     is a hint, not the answer -- and a change to :func:`_imported_names`
     drops all of them. A file that does not match is parsed again and only
     that entry is rewritten, so a round that edits one test module pays for
-    one module.
+    one module, and one malformed entry costs one file rather than the map.
     """
     key = str(repo.resolve())
     cached = _TEST_IMPORTS.get(key)
@@ -1333,31 +1368,33 @@ def test_imports(repo: Path) -> dict:
         except OSError:
             stat = None
         entry = stored.get(rel)
-        digest = _content_digest(path) if stat is not None else None
+        fingerprint = _content_fingerprint(path) if stat is not None else None
         hit = False
-        if stat is not None and digest is not None and isinstance(entry, list) and len(entry) == 4:
-            try:
-                hit = (
-                    entry[0] == stat.st_mtime_ns
-                    and entry[1] == stat.st_size
-                    and entry[2] == digest
-                )
-                names = set(entry[3])
-            except (TypeError, IndexError):
-                hit = False
-            if hit:
-                entries[rel] = names
+        if stat is not None and fingerprint is not None:
+            digest, text = fingerprint
+            names = _entry_names(entry)
+            if (
+                names is not None
+                and entry[0] == stat.st_mtime_ns
+                and entry[1] == stat.st_size
+                and entry[2] == digest
+            ):
+                hit = True
+                entries[rel] = set(names)
                 current[rel] = entry
         if hit:
             continue
-        entries[rel] = _imported_names(path)
-        if digest is not None:
+        if fingerprint is not None:
+            digest, text = fingerprint
+            entries[rel] = _imported_names_from_text(text)
             current[rel] = [
                 stat.st_mtime_ns,
                 stat.st_size,
                 digest,
                 sorted(entries[rel]),
             ]
+        else:
+            entries[rel] = _imported_names(path)
     _TEST_IMPORTS[key] = entries
     if current != stored:
         _write_import_cache(repo, current)
