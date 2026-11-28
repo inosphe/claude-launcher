@@ -419,3 +419,43 @@ def test_a_persist_during_the_shutdown_keeps_its_endings_restorable(home, tmp_pa
             await mgr.shutdown_all()
 
     asyncio.run(run())
+
+
+class _Request:
+    """The two things the request judgement reads: the headers and the way
+    the request authenticated."""
+
+    def __init__(self, header=None, auth_via=None):
+        self.headers = {actors.HEADER: header} if header else {}
+        self._via = auth_via
+
+    def get(self, key, default=None):
+        return self._via if key == actors.AUTH_VIA_KEY else default
+
+
+def test_an_actor_is_the_header_then_the_body_session_then_the_person():
+    """claunch-ra1vt: one judgement for the thread routes. A declared header
+    is the answer and wins over a session in the body; without one, a
+    ``session`` in the body is that agent, so a caller that left the field
+    out of a header-less request is not promoted to the person any more;
+    only a request that names nothing at all is the person."""
+    assert actors.for_request(_Request(header="agent:s1"), {"session": "s2"}) == {
+        "kind": actors.AGENT, "name": "s1"}
+    assert actors.for_request(_Request(), {"session": "s2"}) == {
+        "kind": actors.AGENT, "name": "s2"}
+    for body in ({}, {"session": "  "}, {"session": 7}, None):
+        assert actors.for_request(_Request(), body) == {
+            "kind": actors.USER, "via": actors.VIA_CLI}, body
+    assert actors.for_request(_Request(auth_via=actors.AUTH_COOKIE), None) == {
+        "kind": actors.USER, "via": actors.VIA_WEB}
+
+
+def test_the_actor_a_store_records_is_its_session_name_or_the_person():
+    """``name_of``: what the thread routes hand the store as a bare string.
+    A declaration that names nobody is the person, which is where a
+    header-less, body-less request landed before claunch-ra1vt."""
+    assert actors.name_of({"kind": actors.AGENT, "name": "s7"}) == "s7"
+    assert actors.name_of({"kind": actors.CFLOW, "name": "s7"}) == "s7"
+    assert actors.name_of({"kind": actors.AGENT}) == actors.USER
+    assert actors.name_of({"kind": actors.USER, "via": actors.VIA_WEB}) == actors.USER
+    assert actors.name_of(None) == actors.USER

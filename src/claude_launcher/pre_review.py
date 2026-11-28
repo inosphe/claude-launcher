@@ -238,6 +238,12 @@ def run(*, session: str, reviewer: str, issue: str, phase: str, client=None,
         client = daemon_client.connect()
     if client is None:
         return Outcome("failed", "no daemon answered")
+    # The thread writes are ``session``'s (claunch-ra1vt): the daemon judges
+    # an actor by its header before a body ``session``, so a caller that names
+    # another session with --session is not read as the shell's own session.
+    from .daemon import actors
+
+    client.actor = actors.header_value(actors.AGENT, session)
     title = thread_title(issue, session)
     try:
         thread = find_thread(client, session, title)

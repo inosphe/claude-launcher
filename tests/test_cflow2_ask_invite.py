@@ -187,3 +187,30 @@ def test_the_canonical_peer_review_invites_into_the_review_thread():
     path = Path(claude_launcher.__file__).parent / "workflows" / "v2" / "improv-worker-v2.yaml"
     a = frontend.compile_file(path).node("round/land/peer-review").get("ask")
     assert a["invite"] == "${data.review_thread.thread_id}"
+
+
+def test_the_invite_declares_the_thread_owner_as_its_actor(monkeypatch):
+    """claunch-ra1vt: the daemon judges an actor by its header before a body
+    ``session``. The invite is the thread owner's, so the client must declare
+    the owner even when the routing runs in another session's process (a
+    parent driving its child's run), or the write is judged as that other
+    session and refused."""
+    from claude_launcher import daemon_client
+
+    class FakeClient:
+        def __init__(self):
+            self.actor = "agent:some-other-session"
+            self.posted = []
+
+        def post(self, path, body, **kw):
+            self.posted.append((path, body))
+            return {"added": True}
+
+    fake = FakeClient()
+    monkeypatch.setattr(daemon_client, "connect_with_diagnosis", lambda **kw: (fake, {}))
+
+    added, why = asks.default_invite("th-1", owner="s7", guest="s9")
+
+    assert (added, why) == (True, None)
+    assert fake.actor == "agent:s7"
+    assert fake.posted == [("/api/threads/th-1/guests", {"session": "s7", "guest": "s9"})]
