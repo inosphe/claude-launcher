@@ -5504,8 +5504,16 @@ remote_sync: {type: enum, choices: [off, pr, all], default: pr, set_by: [user]}
   note를 남긴다. (2) 후보마다 머지 직전에 다시 잰다. (3) 머지 뒤
   `git rev-parse master^{tree}`가 트레인 행의 `tree`와 같아야 한다. 다르면 그
   자리에서 멈추고 `fail`로 보고하며 master는 되돌리지 않는다.
+- **한 저장소에 리더가 둘일 때의 실패 갈래.** 트레인은 두 리더의 행을 함께
+  쌓으므로, 자기 `landing` 컬렉션 밖의 행을 뺀 이 배치의 머지 집합은 트레인의
+  누적 접두와 다르고 `master^{tree}` 대조가 실패한다. 그때는 그 자리에서 `fail`로
+  멈추고 **master를 되돌리지 않는다.** 리더별로 트레인을 가르는 대안은 측정 창
+  grant를 리더 수만큼 쓰게 되므로 2026-11-28 사용자 결정으로 채택하지 않았다.
 - 트레인에 없는 `requested` 행은 이번 배치에서 deferred이고 note는
-  `r<회차>: merge train: not in the green prefix @ master <sha>` 꼴이다. 큐의
+  `r<회차>: merge train: not in the green prefix @ master <sha>` 꼴이다. 제외
+  사유는 이번 회차가 실제로 읽거나 실행한 판정(트레인 판정, `delayed-sweep
+  admit`, PR 확인)의 첫 줄로만 적고, 실행되지 않은 `merge_ready`의 문구를 쓰지
+  않는다. 큐의
   tip과 트레인 행의 tip이 다르면 그 후보를 빼고 워커에게 tip 불일치를 알린다.
 - 이후 절차(관리 대상 정책 우선, PR 머지, 머지 SHA당 한 행,
   `delayed-sweep enqueue`, `checkpoint-check`)는 종전과 같다.

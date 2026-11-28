@@ -921,3 +921,39 @@ def test_integrate_compares_the_train_base_and_tree_before_it_merges():
     # 3. the merge result tree must be the tree the train measured
     assert "rev-parse master^{tree}" in text
     assert "master는 되돌리지 않는다" in text
+
+
+def test_the_train_model_leaves_no_forward_reference_to_a_per_candidate_measure():
+    # the reviewer of claunch-ary2g.1.3 (s7431-m) found two forward references the
+    # first cut left standing: step 3 kept the "merge_ready output" note form and
+    # reflect pre-reviewed with merge_ready + preview_land
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    preflight = _flat(by_label["integrate-preflight"].get("prompt"))
+    reflect = _flat(by_label["reflect"].get("prompt"))
+    # step 3 takes this round's judgement, whichever it was -- never a run that
+    # did not happen
+    assert "이번 회차에 실제로 읽거나 실행한 판정의 첫 줄" in preflight
+    assert "**`merge_ready`는 이 회차의 판정 자리가 아니다**" in preflight
+    assert "r<회차>: <제외 사유 첫 줄> @ master <짧은 sha>" in preflight
+    # the long-exclusion detector accepts the train form as well as the admit form
+    assert "`merge train: …`" in preflight and "`delayed-sweep admit: …`" in preflight
+    # reflect reads the train; it builds no preview and measures no candidate
+    assert "claunch merge-train ready --repo <대상 저장소> --json" in reflect
+    assert "개별 `merge_ready` 심사도 `preview_land.py --branch` 미리보기도 이 자리에서 만들지 않는다" in reflect
+
+
+def test_the_shared_remote_mesh_fragment_reads_the_train_too():
+    # the fragment told the leader to review a remote candidate with
+    # merge_ready --branch; the train now measures every candidate
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    text = _flat(by_label["integrate-preflight"].get("prompt"))
+    assert "판정은 `claunch merge-train ready`가 낸 green 접두가 하고" in text
+
+
+def test_the_tree_mismatch_branch_names_the_two_leader_case():
+    # reviewer's non-blocking note: a second leader in the repository makes the
+    # batch's merge set differ from the train's cumulative prefix
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    text = _flat(by_label["integrate"].get("prompt"))
+    assert "한 저장소에 리더가 둘이면" in text
+    assert "master를 되돌리지 않는다" in text
