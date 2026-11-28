@@ -119,8 +119,23 @@ class FakeBoard:
         return [c for c in self.calls if c[0] not in ("list", "ready")]
 
 
-def milestone_board(scopes=("s1", "s2", "s3"), planner=PLANNER):
-    b = FakeBoard()
+class CountingBoard(FakeBoard):
+    """FakeBoard that records ``show`` in ``calls`` as well, so a read count
+    is a whole count (claunch-cc1j6). ``FakeBoard.writes`` treats ``show`` as
+    a read, so the plain class leaves it out to keep ``writes`` meaning
+    changes to the board."""
+
+    def show(self, iid):
+        self.calls.append(("show", iid))
+        return super().show(iid)
+
+
+#: The board methods a scheduler read uses; the writes are update/comment.
+READS = ("list", "show", "ready")
+
+
+def milestone_board(scopes=("s1", "s2", "s3"), planner=PLANNER, board=None):
+    b = board if board is not None else FakeBoard()
     body = (f"## 목표\nM1\n\n{workspec_import.PLANNER_HEADING}\n"
             + workspec_import.planner_block(planner))
     b.add("E", type="epic", ref=milestone.epic_ref(NAME), description=body)
@@ -209,6 +224,18 @@ class BdBoard(milestone.CliBoard):
         return json.loads(proc.stdout) if proc.stdout.strip() else None
 
 
+class CountingBdBoard(BdBoard):
+    """BdBoard that keeps every ``bd`` run it made (claunch-cc1j6)."""
+
+    def __init__(self, cwd):
+        super().__init__(cwd)
+        self.calls = []
+
+    def run(self, args):
+        self.calls.append(list(args))
+        return super().run(args)
+
+
 needs_bd = pytest.mark.skipif(shutil.which("bd") is None, reason="bd is not installed")
 
 
@@ -244,7 +271,7 @@ def bd_board(_built_bd_board, tmp_path, tmp_path_factory):
 @needs_bd
 def test_the_fixed_query_returns_no_grandchild_on_a_real_board(bd_board):
     tmp_path, (epic, scope, grand) = bd_board
-    board = BdBoard(str(tmp_path))
+    board = CountingBdBoard(str(tmp_path))
     # bd 1.3.4's --parent is "descendants": the raw query carries the grandchild,
     # so the direct-children filter in milestone.ready is what keeps it out.
     assert grand in [r["id"] for r in board.ready(epic)]
@@ -252,6 +279,10 @@ def test_the_fixed_query_returns_no_grandchild_on_a_real_board(bd_board):
     st = milestone.state(board, NAME)
     assert st["ready"] == [scope] and grand not in sum(
         (st[k] for k in ("ready", "blocked", "active", "closed")), [])
+    # claunch-cc1j6, measured on this board: the body asked bd 11 times
+    # before the snapshot (ready 1, milestone.ready 4, state 6) and 7 after
+    # (1, 3, 3) -- 3 there is what a state read now costs.
+    assert len(board.calls) == 7, [c[:2] for c in board.calls]
 
 
 @needs_bd
@@ -259,7 +290,7 @@ def test_show_carries_dependents_and_comments_on_a_real_bd_board(bd_board):
     """claunch-wlf4x: bd 1.3.4's ``show --json`` leaves both out unless asked,
     and the milestone then reads 0 scopes and ``next=done``."""
     tmp_path, (epic, scope, _) = bd_board
-    board = BdBoard(str(tmp_path))
+    board = CountingBdBoard(str(tmp_path))
     row = board.show(epic)
     assert scope in [d.get("id") for d in row.get("dependents") or []]
     assert "MILESTONE NOTE: on the epic" in [c.get("text") for c in row.get("comments") or []]
@@ -269,6 +300,9 @@ def test_show_carries_dependents_and_comments_on_a_real_bd_board(bd_board):
     bare = board.run(["show", epic])
     bare = bare[0] if isinstance(bare, list) else bare
     assert not bare.get("dependents") and not bare.get("comments")
+    # claunch-cc1j6, measured on this board: 8 runs before the snapshot
+    # (show 1, state 6, the bare show 1) and 5 after (1, 3, 1).
+    assert len(board.calls) == 5, [c[:2] for c in board.calls]
 
 
 def test_cli_board_show_asks_bd_for_dependents_and_comments(monkeypatch):
@@ -359,6 +393,73 @@ def test_confirm_is_requested_once_when_every_scope_is_closed():
         for h in ("abc123", "def456")]
     b.rows["check"]["status"] = "closed"
     assert milestone.state(b, NAME)["next"] == "done"
+
+
+# --------------------------------------------------------------------------- #
+# one call reads the board once per question (claunch-cc1j6)
+# --------------------------------------------------------------------------- #
+# On the real bd board each read is a process plus a query, about 1.1 s
+# (tests/test_milestone.py's two real-board tests measured 11 and 8 reads
+# before this change). The scheduler asks the epic's label list and its show
+# from find_epic, again from children and again from clerk_checks, so one
+# answer used to cost six reads.
+
+def _reads(b):
+    return [c[0] for c in b.calls if c[0] in READS]
+
+
+def test_one_state_read_asks_each_board_question_once():
+    b = milestone_board(board=CountingBoard())
+    milestone.state(b, NAME)
+    assert _reads(b) == ["list", "show", "ready"]
+
+
+def test_one_ready_read_asks_each_board_question_once():
+    b = milestone_board(board=CountingBoard())
+    milestone.ready(b, NAME)
+    assert _reads(b) == ["list", "show", "ready"]
+
+
+def test_one_assign_asks_each_board_question_once_before_it_writes():
+    b = milestone_board(board=CountingBoard())
+    milestone.assign(b, NAME, "s1", "w1")
+    assert _reads(b) == ["list", "show", "ready"]
+    assert [c[0] for c in b.calls if c[0] not in READS] == ["update", "comment"]
+
+
+def test_one_scope_rows_read_asks_each_scope_once():
+    b = milestone_board(board=CountingBoard())
+    milestone.scope_rows(b, NAME)
+    # The epic once (its list and show are shared with find_epic and
+    # children), then one show per scope -- not the epic again per scope.
+    assert [c for c in b.calls if c[0] == "show"] == [
+        ("show", "E"), ("show", "s1"), ("show", "s2"), ("show", "s3")]
+
+
+def test_the_snapshot_answers_what_the_plain_reads_answer(monkeypatch):
+    """The memoized path returns the same answer in full, not a summary of
+    it. A mutation that hands the first answer to every question reds this
+    one; the count tests are what a mutation that keeps no answer reds."""
+    memoized = milestone.state(milestone_board(board=CountingBoard()), NAME)
+    monkeypatch.setattr(milestone, "_snapshot", lambda board: board)
+    plain = milestone.state(milestone_board(board=CountingBoard()), NAME)
+    assert memoized == plain
+
+
+def test_scope_rows_answers_the_same_under_the_snapshot(monkeypatch):
+    rows = milestone.scope_rows(milestone_board(board=CountingBoard()), NAME)
+    monkeypatch.setattr(milestone, "_snapshot", lambda board: board)
+    assert milestone.scope_rows(milestone_board(board=CountingBoard()), NAME) == rows
+
+
+def test_assign_answers_and_writes_the_same_under_the_snapshot(monkeypatch):
+    a = milestone_board(board=CountingBoard())
+    got = milestone.assign(a, NAME, "s1", "w1")
+    b = milestone_board(board=CountingBoard())
+    monkeypatch.setattr(milestone, "_snapshot", lambda board: board)
+    assert milestone.assign(b, NAME, "s1", "w1") == got
+    writes = [c for c in a.calls if c[0] not in READS]
+    assert writes == [c for c in b.calls if c[0] not in READS]
 
 
 # --------------------------------------------------------------------------- #
