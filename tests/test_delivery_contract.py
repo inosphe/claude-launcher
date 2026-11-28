@@ -76,7 +76,9 @@ def _module_files():
 
 #: Both scans below read the same files. One walk fills both offender lists
 #: and each test reads its own half: run twice, every one of the 518 modules
-#: under ``src/claude_launcher`` was parsed and walked twice (claunch-cc1j6).
+#: under ``src/claude_launcher`` was parsed and walked twice, which was most
+#: of this file's CPU -- the second test alone went from 7.05-9.26 s to
+#: 0.00-0.01 s CPU once the walk moved to the first (PR #1744, claunch-cc1j6).
 _SCAN: dict = {}
 
 
