@@ -408,13 +408,22 @@ def test_index_writes_keep_one_call_per_record_in_recorded_order(tmp_path, monke
     from claude_launcher.daemon import search_records
 
     calls = []
-    monkeypatch.setattr(search_records, "remember", lambda name, batch: calls.append((name, [e["kind"] for e in batch])))
+    # Only this test's two sessions: a queued index write from an earlier
+    # test's writer is dispatched to whatever ``remember`` is installed when
+    # the job runs (see _queued_index_write_is_dispatched_when_the_writer_runs).
+    one, two = _session("a-index-order"), _session("b-index-order")
+
+    def remember(name, batch):
+        if name in (one.sdef.name, two.sdef.name):
+            calls.append((name, [e["kind"] for e in batch]))
+
+    monkeypatch.setattr(search_records, "remember", remember)
     events = session_events.Events(tmp_path)
-    one, two = _session("a"), _session("b")
     for action, session in (("pause", one), ("resume", two), ("kill", one), ("archive", two)):
         events.record(session, action, action)
     assert events.flush(timeout=60)
-    assert calls == [("a", ["pause"]), ("b", ["resume"]), ("a", ["kill"]), ("b", ["archive"])]
+    assert calls == [(one.sdef.name, ["pause"]), (two.sdef.name, ["resume"]),
+                     (one.sdef.name, ["kill"]), (two.sdef.name, ["archive"])]
     restored = session_events.Events(tmp_path)
     assert [e["kind"] for e in restored.rows(one)] == ["pause", "kill"]
     assert [e["kind"] for e in restored.rows(two)] == ["resume", "archive"]
@@ -423,16 +432,21 @@ def test_index_writes_keep_one_call_per_record_in_recorded_order(tmp_path, monke
 def test_the_writer_survives_an_unexpected_exception(tmp_path, monkeypatch, caplog):
     from claude_launcher.daemon import search_records
 
+    # A unique session name, and a collector that ignores other names: an
+    # earlier test's queued index write is dispatched to this patch when the
+    # writer thread runs it (see _queued_index_write_is_dispatched_when_the_writer_runs).
+    session = _session("s1-writer-survives")
     seen = []
 
     def remember(name, batch):
+        if name != session.sdef.name:
+            return
         seen.append(batch[0]["kind"])
         if batch[0]["kind"] == "first":
             raise RuntimeError("unexpected")
 
     monkeypatch.setattr(search_records, "remember", remember)
     events = session_events.Events(tmp_path)
-    session = _session()
     events.record(session, "first", "첫")
     events.record(session, "second", "둘")
     assert events.flush(timeout=60)
@@ -443,10 +457,18 @@ def test_the_writer_survives_an_unexpected_exception(tmp_path, monkeypatch, capl
 def test_close_drains_the_queue_and_a_later_record_restarts_the_writer(tmp_path, monkeypatch):
     from claude_launcher.daemon import search_records
 
+    # A unique session name, and a collector that ignores other names: an
+    # earlier test's queued index write is dispatched to this patch when the
+    # writer thread runs it (see _queued_index_write_is_dispatched_when_the_writer_runs).
+    session = _session("s1-close-drain")
     seen = []
-    monkeypatch.setattr(search_records, "remember", lambda name, batch: seen.append(batch[0]["kind"]))
+
+    def remember(name, batch):
+        if name == session.sdef.name:
+            seen.append(batch[0]["kind"])
+
+    monkeypatch.setattr(search_records, "remember", remember)
     events = session_events.Events(tmp_path)
-    session = _session()
     events.record(session, "one", "1")
     assert events.close(timeout=60)
     assert seen == ["one"]
@@ -454,3 +476,40 @@ def test_close_drains_the_queue_and_a_later_record_restarts_the_writer(tmp_path,
     events.record(session, "two", "2")
     assert events.flush(timeout=60)
     assert seen == ["one", "two"]
+
+
+def test_a_queued_index_write_is_dispatched_when_the_writer_runs(tmp_path, monkeypatch):
+    """Why the collectors above carry a session name and filter on it.
+
+    ``Events._index`` resolves ``search_records.remember`` when the writer
+    thread runs the job, not when the event was recorded. A test that records
+    without ``flush`` leaves its index write queued, and the next test installs
+    its own ``monkeypatch.setattr`` before that job runs -- so the earlier
+    test's row is delivered to the later test's collector. In a sweep that
+    showed up as a stray ``exit`` between two recorded events
+    (``['one', 'exit', 'two']``, claunch-trh9f.17.1.1): whichever test ran
+    before had recorded without flushing, and its ``exit`` row arrived here.
+    """
+    from claude_launcher.daemon import search_records
+
+    session = _session("s1-dispatched-later")
+    events = session_events.Events(tmp_path)
+    gate, entered, collected = threading.Event(), threading.Event(), []
+
+    def hold(_name, _batch):
+        entered.set()
+        gate.wait(timeout=10)
+
+    monkeypatch.setattr(search_records, "remember", hold)
+    events.record(session, "held", "h")  # occupies the writer thread
+    assert entered.wait(timeout=5), "the writer never started the held index write"
+    events.record(session, "queued", "q")  # waits behind it
+    monkeypatch.setattr(
+        search_records, "remember",
+        lambda name, batch: collected.append((name, batch[0]["kind"])))
+    gate.set()
+    try:
+        assert events.flush(timeout=60)
+    finally:
+        gate.set()  # never leave the writer blocked if the flush above failed
+    assert collected == [(session.sdef.name, "queued")]

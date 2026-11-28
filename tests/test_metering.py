@@ -773,6 +773,30 @@ def shims(home, monkeypatch):
     routing.stop()
 
 
+def _assert_generation_rate_is_consistent(rec):
+    """A generation rate exists only when the body was observed arriving in
+    more than one read.
+
+    ``metering.Meter.finish`` reports no rate and no window when all the
+    content arrived in one read -- there is no interval to divide by, and
+    inventing one is what once recorded a 27-token answer at 435483 tok/s.
+    ``_Upstream`` paces its chunks with a sleep, but a loaded machine can still
+    hand the shim the whole body in a single read, so demanding a rate here
+    made these tests fail in sweeps and under ``-n`` (claunch-trh9f.17.1.1,
+    and the same shape as claunch-yzroa). Assert that the record's pair is
+    consistent, and keep the whole-call rate, which always exists.
+    """
+    assert rec["ttft_ms"] is not None
+    assert rec["tps_total"] and rec["tps_total"] > 0
+    if rec["tps"] is None:
+        assert rec["generation_ms"] is None
+    else:
+        # ``generation_ms`` is ``int(gen_s * 1000)``, so a sub-millisecond
+        # window rounds to 0 while the rate is real: check presence, not > 0.
+        assert rec["generation_ms"] is not None
+        assert rec["tps"] > 0
+
+
 def _wait_for_record(fp, n=1, timeout=10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -831,7 +855,7 @@ def test_a_metering_shim_still_reads_the_legacy_session_header(home, upstream, s
     assert rec["session"] == "s77"
     assert rec["model"] == "deepseek-chat"
     assert rec["output_tokens"] == 40 and rec["input_tokens"] == 120
-    assert rec["ttft_ms"] is not None and rec["tps"] and rec["tps"] > 0
+    _assert_generation_rate_is_consistent(rec)
     assert rec["upstream"] == upstream.url
     assert rec["stream"] is True and rec["status"] == 200
 
@@ -864,7 +888,7 @@ def test_a_metering_shim_records_an_openai_completion_the_way_pi_sends_it(home, 
     assert rec["session"] == "s78" and rec["path"] == "/chat/completions"
     assert rec["model"] == "deepseek-flash"
     assert rec["output_tokens"] == 25 and rec["input_tokens"] == 90 and rec["cache_read"] == 64
-    assert rec["ttft_ms"] is not None and rec["tps"] and rec["tps"] > 0
+    _assert_generation_rate_is_consistent(rec)
     assert rec["upstream"] == upstream.openai_url
 
 
