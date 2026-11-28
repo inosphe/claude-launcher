@@ -590,12 +590,13 @@ nodes:
          `p > 1`이면 아무것도 머지하지 않는다 — 배치의 후보 전부를 deferred로
          두고 note를 `r<회차>: merge train: prefix not contiguous from row 1
          @ master <master 12자>`로 적은 뒤 결과 empty로 관제 대기로 돌아간다.
-         앞 행이 빠진 배치는 그 뒤 행들의 누적 tree를 이룰 수 없다. 대조 3만
-         있으면 대개는 master^{tree}가 p-1행의 tree와 달라 머지 전에 멈추지만,
-         빠진 행들이 tree를 바꾸지 않았으면 그 대조를 지나쳐 머지한 뒤 대조 4에서
-         어긋나고, 남는 note는 tree 불일치라 원인이 빠진 접두 행이라는 것을 말하지
-         않는다. 이 규칙의 값은 멈추는 자리를 머지 전으로 당기는 것과 note·
-         preflight의 사유를 같은 말로 맞추는 것이다(claunch-ary2g.1.3.1).
+         앞 행이 빠진 배치는 그 뒤 행들의 누적 tree를 이룰 수 없다. 대조 3이
+         대개는 머지 전에 멈추지만(빠진 행들이 tree를 바꿨을 때), 그 대조는
+         「tree 불일치」라고만 말하고 빠진 행이 접두라는 것을 말하지 않는다.
+         빠진 행들이 tree를 바꾸지 않았으면 대조 3도 지나가므로 어느 대조도
+         이 배치를 멈추지 않는다. 이 규칙의 값은 멈추는 사유를 「1행부터 연속이
+         아니다」로 정확히 말하고 preflight·integrate가 같은 말을 쓰게 하는
+         것이다(claunch-ary2g.1.3.1).
       2. `p == 1`인 후보 직전: `git -C <대상 저장소> rev-parse master`가 배치가
          실린 트레인의 `base`와 같은지 본다. 다르면 **아무것도 머지하지 않는다** —
          배치의 후보 전부를 deferred로 두고 note를 `r<회차>: merge train: base moved
