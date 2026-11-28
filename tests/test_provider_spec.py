@@ -589,7 +589,16 @@ def test_pi_rejects_invalid_output_budget(home, value):
         runner.harness_child_env(p, harnesses.get("pi"), base_env={})
 
 
-def test_pi_output_budget_extension_contract():
+@pytest.mark.parametrize("contract", [
+    pytest.param("pi_output_tokens.test.mjs", id="pi_output_budget_extension_contract"),
+    pytest.param("pi_reasoning.test.mjs", id="pi_reasoning_extension_contract"),
+    pytest.param("pi_api_key.test.mjs", id="pi_api_key_reference_extension_contract"),
+])
+def test_the_pi_extension_contract_holds(contract):
+    """One rule -- node's own runner exits 0 on the contract file -- over the
+    three contract files that were once asked one function each. Each case is
+    a separate oracle, and the case id is the name of the function it came
+    from."""
     import shutil
     import subprocess
     from pathlib import Path
@@ -598,44 +607,8 @@ def test_pi_output_budget_extension_contract():
     if not node:
         pytest.skip("Node.js is required for the Pi extension contract")
     result = subprocess.run(
-        [node, "--test", str(Path(__file__).with_name("pi_output_tokens.test.mjs"))],
+        [node, "--test", str(Path(__file__).with_name(contract))],
         capture_output=True, text=True, encoding="utf-8", timeout=30,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_pi_reasoning_extension_contract():
-    import shutil
-    import subprocess
-    from pathlib import Path
-
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("Node.js is required for the Pi extension contract")
-    result = subprocess.run(
-        [node, "--test", str(Path(__file__).with_name("pi_reasoning.test.mjs"))],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-
-def test_pi_api_key_reference_extension_contract():
-    import shutil
-    import subprocess
-    from pathlib import Path
-
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("Node.js is required for the Pi extension contract")
-    result = subprocess.run(
-        [node, "--test", str(Path(__file__).with_name("pi_api_key.test.mjs"))],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
