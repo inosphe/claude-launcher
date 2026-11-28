@@ -550,6 +550,97 @@ def test_a_test_module_that_will_not_parse_does_not_break_the_gate(repo):
     assert _select(repo) == []
 
 
+def _forget_parsed_imports() -> None:
+    """A new gate run, which is a new process with nothing parsed yet."""
+    changed_tests._TEST_IMPORTS.clear()
+
+
+def test_the_import_map_outlives_the_process_that_parsed_it(repo):
+    """Every gate run is a new process and the whole test tree costs 6.98 s of
+    CPU to parse here (claunch-cc1j6.2). The map is kept beside the index, so
+    the next process stats the files instead: with the parser replaced by one
+    that raises, the second read still answers -- from the cache."""
+    _forget_parsed_imports()
+    first = changed_tests.test_imports(repo)
+    cache = changed_tests._import_cache_path(repo)
+    assert cache is not None and cache.is_file(), "no cache written into the .git dir"
+    fingerprint = changed_tests._parser_fingerprint()
+
+    _forget_parsed_imports()
+
+    def _boom(path, pkg=""):
+        raise AssertionError("parsed a module the cache already had")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(changed_tests, "_imported_names", _boom)
+        patch.setattr(changed_tests, "_parser_fingerprint", lambda: fingerprint)
+        again = changed_tests.test_imports(repo)
+    assert again == first
+
+
+def test_only_the_edited_test_module_is_parsed_again(repo):
+    """A round edits one test module; the other entries are still valid. The
+    cache is per file, not per tree, so exactly one module is parsed again."""
+    _forget_parsed_imports()
+    changed_tests.test_imports(repo)
+    _write(repo, "tests/test_unrelated.py", "import pkg.mesh\n")
+    _forget_parsed_imports()
+
+    real = changed_tests._imported_names
+    fingerprint = changed_tests._parser_fingerprint()
+    parsed: list = []
+
+    def _counting(path, pkg=""):
+        parsed.append(path.name)
+        return real(path, pkg)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(changed_tests, "_imported_names", _counting)
+        patch.setattr(changed_tests, "_parser_fingerprint", lambda: fingerprint)
+        again = changed_tests.test_imports(repo)
+    assert parsed == ["test_unrelated.py"]
+    assert "pkg.mesh" in again["tests/test_unrelated.py"]
+
+
+def test_a_change_to_the_parser_retires_every_entry(repo):
+    """Names are only as good as the rule that extracted them. When
+    :func:`_imported_names` itself changes, the recorded entries answer a
+    question the new parser would not ask, so the whole cache is dropped and
+    the parse runs again."""
+    _forget_parsed_imports()
+    changed_tests.test_imports(repo)
+    _forget_parsed_imports()
+
+    def _boom(path, pkg=""):
+        raise AssertionError("trusted entries a different parser produced")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(changed_tests, "_imported_names", _boom)
+        patch.setattr(changed_tests, "_parser_fingerprint", lambda: "another-parser")
+        with pytest.raises(AssertionError):
+            changed_tests.test_imports(repo)
+
+
+def test_a_cache_this_gate_cannot_read_is_a_cold_parse(repo):
+    """Truncated, foreign or half-written: the cache is bookkeeping, so it
+    answers nothing and parsing proceeds."""
+    cache = changed_tests._import_cache_path(repo)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_text("{not json", encoding="utf-8")
+    _forget_parsed_imports()
+    got = changed_tests.test_imports(repo)
+    assert set(got) == {"tests/test_deploy_check.py", "tests/test_mesh.py",
+                        "tests/test_unrelated.py"}
+
+
+def test_the_import_cache_never_shows_up_as_a_worktree_change(repo):
+    """It lives in the git directory, where bookkeeping belongs; a gate that
+    dirtied the tree it measures would trip the very preflight it runs after."""
+    _forget_parsed_imports()
+    changed_tests.test_imports(repo)
+    assert _git(repo, "status", "--porcelain").strip() == ""
+
+
 def test_this_repository_reaches_the_clock_tests_that_have_no_twin():
     """The case the rule was written for, pinned against the real tree.
 

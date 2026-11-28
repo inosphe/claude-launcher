@@ -684,19 +684,8 @@ def _git_index_path(repo: Path) -> Optional[Path]:
     repository's sessions run in -- so both are read here. Anything else
     answers ``None`` and the caller behaves as it did before this existed.
     """
-    dot = repo / ".git"
-    try:
-        if dot.is_dir():
-            return dot / "index"
-        text = dot.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return None
-    if not text.startswith("gitdir:"):
-        return None
-    target = Path(text[len("gitdir:"):].strip())
-    if not target.is_absolute():
-        target = repo / target
-    return target / "index"
+    git = _git_dir(repo)
+    return None if git is None else git / "index"
 
 
 def rearm_racy_check(repo: Path) -> bool:
@@ -1205,22 +1194,147 @@ def test_texts(repo: Path) -> dict:
     return cached
 
 
-#: ``repo`` -> {test module -> the module names it imports}. Parsing 118 test
-#: modules costs ~0.1s, and :func:`select` asks once per changed path.
+#: ``repo`` -> {test module -> the module names it imports}. :func:`select`
+#: asks once per changed path, and a gate run is a new process, so this map
+#: alone would re-parse the whole test tree every time -- 788 modules and
+#: 6.98 s of CPU on this repository (claunch-cc1j6.2).
 _TEST_IMPORTS: dict = {}
+
+#: Kept beside the index, one entry per test module, so the parse is paid by
+#: the first run in a checkout rather than by every run. An entry is trusted
+#: only while the file's ``(mtime_ns, size)`` still matches the one it was
+#: parsed at; ``parser`` is :func:`_imported_names`'s own source hash, so
+#: changing what the parser extracts retires every entry instead of leaving
+#: names the new rule would never have produced. Best effort throughout: a
+#: missing, unreadable, foreign or unwritable cache is a cold parse, never an
+#: error, and the selection cannot depend on it (measured warm: 0.06 s).
+IMPORT_CACHE_VERSION = 1
+
+
+def _git_dir(repo: Path) -> Optional[Path]:
+    """``repo``'s git directory, read rather than asked.
+
+    The same two shapes :func:`_git_index_path` describes: a directory in an
+    ordinary checkout, a ``gitdir: ...`` file in a linked worktree. Anything
+    else answers ``None`` and the caller keeps its old behaviour.
+    """
+    dot = repo / ".git"
+    try:
+        if dot.is_dir():
+            return dot
+        text = dot.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    target = Path(text[len("gitdir:"):].strip())
+    if not target.is_absolute():
+        target = repo / target
+    return target
+
+
+def _parser_fingerprint() -> str:
+    """A hash of :func:`_imported_names` itself, to retire stale entries."""
+    import inspect
+
+    try:
+        source = inspect.getsource(_imported_names)
+    except (OSError, TypeError):
+        return "unknown"
+    return hashlib.sha1(source.encode("utf-8")).hexdigest()[:16]
+
+
+def _import_cache_path(repo: Path) -> Optional[Path]:
+    git = _git_dir(repo)
+    return None if git is None else git / "claunch" / "test-imports-v1.json"
+
+
+def _read_import_cache(repo: Path) -> Optional[dict]:
+    path = _import_cache_path(repo)
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != IMPORT_CACHE_VERSION:
+        return None
+    if data.get("parser") != _parser_fingerprint():
+        return None
+    files = data.get("files")
+    return files if isinstance(files, dict) else None
+
+
+def _write_import_cache(repo: Path, entries: Dict[str, list]) -> None:
+    path = _import_cache_path(repo)
+    if path is None:
+        return
+    payload = {
+        "version": IMPORT_CACHE_VERSION,
+        "parser": _parser_fingerprint(),
+        "files": entries,
+    }
+    tmp: Optional[str] = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".imports-")
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, sort_keys=True)
+        os.replace(tmp, path)
+        tmp = None
+    except OSError:
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def test_imports(repo: Path) -> dict:
-    """What each test module imports, parsed once per repository."""
+    """What each test module imports, parsed once per repository and checkout.
+
+    The parse is reused across processes through the repository's git
+    directory (:data:`IMPORT_CACHE_VERSION`): an entry is trusted only while
+    its file's ``(mtime_ns, size)`` matches, and a change to
+    :func:`_imported_names` drops all of them. A file that no longer matches
+    is parsed again and only that entry is rewritten, so a round that edits
+    one test module pays for one module.
+    """
     key = str(repo.resolve())
     cached = _TEST_IMPORTS.get(key)
-    if cached is None:
-        cached = {
-            f"tests/{path.name}": _imported_names(path)
-            for path in sorted((repo / "tests").glob("test_*.py"))
-        }
-        _TEST_IMPORTS[key] = cached
-    return cached
+    if cached is not None:
+        return cached
+    stored = _read_import_cache(repo) or {}
+    entries: dict = {}
+    current: dict = {}
+    for path in sorted((repo / "tests").glob("test_*.py")):
+        rel = f"tests/{path.name}"
+        try:
+            stat = path.stat()
+        except OSError:
+            stat = None
+        entry = stored.get(rel)
+        hit = False
+        if stat is not None and isinstance(entry, list) and len(entry) == 3:
+            try:
+                hit = entry[0] == stat.st_mtime_ns and entry[1] == stat.st_size
+                names = set(entry[2])
+            except (TypeError, IndexError):
+                hit = False
+            if hit:
+                entries[rel] = names
+                current[rel] = entry
+        if hit:
+            continue
+        entries[rel] = _imported_names(path)
+        if stat is not None:
+            current[rel] = [stat.st_mtime_ns, stat.st_size, sorted(entries[rel])]
+    _TEST_IMPORTS[key] = entries
+    if current != stored:
+        _write_import_cache(repo, current)
+    return entries
 
 
 #: ``repo`` -> {module name -> the ``src`` modules that import it directly}.
