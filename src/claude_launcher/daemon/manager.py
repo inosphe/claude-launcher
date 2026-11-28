@@ -3106,9 +3106,28 @@ class SessionManager:
         durable ending record but not the termination — a user asked for that
         session's context to stay. The session itself sets it on a user's
         "don't close me", and the operator clears it when that ends.
+
+        Clearing it leaves ``keep_alive_granted`` alone (claunch-rbl1f): that
+        marker is the history of the daemon's one-time grant, not the state of
+        the flag, so a flag somebody turns off stays off.
         """
         session = self.get(name)
         session.sdef = replace(session.sdef, keep_alive=bool(on))
+        self.persist()
+        return session
+
+    def set_keep_alive_granted(self, name: str, on: bool) -> AnySession:
+        """Record (or clear) that the daemon granted this session keep-alive.
+
+        ``keep_alive`` is the flag as it stands now and may be turned off by
+        the user or the session itself; this marker is the history of the
+        grant (claunch-rbl1f). The operator keep-alive pass reads it so that a
+        session is granted exactly once: with the marker set it never touches
+        the flag again, which is what lets a cleared flag stay cleared across
+        passes and daemon restarts.
+        """
+        session = self.get(name)
+        session.sdef = replace(session.sdef, keep_alive_granted=bool(on))
         self.persist()
         return session
 

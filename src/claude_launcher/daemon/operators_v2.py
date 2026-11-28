@@ -1718,12 +1718,16 @@ def install(app, *, create=None, gates=None, work=None):
         if status >= 300:
             return web.json_response(payload, status=status)
         ops.bind(rec, payload["name"])
-        # An operator session always carries keep-alive (claunch-higqx,
-        # daemon/operator_keepalive.py): set it now, before any clock looks.
+        # An operator session carries keep-alive from the moment it is bound
+        # (claunch-higqx, claunch-rbl1f): the flag, and the marker that says
+        # the one-time grant was made here -- set now, before any clock looks.
+        # With the marker recorded the keep-alive pass never grants it again,
+        # so a user who clears the flag on this session keeps it cleared.
         try:
             ops.manager.set_keep_alive(payload["name"], True)
+            ops.manager.set_keep_alive_granted(payload["name"], True)
             payload["keep_alive"] = True
-        except Exception:  # noqa: BLE001 -- the hold pass sets it again
+        except Exception:  # noqa: BLE001 -- the hold pass grants it again
             log.exception("operator keep-alive of %r failed", payload["name"])
         return web.json_response(payload, status=201)
 
