@@ -9,7 +9,8 @@ T4 posting to a closed thread reopens it
 T5 list orders open before closed and reports open/agent_seq; rail counts
    per session
 T6 bad input: empty title/text, unknown thread, too many open threads
-T7 read pages with after/limit
+T7 read pages with after/limit; an answer with messages left carries
+   ``next``, the id the next page starts after (claunch-trh9f.16)
 T8 history: every session's threads, newest activity first, paged, filtered
    by session and status, each with its last messages (claunch-8k02k)
 T9 images on a message, from the user (claunch-shl2r) or the agent
@@ -190,6 +191,26 @@ def test_t7_read_pages(st):
     assert st.read(tid, after=seqs[-1])["messages"] == []
     with pytest.raises(S.ThreadError):
         st.read(tid, after="x")
+
+
+def test_t7_read_says_where_the_next_page_starts(st):
+    """claunch-trh9f.16: an answer that left messages behind carries ``next``,
+    the id of the last message it returned -- the cursor ``after`` takes back.
+    A caller pages without unpacking the last message, and an answer that was
+    already whole keeps the fields it had (no ``next``)."""
+    tid = st.open(S.USER, "s1", "long")["thread"]["id"]
+    for i in range(5):
+        st.post(S.USER, tid, f"m{i}")
+    first = st.read(tid, limit=2)
+    assert first["more"] is True and first["next"] == first["messages"][-1]["id"]
+    second = st.read(tid, after=first["next"], limit=2)
+    assert [m["body"] for m in second["messages"]] == ["m2", "m3"]
+    assert second["more"] is True and second["next"] == second["messages"][-1]["id"]
+    whole = st.read(tid, after=second["next"], limit=2)
+    assert [m["body"] for m in whole["messages"]] == ["m4"]
+    assert whole["more"] is False and "next" not in whole
+    # paging back from the end never has a next page, so it never names one
+    assert "next" not in st.read(tid, before=0, limit=2)
 
 
 def test_t7_read_pages_from_the_end(st):

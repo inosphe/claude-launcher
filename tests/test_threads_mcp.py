@@ -545,6 +545,86 @@ def test_a_default_read_is_the_unread_and_five_before(monkeypatch, tmp_path):
     assert [m["body"][:10] for m in back["messages"]] == ["question 6", "answer 6 y", "question 7"]
 
 
+def test_a_read_previews_each_body_and_full_restores_it(monkeypatch, tmp_path):
+    """claunch-trh9f.16: paging to check a ``reply_to`` id or to skim a long
+    thread paid for every body in full. A brief read cuts each body to
+    ``BODY_PREVIEW`` characters and says the whole length in ``body_chars``
+    with a ``note``; ``bodies="full"`` and ``full=true`` give the original
+    back -- the two restore paths the parent accepted the plan on."""
+    store, tid, _client, _ = _thread(tmp_path, monkeypatch, messages=2)
+    whole = [m["body"] for m in store.read(tid)["messages"]]
+    assert len(whole[0]) == len("question 0 ") + 200 > threads_mcp.BODY_PREVIEW   # the pairs are long enough to cut
+    out = threads_mcp.call_tool("thread_read", {"thread_id": tid, "after": 0})
+    m = out["messages"][0]
+    assert len(m["body"]) == threads_mcp.BODY_PREVIEW + 1 and m["body"].endswith("…")
+    assert m["body"][:-1] == whole[0][:threads_mcp.BODY_PREVIEW]
+    assert m["body_chars"] == len(whole[0])
+    assert "4 message body(ies)" in out["note"] and 'bodies="full"' in out["note"]
+    by_arg = threads_mcp.call_tool("thread_read", {"thread_id": tid, "after": 0, "bodies": "full"})
+    assert [x["body"] for x in by_arg["messages"]] == whole
+    assert "body_chars" not in by_arg["messages"][0] and "note" not in by_arg
+    by_full = threads_mcp.call_tool("thread_read", {"thread_id": tid, "after": 0, "full": True})
+    assert [x["body"] for x in by_full["messages"]] == whole
+    assert "user_reads" in by_full["thread"], "full=true is still the daemon's own answer"
+    # a short body is not cut and still says how long it is
+    store.post("user", tid, "short")
+    tail = threads_mcp.call_tool("thread_read", {"thread_id": tid, "before": "0", "limit": 1})
+    assert tail["messages"][0]["body"] == "short" and tail["messages"][0]["body_chars"] == 5
+
+
+def test_a_preview_keeps_the_fields_a_reader_acts_on(monkeypatch, tmp_path):
+    """The cut is on the body alone (the choice claunch-trh9f.16 records):
+    images, the gate card in ``data``, ``reply_to`` and ``embeds`` stay, so a
+    previewed read still says there is a picture to open, a gate to answer
+    and a message the reply quotes."""
+    from claude_launcher.threads import store as S
+    store = S.ThreadStore(tmp_path / "fields.sqlite3")
+    tid = store.open("user", "s7", "t", "first")["thread"]["id"]
+    img = {"name": "0123456789abcdef0123.png", "type": "image/png", "bytes": 12}
+    pic = store.post("s7", tid, "y" * 400, images=[img])["message"]["id"]
+    ask = store.post("s7", tid, "z" * 400, kind="ask",
+                     data={"type": "approve", "choices": [], "answer": None})["message"]["id"]
+    store.post("s7", tid, "w" * 400, reply_to=pic, embeds=["m-1a2b3c4d", "th-9f8e7d/m-5a6b7c8d"])
+    monkeypatch.setattr(threads_mcp, "_client", lambda: StoreClient(store))
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    out = threads_mcp.call_tool("thread_read", {"thread_id": tid, "after": 0})
+    by_id = {m["id"]: m for m in out["messages"]}
+    assert by_id[pic]["images"] == [img] and len(by_id[pic]["body"]) <= threads_mcp.BODY_PREVIEW + 1
+    assert by_id[ask]["data"] == {"type": "approve", "choices": [], "answer": None}
+    assert by_id[ask]["kind"] == "ask"
+    quoted = [m for m in out["messages"] if m.get("reply_to")][0]
+    stored = store.read(tid)["messages"][-1]
+    assert quoted["reply_to"] == pic and quoted["embeds"] == stored["embeds"]
+
+
+def test_a_read_says_where_the_next_page_starts(monkeypatch, tmp_path):
+    """claunch-trh9f.16: the daemon's ``next`` (the id the next page starts
+    after) reaches the tool answer, so a caller pages with
+    ``after=<next>`` instead of unpacking the last message."""
+    _store, tid, _client, _ = _thread(tmp_path, monkeypatch, messages=3)
+    first = threads_mcp.call_tool("thread_read", {"thread_id": tid, "after": 0, "limit": 2})
+    assert first["more"] is True and first["next"] == first["messages"][-1]["id"]
+    rest = threads_mcp.call_tool("thread_read", {"thread_id": tid, "after": first["next"], "limit": 2})
+    assert [m["body"][:8] for m in rest["messages"]] == ["question", "answer 1"]
+    assert rest["more"] is True and rest["next"] == rest["messages"][-1]["id"]
+    last = threads_mcp.call_tool("thread_read", {"thread_id": tid, "after": rest["next"], "limit": 2})
+    assert [m["body"][:8] for m in last["messages"]] == ["question", "answer 2"]
+    assert last["more"] is False and "next" not in last
+
+
+def test_bodies_is_preview_or_full(monkeypatch):
+    """The schema names the two values, and a call that passes another one is
+    refused here rather than silently answered as a preview."""
+    client = Client()
+    monkeypatch.setattr(threads_mcp, "_client", lambda: client)
+    monkeypatch.setenv("CLAUNCH_SESSION", "s7")
+    prop = {t["name"]: t for t in threads_mcp.TOOLS}["thread_read"]["inputSchema"]["properties"]["bodies"]
+    assert prop["enum"] == ["preview", "full"] and str(threads_mcp.BODY_PREVIEW) in prop["description"]
+    with pytest.raises(threads_mcp.ThreadMcpError, match="bodies"):
+        threads_mcp.call_tool("thread_read", {"thread_id": "th-1", "bodies": "some"})
+    assert client.calls == [], "the refusal comes before any request"
+
+
 def test_a_never_read_thread_reads_whole(monkeypatch, tmp_path):
     """An owner that has read nothing gets every message (all unread)."""
     from claude_launcher.threads import store as S

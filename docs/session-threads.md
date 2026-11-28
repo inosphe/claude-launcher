@@ -701,6 +701,8 @@ feed 모드의 한 페이지는 스레드 20개를 싣는다. 각 카드가 스�
 |---|---|
 | 쓰기(`thread_reply`·`thread_ask`·`thread_open` 등) | `thread`는 `{id, status, guests?}`, `message`는 `{id, reply_to, kind}` — 방금 쓴 본문과 쓰레드 뷰를 다시 싣지 않는다. `mentions` 같은 나머지 키는 그대로다 |
 | `thread_read` | 소유 세션: `agent_read` 이후 메시지 + 그 앞 5개(`has_older`가 더 앞이 있는지 알린다). 읽은 적 없는 쓰레드는 전체. 게스트: 최근 10개. `after`·`before`·`limit` 중 하나라도 주면 그 조회를 그대로 한다 |
+| `thread_read`의 메시지 (claunch-trh9f.16) | 각 `body`를 앞 200자로 자르고 `body_chars`에 전체 길이를 싣는다(잘린 본문이 있으면 응답에 그 사실과 `bodies="full"` 안내를 `note`로 단다). `images`·`data`·`reply_to`·`files`·`ref`·`embeds`는 그대로 남는다. `bodies="full"` 또는 `full: true`면 본문이 온전히 온다. 데몬 응답은 그대로다 |
+| `thread_read`의 다음 쪽 (claunch-trh9f.16) | 남은 메시지가 있으면(`more: true`) `next`에 그 응답의 마지막 메시지 `id`가 실린다 — 그 값을 `after`로 주면 다음 쪽이다. 남은 것이 없으면 키가 없다 |
 | `thread_list`·`thread_read`의 `thread` | `user_reads`·`last`의 본문 전체를 빼고 `last`는 `{id, author, at, excerpt}`(160자)로 줄인다. `guests`는 세션 이름 목록이다 |
 
 라우팅: 답장이 **멘션을 하나도 갖지 않으면 인용한 메시지의 작성자**에게 타자된다 — 게스트의 메시지에 답하면

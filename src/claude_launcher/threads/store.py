@@ -1437,7 +1437,13 @@ class ThreadStore:
         read continues there.
 
         A guest reading the thread gets its own position back as
-        ``thread.guest`` (``read_seq``, after this read)."""
+        ``thread.guest`` (``read_seq``, after this read).
+
+        ``next`` (claunch-trh9f.16) is where the next page starts: the ``id``
+        of the last message returned, which ``after`` takes back as its cursor.
+        It rides only on an answer that left messages behind (``more``), so a
+        caller can page without unpacking the last message and an answer that
+        was already whole keeps the fields it had."""
         if unread:
             before = None
         back = before is not None
@@ -1545,6 +1551,15 @@ class ThreadStore:
                 g = self._guest_row(db, tid, reader)
                 view["guest"] = {"read_seq": int(g["read_seq"]) if g is not None else 0}
             out = {"thread": view, "messages": messages, "more": more, "has_older": older, "before": bool(back)}
+            if more:
+                # Where the next page starts, named the way a reader is given
+                # messages: the id of the last one here, which ``after`` takes
+                # back (claunch-trh9f.16). Without it a caller that pages by
+                # ``after`` has to unpack the last message's id itself, and one
+                # that does not is left with a short answer and no way to tell.
+                # Only an answer with something left carries it, so an answer
+                # that was already whole keeps the fields it had.
+                out["next"] = messages[-1]["id"]
             if window is not None:
                 out["window"] = window
             return out

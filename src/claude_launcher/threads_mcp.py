@@ -72,7 +72,10 @@ the body just written. ``thread_read`` with no cursor returns the messages
 this session has not read plus the ``READ_CONTEXT`` before them; a guest
 gets the same from its own read position (``read_seq``), at most
 ``GUEST_UNREAD`` unread at a time, and the last ``GUEST_TAIL`` on its first
-read (claunch-2ybw3.10); ``after``, ``before`` and ``limit`` page the rest. Every tool
+read (claunch-2ybw3.10); ``after``, ``before`` and ``limit`` page the rest.
+Each message body comes back cut to ``BODY_PREVIEW`` characters unless the
+call asks for ``bodies="full"`` (claunch-trh9f.16), and an answer that left
+messages behind carries ``next``, the id to page from. Every tool
 takes ``full: true`` for the daemon's whole answer. The four counts and
 whether an answer is brief by default are daemon settings read on every call
 (:data:`SETTINGS`, claunch-2ybw3.16); the constants are their defaults. The daemon's own routes
@@ -116,6 +119,13 @@ GUEST_TAIL = 10
 GUEST_UNREAD = 50
 #: Characters of the last message thread_list shows per thread.
 EXCERPT = 160
+#: Characters of each message body a preview thread_read shows
+#: (claunch-trh9f.16): paging to check a ``reply_to`` id or to skim a long
+#: thread paid for every body in full, so a brief answer cuts them. The full
+#: text is one argument away (``bodies="full"``, or ``full=true``).
+BODY_PREVIEW = 200
+#: The two ``bodies`` values, and the default.
+BODIES = ("preview", "full")
 
 #: The four numbers above and the brief default are daemon settings
 #: (claunch-2ybw3.16): setting key -> (the constant it defaults to, lowest,
@@ -210,8 +220,13 @@ TOOLS = [
                     f"{READ_CONTEXT}, {GUEST_UNREAD} and {GUEST_TAIL}); 'has_older' says whether more precede them. "
                     "Pass before=<message id> "
                     "(with limit) to walk back through older messages, or after=<message id> to get only "
-                    "what came after a message you already have. A user message may carry images: each "
+                    "what came after a message you already have; when messages are left over 'more' is true "
+                    "and 'next' is the id to pass as the next call's 'after'. A user message may carry "
+                    "images: each "
                     "entry of its 'images' has the file's 'path' on this machine -- open it to see the picture. "
+                    f"Each body is cut to {BODY_PREVIEW} characters ('body_chars' is its whole length) and a "
+                    "note says so; pass bodies=\"full\" (or full=true) for the whole text when you read to "
+                    "act on it -- a review opinion, a decision, a plan. "
                     "Name a message by its 'id' ('m-xxxxxxxx'): that is the only id a message has here, and the "
                     "only one the person reading the thread ever sees.",
      "inputSchema": {"type": "object", "properties": {
@@ -222,7 +237,12 @@ TOOLS = [
                     "description": "only messages before this one (m-xxxxxxxx), the newest 'limit' of them; "
                                    "'0' is the end of the thread"},
          "limit": {"type": "integer", "description": "at most this many messages (default 500 with after; "
-                                                     "with before, the page size)"}, **_FULL},
+                                                     "with before, the page size)"},
+         "bodies": {"type": "string", "enum": list(BODIES),
+                    "description": f"how much of each message's text: 'preview' (default) cuts body to its "
+                                   f"first {BODY_PREVIEW} characters and adds body_chars, keeping every other "
+                                   "field; 'full' returns the whole bodies"},
+         **_FULL},
          "required": ["thread_id"]}},
     {"name": "thread_reply",
      "description": "Write a message in one of your threads. The text is GitHub-flavored markdown, "
@@ -498,7 +518,18 @@ def _brief_list(doc: dict, excerpt: int = EXCERPT) -> dict:
     return out
 
 
-def _brief_read(doc: dict) -> dict:
+def _brief_read(doc: dict, bodies: str = "preview") -> dict:
+    """A read's brief answer: the thread without its read log, and the
+    messages without the quoted original the daemon attaches to each reply.
+
+    ``bodies`` says how much of each message's text comes back
+    (claunch-trh9f.16). ``preview`` (the default) keeps every other field --
+    ``images``, the gate card in ``data``, ``reply_to``, ``files``, ``ref``,
+    ``embeds`` -- and cuts ``body`` to :data:`BODY_PREVIEW` characters with
+    ``body_chars`` carrying the whole length, because paging to check a
+    ``reply_to`` id or to skim a long thread paid for every body in full.
+    ``full`` leaves the bodies whole. Either way a ``note`` says a body was
+    cut and how to get it back."""
     out = dict(doc)
     if isinstance(doc.get("thread"), dict):
         out["thread"] = _brief_thread(doc["thread"], last=False)
@@ -508,6 +539,21 @@ def _brief_read(doc: dict) -> dict:
         # carried twice when both are in the page
         out["messages"] = [{k: v for k, v in m.items() if k != "reply_to_message"} if isinstance(m, dict) else m
                            for m in doc["messages"]]
+        if bodies == "preview":
+            cut = 0
+            previewed = []
+            for m in out["messages"]:
+                body = m.get("body") if isinstance(m, dict) else None
+                if isinstance(body, str):
+                    m = {**m, "body_chars": len(body)}
+                    if len(body) > BODY_PREVIEW:
+                        m["body"] = body[:BODY_PREVIEW] + "…"
+                        cut += 1
+                previewed.append(m)
+            out["messages"] = previewed
+            if cut:
+                out["note"] = (f"{cut} message body(ies) cut to {BODY_PREVIEW} characters (body_chars is "
+                               "the whole length); pass bodies=\"full\" (or full=true) for the whole text")
     return out
 
 
@@ -587,6 +633,9 @@ def call_tool(name: str, args: dict) -> dict:
         return doc if full else _brief_list(doc, pol["thread_list_excerpt"])
     if name == "thread_read":
         tid = _tid(args)
+        bodies = str(args.get("bodies") or "preview")
+        if bodies not in BODIES:
+            raise ThreadMcpError(f"bodies is {' or '.join(BODIES)}")
         if all(args.get(k) is None for k in ("after", "before", "limit")):
             doc = _masked(_read_recent(c, me, tid, pol))
         else:
@@ -599,7 +648,7 @@ def call_tool(name: str, args: dict) -> dict:
             if args.get("limit") is not None:
                 q["limit"] = int(args["limit"])
             doc = _masked(c.get(f"/api/threads/{tid}?" + urllib.parse.urlencode(q)))
-        return doc if full else _brief_read(doc)
+        return doc if full else _brief_read(doc, bodies)
     res = _write(c, me, name, args)
     return res if full else _brief_write(res)
 

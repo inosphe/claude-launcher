@@ -14,11 +14,17 @@ in the terminal as usual.
 
 - `thread_read` returns the messages you have not read and the five before
   them — as a guest too, from where you last read, at most fifty unread at a
-  time (`more: true` means call it again for the rest), and the last ten on
+  time, and the last ten on
   your first read (those three counts are daemon settings, Settings ▸ Session
   usage; the numbers here are the defaults); `before="m-…"` with `limit` walks further
   back, `after="m-…"` reads on from a message you have (use it to pick a topic
-  back up). Your read is not the person's read: it moves your own unread
+  back up). An answer that left messages behind says so in `more: true` and
+  names where the next page starts in `next` — pass that id as `after` to read
+  on. Each body comes back cut to 200 characters, with `body_chars` giving the
+  whole length, which is enough to see who said what and which message to
+  answer; a `note` says how many were cut. Read with `bodies="full"` (or
+  `full: true`) when you act on the text itself — a review opinion, a
+  decision, a plan — because a cut body is not the message. Your read is not the person's read: it moves your own unread
   count, not the position the timeline closes a report on. That one moves
   only when the person opens the thread in the dashboard.
 - `thread_list` shows your threads with unread counts.
