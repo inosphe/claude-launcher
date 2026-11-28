@@ -54,8 +54,13 @@ check("...nor the per-launch identity rows the launch record also leaves out",
         .filter((n) => FIELDS.includes(n)), []);
 check("the rows the reload lost are all kept",
       ["cwd", "profile", "harness", "borrow", "null_token", "model", "effort",
-       "mesh", "role", "workflow", "worktree_mode", "beads", "args"]
+       "mesh", "role", "workflow", "worktree_mode", "args"]
         .filter((n) => !FIELDS.includes(n)), []);
+/* The Board answer is this launch's, not the browser's (claunch-az237.25):
+   kept, it put the previous launch's issue back on the next New session and
+   into its run. It stays out with the issue pick it travels with. */
+check("the Board answer is not kept",
+      FIELDS.includes("beads"), false);
 check("each row is restored after the rows its options follow",
       ["cwd", "profile", "harness", "borrow", "model"].map((n) => FIELDS.indexOf(n))
         .every((v, i, a) => i === 0 || v > a[i - 1]) &&
@@ -264,14 +269,18 @@ async function main() {
   const saved = JSON.parse(stored["claunch_new_form:b"]);
   check("an operator's change writes the rows it can see",
         [saved.cwd, saved.profile, saved.harness, saved.args, saved.codex_yolo,
-         saved.beads, saved.worktree_mode, saved.role, saved.workflow],
-        ["F:/b", "home", "codex", "--verbose", true, "none", "new", "", "improv-leader"]);
+         saved.worktree_mode, saved.role, saved.workflow],
+        ["F:/b", "home", "codex", "--verbose", true, "new", "", "improv-leader"]);
+  check("...and not the Board answer, which belongs to this launch",
+        "beads" in saved, false);
   check("...and nothing a launch spends", [saved.name, saved.task], [undefined, undefined]);
   check("a greyed row is not written", "borrow" in saved, false);
-  stored["claunch_new_form:b"] = JSON.stringify({ ...saved, borrow: "lead" });
+  stored["claunch_new_form:b"] = JSON.stringify({ ...saved, borrow: "lead", beads: "none" });
   ctx.save();
   check("...and keeps what the draft last held for it",
         JSON.parse(stored["claunch_new_form:b"]).borrow, "lead");
+  check("...while an older draft's Board answer is dropped from the record",
+        "beads" in JSON.parse(stored["claunch_new_form:b"]), false);
   form.borrow.disabled = false;
 
   view = { mode: "spawn" };
@@ -299,9 +308,9 @@ async function main() {
         [form.cwd.value, form.profile.value, form.harness.value, form.borrow.value,
          form.null_token.checked, form.model.value, form.effort.value,
          form.skip_permissions.checked, form.auto_compact.checked, form.args.value,
-         form.mesh.value, form.role.value, form.workflow.value, form.beads.value],
+         form.mesh.value, form.role.value, form.workflow.value],
         ["F:/b", "home", "claude", "lead", true, "sonnet", "high", true, true,
-         "--verbose", "team", "leader", "improv-leader", "none"]);
+         "--verbose", "team", "leader", "improv-leader"]);
   check("the Profile row is restored although it was never empty",
         form.profile.value, "home");
   check("the lender waits for its list, the role for its mesh's list",
@@ -313,7 +322,8 @@ async function main() {
         ctx.wfPicked(), true);
   check("the worktree mode is parked for the sync that can carry it",
         [ctx.parked(), calls.includes("worktree-sync")], ["new", true]);
-  check("the board answer's own listener runs", calls.includes("beads-row"), true);
+  check("the board answer a draft still holds is not put back",
+        [form.beads.value, calls.includes("beads-row")], ["new", false]);
   check("restoring writes nothing back", JSON.parse(stored["claunch_new_form:b"]).workflow,
         "improv-leader");
   check("...and leaves the save open again", ctx.restoring(), false);
@@ -334,6 +344,8 @@ async function main() {
   check("a value with no option is not forced onto its row",
         [form.cwd.value, form.profile.value, form.role.value, form.beads.value],
         ["", "work", "", "new"]);
+  check("...and a stale Board answer is left off the row the same way",
+        form.beads.value, "new");
   check("...while the rows it does offer still come back",
         form.model.value, "opus");
 
