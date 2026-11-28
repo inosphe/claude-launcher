@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import dataclasses
 import re
 import time
 from datetime import datetime
@@ -130,6 +131,17 @@ def test_no_second_http_path_for_delivering_messages():
         "these post to the raw /keys passthrough; automated senders must use "
         "POST /api/sessions/{name}/deliver:\n  " + "\n  ".join(sorted(set(offenders)))
     )
+
+
+@pytest.fixture(autouse=True)
+def _fast_readiness(monkeypatch):
+    """Delivery waits out INPUT_SETTLE (3 s) before its first paste into a TUI
+    that has just taken the keyboard, and PASTE_ENTER_DELAY (0.15 s) before
+    the submitting Enter. The waits are not what this module pins -- which
+    writes carry a message is -- and each test that does pin a wait sets its
+    own value in its body, after this fixture."""
+    monkeypatch.setattr(session_mod, "INPUT_SETTLE", 0.0)
+    monkeypatch.setattr(session_mod, "PASTE_ENTER_DELAY", 0.0)
 
 
 @pytest.fixture(autouse=True)
@@ -345,6 +357,19 @@ def _codex_with_turns(monkeypatch, *, turn_after_enters):
     monkeypatch.setattr(session_mod, "PASTE_ENTER_DELAY", 0.0)
     monkeypatch.setattr(session_mod, "PASTE_RENDER_TIMEOUT", 0.0)
     monkeypatch.setattr(session_mod, "SUBMIT_CONFIRM_TIMEOUT", 0.1)
+    # Codex declares its own pacing (harnesses.yaml: paste_enter_delay 0.2),
+    # and that entry overrides PASTE_ENTER_DELAY at both Enter writes. These
+    # tests pin which writes arrive, not how they are paced; the tests that do
+    # watch the pacing sleep read it back from this same lookup.
+    registry = session_mod.harness_registry
+    entry = registry.get("codex")
+    real_get = registry.get
+    monkeypatch.setattr(
+        registry, "get",
+        lambda name, doc=None: (
+            dataclasses.replace(entry, paste_enter_delay=0.0)
+            if name == "codex" else real_get(name, doc)),
+    )
     s, writes = _fake_session(bracketed=True)
     s.sdef = SessionDef(name="s", harness="codex")
     s._activity = Detector("codex")
