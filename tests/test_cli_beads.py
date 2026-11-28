@@ -1045,6 +1045,76 @@ def test_the_br_message_flag_is_gone_because_bd_has_none():
     assert cli_beads.flag_text_positionals(list(already)) == already
 
 
+@pytest.mark.parametrize("flag", ["--body-file", "--description-file"])
+def test_a_file_flag_bd_does_not_have_is_left_for_bd_to_refuse(flag):
+    """``bd create`` takes these two; ``bd comments add`` does not
+    (claunch-dwstn).
+
+    Measured on bd 1.3.4: ``bd comments add --help`` offers ``-a/--author``
+    and ``-f/--file`` only, and ``bd comments add <id> --body-file x`` exits
+    1 ``unknown flag: --body-file``.
+
+    Missing from :data:`COMMENTS_ADD_VALUE_OPTIONS`, the flag and its path
+    were two positionals in the shape :func:`flag_text_positionals` rewrites,
+    so the call reached bd as ``... -- --body-file x``: exit 0, the flag and
+    path stored AS the comment text, the file never read. 37 comments landed
+    that way before anyone noticed. Listed as a VALUE option, the path is the
+    flag's value, the shape stops matching, and bd gets the call as written.
+    """
+    assert flag in cli_beads.COMMENTS_ADD_VALUE_OPTIONS
+    # A value option, not text: there is no such flag to bind a value onto.
+    assert flag not in cli_beads.TEXT_OPTIONS
+
+    given = ["comments", "add", "x-1", flag, "body.md"]
+    assert cli_beads.bind_text_values(list(given)) == given
+    assert cli_beads.flag_text_positionals(list(given)) == given, (
+        "the flag's path must stay its value, not become the comment body"
+    )
+    # The scan reads the id as the one positional; the path is the VALUE.
+    assert cli_beads._positional_slots(
+        given[2:], cli_beads.COMMENTS_ADD_VALUE_OPTIONS, cli_beads.COMMENTS_ADD_FLAGS
+    ) == [0]
+    # A dash-leading body in the same call still moves, behind ``--``.
+    assert cli_beads.flag_text_positionals(
+        ["comments", "add", "x-1", flag, "body.md", "- branch: x"]
+    ) == ["comments", "add", "x-1", flag, "body.md", "--", "- branch: x"]
+
+
+@pytest.mark.parametrize("flag", ["--body-file", "--description-file"])
+def test_bd_refuses_the_file_flag_and_the_refusal_reaches_the_caller(
+    repo, monkeypatch, flag
+):
+    """End to end: the caller's words reach bd untouched, and bd's own
+    refusal is what the caller gets back.
+
+    The last command's output is not captured, so ``unknown flag:
+    --body-file`` is printed by bd itself; ``run`` only returns its code. A
+    rewrite here would turn that refusal into a stored comment (see the test
+    above), so the argv is asserted word for word.
+    """
+    beads = repo / ".beads"
+    beads.mkdir()
+    (beads / "beads.db").write_bytes(b"")
+    seen = []
+
+    def run(cmd, **kwargs):
+        if cmd and cmd[0] == "git":
+            return REAL_RUN(cmd, **kwargs)
+        seen.append(list(cmd))
+        return type("Done", (), {
+            "returncode": 1, "stdout": "", "stderr": f"unknown flag: {flag}"})()
+
+    monkeypatch.setattr(cli_beads.subprocess, "run", run)
+    monkeypatch.setattr(cli_beads.shutil, "which", lambda name: r"C:\bin\bd.exe")
+    args = ["comments", "add", "x-1", flag, "body.md"]
+    assert cli_beads.run(list(args), cwd=str(repo)) == 1
+    (launch,) = seen
+    assert launch[0] == cli_beads.BINARY
+    assert launch[-len(args):] == args, (
+        "the flag and its path must reach bd as the caller wrote them"
+    )
+
+
 # --------------------------------------------------------------------------- #
 # br 0.7's engine writes files beside the database
 # --------------------------------------------------------------------------- #

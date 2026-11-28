@@ -1369,12 +1369,26 @@ CREATE_FLAGS = GLOBAL_FLAGS + (
 #: this binary does not have fails visibly instead of being translated into
 #: something else -- and ``--`` is what the caller should use, which
 #: :func:`flag_text_positionals` does for a dash-leading body.
+#:
+#: **``--body-file``/``--description-file`` are listed for that same end
+#: state, and they earned it the hard way** (claunch-dwstn). ``bd create``
+#: accepts both; ``bd comments add`` does not (measured on bd 1.3.4: ``bd
+#: comments add <id> --body-file x`` exits 1 ``unknown flag:
+#: --body-file``). Missing from this table, ``--body-file`` and its path were
+#: two positionals, ``comments add <id> --body-file x`` had the shape
+#: :func:`flag_text_positionals` rewrites, and the call went to bd as
+#: ``comments add <id> -- --body-file x`` -- which bd stored as the comment
+#: TEXT. Exit 0, file never read, 37 comments landed that way before anyone
+#: noticed. Listed as VALUE options, the path is the flag's value, the shape
+#: stops matching, and bd refuses the call in its own words.
 COMMENTS_ADD_VALUE_OPTIONS = GLOBAL_VALUE_OPTIONS + (
     "--file", "-f",
     # ``-a`` is bd 1.3.4's short form (``bd comments add --help``); br had
     # only the long name, so it is separate here rather than an alias.
     "--author", "-a",
     "--message", "-m",
+    # ``bd create``'s file options, which ``bd comments add`` does not have.
+    "--body-file", "--description-file",
 )
 COMMENTS_ADD_FLAGS = GLOBAL_FLAGS
 
