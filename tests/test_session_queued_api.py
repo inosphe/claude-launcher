@@ -300,12 +300,26 @@ def test_flush_overrules_the_idle_gate_but_still_waits_for_the_paste(
     The flush types anyway — that is the operator's call to make. What it does
     NOT do is skip ``Session.deliver``'s own wait for the keyboard to fall
     quiet; that wait is about the paste landing intact, not about politeness.
-    Its bound is shortened here so the test does not sit out the real one.
+    Its bound -- ``FORCE_TYPING_GRACE``, 1.5 s in production -- is shortened
+    here so the test does not sit out the real one, and a spy on
+    ``await_keyboard_quiet`` pins that the wait is entered with that bound:
+    without it, deleting the wait would leave this test green
+    (claunch-cc1j6).
     """
     from claude_launcher.daemon import session as session_mod
 
     _register_py_harness()
+    graceful = 0.2
+    monkeypatch.setattr(session_mod, "FORCE_TYPING_GRACE", graceful)
     monkeypatch.setattr(session_mod, "TYPING_HOLD_TIMEOUT", 0.5)
+    waits = []
+    original_quiet = session_mod.Session.await_keyboard_quiet
+
+    async def spy_quiet(self, **kwargs):
+        waits.append(kwargs)
+        return await original_quiet(self, **kwargs)
+
+    monkeypatch.setattr(session_mod.Session, "await_keyboard_quiet", spy_quiet)
 
     async def run():
         mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
@@ -342,8 +356,14 @@ def test_flush_overrules_the_idle_gate_but_still_waits_for_the_paste(
             assert body["flushed"] == 1
             assert mm.queued_for_session("s1") == []
             # ...and it went through deliver(), which is what kept the paste
-            # safe: the keyboard wait was entered, not skipped
+            # safe: the keyboard wait was entered, not skipped, and bounded by
+            # the shortened grace above
             assert session.keyboard_busy() is True
+            # The flush enters the wait exactly once, bounded by the grace
+            # patched in at the top (a delivery that skipped the wait, or took
+            # the production bound, fails here).
+            bounded = [w for w in waits if w.get("timeout") is not None]
+            assert [w["timeout"] for w in bounded] == [graceful], waits
 
             await mgr.shutdown_all()
         finally:
