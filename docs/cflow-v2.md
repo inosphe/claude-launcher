@@ -5532,17 +5532,37 @@ remote_sync: {type: enum, choices: [off, pr, all], default: pr, set_by: [user]}
 - **green 접두가 없으면 배치를 열지 않는다.** `empty`로 돌아가고 reason에
   `merge train: no green prefix @ master <sha>`와 `claunch merge-train status`의
   repos note를 적는다. 개별 심사로 폴백하지 않는다(사용자 결정 d-mismatch).
-- **머지 직전 대조 셋.** (1) 배치 시작 전에 `git rev-parse master`가 트레인의
-  `base`와 같아야 한다. 다르면 아무것도 머지하지 않고 배치 전체를 deferred로
-  두고 `r<회차>: merge train: base moved <base> -> <master> @ master <master>`
-  note를 남긴다. (2) 후보마다 머지 직전에 다시 잰다. (3) 머지 뒤
-  `git rev-parse master^{tree}`가 트레인 행의 `tree`와 같아야 한다. 다르면 그
-  자리에서 멈추고 `fail`로 보고하며 master는 되돌리지 않는다.
-- **한 저장소에 리더가 둘일 때의 실패 갈래.** 트레인은 두 리더의 행을 함께
-  쌓으므로, 자기 `landing` 컬렉션 밖의 행을 뺀 이 배치의 머지 집합은 트레인의
-  누적 접두와 다르고 `master^{tree}` 대조가 실패한다. 그때는 그 자리에서 `fail`로
-  멈추고 **master를 되돌리지 않는다.** 리더별로 트레인을 가르는 대안은 측정 창
-  grant를 리더 수만큼 쓰게 되므로 2026-11-28 사용자 결정으로 채택하지 않았다.
+- **머지 목록은 트레인 접두의 1행부터 연속이어야 한다.** 아래 대조의 `p`는
+  배치 순번이 아니라 **그 행의 접두 위치**다. `integrate-preflight`가 접두의
+  앞쪽 행을 뺄 수 있으므로(리더 `landing` 밖 행, tip 불일치, `admit` 거절,
+  PR 확인) 둘은 다르다. 배치의 첫 후보가 `p > 1`이면 아무것도 머지하지 않고
+  배치 전체를 deferred로 두고 note를
+  `r<회차>: merge train: prefix not contiguous from row 1 @ master <master>`로
+  적는다. 앞 행이 빠진 접두의 뒤 행은 누적 `tree`를 이룰 수 없고, 모른 채
+  머지하면 master가 전진한 뒤에야 대조가 어긋난다(claunch-ary2g.1.3.1).
+  접두의 꼬리를 빼는 것은 이 규칙에 걸리지 않는다.
+- **머지 직전 대조 셋.** 행의 `tree`는 **그 행까지 접두를 순서대로 머지한
+  결과의 트리**이므로 비교 기준도 행마다 다르다. (1) `p == 1`인 후보 직전에
+  `git rev-parse master`가 트레인의 `base`와 같아야 한다. 다르면 아무것도
+  머지하지 않고 배치 전체를 deferred로 두고
+  `r<회차>: merge train: base moved <base> -> <master> @ master <master>`
+  note를 남긴다. (2) `p > 1`인 후보 직전에 `git rev-parse master^{tree}`가
+  **`p-1`번째 행의 `tree`**(그 행의 `train_ref`)와 같아야 한다. 다르면 배치
+  중간에 master가 움직인 것이므로 이미 머지한 것은 두고 남은 후보만
+  deferred로 둔다. master를 트레인 `base`와 다시 비교하지 않는다 — `p == 1`을
+  머지한 순간 master는 이미 `base`가 아니고, 그것을 기준으로 삼으면
+  길이 2 이상인 접두가 한 번에 하나씩만 머지된다(claunch-ary2g.1.3.1).
+  (3) 머지 뒤 `git rev-parse master^{tree}`가 그 트레인 행의 `tree`와 같아야
+  한다. 다르면 그 자리에서 멈추고 `fail`로 보고하며 master는 되돌리지 않는다.
+- **`master^{tree}` 대조가 어긋나는 두 갈래.** (a) 한 저장소에 리더가 둘이면
+  트레인이 두 리더의 행을 함께 쌓으므로, 자기 `landing` 컬렉션 밖의 행을 뺀
+  이 배치의 머지 집합은 트레인의 누적 접두와 다르고 대조가 실패한다.
+  (b) 리더가 접두의 한 행을 착지 심사에서 보류해 건너뛰고 뒤 행부터 머지해도
+  같다 — 멈출 자리는 건너뛴 행 앞이고, 첫 행이 빠진 배치는 위의 연속 규칙이
+  먼저 막으며, 중간 행이 빠진 배치는 대조 2가 그 행의 누적 `tree`와
+  어긋나는 것으로 드러난다. 둘 다 그 자리에서 `fail`로 멈추고 **master를
+  되돌리지 않는다.** 리더별로 트레인을 가르는 대안은 측정 창 grant를 리더
+  수만큼 쓰게 되므로 2026-11-28 사용자 결정으로 채택하지 않았다.
 - 트레인에 없는 `requested` 행은 이번 배치에서 deferred이고 note는
   `r<회차>: merge train: not in the green prefix @ master <sha>` 꼴이다. 제외
   사유는 이번 회차가 실제로 읽거나 실행한 판정(트레인 판정, `delayed-sweep
