@@ -98,52 +98,36 @@ def test_an_unlocked_field_is_taken_from_the_request():
     assert child["profile"] == "work"  # still inherited
 
 
-def test_model_inherits_and_uses_the_args_policy_for_override_and_clear():
-    parent = {**PARENT, "model": "luna"}
-    inherited = spawn.check(
-        _policy(), {}, parent=parent, depth=0, children=0
-    )
-    assert inherited["model"] == "luna"
+@pytest.mark.parametrize("field, parent_value, override", [
+    pytest.param("model", "luna", "terra",
+                 id="model_inherits_and_uses_the_args_policy_for_override_and_clear"),
+    pytest.param("effort", "medium", "high",
+                 id="effort_inherits_and_uses_the_args_policy_for_override_and_clear"),
+])
+def test_a_gated_field_inherits_and_uses_the_args_policy_for_override_and_clear(
+        field, parent_value, override):
+    """One rule over the two fields the same gate governs: the child inherits
+    the parent's value, changing it needs ``spawn.allow_args``, an empty
+    string clears it, and an allowed field is listed in ``may_choose``. The
+    cases are the fields, and each case's id is the name of the function it
+    came from."""
+    parent = {**PARENT, field: parent_value}
+    inherited = spawn.check(_policy(), {}, parent=parent, depth=0, children=0)
+    assert inherited[field] == parent_value
 
     with pytest.raises(spawn.SpawnDenied, match="spawn.allow_args"):
-        spawn.check(
-            _policy(), {"model": "terra"}, parent=parent, depth=0, children=0
-        )
+        spawn.check(_policy(), {field: override}, parent=parent, depth=0, children=0)
 
     policy = _policy(allow_args=True)
     changed = spawn.check(
-        policy, {"model": "terra"}, parent=parent, depth=0, children=0
+        policy, {field: override}, parent=parent, depth=0, children=0
     )
     cleared = spawn.check(
-        policy, {"model": ""}, parent=parent, depth=0, children=0
+        policy, {field: ""}, parent=parent, depth=0, children=0
     )
-    assert changed["model"] == "terra"
-    assert cleared["model"] is None
-    assert "model" in spawn.capabilities(policy, depth=0, children=0)["may_choose"]
-
-
-def test_effort_inherits_and_uses_the_args_policy_for_override_and_clear():
-    parent = {**PARENT, "effort": "medium"}
-    inherited = spawn.check(
-        _policy(), {}, parent=parent, depth=0, children=0
-    )
-    assert inherited["effort"] == "medium"
-
-    with pytest.raises(spawn.SpawnDenied, match="spawn.allow_args"):
-        spawn.check(
-            _policy(), {"effort": "high"}, parent=parent, depth=0, children=0
-        )
-
-    policy = _policy(allow_args=True)
-    changed = spawn.check(
-        policy, {"effort": "high"}, parent=parent, depth=0, children=0
-    )
-    cleared = spawn.check(
-        policy, {"effort": ""}, parent=parent, depth=0, children=0
-    )
-    assert changed["effort"] == "high"
-    assert cleared["effort"] is None
-    assert "effort" in spawn.capabilities(policy, depth=0, children=0)["may_choose"]
+    assert changed[field] == override
+    assert cleared[field] is None
+    assert field in spawn.capabilities(policy, depth=0, children=0)["may_choose"]
 
 
 def test_env_is_merged_over_the_parents_not_replaced():
