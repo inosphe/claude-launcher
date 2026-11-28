@@ -572,7 +572,7 @@ def test_the_import_map_outlives_the_process_that_parsed_it(repo):
         raise AssertionError("parsed a module the cache already had")
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(changed_tests, "_imported_names", _boom)
+        patch.setattr(changed_tests, "_imported_names_from_text", _boom)
         patch.setattr(changed_tests, "_parser_fingerprint", lambda: fingerprint)
         again = changed_tests.test_imports(repo)
     assert again == first
@@ -586,20 +586,76 @@ def test_only_the_edited_test_module_is_parsed_again(repo):
     _write(repo, "tests/test_unrelated.py", "import pkg.mesh\n")
     _forget_parsed_imports()
 
-    real = changed_tests._imported_names
+    real = changed_tests._imported_names_from_text
     fingerprint = changed_tests._parser_fingerprint()
     parsed: list = []
 
-    def _counting(path, pkg=""):
-        parsed.append(path.name)
-        return real(path, pkg)
+    def _counting(text, pkg=""):
+        parsed.append(text)
+        return real(text, pkg)
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(changed_tests, "_imported_names", _counting)
+        patch.setattr(changed_tests, "_imported_names_from_text", _counting)
         patch.setattr(changed_tests, "_parser_fingerprint", lambda: fingerprint)
         again = changed_tests.test_imports(repo)
-    assert parsed == ["test_unrelated.py"]
+    assert len(parsed) == 1, "parsed more than the one module that changed"
     assert "pkg.mesh" in again["tests/test_unrelated.py"]
+
+
+def test_a_test_module_is_read_once_per_parse(repo):
+    """The digest and the names have to come from the same bytes. Two reads
+    leave a window in which a rewrite pairs one version's digest with the
+    other's names, and the entry is then trusted for a file it never
+    described (claunch-cc1j6.2.1). One read is the whole defence."""
+    path = repo / "tests" / "test_unrelated.py"
+    reads = {"bytes": 0, "text": 0}
+    real_bytes, real_text = Path.read_bytes, Path.read_text
+
+    def counting_bytes(self):
+        if self == path:
+            reads["bytes"] += 1
+        return real_bytes(self)
+
+    def counting_text(self, *args, **kwargs):
+        if self == path:
+            reads["text"] += 1
+        return real_text(self, *args, **kwargs)
+
+    _forget_parsed_imports()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "read_bytes", counting_bytes)
+        patch.setattr(Path, "read_text", counting_text)
+        changed_tests.test_imports(repo)
+    assert reads == {"bytes": 1, "text": 0}
+
+
+def test_one_malformed_entry_costs_one_module_not_the_map(repo):
+    """A cache file whose entry has the wrong shape is dropped entry by
+    entry. Falling back to a cold parse for the whole map would be correct
+    and would also throw away every other module's saving."""
+    _forget_parsed_imports()
+    warm = changed_tests.test_imports(repo)
+    cache = changed_tests._import_cache_path(repo)
+    payload = json.loads(cache.read_text(encoding="utf-8"))
+    bad_key = "tests/test_unrelated.py"
+    payload["files"][bad_key] = [*payload["files"][bad_key][:3], "abc"]
+    cache.write_text(json.dumps(payload), encoding="utf-8")
+
+    _forget_parsed_imports()
+    real = changed_tests._imported_names_from_text
+    fingerprint = changed_tests._parser_fingerprint()
+    parsed: list = []
+
+    def _counting(text, pkg=""):
+        parsed.append(text)
+        return real(text, pkg)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(changed_tests, "_imported_names_from_text", _counting)
+        patch.setattr(changed_tests, "_parser_fingerprint", lambda: fingerprint)
+        again = changed_tests.test_imports(repo)
+    assert len(parsed) == 1, "one malformed entry reparsed more than its own module"
+    assert again == warm
 
 
 def test_a_change_that_keeps_the_stat_is_still_parsed_again(repo):
@@ -643,7 +699,7 @@ def test_a_change_to_the_parser_retires_every_entry(repo):
         raise AssertionError("trusted entries a different parser produced")
 
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(changed_tests, "_imported_names", _boom)
+        patch.setattr(changed_tests, "_imported_names_from_text", _boom)
         patch.setattr(changed_tests, "_parser_fingerprint", lambda: "another-parser")
         with pytest.raises(AssertionError):
             changed_tests.test_imports(repo)
