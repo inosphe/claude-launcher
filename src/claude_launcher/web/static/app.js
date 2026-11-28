@@ -44927,15 +44927,28 @@ function statsLlmCost(r, currency) {
   if (!priced) {
     if (unpriced) {
       td.appendChild(el("span", "stats-llm-unreported", "—"));
+      td.appendChild(statsLlmUnpricedNote(unpriced));
       td.title = "no price row in Settings → Model prices for these calls' models";
     }
     return td;
   }
   td.textContent = `≈ ${currency}${usageCost(r.cost || 0)}`;
+  if (unpriced) td.appendChild(statsLlmUnpricedNote(unpriced));
   td.title = "estimated from Settings → Model prices, per call's model" +
     (unpriced ? `\npartial: ${unpriced.toLocaleString()} tokens on models ` +
       "with no price row are not in it" : "");
   return td;
+}
+
+/* What the estimate above leaves out, printed beside it. The hover title has
+   said this since claunch-qs2ev; a reader who does not hover a cell cannot
+   tell a rounding error from a whole model's worth of tokens, so the figure
+   is on the row (claunch-8jcu5.1.1). */
+function statsLlmUnpricedNote(tokens) {
+  const note = el("span", "stats-llm-unpriced", `+${usageShort(tokens)} unpriced`);
+  note.title = `${tokens.toLocaleString()} tokens have no price row in ` +
+    "Settings → Model prices, so they are not in the estimate";
+  return note;
 }
 
 /* The figure columns every LLM table shares, after its own label columns. */

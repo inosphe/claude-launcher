@@ -156,6 +156,10 @@ class UsageWindow:
     #: with no spend limit, or one whose usage is counted rather than rated
     #: (``opengateway-local``). ``utilization`` is then not the reading.
     detail: Optional[str] = None
+    #: What a cost estimate built from the price table could not price in
+    #: this bucket, worded for the page (the opengateway reading). Empty for
+    #: readers that estimate nothing (:func:`_opengateway_unpriced_line`).
+    unpriced: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -1077,6 +1081,11 @@ def _opengateway_cost(records: List[dict], provider: str, prices: object) -> dic
         return value
 
     per_model: Dict[str, dict] = {}
+    #: model -> the daemon features that called it (briefing, ctxsum). A
+    #: forwarded request from a session names no feature; a daemon ledger
+    #: line does (:func:`_daemon_records`), and that is what lets the line
+    #: say whose share the estimate could not price (claunch-8jcu5.1.1).
+    features: Dict[str, set] = {}
     for record in records:
         model = str(record.get("model") or "")
         row = per_model.setdefault(model, {
@@ -1092,14 +1101,25 @@ def _opengateway_cost(records: List[dict], provider: str, prices: object) -> dic
             row["requests"] += 1
         for key in ("input_tokens", "cache_read", "cache_write", "output_tokens"):
             row[key] += int(record.get(key) or 0)
+        feature = str(record.get("feature") or "")
+        if feature:
+            features.setdefault(model, set()).add(feature)
 
     total = 0.0
     priced = 0
     unpriced: List[str] = []
+    unpriced_share: List[dict] = []
     for row in per_model.values():
         rates = model_prices.rate_for(prices, provider, row["model"])
         if not rates:
             unpriced.append(row["model"])
+            unpriced_share.append({
+                "model": row["model"],
+                "requests": row["requests"],
+                "tokens": sum(int(row[key]) for key in (
+                    "input_tokens", "cache_read", "cache_write", "output_tokens")),
+                "features": sorted(features.get(row["model"], ())),
+            })
             continue
         write = rates.get("cache_write")
         write_rate = rate(rates, "input") if write is None else rate(rates, "cache_write")
@@ -1121,6 +1141,19 @@ def _opengateway_cost(records: List[dict], provider: str, prices: object) -> dic
         # in), the second names the model it could not price.
         "table_empty": not model_prices.normalize(prices),
         "unpriced": sorted(name for name in unpriced if name),
+        # What those models spent, per model, with the daemon features that
+        # called them: the estimate leaves these tokens out, and a reader
+        # that only says "1 모델 미산정" cannot tell whether the gap is a
+        # rounding error or the briefing bill (claunch-8jcu5.1.1).
+        "unpriced_share": sorted(
+            unpriced_share, key=lambda row: -row["tokens"]),
+        # Every token in the bucket, priced or not, so the share the line
+        # names can be read against the whole.
+        "tokens": sum(
+            int(record.get(key) or 0)
+            for record in records
+            for key in ("input_tokens", "cache_read", "cache_write", "output_tokens")
+        ),
         "models": [
             row for _, row in sorted(per_model.items(), key=lambda kv: -(
                 kv[1]["input_tokens"] + kv[1]["cache_read"]
@@ -1150,6 +1183,38 @@ def _opengateway_unpriced_note(cost: dict) -> str:
     shown = ", ".join(names[:3])
     more = "" if len(names) <= 3 else f" 외 {len(names) - 3}"
     return f"· {len(names)} 모델 미산정({shown}{more})"
+
+
+def _opengateway_unpriced_line(cost: dict) -> Optional[str]:
+    """The share the estimate left out, worded as its own line.
+
+    The usage line names how many models could not be priced; this says what
+    that means in calls and tokens, and whose they are. A briefing bill and a
+    single stray call with an unknown model read the same on the one-word
+    note, and this is the difference (claunch-8jcu5.1.1).
+
+    ``None`` when every model was priced, and when the price table has no rows
+    at all -- there ``cost_hint`` carries the instruction to fill it in and
+    naming a "share" of an estimate nobody set up would be noise.
+    """
+    rows = cost.get("unpriced_share") or []
+    if not rows or cost.get("table_empty"):
+        return None
+    parts = []
+    for row in rows[:3]:
+        called = ", ".join(row["features"]) or "기능 미기재"
+        parts.append(
+            f"{called} {_compact_count(row['requests'])}건 · "
+            f"{_compact_count(row['tokens'])} tokens · {row['model']}"
+        )
+    more = "" if len(rows) <= 3 else f" 외 {len(rows) - 3}건"
+    total = int(cost.get("tokens") or 0)
+    left_out = sum(int(row["tokens"]) for row in rows)
+    share = f" · 전체 토큰의 {left_out / total * 100:.1f}%" if total else ""
+    return (
+        "비용 미산정: " + "; ".join(parts) + more + share
+        + " — 단가가 없어 위 추정에 들어가지 않았다"
+    )
 
 
 def _opengateway_detail(totals: dict, cost: Optional[dict] = None) -> str:
@@ -1243,6 +1308,7 @@ def _opengateway_windows(
             utilization=0.0,
             resets_at=None,
             detail=_opengateway_detail(totals, cost),
+            unpriced=_opengateway_unpriced_line(cost) if cost else None,
         ))
         if cost is not None:
             costs.append({"window": name, **cost})
@@ -1316,6 +1382,7 @@ def _fetch_opengateway(profile: Profile, now: Optional[datetime] = None) -> Usag
                     "usd": round(c["usd"], 6),
                     "priced_models": c["priced_models"],
                     "unpriced_models": c["unpriced"],
+                    "unpriced_share": c["unpriced_share"],
                     "models": c["models"],
                 }
                 for c in costs

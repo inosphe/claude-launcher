@@ -61,6 +61,10 @@ def test_usage_endpoint_normalizes_report(monkeypatch):
                 # A reader with no percentage to show names what it counted
                 # instead (opengateway-local, claunch-firtc).
                 "detail": None,
+                # ...and the share a price-table estimate could not price,
+                # worded by the reader (opengateway, claunch-8jcu5.1.1). It
+                # is carried, not folded into the detail line.
+                "unpriced": None,
             }
         ],
         # An account's spend split by API key; empty when the reader cannot

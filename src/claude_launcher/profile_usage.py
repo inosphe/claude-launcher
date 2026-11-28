@@ -340,6 +340,11 @@ def fetch(selector: str, *, manual: bool = False) -> tuple[dict, bool, float]:
                         "remaining_dollars": item.remaining_dollars,
                         "status": item.status,
                         "detail": item.detail,
+                        # The share a price-table estimate left out, worded
+                        # by the reader (opengateway). The page prints it as
+                        # its own row instead of folding it into the line
+                        # (claunch-8jcu5.1.1).
+                        "unpriced": item.unpriced,
                     }
                     for item in report.windows
                 ],
@@ -474,6 +479,9 @@ def _key_reading(profile, base: str, key, *, manual: bool) -> dict:
                         "remaining_dollars": item.remaining_dollars,
                         "status": item.status,
                         "detail": item.detail,
+                        # Each key's windows carry the same field the
+                        # profile's own reading does (claunch-8jcu5.1.1).
+                        "unpriced": item.unpriced,
                     }
                     for item in report.windows
                 ],

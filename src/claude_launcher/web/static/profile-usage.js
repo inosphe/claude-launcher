@@ -433,7 +433,7 @@
      or all of them when none has either. */
   function shownWindows(windows) {
     const active = windows.filter((window) => Number(window.utilization) > 0 || window.resets_at
-      || Number.isFinite(dollars(window.used_dollars)) || window.detail);
+      || Number.isFinite(dollars(window.used_dollars)) || window.detail || window.unpriced);
     return active.length ? active : windows;
   }
 
@@ -454,26 +454,51 @@
     return Number.isFinite(number) ? `$${number.toFixed(2)}` : "";
   }
 
+  /* The reader's own sentence for a bucket, when it has no percentage to
+     show (opengateway-local). Kept apart from the value cell: a sentence in
+     the right-hand column takes the whole auto column and squeezes the
+     label beside it (claunch-8jcu5.1.1). */
+  function windowDetailText(window) {
+    return typeof window.detail === "string" ? window.detail : "";
+  }
+
+  /* The share the cost estimate could not price, worded by the daemon
+     (opengateway: a model with no row in the price table stays out of the
+     estimate). Empty when every model was priced. */
+  function windowUnpricedText(window) {
+    return typeof window.unpriced === "string" ? window.unpriced : "";
+  }
+
+  /* What the right-hand value cell reads: a percentage, or the amount for a
+     spend with no limit. Empty for a reading whose line is a sentence. */
+  function windowValueText(window) {
+    if (windowDetailText(window)) return "";
+    const amountOnly = Number.isFinite(dollars(window.used_dollars))
+      && !Number.isFinite(dollars(window.limit_dollars));
+    const pct = amountOnly ? NaN : Number(window.utilization);
+    if (amountOnly) return money(window.used_dollars);
+    return Number.isFinite(pct) ? `${pct.toFixed(1)}%` : "—";
+  }
+
   function windowLine(window) {
     const line = node("div", "profile-usage-window");
-    // A reading with no percentage to show: the reader's own line
-    // (opengateway-local) rather than a bar at zero.
-    const detail = typeof window.detail === "string" && window.detail ? window.detail : "";
+    const detail = windowDetailText(window);
+    const unpriced = windowUnpricedText(window);
     // Spend with no limit has no percentage: the line shows the amount.
     const amountOnly = Number.isFinite(dollars(window.used_dollars))
       && !Number.isFinite(dollars(window.limit_dollars));
     const pct = amountOnly || detail ? NaN : Number(window.utilization);
-    line.append(
-      node("strong", "", WINDOW_LABELS[window.name] || String(window.name)),
-      node("span", `profile-usage-pct ${level(pct)}`, detail || (amountOnly ? money(window.used_dollars)
-        : Number.isFinite(pct) ? `${pct.toFixed(1)}%` : "—")),
-    );
+    line.append(node("strong", "", WINDOW_LABELS[window.name] || String(window.name)));
+    const value = windowValueText(window);
+    if (value) line.append(node("span", `profile-usage-pct ${level(pct)}`, value));
     const bar = node("div", `profile-usage-bar ${level(pct)}`);
     const fill = node("span");
     fill.style.width = `${Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : 0}%`;
     bar.append(fill);
     if (amountOnly || detail) bar.classList.add("hidden");
     line.append(bar);
+    if (detail) line.append(node("div", "profile-usage-detail", detail));
+    if (unpriced) line.append(node("div", "profile-usage-unpriced", unpriced));
     const notes = [];
     const used = money(window.used_dollars);
     const limit = money(window.limit_dollars);
@@ -946,6 +971,7 @@
     _test: {
       readUsage, readFacts, readKeyPool, resetText, shownWindows, countdownText, sizeText, chartSeries,
       dollarSeries, chartPlan, niceMax, viewX, chart, windowLine, keyLine, keyRows, tick,
+      windowDetailText, windowUnpricedText, windowValueText,
       keyWindowText, keyUsageLine, keyPoolRows, card,
       state,
     },

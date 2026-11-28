@@ -1641,6 +1641,8 @@ def _print_usage(name: str, report: usage.UsageReport) -> None:
         if w.detail:
             # A reading with no percentage to show: the reader's own line.
             print(f"  {w.name:<18} {w.detail}")
+            if w.unpriced:
+                print(f"  {'':<18} {w.unpriced}")
             continue
         bar = _bar(w.utilization)
         note = _fmt_reset(w.resets_at)
