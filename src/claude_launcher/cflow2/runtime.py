@@ -7807,16 +7807,27 @@ def _wake_senders(r: Run, node: ir.Node) -> List[str]:
 def wake_matches(r: Run, node: ir.Node, msg: Dict[str, Any]) -> bool:
     """Whether a delivered mesh message ``{from, type, body}`` ends ``node``'s
     wait (``wait.wake``): its type is one of ``types``, its sender one of
-    ``from``, or its first line carries a signal named in ``signals``."""
+    ``from``, or its first line carries a signal named in ``signals``.
+
+    A typed signal follows a declared ``from`` (claunch-az237.27): with both
+    declared, the signal counts only from a sender ``from`` names, so a first
+    line someone else wrote cannot pick the branch (``landing: decline`` opens
+    the rework path). ``from`` declared but naming no live session narrows the
+    signal to nobody — the same reading the sender test already has, and the
+    wait still measures through its probe. With no ``from`` the signal keeps
+    its sender-blind reading."""
     wake = node.get("wake") or {}
     kind = str(msg.get("type") or "").strip().lower()
     if kind and kind in (wake.get("types") or []):
         return True
+    sender = str(msg.get("from") or "").strip()
+    narrowed = bool(wake.get("from"))
+    senders = _wake_senders(r, node) if narrowed else []
     signal = wake_signal(msg)
     if signal and signal in (wake.get("signals") or []):
-        return True
-    sender = str(msg.get("from") or "").strip()
-    return bool(sender) and sender in _wake_senders(r, node)
+        if not narrowed or (sender and sender in senders):
+            return True
+    return bool(sender) and sender in senders
 
 
 #: The first line of a mesh message that carries a typed signal

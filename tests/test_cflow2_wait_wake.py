@@ -542,6 +542,56 @@ def test_a_decline_signal_reaches_the_decline_branch(tmp_path):
     assert not st["choices"]
 
 
+def test_a_signal_from_outside_from_leaves_the_watch_running(tmp_path):
+    """claunch-az237.27: signals가 from과 함께 선언되면 신호는 from의 발신자에서만
+    인정한다. 다른 세션의 첫 줄 `landing: decline`은 대기를 깨지도, 재작업 갈래를
+    열지도 않는다 — 그 갈래는 재작업 예산과 사람 게이트를 쓴다."""
+    kw = _worker_watch(tmp_path)
+    probe = lambda p, cwd: (1, "not yet")  # noqa: E731
+    st = runtime.wait_tick(T0, probe, **kw)
+    due = st["waits"][0]["due"]
+    assert runtime.mesh_wake([{"id": "x", "from": "s7435", "type": "fyi",
+                               "body": "landing: decline 이번 배치에는 싣지 않는다"}],
+                             due + 3, **kw) == []
+    st = runtime.wait_tick(due + 3, probe, **kw)
+    assert [w["node"] for w in st["waits"]] and not st["tasks"] and not st["choices"]
+    assert not [e for e in runtime.journal(**kw) if e["event"] == "wait_woken"]
+
+
+def test_the_landing_owner_signal_still_reaches_the_decline_branch(tmp_path):
+    """from이 가리키는 발신자(landing-owner)의 같은 신호는 지금처럼 깨운다."""
+    kw = _worker_watch(tmp_path)
+    probe = lambda p, cwd: (1, "not yet")  # noqa: E731
+    st = runtime.wait_tick(T0, probe, **kw)
+    due = st["waits"][0]["due"]
+    assert runtime.mesh_wake([{"id": "c", "from": "s29", "type": "fyi",
+                               "body": "landing: decline 이번 배치에는 싣지 않는다"}],
+                             due + 3, **kw)
+    st = runtime.wait_tick(due + 3, probe, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["stub-declined"], st
+    assert not st["choices"]
+
+
+def test_a_wake_without_from_keeps_the_sender_blind_signal(tmp_path):
+    """from이 비어 있으면 신호는 지금처럼 보낸 세션을 보지 않는다."""
+    chart = _compile("""
+    nodes:
+      pick: {prompt: P}
+    body:
+      - id: watch
+        wait: {probe: 'check', poll: 60, seconds: 600, wake: {signals: [decline]}}
+        on:
+          woken: [pick]
+    """)
+    kw = {"cwd": str(tmp_path), "scope": "w"}
+    runtime.start(chart, caps={}, now=T0, **kw)
+    runtime.wait_tick(T0, lambda p, cwd: (1, "not yet"), **kw)
+    assert runtime.mesh_wake([{"id": "z", "from": "s7435", "type": "fyi",
+                               "body": "landing: decline 사유"}], T0 + 5, **kw)
+    st = runtime.wait_tick(T0 + 5, lambda p, cwd: (1, "not yet"), **kw)
+    assert [t["label"] for t in st["tasks"]] == ["pick"]
+
+
 def test_probe_exit_0_goes_to_the_landed_path_without_a_choice(tmp_path):
     kw = _worker_watch(tmp_path)
     st = runtime.wait_tick(T0 + 1, lambda p, cwd: (0, "landed"), **kw)
