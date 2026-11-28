@@ -515,10 +515,14 @@ def test_delivery_holds_while_a_human_is_typing(home, tmp_path, monkeypatch):
         await mm.join("m4", "typist", handle="bob")
 
         b.note_human_input()  # a human keystroke just landed in bob's pane
+        # The worker already looked at bob while the joins and briefings went
+        # by, so the count to reach is relative to where it stands now: two
+        # more looks, both of them with this message pending.
+        base = seen.count("bob")
         await mm.send("m4", "alice", "bob", "mid-typing message")
         # Two looks at bob, not a guessed 1.5 s: the claim is that the worker
         # came round and held the cursor, so wait for the looks themselves.
-        await _wait_passes(seen, "bob")
+        await _wait_passes(seen, "bob", count=base + 2)
         assert mm.get("m4").pending("bob")
         assert "mid-typing message" not in _screen_text(b)
 
@@ -553,10 +557,15 @@ def test_delivery_waits_for_respawn(home, tmp_path, monkeypatch):
         await b.send_keys(["quit", "Enter"])
         await b.wait_for("exited", timeout=10.0, threshold=0.5)
 
+        # Same relative count as the typing test: the worker has looked at bob
+        # on earlier passes (the joins, then the exited session's first
+        # stranded scan), so only looks from here on say the message was seen
+        # and withheld.
+        base = seen.count("bob")
         await mm.send("m2", "alice", "bob", "are you there")
         # Two looks at bob, not a guessed 1.5 s: the claim is that the worker
         # came round and held the message for the exited session.
-        await _wait_passes(seen, "bob")
+        await _wait_passes(seen, "bob", count=base + 2)
         assert mm.get("m2").pending("bob")
 
         revived = mgr.respawn("dst")
