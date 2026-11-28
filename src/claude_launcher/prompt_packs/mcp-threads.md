@@ -305,10 +305,11 @@ child still does the work.
 - As the child: discuss your plan there, naming the parent (`@<parent>`) so
   it is typed in. Do not open a second thread for the same talk.
 - As the parent: `thread_open_child(child=...)` takes you into that thread.
-  It reuses the child's thread (reopening it if it was closed) or, for a
-  child that has none -- an older session, a thread removed -- opens one.
-  Only an ancestor of the child may call it; the child is told, and your
-  `text` is written as your message.
+  It reuses the child's thread or, for a child that has none -- an older
+  session, a thread removed -- opens one. A closed thread is not reopened:
+  what you write is kept in it and shows as new posts, and only the user's
+  own message reopens it (claunch-8aw16.16.1). Only an ancestor of the child
+  may call it; the child is told, and your `text` is written as your message.
 - The parent is told of the child's plan changes and of the user's picks
   on it as `[claunch plan] child ...` notices. The child is not told of the
   parent's plan.

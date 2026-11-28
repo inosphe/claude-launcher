@@ -425,11 +425,13 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
 
 | 동작 | 경로 | 할 수 있는 쪽 |
 |---|---|---|
-| 열기·다시 열기 | `POST /api/threads/parent-channel {session, child, title?, text?, muted?}`, MCP `thread_open_child` | 자식의 조상 세션(사용자 400, 조상이 아니면 403) |
+| 열기 | `POST /api/threads/parent-channel {session, child, title?, text?, muted?}`, MCP `thread_open_child` | 자식의 조상 세션(사용자 400, 조상이 아니면 403) |
 
-- 쓰레드가 닫혔거나 이 기능 이전에 만든 자식이면 부모가 위 경로로 연다. 부모가 이미 게스트인 쓰레드가 있으면 그
-  쓰레드를 다시 쓰고(닫혀 있으면 다시 연다), 없으면 새로 만든다(`ThreadStore.open_for_parent`). 게스트 행의
-  초대한 쪽은 부모 세션이다. `text`는 부모의 게스트 메시지로 남는다.
+- 이 기능 이전에 만든 자식이면 부모가 위 경로로 연다. 부모가 이미 게스트인 쓰레드가 있으면 그 쓰레드를 다시 쓴다.
+  **닫힌 쓰레드는 다시 열지 않는다**(claunch-8aw16.16.1): 위 「닫기」 규칙과 같게 사용자 자신의 글만 닫힌 쓰레드를
+  다시 열고, 부모의 글은 그 쓰레드에 쌓여 `new_posts`로 드러난다 — 행은 접힘 구역에 들어가지 않고 「닫힘 · 새 글 N」
+  으로 목록에 남는다. 메시지 저장·조회·전달은 상태와 무관하게 그대로다. 쓰레드가 없으면 새로 만든다
+  (`ThreadStore.open_for_parent`). 게스트 행의 초대한 쪽은 부모 세션이다. `text`는 부모의 게스트 메시지로 남는다.
 
 ## 알림 끄기 (claunch-1a6ol)
 
@@ -445,8 +447,8 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
   CLI `claunch thread mute|unmute <id>`, 웹 쓰레드 헤더의 🔔/🔕 버튼. 목록 행에는 🔕 칩이 붙는다.
 - 워크플로가 여는 쓰레드는 muted로 시작한다: 부모-자식 쓰레드(spawn 때 만드는 것과 `parent-channel`이 새로 만드는
   것, `muted: false`를 주면 알림이 켜진 채로 연다), 사전 리뷰 쓰레드(`pre_review.py`), `improv-worker-v2`의
-  `review-report-thread` 노드가 여는 리뷰어 쓰레드. `parent-channel`이 기존 쓰레드를 다시 쓰거나 다시 열 때는
-  그 쓰레드의 `muted` 값을 바꾸지 않는다.
+  `review-report-thread` 노드가 여는 리뷰어 쓰레드. `parent-channel`이 기존 쓰레드를 다시 쓸 때는
+  그 쓰레드의 `muted` 값을 바꾸지 않는다(닫힌 쓰레드여도 마찬가지다 — 닫힘은 그대로 둔다).
 
 ## 즐겨찾기 (claunch-8aw16.12)
 

@@ -532,15 +532,14 @@ def remote_guest_note(thread: dict) -> str:
             "and thread_uninvite does not reach it -- ask the user to remove you.")
 
 
-def parent_channel_guest_text(thread: dict, parent: str, *, at_spawn: bool, reopened: bool = False) -> str:
+def parent_channel_guest_text(thread: dict, parent: str, *, at_spawn: bool) -> str:
     """The block the parent gets for its seat in a child's parent-child
     thread (claunch-pubfq). Its role there is the plan's: discuss the child's
     plan and give the parent's accept -- not the reviewer's seat
     (:func:`guest_invited_text`)."""
     tid, child = thread["id"], thread["session"]
     how = ("The daemon opened this thread for you as your child session started"
-           if at_spawn else ("You reopened your parent-child thread" if reopened
-                             else "You opened your parent-child thread"))
+           if at_spawn else "You opened your parent-child thread")
     return "\n".join([
         f"{PREFIX} {tid} \"{thread['title']}\"] {how}: you are the guest of child session {child} here, "
         f"as its parent.",
@@ -550,20 +549,29 @@ def parent_channel_guest_text(thread: dict, parent: str, *, at_spawn: bool, reop
         f"[claunch plan] notices. {child} does its own work -- do not carry it out yourself.",
         f"A message is typed in here only when it names you (@<your session>) or @all; read the rest with "
         f"thread_read(thread_id=\"{tid}\"). Write with thread_reply(thread_id=\"{tid}\", text=...). "
-        f"If this thread is closed later, thread_open_child(child=\"{child}\") reopens it and seats you again."])
+        f"If this thread is closed later it stays closed: what you write is kept in it and shows as new "
+        f"posts, and only the person's own message reopens it."])
 
 
-def parent_channel_owner_text(thread: dict, parent: str, *, at_spawn: bool, reopened: bool = False) -> str:
+def parent_channel_owner_text(thread: dict, parent: str, *, at_spawn: bool, created: bool = False) -> str:
     """The block the child gets about its parent-child thread (claunch-pubfq)."""
     tid = thread["id"]
-    how = ("This thread is your channel with your parent session" if at_spawn
-           else (f"Your parent session {parent} reopened your parent-child thread" if reopened
-                 else f"Your parent session {parent} opened a parent-child thread in your conversation"))
+    if at_spawn:
+        how = "This thread is your channel with your parent session"
+    elif created:
+        how = f"Your parent session {parent} opened a parent-child thread in your conversation"
+    else:
+        # The channel existed: the parent's call only wrote in it, and a
+        # closed one stays closed (claunch-8aw16.16).
+        how = f"Your parent session {parent} wrote in your parent-child thread"
+    closed = (" This thread is closed: what your parent writes is kept here and shows as new posts to the "
+              "user; only the user's own message reopens it."
+              if thread.get("status") not in (None, "open") else "")
     return (f"{PREFIX} {tid} \"{thread['title']}\"] {how} ({parent} is its guest). Discuss your plan with "
             f"{parent} here -- name it (@{parent}) so the message is typed into it -- and do not open "
             f"another thread for that. When your run asks for the parent's plan accept, {parent} answers it; "
             f"the user's gates after it stay as they are. Answer here with "
-            f"thread_reply(thread_id=\"{tid}\", text=...).")
+            f"thread_reply(thread_id=\"{tid}\", text=...).{closed}")
 
 
 def guest_removed_text(thread: dict) -> str:
@@ -2050,25 +2058,28 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
 
     async def parent_channel(parent: str, child: str, *, title=None, text=None,
                              at_spawn: bool = False, muted: bool = True) -> dict:
-        """Open (or reuse and reopen) ``parent``'s channel into ``child``'s
+        """Open (or reuse) ``parent``'s channel into ``child``'s
         conversation and tell both (claunch-pubfq). The caller has checked the
         tree. Shared by the spawn path and ``POST /api/threads/parent-channel``.
 
         A channel this opens is muted (claunch-1a6ol): it is the machinery's
-        plan conversation, not one the person started. A reused or reopened
-        channel keeps whatever the person set (user decision D2)."""
+        plan conversation, not one the person started. A reused channel keeps
+        whatever the person set (user decision D2).
+
+        A closed channel is reused but stays closed (claunch-8aw16.16): the
+        parent's text is kept in it and shows as new posts; only the person's
+        own message reopens it."""
         res = await asyncio.to_thread(threads.open_for_parent, parent, child, title, text, muted=muted)
         t = res["thread"]
         await asyncio.to_thread(link, [t], t["session"])
-        fresh = res["created"] or res["reopened"]
-        if fresh:
+        if res["created"]:
             res["parent_delivered"] = deliver(parent, parent_channel_guest_text(
-                t, parent, at_spawn=at_spawn, reopened=res["reopened"]))
+                t, parent, at_spawn=at_spawn))
         if not at_spawn:
             # At spawn the child's opening carries its own block (api.py);
             # otherwise the child learns of the channel here, with the
             # parent's first message when there is one.
-            note = parent_channel_owner_text(t, parent, at_spawn=False, reopened=res["reopened"])
+            note = parent_channel_owner_text(t, parent, at_spawn=False, created=res["created"])
             if res.get("message"):
                 note += "\n" + f"{parent} wrote:\n" + "\n".join(
                     "  > " + line for line in (res["message"].get("body") or "").splitlines())

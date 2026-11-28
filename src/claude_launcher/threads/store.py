@@ -1143,18 +1143,25 @@ class ThreadStore:
         The caller (the daemon) has checked that ``parent`` is an ancestor of
         ``child`` in the session tree; the store has no tree and does not
         decide that. The channel is reused when there is one
-        (:meth:`parent_channel`) and reopened if it was closed; otherwise a
-        new thread is opened in ``child`` with ``parent`` in its guest seat.
-        Either way the record names the parent, not the person: the guest
+        (:meth:`parent_channel`); otherwise a new thread is opened in
+        ``child`` with ``parent`` in its guest seat. Either way the record
+        names the parent, not the person: the guest
         row's ``invited_by`` is ``parent`` and a first ``text`` is the
         parent's guest message. ``opened_by`` of a new thread is ``agent`` --
         the column admits only user/agent, and the thread is a session's.
 
-        ``muted`` applies to a NEW channel only (claunch-1a6ol, user decision
-        D2): a reused or reopened one keeps the muted state it has, so a
-        person who unmuted it is not overridden.
+        A closed channel is NOT reopened (claunch-8aw16.16): the same rule
+        :meth:`post` applies to every writer holds here too -- only the
+        person's own message reopens a closed thread. The parent's text is
+        kept in the closed channel and shows as new posts (``closed_seq``),
+        so the row stays listed with 「닫힘 · 새 글 N」 instead of coming back
+        open.
 
-        ``{"thread", "message", "created", "reopened"}``."""
+        ``muted`` applies to a NEW channel only (claunch-1a6ol, user decision
+        D2): a reused one keeps the muted state it has, so a person who
+        unmuted it is not overridden.
+
+        ``{"thread", "message", "created"}``."""
         parent = str(parent or "").strip()
         child = str(child or "").strip()
         if not parent or not child:
@@ -1171,13 +1178,13 @@ class ThreadStore:
                 "WHERE t.session = ? AND g.session = ? ORDER BY t.updated_at DESC, t.id LIMIT 1",
                 (child, parent),
             ).fetchone()
-            created = reopened = False
+            created = False
             now = _now()
             if r is not None:
+                # Reused as it is. A closed channel stays closed: only the
+                # person's own message reopens a thread (post()), so the
+                # parent's text below is kept in it and shows as new posts.
                 tid = r["id"]
-                if r["status"] != "open":
-                    db.execute("UPDATE threads SET status = 'open', updated_at = ? WHERE id = ?", (now, tid))
-                    reopened = True
             else:
                 if not title:
                     title = _default_title(db, child)
@@ -1201,7 +1208,7 @@ class ThreadStore:
                        if body else None)
             row = self._row(db, tid)
             return {"thread": self._view(db, row, message, find_last=message is None),
-                    "message": message, "created": created, "reopened": reopened}
+                    "message": message, "created": created}
 
     def post(self, actor: str, tid: str, text, *, images=None, kind=None, ref=None, data=None,
              system: bool = False, files=None, reply_to=None, embeds=None) -> dict:
