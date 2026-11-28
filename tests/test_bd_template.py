@@ -22,27 +22,47 @@ import _bd_template as bt
 TESTS = Path(__file__).resolve().parent
 
 # A worker: obtains the board under argv[1] with a build that appends one
-# line to <root>/builds, touches <root>/started.<pid>, then sleeps argv[2]
-# seconds before writing its mark into the board.
+# line to <root>/builds, touches <root>/started.<pid>, then holds before
+# writing its mark into the board -- sleeping argv[2] seconds, or (when
+# $CLAUNCH_BT_HOLD names a path) until that file exists, which is how a
+# waiter tells its builder it is waiting instead of the builder sleeping a
+# guessed 3 s (claunch-cc1j6). $CLAUNCH_BT_WAITER makes this worker touch
+# that file from its own wait poll.
 WORKER = textwrap.dedent("""
     import os, sys, time
     from pathlib import Path
     import _bd_template as bt
     root = Path(sys.argv[1])
     pause = float(sys.argv[2])
+    hold = os.environ.get("CLAUNCH_BT_HOLD")
+    waiter = os.environ.get("CLAUNCH_BT_WAITER")
     def build(dest):
         dest.mkdir()
         with open(root / "builds", "a", encoding="utf-8") as f:
             f.write(f"{os.getpid()}\\n")
         (root / f"started.{os.getpid()}").touch()
-        time.sleep(pause)
+        if hold:
+            deadline = time.monotonic() + 60
+            while not Path(hold).exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+        else:
+            time.sleep(pause)
         (dest / "mark").write_text(str(os.getpid()), encoding="utf-8")
-    print(bt._obtain(root, build=build, wait=60), flush=True)
+    on_wait = None
+    if waiter:
+        def on_wait():
+            Path(waiter).touch()
+    print(bt._obtain(root, build=build, wait=60, on_wait=on_wait), flush=True)
 """)
 
 
-def _worker(root: Path, pause: float) -> subprocess.Popen:
+def _worker(root: Path, pause: float, *, hold: str | None = None,
+            waiter: str | None = None) -> subprocess.Popen:
     env = {**os.environ}
+    if hold:
+        env["CLAUNCH_BT_HOLD"] = hold
+    if waiter:
+        env["CLAUNCH_BT_WAITER"] = waiter
     env["PYTHONPATH"] = os.pathsep.join(
         [str(TESTS)] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else []))
     return subprocess.Popen([sys.executable, "-c", WORKER, str(root),
@@ -136,16 +156,26 @@ def test_a_killed_builder_is_reclaimed_within_seconds(tmp_path):
 
 
 def test_a_live_builder_is_waited_for(tmp_path):
-    owner = _worker(tmp_path, 3)
+    """The second worker arrives while the builder holds the lock and gets
+    that builder's board instead of building again.
+
+    The builder holds until the waiter says it is waiting (``on_wait`` runs
+    once per poll) rather than sleeping a guessed 3 s; what the test pins --
+    a live builder is waited for, not raced -- is unchanged (claunch-cc1j6).
+    """
+    waiter = tmp_path / "waiter"
+    owner = _worker(tmp_path, 0, hold=str(waiter))
     try:
         owner_pid = _started(tmp_path)
-        second = _worker(tmp_path, 0)
+        second = _worker(tmp_path, 0, waiter=str(waiter))
         out, err = second.communicate(timeout=60)
         assert second.returncode == 0, err
+        assert waiter.exists(), "the second worker never reached the wait"
         assert _builds(tmp_path) == [str(owner_pid)]
         assert (tmp_path / bt.NAME / "mark").read_text(encoding="utf-8") \
             == str(owner_pid)
     finally:
+        waiter.touch()
         owner.kill()
         owner.wait(timeout=10)
 

@@ -9,6 +9,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -131,6 +132,15 @@ def _sleeper_tree():
 def test_window_holders_are_ended_with_their_tree_at_90_percent(tmp_path):
     w = WindowManager(None, state_path=tmp_path / "window.json", cores=32)
     proc = _sleeper_tree()
+    # Reap while the tree is being ended. ``end_tree`` waits out its grace for
+    # every pid it still sees alive, and a child this process has not reaped
+    # stays a zombie -- ``os.kill(pid, 0)`` succeeds on a zombie -- so without
+    # this the test paid the whole KILL_GRACE (5.06 s measured, 0.22 s with
+    # this reap; parent of the zombie is this test process, claunch-cc1j6).
+    # The production path does not pay it: the guard runs ``end_tree`` off the
+    # event loop, and a daemon is not the parent that would reap it.
+    reaper = threading.Thread(target=proc.wait, daemon=True)
+    reaper.start()
     try:
         deadline = time.monotonic() + 10
         while len(memory_guard.process_tree(proc.pid)) < 2 and time.monotonic() < deadline:
@@ -152,7 +162,8 @@ def test_window_holders_are_ended_with_their_tree_at_90_percent(tmp_path):
             assert not w.status()["holders"]
 
         asyncio.run(run())
-        proc.wait(timeout=10)
+        reaper.join(timeout=10)
+        assert proc.returncode is not None, "the sleeper tree was not reaped"
         deadline = time.monotonic() + 10
         while any(memory_guard._alive(p) for p in tree[1:]) and time.monotonic() < deadline:
             time.sleep(0.05)

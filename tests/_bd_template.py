@@ -237,11 +237,15 @@ def _reclaim_if_dead(root: Path) -> bool:
 
 
 def _obtain(root: Path, build: Callable[[Path], None] | None = None,
-            wait: float = WAIT_SECONDS) -> Path:
+            wait: float = WAIT_SECONDS,
+            on_wait: Callable[[], None] | None = None) -> Path:
     """The completed board under ``root``, built here (by ``build``) when no
     live process is building it. Raises ``RuntimeError`` when the build
     failed here or elsewhere, ``TimeoutError`` when a live builder took
-    longer than ``wait`` seconds."""
+    longer than ``wait`` seconds. ``on_wait`` is called once per poll that
+    finds a live builder holding the lock -- a test's way to know its waiter
+    is really waiting instead of sleeping a guessed number of seconds
+    (claunch-cc1j6)."""
     build = build or _build
     ready = root / NAME
     failed = root / f"{NAME}.failed"
@@ -258,6 +262,8 @@ def _obtain(root: Path, build: Callable[[Path], None] | None = None,
         if time.monotonic() >= deadline:
             raise TimeoutError(f"the shared bd board did not appear in "
                                f"{root} within {wait} s")
+        if on_wait is not None:
+            on_wait()
         time.sleep(0.2)
     if ready.is_dir():  # the previous owner finished, then died
         return ready
