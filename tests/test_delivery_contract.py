@@ -74,6 +74,40 @@ def _module_files():
         yield path.relative_to(SRC).as_posix(), path
 
 
+#: Both scans below read the same files. One walk fills both offender lists
+#: and each test reads its own half: run twice, every one of the 518 modules
+#: under ``src/claude_launcher`` was parsed and walked twice, which was most
+#: of this file's CPU -- the second test alone went from 7.05-9.26 s to
+#: 0.00-0.01 s CPU once the walk moved to the first (PR #1744, claunch-cc1j6).
+_SCAN: dict = {}
+
+
+def _scan():
+    """(raw-writer sites, /keys sites) over every module, computed once."""
+    if _SCAN:
+        return _SCAN["raw"], _SCAN["keys"]
+    raw: list = []
+    keys: list = []
+    for rel, path in _module_files():
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node, scope in _calls_with_scope(tree):
+            func = node.func
+            if (isinstance(func, ast.Attribute) and func.attr in RAW_WRITERS
+                    and (rel, scope) not in RAW_WRITER_ALLOWLIST):
+                raw.append(f"{rel}:{node.lineno} in {scope or '<module>'}() "
+                           f"calls .{func.attr}()")
+            if (rel, scope) in KEYS_ENDPOINT_ALLOWLIST:
+                continue
+            for arg in ast.walk(node):
+                if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str):
+                    continue
+                if "/keys" in arg.value:
+                    keys.append(f"{rel}:{node.lineno} in {scope or '<module>'}()")
+                    break
+    _SCAN["raw"], _SCAN["keys"] = raw, keys
+    return raw, keys
+
+
 def _calls_with_scope(tree: ast.AST):
     """Yield (node, enclosing def name or None) for every Call in the tree."""
     scopes = []
@@ -96,17 +130,7 @@ def _calls_with_scope(tree: ast.AST):
 
 
 def test_only_deliver_writes_messages_into_a_session():
-    offenders = []
-    for rel, path in _module_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node, scope in _calls_with_scope(tree):
-            func = node.func
-            if not isinstance(func, ast.Attribute) or func.attr not in RAW_WRITERS:
-                continue
-            if (rel, scope) in RAW_WRITER_ALLOWLIST:
-                continue
-            offenders.append(f"{rel}:{node.lineno} in {scope or '<module>'}() "
-                             f"calls .{func.attr}()")
+    offenders, _ = _scan()
     assert not offenders, (
         "these call the raw PTY writers directly; use session.deliver(text) so "
         "the paste/Enter chunking stays in one place:\n  " + "\n  ".join(offenders)
@@ -114,19 +138,7 @@ def test_only_deliver_writes_messages_into_a_session():
 
 
 def test_no_second_http_path_for_delivering_messages():
-    offenders = []
-    for rel, path in _module_files():
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node, scope in _calls_with_scope(tree):
-            if (rel, scope) in KEYS_ENDPOINT_ALLOWLIST:
-                continue
-            for arg in ast.walk(node):
-                if not isinstance(arg, ast.Constant) or not isinstance(arg.value, str):
-                    continue
-                if "/keys" in arg.value:
-                    offenders.append(
-                        f"{rel}:{node.lineno} in {scope or '<module>'}()"
-                    )
+    _, offenders = _scan()
     assert not offenders, (
         "these post to the raw /keys passthrough; automated senders must use "
         "POST /api/sessions/{name}/deliver:\n  " + "\n  ".join(sorted(set(offenders)))
