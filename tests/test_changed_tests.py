@@ -156,15 +156,25 @@ def repo(tmp_path, repo_template) -> Path:
     ``master`` carries a source module and its test, so a branch cut from it
     can change either and the mapping has something to find.
 
-    Copied from a template, then the index's stat cache is refreshed: the
-    copy has new inodes and ctimes, and the tests below that pin the
-    stat-cache rules (``_edit_the_stat_cache_cannot_see`` and friends) need
-    an index that agrees with the files it describes, exactly as a fresh
-    ``git init`` would leave it.
+    One session builds the repository once (``repo_template``) and every test
+    gets a ``shutil`` copy of it, so the per-test cost is a copy rather than
+    the git processes of ``git init``/``config``/``commit``/``branch``
+    (e00d3e2ea, claunch-wy2r). The copy keeps the template's index, whose
+    cached ``dev``/``ino``/``ctime`` name the template directory, so git
+    re-hashes the worktree instead of trusting the cache; the answer is the
+    same as for a fresh ``git init`` -- that is what
+    :func:`_tree_from_empty_index` compares against. Refreshing that index
+    here cost one git process per test and bought nothing: over five
+    alternating pairs of the repo-fixture subset, git processes fell
+    127 -> 118 (exactly one per test) and the values did not move, and the
+    module's own run fell 3817 -> 3613 with 247 passed both ways. The cases
+    that forge a stale stat (:func:`_blind_setup`,
+    ``test_a_same_second_same_size_rewrite_still_changes_the_tree``) settle
+    the index themselves with their own ``add -A``, so none of them reads the
+    copy's stat data; those four were green on three consecutive runs without
+    the refresh.
     """
-    repo = repo_template("changed-tests", _build_repo, tmp_path / "repo")
-    _git(repo, "update-index", "-q", "--refresh")
-    return repo
+    return repo_template("changed-tests", _build_repo, tmp_path / "repo")
 
 
 def _tree_from_empty_index(repo: Path) -> str:
