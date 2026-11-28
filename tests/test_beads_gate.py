@@ -687,6 +687,17 @@ def test_a_gate_refusal_reaches_the_caller_as_a_failure(monkeypatch):
 
     The migrate executor's revert runs on a non-zero answer; an exception
     from here would skip the revert that promises the board is intact.
+
+    **The retry schedule is asserted; the wait is not taken.** ``run_init``
+    already accepts the ``clock`` and ``sleep`` it waits with, so this test
+    hands it a resident holder and a frozen clock and then reads the schedule
+    itself -- three attempts, two gaps, and the ``abort_after`` reason -- not
+    just the answer 15.5 s later (claunch-j27nu). It is also what makes the
+    cost stable: the wait used to be driven by the machine's real
+    ``/proc/locks``, so a quiet machine met an empty (hence identical) holder
+    set and aborted after 3 tries in 1.58 s, while a busy one saw the holder
+    set churn and spent all 6 tries, 16.11 s, in the same sweep. The 10x
+    difference was other sessions' ``bd`` calls.
     """
     from claude_launcher import cli_beads
 
@@ -697,11 +708,33 @@ def test_a_gate_refusal_reaches_the_caller_as_a_failure(monkeypatch):
         def resume(self, token):
             return None
 
+    resident = beads_gate.Holder(pid=31337, mode="WRITE", command="bd serve")
+    monkeypatch.setattr(beads_gate, "holders", lambda *a, **k: [resident])
+    gate = beads_gate.run_init
+    attempts = []
+    sleeps = []
+
+    def fast_gate(attempt, *, pauser, **kw):
+        """``run_init`` as the caller invokes it, with its wait made free."""
+        kw.setdefault("sleep", sleeps.append)
+        kw.setdefault("clock", lambda: 0.0)
+        return gate(attempt, pauser=pauser, **kw)
+
+    monkeypatch.setattr(beads_gate, "run_init", fast_gate)
+
+    def runner(argv, cwd):
+        attempts.append(1)
+        return 1, "", REFUSAL
+
     plan = cli_beads.InitPlan(argv=["bd", "init"], cwd=".", shared_server=True)
-    code, out, err = cli_beads._init_with_gate(
-        plan, lambda argv, cwd: (1, "", REFUSAL), pauser=Pauser())
+    code, out, err = cli_beads._init_with_gate(plan, runner, pauser=Pauser())
     assert code == 1
     assert "stayed held" in err
+    # A resident holder is not a race: IDENTICAL_ABORT refusals, then report.
+    assert len(attempts) == beads_gate.IDENTICAL_ABORT, attempts
+    assert sleeps == list(beads_gate.BACKOFF[:beads_gate.IDENTICAL_ABORT - 1]), \
+        sleeps
+    assert "resident rather than racing" in err
 
 
 # --------------------------------------------------------------------------- #

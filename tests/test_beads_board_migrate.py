@@ -823,9 +823,23 @@ def test_live_migrate_then_revert(isolated_home, monkeypatch):
     rc, out, err = _live(["bd", "init", "--non-interactive", "--prefix", "mig"],
                          root, env)
     assert rc == 0, (out, err)
-    for title in ("first row", "second row"):
-        _live(["bd", "create", "--title", title, "-t", "task", "-p", "2"],
-              root, env)
+    # The embedded board is seeded with ONE import, not three creates
+    # (claunch-j27nu): each `bd create` is its own bd process and costs
+    # 1.6-2.0 s here, nearly all of it startup, while one `bd import` writes
+    # all three rows in 1.6 s. What this test verifies -- the SEQUENCE from
+    # the embedded board through the executor and back -- is untouched; the
+    # ids were ours to choose before (the `--json` create existed only to
+    # learn one) and are ours to choose now.
+    wanted_rows = [("mig-a1", "first row"), ("mig-a2", "second row"),
+                   ("mig-t1", "will tombstone")]
+    seed = isolated_home / "prepare.jsonl"
+    seed.write_text("".join(json.dumps({
+        "id": ident, "title": title, "status": "open",
+        "issue_type": "task", "priority": 2,
+    }) + "\n" for ident, title in wanted_rows), encoding="utf-8")
+    rc, out, err = _live(["bd", "import", "--allow-stale", "-i", str(seed)],
+                         root, env)
+    assert rc == 0, (out, err)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
 
@@ -833,10 +847,7 @@ def test_live_migrate_then_revert(isolated_home, monkeypatch):
     # SKIPS such a row (measured 2026-11-20: "Imported 0 issues"), so the
     # second pass is exercised here and the strict comparison is what says
     # whether it worked.
-    rc, out, err = _live(["bd", "create", "--title", "will tombstone",
-                          "-t", "task", "-p", "2", "--json"], root, env)
-    assert rc == 0, (out, err)
-    tomb_id = json.loads(out)["id"]
+    tomb_id = "mig-t1"
     rc, out, err = _live(["bd", "config", "set", "status.custom",
                           "in_ready,in_review,draft,tombstone"], root, env)
     assert rc == 0, (out, err)
@@ -847,6 +858,10 @@ def test_live_migrate_then_revert(isolated_home, monkeypatch):
     beads = root / ".beads"
     rows = mig.export_rows(beads)
     before = mig.count_board(beads, rows)
+    # The seeding is asserted, not assumed: three creates each reported their
+    # own success, while one import could skip a row silently -- and a row
+    # missing here must not be read later as one the migration lost.
+    assert {(r.get("id"), r.get("title")) for r in rows} == set(wanted_rows), rows
     assert before.issues >= 3, before
     assert before.tombstones == 1, before
 
