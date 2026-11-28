@@ -432,15 +432,25 @@ def test_a_child_of_the_tab_shell_dies_with_it_unless_detached(home, tmp_path):
         # 10 s and reaching it fails rather than falling through, or a child
         # that never started would read as a passing test.
         due = os.path.getmtime(attached_up) + CHILD_MARK_DELAY + MARK_MARGIN
+        # The deadline starts from a file mtime, which is wall clock, so it
+        # is converted to the monotonic clock exactly once, here, and every
+        # comparison after that is monotonic. A wall clock that steps
+        # forward would otherwise read as "the moment passed" while only
+        # part of the delay had run -- and reading the negative assertion
+        # too early is the exact window this test guards. A backward step
+        # only lengthens the wait either way. The conversion itself is one
+        # subtraction, so a step between the two reads below moves the
+        # deadline by at most that step, before any waiting starts.
+        due_mono = time.monotonic() + (due - time.time())
         deadline = time.monotonic() + 10.0
         while (time.monotonic() < deadline
-               and (time.time() < due or not detached.exists())):
+               and (time.monotonic() < due_mono or not detached.exists())):
             time.sleep(0.02)
         assert detached.exists(), (
             "the detached child wrote no marker within 10 s of the leader's "
             f"death; it writes one {CHILD_MARK_DELAY} s after its .up file"
         )
-        assert time.time() >= due, (
+        assert time.monotonic() >= due_mono, (
             "the attached child's marker was due before the wait ended; the "
             "10 s cap expired first"
         )
