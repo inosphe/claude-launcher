@@ -1685,13 +1685,33 @@ class WindowManager:
 
         A borrow whose result is in is left alone: nothing more is owed by
         the borrower, and the waiter collects it at its next await.
+
+        The deadline runs on ``time.monotonic()``: this machine's wall clock
+        steps back ~0.6 s every ~32 s and is corrected forward again
+        (claunch-qf4vx.1), and a forward correction used to end a borrow whose
+        borrower was still beating (claunch-trh9f.17.1). A borrow written
+        before the switch has no ``last_beat_mono``; its wall-clock beat is
+        read instead.
         """
         now = time.time() if now is None else now
         timeout = self._borrow_timeout_src()
+        mono = time.monotonic()
+
+        def silent(borrow: dict) -> bool:
+            beat = borrow.get("last_beat_mono")
+            if beat is None or mono < float(beat):
+                # No monotonic beat yet, or one persisted before a reboot
+                # (the monotonic clock restarts at boot, so the stored value
+                # reads as the future): fall back to the wall-clock beat. With
+                # neither field present the beat reads as 0, so a borrow with
+                # no trace of a heartbeat has long lapsed and expires here.
+                return now - float(borrow.get("last_beat") or 0) > timeout
+            return mono - float(beat) > timeout
+
         lost = [
             q for q in self._queue
             if q.get("borrow") and not q["borrow"].get("result_file")
-            and now - float(q["borrow"].get("last_beat") or 0) > timeout
+            and silent(q["borrow"])
         ]
         for entry in lost:
             self._revoke(entry, "heartbeat-lost", now=now)
@@ -2698,8 +2718,10 @@ class WindowManager:
 
     @staticmethod
     def _borrow_brief(borrow: dict) -> dict:
-        """A borrow as anyone may see it: everything but the token."""
-        return {k: v for k, v in borrow.items() if k != "token"}
+        """A borrow as anyone may see it: everything but the token, and
+        without the in-process monotonic beat (meaningless to a reader)."""
+        return {k: v for k, v in borrow.items()
+                if k not in ("token", "last_beat_mono")}
 
     def _public(self, entry: dict) -> dict:
         out = dict(entry)
@@ -2793,6 +2815,7 @@ class WindowManager:
             "token": token,
             "since": _utcnow(),
             "last_beat": now,
+            "last_beat_mono": time.monotonic(),
             "phase": "claimed",
             "paused_left": (float(deadline) - now) if deadline else None,
         }
@@ -2862,6 +2885,7 @@ class WindowManager:
         if entry is None:
             return verdict
         entry["borrow"]["last_beat"] = time.time()
+        entry["borrow"]["last_beat_mono"] = time.monotonic()
         if phase:
             entry["borrow"]["phase"] = str(phase)[:40]
         if machine:

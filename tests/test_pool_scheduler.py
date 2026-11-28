@@ -688,18 +688,44 @@ def test_a_borrow_revoked_while_the_push_ran_is_not_offered(tmp_path, repo, monk
     asyncio.run(run())
 
 
+class StepClock:
+    """``window``'s clock with settable offsets, so a test can move the wall
+    clock and the elapsed-time clock independently."""
+
+    wall = 0.0
+    mono = 0.0
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def time(self):
+        return time.time() + self.wall
+
+    def monotonic(self):
+        return time.monotonic() + self.mono
+
+
 def test_a_long_push_keeps_its_borrow_alive(tmp_path, repo, monkeypatch):
     clone, _ = repo
 
     async def run():
         rig = Rig(tmp_path, clone)
         rig.worker()
+        clock = StepClock()
+        monkeypatch.setattr(window_mod, "time", clock)
         gid = (await _sweep(rig))["grant_id"]
-        rig.window._borrow_timeout_src = lambda: 0.2
-        monkeypatch.setattr(pool_scheduler, "PREPARE_BEAT", 0.05)
+        rig.window._borrow_timeout_src = lambda: 1.0
+        monkeypatch.setattr(pool_scheduler, "PREPARE_BEAT", 0.01)
 
         def slow(info):
-            time.sleep(0.6)
+            # 1.2 s of borrow time pass, past the 1 s deadline: only the
+            # scheduler's beats keep the borrow alive. The elapsed time is
+            # injected, not slept for, and each step is 2 % of the deadline,
+            # so a loaded machine would have to starve the loop for ~0.5 s
+            # (50 missed beats) to expire it (claunch-trh9f.17.1).
+            for _ in range(60):
+                time.sleep(0.01)
+                clock.mono += 0.02
             return {"ref": "master", "pushed": None}
 
         rig.sched.prepare = slow
@@ -708,6 +734,64 @@ def test_a_long_push_keeps_its_borrow_alive(tmp_path, repo, monkeypatch):
         assert _entry(rig, gid)["borrow"]["machine"] == "pool"
 
     asyncio.run(run())
+
+
+def test_a_wall_clock_step_does_not_end_a_beating_borrow(tmp_path, repo, monkeypatch):
+    """claunch-trh9f.17.1: the borrow deadline must not run on the wall clock.
+
+    This machine's wall clock steps back ~0.6 s every ~32 s and is corrected
+    forward again (claunch-qf4vx.1). A forward correction of the clock used to
+    expire a borrow whose borrower was beating on schedule, and the pool then
+    dropped the loan without offering the job -- the sweep's failure.
+    """
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        clock = StepClock()
+        monkeypatch.setattr(window_mod, "time", clock)
+        gid = (await _sweep(rig))["grant_id"]
+        rig.window._borrow_timeout_src = lambda: 5.0
+        token = rig.sched.loans[gid]["token"]
+        assert rig.window.borrow_beat(gid, token, "pool:pushing") == "ok"
+        clock.wall = 30.0  # a forward correction, far past the timeout
+        return rig.window.borrow_beat(gid, token, "pool:pushing")
+
+    assert asyncio.run(run()) == "ok"
+
+
+@pytest.mark.parametrize("trace", ["before-a-reboot", "no-beat-at-all"])
+def test_a_borrow_without_a_live_monotonic_beat_expires(tmp_path, repo, trace):
+    """The ``mono < beat`` branch of the deadline, not the normal path.
+
+    The monotonic clock restarts at boot, so a borrow persisted before a
+    reboot carries a ``last_beat_mono`` that reads as the future; without
+    that branch the elapsed time would be negative and the borrow would never
+    expire. The same fallback covers a borrow with no beat trace at all (its
+    beat reads as 0, so it has long lapsed).
+    """
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        gid = (await _sweep(rig))["grant_id"]
+        rig.window._borrow_timeout_src = lambda: 5.0
+        token = rig.sched.loans[gid]["token"]
+        borrow = rig.window._queued(gid)["borrow"]
+        if trace == "before-a-reboot":
+            borrow["last_beat_mono"] = time.monotonic() + 10 ** 6
+            borrow["last_beat"] = time.time() - 100
+        else:
+            borrow.pop("last_beat_mono")
+            borrow.pop("last_beat")
+        # Every public window call reloads the state file under its lock, so
+        # the edit has to be written back or the beat reads the old borrow.
+        rig.window._save()
+        return rig.window.borrow_beat(gid, token)
+
+    assert asyncio.run(run()) != "ok"
 
 
 def test_revoking_the_worker_gives_its_request_back(tmp_path, repo):
