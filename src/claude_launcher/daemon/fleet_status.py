@@ -356,10 +356,17 @@ def _blocker(got: dict, ws: str, public: str, rows: List[dict], step: Optional[d
         # wait is the person's to clear even before it has been a day.
         down = any(str((r.get("clerk") or {}).get("clerk_state") or "") in ("stopped", "absent")
                    for r in waiting)
-        turn = "human" if (stale or down) else "agent"
+        # A clerk whose live state could not be read is not "gone": the row
+        # (and its generation) is there, only the live read failed. It is
+        # still the person's to look at, but the word must say what happened.
+        unread = any(str((r.get("clerk") or {}).get("clerk_state") or "") == "unknown"
+                     for r in waiting)
+        turn = "human" if (stale or down or unread) else "agent"
         word = "서기 확인 대기"
         if stale:
             word += " — 하루 넘게 재확인 없음"
+        elif unread:
+            word += " — 서기 상태를 읽지 못했다(사람이 확인)"
         elif down:
             word += " — 서기가 멈춰 있거나 세대가 없다"
         return {"stage": "landing", "code": "clerk_wait", "turn": turn,

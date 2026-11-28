@@ -172,6 +172,40 @@ def test_the_unlocker_reads_absent_when_no_generation_exists(monkeypatch):
     assert "사람이 다음 세대를 시작한다" in ck["scopes"]["s1"]["text"]
 
 
+def test_a_live_read_that_is_missing_reads_unknown_not_absent(monkeypatch):
+    # The row is there (a generation exists) and only the live read failed --
+    # no claunch connection on that server, or the session lookup threw. The
+    # card must not tell a person to start a generation that exists
+    # (review of eae9e9d8d, point 1).
+    live_none = {"state": "ok", "error": "", "body": {
+        "ok": True,
+        "row": {"session": "clerk-w-h-g3", "generation": 3, "state": "active"},
+        "live": None, "error": "이 서버에는 claunch 연결이 없다"}}
+    ck = _ck(monkeypatch, [_row("s1", open_flags_now=2)], session=live_none)
+    item = ck["scopes"]["s1"]
+    assert item["clerk_state"] == "unknown"
+    assert "상태 알 수 없음" in item["text"]
+    assert "상태를 읽지 못했다" in item["text"]
+    assert "이 서버에는 claunch 연결이 없다" in item["text"]
+    assert "다음 세대를 시작" not in item["text"]
+    assert "absent" not in item["text"]
+
+
+def test_the_blocker_says_the_state_was_unreadable_not_that_the_clerk_is_gone(monkeypatch):
+    from claude_launcher.daemon import fleet_status
+    live_none = {"state": "ok", "error": "", "body": {
+        "ok": True,
+        "row": {"session": "clerk-w-h-g3", "generation": 3, "state": "active"},
+        "live": None, "error": "이 서버에는 claunch 연결이 없다"}}
+    _serve(monkeypatch, [_row("s1", open_flags_now=1)], session=live_none)
+    rows = milestone.scope_rows(_board(), NAME)
+    st = milestone.state(_board(), NAME)
+    blocker = fleet_status._blocker({"state": "ok"}, "w", "", rows, None, st)
+    assert blocker["code"] == "clerk_wait" and blocker["turn"] == "human"
+    assert "서기 상태를 읽지 못했다" in blocker["message"]
+    assert "멈춰 있거나 세대가 없다" not in blocker["message"]
+
+
 def test_a_wait_older_than_a_day_is_raised_to_the_person(monkeypatch):
     old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 25 * 3600))
     ck = _ck(monkeypatch, [_row("s1", open_flags_now=1, checked_at=old)])
@@ -220,6 +254,24 @@ def test_a_scope_with_no_frame_is_not_gated(monkeypatch):
     _serve(monkeypatch, [_row("s1", open_flags_now=3)])
     st = milestone.state(b, NAME)
     assert st["clerk_wait"] == [] and st["ready"] == ["s1"]
+
+
+def test_a_framed_scope_with_no_row_waits_as_no_record(monkeypatch):
+    # The answer is readable and carries s1's row only: a record that is not
+    # there is not a pass, so s2 waits on its own card instead of being
+    # assigned without a trace (review of eae9e9d8d, point 2).
+    _serve(monkeypatch, [_row("s1")])
+    b = _board(scopes=("s1", "s2"))
+    st = milestone.state(b, NAME)
+    assert st["ready"] == ["s1"] and st["clerk_wait"] == ["s2"]
+    assert st["clerk"]["kinds"] == {"s2": milestone.CLERK_NO_RECORD}
+    assert milestone.CLERK_NO_RECORD in milestone.CLERK_WAITS
+    rows = {r["id"]: r for r in milestone.scope_rows(b, NAME)}
+    assert "서기 기록 없음" in rows["s2"]["clerk"]["text"]
+    assert "이 범위의 줄을 내지 않았다" in rows["s2"]["clerk"]["text"]
+    with pytest.raises(milestone.MilestoneError) as excinfo:
+        milestone.assign(b, NAME, "s2", "w1")
+    assert "서기 확인이 통과가 아니다" in str(excinfo.value)
 
 
 # --------------------------------------------------------------------------- #

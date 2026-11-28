@@ -347,9 +347,12 @@ CLERK_HELD = "held"
 CLERK_NEVER_CHECKED = "never_checked"
 #: The record does not cover the plan revision or the design there now.
 CLERK_STALE = "stale"
+#: The answer is readable but carries no row for a framed scope: a record that
+#: is not there is not a pass either, so it waits on its own card.
+CLERK_NO_RECORD = "no_record"
 #: The kinds that hold assignment, in the order the card reads them.
 CLERK_WAITS = (CLERK_OPEN_FLAGS_NOW, CLERK_REJECTED, CLERK_HELD,
-               CLERK_NEVER_CHECKED, CLERK_STALE)
+               CLERK_NEVER_CHECKED, CLERK_STALE, CLERK_NO_RECORD)
 #: Seconds after which an open-flag wait with no newer record is raised to the
 #: person (READER RULES addendum 3: a silently parked block is the failure).
 CLERK_STALE_WAIT = 24 * 3600.0
@@ -369,8 +372,9 @@ CLERK_STATE_NEXT = {"active": "서기가 스스로 다시 확인한다", "held":
 def _clerk_session(answer: dict) -> dict:
     """``{generation, state, session, error}`` from ``GET /api/clerk/session``.
     ``state``: active, held (the daemon holds it), stopped (a person stopped
-    it), absent (no row, or the row's session is not running) or unknown (the
-    answer itself could not be read)."""
+    it), absent (no row -- no generation), or unknown (the answer itself could
+    not be read, or the row is there but the live state was not: a card must
+    not tell a person to start a new generation that already exists)."""
     if str(answer.get("state") or "") != "ok":
         return {"generation": 0, "state": "unknown", "session": "",
                 "error": str(answer.get("error") or "")}
@@ -384,7 +388,10 @@ def _clerk_session(answer: dict) -> dict:
     elif str(row.get("state") or "") == "stopped" or (live and live.get("paused")):
         state = "stopped"
     elif live is None:
-        state = "absent"
+        # The row (and its generation) exists; only the live read is missing
+        # -- no claunch connection on that server, or the session lookup
+        # threw. ``absent`` would name a generation that is not there.
+        state = "unknown"
     else:
         state = "active"
     try:
@@ -393,7 +400,7 @@ def _clerk_session(answer: dict) -> dict:
         generation = 0
     return {"generation": generation, "state": state,
             "session": str((row or {}).get("session") or ""),
-            "error": str(body.get("error") or "") if state == "absent" and live is None else ""}
+            "error": str(body.get("error") or "") if state == "unknown" else ""}
 
 
 def _read_clerk(planner: dict) -> dict:
@@ -456,6 +463,9 @@ def _clerk_item(kind: str, row: dict, plan_revision: int, clerk: dict,
     elif kind == CLERK_HELD:
         text = "서기 검사 보류 — 보류 줄: " + (", ".join(held_lines) or "-")
         unlock = "보류 줄이 채워진 뒤 서기가 다시 기록(기다림만으로는 안 풀린다)"
+    elif kind == CLERK_NO_RECORD:
+        text = "서기 기록 없음 — 서버가 이 범위의 줄을 내지 않았다"
+        unlock = "서기가 이 범위를 확인해 새 기록을 남겨야 풀린다(gds6 가 이 범위를 모르면 사람이 확인)"
     else:
         text = f"서기 통과 (판 r{plan_revision})"
         unlock = ""
@@ -465,6 +475,8 @@ def _clerk_item(kind: str, row: dict, plan_revision: int, clerk: dict,
         gen = f"g{session['generation']}" if session.get("generation") else "세대 기록 없음"
         nxt = CLERK_STATE_NEXT.get(str(session.get("state") or ""), "")
         text += f" · 해제 주체: 서기 {gen}, 상태 {who}" + (f" — {nxt}" if nxt else "")
+        if session.get("error"):
+            text += f" · 서버: {session['error']}"
     return {"kind": kind, "wait": kind in CLERK_WAITS, "text": text, "unlock": unlock,
             "fail_lines": fail_lines, "held_lines": held_lines,
             "checked_at": row.get("checked_at") or "",
@@ -593,11 +605,19 @@ def state(board, name: str, *, concurrency: int = DEFAULT_CONCURRENCY,
     ck = clerk if clerk is not None else clerk_checks(board, name)
     items: Dict[str, dict] = {}
     if str(ck.get("state") or "") == "ok":
+        known = ck.get("scopes") or {}
         by_frame = {_frame_of(r, name): r["id"] for r in scopes if _frame_of(r, name)}
         for sid in list(out["ready"]):
             frame = next((f for f, i in by_frame.items() if i == sid), "")
-            item = (ck.get("scopes") or {}).get(frame) if frame else None
-            if isinstance(item, dict) and item.get("wait"):
+            if not frame:
+                continue  # a scope made from a request, not from a frame
+            item = known.get(frame)
+            if not isinstance(item, dict):
+                # The answer is readable and carries no row for this framed
+                # scope: a record that is not there is not a pass either.
+                item = _clerk_item(CLERK_NO_RECORD, {}, ck.get("plan_revision") or 0,
+                                   ck.get("clerk") or {}, now=time.time())
+            if item.get("wait"):
                 items[sid] = item
         if items:
             out["clerk_wait"] = [sid for sid in out["ready"] if sid in items]
@@ -776,6 +796,11 @@ def _clerk_row(row: dict, ck: dict, texts: List[str]) -> dict:
     whether it was assigned while the records could not be read."""
     unchecked = any(t.startswith(CLERK_UNCHECKED) for t in texts)
     item = (ck.get("scopes") or {}).get(row.get("frame") or "") if row.get("frame") else None
+    if not isinstance(item, dict) and row.get("frame") and str(ck.get("state") or "") == "ok":
+        # Readable answer, no row for this frame: the gate holds it as
+        # ``no_record``, and the card says the same thing (claunch-bf53p).
+        item = _clerk_item(CLERK_NO_RECORD, {}, ck.get("plan_revision") or 0,
+                           ck.get("clerk") or {}, now=time.time())
     if not isinstance(item, dict):
         item = {}
     text = str(item.get("text") or "")
