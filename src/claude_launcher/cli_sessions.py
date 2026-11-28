@@ -3192,6 +3192,8 @@ _LIVE_KEYS = (
     "megathread_max_chars", "megathread_concurrency",
     # read at each session spawn
     "wsl_hide_reg_exe",
+    # read at each claude spawn (daemon/mcp_transport.py, claunch-2tt2r.2)
+    "mcp_transport",
     # read by the auto-archive clock on every tick
     "auto_archive_killed_days", "auto_archive_interval_s", "auto_archive_batch",
     # read by the basetemp reaper's periodic pass on every pass (claunch-ssroc)
@@ -3258,6 +3260,14 @@ def _cmd_daemon_config(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    if args.key == "mcp_transport":
+        from . import install
+
+        if args.value.strip().lower() not in install.TRANSPORTS:
+            print(f"error: mcp_transport must be one of {', '.join(install.TRANSPORTS)}",
+                  file=sys.stderr)
+            return 1
+        args.value = args.value.strip().lower()
     if args.key == "vm_softnet_block":
         from .daemon import vm_tart
 

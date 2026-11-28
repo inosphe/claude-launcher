@@ -122,9 +122,11 @@ def _instructions() -> str:
     """The guidance the host shows, without the hidden family's paragraph.
 
     A tool list that drops qa_* must not keep telling the agent to use them,
-    or the operator reads a hint for a door that is not there. Read once at
-    import: the environment is this process's own identity and does not
-    change while it runs.
+    or the operator reads a hint for a door that is not there. Computed for
+    each ``initialize`` from the caller's environment
+    (``Server.instructions_for``): in the daemon one server answers every
+    session (claunch-2tt2r.2). The import-time value stays as
+    ``SERVER.instructions`` for readers that want the text without a caller.
     """
     parts = [s.instructions for s in SERVERS if s.instructions]
     if qa_mcp.INSTRUCTIONS in parts and _hidden_tools():
@@ -132,7 +134,8 @@ def _instructions() -> str:
     return "\n\n".join(parts)
 
 
-SERVER = mcp_rpc.merge("claunch", SERVERS, hide=_hidden_tools, instructions=_instructions())
+SERVER = mcp_rpc.merge("claunch", SERVERS, hide=_hidden_tools, instructions=_instructions(),
+                       instructions_for=_instructions)
 
 #: The merged tool list, for callers that want to report what is offered
 #: without speaking JSON-RPC (the installer's summary line, tests).

@@ -184,6 +184,19 @@ def call_tool(name: str, args: dict) -> dict:
         raise RestartWaitMcpError(f"unknown tool {name!r}")
     asked = _timeout(args)
     session = _session()
+    if request_context.mode() == request_context.DAEMON:
+        # On the HTTP transport (claunch-2tt2r.2) this call runs inside the
+        # daemon it would wait out: the restart ends the call with the daemon,
+        # so say so now instead of registering a wait nothing can finish.
+        return {
+            "restarted": False,
+            "supported": False,
+            "reason": ("this session reaches MCP over HTTP (daemon.mcp_transport: http): the "
+                       "call runs in the daemon and ends when it stops. End the turn instead; "
+                       "after the restart the resume nudge says so"),
+            "boot_id": None,
+            "waited_seconds": 0.0,
+        }
     registered = _register(session, asked)
     if registered is not None and registered.get("supported") is False:
         return {

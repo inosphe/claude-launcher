@@ -1315,6 +1315,18 @@
       en: "sudo does not work inside those sessions (root-owned files appear owned by nobody there), and a Claude Code policy deployed through the Windows registry is not read. Other Windows programs still run.",
       ko: "그 세션 안에서는 sudo가 동작하지 않으며(root 소유 파일이 그 안에서는 nobody 소유로 보입니다), Windows 레지스트리로 배포된 Claude Code 정책은 읽히지 않습니다. 다른 Windows 프로그램은 그대로 실행됩니다.",
     },
+    "settings.mcpTransportCard.what": {
+      en: "How Claude Code sessions reach the claunch MCP server. http connects to this daemon's /mcp with no claunch mcp process per session; stdio spawns claunch mcp as before. Same setting as daemon.mcp_transport in ~/.claude-launcher/.claunch.yaml. It is read when a claude session starts: new sessions use the saved value, running sessions keep the transport they started with until they restart. Choosing stdio again is the rollback.",
+      ko: "Claude Code 세션이 claunch MCP 서버에 연결하는 방식입니다. http는 세션마다 claunch mcp 프로세스를 띄우지 않고 이 데몬의 /mcp에 연결하고, stdio는 지금까지처럼 claunch mcp를 띄웁니다. ~/.claude-launcher/.claunch.yaml의 daemon.mcp_transport와 같은 설정입니다. claude 세션이 시작될 때 읽으므로 새 세션은 저장한 값을 쓰고, 실행 중인 세션은 재시작할 때까지 시작할 때의 방식을 유지합니다. stdio로 다시 바꾸면 되돌릴 수 있습니다.",
+    },
+    "settings.mcpTransportCard.saved": {
+      en: "Saved. Applies to claude sessions started from now on; running sessions are unchanged.",
+      ko: "저장했습니다. 지금부터 시작하는 claude 세션에 적용되고, 실행 중인 세션은 바뀌지 않습니다.",
+    },
+    "settings.mcpTransportCard.open": {
+      en: "MCP sessions open on /mcp now: {n}",
+      ko: "지금 /mcp에 열린 MCP 세션: {n}개",
+    },
     "settings.wslRegStubCard.this-daemon-is-not": {
       en: "This daemon is not running under WSL; the setting has no effect here.",
       ko: "이 데몬은 WSL에서 실행되고 있지 않으므로 이 설정은 여기서 효과가 없습니다.",
