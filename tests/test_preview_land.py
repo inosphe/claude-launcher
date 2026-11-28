@@ -204,12 +204,37 @@ def test_only_is_passed_to_the_changed_tests_gate(tmp_path):
     assert gate.count("--only") == 2
 
 
-def test_the_leader_workflow_names_the_flags_and_the_line_the_tools_print():
+def test_the_workflow_that_measures_reads_the_line_the_gate_prints():
     """The canonical text and the tools are one contract (claunch-hu29j): the
-    flag the leader is told to pass, and the line it is told to look for."""
-    text = (ROOT / "src" / "claude_launcher" / "workflows" / "v2"
-            / "improv-leader-v2.yaml").read_text(encoding="utf-8")
-    assert "--auto-narrow" in text and "narrow-modules:" in text
+    line a caller is told to look for, and the tool that prints it.
+
+    The leader was that caller until claunch-ary2g.1.3: its integrate-preflight
+    now takes its batch from the merge train's green prefix and measures no
+    candidate, so the line lives with the worker's re-measure just before its
+    request. There the contract is `--only`: the gate prints `narrow-modules:`
+    space-separated and `preview_land.py --only` takes one comma-separated
+    argument, and the worker is told to convert between them.
+
+    `--auto-narrow` is not part of it any more -- no v2 definition tells a
+    caller to pass it, and the only mention left is the sentence forbidding it.
+    That is asserted as a negative, so a green here means the prohibition is
+    still in force rather than that the flag is endorsed."""
+    worker = (ROOT / "src" / "claude_launcher" / "workflows" / "v2"
+              / "improv-worker-v2.yaml").read_text(encoding="utf-8")
+    # positive: the gate's line, and the flag the narrowed list is passed to
+    assert "narrow-modules: <모듈…>" in worker
+    assert "--only tests/test_a.py,tests/test_b.py" in worker
+    assert "**쉼표 구분 한 인자**" in worker
+    leader = (ROOT / "src" / "claude_launcher" / "workflows" / "v2"
+              / "improv-leader-v2.yaml").read_text(encoding="utf-8")
+    # the leader no longer measures a candidate one at a time
+    assert "narrow-modules:" not in leader
+    # negative: no definition tells anyone to pass --auto-narrow; the only
+    # surviving mention is the prohibition, so it must say so on its line
+    for name, text in (("improv-leader-v2", leader), ("improv-worker-v2", worker)):
+        for line in text.splitlines():
+            if "--auto-narrow" in line:
+                assert "쓰지 않는다" in line, f"{name}: {line.strip()}"
     helped = subprocess.run([sys.executable, str(PREVIEW), "--help"], capture_output=True, text=True)
     assert "--auto-narrow" in helped.stdout
     assert "narrow-modules: " in (ROOT / "tools" / "merge_ready.py").read_text(encoding="utf-8")

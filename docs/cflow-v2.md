@@ -5511,6 +5511,47 @@ remote_sync: {type: enum, choices: [off, pr, all], default: pr, set_by: [user]}
 - 출력 JSON에 더해지는 키: `remotes`, `mode`(`check`·`push`·`push-only`),
   `rebased`(`from`, `onto`, `to`, `replayed`, `tips`), `mirrors`.
 
+### 리더의 머지 목록은 트레인에서 온다 (claunch-ary2g.1.3, P2)
+
+`improv-leader-v2`의 `integrate-preflight`는 후보를 하나씩 다시 재지 않는다.
+데몬의 그림자 `MergeTrainClock`이 대기열 앞부분을 누적 접두(`base+A`,
+`base+A+B`, …)로 쌓아 잰 결과를 `claunch merge-train ready --repo <저장소>
+--json`으로 읽어, 대상의 지금 tip 위에서 green인 접두를 **대기열 순서대로**
+머지 목록으로 삼는다. 각 행은 `{issue, tip, train_ref, tree, base}`이고
+`train_ref`가 그 접두의 머지 결과, `tree`가 측정된 트리다. 후보별
+`merge_ready.py --branch` 심사와 `preview_land --branch` 재측정,
+`--auto-narrow` 묶음은 이 자리에서 쓰지 않는다.
+
+- **한 저장소의 트레인은 그 저장소의 모든 리더 행을 모은다.** 그래서 리더는
+  green 접두 가운데 자기 `landing` 컬렉션에 있는 행만 머지 목록으로 삼고,
+  나머지는 deferred로 두고 note에 사유를 적는다. 다른 리더에 배정된 요청을
+  대신 머지하지 않는다. 리더가 둘인 저장소에서는 두 리더의 요청이 한 트레인에서
+  서로 묶인다(누적 접두라 앞사람의 행이 green이어야 뒷사람의 접두가 선다).
+  트레인을 리더별로 가르지 않는 것은 측정 창 grant를 하나로 유지하기 위해서다
+  (DESIGN C2, 사용자 결정 2026-11-28).
+- **green 접두가 없으면 배치를 열지 않는다.** `empty`로 돌아가고 reason에
+  `merge train: no green prefix @ master <sha>`와 `claunch merge-train status`의
+  repos note를 적는다. 개별 심사로 폴백하지 않는다(사용자 결정 d-mismatch).
+- **머지 직전 대조 셋.** (1) 배치 시작 전에 `git rev-parse master`가 트레인의
+  `base`와 같아야 한다. 다르면 아무것도 머지하지 않고 배치 전체를 deferred로
+  두고 `r<회차>: merge train: base moved <base> -> <master> @ master <master>`
+  note를 남긴다. (2) 후보마다 머지 직전에 다시 잰다. (3) 머지 뒤
+  `git rev-parse master^{tree}`가 트레인 행의 `tree`와 같아야 한다. 다르면 그
+  자리에서 멈추고 `fail`로 보고하며 master는 되돌리지 않는다.
+- **한 저장소에 리더가 둘일 때의 실패 갈래.** 트레인은 두 리더의 행을 함께
+  쌓으므로, 자기 `landing` 컬렉션 밖의 행을 뺀 이 배치의 머지 집합은 트레인의
+  누적 접두와 다르고 `master^{tree}` 대조가 실패한다. 그때는 그 자리에서 `fail`로
+  멈추고 **master를 되돌리지 않는다.** 리더별로 트레인을 가르는 대안은 측정 창
+  grant를 리더 수만큼 쓰게 되므로 2026-11-28 사용자 결정으로 채택하지 않았다.
+- 트레인에 없는 `requested` 행은 이번 배치에서 deferred이고 note는
+  `r<회차>: merge train: not in the green prefix @ master <sha>` 꼴이다. 제외
+  사유는 이번 회차가 실제로 읽거나 실행한 판정(트레인 판정, `delayed-sweep
+  admit`, PR 확인)의 첫 줄로만 적고, 실행되지 않은 `merge_ready`의 문구를 쓰지
+  않는다. 큐의
+  tip과 트레인 행의 tip이 다르면 그 후보를 빼고 워커에게 tip 불일치를 알린다.
+- 이후 절차(관리 대상 정책 우선, PR 머지, 머지 SHA당 한 행,
+  `delayed-sweep enqueue`, `checkpoint-check`)는 종전과 같다.
+
 ### 리더의 단계별 사후 검증 (claunch-61xvf)
 
 `improv-leader-v2`는 각 성공한 PR/로컬 머지 직후 그 누적 결과를

@@ -870,3 +870,90 @@ def test_the_documented_note_prefix_regex_reads_the_documented_note_format():  #
     assert pattern.match(note).group(1) == "718"
     for broken in ("", "r714 local 후보", "R714: x", "프리뷰 재측정 r715", " r714: x"):
         assert pattern.match(broken) is None
+
+
+# --- P2: the batch comes from the daemon's merge train (claunch-ary2g.1.3) ---
+
+def test_integrate_preflight_takes_its_batch_from_the_merge_train():
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    text = _flat(by_label["integrate-preflight"].get("prompt"))
+    # the list is the daemon's green prefix, read in queue order
+    assert "merge_train_cli ready --repo <대상 저장소> --json" in text
+    assert "claunch merge-train ready --repo <대상 저장소> --json" in text
+    assert "train_ref" in text and "tree" in text
+    # a train carries every leader's rows: this leader takes only its own
+    assert "이 리더의 landing 컬렉션에 없는 행은 머지 목록에서 뺀다" in text
+    # the per-candidate measurement this replaced is gone: no preview is built
+    # here and no candidate is measured on its own
+    assert "tools/preview_land.py --branch <브랜치> --base master" not in text
+    assert "--allow-target-advance`를 붙인다" not in text
+    assert "tools/merge_ready.py --repo <대상 저장소> --branch" not in text
+    # the words survive only as what this step no longer does
+    assert "`--auto-narrow` 묶음은 이 자리에서 쓰지 않는다" in text
+
+
+def test_the_preflight_does_not_fall_back_to_a_per_candidate_measurement():
+    # user decision d-mismatch: an absent or moved train defers the batch; it
+    # never falls back to measuring each candidate again
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    preflight = _flat(by_label["integrate-preflight"].get("prompt"))
+    integrate = _flat(by_label["integrate"].get("prompt"))
+    assert "개별 merge_ready 심사로 폴백하지 않는다" in preflight
+    assert "개별 merge_ready나 개별 미리보기로 폴백하지 않는다" in integrate
+    assert "결과 empty로 관제 대기로 돌아간다" in preflight
+
+
+def test_the_preflight_batch_carries_the_train_row_the_merge_compares_against():
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    done = _flat(by_label["integrate-preflight"].get("done_when"))
+    assert "train_ref, tree, base" in done
+    assert "batch의 행 순서가 트레인의 접두 순서다" in done
+
+
+def test_integrate_compares_the_train_base_and_tree_before_it_merges():
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    text = _flat(by_label["integrate"].get("prompt"))
+    assert "머지 직전 대조" in text
+    # 1. master must be the train's base before anything merges
+    assert "rev-parse master" in text and "base moved" in text
+    # 2. and again before each candidate (the batch may be long)
+    assert "후보마다 머지 직전에 master tip을 다시" in text
+    # 3. the merge result tree must be the tree the train measured
+    assert "rev-parse master^{tree}" in text
+    assert "master는 되돌리지 않는다" in text
+
+
+def test_the_train_model_leaves_no_forward_reference_to_a_per_candidate_measure():
+    # the reviewer of claunch-ary2g.1.3 (s7431-m) found two forward references the
+    # first cut left standing: step 3 kept the "merge_ready output" note form and
+    # reflect pre-reviewed with merge_ready + preview_land
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    preflight = _flat(by_label["integrate-preflight"].get("prompt"))
+    reflect = _flat(by_label["reflect"].get("prompt"))
+    # step 3 takes this round's judgement, whichever it was -- never a run that
+    # did not happen
+    assert "이번 회차에 실제로 읽거나 실행한 판정의 첫 줄" in preflight
+    assert "**`merge_ready`는 이 회차의 판정 자리가 아니다**" in preflight
+    assert "r<회차>: <제외 사유 첫 줄> @ master <짧은 sha>" in preflight
+    # the long-exclusion detector accepts the train form as well as the admit form
+    assert "`merge train: …`" in preflight and "`delayed-sweep admit: …`" in preflight
+    # reflect reads the train; it builds no preview and measures no candidate
+    assert "claunch merge-train ready --repo <대상 저장소> --json" in reflect
+    assert "개별 `merge_ready` 심사도 `preview_land.py --branch` 미리보기도 이 자리에서 만들지 않는다" in reflect
+
+
+def test_the_shared_remote_mesh_fragment_reads_the_train_too():
+    # the fragment told the leader to review a remote candidate with
+    # merge_ready --branch; the train now measures every candidate
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    text = _flat(by_label["integrate-preflight"].get("prompt"))
+    assert "판정은 `claunch merge-train ready`가 낸 green 접두가 하고" in text
+
+
+def test_the_tree_mismatch_branch_names_the_two_leader_case():
+    # reviewer's non-blocking note: a second leader in the repository makes the
+    # batch's merge set differ from the train's cumulative prefix
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    text = _flat(by_label["integrate"].get("prompt"))
+    assert "한 저장소에 리더가 둘이면" in text
+    assert "master를 되돌리지 않는다" in text
