@@ -68049,12 +68049,19 @@ function saveSpawnRecall(picks) {
    consumes (SESSION_FORM_SPENT, the handle, the issue pick, the worktree's
    name and base) are not in it, for the reason the record above leaves them
    out; the Project row is the rail's (PROJECT_KEY). Listed in the order the
-   restore applies them: each row's options follow the ones before it. */
+   restore applies them: each row's options follow the ones before it.
+
+   The Board row (``beads``) is left out for the same reason as the issue
+   pick (claunch-az237.25): the two travel together, so a remembered Board
+   answer put the previous launch's issue back on the next New session's
+   form and into its run (three sessions were created joined to an issue
+   they had nothing to do with). The Board answer is the operator's for THIS
+   launch, so it starts on the form's own default every time. */
 const NEW_FORM_DRAFT_FIELDS = [
   "cwd", "profile", "harness", "borrow", "null_token", "model", "effort",
   "skip_permissions", "codex_yolo", "codex_sandbox", "auto_compact",
   "over_limit", "score_goal", "args", "mesh", "role", "workflow",
-  "worktree_mode", "beads",
+  "worktree_mode",
 ];
 const NEW_FORM_DRAFT_CHECKS = [
   "skip_permissions", "codex_yolo", "codex_sandbox", "auto_compact",
@@ -68108,6 +68115,9 @@ function saveNewFormDraft() {
     const answer = newFormDraftAnswer(f.elements[name]);
     if (answer !== undefined) draft[name] = answer;
   }
+  // An older draft still holds the Board answer (claunch-az237.25). Nothing
+  // reads it any more, and this save is where the record stops carrying it.
+  delete draft.beads;
   try { localStorage.setItem(NEW_FORM_DRAFT_KEY, JSON.stringify(draft)); } catch {}
 }
 
@@ -68236,13 +68246,9 @@ async function restoreNewFormDraft() {
       pendingWorktreeMode = d.worktree_mode;
       syncNewWorktree();
     }
-    if (typeof d.beads === "string" && f.beads && f.beads.value !== d.beads) {
-      const radio = [...f.beads].find((r) => r.value === d.beads && !r.disabled);
-      if (radio) {
-        radio.checked = true;
-        fire(radio);
-      }
-    }
+    // No Board row here: it is not in NEW_FORM_DRAFT_FIELDS (claunch-az237.25
+    // — a remembered answer carried the previous launch's issue into this
+    // one). An older draft may still hold the key; it is ignored.
   } finally {
     newFormDraftRestoring = false;
   }
