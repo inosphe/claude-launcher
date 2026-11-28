@@ -122,12 +122,15 @@ routing_slots:
 #                            요청. loop request-cycle이 이것과 await를 묶어
 #                            remeasure 답이 리뷰를 다시 열지 않는다. claunch-ary2g)
 #   integration-request   -> integration-request
-#   await-landing         -> await-landing          (choose, loop await)
+#   landing-nudge         -> landing-nudge          (요청 nudge 한 번, integration-request 직후)
+#   landing-watch         -> landing-watch          (wait landing-watch-loop: 상한 없이 착지
+#                            프로브를 돌리고 리더 메시지에 깨어난다. 첫 줄 `landing: <신호>`가
+#                            rebase·remeasure·decline·landed 갈래를 연다. claunch-az237.20)
+#   await-landing         -> await-landing          (choose, 신호 없는 옛 형식 문장의 호환 경로)
 #   landing-withdraw      -> landing-withdraw
-#   landing-nudge         -> landing-nudge          (await-landing의 nudge 갈래)
 #   landing-declined      -> landing-declined
 #   rework-gate           -> rework-auto(자율 예산 안), rework-decision(예산 소진 뒤),
-#                            rework-budget, rework-gate
+#                            rework-budget, rework-gate   (landing-decline 절차가 부른다)
 #   landing-declined-hold -> landing-declined-hold
 #   landed                -> landed-wait(wait), landed   (confirm-landed)
 #   wrapup                -> wrapup, round-report(위임)
@@ -233,14 +236,16 @@ routing_slots:
 #   (cut-wait)는 엔진이 판정하는 wait until fresh(...)다.
 # - found-issue 서브 런(work에서 손으로 start) -> group `found`. 지금은 work가
 #   동적 호출로 부르는 improv-work-v2의 implement를 감싼다(claunch-5h24e.2).
-# - await-landing <-> landing-nudge 순환(interval 600 s, fibonacci) -> loop await 안의
-#   choose 옵션 nudge의 interval(docs 「choose interval」). 루프 전체를
-#   멈추는 every가 아니다 -- 재촉 간격 안에서도 landed·rebase·declined를 고를
-#   수 있어야 한다(claunch-jbk5w). 상한 5에 닿으면 런이 사람의 승인(loop_limit)에
-#   선다 — 25회(약 4시간)는 fault를 사람이 알아채기까지 너무 길어 5회(약 50분)로
-#   낮췄다(사용자 지시 2026-10-30). 재촉 간격이 fibonacci(600·600·1200 s)가 된 뒤
-#   상한은 4회다 — 사람에게 넘기는 시점(마지막 재촉 2400 s)이 uniform 5회와 같다
-#   (claunch-az237.15).
+# - await-landing <-> landing-nudge 순환(interval 600 s, fibonacci) -> 없앴다
+#   (claunch-az237.20). 요청 뒤의 대기는 landing-watch-loop 하나가 진다: 상한
+#   없이 착지 프로브를 돌리고(창 600·600·1200 s …은 프로브 간격만 늘린다), 리더의
+#   메시지에만 깨어나며, 같은 요청을 다시 재촉하지 않는다. 첫 줄이
+#   `landing: rebase <sha>`인 메시지는 엔진이 신호로 읽어 woken.signal에 싣고,
+#   landing-signal이 그 값으로 갈래를 연다. 신호 없는 옛 형식 문장은
+#   await-landing이 지금처럼 읽는다(전환 기간의 호환 경로). 사람에게 가는
+#   알림은 데몬이 낸다(daemon/cflow2_clock.py landing_wait_notices: 30분 뒤 한
+#   번, 그 뒤 2시간마다). 대기 상한과 그 상한의 loop_limit 카드는 이 경로에서
+#   사라졌다.
 # - rework 간선(peer-review changes, landing-withdraw, rework-gate -> work) ->
 #   land가 rework로 끝나고 worker-round의 try/catch가 배치 루프를 다시 돈다.
 #   착지 거절(declined) 뒤의 되감기는 `rework-budget`이 `$visits['rework-gate']`로
@@ -4971,7 +4976,7 @@ nodes:
       터미널에 `landing request routed` 블록을 타이핑한다: `result: queued`면
       큐를 가진 세션(부모가 아니면 `fell back to '<세션>'`이 그 세션을
       적는다), `result: NOT queued`면 실리지 않은 사유다. 요청 nudge는
-      await-landing의 첫 nudge(landing-nudge)가 그 블록을 읽고 보낸다.
+      integration-request 직후의 landing-nudge가 그 블록을 읽고 보낸다.
       요청 직전 재검증을 마친 뒤 첫 기록은 보드다 — 요청의 본체는 코멘트이고 메시지는 그것을 가리키는
       nudge다: `claunch beads update <id> --status in_review` 와, 아래 증거
       묶음을 담은 `claunch beads comments add <id> -f <파일>` (그 코멘트의 첫
@@ -5243,35 +5248,30 @@ nodes:
         않는다 — 받을 수 있는 세션이 없는 곳에 보내는 재촉은 상위가 조용한
         것과 구별되지 않는다(s332가 그렇게 하루를 기다렸다). 사유를 아래
         「사용자 알림」의 스레드로 사용자에게 알리고, mesh 리더에게 ask 한 통(이슈 id, tip, skip 사유,
-        「큐에 넣거나 경로를 정해 달라」)을 보낸다. 리더가 답하기 전의 다음
-        재촉도 리더에게 간다.
+        「큐에 넣거나 경로를 정해 달라」)을 보낸다. 그 ask가 리더에게 가는
+        이 스텝의 마지막 메시지다 — 반복 재촉이 없어졌으므로 그 뒤의 대기는
+        watch의 프로브와 리더의 답(자유 문장 포함)이 연다.
       · 사용자 알림. 터미널 출력과 이슈 코멘트는 사용자에게 알림이 가지 않는다
         (s29-qf1은 이슈 없이 요청이 `NOT queued`로 끝난 뒤 이 순환을
         loop_limit 25회, 약 4시간까지 돌았고 사용자는 그 한도에서야 알았다).
         알림은 `thread_reply`(같은 주제의 스레드가 있을 때) 또는
-        `thread_open`(없을 때)으로 한다. 시점은 둘이다: `NOT queued`이면
-        첫 재촉 때, 그 밖에는 3번째 재촉(요청 후 약 20분)에도 착지가 안
-        실렸을 때. 내용은 이슈 id(없으면 PR url)와 tip, 요청 후 시간,
-        재촉 횟수, 라우팅 결과, 사용자가 고를 수 있는 길(PR 직접 머지,
-        이슈를 만들어 큐에 등록, 요청 철회)이다. 이후에는 상태가 바뀌었을
-        때와 4번째 재촉(약 40분)에 한 번만 다시 올린다 — 대기 상한이 4회라
-        그보다 뒤의 주기 알림은 상한에 닿기 전에 돌아오지 않는다. 런이
-        loop_limit에 닿아 사람의 승인을 기다리게 되면 `flow_nudge`로
-        대시보드 카드를 올린다. await-landing이 상위를 기다리는 동안은
-        런이 사람에게 빚진 것이 없어 `flow_nudge`가 거절된다
-        (daemon/flow_nudge.py의 `owed`). 그 카드는 사람이 extend하는 자리이고,
-        상한에 선 뒤 착지가 실렸다는 통지를 받아 깨어났다면 세션이
-        `flow_extend`로 그 상한을 스스로 닫는다(await-landing의 「상한에 선 뒤
-        깨어났을 때」 — 엔진이 착지 판정을 먼저 돌린다).
-      · 요청이 큐에 실린 경우(route queued)의 두 번째 이후 재촉은 데몬이
-        보낸다(claunch-az237.16, 트리거 landing-nudge) — 이 스텝은 그 시점에
-        돌지 않으므로 위의 「3번째 재촉」·「4번째 재촉」 사용자 알림도
-        서지 않는다. 그 경로에서 사람에게 넘기는 신호는 watch 루프의
-        loop_limit(요청 후 약 2400 s)이다. NOT queued의 첫 재촉 알림과 리더
-        ask는 지금처럼 이 스텝의 일이다.
+        `thread_open`(없을 때)으로 한다. 시점은 `NOT queued`일 때 한 번이다 —
+        요청이 받을 세션 없이 끝났다는 것은 이 스텝만 아는 사실이다. 내용은
+        이슈 id(없으면 PR url)와 tip, 요청 후 시간, 라우팅 결과, 사용자가 고를
+        수 있는 길(PR 직접 머지, 이슈를 만들어 큐에 등록, 요청 철회)이다.
+      · 이 스텝은 대기 중에 반복되지 않는다(claunch-az237.20). 예전에는
+        상위가 답을 하지 않을 때마다 이 스텝을 다시 불러 리더에게 재촉을 보냈고
+        (데몬 트리거 landing-nudge), 답 없는 대기마다 3번째·4번째 재촉에 맞춰
+        사용자에게 알렸다. 지금은 요청 뒤 이 스텝이 한 번 돌고, 그 뒤의 대기는
+        landing-watch-loop가 혼자 지킨다: 상한 없이 착지 프로브를 돌리고,
+        리더가 보낸 `landing: <신호>` 메시지나 자유 문장에만 깨어난다. 사람에게
+        가는 알림은 데몬이 낸다(daemon/cflow2_clock.py의 landing_wait_notices:
+        요청 뒤 30분에 한 번, 그 뒤 2시간마다 한 번, 런은 멈추지 않는다).
+        그래서 이 스텝의 보고 route는 지금도 값이지만, 대기 갈래를 여는 것은
+        더 이상 route가 아니라 watch의 프로브와 메시지다.
       · 보고 value의 route에 라우팅 결과를 적는다: `queued`(큐 소유 세션에
         실렸고 재촉이 나갔다), `not_queued`, `pending`(라우팅 대기),
-        `unsendable`(보낼 수 없었다). queued일 때만 데몬의 watch가 선다.
+        `unsendable`(보낼 수 없었다).
       이 스텝에서 하지 않는 것부터 적는다.
 
       · 브랜치를 건드리지 않는다. 동결은 그대로다 — 커밋도, rebase도,
@@ -5284,9 +5284,9 @@ nodes:
       · 요청을 다시 만들지 않는다. 이슈는 이미 in_review이고 그 상태가
         상위의 대기 표다.
 
-      ── 첫 번째(요청 nudge) ──
-      이 회차에서 처음 지나가는 landing-nudge가 요청 nudge다. integration-request는
-      라우팅 전이라 보내지 않았다. 이때 보내는 것은 네 줄이다 — 묶음을 메시지
+      ── 보내는 것: 요청 nudge 한 번 ──
+      integration-request는 라우팅 전이라 보내지 않았다. 이 스텝이 그 요청을
+      큐 소유 세션에 알리는 유일한 자리다. 보내는 것은 네 줄이다 — 묶음을 메시지
       본문에 다시 싣지 않는다:
 
           <세션> -> <큐 소유 세션> [ask] <id> in_review — LANDING REQUEST @ <tip>.
@@ -5298,46 +5298,38 @@ nodes:
       코멘트를 당겨 읽을지 표만 보고 줄을 세울지를 정한다. 빼면 상위는 매번
       전부 당겨 읽거나(아낀 것이 없다) 안 읽고 판정한다(더 나쁘다).
       큐 소유 세션이 다른 머신이면 이 갈래가 서지 않는다(보드를 공유하지
-      않는다) — 그 경우에만 묶음을 메시지로 보낸다. 요청 직후의 첫 nudge는
-      간격 기록이 없어 바로 지나가므로(옵션 interval의 첫 선택) 라우팅 블록을
-      받자마자 이 갈래가 돈다. 이 메시지가 나간 뒤 nudge 옵션의 창(600 s에서
-      시작해 fibonacci로 늘어난다)이 다음 재촉을 정한다(claunch-jbk5w,
-      claunch-az237.15).
+      않는다) — 그 경우에만 묶음을 메시지로 보낸다.
 
-      ── 두 번째부터(재촉) ──
-      보내는 것은 두 줄이다. 첫 줄에 이슈 id와 tip(원격 편성이면 PR url도
-      — pr-open이 적어 둔 것), 둘째 줄에 요청 시각 이후 지난 시간과 이번이
-      몇 번째 재촉인지, 그리고 그동안 판정을 바꾼 값이 있으면 그것 하나.
+      ── 재촉은 반복하지 않는다 (claunch-az237.20) ──
+      예전에는 답이 없을 때마다 이 스텝이 다시 돌아 재촉을 보냈고, 그 재촉은
+      데몬이 창(600·600·1200 s)마다 보내는 형태로 바뀌어 있었다. 지금은
+      요청 뒤의 침묵을 landing-watch-loop가 지킨다: 상한 없이 착지 프로브를
+      돌고, 리더의 메시지에만 깨어난다. 반복 재촉은 없앴다 — 표에 행이 하나
+      있고 프로브가 계속 도는 상태에서 같은 요청을 다시 알리는 것은 리더의
+      턴을 쓰는 일이고, 리더가 이미 답하지 않은 이유를 알려 주지도 않는다.
+      사람에게 가는 알림은 데몬이 낸다(daemon/cflow2_clock.py의
+      landing_wait_notices: 요청 뒤 30분에 한 번, 그 뒤 2시간마다 한 번).
 
-          <세션> -> <상위> [nudge] <id> in_review — LANDING REQUEST @ <tip>.
-          <n>번째 재촉, 요청 후 <t>분. 착지 <아직/실림>, 미해결 한계 <있음/없음>.
-
-      둘째 줄이 재촉을 재촉 이상으로 만드는 자리다. 같은 말을 반복하는
-      알림은 읽는 사람이 건너뛰는 법을 먼저 배우게 한다 — 바뀐 값이 실려야
-      상위가 「아직 안 봤다」와 「보고 미뤘다」를 가른다. 바뀐 것이 없으면
-      없다고 적는다. 착지 여부는 `git merge-base --is-ancestor <tip> <통합 대상>`
-      으로 재서 적는다(참이면 재촉하지 말고 이 스텝을 끝낸 뒤 landed를 고른다).
+      답이 오면 그 답은 `landing: <신호>` 첫 줄(착지·rebase·remeasure·decline)
+      이거나 옛 형식의 자유 문장이다. 둘 다 다음 스텝이 받는다 — 이 스텝은
+      보내고 끝나며, 답을 해석해 갈래를 정하지 않는다.
 
       상위에게 보낼 수 없으면(메시 미가입, 전송 실패, 상위 세션 종료) 그
       사실이 답이다 — 재촉을 반복할 대상이 없다는 뜻이므로 보고에 그
-      실패를 그대로 적고 터미널 사용자에게 알린다. 상위가 이미 끝난
-      세션이면 이 요청을 이어받을 자리가 없으므로, 다음을 정하는 것은
-      사용자다.
+      실패를 그대로 적고 사용자에게 알린다. 상위가 이미 끝난 세션이면 이
+      요청을 이어받을 자리가 없으므로, 다음을 정하는 것은 사용자다.
     returns:
       ok: {route: str}
     done_when: |
       보고 value의 route가 라우팅 결과를 적는다: queued(큐 소유 세션에 실렸다),
       not_queued(NOT queued), pending(라우팅 대기), unsendable(보낼 수 없었다).
-      queued이면 이 뒤의 침묵은 데몬이 지킨다 — 에이전트는 턴을 끝낸다.
       라우팅 결과(큐 소유 세션, 또는 skip 사유)와 그것을 읽은 자리(블록 또는
-      저널)가 보고에 있다. 큐 소유 세션에 요청 nudge 또는 재촉 메시지가
-      나갔고 그 메시지 id와 이번이 몇 번째인지가 보고에 있다. 라우팅이 아직
-      끝나지 않았으면 「라우팅 대기」가, skip이면 사용자 안내와 리더 ask의
-      메시지 id가 대신 보고에 있다. 사용자 알림 시점(NOT queued의 첫 재촉,
-      3번째 재촉, 이후 6번째마다)에 해당하면 알린 스레드 id가 보고에 있다. 보낼 수 없었으면 그
-      실패(대상·사유)와 사용자에게 알린 사실이 대신 보고에 있다 — 보낼 곳이
-      없는 것과 안 보낸 것은 다르다. 브랜치는 동결 상태 그대로이고 보드에는 재촉
-      코멘트를 쌓지 않았다.
+      저널)가 보고에 있다. 큐 소유 세션에 요청 nudge 메시지가 나갔고 그
+      메시지 id가 보고에 있다. 라우팅이 아직 끝나지 않았으면 「라우팅 대기」가,
+      skip이면 사용자 안내와 리더 ask의 메시지 id가 대신 보고에 있다. 보낼 수
+      없었으면 그 실패(대상·사유)와 사용자에게 알린 사실이 대신 보고에 있다 —
+      보낼 곳이 없는 것과 안 보낸 것은 다르다. 브랜치는 동결 상태 그대로이고
+      보드에는 재촉 코멘트를 쌓지 않았다.
     effects: [mesh.send]
 
   landing-withdraw:
@@ -9311,9 +9303,10 @@ procedures:
                         bind: self_merge
                 - else: []
             # 착지 요청 수신자와의 메시지 채널 점검(claunch-101wi). 채널이 없다는
-            # 사실은 await-landing의 재촉이 실패하거나 상위의 통지가 오지 않는
-            # 것으로만 드러났고, 그 신호는 대기 루프(지금 상한 4회, 약 40분)를 다
-            # 돈 뒤에야 사람 앞에 섰다. 그래서 대기 직전에 한 번 잰다.
+            # 사실은 예전에 await-landing의 재촉이 실패하거나 상위의 통지가 오지
+            # 않는 것으로만 드러났다. 지금은 대기에 상한이 없으므로(claunch-az237.20)
+            # 늦게 드러나면 고칠 기회 없이 그대로 서 있게 된다. 그래서 대기 직전에
+            # 한 번 잰다.
             # integration-request는 보드를 in_review로 옮기고 LANDING REQUEST를
             # 남긴 뒤 곧바로 await-landing으로 넘어가는 한 번짜리 스텝이므로, 이
             # 점검은 그 앞에 둔다 — 거절이 보드에 요청을 남기지 않게 하기 위해서다.
@@ -9327,10 +9320,12 @@ procedures:
                 chooser: agent
                 require_reason: true
                 prompt: |
-                  착지 요청을 올리고 상위의 답을 기다리기(await-landing) 직전이다.
-                  그 대기에서 오가는 것(재촉 landing-nudge, 상위의 착지·rebase·거절
-                  통지)은 전부 메시 메시지다. 이 세션과 착지 요청 수신자 사이에
-                  메시지 채널이 있는지 명령의 출력으로 판정한다. 먼저 데몬에게 채널을
+                  착지 요청을 올리고 상위의 답을 기다리기(landing-watch) 직전이다.
+                  그 대기에서 오가는 것(요청 nudge landing-nudge, 상위의 착지·rebase·
+                  거절 통지)은 전부 메시 메시지다. 상위의 답이 메시지 첫 줄
+                  `landing: <신호>`로 오면 그 대기가 신호로 갈래를 열므로, 이 세션과
+                  착지 요청 수신자 사이에 메시지 채널이 있는지 명령의 출력으로
+                  판정한다. 먼저 데몬에게 채널을
                   열게 한다(claunch-4ec0k): `claunch gate landing-target --connect --json`.
                   수신자가 부모가 아니면(merger가 없는 부모 — improv-coordinator-v2,
                   스택이 없는 워커 — 의 stacked 자식이 리더로 강등된 경우, 생성 뒤
@@ -9492,343 +9487,246 @@ procedures:
                           catch:
                             retry: {continue: integration-validation-loop}
                         - {break: integration-validation-loop}
-                  - id: await
+                  # landing-nudge (claunch-az237.20): 착지 요청이 나간 직후 한 번
+                  # 보낸다. 예전에는 await-landing의 nudge 선택이 이 스텝을 처음
+                  # 불렀고, 그 선택지는 요청 직후의 첫 선택(사실상 nudge 하나)이었다.
+                  # 선택을 없애고 라우팅 결과(route)를 이 스텝의 보고에서 바로 읽는다
+                  # — nudge/landing-nudge의 이름 중복도 그 선택지와 함께 사라졌다.
+                  - landing-nudge
+                  # landing-watch-loop (claunch-az237.20): queued 이후 대기에는 상한이
+                  # 없다. 창(600·600·1200 s …)이 닫히면 같은 wait를 다시 열 뿐이고
+                  # (timeout → continue), 리더에게 재촉을 다시 보내지 않는다. 깨우는
+                  # 것은 셋뿐이다: 착지 프로브의 성공(ok), 리더의 메시지(woken — 첫
+                  # 줄이 `landing: <신호>`면 그 신호가 woken.signal로 함께 온다),
+                  # 판정 불가(undecidable). 사람에게 가는 알림은 데몬이 낸다
+                  # (daemon/cflow2_clock.py의 landing_wait_notices: 요청 뒤 30분에
+                  # 한 번, 그 뒤로는 2시간마다 한 번). 런은 멈추지 않는다.
+                  # max는 실제로 닿지 않는 값이다 — 루프에 상한을 요구하는 엔진에서
+                  # 「상한 없음」을 표현하는 관례다(claunch-az237.20, 사용자 결정).
+                  # self_answer는 두지 않는다: 그 명령이 여는 것은 상한에 선 반복이고,
+                  # 이 상한은 닿지 않는다(남겨 두면 상한이 있는 것처럼 읽힌다).
+                  - id: landing-watch-loop
                     loop:
                       while: "true"
-                      # 25회(10분 간격, 약 4시간)는 답 없는 상위를 기다리는 동안 fault를
-                      # 사람이 알아채기까지의 시간이 너무 길었다 — 5회(약 50분)로 낮춰
-                      # 빨리 사람의 판단(loop_limit)으로 넘긴다(사용자 지시 2026-10-30).
-                      # nudge 간격이 fibonacci가 되면서(claunch-az237.15) 재촉 시각은
-                      # 0·600·1200·2400 s이고 다음은 4200 s다. 넘김 시점(2400 s)을
-                      # uniform 5회와 같게 두려고 상한을 4로 둔다 — 2400 s를 넘는 재촉은
-                      # 생략한다. 간격을 바꾸면 이 상한도 같이 고친다
-                      # (tests/test_cflow2_fibonacci_pace.py가 이 조합을 잰다).
-                      max: 4
-                      # 재촉 간격은 루프가 아니라 nudge 옵션의 interval이 진다
-                      # (claunch-jbk5w). 루프에 every를 걸면 정지하는 10분 동안 선택이
-                      # 닫혀, 상위가 머지해도 landed를 고를 수 없었다(s910, 머지 후 9분
-                      # 이상 정지). interval이면 nudge만 보류되고 다른 갈래는 열려 있다 --
-                      # 다른 갈래를 고르면 보류가 취소된다(docs 「choose interval」).
-                      #
-                      # 상한에 선 뒤에도 세션이 스스로 나아가는 길(claunch-9poqc).
-                      # 이 루프가 loop_limit에 서면 지금까지는 사람의 extend 말고는
-                      # 나갈 길이 없었다 — 머지가 끝났는데도 사람이 누를 때까지 회차의
-                      # 정리가 멈췄다(2026-11-05 s695: 13:32Z 상한, 14:32Z 머지, 다음 날
-                      # 09:02Z extend — 약 18.5시간). 그 정지는 「재촉 타이머가 언젠가
-                      # 깨우겠지」로는 풀리지 않는다: 상한에 서면 재촉은 완전히
-                      # 멈춘다(claunch-h1gi4.1 조사). daemon/cflow2_clock.py에
-                      # loop_limit 전용 경로가 없고(grep 0건), _renudge(1055)의 첫
-                      # 관문인 _waits_on_driver가 거짓이면 즉시 반환하는데, 상한에 선
-                      # 런은 tasks·agent 선택·subagent 위임이 모두 0이라 그 값이
-                      # 거짓이다. 계속 도는 것은 collection watch(watch.every)뿐이고
-                      # 그것은 턴을 깨우지 않는다. 그러므로 깨움은 메시 메시지·데몬
-                      # 알림·사람의 extend로만 온다. 그래서 이 루프는 self_answer를
-                      # 선언한다: 상한에 선 뒤 세션
-                      # 에이전트가 통지로 깨어나 `flow_extend`를 부르면 엔진이 아래
-                      # 명령을 먼저 돌리고, exit 0일 때만 이 반복을 한 번 더 연다.
-                      # 0이 아니면 상한은 그대로 서 있어 사람의 판단이 남는다 —
-                      # 게이트가 여는 것은 「대기」가 아니라 「착지 확인」이다
-                      # (머지 확인 전 자기 승인 금지). 명령은 landed-wait와 같은
-                      # 착지 판정이다(0=착지, 1=아직, 2=판정 불가): 통지의 말이 아니라
-                      # git이 답한 값만 이 문을 연다.
-                      self_answer:
-                        probe: 'claunch gate landed-check --landing'
-                        describe: >-
-                          동결된 tip이 통합 대상에 실렸는가 — 참이면 상한을 세우지 않고
-                          착지 갈래(confirm-landed)로 간다
+                      max: 10000
                       do:
-                        id: await-landing
-                        choose:
-                          chooser: agent
-                          prompt: |
-                            상위 세션의 답이 왔는가?
+                        - id: landing-attempt
+                          # 감시·신호 갈래·옛 형식 선택을 한 try로 묶는다
+                          # (claunch-az237.20): 거절은 신호(`landing: decline`)로도
+                          # 에이전트의 선택으로도 오는데, 정산·재작업 예산·사람
+                          # 게이트는 한 자리에서만 돌아야 한다 — 예산은 노드 방문
+                          # 수로 세므로($visits['rework-gate']) 두 자리에 복사하면
+                          # 예산도 둘로 갈린다. 그래서 둘 다 raise: declined로
+                          # 빠져나와 아래 catch가 landing-decline 절차를 한 번 부른다.
+                          try:
+                            - id: landing-watch
+                              wait:
+                                probe: 'claunch gate landed-check --landing'
+                                # 프로브는 계속 돈다: 창이 닫혀도 다시 열 뿐이다. 창은
+                                # 프로브 간격을 늘리는 장치이고, 이 대기의 상한이 아니다.
+                                poll: {seconds: 60, strategy: fibonacci, max: 300}
+                                seconds: {seconds: 600, strategy: fibonacci, max: 1800}
+                                # 신호는 메시지 첫 줄의 `landing: <신호>`다
+                                # (claunch-az237.20). 리더가 그 줄을 쓰고 엔진이 읽는다 —
+                                # 깨어날 뿐 아니라 어느 갈래로 갈지도 그 한 단어가 정한다.
+                                wake: {from: [landing-owner], types: [say, ask],
+                                       signals: [landed, rebase, remeasure, decline]}
+                                undecided_max: 3
+                                describe: 착지 수신자의 답이나 착지를 기다린다
+                              on:
+                                ok: {break: landing-watch-loop}
+                                timeout: {continue: landing-watch-loop}
+                                woken: []
+                                undecidable: {break: landing-watch-loop}
+                            # 신호가 갈래를 정한다 — 에이전트가 문장을 해석하지 않는다.
+                            # 신호가 없는 메시지(옛 형식의 자유 문장)는 아래
+                            # await-landing이 지금처럼 읽는다(전환 기간의 호환 경로).
+                            - id: landing-signal
+                              cond:
+                                - if: "$result['landing-watch'].value.woken.signal == 'landed'"
+                                  then: {break: landing-watch-loop}
+                                - if: "$result['landing-watch'].value.woken.signal == 'rebase'"
+                                  then: {continue: submit}
+                                - if: "$result['landing-watch'].value.woken.signal == 'remeasure'"
+                                  then: {continue: request-cycle}
+                                - if: "$result['landing-watch'].value.woken.signal == 'decline'"
+                                  then: {raise: declined}
+                                - else: []
+                            # await-landing: 옛 형식(자유 문장) 통지를 읽는 자리다.
+                            # 신호가 있으면 위 landing-signal이 이미 갈래를 열었으므로
+                            # 여기까지 오지 않는다. 대기 갈래는 nudge가 아니라 wait다 —
+                            # 재촉을 다시 보내지 않고 감시만 다시 연다.
+                            - id: await-landing
+                              choose:
+                                chooser: agent
+                                prompt: |
+                                  리더의 답이 왔는가?
 
-                            리더의 구조화된 접수 응답은 세션 헤더에 처리 순번·예상
-                            처리 시작 시간·상황 설명으로 표시된다. 이 정보는 대기
-                            상황 설명이며 landed 선택·동결 해제·상한 연장 근거로
-                            사용하지 않는다. 접수 정보 미지원·갱신 필요 상태에서도
-                            아래 git 확인과 기존 재촉·상한·사용자 알림을 유지한다.
+                                  이 자리에 왔다면 감시를 깨운 메시지의 첫 줄에
+                                  `landing: <신호>`가 없었다는 뜻이다(신호가 있으면 엔진이
+                                  이미 갈래를 열었다). 그런 메시지는 본문을 읽고 아래에서
+                                  고른다.
 
-                            · 머지됐다는 통지(머지 커밋 해시)가 왔거나, 아래 조상 확인이
-                              참이면 landed — 다음 스텝의 기계 확인으로 넘어간다. 통지도
-                              조상 확인도 없이 짐작으로 고르지 마라: 다음 스텝이 git으로 다시
-                              보므로 안 실렸으면 거기서 막힌다.
-                            · **rebase·remeasure를 고르기 전에 착지부터 확인한다**: `git
-                              merge-base --is-ancestor <동결 tip> <통합 대상>`. 참이면 무엇이
-                              왔든 landed다. 상위의 기준선 통지는 보드 상태(in_review)로
-                              주소를 잡으므로, 앞 회차에 이미 머지됐는데 아직 닫지 않은
-                              이슈에게도 가고, 그 통지의 머지 목록에는 내 이슈가 없다 — 그걸
-                              재측정 요청으로 읽으면 착지한 일을 정렬·리뷰부터 다시 돈다
-                              (claunch-dlq0o, 143회차 s753).
-                            · rebase 재요청이 왔으면(미리 병합이 텍스트로 충돌한다) rebase —
-                              동결을 해제하고 정렬 단계로 돌아가 최신 대상 위로 재정렬한 뒤
-                              갱신된 묶음으로 재요청한다.
-                            · 재측정 요청이 왔으면(대상이 움직여 내 표적 수치가 착지할 트리를
-                              설명하지 않는다 — 병합 자체는 깨끗하다) remeasure — 동결을
-                              해제하고 요청 직전 검증(request-cycle)으로 돌아간다. 동료 리뷰는
-                              다시 열지 않는다(tip이 그대로다). merge-ready를 다시 재고
-                              integration-validation이 프리뷰 머지 위에서 다시 잰 뒤 재요청한다
-                              — 브랜치가 안 움직이므로 리뷰어가 승인한 tip이 그대로 착지한다.
-                              그사이 충돌이 생겼으면 그 merge-ready가 3을 내 정렬·리뷰로 간다
-                              (claunch-ary2g).
-                            · 상위가 「이 회차에는 싣지 않는다」고 답했으면(보드 코멘트의
-                              `HOLD:` / `CHANGES REQUESTED:`, 또는 같은 뜻의 메시지) declined.
-                              그것도 답이므로 계속 기다리지 않는다. rebase·remeasure와 섞지
-                              마라 — 그 둘은 「고쳐서 다시 올려라」이고, declined는 「이 요청은
-                              여기서 끝났다」다.
-                            · 이쪽 사정으로 요청을 거둬야 하면 reopen — 사용자가 넘어간 자식을
-                              이번 착지에 싣으라고 지시했거나, 상위가 머지하기 전에 이 브랜치에
-                              더 실어야 할 것이 생겼다. 상위의 답을 기다리는 갈래가 아니다.
-                            · 다섯 다 아니면 nudge. 답이 아직 없다는 것 자체가 상태이고, 이
-                              스텝의 기본 동작이다. 요청 직후 처음 여기 오면 nudge의 첫
-                              갈래가 요청 nudge를 보낸다(integration-request는 라우팅 전이라
-                              보내지 않는다). 데몬의 `landing request routed` 블록으로
-                              깨어났으면 그것도 답이 아니므로 nudge다 — `NOT queued`면
-                              landing-nudge가 부모 대신 사용자와 리더에게 올린다.
+                                  리더의 구조화된 접수 응답은 세션 헤더에 처리 순번·예상
+                                  처리 시작 시간·상황 설명으로 표시된다. 이 정보는 대기
+                                  상황 설명이며 landed 선택·동결 해제 근거로 사용하지 않는다.
 
-                            ── 답이 없을 때: nudge ──
-                            이 자리는 오래 「셋 다 아니면 고르지 않고 머문다」였다. 그래서
-                            상위가 조용하면 회차가 상한 없이 서 있었다 — 요청이 배치 스윕에서
-                            조용히 빠진 것인지, 상위가 아직 표를 안 본 것인지, 상위 세션 자체가
-                            끝난 것인지를 가를 신호가 이쪽에 하나도 없었기 때문이다. 침묵은 셋
-                            모두와 똑같이 생겼다.
-                            nudge가 그 자리를 대신한다: 상위에게 재촉 한 줄을 보내는 스텝을
-                            거쳐 이 대기로 돌아온다. 침묵이 길어질수록 상위의 표에 같은 행이
-                            다시 뜨고, 상위가 이미 끝난 세션이면 전송 실패가 그것을 말해 준다.
+                                  · 머지됐다는 통지(머지 커밋 해시)가 왔거나 조상 확인이
+                                    참이면 landed — 다음 스텝의 기계 확인으로 넘어간다.
+                                    `git merge-base --is-ancestor <동결 tip> <통합 대상>`을
+                                    먼저 재라: 참이면 무엇이 왔든 landed다. 상위의 통지는
+                                    보드 상태로 주소를 잡으므로, 앞 회차에 이미 머지됐는데
+                                    아직 닫지 않은 이슈에도 가고 그 목록에 내 이슈가 없다
+                                    (claunch-dlq0o).
+                                  · 미리 병합이 텍스트로 충돌한다는 rebase 재요청이 왔으면
+                                    rebase — 동결을 해제하고 정렬 단계로 돌아간다.
+                                  · 대상이 움직여 표적 수치가 착지할 트리를 설명하지 않는다는
+                                    재측정 요청(병합 자체는 깨끗하다)이 왔으면 remeasure —
+                                    동결을 해제하고 요청 직전 검증으로 돌아간다. 동료 리뷰는
+                                    다시 열지 않는다(tip이 그대로다).
+                                  · 「이 회차에는 싣지 않는다」는 답(보드 코멘트의 `HOLD:` /
+                                    `CHANGES REQUESTED:`, 또는 같은 뜻의 메시지)이면
+                                    declined — 그것도 답이므로 계속 기다리지 않는다.
+                                    rebase·remeasure와 섞지 마라: 그 둘은 「고쳐서 다시
+                                    올려라」이고 declined는 「이 요청은 여기서 끝났다」다.
+                                  · 이쪽 사정으로 요청을 거둬야 하면 reopen — 사용자가 넘어간
+                                    자식을 이번 착지에 싣으라고 지시했거나, 상위가 머지하기
+                                    전에 이 브랜치에 더 실어야 할 것이 생겼다.
+                                  · 다섯 다 아니면 wait — 답이 아직 없다는 것 자체가 상태다.
+                                    대기에는 상한이 없고 재촉도 반복하지 않는다: wait는 감시를
+                                    다시 열 뿐이고, 깨우는 것은 착지 프로브와 다음 메시지다.
+                                    여기서 고른 뒤 턴을 끝내고 idle로 있으면 된다.
 
-                            nudge 옵션에는 간격이 걸려 있다(`interval: {seconds: 600,
-                            strategy: fibonacci, max: 1800}` — 재촉 사이가 600·600·1200 s로
-                            늘어난다). 직전 재촉 뒤 그 간격이 안 됐을 때 nudge를 고르면
-                            거절되지 않고 보류된다 —
-                            창이 열리면 데몬이 그 선택을 확정해 재촉 스텝(landing-nudge)을
-                            돌리고 이 세션을 깨운다. 그러니 여기서 할 일은 하나다: **nudge를
-                            고르고 턴을 끝낸다.** 시계를 보는 것은 데몬이지 네가 아니다.
-
-                            landing-nudge가 route queued로 끝나면(요청이 큐에 실렸다) 그 뒤의
-                            침묵은 데몬이 지킨다(claunch-az237.16): watch 대기가 착지 프로브와
-                            메시 도착을 함께 기다리고, 창(600·600·1200 s)이 답 없이 끝날 때마다
-                            데몬이 네 이름으로 재촉을 보낸다. 데몬 재촉의 순번은 네가 queued로
-                            보고한 재촉까지 센 요청 기준 전체 순번이다(첫 데몬 재촉이 2번째). 이 선택은 착지 수신자의 메시지나
-                            say·ask 메시지가 와서 프로브가 아직 아니라고 답했을 때만 다시 열린다
-                            — 다른 멤버의 fyi·ack로는 열리지 않는다. 프로브가 착지를 보면 이
-                            선택 없이 confirm-landed로 간다. 그래서 다시 열렸다면 무엇인가 답이
-                            왔다는 뜻이다: 다섯 갈래를 먼저 보고, 답이 아니면 nudge를 다시 고른다.
-
-                            보류 중에도 이 선택은 열려 있다. 그사이 상위의 답이 와서 깨어났으면
-                            위의 다섯 갈래를 다시 본다: 그중 하나를 고르면 nudge 보류는
-                            취소되고 그 갈래가 바로 처리된다. 답이 아니면(다른 일의 fyi 등)
-                            nudge를 다시 고르거나 그대로 턴을 끝낸다 — 보류는 그대로 남는다.
-
-                            기다리는 동안 조건을 손으로 폴링하지 마라 — nudge를 고른 뒤에는
-                            턴을 끝내고 idle로 있으면 된다. 착지는 남이 만드는 상태이고,
-                            상위의 fyi와 창 열림이 깨우는 신호다. 슬롯 하나를 무는 값으로
-                            「요청했는데 안 실렸다」를 잡는 것이 이 대기의 값이다.
-
-                            ── 상한(loop_limit)에 선 뒤 깨어났을 때 ──
-                            재촉이 상한(max 4)에 닿으면 런이 사람의 승인(`loop_limit`)에
-                            서고 이 선택은 닫힌다. **그 순간 재촉은 멈춘다** — 데몬이
-                            계속 재촉해 줄 것이라는 기대는 이 자리에서 버린다
-                            (claunch-h1gi4.1 조사). 근거: `daemon/cflow2_clock.py`에
-                            loop_limit 전용 경로가 없고(grep 0건), 재촉의 첫 관문인
-                            `_waits_on_driver`(1055 부근)가 거짓이면 즉시 반환하는데,
-                            상한에 선 런은 tasks·agent 선택·subagent 위임이 모두 0이라
-                            그 값이 거짓이다. `nudge` 갈래의 `interval`은 루프
-                            타이머가 아니다 — `_window_opens`(3882)가 `state.windows`의
-                            마지막 nudge 선택 시각에서 계산하는 paced choice 창이고,
-                            상한에 서면 더 늘지 않는다. 정지 중 계속 도는 것은
-                            collection watch(`watch.every`)뿐이고 그것은 이 세션의 턴을
-                            깨우지 않는다. 그러므로 깨움은 셋으로만 온다: 메시 메시지,
-                            데몬 알림, 사람의 extend.
-                            깨어나 `flow_status`의 `loop_limits`에
-                            `self_answer`가 실려 있으면 할 일은 하나다: **`flow_extend`를
-                            부르고 이유를 적는다**(무엇이 깨웠고 무엇이 착지했다고 말하는지).
-                            엔진이 착지 판정(`claunch gate landed-check --landing`)을 먼저
-                            돌리고, exit 0일 때만 이 반복을 한 번 더 연다. 열리면 위의
-                            landed 갈래를 골라 `confirm-landed`로 넘어간다 — 판정은 거기서
-                            git으로 다시 잰다. `extend_self`는 `_clear_limit` 뒤 새
-                            await-landing 인스턴스를 열므로, 열린 뒤에는 통지가 더 오지
-                            않아도 다음 선택을 고를 수 있다.
-                            · `flow_extend`가 거절하면 착지가 확인되지 않은 것이다. 그
-                              출력(판정 코드·메시지)을 그대로 인용해 보고하고, 다시 부르지
-                              않는다. 상한은 사람의 것이고, 다음은 사용자나 상위가 정한다.
-                            · 「머지했다는 메시지를 받았다」만으로 부르지 않는다. 부른 뒤
-                              엔진이 재는 값이 그 말과 다르면 거절되고, 그 거절은 상위의
-                              말이 틀렸다는 기록으로 남는다. 통지가 왔는데 거절되면 그
-                              통지의 출처(세션·머지 해시)를 사용자에게 알린다.
-                            · 상한에 서기 전에는 부르지 않는다. 이 도구는 대기를 연장하는
-                              수단이 아니라, 이미 끝난 대기를 기계의 답으로 닫는 문이다.
-                            queued 요청의 watch 대기에는 착지 프로브가 걸려 있다. 그 밖의
-                            경로(NOT queued, 라우팅 대기)에서는 깨어날
-                            때마다(창 열림 포함) 위의 조상 확인을 한 번 돌린다 — 상위의 착지
-                            통지가 이 세션에 닿지 않는 경우가 실제로 있었다(이슈가 in_progress로
-                            남아 in_review 대상 통지에서 빠졌다, claunch-dlq0o). 참이면 통지를
-                            기다리지 말고 landed를 고른다.
-                          options:
-                            landed:
-                              description: 상위가 머지했다는 통지를 받았거나 조상 확인이 착지를 말한다 — 기계 확인으로
-                              then:
-                                - call: confirm-landed
-                                - call: landing-status
-                                  bind: landing
-                                  with: {landing: "$data.landing", status: merged}
-                                - return: landed
-                                  value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
-                            rebase:
-                              description: rebase 재요청을 받았다(미리 병합 충돌) — 동결 해제, 재정렬 후 재요청
-                              then: {continue: submit}
-                            remeasure:
-                              description: 재측정 요청을 받았다(기준선이 움직였다, 병합은 깨끗) — 동결 해제, 리뷰를 다시 열지 않고 요청 직전 검증(request-cycle)부터 다시 — 프리뷰 머지 위 재측정 후 재요청
-                              # claunch-ary2g: tip이 그대로이므로 동료 리뷰는 유효하다.
-                              # submit 대신 request-cycle을 다시 열어 merge-ready →
-                              # integration-validation → integration-request만 다시 돈다.
-                              # 충돌이 생겼으면 그 merge-ready가 3을 내 submit으로 간다.
-                              then: {continue: request-cycle}
-                            nudge:
-                              description: 답이 아직 없다 — 상위에 재촉 한 줄을 보낸다. 요청이 큐에 실렸으면 그 뒤는 데몬이 착지 프로브·메시 도착을 지키며 재촉한다(600·600·1200 s), 아니면 이 대기로 돌아온다
-                              # 같은 답 없음이 이어질수록 재촉 사이를 늘린다(claunch-az237.15).
-                              # 다른 갈래를 고르면 다음 대기는 600 s부터 다시 시작한다.
-                              interval: {seconds: 600, strategy: fibonacci, max: 1800}
-                              then:
-                                - landing-nudge
-                                # 재촉 이후의 침묵은 데몬이 지킨다(claunch-az237.16). 요청이
-                                # 큐에 실렸으면(route queued) 에이전트는 여기서 턴을 끝내고,
-                                # 아래 watch 루프가 착지 프로브와 메시 도착을 함께 기다린다:
-                                # · 프로브 exit 0 → 착지 확인(confirm-landed)으로 간다.
-                                # · 착지 수신자가 보낸 메시지, 또는 say·ask 메시지가 드라이버에게
-                                #   전달되면 프로브를 한 번 더 재고, 아직이면 woken으로 끝나
-                                #   이 선택(다섯 갈래)이 다시 열린다. 다른 멤버의 fyi·ack는
-                                #   대기를 끝내지 않는다 — 턴이 들지 않는다.
-                                # · 창(600·600·1200 s)이 답 없이 끝나면 데몬이 드라이버
-                                #   이름으로 재촉을 보낸다(트리거 landing-nudge). 넘김 시점은
-                                #   요청 nudge(0 s) 뒤 600·1200·2400 s의 재촉과 2400 s의
-                                #   loop_limit로 바꾸기 전과 같다.
-                                # route가 queued가 아니면(NOT queued, 라우팅 대기, 보낼 수 없음)
-                                # watch를 세우지 않는다 — 사람·리더에게 알리는 일이 에이전트의
-                                # 것이므로 이 선택의 nudge 간격(보류 창)으로 돌아간다.
-                                - id: landing-watch-gate
-                                  cond:
-                                    - if: "$result['landing-nudge'].value.route == 'queued'"
-                                      then:
-                                        - id: landing-watch-loop
-                                          loop:
-                                            while: "true"
-                                            # 창 셋(600·600·1200 s)이 답 없이 지나면 2400 s에
-                                            # 상한에 선다 — 바꾸기 전 await 루프의 넘김 시점이다.
-                                            # 상한에서는 await와 같은 self_answer가 착지를 기계로
-                                            # 확인한 뒤에만 한 번 더 연다.
-                                            max: 3
-                                            self_answer:
-                                              probe: 'claunch gate landed-check --landing'
-                                              describe: >-
-                                                동결된 tip이 통합 대상에 실렸는가 — 참이면 watch를 한 번 더
-                                                열고, 그 첫 프로브가 착지 확인으로 보낸다
-                                            # 이 루프의 두 프로브(self_answer·watch)는 `--require-clean`을
-                                            # 붙이지 않는다(claunch-az237.16.2). 묻는 것은 「동결 tip이
-                                            # 통합 대상에 실렸는가」 하나다. 작업 트리가 깨끗한지는
-                                            # confirm-landed의 landed-wait(`--landing --require-clean`)가
-                                            # `is not clean` 사유와 함께 잰다. 여기에 붙이면 착지 뒤 트리가
-                                            # 더러운 동안 프로브가 1(아직)을 내고, 데몬이 이미 착지한
-                                            # 요청에 대해 수신자에게 「착지 아직」 재촉을 보낸다.
-                                            do:
-                                              - id: landing-watch
-                                                wait:
-                                                  probe: 'claunch gate landed-check --landing'
-                                                  poll: {seconds: 60, strategy: fibonacci, max: 300}
-                                                  seconds: {seconds: 600, strategy: fibonacci, max: 1800}
-                                                  wake: {from: [landing-owner], types: [say, ask]}
-                                                  undecided_max: 3
-                                                  describe: 착지 수신자의 답이나 착지를 기다린다(데몬이 재촉한다)
-                                                on:
-                                                  timeout:
-                                                    id: landing-watch-remind
-                                                    seq: [{continue: landing-watch-loop}]
-                                                    triggers: [{do: landing-nudge, at: enter}]
-                                                  woken: {break: landing-watch-loop}
-                                                  undecidable: {break: landing-watch-loop}
-                                              - call: confirm-landed
-                                              - call: landing-status
-                                                bind: landing
-                                                with: {landing: "$data.landing", status: merged}
-                                              - return: landed
-                                                value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
-                                    - else: []
-                            declined:
-                              description: 상위가 이 회차에 싣지 않기로 했다(HOLD / CHANGES REQUESTED) — 거절을 정산하고 재작업으로(예산 3회까지 자율, 그 뒤는 사용자 승인)
-                              then:
-                                - landing-declined
-                                # 재작업 예산(사용자 지시 2026-10-26): 되감기는 두 갈래이고,
-                                # 어느 갈래인지는 `rework-gate`가 지금까지 몇 번 돌았는지가
-                                # 정한다. 그 노드는 재작업이 재개될 때마다 한 번 들어가므로
-                                # 방문 수가 곧 이미 쓴 예산이다. 3회까지는 사람을 세우지 않고
-                                # (rework-auto), 3회를 다 쓴 뒤에는 회차마다 사람이 승인한다
-                                # (rework-decision) — 그 승인 하나가 다음 재작업 하나를 연다.
-                                # 방문 수는 노드별로 런 전체에서 세므로 회차가 바뀌어도
-                                # 이어지고, 새 런은 0에서 시작한다.
-                                - id: rework-budget
-                                  cond:
-                                    # `$visits[...]`는 그 노드에 아직 들어간 적이 없으면
-                                    # null이다(null < 3은 식 오류다 — 먼저 null을 본다).
-                                    - if: "$visits['rework-gate'] == null or $visits['rework-gate'] < 3"
-                                      then:
-                                        - rework-auto
-                                        - rework-gate
-                                        - return: rework
-                                          value: {reason: "$result['landing-declined'].value.reason", rework: true}
-                                    - else:
-                                        - id: rework-decision
-                                          # 예산을 다 쓴 뒤의 재작업은 회차마다 사람이 연다
-                                          # (claunch-693w: 자동으로 되감으면 거절 → 재작업 →
-                                          # 같은 거절이 사람 눈에 안 띈 채 돈다). 상위는 방금
-                                          # 거절한 당사자라 위임하지 않는다(ask-user의 기본
-                                          # 응답자는 사람뿐). timeout을 두지 않는다.
-                                          call: ask-user
-                                          bind: rework_decision
-                                          with:
-                                            require_reason: true
-                                            topic: |
-                                              상위 세션이 이 회차의 착지를 거절했고, 워커가 그 거절을
-                                              정산했다(이슈는 in_progress로 돌아갔고 브랜치 동결은 풀렸다).
-                                              이 브랜치 위에서 재작업을 재개할지 정한다.
-
-                                              이 런의 재작업 예산(자율 3회)은 이미 다 썼다 —
-                                              `claunch cflow2 status --json`의
-                                              `visits["rework-gate"]`가 3 이상이다. 그래서 이
-                                              회차부터는 재작업 하나마다 이 승인이 선다.
-                                              rework: 런이 작업 단계로 되감기고, 같은 브랜치 위에서 작업·
-                                              테스트·커밋·착지 요청을 한 바퀴 더 돈다. 세션 슬롯과 상위의 심사
-                                              턴이 한 번 더 든다.
-                                              hold: 착지 없이 이 회차를 마감한다(재작업이 이 세션의 일이
-                                              아니라고 판단될 때) — 브랜치를 인수인계 이슈로 넘기고 정리로 간다.
-                                              답하지 않는 동안 런은 이 질문에 서 있고 세션은 살아 있다. 브랜치와
-                                              커밋은 그대로 남으므로 잃는 것은 없다.
-
-                                              판단 근거: 거절 사유와 재작업 범위 요지가 앞 스텝의 보고에 있다
-                                              (`claunch cflow2 journal`), 거절 마커는
-                                              `claunch beads comments <이슈 id>`에 있다.
-                                          # 선택지 이름은 질문 예약어(approve 등)를 피한다(claunch-gpccp).
-                                          cases:
-                                            rework:
-                                            - rework-gate
-                                            - return: rework
-                                              value: {reason: "$result['landing-declined'].value.reason", rework: true}
-                                            hold:
-                                            - landing-declined-hold
-                                            - return: held
-                                              value: {reason: declined, rework: false}
-                            reopen:
-                              description: 요청을 철회하고 브랜치를 다시 연다(넘어간 자식을 싣거나 더 실을 것이 생겼다) — 철회를 정산한 뒤 작업으로
-                              then:
-                                - seq: [landing-withdraw]
-                                  on:
-                                    merged:
+                                  기다리는 동안 조건을 손으로 폴링하지 마라 — 감시(wait)와
+                                  데몬이 그 일을 한다. 착지는 남이 만드는 상태다.
+                                options:
+                                  landed:
+                                    description: 상위가 머지했다는 통지를 받았거나 조상 확인이 착지를 말한다 — 기계 확인으로
+                                    then:
                                       - call: confirm-landed
                                       - call: landing-status
                                         bind: landing
                                         with: {landing: "$data.landing", status: merged}
                                       - return: landed
                                         value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
-                                - return: rework
-                                  value: {reason: withdrawn, rework: true}
+                                  rebase:
+                                    description: rebase 재요청을 받았다(미리 병합 충돌) — 동결 해제, 재정렬 후 재요청
+                                    then: {continue: submit}
+                                  remeasure:
+                                    description: 재측정 요청을 받았다(기준선이 움직였다, 병합은 깨끗) — 동결 해제, 리뷰를 다시 열지 않고 요청 직전 검증(request-cycle)부터 다시 — 프리뷰 머지 위 재측정 후 재요청
+                                    # claunch-ary2g: tip이 그대로이므로 동료 리뷰는 유효하다.
+                                    # submit 대신 request-cycle을 다시 열어 merge-ready →
+                                    # integration-validation → integration-request만 다시 돈다.
+                                    # 충돌이 생겼으면 그 merge-ready가 3을 내 submit으로 간다.
+                                    then: {continue: request-cycle}
+                                  declined:
+                                    description: 상위가 이 회차에 싣지 않기로 했다(HOLD / CHANGES REQUESTED) — 거절을 정산하고 재작업으로(예산 3회까지 자율, 그 뒤는 사용자 승인)
+                                    # 정산·예산·사람 게이트는 landing-decline 절차 하나가
+                                    # 진다(claunch-az237.20): `landing: decline` 신호도
+                                    # 같은 절차로 온다.
+                                    then: {raise: declined}
+                                  reopen:
+                                    description: 요청을 철회하고 브랜치를 다시 연다(넘어간 자식을 싣거나 더 실을 것이 생겼다) — 철회를 정산한 뒤 작업으로
+                                    then:
+                                      - seq: [landing-withdraw]
+                                        on:
+                                          merged:
+                                            - call: confirm-landed
+                                            - call: landing-status
+                                              bind: landing
+                                              with: {landing: "$data.landing", status: merged}
+                                            - return: landed
+                                              value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
+                                      - return: rework
+                                        value: {reason: withdrawn, rework: true}
+                                  wait:
+                                    description: 답이 아직 없다 — 재촉하지 않고 감시를 다시 연다(대기에는 상한이 없다)
+                                    then: {continue: landing-watch-loop}
+                          catch:
+                            declined:
+                              - call: landing-decline
+                  # 감시를 나온 뒤의 착지 확인: wait가 ok(프로브가 착지를 확인했다)로
+                  # 끝났거나, 신호(landed)나 판정 불가가 감시를 멈췄다. 여기서
+                  # confirm-landed가 git으로 다시 잰다 — 통지의 말이 아니라 git이 답한
+                  # 값만 착지로 친다.
+                  - call: confirm-landed
+                  - call: landing-status
+                    bind: landing
+                    with: {landing: "$data.landing", status: merged}
+                  - return: landed
+                    value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
+  landing-decline:
+    description: >-
+      상위의 거절을 정산하고 재작업 예산으로 보낸다 (claunch-az237.20). 첫 줄
+      `landing: decline` 신호와 옛 형식의 거절 문장(`HOLD:` / `CHANGES
+      REQUESTED:`)이 같은 자리로 오게 하려고 await-landing의 declined 갈래에서
+      떼어 냈다 — 드는 갈래는 둘이지만 정산·예산·사람 게이트는 하나다.
+      결과 outcome은 부르는 자리에서 그대로 런의 결과가 된다(rework / held).
+    returns:
+      rework: {reason: "str?"}
+      held: {reason: "str?"}
+    body:
+      seq:
+        - landing-declined
+        # 재작업 예산(사용자 지시 2026-10-26): 되감기는 두 갈래이고,
+        # 어느 갈래인지는 `rework-gate`가 지금까지 몇 번 돌았는지가
+        # 정한다. 그 노드는 재작업이 재개될 때마다 한 번 들어가므로
+        # 방문 수가 곧 이미 쓴 예산이다. 3회까지는 사람을 세우지 않고
+        # (rework-auto), 3회를 다 쓴 뒤에는 회차마다 사람이 승인한다
+        # (rework-decision) — 그 승인 하나가 다음 재작업 하나를 연다.
+        # 방문 수는 노드별로 런 전체에서 세므로 회차가 바뀌어도
+        # 이어지고, 새 런은 0에서 시작한다.
+        - id: rework-budget
+          cond:
+            # `$visits[...]`는 그 노드에 아직 들어간 적이 없으면
+            # null이다(null < 3은 식 오류다 — 먼저 null을 본다).
+            - if: "$visits['rework-gate'] == null or $visits['rework-gate'] < 3"
+              then:
+                - rework-auto
+                - rework-gate
+                - return: rework
+                  value: {reason: "$result['landing-declined'].value.reason", rework: true}
+            - else:
+                - id: rework-decision
+                  # 예산을 다 쓴 뒤의 재작업은 회차마다 사람이 연다
+                  # (claunch-693w: 자동으로 되감으면 거절 → 재작업 →
+                  # 같은 거절이 사람 눈에 안 띈 채 돈다). 상위는 방금
+                  # 거절한 당사자라 위임하지 않는다(ask-user의 기본
+                  # 응답자는 사람뿐). timeout을 두지 않는다.
+                  call: ask-user
+                  bind: rework_decision
+                  with:
+                    require_reason: true
+                    topic: |
+                      상위 세션이 이 회차의 착지를 거절했고, 워커가 그 거절을
+                      정산했다(이슈는 in_progress로 돌아갔고 브랜치 동결은 풀렸다).
+                      이 브랜치 위에서 재작업을 재개할지 정한다.
+
+                      이 런의 재작업 예산(자율 3회)은 이미 다 썼다 —
+                      `claunch cflow2 status --json`의
+                      `visits["rework-gate"]`가 3 이상이다. 그래서 이
+                      회차부터는 재작업 하나마다 이 승인이 선다.
+                      rework: 런이 작업 단계로 되감기고, 같은 브랜치 위에서 작업·
+                      테스트·커밋·착지 요청을 한 바퀴 더 돈다. 세션 슬롯과 상위의 심사
+                      턴이 한 번 더 든다.
+                      hold: 착지 없이 이 회차를 마감한다(재작업이 이 세션의 일이
+                      아니라고 판단될 때) — 브랜치를 인수인계 이슈로 넘기고 정리로 간다.
+                      답하지 않는 동안 런은 이 질문에 서 있고 세션은 살아 있다. 브랜치와
+                      커밋은 그대로 남으므로 잃는 것은 없다.
+
+                      판단 근거: 거절 사유와 재작업 범위 요지가 앞 스텝의 보고에 있다
+                      (`claunch cflow2 journal`), 거절 마커는
+                      `claunch beads comments <이슈 id>`에 있다.
+                  # 선택지 이름은 질문 예약어(approve 등)를 피한다(claunch-gpccp).
+                  cases:
+                    rework:
+                    - rework-gate
+                    - return: rework
+                      value: {reason: "$result['landing-declined'].value.reason", rework: true}
+                    hold:
+                    - landing-declined-hold
+                    - return: held
+                      value: {reason: declined, rework: false}
 
   blocked-before-settle:
     description: >-

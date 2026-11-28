@@ -110,7 +110,8 @@ V1_TO_V2 = {
     "reviewer-ensure": ["reviewer-ensure"],
     "peer-review": ["peer-review"],
     "integration-request": ["integration-request"],
-    "await-landing": ["await-landing", "await"],
+    "await-landing": ["await-landing", "landing-watch-loop", "landing-watch",
+                      "landing-signal"],
     "landing-withdraw": ["landing-withdraw"],
     "landing-nudge": ["landing-nudge"],
     "landing-declined": ["landing-declined"],
@@ -1985,8 +1986,10 @@ def test_triggers_mirror_v1_at_the_corresponding_tasks():
         assert got == v1[node.label], node.id
         seen.add(node.label)
     assert seen == set(v1)
-    assert sorted(v2_only) == [("intake", "plan-round"),
-                               ("landing-watch-remind", "landing-nudge")]
+    # the daemon's repeated landing reminder went with the capped wait
+    # (claunch-az237.20): the request nudge runs once, as a task, and the
+    # long wait tells the person through the clock instead
+    assert sorted(v2_only) == [("intake", "plan-round")]
 
 
 def test_landing_queue_item_records_who_passed_the_review():
@@ -3930,70 +3933,130 @@ def test_improv_worker_calls_self_improve_with_its_own_issue_and_definition():
 # -- claunch-jbk5w: the landing wait paces the nudge, not the whole choice ----
 
 
-def _await_flow():
-    """The ``await`` loop as it is in the definition, with landing-nudge and
-    every other option's branch stubbed by one task named after it."""
+def _watch_flow():
+    """``land``의 착지 대기(``landing-watch-loop``) 그대로, 주변만 stub한 차트.
+
+    착지 대기는 이제 상한이 없고 신호가 갈래를 연다(claunch-az237.20). 작은
+    차트라서 절차·다음 스텝은 stub한다: await-landing의 갈래는 이름 붙은 task
+    하나로, 거절 catch는 ``stub-declined``로 바꾼다. ``submit``·``request-cycle``
+    루프는 신호의 ``continue: submit`` / ``continue: request-cycle``이 가리킬
+    자리다.
+    """
     import json
 
     from claude_launcher.cflow2 import frontend
 
     doc = _tracked_yaml(V2)
-    loop = _find_id(doc["procedures"], "await")
-    opts = loop["loop"]["do"]["choose"]["options"]
-    nodes = {"landing-nudge": {k: v for k, v in doc["nodes"]["landing-nudge"].items()
-                               if k in ("title", "prompt", "done_when", "effects")}}
-    for name, opt in opts.items():
-        if name != "nudge":
-            nodes[f"stub-{name}"] = {"prompt": name}
-            opt["then"] = [f"stub-{name}", {"return": "ok"}]
-    # the daemon's watch after a queued nudge (claunch-az237.16): its landed
-    # path calls procedures this flow does not carry -- one stub task instead
-    watch = _find_id(opts["nudge"]["then"], "landing-watch-loop")
-    if watch is not None:
-        nodes["stub-watch-landed"] = {"prompt": "landed"}
-        watch["loop"]["do"] = [watch["loop"]["do"][0], "stub-watch-landed",
-                               {"return": "ok"}]
-    flow = {"cflow": 2, "name": "await-flow",
+    body = doc["procedures"]["land"]["body"]
+    loop = _find_id(body, "landing-watch-loop")
+    attempt = loop["loop"]["do"][0]
+    choose = _find_id(attempt["try"], "await-landing")["choose"]
+    nodes = {}
+    for name, opt in choose["options"].items():
+        if name == "wait":
+            continue
+        nodes[f"stub-{name}"] = {"prompt": name}
+        opt["then"] = [f"stub-{name}", {"return": "ok"}]
+    nodes["stub-declined"] = {"prompt": "declined"}
+    nodes["stub-landed"] = {"prompt": "landed"}
+    attempt["catch"]["declined"] = ["stub-declined", {"return": "ok"}]
+    outer = [{"id": "submit", "loop": {
+        "while": "true", "max": 5,
+        "do": [{"id": "request-cycle", "loop": {
+            "while": "true", "max": 5,
+            "do": [loop, "stub-landed", {"break": "request-cycle"}]}},
+            {"break": "submit"}]}}]
+    flow = {"cflow": 2, "name": "watch-flow",
             "inputs": {"relation": doc["inputs"]["relation"]},
-            "returns": {"ok": {}}, "nodes": nodes, "body": [loop]}
-    return loop, frontend.compile_text(json.dumps(flow, ensure_ascii=False))
+            "returns": {"ok": {}}, "nodes": nodes, "body": outer + [{"return": "ok"}]}
+    return loop, attempt, choose, frontend.compile_text(json.dumps(flow, ensure_ascii=False))
 
 
-def test_the_landing_wait_paces_only_the_nudge():
-    loop, _chart_ = _await_flow()
-    assert "every" not in loop["loop"] and "between" not in loop["loop"]
-    nudge = loop["loop"]["do"]["choose"]["options"]["nudge"]
-    # 600 s, growing by fibonacci (claunch-az237.15; the cadence and the
-    # hand-over point are measured in tests/test_cflow2_fibonacci_pace.py)
-    assert nudge["interval"]["seconds"] == 600 and nudge["then"][0] == "landing-nudge"
-    # after it, the daemon's watch -- only for a request that queued
-    gate = nudge["then"][1]
-    assert gate["id"] == "landing-watch-gate"
-    assert gate["cond"][0]["if"] == "$result['landing-nudge'].value.route == 'queued'"
-
-
-def test_landed_can_be_chosen_while_a_nudge_is_held(tmp_path, monkeypatch):
+def _watch_timeouts(chart, tmp_path, windows=8):
+    """창이 닫힐 때마다 다시 여는지만 본다: 상한에 서지 않고, 재촉하지 않는다."""
     from claude_launcher.cflow2 import runtime
 
-    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    t0 = 1_000_000.0
     kw = {"cwd": str(tmp_path), "scope": "m"}
-    _loop, chart = _await_flow()
+    t0 = 1_000_000.0
     runtime.start(chart, caps={}, now=t0, **kw)
-    # right after the request: the first nudge has no window record yet
-    st = runtime.select(None, "nudge", "no answer yet", now=t0, **kw)
-    assert [t["label"] for t in st["tasks"]] == ["landing-nudge"]
-    runtime.report(st["tasks"][0]["instance"], now=t0 + 5, **kw)
-    # the next nudge is held for the rest of the 10 minutes ...
-    st = runtime.select(None, "nudge", "still nothing", now=t0 + 10, **kw)
-    assert st["held"]["option"] == "nudge" and st["held"]["opens_at"] == t0 + 600
-    # ... and the choice stays open: the parent merged at +26s (s910)
-    st = runtime.status(now=t0 + 40, tick=False, **kw)
-    assert st["choices"], "the wait closed the choice while the nudge was held"
+    now = t0
+    opens = 0
+    for _ in range(windows):
+        st = runtime.wait_tick(now, lambda probe, cwd: (1, "not yet"), **kw)
+        assert not st.get("loop_limits"), "the landing wait handed over to a person"
+        assert st["waits"], "the wait closed"
+        opens += 1
+        now = st["waits"][0]["due"]
+    return opens, runtime.status(now=now, tick=False, **kw)
+
+
+def test_the_landing_watch_has_no_cap_and_does_not_nudge():
+    """claunch-az237.20: queued 이후 대기에는 상한이 없고, 같은 요청을 다시
+    재촉하지 않는다. 깨우는 것은 착지 프로브·리더의 메시지(첫 줄 신호)·판정
+    불가뿐이고, 사람에게 가는 알림은 데몬의 카드가 낸다."""
+    loop, attempt, choose, _chart = _watch_flow()
+    assert loop["loop"]["max"] == 10000, "실제로 닿지 않는 상한(관례)"
+    assert "every" not in loop["loop"] and "between" not in loop["loop"]
+    wait = _find_id(attempt["try"], "landing-watch")["wait"]
+    assert wait["poll"] == {"seconds": 60, "strategy": "fibonacci", "max": 300}
+    assert wait["seconds"] == {"seconds": 600, "strategy": "fibonacci", "max": 1800}
+    assert wait["wake"]["signals"] == ["landed", "rebase", "remeasure", "decline"]
+    # 창이 닫히면 다시 열 뿐이고, 재촉 트리거는 없다
+    watch = _find_id(attempt["try"], "landing-watch")
+    assert watch["on"]["timeout"] == {"continue": "landing-watch-loop"}
+    assert not any(isinstance(n, dict) and n.get("triggers") for n in attempt["try"])
+    # 요청 nudge는 선택지가 아니라 스텝이다
+    assert "nudge" not in choose["options"]
+    assert choose["options"]["wait"]["then"] == {"continue": "landing-watch-loop"}
+
+
+def test_the_landing_watch_reopens_after_every_window(tmp_path):
+    """창이 여덟 번 닫혀도 런은 서지 않는다 — 예전에는 세 번째 창에서
+    loop_limit(약 2400 s)에 서고 그 뒤의 rebase 통지가 런을 깨우지 못했다."""
+    _loop, _attempt, _choose, chart = _watch_flow()
+    opens, st = _watch_timeouts(chart, tmp_path)
+    assert opens == 8
+    assert st["status"] == "running" and st["waits"]
+
+
+def test_a_rebase_signal_routes_without_an_agent_choice(tmp_path):
+    """첫 줄 `landing: rebase <sha>`는 엔진이 신호로 읽어 갈래를 연다 — 에이전트가
+    문장을 해석하지 않는다(선택이 열리지 않는다)."""
+    from claude_launcher.cflow2 import runtime
+
+    _loop, _attempt, _choose, chart = _watch_flow()
+    kw = {"cwd": str(tmp_path), "scope": "m"}
+    t0 = 1_000_000.0
+    runtime.start(chart, caps={}, now=t0, **kw)
+    runtime.wait_tick(t0, lambda probe, cwd: (1, "not yet"), **kw)
+    marked = runtime.mesh_wake([{"id": "m1", "from": "s29", "type": "fyi",
+                                 "body": "landing: rebase deadbeef\n본문은 자유 문장"}],
+                               t0 + 5, **kw)
+    assert marked
+    st = runtime.wait_tick(t0 + 6, lambda probe, cwd: (1, "not yet"), **kw)
+    assert not st.get("choices"), "the signal opened a choice instead of a branch"
+    assert not st.get("asks")
+    # rebase는 submit을 다시 열고, 감시는 새 창으로 다시 선다
+    assert st["waits"] and st["waits"][0]["polls"] == 1
+    woken = [e for e in runtime.journal(**kw) if e["event"] == "wait_woken"]
+    assert woken and woken[-1]["signal"] == "rebase"
+
+
+def test_a_free_text_notice_still_opens_the_choice(tmp_path):
+    """옛 형식(자유 문장) 통지는 전환 기간 동안 지금처럼 선택을 연다."""
+    from claude_launcher.cflow2 import runtime
+
+    _loop, _attempt, _choose, chart = _watch_flow()
+    kw = {"cwd": str(tmp_path), "scope": "m"}
+    t0 = 1_000_000.0
+    runtime.start(chart, caps={}, now=t0, **kw)
+    runtime.wait_tick(t0, lambda probe, cwd: (1, "not yet"), **kw)
+    runtime.mesh_wake([{"id": "m1", "from": "s29", "type": "say",
+                        "body": "master 위로 rebase한 뒤 다시 요청해라"}], t0 + 5, **kw)
+    st = runtime.wait_tick(t0 + 6, lambda probe, cwd: (1, "not yet"), **kw)
+    assert [c["label"] for c in st["choices"]] == ["await-landing"]
     st = runtime.select(None, "landed", "merged e3fa3155", now=t0 + 40, **kw)
     assert [t["label"] for t in st["tasks"]] == ["stub-landed"]
-    events = [e["event"] for e in runtime.journal(**kw)]
-    assert "hold_cancelled" in events
 
 
 def _settle_flow():
@@ -4303,16 +4366,12 @@ def test_the_request_nudge_is_sent_after_the_routing_result():
     assert "landing request routed" in nudge
 
 
-def test_the_landing_wait_stops_at_four_rounds():
-    """The wait was 25 rounds of ten minutes (about four hours); a round whose
-    parent never answers sat there while nobody was told. User decision
-    2026-10-30 (claunch-gpgw1): 5 rounds, about 50 minutes, so a fault reaches
-    a person quickly. (The channel gate that used to quote the same ceiling
-    is gone, claunch-0poel: no channel now asks the no-target question.)
-    With the nudge paced by fibonacci (claunch-az237.15) the same hand-over
-    point, the last nudge at 2400 s, is 4 rounds."""
-    loop, _chart_ = _await_flow()
-    assert loop["loop"]["max"] == 4
+def test_the_landing_wait_no_longer_hands_over_to_a_person():
+    """claunch-az237.20 (사용자 결정): 대기 상한을 없앴다. 예전에는 네 번째
+    창(약 2400 s)에서 loop_limit에 서고, 그 뒤에 온 리더의 rebase 통지가
+    런을 깨우지 못했다(런 20261127-051825-bebf89 18:06 상한, 20:01 통지)."""
+    loop, _attempt, _choose, _chart = _watch_flow()
+    assert loop["loop"]["max"] == 10000
 
 
 # -- claunch-77cu6: the targeted-test self-gate and a skip that reaches the request
@@ -4853,23 +4912,13 @@ REWORK_BUDGET = 3
 
 
 def _declined_tree(doc):
-    """``land``의 declined 갈래(await-landing의 선택지 ``then``) 그대로."""
-    def find(o):
-        if isinstance(o, dict):
-            branch = o.get("declined")
-            if isinstance(branch, dict) and "then" in branch:
-                return branch["then"]
-            o = list(o.values())
-        if isinstance(o, list):
-            for item in o:
-                hit = find(item)
-                if hit:
-                    return hit
-        return None
+    """``landing-decline`` 절차의 본문 그대로 (claunch-az237.20).
 
-    tree = find(doc["procedures"]["land"]["body"])
-    assert tree, "land의 declined 갈래를 찾지 못했다"
-    return tree
+    거절의 정산·재작업 예산·사람 게이트는 그 절차 하나가 진다 — 착지 대기의
+    두 입구(첫 줄 `landing: decline` 신호, await-landing의 declined 선택)가
+    같은 자리(catch)로 모이기 때문이다.
+    """
+    return doc["procedures"]["landing-decline"]["body"]
 
 
 def _rework_budget_chart(tmp_path):
@@ -4963,7 +5012,8 @@ def test_the_budget_gate_reads_the_gate_visits():
     먼저 본다 — ``null < 3``은 식 오류라 순서가 뒤집히면 첫 거절이 런을 죽인다."""
     from claude_launcher.cflow2 import runtime
 
-    guard = runtime.load_definition("improv-worker-v2").node("round/land/rework-budget") \
+    guard = runtime.load_definition("improv-worker-v2").node(
+        "round/land/landing-attempt.catch.declined.0/rework-budget") \
         .props["branches"][0]["guard"]
     assert "$visits['rework-gate']" in guard
     assert guard.index("== null") < guard.index("<")

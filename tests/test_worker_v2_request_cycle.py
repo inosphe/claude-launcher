@@ -74,20 +74,32 @@ def _chart(tmp_path):
     align = _find(land["body"], "id", "align")
     cycle = copy.deepcopy(_find(land["body"], "id", "request-cycle"))
     assert align is not None and cycle is not None, "land lost align or request-cycle"
-    # await: keep the real rebase / remeasure routes, end the run on landed, and
-    # drop the self_answer probe (it shells out) and the routes other modules pin
-    wait = _find(cycle, "id", "await")
-    wait["loop"].pop("self_answer", None)
-    opts = wait["loop"]["do"]["choose"]["options"]
-    wait["loop"]["do"]["choose"]["options"] = {
+    # the landing wait (claunch-az237.20): the body is the await-landing choice
+    # with its real rebase / remeasure routes; the run ends on landed. The
+    # watch probe, the typed signals and the steps after the loop are other
+    # modules' to pin.
+    wait = _find(cycle, "id", "landing-watch-loop")
+    assert "self_answer" not in wait["loop"]   # no cap to extend
+    choose = _find(wait["loop"]["do"], "id", "await-landing")
+    opts = choose["choose"]["options"]
+    choose["choose"]["options"] = {
         "landed": {"description": "landed",
                    "then": {"return": "landed", "value": {"merge": "'m1'"}}},
         "rebase": opts["rebase"],
         "remeasure": opts["remeasure"],
     }
+    wait["loop"]["do"] = [choose]
+    # the cycle's steps after the wait (confirm-landed, landing-status, the
+    # landed return) are other modules' to pin, and the choice's ``landed``
+    # returns from ``land`` directly, so this drive never reaches them.
+    keep = cycle["loop"]["do"][:3]
+    assert keep[1] == "landing-nudge"   # the request nudge, right after the request
+    cycle["loop"]["do"] = keep
     # the stand-ins keep the real result schemas: a renamed field must break here
     nodes = {k: _stub(k, doc["nodes"][k]["returns"]) for k in STUBBED}
     nodes["integration-request"] = _stub("request", {"ok": {}, "retry": {}})
+    # the request nudge runs right after the request (claunch-az237.20)
+    nodes["landing-nudge"] = _stub("landing-nudge", {"ok": {"route": "str"}})
     nodes["peer-review"] = _stub("peer-review", {"ok": {}})
     flow = {
         "cflow": 2, "name": "request-cycle-drive",
@@ -123,6 +135,9 @@ def _drive(tmp_path, monkeypatch, script: Dict[str, List[Any]], awaits=()):
     kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
     st = runtime.start(_chart(tmp_path), caps={}, **kw)
     answers = {k: list(v) for k, v in script.items()}
+    # the request nudge is not under test here: it reports queued, once per
+    # request (a test may cycle the loop more than once)
+    answers.setdefault("landing-nudge", [{"route": "queued"}] * 8)
     awaits = list(awaits)
     path: List[str] = []
     for _ in range(80):
@@ -160,7 +175,7 @@ def test_a_moved_baseline_goes_to_the_review_without_rebase(tmp_path, monkeypatc
                       awaits=["landed"])
     assert path == ["merge-ready", "peer-review",
                     "merge-ready", "integration-validation",
-                    "merge-ready", "integration-request", "await-landing"]
+                    "merge-ready", "integration-request", "landing-nudge", "await-landing"]
     assert "rebase" not in path and st["outcome"] == "landed"
 
 
@@ -185,7 +200,7 @@ def test_a_clean_gate_skips_the_validation(tmp_path, monkeypatch):
                       "integration-request": [{}]},
                      awaits=["landed"])
     assert path == ["merge-ready", "peer-review", "merge-ready", "integration-request",
-                    "await-landing"]
+                    "landing-nudge", "await-landing"]
 
 
 def test_a_conflict_still_rebases_before_the_review(tmp_path, monkeypatch):
@@ -209,7 +224,7 @@ def test_a_conflict_at_the_request_reopens_submit(tmp_path, monkeypatch):
                      awaits=["landed"])
     assert path == ["merge-ready", "peer-review", "merge-ready",
                     "merge-ready", "rebase", "merge-ready", "peer-review",
-                    "merge-ready", "integration-request", "await-landing"]
+                    "merge-ready", "integration-request", "landing-nudge", "await-landing"]
 
 
 def test_review_from_the_validation_reopens_submit(tmp_path, monkeypatch):
@@ -243,9 +258,9 @@ def test_remeasure_does_not_reopen_the_review(tmp_path, monkeypatch):
                        "integration-request": [{}, {}]},
                       awaits=["remeasure", "landed"])
     assert path == ["merge-ready", "peer-review", "merge-ready", "integration-request",
-                    "await-landing",
+                    "landing-nudge", "await-landing",
                     "merge-ready", "integration-validation", "merge-ready",
-                    "integration-request", "await-landing"]
+                    "integration-request", "landing-nudge", "await-landing"]
     assert path.count("peer-review") == 1
     assert st["outcome"] == "landed"
 

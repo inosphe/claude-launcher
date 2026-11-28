@@ -7805,24 +7805,50 @@ def _wake_senders(r: Run, node: ir.Node) -> List[str]:
 
 
 def wake_matches(r: Run, node: ir.Node, msg: Dict[str, Any]) -> bool:
-    """Whether a delivered mesh message ``{from, type}`` ends ``node``'s wait
-    (``wait.wake``): its type is one of ``types`` or its sender one of
-    ``from``."""
+    """Whether a delivered mesh message ``{from, type, body}`` ends ``node``'s
+    wait (``wait.wake``): its type is one of ``types``, its sender one of
+    ``from``, or its first line carries a signal named in ``signals``."""
     wake = node.get("wake") or {}
     kind = str(msg.get("type") or "").strip().lower()
     if kind and kind in (wake.get("types") or []):
+        return True
+    signal = wake_signal(msg)
+    if signal and signal in (wake.get("signals") or []):
         return True
     sender = str(msg.get("from") or "").strip()
     return bool(sender) and sender in _wake_senders(r, node)
 
 
+#: The first line of a mesh message that carries a typed signal
+#: (claunch-az237.20): ``landing: rebase <sha>``. The leader writes it and the
+#: engine reads it, so which branch a notice sends the worker to is decided by
+#: the notice's own first word rather than by an agent reading the prose that
+#: follows. The rest of the line (a tip, a merge sha) is the agent's to read;
+#: only the word moves the run.
+WAKE_SIGNAL_RE = re.compile(r"^\s*landing:\s*([A-Za-z][A-Za-z0-9_-]*)\b", re.IGNORECASE)
+
+
+def wake_signal(msg: Dict[str, Any]) -> Optional[str]:
+    """The typed signal in ``msg``'s first line, lowercased; ``None`` when the
+    message carries none (an older free-text notice, or a message with no
+    body)."""
+    body = msg.get("body")
+    if not body:
+        return None
+    first = str(body).partition("\n")[0]
+    hit = WAKE_SIGNAL_RE.match(first)
+    return hit.group(1).lower() if hit else None
+
+
 def mesh_wake(msgs: List[Dict[str, Any]], now: Optional[float] = None, *,
               cwd: Optional[str] = None, scope: Optional[str] = None) -> List[str]:
-    """Mesh messages ``[{id, from, type}]`` were delivered to this run's
+    """Mesh messages ``[{id, from, type, body}]`` were delivered to this run's
     driver (claunch-az237.16). Every probing wait with ``wake`` that one of
     them matches is marked woken and its probe made due now: the clock's next
     pass measures once more and the wait finishes ``ok`` if the probe holds,
-    ``woken`` otherwise. Returns the instances marked; reads without the lock
+    ``woken`` otherwise. A message's typed signal is recorded with the woken
+    frame (``woken.signal``) so the definition branches on it
+    (claunch-az237.20). Returns the instances marked; reads without the lock
     and writes only when one matches."""
     st = RunStore(cwd, scope)
     if not st.exists() or not msgs:
@@ -7849,6 +7875,9 @@ def mesh_wake(msgs: List[Dict[str, Any]], now: Optional[float] = None, *,
                 continue
             woken = {"id": hit.get("id"), "from": hit.get("from"),
                      "type": hit.get("type"), "at": store_mod.utcnow()}
+            signal = wake_signal(hit)
+            if signal:
+                woken["signal"] = signal
             inst["frame"]["woken"] = woken
             inst["frame"]["last_poll"] = None  # measure on the next pass
             r.emit("wait_woken", node=node.id, instance=iid, **woken)

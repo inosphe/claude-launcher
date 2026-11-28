@@ -1038,7 +1038,14 @@ async def landing_nudge(mesh: Any, driver: Optional[str], trig: Dict[str, Any]) 
     """``landing-nudge``: send the landing request's owner a reminder from
     the driver (claunch-az237.16). Not sent -- and said why -- when the run
     has no driver, no mesh, or its request did not queue (``NOT queued``:
-    the agent's own landing-nudge step tells the person and the leader)."""
+    the agent's own landing-nudge step tells the person and the leader).
+
+    No definition queues this any more: claunch-az237.20 removed the repeated
+    reminder from improv-worker-v2's landing wait (a request is nudged once,
+    as the agent's own step, and the long wait tells the person through
+    :meth:`..cflow2_clock.Cflow2Clock.landing_wait_notices`). The action stays
+    because a run started before that change still has the trigger in its
+    definition and its queued records must still run."""
     if not driver:
         return False, "the run has no driver session"
     landing = trig.get("landing") or {}

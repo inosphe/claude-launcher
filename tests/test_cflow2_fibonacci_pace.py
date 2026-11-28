@@ -27,7 +27,7 @@ import yaml
 from claude_launcher.cflow2 import frontend, runtime
 from claude_launcher.cflow2.store import RunStore
 
-from test_cflow2_improv_worker import V2, _await_flow, _find_id  # noqa: E402
+from test_cflow2_improv_worker import V2, _find_id, _watch_flow  # noqa: E402
 
 T0 = 1_000_000.0
 
@@ -341,57 +341,33 @@ def test_a_persons_act_brings_the_poll_back_to_the_base(tmp_path):
 # --------------------------------------------------------------------------- #
 # improv-worker-v2: the await loop and landed-wait as defined
 # --------------------------------------------------------------------------- #
-def _nudge_times(chart, tmp_path):
-    """Drive the await loop with no answer from above: nudge every time it
-    is offered; returns the times landing-nudge ran and when the loop limit
-    stood."""
+def _watch_windows(chart, tmp_path, n=6):
+    """창을 ``n``번 닫으며 각 창의 길이를 낸다(timeout -> continue)."""
     kw = {"cwd": str(tmp_path), "scope": "m"}
     runtime.start(chart, caps={}, now=T0, **kw)
-    now, times = T0, []
-    for _ in range(20):
-        st = runtime.status(now=now, tick=False, **kw)
-        if st.get("loop_limits"):
-            return times, now
-        st = runtime.select(None, "nudge", "no answer yet", now=now, **kw)
-        if st.get("held"):
-            now = st["held"]["opens_at"]
-            st = runtime.wait_tick(now, None, **kw)
-        task = [t for t in st["tasks"] if t["label"] == "landing-nudge"]
-        assert task, st
-        times.append(now - T0)
-        runtime.report(task[0]["instance"], now=now, **kw)
-    raise AssertionError("the await loop never reached its limit")
+    now, lens = T0, []
+    for _ in range(n):
+        st = runtime.wait_tick(now, lambda probe, cwd: (1, "not yet"), **kw)
+        assert not st.get("loop_limits"), "the landing wait handed over to a person"
+        assert st["waits"], "the wait closed instead of reopening"
+        due = st["waits"][0]["due"]
+        lens.append(due - now)
+        now = due
+    return lens
 
 
-def test_the_await_loop_hands_over_at_the_same_point_as_uniform_did(tmp_path):
-    """d1 of the plan: a nudge past the hand-over point is left out, not
-    shortened -- the loop max is 4, so the last nudge is at 2400 s and the
-    loop limit stands there, as with the old 600 s x 5."""
-    loop, chart = _await_flow()
-    nudge = loop["loop"]["do"]["choose"]["options"]["nudge"]
-    assert nudge["interval"] == {"seconds": 600, "strategy": "fibonacci", "max": 1800}
-    assert loop["loop"]["max"] == 4
-    times, limit_at = _nudge_times(chart, tmp_path / "fib")
-    assert times == [0, 600, 1200, 2400]
-    assert limit_at - T0 == 2400
-
-    # the uniform 600 s x 5 it replaced
-    loop["loop"]["max"] = 5
-    nudge["interval"] = 600
-    doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
-    nodes = {"landing-nudge": {k: v for k, v in doc["nodes"]["landing-nudge"].items()
-                               if k in ("title", "prompt", "done_when", "effects")}}
-    for name, opt in loop["loop"]["do"]["choose"]["options"].items():
-        if name != "nudge":
-            nodes[f"stub-{name}"] = {"prompt": name}
-    nodes["stub-watch-landed"] = {"prompt": "landed"}  # _await_flow's watch stub
-    flow = {"cflow": 2, "name": "await-flow",
-            "inputs": {"relation": doc["inputs"]["relation"]},
-            "returns": {"ok": {}}, "nodes": nodes, "body": [loop]}
-    uniform = frontend.compile_text(json.dumps(flow, ensure_ascii=False))
-    times, limit_at = _nudge_times(uniform, tmp_path / "uniform")
-    assert times == [0, 600, 1200, 1800, 2400]
-    assert limit_at - T0 == 2400
+def test_the_landing_watch_windows_grow_by_fibonacci_and_never_hand_over(tmp_path):
+    """claunch-az237.20: 창은 600·600·1200·1800… s로 늘어나고(옛 재촉 간격과
+    같은 수열), 상한은 서지 않는다. 예전에는 네 번째 창(2400 s)에서
+    loop_limit에 서고 그 뒤의 통지가 런을 깨우지 못했다(런
+    20261127-051825-bebf89 18:06 상한, 20:01 rebase 통지)."""
+    loop, attempt, _choose, chart = _watch_flow()
+    wait = _find_id(attempt["try"], "landing-watch")["wait"]
+    assert wait["seconds"] == {"seconds": 600, "strategy": "fibonacci", "max": 1800}
+    assert loop["loop"]["max"] == 10000
+    lens = _watch_windows(chart, tmp_path / "windows")
+    assert lens[:4] == [600, 600, 1200, 1800]
+    assert lens[-1] == 1800            # max에서 더 늘지 않는다
 
 
 def _landed_wait_flow():

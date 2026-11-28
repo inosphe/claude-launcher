@@ -881,7 +881,7 @@ body:
 | `timeout` | `timeout: {do: T, seconds: N, else: T}` | 기한 초과 시 `else`로 감 |
 | `try` | `try: T, catch: {OUTCOME: T}, finally: T` | 결과 종류로 예외 경로를 처리하고, 마지막에 정리 트리를 실행 |
 | `call` | `call: PROC, with: {…}, bind: VAR` | 프로시저 호출. 컴파일 시 펼친다 |
-| `wait` | `wait: {probe: CMD, poll: S 또는 {seconds, strategy, max}, seconds: N 또는 {seconds, strategy, max}, undecided_max: K, wake: {from, types}, describe: …}`, `wait: {checks: [{id, describe, probe}], …}` 또는 `wait: {seconds: N}` | 외부 신호 대기(아래 「wait」) |
+| `wait` | `wait: {probe: CMD, poll: S 또는 {seconds, strategy, max}, seconds: N 또는 {seconds, strategy, max}, undecided_max: K, wake: {from, types, signals}, describe: …}`, `wait: {checks: [{id, describe, probe}], …}` 또는 `wait: {seconds: N}` | 외부 신호 대기(아래 「wait」) |
 | `group` | `group: {name, run: PROC, limit, settle, member_executor, allow, do: T}` | 동적 분기. `do` 실행 중 에이전트가 `fork`로 멤버를 추가하고, `do`를 떠나기 전에 합류. `member_executor`(실행 주체 목록)가 있으면 멤버마다 위임 지점이 된다(6.4의 `fork`). `allow`(식)가 거짓이면 `flow_fork`를 거절하고 `can_fork`가 false다 — `do`는 그대로 돌고 멤버 없이 합류한다 |
 
 모든 조합자 매핑에 붙일 수 있는 공통 키:
@@ -1020,23 +1020,33 @@ probe·checks 대기는 `wake`를 받는다(claunch-az237.16). 드라이버 세�
     probe: 'claunch gate landed-check --landing'
     poll: {seconds: 60, strategy: fibonacci, max: 300}
     seconds: {seconds: 600, strategy: fibonacci, max: 1800}
-    wake: {from: [landing-owner], types: [say, ask]}
+    wake: {from: [landing-owner], types: [say, ask],
+           signals: [landed, rebase, remeasure, decline]}
   on:
-    timeout:
-      seq: [{continue: await}]
-      triggers: [{do: landing-nudge, at: enter}]
-    woken: await-landing
+    timeout: {continue: landing-watch-loop}
+    woken: []
+    undecidable: {break: landing-watch-loop}
 ```
 
 - `from`: 보낸 세션. handle을 그대로 쓰거나 `landing-owner`(런의 마지막 착지 요청이
   라우팅된 세션, `state.landing_request.owner`. 라우팅 전이면 아무도 아니다),
-  `parent`(드라이버의 부모)를 쓴다. `types`: 메시지 type(소문자 비교). 둘 중 하나가
-  맞으면 깨운다. 둘 다 비면 컴파일 오류다.
+  `parent`(드라이버의 부모)를 쓴다. `types`: 메시지 type(소문자 비교).
+  `signals`: 메시지 **첫 줄**이 `landing: <신호>`일 때 그 신호(소문자 비교,
+  claunch-az237.20). 셋 중 하나가 맞으면 깨운다. 셋 다 비면 컴파일 오류다
+  (`signals`가 비면 차트에서 빠져 예전과 같은 차트가 된다).
 - 맞는 메시지가 오면 엔진은 대기를 woken으로 표시하고(저널 `wait_woken`: 메시지
-  id·보낸 세션·type) probe를 다음 클럭 통과에서 한 번 더 잰다(poll 간격과 무관).
-  probe가 참이면 대기는 `ok`(값에 `woken`)로 끝나고, 아니면 결과 `woken`(값
-  `{woken, exit, output}`)으로 끝난다. 맞지 않는 메시지(위 예의 다른 멤버 fyi·ack)는
-  대기를 끝내지 않는다 — 결과가 없으므로 에이전트 선택도 열리지 않는다.
+  id·보낸 세션·type, 신호가 있으면 `signal`) probe를 다음 클럭 통과에서 한 번 더
+  잰다(poll 간격과 무관). probe가 참이면 대기는 `ok`(값에 `woken`)로 끝나고, 아니면
+  결과 `woken`(값 `{woken, exit, output}`)으로 끝난다. 맞지 않는 메시지(위 예의
+  다른 멤버 fyi·ack)는 대기를 끝내지 않는다 — 결과가 없으므로 에이전트 선택도
+  열리지 않는다.
+- 신호는 본문 첫 줄에만 있다: `landing: rebase <sha>`, `landing: remeasure <sha>`,
+  `landing: decline <사유>`, `landing: landed <머지 sha>`. 둘째 줄부터는 자유 문장이고
+  엔진은 읽지 않는다. 정의는 `woken.signal`로 갈래를 열 수 있다
+  (`$result['<대기 id>'].value.woken.signal == 'rebase'`). 신호가 없는 메시지(옛
+  형식의 자유 문장)는 지금처럼 에이전트가 읽는다. 섹션 배치(공통 머리말 + 멤버별
+  본문)에서는 수신 본문이 머리말로 시작하므로, 공통 머리말이 빈 배치에서만 각자의
+  섹션 첫 줄이 신호가 된다.
 - 전달 경로: `MeshManager`가 블록을 터미널에 타이핑한 직후 `delivered_hooks`를 부르고,
   cflow2 clock의 `mesh_delivered`가 기록한 뒤 다음 통과의 `wake_waits`가 그 세션이
   구동하는 슬롯(메인·중첩·side)마다 `runtime.mesh_wake`를 부른다. 영수증으로만 기록된
@@ -1047,14 +1057,13 @@ probe·checks 대기는 `wake`를 받는다(claunch-az237.16). 드라이버 세�
   `flow_status`의 대기 항목은 `wake`와, 표시된 뒤에는 `woken`을 싣는다.
 - `on:` 핸들러가 있으면 대기는 그 핸들러 안에서 `cancelled`로 떠난다. 그래서 timeout
   에만 거는 trigger는 대기의 `leave`가 아니라 핸들러의 `enter`에 건다(위 예).
-- improv-worker-v2의 쓰임(claunch-az237.16): 요청이 `queued`로 라우팅된 뒤의
-  `landing-watch-loop`(최대 3회, self_answer `landed-check --landing`)가 이 대기를
-  돈다. 재촉은 데몬이 보내고(`landing-nudge` trigger) 드라이버는 턴을 쓰지 않는다.
-  **queued 경로의 사람 신호는 2400 s watch loop_limit 카드 하나다** — 600·600·1200 s
-  창 세 번 뒤 루프 상한에서 서는 카드이고, 종전 루프의 3·4번째 재촉 사용자 알림
-  (thread 알림)은 이 경로에서 서지 않는다. 그 카드의 문구는 루프 라벨과 횟수
-  (`loop reached its max (n/max)`)뿐이고 큐 순번·리더 이름은 싣지 않는다(후속 이슈).
-  `not_queued`·`pending`·`unsendable`은 종전 루프와 알림을 그대로 쓴다.
+- improv-worker-v2의 쓰임(claunch-az237.20): 요청이 나간 뒤 `landing-watch-loop`가
+  이 대기를 돈다. **상한이 없다** — 창이 닫히면 `timeout: {continue: …}`가 같은
+  대기를 다시 열 뿐이고(`max`는 실제로 닿지 않는 10000), 리더에게 재촉을 다시
+  보내지 않는다. 첫 줄 신호가 갈래(landed·rebase·remeasure·decline)를 열고, 신호가
+  없는 자유 문장은 `await-landing` 선택이 읽는다. 사람에게 가는 알림은 데몬이
+  낸다: `cflow2_clock.landing_wait_notices`가 요청 뒤 30분에 한 번, 그 뒤 2시간마다
+  세션을 보고 있는 사람에게 카드를 올린다(런은 멈추지 않는다).
 
 #### wait checks
 

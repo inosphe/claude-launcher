@@ -85,6 +85,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -125,6 +126,26 @@ DEFERRED_KEY = "_deferred_attempts"
 #: ``cflow2_renudge_interval`` (store.DAEMON_DEFAULTS); 0 or less disables the
 #: re-nudge.
 DEFAULT_RENUDGE_INTERVAL = 600.0
+
+#: How long a landing request may stand unanswered before the person at the
+#: driver's session is told, in seconds (claunch-az237.20). The wait itself no
+#: longer has a cap, so the person is what bounds it: they hear once the wait
+#: has stood this long, and again every :data:`LANDING_NOTIFY_EVERY` while the
+#: same request stands. The run is not stopped for it -- the card names what
+#: is waiting and what the person may do.
+LANDING_NOTIFY_AFTER = 1800.0
+LANDING_NOTIFY_EVERY = 7200.0
+#: Seconds between two runs of that check for one slot (claunch-az237.20). It
+#: reads the state file and runs before the quiet check, so a pass polls many
+#: slots: 60 s is finer than the 30-minute threshold needs and spares the reads.
+LANDING_CHECK_EVERY = 60.0
+#: The node labels a landing wait stands on: ``landing-watch`` from
+#: claunch-az237.20 on, ``await-landing``'s own wait in runs started before it.
+LANDING_WAIT_LABELS = ("landing-watch", "await-landing")
+#: The segments an instance's node id is read in (``round/land/x.try.0/y``):
+#: a landing wait is recognised from its id, never from the chart -- the chart
+#: is megabytes and this runs for every owned slot on every pass.
+_NODE_SEG = re.compile(r"[/.]")
 #: The file under the daemon directory that keeps the re-nudge records across
 #: a daemon restart (claunch-trh9f.5): without it every restart forgot which
 #: wait already had its one nudge and told the same wait again.
@@ -442,6 +463,15 @@ class Cflow2Clock:
         #: while the driver had not picked it (claunch-1brxe). In memory
         #: only, like the nudge records.
         self._batch_told: Dict[Tuple[str, str], frozenset] = {}
+        #: ``(cwd, scope) -> {"since": when the landing wait was first seen,
+        #: "last": when its person was last told}`` (claunch-az237.20). The
+        #: wait has no cap now, so the card is what keeps the person informed.
+        #: In memory only: a restart delays a card, never repeats one early.
+        self._landing_notified: Dict[Tuple[str, str], Dict[str, Optional[float]]] = {}
+        #: ``(cwd, scope) -> monotonic time the landing-wait card check last ran``
+        #: (claunch-az237.20): that check reads the state file and runs before
+        #: the quiet check, so it is spaced by :data:`LANDING_CHECK_EVERY`.
+        self._landing_check_at: Dict[Tuple[str, str], float] = {}
         #: ``(cwd, scope) -> (the slot's files, when the full pass ran)`` for
         #: a held driver's slot that pass found quiescent; a pass skips it
         #: while both still hold. In memory only, so a restart -- whose first
@@ -756,6 +786,85 @@ class Cflow2Clock:
                     log.exception("cflow2 wake failed on %s/%s", cwd, scope)
         return marked
 
+    def landing_wait_notices(self, cwd: str, scope: str,
+                             now: Optional[float] = None) -> int:
+        """Tell the person at the driver's session that a landing request has
+        stood unanswered (claunch-az237.20).
+
+        The wait no longer has a cap: the daemon polls the landing probe for as
+        long as the request stands, so nothing ends it but the merge, a newer
+        answer, or the person. This card is how the person learns the wait is
+        standing -- once at :data:`LANDING_NOTIFY_AFTER`, then every
+        :data:`LANDING_NOTIFY_EVERY` while it stands. The run is not stopped and
+        nothing is typed into the agent's terminal: ``Session.notify`` shows it
+        to whoever is looking at the session, which is the door meant for the
+        person rather than the program.
+
+        The clock keeps ``since``/``last`` in memory: a daemon restart restarts
+        the interval, which only delays a card, never repeats one early.
+        Returns how many viewers were shown it."""
+        key = (cwd, scope)
+        st = cstore.RunStore(cwd, scope)
+        if not st.exists():
+            self._landing_notified.pop(key, None)
+            return 0
+        try:
+            state = st.load_state()
+        except cstore.StoreError:
+            return 0
+        inst = None
+        if state.get("status") in runtime.LIVE_STATUSES:
+            for iid in state.get("active") or []:
+                rec = (state.get("inst") or {}).get(iid) or {}
+                if rec.get("await") != runtime.AW_WAIT:
+                    continue
+                if any(seg.split("@", 1)[0] in LANDING_WAIT_LABELS
+                       for seg in _NODE_SEG.split(str(rec.get("node") or ""))):
+                    inst = rec
+                    break
+        if inst is None:
+            self._landing_notified.pop(key, None)
+            return 0
+        clock_now = time.time() if now is None else float(now)
+        seen = self._landing_notified.setdefault(key, {"since": clock_now, "last": None})
+        waited = clock_now - float(seen.get("since") or clock_now)
+        if waited < LANDING_NOTIFY_AFTER:
+            return 0
+        last = seen.get("last")
+        if last is not None and clock_now - float(last) < LANDING_NOTIFY_EVERY:
+            return 0
+        driver = str(state.get("driver") or "") or _name(scope)
+        try:
+            session = self.manager.get(driver)
+        except Exception:  # noqa: BLE001 - no session, no card
+            session = None
+        if session is None or not hasattr(session, "notify"):
+            return 0
+        req = state.get("landing_request") or {}
+        issues = ", ".join(str(i) for i in (req.get("issues") or []) if i) \
+            or str(req.get("issue") or "")
+        tip = str(req.get("tip") or "")
+        owner = str(req.get("owner") or "")
+        bits = [f"착지 대기 {int(waited // 60)}분 — {issues or '이슈 미상'}"]
+        if tip:
+            bits.append(f"tip {tip[:12]}")
+        if req.get("failure"):
+            bits.append(f"큐에 들어가지 못함: {req['failure']}")
+        else:
+            bits.append(f"수신자 {owner}" if owner else "수신자 없음(NOT queued)")
+        text = (", ".join(bits)
+                + ". 런은 멈추지 않고 계속 확인한다. 직접 머지하거나, "
+                  "이 세션에 요청을 거두라고 지시할 수 있다.")
+        try:
+            shown = int(session.notify(text, ttl=120.0, level="warn") or 0)
+        except Exception:  # noqa: BLE001 - the interval is not spent on a failed card
+            log.exception("cflow2 clock: landing wait card for %r failed", driver)
+            return 0
+        seen["last"] = clock_now
+        log.info("cflow2 clock: landing wait of %s/%s shown to %r (%d viewer(s))",
+                 cwd, scope, driver, shown)
+        return shown
+
     def end_sides(self, now: Optional[float] = None) -> List[Tuple[str, str]]:
         """End what a session's exit leaves behind: its live side runs are
         aborted, and a run still standing at an end gate is finished.
@@ -1044,6 +1153,23 @@ class Cflow2Clock:
                         # another daemon's session, or one that ended
                         self._open_delegations.pop((cwd, scope), None)
                         continue
+                    # Before the quiet check: a landing wait that has stood for
+                    # half an hour is exactly a slot with nothing else moving,
+                    # and its person is who we owe the card to
+                    # (claunch-az237.20). The check reads the state file, which
+                    # the quiet check exists to spare: it runs once per
+                    # LANDING_CHECK_EVERY, a granularity of no consequence to a
+                    # 30-minute threshold.
+                    lkey = (cwd, scope)
+                    wall = time.monotonic()
+                    if (wall - self._landing_check_at.get(lkey, 0.0)
+                            >= LANDING_CHECK_EVERY):
+                        self._landing_check_at[lkey] = wall
+                        try:
+                            self.landing_wait_notices(cwd, scope, now)
+                        except Exception:  # noqa: BLE001 - one slot must not end the pass
+                            log.exception("cflow2 landing wait card failed on %s/%s",
+                                          cwd, scope)
                     if self._still_quiet(cwd, scope, now):
                         continue
                     self._quiet.pop((cwd, scope), None)
@@ -1158,6 +1284,8 @@ class Cflow2Clock:
             # same instance ids, and it is owed its own single nudge.
             self._driver_nudge_done.pop((cwd, scope), None)
             self._renudge_step.pop((cwd, scope), None)
+            self._landing_notified.pop((cwd, scope), None)
+            self._landing_check_at.pop((cwd, scope), None)
             # and off the file at once: the 7-day TTL is only for what this
             # never reaches (claunch-trh9f.5)
             self._save_renudge()
