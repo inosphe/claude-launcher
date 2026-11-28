@@ -825,6 +825,10 @@ def assemble(repo: Path, commit: str, count: int,
         # first start and the last finish also holds the window waits.
         "seconds": round(sum(float(d.get("seconds") or 0) for _, d in parts), 1),
         "skips": None if any(s is None for s in skips) else [x for s in skips for x in s],
+        # CPU seconds summed over shards; ``null`` when any shard has none
+        # (not measured, or a shard receipt from before the field).
+        "cpu_seconds": (None if any(d.get("cpu_seconds") is None for _, d in parts)
+                        else round(sum(float(d["cpu_seconds"]) for _, d in parts), 1)),
         # Every shard runs one command; a shard receipt from before the field
         # has none, and then neither does the commit receipt.
         "browser": first.get("browser"),
@@ -832,7 +836,8 @@ def assemble(repo: Path, commit: str, count: int,
             "index": index, "count": count,
             "receipt": shard_receipt_path(repo, commit, index, count, override).name,
             "counts": d.get("counts"), "exit_code": d.get("exit_code"),
-            "seconds": d.get("seconds"), "started_at": d.get("started_at"),
+            "seconds": d.get("seconds"), "cpu_seconds": d.get("cpu_seconds"),
+            "started_at": d.get("started_at"),
             "finished_at": d.get("finished_at"), "files": (d.get("shard") or {}).get("files"),
             "window": d.get("window"),
         } for index, d in parts],
@@ -1171,6 +1176,32 @@ def _say(text: str, *, file=None) -> None:
 SHARD_FILES_WORD = "@shard-files"
 
 
+def children_cpu() -> Optional[float]:
+    """User plus system CPU seconds of this process's waited-for children so
+    far (``RUSAGE_CHILDREN``); ``None`` where the platform has no ``resource``
+    module (Windows). The count includes grandchildren their own parent waited
+    for, so the pytest-xdist workers under ``uv run`` are in it.
+
+    It is process-wide: a child another thread of this process waits for while
+    the suite runs is counted too. ``cmd_run`` takes the difference around the
+    suite process (claunch-0tm6c.1)."""
+    try:
+        import resource
+    except ImportError:
+        return None
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
+def cpu_delta(before: Optional[float], after: Optional[float]) -> Optional[float]:
+    """``after - before`` in tenths of a second; ``None`` when either is
+    unknown. Unknown stays ``None``: a 0 would read as a suite that used no
+    CPU."""
+    if before is None or after is None:
+        return None
+    return round(max(after - before, 0.0), 1)
+
+
 def _takes_shard_files() -> bool:
     """Whether this test_window can hand a shard's files to the pool. Looked
     up: the delayed-sweep runner loads this file into a daemon whose
@@ -1336,6 +1367,7 @@ def cmd_run(args) -> int:
         skips, started, window_receipt = None, datetime.now(timezone.utc), None
         home_writes = []
         junit_bytes = None
+        cpu_seconds = None  # the suite did not run
     elif remote is None:
         command = args.command or default_command(session, grant.advisory_n)
         shard_list = None
@@ -1378,6 +1410,7 @@ def cmd_run(args) -> int:
         result_file = suite_home.with_name(suite_home.name + ".result.json")
         junit_file = suite_home.with_name(suite_home.name + ".junit.xml")
         clock = time.monotonic()
+        cpu_before = children_cpu()
         try:
             proc = subprocess.run(
                 command,
@@ -1389,6 +1422,7 @@ def cmd_run(args) -> int:
                 errors="replace",
                 env=junit_env(suite_env(grant, suite_home, result_file), junit_file),
             )
+            cpu_seconds = cpu_delta(cpu_before, children_cpu())
             _report_window(grant, result_file, proc.returncode,
                            (proc.stdout or "") + (proc.stderr or ""), time.monotonic() - clock)
             skips = parse_skips(junit_file)
@@ -1413,6 +1447,8 @@ def cmd_run(args) -> int:
         command, proc, skips, started, window_receipt = _remote_run(remote)
         home_writes = []
         junit_bytes = None
+        # The suite ran on another machine; its CPU time did not reach here.
+        cpu_seconds = None
     finished = datetime.now(timezone.utc)
     # A stream that came back as ``None`` is not an empty stream: the reader
     # died and took the output with it. Both states parse to ``counts {}``, and
@@ -1443,6 +1479,14 @@ def cmd_run(args) -> int:
         "started_at": started.isoformat(),
         "finished_at": finished.isoformat(),
         "seconds": round((finished - started).total_seconds(), 1),
+        # CPU seconds (user + sys) of the suite process and the descendants
+        # their parents waited for (``RUSAGE_CHILDREN``), taken as the
+        # difference around the one suite ``subprocess.run`` above, so the
+        # git calls elsewhere in this run are not in it; a descendant left
+        # running unwaited is not counted. ``null`` where it could not be
+        # measured: no ``resource`` module (Windows), a borrowed run, or a
+        # person's verdict without a run (claunch-0tm6c.1).
+        "cpu_seconds": cpu_seconds,
         # Which tests did not run, and why; ``counts`` only says how many.
         "skips": skips,
         # Whether the browser harnesses were left to the post-landing job

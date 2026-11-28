@@ -808,7 +808,7 @@ def test_the_sweep_receipt_names_what_was_skipped(repo, receipts):
         sweep.receipt_path(repo, commit, receipts).read_text(encoding="utf-8")
     )
     assert receipt["skips"] == _SKIPS
-    assert set(receipt) - _RECEIPT_KEYS == {"skips", "durations", "browser"}
+    assert set(receipt) - _RECEIPT_KEYS == {"skips", "durations", "browser", "cpu_seconds"}
     assert receipt["command"] == command, "the junit request rides in the environment"
     assert receipt["counts"] == {"passed": 1, "skipped": 4, "xfailed": 1}
     assert _check(repo, receipts) == 0
@@ -828,7 +828,7 @@ def test_a_command_that_writes_no_report_files_skips_as_unknown(repo, receipts):
         sweep.receipt_path(repo, commit, receipts).read_text(encoding="utf-8")
     )
     assert receipt["skips"] is None
-    assert set(receipt) - _RECEIPT_KEYS == {"skips", "browser"}
+    assert set(receipt) - _RECEIPT_KEYS == {"skips", "browser", "cpu_seconds"}
 
 
 def test_an_unreadable_branch_cannot_tell_rather_than_failing(tmp_path):
