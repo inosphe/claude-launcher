@@ -663,6 +663,86 @@ def _status_changed_paths(repo: Path) -> List[str]:
     return [entry[3:] for entry in raw.split("\0") if entry]
 
 
+#: How far back re-arming git's racy-clean rule reaches. Thirty minutes
+#: covers a round: the edits a gate is asked about are minutes old, and the
+#: only files this makes git re-read are those modified inside the window.
+#: Measured on the claunch checkout (2,132 files in the index): 14 ms for the
+#: status call as it was, 45 ms with every entry inside the window racy (the
+#: re-read is the cost, and it is per modified file). Re-arming for every
+#: entry in the index (mtime 0) cost 0.5-1.3 s and bought nothing more
+#: (claunch-i3af).
+RACY_WINDOW_SECONDS = 30 * 60
+
+
+def _git_index_path(repo: Path) -> Optional[Path]:
+    """The index file of ``repo``, read rather than asked.
+
+    ``git rev-parse --git-path index`` would be a process, and this function
+    is called from the one place whose process count is the point
+    (claunch-vkm3y). ``.git`` is a directory in an ordinary checkout and a
+    one-line ``gitdir: ...`` file in a linked worktree -- the two shapes this
+    repository's sessions run in -- so both are read here. Anything else
+    answers ``None`` and the caller behaves as it did before this existed.
+    """
+    dot = repo / ".git"
+    try:
+        if dot.is_dir():
+            return dot / "index"
+        text = dot.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    target = Path(text[len("gitdir:"):].strip())
+    if not target.is_absolute():
+        target = repo / target
+    return target / "index"
+
+
+def rearm_racy_check(repo: Path) -> bool:
+    """Make git re-read the files modified in the last :data:`RACY_WINDOW_SECONDS`.
+
+    git answers "unchanged" from the index's cached ``(mtime, size)`` when
+    both still match, and its only guard -- the racy-clean rule -- fires
+    while an entry's cached mtime is *not older* than the index file's own
+    mtime (``read-cache.c``, ``is_racy_timestamp``). So a checkout whose index
+    was written in a later second than the entry trusts a rewritten file of
+    the same size for good: ``git status`` never reports it, the edit is
+    missing from :func:`changed_paths`, its modules are not selected, and the
+    gate goes green over code it did not run (claunch-i3af; the same
+    mechanism cost a wrong receipt key in claunch-vuta).
+
+    Moving the index's mtime back re-arms the rule: every entry cached inside
+    the window now looks racy, so the next git command re-hashes that file
+    and the edit is seen. It costs no process -- ``os.utime``, not a git
+    call -- and only files touched inside the window are re-read.
+
+    **What it changes in the checkout** is one mtime on one file that git
+    owns: ``.git/index``. Nothing is staged, no content and no blob changes,
+    and the next ordinary git command that rewrites the index (a plain
+    ``git status`` refreshes it) stamps it ``now`` again, which leaves the
+    checkout exactly as git would have left it. Until then other readers of
+    this checkout get the same benefit: ``sweep.py`` and ``merge_ready.py``
+    reach the change scan through this module, so they read the armed state
+    instead of the disarmed one.
+
+    Bookkeeping, so it never fails the gate: a repository whose ``.git`` is
+    not one of the two shapes above, or an index this cannot stat or write,
+    is left alone and the caller gets the answer it got before this existed.
+    """
+    index = _git_index_path(repo)
+    if index is None:
+        return False
+    cutoff = time.time() - RACY_WINDOW_SECONDS
+    try:
+        if not index.is_file() or index.stat().st_mtime <= cutoff:
+            return False
+        os.utime(index, (cutoff, cutoff))
+    except OSError:
+        return False
+    return True
+
+
 def changed_paths(repo: Path, base: str) -> List[str]:
     """Every path this branch touches: committed since the merge base, or not yet.
 
@@ -702,10 +782,24 @@ def changed_paths(repo: Path, base: str) -> List[str]:
     Silent, like ``RUNNER_LOCK_RE`` directly above and for the same reason: on
     the checkout where it fires it fires on every single run, and a warning
     that is always there stops being read.
+
+    :func:`rearm_racy_check` runs first, before either git call: git's stat
+    cache is asked about the same files this scan is, and an entry it trusts
+    past its own second hides a change from every one of these sources
+    (claunch-i3af).
     """
+    rearm_racy_check(repo)
     out = set(
         _git(
             repo, "-c", "core.quotepath=false",
+            # No ``--no-optional-locks`` here, and that is measured rather
+            # than assumed: a three-dot diff is commit-to-commit, so it reads
+            # neither the worktree nor the index -- armed at now - 1800, the
+            # index's mtime and size came back untouched in 3 of 3 runs
+            # (claunch-i3af review). The arming has to survive until the
+            # status call, and that one is lock-free. If this ever becomes a
+            # worktree diff, it needs the flag: a refresh there writes the
+            # index at ``now`` and disarms the rule.
             "diff", "--name-only", f"{base}...HEAD",
         ).splitlines()
     )

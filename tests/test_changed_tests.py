@@ -2671,6 +2671,75 @@ def test_a_rename_reports_both_of_its_names(repo):
     ]
 
 
+# ------------------------------------- a stat git trusts for too long (i3af)
+
+
+def _edit_after_the_guard_was_disarmed(repo: Path, rel: str, text: str) -> None:
+    """Edit ``rel`` so that the REAL index calls it unchanged (claunch-i3af).
+
+    ``_blind_setup``/``_blind_edit`` park the entry and the index at the same
+    instant, which leaves git's racy-clean rule armed -- ``ce_mtime >=
+    index_mtime`` -- so ``git status`` re-reads the content and sees the edit.
+    That is why the cases built on them are about the *key* (a copied index
+    stamped ``now``), not about the change scan.
+
+    Here the index is moved past the parked instant before the edit, which is
+    what any git write a second later does (``read-cache.c`` then finds the
+    entry clean for good), and only then the same-size rewrite puts the
+    parked mtime back. ``git status`` now answers from ``lstat`` alone: the
+    edit is invisible to the real index, not just to a copy of it.
+    """
+    past = _blind_setup(repo, rel)
+    index = Path(_git(repo, "rev-parse", "--absolute-git-dir").strip()) / "index"
+    later = past + 5 * 10**9
+    os.utime(index, ns=(later, later))
+    _blind_edit(repo, rel, text, past)
+
+
+def test_an_edit_git_cannot_see_is_still_a_changed_path(repo):
+    """The selection half of the hole ``worktree_tree`` was fixed for.
+
+    The receipt key was taught to re-read a racy stat (claunch-vuta); the
+    change scan was not, and it is the scan that decides which modules run.
+    An edit git calls clean is missing from :func:`changed_paths`, its module
+    is not selected, and the gate goes green over code it never ran -- the
+    same false green, one step earlier, and silent in the same way.
+
+    Nothing here is exotic: an editor save and a git command in the same
+    second, a fix that keeps the size, and the stat cache is off the hook.
+    """
+    _edit_after_the_guard_was_disarmed(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert changed_tests.changed_paths(repo, "master") == ["src/pkg/mesh.py"]
+    assert _select(repo) == ["tests/test_mesh.py"]
+
+
+def test_re_arming_the_cache_does_not_widen_a_settled_checkout(repo):
+    """Nothing hidden means nothing added: the same answer, before and after."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    before = changed_tests.changed_paths(repo, "master")
+    changed_tests.rearm_racy_check(repo)
+    assert changed_tests.changed_paths(repo, "master") == before
+
+
+def test_re_arming_spawns_no_git(repo, monkeypatch):
+    """It is an ``os.utime``, not another process -- the gate runs twice a run."""
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("re-arming must not spawn git")
+
+    monkeypatch.setattr(changed_tests, "_git", boom)
+    assert changed_tests.rearm_racy_check(repo) in (True, False)
+
+
+def test_re_arming_answers_false_for_a_repository_it_cannot_read(repo):
+    """Bookkeeping never fails the gate: an unknown shape is left alone."""
+    (repo / ".git").rename(repo / ".git-moved")
+    try:
+        assert changed_tests.rearm_racy_check(repo) is False
+    finally:
+        (repo / ".git-moved").rename(repo / ".git")
+
+
 # ------------------------------------------------ the base a worker is on (eghh)
 
 
