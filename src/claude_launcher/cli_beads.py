@@ -1370,27 +1370,56 @@ CREATE_FLAGS = GLOBAL_FLAGS + (
 #: something else -- and ``--`` is what the caller should use, which
 #: :func:`flag_text_positionals` does for a dash-leading body.
 #:
-#: **``--body-file``/``--description-file`` are listed for that same end
-#: state, and they earned it the hard way** (claunch-dwstn). ``bd create``
-#: accepts both; ``bd comments add`` does not (measured on bd 1.3.4: ``bd
-#: comments add <id> --body-file x`` exits 1 ``unknown flag:
-#: --body-file``). Missing from this table, ``--body-file`` and its path were
-#: two positionals, ``comments add <id> --body-file x`` had the shape
+#: **Every option ``bd create`` accepts and ``bd comments add`` does not is
+#: carried into these tables, in the class it has on ``create``**
+#: (claunch-dwstn). The first one found this way was ``--body-file``: measured
+#: on bd 1.3.4, ``bd comments add <id> --body-file x`` exits 1 ``unknown flag:
+#: --body-file``. Missing from this table, the flag and its path were two
+#: positionals, ``comments add <id> --body-file x`` had the shape
 #: :func:`flag_text_positionals` rewrites, and the call went to bd as
 #: ``comments add <id> -- --body-file x`` -- which bd stored as the comment
-#: TEXT. Exit 0, file never read, 37 comments landed that way before anyone
-#: noticed. Listed as VALUE options, the path is the flag's value, the shape
-#: stops matching, and bd refuses the call in its own words.
-COMMENTS_ADD_VALUE_OPTIONS = GLOBAL_VALUE_OPTIONS + (
+#: TEXT. Exit 0, the file never read; 37 comments landed that way before
+#: anyone noticed.
+#:
+#: The set is COMPUTED from the create tables, not copied by hand: a bd option
+#: added there arrives here in the same class with nobody remembering this
+#: file, and the class decides how many tokens the scan spends -- a boolean
+#: listed as a value option eats the next word, which is usually the issue id.
+#: ``test_the_comments_add_tables_carry_every_create_only_option`` pins the
+#: invariant and ``...keeps_the_class_bd_gives_it`` re-derives the classes
+#: from ``bd create --help``.
+COMMENTS_ADD_OWN_VALUE_OPTIONS = (
     "--file", "-f",
     # ``-a`` is bd 1.3.4's short form (``bd comments add --help``); br had
     # only the long name, so it is separate here rather than an alias.
     "--author", "-a",
     "--message", "-m",
-    # ``bd create``'s file options, which ``bd comments add`` does not have.
-    "--body-file", "--description-file",
 )
-COMMENTS_ADD_FLAGS = GLOBAL_FLAGS
+
+#: Create-only names deliberately left out, name -> reason. Empty today:
+#: ``comments add`` has none of them, so every one is safe to scan as an
+#: option and none is safe to leave as text. A name goes here with a reason,
+#: and the invariant test makes this the one place a gap can be declared.
+COMMENTS_ADD_EXCEPTIONS: dict[str, str] = {}
+
+CREATE_ONLY_VALUE_OPTIONS = tuple(
+    name for name in CREATE_VALUE_OPTIONS
+    if name not in COMMENTS_ADD_OWN_VALUE_OPTIONS
+    and name not in GLOBAL_VALUE_OPTIONS
+    and name not in COMMENTS_ADD_EXCEPTIONS
+)
+CREATE_ONLY_FLAGS = tuple(
+    name for name in CREATE_FLAGS
+    if name not in GLOBAL_FLAGS
+    and name not in COMMENTS_ADD_OWN_VALUE_OPTIONS
+    and name not in CREATE_VALUE_OPTIONS
+    and name not in COMMENTS_ADD_EXCEPTIONS
+)
+
+COMMENTS_ADD_VALUE_OPTIONS = (
+    GLOBAL_VALUE_OPTIONS + COMMENTS_ADD_OWN_VALUE_OPTIONS + CREATE_ONLY_VALUE_OPTIONS
+)
+COMMENTS_ADD_FLAGS = GLOBAL_FLAGS + CREATE_ONLY_FLAGS
 
 
 def _positional_slots(
