@@ -852,6 +852,31 @@ def br_help_options(*subcommand):
     return names
 
 
+def br_help_kinds(*subcommand):
+    """``{name: "value"|"flag"}`` for every option ``--help`` lists.
+
+    A value option carries its type after the name (``--title string``,
+    ``-t, --type string``); a boolean's description follows the name directly
+    (``--force``). Both spellings of an option answer the same.
+    """
+    import re
+
+    out = REAL_RUN([cli_beads.BINARY, *subcommand, "--help"],
+                   capture_output=True, text=True, encoding="utf-8")
+    assert out.returncode == 0, out.stderr
+    kinds = {}
+    for line in out.stdout.splitlines():
+        if not re.match(r"^\s{2,}-", line):
+            continue
+        head = re.split(r"\s{2,}", line.strip())[0]
+        names = re.findall(r"(?<![\w-])(--?[A-Za-z][\w-]*)", head)
+        takes_value = bool(re.search(r"\s(?:strings?|ints?|uint|uint64|float|bool|duration)\w*$",
+                                     head))
+        for name in names:
+            kinds[name] = "value" if takes_value else "flag"
+    return kinds
+
+
 def test_the_option_tables_match_the_installed_binary():
     """The tables are read off ``--help`` by hand, so they can go stale
     silently. This reads the help back from the INSTALLED BINARY -- the one
@@ -1113,6 +1138,115 @@ def test_bd_refuses_the_file_flag_and_the_refusal_reaches_the_caller(
     assert launch[-len(args):] == args, (
         "the flag and its path must reach bd as the caller wrote them"
     )
+
+
+# --------------------------------------------------------------------------- #
+# every option ``bd create`` has and ``bd comments add`` does not
+#
+# ``--body-file`` was the first of these to be found in the wild; it is one of
+# 60. Each of them, unlisted, reads as body text: ``comments add <id> --name v``
+# has the shape ``flag_text_positionals`` rewrites, so the call reaches bd as
+# ``... -- --name v`` and exit 0 stores the flag and its value AS the comment.
+# The tables now carry them all, computed from the create tables so a bd option
+# added there arrives here without anyone remembering this file (claunch-dwstn).
+# --------------------------------------------------------------------------- #
+def test_the_comments_add_tables_carry_every_create_only_option():
+    """The invariant, in the direction that rewrites a call.
+
+    ``comments add`` has none of these names, so ``comments add <id> --name v``
+    is a call bd refuses. The only wrong answer is to read ``--name v`` as the
+    comment body and report success -- which is what the tables did for 60
+    names before this was computed (37 comments were lost to one of them).
+    """
+    create = set(cli_beads.CREATE_VALUE_OPTIONS) | set(cli_beads.CREATE_FLAGS)
+    carried = (set(cli_beads.COMMENTS_ADD_VALUE_OPTIONS)
+               | set(cli_beads.COMMENTS_ADD_FLAGS))
+    missing = create - carried - set(cli_beads.COMMENTS_ADD_EXCEPTIONS)
+    assert not missing, (
+        f"bd create options the comments-add tables do not carry: {sorted(missing)}")
+    # An exception is a decision, so it carries its reason.
+    for name, reason in cli_beads.COMMENTS_ADD_EXCEPTIONS.items():
+        assert reason and reason.strip(), f"{name} is excepted without a reason"
+    # A name in both classes spends the wrong number of tokens, so the tables
+    # must stay disjoint.
+    assert not (set(cli_beads.COMMENTS_ADD_VALUE_OPTIONS)
+                & set(cli_beads.COMMENTS_ADD_FLAGS))
+
+
+def test_every_create_only_option_keeps_the_class_bd_gives_it():
+    """The class decides how many tokens the scan spends, so it is re-derived
+    from the binary rather than trusted: a boolean listed as a value option
+    eats the next word (usually the issue id), and a value option listed as a
+    boolean leaves its value looking like body text.
+
+    ``bd create --help`` answers for every name the installed binary still has
+    (``--title string`` is a value, ``--force`` alone is a boolean); a name
+    only the br-era table knows keeps that table's class.
+    """
+    import shutil as _shutil
+
+    if _shutil.which(cli_beads.BINARY) is None:
+        pytest.skip(f"{cli_beads.BINARY} is not installed on this machine")
+    kinds = br_help_kinds("create")
+    for name in cli_beads.CREATE_ONLY_VALUE_OPTIONS + cli_beads.CREATE_ONLY_FLAGS:
+        expected = kinds.get(name)
+        if expected is None:  # a br-era name bd dropped: the table is the record
+            expected = "value" if name in cli_beads.CREATE_VALUE_OPTIONS else "flag"
+        in_value = name in cli_beads.COMMENTS_ADD_VALUE_OPTIONS
+        assert in_value == (expected == "value"), (
+            f"{name}: bd create calls it a {expected}; comments add scans it "
+            f"as a {'value option' if in_value else 'flag'}")
+
+
+def test_a_boolean_create_only_name_does_not_swallow_the_issue_id():
+    """``--force`` is boolean on ``bd create`` and unknown to ``comments add``.
+
+    Scanned as a value option it would take the issue id for its value
+    (``comments add --force x-1``), and the id would stop being the first
+    positional -- the shape that protects the body move. Listed as a flag, it
+    spends one token and the id stays. The call still fails; it fails at bd,
+    on the flag, with the id where bd expects it.
+    """
+    rest = ["--force", "x-1", "- body"]
+    slots = cli_beads._positional_slots(
+        rest, cli_beads.COMMENTS_ADD_VALUE_OPTIONS, cli_beads.COMMENTS_ADD_FLAGS)
+    assert rest[slots[0]] == "x-1"
+    assert cli_beads.flag_text_positionals(["comments", "add", *rest]) == [
+        "comments", "add", "--force", "x-1", "--", "- body"]
+    # The id-first shape is left exactly as written: the flag spends one token,
+    # the id is the only positional, and there is no text to move.
+    id_first = ["comments", "add", "x-1", "--force"]
+    assert cli_beads._positional_slots(
+        id_first[2:], cli_beads.COMMENTS_ADD_VALUE_OPTIONS,
+        cli_beads.COMMENTS_ADD_FLAGS) == [0]
+    assert cli_beads.flag_text_positionals(list(id_first)) == id_first
+
+
+@pytest.mark.parametrize("args", [
+    ["comments", "add", "x-1", "--design-file", "d.md"],
+    ["comments", "add", "x-1", "--notes", "n"],
+    ["comments", "add", "--force", "x-1", "body text"],
+])
+def test_a_create_only_option_reaches_bd_as_written(repo, monkeypatch, args):
+    """End to end for names other than the file flags: bd refuses them and the
+    refusal is the answer, with the caller's words intact."""
+    beads = repo / ".beads"
+    beads.mkdir()
+    (beads / "beads.db").write_bytes(b"")
+    seen = []
+
+    def run(cmd, **kwargs):
+        if cmd and cmd[0] == "git":
+            return REAL_RUN(cmd, **kwargs)
+        seen.append(list(cmd))
+        return type("Done", (), {
+            "returncode": 1, "stdout": "", "stderr": "unknown flag"})()
+
+    monkeypatch.setattr(cli_beads.subprocess, "run", run)
+    monkeypatch.setattr(cli_beads.shutil, "which", lambda name: r"C:\bin\bd.exe")
+    assert cli_beads.run(list(args), cwd=str(repo)) == 1
+    (launch,) = seen
+    assert launch[-len(args):] == args
 
 
 # --------------------------------------------------------------------------- #
