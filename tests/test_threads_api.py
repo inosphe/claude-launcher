@@ -158,6 +158,22 @@ def test_a_read_pages_from_a_message_id(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_a_read_says_where_the_next_page_starts(tmp_path):
+    """claunch-trh9f.16: the route passes the store's ``next`` through -- the
+    id of the last message an answer returned while ``more`` is true -- so a
+    paging caller never unpacks the last message to find its cursor."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "m0"}))["thread"]["id"]
+        for i in range(1, 4):
+            await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": f"m{i}"})
+        first = await req("GET", f"/api/threads/{tid}?limit=2")
+        assert first["more"] is True and first["next"] == first["messages"][-1]["id"]
+        rest = await req("GET", f"/api/threads/{tid}?after={first['next']}")
+        assert [m["body"] for m in rest["messages"]] == ["m2", "m3"]
+        assert rest["more"] is False and "next" not in rest
+    run(tmp_path, scenario)
+
+
 def test_a_read_pages_from_the_end(tmp_path):
     """claunch-jfb6u: the route takes ``before`` and ``limit``, so the pane
     reads a long conversation at its newest page instead of the first 500."""
