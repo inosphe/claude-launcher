@@ -165,7 +165,8 @@ new Function(
   + ["openStatsPage", "stopStatsPoll", "statsSchedule",
      "refreshStats", "refreshStatsOverview", "refreshStatsDetail",
      "refreshStatsLlm", "setStatsLlmProvider", "statsLlmTable", "statsLlmBar",
-     "statsLlmCalls", "statsLlmParts", "statsLlmCost", "statsLlmFigureHeads",
+     "statsLlmCalls", "statsLlmParts", "statsLlmCost", "statsLlmUnpricedNote",
+     "statsLlmFigureHeads",
      "statsLlmFigures", "statsLlmChips", "statsLlmProviderStrip", "statsLlmDays",
      "statsLlmSection",
      "refreshStatsDelivery", "statsDeliverySecs", "statsDeliveryTable",
@@ -468,6 +469,12 @@ const byUrl = (over) => (url) => url.includes("/api/stats/overview")
         costCells.some((n) => n.classes.has("stats-llm-cost-partial") &&
                               n.title.includes("300 tokens")),
         costCells.map((n) => [n.className, n.title]));
+  // On the row, not only on the hover title: a reader can tell a rounding
+  // error from a whole model's tokens without hovering (claunch-8jcu5.1.1).
+  check("the tokens the estimate leaves out are printed on the row",
+        costCells.some((n) => n.all().some((k) => k.classes.has("stats-llm-unpriced") &&
+                                                k.text === "+300 unpriced")),
+        costCells.map((n) => n.words()));
   check("the summary carries an Est. cost card",
         llmBox.words().includes("Est. cost") &&
         llmBox.words().includes("Cached read"), llmBox.words());

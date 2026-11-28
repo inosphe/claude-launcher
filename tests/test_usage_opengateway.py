@@ -382,11 +382,11 @@ def test_an_empty_price_table_says_where_to_fill_it_in(capsys):
 # the daemon's own calls to the account (claunch-8jcu5)
 # --------------------------------------------------------------------------- #
 def _daemon_call(feature="briefing", *, provider="opengateway", ok=True, error="",
-                 at=None, extra=False, **usage_):
+                 at=None, extra=False, model="deepseek/x", **usage_):
     from claude_launcher.daemon import llm_usage
 
     return llm_usage.record(
-        feature, provider=provider, model="deepseek/x", ok=ok, error=error,
+        feature, provider=provider, model=model, ok=ok, error=error,
         usage=usage_ or None, at=at, extra=extra,
     )
 
@@ -465,3 +465,79 @@ def test_daemon_tokens_are_priced_with_the_session_tokens():
     month = report.raw["cost_estimate"]["windows"][1]
     assert month["usd"] == pytest.approx(3.0)
     assert month["models"][0]["requests"] == 2
+
+
+def test_an_unpriced_share_names_the_feature_and_the_tokens_it_left_out():
+    """A model the price table cannot price is already named in two words on
+    the line. That says nothing about size: the briefing bill and one stray
+    call read the same until the share is spelled out (claunch-8jcu5.1.1)."""
+    prof = _gateway_profile()
+    # The table prices the session's model and leaves the daemon's out.
+    _set_prices({"opengateway": {"deepseek/session": {"input": 1.0}}})
+    now = datetime.now(timezone.utc)
+    _daemon_call("briefing", at=now.timestamp(), model="deepseek/ultrafast",
+                 prompt_tokens=6_000, completion_tokens=0)
+    report = _read(prof, _record(_stamp(now=now), model="deepseek/session",
+                                 input_tokens=1_000), now=now)
+
+    today, month = report.windows
+    assert today.unpriced == month.unpriced
+    assert today.unpriced.startswith("비용 미산정: briefing 1건 · 6.0k tokens · ")
+    # 6.0k of the bucket's 7.0k tokens: the share is the point.
+    assert "전체 토큰의 85.7%" in today.unpriced
+    assert "추정에 들어가지 않았다" in today.unpriced
+    share = report.raw["cost_estimate"]["windows"][0]["unpriced_share"]
+    assert share == [{
+        "model": "deepseek/ultrafast", "requests": 1, "tokens": 6_000,
+        "features": ["briefing"],
+    }]
+    # The line itself keeps the wording it had, so the command stays one line.
+    assert today.detail.endswith("· 1 모델 미산정(deepseek/ultrafast)")
+
+
+def test_a_priced_reading_has_no_unpriced_line():
+    prof = _gateway_profile()
+    _set_prices({"opengateway": {"deepseek/x": {"input": 1.0}}})
+    now = datetime.now(timezone.utc)
+    report = _read(prof, _record(_stamp(now=now), input_tokens=1_000), now=now)
+
+    assert report.windows[0].unpriced is None
+    assert report.raw["cost_estimate"]["windows"][0]["unpriced_share"] == []
+
+
+def test_an_empty_price_table_keeps_the_unpriced_line_off():
+    """With no prices at all, ``cost_hint`` tells the person to fill the table
+    in; a "share" of an estimate nobody set up would say nothing."""
+    prof = _gateway_profile()
+    now = datetime.now(timezone.utc)
+    report = _read(prof, _record(_stamp(now=now), input_tokens=1_000), now=now)
+
+    assert report.windows[0].unpriced is None
+    assert "Settings" in report.raw["cost_hint"]
+
+
+def test_the_command_prints_the_unpriced_share_under_the_line(capsys):
+    prof = _gateway_profile()
+    _set_prices({"opengateway": {"deepseek/session": {"input": 1.0}}})
+    now = datetime.now(timezone.utc)
+    _daemon_call("ctxsum", at=now.timestamp(), model="deepseek/ultrafast",
+                 prompt_tokens=500, completion_tokens=0)
+    _daemon_call("briefing", at=now.timestamp(), model="deepseek/ultrafast",
+                 prompt_tokens=300, completion_tokens=0)
+    report = _read(
+        prof,
+        _record(_stamp(now=now), model="deepseek/session", input_tokens=1_000),
+        _record(_stamp(now=now), model="deepseek/other", input_tokens=0),
+        now=now,
+    )
+
+    cli._print_usage("og", report)
+
+    lines = [line for line in capsys.readouterr().out.splitlines()
+             if "비용 미산정" in line]
+    # One share line under each of the two windows.
+    assert len(lines) == 2
+    # The daemon's two models are named by the features that called them, and
+    # the session's unnamed model says so rather than borrowing a feature.
+    assert "briefing, ctxsum 2건" in lines[0]
+    assert "기능 미기재" in lines[0]

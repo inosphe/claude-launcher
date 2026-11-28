@@ -489,3 +489,34 @@ def test_a_login_scoped_reading_keeps_its_period_across_a_token_change(
     assert reads == ["sk-AAAA1111"]
     assert cached is True
 
+
+
+def test_the_page_gets_the_share_a_cost_estimate_could_not_price(monkeypatch):
+    """A reading that estimates cost says what it left out, and that sentence
+    has to reach the page: the dashboard prints it as its own row under the
+    window (claunch-8jcu5.1.1)."""
+    _fresh_cache(monkeypatch)
+    _fake_resolution(monkeypatch)
+    monkeypatch.setattr(
+        profile_usage.usage,
+        "fetch",
+        lambda selected: usage.UsageReport(
+            windows=[
+                usage.UsageWindow(
+                    name="month",
+                    utilization=0.0,
+                    resets_at=None,
+                    detail="1.5k req · in 1.0M",
+                    unpriced="비용 미산정: briefing 902건 · 7.4M tokens · deepseek/x",
+                )
+            ],
+            raw={},
+            source="opengateway-local",
+        ),
+    )
+
+    payload, _, _ = profile_usage.fetch("work:opengateway")
+
+    window = payload["windows"][0]
+    assert window["detail"] == "1.5k req · in 1.0M"
+    assert window["unpriced"].startswith("비용 미산정: briefing 902건")

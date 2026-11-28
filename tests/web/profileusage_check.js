@@ -95,6 +95,26 @@ const body = {
   // shown rather than dropped (opengateway-local, claunch-firtc).
   const local = { name: 'today', utilization: 0, resets_at: null, detail: '2 req · in 1.4k' };
   assert.deepStrictEqual(T.shownWindows([idle, local]).map((w) => w.name), ['today']);
+  // A window whose only content is the share the estimate could not price is
+  // shown too (claunch-8jcu5.1.1).
+  const unpricedOnly = { name: 'month', utilization: 0, resets_at: null, unpriced: '비용 미산정: …' };
+  assert.deepStrictEqual(T.shownWindows([idle, unpricedOnly]).map((w) => w.name), ['month']);
+
+  // The value cell holds a number; a sentence is the reader's own line and
+  // goes to its own row (claunch-8jcu5.1.1). A sentence in the value column
+  // took the whole auto column and squeezed the label beside it.
+  assert.strictEqual(T.windowValueText({ name: 'today', utilization: 0, detail: '2 req' }), '');
+  assert.strictEqual(T.windowDetailText({ name: 'today', utilization: 0, detail: '2 req' }), '2 req');
+  assert.strictEqual(T.windowDetailText({ name: 'today', utilization: 0 }), '');
+  assert.strictEqual(T.windowValueText({ name: 'five_hour', utilization: 12.34 }), '12.3%');
+  assert.strictEqual(
+    T.windowValueText({ name: 'credit', utilization: 0, used_dollars: 3 }), '$3.00');
+  assert.strictEqual(T.windowValueText({ name: 'seven_day', utilization: 0 }), '0.0%');
+  assert.strictEqual(T.windowValueText({ name: 'seven_day_opus' }), '—');
+  // The unpriced share is its own row, and absent when the daemon sent none.
+  assert.strictEqual(T.windowUnpricedText({ name: 'month', unpriced: '비용 미산정: …' }),
+    '비용 미산정: …');
+  assert.strictEqual(T.windowUnpricedText({ name: 'month' }), '');
 
   // The next periodic read rides in the body.
   answer = { ok: true, status: 200, json: async () => ({ ...body, next_at: 1792650900 }) };
