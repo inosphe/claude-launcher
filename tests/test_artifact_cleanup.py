@@ -1143,8 +1143,6 @@ def test_scheduled_drops_an_expired_record_beside_an_unreadable_attempt_count(se
     assert not service._schedule_file("s10").exists()
 
 
-
-
 def test_scheduling_over_an_unreadable_attempt_count_writes_a_readable_one(setup, monkeypatch):
     # The clock and expiry are still readable, so they are inherited; only the
     # count is rewritten, which is what makes the next look at it work.
