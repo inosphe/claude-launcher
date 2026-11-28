@@ -25,6 +25,7 @@ def setup(tmp_path, monkeypatch):
         (sessions / name / "scratch").mkdir(parents=True)
     monkeypatch.setattr(ac.basetemp, "default_root", lambda: root)
     monkeypatch.setattr(ac.paths, "session_dir", lambda s: sessions / s)
+    monkeypatch.setattr(ac.paths, "sessions_root", lambda: sessions)
     monkeypatch.setattr(ac.paths, "session_scratch_dir", lambda s: sessions / s / "scratch")
     monkeypatch.setattr(ac, "_foreign_names", lambda: set())
     registry = {s: SimpleNamespace(exited=False, sdef=SimpleNamespace(name=s, cwd=str(tmp_path)))
@@ -947,6 +948,70 @@ def test_scheduled_drops_an_expired_record(setup):
     assert service.scheduled() == []
     assert service._schedule_record("s1") is None
     assert not service._schedule_file("s1").exists()
+
+
+def test_scheduled_drops_an_expired_record_of_an_ended_session(setup):
+    # claunch-trh9f.18.1: the pass read only the manager's live sessions, so an
+    # expired record of a session that ended first was never reached -- and
+    # nothing else walks the cleanup folder, so it outlived the session.
+    service, _, _, registry = setup
+    service.schedule("s1", "busy")
+    stale = service._schedule_record("s1")
+    stale["expires_at"] = time.time() - 1
+    service._write_schedule(stale)
+    registry["s1"].exited = True
+    assert service.scheduled() == []
+    assert not service._schedule_file("s1").exists()
+
+
+def test_scheduled_drops_an_expired_record_of_a_held_session(setup):
+    service, _, _, registry = setup
+    service.schedule("s1", "busy")
+    stale = service._schedule_record("s1")
+    stale["expires_at"] = time.time() - 1
+    service._write_schedule(stale)
+    registry["s1"].held_at = time.time()
+    assert service.scheduled() == []
+    assert not service._schedule_file("s1").exists()
+
+
+def test_scheduled_drops_an_expired_record_of_a_session_the_manager_forgot(setup):
+    # A removed session is not in manager.list() at all, so no loop over that
+    # list could ever drop the record it left behind.
+    service, _, _, registry = setup
+    service.schedule("s1", "busy")
+    stale = service._schedule_record("s1")
+    stale["expires_at"] = time.time() - 1
+    service._write_schedule(stale)
+    registry.pop("s1")
+    assert service.scheduled() == []
+    assert not service._schedule_file("s1").exists()
+
+
+def test_scheduled_keeps_a_valid_record_of_an_ended_session(setup):
+    # The deletion is bounded by expiry alone: a record that has not expired
+    # belongs to a request the exit funnel may still run, so it stays.
+    service, _, _, registry = setup
+    service.schedule("s1", "busy")
+    registry["s1"].exited = True
+    assert service.scheduled() == []
+    assert service._schedule_record("s1") is not None
+    assert service._schedule_file("s1").exists()
+
+
+def test_scheduled_leaves_a_record_that_names_another_session(setup):
+    # The walk finds a directory and reads the record through the session name
+    # it came from, so a file whose own session key disagrees is not that
+    # session's record and is left for whoever it belongs to.
+    service, _, sessions, _ = setup
+    folder = sessions / "s2" / "cleanup"
+    folder.mkdir(parents=True)
+    (folder / ac.SCHEDULE_NAME).write_text(json.dumps({
+        "session": "s3", "created_at": 0, "expires_at": time.time() - 1,
+        "attempts": 0, "last_reason": "busy",
+    }), encoding="utf-8")
+    assert service.scheduled() == []
+    assert (folder / ac.SCHEDULE_NAME).exists()
 
 
 def test_a_refusal_that_merely_mentions_a_session_keeps_the_schedule(setup, monkeypatch):

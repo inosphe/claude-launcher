@@ -470,21 +470,44 @@ class Cleanup:
         and ``schedule()`` treats an expired record as absent, so leaving the
         file would only keep a dead request on disk (claunch-q4cqy.2 review,
         finding 2).
+
+        The dropped set is not the manager's list: a session that ended, was
+        held, or was removed from the manager is not in it, so its expired
+        record would never be reached and would stay forever
+        (claunch-trh9f.18.1). Expired records are therefore swept from the
+        session directories first, whoever owns them.
         """
-        names = []
         now = time.time()
+        self._drop_expired(now)
+        names = []
         for current in self.manager.list():
             if current.exited or getattr(current, "held_at", None):
                 continue  # the exit funnel's reaper owns an ended session
             name = current.sdef.name
             record = self._schedule_record(name)
             if not record:
-                continue
-            if float(record.get("expires_at") or 0) <= now:
-                self.unschedule(name, "expired")
-                continue
+                continue  # dropped as expired by the sweep, if it was
             names.append(name)
         return names
+
+    def _drop_expired(self, now) -> None:
+        """Delete every expired schedule record, live session or not.
+
+        The record is read through the session name the directory gave, not
+        through the walked path: ``_schedule_record`` checks that it is a
+        regular file and that its own ``session`` key is that name, so a file
+        another session owns -- or anything else that landed in the folder --
+        is left alone. Expiry is the only condition; a record that has not
+        expired is a request the exit funnel may still run.
+        """
+        try:
+            names = sorted(item.name for item in paths.sessions_root().iterdir())
+        except OSError:
+            return
+        for name in names:
+            record = self._schedule_record(name)
+            if record and float(record.get("expires_at") or 0) <= now:
+                self.unschedule(name, "expired")
 
     def run_scheduled(self, session):
         """Plan and apply again, now that the caller holds the window.
