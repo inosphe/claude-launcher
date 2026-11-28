@@ -204,12 +204,22 @@ def test_only_is_passed_to_the_changed_tests_gate(tmp_path):
     assert gate.count("--only") == 2
 
 
-def test_the_leader_workflow_names_the_flags_and_the_line_the_tools_print():
+def test_the_workflow_that_measures_names_the_flags_and_the_line_the_tools_print():
     """The canonical text and the tools are one contract (claunch-hu29j): the
-    flag the leader is told to pass, and the line it is told to look for."""
-    text = (ROOT / "src" / "claude_launcher" / "workflows" / "v2"
-            / "improv-leader-v2.yaml").read_text(encoding="utf-8")
-    assert "--auto-narrow" in text and "narrow-modules:" in text
+    flag a caller is told to pass, and the line it is told to look for.
+
+    The leader was that caller until claunch-ary2g.1.3: its integrate-preflight
+    now takes its batch from the merge train's green prefix and measures no
+    candidate, so the flag and the line live with the worker's rebase and its
+    just-before-request re-measure -- still the same contract, still pinned."""
+    leader = (ROOT / "src" / "claude_launcher" / "workflows" / "v2"
+              / "improv-leader-v2.yaml").read_text(encoding="utf-8")
+    # the leader no longer measures a candidate one at a time -- a passing
+    # reference here would let the old procedure creep back in
+    assert "narrow-modules:" not in leader
+    worker = (ROOT / "src" / "claude_launcher" / "workflows" / "v2"
+              / "improv-worker-v2.yaml").read_text(encoding="utf-8")
+    assert "--auto-narrow" in worker and "narrow-modules:" in worker
     helped = subprocess.run([sys.executable, str(PREVIEW), "--help"], capture_output=True, text=True)
     assert "--auto-narrow" in helped.stdout
     assert "narrow-modules: " in (ROOT / "tools" / "merge_ready.py").read_text(encoding="utf-8")
