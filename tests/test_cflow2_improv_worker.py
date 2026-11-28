@@ -3111,6 +3111,28 @@ def test_an_ok_prior_context_feeds_intake_issue(tmp_path, monkeypatch):
     assert "claunch-x" in st["tasks"][0]["prompt"]
 
 
+def test_the_round_start_fyi_goes_to_the_parent_not_the_leader():
+    """claunch-az237.26 (th-778d94 m-640c244d): the round-start fyi and the
+    canonical-rule conflict check went to the leader, and improv-leader-v2 has
+    no step that handles them, so every round spent one of the leader's turns
+    on a message nobody acted on. Both now go to the session's parent only, and
+    a session with no parent sends nothing and records that -- there is no
+    fallback to the leader. The deferred form of the same fyi (issue-adopt,
+    issue-create) is the same message and follows it."""
+    v2 = _safe_yaml(V2)
+    node = v2["nodes"]["intake-issue"]
+    assert "${session.parent}" in node["prompt"]
+    assert "리더에게 fyi" not in node["prompt"]
+    assert "리더로 대신 보내지 않는다" in node["prompt"]
+    assert "부모 fyi" in node["done_when"]
+    assert "parent_fyi" in node["returns"]["ok"]
+    for node_id in ("issue-adopt", "issue-create"):
+        text = v2["nodes"][node_id]["prompt"]
+        assert "${session.parent}" in text, f"{node_id} still guesses the receiver"
+        assert "리더로 대신 보내지 않는다" in text
+        assert "부모가 없으면 리더" not in text
+
+
 def test_the_end_question_can_be_posed(tmp_path, monkeypatch):
     """claunch-gpccp: with choices {approve, hold} no brief passed -- the
     question validator refuses an option named approve and the ask refuses

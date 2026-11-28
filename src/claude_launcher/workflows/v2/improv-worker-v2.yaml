@@ -1354,17 +1354,23 @@ nodes:
         $CLAUNCH_SESSION`, 순서가
         있으면 `claunch beads dep add <뒤 단계> <앞 단계>`) 한 배치로 돈다.
       정본·공용 규칙(파서, 직렬화, 포맷, 공용 문서)에 닿는 목표면 착수 전에
-      리더에게 fyi로 알려 다른 세션의 확정 규칙·진행 중 작업과 충돌하는지
+      부모 세션에 fyi로 알려 다른 세션의 확정 규칙·진행 중 작업과 충돌하는지
       확인한다 — 같은 규칙을 두 세션이 다르게 정하는 사고를 여기서 막는다.
-      메시에 속해 있으면 목표 요지를 이슈 id와 함께 리더에게 fyi로 남긴다.
+      메시에 속해 있으면 목표 요지를 이슈 id와 함께 부모 세션에 fyi로 남긴다.
+      부모 세션은 `${session.parent}`다. 그 값이 비어 있으면(사용자가 직접
+      만든 세션) 둘 다 보내지 않고, 보내지 않았다는 사실을 보고에 적는다.
+      리더로 대신 보내지 않는다 — 리더 워크플로에 이 fyi를 처리하는 스텝이
+      없어 회차마다 리더의 턴이 하나씩 쓰인다(claunch-az237.26). 부모가
+      있는데 전달이 실패했으면 그 사실도 적는다.
 
       ${frag:beads-common}
     done_when: |
       이슈 id와 in_progress 전이(이슈가 서지 않았으면 그 사실과 사유), 큐의
       나머지 일감 목록(없으면 「큐 없음」)이 보고에 기록되어 있고, 정본 규칙에
-      닿는 목표라면 리더 fyi까지 나갔다.
+      닿는 목표라면 부모 fyi까지 나갔다(부모가 없으면 보내지 않았다는 사실이
+      보고에 있다).
     returns:
-      ok: {issue: "str?", queue: list, no_issue: "str?"}
+      ok: {issue: "str?", queue: list, no_issue: "str?", parent_fyi: "str?"}
     effects: [board.write, mesh.send]
 
   # ── 일감 귀속 (resolve-issue) ────────────────────────────────────────
@@ -1456,8 +1462,10 @@ nodes:
       세션의 것이므로 하지 않는다.
       그 이슈의 본문과 이번 목표가 정확히 같지 않으면 본문을 덮지 말고 이
       회차가 맡는 범위를 코멘트로 남긴다.
-      메시에 속해 있으면 목표 요지를 이슈 id와 함께 상위 세션(부모, 부모가
-      없으면 리더)에게 fyi로 남긴다(intake에서 미뤄 둔 그 fyi다).
+      메시에 속해 있으면 목표 요지를 이슈 id와 함께 부모 세션
+      (`${session.parent}`)에게 fyi로 남긴다(intake에서 미뤄 둔 그 fyi다).
+      부모가 없으면 보내지 않고, 보내지 않았다는 사실을 보고에 적는다 —
+      리더로 대신 보내지 않는다(claunch-az237.26).
     done_when: |
       확정된 이슈 id가 보고에 있고, assignee가 자신이면 in_progress 전이가
       함께 기록되어 있다(join이면 JOINED 코멘트와 참가 사실).
@@ -1477,8 +1485,10 @@ nodes:
       $CLAUNCH_SESSION이 마지막.
       만든 뒤 `claunch beads update <id> --status in_progress --external-ref
       <run id>/<id>`로 회차를 시작 상태로 만든다.
-      메시에 속해 있으면 목표 요지를 이슈 id와 함께 상위 세션(부모, 부모가
-      없으면 리더)에게 fyi로 남긴다(intake에서 미뤄 둔 그 fyi다).
+      메시에 속해 있으면 목표 요지를 이슈 id와 함께 부모 세션
+      (`${session.parent}`)에게 fyi로 남긴다(intake에서 미뤄 둔 그 fyi다).
+      부모가 없으면 보내지 않고, 보내지 않았다는 사실을 보고에 적는다 —
+      리더로 대신 보내지 않는다(claunch-az237.26).
       이 작업은 세 자리에서 불린다: resolve-issue의 무이슈 갈래(no-issue-wait,
       고를 것이 없던 no-issue-auto, intake-issue가 이슈를 못 잡은 claimed)와
       착지 요청 직전의 방어 게이트(ensure-issue)다. 앞의 둘은 회차 시작이고,
