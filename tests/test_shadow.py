@@ -914,10 +914,19 @@ def test_quiet_session_releases_a_viewer_that_left(home, tmp_path):
             ws = await client_b.ws_connect("/api/shadows/pcA/sa/ws", headers=bearer)
             await asyncio.wait_for(ws.receive(), 10)  # init
             await asyncio.wait_for(ws.receive(), 10)  # repaint
-            await asyncio.sleep(1.5)  # let the session settle: no more output
+            # The harness prints once and then blocks on stdin, and nothing
+            # is sent before the close, so no output is left to arrive. What
+            # this test needs is a *quiet* session, and quietness is asserted
+            # below rather than slept through: a write failing is the path
+            # this test rules out, so a session that wrote while the viewer
+            # left would make the release ambiguous.
+            quiet = "\n".join(sa.capture())
             assert sa.viewers() == 1
             await ws.close()
             assert await _wait_for(lambda: sa.viewers() == 0, timeout=4.0)
+            assert "\n".join(sa.capture()) == quiet, (
+                "the session wrote while the viewer left, so a failed write "
+                "could be what released it -- the path this test rules out")
         finally:
             await client_a.close()
             await client_b.close()
