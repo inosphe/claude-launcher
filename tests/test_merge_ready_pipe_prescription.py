@@ -180,12 +180,14 @@ def test_the_rule_names_only_this_gate() -> None:
         )
 
 
-def test_the_six_declared_sites_are_all_real() -> None:
+def test_the_declared_sites_are_all_real() -> None:
     """The declared site list matches what the files actually contain.
 
     This is what makes the list above a check rather than a wish: a site that
     was edited away fails here, and a new file appears in ``_workflow_sites``
-    without being declared.
+    without being declared. The name carries no count: ``SITES`` shrinks and
+    grows (5 after claunch-ary2g.1.3.1's P2 round removed the v2 leader's
+    gate call), and a number in the name turns stale the moment it does.
     """
     per_file = {}
     for path, _ in _workflow_sites():
