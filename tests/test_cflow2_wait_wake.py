@@ -17,6 +17,7 @@ a ``push`` trigger does, so a ``leave`` trigger can fire only on a timeout.
 from __future__ import annotations
 
 import textwrap
+from datetime import datetime
 
 import pytest
 
@@ -206,6 +207,250 @@ def test_a_woken_window_starts_the_pace_over(tmp_path):
     runtime.mesh_wake([{"id": "m1", "from": "s29", "type": "say"}], at + 1, **f.kw)
     f.tick(at + 1)
     assert not f.state().get(runtime.WAIT_SECONDS_STEPS)
+
+
+# --------------------------------------------------------------------------- #
+# the wait entered after its answer arrived (claunch-gbja0)
+# --------------------------------------------------------------------------- #
+TASK_THEN_WAIT = """
+nodes:
+  ask: {prompt: P}
+  done: {prompt: D}
+body:
+  - seq:
+      - ask
+      - id: watch
+        wait:
+          probe: 'check'
+          poll: 60
+          seconds: 600
+          wake: {types: [say]}
+        on:
+          woken: [done]
+          timeout: []
+"""
+
+#: A stamp the recorder's ``since`` (a real clock reading) always falls before.
+FUTURE = "2999-01-01T00:00:00+00:00"
+
+
+def _recorder(rows=()):
+    """A stand-in for ``MeshManager.wake_history``: what the record holds, read
+    the way the daemon reads it (at or after ``since``), and the calls kept so
+    a test can see the window the entry asked for."""
+    def history(session, since):
+        history.calls.append((session, since))
+        return [m for m in rows if str(m.get("ts") or "") >= since]
+    history.calls = []
+    return history
+
+
+def test_a_message_that_arrived_before_the_wait_is_found_at_entry(tmp_path, monkeypatch):
+    """The delivery that lands while the run is still finishing the request
+    had nobody to wake. The entry reads it back out of the record and wakes
+    on it -- probe measured once more, agent branch opened, no window burned."""
+    history = _recorder([{"id": "m1", "from": "s29", "type": "say",
+                          "body": "landing: rebase abc1234", "ts": FUTURE}])
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    f = Flow(tmp_path)
+    assert history.calls, "the entry asked the record"
+    session, since = history.calls[-1]
+    assert session and since
+    woken = f.events("wait_woken")
+    assert woken and woken[0]["why"] == "entry"
+    assert woken[0]["id"] == "m1" and woken[0]["from"] == "s29"
+    # It carried on the type arm, and no signal is recorded with it: this wait
+    # declares ``from`` and names no live sender, so the signal is narrowed to
+    # nobody (claunch-az237.27) -- the same reading a delivery gives it. The
+    # signal that *does* survive the lookup is the boundary test's owner arm.
+    assert "signal" not in woken[0]
+    st = f.tick(T0)                         # one measure, as a delivery would do
+    assert st.get("tasks") and not st.get("waits")
+
+
+def test_the_entry_asks_for_the_run_s_last_change_as_its_window(tmp_path, monkeypatch):
+    """The window opens at the run's own last change: at a first entry that is
+    still the start stamp, because this entry's commit has not landed yet."""
+    history = _recorder()
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    f = Flow(tmp_path)
+    _session, since = history.calls[-1]
+    state = f.state()
+    assert since == (state.get("updated") or state.get("started"))
+
+
+def test_a_message_the_wake_does_not_name_leaves_the_entered_wait_running(tmp_path, monkeypatch):
+    """Others' messages are not reflected: a ``fyi`` from a hand the wake does
+    not name, and a ``say`` from nobody in ``from``, wake nothing."""
+    history = _recorder([{"id": "m1", "from": "s7435", "type": "fyi",
+                          "body": "landing: rebase abc", "ts": FUTURE}])
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    f = Flow(tmp_path)          # FLOW wakes on landing-owner or say/ask
+    assert not f.events("wait_woken")
+    st = f.tick(T0)
+    assert st.get("waits") and not st.get("tasks")
+
+
+def test_a_message_from_before_the_window_is_not_read(tmp_path, monkeypatch):
+    """The record is read from the window, not from its beginning: a message
+    stamped before the run's last change is out of it."""
+    history = _recorder([{"id": "old", "from": "s29", "type": "say",
+                          "body": "landing: rebase abc", "ts": "1999-01-01T00:00:00+00:00"}])
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    f = Flow(tmp_path)
+    assert not f.events("wait_woken")
+    assert f.tick(T0).get("waits")
+
+
+def test_a_later_change_mid_task_narrows_the_window(tmp_path, monkeypatch):
+    """The measured limit of the window (s7435's question): it is the run's
+    last change, so a commit made while the agent works -- a deadline, a
+    queued trigger -- moves it past a message that arrived before that commit,
+    and the entry then does not see that message."""
+    history = _recorder()
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    kw = {"cwd": str(tmp_path), "scope": "w"}
+    runtime.start(_compile(TASK_THEN_WAIT), caps={}, now=T0, **kw)  # the task opens
+    st = RunStore(**kw)
+    with st.lock():                                  # the anchor as it stood
+        state = st.load_state()
+        state["updated"] = "2026-01-01T00:00:00+00:00"
+        st.commit(state, [])
+    with st.lock():                                  # something else commits
+        state = st.load_state()
+        state["note"] = "a deadline or a queued trigger"
+        st.commit(state, [], touch="updated")
+    runtime.report("ask", "ok", {}, now=T0 + 1, **kw)  # the wait is entered here
+    _session, since = history.calls[-1]
+    assert since > "2026-01-01T00:00:00+00:00"
+    # a message stamped in the old window (00:00:01) is now before it
+    assert since > "2026-01-01T00:00:01+00:00"
+
+
+def test_with_no_record_to_read_the_entry_changes_nothing(tmp_path, monkeypatch):
+    """A run with no message record (the CLI, a test) looks nothing up: the
+    wait is entered exactly as before."""
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", None)
+    f = Flow(tmp_path)
+    assert not f.events("wait_woken")
+    assert f.tick(T0).get("waits")
+
+
+#: A stamp before ``r.now`` by more than the cap: ``T0`` is 1,000,000 s, so
+#: the epoch itself is ~11 days earlier. The fake record has a row right after
+#: it, which is what the run must not wake on.
+LONG_IDLE = "1970-01-01T00:00:00+00:00"
+
+
+def test_a_run_idle_past_the_cap_does_not_read_back_old_notices(tmp_path, monkeypatch):
+    """``WAKE_ENTRY_MAX_AGE`` (3600 s, s7435's review): a run whose last change
+    is older than that looks from *now*, so a notice it sat through does not
+    wake it -- and the lookup stays bounded however long it idled."""
+    history = _recorder([{"id": "old", "from": "s29", "type": "say",
+                          "body": "landing: rebase abc",
+                          "ts": "1970-01-01T00:00:01+00:00"}])
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    kw = {"cwd": str(tmp_path), "scope": "w"}
+    runtime.start(_compile(TASK_THEN_WAIT), caps={}, now=T0, **kw)
+    st = RunStore(**kw)
+    with st.lock():
+        state = st.load_state()
+        state["updated"] = LONG_IDLE
+        st.commit(state, [])
+    runtime.report("ask", "ok", {}, now=T0 + 1, **kw)   # the wait is entered here
+    _session, since = history.calls[-1]
+    assert since != LONG_IDLE, "the cap moved the window off the idle run's stamp"
+    assert datetime.fromisoformat(since).timestamp() > T0 + 1
+    assert runtime.WAKE_ENTRY_MAX_AGE == 3600.0
+    assert not [e for e in st.journal() if e.get("event") == "wait_woken"]
+
+
+#: The boundary with claunch-az237.27 (s7435), now on the landed side of that
+#: change: what a stranger's signal does, what the owner's signal does, and
+#: what a type match from outside ``from`` may record.
+BOUNDARY_MESSAGES = [
+    # a typed signal from a sender the wait does not name -- carries nowhere
+    ({"id": "stranger-signal", "from": "s7435", "type": "fyi",
+      "body": "landing: rebase abc1234"}, False, None),
+    # the landing owner's signal -- wakes on the signal arm, and records it
+    ({"id": "own-signal", "from": "s29", "type": "fyi",
+      "body": "landing: rebase abc1234"}, True, "rebase"),
+    # a type match from outside ``from`` -- wakes, but carries no signal
+    # (az237.27: the branch is the owner's to pick), and the entry lookup has
+    # to record that the same way a delivery does
+    ({"id": "type-match-stranger", "from": "s7435", "type": "say",
+      "body": "landing: decline abc1234"}, True, None),
+]
+
+#: ``TASK_THEN_WAIT`` with every arm of the predicate: the landing owner's
+#: hand, the say/ask types, and the typed signals.
+TASK_THEN_WAKE = """
+nodes:
+  ask: {prompt: P}
+  done: {prompt: D}
+body:
+  - seq:
+      - ask
+      - id: watch
+        wait:
+          probe: 'check'
+          poll: 60
+          seconds: 600
+          wake:
+            from: [landing-owner]
+            types: [say, ask]
+            signals: [rebase, decline]
+        on:
+          woken: [done]
+          timeout: []
+"""
+
+
+def _entered(tmp_path, name: str) -> tuple[dict, RunStore]:
+    """``TASK_THEN_WAKE`` started with ``s29`` the landing owner, before the
+    ``ask`` task is reported -- the same starting point on both paths; each
+    path then enters the wait itself."""
+    kw = {"cwd": str(tmp_path / name), "scope": "w"}
+    runtime.start(_compile(TASK_THEN_WAKE), caps={}, now=T0, **kw)
+    store = RunStore(**kw)
+    with store.lock():                          # the last routed landing request
+        state = store.load_state()
+        state["landing_request"] = {"owner": "s29", "tip": "abc"}
+        store.commit(state, [])
+    return kw, store
+
+
+@pytest.mark.parametrize("msg, wakes, signal", BOUNDARY_MESSAGES)
+def test_the_entry_lookup_accepts_what_a_delivery_accepts(
+        tmp_path, monkeypatch, msg, wakes, signal):
+    """The entry lookup and a delivery go through ``wake_matches``, so a change
+    to that predicate moves both (s7435 on claunch-az237.27).
+
+    The predicate is three arms in an OR: the type, the typed signal, and the
+    sender. az237.27 narrowed the signal arm to senders the wait names; this
+    test pins that narrowing on both paths, and the recording of
+    ``woken.signal`` with it -- a type match from outside ``from`` wakes the
+    wait without a signal, and the entry lookup has to say so too
+    (claunch-gbja0).
+    """
+    entry_kw, store = _entered(tmp_path, "entry")
+    history = _recorder([dict(msg, ts=FUTURE)])
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", history)
+    runtime.report("ask", "ok", {}, now=T0 + 1, **entry_kw)   # wait is entered
+    entry_events = [e for e in store.journal() if e.get("event") == "wait_woken"]
+
+    monkeypatch.setattr(runtime, "WAKE_HISTORY_FN", None)  # no lookup on this path
+    delivery_kw, delivery_store = _entered(tmp_path, "delivery")
+    runtime.report("ask", "ok", {}, now=T0 + 1, **delivery_kw)  # wait is entered
+    delivered = bool(runtime.mesh_wake([msg], T0 + 30, **delivery_kw))
+    delivery_events = [e for e in delivery_store.journal()
+                       if e.get("event") == "wait_woken"]
+
+    assert bool(entry_events) == delivered == wakes
+    assert bool(entry_events) == bool(delivery_events)
+    if wakes:
+        assert entry_events[0].get("signal") == signal
+        assert delivery_events[0].get("signal") == signal
 
 
 # --------------------------------------------------------------------------- #

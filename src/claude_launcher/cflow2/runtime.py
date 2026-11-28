@@ -982,6 +982,8 @@ def _en_wait(r: Run, iid: str, node: ir.Node) -> None:
     r.emit("waiting", node=node.id, instance=iid, kind="wait",
            describe=node.get("describe"), probe=node.get("probe"),
            seconds=node.get("seconds"), **extra)
+    if node.get("wake"):
+        _wake_on_entry(r, iid, node)
 
 
 def _pause_flag(r: Run, iid: str, node: ir.Node, text: str) -> bool:
@@ -7867,6 +7869,89 @@ def _wake_signal_accepted(msg: Dict[str, Any], wake: Dict[str, Any],
         return signal
     sender = str(msg.get("from") or "").strip()
     return signal if sender and sender in senders else None
+
+
+#: ``(session, since) -> [message dicts]`` -- the messages typed into
+#: ``session`` at or after ``since`` (an ISO timestamp from
+#: :func:`..store.utcnow`), oldest first, read from the mesh's record;
+#: ``None`` when nothing can read it (a run driven from the CLI, a test that
+#: installs no record), and a wait entered then looks nothing up. The daemon
+#: wires it to ``MeshManager.wake_history`` at start-up, the way
+#: :data:`WITHDRAW_FN` is the door for notices. Added for claunch-gbja0.
+WAKE_HISTORY_FN: Optional[Callable[..., Any]] = None
+
+#: How far back :func:`_wake_on_entry` may look: its window is the run's own
+#: last change, and this caps it so a run that idled for a day does not wake
+#: on yesterday's notices the agent has long since read.
+WAKE_ENTRY_MAX_AGE = 3600.0
+
+
+def _wake_on_entry(r: Run, iid: str, node: ir.Node) -> None:
+    """A wait entered *after* its answer arrived still wakes on it
+    (claunch-gbja0).
+
+    A ``wait.wake`` wait is woken by a message typed into the driver while the
+    instance is awaiting (:func:`mesh_wake`). A message that arrives while the
+    run is still finishing the step that asks for the answer is delivered
+    before the wait exists, and that delivery had nobody to wake: the run then
+    waited out every window and stood on its loop limit (six runs on
+    2026-11-27, claunch-mwr5d). The rejected alternative was to keep unmatched
+    deliveries as pending wakes in the run state; this looks the answer up in
+    the message record at entry instead, and applies the same
+    :func:`wake_matches` the delivery path applies.
+
+    The window opens at the run's last change (``state["updated"]``, still the
+    previous commit's stamp while this entry is being written): that is the
+    moment the run last did anything, so a message that arrived after it
+    arrived while the current step was running and the agent has not been
+    given a step since. Two consequences worth knowing:
+
+    * A commit made *while the agent works* (a deadline, a queued trigger,
+      an acceptance recheck) moves the window forward, so a message that
+      arrived before that commit is out of it. The window is therefore the
+      run's last change, not the request that caused the wait, and a run can
+      miss a message in that gap -- narrower than the bug it fixes, not gone.
+    * A wait entered again (a window that timed out, the agent answering
+      "wait") has committed since the message it last consumed, so the same
+      message does not wake it twice.
+
+    Nothing is stored: the lookup reads the record each time, and the only
+    thing written is the frame's ``woken`` -- the same one a delivery writes,
+    signal included: a wait that declares ``from`` records ``woken.signal``
+    only from a sender it names, by :func:`_wake_signal_accepted`, exactly as
+    :func:`mesh_wake` does (claunch-az237.27). A ``types`` match from a
+    stranger therefore reaches this path without a signal, as it does on
+    delivery.
+    """
+    fn = WAKE_HISTORY_FN
+    if fn is None:
+        return
+    session = driver_of(r.state) or store_mod.session_of(r.store.scope)
+    since = str(r.state.get("updated") or r.state.get("started") or "")
+    if not session or not since:
+        return
+    started = _ts_epoch(since)
+    if started is not None and r.now - started > WAKE_ENTRY_MAX_AGE:
+        since = store_mod.utcnow()  # nothing before the cap is looked at
+    try:
+        msgs = fn(session, since)
+    except Exception as exc:  # noqa: BLE001 - a lookup, never the run's outcome
+        r.emit("wait_wake_lookup_failed", node=node.id, instance=iid, error=str(exc))
+        return
+    hit = next((m for m in msgs or [] if wake_matches(r, node, m)), None)
+    if hit is None:
+        return
+    woken = {"id": hit.get("id"), "from": hit.get("from"),
+             "type": hit.get("type"), "at": store_mod.utcnow()}
+    wake = node.get("wake") or {}
+    signal = _wake_signal_accepted(
+        hit, wake, _wake_senders(r, node) if wake.get("from") else [])
+    if signal:
+        woken["signal"] = signal
+    frame = r.inst[iid]["frame"]
+    frame["woken"] = woken
+    frame["last_poll"] = None  # measure on the next pass
+    r.emit("wait_woken", node=node.id, instance=iid, why="entry", **woken)
 
 
 def mesh_wake(msgs: List[Dict[str, Any]], now: Optional[float] = None, *,
