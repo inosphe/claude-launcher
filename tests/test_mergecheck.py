@@ -147,6 +147,15 @@ def repo(tmp_path_factory):
         {"a.py": "def one():\n    return 1\n",
          "b.py": "def two():\n    return 2\n\n\ndef three():\n    return two()\n"},
     )
+    # 4b. ...including a second definition the side never touched: the diff
+    #     reports the removal and says nothing about the survivor.
+    _scenario(
+        path, "untoucheddef",
+        {Q: HELPER + "async def _wait_idle(session):\n    return None\n\n\n" + TEST_ONE},
+        {Q: "async def _wait_idle(session):\n    return None\n\n\n" + TEST_ONE},
+        {Q: HELPER + "async def _wait_idle(session):\n    return None\n\n\n" + TEST_ONE
+            + CALLER},
+    )
     # 8. The dashboard's app.js is one script, so the same rule applies to it.
     _scenario(
         path, "js",
@@ -212,6 +221,19 @@ def test_a_same_named_helper_elsewhere_does_not_clear_it(repo):
 
 def test_a_second_definition_in_the_same_file_clears_it(repo):
     assert _symbols(repo, "samefile") == []
+
+
+def test_a_definition_the_side_did_not_touch_carries_it(repo):
+    """The survivor is invisible to ``read_side``, so the file is read.
+
+    The diff shows one ``_wait_idle`` removed and nothing added, which is how
+    a deletion looks; that the file still defines the name is only visible in
+    the deleter's own copy. ``read_side`` subtracts definitions the side
+    *added*, so a definition that was already there before the diff reaches
+    ``check_pair`` as a deletion -- and without the re-check of the merged
+    file's namesake, this is reported as the accident when it is not one.
+    """
+    assert _symbols(repo, "untoucheddef") == []
 
 
 def test_a_moved_definition_is_not_a_loss(repo):
