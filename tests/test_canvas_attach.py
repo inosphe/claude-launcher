@@ -36,6 +36,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from claude_launcher import store
 from claude_launcher.daemon import channel
+from claude_launcher.daemon import session as session_mod
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import SessionManager
@@ -343,14 +344,21 @@ def test_a_visit_is_stamped_when_the_tile_takes_focus_not_when_it_attaches(
     asyncio.run(run())
 
 
-def test_a_plain_attach_still_stamps_on_both_edges(home, tmp_path):
+def test_a_plain_attach_still_stamps_on_both_edges(home, tmp_path, monkeypatch):
     """The control for the test above: nothing changed for the terminal.
 
     ``claunch attach`` and the session screen's own socket send no options,
     so they must keep the behaviour they had -- a visit on the way in, and
     another on the way out.
+
+    The stamps come from a clock the test sets (claunch-gkdp7): the session
+    stamps with the wall clock cut to seconds, and this host's
+    ``time.time()`` steps back 0.55-0.61 s about every 32 s, so the stamp on
+    the way out could read a second before the one on the way in.
     """
     _harness()
+    wall = ["2026-11-27T05:00:00+00:00"]
+    monkeypatch.setattr(session_mod, "_utcnow", lambda: wall[0])
 
     async def run():
         mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
@@ -362,15 +370,16 @@ def test_a_plain_attach_still_stamps_on_both_edges(home, tmp_path):
             await _until(ws, "init")
             assert session.last_visited_at is not None, (
                 "a plain attach no longer records a visit on the way in")
-            opened = session.last_visited_at
+            assert session.last_visited_at == "2026-11-27T05:00:00+00:00"
+            wall[0] = "2026-11-27T05:00:07+00:00"
             await ws.close()
             for _ in range(100):
                 if session.viewers() == 0:
                     break
                 await asyncio.sleep(0.05)
             await asyncio.sleep(0.1)
-            assert session.last_visited_at >= opened
-            assert session.last_visited_at is not None
+            assert session.last_visited_at == "2026-11-27T05:00:07+00:00", (
+                "a plain attach no longer records a visit on the way out")
             await mgr.shutdown_all()
         finally:
             await client.close()

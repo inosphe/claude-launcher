@@ -20,6 +20,8 @@ from types import SimpleNamespace
 
 import pytest
 
+import _wallclock
+
 from claude_launcher import lineage, profile, store
 from claude_launcher.daemon import fault_pause, key_switch, pty_backend
 from claude_launcher.daemon import session_timers as st
@@ -240,7 +242,10 @@ def test_a_respawn_stamps_resumed_at(py_harness):
                      "paused_at": "2026-11-04T08:40:00+00:00"})
         before = fault_pause.time.time()
         revived = await mgr.respawn_async("old")
-        assert revived.resumed_at is not None and revived.resumed_at >= before
+        # The stamp is the manager's ``time.time()``; it may read up to one
+        # host step back earlier than ``before`` (claunch-gkdp7).
+        assert revived.resumed_at is not None
+        assert revived.resumed_at >= before - _wallclock.BACKSTEP_S
         assert fault_pause.in_grace(revived, 30)
         revived.pty.terminate()
         await asyncio.sleep(0.05)

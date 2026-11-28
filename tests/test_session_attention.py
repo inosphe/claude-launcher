@@ -31,10 +31,10 @@ import asyncio
 import json
 import sys
 import time
-from datetime import datetime, timezone
 
 from claude_launcher import lineage, profile, store
 from claude_launcher.daemon import db, paths
+from claude_launcher.daemon import session as session_mod
 from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.session import DeadSession
@@ -73,34 +73,6 @@ async def _wait_screen(session, needle: str, timeout: float = 15.0) -> None:
             return
         await asyncio.sleep(0.05)
     raise AssertionError(f"{needle!r} never appeared on screen")
-
-
-def _wall_seconds() -> str:
-    """The wall clock, cut the way ``last_visited_at`` cuts it."""
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-async def _cross_a_second(stamp: str, timeout: float = 20.0) -> None:
-    """Wait until the wall clock reads a second later than ``stamp``.
-
-    The stamp is truncated to seconds, so "later" means a later second.
-    Sleeping for a second and a bit assumes the monotonic and the wall clock
-    advance together; on a loaded host they can drift apart and both stamps
-    then land inside one second (seen under ``-n 4``). The clock the
-    assertion is about is the wall clock, so wait on that clock, bounded.
-
-    "Later", not "different": the wall clock can also step back. Sweep job
-    8e23fbf3 stamped ``23:59:00`` on open and ``23:58:59`` on close, after a
-    wait that only asked for a different second (claunch-i5bqz.11.1; why the
-    clock stepped back is unknown). ISO stamps of one zone and precision
-    order as strings, so ``<=`` is the comparison the assertion makes.
-    """
-    deadline = time.monotonic() + timeout
-    while (now := _wall_seconds()) <= stamp:
-        assert time.monotonic() < deadline, (
-            f"the wall clock stayed at or before {stamp} for {timeout}s (now {now})"
-        )
-        await asyncio.sleep(0.02)
 
 
 # --------------------------------------------------------------------------- #
@@ -179,14 +151,22 @@ def test_send_keys_is_not_me_typing(home, tmp_path):
 # --------------------------------------------------------------------------- #
 # visited: both edges of the socket, and "right now" while it is open
 # --------------------------------------------------------------------------- #
-def test_visit_is_stamped_on_open_and_again_on_close(home, tmp_path):
+def test_visit_is_stamped_on_open_and_again_on_close(home, tmp_path, monkeypatch):
     """A tab open all afternoon was visited when it closed, not when it opened.
 
     Both edges, because either alone lies in one direction: only-on-open ages
     a session somebody is reading right now, and only-on-close says a session
     being watched has never been visited at all.
+
+    The two stamps come from a clock the test sets (claunch-gkdp7): waiting
+    on the host's wall clock to cross a second could not order them, because
+    this host's ``time.time()`` steps back 0.55-0.61 s about every 32 s
+    (cause unknown) -- the second stamp then lands in the first one's second,
+    or in the one before it (claunch-7df73).
     """
     _register_py_harness()
+    wall = ["2026-11-27T05:00:00+00:00"]
+    monkeypatch.setattr(session_mod, "_utcnow", lambda: wall[0])
 
     async def run():
         mgr = _manager()
@@ -195,17 +175,17 @@ def test_visit_is_stamped_on_open_and_again_on_close(home, tmp_path):
             q = s.subscribe()
             s.note_visit()
             opened = s.info()
-            assert opened["last_visited_at"] is not None
+            assert opened["last_visited_at"] == "2026-11-27T05:00:00+00:00"
             # ...and while it is open the row is told so directly, because no
             # stamp taken in the past can say "still here".
             assert opened["viewers"] == 1
 
-            await _cross_a_second(opened["last_visited_at"])
+            wall[0] = "2026-11-27T05:00:07+00:00"
             s.unsubscribe(q)
             s.note_visit()
             closed = s.info()
             assert closed["viewers"] == 0
-            assert closed["last_visited_at"] > opened["last_visited_at"]
+            assert closed["last_visited_at"] == "2026-11-27T05:00:07+00:00"
         finally:
             await mgr.shutdown_all()
 

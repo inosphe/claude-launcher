@@ -2,7 +2,7 @@
 import asyncio
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -108,21 +108,42 @@ def test_a_browser_copy_joins_the_history_without_touching_the_host(home):
     asyncio.run(run())
 
 
-def test_the_history_carries_the_daemon_clock(home):
+class _SetDatetime(datetime):
+    """``datetime`` whose ``now()`` is a clock the test sets: one second later
+    on every reading (claunch-gkdp7). The host's ``time.time()`` steps back
+    0.55-0.61 s about every 32 s, so a host reading on either side of a stamp
+    did not bound it."""
+
+    readings: list = []
+
+    @classmethod
+    def now(cls, tz=None):
+        value = datetime(2026, 11, 27, 5, 0, tzinfo=timezone.utc) + timedelta(
+            seconds=len(cls.readings))
+        cls.readings.append(value)
+        return value if tz is not None else value.replace(tzinfo=None)
+
+
+def test_the_history_carries_the_daemon_clock(home, monkeypatch):
     # A host-copy watch (claunch-tn5ba) ages ``copied_at`` against ``now``,
     # the daemon's clock in the same response, so the browser's clock and its
     # skew play no part.
+    monkeypatch.setattr(_SetDatetime, "readings", [])
+    monkeypatch.setattr(clipboard, "datetime", _SetDatetime)
+
     async def run():
         mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
         app = build_app(mgr, "secret", started_at=time.monotonic())
         app["clipboard"].reader = lambda: "copied"
-        before = datetime.now(timezone.utc)  # the app's own sampler starts with the server
+        before = _SetDatetime.now(timezone.utc)  # the app's own sampler starts with the server
         async with TestClient(TestServer(app)) as client:
             headers = {"Authorization": "Bearer secret"}
             doc = await (await client.get("/api/clipboard", headers=headers)).json()
             now = datetime.fromisoformat(doc["now"])
             copied_at = datetime.fromisoformat(doc["items"][0]["copied_at"])
-            assert before <= copied_at <= now <= datetime.now(timezone.utc)
+            assert before < copied_at < now <= _SetDatetime.readings[-1]
+            # both stamps are readings of the clock the module was given
+            assert {copied_at, now} <= set(_SetDatetime.readings)
             assert doc["epoch"] == app["clipboard"].epoch
         await mgr.shutdown_all()
     asyncio.run(run())

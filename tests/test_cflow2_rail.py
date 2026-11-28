@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from claude_launcher.cflow2 import executors, layers, runtime
+from claude_launcher.cflow2 import store as cflow2_store
 from claude_launcher.daemon import api as api_mod, cflow2_approve, cflow2_web, gate_registry
 from claude_launcher.daemon.manager import SessionManager
 
@@ -413,6 +414,17 @@ def test_rail_entry_carries_the_run_clocks(proj, monkeypatch):
     ``select`` both take ``now``.
     """
     cwd = str(proj)
+    # ``updated`` is the store's own stamp (``store.utcnow``, wall clock cut to
+    # seconds), so it is set here as well: one second per reading. A host
+    # step back of 0.55-0.61 s (claunch-gkdp7) across a second boundary
+    # stamped the second commit a second before the first.
+    readings = []
+
+    def set_utcnow():
+        readings.append(f"2026-11-27T05:00:{len(readings):02d}+00:00")
+        return readings[-1]
+
+    monkeypatch.setattr(cflow2_store, "utcnow", set_utcnow)
     t0 = 1_792_930_095.2870767
     runtime.start(layers.load("pick", cwd), cwd=cwd, scope="s1", caps={}, now=t0)
     r = _rail(cwd, "s1")["s1"]
@@ -437,7 +449,8 @@ def test_rail_entry_carries_the_run_clocks(proj, monkeypatch):
     assert r["entered_at"] > first
     moved = runtime.RunStore(cwd, "s1").load_state()
     assert r["updated"] == moved["updated"]
-    assert r["updated"] >= state["updated"]  # the clock is second-resolution
+    assert r["updated"] > state["updated"]
+    assert {state["updated"], moved["updated"]} <= set(readings)
 
     # A run that cannot be read still answers with the clock keys, as None,
     # so a client never has to tell "absent" from "no clock".
