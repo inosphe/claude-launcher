@@ -916,11 +916,35 @@ def test_integrate_compares_the_train_base_and_tree_before_it_merges():
     assert "머지 직전 대조" in text
     # 1. master must be the train's base before anything merges
     assert "rev-parse master" in text and "base moved" in text
-    # 2. and again before each candidate (the batch may be long)
-    assert "후보마다 머지 직전에 master tip을 다시" in text
     # 3. the merge result tree must be the tree the train measured
     assert "rev-parse master^{tree}" in text
     assert "master는 되돌리지 않는다" in text
+
+
+def test_a_longer_prefix_compares_each_candidate_with_the_previous_rows_tree():
+    # claunch-ary2g.1.3.1: the first cut compared every candidate's master with
+    # the train's base, so merging the first candidate moved master and every
+    # later candidate was deferred -- a prefix of N merged one per train.
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    text = _flat(by_label["integrate"].get("prompt"))
+    assert "k번째(k>1) 후보 직전" in text
+    assert "**k-1번째 행의 `tree`**" in text
+    assert "`refs/claunch/train/<base>/<k-1>`" in text
+    # the base is the standard for the first candidate only, and the text says
+    # why re-using it for the rest is wrong
+    assert "master를 트레인 `base`와 다시 비교하지 않는다" in text
+    assert "접두가 2 이상인" in text and "한 번에 하나씩만 머지된다" in text
+
+
+def test_the_tree_mismatch_branch_names_the_skipped_row_case():
+    # the same comparison also trips when the leader skips one prefix row in
+    # landing review and merges from a later one -- the stop is before that row
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    text = _flat(by_label["integrate"].get("prompt"))
+    assert "건너뛰고 뒤 행부터 머지해도 같다" in text
+    assert "멈출 자리는 건너뛴 행 **앞**" in text
+    # comparison 2 is what reveals it
+    assert "대조 2가 그 행의 누적 tree와 어긋나는" in text
 
 
 def test_the_train_model_leaves_no_forward_reference_to_a_per_candidate_measure():
