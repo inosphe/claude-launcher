@@ -1438,10 +1438,22 @@ def test_user_questions_call_ask_user_with_fixed_choices_and_reasons():
     chart = _chart()
     labelled = {n.label: n for n in chart.nodes.values() if n.label}
     for label, choices in USER_QUESTIONS.items():
-        cases, w = _asked(chart, labelled[label])
-        assert cases == choices, label
-        assert w["choices"] == {"lit": choices}, label
-        assert w["require_reason"] == {"lit": True}, label
+        if label == "end-decision":
+            # claunch-vd7ai: the answer's branches stand outside the 300 s
+            # window, so this ask carries no `cases` of its own. Its choices
+            # stay fixed in `with.choices`, and the branches are the case keys
+            # of the `end-route` call that reads the bound answer.
+            ask = chart.nodes["settle/end-decision"]
+            assert ask.type == "scope" and ask.get("proc") == "ask-user", label
+            w = ask.get("with_")
+            assert w["choices"] == {"lit": choices}, label
+            assert w["require_reason"] == {"lit": True}, label
+            assert chart.nodes["settle/end-route"].get("cases") == [*choices, "timeout"], label
+        else:
+            cases, w = _asked(chart, labelled[label])
+            assert cases == choices, label
+            assert w["choices"] == {"lit": choices}, label
+            assert w["require_reason"] == {"lit": True}, label
         if label in PARENT_QUESTIONS:
             # the two end-of-round questions are also the parent session's
             # (claunch-rbn72): a person who walked away does not hold the
@@ -3287,7 +3299,7 @@ def test_the_end_question_can_be_posed(tmp_path, monkeypatch):
     doc = _safe_yaml(V2)
     decision = _find_id(doc["procedures"], "end-watch")
     flow = {"cflow": 2, "name": "end-flow", "include": ["ask-common", "self-improve-common"],
-            "nodes": _end_stubs(), "body": [decision]}
+            "nodes": _end_stubs(), "procedures": _end_procedures(), "body": [decision]}
     from claude_launcher.cflow2 import frontend
     chart = frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
                                   resolve_include=layers.resolver(str(tmp_path)))
@@ -3663,7 +3675,8 @@ def test_self_improve_reviews_aligns_registers_and_asks_again(tmp_path, monkeypa
     doc = _safe_yaml(V2)
     flow = {"cflow": 2, "name": "self-improve-flow",
             "include": ["ask-common", "self-improve-common"],
-            "nodes": _end_stubs(), "body": [_find_id(doc["procedures"], "end-watch")]}
+            "nodes": _end_stubs(), "procedures": _end_procedures(),
+            "body": [_find_id(doc["procedures"], "end-watch")]}
     chart = frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
                                   resolve_include=layers.resolver(str(tmp_path)))
     kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
@@ -3707,12 +3720,23 @@ def test_self_improve_reviews_aligns_registers_and_asks_again(tmp_path, monkeypa
     assert st["status"] == "done"
 
 
+def _end_procedures():
+    """The procedures the end-watch subtree calls that the canon defines.
+
+    ``end-timeout`` is not in a library include: it is the value the 300 s
+    window leaves when it closes unanswered (claunch-vd7ai), so the synthetic
+    flows that compile ``end-watch`` alone carry the canon's own definition."""
+    doc = _safe_yaml(V2)["procedures"]
+    return {"end-timeout": doc["end-timeout"], "end-route": doc["end-route"]}
+
+
 def _end_flow(tmp_path):
     """The end-watch loop compiled alone, with the end nodes stubbed."""
     from claude_launcher.cflow2 import frontend
     doc = _safe_yaml(V2)
     flow = {"cflow": 2, "name": "end-flow", "include": ["ask-common", "self-improve-common"],
-            "nodes": _end_stubs(), "body": [_find_id(doc["procedures"], "end-watch")]}
+            "nodes": _end_stubs(), "procedures": _end_procedures(),
+            "body": [_find_id(doc["procedures"], "end-watch")]}
     return frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
                                  resolve_include=layers.resolver(str(tmp_path)))
 
@@ -3761,6 +3785,123 @@ def test_the_end_question_times_out_into_auto_release_then_the_release_gate(
     # claunch-q4cqy.6: the cleanup already ran and the notice already went out
     # before the gate, so end here runs no node -- the run just finishes.
     assert _end_labels(st) == [] and st["status"] == "done", _end_labels(st)
+
+
+def test_an_answer_survives_the_window_closing_during_the_cleanup(
+        tmp_path, monkeypatch):
+    """claunch-vd7ai: the 300 s window wraps the question, not the branch its
+    answer chose. s7458-d's run answered ``end`` with the cleanup already
+    started; the cleanup took 4m24s, the window closed on it, the branch was
+    cancelled and release-decision asked the same question again (journal
+    441·442·448). The routing stands outside the window now, so the answer
+    finishes the run however long the cleanup takes."""
+    from claude_launcher.cflow2 import runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    chart = _end_flow(tmp_path)
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    st = runtime.start(chart, caps={}, **kw)
+    st = _pose(st, _brief("end", "hold", "new-task", "self-improve", "auto-release"), **kw)
+    assert st["status"] == "waiting_approval"
+    # answered with two seconds of the window left
+    runtime.approve(None, decision="end", reason="r",
+                    cwd=kw["cwd"], scope=kw["scope"], now=298.0)
+    st = runtime.status(cwd=kw["cwd"], scope=kw["scope"], now=299.0)
+    assert _end_labels(st) == ["auto-release"], _end_labels(st)
+    # the window closes here; the cleanup is still the running node
+    st = runtime.status(cwd=kw["cwd"], scope=kw["scope"], now=700.0)
+    assert _end_labels(st) == ["auto-release"], _end_labels(st)
+    iid = st["tasks"][0]["instance"]
+    st = runtime.report(iid, "ok", {}, cwd=kw["cwd"], scope=kw["scope"], now=710.0)
+    assert st["status"] == "done"
+    assert _end_labels(st) == []
+    state = runtime.RunStore(kw["cwd"], kw["scope"]).load_state()
+    assert [a for a in state["asks"].values() if a["status"] == "open"] == []
+
+
+def test_a_late_hold_answer_still_holds_the_session(tmp_path, monkeypatch):
+    """claunch-vd7ai: ``hold`` is the answer the old window dropped most
+    visibly -- the branch was cancelled, the session was never held, and the
+    same question stood again. Answered just inside the window, it now runs
+    the cleanup and end-hold whatever the cleanup's duration."""
+    from claude_launcher.cflow2 import runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    chart = _end_flow(tmp_path)
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    st = runtime.start(chart, caps={}, **kw)
+    st = _pose(st, _brief("end", "hold", "new-task", "self-improve", "auto-release"), **kw)
+    runtime.approve(None, decision="hold", reason="r",
+                    cwd=kw["cwd"], scope=kw["scope"], now=295.0)
+    st = runtime.status(cwd=kw["cwd"], scope=kw["scope"], now=900.0)
+    assert _end_labels(st) == ["auto-release"], _end_labels(st)
+    st = runtime.report(st["tasks"][0]["instance"], "ok", {},
+                        cwd=kw["cwd"], scope=kw["scope"], now=910.0)
+    assert _end_labels(st) == ["end-hold"], _end_labels(st)
+
+
+def test_a_second_rounds_timeout_does_not_read_the_first_rounds_answer(
+        tmp_path, monkeypatch):
+    """claunch-vd7ai: a ``bind`` is not cleared at the loop boundary
+    (cflow2/runtime.py), so routing that read the bound answer would take a
+    self-improve pass's next silence as that same answer and run self-improve
+    again. The window's timeout path binds its own value, so the second
+    round's silence routes to the cleanup."""
+    from claude_launcher.cflow2 import runtime
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    chart = _end_flow(tmp_path)
+    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
+    sc = "m"
+
+    def labels(st):
+        return _end_labels(st)
+
+    def report(st, label, value=None, now=1.0):
+        iid = next(t["instance"] for t in st["tasks"]
+                   if t["label"].rsplit("/", 1)[-1] == label)
+        return runtime.report(iid, "ok", SI_VALUES.get(label, value), cwd=kw["cwd"],
+                              scope=sc, now=now)
+
+    def answer(st, decision, now):
+        runtime.approve(None, decision=decision, reason="r", cwd=kw["cwd"], scope=sc, now=now)
+        return runtime.status(cwd=kw["cwd"], scope=sc, now=now)
+
+    end_q = _brief("end", "hold", "new-task", "self-improve", "auto-release")
+    align_q = _brief("register", "revise", "drop")
+    st = runtime.start(chart, caps={}, **kw)
+    st = _pose(st, end_q, cwd=kw["cwd"], scope=sc, now=1.0)
+    st = answer(st, "self-improve", 10.0)
+    assert labels(st) == ["self-improve-review"], labels(st)
+    st = report(st, "self-improve-review", now=20.0)
+    st = report(st, "self-improve-discuss", now=30.0)
+    st = _pose(st, align_q, cwd=kw["cwd"], scope=sc, now=40.0)
+    st = answer(st, "drop", 50.0)
+    # the question is asked again, and this time nobody answers
+    assert labels(st) == ["ask-frame"], labels(st)
+    st = runtime.status(cwd=kw["cwd"], scope=sc, now=400.0)
+    assert labels(st) == ["auto-release"], labels(st)
+
+
+def test_the_end_window_wraps_the_question_and_the_routing_stands_outside_it():
+    """claunch-vd7ai: the canon's shape, in words and in the IR -- the ask is
+    the window's only body, the timeout path binds a value of its own, and the
+    routing node that reads the answer sits after the window."""
+    doc = _safe_yaml(V2)
+    ask = _find_id(doc["procedures"], "end-decision")
+    assert "cases" not in ask
+    assert ask["with"]["choices"] == ["end", "hold", "new-task", "self-improve",
+                                      "auto-release"]
+    router = _find_id(doc["procedures"], "end-route")
+    assert list(router["cases"]) == [*ask["with"]["choices"], "timeout"]
+    timeout = doc["procedures"]["end-timeout"]
+    assert timeout["body"] == [{"return": "ok", "value": {"decision": "timeout"}}]
+
+    chart = _chart()
+    body = chart.nodes["settle/end-watch.do"]
+    labels = [chart.nodes[c].label for c in body.props["children"]]
+    assert labels == ["end-deadline", "end-route", "release-watch"]
+    assert [chart.nodes[c].label for c in chart.nodes["settle/end-deadline.do"].props["children"]] \
+        == ["end-decision"]
+    assert [chart.nodes[c].label for c in chart.nodes["settle/end-deadline.else"].props["children"]] \
+        == ["end-timeout"]
 
 
 def test_end_at_the_first_gate_cleans_up_then_finishes_the_run(
@@ -3813,10 +3954,11 @@ def test_the_notice_runs_before_the_end_gate():
     assert try_task(children[3]) == "end-notice"
     gate = next(c for c in children if chart.nodes[c].label == "end-watch")
     assert children.index(children[3]) < children.index(gate)
-    # the notice is not a member of either gate's cases any more, and each
-    # gate's end does its own part: the first cleans up, the second is a bare
-    # break (the cleanup already ran before it).
-    first_end = chart.nodes["settle/end-decision.cases.case.end"]
+    # the notice is not a member of either gate's routing any more, and each
+    # gate's end does its own part: the first gate's answer is routed outside
+    # its window (claunch-vd7ai) and cleans up, the second is a bare break
+    # (the cleanup already ran before it).
+    first_end = chart.nodes["settle/end-route.cases.case.end"]
     assert [chart.nodes[c].label for c in first_end.props["children"]][0] == "auto-release"
     second_end = chart.nodes["settle/release-decision.cases.case.end"]
     assert len(second_end.props["children"]) == 1

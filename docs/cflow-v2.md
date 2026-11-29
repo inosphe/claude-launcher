@@ -2940,8 +2940,14 @@ yaml 산문에 적은 「부모가 `flow_select`로 고른다」는 ask에 `choo
   이 거절은 `_mutate`가 저장을 마친 뒤에 던진다(안에서 던지면 저널 항목이 함께
   롤백되어 거절 기록이 사라진다).
 - **기한**: `approve`는 기한을 스스로 두지 않는다. 바깥 `timeout` 노드
-  (`end-deadline`, 300초)가 창을 닫는 자리이고, 그 뒤에는 지금까지대로 `else` 갈래가
-  돈다. 질문이 `otherwise: self`로 내려온 경우의 `flow_approve`는 지금과 같다.
+  (`end-deadline`, 300초)가 **질문의** 창을 닫는 자리다. 창이 닫히면 `else` 갈래가
+  `end-timeout`으로 「답 없음」을 값으로 묶고, 답에 따른 분기는 창 밖의 `end-route`
+  호출이 그 값을 읽어 `cases`로 한다(claunch-vd7ai) — 손으로 쓴 cond는 쓰지 않는다
+  (claunch-yq80p.11). `cases`는 call에만 붙으므로 그 호출은 넘겨받은 decision을
+  그대로 돌려주는 프로시저를 부른다. 분기를 창 안에 두면 답이 고른 정리 작업의
+  시간까지 기한에 들어가, 답이 와도 창이 그 가지를 취소하고 같은 질문이 다시 섰다
+  — s7458-d의 런에서 정리가 4분 24초 걸려 `end` 답이 무효가 된 자리다. 질문이
+  `otherwise: self`로 내려온 경우의 `flow_approve`는 지금과 같다.
 - **사람의 카드는 유지된다**: 부모가 쥔 ask(`resolution: asked`)도
   `daemon/cflow2_web.py`의 `owed`(`_owed_by_person`)와 `answers`(`_rail_answers`)에
   실린다. 그 항목은 `held_by_parent: true`를 싣고, 부모가 답하면 사라진다. 이

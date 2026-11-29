@@ -24,7 +24,11 @@ from __future__ import annotations
 
 from claude_launcher.cflow2 import layers, runtime
 
-END_SITES = ("settle/end-decision.call", "settle/release-decision.call")
+#: The end questions' ask scopes. ``end-decision`` carries no ``cases`` of
+#: its own since claunch-vd7ai (the answer is routed outside the 300 s
+#: window), so its scope is the call node itself; ``release-decision`` is
+#: still a cases seq and its scope sits one level in.
+END_SITES = ("settle/end-decision", "settle/release-decision.call")
 # PR #950 (claunch-umf88.1) added a third question at the same place in the round:
 # the plan gate asks pause/skip/reject with a five-minute deadline (one window
 # since claunch-kjh99.2; it used to wait 60 seconds first).
@@ -146,7 +150,9 @@ def test_ask_pose_renders_the_instruction_and_nothing_when_unset():
     for n in poses:
         assert "${params.nudge}" in (n.get("prompt") or "")
 
-    template = next(n for n in poses if n.id.endswith("end-decision.call/ask-pose")).get("prompt")
+    template = next(n for n in poses
+                    if n.id in ("settle/end-decision/ask-pose",
+                                "settle/end-decision.call/ask-pose")).get("prompt")
     silent = runtime.render(template, {"params": {"nudge": ""}})
     assert "flow_nudge" not in silent
     told = runtime.render(template, {"params": {"nudge": "call flow_nudge(message) once"}})
