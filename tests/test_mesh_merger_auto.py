@@ -94,7 +94,7 @@ def test_the_clock_grants_merger_to_a_session_driving_a_landing_queue(
     _register_py_harness()
     queue_cwd = str(tmp_path / "repo")
 
-    def fake_holders(manager, cwds):
+    def fake_holders(manager, cwds, **kwargs):
         def holders(session, repo):
             if session == "s2":
                 return [landing_route.Holder(queue_cwd, "stack", False)]

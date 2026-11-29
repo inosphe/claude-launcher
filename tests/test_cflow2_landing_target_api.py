@@ -45,7 +45,7 @@ def _patch_holders(monkeypatch, holder_owner="p1"):
     """A ``landing_holders`` that gives ``holder_owner`` a v2 landing run."""
     from claude_launcher.daemon import cflow2_triggers
 
-    def fake(manager, cwds):
+    def fake(manager, cwds, **kwargs):  # api passes the probe's scan cache
         def holders(session, repo):
             if session == holder_owner:
                 return [landing_route.Holder("/repo", "main", True, "v2")]
@@ -280,7 +280,7 @@ def test_the_widened_walk_names_the_mesh_it_found_the_leader_in(home, monkeypatc
 
     from claude_launcher.daemon import cflow2_triggers
 
-    def fake_landing_holders(manager, cwds):
+    def fake_landing_holders(manager, cwds, **kwargs):
         def holders(session, repo):
             return [landing_route.Holder("/claunch", "main", True, "v2")] \
                 if session == "s29" else []
