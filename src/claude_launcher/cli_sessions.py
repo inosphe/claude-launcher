@@ -1423,10 +1423,18 @@ def _cmd_sessions(_args: argparse.Namespace) -> int:
         limit = None if show_all else default_limit
     elif limit == 0:
         limit = None
+    # The name may come as ``--search TEXT`` or as a bare positional
+    # (``claunch sessions s7458-l``). The flag wins when both are given: it is
+    # the one the caller spelled out. Agents asked for one session by name and,
+    # finding no positional, piped the whole roster through grep -- 7.7 s and
+    # 45 MB of output for ten rows (measured 2026-11-30).
+    search = str(
+        getattr(_args, "search", None) or getattr(_args, "name", None) or ""
+    ).strip() or None
     filters = {
         "state": state,
         "mesh": getattr(_args, "mesh", None),
-        "q": getattr(_args, "search", None),
+        "q": search,
         "parent": getattr(_args, "parent", None),
     }
     params = dict(filters, project=project_filter or None, limit=limit,
@@ -1453,12 +1461,27 @@ def _cmd_sessions(_args: argparse.Namespace) -> int:
         else:  # an older daemon answered rows, not a count
             hidden = len([s for s in everywhere.get("sessions", [])
                           if not projects.matches(s.get("project"), project_filter)])
+    # The widening command carries the name search: with a search in force the
+    # hidden rows are the name's matches elsewhere, and "claunch sessions
+    # --project all" would make the caller filter again.
     footer = projects.scope_footer(
-        scope, hidden=hidden, noun="session", command="claunch sessions",
+        scope, hidden=hidden, noun="session",
+        command=f"claunch sessions {search}" if search else "claunch sessions",
     )
     archived_hidden = 0 if state in ("all", "archived") else int(counts.get("archived") or 0)
     if not sessions:
-        if project_filter:
+        if search:
+            # Not "no sessions": a name was asked for, and saying nothing
+            # matched is the answer. The project is named when one narrowed
+            # the read, because that is the usual reason a name that exists
+            # elsewhere found nothing.
+            print(
+                f"no session name contains {search!r}"
+                + (f" in project {project_filter!r}" if project_filter else "")
+            )
+            # The scope footer below already says whether the same name was
+            # found in other projects, and it carries the widening command.
+        elif project_filter:
             print(f"no sessions in project {project_filter!r}")
         else:
             print("no sessions; create one with 'claunch new-session --profile <name>'")
@@ -4176,7 +4199,14 @@ def register(sub) -> None:
     p_ls.add_argument("--parent", metavar="SESSION",
                       help="only the sessions this one spawned")
     p_ls.add_argument("--search", "-s", metavar="TEXT",
-                      help="only sessions whose name contains TEXT (any case)")
+                      help="only sessions whose name contains TEXT (any case); "
+                           "a bare NAME argument does the same")
+    p_ls.add_argument(
+        "name", nargs="?",
+        help="only sessions whose name contains NAME -- the same as --search "
+             "TEXT, for the common 'which sessions are this one and its "
+             "children' question ('claunch sessions s7458-l')",
+    )
     p_ls.epilog = (
         "Paging limits: a page is cut by recent activity, so a session that "
         "prints while you page can move to an earlier page (shown twice or "
