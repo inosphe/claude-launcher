@@ -160,11 +160,17 @@ class Clock:
     """The daemon's half: a thread that calls :func:`tick` every ``poll``."""
 
     def __init__(self, threads: Any, *, poll: float = POLL,
-                 clock=time.time, category_of: Any = None) -> None:
+                 clock=time.time, category_of: Any = None,
+                 wrote: Any = None) -> None:
         self._threads = threads
         self._poll = float(poll)
         self._clock = clock
         self._category_of = category_of
+        #: Called after a tick that stamped at least one ask. A tick's writes
+        #: go to the store directly, so the daemon's response cache never sees
+        #: them; this is how the rail learns that a nudge went out
+        #: (claunch-628aj).
+        self._wrote = wrote
         self._task: Optional[asyncio.Task] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -187,8 +193,13 @@ class Clock:
     async def _run(self) -> None:
         while True:
             try:
-                await asyncio.to_thread(tick, self._threads, now=self._clock(),
-                                        category_of=self._category_of)
+                sent = await asyncio.to_thread(tick, self._threads, now=self._clock(),
+                                               category_of=self._category_of)
+                if sent and self._wrote is not None:
+                    try:
+                        self._wrote()
+                    except Exception:  # noqa: BLE001 -- the nudge is already stored
+                        log.exception("ask nudge: dropping the rail's answer failed")
             except Exception:  # noqa: BLE001 -- the next tick tries again
                 log.exception("ask nudge: the tick failed")
             await asyncio.sleep(self._poll)
@@ -219,7 +230,18 @@ def install(app) -> None:
     (installed by daemon/threads_api.py, which runs before this) and, for
     telling an ended session's ask apart, ``app["manager"]``. The manager is
     optional: without it every due ask is nudged, as before."""
-    clock = Clock(app["threads"], category_of=session_categories(app.get("manager")))
+    reads = app.get("shared_reads")
+
+    def wrote() -> None:
+        # The nudge cards on the thread rail come from the stamps this tick
+        # wrote; those writes never pass through the middleware that tells the
+        # cache about writes, so say it here (claunch-628aj). The same route
+        # template a thread write would carry, so the two cannot drift.
+        if reads is not None:
+            reads.wrote("POST", "/api/threads", 200)
+
+    clock = Clock(app["threads"], category_of=session_categories(app.get("manager")),
+                  wrote=wrote if reads is not None else None)
     app["ask_nudge_clock"] = clock
 
     async def _start(_app) -> None:

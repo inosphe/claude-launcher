@@ -242,7 +242,12 @@ def test_the_daemon_turns_it_on_and_wraps_the_polled_routes(home):
     assert api_mod.h_sessions_list.shared_read == "sessions"
     assert api_mod.h_beads_queues.shared_read == "beads-queues"
     assert api_mod.h_profiles.shared_read == "profiles"
-    assert set(shared_reads.INVALIDATES) == {"sessions", "beads-queues", "profiles"}
+    assert set(shared_reads.INVALIDATES) == {"sessions", "beads-queues", "profiles",
+                                             "threads-rail"}
+    # The rail's handler is a closure of threads_api.install, so its name is
+    # read off the route the app registers rather than off a module attribute
+    # (claunch-628aj).
+    assert shared_reads.PER_NAME_MAX_AGE["threads-rail"] <= shared_reads.DEFAULT_MAX_AGE
 
 
 def test_every_route_a_rule_names_is_a_registered_write(home):
@@ -282,6 +287,19 @@ def test_every_route_a_rule_names_is_a_registered_write(home):
     assert profiles.matches("/api/install/apply")
     assert not profiles.matches("/api/sessions/{name}/keys")
     assert not profiles.matches("/api/batch")
+    # Everything the rail draws is a thread row, a message or a guest
+    # (claunch-628aj) -- opening, writing, inviting, answering a gate.
+    rail = shared_reads.INVALIDATES["threads-rail"]
+    assert rail.matches("/api/threads")
+    assert rail.matches("/api/threads/{id}/messages")
+    assert rail.matches("/api/threads/{id}/asks/{seq}/answer")
+    assert rail.matches("/api/threads/{id}/guests")
+    assert not rail.matches("/api/sessions")
+    assert not rail.matches("/api/batch")
+    # and the route itself is registered through the shared wrapper
+    handlers = {route.resource.canonical: route.handler
+                for route in app.router.routes() if route.resource is not None}
+    assert getattr(handlers["/api/threads/rail"], "shared_read", None) == "threads-rail"
 
 
 def test_shared_session_list_reads_equal_the_direct_get_on_every_path(home):

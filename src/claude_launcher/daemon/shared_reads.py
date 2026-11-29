@@ -80,7 +80,8 @@ HARD_STALE = 300.0
 #: session list's build has been measured at 8.1 s and 21.2 s on the live
 #: daemon (2026-11-29 11:47Z), so its fallback ceiling is the hard ceiling
 #: above rather than the poll's four seconds.
-PER_NAME_MAX_AGE: Dict[str, float] = {"sessions": HARD_STALE}
+PER_NAME_MAX_AGE: Dict[str, float] = {"sessions": HARD_STALE,
+                                      "threads-rail": 1.5}
 
 #: The shortest gap, in seconds, between the starts of two builds of the same
 #: precompute target -- ``max(MIN_GAP, last build seconds + MIN_GAP)``.
@@ -176,6 +177,15 @@ INVALIDATES: Dict[str, Invalidation] = {
     "profiles": Invalidation(
         prefixes=("/api/profiles", "/api/harnesses", "/api/install"),
     ),
+    # The dashboard's thread rail (claunch-628aj). Everything it draws is a
+    # thread row or a message: opening, closing, renaming, tuning or muting a
+    # thread, writing to one, inviting or removing a guest, and answering a
+    # gate posted in one all land on ``/api/threads``. The nudge cards it
+    # carries come from the nudge clock's own writes, which never pass through
+    # this middleware -- :func:`daemon.ask_nudge.install` drops the rail
+    # directly after a tick that stamped something, so a nudge shows on the
+    # next poll instead of at ``max_age``.
+    "threads-rail": Invalidation(prefixes=("/api/threads",)),
 }
 
 

@@ -5,6 +5,7 @@ session when the user writes."""
 import asyncio
 import json
 import re
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from claude_launcher.cflow2 import frontend as cflow_frontend
 from claude_launcher.cflow2 import runtime as cflow_runtime
 from claude_launcher.cflow2 import store as cflow_store
-from claude_launcher.daemon import thread_gates, threads_api
+from claude_launcher.daemon import shared_reads, thread_gates, threads_api
 from claude_launcher.threads import store as S
 
 
@@ -83,10 +84,18 @@ class FakeManager:
         return {"can_spawn": not self.spawn_blocked, "blocked_by": list(self.spawn_blocked)}
 
 
-def run(tmp_path, scenario, names=("s1", "s2"), sessions=None):
+def run(tmp_path, scenario, names=("s1", "s2"), sessions=None, shared=None):
+    """Serve the thread routes over a throwaway store and run ``scenario``.
+
+    ``shared`` puts a :class:`daemon.shared_reads.SharedReads` behind the app,
+    the way the daemon's own ``build_app`` does -- including its middleware, so
+    a write the rules name drops a stored answer (claunch-628aj). Without it
+    the routes run as written, as they do in every test that predates it."""
     mgr = FakeManager(list(sessions) if sessions is not None else [FakeSession(n) for n in names])
-    app = web.Application()
+    app = web.Application(middlewares=[shared_reads.build_middleware()] if shared else [])
     app["manager"] = mgr
+    if shared:
+        app["shared_reads"] = shared
     threads_api.install(app, S.ThreadStore(tmp_path / "threads.sqlite3"))
 
     async def go():
@@ -2287,6 +2296,92 @@ def test_the_cache_does_not_change_what_the_index_answers(tmp_path):
         row = {t["id"]: t for t in cold["threads"]}[tid]
         assert row["open_asks"] == 2 and row["open_ask_id"] == plain["message"]["id"]
     run(tmp_path, scenario)
+
+
+# -- the rail is one stored answer between thread writes (claunch-628aj) ------
+
+def _run_shared(tmp_path):
+    """``run`` with the daemon's real invalidation rules, handing the scenario
+    the store and the cache it also needs."""
+    store = S.ThreadStore(tmp_path / "threads.sqlite3")
+    shared = shared_reads.SharedReads(60.0)     # long: only a write may drop it
+
+    def helper(scenario):
+        async def go():
+            mgr = FakeManager([FakeSession(n) for n in ("s1", "s2")])
+            app = web.Application(middlewares=[shared_reads.build_middleware()])
+            app["manager"] = mgr
+            app["shared_reads"] = shared
+            threads_api.install(app, store)
+            async with TestClient(TestServer(app)) as client:
+                async def req(method, path, body=None, status=200):
+                    resp = await client.request(method, path, json=body)
+                    data = await resp.json()
+                    assert resp.status == status, data
+                    return data
+                await scenario(req, mgr, store, shared)
+        asyncio.run(go())
+
+    return helper
+
+
+def test_the_rail_is_served_from_one_answer_until_a_thread_write(tmp_path):
+    """claunch-628aj: the dashboard polls ``GET /api/threads/rail`` and got the
+    same 1.4 MB rebuilt every time. Two polls now come from one build, and a
+    thread write drops it at once -- so a card is never a poll behind."""
+    @_run_shared(tmp_path)
+    async def scenario(req, mgr, store, shared):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Rail"}))["thread"]["id"]
+        first = await req("GET", "/api/threads/rail")
+        second = await req("GET", "/api/threads/rail")
+        assert first == second
+        assert shared.stats()["routes"]["threads-rail"]["computes"] == 1
+
+        await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "a question"})
+        third = await req("GET", "/api/threads/rail")
+        assert third != first
+        assert shared.stats()["routes"]["threads-rail"]["computes"] == 2
+
+
+def test_a_nudge_drops_the_rail_answer_without_a_thread_write(tmp_path):
+    """The rail's nudge cards come from the nudge clock's own store writes,
+    which never pass through the HTTP middleware; the clock drops the rail
+    itself (claunch-628aj, the reviewer's condition 1)."""
+    from claude_launcher.daemon import ask_nudge
+
+    @_run_shared(tmp_path)
+    async def scenario(req, mgr, store, shared):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Rail"}))["thread"]["id"]
+        asked = await req("POST", f"/api/threads/{tid}/asks",
+                          {"session": "s1", "text": "please answer"})
+        first = await req("GET", "/api/threads/rail")
+        assert "nudges" not in first["sessions"]["s1"]     # nothing sent yet
+        assert shared.stats()["routes"]["threads-rail"]["computes"] == 1
+
+        # the clock's own loop, one tick: the same hook ask_nudge.install
+        # builds, then the rail is asked again
+        clock = ask_nudge.Clock(store, wrote=lambda: shared.wrote("POST", "/api/threads", 200))
+        sent = await asyncio.to_thread(ask_nudge.tick, store, now=time.time() + 31 * 60)
+        assert sent, "the tick stamped nothing; the ask was not due"
+        clock._wrote()
+
+        second = await req("GET", "/api/threads/rail")
+        assert [n["seq"] for n in second["sessions"]["s1"]["nudges"]] == [asked["message"]["seq"]]
+        assert shared.stats()["routes"]["threads-rail"]["computes"] == 2
+
+
+def test_the_rail_answer_is_the_same_with_and_without_the_reuse(tmp_path):
+    """claunch-628aj 완료 기준: every field the dashboard draws compares equal
+    whether the answer came from the store or from the cache."""
+    @_run_shared(tmp_path)
+    async def scenario(req, mgr, store, shared):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Rail"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "hello"})
+        warm_a = await req("GET", "/api/threads/rail")
+        warm_b = await req("GET", "/api/threads/rail")
+        shared.wrote("POST", "/api/threads", 200)          # force the next one to rebuild
+        cold = await req("GET", "/api/threads/rail")
+        assert warm_a == warm_b == cold
 
 
 def test_a_gate_spec_cannot_name_another_sessions_run(tmp_path):
