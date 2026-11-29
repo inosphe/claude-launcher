@@ -986,14 +986,16 @@ DAEMON_DEFAULTS = {
     "merge_train_shadow": True,
     "merge_train_length": 3,
     "merge_train_target": "master",
-    # merge_train_timeout is both the tool's bound and the wait for its window
-    # grant; merge_train_workers is the pytest width the grant asks for.
+    # merge_train_timeout is the tool's bound, merge_train_window_wait the
+    # queue bound for its window grant (kept apart so raising one does not
+    # lengthen the other), and merge_train_workers the grant's pytest width.
     # claunch-1x9bq: a checkout whose measurement runs past the tool's hour is
     # cut with exit 2 and its train restarted, which starves every other
     # repository behind the one-train-at-a-time rule -- these two let an
     # operator raise the bounds without a code change. The defaults are the
     # constants' values.
     "merge_train_timeout": 3600.0,
+    "merge_train_window_wait": 3600.0,
     "merge_train_workers": 1,
     # World-model simulations (sim/store.py, claunch-efnbt): the pi profiles
     # a new simulation's interpreter (B) and judge (C) run on, and the model

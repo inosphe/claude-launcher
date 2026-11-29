@@ -37,6 +37,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import sys
 from pathlib import Path
@@ -50,6 +51,21 @@ log = logging.getLogger("claunch.daemon.merge_train")
 LEADER_WORKFLOW = "improv-leader-v2"
 
 
+def _positive(value: Any, fallback: float) -> float:
+    """``value`` as a positive finite float, or ``fallback``.
+
+    ``float("inf")`` and ``float("nan")`` both parse, and neither is a bound a
+    runner can honour -- ``inf`` never cuts and ``nan`` makes every comparison
+    false. Both answer the fallback (s7431 review)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(number) or number <= 0:
+        return fallback
+    return number
+
+
 def config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     cfg = cfg_store.daemon_config() if cfg is None else cfg
     try:
@@ -61,19 +77,19 @@ def config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     # again -- which starves every other repository behind the one train at a
     # time rule. Both bounds the runner applies are settings so an operator can
     # raise them without a code change; the defaults are the old constants.
-    try:
-        timeout = float(cfg.get("merge_train_timeout", merge_train.TOOL_TIMEOUT))
-    except (TypeError, ValueError):
-        timeout = merge_train.TOOL_TIMEOUT
-    if timeout <= 0:
-        timeout = merge_train.TOOL_TIMEOUT
+    timeout = _positive(cfg.get("merge_train_timeout"), merge_train.TOOL_TIMEOUT)
+    # The window queue is not the measurement: raising the tool's bound must
+    # not also make a stuck train sit twice as long waiting for a grant
+    # (s7431 review). Its default is the bound the tool's own default applied
+    # to both until now, so an unset key keeps today's behaviour.
+    window_wait = _positive(cfg.get("merge_train_window_wait"), merge_train.TOOL_TIMEOUT)
     try:
         workers = max(1, int(cfg.get("merge_train_workers", merge_train.WORKERS)))
     except (TypeError, ValueError):
         workers = merge_train.WORKERS
     return {"enabled": bool(cfg.get("merge_train_shadow", True)), "length": length,
             "target": str(cfg.get("merge_train_target") or "master"),
-            "timeout": timeout, "workers": workers}
+            "timeout": timeout, "window_wait": window_wait, "workers": workers}
 
 
 def collect_requests(manager, mesh=None, *, runs_of=None, common_of=None
@@ -115,7 +131,8 @@ def collect_requests(manager, mesh=None, *, runs_of=None, common_of=None
 
 def runner_argv(database, train_id: str, scratch, python: Optional[str] = None, *,
                 timeout: Optional[float] = None,
-                workers: Optional[int] = None) -> List[str]:
+                workers: Optional[int] = None,
+                window_wait: Optional[float] = None) -> List[str]:
     """The runner runs under the daemon's own interpreter: it is this
     package's code, not the measured checkout's (the tool itself runs in the
     checkout through ``uv run``, with ``PYTHON_GIL`` dropped).
@@ -133,6 +150,8 @@ def runner_argv(database, train_id: str, scratch, python: Optional[str] = None, 
         argv += ["--timeout", str(float(timeout))]
     if workers is not None:
         argv += ["--workers", str(int(workers))]
+    if window_wait is not None:
+        argv += ["--window-wait", str(float(window_wait))]
     return argv
 
 
@@ -306,7 +325,8 @@ class Clock:
         settings = settings or {}
         argv = runner_argv(store.database, train["id"], scratch,
                            timeout=settings.get("timeout"),
-                           workers=settings.get("workers"))
+                           workers=settings.get("workers"),
+                           window_wait=settings.get("window_wait"))
         env = merge_train.tool_env()
         logfile = scratch / f"merge-train-{train['id']}.log"
         try:
