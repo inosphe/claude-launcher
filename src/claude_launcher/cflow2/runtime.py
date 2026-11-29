@@ -10223,6 +10223,14 @@ def _expire_asks(r: Run) -> bool:
         who = [e.get("handle") or e.get("session") for e in rec.get("asked") or []]
         r.emit("ask_timeout", ask=rec["id"], node=rec["node"], instance=rec["instance"],
                group=rec.get("group"), asked=who, timeout=rec.get("timeout"))
+        # Who ran out of time stays on the record (claunch-az237.29): a later
+        # question of the same node in this run skips the group that had it
+        # instead of spending another deadline of the same length on it
+        # (``asks.plan_route``'s ``expired``). Handles, not sessions -- that
+        # is what routing excludes by.
+        rec["expired"] = list(dict.fromkeys(
+            [*(rec.get("expired") or []),
+             *(e.get("handle") for e in rec.get("asked") or [] if e.get("handle"))]))
         # _ask_escalate tells the responders the question moved on
         _ask_escalate(r, rec, f"no answer from {', '.join(map(str, who))} within "
                               f"{float(rec.get('timeout') or 0):g}s")

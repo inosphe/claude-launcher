@@ -522,8 +522,28 @@ def _is_parent(cand: Dict[str, Any]) -> bool:
     return str(cand.get("role") or "").strip().lower() == runtime.PARENT_ROLE
 
 
+def expired_in_run(state: Dict[str, Any], rec: Dict[str, Any]) -> frozenset:
+    """Handles that an earlier question of the same node left unanswered at
+    its deadline, in this run (claunch-az237.29).
+
+    ``runtime._expire_asks`` records them on the ask it timed out
+    (``rec["expired"]``), and closed ask records stay in ``state["asks"]``, so
+    this is the run's own memory of who already cost it a deadline. An ask is
+    never matched against itself: its own earlier timeout is handled inside
+    the ask, by ``rec["passed"]`` moving to the group's next member.
+    """
+    out = set()
+    node = rec.get("node")
+    for other in (state.get("asks") or {}).values():
+        if other.get("id") == rec.get("id") or other.get("node") != node:
+            continue
+        out.update(other.get("expired") or ())
+    return frozenset(out)
+
+
 def plan_route(rec: Dict[str, Any], pool: Any, *, parent: str = "",
-               parent_alive: Optional[bool] = None) -> Dict[str, Any]:
+               parent_alive: Optional[bool] = None,
+               expired: frozenset = frozenset()) -> Dict[str, Any]:
     """Which group of ``rec`` answers, read off one roster (``pool``).
 
     ``parent`` is the driving session's parent (``runtime.driver_parent_of``),
@@ -536,7 +556,12 @@ def plan_route(rec: Dict[str, Any], pool: Any, *, parent: str = "",
     (:func:`_alive`): ``False`` skips the group now instead of asking a
     session that cannot answer and waiting out its deadline, ``True`` or
     ``None`` ask it as before. The roster says nothing about a parent, so only
-    the caller -- the daemon, which holds the sessions -- can tell."""
+    the caller -- the daemon, which holds the sessions -- can tell.
+
+    ``expired`` names the handles :func:`expired_in_run` found: a group that
+    holds one of them is skipped whole, because the run already spent a
+    deadline on it and asking it again spends another (the user decision of
+    claunch-az237.29: the group, not just the handle, is what moves on)."""
     from ..cflow import model as v1
 
     cands = rec.get("from") or []
@@ -577,6 +602,14 @@ def plan_route(rec: Dict[str, Any], pool: Any, *, parent: str = "",
         cand = v1.Candidate(role=c["role"], scope=c.get("scope") or v1.SCOPE_ANY,
                             connect=bool(c.get("connect")))
         one = _asks_one(cand)
+        gone = sorted({m.handle for m in pool.eligible(cand) if m.handle in expired})
+        if gone:
+            plan["skipped"].append({
+                "group": group, "candidate": cand.describe(),
+                "reason": (f"{', '.join(gone)} ran out its deadline earlier in this "
+                           f"run, so this group is not asked again in it")})
+            group += 1
+            continue
         tried = frozenset(passed.get("handles") or ()) if passed.get("group") == group \
             else frozenset()
         found, reason = pool.match(cand, autowire=True, one=one, exclude=tried)
@@ -734,7 +767,8 @@ def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
     mesh = str(todo[0].get("mesh") or "") or runtime.mesh_of(snap.state)
     pool = (pool_fn or default_pool)(session=session, mesh=mesh, cwd=str(st.cwd))
     parent_alive = _alive(alive_fn, parent)
-    plans = [plan_route(rec, pool, parent=parent, parent_alive=parent_alive) for rec in todo]
+    plans = [plan_route(rec, pool, parent=parent, parent_alive=parent_alive,
+                        expired=expired_in_run(snap.state, rec)) for rec in todo]
     routed = runtime.ask_apply_route(plans, cwd=cwd, scope=scope, now=now)
     deliver = deliver_fn or default_deliver
     failures = []
