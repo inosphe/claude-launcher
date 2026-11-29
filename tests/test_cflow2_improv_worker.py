@@ -2906,9 +2906,15 @@ def test_the_batch_column_records_what_the_item_pass_carried(tmp_path, monkeypat
 
 def test_the_batch_column_is_empty_again_in_the_next_round(tmp_path, monkeypatch):
     """The other half of claunch-0adj8: the column is run state that outlives a
-    round unless something clears it. ``lifecycle.reset_at`` names the round's
-    first node, so a ``stack-only`` round prints ``[]`` — a single-item round —
-    instead of the list the previous round carried."""
+    round unless something clears it. The canon clears it with its own
+    ``batch-clear`` node — the round body's second step, right after
+    ``round-blocked-reset`` and before the full/stack-only branch, so every
+    round passes it — which sweeps the collection by key. The collection
+    carries no ``lifecycle``: ``reset_at`` would name a node the callee
+    definitions do not have, and ``check()`` refuses that
+    (claunch-az237.28, claunch-az237.28.1). A ``stack-only`` round therefore
+    prints ``[]`` — a single-item round — instead of the list the previous
+    round carried."""
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
 
     doc = _tracked_yaml(V2)
@@ -2984,6 +2990,43 @@ def test_the_batch_column_wiring_in_the_canon():
     assert "result['items-pass'].value" not in text
     assert text.count("${col.batch}") == 2
     assert _batch_step(doc, "items-pass")["cond"][1] == {"else": []}
+
+
+def test_the_batch_loops_maxima_keep_up_with_the_items_loop():
+    """``batch-record`` and ``batch-clear`` bound their ``foreach`` with the same
+    number the ``items`` loop uses for its pass count, and nothing in the
+    language ties the three together — the expression language has no integer
+    constant to read, so raising one leaves the others behind: the recording
+    pass stops for approval at ``max + 1``, and the clear stops the same way
+    partway through the collection (claunch-az237.28.1).
+
+    What this measures, and the premise under it: the ``items`` loop's ``max``
+    counts **passes**, while the collection grows by the sum of each pass's
+    report — read literally, the column could hold ``batch-record.max *
+    items.loop.max`` records, and this test would still be green. The real
+    bound is the batch cap, the number of issues one batch carries (10), and
+    that cap is prose: the ``queue-next`` brief counts it (the comment that
+    says "배치 상한(10)은 여기서 센다" and the two sentences that cut the batch
+    at 10 issues), not code. So this test holds the pass count and the two
+    maxima together on the premise that the prose cap is kept; a pass that
+    carries more than ``batch-record``'s max in one report is outside what it
+    measures."""
+    doc = _tracked_yaml(V2)
+
+    loop = _batch_step(doc, "items-pass")["cond"][0]["then"]["loop"]
+    passes = loop["max"]
+    assert isinstance(passes, int) and passes > 0, passes
+
+    [record] = [s for s in loop["do"]
+                if isinstance(s, dict) and s.get("id") == "batch-record"]
+    record_max = record["cond"][0]["then"]["foreach"]["max"]
+
+    body = doc["procedures"]["worker-round"]["body"]
+    [clear] = [s for s in body if isinstance(s, dict) and s.get("id") == "batch-clear"]
+    clear_max = clear["foreach"]["max"]
+
+    assert record_max >= passes, (record_max, passes)
+    assert clear_max >= passes, (clear_max, passes)
 
 
 def test_a_failed_item_pass_records_nothing(tmp_path, monkeypatch):

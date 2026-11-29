@@ -10141,6 +10141,9 @@ procedures:
         foreach:
           in: "items('batch')"
           as: carried
+          # 이 10은 배치 상한(한 배치의 일감 수 — queue-next 브리프가 산문으로 센다)과
+          # 같은 수다. 상한을 바꿀 때 batch-record의 max와 함께 본다 — 시험이
+          # `batch-clear.max >= items.loop.max`를 잰다(claunch-az237.28.1).
           max: 10
           do:
             - id: batch-clear-one
@@ -10594,6 +10597,10 @@ procedures:
                               id: items
                               loop:
                                 while: "true"
+                                # 배치 상한 — 한 회차가 도는 일감 수다(queue-next 브리프가
+                                # 산문으로 센다). batch-record·batch-clear의 `foreach.max`가
+                                # 이 수를 따라야 하고, 시험이 그 결합을 잰다
+                                # (claunch-az237.28.1).
                                 max: 10
                                 do:
                                   # 사람의 강제 이동 대상(docs 2.11): 지금 일감을 작업부터 다시 한다
@@ -10619,6 +10626,11 @@ procedures:
                                           foreach:
                                             in: "$result['item'].value.issues"
                                             as: carried
+                                            # 배치 상한(items 루프 max)과 같은 수다 —
+                                            # 한 패스가 그보다 많은 일감을 보고하면
+                                            # max+1번째에서 승인 대기로 멈춘다.
+                                            # 시험이 `>= items.loop.max`를 잰다
+                                            # (claunch-az237.28.1).
                                             max: 10
                                             do:
                                               - id: batch-record-one
