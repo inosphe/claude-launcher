@@ -23,8 +23,11 @@ cache keys each -- a state and a chart, 110 keys -- and 57 distinct chart
 texts; the four keys another reader added in the same measured pass made 114.
 A cap below that working set keeps nothing until the next read of the same
 key: at 32 the warm pass over those pairs hit 0 of 224 lookups, and at 32
-parsed charts a warm pass still parsed 55 charts. Both caps now sit above the
-working set, so a pass that writes nothing is served from the caches.
+parsed charts a warm pass still parsed 55 charts. (224 is the lookup count of
+the measured pass, which reads the pairs twice -- once through
+:class:`..runtime.Run` and once through the gate state reader; the pass's
+distinct keys are the 114 above.) Both caps now sit above the working set, so
+a pass that writes nothing is served from the caches.
 :class:`..ir.LazyNodes` still keeps the first pass cheap (a node is built when
 it is looked up).
 """
@@ -166,10 +169,12 @@ def _remember(path: Path, part: str, identity, value) -> None:
 #: distinct chart texts: at 32 a warm pass still parsed 55 of them, at 64 it
 #: parsed none. The headroom here is thinner than the path cache's (57 of 64):
 #: a new chart text per edited workflow version is the growth unit, and the
-#: cost of one over the cap is a reparse (~16 ms) per pass, not a silent
-#: all-miss. It stays 64 rather than 96 on the same data: 32 more resident
-#: charts cost up to ~46 MB (about 1.2 MB each), which is the worse trade for
-#: 16 ms of reparse -- revisit when a measurement shows the set outgrowing 64.
+#: cost of one over the cap is one reparse (ir.Chart.from_json over the chart
+#: text: 16.5 ms median on the 55-chart set, 2026-11-30; an earlier fleet
+#: measured 48.9 ms) per pass, not a silent all-miss. It stays 64 rather than
+#: 96 on the same data: 32 more resident charts cost up to ~45 MB (1.4 MB per
+#: pickled chart, median of that set), which is the worse trade for one
+#: reparse -- revisit when a measurement shows the set outgrowing 64.
 CHART_CACHE_MAX = 64
 _charts: "OrderedDict[str, Any]" = OrderedDict()
 
