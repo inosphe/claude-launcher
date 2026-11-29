@@ -128,7 +128,8 @@ def _expired(record: dict, now: float) -> bool:
 
     Deleting a schedule on a value nobody can read would be a guess about a
     request that may still be live, so the sweep leaves the record where it is
-    and costs one log line while it stays.
+    and costs one line when it is first seen for as long as it stays (repeats
+    are counted and reported in the periodic summary -- `_note_unreadable`).
     """
     expires_at = _expires_at(record)
     return expires_at is not None and expires_at <= now
@@ -606,6 +607,17 @@ class Cleanup:
         are still unreadable and how many lines they suppressed in the window,
         so the last word on the record still says it is not fixed.
 
+        Two counts answer two questions, and neither borrows from the other:
+        ``suppressed`` is the record's own total since it was first seen (the
+        resolution line reports it -- "how much noise was this record"), while
+        the summary reports a window counter that takes every repeat in the
+        open window once, whether or not that record is later resolved. A
+        resolution therefore leaves the window's number alone: taking a
+        record's total out of a counter the last summary had already flattened
+        made the next summary under-report the records still unreadable, and
+        taking out only its share made the number depend on when the record
+        happened to resolve (claunch-o58gn).
+
         The mark lives in daemon memory, not in the record: ``scheduled.json``
         is the user's file, and another reader may parse it, so its format is
         not ours to extend. The price is one more first line per record after
@@ -642,15 +654,19 @@ class Cleanup:
         The two outcomes lead to different follow-ups -- a readable value
         means somebody fixed the file, a missing record means something else
         removed it -- so they are two messages. Each carries the number of
-        repeated lines it suppressed while it was unreadable, so the reader
+        repeated lines it suppressed since it was first seen, so the reader
         knows how much of the noise this record stood for.
+
+        The open window's count is not touched: it counts the lines the window
+        suppressed, and this record's repeats were among them. Removing them
+        here made the next summary depend on when the record happened to be
+        resolved and under-reported the records still unreadable
+        (claunch-o58gn).
         """
         with self._unreadable_lock:
             entry = self._unreadable.pop(session, None)
             if entry is None:
                 return
-            self._unreadable_suppressed = max(
-                0, self._unreadable_suppressed - entry["suppressed"])
             if not self._unreadable:
                 self._unreadable_suppressed = 0
                 self._unreadable_reported_at = None
