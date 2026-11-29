@@ -159,6 +159,12 @@ ASK_APPROVE = "approve"
 ASK_DECLINE = "decline"
 ASK_ABSTAIN = "abstain"
 ASK_DECLINED = "declined"
+#: A person's control on an ask that fell to them, not one of its options: put
+#: the question back to its ``from`` groups instead of answering it. The case
+#: it exists for is a candidate that could not answer -- a parent session that
+#: exited while it held the question -- and comes back later, respawned
+#: (claunch-m5frn).
+ASK_RETRY = "retry"
 ASK_OTHERWISE_HUMAN = "human"
 ASK_OTHERWISE_SELF = "self"
 #: Where an open ask's resolution stands.
@@ -9986,6 +9992,38 @@ def _ask_fall(r: Run, rec: Dict[str, Any], cause: str) -> None:
                      reason="declared default, taken unanswered", channel="default")
 
 
+def _ask_retry(r: Run, rec: Dict[str, Any], *, by: str,
+               reason: Optional[str] = None) -> None:
+    """A person puts the question back to its ``from`` groups (claunch-m5frn).
+
+    The case: the group that should have answered could not -- a parent session
+    that exited while it held the question -- and the ask fell to the person.
+    Once that session is back (respawned, or its replacement started), the
+    person can say ``retry`` instead of answering for them.
+
+    Every routing record is reset, not just the group: the parent that died is
+    a candidate again, so a retry that finds it still gone falls to the person
+    again at once (``_drop_gone``/``plan_route`` see it as exited), and one
+    that finds it back asks it. The history stays in the journal, not in the
+    ask: ``skipped`` and ``passed`` would otherwise make the next routing pass
+    treat the dead parent as already spent.
+
+    The delivery is the routing pass's, not this call's: ``approve`` runs
+    inside the state lock and the responders are read from the roster outside
+    it (:mod:`.asks.route`)."""
+    _withdraw(r, rec, f"put back to its candidates by {by}")
+    rec["retries"] = int(rec.get("retries") or 0) + 1
+    rec["retry_reason"] = reason
+    rec["group"] = 0
+    rec["asked"], rec["deadline"], rec["retry_at"] = [], None, None
+    rec["abstained"], rec["passed"], rec["skipped"] = [], {}, []
+    rec["reminded"], rec["extensions"], rec["deferrals"] = [], 0, 0
+    rec["resolution"] = RES_ROUTING
+    r.emit("ask_retried", ask=rec["id"], node=rec["node"], instance=rec["instance"],
+           by=by, reason=reason, count=rec["retries"])
+    _ask_sync_approval(r, rec)
+
+
 def _ask_unroutable(r: Run, rec: Dict[str, Any], problem: str, meshes: List[str]) -> None:
     """Every group ran out because the roster could not be read as a pool --
     several meshes and none named, no membership, no daemon -- and the ask
@@ -10442,9 +10480,16 @@ def _ask_how(iid: str, rec: Dict[str, Any]) -> str:
                 f"may answer first with {cli}")
     if res == RES_SELF:
         return f"nobody could be asked and the workflow leaves it to you: {tool}"
+    retry = ""
+    if rec.get("from"):
+        retry = (f" If the session that should have answered is back (a parent that exited "
+                 f"and was respawned), 'claunch cflow2 approve {iid} --option {ASK_RETRY}' "
+                 f"puts the question back to {_cand_text(rec['from'][0])}"
+                 f"{' and the groups after it' if len(rec['from']) > 1 else ''} instead of "
+                 f"answering for it.")
     return (f"a person decides: {cli} from a terminal that is not the run's own session, or "
             f"the web UI. Do not work around it; tell the user what is waiting. "
-            f"{NUDGE_HINT}")
+            f"{NUDGE_HINT}{retry}")
 
 
 def parent_ask_how(view: Dict[str, Any], *, parent: str, scope: str,
@@ -10641,6 +10686,31 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
         if choice is None:
             raise FlowError(f"{rec['id']} is a decision: name an option "
                             f"({', '.join(o['name'] for o in _ask_choices(rec))})")
+        if str(choice).strip().casefold() == ASK_RETRY:
+            # A person's control, never an answer: the question goes back to
+            # its candidates instead of being settled (claunch-m5frn). It is
+            # meaningful only where it fell to the person -- while a group is
+            # still asked, the routing moves the question on its own.
+            if caller != CALLER_USER:
+                raise FlowError(f"{ASK_RETRY!r} is the person's control on {rec['id']}: a "
+                                f"parent or the driver answers the question or leaves it "
+                                f"where it stands")
+            if not rec.get("from"):
+                raise FlowError(f"{rec['id']} declares no candidate groups to retry: "
+                                f"it was never put to anyone but a person")
+            if rec.get("resolution") != RES_HUMAN:
+                raise FlowError(f"{rec['id']} has not fallen to a person (it is "
+                                f"{rec.get('resolution')!r}); the routing still moves it on "
+                                f"its own. Answer it, or wait for its group to run out")
+            who = by or CALLER_USER
+            _ask_retry(r, rec, by=who, reason=reason)
+            answered.update({
+                "ask": rec["id"], "instance": iid, "node": rec["node"],
+                "label": rec.get("label"), "decision": ASK_RETRY,
+                "workflow": r.state.get("workflow"), "mesh": rec.get("mesh"),
+                "prompt": rec.get("prompt"), "pending": [],
+            })
+            return
         choice = _ask_decision(rec, choice)
         _ask_need_reason(rec, choice, reason, by_user=caller == CALLER_USER)
         handle = (by or CALLER_USER) if caller != CALLER_AGENT else "driver"
