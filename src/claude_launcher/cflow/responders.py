@@ -502,6 +502,17 @@ class Pool:
 def _roster_doc(client, session: str) -> dict:
     """This session's meshes in the picker shape, kept for a short TTL.
 
+    ``session`` is the run's own session -- the one that would ask
+    (``engine`` passes ``state.current_scope()``, and "" when the run is not
+    managed). The daemon answers with the meshes that session belongs to and,
+    in each, only the edges incident to it, so this value decides the whole
+    candidate set. A wrong value here does not fail: it returns a valid pool
+    for somebody else.
+
+    The cache is keyed by that session for the same reason. Two runs in two
+    sessions hold different edges, and one key for both would hand one of
+    them the other's roster.
+
     A failure is never kept: a daemon that was busy a second ago is asked
     again rather than remembered as unreachable, which is the distinction
     this module exists to keep (``unreadable``, see the module docstring).

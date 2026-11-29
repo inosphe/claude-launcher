@@ -98,6 +98,44 @@ def test_a_failed_read_is_never_kept(home, monkeypatch):
     assert len(client.asked) == 2
 
 
+def test_each_session_gets_its_own_reading(home, monkeypatch):
+    """The picker answer is the asking session's own edges, so a cache key
+    without the session would hand one run another run's roster -- a valid
+    pool for somebody else, which no test downstream could call wrong."""
+    responders.forget_roster_cache()
+    monkeypatch.setattr(responders, "_cache_ttl", lambda: 30.0)
+
+    class _PerSession(_Client):
+        def get(self, path, timeout=None):
+            self.asked.append((path, timeout))
+            return {
+                "meshes": [{
+                    "name": "team",
+                    "members": [
+                        {"handle": path.rsplit("session=", 1)[-1],
+                         "session": path.rsplit("session=", 1)[-1],
+                         "role": "worker", "roles": ["worker"], "local": True},
+                    ],
+                    "member_links": [],
+                    "link_strategy": {"name": "full", "whitelist": [],
+                                      "blacklist": []},
+                }],
+            }
+
+    client = _PerSession(PICKER)
+    monkeypatch.setattr(
+        responders.daemon_client, "connect_with_diagnosis", lambda *a, **k: (client, "")
+    )
+    first = responders.pool(session="dev1")
+    second = responders.pool(session="dev2")
+    assert len(client.asked) == 2
+    assert first.me == "dev1" and second.me == "dev2"
+    assert set(first.members) == {"dev1"} and set(second.members) == {"dev2"}
+    # The same session inside the TTL still reuses its own reading.
+    responders.pool(session="dev1")
+    assert len(client.asked) == 2
+
+
 def test_the_ttl_is_a_setting(home):
     """How often the lookup runs is the fleet's property, not this module's."""
     assert store.DAEMON_DEFAULTS["responder_cache_ttl"] == 2.0
