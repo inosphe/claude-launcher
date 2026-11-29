@@ -104,6 +104,12 @@ from .session import STATUS_IDLE, delivery_wake
 log = logging.getLogger("claunch.daemon.cflow2")
 
 DEFAULT_POLL = 10.0
+#: How many directories besides the sessions' own the clock keeps scanning
+#: (claunch-gwxi6): a slot started from a shell that ``cd``-ed into another
+#: checkout is announced with ``POST /api/cflow2/slot``. The bound keeps an
+#: announcement from growing the pass without limit; a directory is dropped
+#: once it holds no slot.
+MAX_EXTRA_CWDS = 64
 
 #: A landing push whose receiver's queue is declared and not live
 #: (:class:`.cflow2_triggers.Deferred` -- a leader between rounds, measured
@@ -544,15 +550,27 @@ class Cflow2Clock:
         never ticks it: its waits stall, its ask is not re-nudged, and its
         person gate reaches neither ``/api/gates`` nor a card. The session's
         runtime announces the slot (``POST /api/cflow2/slot``); the clock
-        keeps the directory while it holds a slot and drops it after. Returns
-        whether there was a slot to remember."""
+        keeps the directory while it holds a slot and drops it after.
+
+        What is accepted: a directory that holds at least one slot this
+        daemon drives (:meth:`owns` -- its scope names this daemon and its
+        driver is live, held or paused). A path announced for somebody else's
+        session is not scanned, so an announcement cannot add stat work for a
+        run this daemon would not tick. At most :data:`MAX_EXTRA_CWDS`
+        directories are kept besides the sessions' own. Returns whether the
+        directory was taken."""
         try:
             path = _resolve(str(cwd or ""))
+            scopes = cstore.list_scopes(path)
         except Exception:  # noqa: BLE001 - a bad path is not a slot
             return False
-        if not path or not cstore.list_scopes(path):
+        if not path or not any(self.owns(scope) for scope in scopes):
             return False
         with self._lock:
+            if path not in self.extra_cwds and len(self.extra_cwds) >= MAX_EXTRA_CWDS:
+                log.info("cflow2 clock: not remembering %s: %d outer directories already",
+                         path, len(self.extra_cwds))
+                return False
             self.extra_cwds.add(path)
         self._wake_up()
         return True

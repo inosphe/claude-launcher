@@ -167,6 +167,20 @@ def test_the_query_that_closes_a_slot_leaves_the_others_rows_alone(tmp_path, reg
     assert closed[0]["close_reason"] == gate_registry.CLOSE_RESOLVED
 
 
+def test_a_directory_is_taken_only_for_a_slot_this_daemon_drives(tmp_path, reg):
+    """The announcement names a directory, and the daemon decides: a slot
+    whose scope names another daemon, or whose driver session is not known
+    here, adds no scan work (``owns``)."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    _start(b, scope="someone-else")  # a slot of a session this daemon has none of
+    clock = _clock(FakeManager(FakeSession("s1", str(a))))
+
+    assert clock.remember_cwd(str(b)) is False
+    assert str(b) not in clock.cwds()
+
+
 # -- a restart keeps the directory ----------------------------------------- #
 
 
