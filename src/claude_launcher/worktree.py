@@ -390,6 +390,11 @@ def _ref_exists(gitdir: Path, ref: str) -> bool:
     Loose first, then ``packed-refs``: both are files, so this stays a
     reading. A ref that is in neither does not exist, which is the same
     answer git gives.
+
+    This is the files backend. A repository using git's newer ``reftable``
+    backend keeps its refs in a database and would answer "" for every
+    branch here; the checkouts on this machine are all files-backed, and a
+    reftable one would need its own reading rather than a silent "".
     """
     common = _common_gitdir(gitdir)
     for base in {gitdir, common}:

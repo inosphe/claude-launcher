@@ -593,9 +593,12 @@ class Scanner:
             return None
 
         # One ``cat-file`` batch per repository for the hashes these rows
-        # carry, before any edge builder asks for one at a time.
+        # carry, before any edge builder asks for one at a time. In a thread:
+        # a full pass's tokens cost 1.5 s at the cap (measured 2026-11-30),
+        # and this is an async function -- on the loop that is a stall the
+        # daemon's own watchdog reports.
         commit_lookup = git_lookup(repos)
-        commit_lookup.prefetch(commit_tokens(
+        await asyncio.to_thread(commit_lookup.prefetch, commit_tokens(
             [rows for _, rows in boards.values()] + list(knowledge_rows)
             + [message for _, log_ in meshes for message in log_]))
         resolver = rg.Resolver(
