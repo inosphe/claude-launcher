@@ -42,7 +42,7 @@ def _app(manager, mesh):
     return app
 
 
-def test_the_first_snapshot_reads_nothing_on_the_loop_thread(served, monkeypatch):
+def test_the_first_snapshot_reads_nothing_on_the_loop_thread(served, monkeypatch, loop_io_guard):
     tmp_path, session, manager, mesh = served
     # A fresh daemon: nothing cached, so every read in the request is a first read.
     manager.events = session_events.Events(tmp_path)
@@ -50,7 +50,7 @@ def test_the_first_snapshot_reads_nothing_on_the_loop_thread(served, monkeypatch
     original = Path.read_text
 
     def read_text(self, *args, **kwargs):
-        touched.append(("read_text", str(self), threading.get_ident()))
+        touched.append(("read_text", str(self)))
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read_text)
@@ -58,24 +58,30 @@ def test_the_first_snapshot_reads_nothing_on_the_loop_thread(served, monkeypatch
         real = getattr(search_records, name)
 
         def traced(*args, _name=name, _real=real, **kwargs):
-            touched.append((_name, "", threading.get_ident()))
+            touched.append((_name, ""))
             return _real(*args, **kwargs)
 
         monkeypatch.setattr(search_records, name, traced)
 
+    # Both done before the guard, because neither is the request: constructing
+    # the service reads its own file, and ``snapshot`` imports the api module on
+    # its first call -- an import the running daemon has already done, since it
+    # calls ``observer.install`` from that module.
+    from claude_launcher.daemon import api  # noqa: F401  (warmed before the guard)
+    app = _app(manager, mesh)
+
     async def scenario():
-        app = _app(manager, mesh)
-        loop_thread = threading.get_ident()
         async with TestClient(TestServer(app)) as client:
             touched.clear()
             response = await client.get("/api/observer")
             assert response.status == 200
-            return loop_thread, await response.json()
+            return await response.json()
 
-    loop_thread, body = asyncio.run(scenario())
+    # The guard raises on any disk, index or SQLite call the loop thread makes
+    # while the request is served; the handler's reads must run off the loop.
+    with loop_io_guard():
+        body = asyncio.run(scenario())
     assert touched, "the request read nothing; the test would pass for any code"
-    on_loop = [t for t in touched if t[2] == loop_thread]
-    assert on_loop == [], f"loop thread touched disk or the index: {on_loop}"
     row = body["sessions"][0]
     # The newer direct report outranks the stored summary, as before.
     assert row["summary"] == "report"

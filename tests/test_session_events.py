@@ -375,31 +375,39 @@ def test_record_returns_while_the_index_write_is_still_blocked(tmp_path, monkeyp
         assert events.flush(timeout=60)
 
 
-def test_the_loop_thread_never_touches_the_file_or_the_index(tmp_path, monkeypatch):
+def test_the_loop_thread_never_touches_the_file_or_the_index(tmp_path, monkeypatch, loop_io_guard):
     from claude_launcher.daemon import search_records
 
-    loop_thread = threading.get_ident()
     touched = []
     original_replace = session_events.atomic.replace
 
     def replace(*args):
-        touched.append(("replace", threading.get_ident()))
+        touched.append("replace")
         return original_replace(*args)
 
     def remember(name, batch):
-        touched.append(("remember", threading.get_ident()))
+        touched.append("remember")
 
     monkeypatch.setattr(session_events.atomic, "replace", replace)
     monkeypatch.setattr(search_records, "remember", remember)
     events = session_events.Events(tmp_path)
+    session = _session()
+    # Warm the row cache off the loop: ``rows`` reads the file on a cache miss,
+    # and this test measures the writes (file rewrite and index mirror), not
+    # that read. The read on a cold cache is a separate finding (see the
+    # comment on claunch-0ephi.8).
+    assert events.rows(session) == []
 
-    async def scenario():
-        events.record(_session(), "kill", "요청")
-        await asyncio.to_thread(events.flush)
+    # The guard is applied to the two stubs themselves: a call on the loop
+    # thread raises, and only a call from to_thread (the flush) passes.
+    with loop_io_guard("claude_launcher.daemon.session_events.atomic.replace",
+                       "claude_launcher.daemon.search_records.remember"):
+        async def scenario():
+            events.record(session, "kill", "요청")
+            await asyncio.to_thread(events.flush)
 
-    asyncio.run(scenario())
-    assert {kind for kind, _ in touched} == {"replace", "remember"}
-    assert all(ident != loop_thread for _, ident in touched)
+        asyncio.run(scenario())
+    assert set(touched) == {"replace", "remember"}
 
 
 def test_index_writes_keep_one_call_per_record_in_recorded_order(tmp_path, monkeypatch):
