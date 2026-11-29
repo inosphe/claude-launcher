@@ -87,6 +87,54 @@ def test_one_reading_per_directory_no_matter_how_often_it_is_polled(
     _clear_cache()
 
 
+def test_a_reading_asked_from_another_thread_is_scheduled_on_the_named_loop(
+    tmp_path, monkeypatch
+):
+    """The precompute builder runs on its own thread and answers the rail's
+    polls, so it is the one that must ask for the branch reading -- with the
+    daemon's loop named. The scheduling is handed to that loop's thread;
+    the builder neither blocks nor touches the loop's internals
+    (claunch-0ephi.10)."""
+    _clear_cache()
+    reads = []
+    monkeypatch.setattr(api_mod.worktree_mod, "current_branch",
+                        lambda p: (reads.append(threading.get_ident()), "b")[1])
+    loop = asyncio.new_event_loop()
+    driving = threading.Event()
+
+    def drive():
+        asyncio.set_event_loop(loop)
+        driving.set()
+        loop.run_forever()
+
+    daemon = threading.Thread(target=drive, daemon=True)
+    daemon.start()
+    assert driving.wait(5)
+    answered = {}
+
+    def builder():
+        answered["branch"] = api_mod._branch_of(str(tmp_path), loop=loop)
+
+    asker = threading.Thread(target=builder)
+    try:
+        asker.start()
+        asker.join(5)
+        # The builder got the empty answer a poll can render, immediately.
+        assert answered["branch"] == ""
+        for _ in range(200):
+            if api_mod._branch_cache.get(str(tmp_path), ("", 0))[0] == "b":
+                break
+            time.sleep(0.02)
+        assert api_mod._branch_cache[str(tmp_path)][0] == "b"
+        # The git ran on the daemon loop's executor, not on either thread.
+        assert reads and threading.get_ident() not in reads
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        daemon.join(5)
+        loop.close()
+        _clear_cache()
+
+
 def test_a_read_only_git_that_outstays_its_timeout_is_a_failure_not_a_wait(
     monkeypatch, tmp_path
 ):

@@ -7984,8 +7984,7 @@ def _branch_dir(cwd: str) -> str:
 
 
 def _branch_of(cwd: str, *, checked: bool = False,
-               loop: Optional[asyncio.AbstractEventLoop] = None,
-               schedule: bool = True) -> str:
+               loop: Optional[asyncio.AbstractEventLoop] = None) -> str:
     """The git branch checked out at ``cwd``, or ``''``.
 
     ``checked``: ``cwd`` already came through :func:`_branch_dir`.
@@ -7997,9 +7996,11 @@ def _branch_of(cwd: str, *, checked: bool = False,
     show a branch and costs the daemon nothing to wait for it.
 
     ``loop`` names the event loop to schedule that reading on, for a caller
-    that runs off the loop (the session list's assembly worker); ``schedule``
-    false skips it entirely, for the precompute builder, whose answers must
-    not start background work on a loop that is not the daemon's.
+    that runs off the loop (the session list's assembly worker; the
+    precompute builder passes the daemon's loop). When that loop is not the
+    caller's own -- the builder thread -- the scheduling is handed to its
+    thread with ``call_soon_threadsafe``: the reading still runs on the
+    daemon's executor, and the builder never touches the loop's internals.
     """
     if not cwd or not (checked or os.path.isdir(cwd)):
         return ""
@@ -8007,8 +8008,22 @@ def _branch_of(cwd: str, *, checked: bool = False,
     hit = _branch_cache.get(cwd)
     if hit is not None and now - hit[1] < _BRANCH_TTL:
         return hit[0]
-    if schedule:
-        _read_branch_later(cwd, loop=loop)
+    if loop is None:
+        _read_branch_later(cwd)
+    else:
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _read_branch_later(cwd, loop=loop)
+        else:
+            try:
+                loop.call_soon_threadsafe(_read_branch_later, cwd)
+            except RuntimeError:
+                # A loop that closed while the daemon stopped: forget it,
+                # the next ask on a live loop starts the reading again.
+                pass
     return hit[0] if hit is not None else ""
 
 
@@ -14790,11 +14805,16 @@ async def _sessions_list(request: web.Request) -> web.Response:
     # the stall sampler kept catching (0.5-2.5 s a poll, claunch-4p0st).
     # Nothing here changes what the response says; it only stops the loop
     # from doing it (claunch-0ephi.10, the f-thread-split). ``main_loop`` is
-    # passed so a branch miss schedules its git read on the daemon's loop,
-    # and ``prebuild`` marks a builder-thread call, whose two side effects
-    # (the branch schedule and the storage walk) must not start here.
+    # passed so a branch miss schedules its git read on the daemon's loop;
+    # ``prebuild`` marks a builder-thread call, which hands that scheduling
+    # to the daemon loop as well (it may not touch its own) and skips the
+    # storage walk, whose helper must stay on the daemon's loop.
     main_loop = asyncio.get_running_loop()
     prebuild = bool(getattr(request, "prebuild", False))
+    branch_loop = main_loop
+    if prebuild:
+        reads = request.app.get("shared_reads")
+        branch_loop = getattr(reads, "daemon_loop", None) or main_loop
 
     def assemble() -> tuple:
         need_storage: list = []
@@ -15039,10 +15059,11 @@ async def _sessions_list(request: web.Request) -> web.Response:
             # Which git branch the session's checkout is on -- one fact that
             # tells two sessions in the same worktree apart without opening
             # either. A hit is a dict lookup; a miss schedules its git read on
-            # ``main_loop``, never on this worker, and a background prebuild
-            # (``prebuild``) schedules nothing at all.
-            info["branch"] = _branch_of(
-                branch_dir, checked=True, loop=main_loop, schedule=not prebuild)
+            # the daemon's loop (``branch_loop``), never on this worker --
+            # including from the precompute builder, whose answers would
+            # otherwise leave every branch empty: the builder serves the
+            # rail's polls, so the request path never runs to fill the cache.
+            info["branch"] = _branch_of(branch_dir, checked=True, loop=branch_loop)
             # The provider this session's process is launched against: a
             # borrowed profile's provider wins (that is the auth the launch
             # uses), then the session's own profile, then the global default.

@@ -280,6 +280,10 @@ class SharedReads:
         }
         self._builder: Optional["_Builder"] = None
         self._app = None
+        #: The daemon's event loop, recorded when the builder starts. The
+        #: builder thread hands work that must run there (a route's branch
+        #: read) back through it rather than touching its own loop.
+        self.daemon_loop: Optional[asyncio.AbstractEventLoop] = None
 
     @property
     def enabled(self) -> bool:
@@ -312,6 +316,12 @@ class SharedReads:
         if not self.enabled or self._builder is not None or not self._builder_states:
             return
         self._app = app
+        try:
+            self.daemon_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # A caller with no loop running has nothing to schedule on; the
+            # builder still builds, it only cannot start a branch read.
+            self.daemon_loop = None
         self._builder = _Builder(self)
         self._builder.start()
 

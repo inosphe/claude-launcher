@@ -413,6 +413,9 @@ def test_the_builder_warms_the_poll_and_the_request_hits_it(home):
             reads.start_builder(client.app)
             assert await _wait_until(
                 lambda: reads.stats()["routes"]["counted"]["prebuilds"] >= 1)
+            # The builder recorded the daemon's loop: a prebuild answer's
+            # branch read is scheduled there, from the builder's own thread.
+            assert reads.daemon_loop is asyncio.get_running_loop()
             before = reads.stats()["routes"]["counted"]
             status, answer = await _get(client, "/api/_test/counted")
             after = reads.stats()["routes"]["counted"]
