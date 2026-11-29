@@ -12480,6 +12480,12 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
   font-size: 14px; line-height: 1; }
 .th-convo-acts .term-btn:hover { color: inherit; }
 .th-convo-acts .term-btn:disabled { cursor: default; opacity: .5; }
+/* The group's grey weighs the same as the on-state rules above and comes
+   later, so on its own it also greyed the lit star and the muted bell
+   (claunch-8aw16.12.1.1, reviewer finding): the two stateful buttons keep
+   their own colour on top of it, and both of them live in this group only. */
+.th-convo-acts .th-fav-toggle[aria-pressed="true"] { color: #e3b341; }
+.th-convo-acts .th-mute-toggle[aria-pressed="true"] { color: #d29922; }
 /* Renaming in place (claunch-6st9p): ✎ beside the title, and the box that
    takes the title's place while it is edited. */
 .th-convo-title:hover { text-decoration: underline dotted #7d8590; }

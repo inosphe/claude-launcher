@@ -26,6 +26,9 @@
    the title reads as a delete, and its undo only stands there once the
    thread is closed. ACTIONS below is that count; a button added to or
    removed from the head changes it here as well (claunch-8aw16.12.1).
+   The group's quiet grey is checked against the two on-state colours as
+   well: equal specificity and a later rule made it swallow the lit star
+   and bell, which no layout assertion would have noticed.
 */
 const assert = require("node:assert/strict");
 const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
@@ -134,6 +137,73 @@ async function measure(page, width) {
     assert.equal(wide.buttonRows, 1, "with room, the actions stay on one row");
     assert.ok(Math.abs(wide.acts.top - wide.title.top) < 20,
       "with room, the actions sit on the title's row");
+
+    // The quiet grey the group gave every glyph (claunch-8aw16.12.1.1) is
+    // (0,2,0) and sits after `.th-fav-toggle[aria-pressed="true"]` and
+    // `.th-mute-toggle[aria-pressed="true"]` (also (0,2,0)), so on its own it
+    // also won the cascade for their on-state colour and the lit star and
+    // bell went grey -- the glyph still changed, the colour that said "on"
+    // did not. The two stateful buttons have to keep their own colours on
+    // top of the group's rule.
+    const colours = await page.evaluate(() => {
+      const head = document.querySelector("#probe-host .th-convo-head");
+      const read = (sel, pressed) => {
+        const b = head.querySelector(sel);
+        if (!b) return null;
+        b.setAttribute("aria-pressed", pressed ? "true" : "false");
+        return getComputedStyle(b).color;
+      };
+      return {
+        fav: read(".th-fav-toggle", true),
+        mute: read(".th-mute-toggle", true),
+        quiet: read(".th-fav-toggle", false),
+      };
+    });
+    assert.equal(colours.fav, "rgb(227, 179, 65)", `the starred favourite stays gold: ${colours.fav}`);
+    assert.equal(colours.mute, "rgb(210, 153, 34)", `the muted bell stays amber: ${colours.mute}`);
+    assert.equal(colours.quiet, "rgb(125, 133, 144)", `an off toggle keeps the group's grey: ${colours.quiet}`);
+
+    // And the pressed colour has to survive the other states. The group's
+    // rule repainted the on-state wherever a later state rule names no
+    // colour, so hover, keyboard focus and disabled are each read on a
+    // pressed button; the focus case also reads the ring, because a button
+    // whose border this group removed is the one a keyboard user loses.
+    const favSel = "#probe-host .th-convo-head .th-fav-toggle";
+    await page.evaluate((sel) => {
+      document.querySelector(sel).setAttribute("aria-pressed", "true");
+    }, favSel);
+    await page.hover(favSel);
+    const hovered = await page.$eval(favSel, (b) => getComputedStyle(b).color);
+    assert.equal(hovered, "rgb(227, 179, 65)", `hover does not grey the lit favourite: ${hovered}`);
+
+    const disabled = await page.evaluate((sel) => {
+      const b = document.querySelector(sel);
+      b.disabled = true;
+      const c = getComputedStyle(b).color;
+      b.disabled = false;
+      return c;
+    }, favSel);
+    assert.equal(disabled, "rgb(227, 179, 65)", `disabled does not grey the lit favourite: ${disabled}`);
+
+    let focused = false;
+    for (let i = 0; i < 200 && !focused; i += 1) {
+      await page.keyboard.press("Tab");
+      focused = await page.evaluate((sel) => document.activeElement === document.querySelector(sel), favSel);
+    }
+    assert.ok(focused, "the head's buttons are reachable with Tab");
+    const focus = await page.$eval(favSel, (b) => {
+      const s = getComputedStyle(b);
+      return {
+        visible: b.matches(":focus-visible"),
+        outline: s.outlineStyle,
+        width: parseFloat(s.outlineWidth),
+        colour: s.color,
+      };
+    });
+    assert.ok(focus.visible, "keyboard focus reaches :focus-visible on the button");
+    assert.notEqual(focus.outline, "none", `the focused button keeps a focus ring: ${focus.outline}`);
+    assert.ok(focus.width > 0, `the focus ring has a width: ${focus.width}px`);
+    assert.equal(focus.colour, "rgb(227, 179, 65)", `focus does not grey the lit favourite: ${focus.colour}`);
 
     // Narrow: the head wraps, the title stays readable and nothing overflows.
     for (const width of [700, 620, 560, 480]) {
