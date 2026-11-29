@@ -32,6 +32,7 @@
    0.01`) so the slice boundary does not depend on how fast the machine running
    this is -- zero would fall back to the shipped 8 ms (`_sliceMs || 8`). */
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher",
                          "web", "static");
@@ -353,9 +354,17 @@ const holdYields = () => {
 
      One pass can still be unlucky -- the process is descheduled in the middle
      of a stretch, and any wall-clock bound counts that. So the pass is timed
-     up to three times and the smallest worst-stretch is judged: a stretch that
+     up to ten times and the smallest worst-stretch is judged: a stretch that
      holds the thread holds it in every attempt, while a single descheduling
-     only inflates one. */
+     only inflates one. The window is warmed with one unjudged pass first, so
+     first-touch work (JIT, the lazily built pieces of the list) does not land
+     in a judged attempt. Ten attempts (was three) is what a loaded machine
+     costs: on 2026-11-29, at load average ~30, the three-attempt harness went
+     red once in forty runs; over the same per-attempt rate ten attempts leave
+     that far under one in ten thousand, and every attempt after a clean one is
+     skipped. A loaded machine is what the failure message now reports too --
+     the longest stretch of each attempt and the load average -- so a red
+     check says whether the machine or the code was holding the thread. */
   const realSetTimeout = global.setTimeout;
   const measureStretches = async (body) => {
     const stretches = [];
@@ -387,13 +396,24 @@ const holdYields = () => {
     await ctx.refresh();
   });
   const longestOf = (stretches) => (stretches.length ? Math.max(...stretches) : 0);
+  // A clean attempt ends the loop early: the judge is the smallest worst
+  // stretch, so no later attempt can improve on one already under the budget.
+  const MEASURE_ATTEMPTS = 10;
   const timeSegments = async (rows) => {
-    const segments = await timePass(rows);
-    let longest = longestOf(segments);
-    for (let attempt = 1; attempt < 3 && longest >= 50; attempt++) {
-      longest = Math.min(longest, longestOf(await timePass(rows)));
+    await timePass(rows);                     // warmup, not judged
+    const longs = [];
+    let segments = [];
+    for (let attempt = 0; attempt < MEASURE_ATTEMPTS; attempt++) {
+      segments = await timePass(rows);
+      longs.push(longestOf(segments));
+      if (Math.min(...longs) < 50) break;
     }
-    return { segments, longest };
+    return { segments, longest: Math.min(...longs), longs };
+  };
+  const reportJudge = (timed) => {
+    if (timed.longest < 50) return;
+    console.error(`  longest stretch per attempt (ms): ${timed.longs.map((v) => v.toFixed(1)).join(", ")}`);
+    console.error(`  load average: ${os.loadavg().map((v) => v.toFixed(2)).join(" ")}`);
   };
 
   /* ---- the clock this file judges on: a wait is not a stretch ----
@@ -413,7 +433,23 @@ const holdYields = () => {
         longestOf(sleeps) < 50, true);
   check("...and both yields were seen", sleeps.length, 2);
 
+  /* ---- and a stretch that really holds the thread is still read as one ----
+     The retries above absorb descheduling; they must not hide a pass that
+     holds the thread. This positive control busy-waits 60 ms between two
+     yields, longer than the budget on every attempt, so the smallest worst
+     stretch still has to reach the budget. Without it, breaking the clock
+     (or over-retrying) could turn the check green while it measured nothing. */
+  const held = await measureStretches(async () => {
+    await new Promise((r) => setTimeout(r, 0));   // yield: stretch ends here
+    const until = performance.now() + 60;
+    while (performance.now() < until) { /* deliberately hold the thread */ }
+    await new Promise((r) => setTimeout(r, 0));   // yield: the 60 ms is read
+  });
+  check("a stretch that really holds the thread is still read as a long task",
+        longestOf(held) >= 50, true);
+
   const timed = await timeSegments(400);   // harness budget (0.01 ms)
+  reportJudge(timed);
   check("a pass over 400 rows is split into more than one segment",
         timed.segments.length > 1, true);
   check("...and no stretch holds the thread for a long task (under 50 ms)",
