@@ -908,7 +908,7 @@ def test_the_worker_workflow_opens_its_end_questions_to_the_parent():
     src = Path(__file__).resolve().parents[1] / "src/claude_launcher/workflows/v2"
     chart = frontend.compile_file(src / "improv-worker-v2.yaml")
     seen = {}
-    for nid in ("settle/end-decision.call", "settle/release-decision.call"):
+    for nid in ("settle/end-decision", "settle/release-decision.call"):
         node = chart.nodes[nid]
         with_ = node.props.get("with_") or {}
         seen[nid] = (with_.get("from"), with_.get("delegate"))
