@@ -403,14 +403,22 @@ async def _prefetch_commits(lookup: Any, objs: Sequence[Any]) -> None:
 
     A lookup that has no ``prefetch`` (a test double, or a run with no
     repository) is simply skipped: the per-hash path answers as before.
+
+    The token scan runs in the thread with the batch. It is a regex walk over
+    every string of every row -- 0.35 s for 4.8 MB, measured 2026-11-30 --
+    and a scan is an async caller's step, so leaving it on the loop would be
+    the same stall the batch was moved off for, smaller.
     """
-    prefetch = getattr(lookup, "prefetch", None)
-    if prefetch is None:
+    if getattr(lookup, "prefetch", None) is None:
         return
+    await asyncio.to_thread(_collect_and_prefetch, lookup, objs)
+
+
+def _collect_and_prefetch(lookup: Any, objs: Sequence[Any]) -> None:
+    """The thread half of :func:`_prefetch_commits`."""
     tokens = commit_tokens(objs)
-    if not tokens:
-        return
-    await asyncio.to_thread(prefetch, tokens)
+    if tokens:
+        lookup.prefetch(tokens)
 
 
 # --------------------------------------------------------------------------- #
@@ -593,14 +601,15 @@ class Scanner:
             return None
 
         # One ``cat-file`` batch per repository for the hashes these rows
-        # carry, before any edge builder asks for one at a time. In a thread:
-        # a full pass's tokens cost 1.5 s at the cap (measured 2026-11-30),
-        # and this is an async function -- on the loop that is a stall the
-        # daemon's own watchdog reports.
+        # carry, before any edge builder asks for one at a time. The token
+        # scan and the batch both run in the thread: a full pass costs 0.35 s
+        # to scan 4.8 MB (measured 2026-11-30) and 1.5 s to answer at the
+        # token cap, and this is an async function -- on the loop that is a
+        # stall the daemon's own watchdog reports.
         commit_lookup = git_lookup(repos)
-        await asyncio.to_thread(commit_lookup.prefetch, commit_tokens(
-            [rows for _, rows in boards.values()] + list(knowledge_rows)
-            + [message for _, log_ in meshes for message in log_]))
+        await _prefetch_commits(commit_lookup,
+                                [rows for _, rows in boards.values()] + list(knowledge_rows)
+                                + [message for _, log_ in meshes for message in log_])
         resolver = rg.Resolver(
             {"session": lambda raw: raw if raw in names else None,
              "mesh": lambda raw: raw if raw in mesh_ids else None,
