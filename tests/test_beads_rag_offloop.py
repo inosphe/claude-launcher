@@ -77,6 +77,36 @@ def test_a_stale_listing_is_refreshed_off_the_loop(loop_io_guard, repo):
         asyncio.run(run())
 
 
+def test_peek_answers_from_the_held_listing_and_warm_reads_behind(loop_io_guard, repo):
+    """``peek_issues`` is the door for a reader that may not wait for a fork
+    (claunch-xle5f): nothing held answers ``None``, a held listing answers at
+    once, and ``warm_issues`` starts one background read per board -- the one
+    that fills it for the next caller."""
+    br = FakeBr(_issues())
+    now = [100.0]
+    board = beads_mod.Board(br, root_for=lambda cwd: repo, clock=lambda: now[0])
+
+    async def run():
+        assert board.peek_issues(repo) is None, "nothing held yet, no fork"
+        assert sum(1 for c in br.calls if "list" in c) == 0
+        board.warm_issues(repo)
+        await asyncio.gather(*list(board._tasks))
+        assert [r["id"] for r in board.peek_issues(repo)] == ["x-1", "x-2", "x-3"]
+        forks = sum(1 for c in br.calls if "list" in c)
+
+        now[0] += beads_mod.CACHE_TTL + 0.1     # past CACHE_TTL, inside STALE
+        board.warm_issues(repo)                  # starts the refresh
+        board.warm_issues(repo)                  # the second call joins it
+        await asyncio.gather(*list(board._tasks))
+        assert sum(1 for c in br.calls if "list" in c) == forks + 1
+
+        now[0] += beads_mod.STALE_TTL            # too old to be held
+        assert board.peek_issues(repo) is None
+
+    with loop_io_guard(*EXTRA):
+        asyncio.run(run())
+
+
 def test_a_write_and_a_listing_together_do_no_io_on_the_loop(loop_io_guard, tmp_path):
     root = tmp_path / "repo"
     (root / ".beads").mkdir(parents=True)

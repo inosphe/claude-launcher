@@ -3870,21 +3870,49 @@ class Board:
         hit = self._cache.get(key)
         if hit is None or self._clock() - hit[0] >= STALE_TTL:
             return await self.issues(root)
-        if self._clock() - hit[0] >= CACHE_TTL and key not in self._refreshing:
-            self._refreshing.add(key)
-
-            async def refresh() -> None:
-                try:
-                    await self.issues(root)
-                except Exception as exc:  # the next caller reads it itself
-                    log.debug("beads: background listing of %s failed: %s", root, exc)
-                finally:
-                    self._refreshing.discard(key)
-
-            task = asyncio.ensure_future(refresh())
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+        self.warm_issues(root)
         return hit[1]
+
+    def peek_issues(self, root: Path) -> Optional[List[dict]]:
+        """The listing this daemon already holds, or ``None``.
+
+        A caller that must not wait for a ``br`` fork -- a page read on a
+        clock, where the fork is seconds and the value is a detail
+        (``merge-status``'s fix issues, claunch-xle5f) -- asks this instead of
+        :meth:`issues_or_stale`. A hit within :data:`STALE_TTL` is the same
+        rows that method would serve; ``None`` is that method's cue to read
+        the board, which :meth:`warm_issues` starts behind the answer."""
+        hit = self._cache.get(str(root))
+        if hit is None or self._clock() - hit[0] >= STALE_TTL:
+            return None
+        return hit[1]
+
+    def warm_issues(self, root: Path) -> None:
+        """Read ``root``'s board in the background when the cache is missing
+        or past :data:`CACHE_TTL`; returns at once.
+
+        One refresh per board at a time (``_refreshing``), so a page that
+        reads on a clock cannot start a second fork for the same listing.
+        The next :meth:`peek_issues` or :meth:`issues_or_stale` finds it."""
+        key = str(root)
+        hit = self._cache.get(key)
+        if hit is not None and self._clock() - hit[0] < CACHE_TTL:
+            return
+        if key in self._refreshing:
+            return
+        self._refreshing.add(key)
+
+        async def refresh() -> None:
+            try:
+                await self.issues(root)
+            except Exception as exc:  # the next caller reads it itself
+                log.debug("beads: background listing of %s failed: %s", root, exc)
+            finally:
+                self._refreshing.discard(key)
+
+        task = asyncio.ensure_future(refresh())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
     async def issue_page(
         self, root: Path, *, offset: int = 0, limit: int = 50,
