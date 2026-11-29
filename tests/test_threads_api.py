@@ -4,10 +4,13 @@ session when the user writes."""
 
 import asyncio
 import json
+import os
 import re
+import sqlite3
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import unquote
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -2246,23 +2249,108 @@ def test_a_run_restarted_in_the_same_slot_is_read_again(tmp_path):
     run(tmp_path, scenario)
 
 
-def test_the_signature_names_the_files_a_status_read_opens(tmp_path):
-    """claunch-52tf7 review (s7458 condition 4): the cache lives on a signature
-    of the run's files, so a loader that grows a fourth file would leave a
-    write it forgot unless the signature grows with it. Pin the list against
-    ``RunStore`` here rather than trusting the two to drift apart quietly."""
+def _as_path(target):
+    """The file a read or a sqlite connection names, from a path or a URI."""
+    text = os.fspath(target)
+    if isinstance(text, bytes):
+        text = text.decode()
+    if text.startswith("file://"):
+        text = text[len("file://"):]
+    elif text.startswith("file:"):
+        text = text[len("file:"):]
+    return Path(unquote(text.split("?", 1)[0]))
+
+
+def _record_opened_reads(monkeypatch, opened):
+    """Collect every file the code under test opens while the patch is on.
+
+    ``pathlib`` covers the JSON projections; ``sqlite3.connect`` covers the
+    checkpoint, which is opened as a ``file:`` URI
+    (:func:`claude_launcher.cflow2.checkpoint.connect`)."""
+    real_text, real_bytes, real_open = Path.read_text, Path.read_bytes, Path.open
+    real_connect = sqlite3.connect
+
+    def note(target):
+        try:
+            opened.add(_as_path(target).resolve())
+        except (TypeError, ValueError):
+            pass
+
+    def read_text(self, *a, **kw):
+        note(self)
+        return real_text(self, *a, **kw)
+
+    def read_bytes(self, *a, **kw):
+        note(self)
+        return real_bytes(self, *a, **kw)
+
+    def open_(self, *a, **kw):
+        note(self)
+        return real_open(self, *a, **kw)
+
+    def connect(target, *a, **kw):
+        note(target)
+        return real_connect(target, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "open", open_)
+    monkeypatch.setattr(sqlite3, "connect", connect)
+
+
+def _assert_opened_are_named(opened, store, where):
+    named = {p.resolve() for p in thread_gates._signature_paths(store)}
+    assert opened, f"{where}: the probe saw nothing opened -- it is not measuring"
+    extra = opened - named
+    assert not extra, (
+        f"{where}: a status read opened files the signature does not name, so a "
+        f"write to them would not be noticed: {sorted(map(str, extra))} -- add "
+        "them to thread_gates._signature_paths")
+
+
+def test_the_signature_covers_the_files_a_status_read_opens(tmp_path, monkeypatch):
+    """claunch-52tf7 review: the cache lives on a signature of the run's files,
+    so a loader that grows a fourth file would leave a write it forgot unless
+    the signature grows with it. Measure the paths a status read *actually
+    opens* and require the signature to name every one.
+
+    The earlier version of this test compared ``_signature_paths`` to the same
+    four attributes, a tautology that stayed green if the loader opened
+    another file. Both loader branches are measured: the checkpoint
+    (``load_state``/``load_chart`` prefer it) and the JSON projections
+    (a run with no checkpoint)."""
     _gate_run(tmp_path, [_PICKME])
     st = cflow_store.RunStore(str(tmp_path), "s1")
-    paths = thread_gates._signature_paths(st)
-    # load_state: the checkpoint, else the state projection. load_chart: the
-    # checkpoint, else chart.json. The slot directory is the fourth, so a file
-    # appearing beside them (a run where there was none) moves the signature.
-    assert set(paths) == {st.checkpoint_path, st.state_path, st.chart_path, st.dir}
-    assert paths[-1] == st.dir
-    # and each is really read by a status read: every one of them exists for a
-    # run started the modern way, and its stat is in the signature
-    signature = thread_gates._signature(str(tmp_path), "s1")
-    assert len(signature) == 4 and all(part is not None for part in signature)
+
+    opened = set()
+    with monkeypatch.context() as m:
+        _record_opened_reads(m, opened)
+        thread_gates.clear_run_state_cache()
+        thread_gates.states_of([{"kind": "ask", "ask": "ask2-x",
+                                 "cwd": str(tmp_path), "scope": "s1"}])
+    _assert_opened_are_named(opened, st, "checkpoint branch")
+    # the branch really taken: the modern run has a checkpoint and it is read
+    assert st.checkpoint_path.resolve() in opened
+
+    # The other branch: a run with no checkpoint, whose state and chart are
+    # read from the JSON projections. They must be named too.
+    alt = tmp_path / "no-checkpoint"
+    slot = alt / cflow_store.BASE_DIR / "runs" / "s1"
+    slot.mkdir(parents=True)
+    for name in (cflow_store.STATE_FILE, cflow_store.CHART_FILE):
+        (slot / name).write_bytes((st.dir / name).read_bytes())
+    alt_store = cflow_store.RunStore(str(alt), "s1")
+    assert not alt_store.checkpoint_path.exists()
+
+    opened = set()
+    with monkeypatch.context() as m:
+        _record_opened_reads(m, opened)
+        thread_gates.clear_run_state_cache()
+        thread_gates.states_of([{"kind": "ask", "ask": "ask2-y",
+                                 "cwd": str(alt), "scope": "s1"}])
+    _assert_opened_are_named(opened, alt_store, "projection branch")
+    assert alt_store.state_path.resolve() in opened
+    assert alt_store.chart_path.resolve() in opened
 
 
 def test_a_file_appearing_beside_a_run_moves_the_signature(tmp_path):

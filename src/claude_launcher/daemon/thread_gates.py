@@ -119,9 +119,9 @@ def _signature_paths(st: "cflow_store.RunStore") -> Tuple:
     itself is last, so a file appearing in it -- a receipt beside a run, a run
     where there was none -- moves the signature too. **A loader that grows a
     fourth file must add it here**: the test
-    ``test_the_signature_names_the_files_a_status_read_opens`` pins this list
-    against ``RunStore``, so the omission fails there instead of going stale
-    in production.
+    ``test_the_signature_covers_the_files_a_status_read_opens`` records the
+    paths a real status read opens (through both loader branches) and fails
+    when one of them is not in this list (claunch-52tf7 review).
 
     The directory entry was suspected of invalidating every busy run, because
     ``journal.jsonl`` is appended on each commit. Measured, that is not what it
