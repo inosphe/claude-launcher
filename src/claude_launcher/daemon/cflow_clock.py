@@ -2519,7 +2519,9 @@ class TriggerClock:
         if not facts.get("head"):
             return facts, f"no commit readable in {facts.get('checkout') or cwd}"
         if facts.get("in_review") is None:
-            return facts, "the issue board could not be read"
+            # The reason names which board-read failure it was (claunch-bog3f);
+            # v1 has no retry path here, so it is journalled and left.
+            return facts, v2.board_failure(facts)[0]
         if not facts["in_review"]:
             return facts, f"{scope} holds no issue in_review (no landing request on the board)"
         data = await asyncio.to_thread(v2.landing_data, cwd, scope)

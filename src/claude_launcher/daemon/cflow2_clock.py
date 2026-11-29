@@ -36,6 +36,10 @@ whose driver ended, is not touched), that does what no agent call does:
   (:func:`..cflow2.runtime.complete_trigger`, which removes the record).
   A landing request (:func:`.cflow2_triggers.is_landing`) also tells the
   driver where it was queued or why it was skipped (:func:`landing_block`).
+  A trigger whose failure a later pass can measure differently answers
+  :class:`.cflow2_triggers.Retry` and is performed again
+  (:data:`TRIGGER_DEFER_ATTEMPTS` x :data:`TRIGGER_DEFER_EVERY`) before it is
+  skipped with that reason.
   Delivery is at least once: a claim is marked with this clock's boot, and
   one left by an earlier boot (a restart or a stop between claim and
   completion) or older than :data:`..cflow2.runtime.TRIGGER_CLAIM_STALE` is
@@ -120,13 +124,15 @@ CWDS_STORE = "cflow2-cwds.json"
 def _cwds_store() -> Path:
     return paths.daemon_dir() / CWDS_STORE
 
-#: A landing push whose receiver's queue is declared and not live
-#: (:class:`.cflow2_triggers.Deferred` -- a leader between rounds, measured
-#: 62-75 s on s29) is pushed again this many times, this many seconds apart,
-#: before it is skipped as before (claunch-5dvvn, claunch-az237.6). 6 x 30 s
-#: covers the recur gap (60 s minimum) plus the next run's start with room.
-LANDING_DEFER_ATTEMPTS = 6
-LANDING_DEFER_EVERY = 30.0
+#: A trigger that answered :class:`.cflow2_triggers.Retry` -- the receiver's
+#: queue declared and not live (a leader between rounds, measured 62-75 s on
+#: s29), or an input that could not be read this pass (the issue board held by
+#: another writer) -- is performed again this many times, this many seconds
+#: apart, before it is skipped as before (claunch-5dvvn, claunch-az237.6,
+#: claunch-bog3f). 6 x 30 s covers the recur gap (60 s minimum) plus the next
+#: run's start with room, and the board locks measured so far (< 1 min).
+TRIGGER_DEFER_ATTEMPTS = 6
+TRIGGER_DEFER_EVERY = 30.0
 #: The in-memory attempt count a deferred trigger carries between pushes;
 #: never written to the run.
 DEFERRED_KEY = "_deferred_attempts"
@@ -425,9 +431,10 @@ class Cflow2Clock:
         #: ``(cwd, scope, trigger id)`` claimed and not completed yet, so a
         #: stale re-claim of one still waiting here is not performed twice.
         self._pending_triggers: Set[Tuple[str, str, str]] = set()
-        #: Landing triggers whose push found the receiver's queue declared and
-        #: not live (:class:`.cflow2_triggers.Deferred`), waiting to be pushed
-        #: again: ``(cwd, scope, trigger id)`` -> ``(attempts so far, due at
+        #: Triggers that answered :class:`.cflow2_triggers.Retry` -- the
+        #: receiver's queue declared and not live, or an input (the issue
+        #: board) unreadable this pass -- waiting to be performed again:
+        #: ``(cwd, scope, trigger id)`` -> ``(attempts so far, due at
         #: (time.monotonic), trigger record, driver)``. They stay in
         #: :attr:`_pending_triggers` meanwhile, so a re-claim does not run them
         #: twice; a daemon that stops drops this and the next boot performs
@@ -2215,25 +2222,24 @@ class Cflow2Clock:
             performed, detail = await cflow2_triggers.perform_bounded(
                 self.manager, cwd, scope, trig, cwds=cwds, driver=driver,
                 facts_fn=self.facts_fn, mesh=self.mesh)
-            if not performed and isinstance(detail, cflow2_triggers.Deferred):
+            if not performed and isinstance(detail, cflow2_triggers.Retry):
                 attempt = int(trig.get(DEFERRED_KEY) or 0) + 1
-                if attempt <= LANDING_DEFER_ATTEMPTS:
-                    # The receiver's queue is declared and between rounds: push
-                    # again shortly instead of skipping (claunch-5dvvn). The
-                    # record stays claimed; each wait is journalled so it can
-                    # be counted afterwards.
+                if attempt <= TRIGGER_DEFER_ATTEMPTS:
+                    # The trigger named a reason that a later pass can measure
+                    # differently: perform it again shortly instead of skipping
+                    # (claunch-5dvvn, claunch-bog3f). The record stays claimed;
+                    # each wait is journalled so it can be counted afterwards.
                     with contextlib.suppress(Exception):
                         await asyncio.to_thread(
                             runtime.defer_trigger, cwd, scope, tid, attempt=attempt,
-                            limit=LANDING_DEFER_ATTEMPTS, interval=LANDING_DEFER_EVERY,
+                            limit=TRIGGER_DEFER_ATTEMPTS, interval=TRIGGER_DEFER_EVERY,
                             reason=str(detail))
                     with self._lock:
                         self._deferred_triggers[(cwd, scope, tid)] = (
-                            attempt, time.monotonic() + LANDING_DEFER_EVERY,
+                            attempt, time.monotonic() + TRIGGER_DEFER_EVERY,
                             {**trig, DEFERRED_KEY: attempt}, driver)
                     continue
-                detail = (f"{detail} (the queue stayed not live through "
-                          f"{LANDING_DEFER_ATTEMPTS} retries {LANDING_DEFER_EVERY:g}s apart)")
+                detail = _retries_spent(detail)
             trig = {k: v for k, v in trig.items() if k != DEFERRED_KEY}
             try:
                 await asyncio.to_thread(runtime.complete_trigger, cwd, scope, tid,
@@ -2853,6 +2859,18 @@ def round_block(started: Dict[str, Any]) -> str:
         "round. Call flow_status and continue. A person stops the loop with "
         "'claunch cflow2 recur --cancel' once a round has finished.",
         "---"])
+
+
+def _retries_spent(detail: Any) -> str:
+    """The reason a trigger is finally skipped with, after its last retry:
+    the same failure plus what the waiting was worth."""
+    if isinstance(detail, cflow2_triggers.Deferred):
+        waited = (f"the queue stayed not live through {TRIGGER_DEFER_ATTEMPTS} "
+                  f"retries {TRIGGER_DEFER_EVERY:g}s apart")
+    else:
+        waited = (f"it could not be read through {TRIGGER_DEFER_ATTEMPTS} "
+                  f"retries {TRIGGER_DEFER_EVERY:g}s apart")
+    return f"{detail} ({waited})"
 
 
 def landing_block(scope: str, trig: Dict[str, Any], performed: bool, detail: str) -> str:

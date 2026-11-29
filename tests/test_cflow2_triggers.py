@@ -739,7 +739,7 @@ def _v1_worker_at_request(tmp_path, monkeypatch, lead_same_repo=True):
     engine.start("work", cwd=wcwd, scope="w1")
     engine.report("asked", cwd=wcwd, scope="w1")
     engine.next_step(cwd=wcwd, scope="w1")
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["c-9"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["c-9"], None))
     return lead, work, tip
 
 
@@ -793,7 +793,7 @@ def test_a_v1_child_of_a_parent_holding_both_queues_files_on_the_v1_one(tmp_path
                         lambda *a, **kw: calls.append((a, kw)) or {"added": list(a[0])})
     monkeypatch.setattr(cflow_landing, "head", lambda cwd: "abc123")
     monkeypatch.setattr(cflow_landing, "branch", lambda cwd: "w1-feature")
-    monkeypatch.setattr(cflow_landing, "in_review_of", lambda cwd, session: ["c-1"])
+    monkeypatch.setattr(cflow_landing, "in_review_probe", lambda cwd, session, **kw: (["c-1"], None))
     clock = cflow_clock.TriggerClock(Manager(Session("lead", lead),
                                              Session("w1", work, parent="lead")))
     ok, detail = asyncio.run(clock._enqueue_landing(str(work), "w1"))
@@ -1174,8 +1174,8 @@ def test_a_push_to_a_leader_between_rounds_is_retried_until_its_next_run(tmp_pat
     # deferred: not completed, not skipped, journalled, nothing delivered yet
     assert asyncio.run(clock.run_triggers()) == []
     [ev] = _events(work, "w1", "trigger_deferred")
-    assert ev["attempt"] == 1 and ev["limit"] == cflow2_clock.LANDING_DEFER_ATTEMPTS
-    assert ev["interval"] == cflow2_clock.LANDING_DEFER_EVERY
+    assert ev["attempt"] == 1 and ev["limit"] == cflow2_clock.TRIGGER_DEFER_ATTEMPTS
+    assert ev["interval"] == cflow2_clock.TRIGGER_DEFER_EVERY
     assert "not live now" in ev["reason"]
     assert not _events(work, "w1", "trigger_skipped")
     assert [t for t in w1.delivered if "landing request routed" in t] == []
@@ -1200,8 +1200,8 @@ def test_a_push_to_a_leader_between_rounds_is_retried_until_its_next_run(tmp_pat
 
 
 def test_a_queue_that_stays_not_live_is_skipped_after_the_last_retry(tmp_path, monkeypatch):
-    monkeypatch.setattr(cflow2_clock, "LANDING_DEFER_EVERY", 0.0)
-    monkeypatch.setattr(cflow2_clock, "LANDING_DEFER_ATTEMPTS", 2)
+    monkeypatch.setattr(cflow2_clock, "TRIGGER_DEFER_EVERY", 0.0)
+    monkeypatch.setattr(cflow2_clock, "TRIGGER_DEFER_ATTEMPTS", 2)
     _, work, w1, mgr = _between_rounds(tmp_path)
     clock = _clock(mgr)
     clock.scan(now=T0 + 3)
@@ -1217,3 +1217,94 @@ def test_a_queue_that_stays_not_live_is_skipped_after_the_last_retry(tmp_path, m
     assert clock._deferred_triggers == {}
     [block] = [t for t in w1.delivered if "landing request routed" in t]
     assert "NOT queued" in block
+
+
+# -- a board read that failed (claunch-bog3f) -------------------------------------
+
+
+def _board_down(reason, retryable):
+    facts = dict(FACTS, in_review=None,
+                 in_review_why={"reason": reason, "retryable": retryable})
+    return lambda cwd, session: dict(facts, session=session)
+
+
+def test_a_board_read_that_timed_out_is_performed_again(tmp_path):
+    """The read answered a failure a later pass can measure differently (the
+    board held by another writer past READ_TIMEOUT). The request is not
+    skipped on the first pass: the trigger is performed again, and the driver
+    hears 'queued' when the board answers."""
+    lead, work = _dirs(tmp_path)
+    _start(lead, LEAD, "lead")
+    _start(work, WORKER, "w1")
+    w1 = Session("w1", work, parent="lead")
+    mgr = Manager(Session("lead", lead), w1)
+    runtime.report("req", cwd=str(work), scope="w1", now=T0 + 1)
+    timed_out = "the board did not answer within 10s (bd list)"
+    clock = _clock(mgr, facts_fn=_board_down(timed_out, True))
+    clock.scan(now=T0 + 2)
+
+    assert asyncio.run(clock.run_triggers()) == []
+    [ev] = _events(work, "w1", "trigger_deferred")
+    assert ev["reason"] == timed_out and ev["attempt"] == 1
+    assert not _events(work, "w1", "trigger_skipped")
+    assert w1.delivered == []
+    assert len(_state(work, "w1")["triggers"]) == 1
+
+    # The board answers on a later pass: the same record is performed.
+    clock.facts_fn = lambda cwd, session: dict(FACTS, session=session)
+    for key, (n, _, trig, drv) in list(clock._deferred_triggers.items()):
+        clock._deferred_triggers[key] = (n, 0.0, trig, drv)
+    [(_, _, _, ok, detail)] = asyncio.run(clock.run_triggers())
+    assert ok, detail
+    assert set(_items(lead, "lead")) == {"c-1", "c-2"}
+    assert _state(work, "w1")["triggers"] == []
+    [block] = [t for t in w1.delivered if "landing request routed" in t]
+    assert "result: queued" in block
+
+
+def test_a_board_that_cannot_be_read_at_all_is_skipped_at_once(tmp_path):
+    """The other half of the classification: no board (or br missing, a
+    policy refusal, unparseable output) answers the same way however often it
+    is tried, so the trigger ends at once and its reason says which failure
+    it was."""
+    lead, work = _dirs(tmp_path)
+    _start(lead, LEAD, "lead")
+    _start(work, WORKER, "w1")
+    w1 = Session("w1", work, parent="lead")
+    mgr = Manager(Session("lead", lead), w1)
+    runtime.report("req", cwd=str(work), scope="w1", now=T0 + 1)
+    no_board = f"{work} has no issue board (no board)"
+    clock = _clock(mgr, facts_fn=_board_down(no_board, False))
+    clock.scan(now=T0 + 2)
+
+    [(_, _, _, ok, detail)] = asyncio.run(clock.run_triggers())
+    assert not ok and detail == no_board
+    assert _events(work, "w1", "trigger_deferred") == []
+    assert [e["reason"] for e in _events(work, "w1", "trigger_skipped")] == [no_board]
+    [block] = [t for t in w1.delivered if "landing request routed" in t]
+    assert f"result: NOT queued -- {no_board}" in block
+
+
+def test_a_timed_out_board_is_skipped_with_its_retries_counted(tmp_path, monkeypatch):
+    """Exhaustion says what was waited for, and it is the measurement's own
+    wording -- not the queue's (claunch-bog3f)."""
+    monkeypatch.setattr(cflow2_clock, "TRIGGER_DEFER_EVERY", 0.0)
+    monkeypatch.setattr(cflow2_clock, "TRIGGER_DEFER_ATTEMPTS", 2)
+    lead, work = _dirs(tmp_path)
+    _start(lead, LEAD, "lead")
+    _start(work, WORKER, "w1")
+    w1 = Session("w1", work, parent="lead")
+    mgr = Manager(Session("lead", lead), w1)
+    runtime.report("req", cwd=str(work), scope="w1", now=T0 + 1)
+    timed_out = "the board did not answer within 10s (bd list)"
+    clock = _clock(mgr, facts_fn=_board_down(timed_out, True))
+    clock.scan(now=T0 + 2)
+
+    assert asyncio.run(clock.run_triggers()) == []
+    assert asyncio.run(clock.run_triggers()) == []
+    [(_, _, _, ok, detail)] = asyncio.run(clock.run_triggers())
+    assert not ok
+    assert detail == f"{timed_out} (it could not be read through 2 retries 0s apart)"
+    assert [e["reason"] for e in _events(work, "w1", "trigger_skipped")] == [detail]
+    [block] = [t for t in w1.delivered if "landing request routed" in t]
+    assert "NOT queued" in block and timed_out in block

@@ -1890,7 +1890,8 @@ nodes:
 - `$facts`는 trigger의 `push` 식에서만 읽는다(다른 식에서 `$facts`·`$each`를 읽으면 검사 오류
   `facts-outside-trigger`, push 식에서 컬렉션 함수를 쓰면 `trigger-collection-read`). 데몬이 실행 시점에 잰다:
   `head`(드라이버 세션 checkout의 HEAD. 런의 cwd에서 잰다), `branch`, `in_review`(드라이버 세션이
-  assignee인 in_review 이슈 id 목록), `session`. `$each`는 `each` 목록의 항목이다.
+  assignee인 in_review 이슈 id 목록), `in_review_why`(보드를 읽지 못했을 때 그 실패:
+  `{reason, retryable}`. 읽혔으면 null), `session`. `$each`는 `each` 목록의 항목이다.
 - 위임된 하위 트리 안의 노드에는 `push`와 `enqueue-landing`을 쓸 수 없다(검사 오류
   `trigger-in-delegation`). `briefing`과 `checks`는 쓸 수 있고 런의 드라이버 세션을
   대상으로 실행한다.
@@ -1929,11 +1930,21 @@ nodes:
     (`takes landings for another repository (<저장소>), not the worker's (<저장소>)`,
     claunch-u7nu3) — 같은 저장소의 leader가 옆에 있으면 그쪽이 받는다.
   - 대상이 없으면 `trigger_skipped`(지나간 세션과 사유)를 남기고 데몬 로그에 경고를
-    쓴다. 예외는 수신자가 회차 사이에 있는 경우다(claunch-az237.6): 큐를 선언한 슬롯이
-    있고 그 런이 `done` 등으로 살아 있지 않으면(`Target.deferred`) 데몬 클록이 30초
-    간격으로 최대 6회 다시 push하고, 시도마다 `trigger_deferred`(attempt·limit·
-    interval·reason)를 남긴다. 그동안 기록은 claim된 채 남는다. 6회 뒤에도 서지 않으면
-    `trigger_skipped`다. `claunch gate landing-target`도 같은 경우 10초 간격으로 최대
+    쓴다. 예외는 실패가 나중 패스에서 다르게 잴 수 있는 경우다 — 그런 trigger는
+    `Retry` 사유를 돌려주고, 데몬 클록이 30초 간격으로 최대 6회 다시 수행하고,
+    시도마다 `trigger_deferred`(attempt·limit·interval·reason)를 남긴다. 그동안
+    기록은 claim된 채 남는다. 6회 뒤에도 같으면 `trigger_skipped`이고 사유에 그
+    대기가 붙는다. 두 경우가 이 경로를 쓴다:
+    - 수신자가 회차 사이에 있다(claunch-az237.6): 큐를 선언한 슬롯이 있고 그 런이
+      `done` 등으로 살아 있지 않은 경우(`Target.deferred`).
+    - 보드를 읽지 못했다(claunch-bog3f): 보드 툴이 10초 안에 답하지 않았거나,
+      락·과부하로 시작하지 못했거나, 일시 상태를 말하며 거절한 경우다.
+      재시도해도 같은 실패(툴 미설치, 보드 없음, 정책 거절, 출력 손상, 예상과
+      다른 데이터베이스)는 곧바로 skip이고, 사유가 어느 실패였는지를 적는다 —
+      `cflow/landing.py`의 `BoardUnreadable`이 사유와 `retryable`을 함께 들고
+      `$facts.in_review_why`로 올라온다. v1 시계는 재시도 없이 같은 사유를 적는다.
+
+    수신자가 회차 사이인 경우를 `claunch gate landing-target`도 10초 간격으로 최대
     80초(`--deferred-wait`) 다시 묻는다. 대체 대상으로 넣었으면 `trigger_done`의 사유가 지나간 세션과 대상
     (`fell back to '<세션>' at <cwd>`)을 적는다.
   - `parent:landing`이 mesh leader의 큐에 닿으면(부모 없음, 병합할 수 있는 조상 없음,
@@ -4214,7 +4225,7 @@ slot 이름에 접미(`runs/s15@main`)와 디렉터리 한 층(`runs/<daemon>/s1
 | `runtime.collection_view(cwd, scope) -> dict` | 같은 곳 | 컬렉션 요약(웹, MCP, status) |
 | `runtime.claim_triggers(cwd, scope, *, boot, now, held=()) -> list` | 같은 곳 | 표시되지 않은 trigger와 풀린 trigger에 표시하고 돌려준다(기록은 남는다). `held`는 호출자가 아직 들고 있는 id |
 | `runtime.complete_trigger(cwd, scope, tid, performed, detail)` | 같은 곳 | 기록을 지우고 `trigger_done`/`trigger_skipped` 기록 |
-| `runtime.defer_trigger(cwd, scope, tid, *, attempt, limit, interval, reason)` | 같은 곳 | 기록을 남긴 채 `trigger_deferred` 기록(수신자가 회차 사이인 착지 push) |
+| `runtime.defer_trigger(cwd, scope, tid, *, attempt, limit, interval, reason)` | 같은 곳 | 기록을 남긴 채 `trigger_deferred` 기록(다음 패스에서 다르게 잴 수 있는 실패 — 수신자가 회차 사이인 착지 push, 읽히지 않은 보드) |
 | `runtime.watch_due(cwd, scope, now) -> list` | 같은 곳 | 지금 확인할 (컬렉션, key, probe, env, on) 목록 |
 | `runtime.watch_apply(cwd, scope, name, key, code, now)` | 같은 곳 | probe 결과를 `on`대로 적용(주체 daemon) |
 | `runtime.holders(name, session, cwds) -> list` | 같은 곳 | 드라이버가 `session`이고 컬렉션 `name`을 선언한 살아 있는 v2 런의 (cwd, scope) |

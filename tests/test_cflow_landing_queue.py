@@ -391,7 +391,7 @@ def test_a_childs_trigger_files_its_request_on_the_parents_queue(proj, feature, 
     lcwd = state_mod.resolve_cwd(str(proj))
     engine.start("lead", cwd=lcwd, scope="lead")
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     # The worker may already be gone: the request stands either way.
     clock = cflow_clock.TriggerClock(_Manager([
         _Session("lead", lcwd), _Session("w1", wcwd, parent="lead", exited=True),
@@ -419,7 +419,7 @@ def test_a_trigger_that_cannot_file_says_why(proj, feature, monkeypatch, parent,
     lcwd = state_mod.resolve_cwd(str(proj))
     engine.start(workflow, cwd=lcwd, scope="lead")
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: issues)
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (issues, None))
     clock = cflow_clock.TriggerClock(_Manager([
         _Session("lead", lcwd), _Session("w1", wcwd, parent=parent),
     ]))
@@ -482,7 +482,7 @@ def test_a_root_worker_files_on_its_sibling_root_leader(proj, feature, monkeypat
     lcwd = state_mod.resolve_cwd(str(proj))
     engine.start("lead", cwd=lcwd, scope="lead")
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     performed, detail = _fallback_run(
         wcwd, [_Session("lead", lcwd)], {"w1": ["worker"], "lead": ["leader"]},
     )
@@ -505,7 +505,7 @@ def test_a_parent_that_cannot_merge_hands_the_request_to_the_grandparent(
         other = _other_checkout(proj)
         engine.start("lead", cwd=other, scope="mid")   # a queue nobody drives
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     # The grandparent need not hold the leader role: it is a direct ancestor
     # holding merger (claunch-lhgfx).
     performed, detail = _fallback_run(
@@ -525,7 +525,7 @@ def test_the_parents_own_queue_wins_over_the_mesh_leader(proj, feature, monkeypa
     engine.start("lead", cwd=lcwd, scope="lead")
     engine.start("lead", cwd=mid, scope="mid")     # the parent holds a queue too
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     performed, detail = _fallback_run(
         wcwd, [_Session("lead", lcwd), _Session("mid", mid)],
         {"w1": ["worker"], "lead": ["leader"], "mid": ["worker", "merger"]}, parent="mid",
@@ -542,7 +542,7 @@ def test_a_leader_beside_a_parent_that_cannot_merge_takes_the_request(proj, feat
     lcwd = state_mod.resolve_cwd(str(proj))
     engine.start("lead", cwd=lcwd, scope="lead")
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     performed, detail = _fallback_run(
         wcwd, [_Session("lead", lcwd), _Session("top", lcwd)],
         {"w1": ["worker"], "lead": ["leader"], "top": []}, parent="top",
@@ -566,7 +566,7 @@ def test_a_leader_that_is_no_sibling_or_ancestor_is_refused(
     lcwd = state_mod.resolve_cwd(str(proj))
     engine.start("lead", cwd=lcwd, scope="lead")
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     performed, detail = _fallback_run(
         wcwd,
         [_Session("lead", lcwd, parent=lead_parent)] + [_Session(s, lcwd) for s in sessions],
@@ -584,7 +584,7 @@ def test_a_leader_with_two_queue_runs_in_this_repository_takes_the_first(proj, f
     engine.start("lead", cwd=lcwd, scope="lead")
     engine.start("lead", cwd=other, scope="lead")
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     performed, detail = _fallback_run(
         wcwd, [_Session("lead", lcwd)], {"w1": ["worker"], "lead": ["leader"]},
     )
@@ -598,7 +598,7 @@ def test_a_leader_with_two_queue_runs_in_this_repository_takes_the_first(proj, f
 def test_a_leader_without_a_queue_run_is_a_skip(proj, feature, monkeypatch):
     lcwd = state_mod.resolve_cwd(str(proj))      # no run started here
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     performed, detail = _fallback_run(
         wcwd, [_Session("lead", lcwd)], {"w1": ["worker"], "lead": ["leader"]},
     )
@@ -611,7 +611,7 @@ def test_a_mesh_without_a_leader_is_a_skip(proj, feature, monkeypatch):
     lcwd = state_mod.resolve_cwd(str(proj))
     engine.start("lead", cwd=lcwd, scope="lead")
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     performed, detail = _fallback_run(
         wcwd, [_Session("lead", lcwd)], {"w1": ["worker"], "lead": ["reviewer"]},
     )
@@ -627,7 +627,7 @@ def test_the_leaders_run_in_another_repository_is_not_taken(proj, feature, monke
     other = _other_checkout(proj, "elsewhere", same_repo=False)
     engine.start("lead", cwd=other, scope="lead")
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     clock = _fallback_clock(
         wcwd, [_Session("lead", other)], {"w1": ["worker"], "lead": ["leader"]},
     )
@@ -654,7 +654,7 @@ def test_a_parent_with_two_queue_runs_is_not_bypassed(proj, feature, monkeypatch
     engine.start("lead", cwd=lcwd, scope="mid")
     engine.start("lead", cwd=other, scope="mid")
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     performed, detail = _fallback_run(
         wcwd, [_Session("lead", lcwd), _Session("mid", lcwd, parent="lead")],
         {"w1": ["worker"], "lead": ["leader"], "mid": ["worker", "merger"]}, parent="mid",
@@ -675,7 +675,7 @@ def test_a_parent_with_a_queue_but_no_merger_role_is_passed_over(proj, feature, 
     engine.start("lead", cwd=lcwd, scope="lead")
     engine.start("lead", cwd=mid, scope="mid")
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     performed, detail = _fallback_run(
         wcwd, [_Session("lead", lcwd), _Session("mid", mid, parent="lead")],
         {"w1": ["worker"], "lead": ["leader"], "mid": ["worker"]}, parent="mid",
@@ -839,7 +839,7 @@ def test_a_worker_in_several_meshes_goes_to_the_first_activated_leader(proj, fea
     engine.start("lead", cwd=lcwd, scope="lead")
     engine.start("lead", cwd=other, scope="lead-b")
     wcwd = _worker_at_request(feature)
-    monkeypatch.setattr(landing, "in_review_of", lambda repo, session: ["x-1"])
+    monkeypatch.setattr(landing, "in_review_probe", lambda repo, session, **kw: (["x-1"], None))
     meshes = _Meshes(_Mesh({"w1": ["worker"], "lead": ["leader"]}, name="m-a"),
                      _Mesh({"w1": ["worker"], "lead-b": ["leader"]}, name="m-b"))
     # Two eligible leaders, one per mesh: not an error. The one activated
