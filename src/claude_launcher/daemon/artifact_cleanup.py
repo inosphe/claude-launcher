@@ -128,7 +128,8 @@ def _expired(record: dict, now: float) -> bool:
 
     Deleting a schedule on a value nobody can read would be a guess about a
     request that may still be live, so the sweep leaves the record where it is
-    and costs one log line while it stays.
+    and costs one line when it is first seen for as long as it stays (repeats
+    are counted and reported in the periodic summary -- `_note_unreadable`).
     """
     expires_at = _expires_at(record)
     return expires_at is not None and expires_at <= now
@@ -606,6 +607,16 @@ class Cleanup:
         are still unreadable and how many lines they suppressed in the window,
         so the last word on the record still says it is not fixed.
 
+        Two counts are kept per record, because they answer different
+        questions: ``suppressed`` is the record's own total since it was first
+        seen (the resolution line reports it -- "how much noise was this
+        record") and ``window`` is how much of that total the open summary
+        window holds. The summary reports the window counter; a resolution
+        removes the resolved record's ``window`` share of it and nothing else
+        (claunch-o58gn: subtracting ``suppressed`` from a counter the last
+        summary had already flattened made the next summary under-report every
+        record still unreadable).
+
         The mark lives in daemon memory, not in the record: ``scheduled.json``
         is the user's file, and another reader may parse it, so its format is
         not ours to extend. The price is one more first line per record after
@@ -615,17 +626,20 @@ class Cleanup:
             entry = self._unreadable.get(session)
             first = entry is None
             if first:
-                self._unreadable[session] = {"suppressed": 0}
+                self._unreadable[session] = {"suppressed": 0, "window": 0}
                 if self._unreadable_reported_at is None:
                     self._unreadable_reported_at = now
             else:
                 entry["suppressed"] += 1
+                entry["window"] += 1
                 self._unreadable_suppressed += 1
             due = (not first
                    and now - self._unreadable_reported_at >= UNREADABLE_SUMMARY_SECONDS)
             summary = (len(self._unreadable), self._unreadable_suppressed) if due else None
             if due:
                 self._unreadable_suppressed = 0
+                for item in self._unreadable.values():
+                    item["window"] = 0
                 self._unreadable_reported_at = now
         if first:
             log.info("cleanup: schedule for %s has an unreadable expires_at"
@@ -642,15 +656,20 @@ class Cleanup:
         The two outcomes lead to different follow-ups -- a readable value
         means somebody fixed the file, a missing record means something else
         removed it -- so they are two messages. Each carries the number of
-        repeated lines it suppressed while it was unreadable, so the reader
+        repeated lines it suppressed since it was first seen, so the reader
         knows how much of the noise this record stood for.
+
+        The open summary window loses only this record's ``window`` share of
+        its count. Its ``suppressed`` total is its own history and reaches past
+        the last summary, so subtracting that from a flattened window counter
+        would take other records' lines with it (claunch-o58gn).
         """
         with self._unreadable_lock:
             entry = self._unreadable.pop(session, None)
             if entry is None:
                 return
             self._unreadable_suppressed = max(
-                0, self._unreadable_suppressed - entry["suppressed"])
+                0, self._unreadable_suppressed - entry["window"])
             if not self._unreadable:
                 self._unreadable_suppressed = 0
                 self._unreadable_reported_at = None

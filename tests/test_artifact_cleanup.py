@@ -1213,6 +1213,78 @@ def test_the_suppressed_lines_are_summarized_with_counts(setup, caplog, monkeypa
     assert "3 repeated line(s)" in summary[0]
 
 
+def _two_unreadable(service, values=("soon", "whenever")):
+    for name, value in zip(("s1", "s10"), values):
+        service.schedule(name, "busy")
+        _unreadable_schedule(service, name, value)
+
+
+def test_a_resolution_leaves_the_rest_of_the_window_counted(setup, caplog, monkeypatch):
+    # claunch-o58gn: the summary counts the lines the *window* swallowed, and a
+    # record resolving inside that window must remove only its own share of it.
+    # The resolved record carries how many repeats it suppressed since it was
+    # first seen (that number answers "how much noise was this record"), but
+    # subtracting *that* from a window counter flattened by the last summary
+    # under-reported every record still unreadable (reviewer's 15 read as 7).
+    monkeypatch.setattr(ac, "UNREADABLE_SUMMARY_SECONDS", 1800.0)
+    service, _, _, _ = setup
+    _two_unreadable(service)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=ac.__name__):
+        # Window 1: three repeats for s1 and two for s10.
+        for offset in (0.0, 60.0, 120.0):
+            service._drop_expired(1000.0 + offset)
+        service._drop_expired(2800.0)          # s1 is the third repeat: summary
+        # Window 2: s10 keeps being suppressed after the summary, s1 too.
+        for offset in (2860.0, 2920.0):
+            service._drop_expired(1000.0 + offset)
+        service._schedule_file("s1").unlink()
+        service._drop_expired(2980.0)          # s10 counts; s1 resolves
+        service._drop_expired(4600.0)          # next summary
+
+    summaries = [m for m in _messages(caplog) if "still have an unreadable" in m]
+    assert len(summaries) == 2
+    # Window 1: s1's three repeats and s10's two -- 5 lines.
+    assert "2 scheduled record(s)" in summaries[0]
+    assert "5 repeated line(s)" in summaries[0]
+    # Window 2: s10's five lines (the one after the summary included), s1's
+    # two removed by its resolution.
+    assert "1 scheduled record(s)" in summaries[1]
+    assert "5 repeated line(s)" in summaries[1]
+    # The resolved line still carries this record's own total, not the window's.
+    assert any("schedule for s1 is gone; 5 repeated line(s)" in m
+               for m in _messages(caplog))
+
+
+def test_a_record_after_the_summary_belongs_to_the_next_window(setup, caplog, monkeypatch):
+    # The line the summary reports is a point in the pass, not the whole pass:
+    # a record processed after it in the same pass is counted into the next
+    # window. Measured on master as 59 + 1 = 60 -- the split moves a line
+    # between windows, it never drops one. Pinned here so a fix to the window
+    # accounting cannot quietly change it (claunch-o58gn).
+    monkeypatch.setattr(ac, "UNREADABLE_SUMMARY_SECONDS", 1800.0)
+    service, _, _, _ = setup
+    _two_unreadable(service)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=ac.__name__):
+        for offset in (0.0, 60.0, 120.0):
+            service._drop_expired(1000.0 + offset)
+        service._drop_expired(2800.0)          # summary on s1, then s10 counts
+        service._drop_expired(2860.0)
+        service._drop_expired(4600.0)          # next summary
+
+    summaries = [m for m in _messages(caplog) if "still have an unreadable" in m]
+    assert len(summaries) == 2
+    # s10's line taken after the summary is not in the first window: s1 made
+    # three repeats, s10 two, and the summary fired on s1's -- 5, not 6.
+    assert "5 repeated line(s)" in summaries[0]
+    # It is the second window's first line and nothing was lost: that carry,
+    # the following pass's two, and s1's repeat that fired this summary.
+    assert "4 repeated line(s)" in summaries[1]
+
+
 def test_scheduling_over_an_unreadable_expiry_starts_a_fresh_record(setup, monkeypatch):
     # An unreadable clock cannot be inherited: carrying it forward would leave a
     # record that never expires for the sweep and never gives up for the clock.
