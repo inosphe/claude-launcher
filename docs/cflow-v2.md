@@ -213,6 +213,20 @@ stdio MCP·CLI는 `CLAUNCH_SESSION`이 같은 환경의 세션 토큰(`CLAUNCH_M
 변경 전 데몬) 이 데몬 프로세스가 기동 backfill을 아직 돌리지 않았으면 거절하지 않고
 시작 응답의 `access_check`에 경고만 싣는다.
 
+#### 시작의 차트 스냅샷과 이벤트 루프 (claunch-5jwx2)
+
+`runtime.start`는 슬롯 락을 잡은 채 런의 `chart.json` 스냅샷을 먼저 쓰고 그다음
+상태를 만든다(한 트랜잭션, `_start_txn`). 그 스냅샷(`RunStore.write_chart` — IR
+직렬화와 fsync가 붙은 원자 교체)은 차트가 클수록 비싸고, 세션 생성 경로
+(`daemon/onboard`)는 데몬의 이벤트 루프에서 이 시작을 부른다. 그래서 시작에는
+두 드라이버가 있다: `start`(지금까지처럼 부른 스레드에서 스냅샷을 쓴다)와
+`start_async`(스냅샷만 워커 스레드에서 쓰고, 상태 dict·`started` 이벤트·루트
+진입·저장은 부른 스레드에서 한다). 세션 생성 경로와 `daemon/cflow2_web.start_run_async`
+는 비동기 드라이버를 쓴다. `write_chart`는 자체 락을 잡지 않으므로 슬롯 락을 쥔
+채 워커에서 불러도 교착이 없다. 차트 객체는 스냅샷 뒤에 변하지 않는다(시작 입력은
+`inputs.apply`가 복사본에 적용한다). 그 밖의 호출자(CLI, stdio MCP, 데몬의 착지·재기동
+클록 스레드)는 동기 `start`를 그대로 쓴다.
+
 #### verify
 
 - 표기: 명령 문자열, argv 목록, 또는 `{run, timeout}`(`run` 대신 v1 키 `command`도
