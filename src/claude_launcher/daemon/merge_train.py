@@ -80,9 +80,9 @@ def config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     timeout = _positive(cfg.get("merge_train_timeout"), merge_train.TOOL_TIMEOUT)
     # The window queue is not the measurement: raising the tool's bound must
     # not also make a stuck train sit twice as long waiting for a grant
-    # (s7431 review). Its own default is half an hour -- shorter than the
-    # tool's hour, which is what an unset key inherited until now.
-    window_wait = _positive(cfg.get("merge_train_window_wait"), merge_train.WINDOW_WAIT)
+    # (s7431 review). Its default is the tool's own constant -- what both
+    # bounds were until now -- so an install that sets nothing is unchanged.
+    window_wait = _positive(cfg.get("merge_train_window_wait"), merge_train.TOOL_TIMEOUT)
     try:
         workers = max(1, int(cfg.get("merge_train_workers", merge_train.WORKERS)))
     except (TypeError, ValueError):

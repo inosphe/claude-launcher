@@ -995,7 +995,7 @@ DAEMON_DEFAULTS = {
     # operator raise the bounds without a code change. The defaults are the
     # constants' values.
     "merge_train_timeout": 3600.0,
-    "merge_train_window_wait": 1800.0,
+    "merge_train_window_wait": 3600.0,
     "merge_train_workers": 1,
     # World-model simulations (sim/store.py, claunch-efnbt): the pi profiles
     # a new simulation's interpreter (B) and judge (C) run on, and the model
