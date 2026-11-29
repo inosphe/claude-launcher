@@ -19,7 +19,7 @@ T7 the rail lists every nudged ask of a session, not the rail's reply cap:
 
 import pytest
 
-from claude_launcher.daemon import ask_nudge
+from claude_launcher.daemon import ask_nudge, thread_gates
 from claude_launcher.cflow2 import runtime as cflow_runtime
 from claude_launcher.threads import store as S
 
@@ -143,6 +143,11 @@ def test_t4_settled_and_closed_asks_are_not_nudged(st, tmp_path, monkeypatch):
 
     # The run ended: nothing it posted still waits.
     monkeypatch.setattr(cflow_runtime, "status", lambda **_kw: {"status": "done", "asks": [], "choices": []})
+    # claunch-52tf7: the run-state read is reused while the run's own files are
+    # unchanged, and this fake slot has no files to notice a change in — a test
+    # that swaps the reader itself drops what was read before, as a caller
+    # would after a write the files did not record.
+    thread_gates.clear_run_state_cache()
     assert not ask_nudge.gate_open({"data": {"gate": {"kind": "ask", "ask": "ask2-live",
                                                      "cwd": "/run", "scope": "s1@main"}}})
 

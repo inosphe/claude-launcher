@@ -175,7 +175,8 @@ from aiohttp import web
 
 from ..threads import guest_brief
 from ..threads import store as thread_store
-from . import actors, paths, shadow_threads, talk_links, thread_gates, thread_images, thread_notices, uploads
+from . import (actors, paths, shadow_threads, shared_reads, talk_links, thread_gates,
+               thread_images, thread_notices, uploads)
 
 log = logging.getLogger(__name__)
 
@@ -1282,7 +1283,21 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         res["rev"] = rev
         return web.json_response(res, headers=headers)
 
+    @shared_reads.shared("threads-rail")
     async def h_rail(_request):
+        """The dashboard's thread rail: every session's reply cards and the
+        asks a nudge went out for (claunch-628aj).
+
+        Built from the whole thread store -- 1.4 MB on the daemon that
+        measured it, 114-213 ms in-process and a 0.86 s median over HTTP
+        because every dashboard polls it. It depends on its own path and the
+        store, and on nothing about the caller, so it is served through
+        :mod:`daemon.shared_reads`: a write under ``/api/threads`` or a nudge
+        tick drops it, and anything else is bounded by its ``max_age`` -- the
+        1.5 s ceiling in :data:`shared_reads.PER_NAME_MAX_AGE`, which covers
+        the writers that reach the thread store without a request under that
+        prefix (a fleet human-step card, an operator conversation, a fleet
+        proposal's background post)."""
         res, err = await call(threads.rail)
         if err:
             return err

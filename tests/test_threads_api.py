@@ -4,9 +4,13 @@ session when the user writes."""
 
 import asyncio
 import json
+import os
 import re
+import sqlite3
+import time
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import unquote
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -14,7 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from claude_launcher.cflow2 import frontend as cflow_frontend
 from claude_launcher.cflow2 import runtime as cflow_runtime
 from claude_launcher.cflow2 import store as cflow_store
-from claude_launcher.daemon import thread_gates, threads_api
+from claude_launcher.daemon import shared_reads, thread_gates, threads_api
 from claude_launcher.threads import store as S
 
 
@@ -83,10 +87,18 @@ class FakeManager:
         return {"can_spawn": not self.spawn_blocked, "blocked_by": list(self.spawn_blocked)}
 
 
-def run(tmp_path, scenario, names=("s1", "s2"), sessions=None):
+def run(tmp_path, scenario, names=("s1", "s2"), sessions=None, shared=None):
+    """Serve the thread routes over a throwaway store and run ``scenario``.
+
+    ``shared`` puts a :class:`daemon.shared_reads.SharedReads` behind the app,
+    the way the daemon's own ``build_app`` does -- including its middleware, so
+    a write the rules name drops a stored answer (claunch-628aj). Without it
+    the routes run as written, as they do in every test that predates it."""
     mgr = FakeManager(list(sessions) if sessions is not None else [FakeSession(n) for n in names])
-    app = web.Application()
+    app = web.Application(middlewares=[shared_reads.build_middleware()] if shared else [])
     app["manager"] = mgr
+    if shared:
+        app["shared_reads"] = shared
     threads_api.install(app, S.ThreadStore(tmp_path / "threads.sqlite3"))
 
     async def go():
@@ -1973,9 +1985,10 @@ def test_a_resend_after_its_notice_settled_still_gets_its_own_queue_slot(home, t
 
 # -- a cflow run gate posted into a thread (claunch-1kd6q) -------------------
 
-def _gate_run(tmp_path, body, scope="s1"):
+def _gate_run(tmp_path, body, scope="s1", *, force=False):
     """A live v2 run in ``tmp_path`` (scope ``s1`` unless given) whose body is
-    ``body``.
+    ``body``. ``force`` replaces the run already in that slot, as a restart
+    does (claunch-52tf7's restarted-slot test).
 
     A ``choose`` node is a body item with its own id (as in a compiled chart),
     not a task key; ``askme`` is a task that parks on a person's ask."""
@@ -1983,7 +1996,7 @@ def _gate_run(tmp_path, body, scope="s1"):
             "nodes": {"askme": {"ask": {"prompt": "approve?", "otherwise": "human"}}},
             "body": body}
     chart = cflow_frontend.compile_text(json.dumps(flow, ensure_ascii=False))
-    cflow_runtime.start(chart, caps={}, now=1_000.0, cwd=str(tmp_path), scope=scope)
+    cflow_runtime.start(chart, caps={}, now=1_000.0, cwd=str(tmp_path), scope=scope, force=force)
 
 
 #: A choice only the person can take.
@@ -2136,6 +2149,413 @@ def test_an_unreadable_run_keeps_the_gate_ask_counted(tmp_path, monkeypatch):
         read = await req("GET", f"/api/threads/{tid}")
         assert read["messages"][-1]["data"]["gate"]["state"] == "unknown"
     run(tmp_path, scenario)
+
+
+# -- the run-state read behind the gate judgement is reused (claunch-52tf7) ---
+
+def _reads(monkeypatch):
+    """Count the real run status reads ``staes_of`` makes, without changing
+    what they return. Returns the list the count goes in."""
+    calls = []
+    real = thread_gates.cflow_runtime.status
+
+    def counted(*a, **kw):
+        calls.append(kw.get("scope") or (a[1] if len(a) > 1 else a))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(thread_gates.cflow_runtime, "status", counted)
+    return calls
+
+
+def test_a_poll_reuses_the_run_state_it_read_before(tmp_path, monkeypatch):
+    """claunch-52tf7: the pane asks ``GET /api/threads/index`` every 3 s, and
+    each ask used to read every waiting run again -- 55 reads (4.0 s) for the
+    100 open gate asks the issue measured. Two polls with nothing changed read
+    each run once, and both answers come out the same."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (choice,) = st["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        thread_gates.clear_run_state_cache()
+
+        calls = _reads(monkeypatch)
+        first = await req("GET", "/api/threads/index?session=s1")
+        after_first = len(calls)
+        second = await req("GET", "/api/threads/index?session=s1")
+        assert after_first >= 1                              # the first poll read it
+        assert len(calls) == after_first                     # the second did not
+        assert first == second
+        assert {t["id"]: t for t in first["threads"]}[tid]["open_asks"] == 1
+    run(tmp_path, scenario)
+
+
+def test_a_run_that_moves_is_read_again_on_the_next_poll(tmp_path, monkeypatch):
+    """The reuse is bounded by the run's own files, not a clock: when the run
+    answers the gate in the panel, the next poll reads it and the 「답변 대기」
+    list drops the ask (claunch-8aw16.1's judgement, kept -- claunch-52tf7)."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (choice,) = st["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        thread_gates.clear_run_state_cache()
+
+        calls = _reads(monkeypatch)
+        listed = await req("GET", "/api/threads?session=s1")
+        assert [a["gate"] is not None for a in listed["asks"]] == [True]
+        before = len(calls)
+
+        # the person answers in the run panel: a write to the run, not to this
+        # process's cache -- the next poll must see it
+        cflow_runtime.select(choice["instance"], "a", caller=cflow_runtime.CALLER_USER,
+                             cwd=str(tmp_path), scope="s1")
+        listed = await req("GET", "/api/threads?session=s1")
+        assert listed["asks"] == []
+        assert len(calls) > before                           # read again, not reused
+    run(tmp_path, scenario)
+
+
+def test_a_run_restarted_in_the_same_slot_is_read_again(tmp_path):
+    """claunch-52tf7 review (s7458 condition 2): the cache is keyed by
+    ``(cwd, scope)`` and holds no run id, so a slot whose run restarted must
+    still be seen -- it is, because the restart rewrites the state the
+    signature is taken from."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        first_run = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["run"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        listed = await req("GET", "/api/threads?session=s1")
+        assert [a["gate"] is not None for a in listed["asks"]] == [True]
+
+        # a second run in the same slot: new run id, the old choice is gone
+        _gate_run(tmp_path, ["askme"], force=True)
+        restarted = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["run"]
+        assert restarted != first_run
+        listed = await req("GET", "/api/threads?session=s1")
+        assert listed["asks"] == []                          # the old gate is closed
+        ix = {t["id"]: t for t in (await req("GET", "/api/threads/index?session=s1"))["threads"]}
+        assert ix[tid]["open_asks"] == 0
+    run(tmp_path, scenario)
+
+
+def _as_path(target):
+    """The file a read or a sqlite connection names, from a path or a URI."""
+    text = os.fspath(target)
+    if isinstance(text, bytes):
+        text = text.decode()
+    if text.startswith("file://"):
+        text = text[len("file://"):]
+    elif text.startswith("file:"):
+        text = text[len("file:"):]
+    return Path(unquote(text.split("?", 1)[0]))
+
+
+def _record_opened_reads(monkeypatch, opened):
+    """Collect every file the code under test opens while the patch is on.
+
+    ``pathlib`` covers the JSON projections; ``sqlite3.connect`` covers the
+    checkpoint, which is opened as a ``file:`` URI
+    (:func:`claude_launcher.cflow2.checkpoint.connect`)."""
+    real_text, real_bytes, real_open = Path.read_text, Path.read_bytes, Path.open
+    real_connect = sqlite3.connect
+
+    def note(target):
+        try:
+            opened.add(_as_path(target).resolve())
+        except (TypeError, ValueError):
+            pass
+
+    def read_text(self, *a, **kw):
+        note(self)
+        return real_text(self, *a, **kw)
+
+    def read_bytes(self, *a, **kw):
+        note(self)
+        return real_bytes(self, *a, **kw)
+
+    def open_(self, *a, **kw):
+        note(self)
+        return real_open(self, *a, **kw)
+
+    def connect(target, *a, **kw):
+        note(target)
+        return real_connect(target, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    monkeypatch.setattr(Path, "open", open_)
+    monkeypatch.setattr(sqlite3, "connect", connect)
+
+
+def _assert_opened_are_named(opened, store, where):
+    named = {p.resolve() for p in thread_gates._signature_paths(store)}
+    assert opened, f"{where}: the probe saw nothing opened -- it is not measuring"
+    extra = opened - named
+    assert not extra, (
+        f"{where}: a status read opened files the signature does not name, so a "
+        f"write to them would not be noticed: {sorted(map(str, extra))} -- add "
+        "them to thread_gates._signature_paths")
+
+
+def test_the_signature_covers_the_files_a_status_read_opens(tmp_path, monkeypatch):
+    """claunch-52tf7 review: the cache lives on a signature of the run's files,
+    so a loader that grows a fourth file would leave a write it forgot unless
+    the signature grows with it. Measure the paths a status read *actually
+    opens* and require the signature to name every one.
+
+    The earlier version of this test compared ``_signature_paths`` to the same
+    four attributes, a tautology that stayed green if the loader opened
+    another file. Both loader branches are measured: the checkpoint
+    (``load_state``/``load_chart`` prefer it) and the JSON projections
+    (a run with no checkpoint)."""
+    _gate_run(tmp_path, [_PICKME])
+    st = cflow_store.RunStore(str(tmp_path), "s1")
+
+    opened = set()
+    with monkeypatch.context() as m:
+        _record_opened_reads(m, opened)
+        thread_gates.clear_run_state_cache()
+        thread_gates.states_of([{"kind": "ask", "ask": "ask2-x",
+                                 "cwd": str(tmp_path), "scope": "s1"}])
+    _assert_opened_are_named(opened, st, "checkpoint branch")
+    # the branch really taken: the modern run has a checkpoint and it is read
+    assert st.checkpoint_path.resolve() in opened
+
+    # The other branch: a run with no checkpoint, whose state and chart are
+    # read from the JSON projections. They must be named too.
+    alt = tmp_path / "no-checkpoint"
+    slot = alt / cflow_store.BASE_DIR / "runs" / "s1"
+    slot.mkdir(parents=True)
+    for name in (cflow_store.STATE_FILE, cflow_store.CHART_FILE):
+        (slot / name).write_bytes((st.dir / name).read_bytes())
+    alt_store = cflow_store.RunStore(str(alt), "s1")
+    assert not alt_store.checkpoint_path.exists()
+
+    opened = set()
+    with monkeypatch.context() as m:
+        _record_opened_reads(m, opened)
+        thread_gates.clear_run_state_cache()
+        thread_gates.states_of([{"kind": "ask", "ask": "ask2-y",
+                                 "cwd": str(alt), "scope": "s1"}])
+    _assert_opened_are_named(opened, alt_store, "projection branch")
+    assert alt_store.state_path.resolve() in opened
+    assert alt_store.chart_path.resolve() in opened
+
+
+def test_a_file_appearing_beside_a_run_moves_the_signature(tmp_path):
+    """The slot directory is in the signature, so a run that appears where the
+    cache remembered none (or a file that lands beside one) is not served from
+    the previous answer (claunch-52tf7 review, condition 4)."""
+    _gate_run(tmp_path, [_PICKME])
+    thread_gates.clear_run_state_cache()
+    before = thread_gates._signature(str(tmp_path), "s1")
+    thread_gates.states_of([{"kind": "ask", "ask": "ask2-x", "cwd": str(tmp_path),
+                             "scope": "s1"}])
+    assert thread_gates._signature(str(tmp_path), "s1") == before
+
+    (cflow_store.RunStore(str(tmp_path), "s1").dir / "a-receipt.json").write_text("{}")
+    after = thread_gates._signature(str(tmp_path), "s1")
+    assert after != before
+
+
+def test_a_quiet_tick_and_a_journal_append_do_not_move_the_signature(tmp_path):
+    """claunch-52tf7 review (s7458): the slot directory is in the signature, so
+    a journal append could look like it invalidates every busy run. Measured,
+    it does not -- an append to an existing ``journal.jsonl`` moves that file's
+    mtime, not the directory's, and a commit that appends rewrites the
+    checkpoint too. A clock pass over a run with nothing to do writes nothing
+    at all. Both are pinned here, because losing either would turn the reuse
+    off for exactly the runs that are alive."""
+    _gate_run(tmp_path, ["askme"])
+    st = cflow_store.RunStore(str(tmp_path), "s1")
+    before = thread_gates._signature(str(tmp_path), "s1")
+
+    cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=True)   # a clock pass
+    assert thread_gates._signature(str(tmp_path), "s1") == before
+
+    with open(st.journal_path, "a", encoding="utf-8") as fh:          # an append
+        fh.write('{"ts": "2020-01-01T00:00:00.000Z", "event": "probe"}\n')
+    assert thread_gates._signature(str(tmp_path), "s1") == before
+
+    # and what a real commit does move is the checkpoint, which is covered
+    (ask,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["asks"]
+    from claude_launcher.cflow2 import asks as cflow_asks
+    cflow_asks.human_approve(ask["instance"], decision=None, decline=False, reason="t",
+                             by="user", cwd=str(tmp_path), scope="s1")
+    assert thread_gates._signature(str(tmp_path), "s1") != before
+
+
+def test_a_cached_answer_carries_nothing_computed_from_now(tmp_path, monkeypatch):
+    """claunch-52tf7 review (s7458 condition 1): only facts stored on the run
+    are kept, so a deadline that passes while the files stand still is still
+    computed by the run's own reader on every call."""
+    _gate_run(tmp_path, [_PICKME])
+    thread_gates.clear_run_state_cache()
+    values = []
+    real = thread_gates.cflow_runtime.status
+
+    def spy(*a, **kw):
+        payload = real(*a, **kw)
+        values.append(payload)
+        thread_gates._read_run_state(str(tmp_path), "s1")   # the second call hits
+        return payload
+
+    monkeypatch.setattr(thread_gates.cflow_runtime, "status", spy)
+    readable, live, asks, choices = thread_gates._read_run_state(str(tmp_path), "s1")
+    assert readable and live and len(asks) == 0 and len(choices) == 1
+    # the cached tuple holds the ids only -- no payload key, no timestamp
+    signature, _at, value = thread_gates._RUN_STATE[(str(tmp_path), "s1")]
+    assert isinstance(value, tuple) and value == (True, True, frozenset(), frozenset(choices))
+    assert all(not isinstance(part, dict) for part in value)
+
+
+def test_the_run_state_cache_ages_out_even_when_nothing_changed(tmp_path, monkeypatch):
+    """claunch-52tf7: :data:`thread_gates.RUN_STATE_MAX_AGE` is the backstop
+    for what a stat cannot see (a filesystem that stamps mtime coarser than a
+    write). Past it a slot is read again even with an identical signature."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        thread_gates.clear_run_state_cache()
+
+        calls = _reads(monkeypatch)
+        clock = [thread_gates._clock()]
+        monkeypatch.setattr(thread_gates, "_clock", lambda: clock[0])
+        await req("GET", "/api/threads?session=s1")
+        before = len(calls)
+        clock[0] += thread_gates.RUN_STATE_MAX_AGE / 2
+        await req("GET", "/api/threads?session=s1")
+        assert len(calls) == before                          # still within the ceiling
+        clock[0] += thread_gates.RUN_STATE_MAX_AGE          # now past it
+        await req("GET", "/api/threads?session=s1")
+        assert len(calls) > before
+    run(tmp_path, scenario)
+
+
+def test_the_cache_does_not_change_what_the_index_answers(tmp_path):
+    """claunch-52tf7 완료 기준: the answer is the same with and without the
+    reuse -- every field the pane draws compares equal."""
+    _gate_run(tmp_path, [_PICKME], scope="s1")
+    _gate_run(tmp_path, ["askme"], scope="s2")
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        plain = await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "free?"})
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (choice,) = st["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+
+        thread_gates.clear_run_state_cache()
+        cold = await req("GET", "/api/threads/index")
+        warm = await req("GET", "/api/threads/index")          # every slot reused
+        thread_gates.clear_run_state_cache()
+        cold_again = await req("GET", "/api/threads/index")
+        assert warm == cold and cold_again == cold
+        row = {t["id"]: t for t in cold["threads"]}[tid]
+        assert row["open_asks"] == 2 and row["open_ask_id"] == plain["message"]["id"]
+    run(tmp_path, scenario)
+
+
+# -- the rail is one stored answer between thread writes (claunch-628aj) ------
+
+def _run_shared(tmp_path):
+    """``run`` with the daemon's real invalidation rules, handing the scenario
+    the store and the cache it also needs."""
+    store = S.ThreadStore(tmp_path / "threads.sqlite3")
+    shared = shared_reads.SharedReads(60.0)     # long: only a write may drop it
+
+    def helper(scenario):
+        async def go():
+            mgr = FakeManager([FakeSession(n) for n in ("s1", "s2")])
+            app = web.Application(middlewares=[shared_reads.build_middleware()])
+            app["manager"] = mgr
+            app["shared_reads"] = shared
+            threads_api.install(app, store)
+            async with TestClient(TestServer(app)) as client:
+                async def req(method, path, body=None, status=200):
+                    resp = await client.request(method, path, json=body)
+                    data = await resp.json()
+                    assert resp.status == status, data
+                    return data
+                await scenario(req, mgr, store, shared)
+        asyncio.run(go())
+
+    return helper
+
+
+def test_the_rail_is_served_from_one_answer_until_a_thread_write(tmp_path):
+    """claunch-628aj: the dashboard polls ``GET /api/threads/rail`` and got the
+    same 1.4 MB rebuilt every time. Two polls now come from one build, and a
+    thread write drops it at once -- so a card is never a poll behind."""
+    @_run_shared(tmp_path)
+    async def scenario(req, mgr, store, shared):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Rail"}))["thread"]["id"]
+        first = await req("GET", "/api/threads/rail")
+        second = await req("GET", "/api/threads/rail")
+        assert first == second
+        assert shared.stats()["routes"]["threads-rail"]["computes"] == 1
+
+        await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "a question"})
+        third = await req("GET", "/api/threads/rail")
+        assert third != first
+        assert shared.stats()["routes"]["threads-rail"]["computes"] == 2
+
+
+def test_a_nudge_drops_the_rail_answer_without_a_thread_write(tmp_path):
+    """The rail's nudge cards come from the nudge clock's own store writes,
+    which never pass through the HTTP middleware; the clock drops the rail
+    itself (claunch-628aj, the reviewer's condition 1)."""
+    from claude_launcher.daemon import ask_nudge
+
+    @_run_shared(tmp_path)
+    async def scenario(req, mgr, store, shared):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Rail"}))["thread"]["id"]
+        asked = await req("POST", f"/api/threads/{tid}/asks",
+                          {"session": "s1", "text": "please answer"})
+        first = await req("GET", "/api/threads/rail")
+        assert "nudges" not in first["sessions"]["s1"]     # nothing sent yet
+        assert shared.stats()["routes"]["threads-rail"]["computes"] == 1
+
+        # the clock's own loop, one tick: the same hook ask_nudge.install
+        # builds, then the rail is asked again
+        clock = ask_nudge.Clock(store, wrote=lambda: shared.wrote("POST", "/api/threads", 200))
+        sent = await asyncio.to_thread(ask_nudge.tick, store, now=time.time() + 31 * 60)
+        assert sent, "the tick stamped nothing; the ask was not due"
+        clock._wrote()
+
+        second = await req("GET", "/api/threads/rail")
+        assert [n["seq"] for n in second["sessions"]["s1"]["nudges"]] == [asked["message"]["seq"]]
+        assert shared.stats()["routes"]["threads-rail"]["computes"] == 2
+
+
+def test_the_rail_answer_is_the_same_with_and_without_the_reuse(tmp_path):
+    """claunch-628aj 완료 기준: every field the dashboard draws compares equal
+    whether the answer came from the store or from the cache."""
+    @_run_shared(tmp_path)
+    async def scenario(req, mgr, store, shared):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Rail"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "hello"})
+        warm_a = await req("GET", "/api/threads/rail")
+        warm_b = await req("GET", "/api/threads/rail")
+        shared.wrote("POST", "/api/threads", 200)          # force the next one to rebuild
+        cold = await req("GET", "/api/threads/rail")
+        assert warm_a == warm_b == cold
 
 
 def test_a_gate_spec_cannot_name_another_sessions_run(tmp_path):

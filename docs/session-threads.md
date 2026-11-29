@@ -223,6 +223,12 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
 목록과 개수에서 빼는 데는 그 판정이 필요해서**(claunch-8aw16.1) 서버가 후보(게이트가 붙은 미답변 ask)만
 모아 `(cwd, scope)` 쌍마다 런 상태를 한 번씩 읽고(`daemon/thread_gates.py`의 `states_of`) 닫힌 것을
 뺀다. 런을 읽지 못한 게이트는 「닫혔다」로 세지 않는다 — 판정할 수 없으면 그 ask는 목록에 남는다.
+그 판정은 **폴마다 런을 다시 읽지 않는다**(claunch-52tf7): `states_of`는 그 런의 파일(chart·state·
+checkpoint)의 `(dev, inode, size, mtime_ns)`가 그대로인 동안 앞서 읽은 답을 재사용하고, 그 서명이
+움직였을 때만 다시 읽는다. 그래서 다른 프로세스가 런을 옮기면(게이트가 닫히거나 ask가 생기면) 다음
+폴이 그것을 보고, 이 데몬이 스레드에서 답한 게이트는 `thread_gates.apply`가 그 슬롯을 즉시 버린다.
+폴당 재읽기가 상한을 두는 유일한 경우는 서명을 못 믿는 파일 시스템이고, 상한은 한 시간이다
+(`RUN_STATE_MAX_AGE`). `exclude_asks`(어느 ask를 뺄지)는 이와 무관하게 폴마다 새로 계산한다.
 
 카드는 **답변 컨트롤**을 직접 싣는다(claunch-6djkn.2): 선택지 버튼·텍스트 입력·「질문 취소」가 카드
 안에 있고, 답은 말풍선과 같은 `POST /api/threads/<id>/asks/<seq>/answer`·`/withdraw`로 간다. 선택지

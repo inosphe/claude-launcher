@@ -242,7 +242,54 @@ def test_the_daemon_turns_it_on_and_wraps_the_polled_routes(home):
     assert api_mod.h_sessions_list.shared_read == "sessions"
     assert api_mod.h_beads_queues.shared_read == "beads-queues"
     assert api_mod.h_profiles.shared_read == "profiles"
-    assert set(shared_reads.INVALIDATES) == {"sessions", "beads-queues", "profiles"}
+    assert set(shared_reads.INVALIDATES) == {"sessions", "beads-queues", "profiles",
+                                             "threads-rail"}
+    # The rail's handler is a closure of threads_api.install, so its name is
+    # read off the route the app registers rather than off a module attribute
+    # (claunch-628aj).
+    assert shared_reads.PER_NAME_MAX_AGE["threads-rail"] <= shared_reads.DEFAULT_MAX_AGE
+    # The rail has no builder, which is why its override is the plain ceiling
+    # ``read`` uses for it. If a prebuild target for the rail is ever added,
+    # the ceiling becomes the warmed keys' fallback window and the clock test
+    # below (``test_a_name_with_no_builder_keeps_its_own_ceiling``) would be
+    # measuring the other branch -- so this pairing is pinned here.
+    targets = {t.name for t in api_mod.shared_prebuild_targets()}
+    assert "threads-rail" not in targets
+
+
+def test_a_name_with_no_builder_keeps_its_own_ceiling(home):
+    """claunch-628aj review: a name the builder never builds had its override
+    ignored -- ``read`` used the base max_age for every key while ``stats()``
+    reported the override (measured: 1.5 s reported, 4 s served). A name with
+    no builder has no warmed keys, so its override is the ceiling the request
+    path actually uses. The builder-having names keep the other meaning of the
+    override, which ``test_a_key_the_builder_does_not_warm_keeps_the_base_max_age``
+    holds."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(
+            max_age=4.0, clock=clock, prebuild=False, overrides={"counted": 1.5})
+        try:
+            await _get(client, "/api/_test/counted")
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 1, stats
+            assert stats["prebuilt"] is False, stats
+            # The reported value is the one the read path uses, not a constant
+            # that happens to match it.
+            assert stats["max_age"] == 1.5, stats
+            clock.now += 1.4               # inside the override: served again
+            await _get(client, "/api/_test/counted")
+            assert reads.stats()["routes"]["counted"]["computes"] == 1
+            clock.now += 0.2               # 1.6 s: past the override, short of 4 s
+            await _get(client, "/api/_test/counted")
+            stats = reads.stats()["routes"]["counted"]
+            # Before the fix this stayed 1 here and only moved at 4.1 s.
+            assert stats["computes"] == 2, stats
+        finally:
+            await client.close()
+
+    asyncio.run(run())
 
 
 def test_every_route_a_rule_names_is_a_registered_write(home):
@@ -282,6 +329,19 @@ def test_every_route_a_rule_names_is_a_registered_write(home):
     assert profiles.matches("/api/install/apply")
     assert not profiles.matches("/api/sessions/{name}/keys")
     assert not profiles.matches("/api/batch")
+    # Everything the rail draws is a thread row, a message or a guest
+    # (claunch-628aj) -- opening, writing, inviting, answering a gate.
+    rail = shared_reads.INVALIDATES["threads-rail"]
+    assert rail.matches("/api/threads")
+    assert rail.matches("/api/threads/{id}/messages")
+    assert rail.matches("/api/threads/{id}/asks/{seq}/answer")
+    assert rail.matches("/api/threads/{id}/guests")
+    assert not rail.matches("/api/sessions")
+    assert not rail.matches("/api/batch")
+    # and the route itself is registered through the shared wrapper
+    handlers = {route.resource.canonical: route.handler
+                for route in app.router.routes() if route.resource is not None}
+    assert getattr(handlers["/api/threads/rail"], "shared_read", None) == "threads-rail"
 
 
 def test_shared_session_list_reads_equal_the_direct_get_on_every_path(home):
