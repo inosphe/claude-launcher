@@ -926,3 +926,49 @@ def test_the_store_keeps_the_head_of_a_long_output(store, tmp_path):
     assert stored.startswith("FIRST-LINE-FAILED")
     assert stored.rstrip().endswith("exit 1")
     assert len(stored) < len(output)
+
+
+# --- fairness between repositories (claunch-hfcgw) ------------------------
+
+def test_the_clock_picks_the_least_recently_measured_repository(store, tmp_path):
+    """One train at a time across repositories, so the pick must rotate: a
+    repository that re-forms a train the moment its last one ends must not
+    keep the clock forever (measured 2026-11-30: gds6 began a new train within
+    seconds of its last, twice, while claunch's candidates were never picked).
+    """
+    other = "/other/repo/.git"
+    for repo in (REPO, other):
+        store.reconcile(repo, str(tmp_path / "c"), "master", BASE,
+                        rows(("A", TIP_A, "requested")))
+    for repo, when in ((REPO, 1000.0), (other, 2000.0)):
+        train = store.begin(repo, BASE, store.next_members(repo, BASE), now=when)
+        store.finish(train["id"], 2, "")  # exit 2: the member stays queued
+    assert store.last_train_created()[REPO] == 1000.0
+    clock = clock_mod.Clock(manager=None, store=store, scratch=tmp_path / "s")
+    settings = {"enabled": True, "length": 3, "target": "master",
+                "timeout": 1.0, "window_wait": 1.0, "workers": 1}
+    picked = clock.pick(store, settings)
+    assert picked is not None and picked["repo"] == REPO
+
+
+def test_one_repository_is_never_picked_twice_in_a_row(store, tmp_path):
+    """The alternation itself: with both repositories waiting, consecutive
+    picks go back and forth instead of draining the first one (s6451's
+    regression case: 19:18 train ends, 19:37 the same repository starts)."""
+    other = "/other/repo/.git"
+    for repo in (REPO, other):
+        store.reconcile(repo, str(tmp_path / "c"), "master", BASE,
+                        rows(("A", TIP_A, "requested")))
+    clock = clock_mod.Clock(manager=None, store=store, scratch=tmp_path / "s")
+    settings = {"enabled": True, "length": 3, "target": "master",
+                "timeout": 1.0, "window_wait": 1.0, "workers": 1}
+    picks = []
+    for step in range(4):
+        picked = clock.pick(store, settings)
+        assert picked is not None
+        picks.append(picked["repo"])
+        # the runner fails to measure, so the member stays queued and the
+        # repository is eligible again immediately
+        store.finish(picked["id"], 2, "")
+    assert picks[0] != picks[1] and picks[1] != picks[2] and picks[2] != picks[3], picks
+    assert set(picks) == {REPO, other}

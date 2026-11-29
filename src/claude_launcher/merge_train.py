@@ -744,6 +744,20 @@ class Store:
 
     # -- reads --
 
+    def last_train_created(self) -> Dict[str, float]:
+        """``{repo: created}`` of each repository's most recent train.
+
+        The clock picks the repository to measure next, and one train runs at
+        a time across repositories (DESIGN C2). Without this the pick follows
+        the ``repos`` table's insertion order, so a repository that is always
+        busy starves every other one -- measured 2026-11-30: gds6 re-formed a
+        train within seconds of its last, twice, and claunch's seven
+        candidates were never picked (claunch-hfcgw).
+        """
+        with self.connect() as db:
+            rows = db.execute("SELECT repo, MAX(created) FROM trains GROUP BY repo").fetchall()
+        return {row[0]: float(row[1] or 0) for row in rows}
+
     def status(self, repo: Optional[str] = None) -> Dict[str, Any]:
         with self.connect() as db:
             where, args = ("WHERE repo=?", (repo,)) if repo else ("", ())
