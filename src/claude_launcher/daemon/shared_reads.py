@@ -250,6 +250,15 @@ class _TargetState:
     #: Set by :meth:`SharedReads.wrote`: the next build must not back off.
     woken: bool = False
     warned_slow: bool = False
+    #: The keys this builder itself keeps warm. Only these may be served
+    #: regardless of generation while it is alive, and only a miss on one of
+    #: them is a builder fallback: any other key of the same name is written
+    #: and rebuilt by the request path alone (claunch-0ephi.10, the review's
+    #: finding -- an archive or active view would otherwise stay stale).
+    spec_keys: frozenset = frozenset()
+
+    def __post_init__(self) -> None:
+        self.spec_keys = frozenset(spec.key() for spec in self.target.specs)
 
 
 class SharedReads:
@@ -290,6 +299,13 @@ class SharedReads:
         return self.max_age > 0
 
     def max_age_for(self, name: str) -> float:
+        """The reuse ceiling for a key the builder warms.
+
+        A warmed key's request-path build is a fallback (the builder is gone
+        or stuck), so it may stand for longer than a poll. Keys of the same
+        name the builder does not warm keep the base ``max_age`` -- they are
+        the request path's alone (claunch-0ephi.10, the review's finding).
+        """
         return float(self.overrides.get(name, self.max_age))
 
     def _prebuilt(self, name: str) -> bool:
@@ -340,16 +356,22 @@ class SharedReads:
     def _served_by_builder(self, name: str, key: tuple) -> Optional[_Stored]:
         """The stored bytes a live builder owns for ``key``, or ``None``.
 
-        Served regardless of the store's generation: a write that invalidated
-        this answer is what wakes the builder, and the previous bytes stay
-        readable until the new build lands -- the loop must never wait for a
-        build (claunch-0ephi.10, the review's rule 3a).
+        Served regardless of the store's generation, for the keys the builder
+        itself keeps warm: a write that invalidated such an answer is what
+        wakes the builder, and the previous bytes stay readable until the new
+        build lands -- the loop must never wait for a build (claunch-0ephi.10,
+        the review's rule 3a). Any other key of the same name (an archive or
+        active rail view) is built and stored by the request path and rebuilt
+        by nobody, so it is left to the normal read path, which honours the
+        generation and the base ``max_age``.
         """
         if not self._prebuilt(name) or not self.builder_alive():
             return None
         with self._lock:
             state = self._builder_states.get(name)
             if state is None or state.last_publish is None:
+                return None
+            if key not in state.spec_keys:
                 return None
             if self.clock() - state.last_publish > HARD_STALE:
                 return None
@@ -447,19 +469,27 @@ class SharedReads:
                 counters.hits += 1
             return _rebuild(served)
         generation = self._generation_of(name)
+        # The per-name ceiling is the builder's own keys' fallback window. A
+        # key the builder does not warm (``state=all``/``active``/...) is the
+        # request path's alone, so it keeps the base max_age -- otherwise one
+        # write would leave it stale for HARD_STALE (the review's finding).
+        state = self._builder_states.get(name)
+        warmed = state is not None and key in state.spec_keys
+        age = self.max_age_for(name) if warmed else self.max_age
         with self._lock:
             stored = self._stored.get(key)
             if stored is not None:
                 self._stored.move_to_end(key)
         if (stored is not None and stored.generation == generation
-                and self.clock() - stored.done_at <= self.max_age_for(name)):
+                and self.clock() - stored.done_at <= age):
             with self._lock:
                 counters.hits += 1
             return _rebuild(stored)
-        if self._prebuilt(name):
-            # Prebuilt but not served: no builder yet, the thread ended, or
-            # it has published nothing for HARD_STALE. The request path is
-            # the fallback, and this counter is how a reader sees it running.
+        if warmed:
+            # A key the builder keeps warm was not served: no builder yet,
+            # the thread ended, or it has published nothing for HARD_STALE.
+            # The request path is the fallback, and this counter is how a
+            # reader sees it running. Another key of the name is not one.
             with self._lock:
                 counters.fallbacks += 1
         flight = self._flight.get(key)
@@ -546,6 +576,8 @@ class SharedReads:
                     "stored": len(kept),
                     "stored_bytes": sum(len(s.body) for s in kept),
                     "oldest_age_s": round(max((now - s.done_at for s in kept), default=0.0), 3),
+                    # The warmed keys' ceiling; other keys of this name use
+                    # the top-level ``max_age``.
                     "max_age": self.max_age_for(name),
                     "prebuilt": state is not None,
                     "builder_alive": bool(state is not None and self.builder_alive()),

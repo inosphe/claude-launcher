@@ -376,7 +376,8 @@ class _AliveBuilder:
 
 
 async def _serve_prebuilt(*, max_age=4.0, clock=None, handler=None,
-                          path="/api/_test/counted", prebuild=True):
+                          path="/api/_test/counted", prebuild=True,
+                          overrides=None):
     mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
     app = build_app(mgr, "sekrit", started_at=time.monotonic(),
                     shared_read_max_age=max_age)
@@ -385,7 +386,8 @@ async def _serve_prebuilt(*, max_age=4.0, clock=None, handler=None,
         name="counted", handler=handler,
         specs=(shared_reads.Prebuild("counted", path),))
     reads = SharedReads(max_age, clock=clock or time.monotonic, rules=RULES,
-                        overrides={}, prebuild=(target,) if prebuild else ())
+                        overrides={} if overrides is None else overrides,
+                        prebuild=(target,) if prebuild else ())
     app["shared_reads"] = reads
     app.router.add_get(path, shared_reads.shared("counted")(handler))
     client = TestClient(TestServer(app))
@@ -530,6 +532,72 @@ def test_a_live_builder_serves_regardless_of_age_and_a_dead_one_falls_back(home)
             await _get(client, "/api/_test/counted")
             stats = reads.stats()["routes"]["counted"]
             assert stats["computes"] == 2 and stats["fallbacks"] == 2, stats
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_key_the_builder_does_not_warm_is_rebuilt_after_a_write(home):
+    """The builder's exemption covers its own keys only (claunch-0ephi.10,
+    the review's finding). Another key of the same name -- the archive/active
+    rail views -- is stored by the request path and rebuilt by nobody, so a
+    write must invalidate it, and its miss is a compute, not a fallback."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(
+            clock=clock, overrides={"counted": shared_reads.HARD_STALE})
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            reads.publish("counted", ("counted", "/api/_test/counted", ()),
+                          api_mod.json_response({"ok": True}))
+            other = "/api/_test/counted?view=rail&state=all"
+            status, answer = await _get(client, other)
+            assert status == 200
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 1 and stats["fallbacks"] == 0, stats
+            reads.wrote("POST", "/api/_test/w/{x}", 200)
+            # The builder's own key keeps its bytes (rule 3a) ...
+            status, answer = await _get(client, "/api/_test/counted")
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["hits"] == 1 and stats["computes"] == 1, stats
+            # ... while the key it does not warm is built again, not served.
+            status, answer = await _get(client, other)
+            stats = reads.stats()["routes"]["counted"]
+            assert status == 200
+            assert stats["computes"] == 2, stats
+            assert stats["fallbacks"] == 0, stats
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_key_the_builder_does_not_warm_keeps_the_base_max_age(home):
+    """The per-name HARD_STALE ceiling belongs to the keys the builder warms.
+    Another key of the same name expires at the base max_age, so it is not
+    held for five minutes behind a write (the review's finding)."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(
+            max_age=4.0, clock=clock,
+            overrides={"counted": shared_reads.HARD_STALE})
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            reads.publish("counted", ("counted", "/api/_test/counted", ()),
+                          api_mod.json_response({"ok": True}))
+            other = "/api/_test/counted?view=rail&state=all"
+            await _get(client, other)
+            assert reads.stats()["routes"]["counted"]["computes"] == 1
+            clock.now += 5          # past the base 4 s, far short of 300 s
+            await _get(client, other)
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 2, stats
+            assert stats["fallbacks"] == 0, stats
         finally:
             await client.close()
 
