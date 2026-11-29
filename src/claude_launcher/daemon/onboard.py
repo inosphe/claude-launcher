@@ -1368,7 +1368,7 @@ async def arrange(plan: Plan, *, name: str, cwd: str, mesh_mgr,
         sections.insert(0, _parent_block(plan, channel=channel))
 
     if plan.workflow:
-        started = _start_workflow(plan, name=name, cwd=cwd)
+        started = await _start_workflow(plan, name=name, cwd=cwd)
         result["workflow"] = started
         if started.get("ok") and plan.workflow_version == 2 and started.get("passive"):
             sections.append(
@@ -1639,7 +1639,7 @@ async def _join_extra(plan: Plan, name: str, main: dict, *, mesh_mgr) -> List[di
     return out
 
 
-def _start_workflow(plan: Plan, *, name: str, cwd: str) -> dict:
+async def _start_workflow(plan: Plan, *, name: str, cwd: str) -> dict:
     """Start a cflow run scoped to this session.
 
     Runs are keyed by ``(cwd, scope)`` and a session-scoped run uses the
@@ -1649,9 +1649,13 @@ def _start_workflow(plan: Plan, *, name: str, cwd: str) -> dict:
     A v2 plan (``workflow_version`` 2) starts on the cflow2 runtime instead,
     in ``<cwd>/.cflow2/runs/<name>/``, with capabilities resolved for the
     session's profile.
+
+    Async because this runs on the daemon's event loop while a session is
+    being created: the v2 start writes the run's chart snapshot on a worker
+    thread rather than here (claunch-5jwx2).
     """
     if plan.workflow_version == 2:
-        return _start_v2(plan, name=name, cwd=cwd)
+        return await _start_v2(plan, name=name, cwd=cwd)
     try:
         payload = cflow_engine.start(
             plan.workflow, context=plan.context or None, cwd=cwd, scope=name
@@ -1666,13 +1670,13 @@ def _start_workflow(plan: Plan, *, name: str, cwd: str) -> dict:
     }
 
 
-def _start_v2(plan: Plan, *, name: str, cwd: str) -> dict:
+async def _start_v2(plan: Plan, *, name: str, cwd: str) -> dict:
     """The v2 half of :func:`_start_workflow`."""
     try:
         from ..cflow2 import runtime as cflow2_runtime
 
         chart = cflow2_web.load(plan.workflow, cwd)
-        payload = cflow2_web.start_run(
+        payload = await cflow2_web.start_run_async(
             chart, inputs=plan.cflow_inputs, cwd=cwd, scope=name, params=plan.workflow_params,
             caps=cflow2_runtime.resolve_caps(plan.profile or None),
             # the mesh the session was enrolled in is the one its run asks in,
