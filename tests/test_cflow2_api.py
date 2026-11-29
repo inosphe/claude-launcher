@@ -257,8 +257,8 @@ def test_a_spawned_v2_run_keeps_the_mesh_its_session_was_enrolled_in(proj):
     import dataclasses
 
     plan = _preflight({"workflow": "pick", "task": "go"}, str(proj))
-    started = onboard._start_v2(dataclasses.replace(plan, mesh="team"), name="w2",
-                                cwd=str(proj))
+    started = asyncio.run(onboard._start_v2(dataclasses.replace(plan, mesh="team"),
+                                            name="w2", cwd=str(proj)))
     assert started["ok"] is True
     assert RunStore(str(proj), "w2").load_state()["mesh"] == "team"
     assert runtime.status(cwd=str(proj), scope="w2", tick=False)["mesh"] == "team"
@@ -1107,7 +1107,7 @@ def test_a_delegated_sessions_oneshot_run_is_driven_by_the_child(proj, monkeypat
     plan = onboard.preflight({"workflow": "kid", "workflow_version": 2, "task": "go"},
                              mesh_mgr=None, session_name="s610", cwd=str(proj),
                              harness="claude")
-    started = onboard._start_v2(plan, name="s610", cwd=str(proj))
+    started = asyncio.run(onboard._start_v2(plan, name="s610", cwd=str(proj)))
     assert started["ok"] is True
     assert RunStore(str(proj), "s610").load_state()["driver"] == "s610"
     # ... so the child may operate it, and the session in the env may not.

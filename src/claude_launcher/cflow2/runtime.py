@@ -77,6 +77,7 @@ report that introduced it):
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import contextvars
 import copy
@@ -91,7 +92,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Generator, List, Optional, Set, Tuple
 
 from . import executors, ir
 from . import store as store_mod
@@ -3053,17 +3054,20 @@ def check_shell_refs(chart: ir.Chart) -> List[str]:
 CONTEXT_KEY = "context"
 
 
-def _new_run(st: RunStore, chart: ir.Chart, *, params: Dict[str, Any], data: Any,
-             caps: Any, driver: str, now: Optional[float],
-             parent: Optional[Dict[str, Any]] = None,
-             inputs: Optional[Dict[str, Any]] = None,
-             previous: Optional[Dict[str, Any]] = None,
-             side: Optional[Dict[str, Any]] = None,
-             mesh: Optional[str] = None,
-             driver_parent: str = "",
-             context: Optional[str] = None) -> Run:
-    """A fresh run in ``st`` (lock held, slot empty): snapshot, state, root
-    entered. The caller saves."""
+def _new_run_state(st: RunStore, chart: ir.Chart, *, params: Dict[str, Any], data: Any,
+                   caps: Any, driver: str, now: Optional[float],
+                   parent: Optional[Dict[str, Any]] = None,
+                   previous: Optional[Dict[str, Any]] = None,
+                   side: Optional[Dict[str, Any]] = None,
+                   mesh: Optional[str] = None,
+                   driver_parent: str = "",
+                   context: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
+    """The run's id and initial state — :func:`_new_run` up to the snapshot.
+
+    Split out so a start whose chart write must not run on the caller's
+    thread can build the state first, hand the snapshot to a worker, and
+    then finish the run on its own thread (:func:`start_async`,
+    claunch-5jwx2). Everything here is in-memory."""
     run_id = time.strftime("%Y%m%d-%H%M%S", time.gmtime(now if now is not None else None)) \
         + "-" + uuid.uuid4().hex[:6]
     state: Dict[str, Any] = {
@@ -3092,7 +3096,18 @@ def _new_run(st: RunStore, chart: ir.Chart, *, params: Dict[str, Any], data: Any
             state["windows"] = dict(prev["windows"])
     if side:
         state["side"] = side
-    st.write_chart(chart)
+    return run_id, state
+
+
+def _new_run_finish(st: RunStore, chart: ir.Chart, run_id: str, state: Dict[str, Any],
+                    *, params: Dict[str, Any], driver: str, now: Optional[float],
+                    parent: Optional[Dict[str, Any]] = None,
+                    inputs: Optional[Dict[str, Any]] = None,
+                    previous: Optional[Dict[str, Any]] = None,
+                    side: Optional[Dict[str, Any]] = None,
+                    mesh: Optional[str] = None) -> Run:
+    """The Run object and root entry for the state :func:`_new_run_state` built
+    (lock held, snapshot already written). The caller saves."""
     r = Run(st, chart, state, now)
     r.emit("started", run=run_id, workflow=chart.name, source=chart.source or None,
            params=params, driver=driver or None, parent=parent, inputs=inputs, side=side,
@@ -3102,6 +3117,27 @@ def _new_run(st: RunStore, chart: ir.Chart, *, params: Dict[str, Any], data: Any
     _enter(r, chart.root, None, "root")
     _tick_time(r)
     return r
+
+
+def _new_run(st: RunStore, chart: ir.Chart, *, params: Dict[str, Any], data: Any,
+             caps: Any, driver: str, now: Optional[float],
+             parent: Optional[Dict[str, Any]] = None,
+             inputs: Optional[Dict[str, Any]] = None,
+             previous: Optional[Dict[str, Any]] = None,
+             side: Optional[Dict[str, Any]] = None,
+             mesh: Optional[str] = None,
+             driver_parent: str = "",
+             context: Optional[str] = None) -> Run:
+    """A fresh run in ``st`` (lock held, slot empty): snapshot, state, root
+    entered. The caller saves."""
+    run_id, state = _new_run_state(
+        st, chart, params=params, data=data, caps=caps, driver=driver, now=now,
+        parent=parent, previous=previous, side=side, mesh=mesh,
+        driver_parent=driver_parent, context=context)
+    st.write_chart(chart)
+    return _new_run_finish(
+        st, chart, run_id, state, params=params, driver=driver, now=now, parent=parent,
+        inputs=inputs, previous=previous, side=side, mesh=mesh)
 
 
 def _apply_inputs(chart: ir.Chart, raw: Optional[Dict[str, Any]], catalog: Any = None
@@ -3223,49 +3259,52 @@ def _carry_checks(chart: ir.Chart, raw: Optional[Dict[str, Any]], st: RunStore
     return out
 
 
-def start(chart: ir.Chart, *, cwd: Optional[str] = None, scope: Optional[str] = None,
-          params: Optional[Dict[str, Any]] = None, caps: Any = None,
-          force: bool = False, now: Optional[float] = None,
-          driver: Optional[str] = None, caller: str = CALLER_USER,
-          inputs: Optional[Dict[str, Any]] = None,
-          side: Optional[Dict[str, Any]] = None,
-          next_round_of: Optional[str] = None,
-          mesh: Optional[str] = None, catalog: Any = None,
-          driver_parent: Optional[str] = None,
-          context: Optional[str] = None) -> Dict[str, Any]:
-    """Start a run of ``chart`` in the (cwd, scope) slot; returns :func:`status`.
+class _ChartWrite:
+    """The one step of a start that may run on another thread: the snapshot.
 
-    ``context`` is the free text the person typed with the start (the
-    dashboard's "context for the run", a new session's workflow context). It
-    is kept on the run whatever the chart declares and :func:`describe`
-    returns it, so the driver reads it from flow_status (claunch-s9f1t); a
-    chart that declares a ``context`` param still gets it there as well.
+    ``RunStore.write_chart`` takes no lock of its own: it stats two paths and
+    replaces ``chart.json`` through :mod:`..atomic` (a threading lock per
+    destination stripe, never the slot's flock), while the start holds the
+    slot lock. So a worker calling it while the caller keeps the lock cannot
+    deadlock (claunch-5jwx2).
 
-    ``catalog`` checks the start inputs that declare ``options:`` (see
-    :mod:`.inputs`; ``claude_launcher.input_options.Catalog``). Without one
-    they are checked as plain strings.
+    The chart is not mutated after the yield: :func:`_start_txn` only reads
+    ``chart.name``/``chart.source``/``chart.root`` from here on, and
+    ``inputs.apply`` deep-copies before it changes anything — so the object
+    the worker serializes is the same one the loop thread would have
+    (a cached compile included) and neither side sees it move.
+    """
 
-    ``mesh`` is the mesh the run's asks are routed in (``state.mesh``,
-    claunch-5itbf). The callers that know the session pin it here: the daemon
-    from the mesh the session was enrolled in, the MCP and CLI starts from
-    the one team mesh the driver is in (:func:`.asks.home_mesh`). Empty
-    leaves it to the roster at each ask, which is ambiguous once the driver
-    is in several meshes; :func:`set_mesh` names it later.
+    __slots__ = ("store", "chart")
 
-    ``next_round_of`` (:func:`start_next_round`): the run whose auto
-    next-round request this start fulfils; under the lock the slot must still
-    hold that run with the request, or the start is refused.
+    def __init__(self, store: RunStore, chart: ir.Chart) -> None:
+        self.store = store
+        self.chart = chart
 
-    ``driver_parent`` is the session that spawned ``driver``
-    (``DRIVER_PARENT``): the one agent-side hand that may answer this run's
-    person gates (claunch-vjp4y). The MCP start asks the daemon for it; empty
-    means no parent is known and every gate stays a person's.
+    def write(self) -> None:
+        self.store.write_chart(self.chart)
 
-    ``driver`` is the session that drives the run -- its identity for asks
-    and for the MCP tools' authority (default :func:`default_driver`). A
-    finished run in the slot is archived first. A live one refuses the start
-    unless ``force`` (it is then aborted and archived); an agent's force
-    (``caller`` agent) is refused while that run waits on a person.
+
+def _start_txn(chart: ir.Chart, *, cwd: Optional[str] = None, scope: Optional[str] = None,
+               params: Optional[Dict[str, Any]] = None, caps: Any = None,
+               force: bool = False, now: Optional[float] = None,
+               driver: Optional[str] = None, caller: str = CALLER_USER,
+               inputs: Optional[Dict[str, Any]] = None,
+               side: Optional[Dict[str, Any]] = None,
+               next_round_of: Optional[str] = None,
+               mesh: Optional[str] = None, catalog: Any = None,
+               driver_parent: Optional[str] = None,
+               context: Optional[str] = None,
+               ) -> Generator[_ChartWrite, None, Dict[str, Any]]:
+    """The body of :func:`start` and :func:`start_async`, split at the snapshot.
+
+    It yields the chart write once and returns the status dict when resumed.
+    The driver performs the write on its own thread (:func:`_drive_start`
+    inline, :func:`_drive_start_async` in a worker). The slot lock is held
+    across the yield, so the snapshot keeps its place in the order — written
+    once per run, before the state, refusing to overwrite — whichever thread
+    writes it; everything after it (the Run, the ``started`` event, root
+    entry, the save) runs on the thread that resumes the generator.
     """
     if chart.kind != ir.KIND_WORKFLOW:
         raise FlowError(f"{chart.name} is a {chart.kind}; only a workflow can be started")
@@ -3322,18 +3361,142 @@ def start(chart: ir.Chart, *, cwd: Optional[str] = None, scope: Optional[str] = 
             st.archive(old.get("run_id"))
         elif st.chart_path.exists():
             st.chart_path.unlink()
-        r = _new_run(st, chart, params=values, data=chart.data, caps=_caps_to_json(caps),
-                     driver=who, now=now, inputs=input_values,
-                     previous=previous if (previous or {}).get("workflow") == chart.name
-                     else None, side=side, mesh=mesh,
-                     driver_parent=str(driver_parent or "").strip(),
-                     context=context)
+        prev_for_run = (previous if (previous or {}).get("workflow") == chart.name
+                        else None)
+        run_id, state = _new_run_state(
+            st, chart, params=values, data=chart.data, caps=_caps_to_json(caps),
+            driver=who, now=now, previous=prev_for_run, side=side, mesh=mesh,
+            driver_parent=str(driver_parent or "").strip(), context=context)
+        # The one snapshot of the run's definition. A caller that must keep
+        # this off its own thread writes it in a worker (:func:`start_async`);
+        # the lock held here is the slot's flock, and write_chart takes none.
+        yield _ChartWrite(st, chart)
+        r = _new_run_finish(
+            st, chart, run_id, state, params=values, driver=who, now=now,
+            inputs=input_values, previous=prev_for_run, side=side, mesh=mesh)
         r.save()
     r.run_after()
     out = status(cwd=cwd, scope=scope, now=now, tick=False)
     if access_note:
         out["access_check"] = access_note
     return out
+
+
+def _drive_start(gen: Generator[_ChartWrite, None, Dict[str, Any]]) -> Dict[str, Any]:
+    """Drive :func:`_start_txn` on this thread: the snapshot is written here,
+    as it always was (the sync :func:`start`)."""
+    try:
+        step = next(gen)
+    except StopIteration as stop:
+        return stop.value
+    try:
+        step.write()
+        try:
+            next(gen)
+        except StopIteration as stop:
+            return stop.value
+        raise FlowError("internal: a start asked for a second chart snapshot")
+    finally:
+        gen.close()
+
+
+async def _drive_start_async(gen: Generator[_ChartWrite, None, Dict[str, Any]]
+                             ) -> Dict[str, Any]:
+    """Drive :func:`_start_txn` with the snapshot written on a worker thread
+    (:func:`start_async`); the rest of the transaction resumes here."""
+    try:
+        step = next(gen)
+    except StopIteration as stop:
+        return stop.value
+    try:
+        await asyncio.to_thread(step.write)
+        try:
+            next(gen)
+        except StopIteration as stop:
+            return stop.value
+        raise FlowError("internal: a start asked for a second chart snapshot")
+    finally:
+        gen.close()
+
+
+def start(chart: ir.Chart, *, cwd: Optional[str] = None, scope: Optional[str] = None,
+          params: Optional[Dict[str, Any]] = None, caps: Any = None,
+          force: bool = False, now: Optional[float] = None,
+          driver: Optional[str] = None, caller: str = CALLER_USER,
+          inputs: Optional[Dict[str, Any]] = None,
+          side: Optional[Dict[str, Any]] = None,
+          next_round_of: Optional[str] = None,
+          mesh: Optional[str] = None, catalog: Any = None,
+          driver_parent: Optional[str] = None,
+          context: Optional[str] = None) -> Dict[str, Any]:
+    """Start a run of ``chart`` in the (cwd, scope) slot; returns :func:`status`.
+
+    ``context`` is the free text the person typed with the start (the
+    dashboard's "context for the run", a new session's workflow context). It
+    is kept on the run whatever the chart declares and :func:`describe`
+    returns it, so the driver reads it from flow_status (claunch-s9f1t); a
+    chart that declares a ``context`` param still gets it there as well.
+
+    ``catalog`` checks the start inputs that declare ``options:`` (see
+    :mod:`.inputs`; ``claude_launcher.input_options.Catalog``). Without one
+    they are checked as plain strings.
+
+    ``mesh`` is the mesh the run's asks are routed in (``state.mesh``,
+    claunch-5itbf). The callers that know the session pin it here: the daemon
+    from the mesh the session was enrolled in, the MCP and CLI starts from
+    the one team mesh the driver is in (:func:`.asks.home_mesh`). Empty
+    leaves it to the roster at each ask, which is ambiguous once the driver
+    is in several meshes; :func:`set_mesh` names it later.
+
+    ``next_round_of`` (:func:`start_next_round`): the run whose auto
+    next-round request this start fulfils; under the lock the slot must still
+    hold that run with the request, or the start is refused.
+
+    ``driver_parent`` is the session that spawned ``driver``
+    (``DRIVER_PARENT``): the one agent-side hand that may answer this run's
+    person gates (claunch-vjp4y). The MCP start asks the daemon for it; empty
+    means no parent is known and every gate stays a person's.
+
+    ``driver`` is the session that drives the run -- its identity for asks
+    and for the MCP tools' authority (default :func:`default_driver`). A
+    finished run in the slot is archived first. A live one refuses the start
+    unless ``force`` (it is then aborted and archived); an agent's force
+    (``caller`` agent) is refused while that run waits on a person.
+    """
+    return _drive_start(_start_txn(
+        chart, cwd=cwd, scope=scope, params=params, caps=caps, force=force, now=now,
+        driver=driver, caller=caller, inputs=inputs, side=side,
+        next_round_of=next_round_of, mesh=mesh, catalog=catalog,
+        driver_parent=driver_parent, context=context))
+
+
+async def start_async(chart: ir.Chart, *, cwd: Optional[str] = None,
+                      scope: Optional[str] = None,
+                      params: Optional[Dict[str, Any]] = None, caps: Any = None,
+                      force: bool = False, now: Optional[float] = None,
+                      driver: Optional[str] = None, caller: str = CALLER_USER,
+                      inputs: Optional[Dict[str, Any]] = None,
+                      side: Optional[Dict[str, Any]] = None,
+                      next_round_of: Optional[str] = None,
+                      mesh: Optional[str] = None, catalog: Any = None,
+                      driver_parent: Optional[str] = None,
+                      context: Optional[str] = None) -> Dict[str, Any]:
+    """``start`` with the one definition write on a worker thread.
+
+    Only the chart snapshot -- ``RunStore.write_chart``, serializing the IR
+    and the fsynced atomic replace of ``chart.json`` -- leaves the caller's
+    thread; for a large definition that is the expensive part of a start
+    (221 ms first, 66 ms warm on a 3.5 MB chart). Everything that applies
+    the start to run state -- the state dict, the ``started`` event, root
+    entry, the save and whatever the run queues for after the lock -- still
+    runs on the caller's thread, which for the daemon is its event loop
+    (claunch-5jwx2 explains the boundary). Arguments are ``start``'s.
+    """
+    return await _drive_start_async(_start_txn(
+        chart, cwd=cwd, scope=scope, params=params, caps=caps, force=force, now=now,
+        driver=driver, caller=caller, inputs=inputs, side=side,
+        next_round_of=next_round_of, mesh=mesh, catalog=catalog,
+        driver_parent=driver_parent, context=context))
 
 
 def _find(r: Run, ref: Optional[str], kinds: Tuple[str, ...], what: str,

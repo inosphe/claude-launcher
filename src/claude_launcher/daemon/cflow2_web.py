@@ -465,18 +465,9 @@ def check_inputs(chart: ir.Chart, raw: Any, profile: Optional[str] = None,
     return values
 
 
-def start_run(chart: ir.Chart, *, inputs: Optional[dict] = None, **kwargs: Any) -> dict:
-    """``runtime.start`` with the start inputs folded in. The runtime takes
-    ``inputs=`` itself (it calls ``inputs.apply`` before the snapshot); a
-    runtime without that keyword gets a chart already applied here.
-
-    The run's driver is the session its scope names unless the caller names
-    one. The daemon starts runs for sessions (the run a new session is
-    created with, a delegated session's oneshot run), and left to
-    ``runtime.default_driver`` that would be whichever session's
-    ``CLAUNCH_SESSION`` the daemon's own environment carried -- every such run
-    was recorded as driven by the session whose shell had started the daemon,
-    and its own session was refused (claunch-2yiij, claunch-2whs1)."""
+def _start_ready(chart: ir.Chart, inputs: Optional[dict], kwargs: dict) -> tuple:
+    """:func:`start_run`'s preparation, shared with :func:`start_run_async`:
+    the driver from the scope, and the start inputs."""
     import inspect
 
     from ..cflow2 import inputs as inputs_mod, runtime, store as store_mod
@@ -489,7 +480,37 @@ def start_run(chart: ir.Chart, *, inputs: Optional[dict] = None, **kwargs: Any) 
             kwargs["inputs"] = inputs
         else:
             chart = inputs_mod.apply(chart, inputs)
+    return chart, kwargs
+
+
+def start_run(chart: ir.Chart, *, inputs: Optional[dict] = None, **kwargs: Any) -> dict:
+    """``runtime.start`` with the start inputs folded in. The runtime takes
+    ``inputs=`` itself (it calls ``inputs.apply`` before the snapshot); a
+    runtime without that keyword gets a chart already applied here.
+
+    The run's driver is the session its scope names unless the caller names
+    one. The daemon starts runs for sessions (the run a new session is
+    created with, a delegated session's oneshot run), and left to
+    ``runtime.default_driver`` that would be whichever session's
+    ``CLAUNCH_SESSION`` the daemon's own environment carried -- every such run
+    was recorded as driven by the session whose shell had started the daemon,
+    and its own session was refused (claunch-2yiij, claunch-2whs1)."""
+    from ..cflow2 import runtime
+
+    chart, kwargs = _start_ready(chart, inputs, kwargs)
     return runtime.start(chart, **kwargs)
+
+
+async def start_run_async(chart: ir.Chart, *, inputs: Optional[dict] = None,
+                          **kwargs: Any) -> dict:
+    """``start_run`` on the runtime's async start: the chart snapshot is
+    written on a worker thread instead of the caller's, which for a session
+    being created is the daemon's event loop (claunch-5jwx2). Same arguments,
+    same result."""
+    from ..cflow2 import runtime
+
+    chart, kwargs = _start_ready(chart, inputs, kwargs)
+    return await runtime.start_async(chart, **kwargs)
 
 
 def params_for(chart: ir.Chart, params: Any, context: Optional[str]) -> dict:
