@@ -601,10 +601,19 @@ class Store:
         out["members"] = json.loads(out["members"])
         return out
 
-    def running(self) -> List[Dict[str, Any]]:
+    def running(self, repo: Optional[str] = None) -> List[Dict[str, Any]]:
+        """The trains measuring now, or only those of ``repo``.
+
+        The clock asks with a repository to keep one train per repository
+        (claunch-pe24z); the concurrency cap is counted on the unfiltered
+        call."""
         with self.connect() as db:
-            ids = [r["id"] for r in db.execute(
-                "SELECT id FROM trains WHERE status='running' ORDER BY created")]
+            sql = "SELECT id FROM trains WHERE status='running'"
+            args: tuple = ()
+            if repo:
+                sql += " AND repo=?"
+                args = (repo,)
+            ids = [r["id"] for r in db.execute(sql + " ORDER BY created", args)]
         return [self.train(i) for i in ids]
 
     def cancel(self, tid: str, detail: str, now: Optional[float] = None):
@@ -874,7 +883,11 @@ def run_train(store: Store, tid: str, scratch: str, *,
     started = time.time()
     receipt: Dict[str, Any] = {"train": tid, "repo": train["repo"], "checkout": train["checkout"],
                                "base": train["base"], "members": train["members"],
-                               "started": started}
+                               "started": started,
+                               # claunch-pe24z criterion 3: the receipt says how
+                               # many trains measured at once, so a later red can
+                               # be read against the load it was measured under.
+                               "concurrent": len(store.running())}
     missing = [m["tip"] for m in train["members"]
                if not ensure(train["checkout"], m["tip"], m.get("branch") or "")]
     grant = None
