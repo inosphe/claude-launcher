@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -1216,6 +1217,91 @@ def test_session_view_and_fleet_view_draw_the_same_match(repo):
         assert owners == {"a": [("s1", "idle")], "b": [("s2", "busy")], "c": [("s1", "idle")]}
 
     asyncio.run(run())
+
+
+def test_the_fleet_view_matches_through_its_index(repo, monkeypatch):
+    """The per-session :func:`match` scan is gone from the fleet view.
+
+    ``match`` walks every issue for every session -- 7,400 × 949 on the live
+    daemon (claunch-0ephi.9). Patched to raise, it proves the view answers
+    from the board's index instead: a revert to the old loop fails here
+    rather than just getting slow again.
+    """
+    br = FakeBr()
+    br.add(id="a", title="mine", assignee="s1", status="in_progress")
+    br.add(id="b", title="theirs", assignee="s2")
+    br.add(id="c", title="referenced", created_by="lead")
+    br.add(id="d", title="made by me", created_by="s1")
+    board = _board(br, repo)
+
+    def no_scan(*_args, **_kwargs):
+        raise AssertionError("fleet_view fell back to the per-session match scan")
+
+    monkeypatch.setattr(beads_mod, "match", no_scan)
+
+    async def run():
+        s1 = _Sess(_sdef("s1", repo, issue="a", task="also issue: c"))
+        s2 = _Sess(_sdef("s2", repo), status="busy")
+        fleet = await board.fleet_view([s1, s2], extra_roots=[str(repo)])
+        owners = {i["id"]: [(o["name"], o["via"], o["status"]) for o in i["sessions"]]
+                  for i in fleet["boards"][0]["issues"]}
+        assert owners == {
+            "a": [("s1", ["link", "assignee"], "idle")],
+            "b": [("s2", ["assignee"], "busy")],
+            "c": [("s1", ["task"], "idle")],
+            "d": [("s1", ["created_by"], "idle")],
+        }
+
+    asyncio.run(run())
+
+
+def test_the_index_answers_what_match_answers():
+    """Same ``via`` lists, same rows: the index is a re-reading, not a rule
+    change. A row that answers to two of a session's keys is listed once."""
+    rows = [
+        {"id": "a", "status": "open", "assignee": "s1", "created_by": "s1"},
+        {"id": "b", "status": "in_progress", "assignee": "s2"},
+        {"id": "c", "status": "closed", "created_by": "lead"},
+        {"id": "d", "status": "open", "assignee": "s1", "updated_at": "2026-01-01T00:00:00Z"},
+        {"id": "e", "status": "open"},
+    ]
+    index = beads_mod.MatchIndex(rows)
+    for name, issue, task in [
+        ("s1", "a", "issue: c, issue: e"),
+        ("s1", None, ""),
+        ("s2", "a", "issue: a"),
+        ("nobody", None, "no reference"),
+    ]:
+        want = [(m["id"], m["via"]) for m in beads_mod.match(
+            rows, name, issue=issue, task=task)]
+        got = index.owned(name, issue=issue, task=task)
+        assert dict(got) == dict(want)
+        assert len(got) == len(want)
+
+
+def test_the_fleet_view_composes_off_the_event_loop(repo, monkeypatch):
+    """The match runs in a worker thread: on the loop it was a 9.5 s stall
+    (claunch-0ephi.9), and the daemon runs a free-threading build, so moving
+    it is a real gain rather than a GIL hand-off."""
+    br = FakeBr()
+    br.add(id="a", title="mine", assignee="s1")
+    board = _board(br, repo)
+    seen = {}
+    original = beads_mod._owned_of
+
+    def spy(specs, index):
+        seen["thread"] = threading.get_ident()
+        return original(specs, index)
+
+    monkeypatch.setattr(beads_mod, "_owned_of", spy)
+
+    async def run():
+        main = threading.get_ident()
+        await board.fleet_view([_Sess(_sdef("s1", repo))], extra_roots=[str(repo)])
+        return main
+
+    main = asyncio.run(run())
+    assert seen["thread"] != main
 
 
 def test_listings_are_cached_briefly_and_writes_invalidate(repo):
