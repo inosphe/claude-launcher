@@ -84,6 +84,64 @@ def test_both_session_lists_are_encoded_off_the_loop(home, tmp_path, monkeypatch
     asyncio.run(run())
 
 
+def test_the_prebuilt_rail_learns_its_branches_through_the_builder(
+    home, tmp_path, monkeypatch
+):
+    """The builder answers every rail poll, so the route never runs to fill
+    the branch cache. Its reads must still start -- from the builder thread,
+    scheduled on the daemon's loop -- or a cold daemon serves ``branch: ""``
+    for every row until something else reads that directory
+    (claunch-0ephi.10)."""
+    import time
+
+    _register_py_harness()
+    monkeypatch.setattr(api_mod.worktree_mod, "current_branch", lambda p: "feat-x")
+    api_mod._branch_cache.clear()
+    api_mod._branch_reading.clear()
+
+    async def run():
+        from aiohttp.test_utils import TestClient, TestServer
+
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        app = api_mod.build_app(mgr, "sekrit", started_at=time.monotonic(),
+                                mesh=mm, shared_read_max_age=4.0)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        reads = client.app["shared_reads"]
+        try:
+            mgr.create(SessionDef(name="a1", harness="py", cwd=str(tmp_path)))
+            reads.start_builder(client.app)
+            end = time.monotonic() + 20
+            while (time.monotonic() < end
+                   and reads.stats()["routes"]["sessions"]["prebuilds"] < 1):
+                await asyncio.sleep(0.02)
+            assert reads.stats()["routes"]["sessions"]["prebuilds"] >= 1
+
+            branch = None
+            while time.monotonic() < end:
+                resp = await client.get(RAIL, headers=BEARER)
+                assert resp.status == 200, await resp.text()
+                branch = (await resp.json())["sessions"][0]["branch"]
+                if branch == "feat-x":
+                    break
+                await asyncio.sleep(0.1)
+            assert branch == "feat-x", "the prebuilt rail never learned its branch"
+            # Every poll above was answered by the builder (no request ran the
+            # route), so only the builder's own schedule could have read it.
+            assert reads.stats()["routes"]["sessions"]["computes"] == 0
+        finally:
+            reads.stop_builder()
+            await mgr.shutdown_all()
+            await client.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        api_mod._branch_cache.clear()
+        api_mod._branch_reading.clear()
+
+
 def test_a_worker_that_trips_falls_back_to_the_loop(home, tmp_path, monkeypatch):
     """A ``RuntimeError`` in the worker (a shared value changed size while it
     was walked) is encoded again on the loop: the poll still answers."""

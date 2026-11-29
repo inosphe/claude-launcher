@@ -19,6 +19,13 @@ A route wrapped with :func:`shared` answers from one place instead:
   this daemon (an agent's ``br`` call, a transcript growing, a run's state
   committed by its own session) have no event here and are bounded by
   ``max_age`` alone -- that bound is the documented staleness.
+- **Prebuilt** (claunch-0ephi.10). A route whose build is expensive can name
+  precompute specs (:class:`Prebuild`); a daemon-owned builder thread then
+  builds those exact path+query keys ahead of the poll and publishes the
+  bytes into this same store. A request for one of them reads the stored
+  bytes and never runs the route, so the event loop never pays the build.
+  The builder is the only place that builds them, and it is woken by
+  :meth:`SharedReads.wrote` when a write lands.
 
 What may be wrapped: a route whose answer depends on its path, its query and
 the daemon's own state, and on nothing about who is asking. The answer is
@@ -28,6 +35,14 @@ the peer or a cookie would leak one caller's answer to another.
 ``max_age`` 0 turns all of it off: every read runs the route, as before. That
 is :func:`daemon.api.build_app`'s default, so an app built without the
 daemon's configuration (every test) behaves as it always did.
+
+Freshness for a prebuilt route is decided by the builder's liveness, not by
+an age: while the builder thread is alive and has published, its stored bytes
+are served however old they are (:data:`HARD_STALE` is the hard ceiling for a
+wedged builder). The builder's own cadence is what bounds staleness -- one
+refresh per build, backing off while the fleet is quiet. That is why
+``max_age`` no longer has to be longer than the build, which was the bug this
+closes: a 4 s ``max_age`` against an 8 s build meant every poll rebuilt.
 """
 
 from __future__ import annotations
@@ -35,16 +50,49 @@ from __future__ import annotations
 import asyncio
 import collections
 import functools
+import logging
+import statistics
+import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, FrozenSet, Optional, Tuple
+from typing import Callable, Dict, FrozenSet, Optional, Sequence, Tuple
 
 from aiohttp import web
+from multidict import CIMultiDict, MultiDict
+
+LOG = logging.getLogger(__name__)
 
 #: How long a finished answer is served again, in seconds -- the daemon
 #: setting ``shared_read_max_age``. Under the dashboard's five-second poll, so
 #: one tab sees an answer at most one poll older than it would have.
 DEFAULT_MAX_AGE = 4.0
+
+#: The hard ceiling a prebuilt answer may be served while its builder thread
+#: is alive but has stopped publishing, in seconds. 300 s: the longest build
+#: observed on this daemon was 255 s (the first cold session list after a
+#: restart), and a builder that has published nothing for five minutes is
+#: wedged -- falling back to a request-path build is then the right answer.
+HARD_STALE = 300.0
+
+#: Per-name staleness bound. A name here overrides ``max_age`` for both the
+#: ordinary reuse check and the fallback ceiling a prebuilt answer may reach;
+#: every name not listed keeps the daemon's global ``max_age`` (4 s). The
+#: session list's build has been measured at 8.1 s and 21.2 s on the live
+#: daemon (2026-11-29 11:47Z), so its fallback ceiling is the hard ceiling
+#: above rather than the poll's four seconds.
+PER_NAME_MAX_AGE: Dict[str, float] = {"sessions": HARD_STALE}
+
+#: The shortest gap, in seconds, between the starts of two builds of the same
+#: precompute target -- ``max(MIN_GAP, last build seconds + MIN_GAP)``.
+MIN_GAP = 1.0
+
+#: The longest idle backoff, in seconds. When two consecutive builds produce
+#: the same bytes (a quiet fleet) the gap doubles up to this; a write or a
+#: change in the bytes drops it back to :data:`MIN_GAP`.
+MAX_IDLE = 30.0
+
+#: Build-time samples kept per target for ``build_seconds_median``.
+BUILD_SAMPLES = 20
 
 #: Answers kept at once (one per path + query). The wrapped routes are
 #: read in a handful of query forms; the bound only matters to a client that
@@ -131,6 +179,36 @@ INVALIDATES: Dict[str, Invalidation] = {
 }
 
 
+@dataclass(frozen=True)
+class Prebuild:
+    """One path+query a builder thread keeps warm.
+
+    ``name`` is the route's :data:`INVALIDATES` entry; the key is built the
+    same way :meth:`SharedReads.key` builds one, so the prebuilt answer and
+    the request's lookup are the same key.
+    """
+
+    name: str
+    path: str
+    query: Tuple[Tuple[str, str], ...] = ()
+
+    def key(self) -> tuple:
+        return (self.name, self.path, tuple(sorted(self.query)))
+
+
+@dataclass(frozen=True)
+class PrebuildTarget:
+    """A route handler and the keys the builder keeps warm for it.
+
+    ``handler`` is the route handler *inside* the :func:`shared` wrapper --
+    the builder calls it directly, so it never re-enters the read path.
+    """
+
+    name: str
+    handler: Callable
+    specs: Tuple[Prebuild, ...] = ()
+
+
 @dataclass
 class _Stored:
     generation: int
@@ -152,7 +230,35 @@ class _Counters:
     hits: int = 0
     joins: int = 0
     invalidations: int = 0
+    prebuilds: int = 0
+    prebuild_skipped: int = 0
+    fallbacks: int = 0
     by: collections.Counter = field(default_factory=collections.Counter)
+    build_seconds: collections.deque = field(
+        default_factory=lambda: collections.deque(maxlen=BUILD_SAMPLES))
+
+
+@dataclass
+class _TargetState:
+    """The builder's bookkeeping for one precompute target."""
+
+    target: PrebuildTarget
+    next_at: float = 0.0
+    interval: float = MIN_GAP
+    last_bytes: Optional[tuple] = None
+    last_publish: Optional[float] = None
+    #: Set by :meth:`SharedReads.wrote`: the next build must not back off.
+    woken: bool = False
+    warned_slow: bool = False
+    #: The keys this builder itself keeps warm. Only these may be served
+    #: regardless of generation while it is alive, and only a miss on one of
+    #: them is a builder fallback: any other key of the same name is written
+    #: and rebuilt by the request path alone (claunch-0ephi.10, the review's
+    #: finding -- an archive or active view would otherwise stay stale).
+    spec_keys: frozenset = frozenset()
+
+    def __post_init__(self) -> None:
+        self.spec_keys = frozenset(spec.key() for spec in self.target.specs)
 
 
 class SharedReads:
@@ -160,41 +266,239 @@ class SharedReads:
 
     def __init__(self, max_age: float = 0.0, *, keep: int = KEEP,
                  clock: Callable[[], float] = time.monotonic,
-                 rules: Optional[Dict[str, Invalidation]] = None) -> None:
+                 rules: Optional[Dict[str, Invalidation]] = None,
+                 overrides: Optional[Dict[str, float]] = None,
+                 prebuild: Sequence[PrebuildTarget] = ()) -> None:
         self.max_age = max(0.0, float(max_age or 0.0))
         self.keep = keep
         self.clock = clock
         self.rules = INVALIDATES if rules is None else rules
+        self.overrides = dict(PER_NAME_MAX_AGE if overrides is None else overrides)
+        self.prebuild_targets = tuple(prebuild)
         self.started_at = clock()
+        # Everything below is touched by the event loop and, for prebuilt
+        # names, by the builder thread; the lock is what makes that safe on a
+        # no-GIL interpreter. It is never held across an ``await``.
+        self._lock = threading.RLock()
         self._stored: "collections.OrderedDict[tuple, _Stored]" = collections.OrderedDict()
         self._flight: Dict[tuple, Tuple[int, asyncio.Future]] = {}
         self._generation: Dict[str, int] = collections.defaultdict(int)
         self._counters: Dict[str, _Counters] = collections.defaultdict(_Counters)
+        self._builder_states: Dict[str, _TargetState] = {
+            target.name: _TargetState(target=target) for target in self.prebuild_targets
+        }
+        self._builder: Optional["_Builder"] = None
+        self._app = None
+        #: The daemon's event loop, recorded when the builder starts. The
+        #: builder thread hands work that must run there (a route's branch
+        #: read) back through it rather than touching its own loop.
+        self.daemon_loop: Optional[asyncio.AbstractEventLoop] = None
 
     @property
     def enabled(self) -> bool:
         return self.max_age > 0
+
+    def max_age_for(self, name: str) -> float:
+        """The reuse ceiling for a key the builder warms.
+
+        A warmed key's request-path build is a fallback (the builder is gone
+        or stuck), so it may stand for longer than a poll. Keys of the same
+        name the builder does not warm keep the base ``max_age`` -- they are
+        the request path's alone (claunch-0ephi.10, the review's finding).
+        """
+        return float(self.overrides.get(name, self.max_age))
+
+    def _prebuilt(self, name: str) -> bool:
+        return name in self._builder_states
 
     @staticmethod
     def key(name: str, request: web.Request) -> tuple:
         # Sorted, so ``?a=1&b=2`` and ``?b=2&a=1`` are one read.
         return (name, request.path, tuple(sorted(request.query.items())))
 
+    def _generation_of(self, name: str) -> int:
+        with self._lock:
+            return self._generation.get(name, 0)
+
+    # -- builder lifecycle ----------------------------------------------
+
+    def start_builder(self, app) -> None:
+        """Build the precompute keys in a background thread (the warmup).
+
+        Called by the daemon after the fleet is restored, so the first build
+        already sees every session. Tests call it explicitly; an app that
+        never calls it behaves exactly as before this feature.
+        """
+        if not self.enabled or self._builder is not None or not self._builder_states:
+            return
+        self._app = app
+        try:
+            self.daemon_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # A caller with no loop running has nothing to schedule on; the
+            # builder still builds, it only cannot start a branch read.
+            self.daemon_loop = None
+        self._builder = _Builder(self)
+        self._builder.start()
+
+    def stop_builder(self) -> None:
+        builder = self._builder
+        if builder is None:
+            return
+        builder.stop()
+        builder.join(timeout=10.0)
+        self._builder = None
+
+    def builder_alive(self) -> bool:
+        builder = self._builder
+        return builder is not None and builder.is_alive()
+
+    def _served_by_builder(self, name: str, key: tuple) -> Optional[_Stored]:
+        """The stored bytes a live builder owns for ``key``, or ``None``.
+
+        Served regardless of the store's generation, for the keys the builder
+        itself keeps warm: a write that invalidated such an answer is what
+        wakes the builder, and the previous bytes stay readable until the new
+        build lands -- the loop must never wait for a build (claunch-0ephi.10,
+        the review's rule 3a). Any other key of the same name (an archive or
+        active rail view) is built and stored by the request path and rebuilt
+        by nobody, so it is left to the normal read path, which honours the
+        generation and the base ``max_age``.
+        """
+        if not self._prebuilt(name) or not self.builder_alive():
+            return None
+        with self._lock:
+            state = self._builder_states.get(name)
+            if state is None or state.last_publish is None:
+                return None
+            if key not in state.spec_keys:
+                return None
+            if self.clock() - state.last_publish > HARD_STALE:
+                return None
+            stored = self._stored.get(key)
+            if stored is None:
+                return None
+            self._stored.move_to_end(key)
+            return stored
+
+    def publish(self, name: str, key: tuple, response) -> Optional[_Stored]:
+        """Store a builder's answer, unless a write landed while it built."""
+        done_at = self.clock()
+        generation = self._generation_of(name)
+        stored = _capture(response, generation, done_at)
+        if stored.status != 200:
+            return None
+        with self._lock:
+            if self._generation.get(name, 0) != generation:
+                return None
+            self._stored[key] = stored
+            self._stored.move_to_end(key)
+            while len(self._stored) > self.keep:
+                self._stored.popitem(last=False)
+            self._counters[name].prebuilds += 1
+            state = self._builder_states.get(name)
+            if state is not None:
+                state.last_publish = done_at
+        return stored
+
+    async def _build_one(self, target: PrebuildTarget, spec: Prebuild) -> Optional[bytes]:
+        request = _PrebuildRequest(self._app, spec.path, spec.query)
+        response = await target.handler(request)
+        stored = self.publish(spec.name, spec.key(), response)
+        return None if stored is None else stored.body
+
+    def _run_target(self, state: _TargetState, loop) -> None:
+        """One build of every key of ``state``'s target, then the next gap."""
+        bodies = []
+        started = time.monotonic()
+        ok = True
+        for spec in state.target.specs:
+            if not self.builder_alive():
+                ok = False
+                break
+            try:
+                body = loop.run_until_complete(self._build_one(state.target, spec))
+            except Exception:  # noqa: BLE001 -- one failed build is not the daemon's
+                LOG.exception("shared-reads: prebuild %s %s failed",
+                              state.target.name, spec.path)
+                body = None
+            if body is None:
+                ok = False
+                break
+            bodies.append(body)
+        elapsed = time.monotonic() - started
+        name = state.target.name
+        now = time.monotonic()
+        with self._lock:
+            counters = self._counters[name]
+            counters.build_seconds.append(round(elapsed, 3))
+            if ok:
+                signature = tuple(bodies)
+                changed = state.last_bytes != signature
+                state.last_bytes = signature
+                if changed or state.woken:
+                    state.interval = MIN_GAP
+                    wait = max(MIN_GAP, elapsed + MIN_GAP)
+                else:
+                    # A quiet fleet: the same bytes twice means the next look
+                    # can wait longer. A write or a change resets this.
+                    state.interval = min(MAX_IDLE, max(state.interval * 2, MIN_GAP))
+                    wait = max(MIN_GAP, elapsed + MIN_GAP, state.interval)
+                    counters.prebuild_skipped += 1
+                state.woken = False
+                state.next_at = now + wait
+            else:
+                state.next_at = now + max(MIN_GAP, elapsed + MIN_GAP)
+            median = statistics.median(counters.build_seconds) if counters.build_seconds else 0.0
+            if median > 60.0 and not state.warned_slow:
+                state.warned_slow = True
+                LOG.warning(
+                    "shared-reads: prebuild %s takes %.1fs median -- per-row "
+                    "work dominates the build", name, median)
+            elif median <= 60.0:
+                state.warned_slow = False
+
+    # -- the read path --------------------------------------------------
+
     async def read(self, name: str, request: web.Request, handler) -> web.StreamResponse:
         key = self.key(name, request)
         counters = self._counters[name]
-        generation = self._generation[name]
-        stored = self._stored.get(key)
+        served = self._served_by_builder(name, key)
+        if served is not None:
+            with self._lock:
+                counters.hits += 1
+            return _rebuild(served)
+        generation = self._generation_of(name)
+        # The per-name ceiling is the builder's own keys' fallback window. A
+        # key the builder does not warm (``state=all``/``active``/...) is the
+        # request path's alone, so it keeps the base max_age -- otherwise one
+        # write would leave it stale for HARD_STALE (the review's finding).
+        state = self._builder_states.get(name)
+        warmed = state is not None and key in state.spec_keys
+        age = self.max_age_for(name) if warmed else self.max_age
+        with self._lock:
+            stored = self._stored.get(key)
+            if stored is not None:
+                self._stored.move_to_end(key)
         if (stored is not None and stored.generation == generation
-                and self.clock() - stored.done_at <= self.max_age):
-            counters.hits += 1
-            self._stored.move_to_end(key)
+                and self.clock() - stored.done_at <= age):
+            with self._lock:
+                counters.hits += 1
             return _rebuild(stored)
+        if warmed:
+            # A key the builder keeps warm was not served: no builder yet,
+            # the thread ended, or it has published nothing for HARD_STALE.
+            # The request path is the fallback, and this counter is how a
+            # reader sees it running. Another key of the name is not one.
+            with self._lock:
+                counters.fallbacks += 1
         flight = self._flight.get(key)
         if flight is not None and flight[0] == generation:
-            counters.joins += 1
+            with self._lock:
+                counters.joins += 1
         else:
-            counters.computes += 1
+            with self._lock:
+                counters.computes += 1
             # A task of its own, so the reader that started it going away
             # (a closed tab, a cancelled read) does not cancel it for the
             # others waiting on it.
@@ -218,11 +522,13 @@ class SharedReads:
         # Kept only when nothing it depends on was written while it was being
         # built, and only a success: an error is handed to the reads that
         # waited on it and asked for again by the next one.
-        if stored.status == 200 and self._generation[name] == generation:
-            self._stored[key] = stored
-            self._stored.move_to_end(key)
-            while len(self._stored) > self.keep:
-                self._stored.popitem(last=False)
+        if stored.status == 200 and self._generation_of(name) == generation:
+            with self._lock:
+                if self._generation.get(name, 0) == generation:
+                    self._stored[key] = stored
+                    self._stored.move_to_end(key)
+                    while len(self._stored) > self.keep:
+                        self._stored.popitem(last=False)
         return stored
 
     def wrote(self, method: str, template: Optional[str], status: int) -> None:
@@ -232,35 +538,137 @@ class SharedReads:
         for name, rule in self.rules.items():
             if not rule.matches(template):
                 continue
-            self._generation[name] += 1
-            counters = self._counters[name]
-            counters.invalidations += 1
-            counters.by[template] += 1
-            for key in [k for k in self._stored if k[0] == name]:
-                del self._stored[key]
+            with self._lock:
+                self._generation[name] = self._generation.get(name, 0) + 1
+                counters = self._counters[name]
+                counters.invalidations += 1
+                counters.by[template] += 1
+                if self._prebuilt(name):
+                    # A prebuilt answer is not dropped: the next read serves
+                    # the previous bytes while the builder rebuilds. Only the
+                    # generation moves, which is what wakes the builder and
+                    # keeps a build started before this write out of the store.
+                    state = self._builder_states.get(name)
+                    if state is not None:
+                        state.woken = True
+                        state.interval = MIN_GAP
+                        state.next_at = min(state.next_at, self.clock() + MIN_GAP)
+                else:
+                    for key in [k for k in self._stored if k[0] == name]:
+                        del self._stored[key]
 
     def stats(self) -> dict:
         now = self.clock()
         routes = {}
-        for name in sorted(set(self.rules) | set(self._counters)):
-            c = self._counters[name]
-            kept = [s for k, s in self._stored.items() if k[0] == name]
-            routes[name] = {
-                "computes": c.computes,
-                "hits": c.hits,
-                "joins": c.joins,
-                "invalidations": c.invalidations,
-                "invalidated_by": dict(c.by.most_common()),
-                "stored": len(kept),
-                "stored_bytes": sum(len(s.body) for s in kept),
-                "oldest_age_s": round(max((now - s.done_at for s in kept), default=0.0), 3),
-            }
+        with self._lock:
+            names = sorted(set(self.rules) | set(self._counters) | set(self._builder_states))
+            for name in names:
+                c = self._counters[name]
+                kept = [s for k, s in self._stored.items() if k[0] == name]
+                state = self._builder_states.get(name)
+                samples = list(c.build_seconds)
+                routes[name] = {
+                    "computes": c.computes,
+                    "hits": c.hits,
+                    "joins": c.joins,
+                    "invalidations": c.invalidations,
+                    "invalidated_by": dict(c.by.most_common()),
+                    "stored": len(kept),
+                    "stored_bytes": sum(len(s.body) for s in kept),
+                    "oldest_age_s": round(max((now - s.done_at for s in kept), default=0.0), 3),
+                    # The warmed keys' ceiling; other keys of this name use
+                    # the top-level ``max_age``.
+                    "max_age": self.max_age_for(name),
+                    "prebuilt": state is not None,
+                    "builder_alive": bool(state is not None and self.builder_alive()),
+                    "prebuilds": c.prebuilds,
+                    "prebuild_skipped": c.prebuild_skipped,
+                    "fallbacks": c.fallbacks,
+                    "publish_age_s": (
+                        None if state is None or state.last_publish is None
+                        else round(now - state.last_publish, 3)),
+                    "build_seconds_last": samples[-1] if samples else None,
+                    "build_seconds_median": (
+                        round(statistics.median(samples), 3) if samples else None),
+                    "prebuild_interval_s": (
+                        round(state.interval, 3) if state is not None else None),
+                }
         return {
             "max_age": self.max_age,
             "enabled": self.enabled,
             "since_s": round(now - self.started_at, 3),
+            "overrides": dict(self.overrides),
             "routes": routes,
         }
+
+
+class _PrebuildRequest:
+    """The little of ``web.Request`` a prebuilt route may read.
+
+    A real request is tied to a connection and a writer; the builder needs
+    only the app, the path and the query. A route that reads anything else
+    (the credential, the peer, headers) may not be prebuilt -- the same rule
+    :mod:`daemon.shared_reads` already states for what may be shared.
+    """
+
+    __slots__ = ("app", "method", "path", "query", "headers", "match_info", "rel_url",
+                 "prebuild")
+
+    def __init__(self, app, path: str, query: Sequence[Tuple[str, str]] = ()) -> None:
+        self.app = app
+        self.method = "GET"
+        self.path = path
+        self.query = MultiDict(query)
+        self.headers = CIMultiDict()
+        self.match_info = {}
+        self.rel_url = path
+        self.prebuild = True
+
+    def get(self, key, default=None):
+        return default
+
+
+class _Builder(threading.Thread):
+    """The daemon's one precompute thread.
+
+    It has an event loop of its own so a route's ``await``s run somewhere
+    that is not the daemon's loop; on a no-GIL interpreter it runs beside
+    that loop for real. A route the builder calls must not touch the main
+    loop's state: see :class:`_PrebuildRequest` and the ``prebuild`` guard in
+    ``api._sessions_list``.
+    """
+
+    def __init__(self, owner: SharedReads) -> None:
+        super().__init__(name="shared-reads-builder", daemon=True)
+        self.owner = owner
+        self._stop = threading.Event()
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def run(self) -> None:  # pragma: no cover - exercised through the daemon/tests
+        loop = asyncio.new_event_loop()
+        self.loop = loop
+        asyncio.set_event_loop(loop)
+        try:
+            while not self._stop.is_set():
+                now = time.monotonic()
+                states = [s for s in self.owner._builder_states.values() if s.target.specs]
+                due = [s for s in states if s.next_at <= now]
+                if not due:
+                    upcoming = min((s.next_at for s in states), default=now + MIN_GAP)
+                    self._stop.wait(min(MIN_GAP, max(0.05, upcoming - now)))
+                    continue
+                for state in due:
+                    if self._stop.is_set():
+                        break
+                    self.owner._run_target(state, loop)
+        finally:
+            try:
+                loop.close()
+            except Exception:  # noqa: BLE001 - a closing loop is best effort
+                pass
 
 
 def _capture(response, generation: int, done_at: float) -> _Stored:
