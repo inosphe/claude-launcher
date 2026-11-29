@@ -1293,7 +1293,11 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         because every dashboard polls it. It depends on its own path and the
         store, and on nothing about the caller, so it is served through
         :mod:`daemon.shared_reads`: a write under ``/api/threads`` or a nudge
-        tick drops it, and anything else is bounded by its ``max_age``."""
+        tick drops it, and anything else is bounded by its ``max_age`` -- the
+        1.5 s ceiling in :data:`shared_reads.PER_NAME_MAX_AGE`, which covers
+        the writers that reach the thread store without a request under that
+        prefix (a fleet human-step card, an operator conversation, a fleet
+        proposal's background post)."""
         res, err = await call(threads.rail)
         if err:
             return err

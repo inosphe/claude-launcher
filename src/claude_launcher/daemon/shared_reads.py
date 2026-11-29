@@ -79,7 +79,10 @@ HARD_STALE = 300.0
 #: every name not listed keeps the daemon's global ``max_age`` (4 s). The
 #: session list's build has been measured at 8.1 s and 21.2 s on the live
 #: daemon (2026-11-29 11:47Z), so its fallback ceiling is the hard ceiling
-#: above rather than the poll's four seconds.
+#: above rather than the poll's four seconds. A name with **no prebuild
+#: target** has no warmed keys, so its value is the plain ceiling its
+#: request-path answers are served under (``threads-rail``: 1.5 s, its
+#: handlers run in milliseconds and the rail should not lag a thread write).
 PER_NAME_MAX_AGE: Dict[str, float] = {"sessions": HARD_STALE,
                                       "threads-rail": 1.5}
 
@@ -309,12 +312,14 @@ class SharedReads:
         return self.max_age > 0
 
     def max_age_for(self, name: str) -> float:
-        """The reuse ceiling for a key the builder warms.
+        """The reuse ceiling for ``name``'s answers.
 
-        A warmed key's request-path build is a fallback (the builder is gone
-        or stuck), so it may stand for longer than a poll. Keys of the same
-        name the builder does not warm keep the base ``max_age`` -- they are
-        the request path's alone (claunch-0ephi.10, the review's finding).
+        When the builder has a state for ``name`` this is the fallback window
+        of the keys it warms (the builder is gone or stuck). A key of the same
+        name the builder does not warm keeps the base ``max_age`` -- it is the
+        request path's alone (claunch-0ephi.10, the review's finding). A name
+        with no builder at all has no warmed keys, so the override is its plain
+        ceiling (``threads-rail``, claunch-628aj).
         """
         return float(self.overrides.get(name, self.max_age))
 
@@ -479,13 +484,22 @@ class SharedReads:
                 counters.hits += 1
             return _rebuild(served)
         generation = self._generation_of(name)
-        # The per-name ceiling is the builder's own keys' fallback window. A
-        # key the builder does not warm (``state=all``/``active``/...) is the
-        # request path's alone, so it keeps the base max_age -- otherwise one
-        # write would leave it stale for HARD_STALE (the review's finding).
+        # The per-name ceiling means two different things, and which one
+        # applies is decided by whether the builder has a state for the name.
+        #   -- No builder for this name: every key of it is the request path's
+        #      own, so the override is a plain ceiling (``threads-rail``: the
+        #      rail is served from the request path alone, claunch-628aj).
+        #   -- A builder exists: the override is the fallback window of the
+        #      keys it warms. A key it does not warm (``state=all``/
+        #      ``active``/...) is the request path's alone and keeps the base
+        #      max_age -- otherwise one write would leave it stale for
+        #      HARD_STALE (the review's finding, claunch-0ephi.10).
+        # Reading the override only in the warmed branch left a name without a
+        # builder at the base max_age while ``stats()`` reported the override
+        # (claunch-628aj review: 1.5 s held for 4 s).
         state = self._builder_states.get(name)
         warmed = state is not None and key in state.spec_keys
-        age = self.max_age_for(name) if warmed else self.max_age
+        age = self.max_age_for(name) if state is None or warmed else self.max_age
         with self._lock:
             stored = self._stored.get(key)
             if stored is not None:
@@ -586,8 +600,9 @@ class SharedReads:
                     "stored": len(kept),
                     "stored_bytes": sum(len(s.body) for s in kept),
                     "oldest_age_s": round(max((now - s.done_at for s in kept), default=0.0), 3),
-                    # The warmed keys' ceiling; other keys of this name use
-                    # the top-level ``max_age``.
+                    # The name's ceiling: the warmed keys' fallback window, or
+                    # the plain ceiling of a name with no builder (the same
+                    # value ``read`` picks, whatever the key).
                     "max_age": self.max_age_for(name),
                     "prebuilt": state is not None,
                     "builder_alive": bool(state is not None and self.builder_alive()),
