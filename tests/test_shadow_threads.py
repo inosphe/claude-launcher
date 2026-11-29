@@ -587,6 +587,124 @@ def test_remote_guest_pointer_keeps_the_hosts_summary(tmp_path):
     assert listed["th-2"]["topic_summary"] == ""
 
 
+def test_a_closed_remote_pointer_counts_its_new_posts(tmp_path):
+    """claunch-b4myo: the pointer a guest daemon holds to another daemon's
+    thread carries the host's ``closed_seq``/``last_seq``, so a closed remote
+    thread is counted the way a local one is. A host that sends neither key
+    leaves the stored pair alone, and a row that never had one reads
+    ``new_posts`` None -- unknown is not zero, and the pane folds a closed row
+    only on a known zero."""
+    threads = ThreadStore(tmp_path / "threads.sqlite3")
+    threads.remote_guest_put("sb", "pcA", "th-1", owner="sa", title="review me",
+                             status="closed", closed_seq=7, last_seq=9)
+    row = {r["id"]: r for r in threads.remote_guest_threads("sb")}["th-1"]
+    assert row["status"] == "closed" and row["new_posts"] == 2
+    got = threads.remote_guest_get("sb", "th-1")
+    assert (got["closed_seq"], got["last_seq"]) == (7, 9)      # the pair is stored as sent
+
+    # A peer that sends neither key (an older daemon) keeps the stored pair,
+    # and the count keeps following it.
+    threads.remote_guest_put("sb", "pcA", "th-1", title="renamed", status="closed")
+    got = threads.remote_guest_get("sb", "th-1")
+    assert (got["closed_seq"], got["last_seq"]) == (7, 9)
+    assert threads.remote_guest_threads("sb")[0]["new_posts"] == 2
+
+    # One key alone is not a count: the pair moves together or not at all.
+    threads.remote_guest_put("sb", "pcA", "th-1", status="closed", closed_seq=9)
+    got = threads.remote_guest_get("sb", "th-1")
+    assert (got["closed_seq"], got["last_seq"]) == (7, 9)
+
+    # A closed row whose host never said: unknown, not zero.
+    threads.remote_guest_put("sb", "pcA", "th-2", owner="sa", title="no count", status="closed")
+    rows = {r["id"]: r for r in threads.remote_guest_threads("sb")}
+    assert rows["th-2"]["new_posts"] is None
+
+    # An open row shows no count even when a pair is stored, as locally.
+    threads.remote_guest_put("sb", "pcA", "th-3", owner="sa", title="open one",
+                             status="open", closed_seq=3, last_seq=9)
+    rows = {r["id"]: r for r in threads.remote_guest_threads("sb")}
+    assert rows["th-3"]["new_posts"] == 0
+
+
+def test_a_previous_database_gains_the_remote_guest_seq_columns(tmp_path):
+    """A remote_guests table written before claunch-b4myo gains both seq
+    columns, and the rows it held read as unknown (``new_posts`` None) rather
+    than zero: a count nobody took must not fold a closed row away."""
+    import sqlite3
+
+    path = tmp_path / "threads.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript("""
+      CREATE TABLE remote_guests (
+        session TEXT NOT NULL, machine TEXT NOT NULL, thread TEXT NOT NULL,
+        owner TEXT NOT NULL DEFAULT '', title TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'open', updated_at TEXT NOT NULL,
+        topic_summary TEXT NOT NULL DEFAULT '', topic_by TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (session, machine, thread));
+      INSERT INTO remote_guests (session, machine, thread, owner, title, status,
+                                 topic_summary, topic_by, updated_at)
+        VALUES ('sb', 'pcA', 'th-closed', 'sa', '예전 원격 쓰레드', 'closed', '', '',
+                '2026-11-01T00:00:00+00:00');
+    """)
+    db.execute(f"PRAGMA user_version = {thread_store.SCHEMA_VERSION - 1}")
+    db.commit()
+    db.close()
+    threads = ThreadStore(path)
+    got = threads.remote_guest_get("sb", "th-closed")
+    assert got["title"] == "예전 원격 쓰레드"
+    assert got["closed_seq"] is None and got["last_seq"] is None
+    assert threads.remote_guest_threads("sb")[0]["new_posts"] is None
+
+
+class _CaptureMesh:
+    """A mesh that records the call deliver_remote makes and answers as a
+    live guest daemon does."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def shadow_call(self, machine, session, path, body):
+        self.calls.append((machine, session, path, body))
+        return {"delivered": True}
+
+
+def test_the_delivery_meta_carries_the_seqs_beside_the_old_keys(tmp_path):
+    """claunch-b4myo, host side: the meta a host sends with a relayed message
+    is what it sent before plus the two seq keys. A guest daemon that does not
+    know the new keys therefore sees nothing changed -- the protocol change is
+    additive."""
+    import asyncio
+
+    threads = ThreadStore(tmp_path / "threads.sqlite3")
+    tid = threads.open("sa", "sa", "review me", "m0")["thread"]["id"]
+    for i in range(1, 4):
+        threads.post("sa", tid, f"m{i}")
+    threads.set_status("sa", tid, "closed")
+    mm = _CaptureMesh()
+
+    async def run():
+        ok = shadow_threads.deliver_remote({"threads": threads, "mesh": mm},
+                                           "sb", "pcB", "m4", tid)
+        assert ok is True
+        for _ in range(20):
+            await asyncio.sleep(0)
+            if mm.calls:
+                return
+        raise AssertionError("deliver_remote never called the mesh")
+
+    _run(run())
+    machine, session, path, body = mm.calls[0]
+    assert (machine, session, path) == ("pcB", "sb", "/peer/shadow/guest/deliver")
+    meta = body["thread"]
+    # everything the guest knew before this change is unchanged
+    assert (meta["id"], meta["title"], meta["session"]) == (tid, "review me", "sa")
+    assert meta["status"] == "closed"
+    assert meta["topic_summary"] == "" and meta["topic_by"] == ""
+    # and the pair it counts from rides along as numbers
+    assert (meta["closed_seq"], meta["last_seq"]) == (4, 4)
+    assert body["text"] == "m4" and body["removed"] is False
+
+
 def test_a_previous_database_gains_the_remote_guest_topic_columns(tmp_path):
     """A remote_guests table written before claunch-xf9wv is altered in place;
     the rows it held come back with an empty summary, which the pane draws as
@@ -666,6 +784,68 @@ def test_a_remote_guests_list_shows_the_hosts_summary(home, tmp_path):
             rows = (await resp.json())["guest_threads"]
             assert rows[0]["topic_summary"] == ""
             assert rows[0]["title"] == "review me"
+        finally:
+            await client_a.close()
+            await client_b.close()
+            await mm_a.shutdown()
+            await mm_b.shutdown()
+
+    _run(run())
+
+
+def test_a_closed_remote_thread_counts_the_posts_after_the_close(home, tmp_path):
+    """claunch-b4myo, end to end: a thread sa closes keeps its remote guest
+    (sb on pcB) in the loop -- what sa posts after the close reaches sb's
+    pointer with the host's seqs, so sb's list shows the closed thread with
+    its count instead of folding it away. A closed thread with nothing after
+    the close counts zero."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        mm_a, mm_b = await _linked_pair(mgr, tmp_path, [])
+        app_a, app_b, client_a, client_b = await _apps(mgr, mm_a, mm_b, tmp_path)
+        try:
+            sa, sb = mgr.get("sa"), mgr.get("sb")
+            assert await _wait_for(lambda: "READY" in _screen(sa) and "READY" in _screen(sb))
+            threads_a, threads_b = app_a["threads"], app_b["threads"]
+
+            # a thread that takes one post after the close
+            tid = threads_a.open("sa", "sa", "review me", "m0")["thread"]["id"]
+            for i in range(1, 4):
+                threads_a.post("sa", tid, f"m{i}")
+            resp = await client_a.post(f"/api/threads/{tid}/guests",
+                                       json={"guest": "sb@pcB"}, headers=BEARER_A)
+            assert resp.status == 200, await resp.text()
+            assert await _wait_for(lambda: threads_b.remote_guest_get("sb", tid) is not None)
+            resp = await client_a.post(f"/api/threads/{tid}/close", json={}, headers=BEARER_A)
+            assert resp.status == 200, await resp.text()
+            resp = await client_a.post(f"/api/threads/{tid}/messages",
+                                       json={"session": "sa", "text": "m4 @sb@pcB"},
+                                       headers=BEARER_A)
+            assert resp.status == 200, await resp.text()
+            # m0..m4 are five messages; the pointer must take the post-close
+            # delivery, not stop at the invite's snapshot (four).
+            assert await _wait_for(
+                lambda: (threads_b.remote_guest_get("sb", tid) or {}).get("last_seq") == 5)
+
+            # a thread closed with nothing after the close
+            tid2 = threads_a.open("sa", "sa", "quiet one", "n0")["thread"]["id"]
+            threads_a.post("sa", tid2, "n1")
+            resp = await client_a.post(f"/api/threads/{tid2}/guests",
+                                       json={"guest": "sb@pcB"}, headers=BEARER_A)
+            assert resp.status == 200, await resp.text()
+            assert await _wait_for(lambda: threads_b.remote_guest_get("sb", tid2) is not None)
+            resp = await client_a.post(f"/api/threads/{tid2}/close", json={}, headers=BEARER_A)
+            assert resp.status == 200, await resp.text()
+            # the guest reads it after the close: the refresh carries the pair
+            resp = await client_b.get(f"/api/threads/{tid2}?reader=sb", headers=BEARER_B)
+            assert resp.status == 200, await resp.text()
+
+            resp = await client_b.get("/api/threads?session=sb", headers=BEARER_B)
+            rows = {r["id"]: r for r in (await resp.json())["guest_threads"]}
+            assert rows[tid]["status"] == "closed" and rows[tid]["new_posts"] == 1
+            assert rows[tid2]["status"] == "closed" and rows[tid2]["new_posts"] == 0
         finally:
             await client_a.close()
             await client_b.close()

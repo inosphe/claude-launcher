@@ -280,6 +280,10 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     all_sessions: [{ session: 's2', threads: 1 }, { session: 's1', threads: 2 }],
     total: 3, truncated: false,
   };
+  // th-2 is quiet with a *known* zero, which is what the daemon answers for a
+  // local closed thread (claunch-8aw16.16). An unknown count is null and
+  // folds nothing (claunch-b4myo, the new_posts block below).
+  index.threads.find(t => t.id === 'th-2').new_posts = 0;
   // Like the store: a session filter narrows threads and their groups, never all_sessions.
   const indexFor = url => {
     const only = new URLSearchParams(url.split('?')[1] || '').get('session');
@@ -619,6 +623,9 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   // quiet closed thread (th-2), so the renderer's 「새 글 N」 chip and the rule
   // that keeps such a thread OUT of the folded section were never exercised
   // on this page. th-n2 took two messages after it was closed; th-n3 is quiet.
+  // th-n4 is closed with no count at all (new_posts null, claunch-b4myo): a
+  // remote thread whose host never sent its seqs. Unknown is not zero, so it
+  // stays in the list too -- folding it would hide posts nobody counted.
   const npRow = (id, extra = {}) =>
     ({ id, session: 's1', title: `title ${id}`, status: 'open',
        updated_at: '2026-10-15T10:06:00+00:00', messages: 1, excerpt: id, ...extra });
@@ -627,10 +634,11 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
       npRow('th-n1'),
       npRow('th-n2', { status: 'closed', new_posts: 2 }),
       npRow('th-n3', { status: 'closed', new_posts: 0 }),
+      npRow('th-n4', { status: 'closed', new_posts: null }),
     ],
-    sessions: [{ session: 's1', threads: 3, open: 1, updated_at: '2026-10-15T10:06:00+00:00' }],
-    all_sessions: [{ session: 's1', threads: 3 }],
-    total: 3, truncated: false,
+    sessions: [{ session: 's1', threads: 4, open: 1, updated_at: '2026-10-15T10:06:00+00:00' }],
+    all_sessions: [{ session: 's1', threads: 4 }],
+    total: 4, truncated: false,
   };
   ctx.api = async url => {
     calls.push(url);
@@ -658,11 +666,13 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
                          ['닫힌 쓰레드 1개 펼치기 ▾'],
                          'only the quiet closed thread is folded');
   const treeLive = view.byClass('thh-tree')[0].byClass('thh-trow');
-  assert.deepStrictEqual(treeLive.map(r => r.dataset.thread), ['th-n1', 'th-n2'],
-                         'tree: a closed thread with new posts is a list row');
+  assert.deepStrictEqual(treeLive.map(r => r.dataset.thread), ['th-n1', 'th-n2', 'th-n4'],
+                         'tree: a closed thread with new posts is a list row, and so is one whose count is unknown');
   const np2 = treeLive.find(r => r.dataset.thread === 'th-n2');
   assert.deepStrictEqual(np2.byClass('thh-newposts').map(s => s.textContent), ['새 글 2'],
                          'tree: the row says how many came after the close');
+  assert.deepStrictEqual(treeLive.find(r => r.dataset.thread === 'th-n4').byClass('thh-newposts'), [],
+                         'tree: an unknown count draws no chip -- it is not a zero and not a number');
   view.byClass('thh-closed-toggle')[0].listeners.click();
   await settle();
   assert.deepStrictEqual(view.byClass('thh-closed-kids')[0].byClass('thh-trow').map(r => r.dataset.thread),
@@ -672,8 +682,8 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
   modeTabs()[1].listeners.click();
   await settle();
   const flatLive = view.byClass('thh-flat')[0].byClass('thh-trow');
-  assert.deepStrictEqual(flatLive.map(r => r.dataset.thread), ['th-n1', 'th-n2'],
-                         'newest: the closed thread with new posts stays in the flat list');
+  assert.deepStrictEqual(flatLive.map(r => r.dataset.thread), ['th-n1', 'th-n2', 'th-n4'],
+                         'newest: the closed thread with new posts stays in the flat list, and the unknown-count one too');
   assert.deepStrictEqual(flatLive.find(r => r.dataset.thread === 'th-n2')
                            .byClass('thh-newposts').map(s => s.textContent),
                          ['새 글 2'], 'newest: the chip is drawn on the flat row too');
