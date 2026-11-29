@@ -292,7 +292,10 @@ def test_archive_api_handles_one_or_every_unarchived_exited_record(home):
             body = await response.json()
             assert body == {"archived": ["two"], "failed": []}
 
-            response = await client.get("/api/sessions", headers=headers)
+            # The archived records are the point of this test, so the read
+            # names `state=all` -- the list's default is `current` now and
+            # leaves them out (claunch-0ephi.9).
+            response = await client.get("/api/sessions?state=all", headers=headers)
             rows = {row["name"]: row for row in (await response.json())["sessions"]}
             assert all(rows[name]["archived_at"] for name in ("one", "two", "already"))
         finally:
