@@ -703,3 +703,64 @@ def test_ensure_commit_fetches_a_tip_only_the_remote_has(tmp_path, repo):
     assert merge_train.rev(str(clone), tip) is None
     assert merge_train.ensure_commit(str(clone), tip, "feat")
     assert not merge_train.ensure_commit(str(clone), "d" * 40, "")
+
+
+# --- the two bounds a train runs under (claunch-1x9bq) --------------------
+
+def test_config_carries_the_timeout_and_workers_and_keeps_the_defaults():
+    defaults = clock_mod.config({})
+    assert defaults["timeout"] == merge_train.TOOL_TIMEOUT
+    assert defaults["workers"] == merge_train.WORKERS
+    raised = clock_mod.config({"merge_train_timeout": 5400, "merge_train_workers": 2})
+    assert raised["timeout"] == 5400.0 and raised["workers"] == 2
+    # a value nobody can use falls back to the constant rather than the clock
+    # starting a train that measures for -1 seconds or with zero workers
+    bad = clock_mod.config({"merge_train_timeout": "soon", "merge_train_workers": 0})
+    assert bad["timeout"] == merge_train.TOOL_TIMEOUT and bad["workers"] == 1
+    assert clock_mod.config({"merge_train_timeout": -5})["timeout"] == merge_train.TOOL_TIMEOUT
+
+
+def test_runner_argv_passes_the_bounds_only_when_it_has_them():
+    plain = clock_mod.runner_argv("/db", "tid", "/scratch")
+    assert "--timeout" not in plain and "--workers" not in plain
+    given = clock_mod.runner_argv("/db", "tid", "/scratch", timeout=5400, workers=2)
+    assert given[given.index("--timeout") + 1] == "5400.0"
+    assert given[given.index("--workers") + 1] == "2"
+
+
+def test_the_store_defaults_are_the_tool_constants():
+    from claude_launcher import store as cfg_store
+
+    assert cfg_store.DAEMON_DEFAULTS["merge_train_timeout"] == merge_train.TOOL_TIMEOUT
+    assert cfg_store.DAEMON_DEFAULTS["merge_train_workers"] == merge_train.WORKERS
+
+
+def test_run_train_asks_the_grant_for_the_workers_it_was_given(store, tmp_path):
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    grants = []
+
+    def acquire(cls, **kw):
+        grants.append(kw)
+        return FakeGrant()
+
+    merge_train.run_train(store, train["id"], str(tmp_path / "s"), command=["tool"],
+                          tool_runner=lambda *a, **k: SimpleNamespace(
+                              returncode=0, stdout=line(1, "r1", "t1", 0), stderr=""),
+                          acquire=acquire, ensure=lambda *a: True, workers=2)
+    assert grants and grants[0]["workers"] == 2
+
+
+def test_the_receipt_records_the_measuring_dwell(store, tmp_path):
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    receipt = merge_train.run_train(store, train["id"], str(tmp_path / "s"), command=["tool"],
+                                    tool_runner=lambda *a, **k: SimpleNamespace(
+                                        returncode=0, stdout=line(1, "r1", "t1", 0), stderr=""),
+                                    acquire=lambda cls, **kw: FakeGrant(),
+                                    ensure=lambda *a: True)
+    assert receipt["measuring_seconds"] >= 0
+    assert receipt["duration_seconds"] >= 0
+    on_disk = json.loads(Path(merge_train.receipt_path(str(tmp_path / "s"),
+                                                       train["id"])).read_text())
+    assert "measuring_seconds" in on_disk and "duration_seconds" in on_disk

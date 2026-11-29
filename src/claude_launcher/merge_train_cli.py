@@ -124,7 +124,7 @@ def _run_one(args) -> int:
     store = merge_train.Store(args.database)
     command = json.loads(args.command) if args.command else list(merge_train.DEFAULT_COMMAND)
     receipt = merge_train.run_train(store, args.train, args.scratch, command=command,
-                                    timeout=args.timeout)
+                                    timeout=args.timeout, workers=args.workers)
     print(json.dumps({"train": args.train, "exit": receipt["exit"]}))
     return 0
 
@@ -158,6 +158,8 @@ def parser() -> argparse.ArgumentParser:
     o.add_argument("--scratch", required=True)
     o.add_argument("--command", default="", help="the tool command as a JSON list")
     o.add_argument("--timeout", type=float, default=merge_train.TOOL_TIMEOUT)
+    o.add_argument("--workers", type=int, default=merge_train.WORKERS,
+                   help="pytest width the measurement asks its window grant for")
     o.set_defaults(func=_run_one)
     return p
 

@@ -738,7 +738,8 @@ def run_train(store: Store, tid: str, scratch: str, *,
               tool_runner: Callable[..., Any] = subprocess.run,
               acquire: Optional[Callable[..., Any]] = None,
               ensure: Callable[..., bool] = ensure_commit,
-              timeout: float = TOOL_TIMEOUT) -> Dict[str, Any]:
+              timeout: float = TOOL_TIMEOUT,
+              workers: int = WORKERS) -> Dict[str, Any]:
     """Measure one train: take one targeted window grant for the principal
     :data:`PRINCIPAL`, run the tool once under it, write the receipt, record
     the verdicts. Returns the receipt."""
@@ -763,7 +764,7 @@ def run_train(store: Store, tid: str, scratch: str, *,
         try:
             grant = (acquire or test_window.acquire)(
                 test_window.TARGETED, label=f"merge-train {tid}", session=None,
-                wait=timeout, priority=PRIORITY, workers=WORKERS)
+                wait=timeout, priority=PRIORITY, workers=max(1, int(workers)))
         except test_window.WindowUnavailable as exc:
             result = {"exit": 2, "output": f"merge-train: no window grant: {exc}"}
         else:
@@ -780,6 +781,12 @@ def run_train(store: Store, tid: str, scratch: str, *,
                                   runner=tool_runner)
             finally:
                 grant.release()
+    # claunch-1x9bq: dwell, not just the bound. A train that sits in
+    # ``measuring`` far longer than its measurement (a window wait, a stuck
+    # tool) is what the timeout actually cuts, and the receipt is the only
+    # place that interval is recorded.
+    receipt["measuring_seconds"] = round(started - float(train.get("created") or started), 3)
+    receipt["duration_seconds"] = round(time.time() - started, 3)
     receipt.update(exit=result["exit"], lines=parse_lines(result["output"]),
                    output_tail=result["output"][-4000:], finished=time.time())
     path = receipt_path(scratch, tid)
