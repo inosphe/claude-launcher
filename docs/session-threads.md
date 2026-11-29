@@ -41,6 +41,10 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   (`last_seq - closed_seq`, 열린 쓰레드는 0)를 싣고, 패널·쓰레드 페이지의 목록은 `new_posts > 0`인 닫힌 쓰레드를
   접힘 구역에 넣지 않고 「닫힘 · 새 글 N」 칩과 함께 항상 보여 준다. 그 밖의 닫힌 쓰레드는 목록 아래
   「닫힌 쓰레드 N개」 접힘 구역(기본 접힘)에 모인다.
+  원격 게스트 쓰레드(다른 데몬이 소유한 쓰레드의 `remote_guests` 포인터)도 같은 규칙을 따른다: 호스트가
+  포인터/meta에 싣는 `closed_seq`·`last_seq`로 이쪽에서 `new_posts`를 계산한다(claunch-b4myo). 호스트가 그 두 값을
+  보내지 않았으면(구버전 데몬, 또는 두 컬럼이 생기기 전에 쓴 행) `new_posts`는 `0`이 아니라 `null`이고, 목록은
+  `null`을 「모름」으로 읽어 그 행을 접지 않는다 — 모르는 수를 0으로 접으면 새 글을 가린다.
 - 세션 하나당 열린 쓰레드는 50개까지다(`MAX_OPEN_PER_SESSION`).
 - 세션이 종료(exited) 상태면 메시지는 쓰레드에 남고, 전달 블록은 세션별 journal
   `<세션 디렉터리>/thread-notices.jsonl`(`daemon/thread_notices.py`)에 `queued`로 쌓인다. 그 세션이 respawn되거나

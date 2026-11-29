@@ -3031,6 +3031,21 @@ function ThreadsPaneModule(deps) {
     if (typeof setTimeout === "function") setTimeout(() => hit.classList.remove("th-jump-hit"), 1800);
   }
 
+  /* A closed thread with nothing said since the close is "quiet" and waits
+     under the list (claunch-8aw16.16). The count can also be *unknown*: a
+     remote thread's host older than claunch-b4myo sends no seqs, and the
+     store answers new_posts null. Null is not zero -- folding an unknown
+     row would hide posts nobody counted -- so only a known count of zero
+     makes a row quiet. The threads page uses the same rule (splitClosed in
+     threads-history.js). */
+  function closedQuiet(t) {
+    if (!t || t.status !== "closed") return false;
+    const np = t.new_posts;
+    if (np === null || np === undefined || np === "") return false;
+    const n = Number(np);
+    return Number.isFinite(n) && n <= 0;
+  }
+
   function renderList(side, threads, read) {
     const guestOf = (list && list.guest_threads) || [];
     const fresh = unseen(threads.concat(guestOf), read);
@@ -3114,8 +3129,11 @@ function ThreadsPaneModule(deps) {
     // are not part of the list: they wait under it, counted, behind one
     // toggle. A closed thread that did take messages stays in the list with
     // 「닫힘 · 새 글 N」 -- the person asked for that case to stay visible.
-    const quietClosed = threads.filter((t) => t.status === "closed" && !(Number(t.new_posts) > 0));
-    const live = threads.filter((t) => !(t.status === "closed" && !(Number(t.new_posts) > 0)));
+    // A remote thread whose host never sent its seqs has no count at all
+    // (new_posts null, claunch-b4myo): unknown is not zero, so it is not
+    // folded -- folding it would hide posts nobody counted.
+    const quietClosed = threads.filter(closedQuiet);
+    const live = threads.filter((t) => !closedQuiet(t));
     if (!live.length && !quietClosed.length) {
       side.append(node("p", "wf-note", "쓰레드가 없습니다. 주제별로 쓰레드를 열면 세션과 따로 대화할 수 있습니다. 주제와 첫 메시지는 비워 두어도 됩니다."));
     } else {

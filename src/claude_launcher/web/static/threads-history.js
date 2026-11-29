@@ -1492,11 +1492,21 @@
      counted, behind one toggle (claunch-8aw16.16); a closed thread that took
      messages stays where it is, with its 「새 글 N」 mark. One function for
      both modes, and the same rule as the session pane's list, so the two
-     screens cannot drift. */
+     screens cannot drift. A remote thread whose host never sent its seqs has
+     new_posts null (claunch-b4myo): unknown is not zero, so it stays in the
+     list -- folding it would hide posts nobody counted. */
+  function closedQuiet(t) {
+    if (!t || t.status !== "closed") return false;
+    const np = t.new_posts;
+    if (np === null || np === undefined || np === "") return false;
+    const n = Number(np);
+    return Number.isFinite(n) && n <= 0;
+  }
+
   function splitClosed(threads) {
     const live = [], quiet = [];
     for (const t of threads || []) {
-      if (t.status === "closed" && !(Number(t.new_posts) > 0)) quiet.push(t);
+      if (closedQuiet(t)) quiet.push(t);
       else live.push(t);
     }
     return {live, quiet};

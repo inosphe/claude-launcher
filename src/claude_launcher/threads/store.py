@@ -367,6 +367,15 @@ CREATE TABLE IF NOT EXISTS remote_guests (
     status TEXT NOT NULL DEFAULT 'open',
     topic_summary TEXT NOT NULL DEFAULT '',
     topic_by TEXT NOT NULL DEFAULT '',
+    -- claunch-b4myo: what ``closed_seq`` and ``last_seq`` were on the host
+    -- the last time it told this daemon about the thread, so the guest's own
+    -- list can count what arrived after the close. NULL means the host has
+    -- not said (an older daemon, or a row written before these columns
+    -- existed); it is not zero. A closed remote row whose count is unknown
+    -- is drawn unfolded rather than folded, because the posts folding would
+    -- hide were never counted.
+    closed_seq INTEGER,
+    last_seq INTEGER,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (session, machine, thread)
 );
@@ -877,6 +886,14 @@ class ThreadStore:
                 # pane draws no summary line then.
                 db.execute("ALTER TABLE remote_guests ADD COLUMN topic_summary TEXT NOT NULL DEFAULT ''")
                 db.execute("ALTER TABLE remote_guests ADD COLUMN topic_by TEXT NOT NULL DEFAULT ''")
+            if rcols and "last_seq" not in rcols:
+                # v14 (claunch-b4myo): the host's seqs at the last pointer
+                # refresh, so a closed remote thread can be counted the way a
+                # local one is. Nullable on purpose -- existing rows have no
+                # count, and NULL reads as "unknown", which the pane treats as
+                # unfolded rather than as zero new posts.
+                db.execute("ALTER TABLE remote_guests ADD COLUMN closed_seq INTEGER")
+                db.execute("ALTER TABLE remote_guests ADD COLUMN last_seq INTEGER")
             if mcols and "embeds" not in mcols:
                 # v13 (claunch-8aw16.10): the messages of other threads this
                 # message embeds, as references only. The store keeps the
@@ -1777,7 +1794,9 @@ class ThreadStore:
     def remote_guest_put(self, session: str, machine: str, tid: str, *, owner: str = "",
                          title: str = "", status: str = "open",
                          topic_summary: Optional[str] = None,
-                         topic_by: Optional[str] = None) -> dict:
+                         topic_by: Optional[str] = None,
+                         closed_seq: Optional[int] = None,
+                         last_seq: Optional[int] = None) -> dict:
         """Record (or refresh) that ``session`` is a guest of ``machine``'s
         thread ``tid``.
 
@@ -1787,25 +1806,34 @@ class ThreadStore:
         stays as it was. A string, **including the empty one**, is what the peer
         said: an empty summary is the host clearing it, and it clears here too
         (claunch-xf9wv rework). A fresh row keeps both empty either way, which
-        is how the pane knows to draw no summary line."""
+        is how the pane knows to draw no summary line.
+
+        ``closed_seq``/``last_seq`` are the host's seqs (claunch-b4myo), and
+        follow the same rule: ``None`` is "the host did not send them" and
+        leaves the stored pair alone, a number is what the host said. Both
+        must arrive for the pair to move; a lone key is not a count."""
         session, machine, tid = str(session or ""), str(machine or ""), str(tid or "")
         if not (session and machine and tid):
             raise ThreadError("session, machine and thread are required")
         status = status if status in ("open", "closed") else "open"
+        said_seqs = closed_seq is not None and last_seq is not None
         with self._write() as db:
             db.execute(
                 "INSERT INTO remote_guests (session, machine, thread, owner, title, status,"
-                " topic_summary, topic_by, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT (session, machine, thread) DO UPDATE SET"
+                " topic_summary, topic_by, closed_seq, last_seq, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (session, machine, thread) DO UPDATE SET"
                 " owner = CASE WHEN excluded.owner != '' THEN excluded.owner ELSE owner END,"
                 " title = CASE WHEN excluded.title != '' THEN excluded.title ELSE title END,"
                 " status = excluded.status,"
                 " topic_summary = CASE WHEN ? THEN excluded.topic_summary ELSE topic_summary END,"
                 " topic_by = CASE WHEN ? THEN excluded.topic_by ELSE topic_by END,"
+                " closed_seq = CASE WHEN ? THEN excluded.closed_seq ELSE closed_seq END,"
+                " last_seq = CASE WHEN ? THEN excluded.last_seq ELSE last_seq END,"
                 " updated_at = excluded.updated_at",
                 (session, machine, tid, str(owner or "")[:MAX_TITLE], str(title or "")[:MAX_TITLE],
-                 status, str(topic_summary or "")[:MAX_TOPIC], str(topic_by or "")[:16], _now(),
-                 topic_summary is not None, topic_by is not None))
+                 status, str(topic_summary or "")[:MAX_TOPIC], str(topic_by or "")[:16],
+                 int(closed_seq) if said_seqs else None, int(last_seq) if said_seqs else None, _now(),
+                 topic_summary is not None, topic_by is not None, said_seqs, said_seqs))
         return self.remote_guest_get(session, tid) or {}
 
     def remote_guest_drop(self, session: str, machine: str, tid: str) -> bool:
@@ -1833,7 +1861,12 @@ class ThreadStore:
 
     def remote_guest_threads(self, session: str, *, closed: bool = True) -> list[dict]:
         """``session``'s remote guest threads, newest first, in the shape a
-        ``guest_threads`` row has where it can (``remote`` names the host)."""
+        ``guest_threads`` row has where it can (``remote`` names the host).
+
+        ``new_posts`` is counted out of the host's seqs the same way a local
+        row counts it (``max(0, last_seq - closed_seq)`` while closed), but
+        ``None`` when the host never sent them: unknown is not zero, and the
+        pane folds a closed row only on a known zero (claunch-b4myo)."""
         sql = "SELECT * FROM remote_guests WHERE session = ?"
         if not closed:
             sql += " AND status = 'open'"
@@ -1841,10 +1874,23 @@ class ThreadStore:
             rows = db.execute(sql + " ORDER BY status = 'closed', updated_at DESC", (str(session or ""),)
                               ).fetchall()
             favs = {r[0] for r in db.execute("SELECT thread FROM thread_favorites")}
-        return [{"id": r["thread"], "session": r["owner"], "title": r["title"], "status": r["status"],
-                 "updated_at": r["updated_at"], "remote": r["machine"], "favorite": r["thread"] in favs,
-                 "topic_summary": r["topic_summary"] or "", "topic_by": r["topic_by"] or "",
-                 "guest": {"remote": True, "unread": None, "owner_unread": None}} for r in rows]
+        out = []
+        for r in rows:
+            known = r["closed_seq"] is not None and r["last_seq"] is not None
+            if r["status"] != "closed":
+                new_posts = 0            # an open thread shows no count, as locally
+            elif known:
+                new_posts = max(0, int(r["last_seq"]) - int(r["closed_seq"]))
+            else:
+                new_posts = None         # unknown is not zero (claunch-b4myo)
+            out.append({"id": r["thread"], "session": r["owner"], "title": r["title"],
+                        "status": r["status"],
+                        "updated_at": r["updated_at"], "remote": r["machine"],
+                        "favorite": r["thread"] in favs,
+                        "topic_summary": r["topic_summary"] or "", "topic_by": r["topic_by"] or "",
+                        "new_posts": new_posts,
+                        "guest": {"remote": True, "unread": None, "owner_unread": None}})
+        return out
 
     def get(self, tid: str) -> dict:
         """One thread's row (no messages, read position untouched)."""
