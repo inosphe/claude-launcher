@@ -102,6 +102,10 @@ class _Row:
     tool_times: Optional[List[float]]
     reading: Optional[dict]
     fields: dict
+    #: The readings this row was built without because its first reader said
+    #: it would discard them (``attach``'s ``skip``). A later caller that
+    #: wants one of them reads the row again instead of taking this one.
+    skipped: frozenset = frozenset()
     due: float = 0.0
 
 
@@ -279,20 +283,30 @@ def _answer(session: Any, row: _Row, cwd: str) -> dict:
     return info
 
 
-def attach(session: Any, spend: tokenusage.Budget, cwd: str) -> dict:
+def attach(session: Any, spend: tokenusage.Budget, cwd: str,
+           *, skip: Any = frozenset()) -> dict:
     """``session.info()`` with the per-row readings of an exited session.
 
     The same keys the live path attaches (``context``, ``tool_calls``,
     ``token_usage``, ``work_cwd``, ``prs``), read once and kept while their
     files are unchanged, and the card's ``rail_commits`` kept on disk. ``spend`` is the request's read budget, ``cwd`` the
     directory whose cflow2 run holds the session's PRs.
+
+    ``skip`` names readings the caller will throw away (the session list's
+    :data:`api.EXITED_ROW_AGGREGATES`). Each costs a transcript read on a
+    cold cache, and the list dropped ``token_usage`` and ``context`` from
+    every ended row *after* paying for them: on this machine that was 2,740
+    rows' full transcripts read on the first build after a restart
+    (claunch-md4we). A skipped reading is absent from the row and from the
+    kept copy, and a later caller that wants it reads the row again.
     """
+    skip = frozenset(skip or ())
     sdef = getattr(session, "sdef", None)
     name = str(getattr(sdef, "name", "") or "")
     ident = _ident(session)
     with _lock:
         row = _rows.get(name)
-    if row is not None and row.ident == ident:
+    if row is not None and row.ident == ident and not (row.skipped - skip):
         due = row.due
         if _now() < due:
             return _answer(session, row, cwd)
@@ -310,10 +324,23 @@ def attach(session: Any, spend: tokenusage.Budget, cwd: str) -> dict:
         watch.append(transcript.parent / transcript.stem / "subagents")
     watch.extend(session_prs.sources(cwd, name))
     before = _stamps(transcript, watch, None)
-    info = ctxsize.attach(session)
-    tool_times = ctxsize.tool_times_for_session(sdef)
-    reading = ctxsize.for_session(sdef)
-    tokenusage.attach(info, sdef, spend)
+    want_reading = "context" not in skip
+    if want_reading:
+        info = ctxsize.attach(session)
+        tool_times = ctxsize.tool_times_for_session(sdef)
+        reading = ctxsize.for_session(sdef)
+    else:
+        # ``tool_calls`` is the one reading the list keeps: count it the way
+        # ``ctxsize.attach`` does, without the transcript read behind the
+        # context figure the list drops.
+        info = session.info()
+        tool_times = ctxsize.tool_times_for_session(sdef)
+        calls = ctxsize.count_tool_calls(tool_times)
+        if calls is not None:
+            info["tool_calls"] = calls
+        reading = None
+    if tokenusage.INFO_KEY not in skip:
+        tokenusage.attach(info, sdef, spend)
     work_checkout.attach(info, sdef)
     info["prs"] = session_prs.for_session(cwd, name)
     _attach_rail(session, info, cwd)
@@ -326,6 +353,7 @@ def attach(session: Any, spend: tokenusage.Budget, cwd: str) -> dict:
         stamps=stamps, tool_times=list(tool_times) if tool_times is not None else None,
         reading=copy.deepcopy(reading),
         fields=copy.deepcopy({k: info[k] for k in FIELDS if k in info}),
+        skipped=skip,
         due=_due(),
     )
     with _lock:

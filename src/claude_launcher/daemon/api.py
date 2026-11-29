@@ -14888,7 +14888,14 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 if archived:
                     info = s.info()
                 elif kept:
-                    info = exited_rows.attach(s, usage_budget, _session_cwd(s))
+                    # ``skip``: the two readings this row is about to drop
+                    # below (``context``, ``token_usage``) are the two that
+                    # cost a transcript read, and on a cold cache that was
+                    # every ended row's whole transcript -- 2,740 of them on
+                    # this machine's first build after a restart
+                    # (claunch-md4we). The row keeps what the list draws.
+                    info = exited_rows.attach(s, usage_budget, _session_cwd(s),
+                                              skip=EXITED_ROW_AGGREGATES)
                     # No metering.attach: ``tps`` is one of the aggregates an
                     # ended row drops (EXITED_ROW_AGGREGATES), and attaching it
                     # here only to remove it below would pay for the read twice.
