@@ -687,6 +687,25 @@ ask 레코드의 `expired`에 남긴다. 다음 질문의 라우팅은 같은 �
   기동 시 한 번 기록된다(`gate_registry.backfill`, 아카이브되지 않은 세션만,
   멱등, 결과는 `meta`의 `backfilled_count`). `GET /api/gates?state=open|closed|all
   [&session=][&limit=]`가 행과 그 결과를 돌려준다.
+- 세션 cwd 밖의 슬롯(claunch-gwxi6): 슬롯 이름은 `<세션>@<데몬>`뿐이라 워크트리가
+  이름에 들어가지 않는다. 같은 세션이 다른 체크아웃에서 두 번째 런을 시작하면
+  (`cd <다른 워크트리> && claunch cflow2 start`) 슬롯은 디스크에 둘이 되지만 데몬은
+  세션 cwd의 슬롯만 읽었다 — 그 런은 시계가 틱하지 않아 wait·재촉이 멈추고, 사람
+  게이트는 `/api/gates`에도 카드에도 오르지 않았다.
+  - 시작을 실행한 쪽(세션의 MCP 서버나 CLI)이 `POST /api/cflow2/slot {cwd, scope}`로
+    그 디렉터리를 알린다(`runtime.announce_slot`, 최선 노력). 시계는 슬롯이 있는 동안
+    그 디렉터리를 스캔하고, 없어지면 버린다(`Cflow2Clock.remember_cwd`).
+  - 데몬 재기동은 메모리의 집합을 잃으므로, 기동 때 직전 시계의 하트비트 파일
+    (`cflow2_clock.json`, 살아 있는 슬롯이 남은 디렉터리만)에서 되싣는다
+    (`Cflow2Clock._seed_extra_cwds`).
+  - 레지스트리는 닫을 때 세션의 모든 행이 아니라 **그 슬롯(cwd)의 행**만 비교한다
+    (`GateRegistry.sync`). 그래야 두 슬롯이 패스마다 서로의 게이트를 닫지 않는다.
+  - `/api/cflow2/rail`의 행은 세션 하나에 하나다. 행의 정체성(`cwd`·`scope`·`run`·
+    `status`·`current`)은 세션 cwd 슬롯이고, 다른 슬롯은 `answers[]`(각 항목에 그
+    슬롯의 `cwd`·`scope`·`run`이 붙는다)·`owed`·`optional`·`urgent_asks`를 보탠다.
+    `slots[]`가 행이 모은 슬롯을 나열한다. 버튼은 답변이 지목한 슬롯으로 보낸다 —
+    터미널 스트립은 `a.cwd || r.cwd`(`app.js` `termCflow2Answers`), 카드는
+    `flow_nudge.v2_presses`의 body.
 - 런의 메시(`state.mesh`, claunch-5itbf): 질문은 이 메시의 명단으로 라우팅된다.
   시작할 때 고정한다 — 데몬이 만드는 세션의 런은 그 세션이 가입한 메시, MCP
   `flow_start`(`mesh` 인자)와 CLI `start`(`--mesh`)는 인자가 없으면 드라이버가

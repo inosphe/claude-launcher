@@ -28190,7 +28190,10 @@ function termCflow2Answers(r, a, session) {
   const withWake = (presses) => note
     ? presses.map((p) => ({ ...p, title: p.title ? `${p.title} — ${note}` : note }))
     : presses;
-  const body = { cwd: r.cwd, scope: r.scope, node: a.instance };
+  // A row gathers the session's run slots: its own directory's and a second
+  // run started in another checkout (claunch-gwxi6). An answer names the slot
+  // it belongs to, and the press posts there; the row's is the fallback.
+  const body = { cwd: a.cwd || r.cwd, scope: a.scope || r.scope, node: a.instance };
   const what = a.label || a.instance || "?";
   if (a.kind === "move") {
     // the driver's move request (flow_request_move): the run page's Move / Refuse

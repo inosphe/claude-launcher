@@ -3499,6 +3499,33 @@ async def start_async(chart: ir.Chart, *, cwd: Optional[str] = None,
         driver_parent=driver_parent, context=context))
 
 
+def announce_slot(cwd: Optional[str] = None, scope: Optional[str] = None) -> bool:
+    """Tell the daemon where the slot just started lives (claunch-gwxi6).
+
+    ``start`` usually runs in the session's own process (its MCP server or
+    the CLI), so the daemon does not see it: the clock scans the directories
+    its live sessions stand in. A start from a shell that ``cd``-ed into
+    another checkout leaves a slot in a directory outside that set, and the
+    clock never ticks it -- its waits stall and its person gate reaches
+    neither ``/api/gates`` nor a card. This posts the slot's directory so the
+    clock scans it while the slot lives.
+
+    Best effort: a run works with no daemon to tell, and a daemon that is not
+    running is not an error for the start. Returns whether a daemon took it."""
+    from .. import daemon_client
+
+    try:
+        client = daemon_client.connect()
+        if client is None:
+            return False
+        path = store_mod.resolve_cwd(cwd)
+        name = store_mod.normalize_scope(scope)
+        client.post("/api/cflow2/slot", {"cwd": str(path), "scope": name})
+        return True
+    except Exception:  # noqa: BLE001 - a hint, not part of the start
+        return False
+
+
 def _find(r: Run, ref: Optional[str], kinds: Tuple[str, ...], what: str,
           pred: Optional[Callable[[str], bool]] = None) -> str:
     cands = [iid for iid, inst in r.inst.items() if inst.get("await") in kinds

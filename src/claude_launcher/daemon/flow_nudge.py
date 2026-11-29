@@ -161,8 +161,11 @@ def v2_presses(entry: dict, answer: dict) -> list:
     constraint -- a person may answer without it (docs 2.11), so it marks
     nothing. ``reason_optional`` marks one whose reason the driver reads. A
     halt and an acceptance hold have none -- the dashboard has no endpoint
-    for them."""
-    slot = {"cwd": entry.get("cwd"), "scope": entry.get("scope")}
+    for them. The slot a press posts to is the answer's own when it names one
+    (a second run of the same session in another directory, claunch-gwxi6),
+    else the row's."""
+    slot = {"cwd": answer.get("cwd") or entry.get("cwd"),
+            "scope": answer.get("scope") or entry.get("scope")}
     kind = answer.get("kind")
     if kind == "move":
         return [
@@ -227,6 +230,12 @@ def v2_gates(entry: dict) -> list:
             prompt = a.get("prompt") or ""
         out.append({
             "kind": kind, "instance": a.get("instance"), "ask_id": a.get("ask"),
+            # The slot this gate belongs to (claunch-gwxi6): a session may
+            # drive a second run in another directory, and its press must go
+            # there rather than to the row's own slot.
+            "cwd": a.get("cwd") or entry.get("cwd"),
+            "scope": a.get("scope") or entry.get("scope"),
+            "run": a.get("run") or entry.get("run"),
             "request": a.get("request"), "label": a.get("label") or a.get("instance") or kind,
             "prompt": prompt, "urgent": bool(a.get("urgent")),
             # A choice the run is not stopped on (claunch-hbmhk): carried so

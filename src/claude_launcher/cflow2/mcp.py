@@ -1276,11 +1276,16 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
                 from . import asks
 
                 mesh = asks.home_mesh(session, cwd=cwd)
-            return runtime.start(chart, cwd=cwd, scope=own, params=params, inputs=inputs,
-                                 caps=runtime.resolve_caps(), force=force,
-                                 driver=session, caller=runtime.CALLER_AGENT, mesh=mesh,
-                                 catalog=_input_catalog(),
-                                 driver_parent=_daemon_parent(session))
+            started = runtime.start(chart, cwd=cwd, scope=own, params=params, inputs=inputs,
+                                    caps=runtime.resolve_caps(), force=force,
+                                    driver=session, caller=runtime.CALLER_AGENT, mesh=mesh,
+                                    catalog=_input_catalog(),
+                                    driver_parent=_daemon_parent(session))
+            # The message channel sees the start; the daemon's clock does not
+            # (it scans the live sessions' own cwds). Tell it where this slot
+            # lives, best effort (claunch-gwxi6).
+            runtime.announce_slot(cwd, own)
+            return started
         except Exception as exc:
             _start_failed(cwd, own, session, workflow, exc)
             raise
