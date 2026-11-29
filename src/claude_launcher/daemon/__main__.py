@@ -630,6 +630,11 @@ async def _serve(
     failed = await manager.restore_all_async(progress=_boot_progress)
     app["boot"]["done"] = app["boot"]["total"]
     app["boot"]["phase"] = "ready"
+    # Keep the dashboard's two hottest polls warm now that the fleet is back
+    # (claunch-0ephi.10). Started here, not in ``build_app`` (which every test
+    # calls), and after the restore so the first build already sees every
+    # session instead of an empty registry.
+    app["shared_reads"].start_builder(app)
     # The member-edge migration kept every used pair because the lineage was
     # not there at load; now it is (claunch-noib2).
     try:

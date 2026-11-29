@@ -10,6 +10,7 @@ browser history.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -750,8 +751,18 @@ def build_app(
     app["boot"] = {"phase": "ready", "done": 0, "total": 0}
     # One answer per read for the routes every open dashboard polls; off
     # (0) unless the daemon's configuration turns it on -- see
-    # daemon/shared_reads.py.
-    app["shared_reads"] = shared_reads.SharedReads(shared_read_max_age)
+    # daemon/shared_reads.py. ``prebuild`` names the keys a builder thread
+    # keeps warm once ``start_builder`` is called (the daemon does it after
+    # the fleet is restored; a test app that never calls it behaves as
+    # before). ``overrides`` is the per-name staleness bound: the session
+    # list's build is seconds long, so its fallback ceiling is not the poll's
+    # four seconds (claunch-0ephi.10).
+    app["shared_reads"] = shared_reads.SharedReads(
+        shared_read_max_age,
+        overrides=shared_reads.PER_NAME_MAX_AGE,
+        prebuild=shared_prebuild_targets(),
+    )
+    app.on_cleanup.append(_stop_shared_reads_builder)
     app["mesh"] = mesh if mesh is not None else MeshManager(manager)
     # the cflow2 start check reads a session's ro/rw in-process (claunch-fnu6g C)
     from ..cflow2 import access_gate
@@ -2828,6 +2839,51 @@ async def h_shared_reads(request: web.Request) -> web.Response:
     counts; see daemon/shared_reads.py.
     """
     return json_response(request.app["shared_reads"].stats())
+
+
+def shared_prebuild_targets() -> tuple:
+    """The keys :meth:`SharedReads.start_builder` keeps warm (claunch-0ephi.10).
+
+    Only the dashboard's own repeated polls are here. The session rail polls
+    ``/api/sessions?view=rail&state=current`` every five seconds (app.js,
+    ``refreshSessions``) and the rail's Beads pills poll ``/api/beads/queues``;
+    each is the default, no-argument form of its route, so a page that adds
+    its own filters (``project``, ``fields``, a Beads fold) keeps today's
+    request path. ``/api/beads`` (the fleet view) is deliberately absent: its
+    regular reader is the five-minute timeline collector, and paying a
+    permanent precompute for a 9.8 MB answer is not what that consumer needs
+    (claunch-0ephi.12 owns it).
+
+    The handlers are the *inner* ones -- ``__wrapped__`` of the ``shared``
+    wrapper -- so a build never re-enters the read path. This is called when
+    ``build_app`` runs, after the module has been imported, so the routes it
+    names are defined.
+    """
+    return (
+        shared_reads.PrebuildTarget(
+            name="sessions",
+            handler=_sessions_list.__wrapped__,
+            specs=(
+                shared_reads.Prebuild(
+                    "sessions", "/api/sessions",
+                    (("view", "rail"), ("state", "current")),
+                ),
+            ),
+        ),
+        shared_reads.PrebuildTarget(
+            name="beads-queues",
+            handler=h_beads_queues.__wrapped__,
+            specs=(shared_reads.Prebuild("beads-queues", "/api/beads/queues"),),
+        ),
+    )
+
+
+async def _stop_shared_reads_builder(app: web.Application) -> None:
+    """Stop the precompute thread with the app (a leaked thread would build
+    against a store nobody reads)."""
+    reads = app.get("shared_reads")
+    if reads is not None:
+        reads.stop_builder()
 
 
 async def h_connections_close(request: web.Request) -> web.Response:
@@ -7863,7 +7919,7 @@ _branch_cache: Dict[str, Tuple[str, float]] = {}
 _branch_reading: Set[str] = set()
 
 
-def _read_branch_later(cwd: str) -> None:
+def _read_branch_later(cwd: str, *, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
     """Start (or leave running) an off-loop reading of ``cwd``'s branch.
 
     Off the loop because this is a git process, and a git process is a thing
@@ -7880,17 +7936,20 @@ def _read_branch_later(cwd: str) -> None:
     """
     if cwd in _branch_reading:
         return
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        # No loop — a CLI or a test calling straight in. Nothing to block,
-        # so read it here and answer with it.
+    if loop is None:
         try:
-            branch = worktree_mod.current_branch(Path(cwd))
-        except Exception:  # noqa: BLE001 — a branch is never worth raising for
-            branch = ""
-        _branch_cache[cwd] = (branch, time.monotonic())
-        return
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # No loop — a CLI, a test, or a worker thread calling straight
+            # in. Nothing on the loop to block, so read it here and answer
+            # with it. A caller that *does* have a loop to schedule on (the
+            # session list's off-loop assembly passes it) is not here.
+            try:
+                branch = worktree_mod.current_branch(Path(cwd))
+            except Exception:  # noqa: BLE001 — a branch is never worth raising for
+                branch = ""
+            _branch_cache[cwd] = (branch, time.monotonic())
+            return
 
     def _read() -> str:
         try:
@@ -7907,7 +7966,12 @@ def _read_branch_later(cwd: str) -> None:
         _branch_cache[cwd] = (branch, time.monotonic())
 
     _branch_reading.add(cwd)
-    loop.run_in_executor(None, _read).add_done_callback(_landed)
+    try:
+        loop.run_in_executor(None, _read).add_done_callback(_landed)
+    except RuntimeError:
+        # The loop this was meant for has closed (a shutting-down daemon):
+        # forget the marker so a later ask can try again.
+        _branch_reading.discard(cwd)
 
 
 def _branch_dir(cwd: str) -> str:
@@ -7919,7 +7983,9 @@ def _branch_dir(cwd: str) -> str:
     return cwd if cwd and os.path.isdir(cwd) else ""
 
 
-def _branch_of(cwd: str, *, checked: bool = False) -> str:
+def _branch_of(cwd: str, *, checked: bool = False,
+               loop: Optional[asyncio.AbstractEventLoop] = None,
+               schedule: bool = True) -> str:
     """The git branch checked out at ``cwd``, or ``''``.
 
     ``checked``: ``cwd`` already came through :func:`_branch_dir`.
@@ -7929,6 +7995,11 @@ def _branch_of(cwd: str, *, checked: bool = False) -> str:
     Also empty for a directory nobody has read yet: the reading is started
     here and answered on a later poll, which costs the rail one refresh to
     show a branch and costs the daemon nothing to wait for it.
+
+    ``loop`` names the event loop to schedule that reading on, for a caller
+    that runs off the loop (the session list's assembly worker); ``schedule``
+    false skips it entirely, for the precompute builder, whose answers must
+    not start background work on a loop that is not the daemon's.
     """
     if not cwd or not (checked or os.path.isdir(cwd)):
         return ""
@@ -7936,7 +8007,8 @@ def _branch_of(cwd: str, *, checked: bool = False) -> str:
     hit = _branch_cache.get(cwd)
     if hit is not None and now - hit[1] < _BRANCH_TTL:
         return hit[0]
-    _read_branch_later(cwd)
+    if schedule:
+        _read_branch_later(cwd, loop=loop)
     return hit[0] if hit is not None else ""
 
 
@@ -14582,6 +14654,14 @@ def _preset_info(session, derived) -> Tuple[dict, str]:
     return info, branch_dir
 
 
+#: The one worker thread the session list's assembly runs on (claunch-0ephi.10).
+#: Not the default executor: this route is the daemon's hottest read, and a
+#: thread of its own keeps its hops in order and out of the pool every other
+#: request shares.
+_SESSIONS_BUILD = concurrent.futures.ThreadPoolExecutor(
+    max_workers=1, thread_name_prefix="sessions-assemble")
+
+
 @shared_reads.shared("sessions")
 async def _sessions_list(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
@@ -14700,363 +14780,405 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 info["branch"] = _branch_of(branch_dir, checked=True)
             rows.append({k: info.get(k) for k in keys})
         return json_text_response(_dumps({"sessions": rows, **paging}))
+
     winddowns = request.app["beads"].winddowns
     handoffs = request.app["handoff"].pending
+    # Everything below runs on ONE worker thread (_SESSIONS_BUILD): the
+    # per-row reads already ran in a worker, but the profile facts, the
+    # branch/provider decoration, the restore-queue marks and the rail encode
+    # were still on the event loop -- the loop-side tail of this route that
+    # the stall sampler kept catching (0.5-2.5 s a poll, claunch-4p0st).
+    # Nothing here changes what the response says; it only stops the loop
+    # from doing it (claunch-0ephi.10, the f-thread-split). ``main_loop`` is
+    # passed so a branch miss schedules its git read on the daemon's loop,
+    # and ``prebuild`` marks a builder-thread call, whose two side effects
+    # (the branch schedule and the storage walk) must not start here.
+    main_loop = asyncio.get_running_loop()
+    prebuild = bool(getattr(request, "prebuild", False))
 
-    def collect() -> tuple:
-        # The per-session assembly, in a worker: ``attach`` re-reads a
-        # transcript tail whenever its file grew, and ten busy sessions grow
-        # theirs continuously, so this loop was 30-150ms of the event loop
-        # per poll -- time no terminal socket could be served in.
-        # One inline read budget for the whole list: after a daemon restart
-        # every transcript is unread, and whatever this request cannot read
-        # within it is finished in the background and shown as partial. The
-        # background work is handed over after the loop (``release``), so it
-        # does not compete with the loop for the GIL.
-        usage_budget = tokenusage.budget()
-        try:
-            rows = _collect(usage_budget)
-        finally:
-            usage_budget.release()
-        # The status-check answers for every row, read here rather than on
-        # the loop: the file read and the cleaning of every session's reports
-        # held the GIL on the thread that pumps every terminal
-        # (claunch-2t37a).
-        try:
-            # Ended rows drop their checks (EXITED_ROW_AGGREGATES), so they
-            # are not asked for: this read opens each session's report files,
-            # and on a 2,780-row page most rows are over.
-            checks = status_checks.digests(
-                [info.get("name") or "" for info in rows
-                 if info.get("status") != "exited"])
-        except status_checks.StatusCheckError:
-            checks = {}
-        return rows, checks
+    def assemble() -> tuple:
+        need_storage: list = []
 
-    def _collect(usage_budget) -> list:
-        out = []
-        # One look at the metering files for the whole list, however many
-        # rows read it (claunch-vyw9s), and one read of its age bound
-        # (claunch-2t37a).
-        meter = metering.snapshot()
-        # And one listing of the live files: whether a call is in flight now.
-        meter_live = metering.live_index()
-        # Which sessions share a shim right now, once for every row.
-        meter_groups = metering.live_groups(meter_live)
-        # What the daemon's restart commands left running for each session
-        # (claunch-ihwel): the tracker's memory, kept current by its own
-        # clock, so a list poll reads no process table.
+        def collect() -> tuple:
+            # The per-session assembly, in a worker: ``attach`` re-reads a
+            # transcript tail whenever its file grew, and ten busy sessions grow
+            # theirs continuously, so this loop was 30-150ms of the event loop
+            # per poll -- time no terminal socket could be served in.
+            # One inline read budget for the whole list: after a daemon restart
+            # every transcript is unread, and whatever this request cannot read
+            # within it is finished in the background and shown as partial. The
+            # background work is handed over after the loop (``release``), so it
+            # does not compete with the loop for the GIL.
+            usage_budget = tokenusage.budget()
+            try:
+                rows = _collect(usage_budget)
+            finally:
+                usage_budget.release()
+            # The status-check answers for every row, read here rather than on
+            # the loop: the file read and the cleaning of every session's reports
+            # held the GIL on the thread that pumps every terminal
+            # (claunch-2t37a).
+            try:
+                # Ended rows drop their checks (EXITED_ROW_AGGREGATES), so they
+                # are not asked for: this read opens each session's report files,
+                # and on a 2,780-row page most rows are over.
+                checks = status_checks.digests(
+                    [info.get("name") or "" for info in rows
+                     if info.get("status") != "exited"])
+            except status_checks.StatusCheckError:
+                checks = {}
+            return rows, checks
+
+        def _collect(usage_budget) -> list:
+            out = []
+            # One look at the metering files for the whole list, however many
+            # rows read it (claunch-vyw9s), and one read of its age bound
+            # (claunch-2t37a).
+            meter = metering.snapshot()
+            # And one listing of the live files: whether a call is in flight now.
+            meter_live = metering.live_index()
+            # Which sessions share a shim right now, once for every row.
+            meter_groups = metering.live_groups(meter_live)
+            # What the daemon's restart commands left running for each session
+            # (claunch-ihwel): the tracker's memory, kept current by its own
+            # clock, so a list poll reads no process table.
+            try:
+                running = session_procs.tracker().summary()
+            except Exception:
+                running = {}
+            try:
+                meter_age = metering.summary_max_age()
+            except store.StoreError:
+                # Each row reads it for itself, as before, and answers as before.
+                meter_age = None
+            for s in sessions:
+                # An archived record carries none of the per-row reads below
+                # (context, tool calls, ``tps``, ``token_usage``): the list holds
+                # hundreds of them, and each read is work in this worker that
+                # holds the GIL while the event loop -- every terminal and
+                # control socket -- waits (claunch-vyw9s). Nobody is watching a
+                # retired session's numbers move; its detail panel still reads
+                # them all when opened (``h_session_meta``).
+                archived = session_mod.session_category(s) == session_mod.CATEGORY_ARCHIVED
+                # An exited record's transcript no longer grows: its readings
+                # (and its PRs) are read once after the exit and kept while the
+                # files they came from are unchanged (claunch-0gysk). Only
+                # ``tps`` is read here, off the shared snapshot.
+                kept = s.exited and not archived
+                if archived:
+                    info = s.info()
+                elif kept:
+                    info = exited_rows.attach(s, usage_budget, _session_cwd(s))
+                    # No metering.attach: ``tps`` is one of the aggregates an
+                    # ended row drops (EXITED_ROW_AGGREGATES), and attaching it
+                    # here only to remove it below would pay for the read twice.
+                else:
+                    info = ctxsize.attach(s)
+                    # The session's latest throughput through the metering shim
+                    # (``tps``), read off the record file tails; absent when the
+                    # session never went through a shim (the OAuth routes).
+                    metering.attach(info, meter, meter_age, meter_live, meter_groups)
+                    # What the conversation has spent so far (``token_usage``),
+                    # read incrementally off the same transcript; absent where the
+                    # harness has no reader.
+                    tokenusage.attach(info, s.sdef, usage_budget)
+                    # Where the session works when that is not where it was
+                    # started (``work_cwd``): read off the same transcript, so
+                    # gates asking "where does this session stand" measure the
+                    # worktree it moved into rather than the main checkout
+                    # (claunch-4zc51.1.2).
+                    work_checkout.attach(info, s.sdef)
+                # The cached briefing's one-liner, when it exists — rides the list
+                # the UI already polls so a row can show it without an open card or
+                # an LLM call, and so a browser refresh repaints it from the
+                # daemon's session state instead of regenerating.
+                d = briefing.digest(info.get("name") or "")
+                if d:
+                    info["briefing"] = d
+                # Same scoped PR records as the detail panel, read locally and
+                # cached; a list poll never starts a GitHub request.
+                if not kept:
+                    info["prs"] = session_prs.for_session(_session_cwd(s), info["name"])
+                # The card's commit chips: the newest stamped commits, whether
+                # master or a remote has each, and which recorded PR carries it.
+                # One walk per repository, kept until its refs move
+                # (session_commits.rail), so the rows of a fleet share it. An
+                # exited session's row got its chips from exited_rows above:
+                # kept on disk and brought up to date only while a commit is
+                # unmerged, since the list carries hundreds of those
+                # (claunch-0gysk, claunch-ork3b).
+                if not s.exited and not info.get("work_cwd_error"):
+                    rail_cwd = info.get(work_checkout.FIELD) or _session_cwd(s)
+                    chips = session_commits.rail(rail_cwd, info["name"], info.get("prs"))
+                    # A rebased-away commit is struck through: its change landed
+                    # under another hash. Judged once per commit and kept in the
+                    # session's directory (rail_superseded, claunch-rqtpe).
+                    rail_superseded.mark(info["name"], functools.partial(
+                        session_commits.rail_superseded, rail_cwd, info["name"], chips))
+                    if chips:
+                        info["rail_commits"] = chips
+                # A kill that is still a wind-down (see beads.Board): the row says
+                # so and its kill button turns into "stop now".
+                wd = winddowns.get(info.get("name") or "")
+                if wd:
+                    info["winddown"] = wd
+                # A merge/handoff the operator asked for and the agent has not
+                # handed in yet: the row says `merging…` and the button turns
+                # into "stop now" (daemon/handoff.py).
+                ho = handoffs.get(info.get("name") or "")
+                if ho:
+                    info["handoff"] = ho
+                if running.get(info.get("name") or ""):
+                    info["procs"] = running[info["name"]]
+                # The reminder and watch reads are aggregates an ended row drops
+                # (EXITED_ROW_AGGREGATES): a session that has exited is not
+                # being reminded, and a subscription belongs to a watcher that is
+                # still running.
+                if reminder_service is not None and not s.exited:
+                    info["session_reminder"] = reminder_service.status(
+                        info.get("name") or "", cfg=reminder_cfg, session=s,
+                    )
+                # Which runs this session watches. Read here, in the worker, for
+                # the same reason as the row's other per-session files; an
+                # archived record skips it like its other numbers, since a
+                # subscription belongs to a watcher that is still running.
+                if not archived and not s.exited:
+                    info["watch"] = _watch_rows(info.get("name") or "")
+                # How much its scratch directory holds, from the measurement
+                # daemon/storage.py keeps. Only the standing numbers ride this
+                # poll: the walk costs hundreds of milliseconds to seconds on the
+                # trees these sessions leave behind, and this resource is polled
+                # once a second. A row with no measurement (or an old one) is
+                # queued for the background walker instead, and only for a session
+                # that is still running -- the rail carries hundreds of exited
+                # rows and none of them is worth a walk.
+                if not archived and not s.exited:
+                    stale = storage_mod.attach(info, info.get("name") or "")
+                    if stale and rail_view:
+                        need_storage.append(info.get("name") or "")
+                # One place for the ended row's projection, after every attach
+                # above: whatever an exited record carried of the aggregates goes,
+                # so a later attachment cannot quietly put one back
+                # (claunch-0ephi.9). An archived record is an ended record and is
+                # covered here too: before this change it still carried
+                # ``status_checks`` and ``session_reminder`` (the other five it
+                # had already lost, claunch-vyw9s), and leaving those two on the
+                # oldest partition while a recent exit drops all seven would make
+                # the rule read "ended rows except the ones nobody watches".
+                if s.exited:
+                    for key in EXITED_ROW_AGGREGATES:
+                        info.pop(key, None)
+                out.append(info)
+            # The one-lines each session showed before its current one, in this
+            # same worker (one SQLite read for the whole list, not one per row):
+            # the rail's search box must keep finding a session by the words it
+            # used to describe itself, or advancing a session silently removes
+            # keywords that were searchable a minute ago (claunch-pnwwn). Only
+            # the rail reads the rows; the detail panel has its own request.
+            if rail_view:
+                past = briefing.past_one_lines(i.get("name") or "" for i in out)
+                for info in out:
+                    lines = past.get(info.get("name") or "")
+                    if lines:
+                        info["briefing"] = {**(info.get("briefing") or {}),
+                                            "past": list(lines)}
+            return out
+        attached, check_digests = collect()
+        # Which backend each profile's launches talk to, and what service that
+        # backend is (``providers.service``) -- the pair ``h_profiles``
+        # publishes, keyed by profile so a row can name its own. Read once for
+        # the whole list: a browser cannot open the config that answers it, and
+        # a row asked by the screen is "does this session's claude harness run
+        # on a provider that is not Anthropic's" (the provider warning). One
+        # unreadable config leaves the map empty, which says "nothing to
+        # compare" -- not "Claude's own" -- and costs only the warning, never
+        # the list.
+        provider_of: Dict[str, str] = {}
+        provider_service_of: Dict[str, str] = {}
         try:
-            running = session_procs.tracker().summary()
-        except Exception:
-            running = {}
-        try:
-            meter_age = metering.summary_max_age()
-        except store.StoreError:
-            # Each row reads it for itself, as before, and answers as before.
-            meter_age = None
-        for s in sessions:
-            # An archived record carries none of the per-row reads below
-            # (context, tool calls, ``tps``, ``token_usage``): the list holds
-            # hundreds of them, and each read is work in this worker that
-            # holds the GIL while the event loop -- every terminal and
-            # control socket -- waits (claunch-vyw9s). Nobody is watching a
-            # retired session's numbers move; its detail panel still reads
-            # them all when opened (``h_session_meta``).
-            archived = session_mod.session_category(s) == session_mod.CATEGORY_ARCHIVED
-            # An exited record's transcript no longer grows: its readings
-            # (and its PRs) are read once after the exit and kept while the
-            # files they came from are unchanged (claunch-0gysk). Only
-            # ``tps`` is read here, off the shared snapshot.
-            kept = s.exited and not archived
-            if archived:
-                info = s.info()
-            elif kept:
-                info = exited_rows.attach(s, usage_budget, _session_cwd(s))
-                # No metering.attach: ``tps`` is one of the aggregates an
-                # ended row drops (EXITED_ROW_AGGREGATES), and attaching it
-                # here only to remove it below would pay for the read twice.
-            else:
-                info = ctxsize.attach(s)
-                # The session's latest throughput through the metering shim
-                # (``tps``), read off the record file tails; absent when the
-                # session never went through a shim (the OAuth routes).
-                metering.attach(info, meter, meter_age, meter_live, meter_groups)
-                # What the conversation has spent so far (``token_usage``),
-                # read incrementally off the same transcript; absent where the
-                # harness has no reader.
-                tokenusage.attach(info, s.sdef, usage_budget)
-                # Where the session works when that is not where it was
-                # started (``work_cwd``): read off the same transcript, so
-                # gates asking "where does this session stand" measure the
-                # worktree it moved into rather than the main checkout
-                # (claunch-4zc51.1.2).
-                work_checkout.attach(info, s.sdef)
-            # The cached briefing's one-liner, when it exists — rides the list
-            # the UI already polls so a row can show it without an open card or
-            # an LLM call, and so a browser refresh repaints it from the
-            # daemon's session state instead of regenerating.
-            d = briefing.digest(info.get("name") or "")
-            if d:
-                info["briefing"] = d
-            # Same scoped PR records as the detail panel, read locally and
-            # cached; a list poll never starts a GitHub request.
-            if not kept:
-                info["prs"] = session_prs.for_session(_session_cwd(s), info["name"])
-            # The card's commit chips: the newest stamped commits, whether
-            # master or a remote has each, and which recorded PR carries it.
-            # One walk per repository, kept until its refs move
-            # (session_commits.rail), so the rows of a fleet share it. An
-            # exited session's row got its chips from exited_rows above:
-            # kept on disk and brought up to date only while a commit is
-            # unmerged, since the list carries hundreds of those
-            # (claunch-0gysk, claunch-ork3b).
-            if not s.exited and not info.get("work_cwd_error"):
-                rail_cwd = info.get(work_checkout.FIELD) or _session_cwd(s)
-                chips = session_commits.rail(rail_cwd, info["name"], info.get("prs"))
-                # A rebased-away commit is struck through: its change landed
-                # under another hash. Judged once per commit and kept in the
-                # session's directory (rail_superseded, claunch-rqtpe).
-                rail_superseded.mark(info["name"], functools.partial(
-                    session_commits.rail_superseded, rail_cwd, info["name"], chips))
-                if chips:
-                    info["rail_commits"] = chips
-            # A kill that is still a wind-down (see beads.Board): the row says
-            # so and its kill button turns into "stop now".
-            wd = winddowns.get(info.get("name") or "")
-            if wd:
-                info["winddown"] = wd
-            # A merge/handoff the operator asked for and the agent has not
-            # handed in yet: the row says `merging…` and the button turns
-            # into "stop now" (daemon/handoff.py).
-            ho = handoffs.get(info.get("name") or "")
-            if ho:
-                info["handoff"] = ho
-            if running.get(info.get("name") or ""):
-                info["procs"] = running[info["name"]]
-            # The reminder and watch reads are aggregates an ended row drops
-            # (EXITED_ROW_AGGREGATES): a session that has exited is not
-            # being reminded, and a subscription belongs to a watcher that is
-            # still running.
-            if reminder_service is not None and not s.exited:
-                info["session_reminder"] = reminder_service.status(
-                    info.get("name") or "", cfg=reminder_cfg, session=s,
+            facts = request.app["profile_facts"].facts()
+        except (KeyError, AttributeError, store.StoreError):
+            # ``StoreError`` is what a config that cannot be parsed raises out
+            # of the facts' first build. ``store.load`` serves a repeat read
+            # inside its 100ms window without opening the file, so this only
+            # surfaced when a slow poll arrived after the window (a loaded
+            # sweep).
+            facts = None
+        if facts is not None:
+            # Per profile rather than one all-or-nothing try: a single profile
+            # whose provider cannot be read answers "nothing to compare" for
+            # its own rows, and must not silence the warning for every other
+            # session.
+            for p in facts.profiles:
+                try:
+                    provider_of[p.name] = providers.resolve_name(p, facts.doc)
+                except (providers.ProviderError, lineage.LineageError):
+                    continue
+            for name in set(provider_of.values()):
+                try:
+                    provider_service_of[name] = providers.service(name, facts.doc)
+                except providers.ProviderError:
+                    continue
+            # The sessions that name no profile run on the global selection.
+            try:
+                provider_of[""] = providers.active(facts.doc) or providers.DEFAULT_PROVIDER
+                provider_service_of.setdefault(
+                    provider_of[""], providers.service(provider_of[""], facts.doc)
                 )
-            # Which runs this session watches. Read here, in the worker, for
-            # the same reason as the row's other per-session files; an
-            # archived record skips it like its other numbers, since a
-            # subscription belongs to a watcher that is still running.
-            if not archived and not s.exited:
-                info["watch"] = _watch_rows(info.get("name") or "")
-            # How much its scratch directory holds, from the measurement
-            # daemon/storage.py keeps. Only the standing numbers ride this
-            # poll: the walk costs hundreds of milliseconds to seconds on the
-            # trees these sessions leave behind, and this resource is polled
-            # once a second. A row with no measurement (or an old one) is
-            # queued for the background walker instead, and only for a session
-            # that is still running -- the rail carries hundreds of exited
-            # rows and none of them is worth a walk.
-            if not archived and not s.exited:
-                stale = storage_mod.attach(info, info.get("name") or "")
-                if stale and rail_view:
-                    need_storage.append(info.get("name") or "")
-            # One place for the ended row's projection, after every attach
-            # above: whatever an exited record carried of the aggregates goes,
-            # so a later attachment cannot quietly put one back
-            # (claunch-0ephi.9). An archived record is an ended record and is
-            # covered here too: before this change it still carried
-            # ``status_checks`` and ``session_reminder`` (the other five it
-            # had already lost, claunch-vyw9s), and leaving those two on the
-            # oldest partition while a recent exit drops all seven would make
-            # the rule read "ended rows except the ones nobody watches".
-            if s.exited:
-                for key in EXITED_ROW_AGGREGATES:
-                    info.pop(key, None)
-            out.append(info)
-        # The one-lines each session showed before its current one, in this
-        # same worker (one SQLite read for the whole list, not one per row):
-        # the rail's search box must keep finding a session by the words it
-        # used to describe itself, or advancing a session silently removes
-        # keywords that were searchable a minute ago (claunch-pnwwn). Only
-        # the rail reads the rows; the detail panel has its own request.
-        if rail_view:
-            past = briefing.past_one_lines(i.get("name") or "" for i in out)
-            for info in out:
-                lines = past.get(info.get("name") or "")
-                if lines:
-                    info["briefing"] = {**(info.get("briefing") or {}),
-                                        "past": list(lines)}
-        return out
-
-    # Collected in the worker, walked after it: names whose measurement the
-    # poll queued (daemon/storage.py, one walk at a time).
-    need_storage: list[str] = []
-    attached, check_digests = await asyncio.to_thread(collect)
-    if need_storage:
-        storage_mod.STORAGE.prefetch(need_storage)
-    # Which backend each profile's launches talk to, and what service that
-    # backend is (``providers.service``) — the pair ``h_profiles`` publishes,
-    # keyed by profile so a row can name its own. Read once for the whole
-    # list: a browser cannot open the config that answers it, and a row asked
-    # by the screen is "does this session's claude harness run on a provider
-    # that is not Anthropic's" (the provider warning). One unreadable config
-    # leaves the map empty, which says "nothing to compare" — not "Claude's
-    # own" — and costs only the warning, never the list.
-    provider_of: Dict[str, str] = {}
-    provider_service_of: Dict[str, str] = {}
-    try:
-        facts = request.app["profile_facts"].facts()
-    except (KeyError, AttributeError, store.StoreError):
-        # ``StoreError`` is what a config that cannot be parsed raises out of
-        # the facts' first build. ``store.load`` serves a repeat read inside
-        # its 100ms window without opening the file, so this only surfaced
-        # when a slow poll arrived after the window (a loaded sweep).
-        facts = None
-    if facts is not None:
-        # Per profile rather than one all-or-nothing try: a single profile
-        # whose provider cannot be read answers "nothing to compare" for its
-        # own rows, and must not silence the warning for every other session.
-        for p in facts.profiles:
-            try:
-                provider_of[p.name] = providers.resolve_name(p, facts.doc)
-            except (providers.ProviderError, lineage.LineageError):
-                continue
-        for name in set(provider_of.values()):
-            try:
-                provider_service_of[name] = providers.service(name, facts.doc)
             except providers.ProviderError:
-                continue
-        # The sessions that name no profile run on the global selection.
-        try:
-            provider_of[""] = providers.active(facts.doc) or providers.DEFAULT_PROVIDER
-            provider_service_of.setdefault(
-                provider_of[""], providers.service(provider_of[""], facts.doc)
-            )
-        except providers.ProviderError:
-            pass
-    # The directories each row's branch is read in, resolved and stat'ed in a
-    # worker: ``_session_cwd`` is a realpath and ``_branch_dir`` an isdir, and
-    # on the loop the two were 19 s of the 2026-11-17 stalls (claunch-6oxg6).
-    branch_dirs = await asyncio.to_thread(
-        lambda: [_branch_dir("" if info.get("work_cwd_error") else
-                             info.get(work_checkout.FIELD) or _session_cwd(s))
-                 for s, info in zip(sessions, attached)])
-    for s, info, branch_dir in zip(sessions, attached, branch_dirs):
-        # Which git branch the session's checkout is on — one fact that tells
-        # two sessions in the same worktree apart without opening either. On
-        # the loop, because a miss schedules its git read on the loop (see
-        # _read_branch_later); the hit itself is a dict lookup.
-        info["branch"] = _branch_of(branch_dir, checked=True)
-        # The provider this session's process is launched against: a borrowed
-        # profile's provider wins (that is the auth the launch uses), then the
-        # session's own profile, then the global default. Base names only —
-        # the definition carries ``profile:harness`` selectors.
-        lender = str(getattr(s.sdef, "borrow", None) or s.sdef.profile or "")
-        provider = provider_of.get(lender.split(":")[0], "")
-        info["provider"] = provider
-        info["provider_service"] = provider_service_of.get(provider, "")
-        # The rail's observe-pin box and the observer card's read the same
-        # definition field. Answering it here rather than in the observer's
-        # snapshot is what lets the rail draw it off the poll it already
-        # makes, with no second request and no state of its own to keep.
-        info["observe_pin"] = bool(getattr(s.sdef, "observe_pin", False))
-    # A config file that cannot be read must not cost the caller the session
-    # list: this poll is the rail's lifeline (it carries every row, and the
-    # client rebuilds the whole list off it), while the llm flag is one
-    # toggle's enabled-ness. So the read is guarded here rather than allowed
-    # to leave the handler -- StoreError is not in error_middleware's list and
-    # would surface as a 500 on the one request the UI cannot do without.
-    try:
-        llm_ok = briefing.llm_configured(briefing.llm_config())
-    except store.StoreError:
-        llm_ok = False
-    # Same guard, same reason, for the rail's search box: whether a semantic
-    # search is on offer is one toggle, not a reason to lose the list.
-    rag_service = request.app.get("rag")
-    rag_ok = bool(rag_service is not None and rag_service.configured())
-    published = manager.progress.snapshot(info.get("name") or "" for info in attached)
-    # The boot's restore queue (claunch-v4uyt): each delayed row says where it
-    # stands, and the list says how far the queue has got, so the rail can
-    # tell "starts in a minute" apart from a hold.
-    queue = request.app.get("restore_queue")
-    queue_status = queue.status() if queue is not None else None
-    queue_places = queue.positions() if queue_status else {}
-    for info in attached:
-        place = queue_places.get(info.get("name") or "")
-        if place:
-            info["restore_queue"] = place
-        checks = check_digests.get(info.get("name") or "")
-        if checks:
-            info["status_checks"] = checks
-        # What the session last said about its own progress; absent when it
-        # never published any (daemon/progress.py).
-        prog = published.get(info.get("name") or "")
-        if prog:
-            info["progress"] = prog
-    for info in attached:
-        marks = listed.marks.get(info.get("name") or "")
-        if marks:
-            info.update(marks)
-    body = {"llm_configured": llm_ok, "rag_configured": rag_ok, **paging}
-    if queue_status:
-        body["restore_queue"] = queue_status
-
-    def encode() -> tuple:
-        """Cut the rows to the rail's fields and encode them (claunch-4p0st).
-
-        Runs on a worker thread: with a few thousand sessions the rail cut,
-        the per-row ``_dumps`` and the digests were the loop-side tail of
-        this route that the stall sampler kept catching (0.5s to 2.5s per
-        poll). It reads ``attached`` (rows this poll built, most of them in
-        the ``collect`` worker already) and ``body``, and writes only rows it
-        builds itself, so nothing on the loop sees a half-made answer.
-        """
-        if not rail_view:
-            return _dumps({"sessions": attached, **body}), None
-        # The dashboard reads this resource repeatedly. The detail panel has
-        # its own /meta request, so an opening task and environment do not
-        # belong in every rail response.
-        # ``delayed_at``/``failed_at``/``restore_queue`` are the two partitions
-        # the rail draws apart from hold and killed (claunch-0j6gb): without
-        # them every delayed row reached the page as a plain hold, and a
-        # boot's queue read as sessions that failed to come back
-        # (claunch-v4uyt).
-        rail_fields = RAIL_FIELDS
-        rows = [
-            {key: value for key, value in info.items() if key in rail_fields}
-            for info in attached
+                pass
+        # The directories each row's branch is read in: ``_session_cwd`` is a
+        # realpath and ``_branch_dir`` an isdir, and on the loop the two were
+        # 19 s of the 2026-11-17 stalls (claunch-6oxg6). Here, in this worker.
+        branch_dirs = [
+            _branch_dir("" if info.get("work_cwd_error") else
+                        info.get(work_checkout.FIELD) or _session_cwd(s))
+            for s, info in zip(sessions, attached)
         ]
-        # The tps reading's ``age_s`` grows by the poll interval on every
-        # answer, so no two rail answers were the same bytes; the rail draws
-        # the age from ``ts`` itself (claunch-4thlk.1).
-        for row in rows:
-            tps = row.get("tps")
-            if isinstance(tps, dict) and "age_s" in tps:
-                row["tps"] = {k: v for k, v in tps.items() if k != "age_s"}
-        check_defs = _rail_slim_rows(rows)
-        head = dict(body)
-        if check_defs:
-            head["status_check_defs"] = check_defs
-        # Each rail row encoded on its own and joined, so the same texts
-        # serve a page that asks for only the rows it does not hold
-        # (h_sessions_list). Kept on the response for that cut; a shared read
-        # keeps them with the stored answer (shared_reads._Stored.extra).
-        texts = [_dumps(row) for row in rows]
-        text = _with_member(head, "sessions", "[" + ", ".join(texts) + "]")
-        return text, {
-            "head": head,
-            "names": [row.get("name") for row in rows],
-            "digests": [_row_digest(t) for t in texts],
-            "texts": texts,
-        }
+        for s, info, branch_dir in zip(sessions, attached, branch_dirs):
+            # Which git branch the session's checkout is on -- one fact that
+            # tells two sessions in the same worktree apart without opening
+            # either. A hit is a dict lookup; a miss schedules its git read on
+            # ``main_loop``, never on this worker, and a background prebuild
+            # (``prebuild``) schedules nothing at all.
+            info["branch"] = _branch_of(
+                branch_dir, checked=True, loop=main_loop, schedule=not prebuild)
+            # The provider this session's process is launched against: a
+            # borrowed profile's provider wins (that is the auth the launch
+            # uses), then the session's own profile, then the global default.
+            # Base names only -- the definition carries ``profile:harness``
+            # selectors.
+            lender = str(getattr(s.sdef, "borrow", None) or s.sdef.profile or "")
+            provider = provider_of.get(lender.split(":")[0], "")
+            info["provider"] = provider
+            info["provider_service"] = provider_service_of.get(provider, "")
+            # The rail's observe-pin box and the observer card's read the same
+            # definition field. Answering it here rather than in the observer's
+            # snapshot is what lets the rail draw it off the poll it already
+            # makes, with no second request and no state of its own to keep.
+            info["observe_pin"] = bool(getattr(s.sdef, "observe_pin", False))
+        # A config file that cannot be read must not cost the caller the
+        # session list: this poll is the rail's lifeline (it carries every
+        # row, and the client rebuilds the whole list off it), while the llm
+        # flag is one toggle's enabled-ness. So the read is guarded here
+        # rather than allowed to leave the handler -- StoreError is not in
+        # error_middleware's list and would surface as a 500 on the one
+        # request the UI cannot do without.
+        try:
+            llm_ok = briefing.llm_configured(briefing.llm_config())
+        except store.StoreError:
+            llm_ok = False
+        # Same guard, same reason, for the rail's search box: whether a
+        # semantic search is on offer is one toggle, not a reason to lose the
+        # list.
+        rag_service = request.app.get("rag")
+        rag_ok = bool(rag_service is not None and rag_service.configured())
+        published = manager.progress.snapshot(info.get("name") or "" for info in attached)
+        # The boot's restore queue (claunch-v4uyt): each delayed row says where
+        # it stands, and the list says how far the queue has got, so the rail
+        # can tell "starts in a minute" apart from a hold.
+        queue = request.app.get("restore_queue")
+        queue_status = queue.status() if queue is not None else None
+        queue_places = queue.positions() if queue_status else {}
+        for info in attached:
+            place = queue_places.get(info.get("name") or "")
+            if place:
+                info["restore_queue"] = place
+            checks = check_digests.get(info.get("name") or "")
+            if checks:
+                info["status_checks"] = checks
+            # What the session last said about its own progress; absent when it
+            # never published any (daemon/progress.py).
+            prog = published.get(info.get("name") or "")
+            if prog:
+                info["progress"] = prog
+        for info in attached:
+            marks = listed.marks.get(info.get("name") or "")
+            if marks:
+                info.update(marks)
+        body = {"llm_configured": llm_ok, "rag_configured": rag_ok, **paging}
+        if queue_status:
+            body["restore_queue"] = queue_status
 
-    try:
-        text, rail_rows = await asyncio.to_thread(encode)
-    except RuntimeError:
-        # A nested value the rows share with live state changed while the
-        # worker walked it ("changed size during iteration"). Encode again on
-        # the loop, where nothing else runs: one slow poll, not a 500.
-        text, rail_rows = encode()
+        def encode() -> tuple:
+            """Cut the rows to the rail's fields and encode them (claunch-4p0st).
+
+            Runs on this worker: with a few thousand sessions the rail cut,
+            the per-row ``_dumps`` and the digests were the loop-side tail of
+            this route that the stall sampler kept catching (0.5s to 2.5s per
+            poll). It reads ``attached`` (rows this poll built) and ``body``,
+            and writes only rows it builds itself, so nothing else sees a
+            half-made answer.
+            """
+            if not rail_view:
+                return _dumps({"sessions": attached, **body}), None
+            # The dashboard reads this resource repeatedly. The detail panel
+            # has its own /meta request, so an opening task and environment do
+            # not belong in every rail response.
+            # ``delayed_at``/``failed_at``/``restore_queue`` are the two
+            # partitions the rail draws apart from hold and killed
+            # (claunch-0j6gb): without them every delayed row reached the page
+            # as a plain hold, and a boot's queue read as sessions that failed
+            # to come back (claunch-v4uyt).
+            rail_fields = RAIL_FIELDS
+            rows = [
+                {key: value for key, value in info.items() if key in rail_fields}
+                for info in attached
+            ]
+            # The tps reading's ``age_s`` grows by the poll interval on every
+            # answer, so no two rail answers were the same bytes; the rail
+            # draws the age from ``ts`` itself (claunch-4thlk.1).
+            for row in rows:
+                tps = row.get("tps")
+                if isinstance(tps, dict) and "age_s" in tps:
+                    row["tps"] = {k: v for k, v in tps.items() if k != "age_s"}
+            check_defs = _rail_slim_rows(rows)
+            head = dict(body)
+            if check_defs:
+                head["status_check_defs"] = check_defs
+            # Each rail row encoded on its own and joined, so the same texts
+            # serve a page that asks for only the rows it does not hold
+            # (h_sessions_list). Kept on the response for that cut; a shared
+            # read keeps them with the stored answer
+            # (shared_reads._Stored.extra).
+            texts = [_dumps(row) for row in rows]
+            text = _with_member(head, "sessions", "[" + ", ".join(texts) + "]")
+            return text, {
+                "head": head,
+                "names": [row.get("name") for row in rows],
+                "digests": [_row_digest(t) for t in texts],
+                "texts": texts,
+            }
+
+        try:
+            text, rail_rows = encode()
+        except RuntimeError:
+            # A nested value the rows share with live state changed while the
+            # worker walked it ("changed size during iteration"). Hand the
+            # encode back so the caller runs it once more on the loop, where
+            # the writer is not running: one slow poll, not a 500
+            # (test_sessions_list_offloop pins the thread it lands on).
+            return None, None, need_storage, encode
+        return text, rail_rows, need_storage, None
+
+    if prebuild:
+        # Already off the daemon's loop: this call is the precompute builder
+        # thread. Running the assembly in place keeps _SESSIONS_BUILD free for
+        # the request path, so a 255 s cold prebuild cannot queue a page's
+        # read behind it.
+        text, rail_rows, need_storage, retry = assemble()
+    else:
+        text, rail_rows, need_storage, retry = await asyncio.get_running_loop().run_in_executor(
+            _SESSIONS_BUILD, assemble)
+    if need_storage and not prebuild:
+        # Names whose measurement the poll queued (daemon/storage.py, one walk
+        # at a time). A background prebuild skips this: its loop is not the
+        # daemon's, and the walker must stay on the daemon's.
+        storage_mod.STORAGE.prefetch(need_storage)
+    if retry is not None:
+        # The worker tripped over a value changing under it; encode again on
+        # the loop, where nothing else of this daemon runs.
+        text, rail_rows = retry()
     response = json_text_response(text)
     if rail_rows is not None:
         response["rail_rows"] = rail_rows
