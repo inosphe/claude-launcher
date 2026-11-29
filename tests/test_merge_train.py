@@ -705,7 +705,7 @@ def test_ensure_commit_fetches_a_tip_only_the_remote_has(tmp_path, repo):
     assert not merge_train.ensure_commit(str(clone), "d" * 40, "")
 
 
-# --- the two bounds a train runs under (claunch-1x9bq) --------------------
+# --- the two bounds a train runs under (claunch-cg39l) --------------------
 
 def test_config_carries_the_bounds_and_keeps_the_defaults():
     defaults = clock_mod.config({})

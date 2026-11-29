@@ -784,7 +784,7 @@ def run_train(store: Store, tid: str, scratch: str, *,
                                   runner=tool_runner)
             finally:
                 grant.release()
-    # claunch-1x9bq (s7431 review): three intervals, each named for what it
+    # claunch-cg39l (s7431 review): three intervals, each named for what it
     # measures. ``wait_seconds`` is the dwell between the train's creation and
     # the tool's start -- the window queue plus anything else -- and
     # ``tool_seconds`` is the measurement itself, which is the value a stuck

@@ -72,7 +72,7 @@ def config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         length = max(1, int(cfg.get("merge_train_length", merge_train.DEFAULT_LENGTH)))
     except (TypeError, ValueError):
         length = merge_train.DEFAULT_LENGTH
-    # claunch-1x9bq: a checkout whose measurement takes longer than the tool's
+    # claunch-cg39l: a checkout whose measurement takes longer than the tool's
     # default hour is stopped with exit 2, and the clock starts the same train
     # again -- which starves every other repository behind the one train at a
     # time rule. Both bounds the runner applies are settings so an operator can
