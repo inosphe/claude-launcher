@@ -10481,7 +10481,7 @@ def _ask_how(iid: str, rec: Dict[str, Any]) -> str:
     if res == RES_SELF:
         return f"nobody could be asked and the workflow leaves it to you: {tool}"
     retry = ""
-    if rec.get("from"):
+    if _ask_retry_available(rec):
         retry = (f" If the session that should have answered is back (a parent that exited "
                  f"and was respawned), 'claunch cflow2 approve {iid} --option {ASK_RETRY}' "
                  f"puts the question back to {_cand_text(rec['from'][0])}"
@@ -10584,6 +10584,10 @@ def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
         # ask it may take from one that is the person's alone
         # (claunch-az237.21).
         "names_parent": _parent_declared(rec),
+        # Whether a person may put this question back to its candidates
+        # instead of answering it (``approve`` with ``retry``, claunch-m5frn):
+        # it fell to them and names at least one group to put it back to.
+        "retry": _ask_retry_available(rec),
         # when the ask was opened (``_open_ask``): the notification's age is
         # this stamp, not when a browser first saw the card (claunch-l9znm.1)
         "opened_at": rec.get("opened_at"),
@@ -10596,6 +10600,22 @@ def _describe_ask(r: Run, iid: str, node: ir.Node, rec: Dict[str, Any],
         "how": _ask_how(iid, rec),
         **(_ask_question(r, rec) if rec.get("brief") is not None else {}),
     }
+
+
+def _ask_names(rec: Dict[str, Any], name: str) -> bool:
+    """Whether the ask's own options already use ``name``."""
+    return any(str(o.get("name") or "").casefold() == name.casefold()
+               for o in _ask_choices(rec))
+
+
+def _ask_retry_available(rec: Dict[str, Any]) -> bool:
+    """Whether ``retry`` is open on this ask (claunch-m5frn): it fell to a
+    person and names at least one group to put the question back to. A
+    question that never named anyone has nothing to retry, and one whose own
+    options already answer ``retry`` keeps that name -- the control is only
+    where the name is free (improv-worker-v2's pr-or-local asks ``retry``)."""
+    return (rec.get("resolution") == RES_HUMAN and bool(rec.get("from"))
+            and not _ask_names(rec, ASK_RETRY))
 
 
 def _ask_question(r: Run, rec: Dict[str, Any]) -> Dict[str, Any]:
@@ -10686,11 +10706,14 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
         if choice is None:
             raise FlowError(f"{rec['id']} is a decision: name an option "
                             f"({', '.join(o['name'] for o in _ask_choices(rec))})")
-        if str(choice).strip().casefold() == ASK_RETRY:
+        if str(choice).strip().casefold() == ASK_RETRY and not _ask_names(rec, ASK_RETRY):
             # A person's control, never an answer: the question goes back to
             # its candidates instead of being settled (claunch-m5frn). It is
             # meaningful only where it fell to the person -- while a group is
-            # still asked, the routing moves the question on its own.
+            # still asked, the routing moves the question on its own. An ask
+            # whose own options name ``retry`` keeps that name for itself
+            # (improv-worker-v2's pr-or-local answers ``retry``), and this
+            # branch then never runs.
             if caller != CALLER_USER:
                 raise FlowError(f"{ASK_RETRY!r} is the person's control on {rec['id']}: a "
                                 f"parent or the driver answers the question or leaves it "

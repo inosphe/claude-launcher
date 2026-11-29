@@ -1744,6 +1744,21 @@ def test_retry_is_refused_where_it_does_not_apply(tmp_path):
             d2.answer(runtime.ASK_RETRY, caller=kwargs["caller"], by=kwargs.get("by"))
 
 
+def test_an_ask_that_declares_retry_keeps_that_name(tmp_path):
+    """improv-worker-v2's pr-or-local ask answers ``retry`` already: the
+    person's control never takes a name the ask uses for an option, or the
+    option would be refused as a control."""
+    src = ASK.replace(
+        "        new-task: {description: new task, outcome: ok}",
+        "        new-task: {description: new task, outcome: ok}\n"
+        "        retry: {description: try it again, outcome: ok}")
+    d = AskDrv(tmp_path, src=src)
+    assert runtime.status(**d.kw())["asks"][0]["retry"] is False
+    out = d.answer("retry", caller=runtime.CALLER_USER)
+    assert out["answered"]["decision"] == "retry"
+    assert not d.events("ask_retried")
+
+
 def test_the_person_is_told_they_can_put_the_question_back(tmp_path):
     d = AskDrv(tmp_path, src=ASK_WITH_TIMEOUT)
     rec = (d.state().get("asks") or {})[d.ask_id]
@@ -1751,12 +1766,16 @@ def test_the_person_is_told_they_can_put_the_question_back(tmp_path):
                                                   parent_alive=False)], **d.kw())
     how = runtime._ask_how(d.ask_id, (d.state().get("asks") or {})[d.ask_id])
     assert "--option retry" in how and "parent" in how
+    # the payload the web UI renders the card from carries the same fact, so a
+    # person who answers in the dashboard finds the button (claunch-m5frn)
+    assert runtime.status(**d.kw())["asks"][0]["retry"] is True
 
     lonely = tmp_path / "lonely"
     lonely.mkdir()
     p = AskDrv(lonely, src=ASK_PERSON_ONLY)
     how = runtime._ask_how(p.ask_id, (p.state().get("asks") or {})[p.ask_id])
     assert "--option retry" not in how
+    assert runtime.status(**p.kw())["asks"][0]["retry"] is False
 
 
 def test_the_daemon_reads_who_can_still_answer():
