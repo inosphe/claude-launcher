@@ -1229,6 +1229,30 @@ class Cflow2Clock:
         return bool(session is not None and getattr(session, "exited", False)
                     and getattr(session, "held_at", None))
 
+    def _ask_responder_alive(self, session: str) -> Optional[bool]:
+        """Whether ``session`` can still answer an ask (claunch-m5frn).
+
+        ``True``: running, waiting, or held -- a delivery wakes a held session,
+        so it can answer once the daemon types the question into it.
+        ``False``: the daemon holds no such session, or it exited with no hold;
+        asking it would wait out the ask's whole deadline for nothing.
+        ``None``: the roster could not be read, and this pass then says nothing
+        -- an unreadable roster must never read as "gone"."""
+        from .manager import ManagerError  # local: the manager holds the roster
+
+        name = str(session or "").strip()
+        if not name:
+            return None
+        try:
+            s = self.manager.get(name)
+        except (ManagerError, KeyError):
+            return False
+        except Exception:  # noqa: BLE001 - unknown, never "gone"
+            return None
+        if getattr(s, "exited", True) and not getattr(s, "held_at", None):
+            return False
+        return True
+
     def _still_quiet(self, cwd: str, scope: str, now: Optional[float]) -> bool:
         """Whether this pass can skip a held driver's slot: the last full
         pass found it quiescent, its files are as they were then, the driver
@@ -1340,7 +1364,8 @@ class Cflow2Clock:
         # claunch-emft6).
         driver = str(payload.get("driver") or "") or _name(scope)
         for text in asks.tick(cwd=cwd, scope=scope, now=now, pool_fn=self.ask_pool,
-                              deliver_fn=self.ask_deliver):
+                              deliver_fn=self.ask_deliver,
+                              alive_fn=self._ask_responder_alive):
             notices.append((cwd, driver, text))
         for v in runtime.monitors_tick(now, probe, cwd=cwd, scope=scope):
             if v["action"] in (runtime.MON_NOTIFY, runtime.MON_HALT):

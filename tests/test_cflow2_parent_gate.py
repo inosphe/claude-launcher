@@ -1585,3 +1585,230 @@ def test_flow_gates_keeps_a_persons_sentence_for_a_stale_parent_edge(tmp_path,
     row = _gates(tmp_path, monkeypatch, d, session="s7435")["children"][0]
     ask = row["asks"][0]
     assert "flow_approve" not in ask["how"] and "flow_answer" not in ask["how"]
+
+
+# --------------------------------------------------------------------------- #
+# a candidate that cannot answer is not waited for (claunch-m5frn)
+# --------------------------------------------------------------------------- #
+# The case: a run's ``parent-plan-accept`` declares ``from: [{role: parent}]``,
+# ``timeout: 1800`` and ``otherwise: human``. The parent session died while it
+# held the question, so nothing answered, the deadline ran out half an hour
+# later, and the ask fell to a person -- which is right, but the half hour was
+# spent waiting on a session that could not answer at any point in it. Measured
+# on run 20261127-053400-e8cbcb (s7443): asked 10:29:51Z, timeout 11:00:18Z.
+#
+# Two readings fix it and a third control exists for the person: the routing
+# pass skips a parent it can see is gone, the daemon's pass drops a group whose
+# responders have all exited, and a person who knows the session is back says
+# ``retry`` instead of answering for it.
+ASK_WITH_TIMEOUT = ASK.replace("      from: [{role: parent}]\n",
+                               "      from: [{role: parent}]\n      timeout: 1800\n")
+
+
+def _engine():
+    from claude_launcher.cflow2 import asks
+
+    return asks
+
+
+def test_a_dead_parent_is_skipped_before_the_question_is_put_to_it(tmp_path):
+    d = AskDrv(tmp_path, src=ASK_WITH_TIMEOUT)
+    asks = _engine()
+    rec = (d.state().get("asks") or {})[d.ask_id]
+    plan = asks.plan_route(rec, None, parent="boss", parent_alive=False)
+    assert plan["asked"] == []          # nothing put to a session that cannot answer
+    assert plan["skipped"][0]["reason"].startswith(
+        "the parent session 'boss' has exited")
+    runtime.ask_apply_route([plan], **d.kw())
+    # nobody else is declared: it falls to the person now, not in 1800s
+    assert d.resolution() == runtime.RES_HUMAN
+    assert d.events("fallback")[-1]["cause"].startswith("no candidate could be asked")
+
+
+def test_a_roster_that_cannot_be_read_leaves_the_question_to_the_parent(tmp_path):
+    """``None`` is "could not be told", and a roster read that failed must
+    never read as "gone" -- the parent is asked exactly as before."""
+    d = AskDrv(tmp_path, src=ASK_WITH_TIMEOUT)
+    asks = _engine()
+    rec = (d.state().get("asks") or {})[d.ask_id]
+    for alive in (None, True):
+        plan = asks.plan_route(rec, None, parent="boss", parent_alive=alive)
+        assert plan.get("direct") == "parent" and plan["skipped"] == []
+
+
+def test_a_parent_that_dies_while_it_holds_the_question_is_dropped_now(tmp_path):
+    d = AskDrv(tmp_path, src=ASK_WITH_TIMEOUT)
+    asks = _engine()
+    d.route_to_parent()
+    assert d.resolution() == runtime.RES_ASKED
+    rec = (d.state().get("asks") or {})[d.ask_id]
+    assert rec["deadline"] == T0 + 1800        # the wait the defect sat in
+
+    def drop(alive, now):
+        return asks.drop_gone_responders(cwd=d.cwd, scope=d.scope, now=now,
+                                         alive_fn=lambda s: alive)
+
+    assert drop(None, T0 + 60) is False        # unreadable: the deadline stands
+    assert drop(True, T0 + 60) is False        # alive: the question is its
+    assert d.resolution() == runtime.RES_ASKED
+    assert drop(False, T0 + 60) is True        # exited: spent now, 1740s early
+    assert d.resolution() == runtime.RES_HUMAN
+    assert "exited before answering" in d.events("fallback")[-1]["cause"]
+
+
+def test_a_group_with_one_live_responder_keeps_the_question(tmp_path):
+    """Only a group where *every* asked session is gone is dropped: one that
+    can still answer must not lose the question to the others' exit."""
+    from claude_launcher.cflow2 import asks
+
+    d = AskDrv(tmp_path, src=ASK_WITH_TIMEOUT)
+    d.route_to_parent()
+    rec = (d.state().get("asks") or {})[d.ask_id]
+    assert rec["asked"] == [{"session": "boss", "handle": "boss"}]
+
+    ask = d.ask_id  # read before the lock: status() cannot be called inside it
+
+    def two(r):
+        # a group of two, as a mesh role's group is: one exits, one does not
+        r.state["asks"][ask]["asked"] = [
+            {"session": "boss", "handle": "boss"},
+            {"session": "deputy", "handle": "deputy"}]
+
+    runtime._mutate(d.cwd, d.scope, T0 + 10, two)
+    assert asks.drop_gone_responders(
+        cwd=d.cwd, scope=d.scope, now=T0 + 60,
+        alive_fn=lambda s: s != "boss") is False
+    assert d.resolution() == runtime.RES_ASKED
+    assert asks.drop_gone_responders(
+        cwd=d.cwd, scope=d.scope, now=T0 + 70,
+        alive_fn=lambda s: False) is True
+    assert d.resolution() == runtime.RES_HUMAN
+
+
+def test_a_person_puts_the_question_back_to_the_parent(tmp_path):
+    d = AskDrv(tmp_path, src=ASK_WITH_TIMEOUT)
+    asks = _engine()
+    rec = (d.state().get("asks") or {})[d.ask_id]
+    runtime.ask_apply_route([asks.plan_route(rec, None, parent="boss",
+                                             parent_alive=False)], **d.kw())
+    assert d.resolution() == runtime.RES_HUMAN
+
+    # the parent is back: the person sends the question to it, not in its place
+    out = d.answer(runtime.ASK_RETRY, caller=runtime.CALLER_USER, by="me",
+                   reason="boss is back", now=T0 + 10)
+    assert out["answered"]["decision"] == runtime.ASK_RETRY
+    assert d.resolution() == runtime.RES_ROUTING
+    event = d.events("ask_retried")[-1]
+    assert (event["by"], event["count"], event["reason"]) == ("me", 1, "boss is back")
+
+    # the routing pass asks it again: what it skipped before does not make it
+    # "spent" now
+    rec = (d.state().get("asks") or {})[d.ask_id]
+    assert rec["group"] == 0 and rec["skipped"] == [] and rec["deadline"] is None
+    plan = asks.plan_route(rec, None, parent="boss", parent_alive=True)
+    runtime.ask_apply_route([plan], **d.kw(T0 + 20))
+    assert d.resolution() == runtime.RES_ASKED
+    # new-task is the option this ask delegates to the parent (delegate.allow)
+    out = d.answer("new-task", caller=runtime.CALLER_PARENT, by="boss", now=T0 + 30)
+    assert [t["label"] for t in out["tasks"]] == ["b"]
+
+
+def test_retry_is_refused_where_it_does_not_apply(tmp_path):
+    d = AskDrv(tmp_path, src=ASK_WITH_TIMEOUT)
+    # still being routed / asked: the question moves on its own
+    with pytest.raises(runtime.FlowError, match="has not fallen to a person"):
+        d.answer(runtime.ASK_RETRY, caller=runtime.CALLER_USER)
+
+    # a question that never named anyone has nothing to put back
+    lonely = tmp_path / "lonely"
+    lonely.mkdir()
+    p = AskDrv(lonely, src=ASK_PERSON_ONLY)
+    assert p.resolution() == runtime.RES_HUMAN
+    with pytest.raises(runtime.FlowError, match="declares no candidate groups"):
+        p.answer(runtime.ASK_RETRY, caller=runtime.CALLER_USER)
+
+    # the parent's and the driver's doors take answers, not this control
+    for who, kwargs in (("parent", {"caller": runtime.CALLER_PARENT, "by": "boss"}),
+                        ("agent", {"caller": runtime.CALLER_AGENT})):
+        d2dir = tmp_path / f"other-{who}"
+        d2dir.mkdir()
+        d2 = AskDrv(d2dir, src=ASK_WITH_TIMEOUT)
+        rec = (d2.state().get("asks") or {})[d2.ask_id]
+        runtime.ask_apply_route([_engine().plan_route(rec, None, parent="boss",
+                                                      parent_alive=False)], **d2.kw())
+        assert d2.resolution() == runtime.RES_HUMAN
+        # the driver never gets this far -- it cannot answer a person's ask at
+        # all -- and the parent is refused the control itself
+        with pytest.raises(runtime.FlowError,
+                           match="person's control|is not yours to answer"):
+            d2.answer(runtime.ASK_RETRY, caller=kwargs["caller"], by=kwargs.get("by"))
+
+
+def test_an_ask_that_declares_retry_keeps_that_name(tmp_path):
+    """improv-worker-v2's pr-or-local ask answers ``retry`` already: the
+    person's control never takes a name the ask uses for an option, or the
+    option would be refused as a control."""
+    src = ASK.replace(
+        "        new-task: {description: new task, outcome: ok}",
+        "        new-task: {description: new task, outcome: ok}\n"
+        "        retry: {description: try it again, outcome: ok}")
+    d = AskDrv(tmp_path, src=src)
+    assert runtime.status(**d.kw())["asks"][0]["retry"] is False
+    out = d.answer("retry", caller=runtime.CALLER_USER)
+    assert out["answered"]["decision"] == "retry"
+    assert not d.events("ask_retried")
+
+
+def test_the_person_is_told_they_can_put_the_question_back(tmp_path):
+    d = AskDrv(tmp_path, src=ASK_WITH_TIMEOUT)
+    rec = (d.state().get("asks") or {})[d.ask_id]
+    runtime.ask_apply_route([_engine().plan_route(rec, None, parent="boss",
+                                                  parent_alive=False)], **d.kw())
+    how = runtime._ask_how(d.ask_id, (d.state().get("asks") or {})[d.ask_id])
+    assert "--option retry" in how and "parent" in how
+    # the payload the web UI renders the card from carries the same fact, so a
+    # person who answers in the dashboard finds the button (claunch-m5frn)
+    assert runtime.status(**d.kw())["asks"][0]["retry"] is True
+
+    lonely = tmp_path / "lonely"
+    lonely.mkdir()
+    p = AskDrv(lonely, src=ASK_PERSON_ONLY)
+    how = runtime._ask_how(p.ask_id, (p.state().get("asks") or {})[p.ask_id])
+    assert "--option retry" not in how
+    assert runtime.status(**p.kw())["asks"][0]["retry"] is False
+
+
+def test_the_daemon_reads_who_can_still_answer():
+    """The clock's reading, on the states that matter: a held session can be
+    woken and answer, an exited one cannot, and an unreadable roster says
+    nothing."""
+    from claude_launcher.daemon import cflow2_clock
+
+    class Boom(Exception):
+        pass
+
+    class Roster:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def get(self, name):
+            row = self.rows.get(name)
+            if row is Boom:
+                raise Boom(name)
+            if row is None:
+                raise KeyError(name)
+            return row
+
+    class S:
+        def __init__(self, exited=False, held_at=None):
+            self.exited, self.held_at = exited, held_at
+
+    clock = cflow2_clock.Cflow2Clock.__new__(cflow2_clock.Cflow2Clock)
+    clock.manager = Roster({"up": S(), "held": S(True, 1.0), "gone": S(True, None),
+                            "broken": Boom})
+    assert clock._ask_responder_alive("up") is True
+    assert clock._ask_responder_alive("held") is True
+    assert clock._ask_responder_alive("gone") is False
+    assert clock._ask_responder_alive("absent") is False
+    assert clock._ask_responder_alive("broken") is None
+    assert clock._ask_responder_alive("") is None

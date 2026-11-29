@@ -60653,8 +60653,15 @@ function renderCflow2Into(box, data, ui, force = false) {
     const opts = (a.options || []).length ? a.options
       : [{ name: "approve", description: "enter the task" },
          { name: "decline", description: "the task finishes declined" }];
+    // A question that fell to a person names candidates that could not answer
+    // (a parent session that exited): the person may answer it, or put it back
+    // to those candidates once they are available again (claunch-m5frn). The
+    // control is not an option of the ask -- `retry` says so in the payload.
+    const shown = a.retry ? [...opts, { name: "retry", description:
+      "put the question back to its candidates (e.g. a parent session that is available again)" }]
+      : opts;
     const key = `${host}:ask:${a.instance}`;
-    const presses = opts.map((o) => {
+    const presses = shown.map((o) => {
       const cls = o.name === "reframe" && q ? "cf2-reframe" : o.name === "decline" ? "" : "approve";
       const b = el("button", "wf-btn sm " + cls);
       b.dataset.value = o.name;
@@ -60676,14 +60683,17 @@ function renderCflow2Into(box, data, ui, force = false) {
     }
     for (const b of presses) {
       b.addEventListener("click", async () => {
-        const picked = opts.find((o) => o.name === b.dataset.value);
+        const picked = shown.find((o) => o.name === b.dataset.value);
         const held = cf2AnswerHeld(b.dataset.value, !!q, reason.value, a.label || a.node, picked);
         if (held) {
           alert(held);
           reason.focus();
           return;
         }
-        if (!confirm(`Answer '${b.dataset.value}' to ${a.label || a.node}?`)) return;
+        const what = b.dataset.value === "retry"
+          ? `Put the question of ${a.label || a.node} back to its candidates?`
+          : `Answer '${b.dataset.value}' to ${a.label || a.node}?`;
+        if (!confirm(what)) return;
         b.disabled = true;
         delete cf2Drafts[key];
         await post("/api/cflow2/approve",

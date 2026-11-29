@@ -490,6 +490,27 @@ def _asks_one(cand: Any) -> bool:
     return str(cand.role).lower() in SINGLE_RESPONDER_ROLES
 
 
+#: ``(session) -> True|False|None`` -- whether a session can still answer an
+#: ask. ``True``: running, waiting or held (a delivery wakes a held session).
+#: ``False``: the daemon holds no such session, or it exited with no hold --
+#: nothing there can answer. ``None``: it could not be told, and this pass then
+#: says nothing about it. Only the daemon holds the sessions, so only the
+#: daemon passes one; a caller without it behaves exactly as before
+#: (claunch-m5frn).
+AliveFn = Callable[[str], Optional[bool]]
+
+
+def _alive(alive_fn: Optional[AliveFn], session: str) -> Optional[bool]:
+    """``alive_fn``'s answer for one session; anything unclear is ``None``."""
+    name = str(session or "").strip()
+    if alive_fn is None or not name:
+        return None
+    try:
+        return alive_fn(name)
+    except Exception:  # noqa: BLE001 - a roster read that fails decides nothing
+        return None
+
+
 def _is_parent(cand: Dict[str, Any]) -> bool:
     """A ``{role: parent}`` candidate: the driver's own parent session
     (``runtime.driver_parent_of``), not a mesh role (claunch-vjp4y.2).
@@ -501,14 +522,21 @@ def _is_parent(cand: Dict[str, Any]) -> bool:
     return str(cand.get("role") or "").strip().lower() == runtime.PARENT_ROLE
 
 
-def plan_route(rec: Dict[str, Any], pool: Any, *, parent: str = "") -> Dict[str, Any]:
+def plan_route(rec: Dict[str, Any], pool: Any, *, parent: str = "",
+               parent_alive: Optional[bool] = None) -> Dict[str, Any]:
     """Which group of ``rec`` answers, read off one roster (``pool``).
 
     ``parent`` is the driving session's parent (``runtime.driver_parent_of``),
     which is what a ``{role: parent}`` candidate names (claunch-vjp4y.2). That
     group is resolved against the session hierarchy, never the roster, and is
     asked directly (:func:`route`): its answer comes back with ``flow_answer``
-    like any responder's."""
+    like any responder's.
+
+    ``parent_alive`` is what the caller knows about that session
+    (:func:`_alive`): ``False`` skips the group now instead of asking a
+    session that cannot answer and waiting out its deadline, ``True`` or
+    ``None`` ask it as before. The roster says nothing about a parent, so only
+    the caller -- the daemon, which holds the sessions -- can tell."""
     from ..cflow import model as v1
 
     cands = rec.get("from") or []
@@ -523,6 +551,15 @@ def plan_route(rec: Dict[str, Any], pool: Any, *, parent: str = "") -> Dict[str,
     while group < len(cands):
         c = cands[group]
         if _is_parent(c):
+            if parent and parent_alive is False:
+                plan["skipped"].append({
+                    "group": group,
+                    "candidate": f"{runtime.PARENT_ROLE} (driver's parent)",
+                    "reason": f"the parent session {parent!r} has exited -- nothing there to "
+                              f"ask (a person may put the question back with 'retry' once it "
+                              f"is back)"})
+                group += 1
+                continue
             if parent:
                 plan["asked"] = [{"session": parent, "handle": parent}]
                 # Not ``single``: that flag also decides how the group moves
@@ -672,10 +709,15 @@ def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
           now: Optional[float] = None, pool_fn: Optional[PoolFn] = None,
           deliver_fn: Optional[DeliverFn] = None,
           nudge_fn: Optional[NudgeFn] = None,
-          invite_fn: Optional[InviteFn] = None) -> List[Dict[str, Any]]:
+          invite_fn: Optional[InviteFn] = None,
+          alive_fn: Optional[AliveFn] = None) -> List[Dict[str, Any]]:
     """Route every ask waiting for its next group, and invite the sessions it
     asked into the ask's thread when it declares one (``ask.invite``).
-    Returns the routed plans."""
+    Returns the routed plans.
+
+    ``alive_fn`` (:data:`AliveFn`) is the daemon's reading of the sessions: a
+    parent group whose session can no longer answer is skipped now instead of
+    being asked into a deadline (claunch-m5frn)."""
     st = RunStore(cwd, scope)
     if not st.exists():
         return []
@@ -691,7 +733,8 @@ def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
     parent = runtime.driver_parent_of(snap.state)
     mesh = str(todo[0].get("mesh") or "") or runtime.mesh_of(snap.state)
     pool = (pool_fn or default_pool)(session=session, mesh=mesh, cwd=str(st.cwd))
-    plans = [plan_route(rec, pool, parent=parent) for rec in todo]
+    parent_alive = _alive(alive_fn, parent)
+    plans = [plan_route(rec, pool, parent=parent, parent_alive=parent_alive) for rec in todo]
     routed = runtime.ask_apply_route(plans, cwd=cwd, scope=scope, now=now)
     deliver = deliver_fn or default_deliver
     failures = []
@@ -728,18 +771,70 @@ def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
     return routed
 
 
+def drop_gone_responders(*, cwd: Optional[str] = None, scope: Optional[str] = None,
+                         now: Optional[float] = None,
+                         alive_fn: Optional[AliveFn] = None) -> bool:
+    """Escalate every asked group whose sessions can no longer answer.
+
+    An ask waits on its responders until ``deadline`` and only then tries the
+    next group (``runtime._expire_asks``). A responder that *exited* cannot
+    answer at any point before it, so the wait is the whole deadline for
+    nothing -- the case that left a run stopped for half an hour behind a
+    parent session that had died (claunch-m5frn). This is the reading
+    :func:`plan_route` makes before it asks, taken again for a group that is
+    already asked, on the daemon's pass.
+
+    Only a group where *every* asked session reads ``False`` is dropped: one
+    that can still answer keeps the question, and a session whose state could
+    not be read (``None``) is not treated as gone. Returns whether anything
+    moved (the caller routes next)."""
+    if alive_fn is None:
+        return False
+    st = RunStore(cwd, scope)
+    if not st.exists():
+        return False
+    moved = False
+
+    def op(r: runtime.Run) -> None:
+        nonlocal moved
+        if r.status not in runtime.LIVE_STATUSES or store_mod.recovery_held(r.state):
+            return
+        for rec in list((r.state.get("asks") or {}).values()):
+            if rec.get("status") != "open" or rec.get("resolution") != runtime.RES_ASKED:
+                continue
+            asked = [e for e in rec.get("asked") or [] if e.get("session")]
+            if not asked:
+                continue
+            states = [_alive(alive_fn, str(e.get("session"))) for e in asked]
+            if any(s is not False for s in states):
+                continue
+            who = ", ".join(str(e.get("session")) for e in asked)
+            runtime._ask_escalate(
+                r, rec, f"{who} exited before answering; nothing there to wait for")
+            moved = True
+
+    runtime._mutate(cwd, scope, now, op)
+    return moved
+
+
 def tick(*, cwd: Optional[str] = None, scope: Optional[str] = None,
          now: Optional[float] = None, pool_fn: Optional[PoolFn] = None,
-         deliver_fn: Optional[DeliverFn] = None) -> List[str]:
+         deliver_fn: Optional[DeliverFn] = None,
+         alive_fn: Optional[AliveFn] = None) -> List[str]:
     """Expire asks past their deadline and route the ones that need a group.
 
     Returns notices for the run's own session: asks that fell to a person or
-    to the driver since the last look (each said once)."""
+    to the driver since the last look (each said once). ``alive_fn`` makes a
+    group whose responders have all exited move on now rather than at its
+    deadline, and keeps such a session from being asked at all
+    (claunch-m5frn)."""
     st = RunStore(cwd, scope)
     if not st.exists():
         return []
     runtime.status(cwd=cwd, scope=scope, now=now, tick=True)  # applies ask timeouts
-    route(cwd=cwd, scope=scope, now=now, pool_fn=pool_fn, deliver_fn=deliver_fn)
+    drop_gone_responders(cwd=cwd, scope=scope, now=now, alive_fn=alive_fn)
+    route(cwd=cwd, scope=scope, now=now, pool_fn=pool_fn, deliver_fn=deliver_fn,
+          alive_fn=alive_fn)
     return _fell_notices(cwd, scope, now)
 
 
@@ -928,10 +1023,16 @@ def human_approve(node: Optional[str] = None, *, decision: Optional[str] = None,
             pass
     if answered.get("ask"):
         _index_drop(answered["ask"])
+    # A retry is not an answer: the question is back with its candidates and
+    # the run has not moved on it, so the driver is told that instead
+    # (claunch-m5frn).
+    what = ("put an ask of your run back to its candidates"
+            if str(answered.get("decision") or "").casefold() == runtime.ASK_RETRY
+            else f"answered an ask of your run ({answered.get('decision')})")
     try:
         payload["nudged"] = (nudge_fn or default_nudge)(
-            driver or _session_of(st.scope), "[cflow2] a person answered an ask of your run "
-            f"({answered.get('decision')}). Call flow_status and continue.", str(st.cwd)) or None
+            driver or _session_of(st.scope),
+            f"[cflow2] a person {what}. Call flow_status and continue.", str(st.cwd)) or None
     except Exception:  # noqa: BLE001
         payload["nudged"] = None
     return payload
