@@ -454,19 +454,11 @@ DAEMON_DEFAULTS = {
     # config is read at daemon start.
     "background_render_budget_kib": 256,
     "restore": True,
-    # Seconds a cflow responder lookup may reuse its reading of the mesh
-    # roster (cflow/responders.py, claunch-9ou8p). The lookup runs once per
-    # open gate and once per role group; each run was a daemon round trip
-    # over the whole roster. The reading only ever feeds a decision that is
-    # frozen into the run at ask time, so an old one changes nothing a fresh
-    # one would have. 0 turns the cache off.
-    #
-    # One field inside it does move: each member's ``reachability`` (the
-    # session's live status). A reading taken just before a session exits can
-    # still list it as answerable for the rest of the TTL; the delivery to it
-    # then fails and the ask falls to the next candidate group, which is what
-    # a daemon whose own state lags produces anyway.
-    "responder_cache_ttl": 2.0,
+    # A cflow responder lookup's roster cache (cflow/responders.py,
+    # claunch-9ou8p) is NOT here: it is ``responders.ROSTER_CACHE_TTL``, a
+    # module constant. Nothing a person can see changes with that number, so a
+    # Settings card could not explain it, and this repo's rule is that a
+    # setting missing from Settings does not exist (parent decision, 2026-11-30).
     # Seconds of event-loop lateness at or above which the daemon writes a
     # "event loop stalled" line to daemon.log (daemon/loop_lag.py,
     # claunch-9gm02). 0 turns it off. Read when the daemon starts.

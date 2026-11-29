@@ -163,7 +163,15 @@ def test_the_pool_leaves_the_asking_session_out_of_members(home, monkeypatch):
     assert "me" not in pool.members
 
 
-def test_the_ttl_is_a_setting(home):
-    """How often the lookup runs is the fleet's property, not this module's."""
-    assert store.DAEMON_DEFAULTS["responder_cache_ttl"] == 2.0
-    assert responders._cache_ttl() == 2.0
+def test_the_ttl_is_a_module_constant_not_a_setting(home):
+    """It is a constant on purpose (claunch-9ou8p rework, parent decision).
+
+    Nothing a person can see changes with this number, so there is no Settings
+    card that could explain it -- and a ``daemon.`` key with no card is a
+    setting this repo does not allow. Pinned both ways: the constant exists,
+    and no daemon config key by that name came back.
+    """
+    assert responders.ROSTER_CACHE_TTL == 2.0
+    assert responders._cache_ttl() == responders.ROSTER_CACHE_TTL
+    assert "responder_cache_ttl" not in store.DAEMON_DEFAULTS
+    assert "responder_cache_ttl" not in store.daemon_config()

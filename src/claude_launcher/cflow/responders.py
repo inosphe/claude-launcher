@@ -94,31 +94,28 @@ log = logging.getLogger(__name__)
 #: become unoperable because it went quiet.
 CALL_TIMEOUT = 5.0
 
+#: Seconds a roster reading is reused; 0 turns the cache off.
+#:
+#: A constant, not a ``daemon.`` setting, on purpose (claunch-9ou8p rework,
+#: parent decision): nothing a person can be shown changes with this number --
+#: a reading changes only whether two asks inside the same couple of seconds
+#: share one daemon round trip, and no surface displays that. A setting the web
+#: cannot explain is worse than no setting, and the repo's rule is that a
+#: setting missing from Settings does not exist. Tune it here and restart.
+ROSTER_CACHE_TTL = 2.0
+
 #: Readings of the roster kept between calls, keyed by session (claunch-9ou8p).
 #: :func:`pool` is called once per open gate and once per group that names a
 #: role, and each call is a daemon round trip; with a hundred gates open the
 #: same reading was taken a hundred times. Every use is a read-only decision
 #: that is frozen into the run at ask time, so a reading this many seconds old
-#: changes nothing a fresher one would have -- which is why the value is a
-#: setting (``daemon.responder_cache_ttl``) rather than a constant here.
+#: changes nothing a fresher one would have.
 _ROSTER_CACHE: Dict[str, Tuple[float, dict]] = {}
 
 
 def _cache_ttl() -> float:
-    """Seconds a roster reading is reused; 0 turns the cache off.
-
-    A setting rather than a constant because how often :func:`pool` runs is a
-    property of the fleet's workflow mix, not of this module. A configuration
-    that cannot be read is no cache at all: reusing a reading on the strength
-    of a failed lookup would outlive the reason it was chosen.
-    """
-    try:
-        from .. import store
-
-        value = store.daemon_config().get("responder_cache_ttl")
-        return max(0.0, float(value or 0.0))
-    except Exception:  # noqa: BLE001 -- no config is no cache, not a crash
-        return 0.0
+    """Seconds a roster reading is reused. See :data:`ROSTER_CACHE_TTL`."""
+    return ROSTER_CACHE_TTL
 
 
 def forget_roster_cache() -> None:
