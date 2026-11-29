@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import os
+
 import pytest
 
-from claude_launcher import test_window
+from claude_launcher import test_window, window_enforce
 
 
 @pytest.fixture(autouse=True)
@@ -204,6 +206,85 @@ def test_the_direct_child_is_told_to_report_into_the_grant():
     env = grant.child_env({})
     assert env[test_window.WINDOW_REPORT_ENV] == "1"
     assert env[test_window.WINDOW_GRANT_ENV] == "g-9"
+
+
+def test_the_child_env_keeps_the_runner_guard_when_the_caller_replaces_pythonpath(
+    tmp_path,
+):
+    """A caller's own ``PYTHONPATH`` must not cost the child its pytest guard.
+
+    ``PYTHONPATH=<worktree>/src`` is how a worker tests a worktree's code. The
+    session environment carries ``PYTEST_PLUGINS=claunch_window_guard`` and a
+    ``PYTHONPATH`` ending in the guard's directory; replacing the path alone
+    left the plugin named but unimportable and the child pytest ended at start
+    (s7458-d, 2026-11-27). The caller's path stays first, so the worktree's
+    code still wins.
+    """
+    grant = test_window.WindowGrant("targeted", "g-9", 2, "daemon", 0.0, "s1")
+    worktree_src = str(tmp_path / "src")
+    env = grant.child_env(
+        {
+            "PYTHONPATH": worktree_src,
+            "PYTEST_PLUGINS": "claunch_window_guard,uds_plugin",
+            "NODE_OPTIONS": "",
+        }
+    )
+    parts = env["PYTHONPATH"].split(os.pathsep)
+    assert parts[0] == worktree_src
+    assert str(window_enforce.INJECT_DIR) in parts
+    assert env["PYTEST_PLUGINS"].split(",") == [
+        "claunch_window_guard",
+        "uds_plugin",
+    ]
+    assert window_enforce.require_option() in env["NODE_OPTIONS"]
+
+
+def test_a_child_env_carries_the_guard_outside_a_managed_session(monkeypatch):
+    """``window run`` is claunch's own wrapper: its child carries the guard
+    whether or not the caller stands in a managed session.
+
+    That is the wider of the two repairs. A narrow one -- restore only when
+    ``PYTEST_PLUGINS`` still names the guard and ``PYTHONPATH`` lost its
+    directory -- would change nothing outside a session, but a caller that
+    dropped the name outright would run an unguarded pytest, which is what
+    the guard exists to refuse. The measured cost of the wider rule: an
+    operator's own ``claunch window run pytest`` child gets the two
+    variables too, and the grant it just took covers them.
+    """
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    grant = test_window.WindowGrant("targeted", "g-4", 1, "daemon", 0.0, None)
+    env = grant.child_env({})
+    assert window_enforce.GUARD_MODULE in env["PYTEST_PLUGINS"].split(",")
+    assert str(window_enforce.INJECT_DIR) in env["PYTHONPATH"].split(os.pathsep)
+
+
+def test_the_deferred_runner_starts_with_the_guard_too(monkeypatch, tmp_path):
+    """``--defer-aware`` runs the caller's command from a second process.
+
+    Its environment is built from ``os.environ`` (``_start_runner``), so the
+    same replaced ``PYTHONPATH`` that cost the direct child its guard would
+    cost the runner's pytest the same import (s7458-d).
+    """
+    seen = {}
+
+    class _Proc:
+        pid = 1234
+
+    def fake_popen(argv, **kwargs):
+        seen["env"] = kwargs.get("env")
+        return _Proc()
+
+    monkeypatch.setattr(test_window.subprocess, "Popen", fake_popen)
+    worktree_src = str(tmp_path / "src")
+    monkeypatch.setenv("PYTHONPATH", worktree_src)
+    monkeypatch.setenv("PYTEST_PLUGINS", "claunch_window_guard")
+    grant = test_window.WindowGrant("targeted", "g-3", 1, "daemon", 0.0, "s1")
+    test_window._start_runner(grant, ["true"], tmp_path)
+
+    parts = seen["env"]["PYTHONPATH"].split(os.pathsep)
+    assert parts[0] == worktree_src
+    assert str(window_enforce.INJECT_DIR) in parts
+    assert seen["env"][test_window.WINDOW_DEFER_RUNNER_ENV]
 
 
 def test_a_result_is_reported_only_for_a_daemon_grant(monkeypatch):
