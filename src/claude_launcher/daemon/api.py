@@ -1050,6 +1050,7 @@ def build_app(
             note()
 
     _mcp = mcp_endpoint.install(app, session_source=_mcp_session_source,
+                                restoring=lambda: getattr(manager, "restoring", False),
                                 on_initialized=_mcp_initialized)
     manager.exit_hooks.append(lambda s: _mcp.forget_session(s.sdef.name))
     from . import retrospection_api
