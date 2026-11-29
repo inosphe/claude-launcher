@@ -37,8 +37,23 @@ provider change reaches an exited row as fast as a live one. ``tps`` (:mod:`mete
 snapshot, with no per-row file read, and its ``idle`` answer moves with the
 clock.
 
-The card's commit chips (``rail_commits``) are kept apart from the row, in
-the session's own directory (``rail-commits.json`` beside ``meta.json``), so
+The row itself is kept on disk too, in the session's directory
+(``exited-row.json`` beside ``meta.json``), so the first list after a daemon
+restart answers an exited row from a stat check and a small JSON read instead
+of reading its transcript again: on this machine the first build after a
+restart read 2,740 ended sessions' transcripts (claunch-67mtx). The file
+holds the readings, the stamps the memory copy is checked against, and the
+``skipped`` set it was built with, so a caller that wants a reading the cached
+row dropped reads the row again. Its format version is stored with it
+(:data:`ROW_VERSION`): a release that changes what is kept bumps the version
+and every cache the older code wrote is discarded on its first read. A record
+that does not match (another exit, another profile or directory, any stamp
+changed, an older version) is read again and rewritten. Removing or archiving
+a session removes its directory, so the file goes with the record it
+describes -- nothing here has to clean it up.
+
+The card's commit chips (``rail_commits``) are kept the same way, in the
+session's own directory (``rail-commits.json`` beside ``meta.json``), so
 they outlive a daemon restart and the session's worktree (claunch-ork3b).
 They are read once per exit and then only brought up to date
 (:func:`session_commits.kept_rail`): a record whose commits are all merged
@@ -88,6 +103,16 @@ FILL_WINDOW = 5.0
 
 #: The name of the file a session's kept chips live in, in its directory.
 RAIL_FILE = "rail-commits.json"
+
+#: The name of the file an exited session's kept readings live in, in its
+#: directory (beside ``meta.json`` and ``rail-commits.json``).
+ROW_FILE = "exited-row.json"
+
+#: The format version stored in :data:`ROW_FILE`. Bump it when what is kept
+#: or how it is read changes: every cache an older release wrote then fails
+#: the version check on its first read and is discarded, so a deploy does not
+#: have to find and delete them.
+ROW_VERSION = 1
 
 _now = time.monotonic
 
@@ -228,6 +253,70 @@ def _save_rail(name: str, record: dict) -> None:
         pass
 
 
+def _row_path(name: str) -> Path:
+    return paths.session_dir(name) / ROW_FILE
+
+
+def _thaw(value: Any) -> Any:
+    """JSON turns the stamp tuples into lists; compare them as tuples."""
+    if isinstance(value, list):
+        return tuple(_thaw(item) for item in value)
+    return value
+
+
+def _load_row(name: str) -> Optional[dict]:
+    """The row kept for ``name``, or None when there is none this release
+    can read (no file, unreadable, another :data:`ROW_VERSION`)."""
+    try:
+        record = json.loads(_row_path(name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("v") != ROW_VERSION:
+        return None
+    return record
+
+
+def _save_row(name: str, record: dict) -> None:
+    path = _row_path(name)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with atomic.scratch(path) as tmp:
+            tmp.write_text(json.dumps(record), encoding="utf-8")
+            atomic.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _kept_from_disk(session: Any, name: str, ident: Tuple, skip: frozenset,
+                    transcript: Optional[Path], watch: List[Path],
+                    before: Tuple) -> Optional[_Row]:
+    """The row kept on disk for ``name``, when it still answers this caller.
+
+    Answers None when there is no readable cache, when it was kept for another
+    record (``ident``), when it was built without a reading this caller wants
+    (``skip``), or when any stamp changed -- the same tuple :func:`_fresh`
+    compares, plus the ``work_cwd`` existence recorded with the row. The
+    caller then reads the row and rewrites the file.
+    """
+    if not name:
+        return None
+    record = _load_row(name)
+    if record is None:
+        return None
+    kept_skip = frozenset(record.get("skipped") or ())
+    if kept_skip - skip or _thaw(record.get("ident")) != ident:
+        return None
+    work_cwd = record.get("work_cwd")
+    stamps = before[:2] + (os.path.isdir(work_cwd) if work_cwd else None,)
+    if stamps != _thaw(record.get("stamps")):
+        return None
+    return _Row(
+        ident=ident, transcript=transcript, watch=watch, work_cwd=work_cwd,
+        stamps=stamps, tool_times=record.get("tool_times"),
+        reading=record.get("reading"), fields=record.get("fields") or {},
+        skipped=kept_skip, due=_due())
+
+
 def _attach_rail(session: Any, info: dict, cwd: str) -> None:
     """Hang the kept commit chips on ``info``: the commits come off the
     worktree the session moved into, else ``cwd``, as the live path reads
@@ -324,6 +413,17 @@ def attach(session: Any, spend: tokenusage.Budget, cwd: str,
         watch.append(transcript.parent / transcript.stem / "subagents")
     watch.extend(session_prs.sources(cwd, name))
     before = _stamps(transcript, watch, None)
+    # The row this daemon read before a restart, if its stamps still hold:
+    # the first list after a restart then costs a stat check and a small
+    # read per row instead of its transcript (claunch-67mtx).
+    cached = _kept_from_disk(session, name, ident, skip, transcript, watch,
+                             before)
+    if cached is not None:
+        with _lock:
+            if len(_rows) >= MAX_ROWS:
+                _rows.clear()
+            _rows[name] = cached
+        return _answer(session, cached, cwd)
     want_reading = "context" not in skip
     if want_reading:
         info = ctxsize.attach(session)
@@ -360,4 +460,15 @@ def attach(session: Any, spend: tokenusage.Budget, cwd: str,
         if len(_rows) >= MAX_ROWS:
             _rows.clear()
         _rows[name] = kept
+    if name:
+        _save_row(name, {
+            "v": ROW_VERSION,
+            "ident": ident,
+            "stamps": stamps,
+            "work_cwd": work_cwd,
+            "tool_times": kept.tool_times,
+            "reading": kept.reading,
+            "fields": kept.fields,
+            "skipped": sorted(skip),
+        })
     return info

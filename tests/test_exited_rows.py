@@ -19,7 +19,7 @@ import pytest
 
 from claude_launcher import transcripts
 from claude_launcher.daemon import (
-    ctxsize, exited_rows, session_prs, tokenusage, work_checkout,
+    ctxsize, exited_rows, paths, session_prs, tokenusage, work_checkout,
 )
 from claude_launcher.daemon.harness import SessionDef
 
@@ -187,6 +187,111 @@ def test_a_skipped_row_still_answers_everything_the_list_draws(home, tmp_path):
         row.pop("context", None)
         row.pop(tokenusage.INFO_KEY, None)
     assert thin == kept
+
+
+def _restart():
+    """An empty daemon: nothing in the row table, nothing in the parsers."""
+    exited_rows.forget()
+    ctxsize.forget()
+
+
+def test_a_restarted_daemon_answers_an_exited_row_from_its_file(
+        home, tmp_path, monkeypatch):
+    """The row is kept in the session's directory, so the first list after a
+    restart answers from a stat check and a small read instead of reading the
+    transcript again (claunch-67mtx)."""
+    now = time.time()
+    session, _ = _session(tmp_path, _turn("m1", now - 30, read=42_000, out=300, tools=2))
+    cwd = session.sdef.cwd
+    live = _live(session, cwd)
+    assert _kept(session, cwd) == live
+    row_file = exited_rows._row_path(session.sdef.name)
+    assert row_file.is_file()
+    _restart()
+    reads = _count_reads(monkeypatch)
+    assert _kept(session, cwd) == live
+    assert reads == []           # no reader ran: the file answered the row
+
+
+def test_the_row_file_lives_in_the_session_directory(home, tmp_path):
+    """Removing or archiving a session removes its directory
+    (``manager.clear`` and ``_take_session_dir``), so the cache goes with the
+    record it describes and nothing here has to delete it."""
+    now = time.time()
+    session, _ = _session(tmp_path, _turn("m1", now - 30, read=1_000, out=5))
+    _kept(session, session.sdef.cwd)
+    row_file = exited_rows._row_path(session.sdef.name)
+    assert row_file.parent == paths.session_dir(session.sdef.name)
+    assert row_file.name == exited_rows.ROW_FILE
+
+
+def test_a_changed_transcript_rewrites_the_row_file(home, tmp_path):
+    now = time.time()
+    session, path = _session(tmp_path, _turn("m1", now - 30, read=42_000, out=300))
+    cwd = session.sdef.cwd
+    _kept(session, cwd)
+    row_file = exited_rows._row_path(session.sdef.name)
+    before = json.loads(row_file.read_text(encoding="utf-8"))
+    assert before["fields"][tokenusage.INFO_KEY]["output"] == 300
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(_turn("m2", now - 10, read=1_000, out=7) + "\n")
+    _restart()
+    row = _kept(session, cwd)
+    assert row[tokenusage.INFO_KEY]["output"] == 307
+    after = json.loads(row_file.read_text(encoding="utf-8"))
+    assert after["fields"][tokenusage.INFO_KEY]["output"] == 307
+    assert after["stamps"] != before["stamps"]
+
+
+def test_a_row_file_from_another_version_is_read_again(home, tmp_path, monkeypatch):
+    """A release that changes what is kept bumps ``ROW_VERSION``; every cache
+    the older code wrote fails the check and is rewritten."""
+    now = time.time()
+    session, _ = _session(tmp_path, _turn("m1", now - 30, read=42_000, out=300))
+    cwd = session.sdef.cwd
+    _kept(session, cwd)
+    row_file = exited_rows._row_path(session.sdef.name)
+    record = json.loads(row_file.read_text(encoding="utf-8"))
+    record["v"] = exited_rows.ROW_VERSION + 1
+    row_file.write_text(json.dumps(record), encoding="utf-8")
+    _restart()
+    reads = _count_reads(monkeypatch)
+    row = _kept(session, cwd)
+    assert reads                          # the stale cache was not served
+    assert row["context"]["tokens"] > 0
+    assert json.loads(row_file.read_text(encoding="utf-8"))["v"] == exited_rows.ROW_VERSION
+
+
+def test_an_unreadable_row_file_is_read_again(home, tmp_path, monkeypatch):
+    now = time.time()
+    session, _ = _session(tmp_path, _turn("m1", now - 30, read=42_000, out=300))
+    cwd = session.sdef.cwd
+    _kept(session, cwd)
+    row_file = exited_rows._row_path(session.sdef.name)
+    row_file.write_text("{not json", encoding="utf-8")
+    _restart()
+    reads = _count_reads(monkeypatch)
+    assert _kept(session, cwd)[tokenusage.INFO_KEY]["output"] == 300
+    assert reads
+    assert json.loads(row_file.read_text(encoding="utf-8"))["v"] == exited_rows.ROW_VERSION
+
+
+def test_a_row_file_built_without_a_reading_is_not_served_to_a_caller_that_wants_it(
+        home, tmp_path):
+    """The ``skipped`` set is kept with the row, so a caller that wants a
+    reading the cache was built without reads the row again."""
+    now = time.time()
+    session, _ = _session(tmp_path, _turn("m1", now - 30, read=42_000, out=300))
+    cwd = session.sdef.cwd
+    thin = {"context", tokenusage.INFO_KEY}
+    assert tokenusage.INFO_KEY not in _kept(session, cwd, skip=thin)
+    row_file = exited_rows._row_path(session.sdef.name)
+    assert sorted(json.loads(row_file.read_text(encoding="utf-8"))["skipped"]) == sorted(thin)
+    _restart()
+    full = _kept(session, cwd)
+    assert full[tokenusage.INFO_KEY]["output"] == 300
+    assert full["context"]["tokens"] > 0
+    assert json.loads(row_file.read_text(encoding="utf-8"))["skipped"] == []
 
 
 def test_later_polls_do_not_run_the_readers_until_a_file_changes(home, tmp_path, monkeypatch):
