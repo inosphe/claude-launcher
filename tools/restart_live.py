@@ -21,6 +21,12 @@ proves it pointless, and taken on every other::
     3  the checkout is dirty          -> restart, and say the checklist
                                          will stay red until it is clean
 
+2 is re-read for up to :data:`DEPLOY_RETRY_LIMIT` seconds before it is
+believed, and again after the restart command returns, because a daemon that
+is starting or stopping has no ``daemon.json`` for a moment
+(claunch-jb6dj). The table's meaning is unchanged; only the moment the answer
+is read moves.
+
 3 is taken, not skipped, because of a deadlock measured on 2026-09-11 18:03:
 ``deploy_check`` folds the dirt the daemon *booted* with into its answer, so a
 daemon that loaded edited files keeps answering 3 after those files are
@@ -67,10 +73,13 @@ README, "Who may restart or stop the daemon").
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -174,12 +183,77 @@ SWEEP_WAIT_LIMIT = 1500
 SWEEP_IDLE, SWEEP_BUSY, SWEEP_UNKNOWN = 0, 1, 2
 
 
-def running_sweep_jobs(repo: Path, run=subprocess.run) -> Optional[list]:
-    """Ids of this repository's delayed-sweep jobs in status ``running``.
+#: How long a ``CANNOT_TELL`` answer is re-read before it is believed
+#: (claunch-jb6dj). The old daemon removes ``daemon.json`` on its way out and
+#: the new one writes it after it boots, so a read in that window answers
+#: "no daemon.json ... nothing is serving". Observed after the restarts in
+#: r178, r179 and r187, where re-reading by hand 6-20 s later gave the new
+#: daemon's pid and tip. 30 s covers that window with room to spare; the
+#: value is a wall clock, and a machine slower than this still ends at
+#: ``CANNOT_TELL``, which is what the caller saw before.
+DEPLOY_RETRY_LIMIT = 30.0
+#: How often the answer is re-read inside :data:`DEPLOY_RETRY_LIMIT`.
+DEPLOY_RETRY_INTERVAL = 2.0
+
+
+def settle_verdict(check, *, limit: float = DEPLOY_RETRY_LIMIT,
+                   interval: float = DEPLOY_RETRY_INTERVAL,
+                   sleep=time.sleep, monotonic=time.monotonic):
+    """``(verdict, message)`` from ``check``, re-read while it says
+    ``CANNOT_TELL``. ``message`` is what the last call printed, captured so
+    the intermediate answers do not each write a line.
+
+    The retry changes when the answer is read, not what it means: an answer
+    other than ``CANNOT_TELL`` is returned at once, and one that never
+    settles is returned after ``limit`` seconds exactly as before.
+    """
+    def once():
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            verdict = check()
+        return verdict, (out.getvalue() if verdict == deploy_check.SERVING
+                         else err.getvalue())
+
+    verdict, message = once()
+    if verdict != deploy_check.CANNOT_TELL:
+        return verdict, message
+    deadline = monotonic() + limit
+    while monotonic() < deadline:
+        sleep(interval)
+        verdict, message = once()
+        if verdict != deploy_check.CANNOT_TELL:
+            break
+    return verdict, message
+
+
+def _emit(verdict: int, message: str) -> None:
+    """Print a settled ``deploy_check`` message on the stream its verdict
+    belongs on (``deploy_check._say``'s rule: SERVING is stdout, the rest
+    stderr)."""
+    if message:
+        (sys.stdout if verdict == deploy_check.SERVING else sys.stderr).write(message)
+
+
+def running_sweep_jobs(repo: Path, run=subprocess.run, *,
+                       since: Optional[float] = None,
+                       ignore=()) -> Optional[list]:
+    """Ids of this repository's delayed-sweep jobs in status ``running``
+    -- the ones a restart would interrupt.
+
     The pause job counts: a restart interrupts it as it does any other, and
     an interrupted pause job gets another attempt, which lengthens the
     pause. None when the queue cannot be read (no ``claunch``, bad output);
-    the caller then restarts as before."""
+    the caller then restarts as before.
+
+    ``since`` and ``ignore`` drop the jobs the round that is restarting made
+    itself (claunch-lrq3r). A round's ``integrate`` enqueues its batch's
+    checkpoint sweep in that same round, so an unfiltered list makes
+    ``sweep-idle`` wait out its whole limit for work it just started -- and
+    the restart then interrupts that job (attempts +1). ``since`` is the
+    branch's newest first-parent commit time: a job enqueued at ``integrate``
+    is created after it. A job that cannot be dated tags ``0.0`` and stays
+    counted, which is the pre-existing behaviour.
+    """
     exe = shutil.which("claunch")
     if exe is None:
         return None
@@ -189,8 +263,38 @@ def running_sweep_jobs(repo: Path, run=subprocess.run) -> Optional[list]:
             capture_output=True, text=True, timeout=60,
         )
         doc = json.loads(proc.stdout)
-        return [j["id"] for j in doc["jobs"] if j.get("status") == "running"]
+        skipped = set(ignore or ())
+        out = []
+        for job in doc["jobs"]:
+            if job.get("status") != "running" or job.get("id") in skipped:
+                continue
+            if since is not None:
+                try:
+                    created = float(job.get("created") or 0.0)
+                except (TypeError, ValueError):
+                    created = 0.0
+                if created >= since:
+                    continue
+            out.append(job["id"])
+        return out
     except Exception:  # noqa: BLE001 - best effort; an unreadable queue must not block
+        return None
+
+
+def own_round_start(repo: Path, branch: str = "master") -> Optional[float]:
+    """Epoch of ``branch``'s newest first-parent commit, or None.
+
+    Everything the round merged is at or before this instant, and a sweep job
+    its ``integrate`` enqueued is created after it, so ``created >= this``
+    separates the round's own jobs from an earlier round's. None when git
+    cannot answer; the caller then counts every running job, as before.
+    """
+    try:
+        out = deploy_check._git(
+            repo, "log", "-1", "--first-parent", "--format=%ct", branch
+        )
+        return float(out.strip())
+    except (LookupError, ValueError):
         return None
 
 
@@ -236,7 +340,8 @@ def _restart_command(reason: str = "", *, with_pty_host: bool = False) -> list:
 
 
 def main(argv: Optional[list] = None, *, run=subprocess.call, check=None,
-         jobs=None) -> int:
+         jobs=None, deploy=None, sleep=time.sleep,
+         monotonic=time.monotonic) -> int:
     jobs = jobs or running_sweep_jobs
     ap = argparse.ArgumentParser(
         prog="restart_live",
@@ -252,13 +357,25 @@ def main(argv: Optional[list] = None, *, run=subprocess.call, check=None,
              "one is, 2 when the queue cannot be read; restarts nothing",
     )
     ap.add_argument(
+        "--skip-own-round", action="store_true",
+        help="with --sweep-idle: do not count jobs this round enqueued itself "
+             "(created at or after the branch's newest first-parent commit)",
+    )
+    ap.add_argument(
         "--dry-run", action="store_true",
         help="say what would happen and exit 0 without restarting anything",
     )
     args = ap.parse_args(argv)
 
+    since = None
+    if args.skip_own_round:
+        since = own_round_start(args.repo, args.branch)
+        if since is None:
+            print("cannot read the branch's newest commit; every running job counts",
+                  file=sys.stderr)
+
     if args.sweep_idle:
-        running = jobs(args.repo)
+        running = jobs(args.repo, since=since)
         if running is None:
             print("cannot read the sweep queue", file=sys.stderr)
             return SWEEP_UNKNOWN
@@ -273,7 +390,14 @@ def main(argv: Optional[list] = None, *, run=subprocess.call, check=None,
         check_argv += ["--daemon-json", str(args.daemon_json)]
     if args.allow_dirty is not None:
         check_argv += ["--allow-dirty", args.allow_dirty]
-    verdict = deploy_check.main(check_argv)
+    if deploy is None:
+        def deploy():
+            return deploy_check.main(check_argv)
+    verdict, message = settle_verdict(
+        deploy, limit=0.0 if args.dry_run else DEPLOY_RETRY_LIMIT,
+        sleep=sleep, monotonic=monotonic,
+    )
+    _emit(verdict, message)
 
     if verdict == deploy_check.SERVING:
         print("no restart needed: the daemon already serves this code")
@@ -281,7 +405,7 @@ def main(argv: Optional[list] = None, *, run=subprocess.call, check=None,
     host_changed = host_code_stale(check)
     if host_changed is None:
         host_changed = host_code_changed(args.repo, args.branch, args.daemon_json)
-    sweeping = [] if args.dry_run else (jobs(args.repo) or [])
+    sweeping = [] if args.dry_run else (jobs(args.repo, since=since) or [])
     reason = restart_reason(
         verdict, _unserved(args.repo, args.branch, args.daemon_json), host_changed,
         sweeping,
@@ -299,7 +423,18 @@ def main(argv: Optional[list] = None, *, run=subprocess.call, check=None,
         print(f"cannot restart: {exc}", file=sys.stderr)
         return 1
     print(f"running: {' '.join(command[:3])} (reason above)", flush=True)
-    return int(run(command))
+    code = int(run(command))
+    if code == 0:
+        # The restart command returns when the new daemon answers. Its
+        # ``daemon.json`` can still be a moment away, so read the new
+        # daemon's verdict now rather than leaving "cannot tell" on the
+        # record for the deployed-wait step to re-read (claunch-jb6dj).
+        after, after_message = settle_verdict(deploy, sleep=sleep, monotonic=monotonic)
+        _emit(after, after_message)
+        if after == deploy_check.CANNOT_TELL:
+            print(f"the new daemon did not answer deploy_check within "
+                  f"{DEPLOY_RETRY_LIMIT:.0f}s; deployed-wait re-checks", file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":
