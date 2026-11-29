@@ -884,6 +884,13 @@ class _ScanCache:
     Not used by :func:`push_landing`: that writes to a receiver's queue and
     keeps its own fresh routing. ``scans``/``hits``/``misses`` are counters
     for tests and for reading a measurement, not state anything branches on.
+
+    ``PROBE_SCAN_CACHE`` is one instance for the whole process, not one per
+    app and not one per request, so a test that drives
+    ``api._landing_target`` twice with the same directory set inside the TTL
+    reads the first call's scan instead of taking its own; a test about what
+    a scan *contains* builds its own ``_ScanCache`` (or clears the module
+    one) rather than relying on a fresh scan per call.
     """
 
     def __init__(self, ttl: float = LANDING_SCAN_TTL, clock=None) -> None:
