@@ -753,9 +753,17 @@ class Store:
         busy starves every other one -- measured 2026-11-30: gds6 re-formed a
         train within seconds of its last, twice, and claunch's seven
         candidates were never picked (claunch-hfcgw).
+
+        The value is the moment a repository last *released* the clock -- the
+        finish if it has one, else the creation -- not the creation alone: a
+        repository that ran a long train finishes with an old creation time,
+        and ordering by that would hand it the clock again right after it
+        let go (s7431 review).
         """
         with self.connect() as db:
-            rows = db.execute("SELECT repo, MAX(created) FROM trains GROUP BY repo").fetchall()
+            rows = db.execute(
+                "SELECT repo, MAX(CASE WHEN finished > 0 THEN finished ELSE created END) "
+                "FROM trains GROUP BY repo").fetchall()
         return {row[0]: float(row[1] or 0) for row in rows}
 
     def status(self, repo: Optional[str] = None) -> Dict[str, Any]:

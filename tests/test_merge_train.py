@@ -942,8 +942,9 @@ def test_the_clock_picks_the_least_recently_measured_repository(store, tmp_path)
                         rows(("A", TIP_A, "requested")))
     for repo, when in ((REPO, 1000.0), (other, 2000.0)):
         train = store.begin(repo, BASE, store.next_members(repo, BASE), now=when)
-        store.finish(train["id"], 2, "")  # exit 2: the member stays queued
-    assert store.last_train_created()[REPO] == 1000.0
+        # exit 2: the member stays queued, and the repository is free again
+        store.finish(train["id"], 2, "", now=when + 10)
+    assert store.last_train_created()[REPO] == 1010.0
     clock = clock_mod.Clock(manager=None, store=store, scratch=tmp_path / "s")
     settings = {"enabled": True, "length": 3, "target": "master",
                 "timeout": 1.0, "window_wait": 1.0, "workers": 1}
@@ -972,3 +973,37 @@ def test_one_repository_is_never_picked_twice_in_a_row(store, tmp_path):
         store.finish(picked["id"], 2, "")
     assert picks[0] != picks[1] and picks[1] != picks[2] and picks[2] != picks[3], picks
     assert set(picks) == {REPO, other}
+
+
+def test_a_long_train_does_not_hand_the_clock_back_to_its_repository(store, tmp_path):
+    """Ordering by creation alone would: REPO ran a long train (created early,
+    released late), so its creation time is the oldest and it would be picked
+    again the moment it lets go (s7431 review)."""
+    other = "/other/repo/.git"
+    for repo in (REPO, other):
+        store.reconcile(repo, str(tmp_path / "c"), "master", BASE,
+                        rows(("A", TIP_A, "requested")))
+    slow = store.begin(REPO, BASE, store.next_members(REPO, BASE), now=1000.0)
+    store.finish(slow["id"], 2, "", now=1100.0)        # created 1000, released 1100
+    quick = store.begin(other, BASE, store.next_members(other, BASE), now=2000.0)
+    store.finish(quick["id"], 2, "", now=2100.0)       # created 2000, released 2100
+    assert store.last_train_created()[REPO] == 1100.0  # the release, not 1000
+    clock = clock_mod.Clock(manager=None, store=store, scratch=tmp_path / "s")
+    settings = {"enabled": True, "length": 3, "target": "master",
+                "timeout": 1.0, "window_wait": 1.0, "workers": 1}
+    picked = clock.pick(store, settings)
+    assert picked is not None and picked["repo"] == REPO  # 1100 < 2100: REPO is due
+    store.finish(picked["id"], 2, "", now=1150.0)  # it lets go again
+
+    # and the case the review named: a long train (created oldest, released
+    # most recently) must not be picked next
+    store.reconcile(REPO, str(tmp_path / "c"), "master", BASE,
+                    rows(("A", TIP_A, "requested")))
+    store.reconcile(other, str(tmp_path / "c"), "master", BASE,
+                    rows(("A", TIP_A, "requested")))
+    long_train = store.begin(REPO, BASE, store.next_members(REPO, BASE), now=3000.0)
+    store.finish(long_train["id"], 2, "", now=5000.0)  # created 3000, released 5000
+    short = store.begin(other, BASE, store.next_members(other, BASE), now=2100.0)
+    store.finish(short["id"], 2, "", now=2200.0)       # created 2100, released 2200
+    picked = clock.pick(store, settings)
+    assert picked is not None and picked["repo"] == other
