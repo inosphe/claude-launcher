@@ -333,6 +333,68 @@ def test_the_caller_views_carry_only_what_their_reader_uses(home, tmp_path):
     asyncio.run(run())
 
 
+def test_the_reviewer_view_honours_the_same_roster_state_as_the_full_answer(
+    home, tmp_path
+):
+    """An exited reviewer is hidden by default and comes back with ``state=all``.
+
+    The view exists so ``workspace_check`` can stop paying for the full
+    answer (claunch-9ou8p), and the price of a hand-shaped view is that it
+    can quietly disagree with the answer it replaced. A reviewer that has
+    exited is the case this used to get wrong: the full answer drops it
+    (default ``current``) while the view kept it, so ``state=all`` was the
+    only answer the two agreed on.
+    """
+
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mm.create("team")
+            for name, role in (("rev", "reviewer"), ("old", "reviewer"),
+                               ("dev", "worker")):
+                mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+                await mm.join("team", name, role=role)
+            mgr.kill("old")
+            deadline = time.monotonic() + 20
+            while not mgr.get("old").exited:
+                assert time.monotonic() < deadline, "the killed session never exited"
+                await asyncio.sleep(0.05)
+
+            async def get(path):
+                resp = await client.get(path, headers=BEARER)
+                assert resp.status == 200, await resp.text()
+                return await resp.json()
+
+            def full_reviewers(doc):
+                (team,) = [m for m in doc["meshes"] if m["name"] == "team"]
+                return {m["session"] for m in team["members"]
+                        if m["local"] and m["role"] == "reviewer"}
+
+            def view_reviewers(doc):
+                (team,) = [m for m in doc["meshes"] if m["name"] == "team"]
+                return {row["session"] for row in team["reviewers"]}
+
+            # Default: the exited reviewer is gone from both, and they agree.
+            assert view_reviewers(await get("/api/mesh?view=reviewers")) == {"rev"}
+            assert full_reviewers(await get("/api/mesh")) == {"rev"}
+            # Asked for, it is back in both, and they still agree.
+            every = "/api/mesh?view=reviewers&state=all"
+            assert view_reviewers(await get(every)) == {"rev", "old"}
+            assert full_reviewers(await get("/api/mesh?state=all")) == {"rev", "old"}
+            # A state the view cannot honour is refused, not silently ignored.
+            bad = await client.get("/api/mesh?view=reviewers&state=nope", headers=BEARER)
+            assert bad.status == 400
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_the_picker_view_gives_the_same_responder_pool_as_the_full_answer(
     home, tmp_path
 ):

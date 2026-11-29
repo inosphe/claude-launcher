@@ -466,7 +466,8 @@ DAEMON_DEFAULTS = {
     # still list it as answerable for the rest of the TTL; the delivery to it
     # then fails and the ask falls to the next candidate group, which is what
     # a daemon whose own state lags produces anyway.
-    "responder_cache_ttl": 2.0,    # Seconds of event-loop lateness at or above which the daemon writes a
+    "responder_cache_ttl": 2.0,
+    # Seconds of event-loop lateness at or above which the daemon writes a
     # "event loop stalled" line to daemon.log (daemon/loop_lag.py,
     # claunch-9gm02). 0 turns it off. Read when the daemon starts.
     "loop_lag_log_s": 1.0,

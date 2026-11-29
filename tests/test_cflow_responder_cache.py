@@ -108,12 +108,18 @@ def test_each_session_gets_its_own_reading(home, monkeypatch):
     class _PerSession(_Client):
         def get(self, path, timeout=None):
             self.asked.append((path, timeout))
+            me = path.rsplit("session=", 1)[-1]
+            # Two members, so the assertion below can tell one session's
+            # roster from the other's. ``Pool.members`` leaves the asking
+            # session out (see ``test_the_pool_leaves_the_asking_session_out``),
+            # so a one-member fixture would leave nothing to compare.
             return {
                 "meshes": [{
                     "name": "team",
                     "members": [
-                        {"handle": path.rsplit("session=", 1)[-1],
-                         "session": path.rsplit("session=", 1)[-1],
+                        {"handle": me, "session": me,
+                         "role": "worker", "roles": ["worker"], "local": True},
+                        {"handle": "peer-%s" % me, "session": "peer-%s" % me,
                          "role": "worker", "roles": ["worker"], "local": True},
                     ],
                     "member_links": [],
@@ -130,10 +136,31 @@ def test_each_session_gets_its_own_reading(home, monkeypatch):
     second = responders.pool(session="dev2")
     assert len(client.asked) == 2
     assert first.me == "dev1" and second.me == "dev2"
-    assert set(first.members) == {"dev1"} and set(second.members) == {"dev2"}
+    assert set(first.members) == {"peer-dev1"}
+    assert set(second.members) == {"peer-dev2"}
     # The same session inside the TTL still reuses its own reading.
     responders.pool(session="dev1")
     assert len(client.asked) == 2
+
+
+def test_the_pool_leaves_the_asking_session_out_of_members(home, monkeypatch):
+    """``Pool.members`` is "every member except the asking session".
+
+    Pinned on its own because a fixture that carries only the asker reads as
+    an empty set, and a test that asserted ``{"dev1"}`` there was green on
+    paper and red on the tree (claunch-9ou8p rework).
+    """
+    responders.forget_roster_cache()
+    monkeypatch.setattr(responders, "_cache_ttl", lambda: 0.0)
+    client = _Client(PICKER)
+    monkeypatch.setattr(
+        responders.daemon_client, "connect_with_diagnosis", lambda *a, **k: (client, "")
+    )
+
+    pool = responders.pool(session="dev1")
+    assert pool.me == "me"
+    assert set(pool.members) == {"boss"}
+    assert "me" not in pool.members
 
 
 def test_the_ttl_is_a_setting(home):

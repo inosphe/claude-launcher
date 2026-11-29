@@ -11085,8 +11085,10 @@ async def h_mesh_list(request: web.Request) -> web.Response:
             "relay": _relay_rail(request.app["relay_state"]()),
         })
     if view == "reviewers":
+        # Same ``?state=`` filter as the full answer (default ``current``), so
+        # a caller that switches views sees the same reviewer set.
         return json_response({
-            "meshes": [mm.mesh_reviewers_info(m) for m in meshes],
+            "meshes": [mm.mesh_reviewers_info(m, state=state) for m in meshes],
         })
     if view == "picker":
         session = str(request.query.get("session") or "")

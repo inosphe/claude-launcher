@@ -10910,7 +10910,9 @@ class MeshManager:
             "requests": [] if mesh.primary else self._join_request_rows(mesh),
         }
 
-    def mesh_reviewers_info(self, mesh: Mesh) -> dict:
+    def mesh_reviewers_info(
+        self, mesh: Mesh, *, state: str = DEFAULT_MEMBER_STATE,
+    ) -> dict:
         """The sessions on this daemon whose primary role is ``reviewer``.
 
         What ``workspace_check._reviewer_sessions`` judges its occupancy axis
@@ -10918,13 +10920,19 @@ class MeshManager:
         ``role == "reviewer"``), read from the roster instead of the full
         answer. ``local`` is kept for the caller — a mirrored mesh lists
         members on other machines, and a session name is only unique on one.
+
+        ``state`` is the same roster filter the full answer applies
+        (``?state=``, default ``current``): a view that dropped it would list
+        exited reviewers the full answer hides, so the two would not agree
+        (claunch-9ou8p rework). ``?state=all`` brings them back.
         """
         return {
             "name": mesh.name,
             "reviewers": [
                 {"session": member.session, "handle": handle, "local": True}
                 for handle, member in sorted(mesh.members.items())
-                if self._is_local(mesh, member) and member.role == "reviewer"
+                if member_in_state(self._member_category(mesh, member), state)
+                and self._is_local(mesh, member) and member.role == "reviewer"
             ],
         }
 
