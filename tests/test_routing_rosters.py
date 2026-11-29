@@ -73,11 +73,16 @@ class _Sessions:
 
 
 def _client(mm, names):
-    """``GET /api/mesh`` answered with the real ``mesh_info`` of these meshes."""
+    """``GET /api/mesh`` answered with the real ``mesh_info`` of these meshes.
+
+    ``responders.pool`` reads ``?view=picker`` since claunch-9ou8p; the
+    daemon's projection of ``mesh_info`` keeps the keys the lookup reads, so
+    both paths answer with the same documents here.
+    """
 
     class _Client:
         def get(self, path, **kw):
-            if path == "/api/mesh":
+            if path == "/api/mesh" or path.startswith("/api/mesh?view=picker"):
                 return {"meshes": [mm.mesh_info(mm.get(n), state="all") for n in names]}
             return {"sessions": []}
 
@@ -96,6 +101,7 @@ def _serve(monkeypatch, mm, names, *, brief=False):
     ``brief=False`` is what keeps this a test of the readers: a join schedules
     a briefing into the member's terminal, and there is nobody to type into.
     """
+    responders.forget_roster_cache()
     client = _client(mm, names)
     monkeypatch.setattr(responders.daemon_client, "connect", lambda: client)
     monkeypatch.setattr(responders.daemon_client, "connect_with_diagnosis",
