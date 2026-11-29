@@ -830,3 +830,18 @@ def test_the_clock_hands_its_settings_to_the_runner(store, tmp_path):
     assert argv[argv.index("--timeout") + 1] == "5400.0"
     assert argv[argv.index("--window-wait") + 1] == "1800.0"
     assert argv[argv.index("--workers") + 1] == "2"
+def test_a_receipt_for_a_tool_that_never_ran_has_no_tool_seconds(store, tmp_path):
+    """The wait before a grant is not a measurement (s7431 review): a run that
+    never reached the tool records wait/duration and tool_seconds=None."""
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+
+    def refuse(cls, **kw):
+        raise test_window.WindowUnavailable("busy")
+
+    receipt = merge_train.run_train(store, train["id"], str(tmp_path), acquire=refuse,
+                                    ensure=lambda *a: True,
+                                    tool_runner=lambda *a, **k: pytest.fail("tool ran"))
+    assert receipt["tool_ran"] is False and receipt["tool_seconds"] is None
+    assert receipt["wait_seconds"] >= 0 and receipt["duration_seconds"] >= 0
+>>>>>>> a0da78d68 (merge-train: a receipt says whether the tool ran, and tool_seconds is None when it did not (claunch-cg39l))

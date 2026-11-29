@@ -761,6 +761,7 @@ def run_train(store: Store, tid: str, scratch: str, *,
     missing = [m["tip"] for m in train["members"]
                if not ensure(train["checkout"], m["tip"], m.get("branch") or "")]
     grant = None
+    tool_started: Optional[float] = None
     if missing:
         result = {"exit": 2, "output": "merge-train: cannot resolve " + " ".join(missing)}
     else:
@@ -795,10 +796,11 @@ def run_train(store: Store, tid: str, scratch: str, *,
     # train is judged on. ``duration_seconds`` is their sum, from the train's
     # creation to the receipt.
     created = float(train.get("created") or started)
-    started_tool = locals().get("tool_started", started)
     finished = time.time()
-    receipt["wait_seconds"] = round(started_tool - created, 3)
-    receipt["tool_seconds"] = round(finished - started_tool, 3)
+    receipt["tool_ran"] = tool_started is not None
+    receipt["wait_seconds"] = round((tool_started or finished) - created, 3)
+    receipt["tool_seconds"] = (round(finished - tool_started, 3)
+                               if tool_started is not None else None)
     receipt["duration_seconds"] = round(finished - created, 3)
     receipt.update(exit=result["exit"], lines=parse_lines(result["output"]),
                    output_tail=result["output"][-4000:], finished=time.time())
