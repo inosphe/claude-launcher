@@ -28,7 +28,9 @@ limit is answered through its own run-page control and is not posted here.
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional, Tuple
+import threading
+import time
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from ..cflow2 import asks as cflow_asks
 from ..cflow2 import ir as cflow_ir
@@ -38,6 +40,159 @@ from ..threads import store as thread_store
 
 KIND_ASK = "ask"
 KIND_CHOICE = "choice"
+
+#: Reuse of the run-state read behind one ``(cwd, scope)`` pair (claunch-52tf7).
+#:
+#: Both callers of :func:`states_of` ride a poll -- the thread pane asks
+#: ``GET /api/threads/index`` every 3 s (``threads-history.js`` ``POLL_MS``)
+#: -- and each poll used to ask the same runs again. On the daemon that served
+#: this issue's measurement that was 100 open gate asks over 55 distinct
+#: ``(cwd, scope)`` pairs: 55 ``cflow2`` status reads, **3.7-4.0 s** of the
+#: poll's wall clock, against 0.4 s for the rest of the answer.
+#:
+#: **Why a time-to-live cannot fix this.** One full pass costs more than the
+#: 2-3 s a card may lag: measured here, a pass takes 2.5-4.5 s, so the entries
+#: a pass fills at its start expire before that same pass ends. A 3 s TTL
+#: therefore thrashed -- one warm pass measured 3366 ms, not 0.1 ms -- and any
+#: TTL long enough to cover the pass (>= 5 s) lets the next poll or two read
+#: the same answer, which is the staleness the TTL was supposed to bound.
+#:
+#: **What is reused instead: the answer as long as the run's own files are
+#: unchanged.** A run change is a write to its checkpoint (or its state json
+#: when no checkpoint exists), and ``Run.save`` writes only when something
+#: moved. So the cache keeps the (device, inode, size, mtime) of those files
+#: beside the answer, and a poll re-reads a run exactly when that signature
+#: moved -- by this daemon, the CLI, or another process. A warm pass is 55
+#: signature reads (measured 0.02-0.03 s) and the answer is as fresh as the
+#: file it came from.
+#:
+#: :data:`RUN_STATE_MAX_AGE` stays as the backstop for what a stat cannot see
+#: (a filesystem that stamps mtime coarser than a write, a mount that reports
+#: a stale size). It is a ceiling on a blind spot, not the usual path, and it
+#: is set where its own cost is invisible: re-reading every slot once an hour
+#: is 55 reads, about 2.7 s an hour -- 2 ms per poll amortized at the pane's
+#: 3 s poll. A shorter ceiling would be a guaranteed stall of the whole answer
+#: at that interval, which is the latency this issue exists to remove.
+#:
+#: The cache is per process and deliberately not shared between daemons: it
+#: holds what this daemon's own reads returned, and a second process reads the
+#: same files at its own moment.
+RUN_STATE_MAX_AGE = 3600.0
+
+#: A bound on how many slots the cache keeps. It tracks the runs the board's
+#: gate asks name (55 at the measurement), so this is headroom, not a limit a
+#: normal daemon reaches; it exists so a long-lived daemon does not grow a slot
+#: per run it ever saw.
+RUN_STATE_CACHE_MAX = 512
+
+#: An entry: the signature of the run's files, when it was read, and the facts.
+_RunStateEntry = Tuple[Tuple, float, Tuple[bool, bool, FrozenSet, FrozenSet]]
+_RUN_STATE: Dict[Tuple[str, str], _RunStateEntry] = {}
+_RUN_STATE_LOCK = threading.Lock()
+
+
+def _clock() -> float:
+    """The cache's clock, for :data:`RUN_STATE_MAX_AGE`. A test that must cross
+    it drives this rather than sleeping."""
+    return time.monotonic()
+
+
+def clear_run_state_cache() -> None:
+    """Drop every cached run state. For tests, and for a caller that knows a
+    run changed in a way its files' signature did not record."""
+    with _RUN_STATE_LOCK:
+        _RUN_STATE.clear()
+
+
+def invalidate_run_state(cwd: str, scope: str) -> None:
+    """Forget one slot, for a write this process just made."""
+    with _RUN_STATE_LOCK:
+        _RUN_STATE.pop((cwd, scope), None)
+
+
+def _signature(cwd: str, scope: str) -> Tuple:
+    """What the run at this slot is, as far as a stat can tell.
+
+    The checkpoint is authoritative once it exists (:mod:`..cflow2.checkpoint`),
+    and the chart is included because ``describe`` reads it; a slot with none
+    of the three files signs as ``(None, None, None)``, which a run appearing
+    later moves. Two events that a signature compares equal are two events with
+    the same size, inode and mtime -- a write that leaves all three alone is
+    the one case this cannot see, which :data:`RUN_STATE_MAX_AGE` bounds.
+    """
+    st = cflow_store.RunStore(cwd, scope)
+    out = []
+    for path in (st.checkpoint_path, st.state_path, st.chart_path):
+        try:
+            info = os.stat(path)
+        except OSError:
+            out.append(None)
+        else:
+            out.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+    return tuple(out)
+
+
+def _read_run_state(cwd: str, scope: str) -> Tuple[bool, bool, FrozenSet, FrozenSet]:
+    """The part of a run's status a gate decision needs, reused while the run's
+    files are unchanged (see :data:`RUN_STATE_MAX_AGE`).
+
+    Only these four facts are kept, not the status payload: the payload carries
+    every active task's rendered prompt, and a reader that wants one asks for
+    it (`cflow2 status`) rather than finding it here.
+
+    **A failed read is not kept.** It is the ``unknown`` state, which keeps the
+    ask counted, so reusing it would not hide a question -- but it would hide
+    the run becoming readable again for up to :data:`RUN_STATE_MAX_AGE`, and a
+    read that raised is the one answer most likely to differ next time. The
+    cost of not keeping it is a retry on the next poll of a slot that is
+    already failing.
+
+    **The slot is keyed by ``(cwd, scope)``, not by run id.** A scope that
+    restarts its run (a new ``run`` in the same slot) keeps the key, and is
+    seen because the restart rewrites the state: the signature moves and the
+    next call reads again. Only a restart that left every file's size and
+    mtime identical would be missed, and :data:`RUN_STATE_MAX_AGE` bounds that.
+    """
+    key = (cwd, scope)
+    try:
+        signature = _signature(cwd, scope)
+    except Exception:  # noqa: BLE001 - a slot we cannot stat is read the old way
+        signature = None
+    now = _clock()
+    if signature is not None:
+        with _RUN_STATE_LOCK:
+            hit = _RUN_STATE.get(key)
+        if hit is not None and hit[0] == signature and now - hit[1] < RUN_STATE_MAX_AGE:
+            return hit[2]
+    try:
+        payload = cflow_runtime.status(cwd=cwd, scope=scope, tick=False)
+        readable = True
+    except Exception:  # noqa: BLE001 - an unreadable run is not a closed gate
+        payload, readable = None, False
+    value = (
+        readable,
+        bool(payload and payload.get("status") in cflow_runtime.LIVE_STATUSES),
+        frozenset(a.get("ask") for a in (payload or {}).get("asks") or []),
+        frozenset(c.get("instance") for c in (payload or {}).get("choices") or []),
+    )
+    if signature is not None and readable:
+        with _RUN_STATE_LOCK:
+            if len(_RUN_STATE) >= RUN_STATE_CACHE_MAX:
+                _prune_run_state(now)
+            _RUN_STATE[key] = (signature, now, value)
+    return value
+
+
+def _prune_run_state(now: float) -> None:
+    """Make room in the cache (called holding :data:`_RUN_STATE_LOCK`): drop
+    slots past :data:`RUN_STATE_MAX_AGE`, and if none had aged out clear it,
+    since a full cache of fresh slots means this daemon reads more runs than
+    the bound was sized for, and starting over costs one batch of reads."""
+    for key, (_signature, at, _value) in list(_RUN_STATE.items()):
+        if now - at >= RUN_STATE_MAX_AGE:
+            del _RUN_STATE[key]
+    if len(_RUN_STATE) >= RUN_STATE_CACHE_MAX:
+        _RUN_STATE.clear()
 
 #: What is typed into the session when a person answers a gate from its thread.
 NUDGE_ANSWERED = (
@@ -318,6 +473,11 @@ def apply(gate: Dict[str, Any], decision: Optional[str], note: Optional[str] = N
                        "run_status": payload.get("status")}
     except (cflow_runtime.FlowError, cflow_store.StoreError) as exc:
         raise thread_store.Conflict(str(exc)) from None
+    # This is a write to the run this process just made, so the cached state
+    # that says the gate is open is wrong now. Drop it rather than wait for the
+    # next poll to notice through the signature (claunch-52tf7): the signature
+    # covers writes made elsewhere, and this one is ours and costs a dict pop.
+    invalidate_run_state(cwd, scope)
     return receipt
 
 
@@ -339,7 +499,11 @@ def states_of(gates: List[dict]) -> List[str]:
     for one — can use this directly and does not have to re-derive the rule.
 
     Entries are read in batches: one run-status read per (cwd, scope) pair,
-    never one per gate.
+    never one per gate, and that read is reused while the run's files are
+    unchanged (:func:`_read_run_state`) because both of its callers ride a
+    poll. Which gate is settled is still decided per call from the gates
+    given: only the run state is reused, so an ask that appears is judged
+    against the run as it stands, never against a cached list of asks.
     """
     out: List[str] = []
     groups: Dict[Tuple[str, str], List[int]] = {}
@@ -359,14 +523,7 @@ def states_of(gates: List[dict]) -> List[str]:
                 gates[i].setdefault("state", "unknown")
                 out[i] = gates[i]["state"]
             continue
-        try:
-            payload = cflow_runtime.status(cwd=cwd, scope=scope, tick=False)
-            readable = True
-        except Exception:  # noqa: BLE001 - an unreadable run is not a closed gate
-            payload, readable = None, False
-        live = bool(payload and payload.get("status") in cflow_runtime.LIVE_STATUSES)
-        asks = {a.get("ask") for a in (payload or {}).get("asks") or []}
-        choices = {c.get("instance") for c in (payload or {}).get("choices") or []}
+        readable, live, asks, choices = _read_run_state(cwd, scope)
         for i in indexes:
             gate = gates[i]
             if not readable:

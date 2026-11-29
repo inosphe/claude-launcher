@@ -1973,9 +1973,10 @@ def test_a_resend_after_its_notice_settled_still_gets_its_own_queue_slot(home, t
 
 # -- a cflow run gate posted into a thread (claunch-1kd6q) -------------------
 
-def _gate_run(tmp_path, body, scope="s1"):
+def _gate_run(tmp_path, body, scope="s1", *, force=False):
     """A live v2 run in ``tmp_path`` (scope ``s1`` unless given) whose body is
-    ``body``.
+    ``body``. ``force`` replaces the run already in that slot, as a restart
+    does (claunch-52tf7's restarted-slot test).
 
     A ``choose`` node is a body item with its own id (as in a compiled chart),
     not a task key; ``askme`` is a task that parks on a person's ask."""
@@ -1983,7 +1984,7 @@ def _gate_run(tmp_path, body, scope="s1"):
             "nodes": {"askme": {"ask": {"prompt": "approve?", "otherwise": "human"}}},
             "body": body}
     chart = cflow_frontend.compile_text(json.dumps(flow, ensure_ascii=False))
-    cflow_runtime.start(chart, caps={}, now=1_000.0, cwd=str(tmp_path), scope=scope)
+    cflow_runtime.start(chart, caps={}, now=1_000.0, cwd=str(tmp_path), scope=scope, force=force)
 
 
 #: A choice only the person can take.
@@ -2135,6 +2136,156 @@ def test_an_unreadable_run_keeps_the_gate_ask_counted(tmp_path, monkeypatch):
         assert ix[tid]["open_asks"] == 1 and ix[tid]["open_ask_id"] == gated["message"]["id"]
         read = await req("GET", f"/api/threads/{tid}")
         assert read["messages"][-1]["data"]["gate"]["state"] == "unknown"
+    run(tmp_path, scenario)
+
+
+# -- the run-state read behind the gate judgement is reused (claunch-52tf7) ---
+
+def _reads(monkeypatch):
+    """Count the real run status reads ``staes_of`` makes, without changing
+    what they return. Returns the list the count goes in."""
+    calls = []
+    real = thread_gates.cflow_runtime.status
+
+    def counted(*a, **kw):
+        calls.append(kw.get("scope") or (a[1] if len(a) > 1 else a))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(thread_gates.cflow_runtime, "status", counted)
+    return calls
+
+
+def test_a_poll_reuses_the_run_state_it_read_before(tmp_path, monkeypatch):
+    """claunch-52tf7: the pane asks ``GET /api/threads/index`` every 3 s, and
+    each ask used to read every waiting run again -- 55 reads (4.0 s) for the
+    100 open gate asks the issue measured. Two polls with nothing changed read
+    each run once, and both answers come out the same."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (choice,) = st["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        thread_gates.clear_run_state_cache()
+
+        calls = _reads(monkeypatch)
+        first = await req("GET", "/api/threads/index?session=s1")
+        after_first = len(calls)
+        second = await req("GET", "/api/threads/index?session=s1")
+        assert after_first >= 1                              # the first poll read it
+        assert len(calls) == after_first                     # the second did not
+        assert first == second
+        assert {t["id"]: t for t in first["threads"]}[tid]["open_asks"] == 1
+    run(tmp_path, scenario)
+
+
+def test_a_run_that_moves_is_read_again_on_the_next_poll(tmp_path, monkeypatch):
+    """The reuse is bounded by the run's own files, not a clock: when the run
+    answers the gate in the panel, the next poll reads it and the 「답변 대기」
+    list drops the ask (claunch-8aw16.1's judgement, kept -- claunch-52tf7)."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (choice,) = st["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        thread_gates.clear_run_state_cache()
+
+        calls = _reads(monkeypatch)
+        listed = await req("GET", "/api/threads?session=s1")
+        assert [a["gate"] is not None for a in listed["asks"]] == [True]
+        before = len(calls)
+
+        # the person answers in the run panel: a write to the run, not to this
+        # process's cache -- the next poll must see it
+        cflow_runtime.select(choice["instance"], "a", caller=cflow_runtime.CALLER_USER,
+                             cwd=str(tmp_path), scope="s1")
+        listed = await req("GET", "/api/threads?session=s1")
+        assert listed["asks"] == []
+        assert len(calls) > before                           # read again, not reused
+    run(tmp_path, scenario)
+
+
+def test_a_run_restarted_in_the_same_slot_is_read_again(tmp_path):
+    """claunch-52tf7 review (s7458 condition 2): the cache is keyed by
+    ``(cwd, scope)`` and holds no run id, so a slot whose run restarted must
+    still be seen -- it is, because the restart rewrites the state the
+    signature is taken from."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        first_run = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["run"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        listed = await req("GET", "/api/threads?session=s1")
+        assert [a["gate"] is not None for a in listed["asks"]] == [True]
+
+        # a second run in the same slot: new run id, the old choice is gone
+        _gate_run(tmp_path, ["askme"], force=True)
+        restarted = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["run"]
+        assert restarted != first_run
+        listed = await req("GET", "/api/threads?session=s1")
+        assert listed["asks"] == []                          # the old gate is closed
+        ix = {t["id"]: t for t in (await req("GET", "/api/threads/index?session=s1"))["threads"]}
+        assert ix[tid]["open_asks"] == 0
+    run(tmp_path, scenario)
+
+
+def test_the_run_state_cache_ages_out_even_when_nothing_changed(tmp_path, monkeypatch):
+    """claunch-52tf7: :data:`thread_gates.RUN_STATE_MAX_AGE` is the backstop
+    for what a stat cannot see (a filesystem that stamps mtime coarser than a
+    write). Past it a slot is read again even with an identical signature."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        thread_gates.clear_run_state_cache()
+
+        calls = _reads(monkeypatch)
+        clock = [thread_gates._clock()]
+        monkeypatch.setattr(thread_gates, "_clock", lambda: clock[0])
+        await req("GET", "/api/threads?session=s1")
+        before = len(calls)
+        clock[0] += thread_gates.RUN_STATE_MAX_AGE / 2
+        await req("GET", "/api/threads?session=s1")
+        assert len(calls) == before                          # still within the ceiling
+        clock[0] += thread_gates.RUN_STATE_MAX_AGE          # now past it
+        await req("GET", "/api/threads?session=s1")
+        assert len(calls) > before
+    run(tmp_path, scenario)
+
+
+def test_the_cache_does_not_change_what_the_index_answers(tmp_path):
+    """claunch-52tf7 완료 기준: the answer is the same with and without the
+    reuse -- every field the pane draws compares equal."""
+    _gate_run(tmp_path, [_PICKME], scope="s1")
+    _gate_run(tmp_path, ["askme"], scope="s2")
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        plain = await req("POST", f"/api/threads/{tid}/asks", {"session": "s1", "text": "free?"})
+        st = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)
+        (choice,) = st["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+
+        thread_gates.clear_run_state_cache()
+        cold = await req("GET", "/api/threads/index")
+        warm = await req("GET", "/api/threads/index")          # every slot reused
+        thread_gates.clear_run_state_cache()
+        cold_again = await req("GET", "/api/threads/index")
+        assert warm == cold and cold_again == cold
+        row = {t["id"]: t for t in cold["threads"]}[tid]
+        assert row["open_asks"] == 2 and row["open_ask_id"] == plain["message"]["id"]
     run(tmp_path, scenario)
 
 

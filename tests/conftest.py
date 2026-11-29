@@ -424,6 +424,23 @@ def home(tmp_path, monkeypatch):
     return h
 
 
+@pytest.fixture(autouse=True)
+def run_state_cache():
+    """Start every test with an empty run-state cache (claunch-52tf7).
+
+    ``daemon.thread_gates`` reuses a run's status while the run's own files are
+    unchanged, keyed by ``(cwd, scope)``. Two tests that build a run in the same
+    path -- or one that a previous test already read -- would otherwise inherit
+    the other's answer. Cleared before the test, not after: a test that fails
+    still leaves the next one a clean cache.
+    """
+    from claude_launcher.daemon import thread_gates
+
+    thread_gates.clear_run_state_cache()
+    yield
+    thread_gates.clear_run_state_cache()
+
+
 #: This test process's mark on every PTY host started under it, directly or
 #: by a daemon subprocess (``ptyhost.OWNER_ENV``, inherited through the
 #: environment): the leak check below ends only hosts that carry it.
