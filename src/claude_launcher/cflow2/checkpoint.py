@@ -167,7 +167,9 @@ def _remember(path: Path, part: str, identity, value) -> None:
 #: parsed none. The headroom here is thinner than the path cache's (57 of 64):
 #: a new chart text per edited workflow version is the growth unit, and the
 #: cost of one over the cap is a reparse (~16 ms) per pass, not a silent
-#: all-miss.
+#: all-miss. It stays 64 rather than 96 on the same data: 32 more resident
+#: charts cost up to ~46 MB (about 1.2 MB each), which is the worse trade for
+#: 16 ms of reparse -- revisit when a measurement shows the set outgrowing 64.
 CHART_CACHE_MAX = 64
 _charts: "OrderedDict[str, Any]" = OrderedDict()
 
