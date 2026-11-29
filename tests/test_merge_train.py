@@ -944,7 +944,7 @@ def test_the_clock_picks_the_least_recently_measured_repository(store, tmp_path)
         train = store.begin(repo, BASE, store.next_members(repo, BASE), now=when)
         # exit 2: the member stays queued, and the repository is free again
         store.finish(train["id"], 2, "", now=when + 10)
-    assert store.last_train_created()[REPO] == 1010.0
+    assert store.last_clock_release()[REPO] == 1010.0
     clock = clock_mod.Clock(manager=None, store=store, scratch=tmp_path / "s")
     settings = {"enabled": True, "length": 3, "target": "master",
                 "timeout": 1.0, "window_wait": 1.0, "workers": 1}
@@ -987,7 +987,7 @@ def test_a_long_train_does_not_hand_the_clock_back_to_its_repository(store, tmp_
     store.finish(slow["id"], 2, "", now=1100.0)        # created 1000, released 1100
     quick = store.begin(other, BASE, store.next_members(other, BASE), now=2000.0)
     store.finish(quick["id"], 2, "", now=2100.0)       # created 2000, released 2100
-    assert store.last_train_created()[REPO] == 1100.0  # the release, not 1000
+    assert store.last_clock_release()[REPO] == 1100.0  # the release, not 1000
     clock = clock_mod.Clock(manager=None, store=store, scratch=tmp_path / "s")
     settings = {"enabled": True, "length": 3, "target": "master",
                 "timeout": 1.0, "window_wait": 1.0, "workers": 1}
@@ -996,7 +996,9 @@ def test_a_long_train_does_not_hand_the_clock_back_to_its_repository(store, tmp_
     store.finish(picked["id"], 2, "", now=1150.0)  # it lets go again
 
     # and the case the review named: a long train (created oldest, released
-    # most recently) must not be picked next
+    # most recently) must not be picked next. The state below cannot arise in
+    # operation -- trains are created one at a time (pick returns while one
+    # runs) -- so it pins the ordering rule itself, not a schedule.
     store.reconcile(REPO, str(tmp_path / "c"), "master", BASE,
                     rows(("A", TIP_A, "requested")))
     store.reconcile(other, str(tmp_path / "c"), "master", BASE,

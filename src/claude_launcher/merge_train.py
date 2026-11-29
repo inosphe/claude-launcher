@@ -744,8 +744,8 @@ class Store:
 
     # -- reads --
 
-    def last_train_created(self) -> Dict[str, float]:
-        """``{repo: created}`` of each repository's most recent train.
+    def last_clock_release(self) -> Dict[str, float]:
+        """``{repo: last release}`` -- when each repository last let the clock go.
 
         The clock picks the repository to measure next, and one train runs at
         a time across repositories (DESIGN C2). Without this the pick follows
@@ -755,10 +755,9 @@ class Store:
         candidates were never picked (claunch-hfcgw).
 
         The value is the moment a repository last *released* the clock -- the
-        finish if it has one, else the creation -- not the creation alone: a
-        repository that ran a long train finishes with an old creation time,
-        and ordering by that would hand it the clock again right after it
-        let go (s7431 review).
+        finish if it has one, else the creation. Ordering by the creation
+        alone would hand the clock back to a repository that just finished a
+        long train, since its creation is the oldest when it lets go.
         """
         with self.connect() as db:
             rows = db.execute(

@@ -314,7 +314,7 @@ class Clock:
         # Least recently measured first: one train runs at a time across
         # repositories, so insertion order lets one busy repository hold the
         # clock forever (claunch-hfcgw, measured 2026-11-30).
-        last = store.last_train_created()
+        last = store.last_clock_release()
         for repo in sorted(store.status()["repos"], key=lambda r: last.get(r["repo"], 0.0)):
             if not repo["base"] or repo["note"]:
                 continue
