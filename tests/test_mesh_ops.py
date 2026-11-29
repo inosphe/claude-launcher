@@ -75,11 +75,16 @@ from claude_launcher.daemon.mesh import (
 )
 from claude_launcher.daemon.mesh_ops import LeaseHeld, LeaseRegistry, OpsError
 
+# The harness echoes every line it reads back with this prefix and the
+# stripped line. Tests that read the guest terminal must not confuse that
+# echo with the terminal's rendering of what was typed: `.strip()` drops the
+# leading spaces, so a quoted line no longer starts with its quote prefix.
+ECHO_PREFIX = "echo:"
 CHILD = (
     "import sys\n"
     "print('READY')\n"
     "for line in sys.stdin:\n"
-    "    print('echo:' + line.strip())\n"
+    f"    print({ECHO_PREFIX!r} + line.strip())\n"
 )
 
 

@@ -349,6 +349,36 @@ def _session(name="s1", created="first"):
     return SimpleNamespace(sdef=SimpleNamespace(name=name), created_at=created)
 
 
+class _IndexProbe:
+    """A ``search_records.remember`` stand-in scoped to one session's rows.
+
+    ``Events._index`` resolves ``search_records.remember`` when the writer
+    thread runs the job, and ``remember`` is a module attribute, so a queued
+    index write from an earlier test's writer lands on whatever patch is
+    installed when it finally runs. Every other collector in this module
+    filters on its session name for that reason; the hold/collect pair here
+    must too, or a foreign row sets ``entered`` (the test then waits on and
+    judges a job it never armed) and joins ``collected``
+    (claunch-0ephi.10.1).
+    """
+
+    def __init__(self, session):
+        self.session = session
+        self.entered = threading.Event()
+        self.gate = threading.Event()
+        self.collected = []
+
+    def hold(self, name, batch):
+        if name != self.session.sdef.name:
+            return
+        self.entered.set()
+        self.gate.wait(timeout=10)
+
+    def collect(self, name, batch):
+        if name == self.session.sdef.name:
+            self.collected.append((name, batch[0]["kind"]))
+
+
 def test_record_returns_while_the_index_write_is_still_blocked(tmp_path, monkeypatch):
     """``record`` must not wait for the file or the index (claunch-0ephi.3).
 
@@ -502,22 +532,36 @@ def test_a_queued_index_write_is_dispatched_when_the_writer_runs(tmp_path, monke
 
     session = _session("s1-dispatched-later")
     events = session_events.Events(tmp_path)
-    gate, entered, collected = threading.Event(), threading.Event(), []
+    probe = _IndexProbe(session)
 
-    def hold(_name, _batch):
-        entered.set()
-        gate.wait(timeout=10)
-
-    monkeypatch.setattr(search_records, "remember", hold)
+    monkeypatch.setattr(search_records, "remember", probe.hold)
     events.record(session, "held", "h")  # occupies the writer thread
-    assert entered.wait(timeout=5), "the writer never started the held index write"
+    assert probe.entered.wait(timeout=5), "the writer never started the held index write"
     events.record(session, "queued", "q")  # waits behind it
-    monkeypatch.setattr(
-        search_records, "remember",
-        lambda name, batch: collected.append((name, batch[0]["kind"])))
-    gate.set()
+    monkeypatch.setattr(search_records, "remember", probe.collect)
+    probe.gate.set()
     try:
         assert events.flush(timeout=60)
     finally:
-        gate.set()  # never leave the writer blocked if the flush above failed
-    assert collected == [(session.sdef.name, "queued")]
+        probe.gate.set()  # never leave the writer blocked if the flush above failed
+    assert probe.collected == [(session.sdef.name, "queued")]
+
+
+def test_the_queued_write_probe_ignores_a_foreign_sessions_index_write():
+    """The probe filters on its own session, like every collector above.
+
+    A queued index write from an earlier test's writer runs ``remember``
+    after this test installs its patch. Without the name filter that foreign
+    call would set ``entered`` -- the test would then judge a job it never
+    armed -- and its row would join ``collected`` (claunch-0ephi.10.1).
+    """
+    probe = _IndexProbe(_session("s1-probe-own"))
+    foreign = [{"kind": "from-an-earlier-test"}]
+
+    probe.hold("s1-some-earlier-test", foreign)
+    assert not probe.entered.is_set()
+    probe.collect("s1-some-earlier-test", foreign)
+    assert probe.collected == []
+
+    probe.collect("s1-probe-own", [{"kind": "mine"}])
+    assert probe.collected == [("s1-probe-own", "mine")]
