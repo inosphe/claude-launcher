@@ -896,9 +896,12 @@ const bubbleFire = (node, type = "click") => {
   host.querySelectorAll(".th-item")[0].fire("click");
   await settle();
 
-  // close
-  const toggle = host.querySelector(".th-convo-head .term-btn");
-  assert.equal(toggle.textContent, "닫기");
+  // close -- selected by its own class, and its name is what says which
+  // button it is (claunch-8aw16.12.1.1: the actions are glyphs now, so
+  // 「the first .term-btn in the head」 would silently measure some other
+  // button the moment one is put in front of it).
+  const toggle = host.querySelector(".th-convo-head .th-status-toggle");
+  assert.equal(toggle.attrs["aria-label"], "쓰레드 닫기");
   toggle.fire("click");
   await settle();
   assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/close"));
@@ -909,33 +912,49 @@ const bubbleFire = (node, type = "click") => {
   // that in a real browser).
   const acts = host.querySelector(".th-convo-head .th-convo-acts");
   assert.ok(acts, "the head's actions are one group");
-  assert.deepEqual([...acts.querySelectorAll(".term-btn")].map((b) => b.textContent),
-    ["닫기", "🔔 알림 켬", "☆ 즐겨찾기", "QA로 정리 요청", "게스트 초대", "child guest 생성", "재전송"]);
+  // The labels became glyphs (claunch-8aw16.12.1.1); the accessible names
+  // are the labels now, so this asserts the names and their order.
+  assert.deepEqual([...acts.querySelectorAll(".term-btn")].map((b) => b.attrs["aria-label"]),
+    ["쓰레드 알림", "즐겨찾기", "QA로 정리 요청", "게스트 초대", "child guest 생성", "재전송", "쓰레드 닫기"]);
+  // Every action carries a name of its own: a glyph-only button with no
+  // aria-label would still pass the list above if the list were the only
+  // check (a swap could keep the count), so it is asserted separately.
+  assert.deepEqual([...acts.querySelectorAll(".term-btn")].filter((b) => !(b.attrs["aria-label"] || "").trim()),
+    [], "every action in the group has an accessible name");
+  // Resend (↪) and the topic refresh (↻) sit on the same row and are
+  // different requests: their names must not collapse into one.
+  const resendName = host.querySelector(".th-convo-head .th-resend").attrs["aria-label"];
+  const refreshName = host.querySelector(".th-convo-head .th-topic-refresh").attrs["aria-label"];
+  assert.ok(resendName && refreshName && resendName !== refreshName,
+    `resend and the topic refresh keep different names: ${resendName} / ${refreshName}`);
   assert.match(css, /\.th-convo-head \{[^}]*flex-wrap: wrap/, "the head row wraps");
   assert.match(css, /\.th-convo-acts \{[^}]*margin-left: auto/, "the group sits at the right end");
+  assert.match(css, /\.th-convo-acts \.term-btn \{[^}]*border: 0/,
+    "the glyphs drop the button box, like the ✎ and ↻ marks beside the title");
 
   // mute (claunch-1a6ol): one press on the head's 🔔 posts /mute, the thread
-  // comes back muted, the button reads 🔕 and the list row carries the chip;
-  // a second press posts /unmute.
+  // comes back muted, the bell reads 🔕 with aria-pressed and the list row
+  // carries the chip; a second press posts /unmute.
   calls.length = 0;
   acts.querySelector(".th-mute-toggle").fire("click");
   await settle();
   assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/mute"), "one press mutes");
   let mbtn = host.querySelector(".th-convo-head .th-mute-toggle");
-  assert.equal(mbtn.textContent, "🔕 알림 끔");
+  assert.equal(mbtn.textContent, "🔕");
+  assert.equal(mbtn.attrs["aria-label"], "쓰레드 알림");
   assert.equal(mbtn.attrs["aria-pressed"], "true");
   assert.ok(host.querySelector(".th-item .th-chip-muted"), "the list row says the thread is muted");
   mbtn.fire("click");
   await settle();
   assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/unmute"), "a second press unmutes");
   mbtn = host.querySelector(".th-convo-head .th-mute-toggle");
-  assert.equal(mbtn.textContent, "🔔 알림 켬");
+  assert.equal(mbtn.textContent, "🔔");
   assert.ok(!host.querySelector(".th-item .th-chip-muted"), "the chip goes");
   assert.match(css, /\.th-mute \{/, "the form's mute row is styled");
 
   // favorite (claunch-8aw16.12): the head's ☆ posts /favorite to this
-  // daemon, the list read after it brings the mark back -- the button reads
-  // ★ and the list row carries ★ -- and a second press posts /unfavorite.
+  // daemon, the list read after it brings the mark back -- the star fills
+  // with aria-pressed -- and a second press posts /unfavorite.
   calls.length = 0;
   host.querySelector(".th-convo-head .th-fav-toggle").fire("click");
   await settle();
@@ -943,7 +962,8 @@ const bubbleFire = (node, type = "click") => {
   assert.ok(calls.some((c) => c[0] === "GET" && c[1].startsWith("/api/threads?session=s1")),
             "and the list is read again for the mark");
   let fbtn = host.querySelector(".th-convo-head .th-fav-toggle");
-  assert.equal(fbtn.textContent, "★ 즐겨찾기");
+  assert.equal(fbtn.textContent, "★");
+  assert.equal(fbtn.attrs["aria-label"], "즐겨찾기");
   assert.equal(fbtn.attrs["aria-pressed"], "true");
   assert.ok(host.querySelectorAll(".th-item").find((i) => i.dataset.id === "th-1").querySelector(".th-fav-mark"),
             "the list row carries the mark");
@@ -951,7 +971,7 @@ const bubbleFire = (node, type = "click") => {
   await settle();
   assert.ok(calls.some((c) => c[0] === "POST" && c[1] === "/api/threads/th-1/unfavorite"), "a second press clears");
   fbtn = host.querySelector(".th-convo-head .th-fav-toggle");
-  assert.equal(fbtn.textContent, "☆ 즐겨찾기");
+  assert.equal(fbtn.textContent, "☆");
   assert.ok(!host.querySelector(".th-item .th-fav-mark"), "the mark goes");
   assert.match(css, /\.th-pane\.th-remote :is\([^)]*\.th-fav-toggle/,
                "the remote-shadow view hides the toggle: the mark is this daemon's");
