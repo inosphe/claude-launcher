@@ -95,10 +95,10 @@ def _live(session, cwd):
     return info
 
 
-def _kept(session, cwd):
+def _kept(session, cwd, **kw):
     spend = tokenusage.budget()
     try:
-        return exited_rows.attach(session, spend, cwd)
+        return exited_rows.attach(session, spend, cwd, **kw)
     finally:
         spend.release()
 
@@ -126,6 +126,67 @@ def test_the_kept_row_answers_what_the_live_path_answers(home, tmp_path):
     assert first == live and again == live
     assert live["context"]["tokens"] > 0
     assert live["tool_calls"] == 2 and live[tokenusage.INFO_KEY]["output"] == 300
+
+
+def test_the_list_does_not_pay_for_readings_it_drops(home, tmp_path, monkeypatch):
+    """``skip``: a caller that drops ``context``/``token_usage`` does not read
+    the transcript for them (claunch-md4we). On this machine's first build
+    after a restart that was 2,740 ended rows' whole transcripts, read and
+    then popped from every rail row."""
+    now = time.time()
+    session, _ = _session(tmp_path, _turn("m1", now - 30, read=42_000, out=300, tools=2))
+    reads = []
+    real_ctx = ctxsize.for_session
+    real_tok = tokenusage.for_session
+    monkeypatch.setattr(ctxsize, "for_session",
+                        lambda sdef: reads.append("context") or real_ctx(sdef))
+    monkeypatch.setattr(tokenusage, "for_session",
+                        lambda sdef, spend=None: reads.append("token_usage")
+                        or real_tok(sdef, spend))
+    row = _kept(session, session.sdef.cwd, skip={"context", tokenusage.INFO_KEY})
+    assert reads == []                       # neither transcript read ran
+    assert "context" not in row and tokenusage.INFO_KEY not in row
+    # What the list does draw is still there: the tool count comes off the
+    # same parse without the context figure, and the rest are their own reads.
+    assert row["tool_calls"] == 2
+    # The rest of the row is unchanged: only the two dropped readings are
+    # missing, so the list's answer for this row is what it was before.
+    full = _kept(session, session.sdef.cwd)
+    for key in ("context", tokenusage.INFO_KEY):
+        full.pop(key, None)
+    assert row == full
+
+
+def test_a_row_read_without_a_reading_is_read_again_for_a_caller_that_wants_it(
+        home, tmp_path, monkeypatch):
+    """A kept row holds what its first reader asked for. A later caller that
+    wants a skipped reading gets a fresh read, not the thin row."""
+    now = time.time()
+    session, _ = _session(tmp_path, _turn("m1", now - 30, read=42_000, out=300, tools=2))
+    cwd = session.sdef.cwd
+    thin = _kept(session, cwd, skip={"context", tokenusage.INFO_KEY})
+    assert tokenusage.INFO_KEY not in thin
+    full = _kept(session, cwd)
+    assert full[tokenusage.INFO_KEY]["output"] == 300
+    assert full["context"]["tokens"] > 0
+    # The same caller again answers from the kept full row -- a row that
+    # holds more than asked is served, not read again.
+    assert _kept(session, cwd, skip={"context", tokenusage.INFO_KEY}) == full
+
+
+def test_a_skipped_row_still_answers_everything_the_list_draws(home, tmp_path):
+    """The list's answer for an ended row is the same with and without the
+    skip: the two readings it omits are the two it already popped
+    (``api.EXITED_ROW_AGGREGATES``)."""
+    now = time.time()
+    session, _ = _session(tmp_path, _turn("m1", now - 30, read=42_000, out=300, tools=2))
+    cwd = session.sdef.cwd
+    thin = _kept(session, cwd, skip={"context", tokenusage.INFO_KEY})
+    kept = _kept(session, cwd)
+    for row in (thin, kept):
+        row.pop("context", None)
+        row.pop(tokenusage.INFO_KEY, None)
+    assert thin == kept
 
 
 def test_later_polls_do_not_run_the_readers_until_a_file_changes(home, tmp_path, monkeypatch):
@@ -262,6 +323,18 @@ def test_the_session_list_reads_an_exited_row_once(home, tmp_path, monkeypatch):
     real = ctxsize.attach
     monkeypatch.setattr(ctxsize, "attach",
                         lambda s: reads.append(s.sdef.name) or real(s))
+    # The exited row's transcript is no longer read for the two readings the
+    # rail drops (claunch-md4we): the per-row read that remains is the tool
+    # count's parse, once after the exit.
+    exited_reads = []
+    real_times = ctxsize.tool_times_for_session
+    monkeypatch.setattr(ctxsize, "tool_times_for_session",
+                        lambda sdef: exited_reads.append(sdef.name) or real_times(sdef))
+    spend_reads = []
+    real_spend = tokenusage.for_session
+    monkeypatch.setattr(tokenusage, "for_session",
+                        lambda sdef, spend=None: spend_reads.append(sdef.name)
+                        or real_spend(sdef, spend))
 
     async def run():
         from aiohttp.test_utils import TestClient, TestServer
@@ -287,7 +360,11 @@ def test_the_session_list_reads_an_exited_row_once(home, tmp_path, monkeypatch):
                 assert resp.status == 200
                 bodies.append({s["name"]: s for s in (await resp.json())["sessions"]})
             assert reads.count("live") == 3
-            assert reads.count("done") == 1
+            assert reads.count("done") == 0       # not read through the live path
+            assert exited_reads.count("done") == 1
+            assert spend_reads.count("done") == 0  # its spend is never read
+            assert "context" not in bodies[2]["done"]
+            assert tokenusage.INFO_KEY not in bodies[2]["done"]
             assert bodies[0]["done"]["prs"] == bodies[2]["done"]["prs"]
             assert [p["number"] for p in bodies[2]["done"]["prs"]] == [3]
         finally:
