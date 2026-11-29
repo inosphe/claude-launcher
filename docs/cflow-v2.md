@@ -695,11 +695,16 @@ ask 레코드의 `expired`에 남긴다. 다음 질문의 라우팅은 같은 �
   - 시작을 실행한 쪽(세션의 MCP 서버나 CLI)이 `POST /api/cflow2/slot {cwd, scope}`로
     그 디렉터리를 알린다(`runtime.announce_slot`, 최선 노력). 시계는 슬롯이 있는 동안
     그 디렉터리를 스캔하고, 없어지면 버린다(`Cflow2Clock.remember_cwd`).
-  - 데몬 재기동은 메모리의 집합을 잃으므로, 기동 때 직전 시계의 하트비트 파일
-    (`cflow2_clock.json`, 살아 있는 슬롯이 남은 디렉터리만)에서 되싣는다
-    (`Cflow2Clock._seed_extra_cwds`).
+  - 데몬 재기동은 메모리의 집합을 잃으므로, 시계가 그 집합을 데몬 상태 디렉터리의
+    `cflow2-cwds.json`에 적고 기동 때 다시 싣는다(`_persist_extra_cwds`,
+    `_seed_extra_cwds`). 하트비트 파일(`cflow2_clock.json`)을 쓰지 않는 이유는
+    정상 종료가 그 파일을 지우기 때문이다(`shutdown` → `clear_heartbeat`) —
+    재기동이 바로 이 저장소가 필요한 경로다. 되실을 때 각 디렉터리에 이 데몬이 모는
+    슬롯이 남았는지 다시 확인하고, 사라진 것은 버린다.
   - 레지스트리는 닫을 때 세션의 모든 행이 아니라 **그 슬롯(cwd)의 행**만 비교한다
     (`GateRegistry.sync`). 그래야 두 슬롯이 패스마다 서로의 게이트를 닫지 않는다.
+    디렉터리가 스캔 집합에서 빠지면(슬롯이 사라짐) 그 cwd의 열린 행은 `run ended`로
+    닫힌다(`GateRegistry.close_cwd`) — 비교할 슬롯이 없어 영원히 열린 채 남지 않는다.
   - `/api/cflow2/rail`의 행은 세션 하나에 하나다. 행의 정체성(`cwd`·`scope`·`run`·
     `status`·`current`)은 세션 cwd 슬롯이고, 다른 슬롯은 `answers[]`(각 항목에 그
     슬롯의 `cwd`·`scope`·`run`이 붙는다)·`owed`·`optional`·`urgent_asks`를 보탠다.

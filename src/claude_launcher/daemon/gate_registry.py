@@ -209,6 +209,39 @@ class GateRegistry:
             log.info("gate registry: %s opened %d, closed %d", session, opened, closed)
         return opened, closed
 
+    def close_cwd(self, cwd: str, reason: str, *,
+                  now: Optional[float] = None) -> int:
+        """Close every open gate recorded for the slot directory ``cwd``.
+
+        Used when the directory leaves the clock's scan set (its slots are
+        gone, claunch-gwxi6): nobody can answer a gate there any more, so it
+        closes as ``run ended`` instead of standing in ``/api/gates``. The
+        comparison in :meth:`sync` cannot do this itself -- it only ever sees
+        the slots still scanned."""
+        at = time.time() if now is None else float(now)
+        want = _same_dir_key(cwd)
+        if not want:
+            return 0
+        closed = 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT seq, cwd FROM gates WHERE closed_at IS NULL").fetchall()
+                for r in rows:
+                    if _same_dir_key(r["cwd"] or "") != want:
+                        continue
+                    conn.execute(
+                        "UPDATE gates SET closed_at = ?, close_reason = ? WHERE seq = ?",
+                        (at, reason, r["seq"]))
+                    closed += 1
+                conn.commit()
+            finally:
+                conn.close()
+        if closed:
+            log.info("gate registry: closed %d gate(s) of %s (%s)", closed, cwd, reason)
+        return closed
+
     def close_session(self, session: str, reason: str, *,
                       now: Optional[float] = None) -> int:
         """Close every open gate of ``session`` with ``reason``. Returns how many."""

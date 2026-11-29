@@ -9479,17 +9479,21 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     # (claunch-gwxi6): its gates belong on the same row, so the row is what a
     # person sees and answers from. The session-directory pairs come first --
     # the first pair of a name is the row's identity -- and an archived
-    # session's slots are never re-read here.
-    clock = request.app.get("cflow2_clock")
-    if clock is not None:
-        filed_names = {name for name, _ in filed}
-        here = {(name, cflow_state.resolve_cwd(cwd)) for name, cwd in pairs}
-        for name, cwd in clock.slot_pairs(None):
-            if name in filed_names or (name, cflow_state.resolve_cwd(cwd)) in here:
-                continue
-            pairs.append((name, cwd))
+    # session's slots are never re-read here. The clock's directory walk runs
+    # in the read's thread, not on the event loop: this endpoint is polled
+    # every couple of seconds by every open dashboard.
+    base_pairs = list(pairs)
 
     def read() -> dict:
+        pairs = list(base_pairs)
+        clock = request.app.get("cflow2_clock")
+        if clock is not None:
+            filed_names = {name for name, _ in filed}
+            here = {(name, cflow_state.resolve_cwd(cwd)) for name, cwd in pairs}
+            for name, cwd in clock.slot_pairs(None):
+                if name in filed_names or (name, cflow_state.resolve_cwd(cwd)) in here:
+                    continue
+                pairs.append((name, cwd))
         rows = cflow2_web.rail_entries(pairs, registry=gates, settled=settled,
                                        filed=filed)
         if gates is not None:

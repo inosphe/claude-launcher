@@ -17,8 +17,9 @@ the slot a press must post to.
 
 from __future__ import annotations
 
-import json
+import shutil
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -184,37 +185,115 @@ def test_a_directory_is_taken_only_for_a_slot_this_daemon_drives(tmp_path, reg):
 # -- a restart keeps the directory ----------------------------------------- #
 
 
-def test_the_previous_clock_heartbeat_seeds_the_next_one(tmp_path, reg):
-    """A daemon restart loses the in-memory set; the heartbeat the previous
-    clock wrote names the directories it scanned, and one that still holds a
-    live slot is taken up again."""
+def test_the_written_set_is_taken_up_by_the_next_clock(tmp_path, reg):
+    """A restart loses the in-memory set; the clock writes its outer
+    directories to ``cflow2-cwds.json`` and the next clock takes up the ones
+    that still hold a slot this daemon drives."""
     a, b = tmp_path / "a", tmp_path / "b"
     a.mkdir()
     b.mkdir()
     _start(b)
-    executors.write_heartbeat([str(a), str(b)], 5)
+    mgr = FakeManager(FakeSession("s1", str(a)))
 
-    clock = _clock(FakeManager(FakeSession("s1", str(a))))
-    clock._seed_extra_cwds()
+    first = _clock(mgr)
+    assert first.remember_cwd(str(b)) is True
 
-    assert str(b) in clock.cwds()
+    second = _clock(mgr)
+    second._seed_extra_cwds()
+
+    assert str(b) in second.cwds()
+    assert ("s1", str(b)) in second.slot_pairs(None)
 
 
-def test_a_stale_heartbeat_is_not_taken_up(tmp_path, reg):
+def test_a_clean_shutdown_does_not_lose_the_set(tmp_path, reg):
+    """The reported bug (review of PR #1777): a normal shutdown clears the
+    heartbeat, so seeding from it read nothing on the path it exists for. The
+    set is written to its own file, which the shutdown does not touch."""
+    import asyncio
+
     a, b = tmp_path / "a", tmp_path / "b"
     a.mkdir()
     b.mkdir()
     _start(b)
-    path = executors.heartbeat_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({
-        "pid": 1, "ts": time.time() - 10 * executors.HEARTBEAT_STALE,
-        "poll": 5, "cwds": [str(b)]}), encoding="utf-8")
+    mgr = FakeManager(FakeSession("s1", str(a)))
 
+    async def cycle():
+        first = _clock(mgr)
+        first.start()
+        try:
+            assert first.remember_cwd(str(b)) is True
+        finally:
+            await first.shutdown()
+        assert not executors.read_heartbeat(), "a clean shutdown clears the heartbeat"
+
+        second = _clock(mgr)
+        second._seed_extra_cwds()
+        return second.slot_pairs(None)
+
+    pairs = asyncio.run(cycle())
+    assert ("s1", str(b)) in pairs
+
+
+def test_a_seeded_directory_that_lost_its_slot_is_dropped(tmp_path, reg):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    _start(b)
+    mgr = FakeManager(FakeSession("s1", str(a)))
+    first = _clock(mgr)
+    first.remember_cwd(str(b))
+
+    shutil.rmtree(b / ".cflow2")
+
+    second = _clock(mgr)
+    second._seed_extra_cwds()
+    assert str(b) not in second.cwds()
+
+
+def test_the_outer_directory_bound_is_enforced(tmp_path, reg):
+    """The cap sits where a directory enters the set, so the announcement,
+    the in-process dispatcher and the boot all obey it (review of #1777)."""
+    a = tmp_path / "a"
+    a.mkdir()
+    mgr = FakeManager(FakeSession("s1", str(a)))
+    clock = _clock(mgr)
+    made = []
+    for i in range(cflow2_clock.MAX_EXTRA_CWDS):
+        d = tmp_path / f"outer{i}"
+        slot = d / ".cflow2" / "runs" / "s1@main"
+        slot.mkdir(parents=True)
+        (slot / "state.json").write_text("{}", encoding="utf-8")
+        made.append(d)
+        assert clock.remember_cwd(str(d)) is True, i
+
+    extra = tmp_path / "outer-over"
+    slot = extra / ".cflow2" / "runs" / "s1@main"
+    slot.mkdir(parents=True)
+    (slot / "state.json").write_text("{}", encoding="utf-8")
+
+    assert clock.remember_cwd(str(extra)) is False
+    assert str(extra) not in clock.cwds()
+    # The dispatcher path obeys the same bound.
+    assert clock._add_extra_cwd(str(extra)) is False
+
+
+def test_a_vanished_slot_directory_closes_its_open_gates(tmp_path, reg):
+    """A slot whose directory went away cannot be compared any more; its open
+    rows close instead of standing in ``/api/gates`` forever."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    _start(b)
     clock = _clock(FakeManager(FakeSession("s1", str(a))))
-    clock._seed_extra_cwds()
+    clock.remember_cwd(str(b))
+    clock.sync_gates()
+    assert len(reg.open_gates()) == 1
 
-    assert str(b) not in clock.cwds()
+    shutil.rmtree(b / ".cflow2")
+    clock.sync_gates()
+
+    assert reg.open_gates() == {}
+    assert reg.rows(state="closed")[0]["close_reason"] == gate_registry.CLOSE_RUN_ENDED
 
 
 # -- the rail row gathers the slots ---------------------------------------- #
@@ -336,3 +415,19 @@ def test_the_slot_endpoint_asks_the_clock_to_scan_the_directory(tmp_path):
     assert body["remembered"] is True
     assert seen == [str(target)]
     assert bad_status == 400
+
+
+# -- the dashboard reads the answer's slot --------------------------------- #
+
+
+def test_the_dashboard_keys_and_presses_use_the_answers_slot():
+    """A merged row may carry two runs of the same workflow -- same instance
+    ids, same kinds. The card key and the strip's press body must both take
+    the answer's own slot, or the outer gate raises no card and its Move
+    goes to the wrong checkout (review of PR #1777)."""
+    js = (Path(__file__).resolve().parents[1]
+          / "src/claude_launcher/web/static/app.js").read_text(encoding="utf-8")
+    assert 'const slot = [a.run || r.run, a.instance || "", a.kind].join("|");' in js
+    assert "const body = { cwd: a.cwd || r.cwd, scope: a.scope || r.scope, node: a.instance };" in js
+    assert "const slot = { cwd: a.cwd || r.cwd, scope: a.scope || r.scope };" in js
+    assert "session, cwd: a.cwd || r.cwd, scope: a.scope || r.scope," in js

@@ -28198,7 +28198,7 @@ function termCflow2Answers(r, a, session) {
   if (a.kind === "move") {
     // the driver's move request (flow_request_move): the run page's Move / Refuse
     // (a.report: the report kind -- report this task as a.outcome, claunch-vwmoj)
-    const slot = { cwd: r.cwd, scope: r.scope };
+    const slot = { cwd: a.cwd || r.cwd, scope: a.scope || r.scope };
     return withWake([
       {
         label: a.report ? `Report '${a.outcome}'` : `Move to '${what}'`, cls: "approve",
@@ -28792,11 +28792,15 @@ function personGateRecords() {
     // its gates raise no card; the run page still answers them.
     for (const a of (gated && r.answers) || []) {
       if (!a || !a.kind) continue;
-      const slot = [r.run, a.instance || "", a.kind].join("|");
+      // The answer's own slot first (claunch-gwxi6): a row may gather a run
+      // in another checkout, whose instance ids and kind match the row's
+      // own run -- keying on r.run would collide and raise no card.
+      const slot = [a.run || r.run, a.instance || "", a.kind].join("|");
       rowRecs.push({
         id: a.kind === "ask" && a.ask ? String(a.ask)
           : a.kind === "move" && a.request ? `move|${a.request}` : `v2|${slot}`,
-        session, cwd: r.cwd, scope: r.scope, workflow: r.workflow, version: 2,
+        session, cwd: a.cwd || r.cwd, scope: a.scope || r.scope,
+        workflow: r.workflow, version: 2,
         kind: a.kind, label: a.label || a.instance || a.kind,
         // which plan gate a plan wait is (claunch-kjh99); absent otherwise
         gate: a.gate || "",
