@@ -77,6 +77,10 @@ TOOL_PATH = "tools/preview_land.py"
 PRINCIPAL = "merge-train"
 #: Seconds the tool may run for one train before it is stopped.
 TOOL_TIMEOUT = 3600.0
+#: Seconds a measurement may sit in the window queue before it gives up. A
+#: queue wait is not a measurement, so it does not follow ``TOOL_TIMEOUT``
+#: (s7431 review): half an hour, which the daemon's own settings can raise.
+WINDOW_WAIT = 1800.0
 #: Seconds the tool may take to answer one ``--advance-to`` question.
 ADVANCE_TIMEOUT = 600.0
 #: The window priority a train asks with: below the default, as the post-merge

@@ -710,7 +710,7 @@ def test_ensure_commit_fetches_a_tip_only_the_remote_has(tmp_path, repo):
 def test_config_carries_the_bounds_and_keeps_the_defaults():
     defaults = clock_mod.config({})
     assert defaults["timeout"] == merge_train.TOOL_TIMEOUT
-    assert defaults["window_wait"] == merge_train.TOOL_TIMEOUT
+    assert defaults["window_wait"] == merge_train.WINDOW_WAIT
     assert defaults["workers"] == merge_train.WORKERS
     raised = clock_mod.config({"merge_train_timeout": 5400, "merge_train_window_wait": 1800,
                                "merge_train_workers": 2})
@@ -718,14 +718,14 @@ def test_config_carries_the_bounds_and_keeps_the_defaults():
     assert raised["workers"] == 2
     # raising the tool bound must not lengthen the queue for a window grant
     assert clock_mod.config({"merge_train_timeout": 5400})["window_wait"] == \
-        merge_train.TOOL_TIMEOUT
+        merge_train.WINDOW_WAIT
     # a value nobody can use falls back to the constant rather than the clock
     # starting a train that measures for -1 seconds or with zero workers, and
     # inf/nan (which float() accepts) are not bounds a runner can honour
     for bad in ("soon", -5, 0, float("inf"), float("nan"), "inf", "nan"):
         cfg = clock_mod.config({"merge_train_timeout": bad, "merge_train_window_wait": bad})
         assert cfg["timeout"] == merge_train.TOOL_TIMEOUT, bad
-        assert cfg["window_wait"] == merge_train.TOOL_TIMEOUT, bad
+        assert cfg["window_wait"] == merge_train.WINDOW_WAIT, bad
     assert clock_mod.config({"merge_train_workers": 0})["workers"] == 1
 
 
@@ -744,7 +744,7 @@ def test_the_store_defaults_are_the_tool_constants():
     from claude_launcher import store as cfg_store
 
     assert cfg_store.DAEMON_DEFAULTS["merge_train_timeout"] == merge_train.TOOL_TIMEOUT
-    assert cfg_store.DAEMON_DEFAULTS["merge_train_window_wait"] == merge_train.TOOL_TIMEOUT
+    assert cfg_store.DAEMON_DEFAULTS["merge_train_window_wait"] == merge_train.WINDOW_WAIT
     assert cfg_store.DAEMON_DEFAULTS["merge_train_workers"] == merge_train.WORKERS
 
 
