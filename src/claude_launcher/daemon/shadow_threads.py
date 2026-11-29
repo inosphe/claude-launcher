@@ -144,6 +144,29 @@ def _one_line(value, limit: int = thread_store.MAX_TITLE) -> str:
     return " ".join(_visible(w) for w in str(value or "").split())[:limit]
 
 
+def _seq(value):
+    """One of a thread's seq numbers as an int, or None when the value is not
+    one. Used on both ends of the peer meta (claunch-b4myo)."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _seq_pair(source: dict):
+    """The ``(closed_seq, last_seq)`` pair a peer sent, or ``(None, None)``.
+
+    Both keys must be present and numeric: a guest counts from a pair, never
+    from one of them, and a key the peer left out (an older daemon) means
+    "unknown", which the store keeps apart from zero (claunch-b4myo)."""
+    if "closed_seq" not in source or "last_seq" not in source:
+        return None, None
+    closed, last = _seq(source.get("closed_seq")), _seq(source.get("last_seq"))
+    if closed is None or last is None:
+        return None, None
+    return closed, last
+
+
 def framed_block(machine: str, meta: dict, text: str, *, removed: bool = False) -> str:
     """The block a guest's daemon types for a thread of daemon ``machine``
     (claunch-e3j7m). The head line is this daemon's -- the thread id, title
@@ -210,7 +233,13 @@ def deliver_remote(app, session: str, machine: str, text: str, tid: str = "", *,
                 # guest daemon's list can show it next to the title. A peer
                 # that does not know these keys ignores them.
                 "topic_summary": row.get("topic_summary") or "",
-                "topic_by": row.get("topic_by") or ""}
+                "topic_by": row.get("topic_by") or "",
+                # The seqs the guest needs to count what arrived after the
+                # close (claunch-b4myo). Both travel together: the guest
+                # counts only from a pair, and a peer that does not know the
+                # keys ignores them.
+                "closed_seq": _seq(row.get("closed_seq")),
+                "last_seq": _seq(row.get("last_seq"))}
     except thread_store.ThreadError:
         meta = {"id": tid}
     body = {"thread": meta, "text": text, "removed": bool(removed)}
@@ -293,7 +322,14 @@ def _refresh_pointer(app, actor: str, pointer: dict, res) -> None:
                                         topic_summary=(str(t.get("topic_summary") or "")
                                                        if "topic_summary" in t else None),
                                         topic_by=(str(t.get("topic_by") or "")
-                                                  if "topic_by" in t else None))
+                                                  if "topic_by" in t else None),
+                                        # The seqs behind a closed thread's
+                                        # "new posts" (claunch-b4myo); a host
+                                        # that sends neither leaves the stored
+                                        # pair alone, and the count stays
+                                        # unknown rather than becoming zero.
+                                        closed_seq=_seq_pair(t)[0],
+                                        last_seq=_seq_pair(t)[1])
     except thread_store.ThreadError:
         pass
 
@@ -510,6 +546,7 @@ def install(app, core: dict) -> None:
             await asyncio.to_thread(threads.remote_guest_drop, session, machine, tid)
         else:
             try:
+                seqs = _seq_pair(meta)
                 await asyncio.to_thread(threads.remote_guest_put, session, machine, tid,
                                         owner=str(meta.get("session") or ""),
                                         title=str(meta.get("title") or ""),
@@ -521,7 +558,11 @@ def install(app, core: dict) -> None:
                                         topic_summary=(str(meta.get("topic_summary") or "")
                                                        if "topic_summary" in meta else None),
                                         topic_by=(str(meta.get("topic_by") or "")
-                                                  if "topic_by" in meta else None))
+                                                  if "topic_by" in meta else None),
+                                        # Same rule for the seq pair behind the
+                                        # closed thread's new-post count
+                                        # (claunch-b4myo).
+                                        closed_seq=seqs[0], last_seq=seqs[1])
             except thread_store.ThreadError as exc:
                 return _json_error(400, str(exc))
         block = framed_block(machine, meta, text, removed=body.get("removed") is True)

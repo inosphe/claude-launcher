@@ -233,7 +233,11 @@ const bubbleFire = (node, type = "click") => {
      // thread that moved (claunch-6kemz).
      topic_summary: "로그 형식 결정을 기다리는 중\n둘째 줄은 대기 이유", topic_by: "agent",
      topic_at: "2026-10-13T00:00:02+00:00"},
-    {id: "th-2", title: "Old topic", status: "closed", opened_by: "agent", last_seq: 1, last: null},
+    {id: "th-2", title: "Old topic", status: "closed", opened_by: "agent", last_seq: 1, last: null,
+     // a known zero: the daemon counted and there is nothing new
+     // (claunch-8aw16.16). An *unknown* count is null and folds nothing
+     // (claunch-b4myo, the block near the end of this harness).
+     new_posts: 0},
   ];
   const messages = {"th-1": [
     {seq: 1, author: "user", body: "<b>why json?</b>", at: "2026-10-13T00:00:00+00:00"},
@@ -2818,6 +2822,74 @@ const bubbleFire = (node, type = "click") => {
     more.fire("click");
     await settle();
     assert.equal(ch.querySelectorAll(".th-item").length, 26, "the rest of the live rows are drawn");
+    P.unmount();
+  }
+
+  /* claunch-b4myo: a closed remote thread whose host never sent its seqs has
+     new_posts null. Unknown is not zero -- folding it would hide posts nobody
+     counted -- so it stays in the live list with a plain 「닫힘」, while a row
+     with a known zero still waits under the toggle. The two rows differ only
+     in that field, so the fold rule is what is measured. */
+  {
+    const rows = [
+      {id: "th-u", title: "Unknown count", status: "closed", new_posts: null,
+       opened_by: "agent", last_seq: 4, last: null},
+      {id: "th-z", title: "Known zero", status: "closed", new_posts: 0,
+       opened_by: "agent", last_seq: 2, last: null},
+    ];
+    const uapi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) doc = {session: "s1", threads: rows.slice(), open: 0, agent_seq: 0};
+      else if (p.startsWith("/api/threads/th-")) doc = {thread: rows[0], messages: []};
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const uh = document.createElement("div");
+    P.mount(uh, "s1", {api: uapi, storageKey: "uk"});
+    await settle();
+    assert.deepEqual(uh.querySelectorAll(".th-item").map((i) => i.dataset.id), ["th-u"],
+                     "a closed row whose count is unknown is not folded away");
+    const uItem = uh.querySelectorAll(".th-item").find((i) => i.dataset.id === "th-u");
+    const uChip = uItem.all().find((x) => x.classList.contains("th-chip"));
+    assert.equal(uChip.textContent, "닫힘", "no count is drawn for an unknown one");
+    assert.ok(uh.querySelector(".th-closed-toggle"), "the known-zero row still waits under the toggle");
+    uh.querySelector(".th-closed-toggle").fire("click");
+    await settle();
+    assert.deepEqual(uh.querySelectorAll(".th-item").map((i) => i.dataset.id), ["th-u", "th-z"]);
+    P.unmount();
+  }
+
+  /* claunch-b4myo, the screen the issue names: a remote (another daemon's)
+     closed thread drawn in the guest section. The row carries the host's count
+     now, so its chip says how many arrived after the close; a host that sent
+     no seqs leaves the count unknown and the chip draws no number. */
+  {
+    const remoteRow = (id, extra) => ({
+      id, session: "s9", title: `remote ${id}`, status: "closed", last_seq: 5,
+      guests: [{session: "s1", invited_by: "user"}],
+      guest: {invited_by: "user", unread: 0, owner_unread: 0},
+      remote: "pcA", favorite: false, last: {author: "user", body: "new"},
+      ...extra,
+    });
+    const rows = [remoteRow("th-r1", {new_posts: 2}), remoteRow("th-r2", {new_posts: null})];
+    const rapi = async (p) => {
+      let doc = {};
+      if (p.startsWith("/api/threads?session=")) {
+        doc = {session: "s1", threads: [], guest_threads: rows.slice(), open: 0, agent_seq: 0};
+      } else if (p.startsWith("/api/threads/th-")) {
+        const t = rows.find((r) => p.startsWith(`/api/threads/${r.id}?`)) || rows[0];
+        doc = {thread: t, messages: []};
+      }
+      return {ok: true, status: 200, json: async () => doc};
+    };
+    const rh = document.createElement("div");
+    P.mount(rh, "s1", {api: rapi, storageKey: "rk"});
+    await settle();
+    const items = rh.querySelectorAll(".th-item");
+    const chips = (id) => items.find((i) => i.dataset.id === id).all()
+      .filter((x) => x.classList.contains("th-chip") && !x.classList.contains("th-chip-owner"));
+    assert.equal(chips("th-r1")[0].textContent, "닫힘 · 새 글 2",
+                 "a remote closed thread says how many came after the close");
+    assert.equal(chips("th-r2")[0].textContent, "닫힘", "an unknown count draws no number");
     P.unmount();
   }
 
