@@ -9,6 +9,7 @@ detached HEAD, a bare repository, and a directory that is no checkout at all.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -123,3 +124,40 @@ def test_the_reading_spawns_no_git(repo, monkeypatch):
 
     monkeypatch.setattr(mod.subprocess, "run", boom)
     assert worktree.current_branch(repo) == "trunk"
+
+
+def _repo_at(path, branch):
+    path.mkdir(parents=True)
+    git("init", "-q", "-b", branch, cwd=path)
+    git("config", "user.email", "t@example.invalid", cwd=path)
+    git("config", "user.name", "t", cwd=path)
+    (path / "f.txt").write_text(branch, encoding="utf-8")
+    git("add", "-A", cwd=path)
+    git("commit", "-qm", branch, cwd=path)
+    return path
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink creation needs a privilege there")
+def test_a_symlinked_directory_answers_through_its_target(tmp_path):
+    """git resolves the physical path before it looks for a repository. The
+    link's own parent is a different checkout here, so answering from it
+    would name the wrong repository's branch."""
+    other = _repo_at(tmp_path / "other", "branch-other")
+    home = _repo_at(tmp_path / "home", "branch-home")
+    link = home / "link"
+    os.symlink(str(other), str(link), target_is_directory=True)
+    assert oracle(link) == "branch-other"
+    assert worktree.current_branch(link) == "branch-other"
+
+
+def test_a_fixture_directory_that_looks_bare_does_not_end_the_walk(repo):
+    """``HEAD`` plus ``objects`` is not a git directory: git also wants
+    ``refs``. A fixtures tree shaped like one used to stop the walk and
+    answer "no branch" for the checkout above it."""
+    fixture = repo / "fixtures"
+    (fixture / "objects").mkdir(parents=True)
+    (fixture / "HEAD").write_text("ref: refs/heads/not-a-repo\n", encoding="utf-8")
+    below = fixture / "sample"
+    below.mkdir()
+    assert oracle(below) == "trunk"
+    assert worktree.current_branch(below) == "trunk"

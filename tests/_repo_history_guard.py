@@ -61,29 +61,33 @@ the shape a new one would be written in.
 And one thing it sees and lets through
 --------------------------------------
 :data:`EXEMPT_CALLERS` is a short table of places that may make an otherwise
-refused read, each with its reason written beside it. There are two entries,
-and what put each one there is a measurement rather than an argument: replace
-the value the product code reads with a sentinel, and if the tests under it
-stay green, the read is real but the *dependency* is not.
+refused read, each with its reason written beside it. There is one entry, and
+what put it there is a measurement rather than an argument: replace the value
+the product code reads with a sentinel, and if the tests under it stay green,
+the read is real but the *dependency* is not.
 
-The first is ``worktree.current_branch``. Six tests reach ``git rev-parse
---abbrev-ref HEAD`` through it because the product code under them builds a
-display label; with ``current_branch`` replaced by one that returns a fixed
-sentinel for this repository, those three modules are ``83 passed in 35.25s``.
-A branch name they depended on could not survive being replaced.
-
-The second is ``daemon/runtime_state.code_snapshot``, which reads ``rev-parse
-HEAD`` at boot so ``daemon.json`` can say which commit the daemon loaded --
-the only moment that is knowable, since an edit or a checkout afterwards
-erases it. Same measurement: with the boot path passing no snapshot,
+It is ``daemon/runtime_state.code_snapshot``, which reads ``rev-parse HEAD``
+at boot so ``daemon.json`` can say which commit the daemon loaded -- the only
+moment that is knowable, since an edit or a checkout afterwards erases it.
+Same measurement: with the boot path passing no snapshot,
 ``test_restart_gate`` goes green (``34 passed``, the remaining three failures
-being ``test_daemon_wedge``, red on the untouched base as well). Both rows are
-the same shape -- product code reading its own checkout while a test happens
-to be driving it -- and neither is a test asking for the value.
+being ``test_daemon_wedge``, red on the untouched base as well).
+
+``worktree.current_branch`` used to hold the other row, for ``git rev-parse
+--abbrev-ref HEAD``. It stopped being a caller when it stopped spawning git:
+it reads the checkout's ``HEAD`` file directly now, so there is no subprocess
+for this file to see and the row would license a command nothing makes. An
+entry is an exception to a refused call; kept after its caller stopped
+calling, it is an exception to nothing, and it hides the day something else
+uses that command.
+
+The remaining row keeps the shape the retired one had -- product code reading
+its own checkout while a test happens to be driving it -- and it is not a
+test asking for the value.
 
 An entry names a caller **and** the one command that caller may make. Both
 halves are load-bearing. Without the caller, the command is blanket-allowed
-and a test asserting on this repository's branch sails through. Without the
+and a test asserting on this repository's HEAD sails through. Without the
 command, an exempt frame licenses whatever else runs beneath it -- rule (a)
 skips test frames deliberately, so a test that intercepted
 ``subprocess.run`` and dispatched a different read would ride through on
@@ -351,8 +355,8 @@ def offending(
 #: when that function is somewhere on the stack.
 EXEMPT_CALLERS = (
     (
-        "claude_launcher/worktree.py",
-        "current_branch",
+        "claude_launcher/daemon/runtime_state.py",
+        "code_snapshot",
         # The one command this caller may make. Without it the exemption is
         # about *who* asks and not *what* they asked, and it spreads: a test
         # that intercepts ``subprocess.run`` and dispatches some other read
@@ -360,34 +364,8 @@ EXEMPT_CALLERS = (
         # rule (a) skips test frames on purpose. Nothing does that today.
         # Naming the command keeps each row's reach inside that row, which is
         # what has to be true before the table is ever allowed to grow.
-        ("rev-parse", "--abbrev-ref", "HEAD"),
-        # A full sweep of this branch found six tests (test_prompt_input x2,
-        # test_cli x3, test_spawn_api x1) reaching `git rev-parse --abbrev-ref
-        # HEAD` through here. None of them asks for it: they exercise
-        # cli/attach/api against a session whose cwd is this checkout, and
-        # `worktree.pane_label` reads the branch to build a *display label*.
         #
-        # The read is real and the guard was right to see it -- a branch name
-        # is a ref, and two commits with one tree sit on different branches.
-        # What is missing is a dependency: those six are green on master, on
-        # every worker branch this fleet has run them from, and on the
-        # integration previews -- names that all differ. A test whose outcome
-        # turned on the branch name could not have survived that.
-        #
-        # So the exemption is about the *caller*, not about the command:
-        # `rev-parse --abbrev-ref HEAD` written in a test module is still a
-        # hard stop. What is allowed is product code reading its own checkout
-        # for a label while a test happens to be driving it.
-        #
-        # Left on the board rather than closed: claunch-l8lh.
-        "product code reading the branch for a display label; no assertion "
-        "in this suite turns on it -- see claunch-l8lh",
-    ),
-    (
-        "claude_launcher/daemon/runtime_state.py",
-        "code_snapshot",
-        # The one command, for the same reason the row above names one. The
-        # caller makes four git calls at boot and this is the only one that
+        # The caller makes four git calls at boot and this is the only one that
         # reaches the guard: ``rev-parse --show-toplevel`` names no revision,
         # and the dirty set is read with ``diff-index`` against the sha this
         # call returned plus ``ls-files --others`` -- which is the idiom this
@@ -430,17 +408,17 @@ def exempt() -> Optional[tuple]:
 
     The exemption covers *product code reading its own checkout*, so it is
     withdrawn the moment a test is the one asking. That is the difference
-    between the six the sweep found -- which drive ``cli``/``attach``/``api``
-    and never mention the branch -- and the case the guard exists for: a test
-    that calls ``current_branch`` against this repository and asserts on what
-    comes back. The first cannot depend on the branch name; the second is the
-    definition of depending on it.
+    between driving the daemon's boot path, where the snapshot is recorded as
+    a side effect of starting, and the case the guard exists for: a test that
+    calls ``code_snapshot`` against this repository and asserts on what comes
+    back. The first cannot depend on the value; the second is the definition
+    of depending on it.
 
     Checked here rather than argued in a comment. The claim that "no test
-    asks for the branch" was established by grep, and this file exists
-    because a hand-grepped premise went stale. So the premise is machinery:
-    if a test module is the direct caller, ``None`` comes back and the read
-    is a hard stop like any other.
+    asks for the snapshot" was established by measurement, and this file
+    exists because a hand-checked premise went stale. So the premise is
+    machinery: if a test module is the direct caller, ``None`` comes back and
+    the read is a hard stop like any other.
     """
     import inspect
 
@@ -490,39 +468,42 @@ def decide(frames: Sequence) -> Optional[tuple]:
     Two questions, in order, and each was wrong once before it was right:
 
     (a) **Did this call come out of the exempt module?** Otherwise a deeper,
-        unrelated git call is exempt for as long as ``current_branch`` sits on
+        unrelated git call is exempt for as long as ``code_snapshot`` sits on
         the stack. Frames belonging to a *test* are skipped here rather than
         counted: a test that monkeypatches ``subprocess.run`` puts its own
-        shim in the middle of the chain (``tests/test_cli.py`` does), and that
-        shim re-dispatches the same call rather than making a new one.
-        Reading it as a foreign caller turned three green tests red.
+        shim in the middle of the chain, and that shim re-dispatches the same
+        call rather than making a new one. Reading it as a foreign caller
+        once turned three green tests red (``tests/test_cli.py`` installs
+        such a shim).
 
     (b) **Did a test ask, or did a test drive product code that asked?** The
-        hop is measured to the first frame *outside the exempt module*, not
-        to the exempt function's immediate caller -- because the module holds
-        a wrapper (``pane_label`` calls ``current_branch``), and measuring to
-        the immediate caller let ``test -> pane_label -> current_branch``
-        through. That leak matters: the label embeds the branch name, so a
-        test asserting on it does depend on which branch is out.
+        hop is measured to the first frame *outside the exempt module* rather
+        than to the exempt function's immediate caller. Today's caller does
+        not need the wider hop -- ``code_snapshot`` is called by the boot
+        path or by a test, both outside the module -- but the rule stays:
+        a same-module wrapper above the exempt function would otherwise
+        launder a test asking. That is the shape that once let
+        ``test -> pane_label -> current_branch`` through in ``worktree``, and
+        ``runtime_state``'s only same-module helper, ``_git``, sits below the
+        exempt frame rather than above it.
 
         Do NOT widen this into "a test frame anywhere below". Product code
         driven by a test always has a test frame somewhere below it, so that
-        version exempts nothing and the six come back red. The first frame
-        outside the module is the only line that separates "a test asked"
-        from "a test drove product code that asked".
+        version exempts nothing and the boot-path tests come back red. The
+        first frame outside the module is the only line that separates "a
+        test asked" from "a test drove product code that asked".
 
     (c) **Is that question answerable at all?** (b) reads the caller off this
         stack, which assumes the call is on the *same thread* as whoever
-        wanted it. Move the branch read to a worker thread -- the obvious
-        next step after ``b08c621`` took it off the event loop -- and the
-        stack begins at the thread's entry point: the test frame is on
-        another stack and is not visible from here. (b) then reads "no test
-        asked" for every call and hands out the exemption unconditionally,
-        which is the guard quietly not enforcing itself while still
-        reporting green. So an unreachable caller returns
-        :data:`UNKNOWN_CALLER` and is refused. "Nobody asked" and "I cannot
-        see who asked" are not the same answer, and a guard that spells them
-        the same way is not a guard.
+        wanted it. Move the read to a worker thread -- say the boot snapshot
+        is taken off the startup path -- and the stack begins at the thread's
+        entry point: the test frame is on another stack and is not visible
+        from here. (b) then reads "no test asked" for every call and hands
+        out the exemption unconditionally, which is the guard quietly not
+        enforcing itself while still reporting green. So an unreachable
+        caller returns :data:`UNKNOWN_CALLER` and is refused. "Nobody asked"
+        and "I cannot see who asked" are not the same answer, and a guard
+        that spells them the same way is not a guard.
     """
     for i, frame in enumerate(frames):
         for module, func, command, why in EXEMPT_CALLERS:
@@ -619,9 +600,9 @@ class Guard:
                             "thread entry point, so this call is on a "
                             "different stack from whoever wanted it. The "
                             "exemption asks whether a *test* depends on the "
-                            "branch name, and that question cannot be "
-                            "answered from here -- so it is refused rather "
-                            "than assumed. If a git read was moved to a "
+                            "value the exempt caller reads, and that question "
+                            "cannot be answered from here -- so it is refused "
+                            "rather than assumed. If a git read was moved to a "
                             "thread or an executor, hand the caller's "
                             "identity down to it, or narrow the exemption to "
                             "the new shape."

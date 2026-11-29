@@ -198,11 +198,6 @@ def test_the_guard_comes_back_off(tmp_path):
 #: says, which is the one thing it must not do.
 EXPECTED_EXEMPTIONS = (
     (
-        ("claude_launcher/worktree.py", "current_branch"),
-        ("rev-parse", "--abbrev-ref", "HEAD"),
-        "claunch-l8lh",
-    ),
-    (
         ("claude_launcher/daemon/runtime_state.py", "code_snapshot"),
         ("rev-parse", "HEAD"),
         "claunch-p865",
@@ -218,13 +213,19 @@ def test_the_exemption_table_is_short_and_says_why():
     watched. Each entry is a place somebody had to say out loud that it was
     needed, and the record of having said so is worth more than the size.
 
-    The second row was added on 2026-08-27 for ``code_snapshot`` (the daemon
+    The row for ``code_snapshot`` was added on 2026-08-27 (the daemon
     recording which commit it booted on), under a ruling that named five
     conditions -- one of which is this test: checking only
-    ``EXEMPT_CALLERS[0]``, as it used to, would have let the new row through
+    ``EXEMPT_CALLERS[0]``, as it used to, would have let a second row through
     unexamined, so it now runs over every row.
 
-    The ceiling stays spelled as the value ``2``, on both tables, rather than
+    ``worktree.current_branch`` was the other row until it stopped spawning
+    git and started reading the checkout's ``HEAD`` file. An exemption whose
+    caller no longer makes the call is an exception to nothing; keeping it
+    would license a command nothing runs and hide the next caller that did.
+    That entry's follow-up, claunch-l8lh, is closed by the removal.
+
+    The ceiling stays spelled as the value ``1``, on both tables, rather than
     as ``len(EXPECTED_EXEMPTIONS)`` or a named constant. Derived, it would
     move whenever somebody edited the table it is supposed to hold still, and
     the pair would go on agreeing with each other while agreeing with nothing
@@ -233,8 +234,8 @@ def test_the_exemption_table_is_short_and_says_why():
     """
     from _repo_history_guard import EXEMPT_CALLERS
 
-    assert len(EXEMPT_CALLERS) == 2, EXEMPT_CALLERS
-    assert len(EXPECTED_EXEMPTIONS) == 2, EXPECTED_EXEMPTIONS
+    assert len(EXEMPT_CALLERS) == 1, EXEMPT_CALLERS
+    assert len(EXPECTED_EXEMPTIONS) == 1, EXPECTED_EXEMPTIONS
     for entry, expected in zip(EXEMPT_CALLERS, EXPECTED_EXEMPTIONS):
         module, func, command, why = entry
         who, allowed, follow_up = expected
@@ -250,10 +251,10 @@ def test_the_same_command_from_a_test_is_still_refused(command):
     """The exemption is on the caller, not on the command.
 
     Without this, adding a caller to the table would quietly bless its command
-    everywhere, and the next test that asserts on this repository's branch or
-    HEAD would sail through. Parametrised over the table so that growing it
-    cannot skip this: each new row's command has to be refused here too, from
-    a test frame, before the row means anything narrower than "allowed".
+    everywhere, and the next test that asserts on this repository's HEAD would
+    sail through. Parametrised over the table so that growing it cannot skip
+    this: each new row's command has to be refused here too, from a test
+    frame, before the row means anything narrower than "allowed".
     """
     with pytest.raises(RepoHistoryRead):
         subprocess.run(
@@ -261,38 +262,59 @@ def test_the_same_command_from_a_test_is_still_refused(command):
             cwd=str(ROOT),
             capture_output=True,
         )
-def test_a_test_that_asks_for_the_branch_itself_is_not_exempt():
-    """The exemption's ground, held by machinery rather than by a paragraph.
 
-    ``EXEMPT_CALLERS`` rests on a claim about the six tests the sweep found:
-    none of them asks for the branch -- they drive ``cli``/``attach``/``api``
-    and the product code reads it to build a label. That claim was first
-    established by grep, and a grep result is precisely the kind of evidence
-    this file exists to stop trusting: it was a hand-grepped premise going
-    stale that put the guard here.
 
-    So the claim is enforced instead. Calling ``current_branch`` on THIS
-    repository from a test module is a test asking for the branch, and it is
-    refused even though ``current_branch`` is the exempted frame. A test that
-    wants a branch name digs a repository under ``tmp_path`` -- which never
-    reaches the guard at all, because the target is not this repository. That
-    is why ``tests/test_worktree.py`` and ``tests/test_attach.py`` can go on
-    naming these helpers freely.
+def test_current_branch_no_longer_reads_this_repositorys_history(monkeypatch):
+    """The old refusal is gone because the read it guarded is gone.
+
+    ``worktree.current_branch`` used to be the other ``EXEMPT_CALLERS`` row,
+    and this file used to pin that a test calling it on THIS repository was
+    refused ``RepoHistoryRead``. That assertion is gone along with the
+    exemption: ``current_branch`` reads the checkout's ``HEAD`` file and
+    spawns no git at all, so there is no subprocess for the guard to inspect
+    and nothing history-shaped for it to refuse.
+
+    What is pinned now is the stronger fact: from a test module, on this
+    repository, ``current_branch`` answers without raising AND without
+    starting a process. ``subprocess.run`` is made to raise, so an answer can
+    only come from the file; the value is checked against the branch named by
+    the checkout's own ``HEAD`` file, reached through
+    ``git rev-parse --absolute-git-dir`` (a checkout-shape question the guard
+    allows) so the assertion does not borrow the implementation it tests.
     """
     from claude_launcher import worktree
 
-    with pytest.raises(RepoHistoryRead):
-        worktree.current_branch(ROOT)
+    gitdir = Path(
+        subprocess.run(
+            ["git", "rev-parse", "--absolute-git-dir"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    )
+    head = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
+    prefix = "ref: refs/heads/"
+    expected = head[len(prefix):] if head.startswith(prefix) else ""
 
-        worktree.current_branch(ROOT)
+    def boom(*args, **kwargs):
+        raise AssertionError(f"current_branch started git: {args}")
+
+    monkeypatch.setattr(worktree.subprocess, "run", boom)
+
+    # No ``pytest.raises``: not raising is the assertion. Reading the branch
+    # no longer resolves a ref through git, so the guard has nothing to see.
+    answer = worktree.current_branch(ROOT)
+    assert answer == expected, "the branch this checkout's HEAD file names"
 
 
 # --------------------------------------------------------------------------- #
 # the exemption's rule, as stack shapes
 # --------------------------------------------------------------------------- #
 _GUARD = "F:/x/tests/_repo_history_guard.py"
-_WT = "F:/x/src/claude_launcher/worktree.py"
-_CLI = "F:/x/src/claude_launcher/cli.py"
+_RS = "F:/x/src/claude_launcher/daemon/runtime_state.py"
+_BOOT = "F:/x/src/claude_launcher/daemon/__main__.py"
+_OTHER = "F:/x/src/claude_launcher/other.py"
 
 _Frame = namedtuple("_Frame", "filename function")
 
@@ -312,50 +334,50 @@ def _stack(*pairs):
     [
         (
             True,
-            "the six: a test drives cli, which builds a label",
+            "the boot path: a test drives _serve, which records the snapshot",
             _stack(
-                (_WT, "_git"),
-                (_WT, "current_branch"),
-                (_WT, "pane_label"),
-                (_CLI, "_cmd_run"),
-                ("F:/x/tests/test_cli.py", "test_run"),
+                (_RS, "_git"),
+                (_RS, "code_snapshot"),
+                (_BOOT, "_serve"),
+                ("F:/x/tests/test_restart_gate.py", "test_boot"),
             ),
         ),
         (
             True,
-            # tests/test_cli.py really does this, and reading its shim as a
-            # foreign caller turned three green tests red once already.
+            # A test that monkeypatches ``subprocess.run`` puts its own shim
+            # between the real ``run`` and the product code's ``_git``, and
+            # reading that shim as a foreign caller turned three green tests
+            # red once already.
             "...with the test's own subprocess.run shim in the middle",
             _stack(
-                ("F:/x/tests/test_cli.py", "fake_launch"),
-                (_WT, "_git"),
-                (_WT, "current_branch"),
-                (_WT, "pane_label"),
-                (_CLI, "_cmd_run"),
-                ("F:/x/tests/test_cli.py", "test_run"),
+                ("F:/x/tests/test_x.py", "fake_run"),
+                (_RS, "_git"),
+                (_RS, "code_snapshot"),
+                (_BOOT, "_serve"),
+                ("F:/x/tests/test_x.py", "test_boot"),
             ),
         ),
         (
             False,
-            # The label embeds the branch, so a test asserting on it depends
-            # on which branch is out. Measuring the hop to current_branch's
-            # immediate caller let this through, because pane_label lives in
-            # the same module.
-            "a test calls pane_label itself: the same-module wrapper leak",
+            # The table names the function ``code_snapshot``, not the module
+            # ``runtime_state``: a test that reaches the same module's ``_git``
+            # helper has no exempt frame at all. ``worktree``'s same-module
+            # wrapper shape (pane_label -> current_branch) has no analogue
+            # here -- runtime_state has no function above code_snapshot that
+            # calls it -- so this row pins the nearest real one.
+            "a test calls the module's git helper itself",
             _stack(
-                (_WT, "_git"),
-                (_WT, "current_branch"),
-                (_WT, "pane_label"),
-                ("F:/x/tests/test_x.py", "test_label"),
+                (_RS, "_git"),
+                ("F:/x/tests/test_x.py", "test_git"),
             ),
         ),
         (
             False,
-            "a test calls current_branch itself",
+            "a test calls code_snapshot itself",
             _stack(
-                (_WT, "_git"),
-                (_WT, "current_branch"),
-                ("F:/x/tests/test_x.py", "test_branch"),
+                (_RS, "_git"),
+                (_RS, "code_snapshot"),
+                ("F:/x/tests/test_x.py", "test_snapshot"),
             ),
         ),
         (
@@ -363,23 +385,22 @@ def _stack(*pairs):
             # Helpers are where people actually put this call.
             "a test asks through a tests/ helper",
             _stack(
-                (_WT, "_git"),
-                (_WT, "current_branch"),
-                (_WT, "pane_label"),
+                (_RS, "_git"),
+                (_RS, "code_snapshot"),
                 ("F:/x/tests/conftest.py", "helper"),
-                ("F:/x/tests/test_x.py", "test_branch"),
+                ("F:/x/tests/test_x.py", "test_snapshot"),
             ),
         ),
         (
             False,
             # What (a) is for: the exemption must not spread to whatever else
-            # runs git while current_branch happens to be on the stack.
+            # runs git while code_snapshot happens to be on the stack.
             "a different module's git call, under an exempt frame",
             _stack(
-                ("F:/x/src/claude_launcher/other.py", "sneak"),
-                (_WT, "current_branch"),
-                (_CLI, "_cmd_run"),
-                ("F:/x/tests/test_cli.py", "test_run"),
+                (_OTHER, "sneak"),
+                (_RS, "code_snapshot"),
+                (_BOOT, "_serve"),
+                ("F:/x/tests/test_x.py", "test_boot"),
             ),
         ),
         (
@@ -389,8 +410,8 @@ def _stack(*pairs):
             # the exemption -- silently, for every call.
             "the read has been moved onto a worker thread",
             _stack(
-                (_WT, "_git"),
-                (_WT, "current_branch"),
+                (_RS, "_git"),
+                (_RS, "code_snapshot"),
                 ("C:/Python313/Lib/concurrent/futures/thread.py", "run"),
                 ("C:/Python313/Lib/threading.py", "_bootstrap_inner"),
                 ("C:/Python313/Lib/threading.py", "_bootstrap"),
@@ -401,7 +422,7 @@ def _stack(*pairs):
             # Rule (c), the other way to lose the caller: nothing above the
             # exempt frame at all.
             "nothing above the exempt frame to attribute the call to",
-            _stack((_WT, "_git"), (_WT, "current_branch")),
+            _stack((_RS, "_git"), (_RS, "code_snapshot")),
         ),
     ],
 )
@@ -414,6 +435,15 @@ def test_the_exemption_reads_the_stack_shape(exempted, name, frames):
     refusals cannot be staged at all without writing the very test they
     forbid. Each row here is a mistake this rule made before it stopped
     making it.
+
+    One shape from the retired ``current_branch`` row has no analogue and is
+    not expressed here: a *same-module wrapper above the exempt function*
+    (``test -> pane_label -> current_branch``). ``runtime_state`` has no
+    function above ``code_snapshot`` that calls it -- the boot path is in
+    another module and ``code_snapshot``'s only same-module helper, ``_git``,
+    sits below it -- so there is no real chain to build that row from. The
+    row for ``_git`` instead pins that the exemption attaches to the named
+    function rather than to its module.
     """
     verdict = decide(frames)
     # Only a real entry is a grant. ``UNKNOWN_CALLER`` is not ``None``, and
@@ -425,13 +455,14 @@ def test_the_exemption_reads_the_stack_shape(exempted, name, frames):
 def test_an_unreachable_caller_is_refused_and_says_why(tmp_path):
     """Rule (c), and the message that makes its cause findable.
 
-    This is the shape the guard is one refactor away from meeting: ``b08c621``
-    moved the branch read off the event loop, and the next step in that
-    direction puts it on a thread. Before rule (c) that granted the exemption
-    for *every* call -- the exempt frame was found, no test frame was visible
-    above it (the test is on another stack), so (b) concluded "no test asked".
-    The guard would have gone on reporting green while enforcing nothing, and
-    the premise it protects is the one tree-hash receipt reuse stands on.
+    This is the shape the guard is one refactor away from meeting: move the
+    boot snapshot off the startup path onto a worker thread, and the test
+    that drove the boot is on another stack. Before rule (c) that granted the
+    exemption for *every* call -- the exempt frame was found, no test frame
+    was visible above it (the test is on another stack), so (b) concluded
+    "no test asked". The guard would have gone on reporting green while
+    enforcing nothing, and the premise it protects is the one tree-hash
+    receipt reuse stands on.
 
     Two things are pinned. The verdict is a third value, not ``None``, so no
     caller can collapse it back into "refused for the ordinary reason". And
@@ -441,8 +472,8 @@ def test_an_unreachable_caller_is_refused_and_says_why(tmp_path):
     instead of at the move.
     """
     threaded = [
-        _Frame(_WT, "_git"),
-        _Frame(_WT, "current_branch"),
+        _Frame(_RS, "_git"),
+        _Frame(_RS, "code_snapshot"),
         _Frame("C:/Python313/Lib/concurrent/futures/thread.py", "run"),
         _Frame("C:/Python313/Lib/threading.py", "_bootstrap_inner"),
     ]
@@ -462,7 +493,7 @@ def test_an_unreachable_caller_is_refused_and_says_why(tmp_path):
     try:
         with pytest.raises(RepoHistoryRead) as caught:
             subprocess.run(
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                ["git", "rev-parse", "HEAD"],
                 cwd=str(tmp_path),
                 capture_output=True,
             )
@@ -478,12 +509,13 @@ def test_an_unreachable_caller_is_refused_and_says_why(tmp_path):
 def test_an_exempt_frame_does_not_license_a_different_command(tmp_path):
     """The exemption is a caller AND a command, so it cannot spread.
 
-    Rule (a) skips test frames on purpose -- ``tests/test_cli.py`` puts a
-    ``subprocess.run`` shim in the middle of the real chain, and counting it
-    as a foreign caller turned three green tests red. That deliberate hole
-    means a shim could dispatch *some other* read of this repository and ride
-    through on ``current_branch``'s exemption. Naming the command in the table
-    closes it: nothing today does this, and nothing later can start.
+    Rule (a) skips test frames on purpose -- a test that installs a
+    ``subprocess.run`` shim puts it in the middle of the real chain, and
+    counting it as a foreign caller turned three green tests red. That
+    deliberate hole means a shim could dispatch *some other* read of this
+    repository and ride through on ``code_snapshot``'s exemption. Naming the
+    command in the table closes it: nothing today does this, and nothing
+    later can start.
     """
     from _repo_history_guard import Guard, decide
 
@@ -493,14 +525,14 @@ def test_an_exempt_frame_does_not_license_a_different_command(tmp_path):
             [
                 _Frame(_GUARD, "exempt"),
                 _Frame(subprocess.__file__, "run"),
-                _Frame(_WT, "_git"),
-                _Frame(_WT, "current_branch"),
-                _Frame(_CLI, "_cmd_run"),
-                _Frame("F:/x/tests/test_cli.py", "test_run"),
+                _Frame(_RS, "_git"),
+                _Frame(_RS, "code_snapshot"),
+                _Frame(_BOOT, "_serve"),
+                _Frame("F:/x/tests/test_restart_gate.py", "test_boot"),
             ]
         )
         assert entry is not None
-        assert tuple(["rev-parse", "--abbrev-ref", "HEAD"]) == entry[2]
+        assert tuple(["rev-parse", "HEAD"]) == entry[2]
         assert tuple(["log", "-1"]) != entry[2], (
             "a second command under the same caller must not match the entry"
         )

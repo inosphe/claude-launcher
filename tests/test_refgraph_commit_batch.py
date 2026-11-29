@@ -145,3 +145,53 @@ def test_prefetch_commits_sends_the_tokens_off_the_loop(repo):
     lookup = rx.git_lookup([str(repo)])
     asyncio.run(rx._prefetch_commits(lookup, [{"body": f"see {full[:10]} for the fix"}]))
     assert lookup(full[:10]) == full
+
+
+def test_the_first_repository_in_order_owns_a_hash(monkeypatch):
+    """The per-hash loop returned the first repository's answer; the batch
+    must too. Two repositories each claim the same hash -- if the order is
+    lost (``reversed``, or a dict built from all repos at once), the later
+    repository's answer wins and the graph points at a different object."""
+    first_sha = "a" * 40
+    second_sha = "b" * 40
+    lookup = rx.git_lookup(["/repo/one", "/repo/two"])
+
+    def fake_batch(repo, raws):
+        return {raw: (first_sha if repo == "/repo/one" else second_sha) for raw in raws}
+
+    monkeypatch.setattr(lookup, "_batch", fake_batch)
+    lookup.prefetch(["0123abc4"])
+    assert lookup("0123abc4") == first_sha
+
+
+def test_a_repository_that_misses_does_not_shadow_the_next(monkeypatch):
+    """A batch that answers nothing for a hash leaves it for the next
+    repository in order, as the loop did."""
+    lookup = rx.git_lookup(["/repo/one", "/repo/two"])
+    second = "c" * 40
+    asked = []
+
+    def fake_batch(repo, raws):
+        asked.append((repo, list(raws)))
+        return {} if repo == "/repo/one" else {raw: second for raw in raws}
+
+    monkeypatch.setattr(lookup, "_batch", fake_batch)
+    lookup.prefetch(["0123abc4"])
+    assert lookup("0123abc4") == second
+    assert [repo for repo, _ in asked] == ["/repo/one", "/repo/two"]
+
+
+def test_prefetch_ignores_a_token_that_is_not_hex(monkeypatch):
+    """``cat-file --batch-check`` answers one line per input line, so a raw
+    carrying a newline would shift every answer after it onto the wrong
+    hash. Only hex goes in."""
+    lookup = rx.git_lookup(["/repo/one"])
+    seen = []
+
+    def fake_batch(repo, raws):
+        seen.append(list(raws))
+        return {}
+
+    monkeypatch.setattr(lookup, "_batch", fake_batch)
+    lookup.prefetch(["0123abc4", "0123ab\nc4", "zzzzzzzz", "0123"])
+    assert seen == [["0123abc4"]]

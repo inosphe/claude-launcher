@@ -293,7 +293,12 @@ def _head_path(cwd: Path) -> Optional[Path]:
     keeps ``HEAD`` beside ``objects``.
     """
     try:
-        here = Path(os.path.abspath(str(cwd)))
+        # ``realpath``, not ``abspath``: git resolves the physical path before
+        # it looks for a repository, so a session standing in a symlink to a
+        # subdirectory answers with the target's branch. Reading the link's
+        # own parent instead would answer with whatever repository that is,
+        # or with none -- a different repository's branch is the worse half.
+        here = Path(os.path.realpath(str(cwd)))
     except (OSError, ValueError):
         return None
     for _ in range(_GIT_DIR_DEPTH):
@@ -316,7 +321,13 @@ def _head_path(cwd: Path) -> Optional[Path]:
         except OSError:
             return None
         try:
-            if (here / "HEAD").is_file() and (here / "objects").is_dir():
+            # git's own test for a git directory (``is_git_directory``): HEAD
+            # that names something, ``objects`` and ``refs``. Without the
+            # ``refs`` leg a fixtures or vendor directory that happens to hold
+            # the other two would end the walk and answer "no branch" for a
+            # checkout whose root is above it.
+            if ((here / "HEAD").is_file() and (here / "objects").is_dir()
+                    and (here / "refs").is_dir()):
                 return here / "HEAD"
         except OSError:
             return None
@@ -341,6 +352,13 @@ def current_branch(cwd: Path) -> str:
     failure (no checkout, an unreadable file, a gitdir this build cannot
     follow) answers ``''`` too: the callers treat that as "no branch", which
     is what they did when git itself said no.
+
+    No timeout bounds this reading, and none is needed where the old one was:
+    a ``git`` child could sit on a lock another process held, while this is a
+    few hundred bytes read from the same filesystem the caller already
+    stat'ed. The daemon still calls it off the event loop (the poll path
+    hands it to a worker thread), so a filesystem that stops answering costs
+    that thread the same way any other read there would.
     """
     path = _head_path(cwd)
     if path is None:

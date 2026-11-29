@@ -288,6 +288,9 @@ def git_commits(repo: str, since: Optional[float] = None) -> List[Dict[str, Any]
 #: (:data:`refgraph.MIN_SHA`).
 _SHA_TOKEN = re.compile(r"(?<![0-9a-fA-F])[0-9a-f]{7,40}(?![0-9a-fA-F])")
 
+#: A hash a git command may be asked about: hex, nothing else.
+_HEX = re.compile(r"[0-9a-f]+")
+
 
 def commit_tokens(objs: Iterable[Any], *, limit: int = 4000) -> List[str]:
     """Every sha-shaped token in ``objs`` (nested dicts, lists and strings),
@@ -356,8 +359,13 @@ class _CommitLookup:
         -- they are left unanswered (not memoised as missing) and the next
         ask falls back to ``rev-parse``.
         """
+        # Hex only, and no newlines: ``cat-file --batch-check`` answers one
+        # line per input line, so a raw that split into two would shift every
+        # answer after it onto the wrong hash. ``Resolver._lookup`` applies
+        # the same test before it asks.
         pending = [raw for raw in dict.fromkeys(raws)
-                   if raw not in self._memo and len(raw) >= rg.MIN_SHA]
+                   if raw not in self._memo and len(raw) >= rg.MIN_SHA
+                   and _HEX.fullmatch(raw)]
         for repo in self.repos:
             if not pending:
                 return
@@ -686,6 +694,10 @@ class Scanner:
                 key = "git:" + repo
                 since = await asyncio.to_thread(graph.cursor, key)
                 commits = await asyncio.to_thread(git_commits, repo, since)
+                # Each row's own sha is resolved as a commit, and its body can
+                # name others: both go into the batch, or every commit in this
+                # repository's history costs a ``rev-parse`` of its own.
+                await _prefetch_commits(read.get("commit_lookup"), [commits])
                 await put("git", await asyncio.to_thread(commit_edges, commits, resolver, tally,
                                                    now=now))
                 if commits:
