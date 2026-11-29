@@ -434,6 +434,27 @@ ask:
 - 예: `improv-worker-v2`의 peer-review는 `timeout: 900`, `remind_before: 300`,
   `extend: {max: 2, seconds: 600}`이다 — 리뷰어 1인당 기한 상한은 2100초다.
 
+#### 런 안에서 만료된 응답자의 그룹 건너뛰기 (claunch-az237.29)
+
+같은 런에서 같은 노드의 앞선 질문이 기한을 넘겨 끝나면, 그 질문이 기다린 핸들을 그
+ask 레코드의 `expired`에 남긴다. 다음 질문의 라우팅은 같은 노드의 앞선 기록에서 그
+핸들을 모아(`asks.expired_in_run`), 그 핸들이 속한 `from` 그룹을 통째로 건너뛴다
+(`asks.plan_route`의 `expired`).
+
+- 기한 값은 바뀌지 않는다 — 기한을 줄이는 대신 그 그룹을 이 런에서 다시 묻지 않는다.
+  사용자 결정 th-b9775b가 그룹 단위 건너뛰기만 채택했다.
+- 범위는 한 런이고 한 노드다. 다음 런은 그 응답자에게 다시 묻고, 다른 노드의 질문은
+  영향받지 않는다. 질문 하나 안에서 같은 그룹의 다음 멤버로 넘어가는 동작(위
+  `reviewer` 그룹의 한 명씩 묻기)은 그대로이고, 이 규칙은 *다음 질문*에만 걸린다.
+- 건너뛴 그룹은 `skipped`에 사유(`<핸들> ran out its deadline earlier in this run, so
+  this group is not asked again in it`)와 함께 남고, 저널에는 `ask_timeout` 뒤에
+  `fallback`(`route: group N -> next group`)이 남는다. 카드의 라우팅 경로도 그
+  사유를 그대로 보여 준다.
+- `ask_withdrawn`은 만료가 아니다 — 철회·취소·다른 곳의 답에도 나므로 아무도
+  표시하지 않는다.
+- 미리보기(`flow_status`의 라우팅 안내, `cflow2 responders`)는 런 상태를 읽지 않으므로
+  이 건너뛰기를 반영하지 않는다.
+
 #### 질문 시점의 쓰레드 초대 (claunch-kvh4l)
 
 `invite`는 쓰레드 id다. 리터럴이거나 `${...}` 참조이고, 참조는 질문이 열릴 때 런의
