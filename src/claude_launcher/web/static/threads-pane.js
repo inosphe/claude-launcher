@@ -3233,8 +3233,9 @@ function ThreadsPaneModule(deps) {
 
   function favoriteButton(t) {
     const on = favoriteOf(t);
-    const fav = node("button", "term-btn th-fav-toggle", on ? "★ 즐겨찾기" : "☆ 즐겨찾기");
+    const fav = node("button", "term-btn th-fav-toggle", on ? "★" : "☆");
     fav.type = "button";
+    fav.setAttribute("aria-label", "즐겨찾기");
     fav.title = on
       ? "즐겨찾기한 쓰레드입니다. 누르면 즐겨찾기에서 뺍니다"
       : "누르면 즐겨찾기에 넣습니다 — 쓰레드 페이지의 「즐겨찾기만」에서 모아 봅니다";
@@ -3420,23 +3421,35 @@ function ThreadsPaneModule(deps) {
         head.append(topic);
       }
     }
-    const toggle = node("button", "term-btn th-status-toggle", t.status === "closed" ? "다시 열기" : "닫기");
+    // The head's actions are glyphs with their names in title and aria-label
+    // (claunch-8aw16.12.1.1): the labels were what squeezed the title to
+    // 277px at 1200px. Each glyph stays distinct from the two quiet marks
+    // beside the title (✎ rename, ↻ topic refresh) — resend is ↪ and asks
+    // for the last user message again, a different request from ↻.
+    // Close sits last in the group: a bare ✕ next to the title would read as
+    // a delete, and its undo (↺) only stands there once the thread is closed.
+    const toggle = node("button", "term-btn th-status-toggle", t.status === "closed" ? "↺" : "✕");
     toggle.type = "button";
     toggle.title = t.status === "closed"
-      ? "reopen this thread"
-      : "close this thread once its topic is settled — a new message reopens it";
+      ? "닫힌 쓰레드를 다시 엽니다"
+      : "이 쓰레드를 닫습니다 — 새 메시지가 오면 다시 열립니다";
+    toggle.setAttribute("aria-label", t.status === "closed" ? "쓰레드 다시 열기" : "쓰레드 닫기");
     toggle.addEventListener("click", () => setStatus(t.id, t.status === "closed" ? "reopen" : "close"));
     // One press mutes or unmutes the thread's notice cards (claunch-1a6ol).
-    const mute = node("button", "term-btn th-mute-toggle", t.muted ? "🔕 알림 끔" : "🔔 알림 켬");
+    // The bell keeps one accessible name and reports its state through
+    // aria-pressed, the way a toggle is read out.
+    const mute = node("button", "term-btn th-mute-toggle", t.muted ? "🔕" : "🔔");
     mute.type = "button";
+    mute.setAttribute("aria-label", "쓰레드 알림");
     mute.title = t.muted
       ? "알림 카드가 꺼져 있습니다(질문과 @user 메시지는 예외). 누르면 다시 켭니다"
       : "누르면 이 쓰레드의 메시지로 알림 카드를 띄우지 않습니다(질문과 @user 메시지는 예외)";
     mute.setAttribute("aria-pressed", t.muted ? "true" : "false");
     mute.addEventListener("click", () => setStatus(t.id, t.muted ? "unmute" : "mute"));
     const fav = favoriteButton(t);
-    const askQa = node("button", "term-btn th-ask-qa", "QA로 정리 요청");
+    const askQa = node("button", "term-btn th-ask-qa", "❓");
     askQa.type = "button";
+    askQa.setAttribute("aria-label", "QA로 정리 요청");
     askQa.title = "세션에게 이 쓰레드에서 결정할 것을 QA 질문으로 올리라고 요청합니다. " +
       "입력창에 쓴 내용이 있으면 그 내용을 함께 보냅니다.";
     askQa.disabled = inflight.has(t.id);
@@ -3445,8 +3458,9 @@ function ThreadsPaneModule(deps) {
       const v = ((box && box.value) || "").trim();
       send(t.id, v || ASK_QA_TEXT, true);
     });
-    const inv = node("button", "term-btn th-invite", "게스트 초대");
+    const inv = node("button", "term-btn th-invite", "👤+");
     inv.type = "button";
+    inv.setAttribute("aria-label", "게스트 초대");
     inv.title = "다른 세션을 이 쓰레드에 게스트로 초대합니다. 게스트는 리뷰와 조언만 하고 작업을 직접 하거나 QA 도구를 쓰지 않습니다.";
     inv.addEventListener("click", () => { inviting = inviting === t.id ? "" : t.id; drafts.delete(INVITE); render(); });
     // The top-right resend (claunch-tpbqz): the thread's latest user message
@@ -3455,8 +3469,9 @@ function ThreadsPaneModule(deps) {
     // the lost one is almost always the last one; any older message gets
     // the same action from its bubble's hover buttons.
     const lastUserMsg = [...(convo.messages || [])].reverse().find((m) => m.author === "user");
-    const again = node("button", "term-btn th-resend", "재전송");
+    const again = node("button", "term-btn th-resend", "↪");
     again.type = "button";
+    again.setAttribute("aria-label", "재전송");
     again.title = "마지막 사용자 메시지를 세션에 다시 전달합니다 — daemon에 도착했으나 하네스에 전달되지 못해 유실된 경우에 쓰세요.";
     again.disabled = !lastUserMsg || inflight.has(`resend:${t.id}:${lastUserMsg.seq}`);
     again.addEventListener("click", () => lastUserMsg && resendMessage(t.id, lastUserMsg.seq));
@@ -3464,12 +3479,13 @@ function ThreadsPaneModule(deps) {
     // whole at a narrow width, and a group wraps and right-aligns as a unit
     // instead of each button finding its own line.
     const acts = node("div", "th-convo-acts");
-    const child = node("button", "term-btn th-child-guest", "child guest 생성");
+    const child = node("button", "term-btn th-child-guest", "🤖+");
     child.type = "button";
+    child.setAttribute("aria-label", "child guest 생성");
     child.title = "Spawn child 폼에서 자식을 생성하고 이 쓰레드에 게스트로 초대합니다.";
     child.disabled = typeof globalThis.openThreadChildGuest !== "function";
     child.addEventListener("click", () => globalThis.openThreadChildGuest(t));
-    acts.append(toggle, mute, fav, askQa, inv, child, again);
+    acts.append(mute, fav, askQa, inv, child, again, toggle);
     head.append(acts);
 
     let guests = null;

@@ -20,10 +20,12 @@
      4. at a wide width they stay on the title's row (the group does not
         wrap away from the title while there is room).
 
-   The head's actions, in threads-pane.js order (`acts.append(...)`): close,
-   mute, favorite (claunch-8aw16.12), ask QA, invite guest, child guest,
-   resend. ACTIONS below is that count; a button added to or removed from the
-   head changes it here as well (claunch-8aw16.12.1).
+   The head's actions, in threads-pane.js order (`acts.append(...)`): mute,
+   favorite (claunch-8aw16.12), ask QA, invite guest, child guest, resend,
+   close. Close is last on purpose (claunch-8aw16.12.1.1): a bare ✕ beside
+   the title reads as a delete, and its undo only stands there once the
+   thread is closed. ACTIONS below is that count; a button added to or
+   removed from the head changes it here as well (claunch-8aw16.12.1).
 */
 const assert = require("node:assert/strict");
 const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
@@ -125,11 +127,10 @@ async function measure(page, width) {
     const wide = await measure(page, 1200);
     assert.equal(wide.buttonCount, ACTIONS, `the head carries its ${ACTIONS} actions`);
     assert.ok(wide.acts, "the actions are one group");
-    // 250, not 300: with seven actions on the title's row the title measured
-    // 277.4px (two lines) at 1200px. User decision d-wide (claunch-8aw16.12.1)
-    // keeps that layout; giving the title its room back is a header change
-    // tracked separately.
-    assert.ok(wide.title.width >= 250, `the title keeps its room: ${wide.title.width}px`);
+    // 300, and it holds again: the seven labels became glyphs with their
+    // names in aria-label (claunch-8aw16.12.1.1), which gave the title back
+    // the room the text took (277.4px, two lines, at 1200px before).
+    assert.ok(wide.title.width >= 300, `the title keeps its room: ${wide.title.width}px`);
     assert.equal(wide.buttonRows, 1, "with room, the actions stay on one row");
     assert.ok(Math.abs(wide.acts.top - wide.title.top) < 20,
       "with room, the actions sit on the title's row");

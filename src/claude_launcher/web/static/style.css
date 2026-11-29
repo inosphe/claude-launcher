@@ -12470,6 +12470,16 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
    than the pane. */
 .th-convo-acts { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center;
   gap: 6px; margin-left: auto; max-width: 100%; }
+/* The head's actions are glyphs now (claunch-8aw16.12.1.1): seven labels were
+   what squeezed the title to 277px at 1200px. They keep the same narrow,
+   quiet weight as the rename (✎) and topic-refresh (↻) marks beside the
+   title -- no border box -- so the row reads as one band and not a toolbar.
+   The name lives in aria-label/title; aria-pressed still carries the state
+   (.th-fav-toggle, .th-mute-toggle). */
+.th-convo-acts .term-btn { background: none; border: 0; padding: 1px 4px; color: #7d8590;
+  font-size: 14px; line-height: 1; }
+.th-convo-acts .term-btn:hover { color: inherit; }
+.th-convo-acts .term-btn:disabled { cursor: default; opacity: .5; }
 /* Renaming in place (claunch-6st9p): ✎ beside the title, and the box that
    takes the title's place while it is edited. */
 .th-convo-title:hover { text-decoration: underline dotted #7d8590; }
