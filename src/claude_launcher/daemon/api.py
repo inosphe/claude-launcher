@@ -14863,8 +14863,13 @@ async def _sessions_list(request: web.Request) -> web.Response:
             # One place for the ended row's projection, after every attach
             # above: whatever an exited record carried of the aggregates goes,
             # so a later attachment cannot quietly put one back
-            # (claunch-0ephi.9). Archived rows never had them.
-            if s.exited and not archived:
+            # (claunch-0ephi.9). An archived record is an ended record and is
+            # covered here too: before this change it still carried
+            # ``status_checks`` and ``session_reminder`` (the other five it
+            # had already lost, claunch-vyw9s), and leaving those two on the
+            # oldest partition while a recent exit drops all seven would make
+            # the rule read "ended rows except the ones nobody watches".
+            if s.exited:
                 for key in EXITED_ROW_AGGREGATES:
                     info.pop(key, None)
             out.append(info)

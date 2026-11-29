@@ -201,8 +201,13 @@ def test_an_ended_row_drops_the_aggregates_a_live_row_keeps(home, tmp_path, monk
                                             **aggregates})
     monkeypatch.setattr(api.work_checkout, "attach", lambda *a, **k: None)
     monkeypatch.setattr(api.storage_mod, "attach", lambda *a, **k: None)
-    monkeypatch.setattr(api.status_checks, "digests",
-                        lambda names: {n: list(aggregates["status_checks"]) for n in names})
+    asked: list[str] = []
+
+    def _digests(names):
+        asked.extend(names)
+        return {n: list(aggregates["status_checks"]) for n in names}
+
+    monkeypatch.setattr(api.status_checks, "digests", _digests)
 
     async def run():
         mgr = _manager()
@@ -211,17 +216,35 @@ def test_an_ended_row_drops_the_aggregates_a_live_row_keeps(home, tmp_path, monk
             await _wait_screen(live, "READY")
             await live.wait_for("idle", timeout=10.0, threshold=0.5)
             _dead(mgr, "ended", cwd=str(tmp_path))
+            _dead(mgr, "archived", cwd=str(tmp_path), archived_at=T0)
+            # The archived record was the one partition that still carried
+            # ``status_checks`` and ``session_reminder`` before this change.
+            # Hand them to its row here, so the projection is the only thing
+            # that can take them away: reverting it to
+            # ``if s.exited and not archived`` leaves them in place and the
+            # archived assertion below goes red.
+            real_info = DeadSession.info
+
+            def _carried_info(self):
+                info = real_info(self)
+                if self.sdef.name == "archived":
+                    info["status_checks"] = list(aggregates["status_checks"])
+                    info["session_reminder"] = aggregates["session_reminder"]
+                return info
+
+            monkeypatch.setattr(DeadSession, "info", _carried_info)
             client, get = await _client(mgr)
             try:
                 rows = _by_name(await get("/api/sessions"))
                 railed = _by_name(await get("/api/sessions?view=rail"))
+                every = _by_name(await get("/api/sessions?state=all"))
             finally:
                 await client.close()
         finally:
             mgr.kill("live")
-        return rows, railed
+        return rows, railed, every, asked
 
-    rows, railed = asyncio.run(run())
+    rows, railed, every, asked = asyncio.run(run())
     live_row, ended_row = rows["live"], rows["ended"]
     assert ended_row["status"] == "exited"
     # (b) the live row keeps every aggregate: the card's cost lines, the
@@ -230,6 +253,15 @@ def test_an_ended_row_drops_the_aggregates_a_live_row_keeps(home, tmp_path, monk
     # (a) the ended row carries none of them, in the full list or the rail.
     assert not (set(api.EXITED_ROW_AGGREGATES) & set(ended_row))
     assert not (set(api.EXITED_ROW_AGGREGATES) & set(railed["ended"]))
+    # (c) an archived record is an ended record too. Before claunch-0ephi.9
+    # it still carried status_checks and session_reminder; it now drops all
+    # seven like any other exit, and the status-check read is not even asked
+    # for its name.
+    archived_row = every["archived"]
+    assert archived_row["status"] == "exited"
+    assert not (set(api.EXITED_ROW_AGGREGATES) & set(archived_row))
+    assert "archived" not in asked and "ended" not in asked
+    assert "live" in asked
     # And the row keeps saying what it is -- this is a thinner row, not a
     # missing one.
     assert ended_row["name"] == "ended"
