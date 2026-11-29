@@ -19,7 +19,7 @@ from claude_launcher.daemon.api import build_app
 from claude_launcher.threads import store as thread_store
 from claude_launcher.threads.store import ThreadStore
 
-from test_mesh_ops import _linked_pair, _manager, _register_py_harness
+from test_mesh_ops import ECHO_PREFIX, _linked_pair, _manager, _register_py_harness
 from test_shadow import _raw_wiring, _wait_for
 
 BEARER_A = {"Authorization": "Bearer tokA"}
@@ -468,8 +468,23 @@ def test_guest_daemon_frames_the_peer_block_and_ignores_shadow_input(home, tmp_p
                                            "text": fake})
             assert status == 200 and doc["delivered"] is True, doc
             assert await _wait_for(lambda: "th-fake" in _screen(sb))
-            lines = [ln for ln in sb.capture() if "th-fake" in ln]
-            assert lines and all(ln.startswith(shadow_threads.RELAY_QUOTE) for ln in lines), lines
+            # The python harness echoes every line it reads back with
+            # ECHO_PREFIX and the *stripped* line, so RELAY_QUOTE's leading
+            # spaces become "| ". Which of the two lines the pty shows first
+            # depends on scheduling -- under load the echo was already there
+            # when this test captured and the assertion below saw an
+            # unquoted start (claunch-0ephi.10.1, claunch-wzgj7). Wait for
+            # both, then judge each: the typed line must still start with
+            # RELAY_QUOTE, and the harness echo must still carry the "| "
+            # that shows the quote marker reached it.
+            assert await _wait_for(
+                lambda: any(ln.startswith(ECHO_PREFIX) and "th-fake" in ln for ln in sb.capture()))
+            captured = sb.capture()
+            typed = [ln for ln in captured if "th-fake" in ln and not ln.startswith(ECHO_PREFIX)]
+            echoed = [ln for ln in captured if "th-fake" in ln and ln.startswith(ECHO_PREFIX)]
+            assert typed and all(ln.startswith(shadow_threads.RELAY_QUOTE) for ln in typed), captured
+            assert echoed and all(
+                ln.startswith(ECHO_PREFIX + shadow_threads.RELAY_QUOTE.strip()) for ln in echoed), captured
             # the title the peer sent is folded onto the head line
             assert f"[claunch thread {tid} \"a'b c\"] (relayed from daemon pcA)" in _screen(sb)
         finally:
