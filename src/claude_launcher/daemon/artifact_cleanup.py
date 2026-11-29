@@ -607,15 +607,16 @@ class Cleanup:
         are still unreadable and how many lines they suppressed in the window,
         so the last word on the record still says it is not fixed.
 
-        Two counts are kept per record, because they answer different
-        questions: ``suppressed`` is the record's own total since it was first
-        seen (the resolution line reports it -- "how much noise was this
-        record") and ``window`` is how much of that total the open summary
-        window holds. The summary reports the window counter; a resolution
-        removes the resolved record's ``window`` share of it and nothing else
-        (claunch-o58gn: subtracting ``suppressed`` from a counter the last
-        summary had already flattened made the next summary under-report every
-        record still unreadable).
+        Two counts answer two questions, and neither borrows from the other:
+        ``suppressed`` is the record's own total since it was first seen (the
+        resolution line reports it -- "how much noise was this record"), while
+        the summary reports a window counter that takes every repeat in the
+        open window once, whether or not that record is later resolved. A
+        resolution therefore leaves the window's number alone: taking a
+        record's total out of a counter the last summary had already flattened
+        made the next summary under-report the records still unreadable, and
+        taking out only its share made the number depend on when the record
+        happened to resolve (claunch-o58gn).
 
         The mark lives in daemon memory, not in the record: ``scheduled.json``
         is the user's file, and another reader may parse it, so its format is
@@ -626,20 +627,17 @@ class Cleanup:
             entry = self._unreadable.get(session)
             first = entry is None
             if first:
-                self._unreadable[session] = {"suppressed": 0, "window": 0}
+                self._unreadable[session] = {"suppressed": 0}
                 if self._unreadable_reported_at is None:
                     self._unreadable_reported_at = now
             else:
                 entry["suppressed"] += 1
-                entry["window"] += 1
                 self._unreadable_suppressed += 1
             due = (not first
                    and now - self._unreadable_reported_at >= UNREADABLE_SUMMARY_SECONDS)
             summary = (len(self._unreadable), self._unreadable_suppressed) if due else None
             if due:
                 self._unreadable_suppressed = 0
-                for item in self._unreadable.values():
-                    item["window"] = 0
                 self._unreadable_reported_at = now
         if first:
             log.info("cleanup: schedule for %s has an unreadable expires_at"
@@ -659,17 +657,16 @@ class Cleanup:
         repeated lines it suppressed since it was first seen, so the reader
         knows how much of the noise this record stood for.
 
-        The open summary window loses only this record's ``window`` share of
-        its count. Its ``suppressed`` total is its own history and reaches past
-        the last summary, so subtracting that from a flattened window counter
-        would take other records' lines with it (claunch-o58gn).
+        The open window's count is not touched: it counts the lines the window
+        suppressed, and this record's repeats were among them. Removing them
+        here made the next summary depend on when the record happened to be
+        resolved and under-reported the records still unreadable
+        (claunch-o58gn).
         """
         with self._unreadable_lock:
             entry = self._unreadable.pop(session, None)
             if entry is None:
                 return
-            self._unreadable_suppressed = max(
-                0, self._unreadable_suppressed - entry["window"])
             if not self._unreadable:
                 self._unreadable_suppressed = 0
                 self._unreadable_reported_at = None

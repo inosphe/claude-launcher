@@ -1219,13 +1219,15 @@ def _two_unreadable(service, values=("soon", "whenever")):
         _unreadable_schedule(service, name, value)
 
 
-def test_a_resolution_leaves_the_rest_of_the_window_counted(setup, caplog, monkeypatch):
-    # claunch-o58gn: the summary counts the lines the *window* swallowed, and a
-    # record resolving inside that window must remove only its own share of it.
-    # The resolved record carries how many repeats it suppressed since it was
-    # first seen (that number answers "how much noise was this record"), but
-    # subtracting *that* from a window counter flattened by the last summary
-    # under-reported every record still unreadable (reviewer's 15 read as 7).
+def test_a_resolution_leaves_the_window_counted_whole(setup, caplog, monkeypatch):
+    # claunch-o58gn: M is the number of lines the window suppressed, so a
+    # record resolving inside that window does not take its own repeats back
+    # out of it -- they were part of the window's noise when they were
+    # suppressed. The resolution line reports the record's own total instead
+    # (that number answers "how much noise was this record"), and it stays out
+    # of the summary. Taking the record's total out of a window counter the
+    # last summary had flattened under-reported every record still unreadable
+    # (reviewer's 15 read as 7).
     monkeypatch.setattr(ac, "UNREADABLE_SUMMARY_SECONDS", 1800.0)
     service, _, _, _ = setup
     _two_unreadable(service)
@@ -1240,7 +1242,7 @@ def test_a_resolution_leaves_the_rest_of_the_window_counted(setup, caplog, monke
         for offset in (2860.0, 2920.0):
             service._drop_expired(1000.0 + offset)
         service._schedule_file("s1").unlink()
-        service._drop_expired(2980.0)          # s10 counts; s1 resolves
+        service._drop_expired(1000.0 + 2980.0)  # s10 counts; s1 resolves
         service._drop_expired(4600.0)          # next summary
 
     summaries = [m for m in _messages(caplog) if "still have an unreadable" in m]
@@ -1248,10 +1250,10 @@ def test_a_resolution_leaves_the_rest_of_the_window_counted(setup, caplog, monke
     # Window 1: s1's three repeats and s10's two -- 5 lines.
     assert "2 scheduled record(s)" in summaries[0]
     assert "5 repeated line(s)" in summaries[0]
-    # Window 2: s10's five lines (the one after the summary included), s1's
-    # two removed by its resolution.
+    # Window 2: s10's five lines (the one after the summary included) and
+    # s1's two -- 7 lines, the resolved record's share still in it.
     assert "1 scheduled record(s)" in summaries[1]
-    assert "5 repeated line(s)" in summaries[1]
+    assert "7 repeated line(s)" in summaries[1]
     # The resolved line still carries this record's own total, not the window's.
     assert any("schedule for s1 is gone; 5 repeated line(s)" in m
                for m in _messages(caplog))
