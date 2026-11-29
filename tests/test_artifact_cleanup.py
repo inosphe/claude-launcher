@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import json
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -1074,6 +1075,142 @@ def test_scheduled_skips_a_record_whose_expiry_cannot_be_read(setup):
     assert service._schedule_file("s1").exists()
     assert not service._schedule_file("s10").exists()
     assert service._schedule_file("s1-child").exists()
+
+
+def _messages(caplog):
+    return [record.getMessage() for record in caplog.records]
+
+
+def _unreadable_schedule(service, session, value="soon"):
+    """Rewrite ``session``'s record with an ``expires_at`` nobody can read."""
+    record = service._schedule_record(session)
+    record["expires_at"] = value
+    service._write_schedule(record)
+    return record
+
+
+def test_a_sweep_names_an_unreadable_expiry_once_per_record(setup, caplog):
+    # claunch-tnmbk.2: every 60-second pass logged the same INFO line for the
+    # same record, and an ended or held session's record is neither run nor
+    # dropped -- so the line accumulated until a person fixed the value. Plan A
+    # keeps one line per record (it names the record, the only pointer left
+    # once repeats stop) and suppresses the rest.
+    service, _, _, _ = setup
+    service.schedule("s1", "busy")
+    _unreadable_schedule(service, "s1")
+
+    with caplog.at_level(logging.INFO, logger=ac.__name__):
+        service.scheduled()
+        service.scheduled()
+
+    first = [m for m in _messages(caplog) if "has an unreadable expires_at" in m]
+    assert len(first) == 1
+    assert "schedule for s1" in first[0] and "'soon'" in first[0]
+
+
+def test_other_records_and_a_run_still_write_their_lines(setup, caplog):
+    # Suppression is per record, not a mute on the subject: a second record
+    # with a different unreadable value keeps its own line, and
+    # ``run_scheduled``'s "running it now" is a different event (a run, not a
+    # swept pass) that must not be swallowed by the sweep's mark.
+    service, _, _, _ = setup
+    for name, value in (("s1", "soon"), ("s10", "whenever")):
+        service.schedule(name, "busy")
+        _unreadable_schedule(service, name, value)
+
+    with caplog.at_level(logging.INFO, logger=ac.__name__):
+        service.scheduled()
+        service.scheduled()
+        service.run_scheduled("s1")
+
+    messages = _messages(caplog)
+    assert len([m for m in messages
+                if "has an unreadable expires_at ('soon') -- left alone" in m]) == 1
+    assert len([m for m in messages
+                if "has an unreadable expires_at ('whenever') -- left alone" in m]) == 1
+    assert len([m for m in messages if "-- running it now" in m]) == 1
+
+
+def test_the_unreadable_record_is_kept_and_still_listed(setup, caplog):
+    # The record is the evidence of a request nobody could read; suppressing
+    # its log line must not drop it. It stays on disk and in the list a live
+    # session's cleanup answers with.
+    service, _, _, _ = setup
+    service.schedule("s1", "busy")
+    _unreadable_schedule(service, "s1")
+
+    with caplog.at_level(logging.INFO, logger=ac.__name__):
+        assert service.scheduled() == ["s1"]
+        assert service.scheduled() == ["s1"]
+
+    assert service._schedule_record("s1")["expires_at"] == "soon"
+    assert service._schedule_file("s1").exists()
+
+
+def test_a_record_that_becomes_readable_is_reported_at_once(setup, caplog):
+    # A state change is not held for the 30-minute window: the moment the
+    # value can be read again, one line says so and carries how many repeats
+    # the record suppressed while it was broken.
+    service, _, _, _ = setup
+    service.schedule("s1", "busy")
+    _unreadable_schedule(service, "s1")
+    service._drop_expired(time.time())
+    service._drop_expired(time.time())
+    fixed = service._schedule_record("s1")
+    fixed["expires_at"] = time.time() + 3600
+    service._write_schedule(fixed)
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=ac.__name__):
+        service._drop_expired(time.time())
+
+    messages = _messages(caplog)
+    assert any("schedule for s1 now has a readable expires_at" in m for m in messages)
+    assert not any("is gone" in m for m in messages)
+    assert any("1 repeated line(s) were suppressed" in m for m in messages)
+
+
+def test_a_record_that_disappears_is_reported_at_once(setup, caplog):
+    # "Readable again" and "gone" lead to different follow-ups -- the first is
+    # somebody fixing the file, the second is something else removing it -- so
+    # the immediate line says which happened.
+    service, _, _, _ = setup
+    service.schedule("s1", "busy")
+    _unreadable_schedule(service, "s1")
+    service._drop_expired(time.time())
+    service._drop_expired(time.time())
+    service._schedule_file("s1").unlink()
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=ac.__name__):
+        service._drop_expired(time.time())
+
+    messages = _messages(caplog)
+    assert any("schedule for s1 is gone" in m for m in messages)
+    assert not any("now has a readable" in m for m in messages)
+    assert any("1 repeated line(s) were suppressed" in m for m in messages)
+
+
+def test_the_suppressed_lines_are_summarized_with_counts(setup, caplog, monkeypatch):
+    # The periodic line is what says "still not fixed", with the numbers a
+    # reader needs to judge the cadence: how many records remain and how many
+    # repeats the window swallowed.
+    monkeypatch.setattr(ac, "UNREADABLE_SUMMARY_SECONDS", 1800.0)
+    service, _, _, _ = setup
+    service.schedule("s1", "busy")
+    _unreadable_schedule(service, "s1")
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=ac.__name__):
+        for offset in (0.0, 60.0, 120.0):
+            service._drop_expired(1000.0 + offset)
+        assert not any("still have an unreadable" in m for m in _messages(caplog))
+        service._drop_expired(1000.0 + 1800.0)
+
+    summary = [m for m in _messages(caplog) if "still have an unreadable" in m]
+    assert len(summary) == 1
+    assert "1 scheduled record(s)" in summary[0]
+    assert "3 repeated line(s)" in summary[0]
 
 
 def test_scheduling_over_an_unreadable_expiry_starts_a_fresh_record(setup, monkeypatch):

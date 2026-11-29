@@ -88,6 +88,12 @@ SCHEDULE_TTL = 24 * 3600.0
 SCHEDULE_MAX_ATTEMPTS = 20
 SCHEDULE_NAME = "scheduled.json"
 
+#: How often the suppressed unreadable-``expires_at`` lines are summarized
+#: while the record is still there. The per-record first line is the pointer;
+#: this periodic line is what says the record is still not fixed
+#: (claunch-tnmbk.2).
+UNREADABLE_SUMMARY_SECONDS = 30 * 60.0
+
 #: ``_context()`` refusals that mean the session itself is gone. A scheduled run
 #: that hits one of these gives up instead of retrying, because no later attempt
 #: can bring the session back. Matched exactly: a refusal that merely mentions a
@@ -316,6 +322,13 @@ class Cleanup:
         self.plans = {}
         # Plans of different sessions may now run at once (claunch-30rkn).
         self._plans_lock = threading.Lock()
+        # Session name -> {"suppressed": int} for records whose ``expires_at``
+        # cannot be read. Daemon memory only: ``scheduled.json`` is the user's
+        # file and keeps its format (claunch-tnmbk.2).
+        self._unreadable = {}
+        self._unreadable_suppressed = 0
+        self._unreadable_reported_at = None
+        self._unreadable_lock = threading.Lock()
 
     def _context(self, session):
         if not isinstance(session, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", session):
@@ -552,20 +565,104 @@ class Cleanup:
         another session owns -- or anything else that landed in the folder --
         is left alone. Expiry is the only condition; a record that has not
         expired is a request the exit funnel may still run.
+
+        An unreadable ``expires_at`` keeps its record: the value nobody can
+        read is not evidence the request is over. Plan A of claunch-tnmbk.2
+        is in ``_note_unreadable`` -- one line per record, its repeats
+        counted and summarized, resolved lines right away.
         """
         try:
             names = sorted(item.name for item in paths.sessions_root().iterdir())
         except OSError:
             return
+        unreadable = set()
         for name in names:
             record = self._schedule_record(name)
             if not record:
-                continue
+                continue  # a record that disappeared is resolved after the walk
             if _expired(record, now):
                 self.unschedule(name, "expired")
+                self._note_resolved(name, record)
             elif _expires_at(record) is None:
-                log.info("cleanup: schedule for %s has an unreadable expires_at"
-                         " (%r) -- left alone", name, record.get("expires_at"))
+                unreadable.add(name)
+                self._note_unreadable(name, record, now)
+            else:
+                self._note_resolved(name, record)
+        for name in sorted(self._unreadable_names() - unreadable):
+            self._note_resolved(name, None)
+
+    def _unreadable_names(self) -> set:
+        with self._unreadable_lock:
+            return set(self._unreadable)
+
+    def _note_unreadable(self, session, record, now) -> None:
+        """Log an unreadable ``expires_at`` once per record; summarize the rest.
+
+        Plan A of claunch-tnmbk.2. The record is the thing under
+        investigation, so the first sighting keeps its line -- the existing
+        ``schedule for %s`` wording, which is the only pointer once repeats
+        stop. Later passes over the same record only count themselves, and
+        every ``UNREADABLE_SUMMARY_SECONDS`` one line reports how many records
+        are still unreadable and how many lines they suppressed in the window,
+        so the last word on the record still says it is not fixed.
+
+        The mark lives in daemon memory, not in the record: ``scheduled.json``
+        is the user's file, and another reader may parse it, so its format is
+        not ours to extend. The price is one more first line per record after
+        a daemon restart, which is accepted.
+        """
+        with self._unreadable_lock:
+            entry = self._unreadable.get(session)
+            first = entry is None
+            if first:
+                self._unreadable[session] = {"suppressed": 0}
+                if self._unreadable_reported_at is None:
+                    self._unreadable_reported_at = now
+            else:
+                entry["suppressed"] += 1
+                self._unreadable_suppressed += 1
+            due = (not first
+                   and now - self._unreadable_reported_at >= UNREADABLE_SUMMARY_SECONDS)
+            summary = (len(self._unreadable), self._unreadable_suppressed) if due else None
+            if due:
+                self._unreadable_suppressed = 0
+                self._unreadable_reported_at = now
+        if first:
+            log.info("cleanup: schedule for %s has an unreadable expires_at"
+                     " (%r) -- left alone", session, record.get("expires_at"))
+        elif summary is not None:
+            log.info("cleanup: %d scheduled record(s) still have an unreadable"
+                     " expires_at; %d repeated line(s) suppressed in the last"
+                     " %d minutes", summary[0], summary[1],
+                     int(UNREADABLE_SUMMARY_SECONDS // 60))
+
+    def _note_resolved(self, session, record) -> None:
+        """One line the moment an unreadable record changes state.
+
+        The two outcomes lead to different follow-ups -- a readable value
+        means somebody fixed the file, a missing record means something else
+        removed it -- so they are two messages. Each carries the number of
+        repeated lines it suppressed while it was unreadable, so the reader
+        knows how much of the noise this record stood for.
+        """
+        with self._unreadable_lock:
+            entry = self._unreadable.pop(session, None)
+            if entry is None:
+                return
+            self._unreadable_suppressed = max(
+                0, self._unreadable_suppressed - entry["suppressed"])
+            if not self._unreadable:
+                self._unreadable_suppressed = 0
+                self._unreadable_reported_at = None
+        if record is None:
+            log.info("cleanup: schedule for %s is gone; %d repeated line(s) were"
+                     " suppressed while its expires_at was unreadable",
+                     session, entry["suppressed"])
+        else:
+            log.info("cleanup: schedule for %s now has a readable expires_at"
+                     " (%r); %d repeated line(s) were suppressed while it was"
+                     " unreadable", session, record.get("expires_at"),
+                     entry["suppressed"])
 
     def run_scheduled(self, session):
         """Plan and apply again, now that the caller holds the window.
