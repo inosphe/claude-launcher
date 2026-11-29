@@ -265,7 +265,7 @@ def test_the_worktree_preset_answers_its_fields_only(home):
     _dead(mgr, "b")
 
     async def body(get):
-        status, doc = await get("/api/sessions?fields=worktree")
+        status, doc = await get("/api/sessions?fields=worktree&state=all")
         assert status == 200
         assert [sorted(r) for r in doc["sessions"]] == [
             sorted(session_listing.FIELD_PRESETS["worktree"])] * 2

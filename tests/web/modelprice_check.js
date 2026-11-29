@@ -224,6 +224,19 @@ check("a session with no subagent requests draws no subagent row",
         .length,
       1);
 
+/* The two-sided lock claunch-0ephi.9 asks for: the list stops sending an
+   ended row's aggregates (EXITED_ROW_AGGREGATES, daemon/api.py), so the
+   ended card is built from a row with no token_usage and draws no cost block;
+   the live card beside it still draws the conversation and subagent rows from
+   that field. Neither direction alone holds the rule: (a) alone would pass if
+   the key were dropped for every row, (b) alone if it were kept on ended ones. */
+check("an ended row, as the list sends it now, draws no cost block",
+      api.line({ name: "ended", status: "exited", harness: "claude" }), null);
+check("and the live row beside it still draws both cost rows",
+      rows(api.line({ name: "live", status: "busy", harness: "claude",
+                      token_usage: WITH_SUB })),
+      [["conversation", "≈ $0.5550"], ["subagents", "≈ $0.0975"]]);
+
 api.setPrices({ prices: {}, currency: "$" });
 check("unpriced: no block at all — the usage line still shows the counts, " +
       "and no row claims zero",

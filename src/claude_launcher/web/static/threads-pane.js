@@ -1779,17 +1779,20 @@ function ThreadsPaneModule(deps) {
 
   /* The project a session is filed under -- the address the expanded page
      carries. Asked once per session; a read that fails leaves "default",
-     which is how the daemon spells a record that never named one. */
+     which is how the daemon spells a record that never named one.
+     One session by name, not the whole list: this wants one field of one
+     record, and reading `/api/sessions` for it pulled every row through the
+     daemon and the browser (claunch-0ephi.9). */
   async function sessionProject(session) {
     if (!session) return "default";
     if (projectOf.has(session)) return projectOf.get(session);
     let project = "default";
     try {
-      const resp = await api("/api/sessions");
-      const doc = await resp.json().catch(() => ({}));
-      const rows = Array.isArray(doc) ? doc : (doc && doc.sessions) || [];
-      const rec = rows.find((r) => r && (r.name === session || r.session === session));
-      project = String((rec && rec.project) || "").trim() || "default";
+      const resp = await api(`/api/sessions/${encodeURIComponent(session)}`);
+      if (resp && resp.ok) {
+        const rec = await resp.json().catch(() => ({}));
+        project = String((rec && rec.project) || "").trim() || "default";
+      }
     } catch { /* the page still opens without it */ }
     projectOf.set(session, project);
     return project;

@@ -62,12 +62,13 @@ const server = http.createServer((req, res) => {
   if (url.pathname.startsWith("/api/")) {
     res.setHeader("Content-Type", "application/json");
     if (url.pathname === "/api/batch") { res.statusCode = 404; return res.end("{}"); }
-    // The page's own fleet read is the one with no `state` (every record,
-    // archived included). It is held until the test lets it go, so the
-    // check below can see the clusters drawn before the fleet has arrived
-    // (claunch-wbs0i: on a live daemon that read took 1.5-2.3 s and the
-    // whole page waited for it).
-    if (url.pathname === "/api/sessions" && !url.searchParams.has("state") && !fleetReleased) {
+    // The page's own fleet read is the one with `state=all` (every record,
+    // archived included -- claunch-0ephi.9 made the page name it, because
+    // the list's default is `current` now). It is held until the test lets
+    // it go, so the check below can see the clusters drawn before the fleet
+    // has arrived (claunch-wbs0i: on a live daemon that read took 1.5-2.3 s
+    // and the whole page waited for it).
+    if (url.pathname === "/api/sessions" && url.searchParams.get("state") === "all" && !fleetReleased) {
       fleetHeld.push(() => server.emit("request", req, res));
       return;
     }

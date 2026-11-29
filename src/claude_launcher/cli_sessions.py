@@ -1551,7 +1551,10 @@ def _cmd_attach(args: argparse.Namespace) -> int:
     client = daemon_client.ensure_running()
     name = args.session
     if not name:
-        sessions = client.get("/api/sessions").get("sessions", [])
+        # ``state=active`` is exactly what this reads -- the running sessions
+        # -- and naming it keeps the read off the archived records the list
+        # no longer sends by default (claunch-0ephi.9).
+        sessions = client.get("/api/sessions?state=active").get("sessions", [])
         live = [s["name"] for s in sessions if s["status"] != "exited"]
         if not live:
             print("error: no running sessions to attach to", file=sys.stderr)

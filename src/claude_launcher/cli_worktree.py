@@ -136,7 +136,10 @@ def _sessions(client) -> List[dict]:
     # no ``?cwd=`` filter: whether a checkout is still claimed is decided
     # over the whole roster, and ``?cwd=`` can miss an exited session only a
     # branch inference places (docs/session-listing.md, claunch-pxir7.4).
-    rows = client.get("/api/sessions?fields=worktree").get("sessions") or []
+    # ``state=all`` is named because an archived record's checkout can still
+    # be on disk and must not read as unclaimed (claunch-0ephi.9: the list's
+    # default is now ``current``).
+    rows = client.get("/api/sessions?fields=worktree&state=all").get("sessions") or []
     return [
         {
             "name": row.get("name") or "",

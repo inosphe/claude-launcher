@@ -1590,7 +1590,7 @@ globalThis.MegaThreadPage = (() => {
 
   /* The fleet the picker draws, from three answers the dashboard already
      polls for its own rail:
-     - `/api/sessions?view=rail` — the records (status, project, parent,
+     - `/api/sessions?view=rail&state=all` — the records (status, project, parent,
        created_at, last_activity_at, issue, branch, briefing);
      - `/api/mesh?view=rail` — which mesh a session is in and the role it
        holds there. The rail's own `role` is empty on every live row
@@ -1601,7 +1601,7 @@ globalThis.MegaThreadPage = (() => {
      still lists every session, with that column empty. */
   async function loadSessions() {
     const [sessions, meshes, runs] = await Promise.all([
-      apiGet("/api/sessions?view=rail").catch(() => ({ sessions: [] })),
+      apiGet("/api/sessions?view=rail&state=all").catch(() => ({ sessions: [] })),
       apiGet("/api/mesh?view=rail").catch(() => ({})),
       apiGet("/api/cflow2/rail").catch(() => ({})),
     ]);
@@ -1629,7 +1629,7 @@ globalThis.MegaThreadPage = (() => {
     }
     // The clusters first, the fleet after. Only the create panel and the
     // add-member select read the fleet, and its first read is the slow one:
-    // `/api/sessions?view=rail` with no state is every record, archived ones
+    // `/api/sessions?view=rail&state=all` is every record, archived ones
     // included, which no other poll keeps warm (measured 1.5-2.3 s on a
     // 2303-record daemon, against 3 ms for /api/megathreads, claunch-wbs0i).
     // Awaiting it first held the whole page on "읽는 중…" for that long, and
