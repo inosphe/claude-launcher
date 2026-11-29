@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from pathlib import Path
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -332,6 +333,296 @@ def test_the_profile_listing_is_built_once_and_dropped_by_a_profile_write(home):
             reads.wrote("POST", "/api/profiles/permission-mode", 200)
             await _get(client, "/api/profiles")
             assert reads.stats()["routes"]["profiles"]["computes"] == 2
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+# -- precompute / builder thread (claunch-0ephi.10) -------------------------
+
+
+class _Stable:
+    """A route that always answers the same bytes, so backoff is observable."""
+
+    def __init__(self) -> None:
+        self.runs = 0
+
+    async def __call__(self, request):
+        self.runs += 1
+        return api_mod.json_response({"ok": True, "runs": 1})
+
+
+class _Boom:
+    def __init__(self) -> None:
+        self.runs = 0
+
+    async def __call__(self, request):
+        self.runs += 1
+        raise RuntimeError("this build always fails")
+
+
+class _AliveBuilder:
+    """A stand-in for the builder thread: ``is_alive`` true, nothing runs."""
+
+    def is_alive(self) -> bool:
+        return True
+
+    def stop(self) -> None:
+        pass
+
+    def join(self, timeout=None) -> None:
+        pass
+
+
+async def _serve_prebuilt(*, max_age=4.0, clock=None, handler=None,
+                          path="/api/_test/counted", prebuild=True):
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+    app = build_app(mgr, "sekrit", started_at=time.monotonic(),
+                    shared_read_max_age=max_age)
+    handler = handler or _Stable()
+    target = shared_reads.PrebuildTarget(
+        name="counted", handler=handler,
+        specs=(shared_reads.Prebuild("counted", path),))
+    reads = SharedReads(max_age, clock=clock or time.monotonic, rules=RULES,
+                        overrides={}, prebuild=(target,) if prebuild else ())
+    app["shared_reads"] = reads
+    app.router.add_get(path, shared_reads.shared("counted")(handler))
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    return client, reads, handler
+
+
+async def _wait_until(predicate, timeout=10.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        await asyncio.sleep(0.02)
+    return False
+
+
+def test_the_builder_warms_the_poll_and_the_request_hits_it(home):
+    """The warmup build publishes the dashboard's own key; a request for it is
+    a hit and does not run the route (the mutation this test holds: remove the
+    prebuild spec and the request computes instead)."""
+
+    async def run():
+        client, reads, handler = await _serve_prebuilt()
+        try:
+            reads.start_builder(client.app)
+            assert await _wait_until(
+                lambda: reads.stats()["routes"]["counted"]["prebuilds"] >= 1)
+            before = reads.stats()["routes"]["counted"]
+            status, answer = await _get(client, "/api/_test/counted")
+            after = reads.stats()["routes"]["counted"]
+            assert status == 200 and answer["ok"] is True
+            assert after["computes"] == before["computes"] == 0
+            assert after["hits"] == before["hits"] + 1
+            assert after["stored"] == 1 and after["builder_alive"] is True
+            assert after["publish_age_s"] is not None
+        finally:
+            reads.stop_builder()
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_without_a_prebuild_spec_the_same_request_computes(home):
+    """The prebuilt path is what makes the request free -- not some other
+    cache. With no spec the route runs, which is the pre-change behaviour."""
+
+    async def run():
+        client, reads, handler = await _serve_prebuilt(prebuild=False)
+        try:
+            # No spec and no builder: the route runs, as before this feature.
+            await _get(client, "/api/_test/counted")
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["prebuilt"] is False
+            assert stats["computes"] == 1 and stats["hits"] == 0
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_sessions_fallback_ceiling_is_per_name(home):
+    reads = SharedReads(4.0, overrides=shared_reads.PER_NAME_MAX_AGE)
+    assert reads.max_age_for("sessions") == shared_reads.HARD_STALE
+    assert shared_reads.HARD_STALE == 300.0
+    assert reads.max_age_for("beads-queues") == 4.0   # the global value, kept
+    # The mutation this holds: drop the override and sessions falls back to
+    # the poll's four seconds, shorter than its 8.1 s build.
+    plain = SharedReads(4.0, overrides={})
+    assert plain.max_age_for("sessions") == 4.0
+
+
+def test_the_prebuild_keys_are_the_dashboards_own_polls(home):
+    targets = {t.name: t for t in api_mod.shared_prebuild_targets()}
+    assert set(targets) == {"sessions", "beads-queues"}
+    session_specs = targets["sessions"].specs
+    assert any(
+        s.path == "/api/sessions" and dict(s.query) == {"view": "rail", "state": "current"}
+        for s in session_specs), session_specs
+    assert targets["beads-queues"].specs[0].path == "/api/beads/queues"
+    # /api/beads (the fleet view) is not precomputed: its reader is the
+    # five-minute collector (claunch-0ephi.12).
+    assert all(t.name != "beads-fleet" for t in targets.values())
+    # The handler is the inner one, so a build never re-enters the read path.
+    assert targets["sessions"].handler is api_mod._sessions_list.__wrapped__
+    # What app.js actually polls, read from the client source.
+    source = (Path(api_mod.__file__).parent.parent / "web" / "static" / "app.js").read_text()
+    assert "/api/sessions?view=rail&state=" in source
+    assert '/api/beads/queues"' in source
+
+
+def test_a_write_serves_the_previous_bytes_while_the_builder_rebuilds(home):
+    """Rule 3a: an invalidation wakes the builder but does not drop what a
+    reader is holding -- the next request must not wait for a build."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(clock=clock)
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            key = ("counted", "/api/_test/counted", ())
+            reads.publish("counted", key, api_mod.json_response({"ok": True}))
+            reads.wrote("POST", "/api/_test/w/{x}", 200)
+            status, answer = await _get(client, "/api/_test/counted")
+            stats = reads.stats()["routes"]["counted"]
+            assert status == 200 and answer["ok"] is True
+            assert stats["invalidations"] == 1
+            assert stats["computes"] == 0 and stats["hits"] == 1
+            assert stats["stored"] == 1          # not dropped
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_live_builder_serves_regardless_of_age_and_a_dead_one_falls_back(home):
+    """The parent's rule: freshness is the builder's liveness, not an age.
+    Alive + 120 s old is served; alive + 301 s (past HARD_STALE) builds; no
+    builder at all builds."""
+
+    async def run():
+        clock = Clock()
+        client, reads, handler = await _serve_prebuilt(max_age=4.0, clock=clock)
+        try:
+            reads._app = client.app
+            reads._builder = _AliveBuilder()
+            key = ("counted", "/api/_test/counted", ())
+            reads.publish("counted", key, api_mod.json_response({"ok": True}))
+            clock.now += 120
+            await _get(client, "/api/_test/counted")
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 0 and stats["hits"] == 1, stats
+            clock.now += 181          # 301 s since the last publish
+            await _get(client, "/api/_test/counted")
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 1 and stats["fallbacks"] == 1, stats
+            reads._builder = None     # no builder registered at all
+            clock.now += 10
+            await _get(client, "/api/_test/counted")
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 2 and stats["fallbacks"] == 2, stats
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_an_idle_builder_backs_off_and_a_write_resets_it(home):
+    """Two identical builds double the gap up to MAX_IDLE; a write drops it
+    back to MIN_GAP and marks the target woken."""
+
+    clock = Clock()
+    handler = _Stable()
+    target = shared_reads.PrebuildTarget(
+        name="counted", handler=handler,
+        specs=(shared_reads.Prebuild("counted", "/api/_test/counted"),))
+    reads = SharedReads(4.0, clock=clock, rules=RULES, overrides={}, prebuild=(target,))
+    reads._app = object()
+    reads._builder = _AliveBuilder()
+    state = reads._builder_states["counted"]
+    loop = asyncio.new_event_loop()
+    try:
+        for _ in range(6):
+            reads._run_target(state, loop)
+    finally:
+        loop.close()
+    stats = reads.stats()["routes"]["counted"]
+    assert state.interval == shared_reads.MAX_IDLE == 30.0
+    assert stats["prebuilds"] == 6
+    assert stats["prebuild_skipped"] == 5     # the first build changed
+    assert stats["build_seconds_median"] is not None
+    reads.wrote("POST", "/api/_test/w/{x}", 200)
+    assert state.interval == shared_reads.MIN_GAP
+    assert state.woken is True
+
+
+def test_the_builder_runs_on_its_own_loop_and_leaves_the_daemons_alone(home):
+    """Rule 4: a build never runs on the daemon's loop, and what it leaves in
+    the store is the store the daemon reads."""
+
+    async def run():
+        loops = []
+
+        async def _route(request):
+            loops.append(asyncio.get_running_loop())
+            return api_mod.json_response({"ok": True, "runs": 1})
+
+        client, reads, handler = await _serve_prebuilt(handler=_route)
+        try:
+            main = asyncio.get_running_loop()
+            reads.start_builder(client.app)
+            assert await _wait_until(
+                lambda: reads.stats()["routes"]["counted"]["prebuilds"] >= 1)
+            reads.stop_builder()
+            assert loops and all(loop is not main for loop in loops), loops
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["stored"] == 1
+            assert stats["builder_alive"] is False
+            # The daemon's loop still runs and still sees the stored answer.
+            await asyncio.sleep(0)
+            status, answer = await _get(client, "/api/_test/counted")
+            assert status == 200 and answer["ok"] is True
+            assert reads.stats()["routes"]["counted"]["computes"] == 0
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_failed_build_publishes_nothing_and_the_builder_keeps_trying(home):
+    async def run():
+        client, reads, handler = await _serve_prebuilt(handler=_Boom())
+        try:
+            reads.start_builder(client.app)
+            assert await _wait_until(lambda: handler.runs >= 2, timeout=15.0)
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["prebuilds"] == 0 and stats["stored"] == 0
+            assert reads.builder_alive() is True
+            assert stats["build_seconds_last"] is not None
+        finally:
+            reads.stop_builder()
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_stop_builder_ends_the_thread(home):
+    async def run():
+        client, reads, handler = await _serve_prebuilt()
+        try:
+            reads.start_builder(client.app)
+            assert await _wait_until(
+                lambda: reads.stats()["routes"]["counted"]["prebuilds"] >= 1)
+            reads.stop_builder()
+            assert reads.builder_alive() is False
+            assert reads._builder is None
+            assert reads.stats()["routes"]["counted"]["builder_alive"] is False
         finally:
             await client.close()
 
