@@ -794,9 +794,12 @@ nodes:
       5회이고, 소진하거나 close를 고르면 reflect-closed(반영 실패/미확인)다.
 
       선행 조건: 이 작업 앞의 sweep-idle 대기가 실행 중인 sweep job이 끝나기를
-      최대 1500초 기다린다(실행 중인 job에는 pause job도 든다). 만료돼도 막지
-      않고 이 작업으로 오며, 그때 restart 명령이 중단될 job을 승인 게이트 카드에
-      적는다 — 카드의 연장·거절이 사람의 진행 판단이다.
+      최대 1500초 기다린다(실행 중인 job에는 pause job도 든다). **이번 회차가
+      integrate에서 큐에 넣은 job은 기다리지 않는다**(claunch-lrq3r) — probe가
+      `--skip-own-round`로 브랜치의 최신 first-parent 커밋 시각 이후에 만들어진
+      job을 빼고 본다. 그 판정의 결과가 restart 명령이 중단할 job을 승인 게이트
+      카드에 적는다. 만료돼도 막지 않고 이 작업으로 온다 — 카드의 연장·거절이
+      사람의 진행 판단이다.
 
       선행 심사: 재기동 결과를 기다리는 동안 리더의 턴은 비어 있고 master는
       움직이지 않는다. 이 시간에 다음 회차의 후보를 미리 본다 — 무엇이 green인지
@@ -1060,8 +1063,8 @@ procedures:
                       # 그때는 restart 스크립트가 승인 게이트 카드에 중단될 job을 적어 사람에게 묻는다.
                       - id: sweep-idle
                         wait:
-                          describe: 이 저장소에서 실행 중인 sweep job이 없다
-                          probe: 'uv run --no-sync python tools/restart_live.py --sweep-idle'
+                          describe: 이 저장소에서 실행 중인 sweep job이 없다(이번 회차가 넣은 job은 뺀다)
+                          probe: 'uv run --no-sync python tools/restart_live.py --sweep-idle --skip-own-round'
                           poll: 30
                           seconds: 1500
                           undecided_max: 3

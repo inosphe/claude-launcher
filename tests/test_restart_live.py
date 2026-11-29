@@ -100,13 +100,14 @@ def test_code_already_served_is_left_alone(verdict, restarts, capsys):
 
 
 @pytest.mark.parametrize("code", [deploy_check.CANNOT_TELL, deploy_check.DIRTY])
-def test_unsure_and_dirty_answers_still_restart(verdict, restarts, capsys, code):
+def test_unsure_and_dirty_answers_still_restart(verdict, restarts, capsys, fast, code):
     """The 2026-09-11 18:03 deadlock: deploy_check keeps answering 3 for dirt
     the daemon *booted* with until a restart clears it, so a skip on 3 could
     not be undone by committing. Both answers restart; the reason is said."""
     verdict(code)
     calls, run = restarts
-    assert restart_live.main([], run=run) == 0
+    assert restart_live.main([], run=run, sleep=fast.sleep,
+                             monotonic=fast.monotonic) == 0
     assert [c[:4] for c in calls] == [["/fake/claunch", "daemon", "restart", "--reason"]]
     assert calls[0][4] == restart_live._RESTARTING_BECAUSE[code]
     assert "restarting" in capsys.readouterr().err
@@ -238,11 +239,12 @@ def test_changed_host_code_restarts_with_the_host(verdict, restarts, monkeypatch
     assert "with the PTY host: its code changed (src/claude_launcher/daemon/ptyhost/server.py)" in reason
 
 
-def test_unknown_host_code_keeps_the_host_and_says_so(verdict, restarts, monkeypatch):
+def test_unknown_host_code_keeps_the_host_and_says_so(verdict, restarts, monkeypatch, fast):
     verdict(deploy_check.CANNOT_TELL)
     calls, run = restarts
     monkeypatch.setattr(restart_live, "host_code_changed", lambda repo, branch, dj: None)
-    assert restart_live.main([], run=run) == 0
+    assert restart_live.main([], run=run, sleep=fast.sleep,
+                             monotonic=fast.monotonic) == 0
     assert "--with-pty-host" not in calls[0]
     assert "cannot be told" in calls[0][calls[0].index("--reason") + 1]
 
@@ -335,7 +337,10 @@ def test_host_code_stale_reads_the_check():
 
 
 def _jobs(value):
-    return lambda repo: value
+    def jobs(repo, **kw):
+        return value
+
+    return jobs
 
 
 def test_sweep_idle_probe_exit_codes(capsys):
@@ -343,6 +348,151 @@ def test_sweep_idle_probe_exit_codes(capsys):
     assert restart_live.main(["--sweep-idle"], jobs=_jobs(["j1"])) == 1
     assert "j1" in capsys.readouterr().out
     assert restart_live.main(["--sweep-idle"], jobs=_jobs(None)) == 2
+
+
+def _queue(monkeypatch, jobs):
+    """Pin the delayed-sweep queue document ``running_sweep_jobs`` reads."""
+    import json
+    import types
+
+    monkeypatch.setattr(restart_live.shutil, "which", lambda name: "/fake/claunch")
+
+    def run(argv, **kw):
+        return types.SimpleNamespace(stdout=json.dumps({"jobs": jobs}))
+
+    return run
+
+
+def test_sweep_idle_skips_the_job_this_round_enqueued(monkeypatch):
+    """claunch-lrq3r: ``--skip-own-round`` drops jobs created at or after the
+    branch's newest first-parent commit, and keeps an earlier round's."""
+    run = _queue(monkeypatch, [
+        {"id": "own", "status": "running", "created": 2000.0},
+        {"id": "earlier", "status": "running", "created": 1000.0},
+    ])
+    monkeypatch.setattr(restart_live, "own_round_start", lambda repo, branch: 1500.0)
+    assert restart_live.main(["--sweep-idle", "--skip-own-round"],
+                             jobs=lambda repo, since=None: restart_live.running_sweep_jobs(
+                                 repo, run=run, since=since)) == 1
+
+
+def test_without_the_flag_every_running_job_counts(monkeypatch):
+    run = _queue(monkeypatch, [{"id": "own", "status": "running", "created": 2000.0}])
+    monkeypatch.setattr(restart_live, "own_round_start", lambda repo, branch: 1500.0)
+    seen = {}
+
+    def jobs(repo, since=None):
+        seen["since"] = since
+        return restart_live.running_sweep_jobs(repo, run=run, since=since)
+
+    assert restart_live.main(["--sweep-idle"], jobs=jobs) == 1
+    assert seen["since"] is None
+
+
+def test_an_undatable_job_is_still_counted(monkeypatch):
+    run = _queue(monkeypatch, [{"id": "nodate", "status": "running"}])
+    assert restart_live.running_sweep_jobs(Path("."), run=run, since=1500.0) == ["nodate"]
+
+
+def test_a_branch_whose_commit_time_cannot_be_read_counts_every_job(monkeypatch, capsys):
+    monkeypatch.setattr(restart_live, "own_round_start", lambda repo, branch: None)
+    seen = {}
+
+    def jobs(repo, since=None):
+        seen["since"] = since
+        return ["j1"]
+
+    assert restart_live.main(["--sweep-idle", "--skip-own-round"], jobs=jobs) == 1
+    assert seen["since"] is None
+    assert "every running job counts" in capsys.readouterr().err
+
+
+def test_own_round_start_reads_the_first_parent_commit_time(monkeypatch):
+    seen = {}
+
+    def git(repo, *args):
+        seen["args"] = args
+        return "1700000000\n"
+
+    monkeypatch.setattr(restart_live.deploy_check, "_git", git)
+    assert restart_live.own_round_start(Path("."), "master") == 1700000000.0
+    assert seen["args"] == ("log", "-1", "--first-parent", "--format=%ct", "master")
+
+    def boom(repo, *args):
+        raise LookupError("no branch")
+
+    monkeypatch.setattr(restart_live.deploy_check, "_git", boom)
+    assert restart_live.own_round_start(Path("."), "master") is None
+
+
+class _Clock:
+    """Fake time: ``sleep`` moves the clock, so a retry loop ends instantly."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+@pytest.fixture
+def fast():
+    """A :class:`_Clock` for the re-read loop: no test waits 30 s."""
+    return _Clock()
+
+
+def test_a_cannot_tell_answer_is_re_read_until_the_daemon_answers(monkeypatch):
+    """claunch-jb6dj: the new daemon's ``daemon.json`` is written a moment
+    after the restart command returns; one read saw only its absence."""
+    answers = iter([deploy_check.CANNOT_TELL, deploy_check.CANNOT_TELL,
+                    deploy_check.SERVING])
+    clock = _Clock()
+    verdict, _ = restart_live.settle_verdict(
+        lambda: next(answers), sleep=clock.sleep, monotonic=clock.monotonic)
+    assert verdict == deploy_check.SERVING
+    assert clock.now == 2 * restart_live.DEPLOY_RETRY_INTERVAL
+
+
+def test_a_cannot_tell_that_never_settles_is_returned_after_the_limit():
+    clock = _Clock()
+    verdict, _ = restart_live.settle_verdict(
+        lambda: deploy_check.CANNOT_TELL, sleep=clock.sleep, monotonic=clock.monotonic)
+    assert verdict == deploy_check.CANNOT_TELL
+    assert clock.now >= restart_live.DEPLOY_RETRY_LIMIT
+
+
+def test_the_new_daemons_verdict_is_printed_after_the_restart(verdict, restarts, capsys):
+    answers = iter([deploy_check.NOT_RESTARTED, deploy_check.SERVING])
+    clock = _Clock()
+
+    def deploy():
+        code = next(answers)
+        print("serving master tip 264d8d50", file=__import__("sys").stdout)
+        return code
+
+    verdict(deploy_check.NOT_RESTARTED)
+    calls, run = restarts
+    code = restart_live.main([], run=run, deploy=deploy,
+                             sleep=clock.sleep, monotonic=clock.monotonic)
+    assert code == 0 and len(calls) == 1
+    assert "serving master tip 264d8d50" in capsys.readouterr().out
+
+
+def test_a_cannot_tell_before_the_restart_is_re_read_first(verdict, restarts):
+    """The verdict drives the decision, so a daemon that is merely between
+    boots must not be read as "start it again"."""
+    answers = iter([deploy_check.CANNOT_TELL, deploy_check.SERVING])
+    clock = _Clock()
+    verdict(deploy_check.NOT_RESTARTED)
+    calls, run = restarts
+    assert restart_live.main(
+        [], run=run, deploy=lambda: next(answers),
+        sleep=clock.sleep, monotonic=clock.monotonic,
+    ) == 0
+    assert calls == []
 
 
 def test_sweep_idle_probe_restarts_nothing(verdict, restarts):
@@ -418,6 +568,8 @@ def test_the_leader_waits_for_idle_sweeps_before_reflect():
     assert ids.index("sweep-idle") < ids.index("deployed-wait")
     node = next(n for n in retry if isinstance(n, dict) and n.get("id") == "sweep-idle")
     assert "restart_live.py --sweep-idle" in node["wait"]["probe"]
+    # claunch-lrq3r: the round's own job is not what this wait is for.
+    assert "--skip-own-round" in node["wait"]["probe"]
     assert node["wait"]["seconds"] == restart_live.SWEEP_WAIT_LIMIT
     handlers = node.get("on", node.get(True))  # PyYAML (YAML 1.1) reads a bare `on` as True
     assert handlers["timeout"] == [] and handlers["undecidable"] == []
