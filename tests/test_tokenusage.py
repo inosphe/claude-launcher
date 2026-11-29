@@ -463,12 +463,15 @@ def test_followers_nobody_asks_about_are_dropped(tmp_path):
 # --------------------------------------------------------------------------- #
 # the endpoints
 # --------------------------------------------------------------------------- #
-def test_the_list_and_the_meta_carry_the_reading_but_the_list_skips_archived(
+def test_the_meta_carries_the_reading_while_the_list_skips_ended_and_archived(
         home, tmp_path):
-    """The rail reads the list and the details panel reads the meta; both
-    carry the same reading. An archived record is left out of the list's
-    reading (hundreds of retired transcripts would spend the shared budget),
-    and its details panel still reads it when opened."""
+    """The details panel reads an ended session's reading from its own
+    request; the list leaves it out. The list stopped sending the aggregates
+    of an exited row (``EXITED_ROW_AGGREGATES``, claunch-0ephi.9 -- they are
+    83% of such a row's bytes and none of them moves after the exit), and an
+    archived record never had them. Both still answer at
+    ``/api/sessions/<name>/meta`` when the panel is opened, which is what the
+    reading is kept for."""
     import asyncio
     import time
 
@@ -499,26 +502,31 @@ def test_the_list_and_the_meta_carry_the_reading_but_the_list_skips_archived(
         app = build_app(mgr, "sekrit", started_at=time.monotonic(), mesh=MeshManager(mgr))
         client = TestClient(TestServer(app))
         await client.start_server()
+        from claude_launcher.daemon import api as api_mod
         try:
+            # An exited (not archived) session: the list leaves the reading
+            # out, and the meta still answers it.
             listed = (await (await client.get("/api/sessions", headers=bearer))
                       .json())["sessions"][0]
-            assert listed["token_usage"]["total"] == 509
-            assert listed["token_usage"]["cache_read"] == 400
+            assert listed["name"] == "cx" and "token_usage" not in listed
             detail = (await (await client.get("/api/sessions/cx/meta", headers=bearer))
                       .json())["session"]
-            assert detail["token_usage"] == listed["token_usage"]
-            # The rail poll is a whitelist (RAIL_FIELDS): the card's cost
-            # lines read this reading and nothing else, so a field the rail
-            # view drops leaves them unbuilt on every live row
-            # (claunch-ge1ap).
+            assert detail["token_usage"]["total"] == 509
+            assert detail["token_usage"]["cache_read"] == 400
+            # The rail poll is a whitelist (RAIL_FIELDS) and a LIVE row's card
+            # draws its cost lines from the reading on it, so the key stays in
+            # the whitelist even though ended rows no longer carry it
+            # (claunch-ge1ap, claunch-0ephi.9).
+            assert "token_usage" in api_mod.RAIL_FIELDS
             railed = (await (await client.get("/api/sessions?view=rail",
                                                headers=bearer))
                       .json())["sessions"][0]
-            assert railed["token_usage"] == listed["token_usage"]
+            assert railed["name"] == "cx" and "token_usage" not in railed
 
             mgr._sessions["cx"] = DeadSession(
                 sdef, exit_code=0, archived_at="2026-09-27T00:00:00+00:00")
-            listed = (await (await client.get("/api/sessions", headers=bearer))
+            listed = (await (await client.get("/api/sessions?state=all",
+                                               headers=bearer))
                       .json())["sessions"][0]
             assert listed["name"] == "cx" and "token_usage" not in listed
             detail = (await (await client.get("/api/sessions/cx/meta", headers=bearer))

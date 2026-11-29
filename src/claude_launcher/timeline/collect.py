@@ -205,7 +205,7 @@ class Collector:
         # (daemon/session_listing.py). Every session: which ones are kept is
         # decided below (the horizon, open decisions), not by a list filter
         # (claunch-pxir7.4).
-        data = await self.c.get("/api/sessions?fields=timeline")
+        data = await self.c.get("/api/sessions?fields=timeline&state=all")
         runs = (await self.c.get("/api/cflow2/runs")).get("runs") or []
         active_runs: Dict[str, dict] = {}
         for r in runs:

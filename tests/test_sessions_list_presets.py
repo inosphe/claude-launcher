@@ -76,8 +76,8 @@ def test_each_preset_row_is_the_full_row_cut_to_its_keys(home, tmp_path, monkeyp
             _dead(mgr, "retired", archived_at=T0)
             client, get = await _client(mgr)
             try:
-                full = _by_name(await get("/api/sessions"))
-                cut = _by_name(await get(f"/api/sessions?fields={preset}"))
+                full = _by_name(await get("/api/sessions?state=all"))
+                cut = _by_name(await get(f"/api/sessions?fields={preset}&state=all"))
             finally:
                 await client.close()
         finally:
@@ -164,3 +164,105 @@ def test_task_line_is_the_timelines_first_line(task, line):
     from claude_launcher.timeline.collect import first_line
 
     assert session_listing.task_line(task) == line == first_line(task, 200)
+
+
+# --------------------------------------------------------------------------- #
+# an ended row's aggregates (claunch-0ephi.9)
+# --------------------------------------------------------------------------- #
+def test_an_ended_row_drops_the_aggregates_a_live_row_keeps(home, tmp_path, monkeypatch):
+    """The list stops sending a session's aggregates once it has exited.
+
+    A session that exited is not spending anything any more, so its
+    ``token_usage``, ``context``, ``tps``, ``status_checks``,
+    ``session_reminder``, ``watch`` and ``storage`` are frozen -- yet every
+    poll carried them, 2,252 of a row's 2,712 bytes (83%) over 2,780 exited
+    rows (claunch-0ephi.9). A live row keeps all seven; the detail panel
+    keeps reading an ended session's numbers from its own request.
+
+    The attachments are stubbed here so the two rows differ in nothing else:
+    what this holds is the projection, not the readers.
+    """
+    _register_py_harness()
+    aggregates = {
+        "tps": {"value": 12.5}, "watch": [{"id": "run-1"}],
+        "token_usage": {"total": 509}, "context": {"pct": 42},
+        "session_reminder": {"paused": False}, "storage": {"bytes": 2048},
+        "status_checks": [{"id": "tests", "answer": "yes"}],
+    }
+    monkeypatch.setattr(api.ctxsize, "attach",
+                        lambda s: {"name": s.sdef.name, **aggregates})
+    monkeypatch.setattr(api.metering, "attach",
+                        lambda info, *a, **k: info.update(tps=aggregates["tps"]))
+    monkeypatch.setattr(api.tokenusage, "attach",
+                        lambda info, *a, **k: info.update(
+                            token_usage=aggregates["token_usage"]))
+    monkeypatch.setattr(api.exited_rows, "attach",
+                        lambda s, *a, **k: {"name": s.sdef.name, "status": "exited",
+                                            **aggregates})
+    monkeypatch.setattr(api.work_checkout, "attach", lambda *a, **k: None)
+    monkeypatch.setattr(api.storage_mod, "attach", lambda *a, **k: None)
+    asked: list[str] = []
+
+    def _digests(names):
+        asked.extend(names)
+        return {n: list(aggregates["status_checks"]) for n in names}
+
+    monkeypatch.setattr(api.status_checks, "digests", _digests)
+
+    async def run():
+        mgr = _manager()
+        live = mgr.create(SessionDef(name="live", harness="py", cwd=str(tmp_path)))
+        try:
+            await _wait_screen(live, "READY")
+            await live.wait_for("idle", timeout=10.0, threshold=0.5)
+            _dead(mgr, "ended", cwd=str(tmp_path))
+            _dead(mgr, "archived", cwd=str(tmp_path), archived_at=T0)
+            # The archived record was the one partition that still carried
+            # ``status_checks`` and ``session_reminder`` before this change.
+            # Hand them to its row here, so the projection is the only thing
+            # that can take them away: reverting it to
+            # ``if s.exited and not archived`` leaves them in place and the
+            # archived assertion below goes red.
+            real_info = DeadSession.info
+
+            def _carried_info(self):
+                info = real_info(self)
+                if self.sdef.name == "archived":
+                    info["status_checks"] = list(aggregates["status_checks"])
+                    info["session_reminder"] = aggregates["session_reminder"]
+                return info
+
+            monkeypatch.setattr(DeadSession, "info", _carried_info)
+            client, get = await _client(mgr)
+            try:
+                rows = _by_name(await get("/api/sessions"))
+                railed = _by_name(await get("/api/sessions?view=rail"))
+                every = _by_name(await get("/api/sessions?state=all"))
+            finally:
+                await client.close()
+        finally:
+            mgr.kill("live")
+        return rows, railed, every, asked
+
+    rows, railed, every, asked = asyncio.run(run())
+    live_row, ended_row = rows["live"], rows["ended"]
+    assert ended_row["status"] == "exited"
+    # (b) the live row keeps every aggregate: the card's cost lines, the
+    # context gauge and the status chips are drawn from this poll.
+    assert set(aggregates) <= set(live_row)
+    # (a) the ended row carries none of them, in the full list or the rail.
+    assert not (set(api.EXITED_ROW_AGGREGATES) & set(ended_row))
+    assert not (set(api.EXITED_ROW_AGGREGATES) & set(railed["ended"]))
+    # (c) an archived record is an ended record too. Before claunch-0ephi.9
+    # it still carried status_checks and session_reminder; it now drops all
+    # seven like any other exit, and the status-check read is not even asked
+    # for its name.
+    archived_row = every["archived"]
+    assert archived_row["status"] == "exited"
+    assert not (set(api.EXITED_ROW_AGGREGATES) & set(archived_row))
+    assert "archived" not in asked and "ended" not in asked
+    assert "live" in asked
+    # And the row keeps saying what it is -- this is a thinner row, not a
+    # missing one.
+    assert ended_row["name"] == "ended"
+    assert railed["live"]["token_usage"] == aggregates["token_usage"]

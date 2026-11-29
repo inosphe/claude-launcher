@@ -570,10 +570,11 @@ class DaemonSources(Sources):
     def sessions(self) -> List[dict]:
         # The ``picker`` field preset: the keys the Parent and Resume pickers
         # and the mesh member filter read (daemon/session_listing.py). Every
-        # session -- the picker shows exited and archived ones too. A
-        # parent's whole definition comes from :meth:`session`
-        # (claunch-pxir7.4).
-        return self._get("sessions", "/api/sessions?fields=picker", "sessions", [])
+        # session -- the picker shows exited and archived ones too, so the
+        # state is named: the list's default is ``current`` now
+        # (claunch-0ephi.9). A parent's whole definition comes from
+        # :meth:`session` (claunch-pxir7.4).
+        return self._get("sessions", "/api/sessions?fields=picker&state=all", "sessions", [])
 
     def session(self, name: str) -> dict:
         """``GET /api/sessions/{name}``, the parent's whole row.

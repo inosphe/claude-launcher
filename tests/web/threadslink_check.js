@@ -112,6 +112,12 @@ const ctx = vm.createContext({
     const u = String(url);
     let doc = {};
     if (u.startsWith('/api/threads?')) doc = listDoc;
+    // One session by name: the pane's project lookup asks this way now
+    // (claunch-0ephi.9 — the whole list for one field pulled every row).
+    else if (u.startsWith('/api/sessions/')) {
+      const name = decodeURIComponent(u.replace('/api/sessions/', '').split('?')[0]);
+      doc = sessionsDoc.find((r) => r.name === name) || { error: `no session ${name}` };
+    }
     else if (u.startsWith('/api/sessions')) doc = sessionsDoc;
     else {
       const id = decodeURIComponent(u.replace('/api/threads/', '').split('?')[0]);

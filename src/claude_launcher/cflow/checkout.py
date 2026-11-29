@@ -67,12 +67,18 @@ class Occupancy:
 
 #: The session list as an occupancy judgement reads it: every session, the
 #: ``occupancy`` field preset only (name, cwd, work_cwd, status, ...). No
-#: ``?cwd=``/``?state=`` filter on purpose: ``?cwd=`` is a display filter
-#: that can miss an exited session only a branch inference places
-#: (docs/session-listing.md), so who stands where is decided here, by
-#: :func:`_stands_in` and :func:`_exited`, over the whole roster
-#: (claunch-pxir7.4).
-ROSTER_PATH = "/api/sessions?fields=occupancy"
+#: ``?cwd=`` is left off on purpose: it is a display filter that can miss an
+#: exited session only a branch inference places (docs/session-listing.md), so
+#: who stands where is decided here, by :func:`_stands_in` and
+#: :func:`_exited`, over the roster (claunch-pxir7.4).
+#:
+#: ``state=current`` (not archived) is named: an archived record carries
+#: neither ``work_cwd`` nor a live process, so it can never be an occupant,
+#: while an exited record that is not archived still carries its place and
+#: stays in -- which is what ``?state=active`` would have dropped
+#: (claunch-0ephi.9). The list's own default is ``current``; naming it here
+#: keeps the read pinned if that default ever moves again.
+ROSTER_PATH = "/api/sessions?fields=occupancy&state=current"
 
 
 def inspect(*, session: str, cwd: Optional[str] = None) -> Occupancy:

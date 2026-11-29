@@ -8,9 +8,14 @@ a key the client reads that the preset leaves out shows up here as a
 different answer. tests/test_sessions_list_presets.py pins the other half:
 the route's preset row is the full row cut to those keys.
 
-No client narrows the roster with ``?cwd=``/``?state=``: the occupancy and
-worktree judgements are safety calls, and ``?cwd=`` is a display filter
-(docs/session-listing.md).
+No client filters the roster with ``?cwd=``: it is a display filter that can
+miss a session only a branch inference places (docs/session-listing.md). Each
+client names its own ``state`` -- the list's default is ``current`` now
+(claunch-0ephi.9), and ``tests/test_session_list_state_calls.py`` holds that
+no in-tree caller leaves it out. The two occupancy clients ask for
+``current`` (an archived record can carry neither a place nor a process); the
+worktree, timeline and picker clients ask for ``all`` (each of them documents
+that it reads archived records too).
 """
 
 from __future__ import annotations
@@ -100,16 +105,19 @@ def test_checkout_judges_the_preset_rows_as_it_judged_full_rows(monkeypatch, pla
     assert occ.session_cwd == os.path.realpath(wt)
     assert who == ""  # two live sessions stand there: ambiguous
     assert asked == [checkout.ROSTER_PATH, checkout.ROSTER_PATH]
-    assert checkout.ROSTER_PATH == "/api/sessions?fields=occupancy"
+    assert checkout.ROSTER_PATH == "/api/sessions?fields=occupancy&state=current"
 
 
-def test_checkout_asks_for_the_whole_roster(monkeypatch, places):
-    """No filter beside the preset: ``?cwd=`` can miss a session only a
-    branch inference places, and ``?state=`` would hide the run's own
-    session when it is not live."""
-    assert "cwd=" not in checkout.ROSTER_PATH and "state=" not in checkout.ROSTER_PATH
+def test_checkout_asks_for_the_roster_with_its_state_named(monkeypatch, places):
+    """``?cwd=`` stays off -- it can miss a session only a branch inference
+    places. ``state`` is named, and it is ``current``: an archived record
+    carries neither ``work_cwd`` nor a live process, so it can never be an
+    occupant, while an exited record that is not archived still carries its
+    place and stays in. ``?state=active`` would have dropped that one, which
+    is why the narrowest state is not the answer here (claunch-0ephi.9)."""
+    assert "cwd=" not in checkout.ROSTER_PATH and "state=current" in checkout.ROSTER_PATH
     assert "cwd=" not in workspace_check.ROSTER_PATH
-    assert "state=" not in workspace_check.ROSTER_PATH
+    assert "state=current" in workspace_check.ROSTER_PATH
 
 
 # --------------------------------------------------------------------------- #
@@ -171,7 +179,7 @@ def test_cli_worktree_reads_the_worktree_preset_and_files_the_same(places):
     on_full, _ = read(rows)
     on_cut, asked = read(_cut(rows, "worktree"))
     assert on_full == on_cut
-    assert asked == ["/api/sessions?fields=worktree"]
+    assert asked == ["/api/sessions?fields=worktree&state=all"]
     assert {s["name"]: s["category"] for s in on_cut} == {
         "run": "running", "held": "hold", "done": "killed", "old": "archived"}
 
@@ -208,7 +216,7 @@ def test_the_timeline_documents_are_the_same_on_the_preset(tmp_path):
     on_full, _ = collect_docs(rows, "full")
     on_cut, asked = collect_docs(_cut(rows, "timeline"), "cut")
     assert on_full == on_cut
-    assert asked[0] == "/api/sessions?fields=timeline"
+    assert asked[0] == "/api/sessions?fields=timeline&state=all"
     assert on_cut["b"]["category"] == "delayed" and on_cut["a"]["branch"] == "a-br"
     assert on_cut["a"]["task"] == "first line"
 
@@ -251,7 +259,7 @@ def test_the_wizard_lists_the_picker_preset_and_filters_the_same():
     on_full, _ = read(rows)
     on_cut, asked = read(_cut(rows, "picker"))
     assert on_full == on_cut
-    assert asked[0] == "/api/sessions?fields=picker"
+    assert asked[0] == "/api/sessions?fields=picker&state=all"
     assert on_cut[1] == ["p", "r"] and on_cut[2] == ["h-p"]
 
 

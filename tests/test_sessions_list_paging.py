@@ -259,13 +259,39 @@ def test_the_route_pages_and_the_rail_reads_whole(home):
     _serve(mgr, body)
 
 
+def test_the_default_read_leaves_archived_rows_out(home):
+    """A bare ``GET /api/sessions`` answers ``state=current``, not ``all``.
+
+    Every in-tree caller names its state now
+    (``tests/test_session_list_state_calls.py`` holds their table), so what
+    this default decides is the answer a caller that leaves ``state`` out
+    gets -- and such a caller would silently read a smaller set than it
+    meant, with the missing rows showing up as a session absent from a screen
+    and nothing failing. This pins that contract; moving the default back to
+    ``all`` has to go red here (claunch-0ephi.9).
+    """
+    mgr = _manager()
+    _dead(mgr, "over", archived_at=T0)
+    _dead(mgr, "kept")
+
+    async def body(get):
+        status, bare = await get("/api/sessions")
+        assert status == 200
+        assert [r["name"] for r in bare["sessions"]] == ["kept"]
+        assert bare["total"] == 1 and bare["counts"]["archived"] == 1
+        status, every = await get("/api/sessions?state=all")
+        assert {r["name"] for r in every["sessions"]} == {"over", "kept"}
+        assert every["total"] == 2
+    _serve(mgr, body)
+
+
 def test_the_worktree_preset_answers_its_fields_only(home):
     mgr = _manager()
     _dead(mgr, "a", archived_at=T0)
     _dead(mgr, "b")
 
     async def body(get):
-        status, doc = await get("/api/sessions?fields=worktree")
+        status, doc = await get("/api/sessions?fields=worktree&state=all")
         assert status == 200
         assert [sorted(r) for r in doc["sessions"]] == [
             sorted(session_listing.FIELD_PRESETS["worktree"])] * 2

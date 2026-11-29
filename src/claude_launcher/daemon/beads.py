@@ -618,6 +618,90 @@ def match(
     return out
 
 
+class MatchIndex:
+    """One board's issues, indexed by the keys :func:`match` compares.
+
+    :func:`match` walks every issue for every session, which is O(sessions ×
+    issues) -- 7,400 sessions over 949 issues is 7 million row visits on the
+    event loop's thread, and the fleet view is a polled page (claunch-0ephi.9).
+    This is the same question asked from the other side: build the three maps
+    once, then each session reads only the rows that name it.
+
+    The ``via`` lists are :func:`match`'s, in its order (``link``,
+    ``assignee``, ``created_by``, ``task``), and a row that answers to two of
+    a session's keys is listed once. Unlike :func:`match` the rows come back
+    in first-seen order rather than the ranked one: the callers this serves
+    index them by id. Build one per board listing and reuse it for every
+    session on that board.
+    """
+
+    def __init__(self, issues: Sequence[dict]) -> None:
+        self.by_id: Dict[str, dict] = {}
+        self.by_assignee: Dict[str, List[dict]] = {}
+        self.by_created: Dict[str, List[dict]] = {}
+        for raw in issues:
+            rid = raw.get("id")
+            if rid is not None:
+                self.by_id.setdefault(rid, raw)
+            # Keyed by the value as the board spells it, exactly as `match`
+            # compares it -- no normalisation one side has and the other not.
+            assignee = raw.get("assignee")
+            if assignee:
+                self.by_assignee.setdefault(assignee, []).append(raw)
+            created = raw.get("created_by")
+            if created:
+                self.by_created.setdefault(created, []).append(raw)
+
+    def owned(
+        self, name: str, *, issue: Optional[str] = None, task: Optional[str] = None,
+    ) -> List[tuple]:
+        """``(id, via)`` for the rows session ``name`` owns, ``via`` as
+        :func:`match` spells it."""
+        via_by_id: Dict[str, List[str]] = {}
+        order: List[str] = []
+
+        def add(raw: dict, why: str) -> None:
+            rid = raw.get("id")
+            via = via_by_id.get(rid)
+            if via is None:
+                via = via_by_id[rid] = []
+                order.append(rid)
+            if why not in via:
+                via.append(why)
+
+        if issue:
+            raw = self.by_id.get(issue)
+            if raw is not None:
+                add(raw, "link")
+        for raw in self.by_assignee.get(name, ()):
+            add(raw, "assignee")
+        for raw in self.by_created.get(name, ()):
+            add(raw, "created_by")
+        for ref in issue_refs(task):
+            raw = self.by_id.get(ref)
+            if raw is not None:
+                add(raw, "task")
+        return [(rid, via_by_id[rid]) for rid in order]
+
+
+def _owned_of(specs: Sequence[tuple], index: MatchIndex) -> Dict[str, List[dict]]:
+    """``{issue id: [{"name", "via", "status"}, ...]}`` for one board.
+
+    Pure and thread-safe: the fleet view runs this off the event loop
+    (``asyncio.to_thread``) once its session fields and statuses have been
+    read on the loop -- ``specs`` is ``(name, issue, task, status)`` tuples.
+    Each issue's list keeps the fleet's session order, as the per-session
+    loop it replaces did.
+    """
+    owners: Dict[str, List[dict]] = {}
+    for name, issue, task, status in specs:
+        for rid, via in index.owned(name, issue=issue, task=task):
+            owners.setdefault(rid, []).append(
+                {"name": name, "via": via, "status": status}
+            )
+    return owners
+
+
 def _status_rank(status: Optional[str]) -> int:
     order = {
         "in_progress": 0,
@@ -4985,12 +5069,15 @@ class Board:
                     entry["reason"] = reason
                 result["boards"].append(entry)
                 continue
-            owners: Dict[str, List[dict]] = {}
-            for s in members:
-                for m in match(rows, s.sdef.name, issue=s.sdef.issue, task=s.sdef.task):
-                    owners.setdefault(m["id"], []).append(
-                        {"name": s.sdef.name, "via": m["via"], "status": s.status()}
-                    )
+            # The session↔issue match, indexed once for this board and run
+            # off the loop. The session statuses are read here, on the loop,
+            # so the worker sees plain values: it never touches a session.
+            specs = [
+                (s.sdef.name, s.sdef.issue, s.sdef.task, s.status())
+                for s in members
+            ]
+            index = MatchIndex(rows)
+            owners = await asyncio.to_thread(_owned_of, specs, index)
             for raw in rows:
                 entry["issues"].append(
                     {**preview_row(raw), "sessions": owners.get(raw.get("id"), [])}

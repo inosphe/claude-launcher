@@ -316,8 +316,12 @@ def session_axis(client, session: str, here_repo: str):
 
 
 #: The session list the occupancy axis reads: the ``occupancy`` field preset
-#: (daemon/session_listing.py), every session (claunch-pxir7.4).
-ROSTER_PATH = "/api/sessions?fields=occupancy"
+#: (daemon/session_listing.py), with ``state=current`` named (claunch-0ephi.9).
+#: An archived record carries neither ``work_cwd`` nor a live process, so it
+#: can never be an occupant; an exited record that is not archived still
+#: carries its place and stays in. ``?cwd=`` stays off -- it can miss a
+#: session only a branch inference places (claunch-pxir7.4).
+ROSTER_PATH = "/api/sessions?fields=occupancy&state=current"
 
 def occupancy_axis(client, session: str, here: str, *, strict_unknown: bool = False):
     """Axis 3 -- is another live session standing in this linked worktree?

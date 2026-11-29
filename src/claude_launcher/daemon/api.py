@@ -14433,6 +14433,22 @@ def _watch_rows(session: str) -> List[dict]:
 #: rail draws apart from hold and killed (claunch-0j6gb): without them every
 #: delayed row reached the page as a plain hold, and a boot's queue read as
 #: sessions that failed to come back (claunch-v4uyt).
+#: The aggregate readings an ENDED row drops from the session list
+#: (claunch-0ephi.9). A session that has exited is not spending anything any
+#: more: its context, its throughput, its cumulative token usage, its status
+#: checks, its reminder state, the runs it watched and the size of its scratch
+#: directory are all frozen at the exit, and the list sent them on every poll
+#: -- measured on the live daemon at 2,252 of a row's 2,712 bytes (83%), over
+#: 2,780 exited rows. A live row keeps every one of them. The page draws an
+#: ended card from the remaining keys; what it needs about an ended session
+#: lives in the detail panel's own requests. ``tests/web/modelprice_check.js``
+#: holds both sides: an ended row draws no cost lines, a live row still draws
+#: its two.
+EXITED_ROW_AGGREGATES = frozenset({
+    "tps", "watch", "token_usage", "context", "status_checks",
+    "session_reminder", "storage",
+})
+
 RAIL_FIELDS = {
     "name", "harness", "profile", "cwd", "args", "model", "effort",
     "tools", "restore", "conversation_id", "role", "parent", "borrow",
@@ -14570,7 +14586,13 @@ def _preset_info(session, derived) -> Tuple[dict, str]:
 async def _sessions_list(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
     rail_view = request.query.get("view") == "rail"
-    list_state = request.query.get("state") or "all"
+    # ``current`` (not archived) is the default: an archived record is
+    # retired, carries none of the per-row readings, and the rail carried
+    # 4,660 of them in every poll (claunch-0ephi.9). A caller that needs the
+    # archived rows asks for them with an explicit ``state=all``; every
+    # in-tree caller names its state, and tests/test_session_list_state_calls
+    # holds that (an omission would silently change what it reads).
+    list_state = request.query.get("state") or "current"
     if list_state not in {
         "all", "active", "current", "killed", "paused", "hold", "delayed",
         "failed", "archived",
@@ -14701,7 +14723,12 @@ async def _sessions_list(request: web.Request) -> web.Response:
         # held the GIL on the thread that pumps every terminal
         # (claunch-2t37a).
         try:
-            checks = status_checks.digests([info.get("name") or "" for info in rows])
+            # Ended rows drop their checks (EXITED_ROW_AGGREGATES), so they
+            # are not asked for: this read opens each session's report files,
+            # and on a 2,780-row page most rows are over.
+            checks = status_checks.digests(
+                [info.get("name") or "" for info in rows
+                 if info.get("status") != "exited"])
         except status_checks.StatusCheckError:
             checks = {}
         return rows, checks
@@ -14746,7 +14773,9 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 info = s.info()
             elif kept:
                 info = exited_rows.attach(s, usage_budget, _session_cwd(s))
-                metering.attach(info, meter, meter_age, meter_live, meter_groups)
+                # No metering.attach: ``tps`` is one of the aggregates an
+                # ended row drops (EXITED_ROW_AGGREGATES), and attaching it
+                # here only to remove it below would pay for the read twice.
             else:
                 info = ctxsize.attach(s)
                 # The session's latest throughput through the metering shim
@@ -14805,7 +14834,11 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 info["handoff"] = ho
             if running.get(info.get("name") or ""):
                 info["procs"] = running[info["name"]]
-            if reminder_service is not None:
+            # The reminder and watch reads are aggregates an ended row drops
+            # (EXITED_ROW_AGGREGATES): a session that has exited is not
+            # being reminded, and a subscription belongs to a watcher that is
+            # still running.
+            if reminder_service is not None and not s.exited:
                 info["session_reminder"] = reminder_service.status(
                     info.get("name") or "", cfg=reminder_cfg, session=s,
                 )
@@ -14813,7 +14846,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
             # the same reason as the row's other per-session files; an
             # archived record skips it like its other numbers, since a
             # subscription belongs to a watcher that is still running.
-            if not archived:
+            if not archived and not s.exited:
                 info["watch"] = _watch_rows(info.get("name") or "")
             # How much its scratch directory holds, from the measurement
             # daemon/storage.py keeps. Only the standing numbers ride this
@@ -14823,10 +14856,22 @@ async def _sessions_list(request: web.Request) -> web.Response:
             # queued for the background walker instead, and only for a session
             # that is still running -- the rail carries hundreds of exited
             # rows and none of them is worth a walk.
-            if not archived:
+            if not archived and not s.exited:
                 stale = storage_mod.attach(info, info.get("name") or "")
-                if stale and rail_view and not s.exited:
+                if stale and rail_view:
                     need_storage.append(info.get("name") or "")
+            # One place for the ended row's projection, after every attach
+            # above: whatever an exited record carried of the aggregates goes,
+            # so a later attachment cannot quietly put one back
+            # (claunch-0ephi.9). An archived record is an ended record and is
+            # covered here too: before this change it still carried
+            # ``status_checks`` and ``session_reminder`` (the other five it
+            # had already lost, claunch-vyw9s), and leaving those two on the
+            # oldest partition while a recent exit drops all seven would make
+            # the rule read "ended rows except the ones nobody watches".
+            if s.exited:
+                for key in EXITED_ROW_AGGREGATES:
+                    info.pop(key, None)
             out.append(info)
         # The one-lines each session showed before its current one, in this
         # same worker (one SQLite read for the whole list, not one per row):
