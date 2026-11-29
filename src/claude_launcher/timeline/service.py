@@ -94,6 +94,7 @@ class TimelineService:
         self._collector: Optional[collect.Collector] = None
         self._task: Optional[asyncio.Task] = None
         self._watch: Optional[asyncio.Task] = None
+        self._stopping = False
         self.last_request = 0.0
         self.boot = hashlib.sha1(str(time.time()).encode()).hexdigest()[:8]
         self._context: dict = {}
@@ -113,6 +114,11 @@ class TimelineService:
 
     @property
     def running(self) -> bool:
+        # while a stop is in flight the collectors are still counted as
+        # running: ``touch`` must not start a new collector on a client that
+        # ``stop_collectors`` is about to close (claunch-lrq3r.1).
+        if self._stopping:
+            return True
         return self._task is not None and not self._task.done()
 
     def touch(self) -> None:
@@ -144,14 +150,25 @@ class TimelineService:
                 return
 
     async def stop_collectors(self) -> None:
-        task, self._task = self._task, None
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                pass
-        await self.client.close()
+        """Cancel the collector task and close the client as one step.
+
+        ``running`` stays true until the client is closed: otherwise a reader
+        can see ``running`` false and the client still open, and a timeline
+        request landing in between would start a new collector on a client
+        this method then closes (claunch-lrq3r.1).
+        """
+        self._stopping = True
+        try:
+            task, self._task = self._task, None
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+            await self.client.close()
+        finally:
+            self._stopping = False
 
     async def shutdown(self) -> None:
         if self._watch is not None:

@@ -393,6 +393,35 @@ def test_collectors_stop_after_the_idle_window(home, tmp_path, monkeypatch):
     asyncio.run(run())
 
 
+def test_stopping_collectors_stays_running_until_the_client_closes(home, tmp_path):
+    """``running`` must not go false before the client is closed.
+
+    ``stop_collectors`` only reports stopped once ``client.close()`` has run:
+    a timeline request landing in between would otherwise start a new
+    collector on a client the stop is about to close (claunch-lrq3r.1).
+    """
+    async def run():
+        _, svc = _app(tmp_path)
+        close = svc.client.close
+        seen = {}
+
+        async def slow_close():
+            seen["running_mid_close"] = svc.running
+            await asyncio.sleep(0)
+            await close()
+
+        svc.client.close = slow_close
+        svc.touch()
+        assert svc.running
+        await svc.stop_collectors()
+        assert seen["running_mid_close"] is True
+        assert not svc.running
+        assert svc.client.closed >= 1
+        await svc.shutdown()
+
+    asyncio.run(run())
+
+
 def test_command_allow_list_through_the_daemon(home, tmp_path):
     async def run():
         app, svc = _app(tmp_path)
