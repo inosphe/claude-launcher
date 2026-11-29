@@ -443,6 +443,207 @@ def test_rail_reuses_one_walk_until_the_refs_move(repo, fresh_rail, monkeypatch)
 
 
 # --------------------------------------------------------------------------- #
+# one refs read and one walk per repository per build (claunch-4n9mr)
+# --------------------------------------------------------------------------- #
+def test_a_list_build_reads_the_refs_once_for_every_checkout_in_a_repository(
+        repo, fresh_issues, monkeypatch, tmp_path):
+    """The session list calls this for hundreds of rows standing in a handful
+    of repositories. ``for-each-ref`` is a property of the repository, so a
+    build reads it once -- linked worktrees and the issue panel included."""
+    linked = tmp_path / "linked"
+    git("worktree", "add", "-q", str(linked), "-b", "side", cwd=repo)
+    (linked / "src").mkdir()
+    commit(repo, "feat: one", session="s1")
+    calls = []
+    real = session_commits._git
+
+    def counting(cwd, *args, **kw):
+        if args and args[0] == "for-each-ref":
+            calls.append(cwd)
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(session_commits, "_git", counting)
+    session_commits.begin_poll()
+    try:
+        session_commits.rail(str(repo), "s1")
+        session_commits.rail(str(linked), "s1")
+        # A cwd inside the worktree, as a session started from a subdirectory
+        # has: the common directory is the same repository either way.
+        session_commits.rail(str(linked / "src"), "s1")
+        session_commits.by_issue(str(linked), ["claunch-4n9mr"])
+        session_commits.for_session(str(linked), "s1")
+    finally:
+        session_commits.end_poll()
+    assert len(calls) == 1
+
+
+def test_the_next_build_sees_a_ref_that_moved_between_builds(repo, fresh_rail):
+    """The refs cache lives for one build: a commit made after a build ended
+    must be seen by the next one, not up to ``RAIL_TTL`` later."""
+    first = commit(repo, "feat: one", session="s1")
+    session_commits.begin_poll()
+    try:
+        found = session_commits.rail(str(repo), "s1")
+    finally:
+        session_commits.end_poll()
+    assert [c["short"] for c in found["commits"]] == [first]
+    newer = commit(repo, "feat: two", session="s1")
+    session_commits.begin_poll()
+    try:
+        found = session_commits.rail(str(repo), "s1")
+    finally:
+        session_commits.end_poll()
+    assert found["commits"][0]["short"] == newer
+
+
+def test_a_list_build_answers_from_the_snapshot_it_has(repo, fresh_rail, monkeypatch):
+    """``wait=False`` is the list's call: it answers with the snapshot in hand
+    and leaves the walk to a worker, so a build pays no ``git log`` at all.
+    The chip is then one refresh behind, never wrong about older commits."""
+    commit(repo, "feat: one", session="s1")
+    session_commits.rail(str(repo), "s1")
+    newer = commit(repo, "feat: two", session="s1")
+    walks = []
+    kicks = []
+    real = session_commits._git
+
+    def counting(cwd, *args, **kw):
+        if args and args[0] == "log":
+            walks.append(args)
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(session_commits, "_git", counting)
+    monkeypatch.setattr(session_commits, "_refresh_snapshot",
+                        lambda cwd, common: kicks.append(common))
+    stale = session_commits.rail(str(repo), "s1", wait=False)
+    assert walks == []
+    assert kicks
+    assert stale["commits"][0]["short"] != newer
+    # The worker's rebuild is what the next poll reads.
+    session_commits._build_snapshot(str(repo), session_commits._common_dir(str(repo)))
+    found = session_commits.rail(str(repo), "s1", wait=False)
+    assert found["commits"][0]["short"] == newer
+
+
+def test_the_second_build_after_a_ref_move_sees_the_new_head(repo, fresh_rail,
+                                                             monkeypatch):
+    """The freshness contract of ``wait=False``: the build right after a ref
+    moves answers with the snapshot it has (a chip one poll behind), the
+    rebuild it starts runs, and the build after that one is current. The
+    worker runs inline here so the order is fixed instead of timed."""
+    commit(repo, "feat: one", session="s1")
+    session_commits.begin_poll()
+    try:
+        session_commits.rail(str(repo), "s1")
+    finally:
+        session_commits.end_poll()
+    newer = commit(repo, "feat: two", session="s1")
+    monkeypatch.setattr(session_commits, "_start_worker",
+                        lambda target, name: target())
+    session_commits.begin_poll()
+    try:
+        stale = session_commits.rail(str(repo), "s1", wait=False)
+    finally:
+        session_commits.end_poll()
+    assert stale["commits"][0]["short"] != newer
+    session_commits.begin_poll()
+    try:
+        fresh = session_commits.rail(str(repo), "s1", wait=False)
+    finally:
+        session_commits.end_poll()
+    assert fresh["commits"][0]["short"] == newer
+
+
+def test_a_failed_rebuild_keeps_the_snapshot_and_is_retried_after_the_hold(
+        repo, fresh_rail, monkeypatch):
+    """When git refuses, the list keeps drawing the snapshot it had -- but
+    only one attempt per ``REFRESH_HOLD`` is made, not one per poll, and the
+    next attempt after the hold runs again."""
+    commit(repo, "feat: one", session="s1")
+    session_commits.rail(str(repo), "s1")
+    commit(repo, "feat: two", session="s1")
+    attempts = []
+    monkeypatch.setattr(session_commits, "_build_snapshot",
+                        lambda *a, **kw: attempts.append(1))
+    monkeypatch.setattr(session_commits, "_start_worker",
+                        lambda target, name: target())
+    first = session_commits.rail(str(repo), "s1", wait=False)
+    assert first is not None
+    assert len(attempts) == 1
+    # Inside the hold: still the old snapshot, and no second walk.
+    again = session_commits.rail(str(repo), "s1", wait=False)
+    assert again is not None
+    assert len(attempts) == 1
+    # Once the hold has passed, the next poll tries again.
+    monkeypatch.setattr(session_commits, "REFRESH_HOLD", 0.0)
+    session_commits.rail(str(repo), "s1", wait=False)
+    assert len(attempts) == 2
+
+
+def test_a_reader_outside_a_build_reads_the_refs_again(repo, fresh_rail,
+                                                       monkeypatch):
+    """The per-build refs cache is thread-local and exists only inside a
+    build: a single-session route reads git every time, so it can never be
+    answered from another build's reading (claunch-4n9mr)."""
+    commit(repo, "feat: one", session="s1")
+    calls = []
+    real = session_commits._git
+
+    def counting(cwd, *args, **kw):
+        if args and args[0] == "for-each-ref":
+            calls.append(cwd)
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(session_commits, "_git", counting)
+    session_commits.rail(str(repo), "s1")
+    newer = commit(repo, "feat: two", session="s1")
+    found = session_commits.rail(str(repo), "s1")
+    assert found["commits"][0]["short"] == newer
+    assert len(calls) == 2
+
+
+def test_a_session_outside_a_repository_answers_none_not_an_error(tmp_path):
+    """A session started somewhere that is not a checkout must not take the
+    list down: the repository cache answers None, and every rail path with it
+    (claunch-4n9mr)."""
+    stray = tmp_path / "not-a-repo"
+    stray.mkdir()
+    assert session_commits._poll_refs_of(str(stray)) is None
+    assert session_commits.rail(str(stray), "s1") is None
+    assert session_commits.by_issue(str(stray), ["claunch-4n9mr"]) == {}
+
+
+def test_a_rebuilt_snapshot_keeps_the_pr_frames_whose_refs_did_not_move(
+        repo, fresh_rail, monkeypatch):
+    """A ref moving anywhere in the repository rebuilds the snapshot, and the
+    PR frames are the rev-list calls behind it. A frame whose head and base
+    shas still hold is not recomputed (claunch-4n9mr)."""
+    commit(repo, "chore: the base", session="s2")
+    git("checkout", "-q", "-b", "feat", cwd=repo)
+    sha = commit(repo, "feat: the pr's work", session="s1")
+    prs = [{"number": 7, "branch": "feat", "base": "master"}]
+    first = session_commits.rail(str(repo), "s1", prs)
+    assert [(c["short"], c.get("pr")) for c in first["commits"]] == [(sha, 7)]
+    # A new branch moves the refs (the snapshot is rebuilt) without moving
+    # either ref this PR was read against.
+    git("checkout", "-q", "master", cwd=repo)
+    git("branch", "unrelated", cwd=repo)
+    calls = []
+    real = session_commits._git
+
+    def counting(cwd, *args, **kw):
+        if args and args[0] == "rev-list" and any(
+                str(a).endswith("/feat") for a in args):
+            calls.append(args)
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(session_commits, "_git", counting)
+    second = session_commits.rail(str(repo), "s1", prs)
+    assert [(c["short"], c.get("pr")) for c in second["commits"]] == [(sha, 7)]
+    assert calls == []
+
+
+# --------------------------------------------------------------------------- #
 # an issue's commits, for the Beads panel (claunch-bsije)
 # --------------------------------------------------------------------------- #
 @pytest.fixture

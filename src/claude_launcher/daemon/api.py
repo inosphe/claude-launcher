@@ -14817,6 +14817,16 @@ async def _sessions_list(request: web.Request) -> web.Response:
         branch_loop = getattr(reads, "daemon_loop", None) or main_loop
 
     def assemble() -> tuple:
+        # One ``for-each-ref`` per repository for the whole list, not one per
+        # row: the refs are read once here and shared by every row's chips
+        # (session_commits.begin_poll, claunch-4n9mr).
+        session_commits.begin_poll()
+        try:
+            return _assemble()
+        finally:
+            session_commits.end_poll()
+
+    def _assemble() -> tuple:
         need_storage: list = []
 
         def collect() -> tuple:
@@ -14936,7 +14946,8 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 # (claunch-0gysk, claunch-ork3b).
                 if not s.exited and not info.get("work_cwd_error"):
                     rail_cwd = info.get(work_checkout.FIELD) or _session_cwd(s)
-                    chips = session_commits.rail(rail_cwd, info["name"], info.get("prs"))
+                    chips = session_commits.rail(rail_cwd, info["name"],
+                                                 info.get("prs"), wait=False)
                     # A rebased-away commit is struck through: its change landed
                     # under another hash. Judged once per commit and kept in the
                     # session's directory (rail_superseded, claunch-rqtpe).
