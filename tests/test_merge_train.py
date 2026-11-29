@@ -844,3 +844,85 @@ def test_a_receipt_for_a_tool_that_never_ran_has_no_tool_seconds(store, tmp_path
                                     tool_runner=lambda *a, **k: pytest.fail("tool ran"))
     assert receipt["tool_ran"] is False and receipt["tool_seconds"] is None
     assert receipt["wait_seconds"] >= 0 and receipt["duration_seconds"] >= 0
+
+
+# --- the stored output keeps both ends and names the failure (claunch-o1icw) --
+
+def test_keep_output_keeps_both_ends_and_says_what_was_cut():
+    text = "HEAD " + "h" * 200 + " MIDDLE " + "m" * 400 + " TAIL"
+    kept, meta = merge_train.keep_output(text, 100, 100)
+    assert kept.startswith("HEAD") and kept.endswith("TAIL")
+    assert "MIDDLE" not in kept
+    assert meta == {"from": "head+tail", "chars": len(kept), "of": len(text)}
+    whole, whole_meta = merge_train.keep_output("short", 100, 100)
+    assert whole == "short"
+    assert whole_meta == {"from": "whole", "chars": 5, "of": 5}
+
+
+def test_failing_lines_name_the_test_in_either_runner():
+    pytest_text = "\n".join([
+        "collected 3 items",
+        "tests/x.py::test_a PASSED",
+        "tests/x.py::test_b FAILED",
+        "______________________ test_b ______________________",
+        "    assert 1 == 2",
+        "E   assert 1 == 2",
+        "FAILED tests/x.py::test_b - assert 1 == 2",
+        "= 2 passed, 1 failed in 1.0s =",
+    ])
+    got = [entry["text"] for entry in merge_train.failing_lines(pytest_text)]
+    assert any(line.startswith("FAILED tests/x.py::test_b") for line in got)
+    assert "    assert 1 == 2" in got              # the context lines either side
+    assert len(got) == len(set(got))               # each line once
+
+    node_text = "\n".join([
+        "✖ writes are ordered by creation (12.3ms)",
+        "  AssertionError [ERR_ASSERTION]: expected values to be strictly deep-equal:",
+        "  actual: 1",
+        "  expected: 2",
+        "failing tests:",
+        "✖ writes are ordered by creation",
+    ])
+    node = [entry["text"] for entry in merge_train.failing_lines(node_text)]
+    assert node[0].startswith("✖ writes are ordered by creation")
+    assert "  actual: 1" in node
+
+
+def test_failing_lines_are_capped_and_numbered():
+    text = "\n".join(f"FAILED tests/x.py::test_{i}" for i in range(500))
+    got = merge_train.failing_lines(text)
+    assert len(got) == merge_train.FAILED_MAX_LINES
+    assert got[0]["at"] == 1 and all(isinstance(e["at"], int) for e in got)
+    assert sum(len(e["text"]) + 1 for e in got) <= merge_train.FAILED_MAX_BYTES
+
+
+def test_the_receipt_keeps_both_ends_and_names_the_red_prefix(store, tmp_path):
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    # A failing section printed first, the verdict lines last; long enough that a
+    # tail-only copy would lose the name.
+    output = ("=== failing package (exit 1) ===\n"
+              "FAILED tests/deep.py::test_name - assert 1 == 2\n"
+              + "x" * 6000 +
+              "\ntrain: 1 - -> f34a3a82 exit 1\n")
+    receipt = merge_train.run_train(store, train["id"], str(tmp_path / "s"), command=["tool"],
+                                    tool_runner=lambda *a, **k: SimpleNamespace(
+                                        returncode=1, stdout=output, stderr=""),
+                                    acquire=lambda cls, **kw: FakeGrant(),
+                                    ensure=lambda *a: True)
+    assert receipt["output_head"].startswith("=== failing package")
+    assert "train: 1 - -> f34a3a82 exit 1" in receipt["output_tail"]
+    assert receipt["output_kept"]["from"] == "head+tail"
+    assert receipt["red_prefixes"] == [1]
+    assert any("test_name" in entry["text"] for entry in receipt["failed"])
+
+
+def test_the_store_keeps_the_head_of_a_long_output(store, tmp_path):
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    output = "FIRST-LINE-FAILED\n" + "m" * 60000 + "\ntrain: 1 - -> f34a3a82 exit 1\n"
+    store.finish(train["id"], 1, output)
+    stored = store.train(train["id"])["output"]
+    assert stored.startswith("FIRST-LINE-FAILED")
+    assert stored.rstrip().endswith("exit 1")
+    assert len(stored) < len(output)

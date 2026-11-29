@@ -57,7 +57,7 @@ import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 STATES = ("queued", "measuring", "green", "red", "conflict", "stale", "invalid")
 #: States a train takes candidates from (besides ``green``, re-measured as part
@@ -77,6 +77,24 @@ TOOL_PATH = "tools/preview_land.py"
 PRINCIPAL = "merge-train"
 #: Seconds the tool may run for one train before it is stopped.
 TOOL_TIMEOUT = 3600.0
+#: How much of the tool's output a stored copy keeps. The tool prints a section
+#: per prefix and its verdict lines at the end, so a failed prefix's name is
+#: usually in the head while the verdicts are in the tail: keeping only the tail
+#: loses exactly the name a reader needs to know what went red (claunch-o1icw).
+#: Both ends are kept with a marker where the middle was cut.
+OUTPUT_HEAD = 8000
+OUTPUT_TAIL = 12000
+#: The receipt file keeps both ends too, in a smaller copy than the database's.
+RECEIPT_HEAD = 2000
+RECEIPT_TAIL = 2000
+#: A failure marker's own line plus this many lines either side is what names
+#: the failing test and shows its assertion (pytest's ``FAILED ...::name`` and
+#: ``= FAILURES =`` section, node --test's ``✖ name`` and ``failing tests:``).
+FAILED_CONTEXT = 2
+#: The caps on a receipt's extracted failure lines, so one very broken run does
+#: not make the receipt larger than the output it summarises.
+FAILED_MAX_LINES = 200
+FAILED_MAX_BYTES = 8 * 1024
 #: Seconds the tool may take to answer one ``--advance-to`` question.
 ADVANCE_TIMEOUT = 600.0
 #: The window priority a train asks with: below the default, as the post-merge
@@ -104,6 +122,57 @@ def parse_lines(text: str) -> List[Dict[str, Any]]:
         n, ref, tree, code = m.groups()
         out.append({"n": int(n), "ref": None if ref == "-" else ref,
                     "tree": None if tree == "-" else tree, "exit": int(code)})
+    return out
+
+
+#: Lines that name a failing test, across the runners this tool measures:
+#: pytest's ``FAILED tests/x.py::name`` and ``= FAILURES =`` header, and
+#: node --test's ``✖ name`` and ``failing tests:`` trailer. Matched at the start
+#: of a stripped line so an assertion body quoting one of them does not count.
+_FAILED = re.compile(r"^\s*(?:✖|not ok\b|FAILED\b|failing tests:|={2,}\s*FAILURES\s*={2,})")
+
+
+def keep_output(text: str, head: int, tail: int) -> Tuple[str, Dict[str, Any]]:
+    """Both ends of ``text``, and what was cut: ``(kept, meta)``.
+
+    ``meta`` is ``{from, chars, of}`` -- ``from`` is ``whole`` when nothing was
+    cut, else ``head+tail``; ``of`` is the whole length. A stored copy that kept
+    only the tail could not say which end it lost, so a reader could not tell
+    whether the failing test's name or the verdict summary was the part missing
+    (claunch-o1icw)."""
+    text = text or ""
+    if len(text) <= head + tail:
+        return text, {"from": "whole", "chars": len(text), "of": len(text)}
+    kept = (text[:head] + f"\n… {len(text) - head - tail} chars between …\n"
+            + text[-tail:])
+    return kept, {"from": "head+tail", "chars": len(kept), "of": len(text)}
+
+
+def failing_lines(text: str) -> List[Dict[str, Any]]:
+    """The lines that name a failing test, each with its 1-based line number.
+
+    A marker line plus :data:`FAILED_CONTEXT` lines either side, deduplicated,
+    capped at :data:`FAILED_MAX_LINES`/:data:`FAILED_MAX_BYTES`. The marker set
+    covers pytest and node --test, so a receipt from either kind of checkout
+    names what went red without the output having to be reproduced. No prefix is
+    attributed: the tool prints its verdict lines after the sections, so which
+    prefix a line belongs to is not readable here (``red_prefixes`` lists the
+    prefixes that failed, from the verdict lines)."""
+    lines = (text or "").splitlines()
+    wanted = set()
+    for index, line in enumerate(lines):
+        if _FAILED.match(line):
+            for near in range(max(0, index - FAILED_CONTEXT),
+                              min(len(lines), index + FAILED_CONTEXT + 1)):
+                wanted.add(near)
+    out: List[Dict[str, Any]] = []
+    size = 0
+    for index in sorted(wanted):
+        entry = {"at": index + 1, "text": lines[index][:500]}
+        size += len(entry["text"]) + 1
+        if len(out) >= FAILED_MAX_LINES or size > FAILED_MAX_BYTES:
+            break
+        out.append(entry)
     return out
 
 
@@ -561,8 +630,12 @@ class Store:
             members = json.loads(t["members"])
             verdicts = judge(members, parse_lines(output), int(exit_code))
             status = "failed" if int(exit_code) == 2 and not parse_lines(output) else "done"
+            # claunch-o1icw: the database keeps both ends of the output, not its
+            # last 20000 chars -- a failing prefix's section can be printed long
+            # before the verdicts, and its name is what a reader re-measures for.
+            stored, _kept_meta = keep_output(output, OUTPUT_HEAD, OUTPUT_TAIL)
             db.execute("UPDATE trains SET status=?,finished=?,exit=?,output=?,receipt=?,detail=? "
-                       "WHERE id=?", (status, now, int(exit_code), output[-20000:], receipt,
+                       "WHERE id=?", (status, now, int(exit_code), stored, receipt,
                                       detail, tid))
             carried = t["checked_base"] or ""
             for v in verdicts:
@@ -798,8 +871,18 @@ def run_train(store: Store, tid: str, scratch: str, *,
     receipt["tool_seconds"] = (round(finished - tool_started, 3)
                                if tool_started is not None else None)
     receipt["duration_seconds"] = round(finished - created, 3)
-    receipt.update(exit=result["exit"], lines=parse_lines(result["output"]),
-                   output_tail=result["output"][-4000:], finished=time.time())
+    # claunch-o1icw: the stored output keeps both ends, names the failure, and
+    # says what was cut. A tail only copy lost a failing prefix's name whenever
+    # the failure was printed before the verdicts at the end.
+    parsed = parse_lines(result["output"])
+    _kept, kept_meta = keep_output(result["output"], RECEIPT_HEAD, RECEIPT_TAIL)
+    receipt.update(exit=result["exit"], lines=parsed,
+                   output_head=(result["output"] or "")[:RECEIPT_HEAD],
+                   output_tail=(result["output"] or "")[-RECEIPT_TAIL:],
+                   output_kept=kept_meta,
+                   failed=failing_lines(result["output"]),
+                   red_prefixes=[line["n"] for line in parsed if line["exit"] == 1],
+                   finished=time.time())
     path = receipt_path(scratch, tid)
     path.write_text(json.dumps(receipt, indent=1), encoding="utf-8")
     store.finish(tid, result["exit"], result["output"], receipt=str(path))
