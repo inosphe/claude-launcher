@@ -140,6 +140,16 @@ MAX_MCP_SESSIONS = 4
 MCP_SESSION_IDLE = 3600.0
 #: Seconds between two passes of the idle sweep.
 MCP_SWEEP_INTERVAL = 60.0
+#: Seconds one ``/mcp`` request waits for a session the boot restore has not
+#: adopted yet (claunch-164hi). The daemon binds its port before its fleet is
+#: restored, and the restore costs about a second per adopted session, so a
+#: request that lands in that window names a session the manager does not hold
+#: yet. It used to be refused with the same 403 a wrong token gets -- a
+#: permanent-looking auth failure for a transient state. It waits for that one
+#: session instead; a session still missing afterwards gets a retryable 503.
+RESTORE_WAIT_SECONDS = 120.0
+#: How often the wait above asks the manager again.
+RESTORE_POLL_SECONDS = 0.2
 #: Tools that may hold their worker for minutes: they run on :attr:`Endpoint.long_pool`.
 LONG_TOOLS = frozenset({"wait", "await_connect", "timer", "await_daemon_restart",
                         "flow_report", "next"})
@@ -202,6 +212,8 @@ class Endpoint:
                  server: Optional[Callable[[], object]] = None, workers: int = 0,
                  clock: Callable[[], float] = time.monotonic,
                  session_source: Optional[Callable[[str], Optional[Tuple[Mapping[str, str], str]]]] = None,
+                 restoring: Optional[Callable[[], bool]] = None,
+                 restore_wait: float = RESTORE_WAIT_SECONDS,
                  on_initialized: Optional[Callable[[str], None]] = None) -> None:
         self.key = key
         self._daemon_env = daemon_env or (lambda: os.environ)  # mcp-env: process-global the daemon's own home and instance, compared against the caller's
@@ -214,6 +226,8 @@ class Endpoint:
         self._long_slots: Dict[str, asyncio.Semaphore] = {}
         self._mcp: Dict[str, _McpSession] = {}
         self.session_source = session_source
+        self.restoring = restoring
+        self.restore_wait = float(restore_wait)
         self.on_initialized = on_initialized
         self.pool = ThreadPoolExecutor(max_workers=pool_size(workers), thread_name_prefix="mcp")
         self.long_pool = ThreadPoolExecutor(max_workers=LONG_POOL_SIZE, thread_name_prefix="mcp-long")
@@ -495,9 +509,41 @@ class Endpoint:
         with self._lock:
             return sum(1 for m in self._mcp.values() if session is None or m.session == session)
 
+    async def _await_restored(self, session: str) -> None:
+        """Wait out a boot restore that has not adopted ``session`` yet.
+
+        The daemon binds its port before its fleet is restored (about a second
+        per adopted session), so the first requests after a restart name
+        sessions the manager does not hold yet. Without this, those requests
+        get the 403 a wrong token gets, and the harness reads a transient
+        state as a permanent auth failure and stops for the session
+        (claunch-164hi). This waits for **that** session, off the loop, and
+        only while the manager says it is restoring.
+
+        A session still missing when the wait runs out gets 503 -- retryable,
+        and honest about what is happening -- never the 403.
+        """
+        if self.session_source is None or self.restoring is None:
+            return
+        if not self.restoring() or self.session_source(session) is not None:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.restore_wait
+        while loop.time() < deadline:
+            await asyncio.sleep(RESTORE_POLL_SECONDS)
+            if self.session_source(session) is not None:
+                return
+            if not self.restoring():
+                break
+        if self.session_source(session) is None:
+            raise EndpointError(503, "restoring",
+                                f"session {session!r} is still being restored after a daemon "
+                                "restart; this request may be retried")
+
     async def http_post(self, headers: Mapping[str, str], body) -> Tuple[int, object, Dict[str, str]]:
         """Answer one ``POST /mcp``: ``(status, JSON body or None, extra headers)``."""
         session = self.http_session(headers)
+        await self._await_restored(session)
         messages = body if isinstance(body, list) else [body]
         if not messages or not all(isinstance(m, Mapping) for m in messages):
             raise EndpointError(400, "bad-request", "body must be a JSON-RPC message or a batch")
@@ -641,11 +687,13 @@ APP_KEY = "mcp_endpoint"
 
 def install(app, endpoint: Optional[Endpoint] = None, *,
             session_source: Optional[Callable[[str], Optional[Tuple[Mapping[str, str], str]]]] = None,
+            restoring: Optional[Callable[[], bool]] = None,
             on_initialized: Optional[Callable[[str], None]] = None) -> Endpoint:
     """Add the routes and the sweepers to ``app``."""
     from aiohttp import web
 
     endpoint = endpoint or Endpoint(app["token"], session_source=session_source,
+                                    restoring=restoring,
                                     on_initialized=on_initialized)
     app[APP_KEY] = endpoint
 

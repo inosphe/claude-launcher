@@ -2130,6 +2130,17 @@ class SessionManager:
         except KeyError:
             raise ManagerError(f"no session named {name!r}") from None
 
+    @property
+    def restoring(self) -> bool:
+        """Whether the boot restore is still adopting the fleet.
+
+        The daemon binds its port first, so for a while after a restart a
+        session is in the registry and in the PTY host but not yet in
+        ``_sessions``. The HTTP MCP endpoint waits that window out instead of
+        reading a missing session as a permanent refusal (claunch-164hi).
+        """
+        return self._loading
+
     def apply_background_render(self, *, delay: float, budget_kib: float) -> None:
         """Apply ``daemon.background_render_delay`` and
         ``daemon.background_render_budget_kib`` to the running daemon.

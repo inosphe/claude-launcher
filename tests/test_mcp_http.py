@@ -455,3 +455,67 @@ def test_the_merged_server_hides_and_instructs_per_session(daemon_mode):
     assert not (set(qa_mcp.TOOL_NAMES) & op)
     assert set(qa_mcp.TOOL_NAMES) <= full
     assert qa_mcp.INSTRUCTIONS in full_text and qa_mcp.INSTRUCTIONS not in op_text
+
+# ------------------------------------------------------------ the boot restore window
+
+def test_a_request_for_a_session_still_being_restored_waits_for_it():
+    """The daemon binds its port before its fleet is restored (claunch-164hi).
+
+    A request that lands in that window names a session the manager does not
+    hold yet. It waits for that one session instead of being refused with the
+    403 a wrong token gets -- a permanent-looking auth failure for a
+    transient state."""
+    adopted = {}
+
+    def source(name):
+        return adopted.get(name)
+
+    ep = mcp_endpoint.Endpoint(KEY, server=_server, workers=4,
+                               session_source=source, restoring=lambda: True,
+                               restore_wait=5.0)
+
+    async def go(client):
+        async def adopt_later():
+            await asyncio.sleep(0.5)
+            adopted["s-a"] = SESSIONS["s-a"]
+        task = asyncio.create_task(adopt_later())
+        try:
+            return await _init(client, "s-a")
+        finally:
+            await task
+
+    mcp_id, init = _run(ep, go)
+    assert init["result"]["serverInfo"]["name"] == "test" and mcp_id
+
+
+def test_a_session_never_restored_gets_a_retryable_503():
+    """When the wait runs out the answer is a retryable 503, never the 403."""
+    ep = mcp_endpoint.Endpoint(KEY, server=_server, workers=4,
+                               session_source=lambda name: None,
+                               restoring=lambda: True, restore_wait=0.4)
+
+    async def go(client):
+        resp = await client.post("/mcp", json=_rpc("initialize", protocolVersion="2025-06-18"),
+                                 headers=_headers("s-a"))
+        return resp.status, await resp.json()
+
+    status, body = _run(ep, go)
+    assert status == 503 and body["code"] == "restoring"
+    assert "s-a" in body["error"] and "token" not in body["code"]
+
+
+def test_a_session_with_no_restore_running_is_refused_at_once():
+    """Outside the restore window the refusal is unchanged and immediate."""
+    ep = mcp_endpoint.Endpoint(KEY, server=_server, workers=4,
+                               session_source=lambda name: None,
+                               restoring=lambda: False, restore_wait=5.0)
+
+    async def go(client):
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        resp = await client.post("/mcp", json=_rpc("initialize", protocolVersion="2025-06-18"),
+                                 headers=_headers("s-a"))
+        return resp.status, await resp.json(), loop.time() - started
+
+    status, body, seconds = _run(ep, go)
+    assert status == 403 and seconds < 1.0
