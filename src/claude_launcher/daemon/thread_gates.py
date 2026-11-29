@@ -116,12 +116,20 @@ def _signature_paths(st: "cflow_store.RunStore") -> Tuple:
     These are the ones a status read opens: ``RunStore.load_state`` prefers
     the checkpoint and falls back to the state projection, and ``load_chart``
     does the same for the chart (:mod:`..cflow2.store`). The slot directory
-    itself is last, so a file appearing in it -- a run where there was none, or
-    a receipt next to one -- moves the signature too. **A loader that grows a
+    itself is last, so a file appearing in it -- a receipt beside a run, a run
+    where there was none -- moves the signature too. **A loader that grows a
     fourth file must add it here**: the test
     ``test_the_signature_names_the_files_a_status_read_opens`` pins this list
     against ``RunStore``, so the omission fails there instead of going stale
     in production.
+
+    The directory entry was suspected of invalidating every busy run, because
+    ``journal.jsonl`` is appended on each commit. Measured, that is not what it
+    does (``test_a_quiet_tick_and_a_journal_append_do_not_move_the_signature``):
+    appending to a journal that already exists moves the file's mtime, not the
+    directory's, and a commit that appends also rewrites the checkpoint, which
+    the signature already covers. What the directory does react to is a file
+    being created or removed in the slot, which no run write does.
     """
     return (st.checkpoint_path, st.state_path, st.chart_path, st.dir)
 

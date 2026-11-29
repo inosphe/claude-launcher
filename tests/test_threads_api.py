@@ -2281,6 +2281,33 @@ def test_a_file_appearing_beside_a_run_moves_the_signature(tmp_path):
     assert after != before
 
 
+def test_a_quiet_tick_and_a_journal_append_do_not_move_the_signature(tmp_path):
+    """claunch-52tf7 review (s7458): the slot directory is in the signature, so
+    a journal append could look like it invalidates every busy run. Measured,
+    it does not -- an append to an existing ``journal.jsonl`` moves that file's
+    mtime, not the directory's, and a commit that appends rewrites the
+    checkpoint too. A clock pass over a run with nothing to do writes nothing
+    at all. Both are pinned here, because losing either would turn the reuse
+    off for exactly the runs that are alive."""
+    _gate_run(tmp_path, ["askme"])
+    st = cflow_store.RunStore(str(tmp_path), "s1")
+    before = thread_gates._signature(str(tmp_path), "s1")
+
+    cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=True)   # a clock pass
+    assert thread_gates._signature(str(tmp_path), "s1") == before
+
+    with open(st.journal_path, "a", encoding="utf-8") as fh:          # an append
+        fh.write('{"ts": "2020-01-01T00:00:00.000Z", "event": "probe"}\n')
+    assert thread_gates._signature(str(tmp_path), "s1") == before
+
+    # and what a real commit does move is the checkpoint, which is covered
+    (ask,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["asks"]
+    from claude_launcher.cflow2 import asks as cflow_asks
+    cflow_asks.human_approve(ask["instance"], decision=None, decline=False, reason="t",
+                             by="user", cwd=str(tmp_path), scope="s1")
+    assert thread_gates._signature(str(tmp_path), "s1") != before
+
+
 def test_a_cached_answer_carries_nothing_computed_from_now(tmp_path, monkeypatch):
     """claunch-52tf7 review (s7458 condition 1): only facts stored on the run
     are kept, so a deadline that passes while the files stand still is still
