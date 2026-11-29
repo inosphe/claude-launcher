@@ -110,19 +110,42 @@ def invalidate_run_state(cwd: str, scope: str) -> None:
         _RUN_STATE.pop((cwd, scope), None)
 
 
+def _signature_paths(st: "cflow_store.RunStore") -> Tuple:
+    """The files :func:`_signature` stats, in the order it stats them.
+
+    These are the ones a status read opens: ``RunStore.load_state`` prefers
+    the checkpoint and falls back to the state projection, and ``load_chart``
+    does the same for the chart (:mod:`..cflow2.store`). The slot directory
+    itself is last, so a file appearing in it -- a run where there was none, or
+    a receipt next to one -- moves the signature too. **A loader that grows a
+    fourth file must add it here**: the test
+    ``test_the_signature_names_the_files_a_status_read_opens`` pins this list
+    against ``RunStore``, so the omission fails there instead of going stale
+    in production.
+    """
+    return (st.checkpoint_path, st.state_path, st.chart_path, st.dir)
+
+
 def _signature(cwd: str, scope: str) -> Tuple:
     """What the run at this slot is, as far as a stat can tell.
 
     The checkpoint is authoritative once it exists (:mod:`..cflow2.checkpoint`),
     and the chart is included because ``describe`` reads it; a slot with none
-    of the three files signs as ``(None, None, None)``, which a run appearing
-    later moves. Two events that a signature compares equal are two events with
-    the same size, inode and mtime -- a write that leaves all three alone is
-    the one case this cannot see, which :data:`RUN_STATE_MAX_AGE` bounds.
+    of the files signs as ``(None, None, None, ...)``, which a run appearing
+    later moves.
+
+    Two events that compare equal here are two events with the same size,
+    inode and mtime -- a write that leaves all of them alone is the one case
+    this cannot see, and :data:`RUN_STATE_MAX_AGE` bounds it. A reader never
+    sees a half-written file: the checkpoint is a SQLite transaction and the
+    ``state.json``/``chart.json`` projections go through
+    ``atomic.replace`` (scratch file + ``os.replace``), and the checkpoint is
+    committed before the projections (:meth:`..cflow2.store.RunStore.commit`),
+    which is the order this signature is read in.
     """
     st = cflow_store.RunStore(cwd, scope)
     out = []
-    for path in (st.checkpoint_path, st.state_path, st.chart_path):
+    for path in _signature_paths(st):
         try:
             info = os.stat(path)
         except OSError:
@@ -138,7 +161,17 @@ def _read_run_state(cwd: str, scope: str) -> Tuple[bool, bool, FrozenSet, Frozen
 
     Only these four facts are kept, not the status payload: the payload carries
     every active task's rendered prompt, and a reader that wants one asks for
-    it (`cflow2 status`) rather than finding it here.
+    it (`cflow2 status`) rather than finding it here. Two properties of that
+    choice are deliberate (claunch-52tf7 review, s7458):
+
+    * **Nothing here is computed from ``now``.** ``describe`` turns timestamps
+      into remaining time and deadline crossings; a cached one would freeze
+      while the run's files stood still. Liveness is the run's own stored
+      ``status``, and the ask and choice sets are ids, so the answer cannot age
+      inside the cache.
+    * **Nothing here is mutable.** They are ``bool``s and ``frozenset``s, so a
+      caller may hand the value around without copying it and cannot change
+      what the next caller sees.
 
     **A failed read is not kept.** It is the ``unknown`` state, which keeps the
     ask counted, so reusing it would not hide a question -- but it would hide

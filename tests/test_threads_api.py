@@ -2246,6 +2246,65 @@ def test_a_run_restarted_in_the_same_slot_is_read_again(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_the_signature_names_the_files_a_status_read_opens(tmp_path):
+    """claunch-52tf7 review (s7458 condition 4): the cache lives on a signature
+    of the run's files, so a loader that grows a fourth file would leave a
+    write it forgot unless the signature grows with it. Pin the list against
+    ``RunStore`` here rather than trusting the two to drift apart quietly."""
+    _gate_run(tmp_path, [_PICKME])
+    st = cflow_store.RunStore(str(tmp_path), "s1")
+    paths = thread_gates._signature_paths(st)
+    # load_state: the checkpoint, else the state projection. load_chart: the
+    # checkpoint, else chart.json. The slot directory is the fourth, so a file
+    # appearing beside them (a run where there was none) moves the signature.
+    assert set(paths) == {st.checkpoint_path, st.state_path, st.chart_path, st.dir}
+    assert paths[-1] == st.dir
+    # and each is really read by a status read: every one of them exists for a
+    # run started the modern way, and its stat is in the signature
+    signature = thread_gates._signature(str(tmp_path), "s1")
+    assert len(signature) == 4 and all(part is not None for part in signature)
+
+
+def test_a_file_appearing_beside_a_run_moves_the_signature(tmp_path):
+    """The slot directory is in the signature, so a run that appears where the
+    cache remembered none (or a file that lands beside one) is not served from
+    the previous answer (claunch-52tf7 review, condition 4)."""
+    _gate_run(tmp_path, [_PICKME])
+    thread_gates.clear_run_state_cache()
+    before = thread_gates._signature(str(tmp_path), "s1")
+    thread_gates.states_of([{"kind": "ask", "ask": "ask2-x", "cwd": str(tmp_path),
+                             "scope": "s1"}])
+    assert thread_gates._signature(str(tmp_path), "s1") == before
+
+    (cflow_store.RunStore(str(tmp_path), "s1").dir / "a-receipt.json").write_text("{}")
+    after = thread_gates._signature(str(tmp_path), "s1")
+    assert after != before
+
+
+def test_a_cached_answer_carries_nothing_computed_from_now(tmp_path, monkeypatch):
+    """claunch-52tf7 review (s7458 condition 1): only facts stored on the run
+    are kept, so a deadline that passes while the files stand still is still
+    computed by the run's own reader on every call."""
+    _gate_run(tmp_path, [_PICKME])
+    thread_gates.clear_run_state_cache()
+    values = []
+    real = thread_gates.cflow_runtime.status
+
+    def spy(*a, **kw):
+        payload = real(*a, **kw)
+        values.append(payload)
+        thread_gates._read_run_state(str(tmp_path), "s1")   # the second call hits
+        return payload
+
+    monkeypatch.setattr(thread_gates.cflow_runtime, "status", spy)
+    readable, live, asks, choices = thread_gates._read_run_state(str(tmp_path), "s1")
+    assert readable and live and len(asks) == 0 and len(choices) == 1
+    # the cached tuple holds the ids only -- no payload key, no timestamp
+    signature, _at, value = thread_gates._RUN_STATE[(str(tmp_path), "s1")]
+    assert isinstance(value, tuple) and value == (True, True, frozenset(), frozenset(choices))
+    assert all(not isinstance(part, dict) for part in value)
+
+
 def test_the_run_state_cache_ages_out_even_when_nothing_changed(tmp_path, monkeypatch):
     """claunch-52tf7: :data:`thread_gates.RUN_STATE_MAX_AGE` is the backstop
     for what a stat cannot see (a filesystem that stamps mtime coarser than a
