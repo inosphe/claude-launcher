@@ -472,6 +472,45 @@ def test_a_pass_over_more_slots_than_the_path_cache_keeps_the_chart(run_store, m
     assert parses == []
 
 
+def test_the_path_cache_drops_the_least_recently_used_key(monkeypatch):
+    monkeypatch.setattr(checkpoint, "_cache", OrderedDict(), raising=False)
+    cap = checkpoint.CACHE_MAX * 2
+    for n in range(cap):
+        checkpoint._remember(Path(f"p{n}"), "state", (n,), n)
+    # 방출은 최근 사용(LRU) 순서다: 마지막에 읽은 p0은 살아남고 p1이 빠진다.
+    assert checkpoint._cached(Path("p0"), "state", (0,)) is not None
+    checkpoint._remember(Path("p-new"), "state", ("new",), "new")
+    assert len(checkpoint._cache) == cap
+    assert checkpoint._cached(Path("p0"), "state", (0,)) is not None
+    assert checkpoint._cached(Path("p1"), "state", (1,)) is None
+    assert checkpoint._cached(Path("p-new"), "state", ("new",)) is not None
+
+
+def test_the_chart_cache_drops_the_least_recently_used_chart(monkeypatch):
+    monkeypatch.setattr(checkpoint, "_charts", OrderedDict(), raising=False)
+    for n in range(checkpoint.CHART_CACHE_MAX):
+        checkpoint._keep_chart(f"sha-{n}", n)
+    assert checkpoint._parsed_chart("sha-0") == 0     # 최근 사용으로 올린다
+    checkpoint._keep_chart("sha-new", "new")
+    assert len(checkpoint._charts) == checkpoint.CHART_CACHE_MAX
+    assert checkpoint._parsed_chart("sha-0") == 0
+    assert checkpoint._parsed_chart("sha-1") is None
+    assert checkpoint._parsed_chart("sha-new") == "new"
+
+
+def test_the_cache_caps_cover_one_pass_of_the_daemon_readers():
+    # 2026-11-30 실측(s7458-l, claunch-nvcjr): 게이트 ask 100건의 55쌍이 한
+    # 패스에 만지는 키 110개(런마다 상태·차트 둘; 같은 패스에서 다른 리더가
+    # 더 읽은 4개를 더해 114개), 고유 차트 57장. 상한이 그보다 작으면 패스가
+    # 자기 키를 다시 읽기 전에 밀려나 캐시가 일을 못 한다(32/32에서 웜 패스
+    # 적중 0/224, 차트 재파싱 55회). 이 시험은 두 상한이 작업 집합의 2배 위에
+    # 있음을 고정한다 — 함대가 커지면 함께 올린다.
+    working_set_keys = 110          # 55 gate pairs x (state, chart)
+    working_set_charts = 57         # distinct chart texts in the same pass
+    assert checkpoint.CACHE_MAX * 2 >= 2 * working_set_keys
+    assert checkpoint.CHART_CACHE_MAX >= working_set_charts
+
+
 def test_chart_tampered_after_a_state_commit_is_still_refused(run_store, monkeypatch):
     st = run_store
     _count_parses(monkeypatch)
