@@ -275,17 +275,134 @@ def pane_label(identity: str, cwd: str, role: str = "") -> str:
     return herdr.launch_label(identity, branch, cwd, role)
 
 
+#: How far up from a directory to look for the checkout it stands in. A
+#: session's directory is normally at most a few levels inside its checkout;
+#: the cap only stops a walk that leaves the filesystem (``/`` is its own
+#: parent, which ends the loop anyway) from being unbounded in a symlink farm.
+_GIT_DIR_DEPTH = 64
+
+
+def _head_path(cwd: Path) -> Optional[Path]:
+    """The ``HEAD`` file of the checkout ``cwd`` stands in, or None.
+
+    A checkout's ``.git`` is a directory that holds ``HEAD``; a linked
+    worktree's ``.git`` is a file whose one line says ``gitdir: <path>``, and
+    the HEAD lives in that directory (``.git/worktrees/<name>/HEAD``). The
+    search walks up from ``cwd`` because a session's directory can be any
+    depth inside its checkout. A bare repository is its own git directory and
+    keeps ``HEAD`` beside ``objects``.
+    """
+    try:
+        here = Path(os.path.abspath(str(cwd)))
+    except (OSError, ValueError):
+        return None
+    for _ in range(_GIT_DIR_DEPTH):
+        dot = here / ".git"
+        try:
+            if dot.is_dir():
+                return dot / "HEAD"
+            if dot.is_file():
+                text = dot.read_text(encoding="utf-8", errors="replace")
+                line = text.strip()
+                if not line.startswith("gitdir:"):
+                    return None
+                target = line[len("gitdir:"):].strip()
+                if not target:
+                    return None
+                gitdir = Path(target)
+                if not gitdir.is_absolute():
+                    gitdir = here / gitdir
+                return gitdir / "HEAD"
+        except OSError:
+            return None
+        try:
+            if (here / "HEAD").is_file() and (here / "objects").is_dir():
+                return here / "HEAD"
+        except OSError:
+            return None
+        parent = here.parent
+        if parent == here:
+            return None
+        here = parent
+    return None
+
+
 def current_branch(cwd: Path) -> str:
-    """Branch checked out in ``cwd``; empty on a detached HEAD or on error."""
-    done = _git(
-        ["rev-parse", "--abbrev-ref", "HEAD"],
-        cwd=str(cwd),
-        timeout=_READ_TIMEOUT,
-    )
-    if done.returncode != 0:
+    """Branch checked out in ``cwd``; empty on a detached HEAD or on error.
+
+    Read from the checkout's own ``HEAD`` file rather than by asking git:
+    this runs once per session per poll with a TTL, and a ``git rev-parse``
+    per reading is a child process per directory per TTL -- on this machine
+    that was 128 spawns a minute for a fact that is four lines of text on
+    disk (subject of a daemon spawn-count measurement, 2026-11-30).
+
+    ``HEAD`` says either ``ref: refs/heads/<name>`` -- the branch -- or a raw
+    object id, which is a detached HEAD and answers ``''`` as before. Every
+    failure (no checkout, an unreadable file, a gitdir this build cannot
+    follow) answers ``''`` too: the callers treat that as "no branch", which
+    is what they did when git itself said no.
+    """
+    path = _head_path(cwd)
+    if path is None:
         return ""
-    branch = (done.stdout or "").strip()
-    return "" if branch == "HEAD" else branch
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+    if not text.startswith("ref:"):
+        return ""
+    ref = text[len("ref:"):].strip()
+    prefix = "refs/heads/"
+    if not ref.startswith(prefix):
+        return ""
+    # A ``HEAD`` that names a branch nothing has committed to yet is unborn,
+    # and git answers "no branch" for it (``rev-parse --abbrev-ref HEAD``
+    # fails on the unknown revision). Answering the name here would put a
+    # branch on a checkout that has none, so the ref is looked for the way
+    # git would: in this git directory, in the common one a linked worktree
+    # shares, or in ``packed-refs``.
+    if not _ref_exists(path.parent, ref):
+        return ""
+    return ref[len(prefix):]
+
+
+def _common_gitdir(gitdir: Path) -> Path:
+    """The directory holding ``refs`` for ``gitdir``.
+
+    A linked worktree's git directory (``.git/worktrees/<name>``) keeps its
+    own ``HEAD`` but shares ``refs`` with the main one; ``commondir`` says
+    where, relative to the git directory.
+    """
+    try:
+        text = (gitdir / "commondir").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return gitdir
+    target = text.strip()
+    if not target:
+        return gitdir
+    where = Path(target)
+    return where if where.is_absolute() else gitdir / where
+
+
+def _ref_exists(gitdir: Path, ref: str) -> bool:
+    """Whether ``ref`` resolves in the repository ``gitdir`` belongs to.
+
+    Loose first, then ``packed-refs``: both are files, so this stays a
+    reading. A ref that is in neither does not exist, which is the same
+    answer git gives.
+    """
+    common = _common_gitdir(gitdir)
+    for base in {gitdir, common}:
+        try:
+            if (base / ref).is_file():
+                return True
+        except OSError:
+            continue
+    try:
+        text = (common / "packed-refs").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return any(line.strip().endswith(" " + ref) for line in text.splitlines())
 
 
 # --------------------------------------------------------------------------- #
