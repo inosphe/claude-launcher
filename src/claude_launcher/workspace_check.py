@@ -429,11 +429,29 @@ def _reviewer_sessions(client):
         return set(), f"cannot read the mesh roster: {_oneline(exc)}"
     if not isinstance(doc, dict):
         return set(), "the daemon's mesh roster is not an object"
+    rows = [m for m in (doc.get("meshes") or []) if isinstance(m, dict)]
     found = set()
-    for info in doc.get("meshes") or []:
-        for member in (info.get("reviewers") or []) if isinstance(info, dict) else []:
-            if isinstance(member, dict) and member.get("session"):
-                found.add(str(member.get("session")))
+    if any("reviewers" in info for info in rows):
+        for info in rows:
+            for member in info.get("reviewers") or []:
+                if isinstance(member, dict) and member.get("session"):
+                    found.add(str(member.get("session")))
+        return found, ""
+    # A daemon older than the view ignores ``view=`` and answers the full
+    # roster, which has no ``reviewers`` key. Reading that as "no reviewers"
+    # would count a live reviewer child as a second writer and fail the
+    # occupancy axis with "[FAIL] one checked-out branch, two writers" on a
+    # checkout nobody else writes (claunch-9ou8p rework). The predicate the
+    # server view applies -- local, primary role reviewer -- is applied here
+    # instead, on the fields the full answer has. The roster's ``?state=``
+    # filter is the daemon's own and has already run on that answer, so a
+    # member listed there is a live one.
+    for info in rows:
+        for member in info.get("members") or []:
+            if not isinstance(member, dict):
+                continue
+            if member.get("local") and member.get("role") == REVIEWER:
+                found.add(str(member.get("session") or ""))
     return found, ""
 
 

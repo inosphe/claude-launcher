@@ -453,6 +453,36 @@ def test_a_reviewer_on_another_machine_is_not_taken_for_a_local_child(gate, repo
     assert "[FAIL] occupancy" in capsys.readouterr().out
 
 
+def test_a_roster_without_the_reviewers_view_falls_back_to_its_members(
+    gate, repos, capsys
+):
+    """A daemon older than ``?view=reviewers`` ignores the query.
+
+    It answers the whole roster, which has no ``reviewers`` key. Reading that
+    as "no reviewers" counted the reviewer child as a second writer and failed
+    the occupancy axis on a checkout only that reviewer stands in -- the one
+    answer this axis must not give (claunch-9ou8p rework). The view's own
+    predicate is applied to the ``members`` the answer does carry.
+    """
+    roster = {"meshes": [{
+        "name": "claunch",
+        "members": [
+            {"handle": "s1-h", "session": "s1", "role": "worker", "local": True},
+            {"handle": "s2-h", "session": "s2", "role": "reviewer", "local": True},
+        ],
+    }]}
+    _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, roster)
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
+    assert "only this session's reviewer child" in capsys.readouterr().out
+
+    # ``local`` still decides: a reviewer on another machine says nothing
+    # about the session standing here, even through the fallback.
+    roster["meshes"][0]["members"][1]["local"] = False
+    _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, roster)
+    assert _run(workspace_check, cwd=repos["worktree"]) == 1
+    assert "[FAIL] occupancy" in capsys.readouterr().out
+
+
 def test_with_no_child_here_the_roster_is_not_read(gate, repos, capsys):
     """No child in the worktree: the axis reads what it read before, and no more.
 

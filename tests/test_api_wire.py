@@ -326,6 +326,28 @@ def test_the_caller_views_carry_only_what_their_reader_uses(home, tmp_path):
             # sent as an empty row, so the answer is bytes of nothing.
             assert reqs["meshes"] == []
             assert set(reqs) == {"meshes", "outgoing", "relay"}
+
+            # A mesh that does have one pending request must send the SAME
+            # rows the full answer sends for it -- an empty-only check passes
+            # while both sides are empty and says nothing about the rows
+            # (claunch-9ou8p rework).
+            team = mm.get("team")
+            team.pending_requests["req-test1"] = {
+                "id": "req-test1", "machine": "elsewhere", "session": "newbie",
+                "handle": "nb", "role": "worker", "subroles": [],
+                "reply_token": "t", "requested_at": "2026-11-30T00:00:00+00:00",
+            }
+            full2 = await (await client.get("/api/mesh", headers=BEARER)).json()
+            (full_team2,) = [m for m in full2["meshes"] if m["name"] == "team"]
+            reqs2 = await (
+                await client.get("/api/mesh?view=requests", headers=BEARER)
+            ).json()
+            (req_team,) = [m for m in reqs2["meshes"] if m["name"] == "team"]
+            assert req_team["requests"], "the pending request is carried"
+            assert req_team["requests"] == full_team2["requests"]
+            assert [r["id"] for r in req_team["requests"]] == ["req-test1"]
+            # and the whole roster is still not sent with it
+            assert "members" not in req_team and "member_links" not in req_team
         finally:
             await mgr.shutdown_all()
             await client.close()
@@ -466,20 +488,49 @@ def test_the_picker_view_gives_the_same_responder_pool_as_the_full_answer(
     asyncio.run(run())
 
 
-def test_the_ls_commands_member_total_survives_the_rail_view():
+def test_the_ls_commands_member_total_survives_the_rail_view(home, tmp_path):
     """``?view=rail`` states ``member_count`` and sends only local members.
 
     ``_member_total`` reads ``member_counts.all`` first; the rail has neither
     that nor the ended members, so its ``len(members)`` fallback would print
     this daemon's membership of a mesh as the mesh's size (claunch-9ou8p).
-    Both shapes of the same mesh must total the same."""
+    The two shapes are read off ONE real mesh here, so the numbers are the
+    daemon's own and not two dicts written to agree (claunch-9ou8p rework).
+    """
 
     from claude_launcher import cli_mesh
+    from claude_launcher.daemon.mesh import Member
 
-    full = {"member_counts": {"all": 7, "current": 3},
-            "members": [{"session": "a"}, {"session": "b"}, {"session": "c"}]}
-    rail = {"member_count": 7, "members": [{"session": "a"}, {"session": "b"}]}
-    assert cli_mesh._member_total(full) == 7
-    assert cli_mesh._member_total(rail) == 7
-    # An older daemon sends neither: the roster it did send is the answer.
-    assert cli_mesh._member_total({"members": [{"session": "a"}]}) == 1
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        try:
+            mm.create("team")
+            for name in ("a", "b", "c"):
+                mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+                await mm.join("team", name, role="worker")
+            mesh = mm.get("team")
+            # A guest member on another daemon: the full answer counts it, the
+            # rail does not list it, and both must still total the same.
+            mesh.members["far"] = Member("far", "far", machine="other-host",
+                                         role="worker")
+            full = mm.mesh_info(mesh)
+            rail = mm.mesh_rail_info(mesh)
+
+            assert full["member_counts"]["all"] == 4
+            assert [m["session"] for m in rail["members"]] == ["a", "b", "c"]
+            # The rail still states the whole size, and the command reads it.
+            assert rail["member_count"] == full["member_counts"]["all"] == 4
+            assert cli_mesh._member_total(full) == 4
+            assert cli_mesh._member_total(rail) == 4
+            # What the fallback would answer if ``member_count`` were dropped
+            # is the bug: 3, this daemon's membership, not the mesh's size.
+            assert cli_mesh._member_total({"members": rail["members"]}) == 3
+            # An older daemon sends neither count: the roster is the answer.
+            assert cli_mesh._member_total({"members": full["members"]}) == 4
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())

@@ -122,7 +122,14 @@ def _cache_ttl() -> float:
 
 
 def forget_roster_cache() -> None:
-    """Drop every kept reading. Tests and a mesh change call this."""
+    """Drop every kept reading.
+
+    Nothing in the production paths calls this today: a reading ages out on
+    its own after ``_cache_ttl()`` seconds, and a roster that changed inside
+    that window is the same answer the routing rule was already frozen on. It
+    exists for tests that need two readings inside one TTL, and for an
+    operator who wants the next lookup to go to the daemon.
+    """
     _ROSTER_CACHE.clear()
 
 #: Ceiling on each of :func:`nudge`'s two daemon calls. A nudge runs after the
