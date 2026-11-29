@@ -11059,7 +11059,8 @@ def _mesh_mgr(request: web.Request) -> MeshManager:
 
 async def h_mesh_list(request: web.Request) -> web.Response:
     mm = _mesh_mgr(request)
-    rail_view = request.query.get("view") == "rail"
+    view = str(request.query.get("view") or "")
+    rail_view = view == "rail"
     # ``?project=`` narrows to one project's meshes; absent = every mesh.
     project_filter = str(request.query.get("project") or "").strip()
     # ``?state=`` is the roster filter of every mesh in the full answer, as on
@@ -11068,6 +11069,35 @@ async def h_mesh_list(request: web.Request) -> web.Response:
     if not rail_view and not mesh_mod.valid_member_state(state):
         return json_error(400, f"invalid member state: {state!r}")
     meshes = [m for m in mm.list() if projects.matches(m.project, project_filter)]
+    # The caller-shaped views (claunch-9ou8p). Each answers one reader with
+    # what that reader uses, because the full answer is 29,085,565 B on this
+    # fleet and no caller reads more than a slice of it:
+    #   requests  -- ``claunch mesh requests``: pending join requests, the
+    #                outgoing list and the relay badge (69,037 B).
+    #   reviewers -- ``workspace_check``: the local reviewer sessions.
+    #   picker    -- ``cflow/responders.pool``: the roster one session can ask,
+    #                with only that session's own edges.
+    if view == "requests":
+        rows = [mm.mesh_requests_info(m) for m in meshes]
+        return json_response({
+            "meshes": [row for row in rows if row["requests"]],
+            "outgoing": mm.outgoing_list(),
+            "relay": _relay_rail(request.app["relay_state"]()),
+        })
+    if view == "reviewers":
+        return json_response({
+            "meshes": [mm.mesh_reviewers_info(m) for m in meshes],
+        })
+    if view == "picker":
+        session = str(request.query.get("session") or "")
+        if not session:
+            return json_error(400, "?view=picker needs ?session=<the asking session>")
+        found = [
+            mm.mesh_pool_info(m, session=session, state=state)
+            for m in meshes
+            if mm.holds_local_session(m, session)
+        ]
+        return json_response({"meshes": found})
     if rail_view:
         # The rail view is what the sidebar polls: names, local members and
         # counts. The member graph (every pair of every member, with its

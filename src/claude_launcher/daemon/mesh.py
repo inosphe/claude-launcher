@@ -10894,10 +10894,111 @@ class MeshManager:
             "visibility": mesh.visibility if not mesh.primary else None,
         }
 
+    def mesh_requests_info(self, mesh: Mesh) -> dict:
+        """One mesh's pending join requests, and nothing else (claunch-9ou8p).
+
+        What ``claunch mesh requests`` prints. ``/api/mesh`` carried the whole
+        member graph and every roster row for it: 29,085,565 B on this fleet
+        against 69,037 B the command actually reads. The rows are the same
+        ones the full answer's ``requests`` key carries
+        (:meth:`_join_request_rows`), so the CLI's output does not change. A
+        mirror is left out for the same reason the full answer's ``requests``
+        is empty for it: its authority decides its joins.
+        """
+        return {
+            "name": mesh.name,
+            "requests": [] if mesh.primary else self._join_request_rows(mesh),
+        }
+
+    def mesh_reviewers_info(self, mesh: Mesh) -> dict:
+        """The sessions on this daemon whose primary role is ``reviewer``.
+
+        What ``workspace_check._reviewer_sessions`` judges its occupancy axis
+        with (claunch-9ou8p): the same predicate (``local`` and
+        ``role == "reviewer"``), read from the roster instead of the full
+        answer. ``local`` is kept for the caller — a mirrored mesh lists
+        members on other machines, and a session name is only unique on one.
+        """
+        return {
+            "name": mesh.name,
+            "reviewers": [
+                {"session": member.session, "handle": handle, "local": True}
+                for handle, member in sorted(mesh.members.items())
+                if self._is_local(mesh, member) and member.role == "reviewer"
+            ],
+        }
+
+    def mesh_pool_info(
+        self, mesh: Mesh, *, session: str = "",
+        state: str = DEFAULT_MEMBER_STATE,
+    ) -> dict:
+        """One mesh as cflow's responder lookup reads it (claunch-9ou8p).
+
+        ``cflow/responders.pool`` asks ``/api/mesh`` with a 5 s timeout and
+        answered 8.71 s on this fleet, so every gate that routes a question to
+        a parent or a reviewer was deferred 3 times and then fell to a person
+        after 1800 s (observed on claunch-9ou8p's own ``parent-plan-accept``).
+
+        The lookup reads the roster, and from the edge table only the edges
+        touching the asking session (:func:`_reachable`). So this answer keeps
+        the full view's shape and drops what that lookup never reads:
+        ``pending``/``owed`` (members times messages), the quadratic
+        ``member_links``, and the strategy's pairs that name nobody in
+        question.
+
+        ``member_links`` is kept -- narrowed to the asking session's own edges
+        -- rather than removed, because an empty table reads as "this session
+        may reach nobody" and would silently cut every route.
+        """
+        info = self.mesh_info(mesh, session=session, state=state,
+                              defer_links=True, skip_usage=True)
+        info.pop("member_links", None)
+        me = self.member_for_session(mesh, session) if session else None
+        handle = me.handle if me is not None else ""
+        reach = mesh.neighbours(handle) if handle and handle in mesh.members else []
+        info["member_links"] = [
+            {"a": handle, "b": other, "enabled": True} for other in reach
+        ]
+        strategy = dict(info.get("link_strategy") or {})
+        for table in ("whitelist", "blacklist"):
+            rows = strategy.get(table) or []
+            strategy[table] = [
+                row for row in rows
+                if handle and handle in (row.get("a"), row.get("b"))
+            ]
+        # Only what the lookup reads. The rest of the full answer -- peers,
+        # policy, roles, the counts, the relay badge -- is another 50KB per
+        # mesh (measured on the claunch mesh: 154,376 B with them, 104,000 B
+        # without) that no caller of this view has ever touched.
+        return {
+            key: value for key, value in {
+                "name": info.get("name"),
+                "parent_channel": info.get("parent_channel"),
+                "members": info.get("members") or [],
+                "member_links": info["member_links"],
+                "link_strategy": strategy,
+            }.items() if value is not None
+        }
+
+    def holds_local_session(self, mesh: Mesh, session: str) -> bool:
+        """Whether ``session`` is a member of ``mesh`` hosted by this daemon.
+
+        The predicate ``mesh_pool_info`` needs before it answers for a mesh:
+        a mirror lists members on other machines, and a session name is only
+        unique on one.
+        """
+        if not session:
+            return False
+        return any(
+            member.session == session and self._is_local(mesh, member)
+            for member in mesh.members.values()
+        )
+
     def mesh_info(
         self, mesh: Mesh, *, session: str = "",
         state: str = DEFAULT_MEMBER_STATE,
         defer_links: bool = False,
+        skip_usage: bool = False,
     ) -> dict:
         """One mesh in full. ``state`` selects which members get a record.
 
@@ -10905,6 +11006,11 @@ class MeshManager:
         :meth:`Mesh.member_edge_snapshot` returns instead of the table, for a
         caller that runs the quadratic pair loop off the event loop
         (``api.h_mesh_get``, claunch-1o4bz.1.1). The caller must call it.
+
+        ``skip_usage`` leaves each member's ``pending``/``owed`` as None
+        instead of walking the message log for it (claunch-9ou8p). Those two
+        are the members-times-messages half of the answer, and a caller that
+        only routes a question (``mesh_pool_info``) reads neither.
 
         The roster is the expensive half of this answer, and almost all of it
         is usually hidden: the page's default filter shows running and remote
@@ -10969,7 +11075,9 @@ class MeshManager:
             # debt to the member, 'owed' the member's debt to the mesh. Remote
             # members are counted from their own daemon's activity report.
             rep = mesh.remote_activity.get(handle) or {}
-            if local:
+            if skip_usage:
+                owed = None
+            elif local:
                 owed = len(mesh.owed(handle))
             elif rep.get("owed") is not None:
                 owed = int(rep["owed"])
@@ -11003,7 +11111,9 @@ class MeshManager:
                     # `is_local_member` exists to stop them writing. Same key
                     # `owed_report` already ships, for the same reason.
                     "local": local,
-                    "pending": len(mesh.pending(handle)) if local else None,
+                    "pending": None if skip_usage else (
+                        len(mesh.pending(handle)) if local else None
+                    ),
                     "owed": owed,
                     "reachability": self._reachability(mesh, m),
                     # The lifecycle partition the roster filters by: the same

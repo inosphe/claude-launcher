@@ -95,7 +95,9 @@ LONG_PATH_PREFIX = "\\\\?\\"
 
 #: The mesh role ``reviewer-ensure`` spawns its child reviewer with. A live
 #: child of the checking session holding it as its primary role does not
-#: occupy the worktree (see :func:`occupancy_axis`).
+#: occupy the worktree (see :func:`occupancy_axis`). The daemon applies this
+#: same role in ``?view=reviewers`` (``mesh.MeshManager.mesh_reviewers_info``),
+#: which is why the constant is not compared here any more.
 REVIEWER = "reviewer"
 
 
@@ -322,6 +324,10 @@ def session_axis(client, session: str, here_repo: str):
 #: carries its place and stays in. ``?cwd=`` stays off -- it can miss a
 #: session only a branch inference places (claunch-pxir7.4).
 ROSTER_PATH = "/api/sessions?fields=occupancy&state=current"
+#: The local reviewer sessions, as the daemon's shaped answer (claunch-9ou8p).
+#: The full ``/api/mesh`` carried every member pair and every member's message
+#: counts -- 29,085,565 B, 8.71 s -- for the three fields read here.
+MESH_ROSTER_PATH = "/api/mesh?view=reviewers"
 
 def occupancy_axis(client, session: str, here: str, *, strict_unknown: bool = False):
     """Axis 3 -- is another live session standing in this linked worktree?
@@ -414,16 +420,20 @@ def _reviewer_sessions(client):
     machines, and a session name is only unique on one machine.
     """
     try:
-        doc = client.get("/api/mesh")
+        # The reviewers view (claunch-9ou8p): the same predicate, read from a
+        # roster that carries only this daemon's reviewer sessions (11,738 B
+        # on this fleet) instead of the full answer (29,085,565 B), which
+        # took 8.71 s to build for three fields.
+        doc = client.get(MESH_ROSTER_PATH)
     except daemon_client.DaemonClientError as exc:
         return set(), f"cannot read the mesh roster: {_oneline(exc)}"
     if not isinstance(doc, dict):
         return set(), "the daemon's mesh roster is not an object"
     found = set()
     for info in doc.get("meshes") or []:
-        for member in (info.get("members") or []) if isinstance(info, dict) else []:
-            if isinstance(member, dict) and member.get("local") and member.get("role") == REVIEWER:
-                found.add(str(member.get("session") or ""))
+        for member in (info.get("reviewers") or []) if isinstance(info, dict) else []:
+            if isinstance(member, dict) and member.get("session"):
+                found.add(str(member.get("session")))
     return found, ""
 
 
