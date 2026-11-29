@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Iterator, Mapping, Optional, Sequence
 
-from . import daemon_client
+from . import daemon_client, window_enforce
 from .daemon import paths
 
 SWEEP = "sweep"
@@ -181,12 +181,23 @@ class WindowGrant:
     _verdict: Optional[dict] = field(default=None, repr=False)
 
     def child_env(self, base: Optional[Mapping[str, str]] = None) -> dict[str, str]:
-        """Environment that tells a nested pytest process this grant covers it."""
+        """Environment that tells a nested pytest process this grant covers it.
+
+        The runner guard is applied again here (``window_enforce.apply``): the
+        session's environment carries it, but a caller that replaces
+        ``PYTHONPATH`` -- ``PYTHONPATH=<worktree>/src`` to test a worktree's
+        code is the usual one -- drops the directory holding
+        ``claunch_window_guard`` while ``PYTEST_PLUGINS`` still names it, and
+        the child pytest then ends at plugin import (exit 4) before it
+        collects anything (s7458-d, 2026-11-27). ``apply`` keeps the caller's
+        paths where they are and only adds the guard directory after them.
+        """
         env = dict(os.environ if base is None else base)
         env[WINDOW_GRANT_ENV] = self.grant_id
         env[WINDOW_CLASS_ENV] = self.cls
         env[WINDOW_WORKERS_ENV] = str(self.advisory_n)
         env[WINDOW_REPORT_ENV] = "1"
+        window_enforce.apply(env)
         return env
 
     def install_environment(self) -> None:
@@ -569,6 +580,9 @@ def _start_runner(grant: WindowGrant, argv: Sequence[str],
     done = state / f"{grant.grant_id}.done"
     pid_file = state / f"{grant.grant_id}.pid"
     env = dict(os.environ)
+    # Same repair as ``child_env``: the runner runs the caller's command, so a
+    # ``PYTHONPATH`` the caller replaced would cost its pytest the guard too.
+    window_enforce.apply(env)
     spec = {
         "grant_id": grant.grant_id, "cls": grant.cls, "advisory_n": grant.advisory_n,
         "wait_seconds": grant.wait_seconds, "done": str(done),
