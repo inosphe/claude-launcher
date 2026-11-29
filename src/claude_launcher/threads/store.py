@@ -1714,8 +1714,9 @@ class ThreadStore:
         names the message (``id``, ``seq``) so the pane can scroll to it, and
         carries only the gate's identifying fields: the gate's live state is
         annotated on a thread read, not here -- this list rides the pane's
-        poll, and a run status read per scope every three seconds is not what
-        the list is worth."""
+        poll, and what the list is worth does not extend to drawing each
+        card's state. (The status read the exclusion does need is now reused
+        across polls when the run's files are unchanged, claunch-52tf7.)"""
         rows = db.execute(
             "SELECT m.seq, m.mid, m.thread, m.body, m.data, m.at,"
             " t.title AS title, t.status AS tstatus"
