@@ -14828,11 +14828,15 @@ async def _sessions_list(request: web.Request) -> web.Response:
     def assemble() -> tuple:
         # One ``for-each-ref`` per repository for the whole list, not one per
         # row: the refs are read once here and shared by every row's chips
-        # (session_commits.begin_poll, claunch-4n9mr).
+        # (session_commits.begin_poll, claunch-4n9mr). The checkout list is
+        # held for the build the same way (work_checkout.begin_poll,
+        # claunch-gfm8r): a build outlasts that cache's 5 s TTL.
         session_commits.begin_poll()
+        work_checkout.begin_poll()
         try:
             return _assemble()
         finally:
+            work_checkout.end_poll()
             session_commits.end_poll()
 
     def _assemble() -> tuple:

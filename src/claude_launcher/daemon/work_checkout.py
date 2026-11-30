@@ -35,6 +35,7 @@ before this module existed.
 from __future__ import annotations
 
 import os
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Tuple
@@ -154,34 +155,72 @@ def _checkouts(home: str, *, include_main: bool = False) -> List[Tuple[str, Opti
     asks once per row of a session list, and several of those sessions can be
     in checkouts of one repository. Caching a slice keyed by the repository
     would hand the second session the first one's exclusions.
+
+    Inside a build (:func:`begin_poll` .. :func:`end_poll`) the list is read
+    once for the whole build and the TTL is ignored (claunch-gfm8r): a build
+    takes longer than the TTL, so the TTL expired mid-build and the same
+    repository was listed again for a later row. The cost of the longer life
+    is that a checkout cut while the build runs is not in it -- the same lag
+    the TTL already gave, judged by the next build either way.
     """
     mine = _repo(home)
     if mine is None:
         return []
     now = time.monotonic()
-    hit = _checkout_cache.get(mine)
-    if hit is None or now - hit[1] >= CHECKOUTS_TTL:
-        done = _git(home, "worktree", "list", "--porcelain")
-        out: List[Tuple[str, Optional[str]]] = []
-        if done is not None and done.returncode == 0:
-            path, branch = "", None
-            for line in (done.stdout or "").splitlines() + [""]:
-                if not line.strip():
-                    if path:
-                        out.append((path, branch))
-                    path, branch = "", None
-                    continue
-                key, _, value = line.partition(" ")
-                if key == "worktree":
-                    path = value.strip()
-                elif key == "branch":
-                    # refs/heads/<name> -> <name>
-                    branch = value.strip().removeprefix("refs/heads/") or None
-        hit = (out, now)
-        _checkout_cache[mine] = hit
+    scope = getattr(_poll, "checkouts", None)
+    if scope is not None:
+        # One read for the whole build, TTL not consulted: the build lasts
+        # longer than the TTL, so the TTL could only make the same repository
+        # be listed again for a later row of the same build.
+        hit = scope.get(mine)
+        if hit is None:
+            hit = (_read_checkouts(home), now)
+            scope[mine] = hit
+    else:
+        hit = _checkout_cache.get(mine)
+        if hit is None or now - hit[1] >= CHECKOUTS_TTL:
+            hit = (_read_checkouts(home), now)
+            _checkout_cache[mine] = hit
     if include_main:
         return list(hit[0])
     return [(p, b) for p, b in hit[0] if _norm(p) != _norm(home)]
+
+
+def _read_checkouts(home: str) -> List[Tuple[str, Optional[str]]]:
+    """``git worktree list --porcelain`` as ``(path, branch)``, main first."""
+    done = _git(home, "worktree", "list", "--porcelain")
+    out: List[Tuple[str, Optional[str]]] = []
+    if done is not None and done.returncode == 0:
+        path, branch = "", None
+        for line in (done.stdout or "").splitlines() + [""]:
+            if not line.strip():
+                if path:
+                    out.append((path, branch))
+                path, branch = "", None
+                continue
+            key, _, value = line.partition(" ")
+            if key == "worktree":
+                path = value.strip()
+            elif key == "branch":
+                # refs/heads/<name> -> <name>
+                branch = value.strip().removeprefix("refs/heads/") or None
+    return out
+
+
+#: One list build's checkout reads (claunch-gfm8r): repository common dir ->
+#: (checkouts, when), held from :func:`begin_poll` to :func:`end_poll` so a
+#: build longer than :data:`CHECKOUTS_TTL` still reads each repository once.
+_poll = threading.local()
+
+
+def begin_poll() -> None:
+    """Open a list build's scope (called where the build assembles its rows)."""
+    _poll.checkouts = {}
+
+
+def end_poll() -> None:
+    """Close it; the TTL cache is the answer again."""
+    _poll.checkouts = None
 
 
 def _own_branch(branch: Optional[str], session: str,
@@ -251,9 +290,11 @@ def by_branch(home: str, session: str) -> Optional[str]:
     An inference, and it is only used where the transcript had no answer:
     a recorded ``cd`` is what the session stood in, this is a read of what it
     cut. Several candidates are possible (a session's earlier rounds leave
-    their checkouts behind); the one whose HEAD is newest is the round being
-    worked, which is the one a landing request is about. Ties keep
-    ``worktree list`` order, which is the order the checkouts were made in.
+    their checkouts behind); the one whose branch was committed to last is the
+    round being worked, which is the one a landing request is about. The
+    times come from one ``for-each-ref`` over the session's branch names, and
+    a checkout's branch tip is its HEAD. Ties keep ``worktree list`` order,
+    which is the order the checkouts were made in.
     """
     if not home or not session:
         return None
@@ -282,23 +323,55 @@ def by_branch(home: str, session: str) -> Optional[str]:
     main_checkout = listed[0][0]
     if _norm(home) == _norm(main_checkout):
         return None
+    candidates = [(path, branch) for path, branch in _checkouts(home)
+                  if _own_branch(branch, session, names)]
+    if not candidates:
+        return None
+    # One read for every candidate's commit time (claunch-gfm8r): the call
+    # this used to make per candidate -- ``head`` then ``log -1`` -- is two
+    # child processes each, and a populated machine has enough round
+    # checkouts that the read is most of ``by_branch``'s cost.
+    stamps = _branch_stamps(home, session)
+    if stamps is None:
+        return None
     best: Optional[Tuple[float, str]] = None
-    for path, branch in _checkouts(home):
-        if not _own_branch(branch, session, names):
-            continue
+    for path, branch in candidates:
         if _repo(path) != mine:
             continue
-        head = cflow_landing.head(path)
-        if not head:
+        stamp = stamps.get(branch)
+        if stamp is None:
+            # The branch list did not carry it, so its tip is not readable
+            # here -- the same answer ``head`` gave when it came back empty.
             continue
-        when = _git(path, "log", "-1", "--format=%ct", head)
-        try:
-            stamp = float((when.stdout or "").strip()) if when is not None and when.returncode == 0 else 0.0
-        except ValueError:
-            stamp = 0.0
         if best is None or stamp >= best[0]:
             best = (stamp, path)
     return os.path.abspath(best[1]) if best else None
+
+
+def _branch_stamps(home: str, session: str) -> Optional[Dict[str, float]]:
+    """Round branch -> committer time, in one git call, or None.
+
+    ``refs/heads/<session>`` and ``refs/heads/<session>-*`` are the two shapes
+    :func:`_own_branch` accepts, so the glob asks for both and the filter
+    still runs over the result: a prefix match is not ownership (``s2`` vs
+    ``s2-r``), and ``session`` itself is a name a round branch can have.
+    """
+    done = _git(home, "for-each-ref",
+                "--format=%(refname:short) %(committerdate:unix)",
+                "refs/heads/" + session, "refs/heads/" + session + "-*")
+    if done is None or done.returncode != 0:
+        return None
+    out: Dict[str, float] = {}
+    for line in (done.stdout or "").splitlines():
+        name, _, when = line.rpartition(" ")
+        name = name.strip()
+        if not name:
+            continue
+        try:
+            out[name] = float(when)
+        except ValueError:
+            out[name] = 0.0
+    return out
 
 
 def current_repository(run_cwd: Any) -> Optional[str]:
