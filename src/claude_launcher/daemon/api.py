@@ -9532,7 +9532,19 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     classification. A session's slots outside its own directory (the
     clock's ``slot_pairs``) ride on that session's page. ``limit`` and
     ``cursor`` without ``include=all`` are 400: the default answer is not
-    paged."""
+    paged.
+
+    ``?names=a,b,c`` answers exactly the named sessions, ended ones included
+    as with ``include=all`` (claunch-5nndb): a screen asks for the sessions
+    it draws -- the megathread picker's rows in its scrolled list, the hive
+    chips in the canvas viewport -- rather than walking every page. At most
+    :data:`RAIL_NAMES_MAX` names (more is 400, as is an empty list); each is
+    looked up in the registry by name, so only those sessions are classified
+    and only their runs (and their outer slots) are read. A name the
+    registry does not hold, or whose session drives no v2 run, has no row.
+    Rows come in the order the names were given. ``names`` with ``session``,
+    ``limit`` or ``cursor`` is 400; ``include=all`` beside it changes
+    nothing."""
     manager: SessionManager = request.app["manager"]
     gates: Optional[gate_registry.GateRegistry] = request.app.get("gates")
     include = request.query.get("include", "")
@@ -9540,14 +9552,35 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
         return json_error(400, f"include must be 'all', not {include!r}")
     everything = include == "all"
     only = request.query.get("session") or None
+    named: Optional[List[str]] = None
+    if "names" in request.query:
+        if only is not None or "limit" in request.query or "cursor" in request.query:
+            return json_error(400, "names cannot be combined with session, limit or cursor")
+        try:
+            named = _rail_names(request.query.get("names", ""))
+        except ValueError as exc:
+            return json_error(400, str(exc))
     if not everything and ("limit" in request.query or "cursor" in request.query):
         return json_error(400, "limit and cursor page the include=all answer only")
-    sessions = manager.list()
-    if only is not None:
-        sessions = [s for s in sessions if s.sdef.name == only]
     next_cursor = None
     page_names: Optional[set] = None
-    if everything:
+    if named is not None:
+        # The named sessions only, by registry lookup: no walk of the fleet.
+        sessions = []
+        for want in named:
+            try:
+                sessions.append(manager.get(want))
+            except ManagerError:
+                continue
+        page_names = {s.sdef.name for s in sessions}
+        everything = True  # an ended session that was asked for is answered
+        paged = False
+    else:
+        sessions = manager.list()
+        paged = everything
+    if only is not None:
+        sessions = [s for s in sessions if s.sdef.name == only]
+    if paged:
         try:
             sessions, next_cursor = _rail_page(sessions, request.query.get("limit"),
                                                request.query.get("cursor"))
@@ -9623,7 +9656,7 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
             if landing["owner_state"] != "running":
                 landing["expected_start"] = None
     body = {"rows": _operator_rail_fields(request.app, rows), "now": time.time()}
-    if everything:
+    if paged:
         body["next_cursor"] = next_cursor
     if fleet_partial(request.app):
         # Only the sessions this boot has loaded so far are listed; the page
@@ -9635,6 +9668,28 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
 #: Sessions per page of ``/api/cflow2/rail?include=all`` (claunch-1e560).
 RAIL_PAGE_DEFAULT = 200
 RAIL_PAGE_MAX = 500
+
+
+#: Most sessions one ``/api/cflow2/rail?names=`` request may name (claunch-5nndb).
+RAIL_NAMES_MAX = 100
+
+
+def _rail_names(raw: str) -> List[str]:
+    """The session names of a ``names=a,b,c`` query, in the given order and
+    once each. ValueError when none is named or more than
+    :data:`RAIL_NAMES_MAX` are."""
+    out: List[str] = []
+    seen: Set[str] = set()
+    for part in str(raw or "").split(","):
+        name = part.strip()
+        if name and name not in seen:
+            seen.add(name)
+            out.append(name)
+    if not out:
+        raise ValueError("names must name at least one session")
+    if len(out) > RAIL_NAMES_MAX:
+        raise ValueError(f"names may name at most {RAIL_NAMES_MAX} sessions, not {len(out)}")
+    return out
 
 
 def _rail_cursor(session) -> str:

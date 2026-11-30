@@ -692,15 +692,20 @@ globalThis.HivePage = (() => {
   let queuesError = "";
   let queuesBusy = false;
   let archivedRecords = [];
-  // The archived sessions' v2 rail rows, read after the records: the poll's
-  // rail answer leaves an ended session with nothing open out
-  // (claunch-1e560), so the shared cache has no line for them.
+  // The v2 rail rows of ended sessions (killed, failed, archived) whose
+  // chips are in view, keyed by session (claunch-5nndb): the poll's rail
+  // answer leaves an ended session with nothing open out (claunch-1e560),
+  // so the shared cache has no line for them. loadVisibleRuns fills it.
   let archivedRuns = {};
-  // The include=all answer comes a page at a time (claunch-1e560); the view
-  // has no paging of its own, so the pages are read one after another this
-  // far apart, each one redrawing the cards it fills in.
-  const RAIL_PAGE_GAP_MS = 300;
   let archivedBusy = false;
+  // Names asked for since the page opened, answered or not: none is asked
+  // twice. RUNS_BATCH is the daemon's RAIL_NAMES_MAX.
+  const RUNS_BATCH = 100;
+  const RUNS_MARGIN_PX = 200;
+  const RUNS_DELAY_MS = 250;
+  let runsAsked = new Set();
+  let runsBusy = false;
+  let runsTimer = null;
   const categoryTrees = new Map();  // workspace -> /api/category payload
   let categories = new Map();       // readCategories(categoryTrees)
   let categoriesBusy = false;
@@ -762,7 +767,7 @@ globalThis.HivePage = (() => {
 
   function appCflowOf(name) {
     const v2 = (typeof cflow2RailCache !== "undefined" ? (cflow2RailCache || {})[name] : null)
-      || (state.archived ? archivedRuns[name] : null) || null;
+      || archivedRuns[name] || null;
     if (v2 && typeof cflow2RailMarkState === "function") {
       return { state: cflow2RailMarkState(v2),
                label: `${v2.workflow || "cflow2"} · ${cflow2RailLabel(v2)}`, ...cflowFacts(v2, null) };
@@ -825,25 +830,70 @@ globalThis.HivePage = (() => {
       const resp = await api("/api/sessions?view=rail&state=archived");
       const data = await resp.json().catch(() => ({}));
       if (resp.ok) archivedRecords = data.sessions || [];
-      render();
-      // Every page of the run lines; the walk stops when the reader turns
-      // the archived view off or a page fails (a cursor whose session was
-      // removed meanwhile) -- the cards it did not reach show no run.
-      let path = "/api/cflow2/rail?include=all";
-      while (path && state.archived) {
-        const runs = await api(path);
-        const rail = await runs.json().catch(() => ({}));
-        if (!runs.ok) break;
-        Object.assign(archivedRuns, rail.rows || {});
-        render();
-        path = rail.next_cursor
-          ? `/api/cflow2/rail?include=all&cursor=${encodeURIComponent(rail.next_cursor)}`
-          : null;
-        if (path) await new Promise((resolve) => setTimeout(resolve, RAIL_PAGE_GAP_MS));
-      }
     } catch { /* keep what we had */ }
     finally { archivedBusy = false; }
+    // The chips it draws ask for their run lines once they are in view.
     render();
+  }
+
+  /* The run lines of the ended sessions whose chips are in view
+     (claunch-5nndb). The canvas draws every kept record, but only the
+     chips inside the port (and RUNS_MARGIN_PX around it) are seen; a chip
+     in a closed deck is not in the stage at all. The session chips in view
+     whose record has ended and whose name was not asked for yet are asked
+     in one `/api/cflow2/rail?names=` request of at most RUNS_BATCH names;
+     a pan, a zoom or a redraw asks for what came into view. A live
+     session's line comes with the dashboard's own rail poll and is never
+     asked here. Before this, turning the archived view on walked the
+     `include=all` answer page by page over every session (claunch-1e560). */
+  function chipsInView(chips, port, margin) {
+    const lo = { x: port.left - margin, y: port.top - margin,
+                 X: port.right + margin, Y: port.bottom + margin };
+    const out = [];
+    for (const c of chips) {
+      const r = c.rect;
+      if (r.right >= lo.x && r.left <= lo.X && r.bottom >= lo.y && r.top <= lo.Y) out.push(c.name);
+    }
+    return out;
+  }
+
+  function scheduleRuns() {
+    if (runsTimer || typeof setTimeout !== "function") return;
+    runsTimer = setTimeout(() => { runsTimer = null; loadVisibleRuns(); }, RUNS_DELAY_MS);
+  }
+
+  function runsWanted() {
+    if (!shell || !shell.port || !timer) return [];
+    const ended = new Map();
+    for (const s of liveSessions()) {
+      const c = category(s);
+      if (c === "killed" || c === "failed" || c === "archived") ended.set(s.name, true);
+    }
+    const chips = [];
+    for (const el of shell.stage.querySelectorAll('.hive-chip[data-kind="session"]')) {
+      const name = el.dataset.id;
+      if (!ended.has(name) || runsAsked.has(name)) continue;
+      chips.push({ name, rect: el.getBoundingClientRect() });
+    }
+    const seen = new Set();
+    return chipsInView(chips, shell.port.getBoundingClientRect(), RUNS_MARGIN_PX)
+      .filter((n) => !seen.has(n) && seen.add(n)).slice(0, RUNS_BATCH);
+  }
+
+  async function loadVisibleRuns() {
+    if (runsBusy || typeof api !== "function") return;
+    const names = runsWanted();
+    if (!names.length) return;
+    for (const name of names) runsAsked.add(name);
+    runsBusy = true;
+    try {
+      const resp = await api(`/api/cflow2/rail?names=${encodeURIComponent(names.join(","))}`);
+      const rail = await resp.json().catch(() => ({}));
+      if (resp.ok) Object.assign(archivedRuns, rail.rows || {});
+    } catch { /* those chips keep no run line */ }
+    finally { runsBusy = false; }
+    render();
+    scheduleRuns();  // what is still unasked in view
   }
 
   /* -- chips -------------------------------------------------------- */
@@ -1283,6 +1333,7 @@ globalThis.HivePage = (() => {
     shell.port.classList.toggle("z-far", k < 0.45);
     shell.port.classList.toggle("z-mid", k >= 0.45 && k < 0.75);
     shell.zoomLabel.textContent = `${Math.round(k * 100)}%`;
+    scheduleRuns();  // a pan, zoom or fit brings other chips into view
   }
 
   function zoomAt(factor, cx, cy) {
@@ -1795,6 +1846,7 @@ globalThis.HivePage = (() => {
     markRelations(model);
     renderDetail(model);
     placeBrief();
+    scheduleRuns();
   }
 
   function open() {
@@ -1820,5 +1872,6 @@ globalThis.HivePage = (() => {
   return { open, stop, render, fit, category, stateOf, keep, isMinor, roleOf,
            issueParentId, nestIssues, readQueues, readCategories, boardWorkspaces, buildModel, tally,
            relationKinds, issueRows, RELS, briefingOf, cflowFacts, taskPreview,
-           arrangeSiblings, ENDED_WINDOWS, STATES, get model() { return lastModel; } };
+           arrangeSiblings, ENDED_WINDOWS, STATES, chipsInView, RUNS_BATCH,
+           get model() { return lastModel; } };
 })();

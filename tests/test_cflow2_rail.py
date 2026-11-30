@@ -20,7 +20,7 @@ import pytest
 from claude_launcher.cflow2 import executors, layers, runtime
 from claude_launcher.cflow2 import store as cflow2_store
 from claude_launcher.daemon import api as api_mod, cflow2_approve, cflow2_web, gate_registry
-from claude_launcher.daemon.manager import SessionManager
+from claude_launcher.daemon.manager import ManagerError, SessionManager
 
 PICK = """\
 cflow: 2
@@ -1271,6 +1271,104 @@ def test_the_include_all_answer_is_paged_by_a_cursor(proj, monkeypatch):
     assert list(whole["rows"]) == ["p0", "p2", "p3", "p4", "late"]
     assert whole["next_cursor"] is None
     assert "next_cursor" not in default
+
+
+def test_the_names_selector_reads_only_the_named_sessions(proj, monkeypatch):
+    """claunch-5nndb: ``?names=a,b`` answers the named sessions -- an ended
+    one too, as ``include=all`` would -- in the order given, looks each up
+    by name instead of walking the fleet, and reads only their runs (and
+    their outer slots). An unknown name has no row. An empty list, more
+    than ``RAIL_NAMES_MAX`` names, or ``names`` beside ``session``,
+    ``limit`` or ``cursor`` is 400."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    cwd = str(proj)
+    other = proj.parent / "other"
+    other.mkdir()
+    names = [f"p{i}" for i in range(5)]
+    chart = layers.load("pick", cwd)
+    for name in names:
+        runtime.start(chart, cwd=cwd, scope=name, caps={})
+    runtime.start(chart, cwd=str(other), scope="p3", caps={})
+
+    def record(name, stamp, exited=False):
+        return SimpleNamespace(sdef=SimpleNamespace(name=name, cwd=cwd), exited=exited,
+                               status=lambda: "idle",
+                               created_at=f"2026-11-30T00:00:{stamp:02d}+00:00")
+
+    sessions = [record("p0", 1), record("p1", 2), record("p2", 3, exited=True),
+                record("p3", 4), record("p4", 5)]
+    by_name = {s.sdef.name: s for s in sessions}
+
+    class StubClock:
+        def slot_pairs(self, names):
+            return [("p3", str(other)), ("p0", str(other))]
+
+    read = []
+    real = cflow2_web._rail_stamp
+    monkeypatch.setattr(cflow2_web, "_rail_stamp",
+                        lambda c, s: read.append(s) or real(c, s))
+    auth = {"Authorization": "Bearer sekrit"}
+    walked = []
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=50, restore_default=True)
+
+        def listing(*a, **k):
+            # Only the handler's own walk counts: background tasks list too.
+            if sys._getframe(1).f_code.co_name == "h_cflow2_rail":
+                walked.append(True)
+            return list(sessions)
+
+        def get(name):
+            if name not in by_name:
+                raise ManagerError(f"no session named {name!r}")
+            return by_name[name]
+
+        monkeypatch.setattr(mgr, "list", listing)
+        monkeypatch.setattr(mgr, "get", get)
+        app = api_mod.build_app(mgr, "sekrit", started_at=time.monotonic())
+        app["cflow2_clock"] = StubClock()
+        client = TestClient(TestServer(app))
+        await client.start_server()
+
+        async def fetch(path):
+            resp = await client.get(path, headers=auth)
+            return resp.status, await resp.json()
+
+        try:
+            read.clear()
+            walked.clear()
+            status, body = await fetch("/api/cflow2/rail?names=p3,nobody,p2,p3")
+            assert status == 200, body
+            got = (body, sorted(set(read)), bool(walked))
+            read.clear()
+            also = (await fetch("/api/cflow2/rail?include=all&names=p1"))[1]
+            also_read = sorted(set(read))
+            many = ",".join(f"n{i}" for i in range(api_mod.RAIL_NAMES_MAX + 1))
+            bad = {}
+            for path in ("/api/cflow2/rail?names=",
+                         "/api/cflow2/rail?names=,%20,",
+                         f"/api/cflow2/rail?names={many}",
+                         "/api/cflow2/rail?names=p1&session=p1",
+                         "/api/cflow2/rail?names=p1&limit=2",
+                         "/api/cflow2/rail?include=all&names=p1&cursor=x"):
+                bad[path] = (await fetch(path))[0]
+            return got, also, also_read, bad
+        finally:
+            await client.close()
+
+    (body, reads, did_walk), also, also_read, bad = asyncio.run(run())
+    assert list(body["rows"]) == ["p3", "p2"]
+    assert body["rows"]["p2"]["session_status"] == "exited"
+    assert [s["cwd"] for s in body["rows"]["p3"]["slots"]] == [cwd, str(other)]
+    assert "next_cursor" not in body
+    # Only p3 (both slots) and p2 were read; p0's outer slot was not.
+    assert reads == ["p2", "p3"]
+    assert not did_walk
+    assert list(also["rows"]) == ["p1"] and also_read == ["p1"]
+    assert "next_cursor" not in also
+    assert set(bad.values()) == {400}, bad
 
 
 def _live(name, cwd, exited=False):
