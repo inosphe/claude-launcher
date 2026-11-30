@@ -1169,9 +1169,10 @@ def test_the_include_all_answer_is_paged_by_a_cursor(proj, monkeypatch):
     """claunch-1e560: ``?include=all`` answers a page of ``limit`` sessions
     in creation order, with ``next_cursor`` naming the page's last session.
     A walk returns every session's row once, in order, while sessions are
-    made and ended between pages; a page reads only its own sessions (and
-    their outer slots); a bad ``limit`` or ``cursor`` is 400, as is paging
-    the default answer."""
+    made, ended and removed between pages -- the cursor's own session
+    included: the next page resumes by the cursor's key; a page reads only
+    its own sessions (and their outer slots); a bad ``limit`` or a cursor
+    that does not decode is 400, as is paging the default answer."""
     from aiohttp.test_utils import TestClient, TestServer
 
     cwd = str(proj)
@@ -1189,9 +1190,11 @@ def test_the_include_all_answer_is_paged_by_a_cursor(proj, monkeypatch):
                                status=lambda: "idle",
                                created_at=f"2026-11-30T00:00:{stamp:02d}+00:00")
 
-    # p2 and p3 share a stamp: the registry's own order settles the tie.
-    sessions = [record("p0", 1), record("p1", 2), record("p2", 3), record("p3", 3),
+    # p2 and p1 share a stamp and are registered in that order; a page takes
+    # a run of equal stamps in name order, and page 1 ends inside it.
+    sessions = [record("p0", 1), record("p2", 2), record("p1", 2), record("p3", 3),
                 record("p4", 4)]
+    by_name = {s.sdef.name: s for s in sessions}
 
     class StubClock:
         def slot_pairs(self, names):
@@ -1230,10 +1233,12 @@ def test_the_include_all_answer_is_paged_by_a_cursor(proj, monkeypatch):
                 cursor = body["next_cursor"]
                 if len(pages) == 1:
                     # Between pages: a session is made, one on the next page
-                    # ends, and one already walked past ends.
+                    # ends, one already walked past ends, and the cursor's
+                    # own session is removed.
                     sessions.append(record("late", 9))
-                    sessions[2].exited = True
-                    sessions[0].exited = True
+                    by_name["p2"].exited = True
+                    by_name["p0"].exited = True
+                    sessions.remove(by_name["p1"])
                 if cursor is None:
                     break
             bad = {}
@@ -1242,21 +1247,17 @@ def test_the_include_all_answer_is_paged_by_a_cursor(proj, monkeypatch):
                          "/api/cflow2/rail?include=all&limit=501",
                          "/api/cflow2/rail?include=all&cursor=bm90IGEgY3Vyc29y",
                          "/api/cflow2/rail?include=all&cursor=%%%",
+                         "/api/cflow2/rail?include=all&cursor=WyJhIl0",
                          "/api/cflow2/rail?limit=2",
                          "/api/cflow2/rail?cursor=x"):
                 bad[path] = (await get(path))[0]
-            # A cursor whose session was removed meanwhile.
-            first = (await get("/api/cflow2/rail?include=all&limit=1"))[1]
-            del sessions[0]
-            gone = (await get("/api/cflow2/rail?include=all&limit=1&cursor="
-                              + first["next_cursor"]))[0]
             whole = (await get("/api/cflow2/rail?include=all"))[1]
             default = (await get("/api/cflow2/rail"))[1]
-            return pages, reads, bad, gone, whole, default
+            return pages, reads, bad, whole, default
         finally:
             await client.close()
 
-    pages, reads, bad, gone, whole, default = asyncio.run(run())
+    pages, reads, bad, whole, default = asyncio.run(run())
     walked = [name for page in pages for name in page["rows"]]
     assert walked == ["p0", "p1", "p2", "p3", "p4", "late"]
     assert len(pages) == 3 and pages[-1]["next_cursor"] is None
@@ -1265,10 +1266,9 @@ def test_the_include_all_answer_is_paged_by_a_cursor(proj, monkeypatch):
     assert [s["cwd"] for s in pages[0]["rows"]["p1"]["slots"]] == [cwd, str(other)]
     assert pages[1]["rows"]["p2"]["session_status"] == "exited"
     assert set(bad.values()) == {400}, bad
-    assert gone == 400
     # The default page size covers this fleet in one page; the default
     # answer is not paged and carries no cursor.
-    assert list(whole["rows"]) == ["p1", "p2", "p3", "p4", "late"]
+    assert list(whole["rows"]) == ["p0", "p2", "p3", "p4", "late"]
     assert whole["next_cursor"] is None
     assert "next_cursor" not in default
 

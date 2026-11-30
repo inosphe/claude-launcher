@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import bisect
 import concurrent.futures
 import contextlib
 import functools
@@ -9519,12 +9520,14 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     sessions with a v2 run make a row, so a page may hold fewer rows than
     ``limit``, or none. ``next_cursor`` names the page's last session
     (creation stamp and name, opaque to the page) and is null on the last
-    page; ``?cursor=`` resumes right after that session. A session made
-    later is stamped no older than the newest one (``_fresh_created_at``),
-    so it lands after every cursor and a walk neither repeats nor skips a
-    session that existed when it began; one that ended meanwhile keeps its
-    place. A cursor whose session is no longer registered (removed, or a
-    cursor from elsewhere) is 400 rather than a silent first page. Sessions
+    page; ``?cursor=`` resumes at the first session whose ``(created_at,
+    name)`` sorts after it (equal stamps are taken in name order,
+    ``_rail_page``), so a walk goes on when that session was removed
+    meanwhile. A session made later is stamped no older than the newest one
+    (``_fresh_created_at``), so it lands after every cursor and a walk
+    neither repeats nor skips a session that existed when it began; one
+    that ended meanwhile keeps its place. A cursor that does not decode is
+    400 rather than a silent first page. Sessions
     before the cursor and after the page cost no read and no
     classification. A session's slots outside its own directory (the
     clock's ``slot_pairs``) ride on that session's page. ``limit`` and
@@ -9641,14 +9644,27 @@ def _rail_cursor(session) -> str:
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
+def _rail_created(session) -> str:
+    """``session``'s creation stamp as the manager orders by it."""
+    return str(getattr(session, "created_at", None) or "")
+
+
 def _rail_page(sessions: List[Any], limit: Optional[str],
                cursor: Optional[str]) -> Tuple[List[Any], Optional[str]]:
     """One page of creation-ordered ``sessions`` for the rail's
-    ``include=all`` answer (claunch-1e560): the ``limit`` sessions after the
-    one ``cursor`` names, and the cursor of the page's last session (None
-    when nothing follows). ValueError, with the reason, for a bad ``limit``
-    or a cursor that names no registered session. Finding the cursor is a
-    scan of names: nothing before it is read."""
+    ``include=all`` answer (claunch-1e560): the ``limit`` sessions whose
+    ``(created_at, name)`` sorts after the cursor's pair, and the cursor of
+    the page's last session (None when nothing follows). ValueError, with
+    the reason, for a bad ``limit`` or a cursor that does not decode.
+
+    Resuming by the key rather than by finding the cursor's session keeps a
+    walk going when that session was removed between pages. The manager
+    orders by ``created_at`` alone and leaves ties in registry insertion
+    order (``_by_creation``), which a cursor cannot carry; so a page takes
+    each run of equal stamps it touches in name order -- only those runs are
+    sorted, never the registry -- and the key is then a total order the
+    pages follow. The start is a bisection over the stamps: nothing before
+    it is read."""
     if limit is None or limit == "":
         size = RAIL_PAGE_DEFAULT
     else:
@@ -9658,7 +9674,8 @@ def _rail_page(sessions: List[Any], limit: Optional[str],
             raise ValueError(f"limit must be an integer, not {limit!r}") from None
         if not 1 <= size <= RAIL_PAGE_MAX:
             raise ValueError(f"limit must be 1..{RAIL_PAGE_MAX}, not {size}")
-    start = 0
+    after: Optional[Tuple[str, str]] = None
+    i = 0
     if cursor:
         try:
             pad = "=" * (-len(cursor) % 4)
@@ -9667,15 +9684,24 @@ def _rail_page(sessions: List[Any], limit: Optional[str],
                 raise ValueError
         except (ValueError, TypeError, binascii.Error):
             raise ValueError("cursor is not one this endpoint gave") from None
-        for i, session in enumerate(sessions):
-            if (session.sdef.name == name
-                    and str(getattr(session, "created_at", None) or "") == stamp):
-                start = i + 1
-                break
-        else:
-            raise ValueError("cursor's session is gone; start the walk again")
-    page = sessions[start:start + size]
-    more = start + size < len(sessions)
+        after = (stamp, name)
+        i = bisect.bisect_left(sessions, stamp, key=_rail_created)
+    page: List[Any] = []
+    n = len(sessions)
+    more = False
+    while i < n and len(page) < size:
+        stamp = _rail_created(sessions[i])
+        j = bisect.bisect_right(sessions, stamp, lo=i, key=_rail_created)
+        group = sorted(sessions[i:j], key=lambda s: s.sdef.name)
+        if after is not None and stamp == after[0]:
+            group = [s for s in group if s.sdef.name > after[1]]
+        take = group[:size - len(page)]
+        page.extend(take)
+        i = j
+        if len(take) < len(group):
+            more = True
+            break
+    more = more or i < n
     return page, (_rail_cursor(page[-1]) if more and page else None)
 
 
