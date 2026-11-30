@@ -51,8 +51,11 @@ PHASES = (
     ("checkpoint-repair", "integrating"),
     ("checkpoint-check", "integrating"),
     ("integrate", "integrating"),
+    ("integrate-direct", "integrating"),
     ("admission", "integrating"),
+    ("admission-direct", "integrating"),
     ("integrate-preflight", "integrating"),
+    ("integrate-preflight-direct", "integrating"),
     ("ahead-push", "integrating"),
     ("ahead-approval", "integrating"),
     ("ahead-check", "integrating"),
@@ -85,6 +88,20 @@ def is_merger(roles: Iterable[str]) -> bool:
     return any(str(r) in MERGE_ROLES for r in roles or ())
 
 
+#: The ``improv-leader-v2`` input that turns the pre-landing merge train on or
+#: off for that leader run (claunch-q3fvj). The user named it
+#: ``use-preview-test``; an input name takes no ``-`` (cflow2/inputs.NAME_RE).
+PREVIEW_TEST_INPUT = "use_preview_test"
+
+
+def preview_test_on(state: Dict[str, Any]) -> bool:
+    """Whether the run measures its landing rows in the merge train before it
+    merges them. Only an explicit ``false`` turns it off: a run started before
+    the input existed holds no value and keeps the train it was started with."""
+    inputs = (state.get("data") or {}).get("inputs") or {}
+    return inputs.get(PREVIEW_TEST_INPUT) is not False
+
+
 # --- the leader's run ---------------------------------------------------
 
 def run_view(state: Dict[str, Any], label_of: Callable[[str], str]) -> Dict[str, Any]:
@@ -114,6 +131,7 @@ def run_view(state: Dict[str, Any], label_of: Callable[[str], str]) -> Dict[str,
         "phase": phase_of(state.get("status"), labels),
         "windows": windows,
         "landing": [dict(item) for item in landing if isinstance(item, dict)],
+        "preview_test": preview_test_on(state),
     }
 
 

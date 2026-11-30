@@ -5787,6 +5787,41 @@ remote_sync: {type: enum, choices: [off, pr, all], default: pr, set_by: [user]}
 - 이후 절차(관리 대상 정책 우선, PR 머지, 머지 SHA당 한 행,
   `delayed-sweep enqueue`, `checkpoint-check`)는 종전과 같다.
 
+### 트레인 측정의 스위치: `use_preview_test` (claunch-q3fvj)
+
+위 절은 리더 런의 입력 `use_preview_test`가 true(기본값)일 때의 동작이다. 이 입력은
+`set_by: [user]`인 `bool`이라 사람이 런 도중에 바꾼다: 리더 런 페이지 inputs 블록의
+「착지 전 트레인 측정(preview test)」 체크박스, 또는 사용자 셸의
+`claunch cflow2 input use_preview_test false --user -t <리더 세션>`. 사용자가 정한 이름은
+`use-preview-test`이고, 입력 이름 규칙(`[A-Za-z_][A-Za-z0-9_]*`)이 `-`를 받지 않아
+밑줄로 쓴다. 리더 런 단위 값이라 저장소마다(리더마다) 다르게 둔다.
+
+- **리더.** 통합 창이 열릴 때 body의 `preview-gate` cond가 값을 한 번 읽는다.
+  false이면 그 창은 `integrate-preflight-direct` → sync 재확인 → `integrate-direct`로
+  간다. 착지 조건은 후보마다 셋이다: 머지 충돌 검사(`git merge-tree --write-tree
+  master <tip>`), 워커의 표적 테스트 영수증(`LANDING REQUEST @ <tip>` 증거 묶음의
+  수치), 동료 리뷰(`claunch gate review-marker`). 리더는 재측정하지 않고 접두 연속
+  규칙과 트레인 `base`·`tree` 대조도 없다. 두 브랜치를 합쳤을 때만 깨지는 경우는
+  착지 후 지연 스윕과 `handle-regression`이 맡는다. 심사·재확인·머지가 cond의 한
+  갈래에 들어 있으므로 창 도중에 값을 바꾸면 다음 창부터 적용된다. 조건부 규칙
+  `preview-test-off`가 그동안 `intake`와 `reflect`에 붙어 reflect의 선행 심사가 트레인을
+  읽지 않게 한다. true의 프롬프트는 이 입력 전과 같은 글자다(두 경로가 같은
+  fragment를 쓴다).
+- **데몬.** `MergeTrainClock`(`daemon/merge_train.collect_requests`)이 리더 런마다 같은
+  값을 읽어(`daemon/merge_status.preview_test_on`) false인 런의 착지 행을 트레인
+  후보에서 뺀다. 이미 그 행으로 돌던 트레인은 멈춘다. 그 결과 저장소에 후보 행이
+  하나도 없으면 repos note를 `use_preview_test=false on the improv-leader-v2 run of
+  <세션>: no pre-landing train; …`로 적고, `claunch merge-train status`가 그 note를
+  보인다 — `ready`가 빈 것이 측정 대기가 아니라는 표시다.
+- **값이 없을 때.** 이 입력 전에 시작한 런은 값을 갖지 않는다. 정의 갱신이 기본값
+  true를 채우고(`_fill_new_inputs`), 채우기 전에도 리더의 cond(`== false`는 null에
+  거짓)와 데몬(명시적 `false`만 끔)이 모두 true로 읽는다.
+- **한 저장소에 리더가 둘일 때.** 각 런이 자기 값을 따른다. 트레인은 true인 리더들의
+  행으로만 서고, false인 리더는 자기 행을 트레인 없이 머지한다. false인 리더의 머지가
+  master를 옮기면 true인 리더의 트레인은 기존 base 이동 규칙(advance 판정 또는
+  stale)으로 다시 잰다. 두 리더의 행이 서로를 기다리지 않으므로 true인 리더의 접두
+  측정은 false인 리더의 행을 포함하지 않는다.
+
 ### 리더의 단계별 사후 검증 (claunch-61xvf)
 
 `improv-leader-v2`는 각 성공한 PR/로컬 머지 직후 그 누적 결과를
