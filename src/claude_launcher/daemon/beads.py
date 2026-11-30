@@ -580,13 +580,40 @@ def _utcnow() -> str:
 # --------------------------------------------------------------------------- #
 # pure pieces — matching, composition, the sweep's decisions
 # --------------------------------------------------------------------------- #
+def _scan_issue_refs(text: str) -> List[str]:
+    """The distinct ``issue: <id>`` refs in one text, first mention first.
+
+    The regex is the expensive part of :func:`issue_refs`, and the daemon's
+    sessions carry millions of characters of task/context text in which the
+    overwhelming majority name no issue at all. :func:`issue_refs` runs the
+    cheap ``issue:`` substring check first and only calls this helper for
+    text that can match; that pre-check is correct because ``ISSUE_REF``'s
+    pattern starts with the literal ``issue:`` -- a text without that
+    substring cannot produce a match, so skipping the scan returns the same
+    (empty) ref list.
+    """
+    out: List[str] = []
+    for m in ISSUE_REF.finditer(text):
+        ref = m.group(1).rstrip(".,;:")
+        if ref and ref not in out:
+            out.append(ref)
+    return out
+
+
 def issue_refs(*texts: Optional[str]) -> List[str]:
-    """Every ``issue: <id>`` named in ``texts``, first mention first."""
+    """Every ``issue: <id>`` named in ``texts``, first mention first.
+
+    The ``issue:`` pre-check before :func:`_scan_issue_refs` keeps the regex
+    off task/context text that cannot name an issue (claunch-n9405: the issue
+    detail path ran it over every session's task, ~8.1M chars per request).
+    """
     seen: List[str] = []
     for text in texts:
-        for m in ISSUE_REF.finditer(text or ""):
-            ref = m.group(1).rstrip(".,;:")
-            if ref and ref not in seen:
+        text = text or ""
+        if "issue:" not in text:
+            continue
+        for ref in _scan_issue_refs(text):
+            if ref not in seen:
                 seen.append(ref)
     return seen
 
