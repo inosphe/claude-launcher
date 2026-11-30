@@ -167,8 +167,8 @@ Bearer 토큰과 다른 값이다. `/pool/*`은 `/api/` 밖에 있어 데몬의 
 | `POST /api/pool/workers/{worker_id}/revoke` | `approved` → `revoked`, 그 worker의 lease를 모두 회수 |
 | `POST /api/pool/workers/{worker_id}/config` | 설정 변경 요청 등록 (5절) |
 | `GET /api/pool/leases` | 대기 job과 lease 목록. lease마다 `job`(`{kind, workspace, commit, origin}`)이 붙는다(claunch-i5bqz.6) |
-| `GET /api/pool-setting` | 풀 데몬 설정 `{"values", "defaults", "limits"}` (필드: `enabled`, `heartbeat`, `lease_timeout`, `worker_timeout`) |
-| `PUT /api/pool-setting` | 위 필드를 쓴다. `null`은 기본값으로 되돌린다(7절의 키). 범위 밖 값은 `400 bad_request`, 필드를 하나도 주지 않아도 `400` |
+| `GET /api/pool-setting` | 풀 데몬 설정 `{"values", "defaults", "limits", "kinds"}` (필드: `enabled`, `heartbeat`, `lease_timeout`, `worker_timeout`과 스케줄러 키 `schedule`, `targeted_after`, `max_attempts`, `claim_timeout`, `push_remote`, `push_protected`, `push_timeout`, `require_platform`; `kinds`는 필드별 형식 bool·number·int·text·list·platform) |
+| `PUT /api/pool-setting` | 위 필드를 쓴다. `null`은 기본값으로 되돌린다(7절의 키). 범위 밖 값이나 형식이 틀린 값은 `400 bad_request`(요청의 모든 필드를 검증한 뒤에만 쓴다), 필드를 하나도 주지 않아도 `400` |
 
 에이전트 세션의 요청(`actors.from_request(request)["kind"]`가 `agent` 또는
 `cflow`)은 approve·reject·revoke·config와 `PUT /api/pool-setting` 모두 `403`으로 거절한다. 기준은 borrow
@@ -494,9 +494,12 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
 | `pool_worker_timeout` | `60` | heartbeat 없이 이 초가 지나면 `liveness: offline` |
 
 웹 UI의 설정 카드(Settings·Window 페이지)는 `PUT /api/pool-setting`으로 위 네
-키를 쓴다. 허용 범위: `pool_heartbeat` 1–3600, `pool_lease_timeout`·
-`pool_worker_timeout` 1–86400. 키 목록은 `worker_pool.POOL_SETTING_KEYS` 한 곳에
-있어 스케줄러 키(claunch-i5bqz.4)는 그 표의 행으로 더한다.
+키와 10절의 스케줄러 키 여덟 개를 쓴다. 허용 범위: `pool_heartbeat` 1–3600,
+`pool_lease_timeout`·`pool_worker_timeout`·`pool_claim_timeout` 1–86400,
+`pool_targeted_after` 0–86400, `pool_max_attempts` 1–20(정수), `pool_push_timeout`
+1–3600, `pool_push_remote` 1–255자 문자열, `pool_push_protected` 문자열 50개까지의 목록(빈 목록 허용),
+`pool_require_platform` `{os?, wsl?, python?}`(빈 객체는 모든 플랫폼). 키 목록과 형식은
+`worker_pool.POOL_SETTING_KEYS` 한 곳에 있고 기본값은 `pool_scheduler.DEFAULTS`와 같다.
 
 ## 8. 영속 저장
 
