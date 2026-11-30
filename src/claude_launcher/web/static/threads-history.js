@@ -155,8 +155,15 @@
     const at = Number(raw.at) || 0;
     if (!at || now - at >= SENT_TTL) return null;
     const text = typeof raw.text === "string" ? raw.text : "";
-    if (!text.trim()) return null;
-    return { text, at, base: Number(raw.base) || 0 };
+    const imageCount = Number(raw.imageCount) || 0;
+    if (!text.trim() && !imageCount) return null;
+    const entry = { text, at, base: Number(raw.base) || 0 };
+    if (imageCount) entry.imageCount = imageCount;
+    // The message the post wrote, when its answer named it: the read that
+    // follows settles the draft by this key, not by its words (claunch-3higx).
+    if (typeof raw.mid === "string" && raw.mid) entry.mid = raw.mid;
+    if (raw.seq !== undefined && raw.seq !== null) entry.seq = Number(raw.seq);
+    return entry;
   }
 
   function restoreSent() {
@@ -172,23 +179,29 @@
   }
 
   // A read that brings the message back settles it; the next redraw drops it.
+  // The draft is matched by the message the post wrote -- the post's answer
+  // carries it (`message`), so the id (or seq) is the key. Matching on the
+  // body alone would settle a newer draft with an older message of the same
+  // words, and two sends of one text would fold into one (claunch-3higx).
+  // A draft restored from localStorage has no key, and a post whose answer
+  // carries no message (a relayed one) falls back to the body after `base`.
+  // A failed draft is not on its way: only its own key settles it.
   function settleSent(tid, messages) {
-    const shown = state.sent.get(tid);
-    const entry = sentEntry(readSent()[tid])
-      || (shown ? { text: shown.text, at: shown.at, base: shown.base } : null);
-    // Only the bubble this entry drew goes: a newer post for the same thread
-    // keeps its own.
-    const mine = !!shown && (shown.text || "") === (entry ? entry.text : "");
-    if (!entry) {
-      forgetSent(tid);
-      if (shown) state.sent.delete(tid);
-      return;
-    }
-    const landed = (messages || []).some((m) => m && m.author === "user"
-      && Number(m.seq) > entry.base && typeof m.body === "string" && m.body === entry.text);
+    const shown = state.sent.get(tid) || null;
+    const entry = sentEntry(readSent()[tid]) || shown;
+    if (!entry) { forgetSent(tid); return; }
+    const keyed = !!entry.mid || entry.seq !== undefined;
+    if (entry.failed && !keyed) return;
+    const list = messages || [];
+    const landed = keyed
+      ? list.some((m) => m && (entry.mid ? m.id === entry.mid : Number(m.seq) === Number(entry.seq)))
+      : list.some((m) => m && m.author === "user"
+          && Number(m.seq) > entry.base && typeof m.body === "string" && m.body === entry.text);
     if (!landed) return;
     forgetSent(tid);
-    if (mine) state.sent.delete(tid);
+    // Only the bubble this entry drew goes: a newer post for the same thread
+    // keeps its own.
+    if (shown && !shown.failed && (shown.text || "") === (entry.text || "")) state.sent.delete(tid);
   }
   // Each conversation last read, kept for this page load (claunch-m793w):
   // picking a thread read before, or coming back to the page, shows it at
@@ -565,16 +578,36 @@
     render();
   }
 
-  // Post what thread `t`'s composer holds. The text and the images stay in
-  // the composer until the post is in, so a failure keeps them for a retry.
-  async function send(t) {
+  // Post what thread `t`'s composer holds. The bubble goes up before the
+  // post is answered (claunch-3higx): the composer empties and the message is
+  // drawn at once, so a daemon under load cannot leave what was sent nowhere
+  // on screen while a slow round trip or upload runs. The pane draws its
+  // pending bubble the same way. `retry` is a failed entry this post sends
+  // again: it is reused, not replaced, so 재전송 never leaves two bubbles for
+  // one message.
+  async function send(t, retry = null) {
     const tid = t.id;
-    const text = (state.drafts.get(tid) || "").trim();
+    const retrying = !!(retry && retry.failed);
+    const text = retrying ? (retry.text || "") : (state.drafts.get(tid) || "").trim();
     const pics = state.attached.get(tid) || [];
     const target = state.replying.get(tid) || null;
     if (state.sending.has(tid) || (!text && !pics.length)) return;
     state.sending.add(tid);
     state.notice = null;
+    const held = state.detail && state.detail.thread.id === tid ? state.detail.messages : null;
+    const base = held && held.length ? held[held.length - 1].seq : 0;
+    // The same object on a retry, a new one on a first send.
+    const entry = retrying ? retry : { text, at: Date.now(), base };
+    entry.text = text;
+    entry.at = Date.now();
+    entry.base = base;
+    entry.imageCount = pics.length;
+    delete entry.failed;
+    delete entry.mid;
+    delete entry.seq;
+    state.sent.set(tid, entry);
+    keepSent(tid, entry);     // a reload from here still shows the message
+    state.drafts.delete(tid);
     render();
     try {
       const body = { text };
@@ -589,21 +622,26 @@
       });
       const res = await resp.json().catch(() => ({}));
       if (!resp.ok) throw new Error(res.error || `HTTP ${resp.status}`);
-      // The composer empties now and the conversation follows one read
-      // later: the sent text is drawn as a draft bubble until that read
-      // shows it (claunch-gosgd).
-      const held = state.detail && state.detail.thread.id === tid ? state.detail.messages : null;
-      const base = held && held.length ? held[held.length - 1].seq : 0;
-      const entry = { text, at: Date.now(), base };
-      state.sent.set(tid, entry);
-      keepSent(tid, entry);
-      state.drafts.delete(tid);
+      // The answer names the message it wrote; that is the key the read that
+      // follows settles this bubble by (settleSent).
+      const wrote = res && res.message;
+      if (wrote && wrote.id) entry.mid = wrote.id;
+      if (wrote && wrote.seq !== undefined) entry.seq = Number(wrote.seq);
+      if (entry.mid || entry.seq !== undefined) keepSent(tid, entry);
       dropAttached(tid);
       if (target) state.replying.delete(tid);   // the answer is in the thread now
       const said = pane().deliveryNotice ? pane().deliveryNotice(res, t.session) : "";
       state.notice = said ? { tid, text: said } : null;
     } catch (error) {
-      state.notice = { tid, text: error.message || String(error) };
+      // The bubble stays with the reason and the text goes back to the
+      // composer for the retry; the entry lives in memory only. A reload must
+      // not draw a send that is not on its way (the pane uncaches its draft
+      // for the same reason). It is dropped when this thread posts again, by
+      // 재전송 or a new send.
+      entry.failed = (error && error.message) || String(error);
+      forgetSent(tid);
+      if (!(state.drafts.get(tid) || "").trim()) state.drafts.set(tid, text);
+      state.notice = { tid, text: entry.failed };
     } finally {
       state.sending.delete(tid);
       state.refocus = tid;     // the box was disabled while the post was out
@@ -611,6 +649,14 @@
     if (!state.open) return;
     render();
     return loadDetail();
+  }
+
+  // 재전송 on a failed bubble: the same entry goes out again (same text, the
+  // attachments it kept), so the failure and the retry are one bubble.
+  function resendSent(t, entry) {
+    if (!entry || !entry.failed || state.sending.has(t.id)) return;
+    if (!(state.drafts.get(t.id) || "").trim() && entry.text) state.drafts.set(t.id, entry.text);
+    send(t, entry);
   }
 
   /* Answer or call off an ask from its card (claunch-6djkn.2). The page
@@ -807,13 +853,26 @@
 
   // A message sent whose read has not brought it back yet (claunch-gosgd):
   // drawn where it will land, so the conversation never looks as if nothing
-  // was sent.
-  function sentMessage(sent) {
-    const msg = node("div", "thh-msg thh-user thh-draft");
+  // was sent. It is up from the moment the post goes out (claunch-3higx), and
+  // a post that failed stays here with its reason and 재전송.
+  function sentMessage(sent, resend) {
+    const failed = !!sent.failed;
+    const msg = node("div", "thh-msg thh-user thh-draft" + (failed ? " thh-draft-failed" : ""));
     const meta = node("div", "thh-meta");
-    meta.append(node("span", "thh-who", "user"), node("span", "thh-at", when(sent.at)),
-                node("span", "thh-sending", "전송 중… · 서버 응답 전 임시 보관"));
-    msg.append(meta, body(node("div", "thh-body"), sent.text));
+    meta.append(node("span", "thh-who", "user"), node("span", "thh-at", when(sent.at)));
+    meta.append(node("span", "thh-sending", failed
+      ? `전송 실패 — ${sent.failed}`
+      : "전송 중… · 서버 응답 전 임시 보관"));
+    msg.append(meta);
+    const text = sent.text || (sent.imageCount ? `이미지 ${sent.imageCount}장` : "");
+    msg.append(body(node("div", "thh-body"), text));
+    if (failed) {
+      const again = node("button", "term-btn thh-resend", "재전송");
+      again.type = "button";
+      again.title = "같은 글을 다시 보냅니다 — 실패한 버블을 그대로 씁니다";
+      again.addEventListener("click", () => resend && resend(sent));
+      msg.append(again);
+    }
     return msg;
   }
 
@@ -1711,7 +1770,7 @@
     if (!d.messages.length && !sent) msgs.append(node("p", "wf-note", "no messages yet"));
     const tags = guestTags(t);
     for (const m of d.messages) msgs.append(message(m, t, tags, true));
-    if (sent) msgs.append(sentMessage(sent));
+    if (sent) msgs.append(sentMessage(sent, (entry) => resendSent(t, entry)));
     // The conversation is read from its end a page at a time (claunch-jfb6u):
     // the page before what is shown is one button away. The messages run
     // oldest at the top and newest at the bottom, so that button sits above
