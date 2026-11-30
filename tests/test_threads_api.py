@@ -2231,8 +2231,9 @@ def _judged(monkeypatch):
 def test_an_unchanged_index_poll_does_not_judge_the_gates(tmp_path, monkeypatch):
     """claunch-6vnkx: the pane's poll judged every open gate ask against its
     run (3.4-6.0 s cold) before ``since`` was compared. A poll whose stamp
-    still holds is answered without that judgement, by the index and by the
-    session's list alike."""
+    still holds is answered without that judgement; once the cached run state
+    ages out, the same stamp gets the whole answer again (claunch-52tf7's
+    ceiling, kept)."""
     _gate_run(tmp_path, [_PICKME])
 
     async def scenario(req, mgr):
@@ -2247,10 +2248,15 @@ def test_an_unchanged_index_poll_does_not_judge_the_gates(tmp_path, monkeypatch)
         same = await req("GET", f"/api/threads/index?session=s1&since={ix['stamp']}")
         assert same == {"unchanged": True, "stamp": ix["stamp"]}
         assert len(calls) == 1                               # answered before the gate read
-        # the session's list answers the same judgement from what it kept
-        listed = await req("GET", "/api/threads?session=s1")
-        again = await req("GET", f"/api/threads?session=s1&since={listed['rev']}")
-        assert again["unchanged"] is True and len(calls) == 1
+
+        clock = [thread_gates._clock()]
+        monkeypatch.setattr(thread_gates, "_clock", lambda: clock[0])
+        clock[0] += thread_gates.RUN_STATE_MAX_AGE           # the cached run state aged out
+        whole = await req("GET", f"/api/threads/index?session=s1&since={ix['stamp']}")
+        assert "unchanged" not in whole and len(calls) == 2
+        assert whole == ix                                   # the run answered as before
+        again = await req("GET", f"/api/threads/index?session=s1&since={ix['stamp']}")
+        assert again["unchanged"] is True and len(calls) == 2
     run(tmp_path, scenario)
 
 
