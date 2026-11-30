@@ -581,6 +581,27 @@ def _normalize_sections(
 #: Wait for a message burst to go quiet before delivering (seconds).
 DEFAULT_SETTLE = 2.0
 
+#: The keys of ``cursors.json`` whose loss is NOT free: the receipt and
+#: response-watch records a sender reads back, and the write-off lists. The
+#: delivery positions (``members``, ``links``) are an optimisation -- the log
+#: is the truth and a lost position costs one re-walk -- but a reload must see
+#: these exactly as the last delivery left them, so a change to any of them is
+#: written immediately even inside the coalescing window.
+DURABLE_CURSOR_KEYS = (
+    "link_skips", "peer_failed", "dismissed", "discarded",
+    "response_watches", "receipts", "stranded_told",
+)
+
+#: Shortest gap between two writes of a mesh's cursor table (seconds). The
+#: table is the whole member roster in one document -- 4,475 rows and 435 KB
+#: on this daemon's claunch mesh, 50 ms to serialise and write from the event
+#: loop (measured 2026-11-30, claunch-99gt2) -- and it used to be written once
+#: per delivery. A burst into one tick of the delivery worker paid that per
+#: member; inside the window the newest document simply replaces the one
+#: waiting. Losing a write costs one re-walk on the next start: the cursors
+#: are an optimisation, which is why deferring them is safe at all.
+CURSOR_WRITE_INTERVAL = 0.25
+
 #: How long to hold delivery for a busy session before injecting anyway —
 #: harnesses like claude queue text typed during a turn, so this is safe; the
 #: hold just avoids interleaving with short turns. Seconds.
@@ -1978,6 +1999,16 @@ class MeshManager:
         #: built at (claunch-rdhhq).
         self._session_rows: Dict[str, List[Tuple[Mesh, Member]]] = {}
         self._session_rows_epoch: int = -1
+        #: mesh -> cursor document waiting on the coalescing flush, when the
+        #: last one reached disk (monotonic), and the timer that will write
+        #: them (:data:`CURSOR_WRITE_INTERVAL`). One delivery used to write
+        #: the whole roster table; a burst into one tick wrote it per member.
+        self._cursor_docs: Dict[str, dict] = {}
+        self._cursor_written_at: float = 0.0
+        self._cursor_flush: Optional[asyncio.TimerHandle] = None
+        #: mesh -> the durable part of the document last written (see
+        #: :data:`DURABLE_CURSOR_KEYS`); a change there writes at once.
+        self._cursor_durable: Dict[str, str] = {}
         #: urgent-send rate limits (monotonic stamps); a daemon restart resets them.
         self._urgent_sent: Dict[str, List[float]] = {}
         self._urgent_pair: Dict[Tuple[str, str], float] = {}
@@ -2902,6 +2933,9 @@ class MeshManager:
             self._ensure_worker(name)
 
     async def shutdown(self) -> None:
+        # A coalesced cursor write still waiting must reach disk before the
+        # workers stop: nothing else will flush it once the loop is gone.
+        self.flush_cursors()
         for task in self._workers.values():
             task.cancel()
         for task in self._workers.values():
@@ -12246,37 +12280,115 @@ class MeshManager:
         except OSError as exc:
             log.warning("mesh %r: cannot persist definition: %s", mesh.name, exc)
 
+    def _cursors_doc(self, mesh: Mesh) -> dict:
+        """The document :meth:`_persist_cursors` writes, built from the live
+        mesh. Cheap (sub-millisecond on a 4,475-member roster): every entry
+        is a reference into state that is already in memory, and only the two
+        sorted id sets copy anything."""
+        doc = {"members": mesh.cursors, "links": mesh.link_cursors}
+        # Absent until a peer's backlog is first written off, like the
+        # keys below: an older daemon reading the file sees no new key.
+        skips = {m: v for m, v in mesh.link_skips.items() if v}
+        if skips:
+            doc["link_skips"] = skips
+        if mesh.peer_failed:
+            doc["peer_failed"] = mesh.peer_failed
+        # Absent while nothing has been written off, so a mesh whose
+        # operator never touches 'dismiss' writes exactly the file it
+        # always did — and an older daemon reading it sees no new key.
+        dismissed = {h: sorted(ids) for h, ids in mesh.dismissed.items() if ids}
+        if dismissed:
+            doc["dismissed"] = dismissed
+        discarded = {h: sorted(ids) for h, ids in mesh.discarded.items() if ids}
+        if discarded:
+            doc["discarded"] = discarded
+        if mesh.response_watches:
+            doc["response_watches"] = mesh.response_watches
+        if mesh.receipts:
+            doc["receipts"] = mesh.receipts
+        if mesh.stranded_told:
+            doc["stranded_told"] = mesh.stranded_told
+        return doc
+
+    def _write_cursors(self, name: str, doc: dict) -> None:
+        path = self._mesh_dir(name) / "cursors.json"
+        with atomic.scratch(path) as tmp:
+            tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+            atomic.replace(tmp, path)
+
     def _persist_cursors(self, mesh: Mesh) -> None:
+        """Write this mesh's cursor table, coalescing bursts.
+
+        The document covers every member of the mesh and is written whole, so
+        the cost is the roster's, not the delivery's (claunch-99gt2): on a
+        4,475-member mesh one write measured 50 ms on the event loop, and the
+        delivery worker calls this once per member it delivers to. Inside
+        :data:`CURSOR_WRITE_INTERVAL` the newest document replaces the one
+        still waiting and nothing is written now; the first write after a
+        quiet spell, every write outside a running loop (tests and
+        synchronous callers), and every change to a durable key --
+        :data:`DURABLE_CURSOR_KEYS`, the receipts and watches a sender reads
+        back -- still happens immediately.
+
+        Only the delivery positions (``members``, ``links``) are deferred,
+        and callers never read those back from the file to answer anything
+        (see :meth:`pending`): a position lost to a crash costs one re-walk of
+        the log on the next start.
+        """
         try:
-            doc = {"members": mesh.cursors, "links": mesh.link_cursors}
-            # Absent until a peer's backlog is first written off, like the
-            # keys below: an older daemon reading the file sees no new key.
-            skips = {m: v for m, v in mesh.link_skips.items() if v}
-            if skips:
-                doc["link_skips"] = skips
-            if mesh.peer_failed:
-                doc["peer_failed"] = mesh.peer_failed
-            # Absent while nothing has been written off, so a mesh whose
-            # operator never touches 'dismiss' writes exactly the file it
-            # always did — and an older daemon reading it sees no new key.
-            dismissed = {h: sorted(ids) for h, ids in mesh.dismissed.items() if ids}
-            if dismissed:
-                doc["dismissed"] = dismissed
-            discarded = {h: sorted(ids) for h, ids in mesh.discarded.items() if ids}
-            if discarded:
-                doc["discarded"] = discarded
-            if mesh.response_watches:
-                doc["response_watches"] = mesh.response_watches
-            if mesh.receipts:
-                doc["receipts"] = mesh.receipts
-            if mesh.stranded_told:
-                doc["stranded_told"] = mesh.stranded_told
-            path = self._mesh_dir(mesh.name) / "cursors.json"
-            with atomic.scratch(path) as tmp:
-                tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-                atomic.replace(tmp, path)
+            doc = self._cursors_doc(mesh)
+            durable = self._durable_cursors(doc)
+            now = time.monotonic()
+            loop = None
+            if (
+                durable == self._cursor_durable.get(mesh.name)
+                and now - self._cursor_written_at < CURSOR_WRITE_INTERVAL
+            ):
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+            if loop is not None:
+                self._cursor_docs[mesh.name] = doc
+                if self._cursor_flush is None:
+                    self._cursor_flush = loop.call_later(
+                        CURSOR_WRITE_INTERVAL, self._flush_cursors)
+                return
+            self._write_cursors(mesh.name, doc)
+            self._cursor_written_at = now
+            self._cursor_durable[mesh.name] = durable
+            self._cursor_docs.pop(mesh.name, None)
         except OSError as exc:
             log.warning("mesh %r: cannot persist cursors: %s", mesh.name, exc)
+
+    @staticmethod
+    def _durable_cursors(doc: dict) -> str:
+        """The parts of ``doc`` that must survive a reload, as one string to
+        compare against the last write. Small by construction: the roster
+        table is not in it."""
+        return json.dumps(
+            {k: doc[k] for k in DURABLE_CURSOR_KEYS if k in doc},
+            sort_keys=True, default=str,
+        )
+
+    def _flush_cursors(self) -> None:
+        """Write every document the window deferred (the timer's callback)."""
+        self._cursor_flush = None
+        pending, self._cursor_docs = self._cursor_docs, {}
+        for name, doc in pending.items():
+            try:
+                self._write_cursors(name, doc)
+                self._cursor_durable[name] = self._durable_cursors(doc)
+            except OSError as exc:
+                log.warning("mesh %r: cannot persist cursors: %s", name, exc)
+        self._cursor_written_at = time.monotonic()
+
+    def flush_cursors(self) -> None:
+        """Write deferred cursor documents now (shutdown, and a caller that
+        needs the file current before it reads it)."""
+        if self._cursor_flush is not None:
+            self._cursor_flush.cancel()
+        self._flush_cursors()
 
     def _persist_leases(self, mesh: Mesh) -> None:
         d = self._mesh_dir(mesh.name)
