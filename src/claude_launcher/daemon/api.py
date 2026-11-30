@@ -15315,7 +15315,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
     # holds that (an omission would silently change what it reads).
     list_state = request.query.get("state") or "current"
     if list_state not in {
-        "all", "active", "current", "killed", "paused", "hold", "delayed",
+        "all", "active", "current", "ended", "killed", "paused", "hold", "delayed",
         "failed", "archived",
     }:
         return json_error(400, f"invalid session list state: {list_state!r}")
@@ -15373,7 +15373,20 @@ async def _sessions_list(request: web.Request) -> web.Response:
         archived = category == session_mod.CATEGORY_ARCHIVED
         if list_state == "active":
             return not s.exited
+        if list_state == "ended":
+            # Everything that has exited and is not archived -- the page the
+            # rail now reads ended rows in, instead of carrying them on every
+            # poll (claunch-9d4ll). ``state=all`` keeps its old meaning.
+            return s.exited and not archived
         if list_state == "current":
+            # The rail's poll leaves exited rows out: they are the hundreds of
+            # rows whose built readings the poll no longer needs every five
+            # seconds, and the rail reads them as a cursor page instead
+            # (claunch-9d4ll). Every other list keeps the old meaning of
+            # ``current`` (everything not archived) -- the flag is the view,
+            # not the state word.
+            if rail_view and s.exited:
+                return False
             return not archived
         if list_state == "archived":
             return archived

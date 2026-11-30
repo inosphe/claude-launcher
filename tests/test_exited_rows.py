@@ -461,7 +461,11 @@ def test_the_session_list_reads_an_exited_row_once(home, tmp_path, monkeypatch):
                                         "pr": {"url": "https://h/o/r/pull/3"}}, {"title": "t"})
             bodies = []
             for _ in range(3):
-                resp = await client.get("/api/sessions?view=rail", headers=bearer)
+                # state=all: the rail's own poll leaves exited rows out now
+                # (claunch-9d4ll); this check is about the exited row's
+                # readings, so it asks for them by name.
+                resp = await client.get("/api/sessions?view=rail&state=all",
+                                        headers=bearer)
                 assert resp.status == 200
                 bodies.append({s["name"]: s for s in (await resp.json())["sessions"]})
             assert reads.count("live") == 3
@@ -627,7 +631,10 @@ def test_a_pr_the_wizard_records_shows_on_the_next_list_poll(home, tmp_path, mon
             assert mgr.get("done").exited
 
             async def prs():
-                resp = await client.get("/api/sessions?view=rail", headers=bearer)
+                # state=all: the rail's live poll leaves ended rows out
+                # (claunch-9d4ll); the kept row's PR still has to show.
+                resp = await client.get("/api/sessions?view=rail&state=all",
+                                        headers=bearer)
                 assert resp.status == 200
                 rows = (await resp.json())["sessions"]
                 return next(s for s in rows if s["name"] == "done")["prs"]

@@ -234,27 +234,59 @@ def _serve(mgr, body):
     return asyncio.run(run())
 
 
-def test_the_route_pages_and_the_rail_reads_whole(home):
+def test_the_live_rail_leaves_ended_rows_out_and_the_ended_page_returns_them(home):
+    """The rail's poll leaves exited rows out; a list without ``view`` does
+    not (claunch-9d4ll).
+
+    ``view=rail&state=current`` answers live rows only -- building hundreds of
+    ended rows' readings every poll was most of the list's cost. The same rows
+    come back from ``state=ended``, a cursor page at a time. ``counts`` keeps
+    counting them (the rail draws "N exited" off it), and every other state
+    word, and the list that names no view, keep their old meaning.
+    """
     mgr = _manager()
     for i in range(60):
         _dead(mgr, f"s{i:02d}", created_at=_stamp(i), last_output_at=_stamp(i))
 
     async def body(get):
+        # The rail poll: no ended rows, but the counts still see them.
         status, rail = await get("/api/sessions?view=rail&state=current")
-        assert status == 200 and len(rail["sessions"]) == 60
-        status, whole = await get("/api/sessions")
-        assert len(whole["sessions"]) == 60 and whole["total"] == 60
-        assert "next_cursor" not in whole
+        assert status == 200
+        assert rail["sessions"] == []
+        assert rail["total"] == 0
+        assert rail["counts"]["killed"] == 60
+        assert rail["counts"]["current"] == 60
+
+        # The ended page: the same rows, a cursor at a time.
+        seen, cursor, pages = [], None, 0
+        while True:
+            path = "/api/sessions?view=rail&state=ended&limit=25"
+            if cursor:
+                path += f"&cursor={cursor}"
+            status, page = await get(path)
+            assert status == 200 and page["total"] == 60
+            seen += [r["name"] for r in page["sessions"]]
+            pages += 1
+            cursor = page.get("next_cursor")
+            if not cursor:
+                break
+        assert pages == 3 and len(set(seen)) == 60
+
+        # An explicit state keeps its old answer; so does a list with no view.
+        status, whole = await get("/api/sessions?view=rail&state=all")
+        assert len(whole["sessions"]) == 60
+        status, plain = await get("/api/sessions?state=current")
+        assert len(plain["sessions"]) == 60 and plain["total"] == 60
+
+        # Paging on the plain list is unchanged.
         status, first = await get("/api/sessions?limit=50")
         assert len(first["sessions"]) == 50 and first["total"] == 60
         assert first["sessions"][0]["name"] == "s59"
         status, second = await get(f"/api/sessions?limit=50&cursor={first['next_cursor']}")
         assert len(second["sessions"]) == 10 and second["next_cursor"] is None
-        names = {r["name"] for r in first["sessions"] + second["sessions"]}
-        assert len(names) == 60
         status, none = await get("/api/sessions?limit=0")
         assert none["sessions"] == [] and none["total"] == 60 and none["next_cursor"] is None
-        status, err = await get(f"/api/sessions?cursor={first['next_cursor']}")
+        status, err = await get(f"/api/sessions?view=rail&state=ended&cursor={first['next_cursor']}")
         assert status == 400
     _serve(mgr, body)
 
@@ -317,7 +349,9 @@ def test_the_route_marks_parents_and_counts_per_state(home):
             "far", "other-project")
         assert doc["total"] == 2 and doc["counts"]["archived"] == 2
         # the rail sends no mesh or name filter, so "filtered" never reaches it
-        status, rail = await get("/api/sessions?view=rail&state=current")
+        # (state=all: the rail's own poll leaves ended rows out now, and this
+        # check is about the marks, claunch-9d4ll)
+        status, rail = await get("/api/sessions?view=rail&state=all")
         states = {r.get("parent_state") for r in rail["sessions"]}
         assert states <= {None, "archived", "exited", "removed"}
     _serve(mgr, body)

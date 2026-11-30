@@ -8,7 +8,7 @@ claunch-pxir7.2가 정한 목록 조회의 필터 순서, 페이지, 부모 표�
 
 | 인자 | 의미 |
 |---|---|
-| `state` | `all`, `current`(기본, 보관되지 않은 전부), `active`, `killed`, `paused`, `hold`, `delayed`, `failed`, `archived` |
+| `state` | `all`, `current`(기본, 보관되지 않은 전부), `ended`(종료·비보관), `active`, `killed`, `paused`, `hold`, `delayed`, `failed`, `archived` |
 | `project`, `kind` | 기존과 같다 |
 | `mesh` | 그 메시의 구성원만 |
 | `q` | 이름에 이 문자열이 든 세션만(대소문자 무시) |
@@ -19,7 +19,18 @@ claunch-pxir7.2가 정한 목록 조회의 필터 순서, 페이지, 부모 표�
 | `fields` | 이름 붙은 프리셋만(아래 「필드 프리셋」). 모르는 이름은 400 |
 
 데몬 자체의 기본값은 「제한 없음」이다. 행 50개 제한은 `claunch sessions`의
-기본값이다(`--limit`, `--all`, `--cursor`). 웹 레일(`view=rail`)은 제한을 두지 않는다.
+기본값이다(`--limit`, `--all`, `--cursor`). 웹 레일(`view=rail`)의 live 폴은
+제한을 두지 않는다. 종료된 행만 `state=ended` 페이지로 읽는다(아래 절).
+
+## `view=rail`과 ended 페이지
+
+`view=rail`의 기본 `state=current`는 종료된 행을 빼고 답한다(claunch-9d4ll).
+레일은 그 행들을 `state=ended`로 따로 읽어 `limit`+`cursor` 페이지로 이어 붙인다.
+이 제외는 `view=rail`에만 적용된다: `state`를 명시한 읽기(`all`,
+`killed`·`paused`·`hold`·`delayed`·`failed`, `ended`)와 `view` 없는 목록은
+종전과 같은 집합을 답한다. `counts`는 종전과 같이 상태 필터를 뺀 집합을 세므로
+레일 기본 응답에도 `counts.killed` 등 종료 수가 남는다. `total`은 상태 필터를
+적용한 집합의 크기라 레일 기본 응답에서는 실행 중 행 수다.
 
 ## 필드 프리셋
 

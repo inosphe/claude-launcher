@@ -297,7 +297,10 @@ def test_kind_and_progress_reach_the_rail_and_the_kind_filter(mgr, tmp_path):
     mgr.progress.set("d1", {"stage": "round", "done": 2, "total": 5, "active": 3})
 
     async def scenario(client):
-        rail = await (await client.get("/api/sessions?view=rail", headers=BEARER)).json()
+        # state=all: the rail's live poll leaves ended rows out (claunch-9d4ll);
+        # this is about the field allow-list, so ask for the ended row.
+        rail = await (await client.get("/api/sessions?view=rail&state=all",
+                                       headers=BEARER)).json()
         only = await (await client.get("/api/sessions?kind=pi-durable", headers=BEARER)).json()
         return {r["name"]: r for r in rail["sessions"]}, [r["name"] for r in only["sessions"]]
 

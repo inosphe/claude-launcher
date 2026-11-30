@@ -7249,6 +7249,44 @@ function syncRailDensity() {
   }
 }
 
+/* The rail's ended rows, read as a cursor page (claunch-9d4ll).
+
+   The live rail poll (state=current) no longer carries exited rows: they are
+   the hundreds of rows a daemon keeps for sessions that have finished, and
+   building their per-row readings on every five-second poll was most of the
+   list's cost. The rail still draws them, so they are read here, one page per
+   poll, and kept in `sessionsCache` until a later page replaces them. The
+   cursor walks the whole ended set over a handful of polls; once the last
+   page is read the walk restarts after ENDED_REFRESH_MS, which is how a
+   session that ended in the meantime reaches the rail.
+
+   `state=ended` is the daemon's own word for "exited and not archived", added
+   beside the old state words without changing them (claunch-4kysk's contract
+   is additions only). */
+const ENDED_PAGE_SIZE = 100;
+const ENDED_REFRESH_MS = 60 * 1000;
+let endedCursor = null;
+let endedRestartAt = 0;
+
+async function railEndedPage() {
+  const now = Date.now();
+  if (!endedCursor && now < endedRestartAt) return [];
+  // The state is named in the literal itself: every in-tree list read must
+  // say which set it means (tests/test_session_list_state_calls.py).
+  let path = `/api/sessions?view=rail&state=ended&limit=${ENDED_PAGE_SIZE}`;
+  if (endedCursor) path += `&cursor=${encodeURIComponent(endedCursor)}`;
+  try {
+    const resp = await api(path);
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    endedCursor = data.next_cursor || null;
+    if (!endedCursor) endedRestartAt = Date.now() + ENDED_REFRESH_MS;
+    return data.sessions || [];
+  } catch {
+    return [];
+  }
+}
+
 async function refreshSessions(options) {
   // The recurring poll asks for every unarchived record, not the running
   // ones alone. The rail's "current" view is running plus killed plus paused,
@@ -7266,7 +7304,10 @@ async function refreshSessions(options) {
   const matchesPollState = (session) => {
     if (state === "all") return true;
     if (state === "active") return session.status !== "exited";
-    if (state === "current") return !session.archived_at;
+    // The live poll no longer carries ended rows (claunch-9d4ll): they are
+    // read as their own cursor page (railEndedPage) and kept in the cache
+    // until one of those pages replaces them.
+    if (state === "current") return !session.archived_at && session.status !== "exited";
     return sessionCategory(session) === state;
   };
   // `cached`: redraw from the records already in hand, with no request --
@@ -7308,18 +7349,28 @@ async function refreshSessions(options) {
     }
     const incoming = rowKeep ? sessionRowsTake(state, data) : (data.sessions || []);
     if (!incoming) return;
+    // Ended rows are not on the live poll any more (claunch-9d4ll): the rail
+    // reads them as a cursor page of their own, one page per poll, and keeps
+    // the pages it already holds. The first page comes on the first poll; the
+    // walk continues across polls and, once the last page is read, restarts
+    // after ENDED_REFRESH_MS so a session that ended meanwhile is picked up.
+    const ended = state === "current" && typeof railEndedPage === "function"
+      ? await railEndedPage() : [];
     if (typeof sessionRowsJoin === "function") sessionRowsJoin(incoming, data.status_check_defs);
     pollDefs = data && data.status_check_defs;
     refreshSessions._defs = pollDefs;
     const incomingNames = new Set(incoming.map((s) => s.name));
+    const endedNames = new Set(ended.map((s) => s.name));
     // A request answers for one category of records. Keep every cached record
     // outside that category (the archived ones an operator explicitly opened,
-    // while the poll runs on "current"), while replacing the category this
-    // request owns and any record that has just returned inside it.
+    // while the poll runs on "current"), while replacing the categories this
+    // read owns -- the live rows and the ended page -- and any record that has
+    // just returned inside them.
     sessionsCache = [
       ...incoming,
+      ...ended,
       ...sessionsCache.filter((s) =>
-        !incomingNames.has(s.name) && !matchesPollState(s)),
+        !incomingNames.has(s.name) && !endedNames.has(s.name) && !matchesPollState(s)),
     ];
     // The poll is where a session's state arrives — a hold, a pause, a wake.
     // The budget is re-read here too, because the poll is the only caller that

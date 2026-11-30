@@ -452,7 +452,10 @@ def test_rail_rows_carry_the_delayed_marker_and_the_queue_place(home):
         await client.start_server()
         try:
             response = await client.get(
-                "/api/sessions?view=rail&state=current",
+                # state=all: delayed and failed rows are ended rows, which the
+                # rail's own current poll leaves out (claunch-9d4ll); this
+                # check is about the row's fields.
+                "/api/sessions?view=rail&state=all",
                 headers={"Authorization": "Bearer sekrit"})
             assert response.status == 200
             body = await response.json()

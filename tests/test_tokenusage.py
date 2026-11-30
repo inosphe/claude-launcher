@@ -518,7 +518,9 @@ def test_the_meta_carries_the_reading_while_the_list_skips_ended_and_archived(
             # the whitelist even though ended rows no longer carry it
             # (claunch-ge1ap, claunch-0ephi.9).
             assert "token_usage" in api_mod.RAIL_FIELDS
-            railed = (await (await client.get("/api/sessions?view=rail",
+            # state=all: the rail's live poll leaves the ended row out now
+            # (claunch-9d4ll); this is about what an ended row carries.
+            railed = (await (await client.get("/api/sessions?view=rail&state=all",
                                                headers=bearer))
                       .json())["sessions"][0]
             assert railed["name"] == "cx" and "token_usage" not in railed
