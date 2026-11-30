@@ -50,8 +50,11 @@ from typing import Any, Dict, List, Optional
 from . import ir
 
 #: Seconds a report's reply waits for a verify it started (runtime runs it on
-#: a background thread of this process) before answering ``verifying``.
-VERIFY_WAIT = 30.0
+#: a background thread of this process) before answering ``verifying``. Kept
+#: short: the call holds a worker of the daemon's shared MCP pool
+#: (``daemon/mcp_endpoint``) while it waits, and every measured verify ended
+#: within 1 s.
+VERIFY_WAIT = 5.0
 
 #: How often that wait reads the run.
 VERIFY_POLL = 0.2
