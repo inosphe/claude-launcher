@@ -70,9 +70,31 @@ MAX_ACTIVE = 20
 
 FILENAME = "timers.json"
 
+#: The index the clock keeps beside its heartbeat: the names of the sessions
+#: that have a ledger right now. It exists because the alternative -- walking
+#: ``<sessions root>/*/timers.json`` -- costs one directory lookup per session
+#: on the machine, and a machine with ~10k of them spent most of its boot stall
+#: there (claunch-1hpmj.1). The index is maintained where a ledger is created
+#: or deleted, so the boot path reads one small file instead.
+#:
+#: Two rules keep it honest, and neither passes silently:
+#: * a name in the index whose ledger is gone is dropped when it is read
+#:   (:func:`session_names`) and the index is rewritten;
+#: * a ledger that appears is written into the index where it is created
+#:   (:func:`_write`), so no session goes missing from the clock.
+#: A process that dies between the ledger write and the index write leaves the
+#: index marked ``dirty``; the next read rebuilds it with one disk scan.
+INDEX_FILE = "agent-timers-index.json"
+
 #: Serialises the ledger read-modify-write between the request handler (on
 #: the event loop) and the clock's scan (in a worker thread).
 _LOCK = threading.RLock()
+
+#: Last index read, keyed by the file's identity: the scan asks for the same
+#: file every pass, and re-reading a small JSON that did not change is work
+#: nobody needs. Nothing else is memoised -- in particular no scan result is,
+#: because a cached scan is the cost this index exists to remove.
+_INDEX_MEMO: Dict[str, Any] = {"key": None, "doc": None}
 
 
 # --------------------------------------------------------------------------- #
@@ -96,14 +118,21 @@ def _read(session: str) -> dict:
 
 def _write(session: str, doc: dict) -> None:
     path = ledger_file(session)
-    if not doc.get("timers"):
+    keeps = bool(doc.get("timers"))
+    # A crash between this write and the index update leaves a ledger the
+    # index does not name, so the index is marked stale first and cleared
+    # after: the next reader rebuilds instead of trusting a short list.
+    _index_mark_dirty()
+    if not keeps:
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
+        _index_set_member(session, False)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
     tmp.replace(path)
+    _index_set_member(session, True)
 
 
 def load(session: str) -> List[dict]:
@@ -116,6 +145,110 @@ def _save(session: str, rows: Iterable[dict]) -> None:
     doc = _read(session)
     doc["timers"] = list(rows)
     _write(session, doc)
+
+
+# --------------------------------------------------------------------------- #
+# the session index: who has a ledger, without walking every session directory
+# --------------------------------------------------------------------------- #
+def _index_file() -> Path:
+    return paths.daemon_dir() / INDEX_FILE
+
+
+def _index_doc() -> Optional[dict]:
+    """The index as it is on disk, or ``None`` when there is no usable one.
+
+    Re-read only when the file changed: the clock asks on every pass and the
+    answer is the same small document.
+    """
+    path = _index_file()
+    try:
+        stat = path.stat()
+    except OSError:
+        with _LOCK:
+            _INDEX_MEMO.update(key=None, doc=None)
+        return None
+    key = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    with _LOCK:
+        if _INDEX_MEMO["key"] == key:
+            return _INDEX_MEMO["doc"]
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        log.warning("agent timers: cannot read session index %s: %s", path, exc)
+        doc = None
+    if not (isinstance(doc, dict) and isinstance(doc.get("sessions"), list)):
+        if doc is not None:
+            log.warning("agent timers: session index %s is not a session list",
+                        path)
+        doc = None
+    with _LOCK:
+        _INDEX_MEMO.update(key=key, doc=doc)
+    return doc
+
+
+def _write_index(sessions: Iterable[str], *, dirty: bool = False) -> None:
+    path = _index_file()
+    doc = {"sessions": sorted({n for n in sessions if isinstance(n, str)}),
+           "dirty": bool(dirty)}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:  # a rebuild is always available; the clock survives
+        log.warning("agent timers: cannot write session index %s: %s", path, exc)
+        return
+    with _LOCK:
+        _INDEX_MEMO.update(key=None, doc=None)
+
+
+def _index_mark_dirty() -> None:
+    """Before a ledger changes: a crash now must not leave a short index."""
+    doc = _index_doc()
+    if doc is None or doc.get("dirty"):
+        return
+    _write_index(doc["sessions"], dirty=True)
+
+
+def _index_set_member(session: str, present: bool) -> None:
+    """Record that ``session`` now has (or no longer has) a ledger.
+
+    An absent index is left absent on purpose: a list built from this one
+    session would claim to be complete while other ledgers exist, and the
+    first read would then answer short. The next read scans once and writes a
+    complete index.
+    """
+    doc = _index_doc()
+    if doc is None:
+        return
+    names = set(doc["sessions"])
+    if present == (session in names):
+        if doc.get("dirty"):
+            _write_index(names)
+        return
+    if present:
+        names.add(session)
+    else:
+        names.discard(session)
+    _write_index(names)
+
+
+def _scan_sessions() -> List[str]:
+    """One walk of the sessions root: the first boot, or a recovery."""
+    root = paths.sessions_root()
+    try:
+        return sorted(p.parent.name for p in root.glob(f"*/{FILENAME}"))
+    except OSError as exc:  # an unreadable directory hides only itself
+        log.warning("agent timers: cannot scan %s: %s", root, exc)
+        return []
+
+
+def _rebuild_index() -> List[str]:
+    names = _scan_sessions()
+    _write_index(names)
+    log.info("agent timers: session index rebuilt from disk (%d session(s))",
+             len(names))
+    return names
 
 
 def _number(value: Any, name: str) -> float:
@@ -186,19 +319,33 @@ def remove_session(session: str) -> bool:
         path = ledger_file(session)
         if not path.exists():
             return False
+        _index_mark_dirty()
         with contextlib.suppress(FileNotFoundError):
             path.unlink()
+        _index_set_member(session, False)
     return True
 
 
 def session_names() -> List[str]:
-    """Sessions that have a timer ledger right now."""
-    root = paths.sessions_root()
-    try:
-        return sorted(p.parent.name for p in root.glob(f"*/{FILENAME}"))
-    except OSError as exc:  # an unreadable directory hides only itself
-        log.warning("agent timers: cannot scan %s: %s", root, exc)
-        return []
+    """Sessions that have a timer ledger right now.
+
+    Read from the index (one small file) instead of walking the sessions
+    root. The index is rebuilt from disk -- one walk, then it is stored --
+    when it is missing (first boot), unreadable, or was left ``dirty`` by a
+    process that died between the ledger write and the index write. A name
+    in the index whose ledger has since gone is dropped and the index is
+    rewritten; the walk's result and the index's answer are the same set.
+    """
+    doc = _index_doc()
+    if doc is None or doc.get("dirty"):
+        return _rebuild_index()
+    kept = [n for n in doc["sessions"]
+            if isinstance(n, str) and ledger_file(n).exists()]
+    if len(kept) != len(doc["sessions"]):
+        log.info("agent timers: dropped %d session(s) whose ledger is gone",
+                 len(doc["sessions"]) - len(kept))
+        _write_index(kept)
+    return sorted(kept)
 
 
 # --------------------------------------------------------------------------- #
