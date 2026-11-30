@@ -1098,6 +1098,73 @@ def test_a_released_grant_leaves_one_history_line_with_its_result(tmp_path):
     asyncio.run(run())
 
 
+def _window_clock(monkeypatch, offset: float) -> dict:
+    """Move only the window's monotonic clock -- the uptime the prune timer
+    reads -- as tests/test_window_max_wait.py moves its clock: asyncio keeps
+    the real one. Wall time stays real, so ``ended_at`` (a datetime) and the
+    retention cutoff (``time.time``) agree. ``clock["offset"]`` can be moved
+    later."""
+    real = time
+    clock = {"offset": offset}
+    monkeypatch.setattr(window_mod, "time", SimpleNamespace(
+        time=real.time,
+        monotonic=lambda: real.monotonic() + clock["offset"],
+        sleep=real.sleep,
+    ))
+    return clock
+
+
+def test_a_fresh_managers_first_record_is_in_the_file_on_a_long_up_host(
+    tmp_path, monkeypatch
+):
+    """claunch-n95vg.2: the prune clock started at 0.0, so on a host up for
+    more than HISTORY_PRUNE_EVERY the first record took the rewrite branch,
+    a background task under a running loop -- the file was missing right
+    after release. The clock now starts at construction."""
+    _window_clock(monkeypatch, 30 * 86400.0)  # a month of uptime
+
+    async def run():
+        w = _make(tmp_path)
+        grant = await w.acquire("targeted", session="a", pid=os.getpid())
+        assert w.release(grant["grant_id"])
+        assert not w._history_rewriting
+        lines = (tmp_path / "window-history.jsonl").read_text().splitlines()
+        assert [json.loads(l)["grant_id"] for l in lines] == [grant["grant_id"]]
+
+    asyncio.run(run())
+
+
+def test_the_hourly_rewrite_still_runs_once_its_interval_passes(
+    tmp_path, monkeypatch
+):
+    """The other half of claunch-n95vg.2: starting the prune clock at
+    construction defers the whole-log rewrite, it does not drop it."""
+    clock = _window_clock(monkeypatch, 0.0)
+    path = tmp_path / "window-history.jsonl"
+
+    async def run():
+        w = _make(tmp_path)
+        first = await w.acquire("targeted", session="a", pid=os.getpid())
+        assert w.release(first["grant_id"])
+        # A line only a whole-file rewrite (from memory) would drop.
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write('{"stray": true}\n')
+        clock["offset"] = window_mod.HISTORY_PRUNE_EVERY + 1.0
+        second = await w.acquire("targeted", session="b", pid=os.getpid())
+        assert w.release(second["grant_id"])
+        await asyncio.sleep(0)
+        deadline = time.monotonic() + 10
+        while w._history_rewriting and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert not w._history_rewriting, "the history rewrite did not land in 10 s"
+        rows = [json.loads(l) for l in path.read_text().splitlines()]
+        assert [r.get("grant_id") for r in rows] == [
+            first["grant_id"], second["grant_id"]
+        ]
+
+    asyncio.run(run())
+
+
 def test_a_result_needs_a_live_grant_and_known_fields(tmp_path):
     async def run():
         w = _make(tmp_path)
