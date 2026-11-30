@@ -14197,9 +14197,14 @@ def _merge_status(app) -> Dict[str, Any]:
 
 async def _merge_status_fix_issues(app, body: Dict[str, Any]) -> None:
     """Look up, per failed sweep job, the P1 fix issue handle-regression
-    filed (claunch-xavjh.8). The board listing is the cached one the Beads
-    tab reads, so this adds no ``br`` fork on a warm cache. A board that
-    cannot be read leaves ``fix_unknown`` on the job instead of a guess."""
+    filed (claunch-xavjh.8).
+
+    Reads the listing the daemon already holds (:meth:`Board.peek_issues`)
+    and never waits for a ``br`` fork (claunch-xle5f): a fork is 5-38 s on
+    this machine's boards, the detail is one field, and the tab's reader
+    gives up at 30 s. A board with no held listing starts one in the
+    background (:meth:`Board.warm_issues`) and leaves ``fix_unknown`` on the
+    job -- the same marker an unreadable board gets -- for this answer."""
     from . import merge_status
 
     board = app.get("beads")
@@ -14219,7 +14224,9 @@ async def _merge_status_fix_issues(app, body: Dict[str, Any]) -> None:
         roots[checkout] = root
         if root is not None and root not in rows_by_root:
             try:
-                rows_by_root[root] = await board.issues_or_stale(Path(root))
+                rows_by_root[root] = board.peek_issues(Path(root))
+                if rows_by_root[root] is None:
+                    board.warm_issues(Path(root))
             except Exception:  # noqa: BLE001 -- unknown, not missing
                 rows_by_root[root] = None
 
