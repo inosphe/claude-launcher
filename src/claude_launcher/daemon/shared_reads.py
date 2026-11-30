@@ -36,6 +36,14 @@ the peer or a cookie would leak one caller's answer to another.
 is :func:`daemon.api.build_app`'s default, so an app built without the
 daemon's configuration (every test) behaves as it always did.
 
+- **Persisted** (claunch-3gb17). A prebuilt answer is also written to disk,
+  and the next process serves it while it rebuilds its first one. A restart
+  used to mean the first request waited the whole cold build (255 s measured
+  on this daemon); the persisted bytes are served from the moment the
+  builder starts until the first fresh build lands, under the same
+  :data:`HARD_STALE` ceiling, and a file older than that -- or one this
+  process cannot read -- is discarded and the build runs as before.
+
 Freshness for a prebuilt route is decided by the builder's liveness, not by
 an age: while the builder thread is alive and has published, its stored bytes
 are served however old they are (:data:`HARD_STALE` is the hard ceiling for a
@@ -48,14 +56,18 @@ closes: a 4 s ``max_age`` against an 8 s build meant every poll rebuilt.
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
 import functools
 import hashlib
+import json
 import logging
+import os
 import statistics
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Dict, FrozenSet, Optional, Sequence, Tuple
 
 from aiohttp import web
@@ -115,6 +127,20 @@ BUILD_SAMPLES = 20
 #: read in a handful of query forms; the bound only matters to a client that
 #: makes up queries.
 KEEP = 32
+
+#: The schema tag of a persisted answer (claunch-3gb17). A file written under
+#: another tag -- an older daemon, a newer one after a shape change -- is
+#: discarded rather than reinterpreted; the build then runs as before.
+DISK_SCHEMA = 1
+
+#: The largest answer written to disk, in bytes. The warmed answers are
+#: dashboard reads; anything near this bound is not one of them.
+DISK_MAX_BYTES = 8 * 1024 * 1024
+
+#: How far into the future a persisted ``built_at`` may read before the file
+#: is treated as unreadable, in seconds -- two hosts' wall clocks disagree
+#: slightly and a small lead is not a reason to throw an answer away.
+DISK_CLOCK_SKEW = 60.0
 
 #: Methods that do not change anything, and so never invalidate.
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
@@ -269,6 +295,7 @@ class _Counters:
     prebuilds: int = 0
     prebuild_skipped: int = 0
     fallbacks: int = 0
+    restored: int = 0
     by: collections.Counter = field(default_factory=collections.Counter)
     build_seconds: collections.deque = field(
         default_factory=lambda: collections.deque(maxlen=BUILD_SAMPLES))
@@ -286,6 +313,9 @@ class _TargetState:
     #: Set by :meth:`SharedReads.wrote`: the next build must not back off.
     woken: bool = False
     warned_slow: bool = False
+    #: Wall-clock time the persisted answer now served was built at, by the
+    #: earlier process. ``None`` once a build of this process has replaced it.
+    restored_built_at: Optional[float] = None
     #: The keys this builder itself keeps warm. Only these may be served
     #: regardless of generation while it is alive, and only a miss on one of
     #: them is a builder fallback: any other key of the same name is written
@@ -304,8 +334,13 @@ class SharedReads:
                  clock: Callable[[], float] = time.monotonic,
                  rules: Optional[Dict[str, Invalidation]] = None,
                  overrides: Optional[Dict[str, float]] = None,
-                 prebuild: Sequence[PrebuildTarget] = ()) -> None:
+                 prebuild: Sequence[PrebuildTarget] = (),
+                 disk_dir: Optional[Path] = None) -> None:
         self.max_age = max(0.0, float(max_age or 0.0))
+        #: Where published answers are kept between processes, or ``None``
+        #: for a store that lives only this process's lifetime (every test
+        #: that does not ask for the daemon's directory).
+        self.disk_dir = Path(disk_dir) if disk_dir is not None else None
         self.keep = keep
         self.clock = clock
         self.rules = INVALIDATES if rules is None else rules
@@ -376,6 +411,10 @@ class SharedReads:
             # A caller with no loop running has nothing to schedule on; the
             # builder still builds, it only cannot start a branch read.
             self.daemon_loop = None
+        # Before the thread starts, so the first read of every warmed key is
+        # answered from the previous process's bytes while this one rebuilds
+        # (claunch-3gb17). Nothing restored: the build runs as before.
+        self.restore()
         self._builder = _Builder(self)
         self._builder.start()
 
@@ -437,7 +476,146 @@ class SharedReads:
             state = self._builder_states.get(name)
             if state is not None:
                 state.last_publish = done_at
+                state.restored_built_at = None
+        self._persist(key, stored)
         return stored
+
+    # -- what survives the process (claunch-3gb17) ----------------------
+
+    def _disk_path(self, key: tuple) -> Path:
+        """The file one key's answer is kept in, stable across processes."""
+        blob = json.dumps([key[0], key[1], [list(pair) for pair in key[2]]],
+                          ensure_ascii=False, sort_keys=True)
+        return self.disk_dir / (hashlib.sha1(blob.encode("utf-8")).hexdigest() + ".json")
+
+    def _persist(self, key: tuple, stored: _Stored) -> None:
+        """Write one warmed answer, so a restart need not rebuild it blind.
+
+        Only the keys the builder itself warms are written: they are the ones
+        this store is allowed to serve regardless of generation. A failure
+        here is not the daemon's -- the in-memory answer is already stored
+        and the build path does not depend on the file.
+        """
+        if self.disk_dir is None or not self._prebuilt(key[0]):
+            return
+        state = self._builder_states.get(key[0])
+        if state is None or key not in state.spec_keys:
+            return
+        if len(stored.body) > DISK_MAX_BYTES:
+            return
+        record = {
+            "schema": DISK_SCHEMA,
+            "name": key[0],
+            "path": key[1],
+            "query": [list(pair) for pair in key[2]],
+            "built_at": time.time(),
+            "status": stored.status,
+            "headers": [list(pair) for pair in stored.headers],
+            "compress": stored.compress,
+            "extra": stored.extra,
+            "body": base64.b64encode(stored.body).decode("ascii"),
+        }
+        try:
+            payload = json.dumps(record, ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError):
+            # An answer this module cannot write down is still served from
+            # memory; the next process simply builds it again.
+            LOG.debug("shared-reads: answer for %r is not persistable", key)
+            return
+        target = self._disk_path(key)
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        try:
+            self.disk_dir.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(payload)
+            os.replace(tmp, target)
+        except OSError:
+            LOG.debug("shared-reads: could not persist %r", key, exc_info=True)
+
+    def restore(self) -> int:
+        """Serve what the previous process wrote, until this one rebuilds.
+
+        Returns how many answers were taken. A file this process cannot read,
+        a schema it does not know, a key the target no longer warms, or bytes
+        older than :data:`HARD_STALE` are discarded -- each of them leaves the
+        answer to the build, which is what ran before this feature.
+        """
+        if self.disk_dir is None or not self.enabled:
+            return 0
+        try:
+            files = sorted(self.disk_dir.glob("*.json"))
+        except OSError:
+            return 0
+        now_wall = time.time()
+        now = self.clock()
+        restored = 0
+        for path in files:
+            record = self._read_record(path)
+            if record is None:
+                self._discard(path)
+                continue
+            name = record["name"]
+            state = self._builder_states.get(name)
+            if state is None or record["key"] not in state.spec_keys:
+                self._discard(path)
+                continue
+            age = now_wall - record["built_at"]
+            if age > HARD_STALE or age < -DISK_CLOCK_SKEW:
+                self._discard(path)
+                continue
+            stored = record["stored"]
+            with self._lock:
+                if record["key"] in self._stored:
+                    # Something in this process already answered this key;
+                    # a file cannot be fresher than that.
+                    continue
+                self._stored[record["key"]] = stored
+                self._stored.move_to_end(record["key"])
+                state.last_publish = now
+                state.restored_built_at = record["built_at"]
+                self._counters[name].restored += 1
+            restored += 1
+        if restored:
+            LOG.info("shared-reads: restored %d answers from %s",
+                     restored, self.disk_dir)
+        return restored
+
+    def _read_record(self, path: Path) -> Optional[dict]:
+        """One persisted answer as a record, or ``None`` if it is unusable."""
+        try:
+            record = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(record, dict) or record.get("schema") != DISK_SCHEMA:
+            return None
+        name = record.get("name")
+        if not isinstance(name, str) or name not in self._builder_states:
+            return None
+        query = record.get("query")
+        if not isinstance(query, list):
+            return None
+        try:
+            key = (name, record.get("path"), tuple(tuple(pair) for pair in query))
+            built_at = float(record.get("built_at"))
+            body = base64.b64decode(record.get("body") or "", validate=True)
+            headers = tuple((str(k), str(v)) for k, v in record.get("headers") or ())
+            extra = record.get("extra") or {}
+            status = int(record.get("status") or 200)
+        except (TypeError, ValueError):
+            return None
+        if status != 200 or len(body) > DISK_MAX_BYTES or not isinstance(extra, dict):
+            return None
+        stored = _Stored(generation=self._generation_of(name), done_at=self.clock(),
+                         status=status, headers=headers, body=body,
+                         compress=bool(record.get("compress")), extra=dict(extra))
+        return {"name": name, "key": key, "built_at": built_at, "stored": stored}
+
+    @staticmethod
+    def _discard(path: Path) -> None:
+        """Drop a file this process will not use; the next build rewrites it."""
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
     async def _build_one(self, target: PrebuildTarget, spec: Prebuild) -> Optional[bytes]:
         request = _PrebuildRequest(self._app, spec.path, spec.query)
@@ -633,6 +811,9 @@ class SharedReads:
                     "prebuilds": c.prebuilds,
                     "prebuild_skipped": c.prebuild_skipped,
                     "fallbacks": c.fallbacks,
+                    "restored": c.restored,
+                    "restored_built_at": (
+                        None if state is None else state.restored_built_at),
                     "publish_age_s": (
                         None if state is None or state.last_publish is None
                         else round(now - state.last_publish, 3)),

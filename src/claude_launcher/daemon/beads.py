@@ -3091,8 +3091,12 @@ class Board:
         self._policy_seen: Dict[str, tuple] = {}
         #: Per board directory, one :meth:`_ensure_policy` at a time: its
         #: stamp and write run in worker threads, so two calls for one board
-        #: would otherwise both see "not looked at" and both write.
-        self._policy_locks: Dict[str, asyncio.Lock] = {}
+        #: would otherwise both see "not looked at" and both write. A
+        #: ``threading.Lock``, not an ``asyncio.Lock``: this runs on the
+        #: daemon loop and on the shared-reads builder's own loop, and an
+        #: asyncio lock made on one refuses to be taken on the other
+        #: ("waiters:12 is bound to a different event loop", claunch-zsw76).
+        self._policy_locks: Dict[str, threading.Lock] = {}
         #: roots whose board was already asked for (and given) claunch's
         #: custom status/type declarations. See :meth:`_ensure_declared`.
         self._declared: Dict[str, bool] = {}
@@ -3544,14 +3548,28 @@ class Board:
                 return (beads_dir.is_dir(), None)
 
         key = str(beads_dir)
-        async with self._policy_locks.setdefault(key, asyncio.Lock()):
+        # The common case is "already checked this exact file": two stats
+        # (already off the loop) answer it, and the lock is never taken
+        # (claunch-zsw76). The write itself stays under the lock, where the
+        # stamp is taken again -- a policy changed between the two reads is
+        # still caught.
+        now = await asyncio.to_thread(stamp)
+        if self._policy_seen.get(key) == now:
+            return
+        lock = self._policy_locks.setdefault(key, threading.Lock())
+        await asyncio.to_thread(lock.acquire)
+        try:
             await self._ensure_policy_locked(
-                beads_dir, root, key, target, stamp, backend)
+                beads_dir, root, key, target, stamp, backend, now=now)
+        finally:
+            lock.release()
 
     async def _ensure_policy_locked(self, beads_dir: Path, root: Optional[Path],
                                     key: str, target: Path, stamp,
-                                    backend: Optional[BoardBackend] = None) -> None:
-        now = await asyncio.to_thread(stamp)  # two stats: off the loop (claunch-0ephi.4)
+                                    backend: Optional[BoardBackend] = None, *,
+                                    now: Optional[tuple] = None) -> None:
+        if now is None:
+            now = await asyncio.to_thread(stamp)  # two stats: off the loop (claunch-0ephi.4)
         if self._policy_seen.get(key) == now:
             return
         if backend is None:
