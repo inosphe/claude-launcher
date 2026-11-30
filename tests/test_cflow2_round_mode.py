@@ -138,7 +138,7 @@ def test_the_investigation_round_rule_is_conditional_on_the_round_kind():
     doc = _doc()
     rule = doc["rules"]["investigation-round"]
     assert rule["when"] == "$data.round_kind.kind == 'investigation'"
-    assert set(rule["deliver"]) == {"wrapup", "round-report"}
+    assert set(rule["deliver"]) == {"wrapup"}
 
 
 # --------------------------------------------------------------------------- #
@@ -372,7 +372,7 @@ def test_design_wrapup_requires_its_own_record_and_leaves_followups_open():
     doc = _doc()
     rule = doc["rules"]["design-round"]
     assert rule["when"] == "$data.round_kind.kind == 'design'"
-    assert set(rule["deliver"]) == {"wrapup", "round-report"}
+    assert set(rule["deliver"]) == {"wrapup"}
 
 
 # --------------------------------------------------------------------------- #

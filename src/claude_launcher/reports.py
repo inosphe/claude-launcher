@@ -457,3 +457,69 @@ def save(
         return dest
     shutil.copyfile(source, dest)
     return dest
+
+
+# -- the landing-status line (claunch-1uvx5.6) -------------------------------
+#
+# improv-worker-v2 writes the round report while the round waits for its
+# landing, so the page is finished before the landing's outcome exists. The
+# page carries one element marked with :data:`LANDING_ATTR` for that outcome,
+# and the workflow fills it after the round closes with ``claunch report
+# stamp`` -- only that element's text changes, the rest of the page is never
+# rewritten. A page without the element gets the line inserted right after
+# ``<body>``, so a page written by hand (or by an older prompt) still ends
+# with a status line.
+
+#: The attribute that marks the landing-status element.
+LANDING_ATTR = "data-claunch-landing"
+
+_LANDING_RE = re.compile(
+    r"(?P<open><(?P<tag>[A-Za-z][A-Za-z0-9]*)\b[^>]*\b" + LANDING_ATTR + r"\b[^>]*>)"
+    r"(?P<body>.*?)(?P<close></(?P=tag)\s*>)",
+    re.S | re.I,
+)
+_BODY_RE = re.compile(r"<body\b[^>]*>", re.I)
+
+
+def _escape(text: str) -> str:
+    return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def stamp_landing(path: Path, text: str) -> str:
+    """Put ``text`` into the page's landing-status element.
+
+    Returns ``"replaced"`` when the marked element was there and
+    ``"inserted"`` when the line was added after ``<body>``. Raises
+    :class:`ReportError` when the file is not a report under the report
+    store, or when it has neither the element nor a ``<body>`` tag.
+    """
+    path = Path(path)
+    try:
+        root = paths.reports_root().resolve()
+        real = path.resolve()
+    except OSError as exc:
+        raise ReportError(f"cannot resolve {path}: {exc}") from None
+    if root not in real.parents:
+        raise ReportError(f"{path} is not in the report store {root}")
+    if not is_report(real):
+        raise ReportError(f"{path} is not a readable report")
+    text = " ".join(str(text or "").split())
+    if not text:
+        raise ReportError("no landing-status text to stamp")
+    page = real.read_text(encoding="utf-8")
+    safe = _escape(text)
+    m = _LANDING_RE.search(page)
+    if m:
+        page = page[:m.start("body")] + safe + page[m.end("body"):]
+        how = "replaced"
+    else:
+        b = _BODY_RE.search(page)
+        if not b:
+            raise ReportError(f"{path} has no {LANDING_ATTR} element and no <body> tag")
+        line = f'\n<p {LANDING_ATTR}>{safe}</p>\n'
+        page = page[:b.end()] + line + page[b.end():]
+        how = "inserted"
+    tmp = real.with_name(real.name + ".stamp.tmp")
+    tmp.write_text(page, encoding="utf-8")
+    tmp.replace(real)
+    return how

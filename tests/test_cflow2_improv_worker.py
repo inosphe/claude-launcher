@@ -135,8 +135,10 @@ PROCEDURES = {"resolve-issue", "workspace", "item", "land", "settle",
               "worker-round", "queue-recheck", "confirm-landed", "round-kind-set"}
 
 # prior-context, targeted-test and merge-ready are the driver's (claunch-onbdf):
-# a read-only delegate has no shell on the claude harness.
-DELEGATED = {"round-report"}
+# a read-only delegate has no shell on the claude harness. round-report left
+# this set in claunch-1uvx5.6: it is an engine invoke of a forkable procedure
+# now, written by a quick-fork of the driver (test_round_report_flow).
+DELEGATED: set = set()
 DRIVER_RUN = {"prior-context", "targeted-test", "merge-ready"}
 
 
@@ -4568,20 +4570,14 @@ def test_wrapup_leaves_the_html_report_to_round_report():
     assert doc["nodes"]["wrapup"]["returns"]["ok"]["gaps"] == "list?"
 
 
-def test_v2_wrapup_artifacts_reach_the_round_report():
+def test_v2_wrapup_landing_is_the_reports_status_line():
+    """claunch-1uvx5.6: the wrapup's ``landing`` sentence is stamped into the
+    round report, so the wrapup says so and keeps its report in data."""
     doc = _safe_yaml(V2)
     assert doc["nodes"]["wrapup"]["returns"]["ok"]["artifacts"] == "list?"
-    words = _words(doc["nodes"]["round-report"]["prompt"])
-    assert "${result.wrapup.value.artifacts}" in words
-
-
-def test_round_report_reads_the_round_records_before_writing():
-    doc = _safe_yaml(V2)
-    node = doc["nodes"]["round-report"]
-    words = _words(node["prompt"])
-    assert "${result.wrapup.value.gaps}" in words
-    # a spawned child first (claunch-xjbrh)
-    assert node["executor"][0] == "session"
+    words = _words(doc["nodes"]["wrapup"]["prompt"])
+    assert "claunch report stamp" in words
+    assert "round-report" not in doc["nodes"]
 
 
 # -- claunch-5itbf: an unroutable peer review is the agent's recorded choice ---

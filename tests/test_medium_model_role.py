@@ -208,24 +208,26 @@ def test_slot_route_reads_the_workflow_default(home):
     assert cflow2_exec.slot_route(r, node) == ({"model": "medium"}, None)
 
 
-def test_an_included_task_keeps_its_workflows_slot(home):
-    """A definition that includes improv-worker-v2 gets its round-report task,
-    and that task's slot stays ``improv-worker-v2/report``: the including
-    file declares no ``routing_slots`` of its own, and the person's setting
-    for the report slot applies there too."""
-    import textwrap
-    from claude_launcher.cflow2 import layers
-    pm = textwrap.dedent("""\
-        cflow: 2
-        name: pm-like
-        include: [improv-worker-v2]
-        body:
-          - call: worker-round
-        """)
-    chart = frontend.compile_text(pm, source="pm-like.yaml",
-                                  resolve_include=layers.resolver())
-    node = next(n for n in chart.nodes.values() if n.label == "round-report")
-    assert node.props["routing_slot_id"] == "improv-worker-v2/report"
+def test_an_included_task_keeps_its_workflows_slot(home, tmp_path):
+    """A definition that includes a library's task gets that task's slot as
+    ``<library>/<slot>``: the including file declares no ``routing_slots`` of
+    its own, and the person's setting for the library's slot applies there
+    too. (improv-worker-v2's round-report was the real case until
+    claunch-1uvx5.6 moved the report to a quick-fork invoke and removed its
+    ``report`` slot; the rule is kept on a library of the same shape.)"""
+    lib = tmp_path / "lib.yaml"
+    lib.write_text("cflow: 2\nname: lib\nrouting_slots:\n  report:\n"
+                   "    label: report writer\n    model: true\n"
+                   "    default: {model: medium}\nnodes:\n"
+                   "  t: {prompt: x, returns: {ok: {path: str}}, executor: [session],"
+                   " routing_slot: report}\n"
+                   "procedures:\n  p:\n    body: [t]\nbody: [t]\n",
+                   encoding="utf-8")
+    chart = frontend.compile_text("cflow: 2\nname: pm-like\ninclude: [lib]\n"
+                                  "body:\n  - call: p\n", source="pm-like.yaml",
+                                  resolve_include=lambda n: lib if n == "lib" else None)
+    node = next(n for n in chart.nodes.values() if n.label == "t")
+    assert node.props["routing_slot_id"] == "lib/report"
 
     class _Run:
         pass

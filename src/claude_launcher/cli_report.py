@@ -4,8 +4,9 @@ A session ending a round writes one HTML page and the daemon indexes it under
 the session's name. This command is the whole interface to that: ``path`` says
 where to write, ``save`` takes a page written elsewhere, ``ls`` shows what a
 session has left, and ``check`` is the exit code a workflow's ``verify`` can
-gate on. See :mod:`claude_launcher.reports` for the naming and location rules
-and why they are what they are.
+gate on, and ``stamp`` fills a written page's landing-status line once the
+round's landing is known (claunch-1uvx5.6). See :mod:`claude_launcher.reports`
+for the naming and location rules and why they are what they are.
 
 ``--name <purpose>`` turns any of them from the round report to an *artifact*:
 a page filed the same way for any purpose, at any point of a round. Without
@@ -185,6 +186,54 @@ def _cmd_check(args: argparse.Namespace) -> int:
     return 1
 
 
+#: ``report stamp`` exit code when there is nothing to stamp (no page path, no
+#: status text, or the page is gone). Not 1: a workflow runs ``stamp`` as a
+#: wait probe, where 1 means "not yet" and would poll again for an answer that
+#: will not change.
+STAMP_NOTHING = 3
+
+
+def _run_value(env_name: str, key: str) -> str:
+    """One field of a cflow v2 data value the engine put in the probe's
+    environment as JSON (``CFLOW_DATA_<NAME>``)."""
+    raw = os.environ.get(env_name) or ""
+    try:
+        doc = json.loads(raw) if raw else None
+    except ValueError:
+        return ""
+    if not isinstance(doc, dict):
+        return ""
+    value = doc.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _cmd_stamp(args: argparse.Namespace) -> int:
+    """Fill the landing-status line of a written round report.
+
+    ``--from-run`` reads both halves from the cflow v2 run that runs this
+    command as a probe: the page path from ``CFLOW_DATA_ROUND_REPORT`` (what
+    the report procedure returned) and the line from ``CFLOW_DATA_ROUND_CLOSE``
+    (the wrapup report's ``landing`` field). ``--path``/``--text`` override
+    either half.
+    """
+    path = args.path or (_run_value("CFLOW_DATA_ROUND_REPORT", "path") if args.from_run else "")
+    text = args.text or (_run_value("CFLOW_DATA_ROUND_CLOSE", "landing") if args.from_run else "")
+    if not path:
+        print("nothing to stamp: no report path (the round wrote no page)", file=sys.stderr)
+        return STAMP_NOTHING
+    if not text:
+        print("nothing to stamp: no landing-status text", file=sys.stderr)
+        return STAMP_NOTHING
+    if not Path(path).is_file():
+        print(f"nothing to stamp: {path} does not exist", file=sys.stderr)
+        return STAMP_NOTHING
+    if not text.startswith("착지 상태"):
+        text = f"착지 상태: {text}"
+    how = reports.stamp_landing(Path(path), text)
+    print(f"stamped ({how}): {path}: {text}")
+    return 0
+
+
 def check_main(argv: Optional[List[str]] = None) -> int:
     """``report check`` without building the whole CLI — the gate's entry point.
 
@@ -305,6 +354,26 @@ def register(sub) -> None:
     )
     p_check.add_argument("--issue", help="require the report to be for this issue")
     p_check.set_defaults(report_func=_cmd_check)
+
+    p_stamp = rsub.add_parser(
+        "stamp",
+        help="fill a written report's landing-status line (data-claunch-landing)",
+        description=(
+            "Replace the text of the page's element marked data-claunch-landing "
+            "(or insert that line after <body>) and change nothing else. A "
+            "workflow runs it after the round closes, so a report written while "
+            "the round waited for its landing still ends with the landing's "
+            "outcome. Exit 0 stamped, 3 nothing to stamp, 2 error."
+        ),
+    )
+    p_stamp.add_argument("--path", help="the report file (default with --from-run: the run's round_report.path)")
+    p_stamp.add_argument("--text", help="the status line (default with --from-run: the wrapup's landing field)")
+    p_stamp.add_argument(
+        "--from-run", action="store_true",
+        help="read the path and the line from the cflow v2 probe environment "
+        "(CFLOW_DATA_ROUND_REPORT, CFLOW_DATA_ROUND_CLOSE)",
+    )
+    p_stamp.set_defaults(report_func=_cmd_stamp, func=_cmd)
 
     for parser in (p_path, p_save, p_ls, p_check):
         parser.add_argument(

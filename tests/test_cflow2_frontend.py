@@ -979,12 +979,11 @@ def test_session_workflow_must_be_a_name():
     assert "session_workflow must be a workflow name" in msg
 
 
-def test_the_round_report_child_runs_the_oneshot_job():
-    """improv-worker-v2's round-report child gets a run of its own, so the
-    daemon's v2 kill-on-end ends it once it is done (claunch-pbh7k)."""
-    chart = layers.load("improv-worker-v2", None)
-    [node] = [n for n in chart.nodes.values() if n.label == "round-report"]
-    assert node.get("session_workflow") == "oneshot-job-v2"
+def test_the_oneshot_job_is_a_plain_workflow():
+    """oneshot-job-v2 is the run a ``session_workflow`` child drives, so the
+    daemon's v2 kill-on-end ends it once it is done (claunch-pbh7k).
+    improv-worker-v2's round-report used it until claunch-1uvx5.6 moved the
+    report to a quick-fork invoke; the job stays for any session task."""
     job = layers.load("oneshot-job-v2", None)
     assert job.kind == "workflow" and not (job.meta or {}).get("recur")
     assert set((job.meta or {}).get("inputs") or {}) == {

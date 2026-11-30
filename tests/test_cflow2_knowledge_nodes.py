@@ -65,7 +65,7 @@ def test_nodes_stand_right_after_the_category_nodes():
     # claunch-ar8jn: the glossary drafts stand right after the knowledge
     # records and before the round report.
     seq, i = _find(doc["procedures"], "glossary-post") or _find(doc["body"], "glossary-post")
-    assert seq[i - 1]["id"] == "knowledge-post" and seq[i + 1] == "round-report"
+    assert seq[i - 1]["id"] == "knowledge-post" and seq[i + 1]["id"] == "round-report-write"
     assert seq[i]["cond"][0]["then"] == ["glossary-draft"]
 
 

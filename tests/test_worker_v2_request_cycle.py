@@ -92,7 +92,10 @@ def _chart(tmp_path):
     # the cycle's steps after the wait (confirm-landed, landing-status, the
     # landed return) are other modules' to pin, and the choice's ``landed``
     # returns from ``land`` directly, so this drive never reaches them.
-    keep = cycle["loop"]["do"][:3]
+    # the round report's async invoke (claunch-1uvx5.6) is test_round_report_flow's
+    # to pin; without its await (cut below) the compiler refuses the handle.
+    keep = [s for s in cycle["loop"]["do"]
+            if not (isinstance(s, dict) and s.get("id") == "round-report-early")][:3]
     assert keep[1] == "landing-nudge"   # the request nudge, right after the request
     cycle["loop"]["do"] = keep
     # the stand-ins keep the real result schemas: a renamed field must break here
