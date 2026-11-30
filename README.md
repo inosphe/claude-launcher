@@ -6091,8 +6091,9 @@ REST endpoints (JSON, `Bearer` or cookie auth; `/api/health` is open):
 | POST   | `/api/workspaces`              | register one — `{"path": "...", "name": "..."}`; `400` (with the reason) if the directory is not there |
 | DELETE | `/api/workspaces/{name}`       | unregister one; the directory itself is untouched |
 | GET    | `/api/harnesses`               | declared harnesses, each with `available` (is it installed on this machine) and `builtin` |
-| GET/POST | `/api/mesh`                  | list meshes (+ relay status) / create `{name}` |
+| GET/POST | `/api/mesh`                  | the mesh index — one row per mesh (name, project, `member_count`, `messages`, `last_activity`, `def_rev`, `rev`) + relay status, no roster; `?since=<stamp>` answers only the meshes changed since that answer (`partial`, `removed`), `ETag`/`If-None-Match` answers 304 / create `{name}` |
 | GET/DELETE | `/api/mesh/{mesh}`         | members + reachability / remove |
+| GET    | `/api/mesh/{mesh}/members`     | the roster a page at a time: `?state=` (default `current`), `?limit=` (default 200, at most 500), `?cursor=` (the previous page's `next_cursor`); `?usage=1` adds `pending`/`owed`, `?links=1` each row's reachable members; the first page carries `mesh` and `relay` |
 | POST   | `/api/mesh/{mesh}/members`     | `{session, handle?, role?, code?}` — enrol a session; `{mesh}` may be `mesh@machine` (201 admitted, 202 pending approval) |
 | DELETE | `/api/mesh/{mesh}/members/{handle}` | remove a member |
 | GET/POST | `/api/mesh/{mesh}/messages`  | history (`?limit=`) / send `{from, to, body, external?}` |

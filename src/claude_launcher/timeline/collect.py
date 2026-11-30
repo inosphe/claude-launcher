@@ -50,6 +50,12 @@ from .ledger import Ledger
 
 log = logging.getLogger("timeline.collect")
 
+#: How long a mesh's roster read by the ``meshes`` collector is kept when the
+#: mesh's index row has not moved, in seconds (claunch-wj2xp). Which members
+#: are current changes with their sessions' lifecycle, which the row does
+#: not carry; ten runs of the 60 s slow loop bound that staleness.
+MESH_ROSTER_MAX_AGE = 600.0
+
 #: Sessions with no activity for longer than this are not read at all.
 SESSION_HORIZON = timedelta(days=14)
 #: Transcript records read per session per refresh.
@@ -180,6 +186,10 @@ class Collector:
         self._sessions: Dict[str, dict] = {}
         self._gate_how: Dict[str, Optional[tuple]] = {}  # gate key -> (state, closer) from its run
         self.kick = asyncio.Event()  # set by the command side: re-read now
+        # The mesh index and rosters between runs (`meshes`, claunch-wj2xp).
+        self._mesh_stamp = ""
+        self._mesh_rows: Dict[str, dict] = {}
+        self._mesh_rosters: Dict[str, tuple] = {}  # name -> (monotonic, rows)
 
     # -- bookkeeping ---------------------------------------------------------
     def _ok(self, name: str, n: int = 0) -> None:
@@ -745,19 +755,72 @@ class Collector:
         return len(assign)
 
     async def meshes(self) -> int:
-        data = await self.c.get("/api/mesh")
+        """Every mesh's current roster, read incrementally (claunch-wj2xp).
+
+        The mesh list is an index now: one row per mesh and a ``stamp``.
+        This keeps the index and each mesh's roster between runs, sends the
+        stamp back as ``since`` so only the meshes that changed come back,
+        and reads a roster (``/api/mesh/<name>/members``, a page at a time)
+        only for a mesh whose row changed or whose roster was read more than
+        :data:`MESH_ROSTER_MAX_AGE` ago -- the members' lifecycle (which of
+        them are current) moves without the row moving. It used to read the
+        whole fleet's rosters and member graphs in one answer every run:
+        29.5 MB on the daemon that measured it.
+        """
+        data = await self.c.get("/api/mesh", since=self._mesh_stamp or None)
+        if not data.get("partial"):
+            self._mesh_rows = {}
+        for name in data.get("removed") or []:
+            self._mesh_rows.pop(name, None)
+            self._mesh_rosters.pop(name, None)
+        changed = set()
+        for row in data.get("meshes") or []:
+            self._mesh_rows[row["name"]] = row
+            changed.add(row["name"])
+        for name in list(self._mesh_rosters):
+            if name not in self._mesh_rows:
+                del self._mesh_rosters[name]
+        now = time.monotonic()
+        for name in self._mesh_rows:
+            held = self._mesh_rosters.get(name)
+            if held is not None and name not in changed and now - held[0] < MESH_ROSTER_MAX_AGE:
+                continue
+            try:
+                rows = await self._mesh_roster(name)
+            except DaemonError as exc:
+                if exc.status in (400, 404):
+                    continue  # gone between the index and the roster read
+                raise
+            self._mesh_rosters[name] = (now, rows)
+        self._mesh_stamp = data.get("stamp") or ""
         out = []
-        for m in data.get("meshes") or []:
+        for name, m in self._mesh_rows.items():
+            members = (self._mesh_rosters.get(name) or (0, []))[1]
             out.append({"name": m.get("name"), "project": m.get("project"),
                         "members": [{"session": x.get("session"), "handle": x.get("handle"),
                                      "role": x.get("role"), "parent": x.get("parent"),
                                      "joined_at": norm_t(x.get("joined_at"))}
-                                    for x in m.get("members") or []]})
+                                    for x in members]})
         self.l.put_ref("refs", "meshes", out)
         self.l.put_ref("refs", "relay", data.get("relay") or {})
         projects = await self.c.get("/api/projects")
         self.l.put_ref("refs", "projects", [p.get("name") for p in projects.get("projects") or []])
         return len(out)
+
+    async def _mesh_roster(self, name: str) -> List[dict]:
+        """``name``'s current members, every page of them, one request after
+        another."""
+        from urllib.parse import quote
+
+        rows: List[dict] = []
+        cursor = None
+        while True:
+            page = await self.c.get(f"/api/mesh/{quote(name, safe='@')}/members",
+                                    cursor=cursor)
+            rows.extend(page.get("members") or [])
+            cursor = page.get("next_cursor")
+            if not cursor:
+                return rows
 
     # -- landing queue (leader merges) ---------------------------------------
     def leader_sessions(self) -> set:

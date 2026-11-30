@@ -236,9 +236,13 @@ class _WizClient:
             if self.fail is not None:
                 raise self.fail
             return self.single
+        # The index and the paged roster (claunch-wj2xp).
         if path == "/api/mesh":
-            return {"meshes": [{"name": "m", "members": [
-                {"session": r["name"], "handle": "h-" + r["name"]} for r in self.rows]}]}
+            return {"meshes": [{"name": "m", "member_count": len(self.rows)}]}
+        if path == "/api/mesh/m/members":
+            return {"members": [
+                {"session": r["name"], "handle": "h-" + r["name"]} for r in self.rows],
+                "next_cursor": None}
         return {}
 
 

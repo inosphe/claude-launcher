@@ -944,12 +944,15 @@ def test_daemon_sources_exclude_dead_local_members_from_connect_picker():
         {"name": "killed", "status": "exited"},
         {"name": "archived", "status": "exited", "archived_at": "now"},
     ]
-    sources._cache["meshes"] = [{"name": "team", "members": [
+    # The index row, and the roster its paged route answered
+    # (claunch-wj2xp).
+    sources._cache["meshes"] = [{"name": "team", "member_count": 4}]
+    sources._cache["roster:team"] = [
         {"handle": "live", "session": "live", "local": True},
         {"handle": "killed", "session": "killed", "local": True},
         {"handle": "archived", "session": "archived", "local": True},
         {"handle": "remote", "session": "remote", "local": False},
-    ]}]
+    ]
 
     assert sources.members("team") == ["live", "remote"]
 

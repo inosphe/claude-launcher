@@ -1614,6 +1614,7 @@ def build_app(
     r.add_delete("/api/mesh/outgoing/{rid}", h_mesh_outgoing_cancel)
     r.add_get("/api/mesh/{mesh}", h_mesh_get)
     r.add_delete("/api/mesh/{mesh}", h_mesh_delete)
+    r.add_get("/api/mesh/{mesh}/members", h_mesh_members)
     r.add_post("/api/mesh/{mesh}/members", h_mesh_join)
     r.add_delete("/api/mesh/{mesh}/members/{handle}", h_mesh_leave)
     r.add_patch("/api/mesh/{mesh}/members/{handle}/subroles", h_mesh_member_subroles)
@@ -11372,18 +11373,35 @@ def _mesh_mgr(request: web.Request) -> MeshManager:
 async def h_mesh_list(request: web.Request) -> web.Response:
     mm = _mesh_mgr(request)
     view = str(request.query.get("view") or "")
-    rail_view = view == "rail"
     # ``?project=`` narrows to one project's meshes; absent = every mesh.
     project_filter = str(request.query.get("project") or "").strip()
-    # ``?state=`` is the roster filter of every mesh in the full answer, as on
-    # /api/mesh/<name>; absent = the current members (claunch-cj2th).
+    # ``?state=`` is the roster filter of the reviewers and picker views, as
+    # on /api/mesh/<name>; absent = the current members (claunch-cj2th).
     state = str(request.query.get("state") or mesh_mod.DEFAULT_MEMBER_STATE)
-    if not rail_view and not mesh_mod.valid_member_state(state):
+    if view in ("reviewers", "picker") and not mesh_mod.valid_member_state(state):
         return json_error(400, f"invalid member state: {state!r}")
+    if view not in ("requests", "reviewers", "picker", "rail"):
+        if view:
+            return json_error(
+                400, f"unknown view {view!r}: the list answers rail, requests, "
+                "reviewers or picker, and with no view the index of meshes"
+            )
+        # The index (claunch-wj2xp). The full answer this replaced carried
+        # every mesh's roster and member graph -- 29.5 MB in 4.6-7.3 s on
+        # this fleet -- and a roster filter came with it. A caller that
+        # still sends one is told where a roster is read now, instead of
+        # getting rows without it.
+        for key in ("state", "cursor", "limit"):
+            if key in request.query:
+                return json_error(
+                    400, f"'{key}' reads one mesh's roster: GET "
+                    f"/api/mesh/<name>/members?{key}=... (the list is an index)"
+                )
+        return _mesh_index_answer(request, mm, project_filter)
     meshes = [m for m in mm.list() if projects.matches(m.project, project_filter)]
     # The caller-shaped views (claunch-9ou8p). Each answers one reader with
-    # what that reader uses, because the full answer is 29,085,565 B on this
-    # fleet and no caller reads more than a slice of it:
+    # what that reader uses, because the full answer was 29,085,565 B on
+    # this fleet and no caller read more than a slice of it:
     #   requests  -- ``claunch mesh requests``: pending join requests, the
     #                outgoing list and the relay badge (69,037 B).
     #   reviewers -- ``workspace_check``: the local reviewer sessions.
@@ -11397,8 +11415,8 @@ async def h_mesh_list(request: web.Request) -> web.Response:
             "relay": _relay_rail(request.app["relay_state"]()),
         })
     if view == "reviewers":
-        # Same ``?state=`` filter as the full answer (default ``current``), so
-        # a caller that switches views sees the same reviewer set.
+        # Same ``?state=`` filter as /api/mesh/<name> (default ``current``),
+        # so a caller that switches reads sees the same reviewer set.
         return json_response({
             "meshes": [mm.mesh_reviewers_info(m, state=state) for m in meshes],
         })
@@ -11412,33 +11430,142 @@ async def h_mesh_list(request: web.Request) -> web.Response:
             if mm.holds_local_session(m, session)
         ]
         return json_response({"meshes": found})
-    if rail_view:
-        # The rail view is what the sidebar polls: names, local members and
-        # counts. The member graph (every pair of every member, with its
-        # state) was 480KB of the 525KB full answer on a nine-mesh daemon,
-        # and only the mesh page and the flow view draw it -- they fetch
-        # /api/mesh/<name>, which still carries it.
-        return json_response({
-            "meshes": [mm.mesh_rail_info(m) for m in meshes],
-            "outgoing": mm.outgoing_list(),
-            "relay": _relay_rail(request.app["relay_state"]()),
-        })
-    # The full answer carries every mesh's member graph. Built on the loop it
-    # is the same multi-second stall /api/mesh/<name> had (claunch-qfjsn,
-    # claunch-1o4bz.1.1), once per mesh. As there: the rest of each mesh is
-    # encoded here, since it shares objects with live state, and each mesh's
-    # pair table is built
-    # and encoded on a worker thread from copies taken on the loop, then
-    # joined in as that mesh's last key.
-    infos = [mm.mesh_info(m, state=state, defer_links=True) for m in meshes]
-    builders = [info.pop("member_links") for info in infos]
-    heads = [_dumps(info) for info in infos]
-    tail = _dumps({"outgoing": mm.outgoing_list(), "relay": request.app["relay_state"]()})
-    links = await asyncio.to_thread(lambda: [_dumps(build()) for build in builders])
-    body = ", ".join(
-        head[:-1] + ', "member_links": ' + link + "}" for head, link in zip(heads, links)
+    # The rail view is what the sidebar polls: names, local members and
+    # counts. The member graph (every pair of every member, with its
+    # state) was 480KB of the 525KB full answer on a nine-mesh daemon,
+    # and only the mesh page and the flow view draw it -- they fetch
+    # /api/mesh/<name>, which still carries it.
+    return json_response({
+        "meshes": [mm.mesh_rail_info(m) for m in meshes],
+        "outgoing": mm.outgoing_list(),
+        "relay": _relay_rail(request.app["relay_state"]()),
+    })
+
+
+def _mesh_index_answer(
+    request: web.Request, mm: MeshManager, project_filter: str
+) -> web.Response:
+    """``GET /api/mesh``: one row per mesh, and only the changed ones when
+    the caller sends back the ``stamp`` it holds (claunch-wj2xp).
+
+    Each row is :meth:`MeshManager.mesh_index_row` -- stored values and
+    lengths, so this costs the number of meshes and never the members or
+    messages behind them. ``stamp`` is :class:`mesh_index.MeshIndex`'s; with
+    ``?since=<stamp>`` the answer is ``partial: true`` and carries the rows
+    whose revision is newer than the stamp, plus ``removed``: the meshes gone
+    since, and the changed ones the ``project`` filter no longer keeps. A
+    stamp this process cannot answer for (the daemon restarted) gets the
+    whole index, without ``partial``. ``outgoing`` and ``relay`` ride every
+    answer whole; ``relay`` without the per-ping latency readings
+    (:func:`_relay_rail`), so a quiet fleet answers the same bytes and
+    ``If-None-Match`` with the answer's ``ETag`` is a 304.
+
+    The roster of one mesh is ``GET /api/mesh/<name>/members`` (paged), and
+    the whole mesh document ``GET /api/mesh/<name>``.
+    """
+    entries = mm.index.refresh(mm.mesh_index_row(m) for m in mm.list())
+    stamp = mm.index.stamp()
+    since_raw = str(request.query.get("since") or "").strip()
+    base = mm.index.since(since_raw) if since_raw else None
+    rows: List[dict] = []
+    removed: List[str] = []
+    for row, rev in entries:
+        if base is not None and rev <= base:
+            continue
+        if projects.matches(row.get("project"), project_filter):
+            rows.append({**row, "rev": rev})
+        elif base is not None:
+            removed.append(row["name"])
+    body: Dict[str, Any] = {"meshes": rows, "stamp": stamp}
+    if base is not None:
+        body["partial"] = True
+        body["removed"] = mm.index.removed_after(base) + removed
+    body["outgoing"] = mm.outgoing_list()
+    body["relay"] = _relay_rail(request.app["relay_state"]())
+    text = _dumps(body)
+    etag = '"' + hashlib.blake2b(text.encode("utf-8"), digest_size=10).hexdigest() + '"'
+    headers = {"ETag": etag, "Cache-Control": "no-cache"}
+    if request.headers.get("If-None-Match") == etag:
+        return web.Response(status=304, headers=headers)
+    return json_text_response(text, headers=headers)
+
+
+#: The ``cursor`` of a mesh roster page is the last handle it examined,
+#: base64url-encoded so a reader does not build one by hand.
+def _member_cursor(handle: str) -> str:
+    raw = json.dumps(["m", handle], separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _member_cursor_handle(cursor: str) -> str:
+    try:
+        pad = "=" * (-len(cursor) % 4)
+        tag, handle = json.loads(base64.urlsafe_b64decode(cursor + pad))
+        if tag != "m" or not isinstance(handle, str):
+            raise ValueError
+    except (ValueError, TypeError, binascii.Error):
+        raise ValueError("cursor is not one this endpoint gave") from None
+    return handle
+
+
+async def h_mesh_members(request: web.Request) -> web.Response:
+    """``GET /api/mesh/<name>/members``: one mesh's roster, a page at a time
+    (claunch-wj2xp).
+
+    ``?state=`` is the roster filter of ``/api/mesh/<name>`` (default
+    ``current``). ``?limit=`` members per page (default
+    :data:`mesh.MEMBER_PAGE_DEFAULT`, 1..:data:`mesh.MEMBER_PAGE_MAX`);
+    ``?cursor=`` is the previous page's ``next_cursor``, null on the last
+    page. A page examines at most :data:`mesh.MEMBER_SCAN_MAX` members, so a
+    page may hold fewer rows than ``limit`` (or none) and still have a
+    cursor; a walk ends when ``next_cursor`` is null. A bad ``limit``,
+    ``state`` or ``cursor`` is 400.
+
+    The rows are ``mesh_info``'s, ``parent`` included. ``pending`` and
+    ``owed`` walk the message log per member and are null unless
+    ``?usage=1``. ``?links=1`` adds ``links``: for each row, the members the
+    filter keeps that it may message -- one page of the member graph, built
+    on a worker thread from copies taken here. The first page (no cursor)
+    carries ``mesh`` (:meth:`MeshManager.mesh_page_header`) and ``relay``.
+    """
+    mm = _mesh_mgr(request)
+    mesh = mm.get(request.match_info["mesh"])
+    q = request.query
+    state = str(q.get("state") or mesh_mod.DEFAULT_MEMBER_STATE)
+    if not mesh_mod.valid_member_state(state):
+        return json_error(400, f"invalid member state: {state!r}")
+    raw_limit = q.get("limit")
+    if raw_limit is None or raw_limit == "":
+        limit = mesh_mod.MEMBER_PAGE_DEFAULT
+    else:
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return json_error(400, f"limit must be an integer, not {raw_limit!r}")
+        if not 1 <= limit <= mesh_mod.MEMBER_PAGE_MAX:
+            return json_error(400, f"limit must be 1..{mesh_mod.MEMBER_PAGE_MAX}, not {limit}")
+    cursor = q.get("cursor")
+    after: Optional[str] = None
+    if cursor:
+        try:
+            after = _member_cursor_handle(cursor)
+        except ValueError as exc:
+            return json_error(400, str(exc))
+    flag = lambda key: str(q.get(key) or "").lower() in ("1", "true", "yes")  # noqa: E731
+    rows, last = mm.member_page(
+        mesh, state=state, after=after, limit=limit, skip_usage=not flag("usage"),
     )
-    return json_text_response('{"meshes": [' + body + "], " + tail[1:])
+    body: Dict[str, Any] = {"name": mesh.name, "state": state, "members": rows}
+    if flag("links"):
+        build = mesh.member_neighbour_snapshot(
+            [r["handle"] for r in rows], mm.member_handles_in_state(mesh, state)
+        )
+        body["links"] = await asyncio.to_thread(build) if rows else {}
+    body["next_cursor"] = _member_cursor(last) if last is not None else None
+    if not cursor:
+        body["mesh"] = mm.mesh_page_header(mesh)
+        body["relay"] = request.app["relay_state"]()
+    return json_response(body)
 
 
 #: The relay round-trip readings (relay_uplink.RelayUplink.latency). They

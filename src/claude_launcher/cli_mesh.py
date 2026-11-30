@@ -12,7 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Optional
+from typing import List, Optional
 from urllib.parse import quote
 
 from . import daemon_client, projects, stdio
@@ -150,12 +150,11 @@ def _cmd_ls(_args: argparse.Namespace) -> int:
     asked = str(getattr(_args, "project", None) or "").strip()
     project_filter = "" if asked == projects.ALL else asked
     query = f"?project={quote(project_filter)}" if project_filter else ""
-    # The rail view: the columns printed here (name, project, primary,
-    # member_count, messages, relay) and nothing else. The full answer is
-    # 29,085,565 B on this fleet against 1,382,625 B for the rail, and this
-    # command asked for it on every run (claunch-9ou8p).
-    joined = "&" if query else "?"
-    payload = client.get(f"/api/mesh{query}{joined}view=rail")
+    # The index (claunch-wj2xp): the columns printed here (name, project,
+    # primary, member_count, messages, relay), one row per mesh and no
+    # roster. The rail view this read before carried every mesh's local
+    # members (1,382,625 B on this fleet, claunch-9ou8p) for none of them.
+    payload = client.get(f"/api/mesh{query}")
     meshes = [
         m for m in payload.get("meshes", [])
         if projects.matches(m.get("project"), project_filter)
@@ -1007,11 +1006,60 @@ def _cmd_subroles(args: argparse.Namespace) -> int:
     return 0
 
 
+def _roster_pages(client, mesh: str, state: str) -> Optional[dict]:
+    """The whole roster of ``mesh``, read a page at a time (claunch-wj2xp).
+
+    Walks ``GET /api/mesh/<name>/members`` from the first page until
+    ``next_cursor`` is null, one request after another. Returns the first
+    page's ``mesh`` header with ``members`` (every page's rows),
+    ``member_links`` (the enabled pairs between rows the walk got, each
+    once) and ``relay`` -- the keys this command reads off
+    ``/api/mesh/<name>``. None when the daemon has no such route (one
+    started before it): the caller then reads the mesh document.
+    """
+    base = f"/api/mesh/{mesh}/members?usage=1&links=1"
+    if state:
+        base += f"&state={quote(state)}"
+    rows: List[dict] = []
+    near: dict = {}
+    first: Optional[dict] = None
+    cursor = None
+    while True:
+        path = base + (f"&cursor={quote(cursor)}" if cursor else "")
+        try:
+            page = client.get(path)
+        except daemon_client.DaemonClientError as exc:
+            if first is None and getattr(exc, "status", None) in (404, 405):
+                return None
+            raise
+        if first is None:
+            first = page
+        rows.extend(page.get("members") or [])
+        near.update(page.get("links") or {})
+        cursor = page.get("next_cursor")
+        if not cursor:
+            break
+    seen = {r.get("handle") for r in rows}
+    pairs = sorted({
+        tuple(sorted((a, b)))
+        for a, others in near.items()
+        for b in others or ()
+        if a in seen and b in seen
+    })
+    info = dict((first or {}).get("mesh") or {})
+    info["members"] = rows
+    info["member_links"] = [{"a": a, "b": b, "enabled": True} for a, b in pairs]
+    info["relay"] = (first or {}).get("relay")
+    return info
+
+
 def _cmd_members(args: argparse.Namespace) -> int:
     client = daemon_client.ensure_running()
     state = str(getattr(args, "state", None) or "").strip()
-    query = f"?state={quote(state)}" if state else ""
-    info = client.get(f"/api/mesh/{args.mesh}{query}")
+    info = _roster_pages(client, args.mesh, state)
+    if info is None:
+        query = f"?state={quote(state)}" if state else ""
+        info = client.get(f"/api/mesh/{args.mesh}{query}")
     primary = info.get("primary")
     if primary:
         print(f"(mirror of primary daemon {primary!r})")
