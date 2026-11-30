@@ -1060,8 +1060,12 @@ DAEMON_DEFAULTS = {
     # daemon measures the leader runs' landing rows as trains of
     # merge_train_length with tools/preview_land.py --train and records the
     # verdicts only. merge_train_target is the ref a train is based on.
+    # The length is 1 (operator's decision, 2026-11-30): every prefix costs the
+    # whole selection, so a longer train spends the tool's hour before its
+    # later prefixes are measured and returns no verdict for any of them. A
+    # repository whose measurement is cheap can still raise it.
     "merge_train_shadow": True,
-    "merge_train_length": 3,
+    "merge_train_length": 1,
     "merge_train_target": "master",
     # merge_train_timeout is the tool's bound, merge_train_window_wait the
     # queue bound for its window grant (kept apart so raising one does not

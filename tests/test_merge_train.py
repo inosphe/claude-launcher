@@ -101,11 +101,32 @@ def test_repush_goes_to_the_back_of_the_queue(store):
     assert [c["issue"] for c in store.status(REPO)["candidates"]] == ["B", "A"]
 
 
+#: The store's default bundle length is 1 — one candidate per train, because a
+#: prefix costs the whole selection and a longer bundle outruns the tool's hour.
+#: The tests that exercise how several prefixes are ordered, attributed and
+#: measured ask for the multi-candidate bundle by name instead of leaning on
+#: the default.
+BUNDLE = 3
+
+
 def _measure(store, output, code, length=3, repo=REPO):
     members = store.next_members(repo, BASE, length)
     train = store.begin(repo, BASE, members)
     store.finish(train["id"], code, output)
     return train
+
+
+def test_the_default_bundle_is_one_candidate(store):
+    """The hard-coded default is 1 (operator's decision, 2026-11-30): every
+    prefix costs the whole selection, so a bundle of three spends the tool's
+    hour before its later prefixes are measured and returns no verdict at all.
+    A repository whose measurement is cheap still raises it explicitly."""
+    from claude_launcher.store import DAEMON_DEFAULTS
+    assert DAEMON_DEFAULTS["merge_train_length"] == 1
+    assert merge_train.DEFAULT_LENGTH == 1
+    store.reconcile(REPO, "/co", "master", BASE, rows(
+        ("A", TIP_A, "requested"), ("B", TIP_B, "requested"), ("C", TIP_C, "requested")))
+    assert [m["issue"] for m in store.next_members(REPO, BASE)] == ["A"]
 
 
 def test_tip_change_marks_invalid_and_cancels_the_running_train(store):
@@ -131,7 +152,7 @@ def test_base_move_makes_green_stale_and_cancels_a_running_train(store):
     store.reconcile(REPO, "/co", "master", BASE2, rows(("A", TIP_A, "requested"),
                                                        ("B", TIP_B, "requested")))
     assert states(store) == {"A": "stale", "B": "queued"}
-    train = store.begin(REPO, BASE2, store.next_members(REPO, BASE2))
+    train = store.begin(REPO, BASE2, store.next_members(REPO, BASE2, BUNDLE))
     assert store.reconcile(REPO, "/co", "master", BASE, rows(("A", TIP_A, "requested"),
                                                              ("B", TIP_B, "requested"))) == [train["id"]]
     assert states(store) == {"A": "stale", "B": "stale"}
@@ -156,7 +177,7 @@ def test_green_prefix_red_attribution_and_one_auto_remeasure(store):
     _measure(store, out, 1)
     assert states(store) == {"A": "green", "B": "red", "C": "queued"}
     # red is out of the next train; A (green) stays in front of C as the prefix
-    assert [m["issue"] for m in store.next_members(REPO, BASE)] == ["A", "C"]
+    assert [m["issue"] for m in store.next_members(REPO, BASE, BUNDLE)] == ["A", "C"]
 
 
 def test_conflict_sticks_until_the_tip_changes(store):
@@ -193,7 +214,7 @@ def test_issues_sharing_a_tip_are_one_prefix_and_share_its_verdict(store):
     # measured as prefixes 1 and 2 of the same train
     store.reconcile(REPO, "/co", "master", BASE, rows(
         ("A", TIP_A, "requested"), ("A2", TIP_A, "requested"), ("B", TIP_B, "requested")))
-    members = store.next_members(REPO, BASE)
+    members = store.next_members(REPO, BASE, BUNDLE)
     assert [(m["tip"], m["issues"]) for m in members] == [(TIP_A, ["A", "A2"]),
                                                            (TIP_B, ["B"])]
     train = store.begin(REPO, BASE, members)
@@ -219,7 +240,7 @@ def test_deferred_base_move_keeps_the_train_and_its_greens_for_the_advance_check
     _measure(store, line(1, "r1", "t1", 0), 0)
     store.reconcile(REPO, "/co", "master", BASE, rows(("A", TIP_A, "requested"),
                                                       ("B", TIP_B, "requested")))
-    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE, BUNDLE))
     assert store.reconcile(REPO, "/co", "master", BASE2, rows(
         ("A", TIP_A, "requested"), ("B", TIP_B, "requested")), defer_moved=True) == []
     assert store.train(train["id"])["status"] == "running"
@@ -329,7 +350,7 @@ def test_run_train_takes_one_targeted_grant_and_calls_the_tool_once(store, tmp_p
     monkeypatch.setenv("PYTHON_GIL", "0")
     store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested"),
                                                               ("B", TIP_B, "requested")))
-    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE, BUNDLE))
     grants, calls = [], []
 
     def acquire(cls, **kw):
@@ -820,7 +841,7 @@ def test_run_train_bounds_the_window_wait_separately(store, tmp_path):
     grants.clear()
     store.reconcile(REPO, str(tmp_path), "master", BASE,
                     rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested")))
-    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE, BUNDLE))
     merge_train.run_train(store, train["id"], str(tmp_path / "s2"), command=["tool"],
                           tool_runner=lambda *a, **k: SimpleNamespace(
                               returncode=0, stdout=line(1, "r1", "t1", 0), stderr=""),
@@ -1124,7 +1145,7 @@ def test_run_train_bounds_the_window_wait_separately(store, tmp_path):
     grants.clear()
     store.reconcile(REPO, str(tmp_path), "master", BASE,
                     rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested")))
-    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE, BUNDLE))
     merge_train.run_train(store, train["id"], str(tmp_path / "s2"), command=["tool"],
                           tool_runner=lambda *a, **k: SimpleNamespace(
                               returncode=0, stdout=line(1, "r1", "t1", 0), stderr=""),

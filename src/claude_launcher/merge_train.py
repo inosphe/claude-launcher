@@ -67,7 +67,14 @@ WAITING = ("queued", "stale", "invalid")
 #: ``landing-queue``: settled values).
 SETTLED_ROWS = ("landed", "rejected")
 
-DEFAULT_LENGTH = 3
+#: How many candidates one train measures, when the daemon's
+#: ``merge_train_length`` setting says nothing. One, because a prefix costs the
+#: full selection and the tool's hour is easier to outrun with three: on
+#: 2026-11-30 a three-prefix train spent its hour and returned no verdict for
+#: any of them, while single-candidate trains finished (operator's decision,
+#: gds6 session s6451: the measurement of one candidate here runs 35-50 minutes
+#: under load, so a bundle of three cannot fit the 3600s tool bound).
+DEFAULT_LENGTH = 1
 AUTO_REMEASURE_LIMIT = 1
 TRAIN_NS = "refs/claunch/train/"
 #: The tool's command in the measured checkout; the train arguments follow.
