@@ -523,8 +523,11 @@ served = { sessions: [WATCHED, FORGOTTEN, PLAIN, GONE] };
   served = { sessions: fleet, status_check_defs: DEFS };
   await ctx.refresh();
   const polled = list.kids.slice();
+  // Rows are counted against the fleet, not the whole list: an ended row the
+  // answer leaves out stays cached now (claunch-9d4ll) and is drawn beside it.
   check("the poll drew a row per session",
-        polled.filter((k) => k.dataset && k.dataset.name).length, fleet.length);
+        polled.filter((k) => k.dataset && fleet.some((s) => s.name === k.dataset.name)).length,
+        fleet.length);
   await ctx.refresh({ cached: true });
   check("a cached redraw after a poll keeps the rows it drew",
         list.kids.length === polled.length && list.kids.every((k, i) => k === polled[i]),
