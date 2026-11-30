@@ -5647,8 +5647,17 @@ routing_slots:
 | `emergency-merge` | 한 회전: requested·deferred 행과 열린 PR(1700번 이상) 대조, `headRefOid == tip`이고 MERGEABLE일 때만 `gh pr merge --merge --match-head-commit <tip>`, 어긋나면 deferred와 요청자 통지, 충돌은 `--force-with-lease=<branch>:<tip>` rebase 또는 반송, 양 부모·트리 검증, `git merge --ff-only origin/master`, `claunch delayed-sweep enqueue`, landed 확인, `landing: landed`·`LANDED:` 코멘트 |
 | `emergency-idle` | `wait until`: 스위치가 꺼지거나 requested 행이 생기면 끝난다. 아니면 600초 뒤 다음 회전 |
 
-- `landed`는 데몬 watch만 쓴다(`landing-queue`의 `set.landed: [daemon]`). 회전은 병합 뒤
+- `landed`를 쓰는 것은 데몬 둘뿐이다(`landing-queue`의 `set.landed: [daemon]`): 데몬의 watch가
+  tip이 base에 들어갔는지 재서 쓰고, landing_audit 클록(`daemon/landing_audit_clock.py`)이
+  자기 PR이 이미 병합된 행을 쓴다 — 감사 보고의 `row_stale_closed` 가운데 `label: merged`인
+  행만 `landed`로 옮기고, `closed`·`cannot_tell`·`row_stale_base`는 보고만 한다. 회전은 병합 뒤
   그 전이를 확인하고 손으로 쓰지 않는다.
+- landing_audit 클록은 300초마다 이 데몬이 구동하는 리더 런(`improv-leader-v2`)마다
+  `landing_audit.audit()`을 in-process로 돌린다. 행이 없는 열린 PR(`row_missing`, 읽는 스코프가
+  전부 읽혔을 때만)은 `pr-<번호>` 키의 requested 행으로 넣는다 — `pr_number`·`branch`(headRefName)·
+  `tip`(headRefOid)·`base`를 싣고, 같은 `pr_number`를 이미 이름하는 행이 있으면 넣지 않는다.
+  행 삽입은 `daemon.landing_audit_enqueue`(기본 **off**)로 게이트하고, 스윕 창이 잡혀 있으면
+  패스를 건너뛴다. 판정과 머지는 하지 않는다 — 감사의 보고 전용 성질 그대로다.
 - 머지 트레인: landed가 된 행은 트레인 후보에서 빠지고 그 행이 실린 진행 중 트레인은 취소된다
   (`merge_train.Store.reconcile`). 움직인 base는 advance 판정이나 stale로 처리된다. 비상 모드
   동안 아직 병합하지 않은 행은 트레인이 계속 측정한다 — 데몬에서 제외하는 일은 claunch-m8yfr다.
