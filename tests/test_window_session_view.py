@@ -213,3 +213,76 @@ def test_session_window_api(home, tmp_path):
             await manager.shutdown_all()
 
     asyncio.run(run())
+
+
+# ---- the estimate is kept until the log changes (claunch-9fiyj) ---------- #
+
+
+def _scan_counter(w, monkeypatch):
+    calls = []
+    real = w._compute_estimate
+
+    def spy(cls, label):
+        calls.append((cls, label))
+        return real(cls, label)
+
+    monkeypatch.setattr(w, "_compute_estimate", spy)
+    return calls
+
+
+def test_a_repeated_estimate_does_not_rescan_the_log(tmp_path, monkeypatch):
+    _seed(tmp_path, [("targeted", LABEL, s, "released") for s in (100, 120, 140)])
+    w = _make(tmp_path)
+    calls = _scan_counter(w, monkeypatch)
+    first = w.estimate("targeted", LABEL)
+    for _ in range(5):
+        assert w.estimate("targeted", LABEL) == first
+    assert first == {"basis": "label", "samples": 3, "p50": 120.0, "p90": 140.0}
+    assert w.estimate("sweep", "full") is None
+    assert w.estimate("sweep", "full") is None
+    assert calls == [("targeted", LABEL), ("sweep", "full")]
+    # A caller changing its copy does not change the next answer.
+    first["p50"] = -1
+    assert w.estimate("targeted", LABEL)["p50"] == 120.0
+
+
+def test_a_new_history_row_changes_the_estimate(tmp_path):
+    _seed(tmp_path, [("targeted", LABEL, s, "released") for s in (100, 120, 140)])
+    w = _make(tmp_path)
+    assert w.estimate("targeted", LABEL)["p50"] == 120.0
+    assert w.estimate("sweep", "full") is None
+    now = datetime.now(timezone.utc)
+    for held in (600, 610, 620):
+        w._history.append(
+            {
+                "cls": "sweep",
+                "label": "full",
+                "ended_at": now.isoformat(),
+                "held_seconds": held,
+                "end": "released",
+            }
+        )
+        w._estimates = {}
+    assert w.estimate("sweep", "full")["p50"] == 610.0
+    assert w.estimate("targeted", LABEL)["p50"] == 120.0
+
+
+def test_recording_a_run_and_pruning_drop_the_kept_estimate(tmp_path):
+    _seed(tmp_path, [("targeted", LABEL, s, "released") for s in (100, 120, 140)])
+    w = _make(tmp_path)
+    assert w.estimate("targeted", LABEL)["samples"] == 3
+
+    async def run():
+        for _ in range(2):
+            g = await w.acquire(
+                "targeted", session="a", pid=os.getpid(), label=LABEL, workers=1
+            )
+            w.release(g["grant_id"])
+
+    asyncio.run(run())
+    assert w.estimate("targeted", LABEL)["samples"] == 5
+    # Expiring every row empties the estimate.
+    monkey_cutoff = time.time() + 10 * 86400
+    w._history_cutoff = lambda: monkey_cutoff
+    assert w._prune_history() is True
+    assert w.estimate("targeted", LABEL) is None

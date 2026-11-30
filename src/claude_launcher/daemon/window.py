@@ -807,6 +807,9 @@ class WindowManager:
         # file every decision rewrites, so each waits in a file of its own.
         self._results_dir = self._state_path.parent / "window-borrow-results"
         self._history: List[dict] = []
+        # estimate() answers per (cls, label) from here; every place that
+        # changes _history rebinds it to a fresh dict (claunch-9fiyj).
+        self._estimates: Dict[Tuple[str, str], Optional[dict]] = {}
         self._history_pruned_at = 0.0
         self._history_sig: Optional[Tuple[int, int]] = None
         # A rewrite is serialising the whole log (9,008 rows, 5.8 MB on the
@@ -1485,6 +1488,7 @@ class WindowManager:
             if (_parse_ts(entry.get("ended_at")) or 0) >= cutoff:
                 kept.append(entry)
         self._history = kept
+        self._estimates = {}
         if len(kept) != len(lines):
             self._rewrite_history()
 
@@ -1567,6 +1571,7 @@ class WindowManager:
         self._history = [
             e for e in self._history if (_parse_ts(e.get("ended_at")) or 0) >= cutoff
         ]
+        self._estimates = {}
         return len(self._history) != before
 
     def _record(self, entry: dict, end: str, *, reason: Optional[str] = None) -> None:
@@ -1608,6 +1613,7 @@ class WindowManager:
         if borrow:
             line["borrowed_by"] = borrow.get("machine")
         self._history.append(line)
+        self._estimates = {}
         prune = (
             self._prune_history()
             or time.monotonic() - self._history_pruned_at > HISTORY_PRUNE_EVERY
@@ -3246,7 +3252,23 @@ class WindowManager:
         one past run is an anecdote, and a countdown built on it is a guess
         dressed as a measurement. Runs that ended with their client gone are
         left out; their hold is not the run's length.
+
+        The answer is kept per (cls, label) until the log changes: session_view
+        asks once per holder and per waiting entry, and each scan was the whole
+        log on the event loop (claunch-9fiyj). The cache dict is captured
+        before the log is read and the writers rebind it after changing the
+        log, so a scan that raced a change fills the dict that was dropped.
         """
+        cache = self._estimates
+        key = (cls, label)
+        if key in cache:
+            hit = cache[key]
+            return dict(hit) if hit is not None else None
+        answer = self._compute_estimate(cls, label)
+        cache[key] = answer
+        return dict(answer) if answer is not None else None
+
+    def _compute_estimate(self, cls: str, label: str) -> Optional[dict]:
         runs = [
             r
             for r in self._history
