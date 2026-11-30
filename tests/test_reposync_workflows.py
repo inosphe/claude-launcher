@@ -1,7 +1,6 @@
-"""A/B onboarding starts the executable v2 chart reposync-merge-push-v2, not a
-prose-only task; B differs only in its execution_error input, and conflict
-repair is the procedure reposync-conflict-v2 that chart's prepare calls
-(claunch-w1aml)."""
+"""The Sync panel's agent mode starts the executable v2 chart
+reposync-merge-push-v2, not a prose-only task; conflict repair is the
+procedure reposync-conflict-v2 that chart's prepare calls (claunch-w1aml)."""
 import asyncio
 import json
 from pathlib import Path
@@ -15,8 +14,7 @@ from claude_launcher import reposync_verify
 from test_reposync_workspaces import world, _git, _commit
 
 
-@pytest.mark.parametrize("mode", ["agent", "on_failure"])
-def test_onboarding_starts_selected_workflow(home, tmp_path, mode):
+def test_onboarding_starts_the_sync_workflow(home, tmp_path):
     name = "reposync-merge-push-v2"
     project = tmp_path / "project"
     definitions = project / ".claunch" / "workflows" / "v2"
@@ -25,7 +23,7 @@ def test_onboarding_starts_selected_workflow(home, tmp_path, mode):
     (definitions / source.name).write_text(source.read_text("utf-8"), "utf-8")
     card = {"repo": str(project), "workspace": "proj", "remote": "origin", "branch": "master",
             "local": "a" * 40, "upstream": "b" * 40, "action": "rebase"}
-    assignment = reposync_agent.assignment(card, mode=mode, error="conflict in x" if mode == "on_failure" else "")
+    assignment = reposync_agent.assignment(card)
     assert assignment["role"] == "sync-integrator"
     # Standalone onboarding exercises workflow startup; mesh role admission is
     # covered by the mesh role catalog and API tests.
@@ -38,7 +36,7 @@ def test_onboarding_starts_selected_workflow(home, tmp_path, mode):
     status = runtime.status(cwd=str(project), scope="sync1", tick=False)
     assert status["tasks"][0]["label"] == "inspect"
     assert json.loads(status["inputs"]["assignment"]) == card
-    assert status["inputs"]["execution_error"] == ("conflict in x" if mode == "on_failure" else "")
+    assert "execution_error" not in status["inputs"]
     chart = RunStore(str(project), "sync1").load_chart()
     assert not chart.node("execute").props.get("ask")
     assert chart.node("approval-wait").props["ask"]["otherwise"] == "human"
@@ -140,7 +138,7 @@ def test_conflict_repair_is_a_procedure_not_a_workflow(tmp_path, monkeypatch):
     import yaml
     source = Path(__file__).parents[1] / "src/claude_launcher/workflows/v2/reposync-conflict-v2.yaml"
     assert yaml.safe_load(source.read_text("utf-8"))["kind"] == "procedure"
-    assert "reposync-conflict-v2" not in set(reposync_agent.WORKFLOWS.values())
+    assert reposync_agent.WORKFLOW == "reposync-merge-push-v2"
     from claude_launcher.cflow2 import layers
     from claude_launcher.cflow2.runtime import FlowError
     with pytest.raises(FlowError, match="is a procedure; only a workflow can be started"):
@@ -166,7 +164,7 @@ def test_conflict_repair_follows_the_integration_param(tmp_path, monkeypatch, gi
     monkeypatch.setattr(runtime, "_launch", lambda fn, *args: fn(*args))
     kw = {"cwd": str(tmp_path), "scope": "conflict-test"}
     st = runtime.start(layers.load("reposync-merge-push-v2"), caps={},
-                       inputs={"assignment": "{}", "execution_error": "conflict in x"}, **kw)
+                       inputs={"assignment": "{}"}, **kw)
     st = runtime.report(st["tasks"][0]["instance"], "ok", {}, **kw)
     assert st["tasks"][0]["label"] == "prepare"
     assert st["tasks"][0]["calls"] == ["reposync-conflict-v2"]

@@ -55727,7 +55727,7 @@ async function wsSyncRun(name) {
   if (st.agentMode !== "commands") {
     const first = pending[0].plan;
     const body = {
-      kind: "sync", agent_mode: st.agentMode === "on_failure" ? "on_failure" : "agent",
+      kind: "sync", agent_mode: "agent",
       remote: first.remote, branch: first.branch,
       local: first.local, upstream: first.upstream,
       ...wsSyncAgentBody(st),
@@ -55974,7 +55974,6 @@ function wsSyncResult(result, repo) {
     link.href = `#/s/${encodeURIComponent(d.agent.session)}`;
     box.appendChild(link);
     box.appendChild(el("div", "wf-note", "Synchronization is pending; follow the agent session for its result."));
-    if (d.operation_error) box.appendChild(el("div", "wf-note wf-warning", d.operation_error));
     for (const warning of d.warnings || []) box.appendChild(el("div", "wf-note wf-warning", warning));
     if (d.agent.prompt) box.appendChild(wsSyncPromptText("Sent agent prompt", d.agent.prompt));
     return box;
@@ -56160,12 +56159,12 @@ function wsSyncPromptBody(st, kind) {
   const plans = wsSyncPlanTips(doc);
   const multi = plans.length > 1 ? { remotes, basis: st.basis, plans } : {};
   if (kind === "sync") return plan ? {
-    kind, agent_mode: st.agentMode === "on_failure" ? "on_failure" : "agent",
+    kind, agent_mode: "agent",
     remote: plan.remote, branch: plan.branch, local: plan.local, upstream: plan.upstream,
     ...multi,
   } : null;
   const branch = st.pushBranch || (doc.branches || [])[0];
-  return branch ? { kind, agent_mode: st.agentMode === "on_failure" ? "on_failure" : "agent", branch, remote: plan && plan.remote, force_with_lease: !!st.force, ...multi } : null;
+  return branch ? { kind, agent_mode: "agent", branch, remote: plan && plan.remote, force_with_lease: !!st.force, ...multi } : null;
 }
 
 async function wsSyncPreviewPrompt(name, kind) {
@@ -56217,7 +56216,6 @@ function wsSyncParentNote(doc) {
 const WS_SYNC_MODE_NOTE = {
   commands: "The daemon runs git here, now. A push waits for an approval card at the top of the page.",
   agent: "Start a child agent in its own worktree to handle sync or push. It inherits the selected parent's settings.",
-  on_failure: "Try the commands first. On failure, start the same agent workflow as Delegate, given the failure output. It repairs the failure in its own worktree. Integration and publication still need its review and approval.",
 };
 
 function wsSyncAgentControls(st, name) {
@@ -56228,7 +56226,6 @@ function wsSyncAgentControls(st, name) {
   mode.setAttribute("aria-label", "Sync execution mode");
   for (const [value, label] of [
     ["commands", "Run commands here"], ["agent", "Delegate to an agent"],
-    ["on_failure", "Run commands, agent on failure"],
   ]) mode.appendChild(new Option(label, value));
   mode.value = st.agentMode || "commands";
   mode.disabled = !!st.busy;
@@ -56270,8 +56267,6 @@ function wsSyncOperationPreview(st, name, kind) {
   button.addEventListener("click", () => wsSyncPreviewPrompt(name, kind));
   box.appendChild(button);
   box.appendChild(el("p", "wf-note", "Previewing does not start an agent. The assignment uses git rebase --rebase-merges; parent and mesh instructions are added at launch."));
-  if (st.agentMode === "on_failure") box.appendChild(el("p", "wf-note",
-    "Failure details are added if the commands fail and an agent starts."));
   const preview = st.agentPreviews && st.agentPreviews[kind];
   if (preview && preview.key === JSON.stringify(wsSyncPromptBody(st, kind))) {
     if (preview.loading) box.appendChild(el("p", "wf-note", "Loading prompt…"));

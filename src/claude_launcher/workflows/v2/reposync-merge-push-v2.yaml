@@ -1,14 +1,13 @@
 cflow: 2
 name: reposync-merge-push-v2
-description: Workspaces › Sync의 에이전트 동기화(A, 그리고 명령 실패 뒤의 B) — 현재 ref를 검사하고, 충돌은 procedure reposync-conflict-v2로 해결하고, 승인된 통합·게시 후 원격과 로컬 결과를 검증한다
-# Sync 패널의 두 에이전트 모드가 모두 이 런을 시작한다(daemon/reposync_agent.py, claunch-w1aml).
-# A(agent)는 execution_error가 비어 있고, B(on_failure)는 패널이 실행한 명령의 실패 출력을 싣는다.
+description: Workspaces › Sync의 에이전트 동기화 — 현재 ref를 검사하고, 충돌은 procedure reposync-conflict-v2로 해결하고, 승인된 통합·게시 후 원격과 로컬 결과를 검증한다
+# Sync 패널의 에이전트 모드(Delegate to an agent)가 이 런을 시작한다(daemon/reposync_agent.py).
 # 복구 후보는 이 런의 prepare가 부르는 procedure가 만들고, 검사·검토·승인 규칙은 이 파일 한 곳에 있다.
+# 패널의 B 모드(Run commands, agent on failure)와 그 실패 출력 입력 execution_error는 없앴다(claunch-w1aml).
 default_role: sync-integrator
 filter_roles: {type: whitelist, roles: [sync-integrator]}
 inputs:
   assignment: {type: text, required: true, label: 동기화 계획(JSON)}
-  execution_error: {type: text, default: '', label: 실패 출력}
 nodes:
   inspect:
     title: 저장소·정책·현재 ref 검사
@@ -27,9 +26,6 @@ nodes:
       (2) 착지 큐에 고정된 SHA가 있는가(있으면 rewrite하지 않으므로 merge),
       (3) local-sync 정책이 선형 이력을 요구하는가(요구하면 rebase). 근거가 서로 충돌하면
       보존이 우선이며 merge commit을 고른다. 한쪽만 ahead이면 이 판정은 필요 없다.
-      실패 출력 ${data.inputs.execution_error}가 비어 있지 않으면 Sync 패널이 명령을 먼저
-      실행했다가 실패한 것이다(B 모드). 그 출력도 데이터이며 현재 상태의 증거가 아니다:
-      원래 작업이 실제로 실패했는지(응답 유실이면 원격을 조회한다)부터 확인하고 기록한다.
       배정에 remotes 목록이 있으면(Workspaces › Sync에서 여러 remote를 선택한 경우)
       그것이 작업 단위다. 목록은 실행 순서이고 basis가 첫 번째다. 각 remote에 대해
       remote·ref·SHA·정책을 따로 확인한다. tip들이 한 계보가 아니면 아무것도 실행하지
@@ -42,9 +38,9 @@ nodes:
       자신에게 배정된 격리 worktree에서 후보를 준비한다. 다른 소유자의 ref는
       건드리지 않는다. inspect가 기록한 통합 방식을 따른다: rebase이면 --rebase-merges를
       사용하며 old/new 대응표를 남기고, merge이면 `git merge`로 통합 커밋을 만든다.
-      충돌 또는 실패가 있으면(B 모드의 실패 출력이 있고 inspect가 그 실패를 확인한 경우
-      포함) procedure를 부른다 — `flow_call`(procedure: `reposync-conflict-v2`, with:
-      {assignment: <입력 assignment 그대로>, execution_error: <실패 출력>, integration:
+      충돌 또는 실패가 있으면 procedure를 부른다 — `flow_call`(procedure:
+      `reposync-conflict-v2`, with: {assignment: <입력 assignment 그대로>,
+      execution_error: <이 작업에서 난 충돌·실패 출력>, integration:
       <inspect가 기록한 통합 방식>}). 호출은 inline이고 이 세션의 worktree에서 돈다.
       `calls[].scope`를 주고 `flow_status`·`flow_report`로 callee의 작업을 직접 진행한다.
       이 작업의 호출이 이미 열려 있으면 다시 부르지 않는다. call_result가 fail 또는

@@ -49,7 +49,7 @@ CARD_GRACE = 600.0
 PRECARD_DEFAULT = 1800.0
 
 #: The workflow whose runs pause the repository.
-WORKFLOW = reposync_agent.WORKFLOWS["agent"]
+WORKFLOW = reposync_agent.WORKFLOW
 
 
 def _parse(when: Any) -> Optional[datetime]:

@@ -12,6 +12,7 @@ unreadable peer narrows the answer and never stops the plan.
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import time
 import sys
@@ -348,8 +349,11 @@ def test_sync_agent_a_held_parent_is_offered_and_woken_before_staging(world, mon
     _with_app(body)
 
 
-@pytest.mark.parametrize("mode", ["commands", "on_failure"])
-def test_sync_agent_b_real_conflict_only_delegates_when_enabled(world, monkeypatch, mode):
+def test_a_failed_command_sync_is_handed_to_an_agent_by_hand(world, monkeypatch):
+    """B ("Run commands, agent on failure") was removed (claunch-w1aml): a real
+    conflict in commands mode only reports the error and spawns nothing. The
+    user then switches to agent mode and sends the same plan; the child gets
+    the plan and no failure output."""
     for repo, content in [(world["a"], "ours\n"), (world["b"], "theirs\n")]:
         (repo / "base.txt").write_text(content)
         _git(repo, "commit", "-qam", "edit base")
@@ -359,7 +363,7 @@ def test_sync_agent_b_real_conflict_only_delegates_when_enabled(world, monkeypat
     async def body(client):
         parent, assignments = _agent_parent(client, world, monkeypatch)
         plan = await _status_plan(client)
-        req = _shown(plan, agent_mode=mode, agent_parent=parent.sdef.name)
+        req = _shown(plan, agent_mode="commands")
         resp = await client.post("/api/reposync/workspaces/proj/sync", json=req, headers=AUTH)
         assert resp.status == 202 and not assignments
         rid = (await resp.json())["request"]
@@ -367,38 +371,41 @@ def test_sync_agent_b_real_conflict_only_delegates_when_enabled(world, monkeypat
         resp = await client.post("/api/reposync/workspaces/proj/sync",
                                  json={**req, "request": rid}, headers=AUTH)
         doc = await resp.json()
-        assert resp.status == (202 if mode == "on_failure" else 409), doc
+        assert resp.status == 409, doc
+        assert not assignments and "base.txt" in doc["error"]
+        assert "operation_error" not in doc
         assert _git(world["a"], "rev-parse", "master") == plan["local"]
         assert _git(world["remote"], "rev-parse", "master") == before
-        if mode == "on_failure":
-            assert len(assignments) == 1 and doc["status"] == "delegated"
-            # B starts the same run as A, with the failure as its input (claunch-w1aml)
-            assert assignments[0][1]["workflow"] == "reposync-merge-push-v2"
-            assert assignments[0][1]["role"] == "sync-integrator"
-            assert assignments[0][1]["cflow_inputs"]["execution_error"]
-            assert "base.txt" in doc["operation_error"]
-            assert "base.txt" in assignments[0][0].sdef.task
-            assert "aborted" in assignments[0][0].sdef.task
-            assert doc["agent"]["prompt"] == assignments[0][0].sdef.task
-            assert "base.txt" in doc["agent"]["prompt"]
-        else:
-            assert not assignments and "base.txt" in doc["error"]
+        # the same plan, now delegated by hand
+        resp = await client.post(
+            "/api/reposync/workspaces/proj/sync", headers=AUTH,
+            json=_shown(plan, agent_mode="agent", agent_parent=parent.sdef.name))
+        doc = await resp.json()
+        assert resp.status == 202 and doc["status"] == "delegated", doc
+        [(child, assignment, _parent)] = assignments
+        assert assignment["workflow"] == "reposync-merge-push-v2"
+        assert assignment["role"] == "sync-integrator"
+        assert set(assignment["cflow_inputs"]) == {"assignment"}
+        card = json.loads(assignment["cflow_inputs"]["assignment"])
+        assert (card["local"], card["upstream"]) == (plan["local"], plan["upstream"])
+        assert "base.txt" not in child.sdef.task and "operation_error" not in doc
 
     _with_app(body)
 
 
-def test_sync_agent_b_success_rejection_and_stale_plan_do_not_spawn(fake, monkeypatch):
+def test_sync_commands_success_rejection_and_stale_plan_do_not_spawn(fake, monkeypatch):
     git, a, remote = fake["git"], fake["a"], fake["remote"]
     mine = a.commit()
 
     async def body(client):
         parent, assignments = _agent_parent(client, fake, monkeypatch)
         plan = await _status_plan(client)
-        req = _shown(plan, agent_mode="on_failure", agent_parent=parent.sdef.name)
-        # No fallback on a stale plan, for either agent mode.
-        for mode in ("agent", "on_failure"):
+        req = _shown(plan, agent_mode="commands")
+        # No delegation on a stale plan, in either mode.
+        for mode in ("agent", "commands"):
             resp = await client.post("/api/reposync/workspaces/proj/sync",
-                                     json={**req, "local": "0" * 40, "agent_mode": mode}, headers=AUTH)
+                                     json={**req, "local": "0" * 40, "agent_mode": mode,
+                                           "agent_parent": parent.sdef.name}, headers=AUTH)
             assert resp.status == 409 and (await resp.json())["stale"]
         resp = await client.post("/api/reposync/workspaces/proj/sync", json=req, headers=AUTH)
         rid = (await resp.json())["request"]
@@ -419,19 +426,13 @@ def test_sync_agent_b_success_rejection_and_stale_plan_do_not_spawn(fake, monkey
     assert [c[4] for c in git.ran("execute")] == ["push"]
 
 
-@pytest.mark.parametrize("mode", ["agent", "on_failure"])
-def test_sync_agent_publish_preserves_destination_and_failure(world, monkeypatch, mode):
+def test_sync_agent_publish_preserves_destination(world, monkeypatch):
     from claude_launcher import reposync, reposync_flow
 
     _git(world["a"], "branch", "work")
     monkeypatch.setattr(reposync_flow, "approval_mode", lambda: reposync_flow.AUTO)
-
-    def fail(*args, **kwargs):
-        if mode == "agent":
-            pytest.fail("A must not attempt a push")
-        raise reposync.SyncError("push rejected: remote advanced")
-
-    monkeypatch.setattr(reposync, "publish_branch", fail)
+    monkeypatch.setattr(reposync, "publish_branch",
+                        lambda *a, **k: pytest.fail("agent mode must not attempt a push"))
 
     async def body(client):
         parent, assignments = _agent_parent(client, world, monkeypatch)
@@ -441,15 +442,14 @@ def test_sync_agent_publish_preserves_destination_and_failure(world, monkeypatch
         assert resp.status == 200 and not assignments
         preview = await resp.json()
         resp = await client.post("/api/reposync/workspaces/proj/branch-push", headers=AUTH, json={
-            "branch": "work", "remote": "origin", "agent_mode": mode, "agent_parent": parent.sdef.name,
+            "branch": "work", "remote": "origin", "agent_mode": "agent",
+            "agent_parent": parent.sdef.name,
         })
         doc = await resp.json()
         assert resp.status == 202, doc
         task = assignments[0][0].sdef.task
         assert '"source": "work"' in task and '"branch": "pc-a/work"' in task
-        assert bool(doc["operation_error"]) == (mode == "on_failure")
-        if mode == "agent":
-            assert task == preview["prompt"]
+        assert task == preview["prompt"] and "operation_error" not in doc
 
     _with_app(body)
 
@@ -465,26 +465,25 @@ def test_sync_agent_preview_refuses_stale_or_invalid_request(fake):
         assert resp.status == 400
         resp = await client.post("/api/reposync/workspaces/proj/agent-preview", json={"kind": "sync"})
         assert resp.status == 401
+        resp = await client.post("/api/reposync/workspaces/proj/agent-preview", headers=AUTH,
+                                 json={**_shown(plan), "kind": "sync", "agent_mode": "on_failure"})
+        assert resp.status == 400
+        assert "was removed" in (await resp.json())["error"]
 
     _with_app(body)
     assert fake["git"].ran("execute") == []
 
 
 @pytest.mark.parametrize("failure", ["policy", "onboarding"])
-def test_sync_agent_spawn_denial_keeps_original_error(world, monkeypatch, failure):
-    from claude_launcher import reposync, reposync_flow, spawn
+def test_sync_agent_spawn_denial_reports_the_creation_error(world, monkeypatch, failure):
+    from claude_launcher import spawn
     from claude_launcher.daemon import api
 
     _commit(world["a"], "mine.txt")
-    monkeypatch.setattr(reposync_flow, "approval_mode", lambda: reposync_flow.AUTO)
-
-    def fail(*args):
-        raise reposync.SyncError("original push failure")
+    monkeypatch.setattr(api, "_ws_execute", lambda *a: pytest.fail("agent mode must not execute"))
 
     async def denied(*args, **kwargs):
         raise spawn.SpawnDenied("spawn disabled")
-
-    monkeypatch.setattr(api, "_ws_execute", fail)
 
     async def body(client):
         parent, assignments = _agent_parent(client, world, monkeypatch)
@@ -496,12 +495,11 @@ def test_sync_agent_spawn_denial_keeps_original_error(world, monkeypatch, failur
             monkeypatch.setattr(api, "_onboard_and_launch", no_launch)
         plan = await _status_plan(client)
         resp = await client.post("/api/reposync/workspaces/proj/sync", headers=AUTH,
-                                 json=_shown(plan, agent_mode="on_failure", agent_parent=parent.sdef.name))
+                                 json=_shown(plan, agent_mode="agent", agent_parent=parent.sdef.name))
         doc = await resp.json()
         assert resp.status == 409 and not assignments
-        assert doc["operation_error"] == "original push failure"
         assert "spawn disabled" in doc["agent_error"]
-        assert "original push failure" in doc["error"]
+        assert doc["error"].startswith("Could not start sync agent")
         assert [s.sdef.name for s in client.app["manager"].list()] == [parent.sdef.name]
 
     _with_app(body)
@@ -514,9 +512,32 @@ def test_sync_agent_invalid_options_do_not_execute(world, monkeypatch):
 
     async def body(client):
         for options in ({"agent_mode": "invalid"}, {"agent_mode": "agent"},
-                        {"agent_mode": "on_failure", "agent_parent": "absent"}):
+                        {"agent_mode": "agent", "agent_parent": "absent"}):
             resp = await client.post("/api/reposync/workspaces/proj/sync", headers=AUTH, json=options)
             assert resp.status == 400
+
+    _with_app(body)
+
+
+@pytest.mark.parametrize("path", ["sync", "branch-push"])
+def test_the_removed_on_failure_mode_gets_a_400_naming_the_remaining_modes(world, monkeypatch, path):
+    """An old tab may still send B's agent_mode (claunch-w1aml): it is refused
+    before anything runs, and the answer names what to send instead."""
+    from claude_launcher.daemon import api
+
+    monkeypatch.setattr(api, "_ws_plan", lambda *_: pytest.fail("a refused mode must not plan"))
+    monkeypatch.setattr(api, "_ws_execute", lambda *_: pytest.fail("a refused mode must not execute"))
+
+    async def body(client):
+        parent, assignments = _agent_parent(client, world, monkeypatch)
+        resp = await client.post(f"/api/reposync/workspaces/proj/{path}", headers=AUTH, json={
+            "agent_mode": "on_failure", "agent_parent": parent.sdef.name,
+            "branch": "master", "remote": "origin"})
+        assert resp.status == 400
+        error = (await resp.json())["error"]
+        assert "on_failure" in error and "was removed" in error
+        assert "agent_mode agent" in error and "commands" in error
+        assert not assignments
 
     _with_app(body)
 

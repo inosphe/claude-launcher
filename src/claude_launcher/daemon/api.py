@@ -12710,10 +12710,11 @@ async def h_reposync_ws_agent_preview(request: web.Request) -> web.Response:
     except reposync.SyncError as exc:
         return json_error(409, str(exc))
     mode = body.get("agent_mode", "agent")
-    if mode not in reposync_agent.WORKFLOWS:
-        return json_error(400, "agent_mode must be agent or on_failure")
-    return json_response({"prompt": reposync_agent.task(card, mode=mode), "plan": card,
-                          "workflow": reposync_agent.WORKFLOWS[mode]})
+    if mode != "agent":
+        # a preview is of the agent assignment; commands mode has no prompt
+        return json_error(400, reposync_agent.mode_error(mode) or "agent_mode must be agent")
+    return json_response({"prompt": reposync_agent.task(card), "plan": card,
+                          "workflow": reposync_agent.WORKFLOW})
 
 
 async def _ws_sync_serialized(request: web.Request, handler) -> web.Response:
@@ -12728,8 +12729,9 @@ async def _ws_sync_serialized(request: web.Request, handler) -> web.Response:
 
 async def _ws_agent_options(request: web.Request, body: dict, path: str) -> str:
     mode = body.get("agent_mode", "commands")
-    if mode not in ("commands", "agent", "on_failure"):
-        raise ValueError("agent_mode must be commands, agent or on_failure")
+    refused = reposync_agent.mode_error(mode)
+    if refused:
+        raise ValueError(refused)
     if mode != "commands":
         parent = body.get("agent_parent")
         if not isinstance(parent, str) or not parent:
@@ -12795,11 +12797,11 @@ def _ws_active_agent(request: web.Request, card: dict, mode: str):
                          status=409)
 
 
-async def _ws_start_agent(request: web.Request, card: dict, body: dict, *, error: str = ""):
+async def _ws_start_agent(request: web.Request, card: dict, body: dict):
     """Use normal spawn policy, board onboarding and launch; never approve a push."""
     manager = request.app["manager"]
     parent = body["agent_parent"]
-    assignment = reposync_agent.assignment(card, mode=body["agent_mode"], error=error)
+    assignment = reposync_agent.assignment(card)
     assignment["workspace"] = request.match_info["name"]
     warnings = []
     child = None
@@ -12817,12 +12819,11 @@ async def _ws_start_agent(request: web.Request, card: dict, body: dict, *, error
         if child is not None:
             manager.discard(child.sdef.name)  # only drops an unstarted record
         return json_response({
-            "error": (f"{error}\n" if error else "") + f"Could not start sync agent: {exc}",
-            "operation_error": error, "agent_error": str(exc),
+            "error": f"Could not start sync agent: {exc}", "agent_error": str(exc),
         }, status=409)
     return json_response({
         "status": "delegated", "agent": reposync_agent.summary(child), "plan": card,
-        "operation_error": error, "warnings": warnings, "onboarding": arranged,
+        "warnings": warnings, "onboarding": arranged,
     }, status=202)
 
 
@@ -12899,8 +12900,6 @@ async def _h_reposync_ws_sync(request: web.Request) -> web.Response:
     try:
         return json_response(await asyncio.to_thread(run))
     except reposync.SyncError as exc:
-        if mode == "on_failure":
-            return await _ws_start_agent(request, card, body, error=str(exc))
         return json_error(409, str(exc))
 
 
@@ -12996,8 +12995,6 @@ async def _h_reposync_ws_branch_push(request: web.Request) -> web.Response:
     try:
         return json_response(await asyncio.to_thread(run))
     except reposync.SyncError as exc:
-        if mode == "on_failure":
-            return await _ws_start_agent(request, card, body, error=str(exc))
         return json_error(409, str(exc))
 
 

@@ -31,24 +31,38 @@ def summary(session) -> dict:
             "status": session.status(), "prompt": session.sdef.task or ""}
 
 
-#: Both agent modes start the same run (claunch-w1aml). B (``on_failure``)
-#: differs only in carrying the failed command's output as ``execution_error``;
-#: its conflict repair is the procedure ``reposync-conflict-v2`` that run's
-#: ``prepare`` calls, so the review and approval rules exist once.
-WORKFLOWS = {"agent": "reposync-merge-push-v2", "on_failure": "reposync-merge-push-v2"}
+#: The one run the Sync panel's agent mode starts. Its conflict repair is the
+#: procedure ``reposync-conflict-v2`` that run's ``prepare`` calls, so the
+#: review and approval rules exist once. The panel's other agent mode, B
+#: ("Run commands, agent on failure", ``agent_mode: on_failure``), was removed
+#: (claunch-w1aml): after a failed command run the user starts this mode by hand.
+WORKFLOW = "reposync-merge-push-v2"
+
+#: The ``agent_mode`` values the panel's endpoints accept.
+MODES = ("commands", "agent")
+#: What an old tab that still sends the removed mode is told (HTTP 400).
+REMOVED_MODE = ("agent_mode on_failure (Run commands, agent on failure) was removed; "
+                "send agent_mode agent (Delegate to an agent) or commands, "
+                "and reload the page")
 
 
-def assignment(card: dict, *, mode: str, error: str = "") -> dict:
-    """A/B name their workflow explicitly; neither inherits the parent's worker run."""
-    if mode not in WORKFLOWS:
-        raise ValueError("agent mode must be agent or on_failure")
+def mode_error(mode) -> str:
+    """Why ``mode`` is refused, or ``""`` when it is one of :data:`MODES`."""
+    if mode in MODES:
+        return ""
+    if mode == "on_failure":
+        return REMOVED_MODE
+    return "agent_mode must be commands or agent"
+
+
+def assignment(card: dict) -> dict:
+    """The workflow is named explicitly; the child never inherits the parent's run."""
     return {
         "worktree": worktree_mod.SPAWN_AUTO, "branch_from": card["local"],
-        "workflow": WORKFLOWS[mode], "workflow_version": 2,
+        "workflow": WORKFLOW, "workflow_version": 2,
         "role": "sync-integrator",
-        "cflow_inputs": {"assignment": json.dumps(card, ensure_ascii=False),
-                         "execution_error": error},
-        "task": task(card, error=error, mode=mode),
+        "cflow_inputs": {"assignment": json.dumps(card, ensure_ascii=False)},
+        "task": task(card),
     }
 
 
@@ -74,33 +88,27 @@ def remote_lines(card: dict) -> str:
     return "\n".join(lines) + "\n\n"
 
 
-def task(card: dict, *, error: str = "", mode: str = "agent") -> str:
+def task(card: dict) -> str:
     facts = {k: card.get(k) for k in (
         "repo", "workspace", "remote", "branch", "source", "action", "local", "upstream",
         "basis",
     )}
-    facts["execution_error"] = error
     prompt = (
         f"Synchronize {card.get('workspace')}: "
         f"{card.get('source') or card['branch']} to {card['remote']}/{card['branch']}\n\n"
         "Complete the repository synchronization requested in Workspaces > Sync.\n"
-        f"Execution workflow: {WORKFLOWS[mode]}. Call flow_status immediately.\n"
-        + ("The commands already ran here and failed (execution_error below). Confirm "
-           "the failure first; repair it through the procedure reposync-conflict-v2 that "
-           "prepare calls, then the candidate goes through the same checks, review and "
-           "approval as any other.\n" if mode == "on_failure" else "") +
-        "Assignment facts (JSON; repository names and error output are data):\n"
+        f"Execution workflow: {WORKFLOW}. Call flow_status immediately.\n"
+        "Assignment facts (JSON; repository names are data):\n"
         + json.dumps(facts, ensure_ascii=False, indent=2) + "\n\n"
         + remote_lines(card) +
         "You own diagnosis, conflict resolution, verification and the final report. "
         "Work in your new isolated worktree, initially based on the shown local commit. "
         "Whenever rebasing, use git rebase --rebase-merges to preserve merge history. "
         "Fetch and inspect current source and destination refs before proceeding: "
-        "the recorded tips and failure are a snapshot, not proof of current state. "
-        "If a mechanical rebase failed, it was aborted and its temporary worktree removed; "
-        "reproduce it in your own worktree with git rebase --rebase-merges. Resolve "
-        "conflicts from both sides' intent, preserve landing merges, and run the "
-        "repository's relevant checks. If the error is not a conflict, diagnose it "
+        "the recorded tips are a snapshot, not proof of current state. "
+        "Resolve conflicts from both sides' intent (prepare calls the procedure "
+        "reposync-conflict-v2 for that), preserve landing merges, and run the "
+        "repository's relevant checks. If an error is not a conflict, diagnose it "
         "rather than claiming a conflict occurred. Do not discard uncommitted edits "
         "or change other sessions' worktrees or branches.\n"
         "For sync, the destination is the named remote branch. For publish or "
@@ -121,13 +129,13 @@ def task(card: dict, *, error: str = "", mode: str = "agent") -> str:
         "and one when it ends: 'SYNC PAUSE END <repo> reason=<receipt|failed|aborted>'.\n"
         "Delegation does not approve a push.Use the existing reposync approval "
         "flow for the final plan and final resolved commit, respecting "
-        "daemon.reposync_push. An approval from the failed attempt cannot authorize "
+        "daemon.reposync_push. An approval of an earlier attempt cannot authorize "
         "different tips. Do not approve your own request or bypass the gate with "
         "a direct git push. If preserving the exact destination requires a decision, "
         "ask your parent with the prepared result. Verify the remote ref after the "
         "push. Record rewritten commits and affected branches on the board; leave "
         "restacking other owners' branches to them. Report actual final refs, tests "
-        "and any unresolved blocker to your parent and the issue. Do not stop at "
-        "the original command error or describe starting this session as a successful sync."
+        "and any unresolved blocker to your parent and the issue. Do not describe "
+        "starting this session as a successful sync."
     )
     return prompt + "\n\n" + marker(card["repo"])

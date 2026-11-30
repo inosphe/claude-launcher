@@ -75,8 +75,7 @@ def test_waiting_approval_still_pauses():
 
 
 def test_another_workflow_does_not_pause():
-    # only reposync-merge-push-v2 holds the pause; B (on_failure) starts that
-    # same run since claunch-w1aml, so it pauses too
+    # only reposync-merge-push-v2 holds the pause
     assert compute(run_state("prepare", workflow="improv-worker-v2")) is None
 
 
@@ -291,10 +290,3 @@ def test_the_sync_agent_is_told_the_pause_and_its_notice_format():
     assert "SYNC PAUSE END <repo> reason=<receipt|failed|aborted>" in text
     assert "replan when prepare begins" in text
     assert "deadline plus 10 minutes" in text
-
-
-def test_the_on_failure_agent_is_told_to_pause_like_the_delegate():
-    # B starts the same reposync-merge-push-v2 run as A since claunch-w1aml,
-    # so the pause and its fyi lines apply to it too
-    text = reposync_agent.task(CARD, mode="on_failure")
-    assert "SYNC PAUSE START" in text and "SYNC PAUSE END" in text
