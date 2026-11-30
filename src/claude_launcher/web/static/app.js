@@ -43669,7 +43669,7 @@ function poolChanges(rec) {
     if (text === undefined || text.trim() === poolFieldValue(cfg, field)) continue;
     let value;
     if (text.trim() === "") {
-      if (!kind.endsWith("?")) continue;
+      if (!kind.endsWith("?")) { set[`!${field}`] = text; continue; }
       value = null;
     } else {
       value = Number(text);
@@ -43940,7 +43940,7 @@ async function savePoolSetting(field, value) {
   // node the browser is still moving focus away from.
   await new Promise((resolve) => setTimeout(resolve, 0));
   if (wsOpen) renderWorkspaces();
-  if (windowPageOpen) renderWindow();
+  if (windowPageOpen) renderWindow(true);
   try {
     const resp = await api("/api/pool-setting", {
       method: "PUT", headers: { "Content-Type": "application/json" },
@@ -43954,7 +43954,7 @@ async function savePoolSetting(field, value) {
   }
   poolSetting.busy = false;
   if (wsOpen) renderWorkspaces();
-  if (windowPageOpen) renderWindow();
+  if (windowPageOpen) renderWindow(true);
 }
 
 function poolSettingField(field, label, unit, detail) {
@@ -44008,11 +44008,17 @@ function poolSettingCard() {
   return card;
 }
 
-function renderWindow() {
+function renderWindow(force) {
   const view = $("window-view");
   // The poll re-renders every 5 s; keep the caret in the limit being typed.
   const act = typeof document !== "undefined" ? document.activeElement : null;
   const focusLimit = act && view.contains(act) && act.dataset ? act.dataset.limit : null;
+  // The pool section is replaced on the same polls (its ages tick), and a
+  // browser fires `change` on a focused field that is removed: that would save
+  // a half-typed value and lose the caret. A poll waits while a pool number
+  // field has focus; the next one after it is left draws. Only the settings
+  // card's own save (force) draws through, with the value it just committed.
+  if (!force && act && view.contains(act) && poolTyping(act)) return;
   // The same state draws nothing, and a state that moved is reconciled
   // section by section (morph.js); the page removed 3.5-4 k elements in 32 s
   // of polls that brought the same answer (claunch-t3v77.1).
@@ -44029,6 +44035,12 @@ function renderWindow() {
     const again = view.querySelector(`input[data-limit="${focusLimit}"]`);
     if (again && !again.disabled && document.activeElement !== again) again.focus();
   }
+}
+
+/* A pool number field: a policy threshold or a settings-card value. */
+function poolTyping(node) {
+  const mine = (node.dataset && node.dataset.pool) || (node.id && node.id.startsWith("pool-setting-"));
+  return !!mine && node.tagName === "INPUT" && node.type === "number";
 }
 
 /* What renderWindow draws from, for Morph.same. The rows print ages

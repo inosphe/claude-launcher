@@ -13,7 +13,8 @@
      3. approve and revoke post to the daemon and the list follows its answer;
      4. a registration request raises one notice, once, and the notice goes
         when the request is answered;
-     5. the policy form: typed values survive a redraw, only the changed
+     5. the policy form: typed values and the focus survive a redraw (a poll that
+        replaces the pool section), only the changed
         fields are sent, a request with no change sends nothing, the pending
         change, the worker's refusal reasons and the last change's origin are
         shown from what the worker reported;
@@ -183,8 +184,13 @@ const server = http.createServer((req, res) => {
     await page.waitForSelector('[data-pool="w-a1|mode"]');
     await page.selectOption('[data-pool="w-a1|mode"]', "dedicated");
     await page.fill('[data-pool="w-a1|min_free_cpu_pct"]', "50");
+    // The heartbeat stamps are under a minute old, so the page's clock part is
+    // per second: a second later the poll replaces the whole pool section.
+    await page.waitForTimeout(1100);
     await refresh();
     assert.equal(await page.inputValue('[data-pool="w-a1|min_free_cpu_pct"]'), "50", "a typed value survives a redraw");
+    assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.dataset.pool),
+      "w-a1|min_free_cpu_pct", "the field being typed in keeps focus across the redraw");
     assert.equal(await page.inputValue('[data-pool="w-a1|mode"]'), "dedicated");
     await row("w-a1").locator('[data-pool-action="request"]').click();
     await page.waitForFunction(() => !document.querySelector('[data-pool="w-a1|mode"]'));
@@ -209,6 +215,15 @@ const server = http.createServer((req, res) => {
     await row("w-a1").locator('[data-pool-action="request"]').click();
     await page.waitForSelector(".window-pool .wf-warning");
     assert.equal(calls.filter((c) => c[0] === "config").length, 1, "no change: nothing is sent");
+    // A cleared field that cannot be empty is an error, not "no change".
+    const noChange = await T("pool.error.no-change");
+    await page.fill('[data-pool="w-a1|min_idle_seconds"]', "");
+    await row("w-a1").locator('[data-pool-action="request"]').click();
+    await page.waitForFunction((t) => {
+      const w = document.querySelector(".window-pool .wf-warning");
+      return w && w.innerText !== t;
+    }, noChange);
+    assert.equal(calls.filter((c) => c[0] === "config").length, 1, "an empty required field sends nothing");
     await page.locator('.pool-form-foot .wf-btn.clear').click();
 
     /* 3. revoke */
@@ -218,7 +233,21 @@ const server = http.createServer((req, res) => {
 
     /* 6. the settings card */
     await page.fill("#pool-setting-heartbeat", "30");
+    await page.waitForTimeout(1100);
+    await refresh();
+    assert.equal(await page.inputValue("#pool-setting-heartbeat"), "30", "a typed settings value survives a redraw");
+    assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id),
+      "pool-setting-heartbeat", "the settings field being typed in keeps focus across the redraw");
+    assert.deepEqual(calls.filter((c) => c[0] === "setting"), [], "a poll while typing saves nothing");
+    // What the registry says meanwhile waits for the field to be left.
+    worker("w-a2").name = "mac-renamed";
+    await refresh();
+    assert.ok(!(await page.locator(".window-pool").innerText()).includes("mac-renamed"),
+      "a poll while a pool number field has focus draws nothing new");
     await page.press("#pool-setting-heartbeat", "Tab");
+    await refresh();
+    assert.ok((await page.locator(".window-pool").innerText()).includes("mac-renamed"),
+      "the next poll after the field is left draws what arrived");
     await page.waitForFunction(() => document.querySelector("#pool-setting-heartbeat").value === "30");
     await page.locator("#pool-setting-enabled").uncheck();
     await page.waitForFunction(() => !document.querySelector("#pool-setting-enabled").checked);
