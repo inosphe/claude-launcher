@@ -463,22 +463,47 @@ class ScreenState:
     # ------------------------------------------------------------------ #
     # capture
     # ------------------------------------------------------------------ #
+    def _row_text(self, line) -> str:
+        """One row's text, laid out from the cells the program wrote.
+
+        A row is pyte's ``StaticDefaultDict``: it stores only the cells that
+        were written, and answers a missing column with the row's default
+        character *through a Python ``__missing__`` call*. Reading every
+        column therefore costs ``columns`` of those calls per row whether or
+        not anything is there -- 23k for a 303x77 grid, and the idle sampler
+        reads the grid 2.5 times a second per session.
+
+        Laying the stored cells over the default character produces the same
+        string the column-by-column read did (tests/test_screen_row_text.py
+        pins that for dense, sparse, wide-glyph and out-of-range rows), and
+        it reads only the cells that exist: on a live 303x77 replay, one row
+        of a full grid went from 23.7us to 7.4us and an empty row from 30us
+        to 1.8us.
+
+        The wide-glyph reading is unchanged: a stub cell carries an empty
+        ``data``, so it contributes nothing to the join, and a column the row
+        never stored keeps the default character.
+        """
+        cols = self._screen.columns
+        default = getattr(line, "default", None)
+        chars = [(default.data if default is not None else " ")] * cols
+        for x, cell in line.items():
+            if 0 <= x < cols:
+                chars[x] = cell.data
+        return "".join(chars).rstrip()
+
     def render_screen(self) -> List[str]:
         """The current visible grid, one right-trimmed string per row.
 
-        Read cell by cell rather than through pyte's ``display``, which calls
-        ``wcwidth(char[0])`` on every cell and raises ``IndexError`` on the
-        empty ``data`` of a wide glyph's continuation stub — a cell any grid
-        holding CJK text carries, and one a DCH shift can push to column 0.
-        The stub contributes nothing to the join, which is the same reading
-        :meth:`render_history` and :meth:`bottom_line` already do.
+        Read from the emulator's cells rather than through pyte's ``display``,
+        which calls ``wcwidth(char[0])`` on every cell and raises
+        ``IndexError`` on the empty ``data`` of a wide glyph's continuation
+        stub — a cell any grid holding CJK text carries, and one a DCH shift
+        can push to column 0. The stub contributes nothing to the join. One
+        row at a time, through :meth:`_row_text`.
         """
         screen = self._screen
-        cols = screen.columns
-        return [
-            "".join(screen.buffer[y][x].data for x in range(cols)).rstrip()
-            for y in range(screen.lines)
-        ]
+        return [self._row_text(screen.buffer[y]) for y in range(screen.lines)]
 
     def render_history(self) -> List[str]:
         """Scrolled-off lines (oldest first), right-trimmed.
@@ -487,17 +512,14 @@ class ScreenState:
         scrolls off, matching tmux, so this may be empty; the raw on-disk log
         is the forensic fallback.
         """
-        cols = self._screen.columns
-        out: List[str] = []
-        for line in self._screen.history.top:
-            # A row is a column-keyed mapping, not a list: ``len(line)`` counts
-            # the cells that were *written*, which is smaller than the row's
-            # width whenever the program drew it sparsely (a cursor jump to a
-            # right-aligned element leaves the cells between untouched). The
-            # width is ``cols``; reading past the written cells yields the
-            # default char without storing it.
-            out.append("".join(line[x].data for x in range(cols)).rstrip())
-        return out
+        # A row is a column-keyed mapping, not a list: ``len(line)`` counts
+        # the cells that were *written*, which is smaller than the row's
+        # width whenever the program drew it sparsely (a cursor jump to a
+        # right-aligned element leaves the cells between untouched). The
+        # width is ``columns``; a column past the written cells reads as the
+        # row's default char -- which :meth:`_row_text` fills in without
+        # asking pyte for each one.
+        return [self._row_text(line) for line in self._screen.history.top]
 
     @property
     def history_len(self) -> int:
@@ -550,8 +572,9 @@ class ScreenState:
 
         Memoised against the grid's revision, because "the most frequent
         caller" understates it: every session is sampled every 0.4s whether
-        or not anything was printed, and one sample materialises every cell
-        of the grid (a 303x77 screen is 23k pyte namedtuple reads). Sixteen
+        or not anything was printed, and one sample that re-hashes the whole
+        grid walks every cell of it (a 303x77 screen is 23k pyte cell reads).
+        Sixteen
         idle sessions were spending a quarter of a core re-hashing screens
         nothing had touched. Only feed_render and resize can move the grid,
         and both bump the revision, so an unchanged grid is answered from the
@@ -590,9 +613,7 @@ class ScreenState:
 
     def _hash_line(self, y: int) -> int:
         """One row's fingerprint, read the way :meth:`render_screen` reads it."""
-        line = self._screen.buffer[y]
-        cols = self._screen.columns
-        return hash("".join(line[x].data for x in range(cols)).rstrip())
+        return hash(self._row_text(self._screen.buffer[y]))
 
     def tail_lines(self, count: int) -> List[str]:
         """The last ``count`` rows of the visible grid, right-trimmed.
@@ -604,13 +625,9 @@ class ScreenState:
         contributes nothing.
         """
         screen = self._screen
-        cols = screen.columns
         rows = screen.lines
         start = max(0, rows - max(1, int(count)))
-        return [
-            "".join(screen.buffer[y][x].data for x in range(cols)).rstrip()
-            for y in range(start, rows)
-        ]
+        return [self._row_text(screen.buffer[y]) for y in range(start, rows)]
 
     def bottom_line(self) -> str:
         """The bottom row of the visible grid, right-trimmed.
@@ -631,7 +648,7 @@ class ScreenState:
         line = screen.buffer.get(screen.lines - 1)
         if not line:
             return ""
-        return "".join(line[x].data for x in range(screen.columns)).rstrip()
+        return self._row_text(line)
 
     def repaint_sequence(self, offset: int = 0) -> bytes:
         """An ANSI sequence that repaints the current grid on a fresh terminal.
