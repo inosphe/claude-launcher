@@ -147,6 +147,7 @@ SUBCOMMAND_MODULES = (
     ("cli_connections", ("connections", "conns")),
     ("cli_loops", ("loops",)),
     ("cli_operators", ("operators",)),
+    ("cli_retrospection", ("retrospection",)),
 )
 _COMMAND_MODULE = {
     command: module for module, commands in SUBCOMMAND_MODULES for command in commands

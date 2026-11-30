@@ -740,6 +740,11 @@ data:
   # 그 probe의 마지막 결과(`bind: pre_review_req`): {output}이면 처리됨(게시·생략·
   # 실패 사유가 output에 있다), 판정 불가로 끝났으면 {exit, output, undecided}.
   pre_review_req: {exit: null, output: null, undecided: null}
+  # 세션 회고의 신호 판정(claunch-1uvx5.7): settle 끝의 retro-signal probe
+  # `claunch retrospection signals`의 결과. {output}이면 신호가 있다(output이 신호
+  # 목록과 근거), {exit, output, undecided}면 판정하지 못했다. 신호가 없으면(exit 1)
+  # 이 값은 묶이지 않고 retro-quiet가 한 줄 기록을 남긴다.
+  retro_signal: {exit: null, output: null, undecided: null}
   # 이 회차의 성격(claunch-5h24e.1): round-kind-set이 회차 시작에 coding으로 쓰고,
   # full 회차의 round-kind가 시작 입력 round_mode(또는 auto일 때 에이전트 판정,
   # 에이전트가 위임하면 사용자 질문의 답)로
@@ -5932,38 +5937,44 @@ nodes:
   # claunch-pbh7k, claunch-h6qjq), 자식은 기록만으로 썼다.
 
   # ── 세션 회고 (settle의 마지막, 종료 결정 직전) ─────────────────────
+  # 신호가 있는 세션에서만 선다(claunch-1uvx5.7): 앞의 retro-signal probe가
+  # 런 저널을 기계로 판정하고, 신호가 없으면 retro-quiet probe가 한 줄 기록을
+  # 남겨 이 노드는 서지 않는다. 정의 리뷰와 개선 제안((B))은 이 노드에서 빠져
+  # 누적 기록을 분석하는 improv-retrospection-v2로 갔다(claunch-1uvx5.8).
   retrospective:
-    title: 세션 회고 (자기 세션과 이 워크플로 정의를 되짚는다)
+    title: 세션 회고 (신호가 난 자리만 기록한다)
     prompt: |
-      세션 정산이 끝났다. 종료를 결정하기 전에 이 세션 전체를 회고한다
-      (claunch-ygbsd). 회고 지시는 이 정의에 적지 않고 프롬프트 팩
-      `retrospective`가 담는다 — 사용자가 `claunch retro <세션>`으로 비정상
-      종료된 세션에 보내는 것과 같은 텍스트다. 지금 읽는다:
+      세션 정산이 끝났고, 엔진이 이 런의 저널에서 회고 신호를 찾았다
+      (`claunch retrospection signals`, claunch-1uvx5.7). 판정 출력:
 
-      `claunch retro --print`
+      ```
+      ${data.retro_signal.output}
+      ```
 
-      출력된 팩의 지시를 이 자리에서 그대로 수행한다: (A) 세션 회고,
-      (B) 이 세션이 따른 cflow 정의(`improv-worker-v2` — 정본은 패키지의
-      `workflows/v2/improv-worker-v2.yaml`)의 리뷰와 개선 제안, 그리고 주
-      이슈에 `RETRO @ <런 id>` 코멘트와 Retrospection 기록(`wrapup_draft
-      kind=retrospection`, claunch-lmnlv)으로 기록. 이 노드는 런 안에서 부른
-      경우이므로, 팩의 4절대로 기록을 마친 뒤 이 노드의 결과를 보고한다.
-      팩 4절 3의 값은 이렇다: `trigger: run`, `run: <런 id — flow_status의 run>`, `workflow:
-      improv-worker-v2`, `issue: ${data.claim.issue}`, 그리고 `auto:
+      회고 지시는 프롬프트 팩 `retrospective`가 담는다 — 사용자가 `claunch retro
+      <세션>`으로 보내는 것과 같은 텍스트다. 지금 읽는다: `claunch retro --print`.
+      팩대로 위 신호마다 finding(node, problem, evidence, change, priority)을 쓰고,
+      주 이슈에 `RETRO @ <런 id>` 코멘트와 Retrospection 기록(`wrapup_draft
+      kind=retrospection`, `form: full`)으로 남긴 뒤 이 노드의 결과를 보고한다.
+      런 수치(회차, 방문, 대기, 소요 시간)는 데몬이 기록에 붙이므로 옮겨 적지 않고,
+      이 정의 전체의 리뷰는 쓰지 않는다(improv-retrospection-v2의 일이다).
+      팩 4절 3의 값은 이렇다: `trigger: run`, `run: <런 id — flow_status의 run>`,
+      `workflow: improv-worker-v2`, `issue: ${data.claim.issue}`, 그리고 `auto:
       ${data.inputs.retrospection_auto_record}`(시작 입력
       retrospection_auto_record — true면 데몬이 바로 기록하고, false면 사용자가
       wrap-up pane에서 확정한다. 값이 비어 있으면 기본값 true다).
+      출력이 판정 불가(저널을 읽지 못함)이면 그 사실을 기록의 첫 finding으로 적고
+      기록으로 확인한 것만 쓴다.
       회고 중에는 코드·정의 파일을 고치지 않고 이슈를 새로 만들지 않는다 —
       위의 settle-check가 이미 정산을 마쳤고, 새 이슈는 그 판정을 무효로 만든다.
       팩을 읽지 못하면(데몬 미응답, 팩 없음) 명령 출력을 그대로 보고하고
       outcome `fail`로 낸다 — 회고를 기억으로 대신 쓰지 않는다.
     done_when: |
-      `claunch retro --print`로 읽은 팩의 (A)·(B) 두 절을 담은 회고가 주 이슈에
-      `RETRO @ <런 id>` 코멘트로 붙어 있고(주 이슈가 없으면 `$CLAUNCH_SCRATCH`의
-      파일 경로), 같은 회고의 Retrospection wrap-up 항목(draft id와 상태 —
-      confirmed 또는 사용자 확정 대기 draft, 도구를 쓸 수 없었으면 그 사유)이
-      보고에 있다. 보고에 그 위치와 개선 제안 수가 있다. 제안이 0건이면 그
-      판단의 근거가 회고에 있다.
+      위 신호마다(같은 원인은 묶어서) finding이 있는 회고가 주 이슈에 `RETRO @
+      <런 id>` 코멘트로 붙어 있고(주 이슈가 없으면 `$CLAUNCH_SCRATCH`의 파일 경로),
+      같은 회고의 Retrospection wrap-up 항목(draft id와 상태 — confirmed 또는 사용자
+      확정 대기 draft, 도구를 쓸 수 없었으면 그 사유)이 보고에 있다. 보고의
+      proposals는 finding 수다.
     # 회고 대상은 이 세션의 대화 자체라서 위임하지 않는다: 새 컨텍스트의
     # 서브에이전트는 이 세션이 무엇을 겪었는지 모른다.
     executor: [inline]
@@ -11340,7 +11351,38 @@ procedures:
       # 회고(claunch-ygbsd): 정산이 서고(또는 settle-stall이 proceed로 넘기고) 세션이
       # 아직 살아 있는 마지막 자리 — 종료 결정 뒤에는 대화를 되짚을 세션이 없다.
       # 회고가 fail이어도 종료 결정은 막지 않는다: 회고는 기록이고 정산이 아니다.
-      - try: {seq: [retrospective]}
+      # 신호 판정은 엔진이 한다(claunch-1uvx5.7): retro-signal probe가 저널을 읽어
+      # exit 0(신호 있음) → retrospective, exit 1(신호 없음) → 5초 뒤 timeout →
+      # retro-quiet probe가 한 줄 기록, 그 밖(판정 불가) → retrospective(쓰는 쪽으로
+      # 기운다). 신호가 없는 세션은 이 자리에서 에이전트 턴을 쓰지 않는다.
+      - try:
+          seq:
+            - id: retro-signal
+              bind: retro_signal
+              wait:
+                probe: [claunch, retrospection, signals]
+                poll: 5
+                seconds: 5
+                undecided_max: 1
+                describe: "세션 회고 신호(재작업·거절·사람 개입·착지 우회·느린 회차·실패)를 런 저널에서 기계로 판정한다"
+              on:
+                timeout: []
+                undecidable: []
+            - id: retro-route
+              cond:
+                - if: "$result['retro-signal'].outcome == 'timeout'"
+                  then:
+                    - id: retro-quiet
+                      wait:
+                        probe: [claunch, retrospection, quiet]
+                        poll: 5
+                        seconds: 5
+                        undecided_max: 1
+                        describe: "신호가 없는 세션의 한 줄 회고 기록을 Retrospection에 남긴다(데몬이 실행)"
+                      on:
+                        timeout: []
+                        undecidable: []
+                - else: [retrospective]
         catch:
           fail: {seq: []}
       # 종료 예고는 게이트 앞이다(claunch-q4cqy.6): 게이트에서 오래 선 세션은
@@ -11523,7 +11565,9 @@ procedures:
                         include한 improv-common.yaml·ask-common.yaml·self-improve-common.yaml
                       basis: >-
                         바로 앞의 회고(retrospective)가 주 이슈에 남긴 `RETRO @ <런 id>` 코멘트의
-                        (A)·(B). 회고가 실패해 그 코멘트가 없으면 기록을 직접 읽는다.
+                        신호별 finding. 신호가 없던 세션은 회고 대신 Retrospection의 한 줄 기록만
+                        있다(retro-quiet, 코멘트 없음) — 그때와 회고가 실패해 코멘트가 없을 때는
+                        기록을 직접 읽는다.
                   - {continue: end-watch}
                 # auto-release 답과 기한 초과는 같은 길이다: 지금 정리하고
                 # 아래 release-watch가 end|hold|new-task를 다시 묻는다.

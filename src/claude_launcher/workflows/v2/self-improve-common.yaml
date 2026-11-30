@@ -57,18 +57,22 @@ procedures:
           출발점: ${params.basis}
 
           출발점이 주어졌으면 그 기록을 다시 쓰지 않고 출발점으로 삼는다(예: 회고가
-          주 이슈에 남긴 `RETRO @ <런 id>` 코멘트 — `claunch beads comments <주 이슈
-          id> --json`). 출발점이 비었거나 그 기록이 없으면 `claunch retro --print`의
-          1절(근거 모으기)대로 기록을 직접 읽는다 — 기억으로 쓰지 않는다. 이 런의
-          `TRIED:` 코멘트, `claunch cflow2 journal -t $CLAUNCH_SESSION`, 메시 기록도
-          근거다.
+          주 이슈에 남긴 `RETRO @ <런 id>` 코멘트의 신호별 finding — `claunch beads
+          comments <주 이슈 id> --json`). 회고는 신호가 있는 세션에서만 쓰인다
+          (claunch-1uvx5.7) — 신호가 없던 세션은 코멘트가 없고 Retrospection에 한 줄
+          기록만 있다. 출발점이 비었거나 그 기록이 없으면 `claunch retrospection
+          signals`로 이 런의 신호를 보고 `claunch retro --print`의 1절(근거 모으기)대로
+          기록을 직접 읽는다 — 기억으로 쓰지 않는다. 이 런의 `TRIED:` 코멘트,
+          `claunch cflow2 journal -t $CLAUNCH_SESSION`, 메시 기록도 근거다.
 
           두 갈래:
           · **general** — 세션 진행 중 나온 일반 개선사항: 저장소 규칙·문서, 도구·스크립트,
             테스트(느림·불안정·빠진 것), 보드·메시 사용, 이 세션의 판단에서 반복된 비용.
           · **cflow** — cflow(v2)에 관련된 개선사항: 위의 리뷰할 정의(정본과 include한
             파일)의 스텝·지시·게이트·done_when, 그리고 엔진·`flow_*` 도구·`claunch
-            cflow2` CLI·대시보드의 동작.
+            cflow2` CLI·대시보드의 동작. 이 세션에서 관찰한 것만 쓴다 — 정의 전체를
+            세션 여럿에 걸쳐 보는 리뷰는 improv-retrospection-v2가 누적 기록으로
+            한다(claunch-1uvx5.8).
           항목마다: 갈래, 한 줄 제목, 관찰(이 세션에서 일어난 일과 근거 — 저널 노드,
           명령 출력, 커밋, 메시지 id), 제안(바꿀 것), 기대 효과와 리스크, 우선순위
           (P2 실제 실패·재작업을 만듦 / P3 비용만 늘림 / P4 아이디어), 그리고 이슈로

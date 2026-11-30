@@ -27,7 +27,9 @@ _PAYLOAD = {
                    "category = category_assign {node_id | new | fold | split | group, items?, reason?} "
                    "(items default to this session and its issue); "
                    "retrospection = {title, body (markdown), trigger? run|manual, run?, workflow?, issue?, "
-                   "problems?, proposals?, tags?}",
+                   "problems?, proposals?, tags?, form? full|quiet, findings? [{node, problem, evidence, "
+                   "change, priority P2|P3|P4}] (at most 10)} -- the run's facts and signals are filled "
+                   "by the daemon from the run's journal; do not type them",
 }
 
 TOOLS = [

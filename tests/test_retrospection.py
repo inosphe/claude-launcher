@@ -44,7 +44,9 @@ def test_clean_requires_title_and_body_and_checks_the_fields():
         retrospection.clean({"title": "x", "body": "y", "proposals": True})
     out = retrospection.clean({"title": " x ", "body": "y"})
     assert out == {"title": "x", "body": "y", "trigger": "run", "run": "", "workflow": "", "issue": "",
-                   "problems": 0, "proposals": 0, "tags": []}
+                   "problems": 0, "proposals": 0, "tags": [],
+                   # record format 2 (claunch-1uvx5.8): empty for a payload that names none
+                   "form": "", "facts": {}, "signals": [], "findings": []}
 
 
 def test_records_are_listed_newest_first_filtered_and_searched(home):

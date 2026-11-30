@@ -3995,7 +3995,9 @@ def test_the_notice_runs_before_the_end_gate():
     # (claunch-5sryb) stands first, ahead of settle-watch.
     assert chart.nodes[children[0]].label == "closure-gate"
     assert chart.nodes[children[1]].label == "settle-watch"
-    assert try_task(children[2]) == "retrospective"
+    # the retrospective's try opens with the engine's signal probe
+    # (claunch-1uvx5.7); the retrospective itself stands under its cond
+    assert try_task(children[2]) == "retro-signal"
     assert try_task(children[3]) == "end-notice"
     gate = next(c for c in children if chart.nodes[c].label == "end-watch")
     assert children.index(children[3]) < children.index(gate)
@@ -4502,9 +4504,15 @@ def test_the_retrospective_reads_the_pack_and_runs_inline():
     # Placed after the settlement and before the end decision.
     body = doc["procedures"]["settle"]["body"]
     ids = [b.get("id") if isinstance(b, dict) else b for b in body]
-    retro = next(i for i, b in enumerate(body)
-                 if isinstance(b, dict) and b.get("try") == {"seq": ["retrospective"]})
+    retro = next(i for i, b in enumerate(body) if _is_retro_tail(b))
     assert ids.index("settle-watch") < retro < ids.index("end-watch")
+
+
+def _is_retro_tail(b):
+    """The settle tail that judges the retrospective's signal and then runs
+    the retrospective or the quiet record (claunch-1uvx5.7)."""
+    return isinstance(b, dict) and isinstance(b.get("try"), dict) and any(
+        isinstance(x, dict) and x.get("id") == "retro-signal" for x in b["try"].get("seq") or [])
 
 
 @pytest.mark.parametrize("outcome", ["ok", "fail"])
@@ -4514,16 +4522,26 @@ def test_a_failed_retrospective_still_reaches_the_end_decision(tmp_path, monkeyp
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     doc = _safe_yaml(V2)
     body = doc["procedures"]["settle"]["body"]
-    retro = next(b for b in body
-                 if isinstance(b, dict) and b.get("try") == {"seq": ["retrospective"]})
+    retro = next(b for b in body if _is_retro_tail(b))
+
+    def fix(x):     # a bare ``on:`` loads as True under YAML 1.1
+        if isinstance(x, dict):
+            return {("on" if k is True else k): fix(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [fix(v) for v in x]
+        return x
     flow = {"cflow": 2, "name": "retro-flow",
+            "data": {"retro_signal": doc["data"]["retro_signal"]},
             "nodes": {"retrospective": doc["nodes"]["retrospective"],
                       "end-stub": {"prompt": "end"}},
-            "body": [retro, "end-stub"]}
+            "body": [fix(retro), "end-stub"]}
     chart = frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
                                   resolve_include=layers.resolver(str(tmp_path)))
     kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
-    st = runtime.start(chart, caps={}, **kw)
+    runtime.start(chart, caps={}, **kw)
+    # the signal probe finds a signal (exit 0), so the retrospective stands
+    st = runtime.wait_tick(1.0, probe_runner=lambda *a, **k: (0, "signals: rework=1"),
+                           cwd=str(tmp_path), scope="m")
     task = next(t for t in st["tasks"] if t["label"].rsplit("/", 1)[-1] == "retrospective")
     value = {"where": "claunch-x", "proposals": 2, "problems": 1} if outcome == "ok" else {}
     st = runtime.report(task["instance"], outcome, value, **kw)
