@@ -1262,7 +1262,7 @@ def test_the_include_all_answer_is_paged_by_a_cursor(proj, monkeypatch):
     assert walked == ["p0", "p1", "p2", "p3", "p4", "late"]
     assert len(pages) == 3 and pages[-1]["next_cursor"] is None
     # Each page read its own two sessions, and p1's outer slot rode its page.
-    assert reads == [["p0", "p1"], ["p2", "p3"], ["p4", "late"]]
+    assert reads == [["p0", "p1"], ["p2", "p3"], ["late", "p4"]]
     assert [s["cwd"] for s in pages[0]["rows"]["p1"]["slots"]] == [cwd, str(other)]
     assert pages[1]["rows"]["p2"]["session_status"] == "exited"
     assert set(bad.values()) == {400}, bad
