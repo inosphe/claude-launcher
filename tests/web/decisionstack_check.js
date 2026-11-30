@@ -26,7 +26,10 @@ const path = require("path");
 const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher",
                          "web", "static");
 const html = fs.readFileSync(path.join(STATIC, "index.html"), "utf8");
-const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
+/* app.js and the module the stack's text and row helpers moved to
+   (decision-text.js, docs/web-modules.md), sliced as one text */
+const src = ["app.js", "decision-text.js"]
+  .map((f) => fs.readFileSync(path.join(STATIC, f), "utf8")).join("\n");
 const css = fs.readFileSync(path.join(STATIC, "style.css"), "utf8");
 
 let failures = 0;
