@@ -168,7 +168,7 @@ Bearer 토큰과 다른 값이다. `/pool/*`은 `/api/` 밖에 있어 데몬의 
 | `POST /api/pool/workers/{worker_id}/config` | 설정 변경 요청 등록 (5절) |
 | `GET /api/pool/leases` | 대기 job과 lease 목록. lease마다 `job`(`{kind, workspace, commit, origin}`)이 붙는다(claunch-i5bqz.6) |
 | `GET /api/pool-setting` | 풀 데몬 설정 `{"values", "defaults", "limits", "kinds"}` (필드: `enabled`, `heartbeat`, `lease_timeout`, `worker_timeout`과 스케줄러 키 `schedule`, `targeted_after`, `max_attempts`, `claim_timeout`, `push_remote`, `push_protected`, `push_timeout`, `require_platform`; `kinds`는 필드별 형식 bool·number·int·text·list·platform) |
-| `PUT /api/pool-setting` | 위 필드를 쓴다. `null`은 기본값으로 되돌린다(7절의 키). 범위 밖 값이나 형식이 틀린 값은 `400 bad_request`(요청의 모든 필드를 검증한 뒤에만 쓴다), 필드를 하나도 주지 않아도 `400` |
+| `PUT /api/pool-setting` | 위 필드를 쓴다. `null`은 기본값으로 되돌린다(7절의 키). 범위 밖 값이나 형식이 틀린 값은 `400 bad_request`(요청의 모든 필드를 검증한 뒤에만 쓴다), 필드를 하나도 주지 않아도 `400`. `int` 형식은 정수로 떨어지는 값(`3.0`)을 받아 정수(`3`)로 저장한다 |
 
 에이전트 세션의 요청(`actors.from_request(request)["kind"]`가 `agent` 또는
 `cflow`)은 approve·reject·revoke·config와 `PUT /api/pool-setting` 모두 `403`으로 거절한다. 기준은 borrow
@@ -500,6 +500,9 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
 1–3600, `pool_push_remote` 1–255자 문자열, `pool_push_protected` 문자열 50개까지의 목록(빈 목록 허용),
 `pool_require_platform` `{os?, wsl?, python?}`(빈 객체는 모든 플랫폼). 키 목록과 형식은
 `worker_pool.POOL_SETTING_KEYS` 한 곳에 있고 기본값은 `pool_scheduler.DEFAULTS`와 같다.
+숫자 칸에 숫자가 아닌 글자(`1e`, `--`)가 들어 있으면 칸의 값은 빈 문자열로 읽히지만 빈 칸이 아니다 —
+설정 카드와 worker 정책 폼은 그 입력을 저장·전송하지 않고 필드 이름과 함께 「숫자여야 합니다」를 보인다
+(빈 칸은 기본값 복원, 정책 폼에서는 비울 수 있는 필드의 「머신에서 도출」이다).
 
 ## 8. 영속 저장
 

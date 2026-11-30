@@ -1744,6 +1744,10 @@
       en: "Why it failed",
       ko: "실패 사유",
     },
+    "pool.baselines.rerun-failed": {
+      en: "The last rerun failed: {reason}",
+      ko: "마지막 재실행이 실패했습니다: {reason}",
+    },
     "pool.baselines.finished": {
       en: "finished {age} ago",
       ko: "{age} 전 완료",

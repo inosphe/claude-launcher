@@ -43270,6 +43270,7 @@ let poolBusy = new Set();        // "<worker>/<action>" in flight
 let poolBaselineBusy = new Set(); // "<workspace>/<platform>" being asked to run again
 let poolEditing = new Set();     // worker ids whose policy form is open
 let poolDraft = {};              // "<worker>|<field>" -> text being typed
+let poolBadInput = new Set();    // "<worker>|<field>" whose number box holds text that is no number (validity.badInput)
 let poolMessage = "";
 let poolAnnounced = new Set();   // pending worker ids already put in a notice
 let poolSetting = {
@@ -43400,6 +43401,11 @@ async function poolAction(rec, action) {
 
 /* What the form changes against the values the worker last reported:
    {field: value} for the protocol's `set`, budget fields nested. */
+function poolDropDrafts(id) {
+  for (const k of Object.keys(poolDraft)) if (k.startsWith(`${id}|`)) delete poolDraft[k];
+  for (const k of [...poolBadInput]) if (k.startsWith(`${id}|`)) poolBadInput.delete(k);
+}
+
 function poolChanges(rec) {
   const cfg = rec.config || {};
   const set = {};
@@ -43407,6 +43413,7 @@ function poolChanges(rec) {
   if (mode !== undefined && mode !== String(cfg.mode || "")) set.mode = mode;
   for (const [field, kind] of POOL_POLICY_FIELDS) {
     const text = poolDraft[`${rec.worker_id}|${field}`];
+    if (poolBadInput.has(`${rec.worker_id}|${field}`)) { set[`!${field}`] = text || ""; continue; }
     if (text === undefined || text.trim() === poolFieldValue(cfg, field)) continue;
     let value;
     if (text.trim() === "") {
@@ -43439,7 +43446,7 @@ async function poolRequestConfig(rec) {
     if (resp.ok) {
       poolMessage = "";
       poolEditing.delete(rec.worker_id);
-      for (const k of Object.keys(poolDraft)) if (k.startsWith(`${rec.worker_id}|`)) delete poolDraft[k];
+      poolDropDrafts(rec.worker_id);
     } else poolMessage = data.error || `HTTP ${resp.status}`;
     await refreshWindowPool();
   } catch {
@@ -43477,7 +43484,13 @@ function poolPolicyForm(rec) {
     input.step = "any";
     input.dataset.pool = `${id}|${field}`;
     input.value = draftOf(field, poolFieldValue(cfg, field));
-    input.addEventListener("input", () => { poolDraft[`${id}|${field}`] = input.value; });
+    input.addEventListener("input", () => {
+      poolDraft[`${id}|${field}`] = input.value;
+      // A box holding "1e" or "--" reads as "" but is not empty: an empty box of a
+      // clearable field means "derived", so the two must stay apart.
+      if (input.validity.badInput) poolBadInput.add(`${id}|${field}`);
+      else poolBadInput.delete(`${id}|${field}`);
+    });
     row.appendChild(input);
     form.appendChild(row);
   }
@@ -43491,7 +43504,7 @@ function poolPolicyForm(rec) {
   cancel.type = "button";
   cancel.addEventListener("click", () => {
     poolEditing.delete(id);
-    for (const k of Object.keys(poolDraft)) if (k.startsWith(`${id}|`)) delete poolDraft[k];
+    poolDropDrafts(id);
     renderWindow();
   });
   foot.append(save, cancel, el("span", "wf-note", tx("pool.form.note")));
@@ -43693,6 +43706,9 @@ function poolBaselineRow(b) {
   if (b.rerun) {
     const state = (POOL_BASELINE_STATE_TEXT[b.rerun.state] || (() => b.rerun.state || "?"))();
     row.appendChild(el("p", "wf-note", tx("pool.baselines.rerun-open", { state })));
+    if (b.rerun.state === "failed" && b.rerun.reason) {
+      row.appendChild(el("p", "pool-baseline-reason", tx("pool.baselines.rerun-failed", { reason: b.rerun.reason })));
+    }
   }
   if (b.behind && b.behind.commits) {
     row.appendChild(el("p", "wf-note", tx("pool.baselines.behind", { n: b.behind.commits })));
@@ -43813,6 +43829,16 @@ function poolSettingInputValue(kind, text) {
   return kind === "text" ? t : Number(t);
 }
 
+/* A number box holding text that is no number reads as "" and would be saved
+   as null (the default) with nothing said: refuse it and say which field. */
+async function poolSettingRefuse(label) {
+  // Same reason as in savePoolSetting: not inside the change event of a blur.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  poolSetting.error = tx("pool.error.not-a-number", { field: label });
+  if (wsOpen) renderWorkspaces();
+  if (windowPageOpen) renderWindow(true);
+}
+
 function poolSettingField(field, label, unit, detail) {
   const st = poolSetting;
   const kind = (st.kinds || {})[field] || (field === "enabled" ? "bool" : "number");
@@ -43838,7 +43864,10 @@ function poolSettingField(field, label, unit, detail) {
       input.type = "text";
     }
     input.value = st.values[field] === undefined || st.values[field] === null ? "" : shown(st.values[field]);
-    input.addEventListener("change", () => savePoolSetting(field, poolSettingInputValue(kind, input.value)));
+    input.addEventListener("change", () => {
+      if (input.validity.badInput) poolSettingRefuse(label);
+      else savePoolSetting(field, poolSettingInputValue(kind, input.value));
+    });
     head.append(input, el("span", "sweep-batch-unit",
       ` ${unit ? unit + " " : ""}(${tx("pool.setting.default", { value: shown(st.defaults[field]) })})`));
   }
@@ -44016,7 +44045,7 @@ function windowRenderParts() {
     windowCache && { ...windowCache }, windowHistory, windowError, windowRemote, windowRemoteBusy,
     windowBorrows, windowSweeps, windowPool, [...poolBusy].sort(), [...poolBaselineBusy].sort(),
     [...poolEditing].sort(),
-    { ...poolDraft }, poolMessage, { ...poolSetting },
+    { ...poolDraft }, [...poolBadInput], poolMessage, { ...poolSetting },
     { ...windowLimitsDraft }, windowLimitsBusy,
     windowLimitsMessage, [...windowCancelBusy].sort(), [...windowBorrowBusy].sort(),
     [...windowSweepBusy].sort(), windowPageOpen,

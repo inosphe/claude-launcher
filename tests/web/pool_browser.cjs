@@ -24,12 +24,16 @@
      7. the settings card (also on the Settings page) writes one field per
         change and Reset sends null; the scheduler keys (number, integer, text,
         list, platform) each save in their own type (claunch-i5bqz.15);
-     8. the baselines: one row per workspace/platform with its state (none,
+     8. the baselines: one row per workspace/platform with its state (requested,
         running, ready, failed), the known-failure and now-passing lists, the
-        rerun button (posts once, disabled while asked), and the recovery view
-        of a failed baseline;
+        rerun button (posts once, disabled while the request is in flight and
+        while asked), the recovery view of a failed baseline and the reason of
+        a failed rerun (claunch-i5bqz.17);
      9. a text field in the settings card keeps its value and focus across a
-        redraw while it is being typed in. */
+        redraw while it is being typed in;
+    10. a number box holding text that is no number ("1e") is refused with the
+        field named, in the settings card and in the policy form, and nothing is
+        sent (claunch-i5bqz.17). */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -90,12 +94,17 @@ const registry = {
       failures: [], now_passing: [], behind: null, rerun: null },
     { workspace: "claunch", platform: "windows-py3.12", state: "failed", commit: null,
       reason: "worker went away", failures: [], now_passing: [], behind: null, rerun: null },
-    { workspace: "other", platform: "linux-wsl-py3.12", state: "none", commit: null,
+    // The daemon's view() has no "none": a pair never run is the run it was asked for.
+    { workspace: "other", platform: "linux-wsl-py3.12", state: "requested", commit: null,
       failures: [], now_passing: [], behind: null, rerun: null },
+    { workspace: "third", platform: "linux-wsl-py3.12", state: "ready", commit: "0a1b2c3d4e5f6789",
+      failures: [], now_passing: [], behind: null,
+      rerun: { state: "failed", requested_at: iso(60), by: "person", reason: "worker lost mid-run" } },
   ],
 };
 const windowState = { holders: [] };
 const calls = [];
+let rerunHold = null; // {promise, release}: the next rerun answer waits for release()
 const worker = (id) => registry.workers.find((w) => w.worker_id === id);
 
 const server = http.createServer((req, res) => {
@@ -131,8 +140,12 @@ const server = http.createServer((req, res) => {
       calls.push(["rerun", decodeURIComponent(m[1]), decodeURIComponent(m[2])]);
       const b = registry.baselines.find((x) => x.workspace === decodeURIComponent(m[1]) && x.platform === decodeURIComponent(m[2]));
       if (!b) return send({ error: "unknown_baseline" }, 404);
-      b.rerun = { state: "requested", requested_at: iso(1), by: "person" };
-      return send({ rerun: b.rerun }, 202);
+      const hold = rerunHold;
+      rerunHold = null;
+      return (hold ? hold.promise : Promise.resolve()).then(() => {
+        b.rerun = { state: "requested", requested_at: iso(1), by: "person" };
+        send({ rerun: b.rerun }, 202);
+      });
     }
     if (p === "/api/pool-setting" && req.method === "GET") return send(registry.setting);
     if (p === "/api/pool-setting" && req.method === "PUT") {
@@ -265,6 +278,21 @@ const server = http.createServer((req, res) => {
       return w && w.innerText !== t;
     }, noChange);
     assert.equal(calls.filter((c) => c[0] === "config").length, 1, "an empty required field sends nothing");
+    // A clearable field holding text that is no number reads as "" in the box: it
+    // is an error, not "derived from the machine" (null).
+    await page.fill('[data-pool="w-a1|min_idle_seconds"]', "300");
+    await page.click('[data-pool="w-a1|budget.total"]');
+    await page.keyboard.press("Control+A");
+    await page.keyboard.type("1e");
+    assert.equal(await page.evaluate(() => document.querySelector('[data-pool="w-a1|budget.total"]').validity.badInput), true);
+    await row("w-a1").locator('[data-pool-action="request"]').click();
+    const budgetLabel = await page.evaluate(() => poolFieldLabel("budget.total"));
+    const notNumberMsg = await T("pool.error.not-a-number", { field: budgetLabel });
+    await page.waitForFunction((t) => {
+      const w = document.querySelector(".window-pool .wf-warning");
+      return w && w.innerText === t;
+    }, notNumberMsg);
+    assert.equal(calls.filter((c) => c[0] === "config").length, 1, "a clearable field holding no number sends nothing");
     await page.locator('.pool-form-foot .wf-btn.clear').click();
 
     /* 3. revoke */
@@ -367,7 +395,7 @@ const server = http.createServer((req, res) => {
 
     /* 8. the baselines */
     const brow = (key) => page.locator(`.pool-baseline[data-baseline="${key}"]`);
-    assert.equal(await page.locator(".window-pool .pool-baseline").count(), 4, "one row per workspace/platform");
+    assert.equal(await page.locator(".window-pool .pool-baseline").count(), 5, "one row per workspace/platform");
     const ready = await brow("claunch/linux-wsl-py3.12").innerText();
     assert.ok(ready.includes(await T("pool.baselines.state.ready")) && ready.includes("12345678"),
       "a ready baseline shows its state and short commit");
@@ -381,8 +409,33 @@ const server = http.createServer((req, res) => {
     assert.ok((await running.innerText()).includes(await T("pool.baselines.state.running")));
     assert.equal(await running.locator("[data-baseline-rerun]").isDisabled(), true,
       "a baseline being run cannot be asked for again");
-    const none = await brow("other/linux-wsl-py3.12").innerText();
-    assert.ok(none.includes(await T("pool.baselines.no-commit")), "a baseline never run has no commit");
+    const requested = brow("other/linux-wsl-py3.12");
+    const requestedText = await requested.innerText();
+    assert.ok(requestedText.includes(await T("pool.baselines.state.requested")), "a pair asked for shows that state");
+    assert.ok(requestedText.includes(await T("pool.baselines.no-commit")), "a baseline never run has no commit");
+    assert.equal(await requested.locator("[data-baseline-rerun]").isDisabled(), true,
+      "a baseline already asked for cannot be asked for again");
+    const failedRerun = brow("third/linux-wsl-py3.12");
+    assert.ok((await failedRerun.innerText()).includes(await T("pool.baselines.rerun-failed", { reason: "worker lost mid-run" })),
+      "a ready baseline whose rerun failed shows why");
+    assert.equal(await brow("claunch/linux-wsl-py3.12").locator(".pool-baseline-reason").count(), 0,
+      "a baseline with no failed rerun shows no reason");
+    // The button is disabled from the click until the answer, before the daemon lists the rerun.
+    const lin8 = brow("claunch/linux-wsl-py3.12").locator("[data-baseline-rerun]");
+    assert.equal(await lin8.isDisabled(), false, "a ready baseline with no open rerun can be asked for");
+    let release;
+    rerunHold = { promise: new Promise((r) => { release = r; }) };
+    await lin8.click();
+    await page.waitForFunction(() => document.querySelector(
+      '.pool-baseline[data-baseline="claunch/linux-wsl-py3.12"] [data-baseline-rerun]').disabled);
+    assert.deepEqual(calls.filter((c) => c[0] === "rerun"), [["rerun", "claunch", "linux-wsl-py3.12"]],
+      "the rerun was posted");
+    assert.equal(registry.baselines[0].rerun, null, "the daemon has not answered yet");
+    assert.equal(await lin8.isDisabled(), true, "the button stays disabled while its request is in flight");
+    release();
+    const openText = await T("pool.baselines.rerun-open", { state: await T("pool.baselines.state.requested") });
+    await page.waitForFunction((t) => document.querySelector(
+      '.pool-baseline[data-baseline="claunch/linux-wsl-py3.12"]').innerText.includes(t), openText);
     const failed = brow("claunch/windows-py3.12");
     const failedText = await failed.innerText();
     assert.ok(failedText.includes(await T("pool.baselines.failed-hint")) && failedText.includes("worker went away"),
@@ -392,7 +445,7 @@ const server = http.createServer((req, res) => {
     await failed.locator("[data-baseline-rerun]").click();
     await page.waitForFunction(() => document.querySelector(
       '.pool-baseline[data-baseline="claunch/windows-py3.12"] [data-baseline-rerun]').disabled);
-    assert.deepEqual(calls.filter((c) => c[0] === "rerun"), [["rerun", "claunch", "windows-py3.12"]],
+    assert.deepEqual(calls.filter((c) => c[0] === "rerun").slice(1), [["rerun", "claunch", "windows-py3.12"]],
       "the rerun is posted once for that pair");
     const open = await T("pool.baselines.rerun-open", { state: await T("pool.baselines.state.requested") });
     await page.waitForFunction((t) => document.querySelector(
@@ -400,6 +453,25 @@ const server = http.createServer((req, res) => {
     assert.equal(await failed.locator("[data-baseline-rerun]").isDisabled(), true,
       "a pair with an open rerun request cannot be asked for again");
 
+    /* 10. a number box holding text that is no number */
+    const notNumber = (field) => T("pool.error.not-a-number", { field });
+    const sent = () => calls.filter((c) => c[0] === "setting").length;
+    const sentBefore = sent();
+    const heartbeatLabel = await T("pool.setting.heartbeat");
+    await page.click("#pool-setting-heartbeat");
+    await page.keyboard.press("Control+A");
+    await page.keyboard.type("1e");
+    assert.equal(await page.evaluate(() => document.querySelector("#pool-setting-heartbeat").validity.badInput), true,
+      "the box holds text that is no number");
+    await page.press("#pool-setting-heartbeat", "Tab");
+    const msg = await notNumber(heartbeatLabel);
+    await page.waitForFunction((t) => [...document.querySelectorAll(".pool-settings .error")].some((e) => e.innerText === t), msg);
+    assert.equal(sent(), sentBefore, "a box that is no number is not saved as the default");
+    await page.waitForFunction(() => document.querySelector("#pool-setting-heartbeat").value === "30");
+    await page.fill("#pool-setting-heartbeat", "31");
+    await page.press("#pool-setting-heartbeat", "Tab");
+    await page.waitForFunction(() => ![...document.querySelectorAll(".pool-settings .error")].length);
+    assert.equal(sent(), sentBefore + 1, "a number saves and takes the error away");
     assert.deepEqual(errors, [], "no page error");
     console.log("pool_browser ok");
   } finally {
