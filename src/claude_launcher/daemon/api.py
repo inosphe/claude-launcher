@@ -14558,6 +14558,13 @@ async def h_sessions_list(request: web.Request) -> web.Response:
     texts the shared answer carries beside its body (``rail_rows``).
     """
     response = await _sessions_list(request)
+    # The collection version (claunch-4kysk): the hash of this answer's own
+    # bytes, put there when the answer was built (shared_reads.ETAG_READS).
+    # A poller that sends it back as If-None-Match and gets the same hash
+    # again is told the collection did not change, with no body at all.
+    etag = response.headers.get("ETag")
+    if etag and (request.headers.get("If-None-Match") or "").strip() == etag:
+        return web.Response(status=304, headers={"ETag": etag})
     known = (request.get("read_args") or {}).get("rows")
     rows = response.get("rail_rows") if isinstance(known, dict) else None
     if rows is None:
@@ -14569,7 +14576,13 @@ async def h_sessions_list(request: web.Request) -> web.Response:
             digests[name] = digest
     head = {**rows["head"], "names": rows["names"], "row_hashes": digests,
             "delta": True}
-    return json_text_response(_with_member(head, "sessions", "[" + ", ".join(changed) + "]"))
+    delta = json_text_response(_with_member(head, "sessions", "[" + ", ".join(changed) + "]"))
+    if etag:
+        # A delta carries the version of the full answer it was cut from: a
+        # client that stored it must compare the next poll against the whole
+        # collection, not against the slice it happened to receive.
+        delta.headers["ETag"] = etag
+    return delta
 
 
 h_sessions_list.shared_read = "sessions"
