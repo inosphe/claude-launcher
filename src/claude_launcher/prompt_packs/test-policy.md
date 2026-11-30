@@ -203,36 +203,53 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 
 - `CLAUNCH_PLAYWRIGHT`는 하네스 여럿이 `require`에 쓰는 경로이고, 게이트의 탐색은
   그 변수를 보지 않는다.
-- 하네스를 돌리기 전에 빈 페이지의 첫 애니메이션 프레임을 최대 120초 기다린다
+- 하네스를 돌리기 전에 빈 페이지의 첫 애니메이션 프레임을 최대 15초 기다린다
   (pytest 프로세스당 1회). 그 안에 프레임이 오지 않으면 하네스를 돌리지 않고
-  `browser frames unavailable within 120s (host rAF starvation)`로 skip한다 —
+  `browser frames unavailable within 15s (host rAF starvation)`로 skip한다 —
   프레임을 공급하지 않는 호스트에서 하네스마다 시간 초과를 쌓지 않기 위해서다.
+  15초는 하네스의 기본 대기 예산과 같다. 측정된 첫 프레임 지연은 3 ms 미만이거나
+  51~102초였고, 그 사이의 어느 상한도 두 집단을 나눈다(2026-11-30 사용자 결정 이전의
+  상한은 120초였다).
   이 대기는 `tests/web/browser_server.cjs`가 띄운 브라우저 서버에서 하고, 하네스는
   `CLAUNCH_BROWSER_WS`로 그 서버에 connect한다(`harness_timeout.cjs`가
   `chromium.launch`를 connect로 바꾼다). 그래서 첫 프레임 지연은 pytest 프로세스마다
   한 번만 든다. 그와 별도로 `budgeted()`가 넘기는 페이지마다 첫 프레임을
   `HARNESS_TIMEOUT`까지 다시 기다리고(`harness_timeout.cjs`의 `awaitFrames`),
-  오지 않으면 `host rAF starvation`을 출력하고 끝낸다. 게이트는 그 실행을 시간
-  초과처럼 다시 돌리고, 끝내 프레임이 오지 않으면 skip한다(junit `browser_outcome`
-  `no_frames`). 측정(claunch-0azlx): 새 브라우저의 첫 프레임이 5회 중 3회 94~102초
+  오지 않으면 `host rAF starvation`을 출력하고 끝낸다. 게이트는 그 실행을 skip한다
+  (junit `browser_outcome` `no_frames`). 측정(claunch-0azlx): 새 브라우저의 첫 프레임이 5회 중 3회 94~102초
   늦었고, 프레임이 오기 시작한 뒤에는 이어졌다. 원인 미상이다.
   connect가 실패한 하네스는 자기 브라우저를 띄우고 stderr에
   `harness_timeout: connect to the shared browser failed`를 남긴다. 게이트는 그 줄 수
   (재실행 포함)를 junit 속성 `browser_connect_fallback`에 적고, `tools/browser_job.py`는
   그 합을 영수증의 `connect_failures`(junit에 속성이 없으면 null)에 싣고 0보다 크면
   `connect_warning` 한 줄을 영수증과 출력에 남긴다(claunch-0azlx.3).
-- 시간 초과로만 실패한 하네스(`Timeout <n>ms exceeded`, `AssertionError` 없음)는 대기
-  예산 120000 ms로 최대 3회 다시 돈다(`CLAUNCH_HARNESS_RETRIES`로 바꾼다.
-  `tools/browser_job.py`는 0으로 둔다). 통과하면 `browser_retry_note`에
-  `passed on retry #N`이 남는다. assertion 실패는 다시 돌리지 않는다.
+- **시간 초과로만 실패한 하네스는 skip한다**(2026-11-30 사용자 결정). 같은 트리의
+  같은 하네스가 한 실행에서는 4초에 통과하고 다른 실행에서는 30초 대기에서 시간
+  초과로 끝났다. Firefox에서도 같았다. 원인 미상이다. 그래서 이 머신에서 시간 초과는
+  판정 불가로 다루고 실패로 세지 않는다.
+  - 판정 규칙(`test_web_topology.timeout_skip`): 종료 코드가 0이 아니고 출력
+    (stdout+stderr)에 `AssertionError`가 없으며 다음 중 하나가 있으면 skip이다 —
+    Playwright의 `Timeout <n>ms exceeded`, 프레임 없음 `host rAF starvation`
+    (`browser_outcome` `no_frames`), 프로세스 상한 종료 `process tree killed`. 앞의
+    것과 뒤의 것은 `browser_outcome` `timeout_skipped`를 적는다. skip 사유는 하네스
+    파일 이름과 대기 예산(ms)을 적는다.
+  - `AssertionError`가 출력에 하나라도 있으면 시간 초과가 함께 있어도 실패다. 그 밖의
+    실패(부트 예외 등)도 실패다.
+  - 기본 대기 예산(15000 ms)으로 한 번만 돌린다. 재실행은 없다.
+    `CLAUNCH_HARNESS_RETRIES`를 명시하면 그 횟수만큼 대기 예산 120000 ms로 다시 돌고
+    (`tools/browser_job.py`는 0), 마지막 실행이 시간 초과뿐이면 위 규칙대로 skip이다.
+    재실행에서 통과하면 `browser_retry_note`에 `passed on retry #N`이 남는다.
 - 하네스 프로세스 하나의 상한은 대기 예산에 비례한다(15000 ms에 60초, 120000 ms에
-  480초). 재실행을 포함한 하네스 하나의 총 소요는 600초를 넘지 않는다 — 재실행은
-  남은 시간만 받고, 60초 미만이 남으면 시작하지 않는다. 상한을 넘은 하네스는 node와
-  그 자손(Playwright가 별도 프로세스 그룹으로 띄운 chromium 포함)을 함께 종료하고
-  `process tree killed`로 실패한다. junit 속성 `browser_outcome`이
-  `passed`/`failed`/`timeout`을 적는다(`timeout`은 상한이 종료한 경우만이다).
+  480초). `CLAUNCH_HARNESS_RETRIES`로 재실행을 켠 경우 재실행을 포함한 하네스 하나의
+  총 소요는 600초를 넘지 않는다 — 재실행은 남은 시간만 받고, 60초 미만이 남으면
+  시작하지 않는다. 상한을 넘은 하네스는 node와 그 자손(Playwright가 별도 프로세스
+  그룹으로 띄운 chromium 포함)을 함께 종료하고 `process tree killed`를 남긴다.
+  junit 속성 `browser_outcome`은 `passed`/`failed`/`timeout_skipped`/`no_frames`/
+  `timeout`을 적는다. `timeout`은 상한이 종료했고 출력에 `AssertionError`가 있어
+  실패로 남은 경우만이다.
 - 이 목적을 위해 저장소에 `package.json`·lockfile을 들이지 않는다.
-- **켠 상태에서 빨간 하네스는 실제 회귀다.** skip은 그 실패를 게이트에 보이지 않게
+- **켠 상태에서 빨간 하네스는 실제 회귀다.** 시간 초과는 위 규칙대로 skip이므로
+  빨간 하네스는 assertion이나 그 밖의 실패다. skip은 그 실패를 게이트에 보이지 않게
   한다 — 하네스가 조용히 안 돌게 되는 사고가 이 저장소에서 실제로 있었다.
   착지 경로에서는 돌리지 않는다. 판정은 아래 착지 후 실행이 하네스별 직전 측정값과 비교해 한다.
 
@@ -263,15 +280,19 @@ T2 스윕(`tools/sweep.py`, claunch-x221m)은 하네스를 돌리지 않고 기�
     `idle_wait`가 대기 시간·읽은 횟수와 끝난 시점의 holder 수·sweep 수·queue 수를 적는다.
     지연 스윕의 프로세스 상한과 stale 기준은 이 대기만큼 길다.
   - tip만 잰다. 하네스마다 1회, 재시도 없음(`CLAUNCH_HARNESS_RETRIES=0`), 하네스
-    대기 예산 `CLAUNCH_HARNESS_TIMEOUT_MS=120000`, 전체 시간 상한 `--budget-s`
+    대기 예산 `CLAUNCH_HARNESS_TIMEOUT_MS=15000`(`--post-landing`의 `--timeout-ms`
+    기본값. 2026-11-30 이전은 120000), 전체 시간 상한 `--budget-s`
     (기본 3600 s). 상한에 닿으면 프로세스 그룹을 멈추고, 그때까지 끝난 하네스의
     결과(`pytest -v` 출력)만 쓴다. 끝나지 못한 하네스는 `missing`이다.
   - 직전 측정값: 하네스마다 따로 정한다. 같은 저장소의 착지 후 영수증 가운데 이
     tip의 조상인 커밋의 것을 `finished_at` 순으로 읽어, 그 하네스를 `passed`나
     `failed`로 잰 가장 늦은 값을 쓴다. 아무것도 재지 못한 영수증(`cannot_tell`)과
     그 하네스가 `missing`·`skipped`인 영수증은 비교 기준이 되지 않는다.
-  - 판정: 직전 측정값이 `passed`이고 이번에 `failed`인 하네스는 후보다. 타임아웃은
-    하네스가 실패로 보고하므로 실패로 센다. `skipped`·`missing`은 실패로 세지 않는다.
+  - 판정: 직전 측정값이 `passed`이고 이번에 `failed`인 하네스는 후보다.
+    `skipped`·`missing`은 실패로 세지 않는다. 시간 초과로만 실패한 하네스는 게이트가
+    skip하므로 `skipped`이고, 영수증의 `timeout_skipped`(하네스 목록)에 따로 적힌다.
+    그래서 시간 초과는 후보가 되지 않고 재확인·`persistent`·리더 통지로 이어지지
+    않는다. 이 필드가 없는 이전 영수증도 그대로 읽힌다.
   - 재확인(claunch-1u6u6.2): 같은 창 부여 안에서 후보마다 그 하네스만, 직전 측정값을
     낸 tip과 이번 tip에서 각각 `--confirm-repeats`회(기본 3) 돌린다. 각 쪽은 따로 만든
     detached 워크트리에서 돌고 착지 체크아웃은 바뀌지 않는다. 재실행 전체의 상한은
@@ -322,12 +343,12 @@ T2 스윕(`tools/sweep.py`, claunch-x221m)은 하네스를 돌리지 않고 기�
 - 하네스는 browser를 `budgeted(await chromium.launch(...))`로 띄운다(claunch-pti7f.2).
   `budgeted`는 그 browser가 여는 page·context의 기본 timeout을
   `atLeast(30000)` = `Math.max(HARNESS_TIMEOUT, 30000)`으로 둔다. 기본
-  실행(`HARNESS_TIMEOUT` 15000)에서는 30000 ms이고, browser job(120000)에서는
-  120000 ms다. 기본값이 Playwright 자체 기본값 30000 ms보다 짧아지지 않게
+  실행(`HARNESS_TIMEOUT` 15000)에서는 30000 ms이고, 손으로 돌리는 반복
+  판정(기본 120000)에서는 120000 ms다. 기본값이 Playwright 자체 기본값 30000 ms보다 짧아지지 않게
   하려는 것이다.
 
   감싸지 않으면 timeout을 적지 않은 wait가 Playwright 기본값 30000 ms를 쓰고,
-  browser job의 120000 ms가 그 wait에 적용되지 않는다. wait의 `timeout:`에 숫자를 적는
+  올린 대기 예산(예: 120000 ms)이 그 wait에 적용되지 않는다. wait의 `timeout:`에 숫자를 적는
   경우는 두 가지뿐이고 같은 줄에 표시를 단다: 나타나지 않는 것이 정상 결과인 선택적
   대화상자 확인(`/* probe */`), 하네스가 내보내는 JSON fixture의 `timeout` 필드
   (`// not a wait budget: fixture data`). `tests/test_web_topology.py`의

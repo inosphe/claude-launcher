@@ -226,9 +226,12 @@
     지연 스윕 job이 스윕 판정 뒤 같은 체크아웃에서 `tools/browser_job.py
     --post-landing`을 돌린다: sweep holder가 없고 window queue가 빈 때 시작하고(대기 상한
     1800 s, 넘으면 하네스 0회로 `cannot_tell`, claunch-1u6u6.3), 착지한 master tip만,
-    하네스마다 1회, 재시도 없음, 전체 시간 상한 3600 s. 하네스별 직전 측정값(조상 커밋의 착지 후 실행 중 그 하네스를
+    하네스마다 1회, 재시도 없음, 대기 예산 15000 ms, 전체 시간 상한 3600 s. 시간
+    초과로만 실패한 하네스는 게이트가 skip하고 영수증의 `timeout_skipped`에 적히며,
+    비교·재확인·통지의 대상이 되지 않는다(2026-11-30 사용자 결정, 아래 브라우저 하네스
+    절). 하네스별 직전 측정값(조상 커밋의 착지 후 실행 중 그 하네스를
     passed/failed로 잰 가장 늦은 값)이 통과였다가 실패한
-    하네스(타임아웃 포함)는 그 하네스만 직전 tip과 이번 tip에서 3회씩 다시 돌려,
+    하네스는 그 하네스만 직전 tip과 이번 tip에서 3회씩 다시 돌려,
     직전 tip이 전부 통과하고 이번 tip이 전부 실패할 때만 `regressed`로 리더에게
     통지된다(claunch-1u6u6.2). 확인되지 않은 것은 `unstable`로 영수증에만 남는다. 그
     하네스를 잰 최근 5개 영수증 중 통지되지 않은 실패가 3개 이상이면 `persistent`로 한
@@ -332,11 +335,21 @@
   `Cannot find module 'playwright'`로 exit 1, 하네스의 `require`는 exit 0).
 - 이 머신(WSL2)의 headless Chromium은 페이지에 첫 프레임을 늦게 주는 일이 있다(10회 중
   9회 3 ms 미만, 1회 51.4 s, claunch-0uwor.1.2. 원인 미상). 그래서 게이트는 하네스 전에
-  빈 페이지의 첫 프레임을 최대 120 s 기다리고(pytest 프로세스당 1회), 오지 않으면
-  `browser frames unavailable within 120s (host rAF starvation)`로 skip한다. 시간
-  초과로만 실패한 하네스는 120000 ms 예산으로 최대 3회 다시 돈다
-  (`CLAUNCH_HARNESS_RETRIES`, `tools/browser_job.py`는 0).
-  이 대기는 하네스와 다른 브라우저에서 돌아 하네스의 프레임을 보장하지 않는다.
+  빈 페이지의 첫 프레임을 최대 15 s 기다리고(pytest 프로세스당 1회), 오지 않으면
+  `browser frames unavailable within 15s (host rAF starvation)`로 skip한다(2026-11-30
+  이전의 상한은 120 s).
+- **시간 초과로만 실패한 하네스는 skip한다**(2026-11-30 사용자 결정). 같은 트리의 같은
+  하네스가 한 실행에서는 4 s에 통과하고 다른 실행에서는 30 s 대기에서 시간 초과로
+  끝났고, Firefox에서도 같았다. 원인 미상이다. 그래서 이 머신에서 시간 초과는 판정
+  불가이고 실패로 세지 않는다. 규칙은 `test_web_topology.timeout_skip` 한 곳이다:
+  종료 코드가 0이 아니고 출력에 `AssertionError`가 없으며 `Timeout <n>ms exceeded`,
+  `host rAF starvation`, `process tree killed` 중 하나가 있으면 skip이다
+  (`browser_outcome` `timeout_skipped`, 프레임 없음은 `no_frames`). `AssertionError`가
+  있으면 시간 초과와 함께 있어도 실패다. 기본 15000 ms 예산으로 한 번만 돌고 재실행은
+  없다. `CLAUNCH_HARNESS_RETRIES`를 명시하면 그 횟수만큼 120000 ms 예산으로 다시
+  돈다(`tools/browser_job.py`는 0).
+- 첫 프레임 대기의 이력: 종전의 대기는 하네스와 다른 브라우저에서 돌아 하네스의
+  프레임을 보장하지 않았다.
   2026-11-23 측정(claunch-0azlx, `chrome-headless-shell` 1248): 새 브라우저의 첫
   페이지는 5회 중 3회 첫 프레임이 94~102 s 늦었고, 오기 시작한 뒤에는 이어졌다.
   실행 플래그(`--disable-gpu`, `--disable-gpu-compositing`, `--in-process-gpu`,
@@ -348,18 +361,20 @@
   프레임 92.4 s 한 번, 그 뒤 하네스 다섯 번 1.9~17.3 s, 모두 통과. 서버는 pytest가
   쥔 stdin이 닫히면 브라우저를 닫고 끝난다. 그와 별도로 `budgeted()`가 넘기는
   페이지마다 첫 프레임을 `HARNESS_TIMEOUT`까지 기다리고, 오지 않으면
-  `host rAF starvation`으로 끝낸다. 게이트는 그 실행을 시간 초과처럼 다시 돌리고,
-  끝내 오지 않으면 skip한다(`browser_outcome` `no_frames`). 서버 없이 하네스를 손으로
+  `host rAF starvation`으로 끝낸다. 게이트는 그 실행을 skip한다
+  (`browser_outcome` `no_frames`). 서버 없이 하네스를 손으로
   돌리면 그 대기가 하네스마다 붙는다(이 머신에서 하네스당 최대 ~100 s).
-- 하네스 프로세스 상한은 예산에 비례하고(15 s 예산에 60 s, 120 s 예산에 480 s),
-  재실행을 포함한 하네스 하나의 총 소요는 600 s다(claunch-pti7f.3). 종전에는 최악
-  60 + 3 × 480 = 1500 s였다. 상한을 넘으면 node와 그 자손을 함께 종료한다 —
+- 하네스 프로세스 상한은 예산에 비례한다(15 s 예산에 60 s, 120 s 예산에 480 s).
+  `CLAUNCH_HARNESS_RETRIES`로 재실행을 켜면 재실행을 포함한 하네스 하나의 총 소요는
+  600 s다(claunch-pti7f.3). 상한을 넘으면 node와 그 자손을 함께 종료한다 —
   Playwright는 POSIX에서 Chromium을 `detached: true`(별도 프로세스 그룹)로 띄우므로
   node의 그룹만 종료하면 Chromium이 남는다. 종료 절차는 `/proc` 자손 수집 → 그룹
   SIGTERM → 5 s 유예 → 재수집 → starttime이 같은 pid와 그 그룹에 SIGKILL이다. 실측:
   `vmtab_browser.cjs`·`stats_browser.cjs`를 12 s 상한에 걸리게 했을 때 수집한 자손
   6개(chrome-headless-shell 포함)가 종료 뒤 모두 사라졌다. junit 속성
-  `browser_outcome`이 `passed`/`failed`/`timeout`을 적는다.
+  `browser_outcome`이 `passed`/`failed`/`timeout_skipped`/`no_frames`/`timeout`을
+  적는다. `timeout`은 상한이 종료했고 출력에 `AssertionError`가 있어 실패로 남은
+  경우만이다.
   `src/claude_launcher/cflow/engine.py`의 `_kill_tree`는 그룹 하나만 종료한다(같은
   누수, claunch-pti7f.3 코멘트).
 - 이 목적을 위해 저장소에 `package.json`·lockfile을 들이지 않는다. `npm install`은
