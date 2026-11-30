@@ -11848,41 +11848,6 @@ const TERM_SERIES_LAYERS = [
   ["input", "input", "#bc8cff"],
   ["cache_read", "cached input", "#58a6ff"],
 ];
-/* The base of the chart's log height axis (claunch-nw9ca). The axis maps a
-   value v to log_B(1 + (B-1)*v/top) / log_B(B), so 0 sits on the baseline and
-   the top on the ceiling. What B sets is where the middle of the axis falls:
-   1/(1+sqrt(B)) of the top. The linear axis put 500k at mid-height of a 1M
-   window; B=1.4 barely moves it (458k, still a linear look), and B=5.44 puts
-   300k there. A pure log floor axis cannot express this: normalizing
-   log_b(v/f) to the same floor and top draws the same heights for every base,
-   so the midpoint there is set by the floor alone, and reaching 300k would
-   need a floor of 90k with every smaller request pinned to the baseline.
-   B=9 is what the request asked for next (claunch-nw9ca.1): stronger
-   compression, with the middle of a 1M window at 250k instead of 300k. */
-const TERM_SERIES_LOG_BASE = 9;
-/* How many rules the zoomed chart draws below the top; the top has its own. */
-const TERM_SERIES_TICK_COUNT = 6;
-/* The zoomed chart's height and the inset its plot area keeps at the top and
-   bottom, so a value on the ceiling is not drawn on the border. */
-const TERM_SERIES_ZOOM_HEIGHT = 96;
-const TERM_SERIES_PLOT_INSET = 3;
-/* The height of one tick label's box in pixels, for the 9px label in
-   style.css (Chrome getBBox on a rendered chart), plus one pixel of daylight:
-   two boxes exactly a box apart touch, and a font-metric or rounding change
-   would flip that to an overlap. The tick picker keeps this many pixels
-   between the label anchors it chooses (claunch-nw9ca.1: the guard was a bare
-   0.06 of the plot height, 5.58px, and 19 of 89 measured windows drew
-   overlapping labels). The picker measures in the pixels the chart draws with,
-   through termSeriesTickLabelY, rather than in axis fractions: the label
-   anchor is clamped near the ceiling, so a fraction of the plot height and the
-   drawn box are not the same distance. Measured through Chromium over 911
-   windows: 10 leaves 0.005px of clearance, 11 leaves 1.0px, and both fill
-   every window with five rules, so the margin costs nothing. */
-const TERM_SERIES_TICK_LABEL_HEIGHT = 11;
-/* The zoomed chart's label anchor: 2px above the rule, and never above 8px, so
-   a rule near the ceiling still leaves its text on the chart. */
-const TERM_SERIES_TICK_LABEL_LIFT = 2;
-const TERM_SERIES_TICK_LABEL_MIN = 8;
 /* The maximum's label on the height axis: its baseline this far under the top
    rule, in a box this tall (the 10px .term-series-ymax text's measured box).
    The top rule is at TERM_SERIES_PLOT_INSET - 1 for every window, because the
@@ -11893,11 +11858,6 @@ const TERM_SERIES_TICK_LABEL_MIN = 8;
    (gds6-zvwm.3). */
 const TERM_SERIES_YMAX_LABEL_DROP = 10;
 const TERM_SERIES_YMAX_LABEL_HEIGHT = 12;
-/* The window both charts draw: the last 24 hours counted back from now. That
-   anchor is the clock, not the newest request -- the user's choice
-   (gds6-zvwm.3), so a session idle for a day draws an explicit note instead
-   of showing an old day as if it were now. */
-const TERM_SERIES_WINDOW_SECONDS = 24 * 60 * 60;
 /* window -> {name, at, data, pending}; one session at a time. */
 const termSeriesReads = {};
 /* The range picked by dragging on the detail chart, as two fractions of the
@@ -11955,166 +11915,6 @@ function termSeriesRead(name, win, now = Date.now()) {
 function termSeriesData(name) {
   if (!name) return null;
   return termSeriesWindow(termSeriesRead(name, "full"));
-}
-
-/* The points of `data` inside the last 24 hours, and the totals of those
-   points, as the copy the charts draw. Returns `data` itself when nothing is
-   dropped — every point, swap and compaction is inside the window — so the
-   daemon's exact totals are kept; otherwise the totals are summed from the
-   drawn points (a grouped point carries the largest request of its group, so
-   the sum undercounts, and the caption's "≈" stands for that). A window with
-   no request comes back with no points: the charts say so rather than draw an
-   empty plot as if it were data.
-
-   Everything that is marked on the request-order axis is filtered, not just
-   the points: `swaps` (objects with `at`) and `compactions` (epoch seconds)
-   are placed with termSeriesIndexAt, which clamps to the ends, so an old mark
-   left in would be drawn at x=0 as if it had happened just now
-   (gds6-zvwm.3, caught in review). */
-function termSeriesWindow(data, now = Date.now()) {
-  if (!data || !Array.isArray(data.points) || !data.points.length) return data;
-  const until = now / 1000;
-  const since = until - TERM_SERIES_WINDOW_SECONDS;
-  const points = data.points.filter((p) => Number(p.t) >= since);
-  const swaps = (data.swaps || []).filter((m) => Number(m.at) >= since);
-  const compactions = (data.compactions || []).filter((m) => Number(m) >= since);
-  const kept =
-    points.length === data.points.length &&
-    swaps.length === (data.swaps || []).length &&
-    compactions.length === (data.compactions || []).length;
-  if (kept) return data;
-  const totals = { input: 0, cache_read: 0, cache_write: 0, output: 0 };
-  for (const p of points) {
-    for (const key of Object.keys(totals)) totals[key] += Number(p[key]) || 0;
-  }
-  return { ...data, points, totals, start: since, swaps, compactions };
-}
-
-function termSeriesTotal(p) {
-  return p.cache_read + p.cache_write + p.input;
-}
-
-/* Where a time falls on the request-order axis, as an index into the points:
-   between the last request before it and the first one after it, so a
-   compaction (which is written before the request that carries the summary)
-   sits on the step down. */
-function termSeriesIndexAt(pts, at) {
-  let lo = 0, hi = pts.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (pts[mid].t < at) lo = mid + 1; else hi = mid;
-  }
-  if (lo === 0) return 0;
-  if (lo >= pts.length) return pts.length - 1;
-  return lo - 0.5;
-}
-
-/* The height axis of one chart: a log axis whose middle falls at 1/(1+sqrt(B))
-   of the top — 250k of a 1M window at B=9 (claunch-nw9ca.1; B=5.44 put 300k
-   there, claunch-nw9ca). Zero sits on the baseline and the context window the
-   daemon names in `limits.top` on the ceiling, so a small session is lifted
-   off the floor instead of flattened against it, and the area under a line is
-   still not the tokens sent. A request larger than the window pushes the top
-   up to it; a session with no named window is drawn to its largest request.
-   Also the auto-compact thresholds to draw as horizontal lines: one per
-   distinct value (the two sides of a borrowed session often agree), none that
-   fall outside the axis. */
-function termSeriesScale(pts, limits) {
-  const totals = pts.map(termSeriesTotal);
-  const peak = Math.max(1, ...totals);
-  const named = limits && Number.isFinite(limits.top) && limits.top > 0 ? limits.top : 0;
-  const top = Math.max(named, peak);
-  const fixed = named >= peak && named > 0;
-  const bias = TERM_SERIES_LOG_BASE - 1;
-  const denom = Math.log(TERM_SERIES_LOG_BASE);
-  const ratio = (v) => {
-    const clamped = Math.max(0, Math.min(v, top));
-    return Math.min(1, Math.log(1 + bias * (clamped / top)) / denom);
-  };
-  const sides = ((limits && limits.sides) || [])
-    .filter((x) => x && Number.isFinite(x.compact) && x.compact > 0 && x.compact <= top);
-  const lines = [];
-  for (const x of sides) {
-    const same = lines.find((l) => l.at === x.compact);
-    if (same) same.labels.push(x.label); else lines.push({ at: x.compact, labels: [x.label] });
-  }
-  return {
-    peak, top, fixed, ratio, compact: lines,
-    ticks: termSeriesTicks(top),
-  };
-}
-
-/* Where the zoomed chart puts a tick's label anchor, in pixels from the top of
-   the svg: above the rule by TERM_SERIES_TICK_LABEL_LIFT, and never above
-   TERM_SERIES_TICK_LABEL_MIN. The chart draws with this and the tick picker
-   spaces with it, so the distance the picker enforces between two anchors is
-   the distance the labels are actually drawn at — the clamp near the ceiling
-   would otherwise make a fraction of the plot height enforce more space than
-   the labels occupy, and the picker would reject candidates it did not need
-   to (claunch-nw9ca.1). */
-function termSeriesTickLabelY(top, v) {
-  const inset = TERM_SERIES_ZOOM_HEIGHT - TERM_SERIES_PLOT_INSET;
-  const ratio = Math.log(1 + (TERM_SERIES_LOG_BASE - 1) * (Math.min(Math.max(v, 0), top) / top)) /
-    Math.log(TERM_SERIES_LOG_BASE);
-  const rule = TERM_SERIES_ZOOM_HEIGHT - 1 - Math.min(1, ratio) * inset;
-  return Math.max(TERM_SERIES_TICK_LABEL_MIN, rule - TERM_SERIES_TICK_LABEL_LIFT);
-}
-
-/* The values marked on that axis below `top`: for each even step of the axis'
-   height, the round value nearest it, so the rules are spread by eye and the
-   labels are numbers a reader recognises (100k, 200k, 300k, 500k, 700k on a 1M
-   window at B=9). A round value already carrying a rule is not used twice, and
-   the top is not among them -- the chart draws its own rule and label for it.
-   Two candidates are only both used when their label anchors are at least one
-   label box plus a pixel of daylight apart (TERM_SERIES_TICK_LABEL_HEIGHT),
-   measured through termSeriesTickLabelY so the picker and the chart agree on
-   where the text goes. The box height is the measured one, not a guess, so
-   raising the label's font size in style.css without touching this picker
-   cannot quietly reintroduce the overlap of claunch-nw9ca.1. The picker
-   under-fills rather than overlaps: it leaves a step empty when no candidate
-   clears its neighbours, and the rules that are drawn stay spread. */
-function termSeriesTicks(top) {
-  if (!(top > 0)) return [];
-  const bias = TERM_SERIES_LOG_BASE - 1;
-  /* The round values a chart can mark: 1, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 7.5, 8
-     times each power of ten below the top, and whole numbers under a
-     hundred. */
-  const cands = [];
-  for (let v = 1; v < 100 && v < top; v++) cands.push(v);
-  const decade = Math.pow(10, Math.floor(Math.log10(Math.max(1, top))));
-  for (const d of [decade / 10, decade, decade * 10]) {
-    for (const m of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 7.5, 8]) {
-      const v = d * m;
-      if (v >= 1 && v < top && !cands.includes(Number(v.toPrecision(6)))) {
-        cands.push(Number(v.toPrecision(6)));
-      }
-    }
-  }
-  const place = (v) => Math.log(1 + bias * (v / top)) / Math.log(TERM_SERIES_LOG_BASE);
-  const out = [];
-  for (let i = 1; i < TERM_SERIES_TICK_COUNT; i++) {
-    const want = i / TERM_SERIES_TICK_COUNT;
-    let best = null;
-    for (const v of cands) {
-      if (out.includes(v)) continue;
-      const y = termSeriesTickLabelY(top, v);
-      if (out.some((o) => Math.abs(termSeriesTickLabelY(top, o) - y) < TERM_SERIES_TICK_LABEL_HEIGHT)) continue;
-      if (best === null || Math.abs(place(v) - want) < Math.abs(place(best) - want)) best = v;
-    }
-    if (best !== null) out.push(best);
-  }
-  return out.sort((a, b) => a - b);
-}
-
-/* A tick's label: 0, 7.5, 300k, 1M. A value under a thousand keeps one
-   decimal when it has one, so a small session's axis does not round two
-   rules onto the same label. */
-function termSeriesTick(v) {
-  if (!(v > 0)) return "0";
-  for (const [size, unit] of [[1e9, "B"], [1e6, "M"], [1e3, "k"]]) {
-    if (v >= size) return `${Math.round((v / size) * 100) / 100}${unit}`;
-  }
-  return Number.isInteger(v) ? String(v) : String(Math.round(v * 10) / 10);
 }
 
 /* The rates the overlay prices this session's requests at, or null rates
@@ -12405,24 +12205,6 @@ function termSeriesPanel(name, data, price) {
   chart.title = "open the context chart and drag to sum a range";
   block.appendChild(chart);
   return block;
-}
-
-/* The requests a dragged range holds: the four billed parts summed over the
-   drawn points, the number of requests they stand for, and whether any point
-   is a group's largest request rather than a request (sessionstats.series
-   groups past `points`, and a grouped point carries the largest of its
-   group) — `grouped` makes the sum approximate and says so. */
-function termSeriesRange(pts, lo, hi) {
-  const sum = { input: 0, cache_read: 0, cache_write: 0, output: 0 };
-  let requests = 0, grouped = false;
-  for (let i = lo; i <= hi; i++) {
-    const p = pts[i];
-    for (const key of Object.keys(sum)) sum[key] += Number(p[key]) || 0;
-    const count = Number(p.count) || 1;
-    requests += count;
-    if (count > 1) grouped = true;
-  }
-  return { sum, requests, grouped, from: pts[lo].n, to: pts[hi].n };
 }
 
 /* The sentence under the detail chart: which requests the range holds, what
@@ -19381,17 +19163,6 @@ const DECISION_SECTIONS = [
 ];
 const DECISION_ROW_PX = 24;  // .new-decision-row's height in style.css
 
-function decisionOptionText(sel) {
-  if (!sel) return "";
-  const opt = sel.selectedOptions && sel.selectedOptions[0];
-  return ((opt ? opt.textContent : sel.value) || "").trim();
-}
-
-function decisionFirstLine(text) {
-  return (String(text || "").split("\n").map((l) => l.trim())
-    .find(Boolean)) || "";
-}
-
 /* What a group answers, as one line. Reads the form only; `get` and
    `images` are the page's own lookups, passed in so the checks can stub
    them. A row the form hides (model, effort, handle) does not speak. */
@@ -19502,46 +19273,12 @@ function threadGuestNames(raw) {
   return out;
 }
 
-/* The group's own header: its legend, or the fold's summary. */
-function decisionHead(section) {
-  for (const child of section.children) {
-    if (child.tagName === "LEGEND" || child.tagName === "SUMMARY") return child;
-  }
-  return null;
-}
-
-/* The header's words without the step badge or the fold's summary line. */
-function decisionTitle(head) {
-  const copy = head.cloneNode(true);
-  copy.querySelectorAll(".sess-spawn-step, #new-runtime-sum")
-    .forEach((n) => n.remove());
-  return copy.textContent.replace(/\s+/g, " ").trim();
-}
-
 function decisionScroller(el) {
   for (let n = el.parentElement; n; n = n.parentElement) {
     const y = getComputedStyle(n).overflowY;
     if (y === "auto" || y === "scroll") return n;
   }
   return document.scrollingElement;
-}
-
-/* Which groups have their header above the stack's lower edge. The edge
-   moves down a row with every group taken, so the test is made in form
-   order against the height the stack will have once it holds the earlier
-   ones. Hidden groups (a quick fork's form) never stack. */
-function decisionRowsPassed(sections, stackTop, rowPx) {
-  const rows = [];
-  for (const section of sections) {
-    if (!section || section.classList.contains("session-field-hidden") ||
-        section.classList.contains("hidden")) continue;
-    const head = decisionHead(section);
-    if (!head) continue;
-    if (head.getBoundingClientRect().top < stackTop + rows.length * rowPx) {
-      rows.push({ section, head });
-    }
-  }
-  return rows;
 }
 
 function renderDecisionStack() {
@@ -75212,11 +74949,6 @@ let traceOnly = false;     // ...and nothing but the focus session's traffic
    read, not a monitor you watch, and every tick costs four calls. */
 const TRACE_POLL_MS = 5000;
 
-/* A run of silence longer than this is folded into one marker. Long enough
-   that a working exchange never breaks up, short enough that "they went
-   quiet" is visible as itself rather than as a scrollbar. */
-const TRACE_GAP_MS = 5 * 60 * 1000;
-
 /* How much history this view asks for, and how much more each press adds.
    It used to ask for 200 every tick whatever was on screen -- 126KB a poll
    on mesh-0826 (2026-09-20), parsed on the thread that also handles this
@@ -75340,199 +75072,6 @@ async function refreshTrace() {
     meta, meshes, mesh: seat, info, history, historyPage, owed, flow,
   };
   renderTrace(traceLast);
-}
-
-/* ---- the event list ------------------------------------------------
-   Pure, and the one piece worth testing on its own (tests/web/seq_check.js):
-   everything the page shows is a drawing of what this returns. */
-function traceMs(at) {
-  const t = Date.parse(at || "");
-  return Number.isNaN(t) ? 0 : t;
-}
-
-/* (epoch, seq) is the mesh's own order and the only authoritative one — a
-   clock is a machine's opinion, and a federated mesh has several. Epoch moves
-   only on an authority handover, so a forced takeover cannot interleave with
-   the old authority's late traffic. Timestamps decide only where a message
-   has no sequence at all (one parked by the fast path, or a log written
-   before sequencing). */
-function traceCmp(a, b) {
-  const ae = a.epoch || 0, be = b.epoch || 0;
-  if (ae !== be) return ae - be;
-  const as = a.seq, bs = b.seq;
-  if (as !== undefined && as !== null && bs !== undefined && bs !== null) {
-    if (as !== bs) return as - bs;
-  }
-  return traceMs(a.ts) - traceMs(b.ts);
-}
-
-/* Which journal entries are worth a mark on the lane. The engine writes a
-   great deal that is bookkeeping (locks, cursors, superseded requests); what
-   belongs beside a conversation is where the run GOT to, and what it said
-   about it. Anything unlisted is left out rather than drawn as a mystery. */
-function traceFlowLabel(e) {
-  const step = e.step || e.current || e.id || "";
-  switch (e.event) {
-    case "started": return `run started · ${e.workflow || ""}`.trim();
-    case "step_completed": return `done: ${step}`;
-    case "step_report": return `report: ${e.summary || step}`;
-    case "select_presented": return `choosing: ${step}`;
-    case "select_confirmed": return `chose: ${e.option || step}`;
-    case "gate_wait": return `gate: ${step}`;
-    case "approved": return `approved: ${step}`;
-    case "ask_opened": return `asked ${(e.asked || []).join(", ") || "nobody"}: ${step}`;
-    case "ask_unresolved": return `nobody to ask: ${step}`;
-    case "ask_escalated": return `escalated: ${step}`;
-    case "ask_abstained": return `${e.by || "a peer"} abstained: ${step}`;
-    case "ask_answered": return `${e.by || "a peer"} decided ${e.decision || ""}: ${step}`.trim();
-    case "ask_declined": return `${e.by || "a peer"} declined: ${step}`;
-    case "ask_discarded": return `question dropped: ${step}`;
-    case "loop_limit": return `loop limit: ${step}`;
-    case "loop_extended": return `loop limit raised: ${step}`;
-    case "state_forced":
-      return e.granted ? `move granted: ${step}` : `forced to: ${step}`;
-    case "goto_requested": return `asked to move to: ${step}`;
-    case "goto_denied": return `move refused: ${step}`;
-    case "goto_withdrawn": return `move request withdrawn: ${step}`;
-    case "goto_superseded": return `move request overtaken: ${step}`;
-    case "done": return "run finished";
-    case "aborted": return "run aborted";
-    case "archived": return "run archived";
-    default: return "";
-  }
-}
-
-function msgEvents(input) {
-  const focus = input.handle || "";
-  // only-mode: the room's own traffic is context, and this is the reader
-  // saying they are done with it. See the note above `traceOnly`.
-  const only = !!input.only;
-  const gapMs = input.gapMs === undefined ? TRACE_GAP_MS : input.gapMs;
-  const members = input.members || [];
-  const known = new Set(members.map((m) => m.handle));
-
-  // Who is owed what, by message. One message can be owed by several
-  // recipients — a batch asks each of them separately.
-  const debts = {};
-  for (const r of (input.owed || {}).members || []) {
-    for (const m of r.messages || []) {
-      if (!m.id) continue;
-      (debts[m.id] = debts[m.id] || []).push({ handle: r.handle, age: m.age });
-    }
-  }
-
-  // Everything that is not a message carries a wall clock and nothing else,
-  // so it is merged by time against the sequenced messages. That is an
-  // approximation and the only one available: the run's journal and the
-  // roster are written by other hands than the mesh's sequencer.
-  const side = [];
-  // A join is about another member and is not a message, so only-mode leaves
-  // it out — and it has to, or every member who ever joined would hold a
-  // column up in a picture that is supposed to be one session's thread. The
-  // run marks below are the focus session's own, which is what the mode is
-  // about, so they stay.
-  if (!only) {
-    for (const m of members) {
-      if (!m.joined_at) continue;
-      side.push({
-        kind: "join", at: m.joined_at, handle: m.handle,
-        role: m.role, parent: m.parent, machine: m.machine,
-      });
-    }
-  }
-  for (const e of (input.journal || [])) {
-    const label = traceFlowLabel(e);
-    if (label) side.push({ kind: "flow", at: e.at, handle: focus, label, entry: e });
-  }
-  side.sort((a, b) => traceMs(a.at) - traceMs(b.at));
-
-  const msgs = [...(input.messages || [])].sort(traceCmp);
-  const merged = [];
-  let i = 0;
-  for (const msg of msgs) {
-    const ts = traceMs(msg.ts);
-    while (i < side.length && traceMs(side[i].at) <= ts) merged.push(side[i++]);
-    // A daemon older than these assets serves the files from disk but runs
-    // the Python it started with, so the annotation can be missing. Then the
-    // address is all there is: a handle list still names its recipients, but
-    // a '*' names nobody we may invent — that resolution is the member
-    // graph's, and guessing it here would draw arrows to people it never
-    // reached. The row says so rather than pretending either way.
-    const resolved = Array.isArray(msg.recipients);
-    const to = resolved
-      ? msg.recipients
-      : (msg.to === "*" ? [] : Array.isArray(msg.to) ? msg.to : [msg.to]);
-    // The focus session is a party to this if it sent it or is being sent
-    // it. Everything else is the room's business, drawn faded — and dropped
-    // outright in only-mode. Dropped here, before the side events are
-    // flushed, so that the gap markers that follow are measured over what
-    // the reader can see rather than over a conversation that is no longer
-    // on the page.
-    //
-    // Only-mode takes the rows the picture already calls this session's, so
-    // a broadcast from a daemon too old to say who it reached falls on the
-    // faded side and is hidden with the rest. That is deliberate rather than
-    // an oversight: nothing here can tell who that message reached, its row
-    // says so in as many words, and inventing a party from a '*' would be
-    // the guess the annotation exists to refuse.
-    const mine = msg.from === focus || to.includes(focus);
-    if (only && !mine) continue;
-    merged.push({
-      kind: "msg",
-      at: msg.ts,
-      msg,
-      from: msg.from,
-      to,
-      resolved,
-      mine,
-      external: !known.has(msg.from),
-      delivered: msg.delivered || [],
-      remote: msg.remote || [],
-      debts: debts[msg.id] || [],
-    });
-  }
-  while (i < side.length) merged.push(side[i++]);
-
-  if (!gapMs) return merged;
-  const out = [];
-  let prev = null;
-  for (const ev of merged) {
-    const at = traceMs(ev.at);
-    if (prev && at && at - prev >= gapMs) {
-      out.push({ kind: "gap", ms: at - prev });
-    }
-    if (at) prev = at;
-    out.push(ev);
-  }
-  return out;
-}
-
-/* The columns, left to right. Outsiders first — the operator is not a member
-   and speaks from beside the mesh, not inside it — then members in the order
-   the trace first mentions them, which for a room that grew by spawning is
-   the order it grew in. */
-function msgLanes(events, focus) {
-  const lanes = [];
-  const seen = new Map();
-  const add = (key, extra) => {
-    if (!key || seen.has(key)) return seen.get(key);
-    const lane = { key, label: key, self: key === focus, ...extra };
-    seen.set(key, lane);
-    lanes.push(lane);
-    return lane;
-  };
-  for (const ev of events) {
-    if (ev.kind === "msg" && ev.external) add(ev.from, { outside: true });
-  }
-  for (const ev of events) {
-    if (ev.kind === "join") add(ev.handle, { role: ev.role, machine: ev.machine });
-    else if (ev.kind === "msg") {
-      add(ev.from, ev.external ? { outside: true } : {});
-      for (const h of ev.to) add(h, {});
-    }
-  }
-  add(focus, {});   // silent, but it is what the page is about
-  return lanes;
 }
 
 /* ---- geometry ----------------------------------------------------- */
@@ -75780,12 +75319,6 @@ function seqMsgRow(ev, lanes, width) {
     "text", { x: 8, y: cy + 4, class: "seq-time" }, seqClock(ev.at)
   ));
   return node;
-}
-
-/* Worth a fold: a body the one-line label cannot hold. */
-function traceExpandable(m) {
-  const body = m.body || "";
-  return body.length > 40 || body.includes("\n");
 }
 
 function fmtTo(to) {

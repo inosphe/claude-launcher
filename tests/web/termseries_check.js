@@ -28,9 +28,12 @@
                    approximate, and writes the sentence under the chart. */
 const fs = require("fs");
 const path = require("path");
-const src = fs.readFileSync(
-  path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static", "app.js"),
-  "utf8");
+const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static");
+/* app.js and the module the chart's axis and window arithmetic moved to
+   (term-series-math.js, docs/web-modules.md), sliced as one text */
+const appSrc = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
+const mathSrc = fs.readFileSync(path.join(STATIC, "term-series-math.js"), "utf8");
+const src = appSrc + "\n" + mathSrc;
 
 function slice(name) {
   const start = src.indexOf(`function ${name}(`);
@@ -45,7 +48,8 @@ function slice(name) {
 const constStart = src.indexOf("const TERM_SERIES_TTL_MS");
 const constEnd = src.indexOf("function termSeriesRead(");
 if (constStart < 0 || constEnd < 0) throw new Error("cannot locate the series tables");
-const consts = src.slice(constStart, constEnd);
+const consts = src.slice(constStart, constEnd) +
+  mathSrc.slice(0, mathSrc.indexOf("\nfunction termSeriesWindow("));
 
 function node(tag, cls, text) {
   const n = {

@@ -28,7 +28,10 @@ const path = require("node:path");
 const { chromium } = require("playwright");
 const { HARNESS_TIMEOUT, budgeted } = require("./harness_timeout.cjs");
 const STATIC = path.join(__dirname, "../../src/claude_launcher/web/static");
-const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
+/* app.js plus the module the chart's axis and window arithmetic moved to
+   (term-series-math.js, docs/web-modules.md), sliced as one text */
+const mathSrc = fs.readFileSync(path.join(STATIC, "term-series-math.js"), "utf8");
+const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8") + "\n" + mathSrc;
 const css = fs.readFileSync(path.join(STATIC, "style.css"), "utf8");
 const theme = fs.readFileSync(path.join(STATIC, "theme.js"), "utf8");
 
@@ -75,6 +78,7 @@ function el(tag, cls, text) {
 }
 const fmtAge = (s) => Math.round(s / 60) + "m", usageShort = (n) => String(n);
 ${src.slice(constStart, constEnd)}
+${mathSrc.slice(0, mathSrc.indexOf("\nfunction termSeriesWindow("))}
 let modelPrices = null;
 ${["priceCurrency", "cacheWriteRate", "readingCost", "usageCost"].map(slice).join("\n")}
 ${["termSeriesRead", "termSeriesData", "termSeriesWindow", "termSeriesTotal", "termSeriesIndexAt", "termSeriesScale",
