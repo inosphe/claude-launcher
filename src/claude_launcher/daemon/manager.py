@@ -2132,14 +2132,22 @@ class SessionManager:
 
     @property
     def restoring(self) -> bool:
-        """Whether the boot restore is still adopting the fleet.
+        """Whether the boot restore is still adopting, or is still to come.
 
         The daemon binds its port first, so for a while after a restart a
         session is in the registry and in the PTY host but not yet in
         ``_sessions``. The HTTP MCP endpoint waits that window out instead of
         reading a missing session as a permanent refusal (claunch-164hi).
+
+        The wait used to start only once :attr:`_loading` was set inside the
+        restore, which is *after* the port accepts: the boot between
+        ``site.start()`` and the restore still answered a session it had not
+        adopted with the raw 403 (claunch-g9rgf). :attr:`restore_pending` is
+        up from :meth:`expect_restore`, which the boot calls before it binds
+        the port, so reading it here closes that window. A manager that never
+        restores leaves it false.
         """
-        return self._loading
+        return self._loading or self.restore_pending
 
     def apply_background_render(self, *, delay: float, budget_kib: float) -> None:
         """Apply ``daemon.background_render_delay`` and
