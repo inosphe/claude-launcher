@@ -43483,6 +43483,13 @@ function poolPolicyForm(rec) {
     input.type = "number";
     input.step = "any";
     input.dataset.pool = `${id}|${field}`;
+    // A redraw cannot restore the text of a refused box ("1e" reads as ""), so a
+    // stale bad-input flag would refuse every later Save: the box goes back to the
+    // current value together with its draft and flag.
+    if (poolBadInput.has(`${id}|${field}`)) {
+      poolBadInput.delete(`${id}|${field}`);
+      delete poolDraft[`${id}|${field}`];
+    }
     input.value = draftOf(field, poolFieldValue(cfg, field));
     input.addEventListener("input", () => {
       poolDraft[`${id}|${field}`] = input.value;

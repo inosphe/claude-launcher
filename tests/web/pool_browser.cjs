@@ -281,6 +281,7 @@ const server = http.createServer((req, res) => {
     // A clearable field holding text that is no number reads as "" in the box: it
     // is an error, not "derived from the machine" (null).
     await page.fill('[data-pool="w-a1|min_idle_seconds"]', "300");
+    const budgetBefore = await page.inputValue('[data-pool="w-a1|budget.total"]');
     await page.click('[data-pool="w-a1|budget.total"]');
     await page.keyboard.press("Control+A");
     await page.keyboard.type("1e");
@@ -293,6 +294,17 @@ const server = http.createServer((req, res) => {
       return w && w.innerText === t;
     }, notNumberMsg);
     assert.equal(calls.filter((c) => c[0] === "config").length, 1, "a clearable field holding no number sends nothing");
+    // The refusal redraws the form: the box is back at its current value and the
+    // bad-input flag is gone, so the next Save is judged on what the box shows.
+    assert.equal(await page.inputValue('[data-pool="w-a1|budget.total"]'),
+      budgetBefore, "a refused number box returns to its current value");
+    assert.equal(await page.evaluate(() => poolBadInput.size), 0, "the redraw clears the bad-input flag");
+    await row("w-a1").locator('[data-pool-action="request"]').click();
+    await page.waitForFunction((t) => {
+      const w = document.querySelector(".window-pool .wf-warning");
+      return w && w.innerText !== t;
+    }, notNumberMsg);
+    assert.equal(calls.filter((c) => c[0] === "config").length, 1, "the Save after a refusal is not refused again as a bad number");
     await page.locator('.pool-form-foot .wf-btn.clear').click();
 
     /* 3. revoke */
