@@ -11,11 +11,11 @@
    the same list, and an operator is not a member. */
 const fs = require("fs");
 const path = require("path");
-const src = fs.readFileSync(
-  path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static",
-            "app.js"),
-  "utf8"
-);
+const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static");
+const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
+/* the event list moved to mesh-trace-events.js (docs/web-modules.md); the
+   module is added to the sliced code as a whole */
+const eventsSrc = fs.readFileSync(path.join(STATIC, "mesh-trace-events.js"), "utf8");
 
 function slice(from, to) {
   const a = src.indexOf(from);
@@ -26,7 +26,7 @@ function slice(from, to) {
 
 const code = [
   slice("const TRACE_POLL_MS", "function stopMsgPoll"),
-  slice("function traceMs(", "/* ---- geometry"),
+  eventsSrc,
 ].join("\n");
 
 const ctx = {};
