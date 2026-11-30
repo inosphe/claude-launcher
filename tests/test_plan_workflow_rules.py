@@ -19,7 +19,10 @@ CALLEES = {"improv-worker-v2": ("improv-work-v2", "improv-design-v2", "improv-in
     # implement, architect and investigate are nodes of the procedures the worker calls
     # (improv-work-v2, improv-design-v2, improv-investigation-v2)
     ("improv-worker-v2", "plan-panel", ["coding-plan", "plan-seed", "implement", "architect", "investigate", "wrapup"], ["plan_set", "plan_node", "plan_get"]),
-    ("improv-leader-v2", "worker-plans", ["intake", "integrate-preflight"], ["plan_get"]),
+    # integrate-preflight-direct is the review of a window with use_preview_test=false
+    # (claunch-q3fvj); it reviews the same candidates
+    ("improv-leader-v2", "worker-plans",
+     ["intake", "integrate-preflight", "integrate-preflight-direct"], ["plan_get"]),
 ])
 def test_rule_is_delivered_and_names_real_tools(name, rule, nodes, tools):
     doc = yaml.safe_load((V2 / f"{name}.yaml").read_text(encoding="utf-8"))
