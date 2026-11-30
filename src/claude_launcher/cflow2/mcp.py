@@ -948,7 +948,14 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
     # claunch-2ybw3.15: the runtime tells the driver's own calls (which show it
     # the run) from everybody else's (whose time moves the clock announces).
     with runtime.acting_as(_session()):
-        out = _call(name, args)
+        try:
+            out = _call(name, args)
+        except runtime.FlowError as exc:
+            # claunch-1uvx5.2: a refusal the run can correct says how
+            fix = _correction(name, args, exc)
+            if fix is None:
+                raise
+            raise runtime.FlowError(f"{exc}\n{reply_next.fix_line(fix)}") from None
         if name == "flow_report" and isinstance(out, dict) and out.get("verifying"):
             out = _await_verify(args, out)
     if name in ("flow_start", "flow_status", "flow_report", "flow_select", "flow_fork",
@@ -1092,6 +1099,23 @@ def _next_parent(out: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                     f"is the run that called it" + ("; call_result is this reply's outcome and "
                                                     "value" if nxt.get("call_result") else ""))
     return nxt
+
+
+def _correction(name: str, args: dict, exc: Exception) -> Optional[Dict[str, Any]]:
+    """The ``fix`` a refused flow_report/flow_select/flow_call carries
+    (:func:`reply_next.correction`), or None."""
+    if name not in ("flow_report", "flow_select", "flow_call"):
+        return None
+    try:
+        cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
+        payload = runtime.status(cwd=cwd, scope=_scope(args), tick=False)
+        params = None
+        if name == "flow_call" and str(exc).startswith("missing required param"):
+            chart, _pack = runtime._call_target(str(args.get("procedure") or "").strip(), cwd)
+            params = dict(chart.params or {})
+        return reply_next.correction(name, args, str(exc), payload, callee_params=params)
+    except Exception:  # noqa: BLE001 - the refusal itself still goes out
+        return None
 
 
 #: Tools whose write answers with a receipt, not the run's whole state

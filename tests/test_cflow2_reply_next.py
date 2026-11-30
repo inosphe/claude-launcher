@@ -1,4 +1,5 @@
-"""The ``next`` object at the head of every flow_* reply (claunch-1uvx5.1)."""
+"""The ``next`` object at the head of every flow_* reply (claunch-1uvx5.1)
+and the ``fix:`` line of a correctable refusal (claunch-1uvx5.2)."""
 
 from __future__ import annotations
 
@@ -91,6 +92,11 @@ def _call(name, args):
     if result["isError"]:
         return None, text
     return json.loads(text), None
+
+
+def _fix(err):
+    line = next(l for l in err.splitlines() if l.startswith("fix: "))
+    return json.loads(line[len("fix: "):])
 
 
 def _ok(name, args):
@@ -193,6 +199,72 @@ def test_next_stays_first_in_a_delta(project, monkeypatch):
                              "returns": {"ok": {"n": "int"}},
                              "action": "flow_report(node=instance, outcome, value per "
                                        "returns[outcome])"}
+
+
+# -- refusals (claunch-1uvx5.2) --
+
+
+def test_a_report_missing_fields_carries_the_call_to_send(project):
+    st = _ok("flow_start", {"workflow": "m"})
+    inst = st["next"]["instance"]
+    _, err = _call("flow_report", {"node": inst, "value": {"found": "a", "n": "two"},
+                                   "text": "t"})
+    assert err.startswith("error: report for work refused")
+    fix = _fix(err)
+    assert fix["retry"]["tool"] == "flow_report"
+    assert fix["retry"]["args"] == {"node": inst, "outcome": "ok",
+                                    "value": {"found": "a", "n": "<int>"}}
+    assert fix["retry"]["keep"] == ["text"] and fix["fill"] == ["n"]
+    assert fix["expect"] == {"ok": {"found": "str", "n": "int"}}
+
+
+def test_a_report_of_an_unknown_outcome_lists_the_declared_ones(project):
+    st = _ok("flow_start", {"workflow": "m"})
+    _, err = _call("flow_report", {"node": st["next"]["instance"], "outcome": "nope"})
+    fix = _fix(err)
+    assert "not declared" in fix["why"] and fix["expect"] == {"ok": {"found": "str", "n": "int"}}
+
+
+def test_a_stale_instance_is_corrected_to_the_open_one(project):
+    st = _ok("flow_start", {"workflow": "m"})
+    inst = st["next"]["instance"]
+    node, n = inst.rsplit("@", 1)
+    stale = f"{node}@{int(n) + 40}"
+    _, err = _call("flow_report", {"node": stale, "value": {"found": "a", "n": 1}})
+    assert "no active task" in err
+    fix = _fix(err)
+    assert fix["retry"]["args"]["node"] == inst
+    assert fix["retry"]["args"]["value"] == {"found": "a", "n": 1} and "fill" not in fix
+    assert fix["open"]["instance"] == inst
+    out = _ok(fix["retry"]["tool"], fix["retry"]["args"])
+    assert out["next"]["instance"].startswith("chk@")
+
+
+def test_an_unknown_option_lists_the_options(project):
+    st = _ok("flow_start", {"workflow": "m"})
+    st = _ok("flow_report", {"node": st["next"]["instance"], "value": {"found": "a", "n": 1}})
+    st = _ok("flow_report", {"node": st["next"]["instance"]})
+    _, err = _call("flow_select", {"node": st["next"]["instance"], "option": "wait"})
+    fix = _fix(err)
+    assert fix["expect"] == {"options": ["go", "stop"]}
+    assert fix["retry"]["args"]["node"] == st["next"]["instance"]
+
+
+def test_a_call_missing_a_param_carries_the_with_to_send(project):
+    st = _ok("flow_start", {"workflow": "m"})
+    inst = st["next"]["instance"]
+    _, err = _call("flow_call", {"procedure": "probe", "node": inst})
+    assert "missing required param 'target'" in err
+    fix = _fix(err)
+    assert fix["retry"] == {"tool": "flow_call", "args": {
+        "procedure": "probe", "node": inst, "with": {"target": "<str>"}}}
+    assert fix["fill"] == ["target"]
+    assert fix["expect"]["with"] == {"target": "str -- what to look at", "depth": "int?"}
+
+
+def test_a_refusal_with_nothing_to_correct_stays_as_it_was(project):
+    _, err = _call("flow_report", {"node": "x"})  # no run here
+    assert "fix:" not in err
 
 
 def test_the_live_statuses_are_the_runtimes():
