@@ -3178,3 +3178,77 @@ def test_a_post_logs_its_segments_so_the_persons_wait_can_be_split(tmp_path, cap
     for leg in ("pointer=", "operator=", "attachments=", "store=", "link=", "deliver=", "encode="):
         assert leg in line, line
     assert "total=" in line, line
+
+
+def test_a_read_is_one_hop_however_many_replies_it_carries(tmp_path):
+    """claunch-jh22y: the read's cost was event-loop hops, not queries -- one
+    per reply (71 on the 200-message page that took 42.5 s) plus four fixed
+    ones. Now the page and everything drawn on it (pointer check, read,
+    replies' origins, gate cards, embed cards, QA links) is one hop, and the
+    count does not move with the number of replies in either direction."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Hops", "text": "m0"}))["thread"]["id"]
+        origin = (await req("GET", f"/api/threads/{tid}"))["messages"][0]
+
+        # a page with no reply at all
+        threads_api.HOPS.clear()
+        plain = await req("GET", f"/api/threads/{tid}?limit=20")
+        assert list(threads_api.HOPS) == ["read"]
+        assert "reply_to_message" not in plain["messages"][0]
+
+        # and a page where every message but the first answers one
+        for i in range(1, 13):
+            await req("POST", f"/api/threads/{tid}/messages",
+                      {"session": "s1", "text": f"m{i}", "reply_to": origin["id"]})
+        for limit in (20, 200):
+            threads_api.HOPS.clear()
+            page = await req("GET", f"/api/threads/{tid}?limit={limit}")
+            assert list(threads_api.HOPS) == ["read"], (limit, list(threads_api.HOPS))
+            replies = [m for m in page["messages"] if m.get("reply_to")]
+            assert len(replies) == 12
+            assert [m["reply_to_message"]["id"] for m in replies] == [origin["id"]] * 12
+            assert [m["body"] for m in page["messages"]] == [f"m{i}" for i in range(13)]
+    run(tmp_path, scenario)
+
+
+def test_a_remote_thread_is_relayed_without_reading_it_here(tmp_path, monkeypatch):
+    """claunch-jh22y: folding the read's hops must not reorder its branches.
+    The pointer check comes first, so a thread of another daemon is relayed
+    and never read (nor annotated, nor linked) on this one; the person's
+    ``mark_read`` refusal comes next, before a read that would move their
+    position -- that order is what the hop and the 403 keep."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "m0"}))["thread"]["id"]
+        seen = []
+
+        def spy_read(self, *a, **kw):
+            seen.append("read")
+            raise AssertionError("a remote thread must not be read here")
+
+        async def relay(app, reader, pointer, path, out):
+            seen.append("relay")
+            return web.json_response({"relayed": path, "reader": reader})
+
+        monkeypatch.setattr(S.ThreadStore, "read", spy_read)
+        monkeypatch.setattr(threads_api.shadow_threads, "remote_pointer",
+                            lambda app, actor, tid_: {"machine": "m", "thread": tid_})
+        monkeypatch.setattr(threads_api.shadow_threads, "relay_guest", relay)
+        threads_api.HOPS.clear()
+        res = await req("GET", f"/api/threads/{tid}?reader=s2&limit=20")
+        assert res == {"relayed": "/peer/shadow/guest/read", "reader": "s2"}
+        assert seen == ["relay"] and list(threads_api.HOPS) == ["read"]
+    run(tmp_path, scenario)
+
+
+def test_a_refused_mark_read_costs_a_hop_and_reads_nothing(tmp_path):
+    """claunch-jh22y: the refusal stays ahead of the store read, so the hop
+    it costs moves no read position and answers 403 as before."""
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "m0"}))["thread"]["id"]
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "m1"})
+        threads_api.HOPS.clear()
+        await req("GET", f"/api/threads/{tid}?mark_read=1", status=403,
+                  headers={"X-Claunch-Actor": "agent:s1"})
+        assert list(threads_api.HOPS) == ["read"]
+        assert (await req("GET", f"/api/threads/{tid}"))["thread"]["user_read"] == 0
+    run(tmp_path, scenario)

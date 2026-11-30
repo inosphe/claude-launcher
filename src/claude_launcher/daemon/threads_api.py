@@ -167,6 +167,7 @@ import hashlib
 import json
 import logging
 import time
+from collections import deque
 from pathlib import Path
 from typing import Optional
 from urllib.parse import quote
@@ -197,6 +198,30 @@ FIRST_REQUEST_MAX = 4000
 #: Background flushes of notices queued for an ended session (see
 #: :func:`flush_notices`); held so none is collected mid-flight.
 _flush_tasks: set = set()
+
+#: The labels of the last :data:`HOP_LOG` event-loop hops the thread routes
+#: took, oldest first (claunch-jh22y). A thread read's cost on the daemon that
+#: measured it (loadavg 41, loop thread 89%) was the number of hops it took off
+#: the event loop -- 0.4-0.6 s each -- not the cost of its queries (0.09 ms).
+#: So the hop count is what a test pins and what a later measurement reads:
+#: ``HOPS.clear()`` before a request, ``list(HOPS)`` after. Always on (a
+#: debugging switch would make the measured number and the shipped number
+#: differ), bounded, because a daemon serves requests for days.
+HOP_LOG = 256
+HOPS: "deque[str]" = deque(maxlen=HOP_LOG)
+
+
+async def hop(label: str, fn, *args, **kw):
+    """``fn(*args)`` on a worker thread, recorded in :data:`HOPS` under
+    ``label``.
+
+    Every event-loop hop on the thread paths goes through here so the count is
+    one number attributed to one label (claunch-jh22y). Nothing else about
+    ``asyncio.to_thread`` changes: it is the same call, the same executor.
+    """
+    HOPS.append(label)
+    return await asyncio.to_thread(fn, *args, **kw)
+
 
 #: Seconds a second press of the pane's topic-refresh button types nothing
 #: (claunch-f9q9z.1): the first request is still fresh, and the owner reads
@@ -1134,25 +1159,101 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         default; now only the absence in both places is."""
         return actors.name_of(actors.for_request(request, body))
 
-    async def call(fn, *args, **kw):
-        try:
-            res = await asyncio.to_thread(fn, *args, **kw)
-        except thread_store.ThreadError as exc:
-            return None, web.json_response({"error": str(exc)}, status=exc.status)
+    def attach_reply_to(messages: list) -> None:
+        """Give each reply the message it answers (claunch-vkkmp): the block
+        quotes it and the pane draws it, and the mention routing reads its
+        author without a second read.
+
+        The ids are collected first and read one statement per thread
+        (claunch-jh22y) -- one hop for the page where the per-message read
+        cost one hop per reply (71 of them on the 200-message page that
+        measured 42.5 s). An id no message of that thread holds is left
+        without ``reply_to_message``, exactly as the single reads left it:
+        a ``seq`` written as digits matches no ``mid`` then and now.
+        """
+        want: dict = {}
+        for m in messages:
+            if not m or not m.get("reply_to") or m.get("reply_to_message"):
+                continue
+            tid = m.get("thread")
+            if not tid:
+                continue
+            want.setdefault(str(tid), set()).add(str(m["reply_to"]))
+        found: dict = {}
+        for tid, mids in want.items():
+            try:
+                origins = threads.by_mids(tid, mids)
+            except thread_store.ThreadError:  # a read that fails leaves the reply plain, as before
+                continue
+            for mid, origin in origins.items():
+                found[(tid, mid)] = origin
+        if not found:
+            return
+        for m in messages:
+            if not m or not m.get("reply_to") or m.get("reply_to_message"):
+                continue
+            origin = found.get((str(m.get("thread") or ""), str(m["reply_to"])))
+            if origin:
+                m["reply_to_message"] = origin
+
+    def finish(res):
+        """The enrichment every answer leaves with, done on the worker so it
+        costs no hop of its own: each message's images' paths on this machine,
+        and each reply's origin."""
         if isinstance(res, dict):
-            # Every message leaves with its images' paths on this machine.
-            for m in [res.get("message"), *(res.get("messages") or [])]:
-                if m:
-                    thread_images.attach(m)
-                    uploads.attach(m)
-                    # A reply carries the message it answers (claunch-vkkmp):
-                    # the block quotes it and the pane draws it, and the
-                    # mention routing reads its author without a second read.
-                    if m.get("reply_to") and not m.get("reply_to_message"):
-                        origin = await asyncio.to_thread(threads.by_mid, m.get("thread"), m["reply_to"])
-                        if origin:
-                            m["reply_to_message"] = origin
+            messages = [m for m in [res.get("message"), *(res.get("messages") or [])] if m]
+            for m in messages:
+                thread_images.attach(m)
+                uploads.attach(m)
+            attach_reply_to(messages)
+        return res
+
+    def run(fn, args, kw):
+        return finish(fn(*args, **kw))
+
+    def store_error(exc):
+        """A store error as the response every thread route answers it with."""
+        return web.json_response({"error": str(exc)}, status=exc.status)
+
+    async def call(fn, *args, **kw):
+        """``fn`` and its answer's enrichment in one worker hop (claunch-jh22y):
+        the enrichment used to take a hop per reply. A completed page that is
+        not a dict -- :func:`read_page`'s ``(pointer, page, refused)`` -- passes
+        through untouched; it finishes its own page."""
+        try:
+            res = await hop("call", run, fn, args, kw)
+        except thread_store.ThreadError as exc:
+            return None, store_error(exc)
         return res, None
+
+    def read_page(tid: str, reader: str, kw: dict, mark_refused: bool):
+        """A thread page, complete, in one worker hop (claunch-jh22y).
+
+        The branch order is the one the route has always had, kept inside the
+        worker so folding the hops cannot reorder it: the remote pointer
+        first (a thread of another daemon is relayed and is never read here),
+        then the person's ``mark_read`` refusal (an agent's read is not the
+        person's, and the refusal has to come before a read that would move
+        the user's position), then the page itself. A local page leaves here
+        finished -- images, replies' origins, gate cards, embed cards and the
+        thread's QA links -- each of which used to cost a hop of its own.
+
+        ``(pointer, page, refused)``: ``pointer`` is set for a thread on
+        another daemon, ``refused`` for a ``mark_read`` this caller may not
+        make, and ``page`` only when neither is.
+        """
+        pointer = shadow_threads.remote_pointer(app, reader, tid)
+        if pointer:
+            return pointer, None, False
+        if mark_refused:
+            return None, None, True
+        res = finish(threads.read(tid, reader=reader, **kw))
+        # A gate entry says whether the run still waits on it (claunch-1kd6q):
+        # answered in the run panel, or moved past, it stops offering buttons.
+        thread_gates.annotate(res["messages"])
+        resolve_embeds(app, threads, reader, res["messages"])
+        link([res["thread"]], res["thread"]["session"])
+        return None, res, False
 
     def operator_thread(tid: str):
         """A refusal when ``tid`` is an operator's thread: its writes go
@@ -1529,9 +1630,23 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         # timeline's own thread page, a resend -- leave it alone, and an agent
         # that asked for it is refused: an agent's read is not the person's.
         mark = str(q.get("mark_read") or "").lower() in ("1", "true", "yes")
-        pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, q.get("reader") or "",
-                                          request.match_info["id"])
         unread = str(q.get("unread") or "").lower() in ("1", "true", "yes")
+        reader = q.get("reader") or thread_store.USER
+        mark_refused = mark and actors.for_request(request, body).get("kind") != actors.USER
+        # The page and everything drawn on it in one hop (claunch-jh22y): the
+        # pointer check, the read, its replies' origins, the gate cards, the
+        # embed cards and the thread's QA links.
+        try:
+            pointer, res, refused = await hop(
+                "read", read_page, request.match_info["id"], reader,
+                {"after": q.get("after") or 0, "before": q.get("before") or None,
+                 "limit": q.get("limit") or thread_store.PAGE, "mark_read": mark,
+                 "unread": unread, "context": q.get("context") or 0, "tail": q.get("tail") or 0},
+                mark_refused)
+        except thread_store.ThreadError as exc:
+            return store_error(exc)
+        if refused:
+            return web.json_response({"error": "mark_read is the person's read"}, status=403)
         if pointer:
             out = {k: q[k] for k in ("after", "before") if q.get(k)}
             for key in ("limit", "context", "tail"):
@@ -1543,15 +1658,6 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             if unread:
                 out["unread"] = True
             return await shadow_threads.relay_guest(app, q["reader"], pointer, "/peer/shadow/guest/read", out)
-        if mark and actors.for_request(request, body).get("kind") != actors.USER:
-            return web.json_response({"error": "mark_read is the person's read"}, status=403)
-        res, err = await call(threads.read, request.match_info["id"], after=q.get("after") or 0,
-                              before=q.get("before") or None,
-                              limit=q.get("limit") or thread_store.PAGE,
-                              reader=q.get("reader") or thread_store.USER, mark_read=mark,
-                              unread=unread, context=q.get("context") or 0, tail=q.get("tail") or 0)
-        if err:
-            return err
         if mark:
             # the ledger's decision closes on the collector's next pass; a read
             # asked for it now, so the pass is brought forward rather than
@@ -1560,12 +1666,6 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             svc = request.app.get(APP_KEY)
             if svc is not None:
                 svc.kick()
-        # A gate entry says whether the run still waits on it (claunch-1kd6q):
-        # answered in the run panel, or moved past, it stops offering buttons.
-        await asyncio.to_thread(thread_gates.annotate, res["messages"])
-        await asyncio.to_thread(resolve_embeds, app, threads, q.get("reader") or thread_store.USER,
-                                res["messages"])
-        await asyncio.to_thread(link, [res["thread"]], res["thread"]["session"])
         return web.json_response(res)
 
     async def h_ask(request):

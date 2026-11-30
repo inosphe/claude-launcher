@@ -790,6 +790,12 @@ _BACKFILL_MID = "UPDATE messages SET mid = printf('m-%08x', seq) WHERE mid IS NU
 MID_PREFIX = "m-"
 _MID_RE = re.compile(r"m-[0-9a-f]{8}")
 
+#: How many ids one ``mid IN (...)`` statement names (claunch-jh22y). SQLite's
+#: bound-variable cap is 999 on older builds and far higher on current ones;
+#: 500 stays under the older cap and is above any page ``read`` returns, so
+#: only a deliberately huge batch is split.
+_MID_CHUNK = 500
+
 
 def new_mid() -> str:
     return MID_PREFIX + secrets.token_hex(4)
@@ -1942,6 +1948,33 @@ class ThreadStore:
             r = db.execute("SELECT * FROM messages WHERE mid = ? AND thread = ?",
                            (str(mid or ""), str(tid or ""))).fetchone()
             return _message(r) if r is not None else None
+
+    def by_mids(self, tid: str, mids) -> dict:
+        """The messages of thread ``tid`` whose ids are among ``mids``, keyed by
+        id (claunch-jh22y): the same answer as :meth:`by_mid` for every id, in
+        one statement per :data:`_MID_CHUNK` ids instead of one connection per
+        id.
+
+        The thread is part of the statement exactly as in :meth:`by_mid`, so
+        an id of another thread still answers nothing, and a value that is not
+        a message id (a ``seq``, written as digits) still matches no ``mid``:
+        a caller that read ``by_mid`` gets the same missing origins here. The
+        chunk is there because SQLite caps a statement's bound variables; the
+        cap is far above any page a read returns, so a chunk boundary is only
+        reached by a very long thread.
+        """
+        ids = [str(m) for m in mids if m]
+        out: dict = {}
+        for start in range(0, len(ids), _MID_CHUNK):
+            chunk = ids[start:start + _MID_CHUNK]
+            with self._connect() as db:
+                rows = db.execute(
+                    "SELECT * FROM messages WHERE thread = ? AND mid IN (%s)"
+                    % ", ".join(["?"] * len(chunk)),
+                    (str(tid or ""), *chunk)).fetchall()
+            for r in rows:
+                out[r["mid"]] = _message(r)
+        return out
 
     def message_by_mid(self, mid: str) -> Optional[dict]:
         """The message with this id in whichever thread of this store holds it
