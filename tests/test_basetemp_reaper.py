@@ -240,30 +240,36 @@ def test_files_outside_the_root_are_never_touched(tmp_path):
     assert elsewhere.is_dir()
 
 
+def _graves(root: Path) -> list:
+    return sorted(p for p in root.iterdir() if p.name.startswith(br.TOMBSTONE))
+
+
 def test_a_directory_that_cannot_be_removed_is_skipped_and_recorded(tmp_path, monkeypatch):
     root = tmp_path / "t"
     locked = _run_tree(root, "s995c1011010955")
     _run_tree(root, "s995c1011020000")
-    real_rmtree = br.shutil.rmtree
+    real_unlink = br._unlink
 
-    def rmtree(path, **kw):
-        if Path(path) == locked:
-            handler = kw.get("onexc") or kw.get("onerror")
-            handler(os.unlink, str(locked / "popen-gw0"), PermissionError())
-            return
-        real_rmtree(path, **kw)
+    def unlink(path):
+        # A file another process holds open (Windows): refused every time.
+        if "s995c1011010955" in path and path.endswith("out.txt") and "popen-gw0" in path:
+            raise PermissionError(path)
+        real_unlink(path)
 
-    monkeypatch.setattr(br.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(br, "_unlink", unlink)
     _reaper(tmp_path, [("s995", True)]).session_exited(_session("s995"))
 
     rows = {Path(r["path"]).name: r for r in _rows(tmp_path)}
     assert rows["s995c1011010955"]["outcome"] == "locked"
     assert rows["s995c1011010955"]["locked"]
     assert rows["s995c1011020000"]["outcome"] == "removed"
-    assert locked.is_dir()
+    # What stayed is under the tombstone name, for the next boot to finish.
+    assert not locked.exists()
+    [grave] = _graves(root)
+    assert grave.name.endswith("-s995c1011010955")
     # The retry added the write bit; it must not have taken read and search
-    # away -- a 0200 directory is one no later rmtree can list (claunch-ersj2).
-    mode = (locked / "popen-gw0").stat().st_mode
+    # away -- a 0200 directory is one no later walk can list (claunch-ersj2).
+    mode = (grave / "popen-gw0" / "test_x0").stat().st_mode
     assert mode & stat.S_IRUSR and mode & stat.S_IXUSR and mode & stat.S_IWUSR
     shutil.rmtree(root)
 
@@ -307,26 +313,30 @@ def test_an_unlistable_0200_tree_is_repaired_and_removed(tmp_path):
     assert "locked" not in row
 
 
-@pytest.mark.parametrize("func", [os.open, os.scandir, os.lstat])
-def test_a_failed_walk_call_is_recorded_not_retried(tmp_path, monkeypatch, func):
-    # POSIX rmtree reports os.open/os.scandir/os.lstat failures too; calling
-    # os.open(path) again raises TypeError, which must not escape the reap
-    # (s995-rev3, CHANGES REQUESTED @ aa27b127).
+def test_a_listing_that_keeps_failing_is_recorded_not_retried_forever(tmp_path, monkeypatch):
+    # A directory that cannot be listed even after its read and search bits
+    # are back is recorded once as locked; the erase goes on with the rest.
     root = tmp_path / "t"
-    stuck = _run_tree(root, "s995c1011010955")
-    entry = str(stuck / "popen-gw0")
+    _run_tree(root, "s995c1011010955")
+    real_scan = br._scan
+    refused = []
 
-    def rmtree(path, **kw):
-        handler = kw.get("onexc") or kw.get("onerror")
-        handler(func, entry, PermissionError())
+    def scan(path):
+        if path.endswith("popen-gw0"):
+            refused.append(path)
+            raise PermissionError(path)
+        return real_scan(path)
 
-    monkeypatch.setattr(br.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(br, "_scan", scan)
     _reaper(tmp_path, [("s995", True)]).session_exited(_session("s995"))
 
     [row] = _rows(tmp_path)
     assert row["outcome"] == "locked"
-    assert row["locked"] == [Path(entry).as_posix()]
-    assert stuck.is_dir()
+    assert [Path(p).name for p in row["locked"]] == ["popen-gw0"]
+    assert len(refused) == 2              # the first try and one after chmod
+    [grave] = _graves(root)
+    assert (grave / "popen-gw0").is_dir()
+    assert not (grave / "popen-gw1").exists()
 
 
 # ---- the boot pass ---------------------------------------------------------- #
@@ -629,49 +639,47 @@ def test_prune_dry_run_deletes_nothing_and_writes_no_history(tmp_path):
     assert {row["session"] for row in rows} == {"s1", "s42"}
 
 
-def test_prune_apply_writes_the_history_row_before_removing(tmp_path, monkeypatch):
+def test_prune_apply_renames_the_tree_before_deleting_anything(tmp_path, monkeypatch):
     root = tmp_path / "t"
     tree = _run_tree(root, "s1c1011010955")
     _age(tree, 5)
-    history = tmp_path / "daemon" / br.HISTORY_NAME
-    real_rmtree = br.shutil.rmtree
+    real_unlink = br._unlink
     seen = []
 
-    def rmtree(path, **kw):
-        # The record must exist by the time the tree is touched.
-        seen.append((Path(path).name, history.is_file() and history.read_text(encoding="utf-8")))
-        real_rmtree(path, **kw)
+    def unlink(path):
+        seen.append((path, tree.exists()))
+        real_unlink(path)
 
-    monkeypatch.setattr(br.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(br, "_unlink", unlink)
     _reaper(tmp_path, [("s1", True)]).prune(apply=True)
 
-    assert seen and seen[0][0] == "s1c1011010955"
-    assert '"outcome": "removed"' in seen[0][1]
-    assert not tree.exists()
+    assert seen
+    assert all(Path(p).relative_to(root).parts[0].startswith(br.TOMBSTONE) for p, _ in seen)
+    assert not any(still for _p, still in seen), "a file went while the tree had its name"
+    assert list(root.iterdir()) == []
     [row] = _rows(tmp_path)
     assert row["session"] == "s1"
     assert row["outcome"] == "removed"
+    assert row["path"] == tree.as_posix()
+    assert row["reap_id"]
 
 
-def test_prune_apply_corrects_a_locked_tree_with_a_second_row(tmp_path, monkeypatch):
+def test_prune_apply_records_a_locked_tree_once(tmp_path, monkeypatch):
     root = tmp_path / "t"
     locked = _run_tree(root, "s1c1011010955")
     _age(locked, 5)
-    real_rmtree = br.shutil.rmtree
+    real_unlink = br._unlink
 
-    def rmtree(path, **kw):
-        if Path(path) == locked:
-            handler = kw.get("onexc") or kw.get("onerror")
-            handler(os.unlink, str(locked / "popen-gw0"), PermissionError())
-            return
-        real_rmtree(path, **kw)
+    def unlink(path):
+        if "popen-gw0" in path:
+            raise PermissionError(path)
+        real_unlink(path)
 
-    monkeypatch.setattr(br.shutil, "rmtree", rmtree)
+    monkeypatch.setattr(br, "_unlink", unlink)
     _reaper(tmp_path, [("s1", True)]).prune(apply=True)
 
-    outcomes = [(row["outcome"], row["path"]) for row in _rows(tmp_path)]
-    assert [outcome for outcome, _path in outcomes] == ["removed", "locked"]
-    assert locked.is_dir()
+    assert [row["outcome"] for row in _rows(tmp_path)] == ["locked"]
+    assert len(_graves(root)) == 1
 
 
 # ---- the boot sweep of abandoned trees ----------------------------------- #
@@ -879,6 +887,8 @@ def _threaded(tmp_path: Path, sessions: list) -> br.BasetempReaper:
         grants=lambda: set(),
         boot_delay=0.0,
         pause=0.0,
+        step_pause=0.0,
+        live_window=0.0,
     )
 
 
@@ -1031,3 +1041,273 @@ def test_an_exit_dropped_from_the_queue_at_daemon_exit_is_reaped_by_the_next_boo
         assert not tree.exists()
     finally:
         first._lock.release()
+
+
+# ---- one walk, paced, resumable (claunch-k2u7a) ---------------------- #
+#
+# A restart spent minutes of one core describing every tree and then removing
+# it in a second uninterrupted walk (th-720e46, 2026-11-30). The erase now
+# counts as it deletes, rests every few entries, renames first so a restart
+# leaves a tombstone the next boot finishes, and judges each tree again right
+# before it goes.
+
+class _Crash(BaseException):
+    """A daemon killed mid-erase: nothing after the raise runs."""
+
+
+def test_the_erase_rests_every_step_and_counts_in_the_same_walk(tmp_path, monkeypatch):
+    root = tmp_path / "t"
+    tree = _run_tree(root, "s8c0101000000", workers=3)
+    events: list = []
+    real_unlink, real_scan = br._unlink, br._scan
+
+    def unlink(path):
+        events.append("rm")
+        real_unlink(path)
+
+    scans: list = []
+
+    def scan(path):
+        scans.append(path)
+        return real_scan(path)
+
+    monkeypatch.setattr(br, "_unlink", unlink)
+    monkeypatch.setattr(br, "_scan", scan)
+    reaper = br.BasetempReaper(
+        lambda: [("s8", True)], root=root, history=tmp_path / "daemon" / br.HISTORY_NAME,
+        background=False, foreign=lambda: set(), pause=0.0,
+        step=2, step_pause=0.25, sleep=lambda s: events.append(s),
+    )
+    [row] = reaper.reap(["s8"])
+
+    assert not tree.exists()
+    assert (row["workers"], row["files"], row["bytes"]) == (3, 3, 30)
+    # One listing per directory: 1 top + 3 gateways + 3 test dirs.
+    assert len(scans) == 7
+    rests = [e for e in events if e != "rm"]
+    assert rests and set(rests) == {0.25}
+    # Never more than ``step`` removals (files or directories) between rests.
+    run = 0
+    for event in events:
+        run = run + 1 if event == "rm" else 0
+        assert run <= 2
+
+
+def test_every_kind_of_pass_runs_on_the_one_reaper_thread(tmp_path, monkeypatch):
+    _no_pool(monkeypatch)
+    root = tmp_path / "t"
+    _run_tree(root, "s951c0101000000")
+    _aged(_run_tree(root, "s952w"), 0)
+    _aged(_run_tree(root, "s952w2"), 24)
+    reaper = _threaded(tmp_path, [("s951", True), ("s952", False)])
+    seen: list = []
+    for method in ("reap_boot", "reap_live", "reap"):
+        real = getattr(reaper, method)
+
+        def spy(*a, _real=real, _name=method, **k):
+            seen.append((_name, threading.current_thread().name))
+            return _real(*a, **k)
+
+        monkeypatch.setattr(reaper, method, spy)
+
+    async def scenario():
+        clock = br.BasetempClock(reaper, poll=60.0, initial=0.0)
+        reaper.reap_ended()
+        reaper.session_exited(_session("s951"))
+        clock.start()
+        for _ in range(500):
+            await asyncio.sleep(0.01)
+            if clock.last is not None:
+                break
+        await clock.shutdown()
+        return clock.last
+
+    rows = asyncio.run(scenario())
+    assert _until(lambda: {name for name, _t in seen} == {"reap_boot", "reap_live", "reap"})
+    assert {thread for _name, thread in seen} == {"basetemp-reaper"}
+    assert [Path(r["path"]).name for r in rows] == ["s952w2"]
+    assert not any(t.name == "basetemp-reap" for t in threading.enumerate())
+
+
+def test_the_clocks_first_pass_waits_for_the_boot_delay(tmp_path):
+    root = tmp_path / "t"
+    old = _aged(_run_tree(root, "s1w2"), 9)
+    _aged(_run_tree(root, "s1w"), 0)
+    reaper = _reaper(tmp_path, [("s1", False)])
+
+    async def scenario():
+        clock = br.BasetempClock(reaper, poll=60.0, initial=0.3)
+        clock.start()
+        await asyncio.sleep(0.1)
+        early = old.exists()
+        await clock.shutdown()
+        return early
+
+    assert asyncio.run(scenario()) is True
+    assert old.exists()
+
+
+def test_an_erase_cut_short_is_finished_and_recorded_once_by_the_next_boot(tmp_path, monkeypatch):
+    root = tmp_path / "t"
+    tree = _run_tree(root, "s961c0101000000", workers=4)
+    sessions = [("s961", True)]
+    real_unlink = br._unlink
+    removed = [0]
+
+    def dying(path):
+        if removed[0] == 2:
+            raise _Crash()
+        removed[0] += 1
+        real_unlink(path)
+
+    monkeypatch.setattr(br, "_unlink", dying)
+    with pytest.raises(_Crash):
+        _reaper(tmp_path, sessions).session_exited(_session("s961"))
+    monkeypatch.setattr(br, "_unlink", real_unlink)
+
+    # Mid-erase: no tree under the basetemp name, a tombstone, no row yet.
+    assert not tree.exists()
+    [grave] = _graves(root)
+    assert not (tmp_path / "daemon" / br.HISTORY_NAME).exists()
+
+    _reaper(tmp_path, sessions).reap_ended()          # the next boot
+
+    assert list(root.iterdir()) == []
+    [row] = _rows(tmp_path)
+    assert row["resumed"] is True
+    assert row["outcome"] == "removed"
+    assert row["path"] == tree.as_posix()
+    assert row["session"] == "s961"
+    assert row["files"] == 2                          # what was left: 4 - 2
+    assert grave.name == f"{br.TOMBSTONE}{row['reap_id']}-{tree.name}"
+
+    _reaper(tmp_path, sessions).reap_ended()          # and the one after
+    assert len(_rows(tmp_path)) == 1
+
+
+def test_a_crash_after_the_row_leaves_an_empty_tombstone_and_no_second_row(tmp_path, monkeypatch):
+    root = tmp_path / "t"
+    _run_tree(root, "s962c0101000000")
+    sessions = [("s962", True)]
+    real_rmdir = br._rmdir
+
+    def dying(path):
+        if Path(path).parent == root:
+            raise _Crash()                            # the tombstone itself
+        real_rmdir(path)
+
+    monkeypatch.setattr(br, "_rmdir", dying)
+    with pytest.raises(_Crash):
+        _reaper(tmp_path, sessions).session_exited(_session("s962"))
+    monkeypatch.setattr(br, "_rmdir", real_rmdir)
+
+    [grave] = _graves(root)
+    assert list(grave.iterdir()) == []
+    [row] = _rows(tmp_path)
+    assert row["outcome"] == "removed"
+
+    _reaper(tmp_path, sessions).reap_ended()
+
+    assert list(root.iterdir()) == []
+    assert _rows(tmp_path) == [row]
+
+
+def test_a_locked_tombstone_gets_a_removed_row_once_it_finally_goes(tmp_path, monkeypatch):
+    root = tmp_path / "t"
+    _run_tree(root, "s963c0101000000")
+    sessions = [("s963", True)]
+    real_unlink = br._unlink
+
+    def refusing(path):
+        if "popen-gw0" in path:
+            raise PermissionError(path)
+        real_unlink(path)
+
+    monkeypatch.setattr(br, "_unlink", refusing)
+    _reaper(tmp_path, sessions).session_exited(_session("s963"))
+    _reaper(tmp_path, sessions).reap_ended()          # still locked: no new row
+    assert [r["outcome"] for r in _rows(tmp_path)] == ["locked"]
+
+    monkeypatch.setattr(br, "_unlink", real_unlink)
+    _reaper(tmp_path, sessions).reap_ended()          # the handle was released
+
+    assert list(root.iterdir()) == []
+    rows = _rows(tmp_path)
+    assert [r["outcome"] for r in rows] == ["locked", "removed"]
+    assert rows[0]["reap_id"] == rows[1]["reap_id"]
+    assert rows[1]["resumed"] is True
+
+
+def test_a_tree_still_being_written_is_left_and_tried_again_later(tmp_path):
+    root = tmp_path / "t"
+    tree = _run_tree(root, "s971c0101000000")           # written just now
+    reaper = br.BasetempReaper(
+        lambda: [("s971", True)], root=root,
+        history=tmp_path / "daemon" / br.HISTORY_NAME,
+        background=False, foreign=lambda: set(), grants=lambda: set(),
+        live_window=600.0,
+    )
+    assert reaper.reap(["s971"]) == []
+    assert tree.is_dir()
+    assert not (tmp_path / "daemon" / br.HISTORY_NAME).exists()
+
+    _aged(tree, 1)                                     # the run has stopped
+    rows = reaper.reap_live()                          # the deferred retry
+
+    assert not tree.exists()
+    assert [(r["session"], Path(r["path"]).name) for r in rows] == [("s971", tree.name)]
+
+
+def test_liveness_is_judged_again_right_before_each_tree(tmp_path):
+    # The pass selects s981's two trees, then the session is resumed while
+    # the first one is being erased: the second must stay.
+    root = tmp_path / "t"
+    first = _run_tree(root, "s981c0101000000")
+    second = _run_tree(root, "s981c0101000001")
+    sessions = [("s981", True)]
+
+    def rest(_seconds):
+        sessions[:] = [("s981", False)]
+
+    reaper = br.BasetempReaper(
+        lambda: list(sessions), root=root,
+        history=tmp_path / "daemon" / br.HISTORY_NAME,
+        background=False, foreign=lambda: set(), grants=lambda: set(),
+        pause=0.1, sleep=rest,
+    )
+    rows = reaper.reap(["s981"])
+
+    assert not first.exists()
+    assert second.is_dir()
+    assert [Path(r["path"]).name for r in rows] == [first.name]
+
+
+def test_a_window_grant_taken_mid_pass_keeps_the_rest(tmp_path):
+    root = tmp_path / "t"
+    first = _aged(_run_tree(root, "s29w4"), 9)
+    second = _aged(_run_tree(root, "s29w5"), 8)
+    _aged(_run_tree(root, "s29w"), 0)
+    grants: set = set()
+    reaper = br.BasetempReaper(
+        lambda: [("s29", False)], root=root,
+        history=tmp_path / "daemon" / br.HISTORY_NAME,
+        background=False, foreign=lambda: set(), grants=lambda: set(grants),
+        pause=0.1, sleep=lambda _s: grants.add("s29"),
+    )
+    rows = reaper.reap_live()
+
+    assert len(rows) == 1
+    assert first.exists() != second.exists()
+
+
+def test_history_rows_are_appended_not_rewritten_after_the_first_write(tmp_path):
+    history = tmp_path / "daemon" / br.HISTORY_NAME
+    root = tmp_path / "t"
+    for n in range(3):
+        _run_tree(root, f"s99{n}c0101000000")
+    reaper = _reaper(tmp_path, [(f"s99{n}", True) for n in range(3)])
+    reaper.reap(["s990"])
+    inode = history.stat().st_ino
+    reaper.reap(["s991", "s992"])
+    assert history.stat().st_ino == inode            # same file, appended to
+    assert [r["session"] for r in _rows(tmp_path)] == ["s990", "s991", "s992"]
