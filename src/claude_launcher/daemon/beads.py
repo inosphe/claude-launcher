@@ -243,6 +243,13 @@ SERVE_LONG_WAIT = 10.0
 #: already accepts for listings (claunch-fa1xk).
 DEPS_TTL = 30.0
 
+#: How long the fleet page may draw a hierarchy it already holds. Reading the
+#: five boards' edges measured 51.2 s on a loaded daemon -- longer than
+#: :data:`DEPS_TTL`, so that cache never survived to the next page load and
+#: every load paid it again (claunch-igq4t, 2026-11-30). The page answers from
+#: the last snapshot and the next one is read behind the answer.
+EDGES_PAGE_TTL = 300.0
+
 #: The unassigned pool the Queues page draws folded (its ``BEADS_Q_CELL_CAP``):
 #: past this many cards a folded view answers the count and not the cards.
 QUEUES_POOL_CAP = 24
@@ -3039,6 +3046,15 @@ class Board:
         #: full-list cache above: the first 48 issues are not the dependency
         #: graph for every later page.
         self._page_deps: Dict[tuple, Tuple[float, List[dict]]] = {}
+        #: The edge set the fleet page was last served, kept for much longer
+        #: than DEPS_TTL because reading one costs more than that TTL: five
+        #: boards measured 51.2 s of edge reads on a loaded daemon
+        #: (claunch-igq4t, 2026-11-30), so a 30 s expiry would mean every
+        #: page load re-read them all. Dropped with everything else when the
+        #: board is invalidated, so a write shows at once.
+        self._edge_snapshot: Dict[str, Tuple[float, List[dict]]] = {}
+        #: Boards whose edge set one background refresh is reading right now.
+        self._edges_reading: set = set()
         #: One issue's family (its ancestors and its subtree), keyed by
         #: ``<root>\n<id>``. Read from that issue's own edges rather than
         #: from a listing, so it does not belong with the edge caches above --
@@ -3894,6 +3910,7 @@ class Board:
             if page[0] != key
         }
         self._deps.pop(key, None)
+        self._edge_snapshot.pop(key, None)
         self._families = {
             read: cached for read, cached in self._families.items()
             if not read.startswith(key + "\n")
@@ -4003,6 +4020,56 @@ class Board:
                 log.debug("beads: background listing of %s failed: %s", root, exc)
             finally:
                 self._refreshing.discard(key)
+
+        task = asyncio.ensure_future(refresh())
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def edges_or_stale(self, root: Path,
+                             rows: Sequence[dict]) -> List[dict]:
+        """Edges the fleet page can draw now, with the next set read behind.
+
+        :meth:`edges` costs seconds per board (51.2 s for the fleet's five on
+        a loaded daemon) and its own cache expires after :data:`DEPS_TTL`,
+        which is shorter than that read -- so every page load paid it again.
+        Here the last snapshot, up to :data:`EDGES_PAGE_TTL` old, answers at
+        once while a fresh one is read in the background for the next load.
+        A board with no snapshot yet waits, once.
+        """
+        key = str(root)
+        hit = self._edge_snapshot.get(key)
+        age = self._clock() - hit[0] if hit is not None else None
+        if hit is not None and age is not None and age < EDGES_PAGE_TTL:
+            # Past DEPS_TTL the set is due for a refresh; before that a page
+            # that polls must not start one on every load.
+            if age >= DEPS_TTL:
+                self.warm_edges(root, rows)
+            return hit[1]
+        out = await self.edges(root, rows)
+        self._edge_snapshot[key] = (self._clock(), out)
+        return out
+
+    def warm_edges(self, root: Path, rows: Sequence[dict]) -> None:
+        """Read ``root``'s edges in the background for the next page load.
+
+        One refresh per board at a time, as :meth:`warm_issues`; the result
+        is the snapshot :meth:`edges_or_stale` answers from. The rows are the
+        ones this page drew, which is what ``edges`` reads its issue ids off.
+        """
+        key = str(root)
+        if key in self._edges_reading:
+            return
+        self._edges_reading.add(key)
+
+        async def refresh() -> None:
+            try:
+                out = await self.edges(root, rows)
+                self._edge_snapshot[key] = (self._clock(), out)
+            except Exception as exc:  # the next load reads it itself
+                log.debug("beads: background edge read of %s failed: %s",
+                          root, exc)
+            finally:
+                self._edges_reading.discard(key)
 
         task = asyncio.ensure_future(refresh())
         self._tasks.add(task)
@@ -5184,7 +5251,18 @@ class Board:
             ]
             started = prof.start()
             try:
-                rows = await self.issues(root)
+                # The listing a poll waits on, or the one this daemon already
+                # holds when it is younger than ``STALE_TTL``
+                # (claunch-igq4t). A board listing is seconds -- 3-6 s on
+                # this fleet's 4,231-issue board, and 97-111 s for the five
+                # boards together while the machine is loaded -- and the
+                # page read every board again on every poll because
+                # ``issues`` expires after two seconds. The queue builder
+                # refreshes these listings every cycle anyway, so the stale
+                # copy is normally a few seconds old: the page answers from
+                # it at once and the next poll finds the refreshed one.
+                # Only a board this daemon has never listed waits.
+                rows = await self.issues_or_stale(root)
             except cli_beads.BeadsError as exc:
                 entry["error"] = str(exc)
                 # The five layers, said apart. `str(exc)` alone leaves the
@@ -5215,7 +5293,10 @@ class Board:
             # -- there is nothing to hang a hierarchy on.
             started = prof.start()
             try:
-                entry["deps"] = await self.edges(root, rows)
+                # The hierarchy is an ornament over a listing that is already
+                # useful: the page draws the last edge set it holds and the
+                # next one is read behind the answer (claunch-igq4t).
+                entry["deps"] = await self.edges_or_stale(root, rows)
             except cli_beads.BeadsError as exc:
                 log.debug("beads: no edge read for %s: %s", root, exc)
                 entry["deps"] = []
