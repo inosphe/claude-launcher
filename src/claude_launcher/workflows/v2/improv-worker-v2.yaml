@@ -11015,8 +11015,9 @@ procedures:
       # plan-waiting`: 0 미결 없음(통과), 1 미결 있음, 그 밖은 판정 불가.
       # require_plan_closure=true면 seconds 없이 기다리고, 판정 불가가 세 번
       # 쌓이면 plan-wait-unclear로 사람에게 간다(keep-waiting은 다시 기다린다).
-      # false면 180초가 상한이고 timeout·판정 불가 모두 정산으로 진행한다 —
-      # 그 결과는 저널의 wait 기록에 남는다.
+      # false면 프리체크 한 번 뒤 5분 경주다. 미결이 없으면(probe exit 0)
+      # 프리체크에서 통과해 질문 없이 정산으로 가고, 미결이 있거나 판정
+      # 불가면 그 경주가 pause/skip/reject를 묻는다(claunch-umf88.2).
       - id: closure-gate
         cond:
           - if: "$data.inputs.require_plan_closure == true"
@@ -11051,11 +11052,21 @@ procedures:
               # (「1분 기다린 후 5분 더 기다릴필요 없이, 그냥 5분 타이머에
               # 통합」). 질문과 계획 패널 probe가 같은 5분 동안 함께 돈다:
               # 미결이 없거나 그사이 해소되면 probe가 먼저 끝나 질문을 닫고
-              # 그대로 통과한다. 미결 0인 회차에 질문이 게시되지 않는 것
-              # (claunch-umf88.2)은 probe의 첫 tick이 에이전트의 질문 보고
-              # (`closure-choice/ask-frame`의 report)보다 먼저일 때만 성립한다
-              # (claunch-kjh99.3). 질문 작업은 진입 즉시 서므로, 에이전트가 첫
-              # tick 전에 brief를 보고하면 질문이 게시됐다가 그 tick에서 닫힌다.
+              # 그대로 통과한다.
+              # 프리체크(claunch-umf88.2): 미결 0(plan clear)인 회차에 5분 경주와
+              # 질문을 세우지 않는다. 경주에 들어가기 전에 게이트 probe를 한 번
+              # 재고, 0(미결 없음)이면 경주를 지나지 않고 다음 노드(정산 확인)로
+              # 간다. 1(미결 있음)과 판정 불가(2 그 밖, 프로브를 띄우지 못함)는
+              # 아래 catch의 기존 5분 경주로 보낸다 — 판정 불가일 때도 질문이
+              # 서야 하므로 ask가 사라지는 갈래는 없다. 종전에는 질문 작업이
+              # 경주 진입 즉시 서서 probe의 첫 tick이 에이전트의 보고
+              # (`closure-choice/ask-frame`의 report)보다 먼저일 때만 게시되지
+              # 않았다(claunch-kjh99.3). 프리체크는 그 측정을 경주 밖으로 옮겨
+              # tick 순서에 기대지 않는다.
+              # 창(10초)의 용도는 갈림 하나다: wait은 exit 1에서 스스로 끝나지
+              # 않으므로, 미결이 남은 채 창이 닫히면 else의 raise로 경주에
+              # 넘긴다. probe는 대기 진입과 같은 wait_tick 안에서 측정되므로
+              # 이 창은 「미결 있음」 갈래의 지연이다.
               # 무응답이면 skip과 같이 정산으로 간다(end-deadline과 같은 모양).
               # require_plan_closure=true 갈래는 그대로다 — 그 입력은 「처음부터
               # 기한 없이 기다린다」는 뜻이고, 이 갈래는 「5분 동안 사람에게
@@ -11074,122 +11085,139 @@ procedures:
               #            회차를 되돌릴 손잡이가 없다. 그래서 되돌리는 대신
               #            `REJECT:` 기록을 남기고 end-new-task로 같은 세션의
               #            새 런이 같은 이슈를 다시 맡게 한다(사용자 결정).
-              id: closure-gate-timed
-              # 한 창(5분) 안에서 두 갈래가 경주한다(`settle: race` — 먼저 끝난
-              # 갈래의 결과가 이 자리의 결과이고 나머지는 취소된다):
-              #   resolved — 계획 패널 probe. 미결이 없으면 ok로 끝나 질문을 닫는다.
-              #   ask      — pause/skip/reject 질문. skip은 ok로 끝나고, pause와
-              #              reject는 raise로 끝나 창 밖의 catch로 간다.
-              # pause·reject의 갈래를 `cases` 안이 아니라 raise → catch로 둔 이유는
-              # pause 때문이다 — pause는 기한이 없어야 하는데, `cases`의 갈래는 그
-              # 질문을 감싼 timeout 창 안에서 돌아 창이 닫히면 함께 끊긴다(실측:
-              # 360초에 pause 대기가 취소되고 정산이 열렸다). 갈래는 창 밖의
-              # catch에 있다.
-              # 기한은 바깥 timeout의 300초 하나다(claunch-kjh99.4). 질문 카드는
-              # 그 마감을 `enclosing_deadline`으로 읽는다. probe 갈래의 wait에는
-              # `seconds`를 적지 않는다 — 적으면 plan 대기 카드가 자기 마감
-              # (`cflow2_web._rail_answers`, claunch-kjh99.1)을 따로 싣고, 두
-              # 값을 같게 맞춰 둬야 하는 두 번째 기한이 생긴다. 창이 닫히면
-              # timeout이 race 전체를 취소하므로 probe 갈래는 그 전까지 서 있다.
-              seq:
-                - try:
-                    - id: closure-choice-deadline
-                      timeout:
-                        seconds: 300
-                        do:
-                          - id: closure-race
-                            par:
-                              settle: race
-                              branches:
-                                resolved:
-                                  id: closure-wait-timed
-                                  wait:
-                                    probe: [claunch, gate, plan-waiting, --notify]
-                                    poll: 30
-                                    undecided_max: 3
-                                    describe: "계획 패널의 미결이 해소되기를 5분 기다린다 — 그동안 pause/skip/reject 질문이 함께 열린다(require_plan_closure=false)"
-                                  on:
-                                    # 판정 불가는 「미결 없음」이 아니다 — 이 갈래가
-                                    # 끝나면 경주가 끝나 질문이 닫히므로, 창이 닫힐
-                                    # 때까지 이 갈래를 세워 두고 질문에 맡긴다. 닫는 것은
-                                    # 바깥 timeout 300 하나라 여기에는 기한(seconds)을 두지
-                                    # 않는다 — 두면 TIMERS 줄(run_timers)에 판정 불가 시각 +
-                                    # 300초 칩이 서서 실제 마감과 다른 타이머가 보인다. until이 늘 거짓이라
-                                    # 이 wait는 경주가 취소할 때까지 선다.
-                                    undecidable:
-                                      id: closure-probe-unclear
-                                      wait: {until: "false"}
-                                ask:
-                                  id: closure-choice
-                                  call: ask-user
-                                  bind: closure_gate
-                                  with:
-                                    # 선택지 이름은 cases의 키가 정한다(frontend가 그 키를
-                                    # ask-user의 choices로 넘긴다).
-                                    # 회차의 정산 자리에서 서는 질문이라 답이 늦어도 잃는
-                                    # 것이 없다 — 알림이 `deferrable`을 선언해 창의 접힌
-                                    # 목록에서 빠진다(종료 질문과 같은 이유, th-3b3470).
-                                    criteria: [deferrable]
-                                    # 이 질문은 5분 기한이 도는 것을 사용자가 알아야 답한다.
-                                    nudge: |
-                                      이 질문은 사람의 답을 기다리고, 5분 안에 답이 없으면
-                                      skip과 같이 정산으로 간다. 질문 brief를 쓴 뒤, 턴을
-                                      끝내기 전에 MCP `flow_nudge(message)`를 **한 번** 부른다.
-                                      메시지는 한두 줄로 무엇을 정해야 하는지와 답하는 명령
-                                      (`claunch cflow2 approve <instance> --option <선택지>`)을
-                                      담는다. 답이 오지 않으면 다시 부르지 않는다.
-                                    topic: |
-                                      이 회차의 작업은 끝났고, 계획 패널에 아직 사용자가 답하지
-                                      않은 항목(미결·closure)이 남아 있다. 정산으로 넘어가기 전에
-                                      무엇을 할지 고른다. 이 질문이 열려 있는 동안 계획 패널에서 그
-                                      항목을 해소하면 질문은 닫히고 정산으로 간다.
+              id: closure-gate-precheck
+              try:
+                - id: closure-gate-precheck-window
+                  timeout:
+                    seconds: 10
+                    do:
+                      - id: closure-gate-precheck-wait
+                        wait:
+                          probe: [claunch, gate, plan-waiting, --notify]
+                          poll: 30
+                          undecided_max: 1
+                          describe: "정산 앞 계획 closure 프리체크 — 첫 측정이 미결 없음이면 5분 경주 없이 정산으로 간다"
+                        on:
+                          undecidable: [{raise: closure-not-clear}]
+                    else: [{raise: closure-not-clear}]
+              catch:
+                closure-not-clear:
+                  id: closure-gate-timed
+                  # 한 창(5분) 안에서 두 갈래가 경주한다(`settle: race` — 먼저 끝난
+                  # 갈래의 결과가 이 자리의 결과이고 나머지는 취소된다):
+                  #   resolved — 계획 패널 probe. 미결이 없으면 ok로 끝나 질문을 닫는다.
+                  #   ask      — pause/skip/reject 질문. skip은 ok로 끝나고, pause와
+                  #              reject는 raise로 끝나 창 밖의 catch로 간다.
+                  # pause·reject의 갈래를 `cases` 안이 아니라 raise → catch로 둔 이유는
+                  # pause 때문이다 — pause는 기한이 없어야 하는데, `cases`의 갈래는 그
+                  # 질문을 감싼 timeout 창 안에서 돌아 창이 닫히면 함께 끊긴다(실측:
+                  # 360초에 pause 대기가 취소되고 정산이 열렸다). 갈래는 창 밖의
+                  # catch에 있다.
+                  # 기한은 바깥 timeout의 300초 하나다(claunch-kjh99.4). 질문 카드는
+                  # 그 마감을 `enclosing_deadline`으로 읽는다. probe 갈래의 wait에는
+                  # `seconds`를 적지 않는다 — 적으면 plan 대기 카드가 자기 마감
+                  # (`cflow2_web._rail_answers`, claunch-kjh99.1)을 따로 싣고, 두
+                  # 값을 같게 맞춰 둬야 하는 두 번째 기한이 생긴다. 창이 닫히면
+                  # timeout이 race 전체를 취소하므로 probe 갈래는 그 전까지 서 있다.
+                  seq:
+                    - try:
+                        - id: closure-choice-deadline
+                          timeout:
+                            seconds: 300
+                            do:
+                              - id: closure-race
+                                par:
+                                  settle: race
+                                  branches:
+                                    resolved:
+                                      id: closure-wait-timed
+                                      wait:
+                                        probe: [claunch, gate, plan-waiting, --notify]
+                                        poll: 30
+                                        undecided_max: 3
+                                        describe: "계획 패널의 미결이 해소되기를 5분 기다린다 — 그동안 pause/skip/reject 질문이 함께 열린다(require_plan_closure=false)"
+                                      on:
+                                        # 판정 불가는 「미결 없음」이 아니다 — 이 갈래가
+                                        # 끝나면 경주가 끝나 질문이 닫히므로, 창이 닫힐
+                                        # 때까지 이 갈래를 세워 두고 질문에 맡긴다. 닫는 것은
+                                        # 바깥 timeout 300 하나라 여기에는 기한(seconds)을 두지
+                                        # 않는다 — 두면 TIMERS 줄(run_timers)에 판정 불가 시각 +
+                                        # 300초 칩이 서서 실제 마감과 다른 타이머가 보인다. until이 늘 거짓이라
+                                        # 이 wait는 경주가 취소할 때까지 선다.
+                                        undecidable:
+                                          id: closure-probe-unclear
+                                          wait: {until: "false"}
+                                    ask:
+                                      id: closure-choice
+                                      call: ask-user
+                                      bind: closure_gate
+                                      with:
+                                        # 선택지 이름은 cases의 키가 정한다(frontend가 그 키를
+                                        # ask-user의 choices로 넘긴다).
+                                        # 회차의 정산 자리에서 서는 질문이라 답이 늦어도 잃는
+                                        # 것이 없다 — 알림이 `deferrable`을 선언해 창의 접힌
+                                        # 목록에서 빠진다(종료 질문과 같은 이유, th-3b3470).
+                                        criteria: [deferrable]
+                                        # 이 질문은 5분 기한이 도는 것을 사용자가 알아야 답한다.
+                                        nudge: |
+                                          이 질문은 사람의 답을 기다리고, 5분 안에 답이 없으면
+                                          skip과 같이 정산으로 간다. 질문 brief를 쓴 뒤, 턴을
+                                          끝내기 전에 MCP `flow_nudge(message)`를 **한 번** 부른다.
+                                          메시지는 한두 줄로 무엇을 정해야 하는지와 답하는 명령
+                                          (`claunch cflow2 approve <instance> --option <선택지>`)을
+                                          담는다. 답이 오지 않으면 다시 부르지 않는다.
+                                        topic: |
+                                          이 회차의 작업은 끝났고, 계획 패널에 아직 사용자가 답하지
+                                          않은 항목(미결·closure)이 남아 있다. 정산으로 넘어가기 전에
+                                          무엇을 할지 고른다. 이 질문이 열려 있는 동안 계획 패널에서 그
+                                          항목을 해소하면 질문은 닫히고 정산으로 간다.
 
-                                      pause:  더 기다린다 — 기한 없이, 계획 패널의 미결이
-                                              해소될 때까지. 이 세션은 그동안 재촉받지 않는다
-                                              (리마인더와 plan 답변 전달이 멈춘다). 에이전트는
-                                              pause가 걸린 것을 통지받지 못하고, 스스로 다음
-                                              경로로 넘어가지 않는다. 해소되면 그때 정산으로 간다.
-                                      skip:   더 기다리지 않고 지금 정산으로 간다. 5분 동안 답이
-                                              없을 때와 같은 결과다.
-                                      reject: 플랜 감사를 통과시키지 않는다 — 실제 테스트 결과가
-                                              의도와 다르거나, 이 회차의 산출물을 정산에 올릴 수
-                                              없을 때다. 이 회차는 정산하지 않고 `REJECT:` 기록을
-                                              남긴 뒤, 같은 세션의 새 런이 같은 이슈를 다시 맡는다.
+                                          pause:  더 기다린다 — 기한 없이, 계획 패널의 미결이
+                                                  해소될 때까지. 이 세션은 그동안 재촉받지 않는다
+                                                  (리마인더와 plan 답변 전달이 멈춘다). 에이전트는
+                                                  pause가 걸린 것을 통지받지 못하고, 스스로 다음
+                                                  경로로 넘어가지 않는다. 해소되면 그때 정산으로 간다.
+                                          skip:   더 기다리지 않고 지금 정산으로 간다. 5분 동안 답이
+                                                  없을 때와 같은 결과다.
+                                          reject: 플랜 감사를 통과시키지 않는다 — 실제 테스트 결과가
+                                                  의도와 다르거나, 이 회차의 산출물을 정산에 올릴 수
+                                                  없을 때다. 이 회차는 정산하지 않고 `REJECT:` 기록을
+                                                  남긴 뒤, 같은 세션의 새 런이 같은 이슈를 다시 맡는다.
 
-                                      reject를 고르면 이유를 반드시 적는다 — 그 이유가 새 런의
-                                      목표가 된다. pause·skip은 이유가 없어도 된다.
-                                  cases:
-                                    pause: [{raise: gate-pause}]
-                                    skip: []
-                                    reject: [{raise: gate-reject}]
-                        else: []
-                  catch:
-                    gate-pause:
-                      id: closure-pause
-                      loop:
-                        while: "true"
-                        max: 20
-                        do:
-                          - id: closure-pause-wait
-                            bind: plan_gate
-                            wait:
-                              probe: [claunch, gate, plan-waiting, --notify]
-                              poll: 30
-                              undecided_max: 3
-                              describe: "사용자가 pause를 골랐다 — 계획 패널의 미결이 해소될 때까지 기다린다(기한 없음)"
-                            on:
-                              # keep-waiting(ok)은 다시 기다리고 proceed(skipped)는 정산으로
-                              # 간다 — closure-watch와 같은 모양(claunch-az237.14.1).
-                              undecidable:
-                                - try: [plan-wait-unclear]
-                                  catch:
-                                    skipped: [{break: closure-pause}]
-                                - {continue: closure-pause}
-                          - {break: closure-pause}
-                    gate-reject:
-                      - closure-reject
-                      - end-new-task
-                      - {return: ok}
+                                          reject를 고르면 이유를 반드시 적는다 — 그 이유가 새 런의
+                                          목표가 된다. pause·skip은 이유가 없어도 된다.
+                                      cases:
+                                        pause: [{raise: gate-pause}]
+                                        skip: []
+                                        reject: [{raise: gate-reject}]
+                            else: []
+                      catch:
+                        gate-pause:
+                          id: closure-pause
+                          loop:
+                            while: "true"
+                            max: 20
+                            do:
+                              - id: closure-pause-wait
+                                bind: plan_gate
+                                wait:
+                                  probe: [claunch, gate, plan-waiting, --notify]
+                                  poll: 30
+                                  undecided_max: 3
+                                  describe: "사용자가 pause를 골랐다 — 계획 패널의 미결이 해소될 때까지 기다린다(기한 없음)"
+                                on:
+                                  # keep-waiting(ok)은 다시 기다리고 proceed(skipped)는 정산으로
+                                  # 간다 — closure-watch와 같은 모양(claunch-az237.14.1).
+                                  undecidable:
+                                    - try: [plan-wait-unclear]
+                                      catch:
+                                        skipped: [{break: closure-pause}]
+                                    - {continue: closure-pause}
+                              - {break: closure-pause}
+                        gate-reject:
+                          - closure-reject
+                          - end-new-task
+                          - {return: ok}
       - id: settle-watch
         loop:
           while: "true"
