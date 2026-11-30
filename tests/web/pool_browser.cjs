@@ -18,7 +18,10 @@
         fields are sent, a request with no change sends nothing, the pending
         change, the worker's refusal reasons and the last change's origin are
         shown from what the worker reported;
-     6. the settings card (also on the Settings page) writes one field per
+     6. a pool number field with focus holds only the pool section: a change in
+        another section is drawn meanwhile, and leaving the field draws the held
+        section at once (claunch-i5bqz.16);
+     7. the settings card (also on the Settings page) writes one field per
         change and Reset sends null. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -62,6 +65,7 @@ const registry = {
     defaults: { enabled: true, heartbeat: 15, lease_timeout: 60, worker_timeout: 60 },
     limits: { heartbeat: [1, 3600], lease_timeout: [1, 86400], worker_timeout: [1, 86400] } },
 };
+const windowState = { holders: [] };
 const calls = [];
 const worker = (id) => registry.workers.find((w) => w.worker_id === id);
 
@@ -89,7 +93,7 @@ const server = http.createServer((req, res) => {
         || p === "/api/window/history") return send({}, 404);
     if (p === "/api/daemon") return send({ version: "fixture", boot_id: "pool" });
     if (p === "/api/sessions") return send({ sessions: [] });
-    if (p === "/api/window") return send({ holders: [], queue: [], caps: { targeted: 2, sweep: 1 }, cores: 8 });
+    if (p === "/api/window") return send({ holders: windowState.holders, queue: [], caps: { targeted: 2, sweep: 1 }, cores: 8 });
     if (p === "/api/window/borrows") return send({ runs: [] });
     if (p === "/api/pool/workers") return send({ workers: registry.workers, settings: { enabled: true } });
     if (p === "/api/pool/leases") return send({ jobs: [], leases: registry.leases });
@@ -239,15 +243,24 @@ const server = http.createServer((req, res) => {
     assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id),
       "pool-setting-heartbeat", "the settings field being typed in keeps focus across the redraw");
     assert.deepEqual(calls.filter((c) => c[0] === "setting"), [], "a poll while typing saves nothing");
-    // What the registry says meanwhile waits for the field to be left.
+    // What the pool registry says meanwhile waits for the field to be left;
+    // the rest of the page keeps drawing.
     worker("w-a2").name = "mac-renamed";
+    assert.ok(!(await page.locator("#window-view").innerText()).includes("kept-focus-grant"), "no grant is held yet");
+    windowState.holders = [{ grant_id: "g-1", cls: "targeted", label: "kept-focus-grant", started: NOW / 1000 }];
     await refresh();
     assert.ok(!(await page.locator(".window-pool").innerText()).includes("mac-renamed"),
-      "a poll while a pool number field has focus draws nothing new");
+      "a poll while a pool number field has focus leaves the pool section as it is");
+    assert.equal(await page.inputValue("#pool-setting-heartbeat"), "30", "the typed value is kept");
+    assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id),
+      "pool-setting-heartbeat", "the focus stays in the field");
+    assert.ok((await page.locator("#window-view").innerText()).includes("kept-focus-grant"),
+      "a change in another section is drawn while the pool field keeps focus");
+    assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id),
+      "pool-setting-heartbeat", "that draw did not move the focus");
     await page.press("#pool-setting-heartbeat", "Tab");
-    await refresh();
-    assert.ok((await page.locator(".window-pool").innerText()).includes("mac-renamed"),
-      "the next poll after the field is left draws what arrived");
+    // No poll in between: leaving the field draws the held section.
+    await page.waitForFunction(() => document.querySelector(".window-pool").innerText.includes("mac-renamed"));
     await page.waitForFunction(() => document.querySelector("#pool-setting-heartbeat").value === "30");
     await page.locator("#pool-setting-enabled").uncheck();
     await page.waitForFunction(() => !document.querySelector("#pool-setting-enabled").checked);

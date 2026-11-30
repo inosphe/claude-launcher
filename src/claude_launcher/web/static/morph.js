@@ -282,6 +282,12 @@ function installMorph(g) {
   // costs more than drawing it again (a diagram that moves with any input).
   function always(n) { return n.nodeType === 1 && n.getAttribute("data-morph") === "replace"; }
   const REPLACE = {};   // the signature of an `always` component: equal to nothing
+  // A component marked data-morph="keep" stands in for a live one that must
+  // not be touched this draw -- a focused field inside it would go with it.
+  // It needs a data-key; the live component with that key stays as it is
+  // (listeners, focus, caret, typed text) and the fresh copy is dropped. With
+  // no live match it is placed like any other.
+  function keeps(n) { return n.nodeType === 1 && n.getAttribute("data-morph") === "keep"; }
 
   // Offsets of every scrolled element under `root`, by child-index path.
   // An SVG subtree is not walked: nothing inside one scrolls, and reading
@@ -331,7 +337,7 @@ function installMorph(g) {
 
   function plan(live, fresh) {
     const want = Array.from(fresh.childNodes);
-    const sigs = want.map((n) => (recursive(n) ? null : always(n) ? REPLACE : sigFor(n)));
+    const sigs = want.map((n) => (recursive(n) ? null : always(n) ? REPLACE : keeps(n) ? null : sigFor(n)));
     const wantedKeys = new Set();
     for (const n of want) { const k = keyOf(n); if (k !== null) wantedKeys.add(k); }
     // Live components that cannot be matched go first, so nothing after them
@@ -361,7 +367,9 @@ function installMorph(g) {
       if (!match) return { n, sig: sigs[i], match: null };
       if (match.nodeName !== n.nodeName) return { n, sig: sigs[i], match: null, stale: match };
       const step = { n, sig: sigs[i], match };
-      if (sigs[i] === null && recursive(match)) {
+      if (keeps(n) && k !== null && sigOf.has(match)) {
+        step.keep = true;
+      } else if (sigs[i] === null && recursive(match)) {
         // A container whose builder declared a signature, and the live one
         // was last reconciled to the same: its children are what that
         // signature drew, so nothing inside is planned (claunch-t3v77.6).
@@ -407,7 +415,7 @@ function installMorph(g) {
         else listSig.set(match, s.list);
         continue;
       }
-      if (!s.replace) continue;   // the same component: untouched
+      if (s.keep || !s.replace) continue;   // the same component: untouched
       replace(live, match, n, s.saved);
       if (sig === null) adopt(n);
       else sigOf.set(n, sig);

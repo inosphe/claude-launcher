@@ -19,6 +19,8 @@
         size) neither forces a replacement nor is undone;
      7. a replaced component keeps its inner scroll offsets, and one marked
         data-morph="replace" is drawn again on every commit;
+     7c. a keyed component marked data-morph="keep" is left as the live one
+        is for that draw (claunch-i5bqz.16);
      8. the build closures reachable from the page are at most one per
         component, however many polls ran (claunch-1aayg.1.1.1);
      9. a component with a declared signature (`Morph.sign`) is compared
@@ -249,6 +251,36 @@ assert.equal(live.childNodes[3].scrollTop, 120, "a replaced component takes the 
   assert.equal(v.childNodes[0], head, "the neighbour is kept");
   assert.notEqual(v.childNodes[1], ring, "the replace component is drawn again");
   assert.deepEqual(mut, { removed: 1, inserted: 1 }, "only the replace component moved");
+}
+
+// 7c. a keyed component marked data-morph="keep" stands for the live one
+//     (claunch-i5bqz.16): that one is left as it is, whatever the fresh copy
+//     says, and its neighbours reconcile as before. The next draw without the
+//     mark replaces it. Nothing changes for a component that is not marked.
+{
+  const v = new E("div", doc);
+  doc.root.appendChild(v);
+  const draw = (label, keep) => Morph.render(v, (s) => {
+    s.appendChild(h("h3", null, label));
+    const pool = h("section", keep ? { "data-key": "pool", "data-morph": "keep" } : { "data-key": "pool" }, h("p", null, label));
+    s.appendChild(pool);
+  });
+  draw("one", false);
+  const [head, pool] = v.childNodes;
+  zero();
+  draw("two", true);
+  assert.notEqual(v.childNodes[0], head, "the neighbour that changed is replaced");
+  assert.equal(v.childNodes[1], pool, "the kept component is the same node");
+  assert.equal(pool.childNodes[0].childNodes[0].nodeValue, "one", "and still shows what it showed");
+  assert.deepEqual(mut, { removed: 1, inserted: 1 }, "only the neighbour moved");
+  draw("two", false);
+  assert.notEqual(v.childNodes[1], pool, "the next draw without the mark replaces it");
+  assert.equal(v.childNodes[1].childNodes[0].childNodes[0].nodeValue, "two");
+  // With no live match the marked component is placed like any other.
+  const w = new E("div", doc);
+  doc.root.appendChild(w);
+  Morph.render(w, (s) => s.appendChild(h("section", { "data-key": "pool", "data-morph": "keep" }, "new")));
+  assert.equal(w.childNodes.length, 1, "a kept component with nothing to keep is placed");
 }
 
 // 9. a declared signature (claunch-t3v77.3): the reconcile compares the
