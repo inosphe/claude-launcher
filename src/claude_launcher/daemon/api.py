@@ -130,7 +130,7 @@ from . import broadcast_gate
 from . import flow_nudge
 from . import spawn_gate
 from . import reposync_agent, reposync_pause
-from . import host_code, profiling, restart_gate
+from . import host_code, list_profile, profiling, restart_gate
 from . import restart_notice
 from .harness import PI_HARNESS, HarnessError, SessionDef, carries_opening, check_kind
 from . import score_goal
@@ -14839,6 +14839,12 @@ async def _sessions_list(request: web.Request) -> web.Response:
         except Exception:  # noqa: BLE001 - an unknown mesh lists nobody
             mesh_members = set()
 
+    # Section timings for this request, when the operator turned them on
+    # (CLAUNCH_LIST_PROFILE, daemon/list_profile.py). Off, every call below is
+    # a no-op; on, one line at ``log.info`` divides this request's wall clock
+    # between the stages, which is the measurement claunch-igq4t kept missing.
+    prof = list_profile.profiler()
+
     def in_state(s) -> bool:
         # Paused is a partition of the exited records, as the rail draws it:
         # ``killed`` is the exited ones that were not paused, so a record is
@@ -14875,10 +14881,13 @@ async def _sessions_list(request: web.Request) -> web.Response:
         if not session_listing.name_matches(s.sdef.name, listing.q):
             continue
         pool.append(s)
+    started = prof.start()
     listed = await asyncio.to_thread(lambda: session_listing.plan(
         every={s.sdef.name: s for s in every}, pool=pool, in_state=in_state,
         in_project=in_project, category=session_mod.session_category,
         query=listing, work_cwd=_listing_work_cwd))
+    prof.add("plan", prof.stop(started))
+    prof.count("pool", len(pool))
     sessions = listed.page
     paging = {"total": listed.total, "counts": listed.counts}
     if listing.limit is not None:
@@ -14952,15 +14961,22 @@ async def _sessions_list(request: web.Request) -> web.Response:
             # within it is finished in the background and shown as partial. The
             # background work is handed over after the loop (``release``), so it
             # does not compete with the loop for the GIL.
+            budget_started = prof.start()
             usage_budget = tokenusage.budget()
+            prof.add("budget", prof.stop(budget_started))
+            started = prof.start()
             try:
                 rows = _collect(usage_budget)
             finally:
+                release_started = prof.start()
                 usage_budget.release()
+                prof.add("budget.release", prof.stop(release_started))
+            prof.add("collect.rows", prof.stop(started))
             # The status-check answers for every row, read here rather than on
             # the loop: the file read and the cleaning of every session's reports
             # held the GIL on the thread that pumps every terminal
             # (claunch-2t37a).
+            started = prof.start()
             try:
                 # Ended rows drop their checks (EXITED_ROW_AGGREGATES), so they
                 # are not asked for: this read opens each session's report files,
@@ -14970,6 +14986,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
                      if info.get("status") != "exited"])
             except status_checks.StatusCheckError:
                 checks = {}
+            prof.add("checks", prof.stop(started))
             return rows, checks
 
         def _collect(usage_budget) -> list:
@@ -14977,23 +14994,33 @@ async def _sessions_list(request: web.Request) -> web.Response:
             # One look at the metering files for the whole list, however many
             # rows read it (claunch-vyw9s), and one read of its age bound
             # (claunch-2t37a).
+            started = prof.start()
             meter = metering.snapshot()
+            prof.add("meter.snapshot", prof.stop(started))
             # And one listing of the live files: whether a call is in flight now.
+            started = prof.start()
             meter_live = metering.live_index()
+            prof.add("meter.live", prof.stop(started))
             # Which sessions share a shim right now, once for every row.
+            started = prof.start()
             meter_groups = metering.live_groups(meter_live)
+            prof.add("meter.groups", prof.stop(started))
             # What the daemon's restart commands left running for each session
             # (claunch-ihwel): the tracker's memory, kept current by its own
             # clock, so a list poll reads no process table.
+            procs_started = prof.start()
             try:
                 running = session_procs.tracker().summary()
             except Exception:
                 running = {}
+            prof.add("procs", prof.stop(procs_started))
+            started = prof.start()
             try:
                 meter_age = metering.summary_max_age()
             except store.StoreError:
                 # Each row reads it for itself, as before, and answers as before.
                 meter_age = None
+            prof.add("meter.age", prof.stop(started))
             for s in sessions:
                 # An archived record carries none of the per-row reads below
                 # (context, tool calls, ``tps``, ``token_usage``): the list holds
@@ -15008,6 +15035,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 # files they came from are unchanged (claunch-0gysk). Only
                 # ``tps`` is read here, off the shared snapshot.
                 kept = s.exited and not archived
+                started = prof.start()
                 if archived:
                     info = s.info()
                 elif kept:
@@ -15038,17 +15066,26 @@ async def _sessions_list(request: web.Request) -> web.Response:
                     # worktree it moved into rather than the main checkout
                     # (claunch-4zc51.1.2).
                     work_checkout.attach(info, s.sdef)
+                # One section per row kind, so a build of 4,800 archived rows
+                # and a build of 44 live ones do not read as the same number.
+                prof.add("row.archived" if archived else
+                         "row.exited" if kept else "row.live",
+                         prof.stop(started))
                 # The cached briefing's one-liner, when it exists — rides the list
                 # the UI already polls so a row can show it without an open card or
                 # an LLM call, and so a browser refresh repaints it from the
                 # daemon's session state instead of regenerating.
+                started = prof.start()
                 d = briefing.digest(info.get("name") or "")
                 if d:
                     info["briefing"] = d
+                prof.add("digest", prof.stop(started))
                 # Same scoped PR records as the detail panel, read locally and
                 # cached; a list poll never starts a GitHub request.
                 if not kept:
+                    started = prof.start()
                     info["prs"] = session_prs.for_session(_session_cwd(s), info["name"])
+                    prof.add("prs.archived" if archived else "prs", prof.stop(started))
                 # The card's commit chips: the newest stamped commits, whether
                 # master or a remote has each, and which recorded PR carries it.
                 # One walk per repository, kept until its refs move
@@ -15120,6 +15157,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
                     for key in EXITED_ROW_AGGREGATES:
                         info.pop(key, None)
                 out.append(info)
+                prof.count("rows")
             # The one-lines each session showed before its current one, in this
             # same worker (one SQLite read for the whole list, not one per row):
             # the rail's search box must keep finding a session by the words it
@@ -15181,11 +15219,14 @@ async def _sessions_list(request: web.Request) -> web.Response:
         # The directories each row's branch is read in: ``_session_cwd`` is a
         # realpath and ``_branch_dir`` an isdir, and on the loop the two were
         # 19 s of the 2026-11-17 stalls (claunch-6oxg6). Here, in this worker.
+        started = prof.start()
         branch_dirs = [
             _branch_dir("" if info.get("work_cwd_error") else
                         info.get(work_checkout.FIELD) or _session_cwd(s))
             for s, info in zip(sessions, attached)
         ]
+        prof.add("branch_dirs", prof.stop(started))
+        started = prof.start()
         for s, info, branch_dir in zip(sessions, attached, branch_dirs):
             # Which git branch the session's checkout is on -- one fact that
             # tells two sessions in the same worktree apart without opening
@@ -15194,6 +15235,13 @@ async def _sessions_list(request: web.Request) -> web.Response:
             # including from the precompute builder, whose answers would
             # otherwise leave every branch empty: the builder serves the
             # rail's polls, so the request path never runs to fill the cache.
+            # Counted before the call so the line says how many of these rows
+            # paid the 30 s TTL's miss (qf1's split, claunch-igq4t).
+            if prof.enabled:
+                hit = _branch_cache.get(branch_dir)
+                prof.count("branch.hit" if (hit is not None and
+                                            time.monotonic() - hit[1] < _BRANCH_TTL)
+                           else "branch.miss")
             info["branch"] = _branch_of(branch_dir, checked=True, loop=branch_loop)
             # The provider this session's process is launched against: a
             # borrowed profile's provider wins (that is the auth the launch
@@ -15209,6 +15257,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
             # snapshot is what lets the rail draw it off the poll it already
             # makes, with no second request and no state of its own to keep.
             info["observe_pin"] = bool(getattr(s.sdef, "observe_pin", False))
+        prof.add("branch.rows", prof.stop(started))
         # A config file that cannot be read must not cost the caller the
         # session list: this poll is the rail's lifeline (it carries every
         # row, and the client rebuilds the whole list off it), while the llm
@@ -15302,6 +15351,7 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 "texts": texts,
             }
 
+        started = prof.start()
         try:
             text, rail_rows = encode()
         except RuntimeError:
@@ -15311,6 +15361,13 @@ async def _sessions_list(request: web.Request) -> web.Response:
             # the writer is not running: one slow poll, not a 500
             # (test_sessions_list_offloop pins the thread it lands on).
             return None, None, need_storage, encode
+        finally:
+            prof.add("encode", prof.stop(started))
+            line = list_profile.log_line(
+                "sessions-list", prof,
+                f"state={list_state} view={'rail' if rail_view else 'full'}")
+            if line:
+                log.info(line)
         return text, rail_rows, need_storage, None
 
     if prebuild:
