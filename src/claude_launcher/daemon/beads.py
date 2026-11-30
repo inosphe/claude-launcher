@@ -3552,7 +3552,9 @@ class Board:
         # (already off the loop) answer it, and the lock is never taken
         # (claunch-zsw76). The write itself stays under the lock, where the
         # stamp is taken again -- a policy changed between the two reads is
-        # still caught.
+        # still caught, and so is the write of the caller that held the lock
+        # before this one: handing the pre-lock stamp in made each of eight
+        # concurrent callers write (the first write moves the stamp).
         now = await asyncio.to_thread(stamp)
         if self._policy_seen.get(key) == now:
             return
@@ -3560,7 +3562,7 @@ class Board:
         await asyncio.to_thread(lock.acquire)
         try:
             await self._ensure_policy_locked(
-                beads_dir, root, key, target, stamp, backend, now=now)
+                beads_dir, root, key, target, stamp, backend)
         finally:
             lock.release()
 
