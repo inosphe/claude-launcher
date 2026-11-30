@@ -115,16 +115,17 @@ async function main() {
     { sessions: [{ name: "e1" }, { name: "e2" }], next_cursor: "c1" },
     { sessions: [{ name: "e3" }], next_cursor: null },
   ]);
+  const size = Number(src.match(/const ENDED_PAGE_SIZE = (\d+);/)[1]);
   const first = await reader.run();
   check("first page asks state=ended with the page size",
-        calls[0], "/api/sessions?view=rail&state=ended&limit=100");
+        calls[0], `/api/sessions?view=rail&state=ended&limit=${size}`);
   check("first page is what the daemon answered",
         first.map((s) => s.name), ["e1", "e2"]);
   check("the cursor is kept", reader.cursor(), "c1");
 
   const second = await reader.run();
   check("the walk carries the cursor",
-        calls[1], "/api/sessions?view=rail&state=ended&limit=100&cursor=c1");
+        calls[1], `/api/sessions?view=rail&state=ended&limit=${size}&cursor=c1`);
   check("the last page clears the cursor", reader.cursor(), null);
 
   /* ---- the restart throttle ------------------------------------------- */
@@ -137,7 +138,7 @@ async function main() {
   check("the walk restarts after ENDED_REFRESH_MS",
         calls.length, 3);
   check("the restarted walk starts from the first page",
-        calls[2], "/api/sessions?view=rail&state=ended&limit=100");
+        calls[2], `/api/sessions?view=rail&state=ended&limit=${size}`);
 
   /* ---- an answer that is not a page ----------------------------------- */
   const reader3 = makeReader(["bad", "error"]);

@@ -7263,7 +7263,10 @@ function syncRailDensity() {
    `state=ended` is the daemon's own word for "exited and not archived", added
    beside the old state words without changing them (claunch-4kysk's contract
    is additions only). */
-const ENDED_PAGE_SIZE = 100;
+// 200 rows keeps a walk of this machine's ~2,850 ended rows at fifteen
+// pages: shared_reads keeps 32 answers (one per path+query, KEEP there), and
+// the live poll's own answer has to keep its place among them.
+const ENDED_PAGE_SIZE = 200;
 const ENDED_REFRESH_MS = 60 * 1000;
 let endedCursor = null;
 let endedRestartAt = 0;
