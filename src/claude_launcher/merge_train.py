@@ -738,7 +738,9 @@ def run_train(store: Store, tid: str, scratch: str, *,
               tool_runner: Callable[..., Any] = subprocess.run,
               acquire: Optional[Callable[..., Any]] = None,
               ensure: Callable[..., bool] = ensure_commit,
-              timeout: float = TOOL_TIMEOUT) -> Dict[str, Any]:
+              timeout: float = TOOL_TIMEOUT,
+              window_wait: Optional[float] = None,
+              workers: int = WORKERS) -> Dict[str, Any]:
     """Measure one train: take one targeted window grant for the principal
     :data:`PRINCIPAL`, run the tool once under it, write the receipt, record
     the verdicts. Returns the receipt."""
@@ -755,6 +757,7 @@ def run_train(store: Store, tid: str, scratch: str, *,
     missing = [m["tip"] for m in train["members"]
                if not ensure(train["checkout"], m["tip"], m.get("branch") or "")]
     grant = None
+    tool_started: Optional[float] = None
     if missing:
         result = {"exit": 2, "output": "merge-train: cannot resolve " + " ".join(missing)}
     else:
@@ -763,7 +766,8 @@ def run_train(store: Store, tid: str, scratch: str, *,
         try:
             grant = (acquire or test_window.acquire)(
                 test_window.TARGETED, label=f"merge-train {tid}", session=None,
-                wait=timeout, priority=PRIORITY, workers=WORKERS)
+                wait=timeout if window_wait is None else window_wait,
+                priority=PRIORITY, workers=max(1, int(workers)))
         except test_window.WindowUnavailable as exc:
             result = {"exit": 2, "output": f"merge-train: no window grant: {exc}"}
         else:
@@ -775,11 +779,25 @@ def run_train(store: Store, tid: str, scratch: str, *,
             argv = train_argv(command, train["base"], [m["tip"] for m in train["members"]],
                               scratch=str(Path(scratch) / f"train-{tid}"))
             receipt["argv"] = argv
+            tool_started = time.time()
             try:
                 result = run_tool(argv, cwd=train["checkout"], env=env, timeout=timeout,
                                   runner=tool_runner)
             finally:
                 grant.release()
+    # claunch-cg39l (s7431 review): three intervals, each named for what it
+    # measures. ``wait_seconds`` is the dwell between the train's creation and
+    # the tool's start -- the window queue plus anything else -- and
+    # ``tool_seconds`` is the measurement itself, which is the value a stuck
+    # train is judged on. ``duration_seconds`` is their sum, from the train's
+    # creation to the receipt.
+    created = float(train.get("created") or started)
+    finished = time.time()
+    receipt["tool_ran"] = tool_started is not None
+    receipt["wait_seconds"] = round((tool_started or finished) - created, 3)
+    receipt["tool_seconds"] = (round(finished - tool_started, 3)
+                               if tool_started is not None else None)
+    receipt["duration_seconds"] = round(finished - created, 3)
     receipt.update(exit=result["exit"], lines=parse_lines(result["output"]),
                    output_tail=result["output"][-4000:], finished=time.time())
     path = receipt_path(scratch, tid)

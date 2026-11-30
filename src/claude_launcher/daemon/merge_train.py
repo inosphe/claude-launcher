@@ -37,6 +37,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import sys
 from pathlib import Path
@@ -50,14 +51,45 @@ log = logging.getLogger("claunch.daemon.merge_train")
 LEADER_WORKFLOW = "improv-leader-v2"
 
 
+def _positive(value: Any, fallback: float) -> float:
+    """``value`` as a positive finite float, or ``fallback``.
+
+    ``float("inf")`` and ``float("nan")`` both parse, and neither is a bound a
+    runner can honour -- ``inf`` never cuts and ``nan`` makes every comparison
+    false. Both answer the fallback (s7431 review)."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(number) or number <= 0:
+        return fallback
+    return number
+
+
 def config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     cfg = cfg_store.daemon_config() if cfg is None else cfg
     try:
         length = max(1, int(cfg.get("merge_train_length", merge_train.DEFAULT_LENGTH)))
     except (TypeError, ValueError):
         length = merge_train.DEFAULT_LENGTH
+    # claunch-cg39l: a checkout whose measurement takes longer than the tool's
+    # default hour is stopped with exit 2, and the clock starts the same train
+    # again -- which starves every other repository behind the one train at a
+    # time rule. Both bounds the runner applies are settings so an operator can
+    # raise them without a code change; the defaults are the old constants.
+    timeout = _positive(cfg.get("merge_train_timeout"), merge_train.TOOL_TIMEOUT)
+    # The window queue is not the measurement: raising the tool's bound must
+    # not also make a stuck train sit twice as long waiting for a grant
+    # (s7431 review). Its default is the tool's own constant -- what both
+    # bounds were until now -- so an install that sets nothing is unchanged.
+    window_wait = _positive(cfg.get("merge_train_window_wait"), merge_train.TOOL_TIMEOUT)
+    try:
+        workers = max(1, int(cfg.get("merge_train_workers", merge_train.WORKERS)))
+    except (TypeError, ValueError):
+        workers = merge_train.WORKERS
     return {"enabled": bool(cfg.get("merge_train_shadow", True)), "length": length,
-            "target": str(cfg.get("merge_train_target") or "master")}
+            "target": str(cfg.get("merge_train_target") or "master"),
+            "timeout": timeout, "window_wait": window_wait, "workers": workers}
 
 
 def collect_requests(manager, mesh=None, *, runs_of=None, common_of=None
@@ -97,16 +129,30 @@ def collect_requests(manager, mesh=None, *, runs_of=None, common_of=None
     return out
 
 
-def runner_argv(database, train_id: str, scratch, python: Optional[str] = None) -> List[str]:
+def runner_argv(database, train_id: str, scratch, python: Optional[str] = None, *,
+                timeout: Optional[float] = None,
+                workers: Optional[int] = None,
+                window_wait: Optional[float] = None) -> List[str]:
     """The runner runs under the daemon's own interpreter: it is this
     package's code, not the measured checkout's (the tool itself runs in the
-    checkout through ``uv run``, with ``PYTHON_GIL`` dropped)."""
+    checkout through ``uv run``, with ``PYTHON_GIL`` dropped).
+
+    ``timeout`` and ``workers`` come from the daemon's settings
+    (:func:`config`); omitted, the runner keeps the tool's own defaults.
+    """
     root = str(Path(merge_train.__file__).resolve().parent.parent)
     bootstrap = ("import sys; sys.path.insert(0, {root!r}); "
                  "from claude_launcher.merge_train_cli import main; "
                  "raise SystemExit(main())").format(root=root)
-    return [python or sys.executable, "-c", bootstrap, "run-one", "--database", str(database),
+    argv = [python or sys.executable, "-c", bootstrap, "run-one", "--database", str(database),
             "--train", train_id, "--scratch", str(scratch)]
+    if timeout is not None:
+        argv += ["--timeout", str(float(timeout))]
+    if workers is not None:
+        argv += ["--workers", str(int(workers))]
+    if window_wait is not None:
+        argv += ["--window-wait", str(float(window_wait))]
+    return argv
 
 
 def scratch_dir() -> Path:
@@ -197,7 +243,7 @@ class Clock:
         await pools.background(self.step, store, settings, scratch)
         nxt = await pools.background(self.pick, store, settings)
         if nxt is not None:
-            await self.launch(store, nxt, scratch)
+            await self.launch(store, nxt, scratch, settings)
 
     def step(self, store, settings, scratch):
         """Everything of a tick before a launch, on a worker thread."""
@@ -273,10 +319,14 @@ class Clock:
                 return store.begin(repo["repo"], repo["base"], members)
         return None
 
-    async def launch(self, store, train, scratch):
+    async def launch(self, store, train, scratch, settings=None):
         scratch = Path(scratch)
         await pools.background(scratch.mkdir, parents=True, exist_ok=True)
-        argv = runner_argv(store.database, train["id"], scratch)
+        settings = settings or {}
+        argv = runner_argv(store.database, train["id"], scratch,
+                           timeout=settings.get("timeout"),
+                           workers=settings.get("workers"),
+                           window_wait=settings.get("window_wait"))
         env = merge_train.tool_env()
         logfile = scratch / f"merge-train-{train['id']}.log"
         try:
