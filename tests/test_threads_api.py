@@ -454,11 +454,14 @@ def test_index_and_history_take_since(tmp_path):
         ix = await req("GET", "/api/threads/index")
         mark = ix["stamp"]
         assert await req("GET", f"/api/threads/index?since={mark}") == {"unchanged": True, "stamp": mark}
-        assert await req("GET", f"/api/threads/history?page=1&since={mark}") == {"unchanged": True, "stamp": mark}
+        # the index's stamp also covers its gate state (claunch-6vnkx), so the
+        # feed keeps a stamp of its own
+        hmark = (await req("GET", "/api/threads/history?page=1"))["stamp"]
+        assert await req("GET", f"/api/threads/history?page=1&since={hmark}") == {"unchanged": True, "stamp": hmark}
         await req("POST", f"/api/threads/{tid}/messages", {"text": "again"})
         fresh = await req("GET", f"/api/threads/index?since={mark}")
         assert fresh["stamp"] != mark and fresh["threads"][0]["excerpt"] == "again"
-        assert (await req("GET", f"/api/threads/history?since={mark}"))["threads"]
+        assert (await req("GET", f"/api/threads/history?since={hmark}"))["threads"]
     run(tmp_path, scenario)
 
 
@@ -2208,6 +2211,103 @@ def test_a_poll_reuses_the_run_state_it_read_before(tmp_path, monkeypatch):
         assert len(calls) == after_first                     # the second did not
         assert first == second
         assert {t["id"]: t for t in first["threads"]}[tid]["open_asks"] == 1
+    run(tmp_path, scenario)
+
+
+def _judged(monkeypatch):
+    """Count the calls to the gate judgement (``states_of``), without changing
+    what it answers."""
+    calls = []
+    real = thread_gates.states_of
+
+    def counted(gates):
+        calls.append(len(gates))
+        return real(gates)
+
+    monkeypatch.setattr(thread_gates, "states_of", counted)
+    return calls
+
+
+def test_an_unchanged_index_poll_does_not_judge_the_gates(tmp_path, monkeypatch):
+    """claunch-6vnkx: the pane's poll judged every open gate ask against its
+    run (3.4-6.0 s cold) before ``since`` was compared. A poll whose stamp
+    still holds is answered without that judgement, by the index and by the
+    session's list alike."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+
+        calls = _judged(monkeypatch)
+        ix = await req("GET", "/api/threads/index?session=s1")
+        assert len(calls) == 1 and ix["stamp"]
+        same = await req("GET", f"/api/threads/index?session=s1&since={ix['stamp']}")
+        assert same == {"unchanged": True, "stamp": ix["stamp"]}
+        assert len(calls) == 1                               # answered before the gate read
+        # the session's list answers the same judgement from what it kept
+        listed = await req("GET", "/api/threads?session=s1")
+        again = await req("GET", f"/api/threads?session=s1&since={listed['rev']}")
+        assert again["unchanged"] is True and len(calls) == 1
+    run(tmp_path, scenario)
+
+
+def test_a_gate_settled_in_the_run_moves_the_index_stamp(tmp_path):
+    """claunch-6vnkx: the store's stamp aggregates the threads table, and a
+    gate answered in the run panel writes no thread -- so the old stamp held
+    and a poll with it was told "unchanged" while the 「답변 대기」 count was
+    one too high. The index's stamp covers the gate state too: the next poll
+    with the old stamp gets the whole answer, without the settled ask."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        for query in ("session=s1", ""):
+            ix = await req("GET", f"/api/threads/index?{query}")
+            assert {t["id"]: t for t in ix["threads"]}[tid]["open_asks"] == 1
+        old = ix["stamp"]
+        assert (await req("GET", f"/api/threads/index?since={old}"))["unchanged"] is True
+
+        cflow_runtime.select(choice["instance"], "a", caller=cflow_runtime.CALLER_USER,
+                             cwd=str(tmp_path), scope="s1")
+        moved = await req("GET", f"/api/threads/index?since={old}")
+        assert "unchanged" not in moved and moved["stamp"] != old
+        assert {t["id"]: t for t in moved["threads"]}[tid]["open_asks"] == 0
+        assert (await req("GET", f"/api/threads/index?since={moved['stamp']}"))["unchanged"] is True
+    run(tmp_path, scenario)
+
+
+def test_an_index_answer_with_an_unreadable_run_is_not_promised_unchanged(tmp_path, monkeypatch):
+    """claunch-6vnkx: an ``unknown`` gate (a run read that raised) keeps its
+    ask counted and is retried on the next poll; a stamp that let that poll
+    short-circuit would keep the failed read until something else moved."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        cflow_runtime.select(choice["instance"], "a", caller=cflow_runtime.CALLER_USER,
+                             cwd=str(tmp_path), scope="s1")
+        thread_gates.clear_run_state_cache()
+        real = thread_gates.cflow_runtime.status
+
+        def boom(*a, **kw):
+            raise RuntimeError("run state is being written")
+
+        monkeypatch.setattr(thread_gates.cflow_runtime, "status", boom)
+        failed = await req("GET", "/api/threads/index?session=s1")
+        assert {t["id"]: t for t in failed["threads"]}[tid]["open_asks"] == 1
+        monkeypatch.setattr(thread_gates.cflow_runtime, "status", real)
+        read = await req("GET", f"/api/threads/index?session=s1&since={failed['stamp']}")
+        assert "unchanged" not in read
+        assert {t["id"]: t for t in read["threads"]}[tid]["open_asks"] == 0
     run(tmp_path, scenario)
 
 

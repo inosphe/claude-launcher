@@ -173,6 +173,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import threading
 import time
 from collections import deque
 from pathlib import Path
@@ -1342,12 +1343,56 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         (:func:`thread_gates.states_of`) decides here which asks have settled,
         and the stores take those message ids back as ``exclude_asks``.
         """
+        return set(settled_from(*gate_reading(session), session)[0])
+
+    #: The settled set last judged per (session, gate mark) (claunch-6vnkx).
+    settled_memo: dict = {}
+    settled_lock = threading.Lock()
+
+    def gate_reading(session=None):
+        """``(mark, rows)``: the open gate asks and a cheap value that moves
+        whenever their settled set could (claunch-6vnkx) -- the asks' ids and
+        :func:`thread_gates.signature_of` their gates, a few stats per run.
+        ``mark`` is None when nothing can be promised unchanged (the read
+        failed, a slot could not be stat'ed); ``rows`` is None when the read
+        failed."""
         try:
             rows = threads.open_gate_asks(session=session)
         except Exception:  # noqa: BLE001 - a read that cannot prove a gate closed keeps it
-            return set()
+            return None, None
+        sig = thread_gates.signature_of([r["gate"] for r in rows])
+        if sig is None:
+            return None, rows
+        ids = ",".join(str(r["id"]) for r in rows)
+        return hashlib.blake2b(f"{ids}|{sig}".encode(), digest_size=8).hexdigest(), rows
+
+    def settled_from(mark, rows, session=None):
+        """``(settled ids, sure)`` for :func:`gate_reading`'s answer.
+
+        The run reads (:func:`thread_gates.states_of`, 3.4-6.0 s cold) run
+        only when ``mark`` is one this process has not judged: an unchanged
+        mark is the same answer, and every poll of the thread pane and list
+        asked it again (claunch-6vnkx). ``sure`` is False when a gate read
+        ``unknown`` or the ask read failed; such an answer is not kept, so
+        the next poll retries the run that failed, as before."""
+        if rows is None:
+            return frozenset(), False
+        key = (session, mark)
+        if mark is not None:
+            with settled_lock:
+                hit = settled_memo.get(key)
+            if hit is not None:
+                return hit, True
         states = thread_gates.states_of([r["gate"] for r in rows])
-        return {r["id"] for r, waited in zip(rows, thread_gates.still_waited(states)) if not waited}
+        settled = frozenset(r["id"] for r, waited in zip(rows, thread_gates.still_waited(states))
+                            if not waited)
+        sure = "unknown" not in states
+        if mark is not None and sure:
+            with settled_lock:
+                if len(settled_memo) >= 256:
+                    settled_memo.clear()
+                settled_memo[key] = settled
+        return settled, sure
 
     def _list_rev(res: dict) -> str:
         """The change cursor of one list answer (claunch-8aw16.9).
@@ -1470,12 +1515,36 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                               messages=q.get("messages") or thread_store.HISTORY_PREVIEW)
         return err or web.json_response(res)
 
+    def index_answer(session=None, status=None, since=None) -> dict:
+        """The threads page's list, its unchanged poll answered before any run
+        is read (claunch-6vnkx).
+
+        The poll used to judge every open gate ask against its run first
+        (3.4-6.0 s cold) and only then let ``threads.index`` compare ``since``
+        with the store's stamp. That stamp aggregates the threads table, and a
+        gate settles in the run without a thread write, so it cannot be the
+        whole cursor either: the answer's ``stamp`` is the store's stamp and
+        :func:`gate_reading`'s mark together, both measured before anything
+        they cover is read, so a change racing this answer moves the next
+        poll's value. An answer that could not promise its gate state (a
+        failed or ``unknown`` read) carries a stamp no poll matches, so the
+        next poll is answered whole, as every poll was before."""
+        if status not in (None, "", "open", "closed"):
+            raise thread_store.ThreadError("status is open or closed")
+        stored = threads.stamp()
+        mark, rows = gate_reading(session)
+        stamp = hashlib.blake2b(f"{stored}|{mark}".encode(), digest_size=8).hexdigest()
+        if mark is not None and since and str(since) == stamp:
+            return {"unchanged": True, "stamp": stamp}
+        settled, sure = settled_from(mark, rows, session)
+        res = threads.index(session=session, status=status, exclude_asks=settled)
+        res["stamp"] = stamp if mark is not None and sure else stamp + "-retry"
+        return res
+
     async def h_index(request):
         q = request.query
-        settled = await asyncio.to_thread(settled_gate_asks, q.get("session") or None)
-        res, err = await call(threads.index, session=q.get("session") or None,
-                              status=q.get("status") or None, since=q.get("since") or None,
-                              exclude_asks=settled)
+        res, err = await call(index_answer, session=q.get("session") or None,
+                              status=q.get("status") or None, since=q.get("since") or None)
         return err or web.json_response(res)
 
     def fork_blocked(name: str) -> str:
