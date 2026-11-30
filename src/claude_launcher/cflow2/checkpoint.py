@@ -15,11 +15,21 @@ verifies only the state; the chart is verified when the chart is read.
 
 A parsed chart is kept apart from that, by the checksum of its text
 (:data:`CHART_CACHE_MAX` texts): a commit that moves only the state
-re-verifies the chart text but does not parse it again. It does not cover a
-clock pass over more live runs than that: on 2026-10-26 the directories the
-daemon's clock scans held 46 live runs with 45 distinct chart texts, so each
-pass reads every one of them again. What keeps that read cheap is
-:class:`..ir.LazyNodes` (a node is built when it is looked up).
+re-verifies the chart text but does not parse it again.
+
+Both caps are sized to one pass of the daemon's readers (claunch-nvcjr). On
+2026-11-30 the 55 distinct (cwd, scope) pairs that open gate asks touch two
+cache keys each -- a state and a chart, 110 keys -- and 57 distinct chart
+texts; the four keys another reader added in the same measured pass made 114.
+A cap below that working set keeps nothing until the next read of the same
+key: at 32 the warm pass over those pairs hit 0 of 224 lookups, and at 32
+parsed charts a warm pass still parsed 55 charts. (224 is the lookup count of
+the measured pass, which reads the pairs twice -- once through
+:class:`..runtime.Run` and once through the gate state reader; the pass's
+distinct keys are the 114 above.) Both caps now sit above the working set, so
+a pass that writes nothing is served from the caches.
+:class:`..ir.LazyNodes` still keeps the first pass cheap (a node is built when
+it is looked up).
 """
 from __future__ import annotations
 
@@ -105,8 +115,14 @@ def _snapshot(conn):
             "chart": chart, "chart_sha": chart_sha}
 
 
-#: Paths whose verified state/chart is kept (least recently used dropped).
-CACHE_MAX = 32
+#: Runs whose verified state/chart is kept (least recently used dropped).
+#: A pass touches two keys per run -- the 55 gate pairs measured on 2026-11-30
+#: are 110 keys (114 with the few other runs the same pass read) -- and the
+#: entries kept are twice this value, 440. At 32 (64 entries) every key was
+#: evicted before the pass read it again and a warm pass hit nothing; 220
+#: leaves 3.9x headroom over the measured set so the next run added does not
+#: bring back the all-miss pass.
+CACHE_MAX = 220
 _cache_lock = threading.Lock()
 _cache: "OrderedDict[Tuple[str, str], Tuple[Any, Any]]" = OrderedDict()
 
@@ -148,8 +164,18 @@ def _remember(path: Path, part: str, identity, value) -> None:
 
 
 #: Parsed charts by the checksum of their text (least recently used dropped).
-#: Runs of one workflow version share the entry.
-CHART_CACHE_MAX = 32
+#: Runs of one workflow version share the entry, so this set grows with the
+#: number of workflow definitions, not runs. That 2026-11-30 pass saw 57
+#: distinct chart texts: at 32 a warm pass still parsed 55 of them, at 64 it
+#: parsed none. The headroom here is thinner than the path cache's (57 of 64):
+#: a new chart text per edited workflow version is the growth unit, and the
+#: cost of one over the cap is one reparse (ir.Chart.from_json over the chart
+#: text: 16.5 ms median on the 55-chart set, 2026-11-30; an earlier fleet
+#: measured 48.9 ms) per pass, not a silent all-miss. It stays 64 rather than
+#: 96 on the same data: 32 more resident charts cost up to ~45 MB (1.4 MB per
+#: pickled chart, median of that set), which is the worse trade for one
+#: reparse -- revisit when a measurement shows the set outgrowing 64.
+CHART_CACHE_MAX = 64
 _charts: "OrderedDict[str, Any]" = OrderedDict()
 
 
