@@ -107,11 +107,30 @@ def test_report_converts_samples_to_wall_seconds(caplog):
     assert entry["samples"] == 10
     assert entry["covered_s"] == 10.0
     assert entry["coverage"] == 1.0
+    assert entry["unmeasured_s"] == 0.0
     by_cat = {r["category"]: r for r in entry["categories"]}
     assert by_cat["daemon/mesh.py:_worker"]["seconds"] == 7.0
     assert by_cat["daemon/rag.py:search_stream"]["seconds"] == 3.0
     assert "loop occupancy: window=10.0s samples=10 covered=10.0s" in caplog.text
     assert "loop_cpu=2.00s" in caplog.text
+
+
+def test_report_reports_the_elapsed_time_it_did_not_cover(caplog):
+    # A long C call defers the signals; the window it left uncovered is its
+    # own row, and the categories are not scaled to fill it.
+    clock = _Clock()
+    sample = LoopOccupancyStub(clock=clock, cpu=lambda: 1.0, interval=1.0)
+    for _ in range(10):
+        sample.observe_frames(["claude_launcher/daemon/mesh.py:100 _worker"])
+    clock.t = 20.0
+    with caplog.at_level("INFO", logger="claunch.daemon.loop_occupancy"):
+        entry = sample.report()
+    assert entry["window_s"] == 20.0
+    assert entry["covered_s"] == 10.0
+    assert entry["coverage"] == 0.5
+    assert entry["unmeasured_s"] == 10.0
+    assert entry["categories"][0]["seconds"] == 10.0
+    assert "unmeasured" in caplog.text
 
 
 def test_report_without_samples_returns_none():

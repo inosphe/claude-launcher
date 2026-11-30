@@ -14,9 +14,16 @@ this module fills:
 So this samples the loop thread continuously at a low interval (default
 0.1 s) from a background thread, attributes every sample to the innermost
 *project* frame -- the category -- and logs the per-category seconds once per
-report window (default 10 minutes). The aggregation happens on the background
-thread; the signal handler only appends one short category string, so the
-instrument does not become the cost it measures.
+report window (default 10 minutes).
+
+The handler runs on the loop thread and does the whole per-sample cost: it
+walks the interrupted thread's frames (at most ``STACK_DEPTH``), maps each
+file to a short name, and appends one category string to a deque. That walk
+cannot be deferred -- the next sample is the only honest read of the stack,
+and a frame kept for later would describe a call that has since returned --
+so it is kept small: the path mapping is cached per file, and the handler runs
+no logging, no locks and no allocation beyond the string. Aggregation,
+formatting and I/O happen on the background thread.
 
 Signal choice
 -------------
@@ -38,11 +45,16 @@ is blocked in the selector: the handler interrupts the syscall and runs when
 the interpreter gets control, so the next sample is taken after another
 interval. Measured on this host: a 4.0 s window with 0.99 s of loop CPU took
 37 samples at a 0.1 s interval, 36 of them in ``selector-wait``. Each sample
-therefore stands for one interval of wall time, and the category rows sum to
-the window. Time the loop spends idle in ``epoll`` is its own row
-(``selector-wait``); a synchronous blocking call under project code (a
-``subprocess`` wait under ``git``) counts toward that project frame, which is
-what "that function held the loop" means.
+therefore stands for one interval of wall time. Time the loop spends idle in
+``epoll`` is its own row (``selector-wait``); a synchronous blocking call
+under project code (a ``subprocess`` wait under ``git``) counts toward that
+project frame, which is what "that function held the loop" means.
+
+The rows are not scaled. A category's seconds are ``samples * interval``, so
+they sum to the time the sampler actually covered, and the report logs
+``unmeasured`` for ``window - covered``. A long C call under the loop defers
+signals, and the interval that produced no sample is reported as unmeasured
+instead of being spread over the other categories.
 
 The main thread's CPU counters from ``/proc/<pid>/task/<pid>/stat`` are logged
 beside the rows as a cross-check: the loop runs on the main thread, so
@@ -220,7 +232,8 @@ class LoopOccupancy:
 
     ``start``/``stop`` install and restore the signal handler, so they run on
     the loop (main) thread. A background thread sends the signal; the handler
-    records only the category, and the thread aggregates and reports.
+    walks the frames to the category and records only that string, and the
+    thread aggregates and reports.
     """
 
     def __init__(
@@ -341,21 +354,21 @@ class LoopOccupancy:
             self._window_start = now
             self._cpu_start = cpu_now
             return None
-        # Every sample stands for its share of the elapsed window, so the
-        # rows sum to the window (``interval`` is the nominal sample period;
-        # ``covered`` reports how much of the window actually produced a
-        # sample -- a long C call under the loop defers and coalesces
-        # signals, and the affected category is then undercounted).
-        # ``loop_cpu`` is logged beside them as a cross-check and never
-        # scales them.
-        scale = window / total
-        covered = total * self.interval
+        # One sample stands for one interval of wall time; the rows are not
+        # scaled. What the sampler did not cover (a C call that deferred the
+        # signals) is reported as ``unmeasured`` rather than spread over the
+        # categories. ``loop_cpu`` is logged beside them as a cross-check and
+        # never scales them.
+        scale = self.interval
+        covered = total * scale
+        unmeasured = max(0.0, window - covered)
         entry = {
             "at": time.strftime("%H:%M:%S"),
             "window_s": round(window, 1),
             "samples": total,
             "covered_s": round(covered, 1),
             "coverage": round(min(1.0, covered / window), 3),
+            "unmeasured_s": round(unmeasured, 1),
             "loop_cpu_s": None if cpu is None else round(cpu, 2),
             "loop_cpu_pct": None if cpu is None else round(100.0 * cpu / window, 2),
             "categories": [
@@ -373,6 +386,8 @@ class LoopOccupancy:
         for cat, n in rows[:20]:
             lines.append("  %.2fs (%5.1f%%)  %s" % (
                 n * scale, 100.0 * n / total, cat))
+        if unmeasured > 0.05:
+            lines.append("  %.2fs (unmeasured: window - covered)  unmeasured" % unmeasured)
         log.info("\n".join(lines))
         self._last_report = entry
         self._counts.clear()
