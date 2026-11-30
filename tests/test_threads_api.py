@@ -3155,3 +3155,26 @@ def test_the_persons_routes_read_a_session_in_the_body(tmp_path):
         assert marked["thread"]["user_read"] == marked["thread"]["last_seq"]
 
     run(tmp_path, scenario)
+
+
+def test_a_post_logs_its_segments_so_the_persons_wait_can_be_split(tmp_path, caplog):
+    """claunch-7v2e7: the pane draws the text the person just sent only after
+    this handler answers, and reads the thread again right after. So the wait
+    is the post plus that read, and from outside the two look the same. The
+    log line names every leg the post spends time in -- without it, a slow
+    post and a slow read cannot be told apart on a live daemon."""
+    seen = []
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "Segments", "text": "one"}))["thread"]["id"]
+        with caplog.at_level("INFO", logger="claude_launcher.daemon.threads_api"):
+            await req("POST", f"/api/threads/{tid}/messages", {"text": "two"})
+        seen.extend(r.getMessage() for r in caplog.records if "threads.post timing" in r.getMessage())
+        assert tid in seen[0]
+
+    run(tmp_path, scenario)
+    assert len(seen) == 1, seen
+    line = seen[0]
+    for leg in ("pointer=", "operator=", "attachments=", "store=", "link=", "deliver=", "encode="):
+        assert leg in line, line
+    assert "total=" in line, line
