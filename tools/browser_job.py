@@ -88,13 +88,21 @@ wait). ``tools/merge_ready.py`` reads no browser receipt and its exit 6 is
 retired. The delayed sweep queue (``claude_launcher.delayed_sweep.run_one``)
 runs ``--post-landing`` on each landed master tip after the sweep's verdict:
 
-* the tip alone, every harness once, ``CLAUNCH_HARNESS_RETRIES=0``, the whole
-  run under ``--budget-s`` (default 3600). A run stopped at the budget keeps
-  the harnesses that finished (``pytest -v`` lines); the rest are ``missing``.
+* the tip alone, every harness once, ``CLAUNCH_HARNESS_RETRIES=0``, the
+  harnesses' short wait budget (``--timeout-ms`` defaults to 15000 here), the
+  whole run under ``--budget-s`` (default 3600). A run stopped at the budget
+  keeps the harnesses that finished (``pytest -v`` lines); the rest are
+  ``missing``.
 * the tip's own quarantine list is left out.
+* a harness that failed by a wait timeout only is skipped by the gate
+  (junit ``browser_outcome`` ``timeout_skipped``, operator decision
+  2026-11-30: on this machine a timeout says nothing about the code, cause
+  unknown). It is ``skipped`` in the receipt and listed in
+  ``timeout_skipped``: not a measurement, never a candidate, never counted
+  toward ``persistent``. An assertion or any other failure is a failure.
 * compared per harness with its last measurement (passed/failed) in the
   post-landing receipts on ancestors of the tip: a harness that passed there
-  and fails now is a candidate (a timeout is a failure). Each candidate is
+  and fails now is a candidate. Each candidate is
   rerun alone, ``--confirm-repeats`` (3) times on the tip it last passed on
   and as many on this tip, each in its own detached worktree, all reruns
   under ``--confirm-budget-s`` (600, never past what ``--budget-s`` left).
@@ -156,7 +164,13 @@ HARNESS_NODE = "tests/test_web_topology.py::test_browser_harness"
 DEFAULT_REPEATS = 3
 #: Measured by s7073-b on this machine: at 120 s both base and tip of the
 #: case that started this issue went green; at 15 s most answers were noise.
+#: The base/tip repeat mode a person runs by hand keeps it.
 DEFAULT_TIMEOUT_MS = 120000
+#: ``--post-landing``'s budget: the harnesses' own default. A harness that
+#: times out there is skipped, not re-measured at a longer budget (operator
+#: decision 2026-11-30: the same tree passed in 4 s and timed out at 30 s,
+#: in Chromium and Firefox alike, cause unknown).
+POST_DEFAULT_TIMEOUT_MS = 15000
 TIMEOUT_ENV = "CLAUNCH_HARNESS_TIMEOUT_MS"
 #: The gate's in-run re-run count (tests/test_web_topology.py retry_limit).
 #: This job repeats every harness and judges the green rate, so a re-run
@@ -205,8 +219,8 @@ COMMAND = test_tiers.BROWSER_JOB_COMMAND
 POST_KIND = "browser_post_landing"
 DEFAULT_BUDGET_S = 3600
 #: Post-landing verdicts. ``regressed``: a harness that passed when last
-#: measured post-landing on an ancestor of this tip fails now (a timeout is a
-#: failure). ``baseline``: no earlier measurement to compare against. ``ok``: measured,
+#: measured post-landing on an ancestor of this tip fails now (a timeout is
+#: skipped by the gate and is not a failure). ``baseline``: no earlier measurement to compare against. ``ok``: measured,
 #: nothing regressed. ``cannot_tell``: nothing was measured.
 POST_OK = "ok"
 POST_BASELINE = "baseline"
@@ -446,6 +460,30 @@ def failure_details_from_junit(path: Path) -> Dict[str, str]:
 #: The junit property the gate writes per harness (tests/test_web_topology.py):
 #: launches that could not connect to the shared browser and started their own.
 CONNECT_FALLBACK_PROPERTY = "browser_connect_fallback"
+#: The gate's per-harness outcome property, and its value for a harness skipped
+#: because it failed by a wait timeout only (tests/test_web_topology.py
+#: ``TIMEOUT_SKIPPED``).
+OUTCOME_PROPERTY = "browser_outcome"
+TIMEOUT_SKIPPED = "timeout_skipped"
+
+
+def timeout_skips_from_junit(path: Path) -> List[str]:
+    """The harnesses the gate skipped as timeout-only in one run's report,
+    sorted. ``[]`` when the report is unreadable or comes from a gate that
+    did not write the value (a checkout from before it)."""
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return []
+    out = []
+    for case in root.iter("testcase"):
+        name = case.get("name", "")
+        if not name.startswith("test_browser_harness[") or case.find("skipped") is None:
+            continue
+        if any(p.get("name") == OUTCOME_PROPERTY and p.get("value") == TIMEOUT_SKIPPED
+               for p in case.iter("property")):
+            out.append(name[len("test_browser_harness["):-1])
+    return sorted(out)
 
 
 def connect_fallbacks_from_junit(path: Path) -> Optional[int]:
@@ -651,6 +689,7 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
     failures: List[Dict[str, str]] = []
     details: List[Dict[str, str]] = []
     fallbacks: List[Optional[int]] = []
+    timeout_skips: List[List[str]] = []
     codes: List[int] = []
     timed_out = False
     started = time.monotonic()
@@ -686,6 +725,7 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
             failures.append(failures_from_junit(junit))
             details.append(failure_details_from_junit(junit))
             fallbacks.append(connect_fallbacks_from_junit(junit))
+            timeout_skips.append(timeout_skips_from_junit(junit))
             if on_run is not None:
                 # Each run lands on disk before the next starts: a stopped job
                 # used to lose every finished run with it (the first tip-only
@@ -694,7 +734,8 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
                                "failures": list(failures),
                                "failure_details": list(details),
                                "exit_codes": list(codes),
-                               "connect_failures": list(fallbacks)})
+                               "connect_failures": list(fallbacks),
+                               "timeout_skips": list(timeout_skips)})
             green = sum(1 for o in outcomes.values() if o == "passed")
             print(f"  exit {done.returncode}: {green}/{len(outcomes)} harnesses passed",
                   flush=True)
@@ -715,7 +756,7 @@ def run_side(repo: Path, commit: str, label: str, *, repeats: int, timeout_ms: i
             changed_tests._drop_base_worktree(repo, where, admin)
     return {"commit": commit, "runs": runs, "failures": failures,
             "failure_details": details, "exit_codes": codes,
-            "connect_failures": fallbacks,
+            "connect_failures": fallbacks, "timeout_skips": timeout_skips,
             "seconds": round(time.monotonic() - started, 1), "timed_out": timed_out}
 
 
@@ -1025,9 +1066,9 @@ def judge_post(previous: Optional[Dict[str, str]], now: Dict[str, str]) -> List[
     """Harnesses that passed in ``previous`` and failed in ``now``, sorted.
 
     ``now`` maps a harness to ``passed`` / ``failed`` / ``skipped`` /
-    ``missing``. A timeout is reported by the harness as a failure, so it
-    counts. ``skipped`` and ``missing`` (not run, or stopped at the budget
-    before it finished) are not failures: nothing was measured.
+    ``missing``. ``skipped`` (including a harness the gate skipped because it
+    timed out only) and ``missing`` (not run, or stopped at the budget before
+    it finished) are not failures: nothing was measured.
     """
     if not previous:
         return []
@@ -1267,6 +1308,8 @@ def run_post_landing(args, repo: Path, tip: str,
 
     failures = side["failures"][0] if side.get("failures") else {}
     details = side["failure_details"][0] if side.get("failure_details") else {}
+    skips = side["timeout_skips"][0] if side.get("timeout_skips") else []
+    timeout_skipped = sorted(h for h in skips if outcomes.get(h) == "skipped")
     measured = {h: o for h, o in outcomes.items() if o in ("passed", "failed")}
     if confirm is None:
         # --confirm-repeats 0: every candidate is reported, as before.
@@ -1314,6 +1357,11 @@ def run_post_landing(args, repo: Path, tip: str,
         # claunch-67h3a: the junit report is deleted; this excerpt is what is
         # left to ask where each failed harness stopped.
         "failure_details": {h: details.get(h) for h in outcomes if outcomes[h] == "failed"},
+        # Operator decision 2026-11-30: harnesses the gate skipped because
+        # they failed by a wait timeout only. Each is ``skipped`` in
+        # ``harnesses``: not a measurement, never a candidate. Receipts from
+        # before this field have none.
+        "timeout_skipped": timeout_skipped,
         # claunch-1u6u6.2: ``regressed`` holds only the candidates the recheck
         # confirmed; ``unstable`` the rest, kept here and notified to nobody.
         "regressed": regressed,
@@ -1357,6 +1405,8 @@ def run_post_landing(args, repo: Path, tip: str,
         print(f"  persistent  {h}: {entry['failed']} of its last {entry['window']} measured "
               "run(s) failed without a confirmed regression -- "
               + ", ".join(f"{r['tip'][:12]} ({r['reason']})" for r in entry["runs"]))
+    if timeout_skipped:
+        print(f"timed out, skipped (cannot tell): {', '.join(timeout_skipped)}")
     if side.get("timed_out"):
         print(f"stopped at the budget: {tally['missing']} harness(es) not measured")
     if receipt["connect_warning"]:
@@ -1413,8 +1463,9 @@ def main(argv: Optional[List[str]] = None, *,
     parser.add_argument("--tip", default="HEAD", help="tip commit (default: HEAD)")
     parser.add_argument("--repeats", type=int, default=DEFAULT_REPEATS,
                         help=f"runs per side, at least 3 (default {DEFAULT_REPEATS})")
-    parser.add_argument("--timeout-ms", type=int, default=DEFAULT_TIMEOUT_MS,
-                        help=f"{TIMEOUT_ENV} for the harnesses (default {DEFAULT_TIMEOUT_MS})")
+    parser.add_argument("--timeout-ms", type=int, default=None,
+                        help=f"{TIMEOUT_ENV} for the harnesses (default {DEFAULT_TIMEOUT_MS}; "
+                             f"{POST_DEFAULT_TIMEOUT_MS} with --post-landing)")
     parser.add_argument("--node-path", default=None,
                         help="NODE_PATH holding playwright (default: searched)")
     parser.add_argument("--only", action="append", default=[], metavar="HARNESS",
@@ -1454,6 +1505,8 @@ def main(argv: Optional[List[str]] = None, *,
     parser.add_argument("--priority", type=int, default=0,
                         help="test window priority (negative: background)")
     args = parser.parse_args(argv)
+    if args.timeout_ms is None:
+        args.timeout_ms = POST_DEFAULT_TIMEOUT_MS if args.post_landing else DEFAULT_TIMEOUT_MS
 
     if args.post_landing:
         if args.base or args.only or args.tip_only or args.quarantine:

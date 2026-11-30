@@ -558,15 +558,14 @@ def run_harness_process(argv, timeout, env=None, total=None, term_grace=None):
     wait on the pipe it inherited). Here the harness gets its own process
     group, and past the limit :func:`_kill_tree` ends the whole tree. The
     result is then exit 1 with a stderr that keeps the ``Timeout <n>ms
-    exceeded`` words (so :func:`timed_out_only` still re-runs it) and says
+    exceeded`` words (so :func:`timed_out_only` reads it as a timeout) and says
     :data:`HARNESS_KILLED_MARK`.
 
     ``total`` (seconds) says the limit was what was left of the harness's total
     (:data:`HARNESS_TOTAL_TIMEOUT`), not its process limit. That kill is
     reported without the ``Timeout <n>ms exceeded`` words: nothing is left for
-    a re-run, so :func:`timed_out_only` must not ask for one. It still says
-    "timed out", one of ``tools/browser_job.py``'s ``TIMEOUT_MARKERS``, so a
-    receipt counts it as a timeout.
+    a re-run, so :func:`timed_out_only` must not ask for one. Both notes carry
+    :data:`HARNESS_KILLED_MARK`, so :func:`timeout_skip` skips either one.
     """
     if os.name == "nt":
         group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
@@ -1566,21 +1565,30 @@ def harness_env(environ=None, found=None):
 
 
 #: How long the warm-up waits for a blank page's first animation frame. On
-#: this WSL2 host the first frame of a page usually comes in 0-3 ms and now and
-#: then 50 s or more (s7395, claunch-0uwor.1.2: 9 of 10 under 3 ms, one at
-#: 51.4 s); a healthy host answers in milliseconds, so the wait costs nothing
-#: there (claunch-pti7f).
-WARMUP_FRAME_MS = 120000
-#: The skip reason when no frame came within the warm-up: fixed, so receipts
-#: can count it.
-NO_FRAMES_REASON = "browser frames unavailable within 120s (host rAF starvation)"
-#: The wait budget a timed-out harness is re-run with, and how many times.
+#: this WSL2 host a first frame comes either in under 3 ms or after 51-102 s
+#: (claunch-0uwor.1.2: 9 of 10 under 3 ms, one at 51.4 s; claunch-0azlx: 3 of
+#: 5 fresh browsers at 94-102 s). Any bound between the two groups separates
+#: them; 15 s is the harnesses' own wait budget, and a longer wait only buys
+#: the slow group a run whose result is not trusted anyway (operator decision
+#: 2026-11-30: a timeout is "cannot tell").
+WARMUP_FRAME_MS = HARNESS_TIMEOUT_DEFAULT_MS
+#: The skip reason when no frame came within the warm-up: fixed per version,
+#: so receipts can count it.
+NO_FRAMES_REASON = (
+    f"browser frames unavailable within {WARMUP_FRAME_MS // 1000}s (host rAF starvation)"
+)
+#: The wait budget of a re-run, and the default re-run count. The default is
+#: no re-run (operator decision 2026-11-30): the same tree passed in 4 s in one
+#: run and timed out at 30 s in another, in Chromium and Firefox alike, cause
+#: unknown, so a timed-out harness is skipped after its first run.
+#: ``CLAUNCH_HARNESS_RETRIES`` still asks for re-runs at this budget.
 RETRY_BUDGET_MS = 120000
-RETRY_LIMIT = 3
+RETRY_LIMIT = 0
 #: Seconds one harness may take in all, its first run and every re-run
-#: (claunch-pti7f.3). Without it a harness that hung each time held its slot
-#: for 60 + 3 x 480 = 1500 s. A re-run gets what is left, and none starts with
-#: less than :data:`HARNESS_PROCESS_TIMEOUT_DEFAULT` seconds left.
+#: (claunch-pti7f.3). Only reached when ``CLAUNCH_HARNESS_RETRIES`` asks for
+#: re-runs: one run ends at its process limit (60 s at the 15 s budget). A
+#: re-run gets what is left, and none starts with less than
+#: :data:`HARNESS_PROCESS_TIMEOUT_DEFAULT` seconds left.
 HARNESS_TOTAL_TIMEOUT = 600
 #: Sets the re-run count. tools/browser_job.py sets it to 0: that job repeats
 #: every harness N times and judges the green rate, and a re-run inside one
@@ -1590,17 +1598,19 @@ RETRIES_ENV = "CLAUNCH_HARNESS_RETRIES"
 _TIMEOUT_RE = re.compile(r"Timeout \d+(?:\.\d+)?ms exceeded")
 #: What tests/web/harness_timeout.cjs prints (its ``NO_FRAMES``) when a page
 #: it opened drew no frame within the budget (claunch-0azlx): the harness never
-#: got to test anything. Such a run is re-run like a wait timeout and, when the
-#: frames still do not come, skipped with :data:`NO_FRAMES_REASON`.
+#: got to test anything. Such a run is skipped with :data:`NO_FRAMES_REASON`.
 NO_FRAMES_MARK = "host rAF starvation"
+#: The junit ``browser_outcome`` of a harness skipped because it only timed
+#: out; ``tools/browser_job.py`` reads it (``TIMEOUT_SKIPPED``).
+TIMEOUT_SKIPPED = "timeout_skipped"
 
 
 def timed_out_only(output):
     """True when a failed harness's output is a Playwright wait timeout and
-    nothing else: the failure a longer budget can turn green. An assertion
-    failure is a real result and is never re-run. A page that drew no frame
-    (:func:`no_frames`) counts too: the longer budget is a longer wait for the
-    first frame."""
+    nothing else: the failure a re-run at a longer budget is asked for, when
+    ``CLAUNCH_HARNESS_RETRIES`` asks for re-runs. An assertion failure is a
+    real result and is never re-run. A page that drew no frame
+    (:func:`no_frames`) counts too."""
     if "AssertionError" in output:
         return False
     return bool(_TIMEOUT_RE.search(output)) or no_frames(output)
@@ -1610,6 +1620,29 @@ def no_frames(output):
     """True when the harness stopped because its page drew no frame
     (harness_timeout.cjs ``awaitFrames``), before any assertion ran."""
     return NO_FRAMES_MARK in output and "AssertionError" not in output
+
+
+def timeout_skip(proc):
+    """The ``browser_outcome`` of a harness run that is skipped, or None.
+
+    ``no_frames`` when its page drew no frame, ``timeout_skipped`` when it
+    failed by a wait timeout only: a Playwright ``Timeout <n>ms exceeded``
+    (:func:`timed_out_only`) or the process limit (:data:`HARNESS_KILLED_MARK`,
+    the per-run limit and the harness total alike). None when it passed or
+    failed any other way. On this host a timeout says nothing about the code
+    (operator decision 2026-11-30), so it is "cannot tell" and never a
+    failure; an ``AssertionError`` anywhere in the output is still a failure.
+    """
+    if proc.returncode == 0:
+        return None
+    output = (proc.stdout or "") + (proc.stderr or "")
+    if "AssertionError" in output:
+        return None
+    if no_frames(output):
+        return "no_frames"
+    if timed_out_only(output) or HARNESS_KILLED_MARK in output:
+        return TIMEOUT_SKIPPED
+    return None
 
 
 def parse_warmup(stdout):
@@ -1715,7 +1748,7 @@ def connect_fallbacks(output):
 def run_with_retries(run, limit=None, total=None, clock=time.monotonic):
     """Run a harness; while it fails by timing out only, run it again with the
     longer budget, at most ``limit`` times (default: :func:`retry_limit`, so the
-    env decides) and only while at least :data:`HARNESS_PROCESS_TIMEOUT_DEFAULT`
+    env decides; unset means no re-run) and only while at least :data:`HARNESS_PROCESS_TIMEOUT_DEFAULT`
     seconds of ``total`` (default :data:`HARNESS_TOTAL_TIMEOUT`) remain.
 
     ``run(budget_ms, left)`` gets the seconds left of ``total``; it must not run
@@ -1771,6 +1804,7 @@ def test_browser_harness(script, record_property):
         env["CLAUNCH_BROWSER_WS"] = endpoint
 
     fallbacks = []
+    budgets = []
 
     def run(budget_ms, left):
         run_env = dict(env)
@@ -1779,6 +1813,7 @@ def test_browser_harness(script, record_property):
         # the process limit scales with the run's budget (claunch-ry8in) and
         # never passes what is left of the harness's total (claunch-pti7f.3)
         limit = harness_process_timeout(run_env)
+        budgets.append(run_env.get("CLAUNCH_HARNESS_TIMEOUT_MS") or str(HARNESS_TIMEOUT_DEFAULT_MS))
         argv = [node, str(WEB / script)]
         if left < limit:
             done = run_harness_process(argv, left, env=run_env, total=HARNESS_TOTAL_TIMEOUT)
@@ -1792,13 +1827,21 @@ def test_browser_harness(script, record_property):
     # started their own, over every run of this harness (re-runs included).
     # A pass with a count above 0 came from a browser the harness launched.
     record_property("browser_connect_fallback", sum(fallbacks))
-    if proc.returncode != 0 and no_frames((proc.stdout or "") + (proc.stderr or "")):
-        record_property("browser_retries", retries)
-        record_property("browser_outcome", "no_frames")
-        pytest.skip(f"{NO_FRAMES_REASON}: the harness's own page, after {retries} re-run(s)")
     # In the junit report a run writes (tools/sweep.py junit_env), so the
     # retry distribution can be counted per harness.
     record_property("browser_retries", retries)
+    skipped = timeout_skip(proc)
+    if skipped == "no_frames":
+        record_property("browser_outcome", skipped)
+        pytest.skip(f"{NO_FRAMES_REASON}: the harness's own page, after {retries} re-run(s)")
+    if skipped == TIMEOUT_SKIPPED:
+        # A wait timeout on this host is "cannot tell" (operator decision
+        # 2026-11-30); an assertion failure never reaches this branch.
+        record_property("browser_outcome", skipped)
+        pytest.skip(
+            f"{script}: timed out at the {budgets[-1]} ms wait budget after {retries} "
+            "re-run(s); a timeout is not a verdict on this host (cause unknown)"
+        )
     record_property("browser_outcome", harness_outcome(proc))
     if retries and proc.returncode == 0:
         record_property(
@@ -1871,7 +1914,7 @@ def test_harness_env_puts_the_found_dir_first_and_keeps_the_rest():
     "Timeout 60000ms exceeded (harness process)",
 ])
 def test_every_playwright_wait_timeout_counts_as_timed_out(line):
-    """The re-run rule matches the timeout of any Playwright call, not one
+    """The timeout rule matches the timeout of any Playwright call, not one
     method: all four of these were measured on this host (s7395)."""
     assert timed_out_only(f"TimeoutError: {line}\n    at main (x_browser.cjs:220:14)\n")
 
@@ -1886,11 +1929,10 @@ def test_a_real_failure_is_not_timed_out(output):
     assert not timed_out_only(output)
 
 
-def test_a_page_without_frames_is_re_run_then_skipped():
+def test_a_page_without_frames_is_skipped():
     """harness_timeout.cjs ends a harness whose page drew no frame with its
-    NO_FRAMES words (claunch-0azlx). The gate re-runs that like a wait timeout
-    (a longer budget is a longer wait for the first frame) and, when no frame
-    came, skips instead of failing; an assertion in the same output is a real
+    NO_FRAMES words (claunch-0azlx). The gate treats that like a wait timeout
+    and skips instead of failing; an assertion in the same output is a real
     result and is neither."""
     js = (WEB / "harness_timeout.cjs").read_text(encoding="utf-8")
     assert f'const NO_FRAMES = "{NO_FRAMES_MARK}";' in js
@@ -1954,9 +1996,49 @@ def test_run_with_retries_reads_the_env_when_no_limit_is_given(monkeypatch):
     assert (retries, calls) == (1, [None, RETRY_BUDGET_MS])
 
 
-def test_run_with_retries_reruns_only_timeouts_at_the_longer_budget(monkeypatch):
-    # tools/browser_job.py sets the count to 0; the default is what is measured here
+def test_by_default_a_timed_out_harness_runs_once(monkeypatch):
+    """Operator decision 2026-11-30: no re-run at the longer budget unless
+    ``CLAUNCH_HARNESS_RETRIES`` asks for one."""
     monkeypatch.delenv(RETRIES_ENV, raising=False)
+    calls = []
+
+    def run(budget, left=None):
+        calls.append(budget)
+        return _proc(1, "page.click: Timeout 15000ms exceeded.")
+
+    proc, retries = run_with_retries(run)
+    assert (proc.returncode, retries, calls) == (1, 0, [None])
+
+
+@pytest.mark.parametrize("proc, expected", [
+    (_proc(0), None),
+    # a wait timeout only: skipped, never a failure
+    (_proc(1, "TimeoutError: page.click: Timeout 15000ms exceeded.\n    at main (x_browser.cjs:9:1)"),
+     TIMEOUT_SKIPPED),
+    (subprocess.CompletedProcess(
+        [], 1, "", f"Timeout 60000ms exceeded (harness process ran past 60s; {HARNESS_KILLED_MARK})",
+    ), TIMEOUT_SKIPPED),
+    (subprocess.CompletedProcess(
+        [], 1, "", f"harness total budget 600s exhausted: timed out with the 60s left; {HARNESS_KILLED_MARK}",
+    ), TIMEOUT_SKIPPED),
+    (_proc(1, "Error: browser frames unavailable within 15000ms (host rAF starvation)"), "no_frames"),
+    # an assertion: a failure
+    (_proc(1, "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal"), None),
+    # an assertion and a timeout in one output: a failure
+    (_proc(1, "AssertionError: rows\nTimeoutError: page.click: Timeout 15000ms exceeded."), None),
+    (subprocess.CompletedProcess(
+        [], 1, "AssertionError: x\n", f"Timeout 60000ms exceeded (harness process ran past 60s; {HARNESS_KILLED_MARK})",
+    ), None),
+    # any other failure: a failure
+    (_proc(1, "Error: boot() threw"), None),
+])
+def test_only_a_timeout_only_run_is_skipped(proc, expected):
+    assert timeout_skip(proc) == expected
+
+
+def test_run_with_retries_reruns_only_timeouts_at_the_longer_budget(monkeypatch):
+    # the count a person may set by hand; unset is 0 (the test above)
+    monkeypatch.setenv(RETRIES_ENV, "3")
     timeout = "page.check: Timeout 15000ms exceeded."
     calls = []
 
@@ -1976,7 +2058,7 @@ def test_run_with_retries_reruns_only_timeouts_at_the_longer_budget(monkeypatch)
 
     calls.clear()
     proc, retries = run_with_retries(scripted([_proc(1, timeout)] * 5))
-    assert (proc.returncode, retries, len(calls)) == (1, RETRY_LIMIT, RETRY_LIMIT + 1)
+    assert (proc.returncode, retries, len(calls)) == (1, 3, 4)
 
     calls.clear()
     proc, retries = run_with_retries(scripted([_proc(1, "AssertionError: x")]))

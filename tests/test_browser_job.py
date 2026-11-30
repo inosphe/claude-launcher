@@ -911,7 +911,7 @@ CONFIRMS = {"previous": P, "recheck": F}
 
 
 def _post(monkeypatch, repo, run, *extra, timed_out=False, tip="HEAD", fell_back=None,
-          recheck=None, window=None):
+          recheck=None, window=None, timeout_skips=None):
     """One ``--post-landing`` run. ``recheck`` maps a rerun label
     (``previous`` / ``recheck``) to the outcome of every rerun, a list of
     per-run outcomes, or an exception to raise; unset labels use
@@ -935,7 +935,8 @@ def _post(monkeypatch, repo, run, *extra, timed_out=False, tip="HEAD", fell_back
         if label == "tip":
             return {"commit": commit, "runs": [run], "failures": [{}], "exit_codes": [0],
                     "seconds": 1.0, "timed_out": timed_out,
-                    "connect_failures": [fell_back]}
+                    "connect_failures": [fell_back],
+                    "timeout_skips": [sorted(timeout_skips or [])]}
         answer = answers[label]
         if isinstance(answer, Exception):
             raise answer
@@ -1019,10 +1020,76 @@ def test_a_harness_the_budget_cut_off_keeps_its_earlier_measurement(two_commits,
     assert body["previous"]["new_browser.cjs"]["outcome"] == P
 
 
-def test_a_timeout_failure_counts_and_a_missing_harness_does_not():
+def test_a_failure_counts_and_a_skipped_or_missing_harness_does_not():
     previous = {"a": P, "b": P, "c": P}
     assert bj.judge_post(previous, {"a": F, "b": M, "c": S}) == ["a"]
     assert bj.judge_post(None, {"a": F}) == []
+
+
+# -- a timeout is "cannot tell" (operator decision 2026-11-30) ------------------
+
+
+def test_the_gates_timeout_skips_are_read_from_its_property(tmp_path):
+    report = tmp_path / "j.xml"
+    prop = '<properties><property name="browser_outcome" value="{}"/></properties>'
+    report.write_text(
+        '<testsuites><testsuite>'
+        f'<testcase name="test_browser_harness[a_browser.cjs]">{prop.format("timeout_skipped")}'
+        '<skipped message="timed out"/></testcase>'
+        f'<testcase name="test_browser_harness[b_browser.cjs]">{prop.format("no_frames")}'
+        '<skipped message="no frames"/></testcase>'
+        f'<testcase name="test_browser_harness[c_browser.cjs]">{prop.format("failed")}'
+        '<failure message="AssertionError: x"/></testcase>'
+        f'<testcase name="test_browser_harness[d_browser.cjs]">{prop.format("passed")}</testcase>'
+        '</testsuite></testsuites>',
+        encoding="utf-8",
+    )
+    assert bj.timeout_skips_from_junit(report) == ["a_browser.cjs"]
+    assert bj.outcomes_from_junit(report)["a_browser.cjs"] == S
+    assert bj.timeout_skips_from_junit(tmp_path / "absent.xml") == []
+    gate = (Path(__file__).resolve().parent / "test_web_topology.py").read_text(encoding="utf-8")
+    assert f'TIMEOUT_SKIPPED = "{bj.TIMEOUT_SKIPPED}"' in gate, "the gate writes another value"
+
+
+def test_a_timeout_skip_after_a_pass_is_not_a_candidate(two_commits, monkeypatch, capsys):
+    """A harness that passed last time and only timed out now: no recheck, no
+    regressed, no notice. The receipt names it under ``timeout_skipped``."""
+    repo, _ = two_commits
+    _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": P})
+    _advance(repo)
+    code, body, calls, *_ = _post(monkeypatch, repo, {"old_browser.cjs": S, "new_browser.cjs": P},
+                                  timeout_skips=["old_browser.cjs"])
+    assert code == bj.EXIT_OK and body["verdict"] == bj.POST_OK
+    assert body["candidates"] == [] and body["regressed"] == [] and body["confirm"] is None
+    assert [label for label, _ in calls] == ["tip"]
+    assert body["harnesses"]["old_browser.cjs"] == S
+    assert body["timeout_skipped"] == ["old_browser.cjs"]
+    assert "timed out, skipped (cannot tell): old_browser.cjs" in capsys.readouterr().out
+    # the next run still compares old_browser.cjs with its last measured pass
+    _advance(repo)
+    _, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": F, "new_browser.cjs": P})
+    assert body["previous"]["old_browser.cjs"]["outcome"] == P
+    assert body["regressed"] == ["old_browser.cjs"]
+
+
+def test_repeated_timeout_skips_are_never_persistent(two_commits, monkeypatch):
+    repo, _ = two_commits
+    for _ in range(bj.PERSISTENT_WINDOW + 1):
+        code, body, *_ = _post(monkeypatch, repo, {"old_browser.cjs": S, "new_browser.cjs": P},
+                               timeout_skips=["old_browser.cjs"])
+        assert code == bj.EXIT_OK and body["persistent"] == {}
+        _advance(repo)
+
+
+def test_post_landing_runs_at_the_short_budget_unless_told(two_commits, monkeypatch):
+    repo, _ = two_commits
+    _, body, calls, *_ = _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": P})
+    assert calls[0][1]["timeout_ms"] == bj.POST_DEFAULT_TIMEOUT_MS == 15000
+    assert body["timeout_ms"] == 15000
+    _advance(repo)
+    _, body, calls, *_ = _post(monkeypatch, repo, {"old_browser.cjs": P, "new_browser.cjs": P},
+                               "--timeout-ms", "120000")
+    assert calls[0][1]["timeout_ms"] == 120000
 
 
 def test_a_run_stopped_at_the_budget_records_what_it_measured(two_commits, monkeypatch):
@@ -1098,7 +1165,8 @@ def test_a_confirmed_pass_to_fail_is_regressed(two_commits, monkeypatch):
     # Receipt numbers the reruns can be checked against (th-24942c).
     assert body["confirm"]["repeats"] == 3
     assert body["confirm"]["budget_s"] == bj.DEFAULT_CONFIRM_BUDGET_S
-    assert body["confirm"]["bound_s"] == 1 * 2 * 3 * 480
+    # one candidate, two sides, three runs, 60 s each at the 15 s budget
+    assert body["confirm"]["bound_s"] == 1 * 2 * 3 * 60
 
 
 def test_a_pass_to_fail_the_recheck_passes_is_unstable_and_not_notified(two_commits,
