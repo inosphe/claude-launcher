@@ -77,7 +77,10 @@ def test_the_worker_v2_has_no_browser_nodes_or_exit_six_route():
     # ``6`` comes back as a *retired* code: an old checkout's gate still answers
     # it, and the one route it has is align's rebase (claunch-az237.10,
     # tests/test_merge_ready_stale_gate.py). No other node reads it.
-    assert raw.count("value.code == 6") == 1
+    # align reads the gate through data.merge_gate (claunch-1uvx5.5); the
+    # engine's probe in merge-measure passes 6 through as a code, unrouted.
+    assert raw.count("merge_gate.code == 6") == 1
+    assert "value.code == 6" not in raw
     align = next(n for n in _walk(doc["procedures"]["land"]["body"]) if n.get("id") == "align")
     retired = [b for b in align["loop"]["do"][1]["cond"] if "code == 6" in b.get("if", "")]
     assert [b["then"] for b in retired] == ["rebase"]

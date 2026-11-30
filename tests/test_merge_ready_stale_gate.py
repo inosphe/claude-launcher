@@ -386,17 +386,34 @@ def test_the_workflow_rebases_exactly_the_retired_codes():
     assert _align_branches()[-1] == {"else": "gate-cannot-tell"}
 
 
+def _keyed(tree: Any) -> Any:
+    """PyYAML reads a bare ``on:`` key as ``True``; give it its name back."""
+    if isinstance(tree, dict):
+        return {("on" if k is True else k): _keyed(v) for k, v in tree.items()}
+    if isinstance(tree, list):
+        return [_keyed(v) for v in tree]
+    return tree
+
+
 def _stub(name: str, returns: Dict[str, Any]) -> Dict[str, Any]:
     return {"title": name, "prompt": name, "done_when": name, "returns": returns, "effects": []}
 
 
-def _align_chart(tmp_path):
+def _align_chart(tmp_path, worktree: Any = "/elsewhere"):
     doc = _doc()
     align = _find(doc["procedures"]["land"]["body"], "id", "align")
     nodes = {k: _stub(k, doc["nodes"][k]["returns"]) for k in ("merge-ready", "rebase")}
     nodes["gate-cannot-tell"] = doc["nodes"]["gate-cannot-tell"]
     nodes["after-align"] = _stub("after-align", {"ok": {}})
-    flow = {"cflow": 2, "name": "align-drive", "nodes": nodes, "body": [align, "after-align"]}
+    nodes["intake"] = _stub("intake", {"ok": {"base": "str?"}})
+    # align measures through merge-measure (claunch-1uvx5.5): the engine's
+    # probe first, the merge-ready task for what the probe cannot decide.
+    flow = {"cflow": 2, "name": "align-drive", "nodes": nodes,
+            "data": {"workspace_move": {"worktree": worktree},
+                     "merge_gate": {"code": None, "verdict": None, "target": None,
+                                    "output": None, "by": None}},
+            "procedures": {"merge-measure": _keyed(doc["procedures"]["merge-measure"])},
+            "body": ["intake", align, "after-align"]}
     return frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
                                  resolve_include=layers.resolver(str(tmp_path)))
 
@@ -413,7 +430,12 @@ def _labels(st) -> List[str]:
 def drive(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     kw = {"cwd": str(tmp_path), "scope": "align", "now": 1.0}
-    return runtime.start(_align_chart(tmp_path), caps={}, **kw), kw
+    st = runtime.start(_align_chart(tmp_path), caps={}, **kw)
+    st = _report(st, "intake", _INTAKE, kw)
+    return st, kw
+
+
+_INTAKE = {"goal": "g", "scope": "s", "branch_gist": "b", "base": "master", "evidence": "e"}
 
 
 def _report(st, label: str, value, kw):
@@ -455,3 +477,101 @@ def test_a_conflict_still_rebases(drive):
     st = _report(st, "merge-ready", _gate(3), kw)
     assert _labels(st) == ["rebase"]
 
+
+
+# --------------------------------------------------------------------------- #
+# the engine's probe (claunch-1uvx5.5)
+# --------------------------------------------------------------------------- #
+def _probe_drive(tmp_path, monkeypatch, exit_code: int, *, base: str = "master"):
+    """align with the probe eligible (no moved worktree): the probe answers
+    ``exit_code`` once; returns (task labels, ask labels, probes, data)."""
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    kw = {"cwd": str(tmp_path), "scope": "align"}
+    st = runtime.start(_align_chart(tmp_path, worktree=None), caps={}, now=1.0, **kw)
+    st = _report(st, "intake", dict(_INTAKE, base=base), dict(kw, now=1.5))
+    probes: List[str] = []
+
+    def probe(command, *a, **k):
+        text = " ".join(command) if isinstance(command, (list, tuple)) else str(command)
+        probes.append(text)
+        return exit_code, f"gate said {exit_code}"
+
+    at = 2.0
+    for _ in range(4):
+        runtime.wait_tick(at, probe_runner=probe, **kw)
+        at += 6.0
+        st = runtime.status(**kw)
+        if st.get("tasks") or st.get("asks"):
+            break
+    return _labels(st), [a["label"] for a in st.get("asks") or []], probes, st
+
+
+def test_the_probe_carries_the_landed_exit_and_reads_ready_without_a_task(tmp_path, monkeypatch):
+    labels, asks, probes, _st = _probe_drive(tmp_path, monkeypatch, 0)
+    assert labels == ["after-align"], labels
+    assert len(probes) == 1
+    assert "--landed-exit" in probes[0] and "--fetch-if-remote" in probes[0]
+
+
+def test_a_conflict_from_the_probe_rebases_without_the_task(tmp_path, monkeypatch):
+    labels, _asks, _probes, _st = _probe_drive(tmp_path, monkeypatch, 3)
+    assert labels == ["rebase"], labels
+
+
+def test_a_retired_code_from_the_probe_rebases(tmp_path, monkeypatch):
+    labels, _asks, _probes, _st = _probe_drive(tmp_path, monkeypatch, 6)
+    assert labels == ["rebase"], labels
+
+
+def test_cannot_tell_from_the_probe_hands_the_measure_to_the_task(tmp_path, monkeypatch):
+    """2 is also what an older checkout's argparse answers to the new flags;
+    the task measures by hand and its prompt carries the probe's answer."""
+    labels, asks, _probes, st = _probe_drive(tmp_path, monkeypatch, 2)
+    assert labels == ["merge-ready"], (labels, asks)
+    prompt = _doc()["nodes"]["merge-ready"]["prompt"]
+    assert "${result['merge-ready-probe'].value.exit}" in prompt
+    assert "${result['merge-ready-probe'].value.output}" in prompt
+
+
+def test_a_shell_code_from_the_probe_hands_the_measure_to_the_task(tmp_path, monkeypatch):
+    labels, _asks, _probes, _st = _probe_drive(tmp_path, monkeypatch, 124)
+    assert labels == ["merge-ready"], labels
+
+
+def test_a_base_other_than_master_skips_the_probe(tmp_path, monkeypatch):
+    labels, _asks, probes, _st = _probe_drive(tmp_path, monkeypatch, 0, base="release")
+    assert labels == ["merge-ready"], labels
+    assert probes == []
+
+
+def test_re_measure_from_the_probe_ends_align_without_the_task(tmp_path, monkeypatch):
+    """1 is "not yet" to a wait: the probe's deadline closes it with the
+    last exit and output on the timeout value (runtime, claunch-1uvx5.5)."""
+    labels, _asks, probes, _st = _probe_drive(tmp_path, monkeypatch, 1)
+    assert labels == ["after-align"], labels
+    assert len(probes) == 1
+
+
+@pytest.mark.parametrize("code,after", [(0, "after-align"), (1, "after-align"),
+                                         (3, "rebase")])
+def test_a_pass_later_than_the_deadline_still_reads_the_first_answer(
+        tmp_path, monkeypatch, code, after):
+    """The daemon's pass runs every slot's probes in turn, so it can reach
+    this run later than the probe's ``seconds``: the first answer is applied
+    before the deadline (runtime, claunch-1uvx5.5) -- 1 then times out on the
+    next tick carrying the exit, and nothing goes to the task."""
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    kw = {"cwd": str(tmp_path), "scope": "align"}
+    st = runtime.start(_align_chart(tmp_path, worktree=None), caps={}, now=1.0, **kw)
+    _report(st, "intake", _INTAKE, dict(kw, now=1.5))
+    probes: List[Any] = []
+
+    def probe(command, *a, **k):
+        probes.append(command)
+        return code, f"gate said {code}"
+
+    runtime.wait_tick(60.0, probe_runner=probe, **kw)
+    runtime.wait_tick(70.0, probe_runner=probe, **kw)
+    st = runtime.status(**kw)
+    assert _labels(st) == [after], st
+    assert len(probes) == 1

@@ -88,7 +88,14 @@ def test_landing_channel_stands_right_before_the_request():
     ids = [s.get("id") if isinstance(s, dict) else s for s in seq]
     # claunch-ary2g: request-cycle wraps the validation loop and await, so
     # the leader's remeasure re-enters it without reopening the review
-    assert ids.index("landing-channel") + 1 == ids.index("request-cycle")
+    # claunch-1uvx5.5: the engine's probe measures first, the agent's choice
+    # (landing-channel) stands only in the decide cond's else, and one apply
+    # cond runs the branch either way
+    assert ids.index("landing-channel-probe") + 1 == ids.index("landing-channel-decide")
+    assert ids.index("landing-channel-decide") + 1 == ids.index("landing-channel-apply")
+    assert ids.index("landing-channel-apply") + 1 == ids.index("request-cycle")
+    decide = _find(seq, "landing-channel-decide")["cond"]
+    assert decide[-1]["else"]["id"] == "landing-channel"
     cycle = _find(seq, "request-cycle")["loop"]["do"]
     inner = [s.get("id") if isinstance(s, dict) else s for s in cycle]
     # claunch-az237.20: the request nudge is a step of its own and the wait that
@@ -292,7 +299,13 @@ def test_no_channel_calls_the_no_target_question_then_reruns_submit():
     """The same two-node pair as the no-target branch, then submit again:
     a retry re-measures the channel, a merge-by-agent reaches self-merge-route."""
     channel = _find(_doc()["procedures"]["land"]["body"], "landing-channel")
-    branch = channel["choose"]["options"]["no-channel"]["then"]
+    for option in ("connected", "join-mesh", "no-channel"):
+        assert channel["choose"]["options"][option]["then"] == {
+            "call": "landing-channel-set", "with": {"state": option, "by": "agent"},
+            "bind": "landing_channel"}
+    apply = _find(_doc()["procedures"]["land"]["body"], "landing-channel-apply")["cond"]
+    [branch] = [b["then"] for b in apply
+                if b.get("if") == "$data.landing_channel.state == 'no-channel'"]
     ask, arm, again = branch["seq"]
     assert ask["call"] == "landing-target-gate" and ask["bind"] == "landing_route"
     assert ask["with"]["cause"] == "no-channel"
@@ -316,9 +329,13 @@ def _stub(prompt, returns):
     return {"prompt": prompt, "returns": returns}
 
 
-def _channel_run(kw):
+def _channel_run(kw, probe_exit=2, output="cannot tell: daemon unreachable"):
+    """The real probe / decide / apply trio inside a stand-in ``land``; the
+    probe answers ``probe_exit`` once. 2 (cannot tell) stands the agent's
+    choice, the path the tests below drive by hand."""
     doc = _doc()
-    channel = _find(doc["procedures"]["land"]["body"], "landing-channel")
+    body = doc["procedures"]["land"]["body"]
+    channel = [_find(body, f"landing-channel-{part}") for part in ("probe", "decide", "apply")]
     gate_returns = {"ok": {"decision": "str", "reason": "str", "self_merge": "bool?"},
                     "blocked": {"reason": "str", "decision": "str?"},
                     "held": {"reason": "str", "rework": "bool", "decision": "str?"}}
@@ -327,6 +344,7 @@ def _channel_run(kw):
         "inputs": {"relation": {"type": "string", "default": "independent"}},
         "data": {"self_merge": {"armed": False, "reason": None},
                  "landing_route": {"decision": None, "reason": None},
+                 "landing_channel": {"state": None, "by": None},
                  "claim": {"issue": "X-1"}},
         "nodes": {
             "landing-channel-join-gate": doc["nodes"]["landing-channel-join-gate"],
@@ -340,6 +358,7 @@ def _channel_run(kw):
         },
         "procedures": {
             "self-merge-arm": doc["procedures"]["self-merge-arm"],
+            "landing-channel-set": doc["procedures"]["landing-channel-set"],
             "landing-target-gate": {
                 "params": {"relation": {"type": "str", "default": ""},
                            "cause": {"type": "str", "default": "no-target"}},
@@ -358,7 +377,7 @@ def _channel_run(kw):
                          "then": {"seq": ["self-merge-run",
                                           {"return": "landed", "value": {"merge": "self"}}]}},
                         {"else": []}]},
-                    channel, "integration-request",
+                    *channel, "integration-request",
                     {"return": "landed", "value": {"merge": "abc"}}]}}],
             },
         },
@@ -368,7 +387,16 @@ def _channel_run(kw):
     }
     chart = frontend.compile_text(json.dumps(flow, ensure_ascii=False),
                                   resolve_include=layers.resolver(kw["cwd"]))
-    return runtime.start(chart, caps={}, **kw)
+    runtime.start(chart, caps={}, **kw)
+    return _tick(kw, probe_exit, output)
+
+
+def _tick(kw, probe_exit, output="", *, late=0.0):
+    def probe(command, *a, **k):
+        return probe_exit, output
+
+    runtime.wait_tick(time.time() + late, probe_runner=probe, **kw)
+    return runtime.status(**kw)
 
 
 def _no_channel(kw, st, why="owner s29, no edge s29 <-> w-1"):
@@ -377,6 +405,56 @@ def _no_channel(kw, st, why="owner s29, no edge s29 <-> w-1"):
     assert _labels(st) == ["gate-asked"] and not st.get("asks")
     assert "cause no-channel" in st["tasks"][0]["prompt"]
     return st
+
+
+# --------------------------------------------------------------------------- #
+# the engine's probe decides the determinate cases (claunch-1uvx5.5)
+# --------------------------------------------------------------------------- #
+def test_the_probe_asks_the_gate_for_the_channel_verdict():
+    probe = _find(_doc()["procedures"]["land"]["body"], "landing-channel-probe")["wait"]
+    assert probe["probe"][:4] == ["claunch", "gate", "landing-target", "--channel"]
+    assert probe["undecided_max"] == 1 and probe["poll"] > probe["seconds"]
+
+
+def test_a_connected_probe_goes_to_the_request_without_a_choice(kw):
+    st = _channel_run(kw, probe_exit=0, output="target s29; channel connected")
+    assert not st.get("choices")
+    assert _labels(st) == ["integration-request"] and not st.get("asks")
+
+
+def test_a_join_probe_stands_the_five_minute_gate_without_a_choice(kw):
+    st = _channel_run(kw, probe_exit=3, output="channel: join claunch")
+    assert not st.get("choices")
+    [ask] = st["asks"]
+    assert ask["label"].endswith("landing-channel-join-gate")
+
+
+def test_a_no_channel_probe_asks_the_no_target_question(kw):
+    st = _channel_run(kw, probe_exit=4, output="channel: no edge")
+    assert not st.get("choices")
+    assert _labels(st) == ["gate-asked"]
+    assert "cause no-channel" in st["tasks"][0]["prompt"]
+
+
+def test_no_receiver_from_the_probe_asks_the_no_target_question(kw):
+    """1 (no target) is "not yet" to a wait; its deadline carries the exit."""
+    st = _channel_run(kw, probe_exit=1, output="no landing target")
+    assert not st.get("choices") and not st["tasks"]
+    st = _tick(kw, 1, late=11.0)
+    assert not st.get("choices")
+    assert _labels(st) == ["gate-asked"]
+
+
+@pytest.mark.parametrize("code", [2, 124])
+def test_cannot_tell_from_the_probe_stands_the_agents_choice(kw, code):
+    st = _channel_run(kw, probe_exit=code)
+    assert _labels(st, "choices") == ["landing-channel"] and not st["tasks"]
+
+
+def test_the_choice_prompt_carries_the_probes_answer():
+    prompt = _find(_doc()["procedures"]["land"]["body"], "landing-channel")["choose"]["prompt"]
+    assert "${result['landing-channel-probe'].value.exit}" in prompt
+    assert "${result['landing-channel-probe'].value.output}" in prompt
 
 
 def test_connected_goes_to_the_request(kw):
@@ -392,6 +470,9 @@ def test_no_channel_then_retry_checks_the_channel_again(kw):
     st = _no_channel(kw, _channel_run(kw))
     st = runtime.report(st["tasks"][0]["instance"], "ok",
                         {"decision": "retry", "reason": "edge opened", "self_merge": False}, **kw)
+    # submit runs again: the probe measures again (here: still cannot tell)
+    assert not st["tasks"] and not st.get("choices")
+    st = _tick(kw, 2, "cannot tell")
     assert _labels(st, "choices") == ["landing-channel"] and not st["tasks"]
     st = runtime.select(st["choices"][0]["instance"], "connected",
                         reason="lead-x <-> w-1 now", **kw)
@@ -438,8 +519,9 @@ def test_the_join_gate_is_a_person_s_with_a_five_minute_default_approve():
     """The user's words (th-58a683 m-659e1d62): a gate a person can confirm,
     five minutes, approve on timeout."""
     doc = _doc()
-    branch = _find(doc["procedures"]["land"]["body"],
-                   "landing-channel")["choose"]["options"]["join-mesh"]["then"]
+    apply = _find(doc["procedures"]["land"]["body"], "landing-channel-apply")["cond"]
+    [branch] = [b["then"] for b in apply
+                if b.get("if") == "$data.landing_channel.state == 'join-mesh'"]
     deadline = branch["try"][0]
     assert deadline["timeout"]["seconds"] == 300
     assert deadline["timeout"]["do"] == ["landing-channel-join-gate"]

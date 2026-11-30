@@ -96,7 +96,14 @@ def _land_chart(tmp_path):
     # 착지 요청에 실을 이슈는 이미 귀속됐다고 둔다 — ensure-issue가 대신 설
     # 자리를 없애 그 노드가 경로에 끼어들지 않게 한다.
     doc["data"] = {"claim": {"issue": "probe-issue", "how": "claimed"},
-                   "landing": {"medium": "local"}}
+                   "landing": {"medium": "local"},
+                   # 작업 위치가 옮겨진 세션으로 두어 정렬 게이트를 merge-ready
+                   # 스텁이 재게 한다(merge-measure의 프로브 갈래는
+                   # tests/test_merge_ready_stale_gate.py가 고정한다, claunch-1uvx5.5).
+                   "workspace_move": {"worktree": "/elsewhere"},
+                   "merge_gate": {"code": None, "verdict": None, "target": None,
+                                  "output": None, "by": None},
+                   "landing_channel": {"state": None, "by": None}}
     doc["returns"] = {"landed": {"merge": "str", "tip": "str?"},
                       "held": {"reason": "str?", "rework": "bool?"},
                       "rework": {"reason": "str?", "rework": "bool"},
@@ -125,6 +132,13 @@ def _real_review_outcome(answer: str) -> str:
     outcome = named.get(answer) or (answer if answer in declared else "")
     assert outcome, f"peer-review declares no such option or outcome: {answer!r} ({named})"
     return outcome
+
+
+def _probe(command, *a, **k):
+    text = " ".join(command) if isinstance(command, (list, tuple)) else str(command)
+    if "landing-target" in text:
+        return 0, "target; channel connected"
+    return 1, "not yet"
 
 
 def _drive(tmp_path, monkeypatch, review_answer):
@@ -156,6 +170,19 @@ def _drive(tmp_path, monkeypatch, review_answer):
             st = runtime.select(choices[0]["instance"], pick, "확인 셋이 참", **kw)
             continue
         if not st.get("tasks"):
+            if st.get("status") == "running" and not st.get("outcome"):
+                # 엔진의 프로브(claunch-1uvx5.4/.5): landed-check는 「아직」(1),
+                # 착지 채널은 connected(0)로 답한다.
+                # 진입 시각이 kw의 now(1.0)로 고정이므로 그 1초 뒤에 잰다 —
+                # 프로브의 seconds 안이다. 1은 그 기한(10초) 뒤에 판정된다.
+                runtime.wait_tick(2.0, probe_runner=_probe, **{k: v for k, v in kw.items()
+                                                              if k != "now"})
+                runtime.wait_tick(30.0, probe_runner=_probe,
+                                  **{k: v for k, v in kw.items() if k != "now"})
+                st = runtime.status(**{k: v for k, v in kw.items() if k != "now"})
+                if st.get("tasks") or st.get("choices") or st.get("asks"):
+                    path.append("PROBE")
+                    continue
             path.append("END:" + str(st.get("outcome")))
             break
         task = st["tasks"][0]

@@ -1340,6 +1340,10 @@ def _integration_validation_run(tmp_path, *, review_step=False):
     doc.pop("spec", None)
     doc["nodes"]["integration-request"].pop("triggers", None)
     doc["nodes"]["integration-request"].pop("do", None)
+    # a moved work location sends merge-measure straight to the merge-ready
+    # task these drives report (the probe's routes: test_merge_ready_stale_gate,
+    # claunch-1uvx5.5)
+    doc["data"]["workspace_move"]["worktree"] = "/elsewhere"
     chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
                                   resolve_include=layers.resolver())
     kw = {"cwd": str(tmp_path), "scope": "integration-check", "now": 1.0}
@@ -1634,11 +1638,17 @@ def test_land_skips_to_landed_with_the_master_commit_when_working_on_main(tmp_pa
 
 def _past_already_merged(st, kw):
     """already-merged(claunch-yzwut.2) stands right before landing: a round
-    not yet in the target answers not-landed and meets the landing it had."""
+    not yet in the target meets the landing it had. It is the engine's probe
+    now (claunch-1uvx5.4): no choice stands, and anything but 0 goes on --
+    here 2 (this checkout cannot tell), which ends the one-shot wait at once."""
     from claude_launcher.cflow2 import runtime
 
-    assert [c["label"] for c in st["choices"]] == ["already-merged"]
-    return runtime.select(st["choices"][0]["instance"], "not-landed", "not in target", **kw)
+    assert not st.get("choices"), st["choices"]
+    [w] = st["waits"]
+    assert "landed-check" in " ".join(w["probe"] if isinstance(w["probe"], list)
+                                      else [w["probe"]])
+    return runtime.wait_tick(kw["now"] + 1.0, lambda cmd, cwd: (2, "cannot tell"),
+                             cwd=kw["cwd"], scope=kw["scope"])
 
 
 def test_land_is_unchanged_when_the_input_is_off(tmp_path, monkeypatch):
@@ -2534,13 +2544,14 @@ def test_every_branch_that_lands_records_the_merged_status():
             else:
                 assert j == i + 1, \
                     f"confirm-landed at {seq[:i]} is not followed by landing-status: {seq[j]!r}"
-    # five from claunch-ijkge.4.1.1, plus claunch-gukrf's no-target
-    # already-merged branch (the agent's ``landed`` answer re-measures the
-    # named commit, then records the same status as every other landing),
-    # plus claunch-az237.6's landing-target-landed-recheck (the landing-target
-    # question's answer is not applied when the commit landed meanwhile),
-    # plus claunch-az237.16's landing-watch (the daemon's probe saw the merge).
-    assert seen == 8, f"expected the eight landed branches, found {seen}"
+    # five from claunch-ijkge.4.1.1, plus claunch-az237.6's
+    # landing-target-landed-recheck (the landing-target question's answer is
+    # not applied when the commit landed meanwhile), plus claunch-az237.16's
+    # landing-watch (the daemon's probe saw the merge) -- minus the two
+    # already-merged choices (claunch-yzwut.2, claunch-gukrf), which now call
+    # that same recheck instead of carrying their own landed branch
+    # (claunch-1uvx5.4).
+    assert seen == 6, f"expected the six landed branches, found {seen}"
 
 
 # -- landing-review asks whoever takes the landing request (claunch-yq80p.12) -
@@ -3163,7 +3174,7 @@ def test_resolve_issue_mints_an_issue_when_none_is_bound():
     not be queued for landing (NOT queued, claunch-b7bvt). Every branch but
     the user's explicit none now ends with an issue id."""
     doc = _safe_yaml(V2)
-    options = doc["procedures"]["resolve-issue"]["body"]["choose"]["options"]
+    options = doc["procedures"]["resolve-issue"]["body"]["cond"][-1]["else"]["choose"]["options"]
     wait = _then_nodes(options["no-issue-wait"])
     assert wait[0] == "issue-create"
     assert wait[1]["value"]["issue"] == "$result['issue-create'].value.issue"
@@ -3213,7 +3224,10 @@ def test_the_landing_request_is_gated_on_a_bound_issue():
     # appeared meanwhile falls through to the channel check.
     # claunch-ary2g: the validation loop sits inside request-cycle
     between = labels[labels.index("issue-gate") + 1:labels.index("request-cycle")]
-    assert between == ["pr-submitted-route", "self-merge-route", "landing-channel"]
+    # claunch-1uvx5.5: the channel check is the engine's probe, the agent's
+    # choice only where it cannot decide, and one cond that runs the branch
+    assert between == ["pr-submitted-route", "self-merge-route", "landing-channel-probe",
+                       "landing-channel-decide", "landing-channel-apply"]
     assert _find_id(seq, "integration-validation-loop") is not None
 
 
@@ -3231,7 +3245,7 @@ def test_a_pending_start_issue_is_waited_for_then_recorded(tmp_path):
     v2 = _safe_yaml(V2)
     assert marker in v2["nodes"]["intake"]["prompt"]
     assert marker in v2["nodes"]["intake-issue"]["prompt"]
-    assert marker in v2["procedures"]["resolve-issue"]["body"]["choose"]["prompt"]
+    assert marker in v2["procedures"]["resolve-issue"]["body"]["cond"][-1]["else"]["choose"]["prompt"]
     assert marker in V1.read_text(encoding="utf-8")
 
 
@@ -6350,3 +6364,45 @@ def test_abandoned_gate_unclear_rejected_leaves_a_hold_comment(tmp_path, monkeyp
     assert task["label"] == "abandoned-skip"
     st = runtime.report(task["instance"], "ok", {"reason": "held"}, **kw)
     assert st["status"] == "done"
+
+
+
+def test_a_started_issue_that_intake_reported_is_claimed_without_a_choice():
+    """claunch-1uvx5.4: the board issue the daemon assigned at creation, when
+    intake reports it back, is claimed by the engine; any other case is the
+    agent's choice as before (the else branch)."""
+    doc = _safe_yaml(V2)
+    route = doc["procedures"]["resolve-issue"]["body"]
+    assert route["id"] == "issue-check-route"
+    first = route["cond"][0]
+    assert first["if"] == ("$data.inputs.issue and "
+                           "$result['intake-issue'].value.issue == $data.inputs.issue")
+    assert first["then"] == {"return": "ok",
+                             "value": {"how": "claimed", "issue": "$data.inputs.issue"}}
+    choice = route["cond"][-1]["else"]
+    assert choice["id"] == "issue-check" and choice["choose"]["chooser"] == "agent"
+    assert set(choice["choose"]["options"]) == {"claimed", "no-issue-wait",
+                                                "no-issue-auto", "unclaimed"}
+
+
+@pytest.mark.parametrize("start,reported,choice", [
+    ("claunch-aaaaa", "claunch-aaaaa", False),   # the started issue: claimed
+    ("claunch-aaaaa", "claunch-bbbbb", True),    # a different issue: the agent's
+    ("", "claunch-bbbbb", True),                 # no start issue: the agent's
+    ("claunch-aaaaa", None, True),               # nothing reported: the agent's
+])
+def test_the_issue_route_decides_only_the_started_issue(tmp_path, monkeypatch,
+                                                       start, reported, choice):
+    from claude_launcher.cflow2 import runtime
+
+    body = ["intake-issue", {"call": "resolve-issue", "bind": "claim"}, "wrapup"]
+    values = {"issue": start} if start else {}
+    st, kw = _procedure_run(tmp_path, monkeypatch, body, values)
+    [task] = [t for t in st["tasks"] if t["label"] == "intake-issue"]
+    st = runtime.report(task["instance"], "ok", {"issue": reported, "queue": []}, **kw)
+    labels = [c["label"] for c in st.get("choices") or []]
+    if choice:
+        assert labels == ["issue-check"], st
+    else:
+        assert labels == [] and [t["label"] for t in st["tasks"]] == ["wrapup"], st
+        assert st["data"]["claim"] == {"how": "claimed", "issue": "claunch-aaaaa"}

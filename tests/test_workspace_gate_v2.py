@@ -51,7 +51,16 @@ def _brief(state, kw, value=None):
     return runtime.report(state["tasks"][0]["instance"], "ok", value or BRIEF, **kw)
 
 
-def _open(tmp_path):
+def _probe(kw, code=2, output="cannot tell: no board", *, late=1.0):
+    """One daemon tick: the workspace probe (claunch-1uvx5.5) answers ``code``.
+    2 stands the agent's workspace-check choice, the path most tests drive."""
+    call = {k: v for k, v in kw.items() if k != "now"}
+    runtime.wait_tick(kw.get("now", 1.0) + late,
+                      probe_runner=lambda command, *a, **k: (code, output), **call)
+    return runtime.status(**call)
+
+
+def _start_open(tmp_path):
     doc = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=frontend._Loader)
     attempts = _find(doc["procedures"]["worker-round"], "workspace-attempts")
     assert attempts is not None
@@ -62,7 +71,12 @@ def _open(tmp_path):
                                   resolve_include=layers.resolver())
     chart = inputs.apply(chart, {})
     kw = {"cwd": str(tmp_path), "scope": "p", "now": 1.0}
-    state = runtime.start(chart, caps={}, **kw)
+    return runtime.start(chart, caps={}, **kw), kw
+
+
+def _open(tmp_path):
+    _state, kw = _start_open(tmp_path)
+    state = _probe(kw)
     choice = next(c for c in state["choices"] if c["label"] == "workspace-check")
     state = runtime.select(choice["instance"], "mismatch", reason="exit 1", **kw)
     state = _brief(state, kw)
@@ -82,7 +96,8 @@ def test_recheck_choice_receives_saved_location(tmp_path):
     doc.pop("spec", None)
     chart = inputs.apply(frontend.compile_text(json.dumps(doc, ensure_ascii=False),
                                                resolve_include=layers.resolver()), {})
-    state = runtime.start(chart, caps={}, cwd=str(tmp_path), scope="p", now=1.0)
+    runtime.start(chart, caps={}, cwd=str(tmp_path), scope="p", now=1.0)
+    state = _probe({"cwd": str(tmp_path), "scope": "p", "now": 1.0})
     # The prompt renders the saved location as JSON, so a Windows path
     # appears with its backslashes escaped; compare in that form.
     assert json.dumps(selected) in state["choices"][0]["prompt"]
@@ -105,7 +120,8 @@ def test_current_records_override_before_continuing(tmp_path):
 
 def test_retry_rechecks_and_failed_preparation_reopens_choice(tmp_path):
     state, kw = _open(tmp_path)
-    state = _answer(state, kw, "retry")
+    _answer(state, kw, "retry")
+    state = _probe(kw)
     assert [choice["label"] for choice in state["choices"]] == ["workspace-check"]
     state = runtime.select(state["choices"][0]["instance"], "mismatch", reason="exit 1", **kw)
     state = _brief(state, kw)
@@ -175,7 +191,8 @@ def test_a_current_recommendation_carries_its_risk_sentence(tmp_path):
     state, kw = _open(tmp_path)
     # _open already reported the default brief; a second entry (retry from the
     # gate re-enters the loop) is what a current recommendation looks like
-    state = _answer(state, kw, "retry")
+    _answer(state, kw, "retry")
+    state = _probe(kw)
     state = runtime.select(state["choices"][0]["instance"], "mismatch",
                            reason="exit 1", **kw)
     state = _brief(state, kw, brief)
@@ -284,3 +301,42 @@ def test_stack_only_restores_location_before_selecting_work(tmp_path):
     state = runtime.status(**kw)
     assert state["choices"][0]["label"] == "stack-round"
     assert json.dumps(selected) in state["choices"][0]["prompt"]
+
+
+
+# --------------------------------------------------------------------------- #
+# the engine's probe (claunch-1uvx5.5)
+# --------------------------------------------------------------------------- #
+def test_the_probe_reads_the_runs_own_data():
+    doc = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=frontend._Loader)
+    probe = _find(doc["procedures"]["workspace"], "workspace-probe")["wait"]
+    assert probe["probe"] == ["claunch", "workspace", "check", "--from-run"]
+    assert probe["undecided_max"] == 1 and probe["poll"] > probe["seconds"]
+    route = _find(doc["procedures"]["workspace"], "workspace-probe-route")["cond"]
+    assert route[-1]["else"]["id"] == "workspace-check"
+
+
+def test_a_matching_probe_goes_on_without_a_choice(tmp_path):
+    _state, kw = _start_open(tmp_path)
+    state = _probe(kw, 0, "match")
+    assert not state.get("choices") and not state.get("asks")
+    assert [task["label"] for task in state["tasks"]] == ["after-workspace"]
+
+
+def test_a_mismatch_probe_goes_to_the_brief_without_a_choice(tmp_path):
+    """1 is "not yet" to a wait: the deadline closes it with the exit."""
+    _state, kw = _start_open(tmp_path)
+    _probe(kw, 1, "issue repository: mismatch")
+    state = _probe(kw, 1, "issue repository: mismatch", late=12.0)
+    assert not state.get("choices")
+    state = _brief(state, kw)
+    assert state["asks"][0]["label"].endswith("workspace-gate")
+
+
+def test_a_late_pass_still_reads_the_first_answer(tmp_path):
+    """A daemon pass later than the probe's seconds applies the first
+    answer before the deadline (runtime, claunch-1uvx5.5)."""
+    _state, kw = _start_open(tmp_path)
+    state = _probe(kw, 0, "match", late=60.0)
+    assert not state.get("choices")
+    assert [task["label"] for task in state["tasks"]] == ["after-workspace"]

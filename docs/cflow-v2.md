@@ -993,7 +993,15 @@ body:
   | 그 밖(2, 124, 127, 128 등) | 판정 불가 | 연속 판정 불가 횟수를 1 늘림(저널 `probe_undecided`). `undecided_max`(기본 3)에 닿으면 결과 `undecidable`로 끝남 |
 
 - `probe`와 `seconds`를 함께 쓰면 `seconds`는 상한이다. 그 안에 0이 나오지 않으면
-  결과 `timeout`으로 끝난다.
+  결과 `timeout`으로 끝난다. `timeout`의 값은 `seconds`·`polls`이고, 1을 한 번이라도
+  받았으면 `exit: 1`과 마지막 출력 끝부분 `output`이 더해진다(claunch-1uvx5.5).
+  그래서 한 번만 재는 프로브(`poll`이 `seconds`보다 길고 `undecided_max: 1`)는 결과와
+  값으로 0·1·그 밖의 코드를 모두 구분한다. 데몬 클럭의 패스는 런마다 차례로
+  프로브를 실행하므로 첫 패스가 `seconds`보다 늦게 닿을 수 있다. 한 번만 재는
+  프로브(`poll` ≥ `seconds`, `checks` 없음)는 그때도 한 번도 묻지 않은 채 기한으로
+  끝내지 않고, 그 틱에 잰 첫 답을 먼저 적용한다(1이면 다음 틱에 `timeout`). 여러 번
+  재는 wait(`poll` < `seconds`)는 종전대로 늦은 패스에서 `timeout`이다. 그 틱에 잰
+  답이 없으면 `timeout`이고 값에 `exit`이 없다 — 그 경우를 1로 읽지 않는다.
 - `undecidable`과 `timeout`은 비-ok 결과이므로 처리하는 곳(`on`, `catch`)이 없으면
   런이 `failed`로 끝난다. 정의는 둘을 명시적으로 처리한다 — 예: `improv-worker-v2`의
   `cut-wait`·`landed-wait`는 둘 다 `chooser: user` 선택(`cut-unreachable`,
@@ -2534,6 +2542,12 @@ wrapup으로)다. land의 `landing-channel`(`integration-request`·`await-landin
 (gds6-l9uv): 사람만 답하는 `landing-channel-join-gate`가 300초 `timeout` 안에 서고
 무응답은 승인과 같다. 승인하면 `landing-channel-join-open`이 그 메시에 가입해
 수신자와만 잇고, 거절·가입 실패(`no-join`)는 no-channel과 같은 질문으로 간다.
+채널 판정은 엔진의 프로브가 먼저 한다(claunch-1uvx5.5): `landing-channel-probe`가
+`claunch gate landing-target --channel`을 한 번 실행하고, 그 종료 코드(0 connected,
+1 수신자 없음, 3 `channel.join` 있음, 4 채널 없음)가 `landing-channel-decide`에서
+`data.landing_channel.state`를 정한다. 그 밖의 코드(2 판정 불가, 프로브 시간 초과,
+`--channel`을 모르는 낡은 게이트 사본)에서만 에이전트 선택 `landing-channel`이 서고,
+그 선택도 같은 값을 쓴다. 갈래의 실행은 `landing-channel-apply` 하나가 한다.
 
 착지 채널은 두 시점에 데몬이 연결한다(claunch-4ec0k). (1) 생성: v2 워커 자식은
 `relation`이 `stacked`든 `independent`든 `onboard._join`이 `landing_route.Router`로
@@ -4970,8 +4984,11 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
   셸이 JSON을 전개하지 않고도 cmd.exe에서 같은 명령이 된다. 이 체크아웃에 없는
   커밋이면 판정 불가(2)이고, 「아직」(1)도 「착지」(0)도 아니다 — 재지 못한 것을
   판정으로 밀지 않는다는 이 게이트의 규칙이 그대로다. `improv-worker-v2`의 `land`는
-  「착지 요청을 받을 세션이 없다」(`no-target`) 갈래 첫 자리에서 이 명령으로
-  에이전트가 `landed`를 고른 근거를 다시 잰다(`already-merged-check`의 `verify`).
+  「착지 요청을 받을 세션이 없다」(`no-target`) 갈래 첫 자리와 `landing` 바로 앞
+  (`already-merged`)에서 이 명령을 엔진의 프로브(`landing-target-landed-recheck`)로
+  한 번 잰다 — 0이고 커밋 기록이 있으면 `confirm-landed`를 거쳐 `landed`로 끝내고,
+  그 밖의 코드는 다음 단계로 간다. 예전에는 에이전트 선택(`chooser: agent`)과 그
+  근거를 다시 재는 작업(`already-merged-check`)이었다(claunch-1uvx5.4).
 - 웹 UI: 런 패널의 컬렉션 표는 값이 http(s) URL인 필드를 텍스트에서 빼고 새 탭
   링크로 보인다. `url`·`pr_url`이 `/pull/<N>` 형태면 링크 이름은 `PR #N`(번호는
   같은 행의 `number`·`pr_number`가 우선)이고, 그 밖의 URL은 필드 이름이다. 그래서
