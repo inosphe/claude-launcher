@@ -59,6 +59,16 @@ def _free_port() -> int:
     return port
 
 
+#: Budget for a real daemon process to answer /api/health after Popen.
+#: Measured solo on this machine (claunch-bog3f.1, three runs): the first
+#: daemon took 8.9 / 10.1 / 12.2 s and the second 0.0-0.6 s after it. Inside a
+#: sweep (two workers next to other sessions' pytest) the first boot exceeded
+#: the old shared 30 s budget and the whole test failed at 30.64 s. The boot
+#: wait is a readiness wait, so a longer budget costs nothing on a healthy run;
+#: a daemon that died is caught at once by _wait_daemon_up's poll().
+DAEMON_BOOT_TIMEOUT = 120.0
+
+
 def _wait(cond, what: str, timeout: float = 30.0, poll: float = 0.05):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -114,6 +124,28 @@ def _daemon_up(home: Path, instance: str) -> bool:
         return False
 
 
+def _wait_daemon_up(home: Path, instance: str, proc, log_path: Path) -> None:
+    """Wait for one daemon to serve; on failure say why, with its log tail."""
+    deadline = time.monotonic() + DAEMON_BOOT_TIMEOUT
+    started = time.monotonic()
+    while time.monotonic() < deadline:
+        if _daemon_up(home, instance):
+            return
+        if proc.poll() is not None:
+            break
+        time.sleep(0.05)
+    try:
+        tail = log_path.read_text(encoding="utf-8", errors="replace")[-3000:]
+    except OSError as exc:
+        tail = f"<log unreadable: {exc}>"
+    state = ("exited with code %s" % proc.returncode if proc.poll() is not None
+             else "still running")
+    raise AssertionError(
+        f"daemon instance {instance!r} did not serve within "
+        f"{time.monotonic() - started:.1f}s (budget {DAEMON_BOOT_TIMEOUT:.0f}s); "
+        f"process {state}\n--- {log_path.name} tail ---\n{tail}")
+
+
 def test_mesh_between_two_daemon_processes(home, tmp_path):
     # shared config file: harness for the echo child + a fast idle threshold
     # so mesh delivery does not sit out the default 2s settle per message
@@ -146,10 +178,11 @@ def test_mesh_between_two_daemon_processes(home, tmp_path):
     )
     proc_a = proc_b = None
     try:
-        proc_a = _spawn_daemon("a", relay_port, "pca", tmp_path / "daemon-a.log")
-        proc_b = _spawn_daemon("b", relay_port, "pcb", tmp_path / "daemon-b.log")
-        _wait(lambda: _daemon_up(home, "a"), "daemon instance 'a' to serve")
-        _wait(lambda: _daemon_up(home, "b"), "daemon instance 'b' to serve")
+        log_a, log_b = tmp_path / "daemon-a.log", tmp_path / "daemon-b.log"
+        proc_a = _spawn_daemon("a", relay_port, "pca", log_a)
+        proc_b = _spawn_daemon("b", relay_port, "pcb", log_b)
+        _wait_daemon_up(home, "a", proc_a, log_a)
+        _wait_daemon_up(home, "b", proc_b, log_b)
 
         ca = _client_for(home, "a")
         cb = _client_for(home, "b")
