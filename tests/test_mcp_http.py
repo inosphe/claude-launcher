@@ -306,6 +306,25 @@ def test_the_sweep_drops_idle_mcp_sessions(daemon_mode):
     assert ep.mcp_session("s-a", fresh).id == fresh
 
 
+def test_mcp_idle_seconds_reads_the_last_use_and_none_without_one(daemon_mode):
+    """The cflow2 clock's MCP liveness signal (claunch-5qb5u): the age of a
+    session's last /mcp call, and None when this daemon holds no MCP session
+    for it (never initialized, or swept past MCP_SESSION_IDLE)."""
+    clock = _Clock()
+    ep = _endpoint(clock)
+    assert ep.mcp_idle_seconds("s-a") is None
+    mcp_id = ep.open_mcp_session("s-a")
+    clock.now += 120.0
+    ep.open_mcp_session("s-b")        # another session's use does not renew it
+    assert ep.mcp_idle_seconds("s-a") == 120.0
+    clock.now += 30.0
+    ep.mcp_session("s-a", mcp_id)     # a call renews it
+    assert ep.mcp_idle_seconds("s-a") == 0.0
+    clock.now += mcp_endpoint.MCP_SESSION_IDLE + 1
+    assert ep.sweep_mcp() == 2
+    assert ep.mcp_idle_seconds("s-a") is None
+
+
 def test_a_fifth_mcp_session_drops_the_least_recently_used(daemon_mode):
     clock = _Clock()
     ep = _endpoint(clock)
