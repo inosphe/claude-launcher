@@ -273,3 +273,88 @@ def test_window_limits_api(home, tmp_path):
             await sub_client.close()
 
     asyncio.run(run())
+
+
+# ---- the config limits are read once per pass (claunch-igq4t) ----------- #
+#
+# ``_process_queue`` asks for the limits once per queued entry, and each of
+# those reads used to call ``store.daemon_config()`` twice. The tests below
+# count those calls: the config-derived part is reused for
+# ``LIMITS_CONFIG_TTL``, an override lays over it without a read, and an
+# injected source (a test's own caps/limits) is never cached.
+
+def _counting_config(monkeypatch, **values) -> list:
+    calls: list = []
+
+    def config():
+        calls.append(1)
+        return dict(window_mod.DEFAULT_LIMITS, window_sweep_cap=1,
+                    window_targeted_cap=0, **values)
+
+    monkeypatch.setattr(window_mod.store, "daemon_config", config)
+    return calls
+
+
+def _frozen(w) -> list:
+    """Give ``w`` a clock the test walks, and clear the cached config limits."""
+    clock = [1000.0]
+    w._clock = lambda: clock[0]
+    w._config_limits = None
+    return clock
+
+
+def test_the_config_limits_are_read_once_per_ttl(tmp_path, monkeypatch):
+    calls = _counting_config(monkeypatch, window_worker_budget=8)
+    w = WindowManager(None, state_path=tmp_path / "window.json", cores=32)
+    # The constructor already read the config once (it publishes the limits),
+    # so the cold path starts here.
+    clock = _frozen(w)
+    calls.clear()
+    for _ in range(10):
+        assert w._limits()["worker_budget"] == 8
+        clock[0] += window_mod.LIMITS_CONFIG_TTL / 20
+    # One read for the caps, one for the limits; the other eight calls are
+    # served from the cache.
+    assert len(calls) == 2
+
+
+def test_the_config_limits_are_read_again_after_the_ttl(tmp_path, monkeypatch):
+    calls = _counting_config(monkeypatch, window_worker_budget=8)
+    w = WindowManager(None, state_path=tmp_path / "window.json", cores=32)
+    clock = _frozen(w)
+    assert w._limits()["worker_budget"] == 8
+    calls.clear()
+    clock[0] += window_mod.LIMITS_CONFIG_TTL + 0.01
+    assert w._limits()["worker_budget"] == 8
+    assert len(calls) == 2
+
+
+def test_an_override_lands_before_the_cache_expires(tmp_path, monkeypatch):
+    calls = _counting_config(monkeypatch, window_worker_budget=8)
+    w = WindowManager(None, state_path=tmp_path / "window.json", cores=32)
+    _frozen(w)
+    assert w._limits()["worker_budget"] == 8
+    calls.clear()
+    w.set_limits({"worker_budget": 12})
+    assert w._all_limits()["worker_budget"] == 12
+    # The override is laid over the cached config part, so setting it needs
+    # no config read even though the cache is still fresh.
+    assert len(calls) == 0
+
+
+def test_an_injected_limits_source_is_read_on_every_call(tmp_path):
+    shape = dict(window_mod.DEFAULT_LIMITS, worker_budget=4)
+    seen: list = []
+
+    def limits():
+        seen.append(1)
+        return dict(shape)
+
+    w = WindowManager(
+        None, caps=lambda: (1,), limits=limits,
+        state_path=tmp_path / "window.json", cores=32,
+    )
+    w._limits()
+    before = len(seen)
+    w._limits()
+    assert len(seen) == before + 1
