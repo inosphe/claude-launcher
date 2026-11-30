@@ -216,11 +216,48 @@ _poll = threading.local()
 def begin_poll() -> None:
     """Open a list build's scope (called where the build assembles its rows)."""
     _poll.checkouts = {}
+    _poll.branches = {}
 
 
 def end_poll() -> None:
     """Close it; the TTL cache is the answer again."""
     _poll.checkouts = None
+    _poll.branches = None
+
+
+#: How long a directory's checked-out branch is reused outside a build. A
+#: worktree is cut once and an agent switches branches at most a few times a
+#: turn, while :func:`by_branch` asks for the same handful of directories once
+#: per row of every session list: measured 20.6 ms per call here (a ``git``
+#: fork), which is the dominant per-row cost of the rail's build
+#: (claunch-igq4t, 2026-11-30).
+BRANCH_TTL = 30.0
+_branches: Dict[str, Tuple[Optional[str], float]] = {}
+
+
+def _branch_at(path: str) -> Optional[str]:
+    """The branch checked out at ``path``, read at most once per build.
+
+    Inside a build (:func:`begin_poll`) the reading is kept for the whole
+    build, however many rows ask -- the branches a build sees cannot move
+    under it without a git write, and one was never observed mid-build.
+    Outside one the :data:`BRANCH_TTL` cache answers; a miss forks git, as
+    before.
+    """
+    key = _norm(path)
+    poll = getattr(_poll, "branches", None)
+    if poll is not None and key in poll:
+        return poll[key]
+    now = time.monotonic()
+    hit = _branches.get(key)
+    if hit is not None and now - hit[1] < BRANCH_TTL:
+        value = hit[0]
+    else:
+        value = cflow_landing.branch(path)
+        _branches[key] = (value, now)
+    if poll is not None:
+        poll[key] = value
+    return value
 
 
 def _own_branch(branch: Optional[str], session: str,
@@ -306,7 +343,7 @@ def by_branch(home: str, session: str) -> Optional[str]:
     # would answer with an older round's checkout left behind by a previous
     # round of this same session.
     names = _session_names()
-    if _own_branch(cflow_landing.branch(home), session, names):
+    if _own_branch(_branch_at(home), session, names):
         return None
     # Only a session that inherited ANOTHER checkout is searched for. A session
     # started at the repository's main checkout works there until a recorded
