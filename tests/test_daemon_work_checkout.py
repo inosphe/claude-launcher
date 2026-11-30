@@ -16,6 +16,8 @@ import asyncio
 import json
 import os
 import subprocess
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,6 +54,7 @@ def repo(tmp_path):
 
 @pytest.fixture(autouse=True)
 def _fresh_caches():
+    work_checkout.end_poll()
     work_checkout._reads.clear()
     work_checkout._repos.clear()
     work_checkout._names_cache.clear()
@@ -871,6 +874,209 @@ def test_a_session_already_on_its_own_round_branch_has_not_moved(
     path = _transcript(tmp_path / "t.jsonl", {"cwd": str(worker)})
     monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: path)
     assert work_checkout.of(_spawned("s2", worker)) is None
+
+
+def _two_round_checkouts(tmp_path, monkeypatch):
+    """A repository, and two round checkouts for ``s2``: ``s2-old`` committed
+    earlier and ``s2-new`` later, with the times pinned so the answer cannot
+    depend on how fast the test runs."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "master")
+    _git(root, "config", "user.email", "t@example.com")
+    _git(root, "config", "user.name", "t")
+    (root / "a.txt").write_text("a\n", encoding="utf-8")
+    _git(root, "add", "a.txt")
+    _git(root, "commit", "-q", "-m", "base")
+    parent = tmp_path / "s1-checkout"
+    _git(root, "worktree", "add", "-q", "-b", "s1-round", str(parent))
+    old = tmp_path / "s2-old"
+    _git(root, "worktree", "add", "-q", "-b", "s2-old", str(old))
+    new = tmp_path / "s2-new"
+    _git(root, "worktree", "add", "-q", "-b", "s2-new", str(new))
+    for tree, when in ((old, "2026-01-01T00:00:00+0000"),
+                       (new, "2026-02-01T00:00:00+0000")):
+        (tree / "x.txt").write_text(when + "\n", encoding="utf-8")
+        _git(tree, "add", "x.txt")
+        env = {"GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when}
+        subprocess.run(["git", "-C", str(tree), "commit", "-q", "-m", when],
+                       check=True, env={**os.environ, **env})
+    work_checkout._checkout_cache.clear()
+    work_checkout._names_cache.clear()
+    monkeypatch.setattr(work_checkout, "_session_names", lambda **_k: frozenset())
+    return root, parent, old, new
+
+
+def _counted_git(monkeypatch):
+    calls = []
+    real = work_checkout._git
+
+    def counted(cwd, *args):
+        calls.append((str(cwd), args))
+        return real(cwd, *args)
+
+    monkeypatch.setattr(work_checkout, "_git", counted)
+    return calls
+
+
+def test_by_branch_reads_the_round_times_in_one_git_call(tmp_path, monkeypatch):
+    """claunch-gfm8r: two of a session's rounds are compared from ONE
+    ``for-each-ref`` over its branch names -- no ``rev-parse``/``log`` per
+    candidate (two child processes each)."""
+    _root, parent, old, new = _two_round_checkouts(tmp_path, monkeypatch)
+    calls = _counted_git(monkeypatch)
+    assert work_checkout.by_branch(str(parent), "s2") == str(new)
+    refs = [c for c in calls if c[1] and c[1][0] == "for-each-ref"]
+    assert len(refs) == 1
+    assert not [c for c in calls if c[1] and c[1][0] in ("log", "rev-parse")]
+    assert str(new) != str(old)
+
+
+def test_a_branch_named_exactly_for_the_session_is_in_the_ref_read(tmp_path, monkeypatch):
+    """``_own_branch`` accepts a branch named exactly for the session, so the
+    one-call read has to ask for that name as well as ``<session>-*``."""
+    _root, parent, old, new = _two_round_checkouts(tmp_path, monkeypatch)
+    exact = tmp_path / "s2"
+    _git(tmp_path / "repo", "worktree", "add", "-q", "-b", "s2", str(exact))
+    (exact / "e.txt").write_text("e\n", encoding="utf-8")
+    _git(exact, "add", "e.txt")
+    env = {"GIT_COMMITTER_DATE": "2026-03-01T00:00:00+0000",
+           "GIT_AUTHOR_DATE": "2026-03-01T00:00:00+0000"}
+    subprocess.run(["git", "-C", str(exact), "commit", "-q", "-m", "exact"],
+                   check=True, env={**os.environ, **env})
+    work_checkout._checkout_cache.clear()
+    assert work_checkout.by_branch(str(parent), "s2") == str(exact)
+
+
+def test_the_ref_read_keeps_the_ownership_filter(tmp_path, monkeypatch):
+    """The glob matches ``s2-r-round`` for ``s2``, but the longer session name
+    owns it: the list is filtered through ``_own_branch`` after the read."""
+    root, parent, old, new = _two_round_checkouts(tmp_path, monkeypatch)
+    child = tmp_path / "s2-r-round"
+    _git(root, "worktree", "add", "-q", "-b", "s2-r-round", str(child))
+    work_checkout._checkout_cache.clear()
+    monkeypatch.setattr(work_checkout, "_session_names",
+                        lambda **_k: frozenset({"s2", "s2-r"}))
+    assert work_checkout.by_branch(str(parent), "s2") == str(new)
+    assert work_checkout.by_branch(str(parent), "s2-r") == str(child)
+
+
+def _later_round(tmp_path, branch, when="2026-04-01T00:00:00+0000"):
+    """A checkout of ``branch`` for ``s2``, committed after both rounds of
+    :func:`_two_round_checkouts`, so it is the one the answer must name."""
+    root = tmp_path / "repo"
+    tree = tmp_path / branch.replace("/", "-")
+    _git(root, "worktree", "add", "-q", "-b", branch, str(tree))
+    (tree / "x.txt").write_text(when + "\n", encoding="utf-8")
+    _git(tree, "add", "x.txt")
+    env = {"GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when}
+    subprocess.run(["git", "-C", str(tree), "commit", "-q", "-m", when],
+                   check=True, env={**os.environ, **env})
+    work_checkout._checkout_cache.clear()
+    return tree
+
+
+def test_a_gist_with_a_slash_is_read(tmp_path, monkeypatch):
+    """``refs/heads/<session>-*`` matches with FNM_PATHNAME, so ``*`` stops at
+    ``/`` and ``s2-fix/part`` was absent from the read -- ``by_branch`` fell to
+    None, which the caller reads as the recorded directory (claunch-1o6cs).
+    ``_own_branch`` accepts the slash, so the read must too."""
+    _root, parent, _old, _new = _two_round_checkouts(tmp_path, monkeypatch)
+    slashed = _later_round(tmp_path, "s2-fix/part")
+    assert work_checkout.by_branch(str(parent), "s2") == str(slashed)
+
+
+def test_a_tag_sharing_the_branch_name_does_not_hide_it(tmp_path, monkeypatch):
+    """``%(refname:short)`` prints ``heads/s2-tagged`` when the branch and a
+    tag share the short name, so the lookup missed the branch it was meant to
+    time. The full refname is stripped instead."""
+    _root, parent, _old, _new = _two_round_checkouts(tmp_path, monkeypatch)
+    tagged = _later_round(tmp_path, "s2-tagged")
+    _git(tmp_path / "repo", "tag", "s2-tagged")
+    assert work_checkout.by_branch(str(parent), "s2") == str(tagged)
+
+
+def test_an_unreadable_branch_list_is_no_answer(tmp_path, monkeypatch):
+    """The one read failing leaves the caller on the recorded directory, as
+    the per-candidate read did when HEAD came back empty."""
+    _root, parent, _old, _new = _two_round_checkouts(tmp_path, monkeypatch)
+    real = work_checkout._git
+
+    def failing(cwd, *args):
+        if args and args[0] == "for-each-ref":
+            return None
+        return real(cwd, *args)
+
+    monkeypatch.setattr(work_checkout, "_git", failing)
+    assert work_checkout.by_branch(str(parent), "s2") is None
+
+
+def test_a_build_reads_each_repositorys_checkouts_once(repo, tmp_path, monkeypatch):
+    """claunch-gfm8r: a list build lasts longer than CHECKOUTS_TTL, so the TTL
+    used to expire inside one build and the repository was listed again for a
+    later row. Inside begin_poll/end_poll the list is read once."""
+    root, tree = repo
+    calls = _counted_git(monkeypatch)
+    work_checkout._checkout_cache.clear()
+    work_checkout.begin_poll()
+    try:
+        first = work_checkout._checkouts(str(tree))
+        # The build outlasts the TTL, which is what the scope exists for: make
+        # the TTL entry stale as that wait would, and the scope must still
+        # answer from its one read rather than list the repository again.
+        mine = work_checkout._repo(str(tree))
+        work_checkout._checkout_cache[mine] = (first, time.monotonic() - 60.0)
+        second = work_checkout._checkouts(str(tree), include_main=True)
+    finally:
+        work_checkout.end_poll()
+    reads = [c for c in calls if c[1] and c[1][0] == "worktree"]
+    assert len(reads) == 1
+    assert first and second
+
+
+def test_outside_a_build_the_checkout_ttl_still_expires(repo):
+    """The scope ends with the build: after end_poll the 5 s TTL is the rule
+    again, so a later call re-reads once it has expired."""
+    _root, tree = repo
+    work_checkout._checkout_cache.clear()
+    work_checkout._checkouts(str(tree))
+    mine = work_checkout._repo(str(tree))
+    assert mine in work_checkout._checkout_cache
+    stale = time.monotonic() - 60.0
+    work_checkout._checkout_cache[mine] = (work_checkout._checkout_cache[mine][0], stale)
+    # The build reads into its own scope and leaves the TTL entry alone.
+    work_checkout.begin_poll()
+    work_checkout._checkouts(str(tree))
+    work_checkout.end_poll()
+    assert work_checkout._checkout_cache[mine][1] == stale
+    # Back outside the build, the expired entry is replaced by a fresh read.
+    work_checkout._checkouts(str(tree))
+    assert work_checkout._checkout_cache[mine][1] > stale
+
+
+def test_the_build_scope_is_per_thread(repo):
+    """The session list assembles its rows on the build thread; a read from
+    another thread must not share -- or lose -- that thread's read."""
+    root, tree = repo
+    work_checkout._checkout_cache.clear()
+    work_checkout.begin_poll()
+    try:
+        work_checkout._checkouts(str(tree))
+        seen = {}
+        def read():
+            seen["calls"] = []
+            wrapped = work_checkout._git
+            work_checkout._git = lambda cwd, *a: (seen["calls"].append(a[0] if a else ""), wrapped(cwd, *a))[1]
+            try:
+                work_checkout._checkouts(str(tree))
+            finally:
+                work_checkout._git = wrapped
+        thread = threading.Thread(target=read)
+        thread.start()
+        thread.join()
+        assert seen["calls"] == ["worktree"]
+    finally:
+        work_checkout.end_poll()
 
 
 def test_a_tilde_reason_names_the_same_repository(repo, tmp_path, monkeypatch):
