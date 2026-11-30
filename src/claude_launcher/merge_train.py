@@ -285,6 +285,25 @@ def supports_train(checkout: str) -> bool:
     return '"--train"' in text or "'--train'" in text
 
 
+def supports_prepare(checkout: str) -> bool:
+    """Whether the checkout's tool can prepare its train worktree before the grant.
+
+    Read from the file, not run, like :func:`supports_train`: an older tool
+    would answer ``--prepare`` with argparse's exit 2 and the train would never
+    measure (claunch-zi78r)."""
+    try:
+        text = (Path(checkout) / TOOL_PATH).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return '"--prepare"' in text or "'--prepare'" in text
+
+
+def prepare_argv(command: Sequence[str], base: str, tips: Sequence[str],
+                 scratch: Optional[str] = None) -> List[str]:
+    """The train's argv in its prepare mode: build the worktree, measure nothing."""
+    return [*train_argv(command, base, tips, scratch), "--prepare"]
+
+
 # --- git helpers ------------------------------------------------------------
 
 def _git(repo: str, *args: str, timeout: float = 60) -> subprocess.CompletedProcess:
@@ -870,6 +889,26 @@ def receipt_path(scratch: str, tid: str) -> Path:
     return Path(scratch) / f"merge-train-{tid}.json"
 
 
+def prepare_env(session: Optional[str] = None) -> Dict[str, str]:
+    """The tool's environment with no window identity in it.
+
+    The preparation runs before the grant is asked for (claunch-zi78r), so a
+    grant this process inherited from whoever started the daemon must not ride
+    along: a nested process reading ``CLAUNCH_WINDOW_GRANT_ID`` would believe a
+    window covers it, and the install would count against a grant the train has
+    not taken."""
+    from . import test_window
+
+    env = tool_env(session=session)
+    for name in (test_window.WINDOW_MODE_ENV, test_window.WINDOW_GRANT_ENV,
+                 test_window.WINDOW_CLASS_ENV, test_window.WINDOW_WORKERS_ENV,
+                 test_window.WINDOW_REPORT_ENV, test_window.WINDOW_RESULT_FILE_ENV,
+                 test_window.WINDOW_REQUESTED_BY_ENV, test_window.WINDOW_BORROW_ENV,
+                 test_window.WINDOW_DEFER_RUNNER_ENV):
+        env.pop(name, None)
+    return env
+
+
 def run_train(store: Store, tid: str, scratch: str, *,
               command: Sequence[str] = DEFAULT_COMMAND,
               tool_runner: Callable[..., Any] = subprocess.run,
@@ -878,9 +917,14 @@ def run_train(store: Store, tid: str, scratch: str, *,
               timeout: float = TOOL_TIMEOUT,
               window_wait: Optional[float] = None,
               workers: int = WORKERS) -> Dict[str, Any]:
-    """Measure one train: take one targeted window grant for the principal
-    :data:`PRINCIPAL`, run the tool once under it, write the receipt, record
-    the verdicts. Returns the receipt."""
+    """Measure one train: prepare outside the grant, take one targeted window
+    grant for the principal :data:`PRINCIPAL`, run the tool once under it, write
+    the receipt, record the verdicts. Returns the receipt.
+
+    Preparation (the checkout's own dependency install, claunch-zi78r) runs
+    first, without a grant, when the checkout's tool answers ``--prepare``; the
+    measurement then reuses that worktree. A preparation that fails leaves the
+    grant untaken."""
     from . import test_window
 
     train = store.train(tid)
@@ -899,33 +943,55 @@ def run_train(store: Store, tid: str, scratch: str, *,
                if not ensure(train["checkout"], m["tip"], m.get("branch") or "")]
     grant = None
     tool_started: Optional[float] = None
+    train_scratch = str(Path(scratch) / f"train-{tid}")
     if missing:
         result = {"exit": 2, "output": "merge-train: cannot resolve " + " ".join(missing)}
     else:
-        env = tool_env(session=train_session(tid))
-        env[test_window.WINDOW_REQUESTED_BY_ENV] = PRINCIPAL
-        try:
-            grant = (acquire or test_window.acquire)(
-                test_window.TARGETED, label=f"merge-train {tid}", session=None,
-                wait=timeout if window_wait is None else window_wait,
-                priority=PRIORITY, workers=max(1, int(workers)))
-        except test_window.WindowUnavailable as exc:
-            result = {"exit": 2, "output": f"merge-train: no window grant: {exc}"}
+        # claunch-zi78r: the installation is not a test run, so it happens
+        # before the grant is asked for. A train that held the grant through
+        # ``npm ci`` kept every other targeted run of the machine waiting for
+        # an install (measured: 33 of 48 held minutes on train
+        # 20261130-060626-3c2b7f). A tool without the mode keeps the old order.
+        prep: Optional[Dict[str, Any]] = None
+        tips = [m["tip"] for m in train["members"]]
+        if supports_prepare(train["checkout"]):
+            prep_started = time.time()
+            prep = run_tool(prepare_argv(command, train["base"], tips, scratch=train_scratch),
+                            cwd=train["checkout"], env=prepare_env(session=train_session(tid)),
+                            timeout=timeout, runner=tool_runner)
+            receipt["prepare"] = {"exit": prep["exit"],
+                                  "seconds": round(time.time() - prep_started, 3),
+                                  "output_head": (prep["output"] or "")[:RECEIPT_HEAD]}
+            receipt["prepare_seconds"] = receipt["prepare"]["seconds"]
+        if prep is not None and prep["exit"] != 0:
+            # Nothing was measured, so the grant was never taken: the members
+            # go back to the queue and the repository is not starved.
+            result = {"exit": prep["exit"] if prep["exit"] > 0 else 2,
+                      "output": "merge-train: preparation failed\n" + (prep["output"] or "")}
         else:
-            env = grant.child_env(env)
-            # The tool runs several pytest processes; none of them owns the result.
-            env.pop(test_window.WINDOW_REPORT_ENV, None)
-            receipt["grant"] = {"id": grant.grant_id, "advisory_n": grant.advisory_n,
-                                "wait_seconds": grant.wait_seconds}
-            argv = train_argv(command, train["base"], [m["tip"] for m in train["members"]],
-                              scratch=str(Path(scratch) / f"train-{tid}"))
-            receipt["argv"] = argv
-            tool_started = time.time()
+            env = tool_env(session=train_session(tid))
+            env[test_window.WINDOW_REQUESTED_BY_ENV] = PRINCIPAL
             try:
-                result = run_tool(argv, cwd=train["checkout"], env=env, timeout=timeout,
-                                  runner=tool_runner)
-            finally:
-                grant.release()
+                grant = (acquire or test_window.acquire)(
+                    test_window.TARGETED, label=f"merge-train {tid}", session=None,
+                    wait=timeout if window_wait is None else window_wait,
+                    priority=PRIORITY, workers=max(1, int(workers)))
+            except test_window.WindowUnavailable as exc:
+                result = {"exit": 2, "output": f"merge-train: no window grant: {exc}"}
+            else:
+                env = grant.child_env(env)
+                # The tool runs several pytest processes; none of them owns the result.
+                env.pop(test_window.WINDOW_REPORT_ENV, None)
+                receipt["grant"] = {"id": grant.grant_id, "advisory_n": grant.advisory_n,
+                                    "wait_seconds": grant.wait_seconds}
+                argv = train_argv(command, train["base"], tips, scratch=train_scratch)
+                receipt["argv"] = argv
+                tool_started = time.time()
+                try:
+                    result = run_tool(argv, cwd=train["checkout"], env=env, timeout=timeout,
+                                      runner=tool_runner)
+                finally:
+                    grant.release()
     # claunch-cg39l (s7431 review): three intervals, each named for what it
     # measures. ``wait_seconds`` is the dwell between the train's creation and
     # the tool's start -- the window queue plus anything else -- and
