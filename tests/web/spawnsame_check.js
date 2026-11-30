@@ -457,9 +457,15 @@ check("...and a start-input seed with it",
         none.images.length === 0 && none.files.length === 0 && asked.length === 0);
 
   /* openSpawnSame puts them on the seed before the box opens. */
-  const made = [], readFor = [];
+  const made = [], readFor = [], rowFor = [];
   const octx = {
-    spawnSameSeed: (s) => ({ name: "", task: s.task }),
+    spawnSameSeed: (s, railRow) => ({ name: "", task: s.task, railRow }),
+    // The rail row is read on the press (claunch-1e560): the poll's answer
+    // leaves an ended session with nothing open out.
+    spawnSameRailRow: async (name) => {
+      rowFor.push(name);
+      return name === "s8" ? { workflow: "w8" } : null;
+    },
     spawnSameAttachments: async (name) => {
       readFor.push(name);
       if (name === "bare") {
@@ -489,6 +495,29 @@ check("...and a start-input seed with it",
   check("an exited session opens the New session tab with the same seed",
         made[0].tab === "new"
         && first((made[0].seed || {}).opening_files, "name") === "f.txt", made[0]);
+  check("...seeded from the rail row read for it (claunch-1e560)",
+        eq(rowFor, ["s9", "s8"]) && ((made[0].seed || {}).railRow || {}).workflow === "w8",
+        rowFor);
+
+  /* spawnSameRailRow: the poll's cached row when there is one, else one
+     narrowed request for the session's row (claunch-1e560). */
+  const railAsked = [];
+  const rctx = {
+    cflow2RailCache: { live: { workflow: "cached" } },
+    encodeURIComponent,
+    api: async (path) => {
+      railAsked.push(path);
+      return { ok: true, json: async () => ({ rows: { "old one": { workflow: "w" } } }) };
+    },
+  };
+  vm.createContext(rctx);
+  vm.runInContext(slice("spawnSameRailRow") + "\nthis.f = spawnSameRailRow;", rctx);
+  check("spawnSameRailRow serves a cached row without asking",
+        ((await rctx.f("live")) || {}).workflow === "cached" && railAsked.length === 0,
+        railAsked);
+  check("...and asks include=all for one session the poll leaves out",
+        ((await rctx.f("old one")) || {}).workflow === "w"
+        && eq(railAsked, ["/api/cflow2/rail?include=all&session=old%20one"]), railAsked);
   // An opening with no attachments still answers: both keys ride the seed as
   // empty lists, so the form clears instead of keeping the last session's
   // (claunch-4g9ek review).

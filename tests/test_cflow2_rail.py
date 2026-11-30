@@ -11,6 +11,7 @@ recomputed only when the run's state or chart file changed.
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 from types import SimpleNamespace
 
@@ -1106,10 +1107,17 @@ def test_the_default_rail_leaves_out_ended_sessions_with_nothing_open(proj, monk
         real = cflow2_web._rail_stamp
         monkeypatch.setattr(cflow2_web, "_rail_stamp",
                             lambda c, s: read.append(s) or real(c, s))
+        # Only the handler's own calls: the app's background tasks categorise
+        # every session on their own clock while the requests run.
         categorised = []
         real_category = api_mod.session_mod.session_category
-        monkeypatch.setattr(api_mod.session_mod, "session_category",
-                            lambda s: categorised.append(s.sdef.name) or real_category(s))
+
+        def category(s):
+            if sys._getframe(1).f_code.co_name == "h_cflow2_rail":
+                categorised.append(s.sdef.name)
+            return real_category(s)
+
+        monkeypatch.setattr(api_mod.session_mod, "session_category", category)
         auth = {"Authorization": "Bearer sekrit"}
 
         async def run():
