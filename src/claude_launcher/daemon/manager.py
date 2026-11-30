@@ -692,13 +692,15 @@ class SessionManager:
         #: two persists. A stamp that matches
         #: means every value the record carries still reads the same, so the
         #: stored dict is written again as it is; only the sessions that
-        #: changed are rebuilt. Keyed by name, and rebuilt each snapshot from
-        #: the sessions present then, so a removed session's record dies here
-        #: too. A pair (stamp, record) is always stored together, so two
-        #: threads persisting at once (the loop and the model-reconcile
-        #: worker) can only make one of them rebuild a record it could have
-        #: reused -- never reuse one whose stamp does not match.
-        self._registry_cache: Dict[str, Tuple[tuple, dict]] = {}
+        #: changed are rebuilt, on the persist thread (see :meth:`persist`).
+        #: Keyed by name, and rebuilt each snapshot from the sessions present
+        #: then, so a removed session's record dies here too. The pair is
+        #: stored with ``None`` while its build is in flight and replaced by
+        #: the (stamp, record) pair in one assignment, so two threads
+        #: persisting at once (the loop and the model-reconcile worker) can
+        #: only make one of them rebuild a record it could have reused --
+        #: never reuse one whose stamp does not match.
+        self._registry_cache: Dict[str, Tuple[tuple, Optional[dict]]] = {}
 
     @property
     def _pending_codex_claims(self) -> Dict[str, "_PendingClaim"]:
@@ -4750,22 +4752,29 @@ class SessionManager:
         # model-reconcile worker runs beside the loop's, and a dict that
         # changed size under that walk would raise.
         cache = self._registry_cache
-        fresh: Dict[str, Tuple[tuple, dict]] = {}
-        entries: List[dict] = []
+        fresh: Dict[str, Tuple[tuple, Optional[dict]]] = {}
+        entries: List[Optional[dict]] = []
+        #: ``(index, name, sdef, fields)`` for the sessions whose record the
+        #: cache could not supply. They are built on the persist thread, not
+        #: here: what crosses the thread boundary is the definition object
+        #: (``reconcile_models`` replaces it rather than editing it, and the
+        #: record is ``sdef.to_dict()`` of it) and the plain values read
+        #: above, so the event loop keeps only the read this cache needs to
+        #: tell a change from a repeat (claunch-3q2j2).
+        dirty: List[Tuple[int, str, SessionDef, dict]] = []
         for name, session in list(self._sessions.items()):
             fields = self._registry_fields(session)
             stamp = self._registry_stamp(session, fields)
             hit = cache.get(name)
-            if hit is not None and hit[0] == stamp:
+            if hit is not None and hit[0] == stamp and hit[1] is not None:
                 # Nothing the record reads has changed: write the record
-                # that was built last time instead of rebuilding it
-                # (claunch-3q2j2).
+                # that was built last time instead of rebuilding it.
                 fresh[name] = hit
                 entries.append(hit[1])
                 continue
-            entry = {"def": session.sdef.to_dict(), **fields}
-            fresh[name] = (stamp, entry)
-            entries.append(entry)
+            fresh[name] = (stamp, None)
+            dirty.append((len(entries), name, session.sdef, fields))
+            entries.append(None)
         self._registry_cache = fresh
         # Prune only in steady state: while a restore is still filling the
         # set, deleting the records not loaded yet would be the very clobber
@@ -4783,6 +4792,10 @@ class SessionManager:
         except RuntimeError:
             loop = None
         if loop is None or self.shutting_down:
+            # No thread to hand anything to: the snapshot is built here, and
+            # nothing is running that could be held up by it.
+            for name, stamp, record in self._fill_records(entries, dirty):
+                self._registry_cache[name] = (stamp, record)
             self._write_snapshot(seq, entries, prune, allow_empty)
             if not self.shutting_down:
                 self._run_change_hooks()
@@ -4792,8 +4805,49 @@ class SessionManager:
                 max_workers=1, thread_name_prefix="claunch-persist"
             )
         self._persist_executor.submit(
-            self._write_snapshot_then_notify, loop, seq, entries, prune, allow_empty
+            self._persist_job, loop, seq, entries, dirty, prune, allow_empty
         )
+
+    def _fill_records(
+        self, entries: List[Optional[dict]], dirty: List[Tuple[int, str, SessionDef, dict]]
+    ) -> List[Tuple[str, tuple, dict]]:
+        """Build the records the cache could not supply, in place.
+
+        This is the part of a persist that used to run on the event loop for
+        the whole fleet; it runs on the persist thread now, over the sessions
+        that changed only (claunch-3q2j2). Returns the built pairs so the
+        loop can put them in the cache."""
+        built: List[Tuple[str, tuple, dict]] = []
+        for index, name, sdef, fields in dirty:
+            record = {"def": sdef.to_dict(), **fields}
+            entries[index] = record
+            built.append((name, (id(sdef), fields), record))
+        return built
+
+    def _persist_job(
+        self, loop, seq: int, entries: List[Optional[dict]],
+        dirty: List[Tuple[int, str, SessionDef, dict]], prune: bool,
+        allow_empty: bool,
+    ) -> None:
+        """Build the snapshot's missing records, then write it -- the work
+        :attr:`_persist_executor`'s one thread does for a loop-side persist."""
+        try:
+            built = self._fill_records(entries, dirty)
+        except Exception:
+            log.exception("failed to build the session registry snapshot")
+            return
+        if built:
+            try:
+                loop.call_soon_threadsafe(self._adopt_records, built)
+            except RuntimeError:  # the loop closed while the build ran
+                pass
+        self._write_snapshot_then_notify(loop, seq, entries, prune, allow_empty)
+
+    def _adopt_records(self, built: List[Tuple[str, tuple, dict]]) -> None:
+        """Put records built on the persist thread into the cache."""
+        cache = self._registry_cache
+        for name, stamp, record in built:
+            cache[name] = (stamp, record)
 
     def _write_snapshot(self, seq: int, entries: List[dict], prune: bool,
                         allow_empty: bool) -> bool:

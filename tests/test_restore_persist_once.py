@@ -352,3 +352,44 @@ def test_a_removed_session_leaves_the_cache(home, monkeypatch):
     mgr.persist()
     mgr.flush_persist()
     assert set(mgr._registry_cache) == {"c1"}
+
+
+def test_the_snapshot_is_built_on_the_persist_thread(home, monkeypatch):
+    """The completion criterion for claunch-3q2j2: the snapshot's records are
+    built on the worker, not on the loop. What the loop keeps is the read
+    that tells a changed session from a repeat."""
+    _register_py_harness()
+    monkeypatch.setattr(Session, "start", lambda self, argv, env, cwd: None)
+    monkeypatch.setattr(SessionManager, "PERSIST_COALESCE_SECONDS", 0.05)
+    threads: list[str] = []
+    real = SessionDef.to_dict
+
+    def counting(self):  # noqa: ANN001 -- a method being wrapped
+        threads.append(threading.current_thread().name)
+        return real(self)
+
+    monkeypatch.setattr(SessionDef, "to_dict", counting)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=True)
+        for name in ("c1", "c2"):
+            mgr.create(SessionDef(name=name, harness="py", restore=True), restoring=True)
+        await asyncio.sleep(0.2)  # the coalesced persist fires
+        mgr.flush_persist()
+        await asyncio.sleep(0)  # the loop drains the cache adoption
+        # One session changes: exactly its record has to be built again.
+        mgr._sessions["c1"].adopting = {"sid": 1, "pid": 2, "argv": ["py", "-u"]}
+        threads.clear()
+        loop_thread = threading.get_ident()
+        mgr.persist()
+        mgr.flush_persist()
+        await asyncio.sleep(0)
+        return mgr, loop_thread
+
+    mgr, _loop_thread = asyncio.run(run())
+    assert threads, "the changed session's record was never built"
+    # Every build of this persist happened on the executor's thread, named
+    # "claunch-persist_<n>"; the loop's own thread is "MainThread" here.
+    assert all(name.startswith("claunch-persist") for name in threads), threads
+    # And it landed in the cache, so the next persist builds nothing.
+    assert mgr._registry_cache["c1"][1] is not None
