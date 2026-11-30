@@ -24,6 +24,28 @@ One SQLite file under the launcher home (not per daemon instance and not in a
 worktree), every workspace's records in it with the workspace's name, so the
 page can show one workspace or all of them. Records are read-only once
 written: a retrospective is a record of what a session saw at the time.
+
+Record format, version 2 (claunch-1uvx5.7/.8). A record also carries:
+
+* ``form`` -- ``full`` (the session picked ``retrospect`` at
+  improv-worker-v2's retro-choice and wrote one), ``quiet`` (it picked
+  ``skip``; ``claunch retrospection quiet`` filed one line with the pick's
+  reason and no agent turn was spent) or ``""`` (a record from before
+  this field: the old two-part retrospective).
+* ``facts`` -- the run's mechanical facts (:func:`retro_facts.run_facts`:
+  rounds and their wall time, per-node visits/seconds/rework, rejections,
+  human events, landing detours, failures, asks to a person, the
+  definition's digest). Filled by the engine side, never typed by the agent:
+  the quiet command passes them, and the daemon fills them from the run's
+  journal when a draft names its ``run`` and carries none.
+* ``signals`` -- the signal ids the facts show (:data:`retro_facts.SIGNALS`).
+* ``findings`` -- the agent's structured part, at most 10:
+  ``{node, problem, evidence, change, priority}``.
+
+Older records have none of the four (``{}``/``[]``/``""``); the
+retrospection workflow's collection parses their ``#### 제안`` blocks for a
+title, a node and a priority (:func:`retro_facts.legacy_findings`) and
+counts them apart as ``legacy``.
 """
 from __future__ import annotations
 
@@ -38,6 +60,11 @@ from typing import Optional
 from . import config
 
 TRIGGERS = ("run", "manual")
+FORMS = ("", "full", "quiet")
+PRIORITIES = ("", "P2", "P3", "P4")
+FINDING_KEYS = {"node": 200, "problem": 1000, "evidence": 1000, "change": 2000}
+MAX_FINDINGS = 10
+MAX_FACTS = 32 * 1024
 MAX_TITLE = 200
 MAX_BODY = 50_000
 MAX_LIST = 200
@@ -76,6 +103,24 @@ CREATE INDEX IF NOT EXISTS records_session ON records (session, created_at);
 """
 
 
+#: Columns added after the first schema (claunch-1uvx5.8), with their defaults
+#: -- what an old row reads as.
+_ADDED = (("form", "TEXT NOT NULL DEFAULT ''"), ("facts", "TEXT NOT NULL DEFAULT '{}'"),
+          ("signals", "TEXT NOT NULL DEFAULT '[]'"), ("findings", "TEXT NOT NULL DEFAULT '[]'"))
+
+
+def _migrate(db) -> None:
+    have = {r[1] for r in db.execute("PRAGMA table_info(records)")}
+    for name, decl in _ADDED:
+        if name not in have:
+            try:
+                db.execute(f"ALTER TABLE records ADD COLUMN {name} {decl}")
+            except sqlite3.OperationalError as exc:
+                # another connection added it between the read and the ALTER
+                if "duplicate column" not in str(exc):
+                    raise
+
+
 @contextmanager
 def connection(path: Optional[Path] = None):
     path = Path(path or db_path())
@@ -85,6 +130,7 @@ def connection(path: Optional[Path] = None):
         db.row_factory = sqlite3.Row
         try:
             db.executescript(_SCHEMA)
+            _migrate(db)
             with db:
                 yield db
         finally:
@@ -131,6 +177,47 @@ def _tags(value) -> list:
     return kept
 
 
+def _findings(value) -> list:
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > MAX_FINDINGS:
+        raise RetrospectionError(f"findings must be an array of at most {MAX_FINDINGS} objects")
+    out = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise RetrospectionError("each finding is an object {node, problem, evidence, change, priority}")
+        f = {k: _text(item.get(k), f"findings.{k}", cap) for k, cap in FINDING_KEYS.items()}
+        pri = str(item.get("priority") or "").strip().upper()
+        if pri not in PRIORITIES:
+            raise RetrospectionError("findings.priority must be P2, P3 or P4")
+        f["priority"] = pri
+        if not (f["problem"] or f["change"]):
+            raise RetrospectionError("a finding needs a problem or a change")
+        out.append(f)
+    return out
+
+
+def _facts(value) -> dict:
+    if value is None or value == "":
+        return {}
+    if not isinstance(value, dict):
+        raise RetrospectionError("facts must be an object")
+    if len(json.dumps(value, ensure_ascii=False)) > MAX_FACTS:
+        raise RetrospectionError(f"facts must be at most {MAX_FACTS} characters of JSON")
+    return value
+
+
+def _signals(value) -> list:
+    from . import retro_facts
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, list) or any(v not in retro_facts.SIGNALS for v in value):
+        raise RetrospectionError("signals must be a list of " + ", ".join(retro_facts.SIGNALS))
+    return [s for s in retro_facts.SIGNALS if s in value]
+
+
 def clean(body) -> dict:
     """A retrospection draft's payload as the store takes it.
 
@@ -144,6 +231,13 @@ def clean(body) -> dict:
     trigger = body.get("trigger") or "run"
     if trigger not in TRIGGERS:
         raise RetrospectionError("trigger must be one of " + ", ".join(TRIGGERS))
+    form = body.get("form") or ""
+    if form not in FORMS:
+        raise RetrospectionError("form must be full or quiet")
+    findings = _findings(body.get("findings"))
+    proposals = body.get("proposals")
+    if (proposals is None or proposals == "") and findings:
+        proposals = len(findings)
     return {
         "title": _text(body.get("title"), "title", MAX_TITLE, True),
         "body": _text(body.get("body"), "body", MAX_BODY, True),
@@ -152,8 +246,12 @@ def clean(body) -> dict:
         "workflow": _text(body.get("workflow"), "workflow", 200),
         "issue": _text(body.get("issue"), "issue", 200),
         "problems": _count(body.get("problems"), "problems"),
-        "proposals": _count(body.get("proposals"), "proposals"),
+        "proposals": _count(proposals, "proposals"),
         "tags": _tags(body.get("tags")),
+        "form": form,
+        "facts": _facts(body.get("facts")),
+        "signals": _signals(body.get("signals")),
+        "findings": findings,
     }
 
 
@@ -161,6 +259,15 @@ def _row(row, *, full=True) -> dict:
     out = dict(row)
     out["tags"] = json.loads(out["tags"])
     out["auto"] = bool(out["auto"])
+    for key, empty in (("facts", {}), ("signals", []), ("findings", [])):
+        try:
+            out[key] = json.loads(out.get(key) or "null") or empty
+        except ValueError:
+            out[key] = empty
+    out["form"] = out.get("form") or ""
+    if not full:
+        # the list stays light: the facts document is read with the record
+        out.pop("facts", None)
     if not full:
         body = out.pop("body")
         out["excerpt"] = body[:280]
@@ -177,10 +284,13 @@ def create(*, workspace: str, session: str, payload, draft: str = "", auto: bool
     with connection(path) as db:
         db.execute(
             "INSERT INTO records (id, workspace, session, trigger, run, workflow, issue, title, body, "
-            "problems, proposals, tags, draft, auto, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "problems, proposals, tags, draft, auto, created_at, form, facts, signals, findings) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (ident, workspace, session, value["trigger"], value["run"], value["workflow"], value["issue"],
              value["title"], value["body"], value["problems"], value["proposals"],
-             json.dumps(value["tags"], ensure_ascii=False), draft or "", 1 if auto else 0, _now()))
+             json.dumps(value["tags"], ensure_ascii=False), draft or "", 1 if auto else 0, _now(),
+             value["form"], json.dumps(value["facts"], ensure_ascii=False),
+             json.dumps(value["signals"]), json.dumps(value["findings"], ensure_ascii=False)))
         return get(ident, db=db)
 
 
@@ -222,6 +332,22 @@ def search(*, workspace: str = "", session: str = "", q: str = "", limit: int = 
         if len(out) >= limit:
             break
     return out
+
+
+def records(*, since: str = "", until: str = "", workflow: str = "", workspace: str = "",
+            path: Optional[Path] = None) -> list:
+    """Whole records (body, facts, findings) in a time window, oldest first --
+    the retrospection workflow's collection reads these. ``since``/``until``
+    are ISO timestamps compared with ``created_at``."""
+    sql, args = "SELECT * FROM records WHERE 1=1", []
+    for col, op, val in (("created_at", ">=", since), ("created_at", "<", until),
+                         ("workflow", "=", workflow), ("workspace", "=", workspace)):
+        if val:
+            sql += f" AND {col} {op} ?"
+            args.append(val)
+    with connection(path) as db:
+        rows = db.execute(sql + " ORDER BY created_at, rowid", args).fetchall()
+    return [_row(r) for r in rows]
 
 
 def facets(path: Optional[Path] = None) -> dict:

@@ -130,6 +130,34 @@ def apply(d: dict) -> dict:
     return {"workspace": ws.name, "items": items, **result}
 
 
+def retro_facts_for(session, payload):
+    """The run facts a retrospection draft is stored with (claunch-1uvx5.8):
+    the daemon fills them from the run's journal, so the agent never types
+    them. ``payload`` unchanged when it already carries ``facts``, names no
+    ``run``, or the run's journal is not under the session's directory (a
+    record without facts is what an old one is; the collection still
+    reads the journal when it finds it)."""
+    from .. import retro_facts
+
+    if not isinstance(payload, dict) or payload.get("facts") or not payload.get("run"):
+        return payload
+    cwd = getattr(getattr(session, "sdef", None), "cwd", "") or ""
+    if not cwd:
+        return payload
+    try:
+        slot = retro_facts.find_run(cwd, str(payload["run"]))
+        facts = retro_facts.slot_facts(slot) if slot is not None else None
+    except Exception:  # a journal that cannot be read leaves the record as before
+        log.warning("retrospection facts for run %s not read", payload.get("run"), exc_info=True)
+        return payload
+    if not facts:
+        return payload
+    out = {**payload, "facts": retro_facts.compact(facts)}
+    if "signals" not in payload:
+        out["signals"] = [s["id"] for s in retro_facts.signals(facts)]
+    return out
+
+
 STORE_ERRORS = (glossary.GlossaryError, knowledge.KnowledgeError, retrospection.RetrospectionError,
                 category.CategoryError,
                 category_assign.AssignError, wrapup_store.WrapupError)
@@ -294,6 +322,8 @@ def install(app, store: Optional[wrapup_store.WrapupStore] = None):
             # What "this session" means in the tree, fixed now: the issue the
             # session holds at filing time, not at the user's confirm.
             payload = {**payload, "items": category_assign.items_for(s)}
+        if body.get("kind") == "retrospection":
+            payload = await asyncio.to_thread(retro_facts_for, s, payload)
         auto = body.get("auto", False)
         res, err = await call(wrap.draft, actor, kind=body.get("kind"), payload=payload,
                               workspace=ws, reason=body.get("reason"), auto=auto,
