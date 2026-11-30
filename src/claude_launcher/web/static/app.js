@@ -43432,7 +43432,21 @@ function poolChanges(rec) {
 async function poolRequestConfig(rec) {
   const set = poolChanges(rec);
   const bad = Object.keys(set).find((k) => k.startsWith("!"));
-  if (bad) { poolMessage = tx("pool.error.not-a-number", { field: poolFieldLabel(bad.slice(1)) }); renderWindow(); return; }
+  if (bad) {
+    poolMessage = tx("pool.error.not-a-number", { field: poolFieldLabel(bad.slice(1)) });
+    // The redraw that shows the error cannot restore the text of a refused box ("1e"
+    // reads as ""), so the box goes back to its current value together with its draft
+    // and flag. Only a refusal does this: a redraw alone keeps the flag with the text
+    // a focused box still holds.
+    for (const k of Object.keys(set)) {
+      const key = `${rec.worker_id}|${k.slice(1)}`;
+      if (!k.startsWith("!") || !poolBadInput.has(key)) continue;
+      poolBadInput.delete(key);
+      delete poolDraft[key];
+    }
+    renderWindow();
+    return;
+  }
   if (!Object.keys(set).length) { poolMessage = tx("pool.error.no-change"); renderWindow(); return; }
   const key = `${rec.worker_id}/config`;
   if (poolBusy.has(key)) return;
@@ -43483,13 +43497,6 @@ function poolPolicyForm(rec) {
     input.type = "number";
     input.step = "any";
     input.dataset.pool = `${id}|${field}`;
-    // A redraw cannot restore the text of a refused box ("1e" reads as ""), so a
-    // stale bad-input flag would refuse every later Save: the box goes back to the
-    // current value together with its draft and flag.
-    if (poolBadInput.has(`${id}|${field}`)) {
-      poolBadInput.delete(`${id}|${field}`);
-      delete poolDraft[`${id}|${field}`];
-    }
     input.value = draftOf(field, poolFieldValue(cfg, field));
     input.addEventListener("input", () => {
       poolDraft[`${id}|${field}`] = input.value;

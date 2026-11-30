@@ -286,6 +286,13 @@ const server = http.createServer((req, res) => {
     await page.keyboard.press("Control+A");
     await page.keyboard.type("1e");
     assert.equal(await page.evaluate(() => document.querySelector('[data-pool="w-a1|budget.total"]').validity.badInput), true);
+    // A poll while the box has focus keeps the pool section as it is: the text, the
+    // flag and the refusal on Save all survive it.
+    await page.waitForTimeout(1100);
+    await refresh();
+    assert.equal(await page.evaluate(() => document.querySelector('[data-pool="w-a1|budget.total"]').validity.badInput), true,
+      "a poll while a number box holds no number keeps its text");
+    assert.equal(await page.evaluate(() => poolBadInput.size), 1, "a poll keeps the bad-input flag");
     await row("w-a1").locator('[data-pool-action="request"]').click();
     const budgetLabel = await page.evaluate(() => poolFieldLabel("budget.total"));
     const notNumberMsg = await T("pool.error.not-a-number", { field: budgetLabel });
