@@ -15466,6 +15466,12 @@ async def _sessions_list(request: web.Request) -> web.Response:
             session_commits.end_poll()
 
     def _assemble() -> tuple:
+        # One settle pass per repository for the page's ended rows, before
+        # any row is built (claunch-9d4ll): the per-row chip settle walked
+        # every ref of the repository once per ended row, and hundreds of
+        # rows stand in a handful of repositories. The per-row path that
+        # follows finds each primed record's stamp current and runs no git.
+        exited_rows.prime_rails(sessions)
         need_storage: list = []
 
         def collect() -> tuple:

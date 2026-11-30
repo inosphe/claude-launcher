@@ -72,7 +72,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, List, Optional, Tuple
+from typing import Any, Iterable, List, Optional, Tuple
 
 from .. import atomic, session_commits
 from . import ctxsize, paths, rail_superseded, session_prs, tokenusage, work_checkout
@@ -315,6 +315,50 @@ def _kept_from_disk(session: Any, name: str, ident: Tuple, skip: frozenset,
         stamps=stamps, tool_times=record.get("tool_times"),
         reading=record.get("reading"), fields=record.get("fields") or {},
         skipped=kept_skip, due=_due())
+
+
+def prime_rails(sessions: Iterable[Any]) -> None:
+    """Settle the page's kept rail records once per repository (claunch-9d4ll).
+
+    The list shows hundreds of ended rows that stand in a handful of
+    repositories. Settling each row's chips on its own ran a pair of
+    ``rev-list`` calls over every ref for every row -- the largest share of a
+    list build, measured at 22.3 s. This reads the records the rows are about
+    to show and settles them per repository in one pass, before any row is
+    assembled, so the per-row :func:`_attach_rail` that follows finds the
+    stamp current and runs no git.
+
+    Only a record that is current for this session and exit is primed: one
+    that was never read, or whose session ran again, is left to the per-row
+    path, which reads the repository once and fills the record. A record
+    whose repository the batched read could not answer is likewise left to
+    that path (:func:`session_commits.settle_batch` never advances a stamp it
+    did not mark against).
+    """
+    pending: List[Tuple[str, dict]] = []
+    for s in sessions:
+        if not getattr(s, "exited", False):
+            continue
+        if getattr(s, "archived_at", None):
+            continue
+        name = str(getattr(getattr(s, "sdef", None), "name", "") or "")
+        if not name:
+            continue
+        with _lock:
+            record = _rails.get(name) if name in _rails else _load_rail(name)
+        if not session_commits.kept_current(
+                record, name, getattr(s, "created_at", None),
+                getattr(s, "exited_at", None)):
+            continue
+        pending.append((name, record))
+    if not pending:
+        return
+    for name, record in session_commits.settle_batch(pending).items():
+        _save_rail(name, record)
+        with _lock:
+            if len(_rails) >= MAX_ROWS:
+                _rails.clear()
+            _rails[name] = record
 
 
 def _attach_rail(session: Any, info: dict, cwd: str) -> None:
