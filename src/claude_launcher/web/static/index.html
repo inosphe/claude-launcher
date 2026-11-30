@@ -1962,25 +1962,46 @@
         <ul id="cflow-orphan-list"></ul>
       </div>
       <div id="flows-definitions" class="hidden">
+        <div class="flow-definitions-head">
+          <div><h3>Definition library</h3><p class="wf-note">Browse workflows and reusable procedures for your project.</p></div>
+          <span class="flow-definition-hint">Existing runs keep their snapshots</span>
+        </div>
         <div class="flow-editor-toolbar">
           <label>Directory <input id="flow-editor-cwd" list="flow-editor-directories" placeholder="Project directory"></label>
           <datalist id="flow-editor-directories"></datalist>
-          <button id="flow-editor-open" type="button">Load definitions</button>
-          <label>Definition <select id="flow-editor-choice"></select></label>
+          <button id="flow-editor-open" type="button">Reload definitions</button>
         </div>
-        <p id="flow-editor-source" class="wf-note"></p>
-        <p class="wf-note">Edit the source YAML. Validation uses the cflow loader, including inherited layers. Existing runs keep their snapshots.</p>
-        <textarea id="flow-editor-text" class="flow-editor-text" spellcheck="false" aria-label="Workflow YAML source"></textarea>
-        <div class="flow-editor-actions">
-          <button id="flow-editor-validate" type="button">Validate</button>
-          <button id="flow-editor-save" type="button">Save definition</button>
-          <span id="flow-editor-dirty"></span>
+        <div id="flow-definition-tabs" class="flow-definition-tabs" role="tablist" aria-label="Definition kind"></div>
+        <p id="flow-definition-kind-note" class="wf-note"></p>
+        <div class="flow-definition-layout">
+          <aside class="flow-definition-browser" aria-label="Definition browser">
+            <label class="flow-definition-search">Search definitions<input id="flow-definition-search" type="search" placeholder="Name, description or layer"></label>
+            <p id="flow-definition-count" class="wf-note" role="status"></p>
+            <div id="flow-definition-list" role="tabpanel" tabindex="0"></div>
+          </aside>
+          <section id="flow-definition-detail" class="flow-definition-detail" aria-label="Selected definition">
+            <div class="flow-definition-detail-head">
+              <h3 id="flow-definition-title">Select a definition</h3>
+              <div id="flow-definition-badges" class="flow-definition-badges"></div>
+              <p id="flow-definition-description" class="wf-note"></p>
+              <p id="flow-editor-source" class="flow-definition-source"></p>
+            </div>
+            <pre id="flow-editor-result" class="flow-editor-result" role="status" aria-live="polite"></pre>
+            <div id="flow-definition-content" class="hidden">
+              <details id="flow-editor-effective-wrap" open>
+                <summary id="flow-editor-effective-label">Structure</summary>
+                <pre id="flow-editor-effective" class="flow-editor-effective"></pre>
+              </details>
+              <div class="flow-editor-source-head"><h4>YAML source</h4><span id="flow-editor-mode" class="flow-definition-hint"></span></div>
+              <textarea id="flow-editor-text" class="flow-editor-text" spellcheck="false" aria-label="Definition YAML source"></textarea>
+              <div class="flow-editor-actions">
+                <button id="flow-editor-validate" type="button">Validate</button>
+                <button id="flow-editor-save" type="button">Save definition</button>
+                <span id="flow-editor-dirty"></span>
+              </div>
+            </div>
+          </section>
         </div>
-        <pre id="flow-editor-result" class="flow-editor-result" role="status"></pre>
-        <details id="flow-editor-effective-wrap">
-          <summary>Effective definition after inheritance</summary>
-          <pre id="flow-editor-effective" class="flow-editor-effective"></pre>
-        </details>
       </div>
     </div>
 

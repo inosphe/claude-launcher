@@ -514,7 +514,21 @@ def test_definition_view_and_the_editor_list(proj):
     assert isinstance(doc["findings"], list) and doc["delegations"]
     assert missing == 404
     assert {d["name"] for d in defs["definitions_v2"]} >= {"pick", "helper"}
+    rows = {d["name"]: d for d in defs["definitions_v2"]}
+    assert rows["pick"]["kind"] == "workflow"
+    assert rows["pick"]["description"] == "a user choice, then a bounded loop"
+    assert rows["helper"]["kind"] == "procedure"
     assert defs["deprecated_note"] == cflow2_web.DEPRECATED_NOTE
+
+
+def test_invalid_procedure_keeps_catalog_metadata(proj):
+    path = proj / ".claunch/workflows/v2/broken.yaml"
+    path.write_text("cflow: 2\nkind: procedure\nname: broken\n"
+                    "description: Inspect this procedure\nbody: missing-task\n")
+    rows = {row["name"]: row for row in cflow2_web.definitions(str(proj))}
+    assert rows["broken"]["kind"] == "procedure"
+    assert rows["broken"]["description"] == "Inspect this procedure"
+    assert rows["broken"]["error"]
 
 
 def test_the_dashboard_start_runs_a_v2_workflow(proj):

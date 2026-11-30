@@ -1034,6 +1034,7 @@ BROWSER_CHECKS = [
     "glossary_browser.cjs",
     "retrospection_browser.cjs",
     "flows_browser.cjs",
+    "flowdefinitions_browser.cjs",
         "diagramviewport_browser.cjs",
         "sessionform_browser.cjs",
         "newformwidth_browser.cjs",
