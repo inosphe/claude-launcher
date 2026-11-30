@@ -56,6 +56,13 @@ check_default: true
   된다(`limit` 없이 `cursor`만 주면 400). CLI의 같은 축은
   `claunch sessions --limit/--cursor/--all`이다.
 
+- 세션 하나와 그 자식을 찾을 때는 이름을 준다: `claunch sessions s7458-l`
+  (`--search`/`-s`와 같다, 이름 부분 일치). 데몬 API의 같은 축은 `q`다. 필터를
+  주면 데몬이 거르므로 목록을 `grep`으로 거르지 않는다 — 필터 없는 `--project all`은
+  2,799행에 7.7초·45 MB이고, 같은 답이 이름을 주면 1.3초·10행이다(2026-11-30 측정).
+  세션 안에서는 목록이 그 세션의 프로젝트로 좁혀지므로, 다른 프로젝트의 이름이면
+  `--project all`을 함께 준다.
+
 ### 보고
 
 - 권한 분류기(`automode`)에 의해 동작이 차단되면 MCP nudge 도구로 사용자에게
