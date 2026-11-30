@@ -716,16 +716,43 @@ class Store:
 
 # --- the runner (one train, in its own process) -----------------------------
 
-def tool_env(base: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+#: The identity a train's measured runs name their basetemp by -- read by
+#: ``tools/changed_tests.py`` (:data:`BASETEMP_SESSION_ENV` there).
+#:
+#: ``CLAUNCH_SESSION`` is dropped from the tool's environment because a train
+#: is not a session (claunch-t9xko: the session binding reached the tool's
+#: window bookkeeping and its board writes). But the tool then fell back to
+#: its own ``worker`` default for the basetemp name, so every train -- and
+#: every train's base-comparison run -- wrote into one ``worker`` namespace,
+#: and the next train's prune deleted the oldest eight names out of it,
+#: including a live train's tree (claunch-sav1d). This variable carries the
+#: train's own identity instead, and nothing else in the tool reads it.
+BASETEMP_SESSION_ENV = "CLAUNCH_BASETEMP_SESSION"
+
+
+def train_session(tid: str) -> str:
+    """The basetemp identity of one train: ``train-<tid>``.
+
+    Same shape as a session name, so the tool's ``<session>c<stamp>`` name and
+    its ``<session>c*`` glob work unchanged -- a train's prunes only ever see
+    its own trees."""
+    return f"train-{tid}"
+
+
+def tool_env(base: Optional[Dict[str, str]] = None, *,
+             session: Optional[str] = None) -> Dict[str, str]:
     """The tool's environment: the daemon's, without what binds it to the
     daemon's interpreter or session (a GIL build dies on ``PYTHON_GIL=0``,
-    claunch-t9xko)."""
+    claunch-t9xko), plus the train's own basetemp identity in ``session``."""
     from .daemon import instance_manifest
 
     env = dict(os.environ if base is None else base)
     for name in instance_manifest.INTERPRETER_ONLY_ENV:
         env.pop(name, None)
     env.pop("CLAUNCH_SESSION", None)
+    env.pop(BASETEMP_SESSION_ENV, None)
+    if session:
+        env[BASETEMP_SESSION_ENV] = session
     return env
 
 
@@ -758,7 +785,7 @@ def run_train(store: Store, tid: str, scratch: str, *,
     if missing:
         result = {"exit": 2, "output": "merge-train: cannot resolve " + " ".join(missing)}
     else:
-        env = tool_env()
+        env = tool_env(session=train_session(tid))
         env[test_window.WINDOW_REQUESTED_BY_ENV] = PRINCIPAL
         try:
             grant = (acquire or test_window.acquire)(

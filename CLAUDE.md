@@ -150,7 +150,13 @@
     (`<런처 홈>/basetemp/<세션>-<job>w`)와 다른 세션의 basetemp를 지우지 않는다.
     정리는 스윕이 비어 있는 구간에, 사용자 승인 범위에서만 한다.
     pytest는 explicit basetemp 안의 테스트 디렉터리가 사라지면 `FileNotFoundError`로
-    실패한다(원인 미상, 삭제 주체 미기록).
+    실패한다. 지운 주체는 `tools/changed_tests.py`의 `prune_basetemps`였다
+    (claunch-sav1d): 이름 순서로 오래된 것부터 지우면서 살아 있는 실행을 가리지
+    않았고, 트레인은 `CLAUNCH_SESSION`이 없어 `worker` 네임스페이스를 공유했다.
+    두 규칙으로 고정한다 — 트레인 basetemp는 `train-<tid>` 네임스페이스를 쓰고,
+    프루너는 mtime이 최근인 디렉터리와 `popen-gw*`가 살아 있는 디렉터리를 건너뛴다.
+    데몬 리퍼는 지울 때마다 `basetemp-history.jsonl`에 남기므로, 이력 없는 소실은
+    프루너가 지운 것이다.
   - **이미 `/tmp`를 왕복시킨 측정이 있으면 다시 잰다.** 값이 맞았는지가 아니라
     근거가 섰는지가 문제다.
   - 손으로 친 재현 스크립트는 `uv run --no-sync python tools/isolated_home.py --

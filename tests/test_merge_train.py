@@ -359,9 +359,28 @@ def test_run_train_takes_one_targeted_grant_and_calls_the_tool_once(store, tmp_p
     assert env[test_window.WINDOW_REQUESTED_BY_ENV] == merge_train.PRINCIPAL
     assert test_window.WINDOW_REPORT_ENV not in env
     assert "CLAUNCH_SESSION" not in env and "PYTHON_GIL" not in env
+    # The train's own basetemp identity rides along instead (claunch-sav1d):
+    # without it the tool fell back to ``worker``, every train shared one
+    # basetemp namespace, and a later train's prune deleted a live train's
+    # tree out from under it.
+    assert env[merge_train.BASETEMP_SESSION_ENV] == f"train-{train['id']}"
     assert receipt["exit"] == 0 and Path(merge_train.receipt_path(str(tmp_path / "s"),
                                                                   train["id"])).is_file()
     assert states(store) == {"A": "green", "B": "green"}
+
+
+def test_tool_env_carries_the_trains_identity_and_no_stale_one():
+    """A value the daemon happened to carry never reaches the tool; only the
+    train's own identity does (claunch-sav1d)."""
+    base = {
+        "PATH": "/bin",
+        "CLAUNCH_SESSION": "dev1",
+        merge_train.BASETEMP_SESSION_ENV: "train-from-the-daemon",
+    }
+    assert "CLAUNCH_SESSION" not in merge_train.tool_env(base)
+    assert merge_train.BASETEMP_SESSION_ENV not in merge_train.tool_env(base)
+    assert (merge_train.tool_env(base, session="train-abc")[
+        merge_train.BASETEMP_SESSION_ENV]) == "train-abc"
 
 
 def test_run_train_without_a_grant_or_a_commit_puts_members_back(store, tmp_path):

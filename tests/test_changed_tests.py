@@ -974,6 +974,17 @@ def test_a_run_leaves_its_summary_in_its_basetemp(tmp_path):
     changed_tests.write_run_summary(None, {"tree": "t1"})
 
 
+def _age(path, seconds_ago):
+    """Make ``path`` look like a run that stopped ``seconds_ago`` seconds ago.
+
+    The prune keeps a basetemp that anything wrote to recently
+    (:func:`changed_tests.basetemp_is_live`), so a directory a test has just
+    created is *live* -- correctly, it could belong to a run that is still
+    going. Tests of the prune age theirs first."""
+    stamp = time.time() - seconds_ago
+    os.utime(path, (stamp, stamp))
+
+
 def test_pruning_keeps_the_newest_and_leaves_other_sessions_alone(
     tmp_path, monkeypatch
 ):
@@ -991,9 +1002,12 @@ def test_pruning_keeps_the_newest_and_leaves_other_sessions_alone(
     monkeypatch.setattr(changed_tests, "basetemp_root", lambda: root)
     for stamp in ("0101000001", "0101000002", "0101000003"):
         (root / f"s99c{stamp}").mkdir()
+        _age(root / f"s99c{stamp}", 86400)
     (root / "s99c").mkdir()  # the pre-generation name, aged out by sorting
+    _age(root / "s99c", 86400)
     theirs = root / "s98c0101000001"
     theirs.mkdir()
+    _age(theirs, 86400)
 
     dropped = changed_tests.prune_basetemps("s99", keep=2)
 
@@ -1001,6 +1015,116 @@ def test_pruning_keeps_the_newest_and_leaves_other_sessions_alone(
     assert survivors == ["s98c0101000001", "s99c0101000002", "s99c0101000003"]
     assert theirs.exists(), "another session's timeline is not ours to delete"
     assert sorted(p.name for p in dropped) == ["s99c", "s99c0101000001"]
+
+
+def test_a_live_basetemp_is_not_deleted_however_old_its_name(
+    tmp_path, monkeypatch
+):
+    """claunch-sav1d.
+
+    The prune chose by name only, and the train runs shared one ``worker``
+    namespace: a live train's basetemp was the oldest name and was deleted
+    under it, taking its pytest fixtures with it (12 red tests that were
+    green in any plain worktree). A directory something has written to
+    recently is a run, not a leftover -- its name does not decide that.
+    """
+    root = tmp_path / "t"
+    root.mkdir()
+    monkeypatch.setattr(changed_tests, "basetemp_root", lambda: root)
+    live = root / "s99c0101000001"
+    live.mkdir()
+    (live / "popen-gw0").mkdir()
+    # Older names, all dead: every one of them is a prune candidate.
+    for stamp in ("0101000002", "0101000003", "0101000004"):
+        (root / f"s99c{stamp}").mkdir()
+        _age(root / f"s99c{stamp}", 86400)
+
+    dropped = [p.name for p in changed_tests.prune_basetemps("s99", keep=1)]
+
+    assert live.exists(), "a live run's fixtures are not this prune's to erase"
+    assert "s99c0101000001" not in dropped
+    assert dropped and all("/" not in n for n in dropped)
+    # The dead ones are still reclaimed -- the check skips live trees, it
+    # does not stop the prune.
+    assert sorted(dropped) == ["s99c0101000002", "s99c0101000003"]
+
+
+def test_a_gateway_directory_mtime_counts_as_liveness(tmp_path):
+    """xdist writes into ``popen-gw*`` while the directory itself sits still;
+    a run with no new ``tmp_path`` entries for an hour is still a run."""
+    path = tmp_path / "s99c0101000001"
+    path.mkdir()
+    gateway = path / "popen-gw3"
+    gateway.mkdir()
+    # Creating the gateway moved the directory's own mtime; age both, so only
+    # the gateway's own mtime can answer the second assertion.
+    _age(gateway, 7200)
+    _age(path, 7200)
+    now = time.time()
+    assert not changed_tests.basetemp_is_live(path, now=now)
+    _age(gateway, 10)
+    assert changed_tests.basetemp_is_live(path, now=now)
+
+
+def test_a_train_prunes_the_train_family_and_never_a_session(tmp_path, monkeypatch):
+    """A train id is minted per train and never runs twice, so a namespace of
+    its own would never be pruned again; the trains share one family
+    (claunch-sav1d). A session's trees stay out of it, and a live train's do
+    too -- the same rule the session prune follows."""
+    root = tmp_path / "t"
+    root.mkdir()
+    monkeypatch.setattr(changed_tests, "basetemp_root", lambda: root)
+    live_a = root / "train-aaaac0101000001"
+    old_b = root / "train-bbbbc0101000002"
+    old_c = root / "train-cccc0101000003"
+    live_a.mkdir()  # written to just now: a run in progress, oldest name
+    for p in (old_b, old_c):
+        p.mkdir()
+        _age(p, 86400)
+    theirs = root / "s99c0101000004"
+    theirs.mkdir()
+    _age(theirs, 86400)
+
+    dropped = [p.name for p in changed_tests.prune_basetemps("train-dddd", keep=1)]
+
+    assert dropped == ["train-bbbbc0101000002"]
+    assert live_a.exists() and old_c.exists()
+    assert theirs.exists(), "a session's tree is not a train's to prune"
+    # A session's prune still ignores the train family, the other way round.
+    assert changed_tests.basetemp_family("s99") == [theirs]
+
+
+def test_a_train_names_the_basetemp_in_the_command(monkeypatch):
+    """The name reaches pytest: ``<root>/train-<tid>c<stamp>``, so a train's
+    prune globs only its own trees (claunch-sav1d)."""
+    monkeypatch.setenv(changed_tests.BASETEMP_SESSION_ENV, "train-abc123")
+    cmd = changed_tests.build_command(["tests/test_mesh.py"])
+    flags = [a for a in cmd if a.startswith("--basetemp=")]
+    assert len(flags) == 1, cmd
+    path = flags[0].split("=", 1)[1]
+    root = str(changed_tests.basetemp_root())
+    assert path.startswith(f"{root}/train-abc123c"), path
+    # The same name the prune will glob: `<session>c*`.
+    assert path.rsplit("/", 1)[1].startswith("train-abc123c")
+
+
+def test_a_train_names_its_own_basetemp(monkeypatch):
+    """The train identity wins over ``worker`` and over a session name.
+
+    ``merge_train.tool_env`` drops ``CLAUNCH_SESSION``, so before claunch-sav1d
+    every train fell through to the ``worker`` default and wrote into one
+    shared namespace -- and the shared namespace is what the prune then
+    erased from under a live run."""
+    monkeypatch.delenv(changed_tests.BASETEMP_SESSION_ENV, raising=False)
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    assert changed_tests.session_name() == "worker"
+    monkeypatch.setenv("CLAUNCH_SESSION", "dev1")
+    assert changed_tests.session_name() == "dev1"
+    monkeypatch.setenv(changed_tests.BASETEMP_SESSION_ENV, "train-abc123")
+    assert changed_tests.session_name() == "train-abc123"
+    # An empty value is "not given", not a nameless basetemp.
+    monkeypatch.setenv(changed_tests.BASETEMP_SESSION_ENV, "  ")
+    assert changed_tests.session_name() == "dev1"
 
 
 def test_pruning_survives_a_locked_directory(tmp_path, monkeypatch):
@@ -1012,6 +1136,9 @@ def test_pruning_survives_a_locked_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(changed_tests, "basetemp_root", lambda: root)
     for stamp in ("0101000001", "0101000002"):
         (root / f"s99c{stamp}").mkdir()
+        # Dead trees, so the erase is actually attempted: a live one is
+        # skipped before the call this test is about (claunch-sav1d).
+        _age(root / f"s99c{stamp}", 86400)
 
     def boom(path):
         raise OSError(32, "The process cannot access the file")
@@ -1220,6 +1347,25 @@ def test_a_receipt_records_what_the_file_name_does_not_say(repo, gate):
     assert reuse["selection"] == changed_tests.selection_key(_select(repo))
     assert reuse["environment"] == FAKE_ENVIRONMENT
     assert len(reuse["key"]) == 12
+
+
+def test_a_receipt_says_where_it_was_measured(repo, gate, monkeypatch):
+    """(c), claunch-sav1d: the train receipt answered "which checkout"
+    (``repo``) but not "which directory the tool stood in", "which basetemp"
+    or "who named it" -- so a red measurement had to be re-run by hand to be
+    understood, and the environment that produced it could not be compared
+    with the base run's."""
+    monkeypatch.setenv(changed_tests.BASETEMP_SESSION_ENV, "train-abc123")
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert gate() == 0
+
+    receipt, _ = _receipt_of(repo, gate)
+    assert receipt["cwd"] == os.getcwd()
+    assert receipt["session"] == "train-abc123"
+    # ``basetemp`` is read back off the command line (``command_basetemp``), and
+    # this fixture's stub builds an argv without ``--basetemp``; the train's
+    # name in the real command is pinned below, in
+    # ``test_a_train_names_the_basetemp_in_the_command``.
 
 
 def test_map_one_is_the_modules_map_one_rules_labels(repo):
@@ -4286,6 +4432,8 @@ _RECEIPT_KEYS = {
     "counts", "failures", "session", "basetemp", "workers", "window",
     "started_at", "finished_at", "seconds", "deselected", "included",
     "known_failures", "commit", "tail_excluded", "tail_counts", "browser",
+    # The directory the tool stood in, beside ``repo`` (claunch-sav1d).
+    "cwd",
 }
 #: claunch-va4j5's fields: why the selection is what it is, and per-module time.
 _WHY_KEYS = {"changed_paths", "selection_rules", "module_seconds"}

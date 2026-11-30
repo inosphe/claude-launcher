@@ -1548,11 +1548,29 @@ def importers(repo: Path, mod: str) -> List[str]:
 
 #: How many of this session's own past basetemps :func:`prune_basetemps`
 #: leaves standing. The timeline only has to outlive the round that reads it,
-#: and eight is well above the two or three a round ever quotes -- but it is
-#: also the guard against pruning a *live* sibling: a hand run and a gate run
-#: of the same session overlap routinely (measured by s150), and the live one
-#: is always among the newest, so anything at or above two is safe.
+#: and eight is well above the two or three a round ever quotes. A live
+#: sibling is kept by :func:`basetemp_is_live` rather than by this number:
+#: keep counted names, and a live run's name is not always among the newest
+#: (claunch-sav1d).
 KEEP_BASETEMPS = 8
+
+#: A basetemp (or one of its ``popen-gw*``) written to within this window is
+#: a run that is still going, and is never pruned -- however old its *name*
+#: is (claunch-sav1d). The old reasoning ("the live one is always among the
+#: newest eight names") held only while one namespace carried one session's
+#: runs; trains shared the ``worker`` namespace and the live one was often
+#: not the newest. An hour is generous on purpose: the cost of keeping a
+#: dead tree an hour longer is one directory, and the cost of dropping a
+#: live one is a run's fixtures (pytest writes into it, the directory's own
+#: mtime moves only when entries are created) and every test after it that
+#: touches them.
+BASETEMP_LIVE_SECONDS = 3600.0
+
+#: The prefix :func:`session_name` gives a train's basetemp identity.
+TRAIN_PREFIX = "train-"
+
+#: One train's basetemp: ``train-<tid>c<MMDDHHMMSS>``.
+_TRAIN_BASETEMP = re.compile(r"train-.+c\d{10}$")
 
 
 def basetemp_root() -> Path:
@@ -1561,6 +1579,31 @@ def basetemp_root() -> Path:
     where ``C:/t`` would resolve inside the checkout under test
     (``claude_launcher.pytest_basetemp``)."""
     return pytest_basetemp.root()
+
+
+#: Names this run's basetemp generation when the run is not a session.
+#:
+#: A merge train runs this tool with ``CLAUNCH_SESSION`` removed
+#: (``merge_train.tool_env``) because a train is not a session, so every
+#: train fell back to the ``worker`` default below and they all shared one
+#: basetemp namespace -- including each train's base-comparison run. The
+#: prune then deleted the oldest names out of that shared namespace while a
+#: train was still running in one of them (claunch-sav1d: 12 red tests in
+#: ``tests/test_merge_ready.py`` that were green in any plain worktree).
+#: ``merge_train.run_train`` sets the train's own ``train-<tid>`` here.
+BASETEMP_SESSION_ENV = "CLAUNCH_BASETEMP_SESSION"
+
+
+def session_name() -> str:
+    """Who this run's basetemp belongs to.
+
+    The train identity when one was given (:data:`BASETEMP_SESSION_ENV`),
+    else the session, else ``worker`` -- the last for a hand run outside any
+    claunch session."""
+    named = (os.environ.get(BASETEMP_SESSION_ENV) or "").strip()
+    if named:
+        return named
+    return os.environ.get("CLAUNCH_SESSION", "worker")
 
 
 def session_basetemp(session: str, *, now: Optional[float] = None) -> str:
@@ -1603,6 +1646,50 @@ def session_basetemp(session: str, *, now: Optional[float] = None) -> str:
     return f"{basetemp_root().as_posix()}/{session}c{stamp}"
 
 
+def basetemp_is_live(path: Path, *, now: Optional[float] = None,
+                     window: float = BASETEMP_LIVE_SECONDS) -> bool:
+    """Has anything written into ``path`` within ``window`` seconds?
+
+    The two witnesses are the directory's own mtime (pytest creates its
+    ``tmp_path`` entries as tests run) and the mtime of the xdist gateway
+    directories ``popen-gw*``. Their names say when a run *started*, never
+    whether it is still going -- and the prune decides entirely on names
+    (:func:`prune_basetemps`). A directory that cannot be stat'ed is not
+    called live: it is unreadable to this function and unremovable to the
+    prune for the same reason, so the erase fails on its own and is swallowed.
+    """
+    moment = time.time() if now is None else now
+    try:
+        newest = path.stat().st_mtime
+    except OSError:
+        return False
+    for gateway in path.glob("popen-gw*"):
+        try:
+            newest = max(newest, gateway.stat().st_mtime)
+        except OSError:
+            continue
+    return (moment - newest) < window
+
+
+def basetemp_family(session: str) -> List[Path]:
+    """The directories this run's prune may reclaim, oldest name first.
+
+    A session's timeline is its own: only ``<session>c*``.
+
+    A train's is the *train* timeline, not one train id's. Train identities
+    are minted per train (``train-<tid>``) and a given id never runs twice,
+    so a namespace of its own would leave every train's tree for nobody to
+    reclaim -- unlike a session, whose next run prunes its predecessor's.
+    The families are separate on purpose either way: a train never prunes a
+    session's trees, nor the reverse.
+    """
+    root = basetemp_root()
+    if session.startswith(TRAIN_PREFIX):
+        return sorted(p for p in root.glob(f"{TRAIN_PREFIX}*")
+                      if p.is_dir() and _TRAIN_BASETEMP.match(p.name))
+    return sorted(p for p in root.glob(f"{session}c*") if p.is_dir())
+
+
 def prune_basetemps(session: str, *, keep: int = KEEP_BASETEMPS) -> List[Path]:
     """Drop this session's oldest scratch trees, keeping the newest ``keep``.
 
@@ -1613,11 +1700,19 @@ def prune_basetemps(session: str, *, keep: int = KEEP_BASETEMPS) -> List[Path]:
     on this machine: 431 top-level directories under ``C:/t``, the oldest six
     days old, none of which anything was ever going to remove.
 
-    Only ``<session>c*`` is considered. Another session's timeline is that
-    session's evidence and is never this function's to delete. Failures are
-    swallowed: a locked directory is a live run or an open handle, and a gate
-    that goes red because housekeeping lost a race is worse than one that
-    leaves a directory behind.
+    Only this identity's own timeline is considered (:func:`basetemp_family`
+    -- ``<session>c*``, or the ``train-*`` family for a train). Another
+    session's timeline is that session's evidence and is never this
+    function's to delete. Failures are
+    swallowed: a directory that goes away under the erase, or one whose
+    removal fails, is a gate that must not go red over housekeeping.
+
+    Names order the candidates but do not decide liveness. A candidate that
+    :func:`basetemp_is_live` calls live is skipped and kept, whatever its
+    name (claunch-sav1d). The old note here -- "a locked directory is a live
+    run or an open handle, so the erase fails and we move on" -- is a Windows
+    assumption: on Linux an open directory removes fine, so the erase did
+    not fail and the live run's fixtures went with it.
 
     Ordering is by name, which is chronological because the suffix leads with
     the month -- except across a new year, where January sorts below the
@@ -1627,13 +1722,14 @@ def prune_basetemps(session: str, *, keep: int = KEEP_BASETEMPS) -> List[Path]:
     by mtime would be correct there and wrong here, where several of these
     are created inside one second.
     """
-    root = basetemp_root()
     try:
-        mine = sorted(p for p in root.glob(f"{session}c*") if p.is_dir())
+        mine = basetemp_family(session)
     except OSError:
         return []
     dropped = []
     for path in mine[: max(0, len(mine) - keep)]:
+        if basetemp_is_live(path):
+            continue
         try:
             shutil.rmtree(path)
         except OSError:
@@ -2231,7 +2327,7 @@ def build_command(
     ``units`` how many parallel units the run has when that is not
     ``len(files)`` (``full`` runs one path, ``tests``, of the whole suite).
     """
-    session = os.environ.get("CLAUNCH_SESSION", "worker")
+    session = session_name()
     cmd = ["uv", "run", "--no-sync", "pytest", *(files if args is None else args), "-q"]
     cmd += ["-m", test_tiers.landing_expr(with_tail)]
     count = len(files) if units is None else units
@@ -2600,6 +2696,12 @@ def base_failures(
         "deselected": sorted(set(deselect)),
         "interpreter": interpreter_tag(),
         "with_tail": with_tail,
+        # The measurement environment, so a reader can tell which path the
+        # base was measured at -- ``base_cached: false`` alone said only that
+        # a run happened, not where (claunch-sav1d).
+        "repo": str(repo),
+        "session": session_name(),
+        "cwd": os.getcwd(),
         "failed": [],
         "exit_code": 0,
     }
@@ -2615,13 +2717,14 @@ def base_failures(
         repo, commit, files, override, deselect, with_tail, ids=requested,
     )
     if targets:
-        session = os.environ.get("CLAUNCH_SESSION", "worker")
+        session = session_name()
         scratch = os.environ.get("CLAUNCH_SCRATCH") or None
         if scratch:
             Path(scratch).mkdir(parents=True, exist_ok=True)
         where = Path(tempfile.mkdtemp(prefix=f"{session}-base-", dir=scratch))
         try:
             _git(repo, "worktree", "add", "--detach", "--force", str(where), commit)
+            result["worktree"] = str(where)
         except LookupError as exc:
             print(f"WARNING: no worktree at base {commit[:12]}: {exc}", file=sys.stderr)
             shutil.rmtree(where, ignore_errors=True)
@@ -2669,6 +2772,7 @@ def base_failures(
                 basetemp = session_basetemp(session)
                 if basetemp == avoid:
                     basetemp += "b"
+                result["basetemp"] = basetemp
                 pytest_basetemp.ensure(basetemp_root())
                 cmd = _at_base(
                     build_command(
@@ -3192,7 +3296,7 @@ def not_run_receipt(
         "exit_code": test_window.VERDICT_EXIT[verdict["verdict"]],
         "counts": {},
         "failures": [],
-        "session": os.environ.get("CLAUNCH_SESSION", "worker"),
+        "session": session_name(),
         "started_at": now,
         "finished_at": now,
         "seconds": 0.0,
@@ -3661,9 +3765,14 @@ def run_and_record(
         "exit_code": code,
         "counts": sweep.parse_counts(output),
         "failures": sweep._failure_lines(output),
-        "session": os.environ.get("CLAUNCH_SESSION", "worker"),
+        "session": session_name(),
         "basetemp": basetemp,
         "workers": workers,
+        # Where the tool was run from. ``repo`` says which checkout the tree
+        # was read from; the cwd says which directory that command stood in,
+        # which is what a train receipt could not answer when its 12 red
+        # tests had to be re-measured by hand (claunch-sav1d).
+        "cwd": os.getcwd(),
         "window": window,
         "started_at": started.isoformat(),
         "finished_at": finished.isoformat(),
@@ -3823,6 +3932,15 @@ def compare_with_base(
         # an id-only question too, so this can be ``selection`` on a gate
         # that now runs ids.
         "base_scope": scope,
+        # Where the base was measured: the checkout, the directory the tool
+        # stood in, the basetemp and the identity that named it. A receipt
+        # written before claunch-sav1d has none of these, and ``None`` here
+        # is "not recorded", never "the same as the head run".
+        "base_repo": base.get("repo"),
+        "base_cwd": base.get("cwd"),
+        "base_worktree": base.get("worktree"),
+        "base_basetemp": base.get("basetemp"),
+        "base_session": base.get("session"),
         "base_receipt": str(hit if hit is not None else base_receipt_path(
             repo, commit, files, override, deselect, with_tail,
             ids=sorted(set(failing)) if scope == BASE_SCOPE_IDS else None,
@@ -4806,7 +4924,7 @@ def main(argv: Optional[list] = None) -> int:
     # still leaves its own tree behind to be read. Below the reuse check, not
     # above it: a round that stands on a receipt starts no run, so it has no
     # claim on anybody's timeline -- least of all its own live sibling's.
-    session = os.environ.get("CLAUNCH_SESSION", "worker")
+    session = session_name()
     for gone in prune_basetemps(session):
         print(f"pruned old basetemp: {gone}", file=sys.stderr)
     # pytest creates the basetemp but not the root it sits in. A pinned
