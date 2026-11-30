@@ -904,3 +904,68 @@ def test_private_mode_sequences_still_reach_pyte():
     s = ScreenState(20, 5)
     s.feed(b"\x1b[?25lab\x1b[?25h")
     assert s.render_screen()[0] == "ab"
+
+
+# --------------------------------------------------------------------------- #
+# the screen class without pyte's per-attribute hook (claunch-u5f3l)
+# --------------------------------------------------------------------------- #
+def _feed_both(data: bytes, cols: int = 80, rows: int = 12, history: int = 50):
+    import pyte
+
+    from claude_launcher.daemon import screen as screen_mod
+
+    out = []
+    for cls in (pyte.HistoryScreen, screen_mod._HistoryScreen):
+        scr = cls(cols, rows, history=history, ratio=0.5)
+        stream = pyte.ByteStream(scr)
+        for i in range(0, len(data), 37):  # odd slices: sequences split mid-way
+            stream.feed(data[i:i + 37])
+        out.append(scr)
+    return out
+
+
+def test_the_fast_screen_draws_what_pytes_history_screen_draws():
+    """Same bytes, same grid, cursor, attributes and scrollback -- including
+    the events pyte wraps (linefeed, index, erase, scroll regions, paging)."""
+    parts = [b"\x1b[2J\x1b[H"]
+    for n in range(120):
+        parts.append(b"\x1b[3%dmline %03d \x1b[1mbold\x1b[0m\ttab\r\n" % (n % 8, n))
+    parts.append(b"\x1b[5;10r\x1b[7;1Hregion\x1bM\x1bM\x1bD\x1b[2K\x1b[1J\x1b[r")
+    parts.append(b"\x1b[?1049h\x1b[Halt screen\x1b[?1049l")
+    parts.append("\x1b[10;5H한글 wide \u2603 text\x1b[K".encode("utf-8"))
+    parts.append(b"\x1b[3L\x1b[2M\x1b[4@\x1b[2P\x1b[5X\x07\x08\x0e\x0f")
+    plain, fast = _feed_both(b"".join(parts))
+    assert fast.display == plain.display
+    assert (fast.cursor.x, fast.cursor.y) == (plain.cursor.x, plain.cursor.y)
+    assert [dict(fast.buffer[y]) for y in range(fast.lines)] == \
+        [dict(plain.buffer[y]) for y in range(plain.lines)]
+    assert [dict(line) for line in fast.history.top] == \
+        [dict(line) for line in plain.history.top]
+    assert len(fast.history.top) > 0
+
+    for scr in (plain, fast):  # paging is one of the wrapped events
+        scr.prev_page()
+    assert fast.display == plain.display
+    assert fast.history.position == plain.history.position
+    for scr in (plain, fast):
+        scr.draw("x")  # before_event snaps back to the bottom first
+    assert fast.display == plain.display
+    assert fast.history.position == plain.history.position == plain.history.size
+
+
+def test_the_fast_screen_has_no_python_attribute_hook():
+    """The point of the class: reading an attribute is the C lookup again,
+    and each wrapped event is one method made at import, not one closure per
+    access."""
+    import pyte
+
+    from claude_launcher.daemon import screen as screen_mod
+
+    cls = screen_mod._HistoryScreen
+    assert cls.__getattribute__ is object.__getattribute__
+    scr = cls(10, 3, history=5, ratio=0.5)
+    assert scr.draw.__func__ is scr.draw.__func__ is cls.__dict__["draw"]
+    wrapped = {n for n in pyte.HistoryScreen._wrapped
+               if callable(getattr(pyte.HistoryScreen, n, None))}
+    assert wrapped <= set(cls.__dict__)
+    assert isinstance(screen_mod.ScreenState(10, 3)._screen, cls)

@@ -128,11 +128,55 @@ _CSI_SCAN_LIMIT = 128
 HISTORY_SEED_LINES = 5000
 
 
+class _HistoryScreen(pyte.HistoryScreen):
+    """``pyte.HistoryScreen`` with its event wrappers made once, as methods.
+
+    pyte wraps the stream events (``draw``, ``linefeed``, ...) in
+    ``before_event``/``after_event`` from a Python ``__getattribute__``, so
+    *every* attribute read on the screen -- ``self.buffer``, ``self.cursor``,
+    ``self.columns``, inside the per-character loop of ``draw`` -- goes
+    through a Python call and a set lookup. Profiled on this daemon's own
+    session logs that hook was 40.4 M calls and 41% of the render time
+    (claunch-u5f3l), and the render runs on the event loop.
+
+    The wrappers are the same three steps pyte's hook builds on each access;
+    here they are class attributes, and attribute reads go back to the C
+    lookup. Fed the same bytes the grid, the cursor and the scrollback come
+    out identical (``tests/test_screen.py``) and the feed takes 1.5-2.0x less
+    time (1.5 MB of two sessions' output: 5.46 s -> 3.36 s and 7.00 s ->
+    3.49 s; on the free-threaded build 4.86 s -> 2.58 s and 5.18 s -> 3.46 s).
+    """
+
+    __getattribute__ = object.__getattribute__
+
+
+def _wrapped_event(name: str):
+    inner = getattr(pyte.HistoryScreen, name)
+
+    def event(self, *args, **kwargs):
+        self.before_event(name)
+        result = inner(self, *args, **kwargs)
+        self.after_event(name)
+        return result
+
+    event.__name__ = name
+    event.__qualname__ = f"_HistoryScreen.{name}"
+    return event
+
+
+for _event in sorted(pyte.HistoryScreen._wrapped):
+    # An event name pyte lists but does not implement stays unimplemented:
+    # the stream's own lookup then fails exactly as it did before.
+    if callable(getattr(pyte.HistoryScreen, _event, None)):
+        setattr(_HistoryScreen, _event, _wrapped_event(_event))
+del _event
+
+
 class ScreenState:
     """A pyte-backed screen + scrollback with launcher-specific helpers."""
 
     def __init__(self, cols: int, rows: int, history: int = 5000) -> None:
-        self._screen = pyte.HistoryScreen(cols, rows, history=history, ratio=0.5)
+        self._screen = _HistoryScreen(cols, rows, history=history, ratio=0.5)
         self._stream = pyte.ByteStream(self._screen)
         self._mode_tail = b""
         #: An unfinished CSI held back from the emulator until the chunk that
