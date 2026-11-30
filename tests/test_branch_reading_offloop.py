@@ -8,6 +8,12 @@ came back. One hung read of one checkout stopped the whole daemon.
 So two things hold here. The branch reading happens off the loop (the loop
 answers from cache and never waits on a subprocess), and the git underneath
 it is bounded (a read that outstays its welcome is a failure, not a wait).
+
+The reading itself no longer spawns git -- ``worktree.current_branch`` reads
+the checkout's HEAD file (that is the whole of ``tests/
+test_branch_from_head_file.py``). What these tests hold is the half that did
+not change: the daemon still never reads it on the loop, and the ``_git``
+helper the rest of this module carries still bounds its calls.
 """
 
 from __future__ import annotations
