@@ -356,6 +356,62 @@ def test_landing_board_read_refuses_changed_database(tmp_path, monkeypatch):
                                      expected_db=str(tmp_path / "original.db")) is None
 
 
+# -- why the board could not answer (claunch-bog3f) ----------------------------------
+
+
+def _fake_board(monkeypatch, tmp_path):
+    from claude_launcher import cli_beads
+
+    monkeypatch.setattr(cflow_landing.shutil, "which", lambda binary: "/fake/br")
+    monkeypatch.setattr(cli_beads, "resolve", lambda cwd: SimpleNamespace(
+        db=str(tmp_path / "board.db"), root=str(tmp_path), exists=lambda: True))
+    # The status declaration is a second br call on the same subprocess
+    # module: these tests stand in for the read itself.
+    monkeypatch.setattr(cli_beads, "needs_declaration", lambda args: False)
+
+
+def test_a_board_read_that_timed_out_says_so_and_can_be_retried(tmp_path, monkeypatch):
+    """The one failure a later attempt answers differently: the tool did not
+    answer in time (another writer held the board, or the machine was too
+    loaded to fork). Its reason names it, and the retryable half is what the
+    trigger layer reads to try again instead of skipping a landing request."""
+    _fake_board(monkeypatch, tmp_path)
+
+    def too_slow(*args, **kwargs):
+        raise cflow_landing.subprocess.TimeoutExpired(cmd="br", timeout=10)
+
+    monkeypatch.setattr(cflow_landing.subprocess, "run", too_slow)
+    with pytest.raises(cflow_landing.BoardUnreadable) as exc:
+        cflow_landing._board_rows_or_raise(str(tmp_path), ["list"])
+    assert exc.value.retryable is True
+    assert exc.value.reason == "the board did not answer within 10s (bd list)"
+    # The list-only contract is unchanged, and the probe keeps the reason.
+    assert cflow_landing._board_rows(str(tmp_path), ["list"]) is None
+    assert cflow_landing.in_review_of(str(tmp_path), "w1") is None
+    issues, why = cflow_landing.in_review_probe(str(tmp_path), "w1")
+    assert issues is None and why is not None and why.retryable is True
+
+
+def test_a_missing_br_is_a_reason_that_will_not_change(tmp_path, monkeypatch):
+    monkeypatch.setattr(cflow_landing.shutil, "which", lambda binary: None)
+    with pytest.raises(cflow_landing.BoardUnreadable) as exc:
+        cflow_landing._board_rows_or_raise(str(tmp_path), ["list"])
+    assert exc.value.retryable is False
+    assert "not installed" in exc.value.reason
+
+
+def test_a_locked_board_is_retryable_and_a_refused_filter_is_not(tmp_path, monkeypatch):
+    _fake_board(monkeypatch, tmp_path)
+    for stderr, retryable in (("database is locked", True),
+                              ("unknown status filter: in_review", False)):
+        monkeypatch.setattr(cflow_landing.subprocess, "run", lambda *a, **k: SimpleNamespace(
+            returncode=1, stdout="", stderr=stderr))
+        with pytest.raises(cflow_landing.BoardUnreadable) as exc:
+            cflow_landing._board_rows_or_raise(str(tmp_path), ["list"])
+        assert exc.value.retryable is retryable, stderr
+        assert stderr in exc.value.reason
+
+
 # -- the landing push ---------------------------------------------------------------
 
 
@@ -379,7 +435,7 @@ def test_landing_facts_come_from_the_worktree(repo, tmp_path, monkeypatch):
     root, tree = repo
     path = _transcript(tmp_path / "t.jsonl", {"cwd": str(root)}, {"cwd": str(tree)})
     monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: path)
-    monkeypatch.setattr(cflow_landing, "in_review_of", lambda cwd, s: ["c-1"])
+    monkeypatch.setattr(cflow_landing, "in_review_probe", lambda cwd, s, **kw: (["c-1"], None))
     facts = cflow2_triggers.session_facts(_Manager(_Session("w1", root)))(str(root), "w1")
     assert facts["branch"] == "w1-feature"
     assert facts["head"] == _git(tree, "rev-parse", "HEAD")
@@ -391,7 +447,7 @@ def test_landing_facts_come_from_the_worktree(repo, tmp_path, monkeypatch):
 def test_without_a_move_the_run_checkout_is_measured(repo, monkeypatch):
     root, _ = repo
     monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: None)
-    monkeypatch.setattr(cflow_landing, "in_review_of", lambda cwd, s: ["c-1"])
+    monkeypatch.setattr(cflow_landing, "in_review_probe", lambda cwd, s, **kw: (["c-1"], None))
     facts = cflow2_triggers.session_facts(_Manager(_Session("w1", root)))(str(root), "w1")
     assert (facts["branch"], facts["checkout"]) == ("master", str(root))
 
@@ -540,7 +596,7 @@ def test_the_v1_clock_hands_the_run_recorded_medium_to_the_refusal(repo, monkeyp
     holds and the remote base does not is filed, not refused."""
     root, tree = repo
     monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: None)
-    monkeypatch.setattr(cflow_landing, "in_review_of", lambda cwd, s: ["c-1"])
+    monkeypatch.setattr(cflow_landing, "in_review_probe", lambda cwd, s, **kw: (["c-1"], None))
     clock, filed = _v1_clock(_Manager(_Session("w1", root)), monkeypatch)
 
     class _Store:
@@ -578,7 +634,7 @@ def test_a_session_that_cd_ed_to_the_trunk_is_measured_in_its_run_checkout(
     root, tree = repo
     path = _transcript(tmp_path / "t.jsonl", {"cwd": str(tree)}, {"cwd": str(root)})
     monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: path)
-    monkeypatch.setattr(cflow_landing, "in_review_of", lambda cwd, s: ["c-1"])
+    monkeypatch.setattr(cflow_landing, "in_review_probe", lambda cwd, s, **kw: (["c-1"], None))
     facts = cflow2_triggers.session_facts(_Manager(_Session("w1", tree)))(str(tree), "w1")
     assert (facts["branch"], facts["checkout"]) == ("w1-feature", str(tree))
     assert cflow2_triggers.landing_refusal(facts) is None
@@ -591,7 +647,7 @@ def test_a_detached_scratch_worktree_does_not_displace_the_run_checkout(
     _git(root, "worktree", "add", "-q", "--detach", str(scratch))
     path = _transcript(tmp_path / "t.jsonl", {"cwd": str(tree)}, {"cwd": str(scratch)})
     monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: path)
-    monkeypatch.setattr(cflow_landing, "in_review_of", lambda cwd, s: ["c-1"])
+    monkeypatch.setattr(cflow_landing, "in_review_probe", lambda cwd, s, **kw: (["c-1"], None))
     facts = cflow2_triggers.session_facts(_Manager(_Session("w1", tree)))(str(tree), "w1")
     assert (facts["branch"], facts["checkout"]) == ("w1-feature", str(tree))
 
@@ -619,7 +675,7 @@ def test_the_v1_trigger_files_the_worktree_of_a_root_anchored_run(repo, tmp_path
     root, tree = repo
     path = _transcript(tmp_path / "t.jsonl", {"cwd": str(root)}, {"cwd": str(tree)})
     monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: path)
-    monkeypatch.setattr(cflow_landing, "in_review_of", lambda cwd, s: ["c-1"])
+    monkeypatch.setattr(cflow_landing, "in_review_probe", lambda cwd, s, **kw: (["c-1"], None))
     clock, filed = _v1_clock(_Manager(_Session("w1", root)), monkeypatch)
     ok, detail = asyncio.run(clock._enqueue_landing(str(root), "w1"))
     assert ok, detail
@@ -629,7 +685,7 @@ def test_the_v1_trigger_files_the_worktree_of_a_root_anchored_run(repo, tmp_path
 def test_the_v1_trigger_files_nothing_measured_on_master(repo, monkeypatch):
     root, _ = repo
     monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: None)
-    monkeypatch.setattr(cflow_landing, "in_review_of", lambda cwd, s: ["c-1"])
+    monkeypatch.setattr(cflow_landing, "in_review_probe", lambda cwd, s, **kw: (["c-1"], None))
     clock, filed = _v1_clock(_Manager(_Session("w1", root)), monkeypatch)
     ok, detail = asyncio.run(clock._enqueue_landing(str(root), "w1"))
     assert not ok
@@ -798,7 +854,7 @@ def test_the_landing_facts_of_a_spawned_worker_are_its_own_branch(
     _root, parent, worker = parent_and_worker
     path = _transcript(tmp_path / "t.jsonl", {"cwd": str(parent)}, {"cwd": str(parent)})
     monkeypatch.setattr(ctxsize, "transcript_of", lambda sdef: path)
-    monkeypatch.setattr(cflow_landing, "in_review_of", lambda cwd, s: ["c-1"])
+    monkeypatch.setattr(cflow_landing, "in_review_probe", lambda cwd, s, **kw: (["c-1"], None))
     facts = cflow2_triggers.session_facts(_Manager(_Session("s2", parent)))(str(parent), "s2")
     assert facts["branch"] == "s2-round"
     assert facts["head"] == _git(worker, "rev-parse", "HEAD")

@@ -206,7 +206,9 @@ def both_warning(parent: str, name: str, role: str = "parent") -> str:
 def measure_facts(cwd: str, session: str, work: Optional[str] = None,
                   expected_db: Optional[str] = None) -> Dict[str, Any]:
     """``$facts`` (docs 2.8), measured now. Blocking (git, the issue board).
-    ``in_review`` is None when the board could not be read.
+    ``in_review`` is None when the board could not be read, and
+    ``in_review_why`` then says which failure it was and whether a later pass
+    can measure differently (:func:`board_failure`, claunch-bog3f).
 
     ``head`` and ``branch`` come from ``work`` -- the checkout the session
     actually works in -- when it is given, else from the run's checkout.
@@ -215,14 +217,30 @@ def measure_facts(cwd: str, session: str, work: Optional[str] = None,
     recorded the integration branch and its tip as the landing request
     (claunch-4zc51.1.2). ``checkout`` says which directory was measured."""
     where = work or cwd
+    in_review, why = cflow_landing.in_review_probe(cwd, session, expected_db=expected_db)
     return {
         "head": cflow_landing.head(where),
         "branch": cflow_landing.branch(where),
-        "in_review": (cflow_landing.in_review_of(cwd, session) if expected_db is None else
-                      cflow_landing.in_review_of(cwd, session, expected_db=expected_db)),
+        "in_review": in_review,
+        # Which failure left in_review unknown, and whether waiting changes
+        # it (claunch-bog3f): the push says the reason and retries what a
+        # later pass can measure. Absent from a facts dict the caller built
+        # itself, which reads as "cannot tell" -- no retry, as before.
+        "in_review_why": (None if why is None else
+                          {"reason": why.reason, "retryable": bool(why.retryable)}),
         "session": session,
         "checkout": where,
     }
+
+
+def board_failure(facts: Dict[str, Any]) -> Tuple[str, bool]:
+    """``(reason, retryable)`` for a facts dict whose ``in_review`` is None:
+    the board read's own failure when it was measured, else the sentence v1
+    has always used, with no retry."""
+    why = facts.get("in_review_why") or {}
+    if isinstance(why, dict) and why.get("reason"):
+        return str(why["reason"]), bool(why.get("retryable"))
+    return "the issue board could not be read", False
 
 
 def _on_feature_branch(where: str) -> bool:
@@ -995,16 +1013,26 @@ def landing_holders(manager: Any, cwds: Sequence[str], *,
     return holders
 
 
-class Deferred(str):
+class Retry(str):
+    """A trigger that could not be performed this pass because an input was
+    not answerable now -- the issue board another writer held, the leader's
+    queue between rounds -- so the clock performs it again a little later
+    instead of ending it as skipped (claunch-5dvvn, claunch-bog3f).
+
+    It is a ``str`` so every reader of a trigger's reason reads it as before;
+    the clock alone looks at the type. Only a failure that a later attempt
+    can measure differently is marked: a refusal a later pass would measure
+    the same way (no issue in_review, a landing record naming another
+    checkout) ends the trigger as before, so the driver's protocol sees it
+    at once. The reason names the failure -- that is what makes the retry
+    decidable and a skipped request diagnosable from the journal."""
+
+
+class Deferred(Retry):
     """The reason a landing push found no live queue where one exists: the
     receiver's slot declares ``landing`` and is between rounds (``done`` until
     the next round's run stands up) or not restored yet
-    (:attr:`.landing_route.Target.deferred`).
-
-    It is a ``str`` so every reader of a trigger's reason reads it as before;
-    the clock alone looks at the type and tries the push again a little later
-    instead of completing the trigger as skipped (claunch-5dvvn,
-    claunch-az237.6)."""
+    (:attr:`.landing_route.Target.deferred`)."""
 
 
 def push_landing(manager: Any, mesh: Any, *, cwd: str, session: str, target: str,
@@ -1279,7 +1307,11 @@ def _push(manager: Any, cwd: str, session: str, push: Dict[str, Any], landing: b
         if not facts.get("head"):
             return False, f"no commit readable in {cwd}"
         if facts.get("in_review") is None:
-            return False, "the issue board could not be read"
+            # The board read says which failure it was, and whether a later
+            # pass can measure differently: another writer's lock is retried,
+            # a missing board is not (claunch-bog3f).
+            reason, retryable = board_failure(facts)
+            return False, (Retry(reason) if retryable else reason)
         if not facts.get("in_review"):
             return False, f"{session} holds no issue in_review (no landing request on the board)"
         refused = landing_refusal(facts, data)

@@ -11906,12 +11906,15 @@ def claim_triggers(cwd: Optional[str] = None, scope: Optional[str] = None, *,
 
 def defer_trigger(cwd: Optional[str], scope: Optional[str], tid: str, *, attempt: int,
                   limit: int, interval: float, reason: Any) -> bool:
-    """Journal ``trigger_deferred``: a claimed landing trigger found its
-    receiver's queue declared and not live (between rounds, or not restored
-    yet), and the clock will push it again in ``interval`` seconds. The record
-    stays in ``state.triggers`` (still claimed); :func:`complete_trigger` ends
-    it when a later attempt is performed or the last one is skipped
-    (claunch-5dvvn, claunch-az237.6). False when the slot holds no run."""
+    """Journal ``trigger_deferred``: a claimed trigger named a failure a later
+    pass can measure differently -- a landing request whose receiver's queue
+    is declared and not live (between rounds, or not restored yet), or an
+    input the trigger could not read (the issue board another writer held,
+    claunch-bog3f) -- and the clock will perform it again in ``interval``
+    seconds. The record stays in ``state.triggers`` (still claimed);
+    :func:`complete_trigger` ends it when a later attempt is performed or the
+    last one is skipped (claunch-5dvvn, claunch-az237.6). False when the slot
+    holds no run."""
     st = RunStore(cwd, scope)
     if not st.exists():
         return False
