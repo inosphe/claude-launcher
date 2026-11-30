@@ -1,0 +1,227 @@
+"""Per-category loop occupancy sampler (claunch-c2k7k)."""
+
+from __future__ import annotations
+
+import signal
+import threading
+import time
+
+import pytest
+
+from claude_launcher.daemon import loop_lag as loop_lag_mod
+from claude_launcher.daemon import loop_occupancy as occ
+
+
+#: Both samplers need their signal and signal.pthread_kill. Windows has
+#: neither, and the collector also needs the loop on the main thread.
+_WHY_NO_COLLECTOR = occ.can_collect()
+needs_collector = pytest.mark.skipif(
+    _WHY_NO_COLLECTOR is not None,
+    reason=f"loop occupancy unavailable: {_WHY_NO_COLLECTOR}",
+)
+needs_stall_sampler = pytest.mark.skipif(
+    loop_lag_mod.can_sample() is not None,
+    reason=f"stall sampler unavailable: {loop_lag_mod.can_sample()}",
+)
+
+
+# -- classification ------------------------------------------------------
+def test_the_innermost_project_frame_is_the_category():
+    assert occ.category_from_frames([
+        "claude_launcher/daemon/rag.py:2568 search",
+        "claude_launcher/daemon/api.py:24481 h_search",
+    ]) == "daemon/rag.py:search"
+
+
+def test_the_loop_entry_is_not_a_category():
+    # main -> run_forever -> _run_once is the loop itself, not work in main.
+    assert occ.category_from_frames([
+        "base_events.py:2019 _run_once",
+        "base_events.py:678 run_forever",
+        "claude_launcher/daemon/__main__.py:1700 main",
+    ]) == "scheduling-only"
+
+
+def test_the_sampler_reading_its_own_frames_is_not_a_category():
+    category = occ.category_from_frames([
+        "claude_launcher/daemon/loop_lag.py:103 frame_stack",
+        "base_events.py:2019 _run_once",
+        "claude_launcher/daemon/__main__.py:1700 main",
+    ])
+    assert category == "scheduling-only"
+
+
+def test_a_selector_wait_is_its_own_row():
+    assert occ.category_from_frames([
+        "selectors.py:452 select",
+        "base_events.py:2019 _run_once",
+    ]) == "selector-wait"
+
+
+def test_a_dependency_frame_keeps_its_package():
+    assert occ.category_from_frames([
+        "aiohttp/web_protocol.py:764 finish_response",
+        "base_events.py:2019 _run_once",
+    ]).startswith("library:aiohttp")
+
+
+def test_the_file_path_is_shortened_for_both_installs():
+    # Installed, editable and a relative checkout path all name the package.
+    assert occ._where("src/claude_launcher/daemon/rag.py") == "claude_launcher/daemon/rag.py"
+    assert occ._where("/x/site-packages/aiohttp/web_protocol.py") == "aiohttp/web_protocol.py"
+    assert occ._where("<frozen importlib._bootstrap>") == "<frozen importlib._bootstrap>"
+
+
+def test_tagged_strings_are_categorised():
+    # A dependency keeps its package; a bare stdlib frame is loop machinery.
+    assert occ.category_from_frames(["yaml/__init__.py:1 load"]) == "library:yaml"
+    assert occ.category_from_frames(["__init__.py:1 dumps"]) == "scheduling-only"
+
+
+# -- report --------------------------------------------------------------
+class _Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_report_converts_samples_to_wall_seconds(caplog):
+    clock = _Clock()
+    cpu = {"v": 10.0}
+    sample = LoopOccupancyStub(clock=clock, cpu=lambda: cpu["v"], interval=1.0)
+    # Ten one-second samples over a ten-second window: seven of one category,
+    # three of another. The rows are wall seconds; loop_cpu is separate.
+    for _ in range(7):
+        sample.observe_frames(["claude_launcher/daemon/mesh.py:100 _worker",
+                               "base_events.py:2019 _run_once"])
+    for _ in range(3):
+        sample.observe_frames(["claude_launcher/daemon/rag.py:2488 search_stream"])
+    clock.t = 10.0
+    cpu["v"] = 12.0  # two CPU seconds over a ten-second window
+    with caplog.at_level("INFO", logger="claunch.daemon.loop_occupancy"):
+        entry = sample.report()
+    assert entry["window_s"] == 10.0
+    assert entry["loop_cpu_s"] == 2.0
+    assert entry["samples"] == 10
+    assert entry["covered_s"] == 10.0
+    assert entry["coverage"] == 1.0
+    by_cat = {r["category"]: r for r in entry["categories"]}
+    assert by_cat["daemon/mesh.py:_worker"]["seconds"] == 7.0
+    assert by_cat["daemon/rag.py:search_stream"]["seconds"] == 3.0
+    assert "loop occupancy: window=10.0s samples=10 covered=10.0s" in caplog.text
+    assert "loop_cpu=2.00s" in caplog.text
+
+
+def test_report_without_samples_returns_none():
+    clock = _Clock()
+    sample = LoopOccupancyStub(clock=clock, cpu=lambda: 0.0)
+    clock.t = 10.0
+    assert sample.report() is None
+
+
+class LoopOccupancyStub(occ.LoopOccupancy):
+    """A LoopOccupancy whose frames are given rather than sampled."""
+
+    def __init__(self, *, clock, cpu, interval=occ.INTERVAL):
+        super().__init__(clock=clock, poke=lambda: None, cpu_reader=cpu,
+                         interval=interval)
+        self._collecting = True
+
+    def observe_frames(self, frames):
+        self._pending.append(occ.category_from_frames(frames))
+
+
+# -- signal coexistence (the parent's constraint) ------------------------
+@needs_collector
+@needs_stall_sampler
+def test_occupancy_does_not_touch_the_stall_sampler_signal():
+    sentinel = lambda signum, frame: None  # noqa: E731
+    saved_prof = signal.signal(loop_lag_mod.SAMPLE_SIGNAL, sentinel)
+    saved_vtalrm = signal.signal(occ.SAMPLE_SIGNAL, sentinel)
+    try:
+        sampler = loop_lag_mod.StallSampler(threshold=99.0, interval=0.1)
+        sampler._installed = True
+        sampler._previous_handler = sentinel
+        signal.signal(loop_lag_mod.SAMPLE_SIGNAL, sampler._on_signal)
+
+        with_subprocess = occ.LoopOccupancy(interval=99.0, report_interval=99.0)
+        with_subprocess.start()
+        try:
+            assert signal.getsignal(occ.SAMPLE_SIGNAL) == with_subprocess._on_signal
+            # The stall sampler's SIGPROF handler is untouched.
+            assert signal.getsignal(loop_lag_mod.SAMPLE_SIGNAL) == sampler._on_signal
+        finally:
+            with_subprocess.stop()
+        # Stopping occupancy must put back only its own signal.
+        assert signal.getsignal(occ.SAMPLE_SIGNAL) is sentinel
+        assert signal.getsignal(loop_lag_mod.SAMPLE_SIGNAL) == sampler._on_signal
+    finally:
+        signal.signal(loop_lag_mod.SAMPLE_SIGNAL, saved_prof)
+        signal.signal(occ.SAMPLE_SIGNAL, saved_vtalrm)
+
+
+@needs_collector
+@needs_stall_sampler
+def test_both_samplers_collect_and_survive_a_stop():
+    sampler = loop_lag_mod.StallSampler(threshold=99.0, interval=0.1)
+    sampler.start(threading.get_ident())
+    collector = occ.LoopOccupancy(interval=99.0, report_interval=99.0)
+    collector.start()
+    try:
+        sampler._collecting = True
+        signal.pthread_kill(threading.get_ident(), loop_lag_mod.SAMPLE_SIGNAL)
+        _wait_until(lambda: len(sampler._pending) > 0)
+        signal.pthread_kill(threading.get_ident(), occ.SAMPLE_SIGNAL)
+        _wait_until(lambda: len(collector._pending) > 0)
+        assert len(sampler._pending) > 0 and len(collector._pending) > 0
+
+        # Stop one; the other keeps collecting.
+        collector.stop()
+        before = len(sampler._pending)
+        sampler._collecting = True
+        signal.pthread_kill(threading.get_ident(), loop_lag_mod.SAMPLE_SIGNAL)
+        _wait_until(lambda: len(sampler._pending) > before)
+        assert len(sampler._pending) > before
+    finally:
+        collector.stop()
+        sampler.stop()
+
+
+def _wait_until(predicate, timeout=2.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+@needs_collector
+def test_start_installs_and_stop_restores_the_vtalrm_handler():
+    def mine(signum, frame):
+        pass
+
+    before = signal.signal(occ.SAMPLE_SIGNAL, mine)
+    try:
+        collector = occ.LoopOccupancy(interval=99.0, report_interval=99.0)
+        collector.start()
+        assert signal.getsignal(occ.SAMPLE_SIGNAL) == collector._on_signal
+        collector.stop()
+        assert signal.getsignal(occ.SAMPLE_SIGNAL) is mine
+    finally:
+        signal.signal(occ.SAMPLE_SIGNAL, before)
+
+
+def test_disabled_by_env(monkeypatch, caplog):
+    monkeypatch.setenv(occ.ENV, "0")
+    assert occ.enabled_from_env() is False
+    monkeypatch.delenv(occ.ENV, raising=False)
+    assert occ.enabled_from_env() is True
+    # An explicitly disabled sampler installs nothing.
+    collector = occ.LoopOccupancy(enabled=False)
+    with caplog.at_level("INFO", logger="claunch.daemon.loop_occupancy"):
+        collector.start()
+        collector.stop()
+    assert "loop occupancy off" in caplog.text

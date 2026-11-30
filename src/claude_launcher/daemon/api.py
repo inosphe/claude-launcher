@@ -82,6 +82,7 @@ from . import uploads
 from . import handoff as handoff_mod
 from . import fork_merge_check
 from . import loop_lag as loop_lag_mod
+from . import loop_occupancy as loop_occupancy_mod
 from . import pools
 from . import line_sync
 from . import notice as notice_mod
@@ -1229,6 +1230,16 @@ def build_app(
     )
     app.on_startup.append(_start_loop_lag)
     app.on_shutdown.append(_stop_loop_lag)
+    # Seconds the loop spends per category, including the sub-threshold
+    # stretches the stall log never records (claunch-c2k7k). On by default;
+    # CLAUNCH_LOOP_OCCUPANCY=0 turns it off.
+    app["loop_occupancy"] = loop_occupancy_mod.LoopOccupancy(
+        interval=loop_occupancy_mod.INTERVAL,
+        report_interval=loop_occupancy_mod.REPORT_INTERVAL,
+        enabled=loop_occupancy_mod.enabled_from_env(),
+    )
+    app.on_startup.append(_start_loop_occupancy)
+    app.on_shutdown.append(_stop_loop_occupancy)
     # The profile registry and the borrow verdicts derived from it, read once
     # per interval instead of once per request (daemon/profile_facts.py,
     # claunch-89eom). Every profile-reading handler answers from here.
@@ -2277,6 +2288,14 @@ async def _start_loop_lag(app: web.Application) -> None:
 
 async def _stop_loop_lag(app: web.Application) -> None:
     await app["loop_lag"].stop()
+
+
+async def _start_loop_occupancy(app: web.Application) -> None:
+    app["loop_occupancy"].start()
+
+
+async def _stop_loop_occupancy(app: web.Application) -> None:
+    app["loop_occupancy"].stop()
 
 
 async def _start_profile_facts(app: web.Application) -> None:
