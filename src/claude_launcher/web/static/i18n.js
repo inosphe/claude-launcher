@@ -1331,6 +1331,279 @@
       en: "This daemon is not running under WSL; the setting has no effect here.",
       ko: "이 데몬은 WSL에서 실행되고 있지 않으므로 이 설정은 여기서 효과가 없습니다.",
     },
+    /* The test worker pool's Window section and settings card (claunch-i5bqz.6). */
+    "pool.title": {
+      en: "Test workers",
+      ko: "테스트 worker",
+    },
+    "pool.intro": {
+      en: "Machines that run test jobs for this daemon. A worker asks to register, a person approves it here, and from then on it takes queued sweeps, shards and targeted runs by its own machine policy. A session cannot approve, reject, revoke or reconfigure a worker.",
+      ko: "이 데몬의 테스트 작업을 실행하는 머신입니다. worker가 등록을 요청하면 사람이 여기서 승인하고, 승인된 worker는 자신의 머신 정책에 따라 대기 중인 스윕, shard, 표적 실행을 받습니다. 에이전트 세션은 worker를 승인, 거절, 회수하거나 설정을 변경할 수 없습니다.",
+    },
+    "pool.disabled": {
+      en: "The pool is off (daemon.pool_enabled): workers get no jobs and registration requests are refused.",
+      ko: "풀이 꺼져 있습니다(daemon.pool_enabled). worker는 작업을 받지 못하고 등록 요청은 거절됩니다.",
+    },
+    "pool.empty": {
+      en: "No worker has registered yet. Run `claunch worker add-daemon <url>` on the worker machine.",
+      ko: "등록된 worker가 없습니다. worker 머신에서 `claunch worker add-daemon <url>`을 실행합니다.",
+    },
+    "pool.action.approve": {
+      en: "Approve",
+      ko: "승인",
+    },
+    "pool.action.reject": {
+      en: "Reject",
+      ko: "거절",
+    },
+    "pool.action.revoke": {
+      en: "Revoke",
+      ko: "회수",
+    },
+    "pool.action.edit": {
+      en: "Edit policy",
+      ko: "정책 편집",
+    },
+    "pool.action.request": {
+      en: "Request change",
+      ko: "변경 요청",
+    },
+    "pool.action.cancel": {
+      en: "Cancel",
+      ko: "취소",
+    },
+    "pool.action.reset": {
+      en: "Reset",
+      ko: "초기화",
+    },
+    "pool.confirm.revoke": {
+      en: "Revoke worker {name}? Its token stops working and its running leases return to the queue.",
+      ko: "worker {name}을(를) 회수합니다. 토큰이 무효가 되고 실행 중인 lease는 큐로 돌아갑니다.",
+    },
+    "pool.state.pending": {
+      en: "awaiting approval",
+      ko: "승인 대기",
+    },
+    "pool.state.rejected": {
+      en: "rejected",
+      ko: "거절됨",
+    },
+    "pool.state.revoked": {
+      en: "revoked",
+      ko: "회수됨",
+    },
+    "pool.state.online": {
+      en: "online",
+      ko: "온라인",
+    },
+    "pool.state.offline": {
+      en: "offline",
+      ko: "오프라인",
+    },
+    "pool.state.never": {
+      en: "no heartbeat yet",
+      ko: "heartbeat 없음",
+    },
+    "pool.transport.unknown": {
+      en: "route unknown",
+      ko: "경로 알 수 없음",
+    },
+    "pool.pending.note": {
+      en: "Asks to take work for: {workspaces}. Requested {ago} ago. It receives a token only after approval.",
+      ko: "대상 워크스페이스: {workspaces}. {ago} 전에 요청했습니다. 승인 후에만 토큰을 받습니다.",
+    },
+    "pool.fact.heartbeat": {
+      en: "Last heartbeat {ago} ago",
+      ko: "마지막 heartbeat {ago} 전",
+    },
+    "pool.fact.budget": {
+      en: "Budget {used}/{total} (sweep {sweep}/{sweepWidth}, targeted {targeted}/{targetedWidth})",
+      ko: "budget {used}/{total} (스윕 {sweep}/{sweepWidth}, 표적 {targeted}/{targetedWidth})",
+    },
+    "pool.policy.accepting": {
+      en: "Accepting work",
+      ko: "작업 수신 가능",
+    },
+    "pool.policy.refusing": {
+      en: "Not accepting: {why}",
+      ko: "수신 불가: {why}",
+    },
+    "pool.policy.unknown": {
+      en: "Policy state not reported",
+      ko: "정책 상태 미보고",
+    },
+    "pool.policy.no-idle-signal": {
+      en: "no input-idle signal",
+      ko: "입력 유휴 신호 없음",
+    },
+    "pool.edit.off": {
+      en: "This worker does not allow this daemon to change its settings. Change them on the worker machine.",
+      ko: "이 worker는 이 데몬의 설정 변경을 허용하지 않습니다. worker 머신에서 변경합니다.",
+    },
+    "pool.form.note": {
+      en: "The worker applies the request at its next heartbeat and reports the applied values or the reason it refused.",
+      ko: "worker가 다음 heartbeat에서 요청을 적용하고, 적용된 값 또는 거절 사유를 보고합니다.",
+    },
+    "pool.config.not-reported": {
+      en: "Policy settings not reported yet.",
+      ko: "정책 설정이 아직 보고되지 않았습니다.",
+    },
+    "pool.config.derived": {
+      en: "derived",
+      ko: "자동 산정",
+    },
+    "pool.field.mode": {
+      en: "Mode",
+      ko: "Mode",
+    },
+    "pool.mode.dedicated": {
+      en: "Dedicated",
+      ko: "Dedicated",
+    },
+    "pool.mode.workstation": {
+      en: "Workstation",
+      ko: "Workstation",
+    },
+    "pool.mode.disabled": {
+      en: "Disabled",
+      ko: "Disabled",
+    },
+    "pool.field.min-idle": {
+      en: "Minimum idle time (s)",
+      ko: "최소 유휴 시간(초)",
+    },
+    "pool.field.min-memory": {
+      en: "Minimum free memory (MB)",
+      ko: "최소 여유 메모리(MB)",
+    },
+    "pool.field.min-cpu": {
+      en: "Minimum free CPU (%)",
+      ko: "최소 여유 CPU(%)",
+    },
+    "pool.field.cpu-count": {
+      en: "CPU count",
+      ko: "CPU 수",
+    },
+    "pool.field.cpu-multiplier": {
+      en: "CPU multiplier",
+      ko: "CPU 배수",
+    },
+    "pool.field.budget-total": {
+      en: "Budget: total workers",
+      ko: "budget: 전체 worker 수",
+    },
+    "pool.field.budget-sweep": {
+      en: "Budget: sweep width",
+      ko: "budget: 스윕 폭",
+    },
+    "pool.field.budget-targeted": {
+      en: "Budget: targeted width",
+      ko: "budget: 표적 실행 폭",
+    },
+    "pool.change.pending": {
+      en: "Change requested {ago} ago; waiting for the worker's next heartbeat.",
+      ko: "{ago} 전에 변경을 요청했습니다. worker의 다음 heartbeat를 기다리는 중입니다.",
+    },
+    "pool.change.applied": {
+      en: "Last request applied {ago} ago.",
+      ko: "마지막 요청이 {ago} 전에 적용되었습니다.",
+    },
+    "pool.change.rejected": {
+      en: "Last request refused {ago} ago: {reasons}",
+      ko: "마지막 요청이 {ago} 전에 거절되었습니다: {reasons}",
+    },
+    "pool.change.last": {
+      en: "Last change by {by}, {ago} ago.",
+      ko: "마지막 변경 주체: {by}, {ago} 전.",
+    },
+    "pool.change.local": {
+      en: "the worker machine",
+      ko: "worker 머신",
+    },
+    "pool.error.unreachable": {
+      en: "The daemon did not answer.",
+      ko: "데몬이 응답하지 않았습니다.",
+    },
+    "pool.error.no-change": {
+      en: "Nothing differs from the worker's reported values.",
+      ko: "worker가 보고한 값과 다른 항목이 없습니다.",
+    },
+    "pool.error.not-a-number": {
+      en: "{field} must be a number.",
+      ko: "{field}은(는) 숫자여야 합니다.",
+    },
+    "pool.leases.title": {
+      en: "Running leases",
+      ko: "실행 중 lease",
+    },
+    "pool.leases.none": {
+      en: "No lease is running.",
+      ko: "실행 중인 lease가 없습니다.",
+    },
+    "pool.leases.waiting": {
+      en: "{n} job(s) waiting for a worker",
+      ko: "worker를 기다리는 작업 {n}건",
+    },
+    "pool.lease.leased": {
+      en: "leased",
+      ko: "배정됨",
+    },
+    "pool.notice.title": {
+      en: "Test worker asks to register",
+      ko: "테스트 worker 등록 요청",
+    },
+    "pool.notice.sub": {
+      en: "{name} ({platform}, v{version}) waits for approval on the Window page.",
+      ko: "{name}({platform}, v{version})이(가) Window 페이지에서 승인을 기다립니다.",
+    },
+    "pool.setting.title": {
+      en: "Test worker pool",
+      ko: "테스트 worker 풀",
+    },
+    "pool.setting.intro": {
+      en: "Daemon settings of the pool (daemon.pool_enabled, pool_heartbeat, pool_lease_timeout, pool_worker_timeout). A saved value applies on the next request or reaper pass, no restart needed.",
+      ko: "풀의 데몬 설정입니다(daemon.pool_enabled, pool_heartbeat, pool_lease_timeout, pool_worker_timeout). 저장한 값은 다음 요청 또는 회수 주기부터 적용되며 재기동이 필요 없습니다.",
+    },
+    "pool.setting.default": {
+      en: "default {value}",
+      ko: "기본값 {value}",
+    },
+    "pool.unit.seconds": {
+      en: "seconds",
+      ko: "초",
+    },
+    "pool.setting.enabled": {
+      en: "Pool enabled",
+      ko: "풀 사용",
+    },
+    "pool.setting.enabled-detail": {
+      en: "Off makes every /pool request answer 503 pool_disabled: workers get no jobs and cannot register. Records and running leases are kept.",
+      ko: "끄면 모든 /pool 요청이 503 pool_disabled로 응답합니다. worker는 작업을 받지 못하고 등록할 수 없으며, 등록부 기록과 실행 중 lease는 유지됩니다.",
+    },
+    "pool.setting.heartbeat": {
+      en: "Heartbeat interval",
+      ko: "heartbeat 주기",
+    },
+    "pool.setting.heartbeat-detail": {
+      en: "Seconds between a worker's heartbeats, handed to the worker in each answer. Also the interval of the registry's reclaim pass. Range 1-3600.",
+      ko: "worker가 heartbeat를 보내는 간격(초)이며 매 응답으로 worker에 전달됩니다. 등록부의 회수 주기이기도 합니다. 범위 1-3600.",
+    },
+    "pool.setting.lease-timeout": {
+      en: "Lease timeout",
+      ko: "lease 회수 시간",
+    },
+    "pool.setting.lease-timeout-detail": {
+      en: "A lease with no heartbeat, progress or result for this long is reclaimed and its job returns to the queue. Range 1-86400.",
+      ko: "heartbeat, 진행 보고, 결과가 이 시간 동안 없는 lease는 회수되고 작업은 큐로 돌아갑니다. 범위 1-86400.",
+    },
+    "pool.setting.worker-timeout": {
+      en: "Worker timeout",
+      ko: "worker 무응답 시간",
+    },
+    "pool.setting.worker-timeout-detail": {
+      en: "A worker with no heartbeat for this long is shown offline. Range 1-86400.",
+      ko: "heartbeat가 이 시간 동안 없는 worker는 오프라인으로 표시됩니다. 범위 1-86400.",
+    },
     /* The Window page's limits editor (claunch-lwhat). Every value on its own
        is a number nobody can read, so each row carries the sentence that says
        what changing it does; the groups follow the order the arbiter spends

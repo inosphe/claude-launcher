@@ -1008,6 +1008,7 @@ CHECKS = [
 # `toolbar_browser.cjs` sat in tests/web unlisted (claunch-6jerx).
 BROWSER_CHECKS = [
         "landingwait_browser.cjs",
+        "pool_browser.cjs",
     "chart_browser.cjs",
     "pageassets_browser.cjs",
     "chartdetail_browser.cjs",

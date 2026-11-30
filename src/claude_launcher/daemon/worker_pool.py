@@ -78,6 +78,20 @@ BUDGET_FIELDS = ("total", "sweep_width", "targeted_width")
 REASON_CODES = ("unknown_field", "out_of_range", "not_remote_editable", "remote_edit_disabled",
                 "daemon_not_registered", "bad_request")
 
+#: How a worker reaches this daemon, reported by the worker itself (the relay
+#: bridge ends on this daemon's loopback port, so the address says nothing).
+TRANSPORTS = ("lan", "relay")
+
+#: The daemon settings the pool page edits (``/api/pool-setting``): setting
+#: field -> (``store.DAEMON_DEFAULTS`` key, kind, smallest value, largest value).
+#: One table, so a scheduler key (claunch-i5bqz.4) is one more row.
+POOL_SETTING_KEYS = {
+    "enabled": ("pool_enabled", "bool", None, None),
+    "heartbeat": ("pool_heartbeat", "number", 1, 3600),
+    "lease_timeout": ("pool_lease_timeout", "number", 1, 86400),
+    "worker_timeout": ("pool_worker_timeout", "number", 1, 86400),
+}
+
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 
@@ -118,6 +132,43 @@ def settings(doc: Optional[dict] = None) -> dict:
         "lease_timeout": _num(cfg.get("pool_lease_timeout"), 60.0),
         "worker_timeout": _num(cfg.get("pool_worker_timeout"), 60.0),
     }
+
+
+def setting_state() -> dict:
+    """What ``/api/pool-setting`` answers: each field's saved value and its
+    built-in default."""
+    cfg = store.daemon_config()
+    return {
+        "values": {f: cfg.get(key) for f, (key, _k, _lo, _hi) in POOL_SETTING_KEYS.items()},
+        "defaults": {f: store.DAEMON_DEFAULTS.get(key) for f, (key, _k, _lo, _hi) in POOL_SETTING_KEYS.items()},
+        "limits": {f: [lo, hi] for f, (_key, kind, lo, hi) in POOL_SETTING_KEYS.items() if kind == "number"},
+    }
+
+
+def set_settings(body: dict) -> dict:
+    """Write the fields in ``body`` (``null`` restores a default); a refusal
+    writes nothing."""
+    writes = {}
+    for field, (key, kind, lo, hi) in POOL_SETTING_KEYS.items():
+        if field not in body:
+            continue
+        value = body[field]
+        if value is None:
+            pass  # set_daemon_field(None) drops the key: the default applies
+        elif kind == "bool":
+            if not isinstance(value, bool):
+                raise PoolError(400, "bad_request", f"{field} must be true, false or null")
+        else:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise PoolError(400, "bad_request", f"{field} must be a number or null")
+            if not lo <= value <= hi:
+                raise PoolError(400, "bad_request", f"{field} must be between {lo} and {hi}")
+        writes[key] = value
+    if not writes:
+        raise PoolError(400, "bad_request", f"give one of {', '.join(POOL_SETTING_KEYS)}")
+    for key, value in writes.items():
+        store.set_daemon_field(key, value)
+    return setting_state()
 
 
 def pool_path() -> Path:
@@ -318,6 +369,15 @@ class WorkerPool:
         out["last_heartbeat_at"] = _iso(rec.get("last_heartbeat"))
         out["leases"] = [lid for lid, lease in self.leases.items()
                          if lease["worker_id"] == rec["worker_id"] and lease["state"] == "active"]
+        # What the budget is spent on right now: active leases, by job kind.
+        use = {"total": len(out["leases"]), "sweep": 0, "targeted": 0}
+        for lid in out["leases"]:
+            kind = (self.jobs.get(self.leases[lid]["job_id"]) or {}).get("kind")
+            if kind in ("sweep", "shard"):
+                use["sweep"] += 1
+            elif kind == "targeted":
+                use["targeted"] += 1
+        out["budget_use"] = use
         return out
 
     def list_workers(self) -> List[dict]:
@@ -334,6 +394,9 @@ class WorkerPool:
         out = {k: v for k, v in lease.items() if k != "result"}
         out["expires_at"] = _iso(lease.get("expires"))
         out["issued_at"] = _iso(lease.get("issued"))
+        job = self.jobs.get(lease.get("job_id")) or {}
+        out["job"] = {"kind": job.get("kind"), "workspace": job.get("workspace"),
+                      "commit": job.get("commit"), "origin": job.get("origin") or {}}
         return out
 
     # ---- registration --------------------------------------------------- #
@@ -367,6 +430,7 @@ class WorkerPool:
             "status": "pending",
             "platform": platform,
             "version": str(body.get("version") or ""),
+            "transport": body.get("transport") if body.get("transport") in TRANSPORTS else None,
             "workspaces": _str_list(body.get("workspaces")),
             "budget": body.get("budget") if isinstance(body.get("budget"), dict) else {},
             "policy_state": None,
@@ -475,6 +539,8 @@ class WorkerPool:
                 rec[key] = body[key]
         if isinstance(body.get("remote_edit"), bool):
             rec["remote_edit"] = body["remote_edit"]
+        if body.get("transport") in TRANSPORTS:
+            rec["transport"] = body["transport"]
         cancel = []
         reported = body.get("leases") if isinstance(body.get("leases"), list) else []
         for item in reported:
@@ -992,6 +1058,21 @@ def install(app, router) -> None:
     router.add_get("/api/pool/baselines", h_baselines)
     router.add_post("/api/pool/baselines/{workspace}/{platform}/rerun",
                     person_route(h_baseline_rerun, "a baseline is run again"))
+
+    async def h_setting_get(request):
+        return web.json_response(setting_state())
+
+    async def h_setting_set(request):
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        if not isinstance(body, dict):
+            raise PoolError(400, "bad_request", "the body must be a JSON object")
+        return 200, set_settings(body)
+
+    router.add_get("/api/pool-setting", h_setting_get)
+    router.add_put("/api/pool-setting", person_route(h_setting_set, "a pool setting is changed"))
     router.add_get("/api/pool/workers", h_workers)
     router.add_get("/api/pool/leases", h_leases)
     router.add_post("/api/pool/workers/{worker_id}/approve", person_route(h_approve))

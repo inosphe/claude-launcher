@@ -38488,6 +38488,7 @@ function openSettings(section) {
   refreshBgRenderSetting();
   refreshLoginLifetime();
   refreshSweepBatchSetting();
+  refreshPoolSetting();
   refreshKeySwitchSetting();
   refreshWebdebugSetting();
   refreshModelTiers();
@@ -42542,6 +42543,7 @@ async function refreshWindow() {
     }
     await refreshWindowBorrows();
     await refreshWindowDelayedSweeps();
+    await refreshWindowPool();
   } catch { return; }   // api() owns auth and connection recovery
   if (windowPageOpen) renderWindow();
 }
@@ -43254,11 +43256,506 @@ function windowDelayedSweepsSection(data) {
   return box;
 }
 
-function renderWindow() {
+/* Test worker pool (claunch-i5bqz.6, docs/test-worker-pool.md): the Window
+   page's pool section and the pool's daemon settings card.
+   The registry is read with GET /api/pool/workers and /api/pool/leases; a
+   person approves, rejects or revokes a worker with POST
+   /api/pool/workers/<id>/{approve,reject,revoke}, and asks it to change its
+   policy with POST .../config. The worker applies a request at its next
+   heartbeat and reports the applied values or the refusal (config_change /
+   config_change_last); the form only ever shows what the worker reported.
+   The settings card reads and writes GET/PUT /api/pool-setting. */
+let windowPool = null;           // {workers, settings, leases:{jobs,leases}}; null before / when off
+let poolBusy = new Set();        // "<worker>/<action>" in flight
+let poolEditing = new Set();     // worker ids whose policy form is open
+let poolDraft = {};              // "<worker>|<field>" -> text being typed
+let poolMessage = "";
+let poolAnnounced = new Set();   // pending worker ids already put in a notice
+let poolSetting = {
+  values: {}, defaults: {}, limits: {}, loaded: false, error: "", busy: false,
+};
+
+const POOL_MODES = ["dedicated", "workstation", "disabled"];
+/* [field, kind]: int and num are typed numbers; budget fields live under
+   config.budget and may be cleared (null = derived from the machine). */
+const POOL_POLICY_FIELDS = [
+  ["min_idle_seconds", "int"], ["min_free_memory_mb", "int"],
+  ["min_free_cpu_pct", "num"], ["cpu_count", "int?"], ["cpu_multiplier", "num"],
+  ["budget.total", "int?"], ["budget.sweep_width", "int?"], ["budget.targeted_width", "int?"],
+];
+
+function poolFieldValue(cfg, field) {
+  const [head, tail] = field.split(".");
+  const raw = tail ? (cfg[head] || {})[tail] : cfg[head];
+  return raw === undefined || raw === null ? "" : String(raw);
+}
+
+/* Literal tx() calls only: tests/web/i18n_check.js finds the catalog's readers
+   by their literal keys. */
+const POOL_FIELD_TEXT = {
+  "min_idle_seconds": () => tx("pool.field.min-idle"),
+  "min_free_memory_mb": () => tx("pool.field.min-memory"),
+  "min_free_cpu_pct": () => tx("pool.field.min-cpu"),
+  "cpu_count": () => tx("pool.field.cpu-count"),
+  "cpu_multiplier": () => tx("pool.field.cpu-multiplier"),
+  "budget.total": () => tx("pool.field.budget-total"),
+  "budget.sweep_width": () => tx("pool.field.budget-sweep"),
+  "budget.targeted_width": () => tx("pool.field.budget-targeted"),
+};
+const POOL_MODE_TEXT = {
+  dedicated: () => tx("pool.mode.dedicated"),
+  workstation: () => tx("pool.mode.workstation"),
+  disabled: () => tx("pool.mode.disabled"),
+};
+const POOL_STATE_TEXT = {
+  pending: () => tx("pool.state.pending"), rejected: () => tx("pool.state.rejected"),
+  revoked: () => tx("pool.state.revoked"), online: () => tx("pool.state.online"),
+  offline: () => tx("pool.state.offline"), never: () => tx("pool.state.never"),
+};
+
+function poolFieldLabel(field) {
+  const text = POOL_FIELD_TEXT[field];
+  return text ? text() : field;
+}
+
+function poolModeLabel(mode) {
+  const text = POOL_MODE_TEXT[mode];
+  return text ? text() : String(mode);
+}
+
+function poolAgo(iso) {
+  const at = Date.parse(iso || "");
+  return Number.isFinite(at) ? fmtAge(Math.max(0, (Date.now() - at) / 1000)) : "-";
+}
+
+async function refreshWindowPool() {
+  try {
+    const [w, l] = await Promise.all([api("/api/pool/workers"), api("/api/pool/leases")]);
+    if (!w.ok) { windowPool = null; return; }
+    const data = await w.json().catch(() => null);
+    const leases = l.ok ? await l.json().catch(() => null) : null;
+    windowPool = data && Array.isArray(data.workers)
+      ? { workers: data.workers, settings: data.settings || {},
+          leases: leases && Array.isArray(leases.leases) ? leases : { jobs: [], leases: [] } }
+      : null;
+  } catch { /* api() owns auth and connection recovery */ }
+  if (!poolSetting.loaded && !poolSetting.error) await refreshPoolSetting();
+}
+
+/* The dashboard tick's half: a registration waiting for a person is put in a
+   notice wherever the page is, once per request, and the notice goes when the
+   request is answered. */
+async function refreshPoolRegistrations() {
+  let workers;
+  try {
+    const resp = await api("/api/pool/workers");
+    if (!resp.ok) return;
+    const data = await resp.json().catch(() => null);
+    workers = data && Array.isArray(data.workers) ? data.workers : null;
+  } catch { return; }
+  if (!workers) return;
+  const pending = new Set();
+  for (const rec of workers) {
+    if (rec.status !== "pending") continue;
+    pending.add(rec.worker_id);
+    if (poolAnnounced.has(rec.worker_id)) continue;
+    poolAnnounced.add(rec.worker_id);
+    const sub = tx("pool.notice.sub", {
+      name: rec.name, platform: rec.platform_key || "?", version: rec.version || "?",
+    });
+    notify(tx("pool.notice.title"), sub, {
+      source: "daemon", key: `pool-${rec.worker_id}`, kind: "warn", sticky: true,
+      open: () => { location.hash = "#/window"; },
+    });
+  }
+  for (const id of [...poolAnnounced]) {
+    if (pending.has(id)) continue;
+    poolAnnounced.delete(id);
+    dismissNotice(`pool-${id}`);
+  }
+}
+
+async function poolAction(rec, action) {
+  const key = `${rec.worker_id}/${action}`;
+  if (poolBusy.has(key)) return;
+  if (action === "revoke" && !confirm(tx("pool.confirm.revoke", { name: rec.name }))) return;
+  poolBusy.add(key);
+  if (windowPageOpen) renderWindow();
+  try {
+    const resp = await api(`/api/pool/workers/${encodeURIComponent(rec.worker_id)}/${action}`, { method: "POST" });
+    const data = await resp.json().catch(() => ({}));
+    poolMessage = resp.ok ? "" : (data.error || `HTTP ${resp.status}`);
+    await refreshWindowPool();
+  } catch {
+    poolMessage = tx("pool.error.unreachable");
+  } finally {
+    poolBusy.delete(key);
+  }
+  if (windowPageOpen) renderWindow();
+}
+
+/* What the form changes against the values the worker last reported:
+   {field: value} for the protocol's `set`, budget fields nested. */
+function poolChanges(rec) {
+  const cfg = rec.config || {};
+  const set = {};
+  const mode = poolDraft[`${rec.worker_id}|mode`];
+  if (mode !== undefined && mode !== String(cfg.mode || "")) set.mode = mode;
+  for (const [field, kind] of POOL_POLICY_FIELDS) {
+    const text = poolDraft[`${rec.worker_id}|${field}`];
+    if (text === undefined || text.trim() === poolFieldValue(cfg, field)) continue;
+    let value;
+    if (text.trim() === "") {
+      if (!kind.endsWith("?")) { set[`!${field}`] = text; continue; }
+      value = null;
+    } else {
+      value = Number(text);
+      if (!Number.isFinite(value)) { set[`!${field}`] = text; continue; }
+    }
+    const [head, tail] = field.split(".");
+    if (tail) { set[head] = set[head] || {}; set[head][tail] = value; } else set[head] = value;
+  }
+  return set;
+}
+
+async function poolRequestConfig(rec) {
+  const set = poolChanges(rec);
+  const bad = Object.keys(set).find((k) => k.startsWith("!"));
+  if (bad) { poolMessage = tx("pool.error.not-a-number", { field: poolFieldLabel(bad.slice(1)) }); renderWindow(); return; }
+  if (!Object.keys(set).length) { poolMessage = tx("pool.error.no-change"); renderWindow(); return; }
+  const key = `${rec.worker_id}/config`;
+  if (poolBusy.has(key)) return;
+  poolBusy.add(key);
+  renderWindow();
+  try {
+    const resp = await api(`/api/pool/workers/${encodeURIComponent(rec.worker_id)}/config`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ set }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (resp.ok) {
+      poolMessage = "";
+      poolEditing.delete(rec.worker_id);
+      for (const k of Object.keys(poolDraft)) if (k.startsWith(`${rec.worker_id}|`)) delete poolDraft[k];
+    } else poolMessage = data.error || `HTTP ${resp.status}`;
+    await refreshWindowPool();
+  } catch {
+    poolMessage = tx("pool.error.unreachable");
+  } finally {
+    poolBusy.delete(key);
+  }
+  renderWindow();
+}
+
+function poolPolicyForm(rec) {
+  const cfg = rec.config || {};
+  const form = el("div", "pool-form");
+  const id = rec.worker_id;
+  const draftOf = (field, current) => {
+    const v = poolDraft[`${id}|${field}`];
+    return v === undefined ? current : v;
+  };
+  const modeRow = el("label", "pool-field", `${tx("pool.field.mode")} `);
+  const select = document.createElement("select");
+  select.dataset.pool = `${id}|mode`;
+  for (const mode of POOL_MODES) {
+    const opt = el("option", null, poolModeLabel(mode));
+    opt.value = mode;
+    select.appendChild(opt);
+  }
+  select.value = draftOf("mode", String(cfg.mode || ""));
+  select.addEventListener("change", () => { poolDraft[`${id}|mode`] = select.value; });
+  modeRow.appendChild(select);
+  form.appendChild(modeRow);
+  for (const [field] of POOL_POLICY_FIELDS) {
+    const row = el("label", "pool-field", `${poolFieldLabel(field)} `);
+    const input = document.createElement("input");
+    input.type = "number";
+    input.step = "any";
+    input.dataset.pool = `${id}|${field}`;
+    input.value = draftOf(field, poolFieldValue(cfg, field));
+    input.addEventListener("input", () => { poolDraft[`${id}|${field}`] = input.value; });
+    row.appendChild(input);
+    form.appendChild(row);
+  }
+  const foot = el("div", "pool-form-foot");
+  const save = el("button", "wf-btn", tx("pool.action.request"));
+  save.type = "button";
+  save.dataset.poolAction = "request";
+  save.disabled = poolBusy.has(`${id}/config`);
+  save.addEventListener("click", () => poolRequestConfig(rec));
+  const cancel = el("button", "wf-btn clear", tx("pool.action.cancel"));
+  cancel.type = "button";
+  cancel.addEventListener("click", () => {
+    poolEditing.delete(id);
+    for (const k of Object.keys(poolDraft)) if (k.startsWith(`${id}|`)) delete poolDraft[k];
+    renderWindow();
+  });
+  foot.append(save, cancel, el("span", "wf-note", tx("pool.form.note")));
+  form.appendChild(foot);
+  return form;
+}
+
+/* The worker's reported policy values, read-only (remote editing off, or the
+   worker is not approved). */
+function poolConfigSummary(rec) {
+  const cfg = rec.config;
+  if (!cfg) return el("p", "wf-note", tx("pool.config.not-reported"));
+  const parts = [`${tx("pool.field.mode")}: ${poolModeLabel(cfg.mode)}`];
+  for (const [field] of POOL_POLICY_FIELDS) {
+    const v = poolFieldValue(cfg, field);
+    parts.push(`${poolFieldLabel(field)}: ${v === "" ? tx("pool.config.derived") : v}`);
+  }
+  return el("p", "pool-config", parts.join(" · "));
+}
+
+function poolChangeStatus(rec) {
+  const box = el("div", "pool-change");
+  const pending = rec.config_change;
+  const last = rec.config_change_last;
+  if (pending && pending.status === "pending") {
+    box.appendChild(el("p", "wf-note pool-change-pending", tx("pool.change.pending", { ago: poolAgo(pending.requested_at) })));
+  }
+  if (last && last.status) {
+    const reasons = (last.reasons || []).map((r) =>
+      `${r.code}${r.field ? ` ${r.field}` : ""}${r.detail ? `: ${r.detail}` : ""}`).join("; ");
+    const text = last.status === "applied"
+      ? tx("pool.change.applied", { ago: poolAgo(last.answered_at) })
+      : tx("pool.change.rejected", { ago: poolAgo(last.answered_at), reasons: reasons || "-" });
+    box.appendChild(el("p", last.status === "applied" ? "wf-note" : "wf-warning", text));
+  }
+  if (rec.last_change && rec.last_change.by) {
+    box.appendChild(el("p", "wf-note", tx("pool.change.last", {
+      by: rec.last_change.by === "local" ? tx("pool.change.local") : rec.last_change.by,
+      ago: poolAgo(rec.last_change.at),
+    })));
+  }
+  return box;
+}
+
+function poolWorkerRow(rec) {
+  const row = el("div", `pool-worker ${rec.status}`);
+  row.dataset.worker = rec.worker_id;
+  const head = el("div", "pool-worker-head");
+  head.appendChild(el("span", "pool-name", rec.name));
+  const state = rec.status === "approved" ? rec.liveness || "?" : rec.status;
+  head.appendChild(el("span", `pool-state ${state}`, (POOL_STATE_TEXT[state] || (() => state))()));
+  head.appendChild(el("span", "window-tag", rec.platform_key || "?"));
+  head.appendChild(el("span", "window-tag", rec.version ? `v${rec.version}` : "?"));
+  head.appendChild(el("span", "window-tag pool-transport",
+    rec.transport ? rec.transport.toUpperCase() : tx("pool.transport.unknown")));
+  const actions = el("span", "window-actions");
+  const button = (action, label, cls) => {
+    const b = el("button", `wf-btn ${cls || ""}`, label);
+    b.type = "button";
+    b.dataset.poolAction = action;
+    b.disabled = poolBusy.has(`${rec.worker_id}/${action}`);
+    b.addEventListener("click", () => poolAction(rec, action));
+    actions.appendChild(b);
+  };
+  if (rec.status === "pending") { button("approve", tx("pool.action.approve")); button("reject", tx("pool.action.reject"), "clear"); }
+  if (rec.status === "approved") button("revoke", tx("pool.action.revoke"), "clear");
+  head.appendChild(actions);
+  row.appendChild(head);
+  if (rec.status === "pending") {
+    row.appendChild(el("p", "wf-note", tx("pool.pending.note", {
+      workspaces: (rec.workspaces || []).join(", ") || "-", ago: poolAgo(rec.created_at),
+    })));
+    return row;
+  }
+  if (rec.status !== "approved") return row;
+  const facts = el("div", "pool-facts");
+  const use = rec.budget_use || {};
+  const budget = rec.budget || {};
+  facts.appendChild(el("span", null, tx("pool.fact.heartbeat", { ago: rec.last_heartbeat_at ? poolAgo(rec.last_heartbeat_at) : "-" })));
+  facts.appendChild(el("span", null, tx("pool.fact.budget", {
+    used: use.total || 0, total: budget.total === undefined ? "?" : budget.total,
+    sweep: use.sweep || 0, sweepWidth: budget.sweep_width === undefined ? "?" : budget.sweep_width,
+    targeted: use.targeted || 0, targetedWidth: budget.targeted_width === undefined ? "?" : budget.targeted_width,
+  })));
+  const policy = rec.policy_state;
+  const accepting = !!(policy && policy.eligible);
+  const why = policy && Array.isArray(policy.reasons) && policy.reasons.length
+    ? policy.reasons.join("; ") : "";
+  facts.appendChild(el("span", accepting ? "pool-accepting" : "pool-refusing", policy
+    ? (accepting ? tx("pool.policy.accepting") : tx("pool.policy.refusing", { why: why || "-" }))
+    : tx("pool.policy.unknown")));
+  if (policy && policy.input_idle_signal === false) {
+    facts.appendChild(el("span", "window-tag", tx("pool.policy.no-idle-signal")));
+  }
+  row.appendChild(facts);
+  row.appendChild(poolChangeStatus(rec));
+  if (rec.remote_edit === false) {
+    row.appendChild(el("p", "wf-note", tx("pool.edit.off")));
+    row.appendChild(poolConfigSummary(rec));
+  } else if (poolEditing.has(rec.worker_id)) {
+    row.appendChild(poolPolicyForm(rec));
+  } else {
+    row.appendChild(poolConfigSummary(rec));
+    const edit = el("button", "wf-btn clear", tx("pool.action.edit"));
+    edit.type = "button";
+    edit.dataset.poolAction = "edit";
+    edit.addEventListener("click", () => { poolEditing.add(rec.worker_id); renderWindow(); });
+    row.appendChild(edit);
+  }
+  return row;
+}
+
+function poolLeaseRow(lease, workers) {
+  const row = el("div", "window-row pool-lease");
+  const worker = workers.find((w) => w.worker_id === lease.worker_id);
+  const job = lease.job || {};
+  const origin = job.origin || {};
+  row.appendChild(el("span", "window-rank", lease.phase || tx("pool.lease.leased")));
+  row.appendChild(el("span", "window-class", job.kind || "?"));
+  row.appendChild(el("span", "window-owner", origin.session || origin.requester || origin.owner || "-"));
+  const label = el("span", "window-label",
+    `${job.workspace || "?"} · ${String(job.commit || "").slice(0, 8) || "?"} · ${worker ? worker.name : lease.worker_id}`);
+  label.title = lease.lease_id || "";
+  row.appendChild(label);
+  row.appendChild(el("span", "window-age", poolAgo(lease.issued_at)));
+  return row;
+}
+
+function windowPoolSection(pool) {
+  // One component: a worker list is short, and a form inside it is replaced
+  // with the section instead of reconciled row by row.
+  const box = el("section", "window-section window-pool");
+  const head = el("div", "window-section-head");
+  head.appendChild(el("h3", null, tx("pool.title")));
+  head.appendChild(el("span", "window-count", String(pool.workers.length)));
+  box.appendChild(head);
+  box.appendChild(el("p", "wf-note", tx("pool.intro")));
+  if (pool.settings && pool.settings.enabled === false) {
+    box.appendChild(el("p", "wf-warning", tx("pool.disabled")));
+  }
+  if (poolMessage) box.appendChild(el("p", "wf-warning", poolMessage));
+  if (!pool.workers.length) box.appendChild(el("p", "wf-note", tx("pool.empty")));
+  // Registration requests first: they wait for a person.
+  const order = { pending: 0, approved: 1, revoked: 2, rejected: 3 };
+  [...pool.workers].sort((a, b) => (order[a.status] - order[b.status]) || a.name.localeCompare(b.name))
+    .forEach((rec) => box.appendChild(poolWorkerRow(rec)));
+  const active = (pool.leases.leases || []).filter((l) => l.state === "active");
+  const lhead = el("div", "window-section-head");
+  lhead.appendChild(el("h3", null, tx("pool.leases.title")));
+  lhead.appendChild(el("span", "window-count", String(active.length)));
+  if ((pool.leases.jobs || []).length) {
+    lhead.appendChild(el("span", "wf-note", tx("pool.leases.waiting", { n: pool.leases.jobs.length })));
+  }
+  box.appendChild(lhead);
+  if (!active.length) box.appendChild(el("p", "wf-note", tx("pool.leases.none")));
+  active.forEach((lease) => box.appendChild(poolLeaseRow(lease, pool.workers)));
+  box.appendChild(poolSettingCard());
+  return box;
+}
+
+/* The pool's daemon settings (pool_enabled, pool_heartbeat, pool_lease_timeout,
+   pool_worker_timeout): the same card on the Settings page and here, read live
+   by the registry, so a saved value applies without a restart. */
+function takePoolSetting(data) {
+  Object.assign(poolSetting, {
+    values: data.values || {}, defaults: data.defaults || {}, limits: data.limits || {},
+    loaded: true, error: "",
+  });
+}
+
+async function refreshPoolSetting() {
+  try {
+    const resp = await api("/api/pool-setting");
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takePoolSetting(data);
+  } catch (err) {
+    poolSetting.error = String(err);
+  }
+  if (wsOpen) renderWorkspaces();
+  if (windowPageOpen) renderWindow();
+}
+
+async function savePoolSetting(field, value) {
+  poolSetting.busy = true;
+  // The change event can fire from a blur: redrawing inside it replaces the
+  // node the browser is still moving focus away from.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  if (wsOpen) renderWorkspaces();
+  if (windowPageOpen) renderWindow(true);
+  try {
+    const resp = await api("/api/pool-setting", {
+      method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ [field]: value }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    takePoolSetting(data);
+  } catch (err) {
+    poolSetting.error = String(err);
+  }
+  poolSetting.busy = false;
+  if (wsOpen) renderWorkspaces();
+  if (windowPageOpen) renderWindow(true);
+}
+
+function poolSettingField(field, label, unit, detail) {
+  const st = poolSetting;
+  const row = el("div", "sweep-batch-field");
+  const input = document.createElement("input");
+  input.id = `pool-setting-${field}`;
+  input.disabled = st.busy;
+  const head = el("label", "sweep-batch-label", `${label} `);
+  if (field === "enabled") {
+    input.type = "checkbox";
+    input.checked = st.values[field] !== false;
+    input.addEventListener("change", () => savePoolSetting(field, input.checked));
+    head.append(input);
+  } else {
+    input.type = "number";
+    const [lo, hi] = st.limits[field] || [];
+    if (lo !== undefined) input.min = String(lo);
+    if (hi !== undefined) input.max = String(hi);
+    input.value = String(st.values[field]);
+    input.addEventListener("change", () => {
+      const text = String(input.value).trim();
+      return savePoolSetting(field, text === "" ? null : Number(text));
+    });
+    head.append(input, el("span", "sweep-batch-unit", ` ${unit} (${tx("pool.setting.default", { value: st.defaults[field] })})`));
+  }
+  const reset = el("button", "wf-btn clear", tx("pool.action.reset"));
+  reset.type = "button";
+  reset.disabled = st.busy || st.values[field] === st.defaults[field];
+  reset.addEventListener("click", () => savePoolSetting(field, null));
+  head.appendChild(reset);
+  row.appendChild(head);
+  row.appendChild(el("p", "wf-note", detail));
+  return row;
+}
+
+function poolSettingCard() {
+  const st = poolSetting;
+  const card = el("section", "ws-add pool-settings");
+  card.appendChild(el("h3", null, tx("pool.setting.title")));
+  card.appendChild(el("p", "wf-note", tx("pool.setting.intro")));
+  if (st.error) card.appendChild(el("p", "error", st.error));
+  if (!st.loaded) {
+    card.appendChild(el("p", "wf-note", tx("settings.common.reading")));
+    return card;
+  }
+  card.appendChild(poolSettingField("enabled", tx("pool.setting.enabled"), "", tx("pool.setting.enabled-detail")));
+  card.appendChild(poolSettingField("heartbeat", tx("pool.setting.heartbeat"), tx("pool.unit.seconds"), tx("pool.setting.heartbeat-detail")));
+  card.appendChild(poolSettingField("lease_timeout", tx("pool.setting.lease-timeout"), tx("pool.unit.seconds"), tx("pool.setting.lease-timeout-detail")));
+  card.appendChild(poolSettingField("worker_timeout", tx("pool.setting.worker-timeout"), tx("pool.unit.seconds"), tx("pool.setting.worker-timeout-detail")));
+  return card;
+}
+
+function renderWindow(force) {
   const view = $("window-view");
   // The poll re-renders every 5 s; keep the caret in the limit being typed.
   const act = typeof document !== "undefined" ? document.activeElement : null;
   const focusLimit = act && view.contains(act) && act.dataset ? act.dataset.limit : null;
+  // The pool section is replaced on the same polls (its ages tick), and a
+  // browser fires `change` on a focused field that is removed: that would save
+  // a half-typed value and lose the caret. A poll waits while a pool number
+  // field has focus; the next one after it is left draws. Only the settings
+  // card's own save (force) draws through, with the value it just committed.
+  if (!force && act && view.contains(act) && poolTyping(act)) return;
   // The same state draws nothing, and a state that moved is reconciled
   // section by section (morph.js); the page removed 3.5-4 k elements in 32 s
   // of polls that brought the same answer (claunch-t3v77.1).
@@ -43277,6 +43774,12 @@ function renderWindow() {
   }
 }
 
+/* A pool number field: a policy threshold or a settings-card value. */
+function poolTyping(node) {
+  const mine = (node.dataset && node.dataset.pool) || (node.id && node.id.startsWith("pool-setting-"));
+  return !!mine && node.tagName === "INPUT" && node.type === "number";
+}
+
 /* What renderWindow draws from, for Morph.same. The rows print ages
    ("12s ago", "5m ago", "running 1h02m") read off the clock at draw time,
    so the clock is a part too, at the resolution those ages show: seconds
@@ -43287,11 +43790,13 @@ function windowRenderParts() {
   return [
     // A saved limit is written into windowCache in place (saveWindowLimits).
     windowCache && { ...windowCache }, windowHistory, windowError, windowRemote, windowRemoteBusy,
-    windowBorrows, windowSweeps, { ...windowLimitsDraft }, windowLimitsBusy,
+    windowBorrows, windowSweeps, windowPool, [...poolBusy].sort(), [...poolEditing].sort(),
+    { ...poolDraft }, poolMessage, { ...poolSetting },
+    { ...windowLimitsDraft }, windowLimitsBusy,
     windowLimitsMessage, [...windowCancelBusy].sort(), [...windowBorrowBusy].sort(),
     [...windowSweepBusy].sort(), windowPageOpen,
     (sessionsCache || []).map((x) => x.name).join("\n"),
-    windowClockTick([windowCache, windowHistory, windowRemote, windowBorrows, windowSweeps]),
+    windowClockTick([windowCache, windowHistory, windowRemote, windowBorrows, windowSweeps, windowPool]),
   ];
 }
 
@@ -43416,6 +43921,7 @@ function renderWindowInto(view) {
   if (windowRemote) view.appendChild(windowRemoteSection(windowRemote));
   if (windowBorrows.length) view.appendChild(windowBorrowsSection(windowBorrows));
   if (windowSweeps) view.appendChild(windowDelayedSweepsSection(windowSweeps));
+  if (windowPool) view.appendChild(windowPoolSection(windowPool));
   if (windowCache.limits_control) {
     view.appendChild(windowLimitsSection(windowCache.limits_control));
   }
@@ -47251,6 +47757,7 @@ function renderWorkspaces() {
   view.appendChild(bgRenderSettingCard());
   view.appendChild(loginLifetimeCard());
   view.appendChild(sweepBatchSettingCard());
+  view.appendChild(poolSettingCard());
   view.appendChild(keySwitchSettingCard());
   view.appendChild(webdebugSettingCard());
   view.appendChild(modelTiersCard());
@@ -84519,6 +85026,8 @@ async function pollOnce() {
   // for a mesh join), so its card is fed by the same heartbeat as the
   // registry.
   refreshes.push(...noticeGatePoll());
+  // A worker waiting for approval is announced wherever the page is open.
+  if (typeof refreshPoolRegistrations === "function") refreshes.push(refreshPoolRegistrations());
   await Promise.all(refreshes);
 }
 

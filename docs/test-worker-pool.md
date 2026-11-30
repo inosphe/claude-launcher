@@ -101,6 +101,7 @@ backend 이름으로 `PEER_OPEN`을 열어 HTTP/1.1 요청 하나를 보낸다. 
   "version": "0.42.0",
   "workspaces": ["claunch"],
   "budget": {"total": 4, "sweep_width": 4, "targeted_width": 2},
+  "transport": "relay",
   "enroll_secret": "<worker가 만든 임의 문자열, 32자 이상>"
 }
 ```
@@ -113,6 +114,12 @@ backend 이름으로 `PEER_OPEN`을 열어 HTTP/1.1 요청 하나를 보낸다. 
 - 플랫폼 키: `<os>[-wsl]-py<major.minor>`(예: `linux-wsl-py3.12`,
   `windows-py3.12`). 플랫폼별 기준 실행(claunch-i5bqz.5)이 이 키로 기존 실패
   목록을 나눈다. 등록부의 `platform_key(platform)`가 이 규칙의 구현이다.
+- `transport`: `lan` | `relay`, 선택. worker가 이 데몬에 닿는 연결 경로다
+  (claunch-i5bqz.6 CONTRACT). relay 요청은 relay가 데몬의 loopback 포트로 잇기
+  때문에 데몬은 요청 주소로 두 경로를 구분할 수 없다. 그래서 worker가 자기
+  전송 방식을 보고하고, 웹 UI가 그 값을 그대로 표시한다. 이 키가 없거나 다른
+  값이면 레코드의 `transport`는 `null`이고 화면은 「경로 알 수 없음」으로 표시한다.
+  heartbeat가 같은 키를 실어 갱신할 수 있다(3절).
 - `workspaces`: worker가 받겠다는 워크스페이스 이름 목록(worker 설정의 허용
   워크스페이스).
 - `enroll_secret`: 승인 결과를 받아 갈 때 쓰는 비밀이다. 데몬은 SHA-256 해시만
@@ -154,15 +161,17 @@ Bearer 토큰과 다른 값이다. `/pool/*`은 `/api/` 밖에 있어 데몬의 
 
 | 메서드·경로 | 동작 |
 |---|---|
-| `GET /api/pool/workers` | worker 레코드 목록 (`tokens`·`enroll_secret` 해시는 싣지 않는다) |
+| `GET /api/pool/workers` | `{"workers": [...], "settings": {...}}`. worker 레코드 목록(`tokens`·`enroll_secret` 해시는 싣지 않는다). 레코드는 저장된 필드에 더해 `liveness`, `platform_key`, `last_heartbeat_at`, `leases`(활성 lease id), `budget_use`(`{total, sweep, targeted}`: 활성 lease 수와 종류별 수, shard는 sweep)를 싣는다 |
 | `POST /api/pool/workers/{worker_id}/approve` | `pending` → `approved`, 토큰 발급 |
 | `POST /api/pool/workers/{worker_id}/reject` | `pending` → `rejected` |
 | `POST /api/pool/workers/{worker_id}/revoke` | `approved` → `revoked`, 그 worker의 lease를 모두 회수 |
 | `POST /api/pool/workers/{worker_id}/config` | 설정 변경 요청 등록 (5절) |
-| `GET /api/pool/leases` | 대기 job과 lease 목록 |
+| `GET /api/pool/leases` | 대기 job과 lease 목록. lease마다 `job`(`{kind, workspace, commit, origin}`)이 붙는다(claunch-i5bqz.6) |
+| `GET /api/pool-setting` | 풀 데몬 설정 `{"values", "defaults", "limits"}` (필드: `enabled`, `heartbeat`, `lease_timeout`, `worker_timeout`) |
+| `PUT /api/pool-setting` | 위 필드를 쓴다. `null`은 기본값으로 되돌린다(7절의 키). 범위 밖 값은 `400 bad_request`, 필드를 하나도 주지 않아도 `400` |
 
 에이전트 세션의 요청(`actors.from_request(request)["kind"]`가 `agent` 또는
-`cflow`)은 approve·reject·revoke·config 모두 `403`으로 거절한다. 기준은 borrow
+`cflow`)은 approve·reject·revoke·config와 `PUT /api/pool-setting` 모두 `403`으로 거절한다. 기준은 borrow
 라우트(`api.h_window_borrow`)와 같다. 목록 조회(GET)는 거절하지 않는다.
 
 ## 3. heartbeat
@@ -179,17 +188,23 @@ Bearer 토큰과 다른 값이다. `/pool/*`은 `/api/` 밖에 있어 데몬의 
   "policy_state": {
     "mode": "workstation",
     "eligible": false,
-    "reasons": ["idle 42s < min_idle_seconds 300"]
+    "reasons": ["idle 42s < min_idle_seconds 300"],
+    "input_idle_signal": false
   },
   "config": { "...": "5.1의 설정 (daemons 제외)" },
   "last_change": {"by": "local", "at": "2026-11-26T12:00:00Z"},
   "remote_edit": true,
+  "transport": "relay",
   "leases": [{"lease_id": "l-...", "phase": "testing"}]
 }
 ```
 
 - `policy_state.eligible`: worker 정책(.3)이 지금 새 일을 받을 수 있다고 판정했는가.
   `reasons`는 받을 수 없는 이유(사람이 읽는 문장) 목록이다.
+  `input_idle_signal`(bool, 선택, claunch-i5bqz.6 CONTRACT)은 그 플랫폼에 입력
+  유휴 신호가 있는가이고, `worker_policy.Decision.input_idle_signal`의 값이다.
+  false면 웹 UI가 「입력 유휴 신호 없음」을 표시한다(WSL·헤드리스 Linux는 CPU와
+  메모리만으로 판정한다).
 - `remote_edit`: 이 데몬에 대한 worker 쪽 「원격 편집 허용」 값
   (`daemons[<이 데몬>].remote_edit`).
 - `leases`: worker가 지금 쥐고 있다고 믿는 lease. 각 lease의 만료 시각이 연장된다.
@@ -477,6 +492,11 @@ worker 프로세스가 받은 값을 이 보고에 그대로 싣는다. 응답 `
 | `pool_heartbeat` | `15` | worker의 heartbeat·pending 재문의 간격(초), 데몬의 `reap()` 간격 |
 | `pool_lease_timeout` | `60` | 진행 보고·heartbeat 없이 이 초가 지나면 lease 회수 |
 | `pool_worker_timeout` | `60` | heartbeat 없이 이 초가 지나면 `liveness: offline` |
+
+웹 UI의 설정 카드(Settings·Window 페이지)는 `PUT /api/pool-setting`으로 위 네
+키를 쓴다. 허용 범위: `pool_heartbeat` 1–3600, `pool_lease_timeout`·
+`pool_worker_timeout` 1–86400. 키 목록은 `worker_pool.POOL_SETTING_KEYS` 한 곳에
+있어 스케줄러 키(claunch-i5bqz.4)는 그 표의 행으로 더한다.
 
 ## 8. 영속 저장
 
