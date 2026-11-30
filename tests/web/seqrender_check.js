@@ -13,6 +13,8 @@ const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
 /* the event list moved to mesh-trace-events.js (docs/web-modules.md); the
    module is added to the sliced code as a whole */
 const eventsSrc = fs.readFileSync(path.join(STATIC, "mesh-trace-events.js"), "utf8");
+/* the lane geometry and label helpers moved to seq-helpers.js */
+const seqSrc = fs.readFileSync(path.join(STATIC, "seq-helpers.js"), "utf8");
 
 function slice(from, to) {
   const a = src.indexOf(from);
@@ -28,7 +30,8 @@ const code = [
   // slice that stopped at the poll would not render the header at all.
   slice("const TRACE_POLL_MS", "async function refreshTrace("),
   eventsSrc,
-  slice("/* ---- geometry", "/* ---- the page"),
+  seqSrc,
+  slice("function seqSvg(", "/* ---- the page"),
   slice("function traceHead(", "/* boot  "),
   // traceHead's session link goes through openSession (contract 2.5).
   slice("function openSession(", "function bindSessionLinkClicks("),

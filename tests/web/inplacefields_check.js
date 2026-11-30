@@ -31,8 +31,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
-const src = fs.readFileSync(path.join(__dirname, "..", "..", "src", "claude_launcher",
-  "web", "static", "app.js"), "utf8");
+const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static");
+/* app.js plus seq-helpers.js (docs/web-modules.md), which holds SEQ */
+const src = ["app.js", "seq-helpers.js"]
+  .map((f) => fs.readFileSync(path.join(STATIC, f), "utf8")).join("\n");
 
 const defs = new Map();
 const re = /^(?:async )?function (\w+)\(/gm;

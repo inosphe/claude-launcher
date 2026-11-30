@@ -833,6 +833,7 @@ CHECKS = [
         "termseriesmath_check.js",
         "meshtraceevents_check.js",
         "decisiontext_check.js",
+        "seqhelpers_check.js",
         "usage_check.js",
         "railctx_check.js",
         "ctxpoll_check.js",
