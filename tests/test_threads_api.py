@@ -18,7 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from claude_launcher.cflow2 import frontend as cflow_frontend
 from claude_launcher.cflow2 import runtime as cflow_runtime
 from claude_launcher.cflow2 import store as cflow_store
-from claude_launcher.daemon import shared_reads, thread_gates, threads_api
+from claude_launcher.daemon import actors, shared_reads, thread_gates, threads_api
 from claude_launcher.threads import store as S
 
 
@@ -87,15 +87,33 @@ class FakeManager:
         return {"can_spawn": not self.spawn_blocked, "blocked_by": list(self.spawn_blocked)}
 
 
-def run(tmp_path, scenario, names=("s1", "s2"), sessions=None, shared=None):
+def run(tmp_path, scenario, names=("s1", "s2"), sessions=None, shared=None, auth=False):
     """Serve the thread routes over a throwaway store and run ``scenario``.
 
     ``shared`` puts a :class:`daemon.shared_reads.SharedReads` behind the app,
     the way the daemon's own ``build_app`` does -- including its middleware, so
     a write the rules name drops a stored answer (claunch-628aj). Without it
-    the routes run as written, as they do in every test that predates it."""
+    the routes run as written, as they do in every test that predates it.
+
+    ``auth`` adds the one thing the real app's middleware leaves behind: how
+    the request authenticated (``actors.AUTH_VIA_KEY``). Tests that exercise
+    the bearer/cookie branch of the actor judgement turn it on; the rest are
+    served without it, as before."""
     mgr = FakeManager(list(sessions) if sessions is not None else [FakeSession(n) for n in names])
-    app = web.Application(middlewares=[shared_reads.build_middleware()] if shared else [])
+    middlewares = []
+    if auth:
+        from claude_launcher.daemon import actors
+
+        @web.middleware
+        async def auth_via(request, handler):
+            bearer = request.headers.get("Authorization", "").startswith("Bearer ")
+            request[actors.AUTH_VIA_KEY] = actors.AUTH_BEARER if bearer else actors.AUTH_COOKIE
+            return await handler(request)
+
+        middlewares.append(auth_via)
+    if shared:
+        middlewares.append(shared_reads.build_middleware())
+    app = web.Application(middlewares=middlewares)
     app["manager"] = mgr
     if shared:
         app["shared_reads"] = shared
@@ -2860,6 +2878,71 @@ def test_a_users_reply_to_its_own_message_reaches_the_owner(tmp_path):
                   {"session": "s1", "text": "B", "reply_to": first["id"]})
         assert counts() == base
     run(tmp_path, scenario, names=("s1",))
+
+
+def test_a_thread_write_declares_its_actor_or_is_refused(tmp_path):
+    """claunch-lgpaw: an agent that lost MCP posted over direct HTTP with
+    ``X-Claunch-Session`` and no ``X-Claunch-Actor``; the write was recorded
+    as the person and the session was told "the user wrote". The session
+    header is a declaration now, and a bearer MESSAGE that declares nothing
+    is refused instead of stored as a person's row. The dashboard's cookie
+    write is still the person, and the person's own shell (a bearer with no
+    declaration) still mutes its threads."""
+    bearer = {"Authorization": "Bearer sekrit"}
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "hi"}))[
+            "thread"]["id"]
+
+        async def messages():
+            read = await req("GET", f"/api/threads/{tid}")
+            return read["messages"]
+
+        assert [m["author"] for m in await messages()] == ["user"]
+        typed = len(mgr.sessions["s1"].delivered)
+
+        # The fallback, as measured: a session header and no actor header.
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "fallback report"},
+                  headers={**bearer, actors.SESSION_HEADER: "s1"})
+        assert [m["author"] for m in await messages()] == ["user", "agent"]
+        assert len(mgr.sessions["s1"].delivered) == typed, \
+            "the session's own reply is not typed back as the user's"
+
+        # No declaration at all over a bearer write: refused, nothing stored.
+        refused = await req("POST", f"/api/threads/{tid}/messages",
+                            {"text": "who am i"}, status=400, headers=bearer)
+        assert "declare" in refused["error"]
+        assert [m["author"] for m in await messages()] == ["user", "agent"]
+
+        # The session the header names is the writer, not just "some agent":
+        # s2 is a guest here, so the store records it as one.
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "guest fallback"},
+                  headers={**bearer, actors.SESSION_HEADER: "s2"})
+        last = (await messages())[-1]
+        assert (last["author"], last.get("guest")) == ("guest", "s2")
+
+        # The actor header answers first, even when the session header disagrees.
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "by header"},
+                  headers={**bearer, actors.HEADER: "agent:s1",
+                           actors.SESSION_HEADER: "s2"})
+        last = (await messages())[-1]
+        assert (last["author"], last.get("guest")) == ("agent", None)
+
+        # A person's own shell sends the bearer and NO declaration (that is
+        # `claunch thread mute`'s shape: `actors.env_header` is empty outside
+        # a session). The refusal above belongs to the message post, whose
+        # author the store keeps -- this route must not start refusing it.
+        muted = await req("POST", f"/api/threads/{tid}/mute", {}, headers=bearer)
+        assert muted["thread"]["muted"] is True
+
+        # The dashboard's cookie write is the person, and it types as before.
+        before_person = len(mgr.sessions["s1"].delivered)
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "person"})
+        assert (await messages())[-1]["author"] == "user"
+        assert len(mgr.sessions["s1"].delivered) == before_person + 1
+
+    run(tmp_path, scenario, auth=True)
 
 
 def test_only_the_persons_read_marks_a_thread_read(tmp_path):
