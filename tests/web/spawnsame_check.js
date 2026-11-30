@@ -500,21 +500,34 @@ check("...and a start-input seed with it",
         rowFor);
 
   /* spawnSameRailRow: the poll's cached row when there is one, else one
-     narrowed request for the session's row (claunch-1e560). */
+     narrowed request for the session's row (claunch-1e560). A cached row
+     that is the poll's pointer -- an ended session's four words, no body
+     (claunch-dkqvr) -- is not a row: it is asked for like a missing one. */
   const railAsked = [];
   const rctx = {
-    cflow2RailCache: { live: { workflow: "cached" } },
+    cflow2RailCache: {
+      live: { workflow: "cached" },
+      ended: { scope: "ended", status: "waiting_approval",
+               session_status: "exited", session_category: "killed" },
+    },
     encodeURIComponent,
+    decodeURIComponent,
     api: async (path) => {
       railAsked.push(path);
-      return { ok: true, json: async () => ({ rows: { "old one": { workflow: "w" } } }) };
+      const name = decodeURIComponent(path.split("session=")[1] || "");
+      return { ok: true, json: async () => ({ rows: { [name]: { workflow: "w" } } }) };
     },
   };
   vm.createContext(rctx);
-  vm.runInContext(slice("spawnSameRailRow") + "\nthis.f = spawnSameRailRow;", rctx);
+  vm.runInContext(slice("railRowIsPointer") + "\n" + slice("spawnSameRailRow")
+    + "\nthis.f = spawnSameRailRow;", rctx);
   check("spawnSameRailRow serves a cached row without asking",
         ((await rctx.f("live")) || {}).workflow === "cached" && railAsked.length === 0,
         railAsked);
+  check("a cached pointer is asked for, not seeded from",
+        ((await rctx.f("ended")) || {}).workflow === "w"
+        && eq(railAsked, ["/api/cflow2/rail?include=all&session=ended"]), railAsked);
+  railAsked.length = 0;
   check("...and asks include=all for one session the poll leaves out",
         ((await rctx.f("old one")) || {}).workflow === "w"
         && eq(railAsked, ["/api/cflow2/rail?include=all&session=old%20one"]), railAsked);
