@@ -218,6 +218,18 @@ def _alive(pid: int) -> bool:
     return dolt_orphans._start(Path("/proc"), pid) is not None
 
 
+def _gone(pid: int, within: float = 10.0) -> bool:
+    """The process ended. A signalled process stays in /proc as a zombie
+    until its (adoptive) parent reaps it, which under a loaded machine takes
+    a moment; a zombie has no argv."""
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        if not _alive(pid) or not dolt_orphans._argv(Path("/proc"), pid):
+            return True
+        time.sleep(0.05)
+    return False
+
+
 @pytest.fixture
 def stand_ins():
     pids: list = []
@@ -248,7 +260,7 @@ def test_terminate_ends_a_config_gone_stand_in(tmp_path, stand_ins):
     found = [o for o in dolt_orphans.scan(shared, min_age=0) if o.pid == pid]
     assert [o.kind for o in found] == [dolt_orphans.CONFIG_GONE]
     assert dolt_orphans.terminate(found, grace=10) == [pid]
-    assert not _alive(pid)
+    assert _gone(pid)
 
 
 def test_terminate_skips_a_pid_that_is_another_process_now(tmp_path):
@@ -274,7 +286,7 @@ def test_the_service_sweep_ends_only_the_duplicate(tmp_path, monkeypatch, stand_
     deadline = time.monotonic() + 10
     while _alive(duplicate) and time.monotonic() < deadline:
         time.sleep(0.05)
-    assert not _alive(duplicate)
+    assert _gone(duplicate)
     assert _alive(canonical), "the pid file's server was ended"
     assert any(f"ended 1 duplicate" in ln and str(duplicate) in ln for ln in lines)
 
