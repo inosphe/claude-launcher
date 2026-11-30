@@ -761,6 +761,9 @@ def build_app(
         shared_read_max_age,
         overrides=shared_reads.PER_NAME_MAX_AGE,
         prebuild=shared_prebuild_targets(),
+        # The warmed answers outlive the process (claunch-3gb17): a restart
+        # serves the previous generation's bytes while it rebuilds its own.
+        disk_dir=paths.shared_reads_dir(),
     )
     app.on_cleanup.append(_stop_shared_reads_builder)
     app["mesh"] = mesh if mesh is not None else MeshManager(manager)

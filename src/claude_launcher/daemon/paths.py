@@ -205,6 +205,13 @@ def briefing_faq_json() -> Path:
     return daemon_dir() / "briefing-faq.json"
 
 
+def shared_reads_dir() -> Path:
+    """The prebuilt answers the daemon keeps between processes
+    (daemon/shared_reads.py): one file per warmed key, rewritten by the
+    builder after every build, discarded when a restart cannot use it."""
+    return daemon_dir() / "shared-reads"
+
+
 def rag_dir() -> Path:
     """Vector indexes behind semantic search (daemon/rag.py): one file per
     corpus, machine-local derived data that a reindex rebuilds from the
