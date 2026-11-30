@@ -850,9 +850,11 @@ def test_remote_sync_is_a_person_owned_three_way_input():
 def test_remote_sync_is_read_where_the_leader_pulls_and_pushes():
     from claude_launcher.cflow2 import inputs
     deps = inputs.dependencies(_chart())["remote_sync"]
-    assert set(deps["nodes"]) == {"intake", "ahead-check", "ahead-push", "integrate"}
+    # emergency-merge syncs master like integrate does (claunch-fg985)
+    assert set(deps["nodes"]) == {"intake", "ahead-check", "ahead-push", "integrate",
+                                  "emergency-merge"}
     by_label = {n.label: n for n in _chart().nodes.values() if n.label}
-    for label in ("intake", "ahead-check", "ahead-push", "integrate"):
+    for label in ("intake", "ahead-check", "ahead-push", "integrate", "emergency-merge"):
         assert "${data.inputs.remote_sync}" in by_label[label].get("prompt"), label
 
 
@@ -1018,3 +1020,88 @@ def test_the_tree_mismatch_branch_names_the_two_leader_case():
     text = _flat(by_label["integrate"].get("prompt"))
     assert "한 저장소에 리더가 둘이면" in text
     assert "master를 되돌리지 않는다" in text
+
+
+# --- emergency-merge (claunch-fg985) ----------------------------------------
+
+def _options(ld):
+    choice = next(c for c in ld.st["choices"] if c["label"] == "standby")
+    return {o["name"] for o in choice["options"]}, set(choice.get("unavailable") or [])
+
+
+def _emergency(ld, on):
+    ld.st = runtime.set_input("emergency_merge", on, caller=runtime.CALLER_USER, **ld.kw())
+    return ld.st
+
+
+def test_emergency_merge_is_a_switch_only_a_person_turns():
+    chart = _chart()
+    spec = chart.meta["inputs"]["emergency_merge"]
+    assert spec["type"] == "bool" and spec["default"] is False
+    # set_by user only: the driver has no tool that writes it
+    assert spec["set_by"] == ["user"]
+    opt = {o["name"]: o for o in chart.node("standby").get("options")}["emergency-merge"]
+    assert "emergency_merge" in opt["guard"]
+
+
+def test_the_agent_cannot_turn_emergency_merge_on(tmp_path):
+    ld = Leader(tmp_path)
+    ld.report("intake")
+    with pytest.raises(runtime.FlowError):
+        runtime.set_input("emergency_merge", True, caller=runtime.CALLER_AGENT,
+                          session="lead", **ld.kw())
+
+
+def test_emergency_merge_loops_until_the_person_turns_it_off(tmp_path):
+    ld = Leader(tmp_path)
+    ld.report("intake")
+    with pytest.raises(runtime.FlowError):
+        ld.select("emergency-merge")  # guarded off by default
+    _emergency(ld, True)
+    ld.select("emergency-merge")
+    assert ld.tasks() == ["emergency-merge"]
+    prompt = next(t for t in ld.st["tasks"] if t["label"].endswith("emergency-merge"))["prompt"]
+    # requirement 2/3: head == tip and mergeable before every merge; expected SHA on the push
+    assert "--match-head-commit <tip>" in prompt and "headRefOid" in prompt
+    assert "--force-with-lease=<branch>:<행의 tip>" in prompt
+    # requirement 3/4: verification, ff-only sync, delayed sweep, LANDED comment
+    for word in ("git merge --ff-only origin/master", "claunch delayed-sweep enqueue",
+                 "LANDED: emergency-merge", "landing: landed"):
+        assert word in prompt
+    # how to end it is told to the driver (requirement 7)
+    assert "claunch cflow2 input emergency_merge false --user" in prompt
+    ld.report("emergency-merge", "ok", {"merged": [], "deferred": []})
+    assert ld.tasks() == [] and [w["node"].rsplit("/", 1)[-1]
+                                 for w in ld.st["waits"]] == ["emergency-idle"]
+    # a new request wakes the next rotation
+    runtime.collection_op("push", "landing", cwd=ld.cwd, scope="lead", principal="driver",
+                          session="lead", now=ld.now,
+                          item={"issue": "x-1", "branch": "s1-x", "tip": "a" * 40,
+                                "requested_by": "s1"})
+    ld.now += 1
+    ld.tick()
+    assert ld.tasks() == ["emergency-merge"]
+    # the rotation sends the row back (deferred) before it reports: no requested row is
+    # left, so the idle wait holds instead of starting the next rotation at once
+    runtime.collection_op("set", "landing", cwd=ld.cwd, scope="lead", principal="driver",
+                          session="lead", now=ld.now, key="x-1",
+                          fields={"status": "deferred"})
+    ld.report("emergency-merge", "ok", {"merged": [], "deferred": ["x-1"]})
+    assert ld.tasks() == []
+    # the person turns it off: the loop ends and standby is back, run still running
+    _emergency(ld, False)
+    ld.now += 1
+    ld.tick()
+    assert ld.st["status"] == "running"
+    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+
+
+def test_an_idle_emergency_rotation_reruns_after_600_seconds(tmp_path):
+    ld = Leader(tmp_path)
+    ld.report("intake")
+    _emergency(ld, True)
+    ld.select("emergency-merge")
+    ld.report("emergency-merge", "ok", {"merged": [], "deferred": []})
+    ld.now += 601
+    ld.tick()
+    assert ld.tasks() == ["emergency-merge"]
