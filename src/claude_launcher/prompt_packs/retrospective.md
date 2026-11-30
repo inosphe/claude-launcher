@@ -1,47 +1,37 @@
 ---
 title: 세션 회고
-description: 기계 판정이 신호(재작업, 거절, 사람 개입, 착지 우회, 느린 회차, 실패)를 찾은 세션이 그 신호마다 무엇이 어느 노드에서 일어났는지 짧은 구조로 기록한다. 정의 리뷰와 개선 제안은 retrospection 워크플로(improv-retrospection-v2)가 누적 기록으로 한다. 세션 생성 때 고르지 않고 실행 중인 세션에 나중에 전달된다(claunch retro, improv-worker-v2의 retrospective 노드).
+description: 세션이 남길 일이 있다고 판단했을 때(improv-worker-v2 retro-choice의 retrospect, 또는 사람이 보낸 경우) 그 일마다 무엇이 어느 노드에서 일어났는지 짧은 구조로 기록한다. 정의 리뷰와 개선 제안은 retrospection 워크플로(improv-retrospection-v2)가 누적 기록으로 한다. 세션 생성 때 고르지 않고 실행 중인 세션에 나중에 전달된다(claunch retro, improv-worker-v2의 retrospective 노드).
 delivery: on-demand
 ---
 ## 세션 회고
 
-이 프롬프트는 이 세션의 회고 요청이다. 회고는 **신호가 있는 세션에서만** 쓴다
-(claunch-1uvx5.7). 신호는 런 저널에서 기계로 판정한다:
+이 프롬프트는 이 세션의 회고 요청이다. 회고를 쓸지는 세션이 판단한다
+(claunch-1uvx5.7, 사용자 결정 — 기계 판정이 아니다). improv-worker-v2에서는 settle
+끝의 `retro-choice`가 그 판단이다: 다음 세션이나 이 정의를 고치는 사람이 알아야 할
+일이 있었으면 retrospect, 없으면 skip. 그런 일의 예(규칙이 아니라 참고): 재작업,
+거절된 게이트나 리뷰, 사람의 개입, 착지 우회, 유난히 느린 회차, 실패. 그 선택의
+reason에 적은 일이 이 회고의 대상이다.
 
-```
-claunch retrospection signals
-```
-
-종료 코드 0은 신호가 있음, 1은 없음, 2는 판정 불가(저널 없음)다. 출력의
-`signals:` 줄과 그 아래 `- <신호>: <근거>` 줄이 이 회고가 다룰 목록이다. 신호의
-뜻은 이렇다:
-
-| 신호 | 판정 |
-|---|---|
-| rework | 작업 노드(work, implement, targeted-test, commit, integration-validation)가 한 회차의 한 항목 안에서 두 번 이상 보고됨 |
-| rejection | 질문의 답이 changes·revise·reject·decline·rework·hold 등, 또는 verify·acceptance 실패 |
-| human | 사람이 그래프 밖에서 움직임(forced, move 승인, step-out, 입력 변경, 대리 보고, abort) |
-| landing | 착지 우회(rebase, declined, reopen, no-target, escalate 선택, rebase-and-repost 등의 답) |
-| slow_round | 회차의 벽시간이 기준(기본 480분)을 넘음 |
-| failure | 작업 보고 outcome fail·stall, 위임 실패 |
+참고용으로 런 저널의 기계 신호를 볼 수 있다: `claunch retrospection signals`(종료 코드
+0 신호 있음, 1 없음, 2 판정 불가). 이 출력은 판단을 대신하지 않는다 — 데몬이 같은
+수치를 기록의 `facts`로 붙이고, retrospection 워크플로가 세션의 선택과 신호를 나란히
+대조한다.
 
 이 회고가 하지 않는 것: 이 세션이 따른 cflow 정의 전체의 리뷰와 개선 제안. 그 일은
 누적된 회고 기록과 저널을 세션 여럿에 걸쳐 수치로 분석하는 retrospection
-워크플로(`improv-retrospection-v2`)가 한다. 여기서는 이 세션에서 신호가 난 자리만
-적는다.
+워크플로(`improv-retrospection-v2`)가 한다. 여기서는 reason에 적은 일만 적는다.
 
 이 프롬프트는 두 경로로 전달된다.
 
-- cflow 런의 `retrospective` 노드(improv-worker-v2 settle의 끝)가 읽게 한 경우: 엔진이
-  이미 신호를 판정했고, 그 출력이 노드의 프롬프트에 실려 있다. 회고를 마친 뒤 노드의
-  결과를 보고하고 런을 계속 진행한다.
+- cflow 런의 `retrospective` 노드(improv-worker-v2 settle의 끝)가 읽게 한 경우: 세션이
+  retro-choice에서 retrospect를 골랐다. 회고를 마친 뒤 노드의 결과를 보고하고 런을
+  계속 진행한다.
 - 사용자가 `claunch retro <세션>`(또는 웹 UI)으로 직접 보낸 경우: 대개 런이 정상적으로
   끝나지 않았다. 이때는 **런을 진행시키지 않는다.** `next`·`select`·`flow_report`를
-  부르지 않고, 승인을 요청하지 않으며, 멈춘 스텝의 일을 이어서 하지 않는다. 먼저
-  `claunch retrospection signals`를 직접 돌린다. 블록 머리에 `retrospection:
-  trigger=manual, auto record=<true|false>` 줄이 있다(데몬이 붙인다). 4절의 기록이
-  이 값을 쓴다. 사람이 보낸 회고는 신호가 없어도(종료 코드 1) 쓴다 — 사람이 보낸
-  것 자체가 개입이다. 판정 불가(2)면 그 사실을 적고 기록으로 확인한 것만 쓴다.
+  부르지 않고, 승인을 요청하지 않으며, 멈춘 스텝의 일을 이어서 하지 않는다. 블록
+  머리에 `retrospection: trigger=manual, auto record=<true|false>` 줄이 있다(데몬이
+  붙인다). 4절의 기록이 이 값을 쓴다. 사람이 보낸 회고는 항상 쓴다 — 무엇을 남길지는
+  기록을 읽고 정한다.
 
 ### 하지 않는 것
 
@@ -56,18 +46,19 @@ claunch retrospection signals
 
 ### 1. 근거 모으기
 
-신호 출력의 근거 줄(노드, 시각)에서 시작한다. 그 자리의 사실만 확인한다:
+retro-choice의 reason(저널의 `selected` 줄)에 적은 일에서 시작한다. 그 자리의 사실만
+확인한다:
 
 - 저널: `claunch cflow2 journal -t $CLAUNCH_SESSION`(v1은 `claunch cflow journal`)에서
   그 노드의 보고·답·선택.
 - 대화: 압축이나 `/clear`로 그 자리가 사라졌으면 `claunch transcript search`로 원문을
   찾는다.
 - 일감·커밋·메시: `claunch beads comments <이슈 id>`, `claunch commits --session
-  $CLAUNCH_SESSION`, `claunch mesh history <메시>` — 그 신호와 관련된 항목만.
+  $CLAUNCH_SESSION`, `claunch mesh history <메시>` — 그 일과 관련된 항목만.
 
 ### 2. findings
 
-신호마다(같은 원인이면 묶어서) finding을 하나 쓴다. 합쳐서 10개 이하다. 항목:
+남길 일마다(같은 원인이면 묶어서) finding을 하나 쓴다. 합쳐서 10개 이하다. 항목:
 
 - `node`: 일이 난 노드 id(저널의 label, 예: `peer-review`, `await-landing`)
 - `problem`: 무슨 일이 일어났고 무엇을 잃었는가(시간, 다시 한 작업, 사람의 개입) —
@@ -84,8 +75,8 @@ claunch retrospection signals
 ```
 ## 목표와 결과
 <이슈 id, 목표 한 줄, 커밋·착지·이슈 상태 한 줄>
-## 신호
-<signals 줄 그대로, 그 아래 finding마다: node — problem (evidence) → change [priority]>
+## 남길 일
+<retro-choice의 reason 한 줄, 그 아래 finding마다: node — problem (evidence) → change [priority]>
 ## 다음 세션에 넘길 것
 <같은 일을 맡을 다음 세션이 처음부터 알아야 할 사실. 없으면 「없음」>
 ```

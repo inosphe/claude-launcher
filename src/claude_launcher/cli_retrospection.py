@@ -3,13 +3,15 @@
 ``claunch retro`` sends or prints the retrospective prompt pack (the agent's
 half). These three commands are the engine's half (claunch-1uvx5.7/.8):
 
-* ``signals`` -- does this run show a signal (rework, rejection, human,
-  landing, slow_round, failure)? Exit 0 yes, 1 no, 2 cannot tell. The
-  output is what the retrospective prompt quotes. improv-worker-v2's
-  ``retro-signal`` runs it as a wait probe, so no agent turn decides it.
-* ``quiet`` -- file the one-line Retrospection record of a run with no
-  signal (``form: quiet``, the run's facts attached). improv-worker-v2's
-  ``retro-quiet`` runs it as a probe.
+* ``signals`` -- does this run show a mechanical signal (rework, rejection,
+  human, landing, slow_round, failure)? Exit 0 yes, 1 no, 2 cannot tell. A
+  command for people; the workflow does not gate on it -- whether to write a
+  retrospective is the session's own pick at improv-worker-v2's
+  ``retro-choice`` (claunch-1uvx5.7, the user's decision).
+* ``quiet`` -- file the one-line Retrospection record of a run whose session
+  chose ``skip`` (``form: quiet``): the pick's reason read from the journal,
+  the run's facts and mechanical signals attached. improv-worker-v2's
+  ``retro-quiet`` runs it as a probe after the pick.
 * ``collect`` -- aggregate the runs' journals and the Retrospection records
   of a period into one compact table, for the retrospection workflow
   (improv-retrospection-v2) to analyse.
@@ -84,15 +86,14 @@ def _auto(args) -> bool:
 
 
 def quiet_payload(facts: Dict[str, Any], sigs: List[Dict[str, Any]], issue: str) -> Dict[str, Any]:
-    line = retro_facts.quiet_line(facts) if not sigs else (
-        f"RETRO @ {facts.get('run')}: signals {', '.join(s['id'] for s in sigs)} -- recorded "
-        f"without a retrospective")
+    """The one-line record of a run whose session chose ``skip`` at
+    retro-choice: the reason comes from the journal's ``selected`` line, the
+    mechanical signals ride along as facts for the cross-session comparison."""
     session = facts.get("driver") or os.environ.get("CLAUNCH_SESSION") or ""
-    out = {"title": f"{session} {facts.get('run')}: no signal" if not sigs else f"{session} {facts.get('run')}",
-           "body": line, "trigger": "run", "run": facts.get("run") or "",
-           "workflow": facts.get("workflow") or "", "issue": issue, "problems": 0, "proposals": 0,
-           "form": "quiet", "facts": retro_facts.compact(facts), "signals": [s["id"] for s in sigs]}
-    return out
+    return {"title": f"{session} {facts.get('run')}: skipped",
+            "body": retro_facts.quiet_line(facts, sigs), "trigger": "run", "run": facts.get("run") or "",
+            "workflow": facts.get("workflow") or "", "issue": issue, "problems": 0, "proposals": 0,
+            "form": "quiet", "facts": retro_facts.compact(facts), "signals": [s["id"] for s in sigs]}
 
 
 def _cmd_quiet(args) -> int:
@@ -241,7 +242,8 @@ def register(sub) -> None:
     s.add_argument("--json", action="store_true", help="the signals and the run's facts as JSON")
     s.set_defaults(func=_cmd_signals)
 
-    q = ps.add_parser("quiet", help="file the one-line Retrospection record of a run with no signal")
+    q = ps.add_parser("quiet", help="file the one-line Retrospection record of a run whose session chose "
+                                    "skip at retro-choice (the reason is read from the journal)")
     run_args(q)
     q.add_argument("--issue", help="the main issue (default: $CFLOW_DATA_CLAIM's issue)")
     q.add_argument("--auto", help="record at once: true|false (default: $CFLOW_IN_RETROSPECTION_AUTO_RECORD, "

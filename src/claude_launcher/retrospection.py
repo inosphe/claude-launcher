@@ -27,9 +27,10 @@ written: a retrospective is a record of what a session saw at the time.
 
 Record format, version 2 (claunch-1uvx5.7/.8). A record also carries:
 
-* ``form`` -- ``full`` (the agent wrote a retrospective because the run
-  showed a signal), ``quiet`` (no signal; ``claunch retrospection quiet``
-  filed one line and no agent turn was spent) or ``""`` (a record from before
+* ``form`` -- ``full`` (the session picked ``retrospect`` at
+  improv-worker-v2's retro-choice and wrote one), ``quiet`` (it picked
+  ``skip``; ``claunch retrospection quiet`` filed one line with the pick's
+  reason and no agent turn was spent) or ``""`` (a record from before
   this field: the old two-part retrospective).
 * ``facts`` -- the run's mechanical facts (:func:`retro_facts.run_facts`:
   rounds and their wall time, per-node visits/seconds/rework, rejections,

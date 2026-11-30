@@ -57,12 +57,12 @@ procedures:
           출발점: ${params.basis}
 
           출발점이 주어졌으면 그 기록을 다시 쓰지 않고 출발점으로 삼는다(예: 회고가
-          주 이슈에 남긴 `RETRO @ <런 id>` 코멘트의 신호별 finding — `claunch beads
-          comments <주 이슈 id> --json`). 회고는 신호가 있는 세션에서만 쓰인다
-          (claunch-1uvx5.7) — 신호가 없던 세션은 코멘트가 없고 Retrospection에 한 줄
-          기록만 있다. 출발점이 비었거나 그 기록이 없으면 `claunch retrospection
-          signals`로 이 런의 신호를 보고 `claunch retro --print`의 1절(근거 모으기)대로
-          기록을 직접 읽는다 — 기억으로 쓰지 않는다. 이 런의 `TRIED:` 코멘트,
+          주 이슈에 남긴 `RETRO @ <런 id>` 코멘트의 finding — `claunch beads
+          comments <주 이슈 id> --json`). 회고는 세션이 retro-choice에서 retrospect를
+          고른 경우에만 쓰인다(claunch-1uvx5.7) — skip을 고른 세션은 코멘트가 없고
+          Retrospection에 그 reason을 담은 한 줄 기록만 있다. 출발점이 비었거나 그
+          기록이 없으면 `claunch retro --print`의 1절(근거 모으기)대로 기록을 직접
+          읽는다(`claunch retrospection signals`가 저널의 기계 신호를 참고로 보여 준다) — 기억으로 쓰지 않는다. 이 런의 `TRIED:` 코멘트,
           `claunch cflow2 journal -t $CLAUNCH_SESSION`, 메시 기록도 근거다.
 
           두 갈래:

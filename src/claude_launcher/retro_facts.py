@@ -2,12 +2,16 @@
 
 Three readers share this module:
 
-* the session retrospective's gate (improv-worker-v2 ``retro-signal``): an
-  engine-run probe, ``claunch retrospection signals``, decides from the run's
-  journal whether the session showed a signal -- rework, a gate rejection,
-  human intervention, a landing detour, a slow round, a failure. Only then
-  does the agent write a retrospective; without one, ``claunch retrospection
-  quiet`` files a one-line record and no agent turn is spent (D-3a).
+* the session retrospective's quiet path (D-3a): whether to write a
+  retrospective is the session's own pick at improv-worker-v2's
+  ``retro-choice`` (retrospect | skip, the user's decision -- not judged
+  mechanically). On skip, ``claunch retrospection quiet`` files a one-line
+  record with the pick's reason (read here from the journal, ``pick``) and
+  no agent turn is spent. The mechanical signals -- rework, a gate rejection,
+  human intervention, a landing detour, a slow round, a failure -- are kept
+  as recorded facts beside the pick, so the cross-session analysis can
+  compare "the agent skipped" with "signals were present"
+  (``claunch retrospection signals`` prints them for a person).
 * the Retrospection record: the facts of the run (:func:`run_facts`) are
   stored with the record as JSON, so a later analysis has them even after the
   worktree holding the journal is gone (D-3b's record format).
@@ -76,6 +80,12 @@ WAIT_TYPES = ("wait", "choose", "ask", "timeout")
 
 _CAP = 20
 
+#: The choice where a session decides whether to write a retrospective
+#: (improv-worker-v2 settle, claunch-1uvx5.7: the agent's judgment, two
+#: options). Its ``selected`` line carries the option and the reason.
+PICK_NODE = "retro-choice"
+PICK_OPTIONS = ("retrospect", "skip")
+
 
 def _ts(text: Any) -> Optional[float]:
     try:
@@ -132,6 +142,7 @@ def run_facts(events: List[Dict[str, Any]], *, definition: str = "") -> Dict[str
     human_wait = 0.0
     ask_open: Dict[str, float] = {}
     status = "open"
+    pick: Optional[Dict[str, Any]] = None
     first = _ts(events[0].get("ts")) if events else None
     last = _ts(events[-1].get("ts")) if events else None
     for ev in events:
@@ -182,6 +193,9 @@ def run_facts(events: List[Dict[str, Any]], *, definition: str = "") -> Dict[str
             if t is not None:
                 ask_open.setdefault(str(ev.get("ask")), t)
         elif e == "selected":
+            if label_of(ev) == PICK_NODE:
+                pick = {"option": str(ev.get("option") or ""), "reason": str(ev.get("reason") or "")[:2000],
+                        "by": str(ev.get("by") or ""), "ts": ev.get("ts")}
             if str(ev.get("option") or "") in LANDING_OPTIONS:
                 lists["landing"].append(_short(ev, "option"))
         elif e in ("verify_failed", "acceptance_failed"):
@@ -219,6 +233,9 @@ def run_facts(events: List[Dict[str, Any]], *, definition: str = "") -> Dict[str
         "rework": rework,
         "asks": {"routed": asks_routed, "human": asks_human, "human_wait_s": int(human_wait)},
         "counts": {k: len(v) for k, v in lists.items()},
+        # the session's own answer at improv-worker-v2's retro-choice (the last
+        # one): retrospect or skip, and the reason it gave (claunch-1uvx5.7)
+        "pick": pick,
     }
     for k, v in lists.items():
         out[k] = v[:_CAP]
@@ -293,11 +310,15 @@ def brief(facts: Dict[str, Any], sigs: List[Dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def quiet_line(facts: Dict[str, Any]) -> str:
+def quiet_line(facts: Dict[str, Any], sigs: Optional[List[Dict[str, Any]]] = None) -> str:
+    """The one-line record of a session that chose skip: its reason (from the
+    journal's ``selected`` line) and the mechanical signals, for comparison."""
     rounds = facts.get("rounds") or []
-    return (f"RETRO @ {facts.get('run') or '-'}: no signal (rework 0, rejection 0, human 0, "
-            f"landing 0, slow_round 0, failure 0) -- {len(rounds)} round(s), "
-            f"wall {facts.get('wall_s', 0) // 60} min; no retrospective written")
+    pick = facts.get("pick") or {}
+    reason = " ".join(str(pick.get("reason") or "").split()) or "(no reason in the journal)"
+    sig = ", ".join(f"{s['id']}={s['count']}" for s in sigs) if sigs else "none"
+    return (f"RETRO @ {facts.get('run') or '-'}: skipped -- {reason} | mechanical signals: {sig} | "
+            f"{len(rounds)} round(s), wall {facts.get('wall_s', 0) // 60} min")
 
 
 # -- legacy records -----------------------------------------------------------
@@ -407,10 +428,15 @@ def collect(runs: List[Dict[str, Any]], records: List[Dict[str, Any]], *,
     sig_runs: Dict[str, int] = {s: 0 for s in SIGNALS}
     with_signal = 0
     round_min: List[float] = []
+    # the agent's pick against the mechanical signals (claunch-1uvx5.7)
+    picks: Dict[str, Dict[str, int]] = {}
     for f in runs:
         sigs = signals(f, max_round_minutes=max_round_minutes)
         if sigs:
             with_signal += 1
+        option = ((f.get("pick") or {}).get("option") or "none")
+        row = picks.setdefault(option, {"signals": 0, "no_signals": 0})
+        row["signals" if sigs else "no_signals"] += 1
         for s in sigs:
             sig_runs[s["id"]] += 1
         for r in f.get("rounds") or []:
@@ -471,6 +497,7 @@ def collect(runs: List[Dict[str, Any]], records: List[Dict[str, Any]], *,
         "runs": len(runs),
         "runs_with_signal": with_signal,
         "signals": sig_runs,
+        "picks": picks,
         "rounds": {"count": len(round_min), "median_min": round(_pct(round_min, 0.5), 1),
                    "p90_min": round(_pct(round_min, 0.9), 1), "max_round_minutes": max_round_minutes},
         "nodes": table[:top * 2],
@@ -489,6 +516,8 @@ def render(doc: Dict[str, Any]) -> str:
              "",
              "| signal | runs |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in doc["signals"].items()]
+    lines += ["", "| agent pick (retro-choice) | runs with signals | runs without |", "|---|---|---|"]
+    lines += [f"| {k} | {v['signals']} | {v['no_signals']} |" for k, v in sorted(doc.get("picks", {}).items())]
     lines += ["", "| node | type | runs | visits | total min | median s/visit | rework | rejections |",
               "|---|---|---|---|---|---|---|---|"]
     for n in doc["nodes"]:

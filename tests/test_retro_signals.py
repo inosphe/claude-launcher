@@ -1,7 +1,7 @@
 """Mechanical retrospective signals and the collection (claunch-1uvx5.7/.8):
 retro_facts.py, the ``claunch retrospection`` commands, the Retrospection
-record's version-2 fields, and the improv-worker-v2 settle tail that runs the
-retrospective only on a signal."""
+record's version-2 fields, and the improv-worker-v2 settle tail where the agent
+picks retrospect or skip (retro-choice)."""
 from __future__ import annotations
 
 import copy
@@ -54,7 +54,19 @@ def test_a_clean_run_shows_no_signal():
     assert f["run"] == "R1" and f["workflow"] == "improv-worker-v2" and f["driver"] == "s1"
     assert f["rounds"] == [{"n": 1, "start": "2026-11-30T01:00:01+00:00", "seconds": 9000 - 1}]
     assert f["nodes"]["work"] == {"type": "task", "visits": 1, "seconds": 1797, "rework": 0}
-    assert "no signal" in retro_facts.quiet_line(f)
+    assert f["pick"] is None
+    assert "skipped -- (no reason in the journal) | mechanical signals: none" in retro_facts.quiet_line(f)
+
+
+def test_the_agents_pick_and_reason_are_read_from_the_selected_line():
+    f = facts_of(journal(ev("selected", "03:00:00", node="settle/retro-choice", option="skip",
+                            reason="한 회차에 재작업 없이\n착지했다", by="agent")))
+    assert f["pick"]["option"] == "skip" and f["pick"]["by"] == "agent"
+    line = retro_facts.quiet_line(f, retro_facts.signals(f))
+    assert line.startswith("RETRO @ R1: skipped -- 한 회차에 재작업 없이 착지했다 | mechanical signals: none")
+    other = facts_of(journal(ev("selected", "03:00:00", node="land/landing-target", option="merge",
+                                reason="x", by="agent")))
+    assert other["pick"] is None
 
 
 def test_a_second_report_of_a_work_node_in_one_item_is_rework_and_a_new_item_is_not():
@@ -220,7 +232,8 @@ def test_signals_exits_0_on_a_signal_1_without_and_2_without_a_journal(tmp_path,
 
 
 def test_quiet_files_a_one_line_record_with_the_facts(tmp_path, capsys, monkeypatch):
-    slot = _slot(tmp_path, journal())
+    slot = _slot(tmp_path, journal(ev("selected", "03:00:00", node="settle/retro-choice", option="skip",
+                                      reason="남길 일 없음", by="agent")))
     monkeypatch.setenv("CFLOW_DATA_CLAIM", json.dumps({"issue": "claunch-x1"}))
     monkeypatch.setenv("CFLOW_IN_RETROSPECTION_AUTO_RECORD", "false")
     assert cli.main(["retrospection", "quiet", "--journal", str(slot), "--dry-run"]) == 0
@@ -228,7 +241,8 @@ def test_quiet_files_a_one_line_record_with_the_facts(tmp_path, capsys, monkeypa
     p = body["payload"]
     assert body["kind"] == "retrospection" and body["auto"] is False
     assert p["form"] == "quiet" and p["issue"] == "claunch-x1" and p["run"] == "R1"
-    assert p["body"].startswith("RETRO @ R1: no signal") and "\n" not in p["body"]
+    assert p["body"].startswith("RETRO @ R1: skipped -- 남길 일 없음") and "\n" not in p["body"]
+    assert p["facts"]["pick"]["option"] == "skip"
     assert p["facts"]["rounds"][0]["n"] == 1 and p["signals"] == []
     retrospection.clean(p)          # the store takes it as it is
 
@@ -256,6 +270,8 @@ def test_collect_aggregates_runs_and_records_of_the_window(home, tmp_path, capsy
                      ev("ask_answered", "02:20:00", node="round/land/peer-review", ask="a",
                         decision="changes", by="rv"))
     rework[0] = {**rework[0], "run": "R2"}
+    rework.insert(-1, ev("selected", "03:00:00", node="settle/retro-choice", option="skip",
+                         reason="r", by="agent"))
     _slot(tmp_path, rework, scope="s2@main", archived=True)
     old = copy.deepcopy(journal())
     old[0] = {**old[0], "run": "R3", "ts": "2026-10-01T00:00:00+00:00"}
@@ -274,11 +290,14 @@ def test_collect_aggregates_runs_and_records_of_the_window(home, tmp_path, capsy
     assert doc["signals"]["rework"] == 1 and doc["signals"]["rejection"] == 1
     work = next(n for n in doc["nodes"] if n["node"] == "work")
     assert work["runs"] == 2 and work["visits"] == 2 and work["rework"] == 1
+    assert doc["picks"] == {"skip": {"signals": 1, "no_signals": 0},
+                            "none": {"signals": 0, "no_signals": 1}}
     assert doc["records"] == {"total": 3, "structured": 1, "legacy": 1, "quiet": 1}
     top = doc["recurring"][0]
     assert top["node"] == "landing-target-gate" and top["sessions"] == 2 and top["findings"] == 2
     assert cli.main(["retrospection", "collect", "--root", str(tmp_path), "--since", "2026-11-01"]) == 0
-    assert "| landing-target-gate | 2 | 2 |" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "| landing-target-gate | 2 | 2 |" in out and "| skip | 1 | 0 |" in out
 
 
 # -- the definition and the pack -------------------------------------------------------
@@ -287,41 +306,42 @@ def _settle_tail():
     doc = yaml.load(V2.read_text(encoding="utf-8"), Loader=frontend._Loader)
     body = doc["procedures"]["settle"]["body"]
     tail = [s for s in body if isinstance(s, dict) and "try" in s
-            and any(isinstance(x, dict) and x.get("id") == "retro-signal" for x in s["try"]["seq"])]
+            and any(isinstance(x, dict) and x.get("id") == "retro-choice" for x in s["try"]["seq"])]
     assert len(tail) == 1
     return doc, tail[0]
 
 
-def test_the_settle_tail_judges_the_signal_by_probe_not_by_an_agent_turn():
+def test_the_settle_tail_leaves_the_retrospective_to_the_agents_two_option_pick():
     doc, tail = _settle_tail()
-    sig, route = tail["try"]["seq"]
-    assert sig["wait"]["probe"] == ["claunch", "retrospection", "signals"] and sig["bind"] == "retro_signal"
-    quiet = route["cond"][0]["then"][0]
-    assert route["cond"][0]["if"] == "$result['retro-signal'].outcome == 'timeout'"
+    (pick,) = tail["try"]["seq"]
+    ch = pick["choose"]
+    assert ch["chooser"] == "agent" and ch["require_reason"] is True
+    assert set(ch["options"]) == {"retrospect", "skip"}
+    assert ch["options"]["retrospect"]["then"] == ["retrospective"]
+    (quiet,) = ch["options"]["skip"]["then"]
     assert quiet["wait"]["probe"] == ["claunch", "retrospection", "quiet"]
-    assert route["cond"][1]["else"] == ["retrospective"]
-    assert "retro_signal" in doc["data"]
+    text = V2.read_text(encoding="utf-8")
+    assert "retro_signal" not in text and "retro-signal" not in text and "retro-route" not in text
+    assert "retro_signal" not in doc["data"]
     node = doc["nodes"]["retrospective"]
-    assert "${data.retro_signal.output}" in node["prompt"]
+    assert "retro-choice" in node["prompt"] and "retro-choice" in node["done_when"]
     assert "(B)" not in node["prompt"] and "개선 제안 수" not in node["done_when"]
 
 
 def test_the_pack_has_no_definition_review_and_asks_for_structured_findings():
     text = PACK.read_text(encoding="utf-8")
-    assert "claunch retrospection signals" in text
+    assert "retro-choice" in text and "claunch retrospection signals" in text
     assert "## B" not in text and "(B) cflow 정의 리뷰" not in text and "#### 제안" not in text
     assert "improv-retrospection-v2" in text and "`findings`" in text and "`form`: `full`" in text
-    for sid in retro_facts.SIGNALS:
-        assert f"| {sid} |" in text
 
 
-def _drive_tail(tmp_path, monkeypatch, codes):
-    """The packaged settle tail with a stub retrospective, driven by a probe
-    runner that answers each command from ``codes`` and records the calls."""
+def _drive_tail(tmp_path, monkeypatch, option, quiet_code=0):
+    """The packaged settle tail with a stub retrospective: the agent picks
+    ``option`` and a probe runner answers the quiet record with ``quiet_code``."""
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     doc = yaml.safe_load(V2.read_text(encoding="utf-8"))
     tail = next(s for s in doc["procedures"]["settle"]["body"] if isinstance(s, dict) and "try" in s
-                and any(isinstance(x, dict) and x.get("id") == "retro-signal" for x in s["try"]["seq"]))
+                and any(isinstance(x, dict) and x.get("id") == "retro-choice" for x in s["try"]["seq"]))
 
     def fix(x):     # a bare ``on:`` loads as True under YAML 1.1
         if isinstance(x, dict):
@@ -331,9 +351,8 @@ def _drive_tail(tmp_path, monkeypatch, codes):
         return x
     tail = fix(copy.deepcopy(tail))
     flow = {"cflow": 2, "name": "retro-tail-drive",
-            "data": {"retro_signal": {"exit": None, "output": None, "undecided": None}},
-            "nodes": {"retrospective": {"title": "r", "prompt": "SIG ${data.retro_signal.output}",
-                                        "done_when": "r", "returns": {"ok": {}}, "effects": []},
+            "nodes": {"retrospective": {"title": "r", "prompt": "r", "done_when": "r",
+                                        "returns": {"ok": {}}, "effects": []},
                       "after": {"title": "a", "prompt": "a", "done_when": "a", "returns": {"ok": {}},
                                 "effects": []}},
             "body": [tail, "after"]}
@@ -343,35 +362,28 @@ def _drive_tail(tmp_path, monkeypatch, codes):
     calls = []
 
     def runner(probe, cwd, *a, **k):
-        name = "quiet" if "quiet" in str(probe) else "signals"
-        calls.append(name)
-        return codes[name], f"{name} out"
-    st = runtime.start(chart, caps={}, now=1.0, **kw)
-    for t in (1.0, 7.0, 13.0, 19.0, 25.0):
+        calls.append(probe)
+        return quiet_code, "quiet out"
+    runtime.start(chart, caps={}, now=1.0, **kw)
+    st = runtime.select(None, option, "남길 일 하나", now=2.0, **kw)
+    for t in (2.0, 8.0, 14.0, 20.0):
         st = runtime.wait_tick(t, probe_runner=runner, **kw)
     tasks = [t["label"].rsplit("/", 1)[-1] for t in st.get("tasks") or []]
-    return tasks, calls, json.dumps(st.get("tasks") or [], ensure_ascii=False)
+    return tasks, calls
 
 
-def test_a_signal_runs_the_retrospective_with_the_probe_output(tmp_path, monkeypatch):
-    tasks, calls, prompt = _drive_tail(tmp_path, monkeypatch, {"signals": 0, "quiet": 0})
-    assert tasks == ["retrospective"] and calls == ["signals"]
-    assert "SIG signals out" in prompt
+def test_retrospect_runs_the_retrospective_and_files_no_quiet_record(tmp_path, monkeypatch):
+    tasks, calls = _drive_tail(tmp_path, monkeypatch, "retrospect")
+    assert tasks == ["retrospective"] and calls == []
 
 
-def test_no_signal_files_the_quiet_record_and_skips_the_retrospective(tmp_path, monkeypatch):
-    tasks, calls, _ = _drive_tail(tmp_path, monkeypatch, {"signals": 1, "quiet": 0})
-    assert tasks == ["after"] and calls[0] == "signals" and calls[-1] == "quiet"
-    assert calls.count("quiet") == 1
-
-
-def test_an_undecidable_judgment_errs_toward_the_retrospective(tmp_path, monkeypatch):
-    tasks, calls, _ = _drive_tail(tmp_path, monkeypatch, {"signals": 2, "quiet": 0})
-    assert tasks == ["retrospective"] and "quiet" not in calls
+def test_skip_files_the_quiet_record_and_moves_on_without_an_agent_turn(tmp_path, monkeypatch):
+    tasks, calls = _drive_tail(tmp_path, monkeypatch, "skip")
+    assert tasks == ["after"] and len(calls) == 1 and "quiet" in str(calls[0])
 
 
 def test_a_quiet_record_that_cannot_be_filed_does_not_hold_the_end(tmp_path, monkeypatch):
-    tasks, calls, _ = _drive_tail(tmp_path, monkeypatch, {"signals": 1, "quiet": 1})
+    tasks, calls = _drive_tail(tmp_path, monkeypatch, "skip", quiet_code=1)
     assert tasks == ["after"]
 
 

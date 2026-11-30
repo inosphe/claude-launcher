@@ -11,8 +11,9 @@ description: >
 # ── 이 정의의 자리 (claunch-1uvx5.8) ─────────────────────────────────────
 # 사용자 결정 D-3b: 세션 회고의 (B) — 이 세션이 따른 정의의 리뷰와 개선 제안 —
 # 를 세션마다 하지 않고 이 워크플로가 누적 기록으로 한다. 세션 회고(improv-
-# worker-v2 retrospective)는 신호가 있을 때만 신호별 finding을 남기고, 신호가
-# 없으면 한 줄 기록만 남긴다(D-3a, claunch-1uvx5.7).
+# worker-v2 retrospective)는 세션이 retro-choice에서 retrospect를 고를 때만
+# finding을 남기고, skip이면 그 reason을 담은 한 줄 기록만 남긴다(D-3a,
+# claunch-1uvx5.7 — 회고 여부는 에이전트 판단, 기계 신호는 기록의 facts로 남는다).
 #
 # 2026-11-30의 기록 검토(claunch-1uvx5.8 코멘트): Retrospection 기록 843건 중
 # 제안이 정본 파일:줄과 노드를 적은 것이 다수였지만 노드 이름 표기가 기록마다
@@ -105,7 +106,11 @@ nodes:
       돌아왔으면 그 이유가 있다): ${data.approval}
 
       ## 분석 순서
-      1. 신호 표: 어느 신호가 몇 런에서 났는가(분모는 runs).
+      1. 신호 표: 어느 신호가 몇 런에서 났는가(분모는 runs). 그리고 agent pick 표:
+         세션이 retro-choice에서 고른 답(retrospect·skip·none)별로 기계 신호가 있던
+         런과 없던 런의 수다. skip인데 신호가 있던 런이 많으면 그 런들의 quiet 기록
+         reason을 열어 회고 선택 기준(improv-worker-v2 retro-choice 문구)을 finding
+         후보로 본다.
       2. 노드 표: 시간(total min, median s/visit), 방문, rework, rejections가 큰
          노드. 대기 노드(choose·wait·ask)의 시간은 외부 대기이므로 작업 시간과 섞지
          않는다.
