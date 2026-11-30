@@ -152,6 +152,22 @@ _saves = 0
 _daemon_generation = 0
 _daemon_cached: Optional[Tuple[int, dict]] = None
 
+#: The read that is still inside its ``_DISK_TTL`` window, as one tuple:
+#: ``(read at, path, _parsed, _daemon_generation)``. A reader takes it with a
+#: single global read and never touches ``_cache_lock`` on that path
+#: (claunch-0ephi). The daemon is a free-threaded build with some twenty
+#: worker threads calling :func:`load` in loops; when every one of those
+#: calls took the lock (and copied the document while holding it) the event
+#: loop thread queued behind them on each of its own reads -- 65% of the
+#: loop's stall samples after the 2026-11-30 17:36 restart were the two
+#: ``with _cache_lock`` lines of :func:`load` and :func:`daemon_config`.
+#: Writers still replace it under the lock, together with the globals above.
+_fresh: Optional[Tuple[float, Path, Optional[Tuple[str, dict]], int]] = None
+
+#: The generation :func:`_current` reports for a document it could not cache
+#: (a save landed while it was reading). No cached merge carries it.
+_UNCACHED = -1
+
 
 #: Leaf types a YAML document shares safely between copies: nothing can change
 #: them in place.
@@ -216,7 +232,8 @@ def load() -> dict:
     The parse was the cost -- 27ms of pure-Python YAML for this file. The
     copy keeps callers free to mutate what they are handed (``update`` does).
 
-    The copy is made **after** the lock is released (claunch-66o5n). Held
+    The copy is made outside any lock, and a read inside the window takes no
+    lock at all (claunch-66o5n, then :data:`_fresh`). Held
     inside it, the copy serialized every reader on one lock: with 16 or more
     threads waiting, one 0.06 ms copy cost 7.8 ms at 32 threads and 15.5 ms at
     48 on this machine's free-threaded build, and ``/api/profiles`` -- which
@@ -230,44 +247,70 @@ def load() -> dict:
     empty — this is now the only state file, so a transient parse error must not
     let the next write clobber it.
     """
+    doc, _generation = _current()
+    return _copy_doc(doc) if doc is not None else {"version": VERSION}
+
+
+def section(key: str):
+    """A copy of one top-level block of the live document (``None`` if absent).
+
+    For a reader that wants ``workspaces`` or ``harnesses`` and nothing else:
+    :func:`load` copies the whole document to hand out one block of it, and
+    the callers that do this sit inside per-session loops.
+    """
+    doc, _generation = _current()
+    return _copy_doc(doc.get(key)) if doc is not None else None
+
+
+def _current() -> Tuple[Optional[dict], int]:
+    """The parsed document as the cache holds it, and its generation.
+
+    The document is the cache's own object: **read it, never change it, and do
+    not hand it out** -- :func:`load` and :func:`section` copy what they
+    return. ``None`` stands for a missing file. The generation is
+    ``_daemon_generation`` as of this document, or ``_UNCACHED`` when the read
+    was not cached. Freshness is :func:`load`'s documented rule: served from
+    memory inside ``_DISK_TTL`` of the last read, re-read from disk past it.
+    """
     p = path()
+    now = time.monotonic()
+    snap = _fresh
+    if (
+        snap is not None
+        and _disk_read_at is not None
+        and snap[1] == p
+        and now - snap[0] < _DISK_TTL
+    ):
+        hit = snap[2]
+        return (hit[1] if hit is not None else None), snap[3]
     with _cache_lock:
-        now = time.monotonic()
-        fresh = (
-            _disk_read_at is not None
-            and _disk_read_path == p
-            and now - _disk_read_at < _DISK_TTL
-        )
         saves = _saves
         hit = _parsed
-    if fresh:
-        return _copy_doc(hit[1]) if hit is not None else {"version": VERSION}
     if not p.is_file():
-        _remember(saves, None, now, p)
-        return {"version": VERSION}
+        return None, _remember(saves, None, now, p)
     try:
         text = p.read_text(encoding="utf-8")
     except OSError as exc:
         raise StoreError(f"cannot read config file {p}: {exc}") from exc
     if hit is not None and hit[0] == text:
-        _remember(saves, hit, now, p)
-        return _copy_doc(hit[1])
+        return hit[1], _remember(saves, hit, now, p)
     data = parse_text(text, p)
-    _remember(saves, (text, _copy_doc(data)), now, p)
-    return data
+    return data, _remember(saves, (text, data), now, p)
 
 
-def _remember(saves: int, parsed: Optional[Tuple[str, dict]], at: float, p: Path) -> None:
-    """Cache what a :func:`load` read, unless a :func:`save` landed since it began.
+def _remember(saves: int, parsed: Optional[Tuple[str, dict]], at: float, p: Path) -> int:
+    """Cache what a read found, unless a :func:`save` landed since it began.
 
-    ``saves`` is ``_saves`` as that load found it. A save in between has already
+    ``saves`` is ``_saves`` as that read found it. A save in between has already
     cached the document it wrote, which is at least as new as anything this read
     can have seen, so the read is returned to its caller and not cached.
+    Returns the generation ``parsed`` is cached under, ``_UNCACHED`` if it was
+    not cached.
     """
-    global _parsed, _disk_read_at, _disk_read_path, _daemon_generation
+    global _parsed, _disk_read_at, _disk_read_path, _daemon_generation, _fresh
     with _cache_lock:
         if _saves != saves:
-            return
+            return _UNCACHED
         # Only a real swap invalidates the merged daemon block: a fresh read
         # of unchanged text hands back the same ``_parsed`` it found.
         if parsed is not _parsed:
@@ -275,6 +318,8 @@ def _remember(saves: int, parsed: Optional[Tuple[str, dict]], at: float, p: Path
         _parsed = parsed
         _disk_read_at = at
         _disk_read_path = p
+        _fresh = (at, p, parsed, _daemon_generation)
+        return _daemon_generation
 
 
 def parse_text(text: str, p: Path) -> dict:
@@ -347,7 +392,7 @@ def save(doc: dict) -> None:
     broken". Every other failure (a read-only file, a wrong ACL) is still
     raised as the bare ``OSError`` it always was.
     """
-    global _parsed, _disk_read_at, _disk_read_path, _saves, _daemon_generation
+    global _parsed, _disk_read_at, _disk_read_path, _saves, _daemon_generation, _fresh
     doc.setdefault("version", VERSION)
     p = path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -364,12 +409,14 @@ def save(doc: dict) -> None:
                 f"and could not be updated ({exc}); this is not a broken "
                 "config -- run the command again"
             ) from exc
+    parsed = (text, _copy_doc(doc))
     with _cache_lock:
         _saves += 1
-        _parsed = (text, _copy_doc(doc))
+        _parsed = parsed
         _daemon_generation += 1
         _disk_read_at = time.monotonic()
         _disk_read_path = p
+        _fresh = (_disk_read_at, p, parsed, _daemon_generation)
 
 
 def update(mutator: Callable[[dict], None]) -> dict:
@@ -1333,36 +1380,33 @@ def daemon_config(doc: Optional[dict] = None) -> dict:
     read the old code would have made.
     """
     global _daemon_cached
-    if doc is None:
-        p = path()
-        with _cache_lock:
-            fresh = (
-                _disk_read_at is not None
-                and _disk_read_path == p
-                and time.monotonic() - _disk_read_at < _DISK_TTL
-            )
-            generation = _daemon_generation
-            cached = _daemon_cached
-        if fresh and cached is not None and cached[0] == generation:
-            return _copy_doc(cached[1])
-        base = load()  # past the read window: fresh read, same generation rules
-        with _cache_lock:
-            # The read may have found the same document; then the merge built
-            # for it is still the answer and does not have to be built again.
-            if _daemon_cached is not None and _daemon_cached[0] == _daemon_generation:
-                return _copy_doc(_daemon_cached[1])
-    else:
-        base = doc
+    if doc is not None:
+        return _merge_daemon(doc)
+    # No lock on this path: the document and its generation arrive as one
+    # tuple, and the cached merge names the generation it was built from.
+    base, generation = _current()
+    cached = _daemon_cached
+    if cached is not None and cached[0] == generation:
+        return _copy_doc(cached[1])
+    merged = _merge_daemon(base if base is not None else {})
+    if generation != _UNCACHED:
+        # The cached merge is its own copy: the caller gets ``merged`` and
+        # may change it, and that must not reach the next reader. It is filed
+        # under the generation of the document it was read from, not the
+        # current one -- a save between the read and this line must not leave
+        # an old merge under the new generation.
+        _daemon_cached = (generation, _copy_doc(merged))
+    return merged
+
+
+def _merge_daemon(base: dict) -> dict:
+    """``DAEMON_DEFAULTS`` with ``base``'s ``daemon`` block on top, as a new
+    dict that shares nothing mutable with ``base``."""
     block = base.get("daemon")
     merged = dict(DAEMON_DEFAULTS)
     if isinstance(block, dict):
         merged.update(block)
-    if doc is None:
-        with _cache_lock:
-            # The cached merge is its own copy: the caller gets ``merged`` and
-            # may change it, and that must not reach the next reader.
-            _daemon_cached = (_daemon_generation, _copy_doc(merged))
-    return merged
+    return _copy_doc(merged)
 
 
 #: The relay entry key naming the boards that relay may be handed
