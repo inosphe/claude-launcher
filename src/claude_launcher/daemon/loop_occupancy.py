@@ -26,7 +26,10 @@ thread; a process has one handler per signal, so installing a second would
 replace it and stall detection would stop with no error. ``SIGVTALRM`` is
 unused by the daemon (nothing in ``src/`` calls ``setitimer`` or names it), so
 the two samplers coexist. A test pins that coexistence --
-``tests/test_loop_occupancy.py``.
+``tests/test_loop_occupancy.py``. Within this module only one instance owns
+the handler at a time (``_ACTIVE``): a second live one would replace the
+first's handler and a later stop would restore the wrong one, which nested
+apps in a test process do hit.
 
 What is measured and what is not
 --------------------------------
@@ -101,6 +104,12 @@ _ASYNCIO_BASES = {
 }
 
 _OFF_VALUES = {"0", "off", "false", "no", "none"}
+
+#: The instance that owns the process-wide signal handler. A process has one
+#: handler per signal, so a second live sampler would replace the first's and
+#: a later stop would restore the wrong one. Nested apps (tests build several)
+#: hit exactly that; the second sampler stays off and says so.
+_ACTIVE: Optional["LoopOccupancy"] = None
 
 
 def enabled_from_env() -> bool:
@@ -260,10 +269,14 @@ class LoopOccupancy:
 
     # -- lifecycle ------------------------------------------------------
     def start(self) -> None:
+        global _ACTIVE
         if not self.enabled:
             log.info("loop occupancy off (%s=0)", ENV)
             return
         if self._thread is not None and self._thread.is_alive():
+            return
+        if _ACTIVE is not None and _ACTIVE is not self:
+            log.info("loop occupancy off: another sampler already owns the signal")
             return
         why_not = can_collect()
         if why_not is not None:
@@ -275,6 +288,7 @@ class LoopOccupancy:
             # failing with EINTR (PEP 475 retries most anyway).
             signal.siginterrupt(SAMPLE_SIGNAL, False)
             self._installed = True
+        _ACTIVE = self
         self._loop_ident = threading.get_ident()
         self._collecting = True
         self._window_start = self._clock()
@@ -286,6 +300,7 @@ class LoopOccupancy:
         self._thread.start()
 
     def stop(self) -> None:
+        global _ACTIVE
         self._stop.set()
         self._collecting = False
         thread, self._thread = self._thread, None
@@ -295,6 +310,8 @@ class LoopOccupancy:
             self._installed = False
             with contextlib.suppress(ValueError, TypeError, OSError):
                 signal.signal(SAMPLE_SIGNAL, self._previous_handler)
+        if _ACTIVE is self:
+            _ACTIVE = None
 
     # -- aggregation ----------------------------------------------------
     def _run(self) -> None:

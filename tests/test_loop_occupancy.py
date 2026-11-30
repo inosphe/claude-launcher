@@ -214,6 +214,25 @@ def test_start_installs_and_stop_restores_the_vtalrm_handler():
         signal.signal(occ.SAMPLE_SIGNAL, before)
 
 
+@needs_collector
+def test_a_second_sampler_leaves_the_first_owner_alone(caplog):
+    # A process has one handler per signal; a second live sampler would
+    # replace the first's and its stop would restore the wrong one.
+    first = occ.LoopOccupancy(interval=99.0, report_interval=99.0)
+    first.start()
+    try:
+        second = occ.LoopOccupancy(interval=99.0, report_interval=99.0)
+        with caplog.at_level("INFO", logger="claunch.daemon.loop_occupancy"):
+            second.start()
+        assert signal.getsignal(occ.SAMPLE_SIGNAL) == first._on_signal
+        assert "another sampler already owns the signal" in caplog.text
+        assert second._thread is None
+        second.stop()
+        assert signal.getsignal(occ.SAMPLE_SIGNAL) == first._on_signal
+    finally:
+        first.stop()
+
+
 def test_disabled_by_env(monkeypatch, caplog):
     monkeypatch.setenv(occ.ENV, "0")
     assert occ.enabled_from_env() is False
