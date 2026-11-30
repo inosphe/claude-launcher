@@ -850,9 +850,11 @@ def test_remote_sync_is_a_person_owned_three_way_input():
 def test_remote_sync_is_read_where_the_leader_pulls_and_pushes():
     from claude_launcher.cflow2 import inputs
     deps = inputs.dependencies(_chart())["remote_sync"]
-    assert set(deps["nodes"]) == {"intake", "ahead-check", "ahead-push", "integrate"}
+    # emergency-merge syncs master like integrate does (claunch-fg985)
+    assert set(deps["nodes"]) == {"intake", "ahead-check", "ahead-push", "integrate",
+                                  "emergency-merge"}
     by_label = {n.label: n for n in _chart().nodes.values() if n.label}
-    for label in ("intake", "ahead-check", "ahead-push", "integrate"):
+    for label in ("intake", "ahead-check", "ahead-push", "integrate", "emergency-merge"):
         assert "${data.inputs.remote_sync}" in by_label[label].get("prompt"), label
 
 
@@ -1079,11 +1081,12 @@ def test_emergency_merge_loops_until_the_person_turns_it_off(tmp_path):
     ld.now += 1
     ld.tick()
     assert ld.tasks() == ["emergency-merge"]
-    ld.report("emergency-merge", "ok", {"merged": [], "deferred": ["x-1"]})
+    # the rotation sends the row back (deferred) before it reports: no requested row is
+    # left, so the idle wait holds instead of starting the next rotation at once
     runtime.collection_op("set", "landing", cwd=ld.cwd, scope="lead", principal="driver",
                           session="lead", now=ld.now, key="x-1",
                           fields={"status": "deferred"})
-    ld.status()
+    ld.report("emergency-merge", "ok", {"merged": [], "deferred": ["x-1"]})
     assert ld.tasks() == []
     # the person turns it off: the loop ends and standby is back, run still running
     _emergency(ld, False)
