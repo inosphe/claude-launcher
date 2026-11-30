@@ -173,7 +173,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 from .. import atomic, store
-from . import paths, window_unwindowed
+from . import paths, pools, window_unwindowed
 from .session import delivery_wake
 
 log = logging.getLogger(__name__)
@@ -784,6 +784,15 @@ class WindowManager:
         self._history: List[dict] = []
         self._history_pruned_at = 0.0
         self._history_sig: Optional[Tuple[int, int]] = None
+        # A rewrite is serialising the whole log (9,008 rows, 5.8 MB on the
+        # machine this was measured on) and that ran on the event loop. It is
+        # handed to the background pool now (claunch-4tpku); these three say
+        # one is in flight, one was asked for while it was, and which lines
+        # arrived meanwhile -- those are appended after it lands, so a record
+        # made during the rewrite is not overwritten by the older snapshot.
+        self._history_rewriting = False
+        self._history_rewrite_pending = False
+        self._history_pending_lines: List[dict] = []
         # Which daemon this is: entries carry it so a second daemon on the
         # same state file judges only its own sessions (claunch-afmzw).
         self._instance = paths.instance() if instance is None else instance
@@ -1440,20 +1449,77 @@ class WindowManager:
             self._rewrite_history()
 
     def _rewrite_history(self) -> None:
+        """The log as it stands now, written whole -- on the loop thread.
+
+        Kept for the load path, which runs before anything can record into the
+        log; a record made while the daemon serves schedules the rewrite
+        instead (:meth:`_schedule_history_rewrite`)."""
+        self._write_history_rows(list(self._history))
+        self._history_pruned_at = time.monotonic()
+        self._history_sig = self._history_signature()
+
+    def _write_history_rows(self, rows: List[dict]) -> None:
+        """Serialise and replace the log. Runs in the background pool: it is
+        given a snapshot, never the live list."""
         try:
             self._history_path.parent.mkdir(parents=True, exist_ok=True)
             with atomic.scratch(self._history_path) as tmp:
                 tmp.write_text(
-                    "".join(
-                        json.dumps(e, ensure_ascii=False) + "\n" for e in self._history
-                    ),
+                    "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in rows),
                     encoding="utf-8",
                 )
                 atomic.replace(tmp, self._history_path)
         except OSError as exc:
             log.warning("window: history not rewritten: %s", exc)
-        self._history_pruned_at = time.monotonic()
-        self._history_sig = self._history_signature()
+
+    def _append_history_lines(self, lines: List[dict]) -> None:
+        try:
+            self._history_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._history_path.open("a", encoding="utf-8") as fh:
+                for line in lines:
+                    fh.write(json.dumps(line, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            log.warning("window: history line not written: %s", exc)
+
+    def _schedule_history_rewrite(self) -> None:
+        """Rewrite the log without holding the loop.
+
+        Called from :meth:`_record`: when a loop is running -- every daemon
+        path -- the write is a task on the background pool. A caller with no
+        loop (a constructor, a test driving the manager directly) gets the
+        old synchronous rewrite, so the file is never left behind.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._rewrite_history()
+            return
+        self._history_rewrite_pending = True
+        loop.create_task(self._rewrite_history_off_loop())
+
+    async def _rewrite_history_off_loop(self) -> None:
+        """One rewrite, in the background pool, from a snapshot taken here.
+
+        A record that arrives while it runs has already gone into memory (and
+        into the next snapshot); its line is queued instead of appended, and
+        appended once this snapshot lands, so the replace cannot swallow it.
+        """
+        if self._history_rewriting:
+            return
+        self._history_rewriting = True
+        self._history_rewrite_pending = False
+        rows = list(self._history)
+        try:
+            await pools.background(self._write_history_rows, rows)
+        except Exception:
+            log.exception("window: history rewrite failed")
+        finally:
+            self._history_rewriting = False
+            self._history_pruned_at = time.monotonic()
+            self._history_sig = self._history_signature()
+            pending, self._history_pending_lines = self._history_pending_lines, []
+            if pending:
+                self._append_history_lines(pending)
 
     def _prune_history(self) -> bool:
         cutoff = self._history_cutoff()
@@ -1502,19 +1568,24 @@ class WindowManager:
         if borrow:
             line["borrowed_by"] = borrow.get("machine")
         self._history.append(line)
-        if (
+        prune = (
             self._prune_history()
             or time.monotonic() - self._history_pruned_at > HISTORY_PRUNE_EVERY
-        ):
-            self._rewrite_history()
-            return
-        try:
-            self._history_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._history_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(line, ensure_ascii=False) + "\n")
-        except OSError as exc:
-            log.warning("window: history line not written: %s", exc)
-        self._history_sig = self._history_signature()
+        )
+        if self._history_rewriting:
+            # An older snapshot is about to replace the file; this line is
+            # appended once that lands, so the replace cannot swallow it.
+            # (It is in memory too, so a following rewrite carries it.)
+            self._history_pending_lines.append(line)
+        elif not prune:
+            # Without a prune coming, the line goes straight to the log and
+            # the rewrite -- snapshot or not -- would only repeat it.
+            self._append_history_lines([line])
+            self._history_sig = self._history_signature()
+        if prune:
+            # The line is in the snapshot the rewrite takes; appending it
+            # here as well would duplicate it.
+            self._schedule_history_rewrite()
 
     @_shared
     def report_result(self, grant_id: str, result) -> bool:

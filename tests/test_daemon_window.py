@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -1830,5 +1831,59 @@ def test_the_app_attaches_a_clock_that_charges_nothing_before_a_scan(home, tmp_p
             assert window.status()["unwindowed"]["groups"] == []
         finally:
             await manager.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_a_rewrite_writes_the_log_from_a_snapshot_in_the_background(tmp_path, monkeypatch):
+    """The rewrite serialised 9,008 rows on the event loop and was one of the
+    two-second stalls after the 2026-11-30 restart (claunch-4tpku). It runs in
+    the background pool now, from a snapshot taken on the loop."""
+
+    async def run():
+        w = _make(tmp_path, targeted_per_session=0)
+        seen = {}
+        real_write = w._write_history_rows
+
+        def seen_write(rows):
+            seen["thread"] = threading.current_thread() is not threading.main_thread()
+            return real_write(rows)
+
+        monkeypatch.setattr(w, "_write_history_rows", seen_write)
+        await w._rewrite_history_off_loop()
+        assert seen["thread"] is True
+        text = (tmp_path / "window-history.jsonl").read_text(encoding="utf-8")
+        assert text == "".join(json.dumps(e, ensure_ascii=False) + "\n"
+                               for e in w._history)
+
+    asyncio.run(run())
+
+
+def test_a_record_made_during_a_rewrite_is_not_lost(tmp_path, monkeypatch):
+    """The replace lands after the record; the line was queued and is
+    appended once the snapshot is written."""
+
+    async def run():
+        w = _make(tmp_path, targeted_per_session=0)
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_background(func, *args, **kwargs):
+            started.set()
+            await release.wait()
+            return func(*args, **kwargs)
+
+        monkeypatch.setattr(window_mod.pools, "background", slow_background)
+        task = asyncio.create_task(w._rewrite_history_off_loop())
+        await started.wait()
+        w._record({"grant_id": "g-during", "cls": "targeted", "session": "s"}, "released")
+        path = tmp_path / "window-history.jsonl"
+        before = path.read_text(encoding="utf-8") if path.exists() else ""
+        assert "g-during" not in before
+        release.set()
+        await task
+        assert "g-during" in path.read_text(encoding="utf-8")
+        # ...and once only: the queued line is not written twice.
+        assert path.read_text(encoding="utf-8").count("g-during") == 1
 
     asyncio.run(run())
