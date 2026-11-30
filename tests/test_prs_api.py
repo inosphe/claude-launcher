@@ -503,9 +503,12 @@ def test_the_sweep_is_queued_under_the_recorded_issue(monkeypatch, tmp_path):
                       str(root / "tools" / "sweep.py"))]
 
 
-def test_a_queued_sweep_leaves_a_real_job_in_the_queue(monkeypatch, home, tmp_path):
+@pytest.mark.parametrize("with_script", [True, False])
+def test_a_queued_sweep_leaves_a_real_job_in_the_queue(monkeypatch, home, tmp_path, with_script):
     """The end of the chain the other tests stop short of: a real ``Queue``
-    and a real merge commit, so "queued" means a row the daemon will run."""
+    and a real merge commit, so "queued" means a row the daemon will run.
+    Without ``tools/sweep.py`` the merge still gets its row, ``skipped`` with
+    the reason, as the leader's CLI enqueue records it (claunch-jkrxm)."""
     import subprocess
 
     from claude_launcher import delayed_sweep as queue_module
@@ -531,20 +534,27 @@ def test_a_queued_sweep_leaves_a_real_job_in_the_queue(monkeypatch, home, tmp_pa
     git("switch", "-q", "master")
     git("merge", "--no-ff", "-qm", "merge side", "side")
     merge_sha = git("rev-parse", "HEAD")
-    (root / "tools").mkdir()
-    # The queue refuses a sweep module without the names its runner calls.
-    (root / "tools" / "sweep.py").write_text(
-        "".join(f"def {name}(*a): pass\n" for name in ("default_command", "cmd_run", "receipt_path", "is_green")))
+    if with_script:
+        (root / "tools").mkdir()
+        (root / "tools" / "sweep.py").write_text(
+            "".join(f"def {name}(*a): pass\n"
+                    for name in ("default_command", "cmd_run", "receipt_path", "is_green")))
 
     monkeypatch.setattr(pr_actions, "find_checkout", lambda *a, **k: str(root))
     monkeypatch.setattr(queue_module, "default_database", lambda: tmp_path / "jobs.sqlite3")
     answer = pr_actions.sweep_after_merge(
         *REPO, 805, issues=["claunch-x"], owner_label="s1",
         run=_runner(_merged_commit(merge_sha), _default_branch()))
-    assert answer["state"] == "queued" and answer["job"]
+    assert answer["job"] and "warning" not in answer
     jobs = queue_module.Queue(tmp_path / "jobs.sqlite3").status(str(root))["jobs"]
     assert [job["sha"] for job in jobs] == [merge_sha]
     assert jobs[0]["issue"] == "claunch-x" and jobs[0]["owner"] == "s1"
+    if with_script:
+        assert answer["state"] == "queued" and jobs[0]["status"] == "queued"
+    else:
+        assert answer["state"] == "skipped" and jobs[0]["status"] == "skipped"
+        assert str((root / "tools" / "sweep.py").resolve()) in answer["why"]
+        assert queue_module.script_skip(jobs[0])["kind"] == "missing"
 
 
 def test_an_unreadable_merge_commit_is_a_skip_with_its_reason(monkeypatch):

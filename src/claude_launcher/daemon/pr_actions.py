@@ -535,7 +535,10 @@ def sweep_after_merge(host: str, owner: str, name: str, number: int, *,
     Returns ``{"state", "job", "ref", "issue", "why"}``. ``state`` is
     ``queued`` when the job is in the queue, ``skipped`` otherwise -- and a
     skip always carries ``why``, because "not enqueued and no reason" is the
-    defect this closes. Nothing here raises: the merge already happened, and
+    defect this closes. A repository whose ``tools/sweep.py`` is missing is
+    a skip that still has its ``job``: the queue recorded it ``skipped``
+    (claunch-jkrxm). ``warning`` is the queue's advisory note on a script it
+    expects the runner to find unusable. Nothing here raises: the merge already happened, and
     a failure to queue must not turn it into a failed merge.
 
     Only a merge into the repository's default branch is queued: the queue
@@ -584,17 +587,13 @@ def sweep_after_merge(host: str, owner: str, name: str, number: int, *,
     if not root:
         answer["why"] = "이 데몬에 그 저장소의 로컬 체크아웃이 없습니다."
         return answer
-    # The sweep module the job runs, from the verified repository: the queue
-    # tool itself now ships in the package (``claunch delayed-sweep``), so what
-    # a checkout still has to provide is its own ``tools/sweep.py``
-    # (claunch-sr6ex). Recording ``delayed_sweep.py`` here named a module that
-    # has no ``cmd_run``/``is_green``, so a job enqueued from this page could
-    # never reach a verdict.
+    # The sweep script the job runs, from the verified repository: the queue
+    # tool itself ships in the package (``claunch delayed-sweep``), so what a
+    # checkout provides is its own ``tools/sweep.py`` (claunch-sr6ex). A
+    # checkout without one is still enqueued: the queue records the job
+    # ``skipped`` with the reason, the same as the leader's CLI enqueue, so
+    # the merge has its row either way (claunch-jkrxm).
     tool = Path(root) / "tools" / "sweep.py"
-    if not tool.exists():
-        answer["why"] = (f"로컬 체크아웃에 {tool} 가 없습니다 — 이 저장소의 스윕을 "
-                         "실행할 모듈이 없어 검증 작업을 걸지 않았습니다.")
-        return answer
     named = [str(i) for i in issues if str(i or "").strip()]
     issue = named[0] if named else f"pr-tab:{number}"
     label = re.sub(r"[^A-Za-z0-9_.-]", "-", str(owner_label or "daemon")) or "daemon"
@@ -610,8 +609,18 @@ def sweep_after_merge(host: str, owner: str, name: str, number: int, *,
     except Exception as exc:  # noqa: BLE001 -- recorded, never fatal
         answer["why"] = f"{type(exc).__name__}: {exc}"
         return answer
-    answer.update(state="queued", job=str(row.get("id") or ""),
+    from ..delayed_sweep import script_skip
+
+    skip = script_skip(row)
+    answer.update(state="skipped" if skip else "queued", job=str(row.get("id") or ""),
                   ref=str(row.get("ref") or ""), why="")
+    if skip:
+        answer["why"] = (f"이 저장소의 스윕 스크립트 {skip['path']}"
+                         + (" 가 없어" if skip["kind"] == "missing"
+                            else f" 를 쓸 수 없어({skip['error']})")
+                         + " 스윕을 생략했습니다. 작업은 skipped로 기록됐습니다.")
+    if row.get("tool_warning"):
+        answer["warning"] = str(row["tool_warning"])
     return answer
 
 

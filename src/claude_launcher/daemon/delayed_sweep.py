@@ -427,7 +427,7 @@ class Clock:
                           "--repo <this repository>' for its queue. A failed sweep stops no "
                           "merge: the leader's handle-regression opens a P1 fix issue under "
                           "the merge's issue and spawns a worker for it. "
-                          + ("A stuck job has no verdict and is not retried again: fix what "
+                          + ("A stuck job ran out of retries without a verdict: fix what "
                              "the detail names, then 'claunch delayed-sweep requeue "
                              "--job <id>', or 'cancel --job <id> --reason ...'. "
                              if job["status"] == "stuck" else "")

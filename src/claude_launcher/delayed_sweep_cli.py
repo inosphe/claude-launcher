@@ -23,7 +23,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .delayed_sweep import Queue, git, queue_policy, run_one
+from .delayed_sweep import Queue, git, queue_policy, run_one, script_skip
 
 
 def check_commit(repo, sha):
@@ -325,19 +325,20 @@ def nudge_text(queue, ident):
 
 
 def sweep_tool(repo, explicit=None):
-    """The sweep module an ``enqueue`` records for the job.
+    """The sweep script an ``enqueue`` records for the job.
 
     It is the verified repository's own ``tools/sweep.py``: ``run_one`` imports
     it to build the command, run it and read the receipt, and a repository's
-    sweep is defined by that repository. This module's directory used to answer
-    the question for a checkout that ran the tool from ``tools/``; the package
-    has no sweep of its own, so the answer is resolved from ``--repo`` (or
-    ``--tool``) and a missing file is refused here rather than retried by the
-    runner forever."""
-    path = Path(explicit) if explicit is not None else Path(repo) / "tools" / "sweep.py"
-    path = path.resolve()
+    sweep is defined by that repository. The default path is returned whether
+    or not the file exists: a repository without one is recorded and its job
+    skipped (claunch-jkrxm), never refused -- the leader enqueues after every
+    merge. A ``--tool`` the operator named must exist: a typo there is an
+    error, not a repository without a sweep."""
+    if explicit is None:
+        return (Path(repo) / "tools" / "sweep.py").resolve()
+    path = Path(explicit).resolve()
     if not path.is_file():
-        raise ValueError(f"no sweep module at {path}: pass --tool <path to sweep.py>")
+        raise ValueError(f"no sweep script at {path} (named by --tool)")
     return path
 
 
@@ -450,6 +451,11 @@ def main(argv=None):
         if args.action == "enqueue":
             result = queue.enqueue(args.repo, args.merge, args.issue, args.owner or "",
                                    sweep_tool(args.repo, args.tool), args.command)
+            if result.get("tool_warning"):
+                print(f"delayed sweep: warning: {result['tool_warning']}", file=sys.stderr)
+            elif script_skip(result):
+                print(f"delayed sweep: {result['detail']}; this merge is not swept "
+                      "(recorded as skipped)", file=sys.stderr)
         elif args.action == "admit" and args.issue is None:
             result = admit_state(queue, args.repo)
         elif args.action == "admit":
