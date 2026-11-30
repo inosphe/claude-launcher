@@ -1566,6 +1566,9 @@ def build_app(
     r.add_post("/api/cflow2/input", h_cflow2_input)
     r.add_post("/api/cflow2/approve", h_cflow2_approve)
     r.add_post("/api/cflow2/nudge", h_cflow2_nudge)
+    # A session-side start in a directory no live session stands in tells the
+    # clock to scan it (claunch-gwxi6).
+    r.add_post("/api/cflow2/slot", h_cflow2_slot_register)
     r.add_post("/api/cflow2/abort", h_cflow2_abort)
     r.add_post("/api/cflow2/archive", h_cflow2_archive)
     r.add_post("/api/cflow2/report", h_cflow2_report)
@@ -7796,6 +7799,9 @@ def _operator_gates(sessions) -> list:
     live = [(s, _session_cwd(s)) for s in sessions]
     live = [(s, cwd) for s, cwd in live if not s.exited and cwd]
     try:
+        # A session's slots outside its own directory (claunch-gwxi6) reach
+        # the dashboard through /api/cflow2/rail; the operator panel reads the
+        # session-directory slot, the one an operator's own run lives in.
         rail = cflow2_web.rail_entries([(s.sdef.name, cwd) for s, cwd in live])
     except Exception:  # noqa: BLE001 - the v1 gates still go out
         log.debug("operator gates: v2 rail read failed", exc_info=True)
@@ -9470,8 +9476,25 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
                 "session_category": category,
                 "session_status": "exited" if session.exited else session.status(),
             }
+    # A session may drive a second slot outside its own directory
+    # (claunch-gwxi6): its gates belong on the same row, so the row is what a
+    # person sees and answers from. The session-directory pairs come first --
+    # the first pair of a name is the row's identity -- and an archived
+    # session's slots are never re-read here. The clock's directory walk runs
+    # in the read's thread, not on the event loop: this endpoint is polled
+    # every couple of seconds by every open dashboard.
+    base_pairs = list(pairs)
 
     def read() -> dict:
+        pairs = list(base_pairs)
+        clock = request.app.get("cflow2_clock")
+        if clock is not None:
+            filed_names = {name for name, _ in filed}
+            here = {(name, cflow_state.resolve_cwd(cwd)) for name, cwd in pairs}
+            for name, cwd in clock.slot_pairs(None):
+                if name in filed_names or (name, cflow_state.resolve_cwd(cwd)) in here:
+                    continue
+                pairs.append((name, cwd))
         rows = cflow2_web.rail_entries(pairs, registry=gates, settled=settled,
                                        filed=filed)
         if gates is not None:
@@ -9912,6 +9935,39 @@ async def h_cflow2_nudge(request: web.Request) -> web.Response:
     cwd, scope, _ = resolved
     nudged = await _nudge_sessions(request.app["manager"], cwd, scope, NUDGE_CFLOW2_CONTINUE)
     return json_response({"ok": True, "nudge_scheduled_sessions": nudged})
+
+
+async def h_cflow2_slot_register(request: web.Request) -> web.Response:
+    """A session-side start tells the clock to scan its slot's directory
+    (claunch-gwxi6). Body: cwd, scope.
+
+    ``flow_start`` runs in the session's own MCP server or CLI, not in the
+    daemon, so a start from a shell that ``cd``-ed into another checkout
+    leaves a slot the daemon would never scan: the clock's directory set is
+    the live sessions' own cwds. Without this the run there never ticks and
+    its person gate reaches neither ``/api/gates`` nor a card. Best effort
+    from the caller's side -- a run works with no daemon to tell."""
+    try:
+        body = await request.json()
+    except Exception:  # noqa: BLE001 - malformed body
+        return json_error(400, "JSON body required")
+    if not isinstance(body, dict):
+        return json_error(400, "JSON body must be an object")
+    raw_cwd = str(body.get("cwd") or "").strip()
+    raw_scope = str(body.get("scope") or "").strip()
+    if not raw_cwd or not raw_scope:
+        return json_error(400, "'cwd' and 'scope' are required")
+    try:
+        cwd = cflow_state.resolve_cwd(raw_cwd)
+        scope = cflow2_store.normalize_scope(raw_scope)
+    except cflow2_store.StoreError as exc:
+        return json_error(400, str(exc))
+    clock = request.app.get("cflow2_clock")
+    if clock is None:
+        return json_response({"remembered": False, "why": "no cflow2 clock",
+                              "cwd": cwd, "scope": scope})
+    remembered = clock.remember_cwd(cwd)
+    return json_response({"remembered": bool(remembered), "cwd": cwd, "scope": scope})
 
 
 async def h_cflow2_abort(request: web.Request) -> web.Response:

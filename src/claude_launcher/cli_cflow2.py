@@ -435,6 +435,10 @@ def _cmd_start(args: argparse.Namespace) -> int:
                             inputs=_parse_inputs(args.input, args.inputs_file),
                             caps=runtime.resolve_caps(args.profile), force=args.force,
                             mesh=mesh, catalog=_input_catalog(args.profile))
+    # A start here is outside the daemon: tell it where this slot lives, so
+    # its clock scans the directory and its gates reach the dashboard
+    # (claunch-gwxi6). Best effort.
+    runtime.announce_slot(os.getcwd(), args.scope)
     _print_status(payload, args.json)
     return 0
 

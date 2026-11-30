@@ -218,5 +218,11 @@ def test_flow_start_that_works_files_nothing(project):
     d, client = project
     st, err = _call("flow_start", {"workflow": "one"})
     assert err is None and st["status"] == "running"
-    assert client.posts == []
+    # A working start files no failure card. It does tell the daemon where
+    # the slot lives, and only that: the clock scans the directories its
+    # sessions stand in, and a start from another checkout is outside that
+    # set (claunch-gwxi6). One post, the slot announcement.
+    [(path, body)] = client.posts
+    assert path == "/api/cflow2/slot"
+    assert body["scope"] == store.normalize_scope(None)
     assert start_failure.current(str(d), store.normalize_scope(None)) is None

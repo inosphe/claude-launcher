@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -103,6 +104,22 @@ def gate_key(session: str, run_id: Optional[str], answer: Dict[str, Any]) -> str
     return f"{session}:{run_id or ''}:{answer.get('kind') or ''}:{gate_item(answer)}"
 
 
+def _same_dir_key(path: str) -> str:
+    """Two spellings of one directory compare equal (symlinks resolved).
+
+    A gate row stores the cwd its entry carried, which is the slot's own
+    resolved path; the caller may pass the same directory spelled another
+    way. A row with no cwd at all matches nothing, so it is closed by the
+    session's lifecycle hooks only."""
+    text = str(path or "")
+    if not text:
+        return ""
+    try:
+        return os.path.realpath(os.path.abspath(text))
+    except OSError:
+        return text
+
+
 class GateRegistry:
     """``gates.db``: open and closed gates, one row per opening."""
 
@@ -129,10 +146,17 @@ class GateRegistry:
 
     def sync(self, session: str, cwd: str, scope: str, entry: Optional[Dict[str, Any]],
              *, now: Optional[float] = None) -> Tuple[int, int]:
-        """Make the session's open gates what its run's rail ``entry`` lists
-        now: open the ones not recorded, close the recorded ones it no longer
+        """Make this slot's open gates what its run's rail ``entry`` lists now:
+        open the ones not recorded, close the recorded ones it no longer
         lists. ``entry`` None is a slot with no run (archived, never started).
-        Returns ``(opened, closed)``."""
+        Returns ``(opened, closed)``.
+
+        A slot is ``(session, cwd)`` (claunch-gwxi6): one session can drive
+        runs in more than one directory (a second run started from a shell
+        that ``cd``-ed into another checkout), each with its own gates. Only
+        the rows of ``cwd`` are compared and closed here; comparing the
+        session's rows across directories would have the two slots close each
+        other's gates on every pass."""
         from ..cflow2 import runtime
 
         at = time.time() if now is None else float(now)
@@ -148,8 +172,11 @@ class GateRegistry:
             conn = self._connect()
             try:
                 rows = conn.execute(
-                    "SELECT seq, key, run_id FROM gates WHERE session = ? AND closed_at IS NULL",
+                    "SELECT seq, key, run_id, cwd FROM gates "
+                    "WHERE session = ? AND closed_at IS NULL",
                     (session,)).fetchall()
+                here = _same_dir_key(cwd)
+                rows = [r for r in rows if _same_dir_key(r["cwd"] or "") == here]
                 have = {r["key"] for r in rows}
                 for r in rows:
                     if r["key"] in wanted:
@@ -181,6 +208,39 @@ class GateRegistry:
         if opened or closed:
             log.info("gate registry: %s opened %d, closed %d", session, opened, closed)
         return opened, closed
+
+    def close_cwd(self, cwd: str, reason: str, *,
+                  now: Optional[float] = None) -> int:
+        """Close every open gate recorded for the slot directory ``cwd``.
+
+        Used when the directory leaves the clock's scan set (its slots are
+        gone, claunch-gwxi6): nobody can answer a gate there any more, so it
+        closes as ``run ended`` instead of standing in ``/api/gates``. The
+        comparison in :meth:`sync` cannot do this itself -- it only ever sees
+        the slots still scanned."""
+        at = time.time() if now is None else float(now)
+        want = _same_dir_key(cwd)
+        if not want:
+            return 0
+        closed = 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT seq, cwd FROM gates WHERE closed_at IS NULL").fetchall()
+                for r in rows:
+                    if _same_dir_key(r["cwd"] or "") != want:
+                        continue
+                    conn.execute(
+                        "UPDATE gates SET closed_at = ?, close_reason = ? WHERE seq = ?",
+                        (at, reason, r["seq"]))
+                    closed += 1
+                conn.commit()
+            finally:
+                conn.close()
+        if closed:
+            log.info("gate registry: closed %d gate(s) of %s (%s)", closed, cwd, reason)
+        return closed
 
     def close_session(self, session: str, reason: str, *,
                       now: Optional[float] = None) -> int:
@@ -305,7 +365,10 @@ def annotate(rows: Dict[str, Dict[str, Any]], registry: GateRegistry) -> None:
             continue
         out = []
         for a in answers:
-            g = gates.get(gate_key(session, row.get("run"), a)) if isinstance(a, dict) else None
+            # An answer of a second slot names its own run (claunch-gwxi6):
+            # the row's ``run`` is the identity slot's.
+            run = (a.get("run") if isinstance(a, dict) else None) or row.get("run")
+            g = gates.get(gate_key(session, run, a)) if isinstance(a, dict) else None
             if g is not None:
                 a = dict(a)
                 a["gate_id"] = g["seq"]

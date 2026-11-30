@@ -1997,7 +1997,7 @@ def rail_entries(sessions: Sequence[Tuple[str, str]], *, registry: Any = None,
                     # Read again next time: the comparison is owed.
                     _RAIL.pop(key, None)
         if entry is not None:
-            out[name] = dict(entry)
+            _merge_rail_row(out, name, entry)
     once = [(name, cwd, True) for name, cwd in settled]
     once += [(name, cwd, False) for name, cwd in filed]
     for name, cwd, compare in once:
@@ -2025,6 +2025,61 @@ def rail_entries(sessions: Sequence[Tuple[str, str]], *, registry: Any = None,
             out[name] = row
     from .landing_wait import enrich
     enrich(out, now)
+    return out
+
+
+def _merge_rail_row(out: Dict[str, dict], name: str, entry: Dict[str, Any]) -> None:
+    """Add one slot's entry to ``name``'s rail row (claunch-gwxi6).
+
+    The rail is keyed by session, and a session may drive more than one run
+    slot when a start happened in another directory (a shell that ``cd``-ed
+    into a second checkout): the entry read first -- the session's own
+    directory -- is the row's identity (``cwd``, ``scope``, ``run``,
+    ``workflow``, ``status``, ``current``), and every further slot
+    contributes what only a person releases (``answers``, ``owed``,
+    ``optional``, ``urgent_asks``, ``subprocs``), each answer tagged with the
+    slot it belongs to so a press posts to that slot. ``slots`` names every
+    slot the row gathers. Before this, the later slot overwrote the row and
+    the other run's person gate appeared nowhere."""
+    row = out.get(name)
+    if row is None:
+        row = dict(entry)
+        row["answers"] = [_slot_answer(a, entry) if isinstance(a, dict) else a
+                          for a in entry.get("answers") or []]
+        for key in ("owed", "optional", "urgent_asks", "subprocs"):
+            row[key] = list(entry.get(key) or [])
+        row["slots"] = []
+        out[name] = row
+        _add_slot(row, entry)
+        return
+    _add_slot(row, entry)
+    for key in ("owed", "optional", "urgent_asks", "subprocs"):
+        mine = row.setdefault(key, [])
+        for item in entry.get(key) or []:
+            if item not in mine:
+                mine.append(item)
+    answers = row.setdefault("answers", [])
+    for a in entry.get("answers") or []:
+        if isinstance(a, dict):
+            answers.append(_slot_answer(a, entry))
+    row["gated"] = bool(row.get("gated") or entry.get("gated"))
+    row["blocking"] = bool(row.get("blocking") or entry.get("blocking"))
+
+
+def _add_slot(row: Dict[str, Any], entry: Dict[str, Any]) -> None:
+    slot = {"cwd": entry.get("cwd"), "scope": entry.get("scope"),
+            "run": entry.get("run"), "status": entry.get("status")}
+    slots = row.setdefault("slots", [])
+    if slot not in slots:
+        slots.append(slot)
+
+
+def _slot_answer(answer: Dict[str, Any], entry: Dict[str, Any]) -> Dict[str, Any]:
+    """``answer`` with the slot it belongs to stamped on it (a copy)."""
+    out = dict(answer)
+    out.setdefault("cwd", entry.get("cwd"))
+    out.setdefault("scope", entry.get("scope"))
+    out.setdefault("run", entry.get("run"))
     return out
 
 

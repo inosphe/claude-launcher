@@ -104,6 +104,21 @@ from .session import STATUS_IDLE, delivery_wake
 log = logging.getLogger("claunch.daemon.cflow2")
 
 DEFAULT_POLL = 10.0
+#: How many directories besides the sessions' own the clock keeps scanning
+#: (claunch-gwxi6): a slot started from a shell that ``cd``-ed into another
+#: checkout is announced with ``POST /api/cflow2/slot``. The bound keeps an
+#: announcement from growing the pass without limit; a directory is dropped
+#: once it holds no slot.
+MAX_EXTRA_CWDS = 64
+#: Where the clock writes those directories down, in the daemon's own state
+#: directory, so a restart takes them up again. A separate file from the
+#: heartbeat (:data:`..cflow2.executors.HEARTBEAT_FILE`): a normal shutdown
+#: clears the heartbeat, and the restart is the path this store exists for.
+CWDS_STORE = "cflow2-cwds.json"
+
+
+def _cwds_store() -> Path:
+    return paths.daemon_dir() / CWDS_STORE
 
 #: A landing push whose receiver's queue is declared and not live
 #: (:class:`.cflow2_triggers.Deferred` -- a leader between rounds, measured
@@ -380,8 +395,12 @@ class Cflow2Clock:
         self.stop = threading.Event()
         self.results: List[Dict[str, Any]] = []
         #: Directories a run was started in through this process's runtime
-        #: (the in-process dispatcher saw it) without a session standing there.
+        #: (the in-process dispatcher saw it) without a session standing there,
+        #: and the ones announced with ``POST /api/cflow2/slot``.
         self.extra_cwds: Set[str] = set()
+        #: Directories dropped from that set (their slots went away): their
+        #: open gate rows are closed on the next comparison (claunch-gwxi6).
+        self._dropped_cwds: Set[str] = set()
         self._lock = threading.Lock()
         self._task: Optional[asyncio.Task] = None
         #: The heartbeat runs on its own thread, not the shared background
@@ -496,6 +515,9 @@ class Cflow2Clock:
         self._loop = asyncio.get_running_loop()
         self._wake = asyncio.Event()
         executors.register(self._dispatch_hook)
+        # The directories the previous clock scanned, so a restart does not
+        # forget a slot no live session stands in (claunch-gwxi6).
+        self._seed_extra_cwds()
         self._task = self._loop.create_task(self._run())
         if self.heartbeat:
             self._beat_thread = threading.Thread(
@@ -520,13 +542,120 @@ class Cflow2Clock:
     def _dispatch_hook(self, rec: dict, run: Any) -> str:
         """The in-process dispatcher: the runtime ran inside the daemon (an API
         call). Leave it queued, make sure its directory is scanned, wake up."""
-        with self._lock:
-            self.extra_cwds.add(_resolve(str(run.store.cwd)))
+        self._add_extra_cwd(_resolve(str(run.store.cwd)))
+        self._wake_up()
+        return "queued"
+
+    def _wake_up(self) -> None:
         loop, wake = self._loop, self._wake
         if loop is not None and wake is not None:
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(wake.set)
-        return "queued"
+
+    def _add_extra_cwd(self, path: str) -> bool:
+        """Keep ``path`` in the scan set, within :data:`MAX_EXTRA_CWDS`, and
+        write the set down so a restart takes it up again (claunch-gwxi6).
+
+        The bound is here, in the one place a directory enters the set, so
+        neither the announcement (:meth:`remember_cwd`), the in-process
+        dispatcher (:meth:`_dispatch_hook`) nor the boot (:meth:`_seed_extra_cwds`)
+        can grow the pass past it."""
+        with self._lock:
+            if path not in self.extra_cwds and len(self.extra_cwds) >= MAX_EXTRA_CWDS:
+                log.info("cflow2 clock: not remembering %s: %d outer directories already",
+                         path, len(self.extra_cwds))
+                return False
+            if path in self.extra_cwds:
+                return True
+            self.extra_cwds.add(path)
+            cwds = sorted(self.extra_cwds)
+        self._persist_extra_cwds(cwds)
+        return True
+
+    def _persist_extra_cwds(self, cwds: Optional[List[str]] = None) -> None:
+        """Write the outer directories next to the daemon's other state.
+
+        Not the heartbeat: a normal shutdown clears that file
+        (:meth:`shutdown` -> :func:`..cflow2.executors.clear_heartbeat`), so a
+        restart reading it would read nothing -- which is exactly the path
+        this store exists for. Entries are pruned on the next read by the same
+        rule the scan applies (a slot this daemon drives must still be there),
+        so the file going stale by itself is not a problem."""
+        from .. import atomic
+
+        try:
+            path = _cwds_store()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if cwds is None:
+                with self._lock:
+                    cwds = sorted(self.extra_cwds)
+            with atomic.scratch(path) as tmp:
+                tmp.write_text(json.dumps({"version": 1, "cwds": list(cwds)}),
+                               encoding="utf-8")
+                atomic.replace(tmp, path)
+        except Exception:  # noqa: BLE001 - a lost set costs a rescan, not a run
+            log.debug("cflow2 clock: could not write %s", CWDS_STORE, exc_info=True)
+
+    def remember_cwd(self, cwd: str) -> bool:
+        """Scan ``cwd`` on the next pass (claunch-gwxi6).
+
+        A v2 start usually runs in the session's own process (the MCP server
+        or the CLI), so the daemon never sees it; when that start happened in
+        a directory no live session stands in -- a shell that ``cd``-ed into
+        another checkout -- the slot is outside :meth:`cwds` and the clock
+        never ticks it: its waits stall, its ask is not re-nudged, and its
+        person gate reaches neither ``/api/gates`` nor a card. The session's
+        runtime announces the slot (``POST /api/cflow2/slot``); the clock
+        keeps the directory while it holds a slot and drops it after.
+
+        What is accepted: a directory that holds at least one slot this
+        daemon drives (:meth:`owns` -- its scope names this daemon and its
+        driver is live, held or paused). A path announced for somebody else's
+        session is not scanned, so an announcement cannot add stat work for a
+        run this daemon would not tick. At most :data:`MAX_EXTRA_CWDS`
+        directories are kept besides the sessions' own. Returns whether the
+        directory was taken."""
+        try:
+            path = _resolve(str(cwd or ""))
+            scopes = cstore.list_scopes(path)
+        except Exception:  # noqa: BLE001 - a bad path is not a slot
+            return False
+        if not path or not any(self.owns(scope) for scope in scopes):
+            return False
+        if not self._add_extra_cwd(path):
+            return False
+        self._wake_up()
+        return True
+
+    def _seed_extra_cwds(self) -> None:
+        """Take up the outer directories the previous daemon wrote down
+        (:meth:`_persist_extra_cwds`), so a restart does not forget a slot no
+        live session stands in (claunch-gwxi6).
+
+        Each entry is re-checked: it must still hold a slot this daemon drives,
+        and the same :data:`MAX_EXTRA_CWDS` bound applies. A directory whose
+        slot is gone is dropped here (and the file is rewritten), so a stale
+        entry costs one listdir at boot and nothing after."""
+        try:
+            doc = json.loads(_cwds_store().read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - no file, no paths: nothing to seed
+            return
+        cwds = doc.get("cwds") if isinstance(doc, dict) else None
+        if not isinstance(cwds, list):
+            return
+        kept: List[str] = []
+        for raw in cwds[:MAX_EXTRA_CWDS]:
+            try:
+                path = _resolve(str(raw))
+                scopes = cstore.list_scopes(path)
+            except Exception:  # noqa: BLE001 - one bad entry is skipped
+                continue
+            if path and any(self.owns(scope) for scope in scopes):
+                kept.append(path)
+        with self._lock:
+            self.extra_cwds.update(kept)
+        if kept != list(cwds):
+            self._persist_extra_cwds(sorted(self.extra_cwds))
 
     async def _run(self) -> None:
         assert self._wake is not None
@@ -1117,12 +1246,19 @@ class Cflow2Clock:
                 out.add(_resolve(cwd))
         with self._lock:
             extra = set(self.extra_cwds)
+        dropped = False
         for cwd in extra:
             if cstore.list_scopes(cwd):
                 out.add(cwd)
             else:
                 with self._lock:
                     self.extra_cwds.discard(cwd)
+                    self._dropped_cwds.add(cwd)
+                dropped = True
+        if dropped:
+            # The set is what a restart takes up; the dropped directory must
+            # not come back through it (claunch-gwxi6).
+            self._persist_extra_cwds()
         return sorted(out)
 
     # -- the tick ----------------------------------------------------------
@@ -1193,7 +1329,13 @@ class Cflow2Clock:
         paused) -- or of ``names`` -- with the daemon's gate registry
         (claunch-6vq2m.1), so a gate is recorded when it opens whether or not
         a dashboard is polling. Each slot is read only when its files changed
-        since the last comparison (``cflow2_web.rail_entries``)."""
+        since the last comparison (``cflow2_web.rail_entries``).
+
+        A session may drive a second slot outside its own directory (a start
+        from a shell that ``cd``-ed into another checkout, claunch-gwxi6):
+        those slots are compared too, so their gates are recorded and served
+        by ``/api/gates`` -- the rail row keeps the session-directory slot as
+        its identity and gathers the outer slots' answers."""
         from . import cflow2_web, gate_registry
 
         if gate_registry.active() is None:
@@ -1219,6 +1361,59 @@ class Cflow2Clock:
             cflow2_web.rail_entries(pairs)
         except Exception:  # noqa: BLE001 - the next pass compares again
             log.exception("cflow2 clock could not compare the gate registry")
+        # Slots outside the session's own directory (claunch-gwxi6): a second
+        # run started in another checkout has the session's name and its own
+        # gates. The rail row keeps the session-directory slot; these pairs
+        # are read for the registry alone, so a gate of that slot is recorded
+        # (and served by /api/gates) whether or not its card is drawn.
+        have = {(name, _resolve(cwd)) for name, cwd in pairs}
+        extra = [p for p in self.slot_pairs(wanted) if p not in have]
+        if extra:
+            try:
+                cflow2_web.rail_entries(extra)
+            except Exception:  # noqa: BLE001 - the next pass compares again
+                log.exception("cflow2 clock could not compare the outer slots")
+        # A directory dropped from the scan set (:meth:`cwds`) lost its slots:
+        # the rows its runs opened can no longer be compared, so they close
+        # here rather than stay open in ``/api/gates`` forever (claunch-gwxi6).
+        with self._lock:
+            dropped, self._dropped_cwds = sorted(self._dropped_cwds), set()
+        registry = gate_registry.active()
+        for cwd in dropped:
+            try:
+                registry.close_cwd(cwd, gate_registry.CLOSE_RUN_ENDED)
+            except Exception:  # noqa: BLE001 - the next pass tries again
+                log.exception("cflow2 clock could not close the gates of %s", cwd)
+
+    def slot_pairs(self, names: Optional[Sequence[str]]) -> List[Tuple[str, str]]:
+        """``(session, cwd)`` of every run slot this clock drives, in every
+        directory it scans (claunch-gwxi6).
+
+        ``names`` narrows to those sessions (a lifecycle close asks about one
+        session). A run whose scope names a session the daemon does not drive
+        is left out, as is the unscoped ``default`` slot."""
+        out: List[Tuple[str, str]] = []
+        seen: Set[Tuple[str, str]] = set()
+        for cwd in self.trigger_cwds():
+            try:
+                scopes = cstore.list_scopes(cwd)
+            except Exception:  # noqa: BLE001 - one unreadable directory
+                continue
+            for scope in scopes:
+                name = cstore.session_of(scope)
+                if not name or name == cstore.DEFAULT_SCOPE:
+                    continue
+                if names is not None:
+                    if name not in names:
+                        continue
+                elif not self.owns(scope):
+                    continue
+                pair = (name, _resolve(cwd))
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                out.append(pair)
+        return out
 
     # -- held drivers ------------------------------------------------------
     def _held(self, scope: str) -> bool:
