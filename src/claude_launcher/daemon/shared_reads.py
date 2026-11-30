@@ -401,6 +401,11 @@ class SharedReads:
         Called by the daemon after the fleet is restored, so the first build
         already sees every session. Tests call it explicitly; an app that
         never calls it behaves exactly as before this feature.
+
+        It does not take the previous process's answers: the boot does that
+        before the socket accepts (``restore()``, claunch-x8dqu), so a poll
+        that lands between the bind and this thread's first pass is answered
+        from the file instead of running the whole build itself.
         """
         if not self.enabled or self._builder is not None or not self._builder_states:
             return
@@ -411,10 +416,6 @@ class SharedReads:
             # A caller with no loop running has nothing to schedule on; the
             # builder still builds, it only cannot start a branch read.
             self.daemon_loop = None
-        # Before the thread starts, so the first read of every warmed key is
-        # answered from the previous process's bytes while this one rebuilds
-        # (claunch-3gb17). Nothing restored: the build runs as before.
-        self.restore()
         self._builder = _Builder(self)
         self._builder.start()
 
@@ -566,7 +567,13 @@ class SharedReads:
             with self._lock:
                 if record["key"] in self._stored:
                     # Something in this process already answered this key;
-                    # a file cannot be fresher than that.
+                    # a file cannot be fresher than that. Said out loud
+                    # because this branch used to skip without a trace: a
+                    # key that came back from the file and one that was
+                    # skipped here both left ``restored`` flat (claunch-x8dqu).
+                    LOG.info("shared-reads: %s not restored from %s -- this "
+                             "process already answered it", record["key"][0],
+                             path.name)
                     continue
                 self._stored[record["key"]] = stored
                 self._stored.move_to_end(record["key"])

@@ -16,18 +16,22 @@ What these tests pin:
 - only the keys the builder itself warms are written, and an answer that
   cannot be written down is still served from memory;
 - an answer this process already stored is never replaced by a file;
+- the boot takes those files before the port opens, and the builder does not
+  take them on its own (claunch-x8dqu);
 - with no directory, nothing is written and nothing is read.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import time
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from claude_launcher.daemon import __main__ as daemon_main
 from claude_launcher.daemon import shared_reads
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.manager import SessionManager
@@ -256,6 +260,9 @@ def test_the_restart_serves_the_previous_answer_while_its_build_fails(home, tmp_
         app2["shared_reads"] = reads2
         app2.router.add_get(PATH, shared_reads.shared("counted")(boom))
         client2 = TestClient(TestServer(app2))
+        # The boot takes the previous process's answers before the socket
+        # accepts, then starts the builder after the bind (claunch-x8dqu).
+        assert reads2.restore() == 1
         await client2.start_server()
         try:
             reads2.start_builder(app2)
@@ -271,6 +278,59 @@ def test_the_restart_serves_the_previous_answer_while_its_build_fails(home, tmp_
             await client2.close()
 
     asyncio.run(run())
+
+
+def test_the_boot_restores_before_the_port_opens():
+    """claunch-x8dqu: a poll that lands between the bind and the builder's
+    first pass has to find the previous answer already in memory.
+
+    The daemon boot is not run by the tests, so the order is pinned where it
+    is written: ``_serve`` takes the disk answers before ``site.start()``. A
+    fix that moves the call back after the bind is red here even though every
+    behavioral test would still pass, because the behavioral tests call
+    ``restore()`` themselves.
+    """
+    source = inspect.getsource(daemon_main._serve)
+    assert 'app["shared_reads"].restore()' in source, (
+        "the boot no longer restores at all")
+    restore_at = source.index('app["shared_reads"].restore()')
+    listen_at = source.index("await site.start()")
+    assert restore_at < listen_at, (
+        "the boot takes the disk answers after the port opens, so the first "
+        "request can still run the whole build itself")
+
+
+def test_the_builder_leaves_restoring_to_the_boot():
+    """The other half of the order: ``start_builder`` must not restore.
+
+    While it did, the boot-side call could be removed and nothing would
+    notice until a poll happened to arrive before the builder started.
+    """
+    source = inspect.getsource(shared_reads.SharedReads.start_builder)
+    assert "self.restore()" not in source, (
+        "start_builder restores again; the boot-side call then no longer "
+        "guarantees the first request is answered from the file")
+
+
+def test_a_second_restore_says_why_it_skips(tmp_path, caplog):
+    """The skip branch is the one that used to leave no trace.
+
+    A key this process already answered is not replaced by a file, and the
+    reason is said out loud: without the line, ``restored`` staying flat
+    reads the same whether a file was taken, skipped or unusable.
+    """
+    first = _reads(tmp_path)
+    assert first.publish("counted", _key(), _response()) is not None
+
+    second = _reads(tmp_path)
+    with caplog.at_level("INFO",
+                         logger="claude_launcher.daemon.shared_reads"):
+        assert second.restore() == 1
+        assert second.restore() == 0
+
+    said = [r.getMessage() for r in caplog.records]
+    assert any("not restored from" in line and "already answered" in line
+               for line in said), said
 
 
 async def _wait_until(predicate, timeout=10.0):

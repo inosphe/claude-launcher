@@ -584,6 +584,15 @@ async def _serve(
         "started": time.monotonic(),
     }
 
+    # Take the previous process's answers before the socket accepts a
+    # request. This used to run inside ``start_builder`` below, after the
+    # bind and after the fleet restore, so a rail poll that landed in that
+    # window paid the whole cold build itself (2026-11-30: the first rail
+    # request after a restart spent 0.424 s in collect.rows while the
+    # restore only logged at +9 s; claunch-x8dqu). Bounded by
+    # DISK_MAX_BYTES per warmed key -- two files today.
+    app["shared_reads"].restore()
+
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     # aiohttp's own connection count, which the WebSocket registry cannot
