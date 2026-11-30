@@ -15139,7 +15139,11 @@ async def _sessions_list(request: web.Request) -> web.Response:
                 # cached; a list poll never starts a GitHub request.
                 if not kept:
                     started = prof.start()
-                    info["prs"] = session_prs.for_session(_session_cwd(s), info["name"])
+                    info["prs"] = session_prs.for_session(
+                        _session_cwd(s), info["name"],
+                        # An archived row's record hardly changes: trust the
+                        # verified copy for a minute (claunch-yv8xm).
+                        ttl=60.0 if archived else 0.0)
                     prof.add("prs.archived" if archived else "prs", prof.stop(started))
                 # The card's commit chips: the newest stamped commits, whether
                 # master or a remote has each, and which recorded PR carries it.

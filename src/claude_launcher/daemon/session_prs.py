@@ -6,6 +6,7 @@ import copy
 import json
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
@@ -83,6 +84,9 @@ def record(name: str, result: dict, request: dict) -> None:
         return
     path = paths.session_dir(name) / "prs.json"
     with _lock:
+        # A TTL read must not hide the row just written (claunch-yv8xm).
+        for k in [k for k in _cache if k[2] == name]:
+            _cache.pop(k, None)
         old = _read(path)
         rows = old if isinstance(old, list) else []
         rows = [r for r in rows if isinstance(r, dict) and r.get("url") != row["url"]]
@@ -111,13 +115,24 @@ def sources(cwd: str, name: str, st: RunStore | None = None) -> list:
     return [path, pr_stamps.path()] + ([st.state_path, st.checkpoint_path] if st else [])
 
 
-def for_session(cwd: str, name: str) -> list[dict]:
+def for_session(cwd: str, name: str, ttl: float = 0.0) -> list[dict]:
     """Merge the wizard record and this session's own v2 PR collection.
 
     The signature includes the authoritative checkpoint, not just state.json
     (which is only a projection). Cache only the small public rows.
+
+    ``ttl`` > 0 trusts a cached answer whose signature was verified less than
+    ``ttl`` seconds ago and returns it without a stat (claunch-yv8xm): an
+    archived row's record hardly changes, and the 4-5 stats cost 4.4 ms a row
+    in the session list. An empty cache, and ``ttl`` 0, take the verified path.
     """
     path = paths.session_dir(name) / "prs.json"
+    key = (str(path), cwd, name)
+    if ttl > 0:
+        with _lock:
+            hit = _cache.get(key)
+            if hit and time.monotonic() - hit[2] < ttl:
+                return copy.deepcopy(hit[1])
     st = RunStore(cwd, name) if cwd else None
     files = sources(cwd, name, st)
     stamps = []
@@ -127,10 +142,10 @@ def for_session(cwd: str, name: str) -> list[dict]:
             stamps.append((str(file), stat.st_mtime_ns, stat.st_size))
         except OSError:
             stamps.append((str(file), None, None))
-    key = (str(path), cwd, name)
     with _lock:
         hit = _cache.get(key)
         if hit and hit[0] == stamps:
+            _cache[key] = (hit[0], hit[1], time.monotonic())
             return copy.deepcopy(hit[1])
     saved = _read(path)
     candidates = saved if isinstance(saved, list) else []
@@ -169,5 +184,5 @@ def for_session(cwd: str, name: str) -> list[dict]:
         # Bound the cache when sessions are removed from the daemon.
         if len(_cache) >= 1024:
             _cache.clear()
-        _cache[key] = (stamps, rows)
+        _cache[key] = (stamps, rows, time.monotonic())
     return copy.deepcopy(rows)
