@@ -4667,6 +4667,30 @@ def _batch_halt(before: Dict[str, set], payload: Dict[str, Any]) -> Optional[str
     return None
 
 
+def _unissued_task(payload: Dict[str, Any], ref: Optional[str], shown: set, *,
+                   cwd: Optional[str], scope: Optional[str]) -> Optional[str]:
+    """The label of the open task a later batch step names when the driver
+    was never given that task's brief, else ``None`` (claunch-1uvx5.3
+    review). Issued means: the instance was open before this call (the
+    driver's earlier replies carried it), or the journal has a ``reported``
+    entry for the same node id from an earlier visit -- a visit is reported
+    only by a driver that had its task. A ref that names no single open task
+    is left to :func:`report` to refuse."""
+    hits = [t for t in payload.get("tasks") or () if isinstance(t, dict)
+            and ref in (t.get("instance"), t.get("node"), t.get("label"))]
+    if len(hits) != 1:
+        return None
+    task = hits[0]
+    if str(task.get("instance")) in shown:
+        return None
+    node_id = task.get("node")
+    if any(e.get("event") == "reported" and e.get("node") == node_id
+           and e.get("instance") != task.get("instance")
+           for e in journal(cwd=cwd, scope=scope)):
+        return None
+    return str(task.get("label") or node_id)
+
+
 def report_steps(steps: List[Dict[str, Any]], *, cwd: Optional[str] = None,
                  scope: Optional[str] = None, now: Optional[float] = None,
                  verify_runner: Optional[VerifyRunner] = None) -> Dict[str, Any]:
@@ -4681,16 +4705,29 @@ def report_steps(steps: List[Dict[str, Any]], *, cwd: Optional[str] = None,
     the one open, the outcome or value does not fit, the choice is not the
     driver's) and after any step that left the run waiting: a verify, a held
     pick, an ask, a wait, a person's choice, the run's end
-    (:func:`_batch_halt`). A refusal of the first step raises as the single
+    (:func:`_batch_halt`). A later step that reports a task the driver was
+    never given (:func:`_unissued_task`: on its first visit, opened by an
+    earlier step of this call) is not applied: the batch stops before it and
+    the reply carries that task's brief. A refusal of the first step raises as the single
     call would, with nothing applied. Otherwise the reply is the status after
     the last applied step with ``batch``: how many applied, which, and where
     and why it stopped."""
     applied: List[Dict[str, Any]] = []
     stopped: Optional[Dict[str, Any]] = None
-    before = _open_marks(status(cwd=cwd, scope=scope, now=now, tick=False))
+    first = status(cwd=cwd, scope=scope, now=now, tick=False)
+    before = _open_marks(first)
+    shown = {str(t.get("instance")) for t in first.get("tasks") or () if isinstance(t, dict)}
     payload: Optional[Dict[str, Any]] = None
     total = len(steps)
     for i, step in enumerate(steps):
+        if applied and step["kind"] == "report" and payload is not None:
+            fresh = _unissued_task(payload, step["node"], shown, cwd=cwd, scope=scope)
+            if fresh:
+                stopped = {"step": i + 1, "node": step["node"], "why": (
+                    f"task {fresh} is opened now, on its first visit: its instructions "
+                    f"(prompt, done_when, returns) are in this reply's tasks. Do it and "
+                    f"report it in a new call")}
+                break
         try:
             if step["kind"] == "report":
                 out = report(step["node"], step["outcome"], step["value"], step["text"],

@@ -537,7 +537,9 @@ unchanged; these are the parts that differ.
    option, reason}`; name later nodes by label). Each step is checked and
    journaled as its own call; the batch stops at the first refused step and
    after a verify, ask, wait or person's choice opens, and `batch` in the
-   reply says how many applied and why it stopped. Do not batch a step
+   reply says how many applied and why it stopped. A later report applies
+   only to a task you were given before (an earlier visit); a task on its
+   first visit stops the batch and comes in the reply. Do not batch a step
    whose task you have not done yet, or a pick that needs the reply first.
 
 ## Rules

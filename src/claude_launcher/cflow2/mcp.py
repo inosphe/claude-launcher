@@ -180,7 +180,9 @@ TOOLS = [
             "call: 'select' picks the choice this report opens, 'steps' adds more "
             "reports/picks in order. Each is checked and journaled as its own call; "
             "the batch stops at the first refused step and after any step that "
-            "opens a verify, ask, wait or a person's choice. 'batch' in the reply "
+            "opens a verify, ask, wait or a person's choice, and before a later "
+            "report of a task on its first visit (its brief comes in the reply). "
+            "'batch' in the reply "
             "says how many applied and where it stopped."
         ),
         "inputSchema": {

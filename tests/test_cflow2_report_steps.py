@@ -27,14 +27,15 @@ body:
     - id: pick1
       choose:
         options:
-          go: {then: b}
+          go: {then: []}
           stop: {then: end}
     - id: pick2
       choose:
         require_reason: true
         options:
-          on: {then: c}
+          on: {then: b}
           off: {then: end}
+    - c
 """
 
 
@@ -69,8 +70,7 @@ def _labels(st, key="tasks"):
 STEPS = [
     {"node": "a", "value": {"n": 1}, "text": "did a",
      "select": {"node": "pick1", "option": "go", "reason": "a passed"}},
-    {"node": "b", "text": "did b"},
-    {"node": "pick2", "option": "on", "reason": "b passed"},
+    {"node": "pick2", "option": "on", "reason": "a passed twice"},
 ]
 
 
@@ -78,20 +78,18 @@ def test_steps_apply_in_order_with_the_journal_of_separate_calls(tmp_path):
     one = _start(tmp_path / "one", CHAIN)
     runtime.report("a", "ok", {"n": 1}, "did a", **one)
     runtime.select("pick1", "go", "a passed", **one)
-    runtime.report("b", "ok", None, "did b", **one)
-    sep = runtime.select("pick2", "on", "b passed", **one)
+    sep = runtime.select("pick2", "on", "a passed twice", **one)
 
     two = _start(tmp_path / "two", CHAIN)
     out = runtime.report_steps(runtime.batch_steps(STEPS), **two)
 
-    assert out["batch"] == {"applied": 4, "of": 4, "steps": [
+    assert out["batch"] == {"applied": 3, "of": 3, "steps": [
         {"step": 1, "node": "a", "outcome": "ok"},
         {"step": 2, "node": "pick1", "option": "go"},
-        {"step": 3, "node": "b", "outcome": "ok"},
-        {"step": 4, "node": "pick2", "option": "on"}]}
-    assert _labels(out) == _labels(sep) == ["c"]
+        {"step": 3, "node": "pick2", "option": "on"}]}
+    assert _labels(out) == _labels(sep) == ["b"]
     assert _shape(_journal(two)) == _shape(_journal(one))
-    assert [e["event"] for e in _journal(two)].count("reported") == 2
+    assert [e["event"] for e in _journal(two)].count("reported") == 1
 
 
 def test_a_refused_later_step_stops_the_batch_and_keeps_what_applied(tmp_path):
@@ -106,7 +104,7 @@ def test_a_refused_later_step_stops_the_batch_and_keeps_what_applied(tmp_path):
     assert batch["applied"] == 2 and batch["of"] == 4
     assert batch["stopped"]["step"] == 3 and batch["stopped"]["node"] == "c"
     assert "no active task 'c'" in batch["stopped"]["refused"]
-    assert _labels(out) == ["b"]
+    assert _labels(out) == [] and [c["label"] for c in out["choices"]] == ["pick2"]
     events = [e["event"] for e in _journal(kw)]
     assert events.count("reported") == 1 and "selected" not in events[-1:]
 
@@ -127,12 +125,11 @@ def test_a_refused_option_stops_at_that_pick(tmp_path):
     kw = _start(tmp_path, CHAIN)
     steps = runtime.batch_steps([
         {"node": "a", "value": {"n": 1}, "select": {"node": "pick1", "option": "go"}},
-        {"node": "b"},
         {"node": "pick2", "option": "on"},  # require_reason, none given
-        {"node": "c"},
+        {"node": "b"},
     ])
     out = runtime.report_steps(steps, **kw)
-    assert out["batch"]["applied"] == 3
+    assert out["batch"]["applied"] == 2
     assert "requires a reason" in out["batch"]["stopped"]["refused"]
     assert [c["label"] for c in out["choices"]] == ["pick2"]
 
@@ -211,11 +208,94 @@ def test_pre_existing_waits_do_not_stop_a_batch(tmp_path):
             settle: all
             branches:
               w: {wait: {seconds: 999}}
-              x: {seq: [a, b]}
+              x:
+                seq:
+                  - a
+                  - id: pick
+                    choose:
+                      options:
+                        go: {then: b}
     """)
     assert runtime.status(**kw)["waits"]
-    out = runtime.report_steps(runtime.batch_steps([{"node": "a"}, {"node": "b"}]), **kw)
+    out = runtime.report_steps(runtime.batch_steps(
+        [{"node": "a", "select": {"node": "pick", "option": "go"}}]), **kw)
     assert out["batch"]["applied"] == 2 and "stopped" not in out["batch"]
+
+
+def test_a_task_on_its_first_visit_stops_the_batch_with_its_brief(tmp_path):
+    """A later report step may not report a task the driver has never been
+    given: the step before opened it, so its prompt, done_when and returns
+    reach the driver only in this reply."""
+    kw = _start(tmp_path, """
+        nodes:
+          a: {prompt: A}
+          b: {prompt: "do B carefully", done_when: "B is done", returns: {ok: {n: int}}}
+        body: [a, b]
+    """)
+    out = runtime.report_steps(runtime.batch_steps(
+        [{"node": "a"}, {"node": "b", "value": {"n": 1}}]), **kw)
+    assert out["batch"]["applied"] == 1
+    assert out["batch"]["stopped"]["step"] == 2
+    assert "first visit" in out["batch"]["stopped"]["why"]
+    (task,) = out["tasks"]
+    assert task["label"] == "b" and task["prompt"].startswith("do B carefully")
+    assert task["done_when"] == "B is done" and task["returns"]
+    assert not [e for e in _journal(kw) if e["event"] == "reported" and e["node"] == "b"]
+
+
+REWORK = """
+nodes:
+  work: {prompt: W}
+  review: {prompt: R, returns: {ok: {again: bool}}}
+body:
+  loop:
+    while: "$data.r == null or $data.r.again"
+    max: 5
+    do: {seq: [work, review], bind: r}
+"""
+
+
+def test_a_revisited_task_in_a_rework_loop_is_applied(tmp_path):
+    kw = _start(tmp_path, REWORK)
+    out = runtime.report_steps(runtime.batch_steps(
+        [{"node": "work"}, {"node": "review", "value": {"again": True}}]), **kw)
+    assert out["batch"]["applied"] == 1  # review: first visit
+    assert _labels(out) == ["review"]
+    out = runtime.report_steps(runtime.batch_steps([
+        {"node": "review", "value": {"again": True}},
+        {"node": "work", "text": "reworked"},          # second visit: given before
+        {"node": "review", "value": {"again": False}},
+    ]), **kw)
+    assert out["batch"]["applied"] == 3 and "stopped" not in out["batch"]
+    assert out["status"] == "done"
+
+
+def test_a_batch_stops_at_a_mutex_held_elsewhere(tmp_path):
+    """A step that enters a mutex another run holds leaves the run waiting
+    on the resource: the batch stops there."""
+    holder = """
+        nodes:
+          hold: {prompt: H}
+        body:
+          - mutex: {name: batchkey, scope: machine, wait: 300, do: [hold]}
+    """
+    path = tmp_path / "proj"
+    path.mkdir()
+    for scope, src in (("h1", holder), ("w1", """
+        nodes:
+          a: {prompt: A}
+          b: {prompt: B}
+        body:
+          - a
+          - mutex: {name: batchkey, scope: machine, wait: 300, do: [b]}
+    """)):
+        chart = frontend.compile_text("cflow: 2\nname: " + scope + "\n" + textwrap.dedent(src))
+        runtime.start(chart, cwd=str(path), scope=scope, caps={}, driver=scope, now=T0)
+    kw = {"cwd": str(path), "scope": "w1", "now": T0}
+    out = runtime.report_steps(runtime.batch_steps([{"node": "a"}, {"node": "b"}]), **kw)
+    assert out["batch"]["applied"] == 1
+    assert "a wait" in out["batch"]["stopped"]["why"]
+    assert [w["kind"] for w in out["waits"]] == ["resource"]
 
 
 def test_malformed_steps_are_refused_whole(tmp_path):
