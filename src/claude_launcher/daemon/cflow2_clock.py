@@ -604,7 +604,24 @@ class Cflow2Clock:
             log.debug("cflow2 clock: could not write %s", CWDS_STORE, exc_info=True)
 
     def remember_cwd(self, cwd: str) -> bool:
-        """Scan ``cwd`` on the next pass (claunch-gwxi6).
+        """Scan ``cwd`` on the next pass (claunch-gwxi6): whether it was taken.
+
+        :meth:`take_cwd` holds the rule; this is the yes/no half of it."""
+        return self.take_cwd(cwd) is None
+
+    def take_cwd(self, cwd: str) -> Optional[str]:
+        """Scan ``cwd`` on the next pass; None when taken, else why not.
+
+        The reason is the answer, not a diagnostic: a start that announced a
+        directory the clock would not scan must not look like a success
+        (claunch-miiov -- the announcement was best effort and its refusal
+        silent, so the run simply never ticked).
+
+        A directory is taken when it holds at least one slot this daemon
+        drives (:meth:`owns`); up to :data:`MAX_EXTRA_CWDS` directories are
+        kept besides the sessions' own. Taking a directory already in the set
+        changes nothing, so repeated announces (a re-run, a restart) add no
+        entry.
 
         A v2 start usually runs in the session's own process (the MCP server
         or the CLI), so the daemon never sees it; when that start happened in
@@ -615,24 +632,25 @@ class Cflow2Clock:
         runtime announces the slot (``POST /api/cflow2/slot``); the clock
         keeps the directory while it holds a slot and drops it after.
 
-        What is accepted: a directory that holds at least one slot this
-        daemon drives (:meth:`owns` -- its scope names this daemon and its
-        driver is live, held or paused). A path announced for somebody else's
-        session is not scanned, so an announcement cannot add stat work for a
-        run this daemon would not tick. At most :data:`MAX_EXTRA_CWDS`
-        directories are kept besides the sessions' own. Returns whether the
-        directory was taken."""
+        A path announced for somebody else's session is not scanned, so an
+        announcement cannot add stat work for a run this daemon would not
+        tick."""
         try:
             path = _resolve(str(cwd or ""))
             scopes = cstore.list_scopes(path)
         except Exception:  # noqa: BLE001 - a bad path is not a slot
-            return False
-        if not path or not any(self.owns(scope) for scope in scopes):
-            return False
+            return f"{cwd!r} is not a directory this daemon can read"
+        if not path:
+            return f"{cwd!r} is not a directory this daemon can read"
+        if not any(self.owns(scope) for scope in scopes):
+            return (f"no slot in {path} is one this daemon drives: a slot counts when "
+                    f"it names this daemon and its driver session is live, held or "
+                    f"paused")
         if not self._add_extra_cwd(path):
-            return False
+            return (f"the scan set is full: {MAX_EXTRA_CWDS} outer directories are "
+                    f"already remembered")
         self._wake_up()
-        return True
+        return None
 
     def _seed_extra_cwds(self) -> None:
         """Take up the outer directories the previous daemon wrote down

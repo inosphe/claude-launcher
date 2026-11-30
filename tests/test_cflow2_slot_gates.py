@@ -277,6 +277,52 @@ def test_the_outer_directory_bound_is_enforced(tmp_path, reg):
     assert clock._add_extra_cwd(str(extra)) is False
 
 
+def test_a_refused_directory_is_refused_with_its_reason(tmp_path, reg):
+    """A start that announced a directory the clock will not scan has to be
+    able to say why: the answer is the reason, not a false (claunch-miiov)."""
+    a = tmp_path / "a"
+    a.mkdir()
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    clock = _clock(FakeManager(FakeSession("s1", str(a))))
+    _start(empty, scope="s9@other")      # a slot, but not one this daemon drives
+
+    why = clock.take_cwd(str(empty))
+    assert why and "no slot" in why
+    assert clock.remember_cwd(str(empty)) is False
+
+    busy = tmp_path / "busy"
+    busy.mkdir()
+    _start(busy)
+    for i in range(cflow2_clock.MAX_EXTRA_CWDS):
+        d = tmp_path / f"filled{i}"
+        slot = d / ".cflow2" / "runs" / "s1@main"
+        slot.mkdir(parents=True)
+        (slot / "state.json").write_text("{}", encoding="utf-8")
+        assert clock.take_cwd(str(d)) is None, i
+
+    why = clock.take_cwd(str(busy))
+    assert why and "scan set is full" in why
+
+
+def test_taking_the_same_directory_twice_adds_one_entry(tmp_path, reg):
+    """A start announces once per run, and a re-run announces again; the set
+    is a set, so the second answer is the first one (claunch-miiov)."""
+    import json
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    _start(b)
+    clock = _clock(FakeManager(FakeSession("s1", str(a))))
+
+    assert clock.take_cwd(str(b)) is None
+    assert clock.take_cwd(str(b)) is None
+    assert sorted(clock.extra_cwds) == [str(b)]
+    stored = json.loads(cflow2_clock._cwds_store().read_text(encoding="utf-8"))
+    assert stored["cwds"] == [str(b)]
+
+
 def test_a_vanished_slot_directory_closes_its_open_gates(tmp_path, reg):
     """A slot whose directory went away cannot be compared any more; its open
     rows close instead of standing in ``/api/gates`` forever."""
@@ -386,9 +432,9 @@ def test_the_slot_endpoint_asks_the_clock_to_scan_the_directory(tmp_path):
     seen = []
 
     class StubClock:
-        def remember_cwd(self, cwd):
+        def take_cwd(self, cwd):
             seen.append(cwd)
-            return True
+            return None
 
     app = web.Application()
     app["cflow2_clock"] = StubClock()

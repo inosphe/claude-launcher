@@ -173,6 +173,10 @@ class _Posts:
 
     def post(self, path, body):
         self.posts.append((path, body))
+        if path == "/api/cflow2/slot":
+            # The clock took the directory: what a start needs to hear to
+            # call itself as good as it looks (claunch-miiov).
+            return {"remembered": True, "why": ""}
         return {"raised": True}
 
 

@@ -449,8 +449,9 @@ def _cmd_start(args: argparse.Namespace) -> int:
                             mesh=mesh, catalog=_input_catalog(args.profile))
     # A start here is outside the daemon: tell it where this slot lives, so
     # its clock scans the directory and its gates reach the dashboard
-    # (claunch-gwxi6). Best effort.
-    runtime.announce_slot(os.getcwd(), args.scope)
+    # (claunch-gwxi6). What the daemon answers decides whether this start is
+    # as good as it looks (claunch-miiov).
+    announced = runtime.announce_slot(os.getcwd(), args.scope)
     _print_status(payload, args.json)
     if foreign is not None:
         # Asked for: the slot is another daemon's on purpose, so a refused
@@ -458,6 +459,15 @@ def _cmd_start(args: argparse.Namespace) -> int:
         print(f"warning: scope {args.scope!r} belongs to daemon {foreign!r}: "
               f"이 데몬은 이 런을 스캔하지 않는다. It moves only on the daemon that owns "
               f"the slot; drive it there.", file=sys.stderr)
+        return 0
+    if announced["state"] == runtime.ANNOUNCE_REFUSED:
+        print(f"error: the daemon will not scan this run's directory: {announced['why']}. "
+              f"The run was created, but nothing will tick it in this directory.", file=sys.stderr)
+        return 1
+    if announced["state"] == runtime.ANNOUNCE_NO_DAEMON:
+        print(f"warning: this run's directory was not announced to a daemon "
+              f"({announced['why']}). While no live session stands in this directory, the "
+              f"daemon will not scan the run.", file=sys.stderr)
     return 0
 
 
