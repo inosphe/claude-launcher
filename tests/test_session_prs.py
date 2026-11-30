@@ -132,3 +132,62 @@ def test_wizard_records_carry_a_stamp(home, tmp_path):
                        {"title": "t"})
     [row] = session_prs.for_session(str(tmp_path), "s1")
     assert isinstance(row.get("at"), str) and row["at"]
+
+
+def _seed_wizard_row(tmp_path):
+    session_prs.record("s1", {"ok": True, "pr": {"url": URL}, "branch": "b", "base": "master"},
+                       {"title": "t"})
+    return session_prs.paths.session_dir("s1") / "prs.json"
+
+
+def _stat_spy(monkeypatch):
+    from pathlib import Path
+    calls = []
+    real = Path.stat
+
+    def spy(self, *a, **kw):
+        calls.append(str(self))
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "stat", spy)
+    return calls
+
+
+def test_ttl_serves_the_cached_copy_without_a_stat(home, tmp_path, monkeypatch):
+    _seed_wizard_row(tmp_path)
+    first = session_prs.for_session(str(tmp_path), "s1")
+    calls = _stat_spy(monkeypatch)
+    rows = session_prs.for_session(str(tmp_path), "s1", ttl=60.0)
+    assert calls == [] and rows == first
+    rows[0]["title"] = "corrupted by caller"
+    assert session_prs.for_session(str(tmp_path), "s1", ttl=60.0) == first
+
+
+def test_after_the_ttl_a_changed_file_is_seen(home, tmp_path, monkeypatch):
+    path = _seed_wizard_row(tmp_path)
+    session_prs.for_session(str(tmp_path), "s1", ttl=60.0)
+    import json
+    path.write_text(json.dumps([{"url": URL, "title": "changed"}]), encoding="utf-8")
+    assert session_prs.for_session(str(tmp_path), "s1", ttl=60.0)[0]["title"] == "t"
+    clock = session_prs.time.monotonic() + 61
+    monkeypatch.setattr(session_prs.time, "monotonic", lambda: clock)
+    assert session_prs.for_session(str(tmp_path), "s1", ttl=60.0)[0]["title"] == "changed"
+
+
+def test_ttl_zero_verifies_every_call_and_an_empty_cache_reads(home, tmp_path, monkeypatch):
+    path = _seed_wizard_row(tmp_path)
+    session_prs._cache.clear()
+    assert session_prs.for_session(str(tmp_path), "s1", ttl=60.0)[0]["title"] == "t"
+    import json
+    path.write_text(json.dumps([{"url": URL, "title": "changed"}]), encoding="utf-8")
+    calls = _stat_spy(monkeypatch)
+    assert session_prs.for_session(str(tmp_path), "s1")[0]["title"] == "changed"
+    assert calls
+
+
+def test_recording_a_pr_drops_the_kept_copy(home, tmp_path):
+    _seed_wizard_row(tmp_path)
+    session_prs.for_session(str(tmp_path), "s1", ttl=60.0)
+    session_prs.record("s1", {"ok": True, "pr": {"url": URL + "8"}, "branch": "b", "base": "m"},
+                       {"title": "t2"})
+    assert len(session_prs.for_session(str(tmp_path), "s1", ttl=60.0)) == 2

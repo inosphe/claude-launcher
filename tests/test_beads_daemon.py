@@ -4974,3 +4974,74 @@ def test_the_fleet_view_does_not_wait_for_the_edges(tmp_path, monkeypatch):
     assert entry["deps"] == [{"from": "claunch-1", "to": "claunch-2",
                               "type": "parent-child"}]
     assert elapsed < 2.0, f"the fleet view waited {elapsed:.1f}s for edges"
+
+
+# --------------------------------------------------------------------------- #
+# the policy check's lock is not tied to one loop (claunch-zsw76)
+# --------------------------------------------------------------------------- #
+def test_the_policy_lock_can_be_taken_from_a_second_loop(tmp_path):
+    """The shared-reads builder runs its handler on a loop of its own. An
+    asyncio.Lock made on the daemon loop refuses to be taken there; a
+    threading.Lock does not (claunch-zsw76)."""
+    beads_dir = tmp_path / ".beads"
+    beads_dir.mkdir()
+    board = beads_mod.Board(lambda *a, **k: None)
+    calls = {"done": 0}
+
+    async def fake_locked(*args, **kwargs):
+        calls["done"] += 1
+
+    board._ensure_policy_locked = fake_locked
+    results: dict = {}
+
+    def other_loop():
+        async def go():
+            await board._ensure_policy(beads_dir, None, None)
+        try:
+            asyncio.run(go())
+        except BaseException as exc:  # noqa: BLE001 -- asserted below
+            results["error"] = exc
+
+    async def main():
+        await board._ensure_policy(beads_dir, None, None)   # first loop
+        thread = threading.Thread(target=other_loop)
+        thread.start()
+        await asyncio.to_thread(thread.join, 30.0)
+        assert not thread.is_alive()
+
+    asyncio.run(main())
+    assert results.get("error") is None, repr(results.get("error"))
+    assert calls["done"] == 2
+
+
+def test_a_current_policy_stamp_never_takes_the_lock(tmp_path):
+    """Two stats are cheaper than a lock and its writer thread; when the
+    stamp already matches, the locked path is not entered at all."""
+    beads_dir = tmp_path / ".beads"
+    beads_dir.mkdir()
+    board = beads_mod.Board(lambda *a, **k: None)
+    stamp = (True, 12345)
+    board._policy_seen[str(beads_dir)] = stamp
+    entered = {"n": 0}
+
+    async def fake_locked(*args, **kwargs):
+        entered["n"] += 1
+
+    board._ensure_policy_locked = fake_locked
+
+    async def run():
+        real = asyncio.to_thread
+
+        async def to_thread(fn, *a, **k):
+            if getattr(fn, "__name__", "") == "stamp":
+                return stamp
+            return await real(fn, *a, **k)
+
+        asyncio.to_thread = to_thread
+        try:
+            await board._ensure_policy(beads_dir, None, None)
+        finally:
+            asyncio.to_thread = real
+
+    asyncio.run(run())
+    assert entered["n"] == 0, "the fast path still took the lock"

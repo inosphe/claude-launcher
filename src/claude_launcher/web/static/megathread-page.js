@@ -1595,16 +1595,21 @@ globalThis.MegaThreadPage = (() => {
      - `/api/mesh?view=rail` — which mesh a session is in and the role it
        holds there. The rail's own `role` is empty on every live row
        (claunch-cn8v6 measured 0/26), so the roster is the only source;
-     - `/api/cflow2/rail` — the v2 run each session is driving, keyed by
-       session name.
+     - `/api/cflow2/rail?include=all` — the v2 run each session is driving,
+       keyed by session name. `include=all` because the records above are
+       every session, ended ones too, and the default answer leaves an ended
+       session with nothing open out (claunch-1e560). That answer comes a
+       page at a time: the first page is read here, the rest by
+       loadRunPages after it.
      The two joins are optional: a daemon that cannot answer one of them
      still lists every session, with that column empty. */
   async function loadSessions() {
     const [sessions, meshes, runs] = await Promise.all([
       apiGet("/api/sessions?view=rail&state=all").catch(() => ({ sessions: [] })),
       apiGet("/api/mesh?view=rail").catch(() => ({})),
-      apiGet("/api/cflow2/rail").catch(() => ({})),
+      apiGet("/api/cflow2/rail?include=all").catch(() => ({})),
     ]);
+    runPagesGen += 1;
     state.sessions = sessions.sessions || [];
     state.meshOf = {};
     state.meshNames = [];
@@ -1617,6 +1622,44 @@ globalThis.MegaThreadPage = (() => {
       }
     }
     state.cflowOf = runs.rows || {};
+    return runs.next_cursor || null;
+  }
+
+  /* The rail's further pages (claunch-1e560). The picker has no paging of
+     its own (its filter matches text the run column contributes to), so the
+     pages are read one after another in the background, RAIL_PAGE_GAP_MS
+     apart, and each one repaints the rows it fills in. A newer open, or the
+     reader leaving the page, ends the walk; a failed page (a cursor whose
+     session was removed meanwhile) ends it too, and those rows keep an empty
+     run column. */
+  const RAIL_PAGE_GAP_MS = 300;
+  let runPagesGen = 0;
+  async function loadRunPages(cursor) {
+    const gen = runPagesGen;
+    while (cursor) {
+      await new Promise((resolve) => setTimeout(resolve, RAIL_PAGE_GAP_MS));
+      if (gen !== runPagesGen || !timer) return;
+      let page;
+      try {
+        page = await apiGet(
+          `/api/cflow2/rail?include=all&cursor=${encodeURIComponent(cursor)}`);
+      } catch {
+        return;
+      }
+      if (gen !== runPagesGen || !timer) return;
+      Object.assign(state.cflowOf, page.rows || {});
+      cursor = page.next_cursor || null;
+      paintFleet();
+    }
+  }
+
+  function paintFleet() {
+    if (createParts) {
+      paintFilters(createParts);
+      paintRows(createParts);
+      paintCounters(createParts);
+    }
+    if (!typing()) render();
   }
 
   async function open(id) {
@@ -1641,15 +1684,11 @@ globalThis.MegaThreadPage = (() => {
     // A panel the reader is typing in is not rebuilt: its list, counters and
     // select options are repainted in place.
     fleetLoad = loadSessions();
-    fleetLoad.then(() => {
+    fleetLoad.then((cursor) => {
       fleetLoad = null;
       if (!timer) return;  // the reader left the page meanwhile
-      if (createParts) {
-        paintFilters(createParts);
-        paintRows(createParts);
-        paintCounters(createParts);
-      }
-      if (!typing()) render();
+      paintFleet();
+      loadRunPages(cursor);
     });
   }
 

@@ -52,10 +52,17 @@ A blank title opens the thread under the session's next default name
 (``Thread #N``); without ``text`` the thread starts empty and nothing is
 typed into the session until the first message.
 
-Who is calling follows sim_api: a body naming ``session`` is that session
-(the thread_* MCP tools send ``$CLAUNCH_SESSION``), a body without one is
-the user (the dashboard), who names the session a new thread belongs to with
-``to``. A read with ``reader=<session>`` moves that session's read position
+Who is calling follows sim_api: the ``X-Claunch-Actor`` header is the
+canonical declaration, then ``X-Claunch-Session`` (what a session's MCP
+transport sends, and what an agent's direct-HTTP fallback sends when it has
+lost MCP), then a body naming ``session`` (the thread_* MCP tools send
+``$CLAUNCH_SESSION``). A body without any of them is the user (the
+dashboard), who names the session a new thread belongs to with ``to``. A
+bearer MESSAGE that declares nothing is refused with 400 rather than
+recorded as the person (claunch-lgpaw): that is how an agent's header-less
+fallback used to be stored as ``author=user``. The other write routes keep
+the person's fallback -- the person's own shell sends no declaration by
+design. A read with ``reader=<session>`` moves that session's read position
 when it owns the thread.
 
 A message the user writes is typed into the owning session as a
@@ -1150,14 +1157,28 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return {}
         return body if isinstance(body, dict) else {}
 
-    def actor_of(request, body: dict) -> str:
+    def actor_of(request, body: dict, *, require_declaration: bool = False) -> str:
         """The actor as the string the store records (``actors.name_of``).
 
         The judgement itself is ``actors.for_request``: the declared header,
-        then a ``session`` in the body read as that agent, then the person
-        (claunch-ra1vt). A request that names nothing used to be the user by
-        default; now only the absence in both places is."""
-        return actors.name_of(actors.for_request(request, body))
+        then ``X-Claunch-Session``, then a ``session`` in the body read as
+        that agent, then the person (claunch-ra1vt, claunch-lgpaw).
+
+        ``require_declaration`` belongs to the routes that record a person's
+        prose (``h_post``: a message's author, claunch-lgpaw). There a bearer
+        request that names nothing is refused instead of being stored as the
+        person's writing -- an agent whose client dropped its headers used to
+        land there. The other routes keep the person's own shell working: its
+        client sends no actor at all by design (``actors.env_header`` returns
+        ``None`` outside a session), so ``claunch thread mute`` from the
+        person's shell must still be judged the person."""
+        try:
+            actor = actors.for_request(
+                request, body, require_declaration=require_declaration)
+        except actors.UndeclaredActor as exc:
+            raise web.HTTPBadRequest(
+                text=json.dumps({"error": str(exc)}), content_type="application/json")
+        return actors.name_of(actor)
 
     def attach_reply_to(messages: list) -> None:
         """Give each reply the message it answers (claunch-vkkmp): the block
@@ -1325,6 +1346,10 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             rows = threads.open_gate_asks(session=session)
         except Exception:  # noqa: BLE001 - a read that cannot prove a gate closed keeps it
             return set()
+        return settled_of(rows)
+
+    def settled_of(rows) -> set:
+        """The ids among ``rows`` (open gate asks) whose run no longer waits."""
         states = thread_gates.states_of([r["gate"] for r in rows])
         return {r["id"] for r, waited in zip(rows, thread_gates.still_waited(states)) if not waited}
 
@@ -1385,36 +1410,57 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         return web.json_response(res, headers=headers)
 
     @shared_reads.shared("threads-rail")
-    async def h_rail(_request):
+    async def h_rail(request):
         """The dashboard's thread rail: every session's reply cards and the
         asks a nudge went out for (claunch-628aj).
 
         Built from the whole thread store -- 1.4 MB on the daemon that
         measured it, 114-213 ms in-process and a 0.86 s median over HTTP
-        because every dashboard polls it. It depends on its own path and the
-        store, and on nothing about the caller, so it is served through
-        :mod:`daemon.shared_reads`: a write under ``/api/threads`` or a nudge
-        tick drops it, and anything else is bounded by its ``max_age`` -- the
-        1.5 s ceiling in :data:`shared_reads.PER_NAME_MAX_AGE`, which covers
-        the writers that reach the thread store without a request under that
-        prefix (a fleet human-step card, an operator conversation, a fleet
-        proposal's background post)."""
-        res, err = await call(threads.rail)
+        because every dashboard polls it. It depends on its own path, its
+        query and the store, and on nothing about the caller, so it is served
+        through :mod:`daemon.shared_reads`: a write under ``/api/threads`` or a
+        nudge tick drops it, and anything else is bounded by its ``max_age`` --
+        the 1.5 s ceiling in :data:`shared_reads.PER_NAME_MAX_AGE`, which
+        covers the writers that reach the thread store without a request under
+        that prefix (a fleet human-step card, an operator conversation, a fleet
+        proposal's background post).
+
+        ``?since=`` (claunch-ke84b) is the ``stamp`` of the answer the caller
+        holds, and the answer is then only what moved since (`threads.rail`
+        says which): the rows of the changed sessions with ``"partial": true``,
+        or ``{"unchanged": true, "stamp"}`` when nothing did. Every answer
+        carries ``stamp``, so the caller can send it back next poll. The
+        query is part of the cache key, so a since-answer is cached beside the
+        whole one instead of replacing it.
+
+        ``nudges`` rides the answer whole -- it is small, it says what the
+        dashboard draws a nudge card from, and it can move without moving the
+        watermark (the nudge clock stamps an ask's own row) -- so an
+        ``unchanged`` answer still carries it and the caller applies it to the
+        rows it holds."""
+        since = (request.query.get("since") or "").strip('"') or None
+        res, err = await call(threads.rail, since=since)
         if err:
             return err
+        rows = res.get("sessions")
         # The asks a nudge has gone out for, per session (claunch-8aw16.2):
         # the dashboard draws the nudge card from these, beside the reply
         # cards it already draws. Only sessions the rail already lists take
-        # them -- an ask is an agent message, so its session is in `res`.
+        # them -- an ask is an agent message, so its session is in `rows`;
+        # a partial answer carries them top-level for the rows it does not.
         # A failed read says so (`nudges_error`) instead of answering with no
         # nudges: the dashboard takes a card down for an ask missing from the
         # answer, and a read error is not the ask having settled.
         nudges, nerr = await call(threads.rail_nudges)
+        if not nerr and rows is not None:
+            for session, items in (nudges or {}).items():
+                if session in rows:
+                    rows[session]["nudges"] = items
+        out = dict(res)
+        out["nudges_error"] = bool(nerr)
         if not nerr:
-            for session, rows in (nudges or {}).items():
-                if session in res:
-                    res[session]["nudges"] = rows
-        return web.json_response({"sessions": res, "nudges_error": bool(nerr)})
+            out["nudges"] = nudges or {}
+        return web.json_response(out)
 
     async def h_history(request):
         q = request.query
@@ -1428,12 +1474,47 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                               messages=q.get("messages") or thread_store.HISTORY_PREVIEW)
         return err or web.json_response(res)
 
+    def index_answer(session=None, status=None, since=None) -> dict:
+        """The threads page's list, its unchanged poll answered before any run
+        is read (claunch-6vnkx).
+
+        The poll used to judge every open gate ask against its run first
+        (3.4-6.0 s cold) and only then let ``threads.index`` compare ``since``
+        with the store's stamp. That stamp aggregates the threads table, and a
+        gate settles in the run without a thread write, so it cannot be the
+        whole cursor either: the answer's ``stamp`` is the store's stamp, the
+        open gate asks' ids and :func:`thread_gates.signature_of` their gates,
+        all measured before anything they cover is read, so a change racing
+        this answer moves the next poll's value.
+
+        An equal stamp is answered "unchanged" only while every run slot would
+        come from the run-state cache (``reused``): a slot the cache would read
+        again -- aged past ``RUN_STATE_MAX_AGE``, dropped, or a read that
+        failed -- is read, and the answer goes out whole, as before. The stamp
+        does not move for that read, so a run that answers as it did costs
+        the client nothing more than that one whole answer."""
+        if status not in (None, "", "open", "closed"):
+            raise thread_store.ThreadError("status is open or closed")
+        stored = threads.stamp()
+        try:
+            rows = threads.open_gate_asks(session=session)
+        except Exception:  # noqa: BLE001 - a read that cannot prove a gate closed keeps it
+            rows = None
+        mark, reused = (None, False) if rows is None else \
+            thread_gates.signature_of([r["gate"] for r in rows])
+        ids = ",".join(str(r["id"]) for r in rows or ())
+        stamp = hashlib.blake2b(f"{stored}|{ids}|{mark}".encode(), digest_size=8).hexdigest()
+        if mark is not None and reused and since and str(since) == stamp:
+            return {"unchanged": True, "stamp": stamp}
+        settled = settled_of(rows) if rows else set()
+        res = threads.index(session=session, status=status, exclude_asks=settled)
+        res["stamp"] = stamp
+        return res
+
     async def h_index(request):
         q = request.query
-        settled = await asyncio.to_thread(settled_gate_asks, q.get("session") or None)
-        res, err = await call(threads.index, session=q.get("session") or None,
-                              status=q.get("status") or None, since=q.get("since") or None,
-                              exclude_asks=settled)
+        res, err = await call(index_answer, session=q.get("session") or None,
+                              status=q.get("status") or None, since=q.get("since") or None)
         return err or web.json_response(res)
 
     def fork_blocked(name: str) -> str:
@@ -1904,7 +1985,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             leg = now
 
         body = await body_of(request)
-        actor = actor_of(request, body)
+        actor = actor_of(request, body, require_declaration=True)
         pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, actor, request.match_info["id"])
         mark("pointer")
         if pointer:
@@ -1947,8 +2028,16 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         mark("deliver")
         answer = web.json_response(res)
         mark("encode")
-        log.info("threads.post timing thread=%s actor=%s total=%.3fs %s",
-                 request.match_info["id"], actor, time.monotonic() - began,
+        # Which declaration the request brought, and how it authenticated, so
+        # a wrong author can be traced to a sending path afterwards
+        # (claunch-lgpaw). The message body is not logged.
+        headers = request.headers
+        log.info("threads.post timing thread=%s actor=%s actor_header=%s session_header=%s auth=%s total=%.3fs %s",
+                 request.match_info["id"], actor,
+                 "yes" if headers.get(actors.HEADER) else "no",
+                 "yes" if headers.get(actors.SESSION_HEADER) else "no",
+                 request.get(actors.AUTH_VIA_KEY) or "none",
+                 time.monotonic() - began,
                  " ".join(f"{name}={seconds:.3f}" for name, seconds in marks))
         return answer
 

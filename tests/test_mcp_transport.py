@@ -46,9 +46,32 @@ def test_the_http_branch_names_the_daemon_route_and_the_session_headers():
     assert entry["url"] == "${CLAUNCH_MCP_URL:-http://127.0.0.1:8378/mcp}"
     assert entry["headers"] == {
         "X-Claunch-Session": "${CLAUNCH_SESSION:-}",
+        # The direct-HTTP fallback copies this entry's headers: without the
+        # actor declaration a post was recorded as the person (claunch-lgpaw).
+        "X-Claunch-Actor": "agent:${CLAUNCH_SESSION:-}",
         "Authorization": "Bearer ${CLAUNCH_MCP_TOKEN:-}",
     }
     assert "command" not in entry
+
+
+def test_the_actor_template_is_dropped_by_the_judgement_when_the_session_is_unset():
+    """``agent:`` from an unset session is not a declaration (claunch-lgpaw):
+    it would fold to ``user`` through ``name_of``, so the judgement skips it
+    and the next axis answers."""
+    from claude_launcher.daemon import actors
+
+    entry = install.mcp_server_def(install.HTTP)
+    template = entry["headers"]["X-Claunch-Actor"]
+    unset = template.replace("${CLAUNCH_SESSION:-}", "")
+
+    class _Req:
+        headers = {"X-Claunch-Actor": unset, "X-Claunch-Session": "s9"}
+
+        def get(self, key, default=None):
+            return default
+
+    assert actors.parse_header(unset) == {"kind": "agent"}   # parses, nameless
+    assert actors.for_request(_Req()) == {"kind": "agent", "name": "s9"}
 
 
 def test_an_unknown_transport_is_refused():

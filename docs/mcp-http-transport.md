@@ -20,6 +20,7 @@ claunch-2tt2r.2. Claude Code 세션은 claunch MCP 서버에 두 방식으로 �
   "url": "${CLAUNCH_MCP_URL:-http://127.0.0.1:8378/mcp}",
   "headers": {
     "X-Claunch-Session": "${CLAUNCH_SESSION:-}",
+    "X-Claunch-Actor": "agent:${CLAUNCH_SESSION:-}",
     "Authorization": "Bearer ${CLAUNCH_MCP_TOKEN:-}"
   }
 }
@@ -35,6 +36,12 @@ Claude Code는 `url`과 `headers`의 `${VAR}`를 자기 환경변수로 펼친�
 
 `:-` 뒤의 기본값은 변수가 없을 때 Claude Code가 항목을 거절하지 않게 하려는 값이다.
 데몬 밖에서 띄운 claude는 토큰이 없으므로 403을 받는다.
+
+`X-Claunch-Actor`는 이 항목을 그대로 베껴 데몬의 `/api/...`를 직접 부를 때(에이전트가
+MCP 연결을 잃었을 때의 폴백) 발신자가 세션으로 기록되게 하려는 선언이다. 세션
+변수가 비면 값이 `agent:`(이름 없음)가 되는데, `daemon/actors.for_request`는 이름 없는
+`agent`/`cflow` 선언을 선언으로 읽지 않고 다음 축(`X-Claunch-Session`, 본문
+`session`)으로 내려간다 — 그 값이 조용히 `user`로 접히지 않는다(claunch-lgpaw).
 
 ## `/mcp`가 답하는 규칙
 

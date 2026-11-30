@@ -262,7 +262,14 @@ def test_rail_reads_an_ended_session_only_while_it_holds_a_gate(proj, monkeypatc
         cflow2_web._RAIL.clear()
         return out
 
+    # Every row, as the poll answered before claunch-1e560; the poll's own
+    # answer (no ``include``) leaves the ended sessions with nothing open out.
     async def poll(app, client):
+        read.clear()
+        resp = await client.get("/api/cflow2/rail?include=all", headers=AUTH)
+        return sorted(read), await resp.json()
+
+    async def poll_default(app, client):
         read.clear()
         resp = await client.get("/api/cflow2/rail", headers=AUTH)
         return sorted(read), await resp.json()
@@ -277,10 +284,11 @@ def test_rail_reads_an_ended_session_only_while_it_holds_a_gate(proj, monkeypatc
     async def bad(app, client):
         return (await client.get("/api/gates?state=nope", headers=AUTH)).status
 
-    (filled, (read1, first), (read2, second), _, (read3, third), (read4, fourth),
-     (status, body), bad_status) = _serve(
+    (filled, (read1, first), (read2, second), (read_d1, default1), _, (read3, third),
+     (read4, fourth), (read_d2, default2), (status, body), bad_status) = _serve(
         sessions, monkeypatch,
-        [backfill, poll, poll, answer_killed, poll, poll, gates, bad])
+        [backfill, poll, poll, poll_default, answer_killed, poll, poll, poll_default,
+         gates, bad])
     assert filled["open"] == 2
     # First poll: the settled and the archived session are read once.
     assert read1 == ["done", "filed", "killed", "live"]
@@ -296,12 +304,17 @@ def test_rail_reads_an_ended_session_only_while_it_holds_a_gate(proj, monkeypatc
     assert isinstance(killed["answers"][0]["gate_id"], int)
     # Second poll: the settled session comes from the cache, unread.
     assert read2 == ["killed", "live"] and {"done", "filed"} <= set(second["rows"])
+    # The poll's own answer: the killed session still holds its gate and
+    # stays; the settled and the archived one are left out (claunch-1e560).
+    assert read_d1 == ["killed", "live"] and set(default1["rows"]) == {"live", "killed"}
 
     # Answered (from the CLI, say): the poll still reads the killed session,
     # finds the gate gone and closes it; the poll after that no longer reads it.
     assert read3 == ["killed", "live"]
     assert third["rows"]["killed"]["answers"] == []
     assert read4 == ["live"] and set(fourth["rows"]) == {"live", "killed", "done", "filed"}
+    # Its gate closed, the killed session leaves the poll's answer too.
+    assert read_d2 == ["live"] and set(default2["rows"]) == {"live"}
 
     assert status == 200 and bad_status == 400
     by = {g["session"]: g for g in body["gates"]}

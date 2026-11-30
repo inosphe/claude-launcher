@@ -42,6 +42,24 @@ def _history(tmp_path) -> list:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
+async def _landed_history(tmp_path, w: WindowManager) -> list:
+    """The log once the manager's rewrite has landed.
+
+    A record made under a running loop may schedule the whole-log rewrite on
+    the background pool (claunch-4tpku); a fresh manager always does on its
+    first record, since it has never pruned. The row is in memory at once but
+    reaches the file only when that rewrite lands, so reading the file right
+    after the record finds it empty (claunch-9f98d). One yield lets the
+    scheduled task take its snapshot; then this waits out the write.
+    """
+    await asyncio.sleep(0)
+    deadline = time.monotonic() + 10
+    while w._history_rewriting and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert not w._history_rewriting, "the history rewrite did not land in 10 s"
+    return _history(tmp_path)
+
+
 #: A root that starts one child (its runner) and waits; it prints the child.
 ROOT = (
     "import subprocess, sys\n"
@@ -177,7 +195,7 @@ def test_a_handed_grant_outlives_its_root_and_ends_with_its_runner(tmp_path):
             w._reap()
             assert [h["grant_id"] for h in w.status()["holders"]] == [gid]
             assert w.release(gid, owner_pid=runner, protect_live=True)
-            row = _history(tmp_path)[-1]
+            row = (await _landed_history(tmp_path, w))[-1]
             assert row["grant_id"] == gid
             assert row["end"] == "human_defer"
             assert row["handed_off"]["from"] == root.pid
@@ -333,7 +351,7 @@ def test_a_deferred_waiter_keeps_its_place_and_its_runner_takes_it(tmp_path):
             assert window_mod.bound_exit_reason(holder) is None
             assert not later.done(), "the later waiter is still behind it"
             w.release(rid, owner_pid=runner)
-            row = [r for r in _history(tmp_path) if r["grant_id"] == rid][-1]
+            row = [r for r in await _landed_history(tmp_path, w) if r["grant_id"] == rid][-1]
             assert row["end"] == "human_defer"
             assert row["handed_off"]["from"] == root.pid
             await asyncio.wait_for(later, 5)
@@ -405,7 +423,7 @@ def test_a_deferred_place_nobody_takes_lapses(tmp_path):
             w._reap()
             assert w._queued(rid) is None
             # The verdict reached nobody but the history (verdict_end).
-            assert [r for r in _history(tmp_path) if r["grant_id"] == rid][-1]["end"] \
+            assert [r for r in await _landed_history(tmp_path, w) if r["grant_id"] == rid][-1]["end"] \
                 == "human_defer_forced"
         finally:
             _end(root, runner)

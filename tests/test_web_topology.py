@@ -716,6 +716,7 @@ CHECKS = [
         "sesshead_static_check.js",
         "sessionresources_check.js",
         "railtalk_check.js",
+        "railsince_check.js",
         "shellnews_check.js",
         "rolepanel_check.js",
         "sessionmodal_check.js",

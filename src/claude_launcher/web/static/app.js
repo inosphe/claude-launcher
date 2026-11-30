@@ -9344,15 +9344,87 @@ function syncSessionResourceButtons() {
    browser and per session; a session never seen here starts caught up. */
 let threadsRailCache = {};
 let threadsRailSig = null;
+// The stamp the daemon put on the answer `threadsRailCache` was built from
+// (claunch-ke84b). It rides the next poll as `?since=`, so a poll that finds
+// nothing changed costs an `unchanged` answer instead of the whole rail.
+// Null means no copy: the next poll asks for a whole answer.
+let threadsRailStamp = null;
+// The copy also lives in localStorage, so a browser refresh continues from
+// the same stamp instead of reading 1.4 MB again. Read on the first poll.
+let threadsRailRestored = false;
 // The last poll's nudge read failed (claunch-7fad0). Such an answer carries no
 // `nudges` at all, so its rows are not the settled shape the signature exists
 // for; while this is set the next poll goes through the sync even when its rows
 // are identical, so an ask that settled in between still has its card taken
 // down.
 let threadsRailNudgeStale = false;
+// A save is a JSON.stringify of the whole rail, so it is debounced: at most
+// one every RAIL_SAVE_MS. True once storage refused (private mode, quota) --
+// the copy then lives in memory only, and no further write is tried.
+let threadsRailSaveTimer = null;
+let threadsRailSaveBroken = false;
+const RAIL_SAVE_MS = 2000;
+// When the copy was last answered whole. Every RAIL_WHOLE_MS the poll drops
+// its stamp and takes a whole answer: a watermark cannot name a row that a
+// delete and an open hid from it, and this is what keeps such drift bounded.
+let threadsRailWholeAt = 0;
+const RAIL_WHOLE_MS = 5 * 60 * 1000;
 // Functions, not constants: BASE is read when they are used.
 const threadsSeenKey = () => `claunch_threadsseen:${BASE}`;
 const threadsReadKey = () => `claunch_threadread:${BASE}`;
+const threadsRailCacheKey = () => `claunch_threadsrail:${BASE}`;
+
+
+/* The rail copy this browser keeps across reloads (claunch-ke84b). The rows
+   and the stamp they were built from are written together and read together,
+   so a restore can never pair rows with a stamp they do not belong to. A
+   private window or a full quota throws on the write: the copy is then this
+   page's alone and the next poll is whole, which is what it did before. */
+function restoreThreadsRailCache() {
+  if (threadsRailRestored) return;
+  threadsRailRestored = true;
+  try {
+    const doc = JSON.parse(localStorage.getItem(threadsRailCacheKey()) || "null");
+    if (!doc || typeof doc.stamp !== "string") return;
+    if (!doc.rows || typeof doc.rows !== "object" || Array.isArray(doc.rows)) return;
+    threadsRailCache = doc.rows;
+    threadsRailStamp = doc.stamp;
+    // A restored copy counts as freshly whole: the point of keeping it is
+    // that the first poll after a reload is incremental.
+    threadsRailWholeAt = Date.now();
+  } catch { /* private mode, or a copy written by another shape */ }
+}
+
+function saveThreadsRailCache() {
+  if (threadsRailSaveBroken || !threadsRailStamp) return;
+  try {
+    localStorage.setItem(threadsRailCacheKey(),
+                         JSON.stringify({ stamp: threadsRailStamp, rows: threadsRailCache }));
+  } catch { threadsRailSaveBroken = true; }
+}
+
+function scheduleThreadsRailSave() {
+  if (threadsRailSaveBroken || !threadsRailStamp || threadsRailSaveTimer !== null) return;
+  threadsRailSaveTimer = setTimeout(() => {
+    threadsRailSaveTimer = null;
+    saveThreadsRailCache();
+  }, RAIL_SAVE_MS);
+}
+
+/* One row with the answer's nudge list on it. The same row object comes back
+   when nothing moved, so the poll's equality check still says "unchanged";
+   a row whose nudges moved is copied rather than written to, because the
+   copy the signature is compared against must not change under it. */
+function railRowWithNudges(row, items) {
+  const want = Array.isArray(items) ? items : [];
+  const have = Array.isArray(row.nudges) ? row.nudges : [];
+  const sameNudges = typeof jsonSame === "function"
+    ? jsonSame(have, want) : JSON.stringify(have) === JSON.stringify(want);
+  if (sameNudges) return row;
+  const copy = Object.assign({}, row);
+  if (want.length) copy.nudges = want; else delete copy.nudges;
+  return copy;
+}
 
 function loadThreadsSeen() {
   try {
@@ -9381,16 +9453,38 @@ function threadsNews(name) {
 }
 
 async function refreshThreadsRail() {
+  restoreThreadsRailCache();
   let data;
   try {
-    const resp = await api("/api/threads/rail");
+    // The stamp this browser holds goes back as `since`: the daemon answers
+    // with the rows that moved, or `unchanged` when none did (claunch-ke84b).
+    // Every RAIL_WHOLE_MS the stamp is dropped, so a row the window could not
+    // name cannot go stale for longer than that.
+    const stamped = threadsRailStamp && (Date.now() - threadsRailWholeAt) < RAIL_WHOLE_MS;
+    const since = stamped ? `?since=${encodeURIComponent(threadsRailStamp)}` : "";
+    const resp = await api("/api/threads/rail" + since);
     if (!resp.ok) return;
     data = await resp.json();
   } catch {
     return;
   }
-  const rows = (data && data.sessions) || {};
-  const nudgeFailed = !!(data && data.nudges_error);
+  if (!data || typeof data !== "object") return;
+  const nudgeFailed = !!data.nudges_error;
+  // A whole answer replaces the copy, a partial one patches it, and an
+  // `unchanged` one carries only the nudge map -- the daemon reads nudges
+  // every time because their clock can move them without moving the
+  // watermark the rows are keyed on.
+  const base = (data.unchanged || data.partial) ? threadsRailCache : {};
+  const next = Object.assign({}, base);
+  if (data.sessions && typeof data.sessions === "object") {
+    for (const [name, row] of Object.entries(data.sessions)) next[name] = row;
+  }
+  for (const name of Array.isArray(data.removed) ? data.removed : []) delete next[name];
+  if (!nudgeFailed && data.nudges && typeof data.nudges === "object") {
+    for (const name of Object.keys(next)) next[name] = railRowWithNudges(next[name], data.nudges[name]);
+  }
+  if (typeof data.stamp === "string") threadsRailStamp = data.stamp;
+  if (!data.unchanged && !data.partial) threadsRailWholeAt = Date.now();
   // A revision, not the rows' text: see jsonSame (claunch-1aayg).
   // A poll whose nudge read failed is not an answer about any ask (the rail
   // sends `nudges_error` and no `nudges`), and it must not become the shape
@@ -9398,11 +9492,12 @@ async function refreshThreadsRail() {
   // the row, so skipping the sync there would leave its card up until this
   // session's rail row changed for some other reason (claunch-7fad0).
   if (threadsRailSig !== null && !nudgeFailed && !threadsRailNudgeStale
-      && (typeof jsonSame === "function" ? jsonSame(threadsRailCache, rows) : JSON.stringify(threadsRailCache) === JSON.stringify(rows))) return;
+      && (typeof jsonSame === "function" ? jsonSame(threadsRailCache, next) : JSON.stringify(threadsRailCache) === JSON.stringify(next))) return;
   threadsRailNudgeStale = nudgeFailed;
   threadsRailSig = (threadsRailSig || 0) + 1;
-  threadsRailCache = rows;
-  threadNoticeSync(rows, { nudgeSettled: !nudgeFailed });
+  threadsRailCache = next;
+  scheduleThreadsRailSave();
+  threadNoticeSync(next, { nudgeSettled: !nudgeFailed });
   if (typeof applyTalkRows === "function") applyTalkRows();
   // A pane open on the threads is caught up with them.
   const lay = currentPage === "terminal" && currentName ? sessLayoutFor(currentName) : null;
@@ -69555,6 +69650,26 @@ function threadGuestKin(owner) {
 }
 globalThis.threadGuestKin = threadGuestKin;
 
+/* `name`'s v2 rail row for "Spawn same setup". The poll's answer leaves out
+   an ended session with nothing open (claunch-1e560), and that is the
+   session this button is most often pressed on; its row is asked for on
+   the press, narrowed to the one session. null when it has none or the
+   read fails -- the seed is then built without the run's workflow. */
+async function spawnSameRailRow(name) {
+  const cached = typeof cflow2RailCache === "object" && cflow2RailCache
+    ? cflow2RailCache[name] : null;
+  if (cached || !name) return cached || null;
+  try {
+    const resp = await api(
+      `/api/cflow2/rail?include=all&session=${encodeURIComponent(name)}`);
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return ((data && data.rows) || {})[name] || null;
+  } catch {
+    return null;
+  }
+}
+
 /* "Spawn same setup": the wizard with both tabs offered. The Child session
    tab is pinned to `s`; the New session tab is the same seed plus the
    directory, which a child inherits from `s` but a top-level session has to
@@ -69564,7 +69679,7 @@ globalThis.threadGuestKin = threadGuestKin;
    too (claunch-4g9ek); they are read before the box opens, because the form
    shows them beside the task. */
 async function openSpawnSame(s) {
-  const seed = spawnSameSeed(s);
+  const seed = spawnSameSeed(s, await spawnSameRailRow(s.name));
   // The opening's images and files travel with its text (claunch-4g9ek):
   // "another one like this" means what this session was given, and an
   // opening is often a screenshot and a capture beside the words.
@@ -69662,8 +69777,10 @@ function spawnSameRoot(cwd) {
    (claunch-4g9ek). Left out on purpose: the
    name and handle, which are one session's, and the issue -- both the spawn
    field and the v2 start input of that name, which is `s`'s record; the
-   child gets its own unless the task names one (claunch-76iqh). */
-function spawnSameSeed(s) {
+   child gets its own unless the task names one (claunch-76iqh). `railRow`
+   is `s`'s v2 rail row when the caller fetched it (an ended session's row is
+   not in the poll's answer, claunch-1e560); the poll's cache otherwise. */
+function spawnSameSeed(s, railRow) {
   const seed = { name: "" };
   const member = (typeof sessMeshes === "function"
     ? (sessMeshes(s.name) || []) : [])[0];
@@ -69680,7 +69797,8 @@ function spawnSameSeed(s) {
   // A v2 run the v1 cache does not see (it lives in .cflow2, keyed by the
   // session on its own rail poll): the workflow name and the start inputs
   // come from here instead.
-  const run2 = (typeof cflow2RailCache === "object" && cflow2RailCache[s.name]) || null;
+  const run2 = railRow
+    || (typeof cflow2RailCache === "object" && cflow2RailCache[s.name]) || null;
   if (run2 && run2.workflow && !seed.workflow) {
     seed.workflow = run2.workflow;
     seed.workflow_version = 2;

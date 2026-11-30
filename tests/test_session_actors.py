@@ -16,6 +16,8 @@ import io
 import sys
 import time
 
+import pytest
+
 from claude_launcher import daemon_client, lineage, profile, store
 from claude_launcher.daemon import actors, db, paths
 from claude_launcher.daemon.api import build_app, cookie_name
@@ -425,8 +427,12 @@ class _Request:
     """The two things the request judgement reads: the headers and the way
     the request authenticated."""
 
-    def __init__(self, header=None, auth_via=None):
-        self.headers = {actors.HEADER: header} if header else {}
+    def __init__(self, header=None, auth_via=None, session=None):
+        self.headers = {}
+        if header:
+            self.headers[actors.HEADER] = header
+        if session:
+            self.headers[actors.SESSION_HEADER] = session
         self._via = auth_via
 
     def get(self, key, default=None):
@@ -468,4 +474,62 @@ def test_the_actor_a_store_records_is_its_session_name_or_the_person():
     assert actors.name_of({"kind": actors.CFLOW, "name": "s7"}) == "s7"
     assert actors.name_of({"kind": actors.AGENT}) == actors.USER
     assert actors.name_of({"kind": actors.USER, "via": actors.VIA_WEB}) == actors.USER
+
+
+def test_a_session_header_declares_the_agent_when_no_actor_header_does():
+    """claunch-lgpaw: an agent's direct-HTTP fallback sends
+    ``X-Claunch-Session`` and no ``X-Claunch-Actor``; it was stored as the
+    person. The session header is the same declaration as
+    ``agent:<session>``, read after the actor header and before the body."""
+    assert actors.for_request(_Request(session="s1"), {"session": "s2"}) == {
+        "kind": actors.AGENT, "name": "s1"}
+    assert actors.for_request(_Request(header="agent:s1", session="s2")) == {
+        "kind": actors.AGENT, "name": "s1"}          # the actor header wins
+    # A malformed "agent:" names nobody; it is not a declaration, so the
+    # session header (or the body) answers instead of folding to the user.
+    assert actors.for_request(_Request(header="agent:", session="s3")) == {
+        "kind": actors.AGENT, "name": "s3"}
+    assert actors.for_request(_Request(header="agent:"), {"session": "s4"}) == {
+        "kind": actors.AGENT, "name": "s4"}
+    # Alone it falls to the fallback, which still parses it -- and names
+    # nobody -- so a strict route refuses a bearer instead of recording the
+    # person (see the strict test below).
+    nameless = actors.for_request(_Request(header="agent:"))
+    assert nameless == {"kind": actors.AGENT}
+    assert actors.name_of(nameless) == actors.USER
+
+
+def test_the_two_declarations_disagreeing_uses_the_actor_header_and_logs(caplog):
+    """Both headers with different names: ``X-Claunch-Actor`` is the
+    canonical one; the difference is logged once, names only (claunch-lgpaw)."""
+    with caplog.at_level("INFO", logger=actors.__name__):
+        assert actors.for_request(_Request(header="agent:s1", session="s2")) == {
+            "kind": actors.AGENT, "name": "s1"}
+    assert "actor-mismatch" in caplog.text
+    assert "s1" in caplog.text and "s2" in caplog.text
+
+
+def test_a_bearer_write_that_declares_nothing_is_refused_not_read_as_the_person():
+    """The strict mode the thread write routes use (claunch-lgpaw): a bearer
+    request with no actor header, no session header and no body session is a
+    caller that dropped its declaration; it is refused rather than recorded
+    as ``user``. The dashboard's cookie write is still the person."""
+    with pytest.raises(actors.UndeclaredActor):
+        actors.for_request(_Request(auth_via=actors.AUTH_BEARER),
+                           {"text": "no declaration"}, require_declaration=True)
+    # A nameless header declares nobody either: the bare "agent:" the HTTP
+    # server entry renders with no session is refused, not recorded as user.
+    with pytest.raises(actors.UndeclaredActor):
+        actors.for_request(_Request(header="agent:", auth_via=actors.AUTH_BEARER),
+                           None, require_declaration=True)
+    assert actors.for_request(_Request(auth_via=actors.AUTH_COOKIE), None,
+                              require_declaration=True) == {
+        "kind": actors.USER, "via": actors.VIA_WEB}
+    assert actors.for_request(_Request(auth_via=actors.AUTH_BEARER),
+                              {"session": "s5"}, require_declaration=True) == {
+        "kind": actors.AGENT, "name": "s5"}
+    # And the app's own callers (body session, no headers) keep passing.
+    assert actors.for_request(_Request(), {"session": "s6"},
+                              require_declaration=True) == {
+        "kind": actors.AGENT, "name": "s6"}
     assert actors.name_of(None) == actors.USER

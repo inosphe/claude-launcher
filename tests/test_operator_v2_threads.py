@@ -362,7 +362,7 @@ def test_operator_threads_stay_out_of_session_surfaces_and_routes(world):
     run(ops.message(world.alpha["id"], {"text": "operator 대화"}))
     ops.post("opa", {"text": "답", "request_id": "x"})
     store.open(S.USER, "a1", "session thread", "hi")
-    assert set(store.rail()) == {"a1"}
+    assert set(store.rail()["sessions"]) == {"a1"}
     assert {t["session"] for t in store.history()["threads"]} == {"a1"}
     assert [s["session"] for s in store.index()["all_sessions"]] == ["a1"]
     tid = ops.thread_of(world.alpha)

@@ -2156,6 +2156,8 @@ def test_the_conftest_writes_the_result_with_timeouts_pytest_cut_from_the_summar
         (REPO_ROOT / "tests" / "_collect_only_args.py").read_text("utf-8"), "utf-8")
     (project / "tests" / "_bd_template.py").write_text(
         (REPO_ROOT / "tests" / "_bd_template.py").read_text("utf-8"), "utf-8")
+    (project / "tests" / "_run_reaper.py").write_text(
+        (REPO_ROOT / "tests" / "_run_reaper.py").read_text("utf-8"), "utf-8")
     (project / "tests" / "test_long.py").write_text(_LONG_TIMEOUT_TEST, "utf-8")
     result_file = tmp_path / "result.json"
     env = dict(os.environ)

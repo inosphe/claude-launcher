@@ -18,7 +18,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from claude_launcher.cflow2 import frontend as cflow_frontend
 from claude_launcher.cflow2 import runtime as cflow_runtime
 from claude_launcher.cflow2 import store as cflow_store
-from claude_launcher.daemon import shared_reads, thread_gates, threads_api
+from claude_launcher.daemon import actors, shared_reads, thread_gates, threads_api
 from claude_launcher.threads import store as S
 
 
@@ -87,15 +87,33 @@ class FakeManager:
         return {"can_spawn": not self.spawn_blocked, "blocked_by": list(self.spawn_blocked)}
 
 
-def run(tmp_path, scenario, names=("s1", "s2"), sessions=None, shared=None):
+def run(tmp_path, scenario, names=("s1", "s2"), sessions=None, shared=None, auth=False):
     """Serve the thread routes over a throwaway store and run ``scenario``.
 
     ``shared`` puts a :class:`daemon.shared_reads.SharedReads` behind the app,
     the way the daemon's own ``build_app`` does -- including its middleware, so
     a write the rules name drops a stored answer (claunch-628aj). Without it
-    the routes run as written, as they do in every test that predates it."""
+    the routes run as written, as they do in every test that predates it.
+
+    ``auth`` adds the one thing the real app's middleware leaves behind: how
+    the request authenticated (``actors.AUTH_VIA_KEY``). Tests that exercise
+    the bearer/cookie branch of the actor judgement turn it on; the rest are
+    served without it, as before."""
     mgr = FakeManager(list(sessions) if sessions is not None else [FakeSession(n) for n in names])
-    app = web.Application(middlewares=[shared_reads.build_middleware()] if shared else [])
+    middlewares = []
+    if auth:
+        from claude_launcher.daemon import actors
+
+        @web.middleware
+        async def auth_via(request, handler):
+            bearer = request.headers.get("Authorization", "").startswith("Bearer ")
+            request[actors.AUTH_VIA_KEY] = actors.AUTH_BEARER if bearer else actors.AUTH_COOKIE
+            return await handler(request)
+
+        middlewares.append(auth_via)
+    if shared:
+        middlewares.append(shared_reads.build_middleware())
+    app = web.Application(middlewares=middlewares)
     app["manager"] = mgr
     if shared:
         app["shared_reads"] = shared
@@ -436,11 +454,14 @@ def test_index_and_history_take_since(tmp_path):
         ix = await req("GET", "/api/threads/index")
         mark = ix["stamp"]
         assert await req("GET", f"/api/threads/index?since={mark}") == {"unchanged": True, "stamp": mark}
-        assert await req("GET", f"/api/threads/history?page=1&since={mark}") == {"unchanged": True, "stamp": mark}
+        # the index's stamp also covers its gate state (claunch-6vnkx), so the
+        # feed keeps a stamp of its own
+        hmark = (await req("GET", "/api/threads/history?page=1"))["stamp"]
+        assert await req("GET", f"/api/threads/history?page=1&since={hmark}") == {"unchanged": True, "stamp": hmark}
         await req("POST", f"/api/threads/{tid}/messages", {"text": "again"})
         fresh = await req("GET", f"/api/threads/index?since={mark}")
         assert fresh["stamp"] != mark and fresh["threads"][0]["excerpt"] == "again"
-        assert (await req("GET", f"/api/threads/history?since={mark}"))["threads"]
+        assert (await req("GET", f"/api/threads/history?since={hmark}"))["threads"]
     run(tmp_path, scenario)
 
 
@@ -2193,6 +2214,109 @@ def test_a_poll_reuses_the_run_state_it_read_before(tmp_path, monkeypatch):
     run(tmp_path, scenario)
 
 
+def _judged(monkeypatch):
+    """Count the calls to the gate judgement (``states_of``), without changing
+    what it answers."""
+    calls = []
+    real = thread_gates.states_of
+
+    def counted(gates):
+        calls.append(len(gates))
+        return real(gates)
+
+    monkeypatch.setattr(thread_gates, "states_of", counted)
+    return calls
+
+
+def test_an_unchanged_index_poll_does_not_judge_the_gates(tmp_path, monkeypatch):
+    """claunch-6vnkx: the pane's poll judged every open gate ask against its
+    run (3.4-6.0 s cold) before ``since`` was compared. A poll whose stamp
+    still holds is answered without that judgement; once the cached run state
+    ages out, the same stamp gets the whole answer again (claunch-52tf7's
+    ceiling, kept)."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+
+        calls = _judged(monkeypatch)
+        ix = await req("GET", "/api/threads/index?session=s1")
+        assert len(calls) == 1 and ix["stamp"]
+        same = await req("GET", f"/api/threads/index?session=s1&since={ix['stamp']}")
+        assert same == {"unchanged": True, "stamp": ix["stamp"]}
+        assert len(calls) == 1                               # answered before the gate read
+
+        clock = [thread_gates._clock()]
+        monkeypatch.setattr(thread_gates, "_clock", lambda: clock[0])
+        clock[0] += thread_gates.RUN_STATE_MAX_AGE           # the cached run state aged out
+        whole = await req("GET", f"/api/threads/index?session=s1&since={ix['stamp']}")
+        assert "unchanged" not in whole and len(calls) == 2
+        assert whole == ix                                   # the run answered as before
+        again = await req("GET", f"/api/threads/index?session=s1&since={ix['stamp']}")
+        assert again["unchanged"] is True and len(calls) == 2
+    run(tmp_path, scenario)
+
+
+def test_a_gate_settled_in_the_run_moves_the_index_stamp(tmp_path):
+    """claunch-6vnkx: the store's stamp aggregates the threads table, and a
+    gate answered in the run panel writes no thread -- so the old stamp held
+    and a poll with it was told "unchanged" while the 「답변 대기」 count was
+    one too high. The index's stamp covers the gate state too: the next poll
+    with the old stamp gets the whole answer, without the settled ask."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        for query in ("session=s1", ""):
+            ix = await req("GET", f"/api/threads/index?{query}")
+            assert {t["id"]: t for t in ix["threads"]}[tid]["open_asks"] == 1
+        old = ix["stamp"]
+        assert (await req("GET", f"/api/threads/index?since={old}"))["unchanged"] is True
+
+        cflow_runtime.select(choice["instance"], "a", caller=cflow_runtime.CALLER_USER,
+                             cwd=str(tmp_path), scope="s1")
+        moved = await req("GET", f"/api/threads/index?since={old}")
+        assert "unchanged" not in moved and moved["stamp"] != old
+        assert {t["id"]: t for t in moved["threads"]}[tid]["open_asks"] == 0
+        assert (await req("GET", f"/api/threads/index?since={moved['stamp']}"))["unchanged"] is True
+    run(tmp_path, scenario)
+
+
+def test_an_index_answer_with_an_unreadable_run_is_not_promised_unchanged(tmp_path, monkeypatch):
+    """claunch-6vnkx: an ``unknown`` gate (a run read that raised) keeps its
+    ask counted and is retried on the next poll; a stamp that let that poll
+    short-circuit would keep the failed read until something else moved."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        cflow_runtime.select(choice["instance"], "a", caller=cflow_runtime.CALLER_USER,
+                             cwd=str(tmp_path), scope="s1")
+        thread_gates.clear_run_state_cache()
+        real = thread_gates.cflow_runtime.status
+
+        def boom(*a, **kw):
+            raise RuntimeError("run state is being written")
+
+        monkeypatch.setattr(thread_gates.cflow_runtime, "status", boom)
+        failed = await req("GET", "/api/threads/index?session=s1")
+        assert {t["id"]: t for t in failed["threads"]}[tid]["open_asks"] == 1
+        monkeypatch.setattr(thread_gates.cflow_runtime, "status", real)
+        read = await req("GET", f"/api/threads/index?session=s1&since={failed['stamp']}")
+        assert "unchanged" not in read
+        assert {t["id"]: t for t in read["threads"]}[tid]["open_asks"] == 0
+    run(tmp_path, scenario)
+
+
 def test_a_run_that_moves_is_read_again_on_the_next_poll(tmp_path, monkeypatch):
     """The reuse is bounded by the run's own files, not a clock: when the run
     answers the gate in the panel, the next poll reads it and the 「답변 대기」
@@ -2862,6 +2986,71 @@ def test_a_users_reply_to_its_own_message_reaches_the_owner(tmp_path):
     run(tmp_path, scenario, names=("s1",))
 
 
+def test_a_thread_write_declares_its_actor_or_is_refused(tmp_path):
+    """claunch-lgpaw: an agent that lost MCP posted over direct HTTP with
+    ``X-Claunch-Session`` and no ``X-Claunch-Actor``; the write was recorded
+    as the person and the session was told "the user wrote". The session
+    header is a declaration now, and a bearer MESSAGE that declares nothing
+    is refused instead of stored as a person's row. The dashboard's cookie
+    write is still the person, and the person's own shell (a bearer with no
+    declaration) still mutes its threads."""
+    bearer = {"Authorization": "Bearer sekrit"}
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"to": "s1", "title": "T", "text": "hi"}))[
+            "thread"]["id"]
+
+        async def messages():
+            read = await req("GET", f"/api/threads/{tid}")
+            return read["messages"]
+
+        assert [m["author"] for m in await messages()] == ["user"]
+        typed = len(mgr.sessions["s1"].delivered)
+
+        # The fallback, as measured: a session header and no actor header.
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "fallback report"},
+                  headers={**bearer, actors.SESSION_HEADER: "s1"})
+        assert [m["author"] for m in await messages()] == ["user", "agent"]
+        assert len(mgr.sessions["s1"].delivered) == typed, \
+            "the session's own reply is not typed back as the user's"
+
+        # No declaration at all over a bearer write: refused, nothing stored.
+        refused = await req("POST", f"/api/threads/{tid}/messages",
+                            {"text": "who am i"}, status=400, headers=bearer)
+        assert "declare" in refused["error"]
+        assert [m["author"] for m in await messages()] == ["user", "agent"]
+
+        # The session the header names is the writer, not just "some agent":
+        # s2 is a guest here, so the store records it as one.
+        await req("POST", f"/api/threads/{tid}/guests", {"session": "s1", "guest": "s2"})
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "guest fallback"},
+                  headers={**bearer, actors.SESSION_HEADER: "s2"})
+        last = (await messages())[-1]
+        assert (last["author"], last.get("guest")) == ("guest", "s2")
+
+        # The actor header answers first, even when the session header disagrees.
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "by header"},
+                  headers={**bearer, actors.HEADER: "agent:s1",
+                           actors.SESSION_HEADER: "s2"})
+        last = (await messages())[-1]
+        assert (last["author"], last.get("guest")) == ("agent", None)
+
+        # A person's own shell sends the bearer and NO declaration (that is
+        # `claunch thread mute`'s shape: `actors.env_header` is empty outside
+        # a session). The refusal above belongs to the message post, whose
+        # author the store keeps -- this route must not start refusing it.
+        muted = await req("POST", f"/api/threads/{tid}/mute", {}, headers=bearer)
+        assert muted["thread"]["muted"] is True
+
+        # The dashboard's cookie write is the person, and it types as before.
+        before_person = len(mgr.sessions["s1"].delivered)
+        await req("POST", f"/api/threads/{tid}/messages", {"text": "person"})
+        assert (await messages())[-1]["author"] == "user"
+        assert len(mgr.sessions["s1"].delivered) == before_person + 1
+
+    run(tmp_path, scenario, auth=True)
+
+
 def test_only_the_persons_read_marks_a_thread_read(tmp_path):
     """th-e526d4: the dashboard's thread panel reads with ``mark_read=1``, and
     the timeline closes the report the person has now seen. A read without it
@@ -3252,3 +3441,50 @@ def test_a_refused_mark_read_costs_a_hop_and_reads_nothing(tmp_path):
         assert list(threads_api.HOPS) == ["read"]
         assert (await req("GET", f"/api/threads/{tid}"))["thread"]["user_read"] == 0
     run(tmp_path, scenario)
+
+
+# -- the rail's since answer (claunch-ke84b) ---------------------------------
+
+def test_the_rail_since_answers_only_the_sessions_that_moved(tmp_path):
+    """The dashboard sends its stamp back as `since`; a poll that finds
+    nothing changed costs `unchanged` with no rows at all, and a poll after a
+    write costs that session's whole row -- never the 1.4 MB rail."""
+    @_run_shared(tmp_path)
+    async def scenario(req, mgr, store, shared):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Rail"}))["thread"]["id"]
+        await req("POST", "/api/threads", {"session": "s2", "title": "Other"})
+        # The window is `updated_at >=` so a same-second write is never missed;
+        # aging s2 keeps "only the changed session" a fact of the test rather
+        # than a race with the clock.
+        with sqlite3.connect(str(store.path)) as raw:
+            raw.execute("UPDATE threads SET updated_at = '2020-01-01T00:00:00+00:00'"
+                        " WHERE session = 's2'")
+        first = await req("GET", "/api/threads/rail")
+        assert first["partial"] is False and isinstance(first["stamp"], str)
+        assert set(first["sessions"]) == {"s1", "s2"}
+
+        quiet = await req("GET", f"/api/threads/rail?since={first['stamp']}")
+        assert quiet["unchanged"] is True and "sessions" not in quiet
+        # The nudge map rides every answer: its clock can move it without
+        # moving the watermark the rows are keyed on.
+        assert quiet["nudges_error"] is False and isinstance(quiet["nudges"], dict)
+
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "an answer"})
+        part = await req("GET", f"/api/threads/rail?since={first['stamp']}")
+        assert part["partial"] is True and set(part["sessions"]) == {"s1"}
+        assert part["stamp"] != first["stamp"]
+
+        # A whole answer is unchanged by the incremental one, and the two
+        # live in the cache side by side (the query is part of the key).
+        whole = await req("GET", "/api/threads/rail")
+        assert whole["partial"] is False and set(whole["sessions"]) == {"s1", "s2"}
+        assert whole["sessions"]["s1"] == part["sessions"]["s1"]
+
+
+def test_the_rail_since_a_stale_stamp_gets_the_whole_answer(tmp_path):
+    @_run_shared(tmp_path)
+    async def scenario(req, mgr, store, shared):
+        await req("POST", "/api/threads", {"session": "s1", "title": "Rail"})
+        res = await req("GET", "/api/threads/rail?since=not-a-stamp")
+        assert res["partial"] is False and set(res["sessions"]) == {"s1"}
+        assert isinstance(res["stamp"], str)

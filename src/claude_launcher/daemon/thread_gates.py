@@ -27,6 +27,8 @@ limit is answered through its own run-page control and is not posted here.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import threading
 import time
@@ -108,6 +110,51 @@ def invalidate_run_state(cwd: str, scope: str) -> None:
     """Forget one slot, for a write this process just made."""
     with _RUN_STATE_LOCK:
         _RUN_STATE.pop((cwd, scope), None)
+
+
+def signature_of(gates: List[dict]) -> Tuple[Optional[str], bool]:
+    """``(value, reused)`` for ``gates``, without reading a run (claunch-6vnkx).
+
+    The thread store's ``stamp`` aggregates the threads table only, and a gate
+    settles in the run -- answered in the run panel, timed out, the run moved
+    on -- without a thread write, so that stamp stays put while the 「답변
+    대기」 count changes. ``value`` is the run side of the same question: the
+    gate entries themselves and the stat :func:`_signature` of every slot
+    :func:`states_of` would read for them. ``states_of`` depends on nothing
+    else -- an entry with a receipt is ``answered`` without a read, and a read
+    is decided from the run's stored files, never from ``now`` -- so equal
+    values give the same answer, up to what a stat cannot see.
+
+    ``reused`` says :func:`states_of` would answer every slot from the cache
+    right now: an entry with this signature, younger than
+    :data:`RUN_STATE_MAX_AGE`. Only then may a caller skip ``states_of`` on an
+    equal ``value``. A slot the cache would read again -- aged out, dropped by
+    :func:`invalidate_run_state`/:func:`clear_run_state_cache`, or a read that
+    failed and was not kept -- is exactly a slot whose answer the stat alone
+    does not vouch for, so the caller reads it. ``value`` does not move for
+    that read: when the run answers as before, nothing observable changed.
+
+    A slot is a few ``stat`` calls (55 slots: 0.02-0.03 s, claunch-52tf7)
+    where a cold ``states_of`` was 3.4-6.0 s. ``(None, False)`` when a slot
+    cannot be stat'ed."""
+    slots = sorted({(g.get("cwd") or "", g.get("scope") or "")
+                    for g in gates if isinstance(g, dict) and not g.get("result")})
+    parts: list = [json.dumps(gates, sort_keys=True, ensure_ascii=False, default=str)]
+    reused = True
+    now = _clock()
+    for cwd, scope in slots:
+        if not cwd or not scope:
+            continue
+        try:
+            signature = _signature(cwd, scope)
+        except Exception:  # noqa: BLE001 - a slot that cannot be stat'ed promises nothing
+            return None, False
+        with _RUN_STATE_LOCK:
+            hit = _RUN_STATE.get((cwd, scope))
+        if hit is None or hit[0] != signature or now - hit[1] >= RUN_STATE_MAX_AGE:
+            reused = False
+        parts.append((cwd, scope, signature))
+    return hashlib.blake2b(repr(parts).encode(), digest_size=8).hexdigest(), reused
 
 
 def _signature_paths(st: "cflow_store.RunStore") -> Tuple:

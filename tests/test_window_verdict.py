@@ -36,6 +36,24 @@ def _history(tmp_path) -> list:
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
 
+async def _landed_history(tmp_path, w: WindowManager) -> list:
+    """The log once the manager's rewrite has landed.
+
+    A record made under a running loop may schedule the whole-log rewrite on
+    the background pool (claunch-4tpku); a fresh manager always does on its
+    first record, since it has never pruned. The row is in memory at once but
+    reaches the file only when that rewrite lands, so reading the file right
+    after the record finds it empty (claunch-9f98d). One yield lets the
+    scheduled task take its snapshot; then this waits out the write.
+    """
+    await asyncio.sleep(0)
+    deadline = time.monotonic() + 10
+    while w._history_rewriting and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+    assert not w._history_rewriting, "the history rewrite did not land in 10 s"
+    return _history(tmp_path)
+
+
 # ---- the manager ----------------------------------------------------------- #
 
 def test_a_waiting_run_answers_its_acquire_with_the_verdict(tmp_path):
@@ -56,7 +74,7 @@ def test_a_waiting_run_answers_its_acquire_with_the_verdict(tmp_path):
         assert w.status()["queue"] == []
         # The first holder is untouched and the judged run never held.
         assert [h["grant_id"] for h in w.status()["holders"]] == [held["grant_id"]]
-        row = _history(tmp_path)[-1]
+        row = (await _landed_history(tmp_path, w))[-1]
         assert row["grant_id"] == queued
         assert row["end"] == "human_skip"
         assert row["verdict"]["verdict"] == "skip"
@@ -94,7 +112,7 @@ def test_a_held_run_keeps_its_grant_until_its_root_releases(tmp_path):
         view = w.session_view("a")
         assert view["holding"][0]["verdict"]["verdict"] == "reject"
         assert w.release(held["grant_id"], owner_pid=os.getpid(), protect_live=True)
-        row = _history(tmp_path)[-1]
+        row = (await _landed_history(tmp_path, w))[-1]
         assert row["end"] == "human_reject"
         assert row["verdict"]["by"] == "user (web)"
         assert w.verdict_of(held["grant_id"]) is None
@@ -252,7 +270,7 @@ def test_the_clock_ends_a_root_that_kept_the_window(tmp_path):
         assert [h["grant_id"] for h in out] == [held["grant_id"]]
         assert ended == [4242]
         assert [h["grant_id"] for h in w.status()["holders"]] == [fresh["grant_id"]]
-        row = _history(tmp_path)[-1]
+        row = (await _landed_history(tmp_path, w))[-1]
         assert row["grant_id"] == held["grant_id"]
         assert row["end"] == "human_skip_forced"
         assert len(told) == 1 and "No receipt was written" in told[0]

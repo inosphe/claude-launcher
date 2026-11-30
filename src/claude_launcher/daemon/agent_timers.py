@@ -361,18 +361,29 @@ class TimerClock:
         self.manager = manager
         self.poll = poll
         self._task: Optional[asyncio.Task] = None
+        self._started = False
         #: The pause the last boot resumed, for readers (the tests, a log line).
         self.resumed_pause = 0.0
 
     # -- lifecycle ---------------------------------------------------------- #
-    def start(self) -> None:
-        if self._task is not None:
+    async def start(self) -> None:
+        """Resume the pause and start the clock, without holding the loop.
+
+        The resume pass reads and rewrites every session's ledger (the
+        sessions root is globbed, then each ledger is loaded, corrected and
+        saved), so it runs in a worker: on the loop it stopped every request
+        for the length of the boot (claunch-1hpmj). The started flag is set
+        before the await, so a second concurrent call still starts one clock.
+        """
+        if self._task is not None or self._started:
             return
-        self.resumed_pause = resume_after_pause()
+        self._started = True
+        self.resumed_pause = await asyncio.to_thread(resume_after_pause)
         self._task = asyncio.get_running_loop().create_task(self._run())
 
     async def shutdown(self) -> None:
         task, self._task = self._task, None
+        self._started = False          # a later start() is a fresh clock
         if task is not None:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
