@@ -31,7 +31,8 @@ const STATIC = path.join(__dirname, "../../src/claude_launcher/web/static");
 /* app.js plus the module the chart's axis and window arithmetic moved to
    (term-series-math.js, docs/web-modules.md), sliced as one text */
 const mathSrc = fs.readFileSync(path.join(STATIC, "term-series-math.js"), "utf8");
-const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8") + "\n" + mathSrc;
+const priceSrc = fs.readFileSync(path.join(STATIC, "price-math.js"), "utf8");
+const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8") + "\n" + mathSrc + "\n" + priceSrc;
 const css = fs.readFileSync(path.join(STATIC, "style.css"), "utf8");
 const theme = fs.readFileSync(path.join(STATIC, "theme.js"), "utf8");
 

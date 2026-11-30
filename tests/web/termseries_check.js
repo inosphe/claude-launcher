@@ -33,7 +33,8 @@ const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web",
    (term-series-math.js, docs/web-modules.md), sliced as one text */
 const appSrc = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
 const mathSrc = fs.readFileSync(path.join(STATIC, "term-series-math.js"), "utf8");
-const src = appSrc + "\n" + mathSrc;
+const priceSrc = fs.readFileSync(path.join(STATIC, "price-math.js"), "utf8");
+const src = appSrc + "\n" + mathSrc + "\n" + priceSrc;
 
 function slice(name) {
   const start = src.indexOf(`function ${name}(`);

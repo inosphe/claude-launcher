@@ -30,8 +30,11 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const SRC = fs.readFileSync(path.join(__dirname, "..", "..", "src", "claude_launcher",
-  "web", "static", "app.js"), "utf8");
+const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static");
+/* app.js plus the modules whose names its functions read (docs/web-modules.md):
+   the audit follows a builder's reads into them */
+const SRC = ["app.js", "seq-helpers.js"]
+  .map((f) => fs.readFileSync(path.join(STATIC, f), "utf8")).join("\n");
 
 // A body with its string text and comments blanked, so a class name or a
 // label does not read as a variable of that name. ${...} stay code.
