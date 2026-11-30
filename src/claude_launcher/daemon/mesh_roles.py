@@ -907,6 +907,25 @@ def parse(text, lenient: bool = False, dropped: Optional[list] = None) -> dict:
     return out
 
 
+#: The packaged default, parsed once per process (claunch-uv0n6). ``parse``
+#: costs about 10 ms on this document (10.8 KB, 211 lines, 24 block scalars)
+#: and ``resolve`` used to pay it on every call: one 32 s loop stall had 70 of
+#: its 389 samples inside this parse, reached from the session reminder's role
+#: lookup. ``DEFAULT_YAML`` is a module constant, so there is nothing to watch
+#: for a change; the parse is idempotent, so two threads racing here at worst
+#: parse twice. The document is read-only below -- ``_merge`` deep-copies it
+#: before an override is applied -- so one shared parse serves every call.
+_DEFAULT_DOC: Optional[dict] = None
+
+
+def _default_doc() -> dict:
+    """The packaged default set, parsed once (claunch-uv0n6)."""
+    global _DEFAULT_DOC
+    if _DEFAULT_DOC is None:
+        _DEFAULT_DOC = parse(DEFAULT_YAML)
+    return _DEFAULT_DOC
+
+
 def resolve(override: Optional[dict] = None) -> RoleSet:
     """The packaged default with ``override`` applied — the vocabulary in force.
 
@@ -914,11 +933,15 @@ def resolve(override: Optional[dict] = None) -> RoleSet:
     whole, ``None`` deletes, unmentioned roles survive. ``replace: true``
     drops the packaged set entirely.
     """
-    base = parse(DEFAULT_YAML)
+    base = _default_doc()
     # `override` may still be YAML text; parse before inspecting it, or the
     # replace-hint below would be read off a string.
     patch = parse(override) if override else None
-    doc = base if patch is None else _merge(base, patch)
+    # The shared default is copied, not handed out. Today this loop only
+    # reads it (``_parse_role`` builds fresh ``Role``s), but a copy is cheap
+    # next to the old parse and keeps a later edit here from reaching the one
+    # document every caller shares. ``_merge`` deep-copies on its own path.
+    doc = copy.deepcopy(base) if patch is None else _merge(base, patch)
     roles: Dict[str, Role] = {}
     for name, body in (doc.get("roles") or {}).items():
         if body is None:

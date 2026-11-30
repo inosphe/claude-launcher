@@ -1015,3 +1015,45 @@ def test_roles_view_flags_a_lossy_vocabulary(home, tmp_path):
         await mgr.shutdown_all()
 
     asyncio.run(run())
+
+
+def test_the_packaged_default_is_parsed_once(monkeypatch):
+    """claunch-uv0n6: ``resolve`` parsed the 10.8 KB packaged default on every
+    call -- one 32 s loop stall had 70 of its 389 samples inside that parse,
+    reached from the session reminder's role lookup. The default is a module
+    constant, so one parse serves every call."""
+    calls = []
+    real = mesh_roles.parse
+
+    def counting(doc, *a, **kw):
+        calls.append(doc)
+        return real(doc, *a, **kw)
+
+    monkeypatch.setattr(mesh_roles, "parse", counting)
+    monkeypatch.setattr(mesh_roles, "_DEFAULT_DOC", None)
+    first = mesh_roles.resolve()
+    second = mesh_roles.resolve()
+    assert calls == [mesh_roles.DEFAULT_YAML], calls
+    # the same vocabulary both times, and it is a fresh object each call
+    assert first.default == second.default
+    assert [r.name for r in first.roles.values()] == [r.name for r in second.roles.values()]
+    assert first.roles is not second.roles
+
+
+def test_an_override_is_still_parsed_and_merged(monkeypatch):
+    """The cache covers the packaged default only: an upload is parsed per
+    call and merged onto it, so an upload that names its own role wins."""
+    calls = []
+    real = mesh_roles.parse
+
+    def counting(doc, *a, **kw):
+        calls.append(doc)
+        return real(doc, *a, **kw)
+
+    monkeypatch.setattr(mesh_roles, "parse", counting)
+    monkeypatch.setattr(mesh_roles, "_DEFAULT_DOC", None)
+    doc = "roles:\n  worker:\n    stance: my own worker\n  watcher:\n    stance: watches\n"
+    roles = mesh_roles.resolve(doc)
+    assert calls == [mesh_roles.DEFAULT_YAML, doc], calls
+    assert "watcher" in {r.name for r in roles.roles.values()}
+    assert roles.roles["worker"].stance == "my own worker"
