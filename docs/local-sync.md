@@ -1,22 +1,30 @@
 # 로컬 동기화 담당자와 Sync A/B
 
-Sync의 실행 모드는 두 개의 cflow v2로 구분한다.
+Sync의 두 에이전트 모드는 같은 cflow v2 워크플로를 시작한다(claunch-w1aml).
 
-| 선택 | 생성 시 시작하는 workflow | 역할 | 완료 결과 |
+| 선택 | 생성 시 시작하는 workflow | 역할 | 시작 입력 |
 |---|---|---|---|
-| A — Delegate to an agent | reposync-merge-push-v2 | sync-integrator | 검증·독립 검토·사용자 승인 후 통합/게시 결과 |
-| B — Run commands, agent on failure | reposync-conflict-v2 | worker | 실패 원인과 격리 worktree의 검증된 복구 후보 |
+| A — Delegate to an agent | reposync-merge-push-v2 | sync-integrator | assignment |
+| B — Run commands, agent on failure | reposync-merge-push-v2 | sync-integrator | assignment, execution_error(실패 출력) |
 
-B는 명령이 실제로 실패했을 때 생성한다. 승인 거절·오래된 계획은 실행
-실패로 취급하지 않는다. B는 원래 branch를 갱신하거나 push하지 않는다.
-B의 후보를 통합하려면 A에서 현재 ref를 다시 검사하고 별도 승인을 받는다.
-A의 cflow 승인도 기존 reposync publish 승인을 대신하지 않는다. 두 workflow는
-부모의 기본 workflow를 상속하지 않고 이름·버전·계획 입력을 명시한다.
+B는 명령이 실제로 실패했을 때만 생성한다. 승인 거절·오래된 계획은 실행
+실패로 취급하지 않는다. B의 런은 inspect에서 실패가 실제로 일어났는지와 현재
+ref를 다시 확인한다. 충돌 복구는 prepare가 procedure `reposync-conflict-v2`를
+`flow_call`로 불러 같은 세션의 격리 worktree에서 한다. 복구 후보는 다른 후보와
+같은 checks·독립 검토·승인 창을 거친다. 이 런의 cflow 승인도 기존 reposync
+publish 승인(`daemon.reposync_push`)을 대신하지 않는다. 런은 부모의 기본
+workflow를 상속하지 않고 이름·버전·계획 입력을 명시한다.
+
+2026-11-30 전에는 B가 별도 워크플로 `reposync-conflict-v2`를 worker 세션으로
+시작했고, 그 런은 후보만 돌려주었다(통합하려면 A를 다시 시작해야 했다).
+A의 prepare도 충돌이 나면 같은 워크플로의 worker 세션을 spawn 승인을 거쳐
+세웠다. 그 당시까지 B와 conflict 런은 한 번도 시작되지 않았다(claunch-w1aml 조사).
 
 설계 근거는 s150의 claunch-unvrm 코멘트 15309·15310이다. 당시 일반 worker는
 workflow 없이 충돌을 해결한 뒤 22개 커밋을 재작성하고 로컬 master 갱신과
-승인 후 push까지 수행했다. 이번에는 후보 작성과 통합·게시의 권한을 나누며,
-후보 SHA가 달라지면 이전 승인과 테스트를 재사용하지 않는다.
+승인 후 push까지 수행했다. 지금은 후보 작성(procedure)과 통합·게시(독립 검토와
+승인 뒤의 execute)를 런 안의 다른 단계로 나누며, 후보 SHA가 달라지면 이전
+승인과 테스트를 재사용하지 않는다.
 
 ## 저장소별 담당 범위
 

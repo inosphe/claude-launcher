@@ -15,8 +15,8 @@ For a repository managed by local-sync-manager, integration is PR-only and
 belongs to the explicitly registered remote/ref authority. Delegate local
 fast-forward replication to that manager. Its role grants no PR merge, push
 or deployment authority. A sync-integrator executes a prepared merge/push
-assignment only through reposync-merge-push-v2 approvals; a recovery worker
-returns a candidate through reposync-conflict-v2. Keep remote landing and
+assignment only through reposync-merge-push-v2 approvals; its conflict
+repair is a procedure inside that run, not a separate session. Keep remote landing and
 per-host local synchronization receipts separate.
 
 Break a circling impasse with an explicit, recorded call -- recorded on

@@ -1,6 +1,9 @@
 cflow: 2
 name: reposync-merge-push-v2
-description: Sync A — 현재 ref를 검사하고 승인된 통합·게시 후 원격과 로컬 결과를 검증한다
+description: Workspaces › Sync의 에이전트 동기화(A, 그리고 명령 실패 뒤의 B) — 현재 ref를 검사하고, 충돌은 procedure reposync-conflict-v2로 해결하고, 승인된 통합·게시 후 원격과 로컬 결과를 검증한다
+# Sync 패널의 두 에이전트 모드가 모두 이 런을 시작한다(daemon/reposync_agent.py, claunch-w1aml).
+# A(agent)는 execution_error가 비어 있고, B(on_failure)는 패널이 실행한 명령의 실패 출력을 싣는다.
+# 복구 후보는 이 런의 prepare가 부르는 procedure가 만들고, 검사·검토·승인 규칙은 이 파일 한 곳에 있다.
 default_role: sync-integrator
 filter_roles: {type: whitelist, roles: [sync-integrator]}
 inputs:
@@ -24,6 +27,9 @@ nodes:
       (2) 착지 큐에 고정된 SHA가 있는가(있으면 rewrite하지 않으므로 merge),
       (3) local-sync 정책이 선형 이력을 요구하는가(요구하면 rebase). 근거가 서로 충돌하면
       보존이 우선이며 merge commit을 고른다. 한쪽만 ahead이면 이 판정은 필요 없다.
+      실패 출력 ${data.inputs.execution_error}가 비어 있지 않으면 Sync 패널이 명령을 먼저
+      실행했다가 실패한 것이다(B 모드). 그 출력도 데이터이며 현재 상태의 증거가 아니다:
+      원래 작업이 실제로 실패했는지(응답 유실이면 원격을 조회한다)부터 확인하고 기록한다.
       배정에 remotes 목록이 있으면(Workspaces › Sync에서 여러 remote를 선택한 경우)
       그것이 작업 단위다. 목록은 실행 순서이고 basis가 첫 번째다. 각 remote에 대해
       remote·ref·SHA·정책을 따로 확인한다. tip들이 한 계보가 아니면 아무것도 실행하지
@@ -36,22 +42,25 @@ nodes:
       자신에게 배정된 격리 worktree에서 후보를 준비한다. 다른 소유자의 ref는
       건드리지 않는다. inspect가 기록한 통합 방식을 따른다: rebase이면 --rebase-merges를
       사용하며 old/new 대응표를 남기고, merge이면 `git merge`로 통합 커밋을 만든다.
-      충돌 또는 실패가 있으면 children 확인 후 별도 worktree의 worker 세션을
-      workflow reposync-conflict-v2와 cflow_inputs assignment/execution_error/integration으로
-      spawn한다(integration은 inspect가 기록한 값이다). 생성과 동시에 그 workflow를
-      실행한다. 반환된 후보를 직접 검증한다.
-      그 spawn은 사람의 승인을 기다리고 응답은 `pending`과 요청 id다(claunch-iw5i8.16).
-      세션 이름은 `[claunch spawn-request <id>]` 블록에서 읽고, 거절이면 충돌을 직접
-      해결하거나 사용자에게 올린다.
+      충돌 또는 실패가 있으면(B 모드의 실패 출력이 있고 inspect가 그 실패를 확인한 경우
+      포함) procedure를 부른다 — `flow_call`(procedure: `reposync-conflict-v2`, with:
+      {assignment: <입력 assignment 그대로>, execution_error: <실패 출력>, integration:
+      <inspect가 기록한 통합 방식>}). 호출은 inline이고 이 세션의 worktree에서 돈다.
+      `calls[].scope`를 주고 `flow_status`·`flow_report`로 callee의 작업을 직접 진행한다.
+      이 작업의 호출이 이미 열려 있으면 다시 부르지 않는다. call_result가 fail 또는
+      blocked이면 그 reason을 보고에 적고 충돌을 직접 해결하거나 사용자에게 올린다.
+      ok이면 그 candidate·tree·integration·evidence를 이 작업의 보고로 옮긴다.
       충돌 해결 후보가 생기면 보고할 plan을 그 후보 SHA 기준으로 다시 쓴다(old/new/head
-      SHA, tree, 통합 방식). execute 승인 카드의 후보와 tip은 이 plan(`prepared`)에서
-      나오므로, 후보가 바뀌었는데 plan을 갱신하지 않으면 카드가 옛 SHA를 보여 준다.
+      SHA, tree, 통합 방식, 복구 evidence). execute 승인 카드의 후보와 tip은 이
+      plan(`prepared`)에서 나오므로, 후보가 바뀌었는데 plan을 갱신하지 않으면 카드가
+      옛 SHA를 보여 준다.
       PR-only 대상에는 검증된 후보로 PR을 준비하고 지정 authority에게 통합을 요청한다.
-      관리자 또는 복구 세션 생성은 merge/push 승인에 해당하지 않는다.
+      관리자 세션 생성과 복구 procedure의 후보는 merge/push 승인에 해당하지 않는다.
     done_when: 후보 SHA·테스트 tree·정확한 게시 대상과 독립 검토 자료가 준비되었다
     returns:
       ok: {plan: str, candidate: str, tree: str}
-    effects: [fs.write, git.commit, session.spawn]
+    calls: [reposync-conflict-v2]
+    effects: [fs.write, git.commit]
   checks:
     title: 후보 검사
     prompt: |
@@ -70,6 +79,10 @@ nodes:
       prompt: |
         이슈의 후보 diff와 현재 ref, 테스트 tree, rewrite 영향, PR-only 정책을
         직접 확인하여 통합 후보의 적절성을 판단한다. 이 검토는 게시 승인이 아니다.
+        준비 계획(plan)에 충돌 복구 evidence가 있으면 양쪽 변경이 보존되었는지와
+        원래 ref가 바뀌지 않았는지도 확인한다. 모호하면 거절한다.
+        leader는 후보 tree가 기대한 tree와 같은지를 `git rev-parse <후보>^{tree}` 같은
+        읽기 명령으로 직접 확인했다면 별도 reviewer를 기다리지 않고 답할 수 있다.
       from: [{role: reviewer, scope: sibling}, {role: leader, scope: ancestor}]
       otherwise: human
     prompt: 검토 근거를 기록하고 후보가 달라졌으면 다시 검토받는다.

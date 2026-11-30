@@ -3547,7 +3547,10 @@ work-branch push; the line under the picker says what the chosen mode does:
 - **Delegate to an agent** (A) starts a child session to perform the sync or push.
 - **Run commands, agent on failure** (B) tries the commands first and starts a child only
   after execution fails. Pending or refused approval and stale plans do not
-  trigger recovery.
+  trigger recovery. The child runs the same `reposync-merge-push-v2` as A, with
+  the failure output as its `execution_error` input; its `prepare` repairs a
+  conflict through the procedure `reposync-conflict-v2`, and the candidate goes
+  through the same review and approval (docs/local-sync.md).
 
 For A or B, choose a live or held **parent session**. When a mesh leader works
 in this repository, only its leaders are offered: while the child's

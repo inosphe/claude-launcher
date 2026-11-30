@@ -5242,7 +5242,9 @@ def test_a_child_spawn_waits_for_the_spawn_request_block():
         # the coordinator's member worker carries no improv-common rules
         # (claunch-az237.17), so its spawn node says it inline
         "workflows/v2/improv-child-spawn-v2.yaml", "workflows/v2/perf-monitor-v2.yaml",
-        "workflows/v2/reposync-merge-push-v2.yaml", "workflows/improv-worker.yaml",
+        # reposync-merge-push-v2 no longer spawns: its conflict repair is a
+        # procedure it calls (claunch-w1aml)
+        "workflows/improv-worker.yaml",
         "workflows/improv-leader.yaml", "workflows/improv-pm.yaml", "workflows/stack.yaml",
         "workflows/e2e-session-roundtrip.yaml", "prompt_packs/child-agents.md",
         "mesh_install.py",

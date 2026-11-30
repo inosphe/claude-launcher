@@ -56217,7 +56217,7 @@ function wsSyncParentNote(doc) {
 const WS_SYNC_MODE_NOTE = {
   commands: "The daemon runs git here, now. A push waits for an approval card at the top of the page.",
   agent: "Start a child agent in its own worktree to handle sync or push. It inherits the selected parent's settings.",
-  on_failure: "Try the commands first. On failure, start a recovery workflow that returns a tested candidate. Integration and publication require a separate approval.",
+  on_failure: "Try the commands first. On failure, start the same agent workflow as Delegate, given the failure output. It repairs the failure in its own worktree. Integration and publication still need its review and approval.",
 };
 
 function wsSyncAgentControls(st, name) {

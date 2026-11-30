@@ -372,8 +372,9 @@ def test_sync_agent_b_real_conflict_only_delegates_when_enabled(world, monkeypat
         assert _git(world["remote"], "rev-parse", "master") == before
         if mode == "on_failure":
             assert len(assignments) == 1 and doc["status"] == "delegated"
-            assert assignments[0][1]["workflow"] == "reposync-conflict-v2"
-            assert assignments[0][1]["role"] == "worker"
+            # B starts the same run as A, with the failure as its input (claunch-w1aml)
+            assert assignments[0][1]["workflow"] == "reposync-merge-push-v2"
+            assert assignments[0][1]["role"] == "sync-integrator"
             assert assignments[0][1]["cflow_inputs"]["execution_error"]
             assert "base.txt" in doc["operation_error"]
             assert "base.txt" in assignments[0][0].sdef.task
