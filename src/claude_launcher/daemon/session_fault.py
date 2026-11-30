@@ -106,7 +106,7 @@ _RESET_RELATIVE = re.compile(
 #: The HTTP status in "API Error: 412 ...". Reported beside the kind so a
 #: status that has no pattern of its own is still visible, and a kind that
 #: stands for one code (412 -> account_suspended) says which it was.
-_STATUS_CODE = re.compile(r"API Error:\s*(\d{3})\b", re.IGNORECASE)
+_STATUS_CODE = re.compile(r"API Error:\s*(?:HTTP Status\s*)?(\d{3})\b", re.IGNORECASE)
 
 _MONTHS = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
