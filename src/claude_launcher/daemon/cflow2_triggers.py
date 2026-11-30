@@ -42,6 +42,8 @@ import asyncio
 import os
 import logging
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -851,20 +853,122 @@ def landing_slots(manager: Any, cwds: Sequence[str]) -> Callable[
     return slots
 
 
-def landing_holders(manager: Any, cwds: Sequence[str]) -> Callable[[str, str], List[Any]]:
+#: How long the probe path may answer from a slot scan it did not just take
+#: (claunch-wgr5o). ``claunch gate landing-target`` walks the same Router a
+#: push does, and every call read every slot again -- 1,549 slots, ~4 s per
+#: request, measured by s7458-qf1 while the daemon sat idle between rounds.
+#: Five seconds is short enough that a target which just moved is picked up
+#: by the next probe, and the probe already treats its answer as a
+#: prediction rather than a reservation.
+LANDING_SCAN_TTL = 5.0
+
+
+class _ScanCache:
+    """Short-lived ``HolderIndex`` instances for the probe path.
+
+    A :class:`..cflow2.runtime.HolderIndex` answers as of its first look at
+    each directory, so it cannot outlive the TTL. The key is the collection
+    and the set of directories: the *repo* a caller passes afterwards is a
+    filter this closure applies per call over the same scan
+    (``cflow_landing.common_dir(c) == repo``), so two repositories answered
+    from one scan still get their own answers and the key does not need
+    them.
+
+    A **negative** answer (no holder) is never taken from a cached scan: a
+    run that stood up inside the TTL would otherwise be invisible for the
+    rest of it, and that misses a receiver instead of naming a wrong one.
+    The closure re-reads once, in the same request, and the fresh index
+    replaces the cached one -- so "nobody" always comes from a scan taken
+    for that answer, and a stream of negatives costs one scan each.
+
+    Not used by :func:`push_landing`: that writes to a receiver's queue and
+    keeps its own fresh routing. ``scans``/``hits``/``misses`` are counters
+    for tests and for reading a measurement, not state anything branches on.
+
+    ``PROBE_SCAN_CACHE`` is one instance for the whole process, not one per
+    app and not one per request, so a test that drives
+    ``api._landing_target`` twice with the same directory set inside the TTL
+    reads the first call's scan instead of taking its own; a test about what
+    a scan *contains* builds its own ``_ScanCache`` (or clears the module
+    one) rather than relying on a fresh scan per call.
+    """
+
+    def __init__(self, ttl: float = LANDING_SCAN_TTL, clock=None) -> None:
+        self.ttl = float(ttl)
+        self._clock = clock or time.monotonic
+        self._lock = threading.Lock()
+        self._entries: Dict[Any, Tuple["runtime.HolderIndex", float]] = {}
+        self.scans = 0
+        self.hits = 0
+        self.misses = 0
+
+    def key(self, cwds: Sequence[str]) -> Tuple[str, Tuple[str, ...]]:
+        return (LANDING, tuple(sorted({str(c) for c in cwds})))
+
+    def get(self, key: Any) -> Tuple[Optional["runtime.HolderIndex"], bool]:
+        with self._lock:
+            found = self._entries.get(key)
+            if found is not None and self._clock() - found[1] < self.ttl:
+                self.hits += 1
+                return found[0], True
+            self.misses += 1
+            return None, False
+
+    def put(self, key: Any, index: "runtime.HolderIndex") -> None:
+        with self._lock:
+            self.scans += 1
+            now = self._clock()
+            for stale in [k for k, (_, born) in self._entries.items()
+                          if now - born >= self.ttl]:
+                del self._entries[stale]
+            self._entries[key] = (index, now)
+
+    def stats(self) -> Dict[str, Any]:
+        with self._lock:
+            return {"scans": self.scans, "hits": self.hits,
+                    "misses": self.misses, "ttl": self.ttl,
+                    "entries": len(self._entries)}
+
+
+#: The probe path's cache (``_landing_target``). The push path builds its
+#: own fresh closure per request.
+PROBE_SCAN_CACHE = _ScanCache()
+
+
+def landing_holders(manager: Any, cwds: Sequence[str], *,
+                    scan_cache: Optional[_ScanCache] = None) -> Callable[[str, str], List[Any]]:
     """The ``holders`` a :class:`.landing_route.Router` reads for a v2 push:
     each live v2 run of a session that declares ``landing`` and each v1 run
     that declares ``landing_queue:``, in a checkout of the worker's
-    repository, ordered by directory then run."""
+    repository, ordered by directory then run.
+
+    ``scan_cache`` lets the probe path reuse a recent slot scan
+    (:class:`_ScanCache`, claunch-wgr5o): within the TTL the v2 half is
+    answered from the scan the last probe took, and a "nobody" answer is
+    re-read once before it is returned. The v1 half is read per call as it
+    always was, and a caller that passes no cache -- every push -- gets the
+    fresh reading this function has always given."""
     from ..cflow2 import store as cstore
     from .landing_route import Holder
 
-    # One reading of the slots for every session this closure is asked about:
-    # a Router walks ancestors and the merger grant asks for every live member
-    # (claunch-cb65c). The closure lives for one route or one grant pass.
-    index = runtime.HolderIndex(LANDING)
+    key = scan_cache.key(cwds) if scan_cache is not None else None
+    hit = False
+    state: Dict[str, Any] = {"index": None, "hit": False, "rechecked": False}
+    if scan_cache is not None:
+        found, hit = scan_cache.get(key)
+        state["index"] = found
+        state["hit"] = hit
+    if state["index"] is None:
+        # One reading of the slots for every session this closure is asked
+        # about: a Router walks ancestors and the merger grant asks for every
+        # live member (claunch-cb65c). The closure lives for one route, one
+        # grant pass, or -- with a cache -- one TTL.
+        state["index"] = runtime.HolderIndex(LANDING)
+        if scan_cache is not None:
+            scan_cache.put(key, state["index"])
 
-    def holders(session: str, repo: Optional[str]) -> List[Holder]:
+    def ask(session: str, repo: Optional[str]) -> List[Holder]:
+        index = state["index"]
         out: List[Holder] = []
         for c, sc in sorted(set(v2_holders(LANDING, session,
                                            list(cwds) + session_cwds(manager, session),
@@ -875,6 +979,19 @@ def landing_holders(manager: Any, cwds: Sequence[str]) -> Callable[[str, str], L
             if repo is None or cflow_landing.common_dir(c) == repo:
                 out.append(Holder(c, run, run is None, "v1"))
         return sorted(out, key=lambda h: (h.cwd, h.run or ""))
+
+    def holders(session: str, repo: Optional[str]) -> List[Holder]:
+        out = ask(session, repo)
+        if out or not state["hit"] or state["rechecked"]:
+            return out
+        # The scan that said "nobody" may be the one taken before this
+        # session's run stood up. Read once more, for this answer, before
+        # concluding there is no receiver (claunch-wgr5o).
+        state["rechecked"] = True
+        state["index"] = runtime.HolderIndex(LANDING)
+        if scan_cache is not None:
+            scan_cache.put(key, state["index"])
+        return ask(session, repo)
     return holders
 
 

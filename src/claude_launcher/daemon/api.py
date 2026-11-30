@@ -10418,7 +10418,15 @@ def _landing_target(manager: Any, mesh: Any, cwds: Sequence[str], cwd: str,
     # no queue: without it both read "has no run in this repository that
     # declares a landing queue" (claunch-az237.6). The gate re-asks on a
     # ``deferred`` answer instead of reporting no target.
-    router = Router(manager, mesh, cflow2_triggers.landing_holders(manager, cwds),
+    #
+    # The probe shares one slot scan for a few seconds (claunch-wgr5o): this
+    # endpoint is asked per landing request, and every call re-read 1,549
+    # slots (~4 s). The cache is the probe's alone -- ``push_landing`` still
+    # routes off a scan taken for its own push -- and a "nobody" answer is
+    # never returned from a scan the cache handed over (see _ScanCache).
+    router = Router(manager, mesh,
+                    cflow2_triggers.landing_holders(manager, cwds,
+                                                    scan_cache=cflow2_triggers.PROBE_SCAN_CACHE),
                     slots=cflow2_triggers.landing_slots(manager, cwds))
     # ``scope`` is the run's slot (``s7051@main``); the Router reads mesh
     # membership by session name, as ``push_landing`` passes it, so a slot
