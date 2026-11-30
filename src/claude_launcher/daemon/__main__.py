@@ -863,10 +863,22 @@ async def _serve(
     # fall back to the next executor and nothing types into a v2 driver.
     cflow2_clock = None
     if cflow2_clock_mod.enabled():
+        from . import mcp_endpoint as mcp_endpoint_mod
+
+        # A waited-on driver's MCP liveness (claunch-5qb5u): seconds since its
+        # last /mcp call, or None when this daemon holds no session for it.
+        # The endpoint is installed with the app (api.create_app) and may be
+        # absent in a build that never wired it; then the signal stays off.
+        def _mcp_idle(session: str) -> Optional[float]:
+            endpoint = app.get(mcp_endpoint_mod.APP_KEY)
+            read = getattr(endpoint, "mcp_idle_seconds", None)
+            return read(session) if callable(read) else None
+
         cflow2_clock = cflow2_clock_mod.Cflow2Clock(
             manager, poll=cflow2_clock_mod.poll_from(), mesh=mesh_manager,
             # the re-nudge records outlive a restart (claunch-trh9f.5)
             renudge_store=paths.daemon_dir() / cflow2_clock_mod.RENUDGE_STORE,
+            mcp_idle=_mcp_idle,
         )
         cflow2_clock.start()
         # A session's side runs end with it (docs/cflow-v2.md 2.9).

@@ -148,6 +148,17 @@ DEFERRED_KEY = "_deferred_attempts"
 #: re-nudge.
 DEFAULT_RENUDGE_INTERVAL = 600.0
 
+#: How long a run may wait on its driver without a single ``/mcp`` call from
+#: that session before its person is told once (claunch-5qb5u), in seconds.
+#: A typed notice arriving proves the terminal got the text, not that the
+#: driver can answer: in the s7458 stall the re-nudges landed and the
+#: harness's MCP connection was broken for 7h25m. The clock reads
+#: ``Endpoint.mcp_idle_seconds``; None (this daemon holds no MCP session for
+#: the driver) counts as stale once the wait itself has stood this long. One
+#: card per wait, never repeated -- the re-nudge cost decision
+#: (claunch-3sen5) stays as it is. A module constant so a test can patch it.
+MCP_LIVENESS_AFTER = 900.0
+
 #: How long a landing request may stand unanswered before the person at the
 #: driver's session is told, in seconds (claunch-az237.20). The wait itself no
 #: longer has a cap, so the person is what bounds it: they hear once the wait
@@ -352,6 +363,7 @@ class Cflow2Clock:
         context_left: Optional[Callable[[Any], Tuple[Optional[int], str]]] = None,
         fork_min_context: Optional[int] = None,
         renudge_store: Optional[Path] = None,
+        mcp_idle: Optional[Callable[[str], Optional[float]]] = None,
     ) -> None:
         self.manager = manager
         #: The mesh manager a landing request's leader fallback reads
@@ -480,6 +492,22 @@ class Cflow2Clock:
         #: Where the three re-nudge records live across restarts (None: in
         #: memory only -- tests, and a clock built without a daemon home).
         self.renudge_store = renudge_store
+        #: ``(session) -> seconds since that session's last /mcp call, or
+        #: None`` for the MCP liveness signal (claunch-5qb5u); None disables
+        #: it (a clock built without an endpoint: tests stub it).
+        self.mcp_idle = mcp_idle
+        #: ``(cwd, scope) -> (wait identity, when that wait was first seen)``
+        #: for the MCP liveness signal. A new wait restarts the count.
+        self._mcp_since: Dict[Tuple[str, str], Tuple[Tuple[str, ...], float]] = {}
+        #: ``(cwd, scope) -> the wait (``_wait_identity``) whose person was
+        #: already told the driver's MCP looks dead. One card per wait.
+        self._mcp_told: Dict[Tuple[str, str], Tuple[str, ...]] = {}
+        #: ``(cwd, name, why, detail)`` of notices that did not reach their
+        #: driver, waiting for the scan thread to write them into the journal
+        #: (claunch-5qb5u). Filled by :meth:`_deliver`, which also runs on the
+        #: event loop.
+        self._delivery_failures: "collections.deque[Tuple[str, str, str, Optional[str]]]" = \
+            collections.deque()
         #: The serialised records last written, so a pass that changed
         #: nothing writes nothing.
         self._renudge_saved: Optional[str] = None
@@ -810,26 +838,78 @@ class Cflow2Clock:
         assert self.probe_runner is not None
         return self.probe_runner(probe, cwd, *args, **kwargs)
 
-    def _deliver(self, cwd: str, name: str, text: str) -> None:
+    def _deliver(self, cwd: str, name: str, text: str) -> bool:
+        """Type ``text`` into the session driving the run in ``(cwd, name)``.
+
+        Returns whether a session took the notice. Every way it does not land
+        is journalled as ``delivery_failed`` with a ``why`` a reader can count
+        on (claunch-5qb5u): ``no_session`` (the manager does not hold the
+        slot's session), ``exited`` (it ended), ``held`` (a held session's
+        wake was refused), ``queue`` (``queue_delivery`` raised). This used to
+        swallow the error into the log and return nothing, so the one
+        re-nudge of a wait (claunch-3sen5) could miss its driver with no trace
+        anywhere -- and the run sat at its choose showing ``running``."""
         # a side run's slot (``s1+stack``) or a nested run's is driven by the
         # session of its main slot (doc 2.9)
         if not cstore.is_own(name):
-            return
+            return False
         try:
             session = self.manager.get(cstore.session_of(name))
-        except Exception:
-            return
+        except Exception as exc:
+            self._delivery_failed(cwd, name, "no_session", exc)
+            return False
         if getattr(session, "exited", True):
             # A held driver wakes for its notice (claunch-5l35i).
             if getattr(session, "held_at", None):
-                self.manager.wake_soon(session.sdef.name, by="cflow2",
-                                       deliver=text)
-            return
+                try:
+                    self.manager.wake_soon(session.sdef.name, by="cflow2",
+                                           deliver=text)
+                except Exception as exc:
+                    self._delivery_failed(cwd, name, "held", exc)
+                    return False
+                return True
+            self._delivery_failed(cwd, name, "exited", None)
+            return False
         try:
             with delivery_wake("cflow2"):
                 session.queue_delivery(text)
-        except Exception:
-            log.exception("cflow2 notice delivery to %r failed", name)
+        except Exception as exc:
+            self._delivery_failed(cwd, name, "queue", exc)
+            return False
+        return True
+
+    def _delivery_failed(self, cwd: str, name: str, why: str,
+                         exc: Optional[BaseException]) -> None:
+        """Record one notice that did not reach its driver (claunch-5qb5u).
+
+        ``why`` is one of ``no_session`` / ``exited`` / ``held`` / ``queue``
+        (see :meth:`_deliver`), so a later read of the run can tell "nobody
+        was there" from "the session ended" without parsing prose. The record
+        is queued for the scan thread (:meth:`_drain_delivery_failures`);
+        writing the journal here could block the daemon's event loop.
+        """
+        if exc is not None:
+            log.warning("cflow2 notice delivery to %r failed (%s): %s", name, why, exc)
+        else:
+            log.info("cflow2 notice for %r not typed (%s)", name, why)
+        # Collected, not written here: some notices are delivered on the
+        # daemon's event loop, and a journal write is an fsync. The scan
+        # thread drains this into the journal (``_drain_delivery_failures``),
+        # so a failed delivery never holds the loop.
+        self._delivery_failures.append(
+            (cwd, name, why, str(exc)[:300] if exc is not None else None))
+
+    def _drain_delivery_failures(self) -> None:
+        """Write the delivery failures collected since the last pass into
+        their runs' journals (claunch-5qb5u). Best effort: a store that cannot
+        be written only logs."""
+        while self._delivery_failures:
+            cwd, name, why, detail = self._delivery_failures.popleft()
+            try:
+                runtime.note("delivery_failed", cwd=cwd, scope=name, why=why,
+                             detail=detail)
+            except Exception:  # noqa: BLE001 - the journal is not the delivery
+                log.exception("cflow2 could not journal a delivery failure for %r", name)
 
     # -- side runs (doc 2.9) --------------------------------------------
     def session_exited(self, session: Any) -> None:
@@ -1299,6 +1379,7 @@ class Cflow2Clock:
         self._mark()
         notices: List[Notice] = []
         try:
+            self._drain_delivery_failures()
             cwds = self.cwds()
             self._cwds = cwds
             self._beat(force=True)
@@ -1530,6 +1611,8 @@ class Cflow2Clock:
             self._renudge_step.pop((cwd, scope), None)
             self._landing_notified.pop((cwd, scope), None)
             self._landing_check_at.pop((cwd, scope), None)
+            self._mcp_since.pop((cwd, scope), None)
+            self._mcp_told.pop((cwd, scope), None)
             # and off the file at once: the 7-day TTL is only for what this
             # never reaches (claunch-trh9f.5)
             self._save_renudge()
@@ -1571,6 +1654,7 @@ class Cflow2Clock:
             told = True
         told = self._batch_open(cwd, scope, payload, clock_now, notices, told)
         self._renudge(cwd, scope, payload, clock_now, notices, told)
+        self._mcp_liveness(cwd, scope, payload, clock_now)
         # Taken now, not only at the end of the pass: a step below that raises
         # would leave the old set, and every later pass would announce the
         # same closed delegation again.
@@ -1915,6 +1999,86 @@ class Cflow2Clock:
             self._renudge_once(cwd, scope, payload, clock_now, notices, told)
         finally:
             self._save_renudge()
+
+    # -- MCP liveness of a waited-on driver (claunch-5qb5u) ------------------
+
+    def _mcp_liveness(self, cwd: str, scope: str, payload: Dict[str, Any],
+                      clock_now: float) -> None:
+        """Tell the person once when the driver a run waits on has not called
+        ``/mcp`` for :data:`MCP_LIVENESS_AFTER` (claunch-5qb5u).
+
+        A typed re-nudge arriving proves the terminal took the text; it does
+        not prove the driver can answer. In the s7458 stall the notices
+        landed and the harness's MCP connection was broken for 7h25m, and the
+        run showed ``running`` the whole time. The clock therefore reads the
+        endpoint's idle age (``mcp_idle``) for a driver the run is waiting on,
+        records what it saw as ``driver_mcp_stale`` in the journal, and leaves
+        one card on the driver's session -- the door
+        :meth:`landing_wait_notices` uses for a person -- once per wait.
+
+        The age is only trusted once the wait itself has stood the threshold,
+        so a session that was just spawned (no MCP session yet, ``None``) is
+        not reported before a healthy harness would have called in. ``None``
+        after that is stale: this daemon holds no MCP session for the driver.
+        """
+        key = (cwd, scope)
+        if self.mcp_idle is None or not _waits_on_driver(payload, standby=False):
+            self._mcp_since.pop(key, None)
+            self._mcp_told.pop(key, None)
+            return
+        identity = _wait_identity(payload)
+        seen = self._mcp_since.get(key)
+        if seen is None or seen[0] != identity:
+            seen = (identity, clock_now)
+            self._mcp_since[key] = seen
+        if clock_now - seen[1] < MCP_LIVENESS_AFTER:
+            return
+        if self._mcp_told.get(key) == identity:
+            return  # this wait already told its person; never repeat it
+        if self._driver_faulted(scope):
+            # A fault (a usage limit, a rejected login) is a known reason the
+            # driver cannot answer; "the MCP connection looks dead" would
+            # point the person at the wrong thing. The fault label already
+            # says it (session_fault, claunch-ijot0).
+            return
+        driver = str(payload.get("driver") or "") or _name(scope)
+        try:
+            idle = self.mcp_idle(cstore.session_of(driver))
+        except Exception:  # noqa: BLE001 - a broken reader is not a finding
+            return
+        if idle is not None and float(idle) < MCP_LIVENESS_AFTER:
+            return
+        self._mcp_told[key] = identity
+        waited = max(0, int(clock_now - seen[1]))
+        with contextlib.suppress(Exception):
+            # ``runtime.note`` drops None fields, so the absence of an MCP
+            # session is recorded as a value (``mcp_session: false``) and the
+            # age only when there is one -- a reader never has to infer it.
+            runtime.note("driver_mcp_stale", cwd=cwd, scope=scope, driver=driver,
+                         mcp_session=idle is not None,
+                         idle_seconds=None if idle is None else round(float(idle), 1),
+                         waited_seconds=waited, threshold=MCP_LIVENESS_AFTER,
+                         detail="the run waits on a driver with no /mcp call to "
+                                "this daemon within the threshold; a typed notice "
+                                "says the text arrived, not that the driver can answer")
+        try:
+            session = self.manager.get(cstore.session_of(driver))
+        except Exception:  # noqa: BLE001 - no session, no card
+            session = None
+        if session is None or not hasattr(session, "notify"):
+            return
+        last = ("this daemon has seen no /mcp call" if idle is None
+                else f"last /mcp {int(float(idle)) // 60}분 전")
+        text = (f"MCP 연결 의심 — 드라이버 {driver}가 {last}. "
+                f"런 {scope}이(가) {waited // 60}분째 이 세션을 기다린다. "
+                "대화가 안 되면 CLAUNCH_MCP_TOKEN으로 같은 /mcp를 직접 호출하라.")
+        try:
+            session.notify(text, ttl=120.0, level="warn")
+        except Exception:  # noqa: BLE001 - a failed card is not a failed pass
+            log.exception("cflow2 clock: MCP liveness card for %r failed", driver)
+            return
+        log.info("cflow2 clock: driver %r has no /mcp use for %s s; the person was told",
+                 driver, "unknown" if idle is None else int(float(idle)))
 
     # -- re-nudge records across restarts (claunch-trh9f.5) ------------------
 
@@ -2700,6 +2864,11 @@ WHY_DELEGATION = "a delegated node returned -- a child session or a receipt fini
 WHY_NUDGE = ("the run is still waiting on you -- the clock nudges a waiting "
              "driver once, after an interval, and then leaves it alone "
              "(claunch-slia4.1, claunch-3sen5)")
+#: The re-nudge's one fallback line (claunch-5qb5u): a notice typing into the
+#: terminal is not proof the harness connection works, and in the s7458 stall
+#: the driver could only answer by calling the endpoint directly.
+_FALLBACK_LINE = ("폴백: 대화가 안 되면 같은 /mcp 엔드포인트를 CLAUNCH_MCP_TOKEN으로 직접 "
+                  "호출하라 ($CLAUNCH_MCP_URL, 헤더 X-Claunch-Session: <이 세션>).")
 
 
 def _driver_runs(entry: Dict[str, Any]) -> bool:
@@ -2810,6 +2979,7 @@ def moved_block(scope: str, payload: Dict[str, Any], why: str = WHY_CLOCK) -> st
         f"run: {scope} ({payload.get('workflow')}, {payload.get('run')})",
         f"waiting on you: {', '.join(str(a) for a in at)}",
         f"protocol: the run moved on its own ({why}). Call flow_status and continue.",
+        *([_FALLBACK_LINE] if why == WHY_NUDGE else []),
         "---"])
 
 

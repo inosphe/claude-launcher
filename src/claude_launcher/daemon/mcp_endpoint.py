@@ -509,6 +509,25 @@ class Endpoint:
         with self._lock:
             return sum(1 for m in self._mcp.values() if session is None or m.session == session)
 
+    def mcp_idle_seconds(self, session: str) -> Optional[float]:
+        """Seconds since ``session`` last used ``/mcp`` here, or ``None``.
+
+        ``None`` means this daemon holds no live MCP session for ``session``
+        -- either the harness never initialized one or the idle sweep
+        (:data:`MCP_SESSION_IDLE`) dropped it, which is itself proof it has not
+        been used for longer than :data:`MCP_SESSION_IDLE`.
+
+        The cflow2 clock reads this to tell a driver that is merely busy from
+        one whose MCP connection is broken: a typed notice arriving proves the
+        channel to the terminal, not the driver's ability to answer
+        (claunch-5qb5u). Read with this endpoint's own clock, so the value is
+        an age and the caller never mixes clock domains.
+        """
+        now = self._clock()
+        with self._lock:
+            used = [m.last_used for m in self._mcp.values() if m.session == session]
+        return now - max(used) if used else None
+
     async def _await_restored(self, session: str) -> None:
         """Wait out a boot restore that has not adopted ``session`` yet.
 
