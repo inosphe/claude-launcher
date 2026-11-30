@@ -1624,3 +1624,144 @@ def test_the_round_report_is_told_where_the_hashes_already_are(path):
 
     assert "claunch commits" in report_spec.SKILL_MD
     assert "round-report" in wrapup["instructions"]
+
+
+# --------------------------------------------------------------------------- #
+# the common-dir cache: one fork per directory, not one per TTL (claunch-eg4gk)
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def common_dir_forks(monkeypatch):
+    """Count ``rev-parse --git-common-dir`` forks without running git.
+
+    What the cache exists to save is exactly this fork, so the tests count the
+    question rather than the answer. ``answers`` maps a cwd to the stdout the
+    real run would print; a missing key answers a common dir, a ``None`` answer
+    is git failing."""
+    monkeypatch.setattr(session_commits, "_rail_dirs", {})
+    forks = []
+    answers: dict = {}
+
+    def fake_git(cwd, *args, **kw):
+        assert args[:1] == ("rev-parse",), args
+        forks.append(cwd)
+        return answers.get(cwd, "/some/where/.git\n")
+
+    monkeypatch.setattr(session_commits, "_git", fake_git)
+    return forks, answers
+
+
+def test_the_common_dir_is_asked_once_per_directory_for_the_process(
+        common_dir_forks, tmp_path):
+    """A path's repository does not change, so a session-list build that reads
+    the same checkout again must not fork git again — the TTL this replaced
+    expired mid-build and asked a second time (claunch-eg4gk)."""
+    forks, _ = common_dir_forks
+    here = tmp_path / "checkout"
+    here.mkdir()
+    assert session_commits._common_dir(str(here)) == "/some/where/.git"
+    for _ in range(5):
+        assert session_commits._common_dir(str(here)) == "/some/where/.git"
+    assert forks == [str(here)]
+
+
+def test_two_directories_are_two_answers(common_dir_forks, tmp_path):
+    forks, answers = common_dir_forks
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    answers[str(two)] = "/else/where/.git\n"
+    assert session_commits._common_dir(str(one)) == "/some/where/.git"
+    assert session_commits._common_dir(str(two)) == "/else/where/.git"
+    assert forks == [str(one), str(two)]
+
+
+def test_a_missing_directory_is_not_asked_about_and_is_asked_once_it_exists(
+        common_dir_forks, tmp_path):
+    """No directory means no git process to start. The remembered miss does
+    not hide the directory that is created a moment later."""
+    forks, _ = common_dir_forks
+    here = tmp_path / "not-yet"
+    assert session_commits._common_dir(str(here)) is None
+    assert forks == []
+    here.mkdir()
+    assert session_commits._common_dir(str(here)) == "/some/where/.git"
+    assert forks == [str(here)]
+
+
+def test_a_failed_read_is_held_for_the_miss_ttl_and_then_retried(
+        common_dir_forks, monkeypatch, tmp_path):
+    """A failure is not a fact. A broken checkout must not cost one fork per
+    row of one build, and a git that was busy must not be believed forever."""
+    forks, answers = common_dir_forks
+    here = tmp_path / "checkout"
+    here.mkdir()
+    answers[str(here)] = None
+    assert session_commits._common_dir(str(here)) is None
+    assert session_commits._common_dir(str(here)) is None
+    assert len(forks) == 1
+    monkeypatch.setattr(session_commits, "COMMON_DIR_MISS_TTL", 0)
+    answers[str(here)] = "/now/there/.git\n"
+    assert session_commits._common_dir(str(here)) == "/now/there/.git"
+    assert len(forks) == 2
+    assert session_commits._common_dir(str(here)) == "/now/there/.git"
+    assert len(forks) == 2  # the success that replaced it is permanent
+
+
+def test_a_path_cut_again_is_asked_again(common_dir_forks, monkeypatch, tmp_path):
+    """A freed path re-used as another repository's worktree is a different
+    directory answering a different question. The identity the cache keeps is
+    what tells the two apart, so the new worktree is not handed the old
+    repository's common dir."""
+    forks, answers = common_dir_forks
+    here = tmp_path / "checkout"
+    here.mkdir()
+    monkeypatch.setattr(session_commits, "_dir_ident", lambda cwd: (1, 11))
+    answers[str(here)] = "/first/repo/.git\n"
+    assert session_commits._common_dir(str(here)) == "/first/repo/.git"
+    monkeypatch.setattr(session_commits, "_dir_ident", lambda cwd: (1, 12))
+    answers[str(here)] = "/second/repo/.git\n"
+    assert session_commits._common_dir(str(here)) == "/second/repo/.git"
+    assert len(forks) == 2
+
+
+def test_a_second_build_asks_git_for_no_common_dir(repo, fresh_rail, monkeypatch):
+    """The round's completion criterion, measured the way it is stated: the
+    first build forks ``rev-parse`` for the directory, the second build forks
+    it zero times."""
+    commit(repo, "feat: a", session="s1")
+    asks = []
+    real = session_commits._git
+
+    def counting(cwd, *args, **kw):
+        if args[:1] == ("rev-parse",) and "--git-common-dir" in args:
+            asks.append(cwd)
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(session_commits, "_git", counting)
+    session_commits.rail(str(repo), "s1")
+    assert len(asks) == 1
+    session_commits.rail(str(repo), "s1")
+    assert len(asks) == 1
+
+
+def test_the_cap_gives_up_misses_before_it_gives_up_answers(
+        common_dir_forks, monkeypatch, tmp_path):
+    """The table is bounded, and what the bound costs decides which entries
+    go. A miss is re-read with one fork; a success is the reason the fork is
+    not paid per row, so a full table drops the stale misses first."""
+    forks, answers = common_dir_forks
+    monkeypatch.setattr(session_commits, "_RAIL_DIRS_MAX", 2)
+    monkeypatch.setattr(session_commits, "COMMON_DIR_MISS_TTL", 0)
+    missing = tmp_path / "missing"
+    one, two = tmp_path / "one", tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    assert session_commits._common_dir(str(missing)) is None
+    assert session_commits._common_dir(str(one)) == "/some/where/.git"
+    # Filling the table past its bound evicts the miss, not the success.
+    answers[str(two)] = "/two/where/.git\n"
+    assert session_commits._common_dir(str(two)) == "/two/where/.git"
+    forks.clear()
+    assert session_commits._common_dir(str(one)) == "/some/where/.git"
+    assert session_commits._common_dir(str(two)) == "/two/where/.git"
+    assert forks == []  # both answers survived the eviction

@@ -34,6 +34,7 @@ import hashlib
 import json
 import logging
 import re
+import stat
 import subprocess
 import threading
 import time
@@ -259,9 +260,32 @@ _RAIL_FORMAT = _FS.join(
     ["%H", "%h", "%s", f"%(trailers:key={SESSION_TRAILER},valueonly)"]
 ) + _RS
 
+#: Seconds a *failed* common-dir read is kept before it is asked again. A
+#: success does not expire: a path's repository does not change while the
+#: path is the same directory, and the daemon reads the same working
+#: directories on every session-list build, so re-asking costs a fork and
+#: returns the answer it already had. A failure is different — git busy, a
+#: directory being created, no repository there yet — so it is retried.
+#: Same rule as
+#: :data:`claude_launcher.daemon.work_checkout.REPO_MISS_TTL`, which keeps its
+#: misses for 30 s; this cache keeps the 60 s it already used, so a broken
+#: checkout costs no more than it did before.
+COMMON_DIR_MISS_TTL = RAIL_TTL
+
+#: Distinct working directories whose common dir is remembered. Reaching it
+#: takes a daemon that has seen 4096 different checkouts in one process; the
+#: cap only has to keep a long-lived process bounded.
+_RAIL_DIRS_MAX = 4096
+
 _rail_lock = threading.RLock()
-#: cwd -> (expires, common dir or None)
-_rail_dirs: Dict[str, Tuple[float, Optional[str]]] = {}
+#: cwd -> (common dir or None, when it was asked, the directory's identity)
+#:
+#: The identity is ``(st_dev, st_ino)`` of the cwd at the time it was asked,
+#: so a success is answered for the same directory and asked again when the
+#: path has been removed and re-cut (a new worktree at a freed path belongs to
+#: whatever repository cut it, not to the one that answered before).
+#: ``None`` means the path was not a directory when it was asked.
+_rail_dirs: Dict[str, Tuple[Optional[str], float, Optional[Tuple[int, int]]]] = {}
 #: common dir -> snapshot dict
 _rail_snaps: Dict[str, Dict[str, object]] = {}
 
@@ -282,20 +306,44 @@ def _git(cwd: str, *args: str, stdin: Optional[str] = None) -> Optional[str]:
     return proc.stdout if proc.returncode == 0 else None
 
 
+def _dir_ident(cwd: str) -> Optional[Tuple[int, int]]:
+    try:
+        st = Path(cwd).stat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode):
+        return None
+    return (st.st_dev, st.st_ino)
+
+
 def _common_dir(cwd: str) -> Optional[str]:
     now = time.monotonic()
+    ident = _dir_ident(cwd)
     with _rail_lock:
         hit = _rail_dirs.get(cwd)
-        if hit and hit[0] > now:
-            return hit[1]
+        if (
+            hit is not None
+            and hit[2] == ident
+            and (hit[0] is not None or now - hit[1] < COMMON_DIR_MISS_TTL)
+        ):
+            return hit[0]
     found: Optional[str] = None
-    if Path(cwd).is_dir():
+    if ident is not None:
         out = _git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
         found = out.strip() or None if out else None
     with _rail_lock:
-        if len(_rail_dirs) >= 4096:
-            _rail_dirs.clear()
-        _rail_dirs[cwd] = (now + RAIL_TTL, found)
+        if len(_rail_dirs) >= _RAIL_DIRS_MAX:
+            # A miss is cheap to lose (one fork buys the answer back); a
+            # success is what the cache is for, so the cap drops misses first
+            # and the oldest remembered directories only if that is not enough.
+            for key in [k for k, v in _rail_dirs.items()
+                        if v[0] is None and now - v[1] >= COMMON_DIR_MISS_TTL]:
+                del _rail_dirs[key]
+            if len(_rail_dirs) >= _RAIL_DIRS_MAX:
+                oldest = sorted(_rail_dirs, key=lambda k: _rail_dirs[k][1])
+                for key in oldest[: len(oldest) // 4 + 1]:
+                    del _rail_dirs[key]
+        _rail_dirs[cwd] = (found, now, ident)
     return found
 
 
