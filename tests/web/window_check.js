@@ -161,7 +161,9 @@ new Function(
   "answer", "tx",
   stubs
   + constBlock("WINDOW_LIMIT_GROUPS") + constBlock("WINDOW_LIMIT_ROWS")
-  + "const hiddenSkippedPolls = new Map();\n" + slice("visiblePoll")
+  + "const hiddenSkippedPolls = new Map();\n"
+  + "let windowPoolFocusWatched = null;\nlet windowPointerDown = false;\n"
+  + slice("watchWindowPoolFocus") + slice("poolTyping") + slice("visiblePoll")
   + slice("openWindowPage") + slice("stopWindowPoll")
   + slice("refreshWindow") + slice("windowOwner") + slice("windowAge")
   + slice("windowVerdictText") + slice("windowVerdictBlock")

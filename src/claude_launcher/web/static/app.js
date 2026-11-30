@@ -43620,6 +43620,7 @@ function windowPoolSection(pool) {
   // One component: a worker list is short, and a form inside it is replaced
   // with the section instead of reconciled row by row.
   const box = el("section", "window-section window-pool");
+  box.dataset.key = "pool";
   const head = el("div", "window-section-head");
   head.appendChild(el("h3", null, tx("pool.title")));
   head.appendChild(el("span", "window-count", String(pool.workers.length)));
@@ -43752,10 +43753,13 @@ function renderWindow(force) {
   const focusLimit = act && view.contains(act) && act.dataset ? act.dataset.limit : null;
   // The pool section is replaced on the same polls (its ages tick), and a
   // browser fires `change` on a focused field that is removed: that would save
-  // a half-typed value and lose the caret. A poll waits while a pool number
-  // field has focus; the next one after it is left draws. Only the settings
-  // card's own save (force) draws through, with the value it just committed.
-  if (!force && act && view.contains(act) && poolTyping(act)) return;
+  // a half-typed value and lose the caret. While a pool number field has
+  // focus only that section is held (morph.js data-morph="keep"); the rest of
+  // the page keeps drawing. The held section draws when the field is left
+  // (watchWindowPoolFocus). The settings card's own save (force) draws through,
+  // with the value it just committed.
+  const held = !force && act && view.contains(act) && poolTyping(act) ? act.closest(".window-pool") : null;
+  watchWindowPoolFocus(view);
   // The same state draws nothing, and a state that moved is reconciled
   // section by section (morph.js); the page removed 3.5-4 k elements in 32 s
   // of polls that brought the same answer (claunch-t3v77.1).
@@ -43765,13 +43769,47 @@ function renderWindow(force) {
   if (!M) view.innerHTML = "";
   try {
     renderWindowInto(staged);
+    const fresh = M && held && staged.querySelector(".window-pool");
+    if (fresh) fresh.dataset.morph = "keep";
   } finally {
     if (M) M.commit(view, staged);
   }
+  // The held section was not drawn from these parts: the same parts must
+  // draw it when the field is left.
+  if (M && held) M.invalidate(view);
   if (focusLimit) {
     const again = view.querySelector(`input[data-limit="${focusLimit}"]`);
     if (again && !again.disabled && document.activeElement !== again) again.focus();
   }
+}
+
+/* The held pool section draws when focus leaves its number field: the draw
+   the poll would have made up to 5 s later. A pointer press that took the
+   focus away is still going on (the button under it would be replaced before
+   its click), so the draw waits for the release; focus that moved to another
+   field of the page's own is a draw of its own. */
+let windowPoolFocusWatched = null;
+let windowPointerDown = false;
+function watchWindowPoolFocus(view) {
+  if (windowPoolFocusWatched === view || !view.addEventListener) return;
+  windowPoolFocusWatched = view;
+  const release = () => { windowPointerDown = false; };
+  if (typeof document !== "undefined" && document.addEventListener) {
+    document.addEventListener("pointerdown", () => { windowPointerDown = true; }, true);
+    document.addEventListener("pointerup", release, true);
+    document.addEventListener("pointercancel", release, true);
+  }
+  view.addEventListener("focusout", (ev) => {
+    if (!windowPageOpen || !poolTyping(ev.target)) return;
+    const next = ev.relatedTarget;
+    if (next && view.contains(next) && poolTyping(next)) return;
+    const draw = () => { if (windowPageOpen) renderWindow(); };
+    // After the event: the browser is still moving focus away from the node.
+    setTimeout(() => {
+      if (!windowPointerDown) { draw(); return; }
+      document.addEventListener("pointerup", () => setTimeout(draw, 0), { once: true, capture: true });
+    }, 0);
+  });
 }
 
 /* A pool number field: a policy threshold or a settings-card value. */
