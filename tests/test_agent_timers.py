@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -136,6 +137,73 @@ def test_resume_after_pause_shifts_every_timer_by_the_downtime(home):
     assert at.load("s2")[0]["next_due"] == 1600.0 + 100.0
     at.resume_after_pause(now=1110.0)                  # idempotent at the same clock
     assert at.load("s1")[0]["next_due"] == 1700.0
+
+
+def test_start_runs_the_resume_pass_off_the_loop(loop_io_guard, home):
+    """The boot held the loop for the whole resume pass (claunch-1hpmj): the
+    sessions root is globbed, then every ledger is loaded, corrected and
+    saved. ``TimerClock.start`` is that pass's only caller, so its disk work
+    leaves the loop -- a worker thread may open those files, the loop may not.
+    """
+    now = time.time()
+    at.add("s1", every=600, times=3, message="go", now=now - 100.0)
+    at._beat(now - 50.0)                       # the last pass before the stop
+    before = at.load("s1")[0]["next_due"]
+
+    clock = at.TimerClock(None, poll=3600.0)
+
+    async def boot():
+        with loop_io_guard():
+            await clock.start()
+        try:
+            return clock.resumed_pause
+        finally:
+            await clock.shutdown()
+
+    paused = asyncio.run(boot())
+
+    assert 40.0 < paused < 120.0               # about the 50 s since the beat
+    assert at.load("s1")[0]["next_due"] > before
+
+
+def test_the_same_pass_on_the_loop_still_trips_the_guard(loop_io_guard, home):
+    """Control for the test above: the pass called on the loop thread is what
+    the guard reports, so that green is the move and not a blind spot."""
+    import _loop_io_guard
+
+    at.add("s1", every=600, times=3, message="go", now=1000.0)
+    at._beat(1010.0)
+
+    async def on_the_loop():
+        return at.resume_after_pause()
+
+    with loop_io_guard():
+        with pytest.raises(_loop_io_guard.LoopIOError):
+            asyncio.run(on_the_loop())
+
+
+def test_a_second_start_starts_no_second_clock(home, monkeypatch):
+    """The started flag is set before the await, so two starts in one boot
+    (a second caller, or the same one twice) still run the pass once."""
+    passes = []
+    real = at.resume_after_pause
+
+    def counting(*args, **kwargs):
+        passes.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(at, "resume_after_pause", counting)
+    clock = at.TimerClock(None, poll=3600.0)
+
+    async def boot():
+        await clock.start()
+        task = clock._task
+        await clock.start()
+        assert clock._task is task
+        await clock.shutdown()
+
+    asyncio.run(boot())
+    assert len(passes) == 1
 
 
 def test_creating_a_timer_is_a_live_moment_for_the_heartbeat(home):
