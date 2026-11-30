@@ -1,0 +1,29 @@
+cflow: 2
+name: pack-ref-demo
+description: fixture for tests/test_cflow2_pack_refs.py -- ${pack:} in every position ${frag:} takes
+fragments:
+  testing: |
+    Testing policy:
+    ${pack:demo-policy#targeted-first}
+nodes:
+  test:
+    title: Test
+    prompt: |
+      Run the tests.
+      ${frag:testing}
+  report:
+    title: Report
+    prompt: |
+      Write the report.
+      ${pack:demo-policy#receipt}
+body:
+  seq:
+    - test
+    - choose:
+        prompt: |
+          Is the round docs-only?
+          ${pack:demo-policy#docs-only}
+        chooser: user
+        options:
+          docs: {then: report}
+          code: {then: end}

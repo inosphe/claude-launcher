@@ -475,6 +475,81 @@ def text_id(body: str) -> str:
     return digests.text_digest((body or "").strip())
 
 
+# --------------------------------------------------------------------------- #
+# sections: the part of a pack a cflow v2 step inlines (claunch-5flfc)
+# --------------------------------------------------------------------------- #
+#: An ATX heading: up to three spaces, one to six ``#``, then the title.
+_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$")
+#: A section id at the end of a heading's title: ``## Title {#some-id}``.
+_SECTION_ID = re.compile(r"[ \t]*\{#([^}]*)\}$")
+#: A fenced code block's opening or closing line (headings inside do not count).
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+@dataclass(frozen=True)
+class Section:
+    id: str
+    #: The heading line (id removed) and everything under it up to the next
+    #: heading of the same or a higher level; nested headings stay in, with
+    #: their ids removed; trailing blank lines dropped.
+    text: str
+    #: 1-based line of the heading in the pack file.
+    line: int
+
+
+def sections(pack: Pack) -> Dict[str, Section]:
+    """The sections of ``pack`` that declare an id, by id.
+
+    Raises :class:`PackError` for a bad id or an id declared twice -- both
+    are errors in the pack, whoever reads it.
+    """
+    lines = pack.raw.splitlines()
+    m = _FRONT.match(pack.raw)
+    start = pack.raw[:m.end()].count("\n") if m else 0
+    # (index into lines, heading level, id or None) of every heading
+    heads: List[tuple] = []
+    fence = ""
+    for i in range(start, len(lines)):
+        f = _FENCE.match(lines[i])
+        if f:
+            mark = f.group(1)
+            if not fence:
+                fence = mark
+            elif mark[0] == fence[0] and len(mark) >= len(fence):
+                fence = ""
+            continue
+        if fence:
+            continue
+        h = _HEADING.match(lines[i])
+        if not h:
+            continue
+        sid = _SECTION_ID.search(h.group(2) or "")
+        heads.append((i, len(h.group(1)), sid.group(1).strip() if sid else None))
+    at_head = {i for i, _, _ in heads}
+    out: Dict[str, Section] = {}
+    for n, (i, level, sid) in enumerate(heads):
+        if sid is None:
+            continue
+        if not _ID.match(sid):
+            raise PackError(f"{pack.id}.md:{i + 1}: bad section id {sid!r}: lower-case "
+                            "letters, digits and dashes only")
+        if sid in out:
+            raise PackError(f"{pack.id}.md:{i + 1}: section id {sid!r} is already "
+                            f"declared at line {out[sid].line}")
+        end = next((j for j, lv, _ in heads[n + 1:] if lv <= level), len(lines))
+        body = [_without_id(lines[j]) if j in at_head else lines[j] for j in range(i, end)]
+        out[sid] = Section(sid, "\n".join(body).rstrip(), i + 1)
+    return out
+
+
+def _without_id(heading: str) -> str:
+    h = _HEADING.match(heading)
+    title = h.group(2) if h else None
+    if not title:
+        return heading
+    return heading[:h.start(2)] + _SECTION_ID.sub("", title)
+
+
 def opening_block(
     pack_id: str, body: str, source: str = WORKSPACE, *,
     required_by=None, ticked: bool = False, always: bool = False,

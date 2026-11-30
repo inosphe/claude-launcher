@@ -268,27 +268,68 @@ def resolver(cwd: Optional[str] = None):
     return lambda name: find(name, cwd)
 
 
+def pack_dirs(cwd: Optional[str] = None) -> List[Path]:
+    """Where a ``${pack:}`` reference reads prompt packs, nearest first: the
+    workspace's ``.claunch/prompts`` (``cwd`` is the workspace, as for the
+    project layer) and the packs claunch ships -- the order
+    ``prompt_packs.pack_copy`` reads them in."""
+    from .. import prompt_packs
+
+    return [prompt_packs.install_dir(Path(cwd or request_context.cwd())),
+            prompt_packs.PACKAGE_DIR]
+
+
+def pack_resolver(cwd: Optional[str] = None):
+    """A ``resolve_pack`` for :mod:`frontend` bound to ``cwd``: the copy a
+    session created in that workspace is given (``prompt_packs.pack_copy``),
+    ``None`` for a pack that is neither installed there nor shipped."""
+    from .. import prompt_packs
+
+    workspace = Path(cwd or request_context.cwd())
+
+    def resolve(pack_id: str):
+        try:
+            return prompt_packs.pack_copy(workspace, pack_id)
+        except prompt_packs.PackError:
+            return None
+    return resolve
+
+
+def _stamp_dir(directory: Union[str, Path], suffix: str, out: list) -> None:
+    try:
+        names = sorted(n for n in os.listdir(directory) if n.endswith(suffix))
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(str(directory), name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        out.append((path, st.st_mtime_ns, st.st_size))
+
+
+def pack_stamp(cwd: Optional[str] = None) -> tuple:
+    """``(path, mtime_ns, size)`` of every prompt pack in :func:`pack_dirs`."""
+    out: list = []
+    for directory in pack_dirs(cwd):
+        _stamp_dir(directory, ".md", out)
+    return tuple(out)
+
+
 def layer_stamp(cwd: Optional[str] = None) -> tuple:
     """``(path, mtime_ns, size)`` of every ``*.yaml`` in the layers visible
-    from ``cwd``, and of every layout file under each layer's ``layouts/``
-    (a compiled chart embeds the layouts it referenced, so a layout edit has
-    to change the cache key too). A missing directory adds nothing, so two
+    from ``cwd``, of every layout file under each layer's ``layouts/`` (a
+    compiled chart embeds the layouts it referenced, so a layout edit has
+    to change the cache key too), and of every prompt pack a ``${pack:}``
+    reference could read (:func:`pack_dirs`; a chart embeds the sections it
+    referenced, claunch-5flfc). A missing directory adds nothing, so two
     directories with no project layer share one stamp."""
-    out = []
+    out: list = []
     for _layer, base in search_dirs(cwd):
         for directory in (base, Path(base) / layouts.LAYOUT_DIR):
-            try:
-                names = sorted(n for n in os.listdir(directory) if n.endswith(".yaml"))
-            except OSError:
-                continue
-            for name in names:
-                path = os.path.join(str(directory), name)
-                try:
-                    st = os.stat(path)
-                except OSError:
-                    continue
-                out.append((path, st.st_mtime_ns, st.st_size))
-    return tuple(out)
+            _stamp_dir(directory, ".yaml", out)
+    return tuple(out) + pack_stamp(cwd)
 
 
 def _recording(cwd: Optional[str], seen: set):
@@ -308,7 +349,8 @@ def _compile(path: Path, cwd: Optional[str]) -> ir.Chart:
         st = os.stat(path)
     except OSError:
         chart = frontend.compile_file(path, resolve_include=_recording(cwd, seen),
-                                      resolve_layout=layouts.resolver(cwd))
+                                      resolve_layout=layouts.resolver(cwd),
+                                      resolve_pack=pack_resolver(cwd))
         _DEPS[str(path)] = frozenset(seen)
         return chart
     key = (str(path), st.st_mtime_ns, st.st_size, layer_stamp(cwd))
@@ -318,7 +360,8 @@ def _compile(path: Path, cwd: Optional[str]) -> ir.Chart:
             _COMPILED.move_to_end(key)
             return hit
     chart = frontend.compile_file(path, resolve_include=_recording(cwd, seen),
-                                  resolve_layout=layouts.resolver(cwd))
+                                  resolve_layout=layouts.resolver(cwd),
+                                  resolve_pack=pack_resolver(cwd))
     with _COMPILED_LOCK:
         _DEPS[str(path)] = frozenset(seen)
         _COMPILED[key] = chart
