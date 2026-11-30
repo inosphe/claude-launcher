@@ -243,6 +243,21 @@ class LimitsNotEditable(Exception):
 #: How often a queued request re-reads the shared state: a grant made by
 #: another daemon process (or a release there) sets no event in this one.
 SHARED_POLL = 1.0
+#: How long the config-derived caps and limits are reused (claunch-igq4t,
+#: claunch-ig7tu). Every queue pass reads them once per queued entry --
+#: ``_process_queue`` calls ``_blocker`` per entry, and each of those reaches
+#: ``_limits`` twice (through ``_lanes`` and ``_class_width``) -- and each
+#: read used to call ``store.daemon_config()`` twice (once for the caps, once
+#: for the limits). With a queue of ten that was 40 config reads per pass,
+#: which measured 56% of this daemon's stalls of two seconds or longer
+#: (17:37-17:54 boot, thread th-720e46).
+#:
+#: The window equals the config store's own 100 ms read window
+#: (``store._DISK_TTL``): the cache never hides an edit the old code would
+#: have shown, and claunch-ig7tu fixes 100 ms as the acceptable staleness.
+#: An override set on the Window page is laid over the cached part on every
+#: call, so it lands immediately.
+LIMITS_CONFIG_TTL = 0.1
 #: How long an operation waits for the cross-process state lock before it
 #: proceeds on its own view (logged). Operations hold the lock for one
 #: read-modify-write of a small JSON file, so this is a stuck peer, not load.
@@ -772,6 +787,16 @@ class WindowManager:
             self._limits_src = lambda: dict(DEFAULT_LIMITS)
         else:
             self._limits_src = self._limits_from_config
+        #: The caps and limits from the configured sources, with the monotonic
+        #: time they were read (see :data:`LIMITS_CONFIG_TTL`). Only the
+        #: config sources are cached: an injected ``caps``/``limits`` source
+        #: belongs to a test that may change it between two calls and expects
+        #: the change on the next one.
+        self._config_limits_cacheable = caps is None and limits is None
+        self._config_limits: Optional[Tuple[float, dict]] = None
+        #: The clock those two read: settable so a test can walk it instead of
+        #: sleeping through :data:`LIMITS_CONFIG_TTL`.
+        self._clock: Callable[[], float] = time.monotonic
         self._state_path = state_path or default_state_path()
         self._cores = cores or (os.cpu_count() or 4)
         self._holders: List[dict] = []
@@ -984,13 +1009,28 @@ class WindowManager:
     def _own_limits(self) -> dict:
         """The limits this daemon would enforce on its own: its config (or
         the injected values), with the Window page's overrides on top."""
+        merged = dict(self._config_limits_soon())
+        merged.update(self._overrides)
+        return merged
+
+    def _config_limits_soon(self) -> dict:
+        """Caps and limits from the configured sources, reused for
+        :data:`LIMITS_CONFIG_TTL`.
+
+        Returns the cached dict itself, so callers copy before they change
+        anything. An injected source is read on every call."""
+        now = self._clock()
+        hit = self._config_limits
+        if hit is not None and now - hit[0] < LIMITS_CONFIG_TTL:
+            return hit[1]
         caps = tuple(self._caps_src())
         merged = {"sweep_cap": int(caps[0])}
         # A source that predates the targeted cap (a one-item tuple) reads as
         # "no cap", the value it stood for.
         merged["targeted_cap"] = int(caps[1]) if len(caps) > 1 else DEFAULT_CAPS["targeted_cap"]
         merged.update({k: int(v) for k, v in dict(self._limits_src()).items()})
-        merged.update(self._overrides)
+        if self._config_limits_cacheable:
+            self._config_limits = (now, merged)
         return merged
 
     def _all_limits(self) -> dict:
