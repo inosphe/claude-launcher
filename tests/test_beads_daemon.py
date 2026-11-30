@@ -1386,6 +1386,50 @@ def test_the_fleet_view_reads_its_boards_together(tmp_path, monkeypatch):
     assert [b["root"] for b in view["boards"]] == [str(r) for r in roots]
 
 
+def test_the_fleet_view_answers_from_a_listing_it_already_holds(tmp_path, monkeypatch):
+    """A board listing is seconds; the page must not pay for one it has.
+
+    ``issues`` expires after :data:`beads_mod.CACHE_TTL` (2 s), and the queue
+    builder refreshes these same boards every cycle, so the listing the
+    daemon holds is normally a few seconds old and good enough to draw. The
+    fleet view reads through ``issues_or_stale``, which answers at once and
+    warms the next one behind the answer (claunch-igq4t). Waiting for a
+    fresh listing here measured 97-111 s for the five boards on a loaded
+    daemon.
+    """
+    d = tmp_path / "board0"
+    d.mkdir()
+
+    async def no_br(argv, cwd):
+        raise AssertionError("a stale answer must not fork br")
+
+    board = beads_mod.Board(no_br, root_for=lambda cwd: Path(cwd) if cwd else None)
+    monkeypatch.setattr(board, "available", lambda: True)
+    monkeypatch.setattr(board, "has_board", lambda root, doc: True)
+    rows = [{"id": "claunch-1", "title": "a listing this daemon holds"}]
+    # Past CACHE_TTL, inside STALE_TTL: a stale answer, not a missing one.
+    board._cache[str(d)] = (board._clock() - (beads_mod.CACHE_TTL + 5.0), rows)
+
+    async def slow_issues(root):
+        await asyncio.sleep(10)
+        return rows
+
+    async def no_edges(root, rows_, **kw):
+        return []
+
+    monkeypatch.setattr(board, "issues", slow_issues)
+    monkeypatch.setattr(board, "edges", no_edges)
+
+    started = time.monotonic()
+    view = asyncio.run(board.fleet_view([], extra_roots=[str(d)]))
+    elapsed = time.monotonic() - started
+
+    entry = view["boards"][0]
+    assert entry["error"] is None
+    assert [row["id"] for row in entry["issues"]] == ["claunch-1"]
+    assert elapsed < 2.0, f"the fleet view waited {elapsed:.1f}s for a listing"
+
+
 def test_a_listing_sized_answer_is_parsed_off_the_event_loop(repo, monkeypatch):
     """A board listing is ~10 MB of JSON; parsing it on the loop was 0.4-1.1 s
     behind every poll (claunch-igq4t). A small answer keeps the inline parse,

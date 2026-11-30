@@ -5180,7 +5180,18 @@ class Board:
                 for s in members
             ]
             try:
-                rows = await self.issues(root)
+                # The listing a poll waits on, or the one this daemon already
+                # holds when it is younger than ``STALE_TTL``
+                # (claunch-igq4t). A board listing is seconds -- 3-6 s on
+                # this fleet's 4,231-issue board, and 97-111 s for the five
+                # boards together while the machine is loaded -- and the
+                # page read every board again on every poll because
+                # ``issues`` expires after two seconds. The queue builder
+                # refreshes these listings every cycle anyway, so the stale
+                # copy is normally a few seconds old: the page answers from
+                # it at once and the next poll finds the refreshed one.
+                # Only a board this daemon has never listed waits.
+                rows = await self.issues_or_stale(root)
             except cli_beads.BeadsError as exc:
                 entry["error"] = str(exc)
                 # The five layers, said apart. `str(exc)` alone leaves the
