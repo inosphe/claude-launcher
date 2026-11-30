@@ -177,6 +177,21 @@ All under the existing auth (Bearer token / web cookie):
 
 - `GET  /api/mesh[?state=S]` — meshes + member counts (+ relay status);
   `state` filters each mesh's roster as below
+- `GET  /api/mesh?view=V` — the caller-shaped answers. Each carries the slice
+  one reader uses, because the full answer is 29,085,565 B on the fleet's
+  largest roster while no caller reads more than part of it (claunch-9ou8p).
+  `state=S` still filters the roster where the view has one.
+  - `rail` — the dashboard rail and `claunch mesh ls`: local members, counts,
+    messages, pending-request count. 1.38 MB against the full answer's 29 MB.
+  - `requests` — `claunch mesh requests`: `{meshes: [{name, requests[]}],
+    outgoing, relay}`. 69 KB. A mesh with no pending request is left out.
+  - `reviewers` — `workspace_check`'s occupancy axis:
+    `{meshes: [{name, reviewers: [{session, handle, local}]}]}`. 11.7 KB.
+  - `picker&session=S` — `cflow` ask routing (`responders.pool`): the asking
+    session's own edges. `session` is required (400 without it).
+  A daemon older than a view ignores `view=` and answers the whole roster;
+  `workspace_check` falls back to the full answer's `members` when no row
+  carries `reviewers`, and the other three callers read keys that answer has.
 - `POST /api/mesh` `{name}` — create
 - `GET  /api/mesh/{mesh}[?session=S][&state=S]` — members, per-member
   `local`/pending/reachability; `you` is the handle `S` wears here (or null).

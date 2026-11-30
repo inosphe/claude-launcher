@@ -1447,13 +1447,23 @@ def _roster(monkeypatch, *meshes, fail=None, patched=None, patch_fail=None):
     ``patched`` collects any PATCH — the wiring a candidate's ``connect: true``
     does — so a test can assert on the edges a match made as well as on the
     ones it did not.
+
+    A new roster also drops any reading the responder lookup kept: a test
+    that swaps the roster mid-way asks the same session against a different
+    mesh, and the 2 s TTL would answer the second question with the first
+    roster (claunch-9ou8p).
     """
+    responders.forget_roster_cache()
 
     class FakeClient:
         def get(self, path, **kw):
             if fail:
                 raise daemon_client.DaemonClientError(fail)
-            if path == "/api/mesh":
+            if path == "/api/mesh" or path.startswith("/api/mesh?view=picker"):
+                # ``responders.pool`` reads the shaped picker view since
+                # claunch-9ou8p; these documents are already the shape it
+                # needs, so both paths answer with them. The URL itself is
+                # pinned in tests/test_cflow_responder_cache.py.
                 return {"meshes": list(meshes)}
             # Nobody is running here, which is the honest answer and the one
             # a best-effort nudge has to survive. The nudge asks for the run's

@@ -129,15 +129,19 @@ def _sessions(*rows):
 
 
 def _roster(*members, mesh="claunch"):
-    """The shape ``GET /api/mesh`` answers with, trimmed to what is read.
+    """The shape ``GET /api/mesh?view=reviewers`` answers with.
 
-    ``members`` are ``(session, role)`` pairs, all hosted on this machine.
+    ``members`` are ``(session, role)`` pairs, all hosted on this machine;
+    the daemon's view sends only the local reviewers, so the role filter the
+    tool used to apply is now applied where the roster is built
+    (claunch-9ou8p).
     """
     return {"meshes": [{
         "name": mesh,
-        "members": [
-            {"handle": f"{s}-h", "session": s, "role": role, "roles": [role], "local": True}
+        "reviewers": [
+            {"handle": f"{s}-h", "session": s, "local": True}
             for s, role in members
+            if role == workspace_check.REVIEWER
         ],
     }]}
 
@@ -369,7 +373,7 @@ def _occupied_by(gate, repos, row, roster):
         ),
     }
     if roster is not None:
-        routes["/api/mesh"] = roster
+        routes[workspace_check.MESH_ROSTER_PATH] = roster
     return gate(routes)
 
 
@@ -405,10 +409,16 @@ def test_a_reviewer_subrole_does_not_make_a_writer_a_reviewer(gate, repos, capsy
     """The primary role sets a member's stance; a subrole does not change it.
 
     A worker that also answers review questions (``roles: [worker,
-    reviewer]``) still writes, so it is counted.
+    reviewer]``) still writes, so it is counted. The daemon applies that rule
+    when it builds the reviewers view, and the tool reads only that view -- a
+    roster that also carries a ``members`` array must not bring the subrole
+    back in (claunch-9ou8p).
     """
-    roster = _roster(("s1", "worker"), ("s2", "worker"))
-    roster["meshes"][0]["members"][1]["roles"] = ["worker", "reviewer"]
+    roster = _roster(("s1", "worker"))
+    roster["meshes"][0]["members"] = [
+        {"handle": "s2-h", "session": "s2", "role": "worker",
+         "roles": ["worker", "reviewer"], "local": True},
+    ]
     _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, roster)
     assert _run(workspace_check, cwd=repos["worktree"]) == 1
     assert "[FAIL] occupancy" in capsys.readouterr().out
@@ -430,9 +440,43 @@ def test_a_reviewer_on_another_machine_is_not_taken_for_a_local_child(gate, repo
     """Session names are unique per machine only; a mirrored mesh lists others.
 
     A remote member that happens to share the child's session name and holds
-    ``reviewer`` says nothing about the session standing here.
+    ``reviewer`` says nothing about the session standing here. The daemon's
+    reviewers view carries this machine's members only (claunch-9ou8p), so the
+    tool trusts the list it is sent.
     """
-    roster = _roster(("s1", "worker"), ("s2", "reviewer"))
+    roster = _roster(("s1", "worker"))
+    roster["meshes"][0]["members"] = [
+        {"handle": "s2-h", "session": "s2", "role": "reviewer", "local": False},
+    ]
+    _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, roster)
+    assert _run(workspace_check, cwd=repos["worktree"]) == 1
+    assert "[FAIL] occupancy" in capsys.readouterr().out
+
+
+def test_a_roster_without_the_reviewers_view_falls_back_to_its_members(
+    gate, repos, capsys
+):
+    """A daemon older than ``?view=reviewers`` ignores the query.
+
+    It answers the whole roster, which has no ``reviewers`` key. Reading that
+    as "no reviewers" counted the reviewer child as a second writer and failed
+    the occupancy axis on a checkout only that reviewer stands in -- the one
+    answer this axis must not give (claunch-9ou8p rework). The view's own
+    predicate is applied to the ``members`` the answer does carry.
+    """
+    roster = {"meshes": [{
+        "name": "claunch",
+        "members": [
+            {"handle": "s1-h", "session": "s1", "role": "worker", "local": True},
+            {"handle": "s2-h", "session": "s2", "role": "reviewer", "local": True},
+        ],
+    }]}
+    _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, roster)
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
+    assert "only this session's reviewer child" in capsys.readouterr().out
+
+    # ``local`` still decides: a reviewer on another machine says nothing
+    # about the session standing here, even through the fallback.
     roster["meshes"][0]["members"][1]["local"] = False
     _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, roster)
     assert _run(workspace_check, cwd=repos["worktree"]) == 1
@@ -449,7 +493,7 @@ def test_with_no_child_here_the_roster_is_not_read(gate, repos, capsys):
     assert _run(workspace_check, cwd=repos["worktree"]) == 1
     out = capsys.readouterr().out
     assert "[FAIL] occupancy" in out and "s2" in out
-    assert "/api/mesh" not in client.asked
+    assert workspace_check.MESH_ROSTER_PATH not in client.asked
 
 
 def test_an_unreadable_roster_excludes_nobody_and_says_so(gate, repos, capsys):

@@ -281,3 +281,256 @@ def test_the_rail_names_each_status_check_once_and_defers_exited_commits():
     assert rows[0]["rail_commits"]["commits"] == [{"sha": "a"}]
     assert "rail_commits" not in rows[1] and rows[1]["rail_commits_deferred"] is True
     assert rows[2] == {"name": "bare", "status": "exited"}
+
+
+def test_the_caller_views_carry_only_what_their_reader_uses(home, tmp_path):
+    """Three shaped answers replace one 29MB one (claunch-9ou8p).
+
+    Each caller read a few fields and paid for the whole roster: the member
+    graph is quadratic, and ``pending``/``owed`` walk the message log per
+    member. The views must carry exactly what their reader touches -- the
+    equivalence this pins is the reviewer set (``workspace_check``) and the
+    request rows (``claunch mesh requests``), not a field list for its own
+    sake."""
+
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mm.create("team")
+            for name, role in (("lead", "leader"), ("rev", "reviewer"), ("dev", "worker")):
+                mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+                await mm.join("team", name, role=role)
+            full = await (await client.get("/api/mesh", headers=BEARER)).json()
+            (full_team,) = [m for m in full["meshes"] if m["name"] == "team"]
+
+            reviewers = await (
+                await client.get("/api/mesh?view=reviewers", headers=BEARER)
+            ).json()
+            (rev_team,) = [m for m in reviewers["meshes"] if m["name"] == "team"]
+            assert {row["session"] for row in rev_team["reviewers"]} == {"rev"}
+            assert "members" not in rev_team and "member_links" not in rev_team
+            # The same predicate the full answer's roster answers.
+            assert {row["session"] for row in rev_team["reviewers"]} == {
+                m["session"] for m in full_team["members"]
+                if m["local"] and m["role"] == "reviewer"
+            }
+
+            reqs = await (
+                await client.get("/api/mesh?view=requests", headers=BEARER)
+            ).json()
+            # No pending request: the mesh is left out entirely rather than
+            # sent as an empty row, so the answer is bytes of nothing.
+            assert reqs["meshes"] == []
+            assert set(reqs) == {"meshes", "outgoing", "relay"}
+
+            # A mesh that does have one pending request must send the SAME
+            # rows the full answer sends for it -- an empty-only check passes
+            # while both sides are empty and says nothing about the rows
+            # (claunch-9ou8p rework).
+            team = mm.get("team")
+            team.pending_requests["req-test1"] = {
+                "id": "req-test1", "machine": "elsewhere", "session": "newbie",
+                "handle": "nb", "role": "worker", "subroles": [],
+                "reply_token": "t", "requested_at": "2026-11-30T00:00:00+00:00",
+            }
+            full2 = await (await client.get("/api/mesh", headers=BEARER)).json()
+            (full_team2,) = [m for m in full2["meshes"] if m["name"] == "team"]
+            reqs2 = await (
+                await client.get("/api/mesh?view=requests", headers=BEARER)
+            ).json()
+            (req_team,) = [m for m in reqs2["meshes"] if m["name"] == "team"]
+            assert req_team["requests"], "the pending request is carried"
+            assert req_team["requests"] == full_team2["requests"]
+            assert [r["id"] for r in req_team["requests"]] == ["req-test1"]
+            # and the whole roster is still not sent with it
+            assert "members" not in req_team and "member_links" not in req_team
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_reviewer_view_honours_the_same_roster_state_as_the_full_answer(
+    home, tmp_path
+):
+    """An exited reviewer is hidden by default and comes back with ``state=all``.
+
+    The view exists so ``workspace_check`` can stop paying for the full
+    answer (claunch-9ou8p), and the price of a hand-shaped view is that it
+    can quietly disagree with the answer it replaced. A reviewer that has
+    exited is the case this used to get wrong: the full answer drops it
+    (default ``current``) while the view kept it, so ``state=all`` was the
+    only answer the two agreed on.
+    """
+
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mm.create("team")
+            for name, role in (("rev", "reviewer"), ("old", "reviewer"),
+                               ("dev", "worker")):
+                mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+                await mm.join("team", name, role=role)
+            mgr.kill("old")
+            deadline = time.monotonic() + 20
+            while not mgr.get("old").exited:
+                assert time.monotonic() < deadline, "the killed session never exited"
+                await asyncio.sleep(0.05)
+
+            async def get(path):
+                resp = await client.get(path, headers=BEARER)
+                assert resp.status == 200, await resp.text()
+                return await resp.json()
+
+            def full_reviewers(doc):
+                (team,) = [m for m in doc["meshes"] if m["name"] == "team"]
+                return {m["session"] for m in team["members"]
+                        if m["local"] and m["role"] == "reviewer"}
+
+            def view_reviewers(doc):
+                (team,) = [m for m in doc["meshes"] if m["name"] == "team"]
+                return {row["session"] for row in team["reviewers"]}
+
+            # Default: the exited reviewer is gone from both, and they agree.
+            assert view_reviewers(await get("/api/mesh?view=reviewers")) == {"rev"}
+            assert full_reviewers(await get("/api/mesh")) == {"rev"}
+            # Asked for, it is back in both, and they still agree.
+            every = "/api/mesh?view=reviewers&state=all"
+            assert view_reviewers(await get(every)) == {"rev", "old"}
+            assert full_reviewers(await get("/api/mesh?state=all")) == {"rev", "old"}
+            # A state the view cannot honour is refused, not silently ignored.
+            bad = await client.get("/api/mesh?view=reviewers&state=nope", headers=BEARER)
+            assert bad.status == 400
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_picker_view_gives_the_same_responder_pool_as_the_full_answer(
+    home, tmp_path
+):
+    """``cflow/responders.pool`` reads a roster and one session's own edges.
+
+    The first version of this view dropped ``member_links`` entirely, which
+    would have made ``_reachable`` empty -- every candidate silently
+    unreachable, a worse failure than the timeout it fixed. So the equivalence
+    is checked against the pool the routing actually builds, not the field
+    list: same candidates, same roles, same reachability, same hierarchy."""
+
+    _register_py_harness()
+    from claude_launcher.cflow import responders
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm)
+        try:
+            mm.create("team")
+            for name, role in (("lead", "leader"), ("rev", "reviewer"),
+                               ("kid", "worker")):
+                mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path),
+                                      parent="lead" if name != "lead" else None))
+                await mm.join("team", name, role=role)
+            full = await (await client.get("/api/mesh", headers=BEARER)).json()
+            picker = await (
+                await client.get("/api/mesh?view=picker&session=lead", headers=BEARER)
+            ).json()
+            (full_team,) = [m for m in full["meshes"] if m["name"] == "team"]
+            (pick_team,) = [m for m in picker["meshes"] if m["name"] == "team"]
+
+            before = responders._pool_from(full_team, "lead")
+            after = responders._pool_from(pick_team, "lead")
+            assert before.problem == after.problem == ""
+            assert before.me == after.me == "lead"
+            assert set(before.members) == set(after.members) == {"rev", "kid"}
+            import dataclasses
+            for handle, responder in before.members.items():
+                # ``reachability`` is the live status of the session behind
+                # the handle, not a roster fact: the two reads happen a few
+                # milliseconds apart and a py session moves starting -> busy.
+                # Everything the routing decides on is compared as it is.
+                assert (
+                    dataclasses.replace(after.members[handle], reachability="")
+                    == dataclasses.replace(responder, reachability="")
+                )
+            for field in ("reachable", "ancestors", "descendants", "siblings",
+                          "roots", "orphans", "generation", "blacklisted",
+                          "orphan_of"):
+                assert getattr(before, field) == getattr(after, field), field
+
+            # The quadratic table and the per-member message walk are gone.
+            assert len(pick_team["member_links"]) == len(before.reachable)
+            assert all(m["pending"] is None for m in pick_team["members"])
+            # A session in no mesh gets an empty list, not the whole fleet.
+            none = await (
+                await client.get(
+                    "/api/mesh?view=picker&session=nobody", headers=BEARER
+                )
+            ).json()
+            assert none["meshes"] == []
+            missing = await client.get("/api/mesh?view=picker", headers=BEARER)
+            assert missing.status == 400
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_ls_commands_member_total_survives_the_rail_view(home, tmp_path):
+    """``?view=rail`` states ``member_count`` and sends only local members.
+
+    ``_member_total`` reads ``member_counts.all`` first; the rail has neither
+    that nor the ended members, so its ``len(members)`` fallback would print
+    this daemon's membership of a mesh as the mesh's size (claunch-9ou8p).
+    The two shapes are read off ONE real mesh here, so the numbers are the
+    daemon's own and not two dicts written to agree (claunch-9ou8p rework).
+    """
+
+    from claude_launcher import cli_mesh
+    from claude_launcher.daemon.mesh import Member
+
+    _register_py_harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        try:
+            mm.create("team")
+            for name in ("a", "b", "c"):
+                mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
+                await mm.join("team", name, role="worker")
+            mesh = mm.get("team")
+            # A guest member on another daemon: the full answer counts it, the
+            # rail does not list it, and both must still total the same.
+            mesh.members["far"] = Member("far", "far", machine="other-host",
+                                         role="worker")
+            full = mm.mesh_info(mesh)
+            rail = mm.mesh_rail_info(mesh)
+
+            assert full["member_counts"]["all"] == 4
+            assert [m["session"] for m in rail["members"]] == ["a", "b", "c"]
+            # The rail still states the whole size, and the command reads it.
+            assert rail["member_count"] == full["member_counts"]["all"] == 4
+            assert cli_mesh._member_total(full) == 4
+            assert cli_mesh._member_total(rail) == 4
+            # What the fallback would answer if ``member_count`` were dropped
+            # is the bug: 3, this daemon's membership, not the mesh's size.
+            assert cli_mesh._member_total({"members": rail["members"]}) == 3
+            # An older daemon sends neither count: the roster is the answer.
+            assert cli_mesh._member_total({"members": full["members"]}) == 4
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())

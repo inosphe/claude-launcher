@@ -79,10 +79,10 @@ from "nobody holds that role".
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
-
 from .. import daemon_client
 from . import model
 
@@ -93,6 +93,41 @@ log = logging.getLogger(__name__)
 #: (``state.LOCK_TIMEOUT``): the daemon is on localhost, and a run must not
 #: become unoperable because it went quiet.
 CALL_TIMEOUT = 5.0
+
+#: Seconds a roster reading is reused; 0 turns the cache off.
+#:
+#: A constant, not a ``daemon.`` setting, on purpose (claunch-9ou8p rework,
+#: parent decision): nothing a person can be shown changes with this number --
+#: a reading changes only whether two asks inside the same couple of seconds
+#: share one daemon round trip, and no surface displays that. A setting the web
+#: cannot explain is worse than no setting, and the repo's rule is that a
+#: setting missing from Settings does not exist. Tune it here and restart.
+ROSTER_CACHE_TTL = 2.0
+
+#: Readings of the roster kept between calls, keyed by session (claunch-9ou8p).
+#: :func:`pool` is called once per open gate and once per group that names a
+#: role, and each call is a daemon round trip; with a hundred gates open the
+#: same reading was taken a hundred times. Every use is a read-only decision
+#: that is frozen into the run at ask time, so a reading this many seconds old
+#: changes nothing a fresher one would have.
+_ROSTER_CACHE: Dict[str, Tuple[float, dict]] = {}
+
+
+def _cache_ttl() -> float:
+    """Seconds a roster reading is reused. See :data:`ROSTER_CACHE_TTL`."""
+    return ROSTER_CACHE_TTL
+
+
+def forget_roster_cache() -> None:
+    """Drop every kept reading.
+
+    Nothing in the production paths calls this today: a reading ages out on
+    its own after ``_cache_ttl()`` seconds, and a roster that changed inside
+    that window is the same answer the routing rule was already frozen on. It
+    exists for tests that need two readings inside one TTL, and for an
+    operator who wants the next lookup to go to the daemon.
+    """
+    _ROSTER_CACHE.clear()
 
 #: Ceiling on each of :func:`nudge`'s two daemon calls. A nudge runs after the
 #: answer it announces is already committed (``engine.answer_ask``,
@@ -468,6 +503,39 @@ class Pool:
         )
 
 
+def _roster_doc(client, session: str) -> dict:
+    """This session's meshes in the picker shape, kept for a short TTL.
+
+    ``session`` is the run's own session -- the one that would ask
+    (``engine`` passes ``state.current_scope()``, and "" when the run is not
+    managed). The daemon answers with the meshes that session belongs to and,
+    in each, only the edges incident to it, so this value decides the whole
+    candidate set. A wrong value here does not fail: it returns a valid pool
+    for somebody else.
+
+    The cache is keyed by that session for the same reason. Two runs in two
+    sessions hold different edges, and one key for both would hand one of
+    them the other's roster.
+
+    A failure is never kept: a daemon that was busy a second ago is asked
+    again rather than remembered as unreachable, which is the distinction
+    this module exists to keep (``unreadable``, see the module docstring).
+    """
+    ttl = _cache_ttl()
+    now = time.monotonic()
+    if ttl > 0:
+        hit = _ROSTER_CACHE.get(session)
+        if hit is not None and now - hit[0] <= ttl:
+            return hit[1]
+    doc = client.get(
+        f"/api/mesh?view=picker&session={quote(session, safe='')}",
+        timeout=CALL_TIMEOUT,
+    )
+    if ttl > 0 and isinstance(doc, dict):
+        _ROSTER_CACHE[session] = (now, doc)
+    return doc
+
+
 def pool(*, session: str, mesh: str = "", cwd: Optional[str] = None) -> Pool:
     """Read who ``session`` could ask, or a :class:`Pool` saying why nobody.
 
@@ -494,7 +562,11 @@ def pool(*, session: str, mesh: str = "", cwd: Optional[str] = None) -> Pool:
             unreadable=not daemon_client.is_absent(why),
         )
     try:
-        doc = client.get("/api/mesh", timeout=CALL_TIMEOUT)
+        # The picker view, not the full answer (claunch-9ou8p): the lookup
+        # needs the roster and this session's own edges, and the full answer
+        # carried every member pair -- 29,085,565 B, 4-19 s per call, on a
+        # path that runs once per open gate.
+        doc = _roster_doc(client, session)
     except daemon_client.DaemonClientError as exc:
         # The health probe answered, so there IS a daemon; this call did not.
         return Pool(

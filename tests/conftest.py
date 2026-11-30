@@ -421,6 +421,15 @@ def home(tmp_path, monkeypatch):
         beads_serve.REAL_BOARDS_ENV,
         os.pathsep.join(_REAL_BOARD_DIRS),
     )
+    # The cflow responder lookup keeps its roster reading for a short TTL, in
+    # a module-level dict keyed by session (responders.py, claunch-9ou8p). Two
+    # tests commonly use the same session name against different rosters, and
+    # a kept reading would answer the second one with the first one's mesh --
+    # a valid pool for somebody else, which reads as a wrong answer rather
+    # than a stale one. Every test starts with no kept readings.
+    from claude_launcher.cflow import responders as _responders
+
+    _responders.forget_roster_cache()
     return h
 
 

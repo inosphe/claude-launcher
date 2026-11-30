@@ -114,10 +114,19 @@ def _member_total(info: dict) -> int:
     ``members`` holds only the current ones since claunch-cj2th; the count
     over the whole roster is ``member_counts.all``. A daemon that predates
     the counts sends every member in ``members``.
+
+    The rail view (``?view=rail``) carries neither ``member_counts`` nor the
+    ended members: it sends ``member_count``, the size of the whole roster,
+    and only this daemon's members in ``members`` (claunch-9ou8p). Reading
+    ``len(members)`` there would print the local membership of a mesh as its
+    size, so the stated count comes before that fallback.
     """
     counts = info.get("member_counts")
     if isinstance(counts, dict) and isinstance(counts.get("all"), int):
         return counts["all"]
+    stated = info.get("member_count")
+    if isinstance(stated, int):
+        return stated
     return len(info.get("members") or [])
 
 
@@ -141,7 +150,12 @@ def _cmd_ls(_args: argparse.Namespace) -> int:
     asked = str(getattr(_args, "project", None) or "").strip()
     project_filter = "" if asked == projects.ALL else asked
     query = f"?project={quote(project_filter)}" if project_filter else ""
-    payload = client.get(f"/api/mesh{query}")
+    # The rail view: the columns printed here (name, project, primary,
+    # member_count, messages, relay) and nothing else. The full answer is
+    # 29,085,565 B on this fleet against 1,382,625 B for the rail, and this
+    # command asked for it on every run (claunch-9ou8p).
+    joined = "&" if query else "?"
+    payload = client.get(f"/api/mesh{query}{joined}view=rail")
     meshes = [
         m for m in payload.get("meshes", [])
         if projects.matches(m.get("project"), project_filter)
@@ -715,7 +729,10 @@ def _cmd_requests(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 0
-    payload = client.get("/api/mesh")
+    # The requests view: pending join requests per mesh, the outgoing list and
+    # the relay badge -- the three things this command prints. The full answer
+    # was 29,085,565 B for the 69,037 B read here (claunch-9ou8p).
+    payload = client.get("/api/mesh?view=requests")
     shown = 0
     for m in payload.get("meshes", []):
         if args.mesh and m["name"] != args.mesh:

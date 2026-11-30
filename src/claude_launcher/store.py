@@ -454,6 +454,11 @@ DAEMON_DEFAULTS = {
     # config is read at daemon start.
     "background_render_budget_kib": 256,
     "restore": True,
+    # A cflow responder lookup's roster cache (cflow/responders.py,
+    # claunch-9ou8p) is NOT here: it is ``responders.ROSTER_CACHE_TTL``, a
+    # module constant. Nothing a person can see changes with that number, so a
+    # Settings card could not explain it, and this repo's rule is that a
+    # setting missing from Settings does not exist (parent decision, 2026-11-30).
     # Seconds of event-loop lateness at or above which the daemon writes a
     # "event loop stalled" line to daemon.log (daemon/loop_lag.py,
     # claunch-9gm02). 0 turns it off. Read when the daemon starts.
