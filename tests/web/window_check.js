@@ -115,6 +115,15 @@ let promptAnswer = "";
 function prompt() { return promptAnswer; }
 function setPrompt(v) { promptAnswer = v; }
 async function refreshSweepBatchSetting() {}
+// The test worker pool's section has its own harness (pool_browser.cjs).
+let windowPool = null;
+let poolBusy = new Set();
+let poolEditing = new Set();
+let poolDraft = {};
+let poolMessage = "";
+let poolSetting = { loaded: true, error: "" };
+async function refreshWindowPool() {}
+function windowPoolSection() { return el("section", "window-pool"); }
 function sweepBatchSettingCard() { return el("section", "sweep-batch-settings"); }
 async function api(url, opts) {
   fetched.push(url);

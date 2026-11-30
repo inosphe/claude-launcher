@@ -9713,6 +9713,46 @@ body.embed #main { width: 100%; }
   padding: 8px 12px 12px;
 }
 .window-limits-foot > .wf-note { margin: 0; }
+/* The test worker pool section (claunch-i5bqz.6): one block per worker. */
+.pool-worker {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
+  border-top: 1px solid #22262d; font-size: 12px;
+}
+.window-section-head + .pool-worker, .window-section > .wf-note + .pool-worker { border-top: none; }
+.pool-worker.pending { background: #1d1a10; }
+.pool-worker.rejected, .pool-worker.revoked { opacity: .65; }
+.pool-worker-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pool-name { color: #c9d1d9; font-weight: 600; font-size: 13px; }
+.pool-state {
+  padding: 1px 7px; border-radius: 9px; font-size: 10px; color: #8b949e;
+  background: #272c33;
+}
+.pool-state.online { color: #7ee787; background: #12261a; }
+.pool-state.pending { color: #e3b341; background: #2d2410; }
+.pool-state.offline { color: #ffa657; background: #2d1d10; }
+.pool-worker-head .window-actions { margin-left: auto; }
+.pool-facts { display: flex; flex-wrap: wrap; gap: 4px 14px; color: #8b949e; }
+.pool-accepting { color: #7ee787; }
+.pool-refusing { color: #ffa657; }
+.pool-config { margin: 0; color: #7d8590; font-size: 11px; line-height: 1.4; }
+.pool-change > p { margin: 0; padding: 0; }
+.pool-form {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 8px 16px; padding: 4px 0;
+}
+.pool-field {
+  display: grid; grid-template-columns: 1fr 96px; gap: 8px; align-items: center;
+  color: #c6cdd5;
+}
+.pool-field input, .pool-field select {
+  box-sizing: border-box; width: 100%; padding: 4px 6px; font-size: 12px;
+  color: #c9d1d9; background: #0d1117; border: 1px solid #30363d; border-radius: 4px;
+}
+.pool-form-foot {
+  grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+}
+.pool-form-foot > .wf-note { margin: 0; }
+.window-pool > .pool-settings { margin: 0; border: none; border-top: 1px solid #22262d; border-radius: 0; }
 .window-row {
   display: grid;
   grid-template-columns: 45px 72px minmax(90px, 140px) minmax(150px, 1fr) 70px auto;
