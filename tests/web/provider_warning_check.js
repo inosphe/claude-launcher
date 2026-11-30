@@ -69,9 +69,11 @@ check("...declared hidden, like the other strips",
       /<div id="term-provider-warn" class="hidden"/.test(html), true);
 
 /* ---- the styles ---- */
-check("the strip has a rule", /#term-provider-warn \{/.test(css), true);
+// The sweep-script strip shares these rules (claunch-jkrxm, sweepwarn_check.js).
+check("the strip has a rule", /#term-provider-warn(, #term-sweep-warn)? \{/.test(css), true);
 check("...that hides it while it has nothing to say",
-      /#term-provider-warn\.hidden \{ display: none; \}/.test(css), true);
+      /#term-provider-warn\.hidden(, #term-sweep-warn\.hidden)? \{ display: none; \}/.test(css),
+      true);
 
 /* ---- the painters, run against stubs ---- */
 function cls() {

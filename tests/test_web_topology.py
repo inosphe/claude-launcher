@@ -835,6 +835,7 @@ CHECKS = [
         "decisiontext_check.js",
         "seqhelpers_check.js",
         "pricemath_check.js",
+        "sweepwarn_check.js",
         "usage_check.js",
         "railctx_check.js",
         "ctxpoll_check.js",

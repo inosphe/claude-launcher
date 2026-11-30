@@ -80,6 +80,7 @@ from . import ledger_push
 from . import opening_contexts, opening_images
 from . import uploads
 from . import handoff as handoff_mod
+from . import sweep_warning
 from . import fork_merge_check
 from . import loop_lag as loop_lag_mod
 from . import pools
@@ -9671,6 +9672,9 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
                                        filed=filed)
         if gates is not None:
             gate_registry.annotate(rows, gates)
+        # The leader's sweep-script bar (claunch-jkrxm): per repository, a
+        # stat and one queue read, cached; git once per session directory.
+        sweep_warning.stamp(rows)
         return rows
 
     rows = await asyncio.to_thread(read)

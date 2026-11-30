@@ -172,6 +172,10 @@ squashMergeAllowed, rebaseMergeAllowed`)을 읽어 merge → squash → rebase �
 `pr-tab:<번호>`다. 넣지 못하면(로컬 체크아웃 없음 · 머지 커밋을 읽지 못함 ·
 squash/rebase처럼 두 부모가 아닌 커밋 · 큐의 거절) **사유를 응답과 장부에 남긴다**.
 응답은 `{"sweep": {"state": "queued"|"skipped", "job", "ref", "issue", "why"}}`다.
+체크아웃에 `tools/sweep.py`가 없으면 큐는 잡을 기록하고 바로 `skipped`로 끝낸다
+(claunch-jkrxm). 이때 `state`는 `skipped`이고 `job`·`ref`와 사유가 함께 온다.
+큐가 스크립트를 쓸 수 없다고 미리 판단하면 `warning`이 붙는다(등록은 된다).
+규칙은 `docs/cflow-v2.md`의 「저장소별 스윕 스크립트」 절이다.
 
 기준 브랜치가 저장소의 기본 브랜치가 아니면(릴리스·유지보수 브랜치로의 머지)
 큐에 넣지 않고 그 사실을 사유로 남긴다(claunch-c9h9w) — 지연 스윕은 기본
