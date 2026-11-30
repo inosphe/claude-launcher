@@ -464,6 +464,67 @@ def test_a_train_on_another_base_leaves_the_first_alone(repo, tmp_path):
     assert has_ref(repo, first) and has_ref(repo, train_ref(repo, 1)) and first != train_ref(repo, 1)
 
 
+# -- D10: the preparation that happens before the window grant (claunch-zi78r) ------
+
+def run_prepare(repo, scratch, branches, prepare_cmd, base="master"):
+    argv = [sys.executable, str(PREVIEW), "--repo", str(repo), "--base", base,
+            "--scratch", str(scratch), "--train", "--prepare",
+            "--prepare-cmd", prepare_cmd]
+    for b in branches:
+        argv += ["--branch", b]
+    return subprocess.run(argv, capture_output=True, text=True)
+
+
+INSTALL = _shell([Path(sys.executable).as_posix(), "-c",
+                  "open('installed.txt', 'w').write('done')"])
+
+
+def test_a_prepared_worktree_is_reused_by_the_train_that_measures(repo, tmp_path):
+    scratch = tmp_path / "scratch"
+    done = run_prepare(repo, scratch, ["a"], INSTALL)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (scratch / "train-wt" / "installed.txt").is_file()
+    assert (scratch / "train-prepared.json").is_file()
+    # the measurement sees what the preparation installed, and the worktree it
+    # sees is the same one (the file is there only because of the prepare run)
+    seen = tmp_path / "seen.log"
+    measure = _shell([Path(sys.executable).as_posix(), "-c",
+                      f"import os; open({str(seen)!r}, 'a').write(str(os.path.exists('installed.txt')) + '\\n')"])
+    run = run_train(repo, scratch, ["a"], measure, "--prepare-cmd", INSTALL)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "train: reusing the prepared worktree" in run.stdout
+    assert seen.read_text().splitlines() == ["True"]
+    # the measured run cleans up after itself, the marker included
+    assert not (scratch / "train-prepared.json").exists()
+    assert len(worktrees(repo)) == 1
+
+
+def test_a_preparation_for_another_base_is_not_reused(repo, tmp_path):
+    scratch = tmp_path / "scratch"
+    assert run_prepare(repo, scratch, ["a"], INSTALL).returncode == 0
+    commit(repo, "m.txt", "m\n", "master moves")
+    run = run_train(repo, scratch, ["a"], PASS, "--prepare-cmd", INSTALL)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "reusing the prepared worktree" not in run.stdout
+
+
+def test_a_failed_preparation_measures_nothing(repo, tmp_path):
+    scratch = tmp_path / "scratch"
+    done = run_prepare(repo, scratch, ["a"], FAIL)
+    assert done.returncode == 1
+    assert "prepare: failed" in done.stdout
+    run = run_train(repo, scratch, ["a"], PASS, "--prepare-cmd", FAIL)
+    assert run.returncode == 0, "the marker was not written, so the train measures in its own worktree"
+
+
+def test_prepare_needs_the_train_mode(repo, tmp_path):
+    done = subprocess.run(
+        [sys.executable, str(PREVIEW), "--repo", str(repo), "--branch", "a",
+         "--scratch", str(tmp_path / "s"), "--prepare"],
+        capture_output=True, text=True)
+    assert done.returncode == 2 and "--prepare and --prepare-cmd" in done.stderr
+
+
 @pytest.mark.parametrize("extra", [["--only", "tests/test_x.py"], ["--auto-narrow"],
                                    ["--preview-ref", "refs/x"]])
 def test_train_refuses_options_that_narrow_or_rename(repo, tmp_path, extra):

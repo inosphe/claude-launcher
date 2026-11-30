@@ -120,6 +120,14 @@ reaches nothing the train reads, ``1`` it does (narrow or overlap), ``2``
 cannot tell, ``3`` the tips do not merge onto ``<ref>``. The merge train clock
 asks it before it cancels a train whose base moved.
 
+``--train --prepare`` measures nothing either (claunch-zi78r): it builds the
+train's worktree at ``<scratch>/train-wt`` on ``--base`` and runs the
+preparation there -- the dependency step the measurement runs first, or
+``--prepare-cmd`` for a checkout that supplies ``--measure-cmd``. A measured
+``--train`` on the same base and the same command reuses that worktree and
+skips the step. The merge train calls the prepare run before it takes the
+window grant, so installing packages holds no test slot.
+
 The measurement is ``uv sync`` plus ``tools/changed_tests.py`` run on the
 scratch worktree, both halves with ``--repo``/``--directory`` for the reason
 ``merge_ready.py`` gives (claunch-873ys). ``--measure-cmd`` replaces it with one
@@ -133,6 +141,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -161,8 +170,24 @@ def _rev(repo: str, ref: str) -> Optional[str]:
     return done.stdout.strip() if done.returncode == 0 else None
 
 
+#: The train's own worktree, at a path a later run can find again: the merge
+#: train prepares the dependencies here WITHOUT a window grant and then measures
+#: in the same tree with one (claunch-zi78r). A per-run ``mkdtemp`` could not be
+#: found again, so the install would land back inside the grant.
+TRAIN_WT = "train-wt"
+#: What a preparation left behind: the base it was made on and the command it
+#: ran. A measured run reuses the worktree only when both still match, because a
+#: dependency tree built for another base or another install command is not the
+#: thing the measurement assumes.
+PREPARE_MARK = "train-prepared.json"
+#: The preparation ``_measure`` runs before the gate when no ``--measure-cmd``
+#: replaces the measurement: the same step, run ahead of the window grant.
+DEFAULT_PREPARE = "uv sync --extra test --directory ."
+
+
 def _measure(wt: str, base_tip: str, custom: Optional[str],
-             test_mode: Optional[str] = None, only: Optional[List[str]] = None) -> int:
+             test_mode: Optional[str] = None, only: Optional[List[str]] = None,
+             prepared: bool = False) -> int:
     if custom:
         return subprocess.run(custom, shell=True, cwd=wt).returncode
     gate = ["uv", "run", "--directory", wt, "--no-sync", "python", "tools/changed_tests.py",
@@ -175,11 +200,80 @@ def _measure(wt: str, base_tip: str, custom: Optional[str],
         ["uv", "sync", "--extra", "test", "--directory", wt],
         gate,
     ]
+    if prepared:
+        # The dependency step already ran, outside the window (claunch-zi78r).
+        steps = steps[1:]
     for step in steps:
         code = subprocess.run(step).returncode
         if code != 0:
             return code
     return 0
+
+
+def _prepare_command(custom: Optional[str], prepare_cmd: Optional[str]) -> Optional[str]:
+    """The shell command that installs what the measurement needs.
+
+    A checkout that replaces the measurement with ``--measure-cmd`` also owns
+    its own preparation and says so with ``--prepare-cmd``; guessing ``uv sync``
+    for a repository without a ``pyproject.toml`` would fail the train. The
+    default measurement is preceded by exactly the step :func:`_measure` runs
+    first, so preparing it here removes that step from the window.
+    """
+    if prepare_cmd:
+        return prepare_cmd
+    if custom:
+        return None
+    return DEFAULT_PREPARE
+
+
+def _train_worktree(scratch: str) -> Path:
+    return Path(scratch) / TRAIN_WT
+
+
+def _prepared(scratch: str, base_tip: str, command: Optional[str]) -> bool:
+    """Whether a preparation for this base and this command left a tree here."""
+    tree = _train_worktree(scratch)
+    mark = Path(scratch) / PREPARE_MARK
+    if not tree.is_dir() or not mark.is_file():
+        return False
+    try:
+        body = json.loads(mark.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return body.get("base") == base_tip and body.get("command") == (command or "")
+
+
+def _prepare(repo: str, scratch: str, base_tip: str, base_name: str,
+             custom: Optional[str], prepare_cmd: Optional[str]) -> int:
+    """Build the train's worktree on the base and install what measuring needs.
+
+    Runs before the window grant is taken (claunch-zi78r): a package install
+    holds no test slot, and holding one for it starves every other targeted
+    run of the machine. The measurement later reuses this tree.
+    """
+    command = _prepare_command(custom, prepare_cmd)
+    tree = _train_worktree(scratch)
+    Path(scratch).mkdir(parents=True, exist_ok=True)
+    if not tree.is_dir():
+        added = _git(repo, "worktree", "add", "--detach", str(tree), base_tip)
+        if added.returncode != 0:
+            print(f"cannot run: git worktree add: {added.stderr.strip()}", file=sys.stderr)
+            return CANNOT_RUN
+    moved = _git(str(tree), "checkout", "--detach", "--force", base_tip)
+    if moved.returncode != 0:
+        print(f"cannot run: checkout of {base_name} ({base_tip[:12]}): "
+              f"{moved.stderr.strip()}", file=sys.stderr)
+        return CANNOT_RUN
+    if command:
+        code = subprocess.run(command, shell=True, cwd=str(tree)).returncode
+        if code != 0:
+            print(f"prepare: failed: exit {code} ({command})")
+            return code
+    (Path(scratch) / PREPARE_MARK).write_text(
+        json.dumps({"base": base_tip, "command": command or ""}), encoding="utf-8")
+    print(f"prepare: ok on {base_name} ({base_tip[:12]})"
+          + (f": {command}" if command else ": nothing to install"))
+    return OK
 
 
 def _say_verdict(wt: str, tree: str) -> None:
@@ -384,19 +478,29 @@ def _bundle(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_nam
 
 
 def _train(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_name: str,
-           custom: Optional[str], test_mode: Optional[str]) -> int:
-    """Measure the cumulative prefixes of ``cands``; a ref for each green one."""
+           custom: Optional[str], test_mode: Optional[str],
+           prepare_cmd: Optional[str] = None) -> int:
+    """Measure the cumulative prefixes of ``cands``; a ref for each green one.
+
+    A tree :func:`_prepare` built for this base and this command is reused and
+    its dependency step is not run again -- that step already happened, outside
+    the window grant (claunch-zi78r). Any other train makes its own worktree.
+    """
     ns = f"{TRAIN_NS}/{base_tip}"
     old = _git(repo, "for-each-ref", "--format=%(refname)", f"{ns}/")
     for name in old.stdout.split():
         _git(repo, "update-ref", "-d", name)
     Path(scratch).mkdir(parents=True, exist_ok=True)
-    wt = tempfile.mkdtemp(prefix="train-", dir=scratch)
+    prepared = _prepared(scratch, base_tip, _prepare_command(custom, prepare_cmd))
+    wt = str(_train_worktree(scratch)) if prepared else tempfile.mkdtemp(prefix="train-", dir=scratch)
     try:
-        added = _git(repo, "worktree", "add", "--detach", wt, base_tip)
-        if added.returncode != 0:
-            print(f"cannot run: git worktree add: {added.stderr.strip()}", file=sys.stderr)
-            return CANNOT_RUN
+        if not prepared:
+            added = _git(repo, "worktree", "add", "--detach", wt, base_tip)
+            if added.returncode != 0:
+                print(f"cannot run: git worktree add: {added.stderr.strip()}", file=sys.stderr)
+                return CANNOT_RUN
+        else:
+            print(f"train: reusing the prepared worktree ({TRAIN_WT})")
         below = base_tip
         for n, (name, tip) in enumerate(cands, start=1):
             ref = f"{ns}/{n}"
@@ -425,7 +529,7 @@ def _train(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_name
                 print(f"cannot run: checkout of prefix {n}: {moved.stderr.strip()}",
                       file=sys.stderr)
                 return CANNOT_RUN
-            code = _measure(wt, below, custom, test_mode)
+            code = _measure(wt, below, custom, test_mode, prepared=prepared)
             if code != 0:
                 print(f"train: {n} - -> {tree} exit {MEASURE_FAILED}")
                 print(f"measure failed: exit {code} on prefix {n} ({name}); "
@@ -443,6 +547,8 @@ def _train(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_name
         _git(repo, "worktree", "remove", "--force", wt)
         shutil.rmtree(wt, ignore_errors=True)
         _git(repo, "worktree", "prune")
+        if prepared:
+            (Path(scratch) / PREPARE_MARK).unlink(missing_ok=True)
 
 
 def _stack(repo: str, base_tip: str, tips: List[str], label: str) -> tuple:
@@ -532,7 +638,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="with --train: measure nothing; answer whether a train measured on "
                          "--base still stands on REF (exit 0 yes, 1 the advance reaches it, "
                          "2 cannot tell, 3 the tips conflict on REF -- claunch-ary2g.1.5)")
+    ap.add_argument("--prepare", action="store_true",
+                    help="with --train: do not measure; build the train worktree on --base and "
+                         "run its preparation (the measurement's own dependency step, or "
+                         "--prepare-cmd) so a measured run that follows can skip it "
+                         "(claunch-zi78r)")
+    ap.add_argument("--prepare-cmd", default=None,
+                    help="the shell command --prepare runs in the train worktree instead of "
+                         "the default measurement's dependency step; a checkout that replaces "
+                         "the measurement with --measure-cmd needs this")
     args = ap.parse_args(argv)
+    if (args.prepare or args.prepare_cmd) and not args.train:
+        print("cannot run: --prepare and --prepare-cmd build the train's worktree; give "
+              "--train", file=sys.stderr)
+        return CANNOT_RUN
+    if args.prepare and args.advance_to:
+        print("cannot run: --advance-to measures nothing; --prepare builds a worktree",
+              file=sys.stderr)
+        return CANNOT_RUN
     if args.advance_to and not args.train:
         print("cannot run: --advance-to asks about a train; give --train", file=sys.stderr)
         return CANNOT_RUN
@@ -610,9 +733,12 @@ def main(argv: Optional[List[str]] = None) -> int:
                                expect_tip, args.base)
         if stopped is not None:
             return stopped
+    if args.train and args.prepare:
+        return _prepare(repo, scratch, base_tip, args.base, args.measure_cmd,
+                        args.prepare_cmd)
     if args.train:
         return _train(repo, scratch, [(name, tip) for name, tip, _ in cands], base_tip,
-                      args.base, args.measure_cmd, args.test_mode)
+                      args.base, args.measure_cmd, args.test_mode, args.prepare_cmd)
 
     only_by: dict = {}
     for name, tip, ref in cands:

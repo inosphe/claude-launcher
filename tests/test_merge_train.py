@@ -409,6 +409,80 @@ def test_run_tool_timeout_and_missing_binary_are_exit_2(tmp_path):
     assert merge_train.run_tool(["/no/such/tool"], cwd=str(tmp_path))["exit"] == 2
 
 
+# --- preparation happens outside the window grant (claunch-zi78r) ----------
+
+def _checkout_with_prepare(tmp_path):
+    """A checkout whose tool answers ``--prepare``, as the file probe reads it."""
+    tools = tmp_path / "tools"
+    tools.mkdir(exist_ok=True)
+    (tools / "preview_land.py").write_text(
+        'ap.add_argument("--train", action="store_true")\n'
+        'ap.add_argument("--prepare", action="store_true")\n', encoding="utf-8")
+    return str(tmp_path)
+
+
+def test_the_preparation_runs_before_the_grant_and_takes_none(store, tmp_path):
+    """The install is not a test run: it is measured before the grant, so no
+    other targeted run waits for it (claunch-zi78r)."""
+    checkout = _checkout_with_prepare(tmp_path)
+    store.reconcile(REPO, checkout, "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    events = []
+
+    def runner(argv, **kw):
+        events.append(("prepare" if "--prepare" in argv else "measure", kw.get("env")))
+        return SimpleNamespace(returncode=0, stdout=line(1, "r1", "t1", 0), stderr="")
+
+    def acquire(cls, **kw):
+        events.append(("acquire", kw))
+        return FakeGrant()
+
+    receipt = merge_train.run_train(store, train["id"], str(tmp_path / "s"),
+                                    command=["tool"], tool_runner=runner, acquire=acquire,
+                                    ensure=lambda *a: True)
+    assert [kind for kind, _ in events] == ["prepare", "acquire", "measure"]
+    prep_env, measure_env = events[0][1], events[2][1]
+    # The prepare run holds no grant; the measurement carries the one it was given.
+    assert test_window.WINDOW_GRANT_ENV not in prep_env
+    assert measure_env[test_window.WINDOW_GRANT_ENV] == "g1"
+    assert receipt["prepare"]["exit"] == 0 and receipt["prepare_seconds"] >= 0
+    assert receipt["exit"] == 0
+    assert states(store) == {"A": "green"}
+
+
+def test_a_failed_preparation_leaves_the_grant_untaken(store, tmp_path):
+    checkout = _checkout_with_prepare(tmp_path)
+    store.reconcile(REPO, checkout, "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+
+    r = merge_train.run_train(
+        store, train["id"], str(tmp_path / "s"), command=["tool"],
+        acquire=lambda *a, **k: pytest.fail("grant taken"),
+        tool_runner=lambda argv, **kw: SimpleNamespace(returncode=3, stdout="",
+                                                       stderr="npm ci failed"),
+        ensure=lambda *a: True)
+    assert r["exit"] == 3 and "preparation failed" in r["output_tail"]
+    assert states(store) == {"A": "queued"}
+
+
+def test_a_tool_without_the_prepare_mode_keeps_the_old_order(store, tmp_path):
+    """An older checkout cannot answer --prepare; asking would fail the train."""
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    calls = []
+
+    def runner(argv, **kw):
+        calls.append(argv)
+        return SimpleNamespace(returncode=0, stdout=line(1, "r1", "t1", 0), stderr="")
+
+    receipt = merge_train.run_train(store, train["id"], str(tmp_path / "s"),
+                                    command=["tool"], tool_runner=runner,
+                                    acquire=lambda *a, **k: FakeGrant(),
+                                    ensure=lambda *a: True)
+    assert len(calls) == 1 and "--prepare" not in calls[0]
+    assert "prepare" not in receipt and states(store) == {"A": "green"}
+
+
 # --- restart: recompute from the receipt or the queue ----------------------
 
 def test_recover_applies_a_receipt_left_by_a_dead_runner(store, tmp_path):
