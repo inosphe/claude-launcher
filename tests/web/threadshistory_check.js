@@ -1044,6 +1044,188 @@ const sessions = [{ session: 's1', threads: 2 }, { session: 's2', threads: 1 }];
     await settle();
   }
 
+  // ---- optimistic send (claunch-3higx) ----
+  // The bubble goes up before the post is answered: the composer empties and
+  // the draft is drawn synchronously, so a daemon under load cannot leave what
+  // was sent nowhere on screen. The answer names the message it wrote, and the
+  // read that follows settles the bubble by that key -- a same-text message
+  // already in the thread does not settle a newer draft.
+  {
+    const out = [];          // posts still out: {resolve(message), reject(e)}
+    const oposts = [];       // every message post the page made
+    let serving = [];        // the messages a read answers with
+    ctx.api = async (url, opts = {}) => {
+      calls.push(url);
+      if (opts.method === 'POST') {
+        if (url === '/api/threads/images') return { ok: true, status: 200, json: async () => ({ id: 'img-x' }) };
+        oposts.push({ url, body: opts.body });
+        return new Promise((resolve, reject) => {
+          out.push({
+            resolve: message => resolve({ ok: true, status: 200, json: async () => ({ delivered: true, message }) }),
+            reject,
+          });
+        });
+      }
+      const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
+      const data = url.startsWith('/api/threads/index') ? indexFor(url)
+        : m && m[1] === 'th-1' ? { thread: { ...index.threads.find(t => t.id === 'th-1') }, messages: serving.slice(), more: false }
+          : m ? conversation(m[1]) : { error: 'unexpected ' + url };
+      return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
+    };
+    const at = '2026-10-17T10:00:00+00:00';
+    const msg = (id, seq, body) => ({ id, seq, thread: 'th-1', author: 'user', body, at });
+    const drafts = () => view.byClass('thh-draft');
+    const said = body => view.byClass('thh-msg').filter(n => n.textContent.includes(body)).length;
+    // A clean thread: an earlier block's post left its draft in the page.
+    page.state.sent.clear();
+    local.delete('claunch_threadsent');
+    page.open('tree', 'th-1');
+    await settle();
+    serving = [msg('m-base', 1, 'body of th-1')];
+
+    // (1) The bubble is drawn before the post resolves.
+    textArea().value = 'first out';
+    textArea().listeners.input();
+    calls.length = 0;
+    sendBtn().listeners.click();
+    assert.strictEqual(oposts.length, 1, 'the post went out');
+    assert.strictEqual(drafts().length, 1, '(1) the draft bubble is drawn before the post answers');
+    assert.ok(drafts()[0].textContent.includes('first out'));
+    assert.strictEqual(textArea().value, '', 'the composer empties before the answer');
+    assert.ok(sendBtn().disabled && sendBtn().textContent === '전송 중…', '(4) the button says it is out');
+    out.shift().resolve(msg('m-first', 2, 'first out'));
+    await settle();
+    assert.deepStrictEqual(calls, ['/api/threads/th-1/messages', '/api/threads/th-1?before=0&limit=20&mark_read=1'],
+      '(4) the post, then the read, in that order');
+    assert.strictEqual(drafts().length, 1, 'the bubble stays until the read brings it back');
+    // (3) The read that carries the message the post wrote leaves one bubble.
+    serving = [msg('m-base', 1, 'body of th-1'), msg('m-first', 2, 'first out')];
+    page.loadDetail();
+    await settle();
+    assert.strictEqual(drafts().length, 0, '(3) the read settles the draft');
+    assert.strictEqual(said('first out'), 1, '(3) the message is drawn once, not twice');
+
+    // (3b) Two sends of the same text stay two: the earlier message does not
+    // settle the newer draft, because the draft is matched by its own id. The
+    // first read is held so the second send starts while only the first dup
+    // is on its way to the screen.
+    let holdReads = false;
+    const heldReads = [];
+    const answer = url => {
+      const m = url.match(/^\/api\/threads\/(th-[^?]+)(\?[^?]*)?$/);
+      return url.startsWith('/api/threads/index') ? indexFor(url)
+        : m && m[1] === 'th-1' ? { thread: { ...index.threads.find(t => t.id === 'th-1') }, messages: serving.slice(), more: false }
+          : m ? conversation(m[1]) : { error: 'unexpected ' + url };
+    };
+    ctx.api = async (url, opts = {}) => {
+      calls.push(url);
+      if (opts.method === 'POST') {
+        if (url === '/api/threads/images') return { ok: true, status: 200, json: async () => ({ id: 'img-x' }) };
+        oposts.push({ url, body: opts.body });
+        return new Promise((resolve, reject) => {
+          out.push({
+            resolve: message => resolve({ ok: true, status: 200, json: async () => ({ delivered: true, message }) }),
+            reject,
+          });
+        });
+      }
+      if (holdReads) {
+        return new Promise(resolve => heldReads.push(() =>
+          resolve({ ok: true, status: 200, json: async () => answer(url) })));
+      }
+      const data = answer(url);
+      return { ok: !data.error, status: data.error ? 404 : 200, json: async () => data };
+    };
+    textArea().value = 'dup';
+    textArea().listeners.input();
+    sendBtn().listeners.click();
+    assert.strictEqual(drafts().length, 1);
+    holdReads = true;
+    out.shift().resolve(msg('m-dup1', 3, 'dup'));
+    await settle();
+    assert.strictEqual(drafts().length, 1, 'the first dup waits for the read');
+    // The read that follows the first post now carries dup1. A second send of
+    // the same text starts before that read lands, and its post is answered
+    // before the held read is let through.
+    serving = [msg('m-base', 1, 'body of th-1'), msg('m-first', 2, 'first out'), msg('m-dup1', 3, 'dup')];
+    textArea().value = 'dup';
+    textArea().listeners.input();
+    sendBtn().listeners.click();
+    assert.strictEqual(drafts().length, 1, 'the second dup draws its own bubble');
+    out.shift().resolve(msg('m-dup2', 4, 'dup'));
+    await settle();
+    assert.strictEqual(drafts().length, 1, 'the held read has not landed');
+    holdReads = false;
+    heldReads.shift()();
+    await settle();
+    assert.strictEqual(drafts().length, 1, 'the first read is discarded (a newer one is out)');
+    heldReads.shift()();
+    await settle();
+    assert.strictEqual(drafts().length, 1,
+      '(3b) a same-text message already read does not settle the newer draft');
+    serving = [msg('m-base', 1, 'body of th-1'), msg('m-first', 2, 'first out'),
+               msg('m-dup1', 3, 'dup'), msg('m-dup2', 4, 'dup')];
+    page.loadDetail();
+    await settle();
+    assert.strictEqual(drafts().length, 0);
+    assert.strictEqual(said('dup'), 2, '(3b) both sends of the same text are drawn');
+
+    // (2) A rejected post leaves the bubble marked failed, restores the text
+    // for a retry, and keeps no draft in storage (a reload must not draw a
+    // send that is not on its way).
+    textArea().value = 'will fail';
+    textArea().listeners.input();
+    sendBtn().listeners.click();
+    assert.strictEqual(drafts().length, 1);
+    out.shift().reject(new Error('daemon 503'));
+    await settle();
+    const failed = () => view.byClass('thh-draft-failed');
+    assert.strictEqual(failed().length, 1, '(2) the bubble stays as a failure');
+    assert.ok(failed()[0].textContent.includes('전송 실패'), '(2) the bubble says so');
+    assert.ok(failed()[0].textContent.includes('daemon 503'));
+    assert.strictEqual(textArea().value, 'will fail', '(2) the text is back for the retry');
+    assert.ok(!local.has('claunch_threadsent'), 'a failed draft is not kept in storage');
+    // The failed bubble survives leaving the thread and coming back.
+    page.open('tree', 'th-2');
+    await settle();
+    assert.strictEqual(view.byClass('thh-draft').length, 0, 'another thread has no bubble');
+    page.open('tree', 'th-1');
+    await settle();
+    assert.strictEqual(failed().length, 1, 'a failed bubble is drawn again when its thread is reopened');
+    // (2) 재전송 reuses that draft: one more post with the same text, still one
+    // bubble (not a second draft beside the failed one).
+    const posted = oposts.length;
+    view.byClass('thh-resend')[0].listeners.click();
+    assert.strictEqual(oposts.length, posted + 1, '(2) 재전송 posts the same text');
+    assert.deepStrictEqual(JSON.parse(oposts.at(-1).body), { text: 'will fail' });
+    assert.strictEqual(drafts().length, 1, 'the failed draft is reused, not duplicated');
+    assert.strictEqual(failed().length, 0, 'its failure mark is gone while it is out again');
+    serving = [msg('m-base', 1, 'body of th-1'), msg('m-first', 2, 'first out'),
+               msg('m-dup1', 3, 'dup'), msg('m-dup2', 4, 'dup'), msg('m-fail', 5, 'will fail')];
+    out.shift().resolve(msg('m-fail', 5, 'will fail'));
+    await settle();
+    assert.strictEqual(drafts().length, 0);
+    assert.strictEqual(said('will fail'), 1);
+
+    // An image-only send is drawn before the upload and the post too.
+    const png = { name: 'shot.png', type: 'image/png' };
+    composer().listeners.drop({ dataTransfer: { items: [], files: [png] }, preventDefault() {} });
+    assert.strictEqual(composer().byClass('th-attach-item').length, 1);
+    const postsBeforeImage = oposts.length;
+    sendBtn().listeners.click();
+    assert.strictEqual(drafts().length, 1, 'an image send draws its bubble before the upload');
+    assert.ok(drafts()[0].textContent.includes('이미지 1장'), drafts()[0].textContent);
+    await settle();
+    assert.strictEqual(oposts.length, postsBeforeImage + 1, 'the post follows the upload');
+    assert.deepStrictEqual(JSON.parse(oposts.at(-1).body), { text: '', images: ['img-x'] });
+    serving = [msg('m-base', 1, 'body of th-1'), msg('m-first', 2, 'first out'), msg('m-dup1', 3, 'dup'),
+               msg('m-dup2', 4, 'dup'), msg('m-fail', 5, 'will fail'), msg('m-img', 6, '')];
+    out.shift().resolve(msg('m-img', 6, ''));
+    await settle();
+    assert.strictEqual(drafts().length, 0);
+    assert.strictEqual(composer().byClass('th-attach-item').length, 0, 'the attachment goes with the post');
+  }
+
   // ---- auto refresh (claunch-8vofx) ----
   // The poll sends the last answer's stamp back; unchanged is a no-op, a
   // change redraws, and the conversation is read again only when its row moved.
