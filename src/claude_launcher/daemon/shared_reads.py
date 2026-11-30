@@ -50,6 +50,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import functools
+import hashlib
 import logging
 import statistics
 import threading
@@ -105,6 +106,16 @@ KEEP = 32
 
 #: Methods that do not change anything, and so never invalidate.
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+#: Reads whose answer carries a collection ``ETag``: the hash of the answer's
+#: own bytes, computed when the answer is built and kept with it (claunch-4kysk,
+#: docs on the issue). The hash is the version a poller sends back as
+#: ``If-None-Match`` to be told "unchanged" with a 304; an answer rebuilt from
+#: an unchanged state hashes the same, so the version survives a restart and
+#: needs no change counter. Only reads whose bytes are deterministic belong
+#: here -- an answer carrying a build time or a latency reading hashes
+#: differently on every build, and its 304 would never be served.
+ETAG_READS = frozenset({"sessions"})
 
 # The session writes that come with typing and resizing: one per keystroke or
 # drag, and none of them changes a row of the session list. Written as
@@ -538,7 +549,8 @@ class SharedReads:
     async def _compute(self, name, key, generation, request, handler) -> _Stored:
         try:
             response = await handler(request)
-            stored = _capture(response, generation, self.clock())
+            stored = _capture(response, generation, self.clock(),
+                              etag=name in ETAG_READS)
         finally:
             current = self._flight.get(key)
             if current is not None and current[0] == generation:
@@ -696,7 +708,7 @@ class _Builder(threading.Thread):
                 pass
 
 
-def _capture(response, generation: int, done_at: float) -> _Stored:
+def _capture(response, generation: int, done_at: float, *, etag: bool = False) -> _Stored:
     body = getattr(response, "body", None)
     if body is None:
         body = b""
@@ -704,8 +716,13 @@ def _capture(response, generation: int, done_at: float) -> _Stored:
         body = bytes(body)
     headers = tuple(
         (k, v) for k, v in getattr(response, "headers", {}).items()
-        if k.lower() != "content-length"
+        if k.lower() not in ("content-length", "etag")
     )
+    if etag and getattr(response, "status", 200) == 200 and body:
+        # The version is the answer's own bytes (claunch-4kysk): a rebuild of
+        # an unchanged state hashes the same, a changed one does not, and
+        # nothing has to count change points. Computed here, once per build.
+        headers = headers + (("ETag", '"%s"' % hashlib.blake2b(body, digest_size=16).hexdigest()),)
     return _Stored(
         generation=generation, done_at=done_at,
         status=getattr(response, "status", 200), headers=headers, body=bytes(body),
