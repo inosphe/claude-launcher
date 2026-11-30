@@ -461,4 +461,57 @@ for (const cls of [".mt-new-filter", ".mt-new-count", ".mt-new-session-row.on", 
   assert.ok(styles.indexOf(".mt-new-flag.band-warm") > styles.indexOf(".mt-new-flag.weak"));
 }
 
-console.log("megathread_check ok");
+/* ---- the run column's further pages (claunch-1e560) ----------------------
+   `/api/cflow2/rail?include=all` answers a page at a time. loadSessions reads
+   the first page (no cursor) and hands its `next_cursor` on; loadRunPages
+   reads the rest one after another, merges each page's rows, repaints, and
+   stops at a null cursor, at a failed page, or once a newer open began. */
+{
+  const load = slice("loadSessions");
+  assert.ok(load.includes('apiGet("/api/cflow2/rail?include=all")'),
+    "the first page is asked with no cursor");
+  assert.ok(/return runs\.next_cursor \|\| null;/.test(load), "...and its cursor handed on");
+  assert.ok(/fleetLoad\.then\(\(cursor\) => \{[\s\S]*loadRunPages\(cursor\);/.test(src),
+    "the open walks the rest after painting the first page");
+}
+(async () => {
+  const asked = [];
+  const pages = {
+    c1: { rows: { s2: { workflow: "w2" } }, next_cursor: "c2" },
+    c2: { rows: { s3: { workflow: "w3" } }, next_cursor: null },
+  };
+  const pctx = {
+    state: { cflowOf: { s1: { workflow: "w1" } } }, timer: 1, runPagesGen: 0,
+    RAIL_PAGE_GAP_MS: 0, setTimeout, encodeURIComponent, painted: 0,
+    apiGet: async (p) => {
+      asked.push(p);
+      const cursor = decodeURIComponent(p.split("cursor=")[1] || "");
+      if (!pages[cursor]) throw new Error("HTTP 400");
+      return pages[cursor];
+    },
+  };
+  vm.createContext(pctx);
+  vm.runInContext("async " + slice("loadRunPages")
+    + "\nthis.walk = loadRunPages; function paintFleet() { painted += 1; }"
+    + "\nthis.paintFleet = paintFleet;", pctx);
+  await pctx.walk("c1");
+  assert.deepEqual(asked, ["/api/cflow2/rail?include=all&cursor=c1",
+                           "/api/cflow2/rail?include=all&cursor=c2"], "every page once, in order");
+  assert.deepEqual(Object.keys(pctx.state.cflowOf).sort(), ["s1", "s2", "s3"],
+    "each page's rows join the first page's");
+  assert.equal(pctx.painted, 2, "each page repaints");
+  asked.length = 0;
+  await pctx.walk("gone");
+  assert.equal(asked.length, 1, "a refused cursor ends the walk");
+  asked.length = 0;
+  const walking = pctx.walk("c1");
+  pctx.runPagesGen += 1;  // a newer open
+  await walking;
+  assert.equal(asked.length, 0, "a newer open ends the older walk");
+  await pctx.walk(null);
+  assert.equal(asked.length, 0, "no cursor, no request");
+  console.log("megathread_check ok");
+})().catch((err) => {
+  console.log(`FAIL megathread_check — ${err && err.stack ? err.stack : err}`);
+  process.exit(1);
+});

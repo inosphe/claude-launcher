@@ -10,6 +10,8 @@ browser history.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import concurrent.futures
 import contextlib
 import functools
@@ -9505,9 +9507,29 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     loop paid for each one (``session_category``, the directory resolve)
     before the read began. They are skipped before any of that. Without a
     registry nothing is known to be settled and every session is kept.
-    ``?include=all`` answers as before, every row; ``?session=NAME`` narrows
-    the answer to one session (a screen that wants one ended session's line
-    asks ``?include=all&session=NAME`` instead of the whole history)."""
+    ``?session=NAME`` narrows the answer to one session (a screen that wants
+    one ended session's line asks ``?include=all&session=NAME``).
+
+    ``?include=all`` answers every row as before, but always one page at a
+    time (claunch-1e560): even an explicit request must not have the daemon
+    build the whole history in one go. A page is ``limit`` sessions (default
+    :data:`RAIL_PAGE_DEFAULT`, at most :data:`RAIL_PAGE_MAX`) of the
+    registry in creation order (``manager.list()``, the order the manager
+    keeps cached per membership change, so nothing is sorted here); only
+    sessions with a v2 run make a row, so a page may hold fewer rows than
+    ``limit``, or none. ``next_cursor`` names the page's last session
+    (creation stamp and name, opaque to the page) and is null on the last
+    page; ``?cursor=`` resumes right after that session. A session made
+    later is stamped no older than the newest one (``_fresh_created_at``),
+    so it lands after every cursor and a walk neither repeats nor skips a
+    session that existed when it began; one that ended meanwhile keeps its
+    place. A cursor whose session is no longer registered (removed, or a
+    cursor from elsewhere) is 400 rather than a silent first page. Sessions
+    before the cursor and after the page cost no read and no
+    classification. A session's slots outside its own directory (the
+    clock's ``slot_pairs``) ride on that session's page. ``limit`` and
+    ``cursor`` without ``include=all`` are 400: the default answer is not
+    paged."""
     manager: SessionManager = request.app["manager"]
     gates: Optional[gate_registry.GateRegistry] = request.app.get("gates")
     include = request.query.get("include", "")
@@ -9515,6 +9537,20 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
         return json_error(400, f"include must be 'all', not {include!r}")
     everything = include == "all"
     only = request.query.get("session") or None
+    if not everything and ("limit" in request.query or "cursor" in request.query):
+        return json_error(400, "limit and cursor page the include=all answer only")
+    sessions = manager.list()
+    if only is not None:
+        sessions = [s for s in sessions if s.sdef.name == only]
+    next_cursor = None
+    page_names: Optional[set] = None
+    if everything:
+        try:
+            sessions, next_cursor = _rail_page(sessions, request.query.get("limit"),
+                                               request.query.get("cursor"))
+        except ValueError as exc:
+            return json_error(400, str(exc))
+        page_names = {s.sdef.name for s in sessions}
     held = (await asyncio.to_thread(gates.open_sessions)) if gates is not None else None
     pairs = []
     settled = []
@@ -9522,10 +9558,8 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     lifecycle = {}
     # Sessions the default answer leaves out; their outer slots are skipped too.
     left_out = set()
-    for session in manager.list():
+    for session in sessions:
         name = session.sdef.name
-        if only is not None and name != only:
-            continue
         if (not everything and held is not None and session.exited
                 and name not in held):
             left_out.add(name)
@@ -9563,6 +9597,8 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
                     continue
                 if only is not None and name != only:
                     continue
+                if page_names is not None and name not in page_names:
+                    continue  # another page's session (or none's)
                 pairs.append((name, cwd))
         rows = cflow2_web.rail_entries(pairs, registry=gates, settled=settled,
                                        filed=filed)
@@ -9571,6 +9607,10 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
         return rows
 
     rows = await asyncio.to_thread(read)
+    if page_names is not None:
+        # A page's rows in creation order: rail_entries lists the live
+        # sessions before the settled and archived ones.
+        rows = {s.sdef.name: rows[s.sdef.name] for s in sessions if s.sdef.name in rows}
     for name, row in rows.items():
         row.update(lifecycle.get(name) or {})
         landing = row.get("landing_wait")
@@ -9580,11 +9620,63 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
             if landing["owner_state"] != "running":
                 landing["expected_start"] = None
     body = {"rows": _operator_rail_fields(request.app, rows), "now": time.time()}
+    if everything:
+        body["next_cursor"] = next_cursor
     if fleet_partial(request.app):
         # Only the sessions this boot has loaded so far are listed; the page
         # must not read the others as gone (fleet_partial, claunch-3jw1i).
         body["partial"] = True
     return json_response(body)
+
+
+#: Sessions per page of ``/api/cflow2/rail?include=all`` (claunch-1e560).
+RAIL_PAGE_DEFAULT = 200
+RAIL_PAGE_MAX = 500
+
+
+def _rail_cursor(session) -> str:
+    """The opaque cursor naming ``session``'s place in creation order."""
+    key = [str(getattr(session, "created_at", None) or ""), session.sdef.name]
+    raw = json.dumps(key, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _rail_page(sessions: List[Any], limit: Optional[str],
+               cursor: Optional[str]) -> Tuple[List[Any], Optional[str]]:
+    """One page of creation-ordered ``sessions`` for the rail's
+    ``include=all`` answer (claunch-1e560): the ``limit`` sessions after the
+    one ``cursor`` names, and the cursor of the page's last session (None
+    when nothing follows). ValueError, with the reason, for a bad ``limit``
+    or a cursor that names no registered session. Finding the cursor is a
+    scan of names: nothing before it is read."""
+    if limit is None or limit == "":
+        size = RAIL_PAGE_DEFAULT
+    else:
+        try:
+            size = int(limit)
+        except ValueError:
+            raise ValueError(f"limit must be an integer, not {limit!r}") from None
+        if not 1 <= size <= RAIL_PAGE_MAX:
+            raise ValueError(f"limit must be 1..{RAIL_PAGE_MAX}, not {size}")
+    start = 0
+    if cursor:
+        try:
+            pad = "=" * (-len(cursor) % 4)
+            stamp, name = json.loads(base64.urlsafe_b64decode(cursor + pad))
+            if not isinstance(stamp, str) or not isinstance(name, str):
+                raise ValueError
+        except (ValueError, TypeError, binascii.Error):
+            raise ValueError("cursor is not one this endpoint gave") from None
+        for i, session in enumerate(sessions):
+            if (session.sdef.name == name
+                    and str(getattr(session, "created_at", None) or "") == stamp):
+                start = i + 1
+                break
+        else:
+            raise ValueError("cursor's session is gone; start the walk again")
+    page = sessions[start:start + size]
+    more = start + size < len(sessions)
+    return page, (_rail_cursor(page[-1]) if more and page else None)
 
 
 async def h_gates(request: web.Request) -> web.Response:

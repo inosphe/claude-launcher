@@ -346,4 +346,53 @@ const long = P.taskPreview('word '.repeat(200), 8, 50);
 assert.ok(long.clipped && long.text.endsWith('…') && long.text.length <= 51, long.text);
 assert.deepStrictEqual(plain(P.taskPreview('')), { text: '', clipped: false, more: 0 });
 
-console.log('hivepage ok');
+/* The archived view's run lines (claunch-1e560): the rail's include=all
+   answer comes a page at a time. loadArchived reads the records, then the
+   rail's pages one after another, merging each into archivedRuns and
+   redrawing, and stops at a null cursor, a refused page, or the archived
+   view being turned off. */
+function sliceFn(name) {
+  const start = src.search(new RegExp(`(?:async )?function ${name}\\(`));
+  if (start < 0) throw new Error('missing ' + name);
+  let depth = 0;
+  for (let j = src.indexOf('{', start); j < src.length; j++) {
+    if (src[j] === '{') depth++;
+    else if (src[j] === '}') { depth--; if (!depth) return src.slice(start, j + 1); }
+  }
+  throw new Error('unbalanced ' + name);
+}
+(async () => {
+  const asked = [];
+  const answers = {
+    '/api/sessions?view=rail&state=archived': { sessions: [{ name: 'a1' }] },
+    '/api/cflow2/rail?include=all': { rows: { a1: { workflow: 'w1' } }, next_cursor: 'c 2' },
+    '/api/cflow2/rail?include=all&cursor=c%202': { rows: { a2: { workflow: 'w2' } }, next_cursor: null },
+  };
+  const hctx = vm.createContext({
+    setTimeout, encodeURIComponent, renders: 0,
+    api: async (p) => {
+      asked.push(p);
+      const body = answers[p];
+      return { ok: !!body, json: async () => body || { error: 'gone' } };
+    },
+  });
+  vm.runInContext('var archivedBusy = false, archivedRecords = [], archivedRuns = {};'
+    + ' var state = { archived: true }; var RAIL_PAGE_GAP_MS = 0;'
+    + ' function render() { renders += 1; }\n' + sliceFn('loadArchived')
+    + '\nthis.load = loadArchived; this.runs = () => archivedRuns;', hctx);
+  await hctx.load();
+  assert.deepStrictEqual(asked, ['/api/sessions?view=rail&state=archived',
+    '/api/cflow2/rail?include=all', '/api/cflow2/rail?include=all&cursor=c%202'],
+    'the records, then every rail page once, in order');
+  assert.deepStrictEqual(Object.keys(hctx.runs()).sort(), ['a1', 'a2'], 'the pages merge');
+  assert.ok(hctx.renders >= 3, 'each page redraws');
+  asked.length = 0;
+  vm.runInContext('archivedRuns = {}; state.archived = false;', hctx);
+  await hctx.load();
+  assert.deepStrictEqual(asked, ['/api/sessions?view=rail&state=archived'],
+    'the walk does not start once the archived view is off');
+  console.log('hivepage ok');
+})().catch((err) => {
+  console.log(`FAIL hivepage — ${err && err.stack ? err.stack : err}`);
+  process.exit(1);
+});

@@ -1165,6 +1165,114 @@ def test_the_default_rail_leaves_out_ended_sessions_with_nothing_open(proj, monk
         executors.register(None)
 
 
+def test_the_include_all_answer_is_paged_by_a_cursor(proj, monkeypatch):
+    """claunch-1e560: ``?include=all`` answers a page of ``limit`` sessions
+    in creation order, with ``next_cursor`` naming the page's last session.
+    A walk returns every session's row once, in order, while sessions are
+    made and ended between pages; a page reads only its own sessions (and
+    their outer slots); a bad ``limit`` or ``cursor`` is 400, as is paging
+    the default answer."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    cwd = str(proj)
+    other = proj.parent / "other"
+    other.mkdir()
+    names = [f"p{i}" for i in range(5)]
+    chart = layers.load("pick", cwd)
+    for name in names + ["late"]:
+        runtime.start(chart, cwd=cwd, scope=name, caps={})
+    # p1 also drives a run in another checkout (claunch-gwxi6).
+    runtime.start(chart, cwd=str(other), scope="p1", caps={})
+
+    def record(name, stamp):
+        return SimpleNamespace(sdef=SimpleNamespace(name=name, cwd=cwd), exited=False,
+                               status=lambda: "idle",
+                               created_at=f"2026-11-30T00:00:{stamp:02d}+00:00")
+
+    # p2 and p3 share a stamp: the registry's own order settles the tie.
+    sessions = [record("p0", 1), record("p1", 2), record("p2", 3), record("p3", 3),
+                record("p4", 4)]
+
+    class StubClock:
+        def slot_pairs(self, names):
+            return [("p1", str(other))]
+
+    read = []
+    real = cflow2_web._rail_stamp
+    monkeypatch.setattr(cflow2_web, "_rail_stamp",
+                        lambda c, s: read.append(s) or real(c, s))
+    auth = {"Authorization": "Bearer sekrit"}
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=50, restore_default=True)
+        monkeypatch.setattr(mgr, "list", lambda *a, **k: list(sessions))
+        app = api_mod.build_app(mgr, "sekrit", started_at=time.monotonic())
+        app["cflow2_clock"] = StubClock()
+        client = TestClient(TestServer(app))
+        await client.start_server()
+
+        async def get(path):
+            resp = await client.get(path, headers=auth)
+            return resp.status, await resp.json()
+
+        try:
+            pages, reads = [], []
+            cursor = None
+            while True:
+                read.clear()
+                path = "/api/cflow2/rail?include=all&limit=2"
+                if cursor:
+                    path += f"&cursor={cursor}"
+                status, body = await get(path)
+                assert status == 200, body
+                pages.append(body)
+                reads.append(sorted(set(read)))
+                cursor = body["next_cursor"]
+                if len(pages) == 1:
+                    # Between pages: a session is made, one on the next page
+                    # ends, and one already walked past ends.
+                    sessions.append(record("late", 9))
+                    sessions[2].exited = True
+                    sessions[0].exited = True
+                if cursor is None:
+                    break
+            bad = {}
+            for path in ("/api/cflow2/rail?include=all&limit=x",
+                         "/api/cflow2/rail?include=all&limit=0",
+                         "/api/cflow2/rail?include=all&limit=501",
+                         "/api/cflow2/rail?include=all&cursor=bm90IGEgY3Vyc29y",
+                         "/api/cflow2/rail?include=all&cursor=%%%",
+                         "/api/cflow2/rail?limit=2",
+                         "/api/cflow2/rail?cursor=x"):
+                bad[path] = (await get(path))[0]
+            # A cursor whose session was removed meanwhile.
+            first = (await get("/api/cflow2/rail?include=all&limit=1"))[1]
+            del sessions[0]
+            gone = (await get("/api/cflow2/rail?include=all&limit=1&cursor="
+                              + first["next_cursor"]))[0]
+            whole = (await get("/api/cflow2/rail?include=all"))[1]
+            default = (await get("/api/cflow2/rail"))[1]
+            return pages, reads, bad, gone, whole, default
+        finally:
+            await client.close()
+
+    pages, reads, bad, gone, whole, default = asyncio.run(run())
+    walked = [name for page in pages for name in page["rows"]]
+    assert walked == ["p0", "p1", "p2", "p3", "p4", "late"]
+    assert len(pages) == 3 and pages[-1]["next_cursor"] is None
+    # Each page read its own two sessions, and p1's outer slot rode its page.
+    assert reads == [["p0", "p1"], ["p2", "p3"], ["p4", "late"]]
+    assert [s["cwd"] for s in pages[0]["rows"]["p1"]["slots"]] == [cwd, str(other)]
+    assert pages[1]["rows"]["p2"]["session_status"] == "exited"
+    assert set(bad.values()) == {400}, bad
+    assert gone == 400
+    # The default page size covers this fleet in one page; the default
+    # answer is not paged and carries no cursor.
+    assert list(whole["rows"]) == ["p1", "p2", "p3", "p4", "late"]
+    assert whole["next_cursor"] is None
+    assert "next_cursor" not in default
+
+
 def _live(name, cwd, exited=False):
     return SimpleNamespace(sdef=SimpleNamespace(name=name, cwd=cwd), exited=exited)
 

@@ -692,10 +692,14 @@ globalThis.HivePage = (() => {
   let queuesError = "";
   let queuesBusy = false;
   let archivedRecords = [];
-  // The archived sessions' v2 rail rows, read with the records: the poll's
+  // The archived sessions' v2 rail rows, read after the records: the poll's
   // rail answer leaves an ended session with nothing open out
   // (claunch-1e560), so the shared cache has no line for them.
   let archivedRuns = {};
+  // The include=all answer comes a page at a time (claunch-1e560); the view
+  // has no paging of its own, so the pages are read one after another this
+  // far apart, each one redrawing the cards it fills in.
+  const RAIL_PAGE_GAP_MS = 300;
   let archivedBusy = false;
   const categoryTrees = new Map();  // workspace -> /api/category payload
   let categories = new Map();       // readCategories(categoryTrees)
@@ -821,9 +825,22 @@ globalThis.HivePage = (() => {
       const resp = await api("/api/sessions?view=rail&state=archived");
       const data = await resp.json().catch(() => ({}));
       if (resp.ok) archivedRecords = data.sessions || [];
-      const runs = await api("/api/cflow2/rail?include=all");
-      const rail = await runs.json().catch(() => ({}));
-      if (runs.ok) archivedRuns = rail.rows || {};
+      render();
+      // Every page of the run lines; the walk stops when the reader turns
+      // the archived view off or a page fails (a cursor whose session was
+      // removed meanwhile) -- the cards it did not reach show no run.
+      let path = "/api/cflow2/rail?include=all";
+      while (path && state.archived) {
+        const runs = await api(path);
+        const rail = await runs.json().catch(() => ({}));
+        if (!runs.ok) break;
+        Object.assign(archivedRuns, rail.rows || {});
+        render();
+        path = rail.next_cursor
+          ? `/api/cflow2/rail?include=all&cursor=${encodeURIComponent(rail.next_cursor)}`
+          : null;
+        if (path) await new Promise((resolve) => setTimeout(resolve, RAIL_PAGE_GAP_MS));
+      }
     } catch { /* keep what we had */ }
     finally { archivedBusy = false; }
     render();
