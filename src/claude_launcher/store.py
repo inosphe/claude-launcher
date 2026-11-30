@@ -141,6 +141,17 @@ _disk_read_path: Optional[Path] = None
 _cache_lock = threading.Lock()
 _saves = 0
 
+#: How many times ``_parsed`` was replaced, and the merged ``daemon`` block
+#: cached beside the generation it was built from (claunch-03imh). The window
+#: scheduler reads :func:`daemon_config` inside its per-entry loops and each
+#: call used to deep-copy the whole 11 KB document through :func:`load`; after
+#: the 2026-11-30 restart those copies were the most-sampled loop frame
+#: (21.6% of stall samples). The generation rises only where ``_parsed``
+#: itself is swapped -- a save, or a read that saw different text -- so a
+#: cached merge can never outlive the document it was made from.
+_daemon_generation = 0
+_daemon_cached: Optional[Tuple[int, dict]] = None
+
 
 #: Leaf types a YAML document shares safely between copies: nothing can change
 #: them in place.
@@ -244,10 +255,14 @@ def _remember(saves: int, parsed: Optional[Tuple[str, dict]], at: float, p: Path
     cached the document it wrote, which is at least as new as anything this read
     can have seen, so the read is returned to its caller and not cached.
     """
-    global _parsed, _disk_read_at, _disk_read_path
+    global _parsed, _disk_read_at, _disk_read_path, _daemon_generation
     with _cache_lock:
         if _saves != saves:
             return
+        # Only a real swap invalidates the merged daemon block: a fresh read
+        # of unchanged text hands back the same ``_parsed`` it found.
+        if parsed is not _parsed:
+            _daemon_generation += 1
         _parsed = parsed
         _disk_read_at = at
         _disk_read_path = p
@@ -323,7 +338,7 @@ def save(doc: dict) -> None:
     broken". Every other failure (a read-only file, a wrong ACL) is still
     raised as the bare ``OSError`` it always was.
     """
-    global _parsed, _disk_read_at, _disk_read_path, _saves
+    global _parsed, _disk_read_at, _disk_read_path, _saves, _daemon_generation
     doc.setdefault("version", VERSION)
     p = path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -343,6 +358,7 @@ def save(doc: dict) -> None:
     with _cache_lock:
         _saves += 1
         _parsed = (text, _copy_doc(doc))
+        _daemon_generation += 1
         _disk_read_at = time.monotonic()
         _disk_read_path = p
 
@@ -1295,12 +1311,48 @@ def set_role_workflow(role: str, workflow: Optional[str]) -> None:
 
 
 def daemon_config(doc: Optional[dict] = None) -> dict:
-    """The effective ``daemon`` settings (defaults merged under the file's)."""
-    doc = load() if doc is None else doc
-    block = doc.get("daemon")
+    """The effective ``daemon`` settings (defaults merged under the file's).
+
+    The merge is cached per :func:`load` document generation and handed out as
+    a copy (claunch-03imh): the window scheduler reads this block inside its
+    per-entry loops, and the whole-document copy :func:`load` makes on every
+    call was the most-sampled frame of the daemon's loop stalls after the
+    2026-11-30 restart (21.6% of stall samples). A save, or a read that saw
+    different text, replaces ``_parsed`` and with it this cache's key -- a
+    change lands on the very next call, exactly as before. The freshness
+    check below is :func:`load`'s own 100ms window: a cache hit never skips a
+    read the old code would have made.
+    """
+    global _daemon_cached
+    if doc is None:
+        p = path()
+        with _cache_lock:
+            fresh = (
+                _disk_read_at is not None
+                and _disk_read_path == p
+                and time.monotonic() - _disk_read_at < _DISK_TTL
+            )
+            generation = _daemon_generation
+            cached = _daemon_cached
+        if fresh and cached is not None and cached[0] == generation:
+            return _copy_doc(cached[1])
+        base = load()  # past the read window: fresh read, same generation rules
+        with _cache_lock:
+            # The read may have found the same document; then the merge built
+            # for it is still the answer and does not have to be built again.
+            if _daemon_cached is not None and _daemon_cached[0] == _daemon_generation:
+                return _copy_doc(_daemon_cached[1])
+    else:
+        base = doc
+    block = base.get("daemon")
     merged = dict(DAEMON_DEFAULTS)
     if isinstance(block, dict):
         merged.update(block)
+    if doc is None:
+        with _cache_lock:
+            # The cached merge is its own copy: the caller gets ``merged`` and
+            # may change it, and that must not reach the next reader.
+            _daemon_cached = (_daemon_generation, _copy_doc(merged))
     return merged
 
 
