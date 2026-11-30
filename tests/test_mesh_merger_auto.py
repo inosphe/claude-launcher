@@ -137,6 +137,59 @@ def test_the_clock_without_a_mesh_grants_nothing():
     assert TriggerClock(SimpleNamespace(list=lambda: []), None).grant_mergers(now=0.0) == []
 
 
+def test_a_slot_announced_outside_every_session_cwd_still_earns_merger(
+    home, tmp_path, monkeypatch
+):
+    """claunch-c1l4x: a run started in a directory announced through
+    ``POST /api/cflow2/slot`` has no live session standing there, so the
+    directory is in the cflow2 clock's ``extra_cwds`` and not in
+    ``session_cwds``. The grant pass must measure the same set the landing
+    push does (``trigger_cwds``), or the leader driving that run is never
+    given ``merger``."""
+    _register_py_harness()
+    announced = str(tmp_path / "announced")
+    seen = []
+
+    def fake_holders(manager, cwds, **kwargs):
+        seen.append(list(cwds))
+
+        def holders(session, repo):
+            # The real closure answers with the runs standing in ``cwds``.
+            if session == "s2" and announced in cwds:
+                return [landing_route.Holder(announced, "main run", False)]
+            return []
+
+        return holders
+
+    monkeypatch.setattr(cflow2_triggers, "landing_holders", fake_holders)
+
+    async def run():
+        mgr = _manager()
+        mm = MeshManager(mgr, settle=0.05, root=tmp_path / "mesh")
+        for s in ("s1", "s2"):
+            mgr.create(SessionDef(name=s, harness="py", cwd=str(tmp_path)))
+        mm.create("m")
+        await mm.join("m", "s1", handle="lead1", role="leader")
+        await mm.join("m", "s2", handle="worker2")
+
+        # The older answer -- live sessions' own cwds -- cannot see the
+        # announced directory, so nothing is granted.
+        clock = TriggerClock(mgr, mm)
+        assert clock.grant_mergers(now=100.0) == []
+        assert announced not in seen[-1]
+        assert seen[-1] == cflow2_triggers.session_cwds(mgr)
+
+        # The daemon wires trigger_cwds here; the same pass now sees it.
+        clock.cwds_fn = lambda: [announced]
+        assert clock.grant_mergers(now=200.0) == [("s2", "m", "worker2")]
+        assert seen[-1] == [announced]
+        assert mm.get("m").members["worker2"].subroles == ["merger"]
+
+        await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
 def test_merger_role_reads_only_this_daemons_member_of_a_session_name():
     # claunch-nie6o item 2: a mirrored member on another machine can carry
     # the same session name; its roles do not speak for ours.

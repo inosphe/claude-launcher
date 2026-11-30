@@ -2312,10 +2312,19 @@ class TriggerClock:
     #: moves (the move to ``end`` measures it regardless).
     LANDING_REFRESH = 60.0
 
-    def __init__(self, manager, mesh=None, *, poll: float = 5.0) -> None:
+    def __init__(self, manager, mesh=None, *, poll: float = 5.0, cwds_fn=None) -> None:
         self.manager = manager
         self.mesh = mesh
         self.poll = poll
+        #: ``() -> list[str]``: the slot directories :meth:`grant_mergers`
+        #: measures. The landing-request push and the landing-target probe
+        #: read :meth:`.cflow2_clock.Cflow2Clock.trigger_cwds`, which includes
+        #: the directories announced through ``POST /api/cflow2/slot`` that no
+        #: live session stands in; a grant pass measuring only
+        #: :func:`.cflow2_triggers.session_cwds` would miss exactly those
+        #: (claunch-c1l4x). None keeps the older answer for a daemon that has
+        #: no cflow2 clock.
+        self.cwds_fn = cwds_fn
         self._task: Optional[asyncio.Task] = None
         self._landing_checked: Dict[Tuple[str, str, Optional[str]], float] = {}
         self._mergers_checked = float("-inf")
@@ -2420,6 +2429,12 @@ class TriggerClock:
         daemon's, and a person's removal sticks. Blocking (every run's
         state); call it in a thread. Returns ``(session, mesh, handle)`` per
         grant. Public for the tests.
+
+        The directories it measures come from ``cwds_fn`` when one was given
+        (the daemon wires :meth:`.cflow2_clock.Cflow2Clock.trigger_cwds`, the
+        same expression the landing push and the landing-target probe use),
+        so a run whose only slot directory is an announced one outside every
+        live session's cwd is still seen (claunch-c1l4x).
         """
         now = time.monotonic() if now is None else now
         if self.mesh is None or now - self._mergers_checked < self.LANDING_REFRESH:
@@ -2447,7 +2462,9 @@ class TriggerClock:
             if not name or not wanting:
                 continue
             if holders is None:
-                holders = v2.landing_holders(self.manager, v2.session_cwds(self.manager))
+                cwds = (self.cwds_fn() if self.cwds_fn is not None
+                        else v2.session_cwds(self.manager))
+                holders = v2.landing_holders(self.manager, cwds)
             try:
                 holder = landing_route.pick(holders(name, None))
             except Exception as exc:  # noqa: BLE001 - an unreadable slot is no holder
