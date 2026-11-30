@@ -15,7 +15,10 @@
 const fs = require("fs");
 const path = require("path");
 const STATIC = path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static");
-const src = fs.readFileSync(path.join(STATIC, "app.js"), "utf8");
+/* app.js and the module the graph's geometry moved to
+   (cflow2-graph-layout.js, docs/web-modules.md), sliced as one text */
+const src = ["app.js", "cflow2-graph-layout.js"]
+  .map((f) => fs.readFileSync(path.join(STATIC, f), "utf8")).join("\n");
 const css = fs.readFileSync(path.join(STATIC, "style.css"), "utf8");
 
 function slice(name) {

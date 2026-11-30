@@ -13,11 +13,12 @@
 process.env.TZ = "Asia/Seoul";
 const fs = require("fs");
 const path = require("path");
-const src = fs.readFileSync(
-  path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static",
-            "app.js"),
+/* app.js and the module its node descriptions moved to
+   (cflow2-graph-layout.js, docs/web-modules.md), sliced as one text */
+const src = ["app.js", "cflow2-graph-layout.js"].map((f) => fs.readFileSync(
+  path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static", f),
   "utf8"
-);
+)).join("\n");
 
 function slice(name) {
   const start = src.indexOf(`function ${name}(`);
