@@ -1595,15 +1595,17 @@ globalThis.MegaThreadPage = (() => {
      - `/api/mesh?view=rail` — which mesh a session is in and the role it
        holds there. The rail's own `role` is empty on every live row
        (claunch-cn8v6 measured 0/26), so the roster is the only source;
-     - `/api/cflow2/rail` — the v2 run each session is driving, keyed by
-       session name.
+     - `/api/cflow2/rail?include=all` — the v2 run each session is driving,
+       keyed by session name. `include=all` because the records above are
+       every session, ended ones too, and the default answer leaves an ended
+       session with nothing open out (claunch-1e560). Read once per open.
      The two joins are optional: a daemon that cannot answer one of them
      still lists every session, with that column empty. */
   async function loadSessions() {
     const [sessions, meshes, runs] = await Promise.all([
       apiGet("/api/sessions?view=rail&state=all").catch(() => ({ sessions: [] })),
       apiGet("/api/mesh?view=rail").catch(() => ({})),
-      apiGet("/api/cflow2/rail").catch(() => ({})),
+      apiGet("/api/cflow2/rail?include=all").catch(() => ({})),
     ]);
     state.sessions = sessions.sessions || [];
     state.meshOf = {};

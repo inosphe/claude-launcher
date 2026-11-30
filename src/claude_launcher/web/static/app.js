@@ -69650,6 +69650,26 @@ function threadGuestKin(owner) {
 }
 globalThis.threadGuestKin = threadGuestKin;
 
+/* `name`'s v2 rail row for "Spawn same setup". The poll's answer leaves out
+   an ended session with nothing open (claunch-1e560), and that is the
+   session this button is most often pressed on; its row is asked for on
+   the press, narrowed to the one session. null when it has none or the
+   read fails -- the seed is then built without the run's workflow. */
+async function spawnSameRailRow(name) {
+  const cached = typeof cflow2RailCache === "object" && cflow2RailCache
+    ? cflow2RailCache[name] : null;
+  if (cached || !name) return cached || null;
+  try {
+    const resp = await api(
+      `/api/cflow2/rail?include=all&session=${encodeURIComponent(name)}`);
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    return ((data && data.rows) || {})[name] || null;
+  } catch {
+    return null;
+  }
+}
+
 /* "Spawn same setup": the wizard with both tabs offered. The Child session
    tab is pinned to `s`; the New session tab is the same seed plus the
    directory, which a child inherits from `s` but a top-level session has to
@@ -69659,7 +69679,7 @@ globalThis.threadGuestKin = threadGuestKin;
    too (claunch-4g9ek); they are read before the box opens, because the form
    shows them beside the task. */
 async function openSpawnSame(s) {
-  const seed = spawnSameSeed(s);
+  const seed = spawnSameSeed(s, await spawnSameRailRow(s.name));
   // The opening's images and files travel with its text (claunch-4g9ek):
   // "another one like this" means what this session was given, and an
   // opening is often a screenshot and a capture beside the words.
@@ -69757,8 +69777,10 @@ function spawnSameRoot(cwd) {
    (claunch-4g9ek). Left out on purpose: the
    name and handle, which are one session's, and the issue -- both the spawn
    field and the v2 start input of that name, which is `s`'s record; the
-   child gets its own unless the task names one (claunch-76iqh). */
-function spawnSameSeed(s) {
+   child gets its own unless the task names one (claunch-76iqh). `railRow`
+   is `s`'s v2 rail row when the caller fetched it (an ended session's row is
+   not in the poll's answer, claunch-1e560); the poll's cache otherwise. */
+function spawnSameSeed(s, railRow) {
   const seed = { name: "" };
   const member = (typeof sessMeshes === "function"
     ? (sessMeshes(s.name) || []) : [])[0];
@@ -69775,7 +69797,8 @@ function spawnSameSeed(s) {
   // A v2 run the v1 cache does not see (it lives in .cflow2, keyed by the
   // session on its own rail poll): the workflow name and the start inputs
   // come from here instead.
-  const run2 = (typeof cflow2RailCache === "object" && cflow2RailCache[s.name]) || null;
+  const run2 = railRow
+    || (typeof cflow2RailCache === "object" && cflow2RailCache[s.name]) || null;
   if (run2 && run2.workflow && !seed.workflow) {
     seed.workflow = run2.workflow;
     seed.workflow_version = 2;

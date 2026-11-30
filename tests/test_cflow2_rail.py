@@ -1037,17 +1037,22 @@ def test_rail_endpoint_keys_entries_by_registered_session(proj, monkeypatch, mar
             unauth = (await client.get("/api/cflow2/rail")).status
             resp = await client.get("/api/cflow2/rail",
                                     headers={"Authorization": "Bearer sekrit"})
-            return unauth, resp.status, await resp.json()
+            every = await client.get("/api/cflow2/rail?include=all",
+                                     headers={"Authorization": "Bearer sekrit"})
+            return unauth, resp.status, await resp.json(), await every.json()
         finally:
             await client.close()
 
-    unauth, status, body = asyncio.run(run())
+    unauth, status, body, every = asyncio.run(run())
     assert unauth == 401 and status == 200
     if markers.get("archived_at"):
-        # An archived session's line still shows -- "Spawn same setup" seeds
-        # the workflow from it -- but its run raises no card: its gates closed
-        # with the record (here, the backfill never recorded them), and
-        # reading it does not open them again.
+        # An archived session's line is left out of the poll's answer
+        # (claunch-1e560) and still shows on request -- "Spawn same setup"
+        # seeds the workflow from it -- but its run raises no card: its gates
+        # closed with the record (here, the backfill never recorded them),
+        # and reading it does not open them again.
+        assert body["rows"] == {}
+        body = every
         assert set(body["rows"]) == {"s1"}
         assert body["rows"]["s1"]["workflow"] == "pick"
         assert body["rows"]["s1"]["answers"] == []
@@ -1072,6 +1077,84 @@ def test_rail_endpoint_keys_entries_by_registered_session(proj, monkeypatch, mar
     assert body["rows"]["s1"]["session_category"] == category
     assert body["rows"]["s1"]["session_status"] == (
         "exited" if markers["exited"] else "idle")
+
+
+def test_the_default_rail_leaves_out_ended_sessions_with_nothing_open(proj, monkeypatch):
+    """claunch-1e560: the poll's answer leaves out a session that has exited
+    and holds no open gate in the registry -- killed after its choice was
+    answered, or archived -- without reading its run or its category. An
+    exited session whose run still waits on an ask stays. ``?include=all``
+    answers every row as before, and ``?session=`` narrows to one."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    executors.register(None)
+    cwd = str(proj)
+    try:
+        runtime.start(layers.load("pick", cwd), cwd=cwd, scope="live", caps={})
+        runtime.start(layers.load("askme", cwd), cwd=cwd, scope="asking", caps={})
+        runtime.start(layers.load("pick", cwd), cwd=cwd, scope="done", caps={})
+        runtime.select(None, "left", cwd=cwd, scope="done", caller=runtime.CALLER_USER)
+        runtime.start(layers.load("pick", cwd), cwd=cwd, scope="filed", caps={})
+        sessions = [
+            SimpleNamespace(sdef=SimpleNamespace(name=n, cwd=cwd), status=lambda: "idle",
+                            exited=n != "live",
+                            **({"archived_at": "2026-10-29T00:00:00+00:00"}
+                               if n == "filed" else {}))
+            for n in ("live", "asking", "done", "filed")
+        ]
+        read = []
+        real = cflow2_web._rail_stamp
+        monkeypatch.setattr(cflow2_web, "_rail_stamp",
+                            lambda c, s: read.append(s) or real(c, s))
+        categorised = []
+        real_category = api_mod.session_mod.session_category
+        monkeypatch.setattr(api_mod.session_mod, "session_category",
+                            lambda s: categorised.append(s.sdef.name) or real_category(s))
+        auth = {"Authorization": "Bearer sekrit"}
+
+        async def run():
+            mgr = SessionManager(idle_threshold=0.5, scrollback=50, restore_default=True)
+            monkeypatch.setattr(mgr, "list", lambda *a, **k: sessions)
+            app = api_mod.build_app(mgr, "sekrit", started_at=time.monotonic())
+            gate_registry.backfill(app["gates"], sessions)
+            cflow2_web._RAIL.clear()
+            read.clear()
+            categorised.clear()
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            try:
+                out = []
+                for path in ("/api/cflow2/rail", "/api/cflow2/rail?include=all",
+                             "/api/cflow2/rail?include=all&session=done",
+                             "/api/cflow2/rail?include=everything"):
+                    seen = (list(read), list(categorised))
+                    resp = await client.get(path, headers=auth)
+                    out.append((resp.status, await resp.json(),
+                                read[len(seen[0]):], categorised[len(seen[1]):]))
+                return out
+            finally:
+                await client.close()
+
+        (s1, default, read1, cat1), (s2, every, _, _), (s3, one, _, _), (s4, _, _, _) = (
+            asyncio.run(run()))
+        assert s1 == s2 == s3 == 200 and s4 == 400
+        # The poll: the live run and the ended session that still waits on
+        # its ask; the settled and the archived one are neither read nor
+        # categorised.
+        assert set(default["rows"]) == {"live", "asking"}
+        assert sorted(read1) == ["asking", "live"]
+        assert sorted(cat1) == ["asking", "live"]
+        asking = default["rows"]["asking"]
+        assert asking["session_status"] == "exited" and asking["session_category"] == "killed"
+        assert [a["kind"] for a in asking["answers"]] == ["ask"]
+        # On request, every row as before: the settled ones with no answers.
+        assert set(every["rows"]) == {"live", "asking", "done", "filed"}
+        assert every["rows"]["done"]["answers"] == []
+        assert every["rows"]["filed"]["workflow"] == "pick"
+        assert every["rows"]["filed"]["session_category"] == "archived"
+        assert set(one["rows"]) == {"done"}
+    finally:
+        executors.register(None)
 
 
 def _live(name, cwd, exited=False):

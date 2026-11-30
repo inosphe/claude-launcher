@@ -692,6 +692,10 @@ globalThis.HivePage = (() => {
   let queuesError = "";
   let queuesBusy = false;
   let archivedRecords = [];
+  // The archived sessions' v2 rail rows, read with the records: the poll's
+  // rail answer leaves an ended session with nothing open out
+  // (claunch-1e560), so the shared cache has no line for them.
+  let archivedRuns = {};
   let archivedBusy = false;
   const categoryTrees = new Map();  // workspace -> /api/category payload
   let categories = new Map();       // readCategories(categoryTrees)
@@ -753,7 +757,8 @@ globalThis.HivePage = (() => {
   }
 
   function appCflowOf(name) {
-    const v2 = typeof cflow2RailCache !== "undefined" ? (cflow2RailCache || {})[name] : null;
+    const v2 = (typeof cflow2RailCache !== "undefined" ? (cflow2RailCache || {})[name] : null)
+      || (state.archived ? archivedRuns[name] : null) || null;
     if (v2 && typeof cflow2RailMarkState === "function") {
       return { state: cflow2RailMarkState(v2),
                label: `${v2.workflow || "cflow2"} · ${cflow2RailLabel(v2)}`, ...cflowFacts(v2, null) };
@@ -816,6 +821,9 @@ globalThis.HivePage = (() => {
       const resp = await api("/api/sessions?view=rail&state=archived");
       const data = await resp.json().catch(() => ({}));
       if (resp.ok) archivedRecords = data.sessions || [];
+      const runs = await api("/api/cflow2/rail?include=all");
+      const rail = await runs.json().catch(() => ({}));
+      if (runs.ok) archivedRuns = rail.rows || {};
     } catch { /* keep what we had */ }
     finally { archivedBusy = false; }
     render();

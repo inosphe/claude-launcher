@@ -9495,16 +9495,41 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     delayed, failed, killed, paused, archived) and ``session_status`` the
     live status word (busy, idle, starting) or ``exited``; the corner cards
     show the word beside the session's name. Stamped per answer, not cached
-    with the row: the session moves without its run file changing."""
+    with the row: the session moves without its run file changing.
+
+    The default answer leaves out every session that has exited and holds no
+    open gate in the registry (claunch-1e560): the ``settled`` and ``filed``
+    rows above, whose ``answers`` are emptied anyway, so nothing on them is
+    waiting on a person. They were 98% of the answer (3,908 of 3,939 rows,
+    4.44 MB, 1.3 s) on a poll every open dashboard repeats every 2 s, and the
+    loop paid for each one (``session_category``, the directory resolve)
+    before the read began. They are skipped before any of that. Without a
+    registry nothing is known to be settled and every session is kept.
+    ``?include=all`` answers as before, every row; ``?session=NAME`` narrows
+    the answer to one session (a screen that wants one ended session's line
+    asks ``?include=all&session=NAME`` instead of the whole history)."""
     manager: SessionManager = request.app["manager"]
     gates: Optional[gate_registry.GateRegistry] = request.app.get("gates")
+    include = request.query.get("include", "")
+    if include not in ("", "all"):
+        return json_error(400, f"include must be 'all', not {include!r}")
+    everything = include == "all"
+    only = request.query.get("session") or None
     held = (await asyncio.to_thread(gates.open_sessions)) if gates is not None else None
     pairs = []
     settled = []
     filed = []
     lifecycle = {}
+    # Sessions the default answer leaves out; their outer slots are skipped too.
+    left_out = set()
     for session in manager.list():
         name = session.sdef.name
+        if only is not None and name != only:
+            continue
+        if (not everything and held is not None and session.exited
+                and name not in held):
+            left_out.add(name)
+            continue
         category = session_mod.session_category(session)
         cwd = _session_cwd(session)
         if cwd:
@@ -9531,10 +9556,12 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
         pairs = list(base_pairs)
         clock = request.app.get("cflow2_clock")
         if clock is not None:
-            filed_names = {name for name, _ in filed}
+            filed_names = {name for name, _ in filed} | left_out
             here = {(name, cflow_state.resolve_cwd(cwd)) for name, cwd in pairs}
             for name, cwd in clock.slot_pairs(None):
                 if name in filed_names or (name, cflow_state.resolve_cwd(cwd)) in here:
+                    continue
+                if only is not None and name != only:
                     continue
                 pairs.append((name, cwd))
         rows = cflow2_web.rail_entries(pairs, registry=gates, settled=settled,
