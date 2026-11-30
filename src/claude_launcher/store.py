@@ -86,6 +86,7 @@ from __future__ import annotations
 import copy
 import datetime
 import logging
+import os
 import re
 import threading
 import time
@@ -214,9 +215,32 @@ class TransientStoreError(StoreError):
     """
 
 
+#: The last :func:`path` answer and the inputs it was computed from
+#: (claunch-ig7tu). ``config.sync_file()`` normalises the home and runs both
+#: real-home guards on every call -- 17 us, and :func:`load` and
+#: :func:`daemon_config` call it on every read, cache hit or not. Its inputs
+#: are the two environment variables below, ``config.launcher_home`` and
+#: ``config._DEFAULT_HOME``; a CLI process and the test suite change the
+#: variables mid-process, so the answer is reused only while all four match.
+#: A guard refusal raises before anything is stored, so it raises again.
+_path_memo: Optional[Tuple[tuple, Path]] = None
+
+
 def path() -> Path:
     """The config file backing the store (``~/.claude-launcher/.claunch.yaml`` by default)."""
-    return config.sync_file()
+    global _path_memo
+    key = (
+        os.environ.get(config.LAUNCHER_HOME_ENV),  # mcp-env: process-global launcher configuration, one value per process
+        os.environ.get(config.TEST_REAL_HOMES_ENV),  # mcp-env: process-global launcher configuration, one value per process
+        config.launcher_home,
+        config._DEFAULT_HOME,
+    )
+    hit = _path_memo
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    p = config.sync_file()
+    _path_memo = (key, p)
+    return p
 
 
 def load() -> dict:
