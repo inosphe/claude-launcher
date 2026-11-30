@@ -179,10 +179,20 @@ def test_borrowed_time_does_not_count_against_the_wait(tmp_path):
         assert (await w.await_entry(gid, wait=0.05))["pending"]
         assert w.borrow_release(gid, token, "could not fetch")
         assert w.status()["queue"][0]["borrows"][-1]["end"] == "released: could not fetch"
-        # The wait left when it was borrowed (~0.4s) runs again from here.
-        assert (await w.await_entry(gid, wait=0.05))["pending"]
-        await asyncio.sleep(0.5)
-        assert (await w.await_entry(gid, wait=0.05)) == {"granted": False, "timeout": True}
+        # The wait left when it was borrowed (~0.4s) runs again from here. The
+        # queue, not a single await answer, is what says so: ``wait_deadline``
+        # is a wall clock, and this machine's wall clock steps back ~0.8 s
+        # every ~31.5 s (claunch-qf4vx.1), so one fixed sleep is not a sound
+        # way to ask "has it expired yet". Poll on the monotonic clock instead,
+        # bounded so a run that never expires still fails.
+        assert [q["grant_id"] for q in w.status()["queue"]] == [gid]
+        end = time.monotonic() + 1.5  # 0.4s left + the ~0.8s step + slack
+        while True:
+            answer = await w.await_entry(gid, wait=0.05)
+            if answer == {"granted": False, "timeout": True}:
+                break
+            assert answer.get("pending"), answer
+            assert time.monotonic() < end, f"the wait never expired: {answer}"
 
     asyncio.run(run())
 
