@@ -5,13 +5,19 @@ The gate tools root every run's ``--basetemp`` under one directory
 after the session that ran it:
 
 * ``<session>c<MMDDHHMMSS>`` -- ``tools/changed_tests.py`` (one per run),
+* ``train-<tid>c<MMDDHHMMSS>`` -- the same tool inside a merge train
+  (``merge_train.tool_env``; no session of this name exists, so this
+  reaper never owns one -- the trains prune each other),
 * ``<session>w`` -- ``tools/sweep.py``,
 * ``<session>-<anything>`` -- a basetemp a session pinned by hand,
 * ``<session>`` (the bare name) -- the session's general test directory
   (``$CLAUNCH_TEST_DIR``), non-pytest artifacts included.
 
-``changed_tests.prune_basetemps`` keeps the newest eight of a session's own
-while the session is still running. Nothing reclaimed them after it ended,
+``changed_tests.prune_basetemps`` keeps the newest eight of an identity's own
+line (a session's, or the whole ``train-*`` family's) while it is still
+running, and never touches one something has written to within the last hour
+(a live run, whatever its name -- claunch-sav1d).
+Nothing reclaimed them after it ended,
 and a fleet of sessions each leaving eight 200MB trees behind filled C: to
 264MB free (claunch-4zc51). This module is that reclaim: the manager's exit
 funnel calls :meth:`BasetempReaper.session_exited`, and the boot calls
