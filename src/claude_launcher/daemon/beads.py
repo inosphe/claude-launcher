@@ -101,7 +101,7 @@ from typing import (
 from .. import (
     beads_db, beads_meta, cli_beads, reports as reports_mod, store, workspaces,
 )
-from . import actors, beads_relay
+from . import actors, beads_relay, list_profile
 from .session import (
     CATEGORY_DELAYED, CATEGORY_FAILED, CATEGORY_HOLD, CATEGORY_PAUSED, CATEGORY_RUNNING,
     STATUS_BUSY, STATUS_IDLE, Session,
@@ -5150,6 +5150,7 @@ class Board:
     async def fleet_view(self, sessions: Sequence, extra_roots: Sequence[str] = ()) -> dict:
         """Every board the fleet touches, each issue tagged with the sessions
         it belongs to — for the Beads page."""
+        prof = list_profile.profiler()
         result = {"available": self.available(), "boards": []}
         # A remote board is reachable even when this daemon has no ``br`` at
         # all: that is the entire point of remote access, and returning here
@@ -5167,7 +5168,9 @@ class Board:
         # that had not been asked yet. They are independent questions, so they
         # are asked together; the answers are memoised, so this is a one-time
         # cost per directory either way and every later poll skips it.
+        started = prof.start()
         by_root, order = await self._group_by_root(sessions, extra_roots)
+        prof.add("roots", prof.stop(started))
 
         async def one(root: Path) -> dict:
             entry: dict = {
@@ -5179,6 +5182,7 @@ class Board:
                 {"name": s.sdef.name, "status": s.status(), "issue": s.sdef.issue}
                 for s in members
             ]
+            started = prof.start()
             try:
                 rows = await self.issues(root)
             except cli_beads.BeadsError as exc:
@@ -5191,6 +5195,8 @@ class Board:
                 if reason:
                     entry["reason"] = reason
                 return entry
+            finally:
+                prof.add("issues", prof.stop(started))
             # The session↔issue match, indexed once for this board and run
             # off the loop together with the per-issue projection. The session
             # statuses are read here, on the loop, so the worker sees plain
@@ -5199,16 +5205,21 @@ class Board:
                 (s.sdef.name, s.sdef.issue, s.sdef.task, s.status())
                 for s in members
             ]
+            started = prof.start()
             entry["issues"] = await asyncio.to_thread(
                 _page_rows_with_sessions, rows, specs, MatchIndex(rows))
+            prof.add("rows", prof.stop(started))
+            prof.count("issues", len(rows))
             # The edges the page nests the board by. Read after the issues and
             # from them, so a board that could not be listed never reaches here
             # -- there is nothing to hang a hierarchy on.
+            started = prof.start()
             try:
                 entry["deps"] = await self.edges(root, rows)
             except cli_beads.BeadsError as exc:
                 log.debug("beads: no edge read for %s: %s", root, exc)
                 entry["deps"] = []
+            prof.add("edges", prof.stop(started))
             return entry
 
         # The boards are independent of each other and each one costs a
@@ -5218,6 +5229,9 @@ class Board:
         # blank screen. Asked together the page costs the slowest board, and
         # the order here is ``order``'s, so the answer's shape does not move.
         result["boards"] = list(await asyncio.gather(*(one(r) for r in order)))
+        line = list_profile.log_line("beads-fleet", prof, f"boards={len(order)}")
+        if line:
+            log.info(line)
         return result
 
     async def boards_view(
