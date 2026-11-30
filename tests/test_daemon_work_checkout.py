@@ -1261,3 +1261,45 @@ def test_the_parent_does_not_find_its_childs_checkout_by_branch(tmp_path, monkey
     work_checkout._names_cache.clear()
     assert work_checkout.of(_spawned(PARENT, inherited)) is None
     assert work_checkout.of(_spawned(CHILD, inherited, parent=PARENT)) == str(child)
+
+
+def test_a_build_reads_each_directory_branch_once(tmp_path, monkeypatch):
+    """claunch-igq4t: ``by_branch`` asked git for the same directory's branch
+    on every row.
+
+    Measured 20.6 ms per call on this machine -- a ``git`` fork -- and a
+    SIGUSR1 stack dump during a session-list build found the assembly worker
+    inside ``by_branch -> cflow_landing.branch -> subprocess.run``. A build
+    now reads each directory once (:func:`work_checkout.begin_poll`), and
+    outside a build :data:`work_checkout.BRANCH_TTL` answers.
+    """
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "master")
+    _git(root, "config", "user.email", "t@example.com")
+    _git(root, "config", "user.name", "t")
+    (root / "a.txt").write_text("a\n", encoding="utf-8")
+    _git(root, "add", "a.txt")
+    _git(root, "commit", "-q", "-m", "base")
+    monkeypatch.setattr(work_checkout, "_session_names", lambda **_k: frozenset())
+    work_checkout._checkout_cache.clear()
+    work_checkout._names_cache.clear()
+    work_checkout._branches.clear()
+    reads = []
+    real = work_checkout.cflow_landing.branch
+    monkeypatch.setattr(
+        work_checkout.cflow_landing, "branch",
+        lambda where: (reads.append(str(where)), real(where))[1])
+
+    work_checkout.begin_poll()
+    try:
+        for _ in range(5):
+            work_checkout.by_branch(str(root), "s2")
+    finally:
+        work_checkout.end_poll()
+    assert len(reads) == 1, reads
+
+    # Outside a build the TTL cache answers; the fork happens once.
+    for _ in range(3):
+        work_checkout.by_branch(str(root), "s2")
+    assert len(reads) == 1, reads
