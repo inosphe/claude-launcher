@@ -903,10 +903,29 @@ id는 무시한다(거절하지 않는다). 판정은 `talk_links.subject_in`이
 | 단계 | 위치 | 내용 |
 |---|---|---|
 | 변경 표시 | `ThreadStore.stamp()` | threads 테이블 집계 1회(쓰레드 수, `updated_at` 최댓값, `last_seq` 합, open 수, 제목 길이 합, 읽음 위치 합)와 즐겨찾기 id 목록(claunch-8aw16.12)의 해시. 메시지 추가·닫기·다시 열기·이름 변경·ask 응답·사람의 읽음 위치 이동(claunch-8aw16.6)·즐겨찾기 토글에서 바뀐다. 운영자 대화는 포함하지 않는다 |
-| 조건부 응답 | `GET /api/threads/index`, `GET /api/threads/history`의 `since` | 응답마다 `stamp`를 싣는다. `since`가 지금 stamp와 같으면 목록을 만들지 않고 `{"unchanged": true, "stamp"}`만 돌려준다 |
+| 조건부 응답 | `GET /api/threads/index`, `GET /api/threads/history`, `GET /api/threads/rail`의 `since` | 응답마다 `stamp`를 싣는다. `since`가 지금 stamp와 같으면 목록(레일은 세션 행)을 만들지 않고 `{"unchanged": true, "stamp"}`만 돌려준다. 레일의 증분 응답은 아래 「레일의 증분 응답」 절이 정한다 |
 | 폴링 | `threads-history.js` `poll()` | app.js의 `visiblePoll`로 숨은 탭에서는 건너뛴다. 페이지 자신의 읽기·게시가 진행 중이면 건너뛴다. 받은 목록이 이전과 같으면 다시 그리지 않고, 오른쪽 대화는 그 쓰레드의 행(`last_seq`·`updated_at`·status·제목)이 바뀐 경우에만 다시 읽는다. 다시 그릴 때 목록 패널의 스크롤 위치와 입력창의 커서 위치를 유지한다 |
 
 stamp가 놓치는 경우는 하나다: 쓰레드의 마지막 변경과 같은 초 안에 같은 길이의 제목으로 이름을 바꾼 경우. 이후 어떤 변경이든 생기면 함께 반영된다.
+
+### 레일의 증분 응답 (claunch-ke84b)
+
+대시보드의 세션 레일은 `GET /api/threads/rail`을 폴마다 읽는다. 이 응답이 세션 전체(약 1.4 MB)를 매번 다시 만들던 것을, 클라이언트가 들고 있는 답의 `stamp`를 `?since=`로 돌려보내는 조건부 응답으로 바꿨다(PR #1822). 응답은 셋 중 하나다.
+
+| 클라이언트가 보낸 것 | 서버가 답하는 것 |
+|---|---|
+| `since` 없음 | 전체 응답. `{"sessions": …, "stamp": …, "partial": false, "removed": []}` — `store.rail()`의 답에 이 세 키가 더해지고, API 층(`daemon/threads_api.py`의 `h_rail`)이 `nudges`·`nudges_error`를 붙인다 |
+| `since`가 지금 stamp와 같음 | `{"unchanged": true, "stamp": …}`. 세션 행을 만들지 않는다 |
+| `since`가 다름 | 증분. `{"sessions": <움직인 세션의 행만>, "stamp": …, "partial": true, "removed": []}` |
+
+- **stamp(워터마크)** — `ThreadStore.rail_mark()`의 여섯 값(최신 agent 메시지의 `seq`, `threads.updated_at` 최댓값, `COUNT(threads)`, open 수의 합, 제목 길이의 합, muted의 합)을 `_rail_token()`이 url-safe base64로 인코딩한 문자열이다. 운영자 대화는 집계에서 빠진다. 모든 응답이 이 값을 싣는다.
+- **증분의 범위** — `rail(since=…)`이 두 창으로 움직인 세션을 고른다: `messages.seq > since.seq`(그 뒤에 쌓인 agent 메시지)와 `threads.updated_at >= since.at`. `>=`인 이유는 `updated_at`이 초 단위라서다 — `since`를 읽은 같은 초에 커밋된 변경을 `>`가 놓친다. 같은 초의 행이 한 번 더 실리지만 행 전체를 보내므로 재전송은 멱등이다. 워터마크는 세션 행보다 먼저 읽는다 — 그 사이에 들어온 쓰기는 클라이언트의 stamp 밖에 있으므로 다음 폴이 그 행을 다시 싣는다.
+- **전체 응답으로 돌아가는 경우 셋** — `_rail_changed_since()`가 증분을 포기하는 갈래다. ① 삭제: `COUNT(threads)`가 줄면 행이 사라진 것인데 삭제 표시(tombstone)가 없다. ② 음소거 변경: muted는 `updated_at`을 움직이지 않으므로 워터마크가 지목할 세션을 알 수 없고, 그 값이 답글 행의 `notify`를 정한다. ③ 다른 타임라인의 토큰: 저장소가 다시 세워져 클라이언트의 `seq`·`updated_at`이 이 저장소보다 앞서면, 창이 아무것도 찾지 못해 클라이언트가 이 데몬에 없는 행을 들고 남는다.
+- **삭제 판정의 한계** — 삭제로 읽는 갈래는 `COUNT(threads)`가 줄었을 때 하나뿐이다. 같은 창에서 삭제와 새 쓰레드 열기가 함께 일어나면 COUNT가 그대로여서 삭제된 세션을 아무것도 지목하지 못하고, 그 행은 그 세션이 다시 움직일 때까지 클라이언트에 남는다. 클라이언트의 5분 전체 재조회가 이 드리프트를 회수한다.
+- **클라이언트(`app.js`)** — `threadsRailStamp`가 마지막 `stamp`를 행들과 함께 `localStorage`에 `{stamp, rows}`로 저장하고, 다음 폴에 `since`로 보낸다. 새로고침 뒤 첫 폴도 그 캐시에서 증분으로 시작한다. `RAIL_WHOLE_MS`(5분)마다 stamp를 버리고 전체 응답을 다시 읽는다.
+- **`nudges`** — 응답의 `nudges`는 증분·`unchanged` 모두에 실린다. 작고, 워터마크를 움직이지 않는 변화(ask의 nudge 시계가 그 행을 도장 찍는다)로도 바뀌기 때문이다.
+- **캐시** — `?since=`는 캐시 키의 일부다(`daemon/shared_reads.py`). 증분 답은 전체 답을 밀어내지 않고 나란히 캐시된다.
+- 시험: `tests/test_threads_store.py`(구획 창, 같은 초 재전송, 새 쓰레드 열기가 폴백을 부르지 않음), `tests/test_threads_api.py`, `tests/web/railsince_check.js`.
 
 ## 패널 안의 thread·message 참조 (claunch-8aw16.7)
 
