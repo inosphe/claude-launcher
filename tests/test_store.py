@@ -378,3 +378,71 @@ def test_a_read_that_began_before_a_save_does_not_cache_over_it(
     assert fired
     monkeypatch.setattr(cls, during, real)
     assert store.load()["profiles"]["a"]["env"] == {"X": "new"}
+
+
+# --------------------------------------------------------------------------- #
+# daemon_config's merge cache (claunch-03imh)
+# --------------------------------------------------------------------------- #
+def test_the_daemon_merge_is_built_once_between_reads(config_file, monkeypatch):
+    """The window scheduler reads this block inside its per-entry loops; the
+    whole-document copy behind every call was the top loop-stall frame after
+    the 2026-11-30 restart. One merge serves the burst, and the next burst
+    after the 100ms read window builds a fresh one."""
+    store.save({"daemon": {"window_targeted_cap": 3}})
+    calls = []
+    real = store.load
+
+    def counting(*a, **kw):
+        calls.append(1)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(store, "load", counting)
+    assert store.daemon_config()["window_targeted_cap"] == 3
+    first = len(calls)
+    for _ in range(5):
+        assert store.daemon_config()["window_targeted_cap"] == 3
+    assert len(calls) == first, "a warm cache still reopened the config"
+    monkeypatch.setattr(store, "_disk_read_at", None)  # past the read window
+    store.daemon_config()
+    assert len(calls) == first + 1
+
+
+def test_a_saved_daemon_setting_reaches_the_next_call(config_file):
+    store.save({"daemon": {"window_targeted_cap": 1}})
+    assert store.daemon_config()["window_targeted_cap"] == 1
+    store.save({"daemon": {"window_targeted_cap": 2}})
+    assert store.daemon_config()["window_targeted_cap"] == 2
+    store.update(lambda doc: doc.setdefault("daemon", {}).__setitem__("window_targeted_cap", 4))
+    assert store.daemon_config()["window_targeted_cap"] == 4
+
+
+def test_an_edit_outside_the_process_lands_after_the_read_window(config_file, monkeypatch):
+    store.save({"daemon": {"window_targeted_cap": 1}})
+    assert store.daemon_config()["window_targeted_cap"] == 1
+    config_file.write_text(
+        "version: 2\ndaemon:\n  window_targeted_cap: 7\n", encoding="utf-8"
+    )
+    # Inside the read window the answer is the cached one, exactly as load()
+    # would serve the cached text; past it, the next call reads and re-merges.
+    monkeypatch.setattr(store, "_DISK_TTL", 0)
+    assert store.daemon_config()["window_targeted_cap"] == 7
+
+
+def test_a_caller_editing_its_copy_does_not_reach_the_next_reader(config_file):
+    store.save({"daemon": {"window_targeted_cap": 3, "role_workflows": {"worker": "w"}}})
+    first = store.daemon_config()
+    first["window_targeted_cap"] = 99
+    first["role_workflows"]["worker"] = "changed"
+    second = store.daemon_config()
+    assert second["window_targeted_cap"] == 3
+    assert second["role_workflows"] == {"worker": "w"}
+    # ...and the shared defaults are not reachable through the answer either.
+    second.get("role_workflows", {}).clear()
+    assert store.daemon_config()["role_workflows"] == {"worker": "w"}
+
+
+def test_a_document_handed_in_is_merged_and_not_cached(config_file):
+    store.save({"daemon": {"window_targeted_cap": 5}})
+    assert store.daemon_config({"daemon": {"window_targeted_cap": 1}})["window_targeted_cap"] == 1
+    assert store.daemon_config()["window_targeted_cap"] == 5
+    assert store.daemon_config({})["window_targeted_cap"] == store.DAEMON_DEFAULTS["window_targeted_cap"]
