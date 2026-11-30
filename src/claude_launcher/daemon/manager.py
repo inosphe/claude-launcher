@@ -406,6 +406,63 @@ def _setting_changes(
     return changes
 
 
+class _SessionMap(dict):
+    """The registry dict, carrying a membership epoch (claunch-n95vg).
+
+    :meth:`SessionManager._by_creation` used to sort the whole registry on
+    every call, and the loop calls it from ``list``, ``children``,
+    ``live_children`` and ``descendants``. At fleet scale that sort is the
+    most sampled loop frame; sorting once per membership change instead
+    needs a cheap, unfakeable signal that the membership changed.
+
+    Bumping ``epoch`` inside every mutating dict method is that signal: a
+    mutation site added later cannot forget to invalidate the snapshot,
+    because it cannot insert or delete without going through one of these.
+    A plain dict assigned over ``self._sessions`` (a test double, say) has no
+    epoch, and :meth:`SessionManager._tree_snapshot` falls back to sorting on
+    every call -- slower, never wrong.
+    """
+
+    __slots__ = ("epoch",)
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.epoch = 0
+
+    def __setitem__(self, key, value) -> None:  # type: ignore[override]
+        super().__setitem__(key, value)
+        self.epoch += 1
+
+    def __delitem__(self, key) -> None:  # type: ignore[override]
+        super().__delitem__(key)
+        self.epoch += 1
+
+    def pop(self, *args, **kwargs):  # type: ignore[override]
+        value = super().pop(*args, **kwargs)
+        self.epoch += 1
+        return value
+
+    def popitem(self):  # type: ignore[override]
+        value = super().popitem()
+        self.epoch += 1
+        return value
+
+    def clear(self) -> None:  # type: ignore[override]
+        super().clear()
+        self.epoch += 1
+
+    def update(self, *args, **kwargs) -> None:  # type: ignore[override]
+        super().update(*args, **kwargs)
+        self.epoch += 1
+
+    def setdefault(self, key, default=None):  # type: ignore[override]
+        present = key in self
+        value = super().setdefault(key, default)
+        if not present:
+            self.epoch += 1
+        return value
+
+
 class SessionManager:
     #: Filesystem discovery for a rollout that Codex has not written yet is
     #: retried from ordinary manager reads.  One dashboard request can perform
@@ -462,7 +519,14 @@ class SessionManager:
         #: ``screen.RenderBudget``): the sum of unattended rendering, not the
         #: per-session pace, is what saturated the loop on 2026-09-11.
         self.render_budget = RenderBudget(background_render_budget)
-        self._sessions: Dict[str, AnySession] = {}
+        self._sessions: Dict[str, AnySession] = _SessionMap()
+        #: The creation-ordered list and the parent index, rebuilt from
+        #: ``_sessions`` at most once per membership epoch (claunch-n95vg;
+        #: see :meth:`_tree_snapshot`).
+        self._tree_epoch = -1
+        self._tree_map: Optional[Dict[str, AnySession]] = None
+        self._tree_order: List[Tuple[str, AnySession]] = []
+        self._tree_index: Dict[str, List[str]] = {}
         self.events = session_events.Events(paths.daemon_dir())
         #: Failed and downgraded session creations, as warning events on the
         #: session a person would look at (claunch-is4o4). Installed here so
@@ -2206,8 +2270,63 @@ class SessionManager:
         resolution means sessions made in the same second tie; ``sorted`` is
         stable, so they keep registry insertion order, which is creation
         order as well.
+
+        The list is built once per membership epoch and copied out here
+        (claunch-n95vg): callers are free to sort or filter what they get
+        back without touching the snapshot.
         """
-        return sorted(self._sessions.items(), key=lambda kv: kv[1].created_at or "")
+        return list(self._tree_snapshot()[0])
+
+    def _compute_tree(
+        self,
+    ) -> Tuple[List[Tuple[str, AnySession]], Dict[str, List[str]]]:
+        """Sort the registry and index it by parent, in one pass.
+
+        The parent index holds names in the same creation order as the top
+        level, so :meth:`children` is a dict lookup instead of a scan of
+        every session.
+        """
+        order = sorted(self._sessions.items(), key=lambda kv: kv[1].created_at or "")
+        index: Dict[str, List[str]] = {}
+        for name, session in order:
+            sdef = getattr(session, "sdef", None)
+            parent = getattr(sdef, "parent", None)
+            if parent and parent != name:
+                index.setdefault(parent, []).append(name)
+        return order, index
+
+    def _tree_snapshot(
+        self,
+    ) -> Tuple[List[Tuple[str, AnySession]], Dict[str, List[str]]]:
+        """The ordered registry and parent index, built at most once per
+        registry epoch (claunch-n95vg).
+
+        ``epoch`` lives on the registry itself (:class:`_SessionMap`), so a
+        create, kill, clear or restore moves it without anyone having to
+        remember to say the tree changed. A registry that is a plain dict (a
+        test double) has no epoch; then nothing is cached and every call
+        computes — slower, never stale.
+
+        Redrawing ``SessionDef.parent`` is not a membership change, so
+        :meth:`reparent`, :meth:`detach` and :meth:`escalate_children` call
+        :meth:`_tree_changed` after they move a child.
+        """
+        sessions = self._sessions
+        epoch = getattr(sessions, "epoch", None)
+        if epoch is None:
+            return self._compute_tree()
+        if sessions is not self._tree_map or epoch != self._tree_epoch:
+            self._tree_order, self._tree_index = self._compute_tree()
+            self._tree_epoch = epoch
+            self._tree_map = sessions
+        return self._tree_order, self._tree_index
+
+    def _tree_changed(self) -> None:
+        """Forget the cached tree after a parent edge was redrawn in place."""
+        self._tree_epoch = -1
+        self._tree_map = None
+        self._tree_order = []
+        self._tree_index = {}
 
     def list(self) -> List[AnySession]:
         """Every session, live or exited, oldest first (see :meth:`_by_creation`)."""
@@ -2217,11 +2336,12 @@ class SessionManager:
     # ------------------------------------------------------------------ #
     # hierarchy
     #
-    # The tree is derived from ``SessionDef.parent`` on every call rather than
-    # kept as a second structure. There are tens of sessions, not thousands,
-    # and a cached tree would need invalidating on create, kill, clear and
-    # restore — four chances for the list and the tree to disagree about who
-    # exists, which is exactly the bug a spawn limit must not have.
+    # The tree is derived from ``SessionDef.parent``, not stored a second
+    # time: the ordered list and the parent index are built from the
+    # registry by :meth:`_tree_snapshot` and dropped when the registry's
+    # epoch moves (membership) or a parent edge is redrawn (see
+    # :meth:`_tree_changed`). Nothing here is a second place a session can
+    # exist — every answer is computed from the definitions themselves.
     #
     # Every walk is cycle-guarded. A cycle cannot be built through
     # :meth:`spawn` (the parent must already exist, so an edge always points
@@ -2236,10 +2356,11 @@ class SessionManager:
         Siblings are ordered like the top level (:meth:`_by_creation`): a
         listing indents them under their parent, so name order here would
         put the tenth child of a lead ahead of its second just as visibly.
+
+        Read from the parent index (:meth:`_tree_snapshot`), so the cost is
+        the number of children, not the size of the fleet (claunch-n95vg).
         """
-        return [
-            n for n, s in self._by_creation() if s.sdef.parent == name and n != name
-        ]
+        return list(self._tree_snapshot()[1].get(name, ()))
 
     def live_children(self, name: str) -> List[str]:
         """Direct children of ``name`` that are still running.
@@ -2262,8 +2383,8 @@ class SessionManager:
         reached, which is true.
         """
         return [
-            n for n, s in self._by_creation()
-            if s.sdef.parent == name and n != name and not s.exited
+            n for n in self._tree_snapshot()[1].get(name, ())
+            if not self._sessions[n].exited
         ]
 
     def ancestors(self, name: str) -> List[str]:
@@ -2381,6 +2502,7 @@ class SessionManager:
             )
         previous = target.sdef.parent
         target.sdef = replace(target.sdef, parent=parent, orphan_of=None)
+        self._tree_changed()
         self.persist()
         return {
             "session": child,
@@ -2442,6 +2564,7 @@ class SessionManager:
             self.require_commands(actor, child)
         # An orphan's detach is how an operator says it is a root after all.
         target.sdef = replace(target.sdef, parent=None, orphan_of=None)
+        self._tree_changed()
         self.events.record(target, "detach", "부모-자식 관계 해제",
                            previous=previous, actor=actor or "operator")
         self.persist()
@@ -3033,6 +3156,8 @@ class SessionManager:
                 self._sessions[child].sdef = replace(
                     self._sessions[child].sdef, parent=to, orphan_of=None
                 )
+            if moved:
+                self._tree_changed()
             return moved
         session = self._sessions.get(name)
         above = session.sdef.parent if session else None
@@ -3043,6 +3168,8 @@ class SessionManager:
             target = self._sessions[child]
             target.sdef = replace(
                 target.sdef, parent=above, orphan_of=None if above else name)
+        if moved:
+            self._tree_changed()
         return moved
 
     def remove(
