@@ -3348,6 +3348,10 @@ def _cmd(args: argparse.Namespace) -> int:
         return shared_server_command(words[1:])
     if words[:1] == ["migrate"]:
         return migrate_command(words[1:])
+    if words[:1] == ["dolt-orphans"]:
+        # Not ``orphans``: ``bd orphans`` is bd's own verb (orphaned issues).
+        from . import dolt_orphans
+        return dolt_orphans.command(words[1:])
     try:
         board_cwd = getattr(args, "board_cwd", None)
         expected_db = None
