@@ -4556,6 +4556,214 @@ def select(node: Optional[str], option: str, reason: Optional[str] = None, *,
     return payload
 
 
+#: Keys a batch step may carry (claunch-1uvx5.3): a task's report
+#: (``node``, ``outcome``, ``value``, ``text``, and ``select`` -- the choice
+#: that report opens) or a choice's pick (``node``, ``option``, ``reason``,
+#: ``value``).
+STEP_REPORT_KEYS = frozenset({"node", "outcome", "value", "text", "select"})
+STEP_SELECT_KEYS = frozenset({"node", "option", "reason", "value"})
+
+
+def batch_steps(steps: Any) -> List[Dict[str, Any]]:
+    """``steps`` as the flat list :func:`report_steps` applies: each a
+    ``report`` or a ``select`` with its node, a report's ``select`` moved to
+    the step after it. A malformed list is refused whole, before anything is
+    applied. Every step names its node: a later step's instance id is not
+    known when the batch is written, so a label or node id is what it names,
+    resolved against what is open when that step's turn comes."""
+    if not isinstance(steps, list) or not steps:
+        raise FlowError("'steps' must be a non-empty list of steps")
+    flat: List[Dict[str, Any]] = []
+
+    def node_of(step: Dict[str, Any], where: str) -> str:
+        node = str(step.get("node") or "").strip()
+        if not node:
+            raise FlowError(f"{where} needs 'node' (the task's or choice's label, node id "
+                            f"or instance)")
+        return node
+
+    for i, step in enumerate(steps, 1):
+        where = f"step {i}"
+        if not isinstance(step, dict):
+            raise FlowError(f"{where} must be an object")
+        if "option" in step:
+            extra = sorted(set(step) - STEP_SELECT_KEYS)
+            if extra:
+                raise FlowError(f"{where} picks an option and takes only "
+                                f"{', '.join(sorted(STEP_SELECT_KEYS))} (got {', '.join(extra)})")
+            flat.append({"kind": "select", "node": node_of(step, where),
+                         "option": str(step.get("option") or ""),
+                         "reason": step.get("reason"), "value": step.get("value")})
+            continue
+        extra = sorted(set(step) - STEP_REPORT_KEYS)
+        if extra:
+            raise FlowError(f"{where} reports a task and takes only "
+                            f"{', '.join(sorted(STEP_REPORT_KEYS))}; a pick names 'option' "
+                            f"(got {', '.join(extra)})")
+        node = step.get("node")
+        node = str(node).strip() if node is not None else ""
+        if not node and flat:
+            node_of(step, where)
+        flat.append({"kind": "report", "node": node or None,
+                     "outcome": str(step.get("outcome") or ir.OUTCOME_OK),
+                     "value": step.get("value"), "text": step.get("text")})
+        sel = step.get("select")
+        if sel is not None:
+            if not isinstance(sel, dict) or "option" not in sel:
+                raise FlowError(f"{where} 'select' must be an object with node, option "
+                                f"and reason")
+            extra = sorted(set(sel) - STEP_SELECT_KEYS)
+            if extra:
+                raise FlowError(f"{where} 'select' takes only "
+                                f"{', '.join(sorted(STEP_SELECT_KEYS))} (got {', '.join(extra)})")
+            flat.append({"kind": "select", "node": node_of(sel, f"{where} 'select'"),
+                         "option": str(sel.get("option") or ""),
+                         "reason": sel.get("reason"), "value": sel.get("value")})
+    return flat
+
+
+def _open_marks(payload: Dict[str, Any]) -> Dict[str, set]:
+    """What a status payload has open that a batch must not run past, by
+    instance: asks, waits (waits, awaits, invokes, mutexes, pauses), the
+    choices only a person (or the parent) may take, and tasks verifying."""
+    def ids(rows: Any, key: str = "instance") -> set:
+        return {str(x.get(key) or x.get("instance") or x.get("ask") or "")
+                for x in rows or () if isinstance(x, dict)}
+    return {
+        "asks": ids(payload.get("asks"), "ask"),
+        "waits": ids(payload.get("waits")),
+        "gates": {str(c.get("instance")) for c in payload.get("choices") or ()
+                  if isinstance(c, dict)
+                  and ir.CHOOSER_AGENT not in set(c.get("choosers") or [c.get("chooser")])},
+        "verifying": ids(payload.get("verifying")
+                         if isinstance(payload.get("verifying"), list) else ()),
+    }
+
+
+def _batch_halt(before: Dict[str, set], payload: Dict[str, Any]) -> Optional[str]:
+    """Why a batch stops after a step, or ``None`` to go on: the run ended,
+    the report went to its verify, a pick was held for its window, or the
+    step opened an ask, a wait or a person's choice. Each of those is where
+    separate calls would have stopped to wait too; a later step is never
+    applied past one."""
+    status_now = payload.get("status")
+    if status_now not in LIVE_STATUSES:
+        return f"the run is {status_now}"
+    job = payload.get("verifying")
+    if isinstance(job, dict):
+        # this step's own report went to its verify (_with_verify_note)
+        return (f"task {job.get('task')} is verifying in the background; its report "
+                f"applies when the verify passes")
+    if payload.get("held"):
+        return (f"option {payload['held'].get('option')} is held until its window opens "
+                f"at {_iso(payload['held'].get('opens_at'))}")
+    after = _open_marks(payload)
+    what = {"asks": "an ask", "waits": "a wait", "gates": "a person's choice",
+            "verifying": "a verify"}
+    for key, label in what.items():
+        new = sorted(i for i in after[key] - before.get(key, set()) if i)
+        if new:
+            return f"the step opened {label} ({', '.join(new)})"
+    return None
+
+
+def _unissued_task(payload: Dict[str, Any], ref: Optional[str], shown: set, *,
+                   cwd: Optional[str], scope: Optional[str]) -> Optional[str]:
+    """The label of the open task a later batch step names when the driver
+    was never given that task's brief, else ``None`` (claunch-1uvx5.3
+    review). Issued means: the instance was open before this call (the
+    driver's earlier replies carried it), or the journal has a ``reported``
+    entry for the same node id from an earlier visit -- a visit is reported
+    only by a driver that had its task. A ref that names no single open task
+    is left to :func:`report` to refuse."""
+    hits = [t for t in payload.get("tasks") or () if isinstance(t, dict)
+            and ref in (t.get("instance"), t.get("node"), t.get("label"))]
+    if len(hits) != 1:
+        return None
+    task = hits[0]
+    if str(task.get("instance")) in shown:
+        return None
+    node_id = task.get("node")
+    if any(e.get("event") == "reported" and e.get("node") == node_id
+           and e.get("instance") != task.get("instance")
+           for e in journal(cwd=cwd, scope=scope)):
+        return None
+    return str(task.get("label") or node_id)
+
+
+def report_steps(steps: List[Dict[str, Any]], *, cwd: Optional[str] = None,
+                 scope: Optional[str] = None, now: Optional[float] = None,
+                 verify_runner: Optional[VerifyRunner] = None) -> Dict[str, Any]:
+    """Apply results already in hand for consecutive nodes, in order
+    (claunch-1uvx5.3): ``steps`` from :func:`batch_steps`, each a task's
+    report or a choice's pick.
+
+    Each step is its own :func:`report` or :func:`select` -- the same
+    checks, the same lock-load-tick-save, the same journal entries as the
+    call it stands for -- so a batch writes what the separate calls would
+    have written. It stops at the first step that is refused (the node is not
+    the one open, the outcome or value does not fit, the choice is not the
+    driver's) and after any step that left the run waiting: a verify, a held
+    pick, an ask, a wait, a person's choice, the run's end
+    (:func:`_batch_halt`). A later step that reports a task the driver was
+    never given (:func:`_unissued_task`: on its first visit, opened by an
+    earlier step of this call) is not applied: the batch stops before it and
+    the reply carries that task's brief. A refusal of the first step raises as the single
+    call would, with nothing applied. Otherwise the reply is the status after
+    the last applied step with ``batch``: how many applied, which, and where
+    and why it stopped."""
+    applied: List[Dict[str, Any]] = []
+    stopped: Optional[Dict[str, Any]] = None
+    first = status(cwd=cwd, scope=scope, now=now, tick=False)
+    before = _open_marks(first)
+    shown = {str(t.get("instance")) for t in first.get("tasks") or () if isinstance(t, dict)}
+    payload: Optional[Dict[str, Any]] = None
+    total = len(steps)
+    for i, step in enumerate(steps):
+        if applied and step["kind"] == "report" and payload is not None:
+            fresh = _unissued_task(payload, step["node"], shown, cwd=cwd, scope=scope)
+            if fresh:
+                stopped = {"step": i + 1, "node": step["node"], "why": (
+                    f"task {fresh} is opened now, on its first visit: its instructions "
+                    f"(prompt, done_when, returns) are in this reply's tasks. Do it and "
+                    f"report it in a new call")}
+                break
+        try:
+            if step["kind"] == "report":
+                out = report(step["node"], step["outcome"], step["value"], step["text"],
+                             cwd=cwd, scope=scope, now=now, verify_runner=verify_runner)
+            else:
+                out = select(step["node"], step["option"], step["reason"],
+                             caller=CALLER_AGENT, cwd=cwd, scope=scope, now=now,
+                             value=step["value"])
+        except FlowError as exc:
+            if not applied:
+                if total == 1:
+                    raise
+                raise FlowError(f"step 1 of {total} refused, nothing applied: {exc}") from None
+            stopped = {"step": i + 1, "node": step["node"], "refused": str(exc)}
+            break
+        payload = out
+        applied.append({"step": i + 1, "node": step["node"],
+                        **({"outcome": step["outcome"]} if step["kind"] == "report"
+                           else {"option": step["option"]})})
+        if i + 1 < total:
+            why = _batch_halt(before, out)
+            if why:
+                stopped = {"step": i + 2, "node": steps[i + 1]["node"], "why": why}
+                break
+            before = _open_marks(out)
+    assert payload is not None
+    batch: Dict[str, Any] = {"applied": len(applied), "of": total, "steps": applied}
+    if stopped:
+        batch["stopped"] = stopped
+        batch["note"] = ("steps from 'stopped.step' on were not applied; read the open "
+                         "work below and report or pick them as it allows")
+    payload = dict(payload)
+    payload["batch"] = batch
+    return payload
+
+
 def _iso(ts: Any) -> str:
     try:
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(ts)))
