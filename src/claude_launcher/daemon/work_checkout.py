@@ -292,8 +292,8 @@ def by_branch(home: str, session: str) -> Optional[str]:
     cut. Several candidates are possible (a session's earlier rounds leave
     their checkouts behind); the one whose branch was committed to last is the
     round being worked, which is the one a landing request is about. The
-    times come from one ``for-each-ref`` over the session's branch names, and
-    a checkout's branch tip is its HEAD. Ties keep ``worktree list`` order,
+    times come from one ``for-each-ref`` over ``refs/heads/``, and a
+    checkout's branch tip is its HEAD. Ties keep ``worktree list`` order,
     which is the order the checkouts were made in.
     """
     if not home or not session:
@@ -331,7 +331,7 @@ def by_branch(home: str, session: str) -> Optional[str]:
     # this used to make per candidate -- ``head`` then ``log -1`` -- is two
     # child processes each, and a populated machine has enough round
     # checkouts that the read is most of ``by_branch``'s cost.
-    stamps = _branch_stamps(home, session)
+    stamps = _branch_stamps(home, session, names)
     if stamps is None:
         return None
     best: Optional[Tuple[float, str]] = None
@@ -348,24 +348,38 @@ def by_branch(home: str, session: str) -> Optional[str]:
     return os.path.abspath(best[1]) if best else None
 
 
-def _branch_stamps(home: str, session: str) -> Optional[Dict[str, float]]:
+def _branch_stamps(home: str, session: str,
+                   sessions: Iterable[str] = ()) -> Optional[Dict[str, float]]:
     """Round branch -> committer time, in one git call, or None.
 
-    ``refs/heads/<session>`` and ``refs/heads/<session>-*`` are the two shapes
-    :func:`_own_branch` accepts, so the glob asks for both and the filter
-    still runs over the result: a prefix match is not ownership (``s2`` vs
-    ``s2-r``), and ``session`` itself is a name a round branch can have.
+    The whole ``refs/heads/`` namespace is read with the full refname, and the
+    session's branches are picked out in Python. A ``refs/heads/<session>-*``
+    pattern matches with ``FNM_PATHNAME``, so ``*`` stops at ``/`` and a round
+    branch whose gist contains one (``s2-fix/part``) is absent from that
+    answer; ``%(refname:short)`` prints ``heads/<name>`` when a tag shares the
+    branch's short name, which misses the same lookup. Either way a checkout
+    this session cut comes back unowned and the caller falls to the recorded
+    directory -- the inference this module exists to make.
+
+    The keys are the same branch strings ``worktree list`` reports, and the
+    ownership filter is :func:`_own_branch` with the same ``sessions``: the
+    prefix is not ownership (``s2`` vs ``s2-r``), and ``session`` itself is a
+    name a round branch can have. One child process for every candidate.
     """
     done = _git(home, "for-each-ref",
-                "--format=%(refname:short) %(committerdate:unix)",
-                "refs/heads/" + session, "refs/heads/" + session + "-*")
+                "--format=%(refname) %(committerdate:unix)",
+                "refs/heads/")
     if done is None or done.returncode != 0:
         return None
+    prefix = "refs/heads/"
     out: Dict[str, float] = {}
     for line in (done.stdout or "").splitlines():
         name, _, when = line.rpartition(" ")
         name = name.strip()
-        if not name:
+        if not name.startswith(prefix):
+            continue
+        name = name[len(prefix):]
+        if not _own_branch(name, session, sessions):
             continue
         try:
             out[name] = float(when)

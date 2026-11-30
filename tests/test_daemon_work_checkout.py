@@ -905,6 +905,41 @@ def test_the_ref_read_keeps_the_ownership_filter(tmp_path, monkeypatch):
     assert work_checkout.by_branch(str(parent), "s2-r") == str(child)
 
 
+def _later_round(tmp_path, branch, when="2026-04-01T00:00:00+0000"):
+    """A checkout of ``branch`` for ``s2``, committed after both rounds of
+    :func:`_two_round_checkouts`, so it is the one the answer must name."""
+    root = tmp_path / "repo"
+    tree = tmp_path / branch.replace("/", "-")
+    _git(root, "worktree", "add", "-q", "-b", branch, str(tree))
+    (tree / "x.txt").write_text(when + "\n", encoding="utf-8")
+    _git(tree, "add", "x.txt")
+    env = {"GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when}
+    subprocess.run(["git", "-C", str(tree), "commit", "-q", "-m", when],
+                   check=True, env={**os.environ, **env})
+    work_checkout._checkout_cache.clear()
+    return tree
+
+
+def test_a_gist_with_a_slash_is_read(tmp_path, monkeypatch):
+    """``refs/heads/<session>-*`` matches with FNM_PATHNAME, so ``*`` stops at
+    ``/`` and ``s2-fix/part`` was absent from the read -- ``by_branch`` fell to
+    None, which the caller reads as the recorded directory (claunch-1o6cs).
+    ``_own_branch`` accepts the slash, so the read must too."""
+    _root, parent, _old, _new = _two_round_checkouts(tmp_path, monkeypatch)
+    slashed = _later_round(tmp_path, "s2-fix/part")
+    assert work_checkout.by_branch(str(parent), "s2") == str(slashed)
+
+
+def test_a_tag_sharing_the_branch_name_does_not_hide_it(tmp_path, monkeypatch):
+    """``%(refname:short)`` prints ``heads/s2-tagged`` when the branch and a
+    tag share the short name, so the lookup missed the branch it was meant to
+    time. The full refname is stripped instead."""
+    _root, parent, _old, _new = _two_round_checkouts(tmp_path, monkeypatch)
+    tagged = _later_round(tmp_path, "s2-tagged")
+    _git(tmp_path / "repo", "tag", "s2-tagged")
+    assert work_checkout.by_branch(str(parent), "s2") == str(tagged)
+
+
 def test_an_unreadable_branch_list_is_no_answer(tmp_path, monkeypatch):
     """The one read failing leaves the caller on the recorded directory, as
     the per-candidate read did when HEAD came back empty."""
