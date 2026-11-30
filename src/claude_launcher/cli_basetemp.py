@@ -42,8 +42,14 @@ def _size(count: int) -> str:
 
 def _cmd_prune(args) -> int:
     sessions = basetemp_reaper.registry_snapshot()
-    reaper = basetemp_reaper.BasetempReaper(lambda: list(sessions))
-    rows = reaper.prune(older_than=args.older_than * 86400.0, apply=args.apply)
+    older_than = args.older_than * 86400.0
+    # --older-than is the person's own age gate; a smaller one than the
+    # daemon's "still being written" hold (0 = none) is theirs to choose.
+    reaper = basetemp_reaper.BasetempReaper(
+        lambda: list(sessions),
+        live_window=min(basetemp_reaper.LIVE_WINDOW, older_than),
+    )
+    rows = reaper.prune(older_than=older_than, apply=args.apply)
     live = sum(1 for _name, ended in sessions if not ended)
     print(f"root: {reaper.root}")
     print(f"registry: {len(sessions)} session(s), {live} live")
@@ -101,6 +107,7 @@ def register(sub) -> None:
         "--apply",
         action="store_true",
         help="remove them (default is a dry run); every removal is recorded "
-        f"in {basetemp_reaper.HISTORY_NAME} before the tree is touched",
+        f"in {basetemp_reaper.HISTORY_NAME}, and a removal cut short is "
+        "finished and recorded by the daemon's next boot",
     )
     prune.set_defaults(func=_cmd_prune)

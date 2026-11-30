@@ -24,12 +24,20 @@ funnel calls :meth:`BasetempReaper.session_exited`, and the boot calls
 :meth:`BasetempReaper.reap_ended` once for the sessions that ended while no
 daemon was there to see it.
 
-Before a directory goes, one line describing it is appended to
+For every directory that goes, one line describing it is appended to
 ``basetemp-history.jsonl`` in the daemon directory: which session, when the
 run started and ended (from file mtimes), how many xdist workers it used
 (``popen-gw*``), its size, and -- when the run left one -- the
 ``claunch-run.json`` summary ``changed_tests`` writes (tree, exit code,
-counts). Lines older than :data:`HISTORY_RETENTION_DAYS` are dropped.
+counts). The numbers are counted by the walk that deletes the files, so a
+tree is walked once. Lines older than :data:`HISTORY_RETENTION_DAYS` are
+dropped.
+
+A directory is renamed to ``.reaping-<id>-<name>`` before anything inside
+it is deleted, and the walk rests every :data:`STEP_ENTRIES` entries. A
+daemon stopped in the middle leaves that tombstone; the next boot pass
+finishes it first (:meth:`BasetempReaper._resume`) and writes the row the
+interrupted erase did not, keyed by ``reap_id`` so no tree is counted twice.
 
 Ownership is decided by name, and names nest: ``s99`` is a prefix of
 ``s995``, and ``s995-*`` also matches ``s995-rev2c1011...``. A directory
@@ -93,12 +101,11 @@ import logging
 import os
 import queue
 import re
-import shutil
 import sqlite3
 import stat
-import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, List, Optional, Tuple
@@ -142,6 +149,29 @@ BOOT_DELAY = 60.0
 #: Seconds a reaping run rests between two directories, so a long list of
 #: large trees leaves the disk and the interpreter free for requests in between.
 DIR_PAUSE = 0.2
+
+#: Inside one tree the erase removes at most :data:`STEP_ENTRIES` entries and
+#: then sleeps :data:`STEP_PAUSE` seconds (claunch-k2u7a). A 25,000-file
+#: tree used to be described and then removed in two uninterrupted walks; on
+#: this host one walk of 1,000 files costs about 35 ms of CPU, so a step is
+#: ~7 ms of work against 50 ms of rest. Constants, not daemon settings: no
+#: Settings page edits them.
+STEP_ENTRIES = 200
+STEP_PAUSE = 0.05
+
+#: A tree whose own mtime or ``popen-gw*`` mtime is younger than this is
+#: treated as a run that is still writing, and is left for a later pass
+#: (checked right before the tree is renamed, not once per pass). An xdist
+#: run creates a test directory under its gateway for every test, so ten
+#: minutes without one is not a run in progress.
+LIVE_WINDOW = 600.0
+
+#: A tree being erased is first renamed to ``.reaping-<id>-<name>`` in the same
+#: root. The rename is atomic, so after a crash a directory is either still
+#: under its own name (judged again from scratch) or under this prefix
+#: (finished by the next boot, :meth:`BasetempReaper.resume`). No session name
+#: starts with a dot, so no ownership rule ever matches one.
+TOMBSTONE = ".reaping-"
 
 _STAMP = re.compile(r"c\d{10}")
 #: ``tools/sweep.py``'s basetemp under the root: ``<session>w``, the numbered
@@ -505,90 +535,184 @@ def _iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds")
 
 
-def _retry_writable(failed: List[str]) -> Callable:
-    """An rmtree error handler: clear the read-only bit, try once more.
+def _add_mode(path: str, bits: int) -> None:
+    """Add ``bits`` to ``path``'s mode; never assign (claunch-ersj2)."""
+    try:
+        os.chmod(path, stat.S_IMODE(os.lstat(path).st_mode) | bits)
+    except OSError:
+        pass
 
-    git writes ``.git/objects`` files read-only, and on Windows
-    ``os.unlink`` refuses a read-only file (WinError 5) -- every test that
-    builds a repository leaves such files, so without the retry a basetemp
-    full of them stayed behind as "locked" on every pass (claunch-4zc51.3).
-    Whatever still fails after the retry is recorded in ``failed``. Fits
-    both ``onexc`` and ``onerror``: the third argument is not read.
 
-    Only the removals are retried. rmtree also reports failures of
-    ``os.open``, ``os.scandir`` or ``os.lstat`` (POSIX fd-based walk), and
-    calling those again with a path alone either raises ``TypeError`` --
-    which would escape the reap -- or deletes nothing.
+def _scan(path: str) -> list:
+    """The entries of ``path``; tests replace this to simulate a failure."""
+    with os.scandir(path) as entries:
+        return list(entries)
 
-    The write bit is added to the mode, never assigned as the mode: a bare
-    ``chmod(path, S_IWRITE)`` on a directory that is still not empty leaves
-    it ``0200`` -- unlistable, so every later rmtree of its parent, pytest's
-    own basetemp cleanup included, fails on it. A delayed sweep with a fixed
-    basetemp then exited 3 on every retry for days (claunch-ersj2).
+
+def _unlink(path: str) -> None:
+    os.unlink(path)
+
+
+def _rmdir(path: str) -> None:
+    os.rmdir(path)
+
+
+def _retrying(op: Callable[[str], None], path: str) -> bool:
+    """Run ``op(path)``; on refusal add the write bits and try once more.
+
+    Windows refuses to unlink a read-only file (git's ``.git/objects``,
+    claunch-4zc51.3); POSIX refuses when the parent lost its write or search
+    bit. Both get the bits added and one retry. A path that is already gone
+    counts as done: a second reaper (another instance, ``claunch basetemp
+    prune``) may be erasing the same tombstone.
     """
-    def handle(func, path, _exc) -> None:
-        if func not in _REMOVALS:
-            failed.append(path)
-            return
-        try:
-            os.chmod(path, stat.S_IMODE(os.lstat(path).st_mode) | stat.S_IWRITE)
-            func(path)
-        except OSError:
-            failed.append(path)
-    return handle
+    try:
+        op(path)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        pass
+    _add_mode(os.path.dirname(path), stat.S_IRWXU)
+    _add_mode(path, stat.S_IWRITE)
+    try:
+        op(path)
+        return True
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
 
 
-_REMOVALS = (os.unlink, os.remove, os.rmdir)
+class _Erase:
+    """One walk that records a tree and removes it, in paced steps.
 
+    ``describe`` followed by ``rmtree`` walked every tree twice: one ``stat``
+    per file to write the history row, then rmtree's own listing and unlink
+    (two walks per tree, measured as 46 ``scandir`` calls for a 23-directory
+    tree). This walk takes the row's numbers from the same ``scandir`` that
+    finds the entries it removes, and after every ``step`` removals calls
+    ``rest()`` -- the only place a long tree yields to the rest of the daemon.
 
-def _restore_traversal(root: Path) -> bool:
-    """Give the owner read and search back on every directory under ``root``.
-
-    A basetemp left by an older build can be ``0200`` (claunch-ersj2): nobody
-    can list it, so ``rmtree`` reports an ``os.scandir`` failure before it
-    removes anything, and the tree is written down as "locked" and tried
-    again on every boot -- 9,135 of 10,033 history rows on this machine
-    (2026-10-22), and the inodes with them. The removal retry in
-    :func:`_retry_writable` cannot reach that: it runs after the walk has
-    already failed on the directory itself.
-
-    Restoring the bits is what makes a second walk possible. Only directories
-    are touched (a file's read-only bit is the removal retry's business),
-    symlinks are not followed, and the mode is added to, never assigned.
-    Returns whether anything changed.
+    Symlinks are removed, never followed. A directory that cannot be listed
+    gets read and search back and is listed again (claunch-zbu54: 0200 trees);
+    whatever still fails is in ``failed`` and the tree is reported locked.
     """
-    changed = False
-    stack = [root]
-    while stack:
-        path = stack.pop()
+
+    def __init__(self, step: int, rest: Callable[[], None]) -> None:
+        self.step = max(1, int(step))
+        self.rest = rest
+        self.failed: List[str] = []
+        self.first: Optional[float] = None
+        self.last: Optional[float] = None
+        self.files = self.size = self.workers = 0
+        self._done = 0
+
+    def _count(self) -> None:
+        self._done += 1
+        if self._done % self.step == 0:
+            self.rest()
+
+    def _note(self, st) -> None:
+        if self.first is None or st.st_mtime < self.first:
+            self.first = st.st_mtime
+        if self.last is None or st.st_mtime > self.last:
+            self.last = st.st_mtime
+        self.files += 1
+        self.size += st.st_size
+
+    def _list(self, path: str) -> Optional[list]:
         try:
-            st = os.lstat(path)
+            return _scan(path)
+        except FileNotFoundError:
+            return []
         except OSError:
-            continue
-        if not stat.S_ISDIR(st.st_mode):
-            continue
-        mode = stat.S_IMODE(st.st_mode)
-        if not (mode & stat.S_IRUSR and mode & stat.S_IXUSR):
-            try:
-                os.chmod(path, mode | stat.S_IRWXU)
-                changed = True
-            except OSError:
+            pass
+        _add_mode(path, stat.S_IRWXU)
+        try:
+            return _scan(path)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            self.failed.append(path)
+            return None
+
+    def contents(self, top: str) -> None:
+        """Remove everything under ``top``, leaving ``top`` itself."""
+        # Post-order without recursion: a directory is pushed back after its
+        # children so it is removed once they are gone.
+        stack: List[Tuple[str, bool]] = [(top, False)]
+        while stack:
+            path, emptied = stack.pop()
+            if emptied:
+                if path != top and not _retrying(_rmdir, path):
+                    self.failed.append(path)
+                self._count()
                 continue
-        try:
-            with os.scandir(path) as entries:
-                stack.extend(
-                    Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)
-                )
-        except OSError:
-            continue
-    return changed
+            entries = self._list(path)
+            if entries is None:
+                continue
+            stack.append((path, True))
+            for entry in entries:
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    is_dir = False
+                if is_dir:
+                    if entry.name.startswith(_XDIST_WORKER) and path == top:
+                        self.workers += 1
+                    stack.append((entry.path, False))
+                    continue
+                try:
+                    self._note(entry.stat(follow_symlinks=False))
+                except OSError:
+                    pass
+                if not _retrying(_unlink, entry.path):
+                    self.failed.append(entry.path)
+                self._count()
+
+    def row(self, fallback: Optional[float]) -> dict:
+        """The history row's numbers, in :func:`describe`'s shape."""
+        times = [self.first, self.last] if self.first is not None else (
+            [fallback] if fallback is not None else [])
+        row: dict = {"workers": self.workers, "files": self.files, "bytes": self.size}
+        if times:
+            row["started_at"] = _iso(min(times))
+            row["ended_at"] = _iso(max(times))
+            row["seconds"] = round(max(times) - min(times), 1)
+        return row
 
 
-def _rmtree(path: Path, handler: Callable) -> None:
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(path, onexc=handler)
-    else:
-        shutil.rmtree(path, onerror=handler)
+def recently_written(path: Path, now: float, window: float) -> bool:
+    """Whether ``path`` or one of its ``popen-gw*`` moved within ``window``.
+
+    The same two witnesses ``tools/changed_tests.basetemp_is_live`` reads: the
+    directory's own mtime and its xdist gateways'. One ``scandir`` of the top
+    level; a tree that cannot be read is not called live (the erase reports
+    it locked instead).
+    """
+    if window <= 0:
+        return False
+    try:
+        newest = path.stat().st_mtime
+    except OSError:
+        return False
+    try:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                if entry.name.startswith(_XDIST_WORKER):
+                    try:
+                        newest = max(newest, entry.stat(follow_symlinks=False).st_mtime)
+                    except OSError:
+                        continue
+    except OSError:
+        pass
+    return (now - newest) < window
+
+
+def _listing(root: Path) -> List[Path]:
+    """The root's entries, sorted, without the tombstones being erased."""
+    return sorted(p for p in root.iterdir() if not p.name.startswith(TOMBSTONE))
 
 
 class BasetempReaper:
@@ -616,6 +740,13 @@ class BasetempReaper:
     when the daemon exits are dropped. Nothing is lost on disk by that: the
     next boot's :meth:`reap_ended` reaps every ended session the registry
     lists, which includes those.
+
+    That thread is the only one that scans the root or deletes: the periodic
+    pass is queued to it too (:class:`BasetempClock`), where it used to run
+    on a thread of its own beside the boot pass. Within a tree the erase
+    rests every ``step`` entries (``step_pause``), between trees ``pause``;
+    a daemon killed at any point leaves either untouched trees or tombstones
+    the next boot finishes (:meth:`_reap_one` gives the order).
     """
 
     def __init__(
@@ -629,6 +760,11 @@ class BasetempReaper:
         grants: Optional[Callable[[], set]] = None,
         boot_delay: Optional[float] = None,
         pause: Optional[float] = None,
+        step: int = STEP_ENTRIES,
+        step_pause: Optional[float] = None,
+        live_window: Optional[float] = None,
+        sleep: Optional[Callable[[float], None]] = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self._sessions = sessions
         self._foreign = foreign
@@ -637,14 +773,33 @@ class BasetempReaper:
         self._history = history
         self._background = background
         self._lock = threading.Lock()
-        # Requests for the reaper thread: (names, orphans). The thread starts
-        # with the first request (_submit) and stays for the daemon's life.
-        self._queue: "queue.SimpleQueue[Tuple[List[str], bool]]" = queue.SimpleQueue()
+        # Requests for the reaper thread: (kind, names, done). The thread
+        # starts with the first request (_submit) and stays for the daemon's
+        # life; it is the only thread that scans the root or deletes.
+        self._queue: "queue.SimpleQueue[tuple]" = queue.SimpleQueue()
         self._worker: Optional[threading.Thread] = None
         self._worker_lock = threading.Lock()
-        # Inline runs (tests) neither wait at boot nor rest between trees.
+        # Inline runs (tests, the CLI) neither wait at boot nor rest between
+        # trees, and do not hold back a recently written tree.
         self._boot_delay = boot_delay if boot_delay is not None else (BOOT_DELAY if background else 0.0)
         self._pause = pause if pause is not None else (DIR_PAUSE if background else 0.0)
+        self._step = step
+        self._step_pause = step_pause if step_pause is not None else (STEP_PAUSE if background else 0.0)
+        self._live_window = live_window if live_window is not None else (LIVE_WINDOW if background else 0.0)
+        self._sleep = sleep
+        self._now = clock
+        # Ended sessions with a tree that was still being written at delete
+        # time; the periodic pass tries them again.
+        self._deferred: set = set()
+        self._trimmed_at = 0.0
+
+    @property
+    def boot_delay(self) -> float:
+        return self._boot_delay
+
+    def _rest(self, seconds: float) -> None:
+        if seconds > 0:
+            (self._sleep or time.sleep)(seconds)
 
     @property
     def root(self) -> Path:
@@ -672,7 +827,7 @@ class BasetempReaper:
         wanted = set(targets)
         known = {name for name, _ in self._sessions()} | wanted
         try:
-            entries = sorted(self.root.iterdir())
+            entries = _listing(self.root)
         except OSError:
             return {}
         found: dict = {}
@@ -686,7 +841,7 @@ class BasetempReaper:
 
     def session_exited(self, session) -> None:
         """The manager's exit hook: reap that session's basetemps."""
-        self._submit([session.sdef.name])
+        self._submit("exit", [session.sdef.name])
 
     def reap_ended(self) -> None:
         """At boot: reap ended sessions and old session-shaped orphans.
@@ -697,10 +852,7 @@ class BasetempReaper:
         root scan.
         """
         def run() -> None:
-            self._submit(
-                [name for name, ended in self._sessions() if ended],
-                orphans=True,
-            )
+            self._submit("boot", [name for name, ended in self._sessions() if ended])
 
         if self._boot_delay > 0:
             timer = threading.Timer(self._boot_delay, run)
@@ -714,42 +866,48 @@ class BasetempReaper:
         """The periodic pass: old sweep generations of live sessions, and
         names no session owns.
 
-        Runs inline: the clock calls it through ``asyncio.to_thread`` so the
-        walks never sit on the event loop. A session that is running or held
-        in another instance (``foreign_live``) is skipped whole, and so is
-        one holding a measurement-window grant -- its run is writing into
-        that basetemp at this moment.
+        Runs on the reaper thread (the clock queues it, :meth:`submit_live`).
+        A session that is running or held in another instance
+        (``foreign_live``) is skipped whole, and so is one holding a
+        measurement-window grant -- its run is writing into that basetemp at
+        this moment. Ended sessions whose tree was still being written when
+        the exit pass reached it (:data:`LIVE_WINDOW`) are tried again here.
         """
-        now = time.time() if now is None else now
+        now = self._now() if now is None else now
         sweep_hours, orphan_days = settings()
         rows: List[dict] = []
         with self._lock:
+            deferred, self._deferred = sorted(self._deferred), set()
+            if deferred:
+                rows += self._reap_names(deferred)
             sessions = list(self._sessions())
             names = {name for name, _ in sessions}
             elsewhere = self._foreign()
             held = self._grants()
             try:
-                entries = [p for p in self.root.iterdir() if p.is_dir()]
+                entries = [p for p in _listing(self.root) if p.is_dir()]
             except OSError:
-                return []
+                return rows
+            # One owner lookup per entry; the generation branch used to test
+            # every entry against every session (7,491 x 741 on 2026-11-29).
+            by_owner: dict = {}
+            for path in entries:
+                by_owner.setdefault(owner(path.name, names), []).append(path)
             if sweep_hours > 0:
                 rows += self._reap_generations(
-                    entries, sessions, names, elsewhere, held,
+                    by_owner, sessions, elsewhere, held,
                     now - sweep_hours * 3600.0,
                 )
             if orphan_days > 0:
                 rows += self._reap_orphans(
-                    entries, names, elsewhere, now - orphan_days * 86400.0
+                    by_owner.get(None, []), elsewhere, now - orphan_days * 86400.0
                 )
-            if rows:
-                self._append(rows)
         return rows
 
     def _reap_generations(
         self,
-        entries: List[Path],
+        by_owner: dict,
         sessions: List[tuple],
-        names: set,
         elsewhere: set,
         held: set,
         cutoff: float,
@@ -772,27 +930,27 @@ class BasetempReaper:
             if ended or name in elsewhere or name in held:
                 continue
             stamped: List[Tuple[float, Path]] = []
-            for path in entries:
-                if (
-                    sweep_generation(path.name, name)
-                    and owner(path.name, names) == name
-                    and is_sweep_tree(path)
-                ):
+            for path in by_owner.get(name, []):
+                if sweep_generation(path.name, name) and is_sweep_tree(path):
                     when = _mtime(path)
                     if when is not None:
                         stamped.append((when, path))
             stamped.sort(key=lambda pair: pair[0], reverse=True)
             for when, path in stamped[1:]:
-                if when < cutoff:
-                    row = self._reap_one(name, path)
-                    row["reason"] = "sweep-generation"
+                if when >= cutoff:
+                    continue
+                row = self._reap_one(
+                    name, path, still=self._generation_check(name, path, cutoff),
+                    extra={"reason": "sweep-generation"},
+                )
+                if row is not None:
                     rows.append(row)
+                    self._rest(self._pause)
         return rows
 
     def _reap_orphans(
         self,
         entries: List[Path],
-        names: set,
         elsewhere: set,
         cutoff: float,
     ) -> List[dict]:
@@ -807,25 +965,34 @@ class BasetempReaper:
         """
         rows: List[dict] = []
         for path in entries:
-            if owner(path.name, names) is not None:
-                continue
             if any(matches(path.name, name) for name in elsewhere):
                 continue
             when = _mtime(path)
             if when is None or when >= cutoff:
                 continue
-            row = self._reap_one(None, path)
-            row["orphan"] = True
-            rows.append(row)
+            row = self._reap_one(
+                None, path, still=self._orphan_check(path, cutoff),
+                extra={"orphan": True},
+            )
+            if row is not None:
+                rows.append(row)
+                self._rest(self._pause)
         return rows
 
-    def _submit(self, names: List[str], *, orphans: bool = False) -> None:
-        if not names and not orphans:
+    # ---- the reaper thread -------------------------------------------------- #
+
+    def submit_live(self, done: Optional[Callable[[Optional[List[dict]]], None]] = None) -> None:
+        """Queue one periodic pass; ``done(rows)`` is called on the reaper
+        thread when it has run (``None`` if it failed)."""
+        self._submit("live", [], done)
+
+    def _submit(self, kind: str, names: List[str], done: Optional[Callable] = None) -> None:
+        if kind == "exit" and not names:
             return
         if not self._background:
-            self._boot(names, orphans)
+            self._run(kind, list(names), done)
             return
-        self._queue.put((list(names), orphans))
+        self._queue.put((kind, list(names), done))
         self._ensure_worker()
 
     def _ensure_worker(self) -> None:
@@ -840,7 +1007,11 @@ class BasetempReaper:
                 self._worker = worker
 
     def _drain(self) -> None:
-        """The reaper thread: run queued requests one at a time, for good."""
+        """The reaper thread: run queued requests one at a time, for good.
+
+        Boot passes first, then at most one periodic pass for however many
+        the clock queued, then every pending exit folded into one pass.
+        """
         while True:
             batch = [self._queue.get()]
             while True:
@@ -849,42 +1020,57 @@ class BasetempReaper:
                 except queue.Empty:
                     break
             exits: List[str] = []
-            boots: List[List[str]] = []
-            for names, orphans in batch:
-                if orphans:
-                    boots.append(names)
+            boots: list = []
+            lives: list = []
+            for kind, names, done in batch:
+                if kind == "boot":
+                    boots.append((names, done))
+                elif kind == "live":
+                    lives.append(done)
                 else:
                     exits.extend(n for n in names if n not in exits)
-            for names in boots:
-                self._run(names, True)
+            for names, done in boots:
+                self._run("boot", names, done)
+            if lives:
+                self._run("live", [], lambda rows: [d(rows) for d in lives if d])
             if exits:
-                self._run(exits, False)
+                self._run("exit", exits, None)
 
-    def _run(self, names: List[str], orphans: bool) -> None:
+    def _run(self, kind: str, names: List[str], done: Optional[Callable]) -> None:
+        result = None
         try:
-            self._boot(names, orphans)
+            if kind == "boot":
+                result = self.reap_boot(names)
+            elif kind == "live":
+                result = self.reap_live()
+            else:
+                result = self.reap(names)
         except Exception:  # the thread must outlive one bad pass
-            log.exception("basetemp reap failed for %s", names)
-
-    def _boot(self, names: List[str], orphans: bool) -> None:
-        if orphans:
-            self.reap_boot(names)
-        else:
-            self.reap(names)
+            log.exception("basetemp %s pass failed for %s", kind, names)
+        if done is not None:
+            try:
+                done(result)
+            except Exception:  # noqa: BLE001 - a waiter's failure is its own
+                log.exception("basetemp: %s pass callback failed", kind)
 
     def reap_boot(self, names: List[str]) -> List[dict]:
-        """Delete ended sessions and old session-shaped orphans in one scan."""
+        """Finish interrupted erases, then delete ended sessions and old
+        session-shaped orphans in one scan."""
         rows: List[dict] = []
-        ended_rows: List[dict] = []
         wanted = set(names)
         with self._lock:
-            known = {name for name, _ended in self._sessions()} | wanted
-            elsewhere = self._foreign()
-            cutoff = time.time() - ORPHAN_AGE
+            # One listing serves both: the tombstones to finish and the trees.
             try:
-                entries = sorted(self.root.iterdir())
+                listed = sorted(self.root.iterdir())
             except OSError:
                 return rows
+            rows += self._resume(
+                [p for p in listed if p.name.startswith(TOMBSTONE)]
+            )
+            entries = [p for p in listed if not p.name.startswith(TOMBSTONE)]
+            known = {name for name, _ended in self._sessions()} | wanted
+            elsewhere = self._foreign()
+            cutoff = self._now() - ORPHAN_AGE
 
             for name in wanted & elsewhere:
                 log.info(
@@ -903,9 +1089,9 @@ class BasetempReaper:
                 if who in wanted:
                     if who in elsewhere:
                         continue
-                    row = self._reap_one(who, path)
-                    ended_rows.append(row)
-                    rows.append(row)
+                    row = self._reap_one(
+                        who, path, still=self._ended_check(who, path), defer=True
+                    )
                 elif who is None:
                     if owner(path.name, elsewhere) is not None:
                         continue
@@ -915,17 +1101,14 @@ class BasetempReaper:
                     newest = newest_mtime(path)
                     if newest is None or newest > cutoff:
                         continue
-                    rows.append(
-                        self._reap_one(session, path, record_before=True)
+                    row = self._reap_one(
+                        session, path, still=self._abandoned_check(path, cutoff)
                     )
                 else:
                     continue
-
-                if self._pause > 0:
-                    time.sleep(self._pause)
-
-            if ended_rows:
-                self._append(ended_rows)
+                if row is not None:
+                    rows.append(row)
+                    self._rest(self._pause)
         return rows
 
     # ---- what no live owner claims ---------------------------------------- #
@@ -947,60 +1130,60 @@ class BasetempReaper:
         so a run writing into its tree right now keeps it out of the list.
         """
         sessions = list(self._sessions())
-        live = {name for name, ended in sessions if not ended}
-        known = [name for name, _ended in sessions]
         foreign = self._foreign()
-        cutoff = time.time() - older_than
+        cutoff = self._now() - older_than
         out: List[tuple] = []
         try:
-            entries = sorted(self.root.iterdir())
+            entries = _listing(self.root)
         except OSError:
             return out
         for path in entries:
-            try:
-                if not path.is_dir():
-                    continue
-            except OSError:
-                continue
-            name = path.name
-            if owner(name, foreign) is not None:
-                continue
-            own = owner(name, known)
-            if own is not None:
-                if own in live or orphans_only:
-                    continue
-                session = own
-            else:
-                session = derived_owner(name)
-                if not session or not looks_like_session(session):
-                    continue
-            newest = newest_mtime(path)
-            if newest is None or newest > cutoff:
-                continue
-            out.append((session, path))
+            session = self._candidate(path, sessions, foreign, cutoff, orphans_only)
+            if session is not None:
+                out.append((session, path))
         return out
+
+    @staticmethod
+    def _candidate(
+        path: Path, sessions: List[tuple], foreign: set, cutoff: float,
+        orphans_only: bool,
+    ) -> Optional[str]:
+        try:
+            if not path.is_dir():
+                return None
+        except OSError:
+            return None
+        name = path.name
+        if owner(name, foreign) is not None:
+            return None
+        live = {n for n, ended in sessions if not ended}
+        own = owner(name, {n for n, _ended in sessions})
+        if own is not None:
+            if own in live or orphans_only:
+                return None
+            session = own
+        else:
+            session = derived_owner(name)
+            if not session or not looks_like_session(session):
+                return None
+        newest = newest_mtime(path)
+        if newest is None or newest > cutoff:
+            return None
+        return session
 
     def prune(
         self, *, older_than: float = ORPHAN_AGE, apply: bool = False
     ) -> List[dict]:
         """Rows for the removable basetemps; deletes them only with ``apply``.
 
-        The rows are the reaper's history lines. With ``apply`` each one is
-        appended *before* its tree is touched, so a run that dies in the
-        middle of a big ``rmtree`` has still left the record of what it was
-        removing; a tree that could not be removed gets a second row
-        (``outcome: locked``) naming what stayed behind.
+        The rows are the reaper's history lines. Each tree is judged again
+        right before it is renamed to its tombstone; one that stopped being a
+        candidate meanwhile is left and has no row. A run that dies in the
+        middle of an erase leaves the tombstone, and the daemon's next boot
+        finishes it and writes its row (:meth:`_resume`). A tree that could
+        not be removed has ``outcome: locked`` naming what stayed behind.
         """
-        rows: List[dict] = []
-        with self._lock:
-            for session, path in self.candidates(older_than=older_than):
-                if not apply:
-                    row = self._describe_row(session, path)
-                    row["outcome"] = "dry-run"
-                    rows.append(row)
-                    continue
-                rows.append(self._reap_one(session, path, record_before=True))
-        return rows
+        return self._prune(older_than, apply=apply, orphans_only=False)
 
     def reap_orphans(self, *, older_than: float = ORPHAN_AGE) -> List[dict]:
         """At boot: remove old basetemps no registry lists at all.
@@ -1008,80 +1191,280 @@ class BasetempReaper:
         Ended sessions reach :meth:`reap` through their registry records;
         this takes the ones with no record left to read.
         """
+        return self._prune(older_than, apply=True, orphans_only=True)
+
+    def _prune(self, older_than: float, *, apply: bool, orphans_only: bool) -> List[dict]:
         rows: List[dict] = []
         with self._lock:
             for session, path in self.candidates(
-                older_than=older_than, orphans_only=True
+                older_than=older_than, orphans_only=orphans_only
             ):
-                rows.append(self._reap_one(session, path, record_before=True))
+                if not apply:
+                    row = self._describe_row(session, path)
+                    row["outcome"] = "dry-run"
+                    rows.append(row)
+                    continue
+
+                def still(path=path) -> bool:
+                    return self._candidate(
+                        path, list(self._sessions()), self._foreign(),
+                        self._now() - older_than, orphans_only,
+                    ) is not None
+
+                row = self._reap_one(session, path, still=still)
+                if row is not None:
+                    rows.append(row)
+                    self._rest(self._pause)
         return rows
 
     # ---- the work --------------------------------------------------------- #
 
     def reap(self, names: List[str]) -> List[dict]:
         """Delete each named session's basetemps; return the rows written."""
-        rows: List[dict] = []
         with self._lock:
-            elsewhere = self._foreign()
-            kept = [name for name in names if name not in elsewhere]
-            for name in names:
-                if name in elsewhere:
-                    log.info("basetemp: %r is live in another daemon instance; kept", name)
-            owned = self._owned_by(kept) if kept else {}
-            for name in kept:
-                for path in owned.get(name, []):
-                    rows.append(self._reap_one(name, path))
-                    if self._pause > 0:
-                        time.sleep(self._pause)
-            if rows:
-                self._append(rows)
+            return self._reap_names(names)
+
+    def _reap_names(self, names: List[str]) -> List[dict]:
+        rows: List[dict] = []
+        elsewhere = self._foreign()
+        kept = [name for name in names if name not in elsewhere]
+        for name in names:
+            if name in elsewhere:
+                log.info("basetemp: %r is live in another daemon instance; kept", name)
+        owned = self._owned_by(kept) if kept else {}
+        for name in kept:
+            for path in owned.get(name, []):
+                row = self._reap_one(
+                    name, path, still=self._ended_check(name, path), defer=True
+                )
+                if row is not None:
+                    rows.append(row)
+                    self._rest(self._pause)
         return rows
+
+    # The checks below run right before a tree is renamed, with the registry,
+    # the other instances and the window grants read again: a pass over
+    # hundreds of trees takes minutes when it rests between them, and the
+    # judgement made at its start is that old by the last one.
+
+    def _ended_check(self, who: str, path: Path) -> Callable[[], bool]:
+        def check() -> bool:
+            sessions = list(self._sessions())
+            if any(name == who and not ended for name, ended in sessions):
+                return False
+            known = {name for name, _ended in sessions} | {who}
+            if owner(path.name, known) != who:
+                return False
+            return who not in self._foreign() and who not in self._grants()
+        return check
+
+    def _generation_check(self, who: str, path: Path, cutoff: float) -> Callable[[], bool]:
+        def check() -> bool:
+            sessions = list(self._sessions())
+            if not any(name == who and not ended for name, ended in sessions):
+                return False
+            if owner(path.name, {name for name, _ in sessions}) != who:
+                return False
+            if who in self._foreign() or who in self._grants():
+                return False
+            when = _mtime(path)
+            return when is not None and when < cutoff
+        return check
+
+    def _orphan_check(self, path: Path, cutoff: float) -> Callable[[], bool]:
+        def check() -> bool:
+            if owner(path.name, {name for name, _ in self._sessions()}) is not None:
+                return False
+            if any(matches(path.name, name) for name in self._foreign()):
+                return False
+            when = _mtime(path)
+            return when is not None and when < cutoff
+        return check
+
+    def _abandoned_check(self, path: Path, cutoff: float) -> Callable[[], bool]:
+        def check() -> bool:
+            if owner(path.name, {name for name, _ in self._sessions()}) is not None:
+                return False
+            if owner(path.name, self._foreign()) is not None:
+                return False
+            newest = newest_mtime(path)
+            return newest is not None and newest <= cutoff
+        return check
 
     def _describe_row(self, session: Optional[str], path: Path) -> dict:
         row = {"session": session, "path": path.as_posix(), **describe(path)}
         row["reaped_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
         return row
 
+    def _erase(self, path: Path) -> _Erase:
+        erase = _Erase(self._step, lambda: self._rest(self._step_pause))
+        erase.contents(os.fspath(path))
+        return erase
+
     def _reap_one(
         self,
         session: Optional[str],
         path: Path,
         *,
-        record_before: bool = False,
-    ) -> dict:
-        row = self._describe_row(session, path)
-        if record_before:
-            # The record goes down before the tree is touched: a process that
-            # dies mid-rmtree still names what it was removing. Deletion is
-            # what the row predicts; a failure below corrects it with a
-            # second row naming what stayed.
-            self._append([dict(row, outcome="removed")])
-        failed: List[str] = []
-        handler = _retry_writable(failed)
-        _rmtree(path, handler)
-        if path.exists() and _restore_traversal(path):
-            # A directory nobody can list fails the walk before any removal
-            # is attempted, so the removal retry never sees it. With the bits
-            # back the second walk can do the whole job.
-            failed = []
-            handler = _retry_writable(failed)
-            _rmtree(path, handler)
-        if path.exists():
-            # A file another process still holds open: Windows refuses to
-            # delete it even once it is writable. Left for the next ending
-            # or boot, and said so.
-            row["outcome"] = "locked"
-            row["locked"] = [Path(p).as_posix() for p in failed[:5]]
-            log.warning("basetemp %s: %d entries could not be removed", path, len(failed))
-            if record_before:
-                self._append([dict(row)])
-        else:
-            row["outcome"] = "removed"
+        still: Optional[Callable[[], bool]] = None,
+        defer: bool = False,
+        extra: Optional[dict] = None,
+    ) -> Optional[dict]:
+        """Erase one tree and write its row; ``None`` when it was left.
+
+        The order is what makes a restart at any point harmless:
+
+        1. ``still()`` and :func:`recently_written` are evaluated now. A tree
+           that fails either is left as it is (an ended session's is retried
+           by the next periodic pass, ``defer``).
+        2. The tree is renamed to ``.reaping-<id>-<name>``. Before this step
+           nothing has changed; after it no ownership rule and no gate tool
+           sees the directory under a basetemp name any more.
+        3. Its contents are erased in paced steps, counted as they go.
+        4. The row (with ``reap_id``) is appended.
+        5. The empty tombstone is removed.
+
+        A crash in 3 leaves a tombstone without a row; a crash between 4 and
+        5 leaves an empty tombstone whose row is written. :meth:`_resume`
+        tells the two apart by ``reap_id`` and writes a row only for the
+        first, so every erased tree has one row and none has two.
+
+        If the rename is refused (Windows, a handle open inside the tree) the
+        erase runs in place, as it always did; whatever stays is judged again
+        by the next pass under its own name.
+        """
+        if still is not None and not still():
+            return None
+        if recently_written(path, self._now(), self._live_window):
+            log.info("basetemp %s: written within %.0fs; left for a later pass",
+                     path, self._live_window)
+            if defer and session:
+                self._deferred.add(session)
+            return None
+        try:
+            fallback: Optional[float] = path.stat().st_mtime
+        except FileNotFoundError:
+            return None
+        except OSError:
+            fallback = None
+        try:
+            summary = json.loads((path / RUN_SUMMARY).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            summary = None
+        reap_id = uuid.uuid4().hex[:12]
+        grave = path.with_name(f"{TOMBSTONE}{reap_id}-{path.name}")
+        try:
+            os.rename(path, grave)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            grave = path
+        erase = self._erase(grave)
+        row: dict = {"session": session, "path": path.as_posix(), "reap_id": reap_id}
+        row.update(erase.row(fallback))
+        if isinstance(summary, dict):
+            row["run"] = summary
+        row.update(extra or {})
+        self._finish(row, grave, erase)
         return row
 
+    def _finish(self, row: dict, grave: Path, erase: _Erase, *, write: bool = True) -> None:
+        row["reaped_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if erase.failed:
+            # A file another process still holds open: Windows refuses to
+            # delete it even once it is writable. Left for the next pass or
+            # boot, and said so.
+            row["outcome"] = "locked"
+            row["locked"] = [Path(p).as_posix() for p in erase.failed[:5]]
+            log.warning("basetemp %s: %d entries could not be removed",
+                        grave, len(erase.failed))
+        else:
+            row["outcome"] = "removed"
+        if write:
+            self._append([row])
+        if not erase.failed and not _retrying(_rmdir, os.fspath(grave)):
+            log.warning("basetemp %s: the emptied directory could not be removed", grave)
+
+    def _resume(self, graves: List[Path]) -> List[dict]:
+        """Finish the erases a previous process left as tombstones.
+
+        A tombstone whose ``reap_id`` already has a ``removed`` row was
+        emptied and recorded; only the directory itself is left, and it goes
+        without a second row. Any other tombstone was cut off during the
+        erase: it is finished and gets the row it never had, marked
+        ``resumed`` -- its counts cover what was left, not the whole tree. A
+        tombstone that is still locked gets a row only the first time.
+        """
+        if not graves:
+            return []
+        recorded = self._recorded_outcomes()
+        names = {name for name, _ in self._sessions()}
+        rows: List[dict] = []
+        for grave in graves:
+            reap_id, _, name = grave.name[len(TOMBSTONE):].partition("-")
+            prior = recorded.get(reap_id)
+            try:
+                fallback: Optional[float] = grave.stat().st_mtime
+            except OSError:
+                continue
+            erase = self._erase(grave)
+            row: dict = {
+                "session": owner(name, names) or derived_owner(name),
+                "path": (self.root / (name or grave.name)).as_posix(),
+                "reap_id": reap_id,
+                "resumed": True,
+            }
+            row.update(erase.row(fallback))
+            write = prior != "removed" and not (prior == "locked" and erase.failed)
+            self._finish(row, grave, erase, write=write)
+            if write:
+                rows.append(row)
+            self._rest(self._pause)
+        return rows
+
+    def _recorded_outcomes(self) -> dict:
+        """``{reap_id: last outcome}`` from the history file."""
+        out: dict = {}
+        try:
+            with open(self.history_path, encoding="utf-8") as fh:
+                for line in fh:
+                    if '"reap_id"' not in line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict) and row.get("reap_id"):
+                        out[str(row["reap_id"])] = row.get("outcome")
+        except OSError:
+            pass
+        return out
+
     def _append(self, rows: List[dict]) -> None:
-        cutoff = time.time() - HISTORY_RETENTION
+        """Append ``rows``; drop lines past retention at most once a tick.
+
+        Every row is appended as soon as its tree is erased, which the
+        restart rule in :meth:`_reap_one` needs. Rewriting the whole file for
+        each row (7.7 MB on this host on 2026-11-30) would cost more than the
+        erase, so only the first write of a process and then one per
+        :data:`TICK` rewrites it without the expired lines.
+        """
         dest = self.history_path
+        lines = [json.dumps(r, ensure_ascii=False) for r in rows]
+        now = self._now()
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if now - self._trimmed_at >= TICK:
+                self._trimmed_at = now
+                self._rewrite(dest, lines, now - HISTORY_RETENTION)
+                return
+            with open(dest, "a", encoding="utf-8") as fh:
+                fh.write("".join(line + "\n" for line in lines))
+        except OSError:
+            log.exception("basetemp history: could not write %s", dest)
+
+    @staticmethod
+    def _rewrite(dest: Path, lines: List[str], cutoff: float) -> None:
         try:
             kept = [
                 line for line in dest.read_text(encoding="utf-8").splitlines()
@@ -1089,14 +1472,10 @@ class BasetempReaper:
             ]
         except OSError:
             kept = []
-        kept += [json.dumps(r, ensure_ascii=False) for r in rows]
-        try:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp = dest.with_name(dest.name + ".tmp")
-            tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
-            atomic.replace(tmp, dest)
-        except OSError:
-            log.exception("basetemp history: could not write %s", dest)
+        kept += lines
+        tmp = dest.with_name(dest.name + ".tmp")
+        tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        atomic.replace(tmp, dest)
 
 
 def _mtime(path: Path) -> Optional[float]:
@@ -1179,14 +1558,21 @@ class BasetempClock:
 
     Boot and the exit funnel only see a session end, so a leader that swept
     several times between handoffs kept every generation until the next one
-    (claunch-ssroc). The first pass runs right after the clock starts, off
-    the event loop, and then once per tick; the reaper's own lock serialises
-    it with the exit funnel.
+    (claunch-ssroc). The clock does no file work itself: each tick it queues
+    a pass for the reaper's one thread (:meth:`BasetempReaper.submit_live`)
+    and waits for it, so the periodic pass, the boot pass and the exit
+    funnel never run side by side. The first pass waits ``initial`` seconds
+    (the reaper's boot delay by default) so it does not land on a booting
+    daemon. A reaper running inline (tests) is run on a daemon thread.
     """
 
-    def __init__(self, reaper: BasetempReaper, *, poll: float = TICK) -> None:
+    def __init__(
+        self, reaper: BasetempReaper, *, poll: float = TICK,
+        initial: Optional[float] = None,
+    ) -> None:
         self.reaper = reaper
         self.poll = poll
+        self.initial = reaper.boot_delay if initial is None else initial
         self._task: Optional[asyncio.Task] = None
         #: The last pass's rows, for a reader that asks (tests, a console).
         self.last: Optional[List[dict]] = None
@@ -1204,10 +1590,29 @@ class BasetempClock:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
 
+    async def _pass(self) -> Optional[List[dict]]:
+        if not self.reaper._background:
+            return await _in_daemon_thread(self.reaper.reap_live)
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future = loop.create_future()
+
+        def settle(rows) -> None:
+            if not future.done():
+                future.set_result(rows)
+
+        def done(rows) -> None:
+            with contextlib.suppress(RuntimeError):  # loop already closed
+                loop.call_soon_threadsafe(settle, rows)
+
+        self.reaper.submit_live(done)
+        return await future
+
     async def _run(self) -> None:
+        if self.initial > 0:
+            await asyncio.sleep(self.initial)
         while True:
             try:
-                self.last = await _in_daemon_thread(self.reaper.reap_live)
+                self.last = await self._pass()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - one bad pass must not stop the clock
