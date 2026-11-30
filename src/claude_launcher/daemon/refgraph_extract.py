@@ -508,8 +508,11 @@ class Scanner:
         from .. import knowledge
         rows: List[dict] = []
         seen = set()
-        for s in self._sessions():
-            cwd = getattr(s.sdef, "cwd", None)
+        # One lookup per distinct directory: the registry holds every session
+        # ever made (thousands) over a few hundred directories, and each
+        # lookup resolves every registered workspace path on disk.
+        cwds = {getattr(s.sdef, "cwd", None) for s in self._sessions()}
+        for cwd in sorted(cwds, key=str):
             ws = _safe(lambda c=cwd: knowledge.workspace(cwd=c), None)
             key = str(ws) if ws is not None else None
             if ws is None or key in seen:

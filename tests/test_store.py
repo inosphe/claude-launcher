@@ -390,13 +390,13 @@ def test_the_daemon_merge_is_built_once_between_reads(config_file, monkeypatch):
     after the 100ms read window builds a fresh one."""
     store.save({"daemon": {"window_targeted_cap": 3}})
     calls = []
-    real = store.load
+    real = store._remember
 
-    def counting(*a, **kw):
+    def counting(*a, **kw):  # one call per read that went to the file
         calls.append(1)
         return real(*a, **kw)
 
-    monkeypatch.setattr(store, "load", counting)
+    monkeypatch.setattr(store, "_remember", counting)
     assert store.daemon_config()["window_targeted_cap"] == 3
     first = len(calls)
     for _ in range(5):
@@ -468,3 +468,53 @@ def test_load_copies_the_cached_document_outside_the_cache_lock(config_file, mon
     assert doc["profiles"]["a"]["env"] == {"X": "1"}
     assert alone, "load() copied nothing -- the spy was not reached"
     assert not any(alone), "load() copied the document while holding _cache_lock"
+
+
+# --------------------------------------------------------------------------- #
+# the lock-free read path (claunch-0ephi)
+# --------------------------------------------------------------------------- #
+def test_a_read_inside_the_window_takes_no_lock(config_file):
+    """Twenty worker threads call ``load`` in loops while the event loop reads
+    ``daemon_config``; when each read took ``_cache_lock`` the loop queued
+    behind them (65% of stall samples, 2026-11-30). A warm read must not touch
+    the lock: held by someone else, it still answers."""
+    store.save({"daemon": {"window_targeted_cap": 3}, "workspaces": {"w": "/x"}})
+    store.daemon_config()  # warm the merge
+    assert store._cache_lock.acquire(blocking=False)
+    try:
+        assert store.load()["workspaces"] == {"w": "/x"}
+        assert store.section("workspaces") == {"w": "/x"}
+        assert store.daemon_config()["window_targeted_cap"] == 3
+    finally:
+        store._cache_lock.release()
+
+
+def test_section_hands_out_a_copy_of_one_block(config_file):
+    store.save({"workspaces": {"w": "/x"}})
+    block = store.section("workspaces")
+    block["w"] = "/changed"
+    assert store.section("workspaces") == {"w": "/x"}
+    assert store.section("absent") is None
+
+
+def test_section_of_a_missing_file_is_none(config_file):
+    assert store.section("workspaces") is None
+
+
+def test_a_merge_is_filed_under_the_generation_it_was_read_from(config_file, monkeypatch):
+    """A save landing between ``daemon_config``'s read and its cache write must
+    not leave the old merge filed under the new generation -- it would be
+    served until the next change."""
+    store.save({"daemon": {"window_targeted_cap": 3}})
+    monkeypatch.setattr(store, "_daemon_cached", None)
+    real = store._merge_daemon
+
+    def racing(base):
+        merged = real(base)
+        monkeypatch.setattr(store, "_merge_daemon", real)
+        store.save({"daemon": {"window_targeted_cap": 9}})  # lands mid-call
+        return merged
+
+    monkeypatch.setattr(store, "_merge_daemon", racing)
+    assert store.daemon_config()["window_targeted_cap"] == 3  # what it read
+    assert store.daemon_config()["window_targeted_cap"] == 9

@@ -84,8 +84,9 @@ def _same_path(a: str, b: str) -> bool:
 
 
 def _section(doc: Optional[dict] = None) -> Dict[str, str]:
-    doc = store.load() if doc is None else doc
-    block = doc.get("workspaces")
+    # One block, not the whole document: this runs once or twice per session
+    # in the daemon's per-session loops (``owning`` below).
+    block = store.section("workspaces") if doc is None else doc.get("workspaces")
     if not isinstance(block, dict):
         return {}
     return {
