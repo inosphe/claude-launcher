@@ -69,6 +69,7 @@ reached from any worktree.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import ipaddress
 import json
 import logging
@@ -3057,7 +3058,7 @@ class Board:
         #: board: 20 identical ``list --all --limit 0`` processes at once, all
         #: children of this daemon, and a single ``beads show`` answering in
         #: 78s. ``_refreshing`` above only dedupes the BACKGROUND refresh.
-        self._single: Dict[str, "asyncio.Future"] = {}
+        self._single: Dict[str, "concurrent.futures.Future"] = {}
         #: Called with the root after every ``br`` write that succeeded —
         #: create, update, close, comments add, dep add, all of them go
         #: through :meth:`br`. The search index's producer hangs here
@@ -3920,11 +3921,16 @@ class Board:
             # instead of starting an identical process: the second fork buys
             # nothing and costs every other reader of every board. ``None``
             # means the reader they waited on failed -- then read it here.
-            shared = await asyncio.shield(pending)
+            # ``pending`` is a concurrent Future, not a loop-bound one: the
+            # prebuild builder runs its handler on a loop of its own, and an
+            # asyncio Future made on the daemon loop may not be awaited
+            # there ("attached to a different loop", claunch-ntenp). Each
+            # waiter wraps it on its own loop; the shield keeps a cancelled
+            # waiter from cancelling the shared read.
+            shared = await asyncio.shield(asyncio.wrap_future(pending))
             if shared is not None:
                 return shared
-        loop = asyncio.get_running_loop()
-        future: "asyncio.Future" = loop.create_future()
+        future: "concurrent.futures.Future" = concurrent.futures.Future()
         self._single[key] = future
         try:
             data = await self.br(root, ["list", "--all", "--limit", "0"])

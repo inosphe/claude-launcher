@@ -4839,3 +4839,58 @@ def test_the_gate_sees_a_switch_to_the_shared_server_at_once(tmp_path):
     # bd config set rewrites the yaml alone; the gate follows the yaml back.
     (root / ".beads" / "config.yaml").write_text("dolt:\n    shared-server: false\n")
     assert beads_mod._shared_server_board(ref) is False
+
+
+# --------------------------------------------------------------------------- #
+# one board read, two loops (claunch-ntenp)
+# --------------------------------------------------------------------------- #
+def test_a_read_from_another_loop_joins_the_one_in_flight(repo):
+    """The prebuild builder runs its handler on a loop of its own. A read it
+    finds in flight must wait for the same answer instead of raising
+    'attached to a different loop' -- the error that made /api/beads/queues
+    fail to publish (claunch-ntenp)."""
+    started = threading.Event()
+    gate = threading.Event()
+    results: dict = {}
+
+    async def gated_br(root, args, **kwargs):
+        assert args[:1] == ["list"]
+        started.set()
+        await asyncio.to_thread(gate.wait)  # the first read stays in flight
+        return [{"id": "x-1", "title": "t", "status": "open"}]
+
+    board = beads_mod.Board(lambda *a, **k: None, root_for=lambda cwd: repo)
+    # Shadow the bound method: this test is about the shared read, not about
+    # resolving a board, and the stub never forks anything.
+    board.br = gated_br
+
+    async def first():
+        results["first"] = await board.issues(repo)
+
+    def second_loop():
+        async def second():
+            results["second"] = await board.issues(repo)
+
+        try:
+            asyncio.run(second())
+        except BaseException as exc:  # noqa: BLE001 -- asserted below
+            results["error"] = exc
+
+    async def run():
+        task = asyncio.ensure_future(first())
+        assert await asyncio.to_thread(started.wait, 10.0)
+        thread = threading.Thread(target=second_loop, name="builder-loop")
+        thread.start()
+        # The second loop is meant to be waiting for the first read's answer,
+        # so it cannot finish before the gate opens.
+        await asyncio.sleep(0.2)
+        gate.set()
+        await task
+        await asyncio.to_thread(thread.join, 30.0)
+        assert not thread.is_alive(), "the second loop never came back"
+        assert "second" in results or "error" in results
+
+    asyncio.run(run())
+    assert results.get("error") is None, repr(results.get("error"))
+    assert results["second"] == results["first"] == [
+        {"id": "x-1", "title": "t", "status": "open"}]
