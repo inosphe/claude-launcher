@@ -216,6 +216,15 @@ def load() -> dict:
     The parse was the cost -- 27ms of pure-Python YAML for this file. The
     copy keeps callers free to mutate what they are handed (``update`` does).
 
+    The copy is made **after** the lock is released (claunch-66o5n). Held
+    inside it, the copy serialized every reader on one lock: with 16 or more
+    threads waiting, one 0.06 ms copy cost 7.8 ms at 32 threads and 15.5 ms at
+    48 on this machine's free-threaded build, and ``/api/profiles`` -- which
+    calls this 175 times per request -- went from 0.2 s to 2.6-6 s under that
+    load. A parse result is only ever replaced whole (``_parsed`` is rebound
+    by :func:`save` and :func:`_remember`), never changed in place, so reading
+    it after the lock has been released is safe.
+
     A *missing* file is fine (a fresh install). A file that is present but
     unparseable raises :class:`StoreError` rather than being silently treated as
     empty — this is now the only state file, so a transient parse error must not
@@ -224,15 +233,15 @@ def load() -> dict:
     p = path()
     with _cache_lock:
         now = time.monotonic()
-        if (
+        fresh = (
             _disk_read_at is not None
             and _disk_read_path == p
             and now - _disk_read_at < _DISK_TTL
-        ):
-            hit = _parsed
-            return _copy_doc(hit[1]) if hit is not None else {"version": VERSION}
+        )
         saves = _saves
         hit = _parsed
+    if fresh:
+        return _copy_doc(hit[1]) if hit is not None else {"version": VERSION}
     if not p.is_file():
         _remember(saves, None, now, p)
         return {"version": VERSION}

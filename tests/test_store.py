@@ -446,3 +446,25 @@ def test_a_document_handed_in_is_merged_and_not_cached(config_file):
     assert store.daemon_config({"daemon": {"window_targeted_cap": 1}})["window_targeted_cap"] == 1
     assert store.daemon_config()["window_targeted_cap"] == 5
     assert store.daemon_config({})["window_targeted_cap"] == store.DAEMON_DEFAULTS["window_targeted_cap"]
+
+
+def test_load_copies_the_cached_document_outside_the_cache_lock(config_file, monkeypatch):
+    """claunch-66o5n: the copy ran under ``_cache_lock`` and serialized readers.
+
+    With 16 or more threads waiting, one 0.06 ms copy cost 7.8 ms at 32
+    threads and 15.5 ms at 48; ``/api/profiles`` calls ``load()`` 175 times
+    per request. The copy must happen after the lock is released.
+    """
+    store.save({"profiles": {"a": {"env": {"X": "1"}}}})
+    alone = []
+    real = store._copy_doc
+
+    def spy(doc):
+        alone.append(store._cache_lock.locked())
+        return real(doc)
+
+    monkeypatch.setattr(store, "_copy_doc", spy)
+    doc = store.load()
+    assert doc["profiles"]["a"]["env"] == {"X": "1"}
+    assert alone, "load() copied nothing -- the spy was not reached"
+    assert not any(alone), "load() copied the document while holding _cache_lock"
