@@ -56,6 +56,19 @@ inputs:
       pull(갈라짐은 머지를 보존하는 재생)하고 배치 뒤 push한다. all이면 그 밖의 원격(미러)도 fast-forward로
       pull·push한다. off이면 이 동기화를 하지 않고 통합 창 앞의 앞섬 측정·승인 게이트(claunch-0qg16)만 남는다.
       런 도중 바꿀 수 있다
+  # claunch-fg985: 비상 병합 스위치. 사람만 켜고 끈다(set_by: [user] — MCP에는 쓰는
+  # 경로가 없어 에이전트가 켤 수도 끌 수도 없다). 켜면 standby가 emergency-merge로
+  # 들어가고, 끄면 emergency-loop의 while이 거짓이 되어 standby로 돌아간다.
+  # v2에는 옵션 단위 chooser가 없고 standby는 integrate의 interval 때문에
+  # chooser: agent여야 하므로, 「사용자만 고른다」를 이 입력이 정한다.
+  emergency_merge:
+    type: bool
+    default: false
+    set_by: [user]
+    label: 비상 병합
+    help: >-
+      켜면 리더가 트레인·스윕 게이트·영수증 없이 요청 PR을 --match-head-commit으로 바로 병합하는
+      루프에 들어간다(런은 끝나지 않는다). 끄면 정상 관제 대기로 돌아간다. 사람만 바꿀 수 있다
 
 returns:
   # 교대 종료: done이지만 ok가 아니므로 다음 회차가 요청되지 않는다.
@@ -973,6 +986,82 @@ nodes:
       머지가 있었던 회차이면 회고 스레드에 회차 요약·회고·개선안이 올라갔다
     effects: [board.write]
 
+  # claunch-fg985: 사용자가 켜는 비상 병합의 한 회전. 스위치는 inputs.emergency_merge다.
+  #   켜기: 런 페이지 inputs의 「비상 병합」 체크박스, 또는 사용자 셸에서
+  #         `claunch cflow2 input emergency_merge true --user -t <리더 세션>`
+  #   끄기: 같은 체크박스를 끄거나 `claunch cflow2 input emergency_merge false --user -t <리더 세션>`
+  #   (리더 자신의 셸에서 실행하면 CLI가 거절한다 — 사람의 명령이다.)
+  emergency-merge:
+    title: 비상 병합 한 회전
+    prompt: |
+      ── 비상 병합 (claunch-fg985, 사용자 결정 th-95bae0 m-7506b254) ──
+      사용자가 inputs.emergency_merge를 켰다. 이 회전은 정규 integrate의 트레인
+      접두·스윕 admission·영수증·리뷰·측정 증거를 게이트로 두지 않는다 — 요청자가
+      표적 테스트를 돌렸다는 것을 전제로 한다. 그 밖의 규칙(병합 검증, master 동기화,
+      지연 스윕 기록, 통지)은 정규 경로와 같다. 끄는 것은 사용자다: 런 페이지 inputs의
+      「비상 병합」 또는 사용자 셸의 `claunch cflow2 input emergency_merge false --user
+      -t <이 리더 세션>`. 에이전트는 이 값을 쓰지 않는다.
+
+      1. 후보 대조. `flow_collection` list로 landing의 requested·deferred 행을 읽고,
+         `gh pr list -R <host>/<owner>/<repo> --state open --base master --json
+         number,headRefName,headRefOid --limit 200`에서 번호 1700 이상인 PR과 행의
+         pr_number(없으면 branch == headRefName)로 짝짓는다. 짝이 없는 행은 이번 회전의
+         보고에만 적는다.
+      2. 머지 전 확인 — 짝마다 매 회전 다시 잰다. `gh pr view <n> --json
+         headRefOid,baseRefName,state,mergeable,mergeStateStatus`.
+         · mergeable UNKNOWN은 수 초 뒤 다시 조회한다(세 번까지, 그래도 UNKNOWN이면 deferred).
+         · `headRefOid`가 행의 tip(40자)과 다르면 병합하지 않는다. 행을 deferred(note에
+           「tip 불일치: 큐 <tip>, PR head <headRefOid>」)로 두고 요청자에게
+           `landing: say tip 불일치: 큐 <tip>, PR head <headRefOid>`를 보낸다.
+         · baseRefName이 master가 아니거나 state가 OPEN이 아니면 deferred와 사유.
+         · MERGEABLE이고 tip이 같을 때만 3으로 간다.
+         · CONFLICTING/DIRTY면 둘 중 하나다. (a) 충돌이 기계적이고 이 리더가 해결할 수
+           있으면: 그 브랜치를 체크아웃하지 않은 워크트리(`$CLAUNCH_SCRATCH` 아래)에서
+           `git rebase origin/master`, 해결 뒤 `git push origin
+           HEAD:refs/heads/<branch> --force-with-lease=<branch>:<행의 tip>` — expected
+           SHA를 반드시 명시한다. 새 tip을 `flow_collection` set으로 행의 tip에 쓰고
+           요청자에게 `landing: say rebased <새 tip> on origin/master @ <sha>`를 보낸 뒤
+           다음 회전에서 2부터 다시 잰다. (b) 아니면 deferred로 두고 요청자에게
+           `landing: rebase <origin/master sha>`를 보낸다.
+      3. 병합. 직전에 2의 조회를 한 번 더 하고 `gh pr merge <n> --merge
+         --match-head-commit <tip>`. gh가 `Head branch was modified`로 거절하면 2로
+         돌아간다(두 번까지, 세 번째면 deferred와 요청자 통지).
+      4. 병합 검증(정규 pr-merge 5–6과 같다). `git fetch origin` 뒤 머지 커밋
+         (`gh pr view <n> --json mergeCommit`)의 부모 둘을 `git log -1 --format=%P
+         <merge>`로 확인한다: 첫째 부모가 병합 직전 origin/master, 둘째 부모가 tip.
+         `git rev-parse <merge>^{tree}`와 `git merge-tree --write-tree <첫째 부모> <tip>`의
+         트리가 같은지 본다. 그다음 로컬 master를 `git merge --ff-only origin/master`로
+         맞춘다 — ff-only가 거절되면 강제하지 않고 이 회전을 fail(사유, 여기까지의
+         merged)로 끝낸다. remote_sync가 off가 아니면(지금 ${data.inputs.remote_sync})
+         `uv run --no-sync python tools/sync_local_master.py --repo <대상 저장소>
+         --push-only --remotes <pr|all>`의 한 줄을 보고에 옮긴다.
+      5. 지연 스윕. 병합마다 즉시 `claunch delayed-sweep enqueue --repo <대상 저장소>
+         --merge <40자 머지 SHA> --issue <이슈> --owner <이 리더 세션>`. 실패하면 다음
+         후보를 병합하지 않고 fail로 끝낸다.
+      6. landed 확인. landed는 데몬의 watch만 쓴다(improv-common의 landing-queue,
+         `set.landed: [daemon]`, 로컬 master 기준 60초 주기) — 손으로 set하지 않는다.
+         로컬 master가 맞춰졌으면 `flow_collection` list로 그 행이 landed가 됐는지
+         최대 3분 확인하고, 안 되면 그 사실을 보고에 적는다. 이 확인이 트레인 정리다:
+         데몬 트레인은 settled 행을 후보에서 빼고 그 행이 실린 진행 중 트레인을
+         취소하며(`merge_train.py` Store.reconcile), 움직인 base는 advance 판정이나
+         stale로 처리한다. 그래서 병합한 tip이 트레인 후보로 남지 않는다. 비상 모드
+         동안 아직 병합하지 않은 행은 트레인이 계속 측정한다(그 측정은 이 루프의 판정에
+         쓰지 않는다).
+      7. 통지. 요청자에게 첫 줄 `landing: landed <머지 SHA>`, 둘째 줄부터
+         origin/master와 스윕 job/ref. 보드에 `claunch beads comments add <이슈>
+         "LANDED: emergency-merge #<n> merged <머지 SHA> tip: <tip>"`.
+         `flow_landing_ack`로 phase를 기록하는 것은 정규 경로와 같다.
+      후보를 한 건씩 1–7 순서로 끝낸 뒤 다음 후보로 간다(앞 후보의 enqueue 전에 다음
+      후보를 병합하지 않는다). 후보가 없으면 아무것도 하지 않고 merged 빈 목록으로
+      ok를 보고한다 — 회전 사이의 대기는 다음 노드(emergency-idle)가 한다.
+    returns:
+      ok: {merged: list, deferred: list, note: "str?"}
+      fail: {reason: str, merged: list}
+    done_when: |
+      이 회전의 후보마다 병합(번호, tip, 머지 SHA, 양 부모·트리 확인, enqueue 결과,
+      landed 확인) 또는 deferred와 사유, 요청자 통지가 보고에 있다
+    effects: [git.merge, git.push, board.write, mesh.send]
+
   wrapup:
     title: 교대 종료
     prompt: |
@@ -1145,6 +1234,11 @@ body:
               (claunch-1u6u6.4).
               restart_live=true이고 이미 머지된 코드가 아직 라이브에 반영되지
               않았으면 reflect-pending을 고른다.
+              inputs.emergency_merge가 true이면(지금 ${data.inputs.emergency_merge} —
+              사람만 켠다) 다른 옵션보다 먼저 emergency-merge를 고른다(claunch-fg985).
+              에이전트는 이 값을 켜거나 끄지 않는다 — 사용자가 비상 병합을 말로 지시했으면
+              런 페이지 inputs의 「비상 병합」을 켜거나 `claunch cflow2 input
+              emergency_merge true --user`를 실행하라고 안내한다.
               착지 큐와 열린 PR을 대조한다(claunch-k2rgx): 관제 대기의 매 회전에
               `uv run --no-sync python tools/landing_audit.py --repo <대상 저장소>`를
               한 번 읽는다 — 읽기 전용이고 큐에 아무것도 쓰지 않는다.
@@ -1280,6 +1374,27 @@ body:
                     - {break: null}
                   on:
                     empty: {continue: null}
+              emergency-merge:
+                description: 사용자가 비상 병합(inputs.emergency_merge)을 켰다 — 트레인·스윕 게이트·영수증 없이 요청 PR을 직접 병합하는 루프. 사용자가 끄면 관제 대기로 돌아간다
+                when: "$data.inputs.emergency_merge == true"
+                then:
+                  id: emergency-loop
+                  loop:
+                    max: 500
+                    while: "$data.inputs.emergency_merge == true"
+                    do:
+                      seq:
+                        - emergency-merge
+                        # 회전 사이: 사람이 스위치를 끄거나 새 requested 행이 들어오면 깨고,
+                        # 아니면 600초 뒤 deferred 행을 다시 본다. set_input·enqueue-landing은
+                        # 런을 바꾸므로 그때 이 식이 다시 평가된다(docs/cflow-v2.md 「wait until」).
+                        - id: emergency-idle
+                          wait:
+                            describe: 비상 병합이 꺼지거나 새 착지 요청이 들어온다(600초마다 다시 회전)
+                            until: "$data.inputs.emergency_merge != true or count('landing', 'requested') > 0"
+                            seconds: 600
+                          on:
+                            timeout: []
               reflect-pending:
                 description: 이미 머지된 코드의 라이브 반영을 확인한다 — 새 머지 없이
                 when: "$data.inputs.restart_live == true"
