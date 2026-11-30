@@ -43265,14 +43265,15 @@ function windowDelayedSweepsSection(data) {
    heartbeat and reports the applied values or the refusal (config_change /
    config_change_last); the form only ever shows what the worker reported.
    The settings card reads and writes GET/PUT /api/pool-setting. */
-let windowPool = null;           // {workers, settings, leases:{jobs,leases}}; null before / when off
+let windowPool = null;           // {workers, settings, leases:{jobs,leases}, baselines}; null before / when off
 let poolBusy = new Set();        // "<worker>/<action>" in flight
+let poolBaselineBusy = new Set(); // "<workspace>/<platform>" being asked to run again
 let poolEditing = new Set();     // worker ids whose policy form is open
 let poolDraft = {};              // "<worker>|<field>" -> text being typed
 let poolMessage = "";
 let poolAnnounced = new Set();   // pending worker ids already put in a notice
 let poolSetting = {
-  values: {}, defaults: {}, limits: {}, loaded: false, error: "", busy: false,
+  values: {}, defaults: {}, limits: {}, kinds: {}, loaded: false, error: "", busy: false,
 };
 
 const POOL_MODES = ["dedicated", "workstation", "disabled"];
@@ -43330,13 +43331,16 @@ function poolAgo(iso) {
 
 async function refreshWindowPool() {
   try {
-    const [w, l] = await Promise.all([api("/api/pool/workers"), api("/api/pool/leases")]);
+    const [w, l, b] = await Promise.all([
+      api("/api/pool/workers"), api("/api/pool/leases"), api("/api/pool/baselines")]);
     if (!w.ok) { windowPool = null; return; }
     const data = await w.json().catch(() => null);
     const leases = l.ok ? await l.json().catch(() => null) : null;
+    const base = b.ok ? await b.json().catch(() => null) : null;
     windowPool = data && Array.isArray(data.workers)
       ? { workers: data.workers, settings: data.settings || {},
-          leases: leases && Array.isArray(leases.leases) ? leases : { jobs: [], leases: [] } }
+          leases: leases && Array.isArray(leases.leases) ? leases : { jobs: [], leases: [] },
+          baselines: base && Array.isArray(base.baselines) ? base.baselines : [] }
       : null;
   } catch { /* api() owns auth and connection recovery */ }
   if (!poolSetting.loaded && !poolSetting.error) await refreshPoolSetting();
@@ -43616,6 +43620,96 @@ function poolLeaseRow(lease, workers) {
   return row;
 }
 
+/* Literal tx() calls only (see POOL_FIELD_TEXT). */
+const POOL_BASELINE_STATE_TEXT = {
+  requested: () => tx("pool.baselines.state.requested"),
+  running: () => tx("pool.baselines.state.running"),
+  ready: () => tx("pool.baselines.state.ready"),
+  failed: () => tx("pool.baselines.state.failed"),
+};
+const POOL_BASELINE_LIST_CAP = 50;
+
+/* Ask for a baseline again (POST .../rerun): the daemon refuses a pair that is
+   already asked for (409), a person's request only (an agent gets 403). */
+async function poolBaselineRerun(b) {
+  const key = `${b.workspace}/${b.platform}`;
+  if (poolBaselineBusy.has(key)) return;
+  poolBaselineBusy.add(key);
+  if (windowPageOpen) renderWindow();
+  try {
+    const resp = await api(
+      `/api/pool/baselines/${encodeURIComponent(b.workspace)}/${encodeURIComponent(b.platform)}/rerun`,
+      { method: "POST" });
+    const data = await resp.json().catch(() => ({}));
+    poolMessage = resp.ok ? "" : (data.error || `HTTP ${resp.status}`);
+    await refreshWindowPool();
+  } catch {
+    poolMessage = tx("pool.error.unreachable");
+  } finally {
+    poolBaselineBusy.delete(key);
+  }
+  if (windowPageOpen) renderWindow();
+}
+
+function poolBaselineList(title, items, render) {
+  const det = el("details", "pool-baseline-list");
+  det.appendChild(el("summary", null, title));
+  const list = el("ul", "pool-baseline-items");
+  items.slice(0, POOL_BASELINE_LIST_CAP).forEach((it) => list.appendChild(el("li", null, render(it))));
+  if (items.length > POOL_BASELINE_LIST_CAP) {
+    list.appendChild(el("li", "wf-note", `… +${items.length - POOL_BASELINE_LIST_CAP}`));
+  }
+  det.appendChild(list);
+  return det;
+}
+
+function poolBaselineRow(b) {
+  const row = el("div", `pool-baseline ${b.state}`);
+  row.dataset.baseline = `${b.workspace}/${b.platform}`;
+  const head = el("div", "pool-baseline-head");
+  head.appendChild(el("span", "pool-name", b.workspace));
+  head.appendChild(el("span", "window-tag", b.platform));
+  head.appendChild(el("span", `pool-state ${b.state}`,
+    (POOL_BASELINE_STATE_TEXT[b.state] || (() => b.state))()));
+  head.appendChild(el("span", "window-tag", b.commit ? String(b.commit).slice(0, 8) : tx("pool.baselines.no-commit")));
+  if (b.finished_at) head.appendChild(el("span", "wf-note", tx("pool.baselines.finished", { age: poolAgo(b.finished_at) })));
+  const actions = el("span", "window-actions");
+  const busy = poolBaselineBusy.has(`${b.workspace}/${b.platform}`);
+  const asked = b.state === "requested" || b.state === "running"
+    || (b.rerun && (b.rerun.state === "requested" || b.rerun.state === "running"));
+  const button = el("button", `wf-btn${b.state === "failed" ? "" : " clear"}`,
+    b.state === "failed" ? tx("pool.baselines.recover") : tx("pool.baselines.rerun"));
+  button.type = "button";
+  button.dataset.baselineRerun = `${b.workspace}/${b.platform}`;
+  button.disabled = busy || asked;
+  button.addEventListener("click", () => poolBaselineRerun(b));
+  actions.appendChild(button);
+  head.appendChild(actions);
+  row.appendChild(head);
+  if (b.state === "failed") {
+    row.appendChild(el("p", "wf-warning", tx("pool.baselines.failed-hint")));
+    if (b.reason) row.appendChild(el("p", "pool-baseline-reason", `${tx("pool.baselines.reason")}: ${b.reason}`));
+  }
+  if (b.rerun) {
+    const state = (POOL_BASELINE_STATE_TEXT[b.rerun.state] || (() => b.rerun.state || "?"))();
+    row.appendChild(el("p", "wf-note", tx("pool.baselines.rerun-open", { state })));
+  }
+  if (b.behind && b.behind.commits) {
+    row.appendChild(el("p", "wf-note", tx("pool.baselines.behind", { n: b.behind.commits })));
+  }
+  const failures = b.failures || [];
+  if (failures.length) {
+    row.appendChild(poolBaselineList(tx("pool.baselines.failures", { n: failures.length }), failures,
+      (f) => `${f.nodeid} (${f.kind})`));
+  }
+  const passing = b.now_passing || [];
+  if (passing.length) {
+    row.appendChild(poolBaselineList(tx("pool.baselines.passing", { n: passing.length }), passing,
+      (f) => f.nodeid));
+  }
+  return row;
+}
+
 function windowPoolSection(pool) {
   // One component: a worker list is short, and a form inside it is replaced
   // with the section instead of reconciled row by row.
@@ -43645,17 +43739,25 @@ function windowPoolSection(pool) {
   box.appendChild(lhead);
   if (!active.length) box.appendChild(el("p", "wf-note", tx("pool.leases.none")));
   active.forEach((lease) => box.appendChild(poolLeaseRow(lease, pool.workers)));
+  const baselines = pool.baselines || [];
+  const bhead = el("div", "window-section-head");
+  bhead.appendChild(el("h3", null, tx("pool.baselines.title")));
+  bhead.appendChild(el("span", "window-count", String(baselines.length)));
+  box.appendChild(bhead);
+  box.appendChild(el("p", "wf-note", tx("pool.baselines.intro")));
+  if (!baselines.length) box.appendChild(el("p", "wf-note", tx("pool.baselines.none")));
+  baselines.forEach((b) => box.appendChild(poolBaselineRow(b)));
   box.appendChild(poolSettingCard());
   return box;
 }
 
 /* The pool's daemon settings (pool_enabled, pool_heartbeat, pool_lease_timeout,
-   pool_worker_timeout): the same card on the Settings page and here, read live
+   pool_worker_timeout and the scheduler's pool_schedule ... pool_require_platform): the same card on the Settings page and here, read live
    by the registry, so a saved value applies without a restart. */
 function takePoolSetting(data) {
   Object.assign(poolSetting, {
     values: data.values || {}, defaults: data.defaults || {}, limits: data.limits || {},
-    loaded: true, error: "",
+    kinds: data.kinds || {}, loaded: true, error: "",
   });
 }
 
@@ -43695,37 +43797,112 @@ async function savePoolSetting(field, value) {
   if (windowPageOpen) renderWindow(true);
 }
 
+const POOL_PLATFORM_OS = ["windows", "linux", "macos"];
+
+function poolSameValue(a, b) {
+  return JSON.stringify(a === undefined ? null : a) === JSON.stringify(b === undefined ? null : b);
+}
+
+/* What a settings-card field writes for the text in its input: a number, a
+   word, or a comma-separated list; an empty box restores the default except
+   for a list, whose empty value is a list of its own (nothing is protected). */
+function poolSettingInputValue(kind, text) {
+  const t = String(text).trim();
+  if (kind === "list") return t === "" ? [] : t.split(",").map((w) => w.trim()).filter(Boolean);
+  if (t === "") return null;
+  return kind === "text" ? t : Number(t);
+}
+
 function poolSettingField(field, label, unit, detail) {
   const st = poolSetting;
+  const kind = (st.kinds || {})[field] || (field === "enabled" ? "bool" : "number");
   const row = el("div", "sweep-batch-field");
   const input = document.createElement("input");
   input.id = `pool-setting-${field}`;
   input.disabled = st.busy;
   const head = el("label", "sweep-batch-label", `${label} `);
-  if (field === "enabled") {
+  const shown = (v) => (Array.isArray(v) ? v.join(", ") : String(v));
+  if (kind === "bool") {
     input.type = "checkbox";
     input.checked = st.values[field] !== false;
     input.addEventListener("change", () => savePoolSetting(field, input.checked));
     head.append(input);
   } else {
-    input.type = "number";
-    const [lo, hi] = st.limits[field] || [];
-    if (lo !== undefined) input.min = String(lo);
-    if (hi !== undefined) input.max = String(hi);
-    input.value = String(st.values[field]);
-    input.addEventListener("change", () => {
-      const text = String(input.value).trim();
-      return savePoolSetting(field, text === "" ? null : Number(text));
-    });
-    head.append(input, el("span", "sweep-batch-unit", ` ${unit} (${tx("pool.setting.default", { value: st.defaults[field] })})`));
+    if (kind === "number" || kind === "int") {
+      input.type = "number";
+      const [lo, hi] = st.limits[field] || [];
+      if (lo !== undefined) input.min = String(lo);
+      if (hi !== undefined) input.max = String(hi);
+      if (kind === "int") input.step = "1";
+    } else {
+      input.type = "text";
+    }
+    input.value = st.values[field] === undefined || st.values[field] === null ? "" : shown(st.values[field]);
+    input.addEventListener("change", () => savePoolSetting(field, poolSettingInputValue(kind, input.value)));
+    head.append(input, el("span", "sweep-batch-unit",
+      ` ${unit ? unit + " " : ""}(${tx("pool.setting.default", { value: shown(st.defaults[field]) })})`));
   }
   const reset = el("button", "wf-btn clear", tx("pool.action.reset"));
   reset.type = "button";
-  reset.disabled = st.busy || st.values[field] === st.defaults[field];
+  reset.disabled = st.busy || poolSameValue(st.values[field], st.defaults[field]);
   reset.addEventListener("click", () => savePoolSetting(field, null));
   head.appendChild(reset);
   row.appendChild(head);
   row.appendChild(el("p", "wf-note", detail));
+  return row;
+}
+
+/* pool_require_platform: {os?, wsl?, python?}. One write per change, the
+   object rebuilt from the three controls; none set is {} (any platform). */
+function poolPlatformField() {
+  const st = poolSetting;
+  const cur = st.values.require_platform && typeof st.values.require_platform === "object"
+    ? st.values.require_platform : {};
+  const row = el("div", "sweep-batch-field pool-platform");
+  const head = el("div", "sweep-batch-label");
+  head.appendChild(el("span", null, `${tx("pool.setting.require-os")} `));
+  const os = document.createElement("select");
+  os.id = "pool-setting-require_platform-os";
+  const wsl = document.createElement("select");
+  wsl.id = "pool-setting-require_platform-wsl";
+  const py = document.createElement("input");
+  py.id = "pool-setting-require_platform-python";
+  py.type = "text";
+  py.size = 6;
+  const option = (sel, value, text) => {
+    const o = document.createElement("option");
+    o.value = value;
+    o.textContent = text;
+    sel.appendChild(o);
+  };
+  option(os, "", tx("pool.setting.any"));
+  POOL_PLATFORM_OS.forEach((name) => option(os, name, name));
+  option(wsl, "", tx("pool.setting.any"));
+  option(wsl, "true", tx("pool.setting.yes"));
+  option(wsl, "false", tx("pool.setting.no"));
+  os.value = cur.os || "";
+  wsl.value = "wsl" in cur ? String(!!cur.wsl) : "";
+  py.value = cur.python || "";
+  const save = () => {
+    const out = {};
+    if (os.value) out.os = os.value;
+    if (wsl.value) out.wsl = wsl.value === "true";
+    if (py.value.trim()) out.python = py.value.trim();
+    return savePoolSetting("require_platform", out);
+  };
+  [os, wsl, py].forEach((c) => { c.disabled = st.busy; c.addEventListener("change", save); });
+  head.appendChild(os);
+  head.appendChild(el("span", null, ` ${tx("pool.setting.require-wsl")} `));
+  head.appendChild(wsl);
+  head.appendChild(el("span", null, ` ${tx("pool.setting.require-python")} `));
+  head.appendChild(py);
+  const reset = el("button", "wf-btn clear", tx("pool.action.reset"));
+  reset.type = "button";
+  reset.disabled = st.busy || poolSameValue(st.values.require_platform, st.defaults.require_platform);
+  reset.addEventListener("click", () => savePoolSetting("require_platform", null));
+  head.appendChild(reset);
+  row.appendChild(head);
+  row.appendChild(el("p", "wf-note", tx("pool.setting.require-detail")));
   return row;
 }
 
@@ -43743,6 +43920,14 @@ function poolSettingCard() {
   card.appendChild(poolSettingField("heartbeat", tx("pool.setting.heartbeat"), tx("pool.unit.seconds"), tx("pool.setting.heartbeat-detail")));
   card.appendChild(poolSettingField("lease_timeout", tx("pool.setting.lease-timeout"), tx("pool.unit.seconds"), tx("pool.setting.lease-timeout-detail")));
   card.appendChild(poolSettingField("worker_timeout", tx("pool.setting.worker-timeout"), tx("pool.unit.seconds"), tx("pool.setting.worker-timeout-detail")));
+  card.appendChild(poolSettingField("schedule", tx("pool.setting.schedule"), "", tx("pool.setting.schedule-detail")));
+  card.appendChild(poolSettingField("targeted_after", tx("pool.setting.targeted-after"), tx("pool.unit.seconds"), tx("pool.setting.targeted-after-detail")));
+  card.appendChild(poolSettingField("max_attempts", tx("pool.setting.max-attempts"), "", tx("pool.setting.max-attempts-detail")));
+  card.appendChild(poolSettingField("claim_timeout", tx("pool.setting.claim-timeout"), tx("pool.unit.seconds"), tx("pool.setting.claim-timeout-detail")));
+  card.appendChild(poolSettingField("push_remote", tx("pool.setting.push-remote"), "", tx("pool.setting.push-remote-detail")));
+  card.appendChild(poolSettingField("push_protected", tx("pool.setting.push-protected"), "", tx("pool.setting.push-protected-detail")));
+  card.appendChild(poolSettingField("push_timeout", tx("pool.setting.push-timeout"), tx("pool.unit.seconds"), tx("pool.setting.push-timeout-detail")));
+  card.appendChild(poolPlatformField());
   return card;
 }
 
@@ -43812,10 +43997,11 @@ function watchWindowPoolFocus(view) {
   });
 }
 
-/* A pool number field: a policy threshold or a settings-card value. */
+/* A pool field typed into: a policy threshold or a settings-card value, a
+   number or a word (the settings card's remote, branches and Python). */
 function poolTyping(node) {
   const mine = (node.dataset && node.dataset.pool) || (node.id && node.id.startsWith("pool-setting-"));
-  return !!mine && node.tagName === "INPUT" && node.type === "number";
+  return !!mine && node.tagName === "INPUT" && (node.type === "number" || node.type === "text");
 }
 
 /* What renderWindow draws from, for Morph.same. The rows print ages
@@ -43828,7 +44014,8 @@ function windowRenderParts() {
   return [
     // A saved limit is written into windowCache in place (saveWindowLimits).
     windowCache && { ...windowCache }, windowHistory, windowError, windowRemote, windowRemoteBusy,
-    windowBorrows, windowSweeps, windowPool, [...poolBusy].sort(), [...poolEditing].sort(),
+    windowBorrows, windowSweeps, windowPool, [...poolBusy].sort(), [...poolBaselineBusy].sort(),
+    [...poolEditing].sort(),
     { ...poolDraft }, poolMessage, { ...poolSetting },
     { ...windowLimitsDraft }, windowLimitsBusy,
     windowLimitsMessage, [...windowCancelBusy].sort(), [...windowBorrowBusy].sort(),

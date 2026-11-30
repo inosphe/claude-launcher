@@ -9731,6 +9731,25 @@ body.embed #main { width: 100%; }
 .pool-state.pending { color: #e3b341; background: #2d2410; }
 .pool-state.offline { color: #ffa657; background: #2d1d10; }
 .pool-worker-head .window-actions { margin-left: auto; }
+.pool-state.ready { color: #7ee787; background: #12261a; }
+.pool-state.running, .pool-state.requested { color: #79c0ff; background: #10223a; }
+.pool-state.failed { color: #ff7b72; background: #2d1214; }
+/* One baseline per workspace and platform (claunch-i5bqz.15). */
+.pool-baseline {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
+  border-top: 1px solid #22262d; font-size: 12px;
+}
+.pool-baseline.failed { background: #1d1214; }
+.pool-baseline-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pool-baseline-head .window-actions { margin-left: auto; }
+.pool-baseline > p { margin: 0; padding: 0; }
+.pool-baseline-reason { color: #ffa657; white-space: pre-wrap; overflow-wrap: anywhere; }
+.pool-baseline-list { color: #8b949e; }
+.pool-baseline-items {
+  margin: 4px 0 0; padding-left: 18px; max-height: 220px; overflow: auto;
+  font-family: monospace; font-size: 11px; overflow-wrap: anywhere;
+}
+.pool-platform select, .pool-platform input { font-size: 12px; }
 .pool-facts { display: flex; flex-wrap: wrap; gap: 4px 14px; color: #8b949e; }
 .pool-accepting { color: #7ee787; }
 .pool-refusing { color: #ffa657; }

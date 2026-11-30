@@ -22,7 +22,14 @@
         another section is drawn meanwhile, and leaving the field draws the held
         section at once (claunch-i5bqz.16);
      7. the settings card (also on the Settings page) writes one field per
-        change and Reset sends null. */
+        change and Reset sends null; the scheduler keys (number, integer, text,
+        list, platform) each save in their own type (claunch-i5bqz.15);
+     8. the baselines: one row per workspace/platform with its state (none,
+        running, ready, failed), the known-failure and now-passing lists, the
+        rerun button (posts once, disabled while asked), and the recovery view
+        of a failed baseline;
+     9. a text field in the settings card keeps its value and focus across a
+        redraw while it is being typed in. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -61,9 +68,31 @@ const registry = {
     { lease_id: "l-1", worker_id: "w-a1", state: "active", phase: "testing", issued_at: iso(95),
       job: { kind: "sweep", workspace: "claunch", commit: "abcdef0123456789", origin: { session: "s9" } } },
   ],
-  setting: { values: { enabled: true, heartbeat: 15, lease_timeout: 60, worker_timeout: 60 },
-    defaults: { enabled: true, heartbeat: 15, lease_timeout: 60, worker_timeout: 60 },
-    limits: { heartbeat: [1, 3600], lease_timeout: [1, 86400], worker_timeout: [1, 86400] } },
+  setting: {
+    values: { enabled: true, heartbeat: 15, lease_timeout: 60, worker_timeout: 60,
+      schedule: true, targeted_after: 600, max_attempts: 3, claim_timeout: 900,
+      push_remote: "origin", push_protected: ["master"], push_timeout: 120, require_platform: {} },
+    defaults: { enabled: true, heartbeat: 15, lease_timeout: 60, worker_timeout: 60,
+      schedule: true, targeted_after: 600, max_attempts: 3, claim_timeout: 900,
+      push_remote: "origin", push_protected: ["master"], push_timeout: 120, require_platform: {} },
+    limits: { heartbeat: [1, 3600], lease_timeout: [1, 86400], worker_timeout: [1, 86400],
+      targeted_after: [0, 86400], max_attempts: [1, 20], claim_timeout: [1, 86400], push_timeout: [1, 3600] },
+    kinds: { enabled: "bool", heartbeat: "number", lease_timeout: "number", worker_timeout: "number",
+      schedule: "bool", targeted_after: "number", max_attempts: "int", claim_timeout: "number",
+      push_remote: "text", push_protected: "list", push_timeout: "number", require_platform: "platform" },
+  },
+  baselines: [
+    { workspace: "claunch", platform: "linux-wsl-py3.12", state: "ready", commit: "1234567890abcdef",
+      finished_at: iso(300), failures: [{ nodeid: "tests/test_a.py::test_known", kind: "assertion" }],
+      now_passing: [{ nodeid: "tests/test_b.py::test_fixed" }], behind: { tip: "f".repeat(40), commits: 3, seconds: 90 },
+      rerun: null },
+    { workspace: "claunch", platform: "macos-py3.12", state: "running", commit: "abcdef1234567890",
+      failures: [], now_passing: [], behind: null, rerun: null },
+    { workspace: "claunch", platform: "windows-py3.12", state: "failed", commit: null,
+      reason: "worker went away", failures: [], now_passing: [], behind: null, rerun: null },
+    { workspace: "other", platform: "linux-wsl-py3.12", state: "none", commit: null,
+      failures: [], now_passing: [], behind: null, rerun: null },
+  ],
 };
 const windowState = { holders: [] };
 const calls = [];
@@ -97,6 +126,14 @@ const server = http.createServer((req, res) => {
     if (p === "/api/window/borrows") return send({ runs: [] });
     if (p === "/api/pool/workers") return send({ workers: registry.workers, settings: { enabled: true } });
     if (p === "/api/pool/leases") return send({ jobs: [], leases: registry.leases });
+    if (p === "/api/pool/baselines") return send({ baselines: registry.baselines });
+    if ((m = p.match(/^\/api\/pool\/baselines\/([^/]+)\/([^/]+)\/rerun$/)) && req.method === "POST") {
+      calls.push(["rerun", decodeURIComponent(m[1]), decodeURIComponent(m[2])]);
+      const b = registry.baselines.find((x) => x.workspace === decodeURIComponent(m[1]) && x.platform === decodeURIComponent(m[2]));
+      if (!b) return send({ error: "unknown_baseline" }, 404);
+      b.rerun = { state: "requested", requested_at: iso(1), by: "person" };
+      return send({ rerun: b.rerun }, 202);
+    }
     if (p === "/api/pool-setting" && req.method === "GET") return send(registry.setting);
     if (p === "/api/pool-setting" && req.method === "PUT") {
       calls.push(["setting", body]);
@@ -149,7 +186,7 @@ const server = http.createServer((req, res) => {
     await page.waitForSelector(".window-pool .pool-worker");
 
     /* 1. the list */
-    const names = await page.$$eval(".window-pool .pool-name", (n) => n.map((x) => x.textContent));
+    const names = await page.$$eval(".window-pool .pool-worker .pool-name", (n) => n.map((x) => x.textContent));
     assert.deepEqual(names, ["build-win", "lin-wsl", "mac-lock"], "registration requests come first");
     const lin = await row("w-a1").innerText();
     assert.ok(lin.includes("linux-wsl-py3.12"), "the platform key is shown");
@@ -270,6 +307,98 @@ const server = http.createServer((req, res) => {
       [{ heartbeat: 30 }, { enabled: false }, { enabled: null }], "one field per change, Reset sends null");
     const onSettings = await page.evaluate(() => !!poolSettingCard().querySelector("#pool-setting-worker_timeout"));
     assert.ok(onSettings, "the same card is built for the Settings page");
+
+    /* 7b. the scheduler keys */
+    const written = () => calls.filter((c) => c[0] === "setting").map((c) => c[1]);
+    const before = written().length;
+    const settled = async (n) => {
+      for (let i = 0; i < 100 && written().length < n; i++) await page.waitForTimeout(50);
+      await page.waitForFunction(() => !document.querySelector("#pool-setting-push_remote").disabled);
+    };
+    await page.fill("#pool-setting-max_attempts", "5");
+    await page.press("#pool-setting-max_attempts", "Tab");
+    await settled(before + 1);
+    await page.waitForFunction(() => document.querySelector("#pool-setting-max_attempts").value === "5");
+    await page.fill("#pool-setting-targeted_after", "30.5");
+    await page.press("#pool-setting-targeted_after", "Tab");
+    await settled(before + 2);
+    await page.fill("#pool-setting-push_protected", "master, release");
+    await page.press("#pool-setting-push_protected", "Tab");
+    await settled(before + 3);
+    await page.fill("#pool-setting-push_remote", "upstream");
+    await page.press("#pool-setting-push_remote", "Tab");
+    await settled(before + 4);
+    await page.locator("#pool-setting-schedule").uncheck();
+    await settled(before + 5);
+    await page.waitForFunction(() => !document.querySelector("#pool-setting-schedule").checked
+      && !document.querySelector("#pool-setting-require_platform-os").disabled);
+    await page.selectOption("#pool-setting-require_platform-os", "linux");
+    await settled(before + 6);
+    await page.waitForFunction(() => !document.querySelector("#pool-setting-require_platform-wsl").disabled);
+    await page.selectOption("#pool-setting-require_platform-wsl", "true");
+    for (let i = 0; i < 100 && written().length < before + 7; i++) await page.waitForTimeout(50);
+    assert.deepEqual(written().slice(before), [
+      { max_attempts: 5 }, { targeted_after: 30.5 }, { push_protected: ["master", "release"] },
+      { push_remote: "upstream" }, { schedule: false },
+      { require_platform: { os: "linux" } }, { require_platform: { os: "linux", wsl: true } },
+    ], "each scheduler key is written in its own type, one field per change");
+    let n = written().length;
+    await page.fill("#pool-setting-push_protected", "");
+    await page.press("#pool-setting-push_protected", "Tab");
+    await settled(n + 1);
+    assert.deepEqual(written().pop(), { push_protected: [] }, "an empty list is a list of its own");
+    n = written().length;
+    await page.fill("#pool-setting-push_remote", "");
+    await page.press("#pool-setting-push_remote", "Tab");
+    await settled(n + 1);
+    await page.waitForFunction(() => document.querySelector("#pool-setting-push_remote").value === "origin");
+    assert.deepEqual(written().pop(), { push_remote: null }, "an empty text field restores the default");
+
+    /* 9. a text field being typed in keeps its value and focus */
+    const count = written().length;
+    await page.fill("#pool-setting-push_remote", "typed-remote");
+    await page.waitForTimeout(1100);
+    await refresh();
+    assert.equal(await page.inputValue("#pool-setting-push_remote"), "typed-remote", "a typed text value survives a redraw");
+    assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id),
+      "pool-setting-push_remote", "the text field being typed in keeps focus across the redraw");
+    assert.equal(written().length, count, "a poll while typing saves nothing");
+    await page.evaluate(() => document.activeElement.blur());
+
+    /* 8. the baselines */
+    const brow = (key) => page.locator(`.pool-baseline[data-baseline="${key}"]`);
+    assert.equal(await page.locator(".window-pool .pool-baseline").count(), 4, "one row per workspace/platform");
+    const ready = await brow("claunch/linux-wsl-py3.12").innerText();
+    assert.ok(ready.includes(await T("pool.baselines.state.ready")) && ready.includes("12345678"),
+      "a ready baseline shows its state and short commit");
+    assert.ok(ready.includes(await T("pool.baselines.failures", { n: 1 })), "the known-failure list is counted");
+    assert.ok(ready.includes(await T("pool.baselines.passing", { n: 1 })), "the now-passing list is counted");
+    assert.ok(ready.includes(await T("pool.baselines.behind", { n: 3 })), "how far behind the tip is shown");
+    await brow("claunch/linux-wsl-py3.12").locator("summary").first().click();
+    assert.ok((await brow("claunch/linux-wsl-py3.12").innerText()).includes("tests/test_a.py::test_known"),
+      "the known failure is named");
+    const running = brow("claunch/macos-py3.12");
+    assert.ok((await running.innerText()).includes(await T("pool.baselines.state.running")));
+    assert.equal(await running.locator("[data-baseline-rerun]").isDisabled(), true,
+      "a baseline being run cannot be asked for again");
+    const none = await brow("other/linux-wsl-py3.12").innerText();
+    assert.ok(none.includes(await T("pool.baselines.no-commit")), "a baseline never run has no commit");
+    const failed = brow("claunch/windows-py3.12");
+    const failedText = await failed.innerText();
+    assert.ok(failedText.includes(await T("pool.baselines.failed-hint")) && failedText.includes("worker went away"),
+      "a failed baseline shows the recovery hint and the reason");
+    assert.equal(await failed.locator(".pool-state.failed").count(), 1);
+    assert.equal(await failed.locator("[data-baseline-rerun]").innerText(), await T("pool.baselines.recover"));
+    await failed.locator("[data-baseline-rerun]").click();
+    await page.waitForFunction(() => document.querySelector(
+      '.pool-baseline[data-baseline="claunch/windows-py3.12"] [data-baseline-rerun]').disabled);
+    assert.deepEqual(calls.filter((c) => c[0] === "rerun"), [["rerun", "claunch", "windows-py3.12"]],
+      "the rerun is posted once for that pair");
+    const open = await T("pool.baselines.rerun-open", { state: await T("pool.baselines.state.requested") });
+    await page.waitForFunction((t) => document.querySelector(
+      '.pool-baseline[data-baseline="claunch/windows-py3.12"]').innerText.includes(t), open);
+    assert.equal(await failed.locator("[data-baseline-rerun]").isDisabled(), true,
+      "a pair with an open rerun request cannot be asked for again");
 
     assert.deepEqual(errors, [], "no page error");
     console.log("pool_browser ok");
