@@ -1,6 +1,7 @@
 /* Real definition catalog with fixture APIs; never writes a live definition. */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { HARNESS_TIMEOUT, budgeted } = require('./harness_timeout.cjs');
 const http = require('node:http');
 const path = require('node:path');
 const { chromium } = require('playwright');
@@ -71,7 +72,7 @@ const server = http.createServer((req, res) => {
 
 (async () => {
   await safeListen(server);
-  const browser = await chromium.launch({ headless: true });
+  const browser = budgeted(await chromium.launch({ headless: true }));
   try {
     const page = await browser.newPage({ viewport: { width: 1600, height: 1000 } });
     const errors = [];
