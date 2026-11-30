@@ -20,7 +20,30 @@ The ref is written only when the measurement passed, so a ref that exists is
 a green preview of exactly two parents, the candidate's tip and ``--base``.
 The scratch worktree is removed on every path. Exit codes: ``0`` preview left,
 ``1`` the measurement failed (no ref), ``2`` could not run, ``3`` the merge
-conflicts (no ref).
+conflicts (no ref), ``4`` the base moved since the one the gate judged and the
+merge now conflicts -- no worktree is built (claunch-az237.32).
+
+The base the gate judged (claunch-az237.32)
+-------------------------------------------
+``--expect-base <sha>`` is the base a preceding ``merge_ready.py`` verdict was
+judged against -- the ``judged-base:`` line that gate prints. The target moves
+between that verdict and this command, and when it does the preview merges
+onto a base nobody judged: in round 5 of 2026-11-28 the gate answered ``1`` at
+``0a007935a1``, the preview ran 72s later onto a base that had moved, and its
+merge conflicted (exit ``3``, no ref) -- a worktree and a merge attempt spent
+to learn what one ``merge-tree`` answers in place. With the flag set, this
+command asks the same question the gate asks (``merge_ready._conflicts``)
+against the current base **before** it builds a worktree:
+
+* the base moved and the merge now conflicts -> ``4``, naming both bases; the
+  caller re-runs the gate, which answers ``3`` and sends the round to rebase.
+* the base moved and the merge is clean -> the preview continues on the
+  current base, and both bases are printed (the judged one and the new one).
+* no move -> nothing changes.
+
+Calls without the flag behave exactly as before. Note that ``4`` is this
+command's own code and shares no meaning with ``merge_ready.py``'s ``4``
+(dirty checkout).
 
 Narrowing and bundling (claunch-hu29j)
 --------------------------------------
@@ -122,6 +145,11 @@ PREVIEW_NS = "refs/claunch/preview"
 TRAIN_NS = "refs/claunch/train"
 
 OK, MEASURE_FAILED, CANNOT_RUN, CONFLICT = 0, 1, 2, 3
+#: The base moved since ``--expect-base`` judged it and the merge now conflicts.
+#: Its own code (not ``CONFLICT``) because the remedy is a gate re-run, not a
+#: retry of this preview, and because it fires before a worktree exists
+#: (claunch-az237.32). This command's 4 means nothing for ``merge_ready.py``'s.
+BASE_MOVED_CONFLICT = 4
 
 
 def _git(repo: str, *args: str) -> subprocess.CompletedProcess:
@@ -175,6 +203,42 @@ def _load_merge_ready():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _expect_base(repo: str, cands: List[tuple], base_tip: str, expect_tip: str,
+                 base_name: str) -> Optional[int]:
+    """Judge the current base before a worktree exists (claunch-az237.32).
+
+    ``None`` -- nothing to decide: the base did not move, or it moved and every
+    candidate still merges cleanly (both bases are printed). ``BASE_MOVED_CONFLICT``
+    -- the base moved and at least one candidate now conflicts on it, so the
+    caller stops without building a worktree. The question is
+    ``merge_ready._conflicts``'s, the one the gate itself asks, so the two
+    cannot disagree. ``CANNOT_RUN`` when that question cannot be asked.
+    """
+    if expect_tip == base_tip:
+        return None
+    print(f"base moved: judged on {expect_tip[:12]}, {base_name} is now {base_tip[:12]}")
+    try:
+        ask = _load_merge_ready()._conflicts
+    except Exception as exc:  # noqa: BLE001 - no gate, no answer
+        print(f"cannot run: the base-move check could not be loaded ({exc})", file=sys.stderr)
+        return CANNOT_RUN
+    conflicted: List[str] = []
+    for name, tip in cands:
+        answer, how = ask(Path(repo), tip, base_tip)
+        if answer is None:
+            print(f"cannot run: the base-move check could not run ({how})", file=sys.stderr)
+            return CANNOT_RUN
+        if answer:
+            conflicted.append(name)
+    if conflicted:
+        print(f"base moved into a conflict: {', '.join(conflicted)} does not merge onto "
+              f"{base_name} {base_tip[:12]}; no worktree was built "
+              f"(judged base {expect_tip[:12]}, now {base_tip[:12]})")
+        return BASE_MOVED_CONFLICT
+    print(f"base moved: the merge is still clean on {base_name} {base_tip[:12]} -- continuing")
+    return None
 
 
 def _narrow(repo: str, branch: str, tip: str, base_tip: str, ref: str) -> Optional[List[str]]:
@@ -438,6 +502,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="the candidate, as merge_ready is given it; repeat it to measure "
                          "several candidates in one bundle (one window wait)")
     ap.add_argument("--base", default="master", help="what to merge onto (default: master)")
+    ap.add_argument("--expect-base", default=None, metavar="SHA",
+                    help="the base a preceding merge_ready verdict was judged on (its "
+                         "`judged-base:` line): check the merge onto the current --base "
+                         "before building a worktree; exit 4 when the base moved and the "
+                         "merge now conflicts (claunch-az237.32)")
     ap.add_argument("--preview-ref", default=None,
                     help=f"where to leave the merge (default: {PREVIEW_NS}/<branch>); "
                          f"one --branch only")
@@ -485,6 +554,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.only and args.auto_narrow:
         print("cannot run: --only and --auto-narrow both choose the modules", file=sys.stderr)
         return CANNOT_RUN
+    if args.expect_base and args.train and args.advance_to:
+        print("cannot run: --expect-base checks a merge onto --base; --advance-to "
+              "measures nothing", file=sys.stderr)
+        return CANNOT_RUN
 
     top = _git(args.repo, "rev-parse", "--show-toplevel")
     if top.returncode != 0:
@@ -499,11 +572,23 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not base_tip:
         print(f"cannot run: cannot resolve {args.base}", file=sys.stderr)
         return CANNOT_RUN
+    expect_tip = None
+    if args.expect_base:
+        expect_tip = _rev(repo, args.expect_base)
+        if not expect_tip:
+            print(f"cannot run: cannot resolve --expect-base {args.expect_base}",
+                  file=sys.stderr)
+            return CANNOT_RUN
     if args.worktree:
         snap = _snapshot(repo)
         if not snap:
             print("cannot run: cannot snapshot the working tree", file=sys.stderr)
             return CANNOT_RUN
+        if expect_tip:
+            stopped = _expect_base(repo, [("worktree", snap)], base_tip, expect_tip,
+                                   args.base)
+            if stopped is not None:
+                return stopped
         only = [m for m in args.only.split(",") if m] if args.only else None
         return _preview_one(repo, scratch, "worktree", snap, base_tip, args.base, None,
                             args.measure_cmd, args.test_mode, only)
@@ -520,6 +605,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"cannot run: cannot resolve {args.advance_to}", file=sys.stderr)
             return CANNOT_RUN
         return _train_advance(repo, [tip for _, tip, _ in cands], base_tip, target_tip)
+    if expect_tip:
+        stopped = _expect_base(repo, [(name, tip) for name, tip, _ in cands], base_tip,
+                               expect_tip, args.base)
+        if stopped is not None:
+            return stopped
     if args.train:
         return _train(repo, scratch, [(name, tip) for name, tip, _ in cands], base_tip,
                       args.base, args.measure_cmd, args.test_mode)

@@ -255,6 +255,32 @@ def test_aligned_is_ready(repo, capsys):
     assert "aligned" in out
 
 
+def test_a_ready_verdict_names_the_base_it_judged(repo, capsys):
+    """``judged-base:`` is the commit the verdict was judged on (claunch-az237.32).
+
+    ``preview_land.py --expect-base`` reads it: the target may move between this
+    verdict and the preview merge, and a preview built on a base nobody judged
+    spends a worktree and a merge attempt on what this line lets it stop in
+    place. One sha, on code 0 and code 1, because the round-5 incident's gate
+    answered 1.
+    """
+    code, out = _verdict(
+        repo, capsys, "--branch", "aligned-branch", "--target", "aligned-target"
+    )
+    assert code == merge_ready.READY, out
+    target_tip = _git(repo, "rev-parse", "aligned-target").strip()
+    assert f"judged-base: {target_tip}" in out.splitlines()
+
+
+def test_a_re_measure_verdict_names_the_base_it_judged(repo, capsys):
+    code, out = _verdict(
+        repo, capsys, "--branch", "clean-branch", "--target", "clean-target"
+    )
+    assert code == merge_ready.REMEASURE, out
+    target_tip = _git(repo, "rev-parse", "clean-target").strip()
+    assert f"judged-base: {target_tip}" in out.splitlines()
+
+
 def test_a_landed_branch_is_not_a_moved_baseline(repo, capsys):
     """After a --no-ff landing the target IS ahead of the frozen tip.
 

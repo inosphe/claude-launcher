@@ -159,6 +159,16 @@ Both measured on git 2.48.1; :func:`_dirty` carries the cases. So ``4`` fires
 on either, and the report keeps the two apart, because a reader told that a
 file blocks the merge will go looking for it in the merge's diff.
 
+The ready (``0``) and re-measure (``1``) verdicts also print one machine-readable
+line, ``judged-base: <sha>``: the target commit the verdict was judged against.
+It is a **commit, not a tree** -- ``claunch-merge-ready-sha-not-tree-aiot``
+tracks the places where a tree comparison would be the right freshness rule,
+and if that rule changes this line's meaning has to move with it. Its reader is
+``tools/preview_land.py --expect-base``: that flag compares the base it is
+about to merge onto with this sha, and when the base moved and the merge now
+conflicts it stops before a worktree is built (claunch-az237.32 -- the round-5
+preview of 2026-11-28 merged onto a base the gate had not judged).
+
 Exit codes -- ``0`` ready, ``1`` re-measure, ``2`` could not tell, ``3``
 rebase, ``4`` dirty checkout, ``5`` landed (only with ``--landed-exit``;
 see :data:`LANDED`). ``6`` (blocked by the browser job) is retired: the
@@ -1818,6 +1828,17 @@ def _print_browser_line(repo: Path, tip: str, target: str) -> None:
         print(f"  {line}")
 
 
+def _judged_base_line(target_tip: str) -> str:
+    """The machine-readable base this verdict was judged against.
+
+    One line, one sha: the target commit the answer above looked at. It is a
+    commit, not a tree. ``claunch-merge-ready-sha-not-tree-aiot`` is where a
+    tree comparison would change the freshness rule; if that rule changes, this
+    line's meaning moves with it. ``preview_land.py --expect-base`` reads it.
+    """
+    return f"judged-base: {target_tip}"
+
+
 def _ready(
     repo: Path,
     checkout: Optional[str],
@@ -1825,6 +1846,7 @@ def _ready(
     target: str,
     tip: str,
     head: Optional[List[str]] = None,
+    judged_base: Optional[str] = None,
 ) -> int:
     """``READY``, unless the tree the merge lands in would refuse to start it.
 
@@ -1859,6 +1881,8 @@ def _ready(
     """
     for line in head or []:
         print(line)
+    if judged_base:
+        print(_judged_base_line(judged_base))
     _print_browser_line(repo, tip, target)
     if checkout is None:
         return READY
@@ -2220,7 +2244,8 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         # Both of these merge nothing, so the tree check runs against an
         # empty write set and says so with the denominator rather than being
         # special-cased out. "0 of 0" is a value.
-        return _ready(repo, args.checkout, branch_name, target, tip, head)
+        return _ready(repo, args.checkout, branch_name, target, tip, head,
+                      judged_base=target_tip)
 
     behind = _count(repo, f"{tip}..{target_tip}")
     ahead = _count(repo, f"{target_tip}..{tip}")
@@ -2234,7 +2259,8 @@ def _answer(argv: Optional[List[str]] = None) -> int:
     where = f"target {target} ({how}) +{behind} / branch +{ahead}"
     if behind == 0:
         head = [f"ready: aligned -- {where}"]
-        return _ready(repo, args.checkout, branch_name, target, tip, head)
+        return _ready(repo, args.checkout, branch_name, target, tip, head,
+                      judged_base=target_tip)
 
     # The gate running here is this checkout's copy. If the target changed a
     # file that copy reads and this branch did not, the verdict below would
@@ -2298,7 +2324,8 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         judged = tree_verdict_note(repo, _tree_of(repo, preview))
         if judged:
             head.append(f"  {judged}")
-        return _ready(repo, args.checkout, branch_name, target, tip, head)
+        return _ready(repo, args.checkout, branch_name, target, tip, head,
+                      judged_base=target_tip)
 
     train = _train_covers(repo, tip, target_tip)
     if train:
@@ -2309,7 +2336,8 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         judged = tree_verdict_note(repo, _tree_of(repo, train))
         if judged:
             head.append(f"  {judged}")
-        return _ready(repo, args.checkout, branch_name, target, tip, head)
+        return _ready(repo, args.checkout, branch_name, target, tip, head,
+                      judged_base=target_tip)
 
     measured, landing_note = _landing_measured(repo, tip, target_tip)
     if measured is not None:
@@ -2323,7 +2351,8 @@ def _answer(argv: Optional[List[str]] = None) -> int:
             head.append(f"  {judged}")
         if branch_name != "HEAD":
             head.append(_record_landing_preview(repo, ref, tree, tip, target_tip))
-        return _ready(repo, args.checkout, branch_name, target, tip, head)
+        return _ready(repo, args.checkout, branch_name, target, tip, head,
+                      judged_base=target_tip)
 
     if args.allow_target_advance:
         covered = _advanced_target_is_covered(repo, ref, tip, target_tip)
@@ -2332,14 +2361,16 @@ def _answer(argv: Optional[List[str]] = None) -> int:
                 f"ready: target advance is additive to green preview {covered[:12]} "
                 f"-- {where} [{asked_by}]"
             ]
-            return _ready(repo, args.checkout, branch_name, target, tip, head)
+            return _ready(repo, args.checkout, branch_name, target, tip, head,
+                          judged_base=target_tip)
         verdict, advance_lines, narrow = _advance_verdict(repo, ref, tip, target_tip)
         if verdict == SKIP:
             head = [
                 f"ready: target advance does not reach this candidate's tests "
                 f"-- {where} [{asked_by}]"
             ] + [f"  {line}" for line in advance_lines]
-            return _ready(repo, args.checkout, branch_name, target, tip, head)
+            return _ready(repo, args.checkout, branch_name, target, tip, head,
+                          judged_base=target_tip)
     else:
         advance_lines, narrow = [], None
 
@@ -2372,9 +2403,11 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         judged = human_verdict_note(receipt)
         if judged:
             head.append(f"  {judged}")
-        return _ready(repo, args.checkout, branch_name, target, tip, head)
+        return _ready(repo, args.checkout, branch_name, target, tip, head,
+                      judged_base=target_tip)
 
     print(f"re-measure: baseline moved, merge is clean -- {where} [{asked_by}]")
+    print(_judged_base_line(target_tip))
     print(
         f"  the targeted numbers were taken on a base {behind} commit(s) "
         f"behind {target}, so they do not describe the tree that will land"
