@@ -105,6 +105,7 @@ decides who may write them and keeps them out of the session-thread surfaces
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -407,6 +408,40 @@ def _now() -> str:
 def _exclude_args(ids) -> tuple:
     """The parameter tuple for :func:`_not_in`'s placeholders."""
     return tuple(str(i) for i in (ids or ()))
+
+
+#: The fields of the rail's watermark (claunch-ke84b), in token order. The
+#: token is what the dashboard sends back as `since`; it is not a hash, so the
+#: daemon can read the old values out of it and pick the sessions that moved.
+RAIL_MARK_FIELDS = ("seq", "at", "threads", "open", "titles", "muted")
+_RAIL_TOKEN_SEP = "|"
+
+
+def _rail_token(mark: dict) -> str:
+    """The watermark as the wire value: url-safe base64, so it rides a query
+    string untouched (an ISO stamp carries ``+`` and ``:``, and a ``+`` in a
+    query is a space to some parsers). Short enough for every poll's address;
+    the caller only ever echoes it."""
+    raw = _RAIL_TOKEN_SEP.join(str(mark[k]) for k in RAIL_MARK_FIELDS)
+    return base64.urlsafe_b64encode(raw.encode()).decode().rstrip("=")
+
+
+def _rail_mark_of(token) -> "dict | None":
+    """The watermark a caller sent back, or None when it is not one ours.
+
+    Anything unreadable is None, and None makes the caller take the whole
+    answer: a stale or foreign token is not evidence that nothing changed."""
+    try:
+        raw = str(token)
+        raw = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)).decode()
+        parts = raw.split(_RAIL_TOKEN_SEP)
+        if len(parts) != len(RAIL_MARK_FIELDS):
+            return None
+        seq, at, threads, open_, titles, muted = parts
+        return {"seq": int(seq), "at": at, "threads": int(threads),
+                "open": int(open_), "titles": int(titles), "muted": int(muted)}
+    except (TypeError, ValueError):
+        return None
 
 
 def _not_in(column: str, ids) -> str:
@@ -2195,11 +2230,128 @@ class ThreadStore:
         return {"threads": threads, "sessions": list(groups.values()), "all_sessions": every,
                 "total": total, "truncated": total > len(threads), "stamp": mark}
 
-    def rail(self) -> dict:
-        """Per session with threads: how many are open, the seq of the
-        last agent message (the page lights its button when that passes
-        what this browser has seen), and the last RAIL_REPLIES agent
-        messages, oldest first.
+    def rail_mark(self) -> dict:
+        """The rail's watermark (claunch-ke84b): the aggregates whose movement
+        means some session's rail row may have changed.
+
+        ``seq`` is the newest agent message -- ``messages.seq`` is the rowid,
+        so a ``seq >`` window over it is a range scan, not a walk of the
+        table. The rest is one aggregate over ``threads``: ``at`` (newest
+        ``updated_at``: opens, closes, renames, answers), ``threads`` (a
+        shrink is a deletion -- there is no tombstone, so the caller sends a
+        whole answer), ``open``, ``titles`` (same-second renames move this
+        even when ``at`` cannot), and ``muted`` (muting touches no
+        ``updated_at`` -- it "is not activity" -- yet it decides every
+        reply's ``notify``)."""
+        skip = OPERATOR_PREFIX + "%"
+        with self._connect() as db:
+            seq = db.execute(
+                "SELECT COALESCE(MAX(seq), 0) FROM messages"
+                " WHERE author = 'agent' AND session NOT LIKE ?", (skip,)
+            ).fetchone()[0]
+            t = db.execute(
+                "SELECT COALESCE(MAX(updated_at), ''), COUNT(*),"
+                " COALESCE(SUM(status = 'open'), 0), COALESCE(SUM(LENGTH(title)), 0),"
+                " COALESCE(SUM(muted), 0) FROM threads WHERE session NOT LIKE ?",
+                (skip,),
+            ).fetchone()
+        return {"seq": int(seq or 0), "at": t[0] or "", "threads": int(t[1] or 0),
+                "open": int(t[2] or 0), "titles": int(t[3] or 0),
+                "muted": int(t[4] or 0)}
+
+    def _rail_changed_since(self, old: dict, mark: dict):
+        """The sessions to re-send for a caller holding ``old``, or None when
+        only a whole answer will do.
+
+        None for a deletion (a row vanishes and there is no tombstone), for a
+        muting change (it moves ``notify`` without moving any ``updated_at``,
+        so no watermark names the sessions it touched; the change is rare and
+        a stale card decision waits until something else moves), and for a
+        token from another timeline (a store that was rebuilt: its ``seq`` or
+        ``updated_at`` may run ahead of this one, and a window that finds
+        nothing new would leave the caller holding rows this daemon does not
+        have).
+
+        One reading this cannot make: a delete and an open in the same window
+        leave ``COUNT(threads)`` where it was, and the deleted session is then
+        not named by anything -- its row lingers until that session moves
+        again. The dashboard asks for a whole answer every few minutes for
+        exactly this kind of drift.
+        """
+        if old["seq"] > mark["seq"] or old["at"] > mark["at"]:
+            return None
+        if mark["threads"] < old["threads"]:
+            return None
+        if mark["muted"] != old["muted"]:
+            return None
+        names = set()
+        skip = OPERATOR_PREFIX + "%"
+        with self._connect() as db:
+            for r in db.execute(
+                "SELECT DISTINCT session FROM messages WHERE seq > ?"
+                " AND author = 'agent' AND session NOT LIKE ?", (old["seq"], skip),
+            ):
+                names.add(r["session"])
+            # ``>=``, not ``>``: ``updated_at`` is stamped to the second, so a
+            # write in the same second the caller's stamp was read does not
+            # sort past it. Sending that row again is idempotent -- rows
+            # travel whole.
+            for r in db.execute(
+                "SELECT DISTINCT session FROM threads WHERE updated_at >= ?"
+                " AND session NOT LIKE ?", (old["at"], skip),
+            ):
+                names.add(r["session"])
+        return names
+
+    def _rail_rows(self, only=None) -> dict:
+        """The rail rows, per session with threads (see :meth:`rail`); with
+        ``only``, just those sessions."""
+        out: dict[str, dict] = {}
+
+        def row(session: str) -> dict:
+            return out.setdefault(session, {"open": 0, "agent_seq": 0, "replies": []})
+
+        if only is not None:
+            if not only:
+                return out
+            sql_only = " AND session IN (%s)" % ",".join("?" * len(only))
+            args_only = tuple(sorted(only))
+        else:
+            sql_only, args_only = "", ()
+        # Sessions only: an operator's conversation has its own view
+        # (claunch-iw5i8.12.1).
+        skip = OPERATOR_PREFIX + "%"
+        with self._connect() as db:
+            for r in db.execute(
+                "SELECT session, SUM(status = 'open') AS open FROM threads WHERE session NOT LIKE ?"
+                + sql_only + " GROUP BY session", (skip, *args_only),
+            ):
+                row(r["session"])["open"] = int(r["open"] or 0)
+            for r in db.execute(
+                "SELECT session, MAX(seq) AS seq FROM messages WHERE author = 'agent' AND session NOT LIKE ?"
+                + sql_only + " GROUP BY session", (skip, *args_only),
+            ):
+                row(r["session"])["agent_seq"] = int(r["seq"] or 0)
+            for r in db.execute(
+                "SELECT m.seq, m.session, m.thread, m.body, m.images, m.files, m.at, m.kind, t.title, t.muted FROM ("
+                " SELECT seq, session, thread, body, images, files, at, kind,"
+                " ROW_NUMBER() OVER (PARTITION BY session ORDER BY seq DESC) AS n"
+                " FROM messages WHERE author = 'agent' AND session NOT LIKE ?" + sql_only + ") AS m"
+                " JOIN threads t ON t.id = m.thread WHERE m.n <= ? ORDER BY m.seq",
+                (skip, *args_only, RAIL_REPLIES),
+            ):
+                row(r["session"])["replies"].append({
+                    "seq": r["seq"], "thread": r["thread"], "title": r["title"],
+                    "excerpt": _reply_excerpt(r["body"], r["images"], r["files"]), "at": r["at"],
+                    "notify": reply_notifies(r["muted"], r["kind"], r["body"]),
+                })
+        return out
+
+    def rail(self, since: "str | None" = None) -> dict:
+        """The dashboard's thread rail: per session with threads, how many are
+        open, the seq of the last agent message (the page lights its button
+        when that passes what this browser has seen), and the last
+        RAIL_REPLIES agent messages, oldest first.
 
         ``replies`` (seq, thread, title, excerpt, at) is what the dashboard
         turns into a notice card and a row of its notification history for
@@ -2213,40 +2365,34 @@ class ThreadStore:
         ``@user`` (user decision D1). The row stays in ``replies`` either way:
         the rail pill and the observer card read it as an unread mark, and
         muting changes the cards only. The decision is the server's so every
-        reader of the rail agrees on it."""
-        out: dict[str, dict] = {}
+        reader of the rail agrees on it.
 
-        def row(session: str) -> dict:
-            return out.setdefault(session, {"open": 0, "agent_seq": 0, "replies": []})
+        ``since`` (claunch-ke84b) is the ``stamp`` of an answer the caller
+        already holds:
 
-        # Sessions only: an operator's conversation has its own view
-        # (claunch-iw5i8.12.1).
-        skip = OPERATOR_PREFIX + "%"
-        with self._connect() as db:
-            for r in db.execute(
-                "SELECT session, SUM(status = 'open') AS open FROM threads WHERE session NOT LIKE ? GROUP BY session",
-                (skip,),
-            ):
-                row(r["session"])["open"] = int(r["open"] or 0)
-            for r in db.execute(
-                "SELECT session, MAX(seq) AS seq FROM messages WHERE author = 'agent' AND session NOT LIKE ?"
-                " GROUP BY session", (skip,),
-            ):
-                row(r["session"])["agent_seq"] = int(r["seq"] or 0)
-            for r in db.execute(
-                "SELECT m.seq, m.session, m.thread, m.body, m.images, m.files, m.at, m.kind, t.title, t.muted FROM ("
-                " SELECT seq, session, thread, body, images, files, at, kind,"
-                " ROW_NUMBER() OVER (PARTITION BY session ORDER BY seq DESC) AS n"
-                " FROM messages WHERE author = 'agent' AND session NOT LIKE ?) AS m"
-                " JOIN threads t ON t.id = m.thread WHERE m.n <= ? ORDER BY m.seq",
-                (skip, RAIL_REPLIES),
-            ):
-                row(r["session"])["replies"].append({
-                    "seq": r["seq"], "thread": r["thread"], "title": r["title"],
-                    "excerpt": _reply_excerpt(r["body"], r["images"], r["files"]), "at": r["at"],
-                    "notify": reply_notifies(r["muted"], r["kind"], r["body"]),
-                })
-        return out
+        * the same watermark back -> ``{"unchanged": True, "stamp"}``: no
+          rows at all;
+        * an older one -> ``{"sessions", "stamp", "partial": True,
+          "removed"}``, ``sessions`` holding only the sessions whose rows
+          moved since then, each row whole (so applying it is idempotent).
+          ``removed`` names sessions the caller must drop; it is always empty
+          today -- a deleted thread makes the answer whole instead, because a
+          vanished row leaves no trace to name it by;
+        * unreadable, or one only a whole answer can follow -> the whole
+          answer with ``"partial": False``.
+
+        The watermark is read *before* the rows, deliberately: a write that
+        lands between the two is then outside the stamp the caller keeps, so
+        the next poll sends that row again. Read after, the write would be
+        missing from the rows and inside the caller's next window."""
+        mark = self.rail_mark()
+        token = _rail_token(mark)
+        old = _rail_mark_of(since) if since else None
+        if old == mark:
+            return {"unchanged": True, "stamp": token}
+        only = self._rail_changed_since(old, mark) if old is not None else None
+        return {"sessions": self._rail_rows(only), "stamp": token,
+                "partial": only is not None, "removed": []}
 
     # -- the daemon's copy (a quick-fork, claunch-yydhs) -------------------
 

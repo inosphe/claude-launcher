@@ -36,6 +36,7 @@ T16 the user withdraws an unanswered ask -- cancel or rediscuss -- instead of
 
 import itertools
 import re
+import sqlite3
 import time
 
 import pytest
@@ -112,7 +113,7 @@ def test_t5_list_and_rail(st):
     assert listed["open"] == 1 and listed["agent_seq"] == 0
     assert [t["id"] for t in st.list("s1", closed=False)["threads"]] == [b]
     reply = st.post("s1", b, "agent answer")["message"]
-    rail = st.rail()
+    rail = st.rail()["sessions"]
     assert rail["s1"]["open"] == 1 and rail["s1"]["agent_seq"] == reply["seq"]   # a stays closed
     assert rail["s2"] == {"open": 1, "agent_seq": 0, "replies": []}
     assert st.list("s1")["agent_seq"] == reply["seq"]
@@ -127,22 +128,22 @@ def test_t5b_rail_replies(st):
     st.post(S.USER, a, "user words are not replies")
     first = st.post("s1", a, "\n  first line of the answer  \nsecond line")["message"]
     second = st.post("s1", b, "x" * 400)["message"]
-    replies = st.rail()["s1"]["replies"]
+    replies = st.rail()["sessions"]["s1"]["replies"]
     assert [r["seq"] for r in replies] == [first["seq"], second["seq"]]
     assert replies[0] == {"seq": first["seq"], "thread": a, "title": "deploy plan",
                           "excerpt": "first line of the answer", "at": first["at"], "notify": True}
     assert replies[1]["thread"] == b and replies[1]["title"] == "flaky test"
     assert len(replies[1]["excerpt"]) == S.RAIL_EXCERPT and replies[1]["excerpt"].endswith("\u2026")
-    assert st.rail()["s2"]["replies"] == []
+    assert st.rail()["sessions"]["s2"]["replies"] == []
     # Only the newest RAIL_REPLIES per session are kept, and a rename shows.
     seqs = [st.post("s1", a, f"r{i}")["message"]["seq"] for i in range(S.RAIL_REPLIES + 2)]
     st.rename(S.USER, a, "deploy plan v2")
-    replies = st.rail()["s1"]["replies"]
+    replies = st.rail()["sessions"]["s1"]["replies"]
     assert [r["seq"] for r in replies] == seqs[-S.RAIL_REPLIES:]
     assert {r["title"] for r in replies} == {"deploy plan v2"}
     # An agent opening a thread with a first message is a reply too.
     opened = st.open("s2", "s2", "agent topic", "I opened this")["message"]
-    assert [r["seq"] for r in st.rail()["s2"]["replies"]] == [opened["seq"]]
+    assert [r["seq"] for r in st.rail()["sessions"]["s2"]["replies"]] == [opened["seq"]]
 
 
 def test_t6_bad_input(st):
@@ -361,7 +362,7 @@ def test_t9_an_images_only_reply_has_a_notice_line(st):
     st.post("s1", tid, "", images=[IMG, IMG])
     st.post("s1", tid, "with words", images=[IMG])
     st.post("s1", tid, "words only")
-    assert [r["excerpt"] for r in st.rail()["s1"]["replies"]] == [
+    assert [r["excerpt"] for r in st.rail()["sessions"]["s1"]["replies"]] == [
         "\U0001f5bc \uc774\ubbf8\uc9c0 2\uc7a5", "with words \U0001f5bc1", "words only"]
 
 
@@ -1493,12 +1494,12 @@ def test_rail_marks_a_muted_threads_replies_no_notice_except_asks_and_user_menti
     c = st.post("s1", quiet, "decide please", kind="ask")["message"]["seq"]
     d = st.post("s1", quiet, "@user take a look")["message"]["seq"]
     e = st.post("s1", quiet, "mail user@example.com")["message"]["seq"]
-    got = {r["seq"]: r["notify"] for r in st.rail()["s1"]["replies"]}
+    got = {r["seq"]: r["notify"] for r in st.rail()["sessions"]["s1"]["replies"]}
     assert got == {a: True, b: False, c: True, d: True, e: False}
     # Unmuted, the next reply puts up a card again.
     st.set_muted(S.USER, quiet, False)
     f = st.post("s1", quiet, "after unmute")["message"]["seq"]
-    assert {r["seq"]: r["notify"] for r in st.rail()["s1"]["replies"]}[f] is True
+    assert {r["seq"]: r["notify"] for r in st.rail()["sessions"]["s1"]["replies"]}[f] is True
 
 
 def test_reply_notifies_rule():
@@ -1669,3 +1670,121 @@ def test_guest_brief_normalise_and_render():
     assert "reviewer and advisor only" in B.render("", "s1") and "s1 does the work" in B.render("", "s1")
     assert B.render("Help {owner}.", "s9") == "Help s9."
     assert B.label("", "") == "리뷰·조언" and B.label("", "x") == "직접 입력"
+
+
+# -- the rail's since answer (claunch-ke84b) ----------------------------------
+
+def _rail_age(st, session, at="2020-01-01T00:00:00+00:00"):
+    """Move a session's threads out of the current second.
+
+    The window is ``updated_at >=`` on purpose (a row written in the second
+    the stamp was read must not be missed), so rows opened in that same second
+    are re-sent too. A test that wants "only this session moved" ages the
+    others first."""
+    with sqlite3.connect(str(st.path)) as raw:
+        raw.execute("UPDATE threads SET updated_at = ? WHERE session = ?", (at, session))
+
+
+def test_the_rail_answer_carries_a_stamp_and_unchanged_costs_nothing(st):
+    """The dashboard sends the stamp back and gets `unchanged` -- no rows --
+    when nothing moved. Without `since` it gets every row, as it always did."""
+    a = st.open(S.USER, "s1", "a", "hello")["thread"]["id"]
+    st.open(S.USER, "s2", "b")
+    _rail_age(st, "s2")
+    first = st.rail()
+    assert set(first["sessions"]) == {"s1", "s2"}
+    assert first["partial"] is False and first["removed"] == []
+    assert isinstance(first["stamp"], str) and first["stamp"]
+
+    again = st.rail(since=first["stamp"])
+    assert again == {"unchanged": True, "stamp": first["stamp"]}
+
+    # A reply in s1 moves the stamp and names the session it moved in.
+    sent = st.post("s1", a, "an answer")["message"]
+    part = st.rail(since=first["stamp"])
+    assert part["partial"] is True and part["removed"] == []
+    assert set(part["sessions"]) == {"s1"}
+    assert part["sessions"]["s1"]["agent_seq"] == sent["seq"]
+    assert part["stamp"] != first["stamp"]
+    # Re-sending a whole row makes applying it idempotent: the incremental
+    # row is byte for byte the row a whole answer carries.
+    whole = st.rail()["sessions"]["s1"]
+    assert part["sessions"]["s1"] == whole
+
+
+def test_the_rail_since_catches_the_same_second_a_stamp_was_read_in(st):
+    """`updated_at` is stamped to the second, so a row written in the second
+    the caller's stamp was read does not sort past it. The window is `>=`:
+    sending that row once more costs nothing, missing it costs a poll."""
+    tid = st.open(S.USER, "s1", "a", "hello")["thread"]["id"]
+    mark = st.rail_mark()
+    # The newest row's own stamp is exactly the watermark's `at`; a `>` window
+    # would find nothing even though this session is the one that moved.
+    assert mark["at"]
+    assert st._rail_changed_since(mark, mark) == {"s1"}
+    st.set_status(S.USER, tid, "closed")
+    assert "s1" in st.rail(since=S._rail_token(mark))["sessions"]
+
+
+def test_the_rail_since_new_thread_is_incremental_not_whole(st):
+    """Opening a thread grows COUNT(threads). Only a shrink is a deletion --
+    reading growth as one would make every new thread cost a whole answer."""
+    st.open(S.USER, "s1", "a", "hello")
+    first = st.rail()
+    # Behind the stamp, so the window names the new thread and not this one.
+    _rail_age(st, "s1", at="2020-01-01T00:00:00+00:00")
+    st.open(S.USER, "s2", "b")
+    part = st.rail(since=first["stamp"])
+    assert part["partial"] is True
+    assert set(part["sessions"]) == {"s2"}
+    assert part["sessions"]["s2"]["open"] == 1
+
+
+def test_the_rail_since_a_deletion_asks_for_the_whole_answer(st):
+    """A deleted thread leaves no tombstone, so the caller cannot be told to
+    drop one row: the answer goes whole and replaces its copy."""
+    a = st.open(S.USER, "s1", "a", "hello")["thread"]["id"]
+    st.open(S.USER, "s1", "b")
+    st.open(S.USER, "s2", "c")
+    first = st.rail()
+    st.delete_thread(a)
+    whole = st.rail(since=first["stamp"])
+    assert whole["partial"] is False and set(whole["sessions"]) == {"s1", "s2"}
+    assert whole["sessions"]["s1"]["open"] == 1
+
+
+def test_the_rail_since_a_muting_asks_for_the_whole_answer(st):
+    """Muting moves no `updated_at` ("muting is not activity") but it decides
+    every reply's ``notify``, so no watermark names the rows it touched."""
+    tid = st.open(S.USER, "s1", "a", "hello")["thread"]["id"]
+    st.post("s1", tid, "an answer")
+    first = st.rail()
+    st.set_muted(S.USER, tid, True)
+    whole = st.rail(since=first["stamp"])
+    assert whole["partial"] is False
+    assert whole["sessions"]["s1"]["replies"][0]["notify"] is False
+
+
+def test_the_rail_since_a_foreign_token_asks_for_the_whole_answer(st):
+    """A token this store cannot place (garbage, another daemon's store, a
+    rebuilt database) is not evidence that nothing changed."""
+    st.open(S.USER, "s1", "a", "hello")
+    ahead = S._rail_token({"seq": 999999999, "at": "2999-01-01T00:00:00+00:00",
+                           "threads": 1, "open": 1, "titles": 1, "muted": 0})
+    for token in ("garbage", "not-a-mark", ahead, None):
+        res = st.rail(since=token)
+        assert res["partial"] is False and "unchanged" not in res
+        assert set(res["sessions"]) == {"s1"}
+
+
+def test_the_rail_since_an_operator_conversation_is_out_of_the_window(st):
+    """Operator conversations are not a session's rail row (claunch-iw5i8.12.1):
+    not in a whole answer, and not in the watermark either -- a message there
+    is not news for any dashboard."""
+    st.open(S.USER, "s1", "a", "hello")
+    first = st.rail()
+    op = "operator:" + str(S.USER)
+    tid = st.open(S.USER, op, "op topic", "hello")["thread"]["id"]
+    st.post(op, tid, "an operator answer")
+    assert st.rail(since=first["stamp"]) == {"unchanged": True, "stamp": first["stamp"]}
+    assert set(st.rail()["sessions"]) == {"s1"}

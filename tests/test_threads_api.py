@@ -3252,3 +3252,50 @@ def test_a_refused_mark_read_costs_a_hop_and_reads_nothing(tmp_path):
         assert list(threads_api.HOPS) == ["read"]
         assert (await req("GET", f"/api/threads/{tid}"))["thread"]["user_read"] == 0
     run(tmp_path, scenario)
+
+
+# -- the rail's since answer (claunch-ke84b) ---------------------------------
+
+def test_the_rail_since_answers_only_the_sessions_that_moved(tmp_path):
+    """The dashboard sends its stamp back as `since`; a poll that finds
+    nothing changed costs `unchanged` with no rows at all, and a poll after a
+    write costs that session's whole row -- never the 1.4 MB rail."""
+    @_run_shared(tmp_path)
+    async def scenario(req, mgr, store, shared):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Rail"}))["thread"]["id"]
+        await req("POST", "/api/threads", {"session": "s2", "title": "Other"})
+        # The window is `updated_at >=` so a same-second write is never missed;
+        # aging s2 keeps "only the changed session" a fact of the test rather
+        # than a race with the clock.
+        with sqlite3.connect(str(store.path)) as raw:
+            raw.execute("UPDATE threads SET updated_at = '2020-01-01T00:00:00+00:00'"
+                        " WHERE session = 's2'")
+        first = await req("GET", "/api/threads/rail")
+        assert first["partial"] is False and isinstance(first["stamp"], str)
+        assert set(first["sessions"]) == {"s1", "s2"}
+
+        quiet = await req("GET", f"/api/threads/rail?since={first['stamp']}")
+        assert quiet["unchanged"] is True and "sessions" not in quiet
+        # The nudge map rides every answer: its clock can move it without
+        # moving the watermark the rows are keyed on.
+        assert quiet["nudges_error"] is False and isinstance(quiet["nudges"], dict)
+
+        await req("POST", f"/api/threads/{tid}/messages", {"session": "s1", "text": "an answer"})
+        part = await req("GET", f"/api/threads/rail?since={first['stamp']}")
+        assert part["partial"] is True and set(part["sessions"]) == {"s1"}
+        assert part["stamp"] != first["stamp"]
+
+        # A whole answer is unchanged by the incremental one, and the two
+        # live in the cache side by side (the query is part of the key).
+        whole = await req("GET", "/api/threads/rail")
+        assert whole["partial"] is False and set(whole["sessions"]) == {"s1", "s2"}
+        assert whole["sessions"]["s1"] == part["sessions"]["s1"]
+
+
+def test_the_rail_since_a_stale_stamp_gets_the_whole_answer(tmp_path):
+    @_run_shared(tmp_path)
+    async def scenario(req, mgr, store, shared):
+        await req("POST", "/api/threads", {"session": "s1", "title": "Rail"})
+        res = await req("GET", "/api/threads/rail?since=not-a-stamp")
+        assert res["partial"] is False and set(res["sessions"]) == {"s1"}
+        assert isinstance(res["stamp"], str)
