@@ -23,6 +23,8 @@ from pathlib import Path
 
 import pytest
 
+import _run_reaper
+
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="the PTY host is POSIX only")
 
 import claude_launcher  # noqa: E402
@@ -1443,6 +1445,15 @@ def live_daemon(home, tmp_path, monkeypatch):
     pid = _serving_pid()
     if pid:
         os.kill(int(pid), signal.SIGKILL)
+    # A successor the daemon spawned itself (the restart test) is in no
+    # ``procs``, and one still booting has no daemon.json that answers, so
+    # neither step above reaches it; it carries this run's owner mark
+    # (claunch-8o0my). Its argv has no ``--name`` (the instance travels in
+    # the environment; seen in a SIGKILL reproduction). Linux only, like the
+    # mark's reader.
+    _run_reaper.kill(os.environ.get(_run_reaper.MARK_ENV, ""),
+                     keep=lambda argv: "claude_launcher.daemon" in argv
+                     and ("--name" not in argv or INSTANCE in argv))
     _end_host()
 
 

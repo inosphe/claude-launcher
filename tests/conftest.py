@@ -16,6 +16,7 @@ import pytest
 import _bd_template
 import _collect_only_args
 import _no_disk_sync
+import _run_reaper
 from claude_launcher import config, harnesses, provider_presets, pytest_venv, test_tiers, test_window
 from claude_launcher.daemon import bd_serve as beads_serve
 
@@ -190,9 +191,74 @@ _VM_ON_WINDOWS = pytest.mark.skip(
 )
 
 
+#: The pipe to this process's run reaper (tests/_run_reaper.py). Held for
+#: the life of the process: when it closes -- at exit, or because the process
+#: was killed -- the watcher kills whatever still carries this process's owner
+#: mark (claunch-8o0my).
+_run_watcher = None
+
+
+def _start_run_watcher() -> None:
+    """Every pytest process, xdist workers included, gets its own watcher:
+    each has its own owner mark (``PTYHOST_OWNER`` below)."""
+    global _run_watcher
+    if _run_watcher is not None:
+        return
+    try:
+        _run_watcher = _run_reaper.start_watcher(PTYHOST_OWNER)
+    except Exception as exc:                        # noqa: BLE001
+        print(f"claunch-8o0my: run reaper not started: {exc}", file=sys.stderr)
+
+
+#: What xdist workers found at their end, collected by the controller
+#: (``pytest_testnodedown``) and printed with its own at ``pytest_unconfigure``:
+#: a worker's stderr does not reach the terminal.
+_worker_leftovers: list = []
+_LEFTOVERS_KEY = "claunch_8o0my_leftovers"
+
+
+def _end_leftover_processes(config) -> list:
+    """Every process this pytest started that is still running at its end,
+    described, after killing it (claunch-8o0my). A process counts when it
+    carries this process's owner mark, or names a path under the run's base
+    temp in its argv (the one a test that built its child's environment from
+    scratch still leaves). One /proc scan when nothing is left; Linux only;
+    an error here is printed and never fails the run."""
+    try:
+        basetemp = getattr(getattr(config, "_tmp_path_factory", None),
+                           "_basetemp", None)
+        roots = [str(basetemp)] if basetemp is not None else []
+        found = _run_reaper.leftovers(PTYHOST_OWNER, roots)
+        if found:
+            _run_reaper.kill(PTYHOST_OWNER, roots)
+        return found
+    except Exception as exc:                        # noqa: BLE001
+        print(f"claunch-8o0my: leftover-process check failed: {exc}", file=sys.stderr)
+        return []
+
+
+def _print_leftovers(found: list) -> None:
+    if not found:
+        return
+    print("\n".join([
+        "",
+        "=" * 78,
+        f"claunch-8o0my: {len(found)} process(es) started by this test run were "
+        "still running at its end; killed:",
+        *("  " + line for line in found),
+        "=" * 78,
+    ]), file=sys.stderr, flush=True)
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error):
+    _worker_leftovers.extend(getattr(node, "workeroutput", {}).get(_LEFTOVERS_KEY) or [])
+
+
 def pytest_sessionstart(session):
     """Guard every direct pytest entry point, including unwrapped commands."""
     global _test_window_grant, _report_grant_id, _session_started, _result_file
+    _start_run_watcher()
     if os.environ.get("PYTEST_XDIST_WORKER"):
         return
     _session_started = time.monotonic()
@@ -289,6 +355,14 @@ def _finish_bd_boards(config) -> None:
 
 
 def pytest_sessionfinish(session, exitstatus):
+    workeroutput = getattr(session.config, "workeroutput", None)
+    if workeroutput is not None and _run_watcher is not None:
+        # An xdist worker: hand what it left to the controller, which prints.
+        found = _end_leftover_processes(session.config)
+        if found:
+            workeroutput[_LEFTOVERS_KEY] = [
+                f"[{os.environ.get('PYTEST_XDIST_WORKER', 'worker')}] {line}"
+                for line in found]
     if not os.environ.get("PYTEST_XDIST_WORKER"):
         _finish_bd_boards(session.config)
         test_window.apply_verdict(session, _test_window_grant)
@@ -297,6 +371,10 @@ def pytest_sessionfinish(session, exitstatus):
 
 
 def pytest_unconfigure(config):
+    # After sessionfinish, where xdist has already ended its workers (they
+    # carry the controller's mark in their environment).
+    if _run_watcher is not None and getattr(config, "workeroutput", None) is None:
+        _print_leftovers(_worker_leftovers + _end_leftover_processes(config))
     # Sessionfinish is skipped by some early pytest failures. Release is
     # idempotent, so this is the process-exit backstop.
     _release_test_window()
