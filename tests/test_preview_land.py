@@ -16,6 +16,10 @@ D7 --train measures the cumulative prefixes in order, leaves
    conflicting prefix, and owns its base's namespace (claunch-ary2g.1.1)
 D8 merge_ready takes a train prefix as the candidate's preview once the
    prefixes below it have landed, and not when the target moved past it
+D9 --expect-base (the base a merge_ready verdict was judged on): a moved base
+   whose merge now conflicts stops with exit 4 before a worktree is built; a
+   moved base with a clean merge continues on the current base and prints both
+   bases; an unchanged base changes nothing (claunch-az237.32)
 """
 
 from __future__ import annotations
@@ -139,6 +143,76 @@ def counting(tmp_path, body=""):
     log = tmp_path / "runs.log"
     code = f"open({str(log)!r}, 'a').write('x'); " + (body or "pass")
     return log, _shell([Path(sys.executable).as_posix(), "-c", code])
+
+
+def run_expect(repo, scratch, *extra, base="master", measure=PASS):
+    """``preview_land.py`` with ``--expect-base``-style extras (claunch-az237.32)."""
+    return subprocess.run(
+        [sys.executable, str(PREVIEW), "--repo", str(repo), "--base", base,
+         "--scratch", str(scratch), "--measure-cmd", measure, *extra],
+        capture_output=True, text=True)
+
+
+def test_a_moved_base_that_conflicts_stops_before_the_worktree(repo, tmp_path):
+    """The round-5 waste: the gate judged one base, the preview merged another.
+
+    ``merge_ready`` answered ``1`` on ``0a007935a1``; 72s later the preview
+    merged onto a base that had moved and exited 3 -- a worktree and a merge
+    attempt spent to learn what one ``merge-tree`` says in place. With the
+    judged base passed, preview_land stops first, and the caller re-runs the
+    gate, which answers 3 and sends the round to rebase.
+    """
+    judged = git(repo, "rev-parse", "master")
+    commit(repo, "a.txt", "master edit\n", "master edit")
+    done = run_expect(repo, tmp_path / "scratch", "--branch", "a", "--expect-base", judged)
+    assert done.returncode == 4, done.stdout + done.stderr
+    assert "base moved into a conflict" in done.stdout
+    assert judged[:12] in done.stdout
+    assert git(repo, "rev-parse", "master")[:12] in done.stdout
+    assert "no worktree was built" in done.stdout
+    assert len(worktrees(repo)) == 1, "the worktree never existed"
+    assert subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+                           "refs/claunch/preview/a"], capture_output=True).returncode != 0
+
+
+def test_a_moved_base_with_a_clean_merge_continues_and_names_both_bases(repo, tmp_path):
+    judged = git(repo, "rev-parse", "master")
+    commit(repo, "other.txt", "unrelated\n", "an unrelated move")
+    done = run_expect(repo, tmp_path / "scratch", "--branch", "a", "--expect-base", judged)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "base moved" in done.stdout
+    assert judged[:12] in done.stdout
+    current = git(repo, "rev-parse", "master")
+    head = git(repo, "rev-parse", "refs/claunch/preview/a")
+    assert set(git(repo, "log", "-1", "--format=%P", head).split()) == {
+        current, git(repo, "rev-parse", "a")}
+    assert len(worktrees(repo)) == 1
+
+
+def test_an_unchanged_base_is_silent_and_behaves_as_before(repo, tmp_path):
+    done = run_expect(repo, tmp_path / "scratch", "--branch", "a",
+                      "--expect-base", git(repo, "rev-parse", "master"))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "base moved" not in done.stdout
+    git(repo, "rev-parse", "refs/claunch/preview/a")
+
+
+def test_the_worktree_preview_also_stops_before_a_conflicting_move(repo, tmp_path):
+    """The other call site (``--worktree --base``, targeted-test)."""
+    judged = git(repo, "rev-parse", "master")
+    git(repo, "switch", "-q", "-c", "moved", "master")
+    commit(repo, "a.txt", "moved\n", "the target moves")
+    git(repo, "switch", "-q", "master")
+    (repo / "a.txt").write_text("mine\n")  # an uncommitted edit that now collides
+    try:
+        done = run_expect(repo, tmp_path / "scratch", "--worktree",
+                          "--base", "moved", "--expect-base", judged)
+        assert done.returncode == 4, done.stdout + done.stderr
+        assert "base moved into a conflict" in done.stdout
+        assert "no worktree was built" in done.stdout
+        assert len(worktrees(repo)) == 1
+    finally:
+        (repo / "a.txt").unlink()
 
 
 def test_a_bundle_is_measured_once_and_each_candidate_gets_its_own_ref(repo, tmp_path):

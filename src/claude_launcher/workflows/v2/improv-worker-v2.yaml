@@ -3757,6 +3757,9 @@ nodes:
       `preview: true`(targeted-test가 `tools/preview_land.py`로 착지 트리에서 잰다),
       0이면 `preview: false`(표적 명령으로 자기 트리를 잰다)를 보고에 적는다.
       master에 직접 커밋하는 회차(branch-setup의 mode=main)는 `preview: false`다.
+      이 판정에 쓴 대상 tip을 `target_tip`(전체 40자 SHA)으로 함께 보고한다 —
+      targeted-test가 그 값을 preview_land `--expect-base`로 넘겨, 이 판정과
+      프리뷰 시작 사이에 대상이 움직였는지를 잡는다(claunch-az237.32).
     done_when: |
       바꾼 영역을 덮는 신규·확장 테스트가 존재하고, 골라 돌릴 **모듈 목록**이
       정해졌으며, 관련 표면 문장이 있다 — 「관련 표면 N개 중 M개 점검, 나머지는
@@ -3772,7 +3775,7 @@ nodes:
       # (claunch-az237.8.3). 아래 「뒤처진 브랜치」 측정이 정하고, targeted-test가
       # 그 값을 따르며, test-continue-gate의 keep-continue가 이 값이 참일 때만 선다.
       ok: {modules: list, surfaces: str, refs: "str?", tried: list, sweep_requested: "str?",
-           preview: "bool?"}
+           preview: "bool?", target_tip: "str?"}
     effects: [fs.write, board.write]
 
   targeted-test:
@@ -3814,15 +3817,22 @@ nodes:
       ── 뒤처진 브랜치는 착지 트리에서 잰다 (claunch-ary2g.2) ──
       review가 잰 값(`preview: ${result.review.value.preview}`)을 따른다. false면
       표적 명령을 쓰고, true면 대신 이것을 쓴다(대상은 review가 잰 대상):
-        uv run --no-sync python tools/preview_land.py --worktree --base <대상>
+        uv run --no-sync python tools/preview_land.py --expect-base <판정 base> --worktree --base <대상>
+      판정 base는 review가 뒤처짐을 판정한 대상 tip(`${result.review.value.target_tip}`)이다
+      (claunch-az237.32). review가 target_tip을 보고하지 않았으면(옛 정의) 지금 읽은
+      대상 tip을 넣고, 그 실행에는 이동 감지가 서지 않았다는 것을 env에 적는다.
       이 영수증은 착지의 merge-ready가 프리뷰 측정으로 인정한다(프리뷰 ref
       `refs/claunch/preview/<브랜치>`를 남기고, 리더의 `--allow-target-advance`가
       그 ref를 기준으로 쓴다).
       · 출력의 `landing tree: <해시>` 줄이 보고의 tree다. env에 「착지 트리
         측정(대상 <대상> @ <tip>, 뒤처짐 N)」을 적는다.
       · 기존 실패의 기준은 대상 tip이다.
-      · exit 3(충돌)·exit 2(실행 불가)면 표적 명령으로 자기 트리를 재고, 충돌 사실
-        또는 출력의 사유를 env에 적는다.
+      · exit 3(충돌)·exit 4(base 이동으로 충돌)·exit 2(실행 불가)면 표적 명령으로 자기
+        트리를 재고, 충돌 사실 또는 출력의 사유를 env에 적는다. exit 4는 review의 판정
+        이후 대상이 움직였고 그 새 base에서 병합이 충돌한다는 뜻이다 — 워크트리·측정은
+        시작되지 않았고, 출력이 두 base(판정한 base와 지금 base)를 적는다. 여기서
+        리베이스하지 않는다: 착지의 merge-ready가 그 충돌을 exit 3으로 다시 내고
+        rebase 단계가 정렬한다(claunch-az237.32).
       · 측정 뒤 파일을 고쳤으면 다시 잰다. 커밋하지 않을 파일은 측정 전에 치운다.
       · `--test-mode`는 `changed_tests.py`의 `--mode`로 넘어간다. `--only`·
         `--deselect`·`--known-failures` 실행은 프리뷰로 인정되지 않는다 — 그것이
@@ -5000,6 +5010,21 @@ nodes:
       여전히 내 말이고 상위가 심사한다. 그러니 수치를 지어내면 그것은
       게이트를 속이는 것이 아니라 심사를 속이는 것이다.
 
+      ── 판정 base와 이동: `--expect-base` (claunch-az237.32) ──
+      위 게이트 출력에서 `judged-base: <sha>` 줄을 읽는다 — 게이트가 이 판정을
+      내린 대상 커밋이다(이 스텝에 실린 output에 이미 있다). 프리뷰를 만들 때
+      그 sha를 `--expect-base`로 넘긴다. 판정과 프리뷰 사이에 대상이 움직였으면
+      preview_land가 워크트리를 만들기 전에 판정한다:
+        · 이동했고 지금 base에서 병합이 충돌한다 → exit 4, 두 base를 출력하고
+          워크트리·측정을 시작하지 않는다. 프리뷰를 만들지 않고 `retry`로 보고한다
+          — 루프가 merge-ready를 다시 재고, 그 게이트가 exit 3(충돌)을 내면 rebase
+          단계가 정렬한다. 여기서 리베이스하지 않는다.
+        · 이동했지만 병합이 깨끗하다 → 현재 base로 프리뷰를 계속하고 두 base를
+          출력한다. 그 사실을 evidence에 적는다(낡은 판정 base로 잰 것이 아니다).
+        · 이동 없음 → 동작은 지금과 같다.
+      `judged-base` 줄이 없으면(옛 게이트) `--expect-base` 없이 부르고, 이동 감지가
+      서지 않았다는 것을 evidence에 적는다.
+
       ── 측정 범위: `narrow-modules:` ──
       게이트 출력에 `advance check: overlap`과 함께 `narrow-modules: <모듈…>`
       줄이 있으면 겹침의 원인이 테스트 모듈 재작성뿐이고 다시 잴 모듈이 선택
@@ -5007,7 +5032,7 @@ nodes:
       **공백**이고 `preview_land.py --only`는 **쉼표 구분 한 인자**이므로
       바꿔서 넘긴다:
         게이트:  narrow-modules: tests/test_a.py tests/test_b.py
-        호출:    uv run --no-sync python tools/preview_land.py --branch <브랜치> --base <대상> --only tests/test_a.py,tests/test_b.py
+        호출:    uv run --no-sync python tools/preview_land.py --expect-base <판정 base> --branch <브랜치> --base <대상> --only tests/test_a.py,tests/test_b.py
       preview_land는 위 머지·측정·`refs/claunch/preview/<브랜치>` 갱신을 한
       번에 한다(손으로 친 위 다섯 줄을 대신한다).
       `--auto-narrow`는 쓰지 않는다 — 그 판정은 프리뷰 ref의 부모 중 하나가
