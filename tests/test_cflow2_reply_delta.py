@@ -247,8 +247,11 @@ def test_off_through_call_tool_keeps_the_brief_payload(tmp_path, monkeypatch):
     monkeypatch.setattr(cflow2_mcp, "_call", lambda name, args: copy.deepcopy(p))
     monkeypatch.setattr(cflow2_mcp, "_foreign_run", lambda args: True)
     out = cflow2_mcp.call_tool("flow_report", {"node": "t"})
-    # text ids go on every reply, the setting off too (claunch-trh9f.2)
-    assert out == cflow2_mcp.brief(reply_delta.with_text_ids(copy.deepcopy(p)))
+    # text ids go on every reply, the setting off too (claunch-trh9f.2); the
+    # reply's first key is ``next`` either way (claunch-1uvx5.1)
+    assert list(out)[0] == "next" and out["next"]["do"] == "report"
+    assert {k: v for k, v in out.items() if k != "next"} == cflow2_mcp.brief(
+        reply_delta.with_text_ids(copy.deepcopy(p)))
     assert "reply" not in out and calls == []
 
 
