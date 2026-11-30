@@ -744,6 +744,27 @@ class Store:
 
     # -- reads --
 
+    def last_clock_release(self) -> Dict[str, float]:
+        """``{repo: last release}`` -- when each repository last let the clock go.
+
+        The clock picks the repository to measure next, and one train runs at
+        a time across repositories (DESIGN C2). Without this the pick follows
+        the ``repos`` table's insertion order, so a repository that is always
+        busy starves every other one -- measured 2026-11-30: gds6 re-formed a
+        train within seconds of its last, twice, and claunch's seven
+        candidates were never picked (claunch-hfcgw).
+
+        The value is the moment a repository last *released* the clock -- the
+        finish if it has one, else the creation. Ordering by the creation
+        alone would hand the clock back to a repository that just finished a
+        long train, since its creation is the oldest when it lets go.
+        """
+        with self.connect() as db:
+            rows = db.execute(
+                "SELECT repo, MAX(CASE WHEN finished > 0 THEN finished ELSE created END) "
+                "FROM trains GROUP BY repo").fetchall()
+        return {row[0]: float(row[1] or 0) for row in rows}
+
     def status(self, repo: Optional[str] = None) -> Dict[str, Any]:
         with self.connect() as db:
             where, args = ("WHERE repo=?", (repo,)) if repo else ("", ())
