@@ -1081,6 +1081,43 @@ def test_a_message_has_an_id_and_a_reply_names_one(st):
     assert st.by_mid(other, first["id"]) is None
 
 
+def test_by_mids_answers_what_by_mid_answers(st):
+    """claunch-jh22y: the batch read is the same answer as one read per id --
+    the thread is part of the statement, an id of another thread is missing,
+    an id that is not a message id (a ``seq`` written as digits) is missing,
+    and a chunk boundary does not lose or cross anything."""
+    a = st.open("s1", "s1", "A", "a0")["thread"]["id"]
+    b = st.open("s1", "s1", "B", "b0")["thread"]["id"]
+    first = st.read(a)["messages"][0]
+    for i in range(1, 5):
+        st.post("s1", a, f"a{i}")
+    elsewhere = st.read(b)["messages"][0]
+
+    ids = [m["id"] for m in st.read(a)["messages"]]
+    batch = st.by_mids(a, ids)
+    assert set(batch) == set(ids)
+    for mid in ids:
+        assert batch[mid] == st.by_mid(a, mid)
+
+    # the thread is the boundary: another thread's message is not found here
+    assert st.by_mids(a, [elsewhere["id"]]) == {} and st.by_mid(a, elsewhere["id"]) is None
+    # a seq written as digits resolved nothing before and resolves nothing now
+    assert st.by_mids(a, [str(first["seq"]), "999999"]) == {}
+    assert st.by_mid(a, str(first["seq"])) is None
+    # unknown ids are simply absent
+    assert st.by_mids(a, ["m-00000000", None, ""]) == {}
+
+    # more than one chunk's worth of ids: the real ones are found wherever
+    # they fall, including the two sides of a chunk boundary
+    pad = [f"m-{i:08x}" for i in range(4)]
+    ids = [first["id"], *pad, *(m["id"] for m in st.read(a)["messages"][1:])]
+    while len(ids) < S._MID_CHUNK + 3:
+        ids.append(f"m-{len(ids):08x}")
+    found = st.by_mids(a, ids)
+    assert set(found) == {m["id"] for m in st.read(a)["messages"]}
+    assert found[first["id"]]["body"] == first["body"]
+
+
 def test_a_thread_records_the_message_it_was_started_from(st):
     """claunch-vkkmp.1.1.1: ``open(quote=...)`` writes the source message onto
     the thread -- not onto a bubble, so a thread opened with no first message
