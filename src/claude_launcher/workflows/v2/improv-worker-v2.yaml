@@ -4340,7 +4340,11 @@ nodes:
       재고, 종료 코드가 0·1·3·5·6이면 이 작업은 서지 않는다(claunch-1uvx5.5).
       여기 섰다면 셋 중 하나다: 프로브가 그 밖의 코드(2 판정 불가, 124 시간
       초과, 126·127 실행 불가)를 냈다, 작업 위치가 런 디렉터리 밖이다, 기준
-      브랜치가 master가 아니다. 프로브의 마지막 답(있으면):
+      브랜치가 master가 아니다. 프로브(`claunch gate merge-ready`)는
+      claude-launcher 체크아웃에서만 tools/merge_ready.py를 돌리고, 그 밖의
+      저장소에서는 2를 낸다 — 그 저장소에 그 스크립트가 없으면 아래 명령 대신
+      그 저장소의 방식(대상 대비 rebase 필요 여부, 대상 이동 여부)으로 같은
+      코드 체계로 잰다. 프로브의 마지막 답(있으면):
       종료 코드 `${result['merge-ready-probe'].value.exit}`,
       출력 끝 `${result['merge-ready-probe'].value.output}`.
 
@@ -8301,7 +8305,11 @@ procedures:
                   # exit와 출력)이다. 패스가 기한보다 늦게 닿아도 첫 폴의 답을 먼저
                   # 적용한다(runtime, claunch-1uvx5.5). timeout 값에 exit가 없으면
                   # 1이 아니므로 아래 작업이 손으로 잰다.
-                  probe: [uv, run, --no-sync, python, tools/merge_ready.py,
+                  # `claunch gate merge-ready`는 claude-launcher 체크아웃이면 그
+                  # 체크아웃의 tools/merge_ready.py를 같은 인자·종료 코드로 돌리고,
+                  # 그 밖의 저장소에서는 2(판정 불가)를 낸다 — 아래 merge-ready
+                  # 작업이 그 저장소의 방식으로 잰다(cli_gate.CHECKOUT_ONLY).
+                  probe: [claunch, gate, merge-ready,
                           --allow-target-advance, --landed-exit, --fetch-if-remote]
                   poll: 60
                   seconds: 10

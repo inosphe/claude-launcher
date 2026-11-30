@@ -158,3 +158,53 @@ def test_the_landed_wait_probe_uses_claunch_gate():
     text = (layers.package_dir() / "improv-worker-v2.yaml").read_text(encoding="utf-8")
     probes = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("probe:")]
     assert any("claunch gate landed-check --landing" in p for p in probes), probes
+
+
+# --------------------------------------------------------------------------- #
+# merge-ready: checkout-only (claunch-1uvx5.5)
+# --------------------------------------------------------------------------- #
+def test_merge_ready_runs_the_checkouts_script_with_its_flags_and_exit(tmp_path):
+    co = tmp_path / "checkout"
+    (co / "src" / "claude_launcher").mkdir(parents=True)
+    (co / "src" / "claude_launcher" / "__init__.py").write_text("", encoding="utf-8")
+    (co / "tools").mkdir()
+    marker = tmp_path / "ran.txt"
+    (co / "tools" / "merge_ready.py").write_text(
+        "import sys\n"
+        f"open(r'{marker}', 'w').write(' '.join(sys.argv[1:]))\n"
+        "sys.exit(5)\n",
+        encoding="utf-8",
+    )
+    _git(co, "init", "-b", "master")
+    args = ["--allow-target-advance", "--landed-exit", "--fetch-if-remote"]
+    assert cli_gate.run_gate("merge-ready", args, cwd=str(co)) == 5
+    assert marker.read_text(encoding="utf-8") == " ".join(args)
+
+
+def test_merge_ready_in_this_tree_is_this_trees_script():
+    assert cli_gate.GATES["merge-ready"] == "merge_ready"
+    assert cli_gate.script_in_tree("merge_ready", ROOT) == ROOT / "tools" / "merge_ready.py"
+
+
+def test_merge_ready_elsewhere_cannot_tell(plain_repo, capsys):
+    """No packaged copy exists: outside a checkout the answer is 2 with the
+    reason, which the workflow's probe hands to its agent step -- never 0."""
+    assert cli_gate.checkout_script("merge_ready", str(plain_repo)) is None
+    assert cli_gate.run_gate("merge-ready", ["--landed-exit"], cwd=str(plain_repo)) == 2
+    err = capsys.readouterr().err
+    assert "cannot tell" in err and "claude-launcher checkout" in err
+
+
+def test_the_merge_measure_probe_uses_claunch_gate():
+    text = (layers.package_dir() / "improv-worker-v2.yaml").read_text(encoding="utf-8")
+    flat = " ".join(text.split())
+    assert ("probe: [claunch, gate, merge-ready, --allow-target-advance, --landed-exit, "
+            "--fetch-if-remote]") in flat
+
+
+def test_every_gate_is_packaged_or_checkout_only():
+    import importlib.util
+
+    for name, module in cli_gate.GATES.items():
+        packaged = importlib.util.find_spec(f"claude_launcher.gates.{module}") is not None
+        assert packaged != (module in cli_gate.CHECKOUT_ONLY), name
