@@ -175,7 +175,13 @@ TOOLS = [
             "with the declared types (fields marked '?' are optional). The engine "
             "routes the outcome: a non-ok outcome stops the enclosing sequence "
             "and goes to the try/catch that names it. 'text' is your prose "
-            "summary for the journal. Returns the new flow_status payload."
+            "summary for the journal. Returns the new flow_status payload. "
+            "Results you already hold for the nodes that come next go in the same "
+            "call: 'select' picks the choice this report opens, 'steps' adds more "
+            "reports/picks in order. Each is checked and journaled as its own call; "
+            "the batch stops at the first refused step and after any step that "
+            "opens a verify, ask, wait or a person's choice. 'batch' in the reply "
+            "says how many applied and where it stopped."
         ),
         "inputSchema": {
             "type": "object",
@@ -184,6 +190,13 @@ TOOLS = [
                 "outcome": {"type": "string", "description": "declared outcome (default ok)"},
                 "value": {"type": "object", "description": "the outcome's fields"},
                 "text": {"type": "string", "description": "markdown summary of what happened"},
+                "select": {"type": "object", "description": "{node, option, reason, value?}: "
+                           "pick in the choice this report opens (as flow_select)"},
+                "steps": {"type": "array", "items": {"type": "object"},
+                          "description": "more steps after this report, in order: "
+                          "{node, outcome?, value?, text?, select?} reports a task, "
+                          "{node, option, reason, value?} picks a choice; 'node' is "
+                          "the label or node id (later instance ids are not known yet)"},
                 "scope": _SCOPE, "cwd": _CWD, "side": _SIDE,
             },
         },
@@ -1308,6 +1321,9 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
         return _other_engine(runtime.status(cwd=cwd, scope=scope), cwd, scope)
     if name == "flow_report":
         cwd, scope = _where(args)
+        steps = _report_batch(args)
+        if steps is not None:
+            return runtime.report_steps(steps, cwd=cwd, scope=scope)
         return runtime.report(
             str(args.get("node") or "").strip() or None,
             str(args.get("outcome") or ir.OUTCOME_OK), args.get("value"),
@@ -1497,6 +1513,22 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
         cwd, scope = _where(args)
         return runtime.rule(str(args.get("name") or ""), cwd=cwd, scope=scope)
     raise runtime.FlowError(f"unknown tool {name!r}")
+
+
+def _report_batch(args: dict) -> Optional[list]:
+    """The steps a flow_report call carries (claunch-1uvx5.3), or ``None``
+    for the single report every call made before: the call's own report
+    (``node``/``outcome``/``value``/``text``, with its ``select``) first,
+    then ``steps`` in order, flattened by :func:`runtime.batch_steps`."""
+    sel, extra = args.get("select"), args.get("steps")
+    if sel is None and (extra is None or extra == []):
+        return None
+    if extra is not None and not isinstance(extra, list):
+        raise runtime.FlowError("'steps' must be a list of steps")
+    head = {k: args[k] for k in ("node", "outcome", "value", "text", "select")
+            if args.get(k) is not None}
+    lead = [head] if (head or not extra) else []
+    return runtime.batch_steps(lead + list(extra or []))
 
 
 def _nudge(args: dict, session: str) -> Dict[str, Any]:

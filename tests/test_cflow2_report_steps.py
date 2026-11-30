@@ -1,0 +1,307 @@
+"""flow_report with several steps (claunch-1uvx5.3): results already in hand
+for consecutive nodes applied in one call, each through the same checks and
+journal path as its own call, stopping at the first refusal and at every
+place separate calls would have had to wait."""
+
+from __future__ import annotations
+
+import json
+import textwrap
+
+import pytest
+
+from claude_launcher import mcp_server
+from claude_launcher.cflow2 import frontend, runtime
+from claude_launcher.cflow2 import mcp as cflow2_mcp
+
+T0 = 1_000_000.0
+
+CHAIN = """
+nodes:
+  a: {prompt: A, returns: {ok: {n: int}}}
+  b: {prompt: B}
+  c: {prompt: C}
+body:
+  seq:
+    - a
+    - id: pick1
+      choose:
+        options:
+          go: {then: b}
+          stop: {then: end}
+    - id: pick2
+      choose:
+        require_reason: true
+        options:
+          on: {then: c}
+          off: {then: end}
+"""
+
+
+@pytest.fixture(autouse=True)
+def _no_session(monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    monkeypatch.delenv("CLAUNCH_SCRATCH", raising=False)
+
+
+def _start(path, src, scope="t"):
+    path.mkdir(parents=True, exist_ok=True)
+    chart = frontend.compile_text("cflow: 2\nname: t\n" + textwrap.dedent(src))
+    runtime.start(chart, cwd=str(path), scope=scope, caps={}, now=T0)
+    return {"cwd": str(path), "scope": scope, "now": T0}
+
+
+def _journal(kw):
+    return runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+
+
+def _shape(entries):
+    """A journal without what differs between two runs of the same steps:
+    the run's id, and clock fields (the steps run at the same ``now``)."""
+    drop = {"run", "run_id", "ts", "at", "time", "seq", "id"}
+    return [{k: v for k, v in e.items() if k not in drop} for e in entries]
+
+
+def _labels(st, key="tasks"):
+    return [x["label"] for x in st.get(key) or []]
+
+
+STEPS = [
+    {"node": "a", "value": {"n": 1}, "text": "did a",
+     "select": {"node": "pick1", "option": "go", "reason": "a passed"}},
+    {"node": "b", "text": "did b"},
+    {"node": "pick2", "option": "on", "reason": "b passed"},
+]
+
+
+def test_steps_apply_in_order_with_the_journal_of_separate_calls(tmp_path):
+    one = _start(tmp_path / "one", CHAIN)
+    runtime.report("a", "ok", {"n": 1}, "did a", **one)
+    runtime.select("pick1", "go", "a passed", **one)
+    runtime.report("b", "ok", None, "did b", **one)
+    sep = runtime.select("pick2", "on", "b passed", **one)
+
+    two = _start(tmp_path / "two", CHAIN)
+    out = runtime.report_steps(runtime.batch_steps(STEPS), **two)
+
+    assert out["batch"] == {"applied": 4, "of": 4, "steps": [
+        {"step": 1, "node": "a", "outcome": "ok"},
+        {"step": 2, "node": "pick1", "option": "go"},
+        {"step": 3, "node": "b", "outcome": "ok"},
+        {"step": 4, "node": "pick2", "option": "on"}]}
+    assert _labels(out) == _labels(sep) == ["c"]
+    assert _shape(_journal(two)) == _shape(_journal(one))
+    assert [e["event"] for e in _journal(two)].count("reported") == 2
+
+
+def test_a_refused_later_step_stops_the_batch_and_keeps_what_applied(tmp_path):
+    kw = _start(tmp_path, CHAIN)
+    steps = runtime.batch_steps([
+        {"node": "a", "value": {"n": 1}, "select": {"node": "pick1", "option": "go"}},
+        {"node": "c", "text": "c is not open"},
+        {"node": "pick2", "option": "on", "reason": "never reached"},
+    ])
+    out = runtime.report_steps(steps, **kw)
+    batch = out["batch"]
+    assert batch["applied"] == 2 and batch["of"] == 4
+    assert batch["stopped"]["step"] == 3 and batch["stopped"]["node"] == "c"
+    assert "no active task 'c'" in batch["stopped"]["refused"]
+    assert _labels(out) == ["b"]
+    events = [e["event"] for e in _journal(kw)]
+    assert events.count("reported") == 1 and "selected" not in events[-1:]
+
+
+def test_a_refused_first_step_applies_nothing(tmp_path):
+    kw = _start(tmp_path, CHAIN)
+    before = _journal(kw)
+    steps = runtime.batch_steps([
+        {"node": "a", "value": {"n": "x"}},
+        {"node": "pick1", "option": "go", "reason": "r"},
+    ])
+    with pytest.raises(runtime.FlowError, match="step 1 of 2 refused, nothing applied"):
+        runtime.report_steps(steps, **kw)
+    assert _journal(kw) == before
+
+
+def test_a_refused_option_stops_at_that_pick(tmp_path):
+    kw = _start(tmp_path, CHAIN)
+    steps = runtime.batch_steps([
+        {"node": "a", "value": {"n": 1}, "select": {"node": "pick1", "option": "go"}},
+        {"node": "b"},
+        {"node": "pick2", "option": "on"},  # require_reason, none given
+        {"node": "c"},
+    ])
+    out = runtime.report_steps(steps, **kw)
+    assert out["batch"]["applied"] == 3
+    assert "requires a reason" in out["batch"]["stopped"]["refused"]
+    assert [c["label"] for c in out["choices"]] == ["pick2"]
+
+
+@pytest.mark.parametrize("src, why", [
+    ("""
+     nodes:
+       a: {prompt: A}
+       b: {prompt: B}
+     body:
+       seq:
+         - a
+         - id: gate
+           choose:
+             chooser: user
+             options:
+               go: {then: b}
+               stop: {then: end}
+     """, "a person's choice"),
+    ("""
+     nodes:
+       a: {prompt: A}
+       b: {prompt: B, ask: {prompt: "ok?", otherwise: human}}
+     body: [a, b]
+     """, "an ask"),
+    ("""
+     nodes:
+       a: {prompt: A}
+       b: {prompt: B}
+     body:
+       seq:
+         - a
+         - wait: {seconds: 30}
+         - b
+     """, "a wait"),
+])
+def test_a_batch_stops_where_the_run_waits(tmp_path, src, why):
+    """A gate, an ask or a wait opened by a step ends the batch there: the
+    step after it is not tried, even when it would be refused anyway."""
+    kw = _start(tmp_path, src)
+    nxt = {"node": "gate", "option": "go", "reason": "r"} if "chooser" in src \
+        else {"node": "b", "text": "b"}
+    out = runtime.report_steps(runtime.batch_steps([{"node": "a"}, nxt]), **kw)
+    assert out["batch"]["applied"] == 1
+    assert why in out["batch"]["stopped"]["why"]
+    assert out["batch"]["stopped"]["step"] == 2
+    events = [e["event"] for e in _journal(kw)]
+    assert events.count("reported") == 1 and "selected" not in events
+
+
+def test_a_batch_stops_at_a_verify(tmp_path):
+    kw = _start(tmp_path, """
+        nodes:
+          a: {prompt: A, verify: check}
+          b: {prompt: B}
+        body: [a, b]
+    """)
+    steps = runtime.batch_steps([{"node": "a"}, {"node": "b"}])
+    out = runtime.report_steps(steps, verify_runner=lambda *a: (0, "fine"), **kw)
+    assert out["batch"]["applied"] == 1 and "verifying" in out["batch"]["stopped"]["why"]
+    runtime.verify_join(30)
+    st = runtime.status(**kw)
+    assert _labels(st) == ["b"]
+    assert not [e for e in _journal(kw) if e["event"] == "reported" and e["node"] == "b"]
+
+
+def test_pre_existing_waits_do_not_stop_a_batch(tmp_path):
+    """Only what a step opens stops the batch: a wait standing on a parallel
+    branch before the call was there for the separate calls too."""
+    kw = _start(tmp_path, """
+        nodes:
+          a: {prompt: A}
+          b: {prompt: B}
+        body:
+          par:
+            settle: all
+            branches:
+              w: {wait: {seconds: 999}}
+              x: {seq: [a, b]}
+    """)
+    assert runtime.status(**kw)["waits"]
+    out = runtime.report_steps(runtime.batch_steps([{"node": "a"}, {"node": "b"}]), **kw)
+    assert out["batch"]["applied"] == 2 and "stopped" not in out["batch"]
+
+
+def test_malformed_steps_are_refused_whole(tmp_path):
+    with pytest.raises(runtime.FlowError, match="step 2 needs 'node'"):
+        runtime.batch_steps([{"node": "a"}, {"text": "no node"}])
+    with pytest.raises(runtime.FlowError, match="takes only"):
+        runtime.batch_steps([{"node": "a", "reason": "a report has no reason"}])
+    with pytest.raises(runtime.FlowError, match="'select' must be an object"):
+        runtime.batch_steps([{"node": "a", "select": "go"}])
+    with pytest.raises(runtime.FlowError, match="non-empty"):
+        runtime.batch_steps([])
+
+
+# -- the MCP tool ----------------------------------------------------------------
+
+DEF = """\
+cflow: 2
+name: demo2
+description: demo
+nodes:
+  first: {prompt: first, returns: {ok: {n: int}}}
+  second: {prompt: second}
+body:
+  seq:
+    - first
+    - id: go-or-stop
+      choose:
+        options:
+          go: {then: second}
+          stop: {then: end}
+"""
+
+
+@pytest.fixture
+def project(tmp_path, monkeypatch):
+    d = tmp_path / "proj"
+    (d / ".claunch" / "workflows" / "v2").mkdir(parents=True)
+    (d / ".claunch" / "workflows" / "v2" / "demo2.yaml").write_text(DEF, encoding="utf-8")
+    monkeypatch.chdir(d)
+    return d
+
+
+def _call(name, args):
+    resp = mcp_server.SERVER.handle({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": name, "arguments": args},
+    })
+    result = resp["result"]
+    text = result["content"][0]["text"]
+    if result["isError"]:
+        return None, text
+    return json.loads(text), None
+
+
+def test_schema_offers_select_and_steps():
+    tool = next(t for t in cflow2_mcp.TOOLS if t["name"] == "flow_report")
+    props = tool["inputSchema"]["properties"]
+    assert props["steps"]["type"] == "array" and props["select"]["type"] == "object"
+    assert "required" not in tool["inputSchema"]
+
+
+def test_report_with_select_in_one_call(project):
+    _call("flow_start", {"workflow": "demo2"})
+    st, err = _call("flow_report", {"node": "first", "value": {"n": 1}, "text": "t",
+                                    "select": {"node": "go-or-stop", "option": "go",
+                                               "reason": "first passed"}})
+    assert err is None, err
+    assert st["batch"]["applied"] == 2 and "stopped" not in st["batch"]
+    assert _labels(st) == ["second"]
+    st, err = _call("flow_report", {"steps": [{"node": "second", "text": "done"}]})
+    assert err is None and st["status"] == "done"
+
+
+def test_report_steps_stop_is_in_the_reply(project):
+    _call("flow_start", {"workflow": "demo2"})
+    st, err = _call("flow_report", {"node": "first", "value": {"n": 1},
+                                    "steps": [{"node": "nope", "option": "go"}]})
+    assert err is None, err
+    assert st["batch"]["applied"] == 1
+    assert "no active choice 'nope'" in st["batch"]["stopped"]["refused"]
+    assert st["choices"][0]["options"][0]["name"] == "go"
+
+
+def test_the_single_report_shape_is_unchanged(project):
+    _call("flow_start", {"workflow": "demo2"})
+    st, err = _call("flow_report", {"node": "first", "value": {"n": 1}})
+    assert err is None and "batch" not in st
+    _, err = _call("flow_report", {"node": "first", "value": {"n": 1}})
+    assert err and "no active task" in err and "step 1" not in err

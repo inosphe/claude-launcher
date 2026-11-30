@@ -528,10 +528,23 @@ unchanged; these are the parts that differ.
    is not there, call `flow_status {recall: [<text_id>]}` — it answers the
    current full text, or `stale_id` with the ids open now. Do not work
    from a prompt you do not have.
+9. **Results you already hold go in one call.** When the work for the
+   next nodes is already done (a report whose choice you can already
+   answer from what you read, a chain of agent choices, tasks whose
+   results you already have), give them to one `flow_report`: `select
+   {node, option, reason}` picks the choice the report opens, and `steps`
+   adds more in order (`{node, outcome, value, text, select}` or `{node,
+   option, reason}`; name later nodes by label). Each step is checked and
+   journaled as its own call; the batch stops at the first refused step and
+   after a verify, ask, wait or person's choice opens, and `batch` in the
+   reply says how many applied and why it stopped. Do not batch a step
+   whose task you have not done yet, or a pick that needs the reply first.
 
 ## Rules
 
-- One step at a time. Do not skip ahead, merge steps, or invent steps.
+- One step at a time. Do not skip ahead, merge steps, or invent steps
+  (a v2 batch of results you already hold, item 9 above, is still one
+  step per node).
 - Workflows may loop (a `visit` counter > 1 means you are on another pass).
   Gates and selects apply on EVERY visit — a previous approval does not
   carry over.
