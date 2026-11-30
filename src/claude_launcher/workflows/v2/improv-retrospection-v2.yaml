@@ -1,0 +1,254 @@
+cflow: 2
+name: improv-retrospection-v2
+description: >
+  누적된 세션 회고 기록(Retrospection)과 런 저널을 한 기간(기본 7일)씩 모아
+  노드별 방문·시간·재작업·거절·대기, 신호 빈도, 세션 여럿에서 반복된 finding을
+  표로 만들고(엔진이 `claunch retrospection collect`로 수집), 그 표에서 정의
+  변경 제안을 수치와 함께 쓴다. 리더(없으면 사람)가 승인한 제안만 label
+  self-improve 이슈로 등록하고 보고서 한 장을 남긴다. 주 1회 또는 필요할 때
+  리더나 사람이 시작한다.
+
+# ── 이 정의의 자리 (claunch-1uvx5.8) ─────────────────────────────────────
+# 사용자 결정 D-3b: 세션 회고의 (B) — 이 세션이 따른 정의의 리뷰와 개선 제안 —
+# 를 세션마다 하지 않고 이 워크플로가 누적 기록으로 한다. 세션 회고(improv-
+# worker-v2 retrospective)는 신호가 있을 때만 신호별 finding을 남기고, 신호가
+# 없으면 한 줄 기록만 남긴다(D-3a, claunch-1uvx5.7).
+#
+# 2026-11-30의 기록 검토(claunch-1uvx5.8 코멘트): Retrospection 기록 843건 중
+# 제안이 정본 파일:줄과 노드를 적은 것이 다수였지만 노드 이름 표기가 기록마다
+# 달랐고(landing-nudge / round/land/landing-nudge), 런 수치(회차·방문·대기·소요)는
+# 산문에만 있었다. 그래서 수집은 기록의 산문 대신 런 저널을 직접 읽고, 기록의
+# 제안은 노드별로 묶어 세션 수를 센다. 옛 기록(form 없음)은 `#### 제안` 블록에서
+# 제목·노드·우선순위를 읽어 legacy로 따로 센다.
+#
+# 시작 방법 — 스케줄은 이 정의가 정하지 않는다:
+#   · 누가: 메시의 리더(이 저장소는 claunch 메시의 s29) 또는 사람. 워커 런 안의
+#     절차가 아니다(워커는 자기 세션만 본다).
+#   · 언제: 주 1회(지난 7일), 또는 정의를 크게 바꾼 머지 뒤 그 전후를 볼 때.
+#   · 어떻게: 저장소 루트에 선 세션에서
+#       claunch cflow2 start improv-retrospection-v2 --input since=7d
+#     (기간·대상 정의는 입력으로 바꾼다). 수집은 이 checkout과 모든 git
+#     worktree의 .cflow2(runs, archive)를 읽으므로 저장소 루트에서 시작한다.
+
+include: [ask-common]
+
+inputs:
+  since:
+    type: string
+    label: 기간 시작
+    help: 7d, 36h 또는 ISO 날짜(2026-11-23). 이 시각 뒤에 시작한 런과 쓰인 기록을 모은다
+    default: 7d
+  until:
+    type: string
+    label: 기간 끝
+    help: 비우면 지금까지. ISO 날짜 또는 시각
+    default: ""
+  workflow:
+    type: string
+    label: 대상 정의
+    help: 분석할 워크플로 이름. 그 이름으로 시작한 런과 그 이름이 적힌 기록만 모은다
+    default: improv-worker-v2
+  workspace:
+    type: string
+    label: 기록의 워크스페이스
+    help: Retrospection 기록을 이 워크스페이스로 좁힌다. 비우면 전체
+    default: ""
+  max_round_minutes:
+    type: int
+    label: 느린 회차 기준(분)
+    help: 회차 벽시간이 이보다 길면 slow_round 신호로 센다(세션 회고의 판정과 같은 기준)
+    default: 480
+
+data:
+  # 수집 probe의 결과(`bind: collected`): {output}의 output이 수집 파일 경로와
+  # 요약 한 줄이다. 판정 불가로 끝났으면 {exit, output, undecided}.
+  collected: {exit: null, output: null, undecided: null}
+  # 승인 게이트의 답(ask-user 반환값).
+  approval: {decision: null, reason: null, by: null}
+
+fragments:
+  finding-shape: |
+    ## finding의 형식 (보고의 `findings` 항목마다 이 키를 모두 채운다)
+
+    | 키 | 내용 |
+    |---|---|
+    | `id` | F1, F2 … (승인 답이 이 id로 항목을 고른다) |
+    | `node` | 대상 노드 id(수집 표의 node) |
+    | `finding` | 무엇이 반복되는가 한 문장 |
+    | `evidence` | 수치와 표본 크기: 「runs 232 중 94에서 rejection, peer-review changes 254회」처럼 분자·분모를 함께. 수집 표의 행과 기록 id(rt-…) 3개 이하 |
+    | `change` | 정의 변경: 정본 파일 경로와 노드, 바꿀 문구나 구조(전/후 또는 diff 요지) |
+    | `effect` | 기대 효과를 수집 표의 같은 축으로(예: 이 노드의 방문 n회 감소, 대기 m분 감소) |
+    | `risk` | 다른 런·역할에 미칠 영향, 확인하지 못한 것 |
+    | `priority` | P2(실패·재작업을 만듦) / P3(비용만 늘림) / P4(아이디어) |
+
+    표본이 작으면(세션 3개 미만, 또는 runs 10 미만) finding으로 올리지 않고
+    `watch`(다음 기간에 다시 볼 항목)에 적는다. 원인을 기록으로 확인하지 못한
+    항목은 evidence에 「원인 미상」을 적고 change에 그 확인 방법을 적는다.
+
+nodes:
+  analyze:
+    title: 수집 표 분석과 정의 변경 제안
+    prompt: |
+      엔진이 이 기간의 런 저널과 Retrospection 기록을 모았다:
+
+      ```
+      ${data.collected.output}
+      ```
+
+      위 줄의 `wrote <경로>`가 수집 표(markdown)이고, 같은 이름의 `.json`이 전체
+      값이다. 그 파일을 읽어 분석한다. 원자료 저널을 한 줄씩 넘기지 않는다 — 표에
+      없는 수치가 필요하면 `claunch retrospection collect --json`(같은 입력)의 값에서
+      읽고, 특정 런을 확인할 때만 그 런의 저널을 연다.
+
+      대상 정의: `${data.inputs.workflow}`(정본은 패키지의
+      `src/claude_launcher/workflows/v2/<이름>.yaml`). 앞선 승인 답(revise로
+      돌아왔으면 그 이유가 있다): ${data.approval}
+
+      ## 분석 순서
+      1. 신호 표: 어느 신호가 몇 런에서 났는가(분모는 runs).
+      2. 노드 표: 시간(total min, median s/visit), 방문, rework, rejections가 큰
+         노드. 대기 노드(choose·wait·ask)의 시간은 외부 대기이므로 작업 시간과 섞지
+         않는다.
+      3. 반복 finding 표: 세션 3개 이상에서 같은 노드를 지목한 묶음. legacy 기록의
+         제목은 파서가 읽은 것이므로, 묶음마다 기록 하나 이상을
+         `claunch retrospection collect`가 적은 record id로 열어 확인한다(대시보드
+         Retrospection 페이지 또는 `/api/retrospection/<id>`).
+      4. 셋이 같은 노드를 가리키는 곳이 finding 후보다. 정의의 그 노드를 실제로
+         읽고, 바꿀 것을 문구 수준으로 적는다.
+      5. 보드에 같은 일을 다루는 이슈가 있으면(`claunch beads search "<노드>"
+         --json`) finding의 change에 그 id를 적는다 — 새 이슈 대신 코멘트로 간다.
+
+      ${frag:finding-shape}
+
+      이 노드에서는 이슈를 만들지 않고 정의 파일을 고치지 않는다.
+    done_when: |
+      보고의 findings가 위 형식이고 항목마다 evidence에 분자·분모가 있다. 표본이
+      작은 항목은 watch에 있다. 후보가 없으면 findings가 비고 report에 그 근거
+      (신호·노드·반복 표에서 본 값)가 있다.
+    returns:
+      ok: {findings: list, watch: "list?", report: str}
+    effects: [fs.read]
+
+  file-issues:
+    title: 승인된 finding의 self-improve 이슈 등록
+    prompt: |
+      승인 게이트의 답: ${data.approval}
+      제안: ${result.analyze.value.findings}
+
+      답의 reason이 고른 finding id(F1 …)만 등록한다. reason이 id를 말하지 않으면
+      전부다. reason이 제목·우선순위·범위를 고치라고 했으면 그대로 반영한다.
+      목록에 없는 항목을 더하지 않는다.
+
+      항목마다:
+      1. 중복 확인: `claunch beads search "<핵심어>" --json`. 같은 일을 다루는 이슈가
+         있으면 만들지 않고 `claunch beads comments add <그 id> -f <파일>`로
+         evidence·change를 덧붙인다.
+      2. 없으면 만든다: `claunch beads create "<제목>" --type task --priority <P>
+         --labels self-improve --description-file <파일>`. 본문은
+         `## 문제 / ## 근거 / ## 제안 / ## 기대 효과와 리스크 / ## 출처`이고, 근거에는
+         evidence의 수치와 표본 크기를, 출처에는 `retrospection @ <런 id>`, 기간,
+         수집 파일 경로, 기록 id, 승인 답의 by와 reason을 적는다. assignee는 비워
+         둔다. 파일은 `$CLAUNCH_SCRATCH`에 쓴다.
+    done_when: |
+      승인된 finding마다 새 이슈 id 또는 덧붙인 기존 이슈 id가 결과에 있고, 새 이슈는
+      label self-improve에 assignee가 비어 있다.
+    returns:
+      ok: {issues: list, commented: "list?"}
+    effects: [board.write, fs.write]
+
+  report:
+    title: 회고 분석 보고서 (HTML 한 장)
+    prompt: |
+      이 런의 결과를 HTML 한 장으로 남긴다. 파일 자리는
+      `claunch report path --name retrospection`이 찍는다(이슈 없이 세션의
+      Reports에 들어간다). 담을 것:
+
+      - 기간·대상 정의·수집 요약(${data.collected.output})
+      - 신호 표와 노드 표의 상위 행(수집 파일에서 그대로)
+      - finding마다 id·node·evidence·change·effect·risk·priority와 승인 결과
+        (승인 답: ${data.approval})
+      - 등록·덧붙인 이슈 id(${result['file-issues'].value}), watch 항목
+      - 기록 형식의 상태: structured·legacy·quiet 기록 수
+      짧게 쓴다. 표의 수치는 수집 파일의 값을 옮기고 다시 재지 않는다.
+    done_when: 보고서가 `claunch report path --name retrospection`의 자리에 있고 보고에 그 경로가 있다.
+    verify: claunch report check --name retrospection
+    returns:
+      ok: {path: str}
+    effects: ["fs.write:reports"]
+
+  collect-failed:
+    title: 수집 실패 보고
+    prompt: |
+      수집 명령이 판정 불가로 끝났다:
+
+      ```
+      ${data.collected.output}
+      ```
+
+      출력을 그대로 보고하고 원인(입력 형식, 저장소 밖에서 시작함, Retrospection
+      저장소를 읽지 못함)을 한 줄로 적는다. 분석을 기억으로 대신하지 않는다.
+    done_when: 수집 명령의 출력과 원인 한 줄이 보고에 있다.
+    returns:
+      ok: {reason: str}
+    effects: [fs.read]
+
+body:
+  seq:
+    - try:
+        seq:
+          # 수집은 엔진이 한다: 에이전트가 저널을 넘기지 않도록 표 하나로 줄인다.
+          - id: collect
+            bind: collected
+            wait:
+              probe: >-
+                claunch retrospection collect --since "$CFLOW_IN_SINCE" --until "$CFLOW_IN_UNTIL"
+                --workflow "$CFLOW_IN_WORKFLOW" --workspace "$CFLOW_IN_WORKSPACE"
+                --max-round-minutes "$CFLOW_IN_MAX_ROUND_MINUTES" --out auto
+              poll: 15
+              seconds: 15
+              undecided_max: 1
+              describe: "기간의 런 저널과 Retrospection 기록을 표 하나로 모은다(데몬이 실행)"
+            on:
+              undecidable: {raise: fail}
+          - id: proposal-loop
+            loop:
+              while: "true"
+              max: 5
+              do:
+                seq:
+                  - analyze
+                  # 이슈 등록은 보드에 남는 일이라 리더(없으면 사람)의 답으로만 연다.
+                  # 분석한 에이전트가 자기 제안을 승인하지 않는다.
+                  - id: approval
+                    call: ask-user
+                    bind: approval
+                    with:
+                      require_reason: true
+                      from:
+                        - {role: leader, scope: ancestor}
+                        - {role: leader, scope: sibling}
+                        - {role: leader, scope: root}
+                      context: |
+                        analyze 보고(findings, watch, report)와 collect 노드가 찍은
+                        수집 파일(`retrospection-<런 id>.md`와 `.json`, 런의 data.collected)
+                      topic: |
+                        세션 회고 기록과 런 저널을 모은 분석이 정의 변경 제안(findings)을
+                        냈다. 어느 제안을 self-improve 이슈로 등록할지 정한다. 판단은
+                        analyze 보고의 요약이 아니라 수집 파일의 수치와 정의 파일의 해당
+                        노드에 대고 한다. evidence의 분자·분모가 수집 표와 맞지 않거나
+                        표본이 작은 항목은 등록하지 않는다. 애매하면 등록하지 않는 쪽이다.
+                        register — 이유 칸에 적은 finding id(F1 …)만 등록한다(id를 적지
+                        않으면 전부). revise — 이유 칸의 지적으로 분석을 다시 한다.
+                        drop — 아무것도 등록하지 않고 보고서만 남긴다.
+                    cases:
+                      register:
+                        seq:
+                          - file-issues
+                          - {break: null}
+                      revise: {continue: null}
+                      drop: {break: null}
+                    on:
+                      reframe: {continue: null}
+          - report
+      catch:
+        fail: [collect-failed]
