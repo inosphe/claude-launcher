@@ -23,7 +23,7 @@ import json
 from typing import Any, Dict, Optional
 
 from .. import mcp_rpc
-from . import ir, reply_delta, runtime, store
+from . import ir, reply_delta, reply_next, runtime, store
 from claude_launcher import request_context
 
 AUTHORITY = (
@@ -948,18 +948,29 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
     # claunch-2ybw3.15: the runtime tells the driver's own calls (which show it
     # the run) from everybody else's (whose time moves the clock announces).
     with runtime.acting_as(_session()):
-        out = _call(name, args)
+        try:
+            out = _call(name, args)
+        except runtime.FlowError as exc:
+            # claunch-1uvx5.2: a refusal the run can correct says how
+            fix = _correction(name, args, exc)
+            if fix is None:
+                raise
+            raise runtime.FlowError(f"{exc}\n{reply_next.fix_line(fix)}") from None
+        if name == "flow_report" and isinstance(out, dict) and out.get("verifying"):
+            out = _await_verify(args, out)
     if name in ("flow_start", "flow_status", "flow_report", "flow_select", "flow_fork",
                 "flow_move", "flow_call", "flow_extend",
                 "flow_approve", "flow_delegate", "flow_collection", "flow_input") and isinstance(out, dict) and "run" in out:
         if not _foreign_run(args):
             cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
             out = _route(cwd, _scope(args), out)
+        # claunch-1uvx5.1: what the driver does next, first in the reply
+        nxt = _next(name, args, out)
         if _receipt_wanted(name, args):
             # claunch-trh9f.13: a write answers with a receipt; flow_status (or
             # full=true) reads the state back. Nothing here is stored for the
             # delta, so the driver's next reply still diffs against its last read.
-            return write_receipt(name, args, out)
+            return reply_next.put_first(write_receipt(name, args, out), nxt)
         keep = args.get("results")
         keep = keep if isinstance(keep, list) else ()
         # claunch-trh9f.2: the id of each task's text, whole or brief
@@ -983,7 +994,128 @@ def call_tool(name: str, args: dict) -> Dict[str, Any]:
             # claunch-trh9f.11: after shape, so same_as names a choice whose
             # prompt this very reply carries
             out = reply_delta.fold_choices(out, session=_session())
+        out = reply_next.put_first(out, nxt)
     return out
+
+
+def _await_verify(args: dict, out: Dict[str, Any]) -> Dict[str, Any]:
+    """A report's reply after the verify it started, when that ends within
+    :data:`reply_next.VERIFY_WAIT` seconds (claunch-1uvx5.1): the run as it
+    stands then, with ``verified`` naming the instance and how it ended.
+    The verify runs on a thread of this process (runtime ``_launch``)."""
+    import time
+
+    job = out.get("verifying") or {}
+    iid = job.get("instance")
+    cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
+    deadline = time.monotonic() + reply_next.VERIFY_WAIT
+    while True:
+        try:
+            now = runtime.status(cwd=cwd, scope=_scope(args), tick=False)
+        except (runtime.FlowError, store.StoreError):
+            return out
+        if not any(isinstance(v, dict) and v.get("instance") == iid
+                   for v in now.get("verifying") or []):
+            break
+        if time.monotonic() >= deadline:
+            return out
+        time.sleep(reply_next.VERIFY_POLL)
+    back = next((t for t in now.get("tasks") or [] if isinstance(t, dict)
+                 and t.get("instance") == iid and t.get("last_verify")), None)
+    now["verified"] = {"instance": iid, "passed": back is None}
+    if back is not None:
+        now["verified"]["last_verify"] = back.get("last_verify")
+    return now
+
+
+def _next(name: str, args: dict, out: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """``next`` for this reply (claunch-1uvx5.1). It follows the run the
+    driver acts on next: the calling run after a report that finished a
+    callee, the callee after an inline ``flow_call`` (with its first task
+    whole -- the driver has not been sent it)."""
+    if args.get("recall"):
+        return None
+    try:
+        if name == "flow_call" and isinstance(out.get("called"), dict):
+            return _next_callee(args, out) or reply_next.next_of(out)
+        if out.get("status") in runtime.FINISHED_STATUSES and isinstance(out.get("parent"), dict) \
+                and name in ("flow_report", "flow_select", "flow_status", "flow_approve"):
+            return _next_parent(out) or reply_next.next_of(out)
+        return reply_next.next_of(out)
+    except Exception:  # noqa: BLE001 - next is advice: a failure leaves the reply as it was
+        return None
+
+
+def _next_callee(args: dict, out: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    called = out["called"]
+    scope = called.get("scope")
+    if not scope:
+        return None
+    if called.get("fork"):
+        return {"do": "wait", "scope": scope, "on": [called.get("call")],
+                "ends": ("a quick-fork drives the callee and its result is typed into this "
+                         "session, or the daemon hands the call back to you inline with a "
+                         "notice naming this scope"),
+                "call": False, "action": reply_next.WAIT_ENDS}
+    sub = {"scope": scope}
+    if args.get("cwd"):
+        sub["cwd"] = args["cwd"]
+    payload = _call("flow_status", sub)
+    if payload.get("status") not in runtime.LIVE_STATUSES:
+        # the callee ended on entry: its result is already the caller's task's
+        return None
+    nxt = reply_next.next_of(payload)
+    if nxt is None:
+        return None
+    nxt = {"do": nxt.pop("do"), "scope": scope, **nxt}
+    nxt["action"] = (f"drive the callee: its tools take scope {scope!r}. "
+                     + str(nxt.get("action") or ""))
+    task = next((t for t in payload.get("tasks") or []
+                 if isinstance(t, dict) and t.get("instance") == nxt.get("instance")), None)
+    if task is not None:
+        task = _brief_task(reply_delta.with_text_ids({"tasks": [task]})["tasks"][0])
+        nxt["task"] = {k: v for k, v in task.items() if k not in ("returns", "instance", "label")}
+        reply_delta.record_sent(_session(), reply_delta._prompted_ids({"tasks": [task]}))
+    return nxt
+
+
+def _next_parent(out: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The calling run's next, after its callee ended."""
+    link = out["parent"]
+    scope = link.get("scope")
+    if not scope:
+        return None
+    sub = {"scope": scope}
+    here = request_context.cwd()
+    if link.get("cwd") and str(link["cwd"]) != str(here):
+        sub["cwd"] = link["cwd"]
+    payload = _call("flow_status", sub)
+    nxt = reply_next.next_of(payload)
+    if nxt is None:
+        return None
+    nxt = {"do": nxt.pop("do"), "scope": scope, **({"cwd": sub["cwd"]} if "cwd" in sub else {}),
+           **nxt}
+    nxt["after"] = (f"this run ({out.get('scope')}) ended {out.get('status')}; scope {scope!r} "
+                    f"is the run that called it" + ("; call_result is this reply's outcome and "
+                                                    "value" if nxt.get("call_result") else ""))
+    return nxt
+
+
+def _correction(name: str, args: dict, exc: Exception) -> Optional[Dict[str, Any]]:
+    """The ``fix`` a refused flow_report/flow_select/flow_call carries
+    (:func:`reply_next.correction`), or None."""
+    if name not in ("flow_report", "flow_select", "flow_call"):
+        return None
+    try:
+        cwd = str(args.get("cwd") or "").strip() or request_context.cwd()
+        payload = runtime.status(cwd=cwd, scope=_scope(args), tick=False)
+        params = None
+        if name == "flow_call" and str(exc).startswith("missing required param"):
+            chart, _pack = runtime._call_target(str(args.get("procedure") or "").strip(), cwd)
+            params = dict(chart.params or {})
+        return reply_next.correction(name, args, str(exc), payload, callee_params=params)
+    except Exception:  # noqa: BLE001 - the refusal itself still goes out
+        return None
 
 
 #: Tools whose write answers with a receipt, not the run's whole state
