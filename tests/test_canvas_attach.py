@@ -31,6 +31,7 @@ import json
 import sys
 import time
 
+import pytest
 from aiohttp import WSMsgType
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -249,6 +250,73 @@ def test_wake_false_refuses_a_held_session_and_wake_true_brings_it_back(
             await mgr.shutdown_all()
         finally:
             await client.close()
+
+    asyncio.run(run())
+
+
+def test_an_attach_during_a_pending_restore_waits_for_the_session(home, tmp_path):
+    """A canvas that reconnects right after a restart names sessions the boot
+    restore has not adopted yet.
+
+    The port is bound before the fleet comes back, so the manager does not hold
+    them for a while. Answering ``missing`` at once drew an ended tile for a
+    live session (claunch-5qb5u); the attach waits the window out instead.
+
+    The wait is a task of its own, so it must not hold the receive loop: a
+    tile whose session is back already attaches while another one waits.
+    """
+    _harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mgr.expect_restore()          # the boot says a restore is coming
+        client = await _serve(mgr)
+        try:
+            async with client.ws_connect("/api/control/ws", headers=BEARER) as ws:
+                await _until(ws, "init")
+                mgr.create(SessionDef(name="now", harness="py", cwd=str(tmp_path)))
+                await ws.send_json(
+                    {"type": "attach", "ch": 1, "session": "late"})
+                # Nothing is refused while the restore is still coming.
+                await asyncio.sleep(0.5)
+                # A session the restore brought back already is served at
+                # once, not behind the other tile's wait.
+                started = time.monotonic()
+                await ws.send_json({"type": "attach", "ch": 2, "session": "now"})
+                await _until(ws, "attached", ch=2)
+                assert time.monotonic() - started < 3.0
+                mgr.create(SessionDef(name="late", harness="py", cwd=str(tmp_path)))
+                await _until(ws, "attached", ch=1)
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_a_detach_cancels_an_attach_waiting_on_the_restore(home, tmp_path):
+    """A tile the reader closed must not come alive when the restore reaches
+    its session: the canvas has dropped the channel and would draw an attach
+    it no longer holds a link for."""
+    _harness()
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        mgr.expect_restore()
+        client = await _serve(mgr)
+        try:
+            async with client.ws_connect("/api/control/ws", headers=BEARER) as ws:
+                await _until(ws, "init")
+                await ws.send_json(
+                    {"type": "attach", "ch": 1, "session": "late"})
+                await asyncio.sleep(0.3)
+                await ws.send_json({"type": "detach", "ch": 1})
+                mgr.create(SessionDef(name="late", harness="py", cwd=str(tmp_path)))
+                with pytest.raises(asyncio.TimeoutError):
+                    await _until(ws, "attached", ch=1, timeout=2.0)
+        finally:
+            await client.close()
+            await mgr.shutdown_all()
 
     asyncio.run(run())
 

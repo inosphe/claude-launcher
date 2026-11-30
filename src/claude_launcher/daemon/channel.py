@@ -59,6 +59,18 @@ MISSING = "missing"
 #: a single connection.
 MAX_CHANNELS = 16
 
+#: Seconds an ``attach`` waits for a session the boot restore has not adopted
+#: yet, and how often it asks again. The daemon binds its port before it brings
+#: the fleet back (claunch-9akgh), so a canvas that reconnects right after a
+#: restart names sessions the manager does not hold yet; answering ``missing``
+#: at once drew an ended tile for a live session (claunch-5qb5u). The MCP
+#: endpoint waits the same window out (``mcp_endpoint.RESTORE_WAIT_SECONDS``)
+#: instead of answering its 403, and ``manager.restoring`` is true from before
+#: the port is bound. Outside that window an unknown name is a fact and is
+#: answered at once.
+RESTORE_ATTACH_WAIT = 120.0
+RESTORE_ATTACH_POLL = 0.2
+
 
 def pack(ch: int, payload: bytes) -> bytes:
     """One binary frame for the shared socket."""
@@ -196,6 +208,11 @@ class Carrier:
         self._request = request
         self._channels: dict[int, ChannelSocket] = {}
         self._tasks: dict[int, asyncio.Task] = {}
+        #: Attaches waiting on a session the boot restore has not adopted yet,
+        #: by channel (claunch-5qb5u). A new attach on the channel, a detach or
+        #: the socket ending cancels the wait; the attach that is served puts
+        #: the channel in ``_channels``.
+        self._waiting: dict[int, asyncio.Task] = {}
         self._urgent: deque = deque()
         self._bulk: deque = deque()
         self._wake = asyncio.Event()
@@ -396,12 +413,79 @@ class Carrier:
 
     # -- channel lifecycle -------------------------------------------------
 
+    def _restoring(self) -> bool:
+        """Whether a boot restore is still to come, or is still adopting."""
+        return bool(getattr(self._app["manager"], "restoring", False))
+
+    async def _await_restored(self, name: str):
+        """The session ``name`` once a boot restore adopts it, or ``None``.
+
+        Only while the manager says a restore is pending or running: outside
+        that window a name it does not know is a fact, and waiting would only
+        delay the tile's answer (claunch-5qb5u).
+        """
+        if not self._restoring():
+            return None
+        manager = self._app["manager"]
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + RESTORE_ATTACH_WAIT
+        while loop.time() < deadline:
+            await asyncio.sleep(RESTORE_ATTACH_POLL)
+            try:
+                return manager.get(name)
+            except Exception:  # noqa: BLE001 -- still not adopted
+                if not self._restoring():
+                    return None
+        return None
+
+    def _cancel_waiting(self, ch) -> None:
+        """Drop the attach this channel may have waiting on the restore."""
+        task = self._waiting.pop(ch, None) if isinstance(ch, int) else None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _attach_after_restore(self, frame: dict, name: str, exc: Exception) -> None:
+        """Finish an attach whose session the boot restore had not adopted yet.
+
+        A task of its own, not an ``await`` in the receive loop: that loop is
+        the lane every terminal's keystrokes arrive in, and one tile whose
+        session is still coming back must not hold the other tiles' attaches
+        (or any typing) for the whole window (claunch-5qb5u).
+        """
+        ch = frame["ch"]
+        try:
+            session = await self._await_restored(name)
+            if session is None:
+                # A name the daemon does not know is its own reason on the canvas
+                # (contract `claunch-canvas-view-mode-e6w1s` 2.2 「없는 세션」): the
+                # tile draws an ended window and does not retry, so it must not
+                # have to parse the sentence to tell this apart from any other
+                # refusal.
+                await self._fail(ch, MISSING)
+                log.info("channel %s attach for unknown session %r: %s", ch, name, exc)
+                return
+            # No longer a wait: from here the attach owns the channel, and a
+            # detach reaches it through the channel it puts in ``_channels``
+            # rather than by cancelling this task halfway.
+            self._waiting.pop(ch, None)
+            await self._attach_with(frame, name, session)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 -- one channel's wait ends one channel
+            log.exception("channel %d attach wait for %r failed", ch, name)
+        finally:
+            if self._waiting.get(ch) is asyncio.current_task():
+                self._waiting.pop(ch, None)
+
     async def attach(self, frame: dict) -> None:
         ch = frame.get("ch")
         name = frame.get("session")
         if not isinstance(ch, int) or ch < 0 or ch >= 1 << (HEADER * 8):
             await self._fail(ch, "bad channel id")
             return
+        # A second attach on the same channel replaces the wait the first one
+        # may have started; two waiters would both attach the channel.
+        self._cancel_waiting(ch)
         if ch in self._channels:
             await self._fail(ch, "channel in use")
             return
@@ -414,6 +498,15 @@ class Carrier:
         try:
             session = self._app["manager"].get(name)
         except Exception as exc:  # noqa: BLE001 -- the client named it, so tell it
+            if self._restoring():
+                # A session the boot restore has not adopted yet is not a
+                # fact -- it is a session still coming back (claunch-5qb5u).
+                # Wait that window out before calling it missing.
+                self._waiting[ch] = asyncio.create_task(
+                    self._attach_after_restore(frame, name, exc),
+                    name=f"attach-wait-{ch}-{name}",
+                )
+                return
             # A name the daemon does not know is its own reason on the canvas
             # (contract `claunch-canvas-view-mode-e6w1s` 2.2 「없는 세션」): the
             # tile draws an ended window and does not retry, so it must not
@@ -421,6 +514,20 @@ class Carrier:
             # refusal.
             await self._fail(ch, MISSING)
             log.info("channel %s attach for unknown session %r: %s", ch, name, exc)
+            return
+        await self._attach_with(frame, name, session)
+
+    async def _attach_with(self, frame: dict, name: str, session) -> None:
+        """The rest of an attach, once the session is in hand -- at once, or
+        after the restore the attach waited on adopted it."""
+        ch = frame["ch"]
+        # Checked again: what the quick path measured was the socket before a
+        # wait, and the channels it counted may have moved since.
+        if ch in self._channels:
+            await self._fail(ch, "channel in use")
+            return
+        if len(self._channels) >= MAX_CHANNELS:
+            await self._fail(ch, f"at most {MAX_CHANNELS} channels per socket")
             return
         from . import ws as ws_mod  # local: ws.py knows nothing of this file
 
@@ -477,6 +584,7 @@ class Carrier:
             await chan.close(code=1000)
 
     async def detach(self, ch) -> None:
+        self._cancel_waiting(ch)
         chan = self._channels.get(ch) if isinstance(ch, int) else None
         if chan is None:
             return
@@ -505,6 +613,9 @@ class Carrier:
     async def shutdown(self, exc: Optional[BaseException] = None) -> None:
         """The shared socket ended. Every attachment on it ends with it."""
         self._gone = True
+        for task in list(self._waiting.values()):
+            task.cancel()
+        self._waiting.clear()
         for chan in list(self._channels.values()):
             chan.carrier_gone(exc)
         self._channels.clear()
