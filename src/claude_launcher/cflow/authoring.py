@@ -1055,6 +1055,12 @@ child.
 - **One approval at the end covering everything.** Nobody can meaningfully
   approve "all of it"; approve the irreversible actions individually.
 - **A prompt that argues.** See above.
+- **Policy restated in a step.** Policy text lives in one prompt pack
+  section; a step keeps its commands and gate conditions. In a v2 workflow,
+  give the section an id on its heading (`### Title {#some-id}`) and write
+  `${pack:<pack>#some-id}` where the text belongs: the compiler copies the
+  section in, so every step that needs it gets the same wording
+  (`docs/cflow-v2.md` 2.5.1).
 - **`gate:`** — deprecated. Write `ask: {prompt: ...}`, which is the same
   human gate and can grow a `from` later. `cflow show` lists where it is
   still used.
