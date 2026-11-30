@@ -1040,3 +1040,31 @@ def test_the_listing_reads_the_config_document_once(home, monkeypatch):
     names = {row["profile"] for row in body["profile_details"]}
     assert {"work", "other"} <= names
     assert len(calls) <= 1, f"listing re-read the config {len(calls)} times"
+
+
+def test_the_listing_does_not_build_the_whole_provider_table(home, monkeypatch):
+    """claunch-66o5n: one listing built ``providers.registry()`` 180 times.
+
+    The harness policy asks for one provider's env per profile and per row,
+    and ``provider_env`` used to answer it by translating every provider.
+    """
+    profile.create("work")
+    facts = profile_facts.ProfileFacts(interval=300)
+
+    class _Warm(_Request):
+        def __init__(self):
+            super().__init__()
+            self.app = {"profile_facts": facts}
+
+    asyncio.run(api.h_profiles(_Warm()))
+    calls = []
+    real = providers.registry
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(providers, "registry", counting)
+    body = json.loads(asyncio.run(api.h_profiles(_Warm())).text)
+    assert body["profile_details"], "the listing produced no rows"
+    assert not calls, f"listing rebuilt the provider table {len(calls)} times"

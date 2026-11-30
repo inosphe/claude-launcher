@@ -385,13 +385,25 @@ def prompt_cache_ttl(
 
 
 def provider_env(name: str, doc: Optional[dict] = None) -> Dict[str, str]:
-    """Env vars a provider contributes (``{}`` for ``default``)."""
+    """Env vars a provider contributes (``{}`` for ``default``).
+
+    Translates that one provider rather than building the whole table: the
+    harness policy asks this once per profile and once per row, and
+    :func:`registry` translates all eleven providers to answer for one. On
+    this machine that was 180 table builds per ``GET /api/profiles`` --
+    0.087 s of the handler's 0.21 s (thread th-720e46). The answer is the
+    same entry :func:`registry` would have produced, including the empty env
+    a provider whose spec cannot be read contributes.
+    """
     if name == DEFAULT_PROVIDER:
         return {}
-    reg = registry(doc)
-    if name not in reg:
+    doc = store.load() if doc is None else doc
+    if name not in entries(doc):
         raise ProviderError(f"unknown provider {name!r} (see 'claunch providers')")
-    return dict(reg[name])
+    try:
+        return dict(translators.claude(spec(name, doc)).env)
+    except ProviderError:
+        return {}
 
 
 def auth_token(name: str, doc: Optional[dict] = None) -> Optional[str]:
