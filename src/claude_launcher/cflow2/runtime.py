@@ -3499,7 +3499,17 @@ async def start_async(chart: ir.Chart, *, cwd: Optional[str] = None,
         driver_parent=driver_parent, context=context))
 
 
-def announce_slot(cwd: Optional[str] = None, scope: Optional[str] = None) -> bool:
+#: What :func:`announce_slot` reports. ``REGISTERED``: the clock will scan the
+#: directory. ``NO_DAEMON``: nothing answered (a run works without a daemon,
+#: so a start does not fail on this). ``REFUSED``: the daemon answered and
+#: will not scan the directory -- the run there does not move, so a start
+#: must say so (claunch-miiov).
+ANNOUNCE_REGISTERED = "registered"
+ANNOUNCE_NO_DAEMON = "no-daemon"
+ANNOUNCE_REFUSED = "refused"
+
+
+def announce_slot(cwd: Optional[str] = None, scope: Optional[str] = None) -> Dict[str, str]:
     """Tell the daemon where the slot just started lives (claunch-gwxi6).
 
     ``start`` usually runs in the session's own process (its MCP server or
@@ -3510,20 +3520,29 @@ def announce_slot(cwd: Optional[str] = None, scope: Optional[str] = None) -> boo
     neither ``/api/gates`` nor a card. This posts the slot's directory so the
     clock scans it while the slot lives.
 
-    Best effort: a run works with no daemon to tell, and a daemon that is not
-    running is not an error for the start. Returns whether a daemon took it."""
+    The answer is what the daemon said, not that the post was sent: a clock
+    that refused the directory (no slot there it drives, or the scan set is
+    full) leaves the run exactly as stalled as no announcement at all, and
+    the caller has to be able to tell (claunch-miiov). Returns
+    ``{"state": ..., "why": ...}`` with the states above."""
     from .. import daemon_client
 
     try:
         client = daemon_client.connect()
         if client is None:
-            return False
+            return {"state": ANNOUNCE_NO_DAEMON, "why": "no daemon answered"}
         path = store_mod.resolve_cwd(cwd)
         name = store_mod.normalize_scope(scope)
-        client.post("/api/cflow2/slot", {"cwd": str(path), "scope": name})
-        return True
-    except Exception:  # noqa: BLE001 - a hint, not part of the start
-        return False
+        answer = client.post("/api/cflow2/slot", {"cwd": str(path), "scope": name})
+        if not isinstance(answer, dict):
+            return {"state": ANNOUNCE_NO_DAEMON,
+                    "why": "the daemon's answer was not an object"}
+        if answer.get("remembered"):
+            return {"state": ANNOUNCE_REGISTERED, "why": ""}
+        return {"state": ANNOUNCE_REFUSED,
+                "why": str(answer.get("why") or "the daemon did not say why")}
+    except Exception as exc:  # noqa: BLE001 - a hint, not part of the start
+        return {"state": ANNOUNCE_NO_DAEMON, "why": f"{type(exc).__name__}: {exc}"}
 
 
 def _find(r: Run, ref: Optional[str], kinds: Tuple[str, ...], what: str,

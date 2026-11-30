@@ -421,10 +421,22 @@ def _parse_inputs(items: List[str], path: Optional[str]) -> Optional[Dict[str, A
 
 
 def _cmd_start(args: argparse.Namespace) -> int:
-    from .cflow2 import runtime
+    from .cflow2 import runtime, store
 
     if args.force:
         _refuse_own_session(args.scope, "start --force")
+    # A slot whose '@' names another daemon is not scanned by this one: the
+    # run would start, report success and never move (claunch-18tlr). Refused
+    # before anything is written unless the slot really is another daemon's.
+    foreign = store.foreign_daemon(args.scope)
+    if foreign is not None and not args.foreign_daemon:
+        raise runtime.FlowError(
+            f"scope {args.scope!r} names daemon {foreign!r}, not this process's daemon "
+            f"{store.current_daemon()!r}. Nothing on this daemon would scan that slot, so "
+            f"the run would start and then never move. '@' 뒤는 데몬 이름입니다. "
+            f"워크트리·브랜치는 세션 이름에 넣지 않습니다. Start in this daemon's slot "
+            f"({store.session_of(args.scope)!r} without '@<daemon>'), or pass "
+            f"--foreign-daemon if the slot really belongs to another daemon.")
     from .cflow2 import asks
 
     chart = _load(args.workflow)
@@ -437,9 +449,25 @@ def _cmd_start(args: argparse.Namespace) -> int:
                             mesh=mesh, catalog=_input_catalog(args.profile))
     # A start here is outside the daemon: tell it where this slot lives, so
     # its clock scans the directory and its gates reach the dashboard
-    # (claunch-gwxi6). Best effort.
-    runtime.announce_slot(os.getcwd(), args.scope)
+    # (claunch-gwxi6). What the daemon answers decides whether this start is
+    # as good as it looks (claunch-miiov).
+    announced = runtime.announce_slot(os.getcwd(), args.scope)
     _print_status(payload, args.json)
+    if foreign is not None:
+        # Asked for: the slot is another daemon's on purpose, so a refused
+        # announcement is the expected answer, not a failure.
+        print(f"warning: scope {args.scope!r} belongs to daemon {foreign!r}: "
+              f"이 데몬은 이 런을 스캔하지 않는다. It moves only on the daemon that owns "
+              f"the slot; drive it there.", file=sys.stderr)
+        return 0
+    if announced["state"] == runtime.ANNOUNCE_REFUSED:
+        print(f"error: the daemon will not scan this run's directory: {announced['why']}. "
+              f"The run was created, but nothing will tick it in this directory.", file=sys.stderr)
+        return 1
+    if announced["state"] == runtime.ANNOUNCE_NO_DAEMON:
+        print(f"warning: this run's directory was not announced to a daemon "
+              f"({announced['why']}). While no live session stands in this directory, the "
+              f"daemon will not scan the run.", file=sys.stderr)
     return 0
 
 
@@ -1047,6 +1075,9 @@ def register(sub) -> None:
     q.add_argument("--inputs-file", metavar="PATH",
                    help="a JSON object of start inputs (--input overrides its keys)")
     q.add_argument("--force", action="store_true", help="abort and archive a live run first")
+    q.add_argument("--foreign-daemon", action="store_true", dest="foreign_daemon",
+                   help="start a slot whose '@' names another daemon (refused by "
+                        "default: this daemon would never scan it)")
     q.add_argument("--mesh", help="the mesh the run's asks are routed in (default: the one "
                    "team mesh the driving session is in now)")
     q.add_argument("--json", action="store_true")

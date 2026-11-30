@@ -9945,8 +9945,12 @@ async def h_cflow2_slot_register(request: web.Request) -> web.Response:
     daemon, so a start from a shell that ``cd``-ed into another checkout
     leaves a slot the daemon would never scan: the clock's directory set is
     the live sessions' own cwds. Without this the run there never ticks and
-    its person gate reaches neither ``/api/gates`` nor a card. Best effort
-    from the caller's side -- a run works with no daemon to tell."""
+    its person gate reaches neither ``/api/gates`` nor a card.
+
+    The answer says whether the directory was taken and, when it was not,
+    why (``why``): a caller starting a run has to tell a scan it did not get
+    from one it got (claunch-miiov). "No daemon to tell" never reaches here --
+    that is the caller's side of the same question."""
     try:
         body = await request.json()
     except Exception:  # noqa: BLE001 - malformed body
@@ -9966,8 +9970,9 @@ async def h_cflow2_slot_register(request: web.Request) -> web.Response:
     if clock is None:
         return json_response({"remembered": False, "why": "no cflow2 clock",
                               "cwd": cwd, "scope": scope})
-    remembered = clock.remember_cwd(cwd)
-    return json_response({"remembered": bool(remembered), "cwd": cwd, "scope": scope})
+    why = clock.take_cwd(cwd)
+    return json_response({"remembered": why is None, "why": why or "",
+                          "cwd": cwd, "scope": scope})
 
 
 async def h_cflow2_abort(request: web.Request) -> web.Response:

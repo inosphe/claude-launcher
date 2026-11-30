@@ -1283,8 +1283,13 @@ def _call(name: str, args: dict) -> Dict[str, Any]:
                                     driver_parent=_daemon_parent(session))
             # The message channel sees the start; the daemon's clock does not
             # (it scans the live sessions' own cwds). Tell it where this slot
-            # lives, best effort (claunch-gwxi6).
-            runtime.announce_slot(cwd, own)
+            # lives (claunch-gwxi6), and carry back what it answered: a
+            # directory the clock refused leaves the run exactly as stalled as
+            # no announcement at all (claunch-miiov).
+            announced = runtime.announce_slot(cwd, own)
+            if announced.get("state") != runtime.ANNOUNCE_REGISTERED:
+                started = dict(started)
+                started["slot_announce"] = announced
             return started
         except Exception as exc:
             _start_failed(cwd, own, session, workflow, exc)

@@ -154,6 +154,21 @@ def is_own(scope: str, daemon: Optional[str] = None) -> bool:
     return named is None or named == (daemon or current_daemon())
 
 
+def foreign_daemon(scope: Optional[str]) -> Optional[str]:
+    """The daemon ``scope`` names when it is not this process's, else None.
+
+    ``is_own`` answers the same question as a boolean, but a start has to
+    say *which* daemon the slot went to: a slot on another daemon is not
+    scanned by this one, so the run it starts never moves and the mistake
+    is invisible (claunch-18tlr -- ``--scope s1@<branch name>``). A slot
+    written without ``@<daemon>`` is not foreign; it is this daemon's until
+    moved."""
+    named = daemon_of(scope or "")
+    if named is None or named == current_daemon():
+        return None
+    return named
+
+
 def own_name(scope: str) -> Optional[str]:
     """``scope`` as this daemon's session manager names it: without the
     ``@<daemon>`` (``s15@main`` -> ``s15``, ``s15@main+stack`` ->

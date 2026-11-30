@@ -693,8 +693,24 @@ ask 레코드의 `expired`에 남긴다. 다음 질문의 라우팅은 같은 �
   세션 cwd의 슬롯만 읽었다 — 그 런은 시계가 틱하지 않아 wait·재촉이 멈추고, 사람
   게이트는 `/api/gates`에도 카드에도 오르지 않았다.
   - 시작을 실행한 쪽(세션의 MCP 서버나 CLI)이 `POST /api/cflow2/slot {cwd, scope}`로
-    그 디렉터리를 알린다(`runtime.announce_slot`, 최선 노력). 시계는 슬롯이 있는 동안
-    그 디렉터리를 스캔하고, 없어지면 버린다(`Cflow2Clock.remember_cwd`).
+    그 디렉터리를 알린다(`runtime.announce_slot`). 시계는 슬롯이 있는 동안
+    그 디렉터리를 스캔하고, 없어지면 버린다(`Cflow2Clock.take_cwd`).
+  - 그 알림의 답이 시작의 성패에 들어간다(claunch-miiov). `announce_slot`은 셋을
+    돌려준다: `registered`(시계가 그 디렉터리를 스캔한다), `no-daemon`(데몬이 없거나
+    응답하지 않았다 — 런은 데몬 없이도 서므로 경고만), `refused`(데몬이 거절했다).
+    거절 사유는 `/api/cflow2/slot`의 `why`로 온다 — 이 데몬이 모는 슬롯이 그
+    디렉터리에 없다, 또는 스캔 집합이 상한(`MAX_EXTRA_CWDS`, 64)이다. 거절이면
+    `claunch cflow2 start`는 exit 1과 그 사유를 낸다(시작만 하고 아무도 틱하지 않는
+    런을 성공으로 보고하지 않는다). MCP `flow_start`는 payload에 `slot_announce`를
+    싣는다. 같은 디렉터리를 다시 알려도 집합 항목은 늘지 않는다.
+  - `@` 뒤는 데몬 id다(claunch-18tlr). `claunch cflow2 start --scope s1@<워크트리
+    이름>`처럼 그 자리에 다른 것을 넣으면 그 슬롯은 이 데몬의 것이 아니라 시계가
+    처음부터 건너뛴다 — 그래서 `start`는 이 프로세스의 데몬이 아닌 이름을 받으면
+    파일을 쓰기 전에 exit 1과 「`@` 뒤는 데몬 이름입니다. 워크트리·브랜치는 세션
+    이름에 넣지 않습니다」로 거절한다(`store.foreign_daemon`). 다른 데몬의 슬롯을
+    일부러 세우는 경우는 `--foreign-daemon`을 준다 — 그러면 런을 만들고
+    「이 데몬은 이 런을 스캔하지 않는다」를 경고한다. MCP `flow_start`는 애초에
+    제 세션의 슬롯 밖 scope를 받지 않는다.
   - 데몬 재기동은 메모리의 집합을 잃으므로, 시계가 그 집합을 데몬 상태 디렉터리의
     `cflow2-cwds.json`에 적고 기동 때 다시 싣는다(`_persist_extra_cwds`,
     `_seed_extra_cwds`). 하트비트 파일(`cflow2_clock.json`)을 쓰지 않는 이유는
