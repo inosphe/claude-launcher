@@ -700,6 +700,80 @@ def test_an_explicit_target_wins_over_the_landing_record(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
+# a stacked base that never received the merge (claunch-n95vg.1)
+#
+# A stacked child's record names its parent's branch as ``base``, but the work
+# can land on the trunk instead -- the PR was retargeted to master, or the
+# stack went straight there. Asking only ``<remote>/<base>`` then reads "not
+# yet" forever while the ``landed`` node, which asks master, already answered
+# "landed" (s7458-n, run 20261130-073915-12b25b: base
+# s7458-k-persist-snapshot-offloop, merge cccc48788 on master). The gate asks
+# the record's remote default target too and says which ref answered.
+# --------------------------------------------------------------------------- #
+def _build_stacked_pr_landing(tmp_path: Path, *, merge: bool = True):
+    """A stacked child whose base branch exists on the remote and never moves;
+    its tip is merged into master only when ``merge`` is true."""
+    bare = tmp_path / "remote.git"
+    _git(tmp_path, "init", "--bare", "-b", "master", str(bare))
+    worker = tmp_path / "worker"
+    _git(tmp_path, "init", "-b", "master", str(worker))
+    _commit(worker, "base")
+    _git(worker, "remote", "add", "ghe", str(bare))
+    _git(worker, "push", "-q", "ghe", "master:refs/heads/master")
+    # the stacked base is on the remote and stays where it was cut
+    _git(worker, "push", "-q", "ghe", "master:refs/heads/stack")
+    _git(worker, "checkout", "-q", "-b", "feature")
+    _commit(worker, "work")
+    _git(worker, "push", "-q", "ghe", "HEAD:refs/heads/feature")
+    _git(worker, "fetch", "-q", "ghe")
+    _git(worker, "branch", "-q", "--set-upstream-to=ghe/master")
+    if merge:
+        leader = tmp_path / "leader"
+        _git(tmp_path, "clone", "-q", str(bare), str(leader))
+        _git(leader, "merge", "-q", "--no-ff", "-m", "merge feature", "origin/feature")
+        _git(leader, "push", "-q", "origin", "master:refs/heads/master")
+    return worker
+
+
+def test_a_stacked_base_that_never_got_the_merge_is_answered_by_master(tmp_path, capsys):
+    worker = _build_stacked_pr_landing(tmp_path)
+    rec = json.dumps({"medium": "pr", "remote": "ghe", "base": "stack"})
+    assert _run(worker, "--landing", rec) == 0
+    captured = capsys.readouterr()
+    assert "landed: ghe/master contains" in captured.out
+    assert "landed via ghe/master" in captured.err
+    assert "base ghe/stack did not contain" in captured.err
+
+
+def test_neither_the_stacked_base_nor_master_took_the_tip(tmp_path, capsys):
+    """The fallback must not leak into "landed": both refs are asked and
+    neither holds the tip, so the answer stays `not yet` (exit 1)."""
+    worker = _build_stacked_pr_landing(tmp_path, merge=False)
+    rec = json.dumps({"medium": "pr", "remote": "ghe", "base": "stack"})
+    assert _run(worker, "--landing", rec) == 1
+    captured = capsys.readouterr()
+    assert "not yet: ghe/stack does not contain" in captured.out
+    assert "landed via" not in captured.err
+
+
+def test_an_explicit_target_never_falls_back_to_master(tmp_path):
+    """``--target`` names the ref the caller wants measured; the record's
+    fallback exists only for the target the record itself built."""
+    worker = _build_stacked_pr_landing(tmp_path)
+    rec = json.dumps({"medium": "pr", "remote": "ghe", "base": "stack"})
+    assert _run(worker, "--landing", rec, "--target", "ghe/stack") == 1
+
+
+def test_a_record_whose_base_is_master_is_not_asked_twice(tmp_path, capsys):
+    worker = _build_stacked_pr_landing(tmp_path)
+    rec = json.dumps({"medium": "pr", "remote": "ghe", "base": "master"})
+    assert _run(worker, "--landing", rec) == 0
+    captured = capsys.readouterr()
+    assert "landed: ghe/master contains" in captured.out
+    assert "landed via" not in captured.err
+
+
+# --------------------------------------------------------------------------- #
 # the merge the round made, compared directly (gds6-zvwm.3.1 spec 3)
 #
 # A frozen tip is a proxy for "did this land": the real question is whether

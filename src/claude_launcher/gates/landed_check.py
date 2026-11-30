@@ -803,6 +803,16 @@ def _apply_landing(args: argparse.Namespace) -> Optional[str]:
                 f"(remote={remote!r}, base={base!r})")
     args.target = f"{remote}/{base}"
     args.fetch = True
+    # claunch-n95vg.1: a stacked record names its parent's branch as the base,
+    # but the work can land on the trunk instead -- the PR was retargeted to
+    # master, or the stack went straight there. The ``landed`` node asks
+    # master and answers "landed" while asking only ``<remote>/<base>`` read
+    # "not yet" forever (s7458-n, run 20261130-073915-12b25b). Remember the
+    # record's remote default target as a second question; it is answered
+    # only when the base does not hold the tip, and never for an explicit
+    # --target, which names the ref the caller meant to measure.
+    if base != DEFAULT_TARGET:
+        args.landing_fallback = f"{remote}/{DEFAULT_TARGET}"
     return None
 
 
@@ -1234,6 +1244,25 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"landed: {args.target} contains {tip[:12]}"
                   + _subject(repo, how, tip))
             return 0
+        # The record's base did not hold the tip. A stacked base can stay
+        # behind while the work lands on the trunk, so ask the record's
+        # remote default target too -- but only when the record built this
+        # target (an explicit --target has no fallback) and only after the
+        # same fetch that refreshed the base. Both refs are named: a reader
+        # with only the log has to be able to see which one answered.
+        fallback = getattr(args, "landing_fallback", None)
+        if fallback and _git(repo, "rev-parse", "--verify", "--quiet", fallback).returncode == 0:
+            if _git(repo, "merge-base", "--is-ancestor", tip, fallback).returncode == 0:
+                print(
+                    f"landed via {fallback} (base {args.target} did not contain "
+                    f"{tip[:12]})",
+                    file=sys.stderr,
+                )
+                print(
+                    f"landed: {fallback} contains {tip[:12]}"
+                    + _subject(repo, how, tip)
+                )
+                return 0
         # An unreadable target is not the answer "not yet".
         if _git(repo, "rev-parse", "--verify", args.target).returncode != 0:
             print(
