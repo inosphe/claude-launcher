@@ -8008,6 +8008,19 @@ def _due_probes(r: Run) -> Dict[str, Any]:
     return {iid: r.node_of(iid) for iid in r.inst if _probe_due(r, iid)}
 
 
+def _one_shot_probe(node: ir.Node) -> bool:
+    """Whether a probed wait can poll only once before its deadline: plain
+    numbers with ``poll`` (default 60) no shorter than ``seconds``. A paced
+    poll or deadline is never one-shot (claunch-1uvx5.5)."""
+    if node.get("poll_pace") or node.get("seconds_pace"):
+        return False
+    poll, seconds = node.get("poll"), node.get("seconds")
+    poll = 60 if poll is None else poll
+    if not isinstance(poll, (int, float)) or not isinstance(seconds, (int, float)):
+        return False
+    return poll >= seconds
+
+
 def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                probe_results: Optional[Dict[str, Any]] = None) -> int:
     """Fire everything due at ``r.now``; returns how many things moved.
@@ -8068,11 +8081,36 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                 continue
             if inst.get("await") == AW_WAIT:
                 due = frame.get("due")
-                if due is not None and r.now >= due:
+                # A probed wait whose deadline passed before its probe was
+                # ever asked -- the clock's pass reached this run later than
+                # ``seconds`` after entry (one pass runs every slot's probes in
+                # turn) -- applies the answer in hand first: a timeout says
+                # "no 0 within seconds", which an unasked probe has not said.
+                # Only the first poll, only when this tick measured it, and only
+                # for a one-shot probe -- ``poll`` no shorter than ``seconds``,
+                # so a second poll never fits before the deadline (claunch-1uvx5.5:
+                # improv-worker-v2's merge-measure, landing-channel, workspace
+                # and landed rechecks). A polling wait (poll < seconds) keeps
+                # its deadline as it was: a late pass ends it as timeout.
+                first_poll = (due is not None and r.now >= due and _probing(node)
+                              and not node.get("checks")
+                              and _one_shot_probe(node)
+                              and not int(frame.get("polls") or 0)
+                              and ((probe_results is not None and iid in probe_results)
+                                   or (probe_runner is not None and probe_results is None))
+                              and _probe_due(r, iid))
+                if due is not None and r.now >= due and not first_poll:
                     if _probing(node):
                         # with a probe, seconds is the upper bound (doc 2.3, wait)
                         value = {"seconds": node.get("seconds"),
                                  "polls": int(frame.get("polls") or 0)}
+                        # The last "not yet" answer (exit 1) and its output
+                        # tail, so a one-shot probe whose 1 is a verdict
+                        # (claunch-1uvx5.5: improv-worker-v2's merge-measure)
+                        # hands the output to the step that acts on it.
+                        if not node.get("checks") and "waiting_output" in frame:
+                            value["exit"] = 1
+                            value["output"] = frame.get("waiting_output")
                         if node.get("checks"):
                             value["checks"] = frame.get("checks")
                             r.emit("checks_expired", node=node.id, instance=iid,

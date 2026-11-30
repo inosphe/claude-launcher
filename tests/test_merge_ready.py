@@ -1922,6 +1922,24 @@ def test_fetch_of_a_local_only_target_cannot_tell(repo, capsys):
     assert "not a remote-tracking branch" in capsys.readouterr().err
 
 
+def test_fetch_if_remote_takes_a_local_target_without_refusing(repo, capsys):
+    """improv-worker-v2's merge-measure probe runs one command for every
+    landing medium (claunch-1uvx5.5): a local target is measured as is."""
+    plain = _run(repo, "--branch", "clean-branch", "--target", "clean-target")
+    capsys.readouterr()
+    code = _run(repo, "--branch", "clean-branch", "--target", "clean-target",
+                "--fetch-if-remote")
+    assert code == plain != merge_ready.CANNOT_TELL
+    assert "not a remote-tracking branch" not in capsys.readouterr().err
+
+
+def test_fetch_if_remote_fetches_a_remote_target(tmp_path, capsys):
+    worker = _build_remote_base(tmp_path)
+    code = _run(worker, "--fetch-if-remote")
+    out = capsys.readouterr().out
+    assert code == merge_ready.REMEASURE, out
+
+
 # --------------------------------------------------------------------------- #
 # an advance the candidate's tests do not read (claunch-qwp1g)
 # --------------------------------------------------------------------------- #

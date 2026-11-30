@@ -60,6 +60,15 @@ def _find(tree: Any, key: str, value: Any) -> Any:
     return None
 
 
+def _keyed(tree: Any) -> Any:
+    """PyYAML reads a bare ``on:`` key as ``True``; give it its name back."""
+    if isinstance(tree, dict):
+        return {("on" if k is True else k): _keyed(v) for k, v in tree.items()}
+    if isinstance(tree, list):
+        return [_keyed(v) for v in tree]
+    return tree
+
+
 def _stub(name: str, returns: Dict[str, Any]) -> Dict[str, Any]:
     return {"title": name, "prompt": name, "done_when": name,
             "returns": returns, "effects": []}
@@ -107,7 +116,15 @@ def _chart(tmp_path):
     flow = {
         "cflow": 2, "name": "request-cycle-drive",
         "returns": land["returns"],
+        # the gate is measured through merge-measure (claunch-1uvx5.5); a moved
+        # worktree sends every measure to the merge-ready task, which this
+        # drive scripts. The probe's own routes are pinned in
+        # tests/test_merge_ready_stale_gate.py.
+        "data": {"workspace_move": {"worktree": "/elsewhere"},
+                 "merge_gate": {"code": None, "verdict": None, "target": None,
+                                "output": None, "by": None}},
         "procedures": {
+            "merge-measure": _keyed(doc["procedures"]["merge-measure"]),
             "land": {
                 "returns": land["returns"],
                 "body": [{"id": "submit",

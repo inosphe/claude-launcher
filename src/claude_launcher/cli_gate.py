@@ -69,7 +69,21 @@ GATES = {
     # 0 a verdict (first stdout line `verdict: land|skip|confirm`), 2 cannot
     # tell. `--record-head` prints the HEAD a work starts from.
     "abandoned-pr": "abandoned_pr",
+    # Is this branch aligned with its integration target? improv-worker-v2's
+    # merge-measure probe (claunch-1uvx5.5). 0 ready, 1 re-measure, 2 cannot
+    # tell, 3 rebase, 5 landed (--landed-exit), 6 retired. Checkout-only: see
+    # CHECKOUT_ONLY.
+    "merge-ready": "merge_ready",
 }
+
+#: Gates that exist only as a claude-launcher checkout's ``tools/`` script,
+#: with no packaged module. ``tools/merge_ready.py`` measures this
+#: repository's own landing preconditions (its test tiers, its gate files,
+#: its receipts) and has no meaning elsewhere. Outside a checkout the
+#: dispatcher answers 2, "cannot tell", with the reason -- never a verdict:
+#: a workflow's probe on it then falls back to its agent step, which measures
+#: the repository by its own means (claunch-1uvx5.5).
+CHECKOUT_ONLY = frozenset({"merge_ready"})
 
 
 def script_in_tree(module: str, root: Path) -> Optional[Path]:
@@ -109,6 +123,12 @@ def run_gate(name: str, args: List[str], cwd: Optional[str] = None) -> int:
     script = checkout_script(module, cwd)
     if script is not None:
         return subprocess.run([sys.executable, str(script), *args], cwd=cwd).returncode
+    if module in CHECKOUT_ONLY:
+        print(f"cannot tell: `claunch gate {name}` runs tools/{module}.py of a "
+              "claude-launcher checkout, and this directory is not in one; "
+              "measure this repository by its own means", file=sys.stderr)
+        print("exit: 2")
+        return 2
     impl = importlib.import_module(f"claude_launcher.gates.{module}")
     return int(impl.main(args) or 0)
 

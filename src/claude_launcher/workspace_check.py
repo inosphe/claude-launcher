@@ -79,10 +79,12 @@ this obeys and the three shipped gates that broke before it existed.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any, Mapping, Optional
 from urllib.parse import urlencode
 
 from . import daemon_client
@@ -468,10 +470,66 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
                     help="the directory to judge (default: the working directory)")
     ap.add_argument("--board-cwd", default="",
                     help="resolve the issue on this directory's board only")
+    ap.add_argument("--from-run", action="store_true",
+                    help="take the arguments a v2 probe cannot spell from the run's "
+                         f"data: --cwd/--board-cwd from {RUN_MOVE_ENV} (worktree, "
+                         f"board_cwd; null worktree = the working directory) and the "
+                         f"issue from {RUN_CLAIM_ENV} (issue; null = --no-issue). "
+                         "Arguments given explicitly win (claunch-1uvx5.5)")
+
+
+#: The run data a v2 probe carries (``runtime.verify_env``): the session's
+#: work location and the round's claim. ``--from-run`` reads them so the
+#: engine can run the check itself instead of an agent copying the values
+#: into a command (improv-worker-v2 ``workspace-check``, claunch-1uvx5.5).
+RUN_MOVE_ENV = "CFLOW_DATA_WORKSPACE_MOVE"
+RUN_CLAIM_ENV = "CFLOW_DATA_CLAIM"
+
+
+def apply_run_data(args: argparse.Namespace,
+                   env: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Fill ``args`` from the run data for ``--from-run``. Returns why it
+    cannot (an unreadable value), or None. A value that is absent reads as
+    "no work location recorded" / "no issue" -- the same reading the
+    workflow's prompt gave the agent."""
+    env = os.environ if env is None else env
+
+    def load(name: str) -> Any:
+        text = (env.get(name) or "").strip()
+        if not text:
+            return {}
+        try:
+            return json.loads(text)
+        except ValueError:
+            raise ValueError(f"{name} is not JSON")
+
+    try:
+        move, claim = load(RUN_MOVE_ENV), load(RUN_CLAIM_ENV)
+    except ValueError as exc:
+        return str(exc)
+    if not isinstance(move, dict) or not isinstance(claim, dict):
+        return f"{RUN_MOVE_ENV} / {RUN_CLAIM_ENV} must be objects"
+    worktree = str(move.get("worktree") or "")
+    if worktree and not args.cwd:
+        args.cwd = worktree
+        if not args.board_cwd:
+            args.board_cwd = str(move.get("board_cwd") or "")
+    if not args.issue and not args.no_issue:
+        issue = str(claim.get("issue") or "")
+        if issue:
+            args.issue = issue
+        else:
+            args.no_issue = True
+    return None
 
 
 def check(args: argparse.Namespace) -> int:
     """Measure the location without starting or modifying the daemon."""
+    if getattr(args, "from_run", False):
+        why = apply_run_data(args)
+        if why:
+            print(f"cannot tell: --from-run: {why}")
+            return 2
     here = os.path.abspath(args.cwd or os.getcwd())
     here_repo = repo_of(here)
     board_cwd = getattr(args, "board_cwd", "")

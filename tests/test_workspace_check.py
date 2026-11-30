@@ -801,3 +801,51 @@ def test_cli_help_runs_outside_the_launcher_checkout(tmp_path):
     assert proc.returncode == 0, proc.stderr
     for option in ("--session", "--issue", "--cwd", "--board-cwd"):
         assert option in proc.stdout
+
+
+# --------------------------------------------------------------------------- #
+# --from-run: the arguments a v2 probe cannot spell (claunch-1uvx5.5)
+# --------------------------------------------------------------------------- #
+def _ns(*argv):
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    workspace_check.add_arguments(ap)
+    return ap.parse_args(list(argv))
+
+
+def test_from_run_reads_the_location_and_the_claim():
+    import json
+
+    args = _ns("--from-run")
+    env = {workspace_check.RUN_MOVE_ENV: json.dumps({"worktree": "/w", "board_cwd": "/b"}),
+           workspace_check.RUN_CLAIM_ENV: json.dumps({"issue": "claunch-aaaaa"})}
+    assert workspace_check.apply_run_data(args, env) is None
+    assert (args.cwd, args.board_cwd, args.issue, args.no_issue) == (
+        "/w", "/b", "claunch-aaaaa", False)
+
+
+def test_from_run_without_a_move_or_an_issue_is_here_and_no_issue():
+    import json
+
+    args = _ns("--from-run")
+    env = {workspace_check.RUN_MOVE_ENV: json.dumps({"worktree": None}),
+           workspace_check.RUN_CLAIM_ENV: json.dumps({"issue": None})}
+    assert workspace_check.apply_run_data(args, env) is None
+    assert (args.cwd, args.board_cwd, args.issue, args.no_issue) == ("", "", "", True)
+
+
+def test_from_run_leaves_explicit_arguments_alone():
+    import json
+
+    args = _ns("--from-run", "--cwd", "/mine", "--issue", "claunch-bbbbb")
+    env = {workspace_check.RUN_MOVE_ENV: json.dumps({"worktree": "/w", "board_cwd": "/b"}),
+           workspace_check.RUN_CLAIM_ENV: json.dumps({"issue": "claunch-aaaaa"})}
+    assert workspace_check.apply_run_data(args, env) is None
+    assert (args.cwd, args.board_cwd, args.issue) == ("/mine", "", "claunch-bbbbb")
+
+
+def test_from_run_with_unreadable_data_cannot_tell(monkeypatch, capsys):
+    monkeypatch.setenv(workspace_check.RUN_MOVE_ENV, "{not json")
+    assert workspace_check.check(_ns("--from-run")) == 2
+    assert "cannot tell: --from-run" in capsys.readouterr().out

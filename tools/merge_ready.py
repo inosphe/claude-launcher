@@ -480,7 +480,8 @@ def _target(repo: Path, branch: str) -> Tuple[str, str]:
     return integration_target.integration_target(repo, branch)
 
 
-def _fetch_target(repo: Path, target: str) -> Tuple[Optional[str], str]:
+def _fetch_target(repo: Path, target: str, *,
+                  local_ok: bool = False) -> Tuple[Optional[str], str]:
     """Fetch the remote that ``target`` tracks, so the verdict is current.
 
     The PR variant of the worker (improv-worker-remote) points its upstream at
@@ -491,6 +492,11 @@ def _fetch_target(repo: Path, target: str) -> Tuple[Optional[str], str]:
     git expands it, and the remote is the longest remote name that prefixes
     the expansion. Returns ``(remote, expanded)`` or ``(None, why)`` --
     ``landed_check.py`` spells the same helper for the same reason.
+
+    ``local_ok`` (``--fetch-if-remote``) answers ``("", expanded)`` for a
+    target that is not a remote-tracking branch instead of a refusal: there
+    is nothing to fetch, and a local target is current without one. A fetch
+    that fails is still a refusal.
     """
     full = _git(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", target)
     name = full.stdout.strip() if full.returncode == 0 and full.stdout.strip() else target
@@ -504,6 +510,8 @@ def _fetch_target(repo: Path, target: str) -> Tuple[Optional[str], str]:
             if proc.returncode != 0:
                 return None, f"git fetch {remote} failed: {proc.stderr.strip() or 'unknown error'}"
             return remote, name
+    if local_ok:
+        return "", name
     return None, (
         f"{target!r} ({name}) is not a remote-tracking branch of this repository "
         f"(remotes: {', '.join(names) or 'none'}), so --fetch has nothing to fetch"
@@ -2103,6 +2111,17 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         ),
     )
     parser.add_argument(
+        "--fetch-if-remote",
+        action="store_true",
+        help=(
+            "--fetch when the target is a remote-tracking branch, and no fetch "
+            "(no refusal) when it is a local one. For a caller that cannot "
+            "know which the upstream is -- improv-worker-v2's merge-measure "
+            "probe runs one command for every landing medium "
+            "(claunch-1uvx5.5). A fetch that fails still cannot tell."
+        ),
+    )
+    parser.add_argument(
         "--deps",
         action="store_true",
         help=(
@@ -2136,9 +2155,10 @@ def _answer(argv: Optional[List[str]] = None) -> int:
             repo, repo_how = other, why
             branch_elsewhere = ""
 
-    if args.fetch:
+    if args.fetch or args.fetch_if_remote:
         target_name = args.target or _target(repo, args.branch)[0]
-        remote, why = _fetch_target(repo, target_name)
+        remote, why = _fetch_target(repo, target_name,
+                                    local_ok=args.fetch_if_remote and not args.fetch)
         if remote is None:
             print(f"cannot tell: {why}", file=sys.stderr)
             return CANNOT_TELL

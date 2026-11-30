@@ -1,19 +1,25 @@
 """already-merged: a round whose commits are already in the target lands
-without a person.
+without a person -- and without an agent's turn.
 
 claunch-yzwut.2 (user instruction, thread th-e4c394). When a round's commits
 reached the integration target by another route (a person merged the PR,
 another branch carried them), ``land``'s ``landing`` sees delta 0 and
 escalates, and the question ends in front of a person -- who picks
 ``merge-by-person`` or ``hold`` every time. ``already-merged`` sits right
-before ``landing`` and lets an agent decide that one case: the driver, or its
-parent worker through ``flow_select`` on the child's scope. Every other gate
-stays a person's.
+before ``landing`` and closes that one case.
 
-The drive below runs the real ``already-merged`` node from the packaged file
-inside the smallest ``land`` that has its shape. ``confirm-landed`` (a daemon
-probe in the real file) and ``landing`` (whose own behaviour other modules
-pin) are stand-ins.
+It used to be an agent's choice (``chooser: agent``) whose prompt was three
+commands; the answer is one exit code, so the engine measures it now
+(claunch-1uvx5.4): both places -- ``already-merged`` before ``landing`` and
+``landing-target-already-merged`` at the head of the no-target branch
+(claunch-gukrf) -- call ``landing-target-landed-recheck``, the procedure the
+person's answers already run through (claunch-az237.6). Its probe is
+``claunch gate landed-check --tip --landing``; a ``0`` with a commit on
+record goes through ``confirm-landed`` to ``landed``, anything else goes on.
+
+The drives below run the packaged procedures (recheck, confirm-landed,
+landing-status, landed-unclear and the ``landed`` record) inside the
+smallest ``land`` that has the shape; only the probes are stubbed.
 """
 
 from __future__ import annotations
@@ -33,6 +39,15 @@ def _doc() -> Dict[str, Any]:
     return yaml.safe_load(V2.read_text(encoding="utf-8"))
 
 
+def _keyed(tree: Any) -> Any:
+    """PyYAML reads a bare ``on:`` key as ``True``; give it its name back."""
+    if isinstance(tree, dict):
+        return {("on" if k is True else k): _keyed(v) for k, v in tree.items()}
+    if isinstance(tree, list):
+        return [_keyed(v) for v in tree]
+    return tree
+
+
 def _land_body(doc: Dict[str, Any]) -> List[Any]:
     return doc["procedures"]["land"]["body"]
 
@@ -42,140 +57,6 @@ def _node(body: List[Any], node_id: str) -> Dict[str, Any]:
         if isinstance(item, dict) and item.get("id") == node_id:
             return item
     raise AssertionError(f"land lost {node_id}")
-
-
-def _stub(title: str, returns: Dict[str, Any]) -> Dict[str, Any]:
-    return {"title": title, "prompt": title, "done_when": title,
-            "returns": returns, "effects": []}
-
-
-def _chart(tmp_path):
-    doc = _doc()
-    gate = _node(_land_body(doc), "already-merged")
-    nodes = {
-        "branch-setup": _stub("branch setup", {"ok": {"base_hash": "str"}}),
-        "landed": _stub("landed", {"ok": {"tip": "str", "merge": "str", "target": "str"}}),
-        "landing-stand-in": _stub("landing", {"ok": {}}),
-    }
-    flow = {
-        "cflow": 2, "name": "already-merged-drive",
-        "data": {"landing": {"medium": "pr", "remote": "origin", "repo": "h/o/r",
-                             "base": "master", "pr_url": None, "pr_number": None}},
-        "procedures": {
-            "confirm-landed": {"body": ["landed"]},
-            # the real procedure: the landed branch writes the final status
-            # into ``data.landing`` right after the check (claunch-ijkge.4.1.1)
-            "landing-status": doc["procedures"]["landing-status"],
-            "land": {
-                "returns": doc["procedures"]["land"]["returns"],
-                "body": [gate, "landing-stand-in",
-                         {"return": "blocked", "value": {"reason": "went on to landing"}}],
-            },
-        },
-        "nodes": nodes,
-        "body": ["branch-setup", {"id": "land-call", "call": "land", "bind": "land_out"}],
-    }
-    return frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
-                                 resolve_include=layers.resolver(str(tmp_path)))
-
-
-def _drive(tmp_path, monkeypatch, option: str, *, parent: bool = False):
-    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
-    st = runtime.start(_chart(tmp_path), caps={}, driver="w1",
-                       driver_parent="p1" if parent else "", **kw)
-    path: List[str] = []
-    for _ in range(20):
-        if st.get("choices"):
-            choice = st["choices"][0]
-            path.append(choice["label"])
-            if parent:
-                st = runtime.select(choice["instance"], option, "measured", by="p1",
-                                    caller=runtime.CALLER_PARENT, **kw)
-            else:
-                st = runtime.select(choice["instance"], option, "measured", **kw)
-            continue
-        if not st.get("tasks"):
-            break
-        task = st["tasks"][0]
-        label = task["label"].rsplit("/", 1)[-1]
-        path.append(label)
-        value: Dict[str, Any] = {}
-        if label == "branch-setup":
-            value = {"base_hash": "b0"}
-        elif label == "landed":
-            value = {"tip": "b1", "merge": "m1", "target": "origin/master"}
-        st = runtime.report(task["instance"], "ok", value, **kw)
-    return path, runtime.status(**kw)
-
-
-def test_an_already_merged_round_lands_without_any_person_question(tmp_path, monkeypatch):
-    path, st = _drive(tmp_path, monkeypatch, "landed")
-    assert path == ["branch-setup", "already-merged", "landed"], path
-    # a non-ok outcome at the top ends the run "failed" and keeps the outcome
-    assert st["status"] in ("done", "failed"), st
-    assert st["outcome"] == "landed"
-    assert st["value"]["merge"] == "m1"
-    assert not st.get("asks")
-
-
-def test_a_not_merged_round_goes_on_to_the_landing_it_had(tmp_path, monkeypatch):
-    path, st = _drive(tmp_path, monkeypatch, "not-landed")
-    assert path == ["branch-setup", "already-merged", "landing-stand-in"], path
-    assert st["outcome"] == "blocked"
-    assert st["value"]["reason"] == "went on to landing"
-
-
-def test_the_parent_worker_may_pick_it(tmp_path, monkeypatch):
-    path, st = _drive(tmp_path, monkeypatch, "landed", parent=True)
-    assert path == ["branch-setup", "already-merged", "landed"], path
-    assert st["outcome"] == "landed"
-
-
-def test_the_gate_is_an_agent_choice_with_two_answers():
-    gate = _node(_land_body(_doc()), "already-merged")["choose"]
-    assert gate.get("chooser", "agent") == "agent"
-    assert gate["require_reason"] is True
-    assert set(gate["options"]) == {"landed", "not-landed"}
-
-
-def test_it_stands_right_before_landing():
-    ids = [item.get("id") for item in _land_body(_doc()) if isinstance(item, dict)]
-    assert ids.index("already-merged") + 1 == ids.index("landing"), ids
-
-
-def test_landed_goes_through_the_same_machine_check_as_already_landed():
-    doc = _doc()
-    gate = _node(_land_body(doc), "already-merged")["choose"]["options"]["landed"]["then"]
-    assert gate[0] == {"call": "confirm-landed"}
-    # the check's ok branch records the status it just confirmed
-    # (claunch-ijkge.4.1.1), then ends the round as landed
-    assert gate[1] == {"call": "landing-status", "bind": "landing",
-                       "with": {"landing": "$data.landing", "status": "merged"}}
-    assert gate[2]["return"] == "landed"
-    probe = doc["procedures"]["confirm-landed"]["body"]["par"]["branches"]["probe"]
-    assert "claunch gate landed-check" in probe["wait"]["probe"]
-
-
-def test_the_person_gates_stay_a_persons():
-    doc = _doc()
-    nodes = doc["nodes"]
-    assert nodes["landing-review"]["ask"]["otherwise"] == "human"
-    assert nodes["landing-review-leader"]["ask"]["otherwise"] == "human"
-    topic = doc["procedures"]["landing-target-gate"]
-    assert "merge-by-person" in yaml.safe_dump(topic, allow_unicode=True)
-
-
-# --------------------------------------------------------------------------- #
-# claunch-gukrf: the same judgement AFTER the sixth check said "no target"
-# --------------------------------------------------------------------------- #
-def _no_target_gate(doc: Dict[str, Any]) -> Dict[str, Any]:
-    """The agent's choice at the head of ``land``'s ``no-target`` branch."""
-    tree = _find_land(doc, "landing-target")
-    for item in tree["seq"]:
-        if isinstance(item, dict) and item.get("id") == "landing-target-already-merged":
-            return item
-    raise AssertionError("land's no-target branch lost the already-merged choice")
 
 
 def _find_land(doc: Dict[str, Any], node_id: str) -> Dict[str, Any]:
@@ -199,21 +80,40 @@ def _find_land(doc: Dict[str, Any], node_id: str) -> Dict[str, Any]:
     return found
 
 
-def test_no_target_lets_the_agent_close_a_round_that_landed_meanwhile():
-    """The measured case (claunch-gukrf, s6900): the round's ``already-merged``
-    gate answered ``not-landed`` at 06:35 -- truthfully -- and the leader merged
-    the branch afterwards. The no-target branch then asked a person, who chose
-    ``merge-by-person``, which means "a person merges this by hand" -- not what
-    had happened. This choice closes that case without a person."""
-    gate = _no_target_gate(_doc())["choose"]
-    assert gate.get("chooser", "agent") == "agent"
-    assert gate["require_reason"] is True
-    assert set(gate["options"]) == {"landed", "not-landed"}, sorted(gate["options"])
+def _no_target_gate(doc: Dict[str, Any]) -> Dict[str, Any]:
+    tree = _find_land(doc, "landing-target")
+    for item in tree["seq"]:
+        if isinstance(item, dict) and item.get("id") == "landing-target-already-merged":
+            return item
+    raise AssertionError("land's no-target branch lost the already-merged check")
+
+
+def _stub(title: str, returns: Dict[str, Any]) -> Dict[str, Any]:
+    return {"title": title, "prompt": title, "done_when": title,
+            "returns": returns, "effects": []}
+
+
+# --------------------------------------------------------------------------- #
+# shape
+# --------------------------------------------------------------------------- #
+def test_both_places_call_the_recheck_instead_of_asking_an_agent():
+    doc = _doc()
+    gate = _node(_land_body(doc), "already-merged")
+    assert gate == {"id": "already-merged", "call": "landing-target-landed-recheck"}, gate
+    assert _no_target_gate(doc) == {"id": "landing-target-already-merged",
+                                    "call": "landing-target-landed-recheck"}
+    # the agent's re-check task the old choice needed is gone with it
+    assert "already-merged-check" not in doc["nodes"]
+
+
+def test_it_stands_right_before_landing():
+    ids = [item.get("id") for item in _land_body(_doc()) if isinstance(item, dict)]
+    assert ids.index("already-merged") + 1 == ids.index("landing"), ids
 
 
 def test_it_stands_before_the_replay_the_re_measure_and_the_person_gate():
     """A recorded ``merge-by-person`` replays as ``blocked``; a merge that
-    happened afterwards would be invisible to it forever. So this choice comes
+    happened afterwards would be invisible to it forever. So the check comes
     first -- before the replay, the re-measure and the person's question."""
     tree = _find_land(_doc(), "landing-target")
     ids = [item.get("id") for item in tree["seq"] if isinstance(item, dict)]
@@ -223,119 +123,146 @@ def test_it_stands_before_the_replay_the_re_measure_and_the_person_gate():
     assert ids.index("landing-target-reroute") > ids.index("landing-target-retry")
 
 
-def test_not_merged_is_an_empty_tree_so_the_rest_of_the_branch_runs():
-    """Choosing ``not-landed`` must not end the round: the replay, re-measure
-    and person's gate are still the fallback, and they are the nodes after
-    this choice in the same seq."""
-    option = _no_target_gate(_doc())["choose"]["options"]["not-landed"]
-    assert option["then"] == []
-
-
-def test_landed_cannot_be_taken_by_a_round_with_no_commit():
-    """The question is about a commit. A round that made none (an analysis
-    round) has nothing for the gate to measure, so the option is unavailable
-    rather than a trap the agent walks into and gets refused from."""
-    option = _no_target_gate(_doc())["choose"]["options"]["landed"]
-    assert option["when"] == "$data.commit.tip"
-
-
-def test_landed_re_measures_the_named_commit_before_it_ends_the_round():
-    """The agent's answer is checked by the same machine question the
-    workflow's own landed-wait asks (claunch-gukrf: "the daemon's mechanical
-    judgement as a backstop"). ``already-merged-check`` runs the gate with
-    ``--tip`` -- the round's own commit -- before ``confirm-landed``."""
+def test_the_recheck_measures_the_rounds_commit_once_and_confirms_before_landed():
     doc = _doc()
-    then = _no_target_gate(doc)["choose"]["options"]["landed"]["then"]
-    assert then[0] == "already-merged-check", then
-    assert {"call": "confirm-landed"} in then, then
-    node = doc["nodes"]["already-merged-check"]
-    assert node["verify"] == "claunch gate landed-check --tip"
-    # the verify names the run's commit through the probe environment, not a
-    # shell expansion (cmd.exe does not read $VAR)
-    assert "$" not in node["verify"], node["verify"]
+    body = doc["procedures"]["landing-target-landed-recheck"]["body"]
+    probe = body[0]["wait"]
+    assert probe["probe"] == "claunch gate landed-check --tip --landing"
+    assert probe["undecided_max"] == 1
+    route = body[1]["cond"]
+    # landed only with a commit on record and the probe's 0
+    assert "$data.commit.tip" in route[0]["if"] and "'ok'" in route[0]["if"]
+    then = route[0]["then"]
+    assert then[0] == {"call": "confirm-landed"}
+    assert then[1] == {"call": "landing-status", "bind": "landing",
+                       "with": {"landing": "$data.landing", "status": "merged"}}
+    assert then[2]["return"] == "landed"
+    confirm = doc["procedures"]["confirm-landed"]["body"]["par"]["branches"]["probe"]
+    assert "claunch gate landed-check" in confirm["wait"]["probe"]
 
 
-def test_the_check_task_is_reported_before_the_round_ends_as_landed():
-    """``already-merged-check`` declares a result the branch reports, so a
-    verify that fails sends the task back instead of ending the round."""
+def test_the_person_gates_stay_a_persons():
     doc = _doc()
-    assert doc["nodes"]["already-merged-check"]["returns"] == {"ok": {"tip": "str"}}
-    then = _no_target_gate(doc)["choose"]["options"]["landed"]["then"]
-    status = [x for x in then if isinstance(x, dict) and x.get("call") == "landing-status"]
-    assert status and status[0]["bind"] == "landing", then
-    assert then[-1]["return"] == "landed", then
+    nodes = doc["nodes"]
+    assert nodes["landing-review"]["ask"]["otherwise"] == "human"
+    assert nodes["landing-review-leader"]["ask"]["otherwise"] == "human"
+    topic = doc["procedures"]["landing-target-gate"]
+    assert "merge-by-person" in yaml.safe_dump(topic, allow_unicode=True)
 
 
-def _no_target_chart(tmp_path, gate: Dict[str, Any]):
-    """The real ``landing-target`` choice inside the smallest flow that has its
-    shape. ``already-merged-check``, ``confirm-landed`` and ``landing-status``
-    are stand-ins; the fallback the ``not-landed`` answer reaches is one too."""
-    nodes = {
-        "already-merged-check": _stub("check", {"ok": {"tip": "str"}}),
-        # named ``landed`` because the branch's return reads
-        # ``$result.landed.value.merge`` -- the real procedure's node id
-        "landed": _stub("landed", {"ok": {"tip": "str", "merge": "str",
-                                          "target": "str"}}),
-        "fallback": _stub("fallback", {"ok": {}}),
+# --------------------------------------------------------------------------- #
+# drives
+# --------------------------------------------------------------------------- #
+def _chart(tmp_path, gate: Dict[str, Any], *, tip: Any = "b1"):
+    doc = _doc()
+    procs = {name: _keyed(doc["procedures"][name]) for name in (
+        "landing-target-landed-recheck", "confirm-landed", "landing-status",
+        "landed-unclear")}
+    procs["land"] = {
+        "returns": doc["procedures"]["land"]["returns"],
+        "body": [gate, "landing-stand-in",
+                 {"return": "blocked", "value": {"reason": "went on to landing"}}],
     }
     flow = {
-        "cflow": 2, "name": "no-target-already-merged-drive",
-        "data": {"commit": {"commits": ["b1"], "tip": "b1"},
-                 "landing": {"medium": "pr"}},
-        "procedures": {
-            "landing-status": _doc()["procedures"]["landing-status"],
-            # the real procedure is a daemon probe; its behaviour is pinned
-            # elsewhere (test_worker_v2_already_merged's own landed tests)
-            "confirm-landed": {"body": ["landed"]},
-            "land": {
-                "returns": _doc()["procedures"]["land"]["returns"],
-                "body": [gate, "fallback"],
-            },
-        },
-        "nodes": nodes,
+        "cflow": 2, "name": "already-merged-drive",
+        "include": doc["include"],
+        "collections": {"signals": doc["collections"]["signals"]},
+        "data": {"commit": {"commits": ["b1"] if tip else [], "tip": tip},
+                 "landing": {"medium": "pr", "remote": "origin", "repo": "h/o/r",
+                             "base": "master", "pr_url": None, "pr_number": None}},
+        "procedures": procs,
+        "nodes": {"landed": _keyed(doc["nodes"]["landed"]),
+                  "landing-stand-in": _stub("landing", {"ok": {}})},
         "body": [{"id": "land-call", "call": "land", "bind": "land_out"}],
     }
     return frontend.compile_text(yaml.safe_dump(flow, allow_unicode=True, sort_keys=False),
                                  resolve_include=layers.resolver(str(tmp_path)))
 
 
-def _drive_no_target(tmp_path, monkeypatch, option: str):
+def _drive(tmp_path, monkeypatch, gate: Dict[str, Any], landed_exit: int, *,
+           tip: Any = "b1"):
+    """Start the chart, let the recheck's probe answer ``landed_exit`` (and
+    confirm-landed's ``--require-clean`` probe 0), record ``landed`` when it
+    stands. Returns (task labels in order, probes run, status)."""
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
-    kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
-    chart = _no_target_chart(tmp_path, _no_target_gate(_doc()))
-    st = runtime.start(chart, caps={}, driver="w1", **kw)
+    kw = {"cwd": str(tmp_path), "scope": "m"}
+    st = runtime.start(_chart(tmp_path, gate, tip=tip), caps={}, driver="w1",
+                       now=1.0, **kw)
+    probes: List[str] = []
+
+    def probe(command, *a, **k):
+        text = " ".join(command) if isinstance(command, (list, tuple)) else str(command)
+        probes.append(text)
+        return (0, "") if "--require-clean" in text else (landed_exit, "")
+
     path: List[str] = []
-    for _ in range(20):
-        if st.get("choices"):
-            path.append(st["choices"][0]["label"])
-            st = runtime.select(st["choices"][0]["instance"], option, "measured", **kw)
-            continue
+    at = 2.0
+    for _ in range(12):
+        runtime.wait_tick(at, probe_runner=probe, **kw)
+        at += 1.0
+        st = runtime.status(**kw)
+        assert not st.get("choices"), st["choices"]
         if not st.get("tasks"):
-            break
+            if st["status"] != "running":
+                break
+            continue
         task = st["tasks"][0]
         label = task["label"].rsplit("/", 1)[-1]
         path.append(label)
-        if label == "already-merged-check":
-            value = {"tip": "b1"}
-        elif label == "landed":
+        value: Dict[str, Any] = {}
+        if label == "landed":
             value = {"tip": "b1", "merge": "m1", "target": "origin/master"}
-        else:
-            value = {}
-        st = runtime.report(task["instance"], "ok", value, **kw)
-    return path, runtime.status(**kw)
+        runtime.report(task["instance"], "ok", value, now=at, **kw)
+        if label == "landing-stand-in":
+            break
+    return path, probes, runtime.status(**kw)
 
 
-def test_a_landed_answer_closes_the_round_without_a_person(tmp_path, monkeypatch):
-    path, st = _drive_no_target(tmp_path, monkeypatch, "landed")
-    assert path == ["landing-target-already-merged", "already-merged-check",
-                    "landed"], path
-    assert st["status"] in ("done", "failed"), st
-    assert st["outcome"] == "landed"
+def test_an_already_merged_round_lands_without_a_choice(tmp_path, monkeypatch):
+    gate = _node(_land_body(_doc()), "already-merged")
+    path, probes, st = _drive(tmp_path, monkeypatch, gate, 0)
+    assert path == ["landed"], path
+    assert any("landed-check --tip --landing" in p for p in probes), probes
+    assert st["outcome"] == "landed", st
     assert st["value"]["merge"] == "m1"
     assert not st.get("asks")
 
 
-def test_a_not_merged_answer_goes_on_to_the_rest_of_the_branch(tmp_path, monkeypatch):
-    path, st = _drive_no_target(tmp_path, monkeypatch, "not-landed")
-    assert path == ["landing-target-already-merged", "fallback"], path
+def test_not_yet_goes_on_to_the_landing_it_had(tmp_path, monkeypatch):
+    gate = _node(_land_body(_doc()), "already-merged")
+    path, _probes, st = _drive(tmp_path, monkeypatch, gate, 1)
+    assert path == ["landing-stand-in"], path
+    assert st["outcome"] == "blocked"
+    assert st["value"]["reason"] == "went on to landing"
+
+
+def test_cannot_tell_is_not_landed(tmp_path, monkeypatch):
+    """``2`` (a commit this checkout lacks; a branch that never moved off its
+    base) is never pushed to ``landed``."""
+    gate = _node(_land_body(_doc()), "already-merged")
+    path, _probes, st = _drive(tmp_path, monkeypatch, gate, 2)
+    assert path == ["landing-stand-in"], path
+    assert st["outcome"] == "blocked"
+
+
+def test_a_round_with_no_commit_on_record_is_not_landed(tmp_path, monkeypatch):
+    """An analysis round has no commit to name: even a probe that says 0 does
+    not end it as landed (the recheck's guard on ``data.commit.tip``)."""
+    gate = _node(_land_body(_doc()), "already-merged")
+    path, _probes, st = _drive(tmp_path, monkeypatch, gate, 0, tip=None)
+    assert path == ["landing-stand-in"], path
+
+
+def test_the_no_target_check_closes_a_round_that_landed_meanwhile(tmp_path, monkeypatch):
+    """The measured case (claunch-gukrf, s6900): the round answered not
+    landed at first, the leader merged the branch afterwards, and the
+    no-target branch then asked a person. The same probe now closes it."""
+    path, _probes, st = _drive(tmp_path, monkeypatch, _no_target_gate(_doc()), 0)
+    assert path == ["landed"], path
+    assert st["outcome"] == "landed"
     assert not st.get("asks")
+
+
+def test_the_no_target_check_goes_on_when_not_merged(tmp_path, monkeypatch):
+    path, _probes, st = _drive(tmp_path, monkeypatch, _no_target_gate(_doc()), 1)
+    assert path == ["landing-stand-in"], path

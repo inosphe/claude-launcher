@@ -80,8 +80,9 @@ routing_slots:
 #   issue-decision        -> issue-decision         (ask-user)
 #   issue-adopt           -> issue-adopt
 #   issue-create          -> issue-create
-#   workspace-check       -> workspace-check        (choose, workspace)
-#   workspace-ok          -> workspace-ok           (mismatch -> on 핸들러)
+#   workspace-check       -> workspace-probe(wait), workspace-check(choose — 프로브가
+#                            판정 불가일 때만. claunch-1uvx5.5)
+#   workspace-ok          -> workspace-ok           (에이전트가 match를 골랐을 때만)
 #   workspace-gate        -> workspace-brief, workspace-gate
 #                            (brief가 판정 결과·권장안·이유를 정리하고 그
 #                            값을 게이트 질문이 싣는다 — ask: 사람)
@@ -99,7 +100,8 @@ routing_slots:
 #   stack-merge           -> cut-wait(wait), stack-merge
 #   landing               -> landing                (choose, when $params.allow)
 #   landing-review        -> landing-review, landing-review-leader (ask: 착지 요청을 받을 세션)
-#   rebase                -> merge-ready, rebase   (loop align — 리뷰 앞. code 1은
+#   rebase                -> merge-measure(엔진 프로브, 판정 불가면 merge-ready 작업),
+#                            rebase   (loop align — 리뷰 앞. code 1은
 #                            프리뷰를 만들지 않고 리뷰로 간다; 재측정은
 #                            integration-validation이 리뷰 뒤에 한다. claunch-ary2g)
 #   reviewer-ensure       -> reviewer-ensure
@@ -189,7 +191,8 @@ routing_slots:
 #                            feasibility-hold
 #                            (착수 정당성 점검 — worker-round의 batch 첫 자리, 일감·코딩
 #                            승인 앞. 부정 판정만 사람의 승인·거절에 선다. claunch-101wi)
-#   (v2 전용)              -> landing-channel(choose)
+#   (v2 전용)              -> landing-channel-probe(wait), landing-channel(choose — 프로브가
+#                            갈래를 정하지 못했을 때만. claunch-1uvx5.5), landing-channel-apply
 #                            (착지 요청 수신자와의 메시지 채널 점검 — land의 submit에서
 #                            integration-request·await-landing 바로 앞. claunch-101wi.
 #                            채널이 없으면 착지 대상 없음 질문(landing-target-gate,
@@ -198,16 +201,14 @@ routing_slots:
 #                            join-mesh: landing-channel-join-gate(ask: 사람, 300초
 #                            무응답 = 승인) 뒤 landing-channel-join-open이 그
 #                            메시에 가입해 수신자와만 잇는다. gds6-l9uv)
-#   (v2 전용)              -> already-merged(choose, agent)
-#                            (이미 머지된 회차 — land의 landing 바로 앞. 이 회차 커밋이
-#                            이미 통합 대상에 있으면 confirm-landed로 landed. 이 워커나
-#                            부모 워커가 고른다. claunch-yzwut.2)
-#   (v2 전용)              -> already-merged-check(task, verify)
-#                            (위 게이트가 지나간 뒤 「착지 요청을 받을 세션이 없다」로
-#                            선 회차가 그 사이 다른 세션의 머지로 이미 착지했는지 —
-#                            land의 no-target 갈래 첫 자리에서 에이전트가 고르고,
-#                            `claunch gate landed-check --tip`이 기계로 다시 잰다.
-#                            claunch-gukrf)
+#   (v2 전용)              -> already-merged(call landing-target-landed-recheck)
+#                            (이미 머지된 회차 — land의 landing 바로 앞. 엔진이
+#                            `claunch gate landed-check --tip --landing`을 한 번 재고,
+#                            0이면 confirm-landed로 landed. claunch-yzwut.2, claunch-1uvx5.4)
+#   (v2 전용)              -> landing-target-already-merged(call landing-target-landed-recheck)
+#                            (착지 대상 없음 갈래의 첫 자리 — 같은 프로브로 그 사이
+#                            다른 세션의 머지로 이미 착지했는지 잰다. claunch-gukrf,
+#                            claunch-1uvx5.4)
 #   (v2 전용)              -> category-tag, category-refresh
 #                            (워크스페이스 카테고리 배치 — intake 뒤·코딩 전과
 #                            wrapup 뒤. 세션의 wrap-up 임시본으로 남기고 사용자가
@@ -703,6 +704,15 @@ data:
   claim: {issue: null, how: null}
   workspace_move: {worktree: null, repository: null, branch: null, base: null,
                    base_hash: null, board_cwd: null, run_cwd: null}
+  # 정렬 게이트(tools/merge_ready.py)의 마지막 측정(claunch-1uvx5.5). merge-measure가
+  # 잴 때마다 덮어쓴다 — 엔진의 프로브가 쟀으면 by: probe, 에이전트 작업
+  # (merge-ready)이 쟀으면 by: agent. align·integration-gate-route와 rebase·
+  # gate-cannot-tell·integration-validation의 프롬프트가 이 값을 읽는다.
+  merge_gate: {code: null, verdict: null, target: null, output: null, by: null}
+  # 착지 요청 수신자와의 채널 판정(claunch-1uvx5.5). submit의 landing-channel-decide가
+  # 잴 때마다 덮어쓰고(state: connected | join-mesh | no-channel, by: probe | agent),
+  # landing-channel-apply가 그 값으로 갈래를 연다.
+  landing_channel: {state: null, by: null}
   # 이 회차의 착지 매체(landing-medium이 회차 시작에, pr-publish가 PR을 연 뒤
   # 채운다). integration-request의 push trigger가 pr_url·pr_number를 착지
   # 큐 레코드에 싣는다(claunch-yq80p.5). `at`은 착지 시각이다 — PR 탭이 이
@@ -4326,6 +4336,18 @@ nodes:
   merge-ready:
     title: 정렬 상태 측정 (merge_ready)
     prompt: |
+      이 작업은 merge-measure의 손 측정이다. 엔진의 프로브가 먼저 같은 게이트를
+      재고, 종료 코드가 0·1·3·5·6이면 이 작업은 서지 않는다(claunch-1uvx5.5).
+      여기 섰다면 셋 중 하나다: 프로브가 그 밖의 코드(2 판정 불가, 124 시간
+      초과, 126·127 실행 불가)를 냈다, 작업 위치가 런 디렉터리 밖이다, 기준
+      브랜치가 master가 아니다. 프로브(`claunch gate merge-ready`)는
+      claude-launcher 체크아웃에서만 tools/merge_ready.py를 돌리고, 그 밖의
+      저장소에서는 2를 낸다 — 그 저장소에 그 스크립트가 없으면 아래 명령 대신
+      그 저장소의 방식(대상 대비 rebase 필요 여부, 대상 이동 여부)으로 같은
+      코드 체계로 잰다. 프로브의 마지막 답(있으면):
+      종료 코드 `${result['merge-ready-probe'].value.exit}`,
+      출력 끝 `${result['merge-ready-probe'].value.output}`.
+
       통합 대상 대비 이 브랜치의 정렬 상태를 잰다. 판정은 손으로 하지 않는다 —
       상위와 내가 같은 명령으로 같은 답을 얻어야 왕복이 사라진다. 리더의
       preflight가 부르는 것과 같은 스크립트다:
@@ -4343,9 +4365,10 @@ nodes:
       반환한다. align이 rebase로 보낸다. 셸이 낸 코드(124 시간 초과,
       126·127 실행 불가, 128 이상 시그널)도 숫자 그대로 반환한다.
       출력 첫 줄이 `rebase: stale gate`면 대상이 이 게이트가 읽는 파일을
-      바꿨고 이 브랜치는 바꾸지 않았다는 뜻이다(code 3). 손으로 친 명령은
-      착지 상태를 `ready: landed -- ...`, exit 0으로 답한다 — 출력 첫 줄이 그
-      문구면 code를 5로 반환한다. 게이트를 `|| true`로 통과시키지 않는다.
+      바꿨고 이 브랜치는 바꾸지 않았다는 뜻이다(code 3). `--landed-exit`
+      없이 친 명령은 착지 상태를 `ready: landed -- ...`, exit 0으로 답한다 —
+      출력 첫 줄이 그 문구면 code를 5로 반환한다(`--landed-exit`를 붙이면
+      게이트가 5를 직접 낸다). 게이트를 `|| true`로 통과시키지 않는다.
       게이트 출력을 파이프로 자르지 마라 — `| tail -1` 은 종료 코드를 필터의
       값으로 바꾼다(파이프 뒤 `$?` 는 tail 의 0 이다). 잘라야 하면 마지막 줄의
       `exit: N` 을 읽어라. 이 게이트(`merge_ready.py`)는 자기 종료 코드를 출력 마지막 줄에 적는다.
@@ -4369,13 +4392,13 @@ nodes:
     ask:
       prompt: |
         정렬 게이트(`tools/merge_ready.py`)가 rebase로 풀리지 않는 답을 냈다:
-        종료 코드 ${result['merge-ready'].value.code} —
-        `${result['merge-ready'].value.verdict}` (대상 ${result['merge-ready'].value.target}).
+        종료 코드 ${data.merge_gate.code} —
+        `${data.merge_gate.verdict}` (대상 ${data.merge_gate.target}).
 
         게이트 출력(사유 줄):
 
         ```
-        ${result['merge-ready'].value.output}
+        ${data.merge_gate.output}
         ```
 
         code 2는 판정 불가다 — 대상 브랜치가 없다, upstream이 자기 원격
@@ -4405,8 +4428,14 @@ nodes:
   rebase:
     title: 정렬 (리뷰 전 — 충돌이면 rebase)
     prompt: |
-      측정 결과: 종료 코드 ${result['merge-ready'].value.code} —
-      `${result['merge-ready'].value.verdict}` (대상 ${result['merge-ready'].value.target}).
+      측정 결과: 종료 코드 ${data.merge_gate.code} —
+      `${data.merge_gate.verdict}` (대상 ${data.merge_gate.target}, 잰 쪽 ${data.merge_gate.by}).
+      게이트 출력:
+
+      ```
+      ${data.merge_gate.output}
+      ```
+
       일반적인 pull request 워크플로우와 같다 — 요청은 정렬 후에 한다.
       통합 대상 브랜치(상위 세션이 머지할 브랜치: 상위가 리더면 master,
       상위가 워커면 그 워커의 브랜치)가 내 브랜치의 분기점 이후 앞으로
@@ -4965,9 +4994,9 @@ nodes:
       냈을 때만 선다(claunch-ary2g). 표적 테스트가 이미 착지 트리에서 돌았고
       (targeted-test의 `--worktree`, claunch-ary2g.2) 그 뒤 대상이 움직이지
       않았으면 merge-ready가 그 영수증으로 0을 내므로 이 스텝은 서지 않는다. 측정 결과:
-        종료 코드 ${result['merge-ready'].value.code} —
-        `${result['merge-ready'].value.verdict}` (대상 ${result['merge-ready'].value.target})
-        ${result['merge-ready'].value.output}
+        종료 코드 ${data.merge_gate.code} —
+        `${data.merge_gate.verdict}` (대상 ${data.merge_gate.target})
+        ${data.merge_gate.output}
       충돌(3)·착지(5)·브라우저 job(6)은 루프가 이 스텝 앞에서 따로 처리한다.
       이 스텝에서 `git rebase`하지 않는다 — tip을 바꾸는 정렬은 submit의
       align/rebase가 맡고, 그 뒤 리뷰를 다시 받는다. 할 일은 프리뷰 머지를
@@ -6384,33 +6413,6 @@ nodes:
       ok: {tip: "str?", comment: str}
     effects: [board.write]
 
-  already-merged-check:
-    title: 이미 머지됐는지 기계로 다시 잰다 (에이전트의 landed 답)
-    prompt: |
-      이 회차의 커밋이 이미 통합 대상에 들어갔다는 답(landing-target-already-merged
-      의 landed)을 기계가 다시 잰다(claunch-gukrf). 넘기는 값은 이 런의 커밋이고
-      (`data.commit.tip`), 명령은 아래 검사와 같은 것이다:
-          claunch gate landed-check --tip
-      `--tip`에 값을 주지 않으면 런의 `data.commit`(JSON)에서 tip을 읽는다 —
-      프롬프트 환경변수 `CFLOW_DATA_COMMIT`이 그 값을 나르므로 셸이 JSON을
-      전개하지 않고 cmd.exe에서도 같은 명령이 된다.
-
-      종료 코드가 0이면 이 보고가 그대로 적용된다. 아니면 보고가 거절되어
-      명령의 출력 꼬리가 거절 사유로 돌아온다 — 그때는 아직 머지되지 않은
-      것이므로 이 갈래를 고른 것이 틀렸다. not-landed로 다시 고르고, 같은
-      seq가 이어지는 replay·재측정·사람 질문 경로로 간다(그 선택은 이 노드를
-      지나지 않는다).
-
-      보고에 실을 것: 명령과 종료 코드, 실린 대상 브랜치와 머지 커밋, 동결된 tip.
-    done_when: |
-      `claunch gate landed-check --tip`이 종료 코드 0으로 끝났고, 그 출력이 가리킨
-      대상 브랜치와 머지 커밋, 그리고 동결된 tip이 보고에 있다.
-    # --tip을 값 없이 준다: 값은 verify_env가 싣는 CFLOW_DATA_COMMIT에서 온다.
-    verify: claunch gate landed-check --tip
-    returns:
-      ok: {tip: str}
-    effects: [fs.read]
-
   # ── 자기 착지(merge-by-agent, claunch-yzwut) ───────────────────────────
   self-merge-prepare:
     title: 자기 착지 준비 (대상 고정 → rebase → 리뷰 유효성 → 재측정)
@@ -7096,109 +7098,124 @@ procedures:
     returns:
       ok: {issue: "str?", how: str}
     body:
-      id: issue-check
-      choose:
-        chooser: agent
-        require_reason: true
-        prompt: |
-          intake가 끝났다. 착수 전에 이 회차가 어느 일감(beads 이슈)의
-          것인지 확정한다. 판정은 기억이 아니라 기록으로 한다:
-          `claunch beads list --status in_progress --json`에 자기 세션
-          ($CLAUNCH_SESSION)이 assignee인 이슈가 있는가(intake의 전이가
-          실제로 보드에 쓰였는가), 없다면 오프닝에 join 안내(「너는
-          assignee가 아니다」)와 이슈 id가 있는가, 그것도 없다면 오프닝에
-          `no issue:`로 시작하는 줄이 있는가.
-          그 줄이 있으면 생성 요청이 명시적으로 무이슈를 답한 것이고, 줄
-          자체가 두 답 중 어느 쪽인지 말한다: 「wait for instructions」
-          (`--no-issue`, 웹 폼의 「No issue — wait for my instructions」,
-          바디 `beads: false`)이면 no-issue-wait, 「assign yourself」
-          (`--no-issue-auto`, 웹 폼의 「No issue — it picks its own off the
-          board」, 바디 `beads: "none-auto"`)이면 no-issue-auto다.
-          무엇을 확인해 무엇이 나왔는지 reason에 적는다 — 그 줄을 봤으면
-          어느 문구였는지 그대로 옮긴다.
-          판정이 모호하면 unclaimed를 고른다 — 탐색과 사용자 확정이 한 번
-          더 도는 쪽이, 이슈 없는 회차가 조용히 지나가는 쪽보다 싸다.
-          특히 `no issue:` 줄이 보이지 않으면 무이슈 지시로 읽지 않는다:
-          그 줄이 없다는 것은 요청이 무이슈였다는 뜻이 아니라 이슈가 서지
-          못했다는 뜻이고, 둘은 다른 사건이다.
-          `start issue pending:` 줄은 무이슈 답이 아니다: 시작 이슈를 나중에
-          지정받는 세션이고, intake가 지정받은 이슈를 잡았으면 claimed다. 그 줄이
-          있는데 이슈가 서 있지 않으면 고르지 않고 사용자나 부모에게 이슈 지정을
-          다시 요청한다.
-        options:
-          # 바인딩 확인(claunch-jx4xx): 이 노드를 지나면 사용자가 명시적으로
-          # 동의한 none(아래 unclaimed의 issue-decision)을 빼고 항상 이슈 id가
-          # 있다. 이슈 없이 시작한 회차는 착지 요청이 큐에 실리지 않아
-          # (`landing request routed`의 NOT queued) await-landing이 진행 없이
-          # 도는 사고가 났다(claunch-b7bvt, 루프 상한 연장 세 번).
-          claimed:
-            description: 이슈가 서 있다 — intake의 전이(assignee)거나 join 참가. intake-issue 보고의 issue가 비어 있으면 서 있는 것이 아니므로 오프닝 task로 이슈를 만든다
-            then:
-              cond:
-                - if: "$result['intake-issue'].value.issue == null"
+      # 결정된 경우는 엔진이 고른다(claunch-1uvx5.4). 이 회차의 이슈(intake-issue의
+      # 보고)가 시작 입력 issue — 데몬이 세션을 만들며 배정(take)하거나 참가(join)
+      # 시킨 Board 이슈 — 와 같으면 답은 claimed다: 보드 전이는 데몬이 이미
+      # 했고, 오프닝의 `no issue:` 줄은 이슈를 준 요청에는 붙지 않는다
+      # (daemon/beads.check_request가 둘을 함께 받지 않는다). 2026-11-28~30
+      # 측정에서 intake-issue 보고 42건 중 22건이 이 경우였고, 선택 41건이 전부
+      # claimed였다. 그 밖(다음 회차의 새 이슈, 시작 이슈 없음)은 지금까지처럼
+      # 에이전트가 보드와 오프닝을 읽고 고른다.
+      id: issue-check-route
+      cond:
+        - if: "$data.inputs.issue and $result['intake-issue'].value.issue == $data.inputs.issue"
+          then:
+            return: ok
+            value: {how: claimed, issue: "$data.inputs.issue"}
+        - else:
+            id: issue-check
+            choose:
+              chooser: agent
+              require_reason: true
+              prompt: |
+                intake가 끝났다. 착수 전에 이 회차가 어느 일감(beads 이슈)의
+                것인지 확정한다. 판정은 기억이 아니라 기록으로 한다:
+                `claunch beads list --status in_progress --json`에 자기 세션
+                ($CLAUNCH_SESSION)이 assignee인 이슈가 있는가(intake의 전이가
+                실제로 보드에 쓰였는가), 없다면 오프닝에 join 안내(「너는
+                assignee가 아니다」)와 이슈 id가 있는가, 그것도 없다면 오프닝에
+                `no issue:`로 시작하는 줄이 있는가.
+                그 줄이 있으면 생성 요청이 명시적으로 무이슈를 답한 것이고, 줄
+                자체가 두 답 중 어느 쪽인지 말한다: 「wait for instructions」
+                (`--no-issue`, 웹 폼의 「No issue — wait for my instructions」,
+                바디 `beads: false`)이면 no-issue-wait, 「assign yourself」
+                (`--no-issue-auto`, 웹 폼의 「No issue — it picks its own off the
+                board」, 바디 `beads: "none-auto"`)이면 no-issue-auto다.
+                무엇을 확인해 무엇이 나왔는지 reason에 적는다 — 그 줄을 봤으면
+                어느 문구였는지 그대로 옮긴다.
+                판정이 모호하면 unclaimed를 고른다 — 탐색과 사용자 확정이 한 번
+                더 도는 쪽이, 이슈 없는 회차가 조용히 지나가는 쪽보다 싸다.
+                특히 `no issue:` 줄이 보이지 않으면 무이슈 지시로 읽지 않는다:
+                그 줄이 없다는 것은 요청이 무이슈였다는 뜻이 아니라 이슈가 서지
+                못했다는 뜻이고, 둘은 다른 사건이다.
+                `start issue pending:` 줄은 무이슈 답이 아니다: 시작 이슈를 나중에
+                지정받는 세션이고, intake가 지정받은 이슈를 잡았으면 claimed다. 그 줄이
+                있는데 이슈가 서 있지 않으면 고르지 않고 사용자나 부모에게 이슈 지정을
+                다시 요청한다.
+              options:
+                # 바인딩 확인(claunch-jx4xx): 이 노드를 지나면 사용자가 명시적으로
+                # 동의한 none(아래 unclaimed의 issue-decision)을 빼고 항상 이슈 id가
+                # 있다. 이슈 없이 시작한 회차는 착지 요청이 큐에 실리지 않아
+                # (`landing request routed`의 NOT queued) await-landing이 진행 없이
+                # 도는 사고가 났다(claunch-b7bvt, 루프 상한 연장 세 번).
+                claimed:
+                  description: 이슈가 서 있다 — intake의 전이(assignee)거나 join 참가. intake-issue 보고의 issue가 비어 있으면 서 있는 것이 아니므로 오프닝 task로 이슈를 만든다
+                  then:
+                    cond:
+                      - if: "$result['intake-issue'].value.issue == null"
+                        then:
+                          - issue-create
+                          - return: ok
+                            value: {how: claimed, issue: "$result['issue-create'].value.issue"}
+                      - else:
+                          return: ok
+                          value: {how: claimed, issue: "$result['intake-issue'].value.issue"}
+                no-issue-wait:
+                  description: 오프닝의 `no issue:` 줄이 「wait for instructions」다 — 보드를 뒤지지 않는다. 오프닝 태스크가 목표이고, 태스크도 없으면 사용자가 지시를 줄 때까지 기다린다. 목표가 서면(intake가 끝났다) 그 목표로 이슈를 만든다 — 착지 요청은 이슈가 있어야 큐에 실린다
                   then:
                     - issue-create
                     - return: ok
-                      value: {how: claimed, issue: "$result['issue-create'].value.issue"}
-                - else:
-                    return: ok
-                    value: {how: claimed, issue: "$result['intake-issue'].value.issue"}
-          no-issue-wait:
-            description: 오프닝의 `no issue:` 줄이 「wait for instructions」다 — 보드를 뒤지지 않는다. 오프닝 태스크가 목표이고, 태스크도 없으면 사용자가 지시를 줄 때까지 기다린다. 목표가 서면(intake가 끝났다) 그 목표로 이슈를 만든다 — 착지 요청은 이슈가 있어야 큐에 실린다
-            then:
-              - issue-create
-              - return: ok
-                value: {how: no-issue-wait, issue: "$result['issue-create'].value.issue"}
-          no-issue-auto:
-            description: 오프닝의 `no issue:` 줄이 「assign yourself」다 — 보드에서 스스로 일감을 골라 잡는 것이 이 세션의 일이다. 사용자 확정은 생성 시점에 이미 받았다. 고를 것이 없었으면 오프닝 task로 이슈를 만든다
-            then:
-              - issue-auto
-              - cond:
-                  - if: "$result['issue-auto'].value.issue == null"
-                    then:
-                      - issue-create
-                      - return: ok
-                        value: {how: no-issue-auto, issue: "$result['issue-create'].value.issue"}
-                  - else:
-                      return: ok
-                      value: {how: no-issue-auto, issue: "$result['issue-auto'].value.issue"}
-          unclaimed:
-            description: 이슈도 없고 오프닝에 `no issue:` 줄도 없다 — 보드에서 연관 일감을 탐색하고 사용자 확정을 받는다
-            then:
-              - issue-search
-              - id: issue-decision
-                # 셋 중 둘이 사용자의 것이다: 기존 일감을 잡는 것은 남이 세운
-                # 기록에 이 회차를 귀속시키는 결정이고, 이슈 없이 진행하는 것은
-                # 일감의 정본에 이 회차가 안 남는 결정이다. none은 사람이 저널에
-                # 남기는 명시적 동의다 — br 실패로 이슈를 못 세운 상황은 none이
-                # 아니라 NO-BEAD 경로다.
-                call: ask-user
-                bind: issue_decision
-                with:
-                  require_reason: true
-                  topic: |
-                    이 세션에는 배정된 beads 이슈가 없고, 직전 단계 보고에 보드에서
-                    찾은 연관 일감 후보(또는 「후보 없음」)가 있다. 이 회차를 어디에
-                    귀속할지 확정한다. adopt를 권하면 어느 id인지 그 선택지의 내용에
-                    적는다. 사용자는 adopt를 고를 때 어느 id인지 reason에 적는다.
-                    모호하면 create를 권한다 — 기록이 하나 더 있는 쪽이, 있어야 할
-                    기록이 없는 쪽보다 싸다.
-                    선택지: adopt — 보고의 후보 하나를 이 회차의 일감으로 잡는다.
-                    create — 오프닝 task 설명에서 새 이슈를 민팅한다. none — 이슈 없이
-                    이 회차를 진행한다(이 확정이 명시적 동의로 저널에 남고, 회차 기록은
-                    cflow 저널·커밋·회차 보고서에만 남는다).
-                cases:
-                  adopt:
-                  - issue-adopt
-                  - return: ok
-                    value: {how: adopt, issue: "$result['issue-adopt'].value.issue"}
-                  create:
-                  - issue-create
-                  - return: ok
-                    value: {how: create, issue: "$result['issue-create'].value.issue"}
-                  none:
-                    return: ok
-                    value: {how: none}
+                      value: {how: no-issue-wait, issue: "$result['issue-create'].value.issue"}
+                no-issue-auto:
+                  description: 오프닝의 `no issue:` 줄이 「assign yourself」다 — 보드에서 스스로 일감을 골라 잡는 것이 이 세션의 일이다. 사용자 확정은 생성 시점에 이미 받았다. 고를 것이 없었으면 오프닝 task로 이슈를 만든다
+                  then:
+                    - issue-auto
+                    - cond:
+                        - if: "$result['issue-auto'].value.issue == null"
+                          then:
+                            - issue-create
+                            - return: ok
+                              value: {how: no-issue-auto, issue: "$result['issue-create'].value.issue"}
+                        - else:
+                            return: ok
+                            value: {how: no-issue-auto, issue: "$result['issue-auto'].value.issue"}
+                unclaimed:
+                  description: 이슈도 없고 오프닝에 `no issue:` 줄도 없다 — 보드에서 연관 일감을 탐색하고 사용자 확정을 받는다
+                  then:
+                    - issue-search
+                    - id: issue-decision
+                      # 셋 중 둘이 사용자의 것이다: 기존 일감을 잡는 것은 남이 세운
+                      # 기록에 이 회차를 귀속시키는 결정이고, 이슈 없이 진행하는 것은
+                      # 일감의 정본에 이 회차가 안 남는 결정이다. none은 사람이 저널에
+                      # 남기는 명시적 동의다 — br 실패로 이슈를 못 세운 상황은 none이
+                      # 아니라 NO-BEAD 경로다.
+                      call: ask-user
+                      bind: issue_decision
+                      with:
+                        require_reason: true
+                        topic: |
+                          이 세션에는 배정된 beads 이슈가 없고, 직전 단계 보고에 보드에서
+                          찾은 연관 일감 후보(또는 「후보 없음」)가 있다. 이 회차를 어디에
+                          귀속할지 확정한다. adopt를 권하면 어느 id인지 그 선택지의 내용에
+                          적는다. 사용자는 adopt를 고를 때 어느 id인지 reason에 적는다.
+                          모호하면 create를 권한다 — 기록이 하나 더 있는 쪽이, 있어야 할
+                          기록이 없는 쪽보다 싸다.
+                          선택지: adopt — 보고의 후보 하나를 이 회차의 일감으로 잡는다.
+                          create — 오프닝 task 설명에서 새 이슈를 민팅한다. none — 이슈 없이
+                          이 회차를 진행한다(이 확정이 명시적 동의로 저널에 남고, 회차 기록은
+                          cflow 저널·커밋·회차 보고서에만 남는다).
+                      cases:
+                        adopt:
+                        - issue-adopt
+                        - return: ok
+                          value: {how: adopt, issue: "$result['issue-adopt'].value.issue"}
+                        create:
+                        - issue-create
+                        - return: ok
+                          value: {how: create, issue: "$result['issue-create'].value.issue"}
+                        none:
+                          return: ok
+                          value: {how: none}
 
   ensure-issue:
     description: >-
@@ -7253,72 +7270,104 @@ procedures:
       판정한다(v1 workspace-check, workspace-ok, workspace-gate). 합치가
       아니면 사람의 승인을 받기 전에는 지나가지 않는다.
     body:
-      id: workspace-check
-      choose:
-        # match를 고르면 사람 문 하나를 건너뛰므로, 고르는 자와 득 보는 자가
-        # 같아진다. 그래서 match는 workspace-ok에서 같은 판정을 다시 재고, 거기서
-        # 합치가 아니면 결과가 mismatch가 되어 같은 승인 문(workspace-gate)으로
-        # 간다. 거짓 match로 아낄 수 있는 것이 없다.
-        chooser: agent
-        prompt: |
-          세션에 저장된 작업 위치는 ${data.workspace_move}다. worktree가 있으면
-          `claunch workspace check --cwd <worktree> --board-cwd <board_cwd>`로
-          그 위치를 검사한다. 회차 이슈가 있으면 `--issue <회차 이슈 id>`도
-          지정하고 없으면 `--no-issue`를 지정한다. worktree가 null이면 현재
-          위치를 검사하며 회차 이슈 유무에 따라 같은 인자를 지정한다.
-
-          일감 귀속이 끝났다. 작업 브랜치를 정하기 전에 「지금 서 있는 곳이 이
-          회차의 일이 속한 저장소인가」를 한 번 판정한다. 위치가 틀렸을 때 잃는
-          것은 브랜치가 아니라 회차다: 엉뚱한 체크아웃에서 쌓은 커밋은 아무도
-          심사하지 않는 트리에 있고, 통합 요청에 가서야 그 사실이 드러난다.
-
-          판정은 명령의 종료 코드로 한다. `claunch workspace check`를 실행한다
-          (0 합치 / 1 불합치 / 2 판정 불가). 검사 구현은 claunch에 내장되어 있어
-          워크스페이스에 별도 스크립트를 설치할 필요가 없다.
-          실행한 명령과 축별 결과를 reason에 적는다.
-
-          세 축을 따로 재고 따로 보고한다. 축 하나가 재지 못하는 것은 흔하고
-          그것만으로 불합치가 되지는 않는다. 참이 하나도 없이 셋 다 「재지
-          못함」이면 판정 불가다.
-          1. 일감의 저장소. 이슈가 description 앞머리에 적는 workspace 이름과,
-             그 이슈를 민팅한 보드의 저장소(`source_repo_path`)다. 지금
-             디렉터리가 그 저장소 안이어야 한다. 이슈 없는 회차에는 이 축이
-             서지 않는다.
-          2. 세션의 등록 위치. 데몬이 이 세션을 스폰한 디렉터리의 저장소다.
-             디렉터리끼리가 아니라 저장소끼리 견준다 — branch-setup이 워크트리를
-             파고 그리로 옮겨 가는 것도, 이미 있는 브랜치로 옮겨 가는 것도
-             워크플로가 시킨 일이므로, 회차를 거듭한 세션은 스폰된 자리에 서
-             있지 않다. 저장소를 벗어난 것만 이 축이 잡는다.
-          3. 링크된 워크트리의 점유. 살아 있는 다른 세션이 같은 워크트리에 서
-             있으면 작업 트리 하나에 기록자가 둘이고, 뒤에 온 쪽의
-             `git switch -c`가 앞선 쪽의 파일을 밀어낸다. 메인 체크아웃은 이
-             축에서 제외한다 — 공유가 흔하고, `branch-setup`의 재사용 판정이
-             그 공유를 조건부로 승인한다(그 브랜치가 이 회차를 받을 수 있으면
-             그대로 쓰고, 쓰기 순서는 두 세션이 메시로 맞춘다). 그래서 메인의
-             공유는 이 축이 막을 사고가 아니라 워크플로가 고른 상태다.
-             링크된 워크트리의 공유는 다르다: 이 축이 그 자리에서 수를 세어
-             보고하므로, 재사용을 고르려는 회차는 여기서 다른 기록자가 있다는
-             사실을 먼저 본다. 축은 값을 내고, 그 값 위에서 재사용 여부와 쓰기
-             순서를 정하는 것은 `branch-setup`이다 — 이 판정을 승인으로 읽어
-             재사용을 건너뛰지 않는다.
-
-          모호하면 mismatch를 고른다. 승인 게이트 하나는 사람의 짧은 확인
-          한 번이고, 틀린 위치에서 도는 회차는 작업·테스트·커밋·착지 요청
-          한 바퀴다. 판정 불가도 mismatch로 보낸다: 재지 못한 것은 맞다고 잰
-          것이 아니다.
-          반대로 세 축이 서고 전부 참인데 「그래도 물어보는 편이 안전하지
-          않나」로 mismatch를 고르지도 않는다 — 그 선택은 회차마다 사람을
-          세우고, 그렇게 서는 문은 읽히지 않게 된다.
-        options:
-          match:
-            description: 판정이 합치다 — 사람을 세우지 않는다. 이 판정은 workspace-ok에서 같은 명령으로 다시 잰다
-            then:
-              seq: [workspace-ok]
-              on:
-                mismatch: {call: workspace-resolution}
-          mismatch:
-            description: 판정이 불합치이거나 어느 축도 재지 못했다 — 지금 위치에서 진행할지를 사용자에게 묻는다
+      # 엔진이 먼저 잰다(claunch-1uvx5.5). `claunch workspace check --from-run`은
+      # 에이전트가 프롬프트를 읽어 조립하던 인자(작업 위치의 worktree·board_cwd,
+      # 회차 이슈 또는 --no-issue)를 런 데이터(CFLOW_DATA_WORKSPACE_MOVE,
+      # CFLOW_DATA_CLAIM)에서 직접 읽는다. 0(합치)이면 사람도 에이전트도 세우지
+      # 않는다 — 예전의 workspace-ok 재측정은 고르는 쪽이 에이전트였기 때문에
+      # 있었고, 엔진이 잰 0에는 다시 잴 이유가 없다. 1(불합치)이면 사람의 승인
+      # 문(workspace-resolution)으로 간다. 그 밖(2 판정 불가, 프로브 시간 초과,
+      # 실행 불가)일 때만 아래 선택(workspace-check)이 에이전트 판정으로 선다 —
+      # 그 선택은 판정 불가를 mismatch로 보낸다.
+      # 2026-11-28~30 측정: workspace-check·workspace-ok가 회차당 요청 10.9회.
+      - id: workspace-probe
+        wait:
+          probe: [claunch, workspace, check, --from-run]
+          poll: 60
+          seconds: 10
+          undecided_max: 1
+          describe: "지금 위치가 이 회차의 일이 속한 저장소인가(0 합치 / 1 불합치 / 2 판정 불가)"
+        on:
+          timeout: []
+          undecidable: []
+      - id: workspace-probe-route
+        cond:
+          - if: "$result['workspace-probe'].outcome == 'ok'"
+            then: []
+          - if: "$result['workspace-probe'].outcome == 'timeout' and $result['workspace-probe'].value.exit == 1"
             then: {call: workspace-resolution}
+          - else:
+              id: workspace-check
+              choose:
+                # match를 고르면 사람 문 하나를 건너뛰므로, 고르는 자와 득 보는 자가
+                # 같아진다. 그래서 match는 workspace-ok에서 같은 판정을 다시 재고, 거기서
+                # 합치가 아니면 결과가 mismatch가 되어 같은 승인 문(workspace-gate)으로
+                # 간다. 거짓 match로 아낄 수 있는 것이 없다.
+                chooser: agent
+                prompt: |
+                  엔진의 위치 프로브(`claunch workspace check --from-run`)가 판정하지
+                  못했다 — 종료 코드 `${result['workspace-probe'].value.exit}`, 출력
+                  `${result['workspace-probe'].value.output}`. 0(합치)·1(불합치)이었으면
+                  이 선택은 서지 않는다(claunch-1uvx5.5). 같은 판정을 손으로 다시 잰다.
+
+                  세션에 저장된 작업 위치는 ${data.workspace_move}다. worktree가 있으면
+                  `claunch workspace check --cwd <worktree> --board-cwd <board_cwd>`로
+                  그 위치를 검사한다. 회차 이슈가 있으면 `--issue <회차 이슈 id>`도
+                  지정하고 없으면 `--no-issue`를 지정한다. worktree가 null이면 현재
+                  위치를 검사하며 회차 이슈 유무에 따라 같은 인자를 지정한다.
+
+                  일감 귀속이 끝났다. 작업 브랜치를 정하기 전에 「지금 서 있는 곳이 이
+                  회차의 일이 속한 저장소인가」를 한 번 판정한다. 위치가 틀렸을 때 잃는
+                  것은 브랜치가 아니라 회차다: 엉뚱한 체크아웃에서 쌓은 커밋은 아무도
+                  심사하지 않는 트리에 있고, 통합 요청에 가서야 그 사실이 드러난다.
+
+                  판정은 명령의 종료 코드로 한다. `claunch workspace check`를 실행한다
+                  (0 합치 / 1 불합치 / 2 판정 불가). 검사 구현은 claunch에 내장되어 있어
+                  워크스페이스에 별도 스크립트를 설치할 필요가 없다.
+                  실행한 명령과 축별 결과를 reason에 적는다.
+
+                  세 축을 따로 재고 따로 보고한다. 축 하나가 재지 못하는 것은 흔하고
+                  그것만으로 불합치가 되지는 않는다. 참이 하나도 없이 셋 다 「재지
+                  못함」이면 판정 불가다.
+                  1. 일감의 저장소. 이슈가 description 앞머리에 적는 workspace 이름과,
+                     그 이슈를 민팅한 보드의 저장소(`source_repo_path`)다. 지금
+                     디렉터리가 그 저장소 안이어야 한다. 이슈 없는 회차에는 이 축이
+                     서지 않는다.
+                  2. 세션의 등록 위치. 데몬이 이 세션을 스폰한 디렉터리의 저장소다.
+                     디렉터리끼리가 아니라 저장소끼리 견준다 — branch-setup이 워크트리를
+                     파고 그리로 옮겨 가는 것도, 이미 있는 브랜치로 옮겨 가는 것도
+                     워크플로가 시킨 일이므로, 회차를 거듭한 세션은 스폰된 자리에 서
+                     있지 않다. 저장소를 벗어난 것만 이 축이 잡는다.
+                  3. 링크된 워크트리의 점유. 살아 있는 다른 세션이 같은 워크트리에 서
+                     있으면 작업 트리 하나에 기록자가 둘이고, 뒤에 온 쪽의
+                     `git switch -c`가 앞선 쪽의 파일을 밀어낸다. 메인 체크아웃은 이
+                     축에서 제외한다 — 공유가 흔하고, `branch-setup`의 재사용 판정이
+                     그 공유를 조건부로 승인한다(그 브랜치가 이 회차를 받을 수 있으면
+                     그대로 쓰고, 쓰기 순서는 두 세션이 메시로 맞춘다). 그래서 메인의
+                     공유는 이 축이 막을 사고가 아니라 워크플로가 고른 상태다.
+                     링크된 워크트리의 공유는 다르다: 이 축이 그 자리에서 수를 세어
+                     보고하므로, 재사용을 고르려는 회차는 여기서 다른 기록자가 있다는
+                     사실을 먼저 본다. 축은 값을 내고, 그 값 위에서 재사용 여부와 쓰기
+                     순서를 정하는 것은 `branch-setup`이다 — 이 판정을 승인으로 읽어
+                     재사용을 건너뛰지 않는다.
+
+                  모호하면 mismatch를 고른다. 승인 게이트 하나는 사람의 짧은 확인
+                  한 번이고, 틀린 위치에서 도는 회차는 작업·테스트·커밋·착지 요청
+                  한 바퀴다. 판정 불가도 mismatch로 보낸다: 재지 못한 것은 맞다고 잰
+                  것이 아니다.
+                  반대로 세 축이 서고 전부 참인데 「그래도 물어보는 편이 안전하지
+                  않나」로 mismatch를 고르지도 않는다 — 그 선택은 회차마다 사람을
+                  세우고, 그렇게 서는 문은 읽히지 않게 된다.
+                options:
+                  match:
+                    description: 판정이 합치다 — 사람을 세우지 않는다. 이 판정은 workspace-ok에서 같은 명령으로 다시 잰다
+                    then:
+                      seq: [workspace-ok]
+                      on:
+                        mismatch: {call: workspace-resolution}
+                  mismatch:
+                    description: 판정이 불합치이거나 어느 축도 재지 못했다 — 지금 위치에서 진행할지를 사용자에게 묻는다
+                    then: {call: workspace-resolution}
 
   item:
     description: >-
@@ -8211,6 +8260,87 @@ procedures:
               return: blocked
               value: {reason: "retry(사람의 답 또는 300초 무응답)로 재측정했지만 착지 대상을 재지 못했다(판정 불가) — 받을 세션이 없다는 뜻이 아니므로 데몬·명부를 확인한 뒤 사람이 착지 경로를 정한다", decision: retry, tip: "$data.commit.tip", repo: "$data.landing.repo", owner: "$result['landing-target-evidence'].value.owner", issue: "$data.claim.issue", relation: "$params.relation"}
 
+  landing-channel-set:
+    description: >-
+      submit의 채널 판정(landing-channel-decide)을 값으로 낸다(claunch-1uvx5.5).
+      엔진의 프로브가 정했든 에이전트의 선택이 정했든 같은 자리(data.landing_channel)에
+      묶어, 갈래의 실행(landing-channel-apply)이 한 곳에만 있게 한다.
+    params:
+      state: {type: str, description: "connected | join-mesh | no-channel"}
+      by: {type: str, description: "probe | agent"}
+    returns:
+      ok: {state: str, by: str}
+    body:
+      return: ok
+      value: {state: "$params.state", by: "$params.by"}
+
+  merge-measure:
+    description: >-
+      정렬 게이트(tools/merge_ready.py)를 엔진이 직접 잰다(claunch-1uvx5.5).
+      예전에는 에이전트 작업(merge-ready)이 명령을 실행하고 종료 코드와 출력을
+      보고로 옮겨 적었다 — 2026-11-28~30 측정에서 회차당 2.4회 방문, 요청
+      6.2회였다. 이제 데몬의 프로브가 한 번 재고, 종료 코드가 갈래를 정하는
+      경우(0 ready, 1 re-measure, 3 rebase, 5 landed, 6 낡은 게이트)는 에이전트
+      없이 값을 낸다. `--landed-exit`가 착지를 5로 내므로 ready(0)와 landed가
+      종료 코드에서 갈린다(claunch-7o45h, claunch-merge-ready-exit0-conflates-0oed).
+      `--fetch-if-remote`는 대상이 원격 추적 브랜치일 때만 fetch한다.
+      에이전트 작업으로 넘기는 경우: 그 밖의 종료 코드(2 판정 불가, 프로브
+      시간 초과 124, 실행 불가 126·127 — 이 체크아웃의 게이트가
+      `--fetch-if-remote`를 모르는 낡은 사본이면 argparse가 2를 낸다), 작업
+      위치가 런 디렉터리 밖으로 옮겨진 세션(workspace_move.worktree — 프로브는
+      런 디렉터리에서 돈다), 기준 브랜치가 master가 아닌 회차(intake의 base —
+      `--target`을 골라야 한다). 결과는 data.merge_gate에 묶인다.
+    returns:
+      ok: {code: int, verdict: str, target: str, output: str, by: str}
+    body:
+      - id: merge-measure-route
+        cond:
+          - if: "$data.workspace_move.worktree == null and ($result.intake.value.base == null or $result.intake.value.base == '' or $result.intake.value.base == 'master' or $result.intake.value.base == 'origin/master')"
+            then:
+              - id: merge-ready-probe
+                wait:
+                  # 한 번만 잰다: 첫 폴은 데몬 클럭이 이 런에 닿는 첫 패스이고(poll이
+                  # seconds보다 길어 두 번째 폴은 없다), 1이면 기한 뒤 timeout(값에
+                  # exit 1과 마지막 출력), 그 밖의 코드는 한 번에 undecidable(값에
+                  # exit와 출력)이다. 패스가 기한보다 늦게 닿아도 첫 폴의 답을 먼저
+                  # 적용한다(runtime, claunch-1uvx5.5). timeout 값에 exit가 없으면
+                  # 1이 아니므로 아래 작업이 손으로 잰다.
+                  # `claunch gate merge-ready`는 claude-launcher 체크아웃이면 그
+                  # 체크아웃의 tools/merge_ready.py를 같은 인자·종료 코드로 돌리고,
+                  # 그 밖의 저장소에서는 2(판정 불가)를 낸다 — 아래 merge-ready
+                  # 작업이 그 저장소의 방식으로 잰다(cli_gate.CHECKOUT_ONLY).
+                  probe: [claunch, gate, merge-ready,
+                          --allow-target-advance, --landed-exit, --fetch-if-remote]
+                  poll: 60
+                  seconds: 10
+                  undecided_max: 1
+                  describe: "정렬 게이트(merge_ready)를 한 번 잰다 — 0 ready / 1 re-measure / 3 rebase / 5 landed"
+                on:
+                  timeout: []
+                  undecidable: []
+              - id: merge-ready-probe-route
+                cond:
+                  - if: "$result['merge-ready-probe'].outcome == 'ok'"
+                    then:
+                      return: ok
+                      value: {code: 0, verdict: "ready (engine probe — first line of output)", target: "upstream or master", output: "$result['merge-ready-probe'].value.output", by: probe}
+                  - if: "$result['merge-ready-probe'].outcome == 'timeout' and $result['merge-ready-probe'].value.exit == 1"
+                    then:
+                      return: ok
+                      value: {code: 1, verdict: "re-measure (engine probe — first line of output)", target: "upstream or master", output: "$result['merge-ready-probe'].value.output", by: probe}
+                  # 3 rebase(충돌·게이트 낡음), 5 landed, 6 폐지된 코드(낡은 게이트 —
+                  # align이 rebase로 보낸다). 2와 선언되지 않은 코드는 아래 작업이
+                  # 손으로 다시 잰다.
+                  - if: "$result['merge-ready-probe'].outcome == 'undecidable' and $result['merge-ready-probe'].value.exit in [3, 5, 6]"
+                    then:
+                      return: ok
+                      value: {code: "$result['merge-ready-probe'].value.exit", verdict: "engine probe — first line of output", target: "upstream or master", output: "$result['merge-ready-probe'].value.output", by: probe}
+                  - else: []
+          - else: []
+      - merge-ready
+      - return: ok
+        value: {code: "$result['merge-ready'].value.code", verdict: "$result['merge-ready'].value.verdict", target: "$result['merge-ready'].value.target", output: "$result['merge-ready'].value.output", by: agent}
+
   self-merge:
     description: >-
       자기 착지(merge-by-agent, claunch-yzwut). 착지 요청을 받을 세션이 없고
@@ -8455,56 +8585,18 @@ procedures:
           - else: []
       # 이미 머지된 회차(claunch-yzwut.2, 사용자 지시 th-e4c394). 이 회차의 커밋이
       # 착지 요청 전에 다른 경로(사람의 PR 머지, 다른 브랜치의 머지)로 통합
-      # 대상에 이미 들어갔으면 아래 landing은 delta-0으로 escalate하고, 그
-      # 질문이나 착지 대상 없음 질문(landing-target-gate)이 사람 앞에 선다.
-      # 사람은 거기서 매번 merge-by-person·hold를 고르게 된다. 이 게이트는
-      # 그 한 경우만 에이전트가 정한다. chooser가 agent이므로 이 워커와 부모
-      # 워커(flow_select에 이 런의 scope)가 고를 수 있다. 사람 게이트는 그대로다.
-      # landed는 submit 안의 already-landed 갈래와 같은 경로다: confirm-landed가
-      # 같은 판정(landed-check와 깨끗한 트리)을 기계로 다시 재고 머지 해시를 남긴다.
-      # 에이전트가 잘못 골라도 그 프로브가 막는다(판정 불가 세 번이면 landed-unclear).
+      # 대상에 이미 들어갔으면 요청·리뷰·사람 질문 없이 land를 landed로 끝낸다.
+      # 예전에는 에이전트 선택(chooser: agent)이 명령 셋을 돌려 골랐다 —
+      # 2026-11-28~30 측정에서 47번 중 44번 not-landed였고, 회차당 요청 3.8회였다.
+      # 그 판정은 종료 코드 하나로 서므로 엔진이 잰다(claunch-1uvx5.4): 같은
+      # landing-target-landed-recheck가 `claunch gate landed-check --tip --landing`을
+      # 한 번 재고, 0이고 이 회차의 커밋(data.commit.tip)이 있으면 confirm-landed
+      # (착지 프로브와 깨끗한 트리)를 거쳐 landed로 끝낸다. 0이 아니면(1 아직,
+      # 2 판정 불가) 지금까지의 착지 경로(landing)로 간다 — 모르는 것을 landed로
+      # 밀지 않는다. 자기 커밋이 없는 회차(분석 회차)는 게이트의 reflog 규칙이
+      # 판정 불가(2)로 낸다(gates/landed_check.py) — landing의 delta-0 갈래가 받는다.
       - id: already-merged
-        choose:
-          chooser: agent
-          require_reason: true
-          prompt: |
-            착지 절차에 들어가기 전에, 이 회차의 커밋이 이미 통합 대상에
-            머지됐는지 판정한다. 이미 머지됐으면 요청·리뷰·사람 질문이 필요 없다.
-            이 선택은 이 워커가 하고, 부모 워커도 이 런의 scope로
-            `flow_select`해서 고를 수 있다.
-
-            판정은 명령으로 한다. 셋이 전부 참일 때만 landed다:
-            1. 이 회차 브랜치에 자기 커밋이 있다:
-               `git rev-list --count ${result['branch-setup'].value.base_hash}..HEAD`가 1 이상.
-               0이면 착지할 것이 처음부터 없는 회차다(분석 회차). 그 경우는
-               not-landed이고, 아래 landing의 delta-0 갈래가 처리한다.
-            2. tip이 통합 대상에 들어 있다: `claunch gate landed-check --target
-               <통합 대상>` exit 0. 통합 대상은 merge-ready가 재는 대상과 같다.
-               이 브랜치의 git upstream이고, 없으면 master다. PR 착지면
-               (지금 medium=${data.landing.medium}) `<remote>/<base>`를 대상으로 주고
-               `--fetch`를 붙인다. exit 1(아직)이나 2(판정 불가)는 not-landed다.
-            3. 그 tip을 실은 커밋을 해시로 댈 수 있다. 예:
-               `git log --merges --ancestry-path --reverse --format=%H HEAD..<통합 대상>`의
-               첫 줄, 또는 fast-forward면 tip 자신.
-            reason에 세 명령과 출력, 머지 해시를 적는다.
-
-            squash·rebase 머지로 해시가 바뀌어 tip이 그대로 실리지 않았으면
-            2가 거짓이다. 그 회차는 not-landed이고 지금까지의 경로로 간다.
-            판단이 서지 않으면 not-landed를 고른다. 이 게이트가 사람 질문을
-            대신하는 것은 이미 머지됐다는 증거가 명령 출력으로 설 때뿐이다.
-          options:
-            landed:
-              description: 이 회차의 커밋이 이미 통합 대상에 머지됐다 — 착지를 기계로 확인하고 land를 landed로 끝낸다(요청·리뷰·사람 질문 없음)
-              then:
-                - call: confirm-landed
-                - call: landing-status
-                  bind: landing
-                  with: {landing: "$data.landing", status: merged}
-                - return: landed
-                  value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
-            not-landed:
-              description: 아직 머지되지 않았거나 판정할 수 없다 — 지금까지의 착지 경로(landing)로 간다
-              then: []
+        call: landing-target-landed-recheck
       - id: landing
         choose:
           # agent가 닿을 수 있는 것은 request와 escalate뿐이고, 일을 줄이는 hold는
@@ -8947,60 +9039,13 @@ procedures:
                   # 이나 freeze-and-close로 답했어도 그 뒤에 머지가 일어났을 수
                   # 있고, replay는 그 답을 그대로 다시 내므로 뒤에 두면 그
                   # 회차가 영원히 blocked로 남는다.
+                  # 엔진이 잰다(claunch-1uvx5.4): 예전에는 에이전트 선택이 같은 명령
+                  # (`claunch gate landed-check --tip`)을 돌려 landed·not-landed를 골랐고, landed면
+                  # already-merged-check의 verify가 다시 쟀다. 판정이 종료 코드 하나이므로
+                  # landing-target-landed-recheck가 직접 재고 0이면 confirm-landed를 거쳐
+                  # landed로 끝낸다. 0이 아니면 replay·재측정·사람 질문으로 간다.
                   - id: landing-target-already-merged
-                    choose:
-                      chooser: agent
-                      require_reason: true
-                      prompt: |
-                        착지 요청을 받을 세션이 없다고 기계가 쟀다(여섯째 확인
-                        exit 1). 그런데 이 회차의 커밋이 **다른 경로로 이미 통합
-                        대상에 들어갔을 수 있다** — 사람이 PR을 직접 머지했거나,
-                        리더가 이 브랜치를 배치에 실었거나, 앞 회차의 착지가 그
-                        사이에 끝났을 수 있다. 그 경우 아래 갈래를 사람에게
-                        물을 필요가 없다.
-
-                        판정은 짐작이 아니라 명령이다. 이 회차의 커밋 해시를
-                        넘겨 기계에 묻는다:
-                            claunch gate landed-check --tip
-                        `--tip`에 값을 주지 않으면 이 런의 `data.commit.tip`
-                        (지금 값: `${data.commit.tip}`)을 읽는다. 다른 해시를
-                        재려면 `--tip <해시>`로 넘긴다.
-                        종료 코드 셋:
-                            0 — 그 커밋이 통합 대상에 있다. landed다.
-                            1 — 아직 없다. not-landed다.
-                            2 — 판정 불가(이 체크아웃에 없는 커밋, 저장소를 읽지
-                                못함). not-landed다 — 모르는 것을 landed로
-                                밀지 않는다.
-                        확인에 쓴 명령과 종료 코드, 머지 커밋 해시를 reason에
-                        적는다.
-
-                        정직하게: 이 선택은 사람의 착지 결정을 대신하지 않는다.
-                        이미 머지됐다는 증거가 명령 출력으로 설 때만 landed다.
-                        확신이 서지 않으면 not-landed를 고른다 — 그 갈래는
-                        지금까지의 경로(replay·재측정·사람 질문)를 그대로 간다.
-                      options:
-                        landed:
-                          description: 이 회차의 커밋이 이미 통합 대상에 있다(게이트 0) — 착지를 기계로 다시 확인하고 land를 landed로 끝낸다(요청·사람 질문 없음)
-                          # 커밋이 없는 회차(분석 회차)는 이 갈래를 고를 수 없다.
-                          # 재는 값 자체가 없기 때문이고, 이 가드가 없으면 그
-                          # 회차가 검증에서 막히며 한 턴을 더 쓴다.
-                          when: "$data.commit.tip"
-                          then:
-                            # 에이전트가 고른 것을 기계가 다시 잰다. 이 태스크의
-                            # verify가 같은 명령이라, 이미 머지되지 않은 커밋을
-                            # landed로 고르면 report가 거절되고 실패 출력이 이
-                            # 태스크로 돌아온다 — 에이전트는 not-landed로 다시
-                            # 고르거나, 아직 없으면 replay·재측정으로 간다.
-                            - already-merged-check
-                            - call: confirm-landed
-                            - call: landing-status
-                              bind: landing
-                              with: {landing: "$data.landing", status: merged}
-                            - return: landed
-                              value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
-                        not-landed:
-                          description: 아직 머지되지 않았거나 판정할 수 없다(게이트 1·2) — 지금까지의 경로(replay·재측정·사람 질문)로 간다
-                          then: []
+                    call: landing-target-landed-recheck
                   # claunch-1aj1a.1: 같은 질문을 두 번 묻지 않는다. 여기까지
                   # 왔다는 것은 여섯째 확인이 방금 「대상 없음」을 냈다는
                   # 뜻이고, 그 질문의 답은 사람이 정한 착지 경로다. 다시
@@ -9176,22 +9221,22 @@ procedures:
                 # 리뷰 앞에서 재면 재작업·대기로 버려졌다(2026-11-10~ 실측: 242회 중
                 # 36회, 17.5h). until은 본문 뒤에 평가되므로 1을 여기에도 넣어야
                 # 같은 본문을 다시 돌다 loop_limit에 서지 않는다.
-                until: "$result['merge-ready'].value.code == 0 or $result['merge-ready'].value.code == 1 or $result['merge-ready'].value.code == 5"
+                until: "$data.merge_gate.code == 0 or $data.merge_gate.code == 1 or $data.merge_gate.code == 5"
                 max: 5
                 do:
-                  - merge-ready
+                  - {id: align-measure, call: merge-measure, bind: merge_gate}
                   - cond:
-                      - if: "$result['merge-ready'].value.code == 0 or $result['merge-ready'].value.code == 5"
+                      - if: "$data.merge_gate.code == 0 or $data.merge_gate.code == 5"
                         then: []
                       # code 1: 프리뷰를 만들지 않고 리뷰로 간다(위 until 주석).
-                      - if: "$result['merge-ready'].value.code == 1"
+                      - if: "$data.merge_gate.code == 1"
                         then: []
                       # 3(충돌·게이트 낡음)과 폐지된 코드는 rebase로 간다. 폐지된
                       # 코드는 tools/merge_ready.py의 RETIRED와 같은 집합이다
                       # (지금 6 — 이 체크아웃의 게이트가 대상보다 낡았다는 뜻이다,
                       # claunch-az237.10). tests/test_merge_ready_stale_gate.py가
                       # 두 집합을 같게 고정한다.
-                      - if: "$result['merge-ready'].value.code == 3 or $result['merge-ready'].value.code == 6"
+                      - if: "$data.merge_gate.code == 3 or $data.merge_gate.code == 6"
                         then: rebase
                       # 2(판정 불가)와 선언되지 않은 그 밖의 코드(124·126·127·137 등
                       # 셸·시그널 종료, 4)는 rebase로 풀리지 않는다 — 사유 줄을
@@ -9201,7 +9246,7 @@ procedures:
               cond:
                 # merge_ready 5: 착지한 일을 재측정 요청으로 읽고 여기 다시 온 것이다
                 # (143회차 s753, claunch-dlq0o). 정렬할 것도 재측정할 것도 없다.
-                - if: "$result['merge-ready'].value.code == 5"
+                - if: "$data.merge_gate.code == 5"
                   then:
                     - call: confirm-landed
                     - call: landing-status
@@ -9411,123 +9456,163 @@ procedures:
             # 재기 전에 `claunch gate landing-target --connect`로 데몬이 수신자와의
             # 간선을 연다(claunch-4ec0k) — merger 없는 부모의 stacked 자식이 리더로
             # 강등되면 간선이 없어 매 착지마다 사람 게이트에 섰다.
-            - id: landing-channel
-              choose:
-                chooser: agent
-                require_reason: true
-                prompt: |
-                  착지 요청을 올리고 상위의 답을 기다리기(landing-watch) 직전이다.
-                  그 대기에서 오가는 것(요청 nudge landing-nudge, 상위의 착지·rebase·
-                  거절 통지)은 전부 메시 메시지다. 상위의 답이 메시지 첫 줄
-                  `landing: <신호>`로 오면 그 대기가 신호로 갈래를 열므로, 이 세션과
-                  착지 요청 수신자 사이에 메시지 채널이 있는지 명령의 출력으로
-                  판정한다. 먼저 데몬에게 채널을
-                  열게 한다(claunch-4ec0k): `claunch gate landing-target --connect --json`.
-                  수신자가 부모가 아니면(merger가 없는 부모 — improv-coordinator-v2,
-                  스택이 없는 워커 — 의 stacked 자식이 리더로 강등된 경우, 생성 뒤
-                  수신자가 바뀐 경우) 생성 때 간선이 없을 수 있고, 워커는 스스로
-                  간선을 만들 수 없다. 이 명령은 아래 1의 수신자와 이 세션을 런의
-                  메시에서 데몬이 잇고 그 결과를 `channel`에 싣는다
-                  (`connected`·`opened`·`mesh`·`handle`·`owner_handle`·`why`).
-                  `channel.connected`가 false면 `why`를 reason에 옮긴다. 데몬이 이
-                  경로를 모르면(404 — 재기동 전 데몬) `--connect` 없이 아래를 잰다.
-                  수신자가 런의 메시에 없어도 둘이 함께 든 다른 메시가 있으면 데몬이
-                  그 메시에서 잇는다(`channel.mesh`가 그 메시, `channel.run_mesh`가
-                  런의 메시). 그때는 아래 2·3·4를 `channel.mesh`의 명부로 잰다.
-                  `channel.connected`가 false이고 `channel.join`이 있으면 수신자는
-                  이 세션이 들지 않은 메시(Router가 찾은 found_in)에만 있다 —
-                  join-mesh를 고른다. 그 메시에 가입해 수신자와만 잇는 일은 사람이
-                  5분 안에 거절할 수 있는 게이트 뒤에서 한다(gds6-l9uv).
-                  그 뒤 아래 넷으로 판정한다 — 연결 요청의 응답이 아니라 명부가
-                  판정의 근거다:
-                  1. 수신자: `claunch gate landing-target --json`의 `owner`
-                     (relation ${data.inputs.relation} — independent면 리더, stacked면
-                     부모 워커부터, 받을 조상이 없으면 리더로 강등). 종료 코드 0이
-                     아니면 수신자를 정하지 못한 것이다.
-                  2. 런의 메시: `claunch cflow2 status --json`의 `mesh`.
-                  3. 핸들: 1의 owner와 이 세션(`$CLAUNCH_SESSION`)은 **세션
-                     이름**이고, `claunch mesh members <런의 메시>`의 첫 열과
-                     connected pairs 줄은 **메시 핸들**이다 — 둘은 다를 수 있다
-                     (예: 핸들 s511-rev의 세션은 s523). 명부의 셋째 열
-                     `<데몬>/<세션>`에서 세션 이름이 1의 owner인 줄과 이
-                     세션인 줄을 찾아 그 첫 열(핸들)을 읽는다. 예:
-                     `claunch mesh members <메시> | awk '$3 ~ "/<세션 이름>$" {print $1}'`.
-                  4. 간선: connected pairs에 `<내 핸들> <-> <수신자 핸들>` 또는
-                     `<수신자 핸들> <-> <내 핸들>` 줄이 있다. 예:
-                     `claunch mesh members <메시> | grep -E "^\s+(<내 핸들> <-> <수신자 핸들>|<수신자 핸들> <-> <내 핸들>)\s*$"`.
-                  넷 다 서면 connected다. 하나라도 서지 않거나(수신자를 정하지
-                  못함, 명부에 그 세션 줄이 없음, 간선 없음) 명령이 판정을 내지 못했으면
-                  no-channel이다 — 재지 못한 것은 이어졌다고 잰 것이 아니다.
-                  넷이 다 섰는데 「그래도 물어보는 편이 안전하다」로 no-channel을
-                  고르지 않는다. 세션 이름을 그대로 pairs에서 찾지 않는다 — 핸들이
-                  다르면 간선이 있어도 0줄이 나온다. 실행한 명령과 수신자(세션·
-                  핸들)·메시·간선 줄(또는 없음), `--connect`의 `channel`(opened
-                  여부, 또는 why)을 reason에 적는다.
-                options:
-                  connected:
-                    description: 수신자와 같은 메시에 간선이 있다 — 사람을 세우지 않고 착지 요청과 대기로 간다
-                    then: []
-                  # claunch-0poel(사용자 위임 결정 th-0fcb26 m-be5e5368): 채널이 없을 때
-                  # 서던 사람 전용 게이트(landing-channel-gate)를 없애고 착지 대상 없음
-                  # 질문(landing-target-gate) 하나로 합쳤다. 두 게이트가 다루는 상황은
-                  # 「착지 요청을 넘겨받을 상대에게 닿을 수 없다」 하나이고, 그 질문의
-                  # 다섯 선택지가 채널 게이트의 승인·거절을 포함한다(메시를 고친 뒤
-                  # 잇기 = retry·rebase-and-repost, 거절 = merge-by-person·
-                  # freeze-and-close). retry와 부모 위임(merge-by-agent)이 함께 따라와,
-                  # 데몬 재기동처럼 수신자가 잠시 사라진 경우는 retry로 바로 잇는다
-                  # (s7388-k 런 20261121-191916-19e358 실측: 재기동 직후 owner null로
-                  # 채널 게이트에 섰고 retry가 없었다).
-                  # 게이트가 ok로 돌아오는 답은 retry·merge-by-agent 둘이다. 둘 다
-                  # 표시(self-merge-arm)를 맞춘 뒤 submit을 처음부터 다시 돈다 — retry면
-                  # 이 점검이 다시 서고(착지 대상만 재고 채널을 건너뛰지 않는다),
-                  # merge-by-agent면 앞의 self-merge-route가 자기 착지로 간다. no-target
-                  # 갈래(landing-target-ask → landing-target-arm)와 같은 두 노드 조합이고,
-                  # 답은 같은 landing_route에 묶여 다음 회차의 replay가 읽는다.
-                  # blocked·held 답은 게이트의 결과로 land를 끝낸다(보드는 그대로다).
-                  # gds6-l9uv(사용자 지시 th-58a683 m-659e1d62): 팀 메시와 저장소가
-                  # N:M이라 수신자가 런의 메시 밖(found_in)에 있는 것이 정상 구성이다.
-                  # 그때마다 사람이 「잇는다」고 답하던 자리를, 사람이 확인할 수 있는
-                  # 5분 게이트로 바꾼다 — 무응답은 승인이다. 거절이나 가입 실패는
-                  # no-channel과 같은 착지 대상 없음 질문으로 간다.
-                  join-mesh:
-                    description: 수신자가 이 세션이 들지 않은 메시(channel.join)에만 있다 — 5분 게이트(무응답 = 승인) 뒤 그 메시에 가입해 수신자와만 잇는다
-                    then:
-                      id: landing-channel-join
-                      try:
-                        - id: landing-channel-join-deadline
-                          timeout:
-                            seconds: 300
-                            do: [landing-channel-join-gate]
-                            # 무응답은 승인과 같은 「진행」이다 — 빈 seq.
-                            else: []
-                        - landing-channel-join-open
-                      catch:
-                        no-join:
-                          id: landing-channel-join-route
-                          seq:
-                            - id: landing-channel-join-ask
-                              call: landing-target-gate
-                              with: {relation: "$data.inputs.relation", cause: no-channel}
-                              bind: landing_route
-                            - id: landing-channel-join-arm
-                              call: self-merge-arm
-                              with: {armed: "$data.landing_route.self_merge", reason: "$data.landing_route.reason"}
-                              bind: self_merge
-                            - continue: submit
-                  no-channel:
-                    description: 수신자를 정하지 못했거나 수신자와의 간선이 없다 — 착지 대상 없음 질문으로 착지 경로를 정한다
-                    then:
-                      id: landing-channel-route
-                      seq:
-                        - id: landing-channel-ask
-                          call: landing-target-gate
-                          with: {relation: "$data.inputs.relation", cause: no-channel}
-                          bind: landing_route
-                        - id: landing-channel-arm
-                          call: self-merge-arm
-                          with: {armed: "$data.landing_route.self_merge", reason: "$data.landing_route.reason"}
-                          bind: self_merge
-                        - continue: submit
+            # 채널 판정은 엔진이 먼저 잰다(claunch-1uvx5.5). 에이전트가 하던 넷(수신자,
+            # 런의 메시, 핸들, connected pairs)은 데몬이 --connect에서 이미 같은 명부로
+            # 답하는 값(channel.connected·join)이다 — `claunch gate landing-target
+            # --channel`이 그 값을 종료 코드로 낸다: 0 connected, 1 대상 없음,
+            # 3 가입할 메시가 있다(join-mesh), 4 채널 없음, 2 판정 불가. 0·1·3·4는
+            # 갈래가 정해져 있고, 그 밖(2, 프로브 시간 초과, 이 체크아웃의 게이트가
+            # --channel을 모르는 낡은 사본)일 때만 아래 선택(landing-channel)이 에이전트
+            # 판정으로 선다. 판정 결과는 data.landing_channel.state에 묶이고, 갈래의
+            # 실행은 landing-channel-apply 하나가 한다.
+            - id: landing-channel-probe
+              wait:
+                probe: [claunch, gate, landing-target, --channel, --deferred-wait, "30"]
+                poll: 60
+                seconds: 10
+                undecided_max: 1
+                describe: "착지 요청 수신자와의 메시 채널을 데몬이 열고 그 결과를 잰다(0 connected / 1 대상 없음 / 3 join / 4 채널 없음)"
+              on:
+                timeout: []
+                undecidable: []
+            - id: landing-channel-decide
+              cond:
+                - if: "$result['landing-channel-probe'].outcome == 'ok'"
+                  then: {call: landing-channel-set, with: {state: connected, by: probe}, bind: landing_channel}
+                - if: "$result['landing-channel-probe'].outcome == 'undecidable' and $result['landing-channel-probe'].value.exit == 3"
+                  then: {call: landing-channel-set, with: {state: join-mesh, by: probe}, bind: landing_channel}
+                - if: "($result['landing-channel-probe'].outcome == 'timeout' and $result['landing-channel-probe'].value.exit == 1) or ($result['landing-channel-probe'].outcome == 'undecidable' and $result['landing-channel-probe'].value.exit == 4)"
+                  then: {call: landing-channel-set, with: {state: no-channel, by: probe}, bind: landing_channel}
+                - else:
+                    id: landing-channel
+                    choose:
+                      chooser: agent
+                      require_reason: true
+                      prompt: |
+                        엔진의 채널 프로브(`claunch gate landing-target --channel`)가 갈래를
+                        정하지 못했다 — 종료 코드 `${result['landing-channel-probe'].value.exit}`,
+                        출력 `${result['landing-channel-probe'].value.output}`. 0·1·3·4였으면
+                        이 선택은 서지 않는다(claunch-1uvx5.5). 아래 절차로 손으로 판정한다.
+
+                        착지 요청을 올리고 상위의 답을 기다리기(landing-watch) 직전이다.
+                        그 대기에서 오가는 것(요청 nudge landing-nudge, 상위의 착지·rebase·
+                        거절 통지)은 전부 메시 메시지다. 상위의 답이 메시지 첫 줄
+                        `landing: <신호>`로 오면 그 대기가 신호로 갈래를 열므로, 이 세션과
+                        착지 요청 수신자 사이에 메시지 채널이 있는지 명령의 출력으로
+                        판정한다. 먼저 데몬에게 채널을
+                        열게 한다(claunch-4ec0k): `claunch gate landing-target --connect --json`.
+                        수신자가 부모가 아니면(merger가 없는 부모 — improv-coordinator-v2,
+                        스택이 없는 워커 — 의 stacked 자식이 리더로 강등된 경우, 생성 뒤
+                        수신자가 바뀐 경우) 생성 때 간선이 없을 수 있고, 워커는 스스로
+                        간선을 만들 수 없다. 이 명령은 아래 1의 수신자와 이 세션을 런의
+                        메시에서 데몬이 잇고 그 결과를 `channel`에 싣는다
+                        (`connected`·`opened`·`mesh`·`handle`·`owner_handle`·`why`).
+                        `channel.connected`가 false면 `why`를 reason에 옮긴다. 데몬이 이
+                        경로를 모르면(404 — 재기동 전 데몬) `--connect` 없이 아래를 잰다.
+                        수신자가 런의 메시에 없어도 둘이 함께 든 다른 메시가 있으면 데몬이
+                        그 메시에서 잇는다(`channel.mesh`가 그 메시, `channel.run_mesh`가
+                        런의 메시). 그때는 아래 2·3·4를 `channel.mesh`의 명부로 잰다.
+                        `channel.connected`가 false이고 `channel.join`이 있으면 수신자는
+                        이 세션이 들지 않은 메시(Router가 찾은 found_in)에만 있다 —
+                        join-mesh를 고른다. 그 메시에 가입해 수신자와만 잇는 일은 사람이
+                        5분 안에 거절할 수 있는 게이트 뒤에서 한다(gds6-l9uv).
+                        그 뒤 아래 넷으로 판정한다 — 연결 요청의 응답이 아니라 명부가
+                        판정의 근거다:
+                        1. 수신자: `claunch gate landing-target --json`의 `owner`
+                           (relation ${data.inputs.relation} — independent면 리더, stacked면
+                           부모 워커부터, 받을 조상이 없으면 리더로 강등). 종료 코드 0이
+                           아니면 수신자를 정하지 못한 것이다.
+                        2. 런의 메시: `claunch cflow2 status --json`의 `mesh`.
+                        3. 핸들: 1의 owner와 이 세션(`$CLAUNCH_SESSION`)은 **세션
+                           이름**이고, `claunch mesh members <런의 메시>`의 첫 열과
+                           connected pairs 줄은 **메시 핸들**이다 — 둘은 다를 수 있다
+                           (예: 핸들 s511-rev의 세션은 s523). 명부의 셋째 열
+                           `<데몬>/<세션>`에서 세션 이름이 1의 owner인 줄과 이
+                           세션인 줄을 찾아 그 첫 열(핸들)을 읽는다. 예:
+                           `claunch mesh members <메시> | awk '$3 ~ "/<세션 이름>$" {print $1}'`.
+                        4. 간선: connected pairs에 `<내 핸들> <-> <수신자 핸들>` 또는
+                           `<수신자 핸들> <-> <내 핸들>` 줄이 있다. 예:
+                           `claunch mesh members <메시> | grep -E "^\s+(<내 핸들> <-> <수신자 핸들>|<수신자 핸들> <-> <내 핸들>)\s*$"`.
+                        넷 다 서면 connected다. 하나라도 서지 않거나(수신자를 정하지
+                        못함, 명부에 그 세션 줄이 없음, 간선 없음) 명령이 판정을 내지 못했으면
+                        no-channel이다 — 재지 못한 것은 이어졌다고 잰 것이 아니다.
+                        넷이 다 섰는데 「그래도 물어보는 편이 안전하다」로 no-channel을
+                        고르지 않는다. 세션 이름을 그대로 pairs에서 찾지 않는다 — 핸들이
+                        다르면 간선이 있어도 0줄이 나온다. 실행한 명령과 수신자(세션·
+                        핸들)·메시·간선 줄(또는 없음), `--connect`의 `channel`(opened
+                        여부, 또는 why)을 reason에 적는다.
+                      options:
+                        connected:
+                          description: 수신자와 같은 메시에 간선이 있다 — 사람을 세우지 않고 착지 요청과 대기로 간다
+                          then: {call: landing-channel-set, with: {state: connected, by: agent}, bind: landing_channel}
+                        join-mesh:
+                          description: 수신자가 이 세션이 들지 않은 메시(channel.join)에만 있다 — 5분 게이트(무응답 = 승인) 뒤 그 메시에 가입해 수신자와만 잇는다
+                          then: {call: landing-channel-set, with: {state: join-mesh, by: agent}, bind: landing_channel}
+                        no-channel:
+                          description: 수신자를 정하지 못했거나 수신자와의 간선이 없다 — 착지 대상 없음 질문으로 착지 경로를 정한다
+                          then: {call: landing-channel-set, with: {state: no-channel, by: agent}, bind: landing_channel}
+            - id: landing-channel-apply
+              cond:
+                # claunch-0poel(사용자 위임 결정 th-0fcb26 m-be5e5368): 채널이 없을 때
+                # 서던 사람 전용 게이트(landing-channel-gate)를 없애고 착지 대상 없음
+                # 질문(landing-target-gate) 하나로 합쳤다. 두 게이트가 다루는 상황은
+                # 「착지 요청을 넘겨받을 상대에게 닿을 수 없다」 하나이고, 그 질문의
+                # 다섯 선택지가 채널 게이트의 승인·거절을 포함한다(메시를 고친 뒤
+                # 잇기 = retry·rebase-and-repost, 거절 = merge-by-person·
+                # freeze-and-close). retry와 부모 위임(merge-by-agent)이 함께 따라와,
+                # 데몬 재기동처럼 수신자가 잠시 사라진 경우는 retry로 바로 잇는다
+                # (s7388-k 런 20261121-191916-19e358 실측: 재기동 직후 owner null로
+                # 채널 게이트에 섰고 retry가 없었다).
+                # 게이트가 ok로 돌아오는 답은 retry·merge-by-agent 둘이다. 둘 다
+                # 표시(self-merge-arm)를 맞춘 뒤 submit을 처음부터 다시 돈다 — retry면
+                # 이 점검이 다시 서고(착지 대상만 재고 채널을 건너뛰지 않는다),
+                # merge-by-agent면 앞의 self-merge-route가 자기 착지로 간다. no-target
+                # 갈래(landing-target-ask → landing-target-arm)와 같은 두 노드 조합이고,
+                # 답은 같은 landing_route에 묶여 다음 회차의 replay가 읽는다.
+                # blocked·held 답은 게이트의 결과로 land를 끝낸다(보드는 그대로다).
+                # gds6-l9uv(사용자 지시 th-58a683 m-659e1d62): 팀 메시와 저장소가
+                # N:M이라 수신자가 런의 메시 밖(found_in)에 있는 것이 정상 구성이다.
+                # 그때마다 사람이 「잇는다」고 답하던 자리를, 사람이 확인할 수 있는
+                # 5분 게이트로 바꾼다 — 무응답은 승인이다. 거절이나 가입 실패는
+                # no-channel과 같은 착지 대상 없음 질문으로 간다.
+                - if: "$data.landing_channel.state == 'join-mesh'"
+                  then:
+                    id: landing-channel-join
+                    try:
+                      - id: landing-channel-join-deadline
+                        timeout:
+                          seconds: 300
+                          do: [landing-channel-join-gate]
+                          # 무응답은 승인과 같은 「진행」이다 — 빈 seq.
+                          else: []
+                      - landing-channel-join-open
+                    catch:
+                      no-join:
+                        id: landing-channel-join-route
+                        seq:
+                          - id: landing-channel-join-ask
+                            call: landing-target-gate
+                            with: {relation: "$data.inputs.relation", cause: no-channel}
+                            bind: landing_route
+                          - id: landing-channel-join-arm
+                            call: self-merge-arm
+                            with: {armed: "$data.landing_route.self_merge", reason: "$data.landing_route.reason"}
+                            bind: self_merge
+                          - continue: submit
+                - if: "$data.landing_channel.state == 'no-channel'"
+                  then:
+                    id: landing-channel-route
+                    seq:
+                      - id: landing-channel-ask
+                        call: landing-target-gate
+                        with: {relation: "$data.inputs.relation", cause: no-channel}
+                        bind: landing_route
+                      - id: landing-channel-arm
+                        call: self-merge-arm
+                        with: {armed: "$data.landing_route.self_merge", reason: "$data.landing_route.reason"}
+                        bind: self_merge
+                      - continue: submit
+                - else: []
             # request-cycle (claunch-ary2g): 착지 요청 직전 검증과 착지 대기를 한
             # 루프로 묶는다. 리더의 remeasure 답은 이 루프를 다시 열어(continue)
             # 검증부터 다시 하고, 동료 리뷰(submit 본문 앞부분)는 다시 열지 않는다
@@ -9554,17 +9639,17 @@ procedures:
                         # align은 code 1(병합은 깨끗, 기준선 이동)에서 프리뷰를 만들지
                         # 않고 리뷰로 보낸다. 그 재측정은 여기(integration-validation)서
                         # 리뷰가 끝난 tip으로 한 번 한다(claunch-ary2g).
-                        - merge-ready
+                        - {id: integration-measure, call: merge-measure, bind: merge_gate}
                         - id: integration-gate-route
                           cond:
                             # 5: 이미 착지했다 / 3: 충돌 — 둘 다 submit을 다시 연다.
                             # align의 merge-ready가 같은 답을 받아 already-landed 또는
                             # rebase로 보낸다(rebase는 tip을 바꾸므로 리뷰를 다시 연다).
-                            - if: "$result['merge-ready'].value.code == 5 or $result['merge-ready'].value.code == 3"
+                            - if: "$data.merge_gate.code == 5 or $data.merge_gate.code == 3"
                               then: {continue: submit}
                             # 0: 게이트가 이 tip과 대상의 증거를 받아들였다 — 측정할 것이
                             # 없으므로 검증 race를 세우지 않고 바로 요청으로 간다.
-                            - if: "$result['merge-ready'].value.code == 0"
+                            - if: "$data.merge_gate.code == 0"
                               then: []
                             # 1(기준선 이동, 병합 깨끗)·2(판정 불가): 프리뷰를 만들고 잰다.
                             # 재측정 중 사람의 생략은 헤더바 판정으로 읽는다

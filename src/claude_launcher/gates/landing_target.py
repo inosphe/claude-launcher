@@ -32,6 +32,14 @@ Router itself where its walk stopped on a fact it could not read -- not by
 matching the wording of a reason, which a reworded sentence would silently
 reclassify as a definite nobody.
 
+``--channel`` (claunch-1uvx5.5) adds two codes for a probe that branches on
+the message channel rather than on the routing alone: 3 = there is a target
+and the receiver is in a mesh this session can join (``channel.join``), 4 =
+there is a target and no channel to it. 0 then means target *and* channel
+connected; 1 and 2 keep their meaning, and an answer without ``channel``
+(a daemon serving only the plain path) is 2. Without ``--channel`` the codes
+are the three above, unchanged.
+
 It runs the Router where the Router lives. A worker's routing reads the
 daemon's session table, its mesh rosters and its run slots; none of that is
 in this process, so the gate asks ``GET /api/cflow2/landing-target`` and the
@@ -65,6 +73,15 @@ NO_TARGET = 1
 #: The question could not be answered (no daemon, an unreadable run, a walk
 #: that stopped on a fact it could not read). Never folded into NO_TARGET.
 CANNOT_TELL = 2
+
+#: ``--channel`` only: there is a target and the channel to it could not be
+#: opened in any mesh, but the receiver is in a mesh this session can join
+#: (the answer's ``channel.join``, gds6-l9uv).
+JOINABLE = 3
+#: ``--channel`` only: there is a target and no channel to it, and no mesh to
+#: join either (no member in the run's mesh, the run names no mesh, the link
+#: could not be set).
+NO_CHANNEL = 4
 
 #: The path the daemon serves the answer on.
 PATH = "/api/cflow2/landing-target"
@@ -159,6 +176,28 @@ def verdict(doc: Optional[Dict[str, Any]]) -> int:
     if doc.get("undecidable"):
         return CANNOT_TELL
     return TARGET if doc.get("holder") else NO_TARGET
+
+
+def channel_verdict(doc: Optional[Dict[str, Any]]) -> int:
+    """The exit code of ``--channel``: the routing verdict, and on a target
+    the state of the message channel the daemon just tried to open
+    (claunch-1uvx5.5). improv-worker-v2's ``landing-channel`` used to ask its
+    agent to re-derive that state from four commands (receiver, run mesh,
+    handles, connected pairs) -- the same facts the daemon's
+    ``channel.connected`` already answers, read by the same roster. Without a
+    ``channel`` in the answer (a daemon that served the plain path) this
+    cannot tell."""
+    code = verdict(doc)
+    if code != TARGET:
+        return code
+    ch = (doc or {}).get("channel")
+    if not isinstance(ch, dict):
+        return CANNOT_TELL
+    if ch.get("connected"):
+        return TARGET
+    if ch.get("join"):
+        return JOINABLE
+    return NO_CHANNEL
 
 
 def ask_through_gap(cwd: str, scope: str, relation: str = "", timeout: float = TIMEOUT,
@@ -289,6 +328,15 @@ def main(argv: Optional[List[str]] = None) -> int:
              "and link to the receiver alone",
     )
     parser.add_argument(
+        "--channel", action="store_true",
+        help="implies --connect: the exit code also says whether the channel "
+             f"stands -- {TARGET} target and channel connected, {NO_TARGET} no "
+             f"target, {CANNOT_TELL} cannot tell (also: no channel in the "
+             f"answer), {JOINABLE} target in a mesh this session can join "
+             f"(channel.join), {NO_CHANNEL} target and no channel. For a probe "
+             "that branches on the channel (improv-worker-v2 landing-channel)",
+    )
+    parser.add_argument(
         "--deferred-wait", type=float, default=DEFERRED_WAIT,
         help=f"when the only reason for 'no target' is a receiver between "
              f"rounds (the answer's 'deferred'), ask again every "
@@ -306,13 +354,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         return CANNOT_TELL
     scope = args.scope or _session_from_env()
     doc, why = ask_through_gap(cwd, scope, (args.relation or "").strip(), args.timeout,
-                               connect=args.connect, join=args.join,
+                               connect=args.connect or args.channel, join=args.join,
                                wait=max(0.0, args.deferred_wait))
     code = verdict(doc)
     if args.json:
         print(json.dumps(doc if doc is not None else {"error": why}, ensure_ascii=False))
     else:
         print(_render(doc, code, why), file=sys.stdout if code != CANNOT_TELL else sys.stderr)
+    if args.channel:
+        code = channel_verdict(doc)
+        if code == CANNOT_TELL and doc is not None and verdict(doc) == TARGET:
+            print("cannot tell: the answer carries no channel", file=sys.stderr)
     return code
 
 

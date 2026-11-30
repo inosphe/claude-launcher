@@ -434,3 +434,41 @@ class _MergerMesh(_QuietMesh):
         member = type("R", (), {"session": "p1", "roles": ["merger"],
                                 "handle": "p", "role": "worker"})()
         return type("M", (), {"members": {"p": member}})()
+
+
+# --------------------------------------------------------------------------- #
+# --channel: the channel's state as an exit code (claunch-1uvx5.5)
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("channel,code", [
+    ({"connected": True, "opened": False, "mesh": "m"}, 0),
+    ({"connected": False, "join": "claunch", "why": "only in claunch"}, 3),
+    ({"connected": False, "why": "no member"}, 4),
+])
+def test_the_channel_verdict_reads_the_daemons_channel(channel, code):
+    assert gate.channel_verdict(_target(channel=channel)) == code
+    assert (gate.JOINABLE, gate.NO_CHANNEL) == (3, 4)
+
+
+def test_the_channel_verdict_keeps_the_routing_codes():
+    nobody = {"owner": None, "holder": None, "why": "x", "passed": [],
+              "refused": [], "undecidable": False}
+    assert gate.channel_verdict(nobody) == gate.NO_TARGET
+    assert gate.channel_verdict(None) == gate.CANNOT_TELL
+    # a target with no channel in the answer (the plain path) cannot tell
+    assert gate.channel_verdict(_target()) == gate.CANNOT_TELL
+
+
+def test_channel_implies_connect_and_changes_only_its_own_exit(monkeypatch, capsys):
+    seen = {}
+    doc = _target(channel={"connected": False, "why": "no member"})
+
+    def through(cwd, scope, relation, timeout, connect=False, join=False, wait=None):
+        seen["connect"] = connect
+        return doc, ""
+    monkeypatch.setattr(gate._impl, "ask_through_gap", through)
+    argv = ["--repo", "/repo", "--scope", "w1", "--relation", "stacked"]
+    assert gate.main(argv + ["--channel"]) == gate.NO_CHANNEL
+    assert seen["connect"] is True
+    # without --channel the same answer is the plain routing verdict
+    assert gate.main(argv) == gate.TARGET
+    assert seen["connect"] is False

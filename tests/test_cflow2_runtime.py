@@ -791,6 +791,48 @@ def test_wait_seconds_and_probe(tmp_path):
     assert d.tasks() == ["a"]
 
 
+def _probe_upper_bound(tmp_path):
+    return Drv(tmp_path, TASKS + """
+        body:
+          seq:
+            - id: w
+              wait: {probe: "check-it", poll: 60, seconds: 10, undecided_max: 1}
+              on: {timeout: [], undecidable: []}
+            - a
+    """)
+
+
+def test_a_probe_deadline_carries_the_last_not_yet_answer(tmp_path):
+    """claunch-1uvx5.5: timeout's value names the last exit 1 and its output."""
+    d = _probe_upper_bound(tmp_path)
+    d.tick(T0 + 1, lambda probe, cwd: (1, "not yet: x"))
+    assert d.tasks() == []
+    d.tick(T0 + 12, lambda probe, cwd: (0, "never asked"))
+    assert d.tasks() == ["a"]
+    result = d.state()["result"]["w"]
+    assert result["outcome"] == "timeout"
+    value = result["value"]
+    assert value["exit"] == 1 and value["output"] == "not yet: x"
+    assert value["polls"] == 1
+
+
+def test_a_probe_never_asked_before_its_deadline_is_asked_first(tmp_path):
+    """claunch-1uvx5.5: the first tick after the deadline still measures, and
+    its answer is applied before the timeout -- a timeout means no 0 within
+    seconds, which a probe never asked has not said."""
+    d = _probe_upper_bound(tmp_path)
+    calls = []
+
+    def runner(probe, cwd):
+        calls.append(probe)
+        return 0, "yes"
+
+    d.tick(T0 + 60, runner)
+    assert calls == ["check-it"]
+    assert d.tasks() == ["a"]
+    assert d.state()["result"]["w"]["outcome"] == "ok"
+
+
 def test_group_fork_limit_and_settle(tmp_path):
     d = Drv(tmp_path, TASKS + """
         procedures:
