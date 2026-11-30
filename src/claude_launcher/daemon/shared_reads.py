@@ -74,17 +74,29 @@ DEFAULT_MAX_AGE = 4.0
 #: wedged -- falling back to a request-path build is then the right answer.
 HARD_STALE = 300.0
 
+#: How long a stored ``beads-queues`` answer is served (claunch-udhfx). Its
+#: prebuild cycle is longer than the default expiry: measured 2026-11-30, the
+#: builder rebuilt every 7.25 s while a stored answer was served for 4 s, so
+#: most polls found it expired and rebuilt on the request path (1.8-2.2 s
+#: each -- the fallbacks the stall sampler kept catching). 10 s covers one
+#: cycle at 1.4x, so the poll (every 5 s) takes the stored answer on most
+#: reads while a lane's busy/idle mark is at most 10 s old. Agreed with qf1's
+#: measurement in thread th-720e46, 2026-11-30.
+QUEUES_MAX_AGE = 10.0
+
 #: Per-name staleness bound. A name here overrides ``max_age`` for both the
 #: ordinary reuse check and the fallback ceiling a prebuilt answer may reach;
 #: every name not listed keeps the daemon's global ``max_age`` (4 s). The
 #: session list's build has been measured at 8.1 s and 21.2 s on the live
 #: daemon (2026-11-29 11:47Z), so its fallback ceiling is the hard ceiling
-#: above rather than the poll's four seconds. A name with **no prebuild
+#: above rather than the poll's four seconds. ``beads-queues`` is bounded by
+#: its own prebuild cycle (:data:`QUEUES_MAX_AGE`). A name with **no prebuild
 #: target** has no warmed keys, so its value is the plain ceiling its
 #: request-path answers are served under (``threads-rail``: 1.5 s, its
 #: handlers run in milliseconds and the rail should not lag a thread write).
 PER_NAME_MAX_AGE: Dict[str, float] = {"sessions": HARD_STALE,
-                                      "threads-rail": 1.5}
+                                      "threads-rail": 1.5,
+                                      "beads-queues": QUEUES_MAX_AGE}
 
 #: The shortest gap, in seconds, between the starts of two builds of the same
 #: precompute target -- ``max(MIN_GAP, last build seconds + MIN_GAP)``.
