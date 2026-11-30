@@ -27,11 +27,14 @@
 require("./i18n_en.cjs");
 const fs = require("fs");
 const path = require("path");
-const src = fs.readFileSync(
+const srcApp = fs.readFileSync(
   path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static",
             "app.js"),
   "utf8"
 );
+/* the price arithmetic moved to price-math.js (docs/web-modules.md); sliced as one text with app.js */
+const src = srcApp + "\n" + fs.readFileSync(require("path").join(__dirname, "..", "..", "src",
+  "claude_launcher", "web", "static", "price-math.js"), "utf8");
 
 // A top-level `const NAME = ...;` line, copied as app.js has it.
 function constLine(name) {
@@ -65,13 +68,14 @@ let modelPrices = null;
    so a fixed sentence keeps a change in their wording out of these checks. */
 function ctxSentence(s) { return s && s.context ? "context SENTENCE" : ""; }
 exports.setPrices = (p) => { modelPrices = p; };
-exports.rateFor = priceRateFor;
-exports.provider = sessionPriceProvider;
+/* the moved functions take the table; the checks below read the one set above */
+exports.rateFor = (model, provider) => priceRateFor(model, provider, modelPrices);
+exports.provider = (s) => sessionPriceProvider(s, modelPrices);
 exports.cost = readingCost;
 exports.contextCost = contextCost;
-exports.contextBreakdown = contextCostBreakdown;
-exports.text = costText;
-exports.breakdown = costBreakdown;
+exports.contextBreakdown = (c, rates) => contextCostBreakdown(c, rates, modelPrices);
+exports.text = (cost) => costText(cost, modelPrices);
+exports.breakdown = (c, rates, note) => costBreakdown(c, rates, note, modelPrices);
 exports.line = railCostLines;
 exports.detail = ctxCostDetailRow;
 exports.costOnRow = ctxCostOnRow;

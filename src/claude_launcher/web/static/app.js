@@ -11079,117 +11079,6 @@ async function refreshModelPrices() {
   if (wsOpen) renderWorkspaces();
 }
 
-/* The symbol estimates are written in — picked beside the table; "$" where
-   nothing was picked. */
-function priceCurrency() {
-  return (modelPrices && modelPrices.currency) || "$";
-}
-
-/* The provider row the table keys rates under when no provider has its own
-   row for a model ("*" — the daemon names it in `any`). */
-function priceAnyProvider() {
-  return (modelPrices && modelPrices.any) || "*";
-}
-
-/* The provider a session's requests are priced under: the one its profile
-   resolves to (Settings → Providers; own, inherited, or the global default),
-   and for a borrowing session the lender's, the profile whose backend it
-   runs on. "" when the profile is unknown to the table's read. */
-function sessionPriceProvider(s) {
-  const map = modelPrices && modelPrices.profiles;
-  const prof = s && (s.borrow || s.profile);
-  if (!map || !prof) return "";
-  return map[String(prof).split(":")[0]] || "";
-}
-
-/* The rate row for a model id served by a provider, or null where the table
-   prices neither that provider's model nor the same id under "*". Keyed by
-   the id the transcript records (`context.model`), not the shortened display
-   form — the table is written against what the harness actually answered
-   on. A row with no rates counts as absent (the daemon's rate_for reads it
-   the same way), so it neither hides the "*" row nor prices at 0. */
-function priceRateFor(model, provider) {
-  const table = modelPrices && modelPrices.prices;
-  if (!table || !model) return null;
-  for (const p of [provider, priceAnyProvider()]) {
-    const rates = p && table[p] && table[p][model];
-    if (rates && typeof rates === "object" && Object.keys(rates).length) {
-      return rates;
-    }
-  }
-  return null;
-}
-
-/* The cache-write rate is optional: most providers bill tokens written to
-   cache as plain (non-cached) input, so a row that leaves it unset prices
-   them at its read rate. A rate set to 0 stays 0. */
-function cacheWriteRate(rates) {
-  const v = rates.cache_write;
-  if (v === undefined || v === null || v === "") return +rates.input || 0;
-  return +v || 0;
-}
-
-/* What one billed request costs at the given per-1M-token rates. A rate the
-   row does not set counts as 0: a person who prices only cache reads still
-   gets an estimate, a partial one, and the tooltip says which parts went
-   unpriced. */
-function readingCost(c, rates) {
-  if (!c || !rates) return null;
-  const cost = ((+rates.input || 0) * (c.input || 0) +
-                (+rates.cache_read || 0) * (c.cache_read || 0) +
-                cacheWriteRate(rates) * (c.cache_write || 0) +
-                (+rates.output || 0) * (c.output || 0)) / 1e6;
-  return Number.isFinite(cost) ? cost : null;
-}
-
-/* The estimate as it reads on a rail row: "≈ $0.0042". usageCost fixes the
-   decimals by magnitude; the ≈ marks the number as computed from entered
-   rates, not read off a meter. */
-function costText(cost) {
-  return `≈ ${priceCurrency()}${usageCost(cost)}`;
-}
-
-/* The multiplication, for the tooltip: which rate applied to which bucket,
-   so an estimate can be checked against the bill it stands in for. `note`
-   qualifies what the figure covers, in parentheses after the table's name —
-   the context row's estimate leaves the answer out and says so there. */
-function costBreakdown(c, rates, note) {
-  if (!c || !rates) return "";
-  const row = (label, tokens, rate) =>
-    `  ${label} ${(tokens || 0).toLocaleString()} × ` +
-    `${priceCurrency()}${rate}/1M`;
-  const lines = [
-    row("read", c.input, +rates.input || 0),
-    row("cached read", c.cache_read, +rates.cache_read || 0),
-    row("cache write", c.cache_write, cacheWriteRate(rates)),
-    row("output", c.output, +rates.output || 0),
-  ];
-  const cost = readingCost(c, rates);
-  return "estimated from Settings → Model prices" +
-    (note ? ` (${note})` : "") + ":\n" + lines.join("\n") +
-    (cost === null ? "" : `\n= ${priceCurrency()}${usageCost(cost)}`);
-}
-
-/* What the context alone costs to send once: the reading's three input
-   buckets at the rates entered for its model. `readingCost` prices the whole
-   request, its answer included; the context is the input side, and the row
-   below it (`last request`) is where the answer is priced. */
-function contextCost(c, rates) {
-  if (!c || !rates) return null;
-  return readingCost({ input: c.input || 0, cache_read: c.cache_read || 0,
-                       cache_write: c.cache_write || 0, output: 0 }, rates);
-}
-
-/* The multiplication behind that figure, for the tooltip — with the note that
-   says why it is smaller than the row below's. */
-function contextCostBreakdown(c, rates) {
-  if (!c || !rates) return "";
-  return costBreakdown(
-    { input: c.input || 0, cache_read: c.cache_read || 0,
-      cache_write: c.cache_write || 0, output: 0 }, rates,
-    "this context only — the answer is priced in the row below");
-}
-
 /* The whole sentence, for a tooltip or a details row. Empty where there is
    nothing to say at all. */
 function ctxSentence(s) {
@@ -11430,9 +11319,9 @@ function ctxRailLine(s) {
 function railCostLines(s) {
   const u = s && s.token_usage;
   if (!u) return null;
-  const provider = sessionPriceProvider(s);
+  const provider = sessionPriceProvider(s, modelPrices);
   const model = u.model || (s.context && s.context.model);
-  const rates = priceRateFor(model, provider);
+  const rates = priceRateFor(model, provider, modelPrices);
   // No rates, no estimate: the usage line still carries the token totals, and
   // this block draws nothing rather than a zero or a "not priced" row on
   // every card whose model nobody has priced.
@@ -11441,13 +11330,13 @@ function railCostLines(s) {
   const row = (label, part, tip) => {
     const line = el("span", "ruc-row");
     line.append(el("span", "ruc-label", label),
-                el("span", "ruc-cost", costText(readingCost(part, rates))));
+                el("span", "ruc-cost", costText(readingCost(part, rates), modelPrices)));
     line.title = tip;
     return line;
   };
   const spend = (what, part) =>
     what + ", estimated from Settings → Model prices:\n" +
-    costBreakdown(part, rates).replace(
+    costBreakdown(part, rates, undefined, modelPrices).replace(
       /^estimated from Settings → Model prices:\n/, "");
   box.append(row("conversation", u,
     spend("conversation", u) +
@@ -11928,8 +11817,8 @@ function termSeriesPrice(s) {
   const c = s && s.context;
   const usage = s && s.token_usage;
   const model = (c && c.model) || (usage && usage.model) || "";
-  const provider = typeof sessionPriceProvider === "function" ? sessionPriceProvider(s) : "";
-  const rates = typeof priceRateFor === "function" ? priceRateFor(model, provider) : null;
+  const provider = typeof sessionPriceProvider === "function" ? sessionPriceProvider(s, modelPrices) : "";
+  const rates = typeof priceRateFor === "function" ? priceRateFor(model, provider, modelPrices) : null;
   return { rates, model, provider };
 }
 
@@ -11943,7 +11832,7 @@ function termSeriesCostText(price, tokens) {
   if (!price || !tokens || typeof readingCost !== "function") return "";
   const cost = readingCost(tokens, price.rates);
   if (cost === null) return "";
-  const currency = typeof priceCurrency === "function" ? priceCurrency() : "$";
+  const currency = typeof priceCurrency === "function" ? priceCurrency(modelPrices) : "$";
   const amount = cost > 0 && cost < 0.00005 ? cost.toFixed(6) : usageCost(cost);
   return `≈ ${currency}${amount}`;
 }
@@ -11960,7 +11849,7 @@ function termSeriesCostText(price, tokens) {
    the same way in both (claunch-kr3wr). */
 function termSeriesCostParts(price, tokens) {
   if (!price || !tokens || typeof readingCost !== "function") return "";
-  const currency = typeof priceCurrency === "function" ? priceCurrency() : "$";
+  const currency = typeof priceCurrency === "function" ? priceCurrency(modelPrices) : "$";
   const part = (label, key) => {
     const cost = readingCost({ [key]: +(tokens[key] || 0) }, price.rates);
     if (cost === null) return "";
@@ -12739,10 +12628,6 @@ function usageText(u, compact = false) {
   return parts.join(compact ? "·" : " · ") + (u.partial ? " …" : "");
 }
 
-function usageCost(v) {
-  return v >= 100 ? v.toFixed(0) : v >= 1 ? v.toFixed(2) : v.toFixed(4);
-}
-
 function usageShare(part, total) {
   return total > 0 ? `${((part / total) * 100).toFixed(1)}%` : "";
 }
@@ -12842,12 +12727,12 @@ function ctxCostOnRow(dl, s) {
   const c = s && s.context;
   const dd = dl && dl.lastChild;
   if (!c || !dd || !ctxSentence(s)) return;
-  const provider = sessionPriceProvider(s);
-  const rates = priceRateFor(c.model, provider);
+  const provider = sessionPriceProvider(s, modelPrices);
+  const rates = priceRateFor(c.model, provider, modelPrices);
   const cost = contextCost(c, rates);
   if (cost === null) return;
-  dd.appendChild(el("span", "ctx-row-cost", ` · ${costText(cost)}`));
-  dd.title = [dd.title, contextCostBreakdown(c, rates)]
+  dd.appendChild(el("span", "ctx-row-cost", ` · ${costText(cost, modelPrices)}`));
+  dd.title = [dd.title, contextCostBreakdown(c, rates, modelPrices)]
     .filter(Boolean).join("\n\n");
 }
 
@@ -12859,8 +12744,8 @@ function ctxCostOnRow(dl, s) {
 function ctxCostDetailRow(dl, s) {
   const c = s && s.context;
   if (!c) return;
-  const provider = sessionPriceProvider(s);
-  const rates = priceRateFor(c.model, provider);
+  const provider = sessionPriceProvider(s, modelPrices);
+  const rates = priceRateFor(c.model, provider, modelPrices);
   const cost = readingCost(c, rates);
   dl.appendChild(el("dt", null, "last request"));
   const parts = [
@@ -12868,11 +12753,11 @@ function ctxCostDetailRow(dl, s) {
     `cached ${usageShort(c.cache_read || 0)}`,
     `write ${usageShort(c.cache_write || 0)}`,
   ];
-  if (cost !== null) parts.push(costText(cost));
+  if (cost !== null) parts.push(costText(cost, modelPrices));
   else parts.push("not priced");
   const dd = el("dd", "ctx-cost-detail", parts.join(" · "));
   dd.title = rates
-    ? costBreakdown(c, rates)
+    ? costBreakdown(c, rates, undefined, modelPrices)
     : `no per-1M rates for this model${provider ? ` on ${provider}` : ""}` +
       " — set them in Settings → Model prices to see an estimate";
   dl.appendChild(dd);
@@ -50198,7 +50083,7 @@ async function modelPricesSave() {
    profile resolves to (what a session would be priced under), then any
    provider already in the table. */
 function modelPricesProviderOptions(draft) {
-  const any = priceAnyProvider();
+  const any = priceAnyProvider(modelPrices);
   const named = new Set([
     ...Object.values((modelPrices && modelPrices.profiles) || {}),
     ...Object.keys(draft.prices),
@@ -50243,7 +50128,7 @@ function modelPricesCard() {
   curLabel.appendChild(cur);
   form.appendChild(curLabel);
 
-  const any = priceAnyProvider();
+  const any = priceAnyProvider(modelPrices);
   const table = el("div", "mp-table");
   const head = el("div", "mp-row mp-head");
   head.append(el("span", "mp-provider-head", "provider"),

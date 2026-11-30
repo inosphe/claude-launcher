@@ -19,11 +19,14 @@
      and in the breakdown. */
 const fs = require("fs");
 const path = require("path");
-const src = fs.readFileSync(
+const srcApp = fs.readFileSync(
   path.join(__dirname, "..", "..", "src", "claude_launcher", "web", "static",
             "app.js"),
   "utf8"
 );
+/* the price arithmetic moved to price-math.js (docs/web-modules.md); sliced as one text with app.js */
+const src = srcApp + "\n" + fs.readFileSync(require("path").join(__dirname, "..", "..", "src",
+  "claude_launcher", "web", "static", "price-math.js"), "utf8");
 
 function slice(name) {
   const start = src.indexOf(`function ${name}(`);
