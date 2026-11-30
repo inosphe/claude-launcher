@@ -85,3 +85,27 @@ def test_an_empty_platform_object_is_no_condition(saved):
     worker_pool.set_settings({"require_platform": {}})
     assert pool_scheduler.settings()["require_platform"] == {}
     assert worker_pool.platform_matches({"os": "linux"}, {}) is True
+
+
+INT_FIELDS = [f for f, (_k, kind, _lo, _hi) in POOL_SETTING_KEYS.items() if kind == "int"]
+
+
+def test_the_row_set_has_an_int_kind():
+    assert "max_attempts" in INT_FIELDS
+
+
+@pytest.mark.parametrize("field", INT_FIELDS)
+def test_a_whole_float_is_saved_as_an_int(saved, field):
+    key, _kind, lo, _hi = POOL_SETTING_KEYS[field]
+    out = worker_pool.set_settings({field: float(lo + 1)})
+    assert saved[key] == lo + 1 and type(saved[key]) is int
+    assert type(out["values"][field]) is int
+
+
+@pytest.mark.parametrize("field", INT_FIELDS)
+def test_a_float_already_stored_is_read_not_refused(saved, field):
+    key, _kind, lo, _hi = POOL_SETTING_KEYS[field]
+    saved[key] = float(lo + 1)  # written before the whole float was narrowed on save
+    assert worker_pool.setting_state()["values"][field] == lo + 1
+    assert pool_scheduler.settings()[field] == lo + 1
+    assert type(pool_scheduler.settings()[field]) is int

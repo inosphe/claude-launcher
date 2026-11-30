@@ -215,6 +215,8 @@ def set_settings(body: dict) -> dict:
             pass  # set_daemon_field(None) drops the key: the default applies
         else:
             _check_setting(field, kind, lo, hi, value)
+            if kind == "int":
+                value = int(value)  # 3.0 passes as a whole number; keep it as 3
         writes[key] = value
     if not writes:
         raise PoolError(400, "bad_request", f"give one of {', '.join(POOL_SETTING_KEYS)}")
