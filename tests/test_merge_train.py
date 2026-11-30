@@ -1028,3 +1028,265 @@ def test_a_long_train_does_not_hand_the_clock_back_to_its_repository(store, tmp_
     store.finish(short["id"], 2, "", now=2200.0)       # created 2100, released 2200
     picked = clock.pick(store, settings)
     assert picked is not None and picked["repo"] == other
+# --- the two bounds a train runs under (claunch-cg39l) --------------------
+
+def test_config_carries_the_bounds_and_keeps_the_defaults():
+    defaults = clock_mod.config({})
+    assert defaults["timeout"] == merge_train.TOOL_TIMEOUT
+    assert defaults["window_wait"] == merge_train.TOOL_TIMEOUT
+    assert defaults["workers"] == merge_train.WORKERS
+    raised = clock_mod.config({"merge_train_timeout": 5400, "merge_train_window_wait": 1800,
+                               "merge_train_workers": 2})
+    assert raised["timeout"] == 5400.0 and raised["window_wait"] == 1800.0
+    assert raised["workers"] == 2
+    # raising the tool bound must not lengthen the queue for a window grant
+    assert clock_mod.config({"merge_train_timeout": 5400})["window_wait"] == \
+        merge_train.TOOL_TIMEOUT
+    # a value nobody can use falls back to the constant rather than the clock
+    # starting a train that measures for -1 seconds or with zero workers, and
+    # inf/nan (which float() accepts) are not bounds a runner can honour
+    for bad in ("soon", -5, 0, float("inf"), float("nan"), "inf", "nan"):
+        cfg = clock_mod.config({"merge_train_timeout": bad, "merge_train_window_wait": bad})
+        assert cfg["timeout"] == merge_train.TOOL_TIMEOUT, bad
+        assert cfg["window_wait"] == merge_train.TOOL_TIMEOUT, bad
+    assert clock_mod.config({"merge_train_workers": 0})["workers"] == 1
+
+
+def test_runner_argv_passes_the_bounds_only_when_it_has_them():
+    plain = clock_mod.runner_argv("/db", "tid", "/scratch")
+    assert "--timeout" not in plain and "--workers" not in plain
+    assert "--window-wait" not in plain
+    given = clock_mod.runner_argv("/db", "tid", "/scratch", timeout=5400, workers=2,
+                                  window_wait=1800)
+    assert given[given.index("--timeout") + 1] == "5400.0"
+    assert given[given.index("--workers") + 1] == "2"
+    assert given[given.index("--window-wait") + 1] == "1800.0"
+
+
+def test_the_store_defaults_are_the_tool_constants():
+    from claude_launcher import store as cfg_store
+
+    assert cfg_store.DAEMON_DEFAULTS["merge_train_timeout"] == merge_train.TOOL_TIMEOUT
+    assert cfg_store.DAEMON_DEFAULTS["merge_train_window_wait"] == merge_train.TOOL_TIMEOUT
+    assert cfg_store.DAEMON_DEFAULTS["merge_train_workers"] == merge_train.WORKERS
+
+
+def test_run_train_asks_the_grant_for_the_workers_it_was_given(store, tmp_path):
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    grants = []
+
+    def acquire(cls, **kw):
+        grants.append(kw)
+        return FakeGrant()
+
+    merge_train.run_train(store, train["id"], str(tmp_path / "s"), command=["tool"],
+                          tool_runner=lambda *a, **k: SimpleNamespace(
+                              returncode=0, stdout=line(1, "r1", "t1", 0), stderr=""),
+                          acquire=acquire, ensure=lambda *a: True, workers=2)
+    assert grants and grants[0]["workers"] == 2
+
+
+def test_the_receipt_records_wait_tool_and_duration(store, tmp_path):
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    receipt = merge_train.run_train(store, train["id"], str(tmp_path / "s"), command=["tool"],
+                                    tool_runner=lambda *a, **k: SimpleNamespace(
+                                        returncode=0, stdout=line(1, "r1", "t1", 0), stderr=""),
+                                    acquire=lambda cls, **kw: FakeGrant(),
+                                    ensure=lambda *a: True)
+    assert "measuring_seconds" not in receipt
+    assert receipt["wait_seconds"] >= 0 and receipt["tool_seconds"] >= 0
+    assert receipt["duration_seconds"] >= receipt["tool_seconds"]
+    on_disk = json.loads(Path(merge_train.receipt_path(str(tmp_path / "s"),
+                                                       train["id"])).read_text())
+    for key in ("wait_seconds", "tool_seconds", "duration_seconds"):
+        assert key in on_disk
+
+
+def test_run_train_bounds_the_window_wait_separately(store, tmp_path):
+    """The grant's wait is its own bound: raising the tool's must not make a
+    stuck train sit twice as long in the window queue (s7431 review)."""
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    grants = []
+
+    def acquire(cls, **kw):
+        grants.append(kw)
+        return FakeGrant()
+
+    merge_train.run_train(store, train["id"], str(tmp_path / "s"), command=["tool"],
+                          tool_runner=lambda *a, **k: SimpleNamespace(
+                              returncode=0, stdout=line(1, "r1", "t1", 0), stderr=""),
+                          acquire=acquire, ensure=lambda *a: True,
+                          timeout=5400, window_wait=1800)
+    assert grants[0]["wait"] == 1800
+    grants.clear()
+    store.reconcile(REPO, str(tmp_path), "master", BASE,
+                    rows(("A", TIP_A, "requested"), ("B", TIP_B, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    merge_train.run_train(store, train["id"], str(tmp_path / "s2"), command=["tool"],
+                          tool_runner=lambda *a, **k: SimpleNamespace(
+                              returncode=0, stdout=line(1, "r1", "t1", 0), stderr=""),
+                          acquire=acquire, ensure=lambda *a: True, timeout=5400)
+    assert grants[0]["wait"] == 5400  # unset: the tool's bound, as before
+
+
+def test_the_clock_hands_its_settings_to_the_runner(store, tmp_path):
+    """The wiring itself, not just the parser: a settings value that never
+    reaches the runner's argv is a green config test over a broken default
+    (s7431 review)."""
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    spawned = []
+
+    def spawn(argv, env):
+        spawned.append(list(argv))
+        return SimpleNamespace(pid=4242)
+
+    clock = clock_mod.Clock(manager=None, store=store, spawn=spawn, scratch=tmp_path / "s")
+    settings = {"enabled": True, "length": 3, "target": "master",
+                "timeout": 5400.0, "window_wait": 1800.0, "workers": 2}
+    train = clock.pick(store, settings)
+    assert train is not None
+    asyncio.run(clock.launch(store, train, tmp_path / "s", settings))
+    argv = spawned[0]
+    assert argv[argv.index("--timeout") + 1] == "5400.0"
+    assert argv[argv.index("--window-wait") + 1] == "1800.0"
+    assert argv[argv.index("--workers") + 1] == "2"
+def test_a_receipt_for_a_tool_that_never_ran_has_no_tool_seconds(store, tmp_path):
+    """The wait before a grant is not a measurement (s7431 review): a run that
+    never reached the tool records wait/duration and tool_seconds=None."""
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+
+    def refuse(cls, **kw):
+        raise test_window.WindowUnavailable("busy")
+
+    receipt = merge_train.run_train(store, train["id"], str(tmp_path), acquire=refuse,
+                                    ensure=lambda *a: True,
+                                    tool_runner=lambda *a, **k: pytest.fail("tool ran"))
+    assert receipt["tool_ran"] is False and receipt["tool_seconds"] is None
+    assert receipt["wait_seconds"] >= 0 and receipt["duration_seconds"] >= 0
+
+
+# --- concurrency between repositories (claunch-pe24z) ----------------------
+
+def _other_repo(store, tmp_path, other="/other/repo/.git"):
+    for repo in (REPO, other):
+        store.reconcile(repo, str(tmp_path / "c"), "master", BASE,
+                        rows(("A", TIP_A, "requested")))
+    return other
+
+
+def _clock_settings(**extra):
+    settings = {"enabled": True, "length": 3, "target": "master",
+                "timeout": 1.0, "window_wait": 1.0, "workers": 1}
+    settings.update(extra)
+    return settings
+
+
+def test_config_carries_the_concurrency_with_one_as_the_default():
+    assert clock_mod.config({})["concurrent"] == 1
+    assert clock_mod.config({"merge_train_concurrent": 3})["concurrent"] == 3
+    # nobody can use values outside the cap; the default keeps today's behaviour
+    assert clock_mod.config({"merge_train_concurrent": 0})["concurrent"] == 1
+    assert clock_mod.config({"merge_train_concurrent": -2})["concurrent"] == 1
+    assert clock_mod.config({"merge_train_concurrent": 99})["concurrent"] == \
+        clock_mod.CONCURRENT_MAX
+    for bad in ("soon", float("inf"), float("nan")):
+        assert clock_mod.config({"merge_train_concurrent": bad})["concurrent"] == 1, bad
+
+
+def test_the_store_default_is_one_train_at_a_time():
+    from claude_launcher import store as cfg_store
+
+    assert cfg_store.DAEMON_DEFAULTS["merge_train_concurrent"] == 1
+
+
+def test_the_clock_fills_the_free_slots_one_train_per_repository(store, tmp_path):
+    other = _other_repo(store, tmp_path)
+    spawned = []
+
+    def spawn(argv, env):
+        spawned.append(list(argv))
+        return SimpleNamespace(pid=4242)
+
+    clock = clock_mod.Clock(manager=None, store=store, spawn=spawn, scratch=tmp_path / "s")
+    asyncio.run(clock.start_trains(store, _clock_settings(concurrent=2), tmp_path / "s"))
+    assert len(spawned) == 2
+    assert {t["repo"] for t in store.running()} == {REPO, other}
+
+
+def test_the_clock_starts_no_more_than_the_cap(store, tmp_path):
+    other = _other_repo(store, tmp_path)
+    spawned = []
+
+    def spawn(argv, env):
+        spawned.append(list(argv))
+        return SimpleNamespace(pid=4242)
+
+    clock = clock_mod.Clock(manager=None, store=store, spawn=spawn, scratch=tmp_path / "s")
+    asyncio.run(clock.start_trains(store, _clock_settings(concurrent=1), tmp_path / "s"))
+    assert len(spawned) == 1
+    assert [t["repo"] for t in store.running()] == [REPO]
+
+
+def test_a_repository_with_a_running_train_is_not_picked_again(store, tmp_path):
+    other = _other_repo(store, tmp_path)
+    store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    clock = clock_mod.Clock(manager=None, store=store, scratch=tmp_path / "s")
+    picked = clock.pick(store, _clock_settings(concurrent=2))
+    assert picked is not None and picked["repo"] == other
+
+
+def test_the_clock_does_not_wait_for_another_train(store, tmp_path):
+    """The deadlock property (claunch-pe24z): a slot that is not free is not
+    waited for. With the cap reached, ``pick`` answers None and the tick ends --
+    no edge points at another train's completion."""
+    _other_repo(store, tmp_path)
+    store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    spawned = []
+
+    def spawn(argv, env):
+        spawned.append(list(argv))
+        return SimpleNamespace(pid=4242)
+
+    clock = clock_mod.Clock(manager=None, store=store, spawn=spawn, scratch=tmp_path / "s")
+    settings = _clock_settings(concurrent=1)
+    assert clock.pick(store, settings) is None
+    asyncio.run(clock.start_trains(store, settings, tmp_path / "s"))
+    assert spawned == [] and len(store.running()) == 1
+
+
+def test_the_grant_is_released_before_the_receipt_is_recorded(store, tmp_path):
+    """The other half of the deadlock property (claunch-pe24z): the window grant
+    is not held while the result is written, so two trains cannot wait on each
+    other's lock."""
+    store.reconcile(REPO, str(tmp_path), "master", BASE, rows(("A", TIP_A, "requested")))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    grant = FakeGrant()
+    seen = []
+    real_finish = store.finish
+
+    def finish(tid, code, output, receipt=None, detail="", now=None):
+        seen.append(grant.released)
+        return real_finish(tid, code, output, receipt=receipt, detail=detail, now=now)
+
+    store.finish = finish
+    merge_train.run_train(store, train["id"], str(tmp_path / "s"), command=["tool"],
+                          tool_runner=lambda *a, **k: SimpleNamespace(
+                              returncode=0, stdout=line(1, "r1", "t1", 0), stderr=""),
+                          acquire=lambda cls, **kw: grant, ensure=lambda *a: True)
+    assert seen == [True]
+
+
+def test_the_receipt_says_how_many_trains_measured_at_once(store, tmp_path):
+    other = _other_repo(store, tmp_path)
+    store.begin(other, BASE, store.next_members(other, BASE))
+    train = store.begin(REPO, BASE, store.next_members(REPO, BASE))
+    receipt = merge_train.run_train(store, train["id"], str(tmp_path / "s"), command=["tool"],
+                                    tool_runner=lambda *a, **k: SimpleNamespace(
+                                        returncode=0, stdout=line(1, "r1", "t1", 0), stderr=""),
+                                    acquire=lambda cls, **kw: FakeGrant(),
+                                    ensure=lambda *a: True)
+    assert receipt["concurrent"] == 2

@@ -49,6 +49,13 @@ from . import paths, pools
 log = logging.getLogger("claunch.daemon.merge_train")
 
 LEADER_WORKFLOW = "improv-leader-v2"
+#: How many trains may measure at once (``merge_train_concurrent``). One
+#: repository still holds one train; this caps the machine's load, which is why
+#: its default is the one-at-a-time behaviour (claunch-pe24z).
+CONCURRENT = 1
+#: The hard ceiling on that setting: beyond this the window's targeted lanes and
+#: the host's CPU are the binding constraint, not the clock.
+CONCURRENT_MAX = 4
 
 
 def _positive(value: Any, fallback: float) -> float:
@@ -59,7 +66,7 @@ def _positive(value: Any, fallback: float) -> float:
     false. Both answer the fallback (s7431 review)."""
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return fallback
     if not math.isfinite(number) or number <= 0:
         return fallback
@@ -70,7 +77,7 @@ def config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     cfg = cfg_store.daemon_config() if cfg is None else cfg
     try:
         length = max(1, int(cfg.get("merge_train_length", merge_train.DEFAULT_LENGTH)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         length = merge_train.DEFAULT_LENGTH
     # claunch-cg39l: a checkout whose measurement takes longer than the tool's
     # default hour is stopped with exit 2, and the clock starts the same train
@@ -85,11 +92,20 @@ def config(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     window_wait = _positive(cfg.get("merge_train_window_wait"), merge_train.TOOL_TIMEOUT)
     try:
         workers = max(1, int(cfg.get("merge_train_workers", merge_train.WORKERS)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         workers = merge_train.WORKERS
+    # claunch-pe24z: how many trains may measure at once. Kept as a setting with
+    # the old default (one) -- a raised cap is a load trade the operator makes,
+    # and every receipt records the concurrent count it was measured under.
+    try:
+        concurrent = int(cfg.get("merge_train_concurrent", CONCURRENT))
+    except (TypeError, ValueError, OverflowError):
+        concurrent = CONCURRENT
+    concurrent = max(1, min(CONCURRENT_MAX, concurrent))
     return {"enabled": bool(cfg.get("merge_train_shadow", True)), "length": length,
             "target": str(cfg.get("merge_train_target") or "master"),
-            "timeout": timeout, "window_wait": window_wait, "workers": workers}
+            "timeout": timeout, "window_wait": window_wait, "workers": workers,
+            "concurrent": concurrent}
 
 
 def collect_requests(manager, mesh=None, *, runs_of=None, common_of=None
@@ -241,8 +257,19 @@ class Clock:
         self.store = store
         scratch = self.scratch or scratch_dir()
         await pools.background(self.step, store, settings, scratch)
-        nxt = await pools.background(self.pick, store, settings)
-        if nxt is not None:
+        await self.start_trains(store, settings, scratch)
+
+    async def start_trains(self, store, settings, scratch):
+        """Start trains for the free slots this tick.
+
+        ``pick`` answers None when the cap is reached or no repository is free,
+        so this never waits for another train to finish -- the next tick fills
+        the slot (claunch-pe24z: no edge in the wait graph points at another
+        train)."""
+        for _ in range(max(1, int(settings.get("concurrent") or 1))):
+            nxt = await pools.background(self.pick, store, settings)
+            if nxt is None:
+                break
             await self.launch(store, nxt, scratch, settings)
 
     def step(self, store, settings, scratch):
@@ -309,13 +336,23 @@ class Clock:
         return stop
 
     def pick(self, store, settings) -> Optional[Dict[str, Any]]:
-        if store.running():
+        # One repository holds at most one train; the clock starts up to
+        # ``concurrent`` trains. A slot that is not free is not waited for --
+        # the next tick fills it -- so no train depends on another finishing
+        # (claunch-pe24z).
+        limit = max(1, int(settings.get("concurrent") or 1))
+        running = store.running()
+        if len(running) >= limit:
             return None
-        # Least recently measured first: one train runs at a time across
-        # repositories, so insertion order lets one busy repository hold the
-        # clock forever (claunch-hfcgw, measured 2026-11-30).
+        busy = {t["repo"] for t in running}
+        # Least recently measured first: with one train at a time across
+        # repositories, insertion order lets one busy repository hold the clock
+        # forever (claunch-hfcgw, measured 2026-11-30). The order stays with
+        # concurrency on (claunch-pe24z criterion 2).
         last = store.last_clock_release()
         for repo in sorted(store.status()["repos"], key=lambda r: last.get(r["repo"], 0.0)):
+            if repo["repo"] in busy:
+                continue
             if not repo["base"] or repo["note"]:
                 continue
             members = store.next_members(repo["repo"], repo["base"], settings["length"])

@@ -1074,6 +1074,10 @@ DAEMON_DEFAULTS = {
     "merge_train_timeout": 3600.0,
     "merge_train_window_wait": 3600.0,
     "merge_train_workers": 1,
+    # claunch-pe24z: how many trains may measure at once. One repository still
+    # holds one train; this bounds the machine's load, so the default keeps the
+    # one-at-a-time behaviour and every receipt records the count it ran under.
+    "merge_train_concurrent": 1,
     # World-model simulations (sim/store.py, claunch-efnbt): the pi profiles
     # a new simulation's interpreter (B) and judge (C) run on, and the model
     # of each (one its profile offers; the judge's belongs to the
