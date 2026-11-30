@@ -986,6 +986,7 @@ CHECKS = [
         "cflow2collections_check.js",
         "cflow2question_check.js",
         "cflow2graph_check.js",
+        "cflow2graphlayout_check.js",
         "safe_listen_check.js",
         "pollstuck_check.js",
         "skipconfirm_check.js",
