@@ -869,6 +869,11 @@ async def _serve(
             renudge_store=paths.daemon_dir() / cflow2_clock_mod.RENUDGE_STORE,
         )
         cflow2_clock.start()
+        # The merger grant measures the same slot directories the landing
+        # push does (claunch-c1l4x): a run whose only slot directory was
+        # announced through POST /api/cflow2/slot and has no live session
+        # standing in it is in the cflow2 clock's extra_cwds and nowhere else.
+        trigger_clock.cwds_fn = cflow2_clock.trigger_cwds
         # A session's side runs end with it (docs/cflow-v2.md 2.9).
         manager.exit_hooks.append(cflow2_clock.session_exited)
         # A failed record's resource-table entries go when a person settles it
