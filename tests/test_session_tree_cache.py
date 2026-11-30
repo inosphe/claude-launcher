@@ -67,16 +67,18 @@ def test_membership_changes_move_the_snapshot(home):
 
     assert [s.sdef.name for s in mgr.list()] == ["a", "b"]
     builds = _Builds(mgr)
+    # ``list()`` above already built the snapshot; nothing moved since, so
+    # the children question is answered from it.
     assert mgr.children("a") == ["b"]
-    assert builds.count == 1
+    assert builds.count == 0
 
     _register(mgr, "c", "a", at="2026-08-25T11:00:00+00:00")
     assert mgr.children("a") == ["b", "c"]
-    assert builds.count == 2
+    assert builds.count == 1
 
     del mgr._sessions["b"]
     assert mgr.children("a") == ["c"]
-    assert builds.count == 3
+    assert builds.count == 2
 
 
 def test_reparent_and_detach_drop_the_cached_index(home):
