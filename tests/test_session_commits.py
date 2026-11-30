@@ -1122,6 +1122,60 @@ def test_prime_rails_settles_the_page_before_the_rows(repo, fresh_kept, monkeypa
     assert calls == []
 
 
+def test_prime_rails_reports_the_rows_it_primed(repo, fresh_kept):
+    """``prime.rows`` in the list profile is the number of kept records the
+    build handed to the batch settle (claunch-9d4ll): the ended rows whose
+    records are current, and nothing for a page of live sessions."""
+    from types import SimpleNamespace
+
+    from claude_launcher.daemon import exited_rows
+
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    record = _kept_record(repo, "s1")
+    exited_rows._save_rail("s1", dict(record, stamp="stale"))
+    session = SimpleNamespace(
+        exited=True, archived_at=None, created_at="c-s1", exited_at="e-s1",
+        sdef=SimpleNamespace(name="s1"))
+    exited_rows._rails.pop("s1", None)
+    assert exited_rows.prime_rails([session]) == 1
+    live = SimpleNamespace(
+        exited=False, archived_at=None, created_at="c-s2", exited_at=None,
+        sdef=SimpleNamespace(name="s2"))
+    assert exited_rows.prime_rails([live]) == 0
+
+
+def test_prime_rails_reads_a_record_without_holding_the_module_lock(
+        repo, fresh_kept, monkeypatch):
+    """The first build after a restart loads every kept record; those disk
+    reads happen outside the module lock, which a poll queued behind the
+    build would otherwise wait on (claunch-9d4ll)."""
+    from types import SimpleNamespace
+
+    from claude_launcher.daemon import exited_rows
+
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    record = _kept_record(repo, "s1")
+    exited_rows._save_rail("s1", dict(record, stamp="stale"))
+    session = SimpleNamespace(
+        exited=True, archived_at=None, created_at="c-s1", exited_at="e-s1",
+        sdef=SimpleNamespace(name="s1"))
+    exited_rows._rails.pop("s1", None)
+    held: list = []
+    original = exited_rows._load_rail
+
+    def load(name):
+        held.append(exited_rows._lock.locked())
+        return original(name)
+
+    monkeypatch.setattr(exited_rows, "_load_rail", load)
+    exited_rows.prime_rails([session])
+    assert held and not any(held)
+
+
 # --------------------------------------------------------------------------- #
 # a rebased-away commit is superseded (claunch-rqtpe)
 # --------------------------------------------------------------------------- #

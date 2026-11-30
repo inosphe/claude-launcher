@@ -317,8 +317,13 @@ def _kept_from_disk(session: Any, name: str, ident: Tuple, skip: frozenset,
         skipped=kept_skip, due=_due())
 
 
-def prime_rails(sessions: Iterable[Any]) -> None:
+def prime_rails(sessions: Iterable[Any]) -> int:
     """Settle the page's kept rail records once per repository (claunch-9d4ll).
+
+    Returns the number of kept records handed to the batch settle -- the
+    ``prime.rows`` the list profile reports beside ``prime``'s seconds, so the
+    batch's share of a build is read apart from ``collect.rows`` (the row
+    assembly that follows).
 
     The list shows hundreds of ended rows that stand in a handful of
     repositories. Settling each row's chips on its own ran a pair of
@@ -345,20 +350,28 @@ def prime_rails(sessions: Iterable[Any]) -> None:
         if not name:
             continue
         with _lock:
-            record = _rails.get(name) if name in _rails else _load_rail(name)
+            known = name in _rails
+            record = _rails.get(name)
+        if not known:
+            # Read off the disk outside the lock: the first build after a
+            # restart loads every record, and holding the module lock across
+            # those reads serialised the polls queued behind the build
+            # (claunch-9d4ll). ``_attach_rail`` reads the same way below.
+            record = _load_rail(name)
         if not session_commits.kept_current(
                 record, name, getattr(s, "created_at", None),
                 getattr(s, "exited_at", None)):
             continue
         pending.append((name, record))
     if not pending:
-        return
+        return 0
     for name, record in session_commits.settle_batch(pending).items():
         _save_rail(name, record)
         with _lock:
             if len(_rails) >= MAX_ROWS:
                 _rails.clear()
             _rails[name] = record
+    return len(pending)
 
 
 def _attach_rail(session: Any, info: dict, cwd: str) -> None:
