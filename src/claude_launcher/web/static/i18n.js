@@ -1604,6 +1604,158 @@
       en: "A worker with no heartbeat for this long is shown offline. Range 1-86400.",
       ko: "heartbeat가 이 시간 동안 없는 worker는 오프라인으로 표시됩니다. 범위 1-86400.",
     },
+    "pool.setting.schedule": {
+      en: "Lend queued test runs to workers",
+      ko: "대기 중인 테스트 실행을 worker에 맡김",
+    },
+    "pool.setting.schedule-detail": {
+      en: "Off lends nothing: every request runs on this machine (pool_schedule).",
+      ko: "끄면 아무것도 맡기지 않고 모든 요청을 이 머신에서 실행합니다(pool_schedule).",
+    },
+    "pool.setting.targeted-after": {
+      en: "Targeted runs wait",
+      ko: "표적 실행 대기",
+    },
+    "pool.setting.targeted-after-detail": {
+      en: "A targeted run goes to a worker only after this long in the window queue. Range 0-86400.",
+      ko: "표적 실행은 윈도우 큐에서 이 시간 이상 기다린 뒤에 worker에 맡깁니다. 범위 0-86400.",
+    },
+    "pool.setting.max-attempts": {
+      en: "Attempts before running here",
+      ko: "이 머신에서 실행하기 전 시도 횟수",
+    },
+    "pool.setting.max-attempts-detail": {
+      en: "After this many give-backs the request runs on this machine. Whole number, 1-20.",
+      ko: "worker가 이 횟수만큼 되돌려 주면 요청을 이 머신에서 실행합니다. 정수, 1-20.",
+    },
+    "pool.setting.claim-timeout": {
+      en: "Claim timeout",
+      ko: "수령 제한 시간",
+    },
+    "pool.setting.claim-timeout-detail": {
+      en: "A job no worker takes within this time goes back to its place in the queue. Range 1-86400.",
+      ko: "이 시간 안에 어떤 worker도 가져가지 않은 작업은 큐의 원래 자리로 돌아갑니다. 범위 1-86400.",
+    },
+    "pool.setting.push-remote": {
+      en: "Remote to push to",
+      ko: "push 대상 remote",
+    },
+    "pool.setting.push-remote-detail": {
+      en: "A commit on no remote is pushed here under its branch name before a worker fetches it. One word.",
+      ko: "어느 remote에도 없는 커밋은 worker가 가져가기 전에 브랜치 이름으로 이 remote에 push합니다. 공백 없는 한 단어.",
+    },
+    "pool.setting.push-protected": {
+      en: "Branches never pushed",
+      ko: "push하지 않는 브랜치",
+    },
+    "pool.setting.push-protected-detail": {
+      en: "Separated by commas, at most 50. Empty pushes every branch.",
+      ko: "쉼표로 구분하며 최대 50개입니다. 비우면 모든 브랜치를 push합니다.",
+    },
+    "pool.setting.push-timeout": {
+      en: "Push timeout",
+      ko: "push 제한 시간",
+    },
+    "pool.setting.push-timeout-detail": {
+      en: "A push that takes longer is given up. Range 1-3600.",
+      ko: "이 시간을 넘는 push는 포기합니다. 범위 1-3600.",
+    },
+    "pool.setting.require-os": {
+      en: "Required OS",
+      ko: "필수 OS",
+    },
+    "pool.setting.require-wsl": {
+      en: "Required WSL",
+      ko: "필수 WSL 여부",
+    },
+    "pool.setting.require-python": {
+      en: "Required Python",
+      ko: "필수 Python",
+    },
+    "pool.setting.require-detail": {
+      en: "Only workers matching all set conditions take a job (pool_require_platform). All three unset means any platform. Python is major.minor, like 3.12.",
+      ko: "설정한 조건을 모두 만족하는 worker만 작업을 받습니다(pool_require_platform). 셋 다 비우면 모든 플랫폼입니다. Python은 3.12 같은 major.minor입니다.",
+    },
+    "pool.setting.any": {
+      en: "any",
+      ko: "제한 없음",
+    },
+    "pool.setting.yes": {
+      en: "yes",
+      ko: "예",
+    },
+    "pool.setting.no": {
+      en: "no",
+      ko: "아니오",
+    },
+    "pool.baselines.title": {
+      en: "Baselines",
+      ko: "기준 실행",
+    },
+    "pool.baselines.intro": {
+      en: "Each platform's baseline is a run of the workspace's tests before a worker of that platform takes jobs of it. The failures listed were already failing there, so a later run does not count them as new.",
+      ko: "플랫폼별 기준 실행은 그 플랫폼의 worker가 워크스페이스의 작업을 받기 전에 테스트를 돌린 결과입니다. 목록의 실패는 그 플랫폼에서 이미 실패하던 것이므로 이후 실행에서 새 실패로 세지 않습니다.",
+    },
+    "pool.baselines.none": {
+      en: "No baseline yet. One is asked for when a worker of a platform is first needed for a workspace.",
+      ko: "아직 기준 실행이 없습니다. 어떤 플랫폼의 worker가 워크스페이스에 처음 필요해질 때 요청됩니다.",
+    },
+    "pool.baselines.state.requested": {
+      en: "requested",
+      ko: "요청됨",
+    },
+    "pool.baselines.state.running": {
+      en: "running",
+      ko: "실행 중",
+    },
+    "pool.baselines.state.ready": {
+      en: "ready",
+      ko: "준비됨",
+    },
+    "pool.baselines.state.failed": {
+      en: "failed",
+      ko: "실패",
+    },
+    "pool.baselines.failures": {
+      en: "{n} known failures",
+      ko: "기존 실패 {n}건",
+    },
+    "pool.baselines.passing": {
+      en: "{n} now passing",
+      ko: "이제 통과 {n}건",
+    },
+    "pool.baselines.behind": {
+      en: "{n} commits behind the branch tip",
+      ko: "브랜치 tip보다 {n}커밋 뒤",
+    },
+    "pool.baselines.rerun-open": {
+      en: "A new run is {state}",
+      ko: "새 실행이 {state} 상태",
+    },
+    "pool.baselines.rerun": {
+      en: "Run again",
+      ko: "다시 실행",
+    },
+    "pool.baselines.recover": {
+      en: "Run again to recover",
+      ko: "복구를 위해 다시 실행",
+    },
+    "pool.baselines.reason": {
+      en: "Why it failed",
+      ko: "실패 사유",
+    },
+    "pool.baselines.finished": {
+      en: "finished {age} ago",
+      ko: "{age} 전 완료",
+    },
+    "pool.baselines.no-commit": {
+      en: "no commit yet",
+      ko: "커밋 없음",
+    },
+    "pool.baselines.failed-hint": {
+      en: "No worker of this platform takes jobs of this workspace until a baseline is ready.",
+      ko: "기준 실행이 준비되기 전에는 이 플랫폼의 worker가 이 워크스페이스의 작업을 받지 않습니다.",
+    },
     /* The Window page's limits editor (claunch-lwhat). Every value on its own
        is a number nobody can read, so each row carries the sentence that says
        what changing it does; the groups follow the order the arbiter spends

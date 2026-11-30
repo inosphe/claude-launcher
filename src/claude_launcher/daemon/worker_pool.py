@@ -84,13 +84,28 @@ TRANSPORTS = ("lan", "relay")
 
 #: The daemon settings the pool page edits (``/api/pool-setting``): setting
 #: field -> (``store.DAEMON_DEFAULTS`` key, kind, smallest value, largest value).
-#: One table, so a scheduler key (claunch-i5bqz.4) is one more row.
+#: One table, so a scheduler key (claunch-i5bqz.4) is one more row. A kind is
+#: ``bool``, ``number``, ``int`` (a whole number), ``text`` (one word, the
+#: bounds are its length), ``list`` (of such words, the bounds are the count)
+#: or ``platform`` (the ``{os?, wsl?, python?}`` of 4.1, no bounds). The scheduler
+#: rows' smallest values are the floors ``pool_scheduler.settings`` applies when
+#: it reads them, so a saved value is never one the scheduler replaces by its
+#: default (tests/test_worker_pool_settings.py holds the two together).
 POOL_SETTING_KEYS = {
     "enabled": ("pool_enabled", "bool", None, None),
     "heartbeat": ("pool_heartbeat", "number", 1, 3600),
     "lease_timeout": ("pool_lease_timeout", "number", 1, 86400),
     "worker_timeout": ("pool_worker_timeout", "number", 1, 86400),
+    "schedule": ("pool_schedule", "bool", None, None),
+    "targeted_after": ("pool_targeted_after", "number", 0, 86400),
+    "max_attempts": ("pool_max_attempts", "int", 1, 20),
+    "claim_timeout": ("pool_claim_timeout", "number", 1, 86400),
+    "push_remote": ("pool_push_remote", "text", 1, 255),
+    "push_protected": ("pool_push_protected", "list", 0, 50),
+    "push_timeout": ("pool_push_timeout", "number", 1, 3600),
+    "require_platform": ("pool_require_platform", "platform", None, None),
 }
+_NUMERIC_KINDS = ("number", "int")
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
@@ -141,8 +156,51 @@ def setting_state() -> dict:
     return {
         "values": {f: cfg.get(key) for f, (key, _k, _lo, _hi) in POOL_SETTING_KEYS.items()},
         "defaults": {f: store.DAEMON_DEFAULTS.get(key) for f, (key, _k, _lo, _hi) in POOL_SETTING_KEYS.items()},
-        "limits": {f: [lo, hi] for f, (_key, kind, lo, hi) in POOL_SETTING_KEYS.items() if kind == "number"},
+        "limits": {f: [lo, hi] for f, (_key, kind, lo, hi) in POOL_SETTING_KEYS.items()
+                   if kind in _NUMERIC_KINDS},
+        "kinds": {f: kind for f, (_key, kind, _lo, _hi) in POOL_SETTING_KEYS.items()},
     }
+
+
+def _check_setting(field: str, kind: str, lo, hi, value) -> None:
+    """Refuse a value ``field`` cannot hold; nothing is written by the caller."""
+    if kind == "bool":
+        if not isinstance(value, bool):
+            raise PoolError(400, "bad_request", f"{field} must be true, false or null")
+    elif kind in _NUMERIC_KINDS:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise PoolError(400, "bad_request", f"{field} must be a number or null")
+        if kind == "int" and value != int(value):
+            raise PoolError(400, "bad_request", f"{field} must be a whole number or null")
+        if not lo <= value <= hi:
+            raise PoolError(400, "bad_request", f"{field} must be between {lo} and {hi}")
+    elif kind == "text":
+        if not _word(value, lo, hi):
+            raise PoolError(400, "bad_request",
+                            f"{field} must be one word of {lo} to {hi} characters or null")
+    elif kind == "list":
+        if not isinstance(value, list) or not lo <= len(value) <= hi \
+                or not all(_word(v, 1, 255) for v in value):
+            raise PoolError(400, "bad_request",
+                            f"{field} must be a list of up to {hi} words or null")
+    else:
+        _check_platform(field, value)
+
+
+def _word(value, lo: int, hi: int) -> bool:
+    return isinstance(value, str) and lo <= len(value) <= hi and not any(c.isspace() for c in value)
+
+
+def _check_platform(field: str, value) -> None:
+    if not isinstance(value, dict) or set(value) - {"os", "wsl", "python"}:
+        raise PoolError(400, "bad_request", f"{field} must be an object of os, wsl and python, or null")
+    if "os" in value and value["os"] not in OS_NAMES:
+        raise PoolError(400, "bad_request", f"{field}.os must be one of {', '.join(OS_NAMES)}")
+    if "wsl" in value and not isinstance(value["wsl"], bool):
+        raise PoolError(400, "bad_request", f"{field}.wsl must be true or false")
+    if "python" in value and not (isinstance(value["python"], str)
+                                  and re.fullmatch(r"\d+\.\d+", value["python"])):
+        raise PoolError(400, "bad_request", f"{field}.python must be like 3.12")
 
 
 def set_settings(body: dict) -> dict:
@@ -155,14 +213,8 @@ def set_settings(body: dict) -> dict:
         value = body[field]
         if value is None:
             pass  # set_daemon_field(None) drops the key: the default applies
-        elif kind == "bool":
-            if not isinstance(value, bool):
-                raise PoolError(400, "bad_request", f"{field} must be true, false or null")
         else:
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise PoolError(400, "bad_request", f"{field} must be a number or null")
-            if not lo <= value <= hi:
-                raise PoolError(400, "bad_request", f"{field} must be between {lo} and {hi}")
+            _check_setting(field, kind, lo, hi, value)
         writes[key] = value
     if not writes:
         raise PoolError(400, "bad_request", f"give one of {', '.join(POOL_SETTING_KEYS)}")

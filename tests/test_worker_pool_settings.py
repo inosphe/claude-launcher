@@ -1,0 +1,87 @@
+"""The pool settings the scheduler reads (claunch-i5bqz.15): each of its keys
+is a row of ``POOL_SETTING_KEYS``, is saved and restored through
+``set_settings``, and is read back by ``pool_scheduler.settings`` as written."""
+
+from __future__ import annotations
+
+import pytest
+
+from claude_launcher import store
+from claude_launcher.daemon import pool_scheduler, worker_pool
+from claude_launcher.daemon.worker_pool import POOL_SETTING_KEYS, PoolError
+
+SCHEDULER_FIELDS = ("schedule", "targeted_after", "max_attempts", "claim_timeout", "push_remote",
+                    "push_protected", "push_timeout", "require_platform")
+
+
+@pytest.fixture()
+def saved(monkeypatch):
+    doc = {}
+
+    def _set(key, value):
+        if value is None:
+            doc.pop(key, None)
+        else:
+            doc[key] = value
+
+    monkeypatch.setattr(store, "set_daemon_field", _set)
+    monkeypatch.setattr(store, "daemon_config", lambda d=None: {**store.DAEMON_DEFAULTS, **doc})
+    return doc
+
+
+def test_every_scheduler_key_is_a_row_with_the_scheduler_default():
+    for field in SCHEDULER_FIELDS:
+        key, _kind, _lo, _hi = POOL_SETTING_KEYS[field]
+        assert key == f"pool_{field}"
+        assert store.DAEMON_DEFAULTS[key] == pool_scheduler.DEFAULTS[field]
+    state = worker_pool.setting_state()
+    assert set(state["kinds"]) == set(POOL_SETTING_KEYS)
+    assert state["kinds"]["push_protected"] == "list"
+    assert state["kinds"]["require_platform"] == "platform"
+    assert "push_remote" not in state["limits"] and "max_attempts" in state["limits"]
+
+
+def test_the_scheduler_reads_what_was_saved_at_the_ends_of_each_range(saved):
+    for field in ("targeted_after", "max_attempts", "claim_timeout", "push_timeout"):
+        _key, _kind, lo, hi = POOL_SETTING_KEYS[field]
+        for value in (lo, hi):
+            worker_pool.set_settings({field: value})
+            assert pool_scheduler.settings()[field] == value, (field, value)
+
+
+def test_each_key_is_saved_and_restored(saved):
+    good = {"schedule": False, "targeted_after": 0, "max_attempts": 5, "claim_timeout": 30,
+            "push_remote": "upstream", "push_protected": ["release", "main"], "push_timeout": 90,
+            "require_platform": {"os": "linux", "wsl": True, "python": "3.12"}}
+    out = worker_pool.set_settings(good)
+    for field, value in good.items():
+        assert out["values"][field] == value
+        assert pool_scheduler.settings()[field] == value
+    worker_pool.set_settings({"push_protected": []})
+    assert pool_scheduler.settings()["push_protected"] == []
+    for field in good:
+        out = worker_pool.set_settings({field: None})
+        assert out["values"][field] == store.DAEMON_DEFAULTS[f"pool_{field}"]
+    assert saved == {}
+
+
+@pytest.mark.parametrize("bad", [
+    {"schedule": 1}, {"targeted_after": -1}, {"targeted_after": "5"}, {"max_attempts": 0},
+    {"max_attempts": 2.5}, {"max_attempts": 21}, {"max_attempts": True}, {"claim_timeout": 0},
+    {"push_timeout": 3601}, {"push_remote": ""}, {"push_remote": "two words"}, {"push_remote": 3},
+    {"push_protected": "master"}, {"push_protected": ["a b"]}, {"push_protected": [""]},
+    {"require_platform": "linux"}, {"require_platform": {"os": "beos"}},
+    {"require_platform": {"wsl": "yes"}}, {"require_platform": {"python": "3"}},
+    {"require_platform": {"arch": "arm64"}},
+])
+def test_a_refused_value_writes_nothing(saved, bad):
+    with pytest.raises(PoolError) as exc:
+        worker_pool.set_settings({"heartbeat": 30, **bad})
+    assert exc.value.status == 400
+    assert saved == {}
+
+
+def test_an_empty_platform_object_is_no_condition(saved):
+    worker_pool.set_settings({"require_platform": {}})
+    assert pool_scheduler.settings()["require_platform"] == {}
+    assert worker_pool.platform_matches({"os": "linux"}, {}) is True
