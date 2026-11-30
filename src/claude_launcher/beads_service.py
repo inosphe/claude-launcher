@@ -84,6 +84,12 @@ START_TIMEOUT = 120.0
 #: ``RestartPreventExitStatus`` instead of a ``Restart=always`` loop.
 BOOTSTRAP_REQUIRED_EXIT = 5
 
+#: How often a healthy supervisor looks for duplicate servers on its config
+#: (:func:`sweep_duplicates`). A scan reads ``/proc``; every poll would be
+#: affordable, but a duplicate is only ended after ``dolt_orphans.MIN_AGE``
+#: anyway, so a few minutes more changes nothing.
+SWEEP_SECONDS = 300.0
+
 
 def shared_dir() -> Path:
     return Path(os.path.expanduser(os.path.join(*SHARED_DIR)))
@@ -775,7 +781,9 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
               starter: Callable[[Path], subprocess.CompletedProcess] = None,
               board_probe: Callable[[Path], Optional[Path]] = None,
               enumerator: Callable[[], Optional[Iterable[Path]]] = None,
-              wait: Callable[[float], None] = None
+              wait: Callable[[float], None] = None,
+              sweeper: Callable[[], List[str]] = None,
+              clock: Callable[[], float] = None
               ) -> int:
     """Keep the shared server answering. Returns an exit code.
 
@@ -816,6 +824,14 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
     into a refusal, so it keeps the retrying behaviour. With no server-mode
     board at all the starter is **not called** (we already know the answer it
     would give; calling it only adds "bd said no" noise to the log).
+
+    **Duplicates on its own config are ended** (claunch-ox16a). While the
+    verdict is OK, every :data:`SWEEP_SECONDS` it runs ``sweeper``
+    (:func:`run` passes :func:`sweep_duplicates`; the default ``None`` does
+    not sweep, so a test never scans the machine's processes), which ends
+    ``dolt sql-server`` processes on the shared config that
+    ``dolt-server.pid`` does not name. A line the sweep has already said is
+    not said again on the next sweep.
     """
     out = out or (lambda line: print(line, flush=True))
     port_probe = port_probe or port_open
@@ -824,13 +840,27 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
     board_probe = board_probe or board_of
     enumerator = enumerator or board_beads_dirs
     wait = wait or time.sleep
+    clock = clock or time.monotonic
     bootstrap_said = False
+    next_sweep = None
+    swept_lines: List[str] = []
     while True:
         verdict = shared_server_verdict(port_probe=port_probe,
                                         pid_alive=pid_alive)
         if verdict in (OK, FOREIGN_OWNER):
             out(f"beads service: shared server answering on "
                 f"{SHARED_HOST}:{SHARED_PORT}")
+            if (sweeper is not None and verdict == OK
+                    and (next_sweep is None or clock() >= next_sweep)):
+                next_sweep = clock() + SWEEP_SECONDS
+                try:
+                    lines = list(sweeper())
+                except Exception as exc:            # noqa: BLE001
+                    lines = [f"beads service: duplicate sweep failed: {exc}"]
+                for line in lines:
+                    if line not in swept_lines:
+                        out(line)
+                swept_lines = lines
             if verdict == FOREIGN_OWNER:
                 # The port answers but bd's recorded pid is not running, so
                 # whatever holds 3308 is not the shared server. Starting over
@@ -885,6 +915,45 @@ def supervise(from_dir: Path, *, poll: float = POLL_SECONDS,
         if once:
             return 0
         wait(poll)
+
+
+def sweep_duplicates(*, min_age: Optional[float] = None) -> List[str]:
+    """End duplicate servers on the shared config; return log lines.
+
+    A duplicate is a ``dolt sql-server`` whose ``--config`` is this machine's
+    shared config while ``dolt-server.pid`` names another live server on it
+    (``dolt_orphans.DUPLICATE``). bd's lock allows one per config in one
+    mount namespace, so a second one was started where bd could not see the
+    first -- on 2026-11-21, 19 of them came from probe scripts that ran
+    ``bd init --shared-server`` under ``unshare --mount`` with a tmpfs over
+    ``~/.beads`` (claunch-ox16a). They are not the board's server and nothing
+    else ends them.
+
+    The other orphan kinds (config or data directory deleted) are reported,
+    not ended: they are not on this supervisor's config, and
+    ``claunch beads dolt-orphans --kill`` is the operator's command for them.
+    """
+    from . import dolt_orphans
+
+    kwargs = {} if min_age is None else {"min_age": min_age}
+    found = dolt_orphans.scan(shared_dir(), **kwargs)
+    dups = [o for o in found if o.kind == dolt_orphans.DUPLICATE]
+    others = [o for o in found if o.kind != dolt_orphans.DUPLICATE]
+    lines = []
+    if dups:
+        ended = dolt_orphans.terminate(dups)
+        lines.append(
+            f"beads service: ended {len(ended)} duplicate dolt sql-server "
+            f"process(es) on {shared_dir() / dolt_orphans.CONFIG_NAME} that "
+            f"{shared_dir() / dolt_orphans.PID_NAME} does not name: "
+            f"{' '.join(str(p) for p in ended)}")
+    if others:
+        lines.append(
+            f"beads service: {len(others)} orphaned dolt/bd process(es) whose "
+            f"config or data directory is gone: "
+            f"{' '.join(str(o.pid) for o in others)}; "
+            f"'claunch beads dolt-orphans --kill' ends them")
+    return lines
 
 
 #: How often :func:`detach` looks for the child's pid while it comes up.
@@ -1172,6 +1241,7 @@ def run(args: argparse.Namespace, *,
                          stop_when_bootstrap_missing=(
                              args.once
                              or (foreground and not keep_polling)),
+                         sweeper=sweep_duplicates,
                          wait=wait)
     except KeyboardInterrupt:
         return 0
