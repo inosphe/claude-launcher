@@ -370,9 +370,9 @@ def _leading_word(handle: str) -> str:
 # lives in the role's prompt pack (``prompt_packs/role-<name>.md``), which
 # :data:`prompt_packs.DEFAULT_ROLE_PACKS` maps to the role so the daemon puts
 # it into the opening of every session created with it, the same way
-# ``unreal`` brings ``unreal-operator``. The briefing names those packs next
-# to the stance and ``claunch mesh stance`` prints them, so a member that
-# joined by hand reaches the same text.
+# ``unreal`` brings ``unreal-runtime`` and ``unreal-operator``. The briefing
+# names those packs next to the stance and ``claunch mesh stance`` prints
+# them, so a member that joined by hand reaches the same text.
 # --------------------------------------------------------------------------- #
 DEFAULT_YAML = """\
 version: 1
@@ -580,12 +580,15 @@ roles:
   unreal:
     # A domain subrole, not a job: it is held beside a primary role (worker,
     # leader...) to say the member works in an Unreal project. What that
-    # changes is written in the unreal-operator prompt pack, which the
-    # daemon puts into the member's opening whenever this role is chosen
-    # (prompt_packs.role_packs, editable in Settings > Install).
+    # changes is written in the unreal-runtime prompt pack (driving the
+    # editor and builds) and the unreal-operator pack (handing to a person
+    # what needs their judgement or eyes), which the daemon puts into the
+    # member's opening whenever this role is chosen (prompt_packs.role_packs,
+    # editable in Settings > Install).
     stance: |
-      You work in an Unreal Engine project: editor-only work goes to a
-      person as a board issue. Your primary role decides everything else.
+      You work in an Unreal Engine project: drive the editor and builds by
+      the project's own tooling, and hand to a person only what needs their
+      judgement or their eyes. Your primary role decides everything else.
 """
 
 

@@ -725,7 +725,7 @@ DEFAULT_ROLE_PACKS: Dict[str, List[str]] = {
     "pm": ["role-pm"],
     "reviewer": ["role-reviewer"],
     "specialist": ["role-specialist"],
-    "unreal": ["unreal-operator"],
+    "unreal": ["unreal-runtime", "unreal-operator"],
     "worker": ["role-worker"],
     "sync-integrator": ["role-sync-integrator"],
     "local-sync-manager": ["role-local-sync-manager"],

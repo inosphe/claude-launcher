@@ -35,7 +35,8 @@ CHILD = (
 # --------------------------------------------------------------------------- #
 def test_the_catalog_ships_the_packs_and_the_default_packs():
     ids = [p.id for p in prompt_packs.catalog()]
-    assert {"beads", "child-agents", "common", "korean-replies", "unreal-operator"} <= set(ids)
+    assert {"beads", "child-agents", "common", "korean-replies", "unreal-operator",
+            "unreal-runtime"} <= set(ids)
     # Every pack the default role mapping names ships, so a role's guidance
     # never depends on a workspace having installed it.
     for packs in prompt_packs.DEFAULT_ROLE_PACKS.values():
@@ -163,7 +164,7 @@ def test_opening_block_names_the_id_rebrief_uses():
 
 def test_role_packs_override_row_by_row(home):
     assert prompt_packs.role_packs() == prompt_packs.DEFAULT_ROLE_PACKS
-    assert prompt_packs.role_packs()["unreal"] == ["unreal-operator"]
+    assert prompt_packs.role_packs()["unreal"] == ["unreal-runtime", "unreal-operator"]
     assert prompt_packs.role_packs()["worker"] == ["role-worker"]
     saved = prompt_packs.set_role_packs({"Worker": "beads, common", "pm": []})
     # The named rows are the config's; an unnamed role keeps the package's.
@@ -172,7 +173,7 @@ def test_role_packs_override_row_by_row(home):
     # ``unreal`` was not named, so it still requires the package's pack.
     assert prompt_packs.required_for(["worker", "unreal"]) == {
         "beads": ["worker"], "common": ["worker"],
-        "unreal-operator": ["unreal"],
+        "unreal-runtime": ["unreal"], "unreal-operator": ["unreal"],
     }
     # A role the package adds after the config was written is not hidden by
     # it: this is the defect claunch-imo9c.3 exists to fix.
@@ -705,11 +706,14 @@ def test_the_unreal_subrole_forces_its_pack(home, tmp_path):
                                      json={**body, "name": "u1"})
             doc = await resp.json()
             assert resp.status == 201, doc
-            assert doc["prompt_packs"] == ["role-worker", "unreal-operator"]
+            assert doc["prompt_packs"] == [
+                "role-worker", "unreal-runtime", "unreal-operator"]
             assert doc["prompt_packs_required"] == {
-                "role-worker": ["worker"], "unreal-operator": ["unreal"],
+                "role-worker": ["worker"], "unreal-runtime": ["unreal"],
+                "unreal-operator": ["unreal"],
             }
-            assert doc["prompt_packs_shipped"] == ["role-worker", "unreal-operator"]
+            assert doc["prompt_packs_shipped"] == [
+                "role-worker", "unreal-runtime", "unreal-operator"]
             assert (
                 "# claunch prompt pack: unreal-operator -- shipped with claunch, "
                 "required by role unreal" in seen["u1"]
@@ -720,14 +724,16 @@ def test_the_unreal_subrole_forces_its_pack(home, tmp_path):
                                      json={**body, "name": "u2"})
             doc = await resp.json()
             assert resp.status == 201, doc
-            assert doc["prompt_packs"] == ["role-worker", "unreal-operator"]
-            assert doc["prompt_packs_shipped"] == ["role-worker"]
+            assert doc["prompt_packs"] == [
+                "role-worker", "unreal-runtime", "unreal-operator"]
+            assert doc["prompt_packs_shipped"] == ["role-worker", "unreal-runtime"]
             u2 = seen["u2"]
             assert u2.index("# claunch prompt pack: unreal-operator") < u2.index("build it")
             assert "# claunch prompt pack: unreal-operator -- installed" in u2
             # The briefing's stance is the short one; the pack holds the rest.
             assert "You are a PRODUCER" in u2
-            assert "role prompt packs: role-worker, unreal-operator" in u2
+            assert ("role prompt packs: role-worker, unreal-runtime, unreal-operator"
+                    in u2)
 
             # A spawned child gets the same rule. The body answers the board
             # question like the parents' bodies do: a spawn with no answer
@@ -739,6 +745,7 @@ def test_the_unreal_subrole_forces_its_pack(home, tmp_path):
             doc = await resp.json()
             assert resp.status == 201, doc
             assert "# claunch prompt pack: unreal-operator" in seen["u3"]
+            assert "# claunch prompt pack: unreal-runtime" in seen["u3"]
         finally:
             restore()
             await mgr.shutdown_all()
