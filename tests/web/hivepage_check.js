@@ -346,11 +346,11 @@ const long = P.taskPreview('word '.repeat(200), 8, 50);
 assert.ok(long.clipped && long.text.endsWith('…') && long.text.length <= 51, long.text);
 assert.deepStrictEqual(plain(P.taskPreview('')), { text: '', clipped: false, more: 0 });
 
-/* The archived view's run lines (claunch-1e560): the rail's include=all
-   answer comes a page at a time. loadArchived reads the records, then the
-   rail's pages one after another, merging each into archivedRuns and
-   redrawing, and stops at a null cursor, a refused page, or the archived
-   view being turned off. */
+/* The ended sessions' run lines, for the chips in view (claunch-5nndb).
+   loadArchived reads the records only; chipsInView keeps the chips whose
+   box meets the port (with a margin); loadVisibleRuns asks for the ended
+   sessions in view by name, at most RUNS_BATCH per request, merges the rows
+   by session, redraws, and asks nobody twice. */
 function sliceFn(name) {
   const start = src.search(new RegExp(`(?:async )?function ${name}\\(`));
   if (start < 0) throw new Error('missing ' + name);
@@ -361,36 +361,55 @@ function sliceFn(name) {
   }
   throw new Error('unbalanced ' + name);
 }
+assert.ok(!src.includes('rail?include=all'), 'no walk of the include=all answer');
+{
+  const box = (left, top) => ({ left, top, right: left + 10, bottom: top + 10 });
+  const port = { left: 0, top: 0, right: 100, bottom: 100 };
+  const chips = [{ name: 'in', rect: box(50, 50) }, { name: 'edge', rect: box(105, 50) },
+                 { name: 'far', rect: box(400, 50) }, { name: 'above', rect: box(50, -300) }];
+  assert.deepStrictEqual(plain(P.chipsInView(chips, port, 0)), ['in']);
+  assert.deepStrictEqual(plain(P.chipsInView(chips, port, 20)), ['in', 'edge']);
+}
 (async () => {
   const asked = [];
+  let wanted = Array.from({ length: 3 }, (_, i) => `a${i}`);
   const answers = {
     '/api/sessions?view=rail&state=archived': { sessions: [{ name: 'a1' }] },
-    '/api/cflow2/rail?include=all': { rows: { a1: { workflow: 'w1' } }, next_cursor: 'c 2' },
-    '/api/cflow2/rail?include=all&cursor=c%202': { rows: { a2: { workflow: 'w2' } }, next_cursor: null },
   };
   const hctx = vm.createContext({
-    setTimeout, encodeURIComponent, renders: 0,
+    encodeURIComponent, renders: 0,
     api: async (p) => {
       asked.push(p);
+      if (p.startsWith('/api/cflow2/rail?names=')) {
+        const names = decodeURIComponent(p.split('names=')[1]).split(',');
+        return { ok: true, json: async () => ({ rows: Object.fromEntries(
+          names.map((n) => [n, { workflow: 'w' }])) }) };
+      }
       const body = answers[p];
       return { ok: !!body, json: async () => body || { error: 'gone' } };
     },
   });
   vm.runInContext('var archivedBusy = false, archivedRecords = [], archivedRuns = {};'
-    + ' var state = { archived: true }; var RAIL_PAGE_GAP_MS = 0;'
-    + ' function render() { renders += 1; }\n' + sliceFn('loadArchived')
-    + '\nthis.load = loadArchived; this.runs = () => archivedRuns;', hctx);
-  await hctx.load();
-  assert.deepStrictEqual(asked, ['/api/sessions?view=rail&state=archived',
-    '/api/cflow2/rail?include=all', '/api/cflow2/rail?include=all&cursor=c%202'],
-    'the records, then every rail page once, in order');
-  assert.deepStrictEqual(Object.keys(hctx.runs()).sort(), ['a1', 'a2'], 'the pages merge');
-  assert.ok(hctx.renders >= 3, 'each page redraws');
-  asked.length = 0;
-  vm.runInContext('archivedRuns = {}; state.archived = false;', hctx);
+    + ' var runsBusy = false, runsAsked = new Set(), wanted = [];'
+    + ' function render() { renders += 1; } function scheduleRuns() {}'
+    + ' function runsWanted() { const w = wanted.filter((n) => !runsAsked.has(n)); return w; }\n'
+    + sliceFn('loadArchived') + '\n' + sliceFn('loadVisibleRuns')
+    + '\nthis.load = loadArchived; this.runs = () => archivedRuns; this.more = loadVisibleRuns;'
+    + ' this.want = (w) => { wanted = w; };', hctx);
   await hctx.load();
   assert.deepStrictEqual(asked, ['/api/sessions?view=rail&state=archived'],
-    'the walk does not start once the archived view is off');
+    'the archived view reads the records, and no rail page');
+  asked.length = 0;
+  hctx.want(wanted);
+  await hctx.more();
+  assert.deepStrictEqual(asked, ['/api/cflow2/rail?names=a0%2Ca1%2Ca2'], 'one request for the chips in view');
+  assert.deepStrictEqual(Object.keys(hctx.runs()).sort(), ['a0', 'a1', 'a2'], 'rows merge by session');
+  await hctx.more();
+  assert.strictEqual(asked.length, 1, 'nobody is asked twice');
+  wanted = ['a1', 'a7'];
+  hctx.want(wanted);
+  await hctx.more();
+  assert.deepStrictEqual(asked[1], '/api/cflow2/rail?names=a7', 'a pan asks only for what came into view');
   console.log('hivepage ok');
 })().catch((err) => {
   console.log(`FAIL hivepage — ${err && err.stack ? err.stack : err}`);

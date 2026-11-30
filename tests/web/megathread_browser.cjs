@@ -55,7 +55,7 @@ function releaseFleet() {
 const drafts = [];
 // How often the fleet and the roster were read: the role filter must answer
 // from what the page already holds (claunch-kzudj).
-const reads = { sessions: 0, mesh: 0 };
+const reads = { sessions: 0, mesh: 0, rail: [] };
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://fixture");
@@ -98,6 +98,7 @@ const server = http.createServer((req, res) => {
       }] }));
     }
     if (url.pathname === "/api/cflow2/rail") {
+      reads.rail.push(url.search);
       return res.end(JSON.stringify({ rows: {
         s2: { workflow: "improv-worker-v2", status: "running", current: ["work"], gated: false },
       } }));
@@ -259,6 +260,14 @@ const server = http.createServer((req, res) => {
       `each row says what the session is on: ${JSON.stringify(pickerLines)}`);
     // The joins: role and mesh from the roster, the run from the cflow rail,
     // the briefing digest from the record.
+    // The run line is asked for once the row is in view (claunch-5nndb).
+    await page.waitForFunction((sel) => {
+      const el = document.querySelector(sel);
+      return !!el && el.textContent.includes("improv-worker-v2");
+    }, `${picker} .mt-new-session-row .mt-new-meta`);
+    assert.ok(reads.rail.some((q) => q.startsWith("?names="))
+      && !reads.rail.some((q) => q.includes("include=all")),
+      `the picker asks the rail by name, never for every page: ${JSON.stringify(reads.rail)}`);
     const metas = await page.$$eval(`${picker} .mt-new-session-row .mt-new-meta`,
       (els) => els.map((e) => e.textContent));
     assert.ok(metas[0].includes("reviewer") && metas[0].includes("claunch"), metas[0]);

@@ -461,55 +461,82 @@ for (const cls of [".mt-new-filter", ".mt-new-count", ".mt-new-session-row.on", 
   assert.ok(styles.indexOf(".mt-new-flag.band-warm") > styles.indexOf(".mt-new-flag.weak"));
 }
 
-/* ---- the run column's further pages (claunch-1e560) ----------------------
-   `/api/cflow2/rail?include=all` answers a page at a time. loadSessions reads
-   the first page (no cursor) and hands its `next_cursor` on; loadRunPages
-   reads the rest one after another, merges each page's rows, repaints, and
-   stops at a null cursor, at a failed page, or once a newer open began. */
+/* ---- the run column, for the rows in view (claunch-5nndb) ----------------
+   loadSessions no longer reads the rail. The rows in the picker's scrolled
+   list ask for their run lines by name: rowsInView bisects the laid-out
+   rows to the ones meeting the visible band, and loadVisibleRuns asks for
+   the unasked ones in one `names=` request of at most RUNS_BATCH, merges
+   the rows by session and repaints; a name is asked once per open, and a
+   newer open drops an older answer. */
 {
   const load = slice("loadSessions");
-  assert.ok(load.includes('apiGet("/api/cflow2/rail?include=all")'),
-    "the first page is asked with no cursor");
-  assert.ok(/return runs\.next_cursor \|\| null;/.test(load), "...and its cursor handed on");
-  assert.ok(/fleetLoad\.then\(\(cursor\) => \{[\s\S]*loadRunPages\(cursor\);/.test(src),
-    "the open walks the rest after painting the first page");
+  assert.ok(!load.includes("/api/cflow2/rail"), "the fleet load does not read the rail");
+  assert.ok(!src.includes("rail?include=all"), "no page walks the include=all answer");
+  assert.ok(/list\.addEventListener\("scroll", scheduleRuns/.test(src),
+    "a scroll asks for the rows that came into view");
+  assert.ok(/scheduleRuns\(\);\n  \}/.test(slice("paintRows")), "a repaint asks too");
+  // rows i occupy [10 i, 10 i + 10)
+  const ctx = vm.createContext({});
+  vm.runInContext(slice("rowsInView") + "\nthis.f = rowsInView;", ctx);
+  const top = (i) => 10 * i, bottom = (i) => 10 * i + 10;
+  assert.deepEqual([...ctx.f(100, top, bottom, 25, 55)], [2, 6], "rows 2..5 meet [25, 55)");
+  assert.deepEqual([...ctx.f(100, top, bottom, -50, 5)], [0, 1]);
+  assert.deepEqual([...ctx.f(100, top, bottom, 2000, 3000)], [100, 100], "below every row");
+  assert.deepEqual([...ctx.f(0, top, bottom, 0, 100)], [0, 0]);
+  const reads = [];
+  ctx.f(100000, (i) => { reads.push(i); return 10 * i; }, (i) => { reads.push(i); return 10 * i + 10; },
+    500, 800);
+  assert.ok(reads.length < 80, `a bisection reads O(log n) rows, not ${reads.length}`);
 }
 (async () => {
   const asked = [];
-  const pages = {
-    c1: { rows: { s2: { workflow: "w2" } }, next_cursor: "c2" },
-    c2: { rows: { s3: { workflow: "w3" } }, next_cursor: null },
-  };
+  const rows = Array.from({ length: 150 }, (_, i) => `s${i}`);
   const pctx = {
-    state: { cflowOf: { s1: { workflow: "w1" } } }, timer: 1, runPagesGen: 0,
-    RAIL_PAGE_GAP_MS: 0, setTimeout, encodeURIComponent, painted: 0,
+    state: { sessions: [], cflowOf: { s0: { workflow: "w0" } } },
+    timer: 1, runPagesGen: 0, runsAsked: new Set(["s0"]), runsBusy: false,
+    createParts: { list: {} }, RUNS_BATCH: 100, encodeURIComponent, painted: 0,
+    visibleRows: () => rows,
     apiGet: async (p) => {
       asked.push(p);
-      const cursor = decodeURIComponent(p.split("cursor=")[1] || "");
-      if (!pages[cursor]) throw new Error("HTTP 400");
-      return pages[cursor];
+      if (pctx.fail) throw new Error("HTTP 500");
+      const names = decodeURIComponent(p.split("names=")[1]).split(",");
+      return { rows: Object.fromEntries(names.filter((n) => n !== "s5")
+        .map((n) => [n, { workflow: "w" }])) };
     },
   };
   vm.createContext(pctx);
-  vm.runInContext("async " + slice("loadRunPages")
-    + "\nthis.walk = loadRunPages; function paintFleet() { painted += 1; }"
-    + "\nthis.paintFleet = paintFleet;", pctx);
-  await pctx.walk("c1");
-  assert.deepEqual(asked, ["/api/cflow2/rail?include=all&cursor=c1",
-                           "/api/cflow2/rail?include=all&cursor=c2"], "every page once, in order");
-  assert.deepEqual(Object.keys(pctx.state.cflowOf).sort(), ["s1", "s2", "s3"],
-    "each page's rows join the first page's");
-  assert.equal(pctx.painted, 2, "each page repaints");
+  vm.runInContext("async " + slice("loadVisibleRuns")
+    + "\nthis.load = loadVisibleRuns; function paintFleet() { painted += 1; }", pctx);
+  await pctx.load();
+  assert.equal(asked.length, 1, "one request");
+  const first = decodeURIComponent(asked[0].split("names=")[1]).split(",");
+  assert.ok(asked[0].startsWith("/api/cflow2/rail?names="), asked[0]);
+  assert.deepEqual(first, rows.slice(1, 101), "the unasked rows in view, at most RUNS_BATCH");
+  assert.equal(pctx.painted, 1, "the answer repaints");
+  assert.equal(pctx.state.cflowOf.s0.workflow, "w0", "what was fetched is kept");
+  assert.ok(pctx.state.cflowOf.s1 && !pctx.state.cflowOf.s5, "rows merge by session");
+  await pctx.load();
+  assert.deepEqual(decodeURIComponent(asked[1].split("names=")[1]).split(","), rows.slice(101),
+    "the rest in the next request");
+  await pctx.load();
+  assert.equal(asked.length, 2, "nothing asked twice (s5 has no run and is not asked again)");
+  pctx.runsAsked = new Set();
+  pctx.state.cflowOf = {};
   asked.length = 0;
-  await pctx.walk("gone");
-  assert.equal(asked.length, 1, "a refused cursor ends the walk");
-  asked.length = 0;
-  const walking = pctx.walk("c1");
+  const pending = pctx.load();
   pctx.runPagesGen += 1;  // a newer open
-  await walking;
-  assert.equal(asked.length, 0, "a newer open ends the older walk");
-  await pctx.walk(null);
-  assert.equal(asked.length, 0, "no cursor, no request");
+  await pending;
+  assert.equal(asked.length, 1);
+  assert.deepEqual(Object.keys(pctx.state.cflowOf), [], "a newer open drops the older answer");
+  pctx.runsAsked = new Set();
+  pctx.fail = true;
+  await pctx.load();
+  assert.equal(Object.keys(pctx.state.cflowOf).length, 0, "a failed request leaves no line");
+  pctx.timer = null;
+  asked.length = 0;
+  pctx.runsAsked = new Set();
+  await pctx.load();
+  assert.equal(asked.length, 0, "nothing is asked once the reader left the page");
   console.log("megathread_check ok");
 })().catch((err) => {
   console.log(`FAIL megathread_check — ${err && err.stack ? err.stack : err}`);

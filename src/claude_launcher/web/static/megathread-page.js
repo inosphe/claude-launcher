@@ -1100,6 +1100,8 @@ globalThis.MegaThreadPage = (() => {
     card.appendChild(statusBar);
 
     const list = node("div", "mt-new-sessions mt-create-list");
+    // Scrolling brings other rows into view: their run lines are asked for.
+    list.addEventListener("scroll", scheduleRuns, { passive: true });
     card.appendChild(list);
 
     const foot = node("div", "mt-create-foot");
@@ -1213,6 +1215,7 @@ globalThis.MegaThreadPage = (() => {
      from there. */
   function sessionRow(parts, row, flag, key) {
     const label = node("label", `mt-new-session-row mt-cat-${row.category}`);
+    label.dataset.session = row.name;
     if (row.depth) label.style.paddingLeft = `${6 + row.depth * 14}px`;
     const box = document.createElement("input");
     box.type = "checkbox";
@@ -1311,6 +1314,7 @@ globalThis.MegaThreadPage = (() => {
     });
     while (children.length > wanted.length) parts.list.removeChild(children[children.length - 1]);
     paintCounters(parts);
+    scheduleRuns();
   }
 
   /* The preview's own line: what Jev said, or what went wrong and that the
@@ -1588,28 +1592,24 @@ globalThis.MegaThreadPage = (() => {
     }
   }
 
-  /* The fleet the picker draws, from three answers the dashboard already
+  /* The fleet the picker draws, from two answers the dashboard already
      polls for its own rail:
      - `/api/sessions?view=rail&state=all` — the records (status, project, parent,
        created_at, last_activity_at, issue, branch, briefing);
      - `/api/mesh?view=rail` — which mesh a session is in and the role it
        holds there. The rail's own `role` is empty on every live row
-       (claunch-cn8v6 measured 0/26), so the roster is the only source;
-     - `/api/cflow2/rail?include=all` — the v2 run each session is driving,
-       keyed by session name. `include=all` because the records above are
-       every session, ended ones too, and the default answer leaves an ended
-       session with nothing open out (claunch-1e560). That answer comes a
-       page at a time: the first page is read here, the rest by
-       loadRunPages after it.
-     The two joins are optional: a daemon that cannot answer one of them
-     still lists every session, with that column empty. */
+       (claunch-cn8v6 measured 0/26), so the roster is the only source.
+     The v2 run each row drives (its meta line) is not read here: the
+     picker's rows in view ask for theirs by name (loadVisibleRuns).
+     The join is optional: a daemon that cannot answer it still lists
+     every session, with that column empty. */
   async function loadSessions() {
-    const [sessions, meshes, runs] = await Promise.all([
+    const [sessions, meshes] = await Promise.all([
       apiGet("/api/sessions?view=rail&state=all").catch(() => ({ sessions: [] })),
       apiGet("/api/mesh?view=rail").catch(() => ({})),
-      apiGet("/api/cflow2/rail?include=all").catch(() => ({})),
     ]);
     runPagesGen += 1;
+    runsAsked = new Set();
     state.sessions = sessions.sessions || [];
     state.meshOf = {};
     state.meshNames = [];
@@ -1621,36 +1621,84 @@ globalThis.MegaThreadPage = (() => {
         if (session) state.meshOf[session] = { mesh: name, role: member.role || "" };
       }
     }
-    state.cflowOf = runs.rows || {};
-    return runs.next_cursor || null;
+    state.cflowOf = {};
   }
 
-  /* The rail's further pages (claunch-1e560). The picker has no paging of
-     its own (its filter matches text the run column contributes to), so the
-     pages are read one after another in the background, RAIL_PAGE_GAP_MS
-     apart, and each one repaints the rows it fills in. A newer open, or the
-     reader leaving the page, ends the walk; a failed page (a cursor whose
-     session was removed meanwhile) ends it too, and those rows keep an empty
-     run column. */
-  const RAIL_PAGE_GAP_MS = 300;
+  /* The run column, for the rows in view only (claunch-5nndb). The run
+     line is drawn in a row's meta and nothing filters or sorts by it, so
+     only a row the reader can see needs one. The picker's rows in its
+     scrolled list (and RUNS_MARGIN_PX above and below) that were not asked
+     for since the open are asked in one `/api/cflow2/rail?names=` request
+     of at most RUNS_BATCH names (the daemon's RAIL_NAMES_MAX); scrolling,
+     a filter change or a repaint asks for the rows that came into view.
+     A name asked for once is not asked again until the next open, whether
+     or not its session drives a run: the answers are kept in
+     state.cflowOf by session. A failed request leaves its rows without a
+     run line. Before this the open walked `include=all` page by page over
+     the whole fleet (claunch-1e560). */
+  const RUNS_BATCH = 100;
+  const RUNS_MARGIN_PX = 400;
+  const RUNS_DELAY_MS = 150;
   let runPagesGen = 0;
-  async function loadRunPages(cursor) {
-    const gen = runPagesGen;
-    while (cursor) {
-      await new Promise((resolve) => setTimeout(resolve, RAIL_PAGE_GAP_MS));
-      if (gen !== runPagesGen || !timer) return;
-      let page;
-      try {
-        page = await apiGet(
-          `/api/cflow2/rail?include=all&cursor=${encodeURIComponent(cursor)}`);
-      } catch {
-        return;
-      }
-      if (gen !== runPagesGen || !timer) return;
-      Object.assign(state.cflowOf, page.rows || {});
-      cursor = page.next_cursor || null;
-      paintFleet();
+  let runsAsked = new Set();
+  let runsBusy = false;
+  let runsTimer = null;
+
+  /* The index range [from, to) of `count` rows, laid out top to bottom,
+     whose extent [topOf(i), bottomOf(i)) meets [lo, hi): a bisection on
+     each end, so a scroll costs O(log n) reads of the layout. */
+  function rowsInView(count, topOf, bottomOf, lo, hi) {
+    let a = 0, b = count;
+    while (a < b) {
+      const m = (a + b) >> 1;
+      if (bottomOf(m) <= lo) a = m + 1; else b = m;
     }
+    const from = a;
+    b = count;
+    while (a < b) {
+      const m = (a + b) >> 1;
+      if (topOf(m) < hi) a = m + 1; else b = m;
+    }
+    return [from, a];
+  }
+
+  /* The session names of the picker's rows in view, top to bottom. */
+  function visibleRows(list) {
+    if (!list || typeof list.getBoundingClientRect !== "function") return [];
+    const rows = [...list.children].filter((el) => el.dataset && el.dataset.session);
+    const box = list.getBoundingClientRect();
+    const [from, to] = rowsInView(rows.length,
+      (i) => rows[i].getBoundingClientRect().top,
+      (i) => rows[i].getBoundingClientRect().bottom,
+      box.top - RUNS_MARGIN_PX, box.bottom + RUNS_MARGIN_PX);
+    return rows.slice(from, to).map((el) => el.dataset.session);
+  }
+
+  function scheduleRuns() {
+    if (runsTimer || typeof setTimeout !== "function") return;
+    runsTimer = setTimeout(() => { runsTimer = null; loadVisibleRuns(); }, RUNS_DELAY_MS);
+  }
+
+  async function loadVisibleRuns() {
+    if (runsBusy || !timer || !createParts || state.sessions === null) return;
+    const names = visibleRows(createParts.list)
+      .filter((name) => !runsAsked.has(name)).slice(0, RUNS_BATCH);
+    if (!names.length) return;
+    const gen = runPagesGen;
+    for (const name of names) runsAsked.add(name);
+    runsBusy = true;
+    let page = null;
+    try {
+      page = await apiGet(`/api/cflow2/rail?names=${encodeURIComponent(names.join(","))}`);
+    } catch {
+      page = null;
+    } finally {
+      runsBusy = false;
+    }
+    if (gen !== runPagesGen || !timer) return;
+    if (page) Object.assign(state.cflowOf, page.rows || {});
+    // Repaints the rows (which asks again for what is still unasked in view).
+    paintFleet();
   }
 
   function paintFleet() {
@@ -1684,11 +1732,10 @@ globalThis.MegaThreadPage = (() => {
     // A panel the reader is typing in is not rebuilt: its list, counters and
     // select options are repainted in place.
     fleetLoad = loadSessions();
-    fleetLoad.then((cursor) => {
+    fleetLoad.then(() => {
       fleetLoad = null;
       if (!timer) return;  // the reader left the page meanwhile
-      paintFleet();
-      loadRunPages(cursor);
+      paintFleet();  // its rows in view ask for their run lines
     });
   }
 
@@ -1704,6 +1751,6 @@ globalThis.MegaThreadPage = (() => {
     statusTone, sessionLine, matchesFilter, pickerRows, createHint,
     // the create panel's model (tests/web/megathread_check.js runs these bare)
     sessionCategory, metaLine, roleOf, briefLine, sortRows, hierarchyOrder,
-    filterChoices, roleSet, roleLabel, CATEGORIES, SORTS,
+    filterChoices, roleSet, roleLabel, CATEGORIES, SORTS, rowsInView, RUNS_BATCH,
   };
 })();
