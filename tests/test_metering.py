@@ -2102,3 +2102,108 @@ def test_web_page_draws_only_the_sessions_own_live_reading():
     assert "tpsParallelText(" not in js
     assert "tpsParallelTooltip(" not in js
     assert "term-tps-parallel" not in js
+
+
+# --------------------------------------------------------------------------- #
+# claunch-hmzq6: stale live files are removed
+# --------------------------------------------------------------------------- #
+def _live_doc(session: str, fp: str, updated: float) -> dict:
+    return {"session": session, "fingerprint": fp, "updated": updated,
+            "inflight": 0, "waiting": 0, "since": None, "moved": None,
+            "model": None, "bin_s": metering.LIVE_BIN_S, "bins": [],
+            "tokens_per_char": metering.LIVE_TOKENS_PER_CHAR}
+
+
+def _put_live(session: str, fp: str, age: float, now: float):
+    import os
+
+    path = metering.live_file(fp, session)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(_live_doc(session, fp, now - age)), encoding="utf-8")
+    os.utime(path, (now - age, now - age))
+    return path
+
+
+def test_prune_live_removes_old_files_and_keeps_recent_ones(home):
+    now = time.time()
+    age = metering.LIVE_PRUNE_AGE_S
+    old = _put_live("dead", "fp", age + 60, now)
+    edge = _put_live("idle", "fp", age - 60, now)
+    fresh = _put_live("busy", "fp", 1, now)
+    # A rename the shim never finished leaves a .tmp beside the files.
+    import os
+
+    tmp = old.with_name(old.name + ".123.tmp")
+    tmp.write_text("{}", encoding="utf-8")
+    os.utime(tmp, (now - age - 60, now - age - 60))
+    other = metering.live_dir() / "README"
+    other.write_text("x", encoding="utf-8")
+    os.utime(other, (now - age - 60, now - age - 60))
+
+    assert metering.prune_live(now=now) == 2
+    assert not old.exists() and not tmp.exists()
+    assert edge.exists() and fresh.exists()
+    assert other.exists()  # only the shim's own file kinds are touched
+    assert metering.prune_live(now=now) == 0
+
+
+def test_live_index_keeps_its_shape_after_a_prune(home):
+    now = time.time()
+    _put_live("dead", "fp", metering.LIVE_PRUNE_AGE_S + 60, now)
+    _put_live("busy", "fp", 1, now)
+    _put_live("busy", "fp2", 1, now)
+    before = metering.live_index()
+    assert set(before) == {"dead", "busy"}
+    metering.prune_live(now=now)
+    after = metering.live_index()
+    assert set(after) == {"busy"}
+    assert after["busy"] == before["busy"]
+    assert metering.live_groups(after, now=now) == metering.live_groups(
+        {"busy": before["busy"]}, now=now)
+    # The reader's cache does not keep the removed file's entry.
+    assert not any("dead@" in key for key in metering._live_cache)
+
+
+def test_prune_live_without_a_live_directory_removes_nothing(home):
+    assert not metering.live_dir().exists()
+    assert metering.prune_live() == 0
+
+
+def test_the_daemon_runs_the_live_prune_and_stops_it(home, monkeypatch):
+    import asyncio
+
+    from claude_launcher.daemon import api
+
+    calls = []
+    monkeypatch.setattr(metering, "prune_live", lambda: calls.append(1) or 0)
+    monkeypatch.setattr(metering, "LIVE_PRUNE_INTERVAL_S", 0.01)
+
+    async def run():
+        app = {"live_prune": {"task": None}}
+        await api._start_live_prune(app)
+        task = app["live_prune"]["task"]
+        for _ in range(200):
+            if len(calls) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        await api._stop_live_prune(app)
+        return task
+
+    task = asyncio.run(run())
+    assert len(calls) >= 2  # it repeats on the interval
+    assert task.cancelled()
+
+
+def test_build_app_registers_the_live_prune(home):
+    from claude_launcher.daemon import api
+    from claude_launcher.daemon.manager import SessionManager
+
+    async def build():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        return api.build_app(mgr, "sekrit", started_at=time.monotonic())
+
+    app = __import__("asyncio").run(build())
+    assert api._start_live_prune in app.on_startup
+    # Shutdown hooks are wrapped to time them; the wrapper keeps the name.
+    assert "_stop_live_prune" in [h.__name__ for h in app.on_shutdown]
+    assert app["live_prune"] == {"task": None}
