@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import subprocess
 import threading
@@ -41,6 +42,8 @@ from typing import Callable, Dict, List, Optional, Tuple, Union
 
 #: Trailer keys, spelled as ``commit-stamp`` teaches them. Changing either
 #: spelling here without changing it there silently empties every list.
+LOG = logging.getLogger(__name__)
+
 SESSION_TRAILER = "Claunch-Session"
 WORKTREE_TRAILER = "Claunch-Worktree"
 
@@ -160,7 +163,10 @@ def for_session(
     # with the list the panel already drew. ``_refs`` is one ``for-each-ref``;
     # the walk it replaces is a ``git log --all`` over every stamped commit.
     common = _common_dir(str(path))
-    refs = _refs(str(path)) if common else None
+    # One ``for-each-ref`` per repository per build, shared by every session
+    # that works in it (claunch-4n9mr): the refs are a property of the
+    # repository, not of the checkout the session happens to stand in.
+    refs = _poll_refs_of(common) if common else None
     stamp = hash(tuple(sorted(refs.items()))) if refs is not None else None
     key = (common or "", session, scan)
     now = time.monotonic()
@@ -223,7 +229,13 @@ def summary(commits: List[Dict[str, str]]) -> Dict[str, object]:
 # ``rev-list`` calls that say which of those commits a remote has and which
 # ``master`` has. The result is kept until the repository's refs change (a
 # commit, push, fetch or merge all move a ref), so a quiet repository costs
-# one ``for-each-ref`` per poll.
+# nothing per poll.
+#
+# The list's build pays neither the refs read nor the walk per row: it reads
+# every repository's refs once (:func:`begin_poll`), and answers from the
+# snapshot it has while a worker thread rebuilds one the refs moved under
+# (:func:`_snapshot` with ``wait=False``). The walking and the ``rev-list``
+# calls behind it are then off the request path entirely (claunch-4n9mr).
 
 #: Commits a card shows; the rest are counted, and drawn only on the selected
 #: card (:func:`rail` with ``everything``).
@@ -339,8 +351,17 @@ def _not_reachable(cwd: str, shas: List[str], refs: List[str]) -> Optional[set]:
     return set(shas) & set(out.split())
 
 
-def _pr_commits(cwd: str, refs: Dict[str, str], head: str, base: str) -> frozenset:
-    """The commits a PR from ``head`` into ``base`` carries.
+def _pr_refs(refs: Dict[str, str], head: str,
+             base: str) -> Tuple[List[str], List[str]]:
+    """The refs a PR's head and base go by; a cache keys on the shas they hold."""
+    heads = _branch_refs(refs, head)
+    bases = _branch_refs(refs, base) if base else []
+    return heads, bases or _base_refs(refs)
+
+
+def _pr_commits_of(cwd: str, refs: Dict[str, str], heads: List[str],
+                   bases: List[str]) -> frozenset:
+    """The commits a PR from ``heads`` into ``bases`` carries.
 
     Open: what the head branch has that the base does not. Merged with a
     merge commit: the base no longer lacks anything, so the PR's commits are
@@ -350,9 +371,6 @@ def _pr_commits(cwd: str, refs: Dict[str, str], head: str, base: str) -> frozens
     branch nothing to start from: both answer empty, and the card draws the
     PR's frame without commits in it rather than guess.
     """
-    heads = _branch_refs(refs, head)
-    bases = _branch_refs(refs, base) if base else []
-    bases = bases or _base_refs(refs)
     if not heads or not bases:
         return frozenset()
     out = _git(cwd, "rev-list", *heads, "--not", *bases)
@@ -399,23 +417,29 @@ def _owners(
     refs: Dict[str, str],
     prs: Optional[List[Dict[str, object]]],
     shas: set,
-    members: Optional[Dict[Tuple[str, str], frozenset]] = None,
+    members: Optional[Dict[Tuple, frozenset]] = None,
 ) -> Dict[str, Tuple[int, int]]:
     """sha -> (size, number) of the recorded PR that carries it.
 
     A commit two stacked PRs both carry belongs to the one whose branch
     carries fewer commits — the lower layer of the stack. ``members`` caches
-    each PR's commits for as long as the refs it was read against hold.
+    each PR's commits for as long as the refs it was read against hold, keyed
+    by the (ref, sha) pairs the head and base resolved to -- not by the branch
+    names -- so a rebuilt snapshot can keep the entries whose shas did not
+    move (claunch-4n9mr).
     """
     owner: Dict[str, Tuple[int, int]] = {}
     for pr in prs or []:
         if not isinstance(pr, dict) or not pr.get("number"):
             continue
-        key = (str(pr.get("branch") or ""), str(pr.get("base") or ""))
+        heads, bases = _pr_refs(
+            refs, str(pr.get("branch") or ""), str(pr.get("base") or ""))
+        key = (tuple((r, refs[r]) for r in heads if r in refs),
+               tuple((r, refs[r]) for r in bases if r in refs))
         with _rail_lock:
             inside = members.get(key) if members is not None else None
         if inside is None:
-            inside = _pr_commits(cwd, refs, *key)
+            inside = _pr_commits_of(cwd, refs, heads, bases)
             if members is not None:
                 with _rail_lock:
                     members[key] = inside
@@ -425,8 +449,26 @@ def _owners(
     return owner
 
 
-def _snapshot(cwd: str, common: str) -> Optional[Dict[str, object]]:
-    refs = _refs(cwd)
+def _snapshot(cwd: str, common: str, wait: bool = True
+              ) -> Optional[Dict[str, object]]:
+    """The repository's stamped commits.
+
+    ``wait`` chooses what a stale snapshot costs its caller: with it (the
+    default, and every single-session route), the caller rebuilds and waits,
+    as before -- a commit made a second ago is on the next reading. Without
+    it (the session list, which calls this for every row), the caller is
+    answered at once from the snapshot it has and a worker thread brings it
+    up to date; a chip can then lag one poll. A repository with no snapshot
+    at all is built synchronously either way -- that is once per repository
+    after a restart, not once per row (claunch-4n9mr).
+
+    A rebuild that fails (git refuses) leaves the old snapshot in place and
+    its state is served past ``expires``; :data:`REFRESH_HOLD` spaces the
+    retries so a broken repository does not start a walk on every poll. The
+    next attempt happens at the first call after the hold, so the row
+    recovers on its own once git answers again.
+    """
+    refs = _poll_refs_of(common)
     if refs is None:
         return None
     stamp = hash(tuple(sorted(refs.items())))
@@ -435,6 +477,66 @@ def _snapshot(cwd: str, common: str) -> Optional[Dict[str, object]]:
         snap = _rail_snaps.get(common)
         if snap and snap["stamp"] == stamp and snap["expires"] > now:
             return snap
+        busy = common in _snapshot_refreshing
+        # One attempt per :data:`REFRESH_HOLD` while a rebuild keeps failing:
+        # the old snapshot is then served past its expiry (a chip looks a
+        # little stale) instead of a walk being started on every poll.
+        due = (snap is not None and not busy
+               and now - float(snap.get("attempted") or 0.0) >= REFRESH_HOLD)
+        if due:
+            snap["attempted"] = now
+    if snap is not None and not wait:
+        if due:
+            _refresh_snapshot(cwd, common)
+        return snap
+    return _build_snapshot(cwd, common, refs)
+
+
+#: Seconds between two rebuild attempts of the same repository's snapshot,
+#: so a failing walk is retried rather than run on every poll.
+REFRESH_HOLD = 5.0
+
+#: Repositories whose snapshot a worker is rebuilding right now.
+_snapshot_refreshing: set = set()
+
+
+def _refresh_snapshot(cwd: str, common: str) -> None:
+    """Rebuild ``common``'s snapshot on a worker thread (never on the build)."""
+    with _rail_lock:
+        if common in _snapshot_refreshing:
+            return
+        _snapshot_refreshing.add(common)
+
+    def work() -> None:
+        try:
+            _build_snapshot(cwd, common)
+        except Exception:  # noqa: BLE001 - a background refresh has no caller
+            LOG.warning("rail snapshot refresh failed for %s", common,
+                        exc_info=True)
+        finally:
+            with _rail_lock:
+                _snapshot_refreshing.discard(common)
+
+    try:
+        _start_worker(work, "rail-snapshot")
+    except RuntimeError:  # pragma: no cover - thread creation refused
+        with _rail_lock:
+            _snapshot_refreshing.discard(common)
+
+
+def _start_worker(target, name: str) -> None:
+    """Run ``target`` on a daemon thread (a seam: tests run it inline)."""
+    threading.Thread(target=target, name=name, daemon=True).start()
+
+
+def _build_snapshot(cwd: str, common: str,
+                    refs: Optional[Dict[str, str]] = None
+                    ) -> Optional[Dict[str, object]]:
+    if refs is None:
+        refs = _refs(common)
+    if refs is None:
+        return None
+    stamp = hash(tuple(sorted(refs.items())))
     out = _git(
         # --topo-order: a child before its parent even when both were made
         # in the same second on different branches, where date order ties.
@@ -461,8 +563,17 @@ def _snapshot(cwd: str, common: str) -> Optional[Dict[str, object]]:
     if not _mark_states(cwd, refs, [c for rows in by_session.values()
                                     for c in rows[:RAIL_LIMIT]]):
         return None
-    snap = {"stamp": stamp, "expires": now + RAIL_TTL, "refs": refs,
-            "sessions": by_session, "counts": counts, "members": {}}
+    with _rail_lock:
+        old = _rail_snaps.get(common)
+    # The PR frames this repository already resolved, for every PR whose head
+    # and base shas did not move: a refresh replaces the rows but not the
+    # rev-list answers behind them (claunch-4n9mr).
+    members: Dict[Tuple, frozenset] = {}
+    for key, inside in ((old or {}).get("members") or {}).items():
+        if all(refs.get(ref) == sha for pair in key for ref, sha in pair):
+            members[key] = inside
+    snap = {"stamp": stamp, "expires": time.monotonic() + RAIL_TTL, "refs": refs,
+            "sessions": by_session, "counts": counts, "members": members}
     with _rail_lock:
         if len(_rail_snaps) >= 256:
             _rail_snaps.clear()
@@ -475,6 +586,7 @@ def rail(
     session: str,
     prs: Optional[List[Dict[str, object]]] = None,
     everything: bool = False,
+    wait: bool = True,
 ) -> Optional[Dict[str, object]]:
     """The session's newest commits for its rail card, or ``None``.
 
@@ -494,6 +606,10 @@ def rail(
     ``None`` — never an empty list — when nothing was found, for the reason
     :func:`for_session` gives: an empty reading is not evidence that the
     session committed nothing, so the card draws no line rather than a claim.
+
+    ``wait`` is passed on to :func:`_snapshot`: the session list answers from
+    the snapshot it has and lets a worker bring it up to date, so its build
+    pays no log walk (claunch-4n9mr).
     """
     session = (session or "").strip()
     if not session or not cwd:
@@ -501,7 +617,7 @@ def rail(
     common = _common_dir(str(cwd))
     if not common:
         return None
-    snap = _snapshot(str(cwd), common)
+    snap = _snapshot(str(cwd), common, wait=wait)
     if not snap:
         return None
     rows = snap["sessions"].get(session) or []
@@ -618,7 +734,7 @@ def by_issue(
     common = _common_dir(str(cwd))
     if not common:
         return {}
-    refs = _refs(str(cwd))
+    refs = _poll_refs_of(common)
     if refs is None:
         return {}
     stamp = hash(tuple(sorted(refs.items())))
@@ -687,6 +803,47 @@ def _refs_of(common: str) -> Optional[Dict[str, str]]:
             _kept_refs.clear()
         _kept_refs[common] = (now + RAIL_TTL, refs)
     return refs
+
+
+#: One build's refs, per repository, on the thread that build runs on. A
+#: session list answers hundreds of rows that stand in a handful of
+#: repositories; reading ``for-each-ref`` once per row was 31 subprocesses of
+#: a 106-call, 8 s git layer (claunch-4n9mr). The cache lives for one build
+#: (:func:`begin_poll` -- :func:`end_poll`) so a ref that moves between two
+#: polls is seen on the next one, which the long ``_kept_refs`` window above
+#: would hide.
+_poll_refs = threading.local()
+
+
+def begin_poll() -> None:
+    """Read every repository's refs once for the work that follows.
+
+    The session list's build calls this on the thread it assembles rows on;
+    :func:`end_poll` clears it. Outside a build nothing is cached and every
+    call reads the refs it needs.
+    """
+    _poll_refs.refs = {}
+
+
+def end_poll() -> None:
+    _poll_refs.refs = None
+
+
+def _poll_refs_of(common: str) -> Optional[Dict[str, str]]:
+    """``common``'s refs, shared inside one build.
+
+    The cache is thread-local and exists only between :func:`begin_poll` and
+    :func:`end_poll` on the thread that called them (the session list's
+    build). Every other caller -- another request, the snapshot refresher, a
+    test -- reads git again, so no thread ever sees another's snapshot and
+    nothing outside a build serves a cached refs reading.
+    """
+    cache = getattr(_poll_refs, "refs", None)
+    if cache is None:
+        return _refs(common) if Path(common).is_dir() else None
+    if common not in cache:
+        cache[common] = _refs(common) if Path(common).is_dir() else None
+    return cache[common]
 
 
 def _refs_stamp(refs: Dict[str, str]) -> str:
