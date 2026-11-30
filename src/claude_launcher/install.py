@@ -268,7 +268,7 @@ def http_server_def(url: str = "") -> dict:
     from rejecting the entry when a variable is unset.
     """
     from . import store
-    from .daemon import mcp_endpoint
+    from .daemon import actors, mcp_endpoint
 
     url = url or mcp_endpoint.http_url({"host": store.DAEMON_DEFAULTS["host"],
                                         "port": store.DAEMON_DEFAULTS["port"]})
@@ -277,6 +277,12 @@ def http_server_def(url: str = "") -> dict:
         "url": "${%s:-%s}" % (mcp_endpoint.URL_ENV, url),
         "headers": {
             mcp_endpoint.SESSION_HEADER: "${CLAUNCH_SESSION:-}",
+            # The actor declaration too, so a request composed from this entry
+            # (an agent's direct-HTTP fallback copies these headers) is
+            # recorded as the session instead of a person (claunch-lgpaw).
+            # With no session the value is "agent:" -- a nameless declaration
+            # that actors.for_request drops rather than folds into the user.
+            actors.HEADER: "agent:${CLAUNCH_SESSION:-}",
             "Authorization": "Bearer ${CLAUNCH_MCP_TOKEN:-}",
         },
     }

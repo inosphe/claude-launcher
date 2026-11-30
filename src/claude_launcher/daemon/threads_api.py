@@ -52,10 +52,17 @@ A blank title opens the thread under the session's next default name
 (``Thread #N``); without ``text`` the thread starts empty and nothing is
 typed into the session until the first message.
 
-Who is calling follows sim_api: a body naming ``session`` is that session
-(the thread_* MCP tools send ``$CLAUNCH_SESSION``), a body without one is
-the user (the dashboard), who names the session a new thread belongs to with
-``to``. A read with ``reader=<session>`` moves that session's read position
+Who is calling follows sim_api: the ``X-Claunch-Actor`` header is the
+canonical declaration, then ``X-Claunch-Session`` (what a session's MCP
+transport sends, and what an agent's direct-HTTP fallback sends when it has
+lost MCP), then a body naming ``session`` (the thread_* MCP tools send
+``$CLAUNCH_SESSION``). A body without any of them is the user (the
+dashboard), who names the session a new thread belongs to with ``to``. A
+bearer MESSAGE that declares nothing is refused with 400 rather than
+recorded as the person (claunch-lgpaw): that is how an agent's header-less
+fallback used to be stored as ``author=user``. The other write routes keep
+the person's fallback -- the person's own shell sends no declaration by
+design. A read with ``reader=<session>`` moves that session's read position
 when it owns the thread.
 
 A message the user writes is typed into the owning session as a
@@ -1150,14 +1157,28 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             return {}
         return body if isinstance(body, dict) else {}
 
-    def actor_of(request, body: dict) -> str:
+    def actor_of(request, body: dict, *, require_declaration: bool = False) -> str:
         """The actor as the string the store records (``actors.name_of``).
 
         The judgement itself is ``actors.for_request``: the declared header,
-        then a ``session`` in the body read as that agent, then the person
-        (claunch-ra1vt). A request that names nothing used to be the user by
-        default; now only the absence in both places is."""
-        return actors.name_of(actors.for_request(request, body))
+        then ``X-Claunch-Session``, then a ``session`` in the body read as
+        that agent, then the person (claunch-ra1vt, claunch-lgpaw).
+
+        ``require_declaration`` belongs to the routes that record a person's
+        prose (``h_post``: a message's author, claunch-lgpaw). There a bearer
+        request that names nothing is refused instead of being stored as the
+        person's writing -- an agent whose client dropped its headers used to
+        land there. The other routes keep the person's own shell working: its
+        client sends no actor at all by design (``actors.env_header`` returns
+        ``None`` outside a session), so ``claunch thread mute`` from the
+        person's shell must still be judged the person."""
+        try:
+            actor = actors.for_request(
+                request, body, require_declaration=require_declaration)
+        except actors.UndeclaredActor as exc:
+            raise web.HTTPBadRequest(
+                text=json.dumps({"error": str(exc)}), content_type="application/json")
+        return actors.name_of(actor)
 
     def attach_reply_to(messages: list) -> None:
         """Give each reply the message it answers (claunch-vkkmp): the block
@@ -1925,7 +1946,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             leg = now
 
         body = await body_of(request)
-        actor = actor_of(request, body)
+        actor = actor_of(request, body, require_declaration=True)
         pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, actor, request.match_info["id"])
         mark("pointer")
         if pointer:
@@ -1968,8 +1989,16 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         mark("deliver")
         answer = web.json_response(res)
         mark("encode")
-        log.info("threads.post timing thread=%s actor=%s total=%.3fs %s",
-                 request.match_info["id"], actor, time.monotonic() - began,
+        # Which declaration the request brought, and how it authenticated, so
+        # a wrong author can be traced to a sending path afterwards
+        # (claunch-lgpaw). The message body is not logged.
+        headers = request.headers
+        log.info("threads.post timing thread=%s actor=%s actor_header=%s session_header=%s auth=%s total=%.3fs %s",
+                 request.match_info["id"], actor,
+                 "yes" if headers.get(actors.HEADER) else "no",
+                 "yes" if headers.get(actors.SESSION_HEADER) else "no",
+                 request.get(actors.AUTH_VIA_KEY) or "none",
+                 time.monotonic() - began,
                  " ".join(f"{name}={seconds:.3f}" for name, seconds in marks))
         return answer
 

@@ -24,6 +24,11 @@ from test_shadow import _raw_wiring, _wait_for
 
 BEARER_A = {"Authorization": "Bearer tokA"}
 BEARER_B = {"Authorization": "Bearer tokB"}
+#: The person writing through the dashboard's route with a token instead of
+#: its login cookie. A message post declares whose words these are now
+#: (claunch-lgpaw): a bearer post that names nothing is refused, so a script
+#: acting as the person says ``user`` (the dashboard's cookie says it for it).
+USER_A = {**BEARER_A, "X-Claunch-Actor": "user"}
 
 
 async def _apps(mgr, mm_a, mm_b, tmp_path):
@@ -228,7 +233,7 @@ def test_remote_guest_invite_mentions_both_ways(home, tmp_path):
 
             # B5: the user writes @all: sa and the remote guest both get it
             resp = await client_a.post(f"/api/threads/{tid}/messages",
-                                       json={"text": "user-all @all"}, headers=BEARER_A)
+                                       json={"text": "user-all @all"}, headers=USER_A)
             res = await resp.json()
             assert res["guests_delivered"] == {"sb@pcB": True}
             assert await _wait_for(lambda: "user-all" in _screen(sb))
@@ -344,7 +349,7 @@ def test_mention_of_an_unknown_daemon_is_no_mention(home, tmp_path):
 
             resp = await client_a.post(f"/api/threads/{tid}/messages",
                                        json={"text": "mail-note write to @bob@example.com"},
-                                       headers=BEARER_A)
+                                       headers=USER_A)
             res = await resp.json()
             assert resp.status == 200, res
             assert "unknown_mentions" not in res and "mentions" not in res
@@ -353,7 +358,7 @@ def test_mention_of_an_unknown_daemon_is_no_mention(home, tmp_path):
 
             # a daemon this one is linked to, but no guest: reported, typed into nobody
             resp = await client_a.post(f"/api/threads/{tid}/messages",
-                                       json={"text": "typo-note @sz@pcB"}, headers=BEARER_A)
+                                       json={"text": "typo-note @sz@pcB"}, headers=USER_A)
             res = await resp.json()
             assert res["unknown_mentions"] == ["sz@pcB"]
             assert res["mentions"]["targets"] == []
