@@ -114,6 +114,15 @@ common:
     fallback: true
     pattern: |-
       API Error: 412\b
+  # 402 Payment Required, no body: the provider refuses the request until the
+  # balance or plan is restored (claunch-czj7t.1, thread th-a63860). A bare
+  # code is a `fallback`, so a body that names a cause above still wins.
+  - kind: usage_limit
+    fallback: true
+    pattern: |-
+      API Error: 402\b
+    sample: |-
+      API Error: 402 Payment Required
   # Observed 2026-10-24 on a claude session: "API Error: 529 Overloaded —
   # retrying in 30s (attempt 3/10)". It sits in `common` because the wording
   # is the provider's. Both entries below it are `fallback`, so a bare 529

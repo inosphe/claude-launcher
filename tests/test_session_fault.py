@@ -1342,3 +1342,13 @@ def test_the_http_status_400_line_is_api_status_and_keeps_the_code():
     view = det.view()
     assert view["kind"] == "api_status"
     assert view["code"] == "400"
+
+
+def test_the_402_line_is_usage_limit_and_keeps_the_code():
+    """claunch-czj7t.1: a bare "API Error: 402" is the provider refusing the
+    request until the balance is restored, not a generic api_status."""
+    det, now = _detector()
+    det.scan(_Screen("API Error: 402 Payment Required"), now=now["t"])
+    view = det.view()
+    assert view["kind"] == "usage_limit"
+    assert view["code"] == "402"
