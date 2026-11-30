@@ -3713,14 +3713,20 @@ class _EffortSource:
     fails on the same error.
     """
 
-    def __init__(self, profile_obj, doc: dict):
+    def __init__(self, profile_obj, doc: dict, registry: Optional[dict] = None):
         self.spec = None
         self.claude_env: dict = {}
         self.provider = ""
         self.error: Optional[str] = None
+        #: The config document and the harness registry the listing already
+        #: holds. Both are passed down rather than re-read: resolving this
+        #: source per profile used to call ``store.load()`` twice and
+        #: ``harnesses.registry()`` once per harness row (claunch-66o5n).
+        self.doc = doc
+        self.registry = registry
         try:
             self.spec = providers.spec_for(profile_obj, doc=doc)
-            self.claude_env = runner._claude_profile_env(profile_obj)
+            self.claude_env = runner._claude_profile_env(profile_obj, doc)
             self.provider = providers.resolve_name(profile_obj, doc)
         except (
             providers.ProviderError,
@@ -3771,7 +3777,11 @@ class _EffortSource:
         problem = None
         refused = False
         if value:
-            entry = harness_registry.get(harness_name)
+            entry = (
+                self.registry.get(harness_name)
+                if self.registry is not None
+                else harness_registry.get(harness_name, self.doc)
+            )
             if entry is not None and entry.provider_adapter == pi_provider.ADAPTER:
                 # Ask the launch's own projection, not a copy of its rule -- and
                 # show its sentence rather than a second copy of the same
@@ -3797,7 +3807,7 @@ class _EffortSource:
         }
 
 
-def _profile_default_tools(profile_obj, entry) -> Optional[list]:
+def _profile_default_tools(profile_obj, entry, doc: Optional[dict] = None) -> Optional[list]:
     """The builtin tools a session of this profile+harness gets by default.
 
     ``None`` for a harness that declares none (the form shows no Tools
@@ -3807,7 +3817,7 @@ def _profile_default_tools(profile_obj, entry) -> Optional[list]:
     if entry is None or not entry.tools:
         return None
     try:
-        return list(pi_provider.enabled_tools(profile_obj, entry))
+        return list(pi_provider.enabled_tools(profile_obj, entry, doc=doc))
     except pi_provider.PiProviderError:
         return list(entry.tools)
 
@@ -4116,7 +4126,7 @@ async def h_profiles(request: web.Request) -> web.Response:
         # "profile default" effort: for a harness that declares no
         # ``efforts`` this setting is the only source of the value, and the
         # form cannot resolve the layers itself.
-        effort = _EffortSource(p, doc)
+        effort = _EffortSource(p, doc, registry)
         try:
             name = lineage.effective_harness(p, doc)
             default_name = name
@@ -4149,7 +4159,7 @@ async def h_profiles(request: web.Request) -> web.Response:
                     "harness_allowed": True,
                     "harness_policy": policy_doc,
                     "explicit": False,
-                    "tools": _profile_default_tools(p, registry.get(name)),
+                    "tools": _profile_default_tools(p, registry.get(name), doc),
                     "model_ids": model_ids.get(name, {}),
                     **effort.row(name),
                     # The profile's own declaration under the resolved value
@@ -4258,7 +4268,7 @@ async def h_profiles(request: web.Request) -> web.Response:
                     "harness_allowed": allowed,
                     "harness_policy": policy_doc,
                     "explicit": True,
-                    "tools": _profile_default_tools(p, registry.get(harness_name)),
+                    "tools": _profile_default_tools(p, registry.get(harness_name), doc),
                     "model_ids": model_ids.get(harness_name, {}),
                     **effort.row(harness_name),
                 }

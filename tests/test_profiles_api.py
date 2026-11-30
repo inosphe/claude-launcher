@@ -1003,3 +1003,40 @@ def test_a_provider_that_cannot_be_read_is_empty_rather_than_claudes(home):
         if row["profile"] == "broken" and row.get("explicit") is True
     )
     assert (explicit["provider"], explicit["provider_service"]) == ("", "")
+
+
+def test_the_listing_reads_the_config_document_once(home, monkeypatch):
+    """claunch-66o5n: one ``GET /api/profiles`` called ``store.load()`` 175 times.
+
+    Each profile and each harness row re-read the config through
+    ``_claude_profile_env``, ``_profile_backend_pins_apply`` and
+    ``_profile_default_tools``. The handler already holds the document (the
+    profile facts), so it must be threaded down instead: under the daemon's
+    thread count a 0.06 ms copy cost 7.8 ms per call while the window lock was
+    held, and this request carried 175 of them.
+
+    The facts are built once before counting, as the daemon's 5 s interval
+    does; the refresh itself is allowed one read.
+    """
+    profile.create("work")
+    profile.create("other")
+    facts = profile_facts.ProfileFacts(interval=300)
+
+    class _Warm(_Request):
+        def __init__(self):
+            super().__init__()
+            self.app = {"profile_facts": facts}
+
+    asyncio.run(api.h_profiles(_Warm()))          # warm the facts
+    calls = []
+    real = store.load
+
+    def counting():
+        calls.append(1)
+        return real()
+
+    monkeypatch.setattr(store, "load", counting)
+    body = json.loads(asyncio.run(api.h_profiles(_Warm())).text)
+    names = {row["profile"] for row in body["profile_details"]}
+    assert {"work", "other"} <= names
+    assert len(calls) <= 1, f"listing re-read the config {len(calls)} times"

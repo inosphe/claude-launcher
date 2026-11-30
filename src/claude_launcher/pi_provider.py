@@ -128,25 +128,32 @@ def _packaged(filename: str, what: str) -> Path:
 
 
 def enabled_tools(
-    profile: Profile, harness, *, override: Optional[Sequence[str]] = None
+    profile: Profile,
+    harness,
+    *,
+    override: Optional[Sequence[str]] = None,
+    doc: Optional[dict] = None,
 ) -> tuple[str, ...]:
     """Builtin tools this launch registers.
 
     A session's explicit choice (``override``) wins outright; otherwise the
     profile's default: every builtin tool minus ``harness_options.pi.tools:
-    {name: false}``.
+    {name: false}``. ``doc`` is an already-read config document, for the
+    callers that resolve this for every profile in one listing (claunch-66o5n).
     """
     if harness.provider_adapter != ADAPTER:
         return ()
     if override is not None:
         return tuple(name for name in BUILTIN_TOOLS if name in set(override))
-    return profile_default_tools(profile)
+    return profile_default_tools(profile, doc=doc)
 
 
-def profile_default_tools(profile: Profile) -> tuple[str, ...]:
+def profile_default_tools(
+    profile: Profile, doc: Optional[dict] = None
+) -> tuple[str, ...]:
     """The profile's default: all builtin tools minus the ones switched off."""
     try:
-        declared = providers.spec_for(profile).options("pi").get("tools")
+        declared = providers.spec_for(profile, doc=doc).options("pi").get("tools")
     except providers.ProviderError as exc:
         raise PiProviderError(str(exc)) from exc
     switches = declared if isinstance(declared, dict) else {}

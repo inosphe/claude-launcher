@@ -95,7 +95,9 @@ def _finalize_declared_auth(harness: harnesses.Harness, env: dict) -> None:
         env[name] = ""
 
 
-def _profile_backend_pins_apply(profile: Profile, provider: str) -> bool:
+def _profile_backend_pins_apply(
+    profile: Profile, provider: str, doc: Optional[dict] = None
+) -> bool:
     """Do ``profile``'s own backend pins still describe the backend in play?
 
     ``provider`` is the backend this run actually talks to, after a borrow and
@@ -107,24 +109,29 @@ def _profile_backend_pins_apply(profile: Profile, provider: str) -> bool:
     is how a session ends up asking Anthropic for a Fireworks model id.
     """
     try:
-        return providers.resolve_name(profile) == provider
+        return providers.resolve_name(profile, doc) == provider
     except Exception:  # pragma: no cover - a broken config file
         # Unresolvable provider selection: leave the historical layering alone
         # rather than dropping keys on a guess.
         return True
 
 
-def _claude_profile_env(profile: Profile) -> dict:
+def _claude_profile_env(profile: Profile, doc: Optional[dict] = None) -> dict:
     """The profile chain's Claude-vocabulary overrides.
 
     The legacy ``env`` (still the Claude harness's raw override channel) plus
     the schema's ``harness_options.claude.env``, root ancestor first, the
     profile itself last. The template is not part of it: its env sits under
     the provider's (see :func:`child_env`).
+
+    ``doc`` is an already-read config document. The dashboard's profile
+    listing resolves this for every profile and every harness row, and
+    without it each call re-reads and re-copies the config file (claunch-66o5n
+    measured 175 ``store.load()`` calls in one ``GET /api/profiles``).
     """
-    env = dict(lineage.chain_env(profile))
+    env = dict(lineage.chain_env(profile, doc))
     try:
-        env.update(providers.profile_overlay(profile).option_env("claude"))
+        env.update(providers.profile_overlay(profile, doc).option_env("claude"))
     except providers.ProviderError as exc:
         raise RunnerError(str(exc)) from exc
     return env
@@ -418,7 +425,7 @@ def claude_model_env(
     """
     auth_source = borrow if borrow is not None else profile
     provider = provider_override or providers.resolve_name(auth_source, doc)
-    pins_apply = _profile_backend_pins_apply(profile, provider)
+    pins_apply = _profile_backend_pins_apply(profile, provider, doc)
     env: dict = dict(lineage.env_layers(profile, doc)[0])
     env.update(
         providers.claude_env(
@@ -427,7 +434,7 @@ def claude_model_env(
     )
     if borrow is not None:
         env.update(lineage.chain_env(borrow, doc))
-    profile_env = _claude_profile_env(profile)
+    profile_env = _claude_profile_env(profile, doc)
     if not pins_apply:
         profile_env = {
             key: value
