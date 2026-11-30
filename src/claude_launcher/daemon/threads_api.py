@@ -1385,36 +1385,57 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         return web.json_response(res, headers=headers)
 
     @shared_reads.shared("threads-rail")
-    async def h_rail(_request):
+    async def h_rail(request):
         """The dashboard's thread rail: every session's reply cards and the
         asks a nudge went out for (claunch-628aj).
 
         Built from the whole thread store -- 1.4 MB on the daemon that
         measured it, 114-213 ms in-process and a 0.86 s median over HTTP
-        because every dashboard polls it. It depends on its own path and the
-        store, and on nothing about the caller, so it is served through
-        :mod:`daemon.shared_reads`: a write under ``/api/threads`` or a nudge
-        tick drops it, and anything else is bounded by its ``max_age`` -- the
-        1.5 s ceiling in :data:`shared_reads.PER_NAME_MAX_AGE`, which covers
-        the writers that reach the thread store without a request under that
-        prefix (a fleet human-step card, an operator conversation, a fleet
-        proposal's background post)."""
-        res, err = await call(threads.rail)
+        because every dashboard polls it. It depends on its own path, its
+        query and the store, and on nothing about the caller, so it is served
+        through :mod:`daemon.shared_reads`: a write under ``/api/threads`` or a
+        nudge tick drops it, and anything else is bounded by its ``max_age`` --
+        the 1.5 s ceiling in :data:`shared_reads.PER_NAME_MAX_AGE`, which
+        covers the writers that reach the thread store without a request under
+        that prefix (a fleet human-step card, an operator conversation, a fleet
+        proposal's background post).
+
+        ``?since=`` (claunch-ke84b) is the ``stamp`` of the answer the caller
+        holds, and the answer is then only what moved since (`threads.rail`
+        says which): the rows of the changed sessions with ``"partial": true``,
+        or ``{"unchanged": true, "stamp"}`` when nothing did. Every answer
+        carries ``stamp``, so the caller can send it back next poll. The
+        query is part of the cache key, so a since-answer is cached beside the
+        whole one instead of replacing it.
+
+        ``nudges`` rides the answer whole -- it is small, it says what the
+        dashboard draws a nudge card from, and it can move without moving the
+        watermark (the nudge clock stamps an ask's own row) -- so an
+        ``unchanged`` answer still carries it and the caller applies it to the
+        rows it holds."""
+        since = (request.query.get("since") or "").strip('"') or None
+        res, err = await call(threads.rail, since=since)
         if err:
             return err
+        rows = res.get("sessions")
         # The asks a nudge has gone out for, per session (claunch-8aw16.2):
         # the dashboard draws the nudge card from these, beside the reply
         # cards it already draws. Only sessions the rail already lists take
-        # them -- an ask is an agent message, so its session is in `res`.
+        # them -- an ask is an agent message, so its session is in `rows`;
+        # a partial answer carries them top-level for the rows it does not.
         # A failed read says so (`nudges_error`) instead of answering with no
         # nudges: the dashboard takes a card down for an ask missing from the
         # answer, and a read error is not the ask having settled.
         nudges, nerr = await call(threads.rail_nudges)
+        if not nerr and rows is not None:
+            for session, items in (nudges or {}).items():
+                if session in rows:
+                    rows[session]["nudges"] = items
+        out = dict(res)
+        out["nudges_error"] = bool(nerr)
         if not nerr:
-            for session, rows in (nudges or {}).items():
-                if session in res:
-                    res[session]["nudges"] = rows
-        return web.json_response({"sessions": res, "nudges_error": bool(nerr)})
+            out["nudges"] = nudges or {}
+        return web.json_response(out)
 
     async def h_history(request):
         q = request.query
