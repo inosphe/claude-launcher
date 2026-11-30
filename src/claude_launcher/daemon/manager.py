@@ -683,6 +683,22 @@ class SessionManager:
         #: waits on a write to number its snapshot.
         self._persist_lock = threading.Lock()
         self._persist_seq_lock = threading.Lock()
+        #: Each session's registry record from the last snapshot, with the
+        #: stamp it was built from (claunch-3q2j2). Built fresh in this
+        #: method, the record costs ``sdef.to_dict()`` for every session --
+        #: 7,662 records on this machine, 0.10-0.71s a write by measurement,
+        #: and it was the innermost frame of the loop's longest stall at one
+        #: restart (8.864s) -- while almost all of them are unchanged between
+        #: two persists. A stamp that matches
+        #: means every value the record carries still reads the same, so the
+        #: stored dict is written again as it is; only the sessions that
+        #: changed are rebuilt. Keyed by name, and rebuilt each snapshot from
+        #: the sessions present then, so a removed session's record dies here
+        #: too. A pair (stamp, record) is always stored together, so two
+        #: threads persisting at once (the loop and the model-reconcile
+        #: worker) can only make one of them rebuild a record it could have
+        #: reused -- never reuse one whose stamp does not match.
+        self._registry_cache: Dict[str, Tuple[tuple, dict]] = {}
 
     @property
     def _pending_codex_claims(self) -> Dict[str, "_PendingClaim"]:
@@ -4579,8 +4595,38 @@ class SessionManager:
         """The record :meth:`persist` writes for ``session`` -- also what
         :meth:`relaunch_host_ended` hands :meth:`_restore_entry`, so a
         session the PTY host took down is judged as the next boot would."""
+        return self._registry_record(session)[1]
+
+    def _registry_record(self, session: AnySession) -> Tuple[tuple, dict]:
+        """``session``'s record and the stamp the cache is keyed on.
+
+        The stamp holds everything the record carries besides ``def``, in
+        one tuple (see :attr:`_registry_cache`, claunch-3q2j2), and it is
+        built from the same dict the record is, so a field added to the
+        record is in the stamp without a second edit. ``sdef`` itself is
+        compared by identity: :meth:`reconcile_models` swaps the object
+        (``dataclasses.replace``) rather than editing it.
+        """
+        fields = self._registry_fields(session)
+        return (self._registry_stamp(session, fields),
+                {"def": session.sdef.to_dict(), **fields})
+
+    def _registry_stamp(self, session: AnySession, fields: Optional[dict] = None) -> tuple:
+        """The cache stamp for ``session``, from ``fields`` when the caller
+        has just read them.
+
+        ``fields`` is compared as it is: ``dict ==`` is a content comparison,
+        and it reaches the lists and dicts inside (a PTY argv, the PTY record
+        itself), which are rebuilt on every call and would otherwise read as
+        a change every persist.
+        """
+        if fields is None:
+            fields = self._registry_fields(session)
+        return (id(session.sdef), fields)
+
+    def _registry_fields(self, session: AnySession) -> dict:
+        """Everything the registry record carries besides ``def``."""
         return {
-            "def": session.sdef.to_dict(),
             # An exit Windows caused at a logoff or shutdown counts
             # as running: the machine went down around it, and the
             # next boot is what brings it back (see ended_by_os).
@@ -4700,7 +4746,27 @@ class SessionManager:
             self.reconcile_models()
         except Exception:
             log.warning("model reconciliation failed; persisting as-is", exc_info=True)
-        entries = [self._registry_entry(session) for session in self._sessions.values()]
+        # A snapshot, not a walk of the live dict: a persist from the
+        # model-reconcile worker runs beside the loop's, and a dict that
+        # changed size under that walk would raise.
+        cache = self._registry_cache
+        fresh: Dict[str, Tuple[tuple, dict]] = {}
+        entries: List[dict] = []
+        for name, session in list(self._sessions.items()):
+            fields = self._registry_fields(session)
+            stamp = self._registry_stamp(session, fields)
+            hit = cache.get(name)
+            if hit is not None and hit[0] == stamp:
+                # Nothing the record reads has changed: write the record
+                # that was built last time instead of rebuilding it
+                # (claunch-3q2j2).
+                fresh[name] = hit
+                entries.append(hit[1])
+                continue
+            entry = {"def": session.sdef.to_dict(), **fields}
+            fresh[name] = (stamp, entry)
+            entries.append(entry)
+        self._registry_cache = fresh
         # Prune only in steady state: while a restore is still filling the
         # set, deleting the records not loaded yet would be the very clobber
         # this store exists to prevent. `allow_empty` lets clear/remove empty

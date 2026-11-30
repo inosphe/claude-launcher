@@ -20,6 +20,7 @@ import logging
 import sys
 import threading
 import time
+from dataclasses import replace
 
 from claude_launcher import lineage, profile, store
 from claude_launcher.daemon import __main__ as daemon_main
@@ -257,3 +258,97 @@ def test_a_persist_from_a_worker_thread_leaves_the_pending_one(home, monkeypatch
         assert len(on_loop) == 1  # the pending write was not cancelled
 
     asyncio.run(run())
+
+
+# --------------------------------------------------------------------------- #
+# the snapshot is built once per record, not once per persist (claunch-3q2j2)
+# --------------------------------------------------------------------------- #
+
+
+def _seeded_manager(monkeypatch, names=("c1", "c2")):
+    """A manager holding ``names`` as live sessions, the process not started."""
+    _register_py_harness()
+    monkeypatch.setattr(Session, "start", lambda self, argv, env, cwd: None)
+    monkeypatch.setattr(SessionManager, "PERSIST_COALESCE_SECONDS", 0.05)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=True)
+        for name in names:
+            mgr.create(SessionDef(name=name, harness="py", restore=True), restoring=True)
+        await asyncio.sleep(0.2)  # the coalesced persist fires
+        mgr.flush_persist()
+        return mgr
+
+    return asyncio.run(run())
+
+
+class _CountingDefs:
+    """:meth:`SessionDef.to_dict` calls, by session name."""
+
+    def __init__(self, monkeypatch):
+        self.calls: list[str] = []
+        real = SessionDef.to_dict
+
+        def counting(self):  # noqa: ANN001 -- a method being wrapped
+            self_calls.append(self.name)
+            return real(self)
+
+        self_calls = self.calls
+        monkeypatch.setattr(SessionDef, "to_dict", counting)
+
+
+def test_an_unchanged_record_is_written_again_not_rebuilt(home, monkeypatch):
+    """Persist used to build ``sdef.to_dict()`` for every session on the loop
+    on every write -- thousands of records, the 8.9s stall that reported this
+    (claunch-3q2j2). A session whose record reads the same values keeps the
+    record built last time, and the stored record is the one a rebuild would
+    produce."""
+    mgr = _seeded_manager(monkeypatch)
+    counter = _CountingDefs(monkeypatch)
+
+    before = dict(mgr._registry_cache)
+    mgr.persist()
+    mgr.flush_persist()
+    assert counter.calls == []
+    assert mgr._registry_cache["c1"] is before["c1"]
+    assert mgr._registry_cache["c2"] is before["c2"]
+    for name, session in mgr._sessions.items():
+        stored = mgr._registry_cache[name][1]
+        assert stored == mgr._registry_entry(session)
+
+
+def test_a_changed_record_is_rebuilt_and_its_neighbours_are_not(home, monkeypatch):
+    mgr = _seeded_manager(monkeypatch)
+    counter = _CountingDefs(monkeypatch)
+
+    session = mgr._sessions["c1"]
+    session.sdef = replace(session.sdef, args=["--changed"])
+    mgr.persist()
+    mgr.flush_persist()
+    assert counter.calls == ["c1"]
+    assert mgr._registry_cache["c1"][1]["def"]["args"] == ["--changed"]
+    assert mgr._registry_cache["c2"][1] is not None
+
+
+def test_a_pty_record_of_plain_dicts_is_not_a_change(home, monkeypatch):
+    """The PTY record hands back a fresh dict with a fresh argv list on every
+    call (``dict(self.adopting)``). Compared by identity it would look like a
+    change every persist; the stamp compares its content."""
+    mgr = _seeded_manager(monkeypatch, names=("c1",))
+    mgr._sessions["c1"].adopting = {"sid": 1, "pid": 2, "argv": ["py", "-u"]}
+    counter = _CountingDefs(monkeypatch)
+
+    mgr.persist()  # the adoption is new: this one rebuilds
+    assert counter.calls == ["c1"]
+    mgr.persist()
+    mgr.persist()
+    mgr.flush_persist()
+    assert counter.calls == ["c1"]
+
+
+def test_a_removed_session_leaves_the_cache(home, monkeypatch):
+    mgr = _seeded_manager(monkeypatch)
+    mgr._sessions.pop("c2")
+    mgr.persist()
+    mgr.flush_persist()
+    assert set(mgr._registry_cache) == {"c1"}
