@@ -4938,3 +4938,39 @@ def test_a_read_from_another_loop_joins_the_one_in_flight(repo):
     assert results.get("error") is None, repr(results.get("error"))
     assert results["second"] == results["first"] == [
         {"id": "x-1", "title": "t", "status": "open"}]
+
+
+def test_the_fleet_view_does_not_wait_for_the_edges(tmp_path, monkeypatch):
+    """Reading five boards' edges measured 51.2 s on a loaded daemon, and
+    ``DEPS_TTL`` (30 s) is shorter than that read -- so every page load paid
+    it again. The page answers from the last snapshot and the next set is
+    read behind the answer (claunch-igq4t)."""
+    d = tmp_path / "board0"
+    d.mkdir()
+
+    async def no_br(argv, cwd):
+        raise AssertionError("a snapshot answer must not fork br")
+
+    board = beads_mod.Board(no_br, root_for=lambda cwd: Path(cwd) if cwd else None)
+    monkeypatch.setattr(board, "available", lambda: True)
+    monkeypatch.setattr(board, "has_board", lambda root, doc: True)
+    rows = [{"id": "claunch-1", "title": "held listing"}]
+    board._cache[str(d)] = (board._clock(), rows)
+    board._edge_snapshot[str(d)] = (
+        board._clock() - (beads_mod.DEPS_TTL + 1.0),
+        [{"from": "claunch-1", "to": "claunch-2", "type": "parent-child"}])
+
+    async def slow_edges(root, rows_):
+        await asyncio.sleep(10)
+        return []
+
+    monkeypatch.setattr(board, "edges", slow_edges)
+
+    started = time.monotonic()
+    view = asyncio.run(board.fleet_view([], extra_roots=[str(d)]))
+    elapsed = time.monotonic() - started
+
+    entry = view["boards"][0]
+    assert entry["deps"] == [{"from": "claunch-1", "to": "claunch-2",
+                              "type": "parent-child"}]
+    assert elapsed < 2.0, f"the fleet view waited {elapsed:.1f}s for edges"
