@@ -111,8 +111,54 @@ def test_report_converts_samples_to_wall_seconds(caplog):
     by_cat = {r["category"]: r for r in entry["categories"]}
     assert by_cat["daemon/mesh.py:_worker"]["seconds"] == 7.0
     assert by_cat["daemon/rag.py:search_stream"]["seconds"] == 3.0
-    assert "loop occupancy: window=10.0s samples=10 covered=10.0s" in caplog.text
+    assert "loop occupancy: window=10.0s samples=10 pokes=0" in caplog.text
+    assert "covered=10.0s lost=0" in caplog.text
     assert "loop_cpu=2.00s" in caplog.text
+
+
+def test_a_slow_poke_is_drift_not_a_lost_signal(caplog):
+    # The poke cadence is `_stop.wait(interval)` plus wake-up cost, so the
+    # real period is longer than `interval`. The rows scale by the measured
+    # period; with no lost signal, samples and pokes match.
+    clock = _Clock()
+    sample = LoopOccupancyStub(clock=clock, cpu=lambda: 0.0, interval=0.5)
+    for _ in range(10):
+        sample.observe_frames(["claude_launcher/daemon/mesh.py:100 _worker"])
+    for t in range(1, 11):
+        clock.t = float(t)
+        sample.note_poke()
+    with caplog.at_level("INFO", logger="claunch.daemon.loop_occupancy"):
+        entry = sample.report()
+    assert entry["window_s"] == 10.0
+    assert entry["pokes"] == 10
+    assert entry["lost_samples"] == 0
+    assert entry["poke_period_s"] == 1.0
+    assert entry["mean_period_s"] == 1.0
+    assert entry["covered_s"] == 10.0
+    assert entry["unmeasured_s"] == 0.0
+    assert entry["categories"][0]["seconds"] == 10.0
+    assert "mean_period=1000.0ms" in caplog.text
+
+
+def test_a_poke_without_a_sample_is_reported_as_lost():
+    clock = _Clock()
+    sample = LoopOccupancyStub(clock=clock, cpu=lambda: 0.0, interval=1.0)
+    for _ in range(10):
+        sample.observe_frames(["claude_launcher/daemon/mesh.py:100 _worker"])
+    # Twelve pokes, ten samples: two signals never landed. The window is the
+    # poke span; the two missing intervals are `unmeasured`.
+    for t in range(1, 13):
+        clock.t = float(t)
+        sample.note_poke()
+    entry = sample.report()
+    assert entry["window_s"] == 12.0
+    assert entry["pokes"] == 12
+    assert entry["samples"] == 10
+    assert entry["lost_samples"] == 2
+    assert entry["poke_period_s"] == 1.0
+    assert entry["mean_period_s"] == 1.2
+    assert entry["covered_s"] == 10.0
+    assert entry["unmeasured_s"] == 2.0
 
 
 def test_report_reports_the_elapsed_time_it_did_not_cover(caplog):

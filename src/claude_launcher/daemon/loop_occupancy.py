@@ -45,16 +45,21 @@ is blocked in the selector: the handler interrupts the syscall and runs when
 the interpreter gets control, so the next sample is taken after another
 interval. Measured on this host: a 4.0 s window with 0.99 s of loop CPU took
 37 samples at a 0.1 s interval, 36 of them in ``selector-wait``. Each sample
-therefore stands for one interval of wall time. Time the loop spends idle in
-``epoll`` is its own row (``selector-wait``); a synchronous blocking call
+therefore stands for one poke period of wall time. Time the loop spends idle
+in ``epoll`` is its own row (``selector-wait``); a synchronous blocking call
 under project code (a ``subprocess`` wait under ``git``) counts toward that
 project frame, which is what "that function held the loop" means.
 
-The rows are not scaled. A category's seconds are ``samples * interval``, so
-they sum to the time the sampler actually covered, and the report logs
-``unmeasured`` for ``window - covered``. A long C call under the loop defers
-signals, and the interval that produced no sample is reported as unmeasured
-instead of being spread over the other categories.
+The rows are not stretched to fill the window. A category's seconds are
+``samples * poke_period``, where ``poke_period`` is the measured seconds
+between two pokes (``_stop.wait(interval)`` plus wake-up cost, so a little
+longer than ``interval``), and the rest of the window is reported as
+``unmeasured`` instead of being spread over the categories. Two numbers
+separate the reasons a window is not fully covered: ``mean_period_s``
+(``window / samples``) is the period the samples imply, and ``lost_samples``
+(``pokes - samples``) counts pokes whose signal never landed. Pokes slower
+than ``interval`` make ``mean_period_s`` larger with ``lost_samples`` at
+zero; a deferred signal makes ``lost_samples`` positive.
 
 The main thread's CPU counters from ``/proc/<pid>/task/<pid>/stat`` are logged
 beside the rows as a cross-check: the loop runs on the main thread, so
@@ -257,6 +262,12 @@ class LoopOccupancy:
         self._thread: Optional[threading.Thread] = None
         self._pending: collections.deque = collections.deque()
         self._counts: collections.Counter = collections.Counter()
+        #: Pokes sent in the window and the first/last one's time. Their span
+        #: over ``pokes - 1`` is the real sampling period: ``_stop.wait(i)``
+        #: plus wake-up cost, always a little longer than ``interval``.
+        self._pokes = 0
+        self._first_poke: Optional[float] = None
+        self._last_poke: Optional[float] = None
         self._previous_handler: object = None
         self._installed = False
         self._collecting = False
@@ -327,10 +338,27 @@ class LoopOccupancy:
             _ACTIVE = None
 
     # -- aggregation ----------------------------------------------------
+    def note_poke(self) -> None:
+        """Record one poke's time, then send it (the background thread)."""
+        now = self._clock()
+        if self._first_poke is None:
+            self._first_poke = now
+        self._last_poke = now
+        self._pokes += 1
+        self._poke()
+
+    def _measured_period(self) -> float:
+        """Real seconds between two pokes in this window, else ``interval``."""
+        if self._pokes > 1 and self._first_poke is not None and self._last_poke is not None:
+            span = self._last_poke - self._first_poke
+            if span > 0:
+                return span / (self._pokes - 1)
+        return self.interval
+
     def _run(self) -> None:
         next_report = self._clock() + self.report_interval
         while not self._stop.wait(self.interval):
-            self._poke()
+            self.note_poke()
             if self._clock() >= next_report:
                 self.report()
                 next_report = self._clock() + self.report_interval
@@ -353,19 +381,32 @@ class LoopOccupancy:
             self._counts.clear()
             self._window_start = now
             self._cpu_start = cpu_now
+            self._pokes = 0
+            self._first_poke = self._last_poke = None
             return None
-        # One sample stands for one interval of wall time; the rows are not
-        # scaled. What the sampler did not cover (a C call that deferred the
-        # signals) is reported as ``unmeasured`` rather than spread over the
-        # categories. ``loop_cpu`` is logged beside them as a cross-check and
-        # never scales them.
-        scale = self.interval
+        # One sample stands for one measured poke period of wall time; the
+        # rows are not stretched to fill the window. The gap between the two
+        # has two sources, reported separately: the poke cadence is longer
+        # than ``interval`` by wake-up cost (``poke_period_s``, and
+        # ``mean_period_s`` = window/samples says what the samples imply), and
+        # a poke whose signal never landed is a lost sample (``lost_samples``).
+        # What remains is ``unmeasured``. ``loop_cpu`` is logged beside them as
+        # a cross-check and never scales them.
+        period = self._measured_period()
+        pokes = self._pokes
+        lost = max(0, pokes - total)
+        mean_period = window / total
+        scale = period
         covered = total * scale
         unmeasured = max(0.0, window - covered)
         entry = {
             "at": time.strftime("%H:%M:%S"),
             "window_s": round(window, 1),
             "samples": total,
+            "pokes": pokes,
+            "lost_samples": lost,
+            "mean_period_s": round(mean_period, 4),
+            "poke_period_s": round(period, 4),
             "covered_s": round(covered, 1),
             "coverage": round(min(1.0, covered / window), 3),
             "unmeasured_s": round(unmeasured, 1),
@@ -377,8 +418,9 @@ class LoopOccupancy:
             ],
         }
         lines = [
-            "loop occupancy: window=%.1fs samples=%d covered=%.1fs%s" % (
-                window, total, covered,
+            "loop occupancy: window=%.1fs samples=%d pokes=%d mean_period=%.1fms "
+            "covered=%.1fs lost=%d%s" % (
+                window, total, pokes, 1000.0 * mean_period, covered, lost,
                 "" if cpu is None else
                 ", loop_cpu=%.2fs (%.1f%%)" % (cpu, 100.0 * cpu / window),
             )
@@ -393,6 +435,8 @@ class LoopOccupancy:
         self._counts.clear()
         self._window_start = now
         self._cpu_start = cpu_now
+        self._pokes = 0
+        self._first_poke = self._last_poke = None
         return entry
 
     def recent(self) -> Optional[dict]:
