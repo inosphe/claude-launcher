@@ -5573,6 +5573,33 @@ routing_slots:
   않고 사용자에게 알린다.
 - 기한 300초는 정의의 `timeout.seconds` 상수 하나다(improv-coordinator-v2의 접수 종료
   게이트와 같은 배치, 2.13). 입력으로 바꾸는 경로는 없다.
+
+### 리더의 비상 병합 (`improv-leader-v2`, claunch-fg985)
+
+사용자가 정규 절차(트레인 접두·스윕 admission·영수증) 없이 요청 PR을 바로 병합하게 하는
+스위치다. 2026-11-30 r203 abort 뒤 PR 13건을 런 밖에서 병합하자 착지 큐 행이 `requested`로
+남았고(런이 aborted라 데몬 watch가 그 큐를 재지 않는다), 이 절차는 런을 끝내지 않고 같은 일을
+한다.
+
+- 스위치는 시작 입력 `emergency_merge`(bool, `set_by: [user]`)다. 옵션 단위 `chooser`가
+  없고 `standby`는 `integrate`의 `interval` 때문에 `chooser: agent`여야 하므로, 「사용자만
+  고른다」를 이 입력이 정한다. 에이전트는 이 값을 쓸 수 없다(MCP 경로 없음).
+  - 켜기: 런 페이지 inputs의 「비상 병합」, 또는 사용자 셸에서
+    `claunch cflow2 input emergency_merge true --user -t <리더 세션>`
+  - 끄기: 같은 체크박스, 또는 `claunch cflow2 input emergency_merge false --user -t <리더 세션>`
+
+| 단계 | 내용 |
+|---|---|
+| `standby`의 `emergency-merge` | `when: $data.inputs.emergency_merge == true`. 켜져 있으면 리더가 다른 옵션보다 먼저 고른다 |
+| `emergency-loop` | `while: $data.inputs.emergency_merge == true`. 끄면 루프가 끝나고 `standby`로 돌아간다. 런은 계속된다 |
+| `emergency-merge` | 한 회전: requested·deferred 행과 열린 PR(1700번 이상) 대조, `headRefOid == tip`이고 MERGEABLE일 때만 `gh pr merge --merge --match-head-commit <tip>`, 어긋나면 deferred와 요청자 통지, 충돌은 `--force-with-lease=<branch>:<tip>` rebase 또는 반송, 양 부모·트리 검증, `git merge --ff-only origin/master`, `claunch delayed-sweep enqueue`, landed 확인, `landing: landed`·`LANDED:` 코멘트 |
+| `emergency-idle` | `wait until`: 스위치가 꺼지거나 requested 행이 생기면 끝난다. 아니면 600초 뒤 다음 회전 |
+
+- `landed`는 데몬 watch만 쓴다(`landing-queue`의 `set.landed: [daemon]`). 회전은 병합 뒤
+  그 전이를 확인하고 손으로 쓰지 않는다.
+- 머지 트레인: landed가 된 행은 트레인 후보에서 빠지고 그 행이 실린 진행 중 트레인은 취소된다
+  (`merge_train.Store.reconcile`). 움직인 base는 advance 판정이나 stale로 처리된다. 비상 모드
+  동안 아직 병합하지 않은 행은 트레인이 계속 측정한다 — 데몬에서 제외하는 일은 claunch-m8yfr다.
 - 스크립트 출력은 JSON 한 줄이다: `action`(`none`, `ahead`, `pushed`, `updated`,
   `diverged`, `managed`, `policy-unknown`, `push-rejected`, `error`), `ahead`, `behind`,
   `commits`(해시·작성자·제목, 최대 50건과 `truncated`), `sessions`(트레일러 없는 커밋은
