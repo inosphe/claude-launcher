@@ -146,8 +146,9 @@ def test_the_rail_polls_carry_no_number_that_moves_by_itself(home, tmp_path, mon
     round trip. The countdowns became absolute times (test_cflow_timers,
     test_reminder_clock); these two are left off the rail, which does not
     draw them -- the age is drawn from ``ts``, and the latency badge reads the
-    relay's round trip off the control socket's pong. The full mesh view
-    still carries the round trip for whoever asks for it."""
+    relay's round trip off the control socket's pong. The mesh index leaves
+    them off too (claunch-wj2xp: its ETag must not move every ping); the
+    mesh document still carries the round trip for whoever asks for it."""
 
     _register_py_harness()
     relay = {
@@ -176,7 +177,10 @@ def test_the_rail_polls_carry_no_number_that_moves_by_itself(home, tmp_path, mon
             rail = await (await client.get("/api/mesh?view=rail", headers=BEARER)).json()
             (row,) = rail["relay"]["relays"]
             assert row == {"id": "r1", "url": "wss://r", "connected": True}
-            full = await (await client.get("/api/mesh", headers=BEARER)).json()
+            index = await (await client.get("/api/mesh", headers=BEARER)).json()
+            assert index["relay"]["relays"][0] == row
+            mm.create("m")
+            full = await (await client.get("/api/mesh/m", headers=BEARER)).json()
             assert full["relay"]["relays"][0]["rtt_ms"] == 41.5
 
             listed = await (await client.get(
@@ -304,8 +308,9 @@ def test_the_caller_views_carry_only_what_their_reader_uses(home, tmp_path):
             for name, role in (("lead", "leader"), ("rev", "reviewer"), ("dev", "worker")):
                 mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path)))
                 await mm.join("team", name, role=role)
-            full = await (await client.get("/api/mesh", headers=BEARER)).json()
-            (full_team,) = [m for m in full["meshes"] if m["name"] == "team"]
+            # The mesh document: the roster the list no longer carries
+            # (claunch-wj2xp).
+            full_team = await (await client.get("/api/mesh/team", headers=BEARER)).json()
 
             reviewers = await (
                 await client.get("/api/mesh?view=reviewers", headers=BEARER)
@@ -337,8 +342,7 @@ def test_the_caller_views_carry_only_what_their_reader_uses(home, tmp_path):
                 "handle": "nb", "role": "worker", "subroles": [],
                 "reply_token": "t", "requested_at": "2026-11-30T00:00:00+00:00",
             }
-            full2 = await (await client.get("/api/mesh", headers=BEARER)).json()
-            (full_team2,) = [m for m in full2["meshes"] if m["name"] == "team"]
+            full_team2 = await (await client.get("/api/mesh/team", headers=BEARER)).json()
             reqs2 = await (
                 await client.get("/api/mesh?view=requests", headers=BEARER)
             ).json()
@@ -391,8 +395,7 @@ def test_the_reviewer_view_honours_the_same_roster_state_as_the_full_answer(
                 assert resp.status == 200, await resp.text()
                 return await resp.json()
 
-            def full_reviewers(doc):
-                (team,) = [m for m in doc["meshes"] if m["name"] == "team"]
+            def full_reviewers(team):
                 return {m["session"] for m in team["members"]
                         if m["local"] and m["role"] == "reviewer"}
 
@@ -402,11 +405,11 @@ def test_the_reviewer_view_honours_the_same_roster_state_as_the_full_answer(
 
             # Default: the exited reviewer is gone from both, and they agree.
             assert view_reviewers(await get("/api/mesh?view=reviewers")) == {"rev"}
-            assert full_reviewers(await get("/api/mesh")) == {"rev"}
+            assert full_reviewers(await get("/api/mesh/team")) == {"rev"}
             # Asked for, it is back in both, and they still agree.
             every = "/api/mesh?view=reviewers&state=all"
             assert view_reviewers(await get(every)) == {"rev", "old"}
-            assert full_reviewers(await get("/api/mesh?state=all")) == {"rev", "old"}
+            assert full_reviewers(await get("/api/mesh/team?state=all")) == {"rev", "old"}
             # A state the view cannot honour is refused, not silently ignored.
             bad = await client.get("/api/mesh?view=reviewers&state=nope", headers=BEARER)
             assert bad.status == 400
@@ -442,11 +445,10 @@ def test_the_picker_view_gives_the_same_responder_pool_as_the_full_answer(
                 mgr.create(SessionDef(name=name, harness="py", cwd=str(tmp_path),
                                       parent="lead" if name != "lead" else None))
                 await mm.join("team", name, role=role)
-            full = await (await client.get("/api/mesh", headers=BEARER)).json()
+            full_team = await (await client.get("/api/mesh/team", headers=BEARER)).json()
             picker = await (
                 await client.get("/api/mesh?view=picker&session=lead", headers=BEARER)
             ).json()
-            (full_team,) = [m for m in full["meshes"] if m["name"] == "team"]
             (pick_team,) = [m for m in picker["meshes"] if m["name"] == "team"]
 
             before = responders._pool_from(full_team, "lead")

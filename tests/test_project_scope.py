@@ -231,9 +231,9 @@ def test_claunch_mesh_ls_is_not_narrowed_to_the_sessions_project(monkeypatch, ca
 
     out, client = _run(monkeypatch, capsys, "mesh", "ls", "--project", "gds6", env=INSIDE)
     assert "gds6-main" in out and "mesh0" not in out
-    # `mesh ls` reads the rail view (claunch-9ou8p): the columns it prints
-    # and nothing else, on the same project filter.
-    assert client.calls[0] == "/api/mesh?project=gds6&view=rail"
+    # `mesh ls` reads the index (claunch-wj2xp): one row per mesh with the
+    # columns it prints and no roster, on the same project filter.
+    assert client.calls[0] == "/api/mesh?project=gds6"
 
 
 # --------------------------------------------------------------------------- #

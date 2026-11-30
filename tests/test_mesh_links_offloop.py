@@ -115,12 +115,14 @@ def test_the_route_builds_member_links_off_the_loop(home, tmp_path, monkeypatch)
     asyncio.run(run())
 
 
-def test_the_mesh_list_builds_every_member_links_off_the_loop(home, tmp_path, monkeypatch):
-    """``GET /api/mesh`` carries every mesh's table and builds each off the loop.
-
-    The full list answer is ``mesh_info`` once per mesh, so it was the same
-    stall as /api/mesh/<name>, repeated (claunch-qfjsn). The rail view, which
-    carries no table, is unchanged.
+def test_the_mesh_list_builds_no_member_links_and_a_roster_page_builds_its_own_off_the_loop(
+    home, tmp_path, monkeypatch
+):
+    """``GET /api/mesh`` is an index (claunch-wj2xp): it builds no member
+    graph at all, where the full answer it replaced built one per mesh
+    (claunch-qfjsn). The graph is read a page at a time from
+    ``/api/mesh/<name>/members?links=1``, built off the loop from a
+    snapshot, and it is the table's enabled pairs.
     """
     from claude_launcher.daemon.manager import SessionManager
 
@@ -128,10 +130,17 @@ def test_the_mesh_list_builds_every_member_links_off_the_loop(home, tmp_path, mo
     proj = tmp_path / "proj"
     proj.mkdir()
     threads = []
-    real = mesh_mod.Mesh.member_edge_snapshot
+    snapshots = []
+    real_pairs = mesh_mod.Mesh.member_edge_snapshot
+    real_near = mesh_mod.Mesh.member_neighbour_snapshot
 
-    def spy(self, only=None):
-        build = real(self, only)
+    def spy_pairs(self, only=None):
+        snapshots.append("pairs")
+        return real_pairs(self, only)
+
+    def spy_near(self, page, others):
+        snapshots.append("near")
+        build = real_near(self, page, others)
 
         def wrapped():
             threads.append(threading.get_ident())
@@ -139,7 +148,8 @@ def test_the_mesh_list_builds_every_member_links_off_the_loop(home, tmp_path, mo
 
         return wrapped
 
-    monkeypatch.setattr(mesh_mod.Mesh, "member_edge_snapshot", spy)
+    monkeypatch.setattr(mesh_mod.Mesh, "member_edge_snapshot", spy_pairs)
+    monkeypatch.setattr(mesh_mod.Mesh, "member_neighbour_snapshot", spy_near)
 
     async def run():
         mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
@@ -150,33 +160,33 @@ def test_the_mesh_list_builds_every_member_links_off_the_loop(home, tmp_path, mo
             team = await _team(mgr, mm, proj)
             team.set_member_pair("a", "c", False)
             mm.create("empty")
-            for query in ("", "?state=all"):
-                threads.clear()
-                resp = await client.get(f"/api/mesh{query}", headers=BEARER)
-                assert resp.status == 200, await resp.text()
-                doc = await resp.json()
-                seen = list(threads)
-                by_name = {m["name"]: m for m in doc["meshes"]}
-                assert set(by_name) == {"team", "empty"}
-                assert "outgoing" in doc and "relay" in doc
-                got = by_name["team"]
-                assert {"a", "b", "c"} <= {m["handle"] for m in got["members"]}
-                expect = team.member_edge_table(
-                    None if query else [m["handle"] for m in got["members"]]
-                )
-                assert got["member_links"] == expect
-                assert {(e["a"], e["b"]): e["enabled"] for e in expect}[("a", "c")] is False
-                assert by_name["empty"]["member_links"] == []
-                assert len(seen) == 2 and loop_thread not in seen, (
-                    "a mesh's pair loop ran on the event loop's thread"
-                )
-            # The rail view still leaves the table out and builds none.
-            threads.clear()
-            resp = await client.get("/api/mesh?view=rail", headers=BEARER)
-            assert resp.status == 200
+            snapshots.clear()
+            resp = await client.get("/api/mesh", headers=BEARER)
+            assert resp.status == 200, await resp.text()
             doc = await resp.json()
-            assert all("member_links" not in m for m in doc["meshes"])
-            assert threads == []
+            assert {m["name"] for m in doc["meshes"]} == {"team", "empty"}
+            assert all("members" not in m and "member_links" not in m
+                       for m in doc["meshes"])
+            assert "outgoing" in doc and "relay" in doc
+            assert snapshots == [], "the index built a member graph"
+
+            for query in ("", "&state=all"):
+                threads.clear()
+                resp = await client.get(
+                    f"/api/mesh/team/members?links=1{query}", headers=BEARER)
+                assert resp.status == 200, await resp.text()
+                page = await resp.json()
+                seen = list(threads)
+                handles = [m["handle"] for m in page["members"]]
+                assert {"a", "b", "c"} <= set(handles)
+                got = {tuple(sorted((x, y))) for x, near in page["links"].items()
+                       for y in near}
+                expect = {(e["a"], e["b"]) for e in team.member_edge_table(handles)
+                          if e["enabled"]}
+                assert got == expect and ("a", "c") not in got
+                assert len(seen) == 1 and loop_thread not in seen, (
+                    "a roster page's pair loop ran on the event loop's thread"
+                )
         finally:
             await client.close()
 

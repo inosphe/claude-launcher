@@ -66,21 +66,31 @@ def test_the_roster_routes_leave_out_ended_members_unless_asked(home, tmp_path):
                 {("a", "b"), ("a", "gone"), ("b", "gone")},
             )
 
+            # The paged roster takes the same filter (claunch-wj2xp).
+            def page_view(doc):
+                pairs = {tuple(sorted((a, b))) for a, near in doc["links"].items()
+                         for b in near}
+                return {m["handle"] for m in doc["members"]}, pairs
+
+            page = await get("/api/mesh/team/members?links=1")
+            assert page["state"] == "current"
+            assert page_view(page) == view(one)
+            assert page["mesh"]["member_count"] == 3
+            page = await get("/api/mesh/team/members?links=1&state=all")
+            assert page_view(page) == view(every)
+            page = await get("/api/mesh/team/members?state=killed")
+            assert {m["handle"] for m in page["members"]} == {"gone"}
+            bad = await client.get("/api/mesh/team/members?state=nope", headers=BEARER)
+            assert bad.status == 400
+
+            # The list is an index: it carries no roster, and a roster
+            # filter sent to it is refused with where a roster is read.
             listed = await get("/api/mesh")
             (team,) = [m for m in listed["meshes"] if m["name"] == "team"]
-            assert view(team) == view(one)
-            assert team["member_counts"]["all"] == 3
-
-            listed = await get("/api/mesh?state=all")
-            (team,) = [m for m in listed["meshes"] if m["name"] == "team"]
-            assert view(team) == view(every)
-
-            listed = await get("/api/mesh?state=killed")
-            (team,) = [m for m in listed["meshes"] if m["name"] == "team"]
-            assert {m["handle"] for m in team["members"]} == {"gone"}
-
-            bad = await client.get("/api/mesh?state=nope", headers=BEARER)
+            assert "members" not in team and team["member_count"] == 3
+            bad = await client.get("/api/mesh?state=all", headers=BEARER)
             assert bad.status == 400
+            assert "/members" in (await bad.json())["error"]
 
             # The rail view never carried the roster filter.
             rail = await get("/api/mesh?view=rail&state=nope")
@@ -105,14 +115,16 @@ class _Client:
         return self.answer
 
 
+#: One page of ``GET /api/mesh/<name>/members`` (claunch-wj2xp): the last
+#: one, and the first, so it carries the mesh header.
 ROSTER = {
     "members": [{
         "handle": "a", "session": "sa", "role": "worker", "roles": ["worker"],
         "reachability": "local", "subroles": [],
     }],
-    "member_links": [],
-    "member_counts": {"all": 5},
-    "peers": [],
+    "links": {"a": []},
+    "next_cursor": None,
+    "mesh": {"name": "m", "member_count": 5, "peers": []},
 }
 
 
@@ -128,22 +140,88 @@ def _cli(monkeypatch, argv, answer=ROSTER):
 
 
 def test_mesh_members_asks_for_the_state_it_is_given(home, monkeypatch, capsys):
-    assert _cli(monkeypatch, ["mesh", "members", "m"]).paths == ["/api/mesh/m"]
+    base = "/api/mesh/m/members?usage=1&links=1"
+    assert _cli(monkeypatch, ["mesh", "members", "m"]).paths == [base]
     client = _cli(monkeypatch, ["mesh", "members", "m", "--state", "all"])
-    assert client.paths == ["/api/mesh/m?state=all"]
+    assert client.paths == [base + "&state=all"]
     client = _cli(monkeypatch, ["mesh", "members", "m", "--state", "killed,archived"])
-    assert client.paths == ["/api/mesh/m?state=killed%2Carchived"]
+    assert client.paths == [base + "&state=killed%2Carchived"]
 
 
 def test_mesh_members_says_where_the_ended_members_are(home, monkeypatch, capsys):
-    empty = {**ROSTER, "members": [], "member_counts": {"all": 4}}
+    empty = {**ROSTER, "members": [], "links": {},
+             "mesh": {**ROSTER["mesh"], "member_count": 4}}
     _cli(monkeypatch, ["mesh", "members", "m"], empty)
     out = capsys.readouterr().out
     assert "no current members (4 in all; --state all lists them)" in out
     assert "no members yet" not in out
 
-    _cli(monkeypatch, ["mesh", "members", "m"], {**empty, "member_counts": {"all": 0}})
+    _cli(monkeypatch, ["mesh", "members", "m"],
+         {**empty, "mesh": {**ROSTER["mesh"], "member_count": 0}})
     assert "has no members yet" in capsys.readouterr().out
+
+
+class _Pages:
+    """A daemon client that answers a roster in pages, by cursor."""
+
+    def __init__(self, pages):
+        self.pages = pages
+        self.paths = []
+
+    def get(self, path, **_kw):
+        self.paths.append(path)
+        cursor = path.split("cursor=", 1)[1] if "cursor=" in path else None
+        return self.pages[cursor]
+
+
+def test_mesh_members_walks_every_page_and_prints_each_pair_once(
+    home, monkeypatch, capsys
+):
+    """``claunch mesh members`` reads the paged roster to its last page, one
+    request after another, and prints a pair once whichever page saw it --
+    and only between members it printed (claunch-wj2xp)."""
+    from claude_launcher import cli
+
+    row = lambda h: {"handle": h, "session": h, "role": "worker",  # noqa: E731
+                     "reachability": "idle", "subroles": []}
+    client = _Pages({
+        None: {"members": [row("a"), row("b")], "links": {"a": ["b", "c", "zz"], "b": ["a"]},
+               "next_cursor": "P2", "mesh": {"name": "m", "member_count": 3, "peers": []},
+               "relay": None},
+        "P2": {"members": [row("c")], "links": {"c": ["a"]}, "next_cursor": None},
+    })
+    monkeypatch.setattr(cli_mesh.daemon_client, "ensure_running", lambda *a, **k: client)
+    assert cli.main(["mesh", "members", "m"]) == 0
+    assert client.paths == ["/api/mesh/m/members?usage=1&links=1",
+                            "/api/mesh/m/members?usage=1&links=1&cursor=P2"]
+    out = capsys.readouterr().out
+    assert [line.split()[0] for line in out.splitlines()[:3]] == ["a", "b", "c"]
+    assert "connected pairs (2):" in out
+    assert "a <-> b" in out and "a <-> c" in out and "zz" not in out
+
+
+def test_mesh_members_reads_the_mesh_document_from_an_older_daemon(
+    home, monkeypatch, capsys
+):
+    """A daemon started before the paged route answers its GET with 405 (the
+    path has only the join's POST): the command reads ``/api/mesh/<name>``
+    as before rather than failing."""
+    from claude_launcher import cli
+
+    class Old(_Client):
+        def get(self, path, **_kw):
+            self.paths.append(path)
+            if "/members" in path:
+                raise cli_mesh.daemon_client.DaemonClientError("405", status=405)
+            return self.answer
+
+    old = {"members": ROSTER["members"], "member_links": [],
+           "member_counts": {"all": 5}, "peers": []}
+    client = Old(old)
+    monkeypatch.setattr(cli_mesh.daemon_client, "ensure_running", lambda *a, **k: client)
+    assert cli.main(["mesh", "members", "m"]) == 0
+    assert client.paths[-1] == "/api/mesh/m"
+    assert capsys.readouterr().out.split()[0] == "a"
 
 
 def test_mesh_ls_counts_every_member(home, monkeypatch, capsys):

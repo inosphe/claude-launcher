@@ -46,6 +46,7 @@ import yaml
 from .. import atomic, digests, projects, prompt_packs
 from . import delivery_strategy, loops, mesh_ops, mesh_policy, mesh_roles, paths, wire
 from . import mesh_strategy
+from .mesh_index import MeshIndex
 from .mesh_strategy import LinkStrategy, MemberFacts
 from .manager import AnySession, ManagerError, SessionManager
 from .session import STATUS_IDLE, delivery_wake, session_category
@@ -247,6 +248,17 @@ CURRENT_CATEGORIES = ("running", "remote", "hold", "delayed")
 #: the 5s budget of cflow's responder lookup. A caller that needs ended members
 #: asks for them (``?state=all``, or one of the ended words).
 DEFAULT_MEMBER_STATE = "current"
+
+#: Members per page of ``GET /api/mesh/<name>/members`` (claunch-wj2xp): the
+#: default, and the most one request may ask for.
+MEMBER_PAGE_DEFAULT = 200
+MEMBER_PAGE_MAX = 500
+
+#: The most members one roster page examines. A filter that keeps few of a
+#: long roster (``current`` keeps 279 of the claunch mesh's 4,463) would
+#: otherwise walk the whole roster to fill one page; past this the page goes
+#: out short with a cursor and the reader asks again.
+MEMBER_SCAN_MAX = 2000
 
 
 def member_state_words(state: str) -> Tuple[str, ...]:
@@ -1329,6 +1341,12 @@ class Mesh:
         #: Bumped on every roster change; per-guest ``roster_seen`` in
         #: peer_status decides whether a sync must carry the roster urgently.
         self.roster_version: int = 0
+        #: Bumped on every write of the definition (``mesh.json``:
+        #: :meth:`MeshManager._persist_def`) -- the roster, roles, project,
+        #: visibility, policy. The mesh list's index carries it, so a reader
+        #: knows when a mesh's roster may have moved without reading the
+        #: roster (claunch-wj2xp).
+        self.def_rev: int = 0
         self.seen_ids: set = set()  # message-id dedupe (idempotent redelivery)
         #: Delivery policy config — the three nudges (heartbeat /
         #: task-poll / stall warnings) plus the backpressure gate that
@@ -1601,6 +1619,58 @@ class Mesh:
                     else:
                         enabled = strategy.connected(a, b, facts.get, kin_of)
                     out.append({"a": a, "b": b, "enabled": enabled})
+            return out
+
+        return build
+
+    def member_neighbour_snapshot(
+        self, page: Sequence[str], others: Sequence[str]
+    ) -> Callable[[], Dict[str, List[str]]]:
+        """For each handle of ``page``, the handles of ``others`` it may
+        message -- one page of the member graph (claunch-wj2xp).
+
+        :meth:`member_edge_snapshot` answers every pair of one set, which is
+        quadratic in the roster; a paged roster asks only about the rows it
+        sends, against the members its filter keeps. Split the same way: the
+        facts, the kin pairs and a copy of the strategy are read here, on the
+        caller's thread, and the returned function touches only those copies,
+        so it can run on a worker thread.
+        """
+        rows = [h for h in page if h in self.members]
+        pool = [h for h in others if h in self.members]
+        wanted = sorted(set(rows) | set(pool))
+        facts = self.member_facts(wanted)
+        kin_keys = self.kin_pairs(wanted) if self.kin_pairs is not None else None
+        strategy = mesh_strategy.strategy_from_dict(self.link_strategy.to_dict())
+        if kin_keys is None:
+            kin = self.kin
+            out = {
+                a: [b for b in pool if b != a and strategy.connected(a, b, facts.get, kin)]
+                for a in rows
+            }
+            return lambda: out
+        kin_set = set(kin_keys)
+
+        def kin_of(a: str, b: str) -> bool:
+            return mesh_strategy.pair_key(a, b) in kin_set
+
+        connected_facts = getattr(strategy, "connected_facts", None)
+
+        def build() -> Dict[str, List[str]]:
+            out: Dict[str, List[str]] = {}
+            for a in rows:
+                fa = facts.get(a) or MemberFacts()
+                near = []
+                for b in pool:
+                    if b == a:
+                        continue
+                    if connected_facts is not None:
+                        ok = connected_facts(a, b, fa, facts.get(b) or MemberFacts(), kin_of)
+                    else:
+                        ok = strategy.connected(a, b, facts.get, kin_of)
+                    if ok:
+                        near.append(b)
+                out[a] = near
             return out
 
         return build
@@ -1973,6 +2043,11 @@ class MeshManager:
         #: :meth:`_member_facts`, so a two-member question does not rebuild
         #: the session index of a 3,715-member roster.
         self._facts_index: Dict[str, Tuple[tuple, Dict[str, str]]] = {}
+        #: mesh -> (key, handles in order, local session -> handle) for
+        #: :meth:`member_page` (claunch-wj2xp).
+        self._roster_orders: Dict[str, Tuple[tuple, List[str], Dict[str, str]]] = {}
+        #: Revisions of ``GET /api/mesh``'s rows, for its ``since`` answers.
+        self.index = MeshIndex()
         #: session -> [(mesh, member)] over every registered mesh, in
         #: (mesh key, handle) order, with the :attr:`_Roster.epoch` it was
         #: built at (claunch-rdhhq).
@@ -10862,6 +10937,221 @@ class MeshManager:
             if h in mesh.members and p in mesh.members
         }
 
+    def _peer_rows(self, mesh: Mesh, *, members: bool = True) -> List[dict]:
+        """The mesh's peers rows as :meth:`mesh_info` sends them.
+
+        ``members=False`` leaves out each peer's member list -- a walk of the
+        whole roster per peer -- for the paged roster's header, whose reader
+        prints the peer's state and backlog only (claunch-wj2xp).
+        """
+        # The whole rank list, ourselves included — the diagram draws nodes
+        # from this and edges from `links`, so both must be absolute.
+        peers = []
+        for rank, machine in enumerate(mesh.peers):
+            status = mesh.peer_status.get(machine) or {}
+            link = mesh.links.get(machine)
+            mine = bool(mesh.me) and machine == mesh.me
+            peers.append(
+                {
+                    "machine": machine,
+                    "rank": rank,
+                    "role": "authority" if rank == 0 else "peer",
+                    "self": mine,
+                    "linked": link is not None,
+                    "enabled": bool((link or {}).get("enabled", True)),
+                    "owns_link": mesh.owns_link(machine),
+                    "linked_at": (link or {}).get("created_at", ""),
+                    "ok": None if mine else status.get("ok"),
+                    "error": None if mine else status.get("error"),
+                    # Toward the authority we queue unsequenced sends. Toward
+                    # anyone else the log tail is replication, and only the
+                    # part addressed to a member hosted there is waiting on
+                    # anyone: that is `queued`; the whole tail is `lag`
+                    # (claunch-n10kx: 41,316 behind, 30 of them addressed).
+                    "queued": (
+                        0 if mine
+                        else len(mesh.outbox) if machine == mesh.authority
+                        else len(self.peer_undelivered(mesh, machine))
+                    ),
+                    "lag": (
+                        0 if mine or machine == mesh.authority or mesh.primary
+                        else max(0, len(mesh.messages) - self._link_pos(mesh, machine))
+                    ),
+                    # The last backlog write-off (PEER_GIVEUP_SECS), if any.
+                    "failed": (
+                        None if mine else mesh.peer_failed.get(machine)
+                    ),
+                    **({"members": sorted(
+                        h for h, m in mesh.members.items()
+                        # A blank machine is the AUTHORITY's own member (v2),
+                        # which is us only while we hold authority — bucketing
+                        # it under `me` on a mirror hands the authority's
+                        # agents to whoever is reading, and leaves the
+                        # authority's own cluster drawn empty. On a mesh that
+                        # never federated `authority` is `me`, so the
+                        # never-federated case is unchanged.
+                        if (m.machine or mesh.authority) == machine
+                    )} if members else {}),
+                }
+            )
+        return peers
+
+    def mesh_index_row(self, mesh: Mesh) -> dict:
+        """One mesh as ``GET /api/mesh`` lists it (claunch-wj2xp).
+
+        Every field is a stored value or a length: nothing here walks the
+        roster or the message log, so the list costs the number of meshes
+        and not the members or messages behind them. The full answer this
+        replaced was ``mesh_info`` once per mesh -- 29.5 MB in 4.6-7.3 s on
+        a fleet of 4,463 + 1,373 + 955 members and 110k messages, with the
+        encode on the event loop. The roster is read per mesh, a page at a
+        time (:meth:`member_page`).
+
+        ``def_rev`` moves whenever the definition is written (the roster
+        among it), so a reader that keeps a mesh's roster knows when to read
+        it again without reading it.
+        """
+        last = mesh.messages[-1].get("ts") if mesh.messages else None
+        return {
+            "name": mesh.name,
+            "address": self.address(mesh),
+            "project": mesh.project or projects.DEFAULT,
+            **({"parent_channel": list(mesh.parent_channel)} if mesh.parent_channel else {}),
+            "primary": mesh.primary or None,
+            "member_count": len(mesh.members),
+            "messages": len(mesh.messages),
+            "last_activity": last or None,
+            "requests": len(mesh.pending_requests) if not mesh.primary else 0,
+            "visibility": mesh.visibility if not mesh.primary else None,
+            "def_rev": mesh.def_rev,
+        }
+
+    def mesh_page_header(self, mesh: Mesh) -> dict:
+        """What the first page of a mesh's roster carries about the mesh.
+
+        ``claunch mesh members`` prints the mirror line, the size and each
+        peer's state from it. The peers rows are sent without their member
+        lists (:meth:`_peer_rows`); nothing else here walks the roster.
+        """
+        return {
+            "name": mesh.name,
+            "address": self.address(mesh),
+            "project": mesh.project or projects.DEFAULT,
+            **({"parent_channel": list(mesh.parent_channel)} if mesh.parent_channel else {}),
+            "primary": mesh.primary or None,
+            "authority": mesh.authority or None,
+            "self": mesh.me or None,
+            "epoch": mesh.authority_epoch,
+            "member_count": len(mesh.members),
+            "messages": len(mesh.messages),
+            "def_rev": mesh.def_rev,
+            "peers": self._peer_rows(mesh, members=False),
+        }
+
+    def _roster_order(self, mesh: Mesh) -> Tuple[List[str], Dict[str, str]]:
+        """The mesh's handles in order, and its local session -> handle map.
+
+        The order is what a roster cursor walks; the map is what a local
+        member's parent is derived from (:meth:`_local_lineage`'s rule).
+        Kept per mesh and rebuilt only when a roster changed (the process
+        roster epoch, the mesh's own counters, this daemon's identity), so a
+        page of a 4,463-member roster does not sort the roster again.
+        """
+        key = (_Roster.epoch, mesh.roster_version, mesh.def_rev, mesh.me, self.machine)
+        hit = self._roster_orders.get(mesh.name)
+        if hit is not None and hit[0] == key:
+            return hit[1], hit[2]
+        handles = sorted(mesh.members)
+        by_session = {
+            m.session: h for h, m in mesh.members.items()
+            if self._is_local(mesh, m) and m.session
+        }
+        self._roster_orders[mesh.name] = (key, handles, by_session)
+        return handles, by_session
+
+    def member_page(
+        self, mesh: Mesh, *, state: str = DEFAULT_MEMBER_STATE,
+        after: Optional[str] = None, limit: int = MEMBER_PAGE_DEFAULT,
+        skip_usage: bool = True,
+    ) -> Tuple[List[dict], Optional[str]]:
+        """One page of the roster: the members after handle ``after`` (in
+        handle order) that ``state`` keeps, at most ``limit`` of them, and
+        the handle to resume after (None on the last page).
+
+        A page examines at most :data:`MEMBER_SCAN_MAX` members, so a filter
+        that keeps few of a long roster answers a short (or empty) page with
+        a cursor rather than walking the rest; the reader asks again. The rows
+        are :meth:`mesh_info`'s, with the same ``parent`` rule: the nearest
+        ancestor the filter keeps. ``pending``/``owed`` walk the message log
+        per member and are left None unless ``skip_usage`` is False.
+        """
+        handles, by_session = self._roster_order(mesh)
+        i = bisect.bisect_right(handles, after) if after is not None else 0
+        n = len(handles)
+        cats: Dict[str, str] = {}
+
+        def category(handle: str) -> Optional[str]:
+            if handle not in cats:
+                member = mesh.members.get(handle)
+                if member is None:
+                    return None
+                cats[handle] = self._member_category(mesh, member)
+            return cats[handle]
+
+        def kept(handle: str) -> bool:
+            cat = category(handle)
+            return cat is not None and member_in_state(cat, state)
+
+        def raw_parent(handle: str) -> Optional[str]:
+            member = mesh.members.get(handle)
+            if member is None:
+                return None
+            if not self._is_local(mesh, member):
+                return mesh.remote_lineage.get(handle)
+            if not member.session:
+                return None
+            for name in self.manager.ancestors(member.session):
+                hit = by_session.get(name, handle)
+                if hit != handle:
+                    return hit
+            return None
+
+        def sent_parent(handle: str) -> Optional[str]:
+            seen = {handle}
+            parent = raw_parent(handle)
+            while parent and parent in mesh.members and parent not in seen:
+                if kept(parent):
+                    return parent
+                seen.add(parent)
+                parent = raw_parent(parent)
+            return None
+
+        rows: List[dict] = []
+        scanned = 0
+        while i < n and len(rows) < limit and scanned < MEMBER_SCAN_MAX:
+            handle = handles[i]
+            i += 1
+            scanned += 1
+            if not kept(handle):
+                continue
+            rows.append(self._member_row(
+                mesh, handle, cats[handle], sent_parent(handle),
+                skip_usage=skip_usage,
+            ))
+        return rows, (handles[i - 1] if i < n and i > 0 else None)
+
+    def member_handles_in_state(self, mesh: Mesh, state: str) -> List[str]:
+        """Every handle ``state`` keeps, in handle order: the other end of a
+        paged roster's links (``links=1``), since an edge is only as visible
+        as both of its ends. Classifies each member (a registry lookup);
+        builds no rows."""
+        handles, _ = self._roster_order(mesh)
+        return [
+            h for h in handles
+            if h in mesh.members
+            and member_in_state(self._member_category(mesh, mesh.members[h]), state)
+        ]
+
     def mesh_rail_info(self, mesh: Mesh) -> dict:
         """The dashboard rail's compact mesh summary.
 
@@ -11002,6 +11292,67 @@ class MeshManager:
             for member in mesh.members.values()
         )
 
+    def _member_row(
+        self, mesh: Mesh, handle: str, category: str, parent: Optional[str],
+        *, skip_usage: bool = False,
+    ) -> dict:
+        """One roster row as :meth:`mesh_info` and :meth:`member_page` send
+        it. ``parent`` is the nearest ancestor the answer carries."""
+        m = mesh.members[handle]
+        local = self._is_local(mesh, m)
+        # Unanswered mail alongside undelivered: 'pending' is the daemon's
+        # debt to the member, 'owed' the member's debt to the mesh. Remote
+        # members are counted from their own daemon's activity report.
+        rep = mesh.remote_activity.get(handle) or {}
+        if skip_usage:
+            owed = None
+        elif local:
+            owed = len(mesh.owed(handle))
+        elif rep.get("owed") is not None:
+            owed = int(rep["owed"])
+        elif rep.get("unanswered") is not None:
+            owed = 1 if rep["unanswered"] else 0
+        else:
+            owed = None
+        return {
+            **m.to_dict(),
+            # The parent this member HAD, when this answer carries none
+            # for it (claunch-u3hmg). Without this, an orphan and a
+            # session the operator started arrive identical — both
+            # `parent: null` — and a reader that treats a null parent
+            # as "the operator's own root" hands an orphan's question
+            # to a session that never asked for it. Stated, not left to
+            # be re-derived from the all-state roster: the reader here
+            # asked for a filtered one and cannot see the rest.
+            "orphan_of": (
+                self._orphan_of(m, parent) if local else None
+            ),
+            # Stated, not left to be re-derived from `machine`: the
+            # blank-machine test a reader would reach for is the one
+            # `is_local_member` exists to stop them writing. Same key
+            # `owed_report` already ships, for the same reason.
+            "local": local,
+            "pending": None if skip_usage else (
+                len(mesh.pending(handle)) if local else None
+            ),
+            "owed": owed,
+            "reachability": self._reachability(mesh, m),
+            # The lifecycle partition the roster filters by: the same
+            # four words the session rail uses, plus the two a member
+            # can be in and a session cannot (``missing``, ``remote``
+            # — see `_member_category`). `reachability` stays exactly
+            # as it was: the CLI prints it and the spawn tests read it.
+            "category": category,
+            "parent": parent,
+            # The member's user said no to a cflow run for it
+            # (claunch-val3l.2): the leader reads this to stop asking
+            # it for what only a run produces. Ours only -- another
+            # daemon's sessions are not on this record.
+            "cflow_declined": (
+                self._cflow_declined(m.session) if local else None
+            ),
+        }
+
     def mesh_info(
         self, mesh: Mesh, *, session: str = "",
         state: str = DEFAULT_MEMBER_STATE,
@@ -11077,119 +11428,17 @@ class MeshManager:
             return None
 
         for handle, category in chosen.items():
-            m = mesh.members[handle]
-            local = self._is_local(mesh, m)
-            # Unanswered mail alongside undelivered: 'pending' is the daemon's
-            # debt to the member, 'owed' the member's debt to the mesh. Remote
-            # members are counted from their own daemon's activity report.
-            rep = mesh.remote_activity.get(handle) or {}
-            if skip_usage:
-                owed = None
-            elif local:
-                owed = len(mesh.owed(handle))
-            elif rep.get("owed") is not None:
-                owed = int(rep["owed"])
-            elif rep.get("unanswered") is not None:
-                owed = 1 if rep["unanswered"] else 0
-            else:
-                owed = None
             # Ours is derived on the spot; everyone else's is what their
             # daemon last told us. A parent that has since left reads as no
             # parent at all — the same rule the session tree uses for a
             # dangling one, so a departure cannot leave an edge pointing at
             # nobody. One this answer leaves out is folded to the nearest
             # ancestor it does carry (`sent_parent`).
-            parent = sent_parent(handle)
-            members.append(
-                {
-                    **m.to_dict(),
-                    # The parent this member HAD, when this answer carries none
-                    # for it (claunch-u3hmg). Without this, an orphan and a
-                    # session the operator started arrive identical — both
-                    # `parent: null` — and a reader that treats a null parent
-                    # as "the operator's own root" hands an orphan's question
-                    # to a session that never asked for it. Stated, not left to
-                    # be re-derived from the all-state roster: the reader here
-                    # asked for a filtered one and cannot see the rest.
-                    "orphan_of": (
-                        self._orphan_of(m, parent) if local else None
-                    ),
-                    # Stated, not left to be re-derived from `machine`: the
-                    # blank-machine test a reader would reach for is the one
-                    # `is_local_member` exists to stop them writing. Same key
-                    # `owed_report` already ships, for the same reason.
-                    "local": local,
-                    "pending": None if skip_usage else (
-                        len(mesh.pending(handle)) if local else None
-                    ),
-                    "owed": owed,
-                    "reachability": self._reachability(mesh, m),
-                    # The lifecycle partition the roster filters by: the same
-                    # four words the session rail uses, plus the two a member
-                    # can be in and a session cannot (``missing``, ``remote``
-                    # — see `_member_category`). `reachability` stays exactly
-                    # as it was: the CLI prints it and the spawn tests read it.
-                    "category": category,
-                    "parent": parent,
-                    # The member's user said no to a cflow run for it
-                    # (claunch-val3l.2): the leader reads this to stop asking
-                    # it for what only a run produces. Ours only -- another
-                    # daemon's sessions are not on this record.
-                    "cflow_declined": (
-                        self._cflow_declined(m.session) if local else None
-                    ),
-                }
-            )
-        # The whole rank list, ourselves included — the diagram draws nodes
-        # from this and edges from `links`, so both must be absolute.
-        peers = []
-        for rank, machine in enumerate(mesh.peers):
-            status = mesh.peer_status.get(machine) or {}
-            link = mesh.links.get(machine)
-            mine = bool(mesh.me) and machine == mesh.me
-            peers.append(
-                {
-                    "machine": machine,
-                    "rank": rank,
-                    "role": "authority" if rank == 0 else "peer",
-                    "self": mine,
-                    "linked": link is not None,
-                    "enabled": bool((link or {}).get("enabled", True)),
-                    "owns_link": mesh.owns_link(machine),
-                    "linked_at": (link or {}).get("created_at", ""),
-                    "ok": None if mine else status.get("ok"),
-                    "error": None if mine else status.get("error"),
-                    # Toward the authority we queue unsequenced sends. Toward
-                    # anyone else the log tail is replication, and only the
-                    # part addressed to a member hosted there is waiting on
-                    # anyone: that is `queued`; the whole tail is `lag`
-                    # (claunch-n10kx: 41,316 behind, 30 of them addressed).
-                    "queued": (
-                        0 if mine
-                        else len(mesh.outbox) if machine == mesh.authority
-                        else len(self.peer_undelivered(mesh, machine))
-                    ),
-                    "lag": (
-                        0 if mine or machine == mesh.authority or mesh.primary
-                        else max(0, len(mesh.messages) - self._link_pos(mesh, machine))
-                    ),
-                    # The last backlog write-off (PEER_GIVEUP_SECS), if any.
-                    "failed": (
-                        None if mine else mesh.peer_failed.get(machine)
-                    ),
-                    "members": sorted(
-                        h for h, m in mesh.members.items()
-                        # A blank machine is the AUTHORITY's own member (v2),
-                        # which is us only while we hold authority — bucketing
-                        # it under `me` on a mirror hands the authority's
-                        # agents to whoever is reading, and leaves the
-                        # authority's own cluster drawn empty. On a mesh that
-                        # never federated `authority` is `me`, so the
-                        # never-federated case is unchanged.
-                        if (m.machine or mesh.authority) == machine
-                    ),
-                }
-            )
+            members.append(self._member_row(
+                mesh, handle, category, sent_parent(handle),
+                skip_usage=skip_usage,
+            ))
+        peers = self._peer_rows(mesh)
         requests = [] if mesh.primary else self._join_request_rows(mesh)
         # Who the asking session is, resolved here rather than guessed by the
         # reader. `None` is a real answer — "this daemon has no member for
@@ -12195,6 +12444,7 @@ class MeshManager:
         # next persist would do it again.
 
     def _persist_def(self, mesh: Mesh) -> None:
+        mesh.def_rev += 1
         d = self._mesh_dir(mesh.name)
         try:
             d.mkdir(parents=True, exist_ok=True)

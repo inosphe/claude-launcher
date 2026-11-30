@@ -623,16 +623,52 @@ class DaemonSources(Sources):
         return self._cache[key]
 
     def meshes(self) -> List[dict]:
+        # The index: one row per mesh, no roster (claunch-wj2xp). The pickers
+        # read names; a roster is read per mesh (`members`).
         return self._get("meshes", "/api/mesh", "meshes", [])
 
     def mesh_of(self, session: str) -> str:
-        for m in self.meshes():
-            if m.get("parent_channel"):
-                continue
-            for x in m.get("members") or []:
-                if x.get("session") == session:
-                    return str(m.get("name") or "")
+        # The daemon's own answer for the session (`parent_meshes` of the
+        # spawn report, `MeshManager.meshes_for_session`) rather than a scan
+        # of every roster, which the mesh index no longer carries.
+        for row in self.spawn_report(session).get("parent_meshes") or []:
+            if isinstance(row, dict) and not row.get("parent_channel"):
+                return str(row.get("mesh") or "")
         return ""
+
+    def _roster(self, mesh: str) -> List[dict]:
+        """``mesh``'s current members, walked a page at a time from
+        ``/api/mesh/<name>/members``; the mesh document's ``members`` on a
+        daemon that predates the paged route."""
+        key = "roster:" + mesh
+        if key in self._cache:
+            return self._cache[key]
+        from urllib.parse import quote
+
+        rows: List[dict] = []
+        cursor = None
+        try:
+            while True:
+                path = f"/api/mesh/{quote(mesh, safe='@')}/members"
+                if cursor:
+                    path += "?cursor=" + quote(cursor)
+                page = self.client.get(path)
+                rows.extend(page.get("members") or [])
+                cursor = page.get("next_cursor")
+                if not cursor:
+                    break
+        except Exception as exc:  # noqa: BLE001 - an old daemon, or none
+            # 405: a daemon started before the paged route (it has only the
+            # POST that joins). Anything else leaves what was read.
+            if not rows and getattr(exc, "status", None) in (404, 405):
+                try:
+                    rows = self.client.get(
+                        f"/api/mesh/{quote(mesh, safe='@')}"
+                    ).get("members") or []
+                except Exception:  # noqa: BLE001 - the picker is then empty
+                    rows = []
+        self._cache[key] = rows
+        return rows
 
     def members(self, mesh: str) -> List[str]:
         sessions = {str(s.get("name") or ""): s for s in self.sessions()}
@@ -650,14 +686,13 @@ class DaemonSources(Sources):
                 and not session.get("archived_at")
             )
 
-        for m in self.meshes():
-            if m.get("name") == mesh:
-                return [
-                    str(x.get("handle") or "")
-                    for x in (m.get("members") or [])
-                    if x.get("handle") and connectable(x)
-                ]
-        return []
+        if not any(m.get("name") == mesh for m in self.meshes()):
+            return []
+        return [
+            str(x.get("handle") or "")
+            for x in self._roster(mesh)
+            if x.get("handle") and connectable(x)
+        ]
 
     def issues(self, cwd: str, parent: str = "") -> List[dict]:
         key = f"beads:{cwd}:{parent}"
