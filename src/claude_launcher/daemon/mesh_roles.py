@@ -490,7 +490,7 @@ roles:
       Delegation is not merge or publish approval. Revalidate exact refs and
       policy before every write, and get independent review again whenever the
       candidate's content changed since the last review. Managed targets require PRs.
-      Delegate conflict repair to reposync-conflict-v2; never deploy or restart.
+      Repair conflicts through the procedure reposync-conflict-v2; never deploy or restart.
 
   local-sync-manager:
     aliases: []

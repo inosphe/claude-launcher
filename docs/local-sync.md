@@ -1,22 +1,36 @@
-# 로컬 동기화 담당자와 Sync A/B
+# 로컬 동기화 담당자와 Sync 에이전트 모드
 
-Sync의 실행 모드는 두 개의 cflow v2로 구분한다.
+Sync 패널의 실행 모드는 둘이다: 명령을 바로 실행하는 `commands`(Run commands
+here)와 자식 세션에 맡기는 `agent`(Delegate to an agent).
 
-| 선택 | 생성 시 시작하는 workflow | 역할 | 완료 결과 |
+| 선택 | 생성 시 시작하는 workflow | 역할 | 시작 입력 |
 |---|---|---|---|
-| A — Delegate to an agent | reposync-merge-push-v2 | sync-integrator | 검증·독립 검토·사용자 승인 후 통합/게시 결과 |
-| B — Run commands, agent on failure | reposync-conflict-v2 | worker | 실패 원인과 격리 worktree의 검증된 복구 후보 |
+| Delegate to an agent | reposync-merge-push-v2 | sync-integrator | assignment(계획 JSON) |
 
-B는 명령이 실제로 실패했을 때 생성한다. 승인 거절·오래된 계획은 실행
-실패로 취급하지 않는다. B는 원래 branch를 갱신하거나 push하지 않는다.
-B의 후보를 통합하려면 A에서 현재 ref를 다시 검사하고 별도 승인을 받는다.
-A의 cflow 승인도 기존 reposync publish 승인을 대신하지 않는다. 두 workflow는
-부모의 기본 workflow를 상속하지 않고 이름·버전·계획 입력을 명시한다.
+충돌 복구는 prepare가 procedure `reposync-conflict-v2`를 `flow_call`로 불러 같은
+세션의 격리 worktree에서 한다. 복구 후보는 다른 후보와 같은 checks·독립 검토·
+승인 창을 거친다. 이 런의 cflow 승인도 기존 reposync publish 승인
+(`daemon.reposync_push`)을 대신하지 않는다. 런은 부모의 기본 workflow를 상속하지
+않고 이름·버전·계획 입력을 명시한다.
+
+명령 모드가 실패하면 패널은 오류를 보여 주고 끝난다. 에이전트에게 맡기려면
+실행 모드를 Delegate to an agent로 바꾸고 부모 세션을 고른 뒤 같은 버튼을 다시
+누른다. 그 요청은 화면의 계획(remote·branch·local·upstream, 다중 remote면 선택
+목록·basis·각 tip)을 보내고, 앞의 실패 출력은 보내지 않는다. 에이전트는 inspect에서
+현재 ref를 직접 다시 잰다.
+
+2026-11-30 전에는 B 모드(Run commands, agent on failure, `agent_mode:
+on_failure`)가 있었다. 명령이 실패하면 별도 워크플로 `reposync-conflict-v2`를
+worker 세션으로 시작했고, 그 런은 후보만 돌려주었다. A의 prepare도 충돌이 나면
+같은 워크플로의 worker 세션을 spawn 승인을 거쳐 세웠다. B와 conflict 런은 한 번도
+시작되지 않았고(claunch-w1aml 조사), B 모드는 없앴다. 그 값을 보내는 요청은
+400으로 거절하고 남은 모드(agent, commands)를 응답에 적는다.
 
 설계 근거는 s150의 claunch-unvrm 코멘트 15309·15310이다. 당시 일반 worker는
 workflow 없이 충돌을 해결한 뒤 22개 커밋을 재작성하고 로컬 master 갱신과
-승인 후 push까지 수행했다. 이번에는 후보 작성과 통합·게시의 권한을 나누며,
-후보 SHA가 달라지면 이전 승인과 테스트를 재사용하지 않는다.
+승인 후 push까지 수행했다. 지금은 후보 작성(procedure)과 통합·게시(독립 검토와
+승인 뒤의 execute)를 런 안의 다른 단계로 나누며, 후보 SHA가 달라지면 이전
+승인과 테스트를 재사용하지 않는다.
 
 ## 저장소별 담당 범위
 

@@ -491,7 +491,7 @@ async function tick() {
   parentPick.value = "parent";
   parentPick.handlers.change[0]();
   const delegated = { status: "delegated", agent: { session: "child", status: "busy" },
-    plan: PLAN, operation_error: "conflict: file.txt" };
+    plan: PLAN };
   reply = (url) => url.endsWith("/sync")
     ? { status: 202, body: delegated } : { status: 200, body: st.doc };
   await ctx.wsSyncRun("proj");
@@ -500,31 +500,19 @@ async function tick() {
   assert.equal(st.waiting, null, "202 delegated is not an approval wait");
   let resultNodes = walk(ctx.wsSyncResult(st.result));
   assert.equal(resultNodes.find((n) => n.tag === "a").href, "#/s/child");
-  assert.ok(resultNodes.some((n) => n.text === "conflict: file.txt"));
   assert.ok(!resultNodes.some((n) => n.text.startsWith("done:")));
-
-  st.agentMode = "on_failure";
-  calls.length = 0;
-  reply = () => ({ status: 202, body: { request: "r-agent", status: "waiting_approval" } });
-  await ctx.wsSyncRun("proj");
-  assert.equal(st.waiting.body.agent_mode, "on_failure");
-  reply = (url) => url.endsWith("/r-agent")
-    ? { status: 200, body: { request: { status: "approved" } } }
-    : url.endsWith("/sync") ? { status: 202, body: delegated }
-      : { status: 200, body: st.doc };
-  await tick();
-  assert.equal(posts()[1].body.agent_mode, "on_failure");
-  assert.equal(posts()[1].body.agent_parent, "parent");
-  assert.equal(posts()[1].body.request, "r-agent");
-  assert.equal(st.result.doc.status, "delegated");
+  /* claunch-w1aml: "Run commands, agent on failure" was removed; the picker
+     offers the two remaining modes and every agent request says "agent". */
+  assert.deepEqual(vm.runInContext("Object.keys(WS_SYNC_MODE_NOTE).sort().join()", ctx), "agent,commands");
 
   calls.length = 0;
   reply = () => ({ status: 202, body: delegated });
   await ctx.wsSyncBranch("proj", "push");
-  assert.equal(posts()[0].body.agent_mode, "on_failure");
+  assert.equal(posts()[0].body.agent_mode, "agent");
+  assert.equal(posts()[0].body.agent_parent, "parent");
   st.doc.agent = delegated.agent;
   nodes = walk(ctx.wsSyncPanel(W));
-  assert.ok(nodes.find((n) => n.text === "Rebase & push").disabled);
+  assert.ok(nodes.find((n) => n.text === "Delegate sync").disabled);
   calls.length = 0;
   await ctx.wsSyncRun("proj");
   assert.equal(posts().length, 0, "active agent owns this sync");
@@ -533,7 +521,7 @@ async function tick() {
   await ctx.wsSyncRun("proj");
   assert.equal(posts().length, 0, "an exited parent is not a valid choice");
 
-  st.agentMode = "on_failure";
+  st.agentMode = "agent";
   const prompt = "Use git rebase --rebase-merges\n<do not interpret this as HTML>";
   reply = () => ({ status: 200, body: { prompt } });
   calls.length = 0;

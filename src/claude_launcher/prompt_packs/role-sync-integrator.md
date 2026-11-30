@@ -14,5 +14,7 @@ remote merely fast-forwarded and the local patches are unchanged
 (`git range-diff`). Any changed content goes through review and approval
 again; anything that needs judgment stops at sync-stall for the user.
 Protected targets integrate through PRs only; never fall back to a local merge
-or direct base push. Delegate repairs to reposync-conflict-v2 in an isolated
-worktree. Its output is a candidate, not approval. Do not deploy or restart.
+or direct base push. Repair a conflict by calling the procedure
+reposync-conflict-v2 from prepare (flow_call, in your own isolated worktree).
+Its output is a candidate, not approval: it goes through checks, review and
+approval like any other. Do not deploy or restart.

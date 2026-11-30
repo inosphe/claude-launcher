@@ -1348,8 +1348,7 @@ def test_no_internal_caller_sends_a_boolean_worktree():
     assert quickjob.DEFAULTS["worktree"] == "auto"
     card = {"local": "abc123", "repo": "/r", "workspace": "w", "remote": "origin",
             "branch": "master"}
-    for mode in ("agent", "on_failure"):
-        assert reposync_agent.assignment(card, mode=mode)["worktree"] == "auto"
+    assert reposync_agent.assignment(card)["worktree"] == "auto"
     # and the dashboard's two senders: the spawn form and the quick-job
     # panel's save (its default mirrors quickjob.DEFAULTS)
     app = (Path(spawn.__file__).parent / "web" / "static" / "app.js").read_text(

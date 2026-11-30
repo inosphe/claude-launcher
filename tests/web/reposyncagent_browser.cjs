@@ -34,9 +34,8 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
           const body = route.request().postDataJSON();
           posts.push(body);
           return route.fulfill({ status: 202, json: { status: 'delegated', plan,
-            agent: { session: 'sync-child', status: 'busy', prompt: 'Use git rebase --rebase-merges.\n' +
-              (body.agent_mode === 'on_failure' ? 'Failure: conflict in example.txt' : 'Sync the repository') },
-            operation_error: body.agent_mode === 'on_failure' ? 'conflict: example.txt' : '' } });
+            agent: { session: 'sync-child', status: 'busy',
+              prompt: 'Use git rebase --rebase-merges.\nSync the repository' } } });
         }
         return route.fulfill({ json: url.pathname.endsWith('/status') ? doc : {} });
       }
@@ -56,6 +55,9 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
     }, doc);
     const mode = page.getByLabel('Sync execution mode');
     assert.equal(await mode.inputValue(), 'commands');
+    // claunch-w1aml: "Run commands, agent on failure" was removed
+    assert.deepEqual(await mode.locator('option').evaluateAll(os => os.map(o => o.value)),
+      ['commands', 'agent']);
     await mode.selectOption('agent');
     assert.equal(await page.getByRole('button', { name: 'Delegate sync', exact: true }).isDisabled(), true);
     await page.getByLabel('Sync agent parent session').selectOption('parent');
@@ -109,19 +111,14 @@ const root = path.resolve(__dirname, '../../src/claude_launcher/web/static');
     assert.equal(posts[0].agent_mode, 'agent');
     assert.equal(posts[0].agent_parent, 'parent');
     assert.equal(posts[0].local, plan.local);
-    await mode.selectOption('on_failure');
-    await page.getByRole('button', { name: 'Rebase & push', exact: true }).click();
-    await page.getByText('conflict: example.txt', { exact: true }).waitFor();
-    assert.equal(posts[1].agent_mode, 'on_failure');
-    assert.equal(posts[1].agent_parent, 'parent');
     assert.equal(await page.locator('.ws-sync-result').innerText().then(t => t.includes('done:')), false);
     await page.locator('.ws-sync-result summary').click();
-    assert.match(await page.locator('.ws-sync-result pre').innerText(), /--rebase-merges[\s\S]*Failure: conflict in example.txt/);
+    assert.match(await page.locator('.ws-sync-result pre').innerText(), /--rebase-merges[\s\S]*Sync the repository/);
     assert.deepEqual(errors, []);
     if (process.env.CLAUNCH_SCRATCH) {
       await page.setViewportSize({ width: 1440, height: 1100 });
       await page.screenshot({ path: path.join(process.env.CLAUNCH_SCRATCH, 'reposync-agent.png') });
     }
-    console.log('reposyncagent_browser: ok (A/B requests, pending result, 5 widths)');
+    console.log('reposyncagent_browser: ok (agent request, pending result, 5 widths)');
   } finally { await browser.close(); }
 })().catch(e => { console.error(e); process.exit(1); });

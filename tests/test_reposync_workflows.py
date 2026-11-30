@@ -1,4 +1,6 @@
-"""A/B onboarding starts distinct executable v2 charts, not prose-only tasks."""
+"""The Sync panel's agent mode starts the executable v2 chart
+reposync-merge-push-v2, not a prose-only task; conflict repair is the
+procedure reposync-conflict-v2 that chart's prepare calls (claunch-w1aml)."""
 import asyncio
 import json
 from pathlib import Path
@@ -12,9 +14,8 @@ from claude_launcher import reposync_verify
 from test_reposync_workspaces import world, _git, _commit
 
 
-@pytest.mark.parametrize("mode,name", [("agent", "reposync-merge-push-v2"),
-                                      ("on_failure", "reposync-conflict-v2")])
-def test_onboarding_starts_selected_workflow(home, tmp_path, mode, name):
+def test_onboarding_starts_the_sync_workflow(home, tmp_path):
+    name = "reposync-merge-push-v2"
     project = tmp_path / "project"
     definitions = project / ".claunch" / "workflows" / "v2"
     definitions.mkdir(parents=True)
@@ -22,7 +23,8 @@ def test_onboarding_starts_selected_workflow(home, tmp_path, mode, name):
     (definitions / source.name).write_text(source.read_text("utf-8"), "utf-8")
     card = {"repo": str(project), "workspace": "proj", "remote": "origin", "branch": "master",
             "local": "a" * 40, "upstream": "b" * 40, "action": "rebase"}
-    assignment = reposync_agent.assignment(card, mode=mode, error="conflict in x" if mode == "on_failure" else "")
+    assignment = reposync_agent.assignment(card)
+    assert assignment["role"] == "sync-integrator"
     # Standalone onboarding exercises workflow startup; mesh role admission is
     # covered by the mesh role catalog and API tests.
     assignment.pop("role")
@@ -34,12 +36,13 @@ def test_onboarding_starts_selected_workflow(home, tmp_path, mode, name):
     status = runtime.status(cwd=str(project), scope="sync1", tick=False)
     assert status["tasks"][0]["label"] == "inspect"
     assert json.loads(status["inputs"]["assignment"]) == card
+    assert "execution_error" not in status["inputs"]
     chart = RunStore(str(project), "sync1").load_chart()
-    if mode == "on_failure":
-        assert not any("git.push" in n.props.get("effects", []) for n in chart.nodes.values())
-    else:
-        assert not chart.node("execute").props.get("ask")
-        assert chart.node("approval-wait").props["ask"]["otherwise"] == "human"
+    assert not chart.node("execute").props.get("ask")
+    assert chart.node("approval-wait").props["ask"]["otherwise"] == "human"
+    # the repair is a procedure of this run, not a spawned worker session
+    assert chart.node("prepare").props["calls"] == ["reposync-conflict-v2"]
+    assert "session.spawn" not in chart.node("prepare").props.get("effects", [])
 
 
 def test_candidate_verifier_detects_original_branch_changes(world, tmp_path):
@@ -128,29 +131,79 @@ def test_snapshot_mismatch_replans_from_inspect(tmp_path, monkeypatch):
     assert st["status"] == "running"
 
 
+def test_conflict_repair_is_a_procedure_not_a_workflow(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    """reposync-conflict-v2 is called, never started: the Sync panel and the
+    old prepare text used to start it as its own worker run (claunch-w1aml)."""
+    import yaml
+    source = Path(__file__).parents[1] / "src/claude_launcher/workflows/v2/reposync-conflict-v2.yaml"
+    assert yaml.safe_load(source.read_text("utf-8"))["kind"] == "procedure"
+    assert reposync_agent.WORKFLOW == "reposync-merge-push-v2"
+    from claude_launcher.cflow2 import layers
+    from claude_launcher.cflow2.runtime import FlowError
+    with pytest.raises(FlowError, match="is a procedure; only a workflow can be started"):
+        runtime.start(layers.load("reposync-conflict-v2"), caps={},
+                      inputs={"assignment": "{}"}, cwd=str(tmp_path), scope="old-start")
+
+
 @pytest.mark.parametrize("given,shown", [(None, "rebase"), ("merge", "merge")])
-def test_conflict_repair_follows_the_integration_input(tmp_path, monkeypatch, given, shown):
-    """The repair prompt renders the ``integration`` input (default rebase).
+def test_conflict_repair_follows_the_integration_param(tmp_path, monkeypatch, given, shown):
+    """prepare calls the repair procedure; its repair prompt renders the
+    ``integration`` param (default rebase) and the candidate comes back to
+    prepare as the call's value.
 
     The expected line is the definition's own template line with the
     placeholder filled, so a rewording of the prompt does not move it."""
     import yaml
     from claude_launcher.cflow2 import layers
-    placeholder = "${data.inputs.integration}"
+    placeholder = "${params.integration}"
     source = Path(__file__).parents[1] / "src/claude_launcher/workflows/v2/reposync-conflict-v2.yaml"
     template = yaml.safe_load(source.read_text("utf-8"))["nodes"]["repair"]["prompt"]
     [line] = [ln for ln in template.splitlines() if placeholder in ln]
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    monkeypatch.setattr(runtime, "_launch", lambda fn, *args: fn(*args))
     kw = {"cwd": str(tmp_path), "scope": "conflict-test"}
-    inputs = {"assignment": "{}"}
-    if given:
-        inputs["integration"] = given
-    st = runtime.start(layers.load("reposync-conflict-v2"), caps={}, inputs=inputs, **kw)
+    st = runtime.start(layers.load("reposync-merge-push-v2"), caps={},
+                       inputs={"assignment": "{}"}, **kw)
     st = runtime.report(st["tasks"][0]["instance"], "ok", {}, **kw)
-    repair = st["tasks"][0]
+    assert st["tasks"][0]["label"] == "prepare"
+    assert st["tasks"][0]["calls"] == ["reposync-conflict-v2"]
+    args = {"assignment": "{}", "execution_error": "conflict in x"}
+    if given:
+        args["integration"] = given
+    out = runtime.call("reposync-conflict-v2", "prepare", args, **kw)
+    sub = {**kw, "scope": out["called"]["scope"]}
+    callee = runtime.status(**sub)
+    assert callee["tasks"][0]["label"] == "diagnose"
+    assert "conflict in x" in callee["tasks"][0]["prompt"]
+    callee = runtime.report(callee["tasks"][0]["instance"], "ok", {}, **sub)
+    repair = callee["tasks"][0]
     assert repair["label"] == "repair"
     assert placeholder not in repair["prompt"]
     assert line.replace(placeholder, shown).strip() in repair["prompt"]
+    value = {"candidate": "c" * 40, "tree": "t" * 40, "integration": shown, "evidence": "e"}
+    callee = runtime.report(repair["instance"], "ok", value, **sub)
+    assert callee["status"] == "done"
+    [back] = runtime.status(**kw)["tasks"]
+    assert back["label"] == "prepare"
+    assert back["call_result"]["outcome"] == "ok" and back["call_result"]["value"] == value
+
+
+def test_conflict_repair_blocked_returns_its_reason(tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import layers
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    monkeypatch.setattr(runtime, "_launch", lambda fn, *args: fn(*args))
+    kw = {"cwd": str(tmp_path), "scope": "blocked-test"}
+    st = runtime.start(layers.load("reposync-merge-push-v2"), caps={},
+                       inputs={"assignment": "{}"}, **kw)
+    runtime.report(st["tasks"][0]["instance"], "ok", {}, **kw)
+    out = runtime.call("reposync-conflict-v2", "prepare", {"assignment": "{}"}, **kw)
+    sub = {**kw, "scope": out["called"]["scope"]}
+    callee = runtime.status(**sub)
+    runtime.report(callee["tasks"][0]["instance"], "blocked", {"reason": "auth"}, **sub)
+    [back] = runtime.status(**kw)["tasks"]
+    assert back["call_result"]["outcome"] == "blocked"
+    assert back["call_result"]["value"] == {"reason": "auth"}
 
 
 # ── approval window, autonomous retry and sync-stall (claunch-dqgpt) ──

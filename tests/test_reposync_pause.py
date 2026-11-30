@@ -75,8 +75,8 @@ def test_waiting_approval_still_pauses():
 
 
 def test_another_workflow_does_not_pause():
-    # the on_failure recovery worker never pushes; its parent holds the pause
-    assert compute(run_state("prepare", workflow="reposync-conflict-v2")) is None
+    # only reposync-merge-push-v2 holds the pause
+    assert compute(run_state("prepare", workflow="improv-worker-v2")) is None
 
 
 def test_nested_instance_ids_are_read_by_their_last_segment():
@@ -290,7 +290,3 @@ def test_the_sync_agent_is_told_the_pause_and_its_notice_format():
     assert "SYNC PAUSE END <repo> reason=<receipt|failed|aborted>" in text
     assert "replan when prepare begins" in text
     assert "deadline plus 10 minutes" in text
-
-
-def test_the_recovery_worker_is_not_told_to_pause():
-    assert "SYNC PAUSE" not in reposync_agent.task(CARD, mode="on_failure")
