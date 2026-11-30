@@ -200,6 +200,18 @@ CACHE_TTL = 2.0
 #: (:meth:`Board.invalidate`), so a drag is never answered from before itself.
 STALE_TTL = 30.0
 
+#: Above this many characters of ``br`` output the JSON is parsed on a worker
+#: thread instead of the event loop (claunch-igq4t). One board listing is
+#: ~10 MB and parsing it was 0.4-1.1 s of the loop behind every poll; a single
+#: issue or a write's acknowledgement is far under this and keeps the inline
+#: parse, where a thread hop would cost more than the parse.
+PARSE_OFF_LOOP_BYTES = 1 << 20
+
+#: ``_parse_first_json``'s "this text carries no JSON" answer, kept apart from
+#: a parsed ``None`` (``br`` prints nothing on some writes; a JSON ``null`` is
+#: still an answer).
+_NO_JSON = object()
+
 #: How long one ``br`` command may run before the daemon stops waiting on it.
 #: :meth:`Board.br` holds the board's lock while ``br`` runs, so a ``br`` that
 #: never ends held every later read of that board: a ``br show`` left in a
@@ -682,6 +694,45 @@ class MatchIndex:
             if raw is not None:
                 add(raw, "task")
         return [(rid, via_by_id[rid]) for rid in order]
+
+
+def _parse_first_json(text: str):
+    """``text`` parsed as JSON, or the first JSON value inside it, or
+    :data:`_NO_JSON`.
+
+    The second try is for ``br``'s writes, which print a human line before the
+    JSON. Pure and thread-safe, so :meth:`Board._br_admitted` can run it off
+    the loop for a listing-sized answer.
+    """
+    try:
+        return json.loads(text)
+    except ValueError:
+        start = min(
+            (p for p in (text.find("{"), text.find("[")) if p >= 0),
+            default=-1,
+        )
+        if start < 0:
+            return _NO_JSON
+        try:
+            return json.loads(text[start:])
+        except ValueError:
+            return _NO_JSON
+
+
+def _page_rows_with_sessions(rows: Sequence[dict], specs: Sequence[tuple],
+                            index: MatchIndex) -> List[dict]:
+    """One board's rows, projected for the page and tagged with their sessions.
+
+    Runs on a worker thread (:meth:`Board.fleet_view`): the projection copies
+    a listing of thousands of rows and :func:`_owned_of` walks the match index
+    per session, and both used to hold the event loop while the fleet page
+    waited (claunch-igq4t). Pure -- ``specs`` and ``rows`` are plain values.
+    """
+    owners = _owned_of(specs, index)
+    return [
+        {**preview_row(raw), "sessions": owners.get(raw.get("id"), [])}
+        for raw in rows
+    ]
 
 
 def _owned_of(specs: Sequence[tuple], index: MatchIndex) -> Dict[str, List[dict]]:
@@ -3662,6 +3713,16 @@ class Board:
         text = out.strip()
         if not text:
             return None
+        # A board listing is ~10 MB of JSON and parsing it is pure CPU on the
+        # thread that pumps every terminal (claunch-igq4t: measured 0.4-1.1 s
+        # a poll over five boards). Small answers -- a single issue, a write's
+        # acknowledgement -- stay on the loop: a thread hop costs more than
+        # their parse.
+        if len(text) >= PARSE_OFF_LOOP_BYTES:
+            parsed = await asyncio.to_thread(_parse_first_json, text)
+            if parsed is not _NO_JSON:
+                return parsed
+            return None
         try:
             return json.loads(text)
         except ValueError:
@@ -5074,7 +5135,8 @@ class Board:
         # are asked together; the answers are memoised, so this is a one-time
         # cost per directory either way and every later poll skips it.
         by_root, order = await self._group_by_root(sessions, extra_roots)
-        for root in order:
+
+        async def one(root: Path) -> dict:
             entry: dict = {
                 **self.board_head(root),
                 "issues": [], "deps": [], "sessions": [], "error": None,
@@ -5095,21 +5157,17 @@ class Board:
                 reason = self.unavailable_reason(root)
                 if reason:
                     entry["reason"] = reason
-                result["boards"].append(entry)
-                continue
+                return entry
             # The session↔issue match, indexed once for this board and run
-            # off the loop. The session statuses are read here, on the loop,
-            # so the worker sees plain values: it never touches a session.
+            # off the loop together with the per-issue projection. The session
+            # statuses are read here, on the loop, so the worker sees plain
+            # values: it never touches a session.
             specs = [
                 (s.sdef.name, s.sdef.issue, s.sdef.task, s.status())
                 for s in members
             ]
-            index = MatchIndex(rows)
-            owners = await asyncio.to_thread(_owned_of, specs, index)
-            for raw in rows:
-                entry["issues"].append(
-                    {**preview_row(raw), "sessions": owners.get(raw.get("id"), [])}
-                )
+            entry["issues"] = await asyncio.to_thread(
+                _page_rows_with_sessions, rows, specs, MatchIndex(rows))
             # The edges the page nests the board by. Read after the issues and
             # from them, so a board that could not be listed never reaches here
             # -- there is nothing to hang a hierarchy on.
@@ -5118,7 +5176,15 @@ class Board:
             except cli_beads.BeadsError as exc:
                 log.debug("beads: no edge read for %s: %s", root, exc)
                 entry["deps"] = []
-            result["boards"].append(entry)
+            return entry
+
+        # The boards are independent of each other and each one costs a
+        # listing -- seconds. Awaited one at a time the page paid
+        # their SUM: five boards on this fleet measured 37.9 s cold
+        # (2026-11-30, claunch-igq4t), which is what the Beads tab showed as a
+        # blank screen. Asked together the page costs the slowest board, and
+        # the order here is ``order``'s, so the answer's shape does not move.
+        result["boards"] = list(await asyncio.gather(*(one(r) for r in order)))
         return result
 
     async def boards_view(

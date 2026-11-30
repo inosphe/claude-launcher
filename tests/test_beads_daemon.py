@@ -1304,6 +1304,89 @@ def test_the_fleet_view_composes_off_the_event_loop(repo, monkeypatch):
     assert seen["thread"] != main
 
 
+def test_the_fleet_view_reads_its_boards_together(tmp_path, monkeypatch):
+    """The boards are asked at the same time, so the page pays the slowest
+    board instead of their sum.
+
+    Awaited one at a time, five boards measured 37.9 s cold on the live daemon
+    (2026-11-30, claunch-igq4t) and the Beads tab stayed blank. The check is
+    overlap, not wall clock: a sequential loop never has two reads in flight,
+    however slow or fast the machine is. The board reads themselves are stood
+    in for, so this measures the fleet view's scheduling alone.
+    """
+    roots = []
+    for n in range(3):
+        d = tmp_path / f"board{n}"
+        d.mkdir()
+        roots.append(d)
+    inflight = {"now": 0, "most": 0}
+
+    async def no_br(argv, cwd):
+        raise AssertionError("this test stubs the board reads")
+
+    board = beads_mod.Board(
+        no_br, root_for=lambda cwd: Path(cwd) if cwd else None)
+    monkeypatch.setattr(board, "available", lambda: True)
+    monkeypatch.setattr(board, "has_board", lambda root, doc: True)
+
+    async def slow_issues(root):
+        inflight["now"] += 1
+        inflight["most"] = max(inflight["most"], inflight["now"])
+        try:
+            await asyncio.sleep(0.05)
+            return []
+        finally:
+            inflight["now"] -= 1
+
+    async def no_edges(root, rows, **kw):
+        return []
+
+    monkeypatch.setattr(board, "issues", slow_issues)
+    monkeypatch.setattr(board, "edges", no_edges)
+
+    async def run():
+        return await board.fleet_view([], extra_roots=[str(r) for r in roots])
+
+    view = asyncio.run(run())
+    assert inflight["most"] >= 2
+    # The answer keeps ``order``'s order, so asking together does not move the
+    # boards the page draws.
+    assert [b["root"] for b in view["boards"]] == [str(r) for r in roots]
+
+
+def test_a_listing_sized_answer_is_parsed_off_the_event_loop(repo, monkeypatch):
+    """A board listing is ~10 MB of JSON; parsing it on the loop was 0.4-1.1 s
+    behind every poll (claunch-igq4t). A small answer keeps the inline parse,
+    where the thread hop would cost more than the parse itself."""
+    big = json.dumps({"issues": [
+        {"id": "a", "title": "x" * (beads_mod.PARSE_OFF_LOOP_BYTES + 16)}]})
+    threads = {}
+
+    async def br(argv, cwd):
+        return 0, big, ""
+
+    async def small(argv, cwd):
+        return 0, '{"ok": true}', ""
+
+    original = beads_mod._parse_first_json
+
+    def spy(text):
+        threads.setdefault("ids", []).append(threading.get_ident())
+        return original(text)
+
+    monkeypatch.setattr(beads_mod, "_parse_first_json", spy)
+
+    async def run():
+        threads["main"] = threading.get_ident()
+        await beads_mod.Board(br, root_for=lambda cwd: repo).br(repo, ["list"])
+        await beads_mod.Board(small, root_for=lambda cwd: repo).br(repo, ["list"])
+
+    asyncio.run(run())
+    assert threads["ids"][0] != threads["main"]
+    # The small answer never reaches the helper: it is parsed inline.
+    assert len(threads["ids"]) == 1
+
+
 def test_listings_are_cached_briefly_and_writes_invalidate(repo):
     br = FakeBr()
     now = [100.0]
