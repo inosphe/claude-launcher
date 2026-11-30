@@ -3389,6 +3389,36 @@ improv-worker-v2는 회차의 작업 본체를 동적 호출로 부른다. 호�
   켜고 끈다. 옛 입력 `bookkeeping_fork`와 후보 전용 procedure `improv-category-plan-v2`는
   없어졌다(사용자 결정 d-default).
 
+#### 2.12.6 improv-worker-v2의 회차 보고서 (claunch-1uvx5.6)
+
+회차 보고서 HTML은 forkable procedure `improv-round-report-v2`가 쓴다. 노드가 부르는
+`flow_call`이 아니라 엔진의 `invoke`(2.17)다. 쓰는 규격은 `round-report` 스킬
+(`report_spec.SKILL_MD`)이 정본이다.
+
+| 자리 | 시점 | 방식 | phase |
+|---|---|---|---|
+| land의 `round-report-early` | 착지 요청(integration-request)과 landing-nudge 직후 | 비동기(`async: round_report_job`). 드라이버는 착지 감시로 가고, confirm-landed 뒤 `round-report-early-wait`(await, 1800 s)가 받는다 | landing-wait |
+| worker-round의 `round-report` | 마감(wrapup, bookkeeping) 뒤, `round_report.path`가 빈 회차만 | 동기 | after-wrapup |
+| worker-round의 `round-report-stamp` | 그 뒤 | wait 프로브 `claunch report stamp --from-run` | — |
+
+- 두 invoke 모두 fork가 서면 드라이버의 quick-fork가 드라이버의 대화를 가진 채로 쓴다.
+  fork를 세울 수 없으면 드라이버가 inline으로 쓴다. 비동기 쪽은 그때 착지 감시 앞에서
+  먼저 쓴다.
+- 경로가 빈 회차: 착지 요청 없이 끝난 회차(차단, 보류, PR 제출, 결과 대기, 조사·설계
+  회차)와, 비동기 호출이 블록을 떠나며 취소된 회차(rebase·remeasure·decline, 옛 형식의
+  landed 선택), await 시간 초과, callee 실패(`fail: value`로 `{ok: false}`)다.
+- worker-round 첫머리의 `round-report-reset`·`round-start-mark`(procedure
+  `round-report-mark`)가 `round_report.path`를 비우고 회차 시작 시각 `round_start.since`를
+  남긴다. 두 invoke는 이 시각을 `report path --since`로 넘긴다.
+- 페이지는 착지 상태 줄을 `data-claunch-landing` 요소로 비워 둔다. `report stamp
+  --from-run`은 프로브 환경의 `CFLOW_DATA_ROUND_REPORT.path`(페이지)와
+  `CFLOW_DATA_ROUND_CLOSE.landing`(wrapup 보고의 landing 한 문장, worker-round가
+  `{seq: [wrapup], bind: round_close}`로 남긴다)을 읽어 그 요소의 글자만 바꾼다.
+  요소가 없으면 `<body>` 바로 뒤에 한 줄을 넣는다. 종료 코드 0 = 찍음, 3 = 찍을 것이
+  없음, 2 = 오류이고, 0이 아니면 판정 불가 한 번으로 끝나 회차는 그대로 간다.
+- 예전 노드 `round-report`는 session 실행기로 대화 없는 자식을 세웠다(routing slot
+  `report`, `session_workflow: oneshot-job-v2`). 그 노드와 slot은 없어졌다.
+
 ### 2.13 사용자 조율 워크플로우 (`improv-coordinator-v2`)
 
 `improv-coordinator-v2`는 사용자와의 지속적인 요구사항 조율, 영역별 워커 배정,
@@ -5427,8 +5457,12 @@ profile을 설정 페이지에서 정하고 런 시작 입력으로 덮을 수 �
 |---|---|---|---|
 | `improv-worker-v2/delegate` | `route-delegate` → `delegate-work` 위임 fork | `delegate_route` | `ds4@small` |
 | `improv-worker-v2/reviewer` | `reviewer-ensure`의 자식 리뷰어 | `reviewer_route` | 워커의 profile `@large` |
-| `improv-worker-v2/report` | `round-report`의 session 자식(태스크 키 `routing_slot: report`) | 없음 | 워커의 profile `@medium` |
 | `improv-leader-v2/sweep-watch` | 지연 스윕의 작업 감시 세션(`daemon/delayed_sweep.watch_route`) | 없음 | 리더의 profile |
+
+`improv-worker-v2/report`(회차 보고서의 session 자식, claunch-h6qjq)는 claunch-1uvx5.6에서
+없어졌다. 회차 보고서는 forkable procedure `improv-round-report-v2`를 엔진이 `invoke`로
+부르고, 드라이버의 quick-fork가 드라이버의 대화와 모델로 쓴다(2.17). 그 slot에 남은
+설정 값은 읽히지 않는다.
 
 선언(`cflow2/frontend._routing_slots`):
 

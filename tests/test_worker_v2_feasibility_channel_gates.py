@@ -93,9 +93,12 @@ def test_landing_channel_stands_right_before_the_request():
     inner = [s.get("id") if isinstance(s, dict) else s for s in cycle]
     # claunch-az237.20: the request nudge is a step of its own and the wait that
     # follows has no cap; the confirmation after it is the machine's check
-    assert inner[:3] == ["integration-validation-loop", "landing-nudge",
-                         "landing-watch-loop"]
-    tail = cycle[3:]
+    # claunch-1uvx5.6: the round report starts right after the nudge and runs
+    # while the round waits; its await stands before the landed return
+    assert inner[:4] == ["integration-validation-loop", "landing-nudge",
+                         "round-report-early", "landing-watch-loop"]
+    assert inner[-2] == "round-report-early-wait"
+    tail = cycle[4:]
     assert [s.get("call") for s in tail
             if isinstance(s, dict) and s.get("call")] == [
         "confirm-landed", "landing-status"]

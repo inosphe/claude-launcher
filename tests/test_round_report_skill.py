@@ -36,9 +36,11 @@ def test_the_skill_canonically_holds_what_the_yaml_names():
     body = report_spec.SKILL_MD
     assert "round-report" in body.split("\n", 1)[0] or "name: round-report" in body
     for load_bearing in [
-        "한 것과 나온 것",
+        "원래 문제",
+        "완료 기준 표",
+        "독자가 할 일",
+        "data-claunch-landing",
         "산출물 자체",
-        "두괄식",
         "claunch report path",
         "claunch report ls",
     ]:
@@ -73,7 +75,7 @@ def test_the_skill_limits_the_product_to_what_is_already_recorded():
     assert "이미 기록된 출력" in body
     assert "다시 만들지 말고 커밋이나 기록에서 잘라 싣는다" in body
     # the code-only allowance stays: the section is not mandatory
-    assert "this section may be empty" in body
+    assert "코드뿐인 회차는 이 절을 쓰지 않는다" in body
 
 
 def test_the_skill_keeps_verification_out_of_the_report():
@@ -82,3 +84,47 @@ def test_the_skill_keeps_verification_out_of_the_report():
     assert "테스트·스윕을 다시 돌리지 않고" in body
     assert "원인을 조사하지 않는다" in body
     assert "기록에 없으면 없다고 적는다" in body
+
+
+# -- claunch-1uvx5.6: the reader, the verdict, the budget, the rules ---------
+
+
+def _flat() -> str:
+    return " ".join(report_spec.SKILL_MD.split())
+
+
+def test_the_skill_names_its_reader_and_puts_the_verdict_on_top():
+    body = _flat()
+    assert "이 일을 지시한 사람이다" in body and "2분" in body
+    # the verdict block comes before everything else the page carries
+    top = body.index("## 맨 위: 판정")
+    assert top < body.index("## 분량과 구성") < body.index("## 쓸 자리")
+    for verdict in ("달성 / 미달 / 미확인", "해결됨 / 일부 해결 / 미해결 / 미확인", "「없음」"):
+        assert verdict in body, verdict
+    # the work list that used to open every page is gone
+    assert "한 것과 나온 것" not in body
+
+
+def test_the_skill_sets_a_length_budget_and_omits_empty_sections():
+    body = _flat()
+    assert "한 화면" in body and "<details>" in body
+    assert "쓸 내용이 없는 절은 만들지 않는다" in body
+
+
+def test_the_skill_carries_the_repository_writing_rules():
+    body = _flat()
+    for rule in ("표준 용어", "비유를 쓰지 않는다", "중립 명사", "대조 구문",
+                 "「원인 미상」이라고만 쓰고", "구어체", "의인화하지 않는다"):
+        assert rule in body, rule
+
+
+def test_the_skill_shows_bad_and_rewritten_sentences_and_a_check():
+    body = report_spec.SKILL_MD
+    assert body.count("- 나쁨:") >= 3 and body.count("고침:") == body.count("- 나쁨:")
+    assert "## 제출 전 점검" in body and "맨 위 다섯 줄" in body
+
+
+def test_the_skill_is_shorter_than_before_the_rewrite():
+    # 4,963 characters before claunch-1uvx5.6; a long prompt was part of the
+    # problem the rewrite answered
+    assert len(report_spec.SKILL_MD) < 4963

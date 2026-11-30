@@ -64,11 +64,9 @@ routing_slots:
     input: reviewer_route
     model: true
     default: {model: large}
-  report:
-    label: 회차 보고서 작성 자식
-    help: round-report가 executor session으로 세우는 보고서 작성 자식. 기본값은 이 세션의 profile에 `medium`(sonnet) 등급 모델을 얹는다 — 비우면 드라이버의 모델을 상속하던 자리다(claunch-h6qjq)
-    model: true
-    default: {model: medium}
+  # report(회차 보고서 작성 자식, claunch-h6qjq)는 없앴다(claunch-1uvx5.6): 보고서는
+  # 이제 드라이버의 quick-fork가 쓰고, fork는 드라이버의 대화와 모델을 그대로
+  # 이어받으므로 profile·모델을 고를 자리가 없다.
 
 # ── v1 스텝 → v2 노드 대응표 ─────────────────────────────────────────────
 # v1 improv-worker.yaml의 41 스텝이 각각 어느 v2 노드(작업 이름, 또는 조합자
@@ -135,7 +133,9 @@ routing_slots:
 #                            rework-budget, rework-gate   (landing-decline 절차가 부른다)
 #   landing-declined-hold -> landing-declined-hold
 #   landed                -> landed-wait(wait), landed   (confirm-landed)
-#   wrapup                -> wrapup, round-report(위임)
+#   wrapup                -> wrapup, round-report(invoke improv-round-report-v2;
+#                            착지 요청 직후 비동기 round-report-early, 착지
+#                            상태 줄은 round-report-stamp. claunch-1uvx5.6)
 #   queue-recheck         -> queue-recheck          (choose, 프로시저)
 #   stack-round           -> stack-round            (choose)
 #   settle-check          -> settle-check           (choose, retry settle-poll)
@@ -1062,7 +1062,9 @@ rules:
 # 「카테고리에 두 번 접근」이 같은 배치를 두 번 확정하는 일이 되지 않는다.
 # 지식 기록·용어집은 사용자 확정 그대로다(claunch-ar8jn이 그 둘에는 남는다).
   # 조사 회차의 마감(claunch-5h24e, plan 결정 d-inv-close). round_kind가 회차마다
-  # 바뀌므로 조건부 규칙이다 — 작업 회차의 wrapup·round-report에는 붙지 않는다.
+  # 바뀌므로 조건부 규칙이다 — 작업 회차의 wrapup에는 붙지 않는다. 회차 보고서는
+  # improv-round-report-v2(invoke)가 쓰고 이 규칙이 닿지 않으므로, 그 절차가
+  # 회차 성격(kind)을 param으로 받아 같은 구분을 한다(claunch-1uvx5.6).
   investigation-round:
     when: "$data.round_kind.kind == 'investigation'"
     text: |
@@ -1085,7 +1087,7 @@ rules:
       사용자 요청(claunch-5h24e A): 조사로 끝나는 회차를 명시적인 상태로 둔다.
       닫는 방식은 plan 결정 d-inv-close의 「ANSWER 코멘트 후 닫음」이다 — 공통
       규칙의 「닫을 자격은 머지 해시」에 조사 회차의 예외를 하나 더한다.
-    deliver: [wrapup, round-report]
+    deliver: [wrapup]
 
   design-round:
     when: "$data.round_kind.kind == 'design'"
@@ -1105,7 +1107,7 @@ rules:
       · 회차 보고서: 요구사항·제약, 구조·인터페이스, 대안과 선택 근거,
         검증 계획, 미결정, 후속 구현 이슈를 싣는다. 커밋 0건이 정상이다.
     why: 설계 회차의 완료 근거는 설계 기록이며 구현 착지와 구분해 관리한다(claunch-k8rbu).
-    deliver: [wrapup, round-report]
+    deliver: [wrapup]
 
   # 회차 이슈 close가 열린 자식에 막히는 경우(claunch-ary2g.4, plan 결정
   # d-approach (b)). 작업·조사·설계 회차의 마감 자리 셋이 이 규칙을 함께 쓴다.
@@ -5770,10 +5772,11 @@ nodes:
       이 스텝이 내는 것은 셋: **깨끗한 트리**, **이 세션이 만든 테스트
       부산물의 정리**, **넘길 것마다 handoff 이슈**.
       인수인계는 이슈로만 남긴다. 메시에만 적은 것은 다음 회차에 없다.
-      **회차 보고서 HTML은 이 스텝에서 쓰지 않는다.** 다음 노드 round-report가
-      이 스텝의 보고와 런 저널·이슈 코멘트로 쓴다(claunch-qs4l9). 보고서에 들어가야
-      하는데 기록에 없는 것(대화에만 있던 판단, 실패 경위)은 지금 이슈 코멘트
-      (`TRIED:`)나 보고의 summary·gaps로 옮긴다.
+      **회차 보고서 HTML은 이 스텝에서 쓰지 않는다.** 착지 요청을 낸 회차는 요청
+      직후 이 세션의 quick-fork가 이미 썼고, 요청 없이 끝난 회차는 이 스텝 뒤에
+      improv-round-report-v2가 쓴다(claunch-1uvx5.6). 어느 쪽이든 보고서의 착지
+      상태 줄은 이 스텝 보고의 `landing` 값이 그대로 찍힌다 — 아래 「최종 보고」의
+      landing 형식을 지킨다.
 
       ── 잔류물 ──
       - 잔류 테스트 서버·headless 브라우저 프로세스를 종료하고, 자식 node가 남지
@@ -5881,8 +5884,13 @@ nodes:
          남은 경로와 사유를 마감 기록에 남긴다.
 
       ── 최종 보고 ──
-      목표·이슈 id(배치면 전부)·커밋·테스트 수치·착지 상태(상위에 통합 요청됨 /
-      동결 — 브랜치 이름)·풀에 되돌린 일감 id를 요약한다. 정리 기록은 artifacts에
+      목표·이슈 id(배치면 전부)·커밋·테스트 수치·풀에 되돌린 일감 id를 요약한다.
+      `landing`은 사람이 읽는 한 문장이고 회차 보고서의 착지 상태 줄에 그대로
+      찍힌다(`claunch report stamp`): 착지했으면 「<대상 브랜치>에 머지됨
+      (<머지 해시 12자>)」, 아니면 무엇이 어디서 멈췄는지 — 「착지 요청이 거절되어
+      보류함(브랜치 <이름> @ <tip 12자>)」, 「착지 요청을 받을 세션이 없어 차단됨」,
+      「PR 제출, 사용자 머지 대기(<url>)」, 「결과 대기(<tip 12자>)」, 「조사 회차 —
+      착지 없음」처럼 쓴다. 정리 기록은 artifacts에
       (부산물이 없으면 빈 목록), 못 한 것·아는 구멍·떠오른 개선은 gaps에 항목당 한
       줄로 싣는다(없으면 빈 목록). master는 건드리지 않았어야 한다. 동결 브랜치가
       남았으면 상위에 fyi로 알린다.
@@ -5916,101 +5924,12 @@ nodes:
            gaps: "list?", artifacts: "list?"}
     effects: [fs.write, board.write, mesh.send, session.spawn]
 
-  round-report:
-    title: 회차 보고서 (HTML 한 장)
-    prompt: |
-      이 회차의 최종 보고: ${result.wrapup.value.summary}
-      이슈: ${result.wrapup.value.issues} / 착지 상태: ${result.wrapup.value.landing}
-      인수인계 이슈: ${result.wrapup.value.handoff}
-      못 한 것·아는 구멍: ${result.wrapup.value.gaps}
-      정리한 테스트 부산물: ${result.wrapup.value.artifacts}
-
-      ── 회차 보고서 (HTML 한 장 — 이 회차의 마지막 산출물이다) ──
-      저널은 스텝별 기록이고, 이슈 코멘트는 보드에 흩어져 있으며, 메시
-      fyi는 한 사람에게 한 번 간다. 사람이 그 셋을 모아 읽지는 않는다 —
-      그래서 회차마다 **읽을 수 있는 HTML 한 장**을 남긴다. 세션이 죽은
-      뒤에도 남는 유일한 산출물이다.
-
-      ── 재료: 쓰기 전에 이 회차의 기록을 읽는다 (claunch-qs4l9) ──
-      위 다섯 줄은 요약이다. 이 노드는 드라이버의 대화 없이 돌 수 있고
-      (자식 세션·서브에이전트), 대화가 있어도 compact를 지난 뒤라 앞부분이
-      남아 있지 않다. 아래 「무엇을 왜 그렇게 했는가」「빨갛다가 고친 것」「못 한
-      것」의 재료는 대화가 아니라 기록에 있다. 쓰기 전에 셋을 읽는다:
-      · 런 저널 — `claunch cflow2 journal`에서 `reported` 줄이 노드마다 낸
-        보고(value·text)다. work·review·targeted-test·rebase의 `tried`가
-        이 회차의 시도와 버린 접근이다. 출력이 길면 `reported`로 거른다.
-      · 이슈 코멘트 — `claunch beads show <이슈 id> --json`의 comments.
-        `TRIED:` 줄(시도가 일어난 그 자리의 기록)과 판정 마커
-        (`LANDING REQUEST`, `REVIEWED`, `SWEEP REQUESTED`, `merged` 등).
-        배치 회차면 실린 이슈마다 읽는다.
-      · 커밋 — `claunch commits`(아래 「증거」 절).
-      기록에 없으면 없다고 적는다 — 기억이나 추측으로 채우지 않고, 지금
-      다시 재서 채우지도 않는다. 기록끼리 어긋나면(저널의 수치와 코멘트의
-      수치가 다르다 등) 고르지 말고 두 값과 각 출처 경로를 보고서에 적는다.
-      영수증은 각각 한 번만 열어 조건 한 줄을 확인한다.
-
-      ── 이 노드가 하지 않는 일: 검증 (claunch-igkbo.2) ──
-      산출물과 검증은 다른 일이다. 검증은 이 회차의 앞 노드(targeted-test·
-      review·스윕)가 이미 했고, 이 노드는 그 기록된 값을 인용한다. 이 노드는
-      테스트·스윕·하네스를 다시 돌리지 않고 어긋난 값의 원인을 조사하지
-      않는다. 「산출물 자체」로 명령의 출력을 실을 때도 이미 기록된 출력만
-      싣는다 — 다시 만들지 말고 커밋이나 기록에서 잘라 싣는다. 실을 산출물이
-      없는 회차(코드뿐인 회차)는 그 절을 비워 둔다.
-
-      ── 자식 세션에서 돌 때: 런의 주인을 명시한다 (claunch-xjbrh) ──
-      이 노드의 첫 실행기는 session이다 — 데몬이 자식 세션을 띄워 이 브리프를
-      맡긴다. 그 자식의 `$CLAUNCH_SESSION`은 자기 이름이지만 이 회차의
-      런·커밋·보고서는 부모(런의 드라이버)의 것이다. 그래서 위아래 명령에
-      브리프가 알려 주는 런의 scope(부모 세션 이름)와 cwd(런 디렉터리)를
-      명시한다: 저널은 그 cwd에서 `claunch cflow2 journal -t <scope>`, 커밋은
-      `claunch commits --session <scope> --repo <cwd>`, 보고서 경로는
-      `claunch report path --session <scope> --issue <이슈 id> --since <회차 시작>`.
-      드라이버가 직접 쓰는 경우(subagent·inline)에는 scope가 자기 이름이라
-      기본값과 같다. 보고서를 자식 이름으로 쓰면 부모 세션의 Reports 블록에
-      뜨지 않는다.
-
-      ── 회차마다 새 파일: `--since <회차 시작>` (claunch-prvsz) ──
-      `report path`는 같은 세션·같은 이슈의 기존 파일을 다시 돌려준다. 같은
-      이슈를 두 회차에 걸쳐 다루면 `--since` 없이는 뒤 회차가 앞 회차의 보고서를
-      덮는다. 회차 시작 시각은 런 저널의 마지막 `round` 진입 줄의 첫 칸이다:
-      그 cwd에서
-      `claunch cflow2 journal -t <scope> | grep 'entered .*"node": "round",' | tail -1 | cut -d' ' -f1`.
-      그 값을 `--since`로 넘기면 이 회차 안의 재작성은 같은 파일을 덮고, 앞
-      회차의 파일은 남는다. 그 줄을 찾지 못하면 `--since` 없이 쓰고 보고서의
-      「증거」 절에 그 사실을 적는다.
-      그 자식은 자기 런으로 `oneshot-job-v2`(아래 `session_workflow`)를 받아
-      뜬다(claunch-pbh7k): 결과를 제출해 받아들여지면 그 런의 finish에서
-      done을 고르고, 데몬이 런의 done을 보고 자식 세션을 끝낸다 — 제출한
-      뒤에도 세션이 남아 슬롯을 쥐는 일이 없도록.
-
-      ── 담을 것과 읽는 법 ──
-      **보고서를 쓰기 전에 `round-report` 스킬을 열어라** — 쓸 자리
-      (`claunch report path --issue <이슈 id> --since <회차 시작>`), 담을 것, 읽는 법의 규격은
-      전부 그 스킬이 정본이다(src/claude_launcher/report_spec.py). 스킬을 못
-      열면 두 줄만은 지킨다: 두괄식으로 시작한다(한 것과 나온 것이 맨 위에
-      온다) / 이 회차가 만든 산출물 자체를 페이지에 싣는다. 세션이 죽은 뒤에도
-      남는 유일한 산출물이 이 페이지다. 위 「정리한 테스트 부산물」(지운 실행의
-      네 값, 지운 개수·용량, 남긴 것)은 스킬의 「증거」 절에 싣는다 — 지운
-      basetemp의 연표는 이제 이 페이지와 wrapup 보고에만 남는다.
-    done_when: |
-      같은 사실을 담은 HTML 회차 보고서가 `claunch report path`가 찍은 자리에
-      쓰여 있다(`claunch report ls`가 보여 준다).
-      그 보고서는 **「한 것과 나온 것」으로 시작하고**(무엇을 했는가 · 무엇이
-      생겼는가 · 지금 어떤 상태인가), 이 회차가 사람이나 에이전트가 읽게 될
-      산출물을 만들었으면 **그 산출물 자체가 페이지에 실려 있다** — 바꾼 파일
-      목록과 근거만으로는 이 조항을 만족하지 않는다. 산출물이 코드뿐인
-      회차는 그 절이 비어도 된다. 또한 페이지가 **결과물을 축으로 서술되어
-      있다** — 커밋 하나나 이슈 하나가 절 하나가 되는 구성은 이 조항을
-      만족하지 않는다. 해시와 이슈 id는 증거 절에 모인다.
-    executor: [session, subagent, inline]
-    # session 자식의 런(claunch-pbh7k). 런 없이 뜬 자식은 제출 뒤에도 남았다.
-    session_workflow: oneshot-job-v2
-    # session 자식의 profile·모델(claunch-h6qjq): 위 routing_slots.report. 기본값
-    # {model: medium}. slot이 해석되지 않으면 데몬이 다음 executor로 넘긴다.
-    routing_slot: report
-    returns:
-      ok: {path: str, bytes: int}
-    effects: ["fs.write:reports"]
+  # 회차 보고서(round-report)는 노드가 아니다(claunch-1uvx5.6): forkable procedure
+  # improv-round-report-v2를 엔진이 `invoke`로 부른다 — land의 request-cycle에서
+  # 착지 요청 직후 비동기로(round-report-early), 그 페이지가 없는 회차는 worker-round
+  # 끝에서 동기로(round-report). 착지 상태 줄은 worker-round의 round-report-stamp가
+  # 채운다. 예전 노드는 session 실행기로 대화 없는 자식을 세웠고(claunch-xjbrh,
+  # claunch-pbh7k, claunch-h6qjq), 자식은 기록만으로 썼다.
 
   # ── 세션 회고 (settle의 마지막, 종료 결정 직전) ─────────────────────
   retrospective:
@@ -9666,6 +9585,21 @@ procedures:
                   # 선택을 없애고 라우팅 결과(route)를 이 스텝의 보고에서 바로 읽는다
                   # — nudge/landing-nudge의 이름 중복도 그 선택지와 함께 사라졌다.
                   - landing-nudge
+                  # 회차 보고서를 착지를 기다리는 동안 쓴다(claunch-1uvx5.6, 사용자
+                  # 결정): 엔진이 improv-round-report-v2를 비동기로 부르고, fork가
+                  # 서면 이 노드는 바로 끝나 감시(landing-watch-loop)로 간다. 드라이버의
+                  # quick-fork가 대화를 가진 채로 쓰고, fork를 세울 수 없으면 드라이버가
+                  # 여기서 inline으로 먼저 쓴다. 결과는 아래 round-report-early-wait가
+                  # 받는다. 이 블록을 다른 길로 떠나면(rebase·remeasure·decline·옛 형식의
+                  # landed 선택) 열린 호출은 취소되고, 회차 끝의 round-report-write가
+                  # 경로가 빈 것을 보고 다시 쓴다.
+                  - id: round-report-early
+                    invoke:
+                      procedure: improv-round-report-v2
+                      with: {issue: "$data.claim.issue", since: "$data.round_start.since",
+                             kind: "$data.round_kind.kind", phase: landing-wait}
+                      async: round_report_job
+                      bind: round_report
                   # landing-watch-loop (claunch-az237.20): queued 이후 대기에는 상한이
                   # 없다. 창(600·600·1200 s …)이 닫히면 같은 wait를 다시 열 뿐이고
                   # (timeout → continue), 리더에게 재촉을 다시 보내지 않는다. 깨우는
@@ -9838,6 +9772,13 @@ procedures:
                   - call: landing-status
                     bind: landing
                     with: {landing: "$data.landing", status: merged}
+                  # 착지 요청 직후 시작한 보고서 작성을 받는다(claunch-1uvx5.6). 보통은
+                  # 착지 대기 동안 끝나 바로 지나간다. 30분 안에 끝나지 않으면 취소하고
+                  # 회차 끝의 round-report-write가 다시 쓴다.
+                  - id: round-report-early-wait
+                    await: {of: [round_report_job], seconds: 1800}
+                    on:
+                      timeout: []
                   - return: landed
                     value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
   landing-decline:
@@ -10019,6 +9960,19 @@ procedures:
     body:
       - return: ok
         value: {blocked: "$params.blocked"}
+
+  round-report-mark:
+    description: >-
+      회차 보고서의 회차 경계 값(claunch-1uvx5.6). worker-round의 첫머리가 두 번
+      부른다: `round_report`(이 회차가 쓴 페이지의 경로 — 아직 없으므로 빈 값)와
+      `round_start`(회차 시작 시각 — `report path --since`). 앞 회차의 경로가
+      남아 있으면 이 회차의 착지 상태가 앞 회차의 페이지에 찍힌다. 본문은 값을
+      돌려주는 return 하나다(round-blocked-mark와 같은 이유).
+    returns:
+      ok: {path: str, since: str}
+    body:
+      - return: ok
+        value: {path: {lit: ""}, since: {expr: "now()"}}
 
   # 회차 경계의 수집 한 번(claunch-uucld). 수집 뒤에도 lost가 남았으면(되돌리지
   # 못했다) 사람에게 묻는다 — lost는 상한 계산(running만 센다)에서 빠지므로,
@@ -10237,6 +10191,16 @@ procedures:
                 - else: []
               do:
                 - remove: {in: batch, key: "$carried.issue"}
+      # 회차 보고서의 회차 경계(claunch-1uvx5.6, batch-clear 뒤 — 위 두 표시와 같은 회차 첫머리): 이 회차의 페이지 경로를 비우고
+      # 회차 시작 시각을 남긴다. 끝의 round-report-write가 경로가 빈지로 「착지
+      # 요청 직후의 fork가 이미 썼는가」를 읽고, 두 invoke가 시작 시각을
+      # `--since`로 넘긴다.
+      - id: round-report-reset
+        call: round-report-mark
+        bind: round_report
+      - id: round-start-mark
+        call: round-report-mark
+        bind: round_start
       # 회차 성격의 기본값(claunch-5h24e.1): 두 갈래 모두 처음에 coding으로 되돌리고,
       # full 회차의 round-kind가 덮어쓴다. stack-only·landing 회차는 이 값으로
       # 작업 회차다.
@@ -10881,7 +10845,10 @@ procedures:
                       # 같이 배치 루프를 나와 wrapup·회차 보고를 지난다. 결과는 rounds의
                       # pending-collect가 회차 경계에서 걷는다.
                       tests-pending: {break: batch}
-      - wrapup
+      # wrapup의 보고를 data에 남긴다(claunch-1uvx5.6): 그 `landing` 한 문장이
+      # 회차 보고서의 착지 상태 줄로 찍힌다(round-report-stamp, 프로브 환경의
+      # CFLOW_DATA_ROUND_CLOSE).
+      - {seq: [wrapup], bind: round_close}
       # wrapup 뒤 카테고리 재확인(claunch-06fwj): 회차가 실제로 무엇이었는지가
       # 마감 기록까지 끝난 이 자리에서 가장 정확하다. 앞의 category-tag와 같은
       # procedure(improv-category-v2, phase=wrapup)를 부르고, 배치가 그대로면
@@ -10901,7 +10868,37 @@ procedures:
           - if: "$data.inputs.glossary_draft != false"
             then: [glossary-draft]
           - else: []
-      - round-report
+      # 회차 보고서(claunch-1uvx5.6). 착지 요청을 낸 회차는 요청 직후의 비동기
+      # 호출(land의 round-report-early)이 이미 썼다 — 그 경로가 round_report에
+      # 있다. 경로가 빈 회차(요청 없이 끝났다: 차단·보류·PR 제출·결과 대기·조사·
+      # 설계, 또는 앞 호출이 취소·실패했다)만 여기서 같은 절차를 동기로 부른다.
+      # fork를 세울 수 있으면 fork가, 없으면 드라이버가 inline으로 쓴다.
+      - id: round-report-write
+        cond:
+          - if: "empty($data.round_report.path)"
+            then:
+              - id: round-report
+                invoke:
+                  procedure: improv-round-report-v2
+                  with: {issue: "$data.claim.issue", since: "$data.round_start.since",
+                         kind: "$data.round_kind.kind", phase: after-wrapup}
+                  bind: round_report
+          - else: []
+      # 착지 상태 줄(claunch-1uvx5.6): 페이지의 `data-claunch-landing` 요소에 wrapup
+      # 보고의 landing 한 문장을 찍는다. 페이지의 나머지는 다시 쓰지 않는다. 기계가
+      # 하는 일이라 에이전트 턴이 없다. 0 = 찍었다, 3 = 찍을 것이 없다(페이지 없음),
+      # 2 = 오류 — 0이 아니면 판정 불가로 한 번에 끝나고 회차는 그대로 간다(저널
+      # probe_undecided에 사유가 남는다). 보고서 하나 때문에 회차를 세우지 않는다.
+      - id: round-report-stamp
+        wait:
+          probe: [claunch, report, stamp, --from-run]
+          poll: 15
+          seconds: 300
+          undecided_max: 1
+          describe: 회차 보고서의 착지 상태 줄을 채운다
+        on:
+          undecidable: []
+          timeout: []
       # 회차의 착지 결과를 부른 쪽(rounds)에 값으로 내보낸다(claunch-dglwq).
       # blocked는 브랜치가 아직 통합 대상에 실리지 않았다는 뜻이므로, rounds는
       # queue-recheck를 부르지 않고 차단이 풀리기를 기다린 뒤 회차를 다시 세운다.
@@ -11741,6 +11738,9 @@ spec:
     review-before-request: {to: integration-request, must_pass: [peer-review]}
     # 자기 착지도 동료 리뷰를 지나야 한다(claunch-yzwut).
     review-before-self-merge: {to: self-merge-apply, must_pass: [peer-review]}
-    wrapup-before-report: {to: round-report, must_pass: [wrapup]}
+    # 회차 보고서의 착지 상태 줄은 wrapup의 landing을 찍는다(claunch-1uvx5.6). 보고서를
+    # 쓰는 두 invoke(round-report-early, round-report)는 경로 검사의 대상이 아니다 —
+    # 검사기는 task·wait만 잰다(check.ATOMIC_TYPES).
+    wrapup-before-report: {to: round-report-stamp, must_pass: [wrapup]}
   ensures:
     land.landed: "$result.landed.value.merge != null"

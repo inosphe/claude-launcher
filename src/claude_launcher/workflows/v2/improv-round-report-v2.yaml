@@ -1,0 +1,87 @@
+cflow: 2
+name: improv-round-report-v2
+kind: procedure
+forkable: true
+description: >-
+  improv-worker-v2의 회차 보고서 HTML 한 장(claunch-1uvx5.6). 원세션의
+  quick-fork가 대화를 가진 채로 쓰고, fork를 세울 수 없으면 원세션이 inline으로
+  쓴다. 원세션에는 보고서 경로와 크기만 돌아간다.
+
+# ── 이 파일의 자리 ──────────────────────────────────────────────────────
+# improv-worker-v2가 두 자리에서 `invoke`로 부른다(docs/cflow-v2.md 2.17).
+#   · landing-wait: land의 request-cycle에서 착지 요청(integration-request)과
+#     landing-nudge 직후, 비동기(async)로. 드라이버는 그동안 착지 감시
+#     (landing-watch)로 가고, confirm-landed 뒤의 await가 결과를 받는다.
+#   · after-wrapup: worker-round 끝에서, 앞의 호출이 페이지를 남기지 않은
+#     회차(착지 요청 없이 끝난 회차 — 차단·보류·PR 제출·결과 대기·조사·설계 —
+#     또는 앞의 호출이 취소·실패한 회차)만 동기로.
+# 어느 쪽이든 착지 상태 줄은 쓰지 않는다. 회차 마감 뒤 worker-round의
+# round-report-stamp가 `claunch report stamp --from-run`으로 그 줄만 채운다.
+# 보고서의 규격(독자, 맨 위 구성, 분량, 작성 규칙)은 `round-report` 스킬
+# (src/claude_launcher/report_spec.py)이 정본이다. 여기에 다시 적지 않는다.
+
+params:
+  issue: {type: "str?", default: "", description: "회차 이슈 id. 이슈 없는 회차면 빈 문자열"}
+  since: {type: "str?", default: "", description: "회차 시작 시각(ISO 8601). `report path --since`에 준다"}
+  kind: {type: "str?", default: coding, description: "회차 성격: coding | investigation | design"}
+  phase: {type: str, default: landing-wait, description: "landing-wait | after-wrapup"}
+
+returns:
+  ok: {path: str, bytes: int, since: "str?"}
+
+data:
+  report: {}
+
+nodes:
+  write:
+    title: 회차 보고서 쓰기 (HTML 한 장)
+    prompt: |
+      이 런은 improv-worker-v2가 부른 회차 보고서 작성이다(시점: ${params.phase},
+      회차 성격: ${params.kind}). 원세션(회차를 진행하는 드라이버)의 quick-fork에서
+      돌거나, fork를 세울 수 없으면 원세션이 inline으로 돈다. 소스·브랜치·커밋·
+      보드는 건드리지 않는다. 할 일은 HTML 한 장을 쓰고 그 경로와 크기를 보고하는
+      것이다.
+
+      1. **`round-report` 스킬을 연다.** 독자, 맨 위 구성(원래 문제와 해결 여부,
+         완료 기준 판정 표, 독자가 할 일), 분량, 작성 규칙, 제출 전 점검은 그
+         스킬이 정본이다.
+      2. **원세션 이름.** fork라면 이 세션을 연 안내문 첫 줄 `You are a quick-fork
+         of '<이름>'`의 이름이다(이 런의 scope `<이름>~c<번호>`의 앞부분과 같다).
+         inline이면 `$CLAUNCH_SESSION`이다. 아래 명령은 모두 원세션 이름을 쓴다.
+         fork 자신의 이름으로 쓰면 원세션의 Reports 블록에 뜨지 않는다.
+      3. **쓸 자리.** `claunch report path --session <원세션> --issue ${params.issue}
+         --since ${params.since}`가 찍은 경로에만 쓴다. 이슈가 빈 문자열이면
+         `--issue`를, 회차 시작 시각이 빈 문자열이면 `--since`를 빼고 그 사실을
+         페이지의 증거 절에 적는다.
+      4. **재료는 기록이다.** 이슈 본문과 코멘트(`claunch beads show <이슈> --json`
+         — 원래 문제와 완료 기준은 본문에서 읽는다, 배치 회차면 실린 이슈마다),
+         런 저널(런 디렉터리에서 `claunch cflow2 journal -t <원세션>`의
+         `reported` 줄 — intake의 목표, work·review·targeted-test·rebase의
+         `tried`), 커밋(`claunch commits --session <원세션>`). fork는 원세션의
+         대화를 가지고 있으므로 대화에만 있던 판단과 실패 경위도 재료로 쓴다.
+         수치는 기록에서 확인한 값만 쓴다. 테스트·스윕·하네스를 다시 돌리지 않는다.
+      5. **착지 상태 줄은 비워 둔다.** 맨 위 블록에 `<p data-claunch-landing>착지
+         상태: 확인 전</p>` 한 줄을 두고 채우지 않는다. 회차 마감 뒤 워크플로가
+         `claunch report stamp`로 이 줄만 채운다.
+         - landing-wait: 착지 요청이 막 나갔다. 착지 결과와 회차 마감(인수인계
+           이슈, 정리 기록)은 아직 없으므로 쓰지 않는다. 독자가 할 일에는 착지와
+           무관한 것만 쓴다.
+         - after-wrapup: 회차 마감이 끝났다. 저널의 wrapup 보고(summary·handoff·
+           gaps)도 재료다. 인수인계 이슈 id는 `<details>`의 넘기는 것에 싣는다.
+      6. **회차 성격.** investigation이면 질문, 답, 근거, 후속 이슈가 내용이고 커밋
+         0건이 정상이다. design이면 요구사항·제약, 대안과 선택 근거, 검증 계획,
+         미결정, 후속 구현 이슈가 내용이다.
+      7. 스킬의 제출 전 점검을 한 뒤 보고한다: `path`(쓴 파일), `bytes`(파일 크기).
+    done_when: |
+      `claunch report path`가 원세션 이름으로 찍은 자리에 HTML 한 장이 있고,
+      맨 위에 원래 문제 한 문장과 해결 여부, 완료 기준별 판정 표(달성 / 미달 /
+      미확인과 근거), 독자가 할 일(없으면 「없음」), 비어 있는 착지 상태 줄
+      (`data-claunch-landing`)이 있다. 보고에 그 path와 bytes가 있다.
+    returns:
+      ok: {path: str, bytes: int}
+    effects: ["fs.write:reports"]
+
+body:
+  - {seq: [write], bind: report}
+  - return: ok
+    value: {path: "$data.report.path", bytes: "$data.report.bytes", since: "$params.since"}
