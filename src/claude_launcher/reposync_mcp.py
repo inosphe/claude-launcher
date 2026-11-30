@@ -32,7 +32,13 @@ TOOLS = [
             "(fetch and plan master, change nothing), 'sync' (master: fast-forward, "
             "or rebase --rebase-merges onto the remote when both sides moved, then "
             "push), 'branch_push' (push a work branch as <this machine>/<branch>), "
-            "'branch_pull' (fetch <machine>/<branch>, fast-forward only). A push "
+            "'branch_pull' (fetch <machine>/<branch>, fast-forward only). "
+            "Pass dry_run=true with 'sync' or 'branch_push' to fetch and plan "
+            "without the approval gate, the rebase, or the push: the call "
+            "answers with status 'dry_run' and the plan card, and nothing "
+            "changes locally or on the remote -- the way to exercise the "
+            "push path safely before asking a person to approve it. "
+            "A push "
             "waits for a person's approval in the web UI unless the user set "
             "daemon.reposync_push=auto: the first call answers 'waiting_approval' "
             "with a request id -- tell the user, end your turn, and call again with "
@@ -70,6 +76,10 @@ TOOLS = [
                                      "description": "branch_push: allow rewriting this machine's own copy"},
                 "request": {"type": "string",
                             "description": "sync/branch_push: the approval request id a previous call returned"},
+                "dry_run": {"type": "boolean",
+                            "description": "sync/branch_push: fetch and plan only, then answer "
+                                           "status 'dry_run' with the plan card; no approval "
+                                           "gate, rebase, or push, no local or remote change"},
             },
             "required": ["action"],
         },
@@ -122,6 +132,8 @@ def _plan(args: dict, c) -> tuple:
 def _sync(args: dict) -> dict:
     c = flow.client()
     p, card = _plan(args, c)
+    if args.get("dry_run"):
+        return {"status": "dry_run", "plan": p.to_dict(), "card": card}
     approval = {"mode": "none"}
     if p.pushes:
         gate = flow.authorize(c, card, args.get("request"))
@@ -159,6 +171,8 @@ def _branch_push(args: dict) -> dict:
         "summary": f"push {branch} {sha[:8]} to {remote}/{target}"
                    + (" (force-with-lease)" if force else ""),
     }
+    if args.get("dry_run"):
+        return {"status": "dry_run", "plan": card}
     gate = flow.authorize(c, card, args.get("request"))
     if not gate["go"]:
         return {**gate, "plan": card}
