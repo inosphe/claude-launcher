@@ -41,8 +41,8 @@ folded into an empty list that reads as "clean". ``status`` is one of
 
 The ``mergeable`` / ``mergeStateStatus`` fields are never requested: this
 repository has measured them returning ``UNKNOWN`` often enough that a verdict
-built on them would move on its own. Only ``state`` and ``baseRefName`` are
-read.
+built on them would move on its own. Only ``state``, ``headRefOid`` and
+``baseRefName`` are read.
 
 The readers are arguments of :func:`audit` so the tests can feed a forge and a
 set of run slots without a network or a daemon.
@@ -61,8 +61,11 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 GH = "gh"
 
 #: Fields ``gh pr list`` is asked for. ``mergeable`` and ``mergeStateStatus``
-#: are deliberately absent (see the module docstring).
-OPEN_FIELDS = "number,headRefName,baseRefName"
+#: are deliberately absent (see the module docstring). ``headRefOid`` is the
+#: tip a landing row must carry -- a train stacks by tip and a row without one
+#: lands nothing -- so the list that becomes rows can be written without a
+#: second forge call per PR.
+OPEN_FIELDS = "number,headRefName,headRefOid,baseRefName"
 
 #: Fields ``gh pr view`` is asked for on a row whose PR is not open.
 VIEW_FIELDS = "state,mergedAt"
@@ -188,8 +191,9 @@ def _run(
 def open_pull_requests(
     repo: str, *, runner: Optional[Callable[..., Any]] = None, timeout: float = OPEN_TIMEOUT
 ) -> Tuple[Optional[Dict[int, Dict[str, Any]]], Optional[str]]:
-    """``({number: {number, headRefName, baseRefName}}, None)`` for the open
-    pull requests, or ``(None, reason)`` when ``gh`` could not be read."""
+    """``({number: {number, headRefName, headRefOid, baseRefName}}, None)`` for
+    the open pull requests, or ``(None, reason)`` when ``gh`` could not be
+    read."""
     argv = [GH, "pr", "list", "--state", "open", "--json", OPEN_FIELDS,
             "--limit", str(OPEN_LIMIT)]
     proc, error = _run(argv, repo, runner, timeout)
@@ -212,6 +216,7 @@ def open_pull_requests(
         out[number] = {
             "number": number,
             "headRefName": pr.get("headRefName"),
+            "headRefOid": pr.get("headRefOid"),
             "baseRefName": pr.get("baseRefName"),
         }
     return out, None

@@ -814,6 +814,17 @@ async def _serve(
     from .merge_train import Clock as MergeTrainClock
     merge_train_clock = MergeTrainClock(manager, mesh_manager)
     merge_train_clock.start()
+    # The landing audit, on the daemon's clock (claunch-te1s5): the leader's
+    # standby rotation is no longer the only reader that compares its queue
+    # with the forge, and the daemon outlives a stopped or held leader. Row
+    # insertion is gated by daemon.landing_audit_enqueue; the report is kept
+    # on the clock either way.
+    from .landing_audit_clock import Clock as LandingAuditClock
+
+    landing_audit_clock = LandingAuditClock(manager, mesh_manager,
+                                            window=app.get("window"))
+    landing_audit_clock.start()
+    app["landing_audit_clock"] = landing_audit_clock
     ping_clock = cflow_clock.StallPingClock(manager)
     ping_clock.start()
     window_clock = cflow_clock.WindowClock(manager)
@@ -1131,6 +1142,7 @@ async def _serve(
         await teardown.step("artifact_cleanup_clock", _stop_clock(app["artifact_cleanup_clock"]))
         await teardown.step("delayed_sweep_clock", delayed_sweep_clock.shutdown())
         await teardown.step("merge_train_clock", merge_train_clock.shutdown())
+        await teardown.step("landing_audit_clock", landing_audit_clock.shutdown())
         await teardown.step("reminder_clock", reminder_clock.shutdown())
         await teardown.step("ask_clock", ask_clock.shutdown())
         await teardown.step("mesh", mesh_manager.shutdown())

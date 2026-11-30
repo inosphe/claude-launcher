@@ -76,24 +76,23 @@ def test_async_verification_gates_and_merge_interval_are_declared():
     assert by_label["checkpoint-check"].get("verify")["run"][-1] == "CFLOW_DATA_MERGED"
 
 
-def test_standby_reconciles_the_queue_with_the_open_pull_requests():
-    """The leader reads the reconciliation at every standby pass (claunch-k2rgx).
+def test_standby_reports_the_audit_and_leaves_the_writes_to_the_daemon_clock():
+    """The leader's standby reads the reconciliation and reports it (claunch-te1s5).
 
     The wording is the contract the leader follows, so it is pinned here: the
-    tool, and each key's rule -- a missing row is registered only when the
-    listing is complete and only with the PR's tip, a closed row is split by
-    its label, a moved base is excluded, and an unread scope is reported.
+    rotation names the tool and the daemon clock that owns the writes, reports
+    a closed or unread case, and no longer inserts rows or moves a row to
+    settled itself -- one writer, one rule, so the two paths cannot drift.
     """
     chart = _chart()
     text = chart.node("standby").get("prompt")
     assert "tools/landing_audit.py" in text
-    # row_missing: act only when complete, and carry the tip
-    assert "row_missing_complete" in text
-    assert "headRefOid" in text
-    # row_stale_closed: split by label, neither side queued automatically
-    assert "row_stale_closed" in text and "`merged`" in text and "`closed`" in text
-    # a moved base is excluded, an unread scope is reported and never guessed
-    assert "row_stale_base" in text and "cannot_tell" in text
+    # the writes belong to the daemon clock; row insertion is its setting
+    assert "landing_audit" in text and "클록" in text
+    assert "`daemon.landing_audit_enqueue`" in text
+    assert "행을 넣거나 행의 상태를" in text
+    # what the rotation still does: report a closed pull request and an unread scope
+    assert "`closed`" in text and "cannot_tell" in text
 
 
 class Leader:
