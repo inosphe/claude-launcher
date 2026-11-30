@@ -5481,7 +5481,7 @@ PR은 닫고 브랜치는 지웠다.
 | 값 | 대기 | 만료·판정 불가 |
 |---|---|---|
 | true | `closure-wait`, `seconds` 없음 | 판정 불가 세 번이면 `plan-wait-unclear`(사람이 계속 기다림·진행을 고른다) |
-| false | `closure-gate-precheck`가 게이트 probe를 한 번 잰다(창 10초). 0(미결 없음)이면 경주를 세우지 않고 정산으로 간다. 1(미결 있음)이거나 판정 불가면 `closure-race`(`par`, `settle: race`): `closure-wait-timed`(`seconds` 없음)와 pause/skip/reject 질문 `closure-choice`가 같은 300초 창(`closure-choice-deadline`) 안에서 함께 선다 | 미결이 없거나 해소되면 probe 갈래가 먼저 끝나 질문을 닫고 정산으로 진행한다. 300초 동안 답도 해소도 없으면 skip과 같이 정산으로 진행한다. 판정 불가 세 번이면 probe 갈래는 `closure-probe-unclear`로 창이 닫힐 때까지 서 있고 질문은 열린 채 남는다 |
+| false | `closure-gate-precheck`가 게이트 probe를 한 번 잰다(창 10초, `--all-user`). 0(남은 것이 없거나 전부 사용자 몫)이면 경주를 세우지 않고 정산으로 간다. 1(세션 몫 행이 남음)이거나 판정 불가면 `closure-race`(`par`, `settle: race`): `closure-wait-timed`(`seconds` 없음, `--all-user`)와 pause/skip/reject 질문 `closure-choice`가 같은 300초 창(`closure-choice-deadline`) 안에서 함께 선다 | 남은 것이 없거나 전부 사용자 몫이 되면 probe 갈래가 먼저 끝나 질문을 닫고 정산으로 진행한다. 300초 동안 답도 해소도 없으면 skip과 같이 정산으로 진행한다. 판정 불가 세 번이면 probe 갈래는 `closure-probe-unclear`로 창이 닫힐 때까지 서 있고 질문은 열린 채 남는다 |
 
 false 갈래는 60초 대기 뒤 300초 질문으로 이어지는 두 단계였다(claunch-umf88.1). 사용자 지시
 (2026-11-16, claunch-kjh99.2)로 300초 창 하나로 합쳤다. 기한은 바깥 `timeout`의 300초 하나다. 질문 카드의 마감(`enclosing_deadline`)이 이것이고, `wait`에는
@@ -5496,6 +5496,17 @@ false 갈래는 60초 대기 뒤 300초 질문으로 이어지는 두 단계였�
 건너뛰어 정산으로 간다. 1과 판정 불가는 경주로 가므로 판정 불가일 때도 질문이 선다. 창(10초)은
 `wait`이 exit 1에서 스스로 끝나지 않는 것을 `else`의 `raise`로 경주에 넘기는 자리이고, probe는
 대기 진입과 같은 `wait_tick` 안에서 측정되므로 이 창은 「미결 있음」 갈래의 지연이다.
+
+프리체크와 경주의 probe는 `--all-user`를 단다(claunch-az237.31). 이 판정은 「사용자가 계획에
+빚이 있는가」(0/1)가 아니라 「남은 것이 사용자 것 아닌가」를 답한다: 0은 남은 blocker가 없거나
+모두 `who: user`이고, 1은 세션 몫 행(`step` 미완, 실패한 verify, 사용자가 `here`/`issue`로 남긴
+followup)이 남았다. `plan/store.summarize()`의 `waiting`은 사용자 행만 세므로 이 둘을 구별하지
+못한다. 남은 것이 전부 사용자 몫이면 계획 패널이 이미 그 사람에게 묻고 있어, pause/skip/reject
+질문을 따로 5분 세우지 않는다. 판정 불가는 0으로 접지 않고 경주로 보낸다. 이 생략으로 그
+회차에서는 pause(기한 없이 더 기다림)와 reject(계획 감사 거부)를 고를 자리가 없어지고, 대체
+경로는 계획 패널의 항목 판정과 end-decision 계열(hold·new-task)이다. `require_plan_closure=true`
+갈래의 `closure-watch`와 pause 뒤의 `closure-pause-wait`는 종전 판정(`--all-user` 없음)이다 —
+그 둘은 사용자 몫 항목이 해소될 때까지 기다리는 것이 뜻이다.
 
 ## 10e-1. 일부만 끝난 work, 버린 PR, 손으로 연 PR (improv-worker-v2, claunch-az237.13)
 

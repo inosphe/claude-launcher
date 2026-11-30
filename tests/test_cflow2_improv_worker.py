@@ -1723,7 +1723,7 @@ def test_settle_asks_pause_skip_reject_when_decisions_remain(tmp_path, monkeypat
     st = runtime.wait_tick(RACE_AT, lambda cmd, cwd: (1, ""), cwd=kw["cwd"], scope=kw["scope"])
     [w] = [x for x in st["waits"] if x["node"].endswith("closure-wait-timed")]
     assert w["seconds"] is None
-    assert w["probe"] == ["claunch", "gate", "plan-waiting", "--notify"]
+    assert w["probe"] == ["claunch", "gate", "plan-waiting", "--all-user", "--notify"]
     # 질문은 대기가 끝나기를 기다리지 않고 서 있다 — 정산은 아직 열리지 않았다.
     [frame] = st["tasks"]
     assert frame["label"] == "closure-choice/ask-frame"
@@ -1750,7 +1750,7 @@ def test_the_plan_gate_passes_without_a_question_when_nothing_is_owed(tmp_path, 
     # 진입에는 프리체크 대기 하나만 선다 — 질문 작업은 없다
     [w] = st["waits"]
     assert w["node"].endswith("closure-gate-precheck-wait")
-    assert w["probe"] == ["claunch", "gate", "plan-waiting", "--notify"]
+    assert w["probe"] == ["claunch", "gate", "plan-waiting", "--all-user", "--notify"]
     assert not st["tasks"] and not st.get("asks")
     st = runtime.wait_tick(1.0, lambda cmd, cwd: (0, ""), cwd=kw["cwd"], scope=kw["scope"])
     assert not any("closure" in x["node"] for x in st.get("waits") or [])
@@ -1770,12 +1770,70 @@ def test_an_undecidable_precheck_still_opens_the_question(tmp_path, monkeypatch)
     st = runtime.wait_tick(1.0, lambda cmd, cwd: (2, "cannot tell"),
                            cwd=kw["cwd"], scope=kw["scope"])
     [w] = [x for x in st["waits"] if x["node"].endswith("closure-wait-timed")]
-    assert w["probe"] == ["claunch", "gate", "plan-waiting", "--notify"]
+    assert w["probe"] == ["claunch", "gate", "plan-waiting", "--all-user", "--notify"]
     [frame] = st["tasks"]
     assert frame["label"] == "closure-choice/ask-frame"
     st = runtime.report(frame["instance"], "ok", {"brief": GATE_BRIEF},
                         **dict(kw, now=RACE_AT))
     assert [a["label"] for a in st["asks"]] == ["closure-choice/ask-pose"]
+
+
+def test_the_question_is_not_set_up_when_only_the_users_items_remain(tmp_path, monkeypatch):
+    """claunch-az237.31: 남은 blocker가 전부 사용자 몫인 회차에는 5분
+    pause/skip/reject 질문이 서지 않는다. 이 시험은 가짜 exit 코드가 아니라
+    진짜 게이트(`claunch gate plan-waiting --all-user`)를 계획 저장소에 대고
+    돌린다 — 판정과 배선이 함께 이 갈래를 만드는지 재기 위한 것이다.
+
+    같은 요약을 종전 판정(플래그 없음)으로 재면 exit 1이다. 그 exit 1이
+    질문을 세우던 회차이고(바로 위 시험), 두 판정이 갈리는 자리가 이 변경이다."""
+    from claude_launcher.cflow2 import runtime
+    from claude_launcher.daemon import paths
+    from claude_launcher.gates import plan_waiting as gate
+    from claude_launcher.plan import store as plan_store
+
+    monkeypatch.delenv("CFLOW2_RUN", raising=False)
+    monkeypatch.delenv("CFLOW2_ROUND", raising=False)
+    store = plan_store.PlanStore(paths.daemon_dir() / gate.DB_NAME)
+    store.set("az31", "az31", 0, title="round",
+              steps=[{"id": "s1", "kind": "step", "title": "구현", "status": "done"}],
+              closure=[{"id": "v1", "kind": "verify", "title": "재기동 뒤 화면 확인"}])
+    # 이 회차는 종전 판정에서 「사용자 몫 미결」이었다 — 질문이 서던 조건이다
+    assert gate.main(["--session", "az31"]) == gate.WAITING
+
+    def probe(cmd, cwd):
+        return gate.main(["--session", "az31", "--all-user"]), ""
+
+    st, kw = _procedure_run(tmp_path, monkeypatch, [{"call": "settle"}], {})
+    [w] = st["waits"]
+    assert w["node"].endswith("closure-gate-precheck-wait")
+    st = runtime.wait_tick(1.0, probe, cwd=kw["cwd"], scope=kw["scope"])
+    # 경주도 질문 작업도 서지 않고 정산 확인으로 간다
+    assert not any("closure" in x["node"] for x in st.get("waits") or [])
+    assert not any("closure" in t["label"] for t in st.get("tasks") or [])
+    assert not st.get("asks")
+    assert any(c["label"] == "settle-check" for c in st.get("choices") or [])
+
+    # 세션 몫 step이 남으면 같은 게이트가 1을 답하고 질문이 선다
+    store.set("az31", "az31", store.get("az31")["revision"], title="round",
+              steps=[{"id": "s1", "kind": "step", "title": "구현", "status": "doing"}],
+              closure=[{"id": "v1", "kind": "verify", "title": "재기동 뒤 화면 확인"}])
+    assert gate.main(["--session", "az31", "--all-user"]) == gate.WAITING
+
+
+def test_the_all_user_judgment_is_on_the_settle_closure_probes_only():
+    """`--all-user`가 어느 probe에 실리는지 고정한다(claunch-az237.31). 정산
+    closure의 프리체크와 경주만 「남은 것이 전부 사용자 몫인가」로 재고,
+    require_plan_closure=true의 기한 없는 대기(closure-watch 루프 안의
+    `closure-wait`)와 사용자가 pause를 고른 뒤의 대기(closure-pause-wait)는 종전 판정 그대로다 — 그 둘은 사용자
+    몫 항목이 해소될 때까지 기다리는 것이 뜻이고, `--all-user`를 실으면 그
+    항목이 남아 있는 채로 통과한다."""
+    chart = _chart()
+    probes = [n for n in chart.nodes.values() if n.type == "wait"
+              and (n.get("probe") or [])[:3] == ["claunch", "gate", "plan-waiting"]]
+    assert sorted(n.label for n in probes if "--all-user" in n.get("probe")) == [
+        "closure-gate-precheck-wait", "closure-wait-timed"]
+    assert sorted(n.label for n in probes if "--all-user" not in n.get("probe")) == [
+        "closure-pause-wait", "closure-wait", "plan-wait", "record-plan-wait"]
 
 
 def test_resolving_the_plan_closes_the_open_question(tmp_path, monkeypatch):

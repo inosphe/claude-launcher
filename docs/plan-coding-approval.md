@@ -147,8 +147,8 @@ plan 패널의 답이 곧 게이트의 답이 되게 하는 안이다. 두 가�
 | 항목 | 내용 | 위치 |
 |---|---|---|
 | 작업 시작용 집계 | `summary.waiting_decisions`는 고르지 않은 decision 수다. `summary.waiting`은 지금처럼 decision·미확인 verify·미처분 followup을 합한다 | `src/claude_launcher/plan/store.py` (`summarize`) |
-| probe의 범위 | `claunch gate plan-waiting --scope start`는 `waiting_decisions`를 읽는다. 값이 없는 데몬이면 `blockers`의 decision 줄을 센다. 기본 `--scope settle`은 `waiting`을 읽는다 | `src/claude_launcher/gates/plan_waiting.py` |
-| 워크플로 | 작업 시작 대기(9절 이후 `plan-wait` 하나)는 `--scope start`, settle의 `closure-wait`·`closure-wait-timed`는 기본 범위다. 모두 `--notify`를 준다 | `src/claude_launcher/workflows/v2/improv-worker-v2.yaml` |
+| probe의 범위 | `claunch gate plan-waiting --scope start`는 `waiting_decisions`를 읽는다. 값이 없는 데몬이면 `blockers`의 decision 줄을 센다. 기본 `--scope settle`은 `waiting`을 읽는다. `--all-user`(settle 전용)는 「남은 것이 없거나 남은 blocker가 전부 `who: user`」를 0으로 답한다(claunch-az237.31) | `src/claude_launcher/gates/plan_waiting.py` |
+| 워크플로 | 작업 시작 대기(9절 이후 `plan-wait` 하나)는 `--scope start`, settle의 `closure-wait`은 기본 범위다. settle의 `closure-gate-precheck`·`closure-wait-timed`는 `--all-user`를 단다. 모두 `--notify`를 준다 | `src/claude_launcher/workflows/v2/improv-worker-v2.yaml` |
 | 멈춤 알림 | `--notify`는 멈춘 항목 집합마다 세션 스레드 「plan 게이트 대기」에 한 번 쓴다. 같은 집합이면 다시 쓰지 않고, 통과하면 기록을 지운다. 기록은 세션 scratch의 `plan-gate-notice.json`이다 | `plan_waiting.notify_stall` |
 | 보류 판정 | verify의 `deferred`(보류)는 waiting·closable을 막지 않는다. 세션은 그 확인을 보드 이슈로 옮기고 detail에 이슈 id를 적는다 | `store.VERDICTS`, `plan_api.decided_text` |
 | 결과 유지 | passed·deferred verify와 처리된 followup은 title·detail만 바뀌면 결과와 rev를 유지하고 `set` 이벤트의 `reworded_kept`에 남는다. 다시 물으려면 `plan_node`에 `reopen=<이유>`를 준다. failed verify는 문구가 바뀌면 다시 묻는다 | `store._kept`, `store.patch` |
