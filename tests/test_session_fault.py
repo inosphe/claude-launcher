@@ -1331,3 +1331,14 @@ def test_until_says_whether_the_harness_stated_it():
     det, _ = _detector()
     det.scan(_Screen("You've hit your weekly limit"), now=1000.0)
     assert det.view(now=1000.0)["until_stated"] is False
+
+
+def test_the_http_status_400_line_is_api_status_and_keeps_the_code():
+    """claunch-czj7t: "API Error: HTTP Status 400 – Bad Request" puts the code
+    after the words "HTTP Status", which the plain `API Error: <code>` entry
+    does not read."""
+    det, now = _detector()
+    det.scan(_Screen("API Error: HTTP Status 400 – Bad Request"), now=now["t"])
+    view = det.view()
+    assert view["kind"] == "api_status"
+    assert view["code"] == "400"

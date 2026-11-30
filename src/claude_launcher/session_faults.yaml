@@ -289,6 +289,18 @@ common:
       \bAPI error\s*·\s*Retrying in\b
     sample: |-
       ✻ API error · Retrying in 0s · attempt 1/10
+  # Claude Code, 2026-11-30 (s7475): "API Error: HTTP Status 400 – Bad
+  # Request". The status code follows the words "HTTP Status", so the generic
+  # `API Error: <code>` entry below does not read it. A 400 is the provider
+  # rejecting the request itself; retrying the same request does not clear
+  # it. `api_status` for the code's own reading, `fallback` because the line
+  # names no cause beyond the status (claunch-czj7t).
+  - kind: api_status
+    fallback: true
+    pattern: |-
+      API Error: HTTP Status \d{3}
+    sample: |-
+      API Error: HTTP Status 400 – Bad Request
   # The generic status fallback: any "API Error: <code>", reached only when
   # nothing above matched. It lives here, last in `common`, so a provider's
   # status error is read in every harness and not only in `claude` (where it
