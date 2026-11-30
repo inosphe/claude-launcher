@@ -230,6 +230,36 @@ def _dumps(payload) -> str:
     return text
 
 
+#: Entries per cooperative encode slice (``_mapping_pieces``).
+#: A slice is one bounded stretch of C encoding on the loop; 200 rail rows is
+#: a fraction of a millisecond on this machine, and the transcript rows it
+#: slices are ~1 KB each.
+ENCODE_SLICE = 200
+
+
+async def _mapping_pieces(mapping, *, per_slice: int = ENCODE_SLICE):
+    """The inner text of each slice of ``mapping``, one ``_dumps`` call per
+    slice, with the loop running between them.
+
+    ``asyncio.to_thread`` does not help here and was measured not to: the C
+    encoder holds the GIL for the whole ``json.dumps``, so a worker thread
+    encoding 8 MB starved another thread for 218 of its 233 ms (claunch-tu9ba
+    measurement, ``$CLAUNCH_SCRATCH/tu9ba_gil_probe.py``). What does help is
+    never holding the GIL that long: each slice is its own ``_dumps`` call and
+    the handler awaits ``asyncio.sleep(0)`` between slices, so the loop serves
+    every other connection between them.
+
+    The pieces are the inner texts of the slices; ``json.dumps`` joins entries
+    with ``", "`` and keys to values with ``": "``, so joining the pieces with
+    ``", "`` gives the inner text of ``_dumps(mapping)``.
+    """
+    items = list(mapping.items())
+    for start in range(0, len(items), per_slice):
+        piece = dict(items[start:start + per_slice])
+        yield _dumps(piece)[1:-1]
+        await asyncio.sleep(0)
+
+
 def json_response(payload, *, status: int = 200, headers=None) -> web.Response:
     """The JSON reply every handler sends: compact on the wire, cheap on the loop.
 
@@ -9663,13 +9693,50 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
         # Only the sessions this boot has loaded so far are listed; the page
         # must not read the others as gone (fleet_partial, claunch-3jw1i).
         body["partial"] = True
-    return json_response(body)
+    # The rows were read on a worker; the answer around them is encoded in
+    # slices on the loop (claunch-tu9ba) -- 2.17 s of ``iterencode`` in one
+    # piece was a stall no other connection could get through. Between
+    # slices the loop runs everything else that is waiting.
+    text = await _sliced_rail_answer(body)
+    return json_text_response(text)
 
 
 #: Sessions per page of ``/api/cflow2/rail?include=all`` (claunch-1e560).
 RAIL_PAGE_DEFAULT = 200
 RAIL_PAGE_MAX = 500
 
+
+async def _sliced_rail_answer(body: dict) -> str:
+    """The rail answer as the text ``json_response`` would have produced.
+
+    ``rows`` is the whole of it (3,908 rows / 4.44 MB on the full history), so
+    it is the part that gets sliced; the handful of keys beside it are one
+    ``_dumps`` each. Byte identity with ``_dumps(body)`` is pinned by
+    ``tests/test_rail_encode_offloop.py``.
+
+    The pieces go into one ``str.join`` together with the wrapper text. Joining
+    them first and then concatenating the wrapper around the result copies the
+    whole answer a second time on the loop, and at 30 MB that second copy was
+    the longest single stretch left (measured: 1.17 s worst loop gap for
+    join-then-concat against 0.44 s for one join, ``$CLAUNCH_SCRATCH/
+    tu9ba_assembly.py``).
+    """
+    rows = body.get("rows") or {}
+    rest = {key: value for key, value in body.items() if key != "rows"}
+    buf = ['{"rows": {']
+    first = True
+    async for piece in _mapping_pieces(rows):
+        if not piece:
+            continue
+        if not first:
+            buf.append(", ")
+        buf.append(piece)
+        first = False
+    if rest:
+        buf.append("}, " + _dumps(rest)[1:-1] + "}")
+    else:
+        buf.append("}}")
+    return "".join(buf)
 
 #: Most sessions one ``/api/cflow2/rail?names=`` request may name (claunch-5nndb).
 RAIL_NAMES_MAX = 100
