@@ -532,7 +532,9 @@ def test_a_queued_sweep_leaves_a_real_job_in_the_queue(monkeypatch, home, tmp_pa
     git("merge", "--no-ff", "-qm", "merge side", "side")
     merge_sha = git("rev-parse", "HEAD")
     (root / "tools").mkdir()
-    (root / "tools" / "sweep.py").write_text("")
+    # The queue refuses a sweep module without the names its runner calls.
+    (root / "tools" / "sweep.py").write_text(
+        "".join(f"def {name}(*a): pass\n" for name in ("default_command", "cmd_run", "receipt_path", "is_green")))
 
     monkeypatch.setattr(pr_actions, "find_checkout", lambda *a, **k: str(root))
     monkeypatch.setattr(queue_module, "default_database", lambda: tmp_path / "jobs.sqlite3")

@@ -1922,7 +1922,7 @@ def test_enqueue_records_the_repositories_own_sweep_module(repo, tmp_path):
     """Inside the package ``__file__`` is not a checkout, so the sweep module is
     resolved from ``--repo`` — the repository whose merge is being verified."""
     (repo / "tools").mkdir()
-    (repo / "tools" / "sweep.py").write_text("")
+    (repo / "tools" / "sweep.py").write_text(HEALTHY_TOOL)
     sha, _ = merge(repo, "a")
     out = subprocess.run([sys.executable, "-m", QUEUE_MODULE, "--database",
                           str(tmp_path / "jobs.sqlite3"), "enqueue", "--repo", str(repo),
@@ -1942,6 +1942,85 @@ def test_enqueue_without_a_sweep_module_is_refused_with_the_flag_to_pass(repo, t
                          capture_output=True, text=True)
     assert out.returncode == 2 and out.stdout == ""
     assert "sweep.py" in out.stderr and "--tool" in out.stderr
+
+
+#: A sweep module defining every name the runner calls, doing nothing.
+RUNNER_NAMES = ("default_command", "cmd_run", "receipt_path", "is_green")
+HEALTHY_TOOL = "".join(f"def {name}(*a): pass\n" for name in RUNNER_NAMES)
+
+#: The shape of the gds6 shim (claunch-gc3ry): no runner names, and a module
+#: body that parses ``sys.argv`` and exits. ``touched`` shows it was executed.
+EXITING_SHIM = """
+import sys
+from pathlib import Path
+Path(__file__).with_name("touched").write_text("ran")
+def main(argv):
+    return 2
+raise SystemExit(main(sys.argv[1:]))
+"""
+
+
+def _claimed_with_tool(q, repo, tmp_path, source, command="unused"):
+    """A claimed job whose recorded tool is ``source``, written past enqueue's
+    check the way rows queued before it were."""
+    job, _ = enqueue(q, repo, "a")
+    tool = tmp_path / "queued_tool" / "sweep.py"
+    tool.parent.mkdir()
+    tool.write_text(source)
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET tool=?,command=? WHERE id=?", (str(tool), command, job["id"]))
+    q.claim()
+    return job, tool
+
+
+def test_a_tool_that_exits_on_import_parks_the_job_with_the_error(repo, tmp_path):
+    q = queue(tmp_path)
+    job, tool = _claimed_with_tool(q, repo, tmp_path, EXITING_SHIM)
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    row = q.get(job["id"])
+    assert row["status"] == "stuck", row
+    assert row["detail"] == f"sweep tool import failed: {tool}: SystemExit(2)"
+    assert row["failures"] == 0  # one attempt, not six silent ones
+
+
+def test_a_tool_missing_a_runner_name_parks_the_job_naming_it(repo, tmp_path):
+    q = queue(tmp_path)
+    source = HEALTHY_TOOL.replace("def is_green(*a): pass\n", "")
+    job, tool = _claimed_with_tool(q, repo, tmp_path, source)
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    row = q.get(job["id"])
+    assert row["status"] == "stuck", row
+    assert str(tool) in row["detail"] and "is_green" in row["detail"]
+    assert not (tmp_path / "scratch" / ("delayed-sweep-" + job["id"]) / "1" / "checkout").exists()
+
+
+def _cli_enqueue(repo, tmp_path, name, *extra):
+    sha, _ = merge(repo, name)
+    return subprocess.run([sys.executable, "-m", QUEUE_MODULE, "--database",
+                           str(tmp_path / "jobs.sqlite3"), "enqueue", "--repo", str(repo),
+                           "--merge", sha, "--issue", "a", "--owner", "leader", *extra],
+                          capture_output=True, text=True)
+
+
+def test_enqueue_refuses_a_tool_without_the_runner_names_without_running_it(repo, tmp_path):
+    (repo / "tools").mkdir()
+    (repo / "tools" / "sweep.py").write_text(EXITING_SHIM)
+    out = _cli_enqueue(repo, tmp_path, "a")
+    assert out.returncode == 2 and out.stdout == "", out.stderr
+    assert str((repo / "tools" / "sweep.py").resolve()) in out.stderr
+    for name in RUNNER_NAMES:
+        assert name in out.stderr
+    assert "--tool" in out.stderr and "--command" in out.stderr
+    assert not (repo / "tools" / "touched").exists()
+
+
+def test_enqueue_with_a_command_does_not_require_default_command(repo, tmp_path):
+    (repo / "tools").mkdir()
+    (repo / "tools" / "sweep.py").write_text(HEALTHY_TOOL.replace("def default_command(*a): pass\n", ""))
+    refused = _cli_enqueue(repo, tmp_path, "a")
+    assert refused.returncode == 2 and "default_command" in refused.stderr
+    out = _cli_enqueue(repo, tmp_path, "b", "--command", "pytest")
+    assert out.returncode == 0, out.stderr
 
 
 def test_the_claunch_subcommand_runs_the_same_tool(repo, tmp_path, capsys):

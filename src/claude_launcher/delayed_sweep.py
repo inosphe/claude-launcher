@@ -26,6 +26,84 @@ from pathlib import Path
 RETRY_LIMIT = 6
 RETRY_BASE_DELAY = 60.0
 RETRY_MAX_DELAY = 3600.0
+#: What ``run_one`` reads from a job's sweep tool. ``default_command`` builds
+#: the command of a job that has none of its own (``--command``).
+TOOL_NAMES = ("cmd_run", "receipt_path", "is_green")
+
+
+class ToolUnusable(ValueError):
+    """The job's sweep tool cannot be imported or lacks a name ``run_one`` uses."""
+
+
+def tool_names(command):
+    return TOOL_NAMES if command else ("default_command", *TOOL_NAMES)
+
+
+def _missing_text(path, missing):
+    return (f"sweep tool {path} does not define {', '.join(missing)}; pass --tool <a sweep "
+            f"module that defines {', '.join(missing)}> (default_command is not needed "
+            "with --command <test command>)")
+
+
+def check_tool_source(path, command=None):
+    """Refuse at enqueue a tool ``run_one`` could never use, without running it.
+
+    The module's top level is not executed here: a shim that ends in
+    ``raise SystemExit(main(sys.argv[1:]))`` would exit the enqueuing process
+    or run its own commands (claunch-gc3ry). The source is parsed and the
+    names bound at module level are compared with ``tool_names``; a star
+    import makes the bound names unknown, and the runner's import check
+    (``load_tool``) answers for that module."""
+    import ast
+    try:
+        tree = ast.parse(Path(path).read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, ValueError) as exc:
+        raise ToolUnusable(f"sweep tool {path} cannot be read: {exc!r}") from None
+    bound, stack = set(), list(tree.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    return
+                bound.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for target in getattr(node, "targets", None) or [node.target]:
+                bound.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
+        else:  # if/try/with/for blocks at module level bind module names too
+            stack.extend(child for child in ast.iter_child_nodes(node)
+                         if isinstance(child, (ast.stmt, ast.excepthandler)))
+    missing = [name for name in tool_names(command) if name not in bound]
+    if missing:
+        raise ToolUnusable(_missing_text(path, missing))
+
+
+def load_tool(path, command=None):
+    """Import the job's sweep tool and check the names ``run_one`` uses.
+
+    Anything the module body raises is reported, ``SystemExit`` included: a
+    shim that parses ``sys.argv`` at import exits 2 on the runner's arguments,
+    and before claunch-gc3ry that exit left the runner without a verdict six
+    times over, each recorded only as ``runner interrupted``."""
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location("queued_sweep", path)
+        if spec is None:
+            raise ImportError("not a Python module path")
+        sweep = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sweep)
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:  # noqa: BLE001 -- SystemExit from the module body is the case
+        raise ToolUnusable(f"sweep tool import failed: {path}: {exc!r}") from None
+    missing = [name for name in tool_names(command) if not hasattr(sweep, name)]
+    if missing:
+        raise ToolUnusable(_missing_text(path, missing))
+    return sweep
+
+
 #: Same-SHA remeasures a leader may ask for on a failed job (``remeasure``).
 REMEASURE_LIMIT = 1
 #: A runner that sees its sweep fail measures the same SHA once more before the
@@ -366,6 +444,7 @@ class Queue:
             raise ValueError("invalid owner session")
         if len(git(repo, "show", "-s", "--format=%P", sha).split()) != 2:
             raise ValueError("verification checkpoint must be a two-parent merge")
+        check_tool_source(tool, command)
         ident = hashlib.sha256((common + ":" + sha).encode()).hexdigest()[:24]
         ref = f"refs/heads/delayed-sweep/{owner}/{sha}"
         origin = json.dumps({"instance": paths.instance(),
@@ -849,7 +928,9 @@ class Queue:
         return cancelled
 
     def finish(self, ident, status, receipt=None, detail="", auto_remeasure=False):
-        if status not in (*VERDICT_STATUSES, "retry"):
+        # ``stuck`` directly: a failure that repeats on every attempt (an
+        # unusable sweep tool) waits for ``requeue`` instead of six retries.
+        if status not in (*VERDICT_STATUSES, "retry", "stuck"):
             raise ValueError("invalid verification result")
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1354,7 +1435,6 @@ def run_browser(queue, ident, checkout, root, python, priority, runner=None):
 
 def run_one(queue, ident, scratch):
     """Run against a detached, clean checkout; infrastructural failures retry."""
-    import importlib.util
     import shlex
     from types import SimpleNamespace
     row = queue.get(ident)
@@ -1363,9 +1443,12 @@ def run_one(queue, ident, scratch):
     root = Path(scratch) / ("delayed-sweep-" + ident) / str(row["attempts"])
     checkout = root / "checkout"
     root.mkdir(parents=True, exist_ok=True)
-    spec = importlib.util.spec_from_file_location("queued_sweep", row["tool"])
-    sweep = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(sweep)
+    try:
+        sweep = load_tool(row["tool"], row["command"])
+    except ToolUnusable as exc:
+        # The same file at the same path fails the same way on every attempt.
+        queue.finish(ident, "stuck", detail=str(exc))
+        return
     try:
         git(row["repo"], "worktree", "add", "--detach", str(checkout), row["sha"])
         if git(checkout, "rev-parse", row["ref"]) != row["sha"]:
