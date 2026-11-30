@@ -1786,9 +1786,27 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         return web.json_response(res)
 
     async def h_post(request):
+        # Segment times, logged once per post (claunch-7v2e7). The pane draws
+        # the sent text only after this handler answers, so the wait a person
+        # sees is this handler plus the thread read the pane issues right
+        # after it; without the split, a slow post and a slow read look the
+        # same from outside. ``marks`` covers the local path (an attachment
+        # or operator refusal returns before it is complete) and the log line
+        # names each leg in seconds.
+        began = time.monotonic()
+        leg = began
+        marks = []
+
+        def mark(name: str) -> None:
+            nonlocal leg
+            now = time.monotonic()
+            marks.append((name, now - leg))
+            leg = now
+
         body = await body_of(request)
         actor = actor_of(request, body)
         pointer = await asyncio.to_thread(shadow_threads.remote_pointer, app, actor, request.match_info["id"])
+        mark("pointer")
         if pointer:
             if body.get("images") or body.get("files") or body.get("embeds"):
                 return web.json_response(
@@ -1798,18 +1816,22 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
                 out["reply_to"] = body["reply_to"]
             return await shadow_threads.relay_guest(app, actor, pointer, "/peer/shadow/guest/post", out)
         err = await asyncio.to_thread(operator_thread, request.match_info["id"])
+        mark("operator")
         if err:
             return err
         images, files, err = await keep_attachments(body)
+        mark("attachments")
         if err:
             return err
         res, err = await call(threads.post, actor, request.match_info["id"], body.get("text"), images=images,
                               files=files, reply_to=body.get("reply_to"), embeds=body.get("embeds"))
+        mark("store")
         if err:
             await unkeep_attachments(images, files)
             return err
         t = res["thread"]
         await asyncio.to_thread(link, [t], t["session"])
+        mark("link")
         if actor == thread_store.USER:
             if shadow_threads.remote_guests(t):
                 await asyncio.to_thread(tell_user_message, res, t, ask_qa=body.get("ask_qa") is True)
@@ -1822,7 +1844,13 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
             await asyncio.to_thread(mention_delivery, res, t, actor, guest=True, route=route)
         else:
             await asyncio.to_thread(mention_delivery, res, t, actor, guest=False)
-        return web.json_response(res)
+        mark("deliver")
+        answer = web.json_response(res)
+        mark("encode")
+        log.info("threads.post timing thread=%s actor=%s total=%.3fs %s",
+                 request.match_info["id"], actor, time.monotonic() - began,
+                 " ".join(f"{name}={seconds:.3f}" for name, seconds in marks))
+        return answer
 
     async def resend_or_revert(request, *, reverted: bool):
         """Re-type one user message into the sessions its mentions name
