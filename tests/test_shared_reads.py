@@ -515,11 +515,19 @@ def test_the_sessions_fallback_ceiling_is_per_name(home):
     reads = SharedReads(4.0, overrides=shared_reads.PER_NAME_MAX_AGE)
     assert reads.max_age_for("sessions") == shared_reads.HARD_STALE
     assert shared_reads.HARD_STALE == 300.0
-    assert reads.max_age_for("beads-queues") == 4.0   # the global value, kept
+    # The queues answer outlives one build: its prebuild cycle measured 7.25 s
+    # while the global expiry is 4 s, so most polls rebuilt it on the request
+    # path (claunch-udhfx). The bound it must clear is now two, the 5 s poll
+    # and the 7.25 s cycle.
+    assert reads.max_age_for("beads-queues") == shared_reads.QUEUES_MAX_AGE
+    assert reads.max_age_for("beads-queues") > 7.25
+    assert shared_reads.QUEUES_MAX_AGE > reads.max_age
+    assert reads.max_age_for("profiles") == 4.0       # the global value, kept
     # The mutation this holds: drop the override and sessions falls back to
     # the poll's four seconds, shorter than its 8.1 s build.
     plain = SharedReads(4.0, overrides={})
     assert plain.max_age_for("sessions") == 4.0
+    assert plain.max_age_for("beads-queues") == 4.0
 
 
 def test_the_prebuild_keys_are_the_dashboards_own_polls(home):
