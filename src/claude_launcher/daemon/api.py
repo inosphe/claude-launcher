@@ -1205,6 +1205,12 @@ def build_app(
     app["profile_facts"] = profile_facts.ProfileFacts(interval=facts_interval)
     app.on_startup.append(_start_profile_facts)
     app.on_shutdown.append(_stop_profile_facts)
+    # Dead sessions' metering live files, removed in the background
+    # (claunch-hmzq6): every session-list build lists that directory, and
+    # nothing else ever removed a file from it.
+    app["live_prune"] = {"task": None}
+    app.on_startup.append(_start_live_prune)
+    app.on_shutdown.append(_stop_live_prune)
     # The board backup (claunch-v9bpb): one-way push to each board's own git
     # repo after it has been quiet, plus a daily safety net. Off is a setting,
     # not a code path -- `backup_enabled: false` leaves the dashboard saying so
@@ -2242,6 +2248,29 @@ async def _start_profile_facts(app: web.Application) -> None:
 
 async def _stop_profile_facts(app: web.Application) -> None:
     app["profile_facts"].stop()
+
+
+async def _live_prune_loop() -> None:
+    while True:
+        try:
+            removed = await asyncio.to_thread(metering.prune_live)
+            if removed:
+                log.info("metering: removed %d stale live file(s)", removed)
+        except Exception:  # noqa: BLE001 -- a failed pass waits for the next
+            log.warning("metering: live prune failed", exc_info=True)
+        await asyncio.sleep(metering.LIVE_PRUNE_INTERVAL_S)
+
+
+async def _start_live_prune(app: web.Application) -> None:
+    app["live_prune"]["task"] = asyncio.get_running_loop().create_task(_live_prune_loop())
+
+
+async def _stop_live_prune(app: web.Application) -> None:
+    task = app["live_prune"].pop("task", None)
+    if task is not None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 async def _close_cli_shell(app: web.Application) -> None:

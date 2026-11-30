@@ -1613,6 +1613,60 @@ def parallel_for(session: str, groups: Dict[str, dict]) -> Optional[dict]:
 
 _live_cache: Dict[str, tuple] = {}
 
+#: A live file not rewritten for this long is removed by :func:`prune_live`,
+#: in seconds (claunch-hmzq6).
+#:
+#: The shim rewrites a session's file on every flush while a call is in
+#: flight and once more after its last change, then leaves it alone. A file
+#: this old therefore carries no in-flight count anyone believes
+#: (:data:`LIVE_STALE_S`) and no bin inside the chart's span
+#: (:data:`LIVE_SPAN_S`); what removing it changes is only that the session's
+#: row has no ``live`` key until its next call writes the file again. Nothing
+#: else removed these files: on this machine 2026-11-30 the directory held
+#: 2,818 of them for 46 live sessions, and :func:`live_index` stat-ed every one
+#: on each session-list build (first call 6.57 s, warm 52-150 ms).
+LIVE_PRUNE_AGE_S = 6 * 3600.0
+
+#: How often the daemon runs :func:`prune_live`, in seconds.
+LIVE_PRUNE_INTERVAL_S = 600.0
+
+
+def prune_live(max_age: float = LIVE_PRUNE_AGE_S, now: Optional[float] = None) -> int:
+    """Remove live files (and left-over ``.tmp`` files) older than ``max_age``.
+
+    Returns how many files were removed. Never raises: a file that vanished or
+    cannot be removed is skipped and the next run tries again.
+
+    The age is the file's mtime, re-read just before the unlink so a file the
+    shim rewrote in between is kept. A rewrite that lands after that re-read
+    loses one flush; the shim writes the file again on its next change.
+    """
+    now = time.time() if now is None else now
+    floor = now - max_age
+    removed = 0
+    try:
+        entries = list(os.scandir(live_dir()))
+    except OSError:
+        return 0
+    for entry in entries:
+        name = entry.name
+        if not (name.endswith(".json") or name.endswith(".tmp")):
+            continue
+        try:
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            if entry.stat(follow_symlinks=False).st_mtime >= floor:
+                continue
+            if os.stat(entry.path, follow_symlinks=False).st_mtime >= floor:
+                continue
+            os.unlink(entry.path)
+        except OSError:
+            continue
+        removed += 1
+        with _tail_lock:
+            _live_cache.pop(entry.path, None)
+    return removed
+
 
 def live_index() -> Dict[str, List[dict]]:
     """Every live file, by session: one listing per session-list build.
