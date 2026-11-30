@@ -1082,6 +1082,20 @@ DAEMON_DEFAULTS = {
     # holds one train; this bounds the machine's load, so the default keeps the
     # one-at-a-time behaviour and every receipt records the count it ran under.
     "merge_train_concurrent": 1,
+    # The landing audit on the daemon's clock (daemon/landing_audit_clock.py,
+    # claunch-te1s5): the leader's standby rotation used to be the only reader
+    # that compared its landing queue with the forge, so the comparison stopped
+    # while no rotation ran. This clock runs it every
+    # landing_audit_interval seconds and writes what the report says to write.
+    # landing_audit_enqueue gates the row insertions only (default off: a row
+    # is a landing request a leader acts on); settling a merged row is not
+    # gated -- the queue's own access names the daemon for set.landed.
+    # landing_audit_clock=false turns the whole pass off; base is the ref rows
+    # are judged against.
+    "landing_audit_clock": True,
+    "landing_audit_enqueue": False,
+    "landing_audit_interval": 300.0,
+    "landing_audit_base": "master",
     # World-model simulations (sim/store.py, claunch-efnbt): the pi profiles
     # a new simulation's interpreter (B) and judge (C) run on, and the model
     # of each (one its profile offers; the judge's belongs to the

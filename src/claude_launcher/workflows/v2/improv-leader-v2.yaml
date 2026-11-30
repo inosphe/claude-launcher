@@ -1239,26 +1239,13 @@ body:
               에이전트는 이 값을 켜거나 끄지 않는다 — 사용자가 비상 병합을 말로 지시했으면
               런 페이지 inputs의 「비상 병합」을 켜거나 `claunch cflow2 input
               emergency_merge true --user`를 실행하라고 안내한다.
-              착지 큐와 열린 PR을 대조한다(claunch-k2rgx): 관제 대기의 매 회전에
+              착지 큐와 열린 PR의 대조는 데몬의 landing_audit 클록이 한다
+              (claunch-te1s5). 이 회전은 감사 결과를 보고만 한다: 필요하면
               `uv run --no-sync python tools/landing_audit.py --repo <대상 저장소>`를
-              한 번 읽는다 — 읽기 전용이고 큐에 아무것도 쓰지 않는다.
-              결과의 키마다 처리가 다르다:
-              · `row_missing`(열린 PR인데 큐에 행이 없다): `row_missing_complete`가
-                참일 때만 큐에 넣는다 — 읽지 못한 스코프가 있으면 목록이 불완전하고,
-                그때 만든 행은 이미 착지한 PR을 되살린다. 불완전하면 이번 회전의
-                보고에만 적는다. 넣을 때는 그 PR의 tip(40자
-                `headRefOid`)을 브랜치와 함께 적는다 — 브랜치 이름만으로 넣지
-                않는다(트레인은 tip으로 접두를 쌓는다). 같은 issue의 행이 이미
-                있으면 넣지 않는다.
-              · `row_stale_closed`(큐의 PR이 닫혔다): `label`로 나눈다. `closed`
-                (머지 없이 닫힘)는 이번 회전의 보고에 적고 요청자에게 알린다;
-                `merged`는 큐 정리 대상일 뿐이다 — landed 판정의 정본은 데몬의
-                watch다. 둘 다 자동으로 큐에 다시 넣거나 rejected로 바꾸지 않는다.
-              · `row_stale_base`·`row_base_info`(행의 base가 지금 base와 다르다):
-                그 행은 이번 배치 후보에서 빼고 note에 base를 적는다 — 통합 심사의
-                base 판정과 같은 규칙이다.
-              · `cannot_tell`(읽지 못한 스코프): 대조하지 못한 것으로 보고에만
-                적는다 — 없는 행을 추정해 만들지 않는다.
+              한 번 읽어 결과의 키를 보고에 적되, 큐에 행을 넣거나 행의 상태를
+              옮기지 않는다 — 행 삽입(설정 `daemon.landing_audit_enqueue`)과
+              `merged` 행의 settled 이동은 그 클록의 일이다. `closed`(머지 없이
+              닫힘)와 `cannot_tell`은 이번 회전의 보고에 적고 요청자에게 알린다.
               이 대조는 integrate 선택을 대신하지 않는다: requested 행의 증거가
               찼는지는 위의 규칙 그대로다.
               고를 후보가 없으면 flow_select를 하지 않고 턴을 끝낸다 — `wait`
