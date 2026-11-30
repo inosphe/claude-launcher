@@ -476,6 +476,38 @@ def test_issue_refs_reads_the_workflows_convention():
     assert beads_mod.issue_refs("no reference here") == []
 
 
+def test_issue_refs_skips_the_regex_when_no_text_can_match(monkeypatch):
+    # claunch-n9405: the issue-detail path ran the ISSUE_REF regex over every
+    # session's task text. The "issue:" pre-check must keep the regex off text
+    # that cannot name an issue -- the scan is the function that wraps it.
+    scanned = []
+    real = beads_mod._scan_issue_refs
+    monkeypatch.setattr(
+        beads_mod, "_scan_issue_refs",
+        lambda text: scanned.append(text) or real(text),
+    )
+    assert beads_mod.issue_refs(
+        "no reference here", None, "a task\nwith no refs", "",
+    ) == []
+    assert scanned == []
+
+
+def test_issue_refs_does_not_match_a_partial_word():
+    # "subissue:" contains the "issue:" substring, so the pre-check passes and
+    # the scan runs, but ISSUE_REF's `\b` boundary means it is not a match.
+    # Pinning this keeps a future pattern change from silently invalidating the
+    # pre-check's equivalence.
+    assert beads_mod.issue_refs("subissue: x-1") == []
+
+
+def test_issue_refs_scans_and_dedupes_when_issue_is_present():
+    # Text that does contain "issue:" is scanned exactly as before: first
+    # mention first, deduped across texts.
+    assert beads_mod.issue_refs(
+        "issue: a-1\nissue: b-2", "issue: a-1",
+    ) == ["a-1", "b-2"]
+
+
 def test_match_explains_each_link_and_orders_the_linked_issue_first():
     rows = [
         {"id": "a", "status": "open", "assignee": "s1", "updated_at": "2026-01-01T00:00:00Z"},
