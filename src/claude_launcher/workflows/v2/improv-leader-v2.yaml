@@ -69,6 +69,24 @@ inputs:
     help: >-
       켜면 리더가 트레인·스윕 게이트·영수증 없이 요청 PR을 --match-head-commit으로 바로 병합하는
       루프에 들어간다(런은 끝나지 않는다). 끄면 정상 관제 대기로 돌아간다. 사람만 바꿀 수 있다
+  # claunch-q3fvj: 착지 전 트레인 측정(preview test)의 스위치. 사용자가 정한 이름은
+  # use-preview-test이고, 입력 이름 규칙(cflow2/inputs.NAME_RE)이 '-'를 받지 않아 밑줄로
+  # 쓴다. 사람만 런 도중에 바꾼다(set_by: [user] — 런 페이지 inputs의 체크박스,
+  # `claunch cflow2 input use_preview_test <true|false> --user -t <리더 세션>`).
+  # 통합 창이 열릴 때 body의 cond가 한 번 읽어 그 창의 심사·머지 노드를 고른다 — 창
+  # 도중에 바꾸면 다음 창부터 적용된다. 데몬의 트레인 편성
+  # (daemon/merge_train.collect_requests)도 같은 값을 읽어 false인 리더 런의 착지 행으로는
+  # 트레인을 만들지 않는다. 값이 없는 런(이 입력 이전에 시작한 런)은 true로 읽는다.
+  use_preview_test:
+    type: bool
+    default: true
+    set_by: [user]
+    label: 착지 전 트레인 측정(preview test)
+    help: >-
+      true이면 리더는 claunch merge-train ready의 green 접두에 든 후보만 머지한다. false이면 이 리더의
+      저장소에서 착지 전 트레인 측정을 하지 않는다 — 데몬이 이 리더의 착지 행으로 트레인을 만들지 않고,
+      착지 조건은 머지 충돌 검사·워커의 표적 테스트 영수증·동료 리뷰다. 두 브랜치를 합쳤을 때만 깨지는
+      경우는 착지 후 스윕과 회귀 처리가 맡는다. 런 도중 바꿀 수 있고 다음 통합 창부터 적용된다
 
 returns:
   # 교대 종료: done이지만 ok가 아니므로 다음 회차가 요청되지 않는다.
@@ -125,7 +143,26 @@ rules:
     why: >-
       claunch-7jzp8: 리더가 워커 상태를 메시 질의로 모으면 그 질문과 답이 양쪽
       컨텍스트에 쌓인다. 워커가 쓰는 plan 하나를 읽으면 같은 사실을 한 번에 얻는다.
-    deliver: [intake, integrate-preflight]
+    deliver: [intake, integrate-preflight, integrate-preflight-direct]
+  # claunch-q3fvj: 트레인 측정이 꺼진 런에서 통합 창 밖의 프롬프트(회차 시작, reflect의
+  # 선행 심사)가 트레인을 읽지 않게 한다. 조건부 규칙이라 사람이 값을 바꾸면 다음
+  # 읽기부터 붙거나 빠진다(docs/cflow-v2.md 2.5).
+  preview-test-off:
+    when: "$data.inputs.use_preview_test == false"
+    text: |
+      ── 착지 전 트레인 측정 꺼짐 (use_preview_test=false, claunch-q3fvj) ──
+      이 리더 런의 입력 use_preview_test가 false다. 데몬은 이 리더의 착지 행으로
+      트레인을 만들지 않고, 리더는 `claunch merge-train ready`를 읽지 않는다. 통합 창은
+      integrate-preflight-direct(머지 충돌 검사·워커의 표적 테스트 영수증·동료 리뷰)와
+      integrate-direct로 간다. 두 브랜치를 합쳤을 때만 깨지는 경우는 착지 후 지연
+      스윕과 관제 대기의 handle-regression이 맡는다. reflect의 선행 심사도 트레인을
+      읽지 않고, 후보마다 같은 세 조건만 미리 본다. 이 값은 사람만 바꾼다(런 페이지
+      inputs, `claunch cflow2 input use_preview_test true --user -t <리더 세션>`).
+    why: >-
+      사용자 결정(2026-12-01, claunch-q3fvj): claunch에서 7일간 트레인 측정 590건 중 red로
+      착지를 막은 것은 4건이었고, 착지 1건당 측정 3.8회, 대기 중앙값 42분이었다. 리더 런
+      단위 입력이라 저장소마다 다르게 둔다.
+    deliver: [intake, reflect]
 
 fragments:
   remote-mesh-head: |
@@ -786,6 +823,52 @@ nodes:
       merges는 각 행 {issue, tip, merge_sha}이고, master tip(원격이 있으면 `<remote>/master`와 같음)이 보고에 있다
     effects: [git.merge, git.push, board.write]
 
+  # claunch-q3fvj: use_preview_test=false인 통합 창의 심사와 머지. 트레인 접두 대신
+  # 후보별 착지 조건 셋(머지 충돌 검사·워커의 표적 테스트 영수증·동료 리뷰)으로 정하고,
+  # 머지 직전 대조는 충돌 검사 하나다. 공통 문구는 위 두 노드와 같은 fragment다.
+  integrate-preflight-direct:
+    title: 통합 심사(트레인 측정 없음)
+    prompt: |
+      ${frag:preflight-intake}
+      ${frag:preflight-direct-list}
+      ${frag:preflight-verdicts}
+      ${frag:preflight-direct-reasons}
+      ${frag:preflight-pr}
+      ${frag:ahead-base-push}
+      ${frag:pr-merge}
+      ${frag:subagent-runs}
+      ${frag:remote-mesh-direct}
+    returns:
+      ok: {batch: list, repo: str}
+      empty: {reason: str}
+    done_when: |
+      머지 대상 저장소의 절대경로, 배치에 넣은 후보(issue, branch, tip, 매체, 그리고
+      착지 조건 셋의 판정 — `merge-tree` 종료 코드, 증거 묶음의 표적 테스트 수치,
+      `review-marker` 종료 코드. PR이면 번호·headRefOid·mergeable도), 뺀 후보의 사유가
+      보고에 있다. batch의 행 순서는 착지 큐의 요청 순서다. 넣을 후보가 없으면 결과
+      empty로 관제 대기로 돌아간다.
+    effects: [board.write]
+
+  integrate-direct:
+    title: 배치 머지(트레인 측정 없음)
+    prompt: |
+      ${frag:integrate-head}
+
+      ${frag:integrate-direct-compare}
+      ${frag:integrate-body}
+      ${frag:pr-merge}
+      ${frag:remote-sync}
+      ${frag:subagent-runs}
+      ${frag:remote-mesh-direct}
+    returns:
+      ok: {merges: list, master: str, repo: str}
+      empty: {reason: str}
+      fail: {reason: str, merges: list, repo: str}
+    done_when: |
+      머지 커밋마다 (issue, 매체, tip, merge sha; PR이면 번호와 리뷰 판정)와 머지 후
+      merges는 각 행 {issue, tip, merge_sha}이고, master tip(원격이 있으면 `<remote>/master`와 같음)이 보고에 있다
+    effects: [git.merge, git.push, board.write]
+
   checkpoint-check:
     title: 머지 단계별 검증 작업 기록 확인
     prompt: |
@@ -1380,33 +1463,65 @@ body:
                                 stopped: {continue: null}
                         # level: 같은 상태이거나 원격을 따라갔다 — 바로 심사로
                         - else: []
-                    - {seq: [integrate-preflight], bind: reviewed}
-                    # sync 정지 재확인: 리더가 보고할 일이 없는 기계 판정이라 작업이 아니라
-                    # 대기다. check-batch가 0이면 통과하고, sync 정지 때문에 후보가 거절되면
-                    # (종료 코드 2 = 판정 불가) 머지하지 않고 관제 대기로 돌아간다.
-                    # 스윕 실패는 거절 사유가 아니다(claunch-xavjh.4).
-                    - id: admission
-                      wait:
-                        describe: 후보가 현재 저장소의 머지 허용 정책을 통과한다
-                        probe: [claunch, delayed-sweep, check-batch,
-                                --env, CFLOW_DATA_REVIEWED]
-                        poll: 5
-                        seconds: 60
-                        undecided_max: 1
-                      on:
-                        undecidable: {continue: null}
-                        timeout: {continue: null}
-                    - id: batch
-                      try:
-                        seq:
-                          - {seq: [integrate], bind: merged}
-                      catch:
-                        empty: {continue: null}
-                        fail:
-                          seq: [batch-failed]
-                          bind: merged
-                          on:
-                            nothing_merged: {continue: null}
+                    # claunch-q3fvj: 착지 전 트레인 측정(use_preview_test)은 창이 열릴 때 이
+                    # cond가 한 번 읽는다. 심사·sync 재확인·머지가 한 갈래 안에 있어 창
+                    # 도중에 값이 바뀌어도 트레인 심사의 배치를 트레인 대조 없이 머지하거나
+                    # 그 반대가 되는 일이 없다. 값이 없으면(null) 트레인 갈래다.
+                    - id: preview-gate
+                      cond:
+                        - if: "$data.inputs.use_preview_test == false"
+                          then:
+                            - {seq: [integrate-preflight-direct], bind: reviewed}
+                            - id: admission-direct
+                              wait:
+                                describe: 후보가 현재 저장소의 머지 허용 정책을 통과한다
+                                probe: [claunch, delayed-sweep, check-batch,
+                                        --env, CFLOW_DATA_REVIEWED]
+                                poll: 5
+                                seconds: 60
+                                undecided_max: 1
+                              on:
+                                undecidable: {continue: null}
+                                timeout: {continue: null}
+                            - id: batch-direct
+                              try:
+                                seq:
+                                  - {seq: [integrate-direct], bind: merged}
+                              catch:
+                                empty: {continue: null}
+                                fail:
+                                  seq: [batch-failed]
+                                  bind: merged
+                                  on:
+                                    nothing_merged: {continue: null}
+                        - else:
+                            - {seq: [integrate-preflight], bind: reviewed}
+                            # sync 정지 재확인: 리더가 보고할 일이 없는 기계 판정이라 작업이 아니라
+                            # 대기다. check-batch가 0이면 통과하고, sync 정지 때문에 후보가 거절되면
+                            # (종료 코드 2 = 판정 불가) 머지하지 않고 관제 대기로 돌아간다.
+                            # 스윕 실패는 거절 사유가 아니다(claunch-xavjh.4).
+                            - id: admission
+                              wait:
+                                describe: 후보가 현재 저장소의 머지 허용 정책을 통과한다
+                                probe: [claunch, delayed-sweep, check-batch,
+                                        --env, CFLOW_DATA_REVIEWED]
+                                poll: 5
+                                seconds: 60
+                                undecided_max: 1
+                              on:
+                                undecidable: {continue: null}
+                                timeout: {continue: null}
+                            - id: batch
+                              try:
+                                seq:
+                                  - {seq: [integrate], bind: merged}
+                              catch:
+                                empty: {continue: null}
+                                fail:
+                                  seq: [batch-failed]
+                                  bind: merged
+                                  on:
+                                    nothing_merged: {continue: null}
                     - id: checkpoint-gate
                       try:
                         id: checkpoint-retry
