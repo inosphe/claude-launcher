@@ -115,6 +115,17 @@ def test_landed_has_two_daemon_writers_in_the_integrate_wording():
     # the clock's own rule rides with the wording: only merged rows move
     assert "`label: merged`" in integrate
     assert "`row_stale_base`" in integrate
+    # the watch measures against TARGET, the only env this collection is given,
+    # so the comment beside it must not claim a BASE (claunch-te1s5.1.1 review)
+    landing = chart.meta["collections"]["landing"]
+    assert landing["env"] == {"TARGET": "master"}
+    assert landing["watch"]["probe"][-1] == "$CFLOW_TARGET"
+    common = (Path(__file__).resolve().parents[1]
+              / "src/claude_launcher/workflows/v2/improv-common.yaml")
+    source = common.read_text(encoding="utf-8")
+    assert "landed는 데몬 둘이 쓴다" in source
+    assert "tip이 TARGET에" in source
+    assert "tip이 BASE에" not in source
 
 
 class Leader:
