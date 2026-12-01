@@ -2516,6 +2516,11 @@ async def h_batch(request: web.Request) -> web.Response:
     under the path that asked for it, and a read that fails is reported in
     ``errors`` rather than failing the others -- a batch is a convenience of
     transport, so one bad path must not cost a reader the other eight.
+
+    This endpoint carries paths and nothing per path: no ``read_args``, and
+    so no ``etag`` in, ``etags`` or ``not_modified`` out. A conditional read
+    rides the control socket instead, where each path may carry its own
+    arguments (claunch-j5agx).
     """
     # Taken before the body is read: aiohttp refuses to clone a request whose
     # content has been consumed, and every read below is a clone of this one
@@ -2608,8 +2613,13 @@ async def _batch_one(template: web.Request, path: str, args: Optional[dict] = No
         sub["read_args"] = args
         etag = args.get("etag")
         if isinstance(etag, str) and etag:
-            headers = {pair[0]: pair[1] for pair in sub.headers.items()}
-            headers["If-None-Match"] = etag
+            # Pairs, not a dict: `clone` normalises either into a
+            # CIMultiDict, but a dict keeps only the last value of a repeated
+            # header name (Cookie can be sent twice), and an old
+            # If-None-Match is replaced rather than doubled.
+            headers = [pair for pair in sub.headers.items()
+                       if pair[0].lower() != "if-none-match"]
+            headers.append(("If-None-Match", etag))
             sub = sub.clone(headers=headers)
     match = await template.app.router.resolve(sub)
     handler = getattr(match, "handler", None)
