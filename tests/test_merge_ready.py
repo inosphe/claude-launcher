@@ -985,13 +985,42 @@ def test_a_stale_preview_ref_is_replaced(tmp_path, capsys):
     assert set(_parents(repo, ref)) == {tip, target_tip}
 
 
-def test_a_preview_ref_that_cannot_be_written_does_not_change_the_verdict(tmp_path, capsys):
+def test_a_failed_preview_ref_write_for_another_reason_keeps_the_verdict(tmp_path, capsys):
+    """claunch-hq7aw scopes the new ``2`` to a missing identity: a write that
+    fails for any other reason keeps ``0`` and its printed line, which is the
+    contract the other gates read. The bad ref name here fails ``update-ref``
+    with an identity configured and resolving.
+    """
     repo, tip = _landing_layout(tmp_path)
     _file_landing_receipt(repo, tip)
     code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master",
                          "--preview-ref", "refs/claunch/preview/bad..name")
     assert code == merge_ready.READY, out
-    assert "not written" in out
+    assert "not written" in out and "cannot tell" not in out
+
+
+def test_a_preview_ref_fails_as_a_cannot_tell_without_a_git_identity(
+        tmp_path, capsys, monkeypatch):
+    """The measured case: the daemon starts without ``GIT_CONFIG_GLOBAL``, so
+    ``commit-tree`` answered "Author identity unknown" and the gate still said
+    ``ready`` (claunch-hq7aw). Nothing is left at the ref, so the answer says
+    so."""
+    repo, tip = _landing_layout(tmp_path)
+    _file_landing_receipt(repo, tip)
+    for key in ("user.name", "user.email"):
+        _git(repo, "config", "--unset", key)
+    home = tmp_path / "bare-home"
+    home.mkdir()
+    for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_AUTHOR_NAME",
+                 "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("HOME", str(home))
+
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.CANNOT_TELL, out
+    assert "cannot tell" in out and "not written" in out and "identity" in out
+    assert merge_ready._resolve(repo, f"{merge_ready.PREVIEW_NS}/cand") is None
 
 
 def test_the_preview_ref_is_named_after_the_branch_as_given(tmp_path, capsys):
