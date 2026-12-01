@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 import threading
 import time
@@ -64,6 +65,13 @@ class FakeBr:
         self.comments: dict = {}
         #: edges by the DEPENDING issue, which is where ``br`` stores them
         self.deps: dict = {}
+        #: Whether ``list`` answers each row with its own ``dependencies``
+        #: (``bd`` 1.3.4 does, in the stored shape ``dep list`` uses; ``br``
+        #: listed counts alone). Which listing a test models is exactly what
+        #: :meth:`Board.edges` picks its path on, so tests set this instead
+        #: of letting one shape stand in for both. Off by default: most of
+        #: the edge tests here pin the fan-out path.
+        self.row_edges: bool = False
         self.calls: list = []
         #: Every ``bd init`` this fake was asked for: which database, under
         #: which issue prefix, and the Dolt directory it made.
@@ -79,6 +87,11 @@ class FakeBr:
         self.deps.setdefault(child, []).append(
             {"issue_id": child, "depends_on_id": parent, "type": kind})
         self.issues[child]["dependency_count"] = len(self.deps[child])
+        if self.row_edges:
+            # bd's listing carries the edge in ``dep list``'s stored shape,
+            # on the depending side -- the same rows the fan-out reads.
+            self.issues[child]["dependencies"] = [
+                dict(e) for e in self.deps[child]]
         self.issues[parent]["dependent_count"] = (
             self.issues[parent].get("dependent_count", 0) + 1)
 
@@ -1666,6 +1679,88 @@ def test_edges_are_read_only_where_the_listing_says_there_are_any(repo):
         # `epic` has a dependent, not a dependency -- asking it too would see
         # the one edge twice.
         assert "epic" not in asked and "lone" not in asked
+
+    asyncio.run(run())
+
+
+def test_the_listing_rows_answer_the_edges_without_asking_the_board(repo):
+    """A bd listing carries each row's own edges (claunch-pnu1o), so a poll
+    that already paid for the listing pays nothing for the graph: no ``dep
+    list`` fork, no bulk request. The three paths are ordered rows -> bulk ->
+    fan-out, and this pins the first one answering alone."""
+    br = FakeBr()
+    br.row_edges = True
+    br.add(id="epic")
+    br.add(id="kid")
+    br.add(id="lone")
+    br.link("kid", "epic")
+    board = _board(br, repo)
+    bulk_asked: list = []
+
+    def bulk(root, name):
+        bulk_asked.append(name)
+        return None
+
+    board._local_bulk_read = bulk
+
+    async def run():
+        rows = await board.issues(repo)
+        edges = await board.edges(repo, rows)
+        # Direction and shape survive the listing: child first, same as the
+        # fan-out answers.
+        assert edges == [{"from": "kid", "to": "epic", "type": "parent-child"}]
+        assert [c for c in br.calls if "dep" in c] == []
+        assert bulk_asked == []
+
+    asyncio.run(run())
+
+
+def test_the_edges_the_listing_carries_keep_their_type(repo):
+    """The row's ``dependencies`` is asked for its stored edge, not just its
+    ends: a child with a ``parent-child`` and a ``blocks`` edge keeps both
+    kinds, and neither is folded into the other."""
+    br = FakeBr()
+    br.row_edges = True
+    br.add(id="epic")
+    br.add(id="other")
+    br.add(id="kid")
+    br.link("kid", "epic")                    # parent-child
+    br.link("kid", "other", kind="blocks")
+    board = _board(br, repo)
+
+    async def run():
+        rows = await board.issues(repo)
+        edges = await board.edges(repo, rows)
+        assert sorted((e["to"], e["type"]) for e in edges) == [
+            ("epic", "parent-child"), ("other", "blocks")]
+        assert [c for c in br.calls if "dep" in c] == []
+
+    asyncio.run(run())
+
+
+def test_a_cut_listing_hands_the_read_back_to_the_board(repo, caplog):
+    """A row whose ``dependencies`` list is shorter than its own
+    ``dependency_count`` is what a windowed or truncated listing looks like.
+    Such rows are not trusted: the read falls back to the older paths, and
+    the fallback is logged so a board that keeps cutting its listing is
+    visible instead of quietly drawing a partial graph."""
+    br = FakeBr()
+    br.row_edges = True
+    br.add(id="epic")
+    br.add(id="kid")
+    br.link("kid", "epic")
+    br.issues["kid"]["dependencies"] = []     # the listing cut the edge out
+    br.issues["kid"]["dependency_count"] = 3  # while the count says there are some
+    board = _board(br, repo)
+
+    async def run():
+        rows = await board.issues(repo)
+        with caplog.at_level(logging.INFO, logger=beads_mod.log.name):
+            edges = await board.edges(repo, rows)
+        assert edges == [{"from": "kid", "to": "epic", "type": "parent-child"}]
+        assert [c[c.index("list") + 1] for c in br.calls if "dep" in c] == ["kid"]
+        assert any("asking the board for them" in r.getMessage()
+                   for r in caplog.records), [r.getMessage() for r in caplog.records]
 
     asyncio.run(run())
 

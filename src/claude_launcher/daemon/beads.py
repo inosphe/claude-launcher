@@ -788,6 +788,73 @@ def _parse_first_json(text: str):
 _FLEET_DROPS = ("description", "description_full", "close_reason")
 
 
+# How the board's edges are read, in the order :meth:`Board.edges` tries
+# them (claunch-pnu1o):
+#
+# 1. **the listing's own rows** -- ``bd list --json`` puts each issue's
+#    edges on the row, so a poll that already paid for the listing pays
+#    nothing more. No process, no request.
+# 2. **the bulk read** -- one request per :data:`DEPS_BATCH` ids through
+#    the board's local backend (``bd serve``), 100 ids at a time.
+# 3. **the per-issue fan-out** -- one ``dep list`` per issue, bounded by
+#    :data:`DEPS_CONCURRENCY`. This is the path that measured ~20 concurrent
+#    children of the daemon per poll and starved the board's gate.
+#
+# Each step is used only when the one before it cannot answer completely.
+
+
+def _edges_from_rows(rows: Sequence[dict]) -> Optional[List[dict]]:
+    """The edges the listing already carries, or ``None`` when it cannot.
+
+    ``bd list --json`` answers each row with its own edges in ``dep list``'s
+    stored shape (``issue_id``/``depends_on_id``/``type``) -- measured on this
+    fleet's board: 2,589 edges over 2,220 of 5,566 rows, and every row whose
+    ``dependency_count`` is non-zero carries its list. The direction matches
+    :meth:`Board.edges`: the edge is stored on the depending side, so
+    ``from`` is the child.
+
+    ``None`` means "ask the older paths", and is returned for the two shapes
+    a listing cannot be trusted in:
+
+    * **no row carries ``dependencies`` at all.** A board with no edges and a
+      backend that does not report them look identical from here, and the
+      bulk read can tell them apart for one request.
+    * **a row's list is shorter than its ``dependency_count``** -- what a cut
+      or windowed listing looks like. Equality is not the test: ``bd``'s
+      ``dependency_count`` counts ``blocks`` alone (claunch-nw6b1), so a row
+      with one ``parent-child`` edge reports 0 and a non-empty list.
+    """
+    seen = False
+    for row in rows:
+        deps = row.get("dependencies")
+        if deps is None:
+            continue
+        seen = True
+        if len(deps) < (row.get("dependency_count") or 0):
+            log.info(
+                "beads: the listing carries %d of %s's %d edges; asking the "
+                "board for them instead", len(deps), row.get("id"),
+                row.get("dependency_count"),
+            )
+            return None
+    if not seen:
+        return None
+    out: List[dict] = []
+    for row in rows:
+        for dep in row.get("dependencies") or []:
+            if not isinstance(dep, dict):
+                continue
+            src, dst = dep.get("issue_id"), dep.get("depends_on_id")
+            if not src or not dst:
+                continue
+            out.append({
+                "from": src,
+                "to": dst,
+                "type": dep.get("type") or dep.get("dependency_type") or "",
+            })
+    return out
+
+
 def _page_rows_with_sessions(rows: Sequence[dict], specs: Sequence[tuple],
                             index: MatchIndex) -> List[dict]:
     """One board's rows, projected for the page and tagged with their sessions.
@@ -4340,6 +4407,11 @@ class Board:
         board: a hierarchy is a nicety over a listing that is already useful,
         and a page that showed nothing because one edge read broke would be
         trading the whole board for the ornament.
+
+        Three paths answer, in the order the comment above
+        :func:`_edges_from_rows` lists them: the listing rows the caller
+        already holds, the board's bulk read, then the per-issue fan-out.
+        Each is used only when the one before it cannot answer completely.
         """
         key = str(root) if cache_key is None else cache_key
         now = self._clock()
@@ -4347,6 +4419,10 @@ class Board:
         hit = cache.get(key)
         if hit and now - hit[0] < DEPS_TTL:
             return hit[1]
+        from_rows = _edges_from_rows(rows)
+        if from_rows is not None:
+            cache[key] = (now, from_rows)
+            return from_rows
         bulk = self._local_bulk_read(root, "dependencies")
         if bulk is not None:
             out, complete = await self._bulk_edges(key, root, rows, bulk)
