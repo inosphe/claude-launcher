@@ -15247,21 +15247,29 @@ RAIL_FIELDS = {
     # never drawn on a live page, and only the stub rows of its own check
     # ever reached it (claunch-1ztit.1).
     "provider", "provider_service", "provider_warning_ignored",
+    # Who made the session and who ended it (``daemon/actors.py``), and when
+    # a hold was pinned: the rail's meta line draws "spawned by X"/"killed by
+    # X" from the two actors (``railCreatedText``/``railEndedText`` in app.js)
+    # and the "hold (pinned)" mark from the timestamp. Both helpers return an
+    # empty string for a missing key, so the rail drew none of the three
+    # while they were absent (claunch-w8pwm.1). A few dozen bytes per row.
+    "created_by", "ended_by", "hold_pinned_at",
 }
 
 #: What the session list answers when the caller names no ``fields`` and no
 #: ``view`` (claunch-w8pwm). The default answer was the full row for every
 #: session -- 43.8 MB over 2,822 rows, of which ``prompt_packs`` (26.9 MB) and
 #: ``task`` (10.4 MB) were 85% and neither is read by a list consumer. The
-#: default is now the rail's field set plus the five keys the list readers
-#: name (``cols``/``rows`` for the terminal size chip, ``mesh`` for the filter
-#: echo, ``created_by``/``ended_by`` for the "who made / ended this" tooltip
-#: app.js draws): the fields a list reader actually names, assembled by the
-#: same path that decorates a full row, so ``progress``/``status_checks``/
-#: ``tps`` keep arriving. ``?fields=all`` (and ``?view=rail``) still answer
-#: the full row or the rail's own cut; both are held by
-#: ``tests/test_sessions_list_presets.py``.
-LISTING_FIELDS = RAIL_FIELDS | {"cols", "rows", "mesh", "created_by", "ended_by"}
+#: default is now the rail's field set plus the three keys the list readers
+#: name that the rail does not need (``cols``/``rows`` for the terminal size
+#: chip, ``mesh`` for the filter echo): the fields a list reader actually
+#: names, assembled by the same path that decorates a full row, so
+#: ``progress``/``status_checks``/``tps`` keep arriving. The provenance keys
+#: the detail tooltip draws (``created_by``/``ended_by``) ride in
+#: ``RAIL_FIELDS`` since claunch-w8pwm.1. ``?fields=all`` (and
+#: ``?view=rail``) still answer the full row or the rail's own cut; both are
+#: held by ``tests/test_sessions_list_presets.py``.
+LISTING_FIELDS = RAIL_FIELDS | {"cols", "rows", "mesh"}
 
 
 def _listing_work_cwd(session) -> Optional[str]:
@@ -15350,7 +15358,11 @@ async def _sessions_list(request: web.Request) -> web.Response:
       and is the cheaper way to need one row's everything.
 
     ``?view=rail`` keeps its own contract (``RAIL_FIELDS`` plus the rail's
-    head and digests) and is unaffected. ``?state=`` is unchanged -- its
+    head and digests) and is unaffected. It carries no ``fields`` key at all,
+    including when ``?fields=all`` is also given: the answer is still rail
+    rows, so there is no projection to name (claunch-w8pwm.2). A rail row's
+    keys are ``RAIL_FIELDS`` whatever ``?project=``/``?state=`` filter is
+    applied. ``?state=`` is unchanged -- its
     default is already ``current`` (archived rows left out), and ``state=all``
     adds the archived rows rather than changing the projection.
     """
@@ -15472,9 +15484,11 @@ async def _sessions_list(request: web.Request) -> web.Response:
     # stays that preset, ``fields=all`` is the full row, and a list that names
     # neither is the listing projection. Every projected answer says so in
     # ``fields``, so a caller that finds a key missing can tell it asked for a
-    # cut. The rail answer keeps its own shape and carries no such key.
+    # cut. The rail answer keeps its own shape and carries no such key --
+    # ``?view=rail&fields=all`` answers rail rows, so a marker reading "all"
+    # would misdescribe them (claunch-w8pwm.2).
     if listing.fields == "all":
-        applied_fields = "all"
+        applied_fields = "" if rail_view else "all"
     elif listing.fields:
         applied_fields = listing.fields
     else:
