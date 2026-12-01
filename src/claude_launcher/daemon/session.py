@@ -623,7 +623,35 @@ CATEGORY_FAILED = "failed"
 
 
 def session_category(session) -> str:
-    """Which of the seven partitions ``session`` belongs to."""
+    """Which of the seven partitions ``session`` belongs to.
+
+    The single answer to that question, decided from the state fields alone
+    (``archived_at``, ``exited``, ``held_at``, ``delayed_at``, ``failed_at``,
+    ``paused_at``); it has no side effects and reads nothing else. Everything
+    that partitions sessions asks it, usually once per record it serves.
+    ``git grep -n 'session_category(' src/`` is the check; the callers are:
+
+    * ``session_states`` (the ``StateLists`` index rebuild) and the page
+      check in ``api`` that compares those lists against it;
+    * ``api``'s ``/api/sessions`` rows, the rail, ``in_state`` views and the
+      state boards, and the per-record reads in ``beads``, ``category_api``,
+      ``category_assign``, ``artifact_inventory``, ``plan_api``,
+      ``statsboard`` and ``sysperf``;
+    * ``manager``'s transition judgment, and the daemon's background passes —
+      ``auto_archive``, ``leader_fault``, ``mesh``, ``observer``,
+      ``operators_v2`` and ``ask_nudge`` — with ``cflow2_definition`` and
+      ``gate_registry`` asking it as well;
+    * ``cli_worktree``, outside the daemon.
+
+    (``timeline/collect.py`` defines its own ``session_category`` for API
+    rows and does not call this one.) Each call reads between one and five of
+    the six fields: ``archived_at`` first, ``exited`` for everything else,
+    then ``held_at`` and up to ``delayed_at``/``failed_at``/``paused_at``
+    along the exited branches (``paused`` and ``killed`` read all five). The
+    fields are ``_StateField`` descriptors, so each read goes through
+    ``__get__`` (about 76 ns, claunch-tyuio.2.1); a caller walking a registry
+    pays those reads per row.
+    """
     if getattr(session, "archived_at", None):
         return CATEGORY_ARCHIVED
     if session.exited:
