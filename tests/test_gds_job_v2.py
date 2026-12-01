@@ -884,18 +884,52 @@ def test_agent_call_gives_up_as_the_driver(tmp_path, monkeypatch, capsys):
     code, doc = call("flow_select", {"node": "give-up", "option": "give-up",
                                      "reason": "cannot succeed", "value": GIVE_UP})
     assert code == 0 and doc["result"]["outcome"] == "given_up"
-    code, doc = call("flow_report", {})
-    assert code == 2 and "agent-call serves" in doc["error"]
     # another session may not drive this run
     monkeypatch.setenv("CLAUNCH_SESSION", "someone-else")
     code, doc = call("flow_status", {"scope": SCOPE})
     assert code == 1 and "may not operate it" in doc["error"]
 
 
+def _task_chart():
+    return frontend.compile_text(
+        "cflow: 2\nname: t\n"
+        "nodes:\n  first: {prompt: do it, returns: {ok: {note: str}}}\n"
+        "body:\n  seq:\n    - first\n    - end\n")
+
+
+def test_agent_call_reports_a_task_as_the_driver(tmp_path, monkeypatch, capsys):
+    """The door a pi session driving a task run needs (claunch-pb1jz): reporting
+    a task through `agent-call` is the same engine call and authority the MCP
+    flow_report makes, and another session is refused."""
+    import argparse
+    import json as _json
+
+    from claude_launcher import cli_cflow2
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CLAUNCH_SESSION", SCOPE)
+    runtime.start(_task_chart(), cwd=str(tmp_path), scope=SCOPE, inputs={}, driver=SCOPE)
+
+    def call(tool, args):
+        code = cli_cflow2._cmd_agent_call(argparse.Namespace(tool=tool, args=_json.dumps(args)))
+        return code, _json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+
+    code, doc = call("flow_report", {"node": "first", "value": {"note": "x"}, "text": "did it"})
+    assert code == 0 and doc["ok"] is True
+    assert doc["result"]["status"] == "done" and doc["result"]["outcome"] == "ok"
+
+    # another session may not report this run
+    monkeypatch.setenv("CLAUNCH_SESSION", "someone-else")
+    code, doc = call("flow_report", {"node": "first", "value": {"note": "y"}, "scope": SCOPE})
+    assert code == 1 and "may not operate it" in doc["error"]
+
+
 def test_the_pi_extension_registers_the_flow_tools():
-    from claude_launcher import pi_provider
+    from claude_launcher import cli_cflow2, pi_provider
 
     text = (ROOT / "src" / "claude_launcher" / "pi_tools.mjs").read_text(encoding="utf-8")
     assert 'name: "flow_status"' in text and 'name: "flow_select"' in text
+    assert 'name: "flow_report"' in text
     assert '"cflow2", "agent-call"' in text
-    assert {"flow_status", "flow_select"} <= set(pi_provider.BUILTIN_TOOLS)
+    assert {"flow_status", "flow_select", "flow_report"} <= set(pi_provider.BUILTIN_TOOLS)
+    assert {"flow_status", "flow_select", "flow_report"} <= set(cli_cflow2.AGENT_CALL_TOOLS)

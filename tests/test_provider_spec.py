@@ -991,12 +991,13 @@ def test_pi_tools_can_be_switched_off_per_profile(home):
     p = _profile_on("work", "ds", harness="pi")
     entry = harnesses.get("pi")
     # full_read off: the extension still loads for the cflow tools
-    # (flow_status, flow_select -- claunch-cb3kh) and the env names them
+    # (flow_status, flow_select, flow_report -- claunch-cb3kh, claunch-pb1jz)
+    # and the env names them
     store.set_profile_field(p.name, "harness_options", {"pi": {"tools": {"full_read": False}}})
     cmd = runner.harness_launch_args(p, entry, [])
     assert str(pi_provider.tools_extension_path()) in cmd
     env = runner.harness_child_env(p, entry, base_env={})
-    assert env[pi_provider.ENV_TOOLS] == "flow_status,flow_select"
+    assert env[pi_provider.ENV_TOOLS] == "flow_status,flow_select,flow_report"
     # every builtin off: no extension, an empty set
     store.set_profile_field(p.name, "harness_options", {"pi": {"tools": {
         name: False for name in pi_provider.BUILTIN_TOOLS}}})

@@ -7,12 +7,13 @@
 //    and binaries, and reports the size it returned so the caller can judge
 //    the context it just spent.
 //
-//  - flow_status, flow_select: the cflow v2 agent tools a Claude session gets
-//    from claunch's MCP server. Pi has no MCP, so each call runs
+//  - flow_status, flow_select, flow_report: the cflow v2 agent tools a Claude
+//    session gets from claunch's MCP server. Pi has no MCP, so each call runs
 //    `claunch cflow2 agent-call <tool> <json>` in this session's environment
 //    and directory -- the same engine call, authority and payload as the MCP
 //    tool (claunch-cb3kh: a gds6 job session reads its run and takes its own
-//    give-up door).
+//    give-up door; claunch-pb1jz: a pi session driving a run reports its
+//    tasks, so a run whose first node is a task does not stall there).
 //
 // CLAUNCH_PI_TOOLS names the tools to register (comma-separated); unset means
 // all of them. The launcher sets it from `harness_options.pi.tools`.
@@ -22,7 +23,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { Type } from "@sinclair/typebox";
 
-const FLOW_TOOLS = ["flow_status", "flow_select"];
+const FLOW_TOOLS = ["flow_status", "flow_select", "flow_report"];
 const ALL_TOOLS = ["full_read", ...FLOW_TOOLS];
 
 function enabledTools() {
@@ -136,6 +137,41 @@ function registerFlowTools(pi, enabled) {
       }),
       async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
         return agentCall("flow_select", params ?? {}, (ctx && ctx.cwd) || process.cwd());
+      },
+    });
+  }
+  if (enabled.has("flow_report")) {
+    pi.registerTool({
+      name: "flow_report",
+      label: "Flow Report",
+      description:
+        "Report an active task's result and advance this session's cflow v2 run. " +
+        "'node' is the task's instance id (or its name when only one instance is " +
+        "active). 'outcome' must be one the task's 'returns' declares (default " +
+        "'ok'); 'fail' is always accepted. 'value' must carry that outcome's " +
+        "fields with the declared types (fields marked '?' are optional). 'text' " +
+        "is your prose summary for the journal. A non-ok outcome stops the " +
+        "enclosing sequence and goes to the try/catch that names it. Returns the " +
+        "new flow_status payload. 'select' picks the choice this report opens and " +
+        "'steps' adds more reports/picks in order; a refused step stops the batch.",
+      promptSnippet: "Report an active task of this session's cflow run and advance it",
+      promptGuidelines: [
+        "Report each task with its outcome and exactly the fields that outcome declares; a refused report leaves the run unchanged.",
+      ],
+      parameters: Type.Object({
+        node: Type.Optional(Type.String({ description: "task instance id or task name" })),
+        outcome: Type.Optional(Type.String({ description: "declared outcome (default ok)" })),
+        value: Type.Optional(Type.Record(Type.String(), Type.Any(), { description: "the outcome's fields" })),
+        text: Type.Optional(Type.String({ description: "markdown summary of what happened" })),
+        select: Type.Optional(Type.Record(Type.String(), Type.Any(), {
+          description: "{node, option, reason, value?}: pick in the choice this report opens (as flow_select)",
+        })),
+        steps: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Any()), {
+          description: "more steps after this report, in order: {node, outcome?, value?, text?, select?}",
+        })),
+      }),
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        return agentCall("flow_report", params ?? {}, (ctx && ctx.cwd) || process.cwd());
       },
     });
   }
