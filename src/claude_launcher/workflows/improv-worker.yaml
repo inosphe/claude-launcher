@@ -165,10 +165,12 @@ steps:
         방금 읽은 assignee를 --if-assignee로 붙인다 — 통과하면 잡힌 것이고,
         exit 13이면 그새 보유자가 바뀐 것이니 show로 다시 읽어 take/join을
         재판정한다. 이 보증은 보유자의 생존을 확인하지 않는다 — 살아 있는
-        보유자의 이슈도 값이 같으면 통과하므로, take/join 판정은 오직 위에서
-        읽은 show 결과로 하고 보증을 생존 검사로 쓰지 않는다. --force는 쓰지
-        않는다(살아 있는 claim도 덮는다). 살아
-        있는 다른 세션이 쥐고 있으면 그 assignee를 덮지 않고 join한다 — 이때
+        보유자의 이슈도 값이 같으면 통과하므로, take/join 판정은 `beads show`로
+        읽은 assignee와 그 assignee 세션의 생존(`claunch sessions`) 두 입력으로
+        한다 — assignee가 비었거나 이 세션의 것이거나 그 세션이 종료됐으면 take,
+        살아 있는 다른 세션이 쥐고 있으면 join. 보증을 생존 검사로 쓰지 않는다.
+        --force는 쓰지 않는다(살아 있는 claim도 덮는다). 살아 있는 다른 세션이
+        쥐고 있으면 그 assignee를 덮지 않고 join한다 — 이때
         상태 전이는 보유
         세션의 것이므로 하지 않고, `claunch beads comments add <id> "JOINED:
         $CLAUNCH_SESSION — <이번 목표 요지>"`만 남긴다. assignee가 서지 않으면
@@ -490,8 +492,11 @@ steps:
       붙인다 — 통과하면 잡힌 것이고, exit 13이면 그새 보유자가 바뀐 것이니
       show로 다시 읽어 take/join을 재판정한다. 이 보증은 보유자의 생존을
       확인하지 않는다 — 살아 있는 보유자의 이슈도 값이 같으면 통과하므로,
-      take/join 판정은 오직 위에서 읽은 show 결과로 하고 보증을 생존 검사로
-      쓰지 않는다. --force는 쓰지 않는다(살아 있는 claim도 덮는다). 살아 있는 세션이 붙잡고 있으면 assignee와 상태를 손대지 않고
+      take/join 판정은 `beads show`로 읽은 assignee와 그 assignee 세션의
+      생존(`claunch sessions`) 두 입력으로 한다 — assignee가 비었거나 이 세션의
+      것이거나 그 세션이 종료됐으면 take, 살아 있는 다른 세션이 쥐고 있으면
+      join. 보증을 생존 검사로 쓰지 않는다. --force는 쓰지 않는다(살아 있는
+      claim도 덮는다). 살아 있는 세션이 붙잡고 있으면 assignee와 상태를 손대지 않고
       `claunch beads comments add <id> "JOINED: $CLAUNCH_SESSION — <이번
       목표 요지>"`로 참가만 한다.
       고를 것이 없으면 지어내지 않는다: 「후보 없음」과 그 근거를 보고에
@@ -601,8 +606,11 @@ steps:
       붙인다 — 통과하면 잡힌 것이고, exit 13이면 그새 보유자가 바뀐 것이니
       show로 다시 읽어 take/join을 재판정한다. 이 보증은 보유자의 생존을
       확인하지 않는다 — 살아 있는 보유자의 이슈도 값이 같으면 통과하므로,
-      take/join 판정은 오직 위에서 읽은 show 결과로 하고 보증을 생존 검사로
-      쓰지 않는다. --force는 쓰지 않는다(살아 있는 claim도 덮는다).
+      take/join 판정은 `beads show`로 읽은 assignee와 그 assignee 세션의
+      생존(`claunch sessions`) 두 입력으로 한다 — assignee가 비었거나 이 세션의
+      것이거나 그 세션이 종료됐으면 take, 살아 있는 다른 세션이 쥐고 있으면
+      join. 보증을 생존 검사로 쓰지 않는다. --force는 쓰지 않는다(살아 있는
+      claim도 덮는다).
       살아 있는 세션이 붙잡고 있으면 assignee를 손대지 않고 참가만 한다:
       `claunch beads comments add <id> "JOINED: $CLAUNCH_SESSION — <이번 목표
       요지>"` — 데몬의 adoption 판정과 같은 규칙이고, 이때 상태 전이는 보유

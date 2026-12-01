@@ -3901,6 +3901,13 @@ def test_the_claim_rule_lives_once_and_the_four_claim_sites_read_it():
     assert "다시 읽어 take/join을 재판정한다" in fragment
     assert "이 보증은 보유자의 생존을 확인하지 않는다" in fragment
     assert "보증을 생존 검사로 쓰지 않는다" in fragment
+    # claunch-92p15: the verdict reads two inputs — the assignee from
+    # `beads show` and that assignee session's survival (`claunch sessions`).
+    # The old "only the show result" wording is asserted absent so restoring
+    # it fails here instead of only escaping the new-wording assertion.
+    assert "`claunch sessions`" in fragment
+    assert "두 입력으로 한다" in fragment
+    assert "오직 위에서 읽은 show 결과로" not in fragment
     assert "--force는 쓰지 않는다" in fragment
     for label in wanted:
         assert command in prompts[label], label

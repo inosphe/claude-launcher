@@ -147,6 +147,13 @@ def test_every_take_names_the_holder_it_read(layer):
     Every take site carries the same command and the same reason sentence,
     and each site's completion contract names the guard, so a copy that is
     edited without the other two fails here rather than in a round.
+
+    claunch-92p15: the guarantee is not a liveness check, and the sentence
+    now says what the verdict actually reads — the assignee from ``beads
+    show`` and the survival of that assignee's session (``claunch
+    sessions``). The old wording ("the verdict reads only the show result")
+    is asserted absent as well, so restoring it fails this test instead of
+    only escaping the new-wording assertion.
     """
     path = (
         _bundled("improv-worker") if layer == "bundled"
@@ -167,6 +174,9 @@ def test_every_take_names_the_holder_it_read(layer):
         assert "다시 읽어 take/join을 재판정한다" in text, (layer, site)
         assert "이 보증은 보유자의 생존을 확인하지 않는다" in text, (layer, site)
         assert "보증을 생존 검사로 쓰지 않는다" in text, (layer, site)
+        assert "`claunch sessions`" in text, (layer, site)
+        assert "두 입력으로 한다" in text, (layer, site)
+        assert "오직 위에서 읽은 show 결과로" not in text, (layer, site)
         assert "--force는 쓰지 않는다" in text, (layer, site)
         done = " ".join(str(step.done_when).split())
         assert "--if-assignee 보증" in done, (layer, site)
