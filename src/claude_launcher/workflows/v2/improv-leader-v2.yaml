@@ -298,9 +298,10 @@ fragments:
       파이프로 자르지 마라 — `| tail -1` 은 종료 코드를 필터의 값으로 바꾼다.
       브라우저 하네스는 이 판정의 대상이 아니다(claunch-rq1x6): 하네스는 머지 뒤
       지연 스윕이 그 master tip에서 판정한다.
-      표적 실행의 시간 예산(claunch-hnv43)이 실패 없이 끊은 행도 접두에 든다. 그
-      행의 출력에는 `budget: cannot tell` 줄이 있고, 그 측정은 green으로 세지 않으며
-      착지 후 스윕이 판정한다.
+      표적 실행의 시간 예산(claunch-hnv43)이 끊었거나 모듈을 뺀 행(출력의
+      `budget: cannot tell`·`budget: <N> module(s) left out` 줄)의 처리는 아래 팩
+      절의 「판정」을 따른다.
+    ${pack:test-policy#budget}
   # use_preview_test=false인 회차의 2(claunch-q3fvj): 트레인 대신 후보별 착지 조건 셋.
   preflight-direct-list: |2
        그다음 머지 목록을 정한다. 이 회차는 use_preview_test=false다 — 이 리더의
@@ -316,8 +317,8 @@ fragments:
         테스트를 다시 돌리지 않고, master와 합친 트리도 따로 재지 않는다 — tip이
         master보다 뒤처져 있어도 재측정을 요구하지 않는다. 그 수치가 시간 예산
         (claunch-hnv43)의 판정 불가(`budget: cannot tell`)이거나 예산이 모듈을 뺀
-        실행(`budget: <N> module(s) left out`)이면 착지를 막지 않고 green 증거로도
-        세지 않는다 — 그 부분은 착지 후 스윕이 판정한다.
+        실행(`budget: <N> module(s) left out`)이면 그 처리는 이 단계 끝에 복사된 팩
+        절의 「판정」을 따른다.
        · 동료 리뷰: `claunch gate review-marker --issue <이슈> --cwd <대상 저장소>`가 0이다
         (그 이슈의 마지막 리뷰 마커가 `REVIEWED: pass @ <tip>`). 1이면 리뷰를 지나지 않은
         브랜치다 — deferred로 두고 워커에게 알린다. 2는 판정 불가이고 `미심사`로 deferred다.
@@ -330,6 +331,7 @@ fragments:
       파이프로 자르지 마라 — `| tail -1` 은 종료 코드를 필터의 값으로 바꾼다.
       브라우저 하네스는 이 판정의 대상이 아니다(claunch-rq1x6): 하네스는 머지 뒤
       지연 스윕이 그 master tip에서 판정한다.
+    ${pack:test-policy#budget}
   preflight-verdicts: |
     3. 통과한 후보는 flow_collection set으로 status waiting, 이번에 넣지 않는
        후보는 deferred(사유 note), 거절은 rejected(사유를 워커와 보드에).

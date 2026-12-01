@@ -14,7 +14,13 @@ description: 이 저장소의 테스트를 언제 무엇으로 돌리는가. 계
 (`check_default`를 선언하지 않았다) — 테스트를 쓰거나 돌리는 세션에만 필요하고,
 모든 세션의 오프닝을 이 정책으로 채우면 다른 일을 하는 세션의 컨텍스트만 먹는다.
 
-### 이 팩이 정하지 않는 것 — 다른 팩을 보라
+**스텝에 복사되는 절**: 제목 줄 끝의 `{#id}`가 절 id다. cflow v2 워크플로의 스텝은
+`${pack:test-policy#<절 id>}`로 절을 참조하고, 컴파일러가 그 절을 스텝 문구에
+복사한다(`docs/cflow-v2.md` 2.5.1). 스텝에 복사된 절은 데몬이 기동 때 고정한 판이다.
+이 팩이 오프닝에도 실려 있으면 같은 절을 두 번 받는다. 두 문구가 다르면 그 스텝에서는
+스텝에 복사된 문구를 따른다.
+
+### 이 팩이 정하지 않는 것 — 다른 팩을 보라 {#other-packs}
 
 테스트에 관한 규칙은 이 팩 하나가 아니다. 아래는 이 팩의 범위 밖이고, 해당하는
 상황이면 그 팩을 `prompt_pack`으로 읽어라(사용자 요청을 기다리지 않는다):
@@ -30,7 +36,7 @@ description: 이 저장소의 테스트를 언제 무엇으로 돌리는가. 계
 `non-pytest-project`를 반드시 함께 읽어라** — 이 팩은 pytest 기준으로 쓰였고,
 측정 창을 잡는 절차는 그 팩이 정한다.
 
-### 세 계층 — T0·T1은 느린 꼬리를 제외하고, T2는 browser 하네스를 뺀 전체를 실행한다
+### 세 계층 — T0·T1은 느린 꼬리를 제외하고, T2는 browser 하네스를 뺀 전체를 실행한다 {#tiers}
 
 | 계층 | 시점 | 명령 | 느린 꼬리 |
 |---|---|---|---|
@@ -42,12 +48,12 @@ T0와 T1은 선택 규칙이 같고 실행 위치만 다르다. 워커는 **T0�
 전체 스위트는 리더의 지속 큐가 머지 뒤에 격리된 스냅샷 워크트리에서 돌린다.
 
 T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같은 지연 스윕 job이
-스윕 판정 뒤에 돌리는 착지 후 실행(아래 「브라우저 하네스는 착지 게이트를 정하지
-않는다」)만 판정한다. 표현식의 정본은 `test_tiers.SWEEP_EXPR`이다. 스윕 영수증의
+스윕 판정 뒤에 돌리는 착지 후 실행(절 「브라우저 하네스는 착지 게이트를 정하지
+않는다」, `#browser-post-landing`)만 판정한다. 표현식의 정본은 `test_tiers.SWEEP_EXPR`이다. 스윕 영수증의
 `browser: {excluded, expr, judged_by}`가 제외 사실을 적으므로, green 스윕 영수증을
 하네스까지 통과한 것으로 읽지 않는다.
 
-### 느린 꼬리 — 마커 하나로 정의한다
+### 느린 꼬리 — 마커 하나로 정의한다 {#slow-tail}
 
 - 마커 이름은 `slow_tail`이다. **테스트에 직접 쓰지 않는다.**
 - `tests/conftest.py`의 `pytest_collection_modifyitems`가 원천 마커
@@ -56,7 +62,8 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 - T0·T1의 차이는 `-m "not slow_tail"` 한 줄이다. 꼬리가 필요하면
   `tools/changed_tests.py --with-tail`로 포함해 실행한다. 꼬리를 올린 실행
   (`--with-tail`, 하네스 승격, `full`)도 `-m "not browser"`를 단다 — 꼬리 가운데
-  `worktree`·`slow_shim`만 돌고 `browser`는 아래 별도 job으로 간다.
+  `worktree`·`slow_shim`만 돌고 `browser`는 별도 job으로 간다(절 「브라우저 하네스는
+  착지 게이트를 정하지 않는다」, `#browser-post-landing`).
 - 누락이 없다는 확인은 `tests/test_test_tiers.py`가 한다: 수집된 모든 테스트가
   `slow_tail`과 `not slow_tail` 중 정확히 하나에 속하고, 원천 마커를 가진 테스트는
   모두 꼬리에 있고, `tools/sweep.py`의 명령이 거는 마커 필터는 `-m "not browser"`
@@ -65,7 +72,7 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 - `SOURCE_MARKERS`는 위 세 마커에 고정된다. 마커를 더하거나 빼려면 저장소의 표와
   `tests/test_test_tiers.py`를 함께 바꾼다.
 
-### 선택이 비었을 때 — exit 5를 통과로 바꾸는 조건
+### 선택이 비었을 때 — exit 5를 통과로 바꾸는 조건 {#empty-selection}
 
 선택된 모듈의 테스트가 모두 꼬리여서 pytest가 exit 5(수집된 테스트 없음)를 내면
 `changed_tests.py`는 이를 통과로 기록한다. 통과로 바꾸기 전에 같은 선택(경로와
@@ -75,7 +82,7 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 `-m`이 있어 꼬리를 제외한 실행임을 확인할 수 있다. `--with-tail` 실행은 기존
 영수증을 재사용하지 않는다.
 
-### 실행 모드 — sampling | partial | full
+### 실행 모드 — sampling | partial | full {#run-modes}
 
 `tools/changed_tests.py`(T0, 그리고 T1에서 `preview_land.py`가 실행하는 같은 도구)는
 세 모드 중 하나로 실행한다. **T2(`tools/sweep.py`)는 이 모드를 읽지 않으며 계속
@@ -88,7 +95,7 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 | `full` | `--full` | `pytest tests` 전체, 느린 꼬리 포함. 측정 창은 sweep 클래스로 잡는다 |
 
 `--mode sampling|partial|full`도 같은 뜻이다. `preview_land.py`는 `--test-mode`로 넘긴다.
-`sampling`과 `partial`은 아래 「시간 예산」 절의 상한 안에서 돌고, 예산에 들어가지 않는
+`sampling`과 `partial`은 절 「시간 예산」(`#budget`)의 상한 안에서 돌고, 예산에 들어가지 않는
 모듈은 실행하지 않는다. `full`에는 예산이 없다.
 
 모드를 정하는 순서: **명령줄 인자 → 환경변수 `CLAUNCH_TEST_MODE` → 환경변수 `CI`가
@@ -96,7 +103,7 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 이름이 아니면 실행하지 않고 exit 2로 끝난다. 실행 출력의 `mode    :` 줄이 고른
 모드와 그 근거를 적는다.
 
-### 표본 — 중요도 배수와 시드
+### 표본 — 중요도 배수와 시드 {#sampling}
 
 - 테스트 트리는 `tests/test_tree.yaml`에 선언한다(형식: `src/claude_launcher/test_tree.py`).
 - 노드는 모듈 패턴, 중요도(`critical`·`high`·`normal`·`low`), 대표 테스트(`smoke`),
@@ -140,7 +147,7 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
     모듈마다 더한 값이다. 같은 머신의 다른 부하가 섞인 값이고, `-n` 워커가 있으면 합이
     실행 벽시계 시간보다 크다. junit 보고가 없으면 `null`(모름)이고 `{}`와 다르다.
 
-### 느린 테스트의 유입 기준 — 표시하고 리뷰에서 근거를 요구한다
+### 느린 테스트의 유입 기준 — 표시하고 리뷰에서 근거를 요구한다 {#slow-test-intake}
 
 - 표적 실행은 이번 변경이 추가하거나 수정한 테스트 가운데 건당 junit 시간이 기준을 넘는
   것을 영수증 `slow_new_tests`와 출력의 `SLOW NEW TESTS` 블록에 적는다(claunch-dy7ze,
@@ -175,8 +182,7 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
   max/min 비 p90 3.18). 기준 근처의 표시는 실행마다 달라질 수 있으므로, 근거를 적을 때
   `--durations`나 단독 실행 값을 함께 적는다.
 
-### red 실행의 base 비교는 실패한 id만 base에서 돌린다
-
+### red 실행의 base 비교는 실패한 id만 base에서 돌린다 {#red-base-compare}
 
 - 표적 실행이 red이면 게이트는 merge base의 detached worktree에서 **이 실행이 실패한
   node id만** 다시 돌린다(claunch-3j2lj.2). base에서도 실패한 id는 `preexisting`,
@@ -196,7 +202,7 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
   실행에서만 실패하고 head에서 실패하지 않은 id 7건은 단독 실행에서 통과했다(원인
   미상). 이 id들은 판정에 쓰이지 않는다.
 
-### 시간 예산 — 표적 실행의 테스트 시간 상한(claunch-hnv43)
+### 시간 예산 — 표적 실행의 테스트 시간 상한(claunch-hnv43) {#budget}
 
 - 표적 실행(T0·T1, sampling·partial)은 측정 창을 받은 순간부터 예산 안에서 끝난다.
   예산 값의 순서: `--budget <초>` → 환경변수 `CLAUNCH_TEST_BUDGET` → 기본 300 s.
@@ -234,7 +240,7 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
   그 키를 읽는다. 그래서 예산이 줄인 green은 `--full`·`--with-tail`·예산을 끈 실행의
   판정으로 쓰이지 않는다. 예산이 아무것도 빼지 않은 실행은 원래 키에 기록된다.
 
-### 브라우저 하네스는 playwright를 찾을 때만 돈다
+### 브라우저 하네스는 playwright를 찾을 때만 돈다 {#browser-playwright}
 
 - `tests/web/*_browser.cjs` 하네스는 `test_browser_harness`가 playwright를 찾을 때만
   실행된다. 찾지 못하면 전부 `pytest.skip`이고, **그 실행의 초록에는 그 결과가 들어
@@ -301,21 +307,31 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 - **켠 상태에서 빨간 하네스는 실제 회귀다.** 시간 초과는 위 규칙대로 skip이므로
   빨간 하네스는 assertion이나 그 밖의 실패다. skip은 그 실패를 게이트에 보이지 않게
   한다 — 하네스가 조용히 안 돌게 되는 사고가 이 저장소에서 실제로 있었다.
-  착지 경로에서는 돌리지 않는다. 판정은 아래 착지 후 실행이 하네스별 직전 측정값과 비교해 한다.
+  착지 경로에서는 돌리지 않는다. 판정은 착지 후 실행(절 「브라우저 하네스는 착지 게이트를
+  정하지 않는다」, `#browser-post-landing`)이 하네스별 직전 측정값과 비교해 한다.
 
-### 브라우저 하네스는 착지 게이트를 정하지 않는다 — 착지 뒤에 판정한다
+### 표적 실행은 브라우저 하네스를 돌리지 않는다 {#browser-not-in-targeted}
 
-하네스의 판정은 같은 트리에서도 실행마다 바뀐다(15 s `waitForFunction` 예산, 원인
-미상). 그래서 착지 경로(`changed_tests` 표적 실행, self-merge 게이트, `merge_ready`)와
-T2 스윕(`tools/sweep.py`, claunch-x221m)은 하네스를 돌리지 않고 기다리지도 않는다. 사용자 결정(th-19b1e5, claunch-rq1x6): job이
-워크플로를 세우지 않는다. base 실행·3회 반복·재시도는 하지 않는다. 대기 시간에는
-상한을 둔다.
+표적 실행(`changed_tests`)은 하네스를 돌리지 않고 기다리지도 않는다. 모든 명령은
+`-m`을 단다: 꼬리 제외(`not slow_tail`) 또는 꼬리를 올린 실행의 `not browser`.
+`--list`가 출력하는 명령도 같다.
 
-- `changed_tests`의 모든 명령은 `-m`을 단다: 꼬리 제외(`not slow_tail`) 또는 꼬리를
-  올린 실행의 `not browser`. `--list`가 출력하는 명령도 같다.
 - 영수증에 `browser: {run: false, reason: "separate job", required: <변경이 하네스에
   닿는가>, command: <손으로 돌리는 명령>}`이 실린다. `required`가 `null`이면 모름이고
   `false`와 다르다.
+- green 표적 영수증은 하네스에 대한 판정을 담지 않는다. 판정은 착지 후 job이 한다
+  (절 「브라우저 하네스는 착지 게이트를 정하지 않는다」, `#browser-post-landing`).
+- 손으로 돌린 하네스 결과는 착지 근거로 쓰지 않는다.
+- 착지 절차는 하네스를 기다리지 않는다(사용자 결정 th-19b1e5).
+
+### 브라우저 하네스는 착지 게이트를 정하지 않는다 — 착지 뒤에 판정한다 {#browser-post-landing}
+
+하네스의 판정은 같은 트리에서도 실행마다 바뀐다(15 s `waitForFunction` 예산, 원인
+미상). 그래서 T2 스윕(`tools/sweep.py`, claunch-x221m)은 하네스를 돌리지 않고, 착지 경로는
+하네스를 기다리지 않는다(표적 실행의 규칙은 절 「표적 실행은 브라우저 하네스를 돌리지
+않는다」, `#browser-not-in-targeted`). job은 워크플로를 세우지 않는다(claunch-rq1x6).
+base 실행·3회 반복·재시도는 하지 않는다. 대기 시간에는 상한을 둔다.
+
 - `merge_ready`는 하네스에 닿는 브랜치에 `browser: not run here ...` 정보 줄을 붙인다.
   이 줄은 종료 코드를 바꾸지 않는다. 종전의 exit 6(browser job 막힘)과
   `--browser-skip`은 없어졌다. `--browser-skip`은 옛 워크플로 사본을 위해 인자로만
@@ -405,18 +421,19 @@ T2 스윕(`tools/sweep.py`, claunch-x221m)은 하네스를 돌리지 않고 기�
   `test_every_harness_opens_its_browser_on_the_budget`와
   `test_no_harness_wait_names_a_literal_timeout`이 이 규칙을 하네스마다 검사한다.
 
-### 테스트를 쓸 때의 규칙
+### 테스트를 쓸 때의 규칙 {#writing-tests}
 
 - **표적만 돌린다.** 전체 스위트는 워커의 몫이 아니다.
 - **변이로 확인한다.** 새 가드·새 단언을 넣었으면 그것이 무는지 확인한다: 대상 하나를
   되돌려 새 테스트가 **그 자리에서** 빨강인지 잰다. 여러 자리를 한 번에 확인하고
   「다 문다」고 넘기지 않는다 — 자리마다 따로 잰다.
 - **무엇이 바뀌면 빨강이어야 하는지 먼저 정한다.** 그 변화를 실제로 일으켜 새
-  테스트가 빨강인지 확인한다. 문구만 바꿨을 때 빨강이 나는 테스트는 아래 절의 대상이다.
+  테스트가 빨강인지 확인한다. 문구만 바꿨을 때 빨강이 나는 테스트는 절 「산문 문구를 단언하는 테스트를
+  쓰지 않는다」(`#no-prose-asserts`)의 대상이다.
 - **검사가 무엇을 재는지 이름이 말하게 한다.** 「문서를 잰다」는 이름의 테스트가
   실제로는 실행을 재고 있으면, 다음 사람이 잘못된 것을 믿는다.
 
-### 테스트는 호스트 벽시계의 순서를 단언하지 않는다
+### 테스트는 호스트 벽시계의 순서를 단언하지 않는다 {#no-wallclock-order}
 
 호스트의 벽시계(`time.time()`, `datetime.now()`)는 뒤로 갈 수 있다. 이 저장소의
 머신(WSL2)에서는 약 32 s마다 0.55~0.61 s 뒤로 이동했다(원인 미상, claunch-qf4vx.1,
@@ -443,7 +460,7 @@ claunch-gkdp7). 그래서 아래 두 모양의 단언은 코드 변경 없이 �
 벽시계가 다음 초로 넘어가기를 기다리는 루프(`while wall_seconds() == stamp`)는 이
 문제를 해결하지 않는다. 루프가 끝난 뒤에 역행이 오면 같은 초로 돌아간다.
 
-### 산문 문구를 단언하는 테스트를 쓰지 않는다
+### 산문 문구를 단언하는 테스트를 쓰지 않는다 {#no-prose-asserts}
 
 사람이나 에이전트가 읽는 글(워크플로 노드의 prompt·instructions·title·done_when,
 프롬프트 팩 본문, 스킬 문서, `CLAUDE.md`·`AGENTS.md`·`docs/`, YAML 주석)에 어떤

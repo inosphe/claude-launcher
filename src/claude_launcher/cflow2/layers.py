@@ -27,7 +27,7 @@ import shutil
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -44,6 +44,9 @@ LAYER_PACKAGE = "package"
 LAYER_FILE = "file"
 
 PROJECT_V2 = Path(".claunch") / "workflows" / "v2"
+#: where :func:`pin_package` keeps its copy of the shipped prompt packs, under
+#: the pinned directory; also the name prefix of those files in the digests
+PACK_DIR = "prompt_packs"
 
 #: compiled charts by (path as given, its stat, :func:`layer_stamp`) -- an
 #: ``include``/``call`` resolves by name from the layer files, so their stamp
@@ -100,8 +103,10 @@ def _digests(base: Path) -> Dict[str, str]:
 
 
 def _layer_files(base: Path):
-    """``(path, name)`` for a layer directory: its definitions and, under the
-    ``layouts/`` name prefix, its layout files."""
+    """``(path, name)`` for a package layer directory: its definitions,
+    under the ``layouts/`` name prefix its layout files, and under the
+    ``prompt_packs/`` prefix the shipped packs that go with it
+    (:func:`_pack_source`)."""
     try:
         paths = sorted(base.glob("*.yaml"))
     except OSError:
@@ -114,6 +119,12 @@ def _layer_files(base: Path):
         paths = []
     for path in paths:
         yield path, f"{layouts.LAYOUT_DIR}/{path.name}"
+    try:
+        paths = sorted(_pack_source(base).glob("*.md"))
+    except OSError:
+        paths = []
+    for path in paths:
+        yield path, f"{PACK_DIR}/{path.name}"
 
 
 def pin_package(dest: Union[str, Path]) -> Path:
@@ -137,6 +148,13 @@ def pin_package(dest: Union[str, Path]) -> Path:
         layout_dest.mkdir()
         for path in sorted(layout_src.glob("*.yaml")):
             shutil.copy2(path, layout_dest / path.name)
+    # So are the shipped prompt packs: a definition inlines their sections
+    # (${pack:}, claunch-5flfc), and a pack edited or a section id removed on
+    # disk must not change or break a pinned definition before the restart.
+    pack_dest = tmp / PACK_DIR
+    pack_dest.mkdir()
+    for path in sorted(_pack_source(src).glob("*.md")):
+        shutil.copy2(path, pack_dest / path.name)
     shutil.rmtree(dest, ignore_errors=True)
     os.replace(tmp, dest)
     _PINNED = (dest, _digests(dest), time.time())
@@ -199,6 +217,10 @@ def drift_of(name: str, cwd: Optional[str] = None) -> List[str]:
     names = {name} | set(_DEPS.get(str(path), ()))
     out = []
     for dep in sorted(names):
+        if dep.startswith(f"{PACK_DIR}/"):
+            if dep in moved:
+                out.append(dep)
+            continue
         hit = find(dep, cwd)
         if hit is not None and hit.parent == package_dir() and hit.name in moved:
             out.append(hit.name)
@@ -268,30 +290,59 @@ def resolver(cwd: Optional[str] = None):
     return lambda name: find(name, cwd)
 
 
+def shipped_pack_dir() -> Path:
+    """The packs claunch ships, as a ``${pack:}`` reference reads them: the
+    copy :func:`pin_package` made beside the definitions once it ran, the
+    package's ``prompt_packs/`` before (claunch-5flfc)."""
+    from .. import prompt_packs
+
+    return _PINNED[0] / PACK_DIR if _PINNED is not None else prompt_packs.PACKAGE_DIR
+
+
+def _pack_source(base: Path) -> Path:
+    """The shipped packs that belong with the package layer ``base``: the
+    package's own directory for the live layer, the pinned copy's
+    ``prompt_packs/`` for a pinned one."""
+    from .. import prompt_packs
+
+    return prompt_packs.PACKAGE_DIR if base == live_package_dir() else Path(base) / PACK_DIR
+
+
 def pack_dirs(cwd: Optional[str] = None) -> List[Path]:
     """Where a ``${pack:}`` reference reads prompt packs, nearest first: the
     workspace's ``.claunch/prompts`` (``cwd`` is the workspace, as for the
-    project layer) and the packs claunch ships -- the order
-    ``prompt_packs.pack_copy`` reads them in."""
+    project layer) and the packs claunch ships (:func:`shipped_pack_dir`) --
+    the order ``prompt_packs.pack_copy`` reads them in."""
     from .. import prompt_packs
 
     return [prompt_packs.install_dir(Path(cwd or request_context.cwd())),
-            prompt_packs.PACKAGE_DIR]
+            shipped_pack_dir()]
 
 
 def pack_resolver(cwd: Optional[str] = None):
-    """A ``resolve_pack`` for :mod:`frontend` bound to ``cwd``: the copy a
-    session created in that workspace is given (``prompt_packs.pack_copy``),
-    ``None`` for a pack that is neither installed there nor shipped."""
+    """A ``resolve_pack`` for :mod:`frontend` bound to ``cwd``: the
+    workspace's installed copy (an edit there wins, as in
+    ``prompt_packs.pack_copy``), else the shipped copy from
+    :func:`shipped_pack_dir` marked ``prompt_packs.PACKAGE``; ``None`` for a
+    pack that is neither."""
     from .. import prompt_packs
 
     workspace = Path(cwd or request_context.cwd())
 
     def resolve(pack_id: str):
         try:
-            return prompt_packs.pack_copy(workspace, pack_id)
+            pack_id = prompt_packs.check_id(pack_id)
         except prompt_packs.PackError:
             return None
+        for pack in prompt_packs.installed(workspace):
+            if pack.id == pack_id:
+                return pack
+        path = shipped_pack_dir() / f"{pack_id}.md"
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        return replace(prompt_packs.parse(pack_id, raw), source=prompt_packs.PACKAGE)
     return resolve
 
 
@@ -341,6 +392,18 @@ def _recording(cwd: Optional[str], seen: set):
     return resolve
 
 
+def _deps(seen: set, chart: ir.Chart) -> frozenset:
+    """What :func:`drift_of` checks for one compiled file: the definition
+    names it resolved and, as ``prompt_packs/<pack>.md``, the shipped packs
+    whose sections it inlined (``meta.packs``, claunch-5flfc)."""
+    from .. import prompt_packs
+
+    packs = {f"{PACK_DIR}/{ref.partition('#')[0]}.md"
+             for ref, where in (chart.meta.get("packs") or {}).items()
+             if where.get("source") == prompt_packs.PACKAGE}
+    return frozenset(seen) | frozenset(packs)
+
+
 def _compile(path: Path, cwd: Optional[str]) -> ir.Chart:
     from . import frontend, layouts
 
@@ -351,7 +414,7 @@ def _compile(path: Path, cwd: Optional[str]) -> ir.Chart:
         chart = frontend.compile_file(path, resolve_include=_recording(cwd, seen),
                                       resolve_layout=layouts.resolver(cwd),
                                       resolve_pack=pack_resolver(cwd))
-        _DEPS[str(path)] = frozenset(seen)
+        _DEPS[str(path)] = _deps(seen, chart)
         return chart
     key = (str(path), st.st_mtime_ns, st.st_size, layer_stamp(cwd))
     with _COMPILED_LOCK:
@@ -363,7 +426,7 @@ def _compile(path: Path, cwd: Optional[str]) -> ir.Chart:
                                   resolve_layout=layouts.resolver(cwd),
                                   resolve_pack=pack_resolver(cwd))
     with _COMPILED_LOCK:
-        _DEPS[str(path)] = frozenset(seen)
+        _DEPS[str(path)] = _deps(seen, chart)
         _COMPILED[key] = chart
         while len(_COMPILED) > _COMPILED_MAX:
             _COMPILED.popitem(last=False)

@@ -25,6 +25,8 @@ import pytest
 import yaml
 
 import claude_launcher
+from claude_launcher import prompt_packs
+from claude_launcher.cflow2 import frontend, layers
 
 WORKFLOWS = Path(claude_launcher.__file__).parent / "workflows"
 GATED = [
@@ -87,6 +89,13 @@ def test_the_worker_v2_has_no_browser_nodes_or_exit_six_route():
     assert "browser_blocked" not in doc["nodes"]["merge-ready"]["returns"]["ok"]
 
 
-def test_the_worker_v2_says_where_the_harnesses_are_judged():
-    text = "\n".join(_strings(_doc("v2/improv-worker-v2.yaml")))
-    assert "tools/browser_job.py --post-landing" in text
+def test_the_worker_v2_says_where_the_harnesses_are_judged(tmp_path):
+    """The targeted test step carries the test-policy section on what a targeted
+    run does with the harnesses, inlined at compile time (claunch-5flfc); the
+    expected text is read from the pack, not restated here."""
+    path = WORKFLOWS / "v2/improv-worker-v2.yaml"
+    chart = frontend.compile_file(path, resolve_include=lambda n: layers.find(n, str(tmp_path)),
+                                  resolve_pack=layers.pack_resolver(str(tmp_path)))
+    section = prompt_packs.sections(prompt_packs.shipped("test-policy"))["browser-not-in-targeted"]
+    [step] = [n for nid, n in chart.nodes.items() if nid.endswith("targeted-test")]
+    assert section.text in step.get("prompt")
