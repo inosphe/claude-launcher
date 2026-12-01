@@ -88,6 +88,8 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
 | `full` | `--full` | `pytest tests` 전체, 느린 꼬리 포함. 측정 창은 sweep 클래스로 잡는다 |
 
 `--mode sampling|partial|full`도 같은 뜻이다. `preview_land.py`는 `--test-mode`로 넘긴다.
+`sampling`과 `partial`은 아래 「시간 예산」 절의 상한 안에서 돌고, 예산에 들어가지 않는
+모듈은 실행하지 않는다. `full`에는 예산이 없다.
 
 모드를 정하는 순서: **명령줄 인자 → 환경변수 `CLAUNCH_TEST_MODE` → 환경변수 `CI`가
 참 값이면 `full` → 그 밖(로컬 데몬 세션)은 `sampling`.** `CLAUNCH_TEST_MODE`가 모드
@@ -183,6 +185,43 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
   0건이다. base 실행 시간은 선택 전체 634–1,293 s, id만 6–14 s였다. base 전체
   실행에서만 실패하고 head에서 실패하지 않은 id 7건은 단독 실행에서 통과했다(원인
   미상). 이 id들은 판정에 쓰이지 않는다.
+
+### 시간 예산 — 표적 실행의 테스트 시간 상한(claunch-hnv43)
+
+- 표적 실행(T0·T1, sampling·partial)은 측정 창을 받은 순간부터 예산 안에서 끝난다.
+  예산 값의 순서: `--budget <초>` → 환경변수 `CLAUNCH_TEST_BUDGET` → 기본 300 s.
+  `0`·`off`는 예산을 끈다. 실행 출력의 `budget  :` 줄이 값과 그 근거를 적는다.
+- 예산이 적용되지 않는 실행: `--full`, 손으로 준 `--with-tail`, `tools/sweep.py`(T2).
+  하네스 승격(`tail_reason: "harness"`)은 예산 안에서 돈다.
+- **선택 단계**: 모듈마다 예측 시간을 매기고 예산에 들어가는 모듈만 실행한다. 빼는
+  단위는 모듈이다. 예측의 출처는 순서대로 가장 가까운 스윕 junit의 테스트별 시간,
+  최근 표적 영수증의 `module_seconds`, 그 스윕의 모듈 평균, 기본값(테스트당 0.25 s,
+  수집하지 않은 모듈은 13 s)이다. `critical` 노드의 모듈은 항상 실행한다. 나머지는
+  선택 규칙(`1`·`include` → `2` → `2b` → `3b` → `2c/3a`), 중요도, 시드 순서로
+  넣는다. 같은 시드와 같은 시간 자료에서는 같은 목록이 나온다.
+- sampling 1단계는 2단계 몫으로 60 s를 남기고, 마지막 단계는 base 비교 몫으로 20 s를
+  남긴다. 2단계는 1단계 실패 모듈을 항상 넣고 남은 시간 안에서 `declared`,
+  `selection-node` 순서로 넣는다. 2단계와 base 비교는 같은 예산을 나눠 쓴다.
+- **중단**: 예산이 끝나면 pytest의 프로세스 그룹에 SIGINT를 보내고 20 s 안에 끝나지
+  않으면 프로세스 트리를 종료한다. 종료한 실행의 junit은 지운다. base 비교도 같은
+  시각에 끊는다(영수증 `budget.base: "cut off"`).
+- **판정**:
+  - 중단 전에 실패를 본 실행은 red다(exit 1, `budget.verdict: "red_at_cutoff"`).
+    base 비교를 하지 못했으면 기존 실패도 새 실패로 센다.
+  - 실패 없이 중단된 실행은 `cannot_tell`이다(exit 2, 영수증 `exit_code: 2`,
+    `budget.verdict: "cannot_tell"`). green이 아니고 재사용되지 않는다. 착지는
+    막지 않는다: `merge_ready.py`와 `preview_land.py`가 사람의 `skip` 판정과 같이
+    통과시키고 `budget: cannot tell ...` 줄을 판정 출력에 남긴다. 그 실행의 판정은
+    착지 후 스윕이 맡는다.
+  - 예산이 모듈을 뺐지만 남은 실행이 통과하면 green이다(`budget.verdict:
+    "trimmed"`). 판정 출력에 `budget: N module(s) left out ...` 줄이 붙는다.
+- **영수증**: `budget`에 `seconds`, `source`, `passes`(단계마다 `target_seconds`,
+  `predicted_seconds`, `actual_seconds`, `whole_seconds`, `dropped`), `dropped`(뺀
+  모듈마다 테스트 수·예측 초·단계·이유), `cut_off`, `base`, `verdict`가 있다.
+- **영수증 키**: 예산이 모듈을 빼거나 실행을 끊은 영수증은 원래 키에 `+budget`을
+  붙인 키(`sampling:0.25+budget`, partial은 `budget`)에 기록된다. 예산을 쓰는 조회만
+  그 키를 읽는다. 그래서 예산이 줄인 green은 `--full`·`--with-tail`·예산을 끈 실행의
+  판정으로 쓰이지 않는다. 예산이 아무것도 빼지 않은 실행은 원래 키에 기록된다.
 
 ### 브라우저 하네스는 playwright를 찾을 때만 돈다
 
