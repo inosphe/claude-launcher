@@ -353,7 +353,18 @@ def session_axis(client, session: str, here_repo: str):
     if not session:
         return Axis("session", None, "no session name -- pass --session or run this inside the session")
     try:
-        info = client.get(f"/api/sessions/{session}")
+        # The name is caller input (``--session``, ``$CLAUNCH_SESSION``) and
+        # this axis, ``_access_of`` and the two reads in ``main`` all build a
+        # path from it. A space or a control character used to raise
+        # ``http.client.InvalidURL`` inside ``urllib`` before the request left
+        # -- not a ``DaemonClientError``, so it escaped the gate instead of
+        # being folded into "cannot tell" (claunch-1wjgd.1). Encoding keeps the
+        # failure where it belongs: the daemon answers "no such session" and
+        # the axis reports it as unmeasurable. Rejecting names that do not look
+        # like session names is the alternative the issue axis already ruled
+        # out (claunch-1wjgd): it would fold a valid-but-unusual name into
+        # "unmeasurable" without asking.
+        info = client.get(f"/api/sessions/{quote(session, safe='')}")
     except daemon_client.DaemonClientError as exc:
         return Axis("session", None, f"cannot read the record for {session!r}: {_oneline(exc)}")
     registered = str((info or {}).get("cwd") or "") if isinstance(info, dict) else ""
@@ -545,7 +556,10 @@ def _access_of(client, name: str):
     ``default_access`` -- while an explicit ``rw`` is honoured.
     """
     try:
-        info = client.get(ACCESS_PATH.format(name=name))
+        # Same encoding as ``session_axis``: the name goes into a path segment
+        # here too, and an unencoded space raised ``InvalidURL`` past this
+        # function's ``DaemonClientError`` catch (claunch-1wjgd.1).
+        info = client.get(ACCESS_PATH.format(name=quote(name, safe="")))
     except daemon_client.DaemonClientError as exc:
         return None, _oneline(exc)
     if not isinstance(info, dict):
@@ -653,7 +667,9 @@ def check(args: argparse.Namespace) -> int:
     issue_id = args.issue
     if not issue_id and args.session and not getattr(args, "no_issue", False):
         try:
-            info = client.get(f"/api/sessions/{args.session}")
+            # ``--session`` is caller input; encoding keeps an unusable value
+            # from raising ``InvalidURL`` past the gate (claunch-1wjgd.1).
+            info = client.get(f"/api/sessions/{quote(args.session, safe='')}")
             if isinstance(info, dict):
                 issue_id = str(info.get("issue") or "")
         except daemon_client.DaemonClientError:
@@ -666,7 +682,9 @@ def check(args: argparse.Namespace) -> int:
     expected_db = ""
     if args.session and args.session == os.environ.get("CLAUNCH_SESSION"):
         try:
-            info = client.get(f"/api/sessions/{args.session}")
+            # Encoded like the read above -- both take an environment value
+            # (claunch-1wjgd.1).
+            info = client.get(f"/api/sessions/{quote(args.session, safe='')}")
         except daemon_client.DaemonClientError:
             info = None
         if isinstance(info, dict) and info.get("work_cwd_error"):
