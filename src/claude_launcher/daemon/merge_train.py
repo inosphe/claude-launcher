@@ -5,7 +5,9 @@ Each tick:
 1. read the unsettled landing rows (requested, waiting, deferred) of every
    ``improv-leader-v2`` run this daemon's merger sessions drive
    (:func:`merge_status.session_candidates` / :func:`merge_status.leader_runs`),
-   grouped by repository (git common dir);
+   grouped by repository (git common dir). A run whose ``use_preview_test``
+   input is false gives none (claunch-q3fvj); a repository left with no rows
+   that way gets a note saying so;
 2. for each repository whose checkout's ``tools/preview_land.py`` has
    ``--train`` (claunch-ary2g.1.1), reconcile the store with those rows and the
    target's tip: new rows queue, a changed tip is ``invalid`` -- and a running
@@ -114,7 +116,15 @@ def collect_requests(manager, mesh=None, *, runs_of=None, common_of=None
 
     ``rows`` carry ``issue, tip, seq, branch, status, leader, at`` -- every
     landing row of every leader run of the repository; the store drops the
-    settled ones. Called off the event loop (reads run state and git)."""
+    settled ones. Called off the event loop (reads run state and git).
+
+    A leader run whose ``use_preview_test`` input is false gives no rows
+    (claunch-q3fvj): that leader merges without reading the train, so a train
+    built from its rows would hold the test window for a measurement nobody
+    reads. Its session is listed under ``preview_off`` instead, a key the
+    entry carries only when such a run exists. Each run follows its own value,
+    so two leaders of one repository may differ: the train holds the rows of
+    the leaders that read it."""
     from . import merge_status
 
     if runs_of is None:
@@ -136,6 +146,9 @@ def collect_requests(manager, mesh=None, *, runs_of=None, common_of=None
             continue
         entry = out.setdefault(common, {"checkout": cwd, "rows": []})
         for run in runs:
+            if run.get("preview_test") is False:
+                entry.setdefault("preview_off", []).append(cand["session"])
+                continue
             for item in run.get("landing") or []:
                 entry["rows"].append({"issue": item.get("issue"), "tip": item.get("tip"),
                                       "seq": item.get("seq") or 0,
@@ -143,6 +156,16 @@ def collect_requests(manager, mesh=None, *, runs_of=None, common_of=None
                                       "status": item.get("status") or "",
                                       "leader": cand["session"], "at": item.get("at") or ""})
     return out
+
+
+def preview_off_note(sessions: List[str]) -> str:
+    """The repository note when ``sessions`` turned the train off and no
+    leader run that reads the train has a landing row here."""
+    from .merge_status import PREVIEW_TEST_INPUT
+
+    return (f"{PREVIEW_TEST_INPUT}=false on the {LEADER_WORKFLOW} run of "
+            f"{', '.join(sorted(set(sessions)))}: no pre-landing train; that leader "
+            f"merges without one (claunch-q3fvj)")
 
 
 def runner_argv(database, train_id: str, scratch, python: Optional[str] = None, *,
@@ -298,6 +321,12 @@ class Clock:
                 if train and train["pid"]:
                     log.info("merge train %s superseded; stopping runner %s", tid, train["pid"])
                     self._stop(train["pid"])
+            if entry.get("preview_off") and not entry["rows"]:
+                # Said in the store so `claunch merge-train status` tells "turned
+                # off" from "waiting for a measurement"; :meth:`pick` passes a
+                # repository with a note (claunch-q3fvj).
+                store.note_repo(common, checkout, target, base,
+                                note=preview_off_note(entry["preview_off"]))
         for train in store.running():
             if train["pid"] and self._alive(train["pid"]):
                 continue

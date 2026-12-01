@@ -646,6 +646,104 @@ def test_collect_requests_reads_leader_runs_only():
          "leader": "s29", "at": ""}]}}
 
 
+# --- use_preview_test=false: no train from that leader's rows (claunch-q3fvj) ---
+
+def _one_leader(name="s29", cwd="/co"):
+    manager = SimpleNamespace(list=lambda: [SimpleNamespace(
+        sdef=SimpleNamespace(name=name, cwd=cwd, project=""), archived_at=None,
+        exited=False)])
+    mesh = SimpleNamespace(meshes_for_session=lambda n: [{"roles": ["leader"]}])
+    return manager, mesh
+
+
+def test_collect_requests_leaves_out_the_rows_of_a_run_with_the_train_off():
+    manager, mesh = _one_leader()
+    runs = [{"workflow": "improv-leader-v2", "preview_test": False,
+             "landing": [{"issue": "B", "tip": TIP_B, "status": "requested"}]},
+            {"workflow": "improv-leader-v2", "preview_test": True,
+             "landing": [{"issue": "A", "tip": TIP_A, "status": "requested"}]}]
+    out = clock_mod.collect_requests(manager, mesh, runs_of=lambda cwd, s: runs,
+                                     common_of=lambda cwd: REPO)
+    assert [r["issue"] for r in out[REPO]["rows"]] == ["A"]
+    assert out[REPO]["preview_off"] == ["s29"]
+
+
+def test_collect_requests_reads_the_switch_from_the_real_run_state(tmp_path, monkeypatch):
+    """The value a person writes into the leader run (set_input, the run page's
+    checkbox) is the value the clock reads -- through the same leader_runs the
+    merge status tab uses."""
+    from claude_launcher.cflow2 import executors, layers, runtime
+    from claude_launcher.daemon import merge_status
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    executors.register(None)
+    cwd = str(tmp_path / "co")
+    Path(cwd).mkdir()
+    runtime.start(layers.load("improv-leader-v2"), cwd=cwd, scope="s29@main", caps={},
+                  now=1_000_000.0, driver="s29")
+    runtime.collection_op("push", "landing", cwd=cwd, scope="s29@main", principal="driver",
+                          session="s29", now=1_000_001.0,
+                          item={"issue": "A", "branch": "s1-a", "tip": TIP_A,
+                                "requested_by": "s1"})
+    manager, mesh = _one_leader(cwd=cwd)
+
+    def collect():
+        return clock_mod.collect_requests(
+            manager, mesh, runs_of=lambda c, s: merge_status.leader_runs(c, s),
+            common_of=lambda c: REPO)
+
+    on = collect()[REPO]
+    assert [r["issue"] for r in on["rows"]] == ["A"] and "preview_off" not in on
+    runtime.set_input("use_preview_test", False, caller=runtime.CALLER_USER, cwd=cwd,
+                      scope="s29@main", now=1_000_002.0)
+    off = collect()[REPO]
+    assert off["rows"] == [] and off["preview_off"] == ["s29"]
+    executors.register(None)
+
+
+def test_preview_test_is_on_unless_the_run_says_false():
+    from claude_launcher.daemon import merge_status
+
+    assert merge_status.preview_test_on({}) is True
+    assert merge_status.preview_test_on({"data": {"inputs": {}}}) is True
+    assert merge_status.preview_test_on({"data": {"inputs": {"use_preview_test": True}}})
+    assert not merge_status.preview_test_on({"data": {"inputs": {"use_preview_test": False}}})
+
+
+def test_the_clock_builds_no_train_for_a_leader_with_the_train_off(store, tmp_path, capsys):
+    groups = {REPO: {"checkout": str(tmp_path), "rows": rows(("A", TIP_A, "requested"))}}
+    clock, spawned, stopped = make_clock(store, tmp_path, groups, alive=lambda pid: True)
+    asyncio.run(clock.tick())
+    assert len(spawned) == 1 and states(store) == {"A": "measuring"}
+    # the person turns the leader's switch off: its rows leave the store, the
+    # running train is stopped, and nothing new starts
+    groups[REPO] = {"checkout": str(tmp_path), "rows": [], "preview_off": ["s29"]}
+    asyncio.run(clock.tick())
+    assert stopped == [1001] and store.running() == [] and states(store) == {}
+    asyncio.run(clock.tick())
+    assert len(spawned) == 1
+    note = store.status()["repos"][0]["note"]
+    assert "use_preview_test=false" in note and "s29" in note
+    # `claunch merge-train status` says why no train stands
+    assert merge_train_cli.main(["status", "--database", str(store.database)]) == 0
+    assert "note: use_preview_test=false" in capsys.readouterr().out
+    # turned back on: the rows queue again and a train starts
+    groups[REPO] = {"checkout": str(tmp_path), "rows": rows(("A", TIP_A, "requested"))}
+    asyncio.run(clock.tick())
+    assert len(spawned) == 2 and store.status()["repos"][0]["note"] == ""
+
+
+def test_a_second_leader_with_the_train_off_leaves_the_first_ones_train(store, tmp_path):
+    # Each run follows its own value: the train holds the rows of the leaders
+    # that read it, and the repository carries no note while it has rows.
+    groups = {REPO: {"checkout": str(tmp_path), "rows": rows(("A", TIP_A, "requested")),
+                     "preview_off": ["s15"]}}
+    clock, spawned, _ = make_clock(store, tmp_path, groups, alive=lambda pid: True)
+    asyncio.run(clock.tick())
+    assert len(spawned) == 1 and states(store) == {"A": "measuring"}
+    assert store.status()["repos"][0]["note"] == ""
+
+
 # --- CLI -------------------------------------------------------------------
 
 def test_cli_status_and_ready_json(store, capsys, monkeypatch):

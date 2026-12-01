@@ -851,7 +851,7 @@ def test_remote_sync_is_read_where_the_leader_pulls_and_pushes():
     deps = inputs.dependencies(_chart())["remote_sync"]
     # emergency-merge syncs master like integrate does (claunch-fg985)
     assert set(deps["nodes"]) == {"intake", "ahead-check", "ahead-push", "integrate",
-                                  "emergency-merge"}
+                                  "integrate-direct", "emergency-merge"}
     by_label = {n.label: n for n in _chart().nodes.values() if n.label}
     for label in ("intake", "ahead-check", "ahead-push", "integrate", "emergency-merge"):
         assert "${data.inputs.remote_sync}" in by_label[label].get("prompt"), label
@@ -1104,3 +1104,130 @@ def test_an_idle_emergency_rotation_reruns_after_600_seconds(tmp_path):
     ld.now += 601
     ld.tick()
     assert ld.tasks() == ["emergency-merge"]
+
+
+# --- use_preview_test: the pre-landing train is a per-leader switch (claunch-q3fvj) ---
+
+def _preview(ld, on):
+    ld.st = runtime.set_input("use_preview_test", on, caller=runtime.CALLER_USER, **ld.kw())
+    return ld.status()
+
+
+def _window(ld):
+    """intake -> integrate -> a level repository: the window's review node."""
+    ld.report("intake")
+    ld.select("integrate")
+    _level(ld)
+    return ld.tasks()
+
+
+def test_use_preview_test_is_a_person_owned_switch_that_defaults_on(tmp_path):
+    spec = _chart().meta["inputs"]["use_preview_test"]
+    assert spec["type"] == "bool" and spec["default"] is True
+    assert spec["set_by"] == ["user"]  # the driver cannot drop its own gate
+    ld = Leader(tmp_path)
+    assert ld.st["inputs"]["use_preview_test"] is True
+    with pytest.raises(runtime.FlowError):
+        runtime.set_input("use_preview_test", False, caller=runtime.CALLER_AGENT,
+                          session="lead", **ld.kw())
+
+
+@pytest.mark.parametrize("given", [None, True])
+def test_absent_or_true_keeps_the_train_window(tmp_path, given):
+    ld = Leader(tmp_path)
+    if given is not None:
+        _preview(ld, given)
+    assert _window(ld) == ["integrate-preflight"]
+    assert "claunch merge-train ready --repo <대상 저장소> --json" in _rendered(
+        ld, "integrate-preflight")
+    ld.report("integrate-preflight", "ok", {"batch": [{"issue": "x"}], "repo": "/repo"})
+    _admit(ld)
+    assert ld.tasks() == ["integrate"]
+    assert "머지 직전 대조" in _rendered(ld, "integrate")
+
+
+def test_a_run_without_the_input_reads_as_on():
+    # A run started before the input existed holds no value. The guard is false
+    # for null, so its window keeps the train.
+    from claude_launcher.cflow2 import expr
+
+    branches = _chart().node("preview-gate").get("branches")
+    guard = branches[0]["guard"]
+    assert guard == "$data.inputs.use_preview_test == false" and branches[1]["guard"] is None
+    assert expr.evaluate(guard, {"data": {"inputs": {}}}) is False
+    assert expr.evaluate(guard, {"data": {"inputs": {"use_preview_test": True}}}) is False
+    assert expr.evaluate(guard, {"data": {"inputs": {"use_preview_test": False}}}) is True
+
+
+def test_off_merges_on_the_three_landing_conditions_without_the_train(tmp_path):
+    ld = Leader(tmp_path)
+    _preview(ld, False)
+    assert _window(ld) == ["integrate-preflight-direct"]
+    pre = _rendered(ld, "integrate-preflight-direct")
+    # the train is not consulted ...
+    assert "merge_train_cli ready" not in pre
+    assert "green 접두가 하고" not in pre
+    assert "`claunch merge-train ready`를 읽지 않는다" in pre
+    # ... the three landing conditions are, and nothing re-measures in its place
+    assert "merge-tree --write-tree master <tip>" in pre
+    assert "`LANDING REQUEST @ <tip>` 코멘트 증거 묶음에 표적 테스트 수치" in pre
+    assert "claunch gate review-marker --issue <이슈> --cwd <대상 저장소>" in pre
+    assert "재측정을 요구하지 않는다" in pre
+    ld.report("integrate-preflight-direct", "ok", {"batch": [{"issue": "x"}], "repo": "/repo"})
+    _admit(ld)  # the sync-pause admission stands on this path too
+    assert ld.tasks() == ["integrate-direct"]
+    merge = _rendered(ld, "integrate-direct")
+    assert "머지 직전 대조 (claunch-ary2g" not in merge
+    assert "rev-parse master^{tree}" not in merge
+    assert "merge-tree --write-tree master <tip>" in merge
+    # the part of the merge both paths share is the same text
+    assert "claunch delayed-sweep enqueue --repo <대상 저장소>" in merge
+    ld.report("integrate-direct", "ok", {"merges": [
+        {"issue": "x", "tip": "a" * 40, "merge_sha": "b" * 40}], "master": "b" * 40,
+        "repo": "/repo"})
+    assert ld.tasks() == ["checkpoint-check"]
+
+
+def test_off_still_returns_to_standby_on_an_empty_review_or_a_failed_merge(tmp_path):
+    ld = Leader(tmp_path)
+    _preview(ld, False)
+    _window(ld)
+    ld.report("integrate-preflight-direct", "empty", {"reason": "merge-tree: conflict"})
+    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+    ld.now += 300
+    ld.select("integrate")
+    _level(ld)
+    ld.report("integrate-preflight-direct", "ok", {"batch": [{"issue": "x"}], "repo": "/repo"})
+    _admit(ld)
+    ld.report("integrate-direct", "fail", {"reason": "git error", "merges": [], "repo": "/repo"})
+    ld.report("batch-failed", "nothing_merged", {"reason": "no successful merges"})
+    assert [c["label"] for c in ld.st["choices"]] == ["standby"]
+
+
+def test_a_switch_inside_a_window_applies_from_the_next_window(tmp_path):
+    # The review, the admission and the merge are one branch: a batch reviewed
+    # against the train is merged with the train comparisons, whatever the input
+    # became meanwhile.
+    ld = Leader(tmp_path)
+    assert _window(ld) == ["integrate-preflight"]
+    _preview(ld, False)
+    ld.report("integrate-preflight", "ok", {"batch": [{"issue": "x"}], "repo": "/repo"})
+    _admit(ld)
+    assert ld.tasks() == ["integrate"]
+    ld.report("integrate", "empty", {"reason": "base moved"})
+    ld.now += 300
+    ld.select("integrate")
+    _level(ld)
+    assert ld.tasks() == ["integrate-preflight-direct"]
+
+
+def test_the_off_rule_reaches_intake_and_reflect_only_while_off(tmp_path):
+    ld = Leader(tmp_path, restart_live=True)
+    marker = "착지 전 트레인 측정 꺼짐 (use_preview_test=false, claunch-q3fvj)"
+    assert marker not in _rendered(ld, "intake")
+    _preview(ld, False)
+    assert marker in _rendered(ld, "intake")
+    _preview(ld, True)
+    assert marker not in _rendered(ld, "intake")
+    by_label = {n.label: n for n in _chart().nodes.values() if n.label}
+    assert "preview-test-off" in by_label["reflect"].get("rules")
