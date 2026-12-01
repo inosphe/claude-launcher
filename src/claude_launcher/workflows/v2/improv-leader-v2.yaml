@@ -489,7 +489,8 @@ fragments:
     `master @ <sha>`)를 보낸다.
     머지 뒤: master tip을 리더가 `git -C <대상 저장소> rev-parse master`로 되확인하고, 각 머지
     커밋의 둘째 부모가 큐의 tip과 같은지 `git log -1 --format=%P <merge>`로
-    확인한다. landed 표시는 데몬의 watch가 한다 — 손으로 set하지 않는다.
+    확인한다. landed 표시는 데몬 둘이 한다 — watch와 landing_audit 클록
+    (`daemon/landing_audit_clock.py`)이다. 손으로 set하지 않는다.
     원격이 있으면(PR 후보가 있었거나 원격 편성) 로컬 후보 머지 뒤 원격 base를
     master와 맞춘다(fast-forward push, 원격 메시 규칙). remote_sync가 off가
     아니면(지금 ${data.inputs.remote_sync}) 그 push를 `uv run --no-sync python
@@ -604,7 +605,10 @@ fragments:
        이 시점에서 위 enqueue 명령으로 PR의 머지 SHA를 즉시 큐에 기록한다.
        로컬 FF에 실패해도 원격에서 성공한 머지의 검증 작업은 보존된다.
     6. 로컬 master를 `git merge --ff-only <remote>/master`로 맞춘다. 착지 큐의
-       landed는 데몬 watch가 로컬 master 기준으로 잰다 — 손으로 set하지 않는다.
+       landed는 데몬 둘이 쓴다 — watch가 로컬 master 기준으로 재서 쓰고,
+       landing_audit 클록(`daemon/landing_audit_clock.py`)이 자기 PR이 이미 병합된
+       행을 쓴다(감사 보고의 `row_stale_closed` 가운데 `label: merged`인 행만;
+       `closed`·`cannot_tell`·`row_stale_base`는 보고만). 손으로 set하지 않는다.
        ff-only가 거절되면(로컬 master에 원격에 없는 커밋이 있다) 강제로 맞추지
        않는다. 남은 PR 후보와 로컬 후보를 머지하지 않고 멈춘 뒤, 갈라진 커밋
        (`git log --oneline <remote>/master..master`)을 보고에 적고 integrate를
@@ -1207,8 +1211,12 @@ nodes:
       5. 지연 스윕. 병합마다 즉시 `claunch delayed-sweep enqueue --repo <대상 저장소>
          --merge <40자 머지 SHA> --issue <이슈> --owner <이 리더 세션>`. 실패하면 다음
          후보를 병합하지 않고 fail로 끝낸다.
-      6. landed 확인. landed는 데몬의 watch만 쓴다(improv-common의 landing-queue,
-         `set.landed: [daemon]`, 로컬 master 기준 60초 주기) — 손으로 set하지 않는다.
+      6. landed 확인. landed를 쓰는 것은 데몬 둘뿐이다(improv-common의 landing-queue,
+         `set.landed: [daemon]`): watch가 로컬 master 기준 60초 주기로 재서 쓰고,
+         landing_audit 클록(`daemon/landing_audit_clock.py`)이 자기 PR이 이미
+         병합된 행을 쓴다 — 감사 보고의 `row_stale_closed` 가운데 `label: merged`인
+         행만 `landed`로 옮기고 `closed`·`cannot_tell`·`row_stale_base`는 보고만
+         한다. 손으로 set하지 않는다.
          로컬 master가 맞춰졌으면 `flow_collection` list로 그 행이 landed가 됐는지
          최대 3분 확인하고, 안 되면 그 사실을 보고에 적는다. 이 확인이 트레인 정리다:
          데몬 트레인은 settled 행을 후보에서 빼고 그 행이 실린 진행 중 트레인을

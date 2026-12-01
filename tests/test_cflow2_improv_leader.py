@@ -95,6 +95,39 @@ def test_standby_reports_the_audit_and_leaves_the_writes_to_the_daemon_clock():
     assert "`closed`" in text and "cannot_tell" in text
 
 
+def test_landed_has_two_daemon_writers_in_the_integrate_wording():
+    """The integrate and emergency paths name both daemon landed writers.
+
+    docs/cflow-v2.md says `landed` is written by two daemon paths -- the watch
+    and the landing_audit clock -- and the canonical prompts used to say the
+    watch alone, so the two documents disagreed (claunch-te1s5.1.1). The
+    wording is the contract the leader follows, so it is pinned here.
+    """
+    chart = _chart()
+    integrate = chart.node("integrate").get("prompt")
+    emergency = chart.node("emergency-merge").get("prompt")
+    for text in (integrate, emergency):
+        assert "landed" in text
+        assert "landing_audit" in text and "클록" in text
+        assert "daemon/landing_audit_clock.py" in text
+        # the old one-writer claim must not come back
+        assert "watch만" not in text
+    # the clock's own rule rides with the wording: only merged rows move
+    assert "`label: merged`" in integrate
+    assert "`row_stale_base`" in integrate
+    # the watch measures against TARGET, the only env this collection is given,
+    # so the comment beside it must not claim a BASE (claunch-te1s5.1.1 review)
+    landing = chart.meta["collections"]["landing"]
+    assert landing["env"] == {"TARGET": "master"}
+    assert landing["watch"]["probe"][-1] == "$CFLOW_TARGET"
+    common = (Path(__file__).resolve().parents[1]
+              / "src/claude_launcher/workflows/v2/improv-common.yaml")
+    source = common.read_text(encoding="utf-8")
+    assert "landed는 데몬 둘이 쓴다" in source
+    assert "tip이 TARGET에" in source
+    assert "tip이 BASE에" not in source
+
+
 class Leader:
     def __init__(self, tmp_path, restart_live=False):
         self.cwd = str(tmp_path)
