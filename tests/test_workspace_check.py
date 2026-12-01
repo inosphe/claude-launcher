@@ -1155,3 +1155,71 @@ def test_a_normal_issue_id_still_reaches_the_daemon_as_written(gate, repos):
         client, "claunch-3j2lj.1", workspace_check.repo_of(here))
     assert axis.ok is True
     assert client.asked == ["/api/beads/claunch-3j2lj.1"]
+
+
+# --------------------------------------------------------------------------- #
+# A session name that is not a path segment (claunch-1wjgd.1)
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize(
+    "session",
+    ["a b", "a\nb", "a\x00b"],
+    ids=["space", "newline", "nul"],
+)
+def test_a_session_name_that_is_not_a_path_segment_cannot_crash_the_check(
+        gate, monkeypatch, repos, capsys, live_daemon, session):
+    """``--session`` reaches the same unencoded path the issue axis did.
+
+    ``--session`` is a user flag (``$CLAUNCH_SESSION`` too), so a value with a
+    space or a control character is caller error -- but the gate's job is to
+    report that it could not measure, not to die with ``InvalidURL``. Three
+    routes build ``/api/sessions/<name>``: the issue fallback and the saved
+    work-location read in ``main``, and ``session_axis`` (claunch-1wjgd.1).
+    """
+    seen, client = live_daemon
+    gate({}, client=False)
+    monkeypatch.setattr(workspace_check.daemon_client, "connect", lambda: client)
+
+    assert _run(workspace_check, cwd=repos["worktree"], session=session) == 2
+
+    captured = capsys.readouterr()
+    assert "[?   ] session" in captured.out
+    assert "cannot read" in captured.out
+    assert "Traceback" not in captured.out + captured.err
+    encoded = "/api/sessions/" + quote(session, safe="")
+    assert any(path == encoded for path in seen), seen
+
+
+def test_the_session_axis_sends_the_name_as_one_path_segment(gate, repos):
+    """Axis level: the encoded route is what reaches the daemon, and it judges."""
+    name = "s1 has a space"
+    route = "/api/sessions/" + quote(name, safe="")
+    client = gate({route: _session(repos["mine"])})
+    here = str(repos["mine"])
+    axis = workspace_check.session_axis(client, name, workspace_check.repo_of(here))
+    assert axis.ok is True
+    assert client.asked == [route]
+
+
+def test_the_access_axis_sends_the_name_as_one_path_segment(gate):
+    """``ACCESS_PATH.format(name=...)`` builds the same path -- encode it too."""
+    name = "s1 has a space"
+    route = "/api/sessions/" + quote(name, safe="") + "/access"
+    client = gate({route: {"access": "rw", "reason": "explicit grant",
+                           "source": "explicit"}})
+    assert workspace_check._access_of(client, name) == (True, "explicit grant")
+    assert client.asked == [route]
+
+
+def test_a_normal_session_name_still_reaches_the_daemon_as_written(gate, repos):
+    """The regression half for sessions: ordinary names are unchanged."""
+    client = gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/sessions/s1/access": {"access": "ro", "reason": "default access",
+                                    "source": "default"},
+    })
+    here = str(repos["mine"])
+    axis = workspace_check.session_axis(client, "s1", workspace_check.repo_of(here))
+    assert axis.ok is True
+    assert workspace_check._access_of(client, "s1")[0] is False
+    assert client.asked == ["/api/sessions/s1", "/api/sessions/s1/access"]
