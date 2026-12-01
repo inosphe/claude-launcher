@@ -1,0 +1,962 @@
+{
+  "kind": "changed_tests",
+  "tree": "e020397a2debab160614c2f10b1cbaa30a0f2e29",
+  "selection": [
+    "tests/test_cflow2_api.py",
+    "tests/test_cflow2_blocks.py",
+    "tests/test_cflow2_bookkeeping_procedures.py",
+    "tests/test_cflow2_caps.py",
+    "tests/test_cflow2_check.py",
+    "tests/test_cflow2_child_spawn.py",
+    "tests/test_cflow2_clock.py",
+    "tests/test_cflow2_collections.py",
+    "tests/test_cflow2_collections_runtime.py",
+    "tests/test_cflow2_coordinator.py",
+    "tests/test_cflow2_coordinator_picker.py",
+    "tests/test_cflow2_dynamic_call.py",
+    "tests/test_cflow2_end_nudge.py",
+    "tests/test_cflow2_exec.py",
+    "tests/test_cflow2_expr.py",
+    "tests/test_cflow2_force.py",
+    "tests/test_cflow2_fork_executor.py",
+    "tests/test_cflow2_frontend.py",
+    "tests/test_cflow2_gates.py",
+    "tests/test_cflow2_improv_leader.py",
+    "tests/test_cflow2_improv_worker.py",
+    "tests/test_cflow2_input_round_reset.py",
+    "tests/test_cflow2_input_set.py",
+    "tests/test_cflow2_input_user.py",
+    "tests/test_cflow2_inputs.py",
+    "tests/test_cflow2_invoke.py",
+    "tests/test_cflow2_leader_runtime.py",
+    "tests/test_cflow2_move_request.py",
+    "tests/test_cflow2_mutex.py",
+    "tests/test_cflow2_pack_refs.py",
+    "tests/test_cflow2_policy_numbers.py",
+    "tests/test_cflow2_procpacks.py",
+    "tests/test_cflow2_question.py",
+    "tests/test_cflow2_relay_demo.py",
+    "tests/test_cflow2_review_fixes.py",
+    "tests/test_cflow2_round_mode.py",
+    "tests/test_cflow2_rule_when.py",
+    "tests/test_cflow2_run_effect.py",
+    "tests/test_cflow2_runtime.py",
+    "tests/test_cflow2_side_runs.py",
+    "tests/test_cflow2_triggers.py",
+    "tests/test_cflow2_wait_wake.py",
+    "tests/test_cflow2_workspace_gate_e.py",
+    "tests/test_cflow_checkout.py",
+    "tests/test_cflow_layers.py",
+    "tests/test_cflow_run_state.py",
+    "tests/test_changed_tests.py",
+    "tests/test_cli_gate.py",
+    "tests/test_commit_check.py",
+    "tests/test_daemon_e2e.py",
+    "tests/test_deploy_check.py",
+    "tests/test_gates_run_this_checkout.py",
+    "tests/test_gds_operator.py",
+    "tests/test_keepalive_check.py",
+    "tests/test_landed_check.py",
+    "tests/test_merge_ready.py",
+    "tests/test_merge_ready_pipe_prescription.py",
+    "tests/test_merge_ready_stale_gate.py",
+    "tests/test_operator_v2_workflow.py",
+    "tests/test_pending_verdict.py",
+    "tests/test_perf_monitor.py",
+    "tests/test_probe_runs_as_its_own_session.py",
+    "tests/test_project_layer_override.py",
+    "tests/test_repo_history_guard.py",
+    "tests/test_reports.py",
+    "tests/test_restart_live.py",
+    "tests/test_roster_clients_presets.py",
+    "tests/test_session_list_state_calls.py",
+    "tests/test_sessions_list_presets.py",
+    "tests/test_sim_run_gate.py",
+    "tests/test_sweep.py",
+    "tests/test_timeline.py",
+    "tests/test_verify_runs_as_its_own_session.py",
+    "tests/test_worker_end_gate.py",
+    "tests/test_worker_v2_landing_target.py",
+    "tests/test_worker_v2_self_merge.py",
+    "tests/test_workspace_check.py",
+    "tests/test_workspace_gate.py",
+    "tests/test_worktrees_ignored.py"
+  ],
+  "base": "master",
+  "repo": "/home/yusanghyun/works/claunch/.claude/worktrees/s7435-s7435-d8-20261201-141145",
+  "command": [
+    "uv",
+    "run",
+    "--no-sync",
+    "pytest",
+    "@/home/yusanghyun/.claude-launcher/daemon/sessions/s7435-d8/scratch/sample-l3ymhu88.args",
+    "-q",
+    "-m",
+    "not slow_tail",
+    "-n",
+    "4",
+    "--basetemp=/home/yusanghyun/.claude-launcher/basetemp/s7435-d8c1201204459"
+  ],
+  "exit_code": 0,
+  "counts": {
+    "passed": 970
+  },
+  "failures": [],
+  "session": "s7435-d8",
+  "basetemp": "/home/yusanghyun/.claude-launcher/basetemp/s7435-d8c1201204459",
+  "workers": 4,
+  "cwd": "/home/yusanghyun/works/claunch/.claude/worktrees/s7435-s7435-d8-20261201-141145",
+  "window": {
+    "class": "targeted",
+    "holder": "s7435-d8",
+    "source": "daemon",
+    "wait_seconds": 231.949,
+    "advisory_n": 4
+  },
+  "started_at": "2026-12-01T11:44:59.654710+00:00",
+  "finished_at": "2026-12-01T11:45:24.148858+00:00",
+  "seconds": 24.5,
+  "deselected": [],
+  "included": [],
+  "known_failures": null,
+  "skips": [],
+  "reuse": {
+    "tree": "e020397a2debab160614c2f10b1cbaa30a0f2e29",
+    "base_commit": "a557f1a58020ab36bd1e02b46d354a12e5bb097b",
+    "selection": "13c2cd1ff16e",
+    "environment": {
+      "python": "3.14.7",
+      "implementation": "cpython",
+      "platform": "linux",
+      "packages": "b2536072b761",
+      "package_count": 23
+    },
+    "key": "0cbf5503f8e6"
+  },
+  "variant": "sampling:0.25",
+  "tail_excluded": true,
+  "tail_counts": 0,
+  "browser": {
+    "run": false,
+    "reason": "separate job",
+    "required": false,
+    "job": "tools/browser_job.py",
+    "command": "uv run --no-sync python tools/browser_job.py"
+  },
+  "changed_paths": [
+    "docs/cflow-v2.md",
+    "src/claude_launcher/cflow2/check.py",
+    "tests/test_cflow2_improv_worker.py",
+    "tests/test_pending_verdict.py",
+    "tools/pending_verdict.py"
+  ],
+  "selection_rules": {
+    "tests/test_cflow2_api.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_blocks.py": [
+      "2b"
+    ],
+    "tests/test_cflow2_bookkeeping_procedures.py": [
+      "2b"
+    ],
+    "tests/test_cflow2_caps.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_check.py": [
+      "2b",
+      "2c/3a"
+    ],
+    "tests/test_cflow2_child_spawn.py": [
+      "2b"
+    ],
+    "tests/test_cflow2_clock.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_collections.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_collections_runtime.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_coordinator.py": [
+      "2b"
+    ],
+    "tests/test_cflow2_coordinator_picker.py": [
+      "2b"
+    ],
+    "tests/test_cflow2_dynamic_call.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_end_nudge.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_exec.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_expr.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_force.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_fork_executor.py": [
+      "2b",
+      "2c/3a"
+    ],
+    "tests/test_cflow2_frontend.py": [
+      "2b",
+      "2c/3a"
+    ],
+    "tests/test_cflow2_gates.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_improv_leader.py": [
+      "2b",
+      "2c/3a"
+    ],
+    "tests/test_cflow2_improv_worker.py": [
+      "1",
+      "2b",
+      "2c/3a"
+    ],
+    "tests/test_cflow2_input_round_reset.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_input_set.py": [
+      "2b"
+    ],
+    "tests/test_cflow2_input_user.py": [
+      "2b"
+    ],
+    "tests/test_cflow2_inputs.py": [
+      "2b",
+      "2c/3a"
+    ],
+    "tests/test_cflow2_invoke.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_leader_runtime.py": [
+      "2b",
+      "2c/3a"
+    ],
+    "tests/test_cflow2_move_request.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_mutex.py": [
+      "2b",
+      "2c/3a"
+    ],
+    "tests/test_cflow2_pack_refs.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_policy_numbers.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_procpacks.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_question.py": [
+      "2b",
+      "2c/3a"
+    ],
+    "tests/test_cflow2_relay_demo.py": [
+      "2b"
+    ],
+    "tests/test_cflow2_review_fixes.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_round_mode.py": [
+      "2b"
+    ],
+    "tests/test_cflow2_rule_when.py": [
+      "2b"
+    ],
+    "tests/test_cflow2_run_effect.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_runtime.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_side_runs.py": [
+      "2b",
+      "2c/3a"
+    ],
+    "tests/test_cflow2_triggers.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow2_wait_wake.py": [
+      "2b"
+    ],
+    "tests/test_cflow2_workspace_gate_e.py": [
+      "2b"
+    ],
+    "tests/test_cflow_checkout.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow_layers.py": [
+      "2c/3a"
+    ],
+    "tests/test_cflow_run_state.py": [
+      "2c/3a"
+    ],
+    "tests/test_changed_tests.py": [
+      "2c/3a"
+    ],
+    "tests/test_cli_gate.py": [
+      "2c/3a"
+    ],
+    "tests/test_commit_check.py": [
+      "2c/3a"
+    ],
+    "tests/test_daemon_e2e.py": [
+      "2c/3a"
+    ],
+    "tests/test_deploy_check.py": [
+      "2c/3a"
+    ],
+    "tests/test_gates_run_this_checkout.py": [
+      "2c/3a"
+    ],
+    "tests/test_gds_operator.py": [
+      "2b"
+    ],
+    "tests/test_keepalive_check.py": [
+      "2c/3a"
+    ],
+    "tests/test_landed_check.py": [
+      "2c/3a"
+    ],
+    "tests/test_merge_ready.py": [
+      "2c/3a"
+    ],
+    "tests/test_merge_ready_pipe_prescription.py": [
+      "2c/3a"
+    ],
+    "tests/test_merge_ready_stale_gate.py": [
+      "2c/3a"
+    ],
+    "tests/test_operator_v2_workflow.py": [
+      "2b"
+    ],
+    "tests/test_pending_verdict.py": [
+      "1",
+      "2",
+      "2c/3a"
+    ],
+    "tests/test_perf_monitor.py": [
+      "2b"
+    ],
+    "tests/test_probe_runs_as_its_own_session.py": [
+      "2c/3a"
+    ],
+    "tests/test_project_layer_override.py": [
+      "2c/3a"
+    ],
+    "tests/test_repo_history_guard.py": [
+      "2c/3a"
+    ],
+    "tests/test_reports.py": [
+      "2c/3a"
+    ],
+    "tests/test_restart_live.py": [
+      "2c/3a"
+    ],
+    "tests/test_roster_clients_presets.py": [
+      "2c/3a"
+    ],
+    "tests/test_session_list_state_calls.py": [
+      "2c/3a"
+    ],
+    "tests/test_sessions_list_presets.py": [
+      "2c/3a"
+    ],
+    "tests/test_sim_run_gate.py": [
+      "2b"
+    ],
+    "tests/test_sweep.py": [
+      "2c/3a"
+    ],
+    "tests/test_timeline.py": [
+      "2c/3a"
+    ],
+    "tests/test_verify_runs_as_its_own_session.py": [
+      "2c/3a"
+    ],
+    "tests/test_worker_end_gate.py": [
+      "2c/3a"
+    ],
+    "tests/test_worker_v2_landing_target.py": [
+      "2b"
+    ],
+    "tests/test_worker_v2_self_merge.py": [
+      "2b"
+    ],
+    "tests/test_workspace_check.py": [
+      "2c/3a"
+    ],
+    "tests/test_workspace_gate.py": [
+      "2c/3a"
+    ],
+    "tests/test_worktrees_ignored.py": [
+      "2c/3a"
+    ]
+  },
+  "module_seconds": {
+    "tests/test_cflow2_api.py": 1.421,
+    "tests/test_cflow2_blocks.py": 0.142,
+    "tests/test_cflow2_bookkeeping_procedures.py": 0.856,
+    "tests/test_cflow2_caps.py": 0.016,
+    "tests/test_cflow2_check.py": 0.085,
+    "tests/test_cflow2_child_spawn.py": 0.094,
+    "tests/test_cflow2_clock.py": 1.259,
+    "tests/test_cflow2_collections.py": 0.07,
+    "tests/test_cflow2_collections_runtime.py": 0.169,
+    "tests/test_cflow2_coordinator.py": 0.244,
+    "tests/test_cflow2_coordinator_picker.py": 0.286,
+    "tests/test_cflow2_dynamic_call.py": 0.202,
+    "tests/test_cflow2_end_nudge.py": 0.305,
+    "tests/test_cflow2_exec.py": 1.021,
+    "tests/test_cflow2_expr.py": 0.086,
+    "tests/test_cflow2_force.py": 0.737,
+    "tests/test_cflow2_fork_executor.py": 0.316,
+    "tests/test_cflow2_frontend.py": 0.13,
+    "tests/test_cflow2_gates.py": 0.812,
+    "tests/test_cflow2_improv_leader.py": 1.557,
+    "tests/test_cflow2_improv_worker.py": 9.168,
+    "tests/test_cflow2_input_round_reset.py": 0.034,
+    "tests/test_cflow2_input_set.py": 0.363,
+    "tests/test_cflow2_input_user.py": 0.123,
+    "tests/test_cflow2_inputs.py": 0.047,
+    "tests/test_cflow2_invoke.py": 0.49,
+    "tests/test_cflow2_leader_runtime.py": 0.353,
+    "tests/test_cflow2_move_request.py": 0.282,
+    "tests/test_cflow2_mutex.py": 0.279,
+    "tests/test_cflow2_pack_refs.py": 0.033,
+    "tests/test_cflow2_policy_numbers.py": 0.061,
+    "tests/test_cflow2_procpacks.py": 0.322,
+    "tests/test_cflow2_question.py": 0.104,
+    "tests/test_cflow2_relay_demo.py": 0.066,
+    "tests/test_cflow2_review_fixes.py": 0.964,
+    "tests/test_cflow2_round_mode.py": 1.074,
+    "tests/test_cflow2_rule_when.py": 0.021,
+    "tests/test_cflow2_run_effect.py": 0.043,
+    "tests/test_cflow2_runtime.py": 0.28,
+    "tests/test_cflow2_side_runs.py": 0.426,
+    "tests/test_cflow2_triggers.py": 0.661,
+    "tests/test_cflow2_wait_wake.py": 0.835,
+    "tests/test_cflow2_workspace_gate_e.py": 0.212,
+    "tests/test_cflow_checkout.py": 0.04,
+    "tests/test_cflow_layers.py": 0.492,
+    "tests/test_cflow_run_state.py": 0.182,
+    "tests/test_changed_tests.py": 10.783,
+    "tests/test_cli_gate.py": 0.161,
+    "tests/test_commit_check.py": 1.008,
+    "tests/test_daemon_e2e.py": 4.425,
+    "tests/test_deploy_check.py": 0.216,
+    "tests/test_gates_run_this_checkout.py": 1.099,
+    "tests/test_gds_operator.py": 0.112,
+    "tests/test_keepalive_check.py": 0.015,
+    "tests/test_landed_check.py": 3.094,
+    "tests/test_merge_ready.py": 10.495,
+    "tests/test_merge_ready_pipe_prescription.py": 0.033,
+    "tests/test_merge_ready_stale_gate.py": 2.889,
+    "tests/test_operator_v2_workflow.py": 0.129,
+    "tests/test_pending_verdict.py": 0.196,
+    "tests/test_perf_monitor.py": 0.059,
+    "tests/test_probe_runs_as_its_own_session.py": 0.053,
+    "tests/test_project_layer_override.py": 0.916,
+    "tests/test_repo_history_guard.py": 0.079,
+    "tests/test_reports.py": 0.846,
+    "tests/test_restart_live.py": 0.062,
+    "tests/test_roster_clients_presets.py": 0.039,
+    "tests/test_session_list_state_calls.py": 1.527,
+    "tests/test_sessions_list_presets.py": 3.275,
+    "tests/test_sim_run_gate.py": 0.156,
+    "tests/test_sweep.py": 1.778,
+    "tests/test_timeline.py": 1.521,
+    "tests/test_verify_runs_as_its_own_session.py": 0.056,
+    "tests/test_worker_end_gate.py": 0.653,
+    "tests/test_worker_v2_landing_target.py": 1.615,
+    "tests/test_worker_v2_self_merge.py": 1.531,
+    "tests/test_workspace_check.py": 0.113,
+    "tests/test_workspace_gate.py": 0.409,
+    "tests/test_worktrees_ignored.py": 0.176
+  },
+  "slow_new_tests": {
+    "threshold_seconds": 2.0,
+    "checked": 5,
+    "functions": 13,
+    "unseen": [
+      "tests/test_cflow2_improv_worker.py::test_a_definition_that_runs_a_command_checks_clean",
+      "tests/test_pending_verdict.py::test_a_human_skip_is_skip_not_green",
+      "tests/test_pending_verdict.py::test_an_unknown_tip_leaves_the_judgement_to_the_agent",
+      "tests/test_pending_verdict.py::test_an_unreadable_receipt_is_unknown",
+      "tests/test_pending_verdict.py::test_counts_without_a_new_failures_key_are_read_conservatively",
+      "tests/test_pending_verdict.py::test_new_failures_are_red",
+      "tests/test_pending_verdict.py::test_the_absent_field_the_engine_prints_reads_as_missing",
+      "tests/test_pending_verdict.py::test_the_command_always_exits_zero"
+    ],
+    "unseen_cases": [
+      "tests/test_cflow2_improv_worker.py::test_a_definition_that_runs_a_command_checks_clean",
+      "tests/test_pending_verdict.py::test_a_human_skip_is_skip_not_green",
+      "tests/test_pending_verdict.py::test_an_unknown_tip_leaves_the_judgement_to_the_agent",
+      "tests/test_pending_verdict.py::test_an_unreadable_receipt_is_unknown",
+      "tests/test_pending_verdict.py::test_counts_without_a_new_failures_key_are_read_conservatively",
+      "tests/test_pending_verdict.py::test_new_failures_are_red",
+      "tests/test_pending_verdict.py::test_the_absent_field_the_engine_prints_reads_as_missing",
+      "tests/test_pending_verdict.py::test_the_command_always_exits_zero"
+    ],
+    "base_commit": null,
+    "tests": []
+  },
+  "mode": "sampling",
+  "pass": 1,
+  "sample": {
+    "rate": 0.25,
+    "seed": "e020397a2debab160614c2f10b1cbaa30a0f2e29",
+    "picked": 970,
+    "collected": 3403,
+    "modules": {
+      "tests/test_cflow2_api.py": [
+        "cflow2",
+        14,
+        50
+      ],
+      "tests/test_cflow2_blocks.py": [
+        "cflow2",
+        9,
+        31
+      ],
+      "tests/test_cflow2_bookkeeping_procedures.py": [
+        "cflow2",
+        6,
+        19
+      ],
+      "tests/test_cflow2_caps.py": [
+        "cflow2",
+        6,
+        20
+      ],
+      "tests/test_cflow2_check.py": [
+        "cflow2",
+        20,
+        75
+      ],
+      "tests/test_cflow2_child_spawn.py": [
+        "cflow2",
+        3,
+        6
+      ],
+      "tests/test_cflow2_clock.py": [
+        "cflow2",
+        21,
+        79
+      ],
+      "tests/test_cflow2_collections.py": [
+        "cflow2",
+        24,
+        93
+      ],
+      "tests/test_cflow2_collections_runtime.py": [
+        "cflow2",
+        8,
+        28
+      ],
+      "tests/test_cflow2_coordinator.py": [
+        "cflow2",
+        7,
+        25
+      ],
+      "tests/test_cflow2_coordinator_picker.py": [
+        "cflow2",
+        4,
+        10
+      ],
+      "tests/test_cflow2_dynamic_call.py": [
+        "cflow2",
+        8,
+        27
+      ],
+      "tests/test_cflow2_end_nudge.py": [
+        "cflow2",
+        3,
+        7
+      ],
+      "tests/test_cflow2_exec.py": [
+        "cflow2",
+        3,
+        9
+      ],
+      "tests/test_cflow2_expr.py": [
+        "cflow2",
+        22,
+        85
+      ],
+      "tests/test_cflow2_force.py": [
+        "cflow2",
+        11,
+        38
+      ],
+      "tests/test_cflow2_fork_executor.py": [
+        "cflow2",
+        7,
+        25
+      ],
+      "tests/test_cflow2_frontend.py": [
+        "cflow2",
+        24,
+        93
+      ],
+      "tests/test_cflow2_gates.py": [
+        "cflow2",
+        15,
+        54
+      ],
+      "tests/test_cflow2_improv_leader.py": [
+        "cflow2",
+        20,
+        74
+      ],
+      "tests/test_cflow2_improv_worker.py": [
+        "cflow2",
+        81,
+        319
+      ],
+      "tests/test_cflow2_input_round_reset.py": [
+        "cflow2",
+        6,
+        18
+      ],
+      "tests/test_cflow2_input_set.py": [
+        "cflow2",
+        9,
+        31
+      ],
+      "tests/test_cflow2_input_user.py": [
+        "cflow2",
+        8,
+        26
+      ],
+      "tests/test_cflow2_inputs.py": [
+        "cflow2",
+        9,
+        33
+      ],
+      "tests/test_cflow2_invoke.py": [
+        "cflow2",
+        18,
+        68
+      ],
+      "tests/test_cflow2_leader_runtime.py": [
+        "cflow2",
+        11,
+        39
+      ],
+      "tests/test_cflow2_move_request.py": [
+        "cflow2",
+        6,
+        19
+      ],
+      "tests/test_cflow2_mutex.py": [
+        "cflow2",
+        10,
+        37
+      ],
+      "tests/test_cflow2_pack_refs.py": [
+        "cflow2",
+        5,
+        16
+      ],
+      "tests/test_cflow2_policy_numbers.py": [
+        "cflow2",
+        14,
+        50
+      ],
+      "tests/test_cflow2_procpacks.py": [
+        "cflow2",
+        8,
+        26
+      ],
+      "tests/test_cflow2_question.py": [
+        "cflow2",
+        14,
+        50
+      ],
+      "tests/test_cflow2_relay_demo.py": [
+        "cflow2",
+        9,
+        32
+      ],
+      "tests/test_cflow2_review_fixes.py": [
+        "cflow2",
+        16,
+        61
+      ],
+      "tests/test_cflow2_round_mode.py": [
+        "cflow2",
+        11,
+        39
+      ],
+      "tests/test_cflow2_rule_when.py": [
+        "cflow2",
+        4,
+        12
+      ],
+      "tests/test_cflow2_run_effect.py": [
+        "cflow2",
+        5,
+        17
+      ],
+      "tests/test_cflow2_runtime.py": [
+        "cflow2",
+        16,
+        58
+      ],
+      "tests/test_cflow2_side_runs.py": [
+        "cflow2",
+        8,
+        29
+      ],
+      "tests/test_cflow2_triggers.py": [
+        "cflow2",
+        15,
+        57
+      ],
+      "tests/test_cflow2_wait_wake.py": [
+        "cflow2",
+        13,
+        48
+      ],
+      "tests/test_cflow2_workspace_gate_e.py": [
+        "cflow2",
+        6,
+        20
+      ],
+      "tests/test_cflow_checkout.py": [
+        "cflow",
+        8,
+        26
+      ],
+      "tests/test_cflow_layers.py": [
+        "cflow",
+        16,
+        60
+      ],
+      "tests/test_cflow_run_state.py": [
+        "cflow",
+        10,
+        36
+      ],
+      "tests/test_changed_tests.py": [
+        "test-gates",
+        75,
+        297
+      ],
+      "tests/test_cli_gate.py": [
+        "cli",
+        4,
+        13
+      ],
+      "tests/test_commit_check.py": [
+        "commit",
+        6,
+        21
+      ],
+      "tests/test_daemon_e2e.py": [
+        "daemon",
+        11,
+        38
+      ],
+      "tests/test_deploy_check.py": [
+        "deploy",
+        7,
+        24
+      ],
+      "tests/test_gates_run_this_checkout.py": [
+        "gates",
+        6,
+        21
+      ],
+      "tests/test_gds_operator.py": [
+        "gds",
+        5,
+        14
+      ],
+      "tests/test_keepalive_check.py": [
+        "keepalive",
+        3,
+        8
+      ],
+      "tests/test_landed_check.py": [
+        "landed",
+        25,
+        95
+      ],
+      "tests/test_merge_ready.py": [
+        "test-gates",
+        34,
+        132
+      ],
+      "tests/test_merge_ready_pipe_prescription.py": [
+        "merge",
+        2,
+        5
+      ],
+      "tests/test_merge_ready_stale_gate.py": [
+        "merge",
+        8,
+        29
+      ],
+      "tests/test_operator_v2_workflow.py": [
+        "operator",
+        4,
+        13
+      ],
+      "tests/test_pending_verdict.py": [
+        "pending",
+        4,
+        11
+      ],
+      "tests/test_perf_monitor.py": [
+        "perf",
+        7,
+        24
+      ],
+      "tests/test_probe_runs_as_its_own_session.py": [
+        "probe",
+        3,
+        9
+      ],
+      "tests/test_project_layer_override.py": [
+        "project",
+        9,
+        31
+      ],
+      "tests/test_repo_history_guard.py": [
+        "repo",
+        11,
+        41
+      ],
+      "tests/test_reports.py": [
+        "reports",
+        27,
+        104
+      ],
+      "tests/test_restart_live.py": [
+        "restart",
+        11,
+        40
+      ],
+      "tests/test_roster_clients_presets.py": [
+        "roster",
+        4,
+        10
+      ],
+      "tests/test_session_list_state_calls.py": [
+        "session",
+        2,
+        2
+      ],
+      "tests/test_sessions_list_presets.py": [
+        "sessions",
+        5,
+        15
+      ],
+      "tests/test_sim_run_gate.py": [
+        "sim",
+        4,
+        13
+      ],
+      "tests/test_sweep.py": [
+        "test-gates",
+        26,
+        98
+      ],
+      "tests/test_timeline.py": [
+        "timeline",
+        44,
+        44
+      ],
+      "tests/test_verify_runs_as_its_own_session.py": [
+        "verify",
+        4,
+        11
+      ],
+      "tests/test_worker_end_gate.py": [
+        "worker",
+        4,
+        11
+      ],
+      "tests/test_worker_v2_landing_target.py": [
+        "worker",
+        12,
+        44
+      ],
+      "tests/test_worker_v2_self_merge.py": [
+        "worker",
+        7,
+        25
+      ],
+      "tests/test_workspace_check.py": [
+        "workspace",
+        15,
+        55
+      ],
+      "tests/test_workspace_gate.py": [
+        "workspace",
+        7,
+        22
+      ],
+      "tests/test_worktrees_ignored.py": [
+        "worktrees",
+        3,
+        8
+      ]
+    },
+    "critical": {
+      "test-gates": false,
+      "timeline": true
+    }
+  },
+  "tail_reason": null,
+  "budget": {
+    "seconds": 300.0,
+    "source": "default",
+    "estimate": {
+      "default_test_seconds": 0.25,
+      "default_module_seconds": 13.0,
+      "overhead_seconds": 15.0,
+      "sweep_commit": "a3e92e9f40db63046d02b5fa14d533331aad8520",
+      "receipts_read": 300
+    },
+    "passes": [
+      {
+        "pass": "1",
+        "target_seconds": 226.5,
+        "predicted_seconds": 41.2,
+        "whole_seconds": 41.2,
+        "modules": 79,
+        "forced": [
+          "tests/test_timeline.py"
+        ],
+        "tests": 970,
+        "dropped": [],
+        "default_estimate": [
+          "tests/test_pending_verdict.py"
+        ],
+        "actual_seconds": 24.5
+      }
+    ],
+    "dropped": {},
+    "cut_off": null,
+    "base": null,
+    "verdict": "complete",
+    "critical": {
+      "test-gates": false,
+      "timeline": true
+    },
+    "elapsed_seconds": 42.0
+  },
+  "commit": "0af7f5074e14d3b7e7b7c97767443c31d2311d66"
+}

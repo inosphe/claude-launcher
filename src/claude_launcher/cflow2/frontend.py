@@ -1060,6 +1060,14 @@ def _compile_task(ctx: _Ctx, sc: _Scope, name: str, parent: Optional[str], line:
                if raw.get("returns") is not None else {ir.OUTCOME_OK: {}})
 
     executor = _executor(ctx, tfile, raw.get("executor"), tline)
+    if ir.EXEC_ENGINE in executor:
+        # claunch-vrlus.1: the engine runs the node's steps and finishes it
+        # itself -- nobody is asked anything, so the keys that hand work to
+        # somebody (a person's ask, a verify job, a child run) have no reader.
+        for key in ("ask", "verify", "session_workflow", "routing_slot"):
+            if raw.get(key) is not None:
+                raise ctx.err(tfile, tline, f"task {name!r}: '{key}' needs somebody "
+                              f"to run the task, and executor 'engine' finishes it here")
     session_workflow = _session_workflow(ctx, tfile, name, raw, executor, tline)
     routing_slot = _routing_slot(ctx, tfile, name, raw, executor, tline)
 

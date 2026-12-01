@@ -4720,6 +4720,32 @@ capability에도 기대지 않으므로 마지막 경로는 항상 존재한다.
 | `fork` | `session.spawn`, `mcp.claunch`. 데몬 시점 판정: 드라이버가 살아 있고, quick-fork가 아니며, auto-compact까지 남은 토큰이 `cflow2_fork_min_context`(기본 100000) 이상 | 목록의 다음 항목. clock이 드라이버에게 알린다 |
 | `subagent` | `subagent.spawn` | 목록의 다음 항목 |
 | `inline` | 없음 | — |
+| `engine` | 없음 — 엔진이 그 자리에서 실행한다(아래) | — |
+
+**`engine` 실행 주체** (claunch-vrlus.1). `executor: [engine]`인 태스크는
+`do:` 스텝(enter)을 엔진이 실행한 뒤 **에이전트 보고 없이** `ok`로 끝난다.
+`tasks`에 서지 않으므로 드라이버의 턴을 쓰지 않고, 위임도 하지 않는다
+(`ir.delegated()`가 `inline`과 `engine`을 같은 자리로 본다). 위임하지 않으므로
+`ask`·`verify`·`session_workflow`·`routing_slot`의 대상이 아니다.
+`run`을 쓰려면 노드가 `process.run` effect를 선언해야 하는 규칙은 그대로다.
+
+```yaml
+pending-verdict:
+  executor: [engine]
+  effects: [process.run, state.write]
+  do:
+    - run: {cmd: ["uv", "run", "--no-sync", "python", "tools/pending_verdict.py", …],
+            into: verdict, parse: json}
+      at: enter
+    - set: {in: pending_tests, key: "'<branch>'", fields: {status: "'green'"}}
+      at: enter
+```
+
+이 어휘가 서기 전에는 「초록 판정을 엔진이 내리고 대기 항목을 옮긴다」를 정의에
+쓸 수 없었다 — `run`은 태스크에만 설 수 있고 태스크는 보고로 끝나기 때문이다
+(`tests/test_cflow2_improv_worker.py`의
+`test_an_engine_task_runs_its_steps_and_finishes_without_a_report`와
+`test_a_task_node_with_do_run_still_waits_for_the_agent`가 두 성질을 각각 잰다).
 
 **반환값 수집.**
 

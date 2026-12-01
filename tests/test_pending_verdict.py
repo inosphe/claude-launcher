@@ -156,3 +156,55 @@ def test_the_command_always_exits_zero(tmp_path, repo, capsys):
     assert pv.main(["--branch", "b", "--receipt", str(tmp_path / "missing.json")]) == 0
     line = capsys.readouterr().out.strip()
     assert json.loads(line)["verdict"] == "unknown"
+
+
+# -- receipts as changed_tests actually writes them (claunch-vrlus) -----------
+#
+# These fixtures are copied verbatim from real runs under
+# ~/.claude-launcher/sweeps/<job>/changed/: hand-built dicts hid the defect
+# below, because the shapes differ in ways nobody guessed --
+#
+#   sampling   failures: []   counts: {"passed": 970}   (no new_failures,
+#                                                        no counts.failed)
+#   partial    failures: [<already failing on the base>]  new_failures: []
+#   sampling   failures: [...]  new_failures: [...]      (a red run)
+#
+# The sampling shape made every receipt read ``unknown`` (the tree matched,
+# the run was green, but there was no failure count to read), and an unknown
+# is a fallback -- silently quiet. So the green path could never have stood.
+
+DATA = Path(__file__).resolve().parent / "data" / "pending_verdict"
+
+
+def _real_receipt(name: str) -> dict:
+    return json.loads((DATA / f"{name}.json").read_text(encoding="utf-8"))
+
+
+def _judge_real(repo, tmp_path, name: str, monkeypatch):
+    """Judge a real receipt against its own tree.
+
+    The git side is stubbed: these tests are about reading the receipt, and
+    the trees it names belong to commits this repository does not have.
+    """
+    receipt = _real_receipt(name)
+    monkeypatch.setattr(pv, "_tip_tree", lambda tip, cwd: receipt["tree"])
+    return pv.judge(branch="s1-x", done=_done(tmp_path, receipt.get("exit_code", 0)),
+                    receipt=str(DATA / f"{name}.json"), tip="0" * 40,
+                    cwd=str(repo))
+
+
+def test_a_real_sampling_receipt_is_green(repo, tmp_path, monkeypatch):
+    """The shape on disk: ``failures: []`` and no failure count at all."""
+    out = _judge_real(repo, tmp_path, "sampling-green", monkeypatch)
+    assert (out["verdict"], out["new_failed"], out["tip_match"]) == ("green", 0, True)
+
+
+def test_a_real_partial_receipt_with_only_preexisting_failures_is_green(repo, tmp_path, monkeypatch):
+    """``new_failures: []`` with a failing count: the failures are the base's."""
+    out = _judge_real(repo, tmp_path, "partial-preexisting", monkeypatch)
+    assert (out["verdict"], out["new_failed"]) == ("green", 0)
+
+
+def test_a_real_receipt_with_new_failures_is_red(repo, tmp_path, monkeypatch):
+    out = _judge_real(repo, tmp_path, "sampling-red", monkeypatch)
+    assert out["verdict"] == "red" and out["new_failed"] == 1

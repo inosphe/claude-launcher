@@ -49,6 +49,11 @@ Verdict rules, in order (first match wins):
     new failures                   red
     no new failures                green
 
+The failure count is read in the order the receipts actually write it:
+``new_failures`` when the receipt has it, else this run's ``failures``
+list minus ``preexisting`` (what a sampling receipt writes), else
+``counts.failed``.
+
 The command does not touch the run, the queue or the repository: it reads two
 files and one git object.
 """
@@ -164,6 +169,15 @@ def judge(*, branch: str, done: str, receipt: str, tip: str, cwd: str) -> Dict[s
     failures = data.get("new_failures")
     if isinstance(failures, list):
         result["new_failed"] = len(failures)
+    elif isinstance(data.get("failures"), list):
+        # A sampling receipt carries no ``new_failures`` and no
+        # ``counts.failed`` at all: the run's failures are the ``failures``
+        # list, and ``preexisting`` names the ones the base run failed too
+        # (claunch-vrlus found this on a real receipt -- every receipt read
+        # unknown, so the green path would never have stood).
+        pre = data.get("preexisting")
+        pre = set(pre) if isinstance(pre, list) else set()
+        result["new_failed"] = len([f for f in data["failures"] if f not in pre])
     elif result["ran"] is True or "new_failures" in data:
         result["new_failed"] = 0 if result["ran"] is True else None
     if result["new_failed"] is None:
