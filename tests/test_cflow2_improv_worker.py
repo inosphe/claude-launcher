@@ -3643,6 +3643,26 @@ def test_the_claim_rule_lives_once_and_the_four_claim_sites_read_it():
         assert "그 assignee를 덮지 않고 join한다" in prompt, label
         assert "JOINED: $CLAUNCH_SESSION" in prompt, label
 
+    # claunch-iz604: the take names the holder it just read. bd refuses an
+    # assignee write over another actor's in_progress claim (exit 1, "held
+    # by") whether or not the holder took a lease, and it cannot see whether
+    # that session is alive — so the branch this rule exists for ("the holder
+    # ended") is the branch the bare command refuses. --if-assignee is bd's
+    # own holder-aware transfer: it passes (exit 0) and writes nothing on a
+    # stale read (exit 13), which the rule turns into a re-read and a new
+    # take/join verdict. --force stays out; it also overrides a live claim.
+    command = ('--if-assignee "<방금 읽은 assignee — 비었으면 \'\'>"'
+               " --assignee $CLAUNCH_SESSION")
+    assert command in fragment
+    assert "(exit 1, `held by`)" in fragment
+    assert "exit 13" in fragment
+    assert "다시 읽어 take/join을 재판정한다" in fragment
+    assert "이 보증은 보유자의 생존을 확인하지 않는다" in fragment
+    assert "보증을 생존 검사로 쓰지 않는다" in fragment
+    assert "--force는 쓰지 않는다" in fragment
+    for label in wanted:
+        assert command in prompts[label], label
+
     # intake-issue: the take precedes the round-start transition, and the
     # prompt says why the assignee has to be on the board at all
     prompt = prompts["intake-issue"]

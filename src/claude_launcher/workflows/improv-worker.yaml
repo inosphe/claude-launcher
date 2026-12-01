@@ -159,8 +159,17 @@ steps:
         같은 규칙, claunch-7m40p): `claunch beads show <id> --json`으로 그
         이슈의 assignee를 확인한다 — 판정은 데몬 adoption과 같다. 비었거나
         이미 이 세션 것이거나 그 세션이 종료됐으면 `claunch beads update <id>
-        --assignee $CLAUNCH_SESSION`으로 잡는다. 살아 있는 다른 세션이 쥐고
-        있으면 그 assignee를 덮지 않고 join한다 — 이때 상태 전이는 보유
+        --if-assignee "<방금 읽은 assignee — 비었으면 ''>"
+        --assignee $CLAUNCH_SESSION`으로 잡는다. 다른 actor가 in_progress로
+        쥔 이슈는 bd가 --force 없이 덮지 않으므로(exit 1, `held by`), 잡기는
+        방금 읽은 assignee를 --if-assignee로 붙인다 — 통과하면 잡힌 것이고,
+        exit 13이면 그새 보유자가 바뀐 것이니 show로 다시 읽어 take/join을
+        재판정한다. 이 보증은 보유자의 생존을 확인하지 않는다 — 살아 있는
+        보유자의 이슈도 값이 같으면 통과하므로, take/join 판정은 오직 위에서
+        읽은 show 결과로 하고 보증을 생존 검사로 쓰지 않는다. --force는 쓰지
+        않는다(살아 있는 claim도 덮는다). 살아
+        있는 다른 세션이 쥐고 있으면 그 assignee를 덮지 않고 join한다 — 이때
+        상태 전이는 보유
         세션의 것이므로 하지 않고, `claunch beads comments add <id> "JOINED:
         $CLAUNCH_SESSION — <이번 목표 요지>"`만 남긴다. assignee가 서지 않으면
         세션의 큐(`claunch beads list --assignee`)도 착지 라우팅
@@ -390,7 +399,8 @@ steps:
       목표·범위와 브랜치 요지, 완료 증거 기준, 선행 맥락 검색 결과(관련
       이슈·세션과 관계, 또는 「선행 맥락 없음(쿼리: …)」), 이슈 id와 그
       이슈에 대한 판정(assignee를 잡았는가, 살아 있는 다른 세션이 쥐어
-      join했는가)과 in_progress 전이(이 세션이 assignee일 때만 전이한다
+      join했는가; take는 --if-assignee 보증으로 잡았는가 — exit 13이면 다시
+      읽어 재판정했는가)과 in_progress 전이(이 세션이 assignee일 때만 전이한다
       — join이면 JOINED 코멘트를 남기고 전이하지 않는다; 이슈가 서지
       않았으면 그 사실과 사유 — 다음 단계가 가른다), 큐의 나머지 일감
       목록(없으면 「큐 없음」)이 보고에 기록되어
@@ -472,9 +482,16 @@ steps:
       확인한다.
       고른 이슈는 여기서 바로 잡는다 — 판정은 데몬 adoption과 같은
       규칙이다: assignee가 비었거나 그 세션이 종료됐으면 `claunch beads
-      update <id> --assignee $CLAUNCH_SESSION`으로 잡고 이어서 `claunch
-      beads update <id> --status in_progress --external-ref <run id>/<id>`,
-      살아 있는 세션이 붙잡고 있으면 assignee와 상태를 손대지 않고
+      update <id> --if-assignee "<방금 읽은 assignee — 비었으면 ''>"
+      --assignee $CLAUNCH_SESSION`으로 잡고 이어서 `claunch
+      beads update <id> --status in_progress --external-ref <run id>/<id>`.
+      다른 actor가 in_progress로 쥔 이슈는 bd가 --force 없이 덮지 않으므로
+      (exit 1, `held by`), 잡기는 방금 읽은 assignee를 --if-assignee로
+      붙인다 — 통과하면 잡힌 것이고, exit 13이면 그새 보유자가 바뀐 것이니
+      show로 다시 읽어 take/join을 재판정한다. 이 보증은 보유자의 생존을
+      확인하지 않는다 — 살아 있는 보유자의 이슈도 값이 같으면 통과하므로,
+      take/join 판정은 오직 위에서 읽은 show 결과로 하고 보증을 생존 검사로
+      쓰지 않는다. --force는 쓰지 않는다(살아 있는 claim도 덮는다). 살아 있는 세션이 붙잡고 있으면 assignee와 상태를 손대지 않고
       `claunch beads comments add <id> "JOINED: $CLAUNCH_SESSION — <이번
       목표 요지>"`로 참가만 한다.
       고를 것이 없으면 지어내지 않는다: 「후보 없음」과 그 근거를 보고에
@@ -489,8 +506,9 @@ steps:
       세션이므로 그 세션에게 보낸다.
     done_when: |
       고른 이슈 id 하나와 그 판정 근거(상태·assignee·그 세션의 생존
-      여부·take인가 join인가), 잡기 명령의 결과(take면 in_progress 전이,
-      join이면 JOINED 코멘트), 그리고 고르지 않은 상위 후보와 그 사유가
+      여부·take인가 join인가), 잡기 명령의 결과(take면 --if-assignee 보증으로
+      잡았고 in_progress로 전이했다 — exit 13이면 다시 읽어 재판정했다, join이면
+      JOINED 코멘트), 그리고 고르지 않은 상위 후보와 그 사유가
       보고에 있다. 고를 것이 없었으면 「후보 없음」과 그 근거가 있다.
     next: workspace-check
 
@@ -574,9 +592,17 @@ steps:
       `claunch beads show <id> --json`으로 다시 읽고 다음을 판정한다.
 
       assignee가 비었거나 그 세션이 종료됐으면 `claunch beads update <id>
+      --if-assignee "<방금 읽은 assignee — 비었으면 ''>"
       --assignee $CLAUNCH_SESSION`으로 잡고, 이어서 `claunch beads update
       <id> --status in_progress --external-ref <run id>/<id>` — intake가 말하는
       회차 시작 전이가 이 자리로 미뤄진 것이다.
+      다른 actor가 in_progress로 쥔 이슈는 bd가 --force 없이 덮지 않으므로
+      (exit 1, `held by`), 잡기는 방금 읽은 assignee를 --if-assignee로
+      붙인다 — 통과하면 잡힌 것이고, exit 13이면 그새 보유자가 바뀐 것이니
+      show로 다시 읽어 take/join을 재판정한다. 이 보증은 보유자의 생존을
+      확인하지 않는다 — 살아 있는 보유자의 이슈도 값이 같으면 통과하므로,
+      take/join 판정은 오직 위에서 읽은 show 결과로 하고 보증을 생존 검사로
+      쓰지 않는다. --force는 쓰지 않는다(살아 있는 claim도 덮는다).
       살아 있는 세션이 붙잡고 있으면 assignee를 손대지 않고 참가만 한다:
       `claunch beads comments add <id> "JOINED: $CLAUNCH_SESSION — <이번 목표
       요지>"` — 데몬의 adoption 판정과 같은 규칙이고, 이때 상태 전이는 보유
@@ -586,8 +612,9 @@ steps:
       메시에 속해 있으면 목표 요지를 이슈 id와 함께 상위 세션(부모, 부모가
       없으면 리더)에게 fyi로 남긴다(intake에서 미뤄 둔 그 fyi다).
     done_when: |
-      확정된 이슈 id가 보고에 있고, assignee가 자신이면 in_progress 전이가
-      함께 기록되어 있다(join이면 JOINED 코멘트와 참가 사실).
+      확정된 이슈 id가 보고에 있고, assignee가 자신이면 --if-assignee 보증으로
+      잡았고(exit 13이면 다시 읽어 재판정했다) in_progress 전이가 함께
+      기록되어 있다(join이면 JOINED 코멘트와 참가 사실).
     next: workspace-check
 
   issue-create:
