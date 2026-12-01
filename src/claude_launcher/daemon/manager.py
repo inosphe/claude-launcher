@@ -129,6 +129,23 @@ def _on_running_loop() -> bool:
     return True
 
 
+def _same_registry_stamp(cached: tuple, stamp: tuple) -> bool:
+    """Whether the cached record's stamp describes the record ``stamp`` does.
+
+    The definition is compared by identity: the stamp holds the definition
+    object itself, not its address. ``reconcile_models`` swaps the object
+    (``dataclasses.replace``) and the allocator may hand the new one the
+    freed address of the old, which is what an ``id()`` stamp reads as
+    "unchanged" and then writes the old definition's record (claunch-onftx).
+    Identity also keeps the ordinary poll cheap: it asks the one question
+    that matters ("is this still that definition") instead of comparing a
+    dozen fields whose equality would be a rebuild-free answer anyway only
+    when the replacement changed nothing -- and a replacement that changes
+    nothing is not what ``reconcile_models`` makes.
+    """
+    return cached[0] is stamp[0] and cached[1] == stamp[1]
+
+
 def _remove_tree(path: Path) -> None:
     """Delete ``path`` and everything under it, ignoring what will not go."""
     shutil.rmtree(path, ignore_errors=True)
@@ -4758,7 +4775,9 @@ class SessionManager:
         """
         if fields is None:
             fields = self._registry_fields(session)
-        return (id(session.sdef), fields)
+        # The object, not its address: a definition that took a freed one's
+        # address is still a different definition (claunch-onftx).
+        return (session.sdef, fields)
 
     def _registry_fields(self, session: AnySession) -> dict:
         """Everything the registry record carries besides ``def``."""
@@ -4900,7 +4919,8 @@ class SessionManager:
             fields = self._registry_fields(session)
             stamp = self._registry_stamp(session, fields)
             hit = cache.get(name)
-            if hit is not None and hit[0] == stamp and hit[1] is not None:
+            if (hit is not None and hit[1] is not None
+                    and _same_registry_stamp(hit[0], stamp)):
                 # Nothing the record reads has changed: write the record
                 # that was built last time instead of rebuilding it.
                 fresh[name] = hit
@@ -4955,7 +4975,7 @@ class SessionManager:
         for index, name, sdef, fields in dirty:
             record = {"def": sdef.to_dict(), **fields}
             entries[index] = record
-            built.append((name, (id(sdef), fields), record))
+            built.append((name, (sdef, fields), record))
         return built
 
     def _persist_job(
