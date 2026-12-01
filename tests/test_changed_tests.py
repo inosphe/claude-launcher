@@ -6221,8 +6221,10 @@ def _offered(monkeypatch, outcome):
     # The fixture repository has no environment of its own to refuse.
     monkeypatch.setattr(changed_tests, "foreign_pytest", lambda repo, cmd: None)
 
-    def acquire(cls, **kwargs):
-        asked.append({"cls": cls, **kwargs})
+    def acquire(cls, *, borrow_judge=False, **kwargs):
+        # Named, because the gate sends the keyword only to a test_window that
+        # takes it (``_takes_borrow_judge`` reads the signature).
+        asked.append({"cls": cls, **kwargs, **({"borrow_judge": True} if borrow_judge else {})})
         raise outcome
 
     monkeypatch.setattr(changed_tests.test_window, "acquire", acquire)
@@ -6249,7 +6251,9 @@ def test_a_targeted_run_offers_its_selection_to_the_pool(repo, tmp_path, monkeyp
     assert not any(a.startswith("@") for a in args), "a borrow refuses an @file"
     assert asked[0]["borrow_cwd"] == str(repo)
     assert "borrow_files" not in asked[0], "files would make it a shard: lent at once"
+    assert asked[0]["borrow_judge"] is True, "the pool may take known failures out of a gate run"
     info = changed_tests.test_window.borrow_info(args, cwd=asked[0]["borrow_cwd"])
+    info["judge"] = True
     assert info["head"] == _git(repo, "rev-parse", "HEAD").strip()
     assert info["dirty"] is False and info["rel_cwd"] == ""
     assert test_exec.vet_borrow(info) is None

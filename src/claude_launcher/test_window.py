@@ -649,6 +649,7 @@ def acquire(
     borrow_cwd: Optional[str] = None,
     borrow_files: Optional[Sequence[str]] = None,
     borrow_shard: Optional[Mapping] = None,
+    borrow_judge: bool = False,
     verdict_signal: bool = False,
     verdict_aware: bool = False,
     defer_aware: bool = False,
@@ -671,6 +672,10 @@ def acquire(
     ``borrow_files`` and ``borrow_shard`` describe a sweep shard to the
     daemon's test worker pool (claunch-i5bqz.4): the test files it runs and
     ``{index, total}``. ``CLAUNCH_WINDOW_POOL=0`` keeps the run from the pool.
+    ``borrow_judge`` (claunch-i5bqz.9) marks a targeted request whose caller
+    files its own receipt (``tools/changed_tests.py``): the pool takes the
+    worker platform's known failures out of that run's verdict, which it does
+    not for a hand-run pytest that has no receipt to name them in.
 
     A person may judge the run while it waits: the answer is then
     :class:`HumanVerdict` and the tests are not run. ``verdict_signal``
@@ -779,6 +784,8 @@ def acquire(
                     info["files"] = [str(f) for f in borrow_files]
                 if borrow_shard:
                     info["shard"] = dict(borrow_shard)
+                if borrow_judge:
+                    info["judge"] = True
                 if not _pool_on():
                     info["pool"] = False
                 body["borrow"] = info

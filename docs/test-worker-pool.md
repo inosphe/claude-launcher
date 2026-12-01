@@ -572,6 +572,18 @@ change:  pending -> applied | rejected | superseded
   오류, lease 소실) 영수증을 남기지 않고 exit 2(cannot_tell)로 끝난다. worker가 결과 없이
   요청을 돌려주면 창이 그 요청을 대기열에 되돌려 로컬 grant로 이어진다(`_await_borrowed`).
   red 실행의 base 비교는 worker 실행에서 하지 않는다.
+  기존 실패를 빼는 판정은 게이트 실행에만 선다: `changed_tests.py`가 acquire에
+  `borrow_judge`를 주면 borrow info의 `judge`가 job `origin.judge`가 되고, 스케줄러는 그
+  표지가 있는 표적 job만 judge한다. 표지 없는 표적(손으로 친 pytest, `replay_remote`)은
+  빌려 준 pytest의 exit와 모든 실패를 그대로 두며, `pool.baseline.skipped`가
+  `a targeted run keeps every failure`다.
+  `remote.tree`는 worker가 체크아웃한 git tree 해시다(`worker_lease.py`가 체크아웃 뒤
+  `test_exec.tree_of`로 읽어 lease의 tree와 다르면 release하고, 결과의 `tree`가 그 값이다).
+  게이트는 그 값이 자기가 잰 트리와 같을 때만 영수증을 남긴다.
+  relay peer borrow(`window_borrow`)도 같은 borrow 인자로 게이트 실행을 가져갈 수 있다. 그
+  결과에는 `pool`이 없어 제외가 없고(그 머신의 원 결과 그대로) 영수증의 `remote.worker`·
+  `job_id`가 비며 `machine`이 `pool:<worker>`가 아닌 peer 이름이다. 영수증은 이 두 가지를
+  `remote.worker`·`job_id`(worker만 채워짐)와 `known_failures`(worker만 있음)로 구분한다.
   `changed_tests.describe`와 `merge_ready`의 증거 줄은 `ran remotely on <worker>
   (<platform>, job <id>)`와 제외 건수를 보인다.
 - 용량: 승인되고 online이며 그 workspace를 허용하고 정책상 eligible이고

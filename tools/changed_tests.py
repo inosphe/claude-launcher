@@ -2387,7 +2387,23 @@ def borrow_request(repo: Path, cmd: List[str], tree: Optional[str], mode: str) -
         shlex.join([w for w in cmd if not w.startswith("--basetemp=")]), pytest_args_of)
     if found is None:
         return {}
-    return {"borrow_args": found, "borrow_cwd": str(repo)}
+    request = {"borrow_args": found, "borrow_cwd": str(repo)}
+    # This gate files a receipt that names the exclusions, so the pool may
+    # take the platform's known failures out of the verdict. Looked up: the
+    # delayed runner may load this file into a daemon whose test_window
+    # predates the keyword.
+    if _takes_borrow_judge():
+        request["borrow_judge"] = True
+    return request
+
+
+def _takes_borrow_judge() -> bool:
+    import inspect
+
+    try:
+        return "borrow_judge" in inspect.signature(test_window.acquire).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 #: Exits of a pytest that ended with a verdict about the tests: passed,

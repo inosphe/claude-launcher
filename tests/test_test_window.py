@@ -427,6 +427,17 @@ def test_a_borrowed_request_raises_the_remote_result(monkeypatch, tmp_path, caps
     assert "borrowed by b (claimed)" in err and "borrowed by b (testing)" in err
 
 
+def test_a_gate_run_marks_its_borrow_for_judging(monkeypatch):
+    """claunch-i5bqz.9: ``borrow_judge`` travels in the borrow info; without
+    it the info carries no ``judge`` (a hand-run pytest keeps every failure)."""
+    for judge, expected in ((True, True), (False, None)):
+        client = _Client()
+        monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
+        monkeypatch.setattr(test_window, "borrow_info", lambda args, cwd=None: {"v": 1})
+        test_window.acquire("targeted", borrow_args=["tests"], borrow_judge=judge).release()
+        assert client.calls[0][1]["borrow"].get("judge") is expected
+
+
 def test_a_revoked_borrow_ends_in_a_grant_here(monkeypatch):
     client = _Borrowing({"granted": True, "grant_id": "g-9", "advisory_n": 3})
     monkeypatch.setattr(test_window.daemon_client, "connect", lambda: client)
