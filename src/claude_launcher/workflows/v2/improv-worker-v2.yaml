@@ -2473,6 +2473,37 @@ nodes:
         when: "$outcome == 'ok'"
     effects: [fs.write, git.push, board.write]
 
+  landing-reissue-mark:
+    title: PR 재발행 기록 (로컬 착지 거절 뒤)
+    prompt: |
+      리더가 이 회차의 로컬 착지를 거절했고, 같은 회차·같은 tip 을 PR 로 다시
+      발행했다(claunch-wh20u). push 와 PR 은 앞 스텝 pr-open 이 이미 끝냈고,
+      PR 이 그 tip 을 가리킨다 — 끝나지 않았으면 이 스텝에 오지 않았다.
+      이 스텝은 그 사실을 보드에 남기고 값을 보고한다.
+
+      PR: ${result['reissue-open'].value.url} (#${result['reissue-open'].value.number}),
+      브랜치 ${result['reissue-open'].value.branch} → ${result['reissue-open'].value.base},
+      tip ${result['reissue-open'].value.tip}
+
+      ── 보드 ──
+      이 회차 이슈(${data.claim.issue})에 한 줄 남긴다:
+      `REISSUED: pr <url> (#<number>) — 리더의 로컬 착지 거절(<사유 한 줄>) 뒤 같은 회차 재발행 (claunch-wh20u)`
+      거절 사유는 보드의 마지막 `HOLD:` / `CHANGES REQUESTED:` 코멘트나 리더의
+      메시지에서 그대로 한 줄 인용한다. 없으면 「사유 기록 없음」으로 적는다.
+      거절 정산(`DECLINED:` 코멘트, 이슈 in_progress 전이, 동결 해제)은 하지
+      않는다 — 이 회차는 같은 tip 으로 다시 요청하는 중이고, 정산은 재발행이
+      실패하거나 두 번째 거절이 왔을 때 landing-decline 이 한다.
+
+      ── 보고 ──
+      pr-open 결과의 값을 그대로 옮겨 보고한다: url, number, branch, base, tip.
+    done_when: |
+      이 회차 이슈에 `REISSUED:` 코멘트가 남았고(명령 출력 또는 코멘트 id 를
+      보고에 적는다), 보고에 url·number·branch·base·tip 이 있다. 브랜치를
+      다시 push 하지 않았고 더 커밋하지 않았다(동결 유지).
+    returns:
+      ok: {url: str, number: int, branch: str, base: str, tip: str}
+    effects: [board.write]
+
   pr-submitted-mark:
     title: PR 제출 마감 (수동 머지, auto_merge=false)
     prompt: |
@@ -7223,7 +7254,13 @@ procedures:
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
            pr_url: "str?", pr_number: "int?", tip: "str?", at: "str?", title: "str?",
-           status: "str?", worktree: "str?"}
+           status: "str?", worktree: "str?",
+           # 거절 뒤 재발행 표시(claunch-wh20u). 이 기록을 다시 쓰는 자리가
+           # 여기(publish)도 있어서, 그대로 실어 나르지 않으면 재발행 뒤
+           # remeasure 가 submit 을 다시 열었을 때 표시가 사라져 같은 회차에
+           # 두 번째 재발행이 열린다. 기록을 새로 쓰는 landing-medium 은
+           # 이 값을 만들지 않으므로(회차 시작) 회차당 1회는 그대로다.
+           reissued: "bool?"}
     body:
       id: publish-blocked
       call: pr-or-local
@@ -7257,7 +7294,10 @@ procedures:
                     # 아는 값이고, 착지가 확인되면 land가 landed로 덮는다. `collections.prs`
                     # 정산(reset_at: [finish])이 항목을 지운 뒤에도 PR 탭 행이 상태를
                     # 갖게 하는 자리다.
-                    status: open}
+                    status: open,
+                    # 거절 뒤 재발행 표시는 이 재작성에서도 살아남아야 한다
+                    # (claunch-wh20u) — 사라지면 같은 회차가 두 번 재발행한다.
+                    reissued: "$params.landing.reissued"}
 
   landing-status:
     description: >-
@@ -10112,6 +10152,58 @@ procedures:
                                     then: {continue: landing-watch-loop}
                           catch:
                             declined:
+                              # b: 리더 거절 뒤 같은 회차 재발행 전이 (claunch-wh20u,
+                              # 사용자 결정 2026-12-01). 리더의 착지 거절은 두 뜻으로
+                              # 갈린다 — 「고쳐서 같은 매체로 다시 올려라」(rebase·
+                              # remeasure, 위 신호 갈래)와 「이 매체로는 싣지 않는다」
+                              # (HOLD·CHANGES REQUESTED). 후자가 로컬 매체 회차에
+                              # 오면 고칠 코드가 없어도 PR 이 필요한 경우가 있다:
+                              # 리더 착지 큐는 PR 만 받으므로(claunch-smv44) 로컬로
+                              # 굳은 회차는 그 거절에서 막다른 길이 됐다(관측:
+                              # claunch-gq5nk 회차 8). 여기서 같은 tip 을 PR 로
+                              # 재발행하고 같은 회차에서 요청을 다시 낸다.
+                              # 회차당 1회다 — landing-reissue-record 가 기록에
+                              # reissued=true 를 쓰고, 두 번째 거절은 이 갈래를
+                              # 지나지 않고 아래 landing-decline 의 정산·예산으로
+                              # 간다(무한 대기 없음). 재발행을 만들 수 없으면
+                              # (gh 인증 없음, push 거절) blocked 로 마감해 사람에게
+                              # 넘긴다 — 같은 실패로 되풀이하지 않는다.
+                              # medium=pr 회차는 이 갈래에 들지 않는다: 그 회차의
+                              # 정상 경로(publish → request → 대기)는 한 글자도
+                              # 달라지지 않는다.
+                              - id: decline-reissue-route
+                                cond:
+                                  - if: "$data.landing.medium == 'local' and $data.landing.reissued != true"
+                                    then:
+                                      # push·PR 은 pr-open 이 진다(명시 refspec, `-u`
+                                      # 없음, 이 재발행은 tip 을 바꾸지 않으므로 force
+                                      # 없음, upstream 은 <remote>/<base> 유지).
+                                      # pr-open 은 call 이 아니라 노드(작업)이므로
+                                      # 이름 그대로 스텝으로 세운다 — 실패 값은
+                                      # pr-or-local 과 같이 `$prev` 로 받는다.
+                                      - id: reissue-open
+                                        try: pr-open
+                                        catch:
+                                          failed:
+                                            - return: blocked
+                                              value: {reason: "$prev.reason",
+                                                      tip: "$data.commit.tip",
+                                                      repo: "$data.landing.repo",
+                                                      issue: "$data.claim.issue",
+                                                      relation: "$data.inputs.relation"}
+                                      - landing-reissue-mark
+                                      - call: landing-reissue-record
+                                        bind: landing
+                                        with: {landing: "$data.landing",
+                                               pr_url: "$result['reissue-open'].value.url",
+                                               pr_number: "$result['reissue-open'].value.number",
+                                               tip: "$result['reissue-open'].value.tip",
+                                               title: "$result['reissue-open'].value.title"}
+                                      # 착지 요청을 PR 과 함께 다시 낸다. 이슈는
+                                      # in_review 그대로이고 브랜치는 동결 그대로다 —
+                                      # 거절을 정산하지 않았기 때문이다.
+                                      - {continue: request-cycle}
+                                  - else: []
                               - call: landing-decline
                   # 감시를 나온 뒤의 착지 확인: wait가 ok(프로브가 착지를 확인했다)로
                   # 끝났거나, 신호(landed)나 판정 불가가 감시를 멈췄다. 여기서
@@ -10130,6 +10222,42 @@ procedures:
                       timeout: []
                   - return: landed
                     value: {merge: "$result.landed.value.merge", tip: "$result.landed.value.tip"}
+  landing-reissue-record:
+    description: >-
+      착지 기록(data.landing)을 PR 재발행 값으로 다시 쓴다 — landing-status 와
+      같은 모양이다(landing 은 통째로 bind 되므로 한 필드만 바꾸는 길이 없다).
+      부르는 쪽이 `bind: landing` 으로 data.landing 을 덮는다: medium 이 pr 이
+      되고 pr_url·pr_number·tip 이 실린다. `reissued: true` 는 이 회차의 재발행이
+      이미 일어났다는 표시다 — 같은 회차에서 두 번 재발행하지 않는 근거이고,
+      다음 회차는 landing-medium 이 기록을 새로 쓰므로 회차당 1회가 된다.
+    params:
+      landing: {type: map, required: true}
+      pr_url: {type: str, required: true}
+      pr_number: {type: int, required: true}
+      tip: {type: str, required: true}
+      title: {type: "str?", default: null}
+    returns:
+      ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?",
+           pr_url: "str?", pr_number: "int?", tip: "str?", at: "str?", title: "str?",
+           status: "str?", worktree: "str?", reissued: bool}
+    body:
+      - return: ok
+        value: {medium: pr,
+                reason: "리더가 로컬 착지를 거절해 같은 tip 을 PR 로 재발행했다",
+                remote: "$params.landing.remote",
+                repo: "$params.landing.repo",
+                base: "$params.landing.base",
+                pr_url: "$params.pr_url",
+                pr_number: "$params.pr_number",
+                tip: "$params.tip",
+                at: {expr: "now()"},
+                title: "$params.title",
+                status: open,
+                # landing-status 와 같은 이유로 워크트리도 그대로 싣는다 — 기록을
+                # 통째로 다시 쓰면서 빠뜨리면 착지 판정 직전에 사라진다.
+                worktree: "$params.landing.worktree",
+                reissued: true}
+
   landing-decline:
     description: >-
       상위의 거절을 정산하고 재작업 예산으로 보낸다 (claunch-az237.20). 첫 줄

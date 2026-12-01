@@ -2341,8 +2341,12 @@ MEDIUM_SCENARIOS = {
                    {"landing": _LANDED,
                     # pr-publish stamps the status it knows at that moment
                     # (claunch-ijkge.4.1.1): the PR is open, not merged yet.
+                    # ``reissued`` is the declared optional the record carries
+                    # so a reject-then-reissue mark survives publish's rewrite
+                    # (claunch-wh20u) — null on a round that never re-issued.
                     "published": {**_SETUP, "pr_url": "u", "pr_number": 7, "tip": "t",
-                                  "status": "open", "worktree": None}}),
+                                  "status": "open", "worktree": None,
+                                  "reissued": None}}),
     "landing-retry-ok": (False, [("remote-setup", "blocked", {"reason": "R1"}),
                                  ("answer", "retry", None), ("remote-setup", "ok", _SETUP),
                                  ("pr-open", "failed", {"reason": "F1"})],
@@ -2368,7 +2372,8 @@ MEDIUM_SCENARIOS = {
                        ["remote-setup", "pr-open", "ask-frame", "pr-open", "after"],
                        {"landing": _LANDED,
                         "published": {**_SETUP, "pr_url": "u", "pr_number": 7,
-                                      "tip": "t", "status": "open", "worktree": None}}),
+                                      "tip": "t", "status": "open", "worktree": None,
+                                      "reissued": None}}),
     # a brief spelling 'Local' answers the definition's 'local' (Z2)
     "case-Local": (False, [("remote-setup", "blocked", {"reason": "R1"}),
                            ("answer", "Local", ("retry", "Local"))],
@@ -5502,9 +5507,13 @@ def test_the_budget_gate_reads_the_gate_visits():
     먼저 본다 — ``null < 3``은 식 오류라 순서가 뒤집히면 첫 거절이 런을 죽인다."""
     from claude_launcher.cflow2 import runtime
 
-    guard = runtime.load_definition("improv-worker-v2").node(
-        "round/land/landing-attempt.catch.declined.0/rework-budget") \
-        .props["branches"][0]["guard"]
+    # 대표 노드를 인덱스로 짚지 않는다 — declined catch 에 스텝이 더 서면
+    # (claunch-wh20u 의 재발행 갈래가 그랬다) .0 이 게이트가 아니게 된다.
+    chart = runtime.load_definition("improv-worker-v2")
+    ids = [nid for nid in chart.nodes
+           if ".catch.declined." in nid and nid.endswith("/rework-budget")]
+    assert len(ids) == 1, ids
+    guard = chart.node(ids[0]).props["branches"][0]["guard"]
     assert "$visits['rework-gate']" in guard
     assert guard.index("== null") < guard.index("<")
     assert f"< {REWORK_BUDGET}" in guard
