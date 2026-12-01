@@ -1452,13 +1452,9 @@ class Tree:
             return missed is None or now - missed >= TITLES_RETRY
 
         due = [(cwd, ids) for cwd, ids in sorted(wanted.items()) if is_due(cwd, ids)]
-        # One board per pass (claunch-c2k7k.1): a tick holds the loop while it
-        # is in a board read, so a directory's first read is done on a later
-        # tick instead of all of them on one. Boards rotate; the TTL is per
-        # board, so a rename still lands within ``TITLES_TTL`` per directory.
-        # One board per pass, taken round-robin: the pass after this one
-        # starts past the board just read, so a permanently due board cannot
-        # hold the front of the alphabetical order forever.
+        # One board per pass (claunch-c2k7k.1), taken round-robin: the pass
+        # after this one starts past the board just read, so a permanently
+        # due board cannot hold the front of the alphabetical order forever.
         if due:
             later = [item for item in due if item[0] > self._title_cursor]
             cwd, ids = (later or due)[0]
@@ -1472,17 +1468,13 @@ class Tree:
             except Exception:  # noqa: BLE001 - labels only
                 log.debug("context tree: no issue titles for %r", cwd, exc_info=True)
                 rows = None
-            if rows is not None:
-                for row in rows or ():
-                    if isinstance(row, dict) and row.get("id"):
-                        self._titles[str(row["id"])] = str(row.get("title") or "")
+            for row in rows or ():
+                if isinstance(row, dict) and row.get("id"):
+                    self._titles[str(row["id"])] = str(row.get("title") or "")
             if ids <= self._titles.keys():
                 self._title_miss.pop(cwd, None)
             else:
                 self._title_miss[cwd] = now
-            for row in rows or ():
-                if isinstance(row, dict) and row.get("id"):
-                    self._titles[str(row["id"])] = str(row.get("title") or "")
 
     # one pass ------------------------------------------------------------- #
     async def tick(self, cfg: Optional[Dict[str, Any]] = None, *,
