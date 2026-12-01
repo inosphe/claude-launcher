@@ -5047,7 +5047,7 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
 
 | 입력 | 착지 매체 | PR을 만들 수 없을 때 |
 |---|---|---|
-| 둘 다 끔(기본) | PR | 사유를 이슈 코멘트(`LANDING MEDIUM: local (…)`)에 남기고 로컬로 대체 |
+| 둘 다 끔(기본) | PR | 착지 행선지가 상위면 사유를 이슈 코멘트(`LANDING MEDIUM: local (…)`)에 남기고 로컬로 대체, 리더 착지 큐면 `BLOCKED:`로 사람의 선택을 기다린다 |
 | `force_pr` | PR | 대체하지 않는다. 사람의 선택(`retry` / 이번 회차만 `local`)을 기다린다 |
 | `force_no_pr` | 로컬 | 해당 없음 |
 
@@ -5062,6 +5062,15 @@ v2 워커의 착지 요청은 기본으로 pull request를 거친다. 로컬 착
   없으면 `origin`이고 base는 `claunch.pr.base`, 없으면 master다. `--base <브랜치>`는
   base를 바꾸고 그 브랜치가 원격에 있는지 `git ls-remote`로 재어 `base_sha`를
   싣는다(없으면 blocker) — 스택 자식이 쓴다(아래 「stacked PR」).
+- 로컬 대체의 조건(claunch-wh20u.1): PR을 만들 수 없을 때 곧바로 로컬로 가지 않고
+  `claunch gate landing-target --json`으로 이 행의 착지 행선지를 잰다. 행선지는
+  `owner`(없으면 `holder.run`)이고 `demoted`는 「stacked가 독립으로 강등됐다」는
+  설명일 뿐 판정에 쓰지 않는다 — 강등이 비어 있어도 행선지가 메시 리더인 경우가
+  흔하다. 행선지가 상위(로컬 `--no-ff` 수신자)면 로컬이고, 메시 리더의 착지 큐면
+  로컬이 아니다: 그 큐는 원격 베이스를 가진 PR(번호 1700 이상)만 머지하므로 로컬
+  행은 머지될 수 없는 행이다(claunch-smv44). 게이트를 부를 수 없거나 응답이
+  `undecidable`일 때도 `BLOCKED:`로 사람에게 간다. `force_no_pr`(사람이 명시한
+  로컬)는 이 검사를 지나지 않는다.
 - 원격 편성(상위 세션이 다른 머신)에서는 로컬 착지가 성립하지 않으므로 PR을 만들 수
   없으면 `force_pr`과 같이 사람의 선택을 기다린다. 머신을 넘는 커밋 참조는
   `<sha> @ <remote>/<ref>`로 쓰고(docs/remote-commit-protocol.md), rebase 기준은

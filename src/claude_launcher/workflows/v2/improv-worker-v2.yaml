@@ -2339,12 +2339,32 @@ nodes:
       · force_no_pr가 켜져 있는데 원격 편성이면 outcome **blocked**(reason: 원격
         편성에서는 로컬 착지를 할 수 없다).
       · ready면 **pr**. 아래 3을 마친 뒤 반환한다.
-      · ready가 아니고 force_pr가 꺼져 있고 원격 편성이 아니면 **local**. reason은
-        blockers를 `; `로 이은 것이다. 이 회차 이슈에 `LANDING MEDIUM: local
-        (PR 불가: <reason>)` 코멘트를 남긴다 — PR이 기본인데 이 회차가 로컬로
-        간 이유가 보드에 남아야 한다. 사용자에게 보이는 경고(스레드)는 이
-        자리에서 열지 않는다 — 착지 절차의 local-warning이 같은 사실과
-        「로컬 브랜치 유실 위험」을 한 번 남긴다(claunch-ijkge).
+      · ready가 아니고 force_pr가 꺼져 있고 원격 편성이 아니면, 곧바로 local로
+        정하지 말고 **이 행이 어디로 착지하는지** 먼저 잰다(claunch-wh20u.1) —
+        `claunch gate landing-target --json`을 한 번 실행한다(읽기만 한다).
+        행선지는 응답의 `owner`(없으면 `holder.run`)다. `demoted`는 판정에 쓰지
+        않는다 — 그것은 「stacked 요청이 독립으로 강등됐다」는 설명이고, 비어
+        있는 채로 행선지가 메시 리더인 경우가 흔하다. `passed`·`refused`·`why`는
+        그 판정의 근거를 보여 줄 뿐 행선지를 바꾸지 않는다.
+        · 행선지가 이 세션의 상위(부모 세션 — 로컬에서 내 브랜치를 --no-ff로
+          머지할 수 있는 세션)면 **local**. reason은 blockers를 `; `로 이은
+          것이고, 아래 코멘트 규칙을 지킨다.
+        · 행선지가 메시 리더(착지 큐)면 **local로 정하지 않는다**: 그 큐는 원격
+          베이스를 가진 PR(번호 1700 이상)만 머지하므로(claunch-smv44), local
+          행은 리더가 머지할 수 없는 행으로 큐에 실린다. outcome **blocked**,
+          reason은 blockers와 「착지 행선지가 <owner>의 착지 큐이고 그 큐는 원격
+          브랜치 PR(번호 1700 이상)만 머지한다; demoted=<demoted 값 또는
+          없음>」을 `; `로 이은 것이다. 이슈에 `BLOCKED: remote-setup
+          (<reason>)`을 남긴다 — 사람이 retry(PR을 열 수 있게 고친다) 또는
+          local(이번 회차만 로컬) 가운데 하나를 고른다.
+        · 게이트를 실행할 수 없거나 응답이 `undecidable`이면 **blocked**,
+          reason은 그 사실(명령과 출력의 한 줄)이다. 큐 조건을 확인하지 못한
+          회차를 local로 흘려보내지 않는다.
+      · local로 정했으면(force_no_pr이거나 위 첫 갈래) 이 회차 이슈에
+        `LANDING MEDIUM: local (PR 불가: <reason>)` 코멘트를 남긴다 — PR이
+        기본인데 이 회차가 로컬로 간 이유가 보드에 남아야 한다. 사용자에게 보이는
+        경고(스레드)는 이 자리에서 열지 않는다 — 착지 절차의 local-warning이 같은
+        사실과 「로컬 브랜치 유실 위험」을 한 번 남긴다(claunch-ijkge).
       · ready가 아니고 force_pr가 켜져 있거나 원격 편성이면 outcome **blocked**.
         reason은 blockers다. 이슈에 `BLOCKED: remote-setup (<reason>)`을 남긴다.
         설치·로그인은 사용자가 한다 — 세션은 대화형 로그인을 할 수 없고 토큰을
@@ -2380,8 +2400,12 @@ nodes:
       출력이 `<remote>/<base>`(보고의 remote·base, 스택 자식이면 `--base`로 준 기준
       브랜치)다 — 오류(`no upstream configured`)이거나 이 브랜치의 원격 사본
       (`<remote>/<이 브랜치>`)이면 완료가 아니다(claunch-05d2q).
-      local이면 `LANDING MEDIUM:` 코멘트가, blocked면 `BLOCKED:` 코멘트가 이슈에
-      있다.
+      local이면 `claunch gate landing-target --json`의 행선지(`owner`/`holder`)가
+      이 세션의 상위라는 근거가 보고에 있고(`demoted`는 근거가 아니다 — 비어
+      있어도 행선지가 리더면 큐다) `LANDING MEDIUM:` 코멘트가, blocked면
+      `BLOCKED:` 코멘트가 이슈에 있다. 행선지가 리더 착지 큐이거나 게이트가
+      `undecidable`·실행 불가였는데 medium이 local이면 완료가 아니다
+      (claunch-wh20u.1).
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?"}
       blocked: {reason: str}

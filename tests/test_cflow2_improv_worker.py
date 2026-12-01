@@ -2212,6 +2212,46 @@ def test_remote_setup_reads_the_preflight_and_the_force_inputs():
     assert set(doc["nodes"]["pr-open"]["returns"]) == {"ok", "failed"}
 
 
+#: Two answers of ``claunch gate landing-target --json`` the medium decision has
+#: to tell apart (claunch-wh20u.1). Both carry an empty ``demoted``: the leader
+#: queue takes a row whether or not anything was demoted, so the discriminator
+#: is the destination, never the demotion note.
+_LANDING_ANSWERS = {
+    "queue": {"owner": "s29", "holder": {"run": "s29@main"}, "demoted": "",
+              "passed": ["parent 's7458' holds no 'merger' role"], "undecidable": False},
+    "parent": {"owner": "s7458", "holder": {"run": "s7458@main"}, "demoted": "",
+               "passed": [], "undecidable": False},
+}
+
+
+def test_remote_setup_reads_the_landing_destination_before_it_chooses_local():
+    """The leader landing queue merges only origin-base PRs (#1700+), so a local
+    row that goes there is a row nobody can land (claunch-wh20u.1). The medium
+    decision therefore reads the destination (``owner``/``holder``) before it
+    falls back to local, and a queue destination ends the round ``blocked`` to a
+    person instead of quietly queueing a local row."""
+    doc = _safe_yaml(V2)
+    prompt = doc["nodes"]["remote-setup"]["prompt"]
+    assert "claunch gate landing-target --json" in prompt
+    assert "`owner`" in prompt and "`holder.run`" in prompt
+    # the demotion note explains; it does not decide — both answers above are
+    # empty there, and the queue one still is a queue.
+    assert _LANDING_ANSWERS["queue"]["demoted"] == ""
+    assert _LANDING_ANSWERS["parent"]["demoted"] == ""
+    assert "`demoted`는 판정에 쓰지" in prompt
+    assert "행선지가 메시 리더인 경우가 흔하다" in prompt
+    # the queue's own condition, and where a queue destination goes
+    assert "번호 1700 이상" in prompt
+    assert "BLOCKED: remote-setup" in prompt
+    assert "undecidable" in prompt
+    # a local without a readable destination is not a local
+    done = doc["nodes"]["remote-setup"]["done_when"]
+    assert "행선지" in done and "claunch-wh20u.1" in done
+    assert "undecidable" in done
+    # the person's own local choice (force_no_pr) stays a local
+    assert "force_no_pr" in prompt and "**local**" in prompt
+
+
 # -- the pr-or-local skeleton at run time (claunch-yq80p.11) --------------------
 
 
