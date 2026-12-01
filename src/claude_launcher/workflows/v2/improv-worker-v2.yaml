@@ -2309,6 +2309,23 @@ nodes:
       force_no_pr=${data.inputs.force_no_pr}(둘이 함께 켜지는 일은 시작 검사가
       막는다).
 
+      ── 0. 착지 브랜치 — 트리 기록이 있으면 그것이 먼저다 (claunch-fnu6g.7) ──
+      이 워크트리가 어느 브랜치에서 잘렸는지가 데몬의 트리 기록(trees.json)에
+      있다. `claunch gate landing-target --json --deferred-wait 0`의 `base`를
+      읽는다 — 라우팅 판정은 이 단계에서 쓰지 않고 브랜치만 본다. 데몬이
+      답하지 않거나 exit 2면 이 절을 건너뛰고 1의 스택 기준을 쓴다.
+      · `base.recorded`가 true이고 `base.consistent`가 true이고
+        `base.branch`가 master/main이 아니면 그 브랜치가 이 회차의 착지
+        브랜치다. 1의 preflight를 `--base <그 브랜치>`로 돌린다.
+      · 그 브랜치가 원격에 없으면(preflight가 그 base로 blocker를 내거나
+        base_sha가 null) 기록을 버리고 1의 스택 기준으로 내려간다 — `gh pr
+        create --base`는 원격에 없는 브랜치를 만들지 않는다. 내려간 사실과
+        두 브랜치를 reason에 적는다.
+      · `base.recorded`가 false이거나 `base.branch`가 트렁크이거나 게이트가
+        판정 불가면 1의 스택 기준(종전 규칙)을 그대로 쓴다.
+      고른 base는 착지 기록(data.landing.base)으로 흐르고, pr-open의 `gh pr
+      create --base`와 integration-request의 `base`가 그 값을 쓴다.
+
       ── 1. 사실 수집 ──
       `claunch cflow2 pr-preflight --compact`를 실행한다. 출력 JSON의 ready,
       remote, repo(`-R`에 쓰는 `<host>/<owner>/<repo>`), base, gh, account,
@@ -6569,6 +6586,14 @@ nodes:
          「수신자가 없음」인지 「수신자는 있으나 메시 간선이 없음」인지가 그
          첫 문장이다. 1의 exit가 0이어도 이 경우는 질문이 선다(채널이 없으면
          착지 대기의 재촉과 통지가 오가지 못한다).
+      5. 착지 브랜치(claunch-fnu6g.7): 1의 답에 `base`가 있다 — 이 워크트리가
+         잘려 나온 브랜치의 데몬 기록이다. `recorded`·`consistent`·`branch`를
+         그대로 옮긴다. `consistent`가 false면 게이트는 2(판정 불가)로 끝났고
+         `base.why`가 그 사유다 — 이 질문의 근거는 「대상이 없다」가 아니라
+         「어느 브랜치로 갈지가 서지 않는다」이므로 why의 둘째 문장으로 잇는다.
+         `data.landing.base`(이 회차가 실제로 고른 base)와 `base.branch`가
+         다르면 두 값을 함께 적는다 — 요청이 기록과 다른 브랜치로 간다는
+         뜻이고 사람이 그 자리에서 봐야 할 가장 중요한 사실이다.
       그리고 이 회차의 이슈에 한 줄 남긴다 — no-target이면
           NO LANDING TARGET: <1의 why>
       no-channel이면
@@ -6579,11 +6604,14 @@ nodes:
       **보드를 건드리지 않는다**: 이슈를 in_review로 전이하지 않고
       `LANDING REQUEST` 코멘트도 남기지 않는다(요청을 세우지 않는 회차다).
       보고 형식: {why: <no-target이면 1의 why 그대로, no-channel이면 4의 why>,
-      members: <2의 요약>, relation: <3>, owner: <1의 owner — null이면 null 그대로>}.
+      members: <2의 요약>, relation: <3>, owner: <1의 owner — null이면 null 그대로>,
+      base: <5의 요약 — recorded·consistent·branch, 기록이 없으면 "none">}.
     done_when: |
       `claunch gate landing-target --json`의 출력(특히 `why`의 문장과 `owner`)이
       보고에 그대로 옮겨져 있고, 메시 명부에서 누가 무슨 역할인지가 그 출력과 함께
       있다. no-channel이면 `--connect`의 `channel`과 채널 점검의 결과가 why에 있다.
+      게이트 답의 `base`(트리 기록)가 보고에 있고, `consistent`가 false이면 그
+      사유와 `data.landing.base`와의 차이가 함께 적혀 있다.
       이슈에 `NO LANDING TARGET: <why>`(no-channel이면 `NO LANDING CHANNEL:
       <why>`) 코멘트가 있고 그 마커에
       BLOCKED·HOLD·CHANGES REQUESTED가 없다. 보드는 in_review로 전이되지
@@ -6592,7 +6620,7 @@ nodes:
     # 잰 것이고, 새 컨텍스트의 서브에이전트는 그 런을 모른다.
     executor: [inline]
     returns:
-      ok: {why: str, members: str, relation: "str?", owner: "str?"}
+      ok: {why: str, members: str, relation: "str?", owner: "str?", base: "str?"}
     effects: [fs.read, board.write]
 
   landing-target-notify-leader:
@@ -8291,6 +8319,11 @@ procedures:
                         근거 칸에 수신자·메시·간선 점검 결과가 있다). 이 요청을
                         어떻게 할지 정한다. 워커는 이 선택을 스스로 하지 않는다 — 머지를
                         누가 실행하는지, 메시를 고칠지가 사람이 정할 일이기 때문이다.
+                        근거 칸의 `base`가 이 워크트리가 잘려 나온 브랜치와 그 기록이
+                        지금도 서는지(`consistent`)를 말한다. 기록이 낡았으면 「대상이
+                        없다」가 아니라 「어느 브랜치로 갈지가 서지 않는다」는 뜻이고,
+                        이 회차가 고른 base와 다르면 두 브랜치를 함께 본다
+                        (claunch-fnu6g.7).
                         선택지 다섯:
                         · rebase-and-repost — 메시를 고쳐(그 저장소의 착지 큐를 가진 세션을
                           메시에 넣거나, 워커를 그런 세션이 있는 메시에 조인시킨다) 이
