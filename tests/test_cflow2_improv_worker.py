@@ -3477,6 +3477,7 @@ def _prior_flow(tmp_path):
     nodes = {k: {kk: vv for kk, vv in doc["nodes"][k].items() if kk in keep}
              for k in ("intake", "prior-context", "prior-context-fallback", "intake-issue")}
     flow = {"cflow": 2, "name": "prior-flow", "include": doc["include"], "nodes": nodes,
+            "fragments": doc.get("fragments") or {},
             "data": {"prior": doc["data"]["prior"]},
             "body": ["intake", block, "intake-issue"]}
     from claude_launcher.cflow2 import frontend
@@ -3532,6 +3533,22 @@ def test_an_ok_prior_context_feeds_intake_issue(tmp_path, monkeypatch):
 
 def _squeezed(text: str) -> str:
     return re.sub(r"\s+", " ", text)
+
+
+def test_the_prior_flow_carries_the_definition_fragments(tmp_path):
+    """claunch-px9n7: ``_prior_flow`` copies selected nodes out of the real
+    definition to compile a mini flow, and it copied ``include``, ``nodes``,
+    ``data`` and ``body`` only. When intake-issue's prompt began reading the
+    ``issue-claim`` fragment, that mini flow stopped compiling
+    (``unknown fragment 'issue-claim'``) and two tests went red on master.
+    The fixture now carries the definition's fragments — the same shape
+    ``test_cflow2_bookkeeping_procedures`` already uses — and this pins it,
+    so a fragment added later is not a silent break here."""
+    chart = _prior_flow(tmp_path)
+    prompt = next(n.props["prompt"] for n in chart.nodes.values()
+                  if n.label == "intake-issue")
+    assert "${frag:" not in prompt
+    assert "--assignee $CLAUNCH_SESSION" in _squeezed(prompt)
 
 
 def test_the_claim_rule_lives_once_and_the_four_claim_sites_read_it():

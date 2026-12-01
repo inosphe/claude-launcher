@@ -54,10 +54,21 @@ def _on_branch(repo: Path, name: str, branch: str) -> Path:
     return path
 
 
+def _is_ancestor(repo: Path, ancestor: str, descendant: str) -> bool:
+    done = subprocess.run(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, descendant],
+        capture_output=True, text=True,
+    )
+    return done.returncode == 0
+
+
 def _spawn(parent_cwd: Path, *, parent: str = "p", worktree: str = "kid",
-           request: dict | None = None) -> dict:
+           request: dict | None = None, parent_checkout: Path | None = None) -> dict:
     child = {"cwd": str(parent_cwd), "worktree": worktree}
-    return spawn.make_worktree(child, request or {}, parent=parent, name=worktree)
+    return spawn.make_worktree(
+        child, request or {}, parent=parent, name=worktree,
+        parent_cwd=str(parent_checkout) if parent_checkout is not None else "",
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -79,16 +90,30 @@ def test_a_child_of_a_worker_starts_on_its_branch(home, tmp_path):
     assert _git(Path(child["cwd"]), "rev-parse", "--abbrev-ref", "HEAD") == "kid"
 
 
-def test_the_stack_branch_of_a_parent_is_a_base_too(home, tmp_path):
-    """``<parent>-stack`` is a branch named after the parent, so a child cut
-    on a session stack does not have to spell it out either."""
+def test_a_parent_branch_cut_from_another_branch_is_the_start(home, tmp_path):
+    """claunch-lf9ks.4: the parent's own branch is itself stacked on another
+    branch — ``p-base`` holds a commit the trunk does not have. The child
+    must begin where the parent works, so it carries that commit; a branch
+    cut from the trunk would not. Measured on the child's HEAD rather than on
+    the record alone, because the record is derived from the same start."""
     repo = _repo(tmp_path)
+    _git(repo, "switch", "-q", "-c", "p-base")
+    (repo / "base.txt").write_text("x\n", encoding="utf-8")
+    _git(repo, "add", "base.txt")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=t",
+         "commit", "-q", "-m", "work only p-base has")
+    base_tip = _git(repo, "rev-parse", "HEAD")
     parent_tree = _on_branch(repo, "p-live", "p-live")
-    _git(repo, "branch", "p-stack", _git(parent_tree, "rev-parse", "HEAD"))
+    _git(repo, "switch", "-q", "master")
 
     child = _spawn(parent_tree)
 
     assert child["location"]["base_branch"] == "p-live"
+    child_head = _git(Path(child["cwd"]), "rev-parse", "HEAD")
+    assert child_head == _git(parent_tree, "rev-parse", "HEAD")
+    assert _is_ancestor(repo, base_tip, child_head)
+    # The measure is worth something only while the alternative differs.
+    assert not _is_ancestor(repo, base_tip, "master")
 
 
 # --------------------------------------------------------------------------- #
@@ -164,9 +189,9 @@ def test_a_main_checkout_off_the_trunk_does_not_become_a_base(home, tmp_path):
 
 
 def test_the_start_is_read_in_the_repository_the_child_is_cut_in(home, tmp_path):
-    """A child sent to another workspace is cut in that workspace's repository,
-    so the branch that counts is the parent's there -- not a name that only
-    exists in the checkout the parent came from."""
+    """The derived branch has to be usable where the child is cut: the
+    existence check runs in the arrival repository, so a branch that only
+    lived in the parent's checkout is not claimed by name alone."""
     other = _repo(tmp_path / "two")
     parent_tree = _on_branch(other, "p-elsewhere", "p-elsewhere")
 
@@ -175,6 +200,41 @@ def test_the_start_is_read_in_the_repository_the_child_is_cut_in(home, tmp_path)
     assert child["location"]["base_branch"] == "p-elsewhere"
     assert _git(Path(child["cwd"]), "rev-parse", "HEAD") == _git(
         parent_tree, "rev-parse", "HEAD")
+
+
+# --------------------------------------------------------------------------- #
+# (d) the parent's checkout decides, not the directory the child lands in
+# (claunch-lf9ks.5)
+# --------------------------------------------------------------------------- #
+def test_an_arrival_worktree_branch_is_not_the_parents_base(home, tmp_path):
+    """A child sent to another workspace arrives with that workspace's
+    checkout on the branch that workspace happened to be working on. That
+    branch is not the parent's line of work, so it must not become the
+    child's base — the parent's own branch does."""
+    repo = _repo(tmp_path)
+    parent_tree = _on_branch(repo, "p-work", "p-work")
+    arrival = _on_branch(repo, "where-the-child-lands", "b-arrival")
+
+    child = _spawn(arrival, parent_checkout=parent_tree)
+
+    assert child["location"]["base_branch"] == "p-work"
+    assert child["location"]["base_branch"] != "b-arrival"
+    assert _git(Path(child["cwd"]), "rev-parse", "HEAD") == _git(
+        parent_tree, "rev-parse", "HEAD")
+
+
+def test_an_arrival_branch_without_the_parents_branch_claims_nothing(home, tmp_path):
+    """When the arrival repository does not have the parent's branch at all,
+    there is nothing to start from: the record carries no base, and the
+    arrival checkout's branch is not recorded in its place."""
+    parent_repo = _repo(tmp_path / "one")
+    parent_tree = _on_branch(parent_repo, "p-work", "p-work")
+    arrival_repo = _repo(tmp_path / "two")
+    arrival = _on_branch(arrival_repo, "where-the-child-lands", "b-arrival")
+
+    child = _spawn(arrival, parent_checkout=parent_tree)
+
+    assert "base_branch" not in child["location"]
 
 
 # --------------------------------------------------------------------------- #
