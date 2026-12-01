@@ -85,6 +85,21 @@ def test_a_partial_pass_merges_into_the_session_map(tmp_path):
     assert set(col._sessions) == {"a", "b"}, "b did not change and stays in the map"
 
 
+def test_a_full_pass_drops_a_session_that_left_the_listing(tmp_path):
+    """A full pass is the whole listing, so it rebuilds the map: a session the
+    listing no longer carries must not stay (claunch-0ephi.11 review)."""
+    stub = Stub()
+    path = "/api/sessions?fields=timeline&state=all"
+    stub.answer(path, {"sessions": [_session("a"), _session("b")]})
+    col = Collector(stub, _ledger(tmp_path))
+    asyncio.run(col.sessions())
+    assert set(col._sessions) == {"a", "b"}
+    stub.answer(path, {"sessions": [_session("a")]})
+    col._session_passes = collect.FULL_SESSION_REFRESH  # the next pass is full
+    asyncio.run(col.sessions())
+    assert set(col._sessions) == {"a"}, "b left the listing on a full pass"
+
+
 def test_every_full_refresh_pass_reads_without_a_cursor(tmp_path):
     stub = Stub()
     stub.answer("/api/sessions?fields=timeline&state=all", {"sessions": [_session("a")]})
@@ -159,6 +174,24 @@ def test_writes_commit_on_the_ledger_writer_thread(tmp_path):
     asyncio.run(led.a_upsert_events([_open_gate("k")]))
     assert "ledger-write" in seen["thread"]
     assert led.event("gate:k") is not None
+
+
+def test_ref_batches_commit_on_the_ledger_writer_thread(tmp_path):
+    """``sessions()`` hands every row's ref to the writer thread in one batch,
+    so a full pass of ~2,900 rows does not hold the loop (review, non-blocking
+    item)."""
+    led = _ledger(tmp_path)
+    seen = {}
+    original = led.put_refs
+
+    def spy(table, items):
+        seen["thread"] = threading.current_thread().name
+        return original(table, items)
+
+    led.put_refs = spy
+    asyncio.run(led.a_put_refs("sessions", [("a", {"name": "a"})]))
+    assert "ledger-write" in seen["thread"]
+    assert led.refs("sessions") == {"a": {"name": "a"}}
 
 
 def test_a_read_does_not_wait_for_the_write_lock(tmp_path):

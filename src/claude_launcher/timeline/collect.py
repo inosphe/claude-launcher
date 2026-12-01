@@ -270,8 +270,11 @@ class Collector:
                 active_runs[r["session"]] = {"workflow": r.get("workflow"), "status": r.get("status")}
         horizon = datetime.now(timezone.utc) - SESSION_HORIZON
         pinned = self.l.open_decision_sessions()
-        rows, n = [], 0
-        keep = dict(self._sessions)
+        rows, refs, n = [], [], 0
+        # A full pass is the whole listing, so it rebuilds the map: a session
+        # that left the listing must leave the map too. Only a partial pass
+        # merges -- its answer carries the changed rows, not the set.
+        keep: Dict[str, dict] = {} if since is None else dict(self._sessions)
         for s in data.get("sessions") or []:
             name = s.get("name")
             if not name:
@@ -299,7 +302,7 @@ class Collector:
                 "run": active_runs.get(name),
             }
             keep[name] = doc
-            self.l.put_ref("sessions", name, doc)
+            refs.append((name, doc))
             if doc["created_at"]:
                 rows.append({"key": f"life:{name}:start", "kind": "life", "source": "session",
                              "session": name, "t": doc["created_at"],
@@ -311,6 +314,9 @@ class Collector:
                              "session": name, "t": end, "title": f"{name} 종료",
                              "payload": {"status": doc["status"]}})
         self._sessions = keep
+        # One locked batch on the writer thread: a per-row ``put_ref`` held the
+        # loop for every session on a full pass (claunch-0ephi.11 review).
+        await self.l.a_put_refs("sessions", refs)
         n += await self.l.a_upsert_events(rows)
         self._changed_since = started_at
         return n

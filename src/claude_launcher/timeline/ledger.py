@@ -34,7 +34,7 @@ import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -103,8 +103,12 @@ class Ledger:
         self.version = 0  # bumped on every write; the page polls it
 
     def close(self) -> None:
-        """Close the read connection and stop the writer thread."""
-        self.writer.shutdown(wait=False)
+        """Wait for the writer thread's queue, then close both connections.
+
+        ``wait=True``: a write handed to the thread before shutdown must
+        finish before ``db`` closes under it, or the last batch of a stopping
+        collector raises on a closed connection (claunch-0ephi.11 review)."""
+        self.writer.shutdown(wait=True)
         for db in (self.rdb, self.db):
             try:
                 db.close()
@@ -186,17 +190,34 @@ class Ledger:
         return await loop.run_in_executor(
             self.writer, self.log_command, command, target, event_key, body, ok, response)
 
-    def put_ref(self, table: str, key: str, doc: Any) -> None:
-        assert table in ("sessions", "issues", "refs")
+    def _put_ref(self, table: str, key: str, doc: Any) -> bool:
         col = "id" if table == "issues" else "name"
         text = json.dumps(doc, ensure_ascii=False, sort_keys=True)
+        cur = self.db.execute(f"SELECT doc FROM {table} WHERE {col}=?", (key,)).fetchone()
+        if cur is not None and cur["doc"] == text:
+            return False
+        self.db.execute(f"INSERT INTO {table}({col},doc) VALUES(?,?) ON CONFLICT({col})"
+                        f" DO UPDATE SET doc=excluded.doc", (key, text))
+        self.version += 1
+        return True
+
+    def put_ref(self, table: str, key: str, doc: Any) -> None:
+        assert table in ("sessions", "issues", "refs")
         with self.lock, self.db:
-            cur = self.db.execute(f"SELECT doc FROM {table} WHERE {col}=?", (key,)).fetchone()
-            if cur is not None and cur["doc"] == text:
-                return
-            self.db.execute(f"INSERT INTO {table}({col},doc) VALUES(?,?) ON CONFLICT({col})"
-                            f" DO UPDATE SET doc=excluded.doc", (key, text))
-            self.version += 1
+            self._put_ref(table, key, doc)
+
+    def put_refs(self, table: str, items: Iterable[Tuple[str, Any]]) -> int:
+        """Many ref rows in one lock and one commit. Returns how many changed."""
+        assert table in ("sessions", "issues", "refs")
+        n = 0
+        with self.lock, self.db:
+            for key, doc in items:
+                n += self._put_ref(table, key, doc)
+        return n
+
+    async def a_put_refs(self, table: str, items: Iterable[Tuple[str, Any]]) -> int:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self.writer, self.put_refs, table, list(items))
 
     def set_ignored(self, key: str, ignored: bool) -> bool:
         """Mark a decision ignored, or clear that mark (user, 2026-11-15
