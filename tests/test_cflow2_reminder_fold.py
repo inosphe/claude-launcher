@@ -95,6 +95,41 @@ def test_a_folded_group_and_a_single_choice_share_the_block():
     assert "issue-action@1" in block and "issue-action@2" in block
 
 
+def test_first_lines_differing_in_two_columns_are_not_folded():
+    """One identifier cannot stand for two differences: when the first lines
+    differ in the issue id *and* the action, folding would drop the words
+    that tell the choices apart, so each keeps its full prompt (review of
+    claunch-32drk)."""
+    body = "공통 본문이다."
+    approve = "claunch-aaaa1: 이 일감을 승인한다.\n" + body
+    reject = "claunch-bbbb2: 이 일감을 거절한다.\n" + body
+    block = cflow_clock.v2_reminder_block(_payload([
+        _choice("issue-action", approve, "issue-action@1"),
+        _choice("issue-action", reject, "issue-action@2"),
+    ]), 600)
+
+    assert f"choice issue-action: {approve}" in block
+    assert f"choice issue-action: {reject}" in block
+    assert "승인한다." in block and "거절한다." in block
+    assert "  · " not in block
+
+
+def test_first_lines_with_different_token_counts_are_not_folded():
+    """A differing token count is difference the identifier column cannot
+    hold -- the extra words would vanish, so the group stays in full."""
+    body = "공통 본문이다."
+    short = "claunch-aaaa1: 이 일감을 승인한다.\n" + body
+    long = "claunch-bbbb2: 이 일감을 승인한다. 다만 예산을 넘는다.\n" + body
+    block = cflow_clock.v2_reminder_block(_payload([
+        _choice("issue-action", short, "issue-action@1"),
+        _choice("issue-action", long, "issue-action@2"),
+    ]), 600)
+
+    assert f"choice issue-action: {short}" in block
+    assert f"choice issue-action: {long}" in block
+    assert "다만 예산을 넘는다." in block
+
+
 def test_a_one_line_prompt_is_never_folded():
     """Without a second line there is no body to fold: listing it once would
     hide the only text the choice has."""

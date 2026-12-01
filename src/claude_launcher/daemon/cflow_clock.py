@@ -1161,28 +1161,37 @@ def _fold_choice_groups(choices: List[Dict]) -> List[List[Dict]]:
     return order
 
 
-def _folded_identifiers(firsts: List[str]) -> List[str]:
+def _folded_identifiers(firsts: List[str]) -> Optional[List[str]]:
     """What tells the members of one folded group apart, from the first line
     of each member's prompt.
 
-    The identifier is the first token that differs between the members, with
-    the suffix those tokens still share trimmed off -- the particle in
+    The identifier is the one token column that differs between the members,
+    with the suffix those tokens still share trimmed off -- the particle in
     ``claunch-aaaa1의`` / ``claunch-bbbb2의`` leaves ``claunch-aaaa1`` and
     ``claunch-bbbb2``. The shared prefix is kept: it is usually the board a
     bare id would lose. First lines that are all the same tell nothing
     apart, so every identifier is empty and the reminder lists the instance
     ids alone.
+
+    ``None`` means the first lines carry more difference than one identifier
+    can stand for (two or more differing columns, or differing token counts),
+    so the caller must print the group in full instead of folding it. Folding
+    anyway would drop the words a driver needs to tell two choices apart:
+    ``claunch-aaaa1: 이 일감을 승인한다.`` and ``claunch-bbbb2: 이 일감을
+    거절한다.`` share a body but differ in the id *and* the action
+    (claunch-32drk review).
     """
     tokens = [line.split() for line in firsts]
-    width = min(len(token_list) for token_list in tokens)
-    column = None
-    for index in range(width):
-        if len({token_list[index] for token_list in tokens}) > 1:
-            column = index
-            break
-    if column is None:
+    width = len(tokens[0])
+    if any(len(token_list) != width for token_list in tokens):
+        return None
+    columns = [index for index in range(width)
+               if len({token_list[index] for token_list in tokens}) > 1]
+    if not columns:
         return [""] * len(firsts)
-    picked = [token_list[column] for token_list in tokens]
+    if len(columns) > 1:
+        return None
+    picked = [token_list[columns[0]] for token_list in tokens]
     suffix = os.path.commonprefix([token[::-1] for token in picked])[::-1]
     identifiers = []
     for token in picked:
@@ -1195,7 +1204,11 @@ def _folded_identifiers(firsts: List[str]) -> List[str]:
 
 def _choice_lines(choices: List[Dict]) -> List[str]:
     """The reminder's choice rows: one body per folded group, with each
-    member's identifier and instance under it."""
+    member's identifier and instance under it.
+
+    A group whose first lines differ in more than one token column is not
+    folded -- the identifiers cannot carry that difference, so every member
+    keeps its full prompt (:func:`_folded_identifiers`)."""
     lines: List[str] = []
     for group in _fold_choice_groups(choices):
         label = str(group[0].get("label") or group[0].get("instance"))
@@ -1211,8 +1224,11 @@ def _choice_lines(choices: List[Dict]) -> List[str]:
             lines.append(f"choice {label}: {firsts[0]}\n{rest}")
             identifiers = [""] * len(group)
         else:
-            lines.append(f"choice {label}: {rest}")
             identifiers = _folded_identifiers(firsts)
+            if identifiers is None:
+                lines.extend(f"choice {label}: {prompt}" for prompt in prompts)
+                continue
+            lines.append(f"choice {label}: {rest}")
         for identifier, choice in zip(identifiers, group):
             instance = str(choice.get("instance") or "")
             lines.append(f"  · {identifier} — {instance}" if identifier
