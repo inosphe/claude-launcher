@@ -28,6 +28,7 @@ What these pin:
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -1325,3 +1326,127 @@ def test_card_facts_resolve_a_harness_selector_and_a_shut_workspace_gate(home, t
     assert facts["profile"] == {"value": "work:codex", "inherited": False}
     # spawn.allow_workspace off: the child stays in the asker's directory
     assert facts["workspace"] == {"value": "/w/op", "inherited": True}
+
+
+# --- the checkout row shows the start the daemon will derive (claunch-lf9ks.1)
+
+
+def _git(path, *args: str) -> str:
+    done = subprocess.run(["git", "-C", str(path), *args], check=True,
+                          capture_output=True, text=True)
+    return done.stdout.strip()
+
+
+def _repo_with_parent(tmp_path):
+    """A repository, plus a linked worktree of it checked out on ``p-work``
+    — the checkout a session with its own branch stands in."""
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-q", "-b", "master")
+    _git(repo, "-c", "user.email=t@t", "-c", "user.name=t",
+         "commit", "-q", "--allow-empty", "-m", "init")
+    parent_tree = repo / "wt" / "p-work"
+    _git(repo, "worktree", "add", "-q", "-b", "p-work", str(parent_tree))
+    return repo, parent_tree
+
+
+def test_card_facts_show_the_start_the_daemon_derives(home, tmp_path):
+    """A child request that names no start shows the base the daemon will cut
+    from, not a blank: the asker stands in its own worktree on ``p-work``, so
+    the tree record will carry ``base_branch: p-work`` and the person sees it
+    while approving."""
+    _repo, parent_tree = _repo_with_parent(tmp_path)
+    asker = {"name": "p", "profile": "work", "cwd": str(parent_tree)}
+    assert spawn_gate.card_facts({"worktree": "kid-1"}, asker)["worktree"] == {
+        "value": "kid-1 from p-work", "inherited": False}
+
+
+def test_the_card_shows_what_spawn_records_as_the_base(home, tmp_path):
+    """The display and the create path must agree (the review that approved
+    this round asked for exactly this measure): the row's ``from X`` is the
+    ``base_branch`` ``spawn.make_worktree`` records for the same request.
+
+    The arrival checkout is a different branch on purpose — the base is read
+    in the asker's checkout (claunch-lf9ks.5), so a card that read the arrival
+    would show ``b-arrival`` here while the record says ``p-work``."""
+    from claude_launcher import spawn
+
+    repo, parent_tree = _repo_with_parent(tmp_path)
+    arrival = repo / "wt" / "arrival"
+    _git(repo, "worktree", "add", "-q", "-b", "b-arrival", str(arrival))
+    asker = {"name": "p", "profile": "work", "cwd": str(parent_tree)}
+    request = {"worktree": "kid-1", "cwd": str(arrival)}
+
+    shown = spawn_gate.card_facts(request, asker)["worktree"]["value"]
+
+    child = spawn.make_worktree(
+        {"cwd": str(arrival), "worktree": "kid-1"}, request,
+        parent="p", name="p-a", parent_cwd=str(parent_tree))
+    recorded = child["location"]["base_branch"]
+
+    assert recorded == "p-work"
+    assert shown == f"kid-1 from {recorded}"
+
+
+def test_card_facts_do_not_derive_over_a_named_start(home, tmp_path):
+    """What the request names still wins, in both spellings — and an
+    ``independent`` relation records no base at all, so the card derives none
+    either."""
+    repo, parent_tree = _repo_with_parent(tmp_path)
+    _git(repo, "branch", "release", "master")
+    asker = {"name": "p", "cwd": str(parent_tree)}
+
+    from_start = spawn_gate.card_facts(
+        {"worktree": "kid-1", "branch_from": "release"}, asker)["worktree"]
+    assert from_start == {"value": "kid-1 from release", "inherited": False}
+
+    onto = spawn_gate.card_facts(
+        {"worktree": "kid-1", "rebase_onto": "release"}, asker)["worktree"]
+    assert onto == {"value": "kid-1 rebased onto release", "inherited": False}
+
+    independent = spawn_gate.card_facts(
+        {"worktree": "kid-1", "cflow_inputs": {"relation": "independent"}},
+        asker)["worktree"]
+    assert independent == {"value": "kid-1", "inherited": False}
+
+
+def test_card_facts_show_no_start_when_there_is_nothing_to_derive(home, tmp_path):
+    """The asker in the main checkout has no branch of its own to stack on;
+    the row reads as before and carries no note."""
+    repo, _parent_tree = _repo_with_parent(tmp_path)
+    asker = {"name": "p", "cwd": str(repo)}
+    assert spawn_gate.card_facts({"worktree": "kid-1"}, asker)["worktree"] == {
+        "value": "kid-1", "inherited": False}
+
+
+def test_a_top_level_body_carries_no_derived_start(home, tmp_path):
+    """A root create resolves its checkout without a start; the daemon
+    records no base, so the card must not invent one even for an asker that
+    stands in its own worktree."""
+    _repo, parent_tree = _repo_with_parent(tmp_path)
+    asker = {"name": "p", "cwd": str(parent_tree)}
+    top = spawn_gate.card_facts({"worktree": ""}, asker, top_level=True)
+    assert top["worktree"]["value"] == "new (generated name)"
+
+
+def test_card_facts_note_a_start_they_could_not_derive(home, tmp_path, monkeypatch):
+    """A failed read never takes the card down: the row reads as before and
+    says why the start is missing, for a workspace that cannot be resolved
+    and for a git read that raises."""
+    from claude_launcher import spawn as spawn_mod
+
+    _repo, parent_tree = _repo_with_parent(tmp_path)
+    asker = {"name": "p", "cwd": str(parent_tree)}
+
+    unresolved = spawn_gate.card_facts(
+        {"worktree": "kid-1", "workspace": "no-such-workspace"}, asker)["worktree"]
+    assert unresolved["value"] == "kid-1"
+    assert unresolved["note"].startswith("derived start unavailable:")
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("git read failed")
+
+    monkeypatch.setattr(spawn_mod, "stack_base", boom)
+    row = spawn_gate.card_facts({"worktree": "kid-1"}, asker)["worktree"]
+    assert row == {"value": "kid-1", "inherited": False,
+                   "note": "derived start unavailable: git read failed"}

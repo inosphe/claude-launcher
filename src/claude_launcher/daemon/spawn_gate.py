@@ -232,7 +232,56 @@ def _dir_label(path: str) -> str:
     return f"{owner.name}/{sub}" if sub else owner.name
 
 
-def _worktree_row(spec: dict, *, top_level: bool, asked: Optional[dict]) -> dict:
+def _arrival_cwd(spec: dict, asker: dict) -> str:
+    """The directory a child would arrive in, settled the way
+    ``spawn.check`` settles it: a named workspace, else a named ``cwd``, else
+    the asker's own checkout.
+
+    A project's default workspace does not enter here. ``spawn.check`` moves
+    a child to it only when the request names no directory *and no worktree*
+    (``spawn._MOVES_THE_CHILD``), and this row is read only for a request
+    that carries one."""
+    token = str(spec.get("workspace") or "").strip()
+    if token:
+        from .. import spawn as spawn_mod
+
+        return spawn_mod.resolve_workspace(token)
+    return str(spec.get("cwd") or "").strip() or str(asker.get("cwd") or "")
+
+
+def _derived_start(spec: dict, asker: Optional[dict]) -> tuple:
+    """``(branch, problem)``: the start ``spawn.make_worktree`` would derive
+    for this child, or a sentence saying why the card cannot tell.
+
+    The derivation itself is :func:`claude_launcher.spawn.stack_base`, the one
+    place that rule lives, called with the daemon's own two inputs: the
+    directory the child arrives in and the asker's checkout (``parent_cwd``,
+    where the parent's branch is read — claunch-lf9ks.5). Calling it with the
+    arrival alone would show the arrival checkout's branch as the base and
+    approve a start the tree record never carries.
+
+    An empty branch with an empty problem is "nothing to derive": the daemon
+    records no ``base_branch`` either (main checkout, trunk, detached,
+    independent relation, or an explicit start the request already named). A
+    problem means the read failed; the card says so on the row rather than
+    guess, and never fails with it (claunch-lf9ks.1)."""
+    if not asker:
+        return "", ""
+    from .. import spawn as spawn_mod
+
+    try:
+        return spawn_mod.stack_base(
+            _arrival_cwd(spec, asker),
+            str(asker.get("name") or ""),
+            spec,
+            parent_cwd=str(asker.get("cwd") or ""),
+        ), ""
+    except Exception as exc:  # noqa: BLE001 -- the card must not fail on a broken read
+        return "", f"derived start unavailable: {exc}"
+
+
+def _worktree_row(spec: dict, *, top_level: bool, asked: Optional[dict],
+                  asker: Optional[dict] = None) -> dict:
     """The checkout row: which git worktree the session would run in.
 
     The row above (``workspace``) names the DIRECTORY; this one names the
@@ -252,7 +301,14 @@ def _worktree_row(spec: dict, *, top_level: bool, asked: Optional[dict]) -> dict
     ``asked`` is the agent's own body when ``spec`` is the daemon's
     completion of it, so a ``new`` the daemon added reads as inherited.
     ``branch_from`` / ``rebase_onto`` ride here rather than as rows of their
-    own: they only qualify this one answer."""
+    own: they only qualify this one answer.
+
+    A child request that names neither gets the start the daemon will derive
+    (``spawn.stack_base``) shown as ``from <branch>``, so the person approves
+    the base the tree record will carry rather than a blank
+    (claunch-lf9ks.1). ``asker`` is the asking session's definition: its
+    checkout is where that branch is read, and the arrival directory is
+    settled from ``spec`` the way the create path settles it."""
     raw = spec.get("worktree")
     source = spec if asked is None else asked
     word = raw.strip().lower() if isinstance(raw, str) else ""
@@ -283,11 +339,23 @@ def _worktree_row(spec: dict, *, top_level: bool, asked: Optional[dict]) -> dict
         # blank row is that answer, the way an empty role or workflow reads.
         return {"value": "", "inherited": False}
     bits = [value]
-    if str(spec.get("branch_from") or "").strip():
-        bits.append(f"from {str(spec['branch_from']).strip()}")
-    if str(spec.get("rebase_onto") or "").strip():
-        bits.append(f"rebased onto {str(spec['rebase_onto']).strip()}")
-    return {"value": " ".join(bits), "inherited": "worktree" not in source}
+    branch_from = str(spec.get("branch_from") or "").strip()
+    rebase_onto = str(spec.get("rebase_onto") or "").strip()
+    if branch_from:
+        bits.append(f"from {branch_from}")
+    if rebase_onto:
+        bits.append(f"rebased onto {rebase_onto}")
+    row = {"value": " ".join(bits), "inherited": "worktree" not in source}
+    if not top_level and not branch_from and not rebase_onto:
+        # Nobody named a start: the daemon derives one from the asker's own
+        # branch when it has one, and the row shows it. Only a child reaches
+        # that path — a root create resolves its checkout without a start.
+        derived, problem = _derived_start(spec, asker)
+        if derived:
+            row["value"] += f" from {derived}"
+        elif problem:
+            row["note"] = problem
+    return row
 
 
 def card_facts(spec: Optional[dict], asker: Optional[dict] = None, *,
@@ -363,7 +431,8 @@ def card_facts(spec: Optional[dict], asker: Optional[dict] = None, *,
     # question, and folding it in here read as "the workspace is the
     # worktree" (claunch-8x6v2).
     facts["workspace"] = where
-    facts["worktree"] = _worktree_row(spec, top_level=top_level, asked=asked)
+    facts["worktree"] = _worktree_row(spec, top_level=top_level, asked=asked,
+                                      asker=asker)
     facts["role"] = row(str(spec.get("role") or "").strip())
     flow = str(spec.get("workflow") or "").strip()
     if flow:
