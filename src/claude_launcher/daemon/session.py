@@ -813,7 +813,36 @@ def _terminate(session, force: bool) -> None:
     else:
         session._ending_owed = bool(session._ending_owed) or force
 
-class Session:
+#: The attributes :func:`session_category` reads. A write to one of them is
+#: what moves a record between partitions, so the write is where a state
+#: list is told (claunch-tyuio).
+STATE_FIELDS = frozenset({"exited", "archived_at", "paused_at", "held_at",
+                          "delayed_at", "failed_at"})
+
+
+class _StateNotified:
+    """Tells its registry's state lists that a state field moved.
+
+    ``SessionManager`` attaches :meth:`~SessionManager.note_state` to
+    ``_state_hook`` when a record enters its registry, so the move happens in
+    the attribute write itself: a transition path written later cannot forget
+    to report it. The manager also notes the transitions it knows by name
+    (each is a no-op when this hook already ran) -- that belt covers a record
+    whose hook was never attached, such as one a test built by hand.
+    """
+
+    #: None until a registry takes the record.
+    _state_hook = None
+
+    def __setattr__(self, name, value):
+        object.__setattr__(self, name, value)
+        if name in STATE_FIELDS:
+            hook = self.__dict__.get("_state_hook")
+            if hook is not None:
+                hook(self)
+
+
+class Session(_StateNotified):
     """Owns one PTY child; created and torn down by the SessionManager.
 
     Constructed and *started* in two steps. Between them the session exists —
@@ -3667,7 +3696,7 @@ class KeyboardHeld(Exception):
     """
 
 
-class DeadSession:
+class DeadSession(_StateNotified):
     """The record of a session that is no longer running.
 
     Sessions die with the daemon, but their *definitions* outlive it, and so

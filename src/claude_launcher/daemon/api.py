@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import quote, urlsplit
 
 from aiohttp import WSMsgType, web
@@ -15354,6 +15354,89 @@ def _preset_info(session, derived) -> Tuple[dict, str]:
 _SESSIONS_BUILD = concurrent.futures.ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="sessions-assemble")
 
+#: What each ``?state=`` word means as partitions of
+#: :func:`~.session.session_category` (claunch-tyuio). Reading the words as
+#: partitions is what lets a read take its names from the state lists
+#: instead of filtering every record; ``None`` is every partition, which is
+#: what an unknown or absent word has always meant.
+_STATE_WORDS = {
+    "active": frozenset({session_mod.CATEGORY_RUNNING}),
+    "ended": frozenset({session_mod.CATEGORY_HOLD, session_mod.CATEGORY_DELAYED,
+                        session_mod.CATEGORY_FAILED, session_mod.CATEGORY_PAUSED,
+                        session_mod.CATEGORY_KILLED}),
+    "paused": frozenset({session_mod.CATEGORY_PAUSED}),
+    "killed": frozenset({session_mod.CATEGORY_KILLED}),
+    "hold": frozenset({session_mod.CATEGORY_HOLD}),
+    "delayed": frozenset({session_mod.CATEGORY_DELAYED}),
+    "failed": frozenset({session_mod.CATEGORY_FAILED}),
+    "archived": frozenset({session_mod.CATEGORY_ARCHIVED}),
+}
+
+#: Names per read up to which the anomaly check rides the answer
+#: (claunch-tyuio). Above it the read is the walk itself -- a broad
+#: `state=ended`/`all` page -- and re-judging every row would put back the
+#: cost the lists exist to remove. Those reads are corrected by the next
+#: membership change, which rebuilds the lists outright.
+_STATE_CHECK_MAX = 1000
+
+
+def _state_categories(state: str, *, rail_view: bool) -> Optional[frozenset]:
+    """The partitions a read's ``?state=`` names, or None for all of them.
+
+    ``current`` is the rail's live set on a rail read (the meaning that made
+    the poll assemble 8,017 records to draw 40) and everything not archived
+    elsewhere; every other word is a fixed set of partitions.
+    """
+    if state == "current":
+        live = frozenset({session_mod.CATEGORY_RUNNING})
+        return live if rail_view else live | _STATE_WORDS["ended"]
+    return _STATE_WORDS.get(state)
+
+
+def _stale_state_names(lists, pool) -> List[str]:
+    """Names whose record disagrees with the state list it came from.
+
+    The lists are moved by the code that changes a record's state
+    (:meth:`SessionManager.note_state`), so a disagreement here means a
+    transition path missed it. Checked on the rows the read is about to
+    serve -- never on every request -- and only while that is a small set:
+    a broad ``state=ended``/``all`` read is the walk itself, and re-judging
+    every row would put back the cost the lists exist to remove
+    (:data:`_STATE_CHECK_MAX`; those reads are corrected by the next
+    membership change, which rebuilds the lists).
+    """
+    if len(pool) > _STATE_CHECK_MAX:
+        return []
+    return [s.sdef.name for s in pool
+            if lists.category_of(s.sdef.name) != session_mod.session_category(s)]
+
+
+class _SessionsByName(Mapping):
+    """``every`` for :func:`session_listing.plan`, read from the registry on
+    demand.
+
+    The plan asks ``every`` for the parents of the rows it lists -- a few
+    dozen lookups -- and building the whole name->record dict to answer them
+    is the 8,017-entry assembly the state lists exist to avoid
+    (claunch-tyuio). A name that is gone reads as None, which is what the
+    dict would have said.
+    """
+
+    def __init__(self, manager) -> None:
+        self._manager = manager
+
+    def __getitem__(self, name):
+        session = self._manager._sessions.get(name)
+        if session is None:
+            raise KeyError(name)
+        return session
+
+    def __iter__(self):
+        return iter(self._manager._sessions)
+
+    def __len__(self) -> int:
+        return len(self._manager._sessions)
+
 
 @shared_reads.shared("sessions")
 async def _sessions_list(request: web.Request) -> web.Response:
@@ -15490,23 +15573,59 @@ async def _sessions_list(request: web.Request) -> web.Response:
             return True
         return any(projects.matches(s.sdef.project, wanted) for wanted in project_filters)
 
-    every = manager.list()
-    pool = []
-    for s in every:
-        if not in_project(s):
-            continue
-        if kind_filter and getattr(s.sdef, "kind", None) != kind_filter:
-            continue
-        if mesh_members is not None and s.sdef.name not in mesh_members:
-            continue
-        if not session_listing.name_matches(s.sdef.name, listing.q):
-            continue
-        pool.append(s)
+    # The state index (claunch-tyuio): a read that narrows by nothing but
+    # `?state=` answers from the per-state name lists, so the registry is
+    # not assembled to throw 99.5% of it away. The rail's `state=current`
+    # poll is what this exists for -- 13-16 a minute, 40 live rows wanted
+    # out of 8,017 records -- and every other state word takes the same
+    # door. A read that narrows by project/kind/mesh/q -- or by parent/cwd,
+    # which ``plan`` applies to the pool before counting -- keeps the
+    # previous walk: its counts are over the narrowed set, not the partition
+    # (claunch-tyuio review: passing the partition census there would answer
+    # the whole registry's numbers for a page of two rows).
+    categories = _state_categories(list_state, rail_view=rail_view)
+    indexed = (not project_filters and not kind_filter and mesh_members is None
+               and not listing.q and not listing.parent and not listing.cwd)
+    counts_override: Optional[dict] = None
+    if indexed:
+        lists = manager.state_lists()
+        pool = manager.sessions_named(lists.names_for(categories))
+        stale = _stale_state_names(lists, pool)
+        if stale:
+            # A transition path moved a record without telling the lists
+            # (claunch-tyuio). One rebuild, at the anomaly -- never a check
+            # per request -- and a refusal rather than a page the lists
+            # cannot explain.
+            manager.forget_state_lists()
+            lists = manager.state_lists()
+            pool = manager.sessions_named(lists.names_for(categories))
+            stale = _stale_state_names(lists, pool)
+            if stale:
+                return json_error(
+                    500, "session state lists disagree with session_category for: "
+                    + ", ".join(stale[:5]))
+        counts_override = lists.counts()
+        every_map: Mapping = _SessionsByName(manager)
+    else:
+        known = manager.list()
+        pool = []
+        for s in known:
+            if not in_project(s):
+                continue
+            if kind_filter and getattr(s.sdef, "kind", None) != kind_filter:
+                continue
+            if mesh_members is not None and s.sdef.name not in mesh_members:
+                continue
+            if not session_listing.name_matches(s.sdef.name, listing.q):
+                continue
+            pool.append(s)
+        every_map = {s.sdef.name: s for s in known}
     started = prof.start()
     listed = await asyncio.to_thread(lambda: session_listing.plan(
-        every={s.sdef.name: s for s in every}, pool=pool, in_state=in_state,
+        every=every_map,
+        pool=pool, in_state=in_state,
         in_project=in_project, category=session_mod.session_category,
-        query=listing, work_cwd=_listing_work_cwd))
+        query=listing, work_cwd=_listing_work_cwd, counts=counts_override))
     prof.add("plan", prof.stop(started))
     prof.count("pool", len(pool))
     sessions = listed.page
