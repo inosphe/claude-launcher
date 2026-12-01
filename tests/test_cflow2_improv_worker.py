@@ -3557,7 +3557,7 @@ def test_the_claim_rule_lives_once_and_the_four_claim_sites_read_it():
     the landing router (``bd list --assignee <session> --status in_review``)
     said the session holds nothing in review; the round ended NOT queued twice
     in one day (claunch-fnu6g.3 04:26Z, claunch-lf9ks 09:17Z). The rule was
-    already written into issue-probe, issue-adopt and issue-create, and
+    already written into issue-auto, issue-adopt and issue-create, and
     intake-issue was the one site that lost it. It now lives in the
     ``issue-claim`` fragment, all four sites read it, and the invariants stay
     what the three already meant (s7435's condition 2): a live holder's
