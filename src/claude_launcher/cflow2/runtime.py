@@ -956,8 +956,21 @@ def _tree_guard_exit(r: "Run", iid: str, node: ir.Node) -> Optional[str]:
     if not before:
         return None
     effects = tree_guard.effects_of(node)
-    changes = tree_guard.compare(before, tree_guard.snapshot(str(r.store.cwd)), effects)
+    after = tree_guard.snapshot(str(r.store.cwd))
+    changes = tree_guard.compare(before, after, effects)
     if not changes:
+        return None
+    # A change the daemon itself made (a forced merge or a discard from the
+    # quick-fork merge press) is recorded in the tree record with the same
+    # from/to snapshots. An exact, unconsumed match is reported as the
+    # daemon's write -- not as this node's violation -- and is consumed, so
+    # it cannot excuse a later transition (claunch-fnu6g.6).
+    from ..daemon import tree_access
+    excused = tree_access.consume_daemon_write(str(r.store.cwd), before, after)
+    if excused is not None:
+        r.emit("tree_daemon_change", node=node.id, instance=iid,
+               what=excused.get("what"), session=excused.get("session"),
+               changes=changes)
         return None
     message = tree_guard.violation_text(node, effects, changes)
     _record_tree_violation(r, iid, node, "exit", message, changes)

@@ -2522,6 +2522,10 @@ function showModal({ title, body, actions, checkbox = null, choices = null,
       btn.type = "button";
       btn.textContent = a.label;
       if (a.danger) btn.classList.add("danger");
+      // An answer the caller knows cannot be taken (a forced merge whose
+      // guards failed): drawn, not hidden, so its absence is explained by the
+      // body's reason rather than by a missing button (claunch-fnu6g.6).
+      if (a.disabled) btn.disabled = true;
       if (a.requiresCheck) btn.disabled = !check || !check.checked;
       if (a.dangerWhen && picked && picked[a.dangerWhen]) btn.classList.add("danger");
       btn.addEventListener("click", () => done(
@@ -22300,7 +22304,7 @@ function syncKillFeedback(name) {
    kill posts to the kill route (which leaves an exited session alone), and
    remove is the only thing on the page that makes a session unresumable.
    The header shows exactly one of them at a time (see setStatusBadge). */
-async function killSession(name) {
+async function killSession(name, premerge = null) {
   if (!name) return;
   if (killUiState.has(name)) return;
   // A live session holding board issues is wound down first (the daemon
@@ -22313,7 +22317,13 @@ async function killSession(name) {
   try {
     const resp = await api(
       `/api/sessions/${encodeURIComponent(name)}/kill${winding ? "?winddown=0" : ""}`,
-      { method: "POST" }
+      {
+        method: "POST",
+        ...(premerge ? {
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ premerge }),
+        } : {}),
+      }
     );
     const info = await resp.json().catch(() => ({}));
     if (!resp.ok) {
@@ -23575,10 +23585,18 @@ async function quickForkSession(name, task, options, view = {}) {
   return info;
 }
 
-/* The pre-merge reading of a quick-fork (GET /merge-check,
-   daemon/fork_merge_check.py) and, when it found anything or could not
-   check, a separate popup that only confirms or cancels. Nothing found:
-   true without a popup. The daemon writes the lines; this only shows them. */
+/* The pre-merge dialogs of a quick-fork (GET /merge-check,
+   daemon/fork_merge_check.py) — G0 read the checkout, G1 acts on it.
+
+   Two stages, in the order the person asked for: the origin tree's
+   uncommitted changes first (cancel, or continue and keep an archive of
+   them), then the commits the origin's branch lacks (forced merge, ask the
+   session by message, discard, cancel). The forced merge is offered only
+   when the daemon's five guards allow it; the body says why when they do
+   not. Nothing to show is no dialog at all: the press goes on as it always
+   did. A fork with no record is still told its check was skipped.
+
+   Returns {premerge: null | {action, archive}} or null when cancelled. */
 async function confirmForkMerge(name) {
   let info = null;
   let failed = "";
@@ -23589,20 +23607,80 @@ async function confirmForkMerge(name) {
   } catch (err) {
     failed = err && err.message ? err.message : "request failed";
   }
-  let lines;
-  if (failed) lines = [`검사 실패: ${failed}`];
-  else if (!info.checked || info.findings) lines = info.lines || [];
-  else return true;
-  const body = lines.map((l) => `• ${l}`).join("\n") +
-    (info && info.head ? `\n\n검사한 HEAD: ${String(info.head).slice(0, 12)}` : "");
-  return !!(await showModal({
-    title: `Merge ${name}: 머지 전 확인`,
-    body,
-    actions: [
-      { label: "취소", value: null },
-      { label: "확인하고 계속", value: true, danger: true },
-    ],
-  }));
+  const lines = (info && info.lines) || [];
+  const target = (info && info.target) || (info && info.forked_branch) || "원본";
+  const bullet = () => lines.map((l) => `• ${l}`).join("\n");
+  if (failed) {
+    const ok = await showModal({
+      title: `Merge ${name}: 머지 전 확인`,
+      body: `• 검사 실패: ${failed}`,
+      actions: [
+        { label: "취소", value: null },
+        { label: "확인하고 계속", value: true, danger: true },
+      ],
+    });
+    return ok ? { premerge: null } : null;
+  }
+  if (!info || !info.checked) {
+    const ok = await showModal({
+      title: `Merge ${name}: 머지 전 확인`,
+      body: bullet() || `• ${(info && info.reason) || "검사 생략"}`,
+      actions: [
+        { label: "취소", value: null },
+        { label: "확인하고 계속", value: true, danger: true },
+      ],
+    });
+    return ok ? { premerge: null } : null;
+  }
+  const dirty = info.dirty || {};
+  const unmerged = info.unmerged || {};
+  const guards = info.guards || { allowed: false, reasons: {} };
+  let archive = false;
+  if (dirty.count) {
+    const ok = await showModal({
+      title: `${name} → ${target}: 머지 전 확인 (미반영 변경)`,
+      body: bullet()
+        + "\n\n미반영 변경을 그대로 두고 진행합니까? 계속하면 지금 상태를 "
+        + "refs/claunch/discarded/ 아래에 보관합니다.",
+      actions: [
+        { label: "취소", value: null },
+        { label: "계속(패치 보관)", value: true, danger: true },
+      ],
+    });
+    if (!ok) return null;
+    archive = true;
+  }
+  if (unmerged.count) {
+    const why = Object.values(guards.reasons || {}).join("; ");
+    const body = bullet()
+      + `\n\n원본 브랜치 ${unmerged.base || info.forked_branch} 에 없는 커밋 `
+      + `${unmerged.count}개를 어떻게 할까요?`
+      + (guards.allowed ? "" : `\n\n강제 git merge 불가: ${why || "사유를 판정할 수 없음"}`);
+    const answer = await showModal({
+      title: `${name} → ${target}: 머지 전 확인 (미머지 커밋)`,
+      body,
+      actions: [
+        { label: "취소", value: null },
+        { label: "강제 git merge", value: "merge", danger: true, disabled: !guards.allowed },
+        { label: "세션에 머지 요청(메시지)", value: "message" },
+        { label: "커밋 버리기", value: "discard", danger: true },
+      ],
+    });
+    if (!answer) return null;
+    return { premerge: { action: answer, archive } };
+  }
+  if (info.findings) {
+    const ok = await showModal({
+      title: `Merge ${name}: 머지 전 확인`,
+      body: bullet(),
+      actions: [
+        { label: "취소", value: null },
+        { label: "확인하고 계속", value: true, danger: true },
+      ],
+    });
+    return ok ? { premerge: archive ? { action: "none", archive } : null } : null;
+  }
+  return { premerge: archive ? { action: "none", archive } : null };
 }
 
 /* The operator's press: ask the source for its wrap-up (merge) or its
@@ -23624,17 +23702,23 @@ async function requestHandoff(name, to, kind) {
   // A quick-fork's merge, first press and second alike, reads the shared
   // checkout first (claunch-fnu6g.5): asked again on every press, since the
   // second one ends the copy at once and the first press's reading may be
-  // stale by then.
+  // stale by then. G1's dialogs choose what happens to the commits.
+  let premerge = null;
   if (mergeAsk) {
-    if (!(await confirmForkMerge(name))) return null;
+    const choice = await confirmForkMerge(name);
+    if (!choice) return null;
+    premerge = choice.premerge;
   }
   if (rec.handoff) {
-    // second press: end it without the report, the plain way
-    return killSession(name);
+    // second press: end it without the report, the plain way. The
+    // disposition pinned at the first press (or chosen again in this press's
+    // dialog) is applied by the daemon right before the process goes.
+    return killSession(name, premerge);
   }
   const body = {};
   if (to) body.to = to;
   if (kind) body.kind = kind;
+  if (premerge) body.premerge = premerge;
   let resp;
   try {
     resp = await api(`/api/sessions/${encodeURIComponent(name)}/handoff`, {

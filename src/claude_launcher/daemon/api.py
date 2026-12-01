@@ -1036,6 +1036,10 @@ def build_app(
     # A quick-fork merge moves the copy's live children to the target; they
     # are told through the same delivery as every parent change (v5cav.3).
     app["handoff"].parent_notify = functools.partial(_deliver_to_session, manager)
+    # One of the five guards the forced merge runs under (claunch-fnu6g.6):
+    # whether the merge target holds a landing request. The board read is the
+    # daemon's (cached), so the hook is built here rather than in handoff.py.
+    app["handoff"].landing_check = functools.partial(_landing_pending_for, board)
     manager.exit_hooks.append(lambda s: app["handoff"].forget(s.sdef.name))
     # Semantic search over that board and this fleet (daemon/rag.py): one
     # service per daemon, injected for tests. Off until the rag: block is
@@ -19216,6 +19220,7 @@ async def h_session_kill(request: web.Request) -> web.Response:
     manager: SessionManager = request.app["manager"]
     name = request.match_info["name"]
     force = request.query.get("force") in ("1", "true")
+    body = await _json_body(request)
     session = manager.get(name)  # ManagerError -> 400, as it always did
     by = actors.from_request(request)
     # An agent's kill of another session waits for a person (claunch-5aysr).
@@ -19223,7 +19228,7 @@ async def h_session_kill(request: web.Request) -> web.Response:
         refusal = kill_gate.quick_fork_refusal(session)
         if refusal:
             return json_error(403, refusal)
-        reason = str((await _json_body(request)).get("reason") or "")
+        reason = str(body.get("reason") or "")
         gated = await _gated_kill(request, session, by, force=force,
                                   route="kill", reason=reason)
         if gated is not None:
@@ -19239,10 +19244,93 @@ async def h_session_kill(request: web.Request) -> web.Response:
         if unheld:
             body["unheld"] = True
         return json_response(body)
+    # The pending row is read *before* the kill forgets it: _winding_down
+    # drops any pending merge/handoff request on the way in, and the
+    # disposition the press pinned lives on that row (claunch-fnu6g.6).
+    pinned_row = request.app["handoff"].pending.get(name) or {}
     if await _winding_down(request, session, force=force, by=by):
-        return json_response({**session.info(), "winding_down": True})
+        # A deferred ending still carries the disposition: the row is gone
+        # from the table but its pin was read above, and the copy's commits
+        # would otherwise end with nobody having applied them.
+        applied = await _apply_kill_premerge(request, session, body, row=pinned_row)
+        out = {**session.info(), "winding_down": True}
+        if applied is not None:
+            applied.setdefault("lines", []).append(
+                "종료 유예 중이라 체크아웃은 지금 되돌리지 않음")
+            out["premerge"] = applied
+            log.info("kill(winding_down): premerge %s of %s -> %s",
+                     applied.get("action"), name, " / ".join(applied.get("lines") or []))
+        return json_response(out)
+    # The second press of a quick-fork's merge ends the copy with no
+    # completion, so the disposition pinned at the press is applied here,
+    # right before the process goes (claunch-fnu6g.6). A guard measured now
+    # can skip a forced merge; the kill goes on either way, and the outcome
+    # is logged and returned because a kill leaves no completion record.
+    applied = await _apply_kill_premerge(request, session, body, row=pinned_row)
+    cwd = str(session.sdef.cwd or "")
     session = manager.kill(name, force=force, by=by)
+    if applied is not None:
+        checkout = str(applied.get("checkout") or "")
+        if checkout:
+            back = await asyncio.to_thread(fork_merge_check.switch_back, cwd, checkout)
+            applied.setdefault("lines", []).append(
+                f"체크아웃을 {checkout}로 되돌림" if back.get("switched")
+                else f"체크아웃은 그대로 둠: {back.get('reason')}")
+            log.info("kill: checkout of %s returned to %s: %s", name, checkout, back)
+        return json_response({**session.info(), "premerge": applied})
     return json_response(session.info())
+
+
+async def _apply_kill_premerge(request: web.Request, session, body: dict,
+                               row: Optional[dict] = None) -> Optional[dict]:
+    """Apply the quick-fork merge disposition before a kill (claunch-fnu6g.6).
+
+    ``row`` is the pending request as it stood before the kill forgot it; the
+    caller reads it first because ``_winding_down`` drops the row on its way
+    in. Falls back to the table when a caller passes none. The action this
+    kill carries may replace the pinned one (the second press's dialog can
+    choose again); the range is never re-pinned here. The five guards are
+    measured again -- the kill can come seconds after the press -- and a
+    failed guard skips only the forced merge. A conflict changes nothing and
+    the kill proceeds; the lines say so and are logged, since a kill writes
+    no completion record."""
+    handoffs = request.app.get("handoff")
+    if handoffs is None:
+        return None
+    name = session.sdef.name
+    if row is None:
+        row = handoffs.pending.get(name) or {}
+    pinned = row.get("premerge")
+    if not pinned:
+        return None
+    asked = body.get("premerge") if isinstance(body.get("premerge"), dict) else None
+    action = str((asked or {}).get("action") or "")
+    if action in fork_merge_check.DISPATCHES:
+        pinned = {**pinned, "action": action}
+    manager: SessionManager = request.app["manager"]
+    target = str(row.get("target") or "")
+    target_status: Optional[str] = None
+    try:
+        target_status = await asyncio.to_thread(manager.get(target).status)
+    except Exception:
+        target_status = None
+    landing = await _landing_pending_for(request.app.get("beads"), manager, target)
+    facts = await asyncio.to_thread(fork_merge_check.guard_facts, session.sdef)
+    verdict = fork_merge_check.guards(
+        facts=facts, landing=landing, target_status=target_status)
+    cwd = str(session.sdef.cwd or "")
+    applied = await asyncio.to_thread(
+        fork_merge_check.apply_pending, cwd, name, pinned, target=target,
+        block={} if verdict["allowed"] else dict(verdict["reasons"]))
+    later = await asyncio.to_thread(
+        fork_merge_check.later_commits, cwd, str(pinned.get("tip") or ""), name)
+    if later.get("count"):
+        applied.setdefault("lines", []).append(
+            f"누른 뒤 생긴 커밋 {later['count']}개는 그대로 남김: "
+            + ", ".join(f"{c['short']} {c['subject']}" for c in later.get("sample") or []))
+    log.info("kill: premerge %s of %s -> %s", pinned.get("action"), name,
+             " / ".join(applied.get("lines") or []))
+    return applied
 
 
 async def h_session_pause(request: web.Request) -> web.Response:
@@ -20165,7 +20253,8 @@ async def h_session_handoff(request: web.Request) -> web.Response:
             # refused: the wrap-up was saved and the copy kept (``note`` says
             # where), and ``completed`` is false because nothing landed.
             return json_response({"completed": not result.get("undelivered"), **result})
-        result = await handoffs.request(manager, name, to=to, kind=kind, actor=actor)
+        result = await handoffs.request(manager, name, to=to, kind=kind, actor=actor,
+                                        premerge=body.get("premerge"))
         return json_response({"requested": True, "source": name, **result})
     except handoff_mod.HandoffError as exc:
         msg = str(exc)
@@ -20174,7 +20263,8 @@ async def h_session_handoff(request: web.Request) -> web.Response:
 
 async def h_session_merge_check(request: web.Request) -> web.Response:
     """What changed in the checkout a quick-fork shares with its origin since
-    it was forked (:mod:`daemon.fork_merge_check`, claunch-fnu6g.5).
+    it was forked (:mod:`daemon.fork_merge_check`, claunch-fnu6g.5), and how
+    the merge press may dispose of it (claunch-fnu6g.6).
 
     Read by the web UI on every merge press, the first and the second, before
     the press goes through: the copy's commits, other commits since the fork,
@@ -20182,6 +20272,12 @@ async def h_session_merge_check(request: web.Request) -> web.Response:
     uncommitted changes. Read-only, so it takes the same caller as the other
     session reads (``/meta``, ``/children``). A session that is not a
     quick-fork is refused: there is no merge to check.
+
+    G1 adds ``target`` (the session ``merge_lineage`` merges back to),
+    ``unmerged`` (the commits the origin's branch at fork time does not
+    hold), ``guards`` (the five conditions a forced merge runs under, each
+    with its reason) and ``actions``. A dry ``merge-tree`` keeps a
+    conflicting merge out of ``actions`` -- it writes no ref.
     """
     manager: SessionManager = request.app["manager"]
     name = request.match_info["name"]
@@ -20193,7 +20289,60 @@ async def h_session_merge_check(request: web.Request) -> web.Response:
         return json_error(400, f"session {name!r} is not a quick-fork: there is no merge to check")
     result = await asyncio.to_thread(fork_merge_check.check, session.sdef)
     result["lines"] = fork_merge_check.summary_lines(result)
+    lineage = handoff_mod.merge_lineage(manager, name)
+    target = next((n for n, state in lineage if state == "live"), "")
+    result["target"] = target or None
+    result["lineage"] = [{"name": n, "state": s} for n, s in lineage]
+    target_status: Optional[str] = None
+    if target:
+        try:
+            target_status = await asyncio.to_thread(manager.get(target).status)
+        except Exception:
+            target_status = None
+    landing = (await _landing_pending_for(request.app.get("beads"), manager, target)
+               if target else None)
+    facts = await asyncio.to_thread(fork_merge_check.guard_facts, session.sdef)
+    verdict = fork_merge_check.guards(
+        facts=facts, landing=landing, target_status=target_status)
+    unmerged = result.get("unmerged") or {}
+    if verdict["allowed"] and unmerged.get("count"):
+        pinned = await asyncio.to_thread(fork_merge_check.pin, session.sdef)
+        probe = await asyncio.to_thread(
+            fork_merge_check.dry_merge, str(session.sdef.cwd or ""),
+            branch=str(pinned.get("branch") or ""), tip=str(pinned.get("tip") or ""))
+        if not probe.get("ok"):
+            verdict = {"allowed": False, "reasons": {
+                **verdict["reasons"],
+                "conflict": probe.get("reason") or "병합 충돌",
+            }}
+            result["conflict"] = probe.get("conflict") or []
+    result["guards"] = verdict
+    result["actions"] = (list(fork_merge_check.DISPATCHES) if verdict["allowed"]
+                         else [fork_merge_check.MESSAGE, fork_merge_check.DISCARD])
     return json_response(result)
+
+
+async def _landing_pending_for(board, manager: SessionManager, name: str
+                               ) -> Optional[bool]:
+    """Whether ``name`` holds a landing request (an ``in_review`` issue).
+
+    One of the five guards a forced merge runs under (claunch-fnu6g.6). None
+    when the board cannot answer -- a guard that cannot be measured is
+    disabled, never passed."""
+    if board is None or not name:
+        # No board, no landing request: a repository without a board cannot
+        # hold an ``in_review`` issue, so the guard passes on a fact.
+        return False
+    try:
+        session = manager.get(name)
+        root = await board.root_for(str(session.sdef.cwd or ""))
+        if root is None:
+            return False
+        rows = await board.issues(root)
+    except Exception:
+        return None
+    return any(row.get("assignee") == name and row.get("status") == "in_review"
+               for row in rows)
 
 
 async def h_session_self_merge(request: web.Request) -> web.Response:

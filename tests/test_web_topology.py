@@ -1157,6 +1157,7 @@ BROWSER_CHECKS = [
         "attnpath_browser.cjs",
         "attnpanel_browser.cjs",
         "attntip_browser.cjs",
+        "forkmerge_browser.cjs",
 ]
 
 

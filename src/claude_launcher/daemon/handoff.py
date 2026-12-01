@@ -418,6 +418,14 @@ def _merge_check_line(*, source: str, result: dict) -> str:
     )
 
 
+def _premerge_line(*, source: str, lines: list) -> str:
+    """What the press's disposition did to the copy's commits, for the
+    target's block: the merge commit, the archive ref, or why the merge was
+    skipped. A kill press leaves no completion record, so this line is the
+    only place the outcome is written down."""
+    return f"premerge disposition ({source}): " + " / ".join(str(l) for l in lines)
+
+
 def _kept_line(*, source: str, kept: list, why: str) -> str:
     """The line for children the merge could not move (claunch-dsqhp).
 
@@ -599,6 +607,11 @@ class Handoffs:
         #: the moved children of a merge get (claunch-v5cav.3); None sends
         #: nothing. The daemon sets it to its session delivery.
         self.parent_notify = None
+        #: ``(manager, name) -> True/False/None``: whether ``name`` holds a
+        #: landing request (an ``in_review`` issue). One of the five guards
+        #: a forced merge runs under (claunch-fnu6g.6); None (or unset)
+        #: means "cannot tell", which the guard treats as disabled.
+        self.landing_check = None
 
     # ---- reading ---------------------------------------------------------- #
     def state(self, name: str) -> Optional[dict]:
@@ -690,6 +703,7 @@ class Handoffs:
     # ---- the request ------------------------------------------------------ #
     async def request(
         self, manager, source: str, *, to: str = "", kind: str = "", actor: str = "",
+        premerge: Optional[dict] = None,
     ) -> dict:
         """Type the instruction block into ``source`` and record the pending
         request. Idempotent on the same target; a different target replaces
@@ -698,6 +712,12 @@ class Handoffs:
         ``actor`` is the session that filed the request ("" for the operator
         and the daemon itself). A session may not file one for a quick-fork
         that cannot merge on its own: that request is the operator's press.
+
+        ``premerge`` is the disposition the press chose for the copy's
+        commits (claunch-fnu6g.6): ``{"action": "merge"|"message"|"discard",
+        "archive": bool}``. The range is pinned here, at the press -- a pin
+        already on the row is kept and only the action is replaced, so a
+        second request never widens what the person was shown.
         """
         if actor:
             src = _source_of(manager, source)
@@ -709,6 +729,8 @@ class Handoffs:
                     "done and wait for the press."
                 )
         settled = self.resolve(manager, source, to=to, kind=kind)
+        if premerge is not None and settled["kind"] != MERGE:
+            raise HandoffError("premerge is only for a quick-fork's merge")
         marker = _marker_of(manager, source)
         row = {
             "kind": settled["kind"],
@@ -717,6 +739,25 @@ class Handoffs:
             "marker": marker,
             "delivered": None,
         }
+        if premerge is not None:
+            from . import fork_merge_check
+            src = _source_of(manager, source)
+            if src is None:
+                raise HandoffError(f"session {source!r} has no record")
+            try:
+                pinned = await asyncio.to_thread(
+                    fork_merge_check.prepare, src.sdef, premerge)
+            except (ValueError, fork_merge_check.ArchiveError) as exc:
+                raise HandoffError(str(exc)) from None
+            earlier = (self.pending.get(source) or {}).get("premerge")
+            if earlier:
+                # The range was pinned at the first press; keep it.
+                pinned["base"] = earlier.get("base")
+                pinned["tip"] = earlier.get("tip")
+                pinned["branch"] = earlier.get("branch")
+                pinned["at"] = earlier.get("at")
+                pinned["archive"] = pinned.get("archive") or earlier.get("archive")
+            row["premerge"] = pinned
         self.pending[source] = row
         if settled.get("delegated"):
             row["origin"] = settled["origin"]
@@ -783,12 +824,19 @@ class Handoffs:
         merge_check = None
         if self_merged:
             from . import fork_merge_check
+            reading: dict = {"lines": []}
             try:
                 merge_check = await asyncio.to_thread(fork_merge_check.check, src.sdef)
+                reading = await asyncio.to_thread(
+                    fork_merge_check.self_merge_reading, src.sdef,
+                    target=str((self.pending.get(source) or {}).get("target") or ""))
             except Exception as exc:  # the reading is a report, never a gate
                 log.warning("handoff: merge check for %r failed: %s", source, exc)
                 merge_check = {"checked": False, "reason": f"검사 실패: {exc}", "findings": False}
-            merge_check["lines"] = fork_merge_check.summary_lines(merge_check)
+            merge_check["lines"] = (
+                fork_merge_check.summary_lines(merge_check)
+                + list(reading.get("lines") or [])
+            )
         row = self.pending.get(source) or {}
         # The pending request fills in what the completion left unsaid — its
         # target only when the completion did not name a different kind: a
@@ -812,6 +860,21 @@ class Handoffs:
                 settled = self.resolve(manager, source, kind=MERGE)
             except NoLiveAncestor as exc:
                 return self._undelivered(manager, source, body, exc)
+        # The press's disposition for the copy's commits (claunch-fnu6g.6):
+        # applied to the range pinned at the press, before the report lands,
+        # so the target reads what happened to the tree in the same block. A
+        # forced merge that conflicts changes nothing and refuses the
+        # completion -- the copy stays and the person presses again, which is
+        # the dialog they came from.
+        premerge_lines: List[str] = []
+        pinned = row.get("premerge")
+        pinned_checkout = ""
+        pinned_cwd = ""
+        if pinned and src is not None and not self_merged:
+            applied = await self._apply_pinned(manager, source, src, pinned, settled)
+            premerge_lines = list(applied.get("lines") or [])
+            pinned_checkout = str(applied.get("checkout") or "")
+            pinned_cwd = str(getattr(src.sdef, "cwd", "") or "")
         marker = row.get("marker") or _marker_of(manager, source)
         # What follows the work: the copy's live children (claunch-dsqhp).
         # Read before the block is written, so the target is told the list in
@@ -841,6 +904,9 @@ class Handoffs:
         if merge_check is not None:
             block = _with_adoption_note(
                 block, _merge_check_line(source=source, result=merge_check))
+        if premerge_lines:
+            block = _with_adoption_note(
+                block, _premerge_line(source=source, lines=premerge_lines))
         if adopted:
             block = _with_adoption_note(
                 block, _adoption_line(source=source, adopted=adopted))
@@ -921,6 +987,16 @@ class Handoffs:
             ended = True
         except Exception as exc:  # the report landed; say the ending did not
             log.warning("handoff: %r reported to %r but could not be ended: %s", source, settled["target"], exc)
+        if pinned_checkout and pinned_cwd:
+            # The pinned disposition moved (or left) the origin's branch. The
+            # shared checkout is returned to it only now that the copy's turn
+            # is over -- switching HEAD under a running turn is the D guard's
+            # subject, and the guards already said nobody is in one.
+            from . import fork_merge_check
+            back = await asyncio.to_thread(
+                fork_merge_check.switch_back, pinned_cwd, pinned_checkout)
+            log.info("handoff: checkout of %r returned to %r: %s",
+                     source, pinned_checkout, back)
         return {
             **settled, "marker": marker, "delivered": True, "ended": ended,
             "adopted": moved,
@@ -973,6 +1049,56 @@ class Handoffs:
         }
 
     # ---- withdrawing ------------------------------------------------------ #
+    async def _apply_pinned(self, manager, source: str, src, pinned: dict,
+                            settled: dict) -> dict:
+        """Apply the disposition pinned on the request, under the guards
+        measured now (claunch-fnu6g.6).
+
+        The guards are re-run at this moment, not trusted from the press: the
+        copy may have kept working and the origin may have moved. A guard
+        that fails skips a forced merge and says why; the completion goes on.
+        A merge that conflicts changes nothing and raises -- the copy stays
+        alive and the person is sent back to the dialog.
+        """
+        from . import fork_merge_check
+
+        target = str(settled.get("target") or "")
+        cwd = str(getattr(src.sdef, "cwd", "") or "")
+        target_status: Optional[str] = None
+        try:
+            target_status = await asyncio.to_thread(manager.get(target).status)
+        except Exception:
+            target_status = None
+        landing: Optional[bool] = None
+        if self.landing_check is not None:
+            try:
+                landing = await self.landing_check(manager, target)
+            except Exception:
+                landing = None
+        facts = await asyncio.to_thread(fork_merge_check.guard_facts, src.sdef)
+        verdict = fork_merge_check.guards(
+            facts=facts, landing=landing, target_status=target_status)
+        applied = await asyncio.to_thread(
+            fork_merge_check.apply_pending, cwd, source, pinned,
+            target=target,
+            block={} if verdict["allowed"] else dict(verdict["reasons"]),
+        )
+        later = await asyncio.to_thread(
+            fork_merge_check.later_commits, cwd,
+            str(pinned.get("tip") or ""), source)
+        if later.get("count"):
+            applied.setdefault("lines", []).append(
+                f"누른 뒤 생긴 커밋 {later['count']}개는 그대로 남김: "
+                + ", ".join(f"{c['short']} {c['subject']}" for c in later.get("sample") or []))
+        log.info("handoff: premerge %s of %s -> %s",
+                 pinned.get("action"), source, " / ".join(applied.get("lines") or []))
+        if not applied.get("ok") and applied.get("conflict"):
+            raise HandoffError(
+                "강제 merge가 충돌했습니다: " + ", ".join(applied["conflict"])
+                + f" — 아무것도 바꾸지 않았고 {source!r}은(는) 남아 있습니다. "
+                "다이얼로그에서 다른 처분(머지 요청·버리기·취소)을 고르세요")
+        return applied
+
     async def cancel(self, manager, source: str) -> dict:
         row = self.pending.pop(source, None)
         if row is None:

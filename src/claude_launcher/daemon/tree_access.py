@@ -66,6 +66,12 @@ SOURCE_BACKFILL = "backfill"
 TREES_FILE = "trees.json"
 BACKFILL_FILE = "tree-backfill.json"
 
+#: How many daemon-write records a tree keeps. The exit guard
+#: (``cflow2/tree_guard``) compares one node's entry and exit; older events
+#: than this cannot describe a transition still in flight, and keeping them
+#: forever would grow the record without bound.
+DAEMON_WRITES_KEPT = 8
+
 #: Where a person changes a session's access; every refusal names it.
 CHANGE_HOW = ("a person sets it in the dashboard: the session's detail panel, "
               "ro/rw toggle (POST /api/sessions/<name>/access, dashboard login only)")
@@ -145,6 +151,59 @@ def tree_of(path: str) -> Optional[Dict[str, Any]]:
     the main checkout, outside git)."""
     root = tree_root(path)
     return load_trees().get(root) if root else None
+
+
+def note_daemon_write(path: str, *, session: str, what: str,
+                      before: Dict[str, str], after: Dict[str, str]
+                      ) -> Optional[Dict[str, Any]]:
+    """Record that the daemon itself moved the checkout at ``path``.
+
+    The D exit guard compares a node's entry and exit snapshots and reports
+    what the node's effects do not permit. A forced merge or a discard from
+    the merge press is the daemon's change, not the session's node, so the
+    transition is written here (``from``/``to`` are the same snapshot dicts
+    the guard compares) and the guard reports it as a daemon write. The
+    record is durable on purpose: consuming it (below) marks it, so the same
+    write cannot excuse a second, unrelated transition.
+    """
+    root = tree_root(path)
+    if not root or not before or not after:
+        return None
+    with _lock:
+        trees = load_trees()
+        rec = trees.get(root)
+        if rec is None:
+            return None
+        events = rec.setdefault("daemon_writes", [])
+        event = {"session": session, "what": what, "at": _now(),
+                 "from": dict(before), "to": dict(after), "consumed_at": None}
+        events.append(event)
+        del events[:-DAEMON_WRITES_KEPT]
+        _save_trees(trees)
+    return dict(event)
+
+
+def consume_daemon_write(path: str, before: Dict[str, str],
+                         after: Dict[str, str]) -> Optional[Dict[str, Any]]:
+    """The unconsumed daemon write that explains exactly this transition
+    (from, to and the ref facts all equal), now marked consumed. None when
+    none does -- that change is the session's and stays a violation."""
+    root = tree_root(path)
+    if not root or not before or not after:
+        return None
+    with _lock:
+        trees = load_trees()
+        rec = trees.get(root)
+        if not rec:
+            return None
+        for event in rec.get("daemon_writes") or []:
+            if event.get("consumed_at"):
+                continue
+            if event.get("from") == before and event.get("to") == after:
+                event["consumed_at"] = _now()
+                _save_trees(trees)
+                return dict(event)
+    return None
 
 
 def record_owner(path: str, owner: str, *, source: str, base_branch: str = "",
