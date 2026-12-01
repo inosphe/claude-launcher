@@ -35,7 +35,7 @@ A transition path that forgets is what this design must not lose to, so the
 answer is checked at the page: the rows about to be drawn are re-judged
 against :func:`session_category`, one rebuild is tried, and a mismatch after
 that is raised rather than answered (see ``daemon/api.py``'s
-``_state_rows_match``). Rebuilding on every request instead would cost the
+``_stale_state_names``). Rebuilding on every request instead would cost the
 very walk this module exists to remove.
 """
 

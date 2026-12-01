@@ -299,6 +299,64 @@ def test_a_stale_list_is_rebuilt_once_and_a_lie_is_refused(home, monkeypatch):
     asyncio.run(run())
 
 
+def _census_of(rows) -> dict:
+    """``plan()``'s census over ``rows``: categories plus ``current``."""
+    census: dict = {}
+    for s in rows:
+        category = session_mod.session_category(s)
+        census[category] = census.get(category, 0) + 1
+    census["current"] = sum(n for cat, n in census.items()
+                            if cat != session_mod.CATEGORY_ARCHIVED)
+    return census
+
+
+@pytest.mark.parametrize("query,keep", [
+    ("parent=p1", lambda s: s.sdef.parent == "p1"),
+    ("cwd=/w/p1", lambda s: s.sdef.cwd == "/w/p1"),
+])
+def test_a_parent_or_cwd_read_counts_the_narrowed_set(home, query, keep):
+    """``?parent=`` and ``?cwd=`` narrow the pool *before* the census
+    (``plan``'s ``narrowed``). The index door must not answer the whole
+    registry's numbers for a page of two rows -- the route keeps the walk
+    for these reads (review on claunch-tyuio; ``counts`` is in the body and
+    ``claunch sessions --parent`` reads it)."""
+
+    async def run():
+        mgr = _manager()
+        mgr._sessions["p1"] = DeadSession(
+            SessionDef(name="p1", harness="claude", cwd="/w/p1"), created_at=T0)
+        mgr._sessions["c1"] = DeadSession(
+            SessionDef(name="c1", harness="claude", cwd="/w/x", parent="p1"),
+            created_at=T0)
+        mgr._sessions["c2"] = DeadSession(
+            SessionDef(name="c2", harness="claude", cwd="/w/y", parent="p1"),
+            created_at=LATER)
+        # A second record in the cwd the other case narrows by, so neither
+        # page is a single row (the whole-registry census would still show).
+        mgr._sessions["p1b"] = DeadSession(
+            SessionDef(name="p1b", harness="claude", cwd="/w/p1"),
+            created_at=LATER)
+        mgr._sessions["far"] = DeadSession(
+            SessionDef(name="far", harness="claude", cwd="/w/z"), created_at=T0)
+        mgr._sessions["gone"] = DeadSession(
+            SessionDef(name="gone", harness="claude", cwd="/w/z"),
+            created_at=T0, exit_code=0)
+        expected = [s for s in mgr._sessions.values() if keep(s)]
+        assert len(expected) == 2
+        state = "current"
+        expected_rows = {s.sdef.name for s in expected if not s.archived_at}
+        client, get = await _client(mgr)
+        try:
+            doc = await get(f"/api/sessions?state={state}&{query}")
+            assert {row["name"] for row in doc["sessions"]} == expected_rows
+            assert doc["total"] == len(expected_rows)
+            assert doc["counts"] == _census_of(expected)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_the_route_refuses_when_the_rebuilt_lists_still_disagree(home, monkeypatch):
     async def run():
         mgr = _manager()

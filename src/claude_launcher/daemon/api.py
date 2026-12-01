@@ -15578,11 +15578,14 @@ async def _sessions_list(request: web.Request) -> web.Response:
     # not assembled to throw 99.5% of it away. The rail's `state=current`
     # poll is what this exists for -- 13-16 a minute, 40 live rows wanted
     # out of 8,017 records -- and every other state word takes the same
-    # door. A read that narrows by project/kind/mesh/q keeps the previous
-    # walk: its counts are over the narrowed set, not the partition.
+    # door. A read that narrows by project/kind/mesh/q -- or by parent/cwd,
+    # which ``plan`` applies to the pool before counting -- keeps the
+    # previous walk: its counts are over the narrowed set, not the partition
+    # (claunch-tyuio review: passing the partition census there would answer
+    # the whole registry's numbers for a page of two rows).
     categories = _state_categories(list_state, rail_view=rail_view)
-    indexed = (not project_filters and not kind_filter
-               and mesh_members is None and not listing.q)
+    indexed = (not project_filters and not kind_filter and mesh_members is None
+               and not listing.q and not listing.parent and not listing.cwd)
     counts_override: Optional[dict] = None
     if indexed:
         lists = manager.state_lists()
