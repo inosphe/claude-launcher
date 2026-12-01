@@ -104,6 +104,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         code = run_state(args.done, _pid(args.pid), status)
     else:
         code = NOT_YET
+    if code == CANNOT_TELL and not (args.done or "").strip():
+        # Say why. An empty --done is what a probe gets when the engine did
+        # not give it the session's $CLAUNCH_SCRATCH, and three of these in
+        # a row made a round's tests-wait undecidable while its run was
+        # still going (claunch-6i9b3). The exit code stays 2 -- this gate
+        # cannot tell either way -- but the round's journal now carries the
+        # reason instead of a bare "exit=2".
+        print("targeted-done: cannot tell -- no --done path given "
+              "(a probe that names $CLAUNCH_SCRATCH got an empty one; "
+              "claunch-6i9b3)", file=sys.stderr)
     print(f"targeted-done: status={status or '-'} exit={code}")
     return code
 
