@@ -110,6 +110,9 @@ TOPIC_RETRY = 600.0
 BUNDLE_MEMBERS = 12
 #: Seconds between two reads of a board's issue titles.
 TITLES_TTL = 120.0
+#: A board still missing an id it was read for is retried this often, not on
+#: every pass -- one unreadable board must not own the rotation.
+TITLES_RETRY = 30.0
 TOPIC_CONCURRENCY = 4
 #: Sessions the flat latest-first list of a view carries (``recent``). The
 #: page draws each with its whole cumulative summary; twelve of those is
@@ -535,6 +538,12 @@ class Tree:
         #: When each board (by cwd) was last read for titles; the TTL is per
         #: board, so one new session does not re-read every other board.
         self._titled_cwds: Dict[str, float] = {}
+        #: When a read left wanted ids unresolved, per cwd: such a cwd stays
+        #: due, so it is retried no sooner than ``TITLES_RETRY`` and the
+        #: rotation below keeps it from being the only one ever read.
+        self._title_miss: Dict[str, float] = {}
+        #: The last cwd this rotation read; the next pass starts after it.
+        self._title_cursor = ""
         #: The visit and input stamps the last pass read off each session
         #: record: a record whose stamps did not move files nothing.
         self._stamps: Dict[str, Tuple[Any, Any]] = {}
@@ -1401,9 +1410,19 @@ class Tree:
         been read within ``TITLES_TTL``. A tick that changes nothing costs
         set operations, not a board listing per directory.
 
-        One board per pass, so with N directories a board is read every
-        ``max(TITLES_TTL, N * TREE_POLL)`` seconds and a title can be that
-        stale. Labels only; nothing the views decide reads this."""
+        One board per pass, taken round-robin, so with N directories a board
+        is read every ``max(TITLES_TTL, N * TREE_POLL)`` seconds and a title
+        can be that stale. A board that cannot resolve an id is retried every
+        ``TITLES_RETRY`` instead of on each pass, and the rotation moves past
+        whichever board was read last, so it cannot starve the others.
+
+        Cost kept on purpose: a cwd whose board never resolves (a worktree
+        that is gone, a directory that is no board) is read once per
+        ``TITLES_RETRY`` for as long as a session names it -- one board every
+        30 s, not one per pass. Dropping such cwds from the rotation would
+        need the reader to say "this cwd has no board", which the issues
+        callback does not report; a follow-up may add it. Labels
+        only; nothing the views decide reads this."""
         if self._issues is None:
             return
         wanted: Dict[str, set] = {}
@@ -1419,25 +1438,48 @@ class Tree:
         live = set().union(*wanted.values())
         self._titles = {k: v for k, v in self._titles.items() if k in live}
         self._titled_cwds = {c: at for c, at in self._titled_cwds.items() if c in wanted}
-        due = [
-            (cwd, ids) for cwd, ids in sorted(wanted.items())
-            if self._titled_cwds.get(cwd) is None
-            or now - self._titled_cwds[cwd] >= TITLES_TTL
-            or not ids <= self._titles.keys()
-        ]
+        def is_due(cwd, ids):
+            seen = self._titled_cwds.get(cwd)
+            if seen is None or now - seen >= TITLES_TTL:
+                return True
+            if ids <= self._titles.keys():
+                return False
+            # Unresolved ids keep a board due, but not on every pass: the
+            # board may never list them (a cwd that is no board, a session
+            # whose worktree is gone), and retrying it each tick would read
+            # one board forever and starve the rest (claunch-c2k7k.1 review).
+            missed = self._title_miss.get(cwd)
+            return missed is None or now - missed >= TITLES_RETRY
+
+        due = [(cwd, ids) for cwd, ids in sorted(wanted.items()) if is_due(cwd, ids)]
         # One board per pass (claunch-c2k7k.1): a tick holds the loop while it
         # is in a board read, so a directory's first read is done on a later
         # tick instead of all of them on one. Boards rotate; the TTL is per
         # board, so a rename still lands within ``TITLES_TTL`` per directory.
-        for cwd, ids in due[:1]:
-            # Stamped before the read, so a board that cannot be read does not
-            # starve the others in the rotation (it is retried after the TTL).
+        # One board per pass, taken round-robin: the pass after this one
+        # starts past the board just read, so a permanently due board cannot
+        # hold the front of the alphabetical order forever.
+        if due:
+            later = [item for item in due if item[0] > self._title_cursor]
+            cwd, ids = (later or due)[0]
+            self._title_cursor = cwd
+            # Stamped before the read, so a failed read is not retried on the
+            # next pass: it waits the retry window when the ids were still
+            # unresolved, and the TTL when an earlier read had resolved them.
             self._titled_cwds[cwd] = now
             try:
                 rows = await self._issues(cwd)
             except Exception:  # noqa: BLE001 - labels only
                 log.debug("context tree: no issue titles for %r", cwd, exc_info=True)
-                continue
+                rows = None
+            if rows is not None:
+                for row in rows or ():
+                    if isinstance(row, dict) and row.get("id"):
+                        self._titles[str(row["id"])] = str(row.get("title") or "")
+            if ids <= self._titles.keys():
+                self._title_miss.pop(cwd, None)
+            else:
+                self._title_miss[cwd] = now
             for row in rows or ():
                 if isinstance(row, dict) and row.get("id"):
                     self._titles[str(row["id"])] = str(row.get("title") or "")

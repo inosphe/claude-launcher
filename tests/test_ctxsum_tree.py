@@ -1684,3 +1684,41 @@ def test_incremental_titles_give_the_same_tree_as_a_full_read(ledger):
         run(fresh.refresh_titles(fresh.infos(), at + ctxsum_tree.TITLES_TTL))
     assert inc._titles == fresh._titles
     assert inc.view("issue", {}, now=at) == fresh.view("issue", {}, now=at)
+
+
+def test_an_unresolved_board_does_not_starve_the_others(ledger):
+    """A board that never lists the id is due on every pass; with a sorted
+    ``due[0]`` only, the board that sorts first would be read forever and the
+    other never (claunch-c2k7k.1 review)."""
+    boards = Boards({"/zzz/repo": [{"id": "a.1", "title": "건강한 보드"}]})
+    fleet = titled_fleet(FakeSession("a", issue="z.9", cwd="/aaa/broken"),
+                         FakeSession("b", issue="a.1", cwd="/zzz/repo"))
+    tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
+    for step in range(6):
+        run(tree.refresh_titles(tree.infos(), T0 + step * 20))
+    assert "/zzz/repo" in boards.calls, boards.calls
+    assert tree._titles["a.1"] == "건강한 보드"
+
+
+def test_an_unresolved_board_is_retried_on_the_retry_window_not_every_pass(ledger):
+    boards = Boards({})
+    fleet = titled_fleet(FakeSession("a", issue="z.9", cwd="/aaa/broken"))
+    tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
+    run(tree.refresh_titles(tree.infos(), T0))
+    run(tree.refresh_titles(tree.infos(), T0 + 10))
+    assert boards.calls == ["/aaa/broken"]
+    run(tree.refresh_titles(tree.infos(), T0 + ctxsum_tree.TITLES_RETRY))
+    assert boards.calls == ["/aaa/broken", "/aaa/broken"]
+
+
+def test_a_new_session_is_read_even_while_an_unresolved_board_waits(ledger):
+    """The retry window must not empty the due set for a directory that has
+    never been read (claunch-c2k7k.1 review point 4)."""
+    boards = Boards({"/mmm/new": [{"id": "n.1", "title": "새 보드"}]})
+    fleet = titled_fleet(FakeSession("a", issue="z.9", cwd="/aaa/broken"))
+    tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
+    run(tree.refresh_titles(tree.infos(), T0))          # /aaa/broken, stays due
+    fleet.sessions["n"] = FakeSession("n", issue="n.1", cwd="/mmm/new")
+    run(tree.refresh_titles(tree.infos(), T0 + 5))      # before the retry window
+    assert "/mmm/new" in boards.calls
+    assert tree._titles["n.1"] == "새 보드"
