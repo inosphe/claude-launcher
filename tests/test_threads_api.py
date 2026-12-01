@@ -18,7 +18,8 @@ from aiohttp.test_utils import TestClient, TestServer
 from claude_launcher.cflow2 import frontend as cflow_frontend
 from claude_launcher.cflow2 import runtime as cflow_runtime
 from claude_launcher.cflow2 import store as cflow_store
-from claude_launcher.daemon import actors, shared_reads, thread_gates, threads_api
+from claude_launcher.daemon import (actors, ask_nudge, shared_reads, thread_gates,
+                                    threads_api)
 from claude_launcher.threads import store as S
 
 
@@ -1382,6 +1383,36 @@ def test_the_rail_says_when_the_nudge_read_failed(tmp_path, monkeypatch):
         rail = await req("GET", "/api/threads/rail")
         assert rail["nudges_error"] is True
         assert "nudges" not in rail["sessions"]["s1"]
+    run(tmp_path, scenario)
+
+
+def test_the_rail_leaves_out_a_card_for_a_session_that_ended(tmp_path):
+    """claunch-dq4e5: a nudge card belongs to the session that asked. When
+    that session ends (here: fails on its own), the next rail poll leaves its
+    card out -- the request path re-asks the category every answer, so no
+    tick and no thread write is needed, and an ``unchanged`` answer carries
+    the filtered list. A running session's card keeps its count."""
+    async def scenario(req, mgr):
+        st = S.ThreadStore(tmp_path / "threads.sqlite3")
+        for name in ("s1", "s2"):
+            tid = (await req("POST", "/api/threads",
+                             {"session": name, "title": "Nudge"}))["thread"]["id"]
+            await req("POST", f"/api/threads/{tid}/asks",
+                      {"session": name, "text": "이대로 갈까요?"})
+        assert len(ask_nudge.tick(st, now=time.time() + S.NUDGE_BASE + 1)) == 2
+
+        rail = await req("GET", "/api/threads/rail")
+        assert set(rail["nudges"]) == {"s1", "s2"}
+        counts = {name: rows[0]["count"] for name, rows in rail["nudges"].items()}
+        assert counts == {"s1": 1, "s2": 1}
+
+        # The asking session ends by itself; the threads store is not touched.
+        mgr.sessions["s1"].exited = True
+        mgr.sessions["s1"].failed_at = time.time()
+        again = await req("GET", f"/api/threads/rail?since={rail['stamp']}")
+        assert again.get("unchanged") is True
+        assert "s1" not in again["nudges"], "a failed session's card is down"
+        assert again["nudges"]["s2"][0]["count"] == counts["s2"], "the live card keeps its count"
     run(tmp_path, scenario)
 
 

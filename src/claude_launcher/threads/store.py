@@ -2672,7 +2672,9 @@ class ThreadStore:
                 db.execute("UPDATE threads SET updated_at = ? WHERE id = ?", (_now(), tid))
             return _message(db.execute("SELECT * FROM messages WHERE seq = ?", (int(seq),)).fetchone())
 
-    def rail_nudges(self, *, limit_per_session: int = MAX_OPEN_ASKS) -> dict:
+    def rail_nudges(self, *, limit_per_session: int = MAX_OPEN_ASKS,
+                    category_of: Optional[Any] = None,
+                    ended_categories: Any = frozenset()) -> dict:
         """Per session, the asks a nudge has gone out for and that are still
         waiting (claunch-8aw16.2) -- what the dashboard draws the nudge card
         from. A session missing here has nothing to be nudged about; the
@@ -2682,9 +2684,18 @@ class ThreadStore:
         The cap is ``MAX_OPEN_ASKS`` because the dashboard treats an ask's
         absence from this answer as "its card comes down": a smaller cap
         would drop the oldest of a session's nudged asks and silently take a
-        card down for a question that still waits."""
+        card down for a question that still waits.
+
+        ``category_of`` (claunch-dq4e5) is the daemon's name -> category
+        lookup, the same one the nudge clock gets (``ask_nudge``); a session
+        whose category is in ``ended_categories`` is left out, so a card does
+        not outlive the session that asked. The store cannot tell a category
+        itself, so a caller that gives neither keeps every row, and a name the
+        lookup cannot resolve is kept -- unknown is waited on, the same rule
+        the clock's ``_ended`` follows."""
         out: dict = {}
         skip = OPERATOR_PREFIX + "%"
+        seen: dict = {}
         with self._connect() as db:
             for r in db.execute(
                 "SELECT m.seq, m.session, m.thread, m.body, m.at, m.data, t.title FROM ("
@@ -2700,6 +2711,15 @@ class ThreadStore:
                 " JOIN threads t ON t.id = m.thread WHERE m.n <= ? ORDER BY m.seq",
                 (skip, int(limit_per_session)),
             ):
+                session = r["session"]
+                if category_of is not None:
+                    if session not in seen:
+                        try:
+                            seen[session] = category_of(session)
+                        except Exception:  # noqa: BLE001 -- unknown is waited on
+                            seen[session] = None
+                    if seen[session] in ended_categories:
+                        continue
                 data = json.loads(r["data"] or "{}")
                 nudge = data.get("nudge") or {}
                 out.setdefault(r["session"], []).append({
