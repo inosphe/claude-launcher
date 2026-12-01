@@ -3657,6 +3657,8 @@ def test_the_claim_rule_lives_once_and_the_four_claim_sites_read_it():
     assert "(exit 1, `held by`)" in fragment
     assert "exit 13" in fragment
     assert "다시 읽어 take/join을 재판정한다" in fragment
+    assert "이 보증은 보유자의 생존을 확인하지 않는다" in fragment
+    assert "보증을 생존 검사로 쓰지 않는다" in fragment
     assert "--force는 쓰지 않는다" in fragment
     for label in wanted:
         assert command in prompts[label], label

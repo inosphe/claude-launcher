@@ -165,6 +165,8 @@ def test_every_take_names_the_holder_it_read(layer):
         assert reason in text, (layer, site)
         assert "exit 13" in text, (layer, site)
         assert "다시 읽어 take/join을 재판정한다" in text, (layer, site)
+        assert "이 보증은 보유자의 생존을 확인하지 않는다" in text, (layer, site)
+        assert "보증을 생존 검사로 쓰지 않는다" in text, (layer, site)
         assert "--force는 쓰지 않는다" in text, (layer, site)
         done = " ".join(str(step.done_when).split())
         assert "--if-assignee 보증" in done, (layer, site)
