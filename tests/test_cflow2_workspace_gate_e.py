@@ -476,3 +476,79 @@ def test_a_persons_override_records_the_driver_as_co_writer(repo):
     effects = [e for e in runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
                if e.get("event") == "workspace_tree_effect"]
     assert effects[-1]["decision"] == "override"
+
+
+def _route_step(obj):
+    """The packaged workflow's ``branch-setup-route`` step, found anywhere."""
+    if isinstance(obj, dict):
+        if obj.get("id") == "branch-setup-route":
+            return obj
+        for value in obj.values():
+            found = _route_step(value)
+            if found:
+                return found
+    elif isinstance(obj, list):
+        for value in obj:
+            found = _route_step(value)
+            if found:
+                return found
+    return None
+
+
+def test_the_route_cond_reads_the_path_values_branch_plan_documents():
+    """The route's ``if`` values and the values ``branch-plan`` tells a round to
+    report must be the same set. They drifted once: the plan wrote
+    ``branch-reuse`` while the route compared ``reuse``, so a reuse round fell
+    into the ``else`` and ``branch-in-place`` ran ``git switch -c`` on a branch
+    that already existed (review CHANGES REQUESTED @ b9f24603e)."""
+    doc = _doc()
+    plan = doc["nodes"]["branch-plan"]
+    documented = set(re.findall(r"`(worktree-create|branch-in-place|branch-reuse)`",
+                                plan["prompt"]))
+    done_when = set(re.findall(r"(worktree-create|branch-in-place|branch-reuse)",
+                               plan["done_when"]))
+    route = _route_step(doc["procedures"]["worker-round"])
+    routed = set(re.findall(r"value\.path == '([a-z-]+)'", json.dumps(route["cond"])))
+    assert documented == done_when == {"worktree-create", "branch-in-place",
+                                       "branch-reuse"}
+    # branch-in-place is the else; every other documented path needs its own if.
+    assert routed == documented - {"branch-in-place"}, (
+        f"branch-plan documents {sorted(documented)} but the route compares "
+        f"{sorted(routed)}; a mismatch sends that round into the else")
+    else_branches = [c for c in route["cond"] if "else" in c]
+    assert else_branches and "branch-in-place" in json.dumps(else_branches[0])
+
+
+def test_each_documented_path_routes_to_its_own_node(tmp_path):
+    """Drive the packaged cond itself: each path value reaches its own node."""
+    cond = _route_step(_doc()["procedures"]["worker-round"])["cond"]
+    doc = {
+        "cflow": 2,
+        "name": "route-probe",
+        "nodes": {
+            "branch-plan": {"prompt": "plan", "returns": {"ok": {"path": "str"}}},
+            "worktree-create": {"prompt": "wt"},
+            "branch-in-place": {"prompt": "bp"},
+            "branch-reuse": {"prompt": "br"},
+            "branch-setup": {"prompt": "join ${data.branch_setup_path}",
+                             "returns": {"ok": {"branch": "str"}}},
+            "after": {"prompt": "after"},
+        },
+        "body": ["branch-plan", {"id": "branch-setup-route", "cond": cond},
+                 "branch-setup", "after"],
+    }
+    chart = inputs.apply(
+        frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                              resolve_include=layers.resolver()), {})
+    for path, node in (("worktree-create", "worktree-create"),
+                       ("branch-in-place", "branch-in-place"),
+                       ("branch-reuse", "branch-reuse")):
+        kw = {"cwd": str(tmp_path / path), "scope": "p", "now": T0}
+        (tmp_path / path).mkdir()
+        st = runtime.start(chart, caps={}, **kw)
+        [task] = st["tasks"]
+        assert task["label"].endswith("branch-plan")
+        st = runtime.report(task["instance"], "ok", {"path": path}, **kw)
+        [task] = st["tasks"]
+        assert task["label"].endswith(node), (
+            f"path {path!r} routed to {task['label']!r}, not {node!r}")

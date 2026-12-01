@@ -10822,7 +10822,7 @@ procedures:
                       - branch-plan
                       - id: branch-setup-route
                         cond:
-                          - if: "$result['branch-plan'].value.path == 'reuse'"
+                          - if: "$result['branch-plan'].value.path == 'branch-reuse'"
                             then:
                               - {seq: [branch-reuse], bind: branch_setup_path}
                           - if: "$result['branch-plan'].value.path == 'worktree-create'"
