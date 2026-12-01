@@ -285,6 +285,37 @@ def json_response(payload, *, status: int = 200, headers=None) -> web.Response:
     return json_text_response(_dumps(payload), status=status, headers=headers)
 
 
+async def json_response_offloop(payload, *, status: int = 200, headers=None,
+                                dumps=None, compress: bool = True) -> web.Response:
+    """:func:`json_response` with the encode on a worker thread (claunch-ay0vd).
+
+    The stall sampler put ``_dumps -> iterencode`` at 8.1% of the loop's stall
+    time, under ``h_session_meta``, the mesh rooms list and the thread rail.
+    ``claunch-tu9ba`` measured a worker thread *not* helping, and it was right
+    for the interpreter it measured: that build holds the GIL for the C
+    encoder, so the worker starves the loop it was meant to free (12 MB encode,
+    worst 51.9 ms sleep on the other thread; ``$CLAUNCH_SCRATCH/
+    ay0vd_gil_probe.py``). **The daemon runs a free-threading build**
+    (``Py_GIL_DISABLED=1``, ``sys._is_gil_enabled()`` false), and there the
+    same probe measured the other thread's worst sleep at 1.2 ms over a 58 ms
+    encode -- the loop keeps running. So on this interpreter the hop off the
+    loop is the fix, and the slice-by-slice encoding ``_mapping_pieces`` does
+    stays as it was for the answers that assemble their own text.
+
+    ``dumps`` keeps each caller's existing wire bytes: routes that used
+    aiohttp's ``web.json_response`` encode with ``json.dumps`` (escaped
+    non-ASCII) exactly as before; the daemon's own ``_dumps`` is the default.
+    ``compress=False`` for those routes too -- ``web.json_response`` never
+    turned compression on for them, and this helper does not start. This moves
+    the encode and changes nothing a caller can read.
+    """
+    text = await asyncio.to_thread(dumps or _dumps, payload)
+    if compress:
+        return json_text_response(text, status=status, headers=headers)
+    return web.Response(text=text, status=status, headers=headers,
+                        content_type="application/json")
+
+
 def json_text_response(text: str, *, status: int = 200, headers=None) -> web.Response:
     """:func:`json_response` for a body that is already JSON text."""
     resp = web.Response(
@@ -18910,7 +18941,9 @@ async def h_session_meta(request: web.Request) -> web.Response:
         # off the rail poll; the panel draws them whole here.
         "watch": _watch_rows(name),
     })
-    return json_response(body)
+    # 111 KB on the live daemon, polled every two seconds by the detail panel,
+    # and the innermost frame of 22 of qf1's 45 stall samples (claunch-ay0vd).
+    return await json_response_offloop(body)
 
 
 def _session_queued(request: web.Request, session) -> dict:

@@ -20,6 +20,19 @@ def _json(data, status=200):
     return web.json_response(data, status=status, dumps=lambda d: json.dumps(d, ensure_ascii=False))
 
 
+async def _json_offloop(data, status=200):
+    """:func:`_json` with the encode on a worker thread (claunch-ay0vd).
+
+    The tree answer is 1.57 MB on the live daemon (``/api/category?workspace=
+    claunch``) and ``category_api`` was one of the callers qf1's stall samples
+    put innermost in ``iterencode``. Same encoder, same bytes.
+    """
+    from .api import json_response_offloop
+    return await json_response_offloop(
+        data, status=status, dumps=lambda d: json.dumps(d, ensure_ascii=False),
+        compress=False)
+
+
 def _error(exc):
     body = {"error": str(exc)}
     body.update(getattr(exc, "extra", None) or {})
@@ -100,7 +113,7 @@ def install(app):
         async def handler(request):
             try:
                 body = await _body(request)
-                return _json(await fn(request, body))
+                return await _json_offloop(await fn(request, body))
             except (category.CategoryError, assign_mod.AssignError) as exc:
                 return _error(exc)
         return handler

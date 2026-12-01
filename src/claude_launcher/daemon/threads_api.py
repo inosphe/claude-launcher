@@ -1525,7 +1525,10 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         out["nudges_error"] = bool(nerr)
         if not nerr:
             out["nudges"] = nudges or {}
-        return web.json_response(out)
+        # 1.5 MB on the live daemon, encoded on a cache miss: off the loop, in
+        # the bytes ``web.json_response`` wrote (claunch-ay0vd).
+        from .api import json_response_offloop
+        return await json_response_offloop(out, dumps=json.dumps, compress=False)
 
     async def h_history(request):
         q = request.query

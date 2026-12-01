@@ -55,6 +55,13 @@ function harness({ panel = "", route = "", endedBox = false, legacy = false } = 
   return { poll: run(env), urls };
 }
 
+/* The calls the page sends since claunch-dszc0: every read is paged
+   (?limit=), and the full read asks for the lifecycle rows the daemon now
+   leaves out by default. What this harness checks is unchanged -- when the
+   page asks once more, and that it does not fall back light. */
+const LIGHT = "api/observer?limit=1000";
+const FULL = LIGHT + "&ended=1&include=killed,archived";
+
 let failures = 0;
 function check(what, got, want) {
   if (JSON.stringify(got) !== JSON.stringify(want)) {
@@ -66,28 +73,28 @@ function check(what, got, want) {
 (async () => {
   let h = harness();
   await h.poll(); await h.poll();
-  check("nothing exited in view: light reads", h.urls, ["api/observer", "api/observer"]);
+  check("nothing exited in view: light reads", h.urls, [LIGHT, LIGHT]);
 
   h = harness({ panel: "old" });
   await h.poll(); await h.poll(); await h.poll();
   check("panel on an exited session: one retry, then full from the start",
-        h.urls, ["api/observer", "api/observer?ended=1", "api/observer?ended=1", "api/observer?ended=1"]);
+        h.urls, [LIGHT, FULL, FULL, FULL]);
 
   h = harness({ route: "old" });
   await h.poll(); await h.poll();
-  check("direct link to an exited session", h.urls, ["api/observer", "api/observer?ended=1", "api/observer?ended=1"]);
+  check("direct link to an exited session", h.urls, [LIGHT, FULL, FULL]);
 
   h = harness({ panel: "s1" });
   await h.poll(); await h.poll();
-  check("panel on a running session stays light", h.urls, ["api/observer", "api/observer"]);
+  check("panel on a running session stays light", h.urls, [LIGHT, LIGHT]);
 
   h = harness({ endedBox: true });
   await h.poll(); await h.poll();
-  check("「종료된 세션 포함」 on", h.urls, ["api/observer?ended=1", "api/observer?ended=1"]);
+  check("「종료된 세션 포함」 on", h.urls, [FULL, FULL]);
 
   h = harness({ panel: "old", legacy: true });
   await h.poll();
-  check("old daemon without the switch is not asked twice", h.urls, ["api/observer"]);
+  check("old daemon without the switch is not asked twice", h.urls, [LIGHT]);
 
   if (failures) { console.error(`observerended_check: ${failures} failure(s)`); process.exit(1); }
   console.log("observerended_check: ok");

@@ -387,7 +387,11 @@ def install(app: web.Application) -> ChatManager:
         return body if isinstance(body, dict) else {}
 
     async def rooms(request):
-        return web.json_response(chat.rooms())
+        # 317 KB on the live daemon and the innermost frame of a stall sample
+        # (claunch-ay0vd): the encode goes to a worker, the bytes stay what
+        # ``web.json_response`` wrote (imported here -- api imports this).
+        from .api import json_response_offloop
+        return await json_response_offloop(chat.rooms(), dumps=json.dumps, compress=False)
 
     async def messages(request):
         q = request.query
