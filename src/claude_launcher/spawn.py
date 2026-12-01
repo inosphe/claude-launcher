@@ -53,21 +53,14 @@ not as a security boundary against a hostile session.
 
 ``max_children`` is a **soft** cap for exactly that reason: it exists to
 interrupt a fan-out loop, not to forbid a fifth child anyone actually wanted.
-So it does not refuse — it *warns*. A request that says nothing about the cap
-crosses it and comes back carrying :func:`over_limit_warning`, and a parent
-standing at 5/4 afterwards is fine. The strict reading is still available, but
-it has to be asked for: ``over_limit: false`` (the CLI's ``--within-limit``,
-the wizard's *Over limit* row answered *no*) is refused at the cap, which is
-what a fleet that wants the fan-out loop stopped dead sets.
-
-That default is the way round it is because of who pays for each mistake. A
-cap that refuses costs a real turn every time it is wrong — the agent that
-wanted a fifth child has to read the refusal, decide, and ask again — while a
-cap that warns costs one extra session when it is wrong, which is cheap and
-visible in ``children``. ``max_depth`` stays hard on the same reasoning read
-the other way: runaway recursion is the mistake the limits are for, depth is
-the axis it runs away on, and there the cheap-when-wrong direction is the
-refusal.
+So by default it neither refuses nor warns: a request that says nothing about
+the cap is allowed through silently, and a parent standing at 5/4 afterwards is
+fine. The strict reading is still available, but it has to be asked for:
+``over_limit: false`` (the CLI's ``--within-limit``) is refused at the cap,
+which is what a fleet that wants the fan-out loop stopped dead sets.
+``max_depth`` stays hard: runaway recursion is the mistake the limits are for,
+depth is the axis it runs away on, and there the cheap-when-wrong direction is
+the refusal.
 """
 
 from __future__ import annotations
@@ -191,39 +184,6 @@ class SpawnDenied(Exception):
     """
 
 
-def over_limit_warning(max_children: int, children: int) -> str:
-    """The one sentence a crossed child cap says, wherever it is reported.
-
-    Written once because it travels: :func:`check` hands it to the daemon,
-    which puts it in the spawn response, which the CLI prints and an agent's
-    ``spawn`` tool reads back. A warning phrased three different ways would
-    read as three different conditions.
-    """
-    return (
-        f"child limit crossed: {children} direct child(ren) were already "
-        f"RUNNING and the cap is {max_children} (spawn.max_children) — the "
-        "child was created anyway, because the cap is soft. Ended children "
-        "are not in that count and do not hold a slot, so a roster listing "
-        "exited ones will show more than this number. End one you no longer "
-        "need with 'kill' to free its slot; send 'over_limit: false' "
-        "('--within-limit') to be refused at the cap instead"
-    )
-
-
-def over_limit_notice(max_children: int, children: int) -> str:
-    """The same fact stated *before* the spawn, for a form that is offering it.
-
-    :func:`over_limit_warning` is past tense — it reports a crossing that has
-    happened. A picker showing the cap has not crossed anything yet, so it
-    gets its own wording rather than a warning about a child that does not
-    exist.
-    """
-    return (
-        f"child limit reached ({children} running/{max_children}) — spawning "
-        "anyway is allowed and the daemon counts it against you"
-    )
-
-
 @dataclass(frozen=True)
 class SpawnPolicy:
     enabled: bool = True
@@ -336,18 +296,12 @@ def check(
     :class:`SessionDef` the child should be built from — inherited values,
     with any *permitted* override applied.
 
-    That running count leaves here inside a warning, where it is read next to
-    rosters that DO list exited sessions — and a reader who folds the two
-    together concludes the cap is counting the dead and goes hunting a bug in
-    a filter that is correct. Which is why :func:`over_limit_warning` says
-    "running" out loud rather than printing a bare ``N/M``.
-
     ``warnings`` is a list this appends to: a request that is *allowed* but
     worth saying something about leaves its sentence there. An out-parameter
-    rather than a second return value because the only such case today is the
-    soft child cap, and a caller that does not care about it — every test that
-    only asks "was this permitted" — should not have to unpack a tuple to find
-    out. Passing nothing discards the warnings; it never changes the verdict.
+    rather than a second return value because a caller that does not care --
+    every test that only asks "was this permitted" -- should not have to
+    unpack a tuple to find out. Passing nothing discards the warnings; it
+    never changes the verdict.
 
     ``exempt_depth`` lifts the two *count* limits -- ``max_depth`` and
     ``max_children`` -- for this one request. It is a keyword the daemon's own
@@ -386,30 +340,18 @@ def check(
             "existing session instead of nesting further"
         )
     if children >= policy.max_children and not exempt_depth:
-        # A SOFT cap: it interrupts a fan-out loop, it does not forbid a child
-        # somebody wanted on purpose. So the default is to cross it and SAY
-        # so; only a request that asked for the strict reading outright is
-        # refused.
-        #
-        # Three-valued on purpose, and a plain truthiness test would collapse
-        # it: "did not say" and "said no" are the same falsy value and mean
-        # opposite things here. A JSON ``null`` counts as not saying — it is
-        # what a client sends for a field nobody filled in, and reading it as
-        # a no would refuse a spawn on the strength of an empty form.
-        answer = request.get("over_limit")
-        if answer is None or answer:
-            if warnings is not None:
-                warnings.append(
-                    over_limit_warning(policy.max_children, children)
-                )
-        else:
+        # A SOFT cap: crossing it is allowed and silent. Only a request that
+        # asked for the strict reading outright (``over_limit: false``) is
+        # refused. A JSON ``null`` counts as not saying -- it is what a client
+        # sends for a field nobody filled in.
+        if request.get("over_limit") is False:
             raise SpawnDenied(
                 f"this session already has {children} direct child(ren) "
                 f"running, the limit is {policy.max_children} "
                 "(spawn.max_children) and this request asked to be held to it "
                 "('over_limit: false') — reuse one of them, or end one first "
-                "('kill'), which frees its slot; drop that field and the cap "
-                "warns instead of refusing"
+                "('kill'), which frees its slot; drop that field to spawn "
+                "past the cap"
             )
 
     child = {
@@ -1154,19 +1096,9 @@ def capabilities(
         blocked.append("spawning is disabled (spawn.enabled)")
     if depth >= policy.max_depth:
         blocked.append(f"depth limit reached ({depth}/{policy.max_depth})")
-    # Soft, and reported apart: the child cap does not refuse, it warns, so a
-    # client that reads only ``blocked_by`` must not find it there and put up
-    # a dead end over a spawn the daemon would have allowed. It stays in
-    # ``soft_blocked_by`` because a form with a person in front of it should
-    # still SAY the cap is reached -- offering the crossing, pre-answered
-    # yes, rather than hiding that anything is unusual.
-    soft = []
-    if not remaining:
-        soft.append(over_limit_notice(policy.max_children, children))
     report = {
         "can_spawn": not blocked,
         "blocked_by": blocked,
-        "soft_blocked_by": soft,
         "depth": depth,
         "max_depth": policy.max_depth,
         # ``children_used``, not ``children``: this report is merged into a

@@ -1208,8 +1208,8 @@ def precheck_message(result: dict, name: str = "") -> str:
     travels (the create response's ``warnings``/``errors``, the form's notice,
     the agent's tool result).
 
-    Written once for the reason :func:`claude_launcher.spawn.over_limit_warning`
-    is: a fact phrased three ways reads as three different conditions.
+    Written once so that a fact phrased three ways does not read as three
+    different conditions.
     """
     level = result.get("level")
     who = f"session {name!r}" if name else "this session"
