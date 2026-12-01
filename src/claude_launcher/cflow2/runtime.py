@@ -7990,14 +7990,19 @@ def _input_env(r: Run) -> Dict[str, str]:
 def _value_env(r: Run, iid: Optional[str]) -> Dict[str, str]:
     """``CFLOW2_*``, ``CFLOW_IN_*`` (the start inputs, overlaid by the params)
     and ``CFLOW_DATA_*`` (top-level data, scalars as text, the rest as JSON)
-    for a probe."""
+    for a probe.
+
+    ``CLAUNCH_SCRATCH`` is always present, empty when the driver has no
+    scratch directory: the probe starts from the process environment (a copy
+    of the daemon's, by way of ``engine_env``), and leaving the key out let a
+    daemon that was itself started inside a session hand that session's
+    scratch to every probe. The same reason ``SESSION_ENV`` is written
+    unconditionally (claunch-6i9b3.1)."""
     session = _probe_session(r)
     env = {"CFLOW2_RUN": str(r.state.get("run_id") or ""),
            "CFLOW2_SCOPE": str(r.state.get("scope") or ""),
-           store_mod.SESSION_ENV: session}
-    scratch = _session_scratch(session)
-    if scratch:
-        env[SCRATCH_ENV] = scratch
+           store_mod.SESSION_ENV: session,
+           SCRATCH_ENV: _session_scratch(session)}
     rnd = _trigger_round(r)
     if rnd is not None:
         # The round the run is in, for a probe that compares it with a
@@ -8031,8 +8036,10 @@ def _session_scratch(session: str) -> str:
     Only this one variable is added. A probe given the session's whole
     environment would start depending on values no gate promises, and the
     next session without them would fail somewhere else. A session whose
-    directory is not on disk gets nothing rather than a path that would not
-    write -- the gate's probe still cannot tell, and now says why.
+    directory is not on disk gets the empty string rather than a path that
+    would not write -- the gate's probe still cannot tell, and now says why,
+    and the empty value also overwrites any ``CLAUNCH_SCRATCH`` the daemon's
+    own process carries (:func:`_value_env`).
     """
     if not session:
         return ""
