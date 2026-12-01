@@ -4327,22 +4327,39 @@ nodes:
   tests-cannot-tell:
     title: 표적 시험 판정 불가 기록
     prompt: |
-      표적 실행이 사라졌다(lost): tests-wait의 프로브가 done 파일 없이 pid가 죽은
-      것을 세 번 보고 `undecidable`로 끝났다. 이것은 통과가 아니다 — 결과를 모르는
-      채 회차를 통과로 접지 않는다(claunch-fnu6g.8).
+      tests-wait의 프로브가 `undecidable`로 끝났다 — 세 번 다시 물어도 프로브가
+      답을 내지 못했다. **원인을 단정하지 않는다**: 실행이 이미 끝났는데 그 사실이
+      드러나지 않았을 수도 있고(그 경우는 보통 3(lost)으로 나온다), 아닐 수도
+      있다. 게이트의 exit 2는 하나의
+      상태가 아니라 「판정하지 못했다」는 값이고, 그 이유는 게이트가 stderr에
+      적는다(claunch-teq8u): `--done` 경로가 빈 값으로 도착했다(프로브가 세션의
+      `$CLAUNCH_SCRATCH`를 받지 못했다 — claunch-6i9b3), pid를 몰라 살아 있는지
+      알 수 없다, 또는 OS가 답하지 않는다. pid가 죽었는데 done 파일도 없으면
+      그것은 2가 아니라 3(lost)으로 나온다.
+
+      이 작업이 하는 것은 「모른다」의 기록이다. 통과로 접지도, 실패로 접지도
+      않는다(claunch-fnu6g.8).
 
       1. 상태를 읽는다: `claunch gate targeted-done --done
          "$CLAUNCH_SCRATCH/targeted-launch.exit" --pid "$(cat
-         "$CLAUNCH_SCRATCH/targeted-launch.pid" 2>/dev/null)"`의 출력, 로그
-         (`$CLAUNCH_SCRATCH/targeted-launch.log`)의 마지막 줄, 그리고 두 파일의
-         유무. 실행이 그 사이 끝났으면(done 파일이 생겼다) 그 사실을 적는다 —
+         "$CLAUNCH_SCRATCH/targeted-launch.pid" 2>/dev/null)"`의 출력과 **stderr**
+         (게이트는 판정하지 못한 이유를 stderr에 한 줄로 적는다), 로그
+         (`$CLAUNCH_SCRATCH/targeted-launch.log`)의 마지막 줄, 세 파일
+         (`targeted-launch.exit`·`.pid`·`.log`)의 유무와 `$CLAUNCH_SCRATCH` 값
+         자체. 실행이 그 사이 끝났으면(done 파일이 생겼다) 그 사실을 적는다 —
          그래도 이 작업은 수치를 판정하지 않는다. 걷는 것은 targeted-test다.
       2. 이슈에 마커를 남긴다: `claunch beads comments add ${data.claim.issue}
-         "TESTS CANNOT TELL @ <HEAD 해시>: <사유 한 줄 — done 파일 없음/pid 소실/
-         로그 마지막 줄> — files: <바뀐 파일 목록>"`.
-         이 마커는 「통과」가 아니라 「모른다」의 기록이다.
+         "TESTS CANNOT TELL @ <HEAD 해시>: <사유 한 줄 — 게이트가 적은 이유
+         (빈 --done 경로/pid 미상/OS 무응답) 또는 done 파일 없음·pid 소실> —
+         files: <바뀐 파일 목록>"`.
+         이 마커는 「통과」가 아니라 「모른다」의 기록이다. 이유를 모르면
+         「원인 미상」으로 적는다 — 게이트가 적지 않은 원인을 지어내지 않는다.
       3. 보고의 수치 칸은 비우지 않고 `tests: cannot tell (TESTS CANNOT TELL @
          <해시>)`로 적는다. 0/0이나 green으로 읽히는 값을 쓰지 않는다.
+      4. 이유가 **빈 `--done` 경로**(게이트의 stderr에 `no --done path`)면 그
+         사실을 사유에 그대로 옮긴다 — 그것은 표적 실행의 상태가 아니라 프로브가
+         세션 환경을 받지 못한 사고이고, 실행은 계속 돌고 있을 수 있다. 이
+         회차에서 같은 실행을 다시 띄우지는 않는다(사람이 정한다).
       다시 돌릴지는 사람이 정한다 — 이 회차에서 같은 실행을 또 띄우지 않는다.
     done_when: |
       이슈에 `TESTS CANNOT TELL @ <해시>:` 코멘트가 있고, 보고에 사유·상태 출력·
