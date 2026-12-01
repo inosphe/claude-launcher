@@ -652,6 +652,20 @@ def test_run_cmd_literals_and_definitions_without_run_have_no_findings():
     assert check.check(no_run) == []
 
 
+def test_every_packaged_v2_definition_passes_the_check():
+    # claunch-mtm52 completion criterion 3 as a regression: a new check rule
+    # that errors on a shipped definition must fail the suite, not only a
+    # hand-run sweep.
+    from claude_launcher.cflow2 import layers
+
+    failures = {}
+    for path in sorted(layers.live_package_dir().glob("*.yaml")):
+        errors = [f for f in check.check(layers.load_file(path)) if f.level == "error"]
+        if errors:
+            failures[path.name] = [(f.code, f.node) for f in errors]
+    assert failures == {}
+
+
 def test_prompt_col_reference_must_exist():
     chart = CC("a: {prompt: '${col.ghost}'}\n")
     assert [f.code for f in check.errors(chart)] == ["unknown-collection"]
