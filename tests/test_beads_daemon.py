@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 import threading
 import time
@@ -64,6 +65,13 @@ class FakeBr:
         self.comments: dict = {}
         #: edges by the DEPENDING issue, which is where ``br`` stores them
         self.deps: dict = {}
+        #: Whether ``list`` answers each row with its own ``dependencies``
+        #: (``bd`` 1.3.4 does, in the stored shape ``dep list`` uses; ``br``
+        #: listed counts alone). Which listing a test models is exactly what
+        #: :meth:`Board.edges` picks its path on, so tests set this instead
+        #: of letting one shape stand in for both. Off by default: most of
+        #: the edge tests here pin the fan-out path.
+        self.row_edges: bool = False
         self.calls: list = []
         #: Every ``bd init`` this fake was asked for: which database, under
         #: which issue prefix, and the Dolt directory it made.
@@ -79,6 +87,11 @@ class FakeBr:
         self.deps.setdefault(child, []).append(
             {"issue_id": child, "depends_on_id": parent, "type": kind})
         self.issues[child]["dependency_count"] = len(self.deps[child])
+        if self.row_edges:
+            # bd's listing carries the edge in ``dep list``'s stored shape,
+            # on the depending side -- the same rows the fan-out reads.
+            self.issues[child]["dependencies"] = [
+                dict(e) for e in self.deps[child]]
         self.issues[parent]["dependent_count"] = (
             self.issues[parent].get("dependent_count", 0) + 1)
 
@@ -1273,6 +1286,65 @@ def test_session_view_and_fleet_view_draw_the_same_match(repo):
     asyncio.run(run())
 
 
+def test_the_fleet_listing_leaves_the_prose_to_the_detail_route(repo):
+    """The board cards and rows draw id, title, status, priority, labels,
+    assignee and the sessions -- never the description or the close reason.
+    On this fleet's board those fields were 3.4 MB of a 10.2 MB answer,
+    serialized on every poll for a page that never rendered them
+    (claunch-1a0ok). The detail pane and the rail's hover card read other
+    answers, so the listing drops them and the cache keeps them whole."""
+    br = FakeBr()
+    long_text = "x" * (beads_mod.PREVIEW_CHARS + 200)
+    br.add(id="a", title="mine", description=long_text, assignee="s1")
+    br.add(id="b", title="done", close_reason="landed as 1234", status="closed")
+    board = _board(br, repo)
+
+    async def run():
+        view = await board.fleet_view([], extra_roots=[str(repo)])
+        rows = {i["id"]: i for i in view["boards"][0]["issues"]}
+        for row in rows.values():
+            assert "description" not in row
+            assert "description_full" not in row
+            assert "close_reason" not in row
+        # What the cards do draw survives the projection.
+        assert rows["a"]["title"] == "mine" and rows["a"]["assignee"] == "s1"
+        # The cached listing the daemon's own lifecycle reads keeps the text.
+        cached = {r["id"]: r for r in await board.issues(repo)}
+        assert cached["a"]["description"] == long_text
+
+    asyncio.run(run())
+
+
+def test_the_detail_route_carries_the_description_the_listing_drops(
+        home, tmp_path, repo):
+    """The fleet listing no longer carries the prose, so the detail pane has
+    to be the one route that does -- a listing that dropped it and a detail
+    route that dropped it too would empty the Description section."""
+    br = FakeBr()
+    br.add(id="a", title="mine", description="the whole story",
+           close_reason="landed as 1234", status="closed")
+    board = _board(br, repo)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200,
+                             restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm, board)
+        try:
+            resp = await client.get("/api/beads", headers=BEARER)
+            fleet = await resp.json()
+            row = fleet["boards"][0]["issues"][0]
+            assert "description" not in row and "close_reason" not in row
+            resp = await client.get(f"/api/beads/a?cwd={repo}", headers=BEARER)
+            detail = await resp.json()
+            assert detail["issue"]["description"] == "the whole story"
+            assert detail["issue"]["close_reason"] == "landed as 1234"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_the_fleet_view_matches_through_its_index(repo, monkeypatch):
     """The per-session :func:`match` scan is gone from the fleet view.
 
@@ -1607,6 +1679,88 @@ def test_edges_are_read_only_where_the_listing_says_there_are_any(repo):
         # `epic` has a dependent, not a dependency -- asking it too would see
         # the one edge twice.
         assert "epic" not in asked and "lone" not in asked
+
+    asyncio.run(run())
+
+
+def test_the_listing_rows_answer_the_edges_without_asking_the_board(repo):
+    """A bd listing carries each row's own edges (claunch-pnu1o), so a poll
+    that already paid for the listing pays nothing for the graph: no ``dep
+    list`` fork, no bulk request. The three paths are ordered rows -> bulk ->
+    fan-out, and this pins the first one answering alone."""
+    br = FakeBr()
+    br.row_edges = True
+    br.add(id="epic")
+    br.add(id="kid")
+    br.add(id="lone")
+    br.link("kid", "epic")
+    board = _board(br, repo)
+    bulk_asked: list = []
+
+    def bulk(root, name):
+        bulk_asked.append(name)
+        return None
+
+    board._local_bulk_read = bulk
+
+    async def run():
+        rows = await board.issues(repo)
+        edges = await board.edges(repo, rows)
+        # Direction and shape survive the listing: child first, same as the
+        # fan-out answers.
+        assert edges == [{"from": "kid", "to": "epic", "type": "parent-child"}]
+        assert [c for c in br.calls if "dep" in c] == []
+        assert bulk_asked == []
+
+    asyncio.run(run())
+
+
+def test_the_edges_the_listing_carries_keep_their_type(repo):
+    """The row's ``dependencies`` is asked for its stored edge, not just its
+    ends: a child with a ``parent-child`` and a ``blocks`` edge keeps both
+    kinds, and neither is folded into the other."""
+    br = FakeBr()
+    br.row_edges = True
+    br.add(id="epic")
+    br.add(id="other")
+    br.add(id="kid")
+    br.link("kid", "epic")                    # parent-child
+    br.link("kid", "other", kind="blocks")
+    board = _board(br, repo)
+
+    async def run():
+        rows = await board.issues(repo)
+        edges = await board.edges(repo, rows)
+        assert sorted((e["to"], e["type"]) for e in edges) == [
+            ("epic", "parent-child"), ("other", "blocks")]
+        assert [c for c in br.calls if "dep" in c] == []
+
+    asyncio.run(run())
+
+
+def test_a_cut_listing_hands_the_read_back_to_the_board(repo, caplog):
+    """A row whose ``dependencies`` list is shorter than its own
+    ``dependency_count`` is what a windowed or truncated listing looks like.
+    Such rows are not trusted: the read falls back to the older paths, and
+    the fallback is logged so a board that keeps cutting its listing is
+    visible instead of quietly drawing a partial graph."""
+    br = FakeBr()
+    br.row_edges = True
+    br.add(id="epic")
+    br.add(id="kid")
+    br.link("kid", "epic")
+    br.issues["kid"]["dependencies"] = []     # the listing cut the edge out
+    br.issues["kid"]["dependency_count"] = 3  # while the count says there are some
+    board = _board(br, repo)
+
+    async def run():
+        rows = await board.issues(repo)
+        with caplog.at_level(logging.INFO, logger=beads_mod.log.name):
+            edges = await board.edges(repo, rows)
+        assert edges == [{"from": "kid", "to": "epic", "type": "parent-child"}]
+        assert [c[c.index("list") + 1] for c in br.calls if "dep" in c] == ["kid"]
+        assert any("asking the board for them" in r.getMessage()
+                   for r in caplog.records), [r.getMessage() for r in caplog.records]
 
     asyncio.run(run())
 

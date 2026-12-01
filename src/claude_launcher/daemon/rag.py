@@ -529,6 +529,28 @@ def issue_doc(issue: dict) -> Doc:
     )
 
 
+def _session_doc_key(info: dict, briefing: Optional[dict]) -> tuple:
+    """Everything ``session_doc`` reads, as one hashable tuple.
+
+    The document build is the expensive half of a sessions pass -- two regex
+    walks over every session's text (``chunk_text`` splits the task by
+    paragraph, ``_excerpt`` flattens it) on the event loop, ~1.05 s a pass on
+    this fleet (claunch-5pn8w). Most sessions do not change between passes,
+    so :meth:`RagService._docs` rebuilds only the ones whose key moved. The
+    key must name every field ``session_doc`` reads -- a field left out means
+    a change to it answers the old document.
+    """
+    brief = briefing if isinstance(briefing, dict) else {}
+    return (
+        info.get("name"), info.get("task"), info.get("identity"),
+        info.get("note"), info.get("role"), info.get("issue"),
+        info.get("cwd"), info.get("status"),
+        tuple(info.get("past_one_lines") or ()),
+        brief.get("one-line-job-description"), brief.get("goal"),
+        brief.get("now"), brief.get("progress"), brief.get("state"),
+    )
+
+
 def session_doc(info: dict, briefing: Optional[dict] = None) -> Doc:
     """A session as a document: what it was asked to do, who it is, what the
     reader called it, what the briefing says it is doing. ``info`` is the
@@ -1529,6 +1551,11 @@ class RagService:
         self._root_dir = root_dir
         self._briefing_for = briefing_for or _cached_briefing
         self.all_docs = None
+        #: Session name -> (the key :func:`_session_doc_key` built last time,
+        #: the document it produced). ``_docs`` rebuilds a session's document
+        #: only when the key moved (claunch-5pn8w); entries for sessions that
+        #: left the registry are dropped by the pass that stops seeing them.
+        self._session_docs: Dict[str, Tuple[tuple, Doc]] = {}
         self._indexes: Dict[str, VectorIndex] = {}
         #: Corpus key -> the task opening that key's index in a worker thread,
         #: while it runs (see ``_index``).
@@ -1827,9 +1854,24 @@ class RagService:
             history = await asyncio.to_thread(
                 briefing.past_one_lines, [info["name"] for info in infos])
             docs = []
+            seen: set = set()
             for info in infos:
                 info["past_one_lines"] = history.get(info["name"]) or []
-                docs.append(session_doc(info, self._briefing_for(info["name"])))
+                brief = self._briefing_for(info["name"])
+                # Rebuild only what moved: the document build (two regex
+                # walks and a paragraph split per session) is what made a
+                # pass cost ~1 s of loop time (claunch-5pn8w).
+                key = _session_doc_key(info, brief)
+                seen.add(info["name"])
+                hit = self._session_docs.get(info["name"])
+                if hit is not None and hit[0] == key:
+                    docs.append(hit[1])
+                    continue
+                doc = session_doc(info, brief)
+                self._session_docs[info["name"]] = (key, doc)
+                docs.append(doc)
+            for name in [n for n in self._session_docs if n not in seen]:
+                del self._session_docs[name]
             return docs
         raise ValueError(f"unknown corpus {kind!r}")
 

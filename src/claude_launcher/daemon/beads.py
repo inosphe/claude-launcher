@@ -778,6 +778,83 @@ def _parse_first_json(text: str):
             return _NO_JSON
 
 
+#: Fields the fleet listing does not carry (claunch-1a0ok). A board card and
+#: a board row draw the id, title, status, priority, labels, assignee and the
+#: sessions; nothing in them renders the prose. The two surfaces that do draw
+#: it read another answer: the detail pane takes ``/api/beads/<id>`` and the
+#: rail's hover card takes ``/api/beads/queues``. On this fleet's board those
+#: three fields were 3.4 MB of a 10.2 MB ``/api/beads`` answer, serialized on
+#: every poll for a page that never looked at them.
+_FLEET_DROPS = ("description", "description_full", "close_reason")
+
+
+# How the board's edges are read, in the order :meth:`Board.edges` tries
+# them (claunch-pnu1o):
+#
+# 1. **the listing's own rows** -- ``bd list --json`` puts each issue's
+#    edges on the row, so a poll that already paid for the listing pays
+#    nothing more. No process, no request.
+# 2. **the bulk read** -- one request per :data:`DEPS_BATCH` ids through
+#    the board's local backend (``bd serve``), 100 ids at a time.
+# 3. **the per-issue fan-out** -- one ``dep list`` per issue, bounded by
+#    :data:`DEPS_CONCURRENCY`. This is the path that measured ~20 concurrent
+#    children of the daemon per poll and starved the board's gate.
+#
+# Each step is used only when the one before it cannot answer completely.
+
+
+def _edges_from_rows(rows: Sequence[dict]) -> Optional[List[dict]]:
+    """The edges the listing already carries, or ``None`` when it cannot.
+
+    ``bd list --json`` answers each row with its own edges in ``dep list``'s
+    stored shape (``issue_id``/``depends_on_id``/``type``) -- measured on this
+    fleet's board: 2,589 edges over 2,220 of 5,566 rows, and every row whose
+    ``dependency_count`` is non-zero carries its list. The direction matches
+    :meth:`Board.edges`: the edge is stored on the depending side, so
+    ``from`` is the child.
+
+    ``None`` means "ask the older paths", and is returned for the two shapes
+    a listing cannot be trusted in:
+
+    * **no row carries ``dependencies`` at all.** A board with no edges and a
+      backend that does not report them look identical from here, and the
+      bulk read can tell them apart for one request.
+    * **a row's list is shorter than its ``dependency_count``** -- what a cut
+      or windowed listing looks like. Equality is not the test: ``bd``'s
+      ``dependency_count`` counts ``blocks`` alone (claunch-nw6b1), so a row
+      with one ``parent-child`` edge reports 0 and a non-empty list.
+    """
+    seen = False
+    for row in rows:
+        deps = row.get("dependencies")
+        if deps is None:
+            continue
+        seen = True
+        if len(deps) < (row.get("dependency_count") or 0):
+            log.info(
+                "beads: the listing carries %d of %s's %d edges; asking the "
+                "board for them instead", len(deps), row.get("id"),
+                row.get("dependency_count"),
+            )
+            return None
+    if not seen:
+        return None
+    out: List[dict] = []
+    for row in rows:
+        for dep in row.get("dependencies") or []:
+            if not isinstance(dep, dict):
+                continue
+            src, dst = dep.get("issue_id"), dep.get("depends_on_id")
+            if not src or not dst:
+                continue
+            out.append({
+                "from": src,
+                "to": dst,
+                "type": dep.get("type") or dep.get("dependency_type") or "",
+            })
+    return out
+
+
 def _page_rows_with_sessions(rows: Sequence[dict], specs: Sequence[tuple],
                             index: MatchIndex) -> List[dict]:
     """One board's rows, projected for the page and tagged with their sessions.
@@ -786,12 +863,18 @@ def _page_rows_with_sessions(rows: Sequence[dict], specs: Sequence[tuple],
     a listing of thousands of rows and :func:`_owned_of` walks the match index
     per session, and both used to hold the event loop while the fleet page
     waited (claunch-igq4t). Pure -- ``specs`` and ``rows`` are plain values.
+
+    The prose is left out (:data:`_FLEET_DROPS`): the listing handed in is the
+    cached one the daemon's own lifecycle reads, so the rows are copied rather
+    than trimmed, and a consumer that needs the text asks the detail route.
     """
     owners = _owned_of(specs, index)
-    return [
-        {**preview_row(raw), "sessions": owners.get(raw.get("id"), [])}
-        for raw in rows
-    ]
+    out: List[dict] = []
+    for raw in rows:
+        row = {k: v for k, v in raw.items() if k not in _FLEET_DROPS}
+        row["sessions"] = owners.get(raw.get("id"), [])
+        out.append(row)
+    return out
 
 
 def _owned_of(specs: Sequence[tuple], index: MatchIndex) -> Dict[str, List[dict]]:
@@ -4324,6 +4407,11 @@ class Board:
         board: a hierarchy is a nicety over a listing that is already useful,
         and a page that showed nothing because one edge read broke would be
         trading the whole board for the ornament.
+
+        Three paths answer, in the order the comment above
+        :func:`_edges_from_rows` lists them: the listing rows the caller
+        already holds, the board's bulk read, then the per-issue fan-out.
+        Each is used only when the one before it cannot answer completely.
         """
         key = str(root) if cache_key is None else cache_key
         now = self._clock()
@@ -4331,6 +4419,10 @@ class Board:
         hit = cache.get(key)
         if hit and now - hit[0] < DEPS_TTL:
             return hit[1]
+        from_rows = _edges_from_rows(rows)
+        if from_rows is not None:
+            cache[key] = (now, from_rows)
+            return from_rows
         bulk = self._local_bulk_read(root, "dependencies")
         if bulk is not None:
             out, complete = await self._bulk_edges(key, root, rows, bulk)
