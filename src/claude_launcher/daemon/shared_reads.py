@@ -145,6 +145,25 @@ DISK_CLOCK_SKEW = 60.0
 #: Methods that do not change anything, and so never invalidate.
 READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
+#: How this reading was made, on the response (claunch-11lz6). A reader that
+#: waited 2.7 s for ``GET /api/sessions`` with no query -- the key the builder
+#: does not warm -- could not tell that wait from the network; the header says
+#: which path the answer took:
+#:
+#: * ``served``  -- a finished answer was reused (the builder's latest, or the
+#:   store's, within the name's ceiling). ``hits`` counts this.
+#: * ``computed`` -- this request built the answer on the request path.
+#:   ``computes`` counts this.
+#: * ``joined``  -- a build another request started arrived first and this one
+#:   waited for it. The build is that request's ``computed``, so counting it
+#:   here too would make the header disagree with ``computes``; ``joins``
+#:   counts this.
+#:
+#: The value describes *this* reading, so it is set when the response is
+#: handed over and never stored with the bytes: a stored ``computed`` would
+#: be replayed as the provenance of every later reuse of the same body.
+PROVENANCE_HEADER = "X-Claunch-Shared-Read"
+
 #: Reads whose answer carries a collection ``ETag``: the hash of the answer's
 #: own bytes, computed when the answer is built and kept with it (claunch-4kysk,
 #: docs on the issue). The hash is the version a poller sends back as
@@ -690,7 +709,7 @@ class SharedReads:
         if served is not None:
             with self._lock:
                 counters.hits += 1
-            return _rebuild(served)
+            return _with_provenance(_rebuild(served), "served")
         generation = self._generation_of(name)
         # The per-name ceiling means two different things, and which one
         # applies is decided by whether the builder has a state for the name.
@@ -716,7 +735,7 @@ class SharedReads:
                 and self.clock() - stored.done_at <= age):
             with self._lock:
                 counters.hits += 1
-            return _rebuild(stored)
+            return _with_provenance(_rebuild(stored), "served")
         if warmed:
             # A key the builder keeps warm was not served: no builder yet,
             # the thread ended, or it has published nothing for HARD_STALE.
@@ -728,6 +747,10 @@ class SharedReads:
         if flight is not None and flight[0] == generation:
             with self._lock:
                 counters.joins += 1
+            # Not this request's build: the one it waited for was counted as
+            # that reader's ``computed``. The header says so (``joined``), so
+            # it never reads as more builds than ``computes`` counted.
+            provenance = "joined"
         else:
             with self._lock:
                 counters.computes += 1
@@ -740,8 +763,9 @@ class SharedReads:
             task.add_done_callback(lambda t: t.cancelled() or t.exception())
             flight = (generation, task)
             self._flight[key] = flight
+            provenance = "computed"
         stored = await asyncio.shield(flight[1])
-        return _rebuild(stored)
+        return _with_provenance(_rebuild(stored), provenance)
 
     async def _compute(self, name, key, generation, request, handler) -> _Stored:
         try:
@@ -938,6 +962,20 @@ def _rebuild(stored: _Stored) -> web.Response:
     if stored.compress:
         resp.enable_compression()
     resp.update(stored.extra)
+    return resp
+
+
+def _with_provenance(resp: web.Response, provenance: str) -> web.Response:
+    """Say how this reading was made, on the response handed to this reader.
+
+    Set here, after the answer was taken from the store, and never inside
+    :func:`_capture` -- a ``computed`` stored beside the bytes would be
+    replayed as the provenance of every later reuse of that body
+    (claunch-11lz6). A route that cuts a smaller body of its own from this one
+    (``api.h_sessions_list``'s delta, its 304) builds a response of its own and
+    sets no provenance on it: the header describes the body it arrived with.
+    """
+    resp.headers[PROVENANCE_HEADER] = provenance
     return resp
 
 
