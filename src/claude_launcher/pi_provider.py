@@ -22,13 +22,14 @@ ADAPTER = "pi"
 PI_PROVIDER_NAME = "claunch-profile"
 EXTENSION_FILE = "pi_provider.mjs"
 #: The extension that adds claunch's own tools (``full_read``, and the cflow
-#: v2 agent tools ``flow_status``/``flow_select``, claunch-cb3kh) to every Pi
-#: session, whatever provider it runs on.
+#: v2 agent tools ``flow_status``/``flow_select``/``flow_report``,
+#: claunch-cb3kh and claunch-pb1jz) to every Pi session, whatever provider it
+#: runs on.
 TOOLS_EXTENSION_FILE = "pi_tools.mjs"
 ACTIVITY_EXTENSION_FILE = "pi_activity.mjs"
 #: Tools the packaged extension knows; ``harness_options.pi.tools`` switches
 #: them off by name.
-BUILTIN_TOOLS = ("full_read", "flow_status", "flow_select")
+BUILTIN_TOOLS = ("full_read", "flow_status", "flow_select", "flow_report")
 
 ENV_PROVIDER = "CLAUNCH_PI_PROVIDER"
 ENV_BASE_URL = "CLAUNCH_PI_BASE_URL"

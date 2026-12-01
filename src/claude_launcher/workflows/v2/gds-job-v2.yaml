@@ -67,8 +67,8 @@ description: >-
 #   kill-on-end가 세션을 끝낸다.
 # · quiet: 데몬은 이 선택 때문에 세션에 아무것도 타이핑하지 않고, 차트는
 #   passive로 남는다(ir.chart_is_passive). 도구는 pi면 claunch 확장
-#   pi_tools.mjs의 flow_status·flow_select, claude면 claunch mcp
-#   (CLAUNCH_MCP_TOOLS로 그 둘만)다.
+#   pi_tools.mjs의 flow_status·flow_select·flow_report, claude면 claunch mcp
+#   (CLAUNCH_MCP_TOOLS로 flow_status·flow_select 둘만)다.
 default_role: analyst
 inputs:
   idle_seconds:

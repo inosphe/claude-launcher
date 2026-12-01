@@ -1013,10 +1013,11 @@ PR_READY = 0
 PR_BLOCKED = 1
 
 
-#: The cflow2 MCP tools ``agent-call`` serves (claunch-cb3kh): what a gds6 job
-#: session needs to read its run and take its own give-up door. A pi session
-#: has no MCP; pi_tools.mjs registers these names and runs this command.
-AGENT_CALL_TOOLS = ("flow_status", "flow_select")
+#: The cflow2 MCP tools ``agent-call`` serves (claunch-cb3kh, claunch-pb1jz):
+#: what a gds6 job session needs to read its run and take its own give-up
+#: door, and what any pi session driving a run needs to report its tasks. A pi
+#: session has no MCP; pi_tools.mjs registers these names and runs this command.
+AGENT_CALL_TOOLS = ("flow_status", "flow_select", "flow_report")
 
 
 def _cmd_agent_call(args: argparse.Namespace) -> int:
@@ -1341,8 +1342,8 @@ def register(sub) -> None:
     q.set_defaults(func=lambda a: _pre_review.main(args=a))
 
     q = csub.add_parser("agent-call", help="call a cflow2 agent tool (flow_status, "
-                        "flow_select) as this session's agent -- the path a pi session's "
-                        "claunch extension takes; prints the tool's JSON payload")
+                        "flow_select, flow_report) as this session's agent -- the path a "
+                        "pi session's claunch extension takes; prints the tool's JSON payload")
     q.add_argument("tool", help=f"one of: {', '.join(AGENT_CALL_TOOLS)}")
     q.add_argument("args", nargs="?", default="{}", help="the tool's arguments as one JSON object")
     q.set_defaults(func=_cmd_agent_call)
