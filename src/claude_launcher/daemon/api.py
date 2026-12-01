@@ -18121,13 +18121,11 @@ async def h_sessions_clear(request: web.Request) -> web.Response:
     # child that cannot reach its new parent cannot report to it, and reach
     # is computed from the session tree, so the move changes what delivery
     # would do even when the edge was already open and no row is written
-    # (claunch-0mgbu.1). note_lineage covers the meshes the new parent is
-    # not in, where the move still changes what the child is read as.
+    # (claunch-0mgbu.1). ``parent`` is empty for a child promoted to
+    # top-level; the call still notes the move in its meshes.
     opened: List[dict] = []
     for child, parent in moved.items():
-        if parent:
-            opened.extend(await mesh.link_lineage(child, parent))
-        mesh.note_lineage(child)
+        opened.extend(await mesh.link_lineage(child, parent or ""))
     return json_response(
         {"removed": removed, "kept": kept, "logs": logs, "stopped": stopped,
          "told": told, "connected": opened}
