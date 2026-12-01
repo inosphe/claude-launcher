@@ -94,7 +94,8 @@ IDENTITY_ENV = (paths.INSTANCE_ENV, PORT_ENV, APPLIED_ENV, PREV_ENV, BASE_ENV)
 INTERPRETER_ONLY_ENV = ("PYTHON_GIL",)
 
 
-def engine_env(env: Dict[str, str], instance: Optional[str]) -> Dict[str, str]:
+def engine_env(env: Dict[str, str], instance: Optional[str],
+               cwd: Optional[str] = None) -> Dict[str, str]:
     """``env`` for a command the cflow engine runs on a session's behalf.
 
     The daemon's own identity (:data:`IDENTITY_ENV`) is taken out, and the
@@ -117,6 +118,11 @@ def engine_env(env: Dict[str, str], instance: Optional[str]) -> Dict[str, str]:
     -- died with ``Author identity unknown`` (claunch-hq7aw). A configured
     identity is left exactly as it is; this fills an absence, it never
     chooses an author for a session.
+
+    ``cwd`` is the directory the command will run in, when the caller knows
+    it: a repository that keeps its identity only in ``.git/config`` must
+    answer yes there (claunch-hq7aw.1). Omitted, the identity question is
+    answered in this process's directory, as before.
     """
     out = dict(env)
     raw = out.get(PREV_ENV)
@@ -139,7 +145,7 @@ def engine_env(env: Dict[str, str], instance: Optional[str]) -> Dict[str, str]:
         out.pop(var, None)
     if instance:
         out[paths.INSTANCE_ENV] = instance
-    git_identity.ensure_git_identity(out)
+    git_identity.ensure_git_identity(out, cwd=str(cwd or ""))
     return out
 
 

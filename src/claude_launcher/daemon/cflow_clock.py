@@ -2260,7 +2260,7 @@ class RestartClock:
         # bookkeeping or port (``instance_manifest.engine_env``).
         if instance is None:
             instance = daemon_paths.instance()
-        env = instance_manifest.engine_env(dict(os.environ), instance)
+        env = instance_manifest.engine_env(dict(os.environ), instance, cwd)
         env[restart_notice.RESTART_CLOCK_ENV] = "1"
         session = ""
         if scope and scope != cflow_state.DEFAULT_SCOPE:

@@ -3833,7 +3833,7 @@ def _env_text(value: Any) -> str:
         return ""
 
 
-def engine_env() -> Dict[str, str]:
+def engine_env(cwd: Optional[str] = None) -> Dict[str, str]:
     """The environment a cflow2 command runs with: the caller's environment,
     plus a git identity when that environment resolves none.
 
@@ -3850,10 +3850,15 @@ def engine_env() -> Dict[str, str]:
     probes and v1 commands there); ``request_context.environ`` itself is not
     one -- gh, reposync and the worktree helpers read it too, and a daemon
     committer stamped on a session's rebase is exactly the leak this avoids.
+
+    ``cwd`` is the directory the command will run in (the run's). The
+    identity question is asked there, so a repository that keeps
+    ``user.name``/``user.email`` only in its own ``.git/config`` answers
+    yes and its author is not replaced by the engine's (claunch-hq7aw.1).
     """
     env = request_context.environ()
     if request_context.mode() == request_context.DAEMON:
-        git_identity.ensure_git_identity(env)
+        git_identity.ensure_git_identity(env, cwd=str(cwd or ""))
     return env
 
 
@@ -3889,7 +3894,7 @@ def verify_env(r: Run, iid: str, node: Optional[ir.Node] = None,
     it out for the v1 verify and the v2 probe; this is the same rule for
     cflow2's verify, which was the one caller left out (claunch-v3d4i)."""
     node = node or r.node_of(iid)
-    env = engine_env()
+    env = engine_env(str(r.store.cwd))
     # The import stays inside the function, the way this module's other
     # daemon reaches do (:func:`default_probe_runner`): importing it at
     # module scope would make every ``cflow2`` user pay for a daemon module
@@ -12215,7 +12220,7 @@ def _run_effect(r: "Run", iid: str, node: ir.Node, body: Dict[str, Any],
     if not into:
         raise col_mod.CollectionError("run: needs 'into'")
     timeout = float(body.get("timeout") or RUN_TIMEOUT)
-    full_env = engine_env()
+    full_env = engine_env(str(r.store.cwd))
     full_env.update(_value_env(r, iid))
     started = time.monotonic()
     timed_out = False
