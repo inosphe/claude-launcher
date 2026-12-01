@@ -43,7 +43,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from . import paths
 
@@ -207,6 +207,7 @@ class GateRegistry:
                 conn.close()
         if opened or closed:
             log.info("gate registry: %s opened %d, closed %d", session, opened, closed)
+            _fire_change(opened, closed)
         return opened, closed
 
     def close_cwd(self, cwd: str, reason: str, *,
@@ -344,6 +345,29 @@ def install(registry: Optional[GateRegistry]) -> None:
 
 def active() -> Optional[GateRegistry]:
     return _ACTIVE
+
+
+#: Called as ``fn(opened, closed)`` whenever a sync opens or closes a gate.
+#: The timeline collector sets one so a gate reaches the ledger on the next
+#: pass instead of waiting out its interval (claunch-0ephi.11). One slot, not
+#: a list: the hook names the app's timeline service, and a second app built
+#: in the same process (tests) replaces it rather than adding to it.
+_CHANGE_HOOK: Optional[Callable[[int, int], None]] = None
+
+
+def on_change(fn: Optional[Callable[[int, int], None]]) -> None:
+    global _CHANGE_HOOK
+    _CHANGE_HOOK = fn
+
+
+def _fire_change(opened: int, closed: int) -> None:
+    fn = _CHANGE_HOOK
+    if fn is None or not (opened or closed):
+        return
+    try:
+        fn(opened, closed)
+    except Exception:  # noqa: BLE001 - a listener must not fail the sync
+        log.exception("gate registry change hook failed")
 
 
 def default_path() -> Path:

@@ -1048,6 +1048,7 @@ def build_app(
     async def _uninstall_gates(_app: web.Application) -> None:
         if gate_registry.active() is gates:
             gate_registry.install(None)
+            gate_registry.on_change(None)  # the timeline service it kicked is gone
 
     app.on_cleanup.append(_uninstall_gates)
     # The Settings ▸ Beads read models compute in their own tasks
@@ -2227,7 +2228,13 @@ def build_app(
     # reads and allow-listed writes under /api/timeline/*. Its collectors
     # read this daemon over loopback and run only while the page is open.
     from ..timeline import service as timeline_service
-    timeline_service.install(app, token)
+    timeline_svc = timeline_service.install(app, token)
+    # A gate opening or closing is the one change the collector cannot hear
+    # about from a command: at the 30 s interval it would otherwise reach the
+    # ledger up to a whole interval late (claunch-0ephi.11). The registry
+    # calls this from whichever thread ran the sync; ``kick`` hands the event
+    # to the loop when it runs on another one.
+    gate_registry.on_change(lambda _opened, _closed: timeline_svc.kick())
     r.add_get("/", h_index)
     if _STATIC_DIR.is_dir():
         r.add_static("/static", _STATIC_DIR)
@@ -15729,6 +15736,43 @@ class _SessionsByName(Mapping):
         return len(self._manager._sessions)
 
 
+#: The stamps a session row is built from (the ``timeline`` preset's time
+#: keys, daemon/session_listing.py). ``?changed_since=`` keeps a session when
+#: its newest one is at or after the cut: a row that moved none of these did
+#: not change in anything the timeline collector stores (claunch-0ephi.11).
+_CHANGED_STAMPS = ("created_at", "exited_at", "archived_at", "paused_at", "held_at",
+                   "delayed_at", "failed_at", "last_output_at", "last_input_at")
+
+
+def _stamp_epoch(value: Any) -> Optional[float]:
+    """An ISO stamp as epoch seconds; ``None`` when it is missing or unparsable."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _session_changed_at(sess: Any) -> float:
+    """The newest stamp of one session; 0.0 when it carries none."""
+    stamps: List[float] = []
+    for key in _CHANGED_STAMPS:
+        got = _stamp_epoch(getattr(sess, key, None))
+        if got is not None:
+            stamps.append(got)
+    reader = getattr(sess, "last_activity_at", None)
+    if callable(reader):
+        try:
+            got = _stamp_epoch(reader())
+        except Exception:  # noqa: BLE001 - a reading that fails is not a stamp
+            got = None
+        if got is not None:
+            stamps.append(got)
+    return max(stamps) if stamps else 0.0
+
+
 @shared_reads.shared("sessions")
 async def _sessions_list(request: web.Request) -> web.Response:
     """``GET /api/sessions`` -- the session roster, and how much of a row it gives.
@@ -15912,6 +15956,19 @@ async def _sessions_list(request: web.Request) -> web.Response:
             pool.append(s)
         every_map = {s.sdef.name: s for s in known}
     started = prof.start()
+    # ``?changed_since=<ISO>`` (claunch-0ephi.11): the timeline collector's
+    # session read sends the instant its previous pass started and receives
+    # only the sessions whose stamps moved since. Applied to the narrowed
+    # pool, after every other filter, so the cut costs one comparison per
+    # session rather than one row assembly. An unreadable value is refused
+    # instead of being ignored: a collector that quietly got the whole list
+    # back would keep paying for it without telling anyone.
+    since_raw = str(request.query.get("changed_since") or "").strip()
+    since_ts = _stamp_epoch(since_raw) if since_raw else None
+    if since_raw and since_ts is None:
+        return json_error(400, f"invalid changed_since: {since_raw!r}")
+    if since_ts is not None:
+        pool = [s for s in pool if _session_changed_at(s) >= since_ts]
     listed = await asyncio.to_thread(lambda: session_listing.plan(
         every=every_map,
         pool=pool, in_state=in_state,

@@ -1,0 +1,246 @@
+"""The timeline collector's low-risk changes (claunch-0ephi.11).
+
+Four behaviours, one group each: the ``changed_since`` cursor and its
+restart-safe default, ``gates()`` closing a decision the registry's open list
+no longer names, the write thread and the read connection, and the 30 s
+collection interval with a kick that is not swallowed by a pass in flight.
+"""
+import asyncio
+import threading
+import types
+
+from claude_launcher.timeline import collect
+from claude_launcher.timeline.collect import Collector
+from claude_launcher.timeline.ledger import Ledger
+
+STAMP = "2026-12-02T00:00:00Z"
+FAST = ("sessions", "gates", "requests", "qa", "threads", "transcripts")
+SLOW = ("plan_wrapup", "issue_links", "board", "meshes", "categories", "landing", "window")
+
+
+class Stub:
+    """The DaemonClient stand-in: answers are keyed by (path, ``state``)."""
+
+    def __init__(self) -> None:
+        self.calls = []
+        self.answers = {}
+
+    def answer(self, path, value, state=None):
+        self.answers[(path, state)] = value
+
+    async def get(self, path, **params):
+        self.calls.append((path, dict(params)))
+        return self.answers.get((path, params.get("state")), {})
+
+    async def post(self, path, body, **kw):
+        self.calls.append((path, None))
+        return {}
+
+    async def close(self):
+        pass
+
+
+def _session(name, **kw):
+    doc = {"name": name, "status": "running", "created_at": STAMP,
+           "last_activity_at": STAMP, "project": "p"}
+    doc.update(kw)
+    return doc
+
+
+def _ledger(tmp_path):
+    return Ledger(tmp_path / "ledger.sqlite3")
+
+
+def _open_gate(key, t=STAMP):
+    return {"key": f"gate:{key}", "kind": "decision", "source": "gate", "t": t,
+            "state": "open", "title": key, "body": "", "payload": {}}
+
+
+# -- 1. changed_since cursor -------------------------------------------------
+def test_a_fresh_collector_reads_the_whole_session_list(tmp_path):
+    """Restart safety (the parent's approval condition 2): a new Collector --
+    which is every daemon restart -- sends no cursor, so it cannot start from
+    a cut it did not measure."""
+    stub = Stub()
+    stub.answer("/api/sessions?fields=timeline&state=all", {"sessions": [_session("a")]})
+    col = Collector(stub, _ledger(tmp_path))
+    asyncio.run(col.sessions())
+    reads = [c for c in stub.calls if c[0].startswith("/api/sessions")]
+    assert "changed_since=" not in reads[0][0], "the first pass is a full read"
+    asyncio.run(col.sessions())
+    reads = [c for c in stub.calls if c[0].startswith("/api/sessions")]
+    assert "changed_since=" in reads[1][0], "the second pass sends the previous pass's start"
+
+
+def test_a_partial_pass_merges_into_the_session_map(tmp_path):
+    """The other collectors read ``self._sessions`` as the set of sessions to
+    look at, so a pass that carries only changed rows must not shrink it."""
+    stub = Stub()
+    stub.answer("/api/sessions?fields=timeline&state=all", {"sessions": [_session("a"), _session("b")]})
+    col = Collector(stub, _ledger(tmp_path))
+    asyncio.run(col.sessions())
+    assert set(col._sessions) == {"a", "b"}
+    stub.answer("/api/sessions?fields=timeline&state=all", {"sessions": [_session("a")]})
+    asyncio.run(col.sessions())
+    assert set(col._sessions) == {"a", "b"}, "b did not change and stays in the map"
+
+
+def test_every_full_refresh_pass_reads_without_a_cursor(tmp_path):
+    stub = Stub()
+    stub.answer("/api/sessions?fields=timeline&state=all", {"sessions": [_session("a")]})
+    col = Collector(stub, _ledger(tmp_path))
+    asyncio.run(col.sessions())
+    col._session_passes = collect.FULL_SESSION_REFRESH
+    asyncio.run(col.sessions())
+    reads = [c for c in stub.calls if c[0].startswith("/api/sessions")]
+    assert "changed_since=" not in reads[-1][0]
+
+
+def test_the_daemon_keeps_only_sessions_whose_stamps_moved():
+    from claude_launcher.daemon.api import _session_changed_at, _stamp_epoch
+
+    class Old:
+        created_at = "2026-11-01T00:00:00Z"
+        exited_at = archived_at = paused_at = held_at = None
+        delayed_at = failed_at = last_output_at = last_input_at = None
+
+        def last_activity_at(self):
+            return "2026-11-01T00:00:00Z"
+
+    class Moved(Old):
+        last_output_at = "2026-12-01T23:59:00Z"
+
+    cut = _stamp_epoch("2026-12-01T00:00:00Z")
+    assert _session_changed_at(Old()) < cut
+    assert _session_changed_at(Moved()) >= cut
+    assert _stamp_epoch("not a stamp") is None
+    assert _stamp_epoch(None) is None
+
+
+# -- 2. gates() closes what the open list no longer names ---------------------
+def test_a_gate_the_open_list_no_longer_names_is_closed(tmp_path):
+    led = _ledger(tmp_path)
+    led.upsert_events([_open_gate("stale"), _open_gate("live")])
+    stub = Stub()
+    stub.answer("/api/gates", {"gates": [{"key": "live", "kind": "ask",
+                                          "opened_at": 1796000000.0, "card": {}}]}, state="all")
+    stub.answer("/api/gates", {"gates": [{"key": "live"}]}, state="open")
+    asyncio.run(Collector(stub, led).gates())
+    assert led.event("gate:stale")["state"] == "other"
+    assert led.event("gate:stale")["closer"] == collect.GATE_STALE_CLOSER
+    assert led.event("gate:live")["state"] == "open", "a live gate is not closed"
+
+
+def test_a_truncated_open_read_closes_nothing(tmp_path, monkeypatch):
+    """The seen set must be complete: an open read that hits its own limit
+    says nothing about the gates it did not return."""
+    monkeypatch.setattr(collect, "GATE_OPEN_LIMIT", 1)
+    led = _ledger(tmp_path)
+    led.upsert_events([_open_gate("stale"), _open_gate("live")])
+    stub = Stub()
+    stub.answer("/api/gates", {"gates": [{"key": "live", "opened_at": 1796000000.0,
+                                          "card": {}}]}, state="all")
+    stub.answer("/api/gates", {"gates": [{"key": "live"}]}, state="open")
+    asyncio.run(Collector(stub, led).gates())
+    assert led.event("gate:stale")["state"] == "open", "a cut read closes nothing"
+
+
+# -- 3. the write thread and the read connection -----------------------------
+def test_writes_commit_on_the_ledger_writer_thread(tmp_path):
+    led = _ledger(tmp_path)
+    seen = {}
+    original = led.upsert_events
+
+    def spy(rows):
+        seen["thread"] = threading.current_thread().name
+        return original(rows)
+
+    led.upsert_events = spy
+    asyncio.run(led.a_upsert_events([_open_gate("k")]))
+    assert "ledger-write" in seen["thread"]
+    assert led.event("gate:k") is not None
+
+
+def test_a_read_does_not_wait_for_the_write_lock(tmp_path):
+    """The read path takes its own connection and lock: a request handler's
+    read lands while a write batch holds ``lock``."""
+    led = _ledger(tmp_path)
+    led.upsert_events([_open_gate("k")])
+    with led.lock:  # a writer in flight
+        row = led.event("gate:k")
+    assert row is not None
+
+
+# -- 4. the interval and the kick -------------------------------------------
+def test_the_collection_interval_is_thirty_seconds():
+    assert collect.COLLECT_INTERVAL == 30.0
+
+
+def test_a_kick_is_not_swallowed_by_a_pass_in_flight(tmp_path, monkeypatch):
+    """Kicked during a pass, the loop runs another pass at once instead of
+    waiting out the interval: the wait's event is cleared before the pass, so
+    a kick that lands while one runs is still set when the wait starts."""
+    monkeypatch.setattr(collect, "COLLECT_INTERVAL", 30.0)
+    stub = Stub()
+    col = Collector(stub, _ledger(tmp_path))
+    passes = []
+
+    def once(_name):
+        passes.append(_name)
+        col.kick.set()          # a kick arrives during every pass
+        return 0
+
+    async def fake(_name):
+        # A real collector awaits I/O; a coroutine that never suspends would
+        # starve the loop and the scenario's own sleep would never run.
+        await asyncio.sleep(0.001)
+        return once(_name)
+
+    for name in FAST + SLOW:
+        setattr(col, name, types.MethodType(lambda self, _n=name: fake(_n), col))
+
+    async def scenario():
+        task = asyncio.create_task(col.run())
+        try:
+            await asyncio.sleep(0.1)
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        return len(passes)
+
+    count = asyncio.run(scenario())
+    assert count >= 3, f"only {count} collector runs in 0.1 s: the kick was swallowed"
+
+
+def test_a_gate_opening_or_closing_kicks_the_collector(tmp_path):
+    """The bound on how late a gate reaches the ledger is the interval plus a
+    pass -- unless something kicks. The gate registry is that something for
+    gates: a sync that opens or closes one fires the hook, and a sync that
+    changes nothing does not (claunch-0ephi.11)."""
+    from claude_launcher.daemon import gate_registry
+
+    kicks = []
+    gate_registry.on_change(lambda opened, closed: kicks.append((opened, closed)))
+    try:
+        reg = gate_registry.GateRegistry(tmp_path / "gates.db")
+        entry = {"status": "running", "run": "r1", "scope": "s@main", "cwd": "/w",
+                 "workflow": "wf",
+                 "answers": [{"kind": "ask", "item": "a1", "opened_at": 1.0, "card": {}}]}
+        assert reg.sync("s", "/w", "s@main", entry) == (1, 0)
+        assert kicks == [(1, 0)], "the open kicked the collector"
+        reg.sync("s", "/w", "s@main", entry)
+        assert kicks == [(1, 0)], "a sync with nothing to change does not kick"
+        reg.sync("s", "/w", "s@main", {**entry, "answers": []})
+        assert kicks[-1] == (0, 1), "the close kicked the collector"
+    finally:
+        gate_registry.on_change(None)
+
+
+def test_the_wait_is_bounded_by_the_interval():
+    """The stated bound: a change no kick names reaches the ledger within one
+    interval plus one pass. Pinned here so a later edit to either number is a
+    visible decision rather than a drift."""
+    assert collect.COLLECT_INTERVAL <= 30.0

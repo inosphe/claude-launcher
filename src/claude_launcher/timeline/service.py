@@ -95,6 +95,7 @@ class TimelineService:
         self._task: Optional[asyncio.Task] = None
         self._watch: Optional[asyncio.Task] = None
         self._stopping = False
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self.last_request = 0.0
         self.boot = hashlib.sha1(str(time.time()).encode()).hexdigest()[:8]
         self._context: dict = {}
@@ -124,6 +125,10 @@ class TimelineService:
     def touch(self) -> None:
         """A request came in: start the collectors if they are not running."""
         self.last_request = time.monotonic()
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
         if not self.running:
             log.info("timeline: collectors started")
             self._task = asyncio.create_task(self.collector.run())
@@ -131,15 +136,26 @@ class TimelineService:
             self._watch = asyncio.create_task(self._idle_watch())
 
     def kick(self) -> None:
-        """Re-read the sources now instead of at the end of the 60s cycle.
+        """Re-read the sources now instead of at the end of the cycle.
 
         A page that sent a command gets this from ``h_cmd``. A caller outside
         the timeline pages has no handle on the collector: the dashboard's
         thread panel marks a thread read, and the collector is what turns that
         into a closed decision (th-e526d4), so that read asks for the pass
-        through here."""
-        if self._collector is not None:
-            self._collector.kick.set()
+        through here. The gate registry calls it too, and it may do so from
+        the thread that ran the sync, so the event is handed to the loop
+        (claunch-0ephi.11)."""
+        col = self._collector
+        if col is None:
+            return
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(col.kick.set)
+                return
+            except RuntimeError:  # the loop closed between the checks
+                pass
+        col.kick.set()
 
     async def _idle_watch(self) -> None:
         while self.running:
@@ -174,6 +190,10 @@ class TimelineService:
         if self._watch is not None:
             self._watch.cancel()
         await self.stop_collectors()
+        # The writer thread and the read connection outlive one collector
+        # run, so they are closed with the service (claunch-0ephi.11).
+        if self._ledger is not None:
+            self._ledger.close()
 
     def collect_status(self) -> dict:
         return self._collector.status if self._collector else {}
@@ -223,10 +243,7 @@ class TimelineService:
         """The latest events of one session (newest last) for the detail panel."""
         name = request.match_info["name"]
         led = self.ledger
-        with led.lock:
-            rows = led.db.execute(
-                "SELECT key,kind,source,t,title,body,state FROM events WHERE session=?"
-                " ORDER BY t DESC LIMIT 60", (name,)).fetchall()
+        rows = led.session_events(name)
         return web.json_response({"session": name, "events": [dict(r) for r in reversed(rows)],
                                   "doc": led.refs("sessions").get(name)})
 
