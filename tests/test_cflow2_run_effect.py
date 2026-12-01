@@ -12,7 +12,9 @@ The contract this file pins:
   and the code is a value), while one outside it fails the node;
 * a parse failure, an absent ``select`` path and a timeout fail the node,
   and the record is still in ``data`` so the reason can be read;
-* the existing push/set/remove/consume entries compile and run unchanged.
+* the existing push/set/remove/consume entries compile and run unchanged,
+  and the collection checker addresses those entries only -- a chart that
+  declares collections accepts run entries (claunch-s6559.1).
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ import textwrap
 
 import pytest
 
-from claude_launcher.cflow2 import frontend, runtime
+from claude_launcher.cflow2 import check, frontend, runtime
 from claude_launcher.cflow2.store import RunStore
 
 T0 = 1_000_000.0
@@ -248,3 +250,46 @@ def test_existing_collection_ops_compile_and_run_unchanged(tmp_path):
     state = _state(tmp_path)
     assert [i["number"] for i in state["collections"]["prs"]["items"]] == [7]
     assert _events(tmp_path) == []
+
+
+COLLECTIONS = """
+collections:
+  prs:
+    kind: queue
+    key: number
+    item: {number: int}
+    access: {push: [driver], remove: [driver]}
+"""
+
+
+def test_a_run_step_in_a_chart_with_collections_is_not_a_collection_address():
+    """The checker resolves a collection address for push/set/remove/consume
+    entries only. claunch-s6559 put ``run`` in the compiler and the runtime
+    but left the collection pass addressing every entry, so a chart that
+    declared any collection rejected its run entries as
+    ``unknown-collection ... collection address None`` -- the canonical
+    improv-worker-v2 hit it as soon as remote-setup bound the landing gates
+    (claunch-s6559.1)."""
+    errors = [str(f) for f in check.check(_chart(RUN, COLLECTIONS)) if f.level == "error"]
+    assert errors == []
+
+
+def test_a_run_step_inside_a_delegated_subtree_is_still_flagged():
+    """Skipping the address pass must not swallow the delegation rule: a
+    ``do:`` of any kind on a node strictly inside a non-inline subtree is an
+    effect the delegating run never runs."""
+    body = """
+    nodes:
+      inner:
+        prompt: inner
+        effects: [process.run]
+        do:
+          - run: {cmd: ["'true'"], into: seen, parse: line}
+            at: enter
+    body:
+      id: d
+      executor: [subagent]
+      seq: [inner]
+    """
+    codes = [f.code for f in check.check(_chart(body, COLLECTIONS)) if f.level == "error"]
+    assert codes.count("effect-in-delegation") == 1, codes

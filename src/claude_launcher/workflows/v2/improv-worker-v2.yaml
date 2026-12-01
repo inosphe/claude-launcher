@@ -748,6 +748,20 @@ data:
   # 사실이다.
   landing: {medium: local, reason: "", remote: null, repo: null, base: null,
             pr_url: null, pr_number: null, at: null, title: null, status: null}
+  # do: run 결속(claunch-s6559): 게이트가 낸 판정을 프롬프트가 옮겨 적지 않고
+  # 엔진이 data에 세운다. 이름은 이 한 곳에서만 정하고(s7435 plan-accept 조건 2)
+  # when: 가드와 시험이 같은 이름을 읽는다. 레코드 모양은 결속 규약 그대로다 —
+  # {code, stdout, stderr, value?, selected?}.
+  #   landing_target   — remote-setup이 재는 `claunch gate landing-target --json`의
+  #                      답. selected = base.branch(기록이 없으면 빈 문자열).
+  #   preflight        — remote-setup이 재는 `claunch cflow2 pr-preflight --compact`의
+  #                      답. selected = ready(true/false).
+  # 정렬 게이트(tools/merge_ready.py)의 판정은 여기서 다시 재지 않는다 —
+  # merge-measure의 프로브가 이미 data.merge_gate를 세우고(claunch-1uvx5.5)
+  # align·integration-gate-route의 when: 가드가 그 이름을 읽는다. 같은 판정을
+  # 두 자리에서 재면 두 값이 갈리는 순간이 생긴다.
+  landing_target: {code: null, stdout: null, stderr: null, value: null, selected: null}
+  preflight: {code: null, stdout: null, stderr: null, value: null, selected: null}
   work_report: {}
   # 이 런의 리뷰 보고 쓰레드 (claunch-ui7wj): review-report-thread가 열고
   # peer-review ask의 `invite`가 질문을 받는 리뷰어를 그 순간 손님으로 세운다
@@ -2342,6 +2356,24 @@ nodes:
       force_no_pr=${data.inputs.force_no_pr}(둘이 함께 켜지는 일은 시작 검사가
       막는다).
 
+      ── 0a. 이미 잰 값 — 엔진이 게이트를 이 노드 진입에 쟀다 (claunch-s6559) ──
+      이 노드에 들어올 때 엔진이 두 게이트를 실행해 판정을 data에 세웠다. 아래
+      0·1절의 명령을 그대로 다시 치지 말고 이 값을 먼저 읽는다.
+      · `data.landing_target` — `claunch gate landing-target --json --deferred-wait 0`의
+        답. `selected`가 기록된 착지 브랜치(기록이 없으면 빈 문자열), `code`가
+        게이트의 종료 코드(0 대상 있음, 1 없음, 2 판정 불가), `value`가 원 JSON,
+        `stdout`·`stderr`가 그 출력이다. `selected`가 비었거나 `code`가 2면
+        0절이 말하는 「기록 없음·판정 불가」 갈래이고 1절의 스택 기준을 쓴다.
+      · `data.preflight` — `claunch cflow2 pr-preflight --compact`의 답.
+        `selected`가 `ready`(true/false), `value`가 원 JSON(remote·repo·base·
+        blockers·pr_only), `code`가 종료 코드다. 보고의 pr-preflight 출력은
+        `value`에서 옮긴다 — 명령을 다시 치지 않는다.
+      두 값이 모두 비어 있으면(가드로 건너뛰었거나 엔진 실행이 실패했다) 아래
+      0·1절의 명령을 지금 직접 실행하고 그 출력으로 판정한다. 스택 자식이라
+      preflight에 `--base`를 줘야 하는 회차도 그 자리에서 직접 친다 — 진입
+      결속은 기본 base로 잰 값이므로 그 값이 곧 이 회차의 답이라고 가정하지
+      않는다. 이 폴백이 이 노드의 마지막 판정 근거다.
+
       ── 0. 착지 브랜치 — 트리 기록이 있으면 그것이 먼저다 (claunch-fnu6g.7) ──
       이 워크트리가 어느 브랜치에서 잘렸는지가 데몬의 트리 기록(trees.json)에
       있다. `claunch gate landing-target --json --deferred-wait 0`의 `base`를
@@ -2360,7 +2392,9 @@ nodes:
       create --base`와 integration-request의 `base`가 그 값을 쓴다.
 
       ── 1. 사실 수집 ──
-      `claunch cflow2 pr-preflight --compact`를 실행한다. 출력 JSON의 ready,
+      `claunch cflow2 pr-preflight --compact`의 결과를 쓴다 — 0a절의
+      `data.preflight.value`가 이미 그 출력이다. 그 값이 없으면 지금 실행한다.
+      출력 JSON의 ready,
       remote, repo(`-R`에 쓰는 `<host>/<owner>/<repo>`), base, gh, account,
       blockers를 보고에 그대로 옮긴다. 종료 코드 0이 ready다. 이 명령은 읽기만
       한다(설치·로그인·설정 쓰기 없음).
@@ -2479,7 +2513,57 @@ nodes:
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?"}
       blocked: {reason: str}
-    effects: [fs.read, git.branch, board.write, mesh.send]
+    effects: [fs.read, git.branch, board.write, mesh.send, process.run]
+    # claunch-s6559: 두 게이트의 판정을 프롬프트의 옮겨 적기에서 엔진 결속으로
+    # 옮긴다. 갈래는 판정에 쓰는 값만 꺼낸다 — landing-target의 base.branch와
+    # pr-preflight의 ready. 결과 레코드는 data 블록의 세 키에 그대로 남는다.
+    # 폴백(상위 s7435 plan-accept 조건 1): allow_exit이 게이트의 판정 코드를 전부
+    # 실패 아님으로 두므로 exit 1·2도 이 노드를 죽이지 않고 data.<key>.code에
+    # 남는다. when: 가드가 거짓인 회차(작업 위치가 없는 main 편성)는 실행하지
+    # 않고, 두 값이 비면 프롬프트 0a절이 같은 명령을 직접 치는 종전 경로로
+    # 돌아간다. parse가 실패하는 경우는 게이트가 JSON을 못 낸 때뿐이다 —
+    # landing-target은 --json으로 JSON을 보장하고, pr-preflight는 언제나 한
+    # JSON 객체를 낸다.
+    do:
+      - when: "$data.workspace_move.worktree != null"
+        run:
+          cmd: ["'claunch'", "'gate'", "'landing-target'", "'--json'",
+                "'--deferred-wait'", "'0'", "'--repo'", "$data.workspace_move.worktree"]
+          into: landing_target
+          parse: json
+          select: {path: base.branch, default: "''"}
+          allow_exit: [0, 1, 2]
+          timeout: 120
+        at: enter
+      - when: "$data.workspace_move.worktree == null"
+        run:
+          cmd: ["'claunch'", "'gate'", "'landing-target'", "'--json'",
+                "'--deferred-wait'", "'0'"]
+          into: landing_target
+          parse: json
+          select: {path: base.branch, default: "''"}
+          allow_exit: [0, 1, 2]
+          timeout: 120
+        at: enter
+      - when: "$data.workspace_move.worktree != null"
+        run:
+          cmd: ["'claunch'", "'cflow2'", "'pr-preflight'", "'--compact'",
+                "'--cwd'", "$data.workspace_move.worktree"]
+          into: preflight
+          parse: json
+          select: {path: ready, default: "false"}
+          allow_exit: [0, 1]
+          timeout: 120
+        at: enter
+      - when: "$data.workspace_move.worktree == null"
+        run:
+          cmd: ["'claunch'", "'cflow2'", "'pr-preflight'", "'--compact'"]
+          into: preflight
+          parse: json
+          select: {path: ready, default: "false"}
+          allow_exit: [0, 1]
+          timeout: 120
+        at: enter
 
   pr-open:
     title: push · pull request (리뷰 통과 직후, 요청 직전)
