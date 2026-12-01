@@ -14,6 +14,9 @@ things that must stay true for that to be safe:
 * the skip happens -- an idle mesh stops walking 4,540 rows a second;
 * a new message still ends the skip on the very next tick, including the
   shape a length alone cannot see (one message in, one out, same length);
+* a fast-path message parked in ``provisional`` does too -- it never touches
+  the sequenced log, the sequence or the roster, and the delivery it is owed
+  is read from ``provisional`` (claunch-0mgbu review);
 * a member whose block is still owed (a running turn, a window, pacing) keeps
   the roster being visited every tick, and the periodic pass still runs with
   no change at all, for the state changes no counter sees.
@@ -22,6 +25,7 @@ things that must stay true for that to be safe:
 from __future__ import annotations
 
 import asyncio
+import time
 
 import pytest
 
@@ -172,6 +176,111 @@ def test_a_message_in_and_one_out_on_the_same_tick_is_a_change(tmp_path):
         assert after != before, "an append and a drop in one tick read as no change"
 
     asyncio.run(run())
+
+
+def test_a_fast_path_message_ends_the_skip(tmp_path, fast_worker):
+    """``peer_deliver_accept`` parks a message in ``provisional`` and touches
+    no counter the key used to read: not the sequenced log, not the sequence
+    (the authority owns that number), not the roster. ``pending`` hands it to
+    delivery all the same, so a pass skipped on the old key would hold it for
+    the whole ``_QUIET_PASS`` -- 30 s in production, one tick before this
+    change (review finding on claunch-0mgbu)."""
+
+    async def run():
+        term = _Terminal()
+        mm, mesh = _mesh(tmp_path, {"lead": _Terminal(), "worker": term})
+        async with _Worker(mm, mesh) as worker:
+            await worker.run(0.1)  # the idle pass takes the key
+            # What the fast path leaves behind: the message, a wake, and the
+            # settle timestamp. Appending to the log is the authority's job.
+            mesh.provisional.append({
+                "id": "msg-fast-1", "from": "lead", "to": "worker",
+                "body": "fast path", "type": "say", "ts": "2026-12-01T10:00:00Z",
+            })
+            mesh.last_append = time.monotonic()
+            mesh.wake.set()
+            await worker.run(0.1)
+        assert term.delivered, "the fast-path message waited for the periodic pass"
+        assert "fast path" in term.delivered[0]
+
+    asyncio.run(run())
+
+
+def test_the_delivery_key_reads_provisional_both_ways(tmp_path):
+    """The count and the tail id, for the same reason the log reads both: a
+    fold and an append inside one tick leaves the count alone."""
+
+    async def run():
+        mm, mesh = _mesh(tmp_path, {"a": _Terminal(), "b": _Terminal()})
+        before = mm._delivery_key(mesh)
+        mesh.provisional.append({"id": "p1", "from": "a", "to": "b"})
+        appended = mm._delivery_key(mesh)
+        assert appended != before, "a parked fast-path message read as no change"
+        mesh.provisional[0] = {"id": "p2", "from": "a", "to": "b"}
+        assert mm._delivery_key(mesh) != appended, (
+            "one provisional message folded into the log and one parked in the "
+            "same tick read as no change"
+        )
+
+    asyncio.run(run())
+
+
+def test_a_definition_write_ends_the_skip(tmp_path):
+    """A member added or a role/policy/link strategy changed leaves the log
+    and the sequence alone and changes what delivery would do -- ``def_rev``
+    is what moves, and every definition write goes through ``_persist_def``
+    (parent's condition on the plan: pin the paths that shake the key)."""
+
+    async def run():
+        mm, mesh = _mesh(tmp_path, {"lead": _Terminal(), "worker": _Terminal()})
+        before = mm._delivery_key(mesh)
+        mm._persist_def(mesh)  # a policy/role/link write: count unchanged
+        assert mm._delivery_key(mesh) != before, (
+            "a definition write read as no change"
+        )
+
+    asyncio.run(run())
+
+
+def test_a_held_member_is_visited_so_its_release_needs_no_key_change(
+    tmp_path, fast_worker
+):
+    """The state change with no counter: a person releasing a delivery hold.
+
+    It needs none -- while the hold was on, ``_deliver_to`` kept saying the
+    block was owed (a held recipient is a live one), so the roster was being
+    visited every tick. This pins that, so a later change to the returned
+    value cannot silently turn the release into a 30 s wait."""
+
+    async def run():
+        term = _Held()
+        mm, mesh = _mesh(tmp_path, {"lead": _Terminal(), "worker": term})
+        await mm.send("team", "lead", "worker", "waiting on the person")
+        async with _Worker(mm, mesh) as worker:
+            await worker.run(0.1)
+            assert len(worker.visited) > 3, (
+                "a held member was not visited while its block was owed"
+            )
+            before = mm._delivery_key(mesh)
+            term.released = True
+            await worker.run(0.1)
+            assert mm._delivery_key(mesh) == before, (
+                "releasing a hold changed the key (it should need no change)"
+            )
+        assert term.delivered, "the release was never acted on"
+
+    asyncio.run(run())
+
+
+class _Held(_Terminal):
+    """A session whose delivery a person has held, until ``released``."""
+
+    def __init__(self, name: str = "s1"):
+        super().__init__(name)
+        self.released = False
+
+    def delivery_held(self) -> bool:
+        return not self.released
 
 
 def test_a_member_that_is_still_owed_keeps_the_roster_visited(tmp_path, fast_worker):

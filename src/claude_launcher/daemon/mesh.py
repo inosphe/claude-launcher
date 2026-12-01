@@ -11676,6 +11676,20 @@ class MeshManager:
         process-wide count of roster changes, so the members who can be
         delivered to at all (a join, a leave, a rename) change it.
 
+        ``provisional`` is part of the log for this purpose (claunch-0mgbu
+        review): :meth:`Mesh.pending` hands its entries to delivery exactly
+        like sequenced ones, and the fast path (:meth:`peer_deliver_accept`)
+        parks a message there without touching ``messages``, ``next_seq`` or
+        the roster. A key that read only the sequenced log would hold that
+        message for up to ``_QUIET_PASS``. Its own length and tail id are
+        read for the same reason the log's are: a fold and an append inside
+        one tick leaves the count alone.
+
+        ``def_rev`` is the definition revision -- a join, a rename, a policy
+        or link change, and on a mirror the roster a sync adopts wholesale
+        (:meth:`peer_sync_accept`). Those are the changes that alter what
+        delivery would do to a member whose row is otherwise the same.
+
         What it deliberately leaves out: the session registry. A member whose
         terminal comes back without touching the roster (a crash respawn, not
         a held member's wake -- that one says it is owed and keeps every tick
@@ -11685,8 +11699,10 @@ class MeshManager:
         """
         log_msgs = mesh.messages
         tail = str(log_msgs[-1].get("id") or "") if log_msgs else ""
-        return (mesh.next_seq, len(log_msgs), tail, _Roster.epoch,
-                len(mesh.members))
+        fast = mesh.provisional
+        fast_tail = str(fast[-1].get("id") or "") if fast else ""
+        return (mesh.next_seq, len(log_msgs), tail, len(fast), fast_tail,
+                _Roster.epoch, mesh.def_rev, len(mesh.members))
 
     async def _worker(self, mesh: Mesh) -> None:
         # The state the last pass looked at and when it ran, so a tick that
