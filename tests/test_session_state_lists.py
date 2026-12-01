@@ -14,16 +14,19 @@ Three things are pinned:
 * the transitions reach the lists -- through the attribute hook the manager
   attaches when a record enters the registry, and through the manager's own
   note at the transitions it knows by name;
-* a missed transition -- one that bypassed both the hook and the manager's
-  named notes -- is corrected from the page being read only in the direction
-  that leaves the record still filed under it; the other direction is pinned
-  as the gap it is (the row stays out of that page until a rebuild), not as a
-  correction it does not get.
+* the writes reach the lists -- the state fields are data descriptors, so
+  ``object.__setattr__`` reaches them too and a write moves the record in the
+  lists at once, whichever direction it moves the record;
+* a record whose hook was never attached (built outside a registry, as a
+  test does by hand) can still miss -- and then it is corrected from the page
+  being read only in the direction that leaves the record still filed under
+  it; the other direction stays out of that page until a rebuild.
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -177,6 +180,70 @@ def test_unpausing_moves_the_record_out_of_the_paused_list(home):
     assert sets.names(session_mod.CATEGORY_KILLED) == ["p"]
 
 
+# ------------------------------------------------------ the descriptor itself
+
+def test_both_record_types_declare_every_state_field_as_a_descriptor():
+    """A plain class attribute of the same name would shadow the descriptor
+    and reopen the silent write -- ``DeadSession.exited = True`` was exactly
+    that before claunch-tyuio.2.1. ``inspect.getattr_static`` reads the class
+    dictionary without invoking the descriptor."""
+    for cls in (session_mod.Session, DeadSession):
+        for name in sorted(session_mod.STATE_FIELDS):
+            static = inspect.getattr_static(cls, name)
+            assert isinstance(static, session_mod._StateField), (cls.__name__, name, static)
+
+
+@pytest.mark.parametrize("name,default", [
+    ("exited", True),
+    ("archived_at", None),
+    ("paused_at", None),
+    ("held_at", None),
+    ("delayed_at", None),
+    ("failed_at", None),
+])
+def test_a_dead_record_reads_its_default_before_the_first_write(name, default):
+    assert getattr(DeadSession.__new__(DeadSession), name) is default
+
+
+def test_a_session_reads_false_for_exited_before_the_first_write():
+    assert session_mod.Session.__new__(session_mod.Session).exited is False
+
+
+def test_a_write_overrides_the_default_and_notifies(home):
+    record = DeadSession(SessionDef(name="d", harness="claude", cwd="/w"),
+                         created_at=T0)
+    assert record.exited is True                       # the class default
+    calls = []
+    record._state_hook = calls.append
+    record.exited = False                              # the instance value now
+    assert record.exited is False and calls == [record]
+    assert record.__dict__["exited"] is False
+
+
+@pytest.mark.parametrize("name", sorted(session_mod.STATE_FIELDS))
+def test_every_state_field_notifies_through_object_setattr(name):
+    """The reason the fields are descriptors: ``object.__setattr__`` finds a
+    data descriptor and calls its ``__set__``, so no write syntax on the
+    record skips the hook."""
+    record = DeadSession(SessionDef(name="d", harness="claude", cwd="/w"),
+                         created_at=T0)
+    calls = []
+    record._state_hook = calls.append
+    object.__setattr__(record, name, "written")
+    assert record.__dict__[name] == "written"
+    assert calls == [record]
+
+
+def test_the_dead_record_keeps_its_category_through_the_descriptor(home):
+    """The constructor's writes happen before the registry attaches the
+    hook; the default and the written values answer the same way there."""
+    record = DeadSession(SessionDef(name="d", harness="claude", cwd="/w"),
+                         created_at=T0, exit_code=0, held_at=T0)
+    assert session_mod.session_category(record) == session_mod.CATEGORY_HOLD
+    record.exited = False
+    assert session_mod.session_category(record) == session_mod.CATEGORY_RUNNING
+
+
 # ------------------------------------------------------------------ the route
 
 
@@ -284,16 +351,21 @@ def test_a_bypass_is_corrected_when_the_record_left_the_partition_being_read(hom
     is seen, and one rebuild answers correctly (the row is simply gone from
     that page). One rebuild at the anomaly, never a check per request; a
     rebuild that still disagrees is refused rather than served
-    (``test_the_route_refuses_when_the_rebuilt_lists_still_disagree``). The
-    other direction is
-    ``test_a_bypass_leaves_the_record_out_when_it_entered_the_partition_being_read``."""
+    (``test_the_route_refuses_when_the_rebuilt_lists_still_disagree``).
+
+    A write from a record the registry never hooked is what reaches this
+    path now: the state fields are data descriptors, so an attached hook
+    rides every write (see
+    ``test_a_write_through_object_setattr_reaches_the_lists``)."""
 
     async def run():
         mgr = _manager()
         record = _dead(mgr, "killed", T0, exit_code=0)
         assert mgr.state_lists().names(session_mod.CATEGORY_KILLED) == ["killed"]
-        # The hook is attached; object.__setattr__ is the write that skips it.
-        # The lists still say killed, the record is archived.
+        # What a hand-built record looks like: no hook, so the write tells
+        # the lists nothing. The lists still say killed, the record is
+        # archived.
+        object.__setattr__(record, "_state_hook", None)
         object.__setattr__(record, "archived_at", T0)
         client, get = await _client(mgr)
         try:
@@ -306,20 +378,46 @@ def test_a_bypass_is_corrected_when_the_record_left_the_partition_being_read(hom
     asyncio.run(run())
 
 
-def test_a_bypass_leaves_the_record_out_when_it_entered_the_partition_being_read(home):
-    """The direction the page check cannot cover: the lists do not file the
-    record under the state it moved into, so the row never enters the pool,
-    nothing judges it, and this page and its ``counts`` leave it out -- the
-    stale filing still counts it under the state it left. A rebuild brings it
-    in; here a membership change is the trigger. A read of the partition the
-    name is still filed under is the other trigger -- that is the mechanism
-    the test above shows -- and it works only while that read's pool is within
+def test_a_write_through_object_setattr_reaches_the_lists(home):
+    """The write itself notifies: the state fields are data descriptors, so
+    ``object.__setattr__`` calls their ``__set__`` too. A record moved into
+    the partition being read is there on the first read -- no membership
+    change and no rebuild needed (claunch-tyuio.2.1)."""
+
+    async def run():
+        mgr = _manager()
+        record = _dead(mgr, "one", T0, exit_code=0)          # killed
+        assert mgr.state_lists().names(session_mod.CATEGORY_KILLED) == ["one"]
+        object.__setattr__(record, "held_at", T0)            # killed -> hold
+        assert session_mod.session_category(record) == session_mod.CATEGORY_HOLD
+        assert mgr.state_lists().names(session_mod.CATEGORY_HOLD) == ["one"]
+        client, get = await _client(mgr)
+        try:
+            doc = await get("/api/sessions?view=rail&state=hold")
+            assert [row["name"] for row in doc["sessions"]] == ["one"]
+            assert doc["counts"]["hold"] == 1
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_record_without_the_hook_still_loses_the_into_direction(home):
+    """The gap the descriptors cannot close: a record built outside a
+    registry carries no hook, so its write reaches nothing and the lists do
+    not file it under the state it moved into. That page and its ``counts``
+    leave it out; a membership change rebuilds and brings it in. A read of
+    the partition the name is still filed under is the other trigger -- the
+    mechanism
+    ``test_a_bypass_is_corrected_when_the_record_left_the_partition_being_read``
+    shows -- and it works only while that read's pool is within
     ``_STATE_CHECK_MAX``."""
 
     async def run():
         mgr = _manager()
         record = _dead(mgr, "one", T0, exit_code=0)          # killed
         assert mgr.state_lists().names(session_mod.CATEGORY_KILLED) == ["one"]
+        object.__setattr__(record, "_state_hook", None)      # never hooked
         object.__setattr__(record, "held_at", T0)            # killed -> hold, silently
         assert session_mod.session_category(record) == session_mod.CATEGORY_HOLD
         client, get = await _client(mgr)

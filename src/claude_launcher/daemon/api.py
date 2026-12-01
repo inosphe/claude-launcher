@@ -15527,11 +15527,13 @@ _STATE_WORDS = {
 #:   way above, with the same cap exception). No part of this request can
 #:   notice.
 #:
-#: So a write that flips a state field has to keep going through
-#: ``session._StateNotified.__setattr__`` (or ``SessionManager.note_state``):
-#: ``object.__setattr__`` on one of ``STATE_FIELDS`` skips both and lands in
-#: the second case. ``tests/test_session_state_lists.py`` pins each direction
-#: with its own test.
+#: A write to a state field cannot skip the notification: the fields are
+#: data descriptors (``session._StateField``), so ``object.__setattr__``
+#: reaches the hook too (claunch-tyuio.2.1). The second case above is left
+#: to a record whose hook was never attached -- built outside a registry, as
+#: a test does by hand -- or a value put straight into ``__dict__``.
+#: ``tests/test_session_state_lists.py`` pins each direction with its own
+#: test.
 _STATE_CHECK_MAX = 1000
 
 
@@ -15551,13 +15553,16 @@ def _state_categories(state: str, *, rail_view: bool) -> Optional[frozenset]:
 def _stale_state_names(lists, pool) -> List[str]:
     """Names whose record disagrees with the state list it came from.
 
-    The lists are moved by the code that changes a record's state
-    (:meth:`SessionManager.note_state`), so a disagreement here means a
-    transition path missed it. Checked on the rows the read is about to
-    serve -- never on every request -- and only while that is a small set:
-    a broad ``state=ended``/``all`` read is the walk itself, and re-judging
-    every row would put back the cost the lists exist to remove
-    (:data:`_STATE_CHECK_MAX`; those reads are corrected by the next rebuild).
+    The lists are moved by the code that changes a record's state -- the
+    state fields' descriptor hook and :meth:`SessionManager.note_state` --
+    so a disagreement here means a write reached the record without the hook:
+    a record built outside a registry (its hook was never attached) or a
+    value put straight into ``__dict__``. Checked on the rows the read is
+    about to serve -- never on every request -- and only while that is a
+    small set: a broad ``state=ended``/``all`` read is the walk itself, and
+    re-judging every row would put back the cost the lists exist to remove
+    (:data:`_STATE_CHECK_MAX`; those reads are corrected by the next
+    rebuild).
 
     Only the rows the lists handed over are judged, so a name the lists do
     not hold is not here to be judged: a record that moved *into* the
