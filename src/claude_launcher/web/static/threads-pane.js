@@ -1346,8 +1346,12 @@ function ThreadsPaneModule(deps) {
      its topic summary. The daemon types the request into the owner and
      writes no message, so the conversation gains no line and no read
      position moves; the summary itself arrives on the normal list poll --
-     `rev` is a hash of the whole answer, so a topic change moves it like
-     any other change, and the head is drawn again with the new summary.
+     `rev` is a hash of what the answer draws (the store stamp, `list_stamp`
+     for the fields that leave `updated_at` alone -- muted, the topic
+     fields, `agent_read`, guest read positions, nudge state -- the gate
+     signatures, the QA links, the remote guest rows and `hold`), so a topic
+     change -- a write to the thread -- moves it like any other change, and
+     the head is drawn again with the new summary.
      What the answer said (`delivered`, `again`) is held for a moment so the
      head can tell "요청 보냄" from a request the session never took. */
   const topicAskKey = (tid) => `topic-refresh:${tid}`;
