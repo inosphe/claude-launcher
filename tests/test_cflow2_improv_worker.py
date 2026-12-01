@@ -3527,6 +3527,63 @@ def test_an_ok_prior_context_feeds_intake_issue(tmp_path, monkeypatch):
     assert "claunch-x" in st["tasks"][0]["prompt"]
 
 
+def _squeezed(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def test_the_claim_rule_lives_once_and_the_four_claim_sites_read_it():
+    """claunch-7m40p: a worker run claimed an issue that had no assignee and
+    transitioned it to in_progress, so the board's assignee stayed empty and
+    the landing router (``bd list --assignee <session> --status in_review``)
+    said the session holds nothing in review; the round ended NOT queued twice
+    in one day (claunch-fnu6g.3 04:26Z, claunch-lf9ks 09:17Z). The rule was
+    already written into issue-probe, issue-adopt and issue-create, and
+    intake-issue was the one site that lost it. It now lives in the
+    ``issue-claim`` fragment, all four sites read it, and the invariants stay
+    what the three already meant (s7435's condition 2): a live holder's
+    assignee is never overwritten, the join leaves a JOINED comment, and the
+    round-start transition follows the take."""
+    v2 = _safe_yaml(V2)
+    fragment = _squeezed(v2["fragments"]["issue-claim"])
+    assert "비었거나 이미 이 세션 것이거나 그 세션이 종료됐으면" in fragment
+    assert "--assignee $CLAUNCH_SESSION" in fragment
+    assert "JOINED: $CLAUNCH_SESSION" in fragment
+
+    # one copy in the source: the four sites read the fragment, not a retype
+    source = _squeezed(V2.read_text(encoding="utf-8"))
+    assert source.count("비었거나 이미 이 세션 것이거나 그 세션이 종료됐으면") == 1
+
+    chart = _chart()
+    wanted = ("intake-issue", "issue-auto", "issue-adopt", "issue-create")
+    prompts: dict = {}
+    for node in chart.nodes.values():
+        text = (node.props or {}).get("prompt")
+        if node.label in wanted and text:
+            prompts.setdefault(node.label, _squeezed(text))
+    assert set(prompts) == set(wanted)
+    for label in wanted:
+        assert "${frag:issue-claim}" in v2["nodes"][label]["prompt"], label
+        prompt = prompts[label]
+        assert "--assignee $CLAUNCH_SESSION" in prompt, label
+        assert "그 assignee를 덮지 않고 join한다" in prompt, label
+        assert "JOINED: $CLAUNCH_SESSION" in prompt, label
+
+    # intake-issue: the take precedes the round-start transition, and the
+    # prompt says why the assignee has to be on the board at all
+    prompt = prompts["intake-issue"]
+    join_at = prompt.index("그 assignee를 덮지 않고 join한다")
+    assert join_at < prompt.index("--status in_progress --external-ref <run id>/<id>", join_at)
+    assert "in_review_probe" in prompt
+    assert "assignee" in v2["nodes"]["intake-issue"]["done_when"]
+
+    # the adopted issue is read once: the fragment's show is the only one
+    assert prompts["issue-adopt"].count("claunch beads show <id> --json") == 1
+    # the create site's done_when holds on the join branch, which transits nothing
+    create_done = v2["nodes"]["issue-create"]["done_when"]
+    assert "take면 in_progress 전이" in create_done
+    assert "join이면 JOINED 코멘트" in create_done
+
+
 def test_the_round_start_fyi_goes_to_the_parent_not_the_leader():
     """claunch-az237.26 (th-778d94 m-640c244d): the round-start fyi and the
     canonical-rule conflict check went to the leader, and improv-leader-v2 has
