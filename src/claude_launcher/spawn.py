@@ -92,6 +92,7 @@ from . import (
     workspaces,
     worktree as worktree_mod,
 )
+from .reposync import DEFAULT_BRANCHES as TRUNK_BRANCHES
 
 #: Policy defaults. Permissive enough that spawning works out of the box,
 #: restrictive enough that a child is always recognisably a copy of its
@@ -962,6 +963,79 @@ def _fork_parents_conversation(child: dict, parent: dict, request: dict) -> None
 
 
 
+def stack_base(cwd: str, parent: str, request: dict) -> str:
+    """The branch a child's new checkout should begin on when nobody said.
+
+    ``make_worktree`` cuts a child's branch from the trunk unless its caller
+    names a start, and a tree only records ``base_branch`` when a start was
+    named (claunch-fnu6g A). Callers that *do* have a working branch of their
+    own — a worker spawning a child that belongs on its branch — had to spell
+    ``rebase_onto`` by hand in prose, and a caller that forgot left a tree the
+    landing rule cannot read (claunch-lf9ks). This is that decision, in one
+    place, for every spawn caller.
+
+    It answers the branch the parent is working on, and only when that is
+    really its line of work. The evidence is three facts, and a branch name
+    is not one of them (claunch-lf9ks rework — a name is typed by a person,
+    and matching a session prefix does not make a branch a stack):
+
+    * it stands in a **linked worktree**. A session working in the main
+      checkout has no worktree branch of its own, and cutting a child from
+      whatever that checkout has checked out is exactly the leak
+      claunch-spawn-base-head-3jjn names: a main checkout off the trunk would
+      quietly become every child's base. The main checkout's HEAD is never a
+      base.
+    * that checkout's branch is **not the trunk** (``master``/``main``,
+      :data:`claunch_launcher.reposync.DEFAULT_BRANCHES`). A checkout on the
+      trunk is working where everyone works; nothing is stacked on it.
+    * the child is not marked ``relation: independent`` in its cflow inputs.
+      An independent child lands in the leader's queue on the trunk, so
+      stacking it on its parent would route its landing to the wrong target.
+      Absent means the workflow default, stacked, which is what this fills.
+    * the branch still exists in the repository the child is being cut in.
+      A child moved to another workspace is cut in that workspace's
+      repository, where the parent's branch may not exist at all — there is
+      nothing to start from, so nothing is claimed.
+
+    A parent whose branch is not named after it is still a parent with a
+    branch: a person may have checked the session out on ``s7435-y-slug`` or
+    any other name, and the stack is the fact of the checkout, not the
+    spelling. ``stack_base`` therefore never reads the name.
+
+    Empty means "no base", which is what a caller that names nothing gets
+    today: the checkout is cut as before and no ``base_branch`` is recorded.
+    """
+    if str(request.get("rebase_onto") or "") or str(request.get("branch_from") or ""):
+        return ""
+    inputs = request.get("cflow_inputs")
+    if isinstance(inputs, dict) and str(inputs.get("relation") or "") == "independent":
+        return ""
+    parent = str(parent or "")
+    if not parent or not cwd:
+        return ""
+    if not worktree_mod.is_linked_worktree(cwd):
+        return ""
+    branch = worktree_mod.current_branch(Path(cwd))
+    if not branch or branch in TRUNK_BRANCHES:
+        return ""
+    if not _branch_here(cwd, branch):
+        return ""
+    return branch
+
+
+def _branch_here(cwd: str, branch: str) -> bool:
+    """Whether ``branch`` is a local branch of the repository ``cwd`` is in."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", cwd, "show-ref", "--verify", "--quiet",
+             f"refs/heads/{branch}"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
 def make_worktree(
     child: dict, request: dict, *, parent: str = "", name: str = ""
 ) -> dict:
@@ -985,6 +1059,11 @@ def make_worktree(
     a commit or another worktree -- and refuses a name that already exists
     (see :func:`claude_launcher.worktree.resolve`).
 
+    A caller that names no start gets one derived from its own branch when it
+    has one (:func:`stack_base`). The derived value is passed as ``cut_from``,
+    so it applies only to a branch that is being cut: a checkout that already
+    exists keeps its branch and is never rebased by a guess.
+
     **This is the one place a child gets a directory that is nobody's
     workspace**, and it is allowed for the same reason ``allow_workspace`` is:
     the checkout is derived from the repository the parent is already in, not
@@ -1002,17 +1081,24 @@ def make_worktree(
         return child
     if wanted == AUTO_WORKTREE:
         wanted = worktree_mod.child_name(parent, name)
+    rebase_onto = str(request.get("rebase_onto") or "")
+    branch_from = str(request.get("branch_from") or "")
+    # What the caller named wins; a derived start only fills a silence and
+    # only cuts a branch that does not exist yet (see stack_base).
+    derived = "" if (rebase_onto or branch_from) else stack_base(
+        str(child.get("cwd") or ""), parent, request)
     tree = worktree_mod.resolve(
         child.get("cwd") or "",
         wanted,
-        rebase_onto=str(request.get("rebase_onto") or ""),
-        branch_from=str(request.get("branch_from") or ""),
+        rebase_onto=rebase_onto,
+        branch_from=branch_from,
+        cut_from=derived,
     )
     if tree is not None:
         child["cwd"] = str(tree.path)
         # The daemon's record of where this child works and what its tree was
         # cut from (claunch-fnu6g A); the manager makes the child its owner.
-        base = str(request.get("rebase_onto") or request.get("branch_from") or "")
+        base = rebase_onto or branch_from or derived
         child["location"] = {
             "path": str(tree.path),
             "source": "spawn-worktree",
