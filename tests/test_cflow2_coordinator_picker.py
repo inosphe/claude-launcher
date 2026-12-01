@@ -135,13 +135,28 @@ def test_complete_after_review_reaches_closed(d):
     # review first: review-result pushes the reviewed record
     d.pick("issue", {"issue": "job-A", "action": "review"})
     d.report("register", value={"key": "b#job-A"})
-    d.report("review-result")
+    d.report("review-result", {"passed": True})
     d.back_to_picker()
     # now complete passes the evidence gate and reaches the closed check
     d.pick("issue", {"issue": "job-A", "action": "complete"})
     d.report("register", value={"key": "b#job-A"})
     assert d.find("tasks", "closed")
     d.find("tasks", "review-result", must_not=True)
+
+
+def test_review_that_asked_for_rework_does_not_open_the_gate(d):
+    # a review that found deficiencies and re-instructed the worker is not a
+    # pass: it reports passed=False and records no reviewed evidence.
+    d.report("coordinate", value={"stop_request": ""})
+    d.pick("issue", {"issue": "job-A", "action": "review"})
+    d.report("register", value={"key": "b#job-A"})
+    d.report("review-result", {"passed": False})
+    d.back_to_picker()
+    # complete must still route to review-result, never to closed
+    d.pick("issue", {"issue": "job-A", "action": "complete"})
+    d.report("register", value={"key": "b#job-A"})
+    assert d.find("tasks", "review-result")
+    d.find("tasks", "closed", must_not=True)
 
 
 def test_resume_generation_key_is_a_second_record(d):

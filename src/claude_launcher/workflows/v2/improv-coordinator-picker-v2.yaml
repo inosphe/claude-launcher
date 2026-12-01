@@ -70,10 +70,6 @@ collections:
       initial: active
       settled: [done, deferred]
     access: {push: [driver], set: [driver], remove: []}
-  registered:
-    kind: log
-    item: {name: str}
-    access: {push: [driver]}
   # 검토 통과 기록. complete의 증거 게이트가 fresh('reviewed', key)로 읽는다 —
   # jobs[key].evidence는 식으로 색인할 수 없어 게이트 근거로 쓰지 않는다.
   reviewed:
@@ -234,9 +230,6 @@ procedures:
         do:
           - at: leave
             when: "$outcome == 'ok'"
-            push: {to: registered, item: {name: "$result.register.value.key"}}
-          - at: leave
-            when: "$outcome == 'ok'"
             push: {to: jobs, item: {key: "$result.register.value.key", board: "$params.board", issue: "$params.issue"}}
       investigate:
         title: 일감 조사와 요구 구체화
@@ -280,11 +273,14 @@ procedures:
           대조한다. 전달된 요약만으로 완료 판정하지 않는다. 부족한 부분은 구체적으로
           보드에 기록하고 담당 워커에 재지시한다. 범위 변경은 기존 작업 처분도 명시한다.
           완료 보고가 와도 실제 보드·Git·제품 동작을 확인한다.
-        done_when: 해당 일감의 검토 결과와 재작업 또는 완료 근거가 보드에 있다.
+          재지시 없이 완료 근거가 확인되면 passed=true로, 부족을 찾아 재지시했으면 passed=false로 보고한다. passed=false는 검토 통과가 아니며 증거 게이트(reviewed)에 기록되지 않는다.
+        done_when: 해당 일감의 검토 결과가 보드에 있고, 통과 여부가 passed=true(재지시 없음)/false(재지시함)로 보고되었다.
+        returns:
+          ok: {passed: bool}
         effects: [fs.read, board.write, mesh.send]
         do:
           - at: leave
-            when: "$outcome == 'ok'"
+            when: "$outcome == 'ok' and $result['review-result'].value.passed"
             push: {to: reviewed, item: {name: "$result.register.value.key"}}
       recover:
         title: 일감 진행 실패 확인
@@ -418,8 +414,10 @@ body:
             undecided_max: 3
             probe: |
               since=$(date -u -d '5 minutes ago' +%FT%TZ) || exit 2
-              closed=$(claunch beads list --all --closed-after "$since" --json --brief -n 1) || exit 2
-              new=$(claunch beads list --status open --no-assignee --created-after "$since" --json --brief -n 1) || exit 2
+              board="$CFLOW_IN_BOARD"
+              if [ -z "$board" ]; then board="$PWD"; fi
+              closed=$(claunch beads --board-cwd "$board" list --all --closed-after "$since" --json --brief -n 1) || exit 2
+              new=$(claunch beads --board-cwd "$board" list --status open --no-assignee --created-after "$since" --json --brief -n 1) || exit 2
               if [ "$closed" != "[]" ] || [ "$new" != "[]" ]; then exit 0; fi
               exit 1
           on:
