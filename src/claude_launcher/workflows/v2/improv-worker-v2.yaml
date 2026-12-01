@@ -1204,7 +1204,7 @@ fragments:
 
   # 이슈를 잡는 판정은 데몬 adoption과 같은 규칙이다 — 비었거나 종료된
   # assignee면 잡고, 살아 있는 다른 세션이 쥐면 덮지 않고 join한다. 잡는
-  # 자리 넷(intake-issue, issue-probe, issue-adopt, issue-create)이 이 조각을
+  # 자리 넷(intake-issue, issue-auto, issue-adopt, issue-create)이 이 조각을
   # 읽는다. 자리마다 따로 적어 두었을 때 intake-issue 하나만 그 문장을 잃어,
   # assignee 없는 이슈를 claimed로 잡은 회차의 착지 요청이 라우팅을 지나지
   # 못했다(claunch-7m40p). 전이 명령은 자리마다 다르므로(회차 시작 전이,
