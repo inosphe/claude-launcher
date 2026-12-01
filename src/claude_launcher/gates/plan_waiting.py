@@ -48,6 +48,19 @@ round before -- a check of work that already landed -- is not a reason to
 hold the next round's start. A row the store wrote before that count
 existed is answered from its ``blockers`` (the decision rows on the user).
 
+``--all-user`` is the settle closure gate's second question
+(claunch-az237.31): what is left that the user does not hold. ``waiting``
+counts the user's rows and says nothing about the rest, so a round whose only
+remaining items are the user's own (an unchosen decision, an unchecked
+verify, an undisposed followup -- ``who: user`` in the store's summary) reads
+exactly like a round that still holds an unfinished step. In the first case
+the plan panel is already asking the person, and the workflow's five-minute
+pause/skip/reject question asks the same person a second time about the same
+wait; in the second the session itself still holds work. So 0 is "nothing is
+left, or every remaining row is the user's", 1 is "a session-held row is
+left", and 2 stays "the summary cannot say": an unreadable summary is never
+folded into "all the user's" (claunch-umf88.2's rule, applied here as well).
+
 A stop is told to the person once (``--notify``, claunch-jw1v2 C). A gate
 that waits on the user and says so only in the run journal is a gate nobody
 reads: the person who owes the plan a choice is looking at tens of sessions.
@@ -219,6 +232,50 @@ def verdict(summary: Optional[Dict[str, Any]], scope: str = "settle") -> int:
     return WAITING if count > 0 else CLEAR
 
 
+def only_user_rows(summary: Optional[Dict[str, Any]]) -> Optional[bool]:
+    """Is every remaining blocker the user's own?
+
+    ``True`` when none are left or every row says ``who: user``; ``False``
+    when a row the session holds is left (or a row the store wrote without a
+    ``who`` -- a row that cannot be named as the user's is not the user's
+    alone); ``None`` when the summary has no ``blockers`` list to judge, or a
+    row is not an object. ``None`` is the answer a caller must not read as
+    ``True``: a summary that cannot say who owes the plan has not shown that
+    nobody else owes it.
+    """
+    if not isinstance(summary, dict):
+        return None
+    rows = summary.get("blockers")
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        if row.get("who") != "user":
+            return False
+    return True
+
+
+def verdict_all_user(summary: Optional[Dict[str, Any]]) -> int:
+    """The exit code when what matters is *who* owes the rest (``--all-user``,
+    claunch-az237.31): ``CLEAR`` when nothing is left or every remaining row is
+    the user's, ``WAITING`` when the session still holds a row, and
+    ``CANNOT_TELL`` when the summary cannot say. Distinct from
+    :func:`verdict`, which answers ``WAITING`` whenever the user owes anything
+    -- a plan of one unchosen decision is ``WAITING`` there and ``CLEAR``
+    here."""
+    only = only_user_rows(summary)
+    if only is None:
+        return CANNOT_TELL
+    return CLEAR if only else WAITING
+
+
+def _session_rows(summary: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The blocker rows that are not the user's (what ``--all-user`` waits on)."""
+    return [r for r in summary.get("blockers") or []
+            if isinstance(r, dict) and r.get("who") != "user"]
+
+
 def _what_waits(summary: Dict[str, Any], scope: str = "settle") -> List[str]:
     """The titles the summary says ``scope`` waits on. The store keeps them
     in ``blockers`` with ``who: user``; a summary without them still counts."""
@@ -230,7 +287,8 @@ def _what_waits(summary: Dict[str, Any], scope: str = "settle") -> List[str]:
     return out
 
 
-def _render(summary: Optional[Dict[str, Any]], code: int, why: str = "", scope: str = "settle") -> str:
+def _render(summary: Optional[Dict[str, Any]], code: int, why: str = "",
+            scope: str = "settle", all_user: bool = False) -> str:
     """One line a reader (and the journal) can act on."""
     if code == ROUND_NOT_OPEN:
         # why already ends "this round's plan is not open yet" for the round
@@ -241,13 +299,24 @@ def _render(summary: Optional[Dict[str, Any]], code: int, why: str = "", scope: 
     if summary is None:
         return f"cannot tell: {why or 'the plan could not be read'}"
     if code == CANNOT_TELL:
+        if all_user:
+            return "cannot tell: the stored summary has no blockers list to judge who owes the plan"
         return "cannot tell: the stored summary has no usable waiting count"
     if code == CLEAR:
+        if all_user:
+            titles = _what_waits(summary, "settle")
+            tail = f": {'; '.join(titles)}" if titles else ""
+            return f"plan clear: what is left is the user's own{tail}"
         if scope == "start":
             rest = summary.get("waiting") or 0
             tail = f" ({rest} closure item(s) wait for the settle gate)" if rest else ""
             return f"plan clear: no decision waits on the user{tail}"
         return "plan clear: nothing waits on the user"
+    if all_user:
+        rows = _session_rows(summary)
+        names = [str(r.get("title") or r.get("id") or "") for r in rows]
+        tail = f": {'; '.join(n for n in names if n)}" if any(names) else ""
+        return f"plan waiting: the session still holds {len(rows)} item(s){tail}"
     titles = _what_waits(summary, scope)
     tail = f": {'; '.join(titles)}" if titles else ""
     what = "decision(s) waiting" if scope == "start" else "plan waiting"
@@ -362,6 +431,13 @@ def main(argv: Optional[List[str]] = None) -> int:
              "gate stops on a new set of items (best effort)",
     )
     parser.add_argument(
+        "--all-user", action="store_true",
+        help="judge the settle closure gate by who owes the rest "
+             "(claunch-az237.31): 0 when nothing is left or every remaining "
+             "blocker is the user's own, 1 when a session-held row is left, 2 "
+             "when the summary cannot say. Settle scope only",
+    )
+    parser.add_argument(
         "--run", default=None,
         help="the run the plan must belong to (default: $CFLOW2_RUN)")
     parser.add_argument(
@@ -377,6 +453,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not session:
         print("cannot tell: no session -- CLAUNCH_SESSION is unset and "
               "--session was not given", file=sys.stderr)
+        return CANNOT_TELL
+    if args.all_user and args.scope != "settle":
+        # One meaning per probe: the start gates already count only the user's
+        # decisions, so "is anything left that is not the user's" says nothing
+        # there. A probe wired this way is misconfigured -- answer 2 so it
+        # takes the conservative path instead of a verdict nobody asked for.
+        print("cannot tell: --all-user judges who owes the settle scope; "
+              f"--scope {args.scope} already counts only the user's decisions",
+              file=sys.stderr)
         return CANNOT_TELL
 
     path = db_path()
@@ -398,14 +483,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         except ValueError:
             rnd = None
     summary, why, not_open = read_plan(path, session, run=run, round=rnd)
-    code = ROUND_NOT_OPEN if not_open else verdict(summary, args.scope)
-    if args.notify:
+    if not_open:
+        code = ROUND_NOT_OPEN
+    elif args.all_user:
+        code = verdict_all_user(summary)
+    else:
+        code = verdict(summary, args.scope)
+    # A notice lists what the *user* owes. Under --all-user a WAITING answer
+    # can be a row only the session holds, and a notice with no items on the
+    # user tells them nothing -- skip it. When the user does owe rows, the
+    # notice is still true and still posted (a CLEAR also goes through, to
+    # forget an earlier notice).
+    tell = True
+    if args.all_user and code == WAITING:
+        tell = bool(summary) and bool(_on_user(summary, "settle"))
+    if args.notify and tell:
         notify_stall(session, summary, code, args.scope)
     if args.json:
         print(json.dumps(summary if summary is not None else {"error": why},
                          ensure_ascii=False))
     else:
-        print(_render(summary, code, why, args.scope),
+        print(_render(summary, code, why, args.scope, all_user=args.all_user),
               file=sys.stdout if code != CANNOT_TELL else sys.stderr)
     return code
 

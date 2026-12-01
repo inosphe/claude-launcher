@@ -250,16 +250,26 @@ def test_a_notice_that_cannot_be_sent_changes_nothing(tmp_path):
 def test_the_start_gates_wait_on_decisions_and_the_settle_gate_on_everything():
     text = WORKER.read_text(encoding="utf-8")
     probes = [line.strip() for line in text.splitlines() if "probe: [claunch, gate, plan-waiting" in line]
-    # start (1) + settle (3): closure-watch, closure-wait-timed and closure-pause-wait.
-    # The last two came with the pause/skip/reject choice (PR #950,
-    # claunch-umf88.1; one five-minute window since claunch-kjh99.2); both wait
-    # in the settle gate, so neither carries --scope.
+    # start (2: plan-wait, record-plan-wait) + settle (4: closure-watch,
+    # closure-wait-timed, closure-pause-wait, closure-gate-precheck-wait).
+    # closure-wait-timed and closure-pause-wait came with the pause/skip/reject
+    # choice (PR #950, claunch-umf88.1; one five-minute window since
+    # claunch-kjh99.2); closure-gate-precheck-wait with the precheck in front of
+    # that window (claunch-umf88.2). All four wait in the settle gate, so none
+    # carries --scope.
     # The design·investigation rounds' record-plan-wait is the second start
     # probe (claunch-az237.14): it sits in round-body's record branch, a path
     # the work round's plan-wait is not on, so each path still has one.
-    assert len(probes) == 5
+    assert len(probes) == 6
     start = [p for p in probes if "--scope, start" in p]
     assert len(start) == 2
+    # --all-user is the settle closure gate's judgment (claunch-az237.31), and
+    # only its precheck and race probe ask it. The other three read 0 as
+    # "nothing is waiting on the user"; folding a round whose remaining rows
+    # are all the user's into 0 there would let plan-wait and
+    # closure-pause-wait pass without the user's answer (부모 s7435의 제약).
+    flagged = [p for p in probes if "--all-user" in p]
+    assert len(flagged) == 2
     for gate_id in ("plan-wait", "record-plan-wait"):
         at = text.index(f"- id: {gate_id}\n")
         assert "--scope, start" in text[at:at + 300]

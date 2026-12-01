@@ -64,6 +64,134 @@ def test_a_summary_that_is_not_a_number_is_not_clear():
 
 
 # --------------------------------------------------------------------------- #
+# who owes it (--all-user, claunch-az237.31): the settle closure gate asks
+# whether anything left is *not* the user's, not whether the user owes anything
+# --------------------------------------------------------------------------- #
+def _blockers(*rows):
+    return {"waiting": sum(1 for r in rows if r.get("who") == "user"),
+            "blockers": list(rows)}
+
+
+def test_a_plan_whose_only_blockers_are_the_users_is_clear_for_all_user():
+    """The shape two real rounds had: every row left is a verify the user must
+    check by hand (s7435-ae round 5, s7435-y's list), so nothing in the plan
+    is the session's to finish."""
+    summary = _blockers({"id": "v1", "kind": "verify", "who": "user"},
+                        {"id": "v2", "kind": "verify", "who": "user"})
+    assert gate.only_user_rows(summary) is True
+    assert gate.verdict_all_user(summary) == gate.CLEAR
+    # the plain verdict is 1 for the same summary: this is the distinction
+    assert gate.verdict(summary) == gate.WAITING
+
+
+def test_a_session_held_row_keeps_the_all_user_gate_waiting():
+    """``waiting`` counts the user's rows and is silent about the session's, so
+    a plan of one session step reads CLEAR there. The new judgment is what
+    tells that round from one whose rows are all the user's."""
+    only_step = _blockers({"id": "s1", "kind": "step", "who": "session"})
+    assert gate.verdict(only_step) == gate.CLEAR
+    assert gate.verdict_all_user(only_step) == gate.WAITING
+
+    mixed = _blockers({"id": "c1", "kind": "decision", "who": "user"},
+                      {"id": "s1", "kind": "step", "who": "session"})
+    assert gate.verdict(mixed) == gate.WAITING
+    assert gate.verdict_all_user(mixed) == gate.WAITING
+
+
+def test_a_plan_with_nothing_left_is_clear_for_all_user():
+    """Every remaining row is the user's, vacuously: nobody else owes it."""
+    assert gate.only_user_rows({"waiting": 0, "blockers": []}) is True
+    assert gate.verdict_all_user({"waiting": 0, "blockers": []}) == gate.CLEAR
+    # a summary from before blockers existed has no answer for this question
+    assert gate.verdict_all_user({"waiting": 0}) == gate.CANNOT_TELL
+
+
+def test_an_unreadable_summary_is_never_all_the_users():
+    """claunch-umf88.2's rule, applied here: an answer the gate could not read
+    goes to the five-minute race, never to "nobody else owes it"."""
+    assert gate.only_user_rows(None) is None
+    assert gate.verdict_all_user(None) == gate.CANNOT_TELL
+    assert gate.verdict_all_user({"waiting": 1}) == gate.CANNOT_TELL
+    assert gate.only_user_rows({"waiting": 1, "blockers": "v1"}) is None
+    assert gate.verdict_all_user({"waiting": 1, "blockers": ["v1"]}) == gate.CANNOT_TELL
+
+
+def test_a_row_the_store_wrote_without_who_is_not_the_users():
+    """The store writes ``who`` on every blocker. A row without one cannot be
+    named as the user's, so it keeps the gate waiting (the race, the old path)."""
+    assert gate.only_user_rows(_blockers({"id": "x", "kind": "verify"})) is False
+    assert gate.verdict_all_user(_blockers({"id": "x", "kind": "verify"})) == gate.WAITING
+
+
+def test_main_with_all_user_judges_the_store_by_who_owes_it(capsys):
+    _plan("s1", steps=[
+        {"id": "s1", "kind": "step", "title": "구현", "status": "done"}],
+        closure=[{"id": "v1", "kind": "verify", "title": "재기동 뒤 화면 확인"}])
+    assert gate.main(["--session", "s1"]) == gate.WAITING
+    assert capsys.readouterr().out.startswith("plan waiting: 1")
+    assert gate.main(["--session", "s1", "--all-user"]) == gate.CLEAR
+    out = capsys.readouterr().out
+    assert out.startswith("plan clear: what is left is the user's own")
+    assert "v1 재기동 뒤 화면 확인" in out
+    # the same plan with a step still open is the session's, not the user's
+    store = plan_store.PlanStore(paths.daemon_dir() / gate.DB_NAME)
+    store.set("s1", "s1", store.get("s1")["revision"], title="round",
+              steps=[{"id": "s1", "kind": "step", "title": "구현", "status": "doing"}],
+              closure=[{"id": "v1", "kind": "verify", "title": "재기동 뒤 화면 확인"}])
+    assert gate.main(["--session", "s1", "--all-user"]) == gate.WAITING
+    out = capsys.readouterr().out
+    assert out.startswith("plan waiting: the session still holds 1 item(s)")
+    assert "구현" in out
+
+
+def test_the_flag_less_gate_still_reads_an_all_user_plan_as_waiting(capsys):
+    """부모 s7435의 제약: exit 0을 내는 「전부 사용자 몫」 판정은 `--all-user`를
+    준 호출에만 있다. 워크플로의 다른 호출부(`plan-wait`·`record-plan-wait`의
+    `--scope start`, `closure-watch`, `closure-pause-wait`)는 플래그 없이 같은
+    게이트를 재고 0을 「미결 없음」으로만 읽으므로, 그 자리에서 전부 who=user인
+    회차가 0으로 접히면 사용자의 답을 기다리지 않고 회차가 진행된다. 플래그
+    없는 호출의 exit 코드와 출력은 종전 그대로다."""
+    _plan("s1", steps=[
+        {"id": "s1", "kind": "step", "title": "구현", "status": "done"}],
+        closure=[{"id": "v1", "kind": "verify", "title": "재기동 뒤 화면 확인"}])
+    assert gate.main(["--session", "s1"]) == gate.WAITING
+    assert capsys.readouterr().out.startswith("plan waiting: 1: v1 재기동 뒤 화면 확인")
+
+
+def test_all_user_notifies_only_when_the_user_owes_rows(monkeypatch, capsys):
+    """`--notify`는 사용자가 빚진 항목을 알린다. `--all-user`의 WAITING은 세션
+    몫 행만 있어도 서므로, 그때 목록이 빈 알림을 사람에게 보내지 않는다. 사용자
+    행이 함께 있으면 종전대로 알린다."""
+    from claude_launcher.gates import plan_waiting as impl
+
+    told = []
+    monkeypatch.setattr(impl, "notify_stall",
+                        lambda session, summary, code, scope: told.append(code) or "posted")
+    _plan("s1")
+    store = plan_store.PlanStore(paths.daemon_dir() / gate.DB_NAME)
+    # 세션 몫 행만 남은 계획 — --all-user는 1, 알릴 사용자 항목은 없다
+    store.set("s1", "s1", store.get("s1")["revision"], title="round",
+              steps=[{"id": "s1", "kind": "step", "title": "구현", "status": "doing"}])
+    assert gate.main(["--session", "s1", "--all-user", "--notify"]) == gate.WAITING
+    assert told == []
+    # 사용자가 빚진 verify가 함께 있으면 알린다
+    store.set("s1", "s1", store.get("s1")["revision"], title="round",
+              steps=[{"id": "s1", "kind": "step", "title": "구현", "status": "doing"}],
+              closure=[{"id": "v1", "kind": "verify", "title": "재기동 뒤 화면 확인"}])
+    assert gate.main(["--session", "s1", "--all-user", "--notify"]) == gate.WAITING
+    assert told == [gate.WAITING]
+
+
+def test_all_user_is_refused_for_the_start_scope(capsys):
+    """One meaning per probe: the start gates already count only the user's
+    decisions, so the question has no answer there -- a probe wired that way
+    answers 2 and takes the conservative path."""
+    _plan("s1")
+    assert gate.main(["--session", "s1", "--all-user", "--scope", "start"]) == gate.CANNOT_TELL
+    assert "--all-user" in capsys.readouterr().err
+
+
+# --------------------------------------------------------------------------- #
 # the store, read as the daemon writes it
 # --------------------------------------------------------------------------- #
 def _plan(session="s1", steps=None, closure=None):
