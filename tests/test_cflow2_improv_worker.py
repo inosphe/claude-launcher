@@ -5490,9 +5490,9 @@ _REVIEWED = {"modules": ["tests/test_mesh.py"], "surfaces": "관련 표면 없�
 #: decided at entry (claunch-dkoie), not read off the review.
 _REVIEWED_PREVIEW = dict(_REVIEWED)
 
-#: What tests-launch reports back (claunch-fnu6g.8): the run it launched or
-#: attached to, at the fixed paths tests-wait probes.
-_LAUNCHED = {"done": "/scratch/targeted-launch.exit", "pid": 4242,
+#: What tests-launch reports back (claunch-fnu6g.8, claunch-asfp8): the run it
+#: launched or attached to, at the stamp path its launch's pointer names.
+_LAUNCHED = {"done": "/scratch/targeted-launch-20261202T010203.exit", "pid": 4242,
              "launched": True, "attached": False, "branch": "s-branch"}
 
 
@@ -5696,26 +5696,31 @@ def test_the_launch_flag_folds_from_the_measured_kind(tmp_path, measure, expecte
 
 
 def test_the_launch_owner_is_named_in_one_place():
-    """Static shape (claunch-fnu6g.8, parent condition 1): implement launches
-    in the result-wait form and does not wait; tests-launch attaches to the
-    same fixed files and launches only when there is nothing to attach to.
-    Both sides name the same two paths, and the loop starts at tests-launch —
-    before the join, so the wait cannot wait on a run nobody started."""
+    """Static shape (claunch-fnu6g.8, claunch-asfp8): implement launches in the
+    result-wait form and does not wait; tests-launch attaches to the run its
+    pointer names and launches only when this round has none. The done name
+    carries the launch's stamp and the pointer is written *before* the command,
+    so the previous round's done file is never read as this round's result."""
     work = {n.label: n for n in layers.load("improv-work-v2").nodes.values()}
     impl = work["implement"].get("prompt") or ""
-    assert "targeted-launch.exit" in impl and "targeted-launch.pid" in impl
+    assert "targeted-launch-$stamp.exit" in impl
+    assert "targeted-launch.current" in impl
     assert "기다리지 않는다" in impl
+    # the pointer is written before the command starts (the parent's condition)
+    assert impl.index("targeted-launch.current.tmp") < impl.index("<표적 명령>")
 
     worker = layers.load("improv-worker-v2")
     launches = [n for n in worker.nodes.values() if n.label == "tests-launch"]
     assert launches, "tests-launch is gone"
     for launch in launches:
         prompt = launch.get("prompt") or ""
-        # the fixed paths are per measurement now (claunch-dkoie): the direct
-        # path keeps targeted-launch.*, the preview path uses preview-launch.*
-        assert "targeted-launch.exit" in prompt and "targeted-launch.pid" in prompt
-        assert "preview-launch.exit" in prompt
+        # the pointers are per measurement (claunch-dkoie): the direct path
+        # names targeted-launch.current, the preview path preview-launch.current
+        assert "targeted-launch.current" in prompt
+        assert "preview-launch.current" in prompt
+        assert "targeted-done --current" in prompt
         assert "다시 띄우지 않는다" in prompt
+        assert prompt.index("<measure>-launch.current.tmp") < prompt.index("<측정 명령>")
 
     chart = _chart()
     # both measurement procedures start with tests-launch and then join the
@@ -5732,6 +5737,20 @@ def test_the_launch_owner_is_named_in_one_place():
         labels = [n.label for n in steps]
         assert labels[0] == "tests-launch", labels
         assert labels[1] == "tests-join", labels
+
+
+def test_test_continued_records_the_pointer_named_done_path():
+    """claunch-asfp8: the pending record's ``done`` is the stamp path the
+    launch's pointer names. The watch keeps polling that path, so a re-launch
+    under a fixed name would have swapped the file under the record."""
+    doc = _tracked_yaml(V2)
+    node = doc["nodes"]["test-continued"]
+    prompt = node["prompt"]
+    assert "<measure>-launch.current" in prompt
+    assert "포인터" in prompt and "지어내지 않는다" in prompt
+    [push] = [step for step in node["do"] if "push" in step]
+    assert push["push"]["to"] == "pending_tests"
+    assert push["push"]["item"]["done"] == "$result['test-continued'].value.done"
 
 
 def test_a_header_bar_skip_goes_to_the_pending_queue_as_skipped(tmp_path, monkeypatch):
@@ -6393,17 +6412,22 @@ def test_the_entry_calculation_uses_argv_only_and_folds_to_preview():
     assert fallback, "the failed calculation must fold to preview"
 
 
-def test_the_two_procedures_probe_different_fixed_paths():
-    """Completion criterion 6: each procedure waits on its own done/pid pair,
-    so a preview round cannot read a targeted run's file (or the reverse)."""
+def test_the_two_procedures_probe_different_pointers():
+    """Completion criterion 6 (claunch-asfp8): each procedure waits on its own
+    pointer, so a preview round cannot read a targeted run's file (or the
+    reverse), and neither probe names a fixed done path -- the done name
+    carries the launch's stamp."""
     chart = _chart()
     waits = {str(n.get("probe") or ""): n.id
              for n in chart.nodes.values() if n.type == "wait"}
-    preview = [p for p in waits if "preview-launch.exit" in p]
-    targeted = [p for p in waits if "targeted-launch.exit" in p]
+    preview = [p for p in waits if "preview-launch.current" in p]
+    targeted = [p for p in waits if "targeted-launch.current" in p]
     assert len(preview) == 1 and len(targeted) == 1, waits
-    assert "preview-launch.pid" in preview[0] and "targeted-launch.pid" not in preview[0]
-    assert "targeted-launch.pid" in targeted[0] and "preview-launch.pid" not in targeted[0]
+    assert "targeted-launch" not in preview[0].replace("preview-launch.current", "")
+    assert "preview-launch" not in targeted[0].replace("targeted-launch.current", "")
+    for probe in (preview[0], targeted[0]):
+        assert "targeted-done --current" in probe
+        assert ".exit" not in probe and ".pid" not in probe, probe
 
 
 def test_pending_measure_copies_the_entry_value_or_blanks_the_skip():

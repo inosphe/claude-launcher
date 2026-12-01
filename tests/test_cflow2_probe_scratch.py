@@ -2,7 +2,7 @@
 
 The daemon clock runs probes, and its own environment is not a session's: it
 has no ``CLAUNCH_SCRATCH``. improv-worker-v2's ``tests-wait`` probe names it --
-``claunch gate targeted-done --done "$CLAUNCH_SCRATCH/targeted-launch.exit"``
+``claunch gate targeted-done --current "$CLAUNCH_SCRATCH/targeted-launch.current"``
 -- so with nothing to expand the gate was asked about ``""``, answered
 ``cannot tell`` (2) without a word, and three of those (90 s) sent a round to
 ``tests-cannot-tell`` while its targeted run was still going.
@@ -19,8 +19,9 @@ pin both halves of that decision:
 
 The second half matters as much as the first: folding "no scratch" into a
 successful answer would be the same kind of false green this issue is about.
-The last test reads the real workflow below, so a change to the probe's
-wording is seen here instead of only in the workflow file.
+The last test reads the packaged ``workflows/v2/improv-worker-v2.yaml`` (the
+definition a daemon re-pins at start), so a change to the probe's wording is
+seen here instead of only in the workflow file.
 """
 
 from __future__ import annotations
@@ -55,13 +56,6 @@ CHART = "cflow: 2\nname: t\n" + textwrap.dedent(
           - fin
     """
 )
-
-#: The probe improv-worker-v2's ``tests-wait`` declares, as the engine runs it.
-TESTS_WAIT_PROBE = (
-    'claunch gate targeted-done --done "$CLAUNCH_SCRATCH/targeted-launch.exit" '
-    '--pid 0'
-)
-
 
 def _start(tmp_path, driver):
     runtime.start(frontend.compile_text(CHART), cwd=str(tmp_path), scope=SCOPE,
@@ -174,9 +168,12 @@ def test_the_tests_wait_probe_string_is_the_one_this_fix_serves():
     )
     probes = [
         probe for probe in _tests_wait_probes(doc, [])
-        if "targeted-launch.exit" in _probe_text(probe)
+        if "targeted-launch.current" in _probe_text(probe)
     ]
-    assert probes, "improv-worker-v2 has no wait probe naming targeted-launch.exit"
+    assert probes, "improv-worker-v2 has no wait probe naming targeted-launch.current"
     probe = _probe_text(probes[0])
     assert "$CLAUNCH_SCRATCH/" in probe
-    assert "targeted-launch.pid" in probe
+    # the pointer names this round's done file (claunch-asfp8); a probe that
+    # named a fixed done path would read the previous round's result
+    assert "targeted-done --current" in probe
+    assert ".exit" not in probe and ".pid" not in probe, probe
