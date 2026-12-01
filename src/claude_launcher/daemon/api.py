@@ -15386,8 +15386,34 @@ _STATE_WORDS = {
 #: Names per read up to which the anomaly check rides the answer
 #: (claunch-tyuio). Above it the read is the walk itself -- a broad
 #: `state=ended`/`all` page -- and re-judging every row would put back the
-#: cost the lists exist to remove. Those reads are corrected by the next
-#: membership change, which rebuilds the lists outright.
+#: cost the lists exist to remove.
+#:
+#: Such a read is not corrected by itself. Two things rebuild the lists: a
+#: membership change (create, drop, restore, respawn), and a read of the
+#: partition a missed name is still filed under -- the second only while that
+#: read's pool is within this cap, because a read over the cap skips the check
+#: too. A large partition gone stale (``killed`` held 7,976 records when this
+#: was written) therefore waits for the next membership change; reading it
+#: re-judges nothing.
+#:
+#: The check compares the rows the index returned and nothing else
+#: (:func:`_stale_state_names` is given that pool), so a transition the
+#: lists missed is covered unequally in its two directions:
+#:
+#: * **out of** the partition being read -- the index still files the name
+#:   there, so the row is in the pool, the disagreement is seen, and one
+#:   rebuild answers correctly before the page is served;
+#: * **into** the partition being read -- the index does not file the name
+#:   there, so the row never enters the pool and nothing judges it: this
+#:   page, and its ``counts``, leave it out until a rebuild happens (by either
+#:   way above, with the same cap exception). No part of this request can
+#:   notice.
+#:
+#: So a write that flips a state field has to keep going through
+#: ``session._StateNotified.__setattr__`` (or ``SessionManager.note_state``):
+#: ``object.__setattr__`` on one of ``STATE_FIELDS`` skips both and lands in
+#: the second case. ``tests/test_session_state_lists.py`` pins each direction
+#: with its own test.
 _STATE_CHECK_MAX = 1000
 
 
@@ -15413,8 +15439,12 @@ def _stale_state_names(lists, pool) -> List[str]:
     serve -- never on every request -- and only while that is a small set:
     a broad ``state=ended``/``all`` read is the walk itself, and re-judging
     every row would put back the cost the lists exist to remove
-    (:data:`_STATE_CHECK_MAX`; those reads are corrected by the next
-    membership change, which rebuilds the lists).
+    (:data:`_STATE_CHECK_MAX`; those reads are corrected by the next rebuild).
+
+    Only the rows the lists handed over are judged, so a name the lists do
+    not hold is not here to be judged: a record that moved *into* the
+    partition being read is absent from the page rather than caught by it.
+    :data:`_STATE_CHECK_MAX` gives the two directions in full.
     """
     if len(pool) > _STATE_CHECK_MAX:
         return []

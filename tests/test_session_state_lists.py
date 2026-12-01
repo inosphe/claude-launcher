@@ -14,8 +14,11 @@ Three things are pinned:
 * the transitions reach the lists -- through the attribute hook the manager
   attaches when a record enters the registry, and through the manager's own
   note at the transitions it knows by name;
-* the answer is still right when they do not -- one rebuild at the anomaly,
-  and a refusal instead of a page the lists cannot explain.
+* a missed transition -- one that bypassed both the hook and the manager's
+  named notes -- is corrected from the page being read only in the direction
+  that leaves the record still filed under it; the other direction is pinned
+  as the gap it is (the row stays out of that page until a rebuild), not as a
+  correction it does not get.
 """
 
 from __future__ import annotations
@@ -275,24 +278,59 @@ def test_the_rail_poll_does_not_assemble_the_registry(home, monkeypatch):
     asyncio.run(run())
 
 
-def test_a_stale_list_is_rebuilt_once_and_a_lie_is_refused(home, monkeypatch):
-    """One rebuild at the anomaly, never a check per request; and when the
-    rebuild agrees with neither, the answer is refused rather than served."""
+def test_a_bypass_is_corrected_when_the_record_left_the_partition_being_read(home):
+    """The direction the page check covers: the lists still file the record
+    under the state being read, so the row is in the pool, the disagreement
+    is seen, and one rebuild answers correctly (the row is simply gone from
+    that page). One rebuild at the anomaly, never a check per request; a
+    rebuild that still disagrees is refused rather than served
+    (``test_the_route_refuses_when_the_rebuilt_lists_still_disagree``). The
+    other direction is
+    ``test_a_bypass_leaves_the_record_out_when_it_entered_the_partition_being_read``."""
 
     async def run():
         mgr = _manager()
         record = _dead(mgr, "killed", T0, exit_code=0)
         assert mgr.state_lists().names(session_mod.CATEGORY_KILLED) == ["killed"]
-        # A path that wrote the field without the hook: the lists still say
-        # killed, the record is archived. The read notices, rebuilds once,
-        # and answers correctly -- "killed" is simply gone.
-        record.__dict__["_state_hook"] = None
+        # The hook is attached; object.__setattr__ is the write that skips it.
+        # The lists still say killed, the record is archived.
         object.__setattr__(record, "archived_at", T0)
         client, get = await _client(mgr)
         try:
             doc = await get("/api/sessions?view=rail&state=killed")
             assert doc["sessions"] == []
             assert mgr.state_lists().names(session_mod.CATEGORY_ARCHIVED) == ["killed"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_bypass_leaves_the_record_out_when_it_entered_the_partition_being_read(home):
+    """The direction the page check cannot cover: the lists do not file the
+    record under the state it moved into, so the row never enters the pool,
+    nothing judges it, and this page and its ``counts`` leave it out -- the
+    stale filing still counts it under the state it left. A rebuild brings it
+    in; here a membership change is the trigger. A read of the partition the
+    name is still filed under is the other trigger -- that is the mechanism
+    the test above shows -- and it works only while that read's pool is within
+    ``_STATE_CHECK_MAX``."""
+
+    async def run():
+        mgr = _manager()
+        record = _dead(mgr, "one", T0, exit_code=0)          # killed
+        assert mgr.state_lists().names(session_mod.CATEGORY_KILLED) == ["one"]
+        object.__setattr__(record, "held_at", T0)            # killed -> hold, silently
+        assert session_mod.session_category(record) == session_mod.CATEGORY_HOLD
+        client, get = await _client(mgr)
+        try:
+            doc = await get("/api/sessions?view=rail&state=hold")
+            assert doc["sessions"] == []
+            assert doc["counts"] == {"killed": 1, "current": 1}
+            _dead(mgr, "second", LATER, exit_code=0)         # a membership change
+            doc = await get("/api/sessions?view=rail&state=hold")
+            assert [row["name"] for row in doc["sessions"]] == ["one"]
+            assert doc["counts"]["hold"] == 1
         finally:
             await client.close()
 

@@ -31,12 +31,30 @@ request:
 * **In-place transitions** -- every path that flips a record's state calls
   ``manager.note_state()``, which moves one name in O(1).
 
-A transition path that forgets is what this design must not lose to, so the
-answer is checked at the page: the rows about to be drawn are re-judged
-against :func:`session_category`, one rebuild is tried, and a mismatch after
-that is raised rather than answered (see ``daemon/api.py``'s
-``_stale_state_names``). Rebuilding on every request instead would cost the
-very walk this module exists to remove.
+A transition path that forgets is what this design must not lose to. What a
+forgotten transition does to a page depends on which way it moved the record,
+and the page check covers the two directions unequally:
+
+* **out of** the partition being read -- this cache still files the name
+  there, so the read asks for the record, re-judges it against
+  :func:`session_category`, and one rebuild corrects the page before it is
+  served (a mismatch the rebuild cannot explain is raised, not answered);
+* **into** the partition being read -- this cache does not file the name
+  there, so the read never asks for the record and has nothing to judge:
+  that page and its ``counts`` leave the row out until the next rebuild. A
+  membership change (create, drop, restore, respawn) rebuilds; so does a read
+  of the partition the name is still filed under, but only while that read's
+  pool is within ``daemon/api.py``'s ``_STATE_CHECK_MAX`` -- a read over the
+  cap skips the check, so a large partition gone stale waits for the next
+  membership change.
+
+So ``object.__setattr__`` on a state field, which skips
+``session._StateNotified.__setattr__`` and the manager's named notes, leaves
+the row missing from the partition it moved into until one of those rebuilds
+happens. Rebuilding on every request instead would cost the very walk this
+module exists to remove. Both directions are pinned in
+``tests/test_session_state_lists.py``, and ``daemon/api.py``'s
+``_STATE_CHECK_MAX`` carries the same split for the cap on the check.
 """
 
 from __future__ import annotations
