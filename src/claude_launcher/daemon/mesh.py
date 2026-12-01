@@ -7169,13 +7169,17 @@ class MeshManager:
                 "",
             )
             mine = str(entry["handle"])
-            if not above or above == mine:
+            if above == mine:
                 continue
             # The tree already moved (the caller re-parented before asking
-            # here), and reach follows the tree: note it even when the edge
-            # below turns out to be open, where nothing else would move
-            # (claunch-0mgbu.1).
+            # here), and reach follows the tree: note it in every mesh the
+            # child is in, even when the new parent is not a member of this
+            # one -- a child read as a root among the mesh's roots stops
+            # being one -- and even when the edge below turns out to be open,
+            # where nothing else would move (claunch-0mgbu.1, .1.1).
             self._note_lineage(mesh)
+            if not above:
+                continue
             if mesh.connected(mine, above):
                 continue
             await self.set_member_link(mesh.name, mine, above, enabled=True)

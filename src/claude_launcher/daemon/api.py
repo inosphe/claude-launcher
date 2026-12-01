@@ -17972,20 +17972,39 @@ def _parents(manager: SessionManager) -> Dict[str, Optional[str]]:
     return {s.sdef.name: s.sdef.parent or None for s in manager.list()}
 
 
+def _moved_children(
+    manager: SessionManager, before: Dict[str, Optional[str]]
+) -> Dict[str, Optional[str]]:
+    """The sessions a record removal moved, with the parents they now have.
+
+    Read from the tree itself, so a clear that promotes a child twice (its
+    parent and its grandparent both go) reports it once, to where it ended
+    up. ``before`` is a :func:`_parents` snapshot taken before the removal.
+    """
+    return {
+        name: parent
+        for name, parent in _parents(manager).items()
+        if name in before and before[name] != parent
+    }
+
+
 def _tell_parent_moves(
-    app, before: Dict[str, Optional[str]], *, actor: str = ""
+    app,
+    before: Dict[str, Optional[str]],
+    *,
+    actor: str = "",
+    moved: Optional[Dict[str, Optional[str]]] = None,
 ) -> Dict[str, dict]:
     """Tell every session whose parent differs from ``before`` (a
     :func:`_parents` snapshot) -- the children a record removal moved up to
-    its own parent (:meth:`SessionManager.escalate_children`). Read from the
-    tree itself, so a clear that promotes a child twice (its parent and its
-    grandparent both go) tells it once, from where it was to where it is.
-    Returns ``{child: told}``."""
+    its own parent (:meth:`SessionManager.escalate_children`). The caller may
+    pass the pairs it already read (:func:`_moved_children`) instead of
+    taking the snapshot again. Returns ``{child: told}``."""
     manager: SessionManager = app["manager"]
     told: Dict[str, dict] = {}
-    for name, parent in _parents(manager).items():
-        if name not in before or before[name] == parent:
-            continue
+    for name, parent in (
+        moved if moved is not None else _moved_children(manager, before)
+    ).items():
         told[name] = parent_notice.tell(
             functools.partial(_deliver_to_session, manager),
             child=name, parent=parent, previous=before[name], actor=actor,
@@ -18024,6 +18043,17 @@ async def h_sessions_clear(request: web.Request) -> web.Response:
     signal is not yet ``exited``; a clear issued straight after it would skip
     exactly the sessions it was asked to remove, and look like it had done
     nothing. ``stopped`` names what was shut down on the way through.
+
+    A dropped record's live children are escalated exactly as
+    :meth:`SessionManager.remove` escalates them, and this route finishes
+    that move the way the DELETE route does: the edge each promoted child
+    now needs to its new parent is opened in every mesh the pair share
+    (``connected``, :meth:`MeshManager.link_lineage`), and the child is told
+    (``told``). Reach is computed from the session tree, so the move changes
+    what delivery would do even when that edge was already open and nothing
+    is written — ``link_lineage`` notes the move either way, which is what
+    keeps a broadcast that only became deliverable through the promotion
+    from waiting for the periodic delivery pass (claunch-0mgbu.1).
 
     ``?dry_run=1`` answers the plan instead of carrying it out: the same
     ``removed``/``kept`` lists a plain clear would produce, computed and
@@ -18089,10 +18119,21 @@ async def h_sessions_clear(request: web.Request) -> web.Response:
         )
     before = _parents(manager)
     removed = manager.clear(logs=logs, keep=[k["name"] for k in kept])
-    told = _tell_parent_moves(request.app, before)
+    moved = _moved_children(manager, before)
+    told = _tell_parent_moves(request.app, before, moved=moved)
+    # The promoted sessions need the mesh edge to their new parent for the
+    # same reason the DELETE route opens it (:func:`h_session_delete`): a
+    # child that cannot reach its new parent cannot report to it, and reach
+    # is computed from the session tree, so the move changes what delivery
+    # would do even when the edge was already open and no row is written
+    # (claunch-0mgbu.1). ``parent`` is empty for a child promoted to
+    # top-level; the call still notes the move in its meshes.
+    opened: List[dict] = []
+    for child, parent in moved.items():
+        opened.extend(await mesh.link_lineage(child, parent or ""))
     return json_response(
         {"removed": removed, "kept": kept, "logs": logs, "stopped": stopped,
-         "told": told}
+         "told": told, "connected": opened}
     )
 
 
