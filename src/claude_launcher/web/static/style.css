@@ -3893,15 +3893,16 @@ a.cflow-scope:hover { background: #1d3559; text-decoration: underline; }
    `flex: none` so its height comes out of the terminal, refitted whenever
    renderTermProviderWarn changes it. The "ignore" press is deliberately the
    quieter of the two: it is the one that stops the advice, not the one that
-   acts on it. */
-#term-provider-warn {
+   acts on it. The sweep-script strip (#term-sweep-warn, claunch-jkrxm) is
+   the same strip with text only. */
+#term-provider-warn, #term-sweep-warn {
   display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px;
   flex: none; padding: 5px 14px; font-size: 12px;
   background: #2a2108; border-bottom: 1px solid #6e5000; color: #e3b341;
 }
-#term-provider-warn.hidden { display: none; }
-#term-provider-warn .tpw-mark { flex: none; font-size: 13px; }
-#term-provider-warn .tpw-text {
+#term-provider-warn.hidden, #term-sweep-warn.hidden { display: none; }
+#term-provider-warn .tpw-mark, #term-sweep-warn .tpw-mark { flex: none; font-size: 13px; }
+#term-provider-warn .tpw-text, #term-sweep-warn .tpw-text {
   flex: 1 1 18em; min-width: 0; color: #c9b27a;
 }
 #term-provider-warn .tpw-buttons { display: flex; flex-wrap: wrap; gap: 6px; flex: none; }

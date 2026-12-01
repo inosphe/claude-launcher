@@ -987,6 +987,8 @@ def test_runner_never_turns_an_old_red_receipt_into_a_new_regression(repo, tmp_p
 @pytest.mark.parametrize("setup_fails", [False, True])
 def test_default_runner_prepares_snapshot_dependencies_before_testing(repo, tmp_path, monkeypatch, setup_fails):
     q = queue(tmp_path)
+    # A Python project: the uv sync path is taken only with a pyproject.toml.
+    (repo / "pyproject.toml").write_text("")
     job, _ = enqueue(q, repo, "a")
     tool = tmp_path / "snapshot_sweep.py"
     tool.write_text('''
@@ -1922,7 +1924,7 @@ def test_enqueue_records_the_repositories_own_sweep_module(repo, tmp_path):
     """Inside the package ``__file__`` is not a checkout, so the sweep module is
     resolved from ``--repo`` — the repository whose merge is being verified."""
     (repo / "tools").mkdir()
-    (repo / "tools" / "sweep.py").write_text("")
+    (repo / "tools" / "sweep.py").write_text(HEALTHY_TOOL)
     sha, _ = merge(repo, "a")
     out = subprocess.run([sys.executable, "-m", QUEUE_MODULE, "--database",
                           str(tmp_path / "jobs.sqlite3"), "enqueue", "--repo", str(repo),
@@ -1932,16 +1934,274 @@ def test_enqueue_records_the_repositories_own_sweep_module(repo, tmp_path):
     assert json.loads(out.stdout)["tool"] == str((repo / "tools" / "sweep.py").resolve())
 
 
-def test_enqueue_without_a_sweep_module_is_refused_with_the_flag_to_pass(repo, tmp_path):
-    """A recorded path the runner cannot import retried forever; the missing
-    module is refused where the operator can still act on it."""
-    sha, _ = merge(repo, "a")
-    out = subprocess.run([sys.executable, "-m", QUEUE_MODULE, "--database",
-                          str(tmp_path / "jobs.sqlite3"), "enqueue", "--repo", str(repo),
-                          "--merge", sha, "--issue", "a", "--owner", "leader"],
-                         capture_output=True, text=True)
+#: A sweep module defining every name the runner calls, doing nothing.
+RUNNER_NAMES = ("default_command", "cmd_run", "receipt_path", "is_green")
+HEALTHY_TOOL = "".join(f"def {name}(*a): pass\n" for name in RUNNER_NAMES)
+
+#: The shape of the old gds6 shim (claunch-gc3ry): no runner names, and a
+#: module body that parses ``sys.argv`` and exits. ``touched`` shows it ran.
+EXITING_SHIM = """
+import sys
+from pathlib import Path
+Path(__file__).with_name("touched").write_text("ran")
+def main(argv):
+    return 2
+raise SystemExit(main(sys.argv[1:]))
+"""
+
+#: The shape of the fixed gds6 script (gds6-mb87): ``default_command`` of its
+#: own, the other runner names served by a module ``__getattr__`` from another
+#: file, the command line behind ``__main__``. Nothing binds ``cmd_run``,
+#: ``receipt_path`` or ``is_green`` at module level.
+GETATTR_SCRIPT = """
+import importlib.util
+from pathlib import Path
+RUNNER_API = ("default_command", "cmd_run", "receipt_path", "is_green")
+BORROWED = frozenset(RUNNER_API) - {"default_command"}
+def default_command(session, workers=8):
+    return "bash tools/delayed-sweep-cmd.sh"
+def __getattr__(name):
+    if name not in BORROWED:
+        raise AttributeError(name)
+    def borrowed(*a):
+        return None
+    return borrowed
+def main(argv):
+    return 0
+if __name__ == "__main__":
+    raise SystemExit(main([]))
+"""
+
+
+def _cli_enqueue(repo, tmp_path, name, *extra):
+    sha, _ = merge(repo, name)
+    return subprocess.run([sys.executable, "-m", QUEUE_MODULE, "--database",
+                           str(tmp_path / "jobs.sqlite3"), "enqueue", "--repo", str(repo),
+                           "--merge", sha, "--issue", "a", "--owner", "leader", *extra],
+                          capture_output=True, text=True)
+
+
+def test_enqueue_without_a_sweep_script_records_the_job_skipped(repo, tmp_path):
+    """A repository without ``tools/sweep.py`` defines no sweep (claunch-jkrxm):
+    the merge is recorded, exit 0, and the job ends ``skipped`` at once with
+    the path in its detail -- nothing waits for it and nobody is notified."""
+    out = _cli_enqueue(repo, tmp_path, "a")
+    assert out.returncode == 0, out.stderr
+    row = json.loads(out.stdout)
+    path = str((repo / "tools" / "sweep.py").resolve())
+    assert row["status"] == "skipped" and row["tool"] == path
+    assert row["detail"] == f"sweep script missing: {path}"
+    assert row["notified"] == 1
+    assert mod.script_skip(row) == {"kind": "missing", "path": path, "error": ""}
+    assert "sweep script missing" in out.stderr
+    # The fixed ref exists, so the leader's checkpoint reads the merge as recorded.
+    assert git(repo, "rev-parse", row["ref"]) == row["sha"]
+
+
+def test_enqueue_refuses_an_explicit_tool_that_does_not_exist(repo, tmp_path):
+    out = _cli_enqueue(repo, tmp_path, "a", "--tool", str(tmp_path / "nope.py"))
     assert out.returncode == 2 and out.stdout == ""
-    assert "sweep.py" in out.stderr and "--tool" in out.stderr
+    assert "nope.py" in out.stderr and "--tool" in out.stderr
+
+
+def test_the_leader_checks_read_a_skipped_merge_as_recorded_and_done(repo, tmp_path):
+    """check-enqueued --classify, check-enqueued, check-merges and job-state:
+    the four reads the leader workflow makes after an enqueue."""
+    sha, tip = merge(repo, "a")
+    db = str(tmp_path / "jobs.sqlite3")
+    cli = lambda *a: subprocess.run([sys.executable, "-m", QUEUE_MODULE, "--database", db, *a],
+                                    capture_output=True, text=True)
+    out = cli("enqueue", "--repo", str(repo), "--merge", sha, "--issue", "a", "--owner", "leader")
+    job = json.loads(out.stdout)
+    record = json.dumps({"repo": str(repo), "merges": [{"issue": "a", "tip": tip, "merge_sha": sha}]})
+    classified = cli("check-enqueued", "--classify", "--json", record)
+    assert classified.returncode == 0 and json.loads(classified.stdout)["class"] == "ok"
+    assert cli("check-enqueued", "--json", record).returncode == 0
+    assert cli("check-merges", "--json", record).returncode == 0
+    state = cli("job-state", "--job", job["id"])
+    assert state.returncode == 0 and json.loads(state.stdout) == {
+        "job": job["id"], "status": "skipped", "tip": job["id"], "done": True}
+    # Enqueued again (the checkpoint's repair step): the same job, unchanged.
+    again = cli("enqueue", "--repo", str(repo), "--merge", sha, "--issue", "a", "--owner", "leader")
+    assert again.returncode == 0 and json.loads(again.stdout)["id"] == job["id"]
+    assert json.loads(again.stdout)["status"] == "skipped"
+
+
+def test_a_skipped_merge_is_never_claimed_batched_or_notified(repo, tmp_path):
+    q = queue(tmp_path)
+    sha, _ = merge(repo, "a")
+    job = q.enqueue(repo, sha, "a", "leader", tmp_path / "missing" / "sweep.py")
+    assert job["status"] == "skipped"
+    assert q.claim(batch=(1, 0)) is None
+    assert q.for_session("leader") == []
+    assert q.operator_view()["jobs"] == []
+    assert q.unattended() == []
+    notices = []
+
+    async def deliver(notice):
+        notices.append(notice)
+        return True
+    manager = SimpleNamespace(get=lambda owner: SimpleNamespace(exited=False, deliver=deliver))
+    window = SimpleNamespace(status=lambda: {"holders": [{}]})
+    asyncio.run(Clock(manager, q, window=window).tick())
+    assert notices == []
+
+
+def _claimed_with_tool(q, repo, tmp_path, source, command="unused"):
+    """A claimed job whose recorded tool is ``source``."""
+    job, _ = enqueue(q, repo, "a")
+    tool = tmp_path / "queued_tool" / "sweep.py"
+    tool.parent.mkdir()
+    tool.write_text(source)
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET tool=?,command=? WHERE id=?", (str(tool), command, job["id"]))
+    q.claim()
+    return job, tool
+
+
+def test_a_script_that_exits_on_import_skips_the_job_with_the_error(repo, tmp_path):
+    q = queue(tmp_path)
+    job, tool = _claimed_with_tool(q, repo, tmp_path, EXITING_SHIM)
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    row = q.get(job["id"])
+    assert row["status"] == "skipped", row
+    assert row["detail"] == f"sweep script unusable: {tool}: import failed: SystemExit(2)"
+    assert mod.script_skip(row)["error"] == "import failed: SystemExit(2)"
+    assert (row["failures"], row["notified"]) == (0, 1)  # one attempt, no notice
+    assert not (tmp_path / "scratch" / ("delayed-sweep-" + job["id"])).exists()
+
+
+def test_a_script_missing_a_runner_name_skips_the_job_naming_it(repo, tmp_path):
+    q = queue(tmp_path)
+    source = HEALTHY_TOOL.replace("def is_green(*a): pass\n", "")
+    job, tool = _claimed_with_tool(q, repo, tmp_path, source)
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    row = q.get(job["id"])
+    assert row["status"] == "skipped", row
+    assert mod.script_skip(row)["kind"] == "unusable"
+    assert str(tool) in row["detail"] and "is_green" in row["detail"]
+
+
+def test_a_script_removed_after_enqueue_skips_the_job_as_missing(repo, tmp_path):
+    q = queue(tmp_path)
+    job, tool = _claimed_with_tool(q, repo, tmp_path, HEALTHY_TOOL)
+    tool.unlink()
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    assert mod.script_skip(q.get(job["id"])) == {"kind": "missing", "path": str(tool), "error": ""}
+
+
+def test_a_skipped_batch_tip_carries_its_covered_merges(repo, tmp_path):
+    q = queue(tmp_path)
+    jobs = [enqueue(q, repo, n)[0] for n in ("a", "b")]
+    tool = tmp_path / "broken.py"
+    tool.write_text(EXITING_SHIM)
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET tool=?", (str(tool),))
+    tip = q.claim(batch=(2, 0))
+    mod.run_one(q, tip["id"], tmp_path / "scratch")
+    assert [q.get(j["id"])["status"] for j in jobs] == ["skipped", "skipped"]
+    assert q.latest_verdict(q.common(repo))["id"] == tip["id"]
+
+
+def test_other_skips_are_not_script_skips(repo, tmp_path):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    q.finish(job["id"], "skipped", None, "HUMAN VERDICT skip by a person")
+    assert mod.script_skip(q.get(job["id"])) is None
+
+
+def test_enqueue_warns_about_a_script_without_the_runner_names_and_accepts_it(repo, tmp_path):
+    (repo / "tools").mkdir()
+    (repo / "tools" / "sweep.py").write_text(EXITING_SHIM)
+    out = _cli_enqueue(repo, tmp_path, "a")
+    assert out.returncode == 0, out.stderr
+    row = json.loads(out.stdout)
+    assert row["status"] == "queued"
+    assert "warning" in out.stderr and str((repo / "tools" / "sweep.py").resolve()) in out.stderr
+    for name in RUNNER_NAMES:
+        assert name in row["tool_warning"]
+    assert not (repo / "tools" / "touched").exists()  # parsed, never run
+
+
+def test_enqueue_with_a_command_does_not_ask_for_default_command(repo, tmp_path):
+    (repo / "tools").mkdir()
+    (repo / "tools" / "sweep.py").write_text(HEALTHY_TOOL.replace("def default_command(*a): pass\n", ""))
+    warned = _cli_enqueue(repo, tmp_path, "a")
+    assert warned.returncode == 0 and "default_command" in json.loads(warned.stdout)["tool_warning"]
+    out = _cli_enqueue(repo, tmp_path, "b", "--command", "pytest")
+    assert out.returncode == 0 and "tool_warning" not in json.loads(out.stdout), out.stderr
+
+
+def test_a_script_serving_the_runner_names_through_getattr_enqueues_without_a_warning(
+        repo, tmp_path):
+    """The fixed gds6 script binds only ``default_command``; the rest come from
+    a module ``__getattr__``. The names are unknown to a source read, so no
+    warning, and the runner's import finds them."""
+    (repo / "tools").mkdir()
+    (repo / "tools" / "sweep.py").write_text(GETATTR_SCRIPT)
+    out = _cli_enqueue(repo, tmp_path, "a")
+    assert out.returncode == 0, out.stderr
+    row = json.loads(out.stdout)
+    assert row["status"] == "queued" and "tool_warning" not in row
+    assert "warning" not in out.stderr
+    assert mod.tool_warning(repo / "tools" / "sweep.py") is None
+    assert mod.load_tool(repo / "tools" / "sweep.py").cmd_run() is None
+
+
+def _plain_tool(tmp_path, seen):
+    """A sweep script for a repository with no pyproject.toml: its command is
+    used as it is, and the run passes."""
+    tool = tmp_path / "plain_sweep.py"
+    tool.write_text(f"""
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from claude_launcher.delayed_sweep import git
+def default_command(owner):
+    return "bash tools/run-tests.sh " + owner
+def receipt_path(repo, sha):
+    return repo.parent / "receipt.json"
+def cmd_run(args):
+    Path({str(seen)!r}).write_text(args.command)
+    receipt_path(args.repo, "").write_text(json.dumps({{
+        "commit": git(args.repo, "rev-parse", "HEAD"),
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "counts": {{"passed": 1}}}}))
+    return 0
+def is_green(data):
+    return data["counts"] == {{"passed": 1}}
+""")
+    return tool
+
+
+def test_without_pyproject_the_runner_takes_the_scripts_command_as_is(repo, tmp_path, monkeypatch):
+    q = queue(tmp_path)
+    job, _ = enqueue(q, repo, "a")
+    seen = tmp_path / "command.txt"
+    with q.connect() as db:
+        db.execute("UPDATE jobs SET tool=? WHERE id=?", (str(_plain_tool(tmp_path, seen)), job["id"]))
+    real_run = subprocess.run
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(list(args))
+        if args[:2] == ["uv", "sync"]:
+            raise AssertionError("uv sync ran in a checkout without pyproject.toml")
+        if str(args[1]).endswith(mod.BROWSER_TOOL):
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    browser = []
+    monkeypatch.setattr(mod, "run_browser",
+                        lambda q_, ident, checkout, root, python, priority: browser.append(python))
+    q.claim()
+    mod.run_one(q, job["id"], tmp_path / "scratch")
+    assert q.get(job["id"])["status"] == "passed"
+    assert seen.read_text() == f"bash tools/run-tests.sh leader-{job['id']}"
+    assert not any(c[:2] == ["uv", "sync"] for c in calls)
+    # The browser run gets the job's recorded interpreter, not an unset name.
+    assert browser == [Path(q.get(job["id"])["python"])]
 
 
 def test_the_claunch_subcommand_runs_the_same_tool(repo, tmp_path, capsys):

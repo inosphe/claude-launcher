@@ -26,6 +26,121 @@ from pathlib import Path
 RETRY_LIMIT = 6
 RETRY_BASE_DELAY = 60.0
 RETRY_MAX_DELAY = 3600.0
+#: What ``run_one`` reads from a job's sweep script. ``default_command`` builds
+#: the command of a job that has none of its own (``--command``).
+TOOL_NAMES = ("cmd_run", "receipt_path", "is_green")
+#: A repository's delayed sweep is its own ``tools/sweep.py`` (claunch-jkrxm).
+#: A job whose script is missing, or present but unusable, ends ``skipped`` --
+#: no sweep ran, counted as passed like any skip -- and its ``detail`` starts
+#: with one of these, followed by the job's ``tool`` path (and, when unusable,
+#: the error). :func:`script_skip` reads them back; nothing else is written
+#: with these words, so the two causes are told apart from every other skip.
+SCRIPT_MISSING = "sweep script missing"
+SCRIPT_UNUSABLE = "sweep script unusable"
+
+
+class ToolUnusable(ValueError):
+    """The job's sweep script cannot be imported or lacks a name ``run_one`` uses.
+
+    The message is the error alone; the path is the job's ``tool``."""
+
+
+def tool_names(command):
+    return TOOL_NAMES if command else ("default_command", *TOOL_NAMES)
+
+
+def _missing_text(missing):
+    return (f"does not define {', '.join(missing)} (default_command is not needed with "
+            "--command <test command>)")
+
+
+def script_skip_detail(path, error=None):
+    """The ``detail`` of a job skipped for its script: missing when ``error`` is None."""
+    return f"{SCRIPT_MISSING}: {path}" if error is None else f"{SCRIPT_UNUSABLE}: {path}: {error}"
+
+
+def script_skip(row):
+    """``{"kind": "missing"|"unusable", "path", "error"}`` when ``row`` was
+    skipped because of its sweep script, else None."""
+    if not row or row.get("status") != "skipped":
+        return None
+    detail, tool = row.get("detail") or "", row.get("tool") or ""
+    if detail == f"{SCRIPT_MISSING}: {tool}":
+        return {"kind": "missing", "path": tool, "error": ""}
+    head = f"{SCRIPT_UNUSABLE}: {tool}: "
+    if detail.startswith(head):
+        return {"kind": "unusable", "path": tool, "error": detail[len(head):]}
+    return None
+
+
+def tool_warning(path, command=None):
+    """An early warning, at enqueue, that the runner will find the script unusable.
+
+    Advisory only: the enqueue goes ahead whatever this says, and the runner's
+    :func:`load_tool` is the check that decides. The module's top level is not
+    executed here -- a script that ends in ``raise SystemExit(main(sys.argv[1:]))``
+    would exit the enqueuing process (claunch-gc3ry). The source is parsed and
+    the names bound at module level are compared with ``tool_names``. A star
+    import or a module-level ``__getattr__`` makes the names unknown, so neither
+    warns (the gds6 script serves ``cmd_run`` and the rest through
+    ``__getattr__``). A missing file is no warning either: that job is skipped."""
+    import ast
+    path = Path(path)
+    if not path.is_file():
+        return None
+    try:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    except (OSError, SyntaxError, ValueError) as exc:
+        return f"sweep script {path} cannot be read: {exc!r}"
+    bound, stack = set(), list(tree.body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if alias.name == "*":
+                    return None
+                bound.add(alias.asname or alias.name.split(".")[0])
+        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for target in getattr(node, "targets", None) or [node.target]:
+                bound.update(n.id for n in ast.walk(target) if isinstance(n, ast.Name))
+        else:  # if/try/with/for blocks at module level bind module names too
+            stack.extend(child for child in ast.iter_child_nodes(node)
+                         if isinstance(child, (ast.stmt, ast.excepthandler)))
+    if "__getattr__" in bound:
+        return None
+    missing = [name for name in tool_names(command) if name not in bound]
+    if missing:
+        return (f"sweep script {path} {_missing_text(missing)}; the runner will skip this "
+                "repository's sweeps until it does")
+    return None
+
+
+def load_tool(path, command=None):
+    """Import the job's sweep script and check the names ``run_one`` uses.
+
+    Anything the module body raises is reported, ``SystemExit`` included: a
+    shim that parses ``sys.argv`` at import exits 2 on the runner's arguments,
+    and before claunch-gc3ry that exit left the runner without a verdict six
+    times over, each recorded only as ``runner interrupted``."""
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location("queued_sweep", path)
+        if spec is None:
+            raise ImportError("not a Python module path")
+        sweep = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sweep)
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:  # noqa: BLE001 -- SystemExit from the module body is the case
+        raise ToolUnusable(f"import failed: {exc!r}") from None
+    missing = [name for name in tool_names(command) if not hasattr(sweep, name)]
+    if missing:
+        raise ToolUnusable(_missing_text(missing))
+    return sweep
+
+
 #: Same-SHA remeasures a leader may ask for on a failed job (``remeasure``).
 REMEASURE_LIMIT = 1
 #: A runner that sees its sweep fail measures the same SHA once more before the
@@ -366,6 +481,8 @@ class Queue:
             raise ValueError("invalid owner session")
         if len(git(repo, "show", "-s", "--format=%P", sha).split()) != 2:
             raise ValueError("verification checkpoint must be a two-parent merge")
+        tool = Path(tool).resolve()
+        warning = tool_warning(tool, command)
         ident = hashlib.sha256((common + ":" + sha).encode()).hexdigest()[:24]
         ref = f"refs/heads/delayed-sweep/{owner}/{sha}"
         origin = json.dumps({"instance": paths.instance(),
@@ -382,13 +499,48 @@ class Queue:
                        "(id,repo,common,sha,ref,issue,owner,tool,python,command,origin,status,created) "
                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?)",
                        (ident, repo, common, sha, ref, issue, owner,
-                        str(Path(tool).resolve()), sys.executable, command, origin,
+                        str(tool), sys.executable, command, origin,
                         max(time.time(), newest)))
             row = dict(db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone())
             if row["issue"] != issue:
                 raise ValueError("the merge already belongs to a different verification issue")
         self.prepare(ident)
-        return self.get(ident)
+        if not Path(row["tool"]).is_file():
+            # The repository defines no sweep: recorded and skipped, never
+            # refused -- the leader enqueues after every merge and reads a
+            # refusal as a merge left unrecorded (claunch-jkrxm).
+            self.skip_for_script(ident, script_skip_detail(row["tool"]), "queued")
+        row = self.get(ident)
+        return {**row, "tool_warning": warning} if warning else row
+
+    def skip_for_script(self, ident, detail, current):
+        """End a ``current``-status job ``skipped`` because of its sweep script.
+
+        Same ending as a person's ``skip`` (``finish``): counted as passed,
+        the merges a batch tip covers share it. No session is told
+        (``notified=1``): the leader's web view shows the warning bar instead,
+        and a notice per merge would repeat it (claunch-jkrxm)."""
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            done = db.execute(
+                "UPDATE jobs SET status='skipped',detail=?,receipt=NULL,pid=0,started=0,"
+                "available=0,notified=1 WHERE id=? AND status=?",
+                (detail, ident, current)).rowcount
+            if done:
+                db.execute("UPDATE jobs SET status='skipped',detail=?,notified=1 "
+                           "WHERE covered_by=? AND status='covered'",
+                           (f"covered by {ident}", ident))
+        return bool(done)
+
+    def latest_verdict(self, common):
+        """The newest job of the repository ``common`` that has ended (a
+        verdict or ``stuck``), or None. One indexed read: the warning bar
+        asks it (daemon/sweep_warning.py)."""
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM jobs WHERE common=? AND status IN ('passed','failed','skipped','stuck') "
+                "ORDER BY created DESC, rowid DESC LIMIT 1", (common,)).fetchone()
+        return dict(row) if row else None
 
     def prepare(self, ident):
         row = self.get(ident)
@@ -1354,26 +1506,37 @@ def run_browser(queue, ident, checkout, root, python, priority, runner=None):
 
 def run_one(queue, ident, scratch):
     """Run against a detached, clean checkout; infrastructural failures retry."""
-    import importlib.util
     import shlex
     from types import SimpleNamespace
     row = queue.get(ident)
     if row["status"] != "running":
         raise ValueError("job has not been claimed")
+    # The script itself decides whether this repository is swept at all
+    # (claunch-jkrxm): missing or unusable, the job ends ``skipped`` on this
+    # first attempt -- the same file fails the same way on every attempt, so
+    # it is neither retried nor parked for a requeue. The next merge's job
+    # reads the script again.
+    if not Path(row["tool"]).is_file():
+        queue.skip_for_script(ident, script_skip_detail(row["tool"]), "running")
+        return
+    try:
+        sweep = load_tool(row["tool"], row["command"])
+    except ToolUnusable as exc:
+        queue.skip_for_script(ident, script_skip_detail(row["tool"], str(exc)), "running")
+        return
     root = Path(scratch) / ("delayed-sweep-" + ident) / str(row["attempts"])
     checkout = root / "checkout"
     root.mkdir(parents=True, exist_ok=True)
-    spec = importlib.util.spec_from_file_location("queued_sweep", row["tool"])
-    sweep = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(sweep)
     try:
         git(row["repo"], "worktree", "add", "--detach", str(checkout), row["sha"])
         if git(checkout, "rev-parse", row["ref"]) != row["sha"]:
             raise ValueError("immutable checkpoint ref changed")
-        # Install the snapshot's dependencies and plugins in its own venv;
-        # pytest's repository pythonpath imports the checked-out sources.
         command = row["command"]
-        if not command:
+        python = Path(row["python"])
+        if not command and (checkout / "pyproject.toml").is_file():
+            # A Python project: install the snapshot's dependencies and
+            # plugins in its own venv; pytest's repository pythonpath imports
+            # the checked-out sources.
             env = dict(os.environ)
             env.pop("UV_PROJECT_ENVIRONMENT", None)
             env.pop("VIRTUAL_ENV", None)
@@ -1386,6 +1549,10 @@ def run_one(queue, ident, scratch):
                            if os.name == "nt" else shlex.join([str(python), "-m", "pytest"]))
             command = sweep.default_command(row["owner"] + "-" + ident).replace(
                 "uv run --no-sync pytest", interpreter, 1)
+        elif not command:
+            # No pyproject.toml: the repository's script prepares whatever its
+            # command needs, and its command is taken as it is (gds6-mb87).
+            command = sweep.default_command(row["owner"] + "-" + ident)
         # A background job (priority < 0) asks the window as background work:
         # its grant is held to lane B (daemon/window.py, claunch-xavjh.2).
         priority = row["priority"]
@@ -1417,9 +1584,7 @@ def run_one(queue, ident, scratch):
         # one sweep or its shards: a job sent back for a retry or an automatic
         # remeasure runs it when it comes back, not twice.
         if queue.get(ident)["status"] in VERDICT_STATUSES:
-            run_browser(queue, ident, checkout, root,
-                        python if not row["command"] else Path(row["python"]),
-                        priority)
+            run_browser(queue, ident, checkout, root, python, priority)
     except Exception as exc:
         queue.finish(ident, "retry", detail=str(exc))
     finally:

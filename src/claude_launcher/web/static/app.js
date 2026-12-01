@@ -9886,6 +9886,9 @@ async function refreshCflow2Rail() {
   if (typeof runGateFeed === "function") runGateFeed("v2");
   // the rows carry each session's lifecycle (claunch-6vq2m)
   if (typeof refreshGateSessionStates === "function") refreshGateSessionStates();
+  // The sweep-script strip reads this row (claunch-jkrxm); it repaints only
+  // on a change.
+  if (typeof renderTermSweepWarn === "function") renderTermSweepWarn();
   if (same) return;
   cflow2RailSig = (cflow2RailSig || 0) + 1;
   if (typeof syncSessionResourceButtons === "function") syncSessionResourceButtons();
@@ -23759,6 +23762,7 @@ function setStatusBadge(status) {
   // The provider warning does too: it is about the session this header just
   // named, and the attach path is where a different one becomes current.
   if (typeof renderTermProviderWarn === "function") renderTermProviderWarn();
+  if (typeof renderTermSweepWarn === "function") renderTermSweepWarn();
   syncMobileBars();  // the mobile bars mirror this header
 }
 
@@ -28426,6 +28430,37 @@ function renderTermProviderWarn() {
   ignore.addEventListener("click", () => ignoreProviderWarning(view.name, ignore));
   btns.appendChild(ignore);
   box.appendChild(btns);
+  box.classList.remove("hidden");
+  refitSoon(60);
+}
+
+/* ---- sweep-script warning strip (#term-sweep-warn, claunch-jkrxm) ----
+   A session driving an improv-leader-v2 run whose repository has no usable
+   tools/sweep.py: the queue skips each merge's sweep and the leader carries
+   on, so this strip is where the person learns of it. Same amber strip as
+   the provider warning above it, text only -- the fix is in the repository,
+   not a press here. The daemon decides (daemon/sweep_warning.py) and stamps
+   `sweep_warning` on the session's /api/cflow2/rail row; the text is
+   sweepWarnText (sweep-warn.js). It goes when the row stops carrying it:
+   the script exists again, or the newest ended job was not skipped for it. */
+function renderTermSweepWarn() {
+  const box = $("term-sweep-warn");
+  if (!box) return;
+  const row = (currentName && typeof cflow2RailCache === "object" && cflow2RailCache)
+    ? cflow2RailCache[currentName] : null;
+  const text = (row && typeof sweepWarnText === "function")
+    ? sweepWarnText(row.sweep_warning) : null;
+  const sig = text || "hidden";
+  if ((box.dataset.sig || "hidden") === sig) return;
+  box.dataset.sig = sig;
+  box.innerHTML = "";
+  if (!text) {
+    box.classList.add("hidden");
+    refitSoon(60);
+    return;
+  }
+  box.appendChild(el("span", "tpw-mark", "⚠"));
+  box.appendChild(el("span", "tpw-text", text));
   box.classList.remove("hidden");
   refitSoon(60);
 }

@@ -5917,8 +5917,8 @@ remote_sync: {type: enum, choices: [off, pr, all], default: pr, set_by: [user]}
 base home을 사용하는 데몬 인스턴스들이 큐와 저장소별 중단 상태를 공유한다.
 다른 인스턴스가 작업을 실행해도 등록 당시의 인스턴스·런처 홈·scratch를
 사용하며, 결과 알림은 등록한 인스턴스의 세션에만 전달한다. 데몬의 실행
-프로세스는 고정 SHA의 깨끗한 detached worktree에서 기존 `tools/sweep.py`를
-실행하고 SHA별 영수증을 남긴다. 작업 공간과 로그는 해당 리더의 세션별
+프로세스는 고정 SHA의 깨끗한 detached worktree에서 저장소의 `tools/sweep.py`를
+실행하고(없거나 쓸 수 없으면 `skipped`, 아래 「저장소별 스윕 스크립트」) SHA별 영수증을 남긴다. 작업 공간과 로그는 해당 리더의 세션별
 scratch 경로에 둔다. 실행 중인 PID가 살아 있으면 재시작한 데몬은 같은
 작업을 중복 실행하지 않는다. 실행 중단·창 대기 실패는 `retry`로 남고,
 실제 테스트 실패는 `failed`로 남는다. 미완료 작업과 고정 브랜치는 리더의
@@ -6054,10 +6054,46 @@ claunch delayed-sweep nudge --job <job>
 
 큐 도구는 패키지에 들어 있다(`claunch delayed-sweep`, claunch-sr6ex) — 저장소마다 사본을 두지 않는다. 체크아웃의 `tools/delayed_sweep.py`는 같은 동작의 위임 wrapper이고, `enqueue`가 기록하는 스윕 모듈은 검증 대상 저장소의 `tools/sweep.py`다(`--tool`로 지정할 수도 있다).
 
+#### 저장소별 스윕 스크립트 (claunch-jkrxm)
+
+저장소의 지연 스윕은 그 저장소의 `tools/sweep.py`가 정한다. 러너가 그 파일에서
+읽는 이름은 `cmd_run`, `receipt_path`, `is_green`이고, `--command` 없이 등록한
+작업이면 `default_command`도 읽는다(`delayed_sweep.tool_names`). 이름은 모듈
+최상위에 정의해도 되고 모듈 `__getattr__`로 내놓아도 된다.
+
+| 스크립트 상태 | enqueue | 작업 | 리더 세션 웹 UI |
+|---|---|---|---|
+| 없음 | exit 0, 작업과 고정 ref를 기록 | 즉시 `skipped`, detail `sweep script missing: <경로>` | 노란 막대(스크립트 없음, 경로) |
+| 있으나 쓸 수 없음 | exit 0, 등록을 받는다. 소스 검사(AST)가 이름 누락을 찾으면 `tool_warning`과 stderr 경고만 낸다 | 러너가 첫 시도에서 import한다. import가 예외(`SystemExit` 포함)를 내거나 이름이 없으면 `skipped`, detail `sweep script unusable: <경로>: <오류>` | 노란 막대(사용 불가, 경로, 오류) |
+| 쓸 수 있음 | exit 0 | 스윕 실행 | 없음 |
+
+- 두 `skipped`는 다른 `skipped`(사람의 skip 판정 등)와 detail의 앞부분으로 구별한다
+  (`delayed_sweep.script_skip`). 새 상태는 없다.
+- `skipped`는 통과로 센다. 배치 tip이면 덮인 머지도 같은 판정을 받는다.
+  `check-enqueued --classify`는 ok, `job-state`는 exit 0(`done: true`)이다.
+  재시도·`stuck`·세션 통지가 없다(`notified=1`). 스크립트를 고친 뒤의 다음 머지
+  작업은 그대로 실행되므로 requeue가 필요 없다.
+- `--tool <경로>`로 지정한 파일이 없으면 오류(exit 2)다. 운영자가 파일을 지정했기
+  때문이다.
+- PR 페이지의 머지(`pr_actions.sweep_after_merge`)도 같은 큐 등록을 거친다. 스크립트가
+  없으면 답의 `state`는 `skipped`이고 `job`과 `why`가 함께 온다.
+- 경고 막대: `improv-leader-v2`를 실행하는 세션의 화면에서 헤더 바 아래 줄에
+  표시한다(`#term-sweep-warn`, provider 경고와 같은 막대). 데몬이
+  `GET /api/cflow2/rail`의 그 세션 행에 `sweep_warning`(`kind`, `path`, 사용 불가면
+  `error`와 `job`)을 싣는다(`daemon/sweep_warning.py`). 판정: 세션 디렉터리가 속한
+  체크아웃의 `tools/sweep.py`가 없으면 `missing`이다. 있으면 그 저장소에서 마지막으로
+  끝난 작업(`passed`/`failed`/`skipped`/`stuck` 중 `created`가 가장 늦은 것)이 사용
+  불가로 skip된 작업일 때 `unusable`이다. 그 뒤 다른 결과로 끝난 작업이 생기면
+  막대가 사라진다. 비용은 디렉터리당 git 호출 한 번(데몬 수명 동안 캐시)과 저장소당
+  `stat` 한 번·큐 조회 한 번(15초 캐시)이다. 워커 세션에는 표시하지 않는다.
+
 다른 저장소는 enqueue의 `--command`에 해당 저장소의 전체 스윕 명령을 준다.
-기본 명령은 claunch 전체 스위트다. enqueue의 Python은 큐 실행기를 시작하는 데
-사용하고, 테스트는 고정 checkout에서 `uv sync --extra test`로 준비한 전용
-venv에서 실행한다. 환경 준비 실패는 회귀 판정 없이 재시도한다. 다른 저장소의
+`--command`가 없으면 명령은 저장소 스크립트의 `default_command`가 정한다.
+enqueue의 Python은 큐 실행기를 시작하는 데 사용한다. 고정 checkout에
+`pyproject.toml`이 있으면 러너가 `uv sync --extra test`로 전용 venv를 준비하고
+`default_command`의 `uv run --no-sync pytest`를 그 venv의 `python -m pytest`로
+바꾼다. `pyproject.toml`이 없으면 환경 준비를 하지 않고 `default_command`를 그대로
+실행한다 — 환경 준비는 그 명령의 몫이다(gds6-mb87). 환경 준비 실패는 회귀 판정 없이 재시도한다. 다른 저장소의
 전용 환경이 필요하면 `--command`에 정확한 환경의 실행 파일과 명령을 지정한다.
 일반 검증 runner가 창을 기다리고 있어도 수정 검증은 별도로 제출할 수 있다.
 수정 검증의 priority=0이 대기 중 priority=-1보다 먼저 부여되며, 이미 시작한

@@ -1015,6 +1015,13 @@
          renderTermProviderWarn(). -->
     <div id="term-provider-warn" class="hidden" role="region"
          aria-label="provider warning"></div>
+    <!-- The sweep-script warning (claunch-jkrxm): this session drives an
+         improv-leader-v2 run and its repository's tools/sweep.py is missing
+         or cannot be used, so the delayed sweep skips every merge there.
+         Text only, styled as the provider warning. Rendered by
+         renderTermSweepWarn() from the session's /api/cflow2/rail row. -->
+    <div id="term-sweep-warn" class="hidden" role="region"
+         aria-label="sweep script warning"></div>
     <!-- The briefing card the top toggle folds open: the strip that belongs to
          the summary, between the header and the terminal, so the answer sits
          on top of the thing it is about. Empty and hidden except while the
@@ -2312,6 +2319,7 @@
 <script src="static/decision-text.js"></script>
 <script src="static/seq-helpers.js"></script>
 <script src="static/price-math.js"></script>
+<script src="static/sweep-warn.js"></script>
 <script src="static/quietdom.js"></script>
 <script src="static/morph.js"></script>
 <script src="static/attention.js"></script>
