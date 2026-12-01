@@ -8059,21 +8059,42 @@ def _note_waiting(r: Run, iid: str, node: ir.Node, frame: Dict[str, Any],
            polls=polls, output=text)
 
 
-def _probe_due(r: Run, iid: str) -> bool:
+def _plan_waits(r: Run) -> "set[str]":
+    """The instances of ``r`` waiting on the plan-waiting gate
+    (:func:`ir.is_plan_wait`, shared with the rail in ``daemon/cflow2_web``).
+
+    A decision saved in the pane answers that gate, so these waits are the
+    ones a ``probe_now`` pass asks again instead of at their next poll
+    (:func:`wait_tick`'s ``probe_now``)."""
+    out = set()
+    for iid, inst in r.inst.items():
+        if inst.get("await") != AW_WAIT:
+            continue
+        if ir.is_plan_wait(r.chart.node(inst["node"])):
+            out.add(iid)
+    return out
+
+
+def _probe_due(r: Run, iid: str, force: Optional[Any] = None) -> bool:
+    """Whether ``iid``'s probe is asked at ``r.now``. ``force`` names the
+    instances the caller asked to measure now whatever their poll interval
+    (a plan wait whose decision was just saved, :func:`wait_tick`)."""
     inst = r.inst[iid]
     node = r.chart.node(inst["node"])
     if inst.get("await") != AW_WAIT or not _probing(node):
         return False
+    if force is not None and iid in force:
+        return True
     poll = _poll_interval(node, inst["frame"])
     last = inst["frame"].get("last_poll")
     return last is None or r.now - last >= poll
 
 
-def _due_probes(r: Run) -> Dict[str, Any]:
+def _due_probes(r: Run, force: Optional[Any] = None) -> Dict[str, Any]:
     """``{instance: probe}`` for every wait whose probe is due at ``r.now``."""
     if r.status not in LIVE_STATUSES:
         return {}
-    return {iid: r.node_of(iid) for iid in r.inst if _probe_due(r, iid)}
+    return {iid: r.node_of(iid) for iid in r.inst if _probe_due(r, iid, force)}
 
 
 def _one_shot_probe(node: ir.Node) -> bool:
@@ -8090,12 +8111,14 @@ def _one_shot_probe(node: ir.Node) -> bool:
 
 
 def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
-               probe_results: Optional[Dict[str, Any]] = None) -> int:
+               probe_results: Optional[Dict[str, Any]] = None, *,
+               force_probes: Optional[Any] = None) -> int:
     """Fire everything due at ``r.now``; returns how many things moved.
 
     Probes come either from ``probe_results`` (``{instance: result}``, run
     by the caller before it took the lock -- :func:`wait_tick`) or, when only
-    ``probe_runner`` is given, are run here."""
+    ``probe_runner`` is given, are run here. ``force_probes`` names the
+    instances whose probe counts as due whatever its poll interval."""
     if _halted(r):
         return 0  # a halt stops the clock's moves too
     moved = 0
@@ -8166,7 +8189,7 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                               and not int(frame.get("polls") or 0)
                               and ((probe_results is not None and iid in probe_results)
                                    or (probe_runner is not None and probe_results is None))
-                              and _probe_due(r, iid))
+                              and _probe_due(r, iid, force_probes))
                 if due is not None and r.now >= due and not first_poll:
                     if _probing(node):
                         # with a probe, seconds is the upper bound (doc 2.3, wait)
@@ -8196,7 +8219,7 @@ def _tick_time(r: Run, probe_runner: Optional[ProbeRunner] = None,
                 have = probe_results is not None and iid in probe_results
                 if _probing(node) and (have or (probe_runner is not None
                                                 and probe_results is None)):
-                    if _probe_due(r, iid):
+                    if _probe_due(r, iid, force_probes):
                         frame["last_poll"] = r.now
                         result = probe_results.pop(iid) if have else \
                             _run_wait_probe(r, iid, probe_runner, node)
@@ -8582,11 +8605,19 @@ def wake_parked(since: float, now: Optional[float] = None, *, cwd: Optional[str]
 
 
 def wait_tick(now: Optional[float] = None, probe_runner: Optional[ProbeRunner] = None, *,
-              cwd: Optional[str] = None, scope: Optional[str] = None) -> Dict[str, Any]:
+              cwd: Optional[str] = None, scope: Optional[str] = None,
+              probe_now: bool = False) -> Dict[str, Any]:
     """Advance waits, timeouts and retry pauses that are due at ``now``.
 
     ``probe_runner(probe, cwd)`` runs a wait's probe (``(exit, output)``,
     bool, or ``{ok, output}``); without one only time-based waits fire.
+
+    ``probe_now`` asks this run's plan wait to be measured once more whatever
+    its poll interval says (claunch-1uvx5.11): a plan decision saved in the
+    pane settles exactly that gate, and the run should not sit out the rest
+    of a 30-second poll for an answer already written. Only the plan wait is
+    forced -- every other probe keeps its interval, since nothing about a
+    plan decision is what they measure.
 
     Probes are commands that can take a while, so they never run under the
     run lock (the agent's next report would wait on them): the due ones are
@@ -8606,9 +8637,14 @@ def wait_tick(now: Optional[float] = None, probe_runner: Optional[ProbeRunner] =
             _acceptance_job(str(st.cwd), st.scope, token, now)
     for _round in range(3):
         results: Optional[Dict[str, Any]] = None
+        # One forced round only: the answer in hand is applied by the first,
+        # and forcing again would ask the same probe three times.
+        force = None
         if probe_runner is not None:
             snap = Run.load(st, now)
-            due = _due_probes(snap)
+            if probe_now and _round == 0:
+                force = _plan_waits(snap)
+            due = _due_probes(snap, force)
             results = {iid: _run_wait_probe(snap, iid, probe_runner, wnode)
                        for iid, wnode in due.items()}
 
@@ -8618,7 +8654,8 @@ def wait_tick(now: Optional[float] = None, probe_runner: Optional[ProbeRunner] =
             r = Run.load(st, now)
             here = 0
             if r.status in LIVE_STATUSES:
-                here += _tick_time(r, None, results if results is not None else {})
+                here += _tick_time(r, None, results if results is not None else {},
+                                   force_probes=force)
             if r.status in LIVE_STATUSES:
                 here += _tick_until(r)
             moved += here

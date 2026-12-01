@@ -1643,31 +1643,15 @@ def _rail_urgent(state: dict) -> List[dict]:
 #: the session's plan still holds an unchosen decision for the user
 #: (claunch-rzepk). A run stopped on it waits on the person exactly as a
 #: ``user`` choice does, so the rail counts it as owed and raises a card.
-PLAN_WAIT_GATE = "plan-waiting"
-
-
-def _probe_words(probe: Any) -> List[str]:
-    """A compiled probe as its words. ``wait.probe`` is a command string or an
-    argv list (``frontend._command``) and the chart keeps it as written."""
-    if isinstance(probe, str):
-        return probe.split()
-    if isinstance(probe, (list, tuple)):
-        return [str(x) for x in probe]
-    return []
-
-
-def _is_plan_wait(node: Any) -> bool:
-    """Is this wait node polling the plan-waiting gate?
-
-    Matched on the probe, not on the node id: an id belongs to one workflow,
-    while the command says what the wait means -- the plan still owes the
-    user a decision. Any workflow that adopts the gate gets the card."""
-    probe = node.get("probe") if hasattr(node, "get") else None
-    words = _probe_words(probe)
-    if "gate" not in words:
-        return False
-    at = words.index("gate")
-    return at + 1 < len(words) and words[at + 1] == PLAN_WAIT_GATE
+#:
+#: The predicate lives in :mod:`..cflow2.ir` because the clock reads it too:
+#: a decision saved in the pane re-measures that one wait instead of letting
+#: it sit out its poll (``cflow2.runtime.wait_tick``'s ``probe_now``,
+#: claunch-1uvx5.11). These names stay here for the rail's callers below and
+#: for ``tests/test_cflow2_rail.py``; they are the same functions, not copies.
+PLAN_WAIT_GATE = ir.PLAN_WAIT_GATE
+_probe_words = ir.probe_words
+_is_plan_wait = ir.is_plan_wait
 
 
 #: Which of the two plan gates a plan wait is (claunch-kjh99). The probe's

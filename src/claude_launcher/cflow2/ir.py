@@ -368,6 +368,42 @@ def writes_tree(effect: str) -> bool:
     return not (name == EFFECT_FS_WRITE and scope in TREE_OUTSIDE_SCOPES)
 
 
+#: The gate a plan wait polls: ``claunch gate plan-waiting`` answers whether
+#: the session's plan still holds something for the user (claunch-rzepk).
+#: A decision saved in the pane answers it, so that one wait is measured at
+#: once instead of at its next poll (``runtime.wait_tick``'s ``probe_now``,
+#: claunch-1uvx5.11).
+PLAN_WAIT_GATE = "plan-waiting"
+
+
+def probe_words(probe: Any) -> List[str]:
+    """A compiled probe as its words.
+
+    ``wait.probe`` is a command string or an argv list (``frontend._command``)
+    and the chart keeps it as written, so every reader of what a probe means
+    splits it here."""
+    if isinstance(probe, str):
+        return probe.split()
+    if isinstance(probe, (list, tuple)):
+        return [str(x) for x in probe]
+    return []
+
+
+def is_plan_wait(node: Any) -> bool:
+    """Whether this wait node polls the plan-waiting gate.
+
+    Matched on the probe, not on the node id: an id belongs to one workflow,
+    while the command says what the wait means. Both readers go through here
+    -- the rail (a run stopped on it is owed the person a card,
+    ``daemon/cflow2_web``) and the clock (a saved decision re-measures that
+    one wait, ``cflow2/runtime.wait_tick``) -- so the two cannot drift."""
+    words = probe_words(node.get("probe") if hasattr(node, "get") else None)
+    if "gate" not in words:
+        return False
+    at = words.index("gate")
+    return at + 1 < len(words) and words[at + 1] == PLAN_WAIT_GATE
+
+
 def node_access(node: "Node") -> Tuple[str, List[str]]:
     """``(access, effects)`` one node needs: its ``requires:`` when declared,
     else ``rw`` when an effect writes the tree. ``effects`` are the tree-write
