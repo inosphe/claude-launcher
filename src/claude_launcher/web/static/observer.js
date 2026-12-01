@@ -390,8 +390,13 @@ function runBlock(s) {
   if(r2) {
     const mark=typeof cflow2RailMarkState==="function"?cflow2RailMarkState(r2):"running";
     const label=typeof cflow2RailLabel==="function"?cflow2RailLabel(r2):String(r2.status||"");
-    const a=node("a","",`observer-run run-${mark}`);
-    a.href="#/wf/"+encodeURIComponent(`${r2.scope}|${r2.cwd}`);
+    // An ended row can still be the poll's pointer (its whole row is read
+    // once and may not be in yet, or that read failed): it carries no `cwd`,
+    // so it is drawn as its state and not as a run page addressed to
+    // `scope|undefined` (claunch-dkqvr.1).
+    const href=typeof cflow2RailHref==="function"?cflow2RailHref(r2):"";
+    const a=node(href?"a":"span","",`observer-run run-${mark}`);
+    if(href)a.href=href;
     a.append(node("span","cflow2","obs-run-kind"),node("span",r2.workflow||"","obs-run-wf"),node("span",label,"obs-run-state"));
     lines.push(a);
   }

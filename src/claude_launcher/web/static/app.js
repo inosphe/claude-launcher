@@ -10028,6 +10028,23 @@ function railRowIsPointer(r) {
   return !!r && r.session_status === "exited" && !("owed" in r);
 }
 
+/* Is this a row a consumer may draw a run page from? A pointer carries four
+   words and no `cwd`, so it cannot answer a link or a read addressed to the
+   run's directory; a cache entry that is a pointer (the detail read has not
+   landed, or failed) is drawn as its state alone, never as a run (claunch-
+   dkqvr.1). Every consumer that needs more asks this first. */
+function cflow2RailWhole(r) {
+  return !!r && !railRowIsPointer(r);
+}
+
+/* The run page's address for a rail row, or "" when the row cannot answer
+   one. `scope|undefined` is a link to nothing: a pointer (an ended row whose
+   whole row has not been read) never becomes one. */
+function cflow2RailHref(r) {
+  if (!r || !r.scope || !r.cwd) return "";
+  return "#/wf/" + encodeURIComponent(`${r.scope}|${r.cwd}`);
+}
+
 /* Do two pointers say the same thing about the row? The stub is all the
    poll says about an ended line, so a change in it is the row changing --
    the detail read is owed again. */
