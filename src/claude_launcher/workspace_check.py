@@ -43,6 +43,13 @@ only when *none* of them produced one.
    counts only when it is a directory on this machine: the board is shared
    between machines, and another machine's checkout path is no evidence about
    this one, so such an issue leaves the axis unmeasured rather than failed.
+   When the issue names neither -- which is every issue this machine's
+   embedded board mints, since ``br`` records no ``source_repo_path`` here --
+   the database path the board answers with stands in for them: an embedded
+   board lives at ``<repo>/.beads/``, and that prefix is the repository when
+   it is the root of one (claunch-iv1ad). It fills the gap only when both
+   declared sources are empty: an issue that contradicts itself is still a
+   thing for a person, not something a second source may settle.
 
 2. **The session's registered directory.** The daemon records the directory a
    session was spawned in. The work may legitimately move *within* that
@@ -144,6 +151,36 @@ def _local_dir(path: str) -> str:
     if not os.path.isabs(bare) or not os.path.isdir(bare):
         return ""
     return _norm(bare)
+
+
+def _board_repo(db: str) -> str:
+    """The repository an embedded board's database sits in, or ``""``.
+
+    ``GET /api/beads/<id>`` answers with ``db``, the database file behind the
+    board that minted the issue. This machine's embedded board keeps it at
+    ``<repo>/.beads/…``, so the directory above the ``.beads`` ancestor is the
+    candidate repository -- but only when it is the root of one. A nested
+    board (``<repo>/sub/.beads``) and a board a person pointed somewhere else
+    both have a ``.beads`` above them and no repository, and calling that
+    prefix a repository would hand the axis a wrong answer it reports as ok.
+    A shared-server board has no path here at all and answers ``""``, which
+    leaves the axis unmeasured exactly as before (claunch-iv1ad).
+    """
+    if not db:
+        return ""
+    bare = db[len(LONG_PATH_PREFIX):] if db.startswith(LONG_PATH_PREFIX) else db
+    if not os.path.isabs(bare):
+        return ""
+    candidate = Path(bare)
+    while candidate != candidate.parent:
+        if candidate.name == ".beads":
+            root = candidate.parent
+            if not root.is_dir():
+                return ""
+            here = _norm(str(root))
+            return here if repo_of(str(root)) == here else ""
+        candidate = candidate.parent
+    return ""
 
 
 def _oneline(exc: Exception, limit: int = 160) -> str:
@@ -266,6 +303,10 @@ def issue_axis(client, issue_id: str, here_repo: str, board_cwd: str = "", expec
             f"{issue_id} was minted by a board at {elsewhere}, which is not a directory "
             f"on this machine (another machine's checkout) -- nothing here to compare against",
         )
+    if not wanted:
+        derived = _board_repo(str(payload.get("db") or ""))
+        if derived:
+            wanted["derived from the board database"] = derived
     if not wanted:
         return Axis(
             "issue",
