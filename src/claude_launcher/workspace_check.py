@@ -92,7 +92,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Optional
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from . import daemon_client
 
@@ -266,8 +266,20 @@ def issue_axis(client, issue_id: str, here_repo: str, board_cwd: str = "", expec
     """
     if not issue_id:
         return Axis("issue", None, "no issue id -- this round has no board record to compare against")
+    # The id is not always a board id. ``--from-run`` reads
+    # ``data.claim.issue`` verbatim, and a round that put a description there
+    # killed the probe: ``urllib`` raises ``http.client.InvalidURL`` for a path
+    # holding a space or a control character, and that is not a
+    # ``DaemonClientError``, so the axis could not fold it into "cannot tell"
+    # (claunch-1wjgd). Encoding the path segment keeps the failure where it
+    # belongs -- the daemon answers "no such issue" and the axis reports it as
+    # unmeasurable. This is also what the rest of the client code does with a
+    # path segment (cli_shell, cli_mesh, cli_data_apply, search_mcp). The
+    # alternative -- rejecting ids that do not match the board's id shape
+    # before asking -- would fold a valid but unusual id into "unmeasurable"
+    # without needing to, so encoding is chosen instead.
     try:
-        path = f"/api/beads/{issue_id}"
+        path = f"/api/beads/{quote(issue_id, safe='')}"
         if board_cwd:
             path += "?" + urlencode({"cwd": os.path.abspath(board_cwd), "strict": "1"})
         payload = client.get(path)

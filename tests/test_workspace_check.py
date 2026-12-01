@@ -30,15 +30,18 @@ anything this does not.
 
 from __future__ import annotations
 
+import http.client
 import os
 import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import pytest
 
-from claude_launcher import cli, workspace_check
+from claude_launcher import cli, daemon_client, workspace_check
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -1052,3 +1055,103 @@ def test_from_run_with_unreadable_data_cannot_tell(monkeypatch, capsys):
     monkeypatch.setenv(workspace_check.RUN_MOVE_ENV, "{not json")
     assert workspace_check.check(_ns("--from-run")) == 2
     assert "cannot tell: --from-run" in capsys.readouterr().out
+
+
+# --------------------------------------------------------------------------- #
+# An issue id that is not a path segment (claunch-1wjgd)
+# --------------------------------------------------------------------------- #
+
+@pytest.fixture
+def live_daemon():
+    """A real socket that answers 404 to every read and records the paths.
+
+    The crash this pins happened inside ``urllib`` before the request left the
+    process: ``http.client._validate_path`` rejects any path matching
+    ``[\\x00-\\x20\\x7f]`` with ``InvalidURL``, which is not a
+    ``DaemonClientError`` and so escaped the gate. Only the real transport
+    reproduces that, which is why this fixture spends a port.
+    """
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            body = b'{"error": "no such issue"}'
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    client = daemon_client.DaemonClient(
+        f"http://127.0.0.1:{server.server_address[1]}", "test-token")
+    try:
+        yield seen, client
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.mark.parametrize(
+    "issue_id",
+    [
+        "claunch-09gbf — status in_progress, external-ref claunch",
+        "claunch-09gbf\nstatus in_progress",
+        "claunch-09gbf\x00status",
+    ],
+    ids=["space", "newline", "nul"],
+)
+def test_an_issue_id_that_is_not_a_path_segment_cannot_crash_the_check(
+        gate, monkeypatch, repos, capsys, live_daemon, issue_id):
+    """The measured failure: a round put a description in ``data.claim.issue``.
+
+    ``--from-run`` reads that value verbatim, the gate built
+    ``/api/beads/<that text>``, and ``urllib`` raised ``InvalidURL`` -- an
+    exception the axis does not catch -- so the probe died with a traceback
+    instead of reporting "cannot tell" (claunch-1wjgd).
+    """
+    seen, client = live_daemon
+    gate({}, client=False)
+    monkeypatch.setattr(workspace_check.daemon_client, "connect", lambda: client)
+
+    assert _run(workspace_check, cwd=repos["worktree"], issue=issue_id) == 2
+
+    captured = capsys.readouterr()
+    assert "[?   ] issue" in captured.out
+    assert "cannot read" in captured.out
+    assert "Traceback" not in captured.out + captured.err
+    # The id went out as one path segment: percent-encoded, never raw.
+    assert any(path.endswith("/api/beads/" + quote(issue_id, safe="")) for path in seen), seen
+
+
+def test_an_empty_issue_id_is_unmeasurable_not_a_crash(gate, repos, capsys):
+    """An empty id is the one case the axis already answered -- keep it that way."""
+    gate({
+        "/api/sessions/s1": _session(repos["mine"], issue=""),
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
+    out = capsys.readouterr().out
+    assert "[?   ] issue" in out and "no issue id" in out
+
+
+def test_a_normal_issue_id_still_reaches_the_daemon_as_written(gate, repos):
+    """The regression half: encoding must not change an id the board accepts.
+
+    Dots and hyphens are safe in a path segment, so ``quote(safe="")`` must
+    leave them alone -- the daemon's route sees exactly the id it saw before.
+    """
+    client = gate({"/api/beads/claunch-3j2lj.1": _issue(repos["mine"])})
+    here = str(repos["mine"])
+    axis = workspace_check.issue_axis(
+        client, "claunch-3j2lj.1", workspace_check.repo_of(here))
+    assert axis.ok is True
+    assert client.asked == ["/api/beads/claunch-3j2lj.1"]
