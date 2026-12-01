@@ -102,6 +102,19 @@ def preview_test_on(state: Dict[str, Any]) -> bool:
     return inputs.get(PREVIEW_TEST_INPUT) is not False
 
 
+#: The ``improv-leader-v2`` input a person turns on to merge requests directly,
+#: without the train (claunch-fg985). While it is on the leader reads no train,
+#: so the daemon builds none from that run's rows (claunch-m8yfr).
+EMERGENCY_MERGE_INPUT = "emergency_merge"
+
+
+def emergency_merge_on(state: Dict[str, Any]) -> bool:
+    """Whether the run is in emergency-merge mode. Only an explicit ``true``
+    turns it on: a run started before the input existed holds no value."""
+    inputs = (state.get("data") or {}).get("inputs") or {}
+    return inputs.get(EMERGENCY_MERGE_INPUT) is True
+
+
 # --- the leader's run ---------------------------------------------------
 
 def run_view(state: Dict[str, Any], label_of: Callable[[str], str]) -> Dict[str, Any]:
@@ -132,6 +145,7 @@ def run_view(state: Dict[str, Any], label_of: Callable[[str], str]) -> Dict[str,
         "windows": windows,
         "landing": [dict(item) for item in landing if isinstance(item, dict)],
         "preview_test": preview_test_on(state),
+        "emergency_merge": emergency_merge_on(state),
     }
 
 

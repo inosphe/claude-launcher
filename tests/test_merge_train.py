@@ -744,6 +744,104 @@ def test_a_second_leader_with_the_train_off_leaves_the_first_ones_train(store, t
     assert store.status()["repos"][0]["note"] == ""
 
 
+# --- emergency-merge and aborted leader runs give no rows (claunch-m8yfr) ---
+
+def _leader_run(issue, tip, **view):
+    return dict({"workflow": "improv-leader-v2", "status": "running",
+                 "landing": [{"issue": issue, "tip": tip, "status": "requested"}]}, **view)
+
+
+def _collected(runs):
+    manager, mesh = _one_leader()
+    out = clock_mod.collect_requests(manager, mesh, runs_of=lambda cwd, s: runs,
+                                     common_of=lambda cwd: REPO)
+    return [r["issue"] for r in out[REPO]["rows"]]
+
+
+def test_collect_requests_leaves_out_an_emergency_merge_run():
+    assert _collected([_leader_run("B", TIP_B, emergency_merge=True),
+                       _leader_run("A", TIP_A, emergency_merge=False)]) == ["A"]
+
+
+def test_collect_requests_leaves_out_an_aborted_run():
+    assert _collected([_leader_run("B", TIP_B, status="aborted"),
+                       _leader_run("A", TIP_A)]) == ["A"]
+
+
+def test_collect_requests_keeps_a_done_run_in_the_gap_before_the_next_round():
+    # improv-leader-v2 recurs: round N is done and round N+1 has not started
+    # yet. Its rows stay, so a train measuring them is not cancelled in the gap.
+    assert _collected([_leader_run("A", TIP_A, status="done")]) == ["A"]
+    # round N+1 runs and has adopted the rows: they stay candidates
+    assert _collected([_leader_run("A", TIP_A, status="running")]) == ["A"]
+
+
+def test_emergency_merge_is_on_only_when_the_run_says_true():
+    from claude_launcher.daemon import merge_status
+
+    assert merge_status.emergency_merge_on({}) is False
+    assert merge_status.emergency_merge_on({"data": {"inputs": {}}}) is False
+    assert merge_status.emergency_merge_on({"data": {"inputs": {"emergency_merge": False}}}) is False
+    assert merge_status.emergency_merge_on({"data": {"inputs": {"emergency_merge": True}}}) is True
+
+
+def test_collect_requests_reads_emergency_merge_and_abort_from_the_real_run(
+        tmp_path, monkeypatch):
+    from claude_launcher.cflow2 import executors, layers, runtime
+    from claude_launcher.daemon import merge_status
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    executors.register(None)
+    cwd = str(tmp_path / "co")
+    Path(cwd).mkdir()
+    runtime.start(layers.load("improv-leader-v2"), cwd=cwd, scope="s29@main", caps={},
+                  now=1_000_000.0, driver="s29")
+    runtime.collection_op("push", "landing", cwd=cwd, scope="s29@main", principal="driver",
+                          session="s29", now=1_000_001.0,
+                          item={"issue": "A", "branch": "s1-a", "tip": TIP_A,
+                                "requested_by": "s1"})
+    manager, mesh = _one_leader(cwd=cwd)
+
+    def collect():
+        return clock_mod.collect_requests(
+            manager, mesh, runs_of=lambda c, s: merge_status.leader_runs(c, s),
+            common_of=lambda c: REPO)[REPO]["rows"]
+
+    assert [r["issue"] for r in collect()] == ["A"]
+    runtime.set_input("emergency_merge", True, caller=runtime.CALLER_USER, cwd=cwd,
+                      scope="s29@main", now=1_000_002.0)
+    assert collect() == []
+    runtime.set_input("emergency_merge", False, caller=runtime.CALLER_USER, cwd=cwd,
+                      scope="s29@main", now=1_000_003.0)
+    assert [r["issue"] for r in collect()] == ["A"]
+    executors.register(None)
+
+
+@pytest.mark.parametrize("view", [{"emergency_merge": True}, {"status": "aborted"}])
+def test_the_clock_stops_the_train_of_a_leader_run_that_left(store, tmp_path, view):
+    # The rows of the emergency-merge or aborted run leave the store as `left`
+    # and the train measuring them is stopped.
+    manager, mesh = _one_leader()
+    runs = [_leader_run("A", TIP_A)]
+
+    def collect():
+        return clock_mod.collect_requests(manager, mesh, runs_of=lambda cwd, s: runs,
+                                          common_of=lambda cwd: REPO)
+
+    groups = collect()
+    groups[REPO]["checkout"] = str(tmp_path)
+    clock, spawned, stopped = make_clock(store, tmp_path, groups, alive=lambda pid: True)
+    asyncio.run(clock.tick())
+    assert len(spawned) == 1 and states(store) == {"A": "measuring"}
+    runs[0].update(view)
+    groups[REPO] = dict(collect()[REPO], checkout=str(tmp_path))
+    asyncio.run(clock.tick())
+    assert stopped == [1001] and store.running() == [] and states(store) == {}
+    assert [e["state"] for e in store.events(REPO) if e["issue"] == "A"][0] == "left"
+    asyncio.run(clock.tick())
+    assert len(spawned) == 1
+
+
 # --- CLI -------------------------------------------------------------------
 
 def test_cli_status_and_ready_json(store, capsys, monkeypatch):

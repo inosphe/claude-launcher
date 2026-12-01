@@ -5,7 +5,8 @@ Each tick:
 1. read the unsettled landing rows (requested, waiting, deferred) of every
    ``improv-leader-v2`` run this daemon's merger sessions drive
    (:func:`merge_status.session_candidates` / :func:`merge_status.leader_runs`),
-   grouped by repository (git common dir). A run whose ``use_preview_test``
+   grouped by repository (git common dir). A run in emergency-merge mode or
+   ``aborted`` gives none (claunch-m8yfr). A run whose ``use_preview_test``
    input is false gives none (claunch-q3fvj); a repository left with no rows
    that way gets a note saying so;
 2. for each repository whose checkout's ``tools/preview_land.py`` has
@@ -51,6 +52,10 @@ from . import paths, pools
 log = logging.getLogger("claunch.daemon.merge_train")
 
 LEADER_WORKFLOW = "improv-leader-v2"
+#: Leader run statuses whose landing rows the train leaves out (claunch-m8yfr):
+#: an aborted run merges nothing. ``done`` is not here -- the leader recurs and
+#: the next round adopts its rows (see :func:`collect_requests`).
+SKIPPED_RUN_STATUSES = ("aborted",)
 #: How many trains may measure at once (``merge_train_concurrent``). One
 #: repository still holds one train; this caps the machine's load, which is why
 #: its default is the one-at-a-time behaviour (claunch-pe24z).
@@ -124,7 +129,15 @@ def collect_requests(manager, mesh=None, *, runs_of=None, common_of=None
     reads. Its session is listed under ``preview_off`` instead, a key the
     entry carries only when such a run exists. Each run follows its own value,
     so two leaders of one repository may differ: the train holds the rows of
-    the leaders that read it."""
+    the leaders that read it.
+
+    Two more leader runs give no rows (claunch-m8yfr): a run in emergency-merge
+    mode (``emergency_merge`` input on, claunch-fg985), whose leader merges
+    without the train, and an ``aborted`` run, which merges nothing. Their
+    candidates leave the store on reconcile and a train measuring them is
+    stopped. A ``done`` run keeps its rows: ``improv-leader-v2`` recurs, and the
+    next round adopts the queued rows within about a minute -- dropping them
+    in that gap would cancel a train only to rebuild it."""
     from . import merge_status
 
     if runs_of is None:
@@ -146,6 +159,8 @@ def collect_requests(manager, mesh=None, *, runs_of=None, common_of=None
             continue
         entry = out.setdefault(common, {"checkout": cwd, "rows": []})
         for run in runs:
+            if run.get("emergency_merge") is True or run.get("status") in SKIPPED_RUN_STATUSES:
+                continue
             if run.get("preview_test") is False:
                 entry.setdefault("preview_off", []).append(cand["session"])
                 continue
