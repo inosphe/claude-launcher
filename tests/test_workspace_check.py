@@ -441,8 +441,13 @@ def test_a_reviewer_child_stands_here_read_only(gate, repos, capsys):
 
 def test_a_quick_fork_standing_here_is_not_a_writer(gate, repos, capsys):
     """A session's own quick-fork left idle in the tree is ``ro`` by the
-    record, and the axis does not even ask: ``quick_fork_of`` is on the row
-    (claunch-vzqck)."""
+    daemon's answer -- ``default_access`` resolves ``quick_fork_of`` to
+    ``ro`` -- so it is a reader and the axis passes (claunch-vzqck).
+
+    The answer is asked for, not assumed from the row: the start check reads
+    the same ``/access`` answer, and a person can flip one to ``rw``
+    (claunch-fnu6g F rework, review of 880e8192a).
+    """
     client = gate({
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
@@ -452,10 +457,35 @@ def test_a_quick_fork_standing_here_is_not_a_writer(gate, repos, capsys):
              "quick_fork_of": "s1", "location": _loc(repos["worktree"])},
         ),
         workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
+        "/api/sessions/s2/access": _access("ro", "quick-fork"),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
-    assert "[ok  ] occupancy" in capsys.readouterr().out
-    assert "/api/sessions/s2/access" not in client.asked
+    out = capsys.readouterr().out
+    assert "[ok  ] occupancy" in out and "quick-fork of s1" in out
+    assert "/api/sessions/s2/access" in client.asked
+
+
+def test_a_quick_fork_a_person_made_rw_is_a_writer(gate, repos, capsys):
+    """Pins the started-check agreement: ``resolve_access`` puts a person's
+    explicit access ahead of the quick-fork default, and the start check reads
+    that answer -- so this axis must count the same session as a writer, or the
+    two disagree about one session. Before this test the axis short-circuited
+    on ``quick_fork_of`` and never asked, so this case passed as ``ok``
+    (claunch-fnu6g F rework, review of 880e8192a)."""
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
+            {"name": "s2", "cwd": str(repos["worktree"]), "status": "idle",
+             "quick_fork_of": "s1", "location": _loc(repos["worktree"])},
+        ),
+        workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
+        "/api/sessions/s2/access": _access("rw", "set by a person"),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] occupancy" in out and "s2" in out
 
 
 def test_no_ownership_record_is_a_pass_that_says_it_was_not_judged(gate, repos, capsys):
@@ -514,6 +544,75 @@ def test_an_unreadable_access_record_cannot_be_judged(gate, repos, capsys):
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
     out = capsys.readouterr().out
     assert "[?   ] occupancy" in out and "cannot read the access record of s2" in out
+def _occupancy(monkeypatch, routes, here, *, strict):
+    """Call the axis directly -- ``strict_unknown`` is what ``cli_workspace``
+    passes before a write, and the gate under test does not."""
+    monkeypatch.setattr(workspace_check, "is_linked_worktree", lambda path: True)
+    client = _FakeClient({workspace_check.TREES_PATH: {"trees": []}, **routes})
+    return workspace_check.occupancy_axis(client, "s1", str(here),
+                                          strict_unknown=strict), client
+
+
+def test_strict_refuses_a_session_it_cannot_place(monkeypatch, repos):
+    """Pins the pin's own branch: ``cli_workspace`` answers a write with this
+    axis' ``ok``, so a session whose only location evidence is a broken
+    ``work_cwd`` must come back as no verdict, not as a clearance. Before the
+    F rewrite this was the ``strict_unknown`` path of the work_cwd comparison;
+    the rewrite kept the branch and this test is what holds it
+    (claunch-fnu6g F)."""
+    axis, _ = _occupancy(monkeypatch, {workspace_check.ROSTER_PATH: _sessions(
+        {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
+        {"name": "s2", "cwd": str(repos["other"]), "status": "idle",
+         "work_cwd_error": "transcript is gone"},
+    )}, repos["worktree"], strict=True)
+    assert axis.ok is None
+    assert "cannot place s2" in axis.detail and "transcript is gone" in axis.detail
+
+
+def test_strict_keeps_judging_when_a_location_record_places_the_session(monkeypatch, repos):
+    """Pins the boundary of the branch above: a broken ``work_cwd`` next to a
+    valid location record is not a reason to stop -- the record does the
+    placing, and the session is not here. Without this test the strict branch
+    could widen into "any ``work_cwd_error`` blocks", which would refuse
+    writes in every worktree that has one stale transcript."""
+    axis, client = _occupancy(monkeypatch, {
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
+            {"name": "s2", "cwd": str(repos["other"]), "status": "idle",
+             "location": _loc(repos["other"]), "work_cwd_error": "transcript is gone"},
+        ),
+        workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
+    }, repos["worktree"], strict=True)
+    assert axis.ok is True
+    assert "cannot place" not in axis.detail
+    assert workspace_check.TREES_PATH in client.asked
+
+
+def test_strict_refuses_a_recordless_tree_while_a_writer_stands_here(monkeypatch, repos):
+    """Pins where the general gate and the pre-write pin part: no owner record,
+    and an ``rw`` session placed here by its location record. The general gate
+    passes and says it was not judged (d-recordless A, parent condition 1) --
+    before this test the pin did the same, letting ``workspace activate``
+    through with a writer standing there. The pin now answers no verdict:
+    "a writer stands here and no record names an owner" is not a confirmed
+    clearance (claunch-fnu6g F rework, review of 880e8192a)."""
+    routes = {
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
+            {"name": "s2", "cwd": str(repos["worktree"]), "status": "idle",
+             "location": _loc(repos["worktree"])},
+        ),
+        "/api/sessions/s2/access": _access("rw"),
+    }
+    strict_axis, _ = _occupancy(monkeypatch, routes, repos["worktree"], strict=True)
+    assert strict_axis.ok is None
+    assert "no ownership record" in strict_axis.detail and "s2" in strict_axis.detail
+    assert "could not be confirmed" in strict_axis.detail
+    loose_axis, _ = _occupancy(monkeypatch, routes, repos["worktree"], strict=False)
+    assert loose_axis.ok is True
+    assert "no ownership record" in loose_axis.detail and "s2" in loose_axis.detail
+
+
 def test_an_unreadable_issue_does_not_sink_a_round_the_other_axes_pass(gate, repos, capsys):
     """One axis going quiet is not the same as the check failing.
 

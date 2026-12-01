@@ -151,9 +151,14 @@ def _axis(monkeypatch, rows, here, *, strict=False, trees=None, accesses=None):
 def test_the_occupancy_axis_reads_the_same_on_the_preset(monkeypatch, places, strict):
     """The preset now carries the location record and ``quick_fork_of``, which
     is what the axis judges standing by (claunch-fnu6g F). ``work_cwd`` alone
-    no longer places anybody, so the cut row and the full row agree."""
+    no longer places anybody, so the cut row and the full row agree.
+
+    The ``broken`` row is the strict pin's other branch: no location record
+    and a broken ``work_cwd`` means the axis cannot place that session, and
+    ``cli_workspace`` refuses on that answer (review of 880e8192a)."""
     main, wt, other = places
-    rows = _occupancy_fixture(main, wt, other)
+    rows = _occupancy_fixture(main, wt, other) + _full(
+        {"name": "broken", "cwd": str(other), "status": "idle", "work_cwd_error": "gone"})
     trees = {"trees": [{"path": str(wt), "owner": "me", "co_writers": []}]}
     accesses = {"mover": {"access": "rw", "reason": "location record (migrate)"}}
     on_full, _ = _axis(monkeypatch, rows, wt, strict=strict, trees=trees, accesses=accesses)
@@ -161,7 +166,10 @@ def test_the_occupancy_axis_reads_the_same_on_the_preset(monkeypatch, places, st
                           trees=trees, accesses=accesses)
     assert on_full == on_cut
     assert asked[0] == workspace_check.ROSTER_PATH
-    assert on_cut[0] is False and "mover" in on_cut[1]
+    if strict:
+        assert on_cut[0] is None and "broken" in on_cut[1]
+    else:
+        assert on_cut[0] is False and "mover" in on_cut[1]
 
 
 # --------------------------------------------------------------------------- #

@@ -401,13 +401,21 @@ def occupancy_axis(client, session: str, here: str, *, strict_unknown: bool = Fa
       names the owner, and when a writer is neither the owner nor a co-writer
       it says how a person lets it in (override = co-writer grant from the
       workspace gate) or hands the tree over (take over, people only).
-    * a record and only ``ro`` sessions (a reviewer child, somebody's quick-fork)
-      -- ``ok``, naming them: a reviewer reads and does not write, and the role
-      exception this axis used to carry is now just this rule (claunch-fnu6g B).
+    * a record and only ``ro`` sessions (a reviewer child, somebody's idle
+      quick-fork) -- ``ok``, naming them: a reviewer reads and does not write,
+      and the role exception this axis used to carry is now just this rule
+      (claunch-fnu6g B). Every standing session is asked for its access answer,
+      quick-forks included: the daemon answers ``ro`` for one by default, but a
+      person who set it ``rw`` in the dashboard must count as a writer, because
+      the start check reads the same answer (``resolve_access`` puts the
+      explicit value first).
 
     ``strict_unknown`` is kept for the callers that pass it (``cli_workspace``
-    pins it before a write): a record that cannot be read answers None, which
-    is what those callers block on.
+    pins it before a write): a session whose only location evidence is a broken
+    ``work_cwd`` answers None ("cannot place"), and a recordless tree with a
+    writer standing in it answers None too -- that caller refuses unless the
+    answer is ``True``, and "a writer stands here but no record names an owner"
+    is not a confirmed clearance.
     """
     if not is_linked_worktree(here):
         return Axis("occupancy", None,
@@ -447,20 +455,31 @@ def occupancy_axis(client, session: str, here: str, *, strict_unknown: bool = Fa
     writers, readers = [], []
     for row in standing:
         name = str(row.get("name") or "?")
-        if row.get("quick_fork_of"):
-            # A quick-fork is ``ro`` by the record (tree_access.default_access)
-            # -- a fork of this session left idle in the tree is exactly the
-            # second writer this axis used to see (claunch-vzqck).
-            readers.append((name, f"quick-fork of {row.get('quick_fork_of')}"))
-            continue
         writes, why = _access_of(client, name)
         if writes is None:
             return Axis("occupancy", None, f"cannot read the access record of {name}: {why}")
+        fork = row.get("quick_fork_of")
+        if fork:
+            # ``quick_fork_of`` is a label here, never a verdict (claunch-fnu6g
+            # F). The daemon answers ``ro`` for a quick-fork by default
+            # (tree_access.default_access), so claunch-vzqck's idle fork stays
+            # a reader -- but a person who set it ``rw`` in the dashboard is a
+            # writer, and ``resolve_access`` puts that explicit value first.
+            # The answer asked for is the one the start check reads.
+            why = f"quick-fork of {fork}; {why}"
         (writers if writes else readers).append((name, why))
     if record is None:
         detail = "no ownership record for this worktree -- occupancy was not judged"
         if writers:
-            detail += f" (rw session(s) standing here: {', '.join(n for n, _ in writers)})"
+            names = ", ".join(n for n, _ in writers)
+            if strict_unknown:
+                return Axis("occupancy", None,
+                            f"no ownership record for this worktree while {names} with write "
+                            "access stands here -- occupancy could not be confirmed; a person "
+                            "confirms which session owns this tree (the record then names it) or "
+                            "hands the tree over (take over, people only), and the decision is "
+                            "written on the issue")
+            detail += f" (rw session(s) standing here: {names})"
         return Axis("occupancy", True, detail)
     owner = str(record.get("owner") or "")
     co_writers = [str(w.get("session")) for w in record.get("co_writers") or []
@@ -477,7 +496,7 @@ def occupancy_axis(client, session: str, here: str, *, strict_unknown: bool = Fa
                        "gate) or take over the tree (owner hand-over, people only)")
         return Axis("occupancy", False, detail)
     if readers:
-        names = ", ".join(n for n, _ in readers)
+        names = ", ".join(f"{n} ({w})" for n, w in readers)
         return Axis("occupancy", True,
                     f"only read-only session(s) stand in this linked worktree ({names}) -- "
                     "they read and do not write")
@@ -504,7 +523,15 @@ def _tree_record(client, mine: str):
 
 def _access_of(client, name: str):
     """``(writes, reason)`` for a session: True for ``rw``, False for ``ro``,
-    ``(None, why)`` when the daemon could not answer."""
+    ``(None, why)`` when the daemon could not answer.
+
+    The reason carries the answer's ``source``: ``explicit`` is a person's
+    value and ``default`` is a rule (``quick-fork_of``, a role, a location
+    record), so a reader can tell "a person let this one write" from "nothing
+    named it, so it reads". That distinction is what keeps claunch-vzqck
+    whole -- a quick-fork with no explicit record still answers ``ro`` from
+    ``default_access`` -- while an explicit ``rw`` is honoured.
+    """
     try:
         info = client.get(ACCESS_PATH.format(name=name))
     except daemon_client.DaemonClientError as exc:
@@ -513,8 +540,12 @@ def _access_of(client, name: str):
         return None, "the daemon's access answer is not an object"
     access = str(info.get("access") or "")
     reason = str(info.get("reason") or "")
+    source = str(info.get("source") or "")
     if access in ("ro", "rw"):
-        return access == "rw", reason
+        why = reason or source or "the daemon answered"
+        if source and source not in why:
+            why = f"{why} ({source})"
+        return access == "rw", why
     return None, f"unknown access {access!r}"
 
 
