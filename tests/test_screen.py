@@ -772,28 +772,58 @@ def test_background_feeders_share_one_render_budget():
 
 
 def test_a_foreground_feeder_ignores_the_budget():
-    from claude_launcher.daemon.screen import RenderBudget
-    import time as _t
+    """A watched session is never throttled by the daemon-wide budget: the
+    background path asks it for a token on every slice (64 KiB at 1 KiB/s
+    would be 64 s), and the foreground path asks for none.
 
-    async def run():
-        budget = RenderBudget(1024)                          # 1 KiB/s: tiny
-        feeder = ScreenFeeder(ScreenState(120, 30), foreground=lambda: True, budget=budget)
-        t0 = _t.monotonic()
-        feeder.submit(b"x" * (64 * 1024))
-        await feeder.drained()
-        feeder.close()
-        return _t.monotonic() - t0
+    Judged by what the feeder asked for, not by elapsed time. The earlier
+    form asserted the drain finished under 2 s, which a loaded machine
+    failed even though the feeder had asked for nothing (claunch-gq5nk)."""
 
-    assert asyncio.run(run()) < 2.0
+    class RecordingBudget:
+        enabled = True
+
+        def __init__(self):
+            self.takes = []
+
+        async def take(self, n):
+            self.takes.append(n)
+
+    background = RecordingBudget()
+    bg_waits, bg_renders = _paced_drain(
+        [b"x" * (64 * 1024)], delay=0.05, foreground=False, budget=background
+    )
+    foreground = RecordingBudget()
+    fg_waits, fg_renders = _paced_drain(
+        [b"x" * (64 * 1024)], delay=0.05, foreground=True, budget=foreground
+    )
+    # The recorder is live on the path that honours the budget -- a slice of
+    # tokens each, and a pacing wait between slices. Without this the zero
+    # below could equally be a broken recorder.
+    assert background.takes and sum(background.takes) == 64 * 1024
+    assert bg_waits
+    # ...so zero on the foreground path is the feeder's decision.
+    assert foreground.takes == []
+    assert fg_waits == []
+    # Both drained every byte in the same slices: the foreground run is not
+    # passing by skipping the work the budget was meant to slow down.
+    assert sum(bg_renders) == sum(fg_renders) == 64 * 1024
+    assert len(fg_renders) == len(bg_renders)
 
 
 def _paced_background_drain(chunks, *, delay):
-    """Feed ``chunks`` to a background feeder paced at ``delay`` per slice;
+    return _paced_drain(chunks, delay=delay)
+
+
+def _paced_drain(chunks, *, delay, foreground=False, budget=None):
+    """Feed ``chunks`` to a feeder paced at ``delay`` per background slice;
     return (the pacing waits it asked for, the slices pyte was handed).
 
     The pacing wait is ``asyncio.wait_for(..., delay)``; here it is replaced
     by a recorder that times out at once, so the drain is judged by how long
-    the feeder *asked* to wait and not by how long a loaded machine took."""
+    the feeder *asked* to wait and not by how long a loaded machine took.
+    ``budget`` is a stand-in for :class:`RenderBudget` whose ``take`` calls
+    the caller can count the same way."""
     renders = []
     waits = []
 
@@ -808,8 +838,8 @@ def _paced_background_drain(chunks, *, delay):
         raise asyncio.TimeoutError
 
     async def run():
-        feeder = ScreenFeeder(Counting(120, 30), foreground=lambda: False,
-                              background_delay=delay)
+        feeder = ScreenFeeder(Counting(120, 30), foreground=lambda: foreground,
+                              background_delay=delay, budget=budget)
         for chunk in chunks:                       # all queued before the pump runs
             feeder.submit(chunk)
         await feeder.drained()
