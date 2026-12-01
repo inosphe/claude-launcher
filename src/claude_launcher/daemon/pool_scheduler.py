@@ -520,6 +520,8 @@ class PoolScheduler:
             "origin": {"by": ORIGIN_BY, "grant_id": entry["grant_id"], "attempt": attempt,
                        "label": entry.get("label") or ""},
         }
+        if info.get("judge"):
+            job["origin"]["judge"] = True
         if info.get("files"):
             job["files"] = list(info["files"])
         if isinstance(info.get("shard"), dict):
@@ -731,17 +733,22 @@ class PoolScheduler:
             str(body.get("worker_id") or "")) or {}).get("platform") or {}
         key = worker_pool.platform_key(platform)
         ready = self.baselines.ready(workspace, key)
-        if job.get("kind") == "targeted":
-            # A targeted run ends as the borrowed pytest's own exit
-            # (test_window.replay_remote) and its gate reads that pytest's
-            # junit: it keeps every failure.
+        # A targeted run is judged like a sweep only when its requester files
+        # a receipt that names the exclusions (``origin.judge``, set by
+        # ``tools/changed_tests.py``; claunch-i5bqz.9, user decision
+        # d-targeted-gate). A hand-run pytest has no such receipt: it ends as
+        # the borrowed pytest's own exit (``test_window.replay_remote``) and
+        # keeps every failure. The passing record is never updated from a
+        # targeted run: a partial selection says nothing about which baseline
+        # tests now pass.
+        if job.get("kind") == "targeted" and not (job.get("origin") or {}).get("judge"):
             remote.setdefault("pool", {})["baseline"] = {
                 "key": f"{workspace}/{key}", "commit": (ready or {}).get("commit"),
                 "raw_exit_code": remote.get("exit_code"), "excluded": [], "counted": [],
                 "all_failures": [], "skipped": "a targeted run keeps every failure"}
             return
         pool_baseline.judge(remote, body, ready, f"{workspace}/{key}")
-        if ready:
+        if ready and job.get("kind") != "targeted":
             parsed = pool_baseline.parse_junit(body.get("junit"))
             if parsed is not None:
                 self.baselines.mark_passing(workspace, key, parsed["passed"],

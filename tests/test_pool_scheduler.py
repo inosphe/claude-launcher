@@ -1166,7 +1166,14 @@ def test_no_exclusion_unless_every_count_agrees(tmp_path, repo, case, why):
     assert why in remote["pool"]["baseline"]["skipped"]
 
 
-def test_a_targeted_run_keeps_every_failure(tmp_path, repo):
+@pytest.mark.parametrize("judged", [True, False], ids=["gate-run", "hand-run"])
+def test_a_targeted_run_is_judged_only_when_its_requester_files_the_exclusions(
+    tmp_path, repo, judged
+):
+    """claunch-i5bqz.9 (user decision d-targeted-gate): a gate run
+    (``info.judge``, which ``tools/changed_tests.py`` sets) has its platform's
+    known failures taken out; a hand-run pytest has no receipt to name them
+    in, so it ends as the borrowed pytest's own exit with every failure."""
     clone, _ = repo
     known = "tests/test_ok.py::test_unix"
 
@@ -1175,18 +1182,28 @@ def test_a_targeted_run_keeps_every_failure(tmp_path, repo):
         rig.seed_baseline(LINUX, {known: "failure"})
         rec = rig.worker(platform=LINUX)
         await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
-        waiter, gid = await _queued_targeted(rig)
+        info = rig.info(("tests/test_ok.py",))
+        if judged:
+            info["judge"] = True
+        waiter, gid = await _queued_targeted(rig, info)
         rig.clock.offset = 121.0
         await rig.sched.run_once()
         lease = await _claim(rig, rec)
         assert lease["job"]["kind"] == "targeted"
+        assert bool(lease["job"]["origin"].get("judge")) is judged
         _failing_result(rig, rec, lease, failed=[known])
         await asyncio.wait_for(waiter, 5)
         return (await rig.window.await_entry(gid, wait=1))["remote"]
 
     remote = asyncio.run(run())
-    assert remote["exit_code"] == 1
-    assert remote["pool"]["baseline"]["skipped"] == "a targeted run keeps every failure"
+    assert remote["pool"]["kind"] == "targeted"
+    if judged:
+        assert remote["exit_code"] == 0
+        assert remote["pool"]["baseline"]["excluded"] == [known]
+        assert remote["pool"]["baseline"]["skipped"] is None
+    else:
+        assert remote["exit_code"] == 1
+        assert remote["pool"]["baseline"]["skipped"] == "a targeted run keeps every failure"
 
 
 def test_a_listed_test_that_passes_is_marked_now_passing(tmp_path, repo):

@@ -832,6 +832,33 @@ def test_a_landing_receipt_the_budget_cut_off_settles_with_its_note(tmp_path, ca
     assert "(1 module(s) left out by the 300.0s budget)" in out
 
 
+_WORKER = {"machine": "pool:win-1", "platform": "Windows", "worker": "win-1",
+           "worker_id": "w-1", "job_id": "g-7.1"}
+_KNOWN = {"excluded": 2, "nodeids": ["tests/t.py::a", "tests/t.py::b"],
+          "key": "claunch/windows", "commit": "b" * 40}
+
+
+def test_a_landing_receipt_a_worker_ran_says_where_and_what_was_excluded(tmp_path, capsys):
+    """claunch-i5bqz.9: the verdict stands on another platform's run, so the
+    landing evidence names the worker, its platform and the exclusions."""
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    _file_landing_receipt(repo, tip, counts={"failed": 2, "passed": 5}, remote=_WORKER,
+                          known_failures=_KNOWN)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert "ran remotely on win-1 (Windows, job g-7.1)" in out
+    assert "2 known failure(s) excluded (baseline claunch/windows)" in out
+
+
+def test_a_local_receipt_has_no_remote_note():
+    assert merge_ready.remote_note({"exit_code": 0, "counts": {}}) is None
+    assert merge_ready.remote_note({"remote": _WORKER, "known_failures": "tests/known.txt"}) == (
+        "ran remotely on win-1 (Windows, job g-7.1)")
+
+
 def test_a_budget_cut_off_with_a_failure_is_red(tmp_path, capsys):
     repo, tip = _layout_repo(
         tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
