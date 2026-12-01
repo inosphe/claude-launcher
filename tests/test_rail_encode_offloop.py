@@ -3,11 +3,15 @@
 
 The stall sampler put ``_dumps -> iterencode`` at 4.98 s and 2.83 s as the
 innermost frames under ``h_mesh_list`` and ``h_cflow2_rail``. Moving that to
-a worker thread does not help: the C encoder holds the GIL for the whole
-call, which is measured here rather than assumed (``test_a_worker_encode_
-starves_other_threads``) -- 218 of 233 ms. What helps is never holding it
-that long, so the answers are encoded in slices with ``await
-asyncio.sleep(0)`` between them.
+a worker thread does not help on a GIL build: the C encoder holds the GIL for
+the whole call, which is measured here rather than assumed
+(``test_a_worker_encode_starves_other_threads``) -- 46-142 ms of starvation
+across four runs, beat thread got 4-5 samples (claunch-5br7x; the older
+single figure from claunch-tu9ba was 218 of 233 ms). The daemon runs a
+free-threading build instead, where the same probe's worst wait was
+1.2-4.7 ms with 105-134 samples, so that test skips there. What helps on a
+GIL build is never holding it that long, so the answers are encoded in slices
+with ``await asyncio.sleep(0)`` between them.
 
 These tests pin four things and nothing more: the slices join to exactly the
 bytes one ``_dumps`` produced, the loop runs between slices, the rail handler
@@ -23,8 +27,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 import time
+
+import pytest
 
 from claude_launcher.daemon import api as api_mod
 from claude_launcher.daemon.harness import SessionDef
@@ -32,6 +39,15 @@ from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.mesh import MeshManager
 
 from test_api_wire import BEARER, _register_py_harness, _serve
+
+
+#: The starvation ``test_a_worker_encode_starves_other_threads`` pins is a
+#: GIL-build fact. On a free-threading build the same worker encode lets the
+#: other thread run (1.2-4.7 ms worst wait, 105-134 beat samples, measured in
+#: claunch-5br7x), so the assertion would fail there and the test is skipped.
+#: ``sys._is_gil_enabled`` is absent before 3.13, and an interpreter without
+#: it is a GIL build -- the fallback reads True so collection cannot break.
+_GIL_ENABLED = getattr(sys, "_is_gil_enabled", lambda: True)()
 
 
 #: A payload with the two shapes the answers carry: Korean text, and a lone
@@ -120,10 +136,24 @@ def test_the_loop_runs_between_slices(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.skipif(
+    not _GIL_ENABLED,
+    reason=(
+        "GIL-build measurement: on a free-threading build a worker encode "
+        "does not starve another thread (1.2-4.7 ms worst wait, 105-134 "
+        "samples against 46-142 ms and 4-5 here; claunch-5br7x)"
+    ),
+)
 def test_a_worker_encode_starves_other_threads():
-    """Why the slices are on the loop and not in a thread: the C encoder
-    holds the GIL for the whole call. A counting thread stands in for the
-    loop -- if a worker ``json.dumps`` let it run, the gap would be small."""
+    """A GIL-build fact, and only pinning that build: the C encoder holds the
+    GIL for the whole call, so a worker ``json.dumps`` starves another thread
+    -- 46-142 ms of worst wait across four runs, with the counting thread
+    getting only 4-5 samples. On the free-threading build the daemon runs,
+    the same probe measured 1.2-4.7 ms and 105-134 samples, so there a worker
+    encode lets the counter run and this test skips instead of failing. The
+    sample count is the stable indicator across runs; the worst wait varies
+    several-fold, and a counting thread stands in for the loop -- if a worker
+    ``json.dumps`` let it run, the gap would be small."""
     row = {"n": 0, "title": "큰 응답의 JSON 인코딩", "tags": ["a", "b"]}
     rows = {f"s{i}": {**row, "n": i} for i in range(120000)}
     body = {"rows": rows, "now": 1.0}
