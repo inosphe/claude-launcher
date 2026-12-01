@@ -138,6 +138,78 @@ def test_definition_has_no_direct_implementation_path():
     assert "direct" not in options and "assign" in options
 
 
+def coordinator_prompts():
+    """The three prompts the delegation policy governs, from the packaged file.
+
+    These assertions pin what each prompt *decides* -- which work counts as a
+    follow-up, which end-decision option it takes, and that idle children are
+    closed -- not the exact sentence. Rewording that keeps the decision passes;
+    dropping the decision fails (claunch-09gbf, th-24a213).
+    """
+    text = (layers.package_dir() / "improv-coordinator-v2.yaml").read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    return {
+        "assign": data["procedures"]["coordinate-issue"]["nodes"]["assign"]["prompt"],
+        "coordinate": data["nodes"]["coordinate"]["prompt"],
+        "summary": data["nodes"]["summary"]["prompt"],
+    }
+
+
+def test_assign_reuses_a_worker_only_for_followup_work():
+    """Reuse is limited to follow-up work; a new task gets a new child.
+
+    The old rule -- "reuse when a live child is in the same area" -- is not a
+    policy any more: area overlap alone must not reuse a worker.
+    """
+    prompt = coordinator_prompts()["assign"]
+    assert "같은 영역의 살아 있는 자식" not in prompt
+    assert "같은 영역이면 재사용" not in prompt
+    # The three follow-up criteria each stand as a sentence of their own:
+    # (a) the same issue series, (b) rework on the same branch/PR,
+    # (c) a same-file fix that only makes sense on the previous round's result.
+    assert "자식 이슈" in prompt
+    assert "같은 브랜치·PR" in prompt
+    assert "앞 회차의 결과 위" in prompt
+    # Anything outside that set is a new child; the child cap is not a reason.
+    assert "새 자식" in prompt
+    assert "자식 수 상한은" in prompt
+    assert "근거가 아니다" in prompt
+
+
+def test_assign_records_followup_or_new_child_evidence():
+    prompt = coordinator_prompts()["assign"]
+    assert "재사용 — " in prompt
+    assert "새 자식 — " in prompt
+    assert "근거가 없는 재사용을 보고하지 않는다" in prompt
+
+
+def test_coordinate_takes_the_childs_end_decision_from_followup():
+    prompt = coordinator_prompts()["coordinate"]
+    assert "end-decision" in prompt
+    # All three options carry their selection condition.
+    assert "후속 작업이 있으면 new-task" in prompt
+    assert "후속이 없으면 end" in prompt
+    assert "hold는 사용자가 보류를 요청했을 때만" in prompt
+    assert "유휴 자식을 남기지 않는다" in prompt
+
+
+def test_summary_closes_idle_children_with_end():
+    prompt = coordinator_prompts()["summary"]
+    assert "후속이 없는 자식" in prompt
+    assert "end로 닫혀 있었는지 확인" in prompt
+    assert "남아 있으면 end로 정리한다" in prompt
+    # The old rule (children tidy themselves by the mesh procedure) would leave
+    # two policies in the file.
+    assert "mesh 절차에 따라 정리한다" not in prompt
+
+
+@pytest.mark.parametrize("place", ["assign", "coordinate", "summary"])
+def test_each_policy_prompt_carries_the_context_minimization_rule(place):
+    prompt = coordinator_prompts()[place]
+    assert "맥락 최소화" in prompt
+    assert "다른 자식의 보고 본문" in prompt
+
+
 def test_user_gate_and_group_join_hold_shutdown(d):
     d.fork("job-A")
     d.report("register", "job-A")
