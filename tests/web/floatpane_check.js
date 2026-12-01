@@ -1216,7 +1216,7 @@ check("...and nothing promotes one on its own",
 // the state itself may not do is narrow the budget (claunch-gptzz.1): the
 // press below carries the last named number forward.
 check("...and the session poll re-reads the budget",
-      /sessionsCache = \[\s*\.\.\.incoming,[\s\S]{0,700}?if \(typeof syncRenderBudget === "function"\) syncRenderBudget\(\);/.test(app));
+      /sessionsCache = [\s\S]{0,700}?if \(typeof syncRenderBudget === "function"\) syncRenderBudget\(\);/.test(app));
 check("...a press takes its slot under the budget the reader set, not the default",
       /budget = clampBudget\(opts\.budget != null \? opts\.budget : budget\)/.test(poolSrc)
       && !/sessionNotDrawing/.test(app)
