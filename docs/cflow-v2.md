@@ -4734,12 +4734,21 @@ pending-verdict:
   executor: [engine]
   effects: [process.run, state.write]
   do:
-    - run: {cmd: ["uv", "run", "--no-sync", "python", "tools/pending_verdict.py", …],
-            into: verdict, parse: json}
+    - run: {cmd: ["'uv'", "'run'", "'--no-sync'", "'python'", "'tools/pending_verdict.py'",
+                  "'--branch'", "$params.branch", …],
+            into: verdict, parse: json, allow_exit: [0]}
       at: enter
-    - set: {in: pending_tests, key: "'<branch>'", fields: {status: "'green'"}}
+    # 판정과 무관하게 초록을 세우면 붉은 항목이 착지한다 — 초록일 때만 옮긴다.
+    - set: {in: pending_tests, key: "$params.branch", fields: {status: "'green'"}}
+      when: '$data.verdict.verdict == "green"'
       at: enter
 ```
+
+`set`이 `when:` 아래에 있는 것이 요점이다. 판정을 읽지 않고 초록을 세우는 예제는
+붉은 항목을 착지시키는 정의를 그대로 가르친다 — 실제 배선
+(`improv-worker-v2.yaml`의 `pending-verdict-one`)도 `green`일 때만 옮기고, 그 밖의
+판정(red·skip·stale·unknown)은 손대지 않고 에이전트 태스크로 넘긴다
+(claunch-vrlus.2).
 
 이 어휘가 서기 전에는 「초록 판정을 엔진이 내리고 대기 항목을 옮긴다」를 정의에
 쓸 수 없었다 — `run`은 태스크에만 설 수 있고 태스크는 보고로 끝나기 때문이다

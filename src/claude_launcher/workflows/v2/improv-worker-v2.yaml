@@ -10871,12 +10871,73 @@ procedures:
       finished·lost 결과 대기 항목을 수집하고, 수집 뒤에도 lost가 남으면
       pending-stall로 사람의 처분을 받는다.
     body:
-      - {seq: [pending-collect], bind: collected}
+      # 초록 경로는 엔진이 걷는다(claunch-vrlus.2): 끝난 항목마다 판정을
+      # `tools/pending_verdict.py`로 받아, 새 실패 0이고 트리가 맞는 항목만
+      # green으로 옮긴다. 그 항목만 남았으면 아래 에이전트 태스크를 부르지
+      # 않으므로, 대부분의 회차 경계가 사람·에이전트 턴 없이 지나간다.
+      # red·skip·stale·unknown은 손대지 않는다 — 판정 자체가 기계의 몫이 아니다.
+      # 판정이 실패해도(명령을 띄우지 못했다, JSON이 아니다) 회차를 멈추지 않는다 —
+      # try가 그 실패를 삼키고 아래 cond가 에이전트 태스크로 넘긴다. 초록 경로는
+      # 빨라야 하는 경로이고, 빨라지지 못하는 것이 회차를 막을 이유는 아니다.
+      - id: pending-collect-verdict
+        try:
+          - foreach:
+              in: "items('pending_tests', 'finished')"
+              as: row
+              do:
+                - call: pending-verdict-one
+                  with:
+                    branch: "$row.branch"
+                    done: "$row.done"
+                    receipt: "$row.receipt"
+                    tip: "$row.tip"
+        catch:
+          fail: []
+      - id: pending-collect-agent
+        cond:
+          - if: "count('pending_tests', 'finished') > 0 or count('pending_tests', 'lost') > 0"
+            then: {seq: [pending-collect], bind: collected}
+          - else: []
       - id: pending-lost-left
         cond:
           - if: "count('pending_tests', 'lost') > 0"
             then: {call: pending-stall}
           - else: []
+
+  pending-verdict-one:
+    description: >-
+      끝난(finished) 결과 대기 항목 하나를 tools/pending_verdict.py로 판정하고,
+      초록일 때만 그 항목을 green으로 옮긴다(claunch-vrlus.2). 안쪽 태스크는
+      executor: [engine]이라 엔진이 do: 스텝을 실행하고 에이전트 보고를 기다리지
+      않는다. 판정이 red·skip·stale·unknown이면 아무것도 옮기지 않고 끝난다 —
+      그 처리는 pending-collect 에이전트 태스크가 지금까지대로 맡는다.
+    params:
+      branch: {type: str}
+      done: {type: "str?"}
+      receipt: {type: "str?"}
+      tip: {type: "str?"}
+    nodes:
+      verdict:
+        title: 끝난 항목의 초록 판정 (엔진)
+        executor: [engine]
+        effects: [process.run]
+        do:
+          - run:
+              cmd: ["'uv'", "'run'", "'--no-sync'", "'python'", "'tools/pending_verdict.py'",
+                    "'--branch'", "$params.branch", "'--done'", "$params.done",
+                    "'--receipt'", "$params.receipt", "'--tip'", "$params.tip"]
+              into: pending_verdict
+              parse: json
+              allow_exit: [0]
+            at: enter
+          # 판정과 무관하게 초록을 세우면 붉은 항목이 착지한다 — 초록일 때만 옮긴다.
+          - set:
+              in: pending_tests
+              key: "$params.branch"
+              fields: {status: "'green'"}
+            when: '$data.pending_verdict.verdict == "green"'
+            at: enter
+    body: [verdict]
 
   pending-stall:
     description: >-
