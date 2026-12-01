@@ -4740,9 +4740,14 @@ pending-verdict:
       at: enter
     # 판정과 무관하게 초록을 세우면 붉은 항목이 착지한다 — 초록일 때만 옮긴다.
     - set: {in: pending_tests, key: "$params.branch", fields: {status: "'green'"}}
-      when: '$data.verdict.verdict == "green"'
+      when: '$data.verdict.value.verdict == "green"'
       at: enter
 ```
+
+`run`이 `into`에 남기는 레코드는 `{code, stdout, stderr, value}`이고, `parse: json`이
+푼 값은 그 `.value` 아래에 있다. 그래서 위 가드는 `.verdict`가 아니라
+`.value.verdict`를 읽는다 — `.verdict`를 읽는 가드는 늘 거짓이라 판정을 읽었는데도
+행을 옮기지 못한다(`runtime._run_effect`가 레코드를 그대로 `into`에 쓴다).
 
 `set`이 `when:` 아래에 있는 것이 요점이다. 판정을 읽지 않고 초록을 세우는 예제는
 붉은 항목을 착지시키는 정의를 그대로 가르친다 — 실제 배선

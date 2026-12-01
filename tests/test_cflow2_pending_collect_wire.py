@@ -22,6 +22,7 @@ file pins the wiring that joins them:
 from __future__ import annotations
 
 import io
+import json
 import textwrap
 
 import pytest
@@ -108,75 +109,82 @@ def _chart(body: str, you: str):
                                  + textwrap.dedent(you))
 
 
-def _start(tmp_path, status: str, code: str):
-    done = tmp_path / "row.exit"
-    done.write_text(code + "\n", encoding="utf-8")
-    receipt = tmp_path / "row.json"
-    # the shape changed_tests writes: failures + preexisting, no new_failures
-    receipt.write_text('{"tree": "%s", "counts": {"passed": 1}, "failures": []}\n'
-                       % _tip_tree(tmp_path), encoding="utf-8")
+def _guard():
+    """The guard the canonical definition actually carries. The runtime tests
+    below use this string rather than their own copy, so a guard that reads
+    the wrong path of the ``run`` record fails here, not in a round."""
+    return _yaml()["procedures"]["pending-verdict-one"]["nodes"]["verdict"]["do"][1]["when"]
+
+
+def test_the_guard_reads_the_value_of_the_run_record():
+    # ``do: run`` binds {code, stdout, stderr, value}; a guard on ``.verdict``
+    # never matches and the green row is left where it was (the review finding).
+    guard = _guard()
+    assert "$data.pending_verdict.value.verdict" in guard
+
+
+def _judge_chart(tmp_path, verdict: str):
+    """The canonical node's shape: a finished row, a JSON verdict read from a
+    file (what ``pending_verdict.py`` prints), and the guarded set."""
+    payload = tmp_path / "verdict.json"
+    payload.write_text(json.dumps({"verdict": verdict, "why": "test"}), encoding="utf-8")
+    path = str(payload).replace("'", "")
     body = """
     nodes:
+      seed:
+        executor: [engine]
+        effects: [state.write]
+        do:
+          - push:
+              to: pending_tests
+              item: {branch: "'b1'", done: "'D'", receipt: "'R'", tip: "'T'"}
+            at: enter
+          - set: {in: pending_tests, key: "'b1'", fields: {status: "'finished'"}}
+            at: enter
       judge:
         executor: [engine]
-        effects: [process.run]
+        effects: [process.run, state.write]
         do:
           - run:
-              cmd: ["'true'"]
+              cmd: ["'cat'", "'__PATH__'"]
               into: pending_verdict
-              parse: line
+              parse: json
+              allow_exit: [0]
             at: enter
           - set:
               in: pending_tests
               key: "'b1'"
               fields: {status: "'green'"}
-            when: '$data.pending_verdict.value == "green"'
+            when: '__GUARD__'
             at: enter
-    body: {seq: [judge]}
+    body: {seq: [seed, judge]}
     """
-    chart = _chart(body, "")
-    run = runtime.start(chart, cwd=str(tmp_path), scope="t", caps={}, driver="drv",
-                        now=T0, force=True)
-    return run
+    text = body.replace("__PATH__", path).replace("__GUARD__", _guard())
+    return _chart(text, "")
 
 
-def _tip_tree(tmp_path):
-    return "0" * 40
-
-
-def test_a_green_verdict_moves_the_row_and_the_node_needs_no_report(tmp_path):
-    run = _start(tmp_path, "finished", "0")
+def _row(tmp_path):
     state = RunStore(str(tmp_path), "t").load_state()
+    items = ((state.get("collections") or {}).get("pending_tests") or {}).get("items") or []
+    return {r.get("branch"): r for r in items}
+
+
+def _run(tmp_path, verdict: str):
+    runtime.start(_judge_chart(tmp_path, verdict), cwd=str(tmp_path), scope="t",
+                  caps={}, driver="drv", now=T0, force=True)
+    return RunStore(str(tmp_path), "t").load_state()
+
+
+def test_a_green_verdict_moves_the_finished_row_without_a_report(tmp_path):
+    state = _run(tmp_path, "green")
     assert state["status"] == "done"
     assert state["result"]["judge"]["outcome"] == "ok"
+    # no report: the engine finished the node on its own
     assert state["result"]["judge"].get("value") is None
+    assert _row(tmp_path)["b1"]["status"] == "green"
 
 
-def test_a_red_verdict_leaves_the_row_alone(tmp_path):
-    done = tmp_path / "row.exit"
-    done.write_text("1\n", encoding="utf-8")
-    body = """
-    nodes:
-      judge:
-        executor: [engine]
-        effects: [process.run]
-        do:
-          - run:
-              cmd: ["'false'"]
-              into: pending_verdict
-              parse: line
-              allow_exit: [0, 1]
-            at: enter
-          - set:
-              in: pending_tests
-              key: "'b1'"
-              fields: {status: "'green'"}
-            when: '$data.pending_verdict.value == "green"'
-            at: enter
-    body: {seq: [judge]}
-    """
-    runtime.start(_chart(body, ""), cwd=str(tmp_path), scope="t", caps={},
-                  driver="drv", now=T0, force=True)
-    state = RunStore(str(tmp_path), "t").load_state()
-    rows = (state.get("collections") or {}).get("pending_tests") or {}
-    assert [r["status"] for r in rows.get("items", [])] == []
+def test_a_red_verdict_leaves_the_finished_row_alone(tmp_path):
+    _run(tmp_path, "red")
+    # the row is still there for the agent task, not moved to green
+    assert _row(tmp_path)["b1"]["status"] == "finished"

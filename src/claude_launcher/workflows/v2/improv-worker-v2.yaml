@@ -10935,7 +10935,10 @@ procedures:
               in: pending_tests
               key: "$params.branch"
               fields: {status: "'green'"}
-            when: '$data.pending_verdict.verdict == "green"'
+            # run 레코드는 {code, stdout, stderr, value}다 — parse: json의 결과는
+            # `.value` 아래에 있다. `.verdict`를 읽으면 가드가 늘 거짓이라 초록
+            # 행이 옮겨지지 않는다(리뷰 지적, runtime._run_effect 실측).
+            when: '$data.pending_verdict.value.verdict == "green"'
             at: enter
     body: [verdict]
 
