@@ -2629,12 +2629,29 @@ choose(`proceed` | `act`, `require_reason`)이고, 남은 항목의 처분은 �
 `keep-continue`는 착지 트리 측정(`tools/preview_land.py`) 회차에만 선다(claunch-az237.8.3): 옵션의 `when`이 `review`의 `preview == true`를 요구한다. `tools/changed_tests.py`로 재는 회차는 결과 대기를 헤더바의 Defer로 한다. `targeted-test`가 그 명령에 `--defer-aware`를 붙이고(mode=main·preview 회차는 붙이지 않는다), 사람이 Defer를 누르면 실행 중이든 창을 기다리는 중이든 루트는 러너에 창이나 대기 자리를 넘기고 exit 75로 끝난다. `targeted-test`는 그때 `deferred {done, pid, reason, by}`(러너의 done 파일·pid, 빈 사유는 `(none)`)로 끝나고, `tests-gate`의 catch `deferred`가 같은 `test-continued`로 보낸다. pending_tests·pending_max·착지 요청의 계약은 그대로다. 대기 중 실행의 Defer는 요청이 `defer_queued`를 보낸 실행에만 열리고(`daemon/window.py` `judge`·`handoff`, `test_window.defer_waiting`), 이 변경 전의 데몬에서는 거절된다. preview_land 실행을 러너에 넘기는 확장은 claunch-az237.8의 후속 이슈다.
 실행 중인 표적 테스트나 통합 요청 직전 재측정을 사람이 생략하는 런의 선택(`test-skip-gate`, claunch-dsr4o; `integration-test-skip-gate`, claunch-h1xil)은 claunch-az237.8.1에서 없어졌다. 그 생략은 세션 헤더바·Window 페이지의 window 판정(skip/reject)이고, 판정된 실행의 exit 코드와 영수증 `human_verdict`를 `targeted-test`(재측정이면 `integration-validation`)가 읽는다.
 `workspace-gate`는 작업 위치의 불합치나 판정 불가에 대해 `current`,
-`new-worktree`, `retry`, `stop` 중 하나를 사람이 선택한다. `new-worktree`의
-사유에는 대상 저장소의 절대 경로(또는 `~/...`)를 적는다. 비우면 현재 저장소 —
+`new-worktree`, `new-worktree-copy`, `override`, `take-over`, `retry`, `stop`
+가운데 하나를 선택한다(claunch-fnu6g E). 선택지는 가산만 했다 — 이미 열린
+질문은 종전 이름(`current`·`new-worktree`·`retry`·`stop`)과 의미 그대로
+답한다. 질문은 먼저 그 워크트리의 기록된 소유자에게 간다(`from: [{owner:
+true}]`, `timeout: 300`). 소유자가 없거나, 소유자가 이 런의 드라이버이거나,
+소유자가 live가 아니면(held·exited) 기한을 쓰지 않고 곧바로 사람에게 간다.
+`take-over`는 `by: user`라 사람만 고를 수 있고, 에이전트가 고르면 엔진이
+거절하며 그 시도가 journal(`ask_person_only_refused`)에 남는다. `override`는
+이 세션에 트리의 공동 기록자(co-writer) 권한을 주고, `take-over`는 트리
+소유권을 이 세션으로 옮긴다 — 두 기록은 답이 확정될 때 엔진이 남긴다.
+`new-worktree`의 사유에는 대상 저장소의 절대 경로(또는 `~/...`)를 적는다. 비우면
+현재 저장소 —
 런 저장 위치가 속한 저장소의 주 체크아웃(`git worktree list --porcelain`의 첫
 항목, `claunch workspace current-repository`, `work_checkout.current_repository`)
-— 에 만든다(claunch-wulwa, `input: optional`). 선택한 워크트리는 세션의 작업
-위치로 기록하고, 런 저장 위치와 이슈 보드는 유지한다. `stop`은 사람이
+— 에 만든다(claunch-wulwa, `input: optional`). 지금 트리의 미커밋 변경은 새
+워크트리로 복사하지 않고 스크래치에 패치로 보관하며, 그 경로와
+`git status --porcelain -uall` 목록을 이슈에 남긴다(D2). `new-worktree-copy`는
+같은 준비에서 그 패치를 새 워크트리에 적용해 가져온다. 선택한 워크트리는 세션의
+작업 위치로 기록하고, 런 저장 위치와 이슈 보드는 유지한다. 게이트가 고른
+워크트리로의 세션 이동(`manager.migrate`)은 게이트 판정을 다시 읽는
+`work_checkout.approved_move`가 트리를 낼 때만 일어난다(`POST
+/api/sessions/<name>/activate-work-location`); 판정이 없으면 아무것도 옮기지
+않고, 옮길 수 없는 harness는 그 자리에 남아 기록된 위치로 일한다. `stop`은 사람이
 `resume`을 선택할 때까지 기다린다. 저장된 위치가 Git 저장소나 브랜치와
 일치하지 않으면 검사와 착지 판정이 중단된다.
 터미널 빠른 선택과 알림 카드는 `new-worktree`를 누르면 경로 입력창을 열고, 빈
@@ -5510,6 +5527,13 @@ PR은 닫고 브랜치는 지웠다.
 - 입력은 branch-setup만 읽는다. 켜져 있으면 조건부 규칙 `branch-on-main`이
   branch-setup에 전달되고, branch-setup은 통합 대상 거부와 공유·메인 체크아웃
   판정을 둘 다 건너뛰고 `mode: main`을 보고한다(꺼져 있으면 `new` 또는 `reuse`).
+- 이 판정은 세 노드로 나뉘었다(claunch-fnu6g E, D10): `branch-plan`이 판정하고
+  (`fs.read`, 경로 `worktree-create`·`branch-in-place`·`branch-reuse`), 그
+  가운데 고른 경로 노드 하나가 실행하며(`worktree-create`는 `git.worktree`,
+  나머지 둘은 `git.branch`), `branch-setup`이 결과를 합쳐 예전과 같은 returns
+  (`branch`·`base`·`base_hash`·`worktree`·`shared`·`mode`)로 보고한다. 하류
+  노드는 지금처럼 `result['branch-setup']`을 읽는다. `branch-plan`의 공유
+  판정은 부모 cwd 추론 대신 세션의 작업 위치 기록을 읽는다(D3).
 - branch-setup 뒤의 노드는 입력 대신 그 회차의 `mode`를 읽는다. mode가 main이면
   조건부 규칙 `work-on-main`이 delegate-work·commit·main-landed·wrapup에 전달되고,
   아니면 `no-master-commit`이 commit부터 wrapup까지에 전달된다. commit·stack-round·

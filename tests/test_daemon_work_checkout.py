@@ -209,6 +209,39 @@ def test_user_selected_cross_repository_worktree_is_reported(repo, tmp_path, mon
     assert "work_cwd" not in info
 
 
+def test_an_owner_answered_move_needs_the_recorded_ask(repo, tmp_path):
+    """D7 (claunch-fnu6g E): the tree's owner answers the gate as a session,
+    not as the person. Its answer is a real gate decision only when it points
+    at the answered ask the run recorded; a hand-written ``by`` in run data
+    still decides nothing."""
+    selected, tree = repo
+    origin = tmp_path / "origin2"
+    origin.mkdir()
+    state = {
+        "status": "running",
+        "data": {"workspace_move": {"repository": str(selected), "worktree": str(tree),
+                                    "branch": "w1-feature", "run_cwd": str(origin),
+                                    "board_cwd": str(origin), "base": "master",
+                                    "base_hash": _git(selected, "rev-parse", "master"),
+                                    "board_db": ""}},
+        "result": {"workspace-gate": {"value": {
+            "by": "boss", "decision": "new-worktree", "reason": str(selected),
+            "ask": "ask2-abc"}}},
+    }
+    assert work_checkout.approved_move(state, str(origin)) is None
+    state["asks"] = {"ask2-abc": {"status": "answered",
+                                  "answer": {"decision": "new-worktree", "by": "boss"}}}
+    assert work_checkout.approved_move(state, str(origin)) == str(tree)
+    # a verify retry runs in the worktree the gate sent the session to; the
+    # record is still this run's (its run_cwd is where the gate was asked)
+    state["data"]["workspace_move"]["run_cwd"] = str(tmp_path / "moved-away")
+    assert work_checkout.approved_move(state, str(tree)) == str(tree)
+    state["data"]["workspace_move"]["run_cwd"] = str(origin)
+    # a different decision recorded on the ask is not the move answer
+    state["asks"]["ask2-abc"]["answer"]["decision"] = "current"
+    assert work_checkout.approved_move(state, str(origin)) is None
+
+
 def test_activate_persists_a_real_user_selected_checkout(repo, tmp_path, monkeypatch):
     from argparse import Namespace
     from claude_launcher import cli_beads, cli_workspace, daemon_client, workspace_check
@@ -1303,3 +1336,29 @@ def test_a_build_reads_each_directory_branch_once(tmp_path, monkeypatch):
     for _ in range(3):
         work_checkout.by_branch(str(root), "s2")
     assert len(reads) == 1, reads
+
+
+def test_activate_work_location_refuses_without_a_gate_decision(tmp_path):
+    """claunch-fnu6g E: the one agent-reachable migrate door refuses a caller
+    whose run has no approved move, and the reason says the gate decided
+    nothing. Nothing is read from the caller's body: the gate answer is the
+    authorization."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from claude_launcher.daemon import actors
+    from claude_launcher.daemon.api import h_session_activate_work_location
+
+    home = tmp_path / "run"
+    home.mkdir()
+
+    class Mgr:
+        def get(self, name):
+            assert name == "w1"
+            return SimpleNamespace(sdef=SimpleNamespace(cwd=str(home)))
+
+    request = SimpleNamespace(app={"manager": Mgr()}, match_info={"name": "w1"},
+                              headers={actors.HEADER: "agent:w1"})
+    response = asyncio.run(h_session_activate_work_location(request))
+    assert response.status == 409
+    assert "gate decided nothing" in json.loads(response.body)["error"]

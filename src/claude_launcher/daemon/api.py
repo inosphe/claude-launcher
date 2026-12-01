@@ -1988,6 +1988,10 @@ def build_app(
     r.add_post("/api/sessions/{name}/model", h_session_model)
     r.add_post("/api/sessions/{name}/respawn", h_session_respawn)
     r.add_post("/api/sessions/{name}/migrate", h_session_migrate)
+    # The gate-gated half of migrate (claunch-fnu6g E): ``workspace activate``
+    # moves the session only after the workspace gate approved the tree.
+    r.add_post("/api/sessions/{name}/activate-work-location",
+               h_session_activate_work_location)
     r.add_post("/api/sessions/{name}/reborrow", h_session_reborrow)
     # Pin this session to one key of its profile's pool and restart it
     # (claunch-wllke.1). `.../keys` above is keystrokes into the pty; this
@@ -20484,6 +20488,60 @@ async def h_session_migrate(request: web.Request) -> web.Response:
             "children": children,
         }
     )
+
+
+async def h_session_activate_work_location(request: web.Request) -> web.Response:
+    """Move a session into the checkout its workspace gate approved.
+
+    The one agent-reachable migrate door (claunch-fnu6g E). ``workspace
+    activate`` calls it after it has written the session's work location: the
+    gate's answer is already in the run, so the move is a bookkeeping step the
+    verifier can take. The authorization is the gate decision itself --
+    :func:`work_checkout.approved_move` re-reads the run and returns a tree
+    only for a live run whose ``workspace-gate`` answer chose a move. A caller
+    with no such answer is refused and told the gate decided nothing; nothing
+    is moved.
+
+    When the harness cannot migrate (not claude, or no pinned conversation),
+    the answer says ``moved: false`` with the reason and the session stays
+    where it is -- the saved work location is what the round then uses.
+
+    Bodyless. The caller must be the session itself (an agent may not move
+    another session); a person's dashboard login is allowed as well.
+    """
+    manager: SessionManager = request.app["manager"]
+    name = request.match_info["name"]
+    session = manager.get(name)  # ManagerError -> 400
+    actor = actors.for_request(request)
+    if actor.get("kind") != actors.USER and actors.name_of(actor) != name:
+        return json_error(403, f"a session may activate only its own approved work "
+                               f"location, not {name!r}'s")
+    home = str(session.sdef.cwd or "")
+    if not home:
+        return json_error(409, "the workspace gate decided nothing for this session: "
+                               "it has no working directory to read a run from")
+    try:
+        state = await asyncio.to_thread(
+            cflow2_store.RunStore(home, name).load_state)
+    except cflow2_store.StoreError:
+        return json_error(409, "the workspace gate decided nothing for this session: "
+                               "there is no run to read here")
+    tree = await asyncio.to_thread(work_checkout.approved_move, state, home)
+    if not tree:
+        return json_error(409, "the workspace gate decided nothing for this session; "
+                               "nothing was moved")
+    if os.path.normcase(os.path.abspath(tree)) == os.path.normcase(os.path.abspath(home)):
+        return json_response({"moved": False, "cwd": tree, "reason": "already there"})
+    try:
+        migrated, carried, slots = await manager.migrate(name, tree)
+    except ManagerError as exc:
+        # The gate did approve this tree; the harness just cannot carry the
+        # session into it. The round continues in place on the saved location
+        # (the workflow's ``workspace-activate`` prompt says so).
+        return json_response({"moved": False, "cwd": tree, "stay": True,
+                              "reason": str(exc)})
+    return json_response({"moved": True, "cwd": migrated.sdef.cwd,
+                          "transcript_moved": carried, "slots_moved": slots})
 
 
 #: Serialises ``POST /api/config/doc`` within this daemon, so the hash check

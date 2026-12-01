@@ -198,6 +198,13 @@ CALLER_PARENT = "parent"
 #: parent relationship is not one the mesh knows.
 PARENT_ROLE = "parent"
 
+#: The ``from`` candidate that names the recorded owner of the run's own
+#: worktree (``{owner: true}``, claunch-fnu6g E, D7). :mod:`.asks` resolves it
+#: from ``daemon.tree_access.tree_of`` -- the tree record -- never from the
+#: mesh roster; the value is :data:`..cflow.model.OWNER_ROLE` so both layers
+#: spell it the same way.
+OWNER_ROLE = "owner"
+
 #: State key: the session that spawned the driver (``SessionDef.parent``),
 #: recorded at start and refreshed by the daemon's v2 scan. Empty means the
 #: run has no delegating parent -- the person answers every gate.
@@ -4179,9 +4186,36 @@ def verify_join(timeout: Optional[float] = None) -> None:
         t.join(timeout)
 
 
+def _moved_store_cwd(cwd: str, scope: str, session: str) -> str:
+    """The checkout the run moved to while a verify ran, or ``""``.
+
+    ``workspace activate``'s verify asks the daemon to move the session into
+    the tree the workspace gate approved (claunch-fnu6g E), and the daemon
+    moves the session's cflow2 run slots with it (``cflow2.relocate``). This
+    job still holds the directory it started in, where the run no longer is:
+    the result is applied where the slots now live, read from the session's
+    saved work location. Empty when the original checkout still holds the run
+    -- the common case, and every run that did not move.
+
+    ``scope`` names the slot (``<session>@<daemon>``); the work location is
+    keyed by the driving session (``session``), the name the move writes it
+    under."""
+    if RunStore(cwd, scope).exists():
+        return ""
+    try:
+        from ..daemon import work_location
+
+        rec = work_location.read(session) if session else None
+    except Exception:  # noqa: BLE001 - no record, no move: nothing to fall back to
+        return ""
+    home = str((rec or {}).get("worktree") or "")
+    return home if home and RunStore(home, scope).exists() else ""
+
+
 def _verify_task_job(cwd: str, scope: str, iid: str, token: str,
                      runner: Optional[VerifyRunner], now: Optional[float]) -> None:
     st = RunStore(cwd, scope)
+    snap = None
     try:
         snap = Run.load(st, now)
         inst = snap.inst.get(iid)
@@ -4204,7 +4238,17 @@ def _verify_task_job(cwd: str, scope: str, iid: str, token: str,
     try:
         _mutate(cwd, scope, now, op)
     except (FlowError, StoreError):
-        pass
+        # The run may have been moved out of ``cwd`` while this verify ran
+        # (``workspace activate`` -> ``SessionManager.migrate``). Apply the
+        # outcome where the run now lives; a store that is simply gone stays
+        # gone.
+        driver = str((snap.state if snap is not None else {}).get("driver") or "")
+        moved = _moved_store_cwd(cwd, scope, driver)
+        if moved:
+            try:
+                _mutate(moved, scope, now, op)
+            except (FlowError, StoreError):
+                pass
 
 
 def _verify_apply(r: Run, iid: str, command: Any, res: Dict[str, Any]) -> None:
@@ -9614,14 +9658,18 @@ def _ask_spec(node: ir.Node) -> Dict[str, Any]:
         c = dict(c or {})
         cands.append({"role": str(c.get("role") or "").lower(),
                       "scope": str(c.get("scope") or "any").lower(),
-                      "connect": bool(c.get("connect"))})
+                      "connect": bool(c.get("connect")),
+                      "owner": bool(c.get("owner"))})
     otherwise = str(raw.get("otherwise") or ASK_OTHERWISE_HUMAN)
     base, _, default = otherwise.partition(":")
     options = raw.get("options")
     if isinstance(options, dict):  # an un-normalised chart
         options = [{"name": k, "outcome": (v or {}).get("outcome", k) if isinstance(v, dict) else k,
                     "description": (v or {}).get("description", "") if isinstance(v, dict)
-                    else str(v or "")} for k, v in options.items()]
+                    else str(v or ""),
+                    **({"by": ir.OPTION_BY_USER}
+                       if isinstance(v, dict) and v.get("by") == ir.OPTION_BY_USER else {})}
+                   for k, v in options.items()]
     return {
         "prompt": str(raw.get("prompt") or ""),
         "brief": raw.get("brief"), "format": raw.get("format"),
@@ -9711,6 +9759,22 @@ def _ask_delegate(raw: Any) -> Optional[Dict[str, Any]]:
     return {"allow": names} if names else None
 
 
+def _person_only_option(rec: Dict[str, Any], choice: str) -> bool:
+    """Whether ``choice`` names an option only a person may take
+    (``by: user``, claunch-fnu6g E).
+
+    The engine refuses it to every answerer that is not a person -- a routed
+    responder (:func:`answer`), the driver on an ``otherwise: self`` fallback,
+    or the driving session's parent (:func:`approve`) -- and records the
+    refusal like any other: a journal event plus the answer counted as that
+    answerer's abstention, so the question keeps moving toward a person
+    instead of being applied."""
+    for opt in _ask_choices(rec):
+        if str(opt.get("name") or "").casefold() == str(choice or "").casefold():
+            return str(opt.get("by") or "").strip().lower() == ir.OPTION_BY_USER
+    return False
+
+
 def _ask_choices(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
     if rec.get("brief") is not None:
         return list(rec.get("options") or []) + [{
@@ -9782,7 +9846,8 @@ def _brief_ask(r: Run, iid: str, node: ir.Node, spec: Dict[str, Any]) -> Optiona
 
             try:
                 d = v1._parse_delegate({"from": raw_from}, f"task {node.label}: ask")
-                cands = [{"role": c.role, "scope": c.scope, "connect": c.connect}
+                cands = [{"role": c.role, "scope": c.scope, "connect": c.connect,
+                          "owner": c.owner}
                          for c in d.candidates]
             except v1.WorkflowError as exc:
                 errors.append(f"from: {exc}")
@@ -10267,7 +10332,8 @@ def _gate_spec(r: Run, target: str,
     return {
         "from": [{"role": str((c or {}).get("role") or "").lower(),
                   "scope": str((c or {}).get("scope") or "any").lower(),
-                  "connect": bool((c or {}).get("connect"))}
+                  "connect": bool((c or {}).get("connect")),
+                  "owner": bool((c or {}).get("owner"))}
                  for c in decl.get("from") or []],
         "timeout": float(timeout) if timeout else None,
         "delegate": _ask_delegate(decl.get("delegate")),
@@ -10521,6 +10587,8 @@ def _ask_route(rec: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 
 def _cand_text(c: Dict[str, Any]) -> str:
+    if c.get("owner"):
+        return "owner (the run's worktree record)"
     notes = [x for x in ("" if c.get("scope") in (None, "", "any") else c["scope"],
                          "connect" if c.get("connect") else "") if x]
     return f"{c.get('role')} ({', '.join(notes)})" if notes else str(c.get("role"))
@@ -10730,14 +10798,63 @@ def _option_input_check(options: List[Dict[str, Any]], choice: str, reason: Opti
 
 
 def option_view(opt: Dict[str, Any]) -> Dict[str, Any]:
-    """An option's ``input`` / ``input_label`` for status payloads -- only the
-    keys it declares, so a payload for an older chart is unchanged."""
+    """An option's ``input`` / ``input_label`` / ``by`` for status payloads --
+    only the keys it declares, so a payload for an older chart is unchanged.
+    ``by: user`` tells the dashboard and CLI the option is a person's alone
+    (claunch-fnu6g E); the engine enforces it (:func:`answer`, :func:`approve`),
+    the payload only shows it."""
     out: Dict[str, Any] = {}
     if opt.get("input"):
         out["input"] = opt["input"]
     if opt.get("input_label"):
         out["input_label"] = opt["input_label"]
+    if opt.get("by"):
+        out["by"] = opt["by"]
     return out
+
+
+#: The workspace gate's node label and its two tree-changing answers
+#: (claunch-fnu6g E). The daemon-side effect belongs on the answer, not on a
+#: workflow step: an agent step that could grant itself co-writer ship or take
+#: a tree over is exactly what the gate exists to prevent.
+WORKSPACE_GATE_LABEL = "workspace-gate"
+GATE_OPTION_OVERRIDE = "override"
+GATE_OPTION_TAKE_OVER = "take-over"
+
+
+def _gate_tree_effect(r: Run, rec: Dict[str, Any], decision: str, *, by: str,
+                      channel: str) -> None:
+    """Apply the tree-record change a workspace-gate answer stands for.
+
+    ``override`` grants the run's session co-writer on the tree it stands in
+    -- from a person, or from the tree's owner answering the question it was
+    asked; ``take-over`` makes the driver the owner, and only a person ever
+    reaches it (``approve``/``answer`` refuse it to every other answerer, by
+    ``by: user``). A tree with no record (the main checkout) is left alone.
+    A failure here never undoes the recorded answer: the decision is the
+    person's or the owner's, and the record write is bookkeeping."""
+    if rec.get("label") != WORKSPACE_GATE_LABEL:
+        return
+    if decision not in (GATE_OPTION_OVERRIDE, GATE_OPTION_TAKE_OVER):
+        return
+    if decision == GATE_OPTION_OVERRIDE and channel not in ("human", "responder"):
+        return
+    driver = driver_of(r.state)
+    if not driver:
+        return
+    try:
+        from ..daemon import tree_access
+
+        tree = str(r.store.cwd)
+        if decision == GATE_OPTION_TAKE_OVER:
+            tree_access.take_over(tree, driver, by=by)
+        else:
+            tree_access.grant_co_writer(tree, driver, by=by)
+    except Exception:  # noqa: BLE001 - the answer stands; a record may not
+        log.debug("workspace gate tree effect failed", exc_info=True)
+        return
+    r.emit("workspace_tree_effect", ask=rec.get("id"), node=rec.get("node"),
+           decision=decision, session=driver, by=by, channel=channel)
 
 
 def _ask_resolve(r: Run, rec: Dict[str, Any], decision: str, *, by: str,
@@ -10746,6 +10863,7 @@ def _ask_resolve(r: Run, rec: Dict[str, Any], decision: str, *, by: str,
     rec["status"] = "answered"
     rec["closed"] = store_mod.utcnow()
     rec["answer"] = {"decision": decision, "by": by, "reason": reason, "channel": channel}
+    _gate_tree_effect(r, rec, decision, by=by, channel=channel)
     r.state["approvals"] = [a for a in r.state.get("approvals") or []
                             if not (a.get("kind") == "ask" and a.get("ask") == rec["id"])]
     r.emit("ask_answered", ask=rec["id"], node=rec["node"], instance=iid, decision=decision,
@@ -11305,6 +11423,20 @@ def approve(node: Optional[str] = None, *, decision: Optional[str] = None,
         choice = _ask_decision(rec, choice)
         _ask_need_reason(rec, choice, reason, by_user=caller == CALLER_USER)
         handle = (by or CALLER_USER) if caller != CALLER_AGENT else "driver"
+        if caller != CALLER_USER and _person_only_option(rec, choice):
+            # A ``by: user`` option is the person's alone (claunch-fnu6g E):
+            # the driver on an ``otherwise: self`` fallback and the parent
+            # are both refused, and the refusal is journaled before it is
+            # raised so the run is exactly as it stood plus the record.
+            r.emit("ask_person_only_refused", ask=rec["id"], node=rec["node"],
+                   instance=iid, decision=choice, by=handle, by_session=handle,
+                   reason=reason, channel="parent" if parent else "self")
+            refusal.update(
+                why=(f"{choice!r} is a person's option on {rec['id']} "
+                     f"(by: {ir.OPTION_BY_USER}); nothing was applied and the question "
+                     f"stays where it stands"),
+                ask=rec["id"])
+            return
         if parent and _delegated_refusal(r, rec, choice, session=by or ""):
             # A delegated answerer's pick outside ``delegate.allow``: not
             # applied, and the question stays where it stands -- with the
@@ -11428,7 +11560,8 @@ def answer(ask_id: str, decision: str, reason: Optional[str] = None, *,
                         "workflow": r.state.get("workflow"), "task": rec.get("label")
                         or rec["node"]})
         refused = _delegated_refusal(r, rec, choice, session=session)
-        if choice == ASK_ABSTAIN or refused:
+        person_only = _person_only_option(rec, choice)
+        if choice == ASK_ABSTAIN or refused or person_only:
             channel = "responder"
             if refused:
                 # A delegated answerer's pick outside the declared allow list
@@ -11441,6 +11574,15 @@ def answer(ask_id: str, decision: str, reason: Optional[str] = None, *,
                        by_session=session, reason=reason,
                        allow=list((rec.get("delegate") or {}).get("allow") or []),
                        channel="responder")
+            if person_only:
+                # A person's option (``by: user``, claunch-fnu6g E): the
+                # answerer is a routed session, never a person, so the pick
+                # is not applied. Recorded the same way a delegate refusal
+                # is -- a journal event plus this answerer's abstention -- so
+                # the question moves on to the person instead of being lost.
+                r.emit("ask_person_only_refused", ask=ask_id, node=rec["node"],
+                       instance=rec["instance"], decision=choice, by=handle,
+                       by_session=session, reason=reason, channel="responder")
             r.emit("ask_answered", ask=ask_id, node=rec["node"], instance=rec["instance"],
                    decision=ASK_ABSTAIN, by=handle, by_session=session, reason=reason,
                    channel=channel)
@@ -11455,6 +11597,9 @@ def answer(ask_id: str, decision: str, reason: Optional[str] = None, *,
                 why = (f"{handle} chose {choice!r}, which is not in this ask's delegate.allow "
                        f"({', '.join((rec.get('delegate') or {}).get('allow') or [])}); "
                        f"recorded as its abstention")
+            if person_only:
+                why = (f"{handle} chose {choice!r}, which only a person may take on this "
+                       f"ask (by: {ir.OPTION_BY_USER}); recorded as its abstention")
             if asked <= set(rec["abstained"]):
                 _ask_escalate(r, rec, why
                               + (f" (last: {handle}: {reason})" if reason else ""))
@@ -11471,6 +11616,11 @@ def answer(ask_id: str, decision: str, reason: Optional[str] = None, *,
                 receipt["note"] = (f"{choice!r} is not one of the options this answerer may "
                                    f"take ({', '.join((rec.get('delegate') or {}).get('allow') or [])}); "
                                    f"nothing was applied. " + receipt["note"])
+            if person_only:
+                receipt["refused"] = choice
+                receipt["note"] = (f"{choice!r} is a person's option on this ask "
+                                   f"(by: {ir.OPTION_BY_USER}); nothing was applied. "
+                                   + receipt["note"])
             return
         if rec.get("gate"):
             # A gate ask is answered by the gate itself: the pick (or the move

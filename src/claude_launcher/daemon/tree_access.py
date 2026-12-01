@@ -182,7 +182,9 @@ def record_owner(path: str, owner: str, *, source: str, base_branch: str = "",
 
 def release_owner(owner: str, *, path: Optional[str] = None) -> List[str]:
     """Drop ``owner``'s ownership (a staged session that never started); the
-    paths released. A person's take-over is not this (claunch-fnu6g E)."""
+    paths released. A person's take-over is :func:`take_over`, which keeps the
+    record and changes whose it is (claunch-fnu6g E, D3). An owner that exits
+    keeps its record: nothing on the exit path calls this."""
     gone: List[str] = []
     with _lock:
         trees = load_trees()
@@ -193,6 +195,31 @@ def release_owner(owner: str, *, path: Optional[str] = None) -> List[str]:
         if gone:
             _save_trees(trees)
     return gone
+
+
+def take_over(path: str, session: str, *, by: str) -> Optional[Dict[str, Any]]:
+    """Make ``session`` the owner of the linked worktree at ``path``, taking
+    it from whoever the record holds (the workspace gate's ``take over``
+    answer, claunch-fnu6g E, D3).
+
+    The engine refuses this answer to every answerer that is not a person
+    (``ask option by: user``); the transfer itself is mechanical. The record
+    keeps the previous owner and who made the change so the tree's history is
+    readable after the hand-over. A tree with no record (the main checkout) is
+    left alone and ``None`` is returned."""
+    root = tree_root(path)
+    with _lock:
+        trees = load_trees()
+        rec = trees.get(root)
+        if rec is None:
+            return None
+        previous = str(rec.get("owner") or "")
+        rec["owner"] = session
+        rec["taken_over_from"] = previous
+        rec["taken_over_by"] = by
+        rec["taken_over_at"] = _now()
+        _save_trees(trees)
+    return rec
 
 
 def grant_co_writer(path: str, session: str, *, by: str) -> Optional[Dict[str, Any]]:

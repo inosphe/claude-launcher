@@ -542,6 +542,12 @@ OTHERWISE_HUMAN = "human"
 OTHERWISE_SELF = "self"
 OTHERWISE = (OTHERWISE_HUMAN, OTHERWISE_SELF)
 
+#: The role a ``{owner: true}`` candidate carries (claunch-fnu6g E, D7): the
+#: recorded owner of the run's own worktree. The cflow2 asks router resolves
+#: it from the tree record (``daemon.tree_access``) before the mesh roster is
+#: consulted; the role itself is never looked up in a mesh.
+OWNER_ROLE = "owner"
+
 #: ``scope``: which part of the reachable mesh a candidate may match.
 #: Anything the asking session can reach that it did not spawn...
 SCOPE_ANY = "any"
@@ -840,9 +846,17 @@ class Candidate:
     role: str
     scope: str = SCOPE_ANY
     connect: bool = False
+    #: ``{owner: true}`` (claunch-fnu6g E, D7): the recorded owner of the
+    #: run's own worktree, resolved by the cflow2 asks router from the tree
+    #: record rather than from the mesh roster. The role is carried as
+    #: :data:`OWNER_ROLE` so the candidate has the same shape everywhere;
+    #: v1 ignores the flag because no v1 workflow declares it.
+    owner: bool = False
 
     def describe(self) -> str:
         """One line for a payload, a message or an error — never parsed."""
+        if self.owner:
+            return OWNER_ROLE
         notes = [n for n in (
             "" if self.scope == SCOPE_ANY else self.scope,
             "connect" if self.connect else "",
@@ -2409,12 +2423,26 @@ def _parse_candidate(raw, where: str) -> Candidate:
             f"{where} must be a mapping naming a role, like {{role: reviewer}} "
             f"or {{role: leader, scope: ancestor}}, got {raw!r}"
         )
-    unknown = sorted(set(raw) - {"role", "scope", "connect"})
+    unknown = sorted(set(raw) - {"role", "scope", "connect", "owner"})
     if unknown:
         raise WorkflowError(
             f"{where} has unknown key(s): {', '.join(unknown)} "
-            f"(allowed: role, scope, connect)"
+            f"(allowed: role, scope, connect, owner)"
         )
+    owner = raw.get("owner", False)
+    if not isinstance(owner, bool):
+        raise WorkflowError(
+            f"{where}: 'owner' must be true or false, got {owner!r} "
+            f"({{owner: true}} names the recorded owner of the run's own worktree)"
+        )
+    if owner:
+        if raw.get("role") is not None or raw.get("scope") is not None \
+                or raw.get("connect") is not None:
+            raise WorkflowError(
+                f"{where}: {{owner: true}} names the tree's recorded owner; it takes "
+                f"no 'role', 'scope' or 'connect'"
+            )
+        return Candidate(role=OWNER_ROLE, owner=True)
     role = str(raw.get("role") or "").strip().lower()
     if not role:
         # No default, and not optional: a delegation is to a function. Asking

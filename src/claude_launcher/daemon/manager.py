@@ -1761,7 +1761,14 @@ class SessionManager:
             if not keep_state:
                 line_sync.forget(name)
                 briefing.forget([name])
-                tree_access.release_owner(name)
+                # Only a session that never started gives its tree back: it
+                # could not have written anything. An owner that ran and then
+                # exited keeps its record (claunch-fnu6g E, D3) -- the tree is
+                # recovered by a person's ``take over`` (the workspace gate's
+                # ``by: user`` option) or an explicit release, never by the
+                # exit deciding for them.
+                if getattr(session, "exit_code", None) is None:
+                    tree_access.release_owner(name)
 
     def _check_name(self, name: str) -> None:
         if not _NAME_RE.match(name):

@@ -91,18 +91,18 @@ def _cmd_activate(_args: argparse.Namespace) -> int:
     try:
         state = store.RunStore(cwd, session).load_state()
         tree = work_checkout.approved_move(state, cwd)
-        move = (state.get("data") or {}).get("workspace_move") or {}
-        if not isinstance(move, dict):
+        selected = (state.get("data") or {}).get("workspace_move") or {}
+        if not isinstance(selected, dict):
             raise work_location.WorkLocationError("invalid work location in the run")
-        board = str(move.get("board_cwd") or "")
+        board = str(selected.get("board_cwd") or "")
         if (not tree or not board or not os.path.isdir(board) or
-                not str(move.get("branch") or "").startswith(session + "-")):
+                not str(selected.get("branch") or "").startswith(session + "-")):
             raise work_location.WorkLocationError("the run has no valid user-selected worktree")
-        base = str(move.get("base") or "")
-        base_hash = str(move.get("base_hash") or "")
+        base = str(selected.get("base") or "")
+        base_hash = str(selected.get("base_hash") or "")
         head = work_checkout._git(tree, "rev-parse", "--verify", "HEAD")
         if (head is None or head.returncode != 0 or head.stdout.strip() != base_hash or
-                not _base_verified(str(move.get("repository") or ""), base, base_hash)):
+                not _base_verified(str(selected.get("repository") or ""), base, base_hash)):
             raise work_location.WorkLocationError("the new worktree does not match the recorded base commit")
         status = work_checkout._git(tree, "status", "--porcelain", "--untracked-files=all")
         if status is None or status.returncode != 0 or status.stdout.strip():
@@ -116,16 +116,46 @@ def _cmd_activate(_args: argparse.Namespace) -> int:
         issue = str(((state.get("data") or {}).get("claim") or {}).get("issue") or "")
         if chosen_board != original_board or (issue and original_board is None):
             raise work_location.WorkLocationError("the selected board differs from the run's board")
-        record = {key: str(move[key]) for key in
+        record = {key: str(selected[key]) for key in
                   ("worktree", "repository", "branch", "base", "base_hash", "run_cwd", "board_cwd")}
         record["issue"] = issue
         record["board_db"] = str(original_board.db) if original_board else ""
         work_location.write(session, record)
+        # The approved tree is where the round works; move the session into it
+        # (claunch-fnu6g E). The daemon decides -- it re-reads the gate answer
+        # -- so this call cannot start a move the gate never approved. A
+        # harness that cannot be migrated stays where it is and uses the saved
+        # location; only a gate refusal fails this verifier.
+        outcome = _ask_daemon_to_move(client, session)
     except (store.StoreError, work_location.WorkLocationError, KeyError, OSError) as exc:
         print(f"error: cannot activate work location: {exc}", file=sys.stderr)
         return 2
-    print(f"work location: {tree}")
+    print(f"work location: {tree}" + (
+        "" if outcome.get("moved")
+        else f" (staying in place: {outcome.get('reason') or 'not moved'})"))
     return 0
+
+
+def _ask_daemon_to_move(client, session: str) -> dict:
+    """Ask the daemon to move ``session`` into its approved tree.
+
+    Nothing is raised for a daemon that cannot carry the session (a
+    non-claude harness, no pinned conversation, a transient error): the
+    location is already written and the round continues in place. A gate
+    refusal (HTTP 409) is raised -- the run says a move was approved, so a
+    verifier that walked past it would let the round run somewhere the gate
+    did not choose."""
+    post = getattr(client, "post", None)
+    if post is None:
+        return {"moved": False, "stay": True, "reason": "no daemon connection"}
+    from . import daemon_client
+    try:
+        return post(f"/api/sessions/{session}/activate-work-location", {}, timeout=120.0)
+    except daemon_client.DaemonClientError as exc:
+        if getattr(exc, "status", None) == 409:
+            from .daemon import work_location
+            raise work_location.WorkLocationError(str(exc)) from exc
+        return {"moved": False, "stay": True, "reason": str(exc)}
 
 
 def _cmd_current_repository(args: argparse.Namespace) -> int:

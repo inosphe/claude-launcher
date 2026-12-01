@@ -330,6 +330,10 @@ EFFECT_GIT_REBASE = "git.rebase"
 #: tree write. The node-entry check (claunch-fnu6g.2) exempts it and compares
 #: the original tree's HEAD, branch and index when it ends.
 EFFECT_GIT_WORKTREE = "git.worktree"
+#: ``ask option by: user`` (claunch-fnu6g E): the option is a person's alone.
+#: The engine refuses it to any answerer that is not a person and records the
+#: refusal; the status payload carries the key so a UI can mark it.
+OPTION_BY_USER = "user"
 #: Effects that write the session's working tree (claunch-fnu6g D1). A run
 #: with a node declaring one needs a read-write (``rw``) session. Kept apart
 #: from :data:`READ_ONLY_EFFECTS`, which answers another question (is a
