@@ -18,9 +18,10 @@ are pinned here.
   from the routing alone; pinning that here keeps the change visible.
 
 The record is the daemon's state, so the gate reads it for the checkout the
-daemon *measured*, not the one the gate process stands in. A record store
-that cannot be read is ``2`` and never "no record": the silent default is the
-guess this evidence exists to stop.
+daemon *measured*, not the one the gate process stands in -- and an answer
+that names no measured checkout is ``2`` rather than a reason to fall back to
+the gate's own tree. A record store that cannot be read is ``2`` and never
+"no record": the silent default is the guess this evidence exists to stop.
 """
 
 from __future__ import annotations
@@ -82,17 +83,19 @@ def _record(work, *, branch: str, commit: str, owner: str = "w1") -> None:
     assert outcome == "recorded" and rec is not None
 
 
-def _target(**over) -> Dict[str, Any]:
+def _target(measured: str = "", **over) -> Dict[str, Any]:
     doc = {"owner": "lead1", "holder": {"cwd": "/repo", "run": "main",
                                         "main": True, "version": "v2"},
-           "why": "", "passed": [], "refused": [], "undecidable": False}
+           "why": "", "passed": [], "refused": [], "undecidable": False,
+           "measured": measured}
     doc.update(over)
     return doc
 
 
-def _nobody() -> Dict[str, Any]:
+def _nobody(measured: str = "") -> Dict[str, Any]:
     return {"owner": None, "holder": None, "why": "nobody can merge",
-            "passed": [], "refused": [], "undecidable": False}
+            "passed": [], "refused": [], "undecidable": False,
+            "measured": measured}
 
 
 # --------------------------------------------------------------------------- #
@@ -121,7 +124,7 @@ def test_a_recorded_trunk_base_keeps_the_previous_reading(home, tree):
     record, _why = gate.base_record(str(work))
     assert record["trunk"] is True and record["consistent"] is True
 
-    doc = gate.attach_base(_target(), str(work))
+    doc = gate.attach_base(_target(str(work)))
     assert gate.verdict(doc) == gate.TARGET
 
 
@@ -131,8 +134,8 @@ def test_the_answer_is_judged_on_the_base_it_carries(home, tree):
     _main, work, feature, _master = tree
     _record(work, branch="feature", commit=feature)
 
-    assert gate.verdict(gate.attach_base(_target(), str(work))) == gate.TARGET
-    assert gate.verdict(gate.attach_base(_nobody(), str(work))) == gate.NO_TARGET
+    assert gate.verdict(gate.attach_base(_target(str(work)))) == gate.TARGET
+    assert gate.verdict(gate.attach_base(_nobody(str(work)))) == gate.NO_TARGET
 
 
 # --------------------------------------------------------------------------- #
@@ -146,8 +149,8 @@ def test_a_worktree_with_no_record_names_no_base(home, tree):
 
     assert why == "" and record is not None
     assert record["recorded"] is False and record["branch"] is None
-    assert gate.verdict(gate.attach_base(_target(), str(work))) == gate.TARGET
-    assert gate.verdict(gate.attach_base(_nobody(), str(work))) == gate.NO_TARGET
+    assert gate.verdict(gate.attach_base(_target(str(work)))) == gate.TARGET
+    assert gate.verdict(gate.attach_base(_nobody(str(work)))) == gate.NO_TARGET
 
 
 def test_a_tree_whose_record_names_no_branch_is_no_record(home, tree):
@@ -196,16 +199,21 @@ def test_a_record_that_does_not_hold_is_could_not_tell(home, tree):
     _main, work, feature, _master = tree
     _record(work, branch="ghost-branch", commit=feature)
 
-    assert gate.verdict(gate.attach_base(_target(), str(work))) == gate.CANNOT_TELL
-    assert gate.verdict(gate.attach_base(_nobody(), str(work))) == gate.CANNOT_TELL
+    assert gate.verdict(gate.attach_base(_target(str(work)))) == gate.CANNOT_TELL
+    assert gate.verdict(gate.attach_base(_nobody(str(work)))) == gate.CANNOT_TELL
 
 
 def test_the_stale_line_names_the_branch(home, tree):
+    """The routing walk read fine here -- it named a target. The sentence a
+    reader gets must name the base as the reason and must not claim the walk
+    could not be read (claunch-fnu6g.7 rework)."""
     _main, work, feature, _master = tree
     _record(work, branch="ghost-branch", commit=feature)
 
-    doc = gate.attach_base(_target(), str(work))
+    doc = gate.attach_base(_target(str(work)))
     line = gate._render(doc, gate.verdict(doc))
+    assert line.startswith("cannot tell: the base record no longer holds")
+    assert "the walk could not be read" not in line
     assert "ghost-branch" in line and "no longer holds" in line
 
 
@@ -221,26 +229,47 @@ def test_an_unreadable_store_is_could_not_tell_not_no_record(home, tree):
     record, why = gate.base_record(str(work))
 
     assert record is None and "not readable JSON" in why
-    doc = gate.attach_base(_target(), str(work))
+    doc = gate.attach_base(_target(str(work)))
     assert doc["base"] is None and doc["base_error"]
     assert gate.verdict(doc) == gate.CANNOT_TELL
+    line = gate._render(doc, gate.verdict(doc))
+    assert line.startswith("cannot tell: the tree record could not be read")
+    assert "the walk could not be read" not in line
 
 
 def test_an_answer_without_a_measured_checkout_is_could_not_tell(home, tree):
-    _main, work, _feature, _master = tree
-    doc = gate.attach_base({**_target(), "measured": ""}, "")
-    assert doc["base_error"] and gate.verdict(doc) == gate.CANNOT_TELL
+    """An answer that names no measured checkout is *2*, even though this
+    process stands in a tree that has a record: the record of this tree is
+    not evidence about the tree the run pushes (claunch-fnu6g.7 rework).
+
+    The tree here carries a non-trunk base on purpose -- reading it would
+    not read as "no record", it would install `feature` as the landing
+    branch."""
+    _main, work, feature, _master = tree
+    _record(work, branch="feature", commit=feature)
+
+    doc = gate.attach_base(_target(""))
+
+    assert doc["base"] is None and doc["base_error"]
+    assert "no measured checkout" in doc["base_error"]
+    assert gate.verdict(doc) == gate.CANNOT_TELL
+    assert gate.verdict(gate.attach_base(_nobody(""))) == gate.CANNOT_TELL
 
 
 def test_the_record_is_read_for_the_measured_checkout(home, tree, tmp_path):
     """The run can land from another worktree than the one the gate stands
-    in; the base has to be the record of the tree being pushed."""
-    main, work, feature, _master = tree
+    in; the base has to be the record of the tree being pushed, and only
+    that one. Both trees carry a record here, naming different branches."""
+    main, work, feature, master = tree
     _record(work, branch="feature", commit=feature)
+    other = tmp_path / "other"
+    _git(main, "worktree", "add", "-q", "-b", "elsewhere", str(other), "master")
+    _record(other, branch="elsewhere", commit=master, owner="w2")
 
-    doc = gate.attach_base({**_target(), "measured": str(work)}, str(main))
+    doc = gate.attach_base(_target(str(work)))
 
     assert doc["base"]["branch"] == "feature" and doc["base"]["consistent"] is True
+    assert gate.attach_base(_target(str(other)))["base"]["branch"] == "elsewhere"
 
 
 # --------------------------------------------------------------------------- #

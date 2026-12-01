@@ -184,8 +184,10 @@ def verdict(doc: Optional[Dict[str, Any]]) -> int:
     landing branch cannot be established, so a routing verdict computed
     over it would be a guess. They are ``2`` here for that reason and not
     for "nobody can merge" (claunch-fnu6g.7). An answer with no ``base`` at
-    all -- a caller that did not ask for one, or a daemon older than
-    ``measured`` -- keeps the reading every earlier caller had."""
+    all -- a caller that never called :func:`attach_base` -- keeps the
+    reading every earlier caller had. A daemon older than ``measured`` is
+    *not* that case: its answer reaches :func:`attach_base` without a
+    checkout to read, which is ``base_error`` and ``2``."""
     if doc is None:
         return CANNOT_TELL
     if doc.get("base_error"):
@@ -328,15 +330,27 @@ def _git(cwd: str, *args: str) -> Tuple[int, str]:
     return out.returncode, message
 
 
-def attach_base(doc: Optional[Dict[str, Any]], cwd: str) -> Optional[Dict[str, Any]]:
+def attach_base(doc: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Merge the base record into the daemon's answer before it is judged.
 
-    ``cwd`` is the checkout the answer measured (``doc['measured']`` when the
-    daemon named one, else the caller's own): the base is a fact about the
-    tree the run lands *from*, so it is read there and nowhere else."""
+    The record is read for the checkout the daemon *measured*
+    (``doc['measured']``) and for nothing else. An answer that names no
+    measured checkout is not a reason to read this process's own tree: a
+    round can land from another repository's worktree, and that tree's
+    non-trunk record would then be installed as the landing branch with no
+    sign that it came from the wrong checkout. The daemon's answer always
+    carries ``measured`` (``api._measured_checkout`` falls back to the
+    slot's own directory itself), so a missing one means the answer came
+    from something older or from a caller that never measured anything --
+    both are "could not tell" (claunch-fnu6g.7)."""
     if doc is None:
         return None
-    measured = str(doc.get("measured") or cwd or "")
+    measured = str(doc.get("measured") or "")
+    if not measured:
+        doc["base"] = None
+        doc["base_error"] = ("the answer named no measured checkout, so the "
+                             "record of the tree being pushed cannot be read")
+        return doc
     record, why = base_record(measured)
     if record is None:
         doc["base"] = None
@@ -406,7 +420,7 @@ def _render(doc: Optional[Dict[str, Any]], code: int, why: str = "") -> str:
             note += f" -- passed over: {'; '.join(doc['passed'])}"
         return f"target: {doc.get('owner')!r} at {where}{note}{_base(doc)}{_channel(doc)}"
     if code == CANNOT_TELL:
-        return f"cannot tell: {doc.get('why') or 'the walk could not be read'}{_base(doc)}"
+        return f"cannot tell: {_cannot_tell_why(doc)}{_base(doc)}"
     line = f"no target: {doc.get('why') or 'nobody can merge this request'}"
     waited = doc.get("deferred_wait")
     if doc.get("deferred"):
@@ -415,6 +429,28 @@ def _render(doc: Optional[Dict[str, Any]], code: int, why: str = "") -> str:
             line += (f" (asked again {waited.get('asked_again')} times over "
                      f"{waited.get('seconds')}s, limit {waited.get('limit')}s)")
     return line + _base(doc)
+
+
+def _cannot_tell_why(doc: Dict[str, Any]) -> str:
+    """What made this answer undecidable, named at the place it went wrong.
+
+    The routing walk and the tree record are two measurements: a walk that
+    named a target can still be undecidable because the base record no
+    longer holds, and "the walk could not be read" would then name the one
+    thing that did read fine. The Router's own sentence wins when it has
+    one; otherwise the base is named as the reason, and only an answer with
+    neither keeps the old sentence (claunch-fnu6g.7 rework)."""
+    why = str(doc.get("why") or "")
+    if why:
+        return why
+    error = doc.get("base_error")
+    if error:
+        return f"the tree record could not be read ({error})"
+    base = doc.get("base")
+    if isinstance(base, dict) and base.get("recorded"):
+        return (f"the base record no longer holds "
+                f"({base.get('why') or 'stale record'})")
+    return "the walk could not be read"
 
 
 def _base(doc: Dict[str, Any]) -> str:
@@ -524,7 +560,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # measured, not the one this process happens to stand in -- the two differ
     # exactly when a round lands from another repository's worktree, and the
     # record has to be the one of the tree being pushed.
-    doc = attach_base(doc, cwd)
+    doc = attach_base(doc)
     code = verdict(doc)
     if args.json:
         print(json.dumps(doc if doc is not None else {"error": why}, ensure_ascii=False))
