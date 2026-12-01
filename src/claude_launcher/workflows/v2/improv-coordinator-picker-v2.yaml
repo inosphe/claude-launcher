@@ -1,0 +1,447 @@
+cflow: 2
+name: improv-coordinator-picker-v2
+description: >-
+  improv-coordinator-v2의 picker 변형(claunch-tqtm7). 일감마다 group 멤버를
+  포크하지 않고 jobs 큐에 push만 한다. coordinate 대기 뒤 상시 choose 하나가
+  (issue, action)을 고르고, 고른 일감은 파일 안 coordinate-issue 절차를
+  컴파일 call로 같은 런에서 펼쳐 처리한다(런타임 flow_call은 같은 런의 jobs에
+  닿지 못해 쓰지 않는다). 보드 상태 변화는 wait probe로 깨우고, 검토 증거는
+  reviewed 로그 게이트가 절차 안에서 지킨다. 부모는 조율·위임·검토만 하고
+  코드를 고치지 않는다. 구현·검증·착지는 일감마다 자식 improv-worker-v2
+  세션이 한다.
+include: [ask-common]
+filter_roles: {type: whitelist, roles: [worker]}
+default_child_cflow: improv-worker-v2
+max_visits: 0
+
+# 멤버 워커를 세우는 라우팅 자리(claunch-az237.17). 조율자는 일감마다 난이도를
+# 셋 중 하나로 고르고, 그 이름의 slot이 자식의 profile·모델을 정한다.
+routing_slots:
+  design:
+    label: 어려운 설계·Decision 일감
+    help: 정말 어려운 설계·Decision 과제를 맡는 멤버 워커. 기본값은 조율자 프로필에 `large`(opus) 등급 모델을 얹는다
+    model: true
+    default: {model: large}
+  hard:
+    label: 다소 어려운 일감
+    help: 다소 어려운 과제를 맡는 멤버 워커. 기본값은 조율자 프로필에 `medium`(sonnet) 등급 모델을 얹는다
+    model: true
+    default: {model: medium}
+  easy:
+    label: 쉬운 일감
+    help: 쉬운 과제를 맡는 멤버 워커. 기본값은 조율자 프로필에 `small`(haiku) 등급 모델을 얹는다
+    model: true
+    default: {model: small}
+
+inputs:
+  goal:
+    type: text
+    label: 조율할 목표
+    default: ""
+  issue:
+    type: string
+    label: 상위 beads 이슈
+    default: ""
+    set_by: [agent]
+  board:
+    type: string
+    label: 조율할 beads 보드 루트(절대 정규 경로)
+    default: ""
+    set_by: [agent]
+  scope:
+    type: list
+    label: 범위
+  invariants:
+    type: invariants
+    label: 불변식
+  acceptance:
+    type: acceptance
+    label: 완료 기준
+
+# 진행 인덱스다. 목표·범위·담당자·완료 근거의 정본은 각 보드의 이슈다.
+# jobs는 이 런이 맡은 위임 장부다(seed 없음 — 드라이버가 맡기로 한 것만 push).
+collections:
+  jobs:
+    kind: queue
+    key: key
+    item: {key: str, board: str, issue: str, owner: "str?", evidence: "str?"}
+    status:
+      values: [active, done, deferred]
+      initial: active
+      settled: [done, deferred]
+    access: {push: [driver], set: [driver], remove: []}
+  # 검토 통과 기록. complete의 증거 게이트가 fresh('reviewed', key)로 읽는다 —
+  # jobs[key].evidence는 식으로 색인할 수 없어 게이트 근거로 쓰지 않는다.
+  reviewed:
+    kind: log
+    item: {name: str}
+    access: {push: [driver]}
+
+rules:
+  issue-isolation:
+    text: |
+      각 일감의 이슈는 params.board + params.issue다. 다른 일감의 이슈나 세션 전체
+      assignee 목록을 그 일감으로 취급하지 않는다. 보드 명령은 해당 저장소를 cwd로
+      한 claunch beads이고 조회는 --json이다. 이슈의 범위·담당자·판정은 보드에,
+      메시지는 이슈와 코멘트 위치를 가리키는 짧은 지시로 남긴다.
+      같은 일감의 변경은 같은 key에 반영한다. 독립 후속 작업만 새 이슈로 추가한다.
+      종료된 이슈의 후속 요구도 새 이슈로 연결한다.
+      병렬 처리에서 bind나 공유 data.claim을 쓰지 않는다. 식은 params와 자기
+      작업이 떠나는 순간의 결과만 읽고, 지속 상태는 jobs의 해당 key에 저장한다.
+    deliver: all
+  integration-authority:
+    text: |
+      이 부모 런은 master를 머지하거나 자식의 사용자 게이트를 대신 승인하지 않는다.
+      구현·테스트·리뷰·착지는 improv-worker-v2와 해당 저장소 리더의 절차를 따른다.
+      부모는 저장소 파일을 고치거나 커밋하지 않는다(claunch-az237.2). 실행 중인 서비스에 영향을 주는
+      반영·재시작 시점은 사용자와 확인한 운영 조건에 따른다.
+    deliver: all
+    effect: {deny: git.merge, target: master}
+  coordinator-plan:
+    text: |
+      ── 사용자 정렬 경로: 질문 성격으로 채널을 정한다 (claunch-6sk66) ──
+      사용자 질문은 성격에 따라 세 경로 중 하나로 보낸다. 이 세션의 기본 경로에서
+      qa_ask를 쓰지 않는다.
+      · 설계·계획 확정(범위·방식·우선순위·일감별 제품 판단) → plan decision.
+        plan_set과 plan_node로 이 세션의 plan 패널에 쓰고 사용자는 패널에서 고른다.
+      · 단발성 확인(예·아니오, 값 하나, 진행 여부) → thread_ask.
+      · 워크플로 분기(defer, stop-intake, finish-decision) → 그 노드의 기존
+        cflow ask(ask-user)를 그대로 쓴다. plan으로 옮기지 않는다.
+      plan 구조: 조율 목표가 plan의 title과 goal이고 issue는 상위 이슈다. 일감 하나는
+      최상위 step 하나다. step id는 그 일감의 이슈 id다(plan_set의 id는 영숫자·
+      `.`·`_`·`-`, 40자 이하다). 그 일감의 제품 판단은 그 step의 children에 decision으로
+      쓴다. 자명한 권장안은 `default: true`, 숙고해서 배제한 안은 `rejected: <이유 한 줄>`로 남긴다.
+      plan은 세션당 하나이고 `claunch gate plan-waiting`은 세션 전체를 센다. 사용자의
+      결정은 `[claunch plan]` 블록으로 터미널에 오고, 이 블록은 picker의 「사건이
+      없으면 입력을 기다린다」에서 사건으로 받는다. 미결 decision 아래 단계만 멈추고
+      다른 일감은 계속한다. plan_set은 plan_get으로 읽은 id를 유지한 채 다시 쓴다.
+      자식 진행은 산문으로 되묻지 않고 plan_get(joint=true)로 읽어 사용자에게 설명한다.
+      summary에서 closure를 채운다: 사람이 직접 확인해야 하는 것은 verify, 범위·
+      우선순위를 사용자가 정해야 하는 후속 작업은 open followup, 그 밖의 권고와
+      여담은 note다. plan에 쓰는 글은 한국어로 쓴다(claunch-lp7c6). 명령·경로·식별자는 원문 그대로 둔다.
+      plan_* 도구가 없거나 데몬이 거절하면 그 사실을 사용자에게 보고하고 같은
+      질문을 thread_ask로 대신한다.
+    why: >-
+      claunch-6sk66: 이 정의가 채널을 정하지 않아 세션이 사용자 정렬을 QA(qa_ask)로
+      물었고(gds6-i0s7 FINDINGS: coordinator yaml의 plan_* 0건, s816 QA 25건),
+      같은 질문이 일감마다 흩어져 사용자가 계획 하나로 읽을 수 없었다. 결정은
+      사용자 결정 s3=A(규칙·프롬프트만), s3q(단발성 확인은 thread_ask)다.
+    deliver: [align, coordinate, summary]
+
+nodes:
+  align:
+    title: 목표와 조율 범위 확인
+    prompt: |
+      목표 ${data.inputs.goal}, 상위 이슈 ${data.inputs.issue}, 범위 ${data.inputs.scope}를
+      읽는다. 이슈가 비었으면 오프닝 지시대로 기존 이슈를 확인하거나 사용자와 정하고
+      (단발성 확인은 thread_ask) flow_input으로 채운다. 보드를 임의로 순회해 다른 일감을 시작하지 않는다.
+      사용자와 목표·제외 범위·확인할 결과·위임 가능한 범위를 맞춘다. 질문은
+      coordinator-plan 규칙의 경로로 한다. 이미 승인한 내용을 다시 묻지 않는다.
+      상위 이슈에 합의와 미확정 사항을 기록하고 in_progress로 맡는다.
+      부모는 조율·위임·검토만 한다. 조사는 직접 할 수 있지만 저장소 파일을 고치지
+      않는다. 구현할 일감은 coordinate/picker에서 고르고 assign으로 자식 워커에 위임한다.
+      board 입력이 비었으면 `claunch beads where`로 실제 보드 루트(작업 트리가 아닌
+      저장소 루트)를 구해 flow_input board로 채운다. 보드가 없으면 비운 채 진행한다.
+    done_when: 상위 이슈에 합의한 목표·범위·완료 기준과 미확정 사항이 있다.
+    verify: claunch cflow2 coordinator-check --parent
+    effects: [fs.read, board.write]
+
+  coordinate:
+    title: 사용자 조율과 일감 접수
+    # 상시 수신 대기 작업이다 — 데몬은 이 작업 때문에 재 nudge를 보내지 않는다
+    # (claunch-trh9f.5, docs/cflow-v2.md 「choose fields·quiet」 끝 단락).
+    standby: true
+    prompt: |
+      대화·보드·자식 보고를 받아 목표와 진행 상황을 사용자 관점에서 설명한다.
+      사건이 없으면 턴을 끝내고 입력을 기다린다. 다음에 처리할 일감과 action은 이
+      작업이 고르지 않는다 — 다음의 picker가 고른다. 이 작업은 사용자·자식과의
+      조율과 보드 상태 파악만 한다.
+      사용자가 「이것만 잠깐 고쳐 달라」고 해도 경로는 하나다: 이슈를 만들고
+      picker가 그 이슈를 action investigate/assign으로 고르게 한다. 부모가 직접 고치지 않는다.
+      요구사항이 바뀌면 영향받는 이슈에 변경 내용과 기존 작업 처분을 먼저 기록하고
+      해당 담당자에게 재지시한다. 자식에게 들어온 사용자 직접 지시도 읽어 반영한다.
+      진행 중인 일을 무시한 새 명세나 완료 보고를 내지 않는다.
+      사용자 종료 요청이 있으면 턴을 끝내고 stop-intake 게이트에서 drain을 고른다.
+    done_when: 사용자·자식 조율과 보드 상태 파악이 끝났다(다음 picker로 넘어간다).
+    returns:
+      ok: {stop_request: str}
+    effects: [fs.read, board.write, mesh.send]
+
+  summary:
+    title: 종료 전 정산 보고
+    prompt: |
+      접수가 끝났다. jobs의 각 항목을 해당 보드와 대조한다: ${col.jobs}
+      완료 이슈, 사용자가 보류를 승인한 이슈, 담당자·후속 실행 방법을 상위 이슈에
+      기록하고 사용자에게 보고한다. failed 작업이나 active 항목이 있으면 완료로 바꾸지
+      않는다. 보드 장애도 완료로 처리하지 않는다. 사용자에게 미해결 상태와 복구 방법을 알린다.
+      상위 이슈는 구현 착지를 대신하는 이슈가 아니라 조율 작업의 기록이다.
+      종료 확인 전에는 상위 이슈를 닫지 않는다.
+    done_when: 모든 일감의 실제 완료 또는 사용자 승인 보류 근거가 상위 이슈에 기록되었다.
+    verify: claunch cflow2 coordinator-check --settled
+    effects: [fs.read, board.write, mesh.send]
+
+  finish:
+    title: 조율 종료 기록
+    prompt: |
+      사용자가 정산 결과를 확인하고 종료를 선택했다. 상위 조율 이슈에 종료 결정과
+      결과 위치를 기록하고 그 조율 이슈만 닫는다. 보류한 자식 이슈는 열린 채 유지하고
+      보류 이유·후속 담당자·재개 조건을 남긴다. 다른 세션의 이슈를 대신 닫지 않는다.
+    done_when: 상위 이슈에 사용자 종료 결정과 결과·보류 목록이 있고 조율 작업이 닫혔다.
+    effects: [board.write]
+
+  wait-finish:
+    title: 종료 판단 보류
+    prompt: 사용자가 종료 판단을 보류했다. 사용자와 남은 판단을 논의하고, 종료를 다시 검토하라는 요청을 받을 때 보고한다.
+    done_when: 사용자가 종료 여부를 다시 검토하도록 요청했다.
+    effects: [fs.read]
+
+  final-check:
+    title: 종료 직전 상태 재확인
+    prompt: 종료 승인 대기 중 이슈가 재오픈되거나 보드에 접근할 수 없게 되었는지 확인한다. 통과 전에는 상위 이슈를 닫지 않는다.
+    done_when: 승인 뒤에도 모든 일감의 정산 상태가 유지된다.
+    verify: claunch cflow2 coordinator-check --settled
+    effects: [fs.read]
+
+procedures:
+  coordinate-issue:
+    params:
+      board: {type: str, required: false}
+      issue: {type: str, required: true}
+      action: {type: str, required: true}
+    returns:
+      ok: {action: str}
+    nodes:
+      register:
+        title: 일감 등록과 key 확정
+        prompt: |
+          ${params.board}에서 claunch beads show ${params.issue} --json으로 읽는다.
+          board는 실제 beads 보드 루트의 절대 정규 경로여야 한다(작업 트리 경로는 쓰지 않는다).
+          목표·범위·완료 기준과 사용자 지시를 확인한다. 기존 assignee가 살아 있으면
+          소유권을 가져오지 않는다. 담당 세션과 질문·완료 보고 채널을 확인한다.
+          key를 정한다: `<board>#<issue>`. flow_status(full=true)의 collections.jobs에
+          그 key가 이미 있고(status done·deferred) 그 일감을 새 세대로 다시 처리하는
+          것이면 `<board>#<issue>#2`, 그것도 있으면 #3 …으로 올린다. 결정 근거를
+          이슈에 기록하고 key를 보고한다.
+        verify: claunch cflow2 coordinator-check --exists --board "$CFLOW_IN_BOARD" --issue "$CFLOW_IN_ISSUE"
+        done_when: 이슈와 작업 범위·완료 기준·기존 담당자가 확인되었고 key가 정해졌다.
+        returns:
+          ok: {key: str}
+        effects: [fs.read, board.write]
+        do:
+          - at: leave
+            when: "$outcome == 'ok'"
+            push: {to: jobs, item: {key: "$result.register.value.key", board: "$params.board", issue: "$params.issue"}}
+      investigate:
+        title: 일감 조사와 요구 구체화
+        prompt: |
+          ${params.board}의 ${params.issue}에 필요한 조사·설계·사용자 조율을 수행한다.
+          근거와 남은 결정을 보드에 적는다. 제품 판단은 coordinator-plan 규칙에 따라 plan
+          decision(일감 step 아래)으로 묻고 임의로 확정하지 않는다. 단발성 확인은 thread_ask다.
+        done_when: 조사 결과·결정 근거·다음 행동이 해당 이슈에 기록되었다.
+        effects: [fs.read, board.write]
+      assign:
+        title: 담당 워커 배정 또는 재지시
+        prompt: |
+          ${params.board}의 ${params.issue}를 담당 워커에게 배정하거나 기존 담당자에게
+          구체적인 다음 작업을 보낸다. 이 작업은 판단만 하고, 자식 세션 생성은 sub
+          procedure `improv-child-spawn-v2`가 한다(claunch-az237.17).
+          1. 판단 — children과 실제 런 상태를 확인한다. 같은 영역의 살아 있는 자식이
+          있으면 재사용한다. 새 자식이면 난이도를 design|hard|easy 중 하나로 고르고 근거를 한 줄로 남긴다.
+          2. 재사용이면 여기서 끝낸다 — 그 자식에게 다음 작업을 mesh로 보내고, 그 세션
+          이름과 「재사용 — <근거>」를 evidence로 보고한다.
+          3. 새 자식이면 `flow_call`(procedure: `improv-child-spawn-v2`, with: {board:
+          "${params.board}", issue: "${params.issue}", difficulty: <난이도>, relation: independent})를 부른다.
+          4. 진행한다 — 이 호출은 inline이다. `calls[].scope`를 주고 flow_status·flow_report로
+          callee의 작업을 직접 진행한다.
+          5. 옮긴다 — call_result가 오면 그 value의 owner·evidence를 이 작업의 보고로 낸다.
+          fail이면 value.reason을 보고에 적고 자식 없이 진행한다.
+        done_when: 담당자가 이 이슈의 규격과 완료·질문 경로를 받았고 세션 id가 보고에 있다.
+        returns:
+          ok: {owner: str, evidence: str}
+        effects: [session.spawn, board.write, mesh.send]
+        calls: [improv-child-spawn-v2]
+        do:
+          - when: "$outcome == 'ok'"
+            set:
+              in: jobs
+              key: "$result.register.value.key"
+              fields: {owner: "$result.assign.value.owner", evidence: "$result.assign.value.evidence"}
+      review-result:
+        title: 결과 확인과 재지시
+        prompt: |
+          ${params.board}의 ${params.issue}에서 변경·테스트·착지 근거와 현재 사용자 요구를
+          대조한다. 전달된 요약만으로 완료 판정하지 않는다. 부족한 부분은 구체적으로
+          보드에 기록하고 담당 워커에 재지시한다. 범위 변경은 기존 작업 처분도 명시한다.
+          완료 보고가 와도 실제 보드·Git·제품 동작을 확인한다.
+          재지시 없이 완료 근거가 확인되면 passed=true로, 부족을 찾아 재지시했으면 passed=false로 보고한다. passed=false는 검토 통과가 아니며 증거 게이트(reviewed)에 기록되지 않는다.
+        done_when: 해당 일감의 검토 결과가 보드에 있고, 통과 여부가 passed=true(재지시 없음)/false(재지시함)로 보고되었다.
+        returns:
+          ok: {passed: bool}
+        effects: [fs.read, board.write, mesh.send]
+        do:
+          - at: leave
+            when: "$outcome == 'ok' and $result['review-result'].value.passed"
+            push: {to: reviewed, item: {name: "$result.register.value.key"}}
+      recover:
+        title: 일감 진행 실패 확인
+        prompt: |
+          ${params.board} / ${params.issue}의 직전 작업이 실패했다. 실제 보드·런·
+          브랜치 상태와 오류를 확인해 이슈에 기록한다. 다음 선택에서 조사·재배정·
+          재검토 또는 사용자 승인 보류로 이어간다. 실패를 완료로 바꾸지 않는다.
+        done_when: 실패 근거와 복구에 필요한 다음 행동이 해당 이슈에 기록되었다.
+        effects: [fs.read, board.write]
+      closed:
+        title: 이슈 완료 확인
+        prompt: |
+          ${params.board}의 ${params.issue}가 담당자의 절차에 따라 닫혔는지 확인한다.
+          조사 전용 일감은 합의한 산출물과 완료 기준으로 정산한다. 구현 일감은
+          워커의 검증·리뷰·착지 근거를 확인한다. 이 단계에서 남의 이슈를 대신 닫지 않는다.
+        done_when: 이슈가 실제 closed이고 현재 요구의 완료 근거가 보드에 있다.
+        verify: claunch cflow2 coordinator-check --board "$CFLOW_IN_BOARD" --issue "$CFLOW_IN_ISSUE"
+        effects: [fs.read]
+        do:
+          - when: "$outcome == 'ok'"
+            set: {in: jobs, key: "$result.register.value.key", fields: {status: "'done'"}}
+      deferred:
+        title: 승인된 보류 기록
+        prompt: |
+          사용자가 ${params.issue}의 보류를 승인했다. 보드에 결정·이유·미완료 범위·
+          담당자·재개 조건을 남기고 담당 세션에 알린다. 이슈를 완료로 닫지 않는다.
+        done_when: 사용자 보류 결정과 재개 조건이 해당 이슈에 기록되었다.
+        effects: [board.write, mesh.send]
+        do:
+          - when: "$outcome == 'ok'"
+            set: {in: jobs, key: "$result.register.value.key", fields: {status: "'deferred'"}}
+    body:
+      - register
+      - try:
+          # 고른 action을 절차가 판정한다 — 픽커는 action을 넘기기만 한다.
+          cond:
+            - if: "$params.action == 'investigate'"
+              then: [investigate]
+            - if: "$params.action == 'assign'"
+              then: [assign]
+            - if: "$params.action == 'review'"
+              then: [review-result]
+            - if: "$params.action == 'complete'"
+              then:
+                # 증거 게이트: 검토 통과(reviewed) 기록이 없으면 closed로 가지 않고 검토로 돌린다.
+                - cond:
+                    - if: "fresh('reviewed', $result.register.value.key)"
+                      then: [closed]
+                    - else: [review-result]
+            - if: "$params.action == 'defer'"
+              then:
+                - call: ask-user
+                  with:
+                    topic: 이 일감을 보류하고 정산할지 결정한다. defer는 미완료 상태와 재개 조건을 보드에 남기고, continue는 계속 진행한다.
+                    context: "$params.issue"
+                  cases:
+                    defer: [deferred]
+                    continue: []
+            - else:
+                raise: fail
+        catch:
+          fail: recover
+      - return: ok
+        value: {action: "$params.action"}
+
+body:
+  - align
+  - id: coordination
+    loop:
+      while: "true"
+      max: 500
+      do:
+        - coordinate
+        - id: picker
+          choose:
+            chooser: agent
+            require_reason: true
+            prompt: |
+              보드와 수신을 보고 다음에 처리할 일감을 현재 상태에서 고른다.
+              처리할 일감이 있으면 issue(fields: issue·action)를 고르고, 없으면 idle을 고른다.
+              action은 현재 이슈 상태로 고른다: investigate(조사·구체화), assign(담당 배정·재지시),
+              review(결과 확인·재지시), complete(검토와 보드 closed 확인), defer(사용자에게 보류 여부를 묻는다).
+              complete는 검토 통과(reviewed) 기록이 있어야 closed로 간다 — 없으면 절차가 review로 돌린다.
+              `[claunch plan]` 블록(사용자의 plan 결정)도 사건이다.
+            options:
+              issue:
+                description: 고른 일감에 action을 실행한다(coordinate-issue 절차를 같은 런에서 펼친다)
+                fields:
+                  issue: str
+                  action: [investigate, assign, review, complete, defer]
+                then:
+                  - call: coordinate-issue
+                    with:
+                      board: "$data.inputs.board"
+                      issue: "$picked.issue"
+                      action: "$picked.action"
+              idle:
+                description: 지금 처리할 보드 변화가 없다 — 다음 회차로 넘어가거나 보드 변화를 기다린다
+                then: []
+        # 접수 종료 게이트에는 5분(300초) 기한이 있다. 답이 없으면 `continue`를
+        # 고른 것과 같이 조율·접수를 계속한다 — 기한이 없으면 사용자가 자리를
+        # 비운 동안 이 게이트가 회차를 영원히 붙잡는다. 선택지를 사람이 고르는
+        # 게이트라 기한은 게이트 안이 아니라 감싸는 `timeout` 노드가 진다(docs/cflow-v2.md 2.11).
+        - id: stop-intake-deadline
+          timeout:
+            seconds: 300
+            do:
+              - id: stop-intake
+                choose:
+                  chooser: [user, parent]
+                  prompt: |
+                    사용자의 접수 종료 요청을 확인한다. 현재 일감은 `flow_status(full=true)`의 collections.jobs에서 확인한다.
+                    1. 종료 준비: 새 접수를 멈추고 진행 중인 일감의 완료·승인된 보류를 기다린다.
+                       미해결 일감이 있으면 종료가 지연되며, 이후 새 접수는 새 런에서 한다.
+                    2. 계속 접수: 조율과 새 일감 접수를 계속한다. 추가 실행 시간이 필요하다.
+
+                    이 게이트는 5분(300초) 동안 열려 있다. 그 안에 답이 없으면 2를 고른
+                    것으로 처리되어 조율과 접수를 계속한다 — 종료를 원하면 5분 안에 1을 고른다.
+                  options:
+                    drain: {description: 새 접수를 종료하고 일감을 정산한다, then: {break: coordination}}
+                    continue: {description: 사용자 조율과 접수를 계속한다, then: []}
+            else: []
+        # 보드 상태 트리거. 변화가 있으면(담당 없는 새 이슈 또는 최근 closed) exit 0으로
+        # 일찍 끝나 driver가 다음 picker로 간다. 변화가 없으면 3600초 상한에서 timeout으로
+        # 한 회차 돌고 다시 잔다(반응 지연은 poll 300초 이하). probe는 변화 없으면 exit 1이다(docs/cflow-v2.md:988).
+        - id: board-watch
+          wait:
+            describe: 보드에 변화가 있다(담당 없는 새 이슈 또는 최근 closed)
+            poll: 300
+            seconds: 3600
+            undecided_max: 3
+            probe: |
+              since=$(date -u -d '5 minutes ago' +%FT%TZ) || exit 2
+              board="$CFLOW_IN_BOARD"
+              if [ -z "$board" ]; then board="$PWD"; fi
+              closed=$(claunch beads --board-cwd "$board" list --all --closed-after "$since" --json --brief -n 1) || exit 2
+              new=$(claunch beads --board-cwd "$board" list --status open --no-assignee --created-after "$since" --json --brief -n 1) || exit 2
+              if [ "$closed" != "[]" ] || [ "$new" != "[]" ]; then exit 0; fi
+              exit 1
+          on:
+            timeout: []
+            undecidable: []
+
+  - summary
+  - id: finish-loop
+    loop:
+      while: "true"
+      max: 500
+      do:
+        id: finish-decision
+        call: ask-user
+        with:
+          topic: 조율 결과를 확인하고 종료할지 결정한다. finish는 정산 결과를 확정하고 종료하며, hold는 종료를 보류한다. 후속 작업은 새 이슈와 런으로 연결한다.
+          context: "$data.inputs.issue"
+        cases:
+          finish: [final-check, finish, {break: finish-loop}]
+          hold: wait-finish
+
+spec:
+  invariants:
+    no-master-merge: {never_effect: git.merge, target: master}
+  paths:
+    settlement-before-finish: {to: finish, must_pass: [summary]}
+    fresh-settlement-before-finish: {to: finish, must_pass: [final-check]}
