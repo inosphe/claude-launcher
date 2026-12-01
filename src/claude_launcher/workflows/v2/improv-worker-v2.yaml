@@ -2346,17 +2346,31 @@ nodes:
         않는다 — 그것은 「stacked 요청이 독립으로 강등됐다」는 설명이고, 비어
         있는 채로 행선지가 메시 리더인 경우가 흔하다. `passed`·`refused`·`why`는
         그 판정의 근거를 보여 줄 뿐 행선지를 바꾸지 않는다.
-        · 행선지가 이 세션의 상위(부모 세션 — 로컬에서 내 브랜치를 --no-ff로
-          머지할 수 있는 세션)면 **local**. reason은 blockers를 `; `로 이은
-          것이고, 아래 코멘트 규칙을 지킨다.
-        · 행선지가 메시 리더(착지 큐)면 **local로 정하지 않는다**: 그 큐는 원격
-          베이스를 가진 PR(번호 1700 이상)만 머지하므로(claunch-smv44), local
-          행은 리더가 머지할 수 없는 행으로 큐에 실린다. outcome **blocked**,
-          reason은 blockers와 「착지 행선지가 <owner>의 착지 큐이고 그 큐는 원격
-          브랜치 PR(번호 1700 이상)만 머지한다; demoted=<demoted 값 또는
-          없음>」을 `; `로 이은 것이다. 이슈에 `BLOCKED: remote-setup
-          (<reason>)`을 남긴다 — 사람이 retry(PR을 열 수 있게 고친다) 또는
-          local(이번 회차만 로컬) 가운데 하나를 고른다.
+        · 행선지가 **메시 리더**면(그 세션이 이 세션의 부모이기도 하면 마찬가지다)
+          **local로 정하지 않는다**: 리더의 착지 큐는 원격 베이스를 가진 PR(번호
+          1700 이상)만 머지하므로(claunch-smv44), local 행은 큐에 실려도 머지될
+          수 없다. outcome **blocked**, reason은 blockers와 「착지 행선지가
+          <owner>의 착지 큐이고 그 큐는 원격 브랜치 PR(번호 1700 이상)만
+          머지한다; demoted=<demoted 값 또는 없음>」을 `; `로 이은 것이다. 이슈에
+          `BLOCKED: remote-setup (<reason>)`을 남긴다 — 사람이 retry(PR을 열 수
+          있게 고친다) 또는 local(이번 회차만 로컬) 가운데 하나를 고른다.
+        · 행선지가 그 밖의 **상위**(부모 세션 — 메시 리더가 아니면서 로컬에서 내
+          브랜치를 --no-ff로 머지할 수 있는 세션)면 **local**. reason은 blockers를
+          `; `로 이은 것이고, 아래 코멘트 규칙을 지킨다. 이 갈래를 리더 갈래
+          **뒤에** 두는 것이 순서의 요점이다(claunch-wh20u.1) — 리더가 스폰한
+          워커는 `owner`가 부모이자 리더라서, 앞에 두면 이 이슈가 없애려는 행
+          (머지될 수 없는 local)이 그대로 남는다.
+        · 게이트가 exit 1이거나 `owner`·`holder`가 비어 오면(받을 세션이 아무도
+          없다) **local**, reason 끝에 「착지 행선지를 못 찾았다 — landing-target
+          exit 1(받을 세션 없음)」을 붙인다. 이것은 `undecidable`(exit 2)과 다른
+          답이다 — 판정은 섰고 행선지만 없는 것이며, 큐 자체가 없으므로 「머지될
+          수 없는 local 행이 큐에 실린다」는 이 판정의 대상이 아니다. 착지 절차가
+          그 상황을 자기 자리에서 다룬다(improv-worker-v2.yaml:6615 no-target 갈래
+          → `landing-target-gate`:8266 가 사람에게 묻고 merge-by-agent 옵션
+          :8383 — 워커가 정렬·리뷰 뒤 직접 머지한다 — 를 준다). 게이트의 답은
+          예측이므로 착지 시점에 라우팅이 리더 큐로 바뀔 수 있고, 그때 머지 불가
+          local 행이 되면 거절 뒤 재발행 전이(claunch-wh20u)가 받는다 — 이 판정에
+          전이를 더하지 않는다.
         · 게이트를 실행할 수 없거나 응답이 `undecidable`이면 **blocked**,
           reason은 그 사실(명령과 출력의 한 줄)이다. 큐 조건을 확인하지 못한
           회차를 local로 흘려보내지 않는다.
@@ -2401,11 +2415,13 @@ nodes:
       브랜치)다 — 오류(`no upstream configured`)이거나 이 브랜치의 원격 사본
       (`<remote>/<이 브랜치>`)이면 완료가 아니다(claunch-05d2q).
       local이면 `claunch gate landing-target --json`의 행선지(`owner`/`holder`)가
-      이 세션의 상위라는 근거가 보고에 있고(`demoted`는 근거가 아니다 — 비어
-      있어도 행선지가 리더면 큐다) `LANDING MEDIUM:` 코멘트가, blocked면
-      `BLOCKED:` 코멘트가 이슈에 있다. 행선지가 리더 착지 큐이거나 게이트가
-      `undecidable`·실행 불가였는데 medium이 local이면 완료가 아니다
-      (claunch-wh20u.1).
+      이 세션의 상위이고 **메시 리더가 아니라는** 근거가 보고에 있고(`demoted`는
+      근거가 아니다 — 비어 있어도 행선지가 리더면 큐다; 부모이자 리더면 리더
+      갈래가 이긴다) `LANDING MEDIUM:` 코멘트가, blocked면 `BLOCKED:` 코멘트가
+      이슈에 있다. 행선지가 리더 착지 큐이거나 게이트가 `undecidable`·실행
+      불가였는데 medium이 local이면 완료가 아니다. 행선지를 못 찾은 답(exit 1,
+      `owner`·`holder` 없음)이면 medium은 local이고 reason에 그 사실(landing-target
+      exit 1)이 있다(claunch-wh20u.1).
     returns:
       ok: {medium: str, reason: str, remote: "str?", repo: "str?", base: "str?"}
       blocked: {reason: str}

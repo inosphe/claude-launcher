@@ -2212,15 +2212,26 @@ def test_remote_setup_reads_the_preflight_and_the_force_inputs():
     assert set(doc["nodes"]["pr-open"]["returns"]) == {"ok", "failed"}
 
 
-#: Two answers of ``claunch gate landing-target --json`` the medium decision has
-#: to tell apart (claunch-wh20u.1). Both carry an empty ``demoted``: the leader
-#: queue takes a row whether or not anything was demoted, so the discriminator
-#: is the destination, never the demotion note.
+#: Four answers of ``claunch gate landing-target --json`` the medium decision
+#: has to tell apart (claunch-wh20u.1, review of 749f08116). Every one carries
+#: an empty ``demoted``: the queue takes a row whether or not anything was
+#: demoted, so the discriminator is the destination, never the demotion note.
 _LANDING_ANSWERS = {
-    "queue": {"owner": "s29", "holder": {"run": "s29@main"}, "demoted": "",
-              "passed": ["parent 's7458' holds no 'merger' role"], "undecidable": False},
+    # (a) a worker under a worker — the parent can take a local --no-ff merge.
     "parent": {"owner": "s7458", "holder": {"run": "s7458@main"}, "demoted": "",
-               "passed": [], "undecidable": False},
+               "passed": [], "undecidable": False, "exit": 0},
+    # (b) the leader, with nothing demoted — still the queue.
+    "leader": {"owner": "s29", "holder": {"run": "s29@main"}, "demoted": "",
+               "passed": ["parent 's7458' holds no 'merger' role"],
+               "undecidable": False, "exit": 0},
+    # (c) nested: the destination is both this worker's parent and the leader.
+    # The leader branch has to win, or the round goes local on a row nobody can
+    # merge — the exact row this issue exists to keep out of the queue.
+    "nested": {"owner": "s29", "holder": {"run": "s29@main"}, "demoted": "",
+               "passed": [], "parent_is_leader": True, "undecidable": False, "exit": 0},
+    # (d) no target at all: exit 1, no owner, no holder — and not undecidable.
+    "no-target": {"owner": "", "holder": {}, "demoted": "", "passed": [],
+                  "refused": [], "undecidable": False, "exit": 1},
 }
 
 
@@ -2228,18 +2239,32 @@ def test_remote_setup_reads_the_landing_destination_before_it_chooses_local():
     """The leader landing queue merges only origin-base PRs (#1700+), so a local
     row that goes there is a row nobody can land (claunch-wh20u.1). The medium
     decision therefore reads the destination (``owner``/``holder``) before it
-    falls back to local, and a queue destination ends the round ``blocked`` to a
-    person instead of quietly queueing a local row."""
+    falls back to local; a leader destination ends the round ``blocked`` to a
+    person, and a destination-less answer (exit 1) stays local with the reason
+    spelled out."""
     doc = _safe_yaml(V2)
     prompt = doc["nodes"]["remote-setup"]["prompt"]
     assert "claunch gate landing-target --json" in prompt
     assert "`owner`" in prompt and "`holder.run`" in prompt
-    # the demotion note explains; it does not decide — both answers above are
-    # empty there, and the queue one still is a queue.
-    assert _LANDING_ANSWERS["queue"]["demoted"] == ""
-    assert _LANDING_ANSWERS["parent"]["demoted"] == ""
+    # the demotion note explains; it does not decide — all four answers above
+    # are empty there, and the leader one still is a queue (b), as is (c).
+    assert {a["demoted"] for a in _LANDING_ANSWERS.values()} == {""}
+    assert _LANDING_ANSWERS["nested"]["owner"] == _LANDING_ANSWERS["leader"]["owner"]
     assert "`demoted`는 판정에 쓰지" in prompt
     assert "행선지가 메시 리더인 경우가 흔하다" in prompt
+    # (c) the leader branch comes first, so a parent that is also the leader is
+    # a queue row and not a local one.
+    assert "부모이기도 하면" in prompt
+    leader_at = prompt.index("행선지가 **메시 리더**면")
+    parent_at = prompt.index("그 밖의 **상위**")
+    assert leader_at < parent_at
+    # (d) a destination-less answer is local with the gate's own exit code in
+    # the reason, and it is kept apart from ``undecidable``.
+    no_target = _LANDING_ANSWERS["no-target"]
+    assert no_target["exit"] == 1 and no_target["undecidable"] is False
+    assert not no_target["owner"] and not no_target["holder"]
+    assert "착지 행선지를 못 찾았다 — landing-target" in prompt
+    assert "exit 1(받을 세션 없음)" in prompt
     # the queue's own condition, and where a queue destination goes
     assert "번호 1700 이상" in prompt
     assert "BLOCKED: remote-setup" in prompt
@@ -2247,7 +2272,8 @@ def test_remote_setup_reads_the_landing_destination_before_it_chooses_local():
     # a local without a readable destination is not a local
     done = doc["nodes"]["remote-setup"]["done_when"]
     assert "행선지" in done and "claunch-wh20u.1" in done
-    assert "undecidable" in done
+    assert "landing-target" in done and "exit 1" in done
+    assert "메시 리더가 아니라는" in done
     # the person's own local choice (force_no_pr) stays a local
     assert "force_no_pr" in prompt and "**local**" in prompt
 
