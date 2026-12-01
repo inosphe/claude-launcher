@@ -12,11 +12,15 @@ everything would start depending on values no other gate promises. These tests
 pin both halves of that decision:
 
 - a driver with a scratch directory gets it, and nothing else is added;
-- a driver without one gets nothing, and the gate says why it cannot tell
-  instead of answering with a bare exit 2.
+- a driver without one gets it as the empty string -- the key is written, so
+  a value the daemon's own process carries is overwritten rather than
+  inherited (claunch-6i9b3.1) -- and the gate says why it cannot tell instead
+  of answering with a bare exit 2.
 
 The second half matters as much as the first: folding "no scratch" into a
 successful answer would be the same kind of false green this issue is about.
+The last test reads the real workflow below, so a change to the probe's
+wording is seen here instead of only in the workflow file.
 """
 
 from __future__ import annotations
@@ -24,12 +28,17 @@ from __future__ import annotations
 import subprocess
 import sys
 import textwrap
+from pathlib import Path
 
-from claude_launcher.cflow2 import frontend, runtime
+import yaml
+
+from claude_launcher.cflow2 import frontend, layers, runtime
 from claude_launcher.daemon import paths
 
 T0 = 1_000_000.0
 SCOPE = "w1"
+
+V2_DIR = layers.live_package_dir()
 
 CHART = "cflow: 2\nname: t\n" + textwrap.dedent(
     """
@@ -71,11 +80,18 @@ def _env_given_to_the_probe(tmp_path):
     return seen
 
 
-def test_a_probe_is_given_its_drivers_scratch_directory_and_nothing_else(tmp_path):
-    """The one variable the probe reads is added; the environment is not widened."""
+def test_a_probe_is_given_its_drivers_scratch_directory_and_nothing_else(
+    tmp_path, monkeypatch,
+):
+    """The one variable the probe reads is added; the environment is not widened.
+
+    The process environment names a *different* directory first: the value
+    the engine passes is the driver's own, not whatever the daemon inherited.
+    """
     driver = "s9-with-scratch"
     scratch = paths.session_scratch_dir(driver)
     scratch.mkdir(parents=True)
+    monkeypatch.setenv(runtime.SCRATCH_ENV, str(tmp_path / "not-this-one"))
     _start(tmp_path, driver)
 
     env = _env_given_to_the_probe(tmp_path)
@@ -92,8 +108,16 @@ def test_a_probe_is_given_its_drivers_scratch_directory_and_nothing_else(tmp_pat
     assert unexpected == set(), unexpected
 
 
-def test_without_a_scratch_directory_the_probe_is_told_why_it_cannot_tell(tmp_path):
-    """No directory, no variable -- and the gate says so out loud.
+def test_without_a_scratch_directory_the_probe_is_told_why_it_cannot_tell(
+    tmp_path, monkeypatch,
+):
+    """No directory, an empty value -- and the gate says so out loud.
+
+    The key is written even when there is no directory (claunch-6i9b3.1):
+    leaving it out let a ``CLAUNCH_SCRATCH`` in the daemon's own process
+    environment reach the probe, so a driver with no scratch was handed
+    another session's. ``monkeypatch.setenv`` puts such a value there, as
+    the daemon that was started inside a session has one.
 
     The answer stays "cannot tell" (exit 2), never a silent success: the run
     may well be alive, and calling that green is the failure this issue is
@@ -101,11 +125,12 @@ def test_without_a_scratch_directory_the_probe_is_told_why_it_cannot_tell(tmp_pa
     """
     driver = "s9-no-scratch"
     assert not paths.session_scratch_dir(driver).exists()
+    monkeypatch.setenv(runtime.SCRATCH_ENV, str(tmp_path / "someone-elses-scratch"))
     _start(tmp_path, driver)
 
     env = _env_given_to_the_probe(tmp_path)
 
-    assert "CLAUNCH_SCRATCH" not in env
+    assert env.get("CLAUNCH_SCRATCH") == ""
     assert env.get(runtime.store_mod.SESSION_ENV) == driver
 
     # The same probe with the empty expansion the engine would give it.
@@ -119,6 +144,39 @@ def test_without_a_scratch_directory_the_probe_is_told_why_it_cannot_tell(tmp_pa
     assert "CLAUNCH_SCRATCH" in (done.stdout + done.stderr)
 
 
+def _tests_wait_probes(node, out):
+    """Every ``wait.probe`` in a parsed workflow document, as written."""
+    if isinstance(node, dict):
+        wait = node.get("wait")
+        if isinstance(wait, dict) and "probe" in wait:
+            out.append(wait["probe"])
+        for value in node.values():
+            _tests_wait_probes(value, out)
+    elif isinstance(node, list):
+        for value in node:
+            _tests_wait_probes(value, out)
+    return out
+
+
+def _probe_text(probe) -> str:
+    return " ".join(str(part) for part in probe) if isinstance(probe, list) else str(probe)
+
+
 def test_the_tests_wait_probe_string_is_the_one_this_fix_serves():
-    """The workflow's probe names the variable; if that changes, so must this."""
-    assert "$CLAUNCH_SCRATCH/" in TESTS_WAIT_PROBE
+    """The workflow's own probe names the variable; if that changes, so must this.
+
+    The probe is read from the packaged ``workflows/v2/improv-worker-v2.yaml``
+    (the definition a daemon re-pins at start), not from a copy in this file:
+    a copy stayed green while the workflow it was written for could change
+    (claunch-6i9b3.1)."""
+    doc = yaml.safe_load(
+        (V2_DIR / "improv-worker-v2.yaml").read_text(encoding="utf-8")
+    )
+    probes = [
+        probe for probe in _tests_wait_probes(doc, [])
+        if "targeted-launch.exit" in _probe_text(probe)
+    ]
+    assert probes, "improv-worker-v2 has no wait probe naming targeted-launch.exit"
+    probe = _probe_text(probes[0])
+    assert "$CLAUNCH_SCRATCH/" in probe
+    assert "targeted-launch.pid" in probe

@@ -1356,7 +1356,8 @@ driver로 덮어 싣는다(driver가 없으면 scope, 관리되지 않는 런이
 판정 불가(exit 2)를 냈다(claunch-4zc51.1.4, v1은 claunch-04ru). 판정 불가가 되면
 저널 `probe_undecided`에 프로브 출력의 끝부분이 함께 남는다.
 같은 자리에서 probe는 그 세션의 스크래치 디렉터리도 `CLAUNCH_SCRATCH`로 받는다
-(`runtime._session_scratch`; 디렉터리가 디스크에 없으면 그 변수를 주지 않는다).
+(`runtime._session_scratch`; 디렉터리가 디스크에 없으면 빈 값으로 준다 — 키는 항상
+있으므로 데몬 프로세스에 남은 값이 상속되지 않는다, claunch-6i9b3.1).
 데몬에는 세션별 스크래치가 없어서, `$CLAUNCH_SCRATCH`를 부르는 프로브
 (improv-worker-v2의 tests-wait)가 빈 값으로 전개되고 게이트가 아무 설명 없이
 판정 불가(2)를 내던 자리다 — 세 번(90초)이면 회차가 `tests-cannot-tell`로 갔다
