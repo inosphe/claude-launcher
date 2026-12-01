@@ -14,6 +14,7 @@ record a mesh still names survives both calls.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -240,5 +241,127 @@ def test_clear_keeps_a_record_a_mesh_names(home, tmp_path):
         finally:
             await mgr.shutdown_all()
             await client.close()
+
+    asyncio.run(run())
+
+
+def _live_under(mgr: SessionManager, name: str, parent: str) -> FakeLive:
+    """A running child of ``parent`` -- the session a clear escalates."""
+    record = FakeLive(
+        SessionDef(name=name, harness="claude", cwd="C:/work", parent=parent)
+    )
+    mgr._sessions[name] = record
+    return record
+
+
+def _record_under(mgr: SessionManager, name: str, parent: str) -> DeadSession:
+    """An exited record whose own parent is ``parent`` -- the record a clear
+    drops, leaving its children to be promoted to ``parent``."""
+    record = _record(mgr, name)
+    record.sdef = replace(record.sdef, parent=parent)
+    return record
+
+
+async def _team_of(mgr: SessionManager, tmp_path, *names: str) -> MeshManager:
+    mm = MeshManager(mgr, root=tmp_path / "mesh")
+    mm.create("team")
+    for name in names:
+        await mm.join("team", name)
+    return mm
+
+
+def test_a_clear_that_promotes_a_child_notes_the_lineage(tmp_path):
+    """The clear route escalates a dropped record's live children, and a
+    promotion changes reach -- which is computed from the session tree, not
+    from the link rows. Under the default strategy the promoted child and
+    its new parent become a direct parent/child pair, so the edge is already
+    there and nothing is written; the delivery key used to read that as no
+    change, leaving a broadcast that only the promotion made deliverable to
+    wait for the periodic pass, up to ``_QUIET_PASS`` (claunch-0mgbu.1)."""
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        _live(mgr, "grand")
+        _record_under(mgr, "parent", "grand")
+        child = _live_under(mgr, "child", "parent")
+        mm = await _team_of(mgr, tmp_path, "child", "grand")
+        mesh = mm.get("team")
+        before = mm._delivery_key(mesh)
+        app = build_app(mgr, "sekrit", started_at=0.0, mesh=mm)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            body = await (await client.delete("/api/sessions", headers=BEARER)).json()
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+        assert body["removed"] == ["parent"]
+        assert child.sdef.parent == "grand", "the child was not escalated"
+        assert body["connected"] == [], "an already-open edge was reported opened"
+        assert mm._delivery_key(mesh) != before, (
+            "a promotion wrote no edge and read as no change to delivery"
+        )
+
+    asyncio.run(run())
+
+
+def test_a_promotion_notes_meshes_the_new_parent_is_not_in(tmp_path):
+    """The gap ``link_lineage`` alone still leaves: it notes a mesh only when
+    the new parent is a member of it. A child that was read as a root among
+    the mesh's roots stops being one when it is promoted under a parent that
+    never joined, so its reach in that mesh changed with no row written
+    anywhere (claunch-0mgbu.1.1)."""
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        _live(mgr, "grand")
+        _record_under(mgr, "parent", "grand")
+        child = _live_under(mgr, "child", "parent")
+        mm = await _team_of(mgr, tmp_path, "child")  # grand never joins
+        mesh = mm.get("team")
+        before = mm._delivery_key(mesh)
+        app = build_app(mgr, "sekrit", started_at=0.0, mesh=mm)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            body = await (await client.delete("/api/sessions", headers=BEARER)).json()
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+        assert child.sdef.parent == "grand", "the child was not escalated"
+        assert body["connected"] == []
+        assert mm._delivery_key(mesh) != before, (
+            "a promotion under a parent outside the mesh read as no change"
+        )
+
+    asyncio.run(run())
+
+
+def test_a_clear_that_promotes_nobody_leaves_the_key_alone(tmp_path):
+    """The skip this key exists for must survive: a clear that moves no child
+    writes no lineage note, so an idle mesh keeps its skip -- the second
+    test the accept conditions ask for, without which the fix could undo the
+    optimisation and still be green."""
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+        _live(mgr, "busy")
+        _record(mgr, "gone")
+        mm = await _team_of(mgr, tmp_path, "busy")
+        mesh = mm.get("team")
+        before = mm._delivery_key(mesh)
+        app = build_app(mgr, "sekrit", started_at=0.0, mesh=mm)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            body = await (await client.delete("/api/sessions", headers=BEARER)).json()
+        finally:
+            await mgr.shutdown_all()
+            await client.close()
+        assert body["removed"] == ["gone"]
+        assert body["connected"] == []
+        assert mm._delivery_key(mesh) == before, (
+            "a clear with nothing to promote moved the delivery key"
+        )
 
     asyncio.run(run())

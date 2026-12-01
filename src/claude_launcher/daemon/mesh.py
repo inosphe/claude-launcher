@@ -7143,6 +7143,22 @@ class MeshManager:
         """
         mesh.lineage_rev += 1
 
+    def note_lineage(self, session: str) -> None:
+        """Say that ``session``'s place in the tree may have changed.
+
+        :meth:`link_lineage` notes the meshes the new parent is a member of,
+        and that is not every mesh the move changes: a promoted child that
+        was read as one of the operator's roots among a mesh's roots stops
+        being one, and its reach in that mesh changes even when the new
+        parent is not a member there at all (claunch-0mgbu.1.1). The clear
+        route calls this for every child it promotes, so the delivery skip
+        ends on the next tick in the meshes ``link_lineage`` never saw.
+        """
+        for entry in self.meshes_for_session(session):
+            mesh = self.get(entry["mesh"])
+            if mesh is not None:
+                self._note_lineage(mesh)
+
     async def link_lineage(self, child: str, parent: str) -> List[dict]:
         """Open the parent edge a re-parented session now needs, in every mesh
         both sessions are members of on this daemon.
