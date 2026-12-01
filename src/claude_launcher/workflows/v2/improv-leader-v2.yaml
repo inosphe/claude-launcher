@@ -465,8 +465,9 @@ fragments:
     처리한다.
     성공한 머지는 매번 즉시 `claunch delayed-sweep
     enqueue --repo <대상 저장소> --merge <40자 머지 SHA> --issue <이슈>
-    --owner <이 리더 세션>`으로 기록한다. 다른 저장소의 스윕 명령은
-    `--command`로 명시한다. 마지막 머지 뒤 한 번만 기록하지 않는다.
+    --owner <이 리더 세션>`으로 기록한다. 스윕 명령은 대상 저장소의
+    `tools/sweep.py`(`default_command`)가 정하며, `--command`는 그것을 덮어 쓸 때만
+    준다. 마지막 머지 뒤 한 번만 기록하지 않는다.
     반환되는 ref는 고정 브랜치다. 덮어쓰거나 삭제하지 않는다. 머지마다 따로
     기록해도 스윕은 큐가 묶어 배치당 한 번 돈다(`covered` 상태의 작업은 정상이다).
     머지 보고는 **머지 SHA당 한 행**이다: {issue, tip, merge_sha}에 같은 브랜치·tip을
