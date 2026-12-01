@@ -478,6 +478,25 @@ class SharedReads:
             self._stored.move_to_end(key)
             return stored
 
+    def stored_etag(self, key: tuple) -> Optional[str]:
+        """The ``ETag`` the answer held for ``key`` carries, or ``None``.
+
+        Read without rebuilding and without the generation check the read
+        path applies: the caller is a write that has just happened and wants
+        the collection version to report beside the rows it changed
+        (claunch-zfxol, :func:`collection_version`). The answer in hand may be
+        the state from just before that write -- see :func:`collection_version`
+        for why that is still the right value to hand out.
+        """
+        with self._lock:
+            stored = self._stored.get(key)
+        if stored is None:
+            return None
+        for header, value in stored.headers:
+            if header.lower() == "etag":
+                return value
+        return None
+
     def publish(self, name: str, key: tuple, response) -> Optional[_Stored]:
         """Store a builder's answer, unless a write landed while it built."""
         done_at = self.clock()
@@ -1001,6 +1020,41 @@ def shared(name: str):
         return wrapped
 
     return wrap
+
+
+async def collection_version(reads, app, handler, name: str, path: str,
+                             query: Sequence[Tuple[str, str]] = ()) -> Optional[str]:
+    """The version a mutation reports for one collection (claunch-zfxol).
+
+    ``changed.<collection>.version`` has to be the ``ETag`` the collection's
+    own GET would answer with -- the same bytes, hashed once when that answer
+    is built (:data:`ETAG_READS`). Any other value (a counter, a hash of the
+    mutation's payload) would give a client a version its next
+    ``If-None-Match`` poll could never match, so the 304 would never be
+    served and the cache would quietly stop working.
+
+    The answer the store already holds for ``key`` carries that ``ETag``, so
+    reporting it costs no build. It may be the state from just before this
+    write, and that is safe: the next poll either serves those same bytes
+    (304, and the client keeps the rows it just applied) or rebuilds and
+    sends the change in its body. A store holding nothing for the key -- a
+    cold daemon, or a key the builder has not reached yet -- builds once
+    through the normal read path, because there is nothing else to read the
+    version from; that build is this caller's and is stored like any other.
+
+    ``None`` when shared reads are off: such a daemon's GET answers carry no
+    ``ETag`` at all (its 304 path is off too), so a mutation has no version
+    to report and the caller leaves the key out.
+    """
+    if reads is None or not reads.enabled:
+        return None
+    key = (name, path, tuple(sorted(query)))
+    etag = reads.stored_etag(key)
+    if etag is not None:
+        return etag
+    request = _PrebuildRequest(app, path, query)
+    response = await reads.read(name, request, handler)
+    return response.headers.get("ETag")
 
 
 def route_template(request: web.Request) -> Optional[str]:

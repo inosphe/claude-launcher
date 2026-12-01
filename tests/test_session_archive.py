@@ -17,6 +17,16 @@ from claude_launcher.daemon.mesh import Member, MeshManager
 from claude_launcher.daemon.session import DeadSession, Session
 
 
+def _aside(body: dict, *keys: str) -> dict:
+    """The route's own fields, without the mutation envelope beside them.
+
+    Every session mutation also answers ``changed``/``removed`` (claunch-zfxol):
+    the rows it left behind and the collection version. An assertion about the
+    names this route reports reads those keys only.
+    """
+    return {key: body[key] for key in keys}
+
+
 def manager() -> SessionManager:
     return SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
 
@@ -290,7 +300,7 @@ def test_archive_api_handles_one_or_every_unarchived_exited_record(home):
             response = await client.post("/api/sessions/archive", headers=headers)
             assert response.status == 200
             body = await response.json()
-            assert body == {"archived": ["two"], "failed": []}
+            assert _aside(body, "archived", "failed") == {"archived": ["two"], "failed": []}
 
             # The archived records are the point of this test, so the read
             # names `state=all` -- the list's default is `current` now and
@@ -354,7 +364,8 @@ def test_bulk_archive_leaves_a_running_session_alone(home):
             response = await client.post(
                 "/api/sessions/archive", headers={"Authorization": "Bearer sekrit"}
             )
-            assert (await response.json()) == {"archived": ["old"], "failed": []}
+            assert _aside(await response.json(), "archived", "failed") == {
+                "archived": ["old"], "failed": []}
             assert not live.exited and live.archived_at is None
         finally:
             await client.close()

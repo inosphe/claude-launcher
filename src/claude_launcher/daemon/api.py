@@ -15257,6 +15257,67 @@ def _with_member(head: dict, key: str, text: str) -> str:
     return encoded[:-1] + (", " if head else "") + _dumps(key) + ": " + text + "}"
 
 
+#: The collection a session mutation reports on, and the answer whose bytes are
+#: its version (claunch-zfxol). The rail poll is the read the dashboard caches,
+#: so its ETag is the version a client can store and compare against next poll;
+#: a key with another filter (`state=all`, the ended cursor page) answers
+#: different bytes and so carries a different version, and is not this one.
+#: The URL is written whole -- path and query in one literal -- because every
+#: in-tree read of the list names its ``state`` beside the path
+#: (tests/test_session_list_state_calls.py), and splitting it here would read
+#: as a read that left the state out.
+SESSIONS_COLLECTION = "sessions"
+SESSIONS_COLLECTION_URL = "/api/sessions?view=rail&state=current"
+SESSIONS_COLLECTION_PATH, _, _SESSIONS_COLLECTION_QUERY_TEXT = (
+    SESSIONS_COLLECTION_URL.partition("?"))
+SESSIONS_COLLECTION_QUERY = tuple(
+    tuple(pair.split("=", 1))
+    for pair in _SESSIONS_COLLECTION_QUERY_TEXT.split("&") if pair
+)
+
+
+async def _sessions_mutation(request: web.Request, *, names: Sequence[str] = (),
+                             removed: Sequence[str] = ()) -> dict:
+    """The ``changed``/``removed`` envelope a session mutation answers with.
+
+    ``changed`` carries the final state of the rows this operation touched --
+    each the row ``GET /api/sessions/{name}`` answers, so a client replaces
+    what it holds for that name -- and one version, the ``ETag`` of the
+    collection answer named above (:func:`shared_reads.collection_version`).
+    An operation that changed no row (a hold on a session already held) still
+    reports the version, so a client can order what it already has; a row that
+    left the collection (an archived or deleted session) is named in
+    ``removed`` instead of being sent as a row.
+
+    Only added keys: every field a response carried before this is still
+    there, with the same name and value (claunch-4kysk, 계약 §4).
+    """
+    rows: List[dict] = []
+    manager: SessionManager = request.app["manager"]
+    for name in dict.fromkeys(names):
+        try:
+            session = manager.get(name)
+        except (ManagerError, KeyError):
+            # Gone between the write and this read (a cascade's child, the
+            # record a clear just dropped): the envelope names no row for it.
+            continue
+        info = session.info()
+        await asyncio.to_thread(work_checkout.attach, info, session.sdef)
+        rows.append(info)
+    entry: Dict[str, object] = {"rows": rows}
+    try:
+        version = await shared_reads.collection_version(
+            request.app.get("shared_reads"), request.app,
+            _sessions_list.__wrapped__, SESSIONS_COLLECTION,
+            SESSIONS_COLLECTION_PATH, SESSIONS_COLLECTION_QUERY)
+    except Exception:  # noqa: BLE001 -- a write never fails on its version
+        log.exception("sessions mutation: collection version unavailable")
+        version = None
+    if version:
+        entry["version"] = version
+    return {"changed": {SESSIONS_COLLECTION: entry}, "removed": list(removed)}
+
+
 def _watch_rows(session: str) -> List[dict]:
     """The session's cflow-watch subscriptions, as the card and panel draw them.
 
@@ -16409,6 +16470,10 @@ async def h_sessions_create(request: web.Request) -> web.Response:
     has, and reports each onboarding leg beside them.
     """
     status, payload = await _create_session(request, await _json_body(request))
+    if status < 400 and payload.get("name"):
+        # The new row, plus the collection version beside it (claunch-zfxol).
+        payload = {**payload,
+                   **await _sessions_mutation(request, names=[payload["name"]])}
     return json_response(payload, status=status)
 
 
@@ -18179,7 +18244,8 @@ async def h_sessions_kill_all(request: web.Request) -> web.Response:
         else:
             killed.append(name)
     return json_response(
-        {"killed": killed, "winding_down": winding, "failed": failed}
+        {"killed": killed, "winding_down": winding, "failed": failed,
+         **await _sessions_mutation(request, names=killed + winding)}
     )
 
 
@@ -18216,7 +18282,8 @@ async def h_sessions_pause_all(request: web.Request) -> web.Response:
             failed.append({"name": name, "error": str(exc)})
         else:
             paused.append(name)
-    return json_response({"paused": paused, "failed": failed})
+    return json_response({"paused": paused, "failed": failed,
+                          **await _sessions_mutation(request, names=paused)})
 
 
 async def h_sessions_resume_all(request: web.Request) -> web.Response:
@@ -18246,7 +18313,8 @@ async def h_sessions_resume_all(request: web.Request) -> web.Response:
             failed.append({"name": name, "error": str(exc)})
         else:
             resumed.append(name)
-    return json_response({"resumed": resumed, "failed": failed})
+    return json_response({"resumed": resumed, "failed": failed,
+                          **await _sessions_mutation(request, names=resumed)})
 
 
 async def h_sessions_respawn_all(request: web.Request) -> web.Response:
@@ -18321,7 +18389,10 @@ async def h_sessions_archive_all(request: web.Request) -> web.Response:
             failed.append({"name": name, "error": str(exc)})
         else:
             archived.append(name)
-    return json_response({"archived": archived, "failed": failed})
+    # Archived records leave the collection the rail polls (state=current),
+    # so each is a removal there (claunch-zfxol).
+    return json_response({"archived": archived, "failed": failed,
+                          **await _sessions_mutation(request, removed=archived)})
 
 
 def _session(request: web.Request):
@@ -19583,7 +19654,8 @@ async def h_session_kill(request: web.Request) -> web.Response:
             body["unpaused"] = True
         if unheld:
             body["unheld"] = True
-        return json_response(body)
+        return json_response({**body,
+                              **await _sessions_mutation(request, names=[name])})
     # The pending row is read *before* the kill forgets it: _winding_down
     # drops any pending merge/handoff request on the way in, and the
     # disposition the press pinned lives on that row (claunch-fnu6g.6).
@@ -19600,7 +19672,8 @@ async def h_session_kill(request: web.Request) -> web.Response:
             out["premerge"] = applied
             log.info("kill(winding_down): premerge %s of %s -> %s",
                      applied.get("action"), name, " / ".join(applied.get("lines") or []))
-        return json_response(out)
+        return json_response({**out,
+                              **await _sessions_mutation(request, names=[name])})
     # The second press of a quick-fork's merge ends the copy with no
     # completion, so the disposition pinned at the press is applied here,
     # right before the process goes (claunch-fnu6g.6). A guard measured now
@@ -19617,8 +19690,10 @@ async def h_session_kill(request: web.Request) -> web.Response:
                 f"체크아웃을 {checkout}로 되돌림" if back.get("switched")
                 else f"체크아웃은 그대로 둠: {back.get('reason')}")
             log.info("kill: checkout of %s returned to %s: %s", name, checkout, back)
-        return json_response({**session.info(), "premerge": applied})
-    return json_response(session.info())
+        return json_response({**session.info(), "premerge": applied,
+                              **await _sessions_mutation(request, names=[name])})
+    return json_response({**session.info(),
+                          **await _sessions_mutation(request, names=[name])})
 
 
 async def _apply_kill_premerge(request: web.Request, session, body: dict,
@@ -19722,10 +19797,12 @@ async def h_session_pause(request: web.Request) -> web.Response:
     force = request.query.get("force") in ("1", "true")
     session = manager.get(name)  # ManagerError -> 400, as it always did
     if session.exited:
-        return json_response({**session.info(), "already_exited": True})
+        return json_response({**session.info(), "already_exited": True,
+                              **await _sessions_mutation(request, names=[name])})
     request.app["beads"].winddowns.pop(name, None)
     session = manager.pause(name, force=force, by=actors.from_request(request))
-    return json_response(session.info())
+    return json_response({**session.info(),
+                          **await _sessions_mutation(request, names=[name])})
 
 
 async def h_session_idle_hold(request: web.Request) -> web.Response:
@@ -19751,10 +19828,12 @@ async def h_session_idle_hold(request: web.Request) -> web.Response:
             session = manager.hold(name, pin=True, reason="manual",
                                    by=actors.from_request(request))
         return json_response({**session.info(), "already_exited": True,
-                              "pinned": manager.hold_pinned(name)})
+                              "pinned": manager.hold_pinned(name),
+                              **await _sessions_mutation(request, names=[name])})
     session = manager.hold(name, force=force, reason="manual",
                            by=actors.from_request(request), pin=pin)
-    return json_response({**session.info(), "pinned": pin})
+    return json_response({**session.info(), "pinned": pin,
+                          **await _sessions_mutation(request, names=[name])})
 
 
 async def h_sessions_hold_pinned(request: web.Request) -> web.Response:
@@ -19794,7 +19873,8 @@ async def h_sessions_hold_pinned(request: web.Request) -> web.Response:
             out["pinned"].append(name)
         else:
             out["skipped"].append(name)
-    return json_response(out)
+    return json_response({**out, **await _sessions_mutation(
+        request, names=out["held"] + out["pinned"])})
 
 
 async def h_session_wake(request: web.Request) -> web.Response:
@@ -19807,7 +19887,8 @@ async def h_session_wake(request: web.Request) -> web.Response:
     before = manager.get(name)
     held = bool(before.exited and getattr(before, "held_at", None))
     session = await manager.wake_async(name, by="api")
-    return json_response({**session.info(), "woken": held})
+    return json_response({**session.info(), "woken": held,
+                          **await _sessions_mutation(request, names=[name])})
 
 
 async def h_session_delete(request: web.Request) -> web.Response:
@@ -19881,7 +19962,10 @@ async def h_session_delete(request: web.Request) -> web.Response:
                 opened.extend(await mm.link_lineage(child, above))
         body["connected"] = opened
         body["told"] = told
-    return json_response(body)
+    # Every record this call dropped leaves the collection, so they are named
+    # as removed rather than sent as rows (claunch-zfxol).
+    return json_response({**body,
+                          **await _sessions_mutation(request, removed=doomed)})
 
 
 async def h_session_archive(request: web.Request) -> web.Response:
@@ -19912,12 +19996,16 @@ async def h_session_archive(request: web.Request) -> web.Response:
     force = request.query.get("force") in ("1", "true")
     session = manager.get(name)  # ManagerError -> 400, as it always did
     if session.exited:
-        return json_response(manager.archive(name).info())
+        return json_response({**manager.archive(name).info(),
+                              **await _sessions_mutation(request, removed=[name])})
     request.app["handoff"].forget(name)
     request.app["beads"].winddowns.pop(name, None)
     session = await manager.stop_and_archive(
         name, force=force, by=actors.from_request(request))
-    return json_response({**session.info(), "stopped": True})
+    # An archived row is out of the collection the rail polls (state=current),
+    # so this is a removal from the client's point of view, not a row update.
+    return json_response({**session.info(), "stopped": True,
+                          **await _sessions_mutation(request, removed=[name])})
 
 
 async def h_session_keep_alive(request: web.Request) -> web.Response:

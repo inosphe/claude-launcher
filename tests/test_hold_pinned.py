@@ -139,8 +139,10 @@ def test_pin_by_api_single_and_bulk(home, tmp_path):
                 "names": ["a1", "a2", "held", "queued", "killed", "nobody", "a1"]})
             assert r.status == 200, await r.text()
             body = await r.json()
-            assert body == {"held": ["a1", "a2"], "pinned": ["held", "queued"],
-                            "skipped": ["killed"], "missing": ["nobody"], "errors": []}
+            assert {key: body[key] for key in
+                    ("held", "pinned", "skipped", "missing", "errors")} == {
+                "held": ["a1", "a2"], "pinned": ["held", "queued"],
+                "skipped": ["killed"], "missing": ["nobody"], "errors": []}
             for name in ("a1", "a2"):
                 await mgr.get(name).wait_for("exited", timeout=10.0, threshold=0.5)
                 assert mgr.hold_pinned(name)
