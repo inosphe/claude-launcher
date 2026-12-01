@@ -657,3 +657,184 @@ def test_a_deferred_ending_still_applies_the_pinned_disposition(
             await client.close()
 
     asyncio.run(run())
+
+
+# ---- the second press's archive (claunch-fnu6g.6.1) --------------------- #
+
+def test_the_second_press_archives_the_checkout_when_it_asks(
+        home, repo, tmp_path, forkable, typed):
+    """The dialog's second press can choose to keep the work too. The
+    checkout as it stands is snapshotted onto ``refs/claunch/discarded/``
+    with the first press's shape: a ``HEAD`` parent, and nothing merged into
+    the origin's branch."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _mgr()
+        client = await _serve(mgr, MeshManager(mgr, root=tmp_path / "mesh"))
+        try:
+            mgr.create(SessionDef(name="a", harness="py", cwd=str(repo)))
+            await client.post("/api/sessions/a/quick-fork", headers=BEARER)
+            _git(repo, "switch", "-q", "-c", "copy")
+            _commit(repo, "work.txt", session="a-qf1")
+            main_before = _git(repo, "rev-parse", "refs/heads/main")
+            await client.post("/api/sessions/a-qf1/handoff",
+                              json={"premerge": {"action": "message"}},
+                              headers=BEARER)
+            (repo / "dirty.txt").write_text("after the press\n")   # uncommitted
+            head_now = _git(repo, "rev-parse", "HEAD")
+            resp = await client.post("/api/sessions/a-qf1/kill",
+                                     json={"premerge": {"action": "message",
+                                                        "archive": True}},
+                                     headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            snap = doc["premerge"]["archive"]
+            assert snap["ref"].startswith("refs/claunch/discarded/a-qf1/")
+            assert _git(repo, "rev-parse", snap["ref"]) == snap["commit"]
+            assert _git(repo, "rev-parse", f"{snap['commit']}^") == head_now
+            changed = [l for l in _git(repo, "show", "--name-only",
+                                       "--format=", snap["commit"]).splitlines() if l]
+            assert changed == ["dirty.txt"]
+            assert _git(repo, "rev-parse", "refs/heads/main") == main_before
+            assert any("미반영 변경 보관" in line
+                       for line in doc["premerge"]["lines"])
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_second_press_without_archive_leaves_no_ref(
+        home, repo, tmp_path, forkable, typed):
+    """``archive`` absent or false: exactly the old behaviour, no ref."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _mgr()
+        client = await _serve(mgr, MeshManager(mgr, root=tmp_path / "mesh"))
+        try:
+            mgr.create(SessionDef(name="a", harness="py", cwd=str(repo)))
+            await client.post("/api/sessions/a/quick-fork", headers=BEARER)
+            _git(repo, "switch", "-q", "-c", "copy")
+            _commit(repo, "work.txt", session="a-qf1")
+            await client.post("/api/sessions/a-qf1/handoff",
+                              json={"premerge": {"action": "message"}},
+                              headers=BEARER)
+            (repo / "dirty.txt").write_text("after the press\n")
+            resp = await client.post("/api/sessions/a-qf1/kill",
+                                     json={"premerge": {"action": "message"}},
+                                     headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["premerge"]["archive"] is None
+            assert _git(repo, "for-each-ref", "refs/claunch/discarded") == ""
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_failed_archive_does_not_stop_the_kill_disposition(
+        home, repo, tmp_path, forkable, typed, monkeypatch):
+    """Losing the archive is a line, not a stop: the disposition the press
+    chose is still applied, the same contract the first press has."""
+    _register_py_harness()
+
+    def boom(*args, **kwargs):
+        raise fmc.ArchiveError("index unavailable")
+
+    monkeypatch.setattr(fmc, "archive", boom)
+
+    async def run():
+        mgr = _mgr()
+        client = await _serve(mgr, MeshManager(mgr, root=tmp_path / "mesh"))
+        try:
+            mgr.create(SessionDef(name="a", harness="py", cwd=str(repo)))
+            await client.post("/api/sessions/a/quick-fork", headers=BEARER)
+            _git(repo, "switch", "-q", "-c", "copy")
+            _commit(repo, "work.txt", session="a-qf1")
+            await client.post("/api/sessions/a-qf1/handoff",
+                              json={"premerge": {"action": "message"}},
+                              headers=BEARER)
+            (repo / "dirty.txt").write_text("after the press\n")
+            resp = await client.post("/api/sessions/a-qf1/kill",
+                                     json={"premerge": {"action": "message",
+                                                        "archive": True}},
+                                     headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["premerge"]["action"] == "message"
+            assert any("보관 실패" in line for line in doc["premerge"]["lines"])
+            assert _git(repo, "for-each-ref", "refs/claunch/discarded") == ""
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_second_press_archive_keeps_the_first_pin(
+        home, repo, tmp_path, forkable, typed, monkeypatch):
+    """The archive is its own snapshot: the row the first press pinned and
+    the range ``apply_pending`` is given stay exactly as they were."""
+    _register_py_harness()
+    seen = []
+    real = fmc.apply_pending
+
+    def capture(cwd, session, pending, **kwargs):
+        seen.append(dict(pending))
+        return real(cwd, session, pending, **kwargs)
+
+    monkeypatch.setattr(fmc, "apply_pending", capture)
+
+    async def run():
+        mgr = _mgr()
+        client = await _serve(mgr, MeshManager(mgr, root=tmp_path / "mesh"))
+        try:
+            base0 = _git(repo, "rev-parse", "HEAD")
+            mgr.create(SessionDef(name="a", harness="py", cwd=str(repo)))
+            await client.post("/api/sessions/a/quick-fork", headers=BEARER)
+            _git(repo, "switch", "-q", "-c", "copy")
+            tip_pressed = _commit(repo, "work.txt", session="a-qf1")
+            first = await client.post(
+                "/api/sessions/a-qf1/handoff",
+                json={"premerge": {"action": "message", "archive": True}},
+                headers=BEARER)
+            assert first.status == 200, await first.text()
+            refs_then = _git(repo, "for-each-ref", "--format=%(refname)",
+                             "refs/claunch/discarded").splitlines()
+            assert len(refs_then) == 1
+            _commit(repo, "after.txt", session="a-qf1")   # after the pin
+            # the ref name carries a whole-second stamp; two presses in one
+            # second would land on the same ref and the second would replace
+            # the first. That collision is the archive's own (pre-existing),
+            # and this test is about the row and the range, so wait it out.
+            await asyncio.sleep(1.1)
+            resp = await client.post("/api/sessions/a-qf1/kill",
+                                     json={"premerge": {"action": "message",
+                                                        "archive": True}},
+                                     headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            applied = seen[-1]
+            assert applied["base"] == base0
+            assert applied["tip"] == tip_pressed
+            assert applied["branch"] == "main"
+            assert applied["action"] == "message"
+            # the first press's snapshot keeps its place in the row ...
+            assert [applied["archive"]["ref"]] == refs_then
+            # ... and the second press's is a second ref of its own
+            assert doc["premerge"]["archive"]["ref"] != refs_then[0]
+            refs_now = _git(repo, "for-each-ref", "--format=%(refname)",
+                            "refs/claunch/discarded").splitlines()
+            assert sorted(refs_now) == sorted(
+                refs_then + [doc["premerge"]["archive"]["ref"]])
+            await mgr.shutdown_all()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+

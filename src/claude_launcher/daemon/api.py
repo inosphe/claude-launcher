@@ -19320,6 +19320,27 @@ async def _apply_kill_premerge(request: web.Request, session, body: dict,
     action = str((asked or {}).get("action") or "")
     if action in fork_merge_check.DISPATCHES:
         pinned = {**pinned, "action": action}
+    cwd = str(session.sdef.cwd or "")
+    # The second press can also ask to keep what the checkout holds by now
+    # (claunch-fnu6g.6.1). It is the same snapshot the first press takes --
+    # a temporary index, ``HEAD`` as the parent, no stash -- taken before any
+    # disposition touches the tree, and it never touches the pinned range or
+    # the pending row. A failure adds a line and the disposition still runs:
+    # losing the archive must not lose the kill's own work.
+    # ``discard`` takes this same snapshot on its own (``apply_pending``),
+    # so asking here as well would write two refs for one press.
+    archived: Optional[dict] = None
+    archive_line: Optional[str] = None
+    if (isinstance(asked, dict) and asked.get("archive")
+            and action != fork_merge_check.DISCARD):
+        try:
+            archived = await asyncio.to_thread(fork_merge_check.archive, cwd, name)
+        except Exception as exc:  # ArchiveError, and any git-level failure
+            archive_line = f"미반영 변경 보관 실패: {exc}"
+            log.warning("kill: premerge archive failed for %s: %s", name, exc)
+        else:
+            archive_line = f"미반영 변경 보관: {archived.get('ref')}"
+            log.info("kill: premerge archive of %s -> %s", name, archived.get("ref"))
     manager: SessionManager = request.app["manager"]
     target = str(row.get("target") or "")
     target_status: Optional[str] = None
@@ -19331,10 +19352,13 @@ async def _apply_kill_premerge(request: web.Request, session, body: dict,
     facts = await asyncio.to_thread(fork_merge_check.guard_facts, session.sdef)
     verdict = fork_merge_check.guards(
         facts=facts, landing=landing, target_status=target_status)
-    cwd = str(session.sdef.cwd or "")
     applied = await asyncio.to_thread(
         fork_merge_check.apply_pending, cwd, name, pinned, target=target,
         block={} if verdict["allowed"] else dict(verdict["reasons"]))
+    if archive_line:
+        applied.setdefault("lines", []).insert(0, archive_line)
+    if archived:
+        applied["archive"] = archived
     later = await asyncio.to_thread(
         fork_merge_check.later_commits, cwd, str(pinned.get("tip") or ""), name)
     if later.get("count"):
