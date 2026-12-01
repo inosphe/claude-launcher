@@ -618,6 +618,40 @@ body:
     assert "collection-op-kind" in found
 
 
+def test_run_cmd_expressions_are_checked():
+    # claunch-mtm52: runtime._effect_value evaluates every cmd item, so a
+    # collection call written there must be checked like one in `when`.
+    chart = CC("a: {prompt: a, effects: [process.run], do: [{run: {cmd: "
+               "[\"'echo'\", \"count('nope')\"], into: out}}]}\n")
+    assert [f.code for f in check.errors(chart)] == ["unknown-collection"], check.check(chart)
+
+
+def test_run_select_default_is_checked():
+    chart = CC("a: {prompt: a, effects: [process.run], do: [{run: {cmd: [\"'echo'\"], "
+               "into: out, parse: json, select: {path: a.b, "
+               "default: \"fresh('ghost')\"}}}]}\n")
+    assert [f.code for f in check.errors(chart)] == ["unknown-collection"], check.check(chart)
+
+
+def test_run_expressions_and_when_see_the_same_rule():
+    # the run field and `when` go through the same expression checks
+    bad = "count('nope') > 0"
+    run = CC(f"a: {{prompt: a, effects: [process.run], do: [{{run: "
+             f"{{cmd: [\"'echo'\", \"{bad}\"], into: out}}}}]}}\n")
+    when = CC(f"a: {{prompt: a, do: [{{push: {{to: todo, item: {{id: \"'x'\"}}}}, "
+              f"when: \"{bad}\"}}]}}\n")
+    assert sorted(codes(run, "error")) == sorted(codes(when, "error")) == ["unknown-collection"]
+
+
+def test_run_cmd_literals_and_definitions_without_run_have_no_findings():
+    literals = CC("a: {prompt: a, effects: [process.run], do: [{run: {cmd: "
+                  "[\"'echo'\", \"'hi'\", \"'--base'\", \"'master'\"], into: out, parse: line, "
+                  "select: {path: a.b, default: \"'fallback'\"}}}]}\n")
+    assert check.check(literals) == []
+    no_run = CC("a: {prompt: a, do: [{push: {to: todo, item: {id: \"'x'\"}}}]}\n")
+    assert check.check(no_run) == []
+
+
 def test_prompt_col_reference_must_exist():
     chart = CC("a: {prompt: '${col.ghost}'}\n")
     assert [f.code for f in check.errors(chart)] == ["unknown-collection"]

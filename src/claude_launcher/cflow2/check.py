@@ -1047,6 +1047,18 @@ def _literal(text: Optional[str]) -> Tuple[bool, object]:
     return False, None
 
 
+def _effect_expr(value: object) -> Optional[str]:
+    """The expression text of an effect value: the compiler's ``{expr: t}``
+    wrapping, or a bare string, which ``runtime._effect_value`` reads as an
+    expression. ``{lit: v}`` and non-strings hold no expression."""
+    if isinstance(value, dict) and len(value) == 1:
+        text = value.get("expr")
+        return text if isinstance(text, str) else None
+    if isinstance(value, str):
+        return value
+    return None
+
+
 def _node_exprs(chart: ir.Chart, node: ir.Node) -> List[Tuple[str, str, bool]]:
     """``(what, expression text, inside a trigger)`` for every expression the
     node holds."""
@@ -1087,6 +1099,14 @@ def _node_exprs(chart: ir.Chart, node: ir.Node) -> List[Tuple[str, str, bool]]:
             add(f"{what} item.{f}", t)
         for f, t in (op.get("fields") or {}).items():
             add(f"{what} fields.{f}", t)
+        if op.get("op") == "run":
+            # runtime._effect_value evaluates every cmd item and the select
+            # default with the same parser as `when`/`key` (claunch-mtm52)
+            for j, item in enumerate(op.get("cmd") or []):
+                add(f"{what} cmd[{j}]", _effect_expr(item))
+            select = op.get("select")
+            if isinstance(select, dict):
+                add(f"{what} select.default", _effect_expr(select.get("default")))
     for i, trig in enumerate(node.get("triggers") or []):
         push = trig.get("push") or {}
         # 'when' is evaluated by the engine as it records the trigger: the
