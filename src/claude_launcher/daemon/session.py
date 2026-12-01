@@ -829,6 +829,14 @@ class _StateNotified:
     to report it. The manager also notes the transitions it knows by name
     (each is a no-op when this hook already ran) -- that belt covers a record
     whose hook was never attached, such as one a test built by hand.
+
+    ``object.__setattr__(record, name, value)`` skips this method and with it
+    the hook, so a write made that way is reported to nothing. What the state
+    lists then answer depends on the direction of the move: a read of the
+    partition the record left still sees it and corrects itself with one
+    rebuild, while a read of the partition it moved into never asks for it
+    and leaves the row out until the lists are rebuilt for another reason.
+    ``daemon/api.py``'s ``_STATE_CHECK_MAX`` gives both directions.
     """
 
     #: None until a registry takes the record.
