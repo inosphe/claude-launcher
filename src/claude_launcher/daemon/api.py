@@ -15365,6 +15365,12 @@ async def _sessions_list(request: web.Request) -> web.Response:
     applied. ``?state=`` is unchanged -- its
     default is already ``current`` (archived rows left out), and ``state=all``
     adds the archived rows rather than changing the projection.
+
+    ``?project=`` may be repeated (``?project=claunch&project=default``): the
+    read is the union of those projects, assembled once (claunch-k5m1o). A
+    caller that draws one screen from two projects asks once instead of twice.
+    A comma inside a value is part of the project name, never a separator --
+    a repeated argument is the only way to name several.
     """
     manager: SessionManager = request.app["manager"]
     rail_view = request.query.get("view") == "rail"
@@ -15380,11 +15386,16 @@ async def _sessions_list(request: web.Request) -> web.Response:
         "failed", "archived",
     }:
         return json_error(400, f"invalid session list state: {list_state!r}")
-    # ``?project=`` narrows the list to one project's sessions; absent means
-    # every project, which is what this route has always answered. Applied
-    # here, before the per-session assembly, for the same reason the state
-    # filter is: what the reader cannot see is not built.
-    project_filter = str(request.query.get("project") or "").strip()
+    # ``?project=`` narrows the list to the named projects and may be repeated
+    # (``?project=claunch&project=default``), so one read answers the union a
+    # screen draws from one pool (claunch-k5m1o); absent -- or only blank
+    # values -- means every project, which is what this route has always
+    # answered. A comma is not a separator: a project name may contain one.
+    # Applied here, before the per-session assembly, for the same reason the
+    # state filter is: what the reader cannot see is not built.
+    project_filters = tuple(
+        value.strip() for value in request.query.getall("project", []) if value.strip()
+    )
     # ``?kind=`` keeps the sessions that declared that kind at creation
     # (SessionDef.kind); absent means every session, kind or not.
     kind_filter = str(request.query.get("kind") or "").strip()
@@ -15458,7 +15469,9 @@ async def _sessions_list(request: web.Request) -> web.Response:
         return True
 
     def in_project(s) -> bool:
-        return projects.matches(s.sdef.project, project_filter)
+        if not project_filters:
+            return True
+        return any(projects.matches(s.sdef.project, wanted) for wanted in project_filters)
 
     every = manager.list()
     pool = []
