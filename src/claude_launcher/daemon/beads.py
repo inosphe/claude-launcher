@@ -823,11 +823,22 @@ def _edges_from_rows(rows: Sequence[dict]) -> Optional[List[dict]]:
       or windowed listing looks like. Equality is not the test: ``bd``'s
       ``dependency_count`` counts ``blocks`` alone (claunch-nw6b1), so a row
       with one ``parent-child`` edge reports 0 and a non-empty list.
+    * **a row reports a non-zero ``dependency_count`` and carries no
+      ``dependencies`` key at all** -- the same untrustworthy listing seen
+      from the other side. Skipping that row because another one carried
+      its list would drop its edges with nothing said (claunch-pnu1o.1).
     """
     seen = False
     for row in rows:
         deps = row.get("dependencies")
         if deps is None:
+            if (row.get("dependency_count") or 0) > 0:
+                log.info(
+                    "beads: the listing has no edges for %s though it counts "
+                    "%s; asking the board for them instead", row.get("id"),
+                    row.get("dependency_count"),
+                )
+                return None
             continue
         seen = True
         if len(deps) < (row.get("dependency_count") or 0):

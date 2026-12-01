@@ -1765,6 +1765,38 @@ def test_a_cut_listing_hands_the_read_back_to_the_board(repo, caplog):
     asyncio.run(run())
 
 
+def test_a_row_whose_edge_key_is_missing_hands_the_read_back(repo, caplog):
+    """A row that reports a count but carries no ``dependencies`` key is the
+    same untrustworthy listing as a cut one, and the count is what says so.
+    Another row carrying its list must not hide it: that used to keep the
+    function on the listing path, so the keyless row's edges were dropped
+    without a fallback and without a word (claunch-pnu1o.1)."""
+    br = FakeBr()
+    br.row_edges = True
+    br.add(id="epic")
+    br.add(id="kid")
+    br.add(id="other")
+    br.link("kid", "epic")
+    br.link("other", "epic")
+    br.issues["other"].pop("dependencies")     # the listing left the key off
+    board = _board(br, repo)
+
+    async def run():
+        rows = await board.issues(repo)
+        with caplog.at_level(logging.INFO, logger=beads_mod.log.name):
+            edges = await board.edges(repo, rows)
+        assert sorted((e["from"], e["to"]) for e in edges) == [
+            ("kid", "epic"), ("other", "epic")]
+        asked = [c[c.index("list") + 1] for c in br.calls if "dep" in c]
+        # The fan-out's order follows the listing's rows, which nothing here
+        # fixes -- only that both rows are asked is this change's business.
+        assert sorted(asked) == ["kid", "other"], asked
+        assert any("has no edges for other" in r.getMessage()
+                   for r in caplog.records), [r.getMessage() for r in caplog.records]
+
+    asyncio.run(run())
+
+
 def test_reading_the_edges_does_not_throw_away_the_listing_it_came_from(repo):
     """``dep list`` is a read. It shares the ``dep`` verb with ``dep add``,
     which is a write -- so a rule written on the verb alone would have the
