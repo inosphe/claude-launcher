@@ -5006,6 +5006,20 @@ spec:
   `move <노드> [--reason R]`, `move --approve | --deny [--reason R]`(드라이버의 이동 요청에
   답함), `report <작업> <결과> [--value JSON] [--reason R]`(2.11),
   `recur [--cancel] [--reason R]`(다음 회차 요청 확인·취소, 2.1 「recur」).
+- 런을 가리키는 명령은 모두 `-t/--scope`로 슬롯을, `-C/--cwd`로 그 런이 있는
+  디렉터리를 받는다(claunch-q5pmp). 해석 순서는 하나다: `-C`가 있으면 그
+  디렉터리, 없으면 현재 디렉터리에 그 슬롯의 런이 있으면 거기, 없고 `-t`를
+  주었으면 데몬의 슬롯 색인(`GET /api/cflow2/slots?scope=`)이 아는 디렉터리다 —
+  후보가 하나면 거기, 둘 이상이면 고르지 않고 후보를 전부 나열하며 거절, 없으면
+  `no cflow2 run here for scope '<이름>'`로 거절한다. `-t`가 없으면 지금
+  디렉터리만 본다(다른 런을 집어 오지 않는다). 데몬이 답하지 않으면 지금
+  디렉터리만 본다. 명령은 슬롯 디렉터리를 만들지 않는다 — 런이 없는 경로에서
+  잠금을 잡으려 하면 `no cflow2 run in <cwd> for scope <scope>`로 끝나고
+  `.cflow2/runs/<scope>/`도 `.lock`도 생기지 않는다(예전에는 이것이 남아 다음
+  명령이 `run snapshot .../chart.json is missing`으로 읽었다). 슬롯을 만드는
+  자리는 `start`(과 그 형제인 2.9 side 런 시작, 2.12 호출·중첩 런 열기)뿐이다.
+  `-C`와 해석한 디렉터리도 `_refuse_own_session`·`_parent_hand` 판정을 그대로
+  지나고, 명령의 응답(`status` 등)은 어느 런에 답했는지 `cwd`와 `scope`로 싣는다.
 - ask 응답 API: `POST /api/cflow2/approve`(본문 `{cwd, scope, node?, decision?, reason?}`,
   처리 함수 `daemon/cflow2_approve.approve`, 이벤트 루프 밖에서 호출).
 - API: `GET /api/cflow/workflows`가 v1·v2 항목을 함께 싣고 `version`(1 또는 2)과
@@ -5022,7 +5036,11 @@ spec:
     `POST /api/cflow2/extend`(`loop_limit` 응답: `by`·`reset`·`stop`, 본문에
     `visits: true`면 `visit_limit` 응답이며 `reset`은 400), `POST /api/cflow2/input`
     (사람의 시작 입력 변경, `set_by: [user]`, 2.6), `POST /api/cflow2/nudge | abort | archive | report | move`
-    (사람의 조작, 2.11). 런 상세의 `input_decls`는 시작 입력 선언 목록이다(런 화면의
+    (사람의 조작, 2.11). `GET /api/cflow2/slots?scope=`는 이 데몬이 아는 그 슬롯의
+    디렉터리 목록(`cwd`·`scope`·`run`·`workflow`·`status`·`updated`)이다
+    (claunch-q5pmp): 데몬이 스캔하는 디렉터리(살아 있는 세션의 cwd와 `POST
+    /api/cflow2/slot`으로 알린 것, 위 「세션 cwd 밖의 슬롯」)만 보고, 이름이 맞는 슬롯만
+    남긴 뒤 그 행의 상태만 읽는다. `/api/cflow2/rail`을 그대로 읽지 않는다. 런 상세의 `input_decls`는 시작 입력 선언 목록이다(런 화면의
     입력 편집기가 읽는다). v2 런만 있는 슬롯에서 `GET /api/cflow/run`은 `v2: true`를
     싣는다. 런 상세의 `chart.nodes[*].force_target`은 강제 이동 대상 표시다.
   - 런 상세의 `calls`(`daemon/cflow2_web.calls`)는 동적 호출 목록이다(2.12):

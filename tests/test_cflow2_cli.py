@@ -324,3 +324,114 @@ def test_cli_approve_grants_a_report_request(project, capsys):
     assert "reported chk as ok" in out
     st = runtime.status(cwd=str(project), scope="other", tick=False)
     assert [t["label"] for t in st["tasks"]] == ["next"]
+
+
+# -- a command run from another directory (claunch-q5pmp) ---------------------
+
+def _slot_index(monkeypatch, rows):
+    """The daemon's slot index, as the CLI reads it (``_daemon_slots``)."""
+    monkeypatch.setattr(cli_cflow2, "_daemon_slots", lambda scope: rows)
+
+
+def test_a_named_scope_is_answered_by_the_directory_that_holds_it(project, tmp_path,
+                                                                capsys, monkeypatch):
+    """claunch-q5pmp: `-t` was answered only by the current directory, so a
+    command run from another checkout failed with "run snapshot ... chart.json
+    is missing" (after leaving an empty slot behind). The daemon's index says
+    where the run lives, and the answer names that directory."""
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    assert run("start", "demo-cli", "--scope", "s7", "-C", str(other), "--json") == 0
+    capsys.readouterr()
+    _slot_index(monkeypatch, [{"cwd": str(other), "scope": "s7"}])
+    assert run("status", "--scope", "s7", "--json") == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["status"] == "running"
+    assert st["cwd"] == str(other.resolve())
+    # and the command created nothing where it was run
+    assert not (project / ".cflow2").exists()
+
+
+def test_a_run_less_directory_says_so_and_leaves_nothing_behind(project, tmp_path,
+                                                                capsys, monkeypatch):
+    """A scope no daemon knows is refused with its name, and no slot directory
+    or .lock is left behind for the next command to read as a damaged run."""
+    _slot_index(monkeypatch, [])
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    monkeypatch.chdir(hidden)
+    assert run("status", "--scope", "s9", "--json") == 1
+    err = capsys.readouterr().err
+    assert "no cflow2 run here for scope 's9'" in err
+    assert not (hidden / ".cflow2").exists()
+
+
+def test_two_directories_of_one_scope_are_refused_not_chosen(project, tmp_path,
+                                                             capsys, monkeypatch):
+    """Two slots of one name are two runs (a session slot and a 'default' slot
+    can share a directory, claunch-hzf1). The command lists them and picks
+    neither -- answering one would be answering the wrong run."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    _slot_index(monkeypatch, [{"cwd": str(a)}, {"cwd": str(b)}])
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    monkeypatch.chdir(hidden)
+    assert run("status", "--scope", "s9", "--json") == 1
+    err = capsys.readouterr().err
+    assert str(a) in err and str(b) in err
+    assert "does not choose" in err
+    assert not (hidden / ".cflow2").exists()
+
+
+def test_the_driver_still_may_not_answer_its_own_gate_from_another_directory(
+        project, tmp_path, capsys, monkeypatch):
+    """The permission rule follows the run, not the shell's directory: the
+    session that drives a run cannot answer that run's person gate from a
+    third directory either (claunch-q5pmp)."""
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    monkeypatch.setenv("CLAUNCH_SESSION", "s5")
+    assert run("start", "demo-cli", "--scope", "s5", "-C", str(other)) == 0
+    capsys.readouterr()
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    monkeypatch.chdir(hidden)
+    _slot_index(monkeypatch, [{"cwd": str(other)}])
+    assert run("approve", "scan", "--scope", "s5") == 1
+    assert "person's answer" in capsys.readouterr().err
+
+
+def test_the_parent_hand_reads_the_directory_it_is_given(project, tmp_path, monkeypatch):
+    """`_parent_hand` answers for the resolved run: with the run in another
+    directory, the driver's parent is still its parent, and a directory that
+    holds no run knows nobody."""
+    from claude_launcher.cflow2 import frontend, runtime
+
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    chart = frontend.compile_text(DEF)
+    runtime.start(chart, cwd=str(other), scope="k1", driver_parent="boss")
+    monkeypatch.setenv("CLAUNCH_SESSION", "boss")
+    assert cli_cflow2._parent_hand(str(other), "k1") == (runtime.CALLER_PARENT, "boss")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert cli_cflow2._parent_hand(str(empty), "k1") == (runtime.CALLER_USER, None)
+
+
+def test_the_cli_asks_the_slot_index_route(monkeypatch):
+    """The URL the daemon must serve (claunch-q5pmp): route path and the
+    query name are one contract, spelled in one place each."""
+    from claude_launcher import daemon_client
+
+    seen = {}
+
+    class _Client:
+        def get(self, path):
+            seen["path"] = path
+            return {"slots": [{"cwd": "/x"}]}
+
+    monkeypatch.setattr(daemon_client, "connect", lambda: _Client())
+    assert cli_cflow2._daemon_slots("s1@main") == [{"cwd": "/x"}]
+    assert seen["path"] == "/api/cflow2/slots?scope=s1%40main"

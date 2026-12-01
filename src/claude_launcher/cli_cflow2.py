@@ -272,7 +272,7 @@ def _cmd_caps(args: argparse.Namespace) -> int:
 # -- runs ---------------------------------------------------------------------
 
 
-def _parent_hand(scope: Optional[str]) -> tuple:
+def _parent_hand(cwd: Optional[str], scope: Optional[str]) -> tuple:
     """``(caller, by)`` for a person's command run from a session's shell.
 
     A shell outside any session is the person. A shell inside the run's own
@@ -286,7 +286,7 @@ def _parent_hand(scope: Optional[str]) -> tuple:
     session = os.environ.get(store.SESSION_ENV, "").strip()
     if not session:
         return runtime.CALLER_USER, None
-    st = store.RunStore(os.getcwd(), scope)
+    st = store.RunStore(cwd, scope)
     try:
         state = st.load_state()
     except (store.StoreError, OSError):
@@ -296,7 +296,7 @@ def _parent_hand(scope: Optional[str]) -> tuple:
     return runtime.CALLER_USER, None
 
 
-def _refuse_own_session(scope: Optional[str], what: str) -> None:
+def _refuse_own_session(cwd: Optional[str], scope: Optional[str], what: str) -> None:
     """A person's command run from the shell of the session that drives the
     run is the agent answering its own gate: refused."""
     from .cflow2 import runtime, store
@@ -304,7 +304,7 @@ def _refuse_own_session(scope: Optional[str], what: str) -> None:
     session = os.environ.get(store.SESSION_ENV, "").strip()
     if not session:
         return
-    st = store.RunStore(os.getcwd(), scope)
+    st = store.RunStore(cwd, scope)
     if not st.exists():
         return
     try:
@@ -316,6 +316,82 @@ def _refuse_own_session(scope: Optional[str], what: str) -> None:
             f"'claunch cflow2 {what}' is a person's answer, and this shell belongs to "
             f"session {session}, which drives this run. Run it from a terminal outside the "
             f"session, or use the web UI")
+
+
+def _daemon_slots(scope: str) -> Optional[list]:
+    """``GET /api/cflow2/slots``'s rows for ``scope``, or None when no daemon
+    answered (the caller then answers this directory, as it always did)."""
+    from urllib.parse import quote
+
+    from . import daemon_client
+
+    try:
+        client = daemon_client.connect()
+        if client is None:
+            return None
+        answer = client.get(f"/api/cflow2/slots?scope={quote(scope)}")
+    except Exception:  # noqa: BLE001 -- no index is not an error: answer here
+        return None
+    rows = answer.get("slots") if isinstance(answer, dict) else None
+    if not isinstance(rows, list):
+        return None
+    return [row for row in rows if isinstance(row, dict) and row.get("cwd")]
+
+
+def _run_dir(args: argparse.Namespace) -> str:
+    """The directory the run this command names lives in (claunch-q5pmp).
+
+    ``-C/--cwd`` is the caller saying where; it wins and is not second-guessed.
+    Otherwise the current directory answers when it holds this scope's run.
+    Otherwise -- only when the caller named the scope with ``-t`` -- the
+    daemon's slot index decides, because the run may live in another checkout
+    and a command that answers only its own directory (leaving an empty slot
+    behind) cannot operate that run at all:
+
+    * one directory: that one. The answer is the run the caller named;
+    * several: refused and every directory listed. Two slots of one name are
+      two runs (a session slot and a ``default`` slot can share a directory,
+      claunch-hzf1), and choosing one would answer the wrong run;
+    * none: refused with "no cflow2 run here for scope ...". Nothing is
+      created on the way -- ``RunStore.lock`` no longer brings a slot into
+      being.
+
+    With no ``-t`` the current directory is the answer, and the command
+    reports no run there: resolution never reaches for a run the caller did
+    not name. With no daemon answering, that old answer stays as well."""
+    cached = getattr(args, "_run_dir", None)
+    if cached:
+        return cached
+    from .cflow2 import runtime, store
+
+    here = os.path.abspath(os.getcwd())
+    fixed = getattr(args, "cwd", None)
+    if fixed:
+        resolved = os.path.abspath(os.path.expanduser(str(fixed)))
+    else:
+        raw = getattr(args, "scope", None)
+        scope = store.normalize_scope(raw)
+        if raw is None or store.RunStore(here, scope).exists():
+            resolved = here
+        else:
+            rows = _daemon_slots(scope)
+            if rows is None:
+                resolved = here
+            elif not rows:
+                raise runtime.FlowError(
+                    f"no cflow2 run here for scope {raw!r}: no daemon knows this scope "
+                    f"in another directory either. Name the directory the run is in "
+                    f"with -C/--cwd.")
+            elif len(rows) > 1:
+                listing = "\n".join("  " + str(row["cwd"]) for row in rows)
+                raise runtime.FlowError(
+                    f"refused: {len(rows)} directories hold a run for scope {raw!r}; "
+                    f"this command does not choose between runs. Name one with "
+                    f"-C/--cwd:\n{listing}")
+            else:
+                resolved = os.path.abspath(str(rows[0]["cwd"]))
+    args._run_dir = resolved
+    return resolved
 
 
 def _print_status(payload: Dict[str, Any], as_json: bool) -> None:
@@ -423,8 +499,11 @@ def _parse_inputs(items: List[str], path: Optional[str]) -> Optional[Dict[str, A
 def _cmd_start(args: argparse.Namespace) -> int:
     from .cflow2 import runtime, store
 
+    # A start writes the run, so "here" is where it goes: never the slot
+    # index's answer for a scope that lives elsewhere (claunch-q5pmp).
+    start_dir = os.path.abspath(args.cwd or os.getcwd())
     if args.force:
-        _refuse_own_session(args.scope, "start --force")
+        _refuse_own_session(start_dir, args.scope, "start --force")
     # A slot whose '@' names another daemon is not scanned by this one: the
     # run would start, report success and never move (claunch-18tlr). Refused
     # before anything is written unless the slot really is another daemon's.
@@ -441,8 +520,8 @@ def _cmd_start(args: argparse.Namespace) -> int:
 
     chart = _load(args.workflow)
     mesh = getattr(args, "mesh", None) or asks.home_mesh(
-        runtime.default_driver(args.scope), cwd=os.getcwd())
-    payload = runtime.start(chart, cwd=os.getcwd(), scope=args.scope,
+        runtime.default_driver(args.scope), cwd=start_dir)
+    payload = runtime.start(chart, cwd=start_dir, scope=args.scope,
                             params=_parse_params(args.param),
                             inputs=_parse_inputs(args.input, args.inputs_file),
                             caps=runtime.resolve_caps(args.profile), force=args.force,
@@ -451,7 +530,7 @@ def _cmd_start(args: argparse.Namespace) -> int:
     # its clock scans the directory and its gates reach the dashboard
     # (claunch-gwxi6). What the daemon answers decides whether this start is
     # as good as it looks (claunch-miiov).
-    announced = runtime.announce_slot(os.getcwd(), args.scope)
+    announced = runtime.announce_slot(start_dir, args.scope)
     _print_status(payload, args.json)
     if foreign is not None:
         # Asked for: the slot is another daemon's on purpose, so a refused
@@ -474,14 +553,14 @@ def _cmd_start(args: argparse.Namespace) -> int:
 def _cmd_status(args: argparse.Namespace) -> int:
     from .cflow2 import runtime
 
-    _print_status(runtime.status(cwd=os.getcwd(), scope=args.scope), args.json)
+    _print_status(runtime.status(cwd=_run_dir(args), scope=args.scope), args.json)
     return 0
 
 
 def _cmd_journal(args: argparse.Namespace) -> int:
     from .cflow2 import runtime
 
-    for ev in runtime.journal(cwd=os.getcwd(), scope=args.scope, limit=args.n):
+    for ev in runtime.journal(cwd=_run_dir(args), scope=args.scope, limit=args.n):
         rest = {k: v for k, v in ev.items() if k not in ("ts", "event")}
         print(f"{ev.get('ts')} {ev.get('event'):<18} {json.dumps(rest, ensure_ascii=False)}")
     return 0
@@ -518,10 +597,10 @@ def _input_catalog(profile: Optional[str], from_env: bool = True) -> Any:
     return input_options.Catalog(session_profile=profile)
 
 
-def _nudge_driver(scope: Optional[str], message: str) -> None:
+def _nudge_driver(cwd: Optional[str], scope: Optional[str], message: str) -> None:
     from .cflow2 import asks
 
-    nudged = asks.nudge_driver(message, cwd=os.getcwd(), scope=scope)
+    nudged = asks.nudge_driver(message, cwd=cwd, scope=scope)
     if nudged:
         print(f"nudge accepted for session(s): {', '.join(nudged)}")
 
@@ -529,9 +608,10 @@ def _nudge_driver(scope: Optional[str], message: str) -> None:
 def _cmd_abort(args: argparse.Namespace) -> int:
     from .cflow2 import runtime
 
-    _refuse_own_session(args.scope, "abort")
-    _print_status(runtime.abort(args.reason, cwd=os.getcwd(), scope=args.scope), False)
-    _nudge_driver(args.scope, NUDGE_ABORTED)
+    cwd = _run_dir(args)
+    _refuse_own_session(cwd, args.scope, "abort")
+    _print_status(runtime.abort(args.reason, cwd=cwd, scope=args.scope), False)
+    _nudge_driver(cwd, args.scope, NUDGE_ABORTED)
     return 0
 
 
@@ -541,7 +621,7 @@ def _cmd_recover(args: argparse.Namespace) -> int:
     if args.apply and os.environ.get(store.SESSION_ENV):
         raise store.StoreError("recovery --apply is an operator action; run it outside an agent "
                                "session after inspecting the checkpoint and external effects")
-    result = store.RunStore(os.getcwd(), args.scope).recovery(
+    result = store.RunStore(_run_dir(args), args.scope).recovery(
         apply=args.apply, expected=args.revision)
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
@@ -575,7 +655,7 @@ def _cmd_slots(args: argparse.Namespace) -> int:
 def _cmd_archive(args: argparse.Namespace) -> int:
     from .cflow2 import runtime
 
-    out = runtime.archive(cwd=os.getcwd(), scope=args.scope)
+    out = runtime.archive(cwd=_run_dir(args), scope=args.scope)
     print(f"archived {out['workflow']} [{out['run']}] -> {out['archived']}")
     return 0
 
@@ -583,7 +663,8 @@ def _cmd_archive(args: argparse.Namespace) -> int:
 def _cmd_move(args: argparse.Namespace) -> int:
     from .cflow2 import runtime
 
-    _refuse_own_session(args.scope, "move")
+    cwd = _run_dir(args)
+    _refuse_own_session(cwd, args.scope, "move")
     if args.approve or args.deny:
         # The answer to the driver's move request (flow_request_move).
         if args.approve and args.deny:
@@ -592,9 +673,9 @@ def _cmd_move(args: argparse.Namespace) -> int:
             raise runtime.FlowError("--approve/--deny answer the pending request; it names "
                                     "its node already (give a node without them to move "
                                     "somewhere else, which supersedes the request)")
-        caller, by = _parent_hand(args.scope)
+        caller, by = _parent_hand(cwd, args.scope)
         payload = runtime.resolve_move("approve" if args.approve else "deny",
-                                       reason=args.reason, cwd=os.getcwd(),
+                                       reason=args.reason, cwd=cwd,
                                        scope=args.scope, caller=caller,
                                        **({"by": by} if by else {}))
         req = payload.get("move_request") or {}
@@ -605,42 +686,44 @@ def _cmd_move(args: argparse.Namespace) -> int:
             print(f"refused {what} {req.get('label') or req.get('node')} "
                   f"({req.get('id')}); the driver reads the refusal on its next flow_status")
             _print_status(payload, False)
-            _nudge_driver(args.scope, answered)
+            _nudge_driver(cwd, args.scope, answered)
             return 0
         if req.get("kind") == runtime.MOVE_KIND_REPORT:
             print(f"reported {req.get('label') or req.get('node')} as {req.get('outcome')} "
                   f"({req.get('id')})")
-            _print_status(_after_verify(payload, args.scope), False)
-            _nudge_driver(args.scope, answered)
+            _print_status(_after_verify(payload, cwd, args.scope), False)
+            _nudge_driver(cwd, args.scope, answered)
             return 0
     elif not args.node:
         raise runtime.FlowError("name the node to move to, or answer the driver's request "
                                 "with --approve / --deny")
     else:
-        payload = runtime.force_move(args.node, args.reason, cwd=os.getcwd(),
+        payload = runtime.force_move(args.node, args.reason, cwd=cwd,
                                      scope=args.scope)
     moved = payload.get("forced") or {}
     print(f"moved to {moved.get('label') or moved.get('node')} (from {moved.get('at')}; "
           f"cancelled: {', '.join(moved.get('left') or []) or 'nothing open'})")
     _print_status(payload, False)
-    _nudge_driver(args.scope, NUDGE_MOVED)
+    _nudge_driver(cwd, args.scope, NUDGE_MOVED)
     return 0
 
 
 def _cmd_report(args: argparse.Namespace) -> int:
     from .cflow2 import runtime
 
-    _refuse_own_session(args.scope, "report")
+    cwd = _run_dir(args)
+    _refuse_own_session(cwd, args.scope, "report")
     value = json.loads(args.value) if args.value else None
     text = "forced by a person" + (f": {args.reason}" if args.reason else "")
-    payload = runtime.report(args.node, args.outcome, value, text, cwd=os.getcwd(),
+    payload = runtime.report(args.node, args.outcome, value, text, cwd=cwd,
                              scope=args.scope, by=runtime.CALLER_USER)
-    _print_status(_after_verify(payload, args.scope), False)
-    _nudge_driver(args.scope, NUDGE_REPORTED)
+    _print_status(_after_verify(payload, cwd, args.scope), False)
+    _nudge_driver(cwd, args.scope, NUDGE_REPORTED)
     return 0
 
 
-def _after_verify(payload: Dict[str, Any], scope: Optional[str]) -> Dict[str, Any]:
+def _after_verify(payload: Dict[str, Any], cwd: Optional[str],
+                  scope: Optional[str]) -> Dict[str, Any]:
     """A report this command filed may have started the task's verify, which
     runs in a thread of THIS process: wait for it before exiting, or it dies
     with the process and the task sits in 'verifying' until the lost-verify
@@ -653,20 +736,21 @@ def _after_verify(payload: Dict[str, Any], scope: Optional[str]) -> Dict[str, An
     print(f"verifying {job.get('task')} (up to {float(job.get('timeout') or 0):g}s) ...",
           flush=True)
     runtime.verify_join()
-    return runtime.status(cwd=os.getcwd(), scope=scope, tick=False)
+    return runtime.status(cwd=cwd, scope=scope, tick=False)
 
 
 def _cmd_recur(args: argparse.Namespace) -> int:
     from .cflow2 import runtime
 
+    cwd = _run_dir(args)
     if not args.cancel:
-        payload = runtime.status(cwd=os.getcwd(), scope=args.scope, tick=False)
+        payload = runtime.status(cwd=cwd, scope=args.scope, tick=False)
         nxt = payload.get("next_round")
         print(f"next round: {json.dumps(nxt, ensure_ascii=False)}" if nxt
               else "no next round is requested here")
         return 0
-    _refuse_own_session(args.scope, "recur --cancel")
-    _print_status(runtime.cancel_next_round(args.reason, cwd=os.getcwd(), scope=args.scope),
+    _refuse_own_session(cwd, args.scope, "recur --cancel")
+    _print_status(runtime.cancel_next_round(args.reason, cwd=cwd, scope=args.scope),
                   False)
     return 0
 
@@ -674,39 +758,42 @@ def _cmd_recur(args: argparse.Namespace) -> int:
 def _cmd_select(args: argparse.Namespace) -> int:
     from .cflow2 import runtime
 
-    _refuse_own_session(args.scope, "select")
-    caller, by = _parent_hand(args.scope)
+    cwd = _run_dir(args)
+    _refuse_own_session(cwd, args.scope, "select")
+    caller, by = _parent_hand(cwd, args.scope)
     payload = runtime.select(args.node, args.option, args.reason, caller=caller, by=by,
-                             cwd=os.getcwd(), scope=args.scope)
+                             cwd=cwd, scope=args.scope)
     _print_status(payload, False)
     note = runtime.person_pick_words(payload, args.option)["note"]
-    _nudge_driver(args.scope, NUDGE_SELECTED.format(option=args.option, note=note))
+    _nudge_driver(cwd, args.scope, NUDGE_SELECTED.format(option=args.option, note=note))
     return 0
 
 
 def _cmd_extend(args: argparse.Namespace) -> int:
     from .cflow2 import runtime
 
-    _refuse_own_session(args.scope, "extend")
+    cwd = _run_dir(args)
+    _refuse_own_session(cwd, args.scope, "extend")
     if args.visits:
         if args.reset:
             raise SystemExit("error: --reset answers a loop limit, not --visits")
-        payload = runtime.extend_visits(args.node, args.by, stop=args.stop, cwd=os.getcwd(),
+        payload = runtime.extend_visits(args.node, args.by, stop=args.stop, cwd=cwd,
                                         scope=args.scope)
     else:
         payload = runtime.extend_loop(args.node, args.by, stop=args.stop, reset=args.reset,
-                                      cwd=os.getcwd(), scope=args.scope)
+                                      cwd=cwd, scope=args.scope)
     _print_status(payload, False)
-    _nudge_driver(args.scope, NUDGE_EXTENDED)
+    _nudge_driver(cwd, args.scope, NUDGE_EXTENDED)
     return 0
 
 
 def _cmd_approve(args: argparse.Namespace) -> int:
     from .cflow2 import asks
 
-    _refuse_own_session(args.scope, "approve")
+    cwd = _run_dir(args)
+    _refuse_own_session(cwd, args.scope, "approve")
     payload = asks.human_approve(args.node, decision=args.option, decline=args.decline,
-                                 reason=args.reason, cwd=os.getcwd(), scope=args.scope)
+                                 reason=args.reason, cwd=cwd, scope=args.scope)
     ans = payload.get("answered") or {}
     if ans.get("acceptance"):
         print("accepted the run's finish over its failed acceptance checks")
@@ -745,7 +832,7 @@ def _cmd_responders(args: argparse.Namespace) -> int:
     from .cflow2 import asks
 
     try:
-        payload = asks.who_answers(args.node, role=args.role or "", cwd=os.getcwd(),
+        payload = asks.who_answers(args.node, role=args.role or "", cwd=_run_dir(args),
                                    scope=args.scope, mesh=getattr(args, "mesh", "") or "")
     except _errors() as exc:
         print(f"responders: {exc}", file=sys.stderr)
@@ -777,16 +864,17 @@ def _cmd_mesh(args: argparse.Namespace) -> int:
     (no session) may too."""
     from .cflow2 import runtime, store
 
+    cwd = _run_dir(args)
     if args.name is None and not args.clear:
-        payload = runtime.status(cwd=os.getcwd(), scope=args.scope, tick=False)
+        payload = runtime.status(cwd=cwd, scope=args.scope, tick=False)
         print(payload.get("mesh") or "(none named -- the roster decides at each ask)")
         return 0
     session = os.environ.get(store.SESSION_ENV, "").strip()
     if session:
-        runtime.authorize(cwd=os.getcwd(), scope=args.scope, session=session)
+        runtime.authorize(cwd=cwd, scope=args.scope, session=session)
     payload = runtime.set_mesh("" if args.clear else args.name, session=session,
                                caller=runtime.CALLER_AGENT if session else runtime.CALLER_USER,
-                               cwd=os.getcwd(), scope=args.scope)
+                               cwd=cwd, scope=args.scope)
     print(f"mesh = {payload.get('mesh') or '(none)'}")
     return 0
 
@@ -794,8 +882,9 @@ def _cmd_mesh(args: argparse.Namespace) -> int:
 def _cmd_resume(args: argparse.Namespace) -> int:
     from .cflow2 import runtime
 
-    _refuse_own_session(args.scope, "resume")
-    payload = runtime.release_halt(args.monitor, cwd=os.getcwd(), scope=args.scope)
+    cwd = _run_dir(args)
+    _refuse_own_session(cwd, args.scope, "resume")
+    payload = runtime.release_halt(args.monitor, cwd=cwd, scope=args.scope)
     _print_status(payload, False)
     return 0
 
@@ -851,11 +940,12 @@ def _cmd_collection(args: argparse.Namespace) -> int:
     from .cflow2 import runtime, store
 
     op = args.collection_command
+    cwd = _run_dir(args)
     if op == "ls":
-        _print_collections(runtime.collection_view(os.getcwd(), args.scope), args.name,
+        _print_collections(runtime.collection_view(cwd, args.scope), args.name,
                            args.json)
         return 0
-    _refuse_own_session(args.scope, f"collection {op}")
+    _refuse_own_session(cwd, args.scope, f"collection {op}")
     kw: Dict[str, Any] = {}
     if op == "push":
         try:
@@ -871,13 +961,13 @@ def _cmd_collection(args: argparse.Namespace) -> int:
             kw["fields"] = _parse_fields(args.field)
             if not kw["fields"]:
                 raise SystemExit("error: set needs at least one FIELD=VALUE")
-    payload = runtime.collection_op(op, args.name, cwd=os.getcwd(), scope=args.scope,
+    payload = runtime.collection_op(op, args.name, cwd=cwd, scope=args.scope,
                                     principal=runtime.PR_PERSON,
                                     session=os.environ.get(store.SESSION_ENV, "").strip(), **kw)
     ev = payload.get("applied") or {}
     print(f"{op} {args.name}" + (f" {ev.get('key')}" if ev.get("key") is not None else "")
           + f" (seq {ev.get('seq')})" * (op == "push"))
-    _print_collections(runtime.collection_view(os.getcwd(), args.scope), args.name, False)
+    _print_collections(runtime.collection_view(cwd, args.scope), args.name, False)
     return 0
 
 
@@ -895,23 +985,24 @@ def _cmd_input(args: argparse.Namespace) -> int:
             value = json.loads(args.value)
         except ValueError as exc:
             raise SystemExit(f"error: VALUE is not JSON: {exc}")
+    cwd = _run_dir(args)
     if args.user:
-        _refuse_own_session(args.scope, "input --user")
+        _refuse_own_session(cwd, args.scope, "input --user")
         # a person's shell is not the driver: its profile is not the run's
         payload = runtime.set_input(args.name, value, caller=runtime.CALLER_USER,
-                                    cwd=os.getcwd(), scope=args.scope,
+                                    cwd=cwd, scope=args.scope,
                                     catalog=_input_catalog(None, from_env=False))
     else:
         session = os.environ.get(store.SESSION_ENV, "").strip()
-        runtime.authorize(cwd=os.getcwd(), scope=args.scope, session=session)
-        payload = runtime.set_input(args.name, value, session=session, cwd=os.getcwd(),
+        runtime.authorize(cwd=cwd, scope=args.scope, session=session)
+        payload = runtime.set_input(args.name, value, session=session, cwd=cwd,
                                     scope=args.scope, catalog=_input_catalog(None))
     got = json.dumps((payload.get("inputs") or {}).get(args.name), ensure_ascii=False)
     print(f"input {args.name} = {got}")
     if args.user:
         from .cflow2 import inputs as inputs_mod
 
-        _nudge_driver(args.scope, NUDGE_INPUT_SET.format(name=args.name, value=got)
+        _nudge_driver(cwd, args.scope, NUDGE_INPUT_SET.format(name=args.name, value=got)
                       + inputs_mod.format_impact(payload.get("input_impact")))
     return 0
 
@@ -1039,6 +1130,13 @@ def register(sub) -> None:
 
     def scoped(q):
         q.add_argument("--scope", "-t", help="run slot (default: $CLAUNCH_SESSION or 'default')")
+        # Where the run lives, for a command run from another checkout
+        # (claunch-q5pmp). Without it the current directory answers when it
+        # holds the run, else the daemon's slot index does -- and only when
+        # the scope was named with -t.
+        q.add_argument("--cwd", "-C", default=None,
+                       help="the directory the run lives in (default: here, else "
+                            "the directory the daemon knows the slot by)")
         return q
 
     q = csub.add_parser("ls", help="list v2 definitions (project, global, package)")

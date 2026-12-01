@@ -2692,7 +2692,9 @@ def _open_nested(r: Run, iid: str, rec: Dict[str, Any]) -> None:
     data = json.loads(json.dumps(r.state.get("data") or {}, default=str))
     st = RunStore(str(r.store.cwd), scope)
     driver = driver_of(r.state) if rec["executor"] == ir.EXEC_SUBAGENT else ""
-    with st.lock():
+    # a nested run is created here: this lock is one of the two that may
+    # bring a slot into being (claunch-q5pmp)
+    with st.lock(create=True):
         if st.exists():
             _abort_nested({"cwd": str(st.cwd), "scope": scope}, locked=True)
             st.archive()
@@ -3418,7 +3420,10 @@ def _start_txn(chart: ir.Chart, *, cwd: Optional[str] = None, scope: Optional[st
     except access_gate.AccessRefused as exc:
         raise FlowError(str(exc)) from None
     previous: Optional[Dict[str, Any]] = None
-    with st.lock():
+    # The one caller that may bring the slot directory into being
+    # (claunch-q5pmp: every other lock answers a run-less path with
+    # "no cflow2 run ..." instead of leaving a directory behind).
+    with st.lock(create=True):
         if st.exists():
             try:
                 old = st.load_state()
@@ -5508,7 +5513,8 @@ def _open_call(r: Run, iid: str, tnode: ir.Node, procedure: str, chart: ir.Chart
             **_link_holders(r, iid, waits=not (rec.get("handle") and forked))}
     st = RunStore(str(r.store.cwd), sub)
     data = json.loads(json.dumps(r.state.get("data") or {}, default=str))
-    with st.lock():
+    # the called run is created here (claunch-q5pmp; see _open_nested)
+    with st.lock(create=True):
         if st.exists():
             _abort_nested({"cwd": str(st.cwd), "scope": sub}, locked=True)
             st.archive()
@@ -9182,6 +9188,11 @@ def describe(r: Run) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "run": s.get("run_id"), "workflow": s.get("workflow"), "status": s.get("status"),
         "scope": s.get("scope"), "started": s.get("started"),
+        # Which run this answer is about, directory included: a command can
+        # now be pointed at a run in another checkout (`cflow2 -t ... -C ...`,
+        # resolved through the daemon's slot index -- claunch-q5pmp), and an
+        # answer that names only the scope would not say which one it read.
+        "cwd": str(r.store.cwd),
         "driver": driver_of(s) or None,
     }
     if s.get("mesh"):

@@ -671,9 +671,21 @@ class RunStore:
 
     # -- locking ---------------------------------------------------------
     @contextlib.contextmanager
-    def lock(self, timeout: float = LOCK_TIMEOUT) -> Iterator[None]:
-        """Hold the slot exclusively for one mutation."""
-        self.dir.mkdir(parents=True, exist_ok=True)
+    def lock(self, timeout: float = LOCK_TIMEOUT, *, create: bool = False) -> Iterator[None]:
+        """Hold the slot exclusively for one mutation.
+
+        A lock does not bring a slot into being (claunch-q5pmp): a command run
+        in a directory that holds no slot for this scope used to leave
+        ``.cflow2/runs/<scope>/`` and its ``.lock`` behind, so the next command
+        there read the empty directory as a damaged run ("run snapshot
+        .../chart.json is missing") and a run-less path grew one slot per
+        mistyped scope. Only :func:`_start_txn`, the one path that creates a
+        run, asks for it with ``create=True``.
+        """
+        if create:
+            self.dir.mkdir(parents=True, exist_ok=True)
+        elif not self.dir.is_dir():
+            raise StoreError(f"no cflow2 run in {self.cwd} for scope {self.scope!r}")
         path = self.dir / LOCK_FILE
         try:
             import fcntl  # type: ignore
