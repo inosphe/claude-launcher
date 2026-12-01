@@ -1355,6 +1355,13 @@ driver로 덮어 싣는다(driver가 없으면 scope, 관리되지 않는 런이
 이후로는 비어 있다), 그 이름을 물려받은 `landed_check`는 남의 체크아웃이나 master 위의 런 cwd를 재서 착지한 tip에
 판정 불가(exit 2)를 냈다(claunch-4zc51.1.4, v1은 claunch-04ru). 판정 불가가 되면
 저널 `probe_undecided`에 프로브 출력의 끝부분이 함께 남는다.
+같은 자리에서 probe는 그 세션의 스크래치 디렉터리도 `CLAUNCH_SCRATCH`로 받는다
+(`runtime._session_scratch`; 디렉터리가 디스크에 없으면 그 변수를 주지 않는다).
+데몬에는 세션별 스크래치가 없어서, `$CLAUNCH_SCRATCH`를 부르는 프로브
+(improv-worker-v2의 tests-wait)가 빈 값으로 전개되고 게이트가 아무 설명 없이
+판정 불가(2)를 내던 자리다 — 세 번(90초)이면 회차가 `tests-cannot-tell`로 갔다
+(claunch-6i9b3). 세션 환경을 통째로 넘기지 않고 이 한 변수만 준다: 프로브가
+약속되지 않은 값에 기대면 다음 세션에서 다른 자리가 깨진다.
 예: improv-worker-v2의 착지 대기는 값 없는 `--landing`으로 `landed_check`가
 `CFLOW_DATA_LANDING`을 직접 읽게 한다. 셸이 하는 `$VAR` 전개는
 엔진이 값을 끼워 넣는 것이 아니므로 허용된다. 단 문자열 명령은 Windows에서
