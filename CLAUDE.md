@@ -292,7 +292,11 @@
 영수증 키의 모드 축. 이 절은 이 저장소의 선언 파일만 가리킨다.
 
 - 테스트 트리 선언: `tests/test_tree.yaml`(형식: `src/claude_launcher/test_tree.py`).
-  지금 선언은 게이트 자신의 테스트(`test_changed_tests.py` 등)를 `critical`로 둔다.
+  지금 선언은 게이트 자신의 테스트(`test_changed_tests.py` 등, 노드 `test-gates`)를
+  `critical`로 두고, `when_changed`로 그 적용을 게이트 코드(`tools/changed_tests.py`,
+  `tools/merge_ready.py`, `src/claude_launcher/test_tree.py` 등)와 그 테스트 모듈을
+  바꾼 실행으로 한정한다(claunch-hnv43). 다른 실행에서 이 모듈들은 `normal`로 표본을
+  뽑고 예산 선택에 들어간다. 노드 `timeline`은 조건 없이 `critical`이다.
 - 마커 목록과 `-m` 표현식의 정본: `src/claude_launcher/test_tiers.py`.
 - 표적 영수증의 `changed_paths`·`selection_rules`·`module_seconds`(claunch-va4j5)의
   뜻은 팩에 있다. 이 저장소의 크기 실측(최근 master 머지 중 선택 300–531모듈인 12건):
@@ -309,11 +313,12 @@
     모듈 410개)의 테스트 평균 0.222 s와 모듈 p90 12.9 s에서 정했다. 단계마다 더하는
     고정 비용 15 s는 green 표적 영수증 416건의 (벽시계 − 모듈 시간 합/워커 수)
     중앙값 6.6 s, p90 24.5 s에서 정했다.
-  - `critical` 모듈은 예산과 무관하게 돈다. 최근 영수증 600건에서 `critical` 모듈을
-    6개 이상 실은 61건의 `critical` 시간 합 중앙값은 179.7 s다
-    (`test_changed_tests.py` 중앙값 76.5 s, `test_merge_ready.py` 67.5 s). 워커 1개로
-    도는 넓은 선택은 `critical` 모듈만으로 예산을 넘을 수 있고, 그 실행은
-    `cannot_tell`로 끝난다.
+  - 그 실행에서 `critical`인 모듈은 예산과 무관하게 돈다. 최근 영수증 600건에서
+    `critical` 모듈을 6개 이상 실은 61건의 `critical` 시간 합 중앙값은 179.7 s다
+    (`test_changed_tests.py` 중앙값 76.5 s, `test_merge_ready.py` 67.5 s). 이 수치는
+    `when_changed` 도입 전의 것이다. 도입 뒤에는 게이트 코드를 바꾸지 않은 실행에서
+    `test-gates` 모듈이 `critical`이 아니다. 게이트 코드를 바꾼 넓은 선택은 워커 1개로
+    돌 때 `critical` 모듈만으로 예산을 넘을 수 있고, 그 실행은 `cannot_tell`로 끝난다.
   - 최근 영수증 200건에 자기 `module_seconds`로 선택을 다시 맞춘 결과: 벽시계
     300 s 초과 49건, 예산이 모듈을 뺀 것 55건, 맞춘 뒤 예측 최댓값 513.5 s(남은
     모듈이 `critical`뿐인 실행).
