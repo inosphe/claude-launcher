@@ -5764,6 +5764,30 @@ def test_a_lost_run_is_marked_by_the_watch():
     assert doc["inputs"]["pending_max"]["set_by"] == ["user"]
 
 
+def test_the_cannot_tell_marker_does_not_claim_the_run_was_lost():
+    """Exit 2 is "the probe could not tell", not "the run is gone"
+    (claunch-teq8u).
+
+    A live pid gives 1 and a dead pid without a done-file gives 3; 2 is
+    reached only when the gate cannot answer -- an empty ``--done`` path (a
+    probe that did not get the session's ``$CLAUNCH_SCRATCH``,
+    claunch-6i9b3), an unknown pid, or an OS that will not say. The node used
+    to open with "표적 실행이 사라졌다(lost)", so a round whose probe merely
+    failed to answer recorded the wrong cause for its tests.
+    """
+    doc = _safe_yaml(V2)
+    prompt = doc["nodes"]["tests-cannot-tell"]["prompt"]
+    assert "사라졌다(lost)" not in prompt, (
+        "the marker must not assert the run is lost: exit 2 does not say that")
+    assert "원인을 단정하지 않는다" in prompt
+    # the three ways the gate reaches 2, and the one place it writes them down
+    assert "no --done path" in prompt
+    assert "stderr" in prompt
+    assert "3(lost)으로 나온다" in prompt
+    assert "원인 미상" in prompt, (
+        "an unknown cause is recorded as unknown, never invented")
+
+
 def test_the_cap_waits_before_a_new_round_when_pending_max_runs_are_out():
     doc = _safe_yaml(V2)
     rounds = _find_id(doc["body"], "rounds")
