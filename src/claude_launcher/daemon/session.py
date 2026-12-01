@@ -629,8 +629,8 @@ def session_category(session) -> str:
     (``archived_at``, ``exited``, ``held_at``, ``delayed_at``, ``failed_at``,
     ``paused_at``); it has no side effects and reads nothing else. A caller
     asks it once per record it serves. ``git grep -n 'session_category('
-    src/`` is the check for the callers below; the browser copies in the
-    last paragraph are found with ``git grep -nE 'function
+    src/`` is the check for the callers below; the browser copies named
+    after the list are found with ``git grep -nE 'function
     (sessionCategory|category)[(]' src/claude_launcher/web/static/``, which
     matches declarations only — an arrow-function copy needs its own
     pattern. The callers are:
@@ -648,8 +648,8 @@ def session_category(session) -> str:
     * ``cli_worktree``, outside the daemon.
 
     The partition is also re-derived from the fields in places that never
-    call this function, so that grep does not show them. This list is not
-    closed — a change to the partition has to be carried to them by hand:
+    call this function. This list is not closed — a change to the partition
+    has to be carried to them by hand:
     ``timeline/collect.py`` (its own ``session_category``, for API rows),
     ``cli_sessions`` (its ``_session_row_state``, for rows of an older
     daemon) and ``rag`` (its ``_session_state``, which writes the
