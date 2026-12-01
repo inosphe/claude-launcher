@@ -58,7 +58,7 @@ def _harness():
 def _slow_reads(monkeypatch, seconds=SLOW):
     async def one(template, path):
         await asyncio.sleep(seconds)
-        return {"slow": path}
+        return api_mod._CarriedRead({"slow": path})
 
     monkeypatch.setattr(api_mod, "_batch_one", one)
 
@@ -171,7 +171,7 @@ def test_reads_are_answered_as_they_finish(home, tmp_path, monkeypatch):
 
     async def one(template, path):
         await asyncio.sleep(1.0 if path == "/api/health" else 0.05)
-        return {"path": path}
+        return api_mod._CarriedRead({"path": path})
 
     monkeypatch.setattr(api_mod, "_batch_one", one)
 

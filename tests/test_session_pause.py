@@ -23,6 +23,16 @@ PAUSED_AT = "2026-09-02T12:00:00+00:00"
 ARCHIVED_AT = "2026-09-02T13:00:00+00:00"
 
 
+def _aside(body: dict, *keys: str) -> dict:
+    """The route's own fields, without the mutation envelope beside them.
+
+    Every session mutation also answers ``changed``/``removed`` (claunch-zfxol):
+    the rows it left behind and the collection version. An assertion about the
+    names this route reports reads those keys only.
+    """
+    return {key: body[key] for key in keys}
+
+
 def add_dead(mgr, name: str, *, paused_at=None, archived_at=None) -> DeadSession:
     record = DeadSession(
         SessionDef(name=name, harness="claude", cwd="C:/work"),
@@ -90,10 +100,10 @@ def test_pause_api_partitions_the_records_and_resumes_only_the_paused(home, tmp_
 
             # --- the rest of the fleet, paused at once ----------------------
             body = await (await client.post("/api/sessions/pause", headers=headers)).json()
-            assert body == {"paused": ["a1"], "failed": []}
+            assert _aside(body, "paused", "failed") == {"paused": ["a1"], "failed": []}
             await mgr.get("a1").wait_for("exited", timeout=10.0, threshold=0.5)
             body = await (await client.post("/api/sessions/pause", headers=headers)).json()
-            assert body == {"paused": [], "failed": []}
+            assert _aside(body, "paused", "failed") == {"paused": [], "failed": []}
 
             # --- the partitions the rail draws ------------------------------
             assert await names("paused") == ["a0", "a1"]
@@ -115,7 +125,7 @@ def test_pause_api_partitions_the_records_and_resumes_only_the_paused(home, tmp_
             body = await (await client.post(
                 "/api/sessions/archive?paused=0", headers=headers
             )).json()
-            assert body == {"archived": ["k0"], "failed": []}
+            assert _aside(body, "archived", "failed") == {"archived": ["k0"], "failed": []}
             body = await (await client.post(
                 "/api/sessions/respawn?archived=0&paused=0", headers=headers
             )).json()
@@ -124,7 +134,7 @@ def test_pause_api_partitions_the_records_and_resumes_only_the_paused(home, tmp_
 
             # --- resume: exactly the paused set, markers cleared ------------
             body = await (await client.post("/api/sessions/resume", headers=headers)).json()
-            assert body == {"resumed": ["a0", "a1"], "failed": []}
+            assert _aside(body, "resumed", "failed") == {"resumed": ["a0", "a1"], "failed": []}
             for name in ("a0", "a1"):
                 revived = mgr.get(name)
                 assert not revived.exited and revived.paused_at is None
@@ -132,7 +142,7 @@ def test_pause_api_partitions_the_records_and_resumes_only_the_paused(home, tmp_
             assert await names("paused") == []
             assert await names("active") == ["a0", "a1"]
             body = await (await client.post("/api/sessions/resume", headers=headers)).json()
-            assert body == {"resumed": [], "failed": []}
+            assert _aside(body, "resumed", "failed") == {"resumed": [], "failed": []}
         finally:
             for s in list(mgr.list()):
                 await s.shutdown()

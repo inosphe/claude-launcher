@@ -859,6 +859,30 @@ def test_a_joined_reader_is_not_a_second_build(home):
     asyncio.run(run())
 
 
+def test_a_served_answer_carries_the_version_it_was_built_with(home):
+    """The stored bytes a later poll is served are the built answer, headers
+    and all: the ETag of a ``served`` read equals the ``computed`` one
+    (claunch-j5agx review -- a warmed answer is what a dashboard receives, so
+    a version that lives only on the build is a version no page ever gets)."""
+
+    async def run():
+        client, _ = await _serve(max_age=60.0)
+        try:
+            path = "/api/sessions?view=rail&state=current"
+            first = await _raw_get(client, path)
+            assert _provenance(first) == "computed"
+            etag = first.headers["ETag"]
+            await first.read()
+            second = await _raw_get(client, path)
+            assert _provenance(second) == "served"
+            assert second.headers["ETag"] == etag
+            await second.read()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_a_304_answer_carries_no_provenance(home):
     """The session list answers a poller that sent its ETag with a 304 and no
     body. The header says how a body was made; an answer without one carries

@@ -124,3 +124,27 @@ def test_a_read_without_a_version_is_served_as_before(monkeypatch):
     response = asyncio.run(run())
     assert response.status == 200
     assert response.headers.get("ETag") is None
+
+
+def test_a_published_answer_carries_the_version_of_its_own_bytes():
+    """The builder's answer is served instead of the route's own, so it must
+    carry what the request path would put on it.
+
+    claunch-j5agx review: ``publish`` captured the bytes without an ``ETag``,
+    so on the live daemon the warmed rail answer came back
+    ``X-Claunch-Shared-Read: served`` with no version at all -- a poller's
+    ``If-None-Match`` could never match and a mutation had no version to
+    report.
+    """
+    reads = shared_reads.SharedReads(max_age=4.0)
+    key = ("sessions", "/api/sessions", (("state", "current"), ("view", "rail")))
+    published = reads.publish("sessions", key,
+                              api_mod.json_response({"sessions": []}))
+    assert published is not None
+    assert reads.stored_etag(key) == _etag_of(published.body)
+
+    # A name outside ETAG_READS is still published without one.
+    other = reads.publish("counted", ("counted", "/api/_test/counted", ()),
+                          api_mod.json_response({"ok": True}))
+    assert other is not None
+    assert reads.stored_etag(("counted", "/api/_test/counted", ())) is None

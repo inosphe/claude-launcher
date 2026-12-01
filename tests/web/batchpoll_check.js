@@ -81,6 +81,8 @@ function build(handler, extra = {}) {
     slice("apiFetch"),
     slice("budgeted"),
     slice("batchResponse"),
+    slice("headerBag"),
+    slice("notModifiedResponse"),
     slice("batchResponses"),
     slice("batchKeptResponse"),
     slice("batchKeep"),

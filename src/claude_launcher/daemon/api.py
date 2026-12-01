@@ -2516,6 +2516,11 @@ async def h_batch(request: web.Request) -> web.Response:
     under the path that asked for it, and a read that fails is reported in
     ``errors`` rather than failing the others -- a batch is a convenience of
     transport, so one bad path must not cost a reader the other eight.
+
+    This endpoint carries paths and nothing per path: no ``read_args``, and
+    so no ``etag`` in, ``etags`` or ``not_modified`` out. A conditional read
+    rides the control socket instead, where each path may carry its own
+    arguments (claunch-j5agx).
     """
     # Taken before the body is read: aiohttp refuses to clone a request whose
     # content has been consumed, and every read below is a clone of this one
@@ -2538,7 +2543,7 @@ async def h_batch(request: web.Request) -> web.Response:
             errors[raw] = "a batch cannot carry a batch"
             continue
         try:
-            answers[raw] = await _batch_one(template, raw)
+            answers[raw] = (await _batch_one(template, raw)).payload
         except _ReadRefused as exc:
             errors[raw] = exc.message
             statuses[raw] = exc.status
@@ -2598,11 +2603,24 @@ async def _batch_one(template: web.Request, path: str, args: Optional[dict] = No
     ``args`` is what a control read sent for this path beside it
     (``read_args``, see :func:`h_control_ws`); a route reads it with
     ``request.get("read_args")``. A direct GET never has it, so a route must
-    answer in full without it.
+    answer in full without it. Two keys are the transport's rather than a
+    route's: ``etag`` becomes the request's ``If-None-Match`` (the socket has
+    no per-path headers, so a conditional read names its version here), and
+    the answer's own ``ETag`` comes back in :class:`_CarriedRead`.
     """
     sub = template.clone(rel_url=path)
     if isinstance(args, dict):
         sub["read_args"] = args
+        etag = args.get("etag")
+        if isinstance(etag, str) and etag:
+            # Pairs, not a dict: `clone` normalises either into a
+            # CIMultiDict, but a dict keeps only the last value of a repeated
+            # header name (Cookie can be sent twice), and an old
+            # If-None-Match is replaced rather than doubled.
+            headers = [pair for pair in sub.headers.items()
+                       if pair[0].lower() != "if-none-match"]
+            headers.append(("If-None-Match", etag))
+            sub = sub.clone(headers=headers)
     match = await template.app.router.resolve(sub)
     handler = getattr(match, "handler", None)
     if handler is None or getattr(match, "http_exception", None) is not None:
@@ -2614,15 +2632,39 @@ async def _batch_one(template: web.Request, path: str, args: Optional[dict] = No
     match.add_app(template.app)
     response = await handler(sub)
     status = getattr(response, "status", 200)
+    if status == 304:
+        return _CarriedRead(etag=response.headers.get("ETag"),
+                            not_modified=True)
     if status >= 400:
         raise _ReadRefused(status, _refusal_message(response))
+    etag = response.headers.get("ETag")
     payload = getattr(response, "body", None)
     if payload is None:
-        return None
+        return _CarriedRead(etag=etag)
     text = bytes(payload).decode("utf-8")
     if getattr(response, "content_type", None) == "application/json":
-        return JSONText(text)
-    return json.loads(text)
+        return _CarriedRead(JSONText(text), etag)
+    return _CarriedRead(json.loads(text), etag)
+
+
+class _CarriedRead:
+    """One carried read's answer: its payload, version, and 304.
+
+    ``payload`` is what the route wrote (``None`` when it wrote no body);
+    ``etag`` is the collection version the answer carries, when it carries
+    one (:data:`shared_reads.ETAG_READS`); ``not_modified`` is the route
+    saying the caller's ``If-None-Match`` still holds, in which case there is
+    no body and the caller keeps what it already has (claunch-j5agx: the
+    version and the row digests ride the socket together, so a poll that
+    changed nothing costs neither the delta nor the full answer).
+    """
+
+    __slots__ = ("payload", "etag", "not_modified")
+
+    def __init__(self, payload=None, etag=None, not_modified=False) -> None:
+        self.payload = payload
+        self.etag = etag
+        self.not_modified = not_modified
 
 
 #: How long a control socket waits between heartbeats. Same value the
@@ -2675,7 +2717,12 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
       out (see :func:`_read_hashes`). ``"spans": true`` adds where each
       answer's text sits in the reply (see :func:`_with_answers`).
       ``"args": {path: {...}}`` hands a route arguments that do not belong in
-      its path (see :func:`_batch_one`): the sessions rail's row digests.
+      its path (see :func:`_batch_one`): the sessions rail's row digests, and
+      the collection version it holds as ``etag`` (the frame has no per-path
+      headers, so a conditional read names its version here). The reply
+      carries the version each answer holds in ``etags`` (path -> ``ETag``)
+      and, in ``not_modified``, the paths whose version still matched --
+      no body for those, and the page keeps what it has (claunch-j5agx).
 
     Frames, server to client, unasked:
 
@@ -2715,7 +2762,7 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
     async def answer_read(frame: dict) -> None:
         known = frame.get("hashes")
         try:
-            answers, errors, statuses = await _control_read(
+            answers, errors, statuses, etags, not_modified = await _control_read(
                 template, frame.get("paths"), frame.get("args")
             )
         except asyncio.CancelledError:
@@ -2723,12 +2770,17 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
         except Exception as exc:  # noqa: BLE001 -- one read, not the socket
             log.debug("control read failed", exc_info=True)
             answers, errors, statuses = {}, {"": repr(exc)}, {}
+            etags, not_modified = {}, []
         head = {
             "type": "read_result",
             "id": frame.get("id"),
             "errors": errors,
             "statuses": statuses,
         }
+        if etags:
+            head["etags"] = etags
+        if not_modified:
+            head["not_modified"] = not_modified
         if isinstance(known, dict):
             hashes, unchanged = _read_hashes(answers, known)
             head["hashes"] = hashes
@@ -2929,28 +2981,35 @@ def _read_hashes(answers: dict, known: dict) -> tuple[dict, list]:
 
 async def _control_read(
     template: web.Request, paths, args=None,
-) -> tuple[dict, dict, dict]:
+) -> tuple[dict, dict, dict, dict, list]:
     """The read half of :func:`h_control_ws`, with the same rules as a batch.
 
     Kept beside the socket rather than shared with :func:`h_batch` at the
     top: what the two have in common is :func:`_batch_one`, and that is
     already the part where a payload could drift. The validation above it is
     six lines that read better twice than they would behind a third name.
+
+    Returns ``(answers, errors, statuses, etags, not_modified)``: the
+    collection version each answer carries (path -> ETag), and the paths the
+    route answered 304 for because the version the caller sent still holds
+    (claunch-j5agx). A path in ``not_modified`` has no answer body.
     """
     answers: dict = {}
     errors: dict = {}
     statuses: dict = {}
+    etags: dict = {}
+    not_modified: list = []
     if not isinstance(paths, list) or not paths:
-        return answers, {"": "paths must be a non-empty list"}, statuses
+        return answers, {"": "paths must be a non-empty list"}, statuses, etags, not_modified
     if len(paths) > BATCH_MAX:
-        return answers, {"": f"at most {BATCH_MAX} paths per read"}, statuses
+        return answers, {"": f"at most {BATCH_MAX} paths per read"}, statuses, etags, not_modified
     for raw in paths:
         if not isinstance(raw, str) or not raw.startswith("/api/"):
             errors[str(raw)] = "only this daemon's /api/ paths"
             continue
         extra = args.get(raw) if isinstance(args, dict) else None
         try:
-            answers[raw] = await (
+            result = await (
                 _batch_one(template, raw, extra) if isinstance(extra, dict)
                 else _batch_one(template, raw)
             )
@@ -2963,7 +3022,14 @@ async def _control_read(
         except Exception as exc:  # noqa: BLE001 -- one bad read, eight good
             log.debug("control read %s failed", raw, exc_info=True)
             errors[raw] = repr(exc)
-    return answers, errors, statuses
+        else:
+            if result.etag:
+                etags[raw] = result.etag
+            if result.not_modified:
+                not_modified.append(raw)
+            else:
+                answers[raw] = result.payload
+    return answers, errors, statuses, etags, not_modified
 
 
 async def h_connections(request: web.Request) -> web.Response:
@@ -15257,6 +15323,67 @@ def _with_member(head: dict, key: str, text: str) -> str:
     return encoded[:-1] + (", " if head else "") + _dumps(key) + ": " + text + "}"
 
 
+#: The collection a session mutation reports on, and the answer whose bytes are
+#: its version (claunch-zfxol). The rail poll is the read the dashboard caches,
+#: so its ETag is the version a client can store and compare against next poll;
+#: a key with another filter (`state=all`, the ended cursor page) answers
+#: different bytes and so carries a different version, and is not this one.
+#: The URL is written whole -- path and query in one literal -- because every
+#: in-tree read of the list names its ``state`` beside the path
+#: (tests/test_session_list_state_calls.py), and splitting it here would read
+#: as a read that left the state out.
+SESSIONS_COLLECTION = "sessions"
+SESSIONS_COLLECTION_URL = "/api/sessions?view=rail&state=current"
+SESSIONS_COLLECTION_PATH, _, _SESSIONS_COLLECTION_QUERY_TEXT = (
+    SESSIONS_COLLECTION_URL.partition("?"))
+SESSIONS_COLLECTION_QUERY = tuple(
+    tuple(pair.split("=", 1))
+    for pair in _SESSIONS_COLLECTION_QUERY_TEXT.split("&") if pair
+)
+
+
+async def _sessions_mutation(request: web.Request, *, names: Sequence[str] = (),
+                             removed: Sequence[str] = ()) -> dict:
+    """The ``changed``/``removed`` envelope a session mutation answers with.
+
+    ``changed`` carries the final state of the rows this operation touched --
+    each the row ``GET /api/sessions/{name}`` answers, so a client replaces
+    what it holds for that name -- and one version, the ``ETag`` of the
+    collection answer named above (:func:`shared_reads.collection_version`).
+    An operation that changed no row (a hold on a session already held) still
+    reports the version, so a client can order what it already has; a row that
+    left the collection (an archived or deleted session) is named in
+    ``removed`` instead of being sent as a row.
+
+    Only added keys: every field a response carried before this is still
+    there, with the same name and value (claunch-4kysk, 계약 §4).
+    """
+    rows: List[dict] = []
+    manager: SessionManager = request.app["manager"]
+    for name in dict.fromkeys(names):
+        try:
+            session = manager.get(name)
+        except (ManagerError, KeyError):
+            # Gone between the write and this read (a cascade's child, the
+            # record a clear just dropped): the envelope names no row for it.
+            continue
+        info = session.info()
+        await asyncio.to_thread(work_checkout.attach, info, session.sdef)
+        rows.append(info)
+    entry: Dict[str, object] = {"rows": rows}
+    try:
+        version = await shared_reads.collection_version(
+            request.app.get("shared_reads"), request.app,
+            _sessions_list.__wrapped__, SESSIONS_COLLECTION,
+            SESSIONS_COLLECTION_PATH, SESSIONS_COLLECTION_QUERY)
+    except Exception:  # noqa: BLE001 -- a write never fails on its version
+        log.exception("sessions mutation: collection version unavailable")
+        version = None
+    if version:
+        entry["version"] = version
+    return {"changed": {SESSIONS_COLLECTION: entry}, "removed": list(removed)}
+
+
 def _watch_rows(session: str) -> List[dict]:
     """The session's cflow-watch subscriptions, as the card and panel draw them.
 
@@ -16409,6 +16536,10 @@ async def h_sessions_create(request: web.Request) -> web.Response:
     has, and reports each onboarding leg beside them.
     """
     status, payload = await _create_session(request, await _json_body(request))
+    if status < 400 and payload.get("name"):
+        # The new row, plus the collection version beside it (claunch-zfxol).
+        payload = {**payload,
+                   **await _sessions_mutation(request, names=[payload["name"]])}
     return json_response(payload, status=status)
 
 
@@ -18179,7 +18310,8 @@ async def h_sessions_kill_all(request: web.Request) -> web.Response:
         else:
             killed.append(name)
     return json_response(
-        {"killed": killed, "winding_down": winding, "failed": failed}
+        {"killed": killed, "winding_down": winding, "failed": failed,
+         **await _sessions_mutation(request, names=killed + winding)}
     )
 
 
@@ -18216,7 +18348,8 @@ async def h_sessions_pause_all(request: web.Request) -> web.Response:
             failed.append({"name": name, "error": str(exc)})
         else:
             paused.append(name)
-    return json_response({"paused": paused, "failed": failed})
+    return json_response({"paused": paused, "failed": failed,
+                          **await _sessions_mutation(request, names=paused)})
 
 
 async def h_sessions_resume_all(request: web.Request) -> web.Response:
@@ -18246,7 +18379,8 @@ async def h_sessions_resume_all(request: web.Request) -> web.Response:
             failed.append({"name": name, "error": str(exc)})
         else:
             resumed.append(name)
-    return json_response({"resumed": resumed, "failed": failed})
+    return json_response({"resumed": resumed, "failed": failed,
+                          **await _sessions_mutation(request, names=resumed)})
 
 
 async def h_sessions_respawn_all(request: web.Request) -> web.Response:
@@ -18321,7 +18455,10 @@ async def h_sessions_archive_all(request: web.Request) -> web.Response:
             failed.append({"name": name, "error": str(exc)})
         else:
             archived.append(name)
-    return json_response({"archived": archived, "failed": failed})
+    # Archived records leave the collection the rail polls (state=current),
+    # so each is a removal there (claunch-zfxol).
+    return json_response({"archived": archived, "failed": failed,
+                          **await _sessions_mutation(request, removed=archived)})
 
 
 def _session(request: web.Request):
@@ -19583,7 +19720,8 @@ async def h_session_kill(request: web.Request) -> web.Response:
             body["unpaused"] = True
         if unheld:
             body["unheld"] = True
-        return json_response(body)
+        return json_response({**body,
+                              **await _sessions_mutation(request, names=[name])})
     # The pending row is read *before* the kill forgets it: _winding_down
     # drops any pending merge/handoff request on the way in, and the
     # disposition the press pinned lives on that row (claunch-fnu6g.6).
@@ -19600,7 +19738,8 @@ async def h_session_kill(request: web.Request) -> web.Response:
             out["premerge"] = applied
             log.info("kill(winding_down): premerge %s of %s -> %s",
                      applied.get("action"), name, " / ".join(applied.get("lines") or []))
-        return json_response(out)
+        return json_response({**out,
+                              **await _sessions_mutation(request, names=[name])})
     # The second press of a quick-fork's merge ends the copy with no
     # completion, so the disposition pinned at the press is applied here,
     # right before the process goes (claunch-fnu6g.6). A guard measured now
@@ -19617,8 +19756,10 @@ async def h_session_kill(request: web.Request) -> web.Response:
                 f"체크아웃을 {checkout}로 되돌림" if back.get("switched")
                 else f"체크아웃은 그대로 둠: {back.get('reason')}")
             log.info("kill: checkout of %s returned to %s: %s", name, checkout, back)
-        return json_response({**session.info(), "premerge": applied})
-    return json_response(session.info())
+        return json_response({**session.info(), "premerge": applied,
+                              **await _sessions_mutation(request, names=[name])})
+    return json_response({**session.info(),
+                          **await _sessions_mutation(request, names=[name])})
 
 
 async def _apply_kill_premerge(request: web.Request, session, body: dict,
@@ -19722,10 +19863,12 @@ async def h_session_pause(request: web.Request) -> web.Response:
     force = request.query.get("force") in ("1", "true")
     session = manager.get(name)  # ManagerError -> 400, as it always did
     if session.exited:
-        return json_response({**session.info(), "already_exited": True})
+        return json_response({**session.info(), "already_exited": True,
+                              **await _sessions_mutation(request, names=[name])})
     request.app["beads"].winddowns.pop(name, None)
     session = manager.pause(name, force=force, by=actors.from_request(request))
-    return json_response(session.info())
+    return json_response({**session.info(),
+                          **await _sessions_mutation(request, names=[name])})
 
 
 async def h_session_idle_hold(request: web.Request) -> web.Response:
@@ -19751,10 +19894,12 @@ async def h_session_idle_hold(request: web.Request) -> web.Response:
             session = manager.hold(name, pin=True, reason="manual",
                                    by=actors.from_request(request))
         return json_response({**session.info(), "already_exited": True,
-                              "pinned": manager.hold_pinned(name)})
+                              "pinned": manager.hold_pinned(name),
+                              **await _sessions_mutation(request, names=[name])})
     session = manager.hold(name, force=force, reason="manual",
                            by=actors.from_request(request), pin=pin)
-    return json_response({**session.info(), "pinned": pin})
+    return json_response({**session.info(), "pinned": pin,
+                          **await _sessions_mutation(request, names=[name])})
 
 
 async def h_sessions_hold_pinned(request: web.Request) -> web.Response:
@@ -19794,7 +19939,8 @@ async def h_sessions_hold_pinned(request: web.Request) -> web.Response:
             out["pinned"].append(name)
         else:
             out["skipped"].append(name)
-    return json_response(out)
+    return json_response({**out, **await _sessions_mutation(
+        request, names=out["held"] + out["pinned"])})
 
 
 async def h_session_wake(request: web.Request) -> web.Response:
@@ -19807,7 +19953,8 @@ async def h_session_wake(request: web.Request) -> web.Response:
     before = manager.get(name)
     held = bool(before.exited and getattr(before, "held_at", None))
     session = await manager.wake_async(name, by="api")
-    return json_response({**session.info(), "woken": held})
+    return json_response({**session.info(), "woken": held,
+                          **await _sessions_mutation(request, names=[name])})
 
 
 async def h_session_delete(request: web.Request) -> web.Response:
@@ -19881,7 +20028,10 @@ async def h_session_delete(request: web.Request) -> web.Response:
                 opened.extend(await mm.link_lineage(child, above))
         body["connected"] = opened
         body["told"] = told
-    return json_response(body)
+    # Every record this call dropped leaves the collection, so they are named
+    # as removed rather than sent as rows (claunch-zfxol).
+    return json_response({**body,
+                          **await _sessions_mutation(request, removed=doomed)})
 
 
 async def h_session_archive(request: web.Request) -> web.Response:
@@ -19912,12 +20062,16 @@ async def h_session_archive(request: web.Request) -> web.Response:
     force = request.query.get("force") in ("1", "true")
     session = manager.get(name)  # ManagerError -> 400, as it always did
     if session.exited:
-        return json_response(manager.archive(name).info())
+        return json_response({**manager.archive(name).info(),
+                              **await _sessions_mutation(request, removed=[name])})
     request.app["handoff"].forget(name)
     request.app["beads"].winddowns.pop(name, None)
     session = await manager.stop_and_archive(
         name, force=force, by=actors.from_request(request))
-    return json_response({**session.info(), "stopped": True})
+    # An archived row is out of the collection the rail polls (state=current),
+    # so this is a removal from the client's point of view, not a row update.
+    return json_response({**session.info(), "stopped": True,
+                          **await _sessions_mutation(request, removed=[name])})
 
 
 async def h_session_keep_alive(request: web.Request) -> web.Response:

@@ -1199,6 +1199,11 @@ function controlAnswer(msg, raw) {
     statuses: msg.statuses || {},
     hashes: msg.hashes || null,
     unchanged: Array.isArray(msg.unchanged) ? msg.unchanged : [],
+    // The collection version each answer carries, and the paths the daemon
+    // answered 304 for (claunch-j5agx). The frame has no headers, so both
+    // arrive as data.
+    etags: msg.etags && typeof msg.etags === "object" ? msg.etags : null,
+    notModified: Array.isArray(msg.not_modified) ? msg.not_modified : [],
     text: (path) => {
       const span = spans && spans[path];
       if (!Array.isArray(span)) return null;
@@ -1841,6 +1846,19 @@ let batchPending = null;       // path -> [{resolve, reject}], while one is open
    reports one (`statuses`), because callers branch on it: the briefing card
    tells 400 "not configured" and 404 "no record" from a 502 failure. 502 is
    what is left when the read failed without a route status (claunch-authx). */
+/* The version a batched answer carries, in the shape a fetch Response's
+   headers have. A batch request carries no HTTP headers and its answer no
+   header bag, so the daemon sends the collection version beside the answer
+   (`etags`, see controlAnswer) and it is handed over here as
+   `resp.headers.get("ETag")` -- what the poll's own version bookkeeping
+   reads, unchanged for both transports (claunch-j5agx). An answer without a
+   version gets no bag at all: its absence is what says "this says nothing
+   about the collection", which is not the same as "the collection has no
+   version". */
+function headerBag(etag) {
+  return { get: (name) => (String(name).toLowerCase() === "etag" ? etag || null : null) };
+}
+
 /* The answer is handed over as the object the reply was parsed into,
    rather than encoded to text and parsed again (claunch-4thlk.4: the two
    were 31ms and 32ms of one dashboard trace). That object belongs to the
@@ -1848,12 +1866,12 @@ let batchPending = null;       // path -> [{resolve, reject}], while one is open
    the same answer gets its own copy, parsed from `text` -- the answer's
    text as it arrived, or encoded once from the object before it is given
    away (see batchResponses). Like a fetch Response, read it once. */
-function batchResponse(payload, ok, status, text) {
+function batchResponse(payload, ok, status, text, etag) {
   const value = payload === undefined ? null : payload;
   let body = typeof text === "string" ? text : null;
   let given = false;
   const encoded = () => (body === null ? (body = JSON.stringify(value)) : body);
-  return {
+  const resp = {
     ok,
     status: ok ? 200 : (Number.isInteger(status) && status >= 400 ? status : 502),
     batched: true,
@@ -1863,29 +1881,50 @@ function batchResponse(payload, ok, status, text) {
     },
     text: async () => encoded(),
   };
+  if (etag) resp.headers = headerBag(etag);
+  return resp;
+}
+
+/* The daemon answered 304: the version this page sent still holds, so the
+   cache already says what this read would say and the poll keeps it as it
+   is. Shaped like a fetch Response's 304 so the poll's own
+   `resp.status === 304` branch handles both transports (the HTTP read and
+   the socket's `not_modified`, claunch-j5agx). */
+function notModifiedResponse(etag) {
+  const resp = {
+    ok: true,
+    status: 304,
+    batched: true,
+    json: async () => null,
+    text: async () => "",
+  };
+  if (etag) resp.headers = headerBag(etag);
+  return resp;
 }
 
 /* One answer for `count` callers: the first gets the parsed object, the
    rest a copy parsed from the text -- encoded here, before the object is
    given away, when the reply did not carry it. */
-function batchResponses(payload, count, text) {
-  if (count <= 1) return [batchResponse(payload, true, undefined, text)];
+function batchResponses(payload, count, text, etag) {
+  if (count <= 1) return [batchResponse(payload, true, undefined, text, etag)];
   const body = typeof text === "string"
     ? text : JSON.stringify(payload === undefined ? null : payload);
-  const out = [batchResponse(payload, true, undefined, body)];
-  while (out.length < count) out.push(batchKeptResponse(body));
+  const out = [batchResponse(payload, true, undefined, body, etag)];
+  while (out.length < count) out.push(batchKeptResponse(body, etag));
   return out;
 }
 
 /* An answer this page kept as text: a fresh object on every read of it. */
-function batchKeptResponse(text) {
-  return {
+function batchKeptResponse(text, etag) {
+  const resp = {
     ok: true,
     status: 200,
     batched: true,
     json: async () => JSON.parse(text),
     text: async () => text,
   };
+  if (etag) resp.headers = headerBag(etag);
+  return resp;
 }
 
 /* The answers kept for the next conditional read (claunch-4thlk.2): path ->
@@ -1932,6 +1971,14 @@ function batchKeep(path, hash, text) {
 
 function batchable(path, opts) {
   if (opts.noBatch) return false;   // the fallback path, so it cannot re-queue
+  // A batch request carries no per-path headers (`/api/batch` takes paths
+  // only), so a read that names one goes over HTTP, where `apiFetch` passes
+  // the request init straight to `fetch`. The rail poll's condition does not
+  // need this: the control socket carries per-path arguments, and its version
+  // travels there (`readArgs.etag`, claunch-j5agx). These remain the reads
+  // that do name headers -- the first boot, and a page whose harness has no
+  // row digests.
+  if (opts.headers) return false;
   const method = (opts.method || "GET").toUpperCase();
   if (method !== "GET" || opts.body) return false;
   if (typeof path !== "string" || !path.startsWith("/api/")) return false;
@@ -1977,9 +2024,9 @@ async function batchFlush() {
     });
   };
   // A good answer goes to each waiter as its own response (batchResponses).
-  const settleAnswer = (path, payload, text) => {
+  const settleAnswer = (path, payload, text, etag) => {
     const waiting = pending.get(path) || [];
-    const responses = batchResponses(payload, waiting.length, text);
+    const responses = batchResponses(payload, waiting.length, text, etag);
     waiting.forEach((waiter, i) => waiter.resolve(responses[i]));
   };
   // A set larger than the endpoint takes goes out the ordinary way rather
@@ -2040,19 +2087,25 @@ async function batchFlush() {
   if (answers !== null) {
     const unchanged = new Set((carried && carried.unchanged) || []);
     const hashes = (carried && carried.hashes) || {};
+    const etags = (carried && carried.etags) || {};
+    const notModified = new Set((carried && carried.notModified) || []);
     for (const path of paths) {
-      if (unchanged.has(path) && held.has(path)) {
+      if (notModified.has(path)) {
+        // The daemon said the version this page sent still holds: no body,
+        // and the poll keeps the cache it has (a patched row stays patched).
+        settle(path, notModifiedResponse(etags[path]));
+      } else if (unchanged.has(path) && held.has(path)) {
         const text = held.get(path).text;
         batchKeep(path, held.get(path).hash, text);
         for (const waiter of pending.get(path) || []) {
-          waiter.resolve(batchKeptResponse(text));
+          waiter.resolve(batchKeptResponse(text, etags[path]));
         }
       } else if (Object.prototype.hasOwnProperty.call(answers, path)) {
         const text = carried && carried.text ? carried.text(path) : null;
         if (typeof hashes[path] === "string" && typeof text === "string") {
           batchKeep(path, hashes[path], text);
         }
-        settleAnswer(path, answers[path], text);
+        settleAnswer(path, answers[path], text, etags[path]);
       } else {
         settle(path, batchResponse(
           { error: errors[path] || errors[""] || "not answered" }, false, statuses[path]
@@ -7294,6 +7347,137 @@ async function railEndedPage() {
   }
 }
 
+/* The session collection's version, as the poll and the mutations carry it
+   (claunch-j5agx, the client half of claunch-4kysk's contract).
+
+   `/api/sessions?view=rail&state=current` answers an `ETag`: the hash of its
+   own bytes. Sending it back as `If-None-Match` gets a `304` with no body
+   when nothing changed, which is the whole read's cost removed from a poll
+   that had nothing new to say. A mutation (`kill`, `hold`, `pause`,
+   `archive`) answers `changed.sessions.rows` -- the final state of the rows
+   it touched -- and `removed`; patching the cache from those replaces the
+   full poll each button used to make.
+
+   Two rules keep the cache from drifting:
+
+   - the version is stored only for the state it was read for, and only while
+     it is younger than SESSION_CACHE_FULL_MS. Past that (or on a tab coming
+     back) the poll goes out unconditional and its body replaces the cache --
+     the 60-second safety net the contract asks for, so a patch that was
+     missed is right again within a minute rather than never.
+   - the version is the collection's own bytes hashed, so ordering has no
+     meaning (contract rev 2 item 4). The server reports the version of the
+     answer it held when the write happened -- the state just BEFORE it --
+     so an answer repeating a version already held is the ordinary case, not
+     a repeat: a patch that arrives right after a poll carries the version
+     the poll gave it. The rows and `removed` are absolute values (the final
+     state of each row, and the names that left), so applying them again is
+     idempotent by construction; the version is compared to nothing
+     (claunch-j5agx re-judgement: the earlier "equal version means repeat"
+     skip cancelled every normal patch). */
+/* The version the poll sends is `readArgs.etag`, not a header: the control
+   socket carries per-path arguments and no per-path headers, so the version
+   and the row digests travel together and the daemon answers 304 per path
+   (`not_modified`, claunch-j5agx re-judgement). A read that goes over HTTP
+   still names its version as `If-None-Match`; `batchable` keeps any read
+   that names headers off the batch path. */
+const SESSION_CACHE_FULL_MS = 60 * 1000;
+let sessionCacheVersion = null;
+let sessionCacheVersionAt = 0;
+let sessionCacheVersionState = "";
+
+/* The version to send for this state's read, or null for a full one -- the
+   `readArgs.etag` of a batched read, or the `If-None-Match` header of one
+   that goes over HTTP. */
+function sessionCacheConditional(state, now = Date.now()) {
+  if (!sessionCacheVersion) return null;
+  if (sessionCacheVersionState !== (state || "current")) return null;
+  if (now - sessionCacheVersionAt >= SESSION_CACHE_FULL_MS) return null;
+  return sessionCacheVersion;
+}
+
+/* Remember the version this answer carries, if it carries one. An answer
+   without a header bag is a batched one (batchResponse has no `headers`): it
+   says nothing about the collection's version, so it must not clear the one
+   held -- another filter state's batch poll would otherwise wipe the live
+   version and turn every later poll into a full read. */
+function sessionCacheNote(resp, state) {
+  if (!resp || !resp.headers || typeof resp.headers.get !== "function") return;
+  const etag = resp.headers.get("ETag");
+  if (!etag) {
+    sessionCacheVersion = null;
+    return;
+  }
+  sessionCacheVersion = etag;
+  sessionCacheVersionAt = Date.now();
+  sessionCacheVersionState = state || "current";
+}
+
+/* Patch the cache from a mutation's answer: the changed rows replace what is
+   held for their names, `removed` drops theirs. Returns whether anything was
+   applied, so a caller can draw without a network poll when it can.
+
+   The rows are the daemon's final state of each name and `removed` is a set
+   of names that left, so applying the same answer twice lands on the same
+   cache; there is no version comparison here (see the comment on the
+   version bookkeeping above). */
+function sessionCacheApply(data) {
+  if (!data || typeof data !== "object") return false;
+  const entry = data.changed && data.changed.sessions;
+  if (!entry) return false;
+  const rows = Array.isArray(entry.rows) ? entry.rows : [];
+  const removed = Array.isArray(data.removed) ? data.removed : [];
+  // The live rail is what a patch feeds; before any poll has stored a
+  // version, that is still the set a new row has to belong to.
+  const state = sessionCacheVersionState || "current";
+  let applied = false;
+  for (const row of rows) {
+    if (!row || !row.name) continue;
+    const at = sessionsCache.findIndex((s) => s.name === row.name);
+    if (at >= 0) {
+      sessionsCache[at] = { ...sessionsCache[at], ...row };
+    } else if (!matchesSessionState(row, state)) {
+      continue;
+    } else {
+      sessionsCache.push({ ...row });
+    }
+    applied = true;
+  }
+  if (removed.length) {
+    const drop = new Set(removed);
+    const kept = sessionsCache.filter((s) => !drop.has(s.name));
+    if (kept.length !== sessionsCache.length) applied = true;
+    sessionsCache = kept;
+  }
+  // The version the daemon reports is the collection's, for the live state;
+  // holding it makes the next poll conditional against what this patch left.
+  if (entry.version) {
+    sessionCacheVersion = entry.version;
+    sessionCacheVersionAt = Date.now();
+    sessionCacheVersionState = "current";
+  }
+  if (applied) {
+    sessionsCache = typeof railSortByOrder === "function"
+      ? railSortByOrder(sessionsCache) : sessionsCache;
+  }
+  return applied;
+}
+
+
+
+/* Whether a row belongs in the live rail's set, for a row that arrived by
+   patch rather than by poll (the same rule refreshSessions applies). */
+function matchesSessionState(session, state) {  if (!state || state === "all") return true;
+  if (state === "active") return session.status !== "exited";
+  if (state === "current") {
+    return !session.archived_at && session.status !== "exited";
+  }
+  if (typeof sessionCategory === "function") {
+    return sessionCategory(session) === state;
+  }
+  return true;
+}
+
 async function refreshSessions(options) {
   // The recurring poll asks for every unarchived record, not the running
   // ones alone. The rail's "current" view is running plus killed plus paused,
@@ -7308,6 +7492,13 @@ async function refreshSessions(options) {
   // response is read inside a block and the signature is built after it
   // (claunch-hwbuc.2).
   let pollDefs = null;
+  // The poll decides which cached rows to drop; the mutation patch
+  // (sessionCacheApply) decides whether a new row may enter. They are the same
+  // rule written twice on purpose: eleven harnesses evaluate this function
+  // alone, with none of the module scope around it, so a call out to a shared
+  // definition would make them all throw (claunch-j5agx review). The twin is
+  // `matchesSessionState`, and the cache harness checks both against the same
+  // cases so they cannot drift apart unnoticed.
   const matchesPollState = (session) => {
     if (state === "all") return true;
     if (state === "active") return session.status !== "exited";
@@ -7341,15 +7532,42 @@ async function refreshSessions(options) {
       const readOpts = {};
       if (rowKeep) readOpts.readArgs = { rows: sessionRowDigests(state) };
       if (options && options.direct) readOpts.noBatch = true;
+      // Conditional while the held version is young and belongs to this
+      // state: a 304 costs no body at all. Past SESSION_CACHE_FULL_MS (or on
+      // a tab coming back, which clears the version) this is a full read and
+      // its body replaces the cache -- the safety net.
+      //
+      // It rides the batch connection beside the row digests (claunch-j5agx
+      // re-judgement): the control socket carries per-path arguments, so the
+      // held version goes as `readArgs.etag` and the daemon answers 304 per
+      // path (`not_modified`). A read that goes over HTTP -- the first boot,
+      // or a page whose harness has no row digests -- names the same version
+      // as its If-None-Match header instead.
+      const conditional = typeof sessionCacheConditional === "function"
+        ? sessionCacheConditional(state) : null;
+      if (conditional) {
+        // A batched read names its version beside the row digests; a read
+        // that goes over HTTP (the first boot, or no row digests here) names
+        // it as the request's own header.
+        if (rowKeep && !(options && options.direct)) {
+          readOpts.readArgs.etag = conditional;
+        } else {
+          readOpts.headers = { "If-None-Match": conditional };
+        }
+      }
       const resp = await api(
         `/api/sessions?view=rail&state=${encodeURIComponent(state)}`,
         Object.keys(readOpts).length ? readOpts : undefined);
+      // Nothing changed since the version in hand: the cache already says
+      // what this answer would say (claunch-j5agx).
+      if (resp.status === 304) return;
       // An error response carries a JSON body of its own, so `resp.json()`
       // succeeds and `data.sessions` is simply absent -- which used to read as
       // "this daemon has no sessions" and empty the rail, drop every parked
       // terminal and forget every briefing (forgetDeadSessions works off this
       // very list). A failed poll must leave the page as it was.
       if (!resp.ok) return;
+      if (typeof sessionCacheNote === "function") sessionCacheNote(resp, state);
       data = await resp.json();
     } catch {
       return;
@@ -8767,6 +8985,16 @@ async function refreshSessions(options) {
   // A page opened on a session whose card was not drawn yet (armBootGoto).
   if (!cached && typeof revealBootSessionCard === "function") revealBootSessionCard();
 }
+
+/* A tab coming back may have missed a patch or a poll: the next read goes out
+   unconditional, and its body replaces the cache (the contract's "60 seconds
+   or a tab return" reset). Registered after the poll that reads it, so a
+   harness that slices app.js up to `refreshSessions` does not run this
+   against its own partial `document`. */
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  sessionCacheVersion = null;
+});
 
 /* Every role a roster row holds — the primary first, then its subroles —
    and the roster's one-word spelling of them (`leader+reviewer`). A row from
@@ -22380,6 +22608,7 @@ async function killSession(name, premerge = null) {
   const winding = !!(sessionsCache.find((s) => s.name === name) || {}).winddown;
   killUiState.set(name, "requesting");
   syncKillFeedback(name);
+  let patched = false;
   try {
     const resp = await api(
       `/api/sessions/${encodeURIComponent(name)}/kill${winding ? "?winddown=0" : ""}`,
@@ -22397,10 +22626,15 @@ async function killSession(name, premerge = null) {
                       info.error || `HTTP ${resp.status}`);
       return;
     }
+    // The answer carries the rows it changed (claunch-j5agx): patch the
+    // cache from it and redraw without the poll this button used to make.
+    if (typeof sessionCacheApply === "function") patched = sessionCacheApply(info);
     const at = sessionsCache.findIndex((s) => s.name === name);
     if (at >= 0) {
+      // The answer's changed/removed envelope is not row state.
+      const rowFields = (() => { const f = { ...info }; delete f.changed; delete f.removed; return f; })();
       sessionsCache[at] = {
-        ...sessionsCache[at], ...info,
+        ...sessionsCache[at], ...rowFields,
         winddown: info.winding_down
           ? sessionsCache[at].winddown || { since: "", issues: [] }
           : undefined,
@@ -22419,7 +22653,7 @@ async function killSession(name, premerge = null) {
   } finally {
     if (killUiState.get(name) === "requesting") killUiState.delete(name);
     syncKillFeedback(name);
-    await refreshSessions({ state: "current" });
+    await refreshSessions({ state: "current", cached: patched });
   }
 }
 
@@ -22448,6 +22682,7 @@ async function pauseSession(name) {
   // instead, and that card need not be the session on screen.
   const btn = name === currentName ? $("term-pause") : null;
   if (btn) btn.disabled = true;
+  let patched = false;
   try {
     const resp = await api(
       `/api/sessions/${encodeURIComponent(name)}/pause`, { method: "POST" }
@@ -22458,9 +22693,13 @@ async function pauseSession(name) {
                       info.error || `HTTP ${resp.status}`);
       return;
     }
+    if (typeof sessionCacheApply === "function") patched = sessionCacheApply(info);
     const at = sessionsCache.findIndex((s) => s.name === name);
     if (at >= 0) {
-      sessionsCache[at] = { ...sessionsCache[at], ...info, winddown: undefined };
+      // The answer's changed/removed envelope is not row state.
+      const rowFields = (() => { const f = { ...info }; delete f.changed; delete f.removed; return f; })();
+      sessionsCache[at] = {
+        ...sessionsCache[at], ...rowFields, winddown: undefined };
     }
     killUiState.delete(name);
   } catch (err) {
@@ -22469,7 +22708,7 @@ async function pauseSession(name) {
   } finally {
     if (btn) btn.disabled = !lifeAllows(btn);
     syncSessionKillControls(name);
-    await refreshSessions({ state: "current" });
+    await refreshSessions({ state: "current", cached: patched });
   }
 }
 
@@ -22483,6 +22722,7 @@ async function holdSession(name) {
   if (!name) return;
   const btn = name === currentName ? $("term-idle-hold") : null;
   if (btn) btn.disabled = true;
+  let patched = false;
   try {
     const resp = await api(
       `/api/sessions/${encodeURIComponent(name)}/hold`, { method: "POST" }
@@ -22493,8 +22733,13 @@ async function holdSession(name) {
                       info.error || `HTTP ${resp.status}`);
       return;
     }
+    if (typeof sessionCacheApply === "function") patched = sessionCacheApply(info);
     const at = sessionsCache.findIndex((s) => s.name === name);
-    if (at >= 0) sessionsCache[at] = { ...sessionsCache[at], ...info };
+    if (at >= 0) {
+      // The answer's changed/removed envelope is not row state.
+      const rowFields = (() => { const f = { ...info }; delete f.changed; delete f.removed; return f; })();
+      sessionsCache[at] = { ...sessionsCache[at], ...rowFields };
+    }
   } catch (err) {
     await modalInfo(`Could not hold '${name}'`,
                     err && err.message ? err.message : "request failed");
@@ -22502,7 +22747,7 @@ async function holdSession(name) {
     // A segment of the lifecycle group: re-enable it only where the state
     // still allows a hold (syncTermLife).
     if (btn) btn.disabled = !lifeAllows(btn);
-    await refreshSessions({ state: "current" });
+    await refreshSessions({ state: "current", cached: patched });
   }
 }
 
@@ -22540,11 +22785,19 @@ async function archiveSession(name) {
                     info.error || `HTTP ${resp.status}`);
     return false;
   }
+  // The archived row left the live collection: the answer names it in
+  // `removed`, and the patch takes it off the rail without a poll.
+  const patched = typeof sessionCacheApply === "function"
+    ? sessionCacheApply(info) : false;
   const at = sessionsCache.findIndex((s) => s.name === name);
-  if (at >= 0) sessionsCache[at] = { ...sessionsCache[at], ...info };
+  if (at >= 0) {
+    // The answer's changed/removed envelope is not row state.
+    const rowFields = (() => { const f = { ...info }; delete f.changed; delete f.removed; return f; })();
+    sessionsCache[at] = { ...sessionsCache[at], ...rowFields };
+  }
   // Archive changes the rail classification while the selected filter,
   // final screen, detail pane and URL remain unchanged.
-  await refreshSessions({ state: "current" });
+  await refreshSessions({ state: "current", cached: patched });
   setStatusBadge("exited");
   return true;
 }

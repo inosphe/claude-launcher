@@ -32,6 +32,16 @@ from test_daemon_e2e import _manager, _on_screen, _register_py_harness, _wait_sc
 HELD_AT = "2026-10-09T12:00:00+00:00"
 
 
+def _aside(body: dict, *keys: str) -> dict:
+    """The route's own fields, without the mutation envelope beside them.
+
+    Every session mutation also answers ``changed``/``removed`` (claunch-zfxol):
+    the rows it left behind and the collection version. An assertion about the
+    names this route reports reads those keys only.
+    """
+    return {key: body[key] for key in keys}
+
+
 def add_dead(mgr, name: str, *, held_at=None, paused_at=None) -> DeadSession:
     record = DeadSession(
         SessionDef(name=name, harness="claude", cwd="C:/work"),
@@ -240,7 +250,7 @@ def test_hold_api_skips_the_exit_hooks_and_wakes_on_use(home, tmp_path, monkeypa
             assert await names("all") == ["a0", "a1", "a2", "a3"]
             # Bulk archive and bulk respawn leave held records alone.
             body = await (await client.post("/api/sessions/archive", headers=headers)).json()
-            assert body == {"archived": [], "failed": []}
+            assert _aside(body, "archived", "failed") == {"archived": [], "failed": []}
             body = await (await client.post("/api/sessions/respawn", headers=headers)).json()
             assert body == {"respawned": [], "failed": []}
 
