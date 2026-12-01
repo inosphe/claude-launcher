@@ -83,7 +83,10 @@ TOOLS = [
             "'@in_review' addresses the "
             "members whose issue is in_review on your board. Delivery types "
             "the message into each recipient's "
-            "terminal (remote members receive it over the relay). The sender "
+            "terminal (remote members receive it over the relay). The result's "
+            "`ack` field says how this mesh treats an ack: 'receipt' records it "
+            "without typing it in, so a body sent as --type ack would never "
+            "arrive (the send is refused; use --type say or fyi). The sender "
             "is this session ($CLAUNCH_SESSION) — join the mesh first with "
             "'claunch mesh join <mesh>'."
         ),

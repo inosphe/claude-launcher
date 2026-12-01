@@ -352,7 +352,14 @@ def _cmd_send(args: argparse.Namespace) -> int:
         line += f" -- NOT READING: {', '.join(dead)} (see notice)"
     if busy:
         line += f" -- REFUSED (backlog full): {', '.join(busy)} (see notice)"
+    # The target's ack rule travels with the send result (claunch-uob9j): a
+    # sender that cannot see it guesses from whatever note it last read.
+    ack = result.get("ack")
+    if ack:
+        line += f" -- ack: {ack}"
     print(line)
+    if result.get("ack_warning"):
+        print(f"warning: {result['ack_warning']}")
     _print_notice(result)
     _print_relay(result.get("relay"))
     return 0
