@@ -214,6 +214,34 @@ stdio MCP·CLI는 `CLAUNCH_SESSION`이 같은 환경의 세션 토큰(`CLAUNCH_M
 변경 전 데몬) 이 데몬 프로세스가 기동 backfill을 아직 돌리지 않았으면 거절하지 않고
 시작 응답의 `access_check`에 경고만 싣는다.
 
+#### 노드 진입 검사와 종료 대조 (claunch-fnu6g D)
+
+작업 트리를 쓰는 작업(위의 `TREE_WRITE_EFFECTS`)과 `git.worktree` 작업에는
+`cflow2/tree_guard.py`의 검사가 붙는다.
+
+진입: 런의 cwd가 linked worktree이면 그 트리의 기록(`daemon/tree_access.py`가 쓰는
+`trees.json`)을 읽어 드라이버가 owner이거나 co-writer grant를 가진 세션인지 본다.
+아니면 작업을 시작하지 않고 `fail` outcome의 reason에 그 사실을 적는다. 문구에는
+owner의 이름과 rw를 얻는 길(대시보드 세션 상세 패널의 ro/rw, 이 트리에 대한
+co-writer grant)을 적고 재시도를 안내하지 않는다. main checkout은 owner가 없으므로
+이 소유 검사에서 빠지고(D9) 세션 ro/rw 검사만 적용한다. 기록이 없는 linked
+worktree도 거절하지 않는다. 거절은 이 데몬 인스턴스가 backfill
+(`tree_access.STATE.enforced`)을 끝낸 뒤에만 서고, 권한 값은 런 시작 검사와 같은
+문(`cflow2/access_gate.lookup`)에서 읽는다.
+
+co-writer는 `git.commit`·`git.branch` 효과를 선언한 작업에 진입할 수 없다(D6).
+owner는 둘 다 쓸 수 있다.
+
+종료: 진입 때 HEAD 커밋, 체크아웃된 브랜치 이름, index 트리(`git write-tree`)를
+찍고 작업이 끝날 때 같은 값을 대조한다(D4). 그 작업의 effects가 허용하지 않는
+변화만 위반이다 — `git.commit`은 HEAD·index, `git.branch`는 HEAD·브랜치 이름,
+`git.rebase`·`git.merge`는 HEAD·index를 허용한다. 위반은 작업의 outcome을 바꾸지
+않고 두 곳에 같은 문구로 남는다: 드라이버의 그 호출을 `FlowError`로 끝내는
+`Run.deferred_error`, 그리고 런 상태 `tree_violations`를 읽어 만드는 대시보드
+카드(`daemon/cflow2_clock.py`). 미커밋 작업 트리 변경은 대조에 쓰지 않는다
+(D4′: co-writer가 있으면 누구 것인지 구분할 수 없다). `git.worktree` 작업은 진입
+검사가 면제되고, 원래 트리의 세 값이 그대로여야 한다(C).
+
 #### 시작의 차트 스냅샷과 이벤트 루프 (claunch-5jwx2)
 
 `runtime.start`는 슬롯 락을 잡은 채 런의 `chart.json` 스냅샷을 먼저 쓰고 그다음

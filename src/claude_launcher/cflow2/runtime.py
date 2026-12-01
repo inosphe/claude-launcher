@@ -898,6 +898,12 @@ def _new_instance(r: Run, node: ir.Node, parent: Optional[str], role: str,
 
 
 def _enter_body(r: Run, iid: str, node: ir.Node) -> None:
+    # claunch-fnu6g D: a node that writes the tree needs its owner here, and
+    # its HEAD/branch/index are captured for the exit comparison.
+    err = _tree_guard_enter(r, iid, node)
+    if err:
+        _complete(r, iid, ir.OUTCOME_FAIL, {"reason": err})
+        return
     # doc 4.5: do (at enter) -> triggers (at enter) -> the body
     err = _apply_effects(r, iid, node, AT_ENTER)
     if err:
@@ -909,6 +915,63 @@ def _enter_body(r: Run, iid: str, node: ir.Node) -> None:
     if node.executor and node.executor != [ir.EXEC_INLINE] and _delegate(r, iid):
         return
     _ENTER[node.type](r, iid, node)
+
+
+# -- the tree-write guard (claunch-fnu6g D) ------------------------------------
+
+
+def _tree_guard_enter(r: "Run", iid: str, node: ir.Node) -> Optional[str]:
+    """The refusal text when a tree-write node may not start here, else None;
+    captures the tree facts the exit comparison reads."""
+    from . import tree_guard
+
+    if not tree_guard.watches(node):
+        return None
+    refusal = tree_guard.entry_refusal(node, driver_of(r.state), str(r.store.cwd))
+    if refusal:
+        _record_tree_violation(r, iid, node, "entry", refusal)
+        r.emit("tree_violation", kind="entry", node=node.id, instance=iid,
+               message=refusal)
+        return refusal
+    snap = tree_guard.snapshot(str(r.store.cwd))
+    if snap:
+        r.inst[iid].setdefault("frame", {})["tree_guard"] = snap
+    return None
+
+
+def _tree_guard_exit(r: "Run", iid: str, node: ir.Node) -> Optional[str]:
+    """The violation text when the node changed what its effects do not
+    permit, else None. A node entered before this check existed has no
+    snapshot and is not compared."""
+    from . import tree_guard
+
+    before = (r.inst.get(iid) or {}).get("frame", {}).get("tree_guard")
+    if not before:
+        return None
+    effects = tree_guard.effects_of(node)
+    changes = tree_guard.compare(before, tree_guard.snapshot(str(r.store.cwd)), effects)
+    if not changes:
+        return None
+    message = tree_guard.violation_text(node, effects, changes)
+    _record_tree_violation(r, iid, node, "exit", message, changes)
+    r.emit("tree_violation", kind="exit", node=node.id, instance=iid,
+           changes=changes, message=message)
+    return message
+
+
+def _record_tree_violation(r: "Run", iid: str, node: ir.Node, kind: str,
+                           message: str, changes: Optional[List[str]] = None) -> None:
+    """One record per violation, kept in the run state: the dashboard card
+    (``daemon/cflow2_clock.py``) reads the ones it has not shown yet."""
+    rec: Dict[str, Any] = {
+        "kind": kind, "node": node.id, "instance": iid,
+        "label": node.label or node.id, "at": store_mod.utcnow(),
+        "effects": [str(e) for e in (node.get("effects") or [])],
+        "message": message,
+    }
+    if changes:
+        rec["changes"] = list(changes)
+    r.state.setdefault("tree_violations", []).append(rec)
 
 
 # -- the run-wide visit limit (chart meta ``max_visits``) ----------------------
@@ -1961,6 +2024,11 @@ def _complete(r: Run, iid: str, outcome: str, value: Any, handled: bool = False)
     if node.type == ir.T_WAIT and node.get("seconds_pace"):
         _seconds_step_after(r, node, outcome)
     if not handled:
+        # claunch-fnu6g D4: HEAD, branch and index against the entry snapshot.
+        # Recorded and reported; the node's own outcome is left as it is.
+        violation = _tree_guard_exit(r, iid, node)
+        if violation and not r.deferred_error:
+            r.deferred_error = violation
         key = node_key(node)
         r.state.setdefault("result", {})[key] = {"outcome": outcome, "value": value}
         own = value
