@@ -90,12 +90,12 @@ def test_the_worker_v2_has_no_browser_nodes_or_exit_six_route():
 
 
 def test_the_worker_v2_says_where_the_harnesses_are_judged(tmp_path):
-    """The targeted test step carries the test-policy section on where the
-    harnesses are judged, inlined at compile time (claunch-5flfc); the
+    """The targeted test step carries the test-policy section on what a targeted
+    run does with the harnesses, inlined at compile time (claunch-5flfc); the
     expected text is read from the pack, not restated here."""
     path = WORKFLOWS / "v2/improv-worker-v2.yaml"
     chart = frontend.compile_file(path, resolve_include=lambda n: layers.find(n, str(tmp_path)),
                                   resolve_pack=layers.pack_resolver(str(tmp_path)))
-    section = prompt_packs.sections(prompt_packs.shipped("test-policy"))["browser-post-landing"]
+    section = prompt_packs.sections(prompt_packs.shipped("test-policy"))["browser-not-in-targeted"]
     [step] = [n for nid, n in chart.nodes.items() if nid.endswith("targeted-test")]
     assert section.text in step.get("prompt")

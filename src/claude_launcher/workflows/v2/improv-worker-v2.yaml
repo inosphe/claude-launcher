@@ -3854,8 +3854,8 @@ nodes:
 
       ── 브라우저 하네스 (claunch-ry8in, claunch-rq1x6) ──
       영수증의 `browser.required`(변경이 하네스에 닿는가)를 보고의 env에 옮긴다.
-      하네스의 규칙은 아래 팩 절이다.
-      ${pack:test-policy#browser-post-landing}
+      표적 실행에 해당하는 하네스 규칙은 아래 팩 절이다.
+      ${pack:test-policy#browser-not-in-targeted}
 
       ── 시간 예산 (claunch-hnv43) ──
       출력의 `budget  :` 줄과 영수증의 `budget` 필드가 예산 값, 뺀 모듈(`dropped`),

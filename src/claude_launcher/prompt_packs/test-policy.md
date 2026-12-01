@@ -310,19 +310,28 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
   착지 경로에서는 돌리지 않는다. 판정은 착지 후 실행(절 「브라우저 하네스는 착지 게이트를
   정하지 않는다」, `#browser-post-landing`)이 하네스별 직전 측정값과 비교해 한다.
 
-### 브라우저 하네스는 착지 게이트를 정하지 않는다 — 착지 뒤에 판정한다 {#browser-post-landing}
+### 표적 실행은 브라우저 하네스를 돌리지 않는다 {#browser-not-in-targeted}
 
-하네스의 판정은 같은 트리에서도 실행마다 바뀐다(15 s `waitForFunction` 예산, 원인
-미상). 그래서 착지 경로(`changed_tests` 표적 실행, self-merge 게이트, `merge_ready`)와
-T2 스윕(`tools/sweep.py`, claunch-x221m)은 하네스를 돌리지 않고 기다리지도 않는다. 사용자 결정(th-19b1e5, claunch-rq1x6): job이
-워크플로를 세우지 않는다. base 실행·3회 반복·재시도는 하지 않는다. 대기 시간에는
-상한을 둔다.
+표적 실행(`changed_tests`)은 하네스를 돌리지 않고 기다리지도 않는다. 모든 명령은
+`-m`을 단다: 꼬리 제외(`not slow_tail`) 또는 꼬리를 올린 실행의 `not browser`.
+`--list`가 출력하는 명령도 같다.
 
-- `changed_tests`의 모든 명령은 `-m`을 단다: 꼬리 제외(`not slow_tail`) 또는 꼬리를
-  올린 실행의 `not browser`. `--list`가 출력하는 명령도 같다.
 - 영수증에 `browser: {run: false, reason: "separate job", required: <변경이 하네스에
   닿는가>, command: <손으로 돌리는 명령>}`이 실린다. `required`가 `null`이면 모름이고
   `false`와 다르다.
+- green 표적 영수증은 하네스에 대한 판정을 담지 않는다. 판정은 착지 후 job이 한다
+  (절 「브라우저 하네스는 착지 게이트를 정하지 않는다」, `#browser-post-landing`).
+- 손으로 돌린 하네스 결과는 착지 근거로 쓰지 않는다.
+- 착지 절차는 하네스를 기다리지 않는다(사용자 결정 th-19b1e5).
+
+### 브라우저 하네스는 착지 게이트를 정하지 않는다 — 착지 뒤에 판정한다 {#browser-post-landing}
+
+하네스의 판정은 같은 트리에서도 실행마다 바뀐다(15 s `waitForFunction` 예산, 원인
+미상). 그래서 T2 스윕(`tools/sweep.py`, claunch-x221m)은 하네스를 돌리지 않고, 착지 경로는
+하네스를 기다리지 않는다(표적 실행의 규칙은 절 「표적 실행은 브라우저 하네스를 돌리지
+않는다」, `#browser-not-in-targeted`). job은 워크플로를 세우지 않는다(claunch-rq1x6).
+base 실행·3회 반복·재시도는 하지 않는다. 대기 시간에는 상한을 둔다.
+
 - `merge_ready`는 하네스에 닿는 브랜치에 `browser: not run here ...` 정보 줄을 붙인다.
   이 줄은 종료 코드를 바꾸지 않는다. 종전의 exit 6(browser job 막힘)과
   `--browser-skip`은 없어졌다. `--browser-skip`은 옛 워크플로 사본을 위해 인자로만
