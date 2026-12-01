@@ -40,8 +40,8 @@ async def _landed_history(tmp_path, w: WindowManager) -> list:
     """The log once the manager's rewrite has landed.
 
     A record made under a running loop may schedule the whole-log rewrite on
-    the background pool (claunch-4tpku); a fresh manager always does on its
-    first record, since it has never pruned. The row is in memory at once but
+    the background pool (claunch-4tpku) once an hour has passed since the
+    last prune (claunch-n95vg.2). The row is in memory at once but
     reaches the file only when that rewrite lands, so reading the file right
     after the record finds it empty (claunch-9f98d). One yield lets the
     scheduled task take its snapshot; then this waits out the write.

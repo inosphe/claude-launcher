@@ -810,7 +810,14 @@ class WindowManager:
         # estimate() answers per (cls, label) from here; every place that
         # changes _history rebinds it to a fresh dict (claunch-9fiyj).
         self._estimates: Dict[Tuple[str, str], Optional[dict]] = {}
-        self._history_pruned_at = 0.0
+        # The hourly whole-log rewrite counts from construction: _load_history
+        # already drops expired lines when it reads the file, so a fresh
+        # manager has nothing to compact. Starting at 0.0 made the first
+        # record of every manager on a host up for over an hour take the
+        # rewrite branch, whose write is a background task under a running
+        # loop -- the line reached the file only after that task ran
+        # (claunch-n95vg.2).
+        self._history_pruned_at = time.monotonic()
         self._history_sig: Optional[Tuple[int, int]] = None
         # A rewrite is serialising the whole log (9,008 rows, 5.8 MB on the
         # machine this was measured on) and that ran on the event loop. It is
