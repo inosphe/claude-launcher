@@ -702,6 +702,8 @@ async function flushPrefersSocketThenFallsBack() {
       slice("apiFetch"),
       slice("budgeted"),
       slice("batchResponse"),
+      slice("headerBag"),
+      slice("notModifiedResponse"),
       slice("batchResponses"),
       slice("batchKeptResponse"),
       slice("batchKeep"),

@@ -498,10 +498,21 @@ class SharedReads:
         return None
 
     def publish(self, name: str, key: tuple, response) -> Optional[_Stored]:
-        """Store a builder's answer, unless a write landed while it built."""
+        """Store a builder's answer, unless a write landed while it built.
+
+        The answer is captured with the same rule the request path uses
+        (:data:`ETAG_READS`), because a published answer is served instead
+        of the route's own: without the ``ETag`` here, every warmed answer a
+        dashboard receives would come without its collection version, and a
+        poller's ``If-None-Match`` could never match (claunch-j5agx review --
+        measured on the live daemon as ``served`` with no ``ETag``).
+        :meth:`stored_etag` reads that header back for the mutation
+        envelope, so it is the same value in both directions.
+        """
         done_at = self.clock()
         generation = self._generation_of(name)
-        stored = _capture(response, generation, done_at)
+        stored = _capture(response, generation, done_at,
+                          etag=name in ETAG_READS)
         if stored.status != 200:
             return None
         with self._lock:

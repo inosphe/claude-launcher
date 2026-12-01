@@ -88,7 +88,7 @@ def test_a_json_route_is_handed_through_as_text(home):
                                                "paths": ["/api/health"]})
             finally:
                 api_mod._batch_one = real
-            assert len(seen) == 1 and isinstance(seen[0], JSONText)
+            assert len(seen) == 1 and isinstance(seen[0].payload, JSONText)
             assert data["errors"] == {}
             assert data["answers"]["/api/health"].keys() == json.loads(direct).keys()
         finally:

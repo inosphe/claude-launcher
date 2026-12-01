@@ -2538,7 +2538,7 @@ async def h_batch(request: web.Request) -> web.Response:
             errors[raw] = "a batch cannot carry a batch"
             continue
         try:
-            answers[raw] = await _batch_one(template, raw)
+            answers[raw] = (await _batch_one(template, raw)).payload
         except _ReadRefused as exc:
             errors[raw] = exc.message
             statuses[raw] = exc.status
@@ -2598,11 +2598,19 @@ async def _batch_one(template: web.Request, path: str, args: Optional[dict] = No
     ``args`` is what a control read sent for this path beside it
     (``read_args``, see :func:`h_control_ws`); a route reads it with
     ``request.get("read_args")``. A direct GET never has it, so a route must
-    answer in full without it.
+    answer in full without it. Two keys are the transport's rather than a
+    route's: ``etag`` becomes the request's ``If-None-Match`` (the socket has
+    no per-path headers, so a conditional read names its version here), and
+    the answer's own ``ETag`` comes back in :class:`_CarriedRead`.
     """
     sub = template.clone(rel_url=path)
     if isinstance(args, dict):
         sub["read_args"] = args
+        etag = args.get("etag")
+        if isinstance(etag, str) and etag:
+            headers = {pair[0]: pair[1] for pair in sub.headers.items()}
+            headers["If-None-Match"] = etag
+            sub = sub.clone(headers=headers)
     match = await template.app.router.resolve(sub)
     handler = getattr(match, "handler", None)
     if handler is None or getattr(match, "http_exception", None) is not None:
@@ -2614,15 +2622,39 @@ async def _batch_one(template: web.Request, path: str, args: Optional[dict] = No
     match.add_app(template.app)
     response = await handler(sub)
     status = getattr(response, "status", 200)
+    if status == 304:
+        return _CarriedRead(etag=response.headers.get("ETag"),
+                            not_modified=True)
     if status >= 400:
         raise _ReadRefused(status, _refusal_message(response))
+    etag = response.headers.get("ETag")
     payload = getattr(response, "body", None)
     if payload is None:
-        return None
+        return _CarriedRead(etag=etag)
     text = bytes(payload).decode("utf-8")
     if getattr(response, "content_type", None) == "application/json":
-        return JSONText(text)
-    return json.loads(text)
+        return _CarriedRead(JSONText(text), etag)
+    return _CarriedRead(json.loads(text), etag)
+
+
+class _CarriedRead:
+    """One carried read's answer: its payload, version, and 304.
+
+    ``payload`` is what the route wrote (``None`` when it wrote no body);
+    ``etag`` is the collection version the answer carries, when it carries
+    one (:data:`shared_reads.ETAG_READS`); ``not_modified`` is the route
+    saying the caller's ``If-None-Match`` still holds, in which case there is
+    no body and the caller keeps what it already has (claunch-j5agx: the
+    version and the row digests ride the socket together, so a poll that
+    changed nothing costs neither the delta nor the full answer).
+    """
+
+    __slots__ = ("payload", "etag", "not_modified")
+
+    def __init__(self, payload=None, etag=None, not_modified=False) -> None:
+        self.payload = payload
+        self.etag = etag
+        self.not_modified = not_modified
 
 
 #: How long a control socket waits between heartbeats. Same value the
@@ -2675,7 +2707,12 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
       out (see :func:`_read_hashes`). ``"spans": true`` adds where each
       answer's text sits in the reply (see :func:`_with_answers`).
       ``"args": {path: {...}}`` hands a route arguments that do not belong in
-      its path (see :func:`_batch_one`): the sessions rail's row digests.
+      its path (see :func:`_batch_one`): the sessions rail's row digests, and
+      the collection version it holds as ``etag`` (the frame has no per-path
+      headers, so a conditional read names its version here). The reply
+      carries the version each answer holds in ``etags`` (path -> ``ETag``)
+      and, in ``not_modified``, the paths whose version still matched --
+      no body for those, and the page keeps what it has (claunch-j5agx).
 
     Frames, server to client, unasked:
 
@@ -2715,7 +2752,7 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
     async def answer_read(frame: dict) -> None:
         known = frame.get("hashes")
         try:
-            answers, errors, statuses = await _control_read(
+            answers, errors, statuses, etags, not_modified = await _control_read(
                 template, frame.get("paths"), frame.get("args")
             )
         except asyncio.CancelledError:
@@ -2723,12 +2760,17 @@ async def h_control_ws(request: web.Request) -> web.WebSocketResponse:
         except Exception as exc:  # noqa: BLE001 -- one read, not the socket
             log.debug("control read failed", exc_info=True)
             answers, errors, statuses = {}, {"": repr(exc)}, {}
+            etags, not_modified = {}, []
         head = {
             "type": "read_result",
             "id": frame.get("id"),
             "errors": errors,
             "statuses": statuses,
         }
+        if etags:
+            head["etags"] = etags
+        if not_modified:
+            head["not_modified"] = not_modified
         if isinstance(known, dict):
             hashes, unchanged = _read_hashes(answers, known)
             head["hashes"] = hashes
@@ -2929,28 +2971,35 @@ def _read_hashes(answers: dict, known: dict) -> tuple[dict, list]:
 
 async def _control_read(
     template: web.Request, paths, args=None,
-) -> tuple[dict, dict, dict]:
+) -> tuple[dict, dict, dict, dict, list]:
     """The read half of :func:`h_control_ws`, with the same rules as a batch.
 
     Kept beside the socket rather than shared with :func:`h_batch` at the
     top: what the two have in common is :func:`_batch_one`, and that is
     already the part where a payload could drift. The validation above it is
     six lines that read better twice than they would behind a third name.
+
+    Returns ``(answers, errors, statuses, etags, not_modified)``: the
+    collection version each answer carries (path -> ETag), and the paths the
+    route answered 304 for because the version the caller sent still holds
+    (claunch-j5agx). A path in ``not_modified`` has no answer body.
     """
     answers: dict = {}
     errors: dict = {}
     statuses: dict = {}
+    etags: dict = {}
+    not_modified: list = []
     if not isinstance(paths, list) or not paths:
-        return answers, {"": "paths must be a non-empty list"}, statuses
+        return answers, {"": "paths must be a non-empty list"}, statuses, etags, not_modified
     if len(paths) > BATCH_MAX:
-        return answers, {"": f"at most {BATCH_MAX} paths per read"}, statuses
+        return answers, {"": f"at most {BATCH_MAX} paths per read"}, statuses, etags, not_modified
     for raw in paths:
         if not isinstance(raw, str) or not raw.startswith("/api/"):
             errors[str(raw)] = "only this daemon's /api/ paths"
             continue
         extra = args.get(raw) if isinstance(args, dict) else None
         try:
-            answers[raw] = await (
+            result = await (
                 _batch_one(template, raw, extra) if isinstance(extra, dict)
                 else _batch_one(template, raw)
             )
@@ -2963,7 +3012,14 @@ async def _control_read(
         except Exception as exc:  # noqa: BLE001 -- one bad read, eight good
             log.debug("control read %s failed", raw, exc_info=True)
             errors[raw] = repr(exc)
-    return answers, errors, statuses
+        else:
+            if result.etag:
+                etags[raw] = result.etag
+            if result.not_modified:
+                not_modified.append(raw)
+            else:
+                answers[raw] = result.payload
+    return answers, errors, statuses, etags, not_modified
 
 
 async def h_connections(request: web.Request) -> web.Response:

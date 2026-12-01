@@ -1199,6 +1199,11 @@ function controlAnswer(msg, raw) {
     statuses: msg.statuses || {},
     hashes: msg.hashes || null,
     unchanged: Array.isArray(msg.unchanged) ? msg.unchanged : [],
+    // The collection version each answer carries, and the paths the daemon
+    // answered 304 for (claunch-j5agx). The frame has no headers, so both
+    // arrive as data.
+    etags: msg.etags && typeof msg.etags === "object" ? msg.etags : null,
+    notModified: Array.isArray(msg.not_modified) ? msg.not_modified : [],
     text: (path) => {
       const span = spans && spans[path];
       if (!Array.isArray(span)) return null;
@@ -1841,6 +1846,19 @@ let batchPending = null;       // path -> [{resolve, reject}], while one is open
    reports one (`statuses`), because callers branch on it: the briefing card
    tells 400 "not configured" and 404 "no record" from a 502 failure. 502 is
    what is left when the read failed without a route status (claunch-authx). */
+/* The version a batched answer carries, in the shape a fetch Response's
+   headers have. A batch request carries no HTTP headers and its answer no
+   header bag, so the daemon sends the collection version beside the answer
+   (`etags`, see controlAnswer) and it is handed over here as
+   `resp.headers.get("ETag")` -- what the poll's own version bookkeeping
+   reads, unchanged for both transports (claunch-j5agx). An answer without a
+   version gets no bag at all: its absence is what says "this says nothing
+   about the collection", which is not the same as "the collection has no
+   version". */
+function headerBag(etag) {
+  return { get: (name) => (String(name).toLowerCase() === "etag" ? etag || null : null) };
+}
+
 /* The answer is handed over as the object the reply was parsed into,
    rather than encoded to text and parsed again (claunch-4thlk.4: the two
    were 31ms and 32ms of one dashboard trace). That object belongs to the
@@ -1848,12 +1866,12 @@ let batchPending = null;       // path -> [{resolve, reject}], while one is open
    the same answer gets its own copy, parsed from `text` -- the answer's
    text as it arrived, or encoded once from the object before it is given
    away (see batchResponses). Like a fetch Response, read it once. */
-function batchResponse(payload, ok, status, text) {
+function batchResponse(payload, ok, status, text, etag) {
   const value = payload === undefined ? null : payload;
   let body = typeof text === "string" ? text : null;
   let given = false;
   const encoded = () => (body === null ? (body = JSON.stringify(value)) : body);
-  return {
+  const resp = {
     ok,
     status: ok ? 200 : (Number.isInteger(status) && status >= 400 ? status : 502),
     batched: true,
@@ -1863,29 +1881,50 @@ function batchResponse(payload, ok, status, text) {
     },
     text: async () => encoded(),
   };
+  if (etag) resp.headers = headerBag(etag);
+  return resp;
+}
+
+/* The daemon answered 304: the version this page sent still holds, so the
+   cache already says what this read would say and the poll keeps it as it
+   is. Shaped like a fetch Response's 304 so the poll's own
+   `resp.status === 304` branch handles both transports (the HTTP read and
+   the socket's `not_modified`, claunch-j5agx). */
+function notModifiedResponse(etag) {
+  const resp = {
+    ok: true,
+    status: 304,
+    batched: true,
+    json: async () => null,
+    text: async () => "",
+  };
+  if (etag) resp.headers = headerBag(etag);
+  return resp;
 }
 
 /* One answer for `count` callers: the first gets the parsed object, the
    rest a copy parsed from the text -- encoded here, before the object is
    given away, when the reply did not carry it. */
-function batchResponses(payload, count, text) {
-  if (count <= 1) return [batchResponse(payload, true, undefined, text)];
+function batchResponses(payload, count, text, etag) {
+  if (count <= 1) return [batchResponse(payload, true, undefined, text, etag)];
   const body = typeof text === "string"
     ? text : JSON.stringify(payload === undefined ? null : payload);
-  const out = [batchResponse(payload, true, undefined, body)];
-  while (out.length < count) out.push(batchKeptResponse(body));
+  const out = [batchResponse(payload, true, undefined, body, etag)];
+  while (out.length < count) out.push(batchKeptResponse(body, etag));
   return out;
 }
 
 /* An answer this page kept as text: a fresh object on every read of it. */
-function batchKeptResponse(text) {
-  return {
+function batchKeptResponse(text, etag) {
+  const resp = {
     ok: true,
     status: 200,
     batched: true,
     json: async () => JSON.parse(text),
     text: async () => text,
   };
+  if (etag) resp.headers = headerBag(etag);
+  return resp;
 }
 
 /* The answers kept for the next conditional read (claunch-4thlk.2): path ->
@@ -1932,10 +1971,13 @@ function batchKeep(path, hash, text) {
 
 function batchable(path, opts) {
   if (opts.noBatch) return false;   // the fallback path, so it cannot re-queue
-  // A batch request carries no per-path headers, and its answer carries none
-  // either (batchResponse). A read whose caller named headers -- the rail
-  // poll's `If-None-Match` (claunch-j5agx) -- needs both, so it goes over HTTP
-  // where `apiFetch` passes the request init straight to `fetch`.
+  // A batch request carries no per-path headers (`/api/batch` takes paths
+  // only), so a read that names one goes over HTTP, where `apiFetch` passes
+  // the request init straight to `fetch`. The rail poll's condition does not
+  // need this: the control socket carries per-path arguments, and its version
+  // travels there (`readArgs.etag`, claunch-j5agx). These remain the reads
+  // that do name headers -- the first boot, and a page whose harness has no
+  // row digests.
   if (opts.headers) return false;
   const method = (opts.method || "GET").toUpperCase();
   if (method !== "GET" || opts.body) return false;
@@ -1982,9 +2024,9 @@ async function batchFlush() {
     });
   };
   // A good answer goes to each waiter as its own response (batchResponses).
-  const settleAnswer = (path, payload, text) => {
+  const settleAnswer = (path, payload, text, etag) => {
     const waiting = pending.get(path) || [];
-    const responses = batchResponses(payload, waiting.length, text);
+    const responses = batchResponses(payload, waiting.length, text, etag);
     waiting.forEach((waiter, i) => waiter.resolve(responses[i]));
   };
   // A set larger than the endpoint takes goes out the ordinary way rather
@@ -2045,19 +2087,25 @@ async function batchFlush() {
   if (answers !== null) {
     const unchanged = new Set((carried && carried.unchanged) || []);
     const hashes = (carried && carried.hashes) || {};
+    const etags = (carried && carried.etags) || {};
+    const notModified = new Set((carried && carried.notModified) || []);
     for (const path of paths) {
-      if (unchanged.has(path) && held.has(path)) {
+      if (notModified.has(path)) {
+        // The daemon said the version this page sent still holds: no body,
+        // and the poll keeps the cache it has (a patched row stays patched).
+        settle(path, notModifiedResponse(etags[path]));
+      } else if (unchanged.has(path) && held.has(path)) {
         const text = held.get(path).text;
         batchKeep(path, held.get(path).hash, text);
         for (const waiter of pending.get(path) || []) {
-          waiter.resolve(batchKeptResponse(text));
+          waiter.resolve(batchKeptResponse(text, etags[path]));
         }
       } else if (Object.prototype.hasOwnProperty.call(answers, path)) {
         const text = carried && carried.text ? carried.text(path) : null;
         if (typeof hashes[path] === "string" && typeof text === "string") {
           batchKeep(path, hashes[path], text);
         }
-        settleAnswer(path, answers[path], text);
+        settleAnswer(path, answers[path], text, etags[path]);
       } else {
         settle(path, batchResponse(
           { error: errors[path] || errors[""] || "not answered" }, false, statuses[path]
@@ -7318,21 +7366,29 @@ async function railEndedPage() {
      the 60-second safety net the contract asks for, so a patch that was
      missed is right again within a minute rather than never.
    - the version is the collection's own bytes hashed, so ordering has no
-     meaning (contract rev 2 item 4): an answer whose version equals the one
-     held says the collection is the one already in the cache, and applying
-     its rows again is the idempotent case -- the patch leaves the cache where
-     it was and no redraw is asked for. */
-/* The conditional read cannot ride the batch connection: a batch request
-   carries no per-path headers and its answer carries no headers (batchable,
-   batchResponse), so the version would never reach the server and a 304 could
-   never come back. `batchable` therefore refuses a request that names headers,
-   which sends this one read over HTTP with its `If-None-Match` intact. */
+     meaning (contract rev 2 item 4). The server reports the version of the
+     answer it held when the write happened -- the state just BEFORE it --
+     so an answer repeating a version already held is the ordinary case, not
+     a repeat: a patch that arrives right after a poll carries the version
+     the poll gave it. The rows and `removed` are absolute values (the final
+     state of each row, and the names that left), so applying them again is
+     idempotent by construction; the version is compared to nothing
+     (claunch-j5agx re-judgement: the earlier "equal version means repeat"
+     skip cancelled every normal patch). */
+/* The version the poll sends is `readArgs.etag`, not a header: the control
+   socket carries per-path arguments and no per-path headers, so the version
+   and the row digests travel together and the daemon answers 304 per path
+   (`not_modified`, claunch-j5agx re-judgement). A read that goes over HTTP
+   still names its version as `If-None-Match`; `batchable` keeps any read
+   that names headers off the batch path. */
 const SESSION_CACHE_FULL_MS = 60 * 1000;
 let sessionCacheVersion = null;
 let sessionCacheVersionAt = 0;
 let sessionCacheVersionState = "";
 
-/* The `If-None-Match` value for this state's read, or null for a full one. */
+/* The version to send for this state's read, or null for a full one -- the
+   `readArgs.etag` of a batched read, or the `If-None-Match` header of one
+   that goes over HTTP. */
 function sessionCacheConditional(state, now = Date.now()) {
   if (!sessionCacheVersion) return null;
   if (sessionCacheVersionState !== (state || "current")) return null;
@@ -7359,18 +7415,18 @@ function sessionCacheNote(resp, state) {
 
 /* Patch the cache from a mutation's answer: the changed rows replace what is
    held for their names, `removed` drops theirs. Returns whether anything was
-   applied, so a caller can draw without a network poll when it can. */
+   applied, so a caller can draw without a network poll when it can.
+
+   The rows are the daemon's final state of each name and `removed` is a set
+   of names that left, so applying the same answer twice lands on the same
+   cache; there is no version comparison here (see the comment on the
+   version bookkeeping above). */
 function sessionCacheApply(data) {
   if (!data || typeof data !== "object") return false;
   const entry = data.changed && data.changed.sessions;
   if (!entry) return false;
   const rows = Array.isArray(entry.rows) ? entry.rows : [];
   const removed = Array.isArray(data.removed) ? data.removed : [];
-  // The same version as the one held is the contract's idempotent case: the
-  // collection is the one already in the cache, so this answer is a repeat
-  // (a no-op mutation, or one whose patch already landed). Nothing moves and
-  // nothing is redrawn.
-  if (entry.version && entry.version === sessionCacheVersion) return false;
   // The live rail is what a patch feeds; before any poll has stored a
   // version, that is still the set a new row has to belong to.
   const state = sessionCacheVersionState || "current";
@@ -7480,9 +7536,25 @@ async function refreshSessions(options) {
       // state: a 304 costs no body at all. Past SESSION_CACHE_FULL_MS (or on
       // a tab coming back, which clears the version) this is a full read and
       // its body replaces the cache -- the safety net.
+      //
+      // It rides the batch connection beside the row digests (claunch-j5agx
+      // re-judgement): the control socket carries per-path arguments, so the
+      // held version goes as `readArgs.etag` and the daemon answers 304 per
+      // path (`not_modified`). A read that goes over HTTP -- the first boot,
+      // or a page whose harness has no row digests -- names the same version
+      // as its If-None-Match header instead.
       const conditional = typeof sessionCacheConditional === "function"
         ? sessionCacheConditional(state) : null;
-      if (conditional) readOpts.headers = { "If-None-Match": conditional };
+      if (conditional) {
+        // A batched read names its version beside the row digests; a read
+        // that goes over HTTP (the first boot, or no row digests here) names
+        // it as the request's own header.
+        if (rowKeep && !(options && options.direct)) {
+          readOpts.readArgs.etag = conditional;
+        } else {
+          readOpts.headers = { "If-None-Match": conditional };
+        }
+      }
       const resp = await api(
         `/api/sessions?view=rail&state=${encodeURIComponent(state)}`,
         Object.keys(readOpts).length ? readOpts : undefined);

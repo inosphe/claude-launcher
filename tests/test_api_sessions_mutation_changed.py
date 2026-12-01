@@ -24,6 +24,7 @@ import sys
 import time
 
 from claude_launcher import lineage, profile, store
+from claude_launcher.daemon import api as api_mod
 from claude_launcher.daemon.api import build_app
 from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import SessionManager
@@ -108,6 +109,44 @@ def test_a_create_reports_the_new_row_and_the_collection_version(home, tmp_path)
             resp = await client.get(RAIL, headers={**BEARER,
                                                    "If-None-Match": version})
             assert resp.status in (200, 304), await resp.text()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_published_answer_reports_the_version_it_serves(home, tmp_path):
+    """The builder publishes the rail answer; a mutation reports that ETag.
+
+    claunch-j5agx review: ``publish()`` captured the bytes without an ETag,
+    so on the live daemon the warmed answer was served with no version, the
+    poller never held one, and ``collection_version`` fell back to a cold
+    build for every mutation.
+    """
+    _register_py_harness()
+
+    async def run():
+        client, mgr = await _serve(tmp_path)
+        try:
+            mgr.create(SessionDef(name="held", harness="py", cwd=str(tmp_path)))
+            reads = client.app["shared_reads"]
+            key = ("sessions", "/api/sessions",
+                   (("state", "current"), ("view", "rail")))
+            published = reads.publish(
+                "sessions", key, api_mod.json_response({"sessions": []}))
+            assert published is not None
+            version = reads.stored_etag(key)
+            assert version, "a published answer carries no ETag"
+            # What a dashboard receives is the published bytes.
+            served = await client.get(RAIL, headers=BEARER)
+            assert served.headers.get("X-Claunch-Shared-Read") == "served"
+            assert served.headers.get("ETag") == version
+            await served.text()
+            resp = await client.post("/api/sessions/held/hold?pin=1",
+                                     headers=BEARER)
+            body = await resp.json()
+            assert resp.status == 200, body
+            assert _changed(body)["version"] == version
         finally:
             await client.close()
 

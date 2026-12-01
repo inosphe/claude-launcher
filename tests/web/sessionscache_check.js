@@ -3,15 +3,20 @@
 
    Two things the page now assumes, each of which fails quietly:
 
-   - the poll carries `If-None-Match` with the version it holds and treats a
-     `304` as "the cache already says this". A page that keeps sending the
-     conditional header past the 60-second window, or across a state that
-     version does not describe, would show a stale rail with nothing failing.
+   - the poll sends the version it holds and treats a `304` as "the cache
+     already says this". It rides the control socket as `readArgs.etag`
+     (the socket carries no per-path headers), so the version and the row
+     digests go on the same connection; only a direct read names it as
+     `If-None-Match`. A page that keeps sending it past the 60-second
+     window, or across a state that version does not describe, would show a
+     stale rail with nothing failing.
    - a mutation's answer carries `changed.sessions.rows` and `removed`; the
      four session verbs patch the cache from it and redraw without a poll. A
      patch that ignored `removed` would leave an archived row on the rail
      until the next full read; one that added rows from another state's set
-     would put an archived row back into the live one.
+     would put an archived row back into the live one. The rows are absolute
+     and the version the daemon reports is the one from BEFORE the write, so
+     a patch that skips an "equal version" is a patch that never applies.
 
    The helpers are read out of the shipped source and evaluated here, so a
    change to them moves this harness with it. */
@@ -75,6 +80,9 @@ function makePage(rows) {
      ${slice("sessionCacheApply")}
      ${slice("matchesSessionState")}
      ${slice("batchable")}
+     ${slice("headerBag")}
+     ${slice("batchResponse")}
+     ${slice("notModifiedResponse")}
      Object.assign(ctx, {
        conditional: sessionCacheConditional,
        note: sessionCacheNote,
@@ -84,6 +92,9 @@ function makePage(rows) {
        rows: () => sessionsCache,
        version: () => sessionCacheVersion,
        versionState: () => sessionCacheVersionState,
+       // The two answer shapes the socket path produces (claunch-j5agx).
+       resp: batchResponse,
+       notModified: notModifiedResponse,
      });`
   )(ctx);
   return ctx;
@@ -115,16 +126,40 @@ batched.note({ batched: true, json: async () => ({}) }, "current");
 check("a batched answer leaves the version alone",
       batched.conditional("current"), '"kept"');
 
-/* ---- the conditional read stays off the batch connection --------------- */
-/* A batch request carries no per-path headers and its answer no headers, so
-   the version would never reach the server: the poll must go over HTTP. */
-check("a read with headers is not batched",
+/* ---- the version over the socket -------------------------------------- */
+/* A batch request carries no per-path headers, so the poll's version rides
+   the control socket as `readArgs.etag` and comes back as data: `etags` for
+   the answer it did read, and `not_modified` for the path the daemon
+   answered 304 for. Both have to reach the page's version bookkeeping. */
+const socket = makePage([]);
+socket.note(socket.resp({ sessions: [] }, true, undefined, null, '"e1"'), "current");
+check("a batched answer's version is held", socket.conditional("current"), '"e1"');
+socket.note(socket.resp({ sessions: [] }, true), "current");
+check("a batched answer without one leaves it alone",
+      socket.conditional("current"), '"e1"');
+const nm = socket.notModified('"e2"');
+check("a 304 answer is a 304", nm.status, 304);
+check("and carries the version it was answered for",
+      nm.headers.get("ETag"), '"e2"');
+socket.note(nm, "current");
+check("which the page holds", socket.conditional("current"), '"e2"');
+
+/* ---- the conditional read rides the batch connection ------------------- */
+/* (claunch-j5agx re-judgement) The socket carries per-path arguments, so the
+   poll keeps its row digests AND its version there. A read that names HTTP
+   headers still goes over HTTP -- /api/batch takes paths only. */
+check("a read naming headers is not batched",
       fresh.batchable("/api/sessions?view=rail&state=current",
                       { headers: { "If-None-Match": '"abc"' } }), false);
-check("a plain read is still batched",
+check("a plain read is batched",
       fresh.batchable("/api/sessions?view=rail&state=current", {}), true);
-check("the poll names its header",
-      /readOpts\.headers = \{ "If-None-Match": conditional \}/.test(src), true);
+check("a read carrying its version as an argument is batched",
+      fresh.batchable("/api/sessions?view=rail&state=current",
+                      { readArgs: { rows: {}, etag: '"abc"' } }), true);
+check("the poll names its version beside the row digests",
+      /readOpts\.readArgs\.etag = conditional/.test(src), true);
+check("a direct read falls back to the header",
+      /"If-None-Match": conditional/.test(src), true);
 
 /* ---- the patch --------------------------------------------------------- */
 const page = makePage([
@@ -153,18 +188,29 @@ check("a no-op answer still holds its version",
       (noop.apply({ changed: { sessions: { version: '"v3"', rows: [] } },
                     removed: [] }), noop.version()), '"v3"');
 
-/* The contract's idempotent case (rev 2 item 4): the version is the
-   collection's own bytes hashed, so an answer carrying the version already
-   held is a repeat and moves nothing. */
+/* The contract's idempotent case (rev 2 item 4): the rows and `removed` are
+   absolute values, so re-applying an answer lands on the same cache. The
+   version is not compared: the daemon reports the version of the answer it
+   held BEFORE the write, so a patch that arrives right after a poll carries
+   the very version that poll gave the page -- an "equal version means
+   repeat" skip cancelled every normal patch (claunch-j5agx re-judgement). */
 const repeat = makePage([{ name: "a", status: "running" }]);
-check("the first answer applies",
-      repeat.apply({ changed: { sessions: { version: '"v4"', rows: [
-        { name: "a", status: "exited" } ] } }, removed: [] }), true);
-check("the same version again applies nothing",
-      repeat.apply({ changed: { sessions: { version: '"v4"', rows: [
-        { name: "a", status: "running" } ] } }, removed: [] }), false);
-check("and the cache did not move back",
+const answer = { changed: { sessions: { version: '"v4"', rows: [
+  { name: "a", status: "exited" } ] } }, removed: [] };
+check("the first answer applies", repeat.apply(answer), true);
+check("the same answer applies again, not skipped", repeat.apply(answer), true);
+check("and the cache is the state it carried",
       repeat.rows().find((s) => s.name === "a").status, "exited");
+
+/* The reviewer's case: the poll stored a version, and the mutation that
+   follows reports exactly that version (the state before the write). */
+const afterPoll = makePage([{ name: "a", status: "running" }]);
+afterPoll.note(respWith('"v1"'), "current");
+check("a patch carrying the version the poll gave it still applies",
+      afterPoll.apply({ changed: { sessions: { version: '"v1"', rows: [
+        { name: "a", status: "paused" } ] } }, removed: [] }), true);
+check("and the row is the mutation's final state",
+      afterPoll.rows().find((s) => s.name === "a").status, "paused");
 
 const other = makePage([{ name: "a", status: "running" }]);
 other.apply({
@@ -220,18 +266,22 @@ function makeQueue() {
     Object.assign(ctx, {
       enqueue: (path, opts) => batchQueue(path, opts),
       open: () => batchPending !== null,
+      args: (path) => (batchPending && batchPending.get(path) || {}).args,
     });`)(ctx);
   return ctx;
 }
 {
   const q = makeQueue();
   const rail = "/api/sessions?view=rail&state=current";
-  check("the queue refuses a read carrying headers",
+  check("the queue refuses a read carrying HTTP headers",
         q.enqueue(rail, { headers: { "If-None-Match": '"e1"' } }), null);
   check("and opens nothing for it", q.open(), false);
-  const queued = q.enqueue(rail, {});
-  check("a plain read is queued", queued !== null && typeof queued.then === "function", true);
+  const conditional = { rows: { run: "aa" }, etag: '"e1"' };
+  const queued = q.enqueue(rail, { readArgs: conditional });
+  check("a conditional read with its version as an argument is queued",
+        queued !== null && typeof queued.then === "function", true);
   check("and the queue is open", q.open(), true);
+  check("the version rides beside the row digests", q.args(rail), conditional);
 }
 check("an unbatched read reaches apiFetch with its opts",
       /budgeted\(\(\) => apiFetch\(path, opts\)\)/.test(src), true);
@@ -239,7 +289,9 @@ check("an unbatched read reaches apiFetch with its opts",
 /* ---- the poll wires it ------------------------------------------------- */
 check("the poll asks conditionally when it has a version",
       /sessionCacheConditional\(state\)/.test(src), true);
-check("the poll sends it as If-None-Match",
+check("the poll names it beside the row digests",
+      /readOpts\.readArgs\.etag = conditional/.test(src), true);
+check("a direct read sends it as If-None-Match",
       /"If-None-Match": conditional/.test(src), true);
 check("a 304 skips the body and the cache", /resp\.status === 304\) return;/.test(src), true);
 check("a 200 stores the answer's version",
