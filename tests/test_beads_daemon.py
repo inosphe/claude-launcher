@@ -1273,6 +1273,65 @@ def test_session_view_and_fleet_view_draw_the_same_match(repo):
     asyncio.run(run())
 
 
+def test_the_fleet_listing_leaves_the_prose_to_the_detail_route(repo):
+    """The board cards and rows draw id, title, status, priority, labels,
+    assignee and the sessions -- never the description or the close reason.
+    On this fleet's board those fields were 3.4 MB of a 10.2 MB answer,
+    serialized on every poll for a page that never rendered them
+    (claunch-1a0ok). The detail pane and the rail's hover card read other
+    answers, so the listing drops them and the cache keeps them whole."""
+    br = FakeBr()
+    long_text = "x" * (beads_mod.PREVIEW_CHARS + 200)
+    br.add(id="a", title="mine", description=long_text, assignee="s1")
+    br.add(id="b", title="done", close_reason="landed as 1234", status="closed")
+    board = _board(br, repo)
+
+    async def run():
+        view = await board.fleet_view([], extra_roots=[str(repo)])
+        rows = {i["id"]: i for i in view["boards"][0]["issues"]}
+        for row in rows.values():
+            assert "description" not in row
+            assert "description_full" not in row
+            assert "close_reason" not in row
+        # What the cards do draw survives the projection.
+        assert rows["a"]["title"] == "mine" and rows["a"]["assignee"] == "s1"
+        # The cached listing the daemon's own lifecycle reads keeps the text.
+        cached = {r["id"]: r for r in await board.issues(repo)}
+        assert cached["a"]["description"] == long_text
+
+    asyncio.run(run())
+
+
+def test_the_detail_route_carries_the_description_the_listing_drops(
+        home, tmp_path, repo):
+    """The fleet listing no longer carries the prose, so the detail pane has
+    to be the one route that does -- a listing that dropped it and a detail
+    route that dropped it too would empty the Description section."""
+    br = FakeBr()
+    br.add(id="a", title="mine", description="the whole story",
+           close_reason="landed as 1234", status="closed")
+    board = _board(br, repo)
+
+    async def run():
+        mgr = SessionManager(idle_threshold=0.5, scrollback=200,
+                             restore_default=True)
+        mm = MeshManager(mgr, root=tmp_path / "mesh")
+        client = await _serve(mgr, mm, board)
+        try:
+            resp = await client.get("/api/beads", headers=BEARER)
+            fleet = await resp.json()
+            row = fleet["boards"][0]["issues"][0]
+            assert "description" not in row and "close_reason" not in row
+            resp = await client.get(f"/api/beads/a?cwd={repo}", headers=BEARER)
+            detail = await resp.json()
+            assert detail["issue"]["description"] == "the whole story"
+            assert detail["issue"]["close_reason"] == "landed as 1234"
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
 def test_the_fleet_view_matches_through_its_index(repo, monkeypatch):
     """The per-session :func:`match` scan is gone from the fleet view.
 

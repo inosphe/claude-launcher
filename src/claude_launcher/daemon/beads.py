@@ -778,6 +778,16 @@ def _parse_first_json(text: str):
             return _NO_JSON
 
 
+#: Fields the fleet listing does not carry (claunch-1a0ok). A board card and
+#: a board row draw the id, title, status, priority, labels, assignee and the
+#: sessions; nothing in them renders the prose. The two surfaces that do draw
+#: it read another answer: the detail pane takes ``/api/beads/<id>`` and the
+#: rail's hover card takes ``/api/beads/queues``. On this fleet's board those
+#: three fields were 3.4 MB of a 10.2 MB ``/api/beads`` answer, serialized on
+#: every poll for a page that never looked at them.
+_FLEET_DROPS = ("description", "description_full", "close_reason")
+
+
 def _page_rows_with_sessions(rows: Sequence[dict], specs: Sequence[tuple],
                             index: MatchIndex) -> List[dict]:
     """One board's rows, projected for the page and tagged with their sessions.
@@ -786,12 +796,18 @@ def _page_rows_with_sessions(rows: Sequence[dict], specs: Sequence[tuple],
     a listing of thousands of rows and :func:`_owned_of` walks the match index
     per session, and both used to hold the event loop while the fleet page
     waited (claunch-igq4t). Pure -- ``specs`` and ``rows`` are plain values.
+
+    The prose is left out (:data:`_FLEET_DROPS`): the listing handed in is the
+    cached one the daemon's own lifecycle reads, so the rows are copied rather
+    than trimmed, and a consumer that needs the text asks the detail route.
     """
     owners = _owned_of(specs, index)
-    return [
-        {**preview_row(raw), "sessions": owners.get(raw.get("id"), [])}
-        for raw in rows
-    ]
+    out: List[dict] = []
+    for raw in rows:
+        row = {k: v for k, v in raw.items() if k not in _FLEET_DROPS}
+        row["sessions"] = owners.get(raw.get("id"), [])
+        out.append(row)
+    return out
 
 
 def _owned_of(specs: Sequence[tuple], index: MatchIndex) -> Dict[str, List[dict]]:
