@@ -25,6 +25,7 @@ from dataclasses import replace
 from claude_launcher import lineage, profile, store
 from claude_launcher.daemon import __main__ as daemon_main
 from claude_launcher.daemon import db
+from claude_launcher.daemon import manager as manager_mod
 from claude_launcher.daemon.harness import SessionDef
 from claude_launcher.daemon.manager import SessionManager
 from claude_launcher.daemon.session import Session
@@ -328,6 +329,40 @@ def test_a_changed_record_is_rebuilt_and_its_neighbours_are_not(home, monkeypatc
     assert counter.calls == ["c1"]
     assert mgr._registry_cache["c1"][1]["def"]["args"] == ["--changed"]
     assert mgr._registry_cache["c2"][1] is not None
+
+
+def test_the_cache_stamp_keeps_the_definition_object(home, monkeypatch):
+    """The stamp carries the definition itself, so nothing about it can be
+    read as "the same" after the object was replaced (claunch-onftx)."""
+    mgr = _seeded_manager(monkeypatch, names=("c1",))
+    assert mgr._registry_cache["c1"][0][0] is mgr._sessions["c1"].sdef
+
+
+def test_a_definition_at_a_reused_address_is_still_a_change(home, monkeypatch):
+    """An address is not a definition.
+
+    ``reconcile_models`` swaps the definition object, and the allocator may
+    hand the new one the address the old one had (the reading that filed
+    this saw 12 repeats in 20,000 allocations). ``id`` is pinned to one
+    value here to stand in for that reuse: a stamp that matched on the
+    address would write the old definition's record again, while a stamp
+    that holds the object sees a different definition and rebuilds.
+    """
+    real_id = id
+    monkeypatch.setattr(
+        manager_mod, "id",
+        lambda obj: 0 if isinstance(obj, SessionDef) else real_id(obj),
+        raising=False,
+    )
+    mgr = _seeded_manager(monkeypatch, names=("c1",))
+    counter = _CountingDefs(monkeypatch)
+
+    session = mgr._sessions["c1"]
+    session.sdef = replace(session.sdef, args=("--after",))
+    mgr.persist()
+    mgr.flush_persist()
+    assert counter.calls == ["c1"]
+    assert mgr._registry_cache["c1"][1]["def"]["args"] == ["--after"]
 
 
 def test_a_pty_record_of_plain_dicts_is_not_a_change(home, monkeypatch):
