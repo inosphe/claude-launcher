@@ -30,6 +30,13 @@ round never touched. Anything that cannot be measured -- not a Claude session,
 no transcript yet, a directory that no longer exists, git not answering --
 answers ``None``, which leaves the caller on the recorded directory exactly as
 before this module existed.
+
+What this module answers is a *display* value since claunch-fnu6g F: the
+occupancy judgement (``workspace_check.occupancy_axis``) places sessions by
+their location record and counts writers by the access record, and never
+reads ``work_cwd``. The branch inference below (``by_branch``/``_own_branch``)
+is what made a parent's tree look occupied by its child's branch; a judge that
+asked it again would bring that misjudgement back.
 """
 
 from __future__ import annotations

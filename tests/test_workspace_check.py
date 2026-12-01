@@ -104,6 +104,10 @@ def gate(monkeypatch, repos):
     monkeypatch.setenv("CLAUNCH_SESSION", "s1")
 
     def install(routes, client=True):
+        # Every test in a linked worktree now reads the tree records; unless a
+        # test names them, the worktree has no ownership record -- the axis
+        # passes and says it was not judged (claunch-fnu6g F).
+        routes = {workspace_check.TREES_PATH: {"trees": []}, **routes}
         c = _FakeClient(routes) if client else None
         monkeypatch.setattr(workspace_check.daemon_client, "connect", lambda: c)
         return c
@@ -127,24 +131,6 @@ def _session(cwd, issue="claunch-aaaaa"):
 
 def _sessions(*rows):
     return {"sessions": list(rows)}
-
-
-def _roster(*members, mesh="claunch"):
-    """The shape ``GET /api/mesh?view=reviewers`` answers with.
-
-    ``members`` are ``(session, role)`` pairs, all hosted on this machine;
-    the daemon's view sends only the local reviewers, so the role filter the
-    tool used to apply is now applied where the roster is built
-    (claunch-9ou8p).
-    """
-    return {"meshes": [{
-        "name": mesh,
-        "reviewers": [
-            {"handle": f"{s}-h", "session": s, "local": True}
-            for s, role in members
-            if role == workspace_check.REVIEWER
-        ],
-    }]}
 
 
 def _run(mod, **kw):
@@ -287,29 +273,71 @@ def test_a_session_that_wandered_out_of_its_repository_is_a_mismatch(gate, repos
     assert "MISMATCH" in out and "session" in out
 
 
-def test_another_live_session_in_the_same_linked_worktree_is_a_mismatch(gate, repos, capsys):
+def _trees(path, owner="s1", co=()):
+    """The shape ``GET /api/trees`` answers with (claunch-fnu6g A)."""
+    return {"trees": [{"path": str(path), "owner": owner,
+                       "co_writers": [{"session": c, "by": "user", "at": "t"} for c in co]}]}
+
+
+def _loc(path):
+    """A session's location record (``SessionDef.location``)."""
+    return {"path": str(path), "source": "created", "at": "t"}
+
+
+def _access(value, reason="location record (created)"):
+    return {"access": value, "source": "default", "reason": reason}
+
+
+def test_another_writable_session_in_the_same_linked_worktree_is_a_mismatch(gate, repos, capsys):
     """One working tree, one checked-out branch, two writers.
 
-    The second session's ``git switch -c`` in ``branch-setup`` moves the
-    first one's files under it, and neither is told.
+    The second session is placed by its **location record** and is a writer
+    because the daemon's access answer says ``rw`` (claunch-fnu6g F). The
+    line names the owner and the way in, so the person at the gate can act.
     """
     gate({
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
         workspace_check.ROSTER_PATH: _sessions(
-            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
-            {"name": "s2", "cwd": str(repos["worktree"]), "status": "idle"},
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy",
+             "location": _loc(repos["worktree"])},
+            {"name": "s2", "cwd": str(repos["worktree"]), "status": "idle",
+             "location": _loc(repos["worktree"])},
         ),
+        workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
+        "/api/sessions/s2/access": _access("rw", "set by a person"),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 1
     out = capsys.readouterr().out
-    assert "MISMATCH" in out and "occupancy" in out
-    assert "s2" in out
+    assert "MISMATCH" in out and "occupancy" in out and "s2" in out
+    assert "neither the owner nor a co-writer" in out
+    assert "override" in out and "take over" in out
 
 
-def test_a_session_that_moved_into_the_worktree_occupies_it(gate, repos, capsys):
-    """Its record still names the main checkout; ``work_cwd`` says where it
-    works now (claunch-4zc51.1.2), and that is where it is a second writer."""
+def test_a_co_writer_standing_here_is_still_a_second_writer(gate, repos, capsys):
+    """A co-writer grant is permission to write in the tree, not to share it."""
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy",
+             "location": _loc(repos["worktree"])},
+            {"name": "s2", "cwd": str(repos["worktree"]), "status": "idle",
+             "location": _loc(repos["worktree"])},
+        ),
+        workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1", co=("s2",)),
+        "/api/sessions/s2/access": _access("rw", "co-writer grant"),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] occupancy" in out and "s2" in out
+    assert "neither the owner nor a co-writer" not in out
+
+
+def test_the_display_work_cwd_is_not_the_judgement(gate, repos, capsys):
+    """``work_cwd`` is an inference (the transcript's last cwd, and a branch
+    prefix match); it warns, and it does not place a session here
+    (claunch-fnu6g F, claunch-uw23d)."""
     gate({
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
@@ -318,6 +346,26 @@ def test_a_session_that_moved_into_the_worktree_occupies_it(gate, repos, capsys)
             {"name": "s2", "cwd": str(repos["mine"]), "status": "idle",
              "work_cwd": str(repos["worktree"])},
         ),
+        workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
+    out = capsys.readouterr().out
+    assert "[ok  ] occupancy" in out and "s2" not in out
+
+
+def test_a_session_whose_location_record_is_the_worktree_occupies_it(gate, repos, capsys):
+    """The record says where a session works, even when its ``cwd`` says
+    otherwise: spawn/branch-setup/migrate write it."""
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
+            {"name": "s2", "cwd": str(repos["mine"]), "status": "idle",
+             "location": _loc(repos["worktree"])},
+        ),
+        workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
+        "/api/sessions/s2/access": _access("rw"),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 1
     out = capsys.readouterr().out
@@ -336,8 +384,10 @@ def test_an_exited_session_does_not_occupy_a_worktree(gate, repos, capsys):
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
         workspace_check.ROSTER_PATH: _sessions(
             {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
-            {"name": "s0", "cwd": str(repos["worktree"]), "status": "exited"},
+            {"name": "s0", "cwd": str(repos["worktree"]), "status": "exited",
+             "location": _loc(repos["worktree"])},
         ),
+        workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
     assert "MATCH" in capsys.readouterr().out
@@ -363,153 +413,204 @@ def test_the_main_checkout_is_not_judged_on_occupancy(gate, repos, capsys):
     assert "[?   ] occupancy" in out
 
 
-def _occupied_by(gate, repos, row, roster):
-    """A round in the linked worktree with one more live session ``row`` in it."""
-    routes = {
+def test_a_reviewer_child_stands_here_read_only(gate, repos, capsys):
+    """``reviewer-ensure`` stands its reviewer in the worker's worktree.
+
+    The role used to be an exception written into this axis; it is now the
+    access record -- the daemon resolves ``reviewer`` to ``ro``
+    (tree_access.default_access), and this axis counts writers only
+    (claunch-fnu6g F). The pass still names it, so a reader can tell "nobody
+    here" from "only a reader here".
+    """
+    gate({
         "/api/sessions/s1": _session(repos["mine"]),
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
         workspace_check.ROSTER_PATH: _sessions(
             {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
-            {"cwd": str(repos["worktree"]), "status": "idle", **row},
+            {"name": "s2", "cwd": str(repos["worktree"]), "status": "idle",
+             "parent": "s1", "location": _loc(repos["worktree"])},
         ),
-    }
-    if roster is not None:
-        routes[workspace_check.MESH_ROSTER_PATH] = roster
-    return gate(routes)
-
-
-def test_this_sessions_own_reviewer_child_does_not_occupy_the_worktree(gate, repos, capsys):
-    """``reviewer-ensure`` stands its reviewer in the worker's worktree.
-
-    Spawned with no worktree, the child's directory is the parent's, and it
-    lives until the run ends -- so counting it failed every round after the
-    first (claunch-kg3oe.1.1: round 2 of run-8d3410ce needed a person to pass
-    this gate over s38, the run's own reviewer). The pass still names it, so
-    a reader can tell "nobody here" from "only the reviewer here".
-    """
-    _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, _roster(("s1", "worker"), ("s2", "reviewer")))
+        workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
+        "/api/sessions/s2/access": _access("ro", "mesh role reviewer"),
+    })
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
     out = capsys.readouterr().out
     assert "MATCH" in out
-    assert "[ok  ] occupancy" in out and "reviewer child (s2)" in out
+    assert "[ok  ] occupancy" in out and "s2" in out and "read-only" in out
 
 
-def test_a_child_that_is_not_a_reviewer_still_occupies_the_worktree(gate, repos, capsys):
-    """Being this session's child is not the exemption; being its reviewer is.
+def test_a_quick_fork_standing_here_is_not_a_writer(gate, repos, capsys):
+    """A session's own quick-fork left idle in the tree is ``ro`` by the
+    daemon's answer -- ``default_access`` resolves ``quick_fork_of`` to
+    ``ro`` -- so it is a reader and the axis passes (claunch-vzqck).
 
-    A worker child given no worktree of its own is exactly the second writer
-    this axis exists for.
+    The answer is asked for, not assumed from the row: the start check reads
+    the same ``/access`` answer, and a person can flip one to ``rw``
+    (claunch-fnu6g F rework, review of 880e8192a).
     """
-    _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, _roster(("s1", "worker"), ("s2", "worker")))
-    assert _run(workspace_check, cwd=repos["worktree"]) == 1
-    out = capsys.readouterr().out
-    assert "MISMATCH" in out and "[FAIL] occupancy" in out and "s2" in out
-
-
-def test_a_reviewer_subrole_does_not_make_a_writer_a_reviewer(gate, repos, capsys):
-    """The primary role sets a member's stance; a subrole does not change it.
-
-    A worker that also answers review questions (``roles: [worker,
-    reviewer]``) still writes, so it is counted. The daemon applies that rule
-    when it builds the reviewers view, and the tool reads only that view -- a
-    roster that also carries a ``members`` array must not bring the subrole
-    back in (claunch-9ou8p).
-    """
-    roster = _roster(("s1", "worker"))
-    roster["meshes"][0]["members"] = [
-        {"handle": "s2-h", "session": "s2", "role": "worker",
-         "roles": ["worker", "reviewer"], "local": True},
-    ]
-    _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, roster)
-    assert _run(workspace_check, cwd=repos["worktree"]) == 1
-    assert "[FAIL] occupancy" in capsys.readouterr().out
-
-
-def test_another_sessions_reviewer_still_occupies_the_worktree(gate, repos, capsys):
-    """The exemption is this session's own reviewer, not any reviewer.
-
-    A reviewer that some other session stood here is not reading this round's
-    branch, and nothing about it was arranged by this run.
-    """
-    _occupied_by(gate, repos, {"name": "s2", "parent": "s9"}, _roster(("s2", "reviewer"), ("s9", "worker")))
-    assert _run(workspace_check, cwd=repos["worktree"]) == 1
-    out = capsys.readouterr().out
-    assert "MISMATCH" in out and "[FAIL] occupancy" in out and "s2" in out
-
-
-def test_a_reviewer_on_another_machine_is_not_taken_for_a_local_child(gate, repos, capsys):
-    """Session names are unique per machine only; a mirrored mesh lists others.
-
-    A remote member that happens to share the child's session name and holds
-    ``reviewer`` says nothing about the session standing here. The daemon's
-    reviewers view carries this machine's members only (claunch-9ou8p), so the
-    tool trusts the list it is sent.
-    """
-    roster = _roster(("s1", "worker"))
-    roster["meshes"][0]["members"] = [
-        {"handle": "s2-h", "session": "s2", "role": "reviewer", "local": False},
-    ]
-    _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, roster)
-    assert _run(workspace_check, cwd=repos["worktree"]) == 1
-    assert "[FAIL] occupancy" in capsys.readouterr().out
-
-
-def test_a_roster_without_the_reviewers_view_falls_back_to_its_members(
-    gate, repos, capsys
-):
-    """A daemon older than ``?view=reviewers`` ignores the query.
-
-    It answers the whole roster, which has no ``reviewers`` key. Reading that
-    as "no reviewers" counted the reviewer child as a second writer and failed
-    the occupancy axis on a checkout only that reviewer stands in -- the one
-    answer this axis must not give (claunch-9ou8p rework). The view's own
-    predicate is applied to the ``members`` the answer does carry.
-    """
-    roster = {"meshes": [{
-        "name": "claunch",
-        "members": [
-            {"handle": "s1-h", "session": "s1", "role": "worker", "local": True},
-            {"handle": "s2-h", "session": "s2", "role": "reviewer", "local": True},
-        ],
-    }]}
-    _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, roster)
+    client = gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
+            {"name": "s2", "cwd": str(repos["worktree"]), "status": "idle",
+             "quick_fork_of": "s1", "location": _loc(repos["worktree"])},
+        ),
+        workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
+        "/api/sessions/s2/access": _access("ro", "quick-fork"),
+    })
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
-    assert "only this session's reviewer child" in capsys.readouterr().out
-
-    # ``local`` still decides: a reviewer on another machine says nothing
-    # about the session standing here, even through the fallback.
-    roster["meshes"][0]["members"][1]["local"] = False
-    _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, roster)
-    assert _run(workspace_check, cwd=repos["worktree"]) == 1
-    assert "[FAIL] occupancy" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "[ok  ] occupancy" in out and "quick-fork of s1" in out
+    assert "/api/sessions/s2/access" in client.asked
 
 
-def test_with_no_child_here_the_roster_is_not_read(gate, repos, capsys):
-    """No child in the worktree: the axis reads what it read before, and no more.
-
-    The roster route is left out of the fake on purpose -- asking for it would
-    be recorded, and the answer is decided without it.
-    """
-    client = _occupied_by(gate, repos, {"name": "s2"}, None)
+def test_a_quick_fork_a_person_made_rw_is_a_writer(gate, repos, capsys):
+    """Pins the started-check agreement: ``resolve_access`` puts a person's
+    explicit access ahead of the quick-fork default, and the start check reads
+    that answer -- so this axis must count the same session as a writer, or the
+    two disagree about one session. Before this test the axis short-circuited
+    on ``quick_fork_of`` and never asked, so this case passed as ``ok``
+    (claunch-fnu6g F rework, review of 880e8192a)."""
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
+            {"name": "s2", "cwd": str(repos["worktree"]), "status": "idle",
+             "quick_fork_of": "s1", "location": _loc(repos["worktree"])},
+        ),
+        workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
+        "/api/sessions/s2/access": _access("rw", "set by a person"),
+    })
     assert _run(workspace_check, cwd=repos["worktree"]) == 1
     out = capsys.readouterr().out
     assert "[FAIL] occupancy" in out and "s2" in out
-    assert workspace_check.MESH_ROSTER_PATH not in client.asked
 
 
-def test_an_unreadable_roster_excludes_nobody_and_says_so(gate, repos, capsys):
-    """Without the roster the role cannot be read, so the child is counted.
-
-    That is the answer the axis gave before reviewer children were excluded,
-    and the line says the roster was the reason, so the person at the
-    approval knows a working daemon route would have changed it.
-    """
-    roster = workspace_check.daemon_client.DaemonClientError("mesh roster timed out")
-    _occupied_by(gate, repos, {"name": "s2", "parent": "s1"}, roster)
-    assert _run(workspace_check, cwd=repos["worktree"]) == 1
+def test_no_ownership_record_is_a_pass_that_says_it_was_not_judged(gate, repos, capsys):
+    """No tree record (a daemon that has not backfilled, a record not yet
+    written): the axis passes, and the line says the occupancy was **not
+    judged** -- "passed" and "could not judge" must read differently to the
+    person at the gate (claunch-fnu6g F, d-recordless A)."""
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
+            {"name": "s2", "cwd": str(repos["worktree"]), "status": "idle",
+             "location": _loc(repos["worktree"])},
+        ),
+        workspace_check.TREES_PATH: {"trees": []},
+        "/api/sessions/s2/access": _access("rw"),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
     out = capsys.readouterr().out
-    assert "[FAIL] occupancy" in out
-    assert "cannot read the mesh roster" in out
+    assert "[ok  ] occupancy" in out and "no ownership record" in out and "s2" in out
+
+
+def test_an_unreadable_tree_record_cannot_be_judged(gate, repos, capsys):
+    """Without the records the axis has no verdict -- ``?`` and exit 2, which
+    a run cannot walk past."""
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+        workspace_check.TREES_PATH: workspace_check.daemon_client.DaemonClientError(
+            "trees timed out"),
+    })
+    # One axis going quiet is not the check failing (see the module
+    # docstring): the line says it, and the exit code comes from the axes that
+    # spoke. ``cli_workspace`` reads ``ok`` directly and still refuses.
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
+    out = capsys.readouterr().out
+    assert "[?   ] occupancy" in out and "cannot read the tree records" in out
+
+
+def test_an_unreadable_access_record_cannot_be_judged(gate, repos, capsys):
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
+            {"name": "s2", "cwd": str(repos["worktree"]), "status": "idle",
+             "location": _loc(repos["worktree"])},
+        ),
+        workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
+        "/api/sessions/s2/access": workspace_check.daemon_client.DaemonClientError(
+            "access timed out"),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
+    out = capsys.readouterr().out
+    assert "[?   ] occupancy" in out and "cannot read the access record of s2" in out
+def _occupancy(monkeypatch, routes, here, *, strict):
+    """Call the axis directly -- ``strict_unknown`` is what ``cli_workspace``
+    passes before a write, and the gate under test does not."""
+    monkeypatch.setattr(workspace_check, "is_linked_worktree", lambda path: True)
+    client = _FakeClient({workspace_check.TREES_PATH: {"trees": []}, **routes})
+    return workspace_check.occupancy_axis(client, "s1", str(here),
+                                          strict_unknown=strict), client
+
+
+def test_strict_refuses_a_session_it_cannot_place(monkeypatch, repos):
+    """Pins the pin's own branch: ``cli_workspace`` answers a write with this
+    axis' ``ok``, so a session whose only location evidence is a broken
+    ``work_cwd`` must come back as no verdict, not as a clearance. Before the
+    F rewrite this was the ``strict_unknown`` path of the work_cwd comparison;
+    the rewrite kept the branch and this test is what holds it
+    (claunch-fnu6g F)."""
+    axis, _ = _occupancy(monkeypatch, {workspace_check.ROSTER_PATH: _sessions(
+        {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
+        {"name": "s2", "cwd": str(repos["other"]), "status": "idle",
+         "work_cwd_error": "transcript is gone"},
+    )}, repos["worktree"], strict=True)
+    assert axis.ok is None
+    assert "cannot place s2" in axis.detail and "transcript is gone" in axis.detail
+
+
+def test_strict_keeps_judging_when_a_location_record_places_the_session(monkeypatch, repos):
+    """Pins the boundary of the branch above: a broken ``work_cwd`` next to a
+    valid location record is not a reason to stop -- the record does the
+    placing, and the session is not here. Without this test the strict branch
+    could widen into "any ``work_cwd_error`` blocks", which would refuse
+    writes in every worktree that has one stale transcript."""
+    axis, client = _occupancy(monkeypatch, {
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
+            {"name": "s2", "cwd": str(repos["other"]), "status": "idle",
+             "location": _loc(repos["other"]), "work_cwd_error": "transcript is gone"},
+        ),
+        workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
+    }, repos["worktree"], strict=True)
+    assert axis.ok is True
+    assert "cannot place" not in axis.detail
+    assert workspace_check.TREES_PATH in client.asked
+
+
+def test_strict_refuses_a_recordless_tree_while_a_writer_stands_here(monkeypatch, repos):
+    """Pins where the general gate and the pre-write pin part: no owner record,
+    and an ``rw`` session placed here by its location record. The general gate
+    passes and says it was not judged (d-recordless A, parent condition 1) --
+    before this test the pin did the same, letting ``workspace activate``
+    through with a writer standing there. The pin now answers no verdict:
+    "a writer stands here and no record names an owner" is not a confirmed
+    clearance (claunch-fnu6g F rework, review of 880e8192a)."""
+    routes = {
+        workspace_check.ROSTER_PATH: _sessions(
+            {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
+            {"name": "s2", "cwd": str(repos["worktree"]), "status": "idle",
+             "location": _loc(repos["worktree"])},
+        ),
+        "/api/sessions/s2/access": _access("rw"),
+    }
+    strict_axis, _ = _occupancy(monkeypatch, routes, repos["worktree"], strict=True)
+    assert strict_axis.ok is None
+    assert "no ownership record" in strict_axis.detail and "s2" in strict_axis.detail
+    assert "could not be confirmed" in strict_axis.detail
+    loose_axis, _ = _occupancy(monkeypatch, routes, repos["worktree"], strict=False)
+    assert loose_axis.ok is True
+    assert "no ownership record" in loose_axis.detail and "s2" in loose_axis.detail
 
 
 def test_an_unreadable_issue_does_not_sink_a_round_the_other_axes_pass(gate, repos, capsys):

@@ -102,12 +102,10 @@ from . import daemon_client
 #: until it is taken off.
 LONG_PATH_PREFIX = "\\\\?\\"
 
-#: The mesh role ``reviewer-ensure`` spawns its child reviewer with. A live
-#: child of the checking session holding it as its primary role does not
-#: occupy the worktree (see :func:`occupancy_axis`). The daemon applies this
-#: same role in ``?view=reviewers`` (``mesh.MeshManager.mesh_reviewers_info``),
-#: which is why the constant is not compared here any more.
-REVIEWER = "reviewer"
+#: A reviewer child no longer needs a name here: it stands in the worktree
+#: with ``ro`` access (tree_access.default_access, claunch-fnu6g B), and the
+#: occupancy axis counts writers only -- the role exception this module used
+#: to carry is that rule now (claunch-fnu6g F).
 
 
 def _norm(path: str) -> str:
@@ -362,140 +360,193 @@ def session_axis(client, session: str, here_repo: str):
 
 #: The session list the occupancy axis reads: the ``occupancy`` field preset
 #: (daemon/session_listing.py), with ``state=current`` named (claunch-0ephi.9).
-#: An archived record carries neither ``work_cwd`` nor a live process, so it
-#: can never be an occupant; an exited record that is not archived still
-#: carries its place and stays in. ``?cwd=`` stays off -- it can miss a
-#: session only a branch inference places (claunch-pxir7.4).
+#: An archived record carries neither a location nor a live process, so it can
+#: never be an occupant; an exited record that is not archived still carries
+#: its location and stays in. ``?cwd=`` stays off -- it filters on the display
+#: value, and who stands here is decided from the location records
+#: (claunch-fnu6g F).
 ROSTER_PATH = "/api/sessions?fields=occupancy&state=current"
-#: The local reviewer sessions, as the daemon's shaped answer (claunch-9ou8p).
-#: The full ``/api/mesh`` carried every member pair and every member's message
-#: counts -- 29,085,565 B, 8.71 s -- for the three fields read here.
-MESH_ROSTER_PATH = "/api/mesh?view=reviewers"
+#: Every linked-worktree ownership record and the deploy backfill's report
+#: (claunch-fnu6g A). The axis reads the record of the worktree it stands in:
+#: who owns it and who holds a co-writer grant.
+TREES_PATH = "/api/trees"
+#: A session's effective ro/rw -- the same answer the cflow2 start check
+#: reads (claunch-fnu6g B), so the write judgement has one rule
+#: (``tree_access.resolve_access``) and this tool does not restate it.
+ACCESS_PATH = "/api/sessions/{name}/access"
+
 
 def occupancy_axis(client, session: str, here: str, *, strict_unknown: bool = False):
-    """Axis 3 -- is another live session standing in this linked worktree?
+    """Axis 3 -- does another *writable* session stand in this linked worktree?
 
     Only linked worktrees. Sessions share the main checkout routinely and
     ``branch-setup`` is written for exactly that case (it cuts a worktree when
     the checkout is shared), so flagging it here would stop every round that
-    the workflow already handles. A linked worktree is different: it was cut
-    for one session, it holds one checked-out branch, and a second session's
-    ``git switch -c`` moves the first one's working tree under it.
+    the workflow already handles.
 
-    One kind of second session is not a second writer: this session's own
-    reviewer child. ``reviewer-ensure`` spawns it with no worktree, so it
-    stands here, and it stays alive for the rest of the run. It is left out
-    when both hold: the session list names this session as its ``parent``
-    (the spawn edge -- a grandchild or another session's reviewer is still
-    counted), and the mesh roster gives it ``reviewer`` as its *primary* role.
-    The primary role, because that is the one that sets a member's stance; a
-    worker carrying ``reviewer`` as a subrole is still a worker and writes.
+    The judgement is made from records, never from ``work_cwd``
+    (claunch-fnu6g F): a session stands here when its *location record*
+    (``SessionDef.location``, written by spawn/branch-setup/migrate/backfill)
+    names this worktree, and it is a second writer only when the daemon's
+    access answer calls it ``rw``. ``work_cwd`` is the transcript's last
+    directory and an inference over branch prefixes; it only ever warns on the
+    dashboard and is not read here.
 
-    The weak point is that this trusts the role label. A reviewer is read-only
-    by its stance, not by anything this tool can see: a session labelled
-    ``reviewer`` that does write in this worktree is missed here. When the
-    roster cannot be read, nobody is left out -- the axis falls back to
-    counting every live session, which is the answer it gave before.
+    Three outcomes, and the first is the one this change exists for:
+
+    * no tree record -- ``ok`` with a line that says the occupancy was **not
+      judged** ("no ownership record"). A silent pass would not tell a reader
+      apart from a judged one, and the record is what a later incident reads.
+    * a record and at least one other ``rw`` session -- ``FAIL``. The line
+      names the owner, and when a writer is neither the owner nor a co-writer
+      it says how a person lets it in (override = co-writer grant from the
+      workspace gate) or hands the tree over (take over, people only).
+    * a record and only ``ro`` sessions (a reviewer child, somebody's idle
+      quick-fork) -- ``ok``, naming them: a reviewer reads and does not write,
+      and the role exception this axis used to carry is now just this rule
+      (claunch-fnu6g B). Every standing session is asked for its access answer,
+      quick-forks included: the daemon answers ``ro`` for one by default, but a
+      person who set it ``rw`` in the dashboard must count as a writer, because
+      the start check reads the same answer (``resolve_access`` puts the
+      explicit value first).
+
+    ``strict_unknown`` is kept for the callers that pass it (``cli_workspace``
+    pins it before a write): a session whose only location evidence is a broken
+    ``work_cwd`` answers None ("cannot place"), and a recordless tree with a
+    writer standing in it answers None too -- that caller refuses unless the
+    answer is ``True``, and "a writer stands here but no record names an owner"
+    is not a confirmed clearance.
     """
     if not is_linked_worktree(here):
-        return Axis("occupancy", None, "this is the main checkout, not a linked worktree -- branch-setup handles sharing")
+        return Axis("occupancy", None,
+                    "this is the main checkout, not a linked worktree -- branch-setup handles sharing")
     try:
-        # The ``occupancy`` preset carries every key read below (name,
-        # status, work_cwd, work_cwd_error, cwd, parent). No ``?cwd=``
-        # filter: that is a display filter, and who stands here is decided
-        # below over the whole roster (claunch-pxir7.4).
+        # The ``occupancy`` preset carries every key read below (name, status,
+        # location, quick_fork_of). No ``?cwd=`` filter: that is a display
+        # filter, and who stands here is decided from the records below.
         payload = client.get(ROSTER_PATH)
     except daemon_client.DaemonClientError as exc:
         return Axis("occupancy", None, f"cannot list sessions: {_oneline(exc)}")
     rows = payload.get("sessions") if isinstance(payload, dict) else payload
     if not isinstance(rows, list):
         return Axis("occupancy", None, "the daemon's session list is not a list")
-    if strict_unknown:
-        unknown = sorted(str(r.get("name") or "?") for r in rows
-                         if isinstance(r, dict) and r.get("name") != session
-                         and r.get("status") != "exited" and r.get("work_cwd_error"))
-        if unknown:
-            return Axis("occupancy", None, "other sessions have an invalid work location: " + ", ".join(unknown))
     mine = _norm(here)
-    live = [
-        r
-        for r in rows
-        if isinstance(r, dict)
-        and r.get("name") != session
-        and r.get("status") != "exited"
-        # ``work_cwd`` first: a session started at the main checkout that moved
-        # into this worktree stands here, though its record says otherwise
-        # (claunch-4zc51.1.2).
-        and _norm(str(r.get("work_cwd") or r.get("cwd") or "")) == mine
-    ]
-    children = {str(r.get("name")) for r in live if session and r.get("parent") == session}
-    reviewers, unread = set(), ""
-    if children:
-        # Only asked when a child is standing here, so a round with none reads
-        # exactly the one route it read before.
-        reviewers, unread = _reviewer_sessions(client)
-    spared = sorted(children & reviewers)
-    others = sorted(str(r.get("name")) for r in live if str(r.get("name")) not in spared)
-    note = f" (not excluding reviewer children: {unread})" if unread else ""
-    if others:
-        return Axis(
-            "occupancy",
-            False,
-            f"{len(others)} other live session(s) stand in this worktree ({', '.join(others)}) "
-            f"-- one working tree, one checked-out branch, two writers{note}",
-        )
-    if spared:
-        return Axis(
-            "occupancy",
-            True,
-            f"only this session's reviewer child ({', '.join(spared)}) stands in this linked "
-            f"worktree -- it reads and does not write",
-        )
-    return Axis("occupancy", True, "no other live session stands in this linked worktree")
+    standing = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if row.get("name") == session or row.get("status") == "exited":
+            continue
+        loc = row.get("location")
+        path = str(loc.get("path") or "") if isinstance(loc, dict) else ""
+        if path and _norm(path) == mine:
+            standing.append(row)
+        elif strict_unknown and not path and row.get("work_cwd_error"):
+            # A caller that pins the answer before a write (cli_workspace)
+            # treats "cannot place this session" as no verdict, not as "clear":
+            # its only location evidence is broken, so the records do not
+            # place it anywhere.
+            return Axis("occupancy", None,
+                        f"cannot place {row.get('name') or '?'}: its saved work location "
+                        f"is invalid ({row.get('work_cwd_error')})")
+    record, problem = _tree_record(client, mine)
+    if problem:
+        return Axis("occupancy", None, f"cannot read the tree records: {problem}")
+    writers, readers = [], []
+    for row in standing:
+        name = str(row.get("name") or "?")
+        writes, why = _access_of(client, name)
+        if writes is None:
+            return Axis("occupancy", None, f"cannot read the access record of {name}: {why}")
+        fork = row.get("quick_fork_of")
+        if fork:
+            # ``quick_fork_of`` is a label here, never a verdict (claunch-fnu6g
+            # F). The daemon answers ``ro`` for a quick-fork by default
+            # (tree_access.default_access), so claunch-vzqck's idle fork stays
+            # a reader -- but a person who set it ``rw`` in the dashboard is a
+            # writer, and ``resolve_access`` puts that explicit value first.
+            # The answer asked for is the one the start check reads.
+            why = f"quick-fork of {fork}; {why}"
+        (writers if writes else readers).append((name, why))
+    if record is None:
+        detail = "no ownership record for this worktree -- occupancy was not judged"
+        if writers:
+            names = ", ".join(n for n, _ in writers)
+            if strict_unknown:
+                return Axis("occupancy", None,
+                            f"no ownership record for this worktree while {names} with write "
+                            "access stands here -- occupancy could not be confirmed; a person "
+                            "confirms which session owns this tree (the record then names it) or "
+                            "hands the tree over (take over, people only), and the decision is "
+                            "written on the issue")
+            detail += f" (rw session(s) standing here: {names})"
+        return Axis("occupancy", True, detail)
+    owner = str(record.get("owner") or "")
+    co_writers = [str(w.get("session")) for w in record.get("co_writers") or []
+                  if isinstance(w, dict)]
+    if writers:
+        names = ", ".join(n for n, _ in writers)
+        detail = (f"{len(writers)} other live session(s) with write access stand in this worktree "
+                  f"({names}) -- one working tree, one checked-out branch, two writers; "
+                  f"the record's owner is {owner or '(none)'}")
+        outsiders = [n for n, _ in writers if n != owner and n not in co_writers]
+        if outsiders:
+            detail += (f"; {', '.join(outsiders)} is neither the owner nor a co-writer -- "
+                       "a person lets it in with override (a co-writer grant from the workspace "
+                       "gate) or take over the tree (owner hand-over, people only)")
+        return Axis("occupancy", False, detail)
+    if readers:
+        names = ", ".join(f"{n} ({w})" for n, w in readers)
+        return Axis("occupancy", True,
+                    f"only read-only session(s) stand in this linked worktree ({names}) -- "
+                    "they read and do not write")
+    return Axis("occupancy", True,
+                f"no other live session stands in this linked worktree "
+                f"(record owner {owner or '(none)'})")
 
 
-def _reviewer_sessions(client):
-    """Local sessions whose primary mesh role is ``reviewer``, and why not if unread.
+def _tree_record(client, mine: str):
+    """``(record, problem)`` for the worktree at ``mine``; ``(None, "")`` when
+    no record exists (the main checkout, or a tree the records do not name)."""
+    try:
+        doc = client.get(TREES_PATH)
+    except daemon_client.DaemonClientError as exc:
+        return None, _oneline(exc)
+    trees = doc.get("trees") if isinstance(doc, dict) else None
+    if not isinstance(trees, list):
+        return None, "the daemon's tree records are not a list"
+    for rec in trees:
+        if isinstance(rec, dict) and _norm(str(rec.get("path") or "")) == mine:
+            return rec, ""
+    return None, ""
 
-    Returns ``(sessions, problem)``. ``problem`` is "" when the roster was
-    read; otherwise the set is empty and the caller counts everyone.
-    ``local`` is required because a mirrored mesh lists members on other
-    machines, and a session name is only unique on one machine.
+
+def _access_of(client, name: str):
+    """``(writes, reason)`` for a session: True for ``rw``, False for ``ro``,
+    ``(None, why)`` when the daemon could not answer.
+
+    The reason carries the answer's ``source``: ``explicit`` is a person's
+    value and ``default`` is a rule (``quick-fork_of``, a role, a location
+    record), so a reader can tell "a person let this one write" from "nothing
+    named it, so it reads". That distinction is what keeps claunch-vzqck
+    whole -- a quick-fork with no explicit record still answers ``ro`` from
+    ``default_access`` -- while an explicit ``rw`` is honoured.
     """
     try:
-        # The reviewers view (claunch-9ou8p): the same predicate, read from a
-        # roster that carries only this daemon's reviewer sessions (11,738 B
-        # on this fleet) instead of the full answer (29,085,565 B), which
-        # took 8.71 s to build for three fields.
-        doc = client.get(MESH_ROSTER_PATH)
+        info = client.get(ACCESS_PATH.format(name=name))
     except daemon_client.DaemonClientError as exc:
-        return set(), f"cannot read the mesh roster: {_oneline(exc)}"
-    if not isinstance(doc, dict):
-        return set(), "the daemon's mesh roster is not an object"
-    rows = [m for m in (doc.get("meshes") or []) if isinstance(m, dict)]
-    found = set()
-    if any("reviewers" in info for info in rows):
-        for info in rows:
-            for member in info.get("reviewers") or []:
-                if isinstance(member, dict) and member.get("session"):
-                    found.add(str(member.get("session")))
-        return found, ""
-    # A daemon older than the view ignores ``view=`` and answers the full
-    # roster, which has no ``reviewers`` key. Reading that as "no reviewers"
-    # would count a live reviewer child as a second writer and fail the
-    # occupancy axis with "[FAIL] one checked-out branch, two writers" on a
-    # checkout nobody else writes (claunch-9ou8p rework). The predicate the
-    # server view applies -- local, primary role reviewer -- is applied here
-    # instead, on the fields the full answer has. The roster's ``?state=``
-    # filter is the daemon's own and has already run on that answer, so a
-    # member listed there is a live one.
-    for info in rows:
-        for member in info.get("members") or []:
-            if not isinstance(member, dict):
-                continue
-            if member.get("local") and member.get("role") == REVIEWER:
-                found.add(str(member.get("session") or ""))
-    return found, ""
+        return None, _oneline(exc)
+    if not isinstance(info, dict):
+        return None, "the daemon's access answer is not an object"
+    access = str(info.get("access") or "")
+    reason = str(info.get("reason") or "")
+    source = str(info.get("source") or "")
+    if access in ("ro", "rw"):
+        why = reason or source or "the daemon answered"
+        if source and source not in why:
+            why = f"{why} ({source})"
+        return access == "rw", why
+    return None, f"unknown access {access!r}"
 
 
 def add_arguments(ap: argparse.ArgumentParser) -> None:
