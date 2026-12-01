@@ -242,6 +242,70 @@ def test_a_definition_write_ends_the_skip(tmp_path):
     asyncio.run(run())
 
 
+def test_a_lineage_move_moves_the_key_even_with_no_edge_write(tmp_path):
+    """A re-parent under a parent whose edge is already open writes nothing
+    (``link_lineage`` skips it), and the tree it changed is what reach is
+    computed from -- so the key has to read a lineage axis of its own
+    (claunch-0mgbu.1, parent's condition 2: a separate counter, and why)."""
+
+    async def run():
+        mm, mesh = _mesh(tmp_path, {"child": _Terminal(), "parent": _Terminal()})
+        await mm.set_member_link("team", "child", "parent", enabled=True)
+        def_rev = mesh.def_rev
+        before = mm._delivery_key(mesh)
+        opened = await mm.link_lineage("sess-child", "sess-parent")
+        assert opened == [], "an already-open edge was reported as opened"
+        assert mesh.def_rev == def_rev, "the move wrote a definition after all"
+        assert mm._delivery_key(mesh) != before, (
+            "a lineage move that wrote no edge read as no change"
+        )
+
+    asyncio.run(run())
+
+
+def test_a_lineage_move_ends_the_skip_on_the_next_tick(tmp_path, fast_worker):
+    """The hole this closes: before it, the newly deliverable broadcast
+    waited for the periodic pass, up to ``_QUIET_PASS`` (parent's condition 1,
+    30 s in production, 5 s here -- so nothing below can be the periodic
+    pass). The first half is the other condition: with no lineage move the
+    mesh is still skipped."""
+
+    async def run():
+        mm, mesh = _mesh(tmp_path, {f"m{i}": _Terminal() for i in range(20)})
+        await mm.set_member_link("team", "m0", "m1", enabled=True)
+        async with _Worker(mm, mesh) as worker:
+            await worker.run(0.2)
+            idle = len(worker.visited)
+            await worker.run(0.2)
+            assert len(worker.visited) == idle, (
+                "a quiet mesh was visited anyway -- the skip is gone"
+            )
+            await mm.link_lineage("sess-m0", "sess-m1")
+            await worker.run(0.1)
+            assert len(worker.visited) > idle, (
+                "a lineage move waited for the periodic pass"
+            )
+
+    asyncio.run(run())
+
+
+def test_a_detach_notes_the_meshes_it_does_not_cut(tmp_path):
+    """``unlink_lineage`` cuts only the pair's private channel; the team mesh
+    they also share loses the kin relation with no row written, and delivery
+    must hear about it too (claunch-0mgbu.1)."""
+
+    async def run():
+        mm, mesh = _mesh(tmp_path, {"child": _Terminal(), "parent": _Terminal()})
+        before = mm._delivery_key(mesh)
+        cut = await mm.unlink_lineage("sess-child", "sess-parent")
+        assert cut == [], "a team mesh was cut by a detach"
+        assert mm._delivery_key(mesh) != before, (
+            "the shared mesh kept its skip through a detach"
+        )
+
+    asyncio.run(run())
+
+
 def test_a_held_member_is_visited_so_its_release_needs_no_key_change(
     tmp_path, fast_worker
 ):

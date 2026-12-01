@@ -1363,6 +1363,17 @@ class Mesh:
         #: knows when a mesh's roster may have moved without reading the
         #: roster (claunch-wj2xp).
         self.def_rev: int = 0
+        #: Bumped whenever this mesh's lineage may have changed -- a
+        #: re-parent, an escalation, an adoption, a detach -- including the
+        #: moves that write no link row because the pair's edge was already
+        #: open (claunch-0mgbu.1). Reach is computed from the live session
+        #: tree (:meth:`MeshManager._kin_pair`, ``_member_facts``), not from
+        #: a stored edge, so a move that writes nothing still changes what
+        #: delivery would do, and a skip key reading only the definition
+        #: revision would hold the newly deliverable broadcast until the
+        #: periodic pass. Runtime only: it is a counter for the delivery
+        #: worker, not a fact of the mesh on disk.
+        self.lineage_rev: int = 0
         self.seen_ids: set = set()  # message-id dedupe (idempotent redelivery)
         #: Delivery policy config — the three nudges (heartbeat /
         #: task-poll / stall warnings) plus the backpressure gate that
@@ -7118,6 +7129,20 @@ class MeshManager:
         return {"mesh": mesh.name, "parent_handle": parent,
                 "child_handle": child, "created": True}
 
+    def _note_lineage(self, mesh: Mesh) -> None:
+        """Say that ``mesh``'s reach may have changed (claunch-0mgbu.1).
+
+        A lineage move (a re-parent, an escalation, an adoption, a detach) is
+        applied to the session tree, and reach is computed from that tree
+        (:meth:`_kin_pair`, ``_member_facts``), so the delivery skip key has
+        to see the move even when no link row is written: a move under a
+        parent whose edge is already open writes nothing, and ``def_rev``
+        stays put. This is the axis :meth:`_delivery_key` reads for it, kept
+        apart from ``def_rev`` so the two keep meaning different things --
+        "the document changed" and "who may reach whom may have changed".
+        """
+        mesh.lineage_rev += 1
+
     async def link_lineage(self, child: str, parent: str) -> List[dict]:
         """Open the parent edge a re-parented session now needs, in every mesh
         both sessions are members of on this daemon.
@@ -7146,6 +7171,11 @@ class MeshManager:
             mine = str(entry["handle"])
             if not above or above == mine:
                 continue
+            # The tree already moved (the caller re-parented before asking
+            # here), and reach follows the tree: note it even when the edge
+            # below turns out to be open, where nothing else would move
+            # (claunch-0mgbu.1).
+            self._note_lineage(mesh)
             if mesh.connected(mine, above):
                 continue
             await self.set_member_link(mesh.name, mine, above, enabled=True)
@@ -7193,6 +7223,10 @@ class MeshManager:
             mine = str(entry["handle"])
             if not above or above == mine:
                 continue
+            # Same reason as :meth:`link_lineage`: the move changed what the
+            # tree says about this mesh, whether or not a row is written
+            # below (claunch-0mgbu.1).
+            self._note_lineage(mesh)
             if mesh.link_strategy.entry(mine, above) is not None:
                 continue
             if mesh.connected(mine, above):
@@ -7200,6 +7234,28 @@ class MeshManager:
             await self.set_member_link(mesh.name, mine, above, enabled=True)
             kept.append({"mesh": mesh.name, "a": mine, "b": above})
         return kept
+
+    def _note_lineage_for(self, child: str, other: str) -> None:
+        """Note a lineage change on every mesh ``child`` and ``other`` share.
+
+        The wider half of :meth:`_note_lineage`: a move is between two
+        sessions, and every mesh they are both enrolled in can be reached
+        differently afterwards. Used where no per-mesh loop of a writer is
+        already walking those meshes (a detach cuts only the pair's private
+        channel, but the team meshes they also share change too).
+        """
+        if not other:
+            return
+        for entry in self.meshes_for_session(child):
+            mesh = self.get(entry["mesh"])
+            if mesh is None:
+                continue
+            if not any(
+                m.session == other and self._is_local(mesh, m)
+                for m in mesh.members.values()
+            ):
+                continue
+            self._note_lineage(mesh)
 
     async def unlink_lineage(self, child: str, parent: str) -> List[dict]:
         """Close the private channel a detached pair used to talk on.
@@ -7210,6 +7266,12 @@ class MeshManager:
         edge was the team's decision, and the detach ended the lineage, not
         the team. Returns the edges cut, ``{mesh, a, b}`` each.
         """
+        # The detach already moved the tree (the caller detached before
+        # asking here), so every mesh the pair shares loses the kin relation
+        # -- and the meshes that are not this pair's private channel lose it
+        # with no row written below. Note them, or a broadcast that just
+        # became deliverable waits out the periodic pass (claunch-0mgbu.1).
+        self._note_lineage_for(child, parent)
         cut: List[dict] = []
         for mesh in list(self._meshes.values()):
             if mesh.parent_channel != [parent, child]:
@@ -11690,6 +11752,14 @@ class MeshManager:
         (:meth:`peer_sync_accept`). Those are the changes that alter what
         delivery would do to a member whose row is otherwise the same.
 
+        ``lineage_rev`` is the other half of that (claunch-0mgbu.1): reach is
+        computed from the live session tree, so a re-parent, an escalation,
+        an adoption or a detach changes what delivery would do while the
+        document is untouched -- and a move under a parent whose edge is
+        already open writes no link row at all, so ``def_rev`` cannot carry
+        it. Without this axis the newly deliverable broadcast waited for the
+        periodic pass, up to ``_QUIET_PASS``.
+
         What it deliberately leaves out: the session registry. A member whose
         terminal comes back without touching the roster (a crash respawn, not
         a held member's wake -- that one says it is owed and keeps every tick
@@ -11702,7 +11772,8 @@ class MeshManager:
         fast = mesh.provisional
         fast_tail = str(fast[-1].get("id") or "") if fast else ""
         return (mesh.next_seq, len(log_msgs), tail, len(fast), fast_tail,
-                _Roster.epoch, mesh.def_rev, len(mesh.members))
+                _Roster.epoch, mesh.def_rev, mesh.lineage_rev,
+                len(mesh.members))
 
     async def _worker(self, mesh: Mesh) -> None:
         # The state the last pass looked at and when it ran, so a tick that
