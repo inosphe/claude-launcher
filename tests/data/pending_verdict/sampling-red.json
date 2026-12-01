@@ -1,0 +1,1406 @@
+{
+  "kind": "changed_tests",
+  "tree": "9ab40e452dca4c7095eae252cc32ccb6150fa3ad",
+  "selection": [
+    "tests/test_agent_timers.py",
+    "tests/test_api_wire.py",
+    "tests/test_artifact_inventory.py",
+    "tests/test_attach.py",
+    "tests/test_auto_compact.py",
+    "tests/test_batch_json_text.py",
+    "tests/test_batch_poll.py",
+    "tests/test_beads_daemon.py",
+    "tests/test_beads_db_routes.py",
+    "tests/test_beads_text_search.py",
+    "tests/test_board_input_issue.py",
+    "tests/test_branch_reading_offloop.py",
+    "tests/test_briefing.py",
+    "tests/test_category_api.py",
+    "tests/test_cflow2_api.py",
+    "tests/test_cflow2_compile_offloop.py",
+    "tests/test_cflow2_input_options.py",
+    "tests/test_cflow2_input_user.py",
+    "tests/test_cflow2_landing_target_api.py",
+    "tests/test_cflow2_layouts.py",
+    "tests/test_cflow2_package_pin.py",
+    "tests/test_cflow2_parent_gate.py",
+    "tests/test_cflow2_procpacks.py",
+    "tests/test_cflow2_rail.py",
+    "tests/test_cflow_decline.py",
+    "tests/test_cflow_deferred_delivery.py",
+    "tests/test_cflow_delegation_e2e.py",
+    "tests/test_cflow_editor.py",
+    "tests/test_cflow_hold_wake.py",
+    "tests/test_cflow_orphan_view.py",
+    "tests/test_cflow_rail_paused.py",
+    "tests/test_cflow_run_state.py",
+    "tests/test_cflow_timer_step.py",
+    "tests/test_cflow_timers.py",
+    "tests/test_cflow_watch.py",
+    "tests/test_cflow_web_state.py",
+    "tests/test_changed_tests.py",
+    "tests/test_check_breakpoints.py",
+    "tests/test_cli_pty.py",
+    "tests/test_clipboard.py",
+    "tests/test_codex_runtime_mode.py",
+    "tests/test_commit_detail.py",
+    "tests/test_connections_registry.py",
+    "tests/test_control_bulk_lane.py",
+    "tests/test_control_read_offloop.py",
+    "tests/test_control_socket.py",
+    "tests/test_control_write_offloop.py",
+    "tests/test_cookie_per_daemon.py",
+    "tests/test_ctxsize.py",
+    "tests/test_daemon_config_required.py",
+    "tests/test_daemon_e2e.py",
+    "tests/test_daemon_prompt.py",
+    "tests/test_daemon_restart.py",
+    "tests/test_daemon_window.py",
+    "tests/test_daemon_worktree_name.py",
+    "tests/test_dead_session_link.py",
+    "tests/test_deep_think.py",
+    "tests/test_delegate_setting.py",
+    "tests/test_deliver_now_cli.py",
+    "tests/test_delivery_contract.py",
+    "tests/test_delivery_hold_persist.py",
+    "tests/test_emergency_nudge.py",
+    "tests/test_ensure_running_session.py",
+    "tests/test_exited_rows.py",
+    "tests/test_federation_integration.py",
+    "tests/test_fleet_api.py",
+    "tests/test_flow_nudge.py",
+    "tests/test_gate_landing_target.py",
+    "tests/test_gate_registry.py",
+    "tests/test_gds_operator.py",
+    "tests/test_ghcli.py",
+    "tests/test_goto_gate.py",
+    "tests/test_handoff.py",
+    "tests/test_host_code.py",
+    "tests/test_improv_worker_pr_monitor.py",
+    "tests/test_install_plan.py",
+    "tests/test_key_switch.py",
+    "tests/test_kill_gate.py",
+    "tests/test_knowledge_api.py",
+    "tests/test_leader_fault.py",
+    "tests/test_line_sync.py",
+    "tests/test_llm_usage.py",
+    "tests/test_loops.py",
+    "tests/test_megathread_api.py",
+    "tests/test_member_graph.py",
+    "tests/test_mergecheck.py",
+    "tests/test_mesh.py",
+    "tests/test_mesh_attach.py",
+    "tests/test_mesh_backpressure.py",
+    "tests/test_mesh_flows_api.py",
+    "tests/test_mesh_graph.py",
+    "tests/test_mesh_lineage.py",
+    "tests/test_mesh_member_state_union.py",
+    "tests/test_mesh_project_migrate.py",
+    "tests/test_mesh_roles.py",
+    "tests/test_mesh_urgent.py",
+    "tests/test_mesh_wire.py",
+    "tests/test_metering.py",
+    "tests/test_migrate_session.py",
+    "tests/test_model_prices.py",
+    "tests/test_model_settings.py",
+    "tests/test_model_tiers_api.py",
+    "tests/test_notice.py",
+    "tests/test_openai_endpoints.py",
+    "tests/test_opening_contexts.py",
+    "tests/test_opening_images.py",
+    "tests/test_operator_v2.py",
+    "tests/test_p2p.py",
+    "tests/test_paste_image.py",
+    "tests/test_pending_deliveries.py",
+    "tests/test_perf_monitor.py",
+    "tests/test_plan_aggregators.py",
+    "tests/test_plan_api.py",
+    "tests/test_pr_api.py",
+    "tests/test_pr_stamps.py",
+    "tests/test_profile_facts.py",
+    "tests/test_profiles_api.py",
+    "tests/test_prompt_packs.py",
+    "tests/test_prompter.py",
+    "tests/test_provider_affinity.py",
+    "tests/test_provider_install.py",
+    "tests/test_provider_spec.py",
+    "tests/test_provider_warning.py",
+    "tests/test_prs_api.py",
+    "tests/test_pty_host_setting.py",
+    "tests/test_qa_api.py",
+    "tests/test_qa_nudge.py",
+    "tests/test_quickjob.py",
+    "tests/test_rag.py",
+    "tests/test_rail_orphan.py",
+    "tests/test_reborrow.py",
+    "tests/test_rebrief.py",
+    "tests/test_related_surfaces.py",
+    "tests/test_relay_integration.py",
+    "tests/test_relay_pool.py",
+    "tests/test_relay_settings.py",
+    "tests/test_reminder_clock.py",
+    "tests/test_reminder_note.py",
+    "tests/test_remove_children.py",
+    "tests/test_reparent.py",
+    "tests/test_repo_history_guard.py",
+    "tests/test_reports.py",
+    "tests/test_reposync_gate.py",
+    "tests/test_reposync_workspaces.py",
+    "tests/test_restart_boot.py",
+    "tests/test_restart_gate.py",
+    "tests/test_restore_queue.py",
+    "tests/test_resume_gate.py",
+    "tests/test_retrospection.py",
+    "tests/test_role_workflows.py",
+    "tests/test_score_goal.py",
+    "tests/test_search_anything.py",
+    "tests/test_session_actors.py",
+    "tests/test_session_archive.py",
+    "tests/test_session_attention.py",
+    "tests/test_session_commits.py",
+    "tests/test_session_fault.py",
+    "tests/test_session_hold.py",
+    "tests/test_session_input_queue.py",
+    "tests/test_session_key.py",
+    "tests/test_session_meta_journal.py",
+    "tests/test_session_note.py",
+    "tests/test_session_opening.py",
+    "tests/test_session_packs.py",
+    "tests/test_session_pause.py",
+    "tests/test_session_procs.py",
+    "tests/test_session_progress.py",
+    "tests/test_session_queued_api.py",
+    "tests/test_session_queued_discard.py",
+    "tests/test_session_seq.py",
+    "tests/test_session_spawn_off_loop.py",
+    "tests/test_session_storage.py",
+    "tests/test_session_timers.py",
+    "tests/test_sessions_clear.py",
+    "tests/test_sessionstats.py",
+    "tests/test_shadow.py",
+    "tests/test_shared_reads.py",
+    "tests/test_shell_api.py",
+    "tests/test_sim_api.py",
+    "tests/test_size_owner.py",
+    "tests/test_skip_permissions.py",
+    "tests/test_spawn_api.py",
+    "tests/test_spawn_events.py",
+    "tests/test_spawn_gate.py",
+    "tests/test_spec_api.py",
+    "tests/test_stall_ping_clock.py",
+    "tests/test_startable_workflow_cache.py",
+    "tests/test_static_connection_release.py",
+    "tests/test_statsboard.py",
+    "tests/test_statsworker.py",
+    "tests/test_status_checks.py",
+    "tests/test_sweep_batch_setting.py",
+    "tests/test_sysperf.py",
+    "tests/test_terminal_channels.py",
+    "tests/test_test_output_dir_setting.py",
+    "tests/test_thread_notices.py",
+    "tests/test_threads_api.py",
+    "tests/test_threads_mcp.py",
+    "tests/test_tokenusage.py",
+    "tests/test_transcript_cli.py",
+    "tests/test_typing_draft_guard.py",
+    "tests/test_uploads.py",
+    "tests/test_usage_api.py",
+    "tests/test_vm_api.py",
+    "tests/test_vm_guard.py",
+    "tests/test_vm_tab.py",
+    "tests/test_vscode.py",
+    "tests/test_web_app_declarations.py",
+    "tests/test_web_embed_mode.py",
+    "tests/test_web_retrospection_scroll.py",
+    "tests/test_web_state_palette.py",
+    "tests/test_web_topology.py",
+    "tests/test_window_borrow.py",
+    "tests/test_window_limits.py",
+    "tests/test_window_session_view.py",
+    "tests/test_workspace_prompt.py",
+    "tests/test_worktree_inventory.py",
+    "tests/test_wrapup.py",
+    "tests/test_wsl_reg_stub.py"
+  ],
+  "base": "master",
+  "repo": "/home/yusanghyun/works/claunch/.claude/worktrees/s6850-20261109-015645",
+  "command": [
+    "uv",
+    "run",
+    "--no-sync",
+    "pytest",
+    "tests/test_web_app_declarations.py",
+    "tests/test_web_embed_mode.py",
+    "tests/test_web_retrospection_scroll.py",
+    "tests/test_web_state_palette.py",
+    "tests/test_web_topology.py",
+    "-q",
+    "-m",
+    "not slow_tail",
+    "-n",
+    "4",
+    "--basetemp=/home/yusanghyun/.claude-launcher/basetemp/s6850c1109032206"
+  ],
+  "exit_code": 1,
+  "counts": {
+    "failed": 1,
+    "passed": 304
+  },
+  "failures": [
+    "FAILED tests/test_web_topology.py::test_topology_diagram_logic[pollstamp_check.js]"
+  ],
+  "session": "s6850",
+  "basetemp": "/home/yusanghyun/.claude-launcher/basetemp/s6850c1109032206",
+  "workers": 4,
+  "window": {
+    "class": "targeted",
+    "holder": "s6850",
+    "source": "daemon",
+    "wait_seconds": 0.005,
+    "advisory_n": 4
+  },
+  "started_at": "2026-11-08T18:22:06.414137+00:00",
+  "finished_at": "2026-11-08T18:22:15.612984+00:00",
+  "seconds": 9.2,
+  "deselected": [],
+  "included": [],
+  "known_failures": null,
+  "skips": [],
+  "reuse": {
+    "tree": "9ab40e452dca4c7095eae252cc32ccb6150fa3ad",
+    "base_commit": "7b314709cc63c962726935add16ae6db76a77d63",
+    "selection": "b395c7167fe2",
+    "environment": {
+      "python": "3.14.7",
+      "implementation": "cpython",
+      "platform": "linux",
+      "packages": "55cbc7022f39",
+      "package_count": 23
+    },
+    "key": "f96fa0d9ef2a"
+  },
+  "variant": "sampling:0.25",
+  "mode": "sampling",
+  "pass": 2,
+  "sample": {
+    "rate": 0.25,
+    "seed": "9ab40e452dca4c7095eae252cc32ccb6150fa3ad",
+    "picked": 1727,
+    "collected": 5366,
+    "modules": {
+      "tests/test_agent_timers.py": [
+        "agent",
+        7,
+        22
+      ],
+      "tests/test_api_wire.py": [
+        "api",
+        3,
+        6
+      ],
+      "tests/test_artifact_inventory.py": [
+        "artifact",
+        6,
+        18
+      ],
+      "tests/test_attach.py": [
+        "attach",
+        7,
+        24
+      ],
+      "tests/test_auto_compact.py": [
+        "auto",
+        6,
+        21
+      ],
+      "tests/test_batch_json_text.py": [
+        "batch",
+        3,
+        7
+      ],
+      "tests/test_batch_poll.py": [
+        "batch",
+        3,
+        7
+      ],
+      "tests/test_beads_daemon.py": [
+        "beads",
+        33,
+        127
+      ],
+      "tests/test_beads_db_routes.py": [
+        "beads",
+        4,
+        11
+      ],
+      "tests/test_beads_text_search.py": [
+        "beads",
+        3,
+        8
+      ],
+      "tests/test_board_input_issue.py": [
+        "board",
+        7,
+        25
+      ],
+      "tests/test_branch_reading_offloop.py": [
+        "branch",
+        2,
+        3
+      ],
+      "tests/test_briefing.py": [
+        "briefing",
+        27,
+        105
+      ],
+      "tests/test_category_api.py": [
+        "category",
+        7,
+        25
+      ],
+      "tests/test_cflow2_api.py": [
+        "cflow2",
+        12,
+        43
+      ],
+      "tests/test_cflow2_compile_offloop.py": [
+        "cflow2",
+        2,
+        3
+      ],
+      "tests/test_cflow2_input_options.py": [
+        "cflow2",
+        8,
+        28
+      ],
+      "tests/test_cflow2_input_user.py": [
+        "cflow2",
+        8,
+        26
+      ],
+      "tests/test_cflow2_landing_target_api.py": [
+        "cflow2",
+        2,
+        5
+      ],
+      "tests/test_cflow2_layouts.py": [
+        "cflow2",
+        5,
+        16
+      ],
+      "tests/test_cflow2_package_pin.py": [
+        "cflow2",
+        3,
+        8
+      ],
+      "tests/test_cflow2_parent_gate.py": [
+        "cflow2",
+        8,
+        29
+      ],
+      "tests/test_cflow2_procpacks.py": [
+        "cflow2",
+        8,
+        26
+      ],
+      "tests/test_cflow2_rail.py": [
+        "cflow2",
+        9,
+        31
+      ],
+      "tests/test_cflow_decline.py": [
+        "cflow",
+        6,
+        18
+      ],
+      "tests/test_cflow_deferred_delivery.py": [
+        "cflow",
+        5,
+        15
+      ],
+      "tests/test_cflow_delegation_e2e.py": [
+        "cflow",
+        2,
+        2
+      ],
+      "tests/test_cflow_editor.py": [
+        "cflow",
+        3,
+        6
+      ],
+      "tests/test_cflow_hold_wake.py": [
+        "cflow",
+        3,
+        7
+      ],
+      "tests/test_cflow_orphan_view.py": [
+        "cflow",
+        2,
+        5
+      ],
+      "tests/test_cflow_rail_paused.py": [
+        "cflow",
+        3,
+        6
+      ],
+      "tests/test_cflow_run_state.py": [
+        "cflow",
+        10,
+        36
+      ],
+      "tests/test_cflow_timer_step.py": [
+        "cflow",
+        6,
+        18
+      ],
+      "tests/test_cflow_timers.py": [
+        "cflow",
+        3,
+        8
+      ],
+      "tests/test_cflow_watch.py": [
+        "cflow",
+        7,
+        24
+      ],
+      "tests/test_cflow_web_state.py": [
+        "cflow",
+        2,
+        5
+      ],
+      "tests/test_changed_tests.py": [
+        "test-gates",
+        183,
+        183
+      ],
+      "tests/test_check_breakpoints.py": [
+        "check",
+        4,
+        10
+      ],
+      "tests/test_cli_pty.py": [
+        "cli",
+        4,
+        12
+      ],
+      "tests/test_clipboard.py": [
+        "clipboard",
+        3,
+        7
+      ],
+      "tests/test_codex_runtime_mode.py": [
+        "codex",
+        4,
+        12
+      ],
+      "tests/test_commit_detail.py": [
+        "commit",
+        6,
+        18
+      ],
+      "tests/test_connections_registry.py": [
+        "connections",
+        5,
+        15
+      ],
+      "tests/test_control_bulk_lane.py": [
+        "control",
+        3,
+        6
+      ],
+      "tests/test_control_read_offloop.py": [
+        "control",
+        2,
+        4
+      ],
+      "tests/test_control_socket.py": [
+        "control",
+        5,
+        15
+      ],
+      "tests/test_control_write_offloop.py": [
+        "control",
+        2,
+        4
+      ],
+      "tests/test_cookie_per_daemon.py": [
+        "cookie",
+        2,
+        2
+      ],
+      "tests/test_ctxsize.py": [
+        "ctxsize",
+        20,
+        76
+      ],
+      "tests/test_daemon_config_required.py": [
+        "daemon",
+        3,
+        7
+      ],
+      "tests/test_daemon_e2e.py": [
+        "daemon",
+        11,
+        38
+      ],
+      "tests/test_daemon_prompt.py": [
+        "daemon",
+        4,
+        10
+      ],
+      "tests/test_daemon_restart.py": [
+        "daemon",
+        4,
+        13
+      ],
+      "tests/test_daemon_window.py": [
+        "daemon",
+        14,
+        50
+      ],
+      "tests/test_daemon_worktree_name.py": [
+        "daemon",
+        3,
+        7
+      ],
+      "tests/test_dead_session_link.py": [
+        "dead",
+        2,
+        4
+      ],
+      "tests/test_deep_think.py": [
+        "deep",
+        5,
+        15
+      ],
+      "tests/test_delegate_setting.py": [
+        "delegate",
+        2,
+        3
+      ],
+      "tests/test_deliver_now_cli.py": [
+        "deliver",
+        4,
+        10
+      ],
+      "tests/test_delivery_contract.py": [
+        "delivery",
+        13,
+        46
+      ],
+      "tests/test_delivery_hold_persist.py": [
+        "delivery",
+        3,
+        7
+      ],
+      "tests/test_emergency_nudge.py": [
+        "emergency",
+        3,
+        9
+      ],
+      "tests/test_ensure_running_session.py": [
+        "ensure",
+        6,
+        18
+      ],
+      "tests/test_exited_rows.py": [
+        "exited",
+        6,
+        21
+      ],
+      "tests/test_federation_integration.py": [
+        "federation",
+        2,
+        4
+      ],
+      "tests/test_fleet_api.py": [
+        "fleet",
+        2,
+        4
+      ],
+      "tests/test_flow_nudge.py": [
+        "flow",
+        5,
+        15
+      ],
+      "tests/test_gate_landing_target.py": [
+        "gate",
+        5,
+        16
+      ],
+      "tests/test_gate_registry.py": [
+        "gate",
+        4,
+        10
+      ],
+      "tests/test_gds_operator.py": [
+        "gds",
+        5,
+        14
+      ],
+      "tests/test_ghcli.py": [
+        "ghcli",
+        8,
+        27
+      ],
+      "tests/test_goto_gate.py": [
+        "goto",
+        6,
+        18
+      ],
+      "tests/test_handoff.py": [
+        "handoff",
+        13,
+        49
+      ],
+      "tests/test_host_code.py": [
+        "host",
+        10,
+        35
+      ],
+      "tests/test_improv_worker_pr_monitor.py": [
+        "improv",
+        2,
+        4
+      ],
+      "tests/test_install_plan.py": [
+        "install",
+        4,
+        12
+      ],
+      "tests/test_key_switch.py": [
+        "key",
+        9,
+        30
+      ],
+      "tests/test_kill_gate.py": [
+        "kill",
+        8,
+        26
+      ],
+      "tests/test_knowledge_api.py": [
+        "knowledge",
+        2,
+        4
+      ],
+      "tests/test_leader_fault.py": [
+        "leader",
+        5,
+        17
+      ],
+      "tests/test_line_sync.py": [
+        "line",
+        4,
+        13
+      ],
+      "tests/test_llm_usage.py": [
+        "llm",
+        7,
+        23
+      ],
+      "tests/test_loops.py": [
+        "loops",
+        6,
+        18
+      ],
+      "tests/test_megathread_api.py": [
+        "megathread",
+        8,
+        26
+      ],
+      "tests/test_member_graph.py": [
+        "member",
+        8,
+        27
+      ],
+      "tests/test_mergecheck.py": [
+        "mergecheck",
+        4,
+        13
+      ],
+      "tests/test_mesh.py": [
+        "mesh",
+        17,
+        65
+      ],
+      "tests/test_mesh_attach.py": [
+        "mesh",
+        5,
+        14
+      ],
+      "tests/test_mesh_backpressure.py": [
+        "mesh",
+        5,
+        14
+      ],
+      "tests/test_mesh_flows_api.py": [
+        "mesh",
+        3,
+        6
+      ],
+      "tests/test_mesh_graph.py": [
+        "mesh",
+        6,
+        18
+      ],
+      "tests/test_mesh_lineage.py": [
+        "mesh",
+        3,
+        8
+      ],
+      "tests/test_mesh_member_state_union.py": [
+        "mesh",
+        2,
+        4
+      ],
+      "tests/test_mesh_project_migrate.py": [
+        "mesh",
+        2,
+        2
+      ],
+      "tests/test_mesh_roles.py": [
+        "mesh",
+        9,
+        33
+      ],
+      "tests/test_mesh_urgent.py": [
+        "mesh",
+        4,
+        13
+      ],
+      "tests/test_mesh_wire.py": [
+        "mesh",
+        13,
+        47
+      ],
+      "tests/test_metering.py": [
+        "metering",
+        22,
+        83
+      ],
+      "tests/test_migrate_session.py": [
+        "migrate",
+        5,
+        16
+      ],
+      "tests/test_model_prices.py": [
+        "model",
+        7,
+        25
+      ],
+      "tests/test_model_settings.py": [
+        "model",
+        4,
+        13
+      ],
+      "tests/test_model_tiers_api.py": [
+        "model",
+        3,
+        7
+      ],
+      "tests/test_notice.py": [
+        "notice",
+        5,
+        14
+      ],
+      "tests/test_openai_endpoints.py": [
+        "openai",
+        6,
+        19
+      ],
+      "tests/test_opening_contexts.py": [
+        "opening",
+        8,
+        29
+      ],
+      "tests/test_opening_images.py": [
+        "opening",
+        4,
+        13
+      ],
+      "tests/test_operator_v2.py": [
+        "operator",
+        8,
+        28
+      ],
+      "tests/test_p2p.py": [
+        "p2p",
+        7,
+        24
+      ],
+      "tests/test_paste_image.py": [
+        "paste",
+        9,
+        31
+      ],
+      "tests/test_pending_deliveries.py": [
+        "pending",
+        3,
+        9
+      ],
+      "tests/test_perf_monitor.py": [
+        "perf",
+        7,
+        24
+      ],
+      "tests/test_plan_aggregators.py": [
+        "plan",
+        2,
+        5
+      ],
+      "tests/test_plan_api.py": [
+        "plan",
+        3,
+        7
+      ],
+      "tests/test_pr_api.py": [
+        "pr",
+        2,
+        5
+      ],
+      "tests/test_pr_stamps.py": [
+        "pr",
+        5,
+        14
+      ],
+      "tests/test_profile_facts.py": [
+        "profile",
+        4,
+        10
+      ],
+      "tests/test_profiles_api.py": [
+        "profiles",
+        18,
+        69
+      ],
+      "tests/test_prompt_packs.py": [
+        "prompt",
+        9,
+        32
+      ],
+      "tests/test_prompter.py": [
+        "prompter",
+        5,
+        15
+      ],
+      "tests/test_provider_affinity.py": [
+        "provider",
+        3,
+        6
+      ],
+      "tests/test_provider_install.py": [
+        "provider",
+        15,
+        56
+      ],
+      "tests/test_provider_spec.py": [
+        "provider",
+        38,
+        147
+      ],
+      "tests/test_provider_warning.py": [
+        "provider",
+        3,
+        6
+      ],
+      "tests/test_prs_api.py": [
+        "prs",
+        20,
+        74
+      ],
+      "tests/test_pty_host_setting.py": [
+        "pty",
+        2,
+        3
+      ],
+      "tests/test_qa_api.py": [
+        "qa",
+        5,
+        15
+      ],
+      "tests/test_qa_nudge.py": [
+        "qa",
+        7,
+        25
+      ],
+      "tests/test_quickjob.py": [
+        "quickjob",
+        3,
+        7
+      ],
+      "tests/test_rag.py": [
+        "rag",
+        17,
+        62
+      ],
+      "tests/test_rail_orphan.py": [
+        "rail",
+        2,
+        3
+      ],
+      "tests/test_reborrow.py": [
+        "reborrow",
+        4,
+        13
+      ],
+      "tests/test_rebrief.py": [
+        "rebrief",
+        8,
+        26
+      ],
+      "tests/test_related_surfaces.py": [
+        "related",
+        15,
+        54
+      ],
+      "tests/test_relay_integration.py": [
+        "relay",
+        1,
+        1
+      ],
+      "tests/test_relay_pool.py": [
+        "relay",
+        9,
+        32
+      ],
+      "tests/test_relay_settings.py": [
+        "relay",
+        5,
+        15
+      ],
+      "tests/test_reminder_clock.py": [
+        "reminder",
+        19,
+        72
+      ],
+      "tests/test_reminder_note.py": [
+        "reminder",
+        2,
+        5
+      ],
+      "tests/test_remove_children.py": [
+        "remove",
+        5,
+        16
+      ],
+      "tests/test_reparent.py": [
+        "reparent",
+        4,
+        12
+      ],
+      "tests/test_repo_history_guard.py": [
+        "repo",
+        12,
+        42
+      ],
+      "tests/test_reports.py": [
+        "reports",
+        23,
+        89
+      ],
+      "tests/test_reposync_gate.py": [
+        "reposync",
+        6,
+        21
+      ],
+      "tests/test_reposync_workspaces.py": [
+        "reposync",
+        16,
+        58
+      ],
+      "tests/test_restart_boot.py": [
+        "restart",
+        5,
+        16
+      ],
+      "tests/test_restart_gate.py": [
+        "restart",
+        13,
+        47
+      ],
+      "tests/test_restore_queue.py": [
+        "restore",
+        6,
+        21
+      ],
+      "tests/test_resume_gate.py": [
+        "resume",
+        5,
+        17
+      ],
+      "tests/test_retrospection.py": [
+        "retrospection",
+        4,
+        13
+      ],
+      "tests/test_role_workflows.py": [
+        "role",
+        2,
+        4
+      ],
+      "tests/test_score_goal.py": [
+        "score",
+        6,
+        18
+      ],
+      "tests/test_search_anything.py": [
+        "search",
+        18,
+        67
+      ],
+      "tests/test_session_actors.py": [
+        "session",
+        4,
+        13
+      ],
+      "tests/test_session_archive.py": [
+        "session",
+        5,
+        17
+      ],
+      "tests/test_session_attention.py": [
+        "session",
+        3,
+        9
+      ],
+      "tests/test_session_commits.py": [
+        "session",
+        15,
+        57
+      ],
+      "tests/test_session_fault.py": [
+        "session",
+        37,
+        143
+      ],
+      "tests/test_session_hold.py": [
+        "session",
+        20,
+        74
+      ],
+      "tests/test_session_input_queue.py": [
+        "session",
+        2,
+        4
+      ],
+      "tests/test_session_key.py": [
+        "session",
+        8,
+        29
+      ],
+      "tests/test_session_meta_journal.py": [
+        "session",
+        2,
+        4
+      ],
+      "tests/test_session_note.py": [
+        "session",
+        5,
+        14
+      ],
+      "tests/test_session_opening.py": [
+        "session",
+        5,
+        14
+      ],
+      "tests/test_session_packs.py": [
+        "session",
+        3,
+        6
+      ],
+      "tests/test_session_pause.py": [
+        "session",
+        2,
+        3
+      ],
+      "tests/test_session_procs.py": [
+        "session",
+        7,
+        25
+      ],
+      "tests/test_session_progress.py": [
+        "session",
+        14,
+        51
+      ],
+      "tests/test_session_queued_api.py": [
+        "session",
+        4,
+        11
+      ],
+      "tests/test_session_queued_discard.py": [
+        "session",
+        2,
+        5
+      ],
+      "tests/test_session_seq.py": [
+        "session",
+        7,
+        25
+      ],
+      "tests/test_session_spawn_off_loop.py": [
+        "session",
+        2,
+        3
+      ],
+      "tests/test_session_storage.py": [
+        "session",
+        5,
+        14
+      ],
+      "tests/test_session_timers.py": [
+        "session",
+        4,
+        10
+      ],
+      "tests/test_sessions_clear.py": [
+        "sessions",
+        2,
+        5
+      ],
+      "tests/test_sessionstats.py": [
+        "sessionstats",
+        12,
+        44
+      ],
+      "tests/test_shadow.py": [
+        "shadow",
+        7,
+        24
+      ],
+      "tests/test_shared_reads.py": [
+        "shared",
+        4,
+        11
+      ],
+      "tests/test_shell_api.py": [
+        "shell",
+        6,
+        20
+      ],
+      "tests/test_sim_api.py": [
+        "sim",
+        6,
+        20
+      ],
+      "tests/test_size_owner.py": [
+        "size",
+        4,
+        10
+      ],
+      "tests/test_skip_permissions.py": [
+        "skip",
+        3,
+        7
+      ],
+      "tests/test_spawn_api.py": [
+        "spawn",
+        13,
+        47
+      ],
+      "tests/test_spawn_events.py": [
+        "spawn",
+        6,
+        20
+      ],
+      "tests/test_spawn_gate.py": [
+        "spawn",
+        15,
+        55
+      ],
+      "tests/test_spec_api.py": [
+        "spec",
+        3,
+        6
+      ],
+      "tests/test_stall_ping_clock.py": [
+        "stall",
+        5,
+        15
+      ],
+      "tests/test_startable_workflow_cache.py": [
+        "startable",
+        2,
+        5
+      ],
+      "tests/test_static_connection_release.py": [
+        "static",
+        2,
+        5
+      ],
+      "tests/test_statsboard.py": [
+        "statsboard",
+        20,
+        76
+      ],
+      "tests/test_statsworker.py": [
+        "statsworker",
+        4,
+        12
+      ],
+      "tests/test_status_checks.py": [
+        "status",
+        3,
+        6
+      ],
+      "tests/test_sweep_batch_setting.py": [
+        "sweep",
+        2,
+        3
+      ],
+      "tests/test_sysperf.py": [
+        "sysperf",
+        10,
+        37
+      ],
+      "tests/test_terminal_channels.py": [
+        "terminal",
+        3,
+        9
+      ],
+      "tests/test_test_output_dir_setting.py": [
+        "test",
+        2,
+        4
+      ],
+      "tests/test_thread_notices.py": [
+        "thread",
+        2,
+        4
+      ],
+      "tests/test_threads_api.py": [
+        "threads",
+        10,
+        37
+      ],
+      "tests/test_threads_mcp.py": [
+        "threads",
+        4,
+        12
+      ],
+      "tests/test_tokenusage.py": [
+        "tokenusage",
+        7,
+        25
+      ],
+      "tests/test_transcript_cli.py": [
+        "transcript",
+        7,
+        22
+      ],
+      "tests/test_typing_draft_guard.py": [
+        "typing",
+        22,
+        82
+      ],
+      "tests/test_uploads.py": [
+        "uploads",
+        6,
+        20
+      ],
+      "tests/test_usage_api.py": [
+        "usage",
+        7,
+        22
+      ],
+      "tests/test_vm_api.py": [
+        "vm",
+        9,
+        32
+      ],
+      "tests/test_vm_guard.py": [
+        "vm",
+        22,
+        84
+      ],
+      "tests/test_vm_tab.py": [
+        "vm",
+        4,
+        11
+      ],
+      "tests/test_vscode.py": [
+        "vscode",
+        7,
+        25
+      ],
+      "tests/test_web_app_declarations.py": [
+        "web",
+        2,
+        2
+      ],
+      "tests/test_web_embed_mode.py": [
+        "web",
+        2,
+        2
+      ],
+      "tests/test_web_retrospection_scroll.py": [
+        "web",
+        2,
+        5
+      ],
+      "tests/test_web_state_palette.py": [
+        "web",
+        2,
+        5
+      ],
+      "tests/test_web_topology.py": [
+        "web",
+        74,
+        291
+      ],
+      "tests/test_window_borrow.py": [
+        "window",
+        24,
+        90
+      ],
+      "tests/test_window_limits.py": [
+        "window",
+        5,
+        14
+      ],
+      "tests/test_window_session_view.py": [
+        "window",
+        3,
+        6
+      ],
+      "tests/test_workspace_prompt.py": [
+        "workspace",
+        3,
+        7
+      ],
+      "tests/test_wrapup.py": [
+        "wrapup",
+        4,
+        10
+      ],
+      "tests/test_wsl_reg_stub.py": [
+        "wsl",
+        3,
+        6
+      ]
+    }
+  },
+  "first_pass_failures": [
+    "tests/test_web_topology.py::test_topology_diagram_logic[pollstamp_check.js]"
+  ],
+  "expanded_nodes": [
+    "web"
+  ],
+  "expanded_modules": [
+    "tests/test_web_app_declarations.py",
+    "tests/test_web_embed_mode.py",
+    "tests/test_web_retrospection_scroll.py",
+    "tests/test_web_state_palette.py",
+    "tests/test_web_topology.py"
+  ],
+  "base_commit": "7b314709cc63c962726935add16ae6db76a77d63",
+  "preexisting": [],
+  "new_failures": [
+    "tests/test_web_topology.py::test_topology_diagram_logic[pollstamp_check.js]"
+  ],
+  "base_seconds": 441.7,
+  "base_cached": false,
+  "base_with_tail": false,
+  "base_receipt": "/home/yusanghyun/.claude-launcher/sweeps/b1f781b57bf4/changed/base-7b314709cc63c962726935add16ae6db76a77d63-9880b95ba20a-cpython-3.14.7-linux.json",
+  "commit": "30601fa8de30651609f0a59106a19d2b911bfceb"
+}

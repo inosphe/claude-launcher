@@ -2702,6 +2702,28 @@ choose(`proceed` | `act`, `require_reason`)이고, 남은 항목의 처분은 �
 
 사람의 창 판정 가운데 skip은 통과도 실패도 아니다(claunch-fnu6g.9). 영수증의 `ran`이 false이고 `human_verdict.verdict`가 `skip`이면 `targeted-test`는 수치를 비운 채 `skipped: true`·`skip_reason`·`skipped_by`·`receipt`·`done`으로 보고하고(합계를 0으로 적지 않는다 — 그것이 초록으로 접히는 길이다), 루프의 `until`이 그 값으로 먼저 끝난다(재측정하지 않는다). 합류 뒤의 `cond`가 그 보고를 `test-continued`로 보내 항목이 `pending_tests`에 오르고, 회차 경계 `pending-collect`가 영수증을 읽어 status `skipped`로 옮긴다. `skipped`는 정식 상태이고 settled다 — 60초 watch가 프로브하는 대상(unsettled)에서 빠지므로 finished로 되돌아가지 않고, `count()` 식이 세는 running·lost·finished·green 어디에도 들지 않아 회차 종료를 막지 않는다. green이 아니므로 land-only 회차의 착지 대상이 되지 않고, red처럼 착지를 막지도 않는다. 집계는 `pending_tests`가 `lifecycle.reset_at`을 선언하지 않아 회차 경계에 초기화되지 않는다는 사실에 기대고, 그 자리에 reset_at을 더하면 settled 항목이 사라져 이 증거가 없어진다 — 선언 옆 주석이 그 조건을 적는다. 같은 규칙이 재측정(`integration-validation`)에도 적용되어, skip된 재측정은 마커(`TESTS SKIPPED @`)만 남기고 초록으로 세지 않는다. 판정 전문은 `test-policy` 팩의 「사람의 창 skip은 red도 초록도 아니다」 절이다.
 
+회차 경계의 수집에서 초록 경로를 엔진으로 내리는 어휘는 아직 서지 않았다
+(claunch-vrlus). 판정 명령 `tools/pending_verdict.py`는 그 준비다 — 셸에서 단독으로 돈다:
+
+    uv run --no-sync python tools/pending_verdict.py \
+        --branch <항목 key> --done <done 경로> --receipt <영수증 경로> --tip <항목 tip>
+
+한 줄 JSON(`branch`·`verdict`·`code`·`tree`·`tip_tree`·`tip_match`·`receipt`·`done`·
+`new_failed`·`passed`·`failed`·`ran`·`human_verdict`·`why`)을 내고 **언제나 exit 0**이다 —
+판정 실패가 회차를 죽이면 폴백 갈래가 설 기회가 없다. verdict는 다섯이다:
+영수증의 트리가 항목의 tip 트리와 같고 새 실패가 0이면 `green`(종료 코드는 판정이
+아니다 — 기존 실패만 있는 실행은 exit 1이고 green이다), 새 실패가 있으면 `red`,
+`ran`이 false이거나 사람이 skip했으면 `skip`, 영수증이 다른 트리를 쟀으면 `stale`,
+영수증·tip을 읽을 수 없으면 `unknown`.
+
+그 판정을 정의에 잇는 일은 열려 있다: `do: run`은 태스크 노드에만 설 수 있고
+(`process.run` effect를 그 노드가 선언해야 한다 — claunch-s6559), 태스크는
+에이전트 보고로 끝난다. 그러므로 run+set을 한 노드에 두어도 그 노드의 턴은 남고,
+바꾸려던 「에이전트 턴 없는 초록 회차」가 서지 않는다(실측: run이 실행된 뒤에도
+노드가 `tasks`에 남는다). 남은 자리는 엔진이 실행하는 스텝(에이전트 보고를 받지
+않는 run/set)의 어휘다 — `tests/test_cflow2_improv_worker.py`의
+`test_a_task_node_with_do_run_still_waits_for_the_agent`가 그 사실을 고정한다.
+
 `keep-continue`는 착지 트리 측정(`tools/preview_land.py`) 회차에만 선다(claunch-az237.8.3): 옵션의 `when`이 `review`의 `preview == true`를 요구한다. `tools/changed_tests.py`로 재는 회차는 결과 대기를 헤더바의 Defer로 한다. `targeted-test`가 그 명령에 `--defer-aware`를 붙이고(mode=main·preview 회차는 붙이지 않는다), 사람이 Defer를 누르면 실행 중이든 창을 기다리는 중이든 루트는 러너에 창이나 대기 자리를 넘기고 exit 75로 끝난다. `targeted-test`는 그때 `deferred {done, pid, reason, by}`(러너의 done 파일·pid, 빈 사유는 `(none)`)로 끝나고, `tests-gate`의 catch `deferred`가 같은 `test-continued`로 보낸다. pending_tests·pending_max·착지 요청의 계약은 그대로다. 대기 중 실행의 Defer는 요청이 `defer_queued`를 보낸 실행에만 열리고(`daemon/window.py` `judge`·`handoff`, `test_window.defer_waiting`), 이 변경 전의 데몬에서는 거절된다. preview_land 실행을 러너에 넘기는 확장은 claunch-az237.8의 후속 이슈다.
 실행 중인 표적 테스트나 통합 요청 직전 재측정을 사람이 생략하는 런의 선택(`test-skip-gate`, claunch-dsr4o; `integration-test-skip-gate`, claunch-h1xil)은 claunch-az237.8.1에서 없어졌다. 그 생략은 세션 헤더바·Window 페이지의 window 판정(skip/reject)이고, 판정된 실행의 exit 코드와 영수증 `human_verdict`를 `targeted-test`(재측정이면 `integration-validation`)가 읽는다.
 `workspace-gate`는 작업 위치의 불합치나 판정 불가에 대해 `current`,
@@ -4698,6 +4720,32 @@ capability에도 기대지 않으므로 마지막 경로는 항상 존재한다.
 | `fork` | `session.spawn`, `mcp.claunch`. 데몬 시점 판정: 드라이버가 살아 있고, quick-fork가 아니며, auto-compact까지 남은 토큰이 `cflow2_fork_min_context`(기본 100000) 이상 | 목록의 다음 항목. clock이 드라이버에게 알린다 |
 | `subagent` | `subagent.spawn` | 목록의 다음 항목 |
 | `inline` | 없음 | — |
+| `engine` | 없음 — 엔진이 그 자리에서 실행한다(아래) | — |
+
+**`engine` 실행 주체** (claunch-vrlus.1). `executor: [engine]`인 태스크는
+`do:` 스텝(enter)을 엔진이 실행한 뒤 **에이전트 보고 없이** `ok`로 끝난다.
+`tasks`에 서지 않으므로 드라이버의 턴을 쓰지 않고, 위임도 하지 않는다
+(`ir.delegated()`가 `inline`과 `engine`을 같은 자리로 본다). 위임하지 않으므로
+`ask`·`verify`·`session_workflow`·`routing_slot`의 대상이 아니다.
+`run`을 쓰려면 노드가 `process.run` effect를 선언해야 하는 규칙은 그대로다.
+
+```yaml
+pending-verdict:
+  executor: [engine]
+  effects: [process.run, state.write]
+  do:
+    - run: {cmd: ["uv", "run", "--no-sync", "python", "tools/pending_verdict.py", …],
+            into: verdict, parse: json}
+      at: enter
+    - set: {in: pending_tests, key: "'<branch>'", fields: {status: "'green'"}}
+      at: enter
+```
+
+이 어휘가 서기 전에는 「초록 판정을 엔진이 내리고 대기 항목을 옮긴다」를 정의에
+쓸 수 없었다 — `run`은 태스크에만 설 수 있고 태스크는 보고로 끝나기 때문이다
+(`tests/test_cflow2_improv_worker.py`의
+`test_an_engine_task_runs_its_steps_and_finishes_without_a_report`와
+`test_a_task_node_with_do_run_still_waits_for_the_agent`가 두 성질을 각각 잰다).
 
 **반환값 수집.**
 

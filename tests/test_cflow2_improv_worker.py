@@ -7011,3 +7011,129 @@ def test_the_issue_route_decides_only_the_started_issue(tmp_path, monkeypatch,
     else:
         assert labels == [] and [t["label"] for t in st["tasks"]] == ["wrapup"], st
         assert st["data"]["claim"] == {"how": "claimed", "issue": "claunch-aaaaa"}
+
+
+def test_a_task_node_with_do_run_still_waits_for_the_agent(tmp_path, monkeypatch):
+    """A task with no ``executor`` is still finished by an agent report.
+
+    ``do: run`` executes at the node's enter, but that alone does not hand
+    the node to the engine: the engine-executed form is ``executor: [engine]``
+    (claunch-vrlus.1, the next test). Both properties are worth a test of
+    their own -- a task that nobody marked as the engine's must keep waiting,
+    or a driver would never be told to do anything.
+    """
+    import json
+    import sys
+
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    d = tmp_path / "run"
+    d.mkdir()
+    script = d / "v.py"
+    script.write_text("print('{}')\n", encoding="utf-8")
+    doc = _tracked_yaml(V2)
+    doc.pop("spec", None)
+    node = doc["nodes"]["pending-verdict"] if "pending-verdict" in doc["nodes"] else None
+    assert node is None, "the wiring landed: rewrite this test as the zero-turn proof"
+    doc["nodes"]["probe"] = {
+        "title": "probe",
+        "effects": ["process.run"],
+        "do": [{"run": {"cmd": [f"'{sys.executable}'", f"'{script}'"], "into": "v",
+                         "parse": "json"}, "at": "enter"}],
+        "returns": {"ok": {}},
+    }
+    doc["body"] = [{"seq": ["probe"]}]
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                                  resolve_include=layers.resolver())
+    kw = {"cwd": str(d), "scope": "probe", "now": 1.0}
+    runtime.start(chart, caps={}, **kw)
+    st = runtime.status(cwd=str(d), scope="probe")
+    assert st["status"] == "running" and [t["label"] for t in st["tasks"]] == ["probe"], st
+
+
+def test_an_engine_task_runs_its_steps_and_finishes_without_a_report(tmp_path, monkeypatch):
+    """``executor: [engine]``: the engine runs the steps and nobody reports.
+
+    This is the shape ``pending-collect`` needs (claunch-vrlus.1): a ``run``
+    binds the verdict into ``data`` and a ``set`` moves the finished row,
+    both at enter, and the node is done -- no entry in ``tasks``, so the
+    round does not wait for a turn on the green path.
+    """
+    import json
+    import sys
+
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    d = tmp_path / "run"
+    d.mkdir()
+    script = d / "v.py"
+    script.write_text('print("{}")\n', encoding="utf-8")
+    doc = {
+        "cflow": 2, "name": "engine-step",
+        "collections": {"rows": {"kind": "queue", "key": "k", "item": {"k": "str"},
+                                 "status": {"values": ["running", "green"],
+                                            "initial": "running"}}},
+        "nodes": {
+            "seed": {"title": "seed", "executor": ["engine"], "effects": ["state.write"],
+                     "do": [{"push": {"to": "rows", "item": {"k": "'b'"}}, "at": "enter"}]},
+            "verdict": {"title": "verdict", "executor": ["engine"],
+                        "effects": ["process.run", "state.write"],
+                        "do": [{"run": {"cmd": [f"'{sys.executable}'", f"'{script}'"],
+                                        "into": "v", "parse": "json"}, "at": "enter"},
+                               {"set": {"in": "rows", "key": "'b'",
+                                        "fields": {"status": "'green'"}}, "at": "enter"}]},
+        },
+        "body": [{"seq": ["seed", "verdict"]}],
+    }
+    chart = frontend.compile_text(json.dumps(doc), resolve_include=layers.resolver())
+    kw = {"cwd": str(d), "scope": "engine", "now": 1.0}
+    runtime.start(chart, caps={}, **kw)
+    st = runtime.status(cwd=str(d), scope="engine")
+    assert st["status"] == "done", st
+    assert not st.get("tasks"), \
+        "an engine task must not wait for a report: %r" % (st.get("tasks"),)
+    assert st["collections"]["rows"]["items"][0]["status"] == "green"
+
+
+def test_a_definition_that_runs_a_command_checks_clean():
+    """A ``run`` entry names no collection; the checker used to resolve its
+    missing address and every definition with the vocabulary failed
+    (claunch-vrlus found it while wiring pending-collect)."""
+    doc = textwrap.dedent('''
+        cflow: 2
+        name: t
+        body:
+          - {seq: [a]}
+        nodes:
+          a:
+            title: t
+            effects: [process.run]
+            do:
+              - run: {cmd: ["'true'"], into: v, parse: line}
+                at: enter
+    ''')
+    findings = check.check(compile_text(doc))
+    assert [f.code for f in findings if f.level == "error"] == []
+
+
+def test_an_engine_task_may_not_hand_work_to_somebody_else():
+    """``ask``/``verify``/child-run keys need a runner; the engine is one."""
+    doc = textwrap.dedent('''
+        cflow: 2
+        name: t
+        body:
+          - {seq: [a]}
+        nodes:
+          a:
+            title: t
+            executor: [engine]
+            verify: {run: "true"}
+            do:
+              - run: {cmd: ["'true'"], into: v, parse: line}
+                at: enter
+    ''')
+    with pytest.raises(frontend.FrontendError) as err:
+        compile_text(doc)
+    assert "executor 'engine'" in str(err.value)

@@ -919,7 +919,7 @@ def _enter_body(r: Run, iid: str, node: ir.Node) -> None:
     _queue_triggers(r, iid, node, AT_ENTER)
     if node.type == ir.T_SCOPE and not _scope_params(r, iid, node):
         return
-    if node.executor and node.executor != [ir.EXEC_INLINE] and _delegate(r, iid):
+    if ir.delegated(node.executor) and _delegate(r, iid):
         return
     _ENTER[node.type](r, iid, node)
 
@@ -1037,6 +1037,14 @@ def _enter_child(r: Run, parent: str, node_id: Optional[str], role: str,
 def _en_task(r: Run, iid: str, node: ir.Node) -> None:
     if node.get("ask"):
         _open_ask(r, iid, node)
+        return
+    if ir.EXEC_ENGINE in (node.executor or ()):
+        # claunch-vrlus.1: the engine already ran the node's enter steps
+        # (``do:`` at enter, above in _enter_body) and nobody is asked to
+        # report -- the node is finished here, with what its steps bound.
+        r.emit("engine_done", node=node.id, instance=iid,
+               label=shown_label(r.chart, node))
+        _complete(r, iid, ir.OUTCOME_OK, None)
         return
     r.inst[iid]["await"] = AW_TASK
 

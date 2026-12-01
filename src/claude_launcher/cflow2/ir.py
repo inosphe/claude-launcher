@@ -145,7 +145,11 @@ EXEC_SESSION = "session"
 #: of the driver's whole conversation and stands in the driver's own
 #: checkout (docs/cflow-v2.md 6.4, claunch-dm09i.1).
 EXEC_FORK = "fork"
-EXECUTORS = (EXEC_INLINE, EXEC_SUBAGENT, EXEC_SESSION, EXEC_FORK)
+#: The engine itself runs the node: its ``do:`` steps (``run``, ``set`` ...)
+#: execute at enter and the node is finished with outcome ``ok`` -- no agent
+#: turn, no delegation (docs/cflow-v2.md 6.5, claunch-vrlus.1).
+EXEC_ENGINE = "engine"
+EXECUTORS = (EXEC_INLINE, EXEC_SUBAGENT, EXEC_SESSION, EXEC_FORK, EXEC_ENGINE)
 #: Executors whose delegate is a child session the daemon starts.
 SESSION_EXECUTORS = (EXEC_SESSION, EXEC_FORK)
 #: Executors a definition or a snapshotted run may still name but the engine
@@ -154,6 +158,14 @@ SESSION_EXECUTORS = (EXEC_SESSION, EXEC_FORK)
 #: (a global-layer workflow, an old run) falls through to its next executor
 #: instead of failing to compile.
 REMOVED_EXECUTORS = ("headless",)
+
+
+def delegated(executor: Optional[List[str]]) -> bool:
+    """Whether a node with this ``executor`` list is handed to somebody else.
+
+    ``inline`` and ``engine`` both run where the definition runs: a driver
+    reads the task, or the engine executes its ``do:`` steps itself."""
+    return bool(executor) and executor != [EXEC_INLINE] and EXEC_ENGINE not in executor
 
 CHOOSER_AGENT = "agent"
 CHOOSER_USER = "user"
@@ -660,7 +672,7 @@ class Chart:
         return None
 
     def delegation_points(self) -> List[Node]:
-        return [n for n in self.walk() if n.executor and n.executor != [EXEC_INLINE]]
+        return [n for n in self.walk() if delegated(n.executor)]
 
     # -- serialisation ---------------------------------------------------
     def to_dict(self) -> Dict[str, Any]:
@@ -887,7 +899,7 @@ def force_path(chart: Chart, node_id: str) -> Tuple[List[Tuple[str, Optional[Dic
         problems.append(f"{node_id} is the root; a move needs a node under it")
     for parent_id, child_id in zip(chain, chain[1:]):
         parent = chart.node(parent_id)
-        if parent.executor and parent.executor != [EXEC_INLINE]:
+        if delegated(parent.executor):
             problems.append(f"{child_id} is inside {parent_id}, delegated to "
                             f"{'/'.join(parent.executor)}")
         slot, why = force_slot(chart, parent_id, child_id)
