@@ -155,9 +155,20 @@ steps:
         `claunch beads update <그 id> --status open`으로 되돌린 뒤 `claunch
         beads comments add <그 id> "DECLINED: user-direct <새 id> took
         precedence"`를 남긴다(리더가 재배정한다) — 판단 없이 기계적으로.
-        어느 쪽이든 마지막에 `claunch beads update <id> --status in_progress
-        --external-ref <run id>/<id>` — 이 전이가 회차의 시작이고, id는 intake
-        fyi에 함께 실린다. 전이하는 것은 주 이슈 하나다 — 큐의 나머지는
+        어느 쪽이든 전이 전에 이슈를 잡는 판정을 한다(v2 조각 `issue-claim`과
+        같은 규칙, claunch-7m40p): `claunch beads show <id> --json`으로 그
+        이슈의 assignee를 확인한다 — 판정은 데몬 adoption과 같다. 비었거나
+        이미 이 세션 것이거나 그 세션이 종료됐으면 `claunch beads update <id>
+        --assignee $CLAUNCH_SESSION`으로 잡는다. 살아 있는 다른 세션이 쥐고
+        있으면 그 assignee를 덮지 않고 join한다 — 이때 상태 전이는 보유
+        세션의 것이므로 하지 않고, `claunch beads comments add <id> "JOINED:
+        $CLAUNCH_SESSION — <이번 목표 요지>"`만 남긴다. assignee가 서지 않으면
+        세션의 큐(`claunch beads list --assignee`)도 착지 라우팅
+        (`cflow/landing.py`의 `in_review_probe`는 assignee로 읽는다)도 이
+        회차의 요청을 찾지 못하므로, join이면 보고에 join으로 적는다. 이 세션이
+        assignee가 됐으면 마지막에 `claunch beads update <id> --status
+        in_progress --external-ref <run id>/<id>` — 이 전이가 회차의 시작이고,
+        id는 intake fyi에 함께 실린다. 전이하는 것은 주 이슈 하나다 — 큐의 나머지는
         아래 큐 항목이 다룬다. external-ref는 보드에서 이슈마다 유일해야
         하고 한 런은 이슈를 여럿 잡으므로(회차 재진입, 배치의 둘째 이후
         일감) run id만 쓰지 않고 `<run id>/<id>`로 쓴다 — run id만 쓰면
