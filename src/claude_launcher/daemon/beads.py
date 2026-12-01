@@ -5812,17 +5812,27 @@ class Board:
         remove: Optional[Sequence[str]] = None,
         actor: Optional[str],
     ) -> dict:
-        """``update <id> --add-label/--remove-label`` — the two label lists."""
+        """``update <id> --add-label/--remove-label`` — the two label lists.
+
+        Each list is ONE flag with its values comma-joined. ``bd update``
+        declares both as ``strings`` flags, so a comma value and a repeated
+        flag mean the same thing to it -- but the remote form of the same
+        verb (``RemoteBackend._update`` via ``_flags``) refuses a flag given
+        twice while it splits a comma value into the same list. Repeating
+        the flag therefore works locally and fails on a remote board with
+        "``--add-label`` is given twice"; the comma form is the one both
+        doors read alike (claunch-ol67h peer review).
+        """
         adds = _label_values(add)
         removes = _label_values(remove)
         if not adds and not removes:
             raise cli_beads.BeadsError(
                 "give at least one label to add or remove")
         args = ["update", issue_id]
-        for label in adds:
-            args.extend(["--add-label", label])
-        for label in removes:
-            args.extend(["--remove-label", label])
+        if adds:
+            args.extend(["--add-label", ",".join(adds)])
+        if removes:
+            args.extend(["--remove-label", ",".join(removes)])
         data = await self.br(root, args, actor=actor)
         return {
             "issue": issue_id, "root": str(root),

@@ -421,6 +421,42 @@ def test_labels_are_added_and_removed(tmp_path, repo):
     assert br.issues["t-1"]["labels"] == ["keep", "alpha"]
 
 
+def test_a_label_list_is_one_flag_with_comma_values(tmp_path, repo):
+    """Two or more labels are ONE flag holding commas, not a repeated flag.
+
+    The remote board's parser refuses a flag given twice ("``--add-label``
+    is given twice") while it splits a comma value into the same list, and
+    ``bd update`` reads the comma form identically -- so this argv is the
+    one both doors carry (claunch-ol67h peer review).
+    """
+    br = FakeBr()
+    br.add(id="t-1", labels=["beta", "keep"])
+
+    async def run():
+        client = await _serve(tmp_path, _board(br, repo))
+        try:
+            resp = await client.post(
+                "/api/beads/t-1/labels",
+                json={"cwd": str(repo), "add": ["alpha", "gamma"],
+                      "remove": ["beta", "keep"], "actor": "gds6"},
+                headers=BEARER)
+            doc = await resp.json()
+            assert resp.status == 200, doc
+            assert doc["added"] == ["alpha", "gamma"]
+            assert doc["removed"] == ["beta", "keep"]
+        finally:
+            await client.close()
+
+    _run(run)
+    writes = _writes(br, "update")
+    assert len(writes) == 1, writes
+    assert writes[0].count("--add-label") == 1, writes[0]
+    assert writes[0].count("--remove-label") == 1, writes[0]
+    assert writes[0][writes[0].index("--add-label") + 1] == "alpha,gamma"
+    assert writes[0][writes[0].index("--remove-label") + 1] == "beta,keep"
+    assert br.issues["t-1"]["labels"] == ["alpha", "gamma"]
+
+
 def test_a_dependency_edge_is_added(tmp_path, repo):
     br = _two_issues()
 
