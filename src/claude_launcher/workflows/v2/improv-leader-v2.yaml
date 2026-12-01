@@ -1451,7 +1451,7 @@ body:
                         - if: "$data.ahead.state == 'ahead'"
                           then:
                             # 기한은 게이트 안이 아니라 감싸는 `timeout` 노드가 진다
-                            # (improv-coordinator-v2의 접수 종료 게이트와 같은 배치, docs/cflow-v2.md 2.13).
+                            # (사람 게이트를 감싸는 `timeout` 노드 배치, docs/cflow-v2.md 2.13).
                             # 만료는 approve와 같은 결과다: else를 비우면 timeout 노드가 ok로 끝나고 push로 간다.
                             - id: ahead-approval-deadline
                               timeout:
