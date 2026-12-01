@@ -766,3 +766,119 @@ def test_stop_builder_ends_the_thread(home):
             await client.close()
 
     asyncio.run(run())
+
+
+# -- how the answer was made, on the answer (claunch-11lz6) -----------------
+#
+# A reader of a slow `GET /api/sessions` (the key the builder does not warm)
+# could not tell the 2.7 s request-path build from network latency. Every
+# answer now says which path it took, and the value has to name the same
+# event the route's counters count: `served` = `hits`, `computed` =
+# `computes`, `joined` = `joins`. A header that says `computed` for a body
+# built half an hour ago is a lie the store would tell forever, so the value
+# is set when the answer is handed over, never captured with the bytes.
+
+async def _raw_get(client, path, headers=None):
+    return await client.get(path, headers={**BEARER, **(headers or {})})
+
+
+def _provenance(resp) -> str:
+    return resp.headers.get(shared_reads.PROVENANCE_HEADER, "")
+
+
+def test_the_header_names_how_this_reading_was_made(home):
+    async def run():
+        clock = Clock()
+        client, counted = await _serve(clock=clock)
+        try:
+            first = await _raw_get(client, "/api/_test/counted")
+            assert _provenance(first) == "computed"
+            await first.read()
+            clock.now += 3.9  # inside max_age: the store answers this one
+            second = await _raw_get(client, "/api/_test/counted")
+            assert _provenance(second) == "served"
+            await second.read()
+            assert counted.runs == 1
+            stats = client.app["shared_reads"].stats()["routes"]["counted"]
+            assert stats["computes"] == 1 and stats["hits"] == 1
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_builders_answer_is_served_not_computed(home):
+    """The stored bytes were built by the builder thread, not by this request,
+    so the reader is told `served` -- and the counters agree (hits, not
+    computes). The mutation this holds: capture the value with the bytes and
+    the replayed answer claims to have been built just now."""
+
+    async def run():
+        client, reads, handler = await _serve_prebuilt()
+        try:
+            reads.start_builder(client.app)
+            assert await _wait_until(
+                lambda: reads.stats()["routes"]["counted"]["prebuilds"] >= 1)
+            resp = await _raw_get(client, "/api/_test/counted")
+            assert _provenance(resp) == "served"
+            await resp.read()
+            stats = reads.stats()["routes"]["counted"]
+            assert stats["computes"] == 0 and stats["hits"] == 1
+        finally:
+            reads.stop_builder()
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_joined_reader_is_not_a_second_build(home):
+    """Five reads that arrive together run the route once. One built it
+    (`computed`); the four that waited are `joined` -- reporting them as
+    `computed` would read as five builds where `computes` counted one."""
+
+    async def run():
+        client, counted = await _serve(clock=Clock())
+        try:
+            counted.gate = asyncio.Event()
+            reads = [asyncio.ensure_future(_raw_get(client, "/api/_test/counted"))
+                     for _ in range(5)]
+            await counted.started.wait()
+            await asyncio.sleep(0.05)
+            counted.gate.set()
+            answers = await asyncio.gather(*reads)
+            made = [_provenance(resp) for resp in answers]
+            for resp in answers:
+                await resp.read()
+            assert made.count("computed") == 1
+            assert made.count("joined") == 4
+            stats = client.app["shared_reads"].stats()["routes"]["counted"]
+            assert stats["computes"] == 1 and stats["joins"] == 4
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_304_answer_carries_no_provenance(home):
+    """The session list answers a poller that sent its ETag with a 304 and no
+    body. The header says how a body was made; an answer without one carries
+    none -- otherwise a reader would read a provenance for bytes it was never
+    given (the delta cut in ``api.h_sessions_list`` builds its own body for
+    the same reason and sets no header of its own)."""
+
+    async def run():
+        client, _ = await _serve(max_age=60.0)
+        try:
+            path = "/api/sessions?view=rail&state=current"
+            first = await _raw_get(client, path)
+            assert _provenance(first) == "computed"
+            etag = first.headers["ETag"]
+            await first.read()
+            second = await _raw_get(client, path, {"If-None-Match": etag})
+            assert second.status == 304
+            assert _provenance(second) == ""
+            await second.read()
+        finally:
+            await client.close()
+
+    asyncio.run(run())
