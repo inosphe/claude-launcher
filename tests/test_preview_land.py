@@ -24,6 +24,7 @@ D9 --expect-base (the base a merge_ready verdict was judged on): a moved base
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
@@ -565,6 +566,50 @@ def test_merge_ready_ignores_a_train_landed_out_of_order(repo, tmp_path):
     # b is prefix 2 (measured on top of a); with a not landed its tree is not b's landing tree
     done = ready(repo, "b")
     assert done.returncode == 1, done.stdout + done.stderr
+
+
+def _gate_exits_two(repo, capsys, budget):
+    """``_measure`` with the changed_tests gate exiting 2 after filing a
+    receipt for ``repo``'s tree that carries ``budget``."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    try:
+        import preview_land
+    finally:
+        sys.path.remove(str(ROOT / "tools"))
+    ct = preview_land._load_merge_ready()._load_changed_tests()
+    tree = ct.worktree_tree(repo)
+    path = ct.receipt_path(repo, tree, ["tests/test_x.py"], variant="budget")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"tree": tree, "selection": ["tests/test_x.py"],
+                                "exit_code": 2, "counts": {}, "budget": budget}), encoding="utf-8")
+    real = subprocess.run
+
+    def run(step, *a, **k):
+        if "tools/changed_tests.py" in step:
+            return subprocess.CompletedProcess(step, 2)
+        return real(step, *a, **k)
+
+    preview_land.subprocess.run = run
+    try:
+        code = preview_land._measure(str(repo), "base", None, prepared=True)
+    finally:
+        preview_land.subprocess.run = real
+    return code, capsys.readouterr().out
+
+
+def test_a_gate_the_budget_cut_off_counts_as_measured_with_its_note(repo, capsys):
+    """claunch-hnv43: the targeted run exits 2 when its time budget ends it
+    before any failure. That does not hold the preview back, as a person's
+    ``skip`` does not; the output says it is not green."""
+    code, out = _gate_exits_two(repo, capsys, {"seconds": 300.0, "verdict": "cannot_tell"})
+    assert code == 0
+    assert "budget: cannot tell -- cut off at 300.0s" in out
+
+
+def test_any_other_exit_two_of_the_gate_still_fails(repo, capsys):
+    code, out = _gate_exits_two(repo, capsys, None)
+    assert code == 2
+    assert "budget" not in out
 
 
 def test_a_measurement_a_person_skipped_leaves_the_ref_and_names_the_verdict(repo, tmp_path):

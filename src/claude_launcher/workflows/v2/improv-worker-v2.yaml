@@ -3857,6 +3857,24 @@ nodes:
       옮긴다. 손으로 돌린 하네스 결과를 착지 근거로 쓰지 않는다.
       착지 절차는 하네스를 기다리지 않는다(사용자 결정 th-19b1e5).
 
+      ── 시간 예산 (claunch-hnv43) ──
+      표적 실행(sampling·partial)은 시간 예산(기본 300 s) 안에서 돈다. 규칙은 팩
+      `test-policy`의 「시간 예산」 절이다. 출력의 `budget  :` 줄과 영수증의 `budget`
+      필드가 예산 값, 뺀 모듈(`dropped`), 예측 초와 실제 초를 적는다.
+      · 예산이 뺀 모듈은 실행되지 않았다. 보고의 modules에는 실제로 돈 모듈을 적고,
+        env에 `budget: <N> module(s) left out` 줄과 뺀 모듈 목록을 옮긴다.
+      · 실패 없이 예산이 끝난 실행은 exit 2이고 출력에 `budget: cannot tell` 줄이
+        있다. green이 아니며 착지를 막지 않는다. 보고의 `failed`와 `new_failed`를 0으로
+        적고, env에 그 줄과 영수증 경로를 옮긴다. 같은 트리를 예산을 늘려 다시 재지
+        않는다. 그 실행의 판정은 착지 후 스윕이 맡는다.
+      · 중단 전에 실패를 본 실행은 red다(exit 1, `budget.verdict: "red_at_cutoff"`).
+        base 비교를 하지 못했으면 영수증에 `budget.base`가 그 사유를 적고, 실패는
+        모두 새 실패로 센다.
+      · 그 밖의 exit 2(창 거절, 환경 오류)는 이 절의 대상이 아니다. `budget: cannot
+        tell` 줄로만 가른다.
+      · 예산을 끄거나 바꾸는 것은 `--budget <초>`(`0`이면 끔)이다. `--full`과 손으로
+        준 `--with-tail`에는 예산이 없다.
+
       ── 무엇을 검증했는가 ──
       · 런 cwd가 검증 대상 트리와 다르면 명령에 `--directory <절대경로>`를 준다.
         워크트리에서 `uv sync --extra test`를 1회 돌린다(패키지 축).

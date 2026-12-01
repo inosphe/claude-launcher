@@ -409,10 +409,15 @@ def test_the_worker_gate_targets_the_change_rather_than_the_suite():
     ``auto`` reads the branch's upstream, which is the ref
     ``tools/merge_ready.py`` already resolves to answer "what does this
     integrate into".
+
+    ``--budget 0`` keeps the time budget (claunch-hnv43) off this v1 gate: a
+    budget that cuts a run off before any failure exits 2 (cannot tell), and
+    a verify reads any non-zero exit as a failed step. v1 is deprecated and
+    keeps its pre-budget behaviour until it is removed.
     """
     verify = model.load(OVERRIDES / "improv-worker.yaml").steps["review"].verify
     assert verify.command == (
-        "uv run --no-sync python tools/changed_tests.py --base auto"
+        "uv run --no-sync python tools/changed_tests.py --base auto --budget 0"
     )
 
 

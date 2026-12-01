@@ -46,10 +46,27 @@ pass runs, against the base rate (``--sample-rate``, default
 :data:`DEFAULT_RATE`): ``critical`` runs all of them, ``high`` twice the rate,
 ``normal`` the rate, ``low`` half of it. Every module runs at least one test.
 
+A ``critical`` node may name ``when_changed``, a list of repository paths
+(glob patterns). It is then critical only in a run whose changed paths match
+one of them or one of the node's own ``modules``, and ``normal`` in every
+other run (claunch-hnv43). A run that does not know its changed paths
+(``changed=None``) keeps it critical. A critical node without the list is
+critical in every run. :attr:`Tree.critical` records, per declared critical
+node, whether it was in force.
+
 The sample is a function of the seed and the node id only, so the same seed
 over the same collection picks the same tests; the gate seeds with the tree
 hash, which keeps one tree's verdict stable and moves the sample with every
 edit.
+
+The time budget
+---------------
+``sampling`` and ``partial`` runs have a time budget (claunch-hnv43, default
+:data:`DEFAULT_BUDGET` seconds, :func:`resolve_budget`). :func:`fit_budget`
+keeps the modules whose predicted time fits it: ``critical`` modules always,
+then the rest in a fixed order (the caller's rank, then importance, then the
+seed), skipping a module that does not fit and trying the next. The gate
+cuts a run that still goes past the budget and records it as undecidable.
 """
 
 from __future__ import annotations
@@ -58,7 +75,7 @@ import fnmatch
 import hashlib
 import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -118,6 +135,9 @@ class Node:
     parent: Optional[str] = None
     depth: int = 0
     derived: bool = False
+    #: Paths (glob patterns) that make a ``critical`` node critical; empty:
+    #: always critical. See :func:`parse_tree`.
+    when_changed: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -125,6 +145,10 @@ class Tree:
     nodes: Dict[str, Node] = field(default_factory=dict)
     #: Declaration order, so the first of two equally deep matches wins.
     order: List[str] = field(default_factory=list)
+    #: Each node declared ``critical`` -> whether it is critical in this run.
+    #: False only for a node whose ``when_changed`` matched no changed path;
+    #: that node's importance is then :data:`DEFAULT_IMPORTANCE`.
+    critical: Dict[str, bool] = field(default_factory=dict)
 
     def add(self, node: Node) -> None:
         if node.name in self.nodes:
@@ -202,9 +226,31 @@ def _posix(path: str) -> str:
     return str(path).replace("\\", "/")
 
 
-def parse_tree(doc: Optional[Mapping]) -> Tree:
-    """A :class:`Tree` from the declaration's parsed YAML (None: no declaration)."""
+def critical_in_force(node: Node, changed: Optional[Iterable[str]]) -> bool:
+    """Whether a declared ``critical`` node is critical for these changed paths.
+
+    True without ``when_changed``, and True when ``changed`` is None: a run
+    that cannot name its changed paths keeps the node critical. The node's
+    own ``modules`` count as listed: a change to the gate's tests is a change
+    to the gate.
+    """
+    if not node.when_changed or changed is None:
+        return True
+    return any(
+        fnmatch.fnmatchcase(_posix(path), pat)
+        for path in changed for pat in node.when_changed + node.modules
+    )
+
+
+def parse_tree(doc: Optional[Mapping], changed: Optional[Iterable[str]] = None) -> Tree:
+    """A :class:`Tree` from the declaration's parsed YAML (None: no declaration).
+
+    ``changed`` is the run's changed paths, repository-relative; None when the
+    run does not know them. A ``critical`` node whose ``when_changed`` matches
+    none of them is parsed as :data:`DEFAULT_IMPORTANCE`.
+    """
     tree = Tree()
+    changed = None if changed is None else [_posix(p) for p in changed]
     if not doc:
         return tree
     if not isinstance(doc, Mapping) or not isinstance(doc.get("nodes", []), list):
@@ -214,30 +260,49 @@ def parse_tree(doc: Optional[Mapping]) -> Tree:
         for item in items:
             if not isinstance(item, Mapping) or not item.get("name"):
                 raise ValueError(f"test tree: every node needs a name ({item!r})")
-            tree.add(Node(
-                name=str(item["name"]),
+            name = str(item["name"])
+            importance = str(item.get("importance") or DEFAULT_IMPORTANCE)
+            when = item.get("when_changed")
+            if when is not None and (
+                importance != "critical" or not isinstance(when, list) or not when
+            ):
+                raise ValueError(
+                    f"test tree: node {name!r}: when_changed must be a non-empty "
+                    f"list on a critical node"
+                )
+            node = Node(
+                name=name,
                 modules=tuple(_posix(m) for m in item.get("modules") or ()),
-                importance=str(item.get("importance") or DEFAULT_IMPORTANCE),
+                importance=importance,
                 smoke=tuple(_posix(s) for s in item.get("smoke") or ()),
                 depends=tuple(str(d) for d in item.get("depends") or ()),
                 parent=parent,
                 depth=depth,
-            ))
-            walk(item.get("children") or (), str(item["name"]), depth + 1)
+                when_changed=tuple(_posix(str(w)) for w in when or ()),
+            )
+            if importance == "critical":
+                tree.critical[name] = critical_in_force(node, changed)
+                if not tree.critical[name]:
+                    node = replace(node, importance=DEFAULT_IMPORTANCE)
+            tree.add(node)
+            walk(item.get("children") or (), name, depth + 1)
 
     walk(doc.get("nodes") or (), None, 0)
     tree.check()
     return tree
 
 
-def load_tree(repo: Path) -> Tree:
-    """The repository's declared tree; an empty one (all derived) without a file."""
+def load_tree(repo: Path, changed: Optional[Iterable[str]] = None) -> Tree:
+    """The repository's declared tree; an empty one (all derived) without a file.
+
+    ``changed`` as in :func:`parse_tree`.
+    """
     path = Path(repo) / TREE_FILE
     if not path.is_file():
         return Tree()
     import yaml  # the package already depends on it; imported here to keep this module light
 
-    return parse_tree(yaml.safe_load(path.read_text(encoding="utf-8")))
+    return parse_tree(yaml.safe_load(path.read_text(encoding="utf-8")), changed)
 
 
 def module_of(nodeid: str) -> str:
@@ -371,3 +436,119 @@ def repo_modules(repo: Path) -> List[str]:
 def env_mode_note(env: Optional[Mapping[str, str]] = None) -> str:
     env = os.environ if env is None else env
     return f"{MODE_ENV}={env.get(MODE_ENV, '')!r}, {CI_ENV}={env.get(CI_ENV, '')!r}"
+
+
+#: Environment variable for the targeted run's time budget, in seconds
+#: (claunch-hnv43). ``0`` or ``off`` turns the budget off.
+BUDGET_ENV = "CLAUNCH_TEST_BUDGET"
+#: The budget when neither the command line nor :data:`BUDGET_ENV` says
+#: (user decision 2026-12-01, claunch-hnv43).
+DEFAULT_BUDGET = 300.0
+_BUDGET_OFF = {"0", "off", "none", "no", "false"}
+
+
+def resolve_budget(cli: Optional[float], env: Mapping[str, str]) -> Tuple[Optional[float], str]:
+    """``(seconds, how)``: the budget this run uses, None when it is off.
+
+    The same order as :func:`resolve_mode`: the command line, then
+    :data:`BUDGET_ENV`, then :data:`DEFAULT_BUDGET`. ``0`` turns it off. A
+    value that is not a number of seconds is an error, not a fallback.
+    """
+    if cli is not None:
+        if cli < 0:
+            raise ValueError(f"--budget {cli:g} is negative")
+        return (None if cli == 0 else float(cli)), "cli"
+    named = (env.get(BUDGET_ENV) or "").strip().lower()
+    if named:
+        if named in _BUDGET_OFF:
+            return None, "env"
+        try:
+            value = float(named)
+        except ValueError:
+            raise ValueError(
+                f"{BUDGET_ENV}={env.get(BUDGET_ENV)!r} is not a number of seconds"
+            ) from None
+        if value < 0:
+            raise ValueError(f"{BUDGET_ENV}={env.get(BUDGET_ENV)!r} is negative")
+        return (None if value == 0 else value), "env"
+    return DEFAULT_BUDGET, "default"
+
+
+#: The order :func:`fit_budget` keeps non-critical modules in, by importance.
+_IMPORTANCE_ORDER = {"critical": 0, "high": 1, "normal": 2, "low": 3}
+
+
+def predict(seconds: float, modules: int, width: int, overhead: float) -> float:
+    """Predicted wall time of one pass: ``overhead`` plus the tests' own
+    seconds spread over the xdist width the pass runs with (one worker per
+    module at most, as ``build_command`` sets it). 0 for an empty pass."""
+    if modules <= 0:
+        return 0.0
+    return overhead + seconds / max(1, min(width, modules))
+
+
+@dataclass
+class Fit:
+    """What :func:`fit_budget` kept and what it left out."""
+
+    #: Kept modules, in the order they were kept (forced ones first).
+    kept: List[str]
+    #: module -> (tests, predicted seconds) for each module left out.
+    dropped: Dict[str, Tuple[int, float]]
+    #: Kept regardless of the target (``critical``, or the caller's ``keep``).
+    forced: List[str]
+    #: Predicted wall time of the kept modules, and of all of them.
+    predicted: float
+    whole: float
+
+
+def fit_budget(
+    costs: Mapping[str, Tuple[int, float]],
+    tree: Tree,
+    *,
+    target: float,
+    width: int,
+    overhead: float,
+    seed: str,
+    rank: Optional[Mapping[str, int]] = None,
+    keep: Iterable[str] = (),
+) -> Fit:
+    """Keep the modules of ``costs`` (module -> (tests, seconds)) that fit ``target``.
+
+    ``critical`` modules and ``keep`` are kept whatever they cost. The others
+    are tried in the order (``rank``, importance, seed) and each is kept when
+    the pass with it still fits; one that does not fit is left out and the
+    next is tried, so a large module does not shut out smaller ones behind
+    it. The same input and seed give the same answer.
+    """
+    rank = rank or {}
+    forced_set = set(keep) | {
+        m for m in costs if tree.node_for(m).importance == "critical"
+    }
+    forced = sorted(m for m in costs if m in forced_set)
+    rest = sorted(
+        (m for m in costs if m not in forced_set),
+        key=lambda m: (
+            rank.get(m, len(rank) + 1000),
+            _IMPORTANCE_ORDER.get(tree.node_for(m).importance, 2),
+            _rank(seed, m),
+        ),
+    )
+    kept = list(forced)
+    total = sum(costs[m][1] for m in forced)
+    dropped: Dict[str, Tuple[int, float]] = {}
+    for module in rest:
+        tests, seconds = costs[module]
+        if predict(total + seconds, len(kept) + 1, width, overhead) <= target:
+            kept.append(module)
+            total += seconds
+        else:
+            dropped[module] = (tests, round(seconds, 1))
+    whole = sum(seconds for _, seconds in costs.values())
+    return Fit(
+        kept=kept,
+        dropped=dict(sorted(dropped.items())),
+        forced=forced,
+        predicted=round(predict(total, len(kept), width, overhead), 1),
+        whole=round(predict(whole, len(costs), width, overhead), 1),
+    )

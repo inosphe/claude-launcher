@@ -813,6 +813,51 @@ def test_a_landing_receipt_that_is_not_the_preview_does_not_count(tmp_path, caps
     assert "no passing targeted receipt for the landing tree" in out
 
 
+_CUT_OFF = {"seconds": 300.0, "verdict": "cannot_tell",
+            "dropped": {"tests/test_mesh.py": {"tests": 40, "predicted_seconds": 90.0}}}
+
+
+def test_a_landing_receipt_the_budget_cut_off_settles_with_its_note(tmp_path, capsys):
+    """claunch-hnv43: a run the time budget ended before any failure exits 2
+    and is not green, yet it does not hold the landing back; the verdict says
+    the post-landing sweep judges it."""
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    _file_landing_receipt(repo, tip, exit_code=2, budget=_CUT_OFF)
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.READY, out
+    assert "budget: cannot tell -- cut off at 300.0s" in out
+    assert "(1 module(s) left out by the 300.0s budget)" in out
+
+
+def test_a_budget_cut_off_with_a_failure_is_red(tmp_path, capsys):
+    repo, tip = _layout_repo(
+        tmp_path, branch={"src/pkg/alpha.py": "A = 2\n"}, advance={"src/pkg/beta.py": "B = 2\n"},
+        receipt=False,
+    )
+    _file_landing_receipt(repo, tip, exit_code=1, counts={"failed": 1},
+                          budget={**_CUT_OFF, "verdict": "red_at_cutoff"})
+    code, out = _verdict(repo, capsys, "--branch", "cand", "--target", "master")
+    assert code == merge_ready.REMEASURE, out
+
+
+def test_a_budget_cut_off_receipt_is_neither_green_nor_reused():
+    ct = merge_ready._load_changed_tests()
+    cut = {"exit_code": 2, "counts": {}, "budget": _CUT_OFF}
+    assert ct.receipt_settles(cut)
+    assert not ct.receipt_passes(cut)
+    red = {"exit_code": 1, "counts": {"failed": 1}, "budget": {**_CUT_OFF, "verdict": "red_at_cutoff"}}
+    assert not ct.receipt_settles(red)
+    trimmed = {"exit_code": 0, "counts": {"passed": 3}, "budget": {**_CUT_OFF, "verdict": "trimmed"}}
+    assert ct.receipt_passes(trimmed)
+    assert merge_ready.budget_note(trimmed) == (
+        "budget: 1 module(s) left out by the 300.0s budget; the post-landing sweep judges them"
+    )
+    assert merge_ready.budget_note({"exit_code": 0, "counts": {}}) is None
+
+
 def test_a_promoted_sampled_landing_receipt_is_the_preview(tmp_path, capsys):
     """claunch-3j2lj.1: a harness-promoted sampling run files under its own key.
 

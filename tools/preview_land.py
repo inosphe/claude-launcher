@@ -205,9 +205,35 @@ def _measure(wt: str, base_tip: str, custom: Optional[str],
         steps = steps[1:]
     for step in steps:
         code = subprocess.run(step).returncode
+        if code == GATE_CANNOT_TELL and step is gate and _budget_undecided(wt):
+            return 0
         if code != 0:
             return code
     return 0
+
+
+#: ``changed_tests.py``'s exit for "cannot tell".
+GATE_CANNOT_TELL = 2
+
+
+def _budget_undecided(wt: str) -> bool:
+    """Did the gate's time budget cut the measurement off before any failure?
+
+    Then the measurement stands as a person's ``skip`` does (claunch-hnv43,
+    the precedent is :func:`_say_verdict`): the ref is left and this line,
+    with the receipt filed under the measured tree, keeps it from reading as
+    a green. The post-landing sweep judges the run. Every other exit 2 of the
+    gate -- no window, a refused environment -- stays a failed measurement.
+    """
+    try:
+        ct = _load_merge_ready()._load_changed_tests()
+        best = ct.newest_receipt(Path(wt), ct.worktree_tree(Path(wt)))
+        if best is None or ct.budget_verdict(best) != ct.BUDGET_CANNOT_TELL:
+            return False
+        print(f"  {ct.budget_note(best)}")
+        return True
+    except Exception:  # noqa: BLE001 - an unreadable receipt is no budget cut-off
+        return False
 
 
 def _prepare_command(custom: Optional[str], prepare_cmd: Optional[str]) -> Optional[str]:

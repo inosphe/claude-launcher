@@ -255,8 +255,10 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import tempfile
 from datetime import datetime, timezone
@@ -2289,6 +2291,9 @@ def describe(receipt: dict) -> str:
     known = sweep.known_failures_note(receipt)
     if known:
         text += f"; {known}"
+    spent = budget_note(receipt)
+    if spent:
+        text += f"; {spent}"
     human = receipt.get(sweep.HUMAN_VERDICT) or {}
     if sweep.human_verdict(receipt):
         text += (
@@ -2634,8 +2639,13 @@ def base_failures(
     avoid: Optional[str] = None,
     with_tail: bool = False,
     only: Optional[List[str]] = None,
+    budget: Optional["Budget"] = None,
 ) -> Optional[dict]:
     """Run ``files`` (or only the ids ``only``) at ``commit``; what failed, or None.
+
+    ``budget`` bounds the run at the base by what the head run left of it
+    (claunch-hnv43): a run past it is stopped with its process group and
+    the comparison is None, so every failure counts as new.
 
     ``with_tail`` must match the run this is compared against: leaving the
     tail out here while the head run included it makes every tail failure
@@ -2784,7 +2794,7 @@ def base_failures(
                 )
                 print(f"$ (at base {commit[:12]}) {' '.join(cmd)}", flush=True)
                 started = time.monotonic()
-                proc = subprocess.run(
+                running = subprocess.Popen(
                     cmd,
                     cwd=str(where),
                     stdout=subprocess.PIPE,
@@ -2792,7 +2802,24 @@ def base_failures(
                     text=True,
                     errors="replace",
                     env=_base_environment(environment, where),
+                    start_new_session=budget is not None and os.name != "nt",
                 )
+                try:
+                    out, _ = running.communicate(
+                        timeout=None if budget is None else max(0.0, budget.remaining())
+                    )
+                except subprocess.TimeoutExpired:
+                    stop_tree(running)
+                    running.communicate()
+                    budget.record["base"] = "cut off"
+                    print(
+                        f"base comparison: cut off at base {commit[:12]} by the "
+                        f"budget; every failure is counted as new."
+                    )
+                    return None
+                proc = subprocess.CompletedProcess(cmd, running.returncode, out)
+                if budget is not None:
+                    budget.record["base"] = "ran"
         finally:
             try:
                 _git(repo, "worktree", "remove", "--force", str(where))
@@ -3618,6 +3645,447 @@ def describe_slow_new_tests(record: Optional[dict]) -> List[str]:
     return lines
 
 
+# --------------------------------------------------------------------------- #
+# the time budget (claunch-hnv43)
+# --------------------------------------------------------------------------- #
+#: A test no duration source knows: the mean timed case of the sweep junit of
+#: d289da65b (9,837 cases, 0.222 s), rounded up.
+DEFAULT_TEST_SECONDS = 0.25
+#: A module whose tests are not known at all (a second-pass module outside
+#: the collection that no source has timed): the p90 of the same sweep's
+#: module totals (410 modules, 12.9 s).
+DEFAULT_MODULE_SECONDS = 13.0
+#: Wall seconds a pass spends outside its tests' junit time (interpreter,
+#: plugins, xdist workers): 416 green targeted receipts gave median 6.6 s and
+#: p90 24.5 s for ``seconds - sum(module_seconds) / workers``.
+PASS_OVERHEAD_SECONDS = 15.0
+#: Left free by a sampled first pass, for the second pass of a red run and
+#: its base comparison (test-policy: an id-only base run took 6-14 s).
+RED_RESERVE_SECONDS = 60.0
+#: Left free by the last pass, for the base comparison of a red run.
+BASE_RESERVE_SECONDS = 20.0
+#: After the budget runs out the pass gets SIGINT, so pytest prints its
+#: summary (the FAILED lines seen so far) and writes its junit; a pass still
+#: running this long after that is killed with its process group.
+STOP_GRACE_SECONDS = 20.0
+#: How many of the newest targeted receipts are read for ``module_seconds``.
+ESTIMATE_RECEIPTS = 300
+#: The receipt key's budget axis (:func:`budget_variant`).
+BUDGET_VARIANT = "budget"
+#: Which modules the budget keeps first, by the rule that selected them: the
+#: change's own test modules and ``--include`` before their twins, importers,
+#: guards and name references (the rule labels of ``selection_rules``).
+RULE_RANK = {RULE_INCLUDE: 0, RULE_SELF: 0, RULE_TWIN: 1, RULE_IMPORT: 2, RULE_GUARD: 3,
+             RULE_NAMED: 4}
+#: A second pass keeps its failing modules (always) before the others.
+EXPANSION_RANK = {test_tree.EXPANDED_DECLARED: 0, test_tree.EXPANDED_SELECTION_NODE: 1}
+
+#: ``budget.verdict`` values. Only ``cannot_tell`` is not a verdict of the
+#: tests: the run was cut off before it saw a failure.
+BUDGET_COMPLETE = "complete"
+BUDGET_TRIMMED = "trimmed"
+BUDGET_CANNOT_TELL = "cannot_tell"
+BUDGET_RED = "red_at_cutoff"
+
+
+def budget_variant(variant: str) -> str:
+    """The receipt-key variant of a run the budget narrowed.
+
+    A run that left modules out, or was cut off, ran less than the run of
+    the same mode without a budget, so it never answers for that one: its
+    green is filed under ``<variant>+budget`` and only a budgeted lookup
+    reads it (the rule of :func:`receipt_variant` and :func:`rekey`).
+    """
+    return f"{variant}+{BUDGET_VARIANT}" if variant else BUDGET_VARIANT
+
+
+def budget_verdict(receipt: dict) -> Optional[str]:
+    """The receipt's ``budget.verdict``, None for a run without a budget."""
+    record = receipt.get("budget") if isinstance(receipt, dict) else None
+    return record.get("verdict") if isinstance(record, dict) else None
+
+
+def receipt_settles(receipt: dict) -> bool:
+    """:func:`receipt_passes`, or a run the budget cut off before any failure.
+
+    The landing gates read this (claunch-hnv43): an undecidable run does not
+    hold a landing back -- the post-landing sweep judges it -- and it is not
+    green either, so ``--check`` and the reuse of a receipt still read
+    :func:`receipt_passes`, which it does not pass.
+    """
+    return receipt_passes(receipt) or budget_verdict(receipt) == BUDGET_CANNOT_TELL
+
+
+def budget_note(receipt: dict) -> Optional[str]:
+    """One line on what the budget did to this run, or None when nothing."""
+    record = receipt.get("budget") if isinstance(receipt, dict) else None
+    if not isinstance(record, dict):
+        return None
+    dropped = record.get("dropped") or {}
+    left = (
+        f"{len(dropped)} module(s) left out by the {record.get('seconds')}s budget"
+        if dropped else ""
+    )
+    if record.get("verdict") == BUDGET_CANNOT_TELL:
+        text = (
+            f"budget: cannot tell -- cut off at {record.get('seconds')}s before a "
+            f"verdict; not green, the post-landing sweep judges it"
+        )
+        return text + (f" ({left})" if left else "")
+    if dropped:
+        return f"budget: {left}; the post-landing sweep judges them"
+    return None
+
+
+def newest_receipt(repo: Path, tree: str) -> Optional[dict]:
+    """The targeted receipt for ``tree`` that finished last, or None."""
+    best = None
+    for path in receipts_dir(repo).glob(f"{tree}-*.json"):
+        try:
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if receipt.get("tree") != tree:
+            continue
+        if best is None or (receipt.get("finished_at") or "") > (best.get("finished_at") or ""):
+            best = receipt
+    return best
+
+
+class Estimates:
+    """Where a test's predicted seconds come from, best first.
+
+    1. its own time in the nearest sweep's junit (:func:`base_test_seconds`);
+    2. the mean per test of its module in the newest targeted receipt that
+       timed the module (``module_seconds``, claunch-va4j5);
+    3. the mean per test of its module in that sweep's junit;
+    4. :data:`DEFAULT_TEST_SECONDS`.
+    """
+
+    def __init__(
+        self,
+        tests: Optional[Dict[str, float]] = None,
+        sweep_commit: Optional[str] = None,
+        receipt_modules: Optional[Dict[str, Tuple[float, Optional[int]]]] = None,
+        receipts_read: int = 0,
+    ) -> None:
+        # A plain class, not a dataclass: this file is loaded by path without
+        # a sys.modules entry, which dataclasses need.
+        self.tests = dict(tests or {})
+        self.sweep_commit = sweep_commit
+        #: module -> (seconds, tests run or None for "the whole module ran")
+        self.receipt_modules = dict(receipt_modules or {})
+        self.receipts_read = receipts_read
+        self.sweep_modules: Dict[str, Tuple[int, float]] = {}
+        for nodeid, seconds in self.tests.items():
+            module = test_tree.module_of(nodeid)
+            count, total = self.sweep_modules.get(module, (0, 0.0))
+            self.sweep_modules[module] = (count + 1, total + seconds)
+
+    def per_test(self, module: str, collected: int) -> Tuple[float, str]:
+        """The mean seconds per test of ``module`` and the source it came from."""
+        seen = self.receipt_modules.get(module)
+        if seen is not None:
+            seconds, ran = seen
+            ran = ran or collected
+            if ran:
+                return seconds / ran, "receipt"
+        count, total = self.sweep_modules.get(module, (0, 0.0))
+        if count:
+            return total / count, "sweep"
+        return DEFAULT_TEST_SECONDS, "default"
+
+    def of_ids(self, module: str, ids: List[str]) -> Tuple[float, str]:
+        """Predicted seconds of ``ids`` (one module's), and how they were known."""
+        known = [self.tests[n] for n in ids if n in self.tests]
+        if len(known) == len(ids):
+            return sum(known), "sweep"
+        mean, source = self.per_test(module, len(ids))
+        return sum(known) + mean * (len(ids) - len(known)), source
+
+    def of_module(self, module: str) -> Tuple[int, float, str]:
+        """A whole module nobody collected here: (tests, seconds, source)."""
+        count, total = self.sweep_modules.get(module, (0, 0.0))
+        if count:
+            return count, total, "sweep"
+        seen = self.receipt_modules.get(module)
+        if seen is not None and seen[1] is None:
+            return 0, seen[0], "receipt"
+        return 0, DEFAULT_MODULE_SECONDS, "default"
+
+
+def load_estimates(
+    repo: Path, base_commit: Optional[str], override: Optional[Path] = None,
+    *, limit: int = ESTIMATE_RECEIPTS,
+) -> Estimates:
+    """The duration sources :class:`Estimates` reads, from disk; never raises.
+
+    Receipts are read newest first by mtime and the first one that timed a
+    module answers for it. A sampled first pass ran ``sample.modules[m][1]``
+    of the module's tests; any other receipt ran the whole module (core
+    tests), so its count is taken from this run's collection.
+    """
+    commit, times = (None, {})
+    if base_commit:
+        try:
+            commit, times = base_test_seconds(repo, base_commit, override)
+        except Exception as exc:          # an estimate, never the gate
+            print(f"WARNING: no sweep times for the budget: {exc!r}", file=sys.stderr)
+    modules: Dict[str, Tuple[float, Optional[int]]] = {}
+    read = 0
+    try:
+        directory = receipts_dir(repo, override)
+        entries = [
+            e for e in os.scandir(directory)
+            if e.name.endswith(".json") and not e.name.startswith("base-")
+        ] if directory.is_dir() else []
+        entries.sort(key=lambda e: e.stat().st_mtime, reverse=True)
+    except OSError:
+        entries = []
+    for entry in entries[:limit]:
+        try:
+            receipt = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        read += 1
+        seconds = receipt.get("module_seconds")
+        if not isinstance(seconds, dict):
+            continue
+        sample = receipt.get("sample") if receipt.get("pass") == 1 else None
+        picked = (sample or {}).get("modules") or {}
+        for module, value in seconds.items():
+            if module in modules or not isinstance(value, (int, float)):
+                continue
+            ran = None
+            if isinstance(sample, dict):
+                row = picked.get(module)
+                if not row or not row[1]:
+                    continue
+                ran = int(row[1])
+            modules[module] = (float(value), ran)
+    return Estimates(tests=times, sweep_commit=commit, receipt_modules=modules,
+                     receipts_read=read)
+
+
+class Budget:
+    """One run's time budget: the clock, and the receipt's ``budget`` field.
+
+    The clock starts when the window is granted, so the wait is not charged;
+    collection, every pass and the base comparison are. ``clock`` is
+    injectable for tests.
+    """
+
+    def __init__(
+        self, seconds: float, how: str, clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.seconds = seconds
+        self.how = how
+        self.clock = clock
+        self.started: Optional[float] = None
+        self.estimates: Optional[Estimates] = None
+        self.record: dict = {}
+
+    def start(self) -> None:
+        self.started = self.clock()
+        self.record.update({
+            "seconds": self.seconds, "source": self.how,
+            "estimate": {
+                "default_test_seconds": DEFAULT_TEST_SECONDS,
+                "default_module_seconds": DEFAULT_MODULE_SECONDS,
+                "overhead_seconds": PASS_OVERHEAD_SECONDS,
+            },
+            "passes": [], "dropped": {}, "cut_off": None,
+            "base": None, "verdict": BUDGET_COMPLETE,
+        })
+
+    def elapsed(self) -> float:
+        return 0.0 if self.started is None else self.clock() - self.started
+
+    def remaining(self) -> float:
+        return self.seconds - self.elapsed()
+
+    def use(self, estimates: Estimates) -> None:
+        self.estimates = estimates
+        self.record["estimate"].update(
+            sweep_commit=estimates.sweep_commit, receipts_read=estimates.receipts_read,
+        )
+
+    @property
+    def limited(self) -> bool:
+        """Did the budget narrow this run (left modules out, or cut it off)?"""
+        return bool(self.record.get("dropped")) or bool(self.record.get("cut_off"))
+
+    def fit(
+        self,
+        label: str,
+        costs: Dict[str, Tuple[int, float]],
+        sources: Dict[str, str],
+        *,
+        reserve: float,
+        width: int,
+        seed: str,
+        tree,
+        rank: Optional[Dict[str, int]] = None,
+        keep=(),
+    ) -> List[str]:
+        """Fit ``costs`` into what is left minus ``reserve``; the kept modules.
+
+        Prints and records what it left out, the prediction and which
+        modules only the default estimate priced.
+        """
+        target = self.remaining() - reserve
+        fit = test_tree.fit_budget(
+            costs, tree, target=target, width=width,
+            overhead=PASS_OVERHEAD_SECONDS, seed=seed, rank=rank, keep=keep,
+        )
+        unknown = sorted(m for m in costs if sources.get(m) == "default")
+        # Which declared critical nodes ``forced`` stood on (claunch-hnv43).
+        self.record["critical"] = dict(tree.critical)
+        self.record["passes"].append({
+            "pass": label, "target_seconds": round(target, 1),
+            "predicted_seconds": fit.predicted, "whole_seconds": fit.whole,
+            "modules": len(fit.kept), "forced": fit.forced,
+            "tests": sum(costs[m][0] for m in fit.kept),
+            "dropped": sorted(fit.dropped), "default_estimate": unknown,
+            "actual_seconds": None,
+        })
+        for module, (tests, seconds) in fit.dropped.items():
+            self.record["dropped"].setdefault(module, {
+                "tests": tests, "predicted_seconds": seconds, "pass": label,
+                "reason": "does not fit the budget",
+            })
+        print(
+            f"budget: {label} predicted {fit.predicted:g}s for {len(fit.kept)} of "
+            f"{len(costs)} module(s) (all of them: {fit.whole:g}s; target "
+            f"{target:.0f}s of {self.seconds:g}s, {self.remaining():.0f}s left)"
+        )
+        if fit.dropped:
+            print(
+                f"budget: left out {len(fit.dropped)} module(s); the post-landing "
+                f"sweep judges them:"
+            )
+            for module, (tests, seconds) in fit.dropped.items():
+                print(f"  {module}  ({tests} test(s), {seconds:g}s predicted)")
+        if unknown:
+            print(
+                f"budget: {len(unknown)} module(s) priced at the default "
+                f"({DEFAULT_TEST_SECONDS:g}s a test, {DEFAULT_MODULE_SECONDS:g}s a "
+                f"module): {', '.join(unknown)}"
+            )
+        return fit.kept
+
+    def finish_pass(self, label: str, seconds: float, cut: bool) -> None:
+        for row in reversed(self.record["passes"]):
+            if row["pass"] == label:
+                row["actual_seconds"] = round(seconds, 1)
+                break
+        else:
+            self.record["passes"].append({"pass": label, "actual_seconds": round(seconds, 1)})
+        if cut and not self.record.get("cut_off"):
+            self.record["cut_off"] = label
+
+    def snapshot(self) -> dict:
+        record = json.loads(json.dumps(self.record))
+        record["elapsed_seconds"] = round(self.elapsed(), 1)
+        if record.get("verdict") == BUDGET_COMPLETE and record.get("dropped"):
+            record["verdict"] = BUDGET_TRIMMED
+        return record
+
+
+def costs_of(
+    estimates: Estimates, ids_by_module: Dict[str, List[str]],
+) -> Tuple[Dict[str, Tuple[int, float]], Dict[str, str]]:
+    """``(costs, sources)`` of collected node ids, module by module."""
+    costs, sources = {}, {}
+    for module, ids in ids_by_module.items():
+        seconds, source = estimates.of_ids(module, ids)
+        costs[module], sources[module] = (len(ids), seconds), source
+    return costs, sources
+
+
+def by_module(nodeids: List[str]) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    for nodeid in nodeids:
+        out.setdefault(test_tree.module_of(nodeid), []).append(nodeid)
+    return out
+
+
+def rule_rank(rules: Optional[Dict[str, List[str]]]) -> Dict[str, int]:
+    """Each module's best :data:`RULE_RANK` from the receipt's ``selection_rules``."""
+    worst = max(RULE_RANK.values()) + 1
+    return {
+        module: min((RULE_RANK.get(r, worst) for r in names), default=worst)
+        for module, names in (rules or {}).items()
+    }
+
+
+def pass_width(advisory: int, modules: int) -> int:
+    """The xdist width a pass of ``modules`` modules runs with here:
+    ``build_command``'s rule, then the grant's advice."""
+    return 1 if modules <= 1 else max(1, min(MAX_WORKERS, modules, advisory or 1))
+
+
+def stop_tree(proc, grace: Optional[float] = None) -> bool:
+    """End a pass the budget ran out on; True when it had to be killed.
+
+    SIGINT to the process group first, the signal a terminal's Ctrl-C sends:
+    pytest stops, prints its summary with the FAILED lines of the tests that
+    finished, and writes a complete junit report. A pass still running after
+    ``grace`` is killed with its process group (``test_exec.kill_tree``, the
+    termination the window's borrower and pool workers use), and its junit,
+    if any, is not trusted.
+    """
+    from claude_launcher import test_exec
+
+    grace = STOP_GRACE_SECONDS if grace is None else grace
+    try:
+        if os.name == "nt":
+            # No group of its own there to signal: ``taskkill /T`` at once.
+            raise subprocess.TimeoutExpired("pytest", 0)
+        try:
+            os.killpg(proc.pid, signal.SIGINT)
+        except OSError:
+            pass
+        proc.wait(timeout=grace)
+        return False
+    except subprocess.TimeoutExpired:
+        test_exec.kill_tree(proc)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            pass
+        return True
+
+
+class _Deadline:
+    """Watch a running pass and stop it when the budget's time is up."""
+
+    def __init__(self, proc, seconds: float, grace: Optional[float] = None):
+        self.proc = proc
+        self.fired = False
+        self.killed = False
+        self._done = threading.Event()
+        self._grace = STOP_GRACE_SECONDS if grace is None else grace
+        self._thread = threading.Thread(
+            target=self._watch, args=(max(0.0, seconds),), daemon=True,
+        )
+        self._thread.start()
+
+    def _watch(self, seconds: float) -> None:
+        if self._done.wait(seconds) or self.proc.poll() is not None:
+            return
+        self.fired = True
+        print(
+            f"\nbudget: time is up; stopping the pass (SIGINT, then kill after "
+            f"{self._grace:g}s)", flush=True,
+        )
+        self.killed = stop_tree(self.proc, self._grace)
+
+    def close(self) -> None:
+        self._done.set()
+        self._thread.join(timeout=self._grace + 60)
+
+
 def run_and_record(
     repo: Path,
     files: List[str],
@@ -3640,8 +4108,23 @@ def run_and_record(
     verdict_of: Optional[Callable[[], Optional[dict]]] = None,
     slow_seconds: Optional[float] = None,
     slow_collected: Optional[List[str]] = None,
+    budget: Optional[Budget] = None,
+    pass_label: str = "run",
+    observed: tuple = (),
+    start: bool = True,
 ) -> int:
     """Run the selection, and leave a receipt whatever the outcome.
+
+    ``budget`` is the run's time budget (claunch-hnv43). The pass runs in its
+    own process group and is stopped (:func:`stop_tree`) when the budget runs
+    out. A stopped pass that saw a failure -- its own FAILED lines, or
+    ``observed``, the failures an earlier pass of the same run saw -- is red;
+    one that saw none is :data:`CANNOT_TELL`, and its receipt says
+    ``budget.verdict: cannot_tell``. A red run compares with the base only
+    while budget is left. ``pass_label`` names the pass in ``budget.passes``.
+    ``start`` False is a pass the budget left nothing to run in: it is
+    recorded as cut off before it started (an empty pytest command line is
+    the whole suite, so it is never run).
 
     ``slow_seconds`` is the per-test threshold of ``slow_new_tests``
     (claunch-dy7ze); ``None`` reads :func:`slow_test_threshold`.
@@ -3671,24 +4154,76 @@ def run_and_record(
     # Beside the run's other leftovers, and read back into the receipt below:
     # the receipt outlives the basetemp, so it carries the names, not the path.
     junit = Path(basetemp, JUNIT_REPORT) if basetemp else None
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(repo),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        bufsize=1,
-        env=sweep.junit_env(os.environ if environment is None else environment, junit) if junit else environment,
-    )
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        lines.append(line)
-    code = proc.wait()
+    cut = killed = False
+    begun = time.monotonic()
+    if budget is not None and (not start or budget.remaining() <= 0):
+        print(
+            f"budget: no module of this pass fits what is left of the "
+            f"{budget.seconds:g}s budget; it does not start"
+        )
+        code, cut = CANNOT_TELL, True
+    else:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(repo),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            bufsize=1,
+            env=sweep.junit_env(os.environ if environment is None else environment, junit) if junit else environment,
+            # Its own group, so the budget's stop reaches the xdist workers.
+            start_new_session=budget is not None and os.name != "nt",
+        )
+        assert proc.stdout is not None
+        deadline = _Deadline(proc, budget.remaining()) if budget is not None else None
+        try:
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                lines.append(line)
+            code = proc.wait()
+        except BaseException:
+            # Its own group: Ctrl-C does not reach it, so stop it here.
+            if deadline is not None:
+                stop_tree(proc)
+            raise
+        finally:
+            if deadline is not None:
+                deadline.close()
+        if deadline is not None:
+            cut, killed = deadline.fired, deadline.killed
+    if cut and killed and junit is not None:
+        # A killed pass's junit is partial; discard it.
+        try:
+            junit.unlink()
+        except OSError:
+            pass
     if output_lines is not None:
         output_lines.extend(lines)
+    cannot_tell = False
+    if cut:
+        seen = failed_nodeids("".join(lines)) or list(observed)
+        if seen:
+            code = 1
+            budget.record["verdict"] = BUDGET_RED
+            print(
+                f"budget: cut off after {len(seen)} failure(s) were seen; the "
+                f"run is red"
+            )
+            if not failed_nodeids("".join(lines)):
+                lines.extend(f"FAILED {n}\n" for n in seen)
+        else:
+            code = CANNOT_TELL
+            cannot_tell = True
+            budget.record["verdict"] = BUDGET_CANNOT_TELL
+            print(
+                f"budget: cannot tell -- the {budget.seconds:g}s budget ran out "
+                f"before this pass ended and no failure was seen; not green, not "
+                f"red. The post-landing sweep judges it."
+            )
+    if budget is not None:
+        budget.finish_pass(pass_label, time.monotonic() - begun, cut)
     human = verdict_of() if verdict_of is not None else None
     deferred = None
     if human and human.get("verdict") not in test_window.ENDING_VERDICTS:
@@ -3744,16 +4279,24 @@ def run_and_record(
     failing = failed_nodeids(output) if code != 0 else []
     comparison = None
     if code == 1 and failing and compare_at and not human:
-        comparison = compare_with_base(
-            repo, compare_at, files, failing,
-            deselect=deselect, override=override, environment=environment,
-            avoid=basetemp, with_tail=with_tail,
-        )
+        if budget is not None and budget.remaining() <= 0:
+            budget.record["base"] = "not run: budget spent"
+            print(
+                f"base comparison: not run, the budget is spent; all "
+                f"{len(failing)} failure(s) count as new."
+            )
+        else:
+            comparison = compare_with_base(
+                repo, compare_at, files, failing,
+                deselect=deselect, override=override, environment=environment,
+                avoid=basetemp, with_tail=with_tail, budget=budget,
+            )
 
+    verdict = CANNOT_TELL if cannot_tell else (0 if code == 0 else 1)
     if tree is None:
         if comparison is not None and not comparison["new_failures"]:
             return 0
-        return 0 if code == 0 else 1      # no key, so nothing to file it under
+        return verdict
 
     receipt = {
         "kind": "changed_tests",
@@ -3828,6 +4371,15 @@ def run_and_record(
         receipt.update(comparison)
     if human or deferred:
         receipt[sweep.HUMAN_VERDICT] = human or deferred
+    if budget is not None:
+        # What the budget left out and cut off, with predicted and actual
+        # seconds per pass (claunch-hnv43). A run it narrowed files under
+        # the budget axis, so it never answers for the run without one.
+        receipt["budget"] = budget.snapshot()
+        if budget.limited:
+            variant = budget_variant(variant)
+            receipt["variant"] = variant
+            receipt[REUSE_FIELD] = rekey(reuse, files, deselect, variant)
     try:
         receipt["commit"] = _git(repo, "rev-parse", "HEAD")
     except LookupError:
@@ -3835,7 +4387,7 @@ def run_and_record(
     file_receipt(repo, receipt, tree, files, override, deselect, variant)
     if comparison is not None and not comparison["new_failures"]:
         return 0
-    return 0 if code == 0 else 1
+    return verdict
 
 
 def compare_with_base(
@@ -3849,6 +4401,7 @@ def compare_with_base(
     environment: Optional[dict] = None,
     avoid: Optional[str] = None,
     with_tail: bool = False,
+    budget: Optional[Budget] = None,
 ) -> Optional[dict]:
     """Split ``failing`` into preexisting and new by a run at ``commit``.
 
@@ -3870,7 +4423,7 @@ def compare_with_base(
     base = base_failures(
         repo, commit, files,
         deselect=deselect, override=override, environment=environment,
-        avoid=avoid, with_tail=with_tail, only=failing,
+        avoid=avoid, with_tail=with_tail, only=failing, budget=budget,
     )
     if base is None:
         print(
@@ -4057,6 +4610,8 @@ def describe_sample(smp, tree, rate: float, seed: str) -> None:
     )
     for module, (node, picked, total) in sorted(smp.modules.items()):
         importance = tree.nodes[node].importance
+        if tree.critical.get(node) is False:
+            importance += ", critical only when its when_changed paths change"
         print(f"  {module}  {picked}/{total}  [node {node}, {importance}]")
 
 
@@ -4096,8 +4651,16 @@ def run_sampled(
     with_tail: bool = False,
     variant: Optional[str] = None,
     slow_seconds: Optional[float] = None,
+    budget: Optional[Budget] = None,
+    rules: Optional[Dict[str, List[str]]] = None,
 ) -> int:
     """The ``sampling`` mode: a sampled pass, then the failed nodes in full.
+
+    ``budget`` (claunch-hnv43) caps the sample: :meth:`Budget.fit` keeps the
+    sampled modules whose predicted time fits what is left minus
+    :data:`RED_RESERVE_SECONDS` (``rules``, the selection's
+    ``selection_rules``, orders them), and the second pass keeps its failing
+    modules and fits the rest into what the first pass left.
 
     Pass 1 runs :func:`test_tree.sample` of the selection's core tests. Green
     is the verdict. Red names the failing node ids; pass 2 runs the failing
@@ -4123,7 +4686,8 @@ def run_sampled(
     whole_variant = test_tiers.TAIL_VARIANT if with_tail else variant
     environment = grant.child_env()
     try:
-        tree = test_tree.load_tree(repo)
+        # No changed paths (no ``why``) keeps every critical node critical.
+        tree = test_tree.load_tree(repo, (why or {}).get("changed_paths"))
     except (ValueError, OSError) as exc:
         print(f"cannot tell: {test_tree.TREE_FILE}: {exc}")
         return CANNOT_TELL
@@ -4152,8 +4716,25 @@ def run_sampled(
     if smp is None or smp.complete:
         if smp is not None:
             print("sampling: the sample is the whole selection; one pass.")
+        run_files = list(files)
+        if budget is not None:
+            if nodeids:
+                whole = by_module(nodeids + [n for n in tail_ids if n not in set(nodeids)])
+                costs, sources = costs_of(budget.estimates or Estimates(), whole)
+                kept = set(budget.fit(
+                    "1", costs, sources,
+                    reserve=BASE_RESERVE_SECONDS if compare_at else 0.0,
+                    width=pass_width(grant.advisory_n, len(costs)), seed=used_seed,
+                    tree=tree, rank=rule_rank(rules),
+                ))
+                run_files = [f for f in files if f in kept or f not in costs]
+            else:
+                print(
+                    "budget: the selection could not be collected, so nothing is "
+                    "left out; the run is cut off if it outlasts the budget"
+                )
         cmd = apply_worker_advice(
-            build_command(files, basetemp=basetemp, deselect=deselect, with_tail=with_tail),
+            build_command(run_files, basetemp=basetemp, deselect=deselect, with_tail=with_tail),
             grant.advisory_n,
         )
         print(f"$ {' '.join(cmd)}", flush=True)
@@ -4169,22 +4750,36 @@ def run_sampled(
             with_tail=with_tail,
             extra={"mode": test_tree.SAMPLING, "sample": None, "tail_reason": tail_reason,
                    **({"browser": browser} if browser is not None else {}), **(why or {})},
+            budget=budget, pass_label="1", start=bool(run_files),
         )
 
     sample_record = {
         "rate": rate, "seed": used_seed, "picked": len(smp.picked),
         "collected": smp.total,
         "modules": {m: list(v) for m, v in sorted(smp.modules.items())},
+        # Which declared critical nodes were critical in this run (claunch-hnv43).
+        "critical": dict(tree.critical),
     }
     if with_tail:
         sample_record["tail"] = len(tail_ids)
-    argsfile = write_argsfile(smp.picked + [n for n in tail_ids if n not in set(smp.picked)])
+    first_ids = smp.picked + [n for n in tail_ids if n not in set(smp.picked)]
+    first_modules = len(smp.modules)
+    if budget is not None:
+        costs, sources = costs_of(budget.estimates or Estimates(), by_module(first_ids))
+        kept = set(budget.fit(
+            "1", costs, sources, reserve=RED_RESERVE_SECONDS,
+            width=pass_width(grant.advisory_n, len(costs)), seed=used_seed,
+            tree=tree, rank=rule_rank(rules),
+        ))
+        first_ids = [n for n in first_ids if test_tree.module_of(n) in kept]
+        first_modules = len(kept)
+    argsfile = write_argsfile(first_ids)
     lines: List[str] = []
     try:
         cmd1 = apply_worker_advice(
             build_command(
                 files, basetemp=basetemp, deselect=deselect,
-                args=[f"@{argsfile}"], units=len(smp.modules), with_tail=with_tail,
+                args=[f"@{argsfile}"], units=first_modules, with_tail=with_tail,
             ),
             grant.advisory_n,
         )
@@ -4202,6 +4797,7 @@ def run_sampled(
                    "tail_reason": tail_reason,
                    **({"browser": browser} if browser is not None else {}), **(why or {})},
             output_lines=lines,
+            budget=budget, pass_label="1", start=bool(first_ids),
         )
     finally:
         try:
@@ -4214,9 +4810,11 @@ def run_sampled(
         # there is no second pass to run (claunch-az237.8). A deferred run
         # (claunch-az237.8.1) goes on as if unjudged.
         return code1
+    if code1 == CANNOT_TELL:
+        return code1
     if code1 == 0:
         print(
-            f"sampling: first pass green ({len(smp.picked)} of {smp.total} "
+            f"sampling: first pass green ({len(first_ids)} of {smp.total} "
             f"test(s)); no node failed, nothing to expand."
         )
         return 0
@@ -4241,6 +4839,29 @@ def run_sampled(
     for module in modules:
         why_in = f"  [{expansion_rules[module]}]" if expansion_rules else ""
         print(f"  {module}{why_in}")
+    if budget is not None and modules:
+        estimates = budget.estimates or Estimates()
+        known = by_module((nodeids or []) + tail_ids)
+        costs, sources = {}, {}
+        for module in modules:
+            if module in known:
+                seconds, sources[module] = estimates.of_ids(module, known[module])
+                costs[module] = (len(known[module]), seconds)
+            else:
+                tests, seconds, sources[module] = estimates.of_module(module)
+                costs[module] = (tests, seconds)
+        rules2 = expansion_rules or {}
+        kept = set(budget.fit(
+            "2", costs, sources,
+            reserve=BASE_RESERVE_SECONDS if compare_at else 0.0,
+            width=pass_width(grant.advisory_n, len(costs)), seed=used_seed, tree=tree,
+            rank={m: EXPANSION_RANK.get(r, 0) for m, r in rules2.items()},
+            keep=[m for m, r in rules2.items() if r == test_tree.EXPANDED_FAILED],
+        ))
+        modules = [m for m in modules if m in kept]
+        if not modules and not failed:
+            print("budget: no second-pass module fits; the first pass's red stands")
+            return code1
     cmd2 = apply_worker_advice(
         build_command(modules, basetemp=basetemp, deselect=deselect, with_tail=with_tail),
         grant.advisory_n,
@@ -4262,6 +4883,7 @@ def run_sampled(
             "expansion_rules": expansion_rules, "tail_reason": tail_reason,
             **({"browser": browser} if browser is not None else {}), **(why or {}),
         },
+        budget=budget, pass_label="2", observed=tuple(failed), start=bool(modules),
     )
 
 
@@ -4486,10 +5108,25 @@ def main(argv: Optional[list] = None) -> int:
             f"default ${SLOW_TEST_ENV} or {SLOW_TEST_SECONDS:g})"
         ),
     )
+    ap.add_argument(
+        "--budget",
+        type=float,
+        default=None,
+        metavar="SECONDS",
+        help=(
+            "time budget of a sampling or partial run, from the window grant to "
+            "the end of its base comparison (claunch-hnv43): modules whose "
+            "predicted time does not fit are left out, and a run still going "
+            "when it runs out is stopped and exits 2 (cannot tell) unless it "
+            f"saw a failure. 0 turns it off. Default: ${test_tree.BUDGET_ENV}, "
+            f"else {test_tree.DEFAULT_BUDGET:g}. --full and --with-tail have none"
+        ),
+    )
     args = ap.parse_args(argv)
     slow_seconds = slow_test_threshold(args.slow_test_seconds)
     try:
         mode, how_mode = test_tree.resolve_mode(args.mode, os.environ)
+        budget_seconds, how_budget = test_tree.resolve_budget(args.budget, os.environ)
     except ValueError as exc:
         print(f"cannot tell: {exc}")
         return CANNOT_TELL
@@ -4513,6 +5150,18 @@ def main(argv: Optional[list] = None) -> int:
     # directory reads the whole report as being about a different tree.
     print(f"tree    : {repo}  ({how_repo})")
     print(f"mode    : {mode}  ({how_mode}; {test_tree.env_mode_note()})")
+    # The budget is the targeted tier's (claunch-hnv43): a person's --with-tail
+    # and the suite (--full) run to the end, as the sweep does.
+    if mode == test_tree.FULL or args.with_tail:
+        budget_seconds = None
+        print(f"budget  : off ({'--full' if mode == test_tree.FULL else '--with-tail'})")
+    elif budget_seconds is None:
+        print(f"budget  : off ({how_budget})")
+    else:
+        print(
+            f"budget  : {budget_seconds:g}s from the window grant ({how_budget}; "
+            f"{test_tree.BUDGET_ENV}={os.environ.get(test_tree.BUDGET_ENV, '')!r})"
+        )
     elsewhere = foreign_cwd(repo, how_repo)
     if elsewhere is not None:
         print(
@@ -4801,6 +5450,12 @@ def main(argv: Optional[list] = None) -> int:
         )
         if found is not None:
             found_variant = test_tiers.TAIL_VARIANT
+    if found is None and tree is not None and budget_seconds is not None:
+        found = find_receipt(
+            repo, tree, files, args.receipts, deselect, budget_variant(variant)
+        )
+        if found is not None:
+            found_variant = budget_variant(variant)
 
     # The rest of the key: what the file name does not carry. Measured only
     # when there is a tree to key (no tree, no receipt, nothing to compare).
@@ -4854,7 +5509,7 @@ def main(argv: Optional[list] = None) -> int:
             # Collection only: what the first pass would run, so the mode's
             # cost can be read before anything is paid for it.
             try:
-                ltree = test_tree.load_tree(repo)
+                ltree = test_tree.load_tree(repo, why["changed_paths"])
             except (ValueError, OSError) as exc:
                 print(f"cannot tell: {test_tree.TREE_FILE}: {exc}")
                 return CANNOT_TELL
@@ -4897,7 +5552,7 @@ def main(argv: Optional[list] = None) -> int:
         print(
             f"not running: tree {tree[:12]} with this selection is already "
             f"green.\n  {describe(found)}\n"
-            f"  receipt: {receipt_path(repo, tree, files, args.receipts, deselect, found.get('variant', variant))}\n"
+            f"  receipt: {receipt_path(repo, tree, files, args.receipts, deselect, found_variant)}\n"
             f"  (--no-reuse runs it anyway; any edit changes the tree and so "
             f"the key)"
         )
@@ -5001,6 +5656,11 @@ def main(argv: Optional[list] = None) -> int:
         finally:
             grant.release()
 
+    budget: Optional[Budget] = None
+    if budget_seconds is not None:
+        budget = Budget(budget_seconds, how_budget)
+        budget.start()
+
     # What pytest is about to read, measured after the wait. The key above was
     # taken before the window for the reuse decision -- standing on a receipt
     # starts no run, so it must not hold a slot. But the wait can run to the
@@ -5097,6 +5757,8 @@ def main(argv: Optional[list] = None) -> int:
         )
 
     compare_at = None if args.no_compare_base else merge_base(repo, base)
+    if budget is not None:
+        budget.use(load_estimates(repo, merge_base(repo, base), args.receipts))
     if sampled:
         try:
             return run_sampled(
@@ -5111,12 +5773,40 @@ def main(argv: Optional[list] = None) -> int:
                 rate=args.sample_rate, seed=args.seed, tail_reason=tail_reason,
                 browser=browser, why=why, with_tail=with_tail, variant=variant,
                 slow_seconds=slow_seconds,
+                budget=budget, rules=why.get("selection_rules"),
             )
         finally:
             grant.release()
+    run_files = list(files)
+    if budget is not None:
+        nodeids = collect_nodeids(
+            repo, files, deselect=deselect, environment=grant.child_env(),
+            expr=test_tiers.landing_expr(with_tail),
+        )
+        try:
+            ptree = test_tree.load_tree(repo, why["changed_paths"])
+        except (ValueError, OSError) as exc:
+            print(f"cannot tell: {test_tree.TREE_FILE}: {exc}")
+            grant.release()
+            return CANNOT_TELL
+        if nodeids:
+            costs, sources = costs_of(budget.estimates or Estimates(), by_module(nodeids))
+            kept = set(budget.fit(
+                "partial", costs, sources,
+                reserve=BASE_RESERVE_SECONDS if compare_at else 0.0,
+                width=pass_width(grant.advisory_n, len(costs)),
+                seed=args.seed or measured or "0", tree=ptree,
+                rank=rule_rank(why.get("selection_rules")),
+            ))
+            run_files = [f for f in files if f in kept or f not in costs]
+        else:
+            print(
+                "budget: the selection could not be collected, so nothing is "
+                "left out; the run is cut off if it outlasts the budget"
+            )
     cmd = apply_worker_advice(
         build_command(
-            files, basetemp=args.basetemp, deselect=deselect,
+            run_files, basetemp=args.basetemp, deselect=deselect,
             with_tail=with_tail, units=units,
         ),
         grant.advisory_n,
@@ -5144,6 +5834,7 @@ def main(argv: Optional[list] = None) -> int:
             variant=variant,
             extra={"mode": mode, "tail_reason": tail_reason, "browser": browser, **why},
             slow_seconds=slow_seconds,
+            budget=budget, pass_label="partial", start=bool(run_files),
         )
     finally:
         grant.release()

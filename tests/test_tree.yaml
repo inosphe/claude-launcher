@@ -4,9 +4,26 @@
 # normal -- so this file only lists what differs from that default.
 nodes:
   # The gate's own tests. A sampled gate that is itself sampled can pass on
-  # a broken selection rule, so these always run in full.
+  # a broken selection rule, so these run in full when the change touches the
+  # gate. In any other change the gate's code is the base's, and these modules
+  # are sampled and fit to the budget like any other (claunch-hnv43: run in
+  # full they took about 180 s of the 300 s budget of every wide run).
+  # when_changed is the gate's code these modules exercise and this
+  # declaration; a change to one of the node's own modules counts without
+  # being listed. tests/conftest.py is left out: test_collect_only_args wires
+  # the hooks it tests in a conftest of its own.
   - name: test-gates
     importance: critical
+    when_changed:
+      - tools/changed_tests.py
+      - tools/sweep.py
+      - tools/merge_ready.py
+      - tools/browser_job.py
+      - src/claude_launcher/test_tree.py
+      - src/claude_launcher/test_tiers.py
+      - src/claude_launcher/gates/integration_target.py
+      - tests/_collect_only_args.py
+      - tests/test_tree.yaml
     modules:
       - tests/test_changed_tests.py
       - tests/test_sweep.py
