@@ -160,6 +160,12 @@ class Worktree:
     #: How a *fresh* checkout was made (one of the ``MODE_*`` values); for a
     #: reused one, what its creation record says, or ``""`` when it has none.
     create_mode: str = ""
+    #: Where a *newly cut* branch was started -- the ``start`` git was given.
+    #: Empty when the checkout was reused or the branch already existed: the
+    #: start was ignored then, so it is not a fact about this tree
+    #: (claunch-lf9ks.1.1). ``spawn.make_worktree`` reads it to record a base
+    #: only where one was actually applied.
+    cut_from: str = ""
 
 
 @dataclass(frozen=True)
@@ -988,7 +994,35 @@ def create(root: Path, name: str, *, start: str = "") -> Worktree:
     return Worktree(
         path=path, name=name, branch=current_branch(path) or name, created=True,
         create_mode=mode,
+        # Only a branch this call cut started at ``start``; a branch that
+        # already existed was checked out as it stands (claunch-lf9ks.1.1).
+        cut_from="" if reused_branch else start,
     )
+
+
+def cuts_new_branch(cwd: str, name: str) -> bool:
+    """Whether :func:`create` would cut a new branch of ``name`` here.
+
+    True only when neither the checkout nor a branch of that name exists.
+    Anything else is reused -- an existing checkout keeps the branch it has,
+    and a branch that already exists is checked out as it stands -- so
+    ``start`` is ignored, ``Worktree.cut_from`` stays empty, and no base is
+    recorded for the tree (claunch-lf9ks.1.1).
+
+    The approval card asks this before it shows a derived start, so the start
+    it approves is the one the tree record will carry. It reads the
+    repository from ``cwd`` and the launcher's worktree directory, the way
+    :func:`create` does.
+    """
+    root = repo_root(cwd)
+    if root is None:
+        return False
+    try:
+        name = validate_name(name)
+    except WorktreeError:
+        return False
+    checkout = worktrees_dir(root) / name
+    return not checkout.exists() and not _branch_exists(root, name)
 
 
 def inherit_mcp_approval(root: Path, path: Path) -> None:
@@ -1231,6 +1265,7 @@ def rebase(wt: "Worktree", base: str) -> "Worktree":
     return Worktree(
         path=wt.path, name=wt.name, branch=current_branch(wt.path) or wt.branch,
         created=wt.created, rebased=base, create_mode=wt.create_mode,
+        cut_from=wt.cut_from,
     )
 
 # --------------------------------------------------------------------------- #
@@ -1460,6 +1495,7 @@ def _checkout(
     return Worktree(
         path=wt.path, name=wt.name, branch=wt.branch, created=wt.created,
         branched_from=branch_from, create_mode=wt.create_mode,
+        cut_from=wt.cut_from,
     )
 
 
