@@ -13,6 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 from claude_launcher.cflow2 import check, frontend, ir, runtime
 from claude_launcher.cflow2.store import RunStore
@@ -201,3 +202,71 @@ def test_probe_exits_1_when_board_has_no_change(tmp_path):
 def test_probe_exits_0_when_a_row_appears(tmp_path):
     # a non-empty array from either query wakes the driver
     assert _run_probe(tmp_path, '[{"id":"x"}]') == 0
+
+
+def picker_prompts():
+    """The three prompts the delegation policy governs, in the picker.
+
+    The picker is a variant of improv-coordinator-v2, so the same decisions
+    hold here: which work counts as a follow-up, which end-decision option is
+    taken, and that idle children are closed (claunch-09gbf, th-24a213,
+    claunch-09gbf.1). These pin the decision, not the sentence.
+    """
+    data = yaml.safe_load(PICKER.read_text(encoding="utf-8"))
+    return {
+        "assign": data["procedures"]["coordinate-issue"]["nodes"]["assign"]["prompt"],
+        "coordinate": data["nodes"]["coordinate"]["prompt"],
+        "summary": data["nodes"]["summary"]["prompt"],
+    }
+
+
+def test_picker_assign_reuses_a_worker_only_for_followup_work():
+    """Reuse is limited to follow-up work; a new task gets a new child.
+
+    The picker used to say "reuse when a live child is in the same area" --
+    area overlap alone must not reuse a worker.
+    """
+    prompt = picker_prompts()["assign"]
+    assert "같은 영역의 살아 있는 자식" not in prompt
+    assert "같은 영역이면 재사용" not in prompt
+    # The three follow-up criteria each stand on their own:
+    # (a) the same issue series, (b) rework on the same branch/PR,
+    # (c) a same-file fix that only makes sense on the previous round's result.
+    assert "자식 이슈" in prompt
+    assert "같은 브랜치·PR" in prompt
+    assert "앞 회차의 결과 위" in prompt
+    # Anything outside that set is a new child; the child cap is not a reason.
+    assert "새 자식" in prompt
+    assert "자식 수 상한은" in prompt
+    assert "근거가 아니다" in prompt
+
+
+def test_picker_assign_records_followup_or_new_child_evidence():
+    prompt = picker_prompts()["assign"]
+    assert "재사용 — " in prompt
+    assert "새 자식 — " in prompt
+    assert "근거가 없는 재사용을 보고하지 않는다" in prompt
+
+
+def test_picker_coordinate_takes_the_childs_end_decision_from_followup():
+    prompt = picker_prompts()["coordinate"]
+    assert "end-decision" in prompt
+    # All three options carry their selection condition.
+    assert "후속 작업이 있으면 new-task" in prompt
+    assert "후속이 없으면 end" in prompt
+    assert "hold는 사용자가 보류를 요청했을 때만" in prompt
+    assert "유휴 자식을 남기지 않는다" in prompt
+
+
+def test_picker_summary_closes_idle_children_with_end():
+    prompt = picker_prompts()["summary"]
+    assert "후속이 없는 자식" in prompt
+    assert "end로 닫혀 있었는지 확인" in prompt
+    assert "남아 있으면 end로 정리한다" in prompt
+
+
+@pytest.mark.parametrize("place", ["assign", "coordinate", "summary"])
+def test_each_picker_policy_prompt_carries_the_context_minimization_rule(place):
+    prompt = picker_prompts()[place]
+    assert "맥락 최소화" in prompt
+    assert "다른 자식의 보고 본문" in prompt
