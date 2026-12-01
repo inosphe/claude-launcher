@@ -1134,6 +1134,108 @@ _V2_NUDGE_LINE = (
     "the person answers: it updates the same card.")
 
 
+def _fold_choice_groups(choices: List[Dict]) -> List[List[Dict]]:
+    """The driver's choices in reminder order, folded where they share a
+    label and a body (claunch-32drk).
+
+    A fold needs two members and a body: a one-line prompt is the whole text
+    it has, so printing it once and listing instances would hide it. The key
+    is ``(label, every line after the first)`` — the coordinator's
+    ``issue-action`` choices differ only in the first line's issue id, and
+    folding on the whole prompt would leave them unfolded. Members that pass
+    the filter but stand alone come back as a group of one.
+    """
+    groups: Dict[Tuple[str, str], List[Dict]] = {}
+    order: List[List[Dict]] = []
+    for choice in choices:
+        prompt = str(choice.get("prompt") or "").strip()
+        first, _, rest = prompt.partition("\n")
+        if not rest.strip():
+            order.append([choice])
+            continue
+        key = (str(choice.get("label") or choice.get("instance")), rest)
+        if key not in groups:
+            groups[key] = []
+            order.append(groups[key])
+        groups[key].append(choice)
+    return order
+
+
+def _folded_identifiers(firsts: List[str]) -> Optional[List[str]]:
+    """What tells the members of one folded group apart, from the first line
+    of each member's prompt.
+
+    The identifier is the one token column that differs between the members,
+    with the suffix those tokens still share trimmed off -- the particle in
+    ``claunch-aaaa1의`` / ``claunch-bbbb2의`` leaves ``claunch-aaaa1`` and
+    ``claunch-bbbb2``. The shared prefix is kept: it is usually the board a
+    bare id would lose. First lines that are all the same tell nothing
+    apart, so every identifier is empty and the reminder lists the instance
+    ids alone.
+
+    ``None`` means the first lines carry more difference than one identifier
+    can stand for (two or more differing columns, or differing token counts),
+    so the caller must print the group in full instead of folding it. Folding
+    anyway would drop the words a driver needs to tell two choices apart:
+    ``claunch-aaaa1: 이 일감을 승인한다.`` and ``claunch-bbbb2: 이 일감을
+    거절한다.`` share a body but differ in the id *and* the action
+    (claunch-32drk review).
+    """
+    tokens = [line.split() for line in firsts]
+    width = len(tokens[0])
+    if any(len(token_list) != width for token_list in tokens):
+        return None
+    columns = [index for index in range(width)
+               if len({token_list[index] for token_list in tokens}) > 1]
+    if not columns:
+        return [""] * len(firsts)
+    if len(columns) > 1:
+        return None
+    picked = [token_list[columns[0]] for token_list in tokens]
+    suffix = os.path.commonprefix([token[::-1] for token in picked])[::-1]
+    identifiers = []
+    for token in picked:
+        if len(suffix) >= len(token):
+            identifiers.append(token)
+            continue
+        identifiers.append(token[:-len(suffix)] if suffix else token)
+    return identifiers
+
+
+def _choice_lines(choices: List[Dict]) -> List[str]:
+    """The reminder's choice rows: one body per folded group, with each
+    member's identifier and instance under it.
+
+    A group whose first lines differ in more than one token column is not
+    folded -- the identifiers cannot carry that difference, so every member
+    keeps its full prompt (:func:`_folded_identifiers`)."""
+    lines: List[str] = []
+    for group in _fold_choice_groups(choices):
+        label = str(group[0].get("label") or group[0].get("instance"))
+        if len(group) == 1:
+            lines.append(f"choice {label}: {str(group[0].get('prompt') or '').strip()}")
+            continue
+        prompts = [str(c.get("prompt") or "").strip() for c in group]
+        firsts = [prompt.partition("\n")[0] for prompt in prompts]
+        rest = prompts[0].partition("\n")[2]
+        if len(set(firsts)) == 1:
+            # The first line is shared, so it is part of the body -- dropping
+            # it would lose text no other copy carries.
+            lines.append(f"choice {label}: {firsts[0]}\n{rest}")
+            identifiers = [""] * len(group)
+        else:
+            identifiers = _folded_identifiers(firsts)
+            if identifiers is None:
+                lines.extend(f"choice {label}: {prompt}" for prompt in prompts)
+                continue
+            lines.append(f"choice {label}: {rest}")
+        for identifier, choice in zip(identifiers, group):
+            instance = str(choice.get("instance") or "")
+            lines.append(f"  · {identifier} — {instance}" if identifier
+                         else f"  · {instance}")
+    return lines
+
+
 def v2_reminder_block(payload: dict, interval: float,
                       stalled_for: Optional[float] = None) -> str:
     """What a stalled v2 run's driver hears (claunch-ccoof).
@@ -1167,9 +1269,7 @@ def v2_reminder_block(payload: dict, interval: float,
             lines.append(f"task {t.get('label') or t.get('instance')}: {prompt}")
             if t.get("done_when"):
                 lines.append(f"  done when: {t.get('done_when')}")
-        for c in choices:
-            lines.append(f"choice {c.get('label') or c.get('instance')}: "
-                         f"{str(c.get('prompt') or '').strip()}")
+        lines.extend(_choice_lines(choices))
     lines.append(
         "protocol: the run is waiting on you and has not moved. If this is the "
         "work you are on, keep going. If you have lost the thread, call "
