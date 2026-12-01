@@ -2213,9 +2213,13 @@ def test_remote_setup_reads_the_preflight_and_the_force_inputs():
 
 
 #: Four answers of ``claunch gate landing-target --json`` the medium decision
-#: has to tell apart (claunch-wh20u.1, review of 749f08116). Every one carries
-#: an empty ``demoted``: the queue takes a row whether or not anything was
-#: demoted, so the discriminator is the destination, never the demotion note.
+#: has to tell apart (claunch-wh20u.1, review of 749f08116). Each entry is the
+#: gate's JSON answer plus two markers this test adds, not gate fields
+#: (claunch-68v40): ``exit`` is the command's exit code, and ``parent_is_leader``
+#: marks case (c) where the destination session is both the parent and the
+#: leader. Every one carries an empty ``demoted``: the queue takes a row whether
+#: or not anything was demoted, so the discriminator is the destination, never
+#: the demotion note.
 _LANDING_ANSWERS = {
     # (a) a worker under a worker — the parent can take a local --no-ff merge.
     "parent": {"owner": "s7458", "holder": {"run": "s7458@main"}, "demoted": "",
@@ -2274,6 +2278,13 @@ def test_remote_setup_reads_the_landing_destination_before_it_chooses_local():
     assert "행선지" in done and "claunch-wh20u.1" in done
     assert "landing-target" in done and "exit 1" in done
     assert "메시 리더가 아니라는" in done
+    # (d) must be able to complete: the destination clause names the answers
+    # that carry a destination (exit 0), and the exit-1 answer is told it is
+    # outside that clause with the reason required in its place — read strictly,
+    # the earlier wording demanded a parent destination from a local row that
+    # has no destination at all (claunch-68v40 item 3).
+    assert "행선지가 있는 답" in done and "이 상위 조항의 대상이 아니다" in done
+    assert "reason에 그 사실(landing-target" in done
     # the person's own local choice (force_no_pr) stays a local
     assert "force_no_pr" in prompt and "**local**" in prompt
 
