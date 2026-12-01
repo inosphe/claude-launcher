@@ -4383,11 +4383,12 @@ nodes:
       ${data.tests_measure.target_tip} --worktree --base
       ${data.tests_measure.target_ref}`다. `--expect-base`는 진입 계산이 잰 대상
       tip이고, 그 사이 대상이 움직였으면 exit 4로 끝나 측정을 시작하지 않는다.
-      **이 실행에는 붙을 대상이 없다** — 구현(improv-work-v2의 implement)은
-      changed_tests만 띄우므로 preview 실행은 언제나 이 작업이 띄운다. 이미
-      `preview-launch.exit`가 있으면(같은 루프의 앞 반복이 띄웠다) 다시 띄우지
-      않는다. 같은 모듈을 자기 트리에서 한 번 더 돌리지 않는다 — preview_land가
-      표적 모듈을 스스로 고른다.
+      **이 실행에는 붙을 대상이 없다** — 구현(improv-work-v2의 implement)이
+      띄우는 것은 changed_tests뿐이고, 그것도 measure=targeted 회차다(preview
+      회차에서 구현은 measure를 먼저 재고 띄우지 않는다 — claunch-dkoie). 그래서
+      preview 실행은 언제나 이 작업이 띄운다. 이미 `preview-launch.exit`가
+      있으면(같은 루프의 앞 반복이 띄웠다) 다시 띄우지 않는다. 같은 모듈을 자기
+      트리에서 한 번 더 돌리지 않는다 — preview_land가 표적 모듈을 스스로 고른다.
 
       ── measure=targeted: 자기 트리 표적 실행 ──
       런치 소유자는 한 곳이다(claunch-fnu6g.8): 구현이 구현 끝에 이미 띄웠을 수
@@ -4555,7 +4556,10 @@ nodes:
         ${data.tests_measure.target_ref}`이고, 고정 경로는
         `$CLAUNCH_SCRATCH/preview-launch.*`다. 이 실행은 대상(base) 위에 브랜치의
         작업 트리를 병합해 잰다 — 자기 트리에서 같은 모듈을 한 번 더 돌리지
-        않는다(그것이 이 분리의 목적이다).
+        않는다(그것이 이 분리의 목적이다; 구현도 preview 회차에는 표적 실행을
+        띄우지 않는다). implement가 구현 전에 잰 값이 targeted였다가 work 뒤에
+        대상이 움직여 preview로 뒤집힌 회차에는 구현의 표적 실행이 함께 떠 있을
+        수 있다 — 그 실행의 결과는 쓰지 않는다.
         이 영수증은 착지의 merge-ready가 프리뷰 측정으로 인정한다(프리뷰 ref
         `refs/claunch/preview/<브랜치>`를 남기고, 리더의 `--allow-target-advance`가
         그 ref를 기준으로 쓴다).
@@ -11282,6 +11286,7 @@ procedures:
       착지 트리 측정 경로다. tests-launch가 preview_land를 띄우고, tests-wait가
       끝을 재며 review가 병렬로 돈다. 합류 뒤 targeted-test가 landing tree
       영수증을 걷는다. 같은 모듈을 자기 트리에서 한 번 더 돌리지 않는다 —
+      구현이 preview 회차에는 표적 실행을 띄우지 않고(claunch-dkoie),
       preview_land가 표적 모듈을 그대로 돌린다.
     returns:
       ok: {modules: list, passed: "int?", failed: "int?", new_failed: "int?",

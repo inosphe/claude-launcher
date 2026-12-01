@@ -2698,7 +2698,7 @@ choose(`proceed` | `act`, `require_reason`)이고, 남은 항목의 처분은 �
 `end-decision`이 사람에게 묻는다.
 예외는 `test-continue-gate`(claunch-uucld)다. 이 문은 `tests-preview` 프로시저 안에서 그 프로시저의 실행 갈래와 `settle: race`로 돌고(claunch-dkoie), `keep-continue`는 `user-continued`를 발생시켜 `test-continued`로 간다. 사용자만 고를 수 있고 사유가 필요하다. 응답이 없으면 측정이 끝날 때 선택지는 닫힌다. 허용 목록은 `tests/test_cflow2_improv_worker.py`의 `USER_CHOOSE_ALLOWED`다.
 
-루프의 몸통은 합류형이다(claunch-fnu6g.8, 사용자 결정 th-468227): `tests-launch`가 측정 실행을 띄우고(구현 `improv-work-v2`의 implement가 이미 띄웠으면 같은 실행에 붙는다 — 런치 소유자는 한 곳이고, measure=targeted의 경로는 `$CLAUNCH_SCRATCH/targeted-launch.exit`·`.pid` 둘로 고정이다), `tests-join`(par `settle: all`)이 `tests-wait`와 `review`를 함께 기다린 뒤 `targeted-test`가 그 실행의 결과를 걷는다. 회차의 측정 종류는 진입의 `tests-measure`가 한 번 정하고, 루프의 `tests-route`가 `tests-preview`(착지 트리, `preview-launch.*`)와 `tests-direct`(자기 트리, `targeted-launch.*`) 두 프로시저로 라우팅한다 — 아래 「테스트 측정 종류」 절. `tests-wait`의 프로브는 `claunch gate targeted-done`이고, done 파일 없이 pid가 사라진 실행(exit 3)이나 판정 불가(exit 2)가 `undecided_max` 세 번 이어지면 wait가 `undecidable`로 끝나 `on`이 `cannot-tell`을 올린다 — `tests-gate`의 catch가 `tests-cannot-tell`로 보내 이슈에 `TESTS CANNOT TELL @ <해시>`를 남기고, 회차는 수치 없이 커밋으로 간다. 통과로 접지 않는다. 창의 세션당 targeted 폭 1 때문에 리뷰가 preview_land 측정도 필요로 하는 회차는 두 측정이 동시에 창을 들지 못한다(둘째가 큐에 선다) — 합류형이 줄이는 것은 회차 지연이고 머신 처리량이 아니다.
+루프의 몸통은 합류형이다(claunch-fnu6g.8, 사용자 결정 th-468227): `tests-launch`가 측정 실행을 띄우고(구현 `improv-work-v2`의 implement가 이미 띄웠으면 같은 실행에 붙는다 — 런치 소유자는 한 곳이고, measure=targeted의 경로는 `$CLAUNCH_SCRATCH/targeted-launch.exit`·`.pid` 둘로 고정이다; implement는 구현 앞에서 measure를 재고 preview 회차에는 띄우지 않는다 — claunch-dkoie), `tests-join`(par `settle: all`)이 `tests-wait`와 `review`를 함께 기다린 뒤 `targeted-test`가 그 실행의 결과를 걷는다. 회차의 측정 종류는 진입의 `tests-measure`가 한 번 정하고, 루프의 `tests-route`가 `tests-preview`(착지 트리, `preview-launch.*`)와 `tests-direct`(자기 트리, `targeted-launch.*`) 두 프로시저로 라우팅한다 — 아래 「테스트 측정 종류」 절. `tests-wait`의 프로브는 `claunch gate targeted-done`이고, done 파일 없이 pid가 사라진 실행(exit 3)이나 판정 불가(exit 2)가 `undecided_max` 세 번 이어지면 wait가 `undecidable`로 끝나 `on`이 `cannot-tell`을 올린다 — `tests-gate`의 catch가 `tests-cannot-tell`로 보내 이슈에 `TESTS CANNOT TELL @ <해시>`를 남기고, 회차는 수치 없이 커밋으로 간다. 통과로 접지 않는다. 창의 세션당 targeted 폭 1 때문에 리뷰가 preview_land 측정도 필요로 하는 회차는 두 측정이 동시에 창을 들지 못한다(둘째가 큐에 선다) — 합류형이 줄이는 것은 회차 지연이고 머신 처리량이 아니다.
 
 사람의 창 판정 가운데 skip은 통과도 실패도 아니다(claunch-fnu6g.9). 영수증의 `ran`이 false이고 `human_verdict.verdict`가 `skip`이면 `targeted-test`는 수치를 비운 채 `skipped: true`·`skip_reason`·`skipped_by`·`receipt`·`done`으로 보고하고(합계를 0으로 적지 않는다 — 그것이 초록으로 접히는 길이다), 루프의 `until`이 그 값으로 먼저 끝난다(재측정하지 않는다). 합류 뒤의 `cond`가 그 보고를 `test-continued`로 보내 항목이 `pending_tests`에 오르고, 회차 경계 `pending-collect`가 영수증을 읽어 status `skipped`로 옮긴다. `skipped`는 정식 상태이고 settled다 — 60초 watch가 프로브하는 대상(unsettled)에서 빠지므로 finished로 되돌아가지 않고, `count()` 식이 세는 running·lost·finished·green 어디에도 들지 않아 회차 종료를 막지 않는다. green이 아니므로 land-only 회차의 착지 대상이 되지 않고, red처럼 착지를 막지도 않는다. 집계는 `pending_tests`가 `lifecycle.reset_at`을 선언하지 않아 회차 경계에 초기화되지 않는다는 사실에 기대고, 그 자리에 reset_at을 더하면 settled 항목이 사라져 이 증거가 없어진다 — 선언 옆 주석이 그 조건을 적는다. 같은 규칙이 재측정(`integration-validation`)에도 적용되어, skip된 재측정은 마커(`TESTS SKIPPED @`)만 남기고 초록으로 세지 않는다. 판정 전문은 `test-policy` 팩의 「사람의 창 skip은 red도 초록도 아니다」 절이다.
 
@@ -2758,8 +2758,17 @@ th-c35a1d). 진입의 `tests-measure`가 `measure: preview | targeted`와 함께
 이 가정의 한계다(값의 `why`에 계산 시점을 남긴다).
 
 `preview` 회차는 `preview_land`가 표적 모듈을 그대로 돌리므로 자기 트리에서 같은
-모듈을 한 번 더 돌리지 않는다. `done`·`pid` 고정 경로도 `preview-launch.*`와
-`targeted-launch.*`로 갈라 두 프로시저가 같은 파일을 재지 않는다.
+모듈을 한 번 더 돌리지 않는다. 그 중복은 구현 쪽에서도 없앴다(claunch-dkoie):
+`improv-work-v2`의 body가 `implement` 앞에서 같은 진입 계산을 해(`tests-measure`,
+실패하면 `tests-measure-fallback`) `data.work_measure`에 세우고, `work-launch`가 그
+값을 `data.work_launch.launch`로 옮긴다. `implement`는 그 값이 false(preview)면
+표적 실행을 띄우지 않고, true(targeted)면 지금처럼 구현 끝에 띄운다
+(claunch-fnu6g.8의 이득). 두 계산(구현 앞, tests-gate 진입)이 갈릴 수 있다 —
+구현 뒤에 대상이 움직여 targeted→preview로 뒤집히면 구현의 표적 실행과
+preview_land가 함께 서고, 그 실행의 영수증은 쓰이지 않는다. 이 한 갈래만
+문면이 「한 번 더 돌지 않는다」의 예외다. `done`·`pid` 고정 경로도
+`preview-launch.*`와 `targeted-launch.*`로 갈라 두 프로시저가 같은 파일을 재지
+않는다.
 
 `keep-continue`는 착지 트리 측정(`tools/preview_land.py`, `measure: preview`) 회차에만 선다(claunch-az237.8.3, claunch-dkoie): 옵션의 `when`이 `data.tests_measure.measure == 'preview'`를 요구하고, 이 문은 `tests-preview` 프로시저만 안는다. `tools/changed_tests.py`로 재는 회차는 결과 대기를 헤더바의 Defer로 한다. `targeted-test`가 그 명령에 `--defer-aware`를 붙이고(measure=preview 회차는 붙이지 않는다), 사람이 Defer를 누르면 실행 중이든 창을 기다리는 중이든 루트는 러너에 창이나 대기 자리를 넘기고 exit 75로 끝난다. `targeted-test`는 그때 `deferred {done, pid, reason, by}`(러너의 done 파일·pid, 빈 사유는 `(none)`)로 끝나고, `tests-gate`의 catch `deferred`가 같은 `test-continued`로 보낸다. pending_tests·pending_max·착지 요청의 계약은 그대로다. 대기 중 실행의 Defer는 요청이 `defer_queued`를 보낸 실행에만 열리고(`daemon/window.py` `judge`·`handoff`, `test_window.defer_waiting`), 이 변경 전의 데몬에서는 거절된다. preview_land 실행을 러너에 넘기는 확장은 claunch-az237.8의 후속 이슈다.
 실행 중인 표적 테스트나 통합 요청 직전 재측정을 사람이 생략하는 런의 선택(`test-skip-gate`, claunch-dsr4o; `integration-test-skip-gate`, claunch-h1xil)은 claunch-az237.8.1에서 없어졌다. 그 생략은 세션 헤더바·Window 페이지의 window 판정(skip/reject)이고, 판정된 실행의 exit 코드와 영수증 `human_verdict`를 `targeted-test`(재측정이면 `integration-validation`)가 읽는다.

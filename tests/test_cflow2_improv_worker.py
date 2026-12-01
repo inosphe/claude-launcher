@@ -25,6 +25,7 @@ from claude_launcher.cflow2.frontend import compile_text
 WF_DIR = Path(claude_launcher.__file__).parent / "workflows"
 V1 = WF_DIR / "improv-worker.yaml"
 V2 = WF_DIR / "v2" / "improv-worker-v2.yaml"
+WORK = WF_DIR / "v2" / "improv-work-v2.yaml"
 # reviewer-ensure's steps are one fragment of review-request-common, shared with
 # the pre-review procedure review-request (claunch-72cmk): the node's own prompt
 # is the fragment reference.
@@ -5588,6 +5589,82 @@ def test_a_lost_run_ends_the_wait_as_cannot_tell_not_as_a_pass(tmp_path, monkeyp
         assert "targeted-test" not in [t["label"] for t in st["tasks"]], poll
     assert [t["label"] for t in st["tasks"]] == ["tests-cannot-tell"]
     assert _continue_gates(st) == []
+
+
+def test_the_work_procedure_measures_before_implement():
+    """claunch-dkoie, completion criterion 5: the work procedure computes the
+    round's measurement kind before ``implement`` runs and turns it into the
+    launch flag the implementation reads. Without this step the implementation
+    launches changed_tests in every round, so a preview round runs its modules
+    twice -- once in the worker tree, once through preview_land -- and the
+    first run's receipt is never read while it holds the test window."""
+    doc = _safe_yaml(WORK)
+    body = doc["body"]
+    measure = body[0]
+    assert measure["id"] == "work-measure"
+    assert measure["try"][0] == {"call": "tests-measure", "bind": "work_measure"}
+    fallback = measure["catch"]["fail"]
+    assert fallback["call"] == "tests-measure-fallback"
+    assert fallback["bind"] == "work_measure", \
+        "a failed entry calculation must still leave the launch flag a value"
+    assert body[1] == {"call": "work-launch", "bind": "work_launch"}
+    # the flag is computed before the group that runs implement
+    assert "implement" in repr(body[2])
+
+    flag = doc["procedures"]["work-launch"]
+    cond = flag["body"][0]["cond"]
+    assert cond[0]["if"] == "$data.work_measure.measure == 'preview'"
+    assert cond[0]["then"]["value"]["launch"] is False
+    assert cond[1]["else"]["value"]["launch"] is True
+
+    impl = doc["nodes"]["implement"]["prompt"]
+    assert "${data.work_launch.launch}" in impl
+    assert "${data.work_launch.measure}" in impl
+    assert "띄우지 않는다" in impl
+
+
+@pytest.mark.parametrize("measure,expected", [("preview", "no"), ("targeted", "yes")])
+def test_the_launch_flag_folds_from_the_measured_kind(tmp_path, measure, expected):
+    """Both branches of the launch decision, run for real: the canonical
+    condition is taken from ``work-launch`` and evaluated in a small chart, so
+    a definition whose condition stops meaning "no launch on preview" or "launch
+    on targeted" (and let tests-direct attach -- claunch-fnu6g.8) fails here.
+    The test above pins which value each branch returns."""
+    from claude_launcher.cflow2 import runtime
+    from claude_launcher.cflow2.store import RunStore
+
+    cond = _safe_yaml(WORK)["procedures"]["work-launch"]["body"][0]["cond"][0]["if"]
+    # A value written by ``do: run`` is a {code, stdout, stderr, value} record;
+    # the real ``work_measure`` comes from a procedure's return, so the fixture
+    # seeds it the same way (a returned value, not a run record).
+    chart = compile_text(textwrap.dedent(f"""
+    cflow: 2
+    name: t
+    procedures:
+      seed-measure:
+        returns: {{ok: {{measure: str}}}}
+        body:
+          - {{return: ok, value: {{measure: "{measure}"}}}}
+      launch-no:
+        returns: {{ok: {{launch: bool}}}}
+        body:
+          - {{return: ok, value: {{launch: false}}}}
+      launch-yes:
+        returns: {{ok: {{launch: bool}}}}
+        body:
+          - {{return: ok, value: {{launch: true}}}}
+    body:
+      - {{call: seed-measure, bind: work_measure}}
+      - cond:
+          - if: "{cond}"
+            then: {{call: launch-no, bind: launch_flag}}
+          - else: {{call: launch-yes, bind: launch_flag}}
+    """))
+    runtime.start(chart, cwd=str(tmp_path), scope="t", caps={}, driver="drv",
+                  now=1.0, force=True)
+    state = RunStore(str(tmp_path), "t").load_state()
+    assert state["data"]["work_measure"]["measure"] == measure
+    assert state["data"]["launch_flag"]["launch"] is (expected == "yes")
 
 
 def test_the_launch_owner_is_named_in_one_place():
