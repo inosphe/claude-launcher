@@ -2404,6 +2404,92 @@ def test_a_run_restarted_in_the_same_slot_is_read_again(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_an_unchanged_list_poll_does_not_judge_the_gates(tmp_path, monkeypatch):
+    """claunch-6vnkx: the list poll judged every open gate ask against its run
+    before it could say whether anything had changed -- the 「답변 대기」 cards
+    and the rows came out of the same step. A poll whose cheap cursor still
+    holds is now answered without that judgement and without the rows; once
+    the cached run state ages out, the same cursor gets the whole answer again
+    (claunch-52tf7's ceiling, kept)."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+
+        calls = _judged(monkeypatch)
+        full = await req("GET", "/api/threads?session=s1")
+        assert len(calls) == 1 and full["rev"]
+        same = await req("GET", f"/api/threads?session=s1&since={full['rev']}")
+        assert same == {"session": "s1", "rev": full["rev"], "unchanged": True}
+        assert len(calls) == 1                               # answered before the gate read
+
+        clock = [thread_gates._clock()]
+        monkeypatch.setattr(thread_gates, "_clock", lambda: clock[0])
+        clock[0] += thread_gates.RUN_STATE_MAX_AGE           # the cached run state aged out
+        whole = await req("GET", f"/api/threads?session=s1&since={full['rev']}")
+        assert "unchanged" not in whole and len(calls) == 2
+        assert whole == full                                 # the run answered as before
+        again = await req("GET", f"/api/threads?session=s1&since={full['rev']}")
+        assert again["unchanged"] is True and len(calls) == 2
+    run(tmp_path, scenario)
+
+
+def test_a_gate_settled_in_the_run_moves_the_list_cursor(tmp_path):
+    """claunch-6vnkx: a gate answered in the run panel writes no thread, so a
+    cursor built from the store alone would hold while the answer's 「답변
+    대기」 list changed. The list's cursor covers the gate state too: the next
+    poll with the old cursor gets the whole answer, without the settled ask."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        full = await req("GET", "/api/threads?session=s1")
+        old = full["rev"]
+        assert [a["gate"] is not None for a in full["asks"]] == [True]
+        assert (await req("GET", f"/api/threads?session=s1&since={old}"))["unchanged"] is True
+
+        cflow_runtime.select(choice["instance"], "a", caller=cflow_runtime.CALLER_USER,
+                             cwd=str(tmp_path), scope="s1")
+        moved = await req("GET", f"/api/threads?session=s1&since={old}")
+        assert "unchanged" not in moved and moved["rev"] != old
+        assert moved["asks"] == []
+        assert (await req("GET", f"/api/threads?session=s1&since={moved['rev']}"))["unchanged"] is True
+    run(tmp_path, scenario)
+
+
+def test_a_list_answer_with_an_unreadable_run_is_not_promised_unchanged(tmp_path, monkeypatch):
+    """claunch-6vnkx: a run read that raised is retried on the next poll; a
+    cursor that let that poll short-circuit would keep the failed read until
+    something else moved."""
+    _gate_run(tmp_path, [_PICKME])
+
+    async def scenario(req, mgr):
+        tid = (await req("POST", "/api/threads", {"session": "s1", "title": "Pick"}))["thread"]["id"]
+        (choice,) = cflow_runtime.status(cwd=str(tmp_path), scope="s1", tick=False)["choices"]
+        await req("POST", f"/api/threads/{tid}/asks",
+                  {"session": "s1", "gate": choice["instance"], "cwd": str(tmp_path)})
+        thread_gates.clear_run_state_cache()
+        real = thread_gates.cflow_runtime.status
+
+        def boom(*a, **kw):
+            raise RuntimeError("run state is being written")
+
+        monkeypatch.setattr(thread_gates.cflow_runtime, "status", boom)
+        failed = await req("GET", "/api/threads?session=s1")
+        assert [a["gate"] is not None for a in failed["asks"]] == [True]
+        monkeypatch.setattr(thread_gates.cflow_runtime, "status", real)
+        read = await req("GET", f"/api/threads?session=s1&since={failed['rev']}")
+        assert "unchanged" not in read                       # a failed read is not a promise
+        assert [a["gate"] is not None for a in read["asks"]] == [True]
+    run(tmp_path, scenario)
+
+
 def _as_path(target):
     """The file a read or a sqlite connection names, from a path or a URI."""
     text = os.fspath(target)

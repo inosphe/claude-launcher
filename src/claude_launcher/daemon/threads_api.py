@@ -1363,11 +1363,64 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         raw = json.dumps(body, sort_keys=True, ensure_ascii=False, default=str).encode()
         return hashlib.sha1(raw).hexdigest()[:16]
 
+    def list_cursor(session: str, closed: bool):
+        """``(cursor, reused)`` for one session's list poll, from cheap facts
+        only (claunch-6vnkx).
+
+        The expensive part of this poll was its first step: every open gate ask
+        judged against its run (3.4-6.0 s cold) before the answer could say
+        whether anything had changed at all. This cursor is what the answer
+        draws, measured without reading a run or assembling a row:
+
+        * the thread store's ``stamp`` -- threads, messages, status, reads,
+          favorites;
+        * the open gate asks' ids and :func:`thread_gates.signature_of` their
+          gates -- a gate settles in the run without a thread write, so the
+          stamp alone would miss it;
+        * the QA link rows ``link`` attaches, the remote guest threads
+          ``merge_remote_list`` merges and ``hold_of(session)``.
+
+        An equal cursor is answered "unchanged" only while ``reused`` says
+        ``states_of`` would answer every slot from the cache: a slot the cache
+        would read again is read, and the answer goes out whole. ``(None,
+        False)`` whenever a part cannot be measured -- the caller then falls
+        back to the answer hash, as before."""
+        try:
+            stored = threads.stamp()
+            rows = threads.open_gate_asks(session=session)
+            remote = threads.remote_guest_threads(session, closed=closed)
+        except Exception:  # noqa: BLE001 - a part that cannot be measured promises nothing
+            return None, False
+        mark, reused = thread_gates.signature_of([r["gate"] for r in rows])
+        if mark is None:
+            return None, False
+        parts = [session, "1" if closed else "0", stored,
+                 ",".join(str(r["id"]) for r in rows), mark,
+                 json.dumps(qa_rows(session), sort_keys=True, ensure_ascii=False, default=str),
+                 json.dumps(remote, sort_keys=True, ensure_ascii=False, default=str),
+                 json.dumps(hold_of(session), sort_keys=True, ensure_ascii=False, default=str)]
+        return hashlib.blake2b("|".join(parts).encode(), digest_size=8).hexdigest(), reused
+
     async def h_list(request):
         session = request.query.get("session") or ""
         if not session:
             return web.json_response({"error": "session is required"}, status=400)
         closed = request.query.get("closed", "1") not in ("0", "false", "no")
+        cursor, reused = await asyncio.to_thread(list_cursor, session, closed)
+        since = (request.query.get("since") or "").strip('"')
+        inm = (request.headers.get("If-None-Match") or "").strip('"')
+        # The unchanged poll is answered here, before any run is read and
+        # before the rows are assembled (claunch-6vnkx). Only a caller that
+        # sends `since` gets the short answer (a caller holding no copy cannot
+        # read "unchanged" as "no threads"); `If-None-Match` is the browser's
+        # own revalidation and is answered with 304.
+        if cursor and reused:
+            headers = {"ETag": f'"{cursor}"'}
+            if since and since == cursor:
+                return web.json_response({"session": session, "rev": cursor, "unchanged": True},
+                                         headers=headers)
+            if inm and inm == cursor:
+                return web.Response(status=304, headers=headers)
         settled = await asyncio.to_thread(settled_gate_asks, session)
         res, err = await call(threads.list, session, closed=closed, exclude_asks=settled)
         if err:
@@ -1383,28 +1436,27 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         res["hold"] = hold_of(session)
         # The poll's answer carries a change cursor (claunch-8aw16.9): the pane
         # sends back the `rev` it holds and a poll that finds nothing changed
-        # costs a short answer instead of the whole list. The cursor is a hash
-        # of the answer itself, so every part of it -- threads, guest threads,
-        # asks, hold -- moves it, and a deletion (the store does delete
-        # threads) is a change like any other: the client replaces its copy
-        # instead of merging rows, so no tombstone is needed here. A request
-        # without `since` (or with a stale one) still gets the full answer,
-        # byte for byte as before, plus `rev`.
+        # costs a short answer instead of the whole list. The cursor is
+        # :func:`list_cursor` -- every part of the answer is in what it hashes,
+        # so nothing the pane draws can change without moving it, and a
+        # deletion (the store does delete threads) is a change like any other:
+        # the client replaces its copy instead of merging rows, so no tombstone
+        # is needed here. A request without `since` (or with a stale one) still
+        # gets the full answer, byte for byte as before, plus `rev`
+        # (claunch-6vnkx: the value is measured from cheap facts, so the cheap
+        # judgement and the cursor the client sends back are the same one).
         #
-        # Only `since` earns the short answer. A caller that holds no copy
-        # cannot send it, so the short form never reaches one that would have to
-        # read "unchanged" as "no threads"; `If-None-Match` is the browser's own
-        # revalidation, answered with 304 so the browser serves the body it
-        # cached (claunch-8aw16.9 review finding 1).
-        rev = _list_rev(res)
-        etag = f'"{rev}"'
-        headers = {"ETag": etag}
-        since = (request.query.get("since") or "").strip('"')
-        inm = (request.headers.get("If-None-Match") or "").strip('"')
-        if since and since == rev:
+        # The short answer itself was given above, before `settled_gate_asks`
+        # and the rows. The two checks below are the fallback: a cursor that
+        # could not be measured (`cursor` is None) keeps the answer-hash rule,
+        # and a cached-slot miss still answers 304 when the client's own copy
+        # is this answer.
+        rev = cursor or _list_rev(res)
+        headers = {"ETag": f'"{rev}"'}
+        if since and since == rev and not cursor:
             return web.json_response({"session": session, "rev": rev, "unchanged": True},
                                      headers=headers)
-        if inm and inm == rev:
+        if inm and inm == rev and not cursor:
             return web.Response(status=304, headers=headers)
         res["rev"] = rev
         return web.json_response(res, headers=headers)
