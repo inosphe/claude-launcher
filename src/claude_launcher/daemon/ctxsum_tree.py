@@ -532,7 +532,9 @@ class Tree:
         self._issues = issues
         self._lock: Optional[asyncio.Lock] = None
         self._titles: Dict[str, str] = {}
-        self._titles_at = 0.0
+        #: When each board (by cwd) was last read for titles; the TTL is per
+        #: board, so one new session does not re-read every other board.
+        self._titled_cwds: Dict[str, float] = {}
         #: The visit and input stamps the last pass read off each session
         #: record: a record whose stamps did not move files nothing.
         self._stamps: Dict[str, Tuple[Any, Any]] = {}
@@ -1391,11 +1393,46 @@ class Tree:
     # labels --------------------------------------------------------------- #
     async def refresh_titles(self, infos: Dict[str, Dict[str, Any]], now: float) -> None:
         """Issue titles for the labels, from the boards the sessions file on.
-        Read-only, best effort: a board that cannot be read leaves the ids."""
-        if self._issues is None or now - self._titles_at < TITLES_TTL:
+        Read-only, best effort: a board that cannot be read leaves the ids.
+
+        Incremental (claunch-c2k7k.1): the pass this runs in is on the event
+        loop, so a board is read only when it has to be -- a session
+        references an id this tree does not hold yet, or the board has not
+        been read within ``TITLES_TTL``. A tick that changes nothing costs
+        set operations, not a board listing per directory.
+
+        One board per pass, so with N directories a board is read every
+        ``max(TITLES_TTL, N * TREE_POLL)`` seconds and a title can be that
+        stale. Labels only; nothing the views decide reads this."""
+        if self._issues is None:
             return
-        self._titles_at = now
-        for cwd in sorted({i["cwd"] for i in infos.values() if i["issue"] and i["cwd"]}):
+        wanted: Dict[str, set] = {}
+        for info in infos.values():
+            if info["issue"] and info["cwd"]:
+                wanted.setdefault(str(info["cwd"]), set()).add(str(info["issue"]))
+        if not wanted:
+            self._titles.clear()
+            self._titled_cwds.clear()
+            return
+        # Drop titles nothing references any more; an id that comes back is
+        # read again (it counts as unseen), so the map stays bounded.
+        live = set().union(*wanted.values())
+        self._titles = {k: v for k, v in self._titles.items() if k in live}
+        self._titled_cwds = {c: at for c, at in self._titled_cwds.items() if c in wanted}
+        due = [
+            (cwd, ids) for cwd, ids in sorted(wanted.items())
+            if self._titled_cwds.get(cwd) is None
+            or now - self._titled_cwds[cwd] >= TITLES_TTL
+            or not ids <= self._titles.keys()
+        ]
+        # One board per pass (claunch-c2k7k.1): a tick holds the loop while it
+        # is in a board read, so a directory's first read is done on a later
+        # tick instead of all of them on one. Boards rotate; the TTL is per
+        # board, so a rename still lands within ``TITLES_TTL`` per directory.
+        for cwd, ids in due[:1]:
+            # Stamped before the read, so a board that cannot be read does not
+            # starve the others in the rotation (it is retried after the TTL).
+            self._titled_cwds[cwd] = now
             try:
                 rows = await self._issues(cwd)
             except Exception:  # noqa: BLE001 - labels only

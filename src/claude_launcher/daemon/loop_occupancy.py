@@ -201,6 +201,21 @@ def category_of_frame(frame, depth: int = STACK_DEPTH) -> str:
     return category_from_frames([first] if first else [])
 
 
+def parse_loop_cpu(raw: str, ticks: Optional[int] = None) -> Optional[float]:
+    """utime+stime seconds from one ``/proc/<pid>/task/<pid>/stat`` line.
+
+    Field 2 is the command in parentheses and may itself contain spaces and
+    ``)``, so the fields are counted from the LAST ``)``: utime is field 14
+    and stime field 15, i.e. indexes 11 and 12 after it.
+    """
+    after = raw[raw.rfind(")") + 2:].split()
+    try:
+        utime, stime = int(after[11]), int(after[12])
+    except (IndexError, ValueError):
+        return None
+    return (utime + stime) / (ticks if ticks else os.sysconf("SC_CLK_TCK"))
+
+
 def read_loop_cpu(pid: Optional[int] = None) -> Optional[float]:
     """Main-thread CPU seconds from ``/proc/<pid>/task/<pid>/stat``.
 
@@ -215,12 +230,7 @@ def read_loop_cpu(pid: Optional[int] = None) -> Optional[float]:
             raw = fh.read()
     except OSError:
         return None
-    try:
-        after = raw[raw.rfind(")") + 2:].split()
-        utime, stime = int(after[11]), int(after[12])
-    except (IndexError, ValueError):
-        return None
-    return (utime + stime) / os.sysconf("SC_CLK_TCK")
+    return parse_loop_cpu(raw)
 
 
 def can_collect() -> Optional[str]:
@@ -271,6 +281,11 @@ class LoopOccupancy:
         self._previous_handler: object = None
         self._installed = False
         self._collecting = False
+        #: True between a start that took the signal and its stop. It is what
+        #: makes ``stop`` idempotent: a second stop (or one without a start)
+        #: must not report the same window twice -- the daemon's shutdown path
+        #: calls it whatever state start left behind.
+        self._running = False
         self._window_start = clock()
         self._cpu_start = cpu_reader()
         #: The last report entry, so a test or the daemon can read it back.
@@ -313,8 +328,12 @@ class LoopOccupancy:
             signal.siginterrupt(SAMPLE_SIGNAL, False)
             self._installed = True
         _ACTIVE = self
+        self._running = True
         self._loop_ident = threading.get_ident()
         self._collecting = True
+        self._counts.clear()
+        self._pokes = 0
+        self._first_poke = self._last_poke = None
         self._window_start = self._clock()
         self._cpu_start = self._cpu_reader()
         self._stop.clear()
@@ -323,8 +342,21 @@ class LoopOccupancy:
         )
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self) -> Optional[dict]:
+        """Stop sampling and report the window it did not get to log.
+
+        The background thread reports every ``report_interval``; without this
+        the samples since its last report -- up to ten minutes of them -- are
+        dropped at shutdown. Idempotent: a stop with no start, a second stop,
+        or a stop after the thread already ended all leave the run untouched
+        and report nothing twice (the daemon's shutdown path reaches this
+        whatever start did). Returns the final report, or None when there was
+        nothing to report.
+        """
         global _ACTIVE
+        if not self._running:
+            return None
+        self._running = False
         self._stop.set()
         self._collecting = False
         thread, self._thread = self._thread, None
@@ -336,6 +368,8 @@ class LoopOccupancy:
                 signal.signal(SAMPLE_SIGNAL, self._previous_handler)
         if _ACTIVE is self:
             _ACTIVE = None
+        # After the join, so no sample lands between the drain and the write.
+        return self.report()
 
     # -- aggregation ----------------------------------------------------
     def note_poke(self) -> None:

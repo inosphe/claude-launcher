@@ -309,3 +309,118 @@ def test_disabled_by_env(monkeypatch, caplog):
         collector.start()
         collector.stop()
     assert "loop occupancy off" in caplog.text
+
+
+# -- loop CPU from /proc (claunch-c2k7k.3) --------------------------------
+def test_the_proc_stat_line_is_parsed_past_a_paren_in_the_command():
+    # Field 2 is the command in parens and may itself hold spaces and ')';
+    # the counters are counted from the last ')'. utime=100, stime=50 ticks.
+    raw = "1234 (python (3.14) worker) S " + " ".join(["0"] * 10) + " 100 50 3 0 rest\n"
+    assert occ.parse_loop_cpu(raw, ticks=100) == 1.5
+
+
+def test_a_truncated_stat_line_is_none_rather_than_a_guess():
+    assert occ.parse_loop_cpu("1234 (python) S 0 0") is None
+
+
+def test_read_loop_cpu_reads_this_process_when_proc_exists():
+    cpu = occ.read_loop_cpu()
+    if not occ.os.path.exists("/proc/self/stat"):
+        assert cpu is None
+    else:
+        assert isinstance(cpu, float) and cpu >= 0.0
+
+
+# -- stop reports the last window, idempotently ---------------------------
+def _partial(clock, samples=6, cpu=0.0):
+    sample = LoopOccupancyStub(clock=clock, cpu=lambda: cpu, interval=1.0)
+    for _ in range(samples):
+        sample.observe_frames(["claude_launcher/daemon/mesh.py:100 _worker"])
+    return sample
+
+
+def test_stop_reports_the_samples_since_the_last_report(caplog):
+    # The background thread reports every report_interval; what it gathered
+    # after its last one used to be dropped at shutdown.
+    clock = _Clock()
+    sample = _partial(clock)
+    sample._running = True
+    clock.t = 6.0
+    with caplog.at_level("INFO", logger="claunch.daemon.loop_occupancy"):
+        entry = sample.stop()
+    assert entry["window_s"] == 6.0 and entry["samples"] == 6
+    assert entry["categories"][0]["seconds"] == 6.0
+    assert "loop occupancy: window=6.0s" in caplog.text
+    assert sample.recent() is entry
+
+
+def test_stop_without_start_reports_nothing(caplog):
+    clock = _Clock()
+    sample = _partial(clock)                    # samples, but never started
+    clock.t = 6.0
+    with caplog.at_level("INFO", logger="claunch.daemon.loop_occupancy"):
+        assert sample.stop() is None
+    assert "loop occupancy" not in caplog.text
+    assert sample.recent() is None
+
+
+def test_a_second_stop_does_not_report_the_same_window_again(caplog):
+    clock = _Clock()
+    sample = _partial(clock)
+    sample._running = True
+    clock.t = 6.0
+    with caplog.at_level("INFO", logger="claunch.daemon.loop_occupancy"):
+        assert sample.stop() is not None
+        clock.t = 100.0
+        assert sample.stop() is None
+    assert caplog.text.count("loop occupancy: window=") == 1
+
+
+def test_stop_after_its_thread_ended_still_restores_and_reports(caplog):
+    clock = _Clock()
+    sample = _partial(clock)
+    dead = threading.Thread(target=lambda: None)
+    dead.start()
+    dead.join()
+    sample._thread, sample._running = dead, True
+    clock.t = 6.0
+    with caplog.at_level("INFO", logger="claunch.daemon.loop_occupancy"):
+        assert sample.stop() is not None
+    assert sample._thread is None
+
+
+def test_stop_with_no_samples_returns_none(caplog):
+    # A window with no samples is not a report: the arithmetic has nothing to
+    # divide and the caller must not mistake None for zero occupancy.
+    clock = _Clock()
+    sample = LoopOccupancyStub(clock=clock, cpu=lambda: 0.0)
+    sample._running = True
+    clock.t = 6.0
+    with caplog.at_level("INFO", logger="claunch.daemon.loop_occupancy"):
+        assert sample.stop() is None
+    assert "loop occupancy: window=" not in caplog.text
+
+
+# -- the app's wiring ------------------------------------------------------
+def test_the_app_starts_the_sampler_on_startup_and_stops_it_on_shutdown():
+    import asyncio
+    import inspect
+    from claude_launcher.daemon import api
+
+    class Recorder:
+        def __init__(self):
+            self.calls = []
+
+        def start(self):
+            self.calls.append("start")
+
+        def stop(self):
+            self.calls.append("stop")
+
+    app = {"loop_occupancy": Recorder()}
+    asyncio.run(api._start_loop_occupancy(app))
+    asyncio.run(api._stop_loop_occupancy(app))
+    assert app["loop_occupancy"].calls == ["start", "stop"]
+    source = inspect.getsource(api.build_app)
+    assert "on_startup.append(_start_loop_occupancy)" in source
+    assert "on_shutdown.append(_stop_loop_occupancy)" in source

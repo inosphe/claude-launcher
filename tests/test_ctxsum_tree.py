@@ -1585,3 +1585,102 @@ def test_a_group_summary_waits_for_the_budget_and_files_no_attempt(ledger, no_ke
     used = ledger.spend_since(0)["by_kind"]["bundle"]
     assert used["calls"] == 1
     assert used["tokens"] == len(llm_fake["prompts"][0]["prompt"]) // 3 + 7
+
+
+# --------------------------------------------------------------------------- #
+# titles are read incrementally (claunch-c2k7k.1)
+# --------------------------------------------------------------------------- #
+class Boards:
+    """A stand-in for the daemon's board reader: rows by cwd, and every read."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.calls = []
+
+    async def __call__(self, cwd):
+        self.calls.append(cwd)
+        return self.rows.get(cwd, [])
+
+
+def titled_fleet(*sessions):
+    return Fleet(*sessions)
+
+
+def test_a_tick_that_changes_nothing_reads_no_board(ledger):
+    boards = Boards({"/repo": [{"id": "x.1", "title": "하나"}]})
+    fleet = titled_fleet(FakeSession("a", issue="x.1", cwd="/repo"))
+    tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
+    run(tree.refresh_titles(tree.infos(), T0))
+    assert boards.calls == ["/repo"] and tree._titles == {"x.1": "하나"}
+    run(tree.refresh_titles(tree.infos(), T0 + 10))
+    assert boards.calls == ["/repo"], "a tick with nothing new must not read"
+
+
+def test_a_session_in_a_new_directory_reads_only_that_directory(ledger):
+    boards = Boards({"/repo": [{"id": "x.1", "title": "하나"}],
+                     "/other": [{"id": "y.1", "title": "다른 보드"}]})
+    fleet = titled_fleet(FakeSession("a", issue="x.1", cwd="/repo"))
+    tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
+    run(tree.refresh_titles(tree.infos(), T0))
+    fleet.sessions["b"] = FakeSession("b", issue="y.1", cwd="/other")   # add
+    run(tree.refresh_titles(tree.infos(), T0 + 10))
+    assert boards.calls == ["/repo", "/other"]
+    assert tree._titles == {"x.1": "하나", "y.1": "다른 보드"}
+
+
+def test_a_removed_session_drops_its_title_and_its_return_reads_again(ledger):
+    boards = Boards({"/repo": [{"id": "x.1", "title": "하나"}],
+                     "/other": [{"id": "y.1", "title": "다른 보드"}]})
+    fleet = titled_fleet(FakeSession("a", issue="x.1", cwd="/repo"),
+                         FakeSession("b", issue="y.1", cwd="/other"))
+    tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
+    run(tree.refresh_titles(tree.infos(), T0))
+    del fleet.sessions["b"]                                             # remove
+    run(tree.refresh_titles(tree.infos(), T0 + 10))
+    assert tree._titles == {"x.1": "하나"}
+    fleet.sessions["b"] = FakeSession("b", issue="y.1", cwd="/other")
+    run(tree.refresh_titles(tree.infos(), T0 + 20))                     # returned
+    assert boards.calls[-1] == "/other" and tree._titles["y.1"] == "다른 보드"
+
+
+def test_a_changed_title_is_read_again_after_the_ttl(ledger):
+    boards = Boards({"/repo": [{"id": "x.1", "title": "하나"}]})
+    fleet = titled_fleet(FakeSession("a", issue="x.1", cwd="/repo"))
+    tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
+    run(tree.refresh_titles(tree.infos(), T0))
+    boards.rows["/repo"][0]["title"] = "고친 제목"                        # rename
+    run(tree.refresh_titles(tree.infos(), T0 + 10))
+    assert tree._titles == {"x.1": "하나"}, "inside the TTL the map is kept"
+    run(tree.refresh_titles(tree.infos(), T0 + ctxsum_tree.TITLES_TTL))
+    assert tree._titles == {"x.1": "고친 제목"}
+
+
+def test_incremental_titles_give_the_same_tree_as_a_full_read(ledger):
+    """The pass the clock runs must land on the same dict a from-scratch read
+    does -- otherwise the saving is a stale label. Three invalidations are
+    walked: a session added (in another directory), one removed, a title
+    renamed."""
+    boards = Boards({"/repo": [{"id": "x.1", "title": "하나"},
+                              {"id": "x.2", "title": "둘"}],
+                     "/other": [{"id": "y.1", "title": "다른 보드"}]})
+    fleet = titled_fleet(FakeSession("a", issue="x.1", cwd="/repo"),
+                         FakeSession("b", issue="x.2", cwd="/repo"))
+    inc = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
+    run(inc.tick({}, bundles=False, llm=False))
+    fleet.sessions["c"] = FakeSession("c", issue="y.1", cwd="/other")   # add
+    run(inc.tick({}, bundles=False, llm=False))
+    del fleet.sessions["a"]                                             # remove
+    run(inc.tick({}, bundles=False, llm=False))
+    boards.rows["/repo"][1]["title"] = "고친 둘"                          # rename
+    run(inc.tick({}, bundles=False, llm=False))
+    at = T0 + 10
+    # One board per pass: the directories rotate over the next passes, and
+    # after them the incremental map must equal a from-scratch read's.
+    for _ in range(4):
+        run(inc.refresh_titles(inc.infos(), at + ctxsum_tree.TITLES_TTL))
+
+    fresh = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
+    for _ in range(4):
+        run(fresh.refresh_titles(fresh.infos(), at + ctxsum_tree.TITLES_TTL))
+    assert inc._titles == fresh._titles
+    assert inc.view("issue", {}, now=at) == fresh.view("issue", {}, now=at)
