@@ -2358,8 +2358,10 @@ def test_sessions_list_attaches_the_cached_briefing_digest(home, tmp_path):
                 )
             )
             # nothing composed yet: no digest, but the recorded task is there
-            # for the row to fall back on
-            resp = await client.get("/api/sessions", headers=BEARER)
+            # for the row to fall back on. ``fields=all`` because ``task`` is
+            # not in the default listing projection (claunch-w8pwm); the
+            # digest below rides that projection too.
+            resp = await client.get("/api/sessions?fields=all", headers=BEARER)
             row = (await resp.json())["sessions"][0]
             assert "briefing" not in row
             assert row["task"] == "브리핑을 한 줄로 담기"

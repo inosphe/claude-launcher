@@ -15245,6 +15245,20 @@ RAIL_FIELDS = {
     "provider", "provider_service", "provider_warning_ignored",
 }
 
+#: What the session list answers when the caller names no ``fields`` and no
+#: ``view`` (claunch-w8pwm). The default answer was the full row for every
+#: session -- 43.8 MB over 2,822 rows, of which ``prompt_packs`` (26.9 MB) and
+#: ``task`` (10.4 MB) were 85% and neither is read by a list consumer. The
+#: default is now the rail's field set plus the five keys the list readers
+#: name (``cols``/``rows`` for the terminal size chip, ``mesh`` for the filter
+#: echo, ``created_by``/``ended_by`` for the "who made / ended this" tooltip
+#: app.js draws): the fields a list reader actually names, assembled by the
+#: same path that decorates a full row, so ``progress``/``status_checks``/
+#: ``tps`` keep arriving. ``?fields=all`` (and ``?view=rail``) still answer
+#: the full row or the rail's own cut; both are held by
+#: ``tests/test_sessions_list_presets.py``.
+LISTING_FIELDS = RAIL_FIELDS | {"cols", "rows", "mesh", "created_by", "ended_by"}
+
 
 def _listing_work_cwd(session) -> Optional[str]:
     """Where ``session`` works for the list's ``?cwd=`` filter
@@ -15314,6 +15328,28 @@ _SESSIONS_BUILD = concurrent.futures.ThreadPoolExecutor(
 
 @shared_reads.shared("sessions")
 async def _sessions_list(request: web.Request) -> web.Response:
+    """``GET /api/sessions`` -- the session roster, and how much of a row it gives.
+
+    Three shapes, and the answer says which one it is in ``fields``
+    (claunch-w8pwm):
+
+    * no ``fields``/``view`` -- the **listing** projection: the fields a list
+      reader names (the rail's set plus ``cols``/``rows``/``mesh`` and the
+      two provenance keys the detail tooltip draws). It was the full row
+      until this change, 43.8 MB over 2,822 rows, and ``prompt_packs`` +
+      ``task`` were 85% of it with no list consumer.
+    * ``?fields=<preset>`` -- that preset's keys only (``FIELD_PRESETS``,
+      daemon/session_listing.py).
+    * ``?fields=all`` -- the **full row**, the escape hatch a caller uses when
+      it needs ``task``/``prompt_packs``/``identity``/``environment`` and the
+      rest of the row. ``GET /api/sessions/{name}`` answers the full row too
+      and is the cheaper way to need one row's everything.
+
+    ``?view=rail`` keeps its own contract (``RAIL_FIELDS`` plus the rail's
+    head and digests) and is unaffected. ``?state=`` is unchanged -- its
+    default is already ``current`` (archived rows left out), and ``state=all``
+    adds the archived rows rather than changing the projection.
+    """
     manager: SessionManager = request.app["manager"]
     rail_view = request.query.get("view") == "rail"
     # ``current`` (not archived) is the default: an archived record is
@@ -15428,10 +15464,23 @@ async def _sessions_list(request: web.Request) -> web.Response:
     prof.add("plan", prof.stop(started))
     prof.count("pool", len(pool))
     sessions = listed.page
+    # Which projection this answer applies (claunch-w8pwm). A named preset
+    # stays that preset, ``fields=all`` is the full row, and a list that names
+    # neither is the listing projection. Every projected answer says so in
+    # ``fields``, so a caller that finds a key missing can tell it asked for a
+    # cut. The rail answer keeps its own shape and carries no such key.
+    if listing.fields == "all":
+        applied_fields = "all"
+    elif listing.fields:
+        applied_fields = listing.fields
+    else:
+        applied_fields = "" if rail_view else "listing"
     paging = {"total": listed.total, "counts": listed.counts}
+    if applied_fields:
+        paging["fields"] = applied_fields
     if listing.limit is not None:
         paging["next_cursor"] = listed.next_cursor
-    if listing.fields:
+    if listing.fields and listing.fields != "all":
         keys = session_listing.FIELD_PRESETS[listing.fields]
         derived = session_listing.DERIVED_FIELDS.intersection(keys)
         if not derived:
@@ -15868,7 +15917,18 @@ async def _sessions_list(request: web.Request) -> web.Response:
             half-made answer.
             """
             if not rail_view:
-                return _dumps({"sessions": attached, **body}), None
+                if applied_fields == "all":
+                    return _dumps({"sessions": attached, **body}), None
+                # The default list answer is a projection (claunch-w8pwm):
+                # the fields a list reader names, cut AFTER the decorations
+                # above so ``progress``/``status_checks``/``tps`` arrive as
+                # they always did. ``prompt_packs`` and ``task`` alone were
+                # 85% of the 43.8 MB answer and no list consumer reads them.
+                rows = [
+                    {key: value for key, value in info.items() if key in LISTING_FIELDS}
+                    for info in attached
+                ]
+                return _dumps({"sessions": rows, **body}), None
             # The dashboard reads this resource repeatedly. The detail panel
             # has its own /meta request, so an opening task and environment do
             # not belong in every rail response.

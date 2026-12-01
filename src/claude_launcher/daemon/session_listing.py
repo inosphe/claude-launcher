@@ -60,6 +60,10 @@ PARENT_STATES = ("removed", "archived", "exited", "other-project", "filtered")
 #: ``picker`` is the spawn wizard's session list (wizard.py
 #: ``DaemonSources.sessions``) -- a parent's full definition is read with
 #: ``GET /api/sessions/{name}``. Added for claunch-pxir7.4.
+#:
+#: ``all`` is accepted but is not a preset: it is the escape hatch that asks
+#: for the full row, i.e. the answer this route gave before the default became
+#: a projection (claunch-w8pwm). Every other value must be a preset.
 FIELD_PRESETS: Dict[str, Tuple[str, ...]] = {
     "worktree": (
         "name", "cwd", "status", "created_at", "archived_at", "held_at",
@@ -133,9 +137,9 @@ class Query:
             # not the order a cursor marks a place in.
             raise QueryError("cursor needs limit")
         fields = str(query.get("fields") or "").strip()
-        if fields and fields not in FIELD_PRESETS:
+        if fields and fields != "all" and fields not in FIELD_PRESETS:
             raise QueryError(
-                f"unknown fields preset {fields!r} (known: {', '.join(sorted(FIELD_PRESETS))})")
+                f"unknown fields preset {fields!r} (known: all, {', '.join(sorted(FIELD_PRESETS))})")
         return cls(
             limit=limit, cursor=cursor,
             mesh=str(query.get("mesh") or "").strip(),

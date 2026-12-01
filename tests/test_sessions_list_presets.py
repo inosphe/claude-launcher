@@ -76,7 +76,7 @@ def test_each_preset_row_is_the_full_row_cut_to_its_keys(home, tmp_path, monkeyp
             _dead(mgr, "retired", archived_at=T0)
             client, get = await _client(mgr)
             try:
-                full = _by_name(await get("/api/sessions?state=all"))
+                full = _by_name(await get("/api/sessions?fields=all&state=all"))
                 cut = _by_name(await get(f"/api/sessions?fields={preset}&state=all"))
             finally:
                 await client.close()
@@ -123,7 +123,7 @@ def test_an_exited_row_not_yet_kept_has_no_branch_inference_in_the_preset(home, 
         client, get = await _client(mgr)
         try:
             before = _by_name(await get("/api/sessions?fields=occupancy"))["ended"]
-            full = _by_name(await get("/api/sessions"))["ended"]
+            full = _by_name(await get("/api/sessions?fields=all"))["ended"]
             after = _by_name(await get("/api/sessions?fields=occupancy"))["ended"]
         finally:
             await client.close()
@@ -268,3 +268,75 @@ def test_an_ended_row_drops_the_aggregates_a_live_row_keeps(home, tmp_path, monk
     # missing one.
     assert ended_row["name"] == "ended"
     assert railed["live"]["token_usage"] == aggregates["token_usage"]
+
+
+# --------------------------------------------------------------------------- #
+# the default answer is a projection too (claunch-w8pwm)
+# --------------------------------------------------------------------------- #
+def test_the_default_answer_is_the_listing_projection(home, tmp_path, monkeypatch):
+    """``GET /api/sessions`` with no ``fields``/``view`` answers the listing
+    projection, says so in ``fields``, and keeps the escape hatch full.
+
+    The default used to be the full row: 43.8 MB over 2,822 rows
+    (2026-12-01, live daemon), of which ``prompt_packs`` (26.9 MB) and
+    ``task`` (10.4 MB) were 85% and neither is read by a list consumer. The
+    listing projection is the rail's field set plus ``cols``/``rows``/``mesh``
+    (what ``claunch sessions`` reads). ``?fields=all`` is the full row.
+    """
+    _register_py_harness()
+    monkeypatch.setattr(api.work_checkout, "of", lambda sdef, infer=True: str(tmp_path))
+
+    async def run():
+        mgr = _manager()
+        live = mgr.create(SessionDef(name="live", harness="py", cwd=str(tmp_path),
+                                     project="claunch", task="run the thing"))
+        try:
+            await _wait_screen(live, "READY")
+            await live.wait_for("idle", timeout=10.0, threshold=0.5)
+            _dead(mgr, "ended", project="claunch")
+            client, get = await _client(mgr)
+            try:
+                default = await get("/api/sessions?state=all")
+                full = await get("/api/sessions?fields=all&state=all")
+                railed = await get("/api/sessions?view=rail&state=all")
+            finally:
+                await client.close()
+        finally:
+            mgr.kill("live")
+        return default, full, railed
+
+    default, full, railed = asyncio.run(run())
+    # The answer names the projection it gave, so a caller that finds a key
+    # missing can tell it asked for a cut.
+    assert default["fields"] == "listing"
+    assert full["fields"] == "all"
+    # The rail keeps its own shape: no ``fields`` key, its own field set.
+    assert "fields" not in railed
+    rows, whole = _by_name(default), _by_name(full)
+    assert sorted(rows) == sorted(whole) == ["ended", "live"]
+    heavy = {"prompt_packs", "task", "identity"}
+    for name, row in rows.items():
+        assert set(row) <= api.LISTING_FIELDS, name
+        assert not (set(row) & heavy), name
+        # A listing key carries the same value the full row does: the cut
+        # drops keys, it never rewrites one.
+        skip = VOLATILE if name == "live" else set()
+        assert {k: v for k, v in row.items() if k not in skip} == {
+            k: whole[name].get(k) for k in row if k not in skip}, name
+    # What ``claunch sessions`` reads is in the listing, and the terminal
+    # size chip's two keys are why they are there.
+    assert {"cols", "rows", "mesh", "progress", "harness", "kind"} <= set(api.LISTING_FIELDS)
+    # The escape hatch is the full row -- ``task`` is how you tell.
+    assert whole["live"]["task"] == "run the thing"
+    assert "task" not in rows["live"]
+
+
+def test_fields_all_is_the_only_extra_name_and_an_unknown_one_still_400s(home):
+    """``fields=all`` is accepted as the full-row escape hatch; anything else
+    outside the presets is still a 400 that names the allowed values."""
+    from claude_launcher.daemon.session_listing import Query, QueryError
+
+    assert Query.parse({"fields": "all"}).fields == "all"
+    with pytest.raises(QueryError) as caught:
+        Query.parse({"fields": "everything"})
+    assert "all" in str(caught.value)
