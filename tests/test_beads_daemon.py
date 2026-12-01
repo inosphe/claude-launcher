@@ -261,8 +261,12 @@ class FakeBr:
             if rest[0] == "list":
                 return 0, json.dumps(self.dep_list(rest[1], _opts(rest[2:]))), ""
             if rest[0] == "add":
+                child, parent = rest[1], rest[2]
+                missing = [i for i in (child, parent) if i not in self.issues]
+                if missing:
+                    return 1, "", f"no issue {missing[0]}"
                 kind = _opts(rest[3:]).get("--type", "blocks")
-                self.link(rest[1], rest[2], kind)
+                self.link(child, parent, kind)
                 return 0, json.dumps({"ok": True}), ""
             return 1, "", f"fake br has no dep {rest[0]}"
         if cmd == "comments":
@@ -299,6 +303,24 @@ class FakeBr:
                 i["status"] = opts["--status"]
             if "--assignee" in opts:
                 i["assignee"] = opts["--assignee"]
+            # ``--add-label``/``--remove-label`` are repeatable (bd's help
+            # spells each value "label(s)"), which is how the write routes and
+            # ``claunch beads update`` add and drop labels without replacing
+            # the rest.
+            added = _opts_all(rest[1:], "--add-label")
+            removed = _opts_all(rest[1:], "--remove-label")
+            if added or removed:
+                labels = list(i.get("labels") or [])
+                for value in added:
+                    for label in value.split(","):
+                        label = label.strip()
+                        if label and label not in labels:
+                            labels.append(label)
+                for value in removed:
+                    for label in value.split(","):
+                        label = label.strip()
+                        labels = [held for held in labels if held != label]
+                i["labels"] = labels
             if "--description" in opts:
                 # br 0.7's guard: a non-empty description is not cleared or
                 # cut below half its length without --force.

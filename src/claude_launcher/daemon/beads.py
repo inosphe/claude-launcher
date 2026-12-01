@@ -465,6 +465,30 @@ DEFAULT_TITLE_LIMIT = 100
 #: the session it was moved TO would read as that session claiming the work.
 DASHBOARD_ACTOR = "dashboard"
 
+#: Edge kinds ``dep add <type>:<target>`` may carry in its type half. ``br``
+#: itself validates the value it is given; this list only decides whether a
+#: ``:`` in the single-field form is a type prefix or part of an id.
+_DEPENDENCY_TYPES = ("blocks", "parent-child", "related", "discovered-from")
+
+
+def _label_values(values: Optional[Sequence[str]]) -> List[str]:
+    """The non-empty labels in ``values``, in order.
+
+    A list or comma-separated string is accepted so the route can take
+    either spelling; empty entries are dropped rather than sent to ``br`` as
+    an empty label.
+    """
+    if values is None:
+        return []
+    if isinstance(values, str):
+        values = values.split(",")
+    out = []
+    for value in values:
+        text = str(value or "").strip()
+        if text:
+            out.append(text)
+    return out
+
 #: The actor an issue filed from a session's detail panel is stamped with --
 #: its ``created_by`` (claunch-4g76d). The person at the panel wrote it, so the
 #: board must say so: stamped with the session instead, the issue reads as the
@@ -5713,6 +5737,135 @@ class Board:
         self._cache.pop(str(root), None)
         await self.br(root, args, actor=DASHBOARD_ACTOR)
         return {"issue": issue_id, "workspace": target, "was": was, "changed": True}
+
+    # ---- writes another service makes over HTTP (claunch-ol67h) --------- #
+    #
+    # The four methods below back ``POST /api/beads/{id}/comments|status|
+    # labels|deps``. Each one composes the argv ``claunch beads`` composes for
+    # the same request and hands it to :meth:`br`, so the board call policy
+    # (checked once in :meth:`br`, never in a route) and the ``--actor``
+    # audit column are the CLI's own. Nothing here writes the database
+    # directly, and a refused verb is refused through this door exactly as it
+    # is through the shell.
+    #
+    # The callers are services such as gds6, which used to fork
+    # ``claunch beads`` per write; the route's ``actor`` is therefore the
+    # caller's name (``gds6``) when the body names one. Unlike ``create_issue``
+    # -- which stamps DASHBOARD_ACTOR on purpose so ``created_by`` does not
+    # lift the issue onto a session's rail as its own follow-up -- these are
+    # not creations, so the caller's actor is the right audit value.
+
+    async def add_comment(
+        self, root: Path, issue_id: str, text: Any, *,
+        actor: Optional[str],
+    ) -> dict:
+        """``comments add <id> <text>`` — append one comment."""
+        body = str(text or "").strip()
+        if not body:
+            raise cli_beads.BeadsError("a comment needs text")
+        data = await self.br(
+            root, ["comments", "add", issue_id, body], actor=actor)
+        return {
+            "issue": issue_id, "root": str(root), "text": body,
+            "board": data if isinstance(data, (dict, list)) else None,
+        }
+
+    async def change_status(
+        self, root: Path, issue_id: str, status: Any, *,
+        reason: Optional[str] = None, force: bool = False,
+        actor: Optional[str],
+    ) -> dict:
+        """Move ``issue_id`` to ``status`` the way the CLI would.
+
+        ``closed`` is not a ``--status`` value here: ``br update`` refuses
+        terminal states and points at ``br close`` (beads_rust#301), so a
+        close is composed as ``close <id> [--reason] [--force]`` -- the same
+        command a person types. Every other value is ``update <id>
+        --status``; :func:`cli_beads.check_statuses` refuses one that is not
+        a status before ``br`` runs.
+        """
+        wanted = str(status or "").strip()
+        if not wanted:
+            raise cli_beads.BeadsError("a status is required")
+        if wanted == "tombstone":
+            raise cli_beads.BeadsError(
+                "tombstone is what 'br delete' leaves behind, not a status "
+                "this route sets")
+        if wanted == "closed":
+            args = ["close", issue_id]
+            if reason:
+                args.extend(["--reason", str(reason)])
+            if force:
+                args.append("--force")
+        else:
+            args = ["update", issue_id, "--status", wanted]
+        data = await self.br(root, args, actor=actor)
+        return {
+            "issue": issue_id, "root": str(root), "status": wanted,
+            "reason": str(reason) if reason else None,
+            "board": data if isinstance(data, (dict, list)) else None,
+        }
+
+    async def change_labels(
+        self, root: Path, issue_id: str, *,
+        add: Optional[Sequence[str]] = None,
+        remove: Optional[Sequence[str]] = None,
+        actor: Optional[str],
+    ) -> dict:
+        """``update <id> --add-label/--remove-label`` — the two label lists.
+
+        Each list is ONE flag with its values comma-joined. ``bd update``
+        declares both as ``strings`` flags, so a comma value and a repeated
+        flag mean the same thing to it -- but the remote form of the same
+        verb (``RemoteBackend._update`` via ``_flags``) refuses a flag given
+        twice while it splits a comma value into the same list. Repeating
+        the flag therefore works locally and fails on a remote board with
+        "``--add-label`` is given twice"; the comma form is the one both
+        doors read alike (claunch-ol67h peer review).
+        """
+        adds = _label_values(add)
+        removes = _label_values(remove)
+        if not adds and not removes:
+            raise cli_beads.BeadsError(
+                "give at least one label to add or remove")
+        args = ["update", issue_id]
+        if adds:
+            args.extend(["--add-label", ",".join(adds)])
+        if removes:
+            args.extend(["--remove-label", ",".join(removes)])
+        data = await self.br(root, args, actor=actor)
+        return {
+            "issue": issue_id, "root": str(root),
+            "added": adds, "removed": removes,
+            "board": data if isinstance(data, (dict, list)) else None,
+        }
+
+    async def add_dependency(
+        self, root: Path, issue_id: str, dep: Any, *,
+        dep_type: Optional[str] = None, actor: Optional[str],
+    ) -> dict:
+        """``dep add <id> <target> --type <kind>`` — ``id`` depends on ``target``.
+
+        ``dep`` may name the edge as ``<type>:<target>`` (the form the route
+        documents) or as a bare id with ``dep_type`` beside it; the default
+        kind is ``blocks``, ``br dep add``'s own default.
+        """
+        target = str(dep or "").strip()
+        kind = str(dep_type or "").strip()
+        head, sep, tail = target.partition(":")
+        if sep and not kind and head in _DEPENDENCY_TYPES and tail:
+            kind, target = head, tail.strip()
+        kind = kind or "blocks"
+        if not target:
+            raise cli_beads.BeadsError("a dependency needs the target issue id")
+        data = await self.br(
+            root, ["dep", "add", issue_id, target, "--type", kind],
+            actor=actor)
+        return {
+            "issue": issue_id, "root": str(root), "dep": target,
+            "type": kind,
+            "board": data if isinstance(data, (dict, list)) else None,
+        }
 
     # ---- creation ------------------------------------------------------- #
     @staticmethod

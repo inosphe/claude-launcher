@@ -2132,6 +2132,15 @@ def build_app(
     r.add_get("/api/beads/{id}", h_beads_issue)
     r.add_post("/api/beads/{id}/assign", h_beads_assign)
     r.add_post("/api/beads/{id}/workspace", h_beads_workspace)
+    # The four writes another service makes over HTTP instead of forking
+    # ``claunch beads`` (claunch-ol67h): a comment, a status transition, a
+    # label change and a dependency edge. Each composes the CLI's argv and
+    # hands it to Board.br, so the board call policy is the single gate it
+    # has always been and the --actor column is the CLI's own.
+    r.add_post("/api/beads/{id}/comments", h_beads_comment)
+    r.add_post("/api/beads/{id}/status", h_beads_status)
+    r.add_post("/api/beads/{id}/labels", h_beads_labels)
+    r.add_post("/api/beads/{id}/deps", h_beads_deps)
     # Semantic search (daemon/rag.py): the board or the fleet ranked for a
     # query, an issue's nearest neighbours, and the index's own state.
     r.add_get("/api/beads/{id}/related", h_beads_related)
@@ -24491,6 +24500,208 @@ async def h_beads_workspace(request: web.Request) -> web.Response:
                   else 400 if "no workspace" in text else 500)
         return json_error(status, text)
     return json_response({"root": str(root), **written})
+
+
+# --------------------------------------------------------------------------- #
+# board writes another service makes over HTTP (claunch-ol67h)
+# --------------------------------------------------------------------------- #
+#: The longest actor a write route accepts. br's ``--actor`` is a short name
+#: and the audit column is read by people; a longer body value is cut here
+#: rather than stored.
+_ROUTE_ACTOR_MAX = 64
+_ROUTE_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _route_actor(request: web.Request, body: dict) -> str:
+    """The actor stamped on a board write made through one of these routes.
+
+    A body ``actor`` wins -- gds6 sends ``gds6``, the same name its old
+    subprocess calls passed to ``--actor``. Otherwise the request's own
+    declaration answers (:func:`daemon.actors.from_request`): a managed
+    session is ``agent:<session>`` and the dashboard or a person's shell is
+    ``user``. There is no 400 for a missing body actor: every request here
+    has a declared identity, and the remote ``bd serve`` contract's
+    ``actor is required`` belongs to a different door.
+
+    The body value is cleaned, not re-interpreted: surrounding space and
+    control characters are dropped and a long value is cut, but the name is
+    passed on as written.
+    """
+    named = body.get("actor")
+    if isinstance(named, str):
+        cleaned = _ROUTE_CONTROL.sub("", named).strip()[:_ROUTE_ACTOR_MAX]
+        if cleaned:
+            return cleaned
+    declared = actors.from_request(request)
+    return actors.header_value(declared["kind"], declared.get("name"))
+
+
+async def _beads_write(request: web.Request):
+    """``(board, root, body, error)`` for one of the four write routes.
+
+    All four name their board the same way -- ``cwd`` in the body or query,
+    the daemon's own directory by default -- and answer a directory with no
+    board with 404 rather than writing to a different one.
+    """
+    board = request.app["beads"]
+    body = await _json_body(request)
+    cwd = str(body.get("cwd") or request.query.get("cwd") or os.getcwd())
+    root = await board.root_for(cwd)
+    if not board.has_board(root):
+        return board, None, body, json_error(404, f"no board for {cwd}")
+    return board, root, body, None
+
+
+def _write_error(exc: Exception) -> web.Response:
+    """404 for a missing issue, 503 for an unreachable board, else 400.
+
+    A refused call -- the board call policy, an unknown status, br's own
+    words such as close's assignee guard -- is the caller's mistake, so it
+    is 400. It is never 503, which a client reads as "try again".
+    """
+    if isinstance(exc, beads_mod.BeadsUnavailable):
+        return json_error(503, str(exc))
+    return json_error(404 if beads_mod.not_found(exc) else 400, str(exc))
+
+
+def _label_field(body: dict, key: str) -> List[str]:
+    """The labels in ``body[key]``: a list, or a comma-separated string.
+
+    Raises :class:`ValueError` for any other shape; the route turns that
+    into its 400 rather than sending a value ``br`` was never given.
+    """
+    value = body.get(key)
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = value.split(",")
+    if not isinstance(value, list):
+        raise ValueError(key)
+    out: List[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError(key)
+        item = item.strip()
+        if item:
+            out.append(item)
+    return out
+
+
+async def h_beads_comment(request: web.Request) -> web.Response:
+    """``POST /api/beads/{id}/comments`` — append one comment to an issue.
+
+    Body: ``text`` (the comment; ``comment`` is accepted as its other
+    spelling), ``actor`` (who the board records) and ``cwd`` (which board).
+    The write is exactly ``claunch beads comments add <id> <text>``:
+    :meth:`daemon.beads.Board.add_comment` composes that argv and
+    :meth:`Board.br` runs it, so the call policy and the ``--actor`` audit
+    column are the CLI's own. 201 with the board's answer; 400 for an empty
+    or missing text, 404 for an issue or board the daemon does not have, 503
+    when the board cannot be reached at all.
+    """
+    board, root, body, error = await _beads_write(request)
+    if error is not None:
+        return error
+    text = body.get("text", body.get("comment"))
+    if not isinstance(text, str) or not text.strip():
+        return json_error(400, "'text' must be the comment's text")
+    actor = _route_actor(request, body)
+    try:
+        made = await board.add_comment(
+            root, request.match_info["id"], text, actor=actor)
+    except BeadsError as exc:
+        return _write_error(exc)
+    return json_response({**made, "actor": actor}, status=201)
+
+
+async def h_beads_status(request: web.Request) -> web.Response:
+    """``POST /api/beads/{id}/status`` — move an issue to another status.
+
+    Body: ``status`` (one of the board's statuses; ``closed`` goes through
+    ``br close`` because ``br update`` refuses terminal states), ``reason``
+    (close reason, close only), ``force`` (close even while blocked, the
+    CLI's ``close --force``), ``actor`` and ``cwd``. The argv is the one
+    :meth:`daemon.beads.Board.change_status` composes for
+    ``claunch beads update --status``/``close --reason``. 400 for an unknown
+    status or a refused write (including close's assignee guard, returned
+    with br's own words), 404 for a missing issue or board, 503 when the
+    board cannot be reached.
+    """
+    board, root, body, error = await _beads_write(request)
+    if error is not None:
+        return error
+    status = body.get("status")
+    if not isinstance(status, str) or not status.strip():
+        return json_error(400, "'status' must be a status name")
+    reason = body.get("reason")
+    if reason is not None and not isinstance(reason, str):
+        return json_error(400, "'reason' must be text")
+    actor = _route_actor(request, body)
+    try:
+        changed = await board.change_status(
+            root, request.match_info["id"], status,
+            reason=reason, force=bool(body.get("force")), actor=actor)
+    except BeadsError as exc:
+        return _write_error(exc)
+    return json_response({**changed, "actor": actor})
+
+
+async def h_beads_labels(request: web.Request) -> web.Response:
+    """``POST /api/beads/{id}/labels`` — add and/or remove labels.
+
+    Body: ``add`` and/or ``remove`` (a list of labels or a comma-separated
+    string), ``actor`` and ``cwd``. The write is
+    ``claunch beads update <id> --add-label … --remove-label …`` through
+    :meth:`daemon.beads.Board.change_labels`. 400 when neither list carries
+    a label, 404 for a missing issue or board, 503 when the board cannot be
+    reached.
+    """
+    board, root, body, error = await _beads_write(request)
+    if error is not None:
+        return error
+    try:
+        add = _label_field(body, "add")
+        remove = _label_field(body, "remove")
+    except ValueError as exc:
+        return json_error(
+            400, f"'{exc.args[0]}' must be a list of labels or a "
+                 f"comma-separated string")
+    actor = _route_actor(request, body)
+    try:
+        changed = await board.change_labels(
+            root, request.match_info["id"], add=add, remove=remove, actor=actor)
+    except BeadsError as exc:
+        return _write_error(exc)
+    return json_response({**changed, "actor": actor})
+
+
+async def h_beads_deps(request: web.Request) -> web.Response:
+    """``POST /api/beads/{id}/deps`` — ``id`` depends on another issue.
+
+    Body: ``dep`` names the target. It may carry the edge kind as
+    ``<type>:<target>`` (``blocks:t-2``) or be a bare id with ``type``
+    beside it; the default is ``blocks``, ``br dep add``'s own. ``actor``
+    and ``cwd`` as elsewhere. The direction is the CLI's:
+    ``claunch beads dep add <id> <target> --type <kind>`` means ``id``
+    depends on ``target``. 400 for a missing target or a refused write, 404
+    for a missing issue or board, 503 when the board cannot be reached.
+    """
+    board, root, body, error = await _beads_write(request)
+    if error is not None:
+        return error
+    dep = body.get("dep") or body.get("target")
+    if not isinstance(dep, str) or not dep.strip():
+        return json_error(400, "'dep' must be the issue the id depends on")
+    dep_type = body.get("type")
+    if dep_type is not None and not isinstance(dep_type, str):
+        return json_error(400, "'type' must be a dependency kind")
+    actor = _route_actor(request, body)
+    try:
+        made = await board.add_dependency(
+            root, request.match_info["id"], dep, dep_type=dep_type, actor=actor)
+    except BeadsError as exc:
+        return _write_error(exc)
+    return json_response({**made, "actor": actor})
 
 
 def _int_query(request: web.Request, key: str, default: int, lo: int, hi: int) -> Optional[int]:
