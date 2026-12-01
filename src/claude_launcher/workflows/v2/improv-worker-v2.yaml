@@ -4131,7 +4131,13 @@ nodes:
       · branch: 지금 브랜치 이름.
       · base: 이 브랜치의 기준(결과 대기 브랜치 위에 판 스택 회차면 그 아래
         브랜치, 아니면 master).
-      · done: done 파일의 절대 경로.
+      · done: done 파일의 절대 경로. 이 회차의 측정 실행은 이름이 실행마다
+        다르므로(`<measure>-launch-<stamp>.exit`) 포인터
+        `$CLAUNCH_SCRATCH/<measure>-launch.current`의 내용을 그대로 적는다 —
+        런치가 명령 전에 쓴 값이고(claunch-asfp8), 여기서 경로를 지어내지 않는다.
+        포인터가 없으면 §1의 형식으로 다시 띄운 뒤 새 포인터의 내용을 적는다.
+        이 값이 pending_tests 레코드의 watch가 계속 폴링할 경로다 — 기록한 뒤
+        같은 measure의 실행을 다시 띄우면 그 레코드는 다른 실행을 잰다.
       · pid: 실행의 pid(정수). targeted-test 형식이 실행 안에서 쓴 pid 파일
         (`<done>`과 같은 이름의 `.pid`)의 값이다 — `run_in_background`로 띄운
         실행은 `$!`를 돌려주지 않으므로 그 파일이 pid의 출처다. 데몬의
@@ -4391,9 +4397,11 @@ nodes:
       **이 실행에는 붙을 대상이 없다** — 구현(improv-work-v2의 implement)이
       띄우는 것은 changed_tests뿐이고, 그것도 measure=targeted 회차다(preview
       회차에서 구현은 measure를 먼저 재고 띄우지 않는다 — claunch-dkoie). 그래서
-      preview 실행은 언제나 이 작업이 띄운다. 이미 `preview-launch.exit`가
-      있으면(같은 루프의 앞 반복이 띄웠다) 다시 띄우지 않는다. 같은 모듈을 자기
-      트리에서 한 번 더 돌리지 않는다 — preview_land가 표적 모듈을 스스로 고른다.
+      preview 실행은 언제나 이 작업이 띄운다. 이 회차가 이미 preview 실행을
+      띄웠으면(포인터 `preview-launch.current`가 이 회차 것이고 그 done 파일이
+      아직 없다) 같은 루프의 앞 반복이 띄운 것이므로 다시 띄우지 않고 그 실행에
+      붙는다. 같은 모듈을 자기 트리에서 한 번 더 돌리지 않는다 — preview_land가
+      표적 모듈을 스스로 고른다.
 
       ── measure=targeted: 자기 트리 표적 실행 ──
       런치 소유자는 한 곳이다(claunch-fnu6g.8): 구현이 구현 끝에 이미 띄웠을 수
@@ -4402,39 +4410,53 @@ nodes:
       두 곳이 각자 띄우면 같은 시험이 두 번 돌고, 둘 다 띄우지 않으면 아무도 돌지
       않는다.
 
-      ── 고정 상태 경로 ──
-      경로는 측정 종류마다 다르다(두 프로시저가 같은 파일을 재지 않게 한다):
-      · preview:  `$CLAUNCH_SCRATCH/preview-launch.exit` / `.pid` / `.log`
-      · targeted: `$CLAUNCH_SCRATCH/targeted-launch.exit` / `.pid` / `.log`
-      이름이 고정인 이유는 tests-wait의 프로브가 그 두 경로만 읽기 때문이다 —
-      경로를 옮기면 프로브가 다른 실행을 잰다. 이 세션의 스크래치라 다른 세션과
-      겹치지 않는다.
+      ── 상태 경로: 실행마다 다른 이름 + 포인터 ──
+      경로는 측정 종류마다 다르고(두 프로시저가 같은 파일을 재지 않게 한다),
+      한 세션에서 회차가 바뀌어도 같은 이름을 쓰지 않는다 — 지난 회차의 done
+      파일이 이번 실행의 결과로 읽히지 않게 하기 위해서다(claunch-asfp8).
+      · preview:  `$CLAUNCH_SCRATCH/preview-launch-<stamp>.exit` / `.pid` / `.log`
+      · targeted: `$CLAUNCH_SCRATCH/targeted-launch-<stamp>.exit` / `.pid` / `.log`
+        (stamp는 런치 시각, `date +%Y%m%dT%H%M%S`)
+      tests-wait의 프로브는 이름을 모르므로 포인터 파일
+      `$CLAUNCH_SCRATCH/<measure>-launch.current`(내용 = 그 done의 절대 경로)를
+      읽는다. 포인터는 **명령 전에** 쓴다 — 실행 중에도 tests-wait이 pid로
+      「아직 돈다」(exit 1)를 받게 하기 위해서다. 이 세션의 스크래치라 다른
+      세션과 겹치지 않는다.
 
       1. **붙을 수 있는가 먼저 본다(measure=targeted만).** `claunch gate
-         targeted-done --done "$CLAUNCH_SCRATCH/targeted-launch.exit" --pid
-         "$(cat "$CLAUNCH_SCRATCH/targeted-launch.pid" 2>/dev/null)"`을 돌린다.
+         targeted-done --current "$CLAUNCH_SCRATCH/targeted-launch.current"
+         --since "${data.round_start.since}"`를 돌린다.
          0(끝났다)이나 1(아직 돈다)이면 그 실행이 이 회차의 표적 실행이다 —
          다시 띄우지 않는다. 3(lost: done 파일도 pid도 없이 사라졌다)이나
-         2(pid를 몰라 판정 불가)면 아래 2로 간다. measure=preview면 이 단계를
+         2(이번 회차가 띄운 실행이 없다·포인터가 이 회차보다 오래됐다·pid를
+         몰라 판정 불가)면 아래 2로 간다. measure=preview면 이 단계를
          건너뛰고 2로 간다 — 붙을 실행이 없고, 잡음이 될 수 있는 앞 실행의
          done 파일을 지우지도 않는다.
       2. **띄운다.** 결과 대기 실행 형식 그대로다(경로는 위 measure별 이름):
-         `( echo $BASHPID > "$CLAUNCH_SCRATCH/<measure>-launch.pid";
-            <측정 명령> > "$CLAUNCH_SCRATCH/<measure>-launch.log" 2>&1;
-            echo $? > "$CLAUNCH_SCRATCH/<measure>-launch.exit.tmp" &&
-            mv "$CLAUNCH_SCRATCH/<measure>-launch.exit.tmp" "$CLAUNCH_SCRATCH/<measure>-launch.exit" )`
+         ```
+         stamp=$(date +%Y%m%dT%H%M%S)
+         done="$CLAUNCH_SCRATCH/<measure>-launch-$stamp.exit"
+         ( echo $BASHPID > "${done%.exit}.pid";
+           printf '%s' "$done" > "$CLAUNCH_SCRATCH/<measure>-launch.current.tmp" &&
+           mv "$CLAUNCH_SCRATCH/<measure>-launch.current.tmp" "$CLAUNCH_SCRATCH/<measure>-launch.current";
+           <측정 명령> > "${done%.exit}.log" 2>&1;
+           echo $? > "$done.tmp" && mv "$done.tmp" "$done" )
+         ```
          `run_in_background`로 띄운다(Git Bash면 pid 줄을
-         `cat /proc/$BASHPID/winpid > ...`로 쓴다). 측정 명령은 위 measure 절의
-         것이고, targeted에서 `${params.verify}`가 있으면 그것이 우선한다(비어
-         있으면 저장소의 표적 선택 도구). 앞 회차(이 루프의 이전 반복)의 review가
-         돌릴 모듈을 냈으면(`${result['review'].value.modules}`) targeted에서 그
-         선택을 쓴다 — 첫 반복에서는 review가 아직 돌지 않았으므로 기본 선택으로
-         띄우고, 그 선택을 review가 합류 뒤에 갱신한다.
-      3. **기다리지 않는다.** 띄운 뒤 done·pid를 보고하고 끝난다. 기다리는 것은
-         tests-wait이고, 그동안 review가 par {settle: all}로 병렬로 돈다. 여기서
-         셸에서 기다리면 합류형이 순차로 되돌아간다.
-      살아 있는 실행의 done 파일을 지우거나 덮어쓰지 않는다 — 지우면 그 측정이
-      lost가 된다. 창(테스트 창)은 측정 도구가 스스로 잡는다.
+         `cat /proc/$BASHPID/winpid > "${done%.exit}.pid"`로 쓴다). 측정 명령은
+         위 measure 절의 것이고, targeted에서 `${params.verify}`가 있으면 그것이
+         우선한다(비어 있으면 저장소의 표적 선택 도구). 앞 회차(이 루프의 이전
+         반복)의 review가 돌릴 모듈을 냈으면(`${result['review'].value.modules}`)
+         targeted에서 그 선택을 쓴다 — 첫 반복에서는 review가 아직 돌지 않았으므로
+         기본 선택으로 띄우고, 그 선택을 review가 합류 뒤에 갱신한다.
+      3. **기다리지 않는다.** 띄운 뒤 done·pid를 보고하고 끝난다 — 보고의 `done`은
+         포인터가 가리키는 경로다. 기다리는 것은 tests-wait이고, 그동안 review가
+         par {settle: all}로 병렬로 돈다. 여기서 셸에서 기다리면 합류형이 순차로
+         되돌아간다.
+      살아 있는 실행의 done 파일을 지우거나 덮어쓰지 않는다 — 이 형식은 이름이
+      실행마다 달라 새 실행이 옛 파일을 건드리지 않고, 지난 회차의 pending_tests
+      레코드도 자기 done 경로를 이미 들고 있다. 창(테스트 창)은 측정 도구가
+      스스로 잡는다.
 
       ── 정직한 한계: 창의 targeted 폭 (claunch-fnu6g.8) ──
       창은 세션당 targeted 실행을 하나만 들게 한다(`window_targeted_per_session`
@@ -4467,14 +4489,15 @@ nodes:
       이 작업이 하는 것은 「모른다」의 기록이다. 통과로 접지도, 실패로 접지도
       않는다(claunch-fnu6g.8).
 
-      1. 상태를 읽는다: `claunch gate targeted-done --done
-         "$CLAUNCH_SCRATCH/targeted-launch.exit" --pid "$(cat
-         "$CLAUNCH_SCRATCH/targeted-launch.pid" 2>/dev/null)"`의 출력과 **stderr**
-         (게이트는 판정하지 못한 이유를 stderr에 한 줄로 적는다), 로그
-         (`$CLAUNCH_SCRATCH/targeted-launch.log`)의 마지막 줄, 세 파일
-         (`targeted-launch.exit`·`.pid`·`.log`)의 유무와 `$CLAUNCH_SCRATCH` 값
-         자체. 실행이 그 사이 끝났으면(done 파일이 생겼다) 그 사실을 적는다 —
-         그래도 이 작업은 수치를 판정하지 않는다. 걷는 것은 targeted-test다.
+      1. 상태를 읽는다: 이 회차의 measure(`${data.tests_measure.measure}`)의
+         포인터 `$CLAUNCH_SCRATCH/<measure>-launch.current`로 `claunch gate
+         targeted-done --current "$CLAUNCH_SCRATCH/<measure>-launch.current"
+         --since "${data.round_start.since}"`를 돌려 출력과 **stderr**(게이트는
+         판정하지 못한 이유를 stderr에 한 줄로 적는다)를 읽고, 포인터가 가리키는
+         done 경로와 같은 이름의 `.log`의 마지막 줄, done·pid·log 세 파일의 유무와
+         `$CLAUNCH_SCRATCH` 값 자체를 적는다. 실행이 그 사이 끝났으면(done 파일이
+         생겼다) 그 사실을 적는다 — 그래도 이 작업은 수치를 판정하지 않는다.
+         걷는 것은 targeted-test다.
       2. 이슈에 마커를 남긴다: `claunch beads comments add ${data.claim.issue}
          "TESTS CANNOT TELL @ <HEAD 해시>: <사유 한 줄 — 게이트가 적은 이유
          (빈 --done 경로/pid 미상/OS 무응답) 또는 done 파일 없음·pid 소실> —
@@ -4483,10 +4506,13 @@ nodes:
          「원인 미상」으로 적는다 — 게이트가 적지 않은 원인을 지어내지 않는다.
       3. 보고의 수치 칸은 비우지 않고 `tests: cannot tell (TESTS CANNOT TELL @
          <해시>)`로 적는다. 0/0이나 green으로 읽히는 값을 쓰지 않는다.
-      4. 이유가 **빈 `--done` 경로**(게이트의 stderr에 `no --done path`)면 그
-         사실을 사유에 그대로 옮긴다 — 그것은 표적 실행의 상태가 아니라 프로브가
-         세션 환경을 받지 못한 사고이고, 실행은 계속 돌고 있을 수 있다. 이
-         회차에서 같은 실행을 다시 띄우지는 않는다(사람이 정한다).
+      4. 이유가 **포인터 없음·이번 회차보다 오래된 포인터·포인터가 가리킨 경로
+         없음**(게이트의 stderr에 `no current-run pointer`·`predates this
+         round`·`names no done path`)이면 그 문면을 사유에 그대로 옮긴다 — 그것은
+         표적 실행의 상태가 아니라 이 회차가 실행을 띄우지 않았거나 런치가 포인터를
+         남기지 못한 사고이고, 실행은 계속 돌고 있을 수 있다. 빈 `--done`
+         경로(`no --done path`, claunch-6i9b3)도 같은 자리에 적는다. 이 회차에서
+         같은 실행을 다시 띄우지는 않는다(사람이 정한다).
       다시 돌릴지는 사람이 정한다 — 이 회차에서 같은 실행을 또 띄우지 않는다.
     done_when: |
       이슈에 `TESTS CANNOT TELL @ <해시>:` 코멘트가 있고, 보고에 사유·상태 출력·
@@ -4504,10 +4530,11 @@ nodes:
       ── 합류 뒤의 걷기 (claunch-fnu6g.8) ──
       이 작업은 합류 tests-join 뒤에 선다. 앞의 tests-launch가 측정 실행을 띄웠고
       tests-wait가 그 실행이 끝났다고 판정했다 — 여기서 **같은 실행을 다시 돌리지
-      않는다.** `$CLAUNCH_SCRATCH/<measure>-launch.exit`의 값이 그 실행의 종료
-      코드이고(measure=preview면 `preview-launch.*`, targeted면
-      `targeted-launch.*` — 위 「어느 측정인가」 절), 로그는 같은 이름의 `.log`,
-      영수증은 그 실행이 남긴 것이다.
+      않는다.** 포인터 `$CLAUNCH_SCRATCH/<measure>-launch.current`가 가리키는
+      done 파일의 값이 그 실행의 종료 코드이고(measure는
+      `${data.tests_measure.measure}` — 위 「어느 측정인가」 절), 로그는 그 done
+      경로의 `.log`, 영수증은 그 실행이 남긴 것이다. 보고의 env에도 그 done 경로
+      (`<measure>-launch-<stamp>.exit`)를 적는다.
       아래 수치·판정 규칙은 그 실행의 로그·영수증을 읽어 적용한다. 다시 띄우는
       것은 셋뿐이다: (1) done 파일이 없거나 비었는데 여기 왔다(합류 판정과 어긋난
       드문 경우 — 새로 띄우고 그 자리에서 기다린다), (2) 측정 뒤 커밋할 파일을 더
@@ -4553,13 +4580,15 @@ nodes:
       정한 영수증만 걷는다 — 여기서 다시 판정하지 않는다.
       · **measure=targeted** — 자기 트리 표적 실행(tools/changed_tests.py)의
         영수증을 걷는다. 실행은 tests-launch가 띄웠고(구현이 띄웠으면 그 실행),
-        고정 경로는 `$CLAUNCH_SCRATCH/targeted-launch.*`다.
+        경로는 그 런치가 정한 `$CLAUNCH_SCRATCH/targeted-launch-<stamp>.*`이고
+        포인터 `targeted-launch.current`가 그 done을 가리킨다.
       · **measure=preview** — **착지 트리 측정(tools/preview_land.py)** 의
         영수증을 걷는다. 실행 명령은
         `uv run --no-sync python tools/preview_land.py --expect-base
         ${data.tests_measure.target_tip} --worktree --base
-        ${data.tests_measure.target_ref}`이고, 고정 경로는
-        `$CLAUNCH_SCRATCH/preview-launch.*`다. 이 실행은 대상(base) 위에 브랜치의
+        ${data.tests_measure.target_ref}`이고, 경로는 그 런치가 정한
+        `$CLAUNCH_SCRATCH/preview-launch-<stamp>.*`이며 포인터
+        `preview-launch.current`가 그 done을 가리킨다. 이 실행은 대상(base) 위에 브랜치의
         작업 트리를 병합해 잰다 — 자기 트리에서 같은 모듈을 한 번 더 돌리지
         않는다(그것이 이 분리의 목적이다; 구현도 preview 회차에는 표적 실행을
         띄우지 않는다). implement가 구현 전에 잰 값이 targeted였다가 work 뒤에
@@ -11284,8 +11313,10 @@ procedures:
   #   tests-direct:  자기 트리 표적 측정(tools/changed_tests.py). 사람의 결과
   #                  대기는 헤더바 Defer만 경로다.
   # 두 갈래 모두 tests-launch가 런치 소유자 판정을 지키고(구현이 띄운 실행에
-  # 붙는다), done·pid 고정 경로는 preview-launch.* / targeted-launch.*로 갈라
-  # 두 프로시저가 같은 파일을 재지 않는다.
+  # 붙는다), 포인터는 preview-launch.current / targeted-launch.current로 갈라
+  # 두 프로시저가 같은 파일을 재지 않는다. done 파일 이름은 실행마다 다르고
+  # (<stamp>) 그 이름을 포인터가 가리킨다 — 지난 회차의 결과가 이번 회차의
+  # 결과로 읽히지 않게 한다(claunch-asfp8).
   tests-preview:
     description: >-
       착지 트리 측정 경로다. tests-launch가 preview_land를 띄우고, tests-wait가
@@ -11314,10 +11345,12 @@ procedures:
                       tests-wait:
                         id: tests-wait
                         wait:
-                          # 착지 트리 측정의 고정 경로다. targeted 경로와 이름이
-                          # 다르다(preview-launch.*) — 같은 파일을 두 프로시저가
-                          # 재지 않게 한다.
-                          probe: 'claunch gate targeted-done --done "$CLAUNCH_SCRATCH/preview-launch.exit" --pid "$(cat "$CLAUNCH_SCRATCH/preview-launch.pid" 2>/dev/null)"'
+                          # 착지 트리 측정의 포인터다. targeted 경로와 이름이 다르다
+                          # (preview-launch.current) — 같은 파일을 두 프로시저가
+                          # 재지 않게 한다. done 이름은 실행마다 달라
+                          # (<stamp>) 포인터가 그것을 가리키고, 게이트는 이 회차보다
+                          # 오래된 포인터를 판정 불가(2)로 답한다(claunch-asfp8).
+                          probe: 'claunch gate targeted-done --current "$CLAUNCH_SCRATCH/preview-launch.current"'
                           poll: 30
                           undecided_max: 3
                           describe: >-
@@ -11405,8 +11438,9 @@ procedures:
                 tests-wait:
                   id: tests-wait
                   wait:
-                    # targeted 경로의 고정 경로다(preview-launch.*와 별개).
-                    probe: 'claunch gate targeted-done --done "$CLAUNCH_SCRATCH/targeted-launch.exit" --pid "$(cat "$CLAUNCH_SCRATCH/targeted-launch.pid" 2>/dev/null)"'
+                    # targeted 경로의 포인터다(preview-launch.current와 별개).
+                    # 포인터가 없거나 이 회차보다 오래됐으면 2(판정 불가)다.
+                    probe: 'claunch gate targeted-done --current "$CLAUNCH_SCRATCH/targeted-launch.current"'
                     poll: 30
                     undecided_max: 3
                     describe: >-

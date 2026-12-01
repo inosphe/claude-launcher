@@ -20,6 +20,32 @@ for each unsettled record, and the exit code moves the record's status
     the session or its shell ended -- and the run must be started again).
     A ``lost`` record is not reported lost again (1).
 
+``--current`` -- the round's own run, not a leftover
+    A launch whose done-file name is fixed to the session, not to the run,
+    leaves the previous round's result exactly where this round's probe looks.
+    A round that starts while the old done-file is still there was answered
+    ``finished`` (0) by it before its own run had done anything (claunch-asfp8,
+    measured on s7458-i's round 3). So a launch now writes its done-file under
+    a per-run name and leaves a pointer -- ``<measure>-launch.current`` -- whose
+    content is that done path (written *before* the command starts, so the probe
+    has an answer while the run is going: a live pid is 1).
+
+    Given ``--current``, the gate reads the done path from the pointer, takes
+    the pid from the pointer's ``.pid`` sibling when ``--pid`` is empty, and
+    answers:
+
+    * 0 / 1 / 3 exactly as above, for the run the pointer names;
+    * 2 when the pointer is missing or empty (this round has launched nothing);
+    * 2 when ``--since`` (an ISO 8601 instant or epoch seconds; the round's
+      start, ``$CFLOW_DATA_ROUND_START``'s ``since`` when not given) is later
+      than the pointer's mtime -- the pointer belongs to an earlier round.
+      Saying 2, never 0: the old result is not this round's result.
+
+    ``--done`` / ``--pid`` keep their meaning for a record that carries its own
+    paths (the ``pending_tests`` watch does), so an unsettled record from an
+    earlier round still finds the done-file its launch wrote. An explicit
+    ``--done`` wins over ``--current`` when both are given.
+
 Any other status (``finished``, ``green``, ``red``) has nothing to watch: 1.
 Landing a green record is a ``land-only`` round of the worker, whose own
 landed check confirms the merge -- this gate does not watch merges.
@@ -36,9 +62,16 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
+
+#: The run data key a probe gets as ``$CFLOW_DATA_ROUND_START``; its ``since``
+#: is the round's start instant. cflow2 writes it for probes (:func:`_value_env`).
+ROUND_START_DATA = "CFLOW_DATA_ROUND_START"
 
 FINISHED = 0
 NOT_YET = 1
@@ -91,6 +124,71 @@ def _pid(value: str) -> Optional[int]:
         return None
 
 
+def _pointer_done(path: str) -> str:
+    """The done path a launch's pointer file names (empty when unreadable)."""
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _sibling_pid(done: str) -> Optional[int]:
+    """The pid file a launch writes next to its done file (``<done>.pid``)."""
+    if not done.endswith(".exit"):
+        return None
+    try:
+        text = Path(done[: -len(".exit")] + ".pid").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return _pid(text)
+
+
+def _epoch(value: str) -> Optional[float]:
+    """An ISO 8601 instant or epoch seconds; None when it is neither."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
+def _round_start_epoch() -> Optional[float]:
+    """The round's start, from the run data cflow2 gives a probe.
+
+    The probe string cannot interpolate run data (it runs as a command), so a
+    probe that needs the boundary reads this variable instead of carrying it.
+    A test or a hand-run has no such variable and no boundary to apply.
+    """
+    try:
+        record = json.loads(os.environ.get(ROUND_START_DATA) or "{}")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    return _epoch(str(record.get("since") or ""))
+
+
+def _pointer_state(pointer: str, since: Optional[float]) -> Optional[str]:
+    """None when the pointer is this round's, else the reason it is not."""
+    path = Path(pointer)
+    try:
+        info = path.stat()
+    except OSError:
+        return (f"targeted-done: cannot tell -- no current-run pointer at {pointer} "
+                "(this round has launched nothing)")
+    if since is not None and info.st_mtime < since:
+        stamp = datetime.fromtimestamp(info.st_mtime).isoformat(timespec="seconds")
+        return (f"targeted-done: cannot tell -- the current-run pointer at {pointer} "
+                f"predates this round (written {stamp}); its run is an earlier one")
+    return None
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="claunch gate targeted-done", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -98,13 +196,37 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="the record's status (the watch passes $CFLOW_ITEM_STATUS)")
     ap.add_argument("--done", default="", help="the run's done-file")
     ap.add_argument("--pid", default="", help="the run's process id (empty: unknown)")
+    ap.add_argument("--current", default="",
+                    help="the launch's pointer file: its content is this round's "
+                         "done-file (see the docstring)")
+    ap.add_argument("--since", default="",
+                    help="the round's start (ISO 8601 or epoch seconds); a pointer "
+                         "written earlier belongs to another round. Defaults to "
+                         f"${ROUND_START_DATA}'s since when the probe has it")
     args = ap.parse_args(argv)
     status = (args.status or "").strip()
-    if status in RUN_STATUSES:
-        code = run_state(args.done, _pid(args.pid), status)
+    done = (args.done or "").strip()
+    pid = _pid(args.pid)
+    stale = None
+    if (args.current or "").strip() and not done:
+        pointer = args.current.strip()
+        since = _epoch(args.since) or _round_start_epoch()
+        stale = _pointer_state(pointer, since)
+        done = _pointer_done(pointer)
+        if stale is None and not done:
+            stale = (f"targeted-done: cannot tell -- the current-run pointer at "
+                     f"{pointer} names no done path")
+        if stale is None and pid is None:
+            pid = _sibling_pid(done)
+    if stale is not None:
+        code = CANNOT_TELL
+    elif status in RUN_STATUSES:
+        code = run_state(done, pid, status)
     else:
         code = NOT_YET
-    if code == CANNOT_TELL and not (args.done or "").strip():
+    if stale is not None:
+        print(stale, file=sys.stderr)
+    elif code == CANNOT_TELL and not done:
         # Say why. An empty --done is what a probe gets when the engine did
         # not give it the session's $CLAUNCH_SCRATCH, and three of these in
         # a row made a round's tests-wait undecidable while its run was
