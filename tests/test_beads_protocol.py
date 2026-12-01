@@ -81,6 +81,51 @@ def test_the_worker_creates_its_own_issue_and_claims_it(layer):
 
 
 @pytest.mark.parametrize("layer", ["bundled", "project"])
+def test_the_worker_takes_the_issue_before_it_starts_the_round(layer):
+    """claunch-xhk15 (v2 side: claunch-7m40p): intake transitioned the round
+    issue to in_progress without ever writing the assignee, so an issue that
+    arrived with an empty one stayed unassigned -- the session queue
+    (``beads list --assignee``) and the landing router (``in_review_probe``
+    reads by assignee) could not find the round's request. The rule is the
+    v2 ``issue-claim`` fragment's, unchanged: three take branches (empty,
+    this session's, or the holder ended) write ``--assignee $CLAUNCH_SESSION``
+    and then the round-start transition; a live other holder is joined with
+    a JOINED comment and no transition. v1's other claim sites
+    (issue-auto, issue-adopt, issue-create) already carry it; intake was the
+    one that lost it."""
+    path = (
+        _bundled("improv-worker") if layer == "bundled"
+        else PROJECT_OVERRIDES / "improv-worker.yaml"
+    )
+    step = model.load(path).steps["intake"]
+    intake = " ".join(str(step.instructions).split())
+
+    # the three take branches and the take command
+    assert "비었거나 이미 이 세션 것이거나 그 세션이 종료됐으면" in intake, layer
+    assert "--assignee $CLAUNCH_SESSION" in intake, layer
+    # the join branch leaves the holder's assignee and the transition alone
+    assert "그 assignee를 덮지 않고 join한다" in intake, layer
+    assert "JOINED: $CLAUNCH_SESSION" in intake, layer
+    assert "상태 전이는 보유 세션의 것이므로 하지 않고" in intake, layer
+    # the take precedes the round-start transition, and the prompt says why
+    take_at = intake.index("그 assignee를 덮지 않고 join한다")
+    assert take_at < intake.index(
+        "--status in_progress --external-ref <run id>/<id>", take_at
+    ), f"{layer}: the round-start transition comes before the claim"
+    assert "in_review_probe" in intake, layer
+
+    # the completion contract says the same thing as the instructions
+    # (claunch-xhk15 review): it names the claim verdict and makes the
+    # round-start transition conditional on holding the assignee, so a join
+    # round does not have to break the instructions to satisfy done_when.
+    done = " ".join(str(step.done_when).split())
+    assert "assignee를 잡았는가" in done, layer
+    assert "join했는가" in done, layer
+    assert "이 세션이 assignee일 때만" in done, layer
+    assert "join이면 JOINED 코멘트를 남기고 전이하지 않는다" in done, layer
+
+
+@pytest.mark.parametrize("layer", ["bundled", "project"])
 def test_the_worker_settles_its_issue_before_branch_setup(layer):
     """A round reaches ``branch-setup`` only through an issue verdict.
 
