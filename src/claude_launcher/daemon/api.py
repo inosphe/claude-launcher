@@ -9599,8 +9599,11 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     loop paid for each one (``session_category``, the directory resolve)
     before the read began. They are skipped before any of that. Without a
     registry nothing is known to be settled and every session is kept.
-    ``?session=NAME`` narrows the answer to one session (a screen that wants
-    one ended session's line asks ``?include=all&session=NAME``).
+    ``?session=NAME`` narrows the answer to one session and answers its row
+    whole, an ended one included (claunch-dkqvr.2): a screen that wants one
+    ended session's line -- the rail opening its detail, the pollers
+    filling a pointer in -- asks ``?session=NAME``, or
+    ``?include=all&session=NAME`` when it already says ``include=all``.
 
     The ended rows the default answer keeps are pointers, not rows
     (claunch-dkqvr): each carries ``RAIL_EXITED_FIELDS`` -- its slot, its
@@ -9608,9 +9611,12 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     ``answers``, ``current``, ``inputs``, ``slots``, ``urgent_asks``).
     Those were 91.6% of the answer's bytes with the rows at 226. The key and
     the row count do not change; a screen that opens such a row for its
-    detail asks ``?include=all&session=NAME``, which answers the whole row
-    as before. ``?include=all`` and the narrowed answers are reads asked
-    for, so they are never stubbed.
+    detail asks ``?session=NAME`` (``?include=all&session=NAME`` also works
+    and is what the page sends), which answers the whole row as before.
+    ``?include=all``, ``?session=`` and ``?names=`` are reads asked for --
+    a screen named what it wants -- so they are never stubbed, and an ended
+    session they name is read and answered even when no gate holds it open
+    (``?session=`` sets ``everything`` exactly as ``?names=`` does).
 
     ``?include=all`` answers every row as before, but always one page at a
     time (claunch-1e560): even an explicit request must not have the daemon
@@ -9681,6 +9687,12 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
         paged = everything
     if only is not None:
         sessions = [s for s in sessions if s.sdef.name == only]
+        # A narrowed read is a read a screen asked for, never the poll
+        # (claunch-dkqvr.2): the row comes back whole and an ended session
+        # is answered as ``?names=`` answers it. Set here, after the
+        # ``limit``/``cursor`` guard above: paging still needs
+        # ``include=all``, and ``?session=X&limit=5`` stays 400.
+        everything = True
     if paged:
         try:
             sessions, next_cursor = _rail_page(sessions, request.query.get("limit"),
@@ -9762,12 +9774,13 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
         # An ended session's row is a pointer in the default answer
         # (claunch-dkqvr): the row and its key stay, its body is the four
         # words that name it, and a screen that opens it asks
-        # ``?include=all&session=NAME`` (or the batched ``?names=``) for the
-        # whole row. Only the default answer: ``include=all``, ``session=``
-        # and ``names=`` are reads a person or a screen asked for, not the
-        # poll -- the named branch above marks itself ``everything`` for
-        # exactly that (``tests/test_cflow2_rail.py`` pins both halves: the
-        # poll stubs the row, ``?names=`` answers it whole).
+        # ``?session=NAME`` (or the batched ``?names=``) for the whole row.
+        # Only the default answer: ``include=all``, ``session=`` and
+        # ``names=`` are reads a person or a screen asked for, not the
+        # poll -- both narrowed branches above mark themselves
+        # ``everything`` for exactly that (``tests/test_cflow2_rail.py``
+        # pins both halves: the poll stubs the row, ``?session=`` and
+        # ``?names=`` answer it whole).
         if not everything and row.get("session_status") == "exited":
             rows[name] = _rail_exited_stub(row)
     body = {"rows": _operator_rail_fields(request.app, rows), "now": time.time()}

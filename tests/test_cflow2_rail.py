@@ -11,6 +11,7 @@ recomputed only when the run's state or chart file changed.
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import time
 from types import SimpleNamespace
@@ -1094,8 +1095,9 @@ def test_rail_endpoint_keys_entries_by_registered_session(proj, monkeypatch, mar
 def test_the_poll_answers_an_ended_row_as_a_pointer(proj, monkeypatch):
     """claunch-dkqvr: the poll's answer carries an ended session's row as a
     pointer -- ``RAIL_EXITED_FIELDS`` and nothing else -- while the row and
-    its key stay, a live row is untouched, and ``?include=all&session=``
-    answers the whole row (what a screen opens the detail with). The four
+    its key stay, a live row is untouched, and ``?include=all&session=`` and
+    ``?session=`` alone answer the whole row (what a screen opens the detail
+    with; the narrowing marks itself ``everything``, claunch-dkqvr.2). The four
     words are a fraction of the row's bytes; the row is what the rail was
     spending 91.6% of its answer on."""
     import json
@@ -1136,6 +1138,7 @@ def test_the_poll_answers_an_ended_row_as_a_pointer(proj, monkeypatch):
                 out = {}
                 for key, path in (("poll", "/api/cflow2/rail"),
                                   ("detail", "/api/cflow2/rail?include=all&session=asking"),
+                                  ("only", "/api/cflow2/rail?session=asking"),
                                   ("named", "/api/cflow2/rail?names=asking")):
                     resp = await client.get(path, headers=auth)
                     out[key] = (resp.status, await resp.json())
@@ -1173,6 +1176,12 @@ def test_the_poll_answers_an_ended_row_as_a_pointer(proj, monkeypatch):
         # (claunch-dkqvr).
         assert named["rows"]["asking"] == whole
         assert "owed" in named["rows"]["asking"]
+        # `?session=` alone is that same narrowed read (claunch-dkqvr.2):
+        # the handler sets `everything` in the `only` branch too, so the row
+        # comes back whole instead of as the poll's pointer -- the docstring
+        # has always said a narrowed read is never stubbed.
+        assert got["only"][0] == 200
+        assert got["only"][1]["rows"]["asking"] == whole
 
         # A live row is never a pointer.
         assert poll["rows"]["live"]["answers"]
@@ -1185,12 +1194,62 @@ def test_the_poll_answers_an_ended_row_as_a_pointer(proj, monkeypatch):
         executors.register(None)
 
 
+def test_a_session_read_answers_whole_but_does_not_unlock_paging(proj, monkeypatch):
+    """claunch-dkqvr.2: ``?session=NAME`` sets ``everything`` in the ``only``
+    branch, and that line sits *after* the ``limit``/``cursor`` guard. So the
+    narrowing answers the row whole while paging still needs ``include=all``:
+    ``?session=NAME&limit=5`` and ``?session=NAME&cursor=x`` stay 400. Pin
+    the order -- moving the line above the guard would open paging through a
+    one-session read and no other test would notice."""
+    from aiohttp.test_utils import TestClient, TestServer
+
+    executors.register(None)
+    cwd = str(proj)
+    try:
+        runtime.start(layers.load("askme", cwd), cwd=cwd, scope="asking", caps={})
+        sessions = [SimpleNamespace(sdef=SimpleNamespace(name="asking", cwd=cwd),
+                                    status=lambda: "idle", exited=True)]
+        auth = {"Authorization": "Bearer sekrit"}
+
+        async def run():
+            mgr = SessionManager(idle_threshold=0.5, scrollback=50, restore_default=True)
+            monkeypatch.setattr(mgr, "list", lambda *a, **k: sessions)
+            app = api_mod.build_app(mgr, "sekrit", started_at=time.monotonic())
+            gate_registry.backfill(app["gates"], sessions)
+            cflow2_web._RAIL.clear()
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            try:
+                out = {}
+                for key, path in (
+                        ("plain", "/api/cflow2/rail?session=asking"),
+                        ("limit", "/api/cflow2/rail?session=asking&limit=5"),
+                        ("cursor", "/api/cflow2/rail?session=asking&cursor=eA")):
+                    resp = await client.get(path, headers=auth)
+                    out[key] = (resp.status, await resp.json())
+                return out
+            finally:
+                await client.close()
+
+        got = asyncio.run(run())
+        assert got["plain"][0] == 200
+        assert [a["kind"] for a in got["plain"][1]["rows"]["asking"]["answers"]] == ["ask"]
+        assert got["limit"][0] == 400
+        assert got["cursor"][0] == 400
+        assert "limit and cursor page the include=all answer only" in \
+            json.dumps(got["limit"][1])
+    finally:
+        executors.register(None)
+
+
 def test_the_default_rail_leaves_out_ended_sessions_with_nothing_open(proj, monkeypatch):
     """claunch-1e560: the poll's answer leaves out a session that has exited
     and holds no open gate in the registry -- killed after its choice was
     answered, or archived -- without reading its run or its category. An
     exited session whose run still waits on an ask stays. ``?include=all``
-    answers every row as before, and ``?session=`` narrows to one."""
+    answers every row as before, and ``?session=`` narrows to one and
+    answers it whole, left-out and archived sessions included
+    (claunch-dkqvr.2)."""
     from aiohttp.test_utils import TestClient, TestServer
 
     executors.register(None)
@@ -1239,6 +1298,8 @@ def test_the_default_rail_leaves_out_ended_sessions_with_nothing_open(proj, monk
                 out = []
                 for path in ("/api/cflow2/rail", "/api/cflow2/rail?include=all",
                              "/api/cflow2/rail?include=all&session=done",
+                             "/api/cflow2/rail?session=done",
+                             "/api/cflow2/rail?session=filed",
                              "/api/cflow2/rail?include=everything"):
                     seen = (list(read), list(categorised))
                     resp = await client.get(path, headers=auth)
@@ -1248,9 +1309,10 @@ def test_the_default_rail_leaves_out_ended_sessions_with_nothing_open(proj, monk
             finally:
                 await client.close()
 
-        (s1, default, read1, cat1), (s2, every, _, _), (s3, one, _, _), (s4, _, _, _) = (
+        ((s1, default, read1, cat1), (s2, every, _, _), (s3, one, _, _),
+         (s3b, only_done, _, _), (s3c, only_filed, _, _), (s4, _, _, _)) = (
             asyncio.run(run()))
-        assert s1 == s2 == s3 == 200 and s4 == 400
+        assert s1 == s2 == s3 == s3b == s3c == 200 and s4 == 400
         # The poll: the live run and the ended session that still waits on
         # its ask; the settled and the archived one are neither read nor
         # categorised.
@@ -1270,6 +1332,14 @@ def test_the_default_rail_leaves_out_ended_sessions_with_nothing_open(proj, monk
         assert every["rows"]["filed"]["workflow"] == "pick"
         assert every["rows"]["filed"]["session_category"] == "archived"
         assert set(one["rows"]) == {"done"}
+        # `?session=` alone answers a settled or archived session too, not
+        # only one a gate holds open (claunch-dkqvr.2): the narrowing sets
+        # `everything`, so the poll's left-out filter does not apply to a
+        # read a screen named. Same row `?include=all` gives.
+        assert set(only_done["rows"]) == {"done"}
+        assert only_done["rows"]["done"]["answers"] == []
+        assert set(only_filed["rows"]) == {"filed"}
+        assert only_filed["rows"]["filed"]["session_category"] == "archived"
     finally:
         executors.register(None)
 
