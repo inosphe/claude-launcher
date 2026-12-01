@@ -1425,15 +1425,16 @@ class Tree:
         whichever board was read last, so it cannot starve the others.
 
         A cwd the reader answers ``None`` for files on no board
-        (claunch-c2k7k.1.1): it is not due again until ``TITLES_TTL``, or
-        until it leaves ``wanted`` and comes back, so it neither takes the
-        pass's one rotation slot from a board that can answer nor re-resolves
-        on every retry window. Cost of that window: one ``_board_root``
-        resolution per boardless cwd per ``TITLES_TTL`` (0.26 ms median, 10.8
-        ms p95 on this machine) -- a workspace/git lookup, not a board
-        listing, because the callback stops before the listing for such a
-        cwd. Before this, the same cwd cost a resolution every
-        ``TITLES_RETRY`` (30 s) and, when due, a rotation slot. A board that
+        (claunch-c2k7k.1.1): between the retry windows it is not due and is
+        not re-resolved. When its ``TITLES_TTL`` comes round it is due like
+        any other cwd and may take that pass's one rotation slot; the read
+        then costs one ``_board_root`` resolution (0.26 ms median, 10.8 ms
+        p95 on this machine) -- a workspace/git lookup, not a board listing,
+        because the callback stops before the listing for such a cwd. So a
+        boardless cwd costs at most one resolution per ``TITLES_TTL`` and can
+        use a pass's slot that often, where before it cost one every
+        ``TITLES_RETRY`` (30 s) and could take a slot that often. A cwd that
+        leaves ``wanted`` and comes back is looked at at once. A board that
         appears for the cwd is picked up within ``TITLES_TTL``. Labels only;
         nothing the views decide reads this."""
         if self._issues is None:
