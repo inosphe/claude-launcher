@@ -1373,7 +1373,11 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         draws, measured without reading a run or assembling a row:
 
         * the thread store's ``stamp`` -- threads, messages, status, reads,
-          favorites;
+          favorites -- and :meth:`ThreadStore.list_stamp` for this session:
+          the fields the rows draw that leave ``updated_at`` alone on purpose
+          (``muted``, the topic fields, ``agent_read``, a guest's
+          ``read_seq``), so a mute, a retopic or a read that only moves those
+          is still a change the poll reports;
         * the open gate asks' ids and :func:`thread_gates.signature_of` their
           gates -- a gate settles in the run without a thread write, so the
           stamp alone would miss it;
@@ -1387,6 +1391,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         back to the answer hash, as before."""
         try:
             stored = threads.stamp()
+            shown = threads.list_stamp(session, closed=closed)
             rows = threads.open_gate_asks(session=session)
             remote = threads.remote_guest_threads(session, closed=closed)
         except Exception:  # noqa: BLE001 - a part that cannot be measured promises nothing
@@ -1394,7 +1399,7 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         mark, reused = thread_gates.signature_of([r["gate"] for r in rows])
         if mark is None:
             return None, False
-        parts = [session, "1" if closed else "0", stored,
+        parts = [session, "1" if closed else "0", stored, shown,
                  ",".join(str(r["id"]) for r in rows), mark,
                  json.dumps(qa_rows(session), sort_keys=True, ensure_ascii=False, default=str),
                  json.dumps(remote, sort_keys=True, ensure_ascii=False, default=str),

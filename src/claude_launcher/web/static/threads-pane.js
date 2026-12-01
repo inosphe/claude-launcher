@@ -1346,7 +1346,9 @@ function ThreadsPaneModule(deps) {
      its topic summary. The daemon types the request into the owner and
      writes no message, so the conversation gains no line and no read
      position moves; the summary itself arrives on the normal list poll --
-     `rev` is a hash of what the answer draws (the store stamp, the gate
+     `rev` is a hash of what the answer draws (the store stamp, `list_stamp`
+     for the fields that leave `updated_at` alone -- muted, the topic
+     fields, `agent_read`, guest read positions, nudge state -- the gate
      signatures, the QA links, the remote guest rows and `hold`), so a topic
      change -- a write to the thread -- moves it like any other change, and
      the head is drawn again with the new summary.

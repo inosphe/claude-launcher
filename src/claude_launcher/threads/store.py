@@ -2078,6 +2078,63 @@ class ThreadStore:
         # timestamp's "+" would read back as a space).
         return hashlib.blake2b("|".join(str(v) for v in r).encode(), digest_size=8).hexdigest()
 
+    def list_stamp(self, session: str, *, closed: bool = True) -> str:
+        """A short value that moves whenever one session's list answer draws
+        something different (claunch-6vnkx, review): the poll cursor of
+        :meth:`list`.
+
+        :meth:`stamp` covers the page as a whole, but three writes the list
+        rows draw leave ``updated_at`` alone on purpose -- ``muted``
+        (:meth:`set_muted`), the topic fields (:meth:`set_topic`) and
+        ``agent_read`` (an agent's read position, :meth:`read`) -- and a
+        guest's ``read_seq`` moves with no write to the thread at all. A
+        cursor built from :meth:`stamp` alone would answer "unchanged" over a
+        row whose muted mark, topic or unread count the pane draws, so the
+        poll adds this aggregate: the same fields the rows carry, counted per
+        session, plus the guests of its threads and its own guest rows (the
+        ``guest_threads`` the answer merges in) and the nudge state of its
+        open asks, which the nudge clock writes without touching the thread.
+        Cheap -- a few aggregates over indexed columns, no message bodies and
+        no run reads."""
+        sql = ("SELECT COUNT(*), COALESCE(MAX(updated_at), ''), COALESCE(SUM(last_seq), 0),"
+               " COALESCE(SUM(status = 'open'), 0), COALESCE(SUM(LENGTH(title)), 0),"
+               " COALESCE(SUM(user_read), 0), COALESCE(SUM(muted), 0),"
+               " COALESCE(SUM(LENGTH(COALESCE(topic_summary, ''))), 0),"
+               " COALESCE(SUM(LENGTH(COALESCE(topic_by, ''))), 0),"
+               " COALESCE(MAX(COALESCE(topic_at, '')), ''), COALESCE(SUM(agent_read), 0),"
+               " COALESCE(SUM(closed_seq), 0)"
+               " FROM threads WHERE session = ?")
+        own = "SELECT id FROM threads WHERE session = ?"
+        if not closed:
+            sql += " AND status = 'open'"
+            own += " AND status = 'open'"
+        with self._connect() as db:
+            row = db.execute(sql, (str(session),)).fetchone()
+            # A guest's read position, brief and preset are drawn on the
+            # owner's rows; the same fields on the threads this session is a
+            # guest of are drawn in ``guest_threads``.
+            mine = db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(read_seq), 0), COALESCE(SUM(LENGTH(brief)), 0),"
+                " COALESCE(SUM(LENGTH(preset)), 0), COALESCE(MAX(brief_at), '')"
+                f" FROM guests WHERE thread IN ({own})", (str(session),)).fetchone()
+            theirs = db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(read_seq), 0) FROM guests WHERE session = ?",
+                (str(session),)).fetchone()
+            # The ask tab's rows draw an ask's nudge state
+            # (``count``/``stopped_at``), and the nudge clock writes it onto
+            # the message without touching ``updated_at`` -- a tick would
+            # otherwise be a change no cursor saw (claunch-6vnkx review).
+            nudged = db.execute(
+                "SELECT COALESCE(group_concat(v, ','), '') FROM (SELECT m.mid || '|'"
+                " || COALESCE(json_extract(m.data, '$.nudge.count'), 0) || '|'"
+                " || COALESCE(json_extract(m.data, '$.nudge.stopped_at'), '') AS v"
+                " FROM messages m WHERE m.session = ? AND m.kind = 'ask' AND m.author = 'agent'"
+                " AND json_extract(m.data, '$.answer') IS NULL"
+                " AND json_extract(m.data, '$.withdrawal') IS NULL ORDER BY m.at, m.seq)",
+                (str(session),)).fetchone()
+        return hashlib.blake2b("|".join(str(v) for v in (*row, *mine, *theirs, *nudged)).encode(),
+                               digest_size=8).hexdigest()
+
     def history(self, *, page=1, per_page=HISTORY_PAGE, session=None, status=None, since=None,
                 messages=None) -> dict:
         """Every session's threads with their conversations, most recently

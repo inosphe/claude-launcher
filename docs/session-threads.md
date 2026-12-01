@@ -69,8 +69,10 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   세션 디렉터리를 지우면(`clear-sessions --logs`, 또는 archive) 그 디렉터리와 함께 큐도 사라진다.
 - 목록 폴링의 변경 커서(claunch-8aw16.9, claunch-6vnkx): `GET /api/threads?session=<세션>`은
   `rev`를 싣고 `ETag` 헤더도 보낸다. `rev`는 응답을 만들지 않고 잴 수 있는 값들의 해시다
-  (`threads_api.list_cursor`): 스레드 저장소 `stamp()`, 열린 게이트 ask id와 `thread_gates.signature_of`,
-  그리고 응답이 그리는 QA 링크 행·원격 게스트 행·`hold`. 커서가 클라이언트의 `since`와 같고 런 상태 캐시가
+  (`threads_api.list_cursor`): 스레드 저장소 `stamp()`와 `list_stamp()`(행이 그리는 값 가운데
+  `updated_at`을 일부러 건드리지 않는 것들 — `muted`, `topic_summary`/`topic_by`/`topic_at`, `agent_read`,
+  로컬 `guests.read_seq`, 열린 ask의 nudge 상태 — 을 세션 단위로 센 집계), 열린 게이트 ask id와
+  `thread_gates.signature_of`, 그리고 응답이 그리는 QA 링크 행·원격 게스트 행·`hold`. 커서가 클라이언트의 `since`와 같고 런 상태 캐시가
   모든 슬롯을 답할 수 있으면(`reused`) 서버는 `settled_gate_asks`(게이트마다 런 읽기)도 `threads.list`(행 조립)도
   부르지 않고 `{session, rev, unchanged: true}`만 답한다. 캐시가 빗나가거나 한 조각이라도 잴 수 없으면
   전량 답하고, 그 `rev`가 같으므로 다음 폴이 단락한다. 패널은 그 답을 받으면 화면과 캐시를 그대로 두고, 값이 바뀌면
