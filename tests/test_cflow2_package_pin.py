@@ -18,6 +18,7 @@ from collections import OrderedDict
 
 import pytest
 
+from claude_launcher import prompt_packs
 from claude_launcher.cflow2 import layers, runtime
 from claude_launcher.daemon import __main__ as daemon_main
 from claude_launcher.daemon import api as api_mod, cflow2_web, paths
@@ -83,6 +84,43 @@ def test_a_changed_include_is_drift_of_the_including_workflow(package):
     (live / "lib.yaml").write_text(LIB + "# moved\n", encoding="utf-8")
     assert layers.drift_of("flow", cwd) == ["lib.yaml"]
     assert layers.drift_of("other", cwd) == []
+
+
+PACK = "---\ntitle: demo\n---\n## Demo\n\n### Receipt {#receipt}\n\nQuote the receipt path.\n"
+
+
+def test_a_pinned_definition_keeps_the_pack_section_it_was_pinned_with(package, tmp_path,
+                                                                       monkeypatch):
+    """claunch-5flfc: a ${pack:} section is part of the pinned definition. The
+    checkout rewording the section, or dropping its id, changes nothing the
+    daemon serves until the next pin; the drift says the pack moved."""
+    live, cwd, pinned = package
+    shipped = tmp_path / "shipped-packs"
+    shipped.mkdir()
+    pack = shipped / "demo-policy.md"
+    pack.write_text(PACK, encoding="utf-8")
+    monkeypatch.setattr(prompt_packs, "PACKAGE_DIR", shipped)
+    (live / "flow.yaml").write_text(
+        FLOW.replace("prompt: work", "prompt: '${pack:demo-policy#receipt}'"), encoding="utf-8")
+    layers.pin_package(pinned)
+    pinned_text = layers.load("flow", cwd).node("w").get("prompt")
+    assert pinned_text.endswith("Quote the receipt path.")
+
+    pack.write_text(PACK.replace("receipt path", "receipt PATH"), encoding="utf-8")
+    layers._COMPILED.clear()  # a compile that reads the packs again
+    assert layers.load("flow", cwd).node("w").get("prompt") == pinned_text
+    assert layers.drift_of("flow", cwd) == ["prompt_packs/demo-policy.md"]
+    assert layers.drift_of("other", cwd) == []
+
+    pack.write_text(PACK.replace(" {#receipt}", ""), encoding="utf-8")
+    layers._COMPILED.clear()
+    assert layers.load("flow", cwd).node("w").get("prompt") == pinned_text
+
+    # the next daemon start pins what is on disk then
+    pack.write_text(PACK.replace("receipt path", "receipt PATH"), encoding="utf-8")
+    layers.pin_package(pinned)
+    assert layers.load("flow", cwd).node("w").get("prompt").endswith("Quote the receipt PATH.")
+    assert layers.drift_of("flow", cwd) == []
 
 
 def test_added_and_removed_files(package):

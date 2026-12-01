@@ -201,18 +201,20 @@ def test_a_workflow_without_references_reads_no_pack():
     assert "packs" not in chart.meta
 
 
-def test_shipped_v2_definitions_hold_no_reference_and_compile_without_packs(home, tmp_path):
-    """No shipped definition uses ${pack:} yet: they compile as before."""
-    def refuse(pack_id):
-        raise AssertionError(f"read pack {pack_id}")
+def test_shipped_v2_definitions_compile_against_the_shipped_packs(home, tmp_path):
+    """Every ${pack:} reference in a shipped definition names a section a
+    shipped pack declares, and the inlined copy is that pack's."""
     from claude_launcher.cflow2 import frontend
 
     base = layers.live_package_dir()
     for path in sorted(base.glob("*.yaml")):
-        assert "${pack:" not in path.read_text(encoding="utf-8"), path.name
         chart = frontend.compile_file(path, resolve_include=lambda n: layers.find(n, str(tmp_path)),
-                                      resolve_pack=refuse)
-        assert "packs" not in chart.meta, path.name
+                                      resolve_pack=layers.pack_resolver(str(tmp_path)))
+        for ref, where in (chart.meta.get("packs") or {}).items():
+            pack_id, _, sid = ref.partition("#")
+            section = prompt_packs.sections(prompt_packs.shipped(pack_id))[sid]
+            assert where == {"source": prompt_packs.PACKAGE,
+                             "text_id": prompt_packs.text_id(section.text)}, (path.name, ref)
 
 
 # -- layers: precedence and the compile cache --------------------------------

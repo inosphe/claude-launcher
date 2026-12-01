@@ -3798,7 +3798,9 @@ nodes:
       돌릴 모듈: ${result.review.value.modules}
       저장소의 표적 명령: `${params.verify}` — 비어 있으면 저장소의 표적 선택
       도구를 쓴다(이 저장소는 `uv run --no-sync python tools/changed_tests.py`).
-      계층·느린 꼬리·실행 모드·표본·브라우저 하네스 규칙은 프롬프트 팩 `test-policy`,
+      이 스텝에 복사된 프롬프트 팩 `test-policy`의 절(red 실행의 base 비교, 브라우저
+      하네스, 시간 예산)은 그 절의 전문이다. 팩의 나머지 규칙(계층·느린 꼬리·실행
+      모드·표본)은 팩 `test-policy`,
       수치 보고 규약의 근거와 basetemp 복원 절차는 팩 `test-measurement`에 있다
       (아래 「무엇을 검증했는가」의 원문 전체다 — 수치를 보고하는 회차는 그 팩을 읽는다).
       오프닝에 없으면 `prompt_pack`으로 읽는다. 저장소 고유 수치는 그 저장소의
@@ -3807,11 +3809,10 @@ nodes:
       ── 기존 실패와 새 실패 (claunch-wuaup) ──
       tests 루프는 **새 실패 수**로 끝난다. 기존 실패는 기준 커밋(branch-setup의
       base_hash, 이 브랜치의 merge-base)에서도 실패하는 테스트다.
-      · 이 저장소의 표적 도구는 빨강이면 merge-base에서 실패한 id만 다시 돌려
-        가른다(claunch-3j2lj.2): 영수증의 `preexisting`·`new_failures`·`base_commit`·
-        `base_seconds`·`base_cached`·`base_scope`. 새 실패가 0이면 종료 코드 0이다(영수증
-        `exit_code`는 1 그대로).
-        끄려면 `--no-compare-base`.
+      · 이 저장소의 표적 도구는 빨강이면 이 블록 끝에 복사된 팩 절의 규칙에 따라
+        base에서 가른다.
+        영수증에는 `base_seconds`·`base_cached`도 있다. 새 실패가 0이면 영수증
+        `exit_code`는 1 그대로다. 끄려면 `--no-compare-base`.
       · 그 비교가 없는 저장소에서는 실패한 node id만 `git worktree add --detach
         <임시 경로> <base_hash>`(임시 경로는 `$CLAUNCH_SCRATCH` 아래)에서 같은 명령으로
         돌려 가르고, 돌린 것을 보고에 적는다.
@@ -3825,6 +3826,7 @@ nodes:
         (`claunch beads search "<모듈 이름>" --json`) found 이슈를 만들고
         (`--labels found`, 본문에 node id·base_commit·영수증 경로), 있으면 그 이슈에 같은
         코멘트를 남긴다.
+      ${pack:test-policy#red-base-compare}
 
       ── 뒤처진 브랜치는 착지 트리에서 잰다 (claunch-ary2g.2) ──
       review가 잰 값(`preview: ${result.review.value.preview}`)을 따른다. false면
@@ -3851,29 +3853,23 @@ nodes:
         필요하면 표적 명령으로 잰다.
 
       ── 브라우저 하네스 (claunch-ry8in, claunch-rq1x6) ──
-      표적 실행은 하네스를 돌리지 않는다(착지 뒤 `tools/browser_job.py --post-landing`이
-      판정한다). 영수증의 `browser` 필드는 `run: false`, `reason: "separate job"`,
-      `required`(변경이 하네스에 닿는가)다. `browser.required`를 보고의 env에
-      옮긴다. 손으로 돌린 하네스 결과를 착지 근거로 쓰지 않는다.
-      착지 절차는 하네스를 기다리지 않는다(사용자 결정 th-19b1e5).
+      영수증의 `browser.required`(변경이 하네스에 닿는가)를 보고의 env에 옮긴다.
+      하네스의 규칙은 아래 팩 절이다.
+      ${pack:test-policy#browser-post-landing}
 
       ── 시간 예산 (claunch-hnv43) ──
-      표적 실행(sampling·partial)은 시간 예산(기본 300 s) 안에서 돈다. 규칙은 팩
-      `test-policy`의 「시간 예산」 절이다. 출력의 `budget  :` 줄과 영수증의 `budget`
-      필드가 예산 값, 뺀 모듈(`dropped`), 예측 초와 실제 초를 적는다.
+      출력의 `budget  :` 줄과 영수증의 `budget` 필드가 예산 값, 뺀 모듈(`dropped`),
+      예측 초와 실제 초를 적는다. 예산의 규칙은 이 블록 끝에 복사된 팩 절이다.
       · 예산이 뺀 모듈은 실행되지 않았다. 보고의 modules에는 실제로 돈 모듈을 적고,
         env에 `budget: <N> module(s) left out` 줄과 뺀 모듈 목록을 옮긴다.
-      · 실패 없이 예산이 끝난 실행은 exit 2이고 출력에 `budget: cannot tell` 줄이
-        있다. green이 아니며 착지를 막지 않는다. 보고의 `failed`와 `new_failed`를 0으로
-        적고, env에 그 줄과 영수증 경로를 옮긴다. 같은 트리를 예산을 늘려 다시 재지
-        않는다. 그 실행의 판정은 착지 후 스윕이 맡는다.
-      · 중단 전에 실패를 본 실행은 red다(exit 1, `budget.verdict: "red_at_cutoff"`).
-        base 비교를 하지 못했으면 영수증에 `budget.base`가 그 사유를 적고, 실패는
-        모두 새 실패로 센다.
-      · 그 밖의 exit 2(창 거절, 환경 오류)는 이 절의 대상이 아니다. `budget: cannot
+      · 출력에 `budget: cannot tell` 줄이 있는 실행: 보고의 `failed`와 `new_failed`를
+        0으로 적고, env에 그 줄과 영수증 경로를 옮긴다. 같은 트리를 예산을 늘려 다시
+        재지 않는다.
+      · `red_at_cutoff` 실행이 base 비교를 하지 못했으면 영수증의 `budget.base`가 그
+        사유를 적는다.
+      · 그 밖의 exit 2(창 거절, 환경 오류)는 이 블록의 대상이 아니다. `budget: cannot
         tell` 줄로만 가른다.
-      · 예산을 끄거나 바꾸는 것은 `--budget <초>`(`0`이면 끔)이다. `--full`과 손으로
-        준 `--with-tail`에는 예산이 없다.
+      ${pack:test-policy#budget}
 
       ── 무엇을 검증했는가 ──
       · 런 cwd가 검증 대상 트리와 다르면 명령에 `--directory <절대경로>`를 준다.
@@ -5015,7 +5011,7 @@ nodes:
         종료 코드 ${data.merge_gate.code} —
         `${data.merge_gate.verdict}` (대상 ${data.merge_gate.target})
         ${data.merge_gate.output}
-      충돌(3)·착지(5)·브라우저 job(6)은 루프가 이 스텝 앞에서 따로 처리한다.
+      충돌(3)·착지(5)는 루프가 이 스텝 앞에서 따로 처리한다.
       이 스텝에서 `git rebase`하지 않는다 — tip을 바꾸는 정렬은 submit의
       align/rebase가 맡고, 그 뒤 리뷰를 다시 받는다. 할 일은 프리뷰 머지를
       만들고 그 위에서 표적 테스트를 재는 것 하나다. cannot tell(2)이면
