@@ -640,18 +640,35 @@ collections:
       inherit: true
   # 결과를 기다리지 않고 닫은 회차의 표적 실행(defer·keep-continue, claunch-uucld).
   # test-continued가 running으로 올리고, 데몬의 watch가 done 파일·pid로
-  # finished/lost로 옮긴다. 회차 경계의 pending-collect가 finished를 green/red로
-  # 판정하고 lost를 다시 띄운다. green은 land-only 회차가 착지시키고 landed로
-  # 옮긴다. 회차가 바뀌어도 남는다(inherit).
+  # finished/lost로 옮긴다. 회차 경계의 pending-collect가 finished를 green/red/
+  # skipped로 판정하고 lost를 다시 띄운다. green은 land-only 회차가 착지시키고
+  # landed로 옮긴다. 회차가 바뀌어도 남는다(inherit).
+  #
+  # skipped(claunch-fnu6g.9): 사람이 창에서 건너뛴 실행이다 — green도 red도 아니다.
+  # 영수증의 ran=false·human_verdict=skip으로 판정하고 pending-collect가 이 값으로
+  # 옮긴다. settled에 넣는 근거는 셋이다: (1) 종결이다 — 다시 수집할 것이 없다,
+  # (2) watch가 프로브하는 대상은 unsettled뿐이라(collections.unsettled) 60초
+  # targeted-done이 이 항목을 다시 finished로 되돌리지 않는다,
+  # (3) done·pending-wait·land-round 판정(count('pending_tests', ...)의
+  # running·lost·finished·green)에 들지 않아 회차 종료를 막지 않는다. 그래서
+  # 이 값을 더해도 :10808·:10816·:10823의 count() 식은 고치지 않는다 — 그 사실이
+  # 우연이 아니라 결정이다.
+  #
+  # settled는 brief 목록에서 빠지므로(collections.omitted), skip 증거(branch·tip·
+  # 영수증 경로·`TESTS SKIPPED` 마커·draft PR)를 읽는 자리는 전체 목록을 써야 한다.
+  # pending_tests에는 lifecycle.reset_at이 없어 collections.reset이 돌지 않는다 —
+  # 회차 경계에 초기화되는 것은 reset_at을 선언한 컬렉션뿐이다. **reset_at을 더하면
+  # settled 항목이 조용히 사라져 skip 증거가 없어진다** — 더할 일이 있으면 이
+  # 주석을 먼저 읽고 skipped·landed 증거의 보존처를 정한다.
   pending_tests:
     kind: queue
     key: branch
     item: {branch: str, base: str, done: str, issue: "str?", tip: "str?", pid: "int?",
            reason: "str?", receipt: "str?", pr_url: "str?", fix: "str?", covers: "list?"}
     status:
-      values: [running, lost, finished, green, red, landed, dropped]
+      values: [running, lost, finished, green, red, skipped, landed, dropped]
       initial: running
-      settled: [landed, dropped]
+      settled: [landed, dropped, skipped]
     access:
       push: [driver]
       set: [driver, daemon]
@@ -2640,7 +2657,12 @@ nodes:
          없이 진행하고 사유를 보고에 적는다.
       3. 주 이슈(배치면 실린 이슈마다)에 마커를 남긴다:
          `TESTS PENDING @ <tip>: user — <사람의 reason> — done <done 경로>`
-         (reason·done은 위 값). 이 마커가 결과 대기의 정본 기록이다. 같은
+         (reason·done은 위 값). **reason이 `skip — `로 시작하면 그 줄에
+         `TESTS SKIPPED @ <tip>: user — <사유> — done <done 경로>`를 함께
+         남기고**, draft PR 본문 첫 줄도 `TESTS SKIPPED — 착지 요청 전`으로 쓴다
+         (claunch-fnu6g.9) — 건너뛴 실행은 돌고 있지 않으므로 `PENDING`만
+         남기면 사람이 「아직 도는 측정」으로 읽는다. `PENDING` 마커는 지우지
+         않는다: 회차 경계가 그 항목을 모아 `skipped`로 옮기는 자리다. 이 마커가 결과 대기의 정본 기록이다. 같은
          tip에 `TESTS @ <tip>: ... green` 기록이 붙기 전에는 착지 결정의
          둘째 확인이 거짓이고, wrapup·settle-check는 이 이슈를 닫거나 정산된
          것으로 읽지 않는다. 이슈 상태는 in_progress로 둔다.
@@ -3792,7 +3814,10 @@ nodes:
     prompt: |
       회차 경계다. 이 런의 pending_tests 대기열(`flow_collection` list)에서
       상태가 finished·lost인 항목을 처리한다(claunch-uucld). 판정이 바뀐
-      항목은 모두 `flow_collection set`으로 옮긴다.
+      항목은 모두 `flow_collection set`으로 옮긴다. **목록은 brief를 쓰지
+      않고 전체를 읽는다** — settled(landed·dropped·skipped)는 brief에서
+      빠지므로(collections.omitted), skip 증거를 확인할 때도 전체 목록이
+      기준이다.
 
       ── finished ──
       done 파일의 값이 표적 도구의 종료 코드다. 로그(같은 이름의 `.log`)와 그
@@ -3801,6 +3826,17 @@ nodes:
       같다 — 판정은 **새 실패 수**로 한다. 영수증의 트리가 항목의 tip 트리와
       다르면(측정 뒤 커밋에 편집이 더해졌다) 그 결과로 green을 주지 않는다 —
       lost와 같이 tip을 다시 띄운다.
+      · 사람이 건너뛰었다 (skipped, claunch-fnu6g.9): 영수증의 `ran`이 false이고
+        `human_verdict.verdict`가 `skip`이면 측정이 없다 — 새 실패 수를 읽지
+        않고(값이 없으므로 0으로 접지 않는다) status skipped로 옮긴다. 영수증을
+        읽을 수 없는데 항목의 reason이 `skip — `로 시작하면(헤더바에서 건너뛴
+        사실을 test-continued가 남긴 표시) 같은 판정으로 가고 그 이유를 보고에
+        적는다 — green으로 접지 않는다. receipt에
+        영수증 경로, reason에 판정의 사유와 판정자를 적는다. 원래 이슈에
+        `TESTS SKIPPED @ <tip>: user — <사유> — receipt: <경로>`를 남기고,
+        수정 이슈를 만들지 않는다(고칠 실패가 없다). 이 항목은 green이 아니므로
+        land-only 회차의 착지 대상이 되지 않고, red처럼 착지를 막지도 않는다 —
+        사람이 다시 돌릴지 정한다.
       · 새 실패 0 (green): status green, receipt에 영수증 경로. 원래 이슈에
         `TESTS @ <tip>: <명령> — green <수치> receipt <영수증>`을 남긴다. 이
         기록이 그 tip의 `TESTS PENDING`을 해소한다. 항목에 fix가 있으면(이
@@ -3834,16 +3870,19 @@ nodes:
       하지 않는 것: green 항목의 착지(queue-recheck의 land-round가 연다),
       running 항목 기다리기, 전체 스위트.
     done_when: |
-      수집 시점의 finished·lost 항목이 모두 green·red·running·dropped 가운데
+      수집 시점의 finished·lost 항목이 모두 green·red·skipped·running·dropped 가운데
       하나로 옮겨졌고, green·red마다 원래 이슈에 `TESTS @ <tip>:` 기록이, red마다
-      수정 이슈가 있다.
+      수정 이슈가 있고, skipped마다 `TESTS SKIPPED @ <tip>:` 기록(영수증 경로 포함)이
+      있다. 보고의 `skipped`에 그 항목들(branch·tip·영수증 경로)이 실려 사람이
+      결정할 것이 남아 있음이 보인다.
     returns:
-      ok: {green: list, red: list, rerun: list, dropped: "list?", fixes: "list?"}
+      ok: {green: list, red: list, rerun: list, dropped: "list?", fixes: "list?",
+           skipped: "list?"}
     effects: [fs.write, board.write, mesh.send]
   test-continued:
     title: 표적 테스트 결과 대기 등록 (defer·keep-continue)
     prompt: |
-      사람이 표적 테스트의 결과를 기다리지 않기로 했다. 들어오는 길은 둘이다:
+      사람이 표적 테스트의 결과를 기다리지 않기로 했다. 들어오는 길은 셋이다:
       · **헤더바 defer**(claunch-az237.8.3): targeted-test가 `deferred`로 끝났다
         (`${result['targeted-test'].value.done}`, pid
         `${result['targeted-test'].value.pid}`, 사유
@@ -3853,6 +3892,17 @@ nodes:
       · **keep-continue**(claunch-uucld, preview_land 실행): test-continue-gate의
         keep-continue를 골랐다(flow_status의 `person_picks` 마지막 항목). 그
         reason을 보고에 그대로 옮긴다.
+      · **헤더바 skip**(claunch-fnu6g.9): targeted-test가 `skipped: true`로
+        끝났다 — 사람이 창에서 그 실행을 건너뛰었고, done 파일
+        (`${result['targeted-test'].value.done}`)이 이미 쓰였다(측정이 없다).
+        done·pid는 그 값을 그대로 쓰고, reason은 `skip — <skip_reason>`
+        (`${result['targeted-test'].value.skip_reason}`, 빈 사유는 `(none)`)으로
+        적는다 — 이 `skip — ` 접두사가 뒤 단계(tests-pending-mark·pending-collect)가
+        「사람이 건너뛴 항목」을 알아보는 표시다. 이 길은 아래 1의 「다시 띄운다」에 해당하지
+        않는다 — **건너뛴 실행을 다시 띄우지 않는다.** 대기열에는 올린다:
+        회차 경계 pending-collect가 영수증(`ran=false`·`human_verdict=skip`)을
+        읽어 그 항목을 `skipped`로 옮긴다(green도 red도 아니다 — 초록으로 접지
+        않고 수정 이슈도 만들지 않으며, land-only 회차의 착지 대상도 아니다).
       어느 길이든 이 회차는 테스트 결과를 기다리지 않고 커밋으로 가며, 결과는 뒤의
       회차 경계(pending-collect)에서 걷는다.
 
@@ -3861,7 +3911,8 @@ nodes:
         취소해도 그 프로세스는 셸에 남는다.
       · 그 실행이 targeted-test의 「결과 대기 실행」 형식(done 파일, pid)으로
         시작됐는지 확인한다. done 파일 경로가 없는 형식이면 같은 트리에서 그
-        형식으로 다시 띄운다. 아직 시작하지 않았으면 지금 띄운다.
+        형식으로 다시 띄운다. 아직 시작하지 않았으면 지금 띄운다. **skip 길만
+        예외다** — 건너뛴 실행은 이미 끝났고, 다시 띄우면 사람의 판정을 덮는다.
       · done 파일이 이미 있으면(그 사이 끝났다) 그대로 둔다 — 대기열에 올리면
         데몬의 watch가 곧 finished로 옮기고 회차 경계의 수집이 읽는다.
       · 이 실행은 커밋 전의 작업 트리를 잰다. 뒤의 commit이 그 트리를 그대로
@@ -4398,10 +4449,17 @@ nodes:
       판정된 실행은 `HUMAN VERDICT: <판정> by <누구>` 줄을 찍고 영수증
       `human_verdict`(verdict, by, reason)에 싣는다. 그 값을 보고의 `human_verdict`에
       옮긴다.
-      · skip(exit 0): 통과로 센다. 보고의 `failed`와 `new_failed`를 0으로 적는다. 이슈에
-        `TESTS SKIPPED @ <HEAD 해시>: user — <판정의 reason> — files: <바뀐 파일
-        목록>` 마커를 남기고, 끝난 수치는 `partial: <수치>`로 영수증 경로와 함께
-        붙인다. 뒤 단계는 이 `user — ` 마커를 재판정하지 않는다.
+      · skip(exit 0): **통과로 세지 않는다**(claunch-fnu6g.9). 영수증의 `ran`이
+        false이고 `human_verdict.verdict`가 `skip`이면 그 실행에는 측정이 없다 —
+        보고에 `skipped: true`, `skip_reason`(판정의 reason), `skipped_by`,
+        `receipt`(영수증 경로), `done`(이미 끝난 done 파일 경로), `pid`를 싣고
+        **`passed`·`failed`·`new_failed`를 0으로 적지 않는다**(빈 칸으로 둔다 —
+        측정한 값이 없다). `tree`·`env`도 비운다. 이슈에 `TESTS SKIPPED @ <HEAD
+        해시>: user — <판정의 reason> — receipt: <영수증 경로>` 마커를 남긴다.
+        tests 루프는 이 보고로 끝나고(재측정하지 않는다) 합류 뒤의 갈래가
+        test-continued로 항목을 결과 대기 대기열에 올린다 — 회차 경계
+        pending-collect가 영수증을 읽어 `skipped`로 옮긴다. 뒤 단계는 이
+        `user — ` 마커를 재판정하지 않는다.
       · reject(exit 1): 실패로 센다. `failed`를 1 이상으로 적고, 다시 돌리기 전에
         판정의 reason을 고친다.
 
@@ -4444,13 +4502,17 @@ nodes:
     returns:
       ok:
         modules: list
-        passed: int
-        failed: int
+        # skip 실행에는 측정한 값이 없다 — 0으로 채우지 않고 비운다(claunch-fnu6g.9).
+        # 그래서 수치 셋과 tree·env는 optional이다. 비어 있는 것을 실패로 읽는
+        # 자리는 없다: tests 루프의 until이 `skipped`를 먼저 보고, 위임 재작업
+        # 갈래의 `failed > 0` 비교는 session_routing이 켜진 회차에서만 닿는다.
+        passed: "int?"
+        failed: "int?"
         new_failed: "int?"
         preexisting: "list?"
         new: "int?"
-        tree: str
-        env: str
+        tree: "str?"
+        env: "str?"
         receipt: str
         tried: list
         window: "dict?"
@@ -4458,6 +4520,14 @@ nodes:
         seconds: "float?"
         # 영수증의 human_verdict(사람의 헤더바 판정), 없으면 비운다.
         human_verdict: "dict?"
+        # 사람이 헤더바에서 skip했다(claunch-fnu6g.9): 통과도 실패도 아닌 보고.
+        # tests 루프의 until이 이 값으로 끝나고, 합류 뒤 갈래가 test-continued로
+        # 항목을 pending_tests에 올린다(pending-collect가 skipped로 옮긴다).
+        skipped: "bool?"
+        skip_reason: "str?"
+        skipped_by: "str?"
+        done: "str?"
+        pid: "int?"
       # 사람이 헤더바에서 defer했다(claunch-az237.8.3): 러너의 done 파일과 pid.
       # tests-gate의 catch가 test-continued로 보낸다.
       deferred:
@@ -5511,10 +5581,11 @@ nodes:
       프리뷰 머지 해시와 「표적 측정 생략(TESTS SKIPPED 마커)」을 적는다 —
       측정하지 않은 트리에 수치를 붙이지 않는다. 배치에 표적 테스트를 돌린
       일감이 하나라도 있으면 그 일감의 수치를 다시 잰다. 사람이 재측정을
-      헤더바에서 skip했으면(영수증 `human_verdict`가 skip) 그 실행은 통과로 세고,
-      이슈마다 `TESTS SKIPPED @ <현재 HEAD>: user — <판정의 reason> — files:
-      <목록>`을 남긴 뒤 그 마커를 위와 같은 방식으로 사용한다. reject면 그
-      재측정은 실패다.
+      헤더바에서 skip했으면(영수증 `human_verdict`가 skip) 그 실행은 **초록으로
+      세지 않는다**(claunch-fnu6g.9) — 수치 칸을 비우고, 이슈마다 `TESTS SKIPPED
+      @ <현재 HEAD>: user — <판정의 reason> — receipt: <영수증 경로>`를 남긴 뒤
+      그 마커로만 진행한다(마커가 없으면 초록 없이는 진행하지 않는다). reject면
+      그 재측정은 실패다.
 
       실행은 가능하면 백그라운드로 시작하고 완료 결과와 영수증, 테스트 모드,
       측정 트리와 두 부모 해시를 기록한다. 실행 중에는 같은 측정을 중복
@@ -8172,7 +8243,10 @@ procedures:
                                 loop:
                                   # 새 실패 수로 끝난다(claunch-wuaup). new_failed가 없는 보고는
                                   # null이라 첫 비교가 거짓이 되고, 이전 조건(failed == 0)으로 판정된다.
-                                  until: "$result['targeted-test'].value.new_failed == 0 or $result['targeted-test'].value.failed == 0"
+                                  # 사람이 창에서 skip한 보고도 여기서 끝난다(claunch-fnu6g.9):
+                                  # 측정이 없으므로 수치로 판정할 것이 없고, 재측정은 하지 않는다.
+                                  # skip 항목은 합류 뒤 갈래가 pending 경로로 보낸다.
+                                  until: "$result['targeted-test'].value.skipped == true or $result['targeted-test'].value.new_failed == 0 or $result['targeted-test'].value.failed == 0"
                                   max: 5
                                   do:
                                     # 시험과 리뷰가 합류형으로 돈다(claunch-fnu6g.8, test ∥ review).
@@ -8286,6 +8360,16 @@ procedures:
                                       # 않는다. 넘기는 확장은 claunch-az237.8의 후속 이슈다.
                                       when: "$result['branch-setup'].value.mode != 'main' and $result['review'].value.preview == true"
                                       then: {raise: user-continued}
+                        # 사람이 창에서 skip한 표적 실행(claunch-fnu6g.9): 측정이 없으므로
+                        # 루프는 끝났고(위 loop.until의 skipped 항), 여기서 그 사실을 회차
+                        # 경계로 넘긴다 — test-continued가 항목을 pending_tests에 올리고
+                        # pending-collect가 영수증(ran=false·human_verdict=skip)을 읽어
+                        # skipped로 옮긴다. green도 red도 아니다: 재측정하지 않고, 초록으로
+                        # 접지 않고, land-only 회차의 착지 대상도 되지 않는다.
+                        - cond:
+                            - if: "$result['targeted-test'].value.skipped == true"
+                              then: {seq: [test-continued], bind: pending}
+                            - else: []
                       catch:
                         # 사람이 결과를 기다리지 않기로 했다(claunch-uucld): 실행을 pending_tests에
                         # 올리고 커밋으로 간다. 묶인 pending.open이 land의 tests-pending-route를 연다.
