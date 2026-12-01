@@ -7237,8 +7237,15 @@ class MeshManager:
         mesh.lineage_rev += 1
 
     async def link_lineage(self, child: str, parent: str) -> List[dict]:
-        """Open the parent edge a re-parented session now needs, in every mesh
-        both sessions are members of on this daemon.
+        """Record the parent a re-parented session now has, and open the edge
+        it needs, in every mesh the child is in on this daemon.
+
+        Every such mesh gets a lineage note (:meth:`_note_lineage`): the child
+        is read as a root while no reachable parent stands above it, so the
+        move changes who may reach it even in a mesh the new parent is not a
+        member of, and even when the edge below is already open. Opening the
+        edge is the narrower half -- it happens only where the new parent IS a
+        member of that mesh and the pair is not connected yet.
 
         A spawn opens this edge at the join (:meth:`_wire_member`), and for
         the same reason: a child that cannot reach its parent cannot report.
@@ -7249,7 +7256,9 @@ class MeshManager:
         cutting that one is the mover's call (``disconnect``).
 
         Returns the edges opened, ``{mesh, a, b}`` each; an edge already open
-        is not reported, so a repeated move says nothing new.
+        is not reported, so a repeated move says nothing new. The lineage
+        notes are not in the return value -- they are written, not reported,
+        and a call that opened nothing still carries them.
         """
         opened: List[dict] = []
         for entry in self.meshes_for_session(child):
