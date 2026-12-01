@@ -101,6 +101,54 @@ def test_a_corrupt_last_line_falls_back_to_the_prior_position(tmp_path, home):
     assert _reload(tmp_path).cursors["w1"] == 1
 
 
+def test_a_torn_tail_does_not_hide_the_lines_after_it(tmp_path, home):
+    """A crash mid-append must not swallow every write after it.
+
+    The reviewer's path (claunch-ddewf.1 CHANGES REQUESTED): the torn line has
+    no newline, so an append that follows it joins the torn text, and a replay
+    that stopped at the tear would read the position from before it until
+    compaction happened to rewrite the snapshot. The reload after a restart
+    must read the value written after the tear."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 1
+    mm._persist_cursors(mesh, changed={"members": ["w1"]})
+
+    path = d / CURSOR_JOURNAL
+    first = path.read_text(encoding="utf-8").rstrip("\n")
+    path.write_text(first + '\n{"m": {"w1":', encoding="utf-8")
+
+    # The daemon that died is replaced: this one replays, skips the torn line
+    # and repairs the file before anything else appends.
+    mm2 = MeshManager(_manager(), root=tmp_path / "mesh")
+    mm2.load_all()
+    mesh2 = mm2.get("team")
+    assert mesh2.cursors["w1"] == 1
+    mesh2.cursors["w1"] = 2
+    mm2._persist_cursors(mesh2, changed={"members": ["w1"]})
+
+    assert len(_journal_lines(d)) == 2   # the append starts a whole line
+    assert _reload(tmp_path).cursors["w1"] == 2
+
+
+def test_an_append_after_a_torn_tail_starts_a_new_line(tmp_path, home):
+    """The same contract inside one process: whatever left the file ending
+    mid-line, the next append does not join it."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 1
+    mm._persist_cursors(mesh, changed={"members": ["w1"]})
+
+    path = d / CURSOR_JOURNAL
+    first = path.read_text(encoding="utf-8").rstrip("\n")
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write('{"m": {"w1":')
+
+    mesh.cursors["w1"] = 2
+    mm._persist_cursors(mesh, changed={"members": ["w1"]})
+
+    assert len(_journal_lines(d)) == 3   # the torn line, then two whole ones
+    assert _reload(tmp_path).cursors["w1"] == 2
+
+
 def test_a_death_between_append_and_snapshot_keeps_the_position(tmp_path, home):
     """The snapshot lags; the append does not. Nothing between them is lost."""
     mm, mesh, d, _ = _team(tmp_path)

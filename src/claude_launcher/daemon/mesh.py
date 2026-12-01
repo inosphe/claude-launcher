@@ -154,6 +154,27 @@ def _cursor_jsonable(value: Any) -> Any:
     return value
 
 
+def _cursor_journal_entries(raw: str) -> List[dict]:
+    """The journal's lines that are whole JSON objects, in file order.
+
+    A line a crash cut in half does not parse, so it is left out here -- along
+    with nothing else: the lines after it are still read. That is the contract
+    a torn tail gets: its own position is lost, the positions on both sides of
+    it survive (claunch-ddewf.1 CHANGES REQUESTED)."""
+    entries: List[dict] = []
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            entry = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
 def _cursor_restore(table: str, value: Any) -> Any:
     """The in-memory type ``_cursor_jsonable`` was given, for a replay."""
     if table in ("members", "links"):
@@ -12841,10 +12862,17 @@ class MeshManager:
         Read order is the snapshot first, then the journal in file order: the
         snapshot is only ever written from memory that already includes every
         line before it, so replaying can repeat a value but cannot move one
-        back (claunch-ddewf.1). A line that does not parse is the tail of a
-        write a crash cut short; replay stops there, keeping every position
-        delivered before it -- the position the unreadable line carried is
-        lost, and the next delivery of it rewrites it.
+        back (claunch-ddewf.1).
+
+        A line that does not parse is what a crash cut in half. That line's
+        own position is lost; the lines on both sides of it are not -- replay
+        skips the unreadable line and keeps going, then rewrites the journal
+        from the lines that did parse, so the append this process makes next
+        starts a whole line instead of running on from the torn tail. Without
+        that repair the next append would join the torn text into one
+        unreadable line and every write after it would be invisible to the
+        next reload until compaction happened to rewrite the snapshot
+        (claunch-ddewf.1 CHANGES REQUESTED).
         """
         path = d / CURSOR_JOURNAL
         if not path.is_file():
@@ -12854,24 +12882,14 @@ class MeshManager:
         except OSError as exc:
             log.warning("mesh %r: cannot read cursor journal: %s", mesh.name, exc)
             return
-        lines = 0
-        for line in raw.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                break
-            if not isinstance(entry, dict):
-                continue
-            lines += 1
-            for journal_key, entries in entry.items():
+        entries = _cursor_journal_entries(raw)
+        for entry in entries:
+            for journal_key, table_entries in entry.items():
                 table = CURSOR_JOURNAL_TABLES.get(journal_key)
-                if table is None or not isinstance(entries, dict):
+                if table is None or not isinstance(table_entries, dict):
                     continue
                 target = getattr(mesh, CURSOR_TABLE_ATTRS.get(table, table))
-                for name, value in entries.items():
+                for name, value in table_entries.items():
                     name = str(name)
                     if value is None:
                         target.pop(name, None)
@@ -12880,8 +12898,30 @@ class MeshManager:
                         target[name] = _cursor_restore(table, value)
                     except (TypeError, ValueError):
                         continue
-        mesh._cursor_journal_lines = lines
+        mesh._cursor_journal_lines = len(entries)
         mesh._cursor_journal_bytes = len(raw.encode("utf-8"))
+        self._repair_cursor_journal(mesh, path)
+
+    def _repair_cursor_journal(self, mesh: Mesh, path: Path) -> None:
+        """Rewrite the journal with only the lines that parse as whole objects.
+
+        Called after a replay, and before an append when a write failed
+        partway: either way the file must end on a newline, or the next append
+        joins the torn text and the next reload cannot read anything after it.
+        The caller holds the cursor lock (the load path holds nothing yet).
+        """
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            return
+        entries = _cursor_journal_entries(raw)
+        healthy = "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries)
+        if healthy != raw:
+            with atomic.scratch(path) as tmp:
+                tmp.write_text(healthy, encoding="utf-8")
+                atomic.replace(tmp, path)
+            mesh._cursor_journal_bytes = len(healthy.encode("utf-8"))
+            mesh._cursor_journal_lines = len(entries)
 
     def _persist_cursors(
         self, mesh: Mesh, changed: Optional[Dict[str, Sequence[str]]] = None
@@ -12910,7 +12950,9 @@ class MeshManager:
         memory that already holds every line in the journal, so a reload that
         lands between the two steps replays old lines onto a newer snapshot:
         the same values applied twice, never a position moved back. A line a
-        crash cut in half ends the replay; the lines before it stay in force.
+        crash cut in half loses only its own position: the replay skips it,
+        keeps the lines after it, and rewrites the journal whole so the next
+        append starts a new line (see :meth:`_replay_cursor_journal`).
 
         The append is flushed to the OS before returning; a process that
         dies after it reads the position back on reload. Power loss can still
@@ -12956,12 +12998,25 @@ class MeshManager:
                 if not line:
                     return
                 path = self._mesh_dir(mesh.name) / CURSOR_JOURNAL
-                payload = json.dumps(line, ensure_ascii=False) + "\n"
-                with path.open("a", encoding="utf-8") as fh:
+                payload = (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8")
+                with path.open("a+b") as fh:
+                    # The line about to be written must start one. A write a
+                    # crash cut short leaves a tail with no newline, and an
+                    # append straight onto it would join the two into one
+                    # unreadable line -- the position this write carries would
+                    # then be invisible to the next reload until compaction
+                    # happened to rewrite the snapshot (claunch-ddewf.1
+                    # CHANGES REQUESTED). One seek and one byte say whether it
+                    # does.
+                    fh.seek(0, 2)
+                    if fh.tell():
+                        fh.seek(-1, 2)
+                        if fh.read(1) != b"\n":
+                            payload = b"\n" + payload
                     fh.write(payload)
                     fh.flush()
                 mesh._cursor_journal_lines += 1
-                mesh._cursor_journal_bytes += len(payload.encode("utf-8"))
+                mesh._cursor_journal_bytes += len(payload)
                 if (
                     mesh._cursor_journal_lines >= CURSOR_JOURNAL_COMPACT
                     or mesh._cursor_journal_bytes >= CURSOR_JOURNAL_MAX_BYTES
