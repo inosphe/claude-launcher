@@ -46,7 +46,7 @@ from ..cflow2 import relocate as slot_relocate
 from . import tree_access
 from . import actors, briefing, codex_sessions, ctxsize, db, harness as harness_mod, pi_sessions
 from . import progress as progress_mod
-from . import line_sync, paths, pty_backend, search_records, session_events, session_input, spawn_events, vm_guard
+from . import line_sync, paths, pty_backend, search_records, session_events, session_input, session_states, spawn_events, vm_guard
 from . import session_seq
 from .harness import SessionDef
 from .screen import BACKGROUND_RENDER_BUDGET, RenderBudget
@@ -440,14 +440,23 @@ class _SessionMap(dict):
     every call -- slower, never wrong.
     """
 
-    __slots__ = ("epoch",)
+    __slots__ = ("epoch", "on_state")
 
-    def __init__(self, *args, **kwargs) -> None:
+    def __init__(self, *args, on_state=None, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.epoch = 0
+        #: Told whenever a record's state field is written (claunch-tyuio;
+        #: ``session._StateNotified``). Attached here, where every record
+        #: enters, so no creation path can forget it.
+        self.on_state = on_state
 
     def __setitem__(self, key, value) -> None:  # type: ignore[override]
         super().__setitem__(key, value)
+        if self.on_state is not None:
+            try:
+                value._state_hook = self.on_state
+            except AttributeError:      # a record type without the hook
+                pass
         self.epoch += 1
 
     def __delitem__(self, key) -> None:  # type: ignore[override]
@@ -536,7 +545,13 @@ class SessionManager:
         #: ``screen.RenderBudget``): the sum of unattended rendering, not the
         #: per-session pace, is what saturated the loop on 2026-09-11.
         self.render_budget = RenderBudget(background_render_budget)
-        self._sessions: Dict[str, AnySession] = _SessionMap()
+        #: The registry sorted into its seven state partitions
+        #: (claunch-tyuio; see :meth:`state_lists`). Rebuilt with the tree,
+        #: and moved one name at a time by :meth:`note_state` when a record
+        #: changes state without the registry's membership moving. Set before
+        #: the registry below, whose on_state hook reads it.
+        self._state_lists: Optional[session_states.StateLists] = None
+        self._sessions: Dict[str, AnySession] = _SessionMap(on_state=self.note_state)
         #: The creation-ordered list and the parent index, rebuilt from
         #: ``_sessions`` at most once per membership epoch (claunch-n95vg;
         #: see :meth:`_tree_snapshot`).
@@ -1144,6 +1159,9 @@ class SessionManager:
         if self.shutting_down:
             return
         self._attribute_ending(session)
+        # The record has left the running partition (it is exited by now);
+        # a failure below moves it once more (claunch-tyuio).
+        self.note_state(session)
         if ended_by_os(session.exit_code):
             # Windows is logging off or shutting down, and got to the child
             # before it got to the daemon. That is the daemon's shutdown
@@ -1206,6 +1224,7 @@ class SessionManager:
             # person settles the record (kill, archive or remove → unhold →
             # settle_hooks).
             session.failed_at = _now_iso()
+            self.note_state(session)
             self.events.record(session, "fail", "요청 없이 비정상 종료",
                                exit_code=session.exit_code,
                                **_known(ended_by=getattr(session, "ended_by", None)))
@@ -2376,6 +2395,82 @@ class SessionManager:
         return [session for _, session in self._by_creation()]
 
     # ------------------------------------------------------------------ #
+    # states
+    #
+    # ``session_category`` is the one answer to "which partition is this
+    # record in", and every list surface used to ask it again for every
+    # record on every read: the rail poll assembled all 8,017 records to
+    # draw 40 (claunch-tyuio). :meth:`state_lists` holds the same answer as
+    # name lists so a read that wants one state starts from that state's
+    # names. The function is not moved or copied -- it is still what fills
+    # these lists, and a consumer that keeps calling it per row is not
+    # wrong, only slower.
+    # ------------------------------------------------------------------ #
+    def state_lists(self) -> session_states.StateLists:
+        """The registry sorted into its state partitions, in creation order.
+
+        Built from :meth:`_by_creation` at most once per membership epoch
+        (a create, drop, restore or respawn rebuilds), and moved in place by
+        :meth:`note_state` for the transitions that do not touch the
+        registry. A registry with no epoch (a test double) is rebuilt on
+        every call -- slower, never stale, the same trade
+        :meth:`_tree_snapshot` makes.
+        """
+        self._recover_claims()
+        epoch = getattr(self._sessions, "epoch", None)
+        if epoch is None:
+            return session_states.StateLists().build(self._by_creation(), None)
+        index = self._state_lists
+        if index is None or index.epoch != epoch:
+            index = session_states.StateLists().build(self._by_creation(), epoch)
+            self._state_lists = index
+        return index
+
+    def forget_state_lists(self) -> None:
+        """Drop the cache so the next read rebuilds it (the anomaly path: a
+        row disagreed with the lists, so one rebuild is tried before the
+        answer is refused)."""
+        self._state_lists = None
+
+    def note_state(self, session: AnySession) -> None:
+        """A record's state changed in place: move it in the state lists.
+
+        Called by every path that flips ``exited``/``held_at``/``paused_at``/
+        ``delayed_at``/``failed_at``/``archived_at`` without replacing the
+        record. Costs a dict lookup when nothing was built yet (the next
+        read rebuilds), and one bucket move otherwise.
+        """
+        index = self._state_lists
+        if index is None:
+            return
+        sdef = getattr(session, "sdef", None)
+        name = str(getattr(sdef, "name", "") or "")
+        if not name:
+            return
+        try:
+            category = session_states.session_category(session)
+        except AttributeError:
+            # A record still being built (the hook rides every state-field
+            # write): it is not in the lists yet, and the read that follows
+            # its creation rebuilds them.
+            return
+        index.note(name, category)
+
+    def sessions_named(self, names: Iterable[str]) -> List[AnySession]:
+        """The records for ``names``, in that order.
+
+        A name that is gone by the time it is read is skipped: the caller
+        holds an index that a concurrent ending can move, and a page built
+        from it must not fail over a row that ended between the two reads.
+        """
+        out: List[AnySession] = []
+        for name in names:
+            session = self._sessions.get(name)
+            if session is not None:
+                out.append(session)
+        return out
+
+    # ------------------------------------------------------------------ #
     # hierarchy
     #
     # The tree is derived from ``SessionDef.parent``, not stored a second
@@ -2685,6 +2780,7 @@ class SessionManager:
         if not session.exited or not getattr(session, "paused_at", None):
             return False
         session.paused_at = None
+        self.note_state(session)          # paused -> killed (claunch-tyuio)
         # The record now reads as this kill, so it names this kill's asker.
         if by:
             session.ended_by = dict(by)
@@ -2795,6 +2891,7 @@ class SessionManager:
             except ValueError:
                 pass
             self._delayed_busy.discard(name)
+            self.note_state(session)      # delayed -> hold (claunch-tyuio)
         if changed:
             self.events.record(session, "hold", "hold 고정", reason=reason,
                                pinned=True, **_known(by=by))
@@ -2831,6 +2928,7 @@ class SessionManager:
         session.failed_at = None
         if hasattr(session, "delayed_at"):
             session.delayed_at = None
+        self.note_state(session)          # hold/failed -> killed (claunch-tyuio)
         self._delayed_busy.discard(name)
         # A hold freed the program and the asker now ends the session, so
         # the record names them. A failure's ending stays its own: the
@@ -2935,6 +3033,7 @@ class SessionManager:
         session.held_at = None
         session.delayed_at = None
         session.failed_at = _now_iso()
+        self.note_state(session)          # delayed -> failed (claunch-tyuio)
         self._delayed_busy.discard(name)
         self.events.record(session, "fail", "대기 중이던 세션 복원 실패",
                            reason=reason)
@@ -3736,6 +3835,7 @@ class SessionManager:
         if dead in self._retired_for_sweep:
             self._retired_for_sweep.remove(dead)
         dead.failed_at = _now_iso()
+        self.note_state(dead)             # exited -> failed (claunch-tyuio)
         self.events.record(dead, "fail", "PTY host 종료 뒤 세션 복원 실패")
         self.persist()
         self._run_exit_hooks(dead)
@@ -3821,6 +3921,7 @@ class SessionManager:
             session.archived_at = datetime.now(timezone.utc).isoformat(
                 timespec="seconds"
             )
+            self.note_state(session)      # exited -> archived (claunch-tyuio)
             self.persist()
         # The clean rides on the filing itself (claunch-i0vje.2). It runs on
         # every call, not only the first: a second archive takes what an open

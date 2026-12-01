@@ -1,0 +1,321 @@
+"""The per-state session name lists (claunch-tyuio).
+
+The partition itself is not decided here -- ``session.session_category``
+stays the one answer, and these tests compare the lists against it rather
+than against a second spelling of the rule. What the lists add is (a) the
+registry's order, so a page built from them is the page the state filter
+would have drawn, and (b) a place the state lives between requests, so a
+read no longer walks 8,017 records to answer with 40.
+
+Three things are pinned:
+
+* order -- a record that moves to another state keeps its creation rank, so
+  two reads either side of a transition answer in the same order;
+* the transitions reach the lists -- through the attribute hook the manager
+  attaches when a record enters the registry, and through the manager's own
+  note at the transitions it knows by name;
+* the answer is still right when they do not -- one rebuild at the anomaly,
+  and a refusal instead of a page the lists cannot explain.
+"""
+
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from aiohttp.test_utils import TestClient, TestServer
+
+from claude_launcher.daemon import api, session as session_mod, session_states
+from claude_launcher.daemon.api import build_app
+from claude_launcher.daemon.harness import SessionDef
+from claude_launcher.daemon.session import DeadSession
+from test_daemon_e2e import _manager
+
+T0 = "2026-11-01T00:00:00+00:00"
+LATER = "2026-11-02T00:00:00+00:00"
+
+
+class _Rec:
+    """A record as far as ``session_category`` is concerned."""
+
+    def __init__(self, exited: bool = False, **kw):
+        self.exited = exited
+        self.__dict__.update(kw)
+
+
+def _built(records):
+    """A StateLists over ``records`` -- a list of (name, record) pairs."""
+    sets = session_states.StateLists()
+    return sets.build(records, epoch=1)
+
+
+# ------------------------------------------------------------------ the lists
+
+
+def test_the_lists_hold_the_registrys_order():
+    sets = _built([("a", _Rec()), ("b", _Rec()), ("c", _Rec())])
+    assert sets.names(session_mod.CATEGORY_RUNNING) == ["a", "b", "c"]
+    assert sets.order() == ["a", "b", "c"]
+
+
+def test_every_partition_is_answered_in_one_call():
+    sets = _built([
+        ("live", _Rec()),
+        ("done", _Rec(exited=True)),
+        ("held", _Rec(exited=True, held_at=T0)),
+        ("ended-paused", _Rec(exited=True, paused_at=T0)),
+        ("retired", _Rec(exited=True, archived_at=T0)),
+    ])
+    lists = sets.lists()
+    assert lists[session_mod.CATEGORY_RUNNING] == ["live"]
+    assert lists[session_mod.CATEGORY_KILLED] == ["done"]
+    assert lists[session_mod.CATEGORY_HOLD] == ["held"]
+    assert lists[session_mod.CATEGORY_PAUSED] == ["ended-paused"]
+    assert lists[session_mod.CATEGORY_ARCHIVED] == ["retired"]
+    assert sets.counts()[session_mod.CATEGORY_RUNNING] == 1
+
+
+def test_a_record_that_moves_keeps_its_place_in_the_new_list():
+    """Creation order, not move order -- the client draws the list it is
+    given, and a poll after a transition must not reorder rows."""
+    sets = _built([("a", _Rec()), ("b", _Rec()), ("c", _Rec())])
+    sets.note("c", session_mod.CATEGORY_PAUSED)
+    sets.note("a", session_mod.CATEGORY_PAUSED)
+    assert sets.names(session_mod.CATEGORY_PAUSED) == ["a", "c"]
+    assert sets.names(session_mod.CATEGORY_RUNNING) == ["b"]
+    sets.note("a", session_mod.CATEGORY_RUNNING)       # and back again
+    assert sets.names(session_mod.CATEGORY_RUNNING) == ["a", "b"]
+    assert sets.names(session_mod.CATEGORY_PAUSED) == ["c"]
+
+
+def test_noting_a_name_the_lists_never_saw_is_a_no_op():
+    sets = _built([("a", _Rec())])
+    sets.note("ghost", session_mod.CATEGORY_KILLED)
+    assert sets.category_of("ghost") is None
+    assert sets.lists() == {session_mod.CATEGORY_RUNNING: ["a"]}
+
+
+# ------------------------------------------------------------------ transitions
+
+
+def _dead(mgr, name, created_at, **kw):
+    mgr._sessions[name] = DeadSession(
+        SessionDef(name=name, harness="claude", cwd="/w"), created_at=created_at, **kw)
+    return mgr._sessions[name]
+
+
+@pytest.mark.parametrize("kw,category", [
+    ({"exit_code": 0}, session_mod.CATEGORY_KILLED),
+    ({"exit_code": 0, "paused_at": T0}, session_mod.CATEGORY_PAUSED),
+    ({"exit_code": 0, "held_at": T0}, session_mod.CATEGORY_HOLD),
+    ({"exit_code": 0, "held_at": T0, "delayed_at": T0}, session_mod.CATEGORY_DELAYED),
+    ({"exit_code": 1, "failed_at": T0}, session_mod.CATEGORY_FAILED),
+    ({"exit_code": 0, "archived_at": T0}, session_mod.CATEGORY_ARCHIVED),
+])
+def test_a_record_lands_in_the_list_of_the_category_the_function_answers(home, kw, category):
+    mgr = _manager()
+    record = _dead(mgr, "one", T0, **kw)
+    sets = mgr.state_lists()
+    assert sets.category_of("one") == session_mod.session_category(record) == category
+    assert sets.names(category) == ["one"]
+
+
+def test_creating_a_record_reaches_the_lists(home):
+    mgr = _manager()
+    _dead(mgr, "first", T0)
+    assert mgr.state_lists().names(session_mod.CATEGORY_KILLED) == ["first"]
+    _dead(mgr, "second", LATER)
+    # The registry's membership moved, so the next read rebuilds (no note
+    # needed for a create) and the new record joins the end.
+    assert mgr.state_lists().names(session_mod.CATEGORY_KILLED) == ["first", "second"]
+
+
+def test_the_attribute_hook_moves_a_record(home):
+    """The write is the notify: a path that flips the field without telling
+    the manager still reaches the lists."""
+    mgr = _manager()
+    record = _dead(mgr, "one", T0, exit_code=0, held_at=T0)
+    assert mgr.state_lists().names(session_mod.CATEGORY_HOLD) == ["one"]
+    record.held_at = None                    # hold -> killed, in place
+    sets = mgr.state_lists()
+    assert sets.category_of("one") == session_mod.CATEGORY_KILLED
+    assert sets.names(session_mod.CATEGORY_HOLD) == []
+
+
+def test_the_failure_transition_reaches_the_lists(home):
+    mgr = _manager()
+    _dead(mgr, "one", T0, exit_code=0)
+    assert mgr.state_lists().names(session_mod.CATEGORY_KILLED) == ["one"]
+    mgr._sessions["one"].failed_at = "2026-11-01T00:10:00+00:00"
+    assert mgr.state_lists().names(session_mod.CATEGORY_FAILED) == ["one"]
+
+
+def test_settling_a_hold_and_a_delay_moves_them_by_name(home):
+    mgr = _manager()
+    _dead(mgr, "held", T0, exit_code=0, held_at=T0)
+    _dead(mgr, "delayed", LATER, exit_code=0, held_at=T0, delayed_at=T0)
+    sets = mgr.state_lists()
+    assert sets.names(session_mod.CATEGORY_DELAYED) == ["delayed"]
+    mgr.unhold("held")                        # the manager's own note
+    mgr.fail_delayed("delayed")               # delayed -> failed
+    sets = mgr.state_lists()
+    assert sets.names(session_mod.CATEGORY_KILLED) == ["held"]
+    assert sets.names(session_mod.CATEGORY_FAILED) == ["delayed"]
+    assert sets.names(session_mod.CATEGORY_DELAYED) == []
+
+
+def test_unpausing_moves_the_record_out_of_the_paused_list(home):
+    mgr = _manager()
+    _dead(mgr, "p", T0, exit_code=0, paused_at=T0)
+    assert mgr.state_lists().names(session_mod.CATEGORY_PAUSED) == ["p"]
+    mgr.unpause("p")
+    sets = mgr.state_lists()
+    assert sets.names(session_mod.CATEGORY_PAUSED) == []
+    assert sets.names(session_mod.CATEGORY_KILLED) == ["p"]
+
+
+# ------------------------------------------------------------------ the route
+
+
+async def _client(mgr):
+    client = TestClient(TestServer(build_app(mgr, "sekrit", started_at=0.0)))
+    await client.start_server()
+
+    async def get(path):
+        response = await client.get(path, headers={"Authorization": "Bearer sekrit"})
+        assert response.status == 200, (path, response.status, await response.text())
+        return await response.json()
+    return client, get
+
+
+def _filter_before_the_lists(s, state: str, rail: bool) -> bool:
+    """The route's own state filter, spelled out (the oracle these tests
+    compare against): what ``_sessions_list`` answered with before the state
+    lists replaced the walk. An unknown word never reaches this -- ``Query``
+    refuses it with a 400 -- so the trailing ``True`` is ``state=all``'s.
+    """
+    category = session_mod.session_category(s)
+    archived = category == session_mod.CATEGORY_ARCHIVED
+    if state == "active":
+        return not s.exited
+    if state == "ended":
+        return s.exited and not archived
+    if state == "current":
+        if rail and s.exited:
+            return False
+        return not archived
+    if state == "archived":
+        return archived
+    if state == "paused":
+        return category == session_mod.CATEGORY_PAUSED
+    if state in ("killed", "hold", "delayed", "failed"):
+        return category == state
+    return True
+
+
+@pytest.mark.parametrize("state,rail", [
+    ("current", True), ("current", False), ("active", False), ("ended", False),
+    ("all", True), ("all", False),
+    ("archived", True), ("paused", False), ("killed", False), ("hold", False),
+    ("delayed", False), ("failed", False),
+])
+def test_each_state_read_answers_what_the_filter_answered(home, state, rail):
+    """The lists replace the walk, not the rule: each state word's page is
+    the set the route's own filter selected. ``current`` is checked both
+    ways -- the rail's live set and the default list's everything-but-
+    archived -- because the two readings of one word are the one place they
+    could drift apart (a ``frozenset("running")`` is five characters, not a
+    partition)."""
+
+    async def run():
+        mgr = _manager()
+        _dead(mgr, "killed", T0, exit_code=0)
+        _dead(mgr, "paused", T0, exit_code=0, paused_at=T0)
+        _dead(mgr, "held", T0, exit_code=0, held_at=T0)
+        _dead(mgr, "delayed", T0, exit_code=0, held_at=T0, delayed_at=T0)
+        _dead(mgr, "failed", T0, exit_code=1, failed_at=T0)
+        _dead(mgr, "archived", T0, exit_code=0, archived_at=T0)
+        expected = {name for name, s in mgr._sessions.items()
+                    if _filter_before_the_lists(s, state, rail)}
+        view = "view=rail&" if rail else ""
+        client, get = await _client(mgr)
+        try:
+            doc = await get(f"/api/sessions?{view}state={state}")
+            assert {row["name"] for row in doc["sessions"]} == expected
+            assert doc["total"] == len(expected)
+            if state == "archived":
+                assert doc["counts"]["archived"] == len(expected)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_rail_poll_does_not_assemble_the_registry(home, monkeypatch):
+    """``state=current`` on the rail reads the live names; the call that
+    builds every record is not made. With no live session the page is
+    empty, which is the answer -- the assertion is on what was not built."""
+
+    async def run():
+        mgr = _manager()
+        _dead(mgr, "killed", T0, exit_code=0)
+        _dead(mgr, "held", T0, exit_code=0, held_at=T0)
+        client, get = await _client(mgr)
+
+        def explode():
+            raise AssertionError("the registry was assembled for a rail poll")
+        monkeypatch.setattr(mgr, "list", explode)
+        try:
+            doc = await get("/api/sessions?view=rail&state=current")
+            assert doc["sessions"] == []
+            assert doc["counts"]["killed"] == 1 and doc["counts"]["hold"] == 1
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_a_stale_list_is_rebuilt_once_and_a_lie_is_refused(home, monkeypatch):
+    """One rebuild at the anomaly, never a check per request; and when the
+    rebuild agrees with neither, the answer is refused rather than served."""
+
+    async def run():
+        mgr = _manager()
+        record = _dead(mgr, "killed", T0, exit_code=0)
+        assert mgr.state_lists().names(session_mod.CATEGORY_KILLED) == ["killed"]
+        # A path that wrote the field without the hook: the lists still say
+        # killed, the record is archived. The read notices, rebuilds once,
+        # and answers correctly -- "killed" is simply gone.
+        record.__dict__["_state_hook"] = None
+        object.__setattr__(record, "archived_at", T0)
+        client, get = await _client(mgr)
+        try:
+            doc = await get("/api/sessions?view=rail&state=killed")
+            assert doc["sessions"] == []
+            assert mgr.state_lists().names(session_mod.CATEGORY_ARCHIVED) == ["killed"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_the_route_refuses_when_the_rebuilt_lists_still_disagree(home, monkeypatch):
+    async def run():
+        mgr = _manager()
+        _dead(mgr, "killed", T0, exit_code=0)
+        assert mgr.state_lists().names(session_mod.CATEGORY_KILLED) == ["killed"]
+        # The route's reading of the rule starts disagreeing with the lists,
+        # and a rebuild (which asks ``session_states``' own reference) cannot
+        # reconcile them -- the lists would go on disagreeing for ever.
+        monkeypatch.setattr(api.session_mod, "session_category",
+                            lambda s: session_mod.CATEGORY_RUNNING)
+        client, _get = await _client(mgr)
+        try:
+            response = await client.get("/api/sessions?view=rail&state=killed",
+                                        headers={"Authorization": "Bearer sekrit"})
+            assert response.status == 500
+            assert "session state lists disagree" in (await response.json())["error"]
+        finally:
+            await client.close()
+
+    asyncio.run(run())

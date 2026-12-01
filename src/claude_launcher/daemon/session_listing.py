@@ -26,7 +26,10 @@ The order of the steps is the contract (issue claunch-pxir7.2, DESIGN AMEND 8):
 categories of the set the state filter did not narrow (every other filter
 applied), so ``counts.archived`` on a ``state=current`` read is how many
 archived rows that read left out. The two are on different bases on purpose
-and the docs say so.
+and the docs say so. A caller that already holds that census -- the route,
+which reads the state name lists instead of walking the registry when no
+other filter is named (claunch-tyuio) -- passes it in rather than having the
+same filter applied twice.
 
 ``?cwd=`` is a display filter. An exited row's ``work_cwd`` comes from the
 row the list keeps for it, or the recorded locations alone (no git), so a
@@ -255,6 +258,7 @@ def plan(
     category: Callable[[Any], str],
     query: Query,
     work_cwd: Callable[[Any], Optional[str]],
+    counts: Optional[Dict[str, int]] = None,
 ) -> Plan:
     """Decide the page of one read (module docstring, steps 1-5).
 
@@ -263,6 +267,13 @@ def plan(
     ``in_state`` the read's state filter; ``in_project`` its project filter;
     ``category`` the session's partition; ``work_cwd`` where a session works
     when that is not its ``cwd`` (asked only on a ``?cwd=`` read).
+
+    ``counts`` is the partition's own census, passed by a caller whose pool
+    is already cut to one state and whose other filters are empty
+    (claunch-tyuio: the rail poll reads the live records' name list instead
+    of assembling the registry). Without it the census is taken here, over
+    the pool -- which is only right while the pool is the whole filtered
+    registry.
     """
     scope = [s for s in pool if in_state(s)]
     names = {_name(s) for s in scope}
@@ -303,13 +314,14 @@ def plan(
     # The counts are of the pool with every filter but the state one; the
     # rows of that set that pass the state filter are C.
     unstated = narrowed(pool)
-    counts: Dict[str, int] = {}
-    for s in unstated:
-        cat = category(s)
-        counts[cat] = counts.get(cat, 0) + 1
-    counts["current"] = sum(n for cat, n in counts.items() if cat != "archived")
+    census: Dict[str, int] = dict(counts or {})
+    if counts is None:
+        for s in unstated:
+            cat = category(s)
+            census[cat] = census.get(cat, 0) + 1
+    census["current"] = sum(n for cat, n in census.items() if cat != "archived")
     chosen = [s for s in unstated if in_state(s)]
-    result = Plan(page=chosen, marks=marks, total=len(chosen), counts=counts)
+    result = Plan(page=chosen, marks=marks, total=len(chosen), counts=census)
     if query.limit is not None:
         ordered = sort_for_page(chosen)
         if query.cursor is not None:
