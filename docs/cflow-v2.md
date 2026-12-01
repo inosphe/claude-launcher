@@ -1886,6 +1886,7 @@ until`)와 `consume`에만 쓰고, `push`·`set`·`remove`는 자기 런의 컬�
 | `set` | `{set: {in: ADDR, key: EXPR, fields: {필드: EXPR}}}` | 레코드의 필드나 상태 변경. `queue`만 |
 | `remove` | `{remove: {in: ADDR, key: EXPR}}` | 레코드 삭제. `queue`만 |
 | `consume` | `{consume: ADDR}` 또는 `{consume: {from: ADDR, name: NAME}}` | 이 런의 cursor를 그 `log`의 끝으로 옮긴다. `name`을 주면 그 이름의 레코드에 대한 cursor만 옮긴다(아래 「이름별 cursor」) |
+| `run` | `{run: {cmd: [EXPR...], into: PATH, parse?: json\|line, select?: PATH \| {path, default}, allow_exit?: [INT...], timeout?: SEC}}` | 명령을 실행하고 종료 코드·표준출력·표준에러를 `data.PATH`에 결속한다(아래 「`run`: 게이트 판정을 값으로」, claunch-s6559) |
 
 - 노드의 `do:` 목록에 쓴다. 각 항목에 `at: enter|leave`(기본 `leave`)와
   `when: EXPR`을 붙일 수 있다. `leave`에서는 식에서 `$outcome`을 읽을 수 있다.
@@ -1893,6 +1894,70 @@ until`)와 `consume`에만 쓰고, `push`·`set`·`remove`는 자기 런의 컬�
 - 위임된 하위 트리(실행 주체가 `inline`이 아닌 하위 트리) 안의 노드에는 `do:`를
   쓸 수 없다(검사 오류 `effect-in-delegation`). 위임 결과는 하위 트리의 루트가
   받으므로 효과는 그 루트에 둔다.
+
+**`run`: 게이트 판정을 값으로**
+
+「게이트가 낸 판정을 근거로 다음 단계의 값을 정한다」를 프롬프트 산문이 아니라
+`data` 값으로 표현한다. `verify`와 `wait.probe`는 명령을 실행하지만 종료 코드만
+보고 출력을 버린다 — 그 자리를 메우는 연산이다.
+
+```yaml
+nodes:
+  landing-target:
+    prompt: 착지 대상을 판정한다
+    effects: [fs.read, process.run]
+    do:
+      - run:
+          cmd: ["'claunch'", "'gate'", "'landing-target'", "'--json'"]
+          into: landing                      # data.landing.{code,stdout,stderr,value,selected}
+          parse: json                        # stdout → data.landing.value
+          select: {path: base.branch, default: "'master'"}
+                                             # data.landing.selected — 없으면 master
+          allow_exit: [0, 1, 2]              # 1(대상 없음)·2(판정 불가)도 판정이다
+          timeout: 120
+        at: enter
+```
+
+- `cmd`는 argv 목록이고 각 원소가 식(2.4)이다. 문자열 상수는 따옴표로 쓴다
+  (`"'git'"`). 셸을 거치지 않는다. 프로세스에는 `verify`·probe와 같은
+  `CFLOW2_*`·`CFLOW_IN_*`·`CFLOW_DATA_*` 환경이 간다.
+- `into`는 `data`의 경로(`a` 또는 `a.b`)다. `data.inputs`는 쓸 수 없다(컴파일 오류).
+- `parse: json`은 stdout을 JSON으로, `parse: line`은 첫 줄을 값으로 만든다.
+  `parse`하지 않으면 `value`가 없다.
+- `select`는 `value`에서 경로 하나를 꺼내 `selected`로 둔다. `default`(식)는 그
+  경로가 없을 때 쓰는 값이고, `default`가 없으면 부재는 노드 실패다.
+- `allow_exit`는 판정으로 보는 종료 코드 목록이다(기본 `[0]`). 목록에 든 비영
+  종료는 성공이고 그 코드가 `code`로 남는다.
+- `timeout` 기본값은 60초다.
+
+결속 레코드는 `data.<into>`에 남는다:
+`{code, stdout, stderr, value?, selected?, truncated?}`. `stdout`·`stderr`는
+각각 256 KiB 글자까지 남기고 그보다 길면 `truncated: true`다. 실행은 저널의
+`do_run` 이벤트(`node`, `argv`, `code`, `seconds`, `stdout_bytes`,
+`stderr_bytes`, `into`, `parse`, `selected`, `timed_out`)로도 남는다.
+
+실패는 조용히 넘어가지 않는다 — 모두 그 노드의 실패다(`at: enter`면 노드가
+`fail`로 끝나고, `at: leave`면 결과의 outcome이 `fail`로 바뀐다):
+
+| 상황 | 결과 |
+|---|---|
+| `cmd`를 띄울 수 없다(프로그램 없음·권한) | 실패 — `run: cannot execute <argv0>: ...` |
+| 타임아웃 | 실패 — `run: timeout after <n>s` |
+| `allow_exit` 밖의 비영 종료 | 실패 — `run: exit <code>: <stderr 첫 줄>` |
+| `parse: json` 실패 | 실패 — `run: parse(json): ... <stdout 앞 200자>` |
+| `select` 경로 부재, `default` 없음 | 실패 — `run: select: no key <path>` |
+| `when:`이 거짓 | 실행하지 않는다(레코드 없음) |
+
+실패한 실행도 기록은 `data.<into>`에 남는다 — 실패 사유를 사후에 그 값으로
+확인할 수 있다.
+
+`run`을 쓰는 노드는 `effects:`에 `process.run`을 선언해야 한다(없으면 컴파일
+오류). 이 선언은 실행 표면을 세션 권한 판정에 드러내기 위한 것이다.
+
+**닫지 못한 것**: `process.run`은 `ir.TREE_WRITE_EFFECTS`에 넣지 않았다. 그래야
+읽기 전용(`ro`) 세션의 게이트 실행이 살지만, 그 대가로 **작성자가 쓰기 명령을
+`fs.write` 없이 선언해도 컴파일러가 막지 못한다** — 세션 권한 판정은 노드의
+선언을 믿는다. 이 위험은 이 연산이 닫지 않는다.
 
 **읽기(식 함수)**
 
