@@ -331,6 +331,103 @@ def test_session_doc_without_past_one_lines_is_unchanged():
     assert empty.hash == bare.hash
 
 
+def _fleet(*names, task="current work"):
+    """A registry stub whose sessions carry exactly the fields ``_docs`` reads."""
+
+    def sess(name):
+        sdef = type("Sdef", (), {})()
+        sdef.name = name
+        sdef.task = task
+        sdef.identity = "worker w1"
+        sdef.note = "first note"
+        sdef.role = sdef.issue = None
+        sdef.cwd = "/r"
+        return type("Sess", (), {"sdef": sdef, "status": lambda self: "idle"})()
+
+    class Manager:
+        def __init__(self):
+            self.sessions = [sess(name) for name in names]
+
+        def list(self):
+            return list(self.sessions)
+
+    return Manager()
+
+
+def test_a_second_sessions_pass_rebuilds_only_what_moved(tmp_path, monkeypatch):
+    """The document build is the loop-side half of a sessions pass (two regex
+    walks and a paragraph split per session, claunch-5pn8w). A pass whose
+    inputs did not change must land on the document it already holds; one
+    field moving rebuilds that session and no other."""
+    calls: list = []
+    real = rag.session_doc
+
+    def counting(info, brief=None):
+        calls.append(info.get("name"))
+        return real(info, brief)
+
+    monkeypatch.setattr(rag, "session_doc", counting)
+
+    async def run():
+        manager = _fleet("s1", "s2")
+        svc = rag.RagService(manager=manager, config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag", briefing_for=lambda name: None)
+        try:
+            first = await svc._docs("sessions", None)
+            assert calls == ["s1", "s2"], calls
+            second = await svc._docs("sessions", None)
+            assert calls == ["s1", "s2"], "an unchanged session was rebuilt"
+            assert [d.hash for d in second] == [d.hash for d in first]
+
+            manager.sessions[0].sdef.note = "second note"
+            third = await svc._docs("sessions", None)
+            assert calls == ["s1", "s2", "s1"], calls
+            mine = next(d for d in third if d.id == "s1")
+            assert "note: second note" in "\n".join(mine.chunks)
+            # ... and the new document is the one the next pass reuses.
+            await svc._docs("sessions", None)
+            assert calls == ["s1", "s2", "s1"], calls
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(run())
+
+
+def test_the_sessions_cache_follows_the_briefing_and_forgets_what_left(tmp_path, monkeypatch):
+    """Two ways the cache could answer a stale document: a briefing that
+    changed under an unchanged registry row, and an entry for a session that
+    is no longer listed. Both are pinned here."""
+    brief = {"one-line-job-description": "building widget"}
+    calls: list = []
+    real = rag.session_doc
+
+    def counting(info, b=None):
+        calls.append(info.get("name"))
+        return real(info, b)
+
+    monkeypatch.setattr(rag, "session_doc", counting)
+
+    async def run():
+        manager = _fleet("s1", "s2")
+        svc = rag.RagService(manager=manager, config=lambda: dict(store.RAG_DEFAULTS),
+                             root_dir=tmp_path / "rag", briefing_for=lambda name: brief)
+        try:
+            await svc._docs("sessions", None)
+            assert calls == ["s1", "s2"]
+            brief["one-line-job-description"] = "shipping widget"
+            docs = await svc._docs("sessions", None)
+            assert calls == ["s1", "s2", "s1", "s2"], calls
+            assert all(d.meta["one_line"] == "shipping widget" for d in docs)
+
+            manager.sessions.pop()
+            await svc._docs("sessions", None)
+            assert sorted(svc._session_docs) == ["s1"], svc._session_docs
+        finally:
+            await svc.shutdown()
+
+    asyncio.run(run())
+
+
 def test_the_fleet_corpus_gives_each_session_its_earlier_one_lines(tmp_path):
     """The caller has to pass them through, not just the document builder.
 
