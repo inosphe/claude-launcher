@@ -628,10 +628,12 @@ def session_category(session) -> str:
     The single answer to that question, decided from the state fields alone
     (``archived_at``, ``exited``, ``held_at``, ``delayed_at``, ``failed_at``,
     ``paused_at``); it has no side effects and reads nothing else. A caller
-    asks it once per record it serves; three places re-derive the same
-    partition from the fields without calling it, and they are named after
-    the list. ``git grep -n 'session_category(' src/`` is the check; the
-    callers are:
+    asks it once per record it serves. ``git grep -n 'session_category('
+    src/`` is the check for the callers below; the browser copies in the
+    last paragraph are found with ``git grep -nE 'function
+    (sessionCategory|category)[(]' src/claude_launcher/web/static/``, which
+    matches declarations only — an arrow-function copy needs its own
+    pattern. The callers are:
 
     * ``session_states`` (the ``StateLists`` index rebuild) and the page
       check in ``api`` that compares those lists against it;
@@ -645,13 +647,18 @@ def session_category(session) -> str:
       ``gate_registry`` asking it as well;
     * ``cli_worktree``, outside the daemon.
 
-    Three places re-derive the partition from the fields instead of calling
-    this function and so stay out of that grep: ``timeline/collect.py`` (its
-    own ``session_category``, for API rows), ``cli_sessions`` (its
-    ``_session_row_state``, for rows of an older daemon) and ``rag`` (its
-    ``_session_state``, which writes the paused/hold/archived markers out as
-    flags for the search rows). Each call reads between one and five of the
-    six fields: ``archived_at`` first, ``exited`` for everything else,
+    The partition is also re-derived from the fields in places that never
+    call this function, so that grep does not show them. This list is not
+    closed — a change to the partition has to be carried to them by hand:
+    ``timeline/collect.py`` (its own ``session_category``, for API rows),
+    ``cli_sessions`` (its ``_session_row_state``, for rows of an older
+    daemon) and ``rag`` (its ``_session_state``, which writes the
+    paused/hold/archived markers out as flags for the search rows). The web
+    client keeps its own copies too — ``sessionCategory`` in ``app.js`` and
+    again in ``megathread-page.js``, ``category`` in ``hive-page.js`` and in
+    ``chart-page.js``, the last an older five-word version that has already
+    drifted. Each call reads between one and five of the six fields:
+    ``archived_at`` first, ``exited`` for everything else,
     then ``held_at`` and up to ``delayed_at``/``failed_at``/``paused_at``
     along the exited branches (``paused`` and ``killed`` read all five). The
     fields are ``_StateField`` descriptors, so each read goes through
