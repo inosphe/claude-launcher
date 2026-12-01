@@ -238,7 +238,7 @@ def test_cflow2_cli_person_commands_nudge_the_driver(tmp_path, monkeypatch, caps
     from claude_launcher.cflow2 import asks, runtime
 
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(cli_cflow2, "_refuse_own_session", lambda scope, what: None)
+    monkeypatch.setattr(cli_cflow2, "_refuse_own_session", lambda cwd, scope, what: None)
     monkeypatch.setattr(cli_cflow2, "_print_status", lambda payload, as_json: None)
     sent = []
     monkeypatch.setattr(asks, "nudge_driver",

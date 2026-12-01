@@ -1627,6 +1627,9 @@ def build_app(
     # A session-side start in a directory no live session stands in tells the
     # clock to scan it (claunch-gwxi6).
     r.add_post("/api/cflow2/slot", h_cflow2_slot_register)
+    # Where that slot lives, asked by a CLI command that was pointed at a
+    # scope from a directory that holds no run (claunch-q5pmp).
+    r.add_get("/api/cflow2/slots", h_cflow2_slots)
     r.add_post("/api/cflow2/abort", h_cflow2_abort)
     r.add_post("/api/cflow2/archive", h_cflow2_archive)
     r.add_post("/api/cflow2/report", h_cflow2_report)
@@ -10384,6 +10387,90 @@ async def h_cflow2_slot_register(request: web.Request) -> web.Response:
     why = clock.take_cwd(cwd)
     return json_response({"remembered": why is None, "why": why or "",
                           "cwd": cwd, "scope": scope})
+
+
+def _slot_row(cwd: str, name: str) -> Dict[str, Any]:
+    """One row of ``GET /api/cflow2/slots``: where the slot is and what run it
+    holds. A slot whose files cannot be read is still a row -- its directory
+    is the answer the caller needs, and ``unreadable`` says the run could not
+    be described."""
+    row: Dict[str, Any] = {"cwd": cwd, "scope": name, "run": None,
+                           "workflow": None, "status": None, "updated": None}
+    try:
+        state = cflow2_store.RunStore(cwd, name).load_state()
+    except Exception:  # noqa: BLE001 -- a damaged slot still has a directory
+        row["unreadable"] = True
+        return row
+    for key, field in (("run_id", "run"), ("workflow", "workflow"),
+                       ("status", "status"), ("updated", "updated")):
+        row[field] = state.get(key)
+    return row
+
+
+def _slots_answer(app: Any, scope: str) -> Dict[str, Any]:
+    """:func:`h_cflow2_slots`'s body, off the loop: every directory that holds
+    this daemon's slot ``scope`` (claunch-q5pmp).
+
+    The directories are the ones the clock scans -- the live sessions' cwds
+    and those announced with ``POST /api/cflow2/slot`` (claunch-gwxi6) -- and
+    a slot is kept only when its name matches before any state is read, so
+    this answers one question instead of the rail's (claunch-1e560: 4.44 MB,
+    1.3 s, every session). Nothing is created and nothing is scanned twice: a
+    run in a directory no live session stands in and nobody announced is not
+    listed here, and ``-C <dir>`` is how the CLI answers that one."""
+    manager = app.get("manager")
+    clock = app.get("cflow2_clock")
+    wanted = cflow2_store.own_name(scope)
+    cwds: List[str] = []
+    if clock is not None:
+        try:
+            cwds = list(clock.cwds())
+        except Exception:  # noqa: BLE001 -- an unreadable scan set lists nothing
+            cwds = []
+    elif manager is not None:
+        for session in manager.list():
+            cwd = getattr(getattr(session, "sdef", None), "cwd", "") or ""
+            if cwd:
+                cwds.append(str(cwd))
+    rows: List[Dict[str, Any]] = []
+    if wanted:
+        seen = set()
+        for cwd in cwds:
+            try:
+                names = cflow2_store.list_scopes(cwd)
+            except Exception:  # noqa: BLE001 -- one unreadable directory is skipped
+                continue
+            for name in names:
+                if cflow2_store.own_name(name) != wanted or (cwd, name) in seen:
+                    continue
+                seen.add((cwd, name))
+                rows.append(_slot_row(cwd, name))
+    rows.sort(key=lambda r: str(r.get("cwd") or ""))
+    return {"scope": scope, "scope_name": wanted, "slots": rows}
+
+
+async def h_cflow2_slots(request: web.Request) -> web.Response:
+    """``GET /api/cflow2/slots?scope=``: where this daemon's slot lives.
+
+    ``claunch cflow2 -t <scope>`` answered only a run in the caller's own
+    directory, so from another checkout a command failed with "run snapshot
+    .../chart.json is missing" and left an empty slot directory behind
+    (claunch-q5pmp). The CLI now asks this route when the scope is named and
+    the current directory holds no run, then answers that directory. The CLI
+    never creates a slot to find one: this route only reads.
+
+    Which directories are looked in is the clock's scan set, not a filesystem
+    walk: the daemon knows where its sessions stand and which extra
+    directories were announced (claunch-gwxi6), and walking would not."""
+    raw = str(request.query.get("scope") or "").strip()
+    if not raw:
+        return json_error(400, "'scope' is required")
+    try:
+        scope = cflow2_store.normalize_scope(raw)
+    except cflow2_store.StoreError as exc:
+        return json_error(400, str(exc))
+    return json_response(await asyncio.to_thread(_slots_answer, request.app, scope))
+
 
 
 async def h_cflow2_abort(request: web.Request) -> web.Response:

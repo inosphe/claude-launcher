@@ -1305,3 +1305,35 @@ def test_the_run_a_session_is_created_with_keeps_its_context(proj):
                                                    mesh_mgr=None))
     assert report["workflow"]["ok"] is True
     assert runtime.status(cwd=str(proj), scope="w2")["context"] == "use branch x"
+
+
+def test_the_slot_index_answers_where_a_named_run_lives(tmp_path):
+    """claunch-q5pmp: a CLI command pointed at a scope from a directory that
+    holds no run asks the daemon where that run lives. The index reads the
+    directories the clock scans, keeps only this daemon's slot of that name,
+    and reads a state only for the rows it keeps."""
+    from claude_launcher.cflow2 import frontend, store as store2
+
+    a = tmp_path / "elsewhere"
+    b = tmp_path / "other"
+    a.mkdir()
+    b.mkdir()
+    runtime.start(frontend.compile_text(
+        "cflow: 2\nname: slot-demo\nnodes:\n  only: {prompt: do it}\nbody: only\n"),
+        cwd=str(a), scope="s7")
+    runtime.start(frontend.compile_text(
+        "cflow: 2\nname: other-demo\nnodes:\n  only: {prompt: do it}\nbody: only\n"),
+        cwd=str(b), scope="s8")
+    clock = SimpleNamespace(cwds=lambda: [str(a), str(b)])
+
+    answer = api_mod._slots_answer({"cflow2_clock": clock}, store2.normalize_scope("s7"))
+    assert answer["scope_name"] == "s7"
+    assert [row["cwd"] for row in answer["slots"]] == [str(a)]
+    row = answer["slots"][0]
+    assert row["workflow"] == "slot-demo" and row["status"] == "running"
+    assert row["run"]
+
+    # a scope no directory holds is an empty answer, not an error
+    assert api_mod._slots_answer({"cflow2_clock": clock},
+                                 store2.normalize_scope("nobody"))["slots"] == []
+
