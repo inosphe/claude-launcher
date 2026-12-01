@@ -331,11 +331,23 @@ def test_a_changed_record_is_rebuilt_and_its_neighbours_are_not(home, monkeypatc
     assert mgr._registry_cache["c2"][1] is not None
 
 
-def test_the_cache_stamp_keeps_the_definition_object(home, monkeypatch):
-    """The stamp carries the definition itself, so nothing about it can be
-    read as "the same" after the object was replaced (claunch-onftx)."""
+def test_an_equal_definition_under_a_new_identity_is_rebuilt(home, monkeypatch):
+    """The stamp compares the definition object, not its content
+    (claunch-onftx).
+
+    ``reconcile_models`` hands over a new object each time, and a copy that
+    compares equal is still a different definition: the record is rebuilt.
+    A stamp that compared content would keep the old record here, which is
+    the stale read this fix removed.
+    """
     mgr = _seeded_manager(monkeypatch, names=("c1",))
-    assert mgr._registry_cache["c1"][0][0] is mgr._sessions["c1"].sdef
+    counter = _CountingDefs(monkeypatch)
+
+    session = mgr._sessions["c1"]
+    session.sdef = replace(session.sdef)  # same content, new object
+    mgr.persist()
+    mgr.flush_persist()
+    assert counter.calls == ["c1"]
 
 
 def test_a_definition_at_a_reused_address_is_still_a_change(home, monkeypatch):
