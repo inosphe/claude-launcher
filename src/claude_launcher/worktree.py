@@ -421,6 +421,28 @@ def _common_gitdir(gitdir: Path) -> Path:
     return where if where.is_absolute() else gitdir / where
 
 
+def is_linked_worktree(cwd: str) -> bool:
+    """Whether ``cwd`` stands in a linked worktree, not in the main checkout.
+
+    The same reading the daemon's tree record uses
+    (:func:`claude_launcher.daemon.tree_access.is_linked_worktree`), done
+    from the files on disk so a caller that already reads ``HEAD`` here pays
+    no extra git process: the checkout ``cwd`` stands in is linked exactly
+    when its git directory is not the one its ``refs`` live in.
+
+    ``False`` covers every case the callers must treat as "no working branch
+    of its own": the main checkout, a bare repository, and everything
+    outside git.
+    """
+    if not cwd:
+        return False
+    path = _head_path(Path(cwd))
+    if path is None:
+        return False
+    gitdir = path.parent
+    return _common_gitdir(gitdir) != gitdir
+
+
 def _ref_exists(gitdir: Path, ref: str) -> bool:
     """Whether ``ref`` resolves in the repository ``gitdir`` belongs to.
 
@@ -1277,6 +1299,7 @@ def resolve(
     resuming: bool = False,
     rebase_onto: str = "",
     branch_from: str = "",
+    cut_from: str = "",
 ) -> Optional[Worktree]:
     """Turn a ``--worktree`` answer -- and maybe a question -- into a checkout.
 
@@ -1301,6 +1324,14 @@ def resolve(
     answer, and it refuses ``rebase_onto`` beside it: one launch either
     starts a new branch somewhere or brings a reused one up to date, and the
     two fields are those two questions (see :func:`_checkout`).
+
+    ``cut_from`` is a default for the same question ``rebase_onto`` answers,
+    for a caller that could only *derive* the start rather than being told it
+    (a spawn that passes its parent's own branch, see
+    :func:`claude_launcher.spawn.stack_base`). It applies only when a **new**
+    branch is cut: a reused checkout keeps its branch and is not rebased, so
+    a guess never moves work that already exists. An explicit
+    ``rebase_onto`` or ``branch_from`` wins over it.
 
     ``resuming`` says the launch opens an existing conversation
     (``--resume``, ``--continue``, ``--session-id``). Claude Code keeps
@@ -1336,7 +1367,8 @@ def resolve(
                 "none to resume. Name a worktree that already exists, or drop "
                 "the resume and start a conversation there"
             )
-        return _checkout(root, name, rebase_onto=rebase_onto, branch_from=branch_from)
+        return _checkout(root, name, rebase_onto=rebase_onto,
+                         branch_from=branch_from, cut_from=cut_from)
     if resuming:
         # Nothing to ask: the answer that a resume implies is "here".
         return None
@@ -1344,7 +1376,8 @@ def resolve(
         return None
     chosen = _ask(root)
     return (
-        _checkout(root, chosen, rebase_onto=rebase_onto, branch_from=branch_from)
+        _checkout(root, chosen, rebase_onto=rebase_onto,
+                  branch_from=branch_from, cut_from=cut_from)
         if chosen
         else None
     )
@@ -1385,7 +1418,8 @@ def start_point(root: Path, ref: str) -> str:
 
 
 def _checkout(
-    root: Path, name: str, *, rebase_onto: str = "", branch_from: str = ""
+    root: Path, name: str, *, rebase_onto: str = "", branch_from: str = "",
+    cut_from: str = "",
 ) -> Worktree:
     """Make or reuse the worktree ``name``, answering at most one of the two
     branch questions.
@@ -1394,14 +1428,20 @@ def _checkout(
     |---------------|------------------------------|--------------------------|
     | ``branch_from`` | starts the branch there    | refused (it has a branch)|
     | ``rebase_onto`` | starts the branch there (*) | rebased onto it         |
+    | ``cut_from``    | starts the branch there     | ignored                 |
 
     (*) kept for the callers that already spell a stacked child's start this
     way (``spawn`` with ``rebase_onto: <parent>-stack``). Both fields at once
     is refused rather than ranked: the pair asks two different things of one
     checkout, and whichever was dropped would be dropped without a word.
+
+    ``cut_from`` is a derived default, so it asks for nothing from a checkout
+    that already exists: ``create`` ignores ``start`` when it reuses a branch,
+    and no rebase runs here. That is what keeps a spawn that only inferred a
+    start from moving work someone else already has.
     """
     if not branch_from:
-        return _updated(create(root, name, start=rebase_onto), rebase_onto)
+        return _updated(create(root, name, start=rebase_onto or cut_from), rebase_onto)
     if rebase_onto:
         raise WorktreeError(
             f"branch_from ({branch_from!r}) and rebase_onto ({rebase_onto!r}) "
