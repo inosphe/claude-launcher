@@ -67,10 +67,13 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   못했으므로 세션이 재개돼도 전달되지 않고, 목록 응답이 `null`을 답하는 순간까지 지우면 「다시 보내기」 지시가
   사라진다. 안내는 새 전송이 응답을 대체할 때만 풀린다.
   세션 디렉터리를 지우면(`clear-sessions --logs`, 또는 archive) 그 디렉터리와 함께 큐도 사라진다.
-- 목록 폴링의 변경 커서(claunch-8aw16.9): `GET /api/threads?session=<세션>`은 응답 전체
-  (threads·guest_threads·asks·open·agent_seq·hold)의 짧은 해시를 `rev`로 싣고 `ETag` 헤더도 보낸다.
-  클라이언트가 `since=<rev>`를 보내고 그 값이 지금 rev와 같으면 `{session, rev, unchanged: true}`만 답한다
-  — 목록·asks·guest_threads를 싣지 않는다. 패널은 그 답을 받으면 화면과 캐시를 그대로 두고, 값이 바뀌면
+- 목록 폴링의 변경 커서(claunch-8aw16.9, claunch-6vnkx): `GET /api/threads?session=<세션>`은
+  `rev`를 싣고 `ETag` 헤더도 보낸다. `rev`는 응답을 만들지 않고 잴 수 있는 값들의 해시다
+  (`threads_api.list_cursor`): 스레드 저장소 `stamp()`, 열린 게이트 ask id와 `thread_gates.signature_of`,
+  그리고 응답이 그리는 QA 링크 행·원격 게스트 행·`hold`. 커서가 클라이언트의 `since`와 같고 런 상태 캐시가
+  모든 슬롯을 답할 수 있으면(`reused`) 서버는 `settled_gate_asks`(게이트마다 런 읽기)도 `threads.list`(행 조립)도
+  부르지 않고 `{session, rev, unchanged: true}`만 답한다. 캐시가 빗나가거나 한 조각이라도 잴 수 없으면
+  전량 답하고, 그 `rev`가 같으므로 다음 폴이 단락한다. 패널은 그 답을 받으면 화면과 캐시를 그대로 두고, 값이 바뀌면
   전체 목록으로 통째로 교체한다. 그래서 닫힘·삭제가 행 단위 병합 없이(tombstone 없이) 반영된다.
   **short answer의 근거는 `since` 하나다.** 사본을 들고 있지 않은 클라이언트는 커서를 보낼 수 없으므로
   short answer를 받을 일이 없고, `unchanged`를 「쓰레드 없음」으로 읽는 경로가 생기지 않는다.
@@ -78,8 +81,10 @@ claunch-doj98. 한 세션과 여러 서브토픽 대화를 터미널과 분리�
   브라우저는 자기가 캐시한 본문을 쓴다. 패널도 사본 없이 short answer가 오면(프록시·스텁이 그럴 수 있다)
   그 답을 목록으로 쓰지 않고 커서 없는 전체 읽기를 한 번 더 한다.
   `since` 없는 요청의 응답은 이전과 같고 필드 `rev`가 더해질 뿐이다 — `threads-history` 화면처럼 커서를 쓰지
-  않는 소비자는 영향받지 않는다. 서버 계산은 그대로 돌므로 이 변경이 줄이는 것은 전송과 클라이언트의
-  재렌더다(측정: 같은 DB·같은 핸들러에서 48쓰레드 전체 답변 204,460 B → unchanged 답변 66 B).
+  않는 소비자는 영향받지 않는다. 이 변경이 줄이는 것은 전송·클라이언트 재렌더와, 단락 폴의 서버 작업
+  (게이트 런 읽기와 행 조립)이다(측정: 같은 DB·같은 핸들러에서 48쓰레드 전체 답변 204,460 B → unchanged 답변 66 B;
+  단락 경로의 서버 시간은 합성 저장소 50쓰레드×20메시지에서 0.1 ms 안쪽, 빠지는 몫은 `settled_gate_asks`와
+  `threads.list`).
 - 게스트 전달은 `asyncio.to_thread`를 지나므로 `Session.queue_delivery`가 워커 스레드에서
   불린다. 그 함수는 보내기 task를 세션 자신의 이벤트 루프에 만들고, 루프가 없거나 닫혀
   있으면 메시지를 접수하지 않고 `False`를 돌려준다 — 조용히 접수해 두고 아무도 타이핑하지
@@ -480,7 +485,7 @@ ask 카드는 첫 화면에 없고, 이 페이지에는 패널의 ask 탭에 해
 | 바꾸는 쪽 | 사람만. `POST /api/threads/{id}/favorite`·`/unfavorite`. 에이전트 actor(`X-Claunch-Actor: agent:...`)나 본문의 `session`은 403(`mark_read`와 같은 판정). MCP·CLI 쓰기 도구는 없다 |
 | 받는 id | 이 데몬의 쓰레드, 또는 이 데몬이 포인터(`remote_guests`)를 가진 다른 데몬의 쓰레드. 그 밖은 404 |
 | 읽는 곳 | 쓰레드 응답의 `favorite`(read, `GET /api/threads`의 `threads`·`guest_threads`, index, history). 원격 게스트 행은 이 데몬의 표를 읽는다. 에이전트의 `thread_list`·`thread_read`는 `full=true`일 때만 이 값을 싣는다(기본 brief 응답 `threads_mcp._brief_thread`는 `muted`처럼 빼고, 바꾸는 도구는 없다) |
-| 변경 감지 | 패널의 목록 커서 `rev`(claunch-8aw16.9)는 응답 해시라서 토글 직후 바뀐다. 쓰레드 페이지의 `stamp()`는 표의 id 목록을 집계에 넣는다. 한 쓰레드를 빼고 다른 쓰레드를 넣어 개수가 같아도 바뀐다 |
+| 변경 감지 | 패널의 목록 커서 `rev`(claunch-8aw16.9, claunch-6vnkx)는 응답이 그리는 값들(저장소 stamp·게이트 서명·QA 링크·원격 게스트·hold)의 해시라서 즐겨찾기 토글 직후 저장소 stamp가 움직여 커서도 바뀐다. 쓰레드 페이지의 `stamp()`는 표의 id 목록을 집계에 넣는다. 한 쓰레드를 빼고 다른 쓰레드를 넣어 개수가 같아도 바뀐다 |
 | 삭제 | `delete_thread`, `delete_owner`, `remote_guest_drop`이 같은 트랜잭션에서 표의 행도 지운다. `remote_guest_drop`은 같은 id의 다른 `remote_guests` 행과 로컬 `threads` 행이 모두 없을 때만 지운다 |
 | 세션 쓰레드 패널 | 쓰레드 헤더의 「☆ 즐겨찾기」/「★ 즐겨찾기」 버튼이 로컬 경로로 보낸다. 목록 행에는 ★가 붙는다. 다른 데몬 멤버의 패널(`.th-remote`)에서는 버튼을 숨긴다 |
 | 쓰레드 페이지 | tree·newest 목록 행마다 ☆/★(행 안의 `role=button` span). 「★ 즐겨찾기만」은 받은 index 답을 걸러 그리므로 데몬에 다시 묻지 않는다. 세션을 가로질러 모으고, 닫힌 쓰레드도 닫힘 표시와 함께 남긴다(사용자 결정 d-closed). 「안 읽은 것만」과 함께 켜면 두 조건을 모두 만족하는 행만 남는다 |
