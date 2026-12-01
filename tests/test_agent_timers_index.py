@@ -29,9 +29,11 @@ def scanned(monkeypatch):
     calls = []
     real = Path.glob
 
-    def spy(self, pattern):
+    def spy(self, pattern, **kw):
+        # Python 3.14's rglob calls glob(..., case_sensitive=..., recurse_symlinks=...);
+        # conftest teardown runs one while this spy is installed.
         calls.append(pattern)
-        return real(self, pattern)
+        return real(self, pattern, **kw)
 
     monkeypatch.setattr(Path, "glob", spy)
     return calls
