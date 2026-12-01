@@ -640,8 +640,19 @@ _BRIEFING_NAMED_CAP = 12
 #: roster.
 _BRIEFING_NAMED_ROLES = ("leader", "reviewer")
 
-#: Worker rescan cadence while messages are pending (seconds).
+#: Worker rescan cadence (seconds). A pass over the roster runs on a tick
+#: only when something the pass depends on changed since the last one
+#: (:meth:`MeshManager._delivery_key`); this is how long an idle mesh waits
+#: between two passes anyway, to cover the changes no counter sees -- a held
+#: member's respawn, a dead one coming back (claunch-0mgbu).
 _POLL = 1.0
+
+#: The interval that bounded rescan above keeps for an idle mesh (seconds):
+#: with nothing appended, no roster or session change, and nothing owed, the
+#: delivery worker visits the roster this often instead of every tick. On a
+#: 4,540-member mesh an idle visit is the whole cost of the worker and its
+#: only answer is "nothing to do" (claunch-0mgbu).
+_QUIET_PASS = 30.0
 
 #: Peer flush retry backoff after a failure (seconds, doubling to the cap).
 _PEER_BACKOFF_BASE = 5.0
@@ -11647,7 +11658,59 @@ class MeshManager:
             return
         self._workers[name] = asyncio.ensure_future(self._worker(self._meshes[name]))
 
+    @staticmethod
+    def _delivery_key(mesh: Mesh) -> tuple:
+        """What a delivery pass assumes has not changed between two ticks.
+
+        The spend this answers (claunch-0mgbu): on the ``claunch`` mesh the
+        roster is 4,540 members while the log grows by two messages a minute,
+        so nearly every pass over it can only re-learn that there is nothing
+        to deliver.
+
+        Read as a whole, not by length alone. ``next_seq`` moves on every
+        message appended here; ``len`` moves on one a guest's sync appends,
+        whose sequence the authority owns; and the tail's id is what catches
+        the tick that appends one message while another leaves the list --
+        the length is unchanged then, and a pass skipped on the length alone
+        would hold the new message a tick. ``_Roster.epoch`` is the
+        process-wide count of roster changes, so the members who can be
+        delivered to at all (a join, a leave, a rename) change it.
+
+        ``provisional`` is part of the log for this purpose (claunch-0mgbu
+        review): :meth:`Mesh.pending` hands its entries to delivery exactly
+        like sequenced ones, and the fast path (:meth:`peer_deliver_accept`)
+        parks a message there without touching ``messages``, ``next_seq`` or
+        the roster. A key that read only the sequenced log would hold that
+        message for up to ``_QUIET_PASS``. Its own length and tail id are
+        read for the same reason the log's are: a fold and an append inside
+        one tick leaves the count alone.
+
+        ``def_rev`` is the definition revision -- a join, a rename, a policy
+        or link change, and on a mirror the roster a sync adopts wholesale
+        (:meth:`peer_sync_accept`). Those are the changes that alter what
+        delivery would do to a member whose row is otherwise the same.
+
+        What it deliberately leaves out: the session registry. A member whose
+        terminal comes back without touching the roster (a crash respawn, not
+        a held member's wake -- that one says it is owed and keeps every tick
+        visiting) is what the periodic pass is for. Counting sessions here
+        would put every session created or dropped on THIS daemon, on any
+        mesh, back to a full roster pass.
+        """
+        log_msgs = mesh.messages
+        tail = str(log_msgs[-1].get("id") or "") if log_msgs else ""
+        fast = mesh.provisional
+        fast_tail = str(fast[-1].get("id") or "") if fast else ""
+        return (mesh.next_seq, len(log_msgs), tail, len(fast), fast_tail,
+                _Roster.epoch, mesh.def_rev, len(mesh.members))
+
     async def _worker(self, mesh: Mesh) -> None:
+        # The state the last pass looked at and when it ran, so a tick that
+        # changed nothing and left nothing owed skips the roster entirely
+        # (claunch-0mgbu). ``pass_key`` is None while something is still owed
+        # -- then every tick visits, exactly as before.
+        pass_key: Optional[tuple] = None
+        pass_at = 0.0
         try:
             while True:
                 try:
@@ -11657,16 +11720,34 @@ class MeshManager:
                     pass
                 if time.monotonic() - mesh.last_append < self.settle:
                     continue  # burst still settling; coalesce
-                for handle in list(mesh.members):
-                    member = mesh.members.get(handle)
-                    if member is None or not self._is_local(mesh, member):
-                        continue
-                    try:
-                        await self._deliver_to(mesh, member)
-                    except Exception:  # noqa: BLE001 — one member must not stall the mesh
-                        log.exception(
-                            "mesh %r: delivery to %r failed", mesh.name, handle
-                        )
+                key = self._delivery_key(mesh)
+                # Nothing appended since the last pass, no roster change, and
+                # that pass left nothing undelivered: visiting the roster
+                # could only re-learn that. Only the visit is skipped -- the
+                # peer duties below run on this tick as they always did --
+                # and _QUIET_PASS still buys a visit, for the state changes
+                # no counter sees.
+                quiet = (pass_key == key
+                         and time.monotonic() - pass_at < _QUIET_PASS)
+                if not quiet:
+                    owed = False
+                    for handle in list(mesh.members):
+                        member = mesh.members.get(handle)
+                        if member is None or not self._is_local(mesh, member):
+                            continue
+                        try:
+                            if await self._deliver_to(mesh, member):
+                                owed = True
+                        except Exception:  # noqa: BLE001 — one member must not stall the mesh
+                            log.exception(
+                                "mesh %r: delivery to %r failed", mesh.name, handle
+                            )
+                            owed = True  # unknown state: keep visiting
+                    # Taken BEFORE the pass: a stranded report is itself an
+                    # append, and a key read after it would differ from every
+                    # later tick's and never skip again.
+                    pass_key = None if owed else key
+                    pass_at = time.monotonic()
                 if mesh.rename_notice and self.peer_transport is not None:
                     try:
                         await self._flush_rename_notice(mesh)
@@ -11814,7 +11895,21 @@ class MeshManager:
 
     async def _deliver_to(
         self, mesh: Mesh, member: Member, *, force: bool = False
-    ) -> None:
+    ) -> bool:
+        """Type what ``member`` is owed, if anything is deliverable now.
+
+        True means the visit was *inconclusive for a live recipient*: the
+        message is still owed and a later pass may be able to type it (the
+        block is waiting on the member's turn, the batching window, the
+        pacing gap, a human's hold, or a paste that did not land). The
+        delivery worker keeps visiting the roster every tick while any member
+        says that, and skips the roster only when the last pass said False
+        for every one of them (claunch-0mgbu). False also covers the cases
+        no later pass changes on its own: nothing addressed to the member,
+        an acknowledgement taken on record, and a member whose terminal is
+        gone -- that one is woken or reported, and the periodic pass picks it
+        up again after a respawn.
+        """
         try:
             session: Optional[AnySession] = self.manager.get(member.session)
         except ManagerError:
@@ -11822,7 +11917,7 @@ class MeshManager:
         gone = session is None or session.exited
         log_shape = (len(mesh.messages), len(mesh.provisional))
         if gone and not force and mesh._stranded_scan.get(member.handle) == log_shape:
-            return  # nothing appended since the last look at this dead member
+            return False  # nothing appended since the last look at this dead member
         pending = mesh.pending(member.handle)
         if not pending:
             # This scan has established that nothing in the log up to here is
@@ -11843,13 +11938,15 @@ class MeshManager:
         ):
             # Nothing but acknowledgements on a mesh that keeps receipts on
             # record: taken as read without a paste, a turn, or a wake-up.
-            return
+            return False
         if gone and pending and self._asleep(member.session):
             # A held recipient is not gone, only asleep (claunch-5l35i): wake
             # it, and the pass after the respawn delivers as usual. No
             # stranded report -- nobody is waiting on a closed terminal.
+            # Owed: the respawn is what the next visit is for, and it does
+            # not change any counter the delivery key reads.
             self.manager.wake_soon(member.session, by="mesh")
-            return
+            return True
         if gone:
             if pending:
                 # Hold until respawn (same name, same cursor) — and tell
@@ -11867,14 +11964,14 @@ class MeshManager:
             mesh._stranded_scan[member.handle] = (
                 len(mesh.messages), len(mesh.provisional)
             )
-            return
+            return False
         mesh._stranded_scan.pop(member.handle, None)
         # Seeing a live recipient re-arms warnings even when its queue is empty.
         if mesh.stranded_told.pop(member.handle, None) is not None:
             self._persist_cursors(mesh)
         if not pending:
             mesh._first_pending.pop(member.handle, None)
-            return
+            return False
         assert session is not None
         # ``force`` is a human at the dashboard saying "type it in now" (see
         # :meth:`flush_session`). It drops THIS gate — the gate exists to keep
@@ -11900,7 +11997,7 @@ class MeshManager:
         # same dashboard pressing "deliver now", and a hold you can no longer
         # get out of is a trap, not a setting.
         if not force and session.delivery_held():
-            return  # held by a human until they say otherwise
+            return True  # held by a human until they say otherwise
         # The batching window (delivery strategy ``window``, claunch-2ybw3.6):
         # a block whose strategy is a window waits until its oldest message
         # has been pending ``window_secs``, so what arrives meanwhile rides
@@ -11912,7 +12009,7 @@ class MeshManager:
         strategy = delivery_strategy.resolve_mesh(mesh.policy, types, role)
         window = self._window_gate(mesh, member, pending, strategy, force)
         if window is None:
-            return  # window: still collecting this recipient's block
+            return True  # window: still collecting this recipient's block
         if not force and (
             session.status() != STATUS_IDLE or session.keyboard_busy()
         ):
@@ -11924,7 +12021,7 @@ class MeshManager:
                 mesh._first_pending.get(member.handle, time.monotonic()),
             )
             if held < self.busy_hold:
-                return  # idle-gate: don't interleave with a running turn
+                return True  # idle-gate: don't interleave with a running turn
         # Pacing, and deliberately LAST of the automatic gates: it is the one
         # that still binds after the idle-gate has given up and decided to
         # type into a running turn. That is the whole point — ``busy_hold``
@@ -11939,7 +12036,7 @@ class MeshManager:
         if not force:
             gap = self.paced_for(mesh, member.handle)
             if gap > 0:
-                return  # paced: the last delivery into this terminal is recent
+                return True  # paced: the last delivery to this terminal is recent
         block = format_delivery(
             mesh.name, member.handle, pending,
             origins=self._delivery_origins(mesh, pending),
@@ -11958,7 +12055,7 @@ class MeshManager:
                     **{k: v for k, v in window.items() if k != "idle_from"}):
             delivered = await session.deliver(block, force=force)
         if not delivered:
-            return  # undelivered: hold the cursor, the next tick retries
+            return True  # undelivered: hold the cursor, the next tick retries
         self._mark_delivered(mesh, member, pending)
         self._record_receipts(mesh, member.handle, pending)
         self._watch_delivered_responses(mesh, member.handle, pending)
@@ -11979,6 +12076,7 @@ class MeshManager:
             "mesh %r: delivered %d message(s) to %r (session %r)",
             mesh.name, len(pending), member.handle, member.session,
         )
+        return False
 
     def _note_delivered(self, member: Member, pending: List[dict]) -> None:
         """Tell :attr:`delivered_hooks` what was just typed into ``member``'s
