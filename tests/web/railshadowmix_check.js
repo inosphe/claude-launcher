@@ -245,9 +245,12 @@ const remote = (session, machine) => ({
   session, handle: session, role: "worker", roles: ["worker"], local: false, machine,
 });
 served = { sessions: [
-  { name: "s1", status: "idle", profile: "nc", parent: null, cwd: "C:/w" },
-  { name: "s2", status: "exited", profile: "nc", parent: null, cwd: "C:/w" },
-  { name: "s3", status: "idle", profile: "nc", parent: null, cwd: "C:/w" },
+  { name: "s1", status: "idle", profile: "nc", parent: null, cwd: "C:/w",
+    created_at: "2026-11-01T09:00:00Z" },
+  { name: "s2", status: "exited", profile: "nc", parent: null, cwd: "C:/w",
+    created_at: "2026-11-02T09:00:00Z" },
+  { name: "s3", status: "idle", profile: "nc", parent: null, cwd: "C:/w",
+    created_at: "2026-11-03T09:00:00Z" },
 ] };
 const MESHES = [
   { name: "alpha", project: "default",
@@ -388,11 +391,11 @@ const tabShadows = () => tabs().flatMap((t) => t._groupRows)
   await ctx.refresh({ cached: true });
   check("ungrouped, there is no tab strip",
         [tabBar.classes.has("hidden"), tabs().length], [true, 0]);
-  /* Ended rows draw below the live ones (railOrderKey, claunch-cnml9); these
-     fixtures carry no output time, so the live pair ties on the name. */
-  check("ungrouped, local rows stay loose at the top, ended rows below them",
+  /* Ended rows draw where their creation puts them, not below the live ones
+     (railOrderKey, claunch-ngj1f): s2 was born between s1 and s3. */
+  check("ungrouped, local rows stay in creation order with the ended row in it",
         list.kids.filter((n) => n.dataset.name).map((n) => n.dataset.name),
-        ["s1", "s3", "s2"]);
+        ["s1", "s2", "s3"]);
   check("and the shadows trail them, one group per daemon",
         groups().map((g) => [g.dataset.group, g.dataset.value,
                              g.querySelector(".session-group-name").text]),
