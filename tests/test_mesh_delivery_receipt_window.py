@@ -128,8 +128,10 @@ def test_the_default_policy_classifies_and_delivers_as_before(tmp_path, home):
         assert _rows("receipt") == []
         assert mesh.receipts == {}
         assert all(w.get("kind") != "receipt" for w in mesh.response_watches.values())
-        doc = json.loads((tmp_path / "mesh" / "team" / "cursors.json").read_text())
-        assert "receipts" not in doc
+        # Nothing persisted says a receipt: read it the way a restart does.
+        fresh = MeshManager(_manager(), root=tmp_path / "mesh")
+        fresh.load_all()
+        assert fresh.get("team").receipts == {}
 
     asyncio.run(run())
 
