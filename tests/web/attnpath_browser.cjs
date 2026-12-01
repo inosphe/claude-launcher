@@ -869,7 +869,17 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
       assert.deepEqual(sumPuts, [{ enabled: false }]);
       assert.equal(await checked(), true, "the refused save leaves the setting as it was");
       assert.match(await pg.$eval("#ap-notice", (e) => e.textContent), /요약 생성 설정을 저장하지 못했습니다: 저장할 수 없습니다/);
+      // a ledger frame redraws the picture: the reason stays on the notice line
       mode = "base";
+      const frames = await pg.evaluate(() => window.attnPath.st.refreshes || 0).catch(() => 0);
+      await pg.evaluate(() => window.attnPath.refresh());
+      await pg.waitForFunction((n) => (window.attnPath.st.refreshes || 0) > n, frames);
+      assert.match(await pg.$eval("#ap-notice", (e) => e.textContent), /요약 생성 설정을 저장하지 못했습니다/, "the save error survives a ledger frame");
+      assert.equal(await pg.$eval("#ap-notice", (e) => e.hidden), false);
+      // a save that goes through takes the reason away
+      await pg.click("#ap-sum-on");
+      await pg.waitForFunction(() => document.querySelector("#ap-notice").hidden && !document.querySelector("#ap-sum-on").disabled);
+      assert.equal(await checked(), false);
       for (let i = errors.length - 1; i >= 0; i--) if (/status of 400/.test(errors[i])) errors.splice(i, 1);
       await pg.close(); await c.close();
     }

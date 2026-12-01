@@ -1571,9 +1571,7 @@ function draw() {
   const un = Object.entries(m.unresolved);
   $("#ap-unresolved").textContent = un.length ? `미확인 참조(그리지 않음): ${un.map(([k, n]) => `${k} ${n}`).join(" · ")}` : "";
   drawWaits(m.openWaits, m.since, m.until, m.answered);
-  const notice = $("#ap-notice");
-  notice.hidden = !(st.notes && st.notes.length);
-  notice.textContent = (st.notes || []).join(" · ");
+  drawNotice();
   animate(before);
 }
 
@@ -1617,8 +1615,8 @@ function drawWaits(waits, since, until, done = []) {
 
 /* The summary switch (claunch-64kom): the context summary's own setting
    (daemon.ctxsum, GET/PUT /api/ctxsum), the one the old page's settings
-   line writes. It is read at mount and on 새로 고침, not on every ledger
-   frame: that answer also carries the budget and the targets. The daemon
+   line writes. It is read once the first read of the picture is done and on 새로 고침,
+   not on every ledger frame: that answer also carries the budget and the targets. The daemon
    sets enabled_at only when the setting turns from off to on, so a second
    "on" while it is on (a double click, two windows) starts nothing again. */
 async function send(method, path, body) {
@@ -1632,6 +1630,15 @@ async function send(method, path, body) {
   if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
   return d;
 }
+// The notice line holds the picture's notes and the switch's save error: a
+// ledger frame redraws the picture, and the error stays until the next save
+// or read of the setting replaces it.
+function drawNotice() {
+  const lines = (st.notes || []).concat(st.sumError ? [st.sumError] : []);
+  const notice = $("#ap-notice");
+  notice.hidden = !lines.length;
+  notice.textContent = lines.join(" · ");
+}
 function drawSummary() {
   const box = $("#ap-sum-on"), label = $("#ap-sum-state");
   if (!box) return;
@@ -1644,8 +1651,10 @@ async function loadSummary() {
   try {
     const d = await get("ctxsum");
     st.sum = !!(d && d.settings && d.settings.enabled);
+    st.sumError = "";
   } catch { st.sum = null; }   // an older daemon or no answer: the switch stays disabled
   drawSummary();
+  drawNotice();
 }
 async function saveSummary(on) {
   if (st.sumSaving) return;
@@ -1654,13 +1663,13 @@ async function saveSummary(on) {
   try {
     const d = await send("PUT", "ctxsum", { enabled: on });
     st.sum = !!(d && d.settings && d.settings.enabled);
+    st.sumError = "";
   } catch (e) {
-    const n = $("#ap-notice");
-    n.hidden = false;
-    n.textContent = `요약 생성 설정을 저장하지 못했습니다: ${e.message}`;
+    st.sumError = `요약 생성 설정을 저장하지 못했습니다: ${e.message}`;
   } finally {
     st.sumSaving = false;
     drawSummary();
+    drawNotice();
   }
 }
 
