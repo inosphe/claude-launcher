@@ -1491,8 +1491,12 @@ steps:
     # 이유는 잘린 게이트가 「빨강」으로 보이면서 실제로는 판정이 없는
     # 것이고, 없는 판정은 늦은 판정보다 나쁘기 때문이다. 이 값은 비용이
     # 내려가면 되돌릴 자리다 — claunch-bl0e가 그 비용을 재고 있다.
+    #
+    # --budget 0은 표적 실행의 시간 예산(claunch-hnv43)을 끈다. 예산이 실패 없이
+    # 실행을 끊으면 exit 2(판정 불가)인데, 이 v1 게이트는 그것을 실패로 읽는다.
+    # v1은 폐기 예정이고, 제거될 때까지 이 게이트는 예산 이전과 같이 동작한다.
     verify:
-      command: 'uv run --no-sync python tools/changed_tests.py --base auto'
+      command: 'uv run --no-sync python tools/changed_tests.py --base auto --budget 0'
       timeout: 1800
     next: commit
 
