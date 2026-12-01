@@ -71,16 +71,13 @@ class Driver:
     def back_to_picker(self):
         """Leave a just-finished dispatch and come back to the picker.
 
-        After the in-run call returns the loop opens the stop gate (300 s
-        window) then sleeps on board-watch. Expire the gate, end the board
-        wait with a probe that reports a change, and report coordinate so the
-        picker stands again.
+        After the in-run call returns the loop sleeps on board-watch. End that
+        wait with a probe that reports a change, then report coordinate so the
+        picker stands again. There is no stop gate between them.
         """
-        if [c for c in self.refresh()["choices"] if c.get("label") == "stop-intake"]:
-            self.tick(self.kw["now"] + 301)
         if self.refresh().get("waits"):
             self.tick(self.kw["now"] + 301, probe_runner=lambda probe, cwd: (0, "changed"))
-        self.report("coordinate", value={"stop_request": ""})
+        self.report("coordinate")
         assert [c for c in self.refresh()["choices"] if c.get("label") == "picker"]
 
     def jobs(self):
@@ -104,7 +101,7 @@ def test_fresh_run_starts_with_empty_jobs(d):
 
 
 def test_picker_fields_reject_action_outside_list(d):
-    d.report("coordinate", value={"stop_request": ""})
+    d.report("coordinate")
     with pytest.raises(runtime.FlowError):
         d.pick("issue", {"issue": "job-A", "action": "bogus"})
     # the run is unchanged: the picker is still the open choice
@@ -112,7 +109,7 @@ def test_picker_fields_reject_action_outside_list(d):
 
 
 def test_picker_dispatches_into_coordinate_issue(d):
-    d.report("coordinate", value={"stop_request": ""})
+    d.report("coordinate")
     d.pick("issue", {"issue": "job-A", "action": "investigate"})
     # the compile-time call expanded: register runs first, then investigate
     assert d.find("tasks", "register")
@@ -122,7 +119,7 @@ def test_picker_dispatches_into_coordinate_issue(d):
 
 
 def test_complete_without_review_is_rejected(d):
-    d.report("coordinate", value={"stop_request": ""})
+    d.report("coordinate")
     d.pick("issue", {"issue": "job-A", "action": "complete"})
     d.report("register", value={"key": "b#job-A"})
     # no reviewed record yet: the gate routes to review-result, never to closed
@@ -132,7 +129,7 @@ def test_complete_without_review_is_rejected(d):
 
 
 def test_complete_after_review_reaches_closed(d):
-    d.report("coordinate", value={"stop_request": ""})
+    d.report("coordinate")
     # review first: review-result pushes the reviewed record
     d.pick("issue", {"issue": "job-A", "action": "review"})
     d.report("register", value={"key": "b#job-A"})
@@ -148,7 +145,7 @@ def test_complete_after_review_reaches_closed(d):
 def test_review_that_asked_for_rework_does_not_open_the_gate(d):
     # a review that found deficiencies and re-instructed the worker is not a
     # pass: it reports passed=False and records no reviewed evidence.
-    d.report("coordinate", value={"stop_request": ""})
+    d.report("coordinate")
     d.pick("issue", {"issue": "job-A", "action": "review"})
     d.report("register", value={"key": "b#job-A"})
     d.report("review-result", {"passed": False})
@@ -161,7 +158,7 @@ def test_review_that_asked_for_rework_does_not_open_the_gate(d):
 
 
 def test_resume_generation_key_is_a_second_record(d):
-    d.report("coordinate", value={"stop_request": ""})
+    d.report("coordinate")
     d.pick("issue", {"issue": "job-A", "action": "investigate"})
     d.report("register", value={"key": "b#job-A"})
     d.report("investigate")
@@ -205,18 +202,17 @@ def test_probe_exits_0_when_a_row_appears(tmp_path):
 
 
 def picker_prompts():
-    """The three prompts the delegation policy governs, in the picker.
+    """The prompts the delegation policy governs, in the picker.
 
     The picker is a variant of improv-coordinator-v2, so the same decisions
-    hold here: which work counts as a follow-up, which end-decision option is
-    taken, and that idle children are closed (claunch-09gbf, th-24a213,
-    claunch-09gbf.1). These pin the decision, not the sentence.
+    hold here: which work counts as a follow-up and which end-decision option
+    is taken (claunch-09gbf, th-24a213, claunch-09gbf.1). These pin the
+    decision, not the sentence.
     """
     data = yaml.safe_load(PICKER.read_text(encoding="utf-8"))
     return {
         "assign": data["procedures"]["coordinate-issue"]["nodes"]["assign"]["prompt"],
         "coordinate": data["nodes"]["coordinate"]["prompt"],
-        "summary": data["nodes"]["summary"]["prompt"],
     }
 
 
@@ -258,14 +254,7 @@ def test_picker_coordinate_takes_the_childs_end_decision_from_followup():
     assert "유휴 자식을 남기지 않는다" in prompt
 
 
-def test_picker_summary_closes_idle_children_with_end():
-    prompt = picker_prompts()["summary"]
-    assert "후속이 없는 자식" in prompt
-    assert "end로 닫혀 있었는지 확인" in prompt
-    assert "남아 있으면 end로 정리한다" in prompt
-
-
-@pytest.mark.parametrize("place", ["assign", "coordinate", "summary"])
+@pytest.mark.parametrize("place", ["assign", "coordinate"])
 def test_each_picker_policy_prompt_carries_the_context_minimization_rule(place):
     prompt = picker_prompts()[place]
     assert "맥락 최소화" in prompt

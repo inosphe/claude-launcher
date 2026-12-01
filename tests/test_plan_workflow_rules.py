@@ -59,7 +59,7 @@ def test_coordinator_plan_rule_is_delivered_and_names_real_tools():
     """claunch-6sk66: the coordinator routes user alignment by question kind."""
     doc = _coordinator()
     r = doc["rules"]["coordinator-plan"]
-    nodes = ["align", "coordinate", "investigate", "assign", "review-result", "summary"]
+    nodes = ["align", "coordinate", "investigate", "assign", "review-result"]
     assert r["deliver"] == nodes
     known = set(doc["nodes"]) | {n for p in doc["procedures"].values() for n in p["nodes"]}
     assert set(nodes) <= known
@@ -72,9 +72,9 @@ def test_coordinator_plan_rule_is_delivered_and_names_real_tools():
 
 def test_coordinator_plan_rule_keeps_workflow_branches_on_cflow_ask():
     doc = _coordinator()
-    # the three workflow branches stay cflow asks
+    # the remaining workflow branch (defer) stays a cflow ask
     body = yaml.safe_dump(doc, allow_unicode=True)
-    assert body.count("call: ask-user") >= 2
+    assert body.count("call: ask-user") >= 1
 
 
 def test_coordinator_prompts_point_at_the_rule():
