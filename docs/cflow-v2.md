@@ -2763,12 +2763,13 @@ th-c35a1d). 진입의 `tests-measure`가 `measure: preview | targeted`와 함께
 실패하면 `tests-measure-fallback`) `data.work_measure`에 세우고, `work-launch`가 그
 값을 `data.work_launch.launch`로 옮긴다. `implement`는 그 값이 false(preview)면
 표적 실행을 띄우지 않고, true(targeted)면 지금처럼 구현 끝에 띄운다
-(claunch-fnu6g.8의 이득). 두 계산(구현 앞, tests-gate 진입)이 갈릴 수 있다 —
-구현 뒤에 대상이 움직여 targeted→preview로 뒤집히면 구현의 표적 실행과
-preview_land가 함께 서고, 그 실행의 영수증은 쓰이지 않는다. 이 한 갈래만
-문면이 「한 번 더 돌지 않는다」의 예외다. `done`·`pid` 고정 경로도
-`preview-launch.*`와 `targeted-launch.*`로 갈라 두 프로시저가 같은 파일을 재지
-않는다.
+(claunch-fnu6g.8의 이득). 두 계산의 입력은 같다 — work 노드의 `flow_call`이
+`branch-setup`의 `mode`·`base`를 `with`로 넘기고 `work-measure`가 그것을
+`tests-measure`에 그대로 준다. 그래서 남는 갈래는 하나뿐이다: 구현 뒤에 대상이
+움직여 targeted→preview로 뒤집히면 구현의 표적 실행과 preview_land가 함께 서고,
+그 실행의 영수증은 쓰이지 않는다. 이 한 갈래만 문면이 「한 번 더 돌지 않는다」의
+예외다. `done`·`pid` 고정 경로도 `preview-launch.*`와 `targeted-launch.*`로 갈라
+두 프로시저가 같은 파일을 재지 않는다.
 
 `keep-continue`는 착지 트리 측정(`tools/preview_land.py`, `measure: preview`) 회차에만 선다(claunch-az237.8.3, claunch-dkoie): 옵션의 `when`이 `data.tests_measure.measure == 'preview'`를 요구하고, 이 문은 `tests-preview` 프로시저만 안는다. `tools/changed_tests.py`로 재는 회차는 결과 대기를 헤더바의 Defer로 한다. `targeted-test`가 그 명령에 `--defer-aware`를 붙이고(measure=preview 회차는 붙이지 않는다), 사람이 Defer를 누르면 실행 중이든 창을 기다리는 중이든 루트는 러너에 창이나 대기 자리를 넘기고 exit 75로 끝난다. `targeted-test`는 그때 `deferred {done, pid, reason, by}`(러너의 done 파일·pid, 빈 사유는 `(none)`)로 끝나고, `tests-gate`의 catch `deferred`가 같은 `test-continued`로 보낸다. pending_tests·pending_max·착지 요청의 계약은 그대로다. 대기 중 실행의 Defer는 요청이 `defer_queued`를 보낸 실행에만 열리고(`daemon/window.py` `judge`·`handoff`, `test_window.defer_waiting`), 이 변경 전의 데몬에서는 거절된다. preview_land 실행을 러너에 넘기는 확장은 claunch-az237.8의 후속 이슈다.
 실행 중인 표적 테스트나 통합 요청 직전 재측정을 사람이 생략하는 런의 선택(`test-skip-gate`, claunch-dsr4o; `integration-test-skip-gate`, claunch-h1xil)은 claunch-az237.8.1에서 없어졌다. 그 생략은 세션 헤더바·Window 페이지의 window 판정(skip/reject)이고, 판정된 실행의 exit 코드와 영수증 `human_verdict`를 `targeted-test`(재측정이면 `integration-validation`)가 읽는다.

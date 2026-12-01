@@ -35,6 +35,17 @@ data:
   # implement(또는 slice-merge)의 보고. return이 이 값을 그대로 돌려준다.
   work_report: {}
 
+params:
+  # work-measure가 부르는 tests-measure의 입력이다(claunch-dkoie). 부모
+  # (improv-worker-v2의 work 노드)가 branch-setup의 mode·base를 넘긴다 —
+  # 부모의 tests-gate 진입 계산과 같은 입력이어야 두 계산이 같은 답을 낸다.
+  # 특히 stacked 자식이 upstream 없이 도는 회차에서는 기본 base(master)와
+  # 부모의 기준(부모 스택 브랜치)이 갈려, 구현이 표적 실행을 띄우고
+  # tests-preview가 preview_land를 또 띄우는 중복이 남는다. 기본값은 부모가
+  # 넘기지 않는 옛 호출자를 위한 것이고, 그때는 tests-measure의 기본과 같다.
+  mode: {type: str, default: ""}
+  base: {type: str, default: master}
+
 procedures:
   work-launch:
     description: >-
@@ -286,14 +297,19 @@ nodes:
 body:
   # 회차의 측정 종류를 구현 앞에서 한 번 잰다(claunch-dkoie, 완료 기준 5). 부모
   # (improv-worker-v2)는 work가 돌아온 뒤 tests-gate의 진입에서 같은 계산을 한 번
-  # 더 한다. 구현이 그 계산 없이 표적 실행을 띄우면 preview 회차에도 자기 트리
-  # 측정이 돌고, 부모의 preview_land 실행이 같은 모듈을 두 번 재게 된다 — 그
-  # 실행의 영수증은 아무도 읽지 않으면서 테스트 창을 먼저 잡는다. 계산이 실패하면
+  # 더 한다. 두 계산이 같은 답을 내려면 입력이 같아야 하므로, 이 계산은 부모가
+  # 넘긴 params.mode·params.base(branch-setup의 값)를 쓴다 — 기본값(master)에
+  # 기대면 stacked 자식이 upstream 없이 도는 회차에서 부모와 갈린다. 구현이 그
+  # 계산 없이 표적 실행을 띄우면 preview 회차에도 자기 트리 측정이 돌고, 부모의
+  # preview_land 실행이 같은 모듈을 두 번 재게 된다 — 그 실행의 영수증은 아무도
+  # 읽지 않으면서 테스트 창을 먼저 잡는다. 계산이 실패하면
   # tests-measure-fallback이 보수적으로 preview를 세우고(부모와 같은 규칙),
   # work-launch가 그 값으로 런치 여부를 정한다.
   - id: work-measure
     try:
-      - {call: tests-measure, bind: work_measure}
+      - {call: tests-measure,
+         with: {mode: "$params.mode", base: "$params.base"},
+         bind: work_measure}
     catch:
       fail: {call: tests-measure-fallback, bind: work_measure}
   - {call: work-launch, bind: work_launch}

@@ -3581,8 +3581,13 @@ nodes:
       이 일감의 구현은 sub procedure `improv-work-v2`가 한다. 이 작업은 그 호출을
       열고, 호출된 런을 끝까지 진행한 뒤, 돌아온 값을 이 작업의 보고로 옮긴다.
 
-      1. 부른다: `flow_call`에 `procedure: improv-work-v2`(이 작업이 활성이면
-         `node`는 생략해도 된다). 대시보드 세션의 ⤷ sub 패널과 세션 카드에 호출이
+      1. 부른다: `flow_call`에 `procedure: improv-work-v2`, `with: {mode:
+         "${result['branch-setup'].value.mode}", base:
+         "${result['branch-setup'].value.base}"}`를 준다. 그 두 값은 이 런의
+         tests-gate 진입 계산이 쓰는 것과 같은 입력이다(claunch-dkoie) — 구현
+         앞의 측정(work-measure)이 부모와 같은 답을 내야 preview 회차에서
+         표적 실행이 겹치지 않는다. (이 작업이 활성이면
+         `node`는 생략해도 된다.) 대시보드 세션의 ⤷ sub 패널과 세션 카드에 호출이
          보인다. 사용자가 그 패널에서 이미 불렀으면 다시 부르지 않는다 —
          `flow_status`의 `calls`에 열린 호출이 있는지 먼저 본다.
       2. 진행한다: 호출된 런의 scope는 `flow_status`의 `calls[].scope`

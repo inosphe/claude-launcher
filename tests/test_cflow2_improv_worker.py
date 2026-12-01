@@ -5602,7 +5602,15 @@ def test_the_work_procedure_measures_before_implement():
     body = doc["body"]
     measure = body[0]
     assert measure["id"] == "work-measure"
-    assert measure["try"][0] == {"call": "tests-measure", "bind": "work_measure"}
+    call = measure["try"][0]
+    assert call["call"] == "tests-measure"
+    assert call["bind"] == "work_measure"
+    # the same inputs the parent's tests-gate passes: a stacked child without
+    # an upstream would otherwise measure against master here and against the
+    # stack branch there, and the duplicate comes back (thread m-88ac7552)
+    assert call["with"] == {"mode": "$params.mode", "base": "$params.base"}
+    assert doc["params"]["mode"]["default"] == ""
+    assert doc["params"]["base"]["default"] == "master"
     fallback = measure["catch"]["fail"]
     assert fallback["call"] == "tests-measure-fallback"
     assert fallback["bind"] == "work_measure", \
@@ -5621,6 +5629,26 @@ def test_the_work_procedure_measures_before_implement():
     assert "${data.work_launch.launch}" in impl
     assert "${data.work_launch.measure}" in impl
     assert "띄우지 않는다" in impl
+
+
+def test_the_work_measure_call_resolves_the_included_procedure():
+    """The call is statically expanded through the include; a definition that
+    stops compiling (a missing procedure, a changed signature) must fail here
+    rather than in a round."""
+    chart = layers.load("improv-work-v2")
+    under = [n.id for n in chart.nodes.values()
+             if n.id.startswith("work-measure.try.0")]
+    assert any(nid.endswith("/upstream") for nid in under), under
+    assert any(nid.endswith("/measure") for nid in under), under
+
+
+def test_the_work_call_receives_the_entry_inputs():
+    """The work node passes branch-setup's mode/base into the procedure, so
+    work-measure and the parent's tests-gate measure against the same target
+    (claunch-dkoie, thread m-88ac7552)."""
+    prompt = _safe_yaml(V2)["nodes"]["work"]["prompt"]
+    assert "${result['branch-setup'].value.mode}" in prompt
+    assert "${result['branch-setup'].value.base}" in prompt
 
 
 @pytest.mark.parametrize("measure,expected", [("preview", "no"), ("targeted", "yes")])
