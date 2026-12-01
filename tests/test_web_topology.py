@@ -815,6 +815,7 @@ CHECKS = [
         "railrowdelta_check.js",
         "railfilterdraw_check.js",
         "railslice_check.js",
+        "railsort_check.js",
         "railcontain_check.js",
         "railscroll_check.js",
         "railquiet_check.js",

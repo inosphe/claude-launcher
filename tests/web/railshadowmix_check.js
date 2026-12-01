@@ -188,7 +188,8 @@ const names = [
   "renderSessionGroupHeader", "syncSessionGroupTabSearch", "sessionGroupRowVisible",
   "syncSessionFilters",
   "sessionSearchText", "sessionMatchesSearch",
-  "recordProject", "sessionInCurrentProject", "railSessions",
+  "recordProject", "sessionInCurrentProject",
+  "railOrderKey", "railSortByOrder", "railSessions",
   "sessMeshes", "sessionMeshGroup", "sessionWorkspaceGroup", "sessionWorkspaceLabel",
   "sessionGroupValue", "shadowMeshGroup", "shadowGroupValue",
   "regroupDepths", "sessionGroupRows", "remoteRailRows", "shadowLineage",
@@ -387,9 +388,11 @@ const tabShadows = () => tabs().flatMap((t) => t._groupRows)
   await ctx.refresh({ cached: true });
   check("ungrouped, there is no tab strip",
         [tabBar.classes.has("hidden"), tabs().length], [true, 0]);
-  check("ungrouped, local rows stay loose at the top",
+  /* Ended rows draw below the live ones (railOrderKey, claunch-cnml9); these
+     fixtures carry no output time, so the live pair ties on the name. */
+  check("ungrouped, local rows stay loose at the top, ended rows below them",
         list.kids.filter((n) => n.dataset.name).map((n) => n.dataset.name),
-        ["s1", "s2", "s3"]);
+        ["s1", "s3", "s2"]);
   check("and the shadows trail them, one group per daemon",
         groups().map((g) => [g.dataset.group, g.dataset.value,
                              g.querySelector(".session-group-name").text]),

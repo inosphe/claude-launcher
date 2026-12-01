@@ -16715,27 +16715,54 @@ function lineageAncestors(base, list) {
   return out;
 }
 
-/* The sessions the rail draws: the cache, narrowed to the picked project,
-   plus the ancestors and descendants of those sessions that are filed under
-   another one (lineageAncestors, lineageDescendants).
+/* The one order the rail draws in (claunch-cnml9): live rows above ended
+   rows, then each by its newest output, then by name. The poll builds the
+   cache by concatenating the live answer and the ended page and appending
+   the stale rows neither answered; that insertion order is not a sort key,
+   and chaining the two answers' orders is what read as "sorting broke". A
+   row that never produced output (`last_output_at` absent) ranks after the
+   rows that did, inside its own half. */
+function railOrderKey(s) {
+  const exited = s.status === "exited" || s.exited === true;
+  const when = Date.parse(s.last_output_at || "");
+  return [exited ? 1 : 0, Number.isFinite(when) ? -when : Infinity,
+          String(s.name || "")];
+}
 
-   Rows are ordered by the position of their lineage's root session in `list`
-   (the daemon's creation order), so a row never stands above the family it
-   belongs to and appended kin never land at the end of the list
-   (claunch-20j1s.1). Rows under one root keep `list` order, which keeps the
-   root above its descendants for byLineage. */
+function railSortByOrder(list) {
+  return (list || [])
+    .filter(Boolean)
+    .map((s) => [s, railOrderKey(s)])
+    .sort((a, b) => {
+      const ka = a[1], kb = b[1];
+      if (ka[0] !== kb[0]) return ka[0] - kb[0];
+      if (ka[1] !== kb[1]) return ka[1] < kb[1] ? -1 : 1;
+      return ka[2] < kb[2] ? -1 : ka[2] > kb[2] ? 1 : 0;
+    })
+    .map(([s]) => s);
+}
+
+/* The sessions the rail draws: the cache in one order (railOrderKey), the
+   picked project's rows plus the ancestors and descendants of those filed
+   under another one (lineageAncestors, lineageDescendants).
+
+   A family stands where its best-ranked member stands, so a live session is
+   not dragged down because an ended ancestor sits far below it; kin rows
+   never land at the end of the list (claunch-20j1s.1). Rows under one root
+   keep that order, and byLineage still draws each root above its
+   descendants. */
 function railSessions(list = sessionsCache) {
-  const all = (list || []).filter(Boolean);
+  const all = railSortByOrder(list);
   const base = all.filter(sessionInCurrentProject);
   if (!currentProject || typeof lineageDescendants !== "function") return base;
-  const above = typeof lineageAncestors === "function" ? lineageAncestors(base, list) : [];
-  const kin = [...above, ...lineageDescendants(base, list)];
+  const above = typeof lineageAncestors === "function" ? lineageAncestors(base, all) : [];
+  const kin = [...above, ...lineageDescendants(base, all)];
   if (!kin.length) return base;
   const want = new Set(base.map((s) => s.name));
   for (const s of kin) want.add(s.name);
   const at = new Map(all.map((s, i) => [s.name, i]));
   const byName = new Map(all.map((s) => [s.name, s]));
-  const rootAt = (s) => {
+  const rootOf = (s) => {
     let cur = s;
     const seen = new Set([s.name]);
     while (cur.parent && cur.parent !== cur.name && byName.has(cur.parent)
@@ -16743,12 +16770,18 @@ function railSessions(list = sessionsCache) {
       seen.add(cur.parent);
       cur = byName.get(cur.parent);
     }
-    return at.get(cur.name);
+    return cur;
   };
-  return all
-    .map((s, i) => [s, i])
-    .filter(([s]) => want.has(s.name))
-    .map(([s, i]) => [s, rootAt(s), i])
+  const shown = all.filter((s) => want.has(s.name));
+  const groupAt = new Map();
+  for (const s of shown) {
+    const root = rootOf(s).name;
+    const i = at.get(s.name);
+    const cur = groupAt.get(root);
+    groupAt.set(root, cur === undefined || i < cur ? i : cur);
+  }
+  return shown
+    .map((s, i) => [s, groupAt.get(rootOf(s).name), i])
     .sort((a, b) => (a[1] - b[1]) || (a[2] - b[2]))
     .map(([s]) => s);
 }
