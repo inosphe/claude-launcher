@@ -1192,6 +1192,61 @@ def test_compiles_with_no_check_errors_and_only_accepted_warnings():
     assert warned <= ACCEPTED_WARNINGS, warned
 
 
+# -- do: run binding (claunch-s6559.1) ---------------------------------------
+
+
+def test_remote_setup_binds_the_landing_gates_into_data():
+    """remote-setup read two gates by transcribing their output in prose.
+    The engine now measures them at the node's entry and leaves the verdict
+    in ``data``; the names are read here and in the ``when:`` guards, so a
+    rename cannot land in one place only (s7435 plan-accept condition 2).
+
+    The fallback (condition 1) is part of the same shape: every exit code
+    the two commands can produce is in ``allow_exit``, so a gate verdict
+    never fails the node -- the agent path in the prompt takes over instead.
+    """
+    node = _chart().by_label("remote-setup")
+    assert "process.run" in node.get("effects")
+    entries = [op for op in node.get("do") or [] if op.get("op") == "run"]
+    shapes = sorted((e["into"], e["select"]["path"], tuple(e["allow_exit"]), e["at"])
+                    for e in entries)
+    assert shapes == sorted([
+        ("landing_target", "base.branch", (0, 1, 2), "enter"),   # --repo <worktree>
+        ("landing_target", "base.branch", (0, 1, 2), "enter"),   # no worktree
+        ("preflight", "ready", (0, 1), "enter"),                 # --cwd <worktree>
+        ("preflight", "ready", (0, 1), "enter"),                 # no worktree
+    ])
+    # both branches of the work-location guard are covered, so a round with
+    # no worktree still measures the same two gates
+    assert sorted((e["when"], e["into"]) for e in entries) == [
+        ("$data.workspace_move.worktree != null", "landing_target"),
+        ("$data.workspace_move.worktree != null", "preflight"),
+        ("$data.workspace_move.worktree == null", "landing_target"),
+        ("$data.workspace_move.worktree == null", "preflight"),
+    ]
+    assert [e["parse"] for e in entries] == ["json"] * 4
+
+
+def test_the_bound_gate_names_are_declared_in_one_place():
+    """An ``into`` path that no ``data:`` line declares is a typo the engine
+    only finds at run time; and a second declaration is a name defined
+    twice."""
+    doc = _safe_yaml(V2)
+    for name in ("landing_target", "preflight"):
+        assert set(doc["data"][name]) == {"code", "stdout", "stderr", "value", "selected"}
+    text = V2.read_text(encoding="utf-8")
+    for name in ("landing_target", "preflight"):
+        assert text.count(f"  {name}: {{code: null") == 1
+
+
+def test_remote_setup_reads_the_bound_values_and_keeps_the_hand_path():
+    prompt = _chart().by_label("remote-setup").get("prompt")
+    assert "data.landing_target" in prompt and "data.preflight.value" in prompt
+    # the fallback phrase the wired section must carry: an empty record means
+    # the agent runs the same commands by hand
+    assert "0a." in prompt
+
+
 def test_meta():
     meta = _chart().meta
     assert meta["default_role"] is None

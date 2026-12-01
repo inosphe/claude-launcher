@@ -1172,6 +1172,13 @@ def _collection_checks(chart: ir.Chart, nodes: List[ir.Node]) -> List[Finding]:
                                    f"{where}: the node is inside a subtree delegated to "
                                    f"{', '.join(remote)}; put collection effects on the "
                                    f"delegation root", n.id))
+            if kind == "run":
+                # ``run`` binds a command's record at its own ``into`` data
+                # path; it names no collection, so it has no address to
+                # resolve (claunch-s6559's vocabulary reached the checker only
+                # for the ``when``/``key`` expressions, and every chart that
+                # declared collections rejected its run entries)
+                continue
             spec = resolve(op.get("addr"), where, n.id, writing=kind != "consume")
             if spec is None:
                 continue
