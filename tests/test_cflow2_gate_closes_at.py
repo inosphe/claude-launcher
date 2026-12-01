@@ -77,8 +77,8 @@ def test_an_ask_under_a_timeout_carries_when_the_window_closes(tmp_path):
 
 
 def test_a_choice_under_a_timeout_carries_the_same_value(tmp_path):
-    """``choose`` is the other person gate, and ``improv-coordinator-v2``'s
-    ``stop-intake-deadline`` is exactly this shape (300 seconds around a
+    """``choose`` is the other person gate, and ``improv-leader-v2``'s
+    ``ahead-approval-deadline`` is exactly this shape (300 seconds around a
     ``chooser: [user, parent]`` choice)."""
     kw = _start(tmp_path, """
         body:

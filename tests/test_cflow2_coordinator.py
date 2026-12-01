@@ -88,6 +88,51 @@ def test_packaged_chart_checks_and_preserves_worker_default():
     assert not any(n.bind for n in c.nodes.values())
 
 
+def test_stop_gate_and_settlement_are_gone_from_both_definitions():
+    """The person's stop gate and the settlement chain it alone could reach are
+    removed; termination is the user's `claunch cflow2 abort` (claunch-47zmp)."""
+    root = layers.package_dir()
+    for name in ("improv-coordinator-v2.yaml", "improv-coordinator-picker-v2.yaml"):
+        text = (root / name).read_text(encoding="utf-8")
+        doc = yaml.safe_load(text)
+        for gone in ("stop-intake", "summary", "finish", "wait-finish", "final-check"):
+            assert gone not in doc["nodes"], (name, gone)
+        assert not doc.get("spec", {}).get("paths"), name
+        for gone in ("stop-intake", "stop_request", "settlement-before-finish"):
+            assert gone not in text, (name, gone)
+
+
+def test_bodies_keep_only_the_intake_loop():
+    root = layers.package_dir()
+    coordinator = yaml.safe_load(
+        (root / "improv-coordinator-v2.yaml").read_text(encoding="utf-8"))
+    body = coordinator["body"]
+    assert [b.get("id") if isinstance(b, dict) else b for b in body] == [
+        "align", "coordination"]
+    assert body[1]["group"]["do"]["loop"]["do"] == ["coordinate"]
+
+    picker = yaml.safe_load(
+        (root / "improv-coordinator-picker-v2.yaml").read_text(encoding="utf-8"))
+    coordination = next(b for b in picker["body"]
+                        if isinstance(b, dict) and b.get("id") == "coordination")
+    steps = coordination["loop"]["do"]
+    assert [s.get("id") if isinstance(s, dict) else s for s in steps] == [
+        "coordinate", "picker", "board-watch"]
+
+
+def test_every_packaged_v2_definition_compiles_and_checks_clean():
+    root = layers.package_dir()
+    paths = sorted(root.glob("*.yaml"))
+    assert paths, root
+    failures = {}
+    for path in paths:
+        compiled = frontend.compile_file(path, resolve_include=lambda n: root / f"{n}.yaml")
+        errors = [(f.code, f.node) for f in check.check(compiled) if f.level == "error"]
+        if errors:
+            failures[path.name] = errors
+    assert failures == {}
+
+
 def test_two_issues_keep_owner_and_completion_separate(d):
     for issue in ("job-A", "job-B"):
         d.fork(issue)
@@ -139,19 +184,18 @@ def test_definition_has_no_direct_implementation_path():
 
 
 def coordinator_prompts():
-    """The three prompts the delegation policy governs, from the packaged file.
+    """The prompts the delegation policy governs, from the packaged file.
 
     These assertions pin what each prompt *decides* -- which work counts as a
-    follow-up, which end-decision option it takes, and that idle children are
-    closed -- not the exact sentence. Rewording that keeps the decision passes;
-    dropping the decision fails (claunch-09gbf, th-24a213).
+    follow-up, which end-decision option it takes -- not the exact sentence.
+    Rewording that keeps the decision passes; dropping the decision fails
+    (claunch-09gbf, th-24a213).
     """
     text = (layers.package_dir() / "improv-coordinator-v2.yaml").read_text(encoding="utf-8")
     data = yaml.safe_load(text)
     return {
         "assign": data["procedures"]["coordinate-issue"]["nodes"]["assign"]["prompt"],
         "coordinate": data["nodes"]["coordinate"]["prompt"],
-        "summary": data["nodes"]["summary"]["prompt"],
     }
 
 
@@ -193,87 +237,25 @@ def test_coordinate_takes_the_childs_end_decision_from_followup():
     assert "유휴 자식을 남기지 않는다" in prompt
 
 
-def test_summary_closes_idle_children_with_end():
-    prompt = coordinator_prompts()["summary"]
-    assert "후속이 없는 자식" in prompt
-    assert "end로 닫혀 있었는지 확인" in prompt
-    assert "남아 있으면 end로 정리한다" in prompt
-    # The old rule (children tidy themselves by the mesh procedure) would leave
-    # two policies in the file.
-    assert "mesh 절차에 따라 정리한다" not in prompt
-
-
-@pytest.mark.parametrize("place", ["assign", "coordinate", "summary"])
+@pytest.mark.parametrize("place", ["assign", "coordinate"])
 def test_each_policy_prompt_carries_the_context_minimization_rule(place):
     prompt = coordinator_prompts()[place]
     assert "맥락 최소화" in prompt
     assert "다른 자식의 보고 본문" in prompt
 
 
-def test_user_gate_and_group_join_hold_shutdown(d):
+def test_reporting_coordinate_does_not_end_the_run(d):
+    """Reporting the intake task is not a termination: the loop takes another
+    round and the next `coordinate` stands (claunch-47zmp)."""
     d.fork("job-A")
     d.report("register", "job-A")
-    d.report("coordinate", value={"stop_request": "user asked to stop"})
-    with pytest.raises(runtime.FlowError):
-        d.choose("stop-intake", "drain")
-    d.choose("stop-intake", "continue", caller="user")
-    d.report("coordinate", value={"stop_request": "user asked again"})
-    d.choose("stop-intake", "drain", caller="user")
-    assert not [t for t in d.refresh()["tasks"] if t["label"] == "summary"]
-    with pytest.raises(runtime.FlowError, match="joining"):
-        d.fork("job-B")
-    d.choose("issue-action", "complete", "job-A")
-    d.report("review-result", "job-A")
-    d.report("closed", "job-A")
-    assert d.find("tasks", "summary")
-
-
-def test_stop_intake_gate_continues_after_five_minutes_unanswered(d):
-    """The intake-stop gate has a 300s window (claunch-o059g): unanswered it
-    takes the `continue` path -- a new intake round -- instead of holding the
-    run on a person who left the terminal."""
-    d.fork("job-A")
-    d.report("register", "job-A")
-    d.report("coordinate", value={"stop_request": "user asked to stop"})
-    opened = [c for c in d.refresh()["choices"] if c["label"] == "stop-intake"]
-    assert len(opened) == 1
-    # the window is the enclosing timeout node's, not the gate's own routing
-    # timeout (that one is the responder groups' deadline)
-    assert opened[0].get("gate", {}).get("timeout") is None
-    assert d.refresh()["waits"] == []
-    # 299s later the question still stands
-    d.tick(1000 + 299)
-    assert [c["label"] for c in d.st["choices"] if c["label"] == "stop-intake"] == ["stop-intake"]
-    # at the deadline the gate closes with no pick and the loop takes another
-    # round: the coordinate task is active again, nothing drained
-    d.tick(1000 + 300)
-    assert not [c for c in d.st["choices"] if c["label"] == "stop-intake"]
-    assert [t["label"] for t in d.st["tasks"]].count("coordinate") == 1
-    assert not [t for t in d.st["tasks"] if t["label"] in ("summary", "final-check")]
-    # the next round reaches the gate again -- one expiry does not drain it
-    d.report("coordinate", value={"stop_request": "still asking"})
-    assert [c["label"] for c in d.refresh()["choices"] if c["label"] == "stop-intake"] == [
-        "stop-intake"]
-
-
-def test_stop_intake_gate_answered_inside_the_window_still_drains(d):
-    """A person who answers within the 300s window keeps the old behaviour:
-    `drain` leaves the loop for the settlement, and the expired default never
-    runs."""
-    d.fork("job-A")
-    d.report("register", "job-A")
-    d.report("coordinate", value={"stop_request": "user asked to stop"})
-    d.tick(1000 + 60)
-    d.choose("stop-intake", "drain", caller="user")
-    d.tick(1000 + 400)  # past the deadline: nothing of the gate is left to fire
-    assert not [c for c in d.st["choices"] if c["label"] == "stop-intake"]
-    # the loop was left for the settlement: no intake round is running and the
-    # job member has not joined yet, so `summary` is still ahead
-    assert not [t for t in d.st["tasks"] if t["label"] == "coordinate"]
-    d.choose("issue-action", "complete", "job-A")
-    d.report("review-result", "job-A")
-    d.report("closed", "job-A")
-    assert d.find("tasks", "summary")
+    d.report("coordinate")
+    st = d.refresh()
+    assert st["status"] == "running"
+    assert d.find("tasks", "coordinate")
+    assert not [c for c in st["choices"] if c["label"] == "stop-intake"]
+    assert not [t for t in st["tasks"]
+                if t["label"] in ("summary", "final-check", "finish")]
 
 
 def test_member_failure_does_not_cancel_other_members(d):
@@ -320,7 +302,7 @@ def brief(problem, choices):
                                    "reverse_how": "test recovery"} for name in choices]}}
 
 
-def test_parallel_user_deferrals_and_final_confirmation(d):
+def test_parallel_user_deferrals_are_processed(d):
     for issue in ("job-A", "job-B"):
         d.fork(issue)
         d.report("register", issue)
@@ -337,19 +319,9 @@ def test_parallel_user_deferrals_and_final_confirmation(d):
     second = d.refresh()["asks"][0]
     runtime.approve(second["instance"], decision="defer", caller="user", **d.kw)
     d.report("deferred", "job-B")
-    d.report("coordinate", value={"stop_request": "user requested stop"})
-    d.choose("stop-intake", "drain", caller="user")
-    d.report("summary")
-    d.report("ask-frame", value=brief("end", ["finish", "hold"]))
-    runtime.approve(None, decision="hold", caller="user", **d.kw)
-    assert d.find("tasks", "wait-finish")
-    d.report("wait-finish")
-    d.report("ask-frame", value=brief("end again", ["finish", "hold"]))
-    runtime.approve(None, decision="finish", caller="user", **d.kw)
-    assert d.find("tasks", "final-check")
-    d.report("final-check")
-    d.report("finish")
-    assert d.refresh()["status"] == "done"
+    assert {j["issue"]: j["status"] for j in d.jobs()} == {
+        "job-A": "deferred", "job-B": "deferred"}
+    assert d.refresh()["status"] == "running"
 
 
 def test_board_probe_checks_identity_status_and_argv(tmp_path, monkeypatch):
