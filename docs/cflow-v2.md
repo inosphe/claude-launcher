@@ -175,7 +175,8 @@ nodes:
     ask: {prompt: 진행할까요?, from: [{role: leader}], otherwise: human}
 ```
 
-- `prompt`는 템플릿이다. `${frag:NAME}`은 컴파일 시점에 전개한다. `${NAME.path}`
+- `prompt`는 템플릿이다. `${frag:NAME}`과 `${pack:팩#절}`(2.5.1)은 컴파일 시점에
+  전개한다. `${NAME.path}`
   형태의 값 참조는 렌더 시점에 런 데이터로 채운다. text id는 전개 후의 템플릿에서
   계산하므로 값 참조가 text id를 바꾸지 않는다.
 - `returns`가 없으면 결과는 `{outcome: ok}` 하나다.
@@ -1395,6 +1396,66 @@ rules:
   `land`가 `signals`에 쓴다). 포함하는 파일이 같은 이름을 선언하면 그 선언이
   쓰인다. 같은 이름을 여러 포함 파일이 선언하면 먼저 포함된 것이 쓰인다(2.7
   「include로 따라오는 컬렉션」과 같은 규칙).
+
+#### 2.5.1 프롬프트 팩 절 참조 `${pack:<팩>#<절>}` (claunch-5flfc)
+
+정책 문구는 프롬프트 팩(`src/claude_launcher/prompt_packs/*.md`)의 절에 한 번 쓰고,
+그 정책이 필요한 스텝은 절을 id로 참조한다. 컴파일러가 그 절의 문구를 스텝 문구에
+복사해 넣는다. 스텝에는 명령과 게이트 조건만 남기고 정책 문구는 팩 절에 둔다.
+
+절 id는 팩의 제목 줄 끝에 `{#id}`로 선언한다(pandoc·markdown-it-attrs의 제목 속성
+표기). id 문자는 팩 id와 같다(소문자, 숫자, `-`).
+
+```markdown
+### 브라우저 하네스는 착지 게이트를 정하지 않는다 {#browser-not-a-gate}
+
+착지 경로는 하네스를 기다리지 않는다. …
+```
+
+```yaml
+nodes:
+  targeted-test:
+    prompt: |
+      표적 테스트를 돌린다.
+      ${pack:test-policy#browser-not-a-gate}
+    verify: "uv run --no-sync python tools/changed_tests.py"
+```
+
+- 참조는 `${frag:}`를 쓸 수 있는 자리 어디에나 쓴다: 작업의 `prompt`, `choose`의
+  `prompt`, fragment 본문(포함한 파일의 fragment 포함).
+- 인라인되는 문구는 제목 줄부터 같은 수준이나 더 높은 수준의 다음 제목 직전까지다.
+  제목 줄이 포함되고, 그 안의 하위 절(더 낮은 수준의 제목)도 포함된다. 복사된 문구의
+  제목 줄에서는 `{#id}`가 지워진다. 끝의 빈 줄은 지운다. 코드 펜스(```` ``` ````,
+  `~~~`) 안의 `#` 줄은 제목으로 세지 않는다. 제목 줄을 포함하는 이유: 이 저장소의
+  팩 제목은 규칙 자체를 문장으로 적는 경우가 많다(예: 위 예시).
+- 팩을 찾는 순서는 프롬프트 팩 로더(`prompt_packs.pack_copy`)와 같다: 워크스페이스의
+  `.claunch/prompts/<팩>.md`, 없으면 claunch가 배포하는 팩. 워크스페이스는 v2 프로젝트
+  레이어와 같은 cwd다(`layers.pack_dirs`).
+- 팩 절은 그대로 복사되는 텍스트다. 절 안의 `${frag:}`·`${pack:}`는 컴파일 오류다.
+  그 밖의 `${...}`는 다른 프롬프트 문구와 같이 렌더 시점에 값 참조로 읽힌다(평가가
+  실패하면 적힌 그대로 남는다).
+- 컴파일 오류(워크플로 파일과 참조가 든 키의 줄을 적는다):
+  - `#<절>`이 없는 참조: `t.yaml:4: ${pack:test-policy} names no section: …`.
+    팩 전체 인라인은 지원하지 않는다.
+  - 없는 팩: `unknown prompt pack 'x' in ${pack:x#y} …`
+  - 없는 절: `prompt pack 'x' has no section 'y' (section ids: …)`
+  - 팩 안에서 같은 id가 두 번 선언되었거나 id 문자가 잘못된 경우:
+    `${pack:x#y}: x.md:<줄>: section id 'y' is already declared at line <줄>`
+  - 절 안의 참조: `… contains ${pack:…}; a pack section is literal text`
+- 컴파일된 차트의 `meta.packs`에 참조마다 `{"source": "workspace"|"package",
+  "text_id": …}`가 남는다. `text_id`는 복사된 문구의 digest이고 오프닝의 팩 머리글
+  `text id:`와 같은 함수(`prompt_packs.text_id`)로 계산한다. 작업의 `text_id`도
+  인라인 뒤의 문구로 계산하므로 팩 절을 고치면 함께 바뀐다.
+- 컴파일 캐시(`layers._COMPILED`)의 키인 `layer_stamp`가 두 팩 디렉터리의 `*.md`
+  stat을 포함한다(`layers.pack_stamp`). 그래서 팩을 고치면 다음 로드가 다시
+  컴파일한다. 정의 목록 캐시(`cflow2_web._stamp`)도 같은 값을 포함한다.
+- 데몬이 기동 때 고정하는 패키지 레이어(`layers.pin_package`)는 워크플로 yaml만
+  복사하고 팩은 복사하지 않는다. 그래서 데몬은 고정된 yaml과 디스크의 현재 팩을
+  조합해 컴파일한다. 고정된 yaml이 참조하는 절 id를 디스크의 팩에서 지우면 데몬
+  재기동 전까지 그 정의는 컴파일 오류다. 절 id는 지우지 말고 유지하는 쪽으로
+  관리한다.
+- 같은 팩이 세션 오프닝에도 실리면 인라인된 절은 두 번 전달된다. 이 중복의 처리
+  규칙은 아직 없다.
 
 ### 2.6 시작 입력(inputs)
 

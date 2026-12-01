@@ -20,6 +20,11 @@ Decisions this module makes where the spec leaves room:
   that does not exist keeps the id (``check`` reports ``unknown-rule``).
 - ``text_id`` is computed from the final prompt template (fragments expanded,
   rule text appended; ``${...}`` value references left as-is).
+- ``${pack:<pack id>#<section id>}`` (where ``${frag:}`` may stand) is
+  replaced by that section of the prompt pack (``prompt_packs.sections``),
+  found through ``resolve_pack`` (the pack loader's workspace-then-shipped
+  order). Each reference inlined lands in ``chart.meta['packs']`` as
+  ``{"source", "text_id"}``.
 - Node ids: an author ``id`` or the task name; a task used twice becomes
   ``work``, ``work#2``. Unnamed nodes get ``<parent>.<index-or-key>``; the
   body root is ``body``. Inside an inlined ``call`` the named ids are prefixed
@@ -74,6 +79,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import yaml
 
+from .. import prompt_packs as _prompt_packs
 from . import collections as _collections
 from . import layouts as _layouts
 from . import question as _question
@@ -81,6 +87,8 @@ from . import ir
 from . import store as _store
 
 ResolveInclude = Callable[[str], Optional[Path]]
+#: pack id -> the prompt pack a ``${pack:}`` reference reads, ``None`` if none
+ResolvePack = Callable[[str], Optional[_prompt_packs.Pack]]
 ResolveLayout = _layouts.ResolveLayout
 
 
@@ -288,7 +296,8 @@ ON_VIOLATION = ("halt", "notify", "record")
 END = "end"
 FOREACH_DEFAULT_MAX = 1000
 
-_FRAG_RE = re.compile(r"\$\{frag:([^}]*)\}")
+#: ``${frag:<name>}`` and ``${pack:<pack id>#<section id>}``, expanded at compile time
+_EXPAND_RE = re.compile(r"\$\{(frag|pack):([^}]*)\}")
 #: A value reference in text (``${...}``), refused in commands the engine runs.
 _TEMPLATE_RE = re.compile(r"\$\{[^}]*\}")
 #: Where a command reads run values instead (docs/cflow-v2.md 2.2 verify).
@@ -381,6 +390,13 @@ class _Ctx:
     #: task is reused, so the mark applies where the position can be rebuilt
     #: and is dropped (with a warning) where it cannot (docs 2.11)
     task_marks: Set[str] = field(default_factory=set)
+    #: how a ``${pack:}`` reference finds its pack (see :func:`_default_pack_resolver`)
+    resolve_pack: Optional[ResolvePack] = None
+    #: pack id -> (where its copy came from, its sections), read once per compile
+    packs: Dict[str, Tuple[str, Dict[str, _prompt_packs.Section]]] = field(default_factory=dict)
+    #: ``<pack>#<section>`` -> ``{"source", "text_id"}`` of every reference
+    #: inlined, kept in ``chart.meta["packs"]``
+    pack_refs: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
     def err(self, file: str, line: int, msg: str) -> FrontendError:
         return FrontendError(f"{file}:{line}: {msg}" if line else f"{file}: {msg}")
@@ -612,7 +628,9 @@ def _workflow_params(ctx: _Ctx, file: str, doc: Dict[str, Any]) -> Dict[str, Any
 
 def _expand(ctx: _Ctx, text: str, file: str, line: int, stack: Tuple[str, ...] = ()) -> str:
     def repl(m: "re.Match[str]") -> str:
-        name = m.group(1).strip()
+        if m.group(1) == "pack":
+            return _pack_section(ctx, m.group(2).strip(), file, line)
+        name = m.group(2).strip()
         if name not in ctx.fragments:
             known = ", ".join(sorted(ctx.fragments)) or "(none)"
             raise ctx.err(file, line, f"unknown fragment {name!r} (known: {known})")
@@ -624,7 +642,41 @@ def _expand(ctx: _Ctx, text: str, file: str, line: int, stack: Tuple[str, ...] =
             ctx.frag_cache[name] = _expand(ctx, body, ffile, fline, stack + (name,))
         return ctx.frag_cache[name].rstrip("\n")
 
-    return _FRAG_RE.sub(repl, text)
+    return _EXPAND_RE.sub(repl, text)
+
+
+def _pack_section(ctx: _Ctx, ref: str, file: str, line: int) -> str:
+    """The text ``${pack:<pack id>#<section id>}`` stands for: that section of
+    the prompt pack, copied in (``prompt_packs.sections``). The section is
+    literal text: a ``${frag:}`` or ``${pack:}`` in it is refused."""
+    pack_id, sep, sid = ref.partition("#")
+    pack_id, sid = pack_id.strip(), sid.strip()
+    if not sep or not sid:
+        raise ctx.err(file, line, f"${{pack:{ref}}} names no section: write "
+                                  f"${{pack:<pack id>#<section id>}} (a whole pack is not inlined)")
+    if pack_id not in ctx.packs:
+        pack = ctx.resolve_pack(pack_id) if ctx.resolve_pack else None
+        if pack is None:
+            raise ctx.err(file, line, f"unknown prompt pack {pack_id!r} in ${{pack:{ref}}} "
+                                      f"(neither in the workspace's .claunch/prompts nor "
+                                      f"shipped with claunch)")
+        try:
+            ctx.packs[pack_id] = (pack.source, _prompt_packs.sections(pack))
+        except _prompt_packs.PackError as exc:
+            raise ctx.err(file, line, f"${{pack:{ref}}}: {exc}") from None
+    source, found = ctx.packs[pack_id]
+    if sid not in found:
+        known = ", ".join(sorted(found)) or "(none)"
+        raise ctx.err(file, line, f"prompt pack {pack_id!r} has no section {sid!r} "
+                                  f"(section ids: {known})")
+    section = found[sid]
+    nested = _EXPAND_RE.search(section.text)
+    if nested:
+        raise ctx.err(file, line, f"${{pack:{ref}}}: the section (line {section.line}) "
+                                  f"contains {nested.group(0)}; a pack section is literal text")
+    ctx.pack_refs[f"{pack_id}#{sid}"] = {"source": source,
+                                         "text_id": _prompt_packs.text_id(section.text)}
+    return section.text
 
 
 def _merge_named(ctx: _Ctx, table: Dict[str, Any], srcs: Dict[str, str], name: str,
@@ -3413,6 +3465,14 @@ def _default_resolver(base: Optional[Path]) -> ResolveInclude:
     return layers.resolver(None)
 
 
+def _default_pack_resolver() -> ResolvePack:
+    """Pack ids through the prompt pack loader for the process cwd
+    (``layers.pack_resolver``)."""
+    from . import layers
+
+    return layers.pack_resolver(None)
+
+
 def _recur(ctx: _Ctx, file: str, doc: Dict[str, Any], kind: str) -> Optional[Dict[str, Any]]:
     """``recur: true`` or ``recur: {auto: true, min_gap: S}`` ->
     ``{"auto": bool, "min_gap": float}``; ``false``/absent -> ``None``. Only a
@@ -3459,12 +3519,16 @@ def _layout_ref(ctx: _Ctx, file: str, raw: Any, line: int) -> Optional[str]:
 
 def compile_text(text: str, *, source: str = "",
                  resolve_include: Optional[ResolveInclude] = None,
-                 resolve_layout: Optional[ResolveLayout] = None) -> ir.Chart:
+                 resolve_layout: Optional[ResolveLayout] = None,
+                 resolve_pack: Optional[ResolvePack] = None) -> ir.Chart:
     """Compile one v2 document. ``source`` is its path (for ``src`` and errors)."""
     file = Path(source).name if source else "<string>"
     if resolve_include is None:
         resolve_include = _default_resolver(Path(source).parent if source else None)
-    ctx = _Ctx(file=file, resolve_include=resolve_include, resolve_layout=resolve_layout)
+    if resolve_pack is None:
+        resolve_pack = _default_pack_resolver()
+    ctx = _Ctx(file=file, resolve_include=resolve_include, resolve_layout=resolve_layout,
+               resolve_pack=resolve_pack)
     if source:
         ctx.included.add(str(Path(source).resolve()))
         ctx.including.append(str(Path(source).resolve()))
@@ -3609,6 +3673,9 @@ def compile_text(text: str, *, source: str = "",
             **({"layout": layout_ref} if layout_ref else {}),
             **({"node_layouts": dict(ctx.node_layouts)} if ctx.node_layouts else {}),
             **({"layouts": resolved_layouts} if resolved_layouts else {}),
+            # the prompt pack sections ${pack:} inlined: where each copy came
+            # from and the text id of what was copied (claunch-5flfc)
+            **({"packs": dict(ctx.pack_refs)} if ctx.pack_refs else {}),
         },
         params=_workflow_params(ctx, file, doc),
         returns=_returns(ctx, file, doc["returns"], _key_line(doc, "returns"))
@@ -3646,11 +3713,12 @@ def compile_text(text: str, *, source: str = "",
 
 
 def compile_file(path: Path, *, resolve_include: Optional[ResolveInclude] = None,
-                 resolve_layout: Optional[ResolveLayout] = None) -> ir.Chart:
+                 resolve_layout: Optional[ResolveLayout] = None,
+                 resolve_pack: Optional[ResolvePack] = None) -> ir.Chart:
     path = Path(path)
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise FrontendError(f"{path}: cannot read: {exc}") from None
     return compile_text(text, source=str(path), resolve_include=resolve_include,
-                        resolve_layout=resolve_layout)
+                        resolve_layout=resolve_layout, resolve_pack=resolve_pack)

@@ -96,7 +96,8 @@ def _stamp(cwd: str) -> tuple:
                 out.append((path, None))
             else:
                 out.append((path, st.st_mtime_ns, st.st_size))
-    return tuple(out)
+    # a listed row carries the compile error of a ${pack:} reference too
+    return tuple(out) + layers.pack_stamp(cwd)
 
 
 def _entry(item: "layers.Located2", cwd: str) -> Optional[dict]:
