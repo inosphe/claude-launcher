@@ -19,7 +19,7 @@ def _payload(choices: list) -> dict:
             "tasks": [], "choices": choices}
 
 
-def _choice_lines(block: str) -> list:
+def _choice_rows(block: str) -> list:
     return [line for line in block.splitlines() if line.startswith("choice ")]
 
 
@@ -34,7 +34,7 @@ def test_same_label_and_prompt_is_one_body_with_every_instance():
     ]), 600)
 
     assert block.count("보드를 읽고 결과를 보드에 적는다.") == 1
-    assert len(_choice_lines(block)) == 1
+    assert len(_choice_rows(block)) == 1
     assert "issue-action@1" in block
     assert "issue-action@2" in block
     assert "issue-action@3" in block
@@ -55,7 +55,7 @@ def test_first_line_alone_differs_folds_and_names_each_choice():
     ]), 600)
 
     assert block.count(body) == 1
-    assert len(_choice_lines(block)) == 1
+    assert len(_choice_rows(block)) == 1
     # The identifier is the first line's differing token, with only the
     # shared suffix (the particle) trimmed: 'claunch-aaaa1의' -> 'claunch-aaaa1'.
     assert "claunch-aaaa1" in block
@@ -104,7 +104,7 @@ def test_a_one_line_prompt_is_never_folded():
         _choice("issue-action", "고른다.", "issue-action@3"),
     ]), 600)
 
-    assert len(_choice_lines(block)) == 3
+    assert len(_choice_rows(block)) == 3
     assert block.count("고른다.") == 3
 
 
@@ -145,6 +145,6 @@ def test_the_short_form_is_unchanged():
         _choice("issue-action", prompt, "issue-action@2"),
     ]), 600, stalled_for=1200)
 
-    assert not _choice_lines(block)
+    assert not _choice_rows(block)
     assert "보드를 읽는다." not in block
     assert "flow_nudge" in block
