@@ -5939,6 +5939,32 @@ def test_the_budget_leaves_out_what_does_not_fit_and_keeps_critical(
         "a run the budget narrowed is not filed where the whole sample's verdict goes")
 
 
+@pytest.mark.parametrize("when, in_force", [
+    (["tools/gate_only.py"], False),     # the change does not touch the gate
+    (["tools/deploy_check.py"], True),   # it does
+])
+def test_a_conditional_critical_node_is_sampled_unless_the_change_names_it(
+    repo, sampled_gate, budgeted, when, in_force
+):
+    """claunch-hnv43: ``when_changed`` decides from the run's changed paths
+    whether the declared node runs whole and is kept past the budget."""
+    _three_modules(repo)
+    _write(repo, "tests/test_tree.yaml", json.dumps({"nodes": [
+        {"name": "gate", "modules": ["tests/test_deploy_check.py"],
+         "importance": "critical", "when_changed": when},
+    ]}))
+    budgeted["estimates"] = _per_test(mesh=1, deploy_check=1, unrelated=1)
+    assert sampled_gate("--sampling", "--budget", "1000") == 0
+    picked = [n for n in sampled_gate.state["picked"][0]
+              if n.startswith("tests/test_deploy_check.py::")]
+    assert len(picked) == (20 if in_force else 6)
+    body = _body(sampled_gate, repo, "sampling:0.25")
+    assert body["sample"]["critical"] == {"gate": in_force}
+    assert body["budget"]["critical"] == {"gate": in_force}
+    assert body["budget"]["passes"][0]["forced"] == (
+        ["tests/test_deploy_check.py"] if in_force else [])
+
+
 def test_a_budget_narrowed_green_answers_only_a_budgeted_run(repo, sampled_gate, budgeted):
     _three_modules(repo)
     budgeted["estimates"] = _per_test(mesh=10, deploy_check=10, unrelated=1)

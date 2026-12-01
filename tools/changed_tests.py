@@ -3939,6 +3939,8 @@ class Budget:
             overhead=PASS_OVERHEAD_SECONDS, seed=seed, rank=rank, keep=keep,
         )
         unknown = sorted(m for m in costs if sources.get(m) == "default")
+        # Which declared critical nodes ``forced`` stood on (claunch-hnv43).
+        self.record["critical"] = dict(tree.critical)
         self.record["passes"].append({
             "pass": label, "target_seconds": round(target, 1),
             "predicted_seconds": fit.predicted, "whole_seconds": fit.whole,
@@ -4608,6 +4610,8 @@ def describe_sample(smp, tree, rate: float, seed: str) -> None:
     )
     for module, (node, picked, total) in sorted(smp.modules.items()):
         importance = tree.nodes[node].importance
+        if tree.critical.get(node) is False:
+            importance += ", critical only when its when_changed paths change"
         print(f"  {module}  {picked}/{total}  [node {node}, {importance}]")
 
 
@@ -4682,7 +4686,8 @@ def run_sampled(
     whole_variant = test_tiers.TAIL_VARIANT if with_tail else variant
     environment = grant.child_env()
     try:
-        tree = test_tree.load_tree(repo)
+        # No changed paths (no ``why``) keeps every critical node critical.
+        tree = test_tree.load_tree(repo, (why or {}).get("changed_paths"))
     except (ValueError, OSError) as exc:
         print(f"cannot tell: {test_tree.TREE_FILE}: {exc}")
         return CANNOT_TELL
@@ -4752,6 +4757,8 @@ def run_sampled(
         "rate": rate, "seed": used_seed, "picked": len(smp.picked),
         "collected": smp.total,
         "modules": {m: list(v) for m, v in sorted(smp.modules.items())},
+        # Which declared critical nodes were critical in this run (claunch-hnv43).
+        "critical": dict(tree.critical),
     }
     if with_tail:
         sample_record["tail"] = len(tail_ids)
@@ -5502,7 +5509,7 @@ def main(argv: Optional[list] = None) -> int:
             # Collection only: what the first pass would run, so the mode's
             # cost can be read before anything is paid for it.
             try:
-                ltree = test_tree.load_tree(repo)
+                ltree = test_tree.load_tree(repo, why["changed_paths"])
             except (ValueError, OSError) as exc:
                 print(f"cannot tell: {test_tree.TREE_FILE}: {exc}")
                 return CANNOT_TELL
@@ -5777,7 +5784,7 @@ def main(argv: Optional[list] = None) -> int:
             expr=test_tiers.landing_expr(with_tail),
         )
         try:
-            ptree = test_tree.load_tree(repo)
+            ptree = test_tree.load_tree(repo, why["changed_paths"])
         except (ValueError, OSError) as exc:
             print(f"cannot tell: {test_tree.TREE_FILE}: {exc}")
             grant.release()

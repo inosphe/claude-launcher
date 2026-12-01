@@ -46,6 +46,14 @@ pass runs, against the base rate (``--sample-rate``, default
 :data:`DEFAULT_RATE`): ``critical`` runs all of them, ``high`` twice the rate,
 ``normal`` the rate, ``low`` half of it. Every module runs at least one test.
 
+A ``critical`` node may name ``when_changed``, a list of repository paths
+(glob patterns). It is then critical only in a run whose changed paths match
+one of them or one of the node's own ``modules``, and ``normal`` in every
+other run (claunch-hnv43). A run that does not know its changed paths
+(``changed=None``) keeps it critical. A critical node without the list is
+critical in every run. :attr:`Tree.critical` records, per declared critical
+node, whether it was in force.
+
 The sample is a function of the seed and the node id only, so the same seed
 over the same collection picks the same tests; the gate seeds with the tree
 hash, which keeps one tree's verdict stable and moves the sample with every
@@ -67,7 +75,7 @@ import fnmatch
 import hashlib
 import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -127,6 +135,9 @@ class Node:
     parent: Optional[str] = None
     depth: int = 0
     derived: bool = False
+    #: Paths (glob patterns) that make a ``critical`` node critical; empty:
+    #: always critical. See :func:`parse_tree`.
+    when_changed: Tuple[str, ...] = ()
 
 
 @dataclass
@@ -134,6 +145,10 @@ class Tree:
     nodes: Dict[str, Node] = field(default_factory=dict)
     #: Declaration order, so the first of two equally deep matches wins.
     order: List[str] = field(default_factory=list)
+    #: Each node declared ``critical`` -> whether it is critical in this run.
+    #: False only for a node whose ``when_changed`` matched no changed path;
+    #: that node's importance is then :data:`DEFAULT_IMPORTANCE`.
+    critical: Dict[str, bool] = field(default_factory=dict)
 
     def add(self, node: Node) -> None:
         if node.name in self.nodes:
@@ -211,9 +226,31 @@ def _posix(path: str) -> str:
     return str(path).replace("\\", "/")
 
 
-def parse_tree(doc: Optional[Mapping]) -> Tree:
-    """A :class:`Tree` from the declaration's parsed YAML (None: no declaration)."""
+def critical_in_force(node: Node, changed: Optional[Iterable[str]]) -> bool:
+    """Whether a declared ``critical`` node is critical for these changed paths.
+
+    True without ``when_changed``, and True when ``changed`` is None: a run
+    that cannot name its changed paths keeps the node critical. The node's
+    own ``modules`` count as listed: a change to the gate's tests is a change
+    to the gate.
+    """
+    if not node.when_changed or changed is None:
+        return True
+    return any(
+        fnmatch.fnmatchcase(_posix(path), pat)
+        for path in changed for pat in node.when_changed + node.modules
+    )
+
+
+def parse_tree(doc: Optional[Mapping], changed: Optional[Iterable[str]] = None) -> Tree:
+    """A :class:`Tree` from the declaration's parsed YAML (None: no declaration).
+
+    ``changed`` is the run's changed paths, repository-relative; None when the
+    run does not know them. A ``critical`` node whose ``when_changed`` matches
+    none of them is parsed as :data:`DEFAULT_IMPORTANCE`.
+    """
     tree = Tree()
+    changed = None if changed is None else [_posix(p) for p in changed]
     if not doc:
         return tree
     if not isinstance(doc, Mapping) or not isinstance(doc.get("nodes", []), list):
@@ -223,30 +260,49 @@ def parse_tree(doc: Optional[Mapping]) -> Tree:
         for item in items:
             if not isinstance(item, Mapping) or not item.get("name"):
                 raise ValueError(f"test tree: every node needs a name ({item!r})")
-            tree.add(Node(
-                name=str(item["name"]),
+            name = str(item["name"])
+            importance = str(item.get("importance") or DEFAULT_IMPORTANCE)
+            when = item.get("when_changed")
+            if when is not None and (
+                importance != "critical" or not isinstance(when, list) or not when
+            ):
+                raise ValueError(
+                    f"test tree: node {name!r}: when_changed must be a non-empty "
+                    f"list on a critical node"
+                )
+            node = Node(
+                name=name,
                 modules=tuple(_posix(m) for m in item.get("modules") or ()),
-                importance=str(item.get("importance") or DEFAULT_IMPORTANCE),
+                importance=importance,
                 smoke=tuple(_posix(s) for s in item.get("smoke") or ()),
                 depends=tuple(str(d) for d in item.get("depends") or ()),
                 parent=parent,
                 depth=depth,
-            ))
-            walk(item.get("children") or (), str(item["name"]), depth + 1)
+                when_changed=tuple(_posix(str(w)) for w in when or ()),
+            )
+            if importance == "critical":
+                tree.critical[name] = critical_in_force(node, changed)
+                if not tree.critical[name]:
+                    node = replace(node, importance=DEFAULT_IMPORTANCE)
+            tree.add(node)
+            walk(item.get("children") or (), name, depth + 1)
 
     walk(doc.get("nodes") or (), None, 0)
     tree.check()
     return tree
 
 
-def load_tree(repo: Path) -> Tree:
-    """The repository's declared tree; an empty one (all derived) without a file."""
+def load_tree(repo: Path, changed: Optional[Iterable[str]] = None) -> Tree:
+    """The repository's declared tree; an empty one (all derived) without a file.
+
+    ``changed`` as in :func:`parse_tree`.
+    """
     path = Path(repo) / TREE_FILE
     if not path.is_file():
         return Tree()
     import yaml  # the package already depends on it; imported here to keep this module light
 
-    return parse_tree(yaml.safe_load(path.read_text(encoding="utf-8")))
+    return parse_tree(yaml.safe_load(path.read_text(encoding="utf-8")), changed)
 
 
 def module_of(nodeid: str) -> str:

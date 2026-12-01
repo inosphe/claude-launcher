@@ -274,6 +274,69 @@ def test_the_repository_tree_keeps_its_critical_nodes_whole():
     assert mods == gates
 
 
+def _conditional(when=("tools/gate.py",), changed=None):
+    node = {"name": "gates", "modules": ["tests/test_gate.py"], "importance": "critical"}
+    if when is not None:
+        node["when_changed"] = list(when)
+    return test_tree.parse_tree({"nodes": [node]}, changed)
+
+
+@pytest.mark.parametrize("changed, in_force", [
+    (["tools/gate.py"], True),                       # the gate's code changed
+    (["tests/test_gate.py"], True),                  # one of its own modules
+    (["src/web/app.js"], False),                     # an unrelated change
+    ([], False),
+    (None, True),                                    # paths unknown: fail closed
+])
+def test_when_changed_makes_critical_depend_on_the_change(changed, in_force):
+    tree = _conditional(changed=changed)
+    assert tree.critical == {"gates": in_force}
+    assert tree.node_for("tests/test_gate.py").importance == (
+        "critical" if in_force else "normal")
+    smp = test_tree.sample(_ids("tests/test_gate.py", 41), tree, rate=0.25, seed="x")
+    assert smp.complete is in_force
+
+
+def test_when_changed_matches_globs():
+    assert _conditional(["tools/gate_*.py"], ["tools/gate_b.py"]).critical == {"gates": True}
+    assert _conditional(["tools/gate_*.py"], ["tools/other.py"]).critical == {"gates": False}
+
+
+def test_a_critical_node_without_when_changed_is_critical_for_any_change():
+    tree = _conditional(when=None, changed=["src/web/app.js"])
+    assert tree.critical == {"gates": True}
+    assert tree.node_for("tests/test_gate.py").importance == "critical"
+
+
+@pytest.mark.parametrize("node", [
+    {"name": "n", "modules": ["tests/test_n.py"], "importance": "high",
+     "when_changed": ["tools/n.py"]},
+    {"name": "n", "modules": ["tests/test_n.py"], "importance": "critical",
+     "when_changed": []},
+    {"name": "n", "modules": ["tests/test_n.py"], "importance": "critical",
+     "when_changed": "tools/n.py"},
+])
+def test_when_changed_is_a_non_empty_list_on_a_critical_node(node):
+    with pytest.raises(ValueError, match="when_changed"):
+        test_tree.parse_tree({"nodes": [node]}, ["tools/n.py"])
+
+
+@pytest.mark.parametrize("changed, gates", [
+    (["src/claude_launcher/web/static/app.js"], False),
+    (["src/claude_launcher/daemon/beads.py", "tests/test_daemon_beads.py"], False),
+    (["tools/changed_tests.py"], True),
+    (["src/claude_launcher/test_tree.py"], True),
+    (["tests/test_tree.yaml"], True),
+    (["tests/test_merge_ready.py"], True),
+    (None, True),
+])
+def test_the_repository_gate_node_is_critical_only_for_a_gate_change(changed, gates):
+    """claunch-hnv43: the gate's tests run in full when the change touches the
+    gate, and are sampled otherwise. The timeline node stays unconditional."""
+    tree = test_tree.load_tree(ROOT, changed)
+    assert tree.critical == {"test-gates": gates, "timeline": True}
+
+
 # -- receipts -------------------------------------------------------------
 
 
