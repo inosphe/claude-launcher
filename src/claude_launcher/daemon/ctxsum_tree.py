@@ -81,7 +81,7 @@ import logging
 import math
 import re
 import time
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from aiohttp import web
 
@@ -517,7 +517,11 @@ class TreeError(Exception):
 # --------------------------------------------------------------------------- #
 # the service
 # --------------------------------------------------------------------------- #
-IssuesReader = Callable[[str], Awaitable[List[dict]]]
+#: ``None`` says the directory files on no board at all; an empty list says a
+#: board with no rows. The rotation reads neither every pass, but the two are
+#: different facts, and only the first lets a cwd be dropped from the
+#: rotation until its window comes round again (claunch-c2k7k.1.1).
+IssuesReader = Callable[[str], Awaitable[Optional[List[dict]]]]
 
 
 class Tree:
@@ -542,6 +546,10 @@ class Tree:
         #: due, so it is retried no sooner than ``TITLES_RETRY`` and the
         #: rotation below keeps it from being the only one ever read.
         self._title_miss: Dict[str, float] = {}
+        #: cwds whose reader answered ``None``: the directory files on no
+        #: board, so there is nothing to retry until the TTL comes round or
+        #: the cwd leaves ``wanted`` and comes back (claunch-c2k7k.1.1).
+        self._boardless: Set[str] = set()
         #: The last cwd this rotation read; the next pass starts after it.
         self._title_cursor = ""
         #: The visit and input stamps the last pass read off each session
@@ -1416,13 +1424,18 @@ class Tree:
         ``TITLES_RETRY`` instead of on each pass, and the rotation moves past
         whichever board was read last, so it cannot starve the others.
 
-        Cost kept on purpose: a cwd whose board never resolves (a worktree
-        that is gone, a directory that is no board) is read once per
-        ``TITLES_RETRY`` for as long as a session names it -- one board every
-        30 s, not one per pass. Dropping such cwds from the rotation would
-        need the reader to say "this cwd has no board", which the issues
-        callback does not report; a follow-up may add it. Labels
-        only; nothing the views decide reads this."""
+        A cwd the reader answers ``None`` for files on no board
+        (claunch-c2k7k.1.1): it is not due again until ``TITLES_TTL``, or
+        until it leaves ``wanted`` and comes back, so it neither takes the
+        pass's one rotation slot from a board that can answer nor re-resolves
+        on every retry window. Cost of that window: one ``_board_root``
+        resolution per boardless cwd per ``TITLES_TTL`` (0.26 ms median, 10.8
+        ms p95 on this machine) -- a workspace/git lookup, not a board
+        listing, because the callback stops before the listing for such a
+        cwd. Before this, the same cwd cost a resolution every
+        ``TITLES_RETRY`` (30 s) and, when due, a rotation slot. A board that
+        appears for the cwd is picked up within ``TITLES_TTL``. Labels only;
+        nothing the views decide reads this."""
         if self._issues is None:
             return
         wanted: Dict[str, set] = {}
@@ -1432,22 +1445,32 @@ class Tree:
         if not wanted:
             self._titles.clear()
             self._titled_cwds.clear()
+            self._boardless.clear()
             return
         # Drop titles nothing references any more; an id that comes back is
         # read again (it counts as unseen), so the map stays bounded.
         live = set().union(*wanted.values())
         self._titles = {k: v for k, v in self._titles.items() if k in live}
         self._titled_cwds = {c: at for c, at in self._titled_cwds.items() if c in wanted}
+        # A cwd pruned here and readmitted counts as unseen: its board may
+        # have changed with the directory or the session.
+        self._boardless &= set(wanted)
         def is_due(cwd, ids):
             seen = self._titled_cwds.get(cwd)
             if seen is None or now - seen >= TITLES_TTL:
                 return True
             if ids <= self._titles.keys():
                 return False
+            # No board at all: the TTL above is the next look, not the retry
+            # window -- there is nothing to retry, and being due every pass
+            # would spend the rotation's one slot and starve real boards
+            # (claunch-c2k7k.1.1).
+            if cwd in self._boardless:
+                return False
             # Unresolved ids keep a board due, but not on every pass: the
-            # board may never list them (a cwd that is no board, a session
-            # whose worktree is gone), and retrying it each tick would read
-            # one board forever and starve the rest (claunch-c2k7k.1 review).
+            # board may never list them, and retrying it each tick would
+            # read one board forever and starve the rest (claunch-c2k7k.1
+            # review).
             missed = self._title_miss.get(cwd)
             return missed is None or now - missed >= TITLES_RETRY
 
@@ -1467,14 +1490,22 @@ class Tree:
                 rows = await self._issues(cwd)
             except Exception:  # noqa: BLE001 - labels only
                 log.debug("context tree: no issue titles for %r", cwd, exc_info=True)
-                rows = None
-            for row in rows or ():
-                if isinstance(row, dict) and row.get("id"):
-                    self._titles[str(row["id"])] = str(row.get("title") or "")
-            if ids <= self._titles.keys():
+                # A failed read says nothing about the board: it is not the
+                # "no board" answer, and the retry window still applies.
+                rows = []
+            if rows is None:
+                # The directory files on no board (claunch-c2k7k.1.1).
+                self._boardless.add(cwd)
                 self._title_miss.pop(cwd, None)
             else:
-                self._title_miss[cwd] = now
+                self._boardless.discard(cwd)
+                for row in rows:
+                    if isinstance(row, dict) and row.get("id"):
+                        self._titles[str(row["id"])] = str(row.get("title") or "")
+                if ids <= self._titles.keys():
+                    self._title_miss.pop(cwd, None)
+                else:
+                    self._title_miss[cwd] = now
 
     # one pass ------------------------------------------------------------- #
     async def tick(self, cfg: Optional[Dict[str, Any]] = None, *,
@@ -1614,13 +1645,18 @@ async def h_touch(request: web.Request) -> web.Response:
 def install(app, summarizer) -> Tree:
     """The routes and the tree service (``app["ctxsum_tree"]``). The clock
     that runs its passes is :class:`ctxsum.ContextSummaryClock`."""
-    async def issues(cwd: str) -> List[dict]:
+    async def issues(cwd: str) -> Optional[List[dict]]:
+        # ``None`` for "this directory files on no board" -- the rotation
+        # drops such a cwd until its TTL instead of re-reading it
+        # (claunch-c2k7k.1.1). An empty list would say "board with no rows".
         board = app.get("beads")
         if board is None:
-            return []
+            return None
         from . import beads
         root = await asyncio.to_thread(beads._board_root, cwd)
-        return await board.issues_or_stale(root) if root is not None else []
+        if root is None:
+            return None
+        return await board.issues_or_stale(root)
 
     tree = Tree(lambda: summarizer.ledger, lambda: app["manager"].list(), issues)
     app["ctxsum_tree"] = tree

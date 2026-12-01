@@ -1591,14 +1591,20 @@ def test_a_group_summary_waits_for_the_budget_and_files_no_attempt(ledger, no_ke
 # titles are read incrementally (claunch-c2k7k.1)
 # --------------------------------------------------------------------------- #
 class Boards:
-    """A stand-in for the daemon's board reader: rows by cwd, and every read."""
+    """A stand-in for the daemon's board reader: rows by cwd, and every read.
 
-    def __init__(self, rows):
+    A cwd in ``boardless`` answers ``None`` -- the reader's "no board here",
+    which is not an empty board (claunch-c2k7k.1.1)."""
+
+    def __init__(self, rows, boardless=()):
         self.rows = rows
+        self.boardless = set(boardless)
         self.calls = []
 
     async def __call__(self, cwd):
         self.calls.append(cwd)
+        if cwd in self.boardless:
+            return None
         return self.rows.get(cwd, [])
 
 
@@ -1662,9 +1668,11 @@ def test_incremental_titles_give_the_same_tree_as_a_full_read(ledger):
     renamed."""
     boards = Boards({"/repo": [{"id": "x.1", "title": "하나"},
                               {"id": "x.2", "title": "둘"}],
-                     "/other": [{"id": "y.1", "title": "다른 보드"}]})
+                     "/other": [{"id": "y.1", "title": "다른 보드"}]},
+                    boardless={"/gone"})
     fleet = titled_fleet(FakeSession("a", issue="x.1", cwd="/repo"),
-                         FakeSession("b", issue="x.2", cwd="/repo"))
+                         FakeSession("b", issue="x.2", cwd="/repo"),
+                         FakeSession("d", issue="d.9", cwd="/gone"))
     inc = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
     run(inc.tick({}, bundles=False, llm=False))
     fleet.sessions["c"] = FakeSession("c", issue="y.1", cwd="/other")   # add
@@ -1689,15 +1697,20 @@ def test_incremental_titles_give_the_same_tree_as_a_full_read(ledger):
 def test_an_unresolved_board_does_not_starve_the_others(ledger):
     """A board that never lists the id is due on every pass; with a sorted
     ``due[0]`` only, the board that sorts first would be read forever and the
-    other never (claunch-c2k7k.1 review)."""
-    boards = Boards({"/zzz/repo": [{"id": "a.1", "title": "건강한 보드"}]})
+    other never (claunch-c2k7k.1 review). A boardless cwd in the same set
+    must not take the pass's one slot either (claunch-c2k7k.1.1)."""
+    boards = Boards({"/zzz/repo": [{"id": "a.1", "title": "건강한 보드"}]},
+                    boardless={"/aaa/gone"})
     fleet = titled_fleet(FakeSession("a", issue="z.9", cwd="/aaa/broken"),
+                         FakeSession("g", issue="g.9", cwd="/aaa/gone"),
                          FakeSession("b", issue="a.1", cwd="/zzz/repo"))
     tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
     for step in range(6):
         run(tree.refresh_titles(tree.infos(), T0 + step * 20))
     assert "/zzz/repo" in boards.calls, boards.calls
     assert tree._titles["a.1"] == "건강한 보드"
+    assert boards.calls.count("/aaa/gone") == 1, (
+        "a boardless cwd is not due between TTLs: " + repr(boards.calls))
 
 
 def test_an_unresolved_board_is_retried_on_the_retry_window_not_every_pass(ledger):
@@ -1711,14 +1724,102 @@ def test_an_unresolved_board_is_retried_on_the_retry_window_not_every_pass(ledge
     assert boards.calls == ["/aaa/broken", "/aaa/broken"]
 
 
+def test_a_boardless_cwd_is_resolved_on_the_ttl_not_the_retry_window(ledger):
+    """``None`` is "no board", so there is nothing to retry every 30 s: the
+    cwd is looked at again when its TTL comes round (claunch-c2k7k.1.1)."""
+    boards = Boards({}, boardless={"/aaa/gone"})
+    fleet = titled_fleet(FakeSession("g", issue="g.9", cwd="/aaa/gone"))
+    tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
+    run(tree.refresh_titles(tree.infos(), T0))
+    run(tree.refresh_titles(tree.infos(), T0 + ctxsum_tree.TITLES_RETRY))
+    assert boards.calls == ["/aaa/gone"], "no re-resolve inside the TTL"
+    run(tree.refresh_titles(tree.infos(), T0 + ctxsum_tree.TITLES_TTL))
+    assert boards.calls == ["/aaa/gone", "/aaa/gone"]
+
+
+def test_a_boardless_cwd_reads_again_when_its_board_appears(ledger):
+    """A directory that files on no board may gain one; the TTL window is
+    when that is noticed, and the title then comes in without a restart."""
+    boards = Boards({"/aaa/gone": [{"id": "g.9", "title": "생긴 보드"}]},
+                    boardless={"/aaa/gone"})
+    fleet = titled_fleet(FakeSession("g", issue="g.9", cwd="/aaa/gone"))
+    tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
+    run(tree.refresh_titles(tree.infos(), T0))
+    assert tree._titles == {} and "/aaa/gone" in tree._boardless
+    boards.boardless.clear()                            # bd init ran
+    run(tree.refresh_titles(tree.infos(), T0 + 10))
+    assert tree._titles == {}, "inside the TTL nothing is re-resolved"
+    run(tree.refresh_titles(tree.infos(), T0 + ctxsum_tree.TITLES_TTL))
+    assert tree._titles == {"g.9": "생긴 보드"}
+    assert tree._boardless == set()
+
+
+def test_the_issues_callback_says_no_board_rather_than_an_empty_one(home, monkeypatch):
+    """The daemon's reader must answer ``None`` where no board exists, so the
+    rotation can drop the cwd (claunch-c2k7k.1.1). A path that is gone is a
+    boardless directory, not an error: the real resolver runs here."""
+    from claude_launcher.daemon import beads as daemon_beads
+
+    class Board:
+        def __init__(self):
+            self.roots = []
+
+        async def issues_or_stale(self, root):
+            self.roots.append(root)
+            return [{"id": "x.1"}]
+
+    async def scenario():
+        app = web.Application()
+        app["manager"] = object()
+        board = Board()
+        app["beads"] = board
+        tree = ctxsum_tree.install(app, SimpleNamespace(ledger=None))
+        # a worktree whose directory is gone: no board, and no exception
+        assert await tree._issues("/nonexistent/s7458-worktree/deleted") is None
+        assert board.roots == []
+        monkeypatch.setattr(daemon_beads, "_board_root", lambda cwd: "/repo")
+        assert await tree._issues("/somewhere") == [{"id": "x.1"}]
+        assert board.roots == ["/repo"]
+        # no board service wired in is boardless too, not an empty board
+        bare = web.Application()
+        bare["manager"] = object()
+        reader = ctxsum_tree.install(bare, SimpleNamespace(ledger=None))
+        assert await reader._issues("/repo") is None
+
+    run(scenario())
+
+
+def test_a_boardless_cwd_leaving_and_returning_is_looked_at_again(ledger):
+    """A cwd that leaves ``wanted`` and comes back may be a different
+    directory or session, so it is resolved at once, not at the old TTL."""
+    boards = Boards({"/aaa/gone": [{"id": "g.9", "title": "생긴 보드"}]},
+                    boardless={"/aaa/gone"})
+    fleet = titled_fleet(FakeSession("g", issue="g.9", cwd="/aaa/gone"))
+    tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
+    run(tree.refresh_titles(tree.infos(), T0))
+    del fleet.sessions["g"]                             # the session exits
+    run(tree.refresh_titles(tree.infos(), T0 + 10))
+    assert tree._boardless == set()
+    boards.boardless.clear()
+    fleet.sessions["g"] = FakeSession("g", issue="g.9", cwd="/aaa/gone")
+    run(tree.refresh_titles(tree.infos(), T0 + 20))     # well inside the TTL
+    assert tree._titles == {"g.9": "생긴 보드"}
+
+
 def test_a_new_session_is_read_even_while_an_unresolved_board_waits(ledger):
     """The retry window must not empty the due set for a directory that has
-    never been read (claunch-c2k7k.1 review point 4)."""
-    boards = Boards({"/mmm/new": [{"id": "n.1", "title": "새 보드"}]})
+    never been read (claunch-c2k7k.1 review point 4). A boardless cwd joining
+    the same pass is read once and then leaves the rotation alone
+    (claunch-c2k7k.1.1)."""
+    boards = Boards({"/mmm/new": [{"id": "n.1", "title": "새 보드"}]},
+                    boardless={"/bbb/gone"})
     fleet = titled_fleet(FakeSession("a", issue="z.9", cwd="/aaa/broken"))
     tree = ctxsum_tree.Tree(lambda: ledger, fleet.list, boards)
     run(tree.refresh_titles(tree.infos(), T0))          # /aaa/broken, stays due
+    fleet.sessions["g"] = FakeSession("g", issue="g.9", cwd="/bbb/gone")
     fleet.sessions["n"] = FakeSession("n", issue="n.1", cwd="/mmm/new")
-    run(tree.refresh_titles(tree.infos(), T0 + 5))      # before the retry window
+    run(tree.refresh_titles(tree.infos(), T0 + 5))      # the boardless one first
+    assert boards.calls[-1] == "/bbb/gone"
+    run(tree.refresh_titles(tree.infos(), T0 + 10))     # the new board next
     assert "/mmm/new" in boards.calls
     assert tree._titles["n.1"] == "새 보드"
