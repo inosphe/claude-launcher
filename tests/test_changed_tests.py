@@ -6199,3 +6199,191 @@ def test_estimates_read_module_seconds_from_the_newest_receipts(repo, tmp_path):
     assert est.receipt_modules == {"tests/test_a.py": (6.0, 3)}
     assert est.receipts_read == 2
     assert est.of_ids("tests/test_a.py", ["tests/test_a.py::x"]) == (2.0, "receipt")
+
+
+# --------------------------------------------------------------------------- #
+# a targeted run another machine or a pool worker may run (claunch-i5bqz.9)
+# --------------------------------------------------------------------------- #
+_POOL_KNOWN = ["tests/test_mesh.py::test_a", "tests/test_mesh.py::test_b"]
+
+
+def _borrow_gate(repo, tmp_path, *extra):
+    receipts = tmp_path / "receipts"
+    code = changed_tests.main(
+        ["--repo", str(repo), "--base", "master", "--receipts", str(receipts),
+         "--mode", "partial", "--no-compare-base", *extra])
+    return code, receipts
+
+
+def _offered(monkeypatch, outcome):
+    """Stand in for the window; keep what the run asked it for."""
+    asked = []
+    # The fixture repository has no environment of its own to refuse.
+    monkeypatch.setattr(changed_tests, "foreign_pytest", lambda repo, cmd: None)
+
+    def acquire(cls, **kwargs):
+        asked.append({"cls": cls, **kwargs})
+        raise outcome
+
+    monkeypatch.setattr(changed_tests.test_window, "acquire", acquire)
+    return asked
+
+
+def test_a_targeted_run_offers_its_selection_to_the_pool(repo, tmp_path, monkeypatch):
+    """The ``acquire`` call carries the selection as pytest arguments, so the
+    window entry holds a ``borrow_info`` the scheduler's targeted rule (lend
+    after ``pool_targeted_after``) applies to."""
+    from claude_launcher import test_exec
+    from claude_launcher.daemon import pool_scheduler
+    _write(repo, "tests/test_mesh.py", "x = 2\n")
+    _git(repo, "commit", "-qam", "edit the test")
+    asked = _offered(monkeypatch, changed_tests.test_window.WindowUnavailable("stop here"))
+
+    code, _ = _borrow_gate(repo, tmp_path)
+
+    assert code == changed_tests.CANNOT_TELL
+    assert asked[0]["cls"] == "targeted"
+    args = asked[0]["borrow_args"]
+    assert "tests/test_mesh.py" in args and "-m" in args
+    assert not any(a.startswith("--basetemp") for a in args), "this machine's path"
+    assert not any(a.startswith("@") for a in args), "a borrow refuses an @file"
+    assert asked[0]["borrow_cwd"] == str(repo)
+    assert "borrow_files" not in asked[0], "files would make it a shard: lent at once"
+    info = changed_tests.test_window.borrow_info(args, cwd=asked[0]["borrow_cwd"])
+    assert info["head"] == _git(repo, "rev-parse", "HEAD").strip()
+    assert info["dirty"] is False and info["rel_cwd"] == ""
+    assert test_exec.vet_borrow(info) is None
+    entry = {"cls": asked[0]["cls"], "borrow_info": info}
+    assert pool_scheduler.PoolScheduler.kind_of(entry) == "targeted"
+
+
+@pytest.mark.parametrize("case", ["dirty", "full"])
+def test_a_run_that_cannot_be_rebuilt_elsewhere_offers_nothing(repo, tmp_path, monkeypatch, case):
+    _write(repo, "tests/test_mesh.py", "x = 2\n")
+    if case == "dirty":
+        asked = _offered(monkeypatch, changed_tests.test_window.WindowUnavailable("stop"))
+        _borrow_gate(repo, tmp_path)
+    else:
+        _git(repo, "commit", "-qam", "edit the test")
+        asked = _offered(monkeypatch, changed_tests.test_window.WindowUnavailable("stop"))
+        changed_tests.main(["--repo", str(repo), "--base", "master", "--mode", "full",
+                            "--receipts", str(tmp_path / "r")])
+    assert asked and "borrow_args" not in asked[0] and "borrow_cwd" not in asked[0]
+
+
+def _worker_result(tree, *, code=0, failed=2, excluded=_POOL_KNOWN, **over):
+    remote = {
+        "exit_code": code,
+        "output": f"{failed} failed, 5 passed in 3.0s\n",
+        "junit": None, "machine": "pool:win-1", "platform": "Windows", "python": "3.12",
+        "recipe": "commit", "tree": tree, "duration": 3.0, "worker": "win-1",
+        "worker_id": "w-1",
+        "argv": ["python", "-m", "pytest", "tests/test_mesh.py"],
+        "pool": {"job_id": "g-7.1", "kind": "targeted", "outcome": "failed",
+                 "baseline": {"key": "claunch/windows", "commit": "b" * 40,
+                              "excluded": list(excluded), "counted": [],
+                              "skipped": None}},
+    }
+    remote.update(over)
+    return remote
+
+
+def _lent(repo, tmp_path, monkeypatch, **over):
+    _write(repo, "tests/test_mesh.py", "x = 2\n")
+    tree = changed_tests.worktree_tree(repo)
+    _offered(monkeypatch, changed_tests.test_window.RemoteResult(
+        _worker_result(over.pop("tree", tree), **over)))
+    code, receipts = _borrow_gate(repo, tmp_path)
+    files = _select(repo)
+    path = changed_tests.receipt_path(repo, tree, files, receipts)
+    return code, receipts, path, tree
+
+
+def test_a_worker_run_files_a_receipt_that_names_the_worker(repo, tmp_path, monkeypatch):
+    code, receipts, path, tree = _lent(repo, tmp_path, monkeypatch)
+
+    assert code == 0, "every failure was the platform's known failure"
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    assert receipt["remote"] == {
+        "machine": "pool:win-1", "platform": "Windows", "worker": "win-1",
+        "worker_id": "w-1", "job_id": "g-7.1", "python": "3.12", "tree": tree,
+        "duration": 3.0, "output_truncated": None}
+    assert receipt["window"]["source"] == "borrowed"
+    assert receipt["known_failures"] == {
+        "excluded": 2, "nodeids": _POOL_KNOWN, "key": "claunch/windows",
+        "commit": "b" * 40}
+    assert receipt["counts"] == {"failed": 2, "passed": 5}, "counts keep every failure"
+    assert receipt["exit_code"] == 0 and receipt["tree"] == tree
+    assert receipt["mode"] == "partial" and receipt["tail_reason"] is None
+    assert changed_tests.receipt_passes(receipt)
+    text = changed_tests.describe(receipt)
+    assert "ran remotely on win-1 (Windows, job g-7.1)" in text
+    assert "2 known failure(s) excluded (baseline claunch/windows)" in text
+    # The next gate run stands on it, and a person's --known-failures file
+    # stays its path beside the pool's record.
+    assert changed_tests.main(["--repo", str(repo), "--base", "master", "--mode", "partial",
+                               "--receipts", str(receipts), "--check"]) == 0
+
+
+def test_a_worker_run_keeps_the_known_failures_file_beside_the_pool_record(
+    repo, tmp_path, monkeypatch
+):
+    known = tmp_path / "known.txt"
+    known.write_text("tests/test_mesh.py::test_old\n", encoding="utf-8")
+    _write(repo, "tests/test_mesh.py", "x = 2\n")
+    tree = changed_tests.worktree_tree(repo)
+    _offered(monkeypatch, changed_tests.test_window.RemoteResult(_worker_result(tree)))
+    code, receipts = _borrow_gate(repo, tmp_path, "--known-failures", str(known))
+    receipt = json.loads(changed_tests.receipt_path(
+        repo, tree, _select(repo), receipts, ("tests/test_mesh.py::test_old",)
+    ).read_text(encoding="utf-8"))
+    assert code == 0
+    assert receipt["known_failures"]["path"] == str(known)
+    assert receipt["known_failures"]["excluded"] == 2
+
+
+def test_a_worker_run_with_a_failure_the_platform_does_not_know_is_red(
+    repo, tmp_path, monkeypatch
+):
+    code, _, path, _ = _lent(
+        repo, tmp_path, monkeypatch, code=1,
+        pool={"job_id": "g-7.1", "kind": "targeted", "outcome": "failed",
+              "baseline": {"key": "claunch/windows", "commit": "b" * 40,
+                           "excluded": _POOL_KNOWN[:1], "counted": _POOL_KNOWN[1:],
+                           "skipped": None}})
+    receipt = json.loads(path.read_text(encoding="utf-8"))
+    assert code == 1 and receipt["exit_code"] == 1
+    assert receipt["known_failures"]["excluded"] == 1
+    assert not changed_tests.receipt_passes(receipt)
+
+
+@pytest.mark.parametrize("case", ["other tree", "no verdict"])
+def test_a_result_that_says_nothing_about_this_tree_is_not_folded_in(
+    repo, tmp_path, monkeypatch, case, capsys
+):
+    """Not green and not red: a worker that ran another tree, or ended with
+    no verdict about the tests (timeout, lost lease), files no receipt."""
+    over = {"tree": "f" * 40} if case == "other tree" else {"code": 2}
+    code, _, path, _ = _lent(repo, tmp_path, monkeypatch, **over)
+    assert code == changed_tests.CANNOT_TELL
+    assert not path.exists()
+    assert "cannot tell" in capsys.readouterr().out
+
+
+def test_a_local_run_keeps_its_receipt_shape(repo, tmp_path, monkeypatch):
+    """The borrow changes nothing a run that stays here files: no ``remote``,
+    ``known_failures`` still the ``--known-failures`` path (None here), the same
+    keys (``_RECEIPT_KEYS``) and the same variant key."""
+    monkeypatch.delenv(changed_tests.SLOW_TEST_ENV, raising=False)
+    _write(repo, "tests/test_ok.py", "def test_ok():\n    pass\n")
+    cmd = [sys.executable, "-m", "pytest", "tests/test_ok.py", "-q",
+           "-p", "no:cacheprovider", f"--basetemp={tmp_path / 'bt'}"]
+    receipts = tmp_path / "receipts"
+    files = ["tests/test_ok.py"]
+    assert changed_tests.run_and_record(repo, files, cmd, "t" * 40, "master", receipts) == 0
+    receipt = json.loads(changed_tests.receipt_path(
+        repo, "t" * 40, files, receipts).read_text(encoding="utf-8"))
+    assert set(receipt) - _RECEIPT_KEYS == {"skips", "reuse", "variant", *_WHY_KEYS, *_SLOW_KEYS}
+    assert "remote" not in receipt and receipt["known_failures"] is None
+    assert receipt["variant"] == ""
+    assert changed_tests.remote_note(receipt) is None

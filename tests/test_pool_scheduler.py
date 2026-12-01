@@ -1166,7 +1166,7 @@ def test_no_exclusion_unless_every_count_agrees(tmp_path, repo, case, why):
     assert why in remote["pool"]["baseline"]["skipped"]
 
 
-def test_a_targeted_run_keeps_every_failure(tmp_path, repo):
+def test_a_targeted_run_takes_its_platforms_known_failures_out(tmp_path, repo):
     clone, _ = repo
     known = "tests/test_ok.py::test_unix"
 
@@ -1185,8 +1185,11 @@ def test_a_targeted_run_keeps_every_failure(tmp_path, repo):
         return (await rig.window.await_entry(gid, wait=1))["remote"]
 
     remote = asyncio.run(run())
-    assert remote["exit_code"] == 1
-    assert remote["pool"]["baseline"]["skipped"] == "a targeted run keeps every failure"
+    # claunch-i5bqz.9 (user decision d-targeted-gate): judged like a sweep.
+    assert remote["exit_code"] == 0
+    assert remote["pool"]["baseline"]["excluded"] == [known]
+    assert remote["pool"]["baseline"]["skipped"] is None
+    assert remote["pool"]["kind"] == "targeted"
 
 
 def test_a_listed_test_that_passes_is_marked_now_passing(tmp_path, repo):

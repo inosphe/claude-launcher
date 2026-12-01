@@ -731,17 +731,13 @@ class PoolScheduler:
             str(body.get("worker_id") or "")) or {}).get("platform") or {}
         key = worker_pool.platform_key(platform)
         ready = self.baselines.ready(workspace, key)
-        if job.get("kind") == "targeted":
-            # A targeted run ends as the borrowed pytest's own exit
-            # (test_window.replay_remote) and its gate reads that pytest's
-            # junit: it keeps every failure.
-            remote.setdefault("pool", {})["baseline"] = {
-                "key": f"{workspace}/{key}", "commit": (ready or {}).get("commit"),
-                "raw_exit_code": remote.get("exit_code"), "excluded": [], "counted": [],
-                "all_failures": [], "skipped": "a targeted run keeps every failure"}
-            return
+        # A targeted run is judged like a sweep: its platform's known failures
+        # come out of the verdict (claunch-i5bqz.9, user decision
+        # d-targeted-gate), so its receipt reads like a sweep receipt. Only
+        # the passing record is left out: a partial selection says nothing
+        # about which baseline tests now pass.
         pool_baseline.judge(remote, body, ready, f"{workspace}/{key}")
-        if ready:
+        if ready and job.get("kind") != "targeted":
             parsed = pool_baseline.parse_junit(body.get("junit"))
             if parsed is not None:
                 self.baselines.mark_passing(workspace, key, parsed["passed"],

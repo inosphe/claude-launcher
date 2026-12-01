@@ -261,7 +261,7 @@ import sys
 import threading
 import time
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -2267,6 +2267,16 @@ def keep_earlier_receipt(dest: Path) -> Optional[Path]:
     return kept
 
 
+def remote_note(receipt: dict) -> Optional[str]:
+    """Where a borrowed run ran (claunch-i5bqz.9), or None for a local one."""
+    remote = receipt.get("remote")
+    if not isinstance(remote, dict):
+        return None
+    who = remote.get("worker") or remote.get("machine") or "?"
+    job = f", job {remote['job_id']}" if remote.get("job_id") else ""
+    return f"ran remotely on {who} ({remote.get('platform') or '?'}{job})"
+
+
 def describe(receipt: dict) -> str:
     """What was stood on, named -- never inferred.
 
@@ -2288,6 +2298,9 @@ def describe(receipt: dict) -> str:
             f"; {len(preexisting)} failure(s) preexisting at base "
             f"{(receipt.get('base_commit') or '?')[:12]}, 0 new"
         )
+    ran_on = remote_note(receipt)
+    if ran_on:
+        text += f"; {ran_on}"
     known = sweep.known_failures_note(receipt)
     if known:
         text += f"; {known}"
@@ -2343,6 +2356,95 @@ def build_command(
         cmd += ["--deselect", nodeid]
     cmd += [f"--basetemp={basetemp or session_basetemp(session)}"]
     return cmd
+
+
+def borrow_request(repo: Path, cmd: List[str], tree: Optional[str], mode: str) -> dict:
+    """The ``acquire`` keywords that let another machine or a pool worker run
+    this selection (claunch-i5bqz.9, user decision d-targeted-gate); ``{}``
+    when the run must stay here.
+
+    The request carries the selection as already decided: the module list,
+    the ``-m`` expression and the deselections of ``cmd``, never a sample and
+    never a time budget -- those are decided here, after the wait, from
+    collection this process does, so a borrowed run runs the whole selection
+    (the receipt is filed as the one-pass whole-selection run it is).
+    ``--basetemp`` is this machine's path and is left to the borrower.
+
+    Stays here: a ``full`` run (a sweep, which the pool already takes first),
+    a checkout with uncommitted changes or whose measured tree is not its
+    commit's (the borrower rebuilds a commit, so what it runs would not be
+    what was measured), and a test_window that predates borrowing.
+    """
+    pytest_args_of = getattr(test_window, "pytest_args_of", None)
+    if pytest_args_of is None or mode == test_tree.FULL or tree is None:
+        return {}
+    try:
+        if _git(repo, "status", "--porcelain") or _git(repo, "rev-parse", "HEAD^{tree}") != tree:
+            return {}
+    except LookupError:
+        return {}
+    found = sweep.borrow_args(
+        shlex.join([w for w in cmd if not w.startswith("--basetemp=")]), pytest_args_of)
+    if found is None:
+        return {}
+    return {"borrow_args": found, "borrow_cwd": str(repo)}
+
+
+#: Exits of a pytest that ended with a verdict about the tests: passed,
+#: failed, and "no tests collected" (this tier's own handling of it).
+REMOTE_VERDICT_EXITS = (0, 1, 5)
+
+
+def remote_window(remote: dict) -> dict:
+    """The receipt's ``window`` for a run another machine did, in the shape
+    ``tools/sweep.py`` files for a borrowed sweep: who ran it, on what
+    platform and, for a pool worker, as which job and with which baseline."""
+    machine = remote.get("machine") or "?"
+    return {
+        "class": test_window.TARGETED,
+        "holder": f"borrowed by {machine}",
+        "source": "borrowed",
+        "borrowed": {k: remote.get(k) for k in
+                     ("machine", "platform", "python", "recipe", "tree", "output_truncated",
+                      "worker", "worker_id", "pool")},
+    }
+
+
+def run_remote_and_record(repo: Path, files: List[str], cmd: List[str], tree: Optional[str],
+                          base: str, override: Optional[Path], *, remote: dict, **kwargs) -> int:
+    """File the receipt of a selection another machine ran, and answer it.
+
+    Binding (claunch-i5bqz.9): the receipt is filed under ``tree`` only if the
+    borrower ran that tree. A different tree, or an end without a verdict
+    about the tests (a timeout, an error, a lost lease), is neither green nor
+    red: nothing is filed and the answer is :data:`CANNOT_TELL`.
+    """
+    machine = remote.get("machine") or "another machine"
+    ran = remote.get("tree")
+    if tree is not None and ran != tree:
+        print(
+            f"cannot tell: {machine} ran tree {str(ran or '?')[:12]}, not the "
+            f"{tree[:12]} this run measured; no receipt is filed for it."
+        )
+        return CANNOT_TELL
+    code = test_window.RemoteResult(remote).exit_code
+    if code not in REMOTE_VERDICT_EXITS:
+        print(
+            f"cannot tell: the run {machine} did ended with exit {code}, which "
+            f"says nothing about the tests; no receipt is filed. Run it again."
+        )
+        return CANNOT_TELL
+    scratch = tempfile.mkdtemp(prefix="changed-remote-",
+                               dir=os.environ.get("CLAUNCH_SCRATCH") or None)
+    try:
+        junit = None
+        if remote.get("junit"):
+            junit = Path(scratch, JUNIT_REPORT)
+            junit.write_text(remote["junit"], encoding="utf-8")
+        return run_and_record(repo, files, cmd, tree, base, override,
+                              remote=remote, remote_junit=junit, **kwargs)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def read_known_failures(path: Path) -> List[str]:
@@ -4112,8 +4214,16 @@ def run_and_record(
     pass_label: str = "run",
     observed: tuple = (),
     start: bool = True,
+    remote: Optional[dict] = None,
+    remote_junit: Optional[Path] = None,
 ) -> int:
     """Run the selection, and leave a receipt whatever the outcome.
+
+    ``remote`` (claunch-i5bqz.9) is the result of a run another machine did
+    for this one (:class:`test_window.RemoteResult`'s ``remote``): nothing is
+    started, its exit, output and junit (``remote_junit``) stand where the
+    local pass's would, and the receipt gains a ``remote`` record. Use
+    :func:`run_remote_and_record`, which checks it first.
 
     ``budget`` is the run's time budget (claunch-hnv43). The pass runs in its
     own process group and is stopped (:func:`stop_tree`) when the budget runs
@@ -4156,7 +4266,23 @@ def run_and_record(
     junit = Path(basetemp, JUNIT_REPORT) if basetemp else None
     cut = killed = False
     begun = time.monotonic()
-    if budget is not None and (not start or budget.remaining() <= 0):
+    if remote is not None:
+        junit = remote_junit
+        code = test_window.RemoteResult(remote).exit_code
+        text = remote.get("output") or ""
+        lines = text.splitlines(keepends=True)
+        sys.stdout.write(f"borrowed run on {remote.get('machine') or '?'} "
+                         f"({remote.get('platform') or '?'}), exit {code}\n{text}")
+        sys.stdout.flush()
+        window = remote_window(remote)
+        try:
+            seconds = float(remote.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            seconds = 0.0
+        started = datetime.now(timezone.utc) - timedelta(seconds=seconds)
+        # The borrower has no grant here: no base run, no budget.
+        compare_at, budget, verdict_of = None, None, None
+    elif budget is not None and (not start or budget.remaining() <= 0):
         print(
             f"budget: no module of this pass fits what is left of the "
             f"{budget.seconds:g}s budget; it does not start"
@@ -4367,6 +4493,23 @@ def run_and_record(
     }
     if extra:
         receipt.update(extra)
+    if remote is not None:
+        # Who ran it. A pool worker's baseline exclusions are the receipt's
+        # ``known_failures`` record, the dict ``sweep.is_green`` reads; the
+        # ``--known-failures`` file stays its path, beside it.
+        receipt["remote"] = {
+            "machine": remote.get("machine"), "platform": remote.get("platform"),
+            "worker": remote.get("worker"), "worker_id": remote.get("worker_id"),
+            "job_id": (remote.get("pool") or {}).get("job_id"),
+            "python": remote.get("python"), "tree": remote.get("tree"),
+            "duration": remote.get("duration"),
+            "output_truncated": remote.get("output_truncated"),
+        }
+        known = sweep.known_failures_of(window)
+        if known is not None:
+            if known_failures is not None:
+                known["path"] = known_failures
+            receipt["known_failures"] = known
     if comparison is not None:
         receipt.update(comparison)
     if human or deferred:
@@ -5600,6 +5743,13 @@ def main(argv: Optional[list] = None) -> int:
     count = units or len(files)
     wanted = min(MAX_WORKERS, count) if count > 1 else 1
     wide = mode != test_tree.FULL and count >= WIDE_SELECTION
+    # A targeted run may be lent to a pool worker once it has waited
+    # ``pool_targeted_after`` here (claunch-i5bqz.9); shorter waits stay local.
+    # Only a keyword this test_window takes is sent: the delayed runner may
+    # load this file into a daemon whose test_window predates borrowing.
+    borrow_cmd = [w for w in build_command(files, deselect=deselect, with_tail=promoted,
+                                           units=units) if not w.startswith("--basetemp=")]
+    borrow = borrow_request(repo, borrow_cmd, tree, mode)
     try:
         grant = test_window.acquire(
             # The whole suite is a sweep's load and queues as one.
@@ -5611,6 +5761,28 @@ def main(argv: Optional[list] = None) -> int:
             # This root reads a person's verdict (run_and_record).
             verdict_aware=True,
             defer_aware=bool(args.defer_aware),
+            **borrow,
+        )
+    except test_window.RemoteResult as exc:
+        # Another machine ran the selection while this one waited
+        # (claunch-i5bqz.9). It ran the whole selection, so a sampling run is
+        # filed as the one-pass whole-selection run run_sampled files when
+        # its sample is everything.
+        ran_variant = (test_tiers.TAIL_VARIANT if promoted else variant) if sampled else variant
+        print(f"$ {' '.join(borrow_cmd)}   [borrowed]", flush=True)
+        return run_remote_and_record(
+            repo, files, borrow_cmd, tree, args.base, args.receipts,
+            remote=exc.remote,
+            window=None, deselect=deselect, included=tuple(included),
+            known_failures=(
+                str(args.known_failures) if args.known_failures is not None else None),
+            compare_at=None,
+            reuse=(key_now if ran_variant == variant
+                   else rekey(key_now, files, deselect, ran_variant)),
+            with_tail=promoted, variant=ran_variant,
+            extra={"mode": mode, **({"sample": None} if sampled else {}),
+                   "tail_reason": tail_reason, "browser": browser, **why},
+            slow_seconds=slow_seconds,
         )
     except test_window.QueuedDefer as exc:
         # A person deferred this run while it waited (claunch-az237.8.3): the

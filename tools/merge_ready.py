@@ -1094,6 +1094,40 @@ def tree_budget_note(repo: Path, tree: Optional[str]) -> Optional[str]:
     return budget_note(best) if best is not None else None
 
 
+def remote_note(receipt) -> Optional[str]:
+    """Where a targeted run another machine or a pool worker ran, and how many
+    of its failures were that platform's known ones, or None for a local run
+    (claunch-i5bqz.9). ``receipt`` is a receipt dict or the path of one.
+
+    The verdict stands on a different platform's measurement; this line says
+    so beside the evidence it is part of.
+    """
+    if isinstance(receipt, Path):
+        try:
+            receipt = json.loads(receipt.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    try:
+        where = _load_changed_tests().remote_note(receipt)
+        if where is None:
+            return None
+        known = sweep.known_failures_note(receipt)
+        return f"{where}; {known}" if known else where
+    except Exception:  # noqa: BLE001 - a note, never a reason to fail the gate
+        return None
+
+
+def tree_remote_note(repo: Path, tree: Optional[str]) -> Optional[str]:
+    """:func:`remote_note` of the newest targeted receipt for ``tree``, or None."""
+    if not tree:
+        return None
+    try:
+        best = _load_changed_tests().newest_receipt(repo, tree)
+    except Exception:  # noqa: BLE001 - a note, never a reason to fail the gate
+        return None
+    return remote_note(best) if best is not None else None
+
+
 def _candidate_receipt(ct, repo: Path, tree: str, needed: set) -> Optional[Path]:
     """A passing targeted receipt for ``tree`` that ran at least ``needed``.
 
@@ -1316,6 +1350,9 @@ def _advance_from(
         spent = budget_note(receipt)
         if spent:
             anchor += f" -- {spent}"
+        ran_on = remote_note(receipt)
+        if ran_on:
+            anchor += f" -- {ran_on}"
     lines.append(f"measured: {anchor}")
     if rerun:
         parts = []
@@ -2387,6 +2424,9 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         spent = tree_budget_note(repo, _tree_of(repo, preview))
         if spent:
             head.append(f"  {spent}")
+        ran_on = tree_remote_note(repo, _tree_of(repo, preview))
+        if ran_on:
+            head.append(f"  {ran_on}")
         return _ready(repo, args.checkout, branch_name, target, tip, head,
                       judged_base=target_tip)
 
@@ -2402,6 +2442,9 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         spent = tree_budget_note(repo, _tree_of(repo, train))
         if spent:
             head.append(f"  {spent}")
+        ran_on = tree_remote_note(repo, _tree_of(repo, train))
+        if ran_on:
+            head.append(f"  {ran_on}")
         return _ready(repo, args.checkout, branch_name, target, tip, head,
                       judged_base=target_tip)
 
@@ -2418,6 +2461,9 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         spent = budget_note(path)
         if spent:
             head.append(f"  {spent}")
+        ran_on = remote_note(path)
+        if ran_on:
+            head.append(f"  {ran_on}")
         if branch_name != "HEAD":
             head.append(_record_landing_preview(repo, ref, tree, tip, target_tip))
         return _ready(repo, args.checkout, branch_name, target, tip, head,
