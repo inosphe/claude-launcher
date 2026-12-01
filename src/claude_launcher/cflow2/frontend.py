@@ -263,7 +263,15 @@ DATA_INPUTS = "inputs"
 COMMON_KEYS = ("id", "executor", "needs", "budget", "bind", "on", "do", "triggers",
                "force_target")
 #: ``do:`` operations (docs/cflow-v2.md 2.7) and the moments they run at.
-DO_OPS = ("push", "set", "remove", "consume")
+DO_OPS = ("push", "set", "remove", "consume", "run")
+#: ``run`` (claunch-s6559): a command whose exit code and output become
+#: ``data`` values, so a gate's verdict reaches the next step as a value
+#: instead of a prompt sentence. The effect it must declare.
+EFFECT_PROCESS_RUN = "process.run"
+RUN_KEYS = ("cmd", "timeout", "into", "parse", "select", "allow_exit")
+RUN_PARSE = ("json", "line")
+#: A data path written by ``run.into``: identifiers joined by dots.
+DATA_PATH_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 MOMENT_ENTER = "enter"
 MOMENT_LEAVE = "leave"
 MOMENTS = (MOMENT_ENTER, MOMENT_LEAVE)
@@ -3296,8 +3304,10 @@ def _do_list(ctx: _Ctx, file: str, value: Any, line: int) -> List[Dict[str, Any]
     """``do:`` -> ``[{op, addr, at, when, ...}]``.
 
     ``push``: ``item`` ({field: expr}); ``set``: ``key`` (expr), ``fields``
-    ({field: expr}); ``remove``: ``key``; ``consume``: no more. ``at`` is
-    ``enter`` or ``leave`` (default), ``when`` an expression or None.
+    ({field: expr}); ``remove``: ``key``; ``consume``: no more; ``run``:
+    ``cmd`` (argv, each an expression), ``into`` (data path), ``parse``,
+    ``select``, ``allow_exit``, ``timeout``. ``at`` is ``enter`` or
+    ``leave`` (default), ``when`` an expression or None.
     """
     entries = _need_list(ctx, file, value, "do", line)
     lines = getattr(entries, "item_lines", None) or []
@@ -3320,6 +3330,8 @@ def _do_list(ctx: _Ctx, file: str, value: Any, line: int) -> List[Dict[str, Any]
                 rec.update(target)
             else:
                 rec["addr"] = target
+        elif op == "run":
+            rec.update(_run_entry(ctx, file, body, what, eline))
         else:
             body = _need_map(ctx, file, body, what, eline)
             addr_key = "to" if op == "push" else "in"
@@ -3342,6 +3354,80 @@ def _do_list(ctx: _Ctx, file: str, value: Any, line: int) -> List[Dict[str, Any]
         rec["when"] = (_expr_text(ctx, file, entry["when"], f"{what}.when", eline)
                        if entry.get("when") is not None else None)
         out.append(rec)
+    return out
+
+
+def _run_entry(ctx: _Ctx, file: str, body: Any, what: str, line: int) -> Dict[str, Any]:
+    """One ``do:`` ``run`` entry (claunch-s6559): validate it here so a bad
+    combination fails the compile instead of the run.
+
+    ``cmd`` is an argv list -- every element an expression, so a literal is
+    quoted (``"'git'"``), and no shell is involved. ``into`` is the data path
+    the record lands at. ``parse`` (``json`` | ``line``) turns stdout into
+    ``value``; ``select`` picks one path out of it (``default`` covers an
+    absent one). ``allow_exit`` lists the codes that are verdicts, not
+    failures. A value that is not a string, list or int here is refused
+    now rather than found empty mid-run."""
+    body = _need_map(ctx, file, body, what, line)
+    _check_keys(ctx, file, body, RUN_KEYS, what)
+    cmd = body.get("cmd")
+    if cmd is None:
+        raise ctx.err(file, line, f"{what} needs cmd")
+    items = _need_list(ctx, file, cmd, f"{what}.cmd", line)
+    if not items:
+        raise ctx.err(file, line, f"{what}.cmd must not be empty")
+    argv = [_expr_text(ctx, file, item, f"{what}.cmd[{i}]", line) for i, item in enumerate(items)]
+    into = body.get("into")
+    if not isinstance(into, str) or not DATA_PATH_RE.match(into):
+        raise ctx.err(file, line, f"{what}.into must be a data path (a.b), got {into!r}")
+    if into == DATA_INPUTS or into.startswith(DATA_INPUTS + "."):
+        raise ctx.err(file, line, f"{what}.into may not write ${DATA_INPUTS} (the start inputs)")
+    parse = body.get("parse")
+    if parse is not None and parse not in RUN_PARSE:
+        raise ctx.err(file, line, f"{what}.parse must be {' or '.join(RUN_PARSE)}, got {parse!r}")
+    select = _run_select(ctx, file, body.get("select"), what, line)
+    if select is not None and parse is None:
+        raise ctx.err(file, line, f"{what}.select needs parse (json or line)")
+    allow_exit = body.get("allow_exit")
+    if allow_exit is not None:
+        codes = _need_list(ctx, file, allow_exit, f"{what}.allow_exit", line)
+        for code in codes:
+            if isinstance(code, bool) or not isinstance(code, int):
+                raise ctx.err(file, line, f"{what}.allow_exit takes exit codes (ints), got {code!r}")
+        allow_exit = [int(c) for c in codes]
+    timeout = body.get("timeout")
+    if timeout is not None:
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise ctx.err(file, line, f"{what}.timeout must be a positive number of seconds")
+        timeout = float(timeout)
+    rec: Dict[str, Any] = {"cmd": argv, "into": into}
+    if parse is not None:
+        rec["parse"] = parse
+    if select is not None:
+        rec["select"] = select
+    if allow_exit is not None:
+        rec["allow_exit"] = allow_exit
+    if timeout is not None:
+        rec["timeout"] = timeout
+    return rec
+
+
+def _run_select(ctx: _Ctx, file: str, value: Any, what: str, line: int) -> Optional[Dict[str, Any]]:
+    """``select: path`` or ``select: {path, default}`` -> ``{path, default?}``;
+    ``default`` is an expression evaluated when the path is absent."""
+    if value is None:
+        return None
+    default = None
+    if isinstance(value, dict):
+        _check_keys(ctx, file, value, ("path", "default"), f"{what}.select")
+        default = (value.get("default") if value.get("default") is None else
+                   _expr_text(ctx, file, value["default"], f"{what}.select.default", line))
+        value = value.get("path")
+    if not isinstance(value, str) or not DATA_PATH_RE.match(value):
+        raise ctx.err(file, line, f"{what}.select must be a dotted path, got {value!r}")
+    out: Dict[str, Any] = {"path": value}
+    if default is not None:
+        out["default"] = default
     return out
 
 
@@ -3398,9 +3484,27 @@ def _triggers(ctx: _Ctx, file: str, value: Any, line: int) -> List[Dict[str, Any
 
 def _effects_and_triggers(ctx: _Ctx, file: str, m: Dict[str, Any], node: ir.Node, line: int) -> None:
     if m.get("do") is not None:
-        node.props["do"] = _do_list(ctx, file, m["do"], _key_line(m, "do", line))
+        do_line = _key_line(m, "do", line)
+        entries = _do_list(ctx, file, m["do"], do_line)
+        _require_run_effect(ctx, file, entries, node, do_line)
+        node.props["do"] = entries
     if m.get("triggers") is not None:
         node.props["triggers"] = _triggers(ctx, file, m["triggers"], _key_line(m, "triggers", line))
+
+
+def _require_run_effect(ctx: _Ctx, file: str, entries: List[Dict[str, Any]], node: ir.Node,
+                        line: int) -> None:
+    """A ``run`` step executes a process, so the node must say so in its
+    ``effects:`` (claunch-s6559). The declaration keeps the execution surface
+    visible to the session-permission check instead of hiding it in a
+    command string."""
+    if not any(e.get("op") == "run" for e in entries):
+        return
+    if EFFECT_PROCESS_RUN in (node.get("effects") or []):
+        return
+    raise ctx.err(file, line,
+                  f"{node.label or node.id}: a run: step needs the effect "
+                  f"{EFFECT_PROCESS_RUN} in effects:")
 
 
 # ---------------------------------------------------------------------------

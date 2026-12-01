@@ -11687,7 +11687,12 @@ PR_PEER = "peer"
 PR_PERSON = "person"
 
 COLLECTION_OPS = ("push", "set", "remove")
-EFFECT_OPS = ("push", "set", "remove", "consume")
+EFFECT_OPS = ("push", "set", "remove", "consume", "run")
+#: A ``do:`` ``run`` step's default time limit, and how much of its output a
+#: data record keeps (the whole text can be megabytes; the journal keeps the
+#: sizes and ``data`` keeps this much -- claunch-s6559).
+RUN_TIMEOUT = 60.0
+RUN_OUTPUT_LIMIT = 256 * 1024
 #: A watch probe's time limit (doc 2.7, watch).
 WATCH_TIMEOUT = 30
 
@@ -12158,6 +12163,126 @@ def _effect_env(r: "Run", iid: str, outcome: Optional[str]) -> Dict[str, Any]:
     return env
 
 
+def _run_effect(r: "Run", iid: str, node: ir.Node, body: Dict[str, Any],
+                env: Dict[str, Any]) -> None:
+    """One ``do:`` ``run`` step (claunch-s6559): run ``cmd``, bind
+    ``{code, stdout, stderr, value, selected}`` at ``into`` in ``data``,
+    journal ``do_run``, and raise :class:`CollectionError` for what the design
+    keeps explicit -- a non-zero code outside ``allow_exit``, a parse or
+    select that does not hold, a timeout. Nothing fails silently: a failed run
+    still lands its record in ``data`` so the reason can be read afterwards."""
+    argv = [str(_effect_value(r, iid, raw, env)) for raw in (body.get("cmd") or [])]
+    if not argv:
+        raise col_mod.CollectionError("run: 'cmd' is empty")
+    into = str(body.get("into") or "")
+    if not into:
+        raise col_mod.CollectionError("run: needs 'into'")
+    timeout = float(body.get("timeout") or RUN_TIMEOUT)
+    full_env = dict(request_context.environ())
+    full_env.update(_value_env(r, iid))
+    started = time.monotonic()
+    timed_out = False
+    try:
+        proc = subprocess.run(argv, cwd=str(r.store.cwd), capture_output=True,
+                              timeout=timeout, env=full_env)
+        code, out, err = proc.returncode, proc.stdout or b"", proc.stderr or b""
+    except subprocess.TimeoutExpired as exc:
+        timed_out, code = True, None
+        out, err = exc.stdout or b"", exc.stderr or b""
+    except OSError as exc:
+        raise col_mod.CollectionError(f"run: cannot execute {argv[0]!r}: {exc}") from None
+    seconds = round(time.monotonic() - started, 3)
+    stdout, stderr = _run_text(out), _run_text(err)
+    record: Dict[str, Any] = {"code": code, "stdout": stdout, "stderr": stderr}
+    if max(len(stdout), len(stderr)) >= RUN_OUTPUT_LIMIT:
+        record["truncated"] = True
+    parse = body.get("parse")
+    failure: Optional[str] = None
+    selected = None
+    if timed_out:
+        failure = f"run: timeout after {timeout:g}s"
+    if failure is None and parse:
+        try:
+            value = _run_parse(parse, stdout)
+        except ValueError as exc:
+            failure = f"run: parse({parse}): {exc}: {stdout[:200]!r}"
+        else:
+            record["value"] = value
+    if failure is None and body.get("select") is not None:
+        spec = body["select"] if isinstance(body["select"], dict) else {"path": body["select"]}
+        path = str(spec.get("path") or "")
+        try:
+            selected = _run_pick(record.get("value"), path)
+        except KeyError:
+            if spec.get("default") is None:
+                failure = f"run: select: no key {path!r} in the parsed value"
+            else:
+                selected = _effect_value(r, iid, spec["default"], env)
+        if failure is None:
+            record["selected"] = selected
+    allowed = body.get("allow_exit")
+    if failure is None and code not in (allowed if allowed is not None else [0]):
+        first = (stderr.strip().splitlines() or [""])[0]
+        failure = f"run: exit {code}: {first[:200]}"
+    _data_write(r, into, record)
+    r.emit("do_run", node=node.label or node.id, argv=argv, code=code, seconds=seconds,
+           stdout_bytes=len(out), stderr_bytes=len(err), into=into, parse=parse,
+           selected=selected, timed_out=True if timed_out else None)
+    if failure:
+        raise col_mod.CollectionError(failure)
+
+
+def _run_text(raw: Any) -> str:
+    """Command output as text, cut at :data:`RUN_OUTPUT_LIMIT` characters."""
+    if isinstance(raw, bytes):
+        text = raw.decode("utf-8", "replace")
+    else:
+        text = str(raw or "")
+    return text[:RUN_OUTPUT_LIMIT]
+
+
+def _run_parse(parse: str, stdout: str) -> Any:
+    """``parse: json`` -> the decoded value; ``parse: line`` -> the first line
+    (stripped). A JSON parse failure raises ``ValueError`` (the caller turns
+    it into the step's failure)."""
+    if parse == "json":
+        try:
+            return json.loads(stdout)
+        except ValueError as exc:
+            raise ValueError(str(exc)) from None
+    lines = stdout.strip().splitlines()
+    return lines[0].strip() if lines else ""
+
+
+def _run_pick(value: Any, path: str) -> Any:
+    """Walk ``path`` (``a.b.0``) through dicts and lists; ``KeyError`` when a
+    segment is absent or the value is the wrong shape."""
+    cur = value
+    for seg in [p for p in path.split(".") if p]:
+        if isinstance(cur, dict) and seg in cur:
+            cur = cur[seg]
+        elif isinstance(cur, list) and seg.lstrip("-").isdigit() and -len(cur) <= int(seg) < len(cur):
+            cur = cur[int(seg)]
+        else:
+            raise KeyError(seg)
+    return cur
+
+
+def _data_write(r: "Run", path: str, value: Any) -> None:
+    """Write ``value`` at the dotted ``path`` of this run's ``data`` (making
+    the parents), so ``flow_status`` and ``${data...}`` read it back."""
+    data = r.state.setdefault("data", {})
+    parts = [p for p in str(path).split(".") if p]
+    cur: Dict[str, Any] = data
+    for part in parts[:-1]:
+        nxt = cur.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[part] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+
+
 def _apply_effects(r: "Run", iid: str, node: ir.Node, at: str,
                    outcome: Optional[str] = None) -> Optional[str]:
     """Apply the node's ``do:`` entries for ``at``, all or nothing; the
@@ -12182,6 +12307,11 @@ def _apply_effects(r: "Run", iid: str, node: ir.Node, at: str,
                 record = body.get("name") if isinstance(body, dict) else None
                 for addr in (addrs if isinstance(addrs, list) else [addrs]):
                     _consume(r, addr, by, record)
+                continue
+            if op == "run":
+                if not isinstance(body, dict):
+                    raise col_mod.CollectionError(f"run: needs a mapping, got {body!r}")
+                _run_effect(r, iid, node, body, env)
                 continue
             if not isinstance(body, dict):
                 raise col_mod.CollectionError(f"{op}: needs a mapping, got {body!r}")
