@@ -663,8 +663,15 @@ collections:
   pending_tests:
     kind: queue
     key: branch
+    # measure: 이 항목이 어느 측정인가 — preview(착지 트리 tools/preview_land.py) 또는
+    # targeted(자기 트리 tools/changed_tests.py). tests-measure가 진입에서 정하고
+    # test-continued가 push 시점에 적는다(claunch-dkoie). 측정이 없는 skip 항목은
+    # 이 값을 비운다 — 측정 종류와 결과를 한 값에 접지 않는다. target_tip은 preview가
+    # 병합한 대상의 tip이며, 회차 경계가 영수증의 base와 대조해 신선도를 판정한다.
+    # 옛 항목(이 값이 없는 항목)은 영수증 경로로 판정한다(pending_verdict의 unknown 갈래).
     item: {branch: str, base: str, done: str, issue: "str?", tip: "str?", pid: "int?",
-           reason: "str?", receipt: "str?", pr_url: "str?", fix: "str?", covers: "list?"}
+           reason: "str?", receipt: "str?", pr_url: "str?", fix: "str?", covers: "list?",
+           measure: "str?", target_tip: "str?"}
     status:
       values: [running, lost, finished, green, red, skipped, landed, dropped]
       initial: running
@@ -3995,12 +4002,24 @@ nodes:
       기준이다.
 
       ── finished ──
-      done 파일의 값이 표적 도구의 종료 코드다. 로그(같은 이름의 `.log`)와 그
-      실행의 영수증(`tools/changed_tests.py`가 남긴 것)에서 수치와 새 실패
-      node id를 읽는다. 기존 실패와 새 실패의 구분은 targeted-test의 규칙과
-      같다 — 판정은 **새 실패 수**로 한다. 영수증의 트리가 항목의 tip 트리와
-      다르면(측정 뒤 커밋에 편집이 더해졌다) 그 결과로 green을 주지 않는다 —
-      lost와 같이 tip을 다시 띄운다.
+      done 파일의 값이 측정 도구의 종료 코드다. 로그(같은 이름의 `.log`)와 그
+      실행의 영수증에서 수치와 새 실패 node id를 읽는다. 기존 실패와 새 실패의
+      구분은 targeted-test의 규칙과 같다 — 판정은 **새 실패 수**로 한다.
+      **영수증 종류는 항목의 `measure`가 정한다**(claunch-dkoie):
+      · `measure: targeted`(또는 값이 없는 옛 항목) — `tools/changed_tests.py`가
+        남긴 영수증을 읽는다. 영수증의 `tree`가 항목의 tip 트리와 다르면(측정 뒤
+        커밋에 편집이 더해졌다) 그 결과로 green을 주지 않는다 — lost와 같이 tip을
+        다시 띄운다.
+      · `measure: preview` — **착지 트리 측정(tools/preview_land.py)** 의
+        영수증을 읽는다. 그 영수증의 `tree`는 착지 트리라서 항목 tip과 같을 수
+        없다(merge 결과다) — tip tree 비교로 판정하지 않는다. 신선도는 **영수증의
+        `base`가 항목의 `target_tip`과 같은지**로 본다. 다르면 대상이 움직인
+        것이므로 그 결과로 green을 주지 않고 lost와 같이 다시 띄운다. 영수증을
+        찾는 법: 로그의 `landing tree: <해시>` 줄이 착지 트리이고, 그 해시의
+        changed_tests 영수증(`.launcher` receipts의 `<tree>-*.json`)이 그 실행의
+        영수증이다. `tools/pending_verdict.py --measure preview --target-tip
+        <항목 target_tip>`가 이 판정을 기계로 낸다(초록 경로는 pending-verdict-one이
+        걷는다).
       · 사람이 건너뛰었다 (skipped, claunch-fnu6g.9): 영수증의 `ran`이 false이고
         `human_verdict.verdict`가 `skip`이면 측정이 없다 — 새 실패 수를 읽지
         않고(값이 없으므로 0으로 접지 않는다) status skipped로 옮긴다. 영수증을
@@ -4033,11 +4052,14 @@ nodes:
         수정 이슈 본문의 `pending-fix:` 줄로 찾는다).
 
       ── lost ──
-      done 파일 없이 프로세스가 사라졌다(세션·셸이 끝났다). 같은 tip을
+      done 파일 없이 프로세스가 사라졌다(세션·셸이 끝났다). 항목의 `measure`가
+      정한 도구로 다시 띄운다 — `targeted`(또는 옛 항목)는 같은 tip을
       $CLAUNCH_SCRATCH 아래의 분리 워크트리(`git worktree add --detach <경로>
-      <tip>`)에서 targeted-test의 결과 대기 실행 형식으로 다시 띄우고,
-      done·pid를 새 값으로, status를 running으로 set한다. tip이 아직 없는
-      항목(마감 전에 lost)은 브랜치 끝을 tip으로 쓴다. 같은 항목이 세 번째로
+      <tip>`)에서 changed_tests의 결과 대기 실행 형식으로, `preview`는 같은
+      분리 워크트리를 `tools/preview_land.py --worktree --base <target_ref>`로
+      잰다(--expect-base는 항목의 target_tip). done·pid를 새 값으로, status를
+      running으로 set한다. tip이 아직 없는 항목(마감 전에 lost)은 브랜치 끝을
+      tip으로 쓴다. 같은 항목이 세 번째로
       lost면 다시 띄우지 않고 status dropped로 두고 그 이슈에
       `TESTS PENDING DROPPED @ <tip>: lost x3`을 남긴 뒤 상위에 알린다.
       분리 워크트리는 그 실행이 끝나 수집된 뒤 지운다(`git worktree remove`).
@@ -4082,12 +4104,14 @@ nodes:
       회차 경계(pending-collect)에서 걷는다.
 
       ── 1. 실행을 살려 둔다 ──
-      · 셸에서 돌고 있는 표적 실행은 멈추지 않는다. 런이 targeted-test 작업을
+      · 셸에서 돌고 있는 측정 실행은 멈추지 않는다. 런이 targeted-test 작업을
         취소해도 그 프로세스는 셸에 남는다.
-      · 그 실행이 targeted-test의 「결과 대기 실행」 형식(done 파일, pid)으로
-        시작됐는지 확인한다. done 파일 경로가 없는 형식이면 같은 트리에서 그
-        형식으로 다시 띄운다. 아직 시작하지 않았으면 지금 띄운다. **skip 길만
-        예외다** — 건너뛴 실행은 이미 끝났고, 다시 띄우면 사람의 판정을 덮는다.
+      · 그 실행이 「결과 대기 실행」 형식(done 파일, pid)으로 시작됐는지
+        확인한다. done 파일 경로가 없는 형식이면 그 measure의 명령(tests-launch의
+        「measure=preview / measure=targeted」 절)으로 그 형식으로 다시 띄운다 —
+        preview 항목은 preview_land, targeted 항목은 changed_tests다. 아직
+        시작하지 않았으면 지금 띄운다. **skip 길만 예외다** — 건너뛴 실행은 이미
+        끝났고, 다시 띄우면 사람의 판정을 덮는다.
       · done 파일이 이미 있으면(그 사이 끝났다) 그대로 둔다 — 대기열에 올리면
         데몬의 watch가 곧 finished로 옮기고 회차 경계의 수집이 읽는다.
       · 이 실행은 커밋 전의 작업 트리를 잰다. 뒤의 commit이 그 트리를 그대로
@@ -4113,6 +4137,13 @@ nodes:
       · receipt: skip 길이면 targeted-test 보고의 영수증 경로
         (`${result['targeted-test'].value.receipt}`) — 건너뛴 측정에도 영수증이
         있다. defer·keep-continue 길은 아직 영수증이 없으므로 비운다.
+      · measure·target_tip은 보고가 아니라 런이 진입 계산(`data.tests_measure`)에서
+        그대로 실어 준다(claunch-dkoie) — 이 작업은 그 두 칸을 보고할 필요가
+        없다. measure는 `preview` 또는 `targeted`이고, 라우팅 cond와 회차 경계
+        수집이 같은 값을 읽는다. **skip 길만 비운다** — 측정이 없으므로 측정
+        종류도 없다(측정 종류와 결과를 한 값에 접지 않는다). target_tip은
+        preview 항목이 병합한 대상의 tip이고, 회차 경계가 영수증의 base와
+        대조해 신선도를 판정한다.
       · open: true. land가 이 값을 읽어 착지 요청 대신 draft PR과
         tests-pending 마감으로 간다.
 
@@ -4144,7 +4175,9 @@ nodes:
                                          pid: "$result['test-continued'].value.pid",
                                          reason: "$result['test-continued'].value.reason",
                                          issue: "$result['test-continued'].value.issue",
-                                         receipt: "$result['test-continued'].value.receipt"}}
+                                         receipt: "$result['test-continued'].value.receipt",
+                                         measure: "$data.pending_measure.measure",
+                                         target_tip: "$data.pending_measure.target_tip"}}
         when: "$outcome == 'ok'"
     effects: [fs.write]
   review:
@@ -4313,15 +4346,15 @@ nodes:
       「정의 참조: 바꾼 정의 없음」이다. 이 줄은 착지 요청 묶음에 그대로
       옮겨지고, 심사자는 그 줄로 이 검사가 돌았는지를 본다.
 
-      ── 뒤처진 브랜치: 어느 트리에서 잴 것인가 (claunch-ary2g.2, claunch-az237.8.3) ──
-      보고 전에 대상을 fetch하고 `git rev-list --count HEAD..<대상>`을 잰다(대상:
-      이 브랜치의 upstream, 없으면 master, 스택 기준이 있으면 그 브랜치). 0보다 크면
-      `preview: true`(targeted-test가 `tools/preview_land.py`로 착지 트리에서 잰다),
-      0이면 `preview: false`(표적 명령으로 자기 트리를 잰다)를 보고에 적는다.
-      master에 직접 커밋하는 회차(branch-setup의 mode=main)는 `preview: false`다.
-      이 판정에 쓴 대상 tip을 `target_tip`(전체 40자 SHA)으로 함께 보고한다 —
-      targeted-test가 그 값을 preview_land `--expect-base`로 넘겨, 이 판정과
-      프리뷰 시작 사이에 대상이 움직였는지를 잡는다(claunch-az237.32).
+      ── 뒤처진 브랜치: 진입 계산이 정했다 (claunch-dkoie) ──
+      이 작업은 **[어느 트리에서 잴 것인가]를 다시 판정하지 않는다.** 진입의
+      tests-measure가 한 번 정해 data에 남겼다:
+      measure=`${data.tests_measure.measure}`, 대상
+      `${data.tests_measure.target_ref}` @ `${data.tests_measure.target_tip}`,
+      뒤처짐 `${data.tests_measure.ahead}`. 이 값이 tests-route의 라우팅과
+      targeted-test가 읽는 영수증 종류를 함께 정한다. 계산의 한계(remote-setup
+      시점의 추적 ref를 신선하다고 가정한다)는 그 값의 `why`에 있다 — 여기서
+      다시 재면 두 값이 갈린다(claunch-az237.32의 --expect-base는 그 tip을 쓴다).
     done_when: |
       바꾼 영역을 덮는 신규·확장 테스트가 존재하고, 골라 돌릴 **모듈 목록**이
       정해졌으며, 관련 표면 문장이 있다 — 「관련 표면 N개 중 M개 점검, 나머지는
@@ -4330,68 +4363,84 @@ nodes:
       이름 K개(생략 S개, 광범위 W개), 찾은 파일 N개 / 그중 실행한 파일 R개」(바꾼 정의가
       없으면 「정의 참조: 바꾼 정의 없음」), 그리고 찾은 파일은 고쳤거나
       modules에 들었거나 사유가 적혔다. 전체 스위트를 요청할 사유가 있으면
-      `SWEEP REQUESTED:` 코멘트가 남았다. 보고에 `preview`(착지 트리 측정 여부)가
-      있다.
+      `SWEEP REQUESTED:` 코멘트가 남았다.
     returns:
-      # preview: 이번 targeted-test가 착지 트리(tools/preview_land.py)에서 재는가
-      # (claunch-az237.8.3). 아래 「뒤처진 브랜치」 측정이 정하고, targeted-test가
-      # 그 값을 따르며, test-continue-gate의 keep-continue가 이 값이 참일 때만 선다.
-      ok: {modules: list, surfaces: str, refs: "str?", tried: list, sweep_requested: "str?",
-           preview: "bool?", target_tip: "str?"}
+      # preview·target_tip는 더 이상 여기서 나오지 않는다(claunch-dkoie): 진입의
+      # tests-measure가 data.tests_measure에 한 레코드로 남기고, 라우팅·측정·
+      # 대기열이 그 값을 같이 읽는다.
+      ok: {modules: list, surfaces: str, refs: "str?", tried: list, sweep_requested: "str?"}
     effects: [fs.write, board.write]
 
   tests-launch:
-    title: 표적 시험 런치 (소유자 판정)
+    title: 시험 런치 (측정 종류·소유자 판정)
     prompt: |
-      표적 시험 실행을 **하나만** 띄운다 — 이미 띄워진 실행이 있으면 그것에 붙는다.
-      런치 소유자는 한 곳이다(claunch-fnu6g.8): 구현(work가 부른 improv-work-v2의
-      implement)이 구현 끝에 이미 띄웠을 수 있다. 그러면 이 작업은 다시 띄우지 않고
-      그 실행을 보고한다. implement를 지나지 않은 회차(테스트만 고치는 회차)나
-      실행이 사라진 회차는 이 작업이 띄운다. 두 곳이 각자 띄우면 같은 시험이 두 번
-      돌고, 둘 다 띄우지 않으면 아무도 돌지 않는다.
+      이 회차의 시험 실행을 **하나만** 띄운다. 명령과 고정 경로는 진입 계산이
+      정한 측정 종류(`${data.tests_measure.measure}`)를 따른다 — 이 작업이 다시
+      판정하지 않는다.
+
+      ── measure=preview: 착지 트리 측정 ──
+      명령은 `uv run --no-sync python tools/preview_land.py --expect-base
+      ${data.tests_measure.target_tip} --worktree --base
+      ${data.tests_measure.target_ref}`다. `--expect-base`는 진입 계산이 잰 대상
+      tip이고, 그 사이 대상이 움직였으면 exit 4로 끝나 측정을 시작하지 않는다.
+      **이 실행에는 붙을 대상이 없다** — 구현(improv-work-v2의 implement)은
+      changed_tests만 띄우므로 preview 실행은 언제나 이 작업이 띄운다. 이미
+      `preview-launch.exit`가 있으면(같은 루프의 앞 반복이 띄웠다) 다시 띄우지
+      않는다. 같은 모듈을 자기 트리에서 한 번 더 돌리지 않는다 — preview_land가
+      표적 모듈을 스스로 고른다.
+
+      ── measure=targeted: 자기 트리 표적 실행 ──
+      런치 소유자는 한 곳이다(claunch-fnu6g.8): 구현이 구현 끝에 이미 띄웠을 수
+      있다. 그러면 이 작업은 다시 띄우지 않고 그 실행에 붙는다. implement를 지나지
+      않은 회차(테스트만 고치는 회차)나 실행이 사라진 회차는 이 작업이 띄운다.
+      두 곳이 각자 띄우면 같은 시험이 두 번 돌고, 둘 다 띄우지 않으면 아무도 돌지
+      않는다.
 
       ── 고정 상태 경로 ──
-      실행은 결과를 `$CLAUNCH_SCRATCH/targeted-launch.exit`(내용은 종료 코드)에,
-      프로세스 pid를 `$CLAUNCH_SCRATCH/targeted-launch.pid`에 쓴다. 경로가 고정인
-      이유는 tests-wait의 프로브가 그 두 경로만 읽기 때문이다 — 경로를 옮기면
-      프로브가 다른 실행을 잰다. 이 세션의 스크래치라 다른 세션과 겹치지 않는다.
+      경로는 측정 종류마다 다르다(두 프로시저가 같은 파일을 재지 않게 한다):
+      · preview:  `$CLAUNCH_SCRATCH/preview-launch.exit` / `.pid` / `.log`
+      · targeted: `$CLAUNCH_SCRATCH/targeted-launch.exit` / `.pid` / `.log`
+      이름이 고정인 이유는 tests-wait의 프로브가 그 두 경로만 읽기 때문이다 —
+      경로를 옮기면 프로브가 다른 실행을 잰다. 이 세션의 스크래치라 다른 세션과
+      겹치지 않는다.
 
-      1. **붙을 수 있는가 먼저 본다.** `claunch gate targeted-done --done
-         "$CLAUNCH_SCRATCH/targeted-launch.exit" --pid "$(cat
-         "$CLAUNCH_SCRATCH/targeted-launch.pid" 2>/dev/null)"`을 돌린다.
+      1. **붙을 수 있는가 먼저 본다(measure=targeted만).** `claunch gate
+         targeted-done --done "$CLAUNCH_SCRATCH/targeted-launch.exit" --pid
+         "$(cat "$CLAUNCH_SCRATCH/targeted-launch.pid" 2>/dev/null)"`을 돌린다.
          0(끝났다)이나 1(아직 돈다)이면 그 실행이 이 회차의 표적 실행이다 —
          다시 띄우지 않는다. 3(lost: done 파일도 pid도 없이 사라졌다)이나
-         2(pid를 몰라 판정 불가)면 아래 2로 간다.
-      2. **띄운다.** 결과 대기 실행 형식 그대로다:
-         `( echo $BASHPID > "$CLAUNCH_SCRATCH/targeted-launch.pid";
-            <표적 명령> > "$CLAUNCH_SCRATCH/targeted-launch.log" 2>&1;
-            echo $? > "$CLAUNCH_SCRATCH/targeted-launch.exit.tmp" &&
-            mv "$CLAUNCH_SCRATCH/targeted-launch.exit.tmp" "$CLAUNCH_SCRATCH/targeted-launch.exit" )`
+         2(pid를 몰라 판정 불가)면 아래 2로 간다. measure=preview면 이 단계를
+         건너뛰고 2로 간다 — 붙을 실행이 없고, 잡음이 될 수 있는 앞 실행의
+         done 파일을 지우지도 않는다.
+      2. **띄운다.** 결과 대기 실행 형식 그대로다(경로는 위 measure별 이름):
+         `( echo $BASHPID > "$CLAUNCH_SCRATCH/<measure>-launch.pid";
+            <측정 명령> > "$CLAUNCH_SCRATCH/<measure>-launch.log" 2>&1;
+            echo $? > "$CLAUNCH_SCRATCH/<measure>-launch.exit.tmp" &&
+            mv "$CLAUNCH_SCRATCH/<measure>-launch.exit.tmp" "$CLAUNCH_SCRATCH/<measure>-launch.exit" )`
          `run_in_background`로 띄운다(Git Bash면 pid 줄을
-         `cat /proc/$BASHPID/winpid > ...`로 쓴다). 표적 명령은 `${params.verify}`이고,
-         비어 있으면 저장소의 표적 선택 도구다(이 저장소는
-         `uv run --no-sync python tools/changed_tests.py`). 앞 회차(이 루프의 이전
-         반복)의 review가 돌릴 모듈을 냈으면(`${result['review'].value.modules}`)
-         그 선택을 쓴다 — 첫 반복에서는 review가 아직 이번 라운드에 돌지 않았으므로
-         기본 선택으로 띄우고, 그 선택을 review가 합류 뒤에 갱신한다.
+         `cat /proc/$BASHPID/winpid > ...`로 쓴다). 측정 명령은 위 measure 절의
+         것이고, targeted에서 `${params.verify}`가 있으면 그것이 우선한다(비어
+         있으면 저장소의 표적 선택 도구). 앞 회차(이 루프의 이전 반복)의 review가
+         돌릴 모듈을 냈으면(`${result['review'].value.modules}`) targeted에서 그
+         선택을 쓴다 — 첫 반복에서는 review가 아직 돌지 않았으므로 기본 선택으로
+         띄우고, 그 선택을 review가 합류 뒤에 갱신한다.
       3. **기다리지 않는다.** 띄운 뒤 done·pid를 보고하고 끝난다. 기다리는 것은
          tests-wait이고, 그동안 review가 par {settle: all}로 병렬로 돈다. 여기서
          셸에서 기다리면 합류형이 순차로 되돌아간다.
       살아 있는 실행의 done 파일을 지우거나 덮어쓰지 않는다 — 지우면 그 측정이
-      lost가 된다. 창(테스트 창)은 표적 도구가 스스로 잡는다.
+      lost가 된다. 창(테스트 창)은 측정 도구가 스스로 잡는다.
 
       ── 정직한 한계: 창의 targeted 폭 (claunch-fnu6g.8) ──
       창은 세션당 targeted 실행을 하나만 들게 한다(`window_targeted_per_session`
-      1). 이 회차가 리뷰의 `preview` 판정 때문에 착지 트리 측정(tools/preview_land.py)도
-      필요로 하면, 표적 실행이 창을 쥐고 있는 동안 그 측정은 큐에 선다 — 두 측정이
-      동시에 창을 들지 못한다. 합류형이 줄이는 것은 **회차 지연**(리뷰가 시험을
-      기다리지 않고 같이 돈다)이고, 머신 처리량이 아니다. 그 대기는 영수증의
-      `wait_seconds`에 남는다. 대기를 피하려고 표적 실행을 창 밖에서 돌리거나
-      멈추지 않는다.
+      1). preview_land 실행도 그 창을 든다. 앞선 실행이 창을 쥐고 있는 동안 다음
+      실행은 큐에 선다 — 합류형이 줄이는 것은 **회차 지연**(리뷰가 시험을 기다리지
+      않고 같이 돈다)이고, 머신 처리량이 아니다. 그 대기는 영수증의
+      `wait_seconds`에 남는다. 대기를 피하려고 실행을 창 밖에서 돌리거나 멈추지
+      않는다.
     done_when: |
-      표적 실행이 done 파일·pid를 가진 형식으로 돌고 있거나 이미 끝나 있고, 보고에
-      done·pid·launched(이 작업이 띄웠는가)·attached(이미 있던 실행에 붙었는가)·
-      branch가 있다.
+      측정 실행이 그 measure의 done 파일·pid를 가진 형식으로 돌고 있거나 이미
+      끝나 있고, 보고에 done·pid·launched(이 작업이 띄웠는가)·attached(이미 있던
+      실행에 붙었는가)·branch가 있다.
     returns:
       ok: {done: str, pid: "int?", launched: bool, attached: bool, branch: str}
     effects: [fs.write, test.run]
@@ -4447,10 +4496,12 @@ nodes:
       돌리지 않는다.
 
       ── 합류 뒤의 걷기 (claunch-fnu6g.8) ──
-      이 작업은 합류 tests-join 뒤에 선다. 앞의 tests-launch가 표적 실행을 띄웠고
+      이 작업은 합류 tests-join 뒤에 선다. 앞의 tests-launch가 측정 실행을 띄웠고
       tests-wait가 그 실행이 끝났다고 판정했다 — 여기서 **같은 실행을 다시 돌리지
-      않는다.** `$CLAUNCH_SCRATCH/targeted-launch.exit`의 값이 그 실행의 종료
-      코드이고, 로그는 `targeted-launch.log`, 영수증은 그 실행이 남긴 것이다.
+      않는다.** `$CLAUNCH_SCRATCH/<measure>-launch.exit`의 값이 그 실행의 종료
+      코드이고(measure=preview면 `preview-launch.*`, targeted면
+      `targeted-launch.*` — 위 「어느 측정인가」 절), 로그는 같은 이름의 `.log`,
+      영수증은 그 실행이 남긴 것이다.
       아래 수치·판정 규칙은 그 실행의 로그·영수증을 읽어 적용한다. 다시 띄우는
       것은 셋뿐이다: (1) done 파일이 없거나 비었는데 여기 왔다(합류 판정과 어긋난
       드문 경우 — 새로 띄우고 그 자리에서 기다린다), (2) 측정 뒤 커밋할 파일을 더
@@ -4491,23 +4542,32 @@ nodes:
         코멘트를 남긴다.
       ${pack:test-policy#red-base-compare}
 
-      ── 뒤처진 브랜치는 착지 트리에서 잰다 (claunch-ary2g.2) ──
-      review가 잰 값(`preview: ${result.review.value.preview}`)을 따른다. false면
-      표적 명령을 쓰고, true면 대신 이것을 쓴다(대상은 review가 잰 대상):
-        uv run --no-sync python tools/preview_land.py --expect-base <판정 base> --worktree --base <대상>
-      판정 base는 review가 뒤처짐을 판정한 대상 tip(`${result.review.value.target_tip}`)이다
-      (claunch-az237.32). review가 target_tip을 보고하지 않았으면(옛 정의) 지금 읽은
-      대상 tip을 넣고, 그 실행에는 이동 감지가 서지 않았다는 것을 env에 적는다.
-      이 영수증은 착지의 merge-ready가 프리뷰 측정으로 인정한다(프리뷰 ref
-      `refs/claunch/preview/<브랜치>`를 남기고, 리더의 `--allow-target-advance`가
-      그 ref를 기준으로 쓴다).
-      · 출력의 `landing tree: <해시>` 줄이 보고의 tree다. env에 「착지 트리
-        측정(대상 <대상> @ <tip>, 뒤처짐 N)」을 적는다.
+      ── 어느 측정인가: 진입 분기가 정했다 (claunch-dkoie) ──
+      이 회차의 measure는 `${data.tests_measure.measure}`다. 이 작업은 그 값이
+      정한 영수증만 걷는다 — 여기서 다시 판정하지 않는다.
+      · **measure=targeted** — 자기 트리 표적 실행(tools/changed_tests.py)의
+        영수증을 걷는다. 실행은 tests-launch가 띄웠고(구현이 띄웠으면 그 실행),
+        고정 경로는 `$CLAUNCH_SCRATCH/targeted-launch.*`다.
+      · **measure=preview** — **착지 트리 측정(tools/preview_land.py)** 의
+        영수증을 걷는다. 실행 명령은
+        `uv run --no-sync python tools/preview_land.py --expect-base
+        ${data.tests_measure.target_tip} --worktree --base
+        ${data.tests_measure.target_ref}`이고, 고정 경로는
+        `$CLAUNCH_SCRATCH/preview-launch.*`다. 이 실행은 대상(base) 위에 브랜치의
+        작업 트리를 병합해 잰다 — 자기 트리에서 같은 모듈을 한 번 더 돌리지
+        않는다(그것이 이 분리의 목적이다).
+        이 영수증은 착지의 merge-ready가 프리뷰 측정으로 인정한다(프리뷰 ref
+        `refs/claunch/preview/<브랜치>`를 남기고, 리더의 `--allow-target-advance`가
+        그 ref를 기준으로 쓴다).
+      두 갈래 모두:
+      · 출력의 `landing tree: <해시>`(preview) 또는 영수증의 `tree`(targeted)가
+        보고의 tree다. preview의 env에는 「착지 트리 측정(대상
+        `<target_ref>` @ `<target_tip>`, 뒤처짐 `<ahead>`)」을 적는다.
       · 기존 실패의 기준은 대상 tip이다.
-      · exit 3(충돌)·exit 4(base 이동으로 충돌)·exit 2(실행 불가)면 표적 명령으로 자기
-        트리를 재고, 충돌 사실 또는 출력의 사유를 env에 적는다. exit 4는 review의 판정
-        이후 대상이 움직였고 그 새 base에서 병합이 충돌한다는 뜻이다 — 워크트리·측정은
-        시작되지 않았고, 출력이 두 base(판정한 base와 지금 base)를 적는다. 여기서
+      · preview가 exit 3(충돌)·exit 4(base 이동으로 충돌)·exit 2(실행 불가)면
+        표적 명령으로 자기 트리를 재고, 충돌 사실 또는 출력의 사유를 env에 적는다.
+        exit 4는 진입 계산 뒤 대상이 움직였고 그 새 base에서 병합이 충돌한다는
+        뜻이다 — 워크트리·측정은 시작되지 않았고, 출력이 두 base를 적는다. 여기서
         리베이스하지 않는다: 착지의 merge-ready가 그 충돌을 exit 3으로 다시 내고
         rebase 단계가 정렬한다(claunch-az237.32).
       · 측정 뒤 파일을 고쳤으면 다시 잰다. 커밋하지 않을 파일은 측정 전에 치운다.
@@ -4660,13 +4720,14 @@ nodes:
         판정의 reason을 고친다.
 
       ── 헤더바 defer: 결과를 기다리지 않고 회차를 넘긴다 (claunch-az237.8.3) ──
-      branch-setup의 mode가 main이 아니고 `preview`가 false면 표적 명령
-      (`tools/changed_tests.py`)에 `--defer-aware`를 붙인다. 그 실행은 테스트를 자기
-      러너에서 돌리고, 사람이 헤더바의 Defer를 누르면 — 실행 중이든 창을 기다리는
-      중이든 — 러너에 창(또는 대기 자리)을 넘기고 exit 75로 먼저 끝난다. 러너는
-      테스트를 끝까지 돌리고 영수증을 쓴 뒤 자기 exit를 자기 done 파일에 쓴다.
-      · mode가 main이거나 `preview`가 true면 `--defer-aware`를 붙이지 않는다
-        (preview_land 실행의 결과 대기는 test-continue-gate의 keep-continue다).
+      이 회차의 measure가 targeted이면 표적 명령(`tools/changed_tests.py`)에
+      `--defer-aware`를 붙인다. 그 실행은 테스트를 자기 러너에서 돌리고, 사람이
+      헤더바의 Defer를 누르면 — 실행 중이든 창을 기다리는 중이든 — 러너에
+      창(또는 대기 자리)을 넘기고 exit 75로 먼저 끝난다. 러너는 테스트를 끝까지
+      돌리고 영수증을 쓴 뒤 자기 exit를 자기 done 파일에 쓴다.
+      · measure가 preview면 `--defer-aware`를 붙이지 않는다(착지 트리 측정의 결과
+        대기는 tests-preview의 test-continue-gate keep-continue다 — preview_land
+        실행은 측정 뒤 임시 워크트리를 지워 러너에 넘길 수 없다).
       · 판정: 결과 대기 실행의 done 파일이 75이고 로그에 `HUMAN VERDICT: defer by
         <누구>` 줄이 있으면 defer다. 다른 exit에서 75를 추정하지 않는다.
       · 그때 이 작업은 `deferred`로 보고한다: `done`·`pid`는 로그의 「its exit will
@@ -8434,146 +8495,91 @@ procedures:
                     description: 표적 테스트를 실행하고 결과를 기록한다.
                     then:
                       id: tests-gate
-                      # 테스트 루프와 사람의 계속 문(continue-gate)이 race로 경합한다
-                      # (claunch-uucld): 먼저 끝난 갈래가 다른 갈래를 취소한다. 루프가
-                      # 끝나면 열린 문(chooser: user)이 취소되어 사라진다. 사람의 skip은
-                      # 런의 문이 아니라 헤더바 판정이다(claunch-az237.8.1): 그 실행의
-                      # exit와 영수증 human_verdict를 targeted-test가 읽는다. 사람의
-                      # defer도 헤더바 판정이다(claunch-az237.8.3): changed_tests 실행은
-                      # targeted-test가 `deferred`로 끝나고, 계속 문은 헤더바 defer가 닿지
-                      # 않는 preview_land 실행(review의 preview)에만 선다.
+                      # 테스트 실행 경로는 진입 한 곳에서 갈린다(claunch-dkoie): 아래
+                      # tests-measure가 이번 회차의 측정 종류(measure=preview|targeted)를
+                      # 정하고, 루프의 tests-route가 tests-preview / tests-direct 두
+                      # 프로시저로 라우팅한다. 사람의 결과 대기 문(continue-gate)은
+                      # preview 경로(tests-preview)가 안고, targeted 경로는 헤더바
+                      # Defer만 경로로 둔다(claunch-az237.8.3). 사람의 skip은 런의 문이
+                      # 아니라 헤더바 판정이다(claunch-az237.8.1) — targeted-test가 그
+                      # 실행의 exit와 영수증 human_verdict를 읽는다.
                       try:
-                        - id: tests-race
-                          par:
-                            settle: race
-                            branches:
-                              tests:
-                                id: tests
-                                loop:
-                                  # 새 실패 수로 끝난다(claunch-wuaup). new_failed가 없는 보고는
-                                  # null이라 첫 비교가 거짓이 되고, 이전 조건(failed == 0)으로 판정된다.
-                                  # 사람이 창에서 skip한 보고도 여기서 끝난다(claunch-fnu6g.9):
-                                  # 측정이 없으므로 수치로 판정할 것이 없고, 재측정은 하지 않는다.
-                                  # skip 항목은 합류 뒤 갈래가 pending 경로로 보낸다.
-                                  until: "$result['targeted-test'].value.skipped == true or $result['targeted-test'].value.new_failed == 0 or $result['targeted-test'].value.failed == 0"
-                                  max: 5
-                                  do:
-                                    # 시험과 리뷰가 합류형으로 돈다(claunch-fnu6g.8, test ∥ review).
-                                    # tests-launch가 표적 실행을 띄우고 — 구현(improv-work-v2의
-                                    # implement)이 이미 띄웠으면 그 실행에 붙는다, 런치 소유자는 한
-                                    # 곳이다 — par {settle: all}이 tests-wait(실행이 끝날 때까지
-                                    # 엔진이 기다린다)와 review(그동안 테스트를 쓰고 돌릴 모듈·표면을
-                                    # 정한다)를 모두 기다린 뒤 합류한다. 합류한 다음 targeted-test가
-                                    # 그 실행의 결과를 걷고 수치를 낸다 — 두 갈래의 판정(시험의 새
-                                    # 실패, 리뷰의 요청)을 같은 회차에서 함께 본다.
-                                    - tests-launch
-                                    - id: tests-join
-                                      par:
-                                        settle: all
-                                        branches:
-                                          tests-wait:
-                                            id: tests-wait
-                                            wait:
-                                              # 프로브는 tests-launch가 쓰는 고정 경로 두 개만
-                                              # 읽는다(done=exit 코드, pid=프로세스). 종료 코드는
-                                              # targeted-done의 규약 그대로다: 0 끝났다 / 1 아직 /
-                                              # 2 판정 불가 / 3 lost(done 파일도 없이 pid가 사라졌다).
-                                              probe: 'claunch gate targeted-done --done "$CLAUNCH_SCRATCH/targeted-launch.exit" --pid "$(cat "$CLAUNCH_SCRATCH/targeted-launch.pid" 2>/dev/null)"'
-                                              poll: 30
-                                              undecided_max: 3
-                                              describe: >-
-                                                표적 시험이 done 파일을 쓸 때까지 기다린다. pid가 사라졌는데
-                                                done 파일이 없으면(lost) 프로브가 3을 내고, 세 번(90초) 이어지면
-                                                undecidable로 끝난다 — 영원히 서지 않는다.
-                                            on:
-                                              # 판정 불가는 통과가 아니다(claunch-fnu6g.8): 결과를 모르는
-                                              # 채 회차를 통과로 접지 않는다. tests-gate의 catch가 그 사실을
-                                              # 보드에 남기고 회차를 끝낸다(claunch-fnu6g.9가 이 갈래에
-                                              # skip과 같은 어휘를 붙인다).
-                                              undecidable: {raise: cannot-tell}
-                                          # 리뷰는 그대로다 — 시험이 도는 동안 테스트를 쓰고, 돌릴 모듈과
-                                          # 관련 표면을 정한다.
-                                          review: {seq: [review]}
-                                    - targeted-test
-                                    # 위임한 작업에 부모의 표적 테스트가 실패했다: 사람이 다음 진행을 정한다
-                                    # `failed != null`이 먼저다(s29-od 리뷰, claunch-fnu6g.9): skip 보고는
-                                    # 수치를 비우므로(0으로 접으면 초록으로 읽힌다) 이 항이 없으면
-                                    # `null > 0`이 식 오류가 되고, 위임 회차에서는 합류 뒤의 skip 갈래에
-                                    # 닿기 전에 스텝이 실패한다. and는 단락하므로 session_routing이
-                                    # 꺼진 회차(기본값)는 이 비교에 닿지 않는다 — 그래서 시험이 필요하다.
-                                    - cond:
-                                        - if: "$data.inputs.session_routing == true and $data.route.mode == 'delegate' and $result['targeted-test'].value.failed != null and $result['targeted-test'].value.failed > 0"
-                                          then:
-                                            id: test-rework-route
-                                            try: [delegated-rework-approval]
-                                            catch:
-                                              # rework-direct: 경로만 바꾼다 — 고치는 것은 이 루프의
-                                              # 다음 review(앞 측정의 실패부터 고친다)다
-                                              rework-direct: {seq: [route-direct], bind: route}
-                                              rework-delegate:
-                                                - {seq: [route-delegate], bind: route}
-                                                # 다시 멈추거나 실패한 자식도 같은 게이트로 받는다
-                                                - id: redelegated
-                                                  loop:
-                                                    while: "$data.route.mode == 'delegate'"
-                                                    max: 5
-                                                    do:
-                                                      try:
-                                                        - {seq: [delegate-work], bind: work_report}
-                                                        - {break: redelegated}
-                                                      catch:
-                                                        # par 갈래 안이라 plan-work 루프에 닿지 않는다(par 갈래는 바깥
-                                                        # 루프가 보이지 않는 영역이다) — 위의 &delegated-rework와 같고, reject만
-                                                        # raise replan으로 tests-gate의 catch에 넘긴다.
-                                                        escalated: &tests-delegated-rework
-                                                          try: [delegated-rework-approval]
-                                                          catch:
-                                                            rework-direct: {seq: [route-direct], bind: route}
-                                                            rework-delegate: {seq: [route-delegate], bind: route}
-                                                            reject:
-                                                              - {seq: [route-direct], bind: route}
-                                                              - {raise: replan}
-                                                        failed: *tests-delegated-rework
-                                              reject:
-                                                - {seq: [route-direct], bind: route}
-                                                - {raise: replan}
-                                        - else: []
-                              continue-gate:
-                                id: test-continue-gate
-                                choose:
-                                  # 사람만 고른다(claunch-uucld): 결과를 보지 않고 회차를 닫는 판단은 그
-                                  # 위험을 지는 사람의 것이다. 부모 대행을 두지 않는다.
-                                  chooser: [user]
-                                  require_reason: true
-                                  # 대시보드에 띄우지 않는다: 테스트가 끝나면 사라지는 문이다
-                                  # (사용자 지시, 2026-11-09 thread th-795435).
-                                  criteria: [silent]
-                                  prompt: |
-                                    표적 테스트가 도는 동안 사람이 그 결과를 기다리지 않고 회차를 진행시키는
-                                    문이다(claunch-uucld). 착지 트리 측정(tools/preview_land.py, review의
-                                    preview가 참)인 회차에만 선다 — changed_tests 실행은 헤더바의 Defer가
-                                    같은 일을 한다(claunch-az237.8.3). 에이전트와 부모 세션은 이 선택을 할 수 없다
-                                    (chooser: [user]). 고르지 않으면 아무 일도 없다: 테스트 루프가 끝나는
-                                    순간 이 문은 race로 정리되어 사라진다.
-                                    keep-continue를 고르면 런의 review·targeted-test 작업은 취소되지만 셸의
-                                    테스트 명령은 멈추지 않는다. test-continued가 그 실행을 pending_tests
-                                    대기열에 올리고 커밋으로 간다. 착지 요청은 서지 않는다: land가 브랜치를
-                                    push하고 draft PR을 연 뒤 `TESTS PENDING` 마커를 남기고 tests-pending으로
-                                    회차를 닫는다. 결과는 회차 경계(pending-collect)에서 걷는다 — green이면
-                                    land-only 회차가 착지 절차를 처음부터 다시 지나고, red면 수정 이슈가
-                                    만들어져 다음 회차가 그것을 잡는다.
-                                    결과를 기다리는 실행 수의 상한은 시작 입력 pending_max(지금
-                                    ${data.inputs.pending_max})다. 그 수에 닿으면 다음 회차를 열기 전에
-                                    결과 하나를 기다린다.
-                                  options:
-                                    keep-continue:
-                                      description: 셸의 표적 테스트는 그대로 두고 결과를 기다리지 않은 채 커밋으로 간다 — 결과는 회차 경계에서 걷고, 착지는 green이 확인된 뒤에 한다.
-                                      # master에 직접 커밋하는 회차(mode=main)에는 보류할 브랜치가 없다.
-                                      # preview_land 실행만(claunch-az237.8.3): 그 실행은 측정 뒤 임시
-                                      # 워크트리를 지우므로 러너에 넘길 수 없고, 헤더바 defer가 닿지
-                                      # 않는다. 넘기는 확장은 claunch-az237.8의 후속 이슈다.
-                                      when: "$result['branch-setup'].value.mode != 'main' and $result['review'].value.preview == true"
-                                      then: {raise: user-continued}
+                        # 진입 계산(claunch-dkoie): 셸 없이 do: run의 argv로 잰다. 계산이
+                        # 실패하면(대상 ref를 읽을 수 없다) tests-measure-fallback이
+                        # 보수적으로 preview를 세운다 — 모르면 착지 트리에서 잰다.
+                        - id: tests-measure-run
+                          try:
+                            - {call: tests-measure,
+                               with: {mode: "$result['branch-setup'].value.mode",
+                                      base: "$result['branch-setup'].value.base"},
+                               bind: tests_measure}
+                          catch:
+                            fail: {call: tests-measure-fallback, bind: tests_measure}
+                        - id: tests
+                          loop:
+                            # 새 실패 수로 끝난다(claunch-wuaup). new_failed가 없는 보고는
+                            # null이라 첫 비교가 거짓이 되고, 이전 조건(failed == 0)으로 판정된다.
+                            # 사람이 창에서 skip한 보고도 여기서 끝난다(claunch-fnu6g.9):
+                            # 측정이 없으므로 수치로 판정할 것이 없고, 재측정은 하지 않는다.
+                            # skip 항목은 합류 뒤 갈래가 pending 경로로 보낸다.
+                            # 결과는 두 프로시저가 같은 모양으로 돌려주고 call의 bind가
+                            # data.tests_run에 세운다 — 바깥 루프는 그 한 이름을 읽는다.
+                            until: "$data.tests_run.skipped == true or $data.tests_run.new_failed == 0 or $data.tests_run.failed == 0"
+                            max: 5
+                            do:
+                              # ── 진입 분기, 한 곳 (claunch-dkoie) ──
+                              # 어느 프로시저로 갔는지가 곧 measure다. 프롬프트가 값을
+                              # 들고 다니지 않는다: tests-preview는 착지 트리
+                              # (preview_land) 측정이고, tests-direct는 자기 트리
+                              # (changed_tests) 측정이다. 두 프로시저는 같은 returns를 낸다.
+                              - id: tests-route
+                                cond:
+                                  - if: "$data.tests_measure.measure == 'preview'"
+                                    then: {call: tests-preview, bind: tests_run}
+                                  - else: {call: tests-direct, bind: tests_run}
+                              # 위임한 작업에 부모의 표적 테스트가 실패했다: 사람이 다음 진행을 정한다
+                              # `failed != null`이 먼저다(s29-od 리뷰, claunch-fnu6g.9): skip 보고는
+                              # 수치를 비우므로(0으로 접으면 초록으로 읽힌다) 이 항이 없으면
+                              # `null > 0`이 식 오류가 되고, 위임 회차에서는 합류 뒤의 skip 갈래에
+                              # 닿기 전에 스텝이 실패한다. and는 단락하므로 session_routing이
+                              # 꺼진 회차(기본값)는 이 비교에 닿지 않는다 — 그래서 시험이 필요하다.
+                              - cond:
+                                  - if: "$data.inputs.session_routing == true and $data.route.mode == 'delegate' and $data.tests_run.failed != null and $data.tests_run.failed > 0"
+                                    then:
+                                      id: test-rework-route
+                                      try: [delegated-rework-approval]
+                                      catch:
+                                        # rework-direct: 경로만 바꾼다 — 고치는 것은 이 루프의
+                                        # 다음 review(앞 측정의 실패부터 고친다)다
+                                        rework-direct: {seq: [route-direct], bind: route}
+                                        rework-delegate:
+                                          - {seq: [route-delegate], bind: route}
+                                          # 다시 멈추거나 실패한 자식도 같은 게이트로 받는다
+                                          - id: redelegated
+                                            loop:
+                                              while: "$data.route.mode == 'delegate'"
+                                              max: 5
+                                              do:
+                                                try:
+                                                  - {seq: [delegate-work], bind: work_report}
+                                                  - {break: redelegated}
+                                                catch:
+                                                  # par 갈래 안이라 plan-work 루프에 닿지 않는다(par 갈래는 바깥
+                                                  # 루프가 보이지 않는 영역이다) — 위의 &delegated-rework와 같고, reject만
+                                                  # raise replan으로 tests-gate의 catch에 넘긴다.
+                                                  escalated: &tests-delegated-rework
+                                                    try: [delegated-rework-approval]
+                                                    catch:
+                                                      rework-direct: {seq: [route-direct], bind: route}
+                                                      rework-delegate: {seq: [route-delegate], bind: route}
+                                                      reject:
+                                                        - {seq: [route-direct], bind: route}
+                                                        - {raise: replan}
+                                                  failed: *tests-delegated-rework
+                                        reject:
+                                          - {seq: [route-direct], bind: route}
+                                          - {raise: replan}
+                                  - else: []
                         # 사람이 창에서 skip한 표적 실행(claunch-fnu6g.9): 측정이 없으므로
                         # 루프는 끝났고(위 loop.until의 skipped 항), 여기서 그 사실을 회차
                         # 경계로 넘긴다 — test-continued가 항목을 pending_tests에 올리고
@@ -8581,16 +8587,31 @@ procedures:
                         # skipped로 옮긴다. green도 red도 아니다: 재측정하지 않고, 초록으로
                         # 접지 않고, land-only 회차의 착지 대상도 되지 않는다.
                         - cond:
-                            - if: "$result['targeted-test'].value.skipped == true"
-                              then: {seq: [test-continued], bind: pending}
+                            - if: "$data.tests_run.skipped == true"
+                              then:
+                                seq:
+                                  - {call: pending-measure, with: {skip: true},
+                                     bind: pending_measure}
+                                  - test-continued
+                                bind: pending
                             - else: []
                       catch:
                         # 사람이 결과를 기다리지 않기로 했다(claunch-uucld): 실행을 pending_tests에
                         # 올리고 커밋으로 간다. 묶인 pending.open이 land의 tests-pending-route를 연다.
-                        user-continued: {seq: [test-continued], bind: pending}
+                        user-continued:
+                          seq:
+                            - {call: pending-measure, with: {skip: false},
+                               bind: pending_measure}
+                            - test-continued
+                          bind: pending
                         # 사람이 헤더바에서 defer했다(claunch-az237.8.3): targeted-test가
                         # 러너의 done 파일로 끝났다. 같은 test-continued로 대기열에 올린다.
-                        deferred: {seq: [test-continued], bind: pending}
+                        deferred:
+                          seq:
+                            - {call: pending-measure, with: {skip: false},
+                               bind: pending_measure}
+                            - test-continued
+                          bind: pending
                         # 표적 실행이 사라졌다(lost): tests-wait가 90초 뒤 판정 불가로 끝난다.
                         # 통과로 접지 않고 그 사실을 보드에 남긴다(claunch-fnu6g.8). 회차는
                         # 그 뒤 커밋으로 가지만 수치가 없으므로 착지 결정이 숫자를 요구한다 —
@@ -11012,6 +11033,8 @@ procedures:
                     done: "$row.done"
                     receipt: "$row.receipt"
                     tip: "$row.tip"
+                    measure: "$row.measure"
+                    target_tip: "$row.target_tip"
         catch:
           fail: []
       - id: pending-collect-agent
@@ -11037,6 +11060,10 @@ procedures:
       done: {type: "str?"}
       receipt: {type: "str?"}
       tip: {type: "str?"}
+      # measure: 항목이 어느 측정인가(claunch-dkoie). preview면 영수증의 tree가
+      # 착지 트리라서 tip tree 비교를 쓰지 않고 base를 target_tip과 대조한다.
+      measure: {type: "str?", default: ""}
+      target_tip: {type: "str?", default: ""}
     nodes:
       verdict:
         title: 끝난 항목의 초록 판정 (엔진)
@@ -11046,7 +11073,9 @@ procedures:
           - run:
               cmd: ["'uv'", "'run'", "'--no-sync'", "'python'", "'tools/pending_verdict.py'",
                     "'--branch'", "$params.branch", "'--done'", "$params.done",
-                    "'--receipt'", "$params.receipt", "'--tip'", "$params.tip"]
+                    "'--receipt'", "$params.receipt", "'--tip'", "$params.tip",
+                    "'--measure'", "$params.measure",
+                    "'--target-tip'", "$params.target_tip"]
               into: pending_verdict
               parse: json
               allow_exit: [0]
@@ -11062,6 +11091,342 @@ procedures:
             when: '$data.pending_verdict.value.verdict == "green"'
             at: enter
     body: [verdict]
+
+  # ── 측정 종류의 진입 계산 (claunch-dkoie) ──
+  #
+  # tests-gate의 진입 한 곳이 「이번 회차가 어느 측정인가」를 정한다:
+  # preview = 착지 트리(tools/preview_land.py), targeted = 자기 트리
+  # (tools/changed_tests.py). 이 값(measure)이 tests-preview/tests-direct의
+  # 라우팅과 pending_tests 항목, 회차 경계 수집의 영수증 종류를 함께 정한다.
+  #
+  # 계산은 셸 없이 do: run의 argv로만 한다 — 문면이 식을 조립하지 않는다.
+  # do: run의 into는 {code, stdout, stderr, value, selected} 레코드를 쓰므로
+  # run 결과는 data.tests_probe.*에 두고 `.value`·`.code`로 읽는다. measure
+  # 스칼라는 verdict 갈래가 `printf '%s' preview|targeted`(parse: line)로 쓴다.
+  #
+  # 판정 불가는 보수적으로 preview다: count의 parse가 실패하면(대상 ref를 읽을
+  # 수 없다) 이 절차가 CollectionError로 끝나고 호출부의 catch가
+  # tests-measure-fallback으로 measure=preview를 세운다. 뒤처진 브랜치를 자기
+  # 트리에서만 재면 그 초록이 통합을 보증하지 않으므로 direct로 흘리지 않는다.
+  #
+  # 대상 신선도: remote-setup이 이미 `git fetch origin` 뒤 upstream을
+  # `origin/<base>`로 세웠으므로 여기서 다시 fetch하지 않는다. 그 추적 ref가
+  # 회차 중 낡을 수 있다는 가정이 남는다 — 한계는 ahead=0으로 direct가 되면
+  # preview_land가 돌지 않아 --expect-base가 잡을 기회도 없다는 것이다
+  # (docs/cflow-v2.md의 「테스트 측정 종류」 절).
+  tests-measure:
+    description: >-
+      이번 회차의 측정 종류(preview|targeted)와 대상 ref·tip·뒤처짐을 진입에서
+      한 번 잰다. 대상은 이 브랜치의 upstream(없으면 branch-setup의 base)이다.
+      mode=main이면 targeted, 뒤처짐이 0보다 크면 preview, 판정 불가는 preview다.
+    params:
+      mode: {type: str, default: ""}
+      base: {type: str, default: master}
+    returns:
+      ok: {measure: str, target_ref: "str?", target_tip: "str?", ahead: "int?",
+           code: "int?", why: str}
+    nodes:
+      upstream:
+        title: 측정 대상 upstream 조회 (엔진)
+        executor: [engine]
+        effects: [process.run]
+        do:
+          - run:
+              cmd: ["'git'", "'rev-parse'", "'--abbrev-ref'", "'--symbolic-full-name'",
+                    "'@{upstream}'"]
+              into: tests_probe.up
+              parse: line
+              allow_exit: [0, 128]
+            at: enter
+      mark-preview:
+        title: 측정 종류 기록 — preview (엔진)
+        executor: [engine]
+        effects: [process.run]
+        do:
+          - run:
+              cmd: ["'printf'", "'%s'", "'preview'"]
+              into: tests_probe.measure
+              parse: line
+              allow_exit: [0]
+            at: enter
+      mark-targeted:
+        title: 측정 종류 기록 — targeted (엔진)
+        executor: [engine]
+        effects: [process.run]
+        do:
+          - run:
+              cmd: ["'printf'", "'%s'", "'targeted'"]
+              into: tests_probe.measure
+              parse: line
+              allow_exit: [0]
+            at: enter
+    body:
+      - upstream
+      - cond:
+          - if: "$data.tests_probe.up.code == 0 and not empty($data.tests_probe.up.value)"
+            then: {call: tests-measure-count,
+                   with: {target: "$data.tests_probe.up.value"},
+                   bind: tests_probe.count}
+          - else: {call: tests-measure-count, with: {target: "$params.base"},
+                   bind: tests_probe.count}
+      - cond:
+          - if: "$params.mode == 'main'"
+            then: mark-targeted
+          - if: "$data.tests_probe.count.code != 0"
+            then: mark-preview
+          - if: "$data.tests_probe.count.ahead > 0"
+            then: mark-preview
+          - else: mark-targeted
+      - return: ok
+        value: {measure: "$data.tests_probe.measure.value",
+                target_ref: "$data.tests_probe.count.ref",
+                target_tip: "$data.tests_probe.count.tip",
+                ahead: "$data.tests_probe.count.ahead",
+                code: "$data.tests_probe.count.code",
+                why: "진입 계산: remote-setup의 추적 ref 기준(재fetch 없음)"}
+
+  tests-measure-count:
+    description: >-
+      대상 ref 하나의 뒤처짐·tip·ref 이름을 잰다(tests-measure가 부른다).
+      `git rev-list --count <target> --not HEAD`는 target을 별도 argv 원소로
+      받으므로 식 언어의 연결 연산자 없이 성립한다(HEAD..<target>을 만들지
+      않는다). count의 stdout이 JSON으로 파싱되지 않으면(대상 ref를 읽을 수
+      없다) 이 호출은 실패하고, 부르는 쪽이 보수적 preview로 접는다.
+    params:
+      target: {type: str}
+    returns:
+      ok: {target: str, ahead: "int?", tip: "str?", ref: "str?", code: "int?"}
+    nodes:
+      measure:
+        title: 대상 뒤처짐·tip 조회 (엔진)
+        executor: [engine]
+        effects: [process.run]
+        do:
+          - run:
+              cmd: ["'git'", "'rev-list'", "'--count'", "$params.target", "'--not'", "'HEAD'"]
+              into: tests_probe.count_run
+              parse: json
+              allow_exit: [0, 128]
+            at: enter
+          - run:
+              cmd: ["'git'", "'rev-parse'", "$params.target"]
+              into: tests_probe.tip_run
+              parse: line
+              allow_exit: [0, 128]
+            at: enter
+          - run:
+              cmd: ["'git'", "'rev-parse'", "'--symbolic-full-name'", "$params.target"]
+              into: tests_probe.ref_run
+              parse: line
+              allow_exit: [0, 128]
+            at: enter
+    body:
+      - measure
+      - return: ok
+        value: {target: "$params.target",
+                ahead: "$data.tests_probe.count_run.value",
+                tip: "$data.tests_probe.tip_run.value",
+                ref: "$data.tests_probe.ref_run.value",
+                code: "$data.tests_probe.count_run.code"}
+
+  pending-measure:
+    description: >-
+      test-continued가 pending_tests 항목에 실을 measure·target_tip을 대기열에
+      올리기 직전에 data.pending_measure로 세운다(claunch-dkoie). 값은 진입
+      계산(data.tests_measure)이 정한 것을 그대로 옮긴다 — test-continued가
+      다시 판정하거나 에이전트 보고에 기대지 않는다. skip 길은 측정이 없으므로
+      둘 다 비운다(측정 종류와 결과를 한 값에 접지 않는다).
+    params:
+      skip: {type: bool, default: false}
+    returns:
+      ok: {measure: "str?", target_tip: "str?"}
+    body:
+      - cond:
+          - if: "$params.skip == true"
+            then:
+              return: ok
+              value: {measure: null, target_tip: null}
+          - else:
+              return: ok
+              value: {measure: "$data.tests_measure.measure",
+                      target_tip: "$data.tests_measure.target_tip"}
+
+  tests-measure-fallback:
+    description: >-
+      진입 계산이 실패했을 때(대상 ref를 읽을 수 없다, git이 답하지 않는다)의
+      보수적 값이다. 모르면 preview로 잰다 — 뒤처진 브랜치를 자기 트리에서만
+      재면 그 초록이 통합을 보증하지 않는다.
+    returns:
+      ok: {measure: str, target_ref: "str?", target_tip: "str?", ahead: "int?",
+           code: "int?", why: str}
+    body:
+      - return: ok
+        value: {measure: preview, target_ref: null, target_tip: null, ahead: null,
+                code: null, why: "진입 계산 실패 — 모르면 preview로 잰다"}
+
+  # ── 테스트 실행의 두 프로시저 (claunch-dkoie) ──
+  #
+  # 진입 분기(tests-gate의 tests-route)가 이 둘 가운데 하나를 부른다. 어느
+  # 프로시저로 갔는지가 곧 measure이고, 두 프로시저는 같은 returns 모양을 낸다
+  # (바깥 tests 루프가 `bind: tests_run` 하나로 읽는다).
+  #   tests-preview: 착지 트리 측정(tools/preview_land.py). test-continue-gate를
+  #                  안는다 — preview_land 실행은 측정 뒤 임시 워크트리를 지워
+  #                  러너에 넘길 수 없고 헤더바 Defer가 닿지 않는다(claunch-az237.8.3).
+  #   tests-direct:  자기 트리 표적 측정(tools/changed_tests.py). 사람의 결과
+  #                  대기는 헤더바 Defer만 경로다.
+  # 두 갈래 모두 tests-launch가 런치 소유자 판정을 지키고(구현이 띄운 실행에
+  # 붙는다), done·pid 고정 경로는 preview-launch.* / targeted-launch.*로 갈라
+  # 두 프로시저가 같은 파일을 재지 않는다.
+  tests-preview:
+    description: >-
+      착지 트리 측정 경로다. tests-launch가 preview_land를 띄우고, tests-wait가
+      끝을 재며 review가 병렬로 돈다. 합류 뒤 targeted-test가 landing tree
+      영수증을 걷는다. 같은 모듈을 자기 트리에서 한 번 더 돌리지 않는다 —
+      preview_land가 표적 모듈을 그대로 돌린다.
+    returns:
+      ok: {modules: list, passed: "int?", failed: "int?", new_failed: "int?",
+           preexisting: "list?", new: "int?", tree: "str?", env: "str?", receipt: str,
+           tried: list, window: "dict?", started_at: "str?", seconds: "float?",
+           human_verdict: "dict?", skipped: "bool?", skip_reason: "str?",
+           skipped_by: "str?", done: "str?", pid: "int?"}
+    body:
+      - id: tests-race-preview
+        par:
+          settle: race
+          branches:
+            run:
+              seq:
+                - tests-launch
+                - id: tests-join
+                  par:
+                    settle: all
+                    branches:
+                      tests-wait:
+                        id: tests-wait
+                        wait:
+                          # 착지 트리 측정의 고정 경로다. targeted 경로와 이름이
+                          # 다르다(preview-launch.*) — 같은 파일을 두 프로시저가
+                          # 재지 않게 한다.
+                          probe: 'claunch gate targeted-done --done "$CLAUNCH_SCRATCH/preview-launch.exit" --pid "$(cat "$CLAUNCH_SCRATCH/preview-launch.pid" 2>/dev/null)"'
+                          poll: 30
+                          undecided_max: 3
+                          describe: >-
+                            착지 트리 측정(preview_land)이 done 파일을 쓸 때까지 기다린다.
+                            pid가 사라졌는데 done 파일이 없으면(lost) 프로브가 3을 내고,
+                            세 번(90초) 이어지면 undecidable로 끝난다.
+                        on:
+                          undecidable: {raise: cannot-tell}
+                      review: {seq: [review]}
+                - targeted-test
+            # 사람의 결과 대기 문은 preview 경로만 안는다(claunch-dkoie,
+            # claunch-az237.8.3). changed_tests 실행은 헤더바 Defer가 같은 일을 한다.
+            continue-gate:
+              id: test-continue-gate
+              choose:
+                chooser: [user]
+                require_reason: true
+                criteria: [silent]
+                prompt: |
+                  이 문은 **착지 트리 측정(tools/preview_land.py)** 이 도는 동안 사람이
+                  그 결과를 기다리지 않고 회차를 진행시키는 문이다(claunch-uucld,
+                  claunch-dkoie). 이 런의 측정은 measure=preview다 — 자기 트리 표적
+                  실행(changed_tests)은 이 문이 아니라 헤더바의 Defer가 맡는다
+                  (claunch-az237.8.3). 에이전트와 부모 세션은 이 선택을 할 수 없다
+                  (chooser: [user]). 고르지 않으면 아무 일도 없다: 측정이 끝나는
+                  순간 이 문은 race로 정리되어 사라진다.
+                  keep-continue를 고르면 런의 review·targeted-test 작업은 취소되지만
+                  셸의 측정 명령은 멈추지 않는다. test-continued가 그 실행을
+                  pending_tests 대기열에 `measure: preview`로 올리고 커밋으로 간다.
+                  착지 요청은 서지 않는다: land가 브랜치를 push하고 draft PR을 연 뒤
+                  `TESTS PENDING` 마커를 남기고 tests-pending으로 회차를 닫는다.
+                  결과는 회차 경계(pending-collect)에서 걷는다 — green이면 land-only
+                  회차가 착지 절차를 처음부터 다시 지나고, red면 수정 이슈가 만들어져
+                  다음 회차가 그것을 잡는다.
+                  결과를 기다리는 실행 수의 상한은 시작 입력 pending_max(지금
+                  ${data.inputs.pending_max})다. 그 수에 닿으면 다음 회차를 열기 전에
+                  결과 하나를 기다린다.
+                options:
+                  keep-continue:
+                    description: 착지 트리 측정(preview_land)은 그대로 두고 결과를 기다리지 않은 채 커밋으로 간다 — 결과는 회차 경계에서 걷고, 착지는 green이 확인된 뒤에 한다.
+                    # 이 프로시저로 왔다는 것 자체가 preview다(진입 분기). 식은
+                    # 그 불변식을 다시 확인하는 자리다.
+                    when: "$data.tests_measure.measure == 'preview'"
+                    then: {raise: user-continued}
+      - return: ok
+        value: {modules: "$result['targeted-test'].value.modules",
+                passed: "$result['targeted-test'].value.passed",
+                failed: "$result['targeted-test'].value.failed",
+                new_failed: "$result['targeted-test'].value.new_failed",
+                preexisting: "$result['targeted-test'].value.preexisting",
+                new: "$result['targeted-test'].value.new",
+                tree: "$result['targeted-test'].value.tree",
+                env: "$result['targeted-test'].value.env",
+                receipt: "$result['targeted-test'].value.receipt",
+                tried: "$result['targeted-test'].value.tried",
+                window: "$result['targeted-test'].value.window",
+                started_at: "$result['targeted-test'].value.started_at",
+                seconds: "$result['targeted-test'].value.seconds",
+                human_verdict: "$result['targeted-test'].value.human_verdict",
+                skipped: "$result['targeted-test'].value.skipped",
+                skip_reason: "$result['targeted-test'].value.skip_reason",
+                skipped_by: "$result['targeted-test'].value.skipped_by",
+                done: "$result['targeted-test'].value.done",
+                pid: "$result['targeted-test'].value.pid"}
+
+  tests-direct:
+    description: >-
+      자기 트리 표적 측정 경로다. tests-launch가 changed_tests를 띄우고(구현이
+      이미 띄웠으면 그 실행에 붙는다), tests-wait가 끝을 재며 review가 병렬로
+      돈다. 합류 뒤 targeted-test가 changed_tests 영수증을 걷는다. 사람의 결과
+      대기는 헤더바 Defer만 경로다.
+    returns:
+      ok: {modules: list, passed: "int?", failed: "int?", new_failed: "int?",
+           preexisting: "list?", new: "int?", tree: "str?", env: "str?", receipt: str,
+           tried: list, window: "dict?", started_at: "str?", seconds: "float?",
+           human_verdict: "dict?", skipped: "bool?", skip_reason: "str?",
+           skipped_by: "str?", done: "str?", pid: "int?"}
+    body:
+      - seq:
+          - tests-launch
+          - id: tests-join
+            par:
+              settle: all
+              branches:
+                tests-wait:
+                  id: tests-wait
+                  wait:
+                    # targeted 경로의 고정 경로다(preview-launch.*와 별개).
+                    probe: 'claunch gate targeted-done --done "$CLAUNCH_SCRATCH/targeted-launch.exit" --pid "$(cat "$CLAUNCH_SCRATCH/targeted-launch.pid" 2>/dev/null)"'
+                    poll: 30
+                    undecided_max: 3
+                    describe: >-
+                      자기 트리 표적 실행(changed_tests)이 done 파일을 쓸 때까지
+                      기다린다. pid가 사라졌는데 done 파일이 없으면(lost) 프로브가 3을
+                      내고, 세 번(90초) 이어지면 undecidable로 끝난다.
+                  on:
+                    undecidable: {raise: cannot-tell}
+                review: {seq: [review]}
+          - targeted-test
+      - return: ok
+        value: {modules: "$result['targeted-test'].value.modules",
+                passed: "$result['targeted-test'].value.passed",
+                failed: "$result['targeted-test'].value.failed",
+                new_failed: "$result['targeted-test'].value.new_failed",
+                preexisting: "$result['targeted-test'].value.preexisting",
+                new: "$result['targeted-test'].value.new",
+                tree: "$result['targeted-test'].value.tree",
+                env: "$result['targeted-test'].value.env",
+                receipt: "$result['targeted-test'].value.receipt",
+                tried: "$result['targeted-test'].value.tried",
+                window: "$result['targeted-test'].value.window",
+                started_at: "$result['targeted-test'].value.started_at",
+                seconds: "$result['targeted-test'].value.seconds",
+                human_verdict: "$result['targeted-test'].value.human_verdict",
+                skipped: "$result['targeted-test'].value.skipped",
+                skip_reason: "$result['targeted-test'].value.skip_reason",
+                skipped_by: "$result['targeted-test'].value.skipped_by",
+                done: "$result['targeted-test'].value.done",
+                pid: "$result['targeted-test'].value.pid"}
 
   pending-stall:
     description: >-

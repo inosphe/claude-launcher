@@ -39,6 +39,10 @@ def test_the_review_step_declares_the_optional_refs_field():
 
 def test_the_compiled_review_task_carries_the_field():
     chart = layers.load("improv-worker-v2")
-    [review] = [n for n in chart.nodes.values() if n.label == "review" and n.type == "task"]
-    assert "refs" in review.get("returns")["ok"]
+    # the review task is compiled once per measurement procedure
+    # (tests-preview, tests-direct -- claunch-dkoie)
+    reviews = [n for n in chart.nodes.values() if n.label == "review" and n.type == "task"]
+    assert len(reviews) == 2, [n.id for n in reviews]
+    for review in reviews:
+        assert "refs" in review.get("returns")["ok"]
 

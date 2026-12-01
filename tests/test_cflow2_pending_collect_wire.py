@@ -188,3 +188,32 @@ def test_a_red_verdict_leaves_the_finished_row_alone(tmp_path):
     _run(tmp_path, "red")
     # the row is still there for the agent task, not moved to green
     assert _row(tmp_path)["b1"]["status"] == "finished"
+
+
+# -- the measurement kind reaches the judge (claunch-dkoie) -------------------
+
+
+def test_the_boundary_passes_the_rows_measure_to_the_judge():
+    """The judge has to know which measurement filed the receipt: a preview
+    receipt's tree is a landing merge, so the targeted tip-tree rule would
+    call it stale. The loop hands each row's ``measure``/``target_tip`` to
+    the procedure, and the command carries both to ``pending_verdict.py``."""
+    procs = _yaml()["procedures"]
+    step = procs["pending-collect-run"]["body"][0]["try"][0]["foreach"]["do"][0]
+    assert step["call"] == "pending-verdict-one"
+    assert step["with"]["measure"] == "$row.measure"
+    assert step["with"]["target_tip"] == "$row.target_tip"
+
+    proc = procs["pending-verdict-one"]
+    params = proc["params"]
+    assert params["measure"]["default"] == ""
+    assert params["target_tip"]["default"] == ""
+    cmd = proc["nodes"]["verdict"]["do"][0]["run"]["cmd"]
+    assert "'--measure'" in cmd and "$params.measure" in cmd
+    assert "'--target-tip'" in cmd and "$params.target_tip" in cmd
+
+
+def test_the_pending_item_schema_carries_the_measure():
+    item = _yaml()["collections"]["pending_tests"]["item"]
+    assert item["measure"] == "str?"
+    assert item["target_tip"] == "str?"

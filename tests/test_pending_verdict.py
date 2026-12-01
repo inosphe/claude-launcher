@@ -208,3 +208,117 @@ def test_a_real_partial_receipt_with_only_preexisting_failures_is_green(repo, tm
 def test_a_real_receipt_with_new_failures_is_red(repo, tmp_path, monkeypatch):
     out = _judge_real(repo, tmp_path, "sampling-red", monkeypatch)
     assert out["verdict"] == "red" and out["new_failed"] == 1
+
+
+# -- measure: a preview receipt is fresh by its base (claunch-dkoie) ---------
+#
+# ``tools/preview_land.py`` measures the *landing tree*: the merge of the
+# row's tip onto its target, in a scratch worktree. That tree is a merge
+# result, so the targeted rule (receipt tree == row tip tree) would call every
+# preview stale. Freshness is the target instead: the entry calculation
+# recorded the target tip it measured against, the receipt records the base
+# it merged onto, and a moved target between them makes the preview stale.
+
+BASE_TIP = "b" * 40
+OTHER_TIP = "c" * 40
+
+
+def _preview_receipt(tmp_path, **fields) -> str:
+    """The shape ``preview_land`` files: a landing merge tree plus ``base``."""
+    body = {"kind": "preview_land", "tree": "a" * 40, "base": BASE_TIP,
+            "counts": {"passed": 10, "failed": 0}, "new_failures": []}
+    body.update(fields)
+    path = tmp_path / "preview.json"
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return str(path)
+
+
+def test_a_preview_receipt_is_green_by_its_base_not_its_tree(repo, tmp_path):
+    """The merge tree differs from the tip's tree -- and that is fine."""
+    receipt = _preview_receipt(tmp_path)
+    out = pv.judge(branch="b", done=_done(tmp_path, 0), receipt=receipt,
+                   tip=_tip(repo), cwd=str(repo), measure="preview",
+                   target_tip=BASE_TIP)
+    assert (out["verdict"], out["measure"]) == ("green", "preview")
+    assert out["tip_match"] is None, "preview must not compare tip trees"
+    assert out["tree"] == "a" * 40
+
+
+def test_a_preview_whose_target_moved_is_stale(repo, tmp_path):
+    receipt = _preview_receipt(tmp_path)
+    out = pv.judge(branch="b", done=_done(tmp_path, 0), receipt=receipt,
+                   tip=_tip(repo), cwd=str(repo), measure="preview",
+                   target_tip=OTHER_TIP)
+    assert out["verdict"] == "stale"
+    assert "target moved" in out["why"] and BASE_TIP[:12] in out["why"]
+
+
+def test_a_preview_without_its_freshness_axis_is_unknown(repo, tmp_path):
+    receipt = _preview_receipt(tmp_path)
+    # the row lost the target tip (an entry calculation that failed)
+    out = pv.judge(branch="b", done=_done(tmp_path, 0), receipt=receipt,
+                   tip=_tip(repo), cwd=str(repo), measure="preview", target_tip="")
+    assert out["verdict"] == "unknown" and "target_tip" in out["why"]
+    # the receipt carried no base
+    no_base = _preview_receipt(tmp_path, base="")
+    out = pv.judge(branch="b", done=_done(tmp_path, 0), receipt=no_base,
+                   tip=_tip(repo), cwd=str(repo), measure="preview",
+                   target_tip=BASE_TIP)
+    assert out["verdict"] == "unknown" and "no base" in out["why"]
+
+
+def test_a_preview_with_new_failures_is_red(repo, tmp_path):
+    receipt = _preview_receipt(tmp_path, new_failures=["t::a"])
+    out = pv.judge(branch="b", done=_done(tmp_path, 0), receipt=receipt,
+                   tip=_tip(repo), cwd=str(repo), measure="preview",
+                   target_tip=BASE_TIP)
+    assert (out["verdict"], out["new_failed"]) == ("red", 1)
+
+
+def _receipts_dir(tmp_path, monkeypatch) -> Path:
+    directory = tmp_path / "receipts"
+    directory.mkdir(exist_ok=True)
+    import changed_tests  # noqa: PLC0415 - the tool's directory, as pv reads it
+    monkeypatch.setattr(changed_tests, "receipts_dir", lambda repo: directory)
+    return directory
+
+
+def _filed(directory: Path, tree: str, **fields) -> Path:
+    body = {"tree": tree, "base": BASE_TIP, "counts": {"passed": 3, "failed": 0},
+            "new_failures": [], "finished_at": "2026-12-02T00:00:00Z"}
+    body.update(fields)
+    path = directory / f"{tree}-1.json"
+    path.write_text(json.dumps(body), encoding="utf-8")
+    return path
+
+
+def test_a_preview_receipt_is_found_from_the_logs_landing_tree(repo, tmp_path, monkeypatch):
+    """A keep-continue row carries no receipt yet; the runner's log names the
+    tree it measured, and the receipt is filed under that tree."""
+    tree = "d" * 40
+    directory = _receipts_dir(tmp_path, monkeypatch)
+    filed = _filed(directory, tree)
+    done = tmp_path / "preview-launch.exit"
+    done.write_text("0\n", encoding="utf-8")
+    (tmp_path / "preview-launch.log").write_text(
+        "landing tree: " + "e" * 40 + "\n... rerun ...\nlanding tree: " + tree + "\n",
+        encoding="utf-8")
+    out = pv.judge(branch="b", done=str(done), receipt="", tip=_tip(repo),
+                   cwd=str(repo), measure="preview", target_tip=BASE_TIP)
+    assert out["receipt"] == str(filed)
+    assert out["verdict"] == "green"
+
+
+def test_a_targeted_receipt_is_found_by_the_tip_tree(repo, tmp_path, monkeypatch):
+    """The direct path's receipt is filed under the tip tree; with no measure
+    (an old row) the same lookup keeps the previous behaviour."""
+    tree = _tip_tree(repo)
+    directory = _receipts_dir(tmp_path, monkeypatch)
+    filed = _filed(directory, tree, base="")
+    done = tmp_path / "targeted-launch.exit"
+    done.write_text("0\n", encoding="utf-8")
+    for measure in ("targeted", ""):
+        out = pv.judge(branch="b", done=str(done), receipt="", tip=_tip(repo),
+                       cwd=str(repo), measure=measure)
+        assert out["receipt"] == str(filed), measure
+        assert (out["verdict"], out["tip_match"]) == ("green", True), measure
