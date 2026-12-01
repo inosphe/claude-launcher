@@ -44,9 +44,17 @@ import landing_target as gate  # noqa: E402  (the tools/ entry, as a gate runs i
 # the exit codes
 # --------------------------------------------------------------------------- #
 def _target(**over):
+    """One daemon answer, shaped like the endpoint's (``api._landing_target``
+    plus ``measured``, which the shared answer path always sets).
+
+    ``measured`` is not decoration: the gate reads the tree record for that
+    checkout, and an answer that names none is *could not tell* by design
+    (claunch-fnu6g.7). A fake answer without it would pin the old reading of
+    a shape the daemon never sends."""
     holder = {"cwd": "/repo", "run": "main", "main": True, "version": "v2"}
     doc = {"owner": "lead1", "holder": holder, "why": "", "passed": [],
-           "refused": [], "undecidable": False}
+           "refused": [], "undecidable": False,
+           "measured": str(Path.cwd())}
     doc.update(over)
     return doc
 

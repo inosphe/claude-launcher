@@ -458,8 +458,17 @@ def _base(doc: Dict[str, Any]) -> str:
 
     Nothing at all when no base was asked for (a caller that loaded this
     module directly) or none is recorded -- the record is a new fact for
-    the reader, not a note that has to be printed on every line."""
+    the reader, not a note that has to be printed on every line.
+
+    A ``base_error`` is the one case the sentence above already carries when
+    it is the reason for the verdict: ``_cannot_tell_why`` says "the tree
+    record could not be read (...)" when the Router had nothing to say, and
+    repeating it here would read as two separate faults. It is printed here
+    only when the Router's own sentence took the first slot and the record
+    is extra evidence beside it."""
     if doc.get("base_error"):
+        if not str(doc.get("why") or ""):
+            return ""
         return f" -- base: cannot tell ({doc['base_error']})"
     base = doc.get("base")
     if not isinstance(base, dict) or not base.get("recorded"):

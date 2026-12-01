@@ -235,6 +235,26 @@ def test_an_unreadable_store_is_could_not_tell_not_no_record(home, tree):
     line = gate._render(doc, gate.verdict(doc))
     assert line.startswith("cannot tell: the tree record could not be read")
     assert "the walk could not be read" not in line
+    # said once: the sentence is the reason, the clause beside it is not
+    # repeated (peer review, claunch-fnu6g.7)
+    assert line.count("could not be read") == 1
+
+
+def test_a_router_sentence_and_a_base_error_both_stand(home, tree):
+    """When the Router has its own sentence the record is evidence *beside*
+    it, so both are printed -- the suppression above is only for the case
+    where the record is the reason."""
+    _main, work, _feature, _master = tree
+    path = tree_access.trees_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("{not json", encoding="utf-8")
+
+    doc = gate.attach_base(_target(str(work), why="the roster could not be read",
+                                   undecidable=True))
+    line = gate._render(doc, gate.verdict(doc))
+
+    assert line.startswith("cannot tell: the roster could not be read")
+    assert " -- base: cannot tell (" in line
 
 
 def test_an_answer_without_a_measured_checkout_is_could_not_tell(home, tree):
