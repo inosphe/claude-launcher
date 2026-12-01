@@ -668,6 +668,7 @@ CHECKS = [
         "watchrow_check.js",
         "railstorage_check.js",
         "railcflow2_check.js",
+        "raildetail_check.js",
         "raildefupdate_check.js",
         "sessmesh_check.js",
         "sesshandle_check.js",

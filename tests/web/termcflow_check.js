@@ -1201,7 +1201,7 @@ const RUN = {
           ctx.gateSessionState("nobody") === "" && ctx.gateSessionState("") === "",
           ctx.gateSessionState("nobody"));
     check("state: both polls re-read the words on the cards",
-          /cflow2RailCache = rows;[\s\S]{0,600}refreshGateSessionStates\(\)/.test(src) &&
+          /cflow2RailCache = (?:railDetailRows\(rows\)|rows);[\s\S]{0,900}refreshGateSessionStates\(\)/.test(src) &&
             /reconcileKillUiState\(sessionsCache\);[\s\S]{0,200}refreshGateSessionStates\(\)/.test(src));
     /* The word on the card itself (claunch-6vq2m.1): drawn into the link's
        own state mark, rewritten in place by the poll's refresh (one mark,
@@ -1236,9 +1236,13 @@ const RUN = {
   // The window allows the daemon-clock line between the cache write and the
   // feed (claunch-l9znm.1): the skew has to be set before personGateRecords
   // stamps a gate row's opened, so it sits ahead of runGateFeed. Each poll
-  // names itself to the feed (claunch-0a5nk.1.1.1).
+  // names itself to the feed (claunch-0a5nk.1.1.1). The window grew with the
+  // ended-row pointer gate (claunch-dkqvr): while a pointer has no whole row
+  // the poll holds the v2 feed back, and the read's repaint (railDetailRepaint)
+  // is what feeds it -- a poll still feeds the channel on both paths.
   check("both polls feed the channel",
-        /cflow2RailCache = rows;[\s\S]{0,400}runGateFeed\("v2"\)/.test(src) &&
+        /cflow2RailCache = (?:railDetailRows\(rows\)|rows);[\s\S]{0,900}runGateFeed\("v2"\)/.test(src) &&
+          /function railDetailRepaint\([\s\S]{0,900}runGateFeed\("v2"\)/.test(src) &&
           /runGateFeed\("v1"\);[^\n]*\n\s*renderTermTimer\(\);/.test(src));
 
   /* ---- the markup, the stylesheet, the call sites ---- */

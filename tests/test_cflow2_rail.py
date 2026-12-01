@@ -1060,24 +1060,129 @@ def test_rail_endpoint_keys_entries_by_registered_session(proj, monkeypatch, mar
         assert body["rows"]["s1"]["session_category"] == "archived"
         return
     assert set(body["rows"]) == {"s1"}
-    assert body["rows"]["s1"]["workflow"] == "pick"
-    assert body["rows"]["s1"]["gated"] is True
+    whole = every["rows"]["s1"]
+    assert whole["workflow"] == "pick"
+    assert whole["gated"] is True
     # The daemon's own clock rides the answer, not the rows (claunch-l9znm.1):
     # a gate's `opened_at` is a daemon stamp, and a page whose clock differs
     # corrects with this before it counts an age. Rows are cached per run
     # file; this must not be.
     assert isinstance(body["now"], (int, float)) and body["now"] > 0
-    assert isinstance(body["rows"]["s1"]["answers"][0]["opened_at"], float)
+    assert isinstance(whole["answers"][0]["opened_at"], float)
     # Every row says what its session is now (claunch-6vq2m): a killed,
     # held or paused session's waiting run keeps its row while the registry
     # holds its gate, and the dashboard shows the word beside the name.
-    assert isinstance(body["rows"]["s1"]["answers"][0]["gate_id"], int)
+    assert isinstance(whole["answers"][0]["gate_id"], int)
     category = {(False, None): "running", (True, "held_at"): "hold",
                 (True, "paused_at"): "paused", (True, None): "killed"}[
         (markers["exited"], next((k for k in markers if k != "exited"), None))]
-    assert body["rows"]["s1"]["session_category"] == category
-    assert body["rows"]["s1"]["session_status"] == (
-        "exited" if markers["exited"] else "idle")
+    for row in (body["rows"]["s1"], whole):
+        assert row["session_category"] == category
+        assert row["session_status"] == ("exited" if markers["exited"] else "idle")
+    # An ended session's row is a pointer in the poll's answer
+    # (claunch-dkqvr): the key and the four words, no body. `?include=all`
+    # still answers the whole row, which is where a screen opens the detail.
+    if markers["exited"]:
+        assert set(body["rows"]["s1"]) == set(api_mod.RAIL_EXITED_FIELDS)
+        assert "answers" not in body["rows"]["s1"]
+        assert "owed" not in body["rows"]["s1"]
+    else:
+        assert body["rows"]["s1"]["answers"], "a live row keeps its gates"
+        assert body["rows"]["s1"] == whole
+
+
+def test_the_poll_answers_an_ended_row_as_a_pointer(proj, monkeypatch):
+    """claunch-dkqvr: the poll's answer carries an ended session's row as a
+    pointer -- ``RAIL_EXITED_FIELDS`` and nothing else -- while the row and
+    its key stay, a live row is untouched, and ``?include=all&session=``
+    answers the whole row (what a screen opens the detail with). The four
+    words are a fraction of the row's bytes; the row is what the rail was
+    spending 91.6% of its answer on."""
+    import json
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    executors.register(None)
+    cwd = str(proj)
+    try:
+        runtime.start(layers.load("askme", cwd), cwd=cwd, scope="asking", caps={})
+        runtime.start(layers.load("askme", cwd), cwd=cwd, scope="live", caps={})
+        sessions = [
+            SimpleNamespace(sdef=SimpleNamespace(name=n, cwd=cwd),
+                            status=lambda: "idle", exited=(n == "asking"))
+            for n in ("live", "asking")
+        ]
+        auth = {"Authorization": "Bearer sekrit"}
+
+        async def run():
+            mgr = SessionManager(idle_threshold=0.5, scrollback=50, restore_default=True)
+            monkeypatch.setattr(mgr, "list", lambda *a, **k: sessions)
+            # `?names=` looks each name up in the registry (manager.get), so
+            # the named read needs the sessions registered, not just listed.
+            by_name = {s.sdef.name: s for s in sessions}
+
+            def get(name):
+                if name in by_name:
+                    return by_name[name]
+                raise ManagerError(name)
+
+            monkeypatch.setattr(mgr, "get", get)
+            app = api_mod.build_app(mgr, "sekrit", started_at=time.monotonic())
+            gate_registry.backfill(app["gates"], sessions)
+            cflow2_web._RAIL.clear()
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            try:
+                out = {}
+                for key, path in (("poll", "/api/cflow2/rail"),
+                                  ("detail", "/api/cflow2/rail?include=all&session=asking"),
+                                  ("named", "/api/cflow2/rail?names=asking")):
+                    resp = await client.get(path, headers=auth)
+                    out[key] = (resp.status, await resp.json())
+                return out
+            finally:
+                await client.close()
+
+        got = asyncio.run(run())
+        for status, _ in got.values():
+            assert status == 200
+        poll, detail, named = got["poll"][1], got["detail"][1], got["named"][1]
+        # The row count and the keys do not change: only the row's bytes.
+        assert set(poll["rows"]) == {"live", "asking"}
+        assert set(named["rows"]) == {"asking"}
+
+        stub = poll["rows"]["asking"]
+        assert set(stub) == set(api_mod.RAIL_EXITED_FIELDS)
+        assert stub["scope"].split("@")[0] == "asking"
+        assert stub["session_status"] == "exited"
+        assert stub["status"] == "waiting_approval" and stub["session_category"] == "killed"
+        for gone in ("owed", "answers", "current", "inputs", "slots",
+                     "urgent_asks", "cwd", "gated", "blocking"):
+            assert gone not in stub, gone
+
+        whole = detail["rows"]["asking"]
+        assert whole["cwd"] == cwd
+        assert [a["kind"] for a in whole["answers"]] == ["ask"]
+        assert whole["gated"] is True and whole["owed"]
+        # A narrowed read is a read somebody asked for, not the poll, and
+        # `?names=` is one of them: the handler marks the named branch
+        # `everything` ("an ended session that was asked for is answered"),
+        # so the detail read the page makes with `?names=` gets whole rows.
+        # Without this line the page's lazy read would silently receive
+        # pointers, refuse them as failed and never fill the row
+        # (claunch-dkqvr).
+        assert named["rows"]["asking"] == whole
+        assert "owed" in named["rows"]["asking"]
+
+        # A live row is never a pointer.
+        assert poll["rows"]["live"]["answers"]
+        assert "cwd" in poll["rows"]["live"]
+
+        stub_bytes = len(json.dumps(stub, ensure_ascii=False).encode())
+        row_bytes = len(json.dumps(whole, ensure_ascii=False).encode())
+        assert stub_bytes * 2 < row_bytes, (stub_bytes, row_bytes)
+    finally:
+        executors.register(None)
 
 
 def test_the_default_rail_leaves_out_ended_sessions_with_nothing_open(proj, monkeypatch):
@@ -1154,7 +1259,11 @@ def test_the_default_rail_leaves_out_ended_sessions_with_nothing_open(proj, monk
         assert sorted(cat1) == ["asking", "live"]
         asking = default["rows"]["asking"]
         assert asking["session_status"] == "exited" and asking["session_category"] == "killed"
-        assert [a["kind"] for a in asking["answers"]] == ["ask"]
+        # The poll's ended row is a pointer, not the row (claunch-dkqvr): its
+        # ask lives on the whole row, which `?include=all` answers.
+        assert set(asking) == set(api_mod.RAIL_EXITED_FIELDS)
+        assert [a["kind"] for a in every["rows"]["asking"]["answers"]] == ["ask"]
+        assert default["rows"]["live"]["answers"], "a live row keeps its gates"
         # On request, every row as before: the settled ones with no answers.
         assert set(every["rows"]) == {"live", "asking", "done", "filed"}
         assert every["rows"]["done"]["answers"] == []

@@ -9518,6 +9518,33 @@ def _operator_rail_fields(app, rows):
     return rows
 
 
+#: What an ended session's rail row keeps in the default answer
+#: (claunch-dkqvr): which run slot it is, where it stands, and that its
+#: session is over. Everything else -- ``owed``, ``answers``, ``current``,
+#: ``inputs``, ``slots``, ``urgent_asks`` -- is read from
+#: ``?include=all&session=NAME``, which answers the whole row.
+#:
+#: The default answer is polled every couple of seconds by every open
+#: dashboard, and after claunch-1e560 the ended rows that remain are exactly
+#: the ones still holding an open gate; they were 226 of 259 rows and 91.6%
+#: of the answer's bytes (1,227,769 of 1,339,547), carried by ask prompts
+#: nobody had answered for weeks. The row stays, and only its bytes go: the
+#: dashboard reads the whole row back once per row (`?names=`, batched) and
+#: draws the card, "Spawn same setup" and the run-page link from that.
+#: ``cwd`` is not among the fields: it is the longest one per row (67 B on
+#: 215 distinct directories) and it lives on the row the detail read answers.
+RAIL_EXITED_FIELDS = ("scope", "status", "session_status", "session_category")
+
+
+def _rail_exited_stub(row: dict) -> dict:
+    """The row an ended session gets in the default answer (claunch-dkqvr).
+
+    A new dict, never the cached entry: ``rail_entries`` hands a fresh row
+    dict per poll, and the detail read must keep answering the whole row.
+    """
+    return {key: row[key] for key in RAIL_EXITED_FIELDS if key in row}
+
+
 async def h_cflow2_rail(request: web.Request) -> web.Response:
     """The session rail's v2 lines: ``{"rows": {session: entry}}`` for each
     session whose own directory holds a v2 run under the session's own name
@@ -9561,6 +9588,16 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
     registry nothing is known to be settled and every session is kept.
     ``?session=NAME`` narrows the answer to one session (a screen that wants
     one ended session's line asks ``?include=all&session=NAME``).
+
+    The ended rows the default answer keeps are pointers, not rows
+    (claunch-dkqvr): each carries ``RAIL_EXITED_FIELDS`` -- its slot, its
+    run status, its lifecycle -- and none of the body (``owed``,
+    ``answers``, ``current``, ``inputs``, ``slots``, ``urgent_asks``).
+    Those were 91.6% of the answer's bytes with the rows at 226. The key and
+    the row count do not change; a screen that opens such a row for its
+    detail asks ``?include=all&session=NAME``, which answers the whole row
+    as before. ``?include=all`` and the narrowed answers are reads asked
+    for, so they are never stubbed.
 
     ``?include=all`` answers every row as before, but always one page at a
     time (claunch-1e560): even an explicit request must not have the daemon
@@ -9709,6 +9746,17 @@ async def h_cflow2_rail(request: web.Request) -> web.Response:
             landing["owner_state"] = owner.get("session_category", "unknown")
             if landing["owner_state"] != "running":
                 landing["expected_start"] = None
+        # An ended session's row is a pointer in the default answer
+        # (claunch-dkqvr): the row and its key stay, its body is the four
+        # words that name it, and a screen that opens it asks
+        # ``?include=all&session=NAME`` (or the batched ``?names=``) for the
+        # whole row. Only the default answer: ``include=all``, ``session=``
+        # and ``names=`` are reads a person or a screen asked for, not the
+        # poll -- the named branch above marks itself ``everything`` for
+        # exactly that (``tests/test_cflow2_rail.py`` pins both halves: the
+        # poll stubs the row, ``?names=`` answers it whole).
+        if not everything and row.get("session_status") == "exited":
+            rows[name] = _rail_exited_stub(row)
     body = {"rows": _operator_rail_fields(request.app, rows), "now": time.time()}
     if paged:
         body["next_cursor"] = next_cursor

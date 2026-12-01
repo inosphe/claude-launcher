@@ -9153,6 +9153,11 @@ function applyCflowBadges() {
    Only the mark's glyph table (WF_GLYPH) is shared, so one shape still means
    one state on the whole rail. */
 let cflow2RailCache = {};
+/* The poll's answer as it arrived -- ended rows still as pointers
+   (claunch-dkqvr). The cache above is what the page draws, with the whole
+   rows put back; this is what "did the answer change" is asked of, so two
+   polls that say the same four words about an ended row stay one poll. */
+let cflow2RailRaw = {};
 let cflow2RailSig = null;
 /* This page's clock minus the daemon's, in seconds, from the rail's own
    `now` (claunch-l9znm.1). A gate's `opened_at` is a daemon stamp; the age
@@ -9872,18 +9877,30 @@ async function refreshCflow2Rail() {
   if (gateFeedPartialNote("v2", data)) return;
   const rows = (data && data.rows) || {};
   // Compared with the rows of the last answer, and counted as a revision
-  // rather than kept as their 6 MB text (jsonSame, claunch-1aayg).
+  // rather than kept as their 6 MB text (jsonSame, claunch-1aayg). The
+  // comparison is on the answer itself: the cache holds whole rows for the
+  // ended sessions already read (railDetailRows), and two answers that say
+  // the same four words about them must still read as the same poll.
   const same = cflow2RailSig !== null
     && (typeof jsonSame === "function"
-      ? jsonSame(cflow2RailCache, rows)
-      : JSON.stringify(cflow2RailCache) === JSON.stringify(rows));
-  cflow2RailCache = rows;
+      ? jsonSame(cflow2RailRaw, rows)
+      : JSON.stringify(cflow2RailRaw) === JSON.stringify(rows));
+  cflow2RailRaw = rows;
+  // An ended session's row arrives as a pointer (claunch-dkqvr): put back
+  // the whole row for the ones already read, and read the rest once. Until
+  // every pointer has its row, the gate channel is not fed -- a pointer
+  // carries no `gated`, and a channel fed without it settles the ended
+  // session's request as gone (the read that `?names=` answers is what
+  // makes it whole; railDetailRepaint feeds the channel then).
+  const waitingDetail = railDetailTrack(rows);
+  cflow2RailCache = railDetailRows(rows);
   railClockSkew = railSkewOf(data && data.now, railClockSkew);
   globalThis.LandingWaitUi?.connection(true);
+  if (waitingDetail) railDetailFetch(rows);
   // every person gate joins the notification channel, every poll
   // (claunch-whm4e.1; urgent asks only, before: claunch-x76l8.1). "v2" is
   // the feed's name to the ask kind's first-answer rule (claunch-0a5nk.1.1.1).
-  if (typeof runGateFeed === "function") runGateFeed("v2");
+  if (!waitingDetail && typeof runGateFeed === "function") runGateFeed("v2");
   // the rows carry each session's lifecycle (claunch-6vq2m)
   if (typeof refreshGateSessionStates === "function") refreshGateSessionStates();
   // The sweep-script strip reads this row (claunch-jkrxm); it repaints only
@@ -9923,6 +9940,140 @@ async function refreshCflow2Rail() {
     // is drawn.
     if (held) held();
   }
+}
+
+/* ---- ended rows arrive as pointers (claunch-dkqvr) ----------------------
+   The rail's poll carries an ended session's line as four words -- scope,
+   status, session_status, session_category (daemon/api.py,
+   RAIL_EXITED_FIELDS) -- because those rows were 91.6% of the answer's
+   bytes and every open dashboard polls it every couple of seconds. What the
+   page draws from such a row (the run page's directory, the workflow, the
+   person gate and its question) is read once from the same endpoint,
+   narrowed and batched (`?names=`), and kept here until the row itself
+   says something else.
+
+   Nothing reads these helpers outside this block: the merge puts the whole
+   row back into `cflow2RailCache` before any painter runs, so every
+   consumer above keeps reading whole rows and never learns a pointer
+   arrived. */
+const RAIL_DETAIL_BATCH = 25;      // names per `?names=` read
+let cflow2RailDetailBusy = false;
+/* name -> {stub, row}: the four words that asked for the whole row, and the
+   row that came back (null when the read failed -- remembered, so the same
+   stub is not asked again; a changed stub asks once more). */
+const cflow2RailFull = new Map();
+
+/* Is this row the poll's pointer, or a whole row? `owed` is the field every
+   whole row carries (an empty list when nothing is owed) and a pointer never
+   does; `session_status` narrows it to the rows the poll stubs. */
+function railRowIsPointer(r) {
+  return !!r && r.session_status === "exited" && !("owed" in r);
+}
+
+/* Do two pointers say the same thing about the row? The stub is all the
+   poll says about an ended line, so a change in it is the row changing --
+   the detail read is owed again. */
+function railStubSame(a, b) {
+  if (!a || !b) return false;
+  return a.scope === b.scope && a.status === b.status
+    && a.session_status === b.session_status
+    && a.session_category === b.session_category;
+}
+
+/* Record what the poll says about the ended rows, and answer how many
+   pointers still have to be read. The answer itself is not touched: the
+   cache is built from it by railDetailRows, and the "did it change"
+   comparison reads it as it arrived. A row that is no longer a pointer
+   (its session came back, or its gate closed and the row came whole) and a
+   name that left the answer keep no detail. */
+function railDetailTrack(rows) {
+  let waiting = 0;
+  for (const name of Object.keys(rows)) {
+    const r = rows[name];
+    if (!railRowIsPointer(r)) { cflow2RailFull.delete(name); continue; }
+    const hit = cflow2RailFull.get(name);
+    // A failed read is a hit with no row: answered, so not asked again
+    // until the stub changes.
+    if (!hit || !railStubSame(hit.stub, r)) waiting += 1;
+  }
+  for (const name of [...cflow2RailFull.keys()])
+    if (!(name in rows)) cflow2RailFull.delete(name);
+  return waiting;
+}
+
+/* What the page draws: the poll's answer as a copy, with each pointer's
+   whole row put back. The answer stays pristine -- the same read feeds the
+   cache and the comparison, and a merge written into it would leave the
+   comparison blind (and, worse, make every later track() read a whole row
+   as "no longer a pointer" and forget the detail it holds). */
+function railDetailRows(rows) {
+  const out = { ...rows };
+  for (const name of Object.keys(out)) {
+    if (!railRowIsPointer(out[name])) continue;
+    const hit = cflow2RailFull.get(name);
+    if (hit && hit.row && railStubSame(hit.stub, out[name])) out[name] = hit.row;
+  }
+  return out;
+}
+
+/* Read the whole rows the poll stubbed, a batch of names at a time, and
+   paint once they are in. One read per row per stub: a poll whose answer is
+   unchanged finds every stub already answered and asks nothing. */
+async function railDetailFetch(rows) {
+  if (cflow2RailDetailBusy) return;
+  const names = [];
+  for (const name of Object.keys(rows)) {
+    const r = rows[name];
+    if (!railRowIsPointer(r)) continue;
+    const hit = cflow2RailFull.get(name);
+    if (hit && railStubSame(hit.stub, r)) continue;
+    names.push(name);
+  }
+  if (!names.length) return;
+  cflow2RailDetailBusy = true;
+  const asked = {};
+  for (const name of names) asked[name] = rows[name];
+  try {
+    for (let i = 0; i < names.length; i += RAIL_DETAIL_BATCH) {
+      const batch = names.slice(i, i + RAIL_DETAIL_BATCH);
+      let body = null;
+      try {
+        const resp = await api(
+          `/api/cflow2/rail?names=${batch.map(encodeURIComponent).join(",")}`);
+        if (resp.ok) body = await resp.json();
+      } catch {
+        body = null;
+      }
+      const got = (body && body.rows) || {};
+      for (const name of batch) {
+        const row = got[name];
+        cflow2RailFull.set(name, {
+          stub: asked[name],
+          row: row && !railRowIsPointer(row) ? row : null,
+        });
+      }
+    }
+  } finally {
+    cflow2RailDetailBusy = false;
+    railDetailRepaint(rows);
+  }
+}
+
+/* The whole rows are in: merge them into the cache and draw what reads it
+   -- the card's badge (Run link, mark, chip) and the gate channel, which
+   this page holds back while a pointer is unresolved. */
+function railDetailRepaint(raw) {
+  if (!raw) raw = (typeof cflow2RailRaw === "object" && cflow2RailRaw) || {};
+  const waiting = railDetailTrack(raw);
+  cflow2RailCache = railDetailRows(raw);
+  const held = typeof railHoldAnchor === "function" ? railHoldAnchor() : null;
+  try {
+    applyCflow2Badges();
+    if (typeof runGateFeed === "function") runGateFeed("v2");
+  } finally {
+    if (held) held();
+  }
+  if (waiting) railDetailFetch(raw);
 }
 
 /* Which WF_GLYPH shape a v2 run wears. `gated` comes from the server: a
@@ -69548,7 +69699,11 @@ globalThis.threadGuestKin = threadGuestKin;
 async function spawnSameRailRow(name) {
   const cached = typeof cflow2RailCache === "object" && cflow2RailCache
     ? cflow2RailCache[name] : null;
-  if (cached || !name) return cached || null;
+  // A pointer is not a row (claunch-dkqvr): it carries no workflow or
+  // inputs, and seeding the form from it would open it empty. Ask for the
+  // whole row the way the poll's ended rows are read.
+  if (cached && !railRowIsPointer(cached)) return cached;
+  if (!name) return null;
   try {
     const resp = await api(
       `/api/cflow2/rail?include=all&session=${encodeURIComponent(name)}`);

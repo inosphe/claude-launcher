@@ -152,6 +152,13 @@ function railKit() {
   };
   const code = [
     "let cflow2RailCache = {};", "let cflow2RailSig = null;", "let railClockSkew = 0;",
+    // The poll now feeds the answer through the ended-row pointer helpers
+    // (claunch-dkqvr, raildetail_check): this harness tests the repaint
+    // decision, so they are inert here -- no row of these answers is a
+    // pointer, and none asks to be read.
+    "let cflow2RailRaw = {};",
+    "const railDetailTrack = () => 0;",
+    "const railDetailRows = (rows) => rows;",
     "const api = async () => { const body = answers.shift(); return { ok: true, json: async () => JSON.parse(body) }; };",
     "const gateFeedPartialNote = () => false;",
     "const railSkewOf = (now, prev) => prev;",
