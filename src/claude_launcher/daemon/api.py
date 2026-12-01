@@ -243,13 +243,24 @@ async def _mapping_pieces(mapping, *, per_slice: int = ENCODE_SLICE):
     """The inner text of each slice of ``mapping``, one ``_dumps`` call per
     slice, with the loop running between them.
 
-    ``asyncio.to_thread`` does not help here and was measured not to: the C
-    encoder holds the GIL for the whole ``json.dumps``, so a worker thread
-    encoding 8 MB starved another thread for 218 of its 233 ms (claunch-tu9ba
-    measurement, ``$CLAUNCH_SCRATCH/tu9ba_gil_probe.py``). What does help is
-    never holding the GIL that long: each slice is its own ``_dumps`` call and
-    the handler awaits ``asyncio.sleep(0)`` between slices, so the loop serves
-    every other connection between them.
+    ``asyncio.to_thread`` does not help on a GIL build, and every measurement
+    of that is from one: the C encoder holds the GIL for the whole
+    ``json.dumps``, so a worker thread encoding a 12 MB payload starved another
+    thread for 46-142 ms across four runs, while the beat thread got only 4-5
+    samples (claunch-5br7x re-measurement of claunch-tu9ba's 218 of 233 ms;
+    ``$CLAUNCH_SCRATCH/5br7x_gil_probe.py``). The daemon does not run that
+    build: under the free-threading interpreter (``Py_GIL_DISABLED=1``) the
+    same probe's worst wait was 1.2-4.7 ms with 105-134 samples, so a worker
+    encode there does not starve the loop. The sample count is the stable
+    indicator across runs; the worst wait itself varies several-fold from run
+    to run.
+
+    What keeps the loop responsive on a GIL build is never holding the GIL
+    that long: each slice is its own ``_dumps`` call and the handler awaits
+    ``asyncio.sleep(0)`` between slices, so the loop serves every other
+    connection between them. Slicing is not a substitute for moving an encode
+    to a worker thread -- it serves the call sites that assemble their text
+    here, and it stays for them.
 
     The pieces are the inner texts of the slices; ``json.dumps`` joins entries
     with ``", "`` and keys to values with ``": "``, so joining the pieces with
