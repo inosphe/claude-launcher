@@ -5502,9 +5502,13 @@ def test_the_budget_gate_reads_the_gate_visits():
     먼저 본다 — ``null < 3``은 식 오류라 순서가 뒤집히면 첫 거절이 런을 죽인다."""
     from claude_launcher.cflow2 import runtime
 
-    guard = runtime.load_definition("improv-worker-v2").node(
-        "round/land/landing-attempt.catch.declined.0/rework-budget") \
-        .props["branches"][0]["guard"]
+    # 대표 노드를 인덱스로 짚지 않는다 — declined catch 에 스텝이 더 서면
+    # (claunch-wh20u 의 재발행 갈래가 그랬다) .0 이 게이트가 아니게 된다.
+    chart = runtime.load_definition("improv-worker-v2")
+    ids = [nid for nid in chart.nodes
+           if ".catch.declined." in nid and nid.endswith("/rework-budget")]
+    assert len(ids) == 1, ids
+    guard = chart.node(ids[0]).props["branches"][0]["guard"]
     assert "$visits['rework-gate']" in guard
     assert guard.index("== null") < guard.index("<")
     assert f"< {REWORK_BUDGET}" in guard
