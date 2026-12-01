@@ -467,17 +467,60 @@ def selected_repository(reason: Any, run_cwd: Any = None) -> str:
     return os.path.expanduser(text) if text.startswith("~") else text
 
 
+#: The workspace-gate options that move the run into a new checkout
+#: (claunch-fnu6g E). ``new-worktree`` leaves uncommitted changes behind as a
+#: patch (D2); ``new-worktree-copy`` applies that patch in the new tree.
+MOVE_DECISIONS = frozenset({"new-worktree", "new-worktree-copy"})
+
+
+def _answered_at_the_gate(state: dict, answer: dict) -> bool:
+    """Whether ``answer`` is a real workspace-gate answer, not a hand-written
+    value in ``state``.
+
+    A person's answer (``by: user``) is taken as it stands. Any other
+    answerer -- notably the tree owner the gate is delegated to (claunch-fnu6g
+    E, D7) -- must point at an answered ask the run recorded
+    (``answer["ask"]``, set by ``runtime._ask_resolve``) whose decision is the
+    same. That keeps a caller from minting a move by writing a ``by`` value
+    into run data; the engine's own answer is the only other door."""
+    if answer.get("by") == "user":
+        return True
+    ask_id = str(answer.get("ask") or "").strip()
+    if not ask_id:
+        return False
+    rec = (state.get("asks") or {}).get(ask_id)
+    if not isinstance(rec, dict) or rec.get("status") != "answered":
+        return False
+    recorded = (rec.get("answer") or {}).get("decision")
+    return str(recorded or "").casefold() == str(answer.get("decision") or "").casefold()
+
+
 def approved_move(state: dict, home: str) -> Optional[str]:
-    """Validate the current run's user-selected checkout against Git."""
+    """Validate the current run's gate-selected checkout against Git.
+
+    A tree is returned only when the workspace gate actually chose a move
+    (claunch-fnu6g E): the run is live, ``data.workspace_move`` records this
+    directory as its ``run_cwd`` (or the session already stands in the
+    recorded ``worktree`` -- a retry after the move), and
+    ``result['workspace-gate']`` carries a ``new-worktree`` /
+    ``new-worktree-copy`` answer. Who answered matters only for provenance: a
+    person's answer stands on ``by: user``; an owner's answer must resolve to
+    the answered ask (:func:`_answered_at_the_gate`)."""
     if state.get("status") in ("done", "aborted", "failed"):
         return None
     move = (state.get("data") or {}).get("workspace_move") or {}
     answer = ((state.get("result") or {}).get("workspace-gate") or {}).get("value") or {}
     if not isinstance(move, dict) or not isinstance(answer, dict):
         return None
-    if not move.get("run_cwd") or _norm(str(move["run_cwd"])) != _norm(home):
+    if not move.get("run_cwd"):
         return None
-    if answer.get("by") != "user" or answer.get("decision") != "new-worktree":
+    if _norm(str(move["run_cwd"])) != _norm(home) \
+            and _norm(str(move.get("worktree") or "")) != _norm(home):
+        # ``run_cwd`` is the directory the gate was asked in; ``worktree`` is
+        # where it sent the session. A verify retry runs in the latter, and the
+        # record is the same run's -- not a stale one from another directory.
+        return None
+    if answer.get("decision") not in MOVE_DECISIONS or not _answered_at_the_gate(state, answer):
         return None
     tree = str(move.get("worktree") or "")
     repository = str(move.get("repository") or "")

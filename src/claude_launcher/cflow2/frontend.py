@@ -1290,7 +1290,7 @@ _PARAM_REF = re.compile(r"^\$\{\s*\$?params\.([A-Za-z_][A-Za-z0-9_]*)\s*\}$")
 _PARAM_REF_BARE = re.compile(r"^\$params\.([A-Za-z_][A-Za-z0-9_]*)$")
 #: A whole-string value reference (``ask.brief``).
 _WHOLE_REF = re.compile(r"^\$\{([^{}]+)\}$")
-ASK_OPTION_KEYS = ("outcome", "description", "input", "input_label")
+ASK_OPTION_KEYS = ("outcome", "description", "input", "input_label", "by")
 #: ``input:`` of an ask or choose option (claunch-9wghc): whether the answer
 #: that picks it carries text (the reason) the run reads. ``required`` -- the
 #: run refuses that option with an empty reason, from a person too, and the
@@ -1675,6 +1675,18 @@ def _ask(ctx: _Ctx, file: str, name: str, value: Any, line: int) -> Dict[str, An
                      "description": str(body.get("description") or "")}
             entry.update(_option_input(ctx, file, body, f"task {name!r}: ask option {oname!r}",
                                        oline))
+            by = body.get("by")
+            if by is not None:
+                # claunch-fnu6g E: only "user" is meaningful. The engine
+                # refuses this option to an agent answerer and records the
+                # refusal (:func:`runtime.answer`/``approve``); a value the
+                # engine cannot enforce would be wording alone.
+                if not isinstance(by, str) or by.strip().lower() != ir.OPTION_BY_USER:
+                    raise ctx.err(file, _key_line(body, "by", oline),
+                                  f"task {name!r}: ask option {oname!r} 'by' must be "
+                                  f"{ir.OPTION_BY_USER!r} (a person's option); leave it out "
+                                  f"for an option any answerer may take")
+                entry["by"] = ir.OPTION_BY_USER
             options.append(entry)
         if ask.get("on_decline") is not None:
             raise ctx.err(file, aline, f"task {name!r}: ask.on_decline applies to an approval; "
@@ -1695,7 +1707,8 @@ def _ask(ctx: _Ctx, file: str, name: str, value: Any, line: int) -> Dict[str, An
             raise ctx.err(file, aline, f"task {name!r}: ask.on_decline cannot be 'ok'")
     return {
         "prompt": prompt,
-        "from": [{"role": c.role, "scope": c.scope, "connect": c.connect}
+        "from": [{"role": c.role, "scope": c.scope, "connect": c.connect,
+                  "owner": c.owner}
                  for c in delegate.candidates],
         "otherwise": delegate.otherwise,
         "default_option": default,
@@ -3170,7 +3183,8 @@ def _ask_brief(ctx: _Ctx, file: str, name: str, ask: Dict[str, Any], aline: int)
         "format": fmt_v,
         "choices": choices_v,
         "require_reason": req_v,
-        "from": [{"role": c.role, "scope": c.scope, "connect": c.connect}
+        "from": [{"role": c.role, "scope": c.scope, "connect": c.connect,
+                  "owner": c.owner}
                  for c in delegate.candidates],
         "from_param": from_param,
         # A literal allow list is checked against the fixed choices here; one

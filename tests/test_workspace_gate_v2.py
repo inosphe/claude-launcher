@@ -202,22 +202,35 @@ def test_a_current_recommendation_carries_its_risk_sentence(tmp_path):
 
 
 def test_the_gate_definition_keeps_its_shape():
-    """The option names, the outcome mapping, the optional path input, the
-    human-only responder and the missing timeout are the contract the rest of
-    the procedure reads (work_checkout.current_repository reads the empty
-    reason). The brief step was added in front of the gate; none of this moved.
+    """The option names, the outcome mapping, the optional path input and the
+    responder contract (claunch-fnu6g E): the tree's owner answers first, up
+    to 300 s, and a person is the fallback. The additive options do not
+    rename ``current``/``retry``/``stop`` -- live runs already hold asks with
+    those names. ``work_checkout.current_repository`` still reads the empty
+    reason of a move answer.
     """
     doc = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=frontend._Loader)
     brief = doc["nodes"]["workspace-brief"]
     ask = doc["nodes"]["workspace-gate"]["ask"]
     assert ask.get("otherwise") == "human"
-    assert "timeout" not in ask
+    assert ask["from"] == [{"owner": True}]
+    assert ask["timeout"] == 300
     options = ask["options"]
-    assert list(options) == ["current", "new-worktree", "retry", "stop"]
+    assert list(options) == ["current", "new-worktree", "new-worktree-copy",
+                             "override", "take-over", "retry", "stop"]
     assert {name: opt["outcome"] for name, opt in options.items()} == {
-        "current": "current", "new-worktree": "relocate", "retry": "retry",
-        "stop": "stopped"}
+        "current": "current", "new-worktree": "relocate",
+        "new-worktree-copy": "relocate-copy", "override": "co-write",
+        "take-over": "taken-over", "retry": "retry", "stop": "stopped"}
     assert options["new-worktree"]["input"] == "optional"
+    assert options["new-worktree-copy"]["input"] == "optional"
+    assert options["new-worktree-copy"]["input_label"] == \
+        options["new-worktree"]["input_label"]
+    # take over is a person's option only, and the engine enforces the flag.
+    assert options["take-over"]["by"] == "user"
+    flat = _flat(options["override"]["description"])
+    assert "섞" in flat and "오염" in flat, (
+        "override must warn about mixed commits and polluted measurements")
     for field in ("code", "axes", "recommendation", "why", "risk"):
         assert f"${{result['workspace-brief'].value.{field}}}" in ask["prompt"]
     assert set(brief["returns"]["ok"]) == {"code", "axes", "recommendation", "why", "risk"}

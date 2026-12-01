@@ -511,6 +511,19 @@ def _alive(alive_fn: Optional[AliveFn], session: str) -> Optional[bool]:
         return None
 
 
+def _is_owner(cand: Dict[str, Any]) -> bool:
+    """A ``{owner: true}`` candidate (claunch-fnu6g E, D7): the recorded owner
+    of the run's own worktree, not a role on the roster.
+
+    The owner is resolved from ``daemon.tree_access.tree_of(<run cwd>)`` by
+    the caller, because only the daemon's tree records know it. The group is
+    skipped when there is no record, when the owner is the run's own driver
+    (asking yourself), or when the owner is no longer live -- in each case the
+    ask falls through to ``otherwise`` (a person) at once, never after the
+    group's deadline."""
+    return bool(cand.get("owner"))
+
+
 def _is_parent(cand: Dict[str, Any]) -> bool:
     """A ``{role: parent}`` candidate: the driver's own parent session
     (``runtime.driver_parent_of``), not a mesh role (claunch-vjp4y.2).
@@ -541,8 +554,28 @@ def expired_in_run(state: Dict[str, Any], rec: Dict[str, Any]) -> frozenset:
     return frozenset(out)
 
 
+def _tree_owner(cwd: str) -> str:
+    """The recorded owner of the linked worktree ``cwd`` stands in, or "".
+
+    Read from the daemon's tree records (``daemon.tree_access``): the owner
+    of a ``{owner: true}`` candidate is a declaration the daemon wrote, not a
+    fact anyone can infer from a cwd (claunch-fnu6g A, D3). A run in the main
+    checkout -- which has no record -- has no owner to ask."""
+    if not cwd:
+        return ""
+    try:
+        from ..daemon import tree_access
+
+        rec = tree_access.tree_of(str(cwd))
+    except Exception:  # noqa: BLE001 - no daemon module, no record: no owner
+        return ""
+    return str((rec or {}).get("owner") or "").strip()
+
+
 def plan_route(rec: Dict[str, Any], pool: Any, *, parent: str = "",
                parent_alive: Optional[bool] = None,
+               owner: str = "", owner_alive: Optional[bool] = None,
+               driver: str = "",
                expired: frozenset = frozenset()) -> Dict[str, Any]:
     """Which group of ``rec`` answers, read off one roster (``pool``).
 
@@ -561,7 +594,15 @@ def plan_route(rec: Dict[str, Any], pool: Any, *, parent: str = "",
     ``expired`` names the handles :func:`expired_in_run` found: a group that
     holds one of them is skipped whole, because the run already spent a
     deadline on it and asking it again spends another (the user decision of
-    claunch-az237.29: the group, not just the handle, is what moves on)."""
+    claunch-az237.29: the group, not just the handle, is what moves on).
+
+    ``owner``/``owner_alive`` are a ``{owner: true}`` candidate's resolution
+    (claunch-fnu6g E, D7): ``owner`` is read from the tree record by the
+    caller (:func:`_tree_owner`), ``owner_alive`` is :func:`_alive`'s answer
+    for it. The group is asked directly, like the parent, and skipped at once
+    -- no deadline spent -- when there is no owner, the owner is ``driver``
+    itself, or the owner has exited. Whatever follows then answers: the
+    person, under ``otherwise: human``."""
     from ..cflow import model as v1
 
     cands = rec.get("from") or []
@@ -575,6 +616,32 @@ def plan_route(rec: Dict[str, Any], pool: Any, *, parent: str = "",
     passed = rec.get("passed") or {}
     while group < len(cands):
         c = cands[group]
+        if _is_owner(c):
+            if not owner:
+                plan["skipped"].append({
+                    "group": group, "candidate": "owner (the run's worktree record)",
+                    "reason": "the run's checkout has no recorded owner -- a person answers"})
+            elif driver and owner == driver:
+                plan["skipped"].append({
+                    "group": group, "candidate": "owner (the run's worktree record)",
+                    "reason": (f"the tree's recorded owner {owner!r} is this run's own driver "
+                               f"-- a run does not ask itself (D7); a person answers")})
+            elif owner_alive is False:
+                plan["skipped"].append({
+                    "group": group, "candidate": "owner (the run's worktree record)",
+                    "reason": (f"the tree's recorded owner {owner!r} is not live (held or "
+                               f"exited) -- nothing there to decide now (D3 keeps the record; "
+                               f"a person takes the tree over, or the run asks again once the "
+                               f"owner is back)")})
+            else:
+                plan["asked"] = [{"session": owner, "handle": owner}]
+                # Asked directly, like the parent: the owner is a session the
+                # tree record names, not necessarily a roster member this run
+                # is wired to, so the question is typed into its terminal.
+                plan["direct"] = "owner"
+                break
+            group += 1
+            continue
         if _is_parent(c):
             if parent and parent_alive is False:
                 plan["skipped"].append({
@@ -669,9 +736,24 @@ def who_answers(node_ref: str, *, role: str = "", cwd: Optional[str] = None,
                                      cwd=str(st.cwd))
     wanted = role.strip().lower()
     parent = runtime.driver_parent_of(snap.state)
+    driver = _driver(st, snap.state)
+    owner = _tree_owner(str(st.cwd))
     groups = []
     for c in spec["from"]:
         if wanted and c["role"] != wanted:
+            continue
+        if _is_owner(c):
+            # Liveness is the daemon's reading (``plan_route``'s
+            # ``owner_alive``); this read-only view has none, so it names the
+            # owner the record holds and says why that one would not be asked.
+            entry = {"candidate": "owner (the run's worktree record)",
+                     "asks": [owner] if owner and owner != driver else [], "relations": {}}
+            if not owner:
+                entry["reason"] = "the run's checkout has no recorded owner"
+            elif owner == driver:
+                entry["reason"] = (f"the tree's recorded owner {owner!r} is this run's own "
+                                   f"driver -- a person answers")
+            groups.append(entry)
             continue
         if _is_parent(c):
             entry = {"candidate": f"{runtime.PARENT_ROLE} (driver's parent)",
@@ -743,14 +825,18 @@ def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
           deliver_fn: Optional[DeliverFn] = None,
           nudge_fn: Optional[NudgeFn] = None,
           invite_fn: Optional[InviteFn] = None,
-          alive_fn: Optional[AliveFn] = None) -> List[Dict[str, Any]]:
+          alive_fn: Optional[AliveFn] = None,
+          owner_alive_fn: Optional[AliveFn] = None) -> List[Dict[str, Any]]:
     """Route every ask waiting for its next group, and invite the sessions it
     asked into the ask's thread when it declares one (``ask.invite``).
     Returns the routed plans.
 
     ``alive_fn`` (:data:`AliveFn`) is the daemon's reading of the sessions: a
     parent group whose session can no longer answer is skipped now instead of
-    being asked into a deadline (claunch-m5frn)."""
+    being asked into a deadline (claunch-m5frn). ``owner_alive_fn`` is the
+    stricter reading a ``{owner: true}`` group uses: a held owner is skipped
+    to the person at once (D7), because a held session is not one the question
+    is meant to wait 300 s for. Without it the owner uses ``alive_fn``."""
     st = RunStore(cwd, scope)
     if not st.exists():
         return []
@@ -767,7 +853,10 @@ def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
     mesh = str(todo[0].get("mesh") or "") or runtime.mesh_of(snap.state)
     pool = (pool_fn or default_pool)(session=session, mesh=mesh, cwd=str(st.cwd))
     parent_alive = _alive(alive_fn, parent)
+    owner = _tree_owner(str(st.cwd))
+    owner_alive = _alive(owner_alive_fn or alive_fn, owner)
     plans = [plan_route(rec, pool, parent=parent, parent_alive=parent_alive,
+                        owner=owner, owner_alive=owner_alive, driver=session,
                         expired=expired_in_run(snap.state, rec)) for rec in todo]
     routed = runtime.ask_apply_route(plans, cwd=cwd, scope=scope, now=now)
     deliver = deliver_fn or default_deliver
@@ -780,10 +869,11 @@ def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
                "sender": getattr(pool, "me", "") or session, "workflow": plan.get("workflow"),
                "cwd": str(st.cwd), "scope": st.scope}
         if plan.get("direct"):
-            # The parent is a session, not a roster member: there is no mesh
-            # channel to post a ``decide`` message into, so the question is
-            # typed into its terminal. Its answer comes back through
-            # ``flow_answer`` like any responder's (the index above names it).
+            # The parent -- or the tree's owner (``{owner: true}``) -- is a
+            # session, not a roster member: there is no mesh channel to post
+            # a ``decide`` message into, so the question is typed into its
+            # terminal. Its answer comes back through ``flow_answer`` like any
+            # responder's (the index above names it).
             text = question_text(rec, workflow=ctx["workflow"] or "", sender=ctx["sender"],
                                  cwd=ctx["cwd"], scope=ctx["scope"],
                                  with_prompt=carries_prompt(rec))
@@ -791,7 +881,7 @@ def route(*, cwd: Optional[str] = None, scope: Optional[str] = None,
             try:
                 (nudge_fn or default_nudge)(target, text, str(st.cwd))
             except Exception as exc:  # noqa: BLE001 - recorded, the ask stands
-                why = f"the question could not be delivered to the parent: {exc}"
+                why = f"the question could not be delivered to {target!r}: {exc}"
             else:
                 why = None
         else:
@@ -854,7 +944,8 @@ def drop_gone_responders(*, cwd: Optional[str] = None, scope: Optional[str] = No
 def tick(*, cwd: Optional[str] = None, scope: Optional[str] = None,
          now: Optional[float] = None, pool_fn: Optional[PoolFn] = None,
          deliver_fn: Optional[DeliverFn] = None,
-         alive_fn: Optional[AliveFn] = None) -> List[str]:
+         alive_fn: Optional[AliveFn] = None,
+         owner_alive_fn: Optional[AliveFn] = None) -> List[str]:
     """Expire asks past their deadline and route the ones that need a group.
 
     Returns notices for the run's own session: asks that fell to a person or
@@ -868,7 +959,7 @@ def tick(*, cwd: Optional[str] = None, scope: Optional[str] = None,
     runtime.status(cwd=cwd, scope=scope, now=now, tick=True)  # applies ask timeouts
     drop_gone_responders(cwd=cwd, scope=scope, now=now, alive_fn=alive_fn)
     route(cwd=cwd, scope=scope, now=now, pool_fn=pool_fn, deliver_fn=deliver_fn,
-          alive_fn=alive_fn)
+          alive_fn=alive_fn, owner_alive_fn=owner_alive_fn)
     return _fell_notices(cwd, scope, now)
 
 

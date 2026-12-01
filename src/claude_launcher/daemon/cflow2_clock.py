@@ -1558,6 +1558,25 @@ class Cflow2Clock:
             return False
         return True
 
+    def _ask_owner_alive(self, session: str) -> Optional[bool]:
+        """Whether ``session`` can answer a ``{owner: true}`` group now.
+
+        Stricter than :meth:`_ask_responder_alive` (claunch-fnu6g E, D7): a
+        *held* owner is ``False`` here, not ``True``. A delivery wakes a held
+        session for a question it was part of, but the gate asks the tree's
+        owner to decide something new at the moment it opens; an owner that is
+        not running cannot make that call, and the person should not wait 300 s
+        for it. Exited/absent is ``False`` for the same reason; an unreadable
+        roster stays ``None`` and says nothing."""
+        state = self._ask_responder_alive(session)
+        if state is not True:
+            return state
+        try:
+            s = self.manager.get(str(session).strip())
+        except Exception:  # noqa: BLE001 - unknown, never "gone"
+            return None
+        return False if getattr(s, "held_at", None) else True
+
     def _still_quiet(self, cwd: str, scope: str, now: Optional[float]) -> bool:
         """Whether this pass can skip a held driver's slot: the last full
         pass found it quiescent, its files are as they were then, the driver
@@ -1673,7 +1692,8 @@ class Cflow2Clock:
         driver = str(payload.get("driver") or "") or _name(scope)
         for text in asks.tick(cwd=cwd, scope=scope, now=now, pool_fn=self.ask_pool,
                               deliver_fn=self.ask_deliver,
-                              alive_fn=self._ask_responder_alive):
+                              alive_fn=self._ask_responder_alive,
+                              owner_alive_fn=self._ask_owner_alive):
             notices.append((cwd, driver, text))
         for v in runtime.monitors_tick(now, probe, cwd=cwd, scope=scope):
             if v["action"] in (runtime.MON_NOTIFY, runtime.MON_HALT):

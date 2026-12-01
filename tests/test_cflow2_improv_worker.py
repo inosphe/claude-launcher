@@ -1538,17 +1538,18 @@ def _branch_setup(st, kw, mode):
     return runtime.report(task["instance"], "ok", value, **kw)
 
 
-def test_allow_work_on_main_is_a_user_input_read_by_branch_setup_only():
+def test_allow_work_on_main_is_a_user_input_read_by_the_branch_nodes():
     from claude_launcher.cflow2 import inputs
 
     chart = _chart()
     decl = chart.meta["inputs"]["allow_work_on_main"]
     assert decl["type"] == "bool" and decl["default"] is False
     assert decl["set_by"] == ["user"]
-    # the input decides branch-setup; every node after it reads the mode that
-    # branch-setup recorded, so a mid-round change cannot desync the landing
+    # the input decides the branch plan and the in-place step; every node
+    # after branch-setup reads the mode the join recorded, so a mid-round
+    # change cannot desync the landing
     assert chart.rules["branch-on-main"]["when"] == "$data.inputs.allow_work_on_main == true"
-    assert chart.rules["branch-on-main"]["deliver"] == ["branch-setup"]
+    assert chart.rules["branch-on-main"]["deliver"] == ["branch-plan", "branch-in-place"]
     assert chart.rules["no-master-commit"]["when"] == f"{MODE} != 'main'"
     assert chart.rules["work-on-main"]["when"] == f"{MODE} == 'main'"
     assert "branch-setup" not in chart.rules["no-master-commit"]["deliver"]
@@ -1564,28 +1565,32 @@ def test_allow_work_on_main_is_a_user_input_read_by_branch_setup_only():
     assert "master 체크아웃 후 커밋" not in chart.rules["no-master-merge"]["text"]
     deps = inputs.dependencies(chart)["allow_work_on_main"]
     assert deps["conditional"] == ["branch-on-main"]
+    for label in ("branch-plan", "branch-in-place"):
+        node = next(n for n in chart.nodes.values() if n.label == label)
+        assert "branch-on-main" in node.get("rules")
+        assert not {"no-master-commit", "work-on-main"} & set(node.get("rules"))
+        # neither conditional text is baked into the compiled prompt
+        assert "이 회차는 master에서 직접 작업한다" not in node.get("prompt")
+        assert "master 체크아웃에서 커밋하지 않는다" not in node.get("prompt")
+    plan = next(n for n in chart.nodes.values() if n.label == "branch-plan")
+    assert plan.get("returns")["ok"]["mode"] == "str"
     setup = next(n for n in chart.nodes.values() if n.label == "branch-setup")
-    assert "branch-on-main" in setup.get("rules")
-    assert not {"no-master-commit", "work-on-main"} & set(setup.get("rules"))
-    # neither conditional text is baked into the compiled prompt
-    assert "이 회차는 master에서 직접 작업한다" not in setup.get("prompt")
-    assert "master 체크아웃에서 커밋하지 않는다" not in setup.get("prompt")
     assert setup.get("returns")["ok"]["mode"] == "str?"
 
 
-def test_branch_setup_reads_the_rule_matching_the_input():
+def test_branch_plan_reads_the_rule_matching_the_input():
     from claude_launcher.cflow2 import runtime
 
     chart = _chart()
-    setup = next(n for n in chart.nodes.values() if n.label == "branch-setup")
+    plan = next(n for n in chart.nodes.values() if n.label == "branch-plan")
 
     class _R:
         pass
 
     r = _R()
     r.chart = chart
-    on = runtime.node_prompt(r, setup, {"data": {"inputs": {"allow_work_on_main": True}}})
-    off = runtime.node_prompt(r, setup, {"data": {"inputs": {"allow_work_on_main": False}}})
+    on = runtime.node_prompt(r, plan, {"data": {"inputs": {"allow_work_on_main": True}}})
+    off = runtime.node_prompt(r, plan, {"data": {"inputs": {"allow_work_on_main": False}}})
     head = _rule_head(chart, "branch-on-main")
     assert head in on
     assert head not in off

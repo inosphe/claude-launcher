@@ -123,6 +123,43 @@ def test_owner_is_recorded_for_a_linked_worktree_only(home, repo):
     assert tree_access.tree_of(str(wt)) is None
 
 
+def test_an_exited_owner_keeps_its_tree_record_until_a_person_recovers_it(home, repo):
+    """D3 (claunch-fnu6g E): an owner that ran and exited leaves the record in
+    place. A later session is held, not made owner; the person's ``take over``
+    changes whose the tree is, and an explicit release removes it."""
+    main, wt = repo
+    tree_access.record_owner(str(wt), "w1", source="created")
+    assert tree_access.tree_of(str(wt))["owner"] == "w1"
+    _, outcome = tree_access.record_owner(str(wt), "w2", source="created")
+    assert outcome == "held"
+    rec = tree_access.take_over(str(wt), "w2", by="user")
+    assert rec["owner"] == "w2" and rec["taken_over_from"] == "w1"
+    assert tree_access.release_owner("w2") == [tree_access.tree_root(str(wt))]
+    assert tree_access.tree_of(str(wt)) is None
+
+
+def test_discard_does_not_release_an_exited_owners_tree(home, repo):
+    """The one exit-adjacent place that touches ownership is ``discard``, for
+    a staged session that never started. A session that ran (has an exit
+    code) keeps its record (D3)."""
+    from claude_launcher.daemon.manager import SessionManager
+
+    main, wt = repo
+    tree_access.record_owner(str(wt), "w1", source="created")
+    mgr = SessionManager(idle_threshold=0.5, scrollback=200, restore_default=True)
+    mgr._sessions["w1"] = SimpleNamespace(
+        sdef=SimpleNamespace(name="w1"), pty=None, exit_code=0)
+    mgr.discard("w1")
+    assert tree_access.tree_of(str(wt))["owner"] == "w1"
+
+    # a session that never started gives its tree back: it cannot have written.
+    mgr._sessions["w2"] = SimpleNamespace(
+        sdef=SimpleNamespace(name="w2"), pty=None, exit_code=None)
+    tree_access.take_over(str(wt), "w2", by="user")
+    mgr.discard("w2")
+    assert tree_access.tree_of(str(wt)) is None
+
+
 def test_default_access_rule():
     loc = {"path": "/x", "source": "created"}
     assert tree_access.default_access(quick_fork_of="p", roles=[], location=loc)[0] == "ro"
