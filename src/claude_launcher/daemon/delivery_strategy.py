@@ -549,6 +549,19 @@ def receipt_on(policy: Optional[dict]) -> bool:
     return _mode_of(entry) == "receipt"
 
 
+def ack_mode(policy: Optional[dict], role: str = "") -> str:
+    """What a member's ack actually gets on this mesh: ``receipt`` when the
+    block would be taken on record instead of typed into a terminal, else the
+    mode delivery applies (``immediate`` unless a window or attach is set).
+
+    The sender reads this before choosing ``--type ack``: on a receipt mesh an
+    ack's body never reaches the recipient's terminal, so sending one loses the
+    text (claunch-uob9j). ``role`` is the RECIPIENT's, because
+    ``delivery.by_role`` can keep one role's acks immediate while the rest of
+    the mesh keeps receipts -- the send-time rule asks per recipient."""
+    return resolve_mesh(policy, ["ack"], role).applied
+
+
 #: What ``receipt`` adds to the types that owe no reply: with the receipt on
 #: record, a plain message no longer needs an acknowledgement, so a reply is
 #: owed by a question only.

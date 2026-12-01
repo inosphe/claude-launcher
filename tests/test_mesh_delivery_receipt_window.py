@@ -20,6 +20,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import yaml
 
 from claude_launcher import mesh_install
 from claude_launcher.daemon import delivery_strategy as ds
@@ -27,7 +28,7 @@ from claude_launcher.daemon import loops
 from claude_launcher.daemon import mesh as mesh_mod
 from claude_launcher.daemon import session as session_mod
 from claude_launcher.daemon.mesh import (
-    INTENT_TYPES, Member, MeshManager, expects_reply, format_delivery,
+    INTENT_TYPES, Member, MeshError, MeshManager, expects_reply, format_delivery,
 )
 
 from test_mesh import _manager
@@ -553,9 +554,14 @@ def test_a_received_message_draws_no_warning_however_long_nobody_acks(tmp_path, 
 
 def test_an_ack_only_block_is_recorded_and_not_typed_in(tmp_path, home):
     async def run():
-        mm, mesh, sessions = _team(tmp_path, RECEIPT)
+        # The send-time rule refuses an ack on a receipt mesh (claunch-uob9j),
+        # so acks already on the record are put there under the default policy
+        # and the mesh turns to receipt before delivery. The delivery-side
+        # behaviour this test measures is unchanged.
+        mm, mesh, sessions = _team(tmp_path)
         await mm.send("team", "w1", "lead", "noted", type="ack")
         await mm.send("team", "w2", "lead", "ok", type="ack")
+        mm.set_policy("team", RECEIPT)
         await _tick(mm, mesh, "lead")
         assert sessions["s1"].blocks == [] and mesh.pending("lead") == []
         assert _rows() == []
@@ -576,9 +582,12 @@ def test_an_ack_only_block_is_recorded_and_not_typed_in(tmp_path, home):
 
 def test_an_ack_beside_something_else_is_typed_in_with_it(tmp_path, home):
     async def run():
-        mm, mesh, sessions = _team(tmp_path, RECEIPT)
+        # Sends happen under the default policy for the same reason as above:
+        # an ack addressed to a receipt mesh is refused at send now.
+        mm, mesh, sessions = _team(tmp_path)
         await mm.send("team", "w1", "lead", "noted", type="ack")
         await mm.send("team", "w2", "lead", "done: abc123", type="fyi")
+        mm.set_policy("team", RECEIPT)
         await _tick(mm, mesh, "lead")
         (block,) = sessions["s1"].blocks
         assert "noted" in block and "done: abc123" in block
@@ -591,12 +600,14 @@ def test_receipt_is_one_key_and_a_role_can_keep_its_acks(tmp_path, home):
     async def run():
         mm, mesh, sessions = _team(tmp_path, RECEIPT)
         mm.set_policy("team", {"delivery": {"by_role": {"leader": {"ack": "immediate"}}}})
+        # The leader's role keeps acks immediate, so w1's ack is delivered.
         await mm.send("team", "w1", "lead", "noted", type="ack")
         await _tick(mm, mesh, "lead")
         assert len(sessions["s1"].blocks) == 1
-        await mm.send("team", "lead", "w1", "thanks", type="ack")
-        await _tick(mm, mesh, "w1")
-        assert sessions["s2"].blocks == []
+        # w1 has no such override: an ack addressed to it would be recorded,
+        # never typed in, so the send is refused (claunch-uob9j).
+        with pytest.raises(MeshError):
+            await mm.send("team", "lead", "w1", "thanks", type="ack")
 
         mm.set_policy("team", {"delivery": {"strategies": {"ack": {"mode": "immediate"}}}})
         assert not ds.receipt_on(mesh.policy)
@@ -610,12 +621,17 @@ def test_receipt_is_one_key_and_a_role_can_keep_its_acks(tmp_path, home):
 
 def test_an_ack_does_not_wake_a_sleeping_member(tmp_path, home):
     async def run():
-        mm, mesh, sessions = _team(tmp_path, RECEIPT)
+        # The ack is put on the record before the mesh turns to receipts: a
+        # fresh ack addressed to a receipt mesh is refused at send now
+        # (claunch-uob9j). The delivery-side rule this test measures is
+        # unchanged.
+        mm, mesh, sessions = _team(tmp_path)
         sessions["s1"].exited = True
         mm._asleep = lambda name: True
         woken = []
         mm.manager.wake_soon = lambda name, by="": woken.append(name)
         await mm.send("team", "w1", "lead", "noted", type="ack")
+        mm.set_policy("team", RECEIPT)
         await _tick(mm, mesh, "lead")
         assert woken == [] and mesh.pending("lead") == []
         await mm.send("team", "w1", "lead", "real news")
@@ -643,7 +659,10 @@ def test_window_receipt_and_an_observed_fyi_side_by_side(tmp_path, home):
         assert row["strategy"] == "observe" and row["applied"] == "immediate"
         assert row["observe"][0]["as"] == "attach"
 
-        await mm.send("team", "w1", "lead", "noted", type="ack")
+        # An ack already on the record (a wire forward: ``msg_id`` set) is what
+        # the delivery-side receipt rule still absorbs; a fresh local ack is
+        # refused at send on a receipt mesh now (claunch-uob9j).
+        mm._send_core(mesh, "w1", "lead", "noted", type="ack", msg_id="msg-wire-1")
         await _tick(mm, mesh, "lead")
         await mm.send("team", "w1", "lead", "one")
         await _tick(mm, mesh, "lead")
@@ -657,8 +676,89 @@ def test_window_receipt_and_an_observed_fyi_side_by_side(tmp_path, home):
 
 
 # --------------------------------------------------------------------- #
-# what members and operators are told
+# the ack rule travels with the target (claunch-uob9j)
 # --------------------------------------------------------------------- #
+def test_send_reports_the_target_meshs_ack_rule(tmp_path, home):
+    """The sender learns the rule from the send result, not from the note it
+    last read on some other mesh (the s7458 mix-up)."""
+    async def run():
+        mm, mesh, sessions = _team(tmp_path)
+        plain = await mm.send("team", "w1", "lead", "one")
+        assert plain["ack"] == "immediate"
+        mm.set_policy("team", RECEIPT)
+        recorded = await mm.send("team", "w1", "lead", "two", type="say")
+        assert recorded["ack"] == "receipt"
+
+    asyncio.run(run())
+
+
+def test_an_ack_is_refused_on_a_receipt_mesh_and_the_text_as_say_arrives(
+    tmp_path, home,
+):
+    async def run():
+        mm, mesh, sessions = _team(tmp_path, RECEIPT)
+        with pytest.raises(MeshError) as caught:
+            await mm.send("team", "w1", "lead", "taking it", type="ack")
+        message = str(caught.value)
+        assert "receipt" in message and "--type say" in message
+        # Refused before the append: nothing was recorded behind the sender.
+        assert all(m.get("type") != "ack" for m in mesh.messages)
+        # The guidance works: the same text as a say is delivered.
+        sent = await mm.send("team", "w1", "lead", "taking it", type="say")
+        await _tick(mm, mesh, "lead")
+        assert "taking it" in sessions["s1"].blocks[-1]
+        assert sent["ack"] == "receipt"
+
+    asyncio.run(run())
+
+
+def test_a_long_ack_is_delivered_on_an_immediate_mesh_with_a_warning(
+    tmp_path, home,
+):
+    async def run():
+        mm, mesh, sessions = _team(tmp_path)
+        body = "x" * mesh_mod.ACK_LONG_CHARS
+        sent = await mm.send("team", "w1", "lead", body, type="ack")
+        assert sent["ack"] == "immediate"
+        assert sent["ack_warning"]
+        assert str(mesh_mod.ACK_LONG_CHARS) in sent["ack_warning"]
+        await _tick(mm, mesh, "lead")
+        assert body in sessions["s1"].blocks[-1]
+        short = await mm.send("team", "w1", "lead", "ok", type="ack")
+        assert short["ack_warning"] is None
+
+    asyncio.run(run())
+
+
+def test_the_receipt_note_names_the_mesh_it_is_about():
+    """A note carried from one mesh must not read as the rule elsewhere."""
+    msgs = [{"id": "m1", "from": "a", "to": "b", "type": "say", "body": "x"}]
+    first = yaml.safe_load(format_delivery("alpha-mesh", "b", msgs, policy=RECEIPT))
+    second = yaml.safe_load(format_delivery("beta-mesh", "b", msgs, policy=RECEIPT))
+    assert "alpha-mesh" in first["note"] and "beta-mesh" not in first["note"]
+    assert "beta-mesh" in second["note"] and "alpha-mesh" not in second["note"]
+
+
+def test_fyi_decide_and_say_classification_is_unchanged_by_the_ack_rule(
+    tmp_path, home,
+):
+    async def run():
+        mm, mesh, sessions = _team(tmp_path, RECEIPT)
+        assert expects_reply("say", mesh.policy) is False
+        assert expects_reply("fyi", mesh.policy) is False
+        assert expects_reply("decide", mesh.policy) is False
+        assert expects_reply("ask", mesh.policy) is True
+        fyi = await mm.send("team", "lead", "w1", "status", type="fyi")
+        assert fyi["expects_reply"] is False
+        decide = await mm.send("team", "lead", "w1", "pick one", type="decide")
+        assert decide["expects_reply"] is False
+        asked = await mm.send("team", "lead", "w1", "which?", type="ask")
+        assert asked["expects_reply"] is True
+        # Only acks are folded into the receipt record; the rest is typed in.
+        await _tick(mm, mesh, "w1")
+        assert "status" in sessions["s2"].blocks[-1]
+
+    asyncio.run(run())
 def test_the_skill_defers_the_ack_rule_to_the_blocks_note():
     text = mesh_install.SKILL_MD
     assert "delivery.strategies.ack.mode=receipt" in text

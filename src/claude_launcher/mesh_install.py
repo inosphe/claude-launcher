@@ -95,12 +95,15 @@ Reading a delivery block:
 - **The block's `note` is the ack rule for that mesh, and it wins over the
   line above.** A mesh may replace acks with the daemon's own receipt record
   (policy `delivery.strategies.ack.mode=receipt`); its note then says "do not
-  send an ack". There you send no `--type ack` at all: the daemon has
-  recorded that the message reached you, and the sender reads it with
-  `claunch mesh receipts MESH <msgid>`. Answer a question, do the work a
-  message asks for, send the outcome — and put an instruction for another
+  send an ack" and names the mesh it is about. There you send no `--type ack`
+  at all: the daemon has recorded that the message reached you, and the sender
+  reads it with `claunch mesh receipts MESH <msgid>`. Answer a question, do the
+  work a message asks for, send the outcome — and put an instruction for another
   member in `--type say`, never inside an ack: on such a mesh an ack is not
-  typed into its recipient's terminal.
+  typed into its recipient's terminal, and a send that would carry a body as one
+  is refused, so the text is not lost in silence. The send result's `ack` field
+  says which rule the mesh you addressed keeps (`receipt` or `immediate`), so
+  you do not have to remember the note you read last.
 - Blocks with `kind: heartbeat` or `kind: task-poll` come from the daemon's
   policy engine, not a member: follow their note, never reply to them.
 

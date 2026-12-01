@@ -81,6 +81,11 @@ _RETIRED_RE = re.compile(r"\.deleted-\d{8}T\d{6}Z$")
 #: full text; ``history`` is the overflow path).
 MAX_DELIVERY_BODY = 2000
 
+#: An ack at least this long is worth warning about on a mesh that types acks
+#: in: it costs a full delivery and usually carries work meant for a ``say``.
+#: 200 sits between the measured median (89) and p90 (335) of ack bodies.
+ACK_LONG_CHARS = 200
+
 #: Control characters stripped from message bodies at send time (tab and
 #: newline survive; everything else has no business in a terminal injection).
 _CTRL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -5047,6 +5052,46 @@ class MeshManager:
                         "from 'to'"
                     )
         intent = str(type or "say").strip().lower() or "say"
+        # ---- the ack rule this send lands under (claunch-uob9j) ------ #
+        # A mesh that keeps receipts records acks instead of typing them into
+        # the recipient's terminal. A sender that cannot see that sends an ack
+        # whose body is never read, concludes "acks do not arrive", and sends
+        # the same text again as a say (s7458). The rule lives with the target,
+        # so the sender learns it from the send result rather than from
+        # whichever note it last happened to read.
+        def _ack_mode_for(handle: str) -> str:
+            rcpt = mesh.members.get(handle)
+            role = getattr(rcpt, "role", "") if rcpt is not None else ""
+            return delivery_strategy.ack_mode(mesh.policy, role or "")
+
+        ack_modes = {h: _ack_mode_for(h) for h in recipients}
+
+        # Read ``norm_sections`` through the name, not a copy captured here:
+        # backpressure may narrow it to the recipients it did not defer.
+        def _intent_for(handle: str) -> str:
+            sec = (norm_sections or {}).get(handle) or {}
+            own = sec.get("type") if isinstance(sec, dict) else None
+            return str(own or intent).strip().lower() or "say"
+
+        def _body_for(handle: str) -> str:
+            if norm_sections is None:
+                return body
+            sec = (norm_sections or {}).get(handle) or {}
+            return _slice_body(
+                body, sec.get("text") if isinstance(sec, dict) else None
+            )
+
+        acks = [h for h in recipients if _intent_for(h) == "ack"]
+        receipt_acks = sorted(h for h in acks if ack_modes.get(h) == "receipt")
+        # A wire forward (``msg_id`` set) is already accepted somewhere: refusing
+        # it here would only lose it, exactly as backpressure's carve-out says.
+        if receipt_acks and msg_id is None:
+            raise MeshError(
+                "this mesh keeps acknowledgements on a receipt record instead of "
+                "typing them into the recipient's terminal, so an ack body would "
+                f"never reach {', '.join(receipt_acks)}. Send the content as "
+                "--type say (or --type fyi for a status update)."
+            )
         # ---- backpressure: the door ---------------------------------- #
         # Everything above decided whether the message is well-formed and
         # who it is FOR; this decides whether they can take it. A recipient
@@ -5181,10 +5226,44 @@ class MeshManager:
         # sender has to resend to the rest or it never arrives.
         if deferred:
             advisories.insert(0, _busy_notice(deferred))
+        # A long ack on a mesh that DOES type acks in costs the same delivery
+        # as any other message, and usually carries work that the sender should
+        # have sent as a say. Warning, not a refusal: the text still arrives.
+        # ``recipients`` here is the narrowed list, so a deferred member is not
+        # warned about on someone else's behalf.
+        long_acks = [
+            h for h in recipients
+            if _intent_for(h) == "ack" and ack_modes.get(h) != "receipt"
+            and len(_body_for(h)) >= ACK_LONG_CHARS
+        ]
+        ack_warning = None
+        if long_acks:
+            longest = max(len(_body_for(h)) for h in long_acks)
+            ack_warning = (
+                f"this ack is {longest} characters and is typed into the terminal "
+                "like any other message here. If it carries work or an answer "
+                "rather than a receipt of the message, send it as --type say."
+            )
+        # ``ack`` is the target's rule, not a guess from a note: ``receipt``
+        # means the record is the only trace of an ack; anything else is typed
+        # in. When one audience's roles differ, the strictest wins, because the
+        # sender acts on the value that could lose text.
+        ack_values = set(ack_modes.values())
+        ack_field = (
+            "receipt" if "receipt" in ack_values
+            else (ack_values.pop() if len(ack_values) == 1 else "mixed")
+        )
         return {
             **msg,
             "recipients": recipients,
             "queued": False,
+            # The ack rule of the mesh this message went to, so the sender does
+            # not have to infer it from the note of whatever it last received
+            # (claunch-uob9j).
+            "ack": ack_field,
+            # Present only for an ack long enough to be worth re-sending as a
+            # say (ACK_LONG_CHARS); the message itself was delivered.
+            "ack_warning": ack_warning,
             # Recipients this send was refused for — their backlog is at the
             # cap. Not an error here (others took it); the whole-send
             # refusal is MeshBusy. Same shape either way, so a caller marks
@@ -12947,12 +13026,15 @@ _Dumper.add_representer(
 
 
 #: The sentence a mesh that keeps receipts adds to every note: the rule the
-#: note's ack clause states elsewhere, turned round.
+#: note's ack clause states elsewhere, turned round. It names the mesh, so a
+#: reader who carries a note from one mesh to a thread about another cannot
+#: read this rule as applying there (claunch-uob9j: s7458 read a parent mesh's
+#: ack as a receipt and sent the same text again as a say).
 _RECEIPT_CLAUSE = (
     "do not send an ack: the daemon has recorded that this reached you and "
     "the sender can read that record. An instruction for another member goes "
     "out as --type say, never inside an ack (an ack is not typed into its "
-    "recipient's terminal here)"
+    "recipient's terminal on the {mesh} mesh)"
 )
 
 
@@ -12973,22 +13055,23 @@ def _delivery_note(
     not to ack, and a question is the only thing it answers in the thread.
     """
     if receipt:
+        clause = _RECEIPT_CLAUSE.format(mesh=mesh_name)
         if needs_reply:
             return (
                 "mesh messages delivered to your terminal — this batch asks you "
                 "a question: answer it with: "
                 f'claunch mesh send {mesh_name} <handle> "..." --reply-to <id>'
-                f" — {_RECEIPT_CLAUSE}"
+                f" — {clause}"
             )
         if needs_action:
             return (
                 "action required — no reply in this thread: this batch asks you to "
                 "decide. Record your decision where the message points (the entry's "
-                f"`ref`), then continue; do not drain past it — {_RECEIPT_CLAUSE}"
+                f"`ref`), then continue; do not drain past it — {clause}"
             )
         return (
             "no reply expected — act on anything here that puts work on you and "
-            f"send the outcome when it is done; {_RECEIPT_CLAUSE}"
+            f"send the outcome when it is done; {clause}"
         )
     if needs_reply:
         # The ack clause lives HERE, not only in the skill: this is the one
