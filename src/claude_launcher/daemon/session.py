@@ -627,9 +627,11 @@ def session_category(session) -> str:
 
     The single answer to that question, decided from the state fields alone
     (``archived_at``, ``exited``, ``held_at``, ``delayed_at``, ``failed_at``,
-    ``paused_at``); it has no side effects and reads nothing else. Everything
-    that partitions sessions asks it, usually once per record it serves.
-    ``git grep -n 'session_category(' src/`` is the check; the callers are:
+    ``paused_at``); it has no side effects and reads nothing else. A caller
+    asks it once per record it serves; three places re-derive the same
+    partition from the fields without calling it, and they are named after
+    the list. ``git grep -n 'session_category(' src/`` is the check; the
+    callers are:
 
     * ``session_states`` (the ``StateLists`` index rebuild) and the page
       check in ``api`` that compares those lists against it;
@@ -643,9 +645,13 @@ def session_category(session) -> str:
       ``gate_registry`` asking it as well;
     * ``cli_worktree``, outside the daemon.
 
-    (``timeline/collect.py`` defines its own ``session_category`` for API
-    rows and does not call this one.) Each call reads between one and five of
-    the six fields: ``archived_at`` first, ``exited`` for everything else,
+    Three places re-derive the partition from the fields instead of calling
+    this function and so stay out of that grep: ``timeline/collect.py`` (its
+    own ``session_category``, for API rows), ``cli_sessions`` (its
+    ``_session_row_state``, for rows of an older daemon) and ``rag`` (its
+    ``_session_state``, which writes the paused/hold/archived markers out as
+    flags for the search rows). Each call reads between one and five of the
+    six fields: ``archived_at`` first, ``exited`` for everything else,
     then ``held_at`` and up to ``delayed_at``/``failed_at``/``paused_at``
     along the exited branches (``paused`` and ``killed`` read all five). The
     fields are ``_StateField`` descriptors, so each read goes through
