@@ -28,11 +28,13 @@ An event is one thing that happened in one session at one time:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -86,7 +88,32 @@ class Ledger:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        # The read side gets its own connection (claunch-0ephi.11): WAL lets a
+        # reader read the last committed state while the writer commits, so a
+        # request handler's read (``h_event`` and the projection) no longer
+        # waits behind a collector's write batch on ``self.lock``.
+        self.rlock = threading.Lock()
+        self.rdb = sqlite3.connect(str(path), check_same_thread=False)
+        self.rdb.row_factory = sqlite3.Row
+        self.rdb.execute("PRAGMA journal_mode=WAL")
+        # Writes run on one dedicated thread, off the event loop, in the order
+        # they were submitted. Batches therefore commit in submission order
+        # while the loop keeps serving the page.
+        self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ledger-write")
         self.version = 0  # bumped on every write; the page polls it
+
+    def close(self) -> None:
+        """Wait for the writer thread's queue, then close both connections.
+
+        ``wait=True``: a write handed to the thread before shutdown must
+        finish before ``db`` closes under it, or the last batch of a stopping
+        collector raises on a closed connection (claunch-0ephi.11 review)."""
+        self.writer.shutdown(wait=True)
+        for db in (self.rdb, self.db):
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001 - closing twice is not an error
+                pass
 
     # -- writes (collectors) -------------------------------------------------
     def upsert_events(self, rows: Iterable[Dict[str, Any]]) -> int:
@@ -143,17 +170,54 @@ class Ledger:
                 self.version += 1
         return n
 
-    def put_ref(self, table: str, key: str, doc: Any) -> None:
-        assert table in ("sessions", "issues", "refs")
+    # -- the same writes, on the ledger's own thread -------------------------
+    # The collector awaits these instead of calling the sync form: the batch
+    # then commits on ``writer`` while the event loop keeps serving the page
+    # (claunch-0ephi.11).
+    async def a_upsert_events(self, rows: Iterable[Dict[str, Any]]) -> int:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self.writer, self.upsert_events, list(rows))
+
+    async def a_close_missing(self, source: str, seen_keys: set, t_close: str,
+                              closer: str) -> int:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self.writer, self.close_missing, source, set(seen_keys), t_close, closer)
+
+    async def a_log_command(self, command: str, target: str, event_key: Optional[str],
+                            body: dict, ok: bool, response: Any) -> int:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            self.writer, self.log_command, command, target, event_key, body, ok, response)
+
+    def _put_ref(self, table: str, key: str, doc: Any) -> bool:
         col = "id" if table == "issues" else "name"
         text = json.dumps(doc, ensure_ascii=False, sort_keys=True)
+        cur = self.db.execute(f"SELECT doc FROM {table} WHERE {col}=?", (key,)).fetchone()
+        if cur is not None and cur["doc"] == text:
+            return False
+        self.db.execute(f"INSERT INTO {table}({col},doc) VALUES(?,?) ON CONFLICT({col})"
+                        f" DO UPDATE SET doc=excluded.doc", (key, text))
+        self.version += 1
+        return True
+
+    def put_ref(self, table: str, key: str, doc: Any) -> None:
+        assert table in ("sessions", "issues", "refs")
         with self.lock, self.db:
-            cur = self.db.execute(f"SELECT doc FROM {table} WHERE {col}=?", (key,)).fetchone()
-            if cur is not None and cur["doc"] == text:
-                return
-            self.db.execute(f"INSERT INTO {table}({col},doc) VALUES(?,?) ON CONFLICT({col})"
-                            f" DO UPDATE SET doc=excluded.doc", (key, text))
-            self.version += 1
+            self._put_ref(table, key, doc)
+
+    def put_refs(self, table: str, items: Iterable[Tuple[str, Any]]) -> int:
+        """Many ref rows in one lock and one commit. Returns how many changed."""
+        assert table in ("sessions", "issues", "refs")
+        n = 0
+        with self.lock, self.db:
+            for key, doc in items:
+                n += self._put_ref(table, key, doc)
+        return n
+
+    async def a_put_refs(self, table: str, items: Iterable[Tuple[str, Any]]) -> int:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self.writer, self.put_refs, table, list(items))
 
     def set_ignored(self, key: str, ignored: bool) -> bool:
         """Mark a decision ignored, or clear that mark (user, 2026-11-15
@@ -171,8 +235,8 @@ class Ledger:
         return changed
 
     def ignored_keys(self) -> set:
-        with self.lock:
-            return {r["key"] for r in self.db.execute("SELECT key FROM ignored").fetchall()}
+        with self.rlock:
+            return {r["key"] for r in self.rdb.execute("SELECT key FROM ignored").fetchall()}
 
     # -- writes (command side) -----------------------------------------------
     def log_command(self, command: str, target: str, event_key: Optional[str],
@@ -193,8 +257,8 @@ class Ledger:
 
     # -- reads (projection) --------------------------------------------------
     def events_since(self, t_from: str) -> List[sqlite3.Row]:
-        with self.lock:
-            return self.db.execute(
+        with self.rlock:
+            return self.rdb.execute(
                 "SELECT * FROM events WHERE t >= ?"
                 " OR (kind='decision' AND state='open')"
                 # an interval that started before the range and is still going
@@ -205,10 +269,24 @@ class Ledger:
     def open_decisions(self) -> List[sqlite3.Row]:
         """Every open decision, whatever its time: the part of
         :meth:`events_since` the attention path's waits list reads."""
-        with self.lock:
-            return self.db.execute(
+        with self.rlock:
+            return self.rdb.execute(
                 "SELECT key,kind,source,session,t,t_close,state,title,payload FROM events"
                 " WHERE kind='decision' AND state='open' ORDER BY t, key").fetchall()
+
+    def session_events(self, name: str, limit: int = 60) -> List[sqlite3.Row]:
+        """The newest ``limit`` events of one session, newest first."""
+        with self.rlock:
+            return self.rdb.execute(
+                "SELECT key,kind,source,t,title,body,state FROM events WHERE session=?"
+                " ORDER BY t DESC LIMIT ?", (name, limit)).fetchall()
+
+    def open_decision_sessions(self) -> set:
+        """Every session an open decision still waits on: those are kept in
+        the collector's session map past the horizon."""
+        with self.rlock:
+            return {r[0] for r in self.rdb.execute(
+                "SELECT DISTINCT session FROM events WHERE kind='decision' AND state='open'")}
 
     def user_waits(self, t_from: str) -> List[sqlite3.Row]:
         """Every person's thread message no agent has answered yet, whatever
@@ -217,34 +295,34 @@ class Ledger:
         (claunch-5cijd.27, SCOPE ADD: the answered ones stay, dimmed). Not a
         decision -- nobody is asked to pick -- so the decision counts and the
         bands never see it."""
-        with self.lock:
-            return self.db.execute(
+        with self.rlock:
+            return self.rdb.execute(
                 "SELECT key,kind,source,session,t,t_close,state,title,body,payload FROM events"
                 " WHERE kind='user' AND (state='open' OR (state='agent' AND t>=?)) ORDER BY t, key",
                 (t_from,)).fetchall()
 
     def event(self, key: str) -> Optional[sqlite3.Row]:
-        with self.lock:
-            return self.db.execute("SELECT * FROM events WHERE key=?", (key,)).fetchone()
+        with self.rlock:
+            return self.rdb.execute("SELECT * FROM events WHERE key=?", (key,)).fetchone()
 
     def refs(self, table: str) -> Dict[str, Any]:
         col = "id" if table == "issues" else "name"
-        with self.lock:
+        with self.rlock:
             return {r[0]: json.loads(r[1]) for r in
-                    self.db.execute(f"SELECT {col}, doc FROM {table}").fetchall()}
+                    self.rdb.execute(f"SELECT {col}, doc FROM {table}").fetchall()}
 
     def ref(self, name: str, default=None) -> Any:
-        with self.lock:
-            r = self.db.execute("SELECT doc FROM refs WHERE name=?", (name,)).fetchone()
+        with self.rlock:
+            r = self.rdb.execute("SELECT doc FROM refs WHERE name=?", (name,)).fetchone()
         return json.loads(r[0]) if r else default
 
     def commands(self, limit: int = 50) -> List[dict]:
-        with self.lock:
-            rows = self.db.execute("SELECT * FROM commands ORDER BY seq DESC LIMIT ?",
+        with self.rlock:
+            rows = self.rdb.execute("SELECT * FROM commands ORDER BY seq DESC LIMIT ?",
                                    (limit,)).fetchall()
         return [dict(r) for r in rows]
 
     def commanded_keys(self) -> set:
-        with self.lock:
-            return {r[0] for r in self.db.execute(
+        with self.rlock:
+            return {r[0] for r in self.rdb.execute(
                 "SELECT DISTINCT event_key FROM commands WHERE ok=1 AND event_key IS NOT NULL")}

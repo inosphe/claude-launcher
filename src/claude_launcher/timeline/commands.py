@@ -256,7 +256,7 @@ async def run(client: DaemonClient, ledger: Ledger, name: str, body: dict) -> di
                                     f"(actor {getattr(client, 'actor', None)!r})")
     path, dbody, key, target = builder(ledger, body)
     if path is None:  # local-only command
-        seq = ledger.log_command(name, target or "", key, dbody, True, {"local": True})
+        seq = await ledger.a_log_command(name, target or "", key, dbody, True, {"local": True})
         return {"ok": True, "command": name, "seq": seq, "daemon_path": None, "response": {"local": True}}
     if name == "restart.answer":
         # the path names no id: answer only while this request holds the slot
@@ -269,5 +269,5 @@ async def run(client: DaemonClient, ledger: Ledger, name: str, body: dict) -> di
     except DaemonError as exc:
         resp = {"status": exc.status, "error": str(exc), "body": exc.body}
         ok = False
-    seq = ledger.log_command(name, target or "", key, dbody, ok, resp)
+    seq = await ledger.a_log_command(name, target or "", key, dbody, ok, resp)
     return {"ok": ok, "command": name, "seq": seq, "daemon_path": path, "response": resp}

@@ -44,6 +44,7 @@ import logging
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 from .client import DaemonClient, DaemonError
 from .ledger import Ledger
@@ -58,6 +59,26 @@ MESH_ROSTER_MAX_AGE = 600.0
 
 #: Sessions with no activity for longer than this are not read at all.
 SESSION_HORIZON = timedelta(days=14)
+#: Seconds the fast collectors wait between passes (claunch-0ephi.11: was 5).
+#: ``Collector.kick`` wakes the wait early, so a command or a thread read is
+#: still re-read at once; the timer is the bound for everything else.
+COLLECT_INTERVAL = 30.0
+#: Passes of the session collector between full reads. A pass that sends a
+#: ``changed_since`` cursor only receives changed rows, which cannot reveal a
+#: row that changed in a way no stamp records (or one that left the
+#: listing), so every this many passes reads the whole list again.
+FULL_SESSION_REFRESH = 20
+#: Rows of the registry's open-gate list read for ``gates()``'s ``seen`` set.
+#: The answer is 798,408 B over 239 open gates at 2026-12-02; the limit is
+#: only there to bound a pathological registry, and a pass that hits it does
+#: not close anything.
+GATE_OPEN_LIMIT = 5000
+#: The session list read. The state is spelled here, not left to the route's
+#: default: tests/test_session_list_state_calls.py holds every in-tree list
+#: read to naming it (claunch-0ephi.9).
+SESSIONS_PATH = "/api/sessions?fields=timeline&state=all"
+#: How ``gates()`` closes a decision the registry's open list no longer names.
+GATE_STALE_CLOSER = "게이트 목록에 없음 (닫힘 시점 미기록)"
 #: Transcript records read per session per refresh.
 TRANSCRIPT_PAGE = 120
 #: Sessions whose transcript is read in one cycle (the rest wait a cycle).
@@ -186,6 +207,11 @@ class Collector:
         self._sessions: Dict[str, dict] = {}
         self._gate_how: Dict[str, Optional[tuple]] = {}  # gate key -> (state, closer) from its run
         self.kick = asyncio.Event()  # set by the command side: re-read now
+        # The session list cursor (claunch-0ephi.11): None -- a fresh
+        # collector, i.e. every restart -- reads the whole list, and a pass
+        # only advances it after that pass was read successfully.
+        self._changed_since: Optional[str] = None
+        self._session_passes = 0
         # The mesh index and rosters between runs (`meshes`, claunch-wj2xp).
         self._mesh_stamp = ""
         self._mesh_rows: Dict[str, dict] = {}
@@ -215,18 +241,40 @@ class Collector:
         # (daemon/session_listing.py). Every session: which ones are kept is
         # decided below (the horizon, open decisions), not by a list filter
         # (claunch-pxir7.4).
-        data = await self.c.get("/api/sessions?fields=timeline&state=all")
+        #
+        # A pass after the first sends ``changed_since`` (claunch-0ephi.11):
+        # the daemon keeps only sessions whose own stamps moved at or after
+        # that instant, so a quiet pass reads changed rows instead of all
+        # ~2,900. The cursor is the pass's start, never a row's stamp, so a
+        # row that changes while this answer is being built is still in the
+        # next one. Arriving rows are merged into the map rather than
+        # replacing it -- the other collectors read ``self._sessions`` as the
+        # set of sessions to look at -- and every FULL_SESSION_REFRESH passes
+        # the whole list is read again to catch what no stamp records and to
+        # drop rows that left the listing.
+        started_at = now_iso()
+        since = None
+        if self._session_passes % FULL_SESSION_REFRESH:
+            since = self._changed_since
+        self._session_passes += 1
+        # The state is spelled in the request this file makes, not left to the
+        # route's default (see SESSIONS_PATH).
+        path = SESSIONS_PATH
+        if since:
+            path += "&changed_since=" + quote(since, safe="")
+        data = await self.c.get(path)
         runs = (await self.c.get("/api/cflow2/runs")).get("runs") or []
         active_runs: Dict[str, dict] = {}
         for r in runs:
             if r.get("status") in RUN_ACTIVE and r.get("session"):
                 active_runs[r["session"]] = {"workflow": r.get("workflow"), "status": r.get("status")}
         horizon = datetime.now(timezone.utc) - SESSION_HORIZON
-        with self.l.lock:  # sessions an open decision still waits on are kept past the horizon
-            pinned = {r[0] for r in self.l.db.execute(
-                "SELECT DISTINCT session FROM events WHERE kind='decision' AND state='open'")}
-        rows, n = [], 0
-        keep = {}
+        pinned = self.l.open_decision_sessions()
+        rows, refs, n = [], [], 0
+        # A full pass is the whole listing, so it rebuilds the map: a session
+        # that left the listing must leave the map too. Only a partial pass
+        # merges -- its answer carries the changed rows, not the set.
+        keep: Dict[str, dict] = {} if since is None else dict(self._sessions)
         for s in data.get("sessions") or []:
             name = s.get("name")
             if not name:
@@ -237,6 +285,7 @@ class Collector:
             latest = max(stamps) if stamps else None
             alive = s.get("status") not in ("exited",)
             if not alive and name not in pinned and (not latest or latest < horizon.strftime("%Y-%m-%dT%H:%M:%SZ")):
+                keep.pop(name, None)
                 continue
             doc = {
                 "name": name, "status": s.get("status"), "cwd": s.get("cwd"),
@@ -253,7 +302,7 @@ class Collector:
                 "run": active_runs.get(name),
             }
             keep[name] = doc
-            self.l.put_ref("sessions", name, doc)
+            refs.append((name, doc))
             if doc["created_at"]:
                 rows.append({"key": f"life:{name}:start", "kind": "life", "source": "session",
                              "session": name, "t": doc["created_at"],
@@ -265,7 +314,11 @@ class Collector:
                              "session": name, "t": end, "title": f"{name} 종료",
                              "payload": {"status": doc["status"]}})
         self._sessions = keep
-        n += self.l.upsert_events(rows)
+        # One locked batch on the writer thread: a per-row ``put_ref`` held the
+        # loop for every session on a full pass (claunch-0ephi.11 review).
+        await self.l.a_put_refs("sessions", refs)
+        n += await self.l.a_upsert_events(rows)
+        self._changed_since = started_at
         return n
 
     # -- cflow v2 gates ------------------------------------------------------
@@ -327,7 +380,21 @@ class Collector:
                             # rail; the projection parses ISO, so convert.
                             **_gate_deadline(card)},
             })
-        return self.l.upsert_events(rows)
+        n = await self.l.a_upsert_events(rows)
+        # A gate the registry no longer lists as open has closed -- often
+        # between two collector passes, or while the collector was stopped.
+        # The ``seen`` set is read from ``state=open`` itself, not from the
+        # ``state=all`` pass above: open gates sort last in that answer
+        # (``closed_at`` desc, and they have none) and the 3,000-row cap cuts
+        # them (2026-12-02: 42 open in a 5,000-row ``all`` read against 239 in
+        # ``state=open``). Closing on the truncated read would close live
+        # gates. A pass whose open read hits its own limit closes nothing.
+        open_rows = (await self.c.get("/api/gates", state="open",
+                                      limit=GATE_OPEN_LIMIT)).get("gates") or []
+        if len(open_rows) < GATE_OPEN_LIMIT:
+            seen = {f"gate:{g.get('key')}" for g in open_rows}
+            n += await self.l.a_close_missing("gate", seen, now_iso(), GATE_STALE_CLOSER)
+        return n
 
     # -- approval requests (display only in phase 1) -------------------------
     async def requests(self) -> int:
@@ -402,7 +469,7 @@ class Collector:
                 "body": r.get("message") or "",
                 "payload": {"items": r.get("items"), "status": r.get("status")},
             })
-        n = self.l.upsert_events(rows)
+        n = await self.l.a_upsert_events(rows)
         # A request the daemon no longer lists is not waiting any more. The
         # restart slot holds one request and empties once it is carried out,
         # so without this every earlier restart request stayed open, and its
@@ -412,7 +479,7 @@ class Collector:
                                ("adopt", "adopt 요청 목록에서 사라짐 (주체 미기록)"),
                                ("restart", "재기동 요청 슬롯에서 사라짐 (주체 미기록)")):
             seen = {r["key"] for r in rows if r["source"] == source and r["state"] == "open"}
-            n += self.l.close_missing(source, seen, now_iso(), closer)
+            n += await self.l.a_close_missing(source, seen, now_iso(), closer)
         return n
 
     # -- QA ------------------------------------------------------------------
@@ -449,7 +516,7 @@ class Collector:
                                 "thread": q.get("thread")},
                 })
             self._qa_seen[session] = sig
-        return self.l.upsert_events(rows)
+        return await self.l.a_upsert_events(rows)
 
     # -- threads -------------------------------------------------------------
     async def threads(self) -> int:
@@ -581,7 +648,7 @@ class Collector:
                                  "body": m.get("body") or "", "state": state,
                                  "t_close": t_close, "closer": closer})
             self._thread_seen[t["id"]] = seen
-        return self.l.upsert_events(rows)
+        return await self.l.a_upsert_events(rows)
 
     # -- transcripts: what the agent said to the user ------------------------
     async def transcripts(self) -> int:
@@ -616,7 +683,7 @@ class Collector:
                              "title": first_line(text, 120), "body": text,
                              "payload": {"seq": rec.get("seq")}})
             self._tx_seen[name] = s.get("last_output_at") or s.get("last_activity_at") or ""
-        return self.l.upsert_events(rows)
+        return await self.l.a_upsert_events(rows)
 
     # -- plan / wrapup (display only) ----------------------------------------
     async def plan_wrapup(self) -> int:
@@ -649,9 +716,9 @@ class Collector:
                          "state": "open",
                          "title": "wrapup 검토 " + ", ".join(f"{k} {v}" for k, v in counts.items() if v),
                          "body": "", "payload": {"counts": counts}})
-        n = self.l.upsert_events(rows)
-        n += self.l.close_missing("plan", seen, now_iso(), "plan 결정 해소 (주체 미기록)")
-        n += self.l.close_missing("wrapup", seen, now_iso(), "wrapup 해소 (주체 미기록)")
+        n = await self.l.a_upsert_events(rows)
+        n += await self.l.a_close_missing("plan", seen, now_iso(), "plan 결정 해소 (주체 미기록)")
+        n += await self.l.a_close_missing("wrapup", seen, now_iso(), "wrapup 해소 (주체 미기록)")
         return n
 
     # -- board, categories, meshes (slow) ------------------------------------
@@ -951,7 +1018,7 @@ class Collector:
                                 "pr_number": rec.get("pr_number"), "note": rec.get("note"),
                                 "from_record": True},
                 })
-        return self.l.upsert_events(rows)
+        return await self.l.a_upsert_events(rows)
 
     # -- the machine's test window -------------------------------------------
     async def window(self) -> int:
@@ -1043,7 +1110,7 @@ class Collector:
                              "title": f"{cls} 창 대기열", "body": label,
                              "payload": {"phase": "wait", "cls": cls, "grant": gid,
                                          "workers": q.get("requested"), "queued": True}})
-        return self.l.upsert_events(rows)
+        return await self.l.a_upsert_events(rows)
 
     # -- loops ---------------------------------------------------------------
     async def run(self) -> None:
@@ -1054,14 +1121,20 @@ class Collector:
                 ("landing", self.landing), ("window", self.window)]
         last_slow = 0.0
         while True:
+            # Cleared *before* the pass, so a kick that arrives while a pass
+            # is in flight is not swallowed by the next wait (claunch-0ephi.11):
+            # the wait below then returns at once and another pass starts.
+            self.kick.clear()
             for name, fn in fast:
                 await self._run(name, fn)
             if time.time() - last_slow > 60:
                 for name, fn in slow:
                     await self._run(name, fn)
                 last_slow = time.time()
-            self.kick.clear()
             try:
-                await asyncio.wait_for(self.kick.wait(), timeout=5)
+                # The timer is the bound on how late a change no kick names
+                # (an agent's answer, a run ending) reaches the ledger; a
+                # command's own read (``h_cmd``) and a thread mark-read kick.
+                await asyncio.wait_for(self.kick.wait(), timeout=COLLECT_INTERVAL)
             except asyncio.TimeoutError:
                 pass
