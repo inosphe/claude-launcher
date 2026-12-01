@@ -987,7 +987,8 @@ def test_settle_batch_marks_the_same_states_as_the_per_record_settle(repo, fresh
     assert _row_states(batch["s2"]) == [(merged_sha, "merged")]
 
 
-def test_settle_batch_re_reads_the_frame_of_a_row_it_turns_merged(repo, fresh_kept):
+def test_settle_batch_re_reads_the_frame_of_a_row_it_turns_merged(
+        repo, fresh_kept, monkeypatch):
     """A row the batch turns merged is asked for its PR frame again, as the
     per-record settle asks: a landing can carry the frame with it
     (claunch-9d4ll). The stored frame is the lie the batch has to correct,
@@ -1008,9 +1009,20 @@ def test_settle_batch_re_reads_the_frame_of_a_row_it_turns_merged(repo, fresh_ke
     # a later landing replaced: the settle has to re-read the frame.
     stale = dict(record, stamp="stale",
                  rows=[dict(r, state="local", pr=99) for r in record["rows"]])
+    # The PRs each settle path hands to the owner lookup: both must carry the
+    # frame list, or the batch would never look at the row's PR at all.
+    seen = []
+    real_owners = session_commits._owners
+
+    def owners(cwd, refs, prs, shas, members=None):
+        seen.append([p.get("number") for p in (prs or [])])
+        return real_owners(cwd, refs, prs, shas, members=members)
+
+    monkeypatch.setattr(session_commits, "_owners", owners)
     batch = session_commits.settle_batch([("s2", stale)])
     per, per_changed = session_commits._settle(stale, prs)
     assert per_changed
+    assert seen and all(numbers == [7] for numbers in seen)
     frames = [(r["sha"], r["state"], r.get("pr")) for r in batch["s2"]["rows"]]
     assert frames == [(r["sha"], r["state"], r.get("pr")) for r in per["rows"]]
     assert frames == [(merged_sha, "merged", 7)]
