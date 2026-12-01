@@ -91,6 +91,11 @@ def _chart(tmp_path, landing: Dict[str, Any]):
     assert reissue_route is not None, "the declined catch lost decline-reissue-route"
     flow = {
         "cflow": 2, "name": "landing-reissue-drive",
+        # the real chart's declaration (improv-worker-v2.yaml): the same type,
+        # choices and default, so the drive reads the path the chart reads
+        "inputs": {"relation": {"type": "enum",
+                                "choices": ["stacked", "independent"],
+                                "default": "stacked"}},
         "returns": land["returns"],
         "data": {"landing": dict(landing),
                  "commit": {"tip": "c1"},
@@ -105,7 +110,11 @@ def _chart(tmp_path, landing: Dict[str, Any]):
             },
             "land": {
                 "returns": land["returns"],
-                "params": {"relation": {"type": "str", "default": "stacked"}},
+                # no relation param: the real land declares mode and allow only,
+                # so a $params.relation read inside it is None. The caller side
+                # of that fact is what the unmakeable-PR test pins.
+                "params": {"mode": {"type": "str", "default": ""},
+                           "allow": {"type": "list", "default": []}},
                 # every pass of the loop gets the leader's decline again; the
                 # second pass must not re-issue
                 "body": [{"id": "request-cycle",
@@ -134,7 +143,11 @@ def _drive(tmp_path, monkeypatch, landing: Dict[str, Any],
            script: Dict[str, List[Any]]):
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
     kw = {"cwd": str(tmp_path), "scope": "m", "now": 1.0}
-    st = runtime.start(_chart(tmp_path, landing), caps={}, **kw)
+    # the run's start inputs are what the real chart's land reads through
+    # ``$data.inputs.relation`` -- give it a distinguishable value. Only the
+    # start takes inputs; report takes the run coordinates.
+    st = runtime.start(_chart(tmp_path, landing), caps={},
+                       inputs={"relation": "stacked"}, **kw)
     answers = {k: list(v) for k, v in script.items()}
     path: List[str] = []
     for _ in range(40):
@@ -200,6 +213,11 @@ def test_an_unmakeable_pr_blocks_the_round_without_touching_the_record(tmp_path,
                           "decline-settle": [{}]})
     assert path == ["pr-open"], path
     assert state["outcome"] == "blocked"
+    # the blocked value carries the run's relation. ``$params.relation`` inside
+    # the real land reads nothing (its params are mode and allow), so this
+    # assertion is what keeps that regression red -- the drive passes
+    # ``inputs.relation == "stacked"`` through the real chart's declaration.
+    assert state["value"]["relation"] == "stacked", state["value"]
     assert state["data"]["landing"]["medium"] == "local"
     assert "reissued" not in state["data"]["landing"]
 

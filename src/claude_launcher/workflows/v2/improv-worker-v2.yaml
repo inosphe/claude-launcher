@@ -10190,7 +10190,7 @@ procedures:
                                                       tip: "$data.commit.tip",
                                                       repo: "$data.landing.repo",
                                                       issue: "$data.claim.issue",
-                                                      relation: "$params.relation"}
+                                                      relation: "$data.inputs.relation"}
                                       - landing-reissue-mark
                                       - call: landing-reissue-record
                                         bind: landing

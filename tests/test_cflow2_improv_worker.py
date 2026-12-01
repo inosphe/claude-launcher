@@ -2341,8 +2341,12 @@ MEDIUM_SCENARIOS = {
                    {"landing": _LANDED,
                     # pr-publish stamps the status it knows at that moment
                     # (claunch-ijkge.4.1.1): the PR is open, not merged yet.
+                    # ``reissued`` is the declared optional the record carries
+                    # so a reject-then-reissue mark survives publish's rewrite
+                    # (claunch-wh20u) — null on a round that never re-issued.
                     "published": {**_SETUP, "pr_url": "u", "pr_number": 7, "tip": "t",
-                                  "status": "open", "worktree": None}}),
+                                  "status": "open", "worktree": None,
+                                  "reissued": None}}),
     "landing-retry-ok": (False, [("remote-setup", "blocked", {"reason": "R1"}),
                                  ("answer", "retry", None), ("remote-setup", "ok", _SETUP),
                                  ("pr-open", "failed", {"reason": "F1"})],
@@ -2368,7 +2372,8 @@ MEDIUM_SCENARIOS = {
                        ["remote-setup", "pr-open", "ask-frame", "pr-open", "after"],
                        {"landing": _LANDED,
                         "published": {**_SETUP, "pr_url": "u", "pr_number": 7,
-                                      "tip": "t", "status": "open", "worktree": None}}),
+                                      "tip": "t", "status": "open", "worktree": None,
+                                      "reissued": None}}),
     # a brief spelling 'Local' answers the definition's 'local' (Z2)
     "case-Local": (False, [("remote-setup", "blocked", {"reason": "R1"}),
                            ("answer", "Local", ("retry", "Local"))],
