@@ -259,3 +259,32 @@ def test_a_recycled_address_does_not_receive_the_old_dict():
     assert entry is None or entry[0]() is None
     newer = SessionDef(name="reuse", task="after")
     assert newer.to_dict()["task"] == "after"
+
+
+def test_concurrent_definitions_do_not_race_the_cache():
+    """The loop's handlers and the observer's worker threads both call this.
+
+    Unguarded, the prune iterated the cache while another thread inserted into
+    it -- and in this free-threading build that came back out of a
+    session-create request as a 500 (`RuntimeError: dictionary changed size
+    during iteration`, found by the 372-module landing-tree run, 2026-12-01).
+    Enough definitions to cross the prune threshold, from several threads.
+    """
+    import threading
+
+    errors = []
+
+    def work(n):
+        try:
+            for i in range(200):
+                sdef = SessionDef(name=f"t{n}-{i}", task="concurrent")
+                assert sdef.to_dict()["name"] == f"t{n}-{i}"
+        except BaseException as exc:        # noqa: BLE001 - the failure is the point
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []

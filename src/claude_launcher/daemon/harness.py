@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import uuid
 import weakref
 from dataclasses import dataclass, field, replace
@@ -141,6 +142,10 @@ class HarnessError(Exception):
 #: hand the old dict to whatever definition lands on it next -- the silent
 #: staleness fbdb11fe4 fixed for the registry cache the same way.
 _TO_DICT_CACHE: "Dict[int, Tuple[weakref.ref, dict]]" = {}
+#: Guards :data:`_TO_DICT_CACHE`: the loop's handlers and the observer's worker
+#: threads both call ``to_dict()``, and an unguarded prune iterated the dict
+#: while another thread inserted (the 500 out of session create, 2026-12-01).
+_TO_DICT_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -438,16 +443,32 @@ class SessionDef:
 
         Read-only for callers: ``info()`` spreads it into a new dict and
         ``from_dict`` reads it. A caller that needs to edit one copies it.
+
+        **Thread-safe** -- the cache is read and written from the loop's
+        handlers and from the worker threads that assemble an observer
+        snapshot, and in a free-threading build two of those race: the prune
+        below iterated the dict while another thread inserted into it, and the
+        ``RuntimeError: dictionary changed size during iteration`` came back
+        out of a session-create request as a 500 (found by the 372-module
+        landing-tree run on 2026-12-01). The lock is held for the lookups and
+        the insert only; ``_build_dict`` runs outside it.
         """
-        entry = _TO_DICT_CACHE.get(id(self))
-        if entry is not None and entry[0]() is self:
-            return entry[1]
+        with _TO_DICT_LOCK:
+            entry = _TO_DICT_CACHE.get(id(self))
+            if entry is not None and entry[0]() is self:
+                return entry[1]
         built = self._build_dict()
-        if len(_TO_DICT_CACHE) > 512:
-            for key in [k for k, (ref, _) in _TO_DICT_CACHE.items() if ref() is None]:
-                _TO_DICT_CACHE.pop(key, None)
-        _TO_DICT_CACHE[id(self)] = (weakref.ref(self), built)
-        return built
+        with _TO_DICT_LOCK:
+            # Another thread may have built it while this one was outside the
+            # lock; the cache must still answer with one dict per object.
+            entry = _TO_DICT_CACHE.get(id(self))
+            if entry is not None and entry[0]() is self:
+                return entry[1]
+            if len(_TO_DICT_CACHE) > 512:
+                for key in [k for k, (ref, _) in _TO_DICT_CACHE.items() if ref() is None]:
+                    _TO_DICT_CACHE.pop(key, None)
+            _TO_DICT_CACHE[id(self)] = (weakref.ref(self), built)
+            return built
 
     def _build_dict(self) -> dict:
         out = {

@@ -1104,6 +1104,15 @@ const gateSignature = () => typeof gatePending !== "object" || !gatePending ? ""
 const railSignature = () => [typeof cflowCache!=="undefined"?JSON.stringify(cflowCache):"",
   typeof cflow2RailSig!=="undefined"?cflow2RailSig:"",typeof qaRailSig!=="undefined"?qaRailSig:"",
   typeof threadsRailSig!=="undefined"?threadsRailSig:"",gateSignature()].join("\u0000");
+/* Rows per request and the most requests one refresh walks (claunch-dszc0).
+   The default read is ~426 rows (running plus hold·paused·failed), so a
+   plain load is one request; 「종료된 세션 포함」 walks the 8,000-row fleet
+   in eight. The cap is a stop, not a page size: a daemon that answered a
+   cursor forever must not hang the page. Declared here, above `refresh`,
+   because `tests/web/observerended_check.js` evals this stretch of the file
+   with `refresh` -- a constant below it would be out of that harness's
+   scope (it caught exactly that on the landing-tree run, 2026-12-01). */
+const OBSERVER_PAGE = 1000, OBSERVER_MAX_PAGES = 40;
 function refresh() {
   // Route changes share a pending request so direct-link target selection
   // always runs after that response, including on a slow first load.
@@ -1223,12 +1232,6 @@ async function send(interrupt) {
 $("send").onclick=()=>send(false);$("interrupt").onclick=()=>send(true);
 /* Observer page poll period. Temporarily 3600s (was 10s); see the poll below. */
 const OBSERVER_POLL_MS = 3600 * 1000;
-/* Rows per request and the most requests one refresh walks (claunch-dszc0).
-   The default read is ~426 rows (running plus hold·paused·failed), so a
-   plain load is one request; 「종료된 세션 포함」 walks the 8,000-row fleet
-   in eight. The cap is a stop, not a page size: a daemon that answered a
-   cursor forever must not hang the page. */
-const OBSERVER_PAGE = 1000, OBSERVER_MAX_PAGES = 40;
 let poll = null, routeScope = "global", routeName = "", generation = 0;
 function stop() { clearInterval(poll); poll=null; generation++; document.body.classList.remove("observer-active"); }
 async function open(scope = "global", name = "") {
