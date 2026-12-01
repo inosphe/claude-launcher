@@ -79,8 +79,10 @@ def snapshot(path: str) -> Dict[str, str]:
     """``{path, head, head_tree, branch, index}`` of the checkout at ``path``;
     ``{}`` outside git. ``head_tree`` is the tree of the checked-out commit
     (``""`` when it cannot be read); ``index`` is ``""`` when the index cannot
-    be written to a tree (an unresolved conflict). Either empty side is then
-    not compared."""
+    be written to a tree (an unresolved conflict). The index is compared only
+    when both sides have one. An empty ``head_tree`` is not an exemption: it
+    leaves ``_branch_materialised`` false, so an index change under a
+    ``git.branch`` node still counts as a violation."""
     path = str(path)
     head = _git(path, "rev-parse", "--verify", "HEAD^{commit}")
     if not head:
