@@ -820,6 +820,37 @@ def test_a_tick_does_nothing_while_the_feature_is_off(
     assert ledger.cursor("s1") is None and jev_fake["calls"] == []
 
 
+def test_a_session_summarized_before_the_switch_went_off_is_not_summarized_again_on_return(
+        home, transcript, ledger, jev_fake, llm_fake):
+    """claunch-64kom: off makes no model call; on again judges only the
+    exchanges the cursor has not filed, and a pass after that calls nothing."""
+    s = ctxsum.Summarizer(ledger)
+    sess = _FakeSession("s1", status="busy")
+    clock = ctxsum.ContextSummaryClock(_FakeManager(sess), s)
+    transcript.turn("one", "a")
+    assert _pass(s)["exchanges"] == 1
+    assert len(jev_fake["calls"]) == 1
+    cursor = ledger.cursor("s1")["next_seq"]
+
+    store.set_daemon_field("ctxsum", False)
+    transcript.turn("two", "b")
+
+    async def while_off():
+        await clock.tick()
+        sess.status_value = "idle"
+        await clock.tick()
+        await asyncio.gather(*clock._jobs)
+    run(while_off())
+    assert len(jev_fake["calls"]) == 1 and llm_fake["calls"] == []
+    assert ledger.cursor("s1")["next_seq"] == cursor
+
+    store.set_daemon_field("ctxsum", True)
+    assert _pass(s)["exchanges"] == 1                  # "two" only, never "one" again
+    assert len(jev_fake["calls"]) == 2
+    assert _pass(s)["exchanges"] == 0
+    assert len(jev_fake["calls"]) == 2
+
+
 def test_a_tick_runs_a_pass_at_the_turn_end_and_sweeps_ended_sessions(
         home, transcript, ledger, jev_fake, llm_fake):
     store.set_daemon_field("ctxsum", True)
@@ -1545,7 +1576,14 @@ def test_the_put_validates_in_korean_and_tracks_the_switch(home, transcript, mon
             s = (await resp.json())["settings"]
             assert (s["enabled"], s["llm_preset"], s["backfill"]) == (True, "sum", "tail")
             body = await (await client.get("/api/ctxsum")).json()
-            assert body["settings"]["enabled_at"] is not None
+            first_on = body["settings"]["enabled_at"]
+            assert first_on is not None
+            # a second "on" while it is on (a double click, a second window)
+            # starts nothing over: the time the first read counts from stays
+            resp = await client.put("/api/ctxsum", json={"enabled": True})
+            assert resp.status == 200
+            body = await (await client.get("/api/ctxsum")).json()
+            assert body["settings"]["enabled_at"] == first_on
             # one refused field writes nothing, and says why in Korean
             before = store.daemon_config()
             for bad in ({"llm_preset": "nope"}, {"backfill": "all"}, {"enabled": "yes"},

@@ -1571,9 +1571,7 @@ function draw() {
   const un = Object.entries(m.unresolved);
   $("#ap-unresolved").textContent = un.length ? `미확인 참조(그리지 않음): ${un.map(([k, n]) => `${k} ${n}`).join(" · ")}` : "";
   drawWaits(m.openWaits, m.since, m.until, m.answered);
-  const notice = $("#ap-notice");
-  notice.hidden = !(st.notes && st.notes.length);
-  notice.textContent = (st.notes || []).join(" · ");
+  drawNotice();
   animate(before);
 }
 
@@ -1615,6 +1613,67 @@ function drawWaits(waits, since, until, done = []) {
     + (older.length ? `<li class="older"><details><summary>이전부터 열린 기다림 ${older.length}건</summary><ol>${older.map(waitLi).join("")}</ol></details></li>` : "");
 }
 
+/* The summary switch (claunch-64kom): the context summary's own setting
+   (daemon.ctxsum, GET/PUT /api/ctxsum), the one the old page's settings
+   line writes. It is read once the first read of the picture is done and on 새로 고침,
+   not on every ledger frame: that answer also carries the budget and the targets. The daemon
+   sets enabled_at only when the setting turns from off to on, so a second
+   "on" while it is on (a double click, two windows) starts nothing again. */
+async function send(method, path, body) {
+  const go = () => fetch(API + path, {
+    method, credentials: "same-origin",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  let r = await go();
+  if (r.status === 401 && await relogin()) r = await go();
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+  return d;
+}
+// The notice line holds the picture's notes, the failed read's reason and the
+// switch's save error. Each lives in st, so a redraw or the other writer does
+// not wipe the rest: a read error stays until a read succeeds, a save error
+// until the next save or read of the setting.
+function drawNotice() {
+  const lines = (st.notes || []).concat(st.readError ? [st.readError] : [], st.sumError ? [st.sumError] : []);
+  const notice = $("#ap-notice");
+  notice.hidden = !lines.length;
+  notice.textContent = lines.join(" · ");
+}
+function drawSummary() {
+  const box = $("#ap-sum-on"), label = $("#ap-sum-state");
+  if (!box) return;
+  const known = typeof st.sum === "boolean";
+  box.disabled = !known || st.sumSaving;
+  box.checked = known && st.sum;
+  if (label) label.textContent = !known ? "" : st.sum ? "켜짐" : "꺼짐 · 새 요약을 만들지 않습니다";
+}
+async function loadSummary() {
+  try {
+    const d = await get("ctxsum");
+    st.sum = !!(d && d.settings && d.settings.enabled);
+    st.sumError = "";
+  } catch { st.sum = null; }   // an older daemon or no answer: the switch stays disabled
+  drawSummary();
+  drawNotice();
+}
+async function saveSummary(on) {
+  if (st.sumSaving) return;
+  st.sumSaving = true;
+  drawSummary();
+  try {
+    const d = await send("PUT", "ctxsum", { enabled: on });
+    st.sum = !!(d && d.settings && d.settings.enabled);
+    st.sumError = "";
+  } catch (e) {
+    st.sumError = `요약 생성 설정을 저장하지 못했습니다: ${e.message}`;
+  } finally {
+    st.sumSaving = false;
+    drawSummary();
+    drawNotice();
+  }
+}
+
 /* One read at a time: a change that comes while a read runs is kept and
    read after it, the parts of several changes as one. */
 let reading = null, queued = undefined;
@@ -1627,10 +1686,11 @@ function refresh(parts) {
   reading = (async () => {
     try {
       await load(parts);
+      st.readError = "";
       draw();
     } catch (e) {
-      $("#ap-notice").hidden = false;
-      $("#ap-notice").textContent = `읽지 못했습니다: ${e.message}`;
+      st.readError = `읽지 못했습니다: ${e.message}`;
+      drawNotice();
     }
     st.refreshes = (st.refreshes || 0) + 1;
     env.root.dataset.booted = "1";
@@ -1738,6 +1798,7 @@ const SKELETON = (treeHref) => `<header id="ap-top">
   <div class="day"><span id="ap-day"></span> <span id="ap-counts" class="muted"></span></div>
   <div id="ap-ranges" class="ranges" role="group" aria-label="포커스 범위"></div>
   <div class="tools">
+    <label id="ap-sum" class="ap-sum" title="켜면 턴이 끝날 때마다 세션 대화를 요약합니다. 끄면 이 기능의 LLM 호출이 없습니다. 바꾸면 바로 저장합니다"><input type="checkbox" id="ap-sum-on" disabled> 요약 생성 <span id="ap-sum-state" class="muted"></span></label>
     <a id="ap-tree-link" href="${esc(treeHref)}" target="${treeHref === "tree.html" ? "_self" : "_top"}" title="이전 맥락 트리 화면(claunch-5cijd.14에서 제거 예정)">맥락 트리</a>
     <button type="button" id="ap-reload" title="다시 읽습니다">새로 고침</button>
   </div>
@@ -1801,7 +1862,9 @@ function mount(root, opts = {}) {
     destroy() { ac.abort(); tipHide(); clearTimeout(resizing); if (current === ctl) current = null; },
   };
   current = ctl;
-  reload();
+  // the switch is read once the picture's first read is done, so its request
+  // does not take a connection from the reads the picture waits on
+  reload().then(loadSummary, loadSummary);
   return ctl;
 }
 
@@ -1903,7 +1966,8 @@ function wire(signal) {
     save();
     if (st.data) draw();
   });
-  on($("#ap-reload"), "click", () => { reload(); });
+  on($("#ap-reload"), "click", () => { reload(); loadSummary(); });
+  on($("#ap-sum-on"), "change", (e) => { saveSummary(e.target.checked); });
   on($("#ap-ranges"), "click", (e) => {
     const b = e.target.closest && e.target.closest("[data-range]");
     if (!b) return;

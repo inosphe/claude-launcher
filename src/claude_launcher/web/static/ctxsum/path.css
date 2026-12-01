@@ -56,6 +56,8 @@
   #ap-top .day { flex: 1; }
   #ap-top .tools { display: flex; gap: 10px; align-items: center; }
   #ap-top a { color: var(--muted); font-size: 12px; }
+  #ap-top .ap-sum { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; }
+  #ap-top .ap-sum input:disabled { cursor: default; }
   button { font: inherit; padding: 3px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); cursor: pointer; }
   #ap-legend { padding: 8px 16px; background: var(--surface); border-bottom: 1px solid var(--line-2); position: sticky; top: 0; z-index: 5; }
   /* folded to one line by default (claunch-5cijd.31) */
