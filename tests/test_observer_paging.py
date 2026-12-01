@@ -140,11 +140,18 @@ def test_a_cursor_outside_its_filter_is_refused(home_paths):
     _serve(app, body)
 
 
-def test_the_cursor_anchor_keeps_the_rows_behind_it(home_paths):
-    """A session that dies before the cursor must not pull the next page up.
+@pytest.mark.parametrize("dying", [
+    ("a",),          # a row before the anchor leaves the filter
+    ("b",),          # the anchor itself leaves the filter
+    ("a", "b"),      # both: the anchor's stored position is the only thing left
+])
+def test_the_cursor_anchor_keeps_the_rows_behind_it(home_paths, dying):
+    """A session that dies before or at the cursor must not pull the next page up.
 
-    The cursor names the row it ended on, so the page after it is decided by
-    that name rather than by a position that the death would have shifted.
+    The cursor names the row it ended on and carries that row's position in
+    the manager's order *before* the lifecycle filter. Counting the position
+    after the filter is what broke here (s7458 review): when the anchor itself
+    died, every later row moved up by one and ``index + 1`` skipped ``c``.
     """
     sessions = [_session("a"), _session("b"), _session("c"), _session("d")]
     _, app, _ = _served(home_paths, sessions)
@@ -152,12 +159,36 @@ def test_the_cursor_anchor_keeps_the_rows_behind_it(home_paths):
     async def body(get):
         status, first = await get("/api/observer?limit=2")
         assert [r["name"] for r in first["sessions"]] == ["a", "b"]
-        # ``a`` is killed now: it leaves the default set between the pages.
-        sessions[0].exited = True
-        sessions[0].archived_at = None
+        # Each named session is killed now: it leaves the default set between
+        # the pages, which is what used to shift the rows behind the cursor.
+        for row in sessions:
+            if row.sdef.name in dying:
+                row.exited = True
+                row.archived_at = None
         status, second = await get(f"/api/observer?limit=2&cursor={first['next_cursor']}")
         assert [r["name"] for r in second["sessions"]] == ["c", "d"]
         assert [r["name"] for r in second["sessions"]].count("b") == 0
+    _serve(app, body)
+
+
+def test_a_traversal_that_kills_every_earlier_row_still_reaches_the_tail(home_paths):
+    """The pathological run of the same defect: the whole prefix dies.
+
+    Every row before the anchor gone means the filtered position of the anchor
+    is ``-1``; the stored unfiltered position still decides where the next page
+    starts, so the tail is reached exactly once.
+    """
+    sessions = [_session(f"s{i}") for i in range(6)]
+    _, app, _ = _served(home_paths, sessions)
+
+    async def body(get):
+        status, first = await get("/api/observer?limit=3")
+        assert [r["name"] for r in first["sessions"]] == ["s0", "s1", "s2"]
+        for row in sessions[:3]:
+            row.exited = True
+        status, second = await get(f"/api/observer?limit=3&cursor={first['next_cursor']}")
+        assert [r["name"] for r in second["sessions"]] == ["s3", "s4", "s5"]
+        assert second["next_cursor"] is None
     _serve(app, body)
 
 

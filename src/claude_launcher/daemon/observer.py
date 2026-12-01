@@ -897,13 +897,17 @@ def limit_of(request):
 
 
 def encode_cursor(after, index, include, ended):
-    """The page cursor: the last row's name, its index, and what it pinned.
+    """The page cursor: the last row's name, its position, and what it pinned.
 
     ``after`` is the anchor -- a session that dies before it does not shift
     the rows behind the cursor -- and ``index`` is the fallback for when the
-    anchor itself is removed. The lifecycle filter and ``ended`` are pinned
-    with it: a traversal that changed them midway would answer two different
-    sets, and the same session could come twice or not at all.
+    anchor itself is removed from the answer. Both are counted in the
+    manager's own order, ``index`` *before* the lifecycle filter is applied:
+    a filtered position would move every later row up by one as soon as the
+    anchor left the filter, and the page after it would skip a row. The
+    lifecycle filter and ``ended`` are pinned with the cursor: a traversal
+    that changed them midway would answer two different sets, and the same
+    session could come twice or not at all.
     """
     raw = json.dumps([after, index, sorted(include), bool(ended)],
                      separators=(",", ":")).encode("utf-8")
@@ -967,27 +971,40 @@ def install(app):
         # send all of them whatever the caller asked for. Cutting afterwards
         # would shrink the answer and not the work, which is why this loop
         # reads no file at all.
+        # Each row keeps its position in the manager's own order, counted
+        # *before* the lifecycle filter (claunch-dszc0, s7458 review): a cursor
+        # that stored the position in the filtered list skipped a row whenever
+        # the anchor itself left the filter -- a session dying between two
+        # pages moves every later row up by one, so ``filtered index + 1``
+        # lands one past the row that should start the next page. Positions
+        # taken before the filter do not move when a row leaves it.
         wanted = set(_tokens(request, "names")) or None
-        sessions = []
-        for session in observer.manager.list():
+        kept = []                       # (position in manager.list() order, session)
+        for position, session in enumerate(observer.manager.list()):
             name = session.sdef.name
             if wanted is not None and name not in wanted:
                 continue
             category = session_category(session)
             if category in LIFECYCLE_HIDDEN and category not in include:
                 continue
-            sessions.append(session)
-        total = len(sessions)
-        start = 0
+            kept.append((position, session))
+        total = len(kept)
+        after_position = -1
         if cursor is not None:
             after, index = cursor
-            found = next((i for i, s in enumerate(sessions) if s.sdef.name == after), None)
-            start = index + 1 if found is None else found + 1
-        page = sessions[start:] if limit is None else sessions[start:start + limit]
+            # The anchor names its row while that row is still in the filter;
+            # once it is gone the position it carried is the answer, because
+            # the unfiltered positions it was taken from did not move.
+            found = next((pos for pos, s in kept if s.sdef.name == after), None)
+            after_position = index if found is None else found
+        start = next((i for i, (pos, _) in enumerate(kept) if pos > after_position),
+                     len(kept))
+        window = kept[start:] if limit is None else kept[start:start + limit]
+        page = [session for _, session in window]
         names = {s.sdef.name for s in page}
         next_cursor = None
         if limit is not None and page and start + len(page) < total:
-            next_cursor = encode_cursor(page[-1].sdef.name, start + len(page) - 1,
+            next_cursor = encode_cursor(page[-1].sdef.name, window[-1][0],
                                         include, ended)
         # Everything that reads a file or the index is done on a worker thread
         # (claunch-0ephi.3): each unloaded session's file, the import of the
