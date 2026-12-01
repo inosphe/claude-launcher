@@ -25,6 +25,7 @@ from claude_launcher.cflow2.frontend import compile_text
 WF_DIR = Path(claude_launcher.__file__).parent / "workflows"
 V1 = WF_DIR / "improv-worker.yaml"
 V2 = WF_DIR / "v2" / "improv-worker-v2.yaml"
+WORK = WF_DIR / "v2" / "improv-work-v2.yaml"
 # reviewer-ensure's steps are one fragment of review-request-common, shared with
 # the pre-review procedure review-request (claunch-72cmk): the node's own prompt
 # is the fragment reference.
@@ -227,7 +228,36 @@ def _labels(chart) -> set:
     return {n.label for n in chart.nodes.values() if n.label}
 
 
-def _coding_item(tmp_path, monkeypatch, approval):
+#: The target tip a fixture's entry calculation reports (claunch-dkoie).
+TARGET_TIP = "c" * 40
+
+
+def _fixed_measure(doc, measure):
+    """Pin the entry calculation (``tests-measure``) to one answer.
+
+    The real procedure asks git for the branch's upstream and its distance
+    from HEAD; a fixture's directory is not a repository, so every fixture
+    round would fold to the conservative ``preview``. Runtime tests that need
+    the other route replace the procedure here. The calculation itself is
+    pinned by its own IR test below.
+    """
+    doc["procedures"]["tests-measure"] = {
+        "params": {"mode": {"type": "str", "default": ""},
+                   "base": {"type": "str", "default": "master"}},
+        "returns": {"ok": {"measure": "str", "target_ref": "str?",
+                           "target_tip": "str?", "ahead": "int?", "code": "int?",
+                           "why": "str"}},
+        "body": [{"return": "ok",
+                  "value": {"measure": measure,
+                            "target_ref": "refs/remotes/origin/master",
+                            "target_tip": TARGET_TIP,
+                            "ahead": 2 if measure == "preview" else 0,
+                            "code": 0, "why": "fixture"}}],
+    }
+    return doc
+
+
+def _coding_item(tmp_path, monkeypatch, approval, measure="preview"):
     """Run the real item route, replacing only the implementation tasks."""
     import json
 
@@ -237,6 +267,7 @@ def _coding_item(tmp_path, monkeypatch, approval):
     doc = _tracked_yaml(V2)
     doc["body"] = [{"call": "item"}, {"call": "item"}]
     doc.pop("spec", None)
+    _fixed_measure(doc, measure)
     for name in ("work", "test-skipped", "commit"):
         doc["nodes"][name] = {"prompt": name}
     chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
@@ -837,7 +868,8 @@ def test_merge_approval_gate_stands_between_peer_review_and_publish():
 # -- session routing (claunch-yl0to) ----------------------------------------
 
 
-def _routing_item(tmp_path, monkeypatch, values, data=None, items=1, stub_targeted=True):
+def _routing_item(tmp_path, monkeypatch, values, data=None, items=1, stub_targeted=True,
+                  measure="preview"):
     """The real item route with the implementation tasks stubbed, as above,
     plus delegate-work: the routing decisions are what is under test.
     ``stub_targeted=False`` keeps targeted-test's real returns -- a test that
@@ -850,6 +882,7 @@ def _routing_item(tmp_path, monkeypatch, values, data=None, items=1, stub_target
     doc = _tracked_yaml(V2)
     doc["body"] = [{"call": "item"}] * items
     doc.pop("spec", None)
+    _fixed_measure(doc, measure)
     for name in ("work", "test-skipped", "commit", "review"):
         doc["nodes"][name] = {"prompt": name}
     if stub_targeted:
@@ -863,9 +896,17 @@ def _routing_item(tmp_path, monkeypatch, values, data=None, items=1, stub_target
     return runtime.start(chart, caps={}, **kw), kw
 
 
+def _active_labels(st):
+    """The active tasks' labels as the definition wrote them (a task inside a
+    called procedure carries its call path as a prefix)."""
+    return [t["label"].rsplit("/", 1)[-1] for t in st["tasks"]]
+
+
 def _one(st, label):
     [task] = st["tasks"]
-    assert task["label"] == label, (task["label"], label)
+    # a node inside a called procedure carries its call path ("tests-route/
+    # tests-launch"); the last segment is the label the definition wrote
+    assert task["label"].rsplit("/", 1)[-1] == label, (task["label"], label)
     return task["instance"]
 
 
@@ -5408,8 +5449,10 @@ def test_a_skip_goes_from_the_choice_to_commit_without_a_test_task(tmp_path, mon
 
 
 def test_no_skip_gate_races_the_tests_loop():
-    """Static shape: the tests loop races the continue gate alone, and no
-    handler waits for a skip the run can no longer raise."""
+    """Static shape (claunch-dkoie): the preview measurement procedure races
+    the continue gate, and no handler waits for a skip the run can no longer
+    raise. The gate lives inside ``tests-preview`` only -- the changed_tests
+    path (``tests-direct``) has the header bar's Defer instead."""
     chart = _chart()
     labels = {n.label for n in chart.nodes.values()}
     assert "test-skip-gate" not in labels
@@ -5418,18 +5461,23 @@ def test_no_skip_gate_races_the_tests_loop():
     [gate] = [n for n in chart.nodes.values() if n.label == "test-continue-gate"]
     race = chart.node(gate.parent)
     assert race.type == "par" and race.get("settle") == "race"
-    assert set(race.get("branches")) == {"tests", "continue-gate"}
+    assert set(race.get("branches")) == {"run", "continue-gate"}
+    # the race is a branch of the outer tests-gate try: the caught outcome
+    # leaves the procedure call and lands in the loop's try.
     guard = chart.node(race.parent)
     while guard.type != "try":
         guard = chart.node(guard.parent)
     assert "user-skipped" not in guard.get("catch")
-    assert {"user-continued", "replan"} <= set(guard.get("catch"))
+    assert {"user-continued", "deferred", "cannot-tell", "replan"} <= set(guard.get("catch"))
+    # exactly one gate, and it is the one under the preview branch: the
+    # direct procedure has no continue gate at all.
+    assert "tests-route.if0" in gate.id, gate.id
 
 
-def _to_review(tmp_path, monkeypatch):
+def _to_review(tmp_path, monkeypatch, measure="preview"):
     from claude_launcher.cflow2 import runtime
 
-    st, kw = _coding_item(tmp_path, monkeypatch, None)
+    st, kw = _coding_item(tmp_path, monkeypatch, None, measure=measure)
     st = runtime.report(_one(st := _past_work_base(st, kw), "work"), "ok", {}, **kw)
     [choice] = st["choices"]
     st = runtime.select(choice["instance"], "run", reason="code change", **kw)
@@ -5438,9 +5486,9 @@ def _to_review(tmp_path, monkeypatch):
 
 
 _REVIEWED = {"modules": ["tests/test_mesh.py"], "surfaces": "관련 표면 없음", "tried": []}
-#: A review that measured the branch behind its target: targeted-test runs
-#: preview_land, and the continue gate stands (claunch-az237.8.3).
-_REVIEWED_PREVIEW = {**_REVIEWED, "preview": True}
+#: Review's report is the same on both paths now: the measurement kind is
+#: decided at entry (claunch-dkoie), not read off the review.
+_REVIEWED_PREVIEW = dict(_REVIEWED)
 
 #: What tests-launch reports back (claunch-fnu6g.8): the run it launched or
 #: attached to, at the fixed paths tests-wait probes.
@@ -5454,7 +5502,8 @@ def _launch(st, kw):
     from claude_launcher.cflow2 import runtime
 
     [task] = st["tasks"]
-    assert task["label"] == "tests-launch", [t["label"] for t in st["tasks"]]
+    assert task["label"].rsplit("/", 1)[-1] == "tests-launch", \
+        [t["label"] for t in st["tasks"]]
     return runtime.report(task["instance"], "ok", dict(_LAUNCHED), **kw)
 
 
@@ -5477,17 +5526,23 @@ def test_the_two_branch_race_settles_when_the_tests_finish(tmp_path, monkeypatch
     from claude_launcher.cflow2 import runtime
 
     st, kw = _to_review(tmp_path, monkeypatch)
-    assert [t["label"] for t in st["tasks"]] == ["review"]
+    assert _active_labels(st) == ["review"]
     [gate] = _continue_gates(st)
     assert st["status"] == "running", "the run is not held on the gate"
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
     st = _tests_wait_over(st, kw)
     st = runtime.report(_one(st, "targeted-test"), "ok",
                         {**_MEASURED, "failed": 1, "new_failed": 1}, **kw)
-    # the loop's next iteration launches again before review (claunch-fnu6g.8)
+    # the loop's next iteration launches again before review (claunch-fnu6g.8).
+    # The gate stands inside the procedure, so each iteration opens its own
+    # (claunch-dkoie): the previous one was cancelled when its run branch ended.
     st = _launch(st, kw)
-    assert [t["label"] for t in st["tasks"]] == ["review"]
-    assert [g["instance"] for g in _continue_gates(st)] == [gate["instance"]]
+    assert _active_labels(st) == ["review"]
+    [next_gate] = _continue_gates(st)
+    assert next_gate["instance"] != gate["instance"]
+    with pytest.raises(runtime.FlowError):
+        runtime.select(gate["instance"], "keep-continue", reason="too late",
+                       caller="user", **kw)
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
     st = _tests_wait_over(st, kw)
     st = runtime.report(_one(st, "targeted-test"), "ok", {**_MEASURED, "failed": 0}, **kw)
@@ -5512,12 +5567,12 @@ def test_the_join_waits_for_both_the_test_and_the_review(tmp_path, monkeypatch):
     from claude_launcher.cflow2 import runtime
 
     st, kw = _to_review(tmp_path, monkeypatch)
-    assert [t["label"] for t in st["tasks"]] == ["review"]
+    assert _active_labels(st) == ["review"]
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
     assert st["tasks"] == [], "the join settled on the review alone"
     assert any("tests-wait" in str(w.get("node") or "") for w in st.get("waits") or [])
     st = _tests_wait_over(st, kw)
-    assert [t["label"] for t in st["tasks"]] == ["targeted-test"]
+    assert _active_labels(st) == ["targeted-test"]
 
 
 def test_a_lost_run_ends_the_wait_as_cannot_tell_not_as_a_pass(tmp_path, monkeypatch):
@@ -5536,6 +5591,110 @@ def test_a_lost_run_ends_the_wait_as_cannot_tell_not_as_a_pass(tmp_path, monkeyp
     assert _continue_gates(st) == []
 
 
+def test_the_work_procedure_measures_before_implement():
+    """claunch-dkoie, completion criterion 5: the work procedure computes the
+    round's measurement kind before ``implement`` runs and turns it into the
+    launch flag the implementation reads. Without this step the implementation
+    launches changed_tests in every round, so a preview round runs its modules
+    twice -- once in the worker tree, once through preview_land -- and the
+    first run's receipt is never read while it holds the test window."""
+    doc = _safe_yaml(WORK)
+    body = doc["body"]
+    measure = body[0]
+    assert measure["id"] == "work-measure"
+    call = measure["try"][0]
+    assert call["call"] == "tests-measure"
+    assert call["bind"] == "work_measure"
+    # the same inputs the parent's tests-gate passes: a stacked child without
+    # an upstream would otherwise measure against master here and against the
+    # stack branch there, and the duplicate comes back (thread m-88ac7552)
+    assert call["with"] == {"mode": "$params.mode", "base": "$params.base"}
+    assert doc["params"]["mode"]["default"] == ""
+    assert doc["params"]["base"]["default"] == "master"
+    fallback = measure["catch"]["fail"]
+    assert fallback["call"] == "tests-measure-fallback"
+    assert fallback["bind"] == "work_measure", \
+        "a failed entry calculation must still leave the launch flag a value"
+    assert body[1] == {"call": "work-launch", "bind": "work_launch"}
+    # the flag is computed before the group that runs implement
+    assert "implement" in repr(body[2])
+
+    flag = doc["procedures"]["work-launch"]
+    cond = flag["body"][0]["cond"]
+    assert cond[0]["if"] == "$data.work_measure.measure == 'preview'"
+    assert cond[0]["then"]["value"]["launch"] is False
+    assert cond[1]["else"]["value"]["launch"] is True
+
+    impl = doc["nodes"]["implement"]["prompt"]
+    assert "${data.work_launch.launch}" in impl
+    assert "${data.work_launch.measure}" in impl
+    assert "띄우지 않는다" in impl
+
+
+def test_the_work_measure_call_resolves_the_included_procedure():
+    """The call is statically expanded through the include; a definition that
+    stops compiling (a missing procedure, a changed signature) must fail here
+    rather than in a round."""
+    chart = layers.load("improv-work-v2")
+    under = [n.id for n in chart.nodes.values()
+             if n.id.startswith("work-measure.try.0")]
+    assert any(nid.endswith("/upstream") for nid in under), under
+    assert any(nid.endswith("/measure") for nid in under), under
+
+
+def test_the_work_call_receives_the_entry_inputs():
+    """The work node passes branch-setup's mode/base into the procedure, so
+    work-measure and the parent's tests-gate measure against the same target
+    (claunch-dkoie, thread m-88ac7552)."""
+    prompt = _safe_yaml(V2)["nodes"]["work"]["prompt"]
+    assert "${result['branch-setup'].value.mode}" in prompt
+    assert "${result['branch-setup'].value.base}" in prompt
+
+
+@pytest.mark.parametrize("measure,expected", [("preview", "no"), ("targeted", "yes")])
+def test_the_launch_flag_folds_from_the_measured_kind(tmp_path, measure, expected):
+    """Both branches of the launch decision, run for real: the canonical
+    condition is taken from ``work-launch`` and evaluated in a small chart, so
+    a definition whose condition stops meaning "no launch on preview" or "launch
+    on targeted" (and let tests-direct attach -- claunch-fnu6g.8) fails here.
+    The test above pins which value each branch returns."""
+    from claude_launcher.cflow2 import runtime
+    from claude_launcher.cflow2.store import RunStore
+
+    cond = _safe_yaml(WORK)["procedures"]["work-launch"]["body"][0]["cond"][0]["if"]
+    # A value written by ``do: run`` is a {code, stdout, stderr, value} record;
+    # the real ``work_measure`` comes from a procedure's return, so the fixture
+    # seeds it the same way (a returned value, not a run record).
+    chart = compile_text(textwrap.dedent(f"""
+    cflow: 2
+    name: t
+    procedures:
+      seed-measure:
+        returns: {{ok: {{measure: str}}}}
+        body:
+          - {{return: ok, value: {{measure: "{measure}"}}}}
+      launch-no:
+        returns: {{ok: {{launch: bool}}}}
+        body:
+          - {{return: ok, value: {{launch: false}}}}
+      launch-yes:
+        returns: {{ok: {{launch: bool}}}}
+        body:
+          - {{return: ok, value: {{launch: true}}}}
+    body:
+      - {{call: seed-measure, bind: work_measure}}
+      - cond:
+          - if: "{cond}"
+            then: {{call: launch-no, bind: launch_flag}}
+          - else: {{call: launch-yes, bind: launch_flag}}
+    """))
+    runtime.start(chart, cwd=str(tmp_path), scope="t", caps={}, driver="drv",
+                  now=1.0, force=True)
+    state = RunStore(str(tmp_path), "t").load_state()
+    assert state["data"]["work_measure"]["measure"] == measure
+    assert state["data"]["launch_flag"]["launch"] is (expected == "yes")
+
+
 def test_the_launch_owner_is_named_in_one_place():
     """Static shape (claunch-fnu6g.8, parent condition 1): implement launches
     in the result-wait form and does not wait; tests-launch attaches to the
@@ -5547,22 +5706,32 @@ def test_the_launch_owner_is_named_in_one_place():
     assert "targeted-launch.exit" in impl and "targeted-launch.pid" in impl
     assert "기다리지 않는다" in impl
 
-    worker = {n.label: n for n in layers.load("improv-worker-v2").nodes.values()}
-    launch = worker["tests-launch"].get("prompt") or ""
-    assert "targeted-launch.exit" in launch and "targeted-launch.pid" in launch
-    assert "다시 띄우지 않는다" in launch
+    worker = layers.load("improv-worker-v2")
+    launches = [n for n in worker.nodes.values() if n.label == "tests-launch"]
+    assert launches, "tests-launch is gone"
+    for launch in launches:
+        prompt = launch.get("prompt") or ""
+        # the fixed paths are per measurement now (claunch-dkoie): the direct
+        # path keeps targeted-launch.*, the preview path uses preview-launch.*
+        assert "targeted-launch.exit" in prompt and "targeted-launch.pid" in prompt
+        assert "preview-launch.exit" in prompt
+        assert "다시 띄우지 않는다" in prompt
 
     chart = _chart()
-    [race] = [n for n in chart.nodes.values()
-              if n.type == "par" and set(n.get("branches") or {}) == {"tests", "continue-gate"}]
-    loop = chart.node(race.get("branches")["tests"])
-    [body_node] = [n for n in chart.nodes.values() if n.parent == loop.id]
-    steps = [chart.node(c) for c in body_node.props.get("children") or []]
-    labels = [n.label for n in steps]
-    assert labels[:2] == ["tests-launch", "tests-join"], labels
-    join = steps[1]
-    assert join.type == "par" and join.get("settle") == "all"
-    assert set(join.get("branches")) == {"tests-wait", "review"}
+    # both measurement procedures start with tests-launch and then join the
+    # wait with review (settle: all)
+    joins = [n for n in chart.nodes.values()
+             if n.type == "par" and n.get("settle") == "all"
+             and set(n.get("branches") or {}) == {"tests-wait", "review"}]
+    assert len(joins) == 2, joins
+    for join in joins:
+        # the join is a step of a seq whose first step launched the run
+        parent = chart.node(join.parent)
+        assert parent.type == "seq", (join.id, parent.type)
+        steps = [chart.node(c) for c in parent.props.get("children") or []]
+        labels = [n.label for n in steps]
+        assert labels[0] == "tests-launch", labels
+        assert labels[1] == "tests-join", labels
 
 
 def test_a_header_bar_skip_goes_to_the_pending_queue_as_skipped(tmp_path, monkeypatch):
@@ -5598,6 +5767,9 @@ def test_a_header_bar_skip_goes_to_the_pending_queue_as_skipped(tmp_path, monkey
     [rec] = view["collections"]["pending_tests"]["items"]
     assert (rec["branch"], rec["status"], rec["done"], rec["reason"]) == \
         ("s1-x", "running", done, "slow")
+    # a skip measured nothing: the row carries no measurement kind (the skip
+    # route calls pending-measure with skip=true; claunch-dkoie)
+    assert rec.get("measure") is None and rec.get("target_tip") is None, rec
 
 
 def test_the_skip_report_ends_the_loop_and_names_the_pending_route():
@@ -5615,22 +5787,30 @@ def test_the_skip_report_ends_the_loop_and_names_the_pending_route():
         assert returns[field].endswith("?"), (field, returns[field])
 
     chart = _chart()
-    [race] = [n for n in chart.nodes.values()
-              if n.type == "par" and set(n.get("branches") or {}) == {"tests", "continue-gate"}]
-    loop = chart.node(race.get("branches")["tests"])
-    # a loop's ``until`` is compiled into props["guard"] with mode "until"
+    loop = next(n for n in chart.nodes.values() if n.type == "loop" and n.label == "tests")
+    # a loop's ``until`` is compiled into props["guard"] with mode "until".
+    # It reads the value both procedures return through the call's bind
+    # (claunch-dkoie): one name, wherever the route went.
     assert loop.get("mode") == "until", loop.props
     until = (loop.get("guard") or "").replace(" ", "")
-    assert until.startswith("$result['targeted-test'].value.skipped==trueor"), until
-    # the branch that runs after the race inside the same try: a skip goes to
-    # test-continued (the pending queue), never straight to commit
+    assert until.startswith("$data.tests_run.skipped==trueor"), until
+    # the cond after the loop inside the same try: a skip goes to the pending
+    # queue (pending-measure then test-continued), never straight to commit
     [after] = [n for n in chart.nodes.values()
-               if n.parent == race.parent and n.type == "cond"]
+               if n.parent == loop.parent and n.type == "cond"
+               and any(b.get("guard") and "skipped" in b["guard"]
+                       for b in (n.get("branches") or []))]
     [taken] = [b for b in after.props["branches"] if b.get("guard")]
     assert "skipped" in taken["guard"], taken["guard"]
     seq = chart.node(taken["child"])
-    assert [c for c in (seq.props.get("children") or [])
-            if c.endswith("test-continued")], seq.props.get("children")
+    children = seq.props.get("children") or []
+    assert any(c.endswith("test-continued") for c in children), children
+    # the skip route pins measure empty through pending-measure: the call
+    # carries skip=true and the procedure's first branch returns null.
+    [measure] = [chart.node(c) for c in children
+                 if chart.node(c).type == "scope"
+                 and chart.node(c).get("proc") == "pending-measure"]
+    assert measure.get("with_") == {"skip": {"lit": True}}, measure.get("with_")
 
 
 def test_a_skipped_pending_item_is_settled_and_the_watch_leaves_it_alone():
@@ -5699,15 +5879,16 @@ def test_a_skip_report_does_not_break_the_delegate_rework_guard():
     chart = _chart()
     [node] = [n for n in chart.nodes.values()
               if n.type == "cond"
-              and any("value.failed > 0" in str(b.get("guard") or "")
+              and any("tests_run.failed > 0" in str(b.get("guard") or "")
                       for b in (n.get("branches") or []))]
     [guard] = [b["guard"] for b in node.get("branches") or []
-               if "value.failed > 0" in str(b.get("guard") or "")]
+               if "tests_run.failed > 0" in str(b.get("guard") or "")]
 
     def env(**value):
+        # the call's bind put the procedure's return under data.tests_run
         return {"data": {"inputs": {"session_routing": True},
-                         "route": {"mode": "delegate"}},
-                "result": {"targeted-test": {"value": value}}}
+                         "route": {"mode": "delegate"},
+                         "tests_run": value}}
 
     # the skip report: blank numbers, never zero -- this raised ExprError
     assert expr.evaluate(guard, env(skipped=True, failed=None, new_failed=None)) is False
@@ -5756,7 +5937,8 @@ def test_targeted_test_says_how_a_header_bar_verdict_is_read():
 
 
 def _continue_gates(st):
-    return [c for c in st["choices"] if c["label"] == "test-continue-gate"]
+    return [c for c in st["choices"]
+            if c["label"].rsplit("/", 1)[-1] == "test-continue-gate"]
 
 
 def test_the_continue_gate_is_a_persons_option_beside_the_tests():
@@ -5812,6 +5994,9 @@ def test_keep_continue_queues_the_run_and_goes_on_to_commit(tmp_path, monkeypatc
     [rec] = view["collections"]["pending_tests"]["items"]
     assert (rec["branch"], rec["status"], rec["done"], rec["pid"]) == \
         ("s1-x", "running", "/s/targeted-s1-x.exit", 4242)
+    # the queue row carries the measurement kind and the target it merged
+    # onto, from the entry calculation (completion criterion 2)
+    assert (rec["measure"], rec["target_tip"]) == ("preview", TARGET_TIP)
 
 
 # -- claunch-az237.8.3: the header bar's Defer on the changed_tests path
@@ -5821,19 +6006,18 @@ def test_a_header_bar_defer_goes_to_test_continued(tmp_path, monkeypatch):
     """The path a person's defer takes: the root exits 75, targeted-test
     reports ``deferred`` with the runner's done file and pid, the try sends
     it to test-continued, and the run goes on to commit with the runner on
-    pending_tests -- no continue gate pressed."""
+    pending_tests -- no continue gate pressed (there is none on this path)."""
     from claude_launcher.cflow2 import runtime
 
-    st, kw = _to_review(tmp_path, monkeypatch)
-    st = runtime.report(_one(st, "review"), "ok", {**_REVIEWED, "preview": False}, **kw)
+    st, kw = _to_review(tmp_path, monkeypatch, measure="targeted")
+    assert _continue_gates(st) == [], "the changed_tests path carries no gate"
+    st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
     st = _tests_wait_over(st, kw)
-    [gate] = _continue_gates(st)
     done = "/s/window-defer/0123456789ab.done"
     st = runtime.report(_one(st, "targeted-test"), "deferred",
                         {"done": done, "pid": 5151, "reason": "(none)",
                          "by": "user (web)"}, **kw)
     assert [t["label"] for t in st["tasks"]] == ["test-continued"]
-    assert _continue_gates(st) == [], "the race settled on the tests branch"
     assert st["result"]["targeted-test"]["outcome"] == "deferred"
     st = runtime.report(_one(st, "test-continued"), "ok",
                         {"branch": "s1-x", "base": "master", "done": done, "pid": 5151,
@@ -5843,53 +6027,53 @@ def test_a_header_bar_defer_goes_to_test_continued(tmp_path, monkeypatch):
     [rec] = view["collections"]["pending_tests"]["items"]
     assert (rec["branch"], rec["status"], rec["done"], rec["pid"], rec["reason"]) == \
         ("s1-x", "running", done, 5151, "(none)")
-    journal = runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
-    left = [e for e in journal if e.get("event") == "left"
-            and e.get("instance") == gate["instance"]]
-    assert left and left[-1]["outcome"] == "cancelled"
+    # completion criterion 3: the deferred changed_tests row says targeted
+    assert (rec["measure"], rec["target_tip"]) == ("targeted", TARGET_TIP)
 
 
-@pytest.mark.parametrize("review", [_REVIEWED, {**_REVIEWED, "preview": False}],
-                         ids=["no-preview-field", "preview-false"])
-def test_the_continue_gate_is_closed_on_the_changed_tests_path(tmp_path, monkeypatch, review):
+def test_the_changed_tests_path_has_no_continue_gate(tmp_path, monkeypatch):
     """keep-continue stands only for a preview_land run: a changed_tests run
-    is deferred from the header bar instead (claunch-az237.8.3, d3)."""
+    is deferred from the header bar instead (claunch-az237.8.3, d3). The
+    route is decided at entry now (claunch-dkoie), so the gate never stands
+    on this path -- before or after review reports."""
     from claude_launcher.cflow2 import runtime
 
-    st, kw = _to_review(tmp_path, monkeypatch)
-    st = runtime.report(_one(st, "review"), "ok", review, **kw)
+    st, kw = _to_review(tmp_path, monkeypatch, measure="targeted")
+    assert _continue_gates(st) == []
+    st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
     st = _tests_wait_over(st, kw)
-    [gate] = _continue_gates(st)
-    with pytest.raises(runtime.FlowError):
-        runtime.select(gate["instance"], "keep-continue", reason="later",
-                       caller="user", **kw)
-    assert [t["label"] for t in st["tasks"]] == ["targeted-test"]
+    assert _active_labels(st) == ["targeted-test"]
+    assert _continue_gates(st) == []
 
 
-def test_the_continue_gate_opens_on_the_preview_path(tmp_path, monkeypatch):
+def test_the_continue_gate_stands_on_the_preview_path_from_entry(tmp_path, monkeypatch):
+    """The entry calculation decides the path, so the gate does not wait for
+    review's report: on the preview path the person can close the round as
+    soon as the measurement is under way (claunch-dkoie)."""
     from claude_launcher.cflow2 import runtime
 
-    st, kw = _to_review(tmp_path, monkeypatch)
+    st, kw = _to_review(tmp_path, monkeypatch, measure="preview")
     [gate] = _continue_gates(st)
-    # Before review reports, nobody knows the path: the gate stays shut.
-    with pytest.raises(runtime.FlowError):
-        runtime.select(gate["instance"], "keep-continue", reason="early",
-                       caller="user", **kw)
-    st = runtime.report(_one(st, "review"), "ok", _REVIEWED_PREVIEW, **kw)
+    assert "keep-continue" in [o["name"] for o in gate["options"]]
     st = runtime.select(gate["instance"], "keep-continue", reason="behind master; later",
                         caller="user", **kw)
     assert [t["label"] for t in st["tasks"]] == ["test-continued"]
 
 
 def test_targeted_test_declares_the_deferred_outcome():
-    """The schema a header-bar defer reports against, and the review field
-    the keep-continue guard reads (claunch-az237.8.3). The prose that tells
-    the agent when to pass ``--defer-aware`` is not pinned (claunch-3rngj);
-    the routing it leads to is measured by the runtime tests above."""
+    """The schema a header-bar defer reports against, and the entry value the
+    keep-continue guard reads (claunch-az237.8.3, claunch-dkoie). The prose
+    that tells the agent when to pass ``--defer-aware`` is not pinned
+    (claunch-3rngj); the routing it leads to is measured by the runtime tests
+    above."""
     doc = _tracked_yaml(V2)
     node = doc["nodes"]["targeted-test"]
     assert set(node["returns"]["deferred"]) == {"done", "pid", "reason", "by"}
-    assert "preview" in doc["nodes"]["review"]["returns"]["ok"]
+    chart = _chart()
+    [gate] = [n for n in chart.nodes.values() if n.label == "test-continue-gate"]
+    [opt] = gate.get("options")
+    assert opt["name"] == "keep-continue"
+    assert "$data.tests_measure.measure == 'preview'" in opt["guard"]
 
 
 def _pending_run(tmp_path, monkeypatch):
@@ -6070,23 +6254,23 @@ def test_the_cap_waits_before_a_new_round_when_pending_max_runs_are_out():
 # -- claunch-wuaup: the tests loop ends on new failures, not on preexisting ones
 
 
-def _to_targeted_test(tmp_path, monkeypatch):
+def _to_targeted_test(tmp_path, monkeypatch, measure="targeted"):
     from claude_launcher.cflow2 import runtime
 
-    st, kw = _coding_item(tmp_path, monkeypatch, None)
+    st, kw = _coding_item(tmp_path, monkeypatch, None, measure=measure)
     [work] = st["tasks"]
     st = runtime.report(work["instance"], "ok", {}, **kw)
     [choice] = st["choices"]
     st = runtime.select(choice["instance"], "run", reason="code change", **kw)
     st = _launch(st, kw)
     [review] = st["tasks"]
-    assert review["label"] == "review"
+    assert review["label"].rsplit("/", 1)[-1] == "review"
     st = runtime.report(review["instance"], "ok",
                         {"modules": ["tests/test_mesh.py"], "surfaces": "관련 표면 없음",
                          "tried": []}, **kw)
     st = _tests_wait_over(st, kw)
     [measure] = st["tasks"]
-    assert measure["label"] == "targeted-test"
+    assert measure["label"].rsplit("/", 1)[-1] == "targeted-test"
     return measure, kw
 
 
@@ -6111,7 +6295,7 @@ def test_the_tests_loop_judges_new_failures_only(tmp_path, monkeypatch, value, n
 
     measure, kw = _to_targeted_test(tmp_path, monkeypatch)
     st = runtime.report(measure["instance"], "ok", {**_MEASURED, **value}, **kw)
-    assert [t["label"] for t in st["tasks"]] == [next_label]
+    assert _active_labels(st) == [next_label]
 
 
 def test_the_targeted_test_prompt_says_how_preexisting_failures_are_reported():
@@ -6120,6 +6304,143 @@ def test_the_targeted_test_prompt_says_how_preexisting_failures_are_reported():
     doc = _tracked_yaml(V2)
     returns = doc["nodes"]["targeted-test"]["returns"]["ok"]
     assert returns["new_failed"] == "int?" and returns["preexisting"] == "list?"
+
+
+# -- claunch-dkoie: the measurement kind is a value, not a prompt -------------
+
+
+def test_the_entry_calculation_feeds_one_route_cond():
+    """Static shape (completion criteria 1·3): the round computes the kind
+    once, and one cond reads that value to call the two procedures. Both
+    calls bind the same name, so the loop and the conds after it read one
+    result shape whichever procedure ran."""
+    chart = _chart()
+    [measure_try] = [n for n in chart.nodes.values()
+                     if n.type == "try" and n.label == "tests-measure-run"]
+    [call] = [n for n in chart.nodes.values()
+              if n.type == "scope" and str(n.parent).startswith(measure_try.id)
+              and n.get("proc") == "tests-measure"]
+    assert call.bind == "tests_measure"
+    assert "branch-setup" in str(call.get("with_"))
+
+    [route] = [n for n in chart.nodes.values()
+               if n.type == "cond" and n.label == "tests-route"]
+    [preview, direct] = route.get("branches")
+    assert "$data.tests_measure.measure == 'preview'" in preview["guard"]
+    assert direct["guard"] is None
+    preview_call, direct_call = chart.node(preview["child"]), chart.node(direct["child"])
+    assert (preview_call.get("proc"), direct_call.get("proc")) == \
+        ("tests-preview", "tests-direct")
+    assert preview_call.bind == direct_call.bind == "tests_run"
+
+
+def test_both_procedures_return_the_same_shape():
+    """The loop's ``bind: tests_run`` and every cond after it read one name:
+    a field the preview procedure returns and the direct one does not is a
+    branch that reads null only on one route."""
+    doc = _tracked_yaml(V2)
+    preview = doc["procedures"]["tests-preview"]["returns"]["ok"]
+    direct = doc["procedures"]["tests-direct"]["returns"]["ok"]
+    assert preview == direct
+    for field in ("modules", "failed", "new_failed", "receipt", "skipped",
+                  "done", "pid"):
+        assert field in preview, field
+
+
+def test_the_entry_calculation_uses_argv_only_and_folds_to_preview():
+    """Static shape of ``tests-measure``: no shell (separate argv entries,
+    target as its own element), ``parse: json`` for the count (an int), and
+    the conservative fold -- mode=main is targeted, an unreadable count or a
+    branch behind its target is preview, everything else targeted. A failed
+    calculation falls back to preview."""
+    chart = _chart()
+    try_ = next(n for n in chart.nodes.values()
+                if n.type == "try" and n.label == "tests-measure-run")
+    # the count task is expanded once per target branch (upstream/base); they
+    # carry the same argv, so the first is enough
+    count = next(n for n in chart.nodes.values()
+                 if n.type == "task" and n.label == "measure"
+                 and "tests_probe.count_run" in str(
+                     [s.get("into") for s in (n.props.get("do") or [])]))
+    runs = {step["into"]: step for step in count.props["do"]}
+    count_run = runs["tests_probe.count_run"]
+    assert count_run["parse"] == "json", count_run
+    assert count_run["allow_exit"] == [0, 128]
+    assert count_run["cmd"][:4] == ["'git'", "'rev-list'", "'--count'", "$params.target"]
+    assert count_run["cmd"][4:] == ["'--not'", "'HEAD'"]
+    assert "$params.target" in count_run["cmd"], "target must be one argv element"
+
+    [verdict] = [n for n in chart.nodes.values()
+                 if n.type == "cond"
+                 and any(b.get("guard") == "$params.mode == 'main'"
+                         for b in (n.get("branches") or []))]
+    guards = [b.get("guard") for b in verdict.get("branches")]
+    assert guards[0] == "$params.mode == 'main'"
+    assert guards[1] == "$data.tests_probe.count.code != 0"
+    assert guards[2] == "$data.tests_probe.count.ahead > 0"
+    assert guards[3] is None
+    # the first branch reroutes to targeted; the count failure and the
+    # behind-target branch reroute to preview
+    targets = [chart.node(b["child"]).label for b in verdict.get("branches")]
+    assert targets[0] == "mark-targeted"
+    assert targets[1] == targets[2] == "mark-preview"
+    assert targets[3] == "mark-targeted"
+    # the fallback is preview, not direct
+    [fallback] = [n for n in chart.nodes.values()
+                  if n.type == "control" and n.get("op") == "return"
+                  and str(n.id).startswith(try_.id + ".catch")
+                  and (n.get("value") or {}).get("measure", {}).get("lit") == "preview"]
+    assert fallback, "the failed calculation must fold to preview"
+
+
+def test_the_two_procedures_probe_different_fixed_paths():
+    """Completion criterion 6: each procedure waits on its own done/pid pair,
+    so a preview round cannot read a targeted run's file (or the reverse)."""
+    chart = _chart()
+    waits = {str(n.get("probe") or ""): n.id
+             for n in chart.nodes.values() if n.type == "wait"}
+    preview = [p for p in waits if "preview-launch.exit" in p]
+    targeted = [p for p in waits if "targeted-launch.exit" in p]
+    assert len(preview) == 1 and len(targeted) == 1, waits
+    assert "preview-launch.pid" in preview[0] and "targeted-launch.pid" not in preview[0]
+    assert "targeted-launch.pid" in targeted[0] and "preview-launch.pid" not in targeted[0]
+
+
+def test_pending_measure_copies_the_entry_value_or_blanks_the_skip():
+    """Completion criteria 2·4: the queue row's measure comes from the entry
+    calculation -- not from the agent's report -- and a skip leaves it empty
+    (a skip measured nothing)."""
+    chart = _chart()
+    scope_nodes = [n for n in chart.nodes.values()
+                   if n.type == "scope" and n.get("proc") == "pending-measure"]
+    assert scope_nodes
+    for scope in scope_nodes:
+        [cond] = [n for n in chart.nodes.values()
+                  if n.type == "cond" and n.parent == scope.get("child")]
+        branches = cond.get("branches")
+        assert branches[0]["guard"] == "$params.skip == true"
+        blank = chart.node(branches[0]["child"])
+        assert blank.get("value") == {"measure": {"lit": None},
+                                      "target_tip": {"lit": None}}, blank.props
+        copied = chart.node(branches[1]["child"])
+        assert copied.get("value") == {
+            "measure": {"expr": "$data.tests_measure.measure"},
+            "target_tip": {"expr": "$data.tests_measure.target_tip"},
+        }, copied.props
+    # the route that calls it carries the skip value: the skip path true,
+    # the defer/keep-continue paths false
+    calls = [n for n in chart.nodes.values()
+             if n.type == "scope" and n.get("proc") == "pending-measure"]
+    skips = sorted(bool(c.get("with_", {}).get("skip", {}).get("lit")) for c in calls)
+    assert skips == [False, False, True], skips
+    # the push reads data.pending_measure, not the report (the node is
+    # expanded once per call site: skip, keep-continue, defer)
+    pushes = [step for n in chart.nodes.values() if n.label == "test-continued"
+              for step in n.props.get("do") or [] if step.get("op") == "push"]
+    assert len(pushes) == 3, len(pushes)
+    for push in pushes:
+        assert push["item"]["measure"] == "$data.pending_measure.measure"
+        assert push["item"]["target_tip"] == "$data.pending_measure.target_tip"
 
 
 # -- series batching (claunch-7r1qr) -------------------------------------------

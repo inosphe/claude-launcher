@@ -97,5 +97,8 @@ def test_the_worker_v2_says_where_the_harnesses_are_judged(tmp_path):
     chart = frontend.compile_file(path, resolve_include=lambda n: layers.find(n, str(tmp_path)),
                                   resolve_pack=layers.pack_resolver(str(tmp_path)))
     section = prompt_packs.sections(prompt_packs.shipped("test-policy"))["browser-not-in-targeted"]
-    [step] = [n for nid, n in chart.nodes.items() if nid.endswith("targeted-test")]
-    assert section.text in step.get("prompt")
+    # the step is compiled once per measurement procedure (claunch-dkoie)
+    steps = [n for nid, n in chart.nodes.items() if nid.endswith("targeted-test")]
+    assert len(steps) == 2, [nid for nid in chart.nodes if nid.endswith("targeted-test")]
+    for step in steps:
+        assert section.text in step.get("prompt")

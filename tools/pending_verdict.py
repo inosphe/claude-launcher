@@ -49,6 +49,23 @@ Verdict rules, in order (first match wins):
     new failures                   red
     no new failures                green
 
+**measure** (claunch-dkoie) names which measurement the row is:
+
+    targeted   the receipt is ``tools/changed_tests.py``'s for the row's tip;
+               the tip-tree rule above answers "is this the same tree".
+    preview    the receipt is what ``tools/preview_land.py`` filed for the
+               *landing tree* after merging the row's tip onto the target.
+               Its tree is a merge result, so the tip-tree rule would call
+               every preview stale. Freshness is answered instead by
+               ``receipt.base == --target-tip`` (the tip the entry calculation
+               measured): a moved target makes the preview stale.
+
+With no ``--receipt`` the receipt is found from the run's own evidence: a
+preview's log carries ``landing tree: <tree>`` and the changed_tests receipt
+is filed under that tree; a targeted run's tree is the row's tip tree. The
+lookup reads ``tools/changed_tests.py``'s receipt directory, so it stays
+outside the repository like the receipts themselves.
+
 The failure count is read in the order the receipts actually write it:
 ``new_failures`` when the receipt has it, else this run's ``failures``
 list minus ``preexisting`` (what a sampling receipt writes), else
@@ -63,8 +80,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 _EMPTY = ("", "none", "null", "-")
@@ -118,20 +137,93 @@ def _count(value: Any) -> Optional[int]:
     return value if isinstance(value, int) else None
 
 
-def judge(*, branch: str, done: str, receipt: str, tip: str, cwd: str) -> Dict[str, Any]:
+_LANDING_TREE = re.compile(r"landing tree:\s*([0-9a-f]{7,40})")
+
+
+def _log_for(done: str) -> str:
+    """The launch log that sits beside the done file (``x.exit`` -> ``x.log``)."""
+    if not done:
+        return ""
+    if done.endswith(".exit"):
+        return done[: -len(".exit")] + ".log"
+    return done + ".log"
+
+
+def _landing_tree(log: str) -> str:
+    """The last ``landing tree: <hash>`` a preview run printed, or ``""``.
+
+    A rerun in the same log leaves more than one line; the last one is the
+    tree the run finished on.
+    """
+    try:
+        text = Path(log).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    found = _LANDING_TREE.findall(text)
+    return found[-1] if found else ""
+
+
+def _find_receipt(repo: str, tree: str) -> str:
+    """The newest changed_tests receipt filed for ``tree``, or ``""``.
+
+    ``tools/changed_tests.py`` keeps receipts outside the repository, so this
+    reads its directory rather than the worktree. Importing it is lazy: the
+    common path (a receipt path already on the row) never pays for it.
+    """
+    if not tree:
+        return ""
+    try:
+        tools_dir = str(Path(__file__).resolve().parent)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import changed_tests  # noqa: PLC0415 - lazy by design
+
+        directory = changed_tests.receipts_dir(Path(repo))
+    except Exception:  # noqa: BLE001 - a missing tool is "cannot tell", not a crash
+        return ""
+    best, best_at = "", ""
+    try:
+        candidates = list(directory.glob(f"{tree}-*.json"))
+    except OSError:
+        return ""
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("tree") != tree:
+            continue
+        at = str(data.get("finished_at") or "")
+        if not best or at > best_at:
+            best, best_at = str(path), at
+    return best
+
+
+def judge(*, branch: str, done: str, receipt: str, tip: str, cwd: str,
+          measure: str = "", target_tip: str = "") -> Dict[str, Any]:
+    measure = _text(measure)
     result: Dict[str, Any] = {
         "branch": branch, "verdict": "unknown", "code": None, "tree": None,
         "tip_tree": None, "tip_match": None, "receipt": receipt, "done": done,
         "new_failed": None, "passed": None, "failed": None, "ran": None,
-        "human_verdict": None, "why": "",
+        "human_verdict": None, "measure": measure or None, "why": "",
     }
     done_path, receipt_path = _text(done), _text(receipt)
     if done_path:
         result["code"] = _read_done(done_path)
 
+    # No receipt on the row: find the run's own. A preview's log names the
+    # landing tree it measured; a targeted run measured the tip tree.
+    if not receipt_path and done_path:
+        if measure == "preview":
+            receipt_path = _find_receipt(cwd, _landing_tree(_log_for(done_path)))
+        elif measure in ("", "targeted"):
+            receipt_path = _find_receipt(cwd, _tip_tree(_text(tip), cwd) or "")
+        if receipt_path:
+            result["receipt"] = receipt_path
     data: Optional[dict] = None
     if not receipt_path:
-        result["why"] = "no receipt on the entry"
+        result["why"] = "no receipt on the entry (and none found for the run)"
         return result
     data, problem = _read_receipt(receipt_path)
     if data is None:
@@ -154,17 +246,39 @@ def judge(*, branch: str, done: str, receipt: str, tip: str, cwd: str) -> Dict[s
                          else "the receipt says the run did not measure")
         return result
 
-    result["tip_tree"] = _tip_tree(_text(tip), cwd)
-    if result["tree"] and result["tip_tree"]:
-        result["tip_match"] = result["tree"] == result["tip_tree"]
-    if result["tip_match"] is False:
-        result["verdict"] = "stale"
-        result["why"] = "the receipt measured a different tree than the row's tip"
-        return result
-    if result["tip_match"] is None:
-        result["why"] = ("the receipt records no tree" if not result["tree"]
-                         else "the row's tip tree cannot be read")
-        return result
+    if measure == "preview":
+        # A preview's tree is a merge result, so comparing it with the tip
+        # tree would call every preview stale. The target it merged onto is
+        # the freshness axis: if the target moved since the entry calculation,
+        # the measurement no longer describes what will land.
+        base = data.get("base") if isinstance(data.get("base"), str) else ""
+        wanted = _text(target_tip)
+        if not result["tree"]:
+            result["why"] = "the receipt records no tree"
+            return result
+        if not base:
+            result["why"] = "the preview receipt records no base"
+            return result
+        if not wanted:
+            result["why"] = "the row carries no target_tip"
+            return result
+        if base != wanted:
+            result["verdict"] = "stale"
+            result["why"] = ("the target moved since the preview "
+                             f"(receipt base {base[:12]}, row target {wanted[:12]})")
+            return result
+    else:
+        result["tip_tree"] = _tip_tree(_text(tip), cwd)
+        if result["tree"] and result["tip_tree"]:
+            result["tip_match"] = result["tree"] == result["tip_tree"]
+        if result["tip_match"] is False:
+            result["verdict"] = "stale"
+            result["why"] = "the receipt measured a different tree than the row's tip"
+            return result
+        if result["tip_match"] is None:
+            result["why"] = ("the receipt records no tree" if not result["tree"]
+                             else "the row's tip tree cannot be read")
+            return result
 
     failures = data.get("new_failures")
     if isinstance(failures, list):
@@ -202,10 +316,15 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--receipt", default="", help="the changed_tests receipt path")
     parser.add_argument("--tip", default="", help="the row's tip (commit SHA)")
     parser.add_argument("--cwd", default="", help="repository to read the tip from")
+    parser.add_argument("--measure", default="",
+                        help="preview | targeted (the row's measure; empty = old row)")
+    parser.add_argument("--target-tip", default="",
+                        help="the target tip a preview merged onto (preview freshness)")
     args = parser.parse_args(argv)
     try:
         verdict = judge(branch=args.branch, done=args.done, receipt=args.receipt,
-                        tip=args.tip, cwd=args.cwd or os.getcwd())
+                        tip=args.tip, cwd=args.cwd or os.getcwd(),
+                        measure=args.measure, target_tip=args.target_tip)
     except Exception as exc:  # never kill the round: unknown is a verdict
         verdict = {"branch": args.branch, "verdict": "unknown", "why":
                    f"judge failed: {type(exc).__name__}: {str(exc)[:120]}"}

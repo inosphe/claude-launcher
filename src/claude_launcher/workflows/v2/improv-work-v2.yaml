@@ -35,6 +35,37 @@ data:
   # implement(또는 slice-merge)의 보고. return이 이 값을 그대로 돌려준다.
   work_report: {}
 
+params:
+  # work-measure가 부르는 tests-measure의 입력이다(claunch-dkoie). 부모
+  # (improv-worker-v2의 work 노드)가 branch-setup의 mode·base를 넘긴다 —
+  # 부모의 tests-gate 진입 계산과 같은 입력이어야 두 계산이 같은 답을 낸다.
+  # 특히 stacked 자식이 upstream 없이 도는 회차에서는 기본 base(master)와
+  # 부모의 기준(부모 스택 브랜치)이 갈려, 구현이 표적 실행을 띄우고
+  # tests-preview가 preview_land를 또 띄우는 중복이 남는다. 기본값은 부모가
+  # 넘기지 않는 옛 호출자를 위한 것이고, 그때는 tests-measure의 기본과 같다.
+  mode: {type: str, default: ""}
+  base: {type: str, default: master}
+
+procedures:
+  work-launch:
+    description: >-
+      구현이 표적 시험을 띄울지의 값(claunch-dkoie, 완료 기준 5). 회차의 측정
+      종류가 preview면 띄우지 않는다 — 그 회차의 측정은 부모의 tests-preview가
+      띄우는 착지 트리 실행(preview_land) 하나이고, 구현의 자기 트리 실행은
+      아무도 읽지 않으며 테스트 창을 먼저 잡아 preview 실행을 뒤로 밀어낸다.
+      targeted이면 구현이 먼저 띄워 review와 겹쳐 돈다(claunch-fnu6g.8의 이득).
+      값은 data.work_measure(tests-measure 또는 그 fallback)를 읽을 뿐 다시
+      판정하지 않는다 — 판정 자리는 한 곳이다.
+    returns:
+      ok: {launch: bool, measure: "str?"}
+    body:
+      - cond:
+          - if: "$data.work_measure.measure == 'preview'"
+            then: {return: ok,
+                   value: {launch: false, measure: "$data.work_measure.measure"}}
+          - else: {return: ok,
+                   value: {launch: true, measure: "$data.work_measure.measure"}}
+
 nodes:
   implement:
     title: 작업 실행 (sub procedure)
@@ -60,6 +91,18 @@ nodes:
       물어 단일 규칙으로 기록되게 한다.
 
       ── 구현 끝의 표적 시험: 런치만 한다 (claunch-fnu6g.8, 사용자 결정 (a)) ──
+      **띄울지부터 이 런의 값으로 판정한다(claunch-dkoie, 완료 기준 5).** 이 작업
+      앞에서 work 절차가 회차의 측정 종류를 쟀고, 그 값이
+      `${data.work_launch.launch}`(측정: `${data.work_launch.measure}`)이다.
+      · 값이 false(preview 회차)면 **띄우지 않는다.** 그 회차의 측정은 부모의
+        tests-preview가 띄우는 착지 트리 실행(preview_land) 하나다. 여기서 띄운
+        표적 실행은 부모가 읽지 않고, 테스트 창을 먼저 잡아 preview 실행을 큐에
+        세운다. 이 작업은 런치 없이 바로 끝낸다.
+      · 값이 true(targeted 회차)면 아래처럼 띄운다.
+      이 값은 구현 전에 잰 것이고 부모의 tests-gate가 work 뒤에 다시 잰다 — 그
+      사이 대상이 움직여 targeted→preview로 뒤집히면 두 실행이 함께 설 수 있다.
+      그 갈래는 좁고, 그때도 여기서 띄운 실행의 결과는 쓰이지 않는다.
+
       구현이 끝나면(커밋할 트리가 정해지면) 표적 시험을 **결과 대기 실행 형식으로
       띄우기만 하고 기다리지 않는다.** 구현 중 window run을 직접 돌려 기다리는
       회차가 머신 전역 테스트 창의 대기 적체에 큰 몫을 차지했고, 시험이 긴 회차는
@@ -85,8 +128,9 @@ nodes:
       · 창은 표적 도구가 스스로 잡는다. 잡히지 않아 실행이 거절되면 그 exit가 done
         파일에 남고 판정은 부모의 targeted-test가 한다 — 여기서 창을 기다리거나
         창 밖에서 돌리지 않는다.
-      · 회차가 테스트만 고치는 회차처럼 이 런치를 지나지 않으면, 부모의
-        tests-launch가 대신 띄운다. 두 곳이 각자 띄우지 않도록, 여기서 띄웠으면
+      · 이 런치를 지나지 않으면(테스트만 고치는 회차, measure=preview 회차) 부모의
+        tests-launch가 그 회차의 측정(preview면 preview_land, targeted면
+        changed_tests)을 대신 띄운다. 두 곳이 각자 띄우지 않도록, 여기서 띄웠으면
         같은 파일을 다시 띄우지 않는다(이미 done 파일이 있으면 그대로 둔다).
 
       ── 발견은 그룹 `found`로 처리한다 ──
@@ -251,6 +295,24 @@ nodes:
     effects: [fs.write, git.commit, board.write]
 
 body:
+  # 회차의 측정 종류를 구현 앞에서 한 번 잰다(claunch-dkoie, 완료 기준 5). 부모
+  # (improv-worker-v2)는 work가 돌아온 뒤 tests-gate의 진입에서 같은 계산을 한 번
+  # 더 한다. 두 계산이 같은 답을 내려면 입력이 같아야 하므로, 이 계산은 부모가
+  # 넘긴 params.mode·params.base(branch-setup의 값)를 쓴다 — 기본값(master)에
+  # 기대면 stacked 자식이 upstream 없이 도는 회차에서 부모와 갈린다. 구현이 그
+  # 계산 없이 표적 실행을 띄우면 preview 회차에도 자기 트리 측정이 돌고, 부모의
+  # preview_land 실행이 같은 모듈을 두 번 재게 된다 — 그 실행의 영수증은 아무도
+  # 읽지 않으면서 테스트 창을 먼저 잡는다. 계산이 실패하면
+  # tests-measure-fallback이 보수적으로 preview를 세우고(부모와 같은 규칙),
+  # work-launch가 그 값으로 런치 여부를 정한다.
+  - id: work-measure
+    try:
+      - {call: tests-measure,
+         with: {mode: "$params.mode", base: "$params.base"},
+         bind: work_measure}
+    catch:
+      fail: {call: tests-measure-fallback, bind: work_measure}
+  - {call: work-launch, bind: work_launch}
   # 발견마다 멤버 하나(found-issue, 동시에 셋). 멤버가 전부 끝나야 이 그룹이
   # 끝난다. 작업 병렬 fork(claunch-dm09i)의 그룹 slices는 parallel_fork가 true일
   # 때만 멤버를 받는다(allow) — false면 멤버 없이 implement 하나로 합류한다.
