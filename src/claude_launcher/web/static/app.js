@@ -7398,14 +7398,6 @@ function matchesSessionState(session, state) {  if (!state || state === "all") r
   return true;
 }
 
-/* A tab coming back may have missed a patch or a poll: the next read goes out
-   unconditional, and its body replaces the cache (the contract's "60 seconds
-   or a tab return" reset). */
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) return;
-  sessionCacheVersion = null;
-});
-
 async function refreshSessions(options) {
   // The recurring poll asks for every unarchived record, not the running
   // ones alone. The rail's "current" view is running plus killed plus paused,
@@ -8890,6 +8882,16 @@ async function refreshSessions(options) {
   // A page opened on a session whose card was not drawn yet (armBootGoto).
   if (!cached && typeof revealBootSessionCard === "function") revealBootSessionCard();
 }
+
+/* A tab coming back may have missed a patch or a poll: the next read goes out
+   unconditional, and its body replaces the cache (the contract's "60 seconds
+   or a tab return" reset). Registered after the poll that reads it, so a
+   harness that slices app.js up to `refreshSessions` does not run this
+   against its own partial `document`. */
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  sessionCacheVersion = null;
+});
 
 /* Every role a roster row holds — the primary first, then its subroles —
    and the roster's one-word spelling of them (`leader+reviewer`). A row from
