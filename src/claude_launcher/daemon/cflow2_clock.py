@@ -471,6 +471,10 @@ class Cflow2Clock:
         #: driver its run moved (claunch-feve0). In memory only: a restart
         #: forgets it, and the resume nudge covers what moved while down.
         self._open_delegations: Dict[Tuple[str, str], Set[str]] = {}
+        #: ``(cwd, scope) -> how many tree-write violations the person has
+        #: been shown`` (claunch-fnu6g D4). In memory only: after a restart
+        #: the newest record is shown once more.
+        self._tree_told: Dict[Tuple[str, str], int] = {}
         #: Seconds between re-nudges of a run still waiting on its driver
         #: (None: ``cflow2_renudge_interval`` from the daemon config).
         self.renudge_interval = renudge_interval
@@ -1677,6 +1681,7 @@ class Cflow2Clock:
         self._watch_collections(cwd, scope, now)
         self._watch_lost(cwd, scope)
         state = st.load_state()
+        self._tree_cards(cwd, scope, state, driver)
         if runtime.masked_failures_unsent(state) or runtime.fork_stop_requested(state):
             # what this pass's moves cancelled or passed on
             self._invoke_watch(cwd, scope, state, driver)
@@ -2713,6 +2718,37 @@ class Cflow2Clock:
         except Exception:
             return False
         return not getattr(session, "exited", True)
+
+    def _tree_cards(self, cwd: str, scope: str, state: dict, driver: str) -> None:
+        """Show each tree-write violation this run has now, once, on the
+        person's dashboard card (claunch-fnu6g D4). The agent reads the same
+        text as a tool error; this is the other half of that sentence."""
+        recs = state.get("tree_violations") or []
+        key = (cwd, scope)
+        told = int(self._tree_told.get(key) or 0)
+        if len(recs) < told:
+            told = 0  # a new run in this slot starts its list again
+        if len(recs) == told:
+            return
+        try:
+            session = self.manager.get(cstore.session_of(driver))
+        except Exception:  # noqa: BLE001 - no session, no card
+            session = None
+        if session is None or not hasattr(session, "notify"):
+            return  # shown once the driver's session is back
+        shown = told
+        for rec in recs[told:]:
+            text = str(rec.get("message") or "")
+            if not text:
+                shown += 1
+                continue
+            try:
+                session.notify(text, ttl=180.0, level="warn")
+                shown += 1
+            except Exception:  # noqa: BLE001 - a failed card is not a failed pass
+                log.exception("cflow2 clock: tree violation card for %r failed", driver)
+                break
+        self._tree_told[key] = shown
 
     def _watch_lost(self, cwd: str, scope: str) -> None:
         st = cstore.RunStore(cwd, scope)
