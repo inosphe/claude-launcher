@@ -1079,6 +1079,12 @@ def settle_batch(records: Iterable[Tuple[str, dict]]) -> Dict[str, dict]:
     key); the caller saves them. The per-row :func:`kept_rail` that follows
     then finds the stamp current and runs no git.
 
+    The frames are asked for exactly as :func:`_settle` asks: every sha this
+    pass marks is re-read even when it lands merged with a frame already on
+    it, because a landing can carry the frame with it. Asking only for the
+    shas still unmerged left such a row with its old frame, and the per-row
+    path that follows answers "stamp current" and never fills it.
+
     A repository whose batched read fails (``_states_of`` returns None, the
     half-answer case) is left untouched -- no stamp is advanced -- and the
     per-record :func:`_settle` that follows tries it again. The batched path
@@ -1118,11 +1124,18 @@ def settle_batch(records: Iterable[Tuple[str, dict]]) -> Dict[str, dict]:
             continue
         for name, record in todo:
             new = [dict(r) for r in record["rows"]]
+            # The rows this pass marks, taken before the states move: the
+            # per-record settle asks for these shas' PR frames again, because
+            # a landing can carry the frame with it (``_settle``). A batch
+            # that asked only for what is still unmerged would leave a row it
+            # just turned merged with the frame it was read with.
+            redo = {r["sha"] for r in new if r.get("state") != "merged"}
             for r in new:
                 if r.get("state") != "merged" and r["sha"] in states:
                     r["state"] = states[r["sha"]]
             ask = {r["sha"] for r in new
                    if r.get("state") != "merged" or "pr" not in r}
+            ask |= redo
             owner = _owners(common, refs, _prs_from_key(record.get("prs")), ask,
                             members=_members_of(common))
             for r in new:

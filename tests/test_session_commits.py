@@ -987,6 +987,35 @@ def test_settle_batch_marks_the_same_states_as_the_per_record_settle(repo, fresh
     assert _row_states(batch["s2"]) == [(merged_sha, "merged")]
 
 
+def test_settle_batch_re_reads_the_frame_of_a_row_it_turns_merged(repo, fresh_kept):
+    """A row the batch turns merged is asked for its PR frame again, as the
+    per-record settle asks: a landing can carry the frame with it
+    (claunch-9d4ll). The stored frame is the lie the batch has to correct,
+    and the per-row path cannot -- it answers "stamp current" afterwards."""
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s2-feature", cwd=repo)
+    commit(repo, "feat: merged", session="s2")
+    merged_sha = _full_sha(repo)
+    git("checkout", "-q", "master", cwd=repo)
+    git("merge", "-q", "--no-ff", "-m", "Merge s2", "s2-feature", cwd=repo)
+
+    prs = [{"number": 7, "branch": "s2-feature", "base": "master"}]
+    record, changed = session_commits.kept_rail(
+        None, "s2", created_at="c-s2", exited_at="e-s2",
+        cwds=[str(repo)], prs=prs)
+    assert changed
+    # A stale stamp (the refs moved since this record was read) and a frame
+    # a later landing replaced: the settle has to re-read the frame.
+    stale = dict(record, stamp="stale",
+                 rows=[dict(r, state="local", pr=99) for r in record["rows"]])
+    batch = session_commits.settle_batch([("s2", stale)])
+    per, per_changed = session_commits._settle(stale, prs)
+    assert per_changed
+    frames = [(r["sha"], r["state"], r.get("pr")) for r in batch["s2"]["rows"]]
+    assert frames == [(r["sha"], r["state"], r.get("pr")) for r in per["rows"]]
+    assert frames == [(merged_sha, "merged", 7)]
+
+
 def test_settle_batch_walks_the_refs_once_for_two_records(repo, fresh_kept, monkeypatch):
     commit(repo, "chore: base")
     git("checkout", "-qb", "s1-feature", cwd=repo)
