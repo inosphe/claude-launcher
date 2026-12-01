@@ -126,6 +126,51 @@ def test_the_worker_takes_the_issue_before_it_starts_the_round(layer):
 
 
 @pytest.mark.parametrize("layer", ["bundled", "project"])
+def test_every_take_names_the_holder_it_read(layer):
+    """claunch-iz604: the take command alone is refused by bd.
+
+    ``bd update <id> --assignee <me>`` (and ``bd assign``, ``--claim``,
+    ``unclaim``) exits 1 on an issue another actor holds in_progress —
+    ``cannot reassign <id>: held by "<holder>" (in_progress)`` — whether or
+    not that holder took a lease. bd cannot see whether the holding session
+    is alive, so the branch this rule exists for ("the holder ended") is
+    exactly the branch its command refuses: this repository leaves the issue
+    in_progress when a session ends on hold or failure.
+
+    The measured way through without ``--force`` is the holder-aware
+    transfer bd's own help recommends: ``--if-assignee <the assignee just
+    read>`` passes (exit 0) and a stale read writes nothing (exit 13), so a
+    mismatch re-reads and re-judges instead of clobbering a live claim.
+    ``--force`` stays out: it also overrides a live claim, which is the
+    misuse bd warns about.
+
+    Every take site carries the same command and the same reason sentence,
+    and each site's completion contract names the guard, so a copy that is
+    edited without the other two fails here rather than in a round.
+    """
+    path = (
+        _bundled("improv-worker") if layer == "bundled"
+        else PROJECT_OVERRIDES / "improv-worker.yaml"
+    )
+    wf = model.load(path)
+    command = (
+        "--if-assignee \"<방금 읽은 assignee — 비었으면 ''>\""
+        " --assignee $CLAUNCH_SESSION"
+    )
+    reason = "(exit 1, `held by`)"
+    for site in ("intake", "issue-auto", "issue-adopt"):
+        step = wf.steps[site]
+        text = " ".join(str(step.instructions).split())
+        assert command in text, (layer, site)
+        assert reason in text, (layer, site)
+        assert "exit 13" in text, (layer, site)
+        assert "다시 읽어 take/join을 재판정한다" in text, (layer, site)
+        assert "--force는 쓰지 않는다" in text, (layer, site)
+        done = " ".join(str(step.done_when).split())
+        assert "--if-assignee 보증" in done, (layer, site)
+
+
+@pytest.mark.parametrize("layer", ["bundled", "project"])
 def test_the_worker_settles_its_issue_before_branch_setup(layer):
     """A round reaches ``branch-setup`` only through an issue verdict.
 
