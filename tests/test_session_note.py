@@ -170,7 +170,9 @@ def test_the_note_reaches_the_rail_the_list_is_built_from(mgr, tmp_path):
     mgr.set_note("s1", "the one I keep coming back to")
 
     async def scenario(client):
-        resp = await client.get("/api/sessions?view=rail", headers=BEARER)
+        # state=all: the rail's live poll leaves ended rows out (claunch-9d4ll);
+        # this is about the field allow-list, so ask for the ended row.
+        resp = await client.get("/api/sessions?view=rail&state=all", headers=BEARER)
         rows = {row["name"]: row for row in (await resp.json())["sessions"]}
         return rows["s1"].get("note")
 

@@ -72,7 +72,11 @@ def test_held_marker_survives_a_restart_and_owes_no_sweep(home):
 
 
 def test_rail_preserves_hold_marker_before_and_after_restart(home):
-    """The rail classifies exited rows from their markers, not server filters."""
+    """The rail classifies exited rows from their markers, not server filters.
+
+    ``state=all``: the rail's live poll (``state=current``) leaves exited rows
+    out now (claunch-9d4ll), so the markers are asked for explicitly.
+    """
     async def run():
         mgr = _manager()
         add_dead(mgr, "asleep", held_at=HELD_AT)
@@ -87,7 +91,7 @@ def test_rail_preserves_hold_marker_before_and_after_restart(home):
             client = TestClient(TestServer(build_app(mgr, "sekrit", started_at=0.0)))
             await client.start_server()
             try:
-                for state in ("current", "hold"):
+                for state in ("all", "hold"):
                     response = await client.get(
                         f"/api/sessions?view=rail&state={state}",
                         headers={"Authorization": "Bearer sekrit"},
@@ -97,7 +101,7 @@ def test_rail_preserves_hold_marker_before_and_after_restart(home):
                     assert rows["asleep"]["status"] == "exited"
                     assert rows["asleep"]["held_at"] == HELD_AT
                     assert sum(bool(row["held_at"]) for row in rows.values()) == 1
-                    if state == "current":
+                    if state == "all":
                         assert rows["paused"]["held_at"] is None
                         assert rows["paused"]["paused_at"] == HELD_AT
                         assert rows["dead"]["held_at"] is None
@@ -230,7 +234,10 @@ def test_hold_api_skips_the_exit_hooks_and_wakes_on_use(home, tmp_path, monkeypa
 
             assert await names("hold") == ["a0", "a1", "a2", "a3"]
             assert await names("killed") == []
-            assert await names("current") == ["a0", "a1", "a2", "a3"]
+            # The rail's live partition leaves the held (exited) rows out
+            # (claunch-9d4ll); an explicit state still answers them.
+            assert await names("current") == []
+            assert await names("all") == ["a0", "a1", "a2", "a3"]
             # Bulk archive and bulk respawn leave held records alone.
             body = await (await client.post("/api/sessions/archive", headers=headers)).json()
             assert body == {"archived": [], "failed": []}

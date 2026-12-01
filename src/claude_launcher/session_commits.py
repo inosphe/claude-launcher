@@ -393,22 +393,39 @@ def _pr_commits_of(cwd: str, refs: Dict[str, str], heads: List[str],
     return frozenset((out or "").split())
 
 
+def _states_of(cwd: str, refs: Dict[str, str],
+               shas: List[str]) -> Optional[Dict[str, str]]:
+    """``sha -> state`` for every sha, in one pair of ``rev-list`` calls.
+
+    ``None`` when git could not answer, or answered only half the question
+    (one of the two reachability reads failed). That is the signal the
+    batched settle uses to fall back to the per-record path: a batch that
+    cannot answer must not be read as "everything merged".
+    """
+    if not shas:
+        return {}
+    unpushed = _not_reachable(
+        cwd, shas, sorted(r for r in refs if r.startswith("refs/remotes/")))
+    unmerged = _not_reachable(cwd, shas, _base_refs(refs))
+    if unpushed is None or unmerged is None:
+        return None
+    # master first: a local landing is merged before anyone pushes.
+    return {sha: ("merged" if sha not in unmerged
+                  else "local" if sha in unpushed else "pushed")
+            for sha in shas}
+
+
 def _mark_states(cwd: str, refs: Dict[str, str], rows: List[Dict[str, str]]) -> bool:
     """Set ``state`` on each of ``rows`` that has none; False when git failed."""
     rows = [c for c in rows if "state" not in c]
     if not rows:
         return True
-    shas = [c["sha"] for c in rows]
-    unpushed = _not_reachable(
-        cwd, shas, sorted(r for r in refs if r.startswith("refs/remotes/")))
-    unmerged = _not_reachable(cwd, shas, _base_refs(refs))
-    if unpushed is None or unmerged is None:
+    states = _states_of(cwd, refs, [c["sha"] for c in rows])
+    if states is None:
         return False
     with _rail_lock:
         for c in rows:
-            # master first: a local landing is merged before anyone pushes.
-            c["state"] = ("merged" if c["sha"] not in unmerged
-                          else "local" if c["sha"] in unpushed else "pushed")
+            c["state"] = states[c["sha"]]
     return True
 
 
@@ -814,6 +831,19 @@ def _refs_of(common: str) -> Optional[Dict[str, str]]:
 #: would hide.
 _poll_refs = threading.local()
 
+#: One build's refs stamp per repository, on the build's thread. The stamp is
+#: a sort and a sha1 over every ref (8,340 on this machine), and the kept
+#: settle used to compute it once per ended record (claunch-9d4ll). The build
+#: reads one repository's refs once (:func:`_poll_refs_of`), so its stamp is
+#: fixed for the build too; outside a build it is recomputed each call, which
+#: is what a single-session route expects.
+_poll_stamps = threading.local()
+
+#: One build's PR-membership cache per repository (:func:`_owners`). A
+#: repository's PR heads/bases do not move inside a build, so every record in
+#: it can share the commits each PR carries instead of walking them again.
+_poll_members = threading.local()
+
 
 def begin_poll() -> None:
     """Read every repository's refs once for the work that follows.
@@ -823,10 +853,14 @@ def begin_poll() -> None:
     call reads the refs it needs.
     """
     _poll_refs.refs = {}
+    _poll_stamps.stamps = {}
+    _poll_members.members = {}
 
 
 def end_poll() -> None:
     _poll_refs.refs = None
+    _poll_stamps.stamps = None
+    _poll_members.members = None
 
 
 def _poll_refs_of(common: str) -> Optional[Dict[str, str]]:
@@ -851,6 +885,50 @@ def _refs_stamp(refs: Dict[str, str]) -> str:
     # is salted per process.
     text = "\n".join(f"{sha} {name}" for name, sha in sorted(refs.items()))
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
+def _stamp_of(common: str, refs: Dict[str, str]) -> str:
+    """``common``'s refs stamp, shared inside one build.
+
+    The stamp is the kept record's invalidation key: a record whose ``stamp``
+    equals this one is not re-marked, and a record whose stamp differs is
+    re-marked against these refs. Inside a build the answer is kept per
+    repository (the refs were read once, so the stamp cannot move until the
+    next build); outside one it is computed for the caller, as before.
+    """
+    cache = getattr(_poll_stamps, "stamps", None)
+    if cache is not None and common in cache:
+        return cache[common]
+    stamp = _refs_stamp(refs)
+    if cache is not None:
+        cache[common] = stamp
+    return stamp
+
+
+def _members_of(common: str) -> Optional[Dict[Tuple, frozenset]]:
+    """``common``'s PR-membership cache for this build, or ``None``.
+
+    ``None`` means no build is running, and :func:`_owners` then reads each
+    PR's commits for the caller alone.
+    """
+    cache = getattr(_poll_members, "members", None)
+    if cache is None:
+        return None
+    return cache.setdefault(common, {})
+
+
+def _settle_refs(common: str) -> Optional[Dict[str, str]]:
+    """``common``'s refs for a settle, fresh inside a build.
+
+    Inside a build the refs are read once per repository per build
+    (:func:`_poll_refs_of`): the settle decides whether a record's stamp
+    moved, so it has to see the refs as they are now, and the 60 s
+    ``_kept_refs`` window below would hide a merge for four builds. Outside
+    a build (a single-session route) that window stays, as it was.
+    """
+    if getattr(_poll_refs, "refs", None) is not None:
+        return _poll_refs_of(common)
+    return _refs_of(common)
 
 
 def _prs_key(prs: Optional[List[Dict[str, object]]]) -> str:
@@ -936,28 +1014,135 @@ def _settle(record: dict, prs) -> Tuple[dict, bool]:
     if not prs_moved and all(r.get("state") == "merged" for r in rows):
         return record, False
     common = record.get("common")
-    refs = _refs_of(common) if common else None
+    refs = _settle_refs(common) if common else None
     if refs is None:
         return record, False
-    stamp = _refs_stamp(refs)
-    if stamp == record.get("stamp") and not prs_moved:
+    stamp = _stamp_of(common, refs)
+    stale = stamp != record.get("stamp")
+    # A current stamp means the states were marked against these refs --
+    # possibly by :func:`settle_batch` -- so only a moved stamp re-marks
+    # them; a moved PR record still re-reads the owners below.
+    if not stale and not prs_moved:
         return record, False
     new = [dict(r) for r in rows]
-    redo = [r for r in new if r.get("state") != "merged"]
-    probe: List[Dict[str, str]] = [{"sha": r["sha"]} for r in redo]
-    if not _mark_states(common, refs, probe):
-        return record, False
-    for r, p in zip(redo, probe):
-        r["state"] = p["state"]
+    if stale:
+        redo = [r for r in new if r.get("state") != "merged"]
+        probe: List[Dict[str, str]] = [{"sha": r["sha"]} for r in redo]
+        if probe and not _mark_states(common, refs, probe):
+            return record, False
+        for r, p in zip(redo, probe):
+            r["state"] = p["state"]
     ask = {r["sha"] for r in new
            if prs_moved or r.get("state") != "merged" or "pr" not in r}
-    ask |= {r["sha"] for r in redo}
-    owner = _owners(common, refs, prs, ask)
+    if stale:
+        # A sha re-marked in this pass is asked for its PR frame again, as it
+        # was before batching: a landing can carry the frame with it.
+        ask |= {r["sha"] for r in redo}
+    owner = _owners(common, refs, prs, ask, members=_members_of(common))
     for r in new:
         # A PR once found stays: a deleted head branch must not empty a frame.
         if r["sha"] in owner:
             r["pr"] = owner[r["sha"]][1]
     return dict(record, rows=new, stamp=stamp, prs=key), True
+
+
+def _prs_from_key(key: Optional[str]) -> List[Dict[str, object]]:
+    """The ``prs`` list behind a kept record's ``prs`` key.
+
+    ``_prs_key`` writes ``[number, branch, base]`` per PR, which is exactly
+    what :func:`_owners` reads, so the batched settle can rebuild the list
+    without the row's live ``prs`` reading.
+    """
+    try:
+        items = json.loads(key or "[]")
+    except (TypeError, ValueError):
+        return []
+    out: List[Dict[str, object]] = []
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, list) and len(item) == 3 and item[0]:
+            out.append({"number": item[0], "branch": item[1], "base": item[2]})
+    return out
+
+
+def settle_batch(records: Iterable[Tuple[str, dict]]) -> Dict[str, dict]:
+    """Settle kept records per repository in one git pass each (claunch-9d4ll).
+
+    ``records`` is ``[(name, record)]`` -- the kept rail records a build is
+    about to show. For every repository whose refs stamp moved, the unmerged
+    shas of all its current records are marked in ONE ``rev-list --stdin``
+    pair instead of one pair per record. That pair walks the repository's refs
+    (8,340 on this machine), and the per-record cost was that walk repeated
+    for every ended row -- 22.3 s of one build, measured.
+
+    The returned ``{name: record}`` carries the records that changed (states
+    marked, stamp advanced, PR frames filled from the record's own ``prs``
+    key); the caller saves them. The per-row :func:`kept_rail` that follows
+    then finds the stamp current and runs no git.
+
+    The frames are asked for exactly as :func:`_settle` asks: every sha this
+    pass marks is re-read even when it lands merged with a frame already on
+    it, because a landing can carry the frame with it. Asking only for the
+    shas still unmerged left such a row with its old frame, and the per-row
+    path that follows answers "stamp current" and never fills it.
+
+    A repository whose batched read fails (``_states_of`` returns None, the
+    half-answer case) is left untouched -- no stamp is advanced -- and the
+    per-record :func:`_settle` that follows tries it again. The batched path
+    can therefore only skip work, never decide a state the per-record path
+    would not: the fallback is the same code that ran before batching.
+    """
+    by_common: Dict[str, List[Tuple[str, dict]]] = {}
+    for name, record in records:
+        if not isinstance(record, dict):
+            continue
+        common = record.get("common")
+        if common:
+            by_common.setdefault(common, []).append((name, record))
+    changed: Dict[str, dict] = {}
+    for common, items in by_common.items():
+        refs = _settle_refs(common)
+        if refs is None:
+            continue
+        stamp = _stamp_of(common, refs)
+        todo: List[Tuple[str, dict]] = []
+        shas: List[str] = []
+        for name, record in items:
+            rows = record.get("rows") or []
+            if all(r.get("state") == "merged" for r in rows):
+                continue
+            if stamp == record.get("stamp"):
+                continue
+            probe = [r for r in rows if r.get("state") != "merged"]
+            if not probe:
+                continue
+            todo.append((name, record))
+            shas.extend(r["sha"] for r in probe)
+        if not todo:
+            continue
+        states = _states_of(common, refs, list(dict.fromkeys(shas)))
+        if states is None:
+            continue
+        for name, record in todo:
+            new = [dict(r) for r in record["rows"]]
+            # The rows this pass marks, taken before the states move: the
+            # per-record settle asks for these shas' PR frames again, because
+            # a landing can carry the frame with it (``_settle``). A batch
+            # that asked only for what is still unmerged would leave a row it
+            # just turned merged with the frame it was read with.
+            redo = {r["sha"] for r in new if r.get("state") != "merged"}
+            for r in new:
+                if r.get("state") != "merged" and r["sha"] in states:
+                    r["state"] = states[r["sha"]]
+            ask = {r["sha"] for r in new
+                   if r.get("state") != "merged" or "pr" not in r}
+            ask |= redo
+            owner = _owners(common, refs, _prs_from_key(record.get("prs")), ask,
+                            members=_members_of(common))
+            for r in new:
+                if r["sha"] in owner:
+                    r["pr"] = owner[r["sha"]][1]
+            changed[name] = dict(record, rows=new, stamp=stamp)
+    return changed
 
 
 def kept_rail(

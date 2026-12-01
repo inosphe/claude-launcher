@@ -356,7 +356,9 @@ const TWO = [
   check("an expired hold is no hold", ctx.held(), false);
   served = { sessions: [TWO[0]], llm_configured: true };
   await ctx.refresh({ state: "current" });
-  check("...so the next poll draws normally again", names(), ["s1"]);
+  // s2 is an ended row and the live poll no longer drops ended rows
+  // (claunch-9d4ll): it stays cached until an ended page replaces it.
+  check("...so the next poll draws normally again", names(), ["s1", "s2"]);
 
   /* ---- a failed poll leaves the page as it was ------------------------ */
   const kept = [...rows()];
@@ -365,7 +367,8 @@ const TWO = [
   served = { error: "no" };
   await ctx.refresh({ state: "current" });
   check("an error response is not 'this daemon has no sessions'",
-        rows().map((li, i) => li === kept[i]), [true]);
+        rows().length === kept.length
+          && rows().every((li, i) => li === kept[i]), true);
   check("...and the cache forgetDeadSessions judges by is untouched",
         ctx.cache().map((s) => s.name), cached);
   ok = true;

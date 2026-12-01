@@ -228,6 +228,10 @@ Object.assign(exports, {
                                        index: null, ...value }; break;
       case "page": currentPage = value; break;
       case "open": shadowOpen = value; break;
+      /* The cached records themselves: a poll no longer drops an ended row
+         the answer leaves out (claunch-9d4ll), so a section that starts from
+         a fleet of its own clears here rather than waiting for one. */
+      case "sessions": sessionsCache = value; break;
     }
   },
 });`)(ctx, document, el, api, $, location, [], ["mesh"]);
@@ -473,8 +477,12 @@ const tabShadows = () => tabs().flatMap((t) => t._groupRows)
   ctx.set("shadows", SHADOWS.filter((s) => s.session !== "s1"));
   ctx.set("filter", "current");
   await ctx.refresh();
-  check("removed local and remote records do not count while the rail is held",
-        [tabCount("alpha"), shown().length], ["2", 2]);
+  // The local record left the live answer as an ended row, and the live poll
+  // no longer drops ended rows (claunch-9d4ll): it stays cached, and counted,
+  // until an ended page or a later answer replaces it. The remote shadow is
+  // gone at once -- it is not a cached session record.
+  check("a removed ended record stays counted until its page replaces it",
+        [tabCount("alpha"), shown().length], ["3", 3]);
   served = {sessions: beforeHold};
   ctx.set("shadows", SHADOWS);
   ctx.set("held", false);
@@ -576,6 +584,9 @@ const tabShadows = () => tabs().flatMap((t) => t._groupRows)
   ctx.set("filter", "current");
 
   // Project filtering precedes every grouping order, including shared meshes.
+  // An empty cache first: the ended row the fixture exited stays cached across
+  // polls now (claunch-9d4ll), and this section is about project grouping.
+  ctx.set("sessions", []);
   ctx.set("shadows", []);
   ctx.set("search", { q: "" });
   ctx.set("meshes", [{ name: "shared", members: [

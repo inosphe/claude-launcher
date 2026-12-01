@@ -936,6 +936,288 @@ def test_kept_rail_shows_the_newest_and_counts_the_rest(repo, fresh_kept, monkey
 
 
 # --------------------------------------------------------------------------- #
+# settling a page per repository (claunch-9d4ll)
+# --------------------------------------------------------------------------- #
+def _kept_record(repo, name):
+    record, changed = session_commits.kept_rail(
+        None, name, created_at=f"c-{name}", exited_at=f"e-{name}",
+        cwds=[str(repo)])
+    assert changed
+    return record
+
+
+def _row_states(record):
+    return [(r["sha"], r["state"]) for r in record["rows"]]
+
+
+def _full_sha(repo):
+    return git("rev-parse", "HEAD", cwd=repo).stdout.strip()
+
+
+def test_settle_batch_marks_the_same_states_as_the_per_record_settle(repo, fresh_kept):
+    """claunch-9d4ll: batching must not change a single verdict.
+
+    The fixture holds one merged and one unmerged commit in the same
+    repository, so a batch that folded the two records together (or handed
+    one record's answer to the other) shows up as a wrong state.
+    """
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s2-feature", cwd=repo)
+    commit(repo, "feat: merged", session="s2")
+    merged_sha = _full_sha(repo)
+    git("checkout", "-q", "master", cwd=repo)
+    git("merge", "-q", "--no-ff", "-m", "Merge s2", "s2-feature", cwd=repo)
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: local", session="s1")
+    local_sha = _full_sha(repo)
+
+    r1 = dict(_kept_record(repo, "s1"), stamp="stale-1")
+    # s2's commit is already merged; give its stored state the lie the next
+    # settle has to correct, so both records go through the marking path.
+    r2 = _kept_record(repo, "s2")
+    r2 = dict(r2, stamp="stale-2",
+              rows=[dict(r, state="local") for r in r2["rows"]])
+    batch = session_commits.settle_batch([("s1", r1), ("s2", r2)])
+    for name, record in (("s1", r1), ("s2", r2)):
+        per, changed = session_commits._settle(record, None)
+        assert changed
+        assert _row_states(batch[name]) == _row_states(per)
+        assert batch[name]["stamp"] == per["stamp"]
+    assert _row_states(batch["s1"]) == [(local_sha, "local")]
+    assert _row_states(batch["s2"]) == [(merged_sha, "merged")]
+
+
+def test_settle_batch_re_reads_the_frame_of_a_row_it_turns_merged(
+        repo, fresh_kept, monkeypatch):
+    """A row the batch turns merged is asked for its PR frame again, as the
+    per-record settle asks: a landing can carry the frame with it
+    (claunch-9d4ll). The stored frame is the lie the batch has to correct,
+    and the per-row path cannot -- it answers "stamp current" afterwards."""
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s2-feature", cwd=repo)
+    commit(repo, "feat: merged", session="s2")
+    merged_sha = _full_sha(repo)
+    git("checkout", "-q", "master", cwd=repo)
+    git("merge", "-q", "--no-ff", "-m", "Merge s2", "s2-feature", cwd=repo)
+
+    prs = [{"number": 7, "branch": "s2-feature", "base": "master"}]
+    record, changed = session_commits.kept_rail(
+        None, "s2", created_at="c-s2", exited_at="e-s2",
+        cwds=[str(repo)], prs=prs)
+    assert changed
+    # A stale stamp (the refs moved since this record was read) and a frame
+    # a later landing replaced: the settle has to re-read the frame.
+    stale = dict(record, stamp="stale",
+                 rows=[dict(r, state="local", pr=99) for r in record["rows"]])
+    # The PRs each settle path hands to the owner lookup: both must carry the
+    # frame list, or the batch would never look at the row's PR at all.
+    seen = []
+    real_owners = session_commits._owners
+
+    def owners(cwd, refs, prs, shas, members=None):
+        seen.append([p.get("number") for p in (prs or [])])
+        return real_owners(cwd, refs, prs, shas, members=members)
+
+    monkeypatch.setattr(session_commits, "_owners", owners)
+    batch = session_commits.settle_batch([("s2", stale)])
+    per, per_changed = session_commits._settle(stale, prs)
+    assert per_changed
+    assert seen and all(numbers == [7] for numbers in seen)
+    frames = [(r["sha"], r["state"], r.get("pr")) for r in batch["s2"]["rows"]]
+    assert frames == [(r["sha"], r["state"], r.get("pr")) for r in per["rows"]]
+    assert frames == [(merged_sha, "merged", 7)]
+
+
+def test_settle_batch_walks_the_refs_once_for_two_records(repo, fresh_kept, monkeypatch):
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    git("checkout", "-q", "master", cwd=repo)
+    git("checkout", "-qb", "s2-feature", cwd=repo)
+    commit(repo, "feat: b", session="s2")
+    r1 = dict(_kept_record(repo, "s1"), stamp="stale-1")
+    r2 = dict(_kept_record(repo, "s2"), stamp="stale-2")
+    calls = count_git(monkeypatch)
+    session_commits.settle_batch([("s1", r1), ("s2", r2)])
+    # One refs read for both records, and one reachability walk for the union
+    # of their commits. The per-record path paid one walk per record; the
+    # remote probe short-circuits here because the fixture has no remote.
+    assert calls.count("for-each-ref") == 1
+    assert calls.count("rev-list") == 1
+
+
+def test_a_failed_batch_leaves_the_record_to_the_per_record_settle(
+        repo, fresh_kept, monkeypatch):
+    """The half-answer case: the batched reachability read returns None, so
+    no stamp is advanced and the per-record settle that follows still
+    decides the state (claunch-9d4ll)."""
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    sha = _full_sha(repo)
+    record = _kept_record(repo, "s1")
+    stale = dict(record, stamp="stale")
+    real = session_commits._states_of
+    monkeypatch.setattr(session_commits, "_states_of", lambda *args, **kw: None)
+    assert session_commits.settle_batch([("s1", stale)]) == {}
+    monkeypatch.setattr(session_commits, "_states_of", real)
+    settled, changed = session_commits._settle(stale, None)
+    assert changed and _row_states(settled) == [(sha, "local")]
+
+
+def test_inside_a_build_two_settles_read_the_refs_once(repo, fresh_kept, monkeypatch):
+    """claunch-9d4ll: the settle joins the build's refs, so a repository is
+    read once per build however many records settle in it."""
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    r1 = dict(_kept_record(repo, "s1"), stamp="stale-1")
+    r2 = dict(_kept_record(repo, "s1"), stamp="stale-2")
+    calls = count_git(monkeypatch)
+    session_commits.begin_poll()
+    try:
+        session_commits.settle_batch([("s1", r1)])
+        session_commits.settle_batch([("s1", r2)])
+        assert calls.count("for-each-ref") == 1
+    finally:
+        session_commits.end_poll()
+
+
+def test_a_build_sees_a_merge_the_60s_refs_window_would_hide(
+        repo, fresh_kept, monkeypatch):
+    """The invalidation key has to be read fresh: the 60 s ``_kept_refs``
+    window outside a build would keep serving pre-merge refs and leave the
+    stamp where it was (claunch-9d4ll)."""
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    sha = _full_sha(repo)
+    record = _kept_record(repo, "s1")
+    common = session_commits._common_dir(str(repo))
+    before = session_commits._refs(common)
+    monkeypatch.setitem(session_commits._kept_refs, common,
+                        (time.monotonic() + 60.0, before))
+    git("checkout", "-q", "master", cwd=repo)
+    git("merge", "-q", "--no-ff", "-m", "Merge s1", "s1-feature", cwd=repo)
+    # Outside a build the window still serves the old refs, as before.
+    assert session_commits.settle_batch([("s1", record)]) == {}
+    # Inside the build the merge is read and the stamp advances.
+    session_commits.begin_poll()
+    try:
+        batch = session_commits.settle_batch([("s1", record)])
+    finally:
+        session_commits.end_poll()
+    assert _row_states(batch["s1"]) == [(sha, "merged")]
+
+
+def test_a_moved_ref_re_marks_only_when_the_stamp_moved(repo, fresh_kept, monkeypatch):
+    """The stamp is the invalidation key: the same refs make the batch do
+    nothing, a ref move (read after the 60 s window) re-marks and advances
+    the key (claunch-9d4ll)."""
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    sha = _full_sha(repo)
+    record = _kept_record(repo, "s1")
+    assert _row_states(record) == [(sha, "local")]
+    assert session_commits.settle_batch([("s1", record)]) == {}
+    git("checkout", "-q", "master", cwd=repo)
+    git("merge", "-q", "--no-ff", "-m", "Merge s1", "s1-feature", cwd=repo)
+    monkeypatch.setattr(session_commits, "_kept_refs", {})  # the refs window expired
+    batch = session_commits.settle_batch([("s1", record)])
+    assert _row_states(batch["s1"]) == [(sha, "merged")]
+    assert batch["s1"]["stamp"] != record["stamp"]
+    assert session_commits.settle_batch([("s1", batch["s1"])]) == {}
+
+
+def test_prime_rails_settles_the_page_before_the_rows(repo, fresh_kept, monkeypatch):
+    """The list's prime marks the page's records once per repository, and the
+    per-row path that follows finds the stamp current and runs no git
+    (claunch-9d4ll)."""
+    from types import SimpleNamespace
+
+    from claude_launcher.daemon import exited_rows
+
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    sha = _full_sha(repo)
+    record = _kept_record(repo, "s1")
+    exited_rows._save_rail("s1", dict(record, stamp="stale"))
+    session = SimpleNamespace(
+        exited=True, archived_at=None, created_at="c-s1", exited_at="e-s1",
+        sdef=SimpleNamespace(name="s1"))
+    exited_rows._rails.pop("s1", None)
+    calls = count_git(monkeypatch)
+    exited_rows.prime_rails([session])
+    saved = exited_rows._load_rail("s1")
+    assert [(r["sha"], r["state"]) for r in saved["rows"]] == [(sha, "local")]
+    # The fixture has no remote, so the unpushed probe answers without git and
+    # the one reachability walk is the whole cost.
+    assert calls.count("rev-list") == 1
+    calls.clear()
+    again, changed = session_commits.kept_rail(
+        saved, "s1", created_at="c-s1", exited_at="e-s1",
+        cwds=[str(repo)], prs=None)
+    assert (again, changed) == (saved, False)
+    assert calls == []
+
+
+def test_prime_rails_reports_the_rows_it_primed(repo, fresh_kept):
+    """``prime.rows`` in the list profile is the number of kept records the
+    build handed to the batch settle (claunch-9d4ll): the ended rows whose
+    records are current, and nothing for a page of live sessions."""
+    from types import SimpleNamespace
+
+    from claude_launcher.daemon import exited_rows
+
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    record = _kept_record(repo, "s1")
+    exited_rows._save_rail("s1", dict(record, stamp="stale"))
+    session = SimpleNamespace(
+        exited=True, archived_at=None, created_at="c-s1", exited_at="e-s1",
+        sdef=SimpleNamespace(name="s1"))
+    exited_rows._rails.pop("s1", None)
+    assert exited_rows.prime_rails([session]) == 1
+    live = SimpleNamespace(
+        exited=False, archived_at=None, created_at="c-s2", exited_at=None,
+        sdef=SimpleNamespace(name="s2"))
+    assert exited_rows.prime_rails([live]) == 0
+
+
+def test_prime_rails_reads_a_record_without_holding_the_module_lock(
+        repo, fresh_kept, monkeypatch):
+    """The first build after a restart loads every kept record; those disk
+    reads happen outside the module lock, which a poll queued behind the
+    build would otherwise wait on (claunch-9d4ll)."""
+    from types import SimpleNamespace
+
+    from claude_launcher.daemon import exited_rows
+
+    commit(repo, "chore: base")
+    git("checkout", "-qb", "s1-feature", cwd=repo)
+    commit(repo, "feat: a", session="s1")
+    record = _kept_record(repo, "s1")
+    exited_rows._save_rail("s1", dict(record, stamp="stale"))
+    session = SimpleNamespace(
+        exited=True, archived_at=None, created_at="c-s1", exited_at="e-s1",
+        sdef=SimpleNamespace(name="s1"))
+    exited_rows._rails.pop("s1", None)
+    held: list = []
+    original = exited_rows._load_rail
+
+    def load(name):
+        held.append(exited_rows._lock.locked())
+        return original(name)
+
+    monkeypatch.setattr(exited_rows, "_load_rail", load)
+    exited_rows.prime_rails([session])
+    assert held and not any(held)
+
+
+# --------------------------------------------------------------------------- #
 # a rebased-away commit is superseded (claunch-rqtpe)
 # --------------------------------------------------------------------------- #
 def rebased(repo):

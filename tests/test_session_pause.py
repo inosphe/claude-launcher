@@ -99,7 +99,10 @@ def test_pause_api_partitions_the_records_and_resumes_only_the_paused(home, tmp_
             assert await names("paused") == ["a0", "a1"]
             assert await names("killed") == ["k0"]
             assert await names("active") == []
-            assert await names("current") == ["a0", "a1", "k0"]
+            # The rail's live partition leaves the exited rows out
+            # (claunch-9d4ll); an explicit state still answers them.
+            assert await names("current") == []
+            assert await names("all") == ["a0", "a1", "k0"]
             response = await client.get(
                 "/api/sessions?view=rail&state=paused", headers=headers
             )

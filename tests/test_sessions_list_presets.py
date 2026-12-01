@@ -236,7 +236,9 @@ def test_an_ended_row_drops_the_aggregates_a_live_row_keeps(home, tmp_path, monk
             client, get = await _client(mgr)
             try:
                 rows = _by_name(await get("/api/sessions"))
-                railed = _by_name(await get("/api/sessions?view=rail"))
+                # state=all: the rail's live poll leaves ended rows out now
+                # (claunch-9d4ll); this check is about the row's projection.
+                railed = _by_name(await get("/api/sessions?view=rail&state=all"))
                 every = _by_name(await get("/api/sessions?state=all"))
             finally:
                 await client.close()
