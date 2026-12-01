@@ -340,3 +340,104 @@ def test_fields_all_is_the_only_extra_name_and_an_unknown_one_still_400s(home):
     with pytest.raises(QueryError) as caught:
         Query.parse({"fields": "everything"})
     assert "all" in str(caught.value)
+
+
+# --------------------------------------------------------------------------- #
+# the rail row carries the actor keys, and names no projection (claunch-w8pwm.1/.2)
+# --------------------------------------------------------------------------- #
+def test_the_rail_row_carries_the_actor_keys(home, tmp_path, monkeypatch):
+    """``?view=rail`` rows carry ``created_by``/``ended_by``/``hold_pinned_at``.
+
+    The rail draws "spawned by X" / "killed by X" from the two actors and
+    "hold (pinned)" from the timestamp, and each helper returns an empty
+    string for a missing key -- so while ``RAIL_FIELDS`` left them out the
+    rail drew none of the three while the record held all of them
+    (claunch-w8pwm.1). The ``?project=`` filter draws the same rail twice
+    (gds6), so it must answer the same key set.
+    """
+    _register_py_harness()
+    monkeypatch.setattr(api.work_checkout, "of", lambda sdef, infer=True: str(tmp_path))
+    maker = {"kind": "agent", "name": "lead"}
+    ender = {"kind": "user", "via": "web"}
+
+    async def run():
+        mgr = _manager()
+        live = mgr.create(SessionDef(name="live", harness="py", cwd=str(tmp_path),
+                                     project="claunch", created_by=maker))
+        try:
+            await _wait_screen(live, "READY")
+            await live.wait_for("idle", timeout=10.0, threshold=0.5)
+            # ``_dead`` takes the actor keys on the definition and the record
+            # separately: ``created_by`` rides ``SessionDef``, ``ended_by``
+            # and ``hold_pinned_at`` the record.
+            mgr._sessions["ended"] = DeadSession(
+                SessionDef(name="ended", harness="claude", cwd="/w",
+                           project="claunch", created_by=maker),
+                exit_code=0, ended_by=ender)
+            mgr._sessions["pinned"] = DeadSession(
+                SessionDef(name="pinned", harness="claude", cwd="/w",
+                           project="claunch", created_by=maker),
+                exit_code=0, held_at=T0, hold_pinned_at=T0)
+            client, get = await _client(mgr)
+            try:
+                railed = await get("/api/sessions?view=rail&state=all")
+                scoped = await get("/api/sessions?view=rail&state=all&project=claunch")
+            finally:
+                await client.close()
+        finally:
+            mgr.kill("live")
+        return railed, scoped
+
+    railed, scoped = asyncio.run(run())
+    rows = _by_name(railed)
+    assert sorted(rows) == ["ended", "live", "pinned"]
+    for name, row in rows.items():
+        assert {"created_by", "ended_by", "hold_pinned_at"} <= set(row), name
+        assert set(row) <= api.RAIL_FIELDS, name
+    # The values the rail draws from, not just the keys.
+    assert rows["ended"]["ended_by"] == ender
+    assert rows["ended"]["created_by"] == maker
+    assert rows["pinned"]["hold_pinned_at"] == T0
+    assert rows["live"]["ended_by"] is None
+    # The filtered path answers the same key set the unfiltered one does.
+    # ``storage`` is the one exception: the storage sampler attaches it to a
+    # row out of band, so it appears on whichever poll follows its sample.
+    assert sorted(_by_name(scoped)) == ["ended", "live", "pinned"]
+    for name, row in _by_name(scoped).items():
+        assert {"created_by", "ended_by", "hold_pinned_at"} <= set(row), name
+        missing = set(rows[name]) - set(row) - {"storage"}
+        assert not missing, (name, sorted(missing))
+
+
+def test_the_rail_answer_names_no_projection_even_with_fields_all(home, tmp_path, monkeypatch):
+    """``?view=rail&fields=all`` answers rail rows and carries no ``fields``.
+
+    The marker says which projection an answer applied. A rail answer applies
+    the rail's own cut whatever else is asked, so a marker reading "all" would
+    describe rows that are not the full row (claunch-w8pwm.2). A preset is the
+    one other shape: the route answers that preset's rows, so it keeps its
+    name in ``fields``.
+    """
+    _register_py_harness()
+    monkeypatch.setattr(api.work_checkout, "of", lambda sdef, infer=True: str(tmp_path))
+
+    async def run():
+        mgr = _manager()
+        _dead(mgr, "ended", project="claunch")
+        client, get = await _client(mgr)
+        try:
+            both = await get("/api/sessions?view=rail&fields=all&state=all")
+            plain = await get("/api/sessions?view=rail&state=all")
+            preset = await get("/api/sessions?view=rail&fields=picker&state=all")
+        finally:
+            await client.close()
+        return both, plain, preset
+
+    both, plain, preset = asyncio.run(run())
+    assert "fields" not in both
+    assert "fields" not in plain
+    assert sorted(_by_name(both)) == ["ended"]
+    assert set(_by_name(both)["ended"]) <= api.RAIL_FIELDS
+    # A preset is answered as that preset, so it keeps saying so.
+    assert preset["fields"] == "picker"
+    assert set(_by_name(preset)["ended"]) == set(session_listing.FIELD_PRESETS["picker"])
