@@ -623,7 +623,26 @@ CATEGORY_FAILED = "failed"
 
 
 def session_category(session) -> str:
-    """Which of the seven partitions ``session`` belongs to."""
+    """Which of the seven partitions ``session`` belongs to.
+
+    The single answer to that question, decided from the state fields alone
+    (``archived_at``, ``exited``, ``held_at``, ``delayed_at``, ``failed_at``,
+    ``paused_at``); it has no side effects and reads nothing else. Callers
+    span the whole session surface, and most ask it once per record they
+    serve: the ``StateLists`` index rebuild (``session_states``) and
+    ``api.py``'s page check compare against it, the ``/api/sessions`` rows
+    and the rail carry its answer as ``category``, ``in_state`` views and the
+    status boards partition by it, and the manager's transition judgment
+    (``manager.py``) and the daemon's background passes (auto-archive,
+    leader faults, mesh, observers, operators) call it directly.
+
+    Each call reads between one and five of the six fields: ``archived_at``
+    first, ``exited`` for everything else, then ``held_at`` and up to
+    ``delayed_at``/``failed_at``/``paused_at`` along the exited branches. The
+    fields are ``_StateField`` descriptors, so each read goes through
+    ``__get__`` (about 76 ns, claunch-tyuio.2.1); a caller walking a registry
+    pays those reads per row.
+    """
     if getattr(session, "archived_at", None):
         return CATEGORY_ARCHIVED
     if session.exited:
