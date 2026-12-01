@@ -357,6 +357,54 @@ def test_the_route_marks_parents_and_counts_per_state(home):
     _serve(mgr, body)
 
 
+def test_the_route_answers_several_projects_in_one_read(home):
+    """``?project=`` repeated answers the union of those projects
+    (claunch-k5m1o).
+
+    A screen that draws one list from two projects asked twice before this,
+    and the daemon assembled the rail once per call. The repeated argument is
+    the one request: rows carry their own ``project``, so the caller merges
+    nothing. One value answers what it always did, an unknown value answers
+    nothing, and a comma is part of a project name rather than a separator.
+    """
+    mgr = _manager()
+    _dead(mgr, "a", project="claunch", last_output_at=_stamp(2))
+    _dead(mgr, "b", project="default", last_output_at=_stamp(1))
+    _dead(mgr, "c", project="elsewhere", last_output_at=_stamp(3))
+
+    async def body(get):
+        status, both = await get(
+            "/api/sessions?state=current&project=claunch&project=default&limit=50")
+        assert status == 200
+        assert [r["name"] for r in both["sessions"]] == ["a", "b"]
+        assert {r["name"]: r["project"] for r in both["sessions"]} == {
+            "a": "claunch", "b": "default"}
+        assert both["total"] == 2
+
+        # one value is still the old answer
+        status, one = await get("/api/sessions?state=current&project=claunch&limit=50")
+        assert [r["name"] for r in one["sessions"]] == ["a"]
+
+        # an unknown project narrows rather than widening the read
+        status, unknown = await get(
+            "/api/sessions?state=current&project=claunch&project=nope&limit=50")
+        assert [r["name"] for r in unknown["sessions"]] == ["a"]
+
+        # a comma is part of the name, not a separator between two
+        status, comma = await get(
+            "/api/sessions?state=current&project=claunch,default&limit=50")
+        assert comma["sessions"] == []
+        assert comma["total"] == 0
+
+        # the rail view takes the same repeated argument (state=all keeps the
+        # exited fixture rows: the rail's own poll leaves them out)
+        status, rail = await get(
+            "/api/sessions?view=rail&state=all&project=claunch&project=default")
+        assert status == 200
+        assert [r["name"] for r in rail["sessions"]] == ["a", "b"]
+    _serve(mgr, body)
+
+
 def test_the_route_cwd_filter_keeps_a_session_that_moved_there(home, monkeypatch):
     mgr = _manager()
     _dead(mgr, "mover", cwd="/main", last_output_at=_stamp(1))

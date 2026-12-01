@@ -92,6 +92,11 @@ claunch-pxir7.2가 정한 목록 조회의 필터 순서, 페이지, 부모 표�
 
 - `?project=`는 범위(S)를 정한다. 다른 프로젝트의 부모는 범위 밖이므로
   `parent_state: other-project`가 붙는다.
+- `?project=`는 **반복할 수 있다**(`?view=rail&project=claunch&project=default`).
+  그러면 범위는 그 프로젝트들의 합집합이고, 응답은 한 번의 조립으로 나온다
+  (claunch-k5m1o). 값 안의 쉼표는 구분자가 아니라 프로젝트 이름의 일부다.
+  소비자(gds6 세션 패널)는 한 화면을 두 프로젝트에서 그릴 때 두 번이 아니라
+  한 번 부른다.
 - `?cwd=`는 범위를 정한 뒤 표시를 좁힌다. 다른 디렉터리의 부모는 범위 안에 있으므로
   `parent_not_listed`는 비고 `parent_off_page: true`가 붙는다.
 
