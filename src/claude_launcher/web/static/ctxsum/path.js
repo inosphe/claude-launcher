@@ -1630,11 +1630,12 @@ async function send(method, path, body) {
   if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
   return d;
 }
-// The notice line holds the picture's notes and the switch's save error: a
-// ledger frame redraws the picture, and the error stays until the next save
-// or read of the setting replaces it.
+// The notice line holds the picture's notes, the failed read's reason and the
+// switch's save error. Each lives in st, so a redraw or the other writer does
+// not wipe the rest: a read error stays until a read succeeds, a save error
+// until the next save or read of the setting.
 function drawNotice() {
-  const lines = (st.notes || []).concat(st.sumError ? [st.sumError] : []);
+  const lines = (st.notes || []).concat(st.readError ? [st.readError] : [], st.sumError ? [st.sumError] : []);
   const notice = $("#ap-notice");
   notice.hidden = !lines.length;
   notice.textContent = lines.join(" · ");
@@ -1685,10 +1686,11 @@ function refresh(parts) {
   reading = (async () => {
     try {
       await load(parts);
+      st.readError = "";
       draw();
     } catch (e) {
-      $("#ap-notice").hidden = false;
-      $("#ap-notice").textContent = `읽지 못했습니다: ${e.message}`;
+      st.readError = `읽지 못했습니다: ${e.message}`;
+      drawNotice();
     }
     st.refreshes = (st.refreshes || 0) + 1;
     env.root.dataset.booted = "1";

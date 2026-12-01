@@ -205,6 +205,7 @@ const server = http.createServer((req, res) => {
   const json = (obj) => { res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" }); res.end(JSON.stringify(obj)); };
   if (p.startsWith("/api/")) {
     log.push(p + url.search);
+    if (mode === "down") { res.writeHead(500, { "Content-Type": "application/json" }); res.end(JSON.stringify({ error: "daemon down" })); return; }
     const since = q("since"), until = q("until"), limit = q("limit") || 5000;
     if (p === "/api/attention/events") {
       if (mode === "trunc" && since <= T) {
@@ -881,6 +882,32 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
       await pg.waitForFunction(() => document.querySelector("#ap-notice").hidden && !document.querySelector("#ap-sum-on").disabled);
       assert.equal(await checked(), false);
       for (let i = errors.length - 1; i >= 0; i--) if (/status of 400/.test(errors[i])) errors.splice(i, 1);
+      await pg.close(); await c.close();
+    }
+
+    // 15. a failed read keeps its reason on the notice line (claunch-64kom):
+    // the summary switch's own read finishes after it and must not wipe it,
+    // and the next read that succeeds takes it away
+    {
+      mode = "down";
+      const c = await newCtx();
+      const pg = await open(c);
+      await pg.waitForFunction(() => window.attnPath && (window.attnPath.st.refreshes || 0) >= 1);
+      await pg.waitForTimeout(600);
+      const note = () => pg.$eval("#ap-notice", (e) => ({ hidden: e.hidden, text: e.textContent }));
+      let n = await note();
+      assert.equal(n.hidden, false, "the failed first read is told");
+      assert.match(n.text, /읽지 못했습니다: daemon down/);
+      await pg.click("#ap-reload");
+      await pg.waitForTimeout(600);
+      n = await note();
+      assert.match(n.text, /읽지 못했습니다: daemon down/, "the switch's read after a reload does not wipe the reason");
+      mode = "base";
+      const frames = await pg.evaluate(() => window.attnPath.st.refreshes || 0);
+      await pg.evaluate(() => window.attnPath.refresh());
+      await pg.waitForFunction((k) => (window.attnPath.st.refreshes || 0) > k, frames);
+      assert.equal(await pg.$eval("#ap-notice", (e) => e.hidden), true, "a read that succeeds clears the reason");
+      for (let i = errors.length - 1; i >= 0; i--) if (/status of 500/.test(errors[i])) errors.splice(i, 1);
       await pg.close(); await c.close();
     }
 
