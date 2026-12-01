@@ -34,6 +34,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlencode
 
 import pytest
 
@@ -661,6 +662,107 @@ def test_issue_axis_foreign_source_path_with_nothing_else_is_exit_2(gate, repos,
     assert "[?   ] issue" in out and "not a directory on this machine" in out
     assert "[?   ] session" in out and "[?   ] occupancy" in out
     assert "cannot tell" in out
+
+
+def _minted_by_embedded_board(db, *, workspace="", known=False, registered_at=None, board=""):
+    """An issue the embedded board minted: a db path, and what it declares.
+
+    This is every issue this machine's board carries -- ``br`` records no
+    ``source_repo_path`` here and the description has no workspace frontmatter
+    -- and it is what the two real rounds in claunch-iv1ad looked like from
+    the gate's side.
+    """
+    payload = _issue(registered_at or "", name=workspace, known=known, board=board)
+    payload["workspaces"] = (
+        [{"name": workspace, "path": str(registered_at)}] if registered_at and workspace else []
+    )
+    payload["db"] = db
+    return payload
+
+
+def test_issue_axis_derives_the_repository_from_the_board_database(gate, repos, capsys):
+    """The board's own path says which repository the round belongs to.
+
+    The round stands in a linked worktree of ``mine`` while the board answers
+    with ``mine/.beads/beads.db`` -- the shape this repository really has.
+    Compared after normalisation the two are the same repository, so the axis
+    measures instead of leaving the round to a person (claunch-iv1ad).
+    """
+    assert workspace_check.is_linked_worktree(str(repos["worktree"])) is True
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _minted_by_embedded_board(
+            str(repos["mine"] / ".beads" / "beads.db")),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
+    out = capsys.readouterr().out
+    assert "[ok  ] issue" in out
+    # The reader has to know the value was derived, not declared: both
+    # declared sources were empty.
+    assert "derived from the board database" in out
+
+
+def test_issue_axis_does_not_derive_while_a_declared_source_is_present(gate, repos, capsys):
+    """A declared workspace keeps the axis as it was, derivation aside.
+
+    The path above ``.beads`` names ``mine``, but the issue declares the
+    ``gds6`` workspace, registered at ``other``. A second, contradicting
+    source must not be allowed to settle that: the axis stays a mismatch
+    (claunch-iv1ad, parent condition b).
+    """
+    gate({
+        "/api/sessions/s1": _session(repos["other"]),
+        "/api/beads/claunch-aaaaa": _minted_by_embedded_board(
+            str(repos["mine"] / ".beads" / "beads.db"),
+            workspace="gds6", known=True, registered_at=repos["other"]),
+        workspace_check.ROSTER_PATH: _sessions(),
+    })
+    assert _run(workspace_check, cwd=repos["mine"]) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] issue" in out
+    assert "derived from the board database" not in out
+
+
+def test_issue_axis_does_not_derive_from_a_directory_that_is_not_a_repository(gate, repos, capsys):
+    """A ``.beads`` above nothing is not evidence of a repository.
+
+    A nested board (``<repo>/sub/.beads``) and a board a person pointed at
+    some other directory both put a ``.beads`` somewhere a repository is not.
+    Deriving there would report a wrong repository as ``ok``, so the axis
+    stays unmeasured and ``--board-cwd`` with an issue still exits 2
+    (claunch-iv1ad completion criterion 2).
+    """
+    sub = repos["mine"] / "sub"
+    (sub / ".beads").mkdir(parents=True)
+    query = urlencode({"cwd": str(repos["mine"]), "strict": "1"})
+    gate({
+        "/api/sessions/s1": _session(repos["mine"]),
+        "/api/beads/claunch-aaaaa": _minted_by_embedded_board(str(sub / ".beads" / "beads.db")),
+        f"/api/beads/claunch-aaaaa?{query}": _minted_by_embedded_board(str(sub / ".beads" / "beads.db")),
+        workspace_check.ROSTER_PATH: _sessions({"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"}),
+    })
+    assert _run(workspace_check, cwd=repos["worktree"], **{"board-cwd": repos["mine"]}) == 2
+    out = capsys.readouterr().out
+    assert "[?   ] issue" in out and "nothing to compare against" in out
+    assert "cannot tell" in out
+    # Without the board argument the same unmeasured axis leaves the verdict
+    # to the two axes that did speak.
+    assert _run(workspace_check, cwd=repos["worktree"]) == 0
+    assert "MATCH" in capsys.readouterr().out
+
+
+def test_issue_axis_derived_repository_still_mismatches_elsewhere(gate, repos, capsys):
+    """A derived repository is compared, not assumed: elsewhere is a failure."""
+    gate({
+        "/api/sessions/s1": _session(repos["other"]),
+        "/api/beads/claunch-aaaaa": _minted_by_embedded_board(
+            str(repos["mine"] / ".beads" / "beads.db")),
+        workspace_check.ROSTER_PATH: _sessions(),
+    })
+    assert _run(workspace_check, cwd=repos["other"]) == 1
+    out = capsys.readouterr().out
+    assert "[FAIL] issue" in out and "derived from the board database" in out
 
 
 def test_an_unregistered_workspace_name_falls_back_to_the_board(gate, repos, capsys):
