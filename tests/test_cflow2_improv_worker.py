@@ -1393,7 +1393,15 @@ def _asked(chart, wrapper):
 USER_CHOOSE_ALLOWED = frozenset({"test-continue-gate",
                                  # the person's disposition during the 30-minute
                                  # blocked wait (claunch-az237.6)
-                                 "blocked-disposition"})
+                                 "blocked-disposition",
+                                 # the moment a batch item ends non-ok
+                                 # (claunch-fmgx1, user decision): retry that
+                                 # item once in this round, or record WORK FAIL
+                                 # and send the batch's other commits to the
+                                 # landing path. Wrapped in a 300-second
+                                 # timeout whose expiry takes the fail branch,
+                                 # so an unattended round does not stop here.
+                                 "item-fail-gate"})
 
 
 def _integration_validation_run(tmp_path, *, review_step=False):
@@ -3091,7 +3099,7 @@ def _batch_step(doc, step_id):
     return found[0]
 
 
-def _batch_column_chart(doc):
+def _batch_column_chart(doc, after="peer-review"):
     """The real ``items-pass`` node from the canon, with its surroundings
     stubbed, called twice: ``full`` (a batch of two) then ``stack-only``.
 
@@ -3104,6 +3112,7 @@ def _batch_column_chart(doc):
     from claude_launcher.cflow2 import frontend, runtime
 
     ip = _batch_step(doc, "items-pass")
+    seed = _batch_step(doc, "item-cursor-seed")
     [clear] = [s for s in doc["procedures"]["worker-round"]["body"]
                if isinstance(s, dict) and s.get("id") == "batch-clear"]
 
@@ -3121,6 +3130,17 @@ def _batch_column_chart(doc):
                   # the engine rather than only the collection's contents
                   "peer-review": task_of("peer-review", doc["nodes"]["peer-review"],
                                          prompt="이 브랜치에 함께 실린 이슈: ${col.batch}"),
+                  # claunch-fmgx1: the item pass's fail is caught next to the
+                  # call. These two are the canon's own brief and record, with
+                  # their prompts stubbed so the test drives their values.
+                  "item-fail-brief": task_of("item-fail-brief",
+                                             doc["nodes"]["item-fail-brief"]),
+                  "item-fail-record": task_of("item-fail-record",
+                                              doc["nodes"]["item-fail-record"]),
+                  # the step after the items loop in the fail-path tests: the
+                  # landing path whose reachability is what claunch-fmgx1 fixes
+                  "land-stub": {"prompt": "land",
+                                "returns": {"ok": {"landed": "bool"}}},
                   # The item pass's report: the issues the pass carried beyond
                   # the claim issue (the canon asks for exactly this in
                   # ``commit``).
@@ -3129,6 +3149,8 @@ def _batch_column_chart(doc):
         "procedures": {
             "item": {"params": {"verify": {"type": "str", "default": ""}},
                      "body": ["item-task"]},
+            # the canon's own cursor procedure — the fail path reads its value
+            "item-cursor": doc["procedures"]["item-cursor"],
             "round-blocked-mark": {
                 "params": {"blocked": {"type": "bool", "default": False}},
                 "returns": {"ok": {"blocked": "bool"}},
@@ -3138,7 +3160,7 @@ def _batch_column_chart(doc):
                              "body": [{"id": "round-blocked-reset",
                                        "call": "round-blocked-mark",
                                        "with": {"blocked": False}},
-                                      clear, ip, "peer-review"]},
+                                      clear, seed, ip, after]},
         },
         "body": [{"id": "round-one", "call": "worker-round", "with": {"mode": "full"}},
                  {"id": "round-two", "call": "worker-round", "with": {"mode": "stack-only"}}],
@@ -3265,7 +3287,13 @@ def test_the_batch_column_wiring_in_the_canon():
 
     loop = _batch_step(doc, "items-pass")["cond"][0]["then"]["loop"]
     ids = [s.get("id") if isinstance(s, dict) else s for s in loop["do"]]
-    assert ids.index("batch-record") == ids.index("item") + 1, ids
+    # claunch-fmgx1: the call sits in a try of its own, so the recording node
+    # follows that try, not the call
+    assert ids.index("batch-record") == ids.index("item-pass") + 1, ids
+    [pass_] = [s for s in loop["do"] if isinstance(s, dict) and s.get("id") == "item-pass"]
+    [call_] = pass_["try"]
+    assert call_.get("id") == "item" and call_.get("call") == "item", call_
+    assert list(pass_["catch"]) == ["fail"], pass_["catch"]
     record = next(s for s in loop["do"] if isinstance(s, dict) and s.get("id") == "batch-record")
     foreach = record["cond"][0]["then"]["foreach"]
     assert foreach["in"] == "$result['item'].value.issues"
@@ -3274,7 +3302,9 @@ def test_the_batch_column_wiring_in_the_canon():
 
     # the old column is gone from every reader, and the pass is only a switch
     assert "result['items-pass'].value" not in text
-    assert text.count("${col.batch}") == 2
+    # three readers: the pr-submitted brief, the peer-review brief and the
+    # item-fail gate (claunch-fmgx1) — none of them a result slot
+    assert text.count("${col.batch}") == 3
     assert _batch_step(doc, "items-pass")["cond"][1] == {"else": []}
 
 
@@ -3318,9 +3348,10 @@ def test_the_batch_loops_maxima_keep_up_with_the_items_loop():
 def test_a_failed_item_pass_records_nothing(tmp_path, monkeypatch):
     """``batch-record`` reads ``$result['item'].value.issues`` — the run-wide
     result table keyed by node label, not a ``$prev`` binding. A pass whose
-    outcome is not ``ok`` stops the loop body's seq before that node, so the
-    failed pass records nothing and the previous pass's list is not pushed a
-    second time."""
+    outcome is not ``ok`` leaves that call's slot as ``{fail, null}``
+    (claunch-fmgx1: the fail is caught next to the call now, and the loop body
+    goes on to ``batch-record`` after the handler), so the failed pass records
+    nothing and the previous pass's list is not pushed a second time."""
     monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
 
     doc = _tracked_yaml(V2)
@@ -3348,11 +3379,222 @@ def test_a_failed_item_pass_records_nothing(tmp_path, monkeypatch):
                         {"issue": "BATCH-2", "n": 3}, **kw, now=nxt())
     assert [r["issue"] for r in st["collections"]["batch"]["items"]] == ["BATCH-1"]
 
-    # the next pass fails: nothing is recorded for it
+    # the next pass fails: the fail is caught next to the call (claunch-fmgx1),
+    # so the brief stands and nothing is recorded for the failed pass
     st = runtime.report(st["tasks"][0]["instance"], "fail",
                         {"reason": "the work did not land"}, **kw, now=nxt())
+    assert [t["label"].rsplit("/", 1)[-1] for t in st["tasks"]] == ["item-fail-brief"], st["tasks"]
     assert [r["issue"] for r in st["collections"]["batch"]["items"]] == ["BATCH-1"]
 
+
+# -- claunch-fmgx1: one item's fail does not skip the landing path ----------
+
+
+def _label(st, i=0):
+    return st["tasks"][i]["label"].rsplit("/", 1)[-1]
+
+
+def _to_failed_second_item(runtime, st, nxt, kw):
+    """Drive the batch chart to the moment the second item's pass fails:
+    pass 1 ok (the claim alone), queue-next -> next (item-intake BATCH-1),
+    pass 2 commits and records BATCH-1, queue-next -> next (item-intake
+    BATCH-2), pass 3 fails. So the round holds one landed item when the
+    failure arrives — the commits claunch-fmgx1 keeps on the landing path."""
+    st = runtime.report(st["tasks"][0]["instance"], "ok", {"issues": []}, **kw, now=nxt())
+    [ch] = st["choices"]
+    st = runtime.select(ch["instance"], "next", reason="a second issue is queued",
+                        **kw, now=nxt())
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issue": "BATCH-1", "n": 2}, **kw, now=nxt())
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issues": ["BATCH-1"]}, **kw, now=nxt())
+    [ch] = st["choices"]
+    st = runtime.select(ch["instance"], "next", reason="a third issue is queued",
+                        **kw, now=nxt())
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issue": "BATCH-2", "n": 3}, **kw, now=nxt())
+    st = runtime.report(st["tasks"][0]["instance"], "fail", None, **kw, now=nxt())
+    assert _label(st) == "item-fail-brief", st["tasks"]
+    return st
+
+
+def _failed_item_chart(tmp_path, monkeypatch, scope):
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    doc = _tracked_yaml(V2)
+    chart, runtime = _batch_column_chart(doc, after="land-stub")
+    kw = {"cwd": str(tmp_path), "scope": scope}
+    t = [1.0]
+
+    def nxt():
+        t[0] += 1
+        return t[0]
+
+    st = runtime.start(chart, caps={}, **kw, now=nxt())
+    return doc, runtime, st, kw, nxt, t
+
+
+def test_a_failed_batch_item_still_reaches_the_landing_path(tmp_path, monkeypatch):
+    """claunch-fmgx1 완료 기준 1. The second item's pass reports ``fail``.
+    The fail is caught next to that call, the person picks ``fail`` at the
+    gate, the item is recorded on the board — and the same batch's other
+    item commits still reach the next step of the round (here the landing
+    stub), instead of the whole round sequence aborting."""
+    doc, runtime, st, kw, nxt, _t = _failed_item_chart(tmp_path, monkeypatch, "fmgx1-fail")
+
+    st = _to_failed_second_item(runtime, st, nxt, kw)
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issue": "BATCH-2", "reason": "표적 테스트 red"}, **kw, now=nxt())
+    [gate] = st["choices"]
+    assert gate["label"].rsplit("/", 1)[-1] == "item-fail-gate"
+    assert gate["chooser"] == "user"
+    # the driver cannot answer it; a person does
+    with pytest.raises(runtime.FlowError):
+        runtime.select(gate["instance"], "fail", reason="mine", **kw, now=nxt())
+    st = runtime.select(gate["instance"], "fail", reason="다음 회차로 넘긴다",
+                        caller="user", **kw, now=nxt())
+    assert _label(st) == "item-fail-record", st["tasks"]
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issue": "BATCH-2", "reason": "표적 테스트 red"}, **kw, now=nxt())
+
+    # the landing path stands — the fail did not abort the round's sequence
+    assert _label(st) == "land-stub", st["tasks"]
+    # the item recorded before the failure is still in the batch column
+    assert [r["issue"] for r in st["collections"]["batch"]["items"]] == ["BATCH-1"]
+    # the failed item is not picked again in this round: the loop broke, so no
+    # third pass and no queue-next choice stands
+    assert st["choices"] == []
+    journal = runtime.journal(cwd=kw["cwd"], scope=kw["scope"])
+    fails = [e for e in journal if e.get("event") == "reported"
+             and e.get("outcome") == "fail"]
+    assert fails, "the item's fail is on the record"
+    recorded = [e for e in journal if e.get("event") == "reported"
+                and "item-fail-record" in (e.get("node") or "")]
+    assert recorded and recorded[-1]["value"]["issue"] == "BATCH-2", recorded
+
+
+def test_a_retried_item_runs_once_more_and_then_the_gate_is_skipped(tmp_path, monkeypatch):
+    """claunch-fmgx1: retry re-runs that item in the same round. The cursor's
+    ``retries`` is 1 after the pick, so a second fail goes straight to the
+    record and the landing path — the same failure does not put the person in
+    front of the same gate twice."""
+    doc, runtime, st, kw, nxt, _t = _failed_item_chart(tmp_path, monkeypatch, "fmgx1-retry")
+
+    st = _to_failed_second_item(runtime, st, nxt, kw)
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issue": "BATCH-2", "reason": "표적 테스트 red"}, **kw, now=nxt())
+    [gate] = st["choices"]
+    st = runtime.select(gate["instance"], "retry", reason="고칠 수 있다",
+                        caller="user", **kw, now=nxt())
+
+    # the item pass runs again in the same round
+    assert _label(st) == "item-task", st["tasks"]
+    assert st["data"]["current_item"] == {"issue": "BATCH-2", "retries": 1}
+    st = runtime.report(st["tasks"][0]["instance"], "fail", None, **kw, now=nxt())
+    assert _label(st) == "item-fail-brief", st["tasks"]
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issue": "BATCH-2", "reason": "같은 실패"}, **kw, now=nxt())
+
+    # at the cap: no gate, straight to the record and the landing path
+    assert _label(st) == "item-fail-record", st["tasks"]
+    assert st["choices"] == []
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issue": "BATCH-2", "reason": "같은 실패"}, **kw, now=nxt())
+    assert _label(st) == "land-stub", st["tasks"]
+
+
+def test_the_fail_gate_expires_into_the_fail_branch(tmp_path, monkeypatch):
+    """An unattended round must not stop at the gate: the 300-second timeout
+    takes the fail branch (record, then the landing path), never retry."""
+    doc, runtime, st, kw, nxt, t = _failed_item_chart(tmp_path, monkeypatch, "fmgx1-window")
+
+    st = _to_failed_second_item(runtime, st, nxt, kw)
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issue": "BATCH-2", "reason": "표적 테스트 red"}, **kw, now=nxt())
+    [gate] = st["choices"]
+    assert gate["chooser"] == "user"
+
+    t[0] += 400  # past the timeout's 300 seconds
+    runtime.wait_tick(now=t[0], **kw)
+    # the gate is gone and the fail branch stands on its own
+    assert [c["label"].rsplit("/", 1)[-1] for c in
+            runtime.status(cwd=kw["cwd"], scope=kw["scope"])["choices"]] == []
+    st = runtime.status(cwd=kw["cwd"], scope=kw["scope"])
+    assert _label(st) == "item-fail-record", st["tasks"]
+    st = runtime.report(st["tasks"][0]["instance"], "ok",
+                        {"issue": "BATCH-2", "reason": "표적 테스트 red"}, **kw, now=nxt())
+    assert _label(st) == "land-stub", st["tasks"]
+
+
+def test_the_item_fail_path_is_wired_next_to_the_call_and_leaves_the_batch_catch_alone():
+    """The definition-side contract (claunch-fmgx1). The batch try's catch set
+    is untouched — a ``fail`` there would send the round somewhere other than
+    the landing path — and the narrow try around ``call: item`` catches only
+    ``fail``, so blocked/held/tests-pending keep their existing routes."""
+    doc = _tracked_yaml(V2)
+
+    body = [s for s in doc["procedures"]["worker-round"]["body"]
+            if isinstance(s, dict) and s.get("id") == "round-body"][0]
+    [batch] = [s for s in body["cond"][-1]["else"] if s.get("id") == "batch"]
+    catch = batch["loop"]["do"]["catch"]
+    assert set(catch) == {"rework", "landed", "held", "blocked", "pr-submitted",
+                          "tests-pending"}, sorted(catch)
+
+    loop = _batch_step(doc, "items-pass")["cond"][0]["then"]["loop"]
+    ids = [s.get("id") if isinstance(s, dict) else s for s in loop["do"]]
+    # the cursor is seeded for every pass before the loop opens
+    try_steps = [s.get("id") if isinstance(s, dict) else s
+                 for s in batch["loop"]["do"]["try"]]
+    assert try_steps.index("item-cursor-seed") == try_steps.index("items-pass") - 1
+    [seed] = [s for s in batch["loop"]["do"]["try"]
+              if isinstance(s, dict) and s.get("id") == "item-cursor-seed"]
+    assert seed["call"] == "item-cursor" and seed["bind"] == "current_item"
+
+    cursor = doc["procedures"]["item-cursor"]
+    assert cursor["returns"]["ok"] == {"issue": "str", "retries": "int"}
+
+    [pass_] = [s for s in loop["do"] if isinstance(s, dict) and s.get("id") == "item-pass"]
+    assert list(pass_["catch"]) == ["fail"]
+    handler = pass_["catch"]["fail"]
+    assert handler[0] == {"seq": ["item-fail-brief"], "bind": "item_fail"}
+    [route] = [s for s in handler if isinstance(s, dict) and s.get("id") == "item-fail-route"]
+    [capped, else_] = route["cond"]
+    # no arithmetic and no `a or 0` in this language (`or` returns a bool):
+    # the retry branch writes exactly 1, and a fresh item's cursor has no
+    # `retries` key at all (null), so the cap check is equality with 1
+    assert capped["if"] == "$data.current_item.retries == 1"
+    assert capped["then"] == ["item-fail-record", {"break": "items"}]
+    [window] = else_["else"]
+    assert window["id"] == "item-fail-window"
+    timeout = window["timeout"]
+    assert timeout["seconds"] == 300
+    assert timeout["else"] == ["item-fail-record", {"break": "items"}]
+    [gate] = timeout["do"]
+    assert gate["id"] == "item-fail-gate"
+    choose = gate["choose"]
+    assert choose["chooser"] == ["user"]
+    retry, fail = choose["options"]["retry"], choose["options"]["fail"]
+    # retry moves the cursor to retries=1 and goes back to the same body
+    assert retry["then"] == [{"call": "item-cursor",
+                              "with": {"issue": "$data.item_fail.issue", "retries": 1},
+                              "bind": "current_item"},
+                             {"continue": "items"}]
+    assert fail["then"] == ["item-fail-record", {"break": "items"}]
+
+    # the next item's cursor is bound where item-intake is chosen
+    [q] = [s for s in loop["do"] if isinstance(s, dict) and s.get("id") == "queue-next"]
+    assert q["choose"]["options"]["next"]["then"] == \
+        {"seq": ["item-intake"], "bind": "current_item"}
+
+
+def test_the_wrapup_carries_each_batch_items_result():
+    """claunch-fmgx1 완료 기준 3: the round's final report says, item by item,
+    which commits landed and which item ended ``WORK FAIL`` (with the reason
+    read back from the board, not from memory)."""
+    doc = _tracked_yaml(V2)
+    wrapup = doc["nodes"]["wrapup"]
+    assert "항목별 결과" in wrapup["prompt"]
+    assert "WORK FAIL" in wrapup["prompt"]
+    assert "WORK FAIL" in wrapup["done_when"]
 
 
 # -- claunch-0b8dx: no round cap, end on every issue closed ------------------

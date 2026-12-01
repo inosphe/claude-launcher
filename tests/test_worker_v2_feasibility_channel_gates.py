@@ -79,7 +79,10 @@ def test_feasibility_opens_the_batch_before_the_items():
     [batch] = [s for s in rbody["cond"][-1]["else"] if s.get("id") == "batch"]
     steps = batch["loop"]["do"]["try"]
     ids = [s.get("id") if isinstance(s, dict) else s for s in steps]
-    assert ids.index("feasibility") + 1 == ids.index("items-pass")
+    # claunch-fmgx1 put the item cursor's seed between them; feasibility still
+    # opens the batch ahead of the items
+    assert ids.index("feasibility") < ids.index("item-cursor-seed") \
+        < ids.index("items-pass"), ids
 
 
 def test_landing_channel_stands_right_before_the_request():
