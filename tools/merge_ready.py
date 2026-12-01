@@ -106,10 +106,15 @@ same tree ``preview_land.py`` would leave. Without it the leader's
 branch goes back to a re-measurement there: the double run this was written to
 remove, one stage later. The gate writes it, not a worker-only flag, because a
 leader's write is the same pair and the same tree, and a flag would depend on a
-prompt line nobody may forget. The write is best effort: a failure prints one
-line and the verdict stays ``0``. It never replaces a ref for this tip built on
-a newer target. The ref is local, like every preview ref: a leader on another
-machine does not see it.
+prompt line nobody may forget. A write that fails because the environment names
+no commit identity is **not** absorbed into a ``ready`` answer: the receipt
+promised a baseline, the leader's check reads that ref, and the gate answers
+``2`` with the reason and the remedy (claunch-hq7aw -- measured as ``Author
+identity unknown`` in a daemon that starts without ``GIT_CONFIG_GLOBAL``, where
+the ref was silently missing and the verdict still said ``0``). A write that
+fails for any other reason keeps the verdict and prints its line, as it always
+did. It never replaces a ref for this tip built on a newer target. The ref is
+local, like every preview ref: a leader on another machine does not see it.
 
 A merge-train ref (claunch-ary2g.1.1) is accepted the same way:
 :func:`_train_covers` looks under ``refs/claunch/train/`` for a commit whose
@@ -179,6 +184,18 @@ from stale to conflicted would flip nothing and the daemon would say nothing.
 ``2`` keeps the meaning ``landed_check.py`` gave it so the two gates read
 alike, and ``4`` is new rather than a reuse so that no existing caller's
 reading of ``0``/``1``/``2``/``3`` changes.
+
+``2`` also answers one case the veto-less ready path used to swallow: a
+landing-tree receipt was the verdict, the preview ref that receipt stands
+for could not be written, **and the reason is that git resolves no commit
+identity here** (``Author identity unknown`` under a daemon with no
+``GIT_CONFIG_GLOBAL``, claunch-hq7aw). The branch side is fine, and the
+answer is still not one a landing can stand on: the leader's advance check
+reads that ref, and a ``ready`` that leaves it missing sends a worker to wait
+for a baseline that was never left. ``2`` routes to the human the identity
+belongs to, in every caller that already reads these codes, so no reader
+changes. Every *other* failed write keeps ``0`` and its printed line, as it
+always did -- the contract other gates read does not move with this.
 
 The same number is written into the output as its **last line** (``exit: 1``),
 because a gate is read through a pipe more often than not and a pipe throws
@@ -1468,17 +1485,38 @@ def _landing_measured(repo: Path, tip: str, target_tip: str):
     )
 
 
+def _identity_present(repo: Path) -> bool:
+    """Whether git can name an author here -- the exact question the write asks.
+
+    ``git var GIT_AUTHOR_IDENT`` is git's own check, so a failed name write can
+    be attributed to a missing identity rather than guessed at from the error
+    text. Only that cause raises the verdict (:func:`_record_landing_preview`);
+    every other reason a ref could not be left keeps ``0``, the contract the
+    other gates read (claunch-hq7aw review: the visibility is scoped to the
+    identity, not to the write).
+    """
+    return _git(repo, "var", "GIT_AUTHOR_IDENT").returncode == 0
+
+
 def _record_landing_preview(
     repo: Path, ref: str, tree: str, tip: str, target_tip: str
-) -> str:
+) -> Tuple[str, bool]:
     """Leave the preview ref a landing-tree receipt stands for (claunch-ary2g.2).
 
     Writes ``commit-tree <tree> -p <target_tip> -p <tip>`` at ``ref`` -- the
     parents in the order ``preview_land.py`` gives them -- so the leader's
     target-advance checks find the baseline a preview would have left. Keeps
     an existing ref built for this tip on a newer target (one whose other
-    parent descends from ``target_tip``). Best effort: returns the line to
-    print, and never raises.
+    parent descends from ``target_tip``).
+
+    Returns ``(line to print, whether the ref is now there)``. The write is
+    still never allowed to raise -- a verdict already reached must not die
+    on it -- and every other failure keeps the caller's ``ready`` exactly as
+    it was. The one case that does not is a missing git identity: until
+    claunch-hq7aw that returned the same-shaped line as a kept ref while the
+    caller answered ``ready``, so the leader's advance check looked for a
+    baseline the worker believed it had left. The caller asks
+    :func:`_identity_present` and turns that cause into ``CANNOT_TELL``.
     """
     try:
         existing = _resolve(repo, ref)
@@ -1491,18 +1529,21 @@ def _record_landing_preview(
                     repo, "merge-base", "--is-ancestor", target_tip, other
                 ).returncode == 0:
                     return (f"  preview ref {ref} kept: it merges this tip with a newer "
-                            f"target {other[:12]}")
+                            f"target {other[:12]}"), True
         made = _git(repo, "commit-tree", tree, "-p", target_tip, "-p", tip,
                     "-m", f"preview of {tip[:12]} on {target_tip[:12]} (landing receipt)")
         if made.returncode != 0 or not made.stdout.strip():
-            return f"  preview ref {ref} not written: commit-tree: {made.stderr.strip()}"
+            return (f"  preview ref {ref} not written: commit-tree: "
+                    f"{made.stderr.strip()}"), False
         commit = made.stdout.strip()
         updated = _git(repo, "update-ref", ref, commit)
         if updated.returncode != 0:
-            return f"  preview ref {ref} not written: update-ref: {updated.stderr.strip()}"
-        return f"  preview ref {ref} -> {commit[:12]} (the landing tree, for the advance check)"
-    except Exception as exc:  # the verdict is already decided; a write must not break it
-        return f"  preview ref {ref} not written: {exc}"
+            return (f"  preview ref {ref} not written: update-ref: "
+                    f"{updated.stderr.strip()}"), False
+        return (f"  preview ref {ref} -> {commit[:12]} (the landing tree, for the "
+                f"advance check)"), True
+    except Exception as exc:  # a verdict already reached must not die on this write
+        return f"  preview ref {ref} not written: {exc}", False
 
 
 def _swept_green(repo: Path, tip: str, target_tip: str):
@@ -2465,7 +2506,26 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         if ran_on:
             head.append(f"  {ran_on}")
         if branch_name != "HEAD":
-            head.append(_record_landing_preview(repo, ref, tree, tip, target_tip))
+            preview_line, written = _record_landing_preview(repo, ref, tree, tip, target_tip)
+            if not written and not _identity_present(repo):
+                # The receipt answered, but the baseline the leader's advance
+                # check reads is not there, and the reason is a missing git
+                # identity -- the daemon starts without GIT_CONFIG_GLOBAL, and
+                # ``commit-tree`` answered "Author identity unknown"
+                # (claunch-hq7aw). ``ready`` here would hand the worker a
+                # verdict its landing evidence does not stand behind. Any
+                # other reason for the failed write keeps the old contract.
+                print(preview_line, file=sys.stderr)
+                print(
+                    f"cannot tell: the landing tree {tree[:12]} was measured, but the "
+                    f"preview ref {ref} it stands for was not written -- {where}; git "
+                    f"resolves no commit identity here. Give the gate one "
+                    f"(GIT_AUTHOR_NAME/GIT_AUTHOR_EMAIL, or user.name/user.email in its "
+                    f"config) and measure again",
+                    file=sys.stderr,
+                )
+                return CANNOT_TELL
+            head.append(preview_line)
         return _ready(repo, args.checkout, branch_name, target, tip, head,
                       judged_base=target_tip)
 

@@ -107,7 +107,7 @@ from . import collections as col_mod
 from . import question as q_mod
 from . import resources as res_mod
 from .inputs import RULES_HEADER
-from claude_launcher import request_context
+from claude_launcher import git_identity, request_context
 
 ST_RUNNING = "running"
 ST_WAITING = "waiting_approval"
@@ -3833,6 +3833,30 @@ def _env_text(value: Any) -> str:
         return ""
 
 
+def engine_env() -> Dict[str, str]:
+    """The environment a cflow2 command runs with: the caller's environment,
+    plus a git identity when that environment resolves none.
+
+    The daemon starts without ``GIT_CONFIG_GLOBAL``, so a verification
+    command that writes a commit object -- ``tools/merge_ready.py`` leaving
+    the preview ref its landing receipt stands for -- failed with ``Author
+    identity unknown`` and the gate's answer lost its baseline without
+    saying so (claunch-hq7aw). Only the daemon fills it: a stdio server or
+    a CLI process carries the session's own environment, whose configured
+    identity must stay the session's (``claunch-ol3w0`` is that path).
+
+    This and :func:`claude_launcher.daemon.instance_manifest.engine_env`
+    are the engine's two environment seams (verify/``do: run`` here,
+    probes and v1 commands there); ``request_context.environ`` itself is not
+    one -- gh, reposync and the worktree helpers read it too, and a daemon
+    committer stamped on a session's rebase is exactly the leak this avoids.
+    """
+    env = request_context.environ()
+    if request_context.mode() == request_context.DAEMON:
+        git_identity.ensure_git_identity(env)
+    return env
+
+
 def verify_env(r: Run, iid: str, node: Optional[ir.Node] = None,
                data_names: Tuple[str, ...] = ()) -> Dict[str, str]:
     """The environment a verify command runs with: the process environment
@@ -3865,7 +3889,7 @@ def verify_env(r: Run, iid: str, node: Optional[ir.Node] = None,
     it out for the v1 verify and the v2 probe; this is the same rule for
     cflow2's verify, which was the one caller left out (claunch-v3d4i)."""
     node = node or r.node_of(iid)
-    env = request_context.environ()
+    env = engine_env()
     # The import stays inside the function, the way this module's other
     # daemon reaches do (:func:`default_probe_runner`): importing it at
     # module scope would make every ``cflow2`` user pay for a daemon module
@@ -12191,7 +12215,7 @@ def _run_effect(r: "Run", iid: str, node: ir.Node, body: Dict[str, Any],
     if not into:
         raise col_mod.CollectionError("run: needs 'into'")
     timeout = float(body.get("timeout") or RUN_TIMEOUT)
-    full_env = dict(request_context.environ())
+    full_env = engine_env()
     full_env.update(_value_env(r, iid))
     started = time.monotonic()
     timed_out = False

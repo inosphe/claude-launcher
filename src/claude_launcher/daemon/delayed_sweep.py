@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from ..delayed_sweep import BATCH_SETTLE, BATCH_SIZE, NOTIFIED, Queue, queue_policy
-from .. import config, store, test_window
+from .. import config, git_identity, store, test_window
 from . import instance_manifest, paths, pools, spawn_events
 from .session import delivery_wake
 
@@ -23,19 +23,13 @@ def _ensure_git_identity(env):
 
     The daemon has no GIT_CONFIG_GLOBAL, so tests that commit in scratch
     repositories fail with "Author identity unknown". A configured identity
-    is left alone.
+    is left alone. The rule is shared with the engine's own commands
+    (:func:`claude_launcher.git_identity.ensure_git_identity`, claunch-hq7aw);
+    this wrapper keeps the runner's name and the seam a test patches to hold
+    the lookup off the event loop.
     """
-    for key, var in (("user.name", "NAME"), ("user.email", "EMAIL")):
-        try:
-            found = subprocess.run(["git", "config", "--get", key], env=env,
-                                   capture_output=True, text=True, timeout=10)
-            resolved = found.returncode == 0 and found.stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            resolved = False
-        if not resolved:
-            value = "claunch delayed sweep" if var == "NAME" else "delayed-sweep@claunch.invalid"
-            env.setdefault("GIT_AUTHOR_" + var, value)
-            env.setdefault("GIT_COMMITTER_" + var, value)
+    git_identity.ensure_git_identity(env, name=git_identity.SWEEP_NAME,
+                                     email=git_identity.SWEEP_EMAIL)
 
 
 #: Live watching sessions at once, and the pause before a failed spawn is tried again.

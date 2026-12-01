@@ -48,7 +48,7 @@ from typing import Dict, List, Optional
 
 import yaml
 
-from .. import atomic, config
+from .. import atomic, config, git_identity
 from . import paths
 
 MANIFEST_NAME = "instance.yaml"
@@ -109,6 +109,14 @@ def engine_env(env: Dict[str, str], instance: Optional[str]) -> Dict[str, str]:
     dev server -- and every session that server later spawned -- on that
     daemon (claunch-7iub9: ``CLAUNCH_DAEMON=kimyori`` under a run driven from
     the default daemon).
+
+    The command also gets a commit identity when the environment resolves
+    none (:func:`claude_launcher.git_identity.ensure_git_identity`): the
+    daemon starts without ``GIT_CONFIG_GLOBAL``, so a probe that writes a
+    commit object -- ``tools/merge_ready.py`` leaving the landing preview ref
+    -- died with ``Author identity unknown`` (claunch-hq7aw). A configured
+    identity is left exactly as it is; this fills an absence, it never
+    chooses an author for a session.
     """
     out = dict(env)
     raw = out.get(PREV_ENV)
@@ -131,6 +139,7 @@ def engine_env(env: Dict[str, str], instance: Optional[str]) -> Dict[str, str]:
         out.pop(var, None)
     if instance:
         out[paths.INSTANCE_ENV] = instance
+    git_identity.ensure_git_identity(out)
     return out
 
 

@@ -1074,6 +1074,11 @@ def test_runner_env_has_no_empty_instance_and_always_a_git_identity(repo, tmp_pa
     asyncio.run(Clock(SimpleNamespace(), q).tick())
     env = seen[0]
     assert paths.INSTANCE_ENV not in env
+    # The runner keeps the name it always had: the rule is shared with the
+    # engine's own commands (git_identity.ensure_git_identity, claunch-hq7aw),
+    # the sweep's commits are still the sweep's.
+    assert env["GIT_AUTHOR_NAME"] == "claunch delayed sweep"
+    assert env["GIT_COMMITTER_EMAIL"] == "delayed-sweep@claunch.invalid"
     commit = subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "x"], cwd=repo,
                             env=env, capture_output=True, text=True)
     assert commit.returncode == 0, commit.stderr
