@@ -16,7 +16,9 @@ reads (:func:`~.access_gate.lookup`), and its ``enforced`` decides.
 are captured when the node starts and compared when it ends (D4). Only a
 change the node's declared effects do not permit is a violation:
 ``git.commit`` permits a new HEAD and index, ``git.branch`` a new HEAD and
-branch name, ``git.rebase`` and ``git.merge`` HEAD and index. Uncommitted
+branch name plus an index that materialises the new HEAD's tree (a normal
+checkout rewrites the index that way, claunch-ybc28), ``git.rebase`` and
+``git.merge`` HEAD and index. Uncommitted
 working-tree changes are never evidence (D4' -- where a co-writer exists,
 nobody can tell whose they are). A ``git.worktree`` node is exempt at entry
 and must leave the tree it started in as it found it (C).
@@ -37,7 +39,8 @@ _GIT_TIMEOUT = 10
 
 #: Effects that permit each fact the exit comparison looks at. A rebase and
 #: a merge rewrite HEAD and the index; a branch node switches HEAD and the
-#: checked-out branch name.
+#: checked-out branch name, and may also rewrite the index when the result is
+#: the new HEAD's tree (:func:`_branch_materialised`).
 HEAD_EFFECTS = frozenset({ir.EFFECT_GIT_COMMIT, ir.EFFECT_GIT_BRANCH,
                           ir.EFFECT_GIT_REBASE, ir.EFFECT_GIT_MERGE})
 BRANCH_EFFECTS = frozenset({ir.EFFECT_GIT_BRANCH})
@@ -73,9 +76,11 @@ def watches(node: Any) -> bool:
 
 
 def snapshot(path: str) -> Dict[str, str]:
-    """``{path, head, branch, index}`` of the checkout at ``path``; ``{}``
-    outside git. ``index`` is ``""`` when the index cannot be written to a
-    tree (an unresolved conflict); that side is then not compared."""
+    """``{path, head, head_tree, branch, index}`` of the checkout at ``path``;
+    ``{}`` outside git. ``head_tree`` is the tree of the checked-out commit
+    (``""`` when it cannot be read); ``index`` is ``""`` when the index cannot
+    be written to a tree (an unresolved conflict). Either empty side is then
+    not compared."""
     path = str(path)
     head = _git(path, "rev-parse", "--verify", "HEAD^{commit}")
     if not head:
@@ -83,9 +88,27 @@ def snapshot(path: str) -> Dict[str, str]:
     return {
         "path": _git(path, "rev-parse", "--show-toplevel") or path,
         "head": head,
+        "head_tree": _git(path, "rev-parse", "--verify", "HEAD^{tree}") or "",
         "branch": _git(path, "symbolic-ref", "--quiet", "--short", "HEAD") or "",
         "index": _git(path, "write-tree") or "",
     }
+
+
+def _branch_materialised(names: set, after: Dict[str, str]) -> bool:
+    """Whether an index change is just a checkout materialising the new HEAD's
+    tree.
+
+    ``git switch`` rewrites the index to the tree of the commit it switches
+    to, so a ``git.branch`` node that opens a branch from a base whose tree
+    differs from the current one changes the index on every normal checkout
+    (claunch-ybc28). That change is the checkout's own, not staged content:
+    it is permitted when ``after.index`` equals ``after.head_tree``. Staging
+    with ``git add`` moves the index away from HEAD's tree, and that is what
+    the guard must keep seeing (the following ``git.commit`` node would
+    otherwise carry the staging in).
+    """
+    return bool(names & BRANCH_EFFECTS and not names & INDEX_EFFECTS
+                and after.get("head_tree") and after.get("index") == after.get("head_tree"))
 
 
 def _short(value: str) -> str:
@@ -108,7 +131,7 @@ def compare(before: Dict[str, str], after: Dict[str, str],
         changes.append(f"branch {before.get('branch') or '(none)'} -> "
                        f"{after.get('branch') or '(none)'}")
     if before.get("index") and after.get("index") and before["index"] != after["index"] \
-            and not names & INDEX_EFFECTS:
+            and not names & INDEX_EFFECTS and not _branch_materialised(names, after):
         changes.append(f"index {_short(before['index'])} -> {_short(after['index'])}")
     return changes
 

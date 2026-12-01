@@ -243,6 +243,43 @@ def test_a_branch_node_may_switch_the_branch(home, repo, monkeypatch):
     assert not _state(wt, "w1").get("tree_violations")
 
 
+def _differing_base(main):
+    """A commit on master whose tree differs from the one ``side`` holds, so
+    a checkout of it rewrites the index (the claunch-ybc28 shape)."""
+    (main / "m.txt").write_text("m", encoding="utf-8")
+    _git(main, "add", "m.txt")
+    _commit(main, "master file")
+
+
+def test_a_branch_node_may_check_out_a_branch_whose_tree_differs(
+        home, repo, monkeypatch):
+    main, wt = repo
+    _differing_base(main)
+    tree_access.record_owner(str(wt), "w1", source="created")
+    _enforced()
+    _lookup(monkeypatch, {"w1": _info()})
+    _start(wt, TASK_BRANCH, driver="w1")
+    # a normal checkout materialises the new HEAD's tree into the index
+    _git(wt, "switch", "-q", "-c", "from-master", "master")
+    runtime.report("a", "ok", {}, cwd=str(wt), scope="w1", now=T0 + 1)
+    assert not _state(wt, "w1").get("tree_violations")
+
+
+def test_a_branch_node_that_stages_content_still_reports_the_index(
+        home, repo, monkeypatch):
+    main, wt = repo
+    _differing_base(main)
+    tree_access.record_owner(str(wt), "w1", source="created")
+    _enforced()
+    _lookup(monkeypatch, {"w1": _info()})
+    _start(wt, TASK_BRANCH, driver="w1")
+    _git(wt, "switch", "-q", "-c", "from-master", "master")
+    (wt / "s.txt").write_text("s", encoding="utf-8")
+    _git(wt, "add", "s.txt")          # index moves away from HEAD's tree
+    with pytest.raises(runtime.FlowError, match="index"):
+        runtime.report("a", "ok", {}, cwd=str(wt), scope="w1", now=T0 + 1)
+
+
 def test_uncommitted_changes_are_never_evidence(home, repo, monkeypatch):
     _main, wt = repo
     tree_access.record_owner(str(wt), "w1", source="created")
@@ -292,6 +329,28 @@ def test_compare_reads_only_what_the_effects_do_not_permit():
                          if not c.startswith("index")]
     # another checkout is another tree, not a change of this one
     assert tree_guard.compare(before, dict(after, path="/elsewhere"), []) == []
+
+
+def test_a_branch_switch_may_materialise_the_new_heads_tree():
+    before = {"path": "/r", "head": "a" * 40, "head_tree": "t1", "branch": "side",
+              "index": "t1"}
+    after = dict(before, head="b" * 40, head_tree="t2", branch="other", index="t2")
+    assert tree_guard.compare(before, after, ["git.branch"]) == []
+
+
+def test_a_branch_node_that_stages_content_is_not_a_materialisation():
+    before = {"path": "/r", "head": "a" * 40, "head_tree": "t1", "branch": "side",
+              "index": "t1"}
+    after = dict(before, head="b" * 40, head_tree="t2", branch="other", index="staged")
+    assert [c.split()[0] for c in tree_guard.compare(before, after, ["git.branch"])] == [
+        "index"]
+
+
+def test_a_branch_switch_without_a_head_tree_is_still_a_violation():
+    before = {"path": "/r", "head": "a" * 40, "branch": "side", "index": "t1"}
+    after = dict(before, head="b" * 40, branch="other", index="t2")
+    assert [c.split()[0] for c in tree_guard.compare(before, after, ["git.branch"])] == [
+        "index"]
 
 
 def test_snapshot_of_something_that_is_not_a_checkout_is_empty(tmp_path):
