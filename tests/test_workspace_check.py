@@ -343,14 +343,14 @@ def test_the_display_work_cwd_is_not_the_judgement(gate, repos, capsys):
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
         workspace_check.ROSTER_PATH: _sessions(
             {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
-            {"name": "s2", "cwd": str(repos["mine"]), "status": "idle",
+            {"name": "occ-other", "cwd": str(repos["mine"]), "status": "idle",
              "work_cwd": str(repos["worktree"])},
         ),
         workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 0
     out = capsys.readouterr().out
-    assert "[ok  ] occupancy" in out and "s2" not in out
+    assert "[ok  ] occupancy" in out and "occ-other" not in out
 
 
 def test_a_session_whose_location_record_is_the_worktree_occupies_it(gate, repos, capsys):
@@ -361,15 +361,15 @@ def test_a_session_whose_location_record_is_the_worktree_occupies_it(gate, repos
         "/api/beads/claunch-aaaaa": _issue(repos["mine"]),
         workspace_check.ROSTER_PATH: _sessions(
             {"name": "s1", "cwd": str(repos["worktree"]), "status": "busy"},
-            {"name": "s2", "cwd": str(repos["mine"]), "status": "idle",
+            {"name": "occ-other", "cwd": str(repos["mine"]), "status": "idle",
              "location": _loc(repos["worktree"])},
         ),
         workspace_check.TREES_PATH: _trees(repos["worktree"], owner="s1"),
-        "/api/sessions/s2/access": _access("rw"),
+        "/api/sessions/occ-other/access": _access("rw"),
     })
     assert _run(workspace_check, cwd=repos["worktree"]) == 1
     out = capsys.readouterr().out
-    assert "occupancy" in out and "s2" in out
+    assert "occupancy" in out and "occ-other" in out
 
 
 def test_an_exited_session_does_not_occupy_a_worktree(gate, repos, capsys):
