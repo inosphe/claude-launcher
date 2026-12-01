@@ -7011,3 +7011,65 @@ def test_the_issue_route_decides_only_the_started_issue(tmp_path, monkeypatch,
     else:
         assert labels == [] and [t["label"] for t in st["tasks"]] == ["wrapup"], st
         assert st["data"]["claim"] == {"how": "claimed", "issue": "claunch-aaaaa"}
+
+
+def test_a_task_node_with_do_run_still_waits_for_the_agent(tmp_path, monkeypatch):
+    """Why the pending-collect wiring cannot land yet (claunch-vrlus found it).
+
+    ``do: run`` executes at the node's enter, but the node that can carry a
+    ``run`` entry is a *task*, and a task is finished by an agent report --
+    a control node in a body may not declare the ``process.run`` effect the
+    checker requires. So binding a verdict to ``data`` and setting the row
+    inside one node still costs the agent turn the change was meant to
+    remove; the green path needs an engine-executed step. This test is the
+    evidence, so the follow-up cannot be closed as "already possible".
+    """
+    import json
+    import sys
+
+    from claude_launcher.cflow2 import runtime
+
+    monkeypatch.delenv("CLAUNCH_SESSION", raising=False)
+    d = tmp_path / "run"
+    d.mkdir()
+    script = d / "v.py"
+    script.write_text("print('{}')\n", encoding="utf-8")
+    doc = _tracked_yaml(V2)
+    doc.pop("spec", None)
+    node = doc["nodes"]["pending-verdict"] if "pending-verdict" in doc["nodes"] else None
+    assert node is None, "the wiring landed: rewrite this test as the zero-turn proof"
+    doc["nodes"]["probe"] = {
+        "title": "probe",
+        "effects": ["process.run"],
+        "do": [{"run": {"cmd": [f"'{sys.executable}'", f"'{script}'"], "into": "v",
+                         "parse": "json"}, "at": "enter"}],
+        "returns": {"ok": {}},
+    }
+    doc["body"] = [{"seq": ["probe"]}]
+    chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
+                                  resolve_include=layers.resolver())
+    kw = {"cwd": str(d), "scope": "probe", "now": 1.0}
+    runtime.start(chart, caps={}, **kw)
+    st = runtime.status(cwd=str(d), scope="probe")
+    assert st["status"] == "running" and [t["label"] for t in st["tasks"]] == ["probe"], st
+
+
+def test_a_definition_that_runs_a_command_checks_clean():
+    """A ``run`` entry names no collection; the checker used to resolve its
+    missing address and every definition with the vocabulary failed
+    (claunch-vrlus found it while wiring pending-collect)."""
+    doc = textwrap.dedent('''
+        cflow: 2
+        name: t
+        body:
+          - {seq: [a]}
+        nodes:
+          a:
+            title: t
+            effects: [process.run]
+            do:
+              - run: {cmd: ["'true'"], into: v, parse: line}
+                at: enter
+    ''')
+    findings = check.check(compile_text(doc))
+    assert [f.code for f in findings if f.level == "error"] == []
