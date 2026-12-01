@@ -155,8 +155,9 @@ def test_t4_settled_and_closed_asks_are_not_nudged(st, tmp_path, monkeypatch):
 CATEGORIES = {
     "s-live": "running", "s-hold": "hold", "s-delayed": "delayed",
     "s-paused": "paused", "s-killed": "killed", "s-archived": "archived",
+    "s-failed": "failed",
 }
-ENDED = ("s-paused", "s-killed", "s-archived")
+ENDED = ("s-paused", "s-killed", "s-archived", "s-failed")
 
 
 def _one_ask_each(st):
@@ -165,11 +166,12 @@ def _one_ask_each(st):
 
 
 def test_t8_an_ended_sessions_ask_is_not_nudged_again(st):
-    """A paused, killed or archived session has ended and cannot answer, so
-    its ask is not told again -- the question keeps waiting for an answer and
-    a resumed session is nudged again (claunch-evjml). A session that is still
-    going to answer (running) or that is queued to come back (hold, delayed)
-    keeps its schedule exactly as before."""
+    """A paused, killed, archived or failed session has ended and cannot
+    answer, so its ask is not told again -- the question keeps waiting for an
+    answer and a resumed session is nudged again (claunch-evjml; ``failed`` is
+    claunch-dq4e5). A session that is still going to answer (running) or that
+    is queued to come back (hold, delayed) keeps its schedule exactly as
+    before."""
     asks = _one_ask_each(st)
     sent = ask_nudge.tick(st, now=START + 30 * 60, category_of=CATEGORIES.get)
     nudged = {s["session"] for s in sent}
@@ -282,3 +284,46 @@ def test_t7_the_rail_carries_every_nudged_ask_of_a_session(st):
     rows = st.rail_nudges()["s1"]
     assert [r["seq"] for r in rows] == [a["seq"] for a in asks]
     assert all(r["count"] == 1 for r in rows)
+
+
+def test_t10_the_rail_leaves_out_an_ended_sessions_card(st):
+    """claunch-dq4e5: the card comes down for a session that has ended, not
+    only its nudge stopping. The rail takes the same lookup the tick uses
+    (``ask_nudge.session_categories``); a caller that gives none keeps every
+    row, and a name the lookup cannot resolve keeps its card -- unknown is
+    waited on, the same rule the tick follows."""
+    _one_ask_each(st)
+    # Every ask is nudged first (no lookup), so every card is up.
+    assert len(ask_nudge.tick(st, now=START + 30 * 60)) == len(CATEGORIES)
+    assert set(st.rail_nudges()) == set(CATEGORIES)
+
+    rows = st.rail_nudges(category_of=CATEGORIES.get,
+                          ended_categories=ask_nudge.ENDED_CATEGORIES)
+    assert set(rows) == {"s-live", "s-hold", "s-delayed"}
+    assert all(row["count"] == 1 for items in rows.values() for row in items)
+
+    def _unknown(_name):
+        raise RuntimeError("registry offline")
+
+    assert set(st.rail_nudges(category_of=_unknown,
+                              ended_categories=ask_nudge.ENDED_CATEGORIES)) == set(CATEGORIES)
+    assert set(st.rail_nudges(category_of=lambda _name: None,
+                              ended_categories=ask_nudge.ENDED_CATEGORIES)) == set(CATEGORIES)
+
+
+def test_t11_a_card_already_up_comes_down_when_the_session_ends(st):
+    """The request path re-asks the lookup on every poll: a session that ends
+    after its card went up loses the card on the next answer, without a tick
+    and without a thread write. The count of what stays matches what the same
+    answer carried before (claunch-dq4e5)."""
+    _one_ask_each(st)
+    ask_nudge.tick(st, now=START + 30 * 60)
+    before = st.rail_nudges(category_of=CATEGORIES.get,
+                            ended_categories=ask_nudge.ENDED_CATEGORIES)
+    assert "s-live" in before and before["s-live"][0]["count"] == 1
+
+    later = dict(CATEGORIES, **{"s-live": "failed"})
+    after = st.rail_nudges(category_of=later.get,
+                           ended_categories=ask_nudge.ENDED_CATEGORIES)
+    assert "s-live" not in after, "the card is down the poll after the session failed"
+    assert after["s-hold"] == before["s-hold"], "a live card keeps its count"

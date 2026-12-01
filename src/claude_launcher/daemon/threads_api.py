@@ -1451,7 +1451,15 @@ def install(app, store: Optional[thread_store.ThreadStore] = None):
         # A failed read says so (`nudges_error`) instead of answering with no
         # nudges: the dashboard takes a card down for an ask missing from the
         # answer, and a read error is not the ask having settled.
-        nudges, nerr = await call(threads.rail_nudges)
+        # A card for a session that has ended is not shown (claunch-dq4e5):
+        # the same lookup the nudge clock uses, so the tick and the rail agree
+        # on which sessions have ended. Without a manager both stay ``None``
+        # and every nudged ask keeps its card, as before.
+        from . import ask_nudge
+        nudges, nerr = await call(
+            threads.rail_nudges,
+            category_of=ask_nudge.session_categories(manager),
+            ended_categories=ask_nudge.ENDED_CATEGORIES)
         if not nerr and rows is not None:
             for session, items in (nudges or {}).items():
                 if session in rows:

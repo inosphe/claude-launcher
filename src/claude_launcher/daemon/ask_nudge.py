@@ -47,13 +47,15 @@ POLL = 60.0
 #: message time, so the cards that waited longest are the first nudged.
 PACE = {"strategy": "fibonacci", "max": thread_store.NUDGE_MAX}
 
-#: Session categories whose ask is not told again (claunch-evjml). A paused,
-#: killed or archived session has ended and cannot answer, so a nudge would
-#: only put the same card up again. The names are the ones
-#: ``daemon.session.session_category`` returns; running, hold and delayed
-#: sessions are still going to answer (or are queued to come back), so they
-#: keep their schedule exactly as before.
-ENDED_CATEGORIES = frozenset({"paused", "killed", "archived"})
+#: Session categories whose ask is not told again (claunch-evjml) and whose
+#: card the thread rail leaves out (claunch-dq4e5). A paused, killed, archived
+#: or failed session has ended and cannot answer, so a nudge would only put
+#: the same card up again. ``failed`` is a session that ended by itself
+#: (``daemon.session.CATEGORY_FAILED``) and is as final as a kill. The names
+#: are the ones ``daemon.session.session_category`` returns; running, hold and
+#: delayed sessions are still going to answer (or are queued to come back), so
+#: they keep their schedule exactly as before.
+ENDED_CATEGORIES = frozenset({"paused", "killed", "archived", "failed"})
 
 
 def interval(base: float, step: int) -> float:
