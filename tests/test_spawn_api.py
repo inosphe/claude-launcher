@@ -575,8 +575,8 @@ def test_the_policy_refuses_with_403_not_400(home, tmp_path):
     asyncio.run(run())
 
 
-def test_the_child_cap_spawns_anyway_and_says_so(home, tmp_path):
-    """The default at the cap: a 201 with the child in it, and a warning.
+def test_the_child_cap_spawns_anyway_without_a_warning(home, tmp_path):
+    """The default at the cap: a 201 with the child in it, and no warning.
 
     This is the whole point of the soft cap. A leader standing at 4/4 with a
     P0 to hand out gets the fifth worker on the same call it asked for it,
@@ -603,13 +603,7 @@ def test_the_child_cap_spawns_anyway_and_says_so(home, tmp_path):
             assert resp.status == 201
             body = await resp.json()
             assert body["session"]["name"] == "w2"
-            warnings = body["warnings"]
-            assert len(warnings) == 1
-            assert "spawn.max_children" in warnings[0]
-            # The axis the number is on, said where it is read: a roster that
-            # lists exited sessions shows more than this count, and folding
-            # the two together reads as a miscount in a correct filter.
-            assert "RUNNING" in warnings[0]
+            assert "warnings" not in body   # the cap is crossed silently
 
             # And the child is really there, holding a slot of its own.
             assert sorted(mgr.live_children("lead")) == ["w1", "w2"]

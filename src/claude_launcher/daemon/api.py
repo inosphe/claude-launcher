@@ -17761,8 +17761,9 @@ async def _spawn_child(request, parent: str, body: dict, *,
         return 400, {"error": f"bad spawn request: {exc}"}
     body_out = {"session": session.info(), "parent": parent, "name": session.sdef.name,
                 **result}
-    # Two sources of warnings meet here: the spawn policy's (a crossed child
-    # cap) collected before staging, and the onboarding legs' (a mesh that was
+    # Two sources of warnings meet here: the spawn policy's (such as a project
+    # default workspace the policy does not allow) collected before staging,
+    # and the onboarding legs' (a mesh that was
     # asked for and did not join, claunch-lrdva) carried on the report. Merged
     # rather than one overwriting the other — both are facts the caller has to
     # hear, and dropping either would make the other look like the whole story.

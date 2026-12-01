@@ -3987,15 +3987,14 @@ def register(sub) -> None:
     p_spawn.add_argument(
         "--over-limit", dest="over_limit", action="store_true", default=None,
         help="spawn past the parent's child cap (spawn.max_children). This "
-        "is what happens anyway -- the cap is soft and warns rather than "
-        "refusing -- so the flag only says it out loud",
+        "is what happens anyway -- the cap is soft and crossing it is "
+        "silent, with no warning -- so the flag only says it out loud",
     )
     p_spawn.add_argument(
         "--within-limit", dest="over_limit", action="store_false", default=None,
-        help="be REFUSED at the parent's child cap instead of warned past it "
+        help="be REFUSED at the parent's child cap instead of spawned past it "
         "-- the strict reading of spawn.max_children, which a fan-out loop "
-        "should be stopped dead by; the wizard asks the same question on its "
-        "Over limit row",
+        "should be stopped dead by",
     )
     p_spawn.add_argument("-s", "--name", help="child session name")
     p_spawn.add_argument(
