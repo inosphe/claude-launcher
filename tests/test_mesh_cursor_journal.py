@@ -13,12 +13,18 @@ What the tests below hold on to:
 
 * a delivery appends one line and leaves the snapshot alone, and a reload
   sees the position the write carried;
-* a line a crash cut in half is dropped with everything after it, and the
-  positions before it survive -- the last delivered one included;
+* a line a crash cut in half is dropped on its own: replay skips it, keeps
+  reading the lines after it, and rewrites the journal with the lines that
+  did parse, so the positions on both sides survive -- the last delivered one
+  included;
 * a death between the append and the next snapshot loses nothing, because
   the append is the durable record until the compaction folds it in;
 * compaction rewrites the snapshot first and truncates the journal second,
-  so a reload at any point in between reads the newer value;
+  so a reload at any point in between reads the newer value of every key the
+  journal named -- applied once from the snapshot, or twice when a line is
+  replayed onto it. A key moved in memory without being named is only in the
+  snapshot, and a stale journal line replayed onto it moves it back, which
+  asks for a re-delivery and loses no message;
 * the write is safe to call from a thread, which is what moving the delivery
   path off the event loop (claunch-oopm9) will need.
 """
