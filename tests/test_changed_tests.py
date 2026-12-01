@@ -86,6 +86,15 @@ def _partial_mode(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_budget(monkeypatch):
+    """These cases pin the run without a time budget; the budget cases say
+    ``--budget`` (claunch-hnv43). With it on, a partial run collects its
+    selection first, which the stand-in pytest of these cases does not
+    answer for."""
+    monkeypatch.setenv("CLAUNCH_TEST_BUDGET", "0")
+
+
+@pytest.fixture(autouse=True)
 def _fixed_environment(monkeypatch):
     monkeypatch.setattr(
         changed_tests, "environment_identity", lambda repo: dict(FAKE_ENVIRONMENT)
@@ -5852,3 +5861,315 @@ def _plain_grant():
             return None
 
     return Grant()
+
+
+# --------------------------------------------------------------------------- #
+# the time budget (claunch-hnv43)
+# --------------------------------------------------------------------------- #
+@pytest.fixture
+def budgeted(monkeypatch):
+    """A run with a budget of a few seconds that means what it says.
+
+    The fixed allowances (pass overhead, the reserves for a second pass and a
+    base run) are zeroed, the grant is one worker, and the duration sources
+    are whatever ``state["estimates"]`` holds -- nothing is read from disk.
+    """
+    for name in ("PASS_OVERHEAD_SECONDS", "RED_RESERVE_SECONDS", "BASE_RESERVE_SECONDS"):
+        monkeypatch.setattr(changed_tests, name, 0.0)
+    monkeypatch.setattr(changed_tests, "STOP_GRACE_SECONDS", 2.0)
+    _fake_grant(monkeypatch, lambda: None)
+    state = {"estimates": changed_tests.Estimates()}
+    monkeypatch.setattr(changed_tests, "load_estimates", lambda *a, **k: state["estimates"])
+    return state
+
+
+def _per_test(**seconds) -> "changed_tests.Estimates":
+    """Estimates of ``seconds`` a test for ``tests/test_<stem>.py``."""
+    return changed_tests.Estimates(receipt_modules={
+        f"tests/test_{stem}.py": (each * 20, 20) for stem, each in seconds.items()
+    })
+
+
+def _three_modules(repo: Path) -> list:
+    """test_mesh (rule 2), test_deploy_check (rule 2, declared critical) and
+    test_unrelated (rule 1, the change's own test module)."""
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _write(repo, "tools/deploy_check.py", "x = 2\n")
+    _write(repo, "tests/test_unrelated.py", "x = 2\n")
+    _write(repo, "tests/test_tree.yaml", json.dumps({"nodes": [
+        {"name": "gate", "modules": ["tests/test_deploy_check.py"], "importance": "critical"},
+    ]}))
+    return _select(repo)
+
+
+def _body(gate, repo, variant):
+    files = _select(repo)
+    path = changed_tests.receipt_path(
+        repo, changed_tests.worktree_tree(repo), files, gate.receipts, (), variant)
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+
+
+def test_the_budget_leaves_out_what_does_not_fit_and_keeps_critical(
+    repo, sampled_gate, budgeted, capsys
+):
+    files = _three_modules(repo)
+    assert files == ["tests/test_deploy_check.py", "tests/test_mesh.py",
+                     "tests/test_unrelated.py"]
+    # A sample of 6 tests a module, all 20 of the critical one: 60 s, 200 s, 6 s.
+    budgeted["estimates"] = _per_test(mesh=10, deploy_check=10, unrelated=1)
+    assert sampled_gate("--sampling", "--budget", "220") == 0
+    picked = {n.split("::")[0] for n in sampled_gate.state["picked"][0]}
+    assert picked == {"tests/test_deploy_check.py", "tests/test_unrelated.py"}
+    out = capsys.readouterr().out
+    assert "budget: left out 1 module(s)" in out and "tests/test_mesh.py  (6 test(s), 60s" in out
+    body = _body(sampled_gate, repo, "sampling:0.25+budget")
+    assert body["exit_code"] == 0
+    budget = body["budget"]
+    assert budget["verdict"] == changed_tests.BUDGET_TRIMMED
+    assert budget["dropped"] == {"tests/test_mesh.py": {
+        "tests": 6, "predicted_seconds": 60.0, "pass": "1",
+        "reason": "does not fit the budget"}}
+    first = budget["passes"][0]
+    assert first["forced"] == ["tests/test_deploy_check.py"]
+    assert first["predicted_seconds"] == 206.0 and first["whole_seconds"] == 266.0
+    assert first["actual_seconds"] is not None
+    assert body["reuse"]["selection"] == changed_tests.selection_key(
+        files, (), "sampling:0.25+budget")
+    assert _body(sampled_gate, repo, "sampling:0.25") is None, (
+        "a run the budget narrowed is not filed where the whole sample's verdict goes")
+
+
+def test_a_budget_narrowed_green_answers_only_a_budgeted_run(repo, sampled_gate, budgeted):
+    _three_modules(repo)
+    budgeted["estimates"] = _per_test(mesh=10, deploy_check=10, unrelated=1)
+    assert sampled_gate("--sampling", "--budget", "220") == 0
+    assert sampled_gate("--sampling", "--budget", "220") == 0
+    assert len(sampled_gate.runs()) == 1, "the same budgeted run stands on its receipt"
+    assert sampled_gate("--sampling", "--budget", "0") == 0
+    assert len(sampled_gate.runs()) == 2, "a run without the budget is wider and runs"
+    assert sampled_gate("--check", "--sampling", "--budget", "0") == 0
+
+
+def test_a_budget_that_leaves_nothing_out_keeps_the_key(repo, sampled_gate, budgeted, capsys):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert sampled_gate("--sampling", "--budget", "220") == 0
+    out = capsys.readouterr().out
+    assert "budget  : 220s from the window grant (cli;" in out
+    assert "priced at the default" in out, "no duration source knows these tests"
+    body = _body(sampled_gate, repo, "sampling:0.25")
+    assert body["budget"]["verdict"] == changed_tests.BUDGET_COMPLETE
+    assert body["budget"]["dropped"] == {}
+    first = body["budget"]["passes"][0]
+    assert first["default_estimate"] == ["tests/test_mesh.py"]
+    # 6 sampled tests at the default estimate.
+    assert first["predicted_seconds"] == 6 * changed_tests.DEFAULT_TEST_SECONDS
+
+
+def test_with_tail_and_full_run_without_a_budget(repo, gate, capsys):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    assert gate("--with-tail", "--budget", "5") == 0
+    assert "budget  : off (--with-tail)" in capsys.readouterr().out
+    body = next(gate.receipts.rglob("*.json"))
+    assert "budget" not in json.loads(body.read_text())
+    assert gate("--full", "--list", "--budget", "5") == 0
+    assert "budget  : off (--full)" in capsys.readouterr().out
+
+
+#: A pass that outlives a budget of a few seconds. ``FAILED`` names what it
+#: prints when SIGINT stops it, the way pytest prints its summary then.
+_SLOW_PASS = """\
+import signal, sys, time
+failed = sys.argv[1:2]
+def stop(*_):
+    for n in failed:
+        print("FAILED " + n + " - AssertionError: boom")
+    print(("1 failed" if failed else "no tests ran") + " in 1.0s", flush=True)
+    sys.exit(2)
+signal.signal(signal.SIGINT, stop)
+print("running", flush=True)
+time.sleep(60)
+"""
+
+
+def _slow_partial(monkeypatch, gate_dir: Path, failed=()):
+    def stub(files, *, basetemp=None, **_):
+        return [sys.executable, "-c", _SLOW_PASS, *failed]
+
+    monkeypatch.setattr(changed_tests, "build_command", stub)
+    monkeypatch.setattr(
+        changed_tests, "collect_nodeids",
+        lambda repo_, files, **k: [f"{f}::test_{i}" for f in files for i in range(3)],
+    )
+
+
+def test_a_run_past_the_budget_is_cut_off_and_cannot_tell(repo, gate, budgeted, monkeypatch, capsys):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _slow_partial(monkeypatch, repo)
+    budgeted["estimates"] = _per_test(mesh=0.01)
+    started = time.monotonic()
+    assert gate("--budget", "1.5") == changed_tests.CANNOT_TELL
+    assert time.monotonic() - started < 20, "stopped by the budget, not by the stub's 60 s"
+    out = capsys.readouterr().out
+    assert "budget: cannot tell" in out
+    body = _body(gate, repo, "budget")
+    assert body["exit_code"] == changed_tests.CANNOT_TELL
+    assert body["budget"]["verdict"] == changed_tests.BUDGET_CANNOT_TELL
+    assert body["budget"]["cut_off"] == "partial"
+    assert body["budget"]["passes"][0]["predicted_seconds"] == 0.0
+    assert not changed_tests.receipt_passes(body), "not green"
+    assert changed_tests.receipt_settles(body), "and not holding a landing back"
+    assert "cannot tell" in changed_tests.budget_note(body)
+    # The reviewer's door finds no green to stand on.
+    assert gate("--check", "--budget", "1.5") == changed_tests.CANNOT_TELL
+
+
+def test_a_failure_seen_before_the_cutoff_keeps_the_run_red(repo, gate, budgeted, monkeypatch, capsys):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _slow_partial(monkeypatch, repo, failed=["tests/test_mesh.py::test_1"])
+    budgeted["estimates"] = _per_test(mesh=0.01)
+    monkeypatch.setattr(changed_tests, "compare_with_base",
+                        lambda *a, **k: pytest.fail("no budget is left for the base"))
+    assert gate("--budget", "1.5") == 1
+    out = capsys.readouterr().out
+    assert "cut off after 1 failure(s) were seen; the run is red" in out
+    body = _body(gate, repo, "budget")
+    assert body["exit_code"] == 1
+    assert body["budget"]["verdict"] == changed_tests.BUDGET_RED
+    assert body["budget"]["base"] == "not run: budget spent"
+    assert changed_tests.failed_nodeids("\n".join(body["failures"])) == [
+        "tests/test_mesh.py::test_1"]
+    assert not changed_tests.receipt_settles(body)
+
+
+def _alive(pid: int) -> bool:
+    status = Path(f"/proc/{pid}/status")
+    try:
+        return "\nState:\tZ" not in status.read_text()
+    except OSError:
+        return False
+
+
+_STUBBORN_PASS = """\
+import pathlib, signal, subprocess, sys, time
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+pathlib.Path(sys.argv[1]).write_text(f"{child.pid}")
+base = [a for a in sys.argv if a.startswith("--basetemp=")][0].split("=", 1)[1]
+pathlib.Path(base).mkdir(parents=True, exist_ok=True)
+pathlib.Path(base, "claunch-junit.xml").write_text("<testsuites><testsuite>")
+print("running", flush=True)
+time.sleep(60)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="reads /proc")
+def test_a_pass_that_ignores_sigint_is_killed_with_its_group(
+    repo, gate, budgeted, monkeypatch, tmp_path
+):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    pidfile, basetemp = tmp_path / "child.pid", tmp_path / "bt"
+    monkeypatch.setattr(changed_tests, "STOP_GRACE_SECONDS", 0.5)
+    monkeypatch.setattr(
+        changed_tests, "build_command",
+        lambda files, **k: [sys.executable, "-c", _STUBBORN_PASS, str(pidfile),
+                            f"--basetemp={basetemp}"],
+    )
+    monkeypatch.setattr(changed_tests, "collect_nodeids",
+                        lambda repo_, files, **k: [f"{files[0]}::test_0"])
+    budgeted["estimates"] = _per_test(mesh=0.01)
+    assert gate("--budget", "1.5") == changed_tests.CANNOT_TELL
+    child = int(pidfile.read_text())
+    deadline = time.monotonic() + 5
+    while _alive(child) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _alive(child), "the pass's own child went with its group"
+    assert not (basetemp / changed_tests.JUNIT_REPORT).exists(), "a killed pass's junit is dropped"
+    body = _body(gate, repo, "budget")
+    assert body["module_seconds"] is None
+
+
+def test_the_second_pass_fits_what_the_first_left(repo, sampled_gate, budgeted, capsys):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    _write(repo, "tests/test_mesh_wire.py", "x = 1\n")
+    assert _select(repo) == ["tests/test_mesh.py", "tests/test_mesh_wire.py"]
+    # Pass 1 samples 6 of each (0.6 s + 60 s); pass 2 would run all 20 of
+    # each (2 s + 200 s) and keeps the failing module.
+    budgeted["estimates"] = _per_test(mesh=0.1, mesh_wire=10)
+    sampled_gate.state["fail"] = ["tests/test_mesh.py::test_00"]
+    assert sampled_gate("--sampling", "--budget", "150") == 0
+    first, second = sampled_gate.runs()
+    assert second["files"] == ["tests/test_mesh.py"]
+    body = _body(sampled_gate, repo, "sampling:0.25+budget")
+    assert body["pass"] == 2
+    assert body["budget"]["dropped"] == {"tests/test_mesh_wire.py": {
+        "tests": 20, "predicted_seconds": 200.0, "pass": "2",
+        "reason": "does not fit the budget"}}
+    assert [p["pass"] for p in body["budget"]["passes"]] == ["1", "2"]
+    assert body["budget"]["passes"][1]["forced"] == ["tests/test_mesh.py"]
+
+
+_SLOW_BASE = """\
+import pathlib, sys, time
+if pathlib.Path.cwd().resolve() != pathlib.Path(sys.argv[1]).resolve():
+    time.sleep(60)
+print("FAILED tests/test_mesh.py::test_old - AssertionError: boom")
+print("1 failed in 0.1s")
+raise SystemExit(1)
+"""
+
+
+def test_a_base_comparison_past_the_budget_is_cut_off(
+    repo, split_gate, budgeted, monkeypatch, capsys
+):
+    _write(repo, "src/pkg/mesh.py", "x = 2\n")
+    monkeypatch.setattr(
+        changed_tests, "build_command",
+        lambda files, **k: [sys.executable, "-c", _SLOW_BASE, str(repo)],
+    )
+    monkeypatch.setattr(changed_tests, "collect_nodeids",
+                        lambda repo_, files, **k: ["tests/test_mesh.py::test_old"])
+    budgeted["estimates"] = _per_test(mesh=0.01)
+    started = time.monotonic()
+    assert split_gate("--budget", "4") == 1, "the base could not say, so the failure is new"
+    assert time.monotonic() - started < 30
+    assert "base comparison: cut off at base" in capsys.readouterr().out
+    body = split_gate.receipt()
+    assert body["budget"]["base"] == "cut off"
+    assert "new_failures" not in body
+
+
+def test_estimates_prefer_a_tests_own_time_then_its_module_then_the_default():
+    est = changed_tests.Estimates(
+        tests={"tests/test_a.py::t1": 2.0, "tests/test_a.py::t2": 4.0,
+               "tests/test_b.py::t1": 1.0},
+        receipt_modules={"tests/test_b.py": (30.0, 10), "tests/test_c.py": (12.0, None)},
+    )
+    assert est.of_ids("tests/test_a.py", ["tests/test_a.py::t1"]) == (2.0, "sweep")
+    # A new test in a timed module: the module's mean in the sweep.
+    assert est.of_ids("tests/test_a.py", ["tests/test_a.py::t1", "tests/test_a.py::new"]) == (5.0, "sweep")
+    # A targeted receipt's mean per test answers before the sweep's mean.
+    assert est.of_ids("tests/test_b.py", ["tests/test_b.py::new"]) == (3.0, "receipt")
+    # A whole-module receipt is divided by this run's collection.
+    assert est.of_ids("tests/test_c.py", ["tests/test_c.py::x"] * 4) == (12.0, "receipt")
+    assert est.of_ids("tests/test_d.py", ["tests/test_d.py::x"] * 2) == (
+        2 * changed_tests.DEFAULT_TEST_SECONDS, "default")
+    assert est.of_module("tests/test_a.py") == (2, 6.0, "sweep")
+    assert est.of_module("tests/test_zz.py") == (0, changed_tests.DEFAULT_MODULE_SECONDS, "default")
+
+
+def test_estimates_read_module_seconds_from_the_newest_receipts(repo, tmp_path):
+    receipts = tmp_path / "receipts"
+    directory = changed_tests.receipts_dir(repo, receipts)
+    directory.mkdir(parents=True)
+    old = directory / "old.json"
+    old.write_text(json.dumps({"module_seconds": {"tests/test_a.py": 100.0}}))
+    os.utime(old, (1, 1))
+    (directory / "new.json").write_text(json.dumps({
+        "pass": 1, "module_seconds": {"tests/test_a.py": 6.0},
+        "sample": {"modules": {"tests/test_a.py": ["a", 3, 20]}},
+    }))
+    (directory / "base-x.json").write_text(json.dumps({"module_seconds": {"tests/test_b.py": 1.0}}))
+    est = changed_tests.load_estimates(repo, None, receipts)
+    assert est.receipt_modules == {"tests/test_a.py": (6.0, 3)}
+    assert est.receipts_read == 2
+    assert est.of_ids("tests/test_a.py", ["tests/test_a.py::x"]) == (2.0, "receipt")

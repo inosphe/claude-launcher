@@ -50,6 +50,15 @@ The sample is a function of the seed and the node id only, so the same seed
 over the same collection picks the same tests; the gate seeds with the tree
 hash, which keeps one tree's verdict stable and moves the sample with every
 edit.
+
+The time budget
+---------------
+``sampling`` and ``partial`` runs have a time budget (claunch-hnv43, default
+:data:`DEFAULT_BUDGET` seconds, :func:`resolve_budget`). :func:`fit_budget`
+keeps the modules whose predicted time fits it: ``critical`` modules always,
+then the rest in a fixed order (the caller's rank, then importance, then the
+seed), skipping a module that does not fit and trying the next. The gate
+cuts a run that still goes past the budget and records it as undecidable.
 """
 
 from __future__ import annotations
@@ -371,3 +380,119 @@ def repo_modules(repo: Path) -> List[str]:
 def env_mode_note(env: Optional[Mapping[str, str]] = None) -> str:
     env = os.environ if env is None else env
     return f"{MODE_ENV}={env.get(MODE_ENV, '')!r}, {CI_ENV}={env.get(CI_ENV, '')!r}"
+
+
+#: Environment variable for the targeted run's time budget, in seconds
+#: (claunch-hnv43). ``0`` or ``off`` turns the budget off.
+BUDGET_ENV = "CLAUNCH_TEST_BUDGET"
+#: The budget when neither the command line nor :data:`BUDGET_ENV` says
+#: (user decision 2026-12-01, claunch-hnv43).
+DEFAULT_BUDGET = 300.0
+_BUDGET_OFF = {"0", "off", "none", "no", "false"}
+
+
+def resolve_budget(cli: Optional[float], env: Mapping[str, str]) -> Tuple[Optional[float], str]:
+    """``(seconds, how)``: the budget this run uses, None when it is off.
+
+    The same order as :func:`resolve_mode`: the command line, then
+    :data:`BUDGET_ENV`, then :data:`DEFAULT_BUDGET`. ``0`` turns it off. A
+    value that is not a number of seconds is an error, not a fallback.
+    """
+    if cli is not None:
+        if cli < 0:
+            raise ValueError(f"--budget {cli:g} is negative")
+        return (None if cli == 0 else float(cli)), "cli"
+    named = (env.get(BUDGET_ENV) or "").strip().lower()
+    if named:
+        if named in _BUDGET_OFF:
+            return None, "env"
+        try:
+            value = float(named)
+        except ValueError:
+            raise ValueError(
+                f"{BUDGET_ENV}={env.get(BUDGET_ENV)!r} is not a number of seconds"
+            ) from None
+        if value < 0:
+            raise ValueError(f"{BUDGET_ENV}={env.get(BUDGET_ENV)!r} is negative")
+        return (None if value == 0 else value), "env"
+    return DEFAULT_BUDGET, "default"
+
+
+#: The order :func:`fit_budget` keeps non-critical modules in, by importance.
+_IMPORTANCE_ORDER = {"critical": 0, "high": 1, "normal": 2, "low": 3}
+
+
+def predict(seconds: float, modules: int, width: int, overhead: float) -> float:
+    """Predicted wall time of one pass: ``overhead`` plus the tests' own
+    seconds spread over the xdist width the pass runs with (one worker per
+    module at most, as ``build_command`` sets it). 0 for an empty pass."""
+    if modules <= 0:
+        return 0.0
+    return overhead + seconds / max(1, min(width, modules))
+
+
+@dataclass
+class Fit:
+    """What :func:`fit_budget` kept and what it left out."""
+
+    #: Kept modules, in the order they were kept (forced ones first).
+    kept: List[str]
+    #: module -> (tests, predicted seconds) for each module left out.
+    dropped: Dict[str, Tuple[int, float]]
+    #: Kept regardless of the target (``critical``, or the caller's ``keep``).
+    forced: List[str]
+    #: Predicted wall time of the kept modules, and of all of them.
+    predicted: float
+    whole: float
+
+
+def fit_budget(
+    costs: Mapping[str, Tuple[int, float]],
+    tree: Tree,
+    *,
+    target: float,
+    width: int,
+    overhead: float,
+    seed: str,
+    rank: Optional[Mapping[str, int]] = None,
+    keep: Iterable[str] = (),
+) -> Fit:
+    """Keep the modules of ``costs`` (module -> (tests, seconds)) that fit ``target``.
+
+    ``critical`` modules and ``keep`` are kept whatever they cost. The others
+    are tried in the order (``rank``, importance, seed) and each is kept when
+    the pass with it still fits; one that does not fit is left out and the
+    next is tried, so a large module does not shut out smaller ones behind
+    it. The same input and seed give the same answer.
+    """
+    rank = rank or {}
+    forced_set = set(keep) | {
+        m for m in costs if tree.node_for(m).importance == "critical"
+    }
+    forced = sorted(m for m in costs if m in forced_set)
+    rest = sorted(
+        (m for m in costs if m not in forced_set),
+        key=lambda m: (
+            rank.get(m, len(rank) + 1000),
+            _IMPORTANCE_ORDER.get(tree.node_for(m).importance, 2),
+            _rank(seed, m),
+        ),
+    )
+    kept = list(forced)
+    total = sum(costs[m][1] for m in forced)
+    dropped: Dict[str, Tuple[int, float]] = {}
+    for module in rest:
+        tests, seconds = costs[module]
+        if predict(total + seconds, len(kept) + 1, width, overhead) <= target:
+            kept.append(module)
+            total += seconds
+        else:
+            dropped[module] = (tests, round(seconds, 1))
+    whole = sum(seconds for _, seconds in costs.values())
+    return Fit(
+        kept=kept,
+        dropped=dict(sorted(dropped.items())),
+        forced=forced,
+        predicted=round(predict(total, len(kept), width, overhead), 1),
+        whole=round(predict(whole, len(costs), width, overhead), 1),
+    )

@@ -1059,6 +1059,41 @@ def tree_verdict_note(repo: Path, tree: Optional[str]) -> Optional[str]:
         return None
 
 
+def budget_note(receipt) -> Optional[str]:
+    """The line the targeted run's time budget adds to the evidence, or None.
+
+    ``receipt`` is a receipt dict or the path of one. A run the budget cut off
+    before any failure is not green and does not hold the landing back
+    (``changed_tests.receipt_settles``, claunch-hnv43); modules the budget
+    left out were not run. Either way the post-landing sweep judges them, and
+    this line keeps that from reading as a full measurement.
+    """
+    if isinstance(receipt, Path):
+        try:
+            receipt = json.loads(receipt.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    try:
+        return _load_changed_tests().budget_note(receipt)
+    except Exception:  # noqa: BLE001 - a note, never a reason to fail the gate
+        return None
+
+
+def tree_budget_note(repo: Path, tree: Optional[str]) -> Optional[str]:
+    """:func:`budget_note` of the newest targeted receipt for ``tree``, or None.
+
+    A preview or train ref is a commit; the receipt its measurement filed
+    under the landing tree says what the budget did to that measurement.
+    """
+    if not tree:
+        return None
+    try:
+        best = _load_changed_tests().newest_receipt(repo, tree)
+    except Exception:  # noqa: BLE001 - a note, never a reason to fail the gate
+        return None
+    return budget_note(best) if best is not None else None
+
+
 def _candidate_receipt(ct, repo: Path, tree: str, needed: set) -> Optional[Path]:
     """A passing targeted receipt for ``tree`` that ran at least ``needed``.
 
@@ -1076,7 +1111,7 @@ def _candidate_receipt(ct, repo: Path, tree: str, needed: set) -> Optional[Path]
             continue
         if not needed <= set(receipt.get("selection") or ()):
             continue
-        if ct.receipt_passes(receipt):
+        if ct.receipt_settles(receipt):
             return path
     return None
 
@@ -1278,6 +1313,9 @@ def _advance_from(
         judged = human_verdict_note(receipt)
         if judged:
             anchor += f" -- {judged}"
+        spent = budget_note(receipt)
+        if spent:
+            anchor += f" -- {spent}"
     lines.append(f"measured: {anchor}")
     if rerun:
         parts = []
@@ -1346,7 +1384,9 @@ def _landing_measured(repo: Path, tip: str, target_tip: str):
     * nothing was deselected;
     * its selection covers what the rules select for the candidate's paths on
       the landing tree (:func:`_candidate_receipt`, claunch-p5n);
-    * it passes (``changed_tests.receipt_passes``).
+    * it passes, or the time budget cut it off before any failure
+      (``changed_tests.receipt_settles``, claunch-hnv43; :func:`budget_note`
+      says so on the ready line).
 
     Like the preview ref it goes stale by itself: the target moving writes a
     different landing tree and a different base, and nothing matches.
@@ -1381,7 +1421,7 @@ def _landing_measured(repo: Path, tip: str, target_tip: str):
                 continue
             if not needed <= set(receipt.get("selection") or ()):
                 continue
-            if ct.receipt_passes(receipt):
+            if ct.receipt_settles(receipt):
                 return (tree, path), ""
     except Exception as exc:  # a bonus answer; a broken lookup must not break the gate
         return None, f"landing receipt lookup failed ({exc})"
@@ -2344,6 +2384,9 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         judged = tree_verdict_note(repo, _tree_of(repo, preview))
         if judged:
             head.append(f"  {judged}")
+        spent = tree_budget_note(repo, _tree_of(repo, preview))
+        if spent:
+            head.append(f"  {spent}")
         return _ready(repo, args.checkout, branch_name, target, tip, head,
                       judged_base=target_tip)
 
@@ -2356,6 +2399,9 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         judged = tree_verdict_note(repo, _tree_of(repo, train))
         if judged:
             head.append(f"  {judged}")
+        spent = tree_budget_note(repo, _tree_of(repo, train))
+        if spent:
+            head.append(f"  {spent}")
         return _ready(repo, args.checkout, branch_name, target, tip, head,
                       judged_base=target_tip)
 
@@ -2369,6 +2415,9 @@ def _answer(argv: Optional[List[str]] = None) -> int:
         judged = human_verdict_note(path)
         if judged:
             head.append(f"  {judged}")
+        spent = budget_note(path)
+        if spent:
+            head.append(f"  {spent}")
         if branch_name != "HEAD":
             head.append(_record_landing_preview(repo, ref, tree, tip, target_tip))
         return _ready(repo, args.checkout, branch_name, target, tip, head,

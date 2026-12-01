@@ -318,3 +318,82 @@ def test_sampled_pass_hands_pytest_an_argsfile():
     # separate job (claunch-ry8in); only the T2 sweep runs with no ``-m``.
     assert full[full.index("-m") + 1] == test_tiers.LIFTED_EXPR
     assert full[full.index("-n") + 1] == str(changed_tests.MAX_WORKERS)
+
+
+# -- the time budget (claunch-hnv43) -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "cli, env, expected",
+    [
+        (None, {}, (test_tree.DEFAULT_BUDGET, "default")),
+        (None, {"CLAUNCH_TEST_BUDGET": "120"}, (120.0, "env")),
+        (90.0, {"CLAUNCH_TEST_BUDGET": "120"}, (90.0, "cli")),
+        (0.0, {"CLAUNCH_TEST_BUDGET": "120"}, (None, "cli")),
+        (None, {"CLAUNCH_TEST_BUDGET": "off"}, (None, "env")),
+        (None, {"CLAUNCH_TEST_BUDGET": "0"}, (None, "env")),
+    ],
+)
+def test_the_budget_follows_the_command_line_then_the_environment(cli, env, expected):
+    assert test_tree.resolve_budget(cli, env) == expected
+
+
+@pytest.mark.parametrize("cli, env", [(-1.0, {}), (None, {"CLAUNCH_TEST_BUDGET": "five"}),
+                                      (None, {"CLAUNCH_TEST_BUDGET": "-3"})])
+def test_a_budget_that_is_not_seconds_is_an_error(cli, env):
+    with pytest.raises(ValueError):
+        test_tree.resolve_budget(cli, env)
+
+
+def _declared(critical=()):
+    return test_tree.parse_tree({"nodes": [
+        {"name": f"n{i}", "modules": [m], "importance": "critical"}
+        for i, m in enumerate(critical)
+    ]})
+
+
+def test_fit_keeps_critical_modules_past_the_target():
+    costs = {"tests/test_gate.py": (10, 500.0), "tests/test_a.py": (2, 5.0)}
+    fit = test_tree.fit_budget(
+        costs, _declared(["tests/test_gate.py"]), target=100, width=1,
+        overhead=0, seed="s",
+    )
+    assert fit.kept[0] == "tests/test_gate.py" and fit.forced == ["tests/test_gate.py"]
+    assert fit.dropped == {"tests/test_a.py": (2, 5.0)}, "nothing fits beside it"
+    assert fit.predicted == 500.0 and fit.whole == 505.0
+
+
+def test_fit_skips_a_module_that_does_not_fit_and_keeps_smaller_ones_after_it():
+    costs = {"tests/test_big.py": (40, 90.0), "tests/test_a.py": (4, 20.0),
+             "tests/test_b.py": (4, 20.0)}
+    rank = {"tests/test_a.py": 0, "tests/test_big.py": 1, "tests/test_b.py": 2}
+    fit = test_tree.fit_budget(costs, _declared(), target=60, width=1, overhead=10,
+                               seed="s", rank=rank)
+    assert fit.kept == ["tests/test_a.py", "tests/test_b.py"]
+    assert fit.dropped == {"tests/test_big.py": (40, 90.0)}
+    assert fit.predicted == 50.0
+
+
+def test_fit_spreads_the_seconds_over_the_width_it_will_run_with():
+    costs = {f"tests/test_{c}.py": (1, 40.0) for c in "abcd"}
+    narrow = test_tree.fit_budget(costs, _declared(), target=100, width=1, overhead=0, seed="s")
+    wide = test_tree.fit_budget(costs, _declared(), target=100, width=4, overhead=0, seed="s")
+    assert len(narrow.kept) == 2 and len(wide.kept) == 4
+    assert wide.predicted == 40.0
+
+
+def test_fit_is_the_same_for_a_seed_and_moves_with_it():
+    costs = {f"tests/test_{i:02d}.py": (1, 10.0) for i in range(20)}
+    one = test_tree.fit_budget(costs, _declared(), target=50, width=1, overhead=0, seed="a")
+    again = test_tree.fit_budget(costs, _declared(), target=50, width=1, overhead=0, seed="a")
+    other = test_tree.fit_budget(costs, _declared(), target=50, width=1, overhead=0, seed="b")
+    assert one.kept == again.kept and len(one.kept) == 5
+    assert set(one.kept) != set(other.kept)
+
+
+def test_fit_keeps_the_callers_keep_whatever_it_costs():
+    costs = {"tests/test_failed.py": (30, 300.0), "tests/test_other.py": (1, 1.0)}
+    fit = test_tree.fit_budget(costs, _declared(), target=10, width=1, overhead=0,
+                               seed="s", keep=["tests/test_failed.py"])
+    assert fit.kept == ["tests/test_failed.py"]
+    assert list(fit.dropped) == ["tests/test_other.py"]
