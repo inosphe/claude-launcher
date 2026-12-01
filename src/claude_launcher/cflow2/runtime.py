@@ -7983,9 +7983,13 @@ def _value_env(r: Run, iid: Optional[str]) -> Dict[str, str]:
     """``CFLOW2_*``, ``CFLOW_IN_*`` (the start inputs, overlaid by the params)
     and ``CFLOW_DATA_*`` (top-level data, scalars as text, the rest as JSON)
     for a probe."""
+    session = _probe_session(r)
     env = {"CFLOW2_RUN": str(r.state.get("run_id") or ""),
            "CFLOW2_SCOPE": str(r.state.get("scope") or ""),
-           store_mod.SESSION_ENV: _probe_session(r)}
+           store_mod.SESSION_ENV: session}
+    scratch = _session_scratch(session)
+    if scratch:
+        env[SCRATCH_ENV] = scratch
     rnd = _trigger_round(r)
     if rnd is not None:
         # The round the run is in, for a probe that compares it with a
@@ -8003,6 +8007,34 @@ def _value_env(r: Run, iid: Optional[str]) -> Dict[str, str]:
         if len(text) <= 64 * 1024:
             env[_data_env_name(name)] = text
     return env
+
+
+def _session_scratch(session: str) -> str:
+    """The session's own scratch directory, when it has one.
+
+    A probe runs with the daemon's environment plus what :func:`_value_env`
+    gives it, and the daemon has no session's ``CLAUNCH_SCRATCH``: a probe
+    that names ``$CLAUNCH_SCRATCH`` expanded it to the empty string, so
+    ``claunch gate targeted-done --done "$CLAUNCH_SCRATCH/…"`` asked about
+    ``""`` and answered ``cannot tell`` (2) without a word. A round's
+    tests-wait then counted three of those (90 s) and went ``undecidable``
+    while its targeted run was still going (claunch-6i9b3).
+
+    Only this one variable is added. A probe given the session's whole
+    environment would start depending on values no gate promises, and the
+    next session without them would fail somewhere else. A session whose
+    directory is not on disk gets nothing rather than a path that would not
+    write -- the gate's probe still cannot tell, and now says why.
+    """
+    if not session:
+        return ""
+    from ..daemon import paths as daemon_paths
+
+    try:
+        scratch = daemon_paths.session_scratch_dir(session)
+        return str(scratch) if scratch.is_dir() else ""
+    except (OSError, ValueError):
+        return ""
 
 
 def _probe_session(r: Run) -> str:
@@ -8052,6 +8084,10 @@ def _probe_ok(result: Any) -> Tuple[bool, Any]:
         return bool(result.get("ok")), result.get("output")
     return bool(result), None
 
+
+#: The session scratch directory a probe is given (see :func:`_session_scratch`).
+#: Named here so the gate that reads it and this module agree on one spelling.
+SCRATCH_ENV = "CLAUNCH_SCRATCH"
 
 PROBE_HOLDS = "holds"
 PROBE_NOT_YET = "not_yet"
