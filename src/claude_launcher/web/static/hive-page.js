@@ -229,7 +229,8 @@ globalThis.HivePage = (() => {
       add("현재", (v2.current || []).join(", "));
       add("대기", (v2.owed || []).join("\n"));
       if (v2.status === "error") add("error", v2.error);
-      const href = v2.scope && v2.cwd ? "#/wf/" + encodeURIComponent(`${v2.scope}|${v2.cwd}`) : "";
+      const href = typeof cflow2RailHref === "function" ? cflow2RailHref(v2)
+        : (v2.scope && v2.cwd ? "#/wf/" + encodeURIComponent(`${v2.scope}|${v2.cwd}`) : "");
       return { rows, href };
     }
     if (v1) {

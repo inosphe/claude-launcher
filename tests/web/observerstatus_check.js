@@ -49,6 +49,10 @@ const gatePending = env.gatePending;
 const loadThreadsSeen = () => env.seen;
 const cflow2RailMarkState = r => r.gated ? (r.blocking === false ? "optional" : "yours") : r.status === "done" ? "done" : "running";
 const cflow2RailLabel = r => r.gated ? "gated" : "label:" + r.status;
+// The run page's address, the way app.js draws it (cflow2RailHref): a row
+// with no cwd -- the poll's pointer for an ended session -- has none.
+const cflow2RailHref = r => r && r.scope && r.cwd
+  ? "#/wf/" + encodeURIComponent(r.scope + "|" + r.cwd) : "";
 const sessCflowGated = r => String(r.status).startsWith("waiting");
 const sessionRuns = s => env.runs.filter(r => r.scope === s.name);
 ` + nodeSrc + "\n" + accessors + "\n" + activity + "\n" + block + "\n" + action + `

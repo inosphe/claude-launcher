@@ -35,7 +35,14 @@ function subprocNode(tag, text, cls) {
 
 function subprocRailRow(name) {
   const cache = typeof cflow2RailCache === "object" && cflow2RailCache ? cflow2RailCache : {};
-  return name ? cache[name] || null : null;
+  const row = name ? cache[name] || null : null;
+  // The rail hands an ended session over as a pointer (four words, no `cwd`)
+  // until its whole row has been read. Such a row cannot answer a read
+  // addressed to the run's directory, and drawing a chip from it would send
+  // `cwd=undefined` to the daemon -- so it is "no run" here, the same answer
+  // a session without a v2 run gets (claunch-dkqvr.1).
+  if (row && typeof cflow2RailWhole === "function" && !cflow2RailWhole(row)) return null;
+  return row;
 }
 
 /* One open call as a short phrase and a tooltip. `fallback` is the fork that
