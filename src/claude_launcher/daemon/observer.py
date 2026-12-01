@@ -43,6 +43,7 @@ underlying task was resolved. Escape is a separate explicit keyboard action.
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import hashlib
 import json
@@ -852,6 +853,88 @@ class Observer:
                 "observe_pin": bool(getattr(session.sdef, "observe_pin", False))}
 
 
+#: Lifecycle categories a bare ``GET /api/observer`` leaves out
+#: (claunch-dszc0). Measured 2026-12-01 on the live daemon: of 5.33 MB and
+#: 8,019 rows, archived were 5,154 rows / 2.13 MB and killed 2,439 rows /
+#: 1.07 MB, so the two are 94.7% of the rows and 64.5% of the bytes. A reader
+#: that wants them names them: ``?include=killed,archived`` (or ``all``).
+LIFECYCLE_HIDDEN = ("killed", "archived")
+
+
+def _tokens(request, key):
+    """Every value of ``key``, split on commas and stripped.
+
+    Both spellings work -- ``?include=killed,archived`` and
+    ``?include=killed&include=archived`` -- because a caller that already
+    builds one comma list (the page) and one that repeats the key (the
+    route's own tests) should not disagree about what was asked.
+    """
+    return [tok.strip() for raw in request.query.getall(key, [])
+            for tok in str(raw).split(",") if tok.strip()]
+
+
+def include_set(request):
+    """The lifecycle categories this read keeps, or None for an unknown name."""
+    tokens = {tok.lower() for tok in _tokens(request, "include")}
+    unknown = tokens - set(LIFECYCLE_HIDDEN) - {"all"}
+    if unknown:
+        return None
+    return set(LIFECYCLE_HIDDEN) if "all" in tokens else tokens
+
+
+def limit_of(request):
+    """``?limit=`` as an int, None when absent; ValueError when malformed."""
+    raw = request.query.get("limit", "")
+    if raw == "":
+        return None
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError("limit must be an integer")
+    if value < 0:
+        raise ValueError("limit must not be negative")
+    return value
+
+
+def encode_cursor(after, index, include, ended):
+    """The page cursor: the last row's name, its index, and what it pinned.
+
+    ``after`` is the anchor -- a session that dies before it does not shift
+    the rows behind the cursor -- and ``index`` is the fallback for when the
+    anchor itself is removed. The lifecycle filter and ``ended`` are pinned
+    with it: a traversal that changed them midway would answer two different
+    sets, and the same session could come twice or not at all.
+    """
+    raw = json.dumps([after, index, sorted(include), bool(ended)],
+                     separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def decode_cursor(text):
+    try:
+        pad = "=" * (-len(text) % 4)
+        value = json.loads(base64.urlsafe_b64decode(text + pad).decode("utf-8"))
+        after, index, include, ended = value
+        if (not isinstance(after, str) or not isinstance(index, int)
+                or not isinstance(include, list) or not isinstance(ended, bool)):
+            raise TypeError
+        return after, index, {str(v) for v in include}, ended
+    except (ValueError, TypeError, UnicodeDecodeError):
+        raise ValueError("invalid cursor")
+
+
+def _cursor_of(request, limit, include, ended):
+    raw = request.query.get("cursor", "")
+    if not raw:
+        return None
+    if limit is None:
+        raise ValueError("cursor needs limit")
+    after, index, pinned, pinned_ended = decode_cursor(raw)
+    if pinned != include or pinned_ended != ended:
+        raise ValueError("cursor belongs to another filter")
+    return after, index
+
+
 def install(app):
     observer = Observer(app["manager"], app["mesh"])
     app["observer"] = observer
@@ -863,50 +946,92 @@ def install(app):
         # Exited sessions' timelines only when asked (``?ended=1``, the
         # page's 「종료된 세션 포함」).
         ended = request.query.get("ended", "") in ("1", "true", "yes")
+        include = include_set(request)
+        if include is None:
+            return web.json_response(
+                {"error": "include must name killed, archived or all"}, status=400)
+        try:
+            limit = limit_of(request)
+            cursor = _cursor_of(request, limit, include, ended)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         # api.json_response: UTF-8 rather than \uXXXX escapes (Korean text was
         # six bytes a character) and gzip past 16 KiB, which this route's
         # multi-megabyte answer never had. Imported here as api imports this
         # module.
         from .api import _dumps, json_text_response
+        from .session import session_category
+        # The page is chosen from what the manager holds in memory, before a
+        # single session file is read (claunch-dszc0): the answer used to warm
+        # and index every session -- 8,019 of them on 2026-12-01 -- and then
+        # send all of them whatever the caller asked for. Cutting afterwards
+        # would shrink the answer and not the work, which is why this loop
+        # reads no file at all.
+        wanted = set(_tokens(request, "names")) or None
+        sessions = []
+        for session in observer.manager.list():
+            name = session.sdef.name
+            if wanted is not None and name not in wanted:
+                continue
+            category = session_category(session)
+            if category in LIFECYCLE_HIDDEN and category not in include:
+                continue
+            sessions.append(session)
+        total = len(sessions)
+        start = 0
+        if cursor is not None:
+            after, index = cursor
+            found = next((i for i, s in enumerate(sessions) if s.sdef.name == after), None)
+            start = index + 1 if found is None else found + 1
+        page = sessions[start:] if limit is None else sessions[start:start + limit]
+        names = {s.sdef.name for s in page}
+        next_cursor = None
+        if limit is not None and page and start + len(page) < total:
+            next_cursor = encode_cursor(page[-1].sdef.name, start + len(page) - 1,
+                                        include, ended)
         # Everything that reads a file or the index is done on a worker thread
         # (claunch-0ephi.3): each unloaded session's file, the import of the
         # pre-upgrade records, the first read of every report and event cache.
         # Loading a row can itself index events, so this precedes the index read.
-        # Capture names once so sessions added during the await are included on
-        # the next request, rather than getting a timeline with missing records.
-        sessions = list(observer.manager.list())
-        names = {s.sdef.name for s in sessions}
-        observer.adopt(await asyncio.to_thread(observer.warm, sessions, ended))
-        timeline_names = [s.sdef.name for s in sessions if ended or not s.exited]
+        observer.adopt(await asyncio.to_thread(observer.warm, page, ended))
+        timeline_names = [s.sdef.name for s in page if ended or not s.exited]
         recorded = await asyncio.to_thread(
             lambda: {name: _recorded(name) for name in timeline_names})
         # A session may have resumed while the index was read. Fetch its
         # timeline too; the final check and snapshot run without yielding.
         while True:
-            missing = [s.sdef.name for s in observer.manager.list()
-                       if s.sdef.name in names and (ended or not s.exited)
-                       and s.sdef.name not in recorded]
+            fresh = {s.sdef.name: s for s in observer.manager.list() if s.sdef.name in names}
+            missing = [name for name, s in fresh.items()
+                       if (ended or not s.exited) and name not in recorded]
             if not missing:
                 break
             # It was exited when warmed and is live now: its caches are cold.
-            resumed = [s for s in observer.manager.list() if s.sdef.name in missing]
-            observer.adopt(await asyncio.to_thread(observer.warm, resumed, ended))
+            observer.adopt(await asyncio.to_thread(
+                observer.warm, [fresh[name] for name in missing], ended))
             recorded.update(await asyncio.to_thread(
                 lambda: {name: _recorded(name) for name in missing}))
-        # ``snapshot`` now only reads memory: every file was read above. The
-        # payload holds fresh dicts and lists down to each event, so the loop
-        # copies only what a loop writer may change in place under the
-        # encoder: the per-row usage meters (a small dict each). Below the
-        # events the writers replace objects rather than change them --
-        # ``_observe`` swaps in a deep-copied row, ``acknowledge`` and
-        # ``reports.answer`` set top-level keys on the stored event (the
-        # payload holds a copy of it), and ``failed`` sets a scalar -- so the
-        # encoder thread can walk the rest without a deep copy on the loop.
-        payload = observer.snapshot(names=names, ended=ended, recorded_rows=recorded)
-        for row in payload["sessions"]:
-            for key in ("usage", "usage_totals", "usage_daily", "rotations"):
-                if isinstance(row.get(key), (dict, list)):
-                    row[key] = copy.deepcopy(row[key])
+
+        def build():
+            # ``snapshot`` now only reads memory: every file was read above.
+            # The payload holds fresh dicts and lists down to each event, so
+            # the copy below is only what a loop writer may change in place
+            # under the encoder: the per-row usage meters (a small dict each).
+            # Below the events the writers replace objects rather than change
+            # them -- ``_observe`` swaps in a deep-copied row, ``acknowledge``
+            # and ``reports.answer`` set top-level keys on the stored event
+            # (the payload holds a copy of it), and ``failed`` sets a scalar --
+            # so a worker thread can assemble and encode the rest.
+            data = observer.snapshot(names=names, ended=ended, recorded_rows=recorded)
+            for row in data["sessions"]:
+                for key in ("usage", "usage_totals", "usage_daily", "rotations"):
+                    if isinstance(row.get(key), (dict, list)):
+                        row[key] = copy.deepcopy(row[key])
+            data["total"] = total
+            data["limit"] = limit
+            data["next_cursor"] = next_cursor
+            return data
+
+        payload = await asyncio.to_thread(build)
         return json_text_response(await asyncio.to_thread(_dumps, payload))
 
     async def settings(request):
@@ -928,7 +1053,10 @@ def install(app):
                 return web.json_response({"error": "ds4-official 프로파일의 API endpoint와 인증 설정을 확인하십시오."}, status=400)
         observer.data["enabled"] = body["enabled"]
         observer.data["scope"] = scope
-        observer.save()
+        # The write is a file create plus ``os.replace`` per session
+        # (claunch-dszc0; the cost itself is claunch-oopm9's): the loop waits
+        # for the settings file only, on a worker thread.
+        await asyncio.to_thread(observer.save)
         observer.wake.set()
         return web.json_response({"enabled": body["enabled"], "scope": scope})
 
@@ -957,7 +1085,7 @@ def install(app):
         for event in observer.data["sessions"].get(request.match_info["name"], {}).get("events", []):
             if event["id"] == body.get("id"):
                 event["acknowledged"] = True
-                observer.save(request.match_info["name"])
+                await asyncio.to_thread(observer.save, request.match_info["name"])
                 return web.json_response({"ok": True})
         return web.json_response({"error": "event not found"}, status=404)
 

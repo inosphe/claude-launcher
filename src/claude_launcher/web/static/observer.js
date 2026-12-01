@@ -1111,13 +1111,28 @@ function refresh() {
   refreshTask=(async()=>{
     try {
       const ended=wantEnded();
-      const response=await api(ended?"api/observer?ended=1":"api/observer");
-      const text=await response.text();
-      const data=JSON.parse(text);
-      if(!response.ok)throw Error(data.error||`HTTP ${response.status}`);
-      // The response text is the signature: it is already one string, and
-      // stringifying the parsed answer again cost as much as parsing it.
-      const signature=[text,railSignature(),Math.floor(Date.now()/60000)].join("\u0000");
+      /* Paged since claunch-dszc0: the daemon answers killed and archived
+         rows only when 「종료된 세션 포함」 asks for them, and every answer
+         is cut to OBSERVER_PAGE rows with a cursor for the next one. The
+         whole traversal is what a reader sees, so this walks it here and
+         hands the rest of the page the same shape it always had. */
+      const query=`limit=${OBSERVER_PAGE}${ended?"&ended=1&include=killed,archived":""}`;
+      const pages=[];
+      let data=null,cursor="";
+      do {
+        const response=await api(cursor?`api/observer?${query}&cursor=${encodeURIComponent(cursor)}`:`api/observer?${query}`);
+        const text=await response.text();
+        pages.push(text);
+        const page=JSON.parse(text);
+        if(!response.ok)throw Error(page.error||`HTTP ${response.status}`);
+        if(!data)data=page;
+        else data={...data,sessions:data.sessions.concat(page.sessions),next_cursor:page.next_cursor};
+        // A daemon from before paging answers without a cursor: one page.
+        cursor=page.next_cursor||"";
+      } while(cursor&&pages.length<OBSERVER_MAX_PAGES);
+      // The response texts are the signature: they are already strings, and
+      // stringifying the merged answer again cost as much as parsing it.
+      const signature=[pages.join("\u0000"),railSignature(),Math.floor(Date.now()/60000)].join("\u0000");
       if(document.activeElement?.matches(".observer-answer textarea,.observer-gate textarea,.observer-gate input,.observer-gate select"))return;
       panelLoaded=true;
       if(signature!==lastSnapshot) {
@@ -1208,6 +1223,12 @@ async function send(interrupt) {
 $("send").onclick=()=>send(false);$("interrupt").onclick=()=>send(true);
 /* Observer page poll period. Temporarily 3600s (was 10s); see the poll below. */
 const OBSERVER_POLL_MS = 3600 * 1000;
+/* Rows per request and the most requests one refresh walks (claunch-dszc0).
+   The default read is ~426 rows (running plus hold·paused·failed), so a
+   plain load is one request; 「종료된 세션 포함」 walks the 8,000-row fleet
+   in eight. The cap is a stop, not a page size: a daemon that answered a
+   cursor forever must not hang the page. */
+const OBSERVER_PAGE = 1000, OBSERVER_MAX_PAGES = 40;
 let poll = null, routeScope = "global", routeName = "", generation = 0;
 function stop() { clearInterval(poll); poll=null; generation++; document.body.classList.remove("observer-active"); }
 async function open(scope = "global", name = "") {

@@ -20,6 +20,7 @@ import os
 import re
 import sys
 import uuid
+import weakref
 from dataclasses import dataclass, field, replace
 from typing import Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -130,6 +131,16 @@ CLAUDE_TOOLS_WITHOUT_ARTIFACT = (
 
 class HarnessError(Exception):
     """Raised for unknown harnesses or invalid session definitions."""
+
+
+#: ``to_dict()`` results by definition object (claunch-g56ik): ``id()`` ->
+#: ``(weakref to that object, its dict)``. The definition is frozen with dict
+#: fields, so it is unhashable and cannot key a ``WeakKeyDictionary``; the id
+#: is only usable with the reference beside it, which the lookup compares with
+#: ``is``. Python reuses a collected object's address, so an id alone would
+#: hand the old dict to whatever definition lands on it next -- the silent
+#: staleness fbdb11fe4 fixed for the registry cache the same way.
+_TO_DICT_CACHE: "Dict[int, Tuple[weakref.ref, dict]]" = {}
 
 
 @dataclass(frozen=True)
@@ -417,6 +428,28 @@ class SessionDef:
     access: Optional[Dict[str, str]] = None
 
     def to_dict(self) -> dict:
+        """The persisted record of this definition, built once per object.
+
+        The observer's snapshot asks each session for ``info()`` -- whose
+        first entry is this dict -- so a fleet of thousands rebuilt thousands
+        of these per poll (claunch-g56ik). A definition is never edited in
+        place: every change goes through ``dataclasses.replace`` and yields a
+        new object, which is what makes ``self`` a valid cache key.
+
+        Read-only for callers: ``info()`` spreads it into a new dict and
+        ``from_dict`` reads it. A caller that needs to edit one copies it.
+        """
+        entry = _TO_DICT_CACHE.get(id(self))
+        if entry is not None and entry[0]() is self:
+            return entry[1]
+        built = self._build_dict()
+        if len(_TO_DICT_CACHE) > 512:
+            for key in [k for k, (ref, _) in _TO_DICT_CACHE.items() if ref() is None]:
+                _TO_DICT_CACHE.pop(key, None)
+        _TO_DICT_CACHE[id(self)] = (weakref.ref(self), built)
+        return built
+
+    def _build_dict(self) -> dict:
         out = {
             "name": self.name,
             "harness": self.harness,

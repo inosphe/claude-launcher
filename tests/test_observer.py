@@ -939,8 +939,11 @@ def test_the_route_sends_exited_timelines_only_on_request(setup, monkeypatch):
         made.records_imported = True
         monkeypatch.setattr(made.session_events, "rows", service.session_events.rows)
         async with TestClient(TestServer(app)) as client:
-            plain = await (await client.get("/api/observer")).json()
-            asked = await (await client.get("/api/observer?ended=1")).json()
+            # ``old`` is a killed row, which a bare read leaves out since
+            # claunch-dszc0 -- this test is about the timeline switch, so it
+            # names the lifecycle it wants and varies only ``ended``.
+            plain = await (await client.get("/api/observer?include=killed")).json()
+            asked = await (await client.get("/api/observer?include=killed&ended=1")).json()
         return plain, asked
     plain, asked = asyncio.run(routed())
     assert plain["ended"] is False and asked["ended"] is True
@@ -1014,7 +1017,10 @@ def test_route_reads_timeline_for_session_resumed_during_index_read(setup, monke
         app["observer"].records_imported = True
         app["observer"].loaded.update(("s1", "old"))
         async with TestClient(TestServer(app)) as client:
-            request = asyncio.create_task(client.get("/api/observer"))
+            # ``old`` starts exited (a killed row): asked for explicitly so it
+            # is on the page this read chose (claunch-dszc0), which is what
+            # lets the resume below be about the timeline read.
+            request = asyncio.create_task(client.get("/api/observer?include=killed"))
             assert await asyncio.to_thread(entered.wait, 5)
             old.exited = False
             release.set()
