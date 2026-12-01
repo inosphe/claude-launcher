@@ -299,3 +299,64 @@ def test_the_derived_base_is_what_the_landing_gate_reads(home, tmp_path):
     assert why == "" and record["recorded"] is True
     assert record["branch"] == "p-work"
     assert record["commit"] == _git(parent_tree, "rev-parse", "HEAD")
+
+
+# --------------------------------------------------------------------------- #
+# (e) a checkout that was not cut keeps no base in its record
+# (claunch-lf9ks.1.1)
+# --------------------------------------------------------------------------- #
+def test_a_reused_checkout_records_no_base(home, tmp_path):
+    """A spawn that names an existing checkout reuses it: ``worktree.create``
+    keeps the branch it has and ``cut_from`` is never applied, so the derived
+    start is not the basis of anything and the record must not carry it.
+
+    Pinned by the value the landing rule reads: a phantom ``base_branch``
+    here sends D8 to a branch this tree was not cut from."""
+    repo = _repo(tmp_path)
+    parent_tree = _on_branch(repo, "p-work", "p-work")
+    existing = _on_branch(repo, "already", "already-own")
+
+    child = _spawn(parent_tree, worktree="already")
+
+    assert child["cwd"] == str(existing)
+    assert _git(existing, "rev-parse", "--abbrev-ref", "HEAD") == "already-own"
+    assert "base_branch" not in child["location"]
+
+
+def test_a_pre_existing_branch_is_not_cut_from_the_derived_start(home, tmp_path):
+    """The other reuse shape: the checkout is new but the branch of that name
+    already exists, so git checks it out as it stands and ignores the start.
+    Nothing was cut, so nothing is recorded."""
+    repo = _repo(tmp_path)
+    parent_tree = _on_branch(repo, "p-work", "p-work")
+    _git(repo, "branch", "kid-old", _git(repo, "rev-parse", "master"))
+
+    child = _spawn(parent_tree, worktree="kid-old")
+
+    assert _git(Path(child["cwd"]), "rev-parse", "--abbrev-ref", "HEAD") == "kid-old"
+    assert "base_branch" not in child["location"]
+
+
+def test_a_reused_checkout_leaves_the_landing_gate_with_no_base(home, tmp_path):
+    """The record is what the landing gate reads (D8). A reused checkout's
+    record carries no base branch, so the gate keeps the previous rule for it
+    instead of being sent to the branch the parent happened to be on."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+    import landing_target as gate  # noqa: E402
+
+    from claude_launcher.daemon import tree_access
+
+    repo = _repo(tmp_path)
+    parent_tree = _on_branch(repo, "p-work", "p-work")
+    _on_branch(repo, "already", "already-own")
+    child = _spawn(parent_tree, worktree="already")
+    loc = child["location"]
+    tree_access.record_owner(loc["path"], "kid", source=loc["source"],
+                             base_branch=loc.get("base_branch") or "",
+                             base_commit=loc["base_commit"])
+
+    record, why = gate.base_record(loc["path"])
+
+    assert why == "" and record["recorded"] is False
+    assert record["branch"] is None
+    assert "names no base branch" in record["why"]

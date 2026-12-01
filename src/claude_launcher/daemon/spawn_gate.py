@@ -260,18 +260,36 @@ def _derived_start(spec: dict, asker: Optional[dict]) -> tuple:
     arrival alone would show the arrival checkout's branch as the base and
     approve a start the tree record never carries.
 
+    A checkout that already exists, or a branch of that name, is reused: the
+    start is ignored and the tree record carries no base, so the row shows
+    none either (:func:`claude_launcher.spawn.cuts_new_branch`,
+    claunch-lf9ks.1.1).
+
     An empty branch with an empty problem is "nothing to derive": the daemon
     records no ``base_branch`` either (main checkout, trunk, detached,
-    independent relation, or an explicit start the request already named). A
+    independent relation, an explicit start the request already named, or a
+    checkout that will be reused). A
     problem means the read failed; the card says so on the row rather than
     guess, and never fails with it (claunch-lf9ks.1)."""
     if not asker:
         return "", ""
     from .. import spawn as spawn_mod
+    from .. import worktree as worktree_mod
 
     try:
+        cwd = _arrival_cwd(spec, asker)
+        wanted = str(spec.get("worktree") or "").strip()
+        # A checkout or branch that already exists is reused and the start is
+        # ignored, so the tree record carries no base for it -- showing one
+        # here would approve a base the record will not have
+        # (claunch-lf9ks.1.1). An ``auto`` name is newly generated, so the
+        # derived start still applies.
+        if (wanted and wanted not in (spawn_mod.AUTO_WORKTREE,
+                                      worktree_mod.SPAWN_AUTO)
+                and not spawn_mod.cuts_new_branch(cwd, wanted)):
+            return "", ""
         return spawn_mod.stack_base(
-            _arrival_cwd(spec, asker),
+            cwd,
             str(asker.get("name") or ""),
             spec,
             parent_cwd=str(asker.get("cwd") or ""),

@@ -1388,6 +1388,47 @@ def test_the_card_shows_what_spawn_records_as_the_base(home, tmp_path):
     assert shown == f"kid-1 from {recorded}"
 
 
+def test_a_reused_checkout_shows_no_derived_base_and_records_none(home, tmp_path):
+    """claunch-lf9ks.1.1: the display and the record stay tied together. A
+    request that names an existing checkout reuses it — ``cut_from`` is
+    ignored — so the row shows no derived start and the record carries no
+    ``base_branch``."""
+    from claude_launcher import spawn
+
+    repo, parent_tree = _repo_with_parent(tmp_path)
+    existing = repo / ".claude" / "worktrees" / "kid-old"
+    _git(repo, "worktree", "add", "-q", "-b", "kid-old", str(existing))
+    asker = {"name": "p", "cwd": str(parent_tree)}
+    request = {"worktree": "kid-old"}
+
+    row = spawn_gate.card_facts(request, asker)["worktree"]
+    child = spawn.make_worktree(
+        {"cwd": str(parent_tree), "worktree": "kid-old"}, request,
+        parent="p", name="p-a", parent_cwd=str(parent_tree))
+
+    assert row == {"value": "kid-old", "inherited": False}
+    assert child["cwd"] == str(existing)
+    assert "base_branch" not in child["location"]
+
+
+def test_a_new_checkout_still_shows_and_records_the_derived_base(home, tmp_path):
+    """Regression companion: a name nothing exists for yet is still cut from
+    the asker's branch, and the card still shows that start."""
+    from claude_launcher import spawn
+
+    _repo, parent_tree = _repo_with_parent(tmp_path)
+    asker = {"name": "p", "cwd": str(parent_tree)}
+    request = {"worktree": "kid-fresh"}
+
+    row = spawn_gate.card_facts(request, asker)["worktree"]
+    child = spawn.make_worktree(
+        {"cwd": str(parent_tree), "worktree": "kid-fresh"}, request,
+        parent="p", name="p-a", parent_cwd=str(parent_tree))
+
+    assert row == {"value": "kid-fresh from p-work", "inherited": False}
+    assert child["location"]["base_branch"] == "p-work"
+
+
 def test_card_facts_do_not_derive_over_a_named_start(home, tmp_path):
     """What the request names still wins, in both spellings — and an
     ``independent`` relation records no base at all, so the card derives none

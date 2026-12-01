@@ -910,8 +910,9 @@ def stack_base(cwd: str, parent: str, request: dict, *, parent_cwd: str = "") ->
 
     ``make_worktree`` cuts a child's branch from the trunk unless its caller
     names a start, and a tree only records ``base_branch`` when a start was
-    named (claunch-fnu6g A). Callers that *do* have a working branch of their
-    own — a worker spawning a child that belongs on its branch — had to spell
+    named and really cut a branch (claunch-fnu6g A, claunch-lf9ks.1.1).
+    Callers that *do* have a working branch of their own — a worker spawning
+    a child that belongs on its branch — had to spell
     ``rebase_onto`` by hand in prose, and a caller that forgot left a tree the
     landing rule cannot read (claunch-lf9ks). This is that decision, in one
     place, for every spawn caller.
@@ -974,6 +975,18 @@ def stack_base(cwd: str, parent: str, request: dict, *, parent_cwd: str = "") ->
     return branch
 
 
+def cuts_new_branch(cwd: str, name: str) -> bool:
+    """Whether ``make_worktree`` would cut a new branch of ``name`` in ``cwd``.
+
+    The same question the tree record answers (claunch-lf9ks.1.1): a checkout
+    or branch that already exists is reused and ignores the start, so no
+    ``base_branch`` is recorded for it. The approval card asks this before it
+    shows a derived start, which keeps the display and the record from
+    disagreeing. The rule itself lives in :func:`claude_launcher.worktree.create`.
+    """
+    return worktree_mod.cuts_new_branch(cwd, name)
+
+
 def _branch_here(cwd: str, branch: str) -> bool:
     """Whether ``branch`` is a local branch of the repository ``cwd`` is in."""
     try:
@@ -1014,8 +1027,13 @@ def make_worktree(
     A caller that names no start gets one derived from its own branch when it
     has one (:func:`stack_base`). The derived value is passed as ``cut_from``,
     so it applies only to a branch that is being cut: a checkout that already
-    exists keeps its branch and is never rebased by a guess. ``parent_cwd`` is
-    the parent's own checkout, which is where that branch is read —
+    exists keeps its branch and is never rebased by a guess. For the same
+    reason the record carries a base only where one was applied -- a reused
+    checkout, or a branch that already existed, records no ``base_branch``
+    (claunch-lf9ks.1.1). ``cuts_new_branch`` is that question, and the
+    approval card asks it so the start it shows is the one recorded.
+    ``parent_cwd`` is the parent's own checkout, which is where that branch
+    is read —
     ``child["cwd"]`` may already have been replaced by the workspace the child
     is being sent to (claunch-lf9ks.5).
 
@@ -1053,7 +1071,13 @@ def make_worktree(
         child["cwd"] = str(tree.path)
         # The daemon's record of where this child works and what its tree was
         # cut from (claunch-fnu6g A); the manager makes the child its owner.
-        base = rebase_onto or branch_from or derived
+        # Only what was APPLIED is a base (claunch-lf9ks.1.1): a reused
+        # checkout keeps its branch and ignores ``cut_from``, and a branch
+        # that already exists is checked out as it stands, so the derived
+        # default is not a fact about either. ``Worktree`` carries the start
+        # of a branch it really cut (``cut_from``) and the explicit fields
+        # only where they were used (``rebased``/``branched_from``).
+        base = tree.rebased or tree.branched_from or tree.cut_from
         child["location"] = {
             "path": str(tree.path),
             "source": "spawn-worktree",
