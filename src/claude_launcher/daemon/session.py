@@ -815,9 +815,47 @@ def _terminate(session, force: bool) -> None:
 
 #: The attributes :func:`session_category` reads. A write to one of them is
 #: what moves a record between partitions, so the write is where a state
-#: list is told (claunch-tyuio).
+#: list is told (claunch-tyuio). Each one is a :class:`_StateField` data
+#: descriptor below, so ``object.__setattr__`` finds the descriptor too and
+#: the notification cannot be skipped (claunch-tyuio.2.1).
 STATE_FIELDS = frozenset({"exited", "archived_at", "paused_at", "held_at",
                           "delayed_at", "failed_at"})
+
+
+class _StateField:
+    """One state attribute; writing it tells the registry's state lists.
+
+    A data descriptor, so the notification rides the attribute itself:
+    ``record.exited = True`` and ``object.__setattr__(record, "exited",
+    True)`` both reach :meth:`__set__`. The value lives in the record's
+    ``__dict__`` (a reader of the dict sees the same thing), and ``default``
+    answers before the first write.
+
+    A subclass that needs a different default re-declares the field with it
+    (``DeadSession.exited``). A plain class attribute of the same name would
+    shadow this descriptor and reopen the silent write;
+    ``tests/test_session_state_lists.py`` pins both record types against it.
+    """
+
+    __slots__ = ("name", "default")
+
+    def __init__(self, name: str, default=None) -> None:
+        self.name = name
+        self.default = default
+
+    def __get__(self, record, owner=None):
+        if record is None:
+            return self
+        try:
+            return record.__dict__[self.name]
+        except KeyError:
+            return self.default
+
+    def __set__(self, record, value) -> None:
+        record.__dict__[self.name] = value
+        hook = record.__dict__.get("_state_hook")
+        if hook is not None:
+            hook(record)
 
 
 class _StateNotified:
@@ -830,24 +868,24 @@ class _StateNotified:
     (each is a no-op when this hook already ran) -- that belt covers a record
     whose hook was never attached, such as one a test built by hand.
 
-    ``object.__setattr__(record, name, value)`` skips this method and with it
-    the hook, so a write made that way is reported to nothing. What the state
-    lists then answer depends on the direction of the move: a read of the
-    partition the record left still sees it and corrects itself with one
-    rebuild, while a read of the partition it moved into never asks for it
-    and leaves the row out until the lists are rebuilt for another reason.
-    ``daemon/api.py``'s ``_STATE_CHECK_MAX`` gives both directions.
+    The six state fields are data descriptors (:class:`_StateField`), so a
+    write made with ``object.__setattr__`` also reaches this hook; there is
+    no write syntax on this class that skips the notification. A record
+    whose hook was never attached (built outside a registry) writes the
+    value and tells nothing; the state lists then answer from their stale
+    filing until the next rebuild, unequally by direction --
+    ``daemon/api.py``'s ``_STATE_CHECK_MAX`` gives both.
     """
 
     #: None until a registry takes the record.
     _state_hook = None
 
-    def __setattr__(self, name, value):
-        object.__setattr__(self, name, value)
-        if name in STATE_FIELDS:
-            hook = self.__dict__.get("_state_hook")
-            if hook is not None:
-                hook(self)
+    exited = _StateField("exited", False)
+    archived_at = _StateField("archived_at")
+    paused_at = _StateField("paused_at")
+    held_at = _StateField("held_at")
+    delayed_at = _StateField("delayed_at")
+    failed_at = _StateField("failed_at")
 
 
 class Session(_StateNotified):
@@ -3719,7 +3757,7 @@ class DeadSession(_StateNotified):
     :class:`SessionGone` for anything that needs a live child.
     """
 
-    exited = True
+    exited = _StateField("exited", True)
 
     def __init__(
         self,

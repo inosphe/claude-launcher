@@ -31,9 +31,13 @@ request:
 * **In-place transitions** -- every path that flips a record's state calls
   ``manager.note_state()``, which moves one name in O(1).
 
-A transition path that forgets is what this design must not lose to. What a
-forgotten transition does to a page depends on which way it moved the record,
-and the page check covers the two directions unequally:
+A transition path that forgets is what this design must not lose to. The
+state fields are data descriptors (``session._StateField``), so
+``object.__setattr__`` reaches the hook too: no write syntax on a record
+skips the notification (claunch-tyuio.2.1). What can still miss is a record
+whose hook was never attached -- built outside a registry, as a test does by
+hand -- or a value written straight into ``__dict__``. For such a write the
+page check covers the two directions unequally:
 
 * **out of** the partition being read -- this cache still files the name
   there, so the read asks for the record, re-judges it against
@@ -48,11 +52,8 @@ and the page check covers the two directions unequally:
   cap skips the check, so a large partition gone stale waits for the next
   membership change.
 
-So ``object.__setattr__`` on a state field, which skips
-``session._StateNotified.__setattr__`` and the manager's named notes, leaves
-the row missing from the partition it moved into until one of those rebuilds
-happens. Rebuilding on every request instead would cost the very walk this
-module exists to remove. Both directions are pinned in
+Rebuilding on every request instead would cost the very walk this module
+exists to remove. Both directions are pinned in
 ``tests/test_session_state_lists.py``, and ``daemon/api.py``'s
 ``_STATE_CHECK_MAX`` carries the same split for the cap on the check.
 """
