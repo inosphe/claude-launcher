@@ -61,9 +61,9 @@ def _counting(clock):
     ticks = []
     original = clock.tick_slot
 
-    def tick_slot(cwd, scope, now, notices):
+    def tick_slot(cwd, scope, now, notices, probe_now=False):
         ticks.append(scope.split("@")[0])
-        return original(cwd, scope, now, notices)
+        return original(cwd, scope, now, notices, probe_now=probe_now)
 
     clock.tick_slot = tick_slot
     return ticks

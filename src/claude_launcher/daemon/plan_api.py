@@ -376,6 +376,23 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
         notify_parent(session, "child-plan",
                       lambda: child_changed_text(session, with_delivery(plans.get(session)), what))
 
+    def wake_clock(session: str, why: str) -> None:
+        """A plan write that can settle a plan wait: have the clock measure
+        that run's plan wait now instead of at its next poll
+        (claunch-1uvx5.11 -- a decision is exactly what the gate waits for,
+        and its poll interval is 30 seconds).
+
+        Only records the slot and sets the clock's event; the pass runs on
+        the clock's own thread, so the save stays as fast as it was. Best
+        effort: a failure here never fails the write."""
+        try:
+            clock = app.get("cflow2_clock")
+            if clock is None:
+                return
+            clock.request_pass(session)
+        except Exception:  # noqa: BLE001 -- a wake, not part of the write
+            log.debug("plan: clock wake for %s (%s) failed", session, why, exc_info=True)
+
     def mesh_of(project: str, asked: str) -> tuple:
         """``(mesh, why)``: the mesh an aggregator of ``project`` joins --
         ``asked`` when it exists, else the one team mesh the project's
@@ -649,6 +666,11 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
                               reopen=body.get("reopen"), **fields)
         if err:
             return err
+        node = res.get("node") or {}
+        if node.get("kind") == "decision" and node.get("result"):
+            # 세션이 자기 결정을 default로 답한 경우(claunch-vmcg7)가 여기로
+            # 온다 -- 그 답도 plan-waiting 게이트를 닫으므로 같은 깨우기를 한다.
+            wake_clock(session, f"patch {node.get('id')}")
         notify_change(session, actor, f"node {request.match_info['id']}")
         return web.json_response(res)
 
@@ -691,6 +713,11 @@ def install(app, store: Optional[plan_store.PlanStore] = None, runs_of=None, cre
                                "forced": False, "kind": "decide"}
             res["delivered"] = False
             return web.json_response(res)
+        if not res.get("rediscuss"):
+            # 재논의 요망은 결정을 정하지 않는다 -- 깨울 게이트가 없다. 그 밖의
+            # 결정(선택·검증 판정·후속 처분)은 plan-waiting 게이트가 기다리던
+            # 바로 그 답이므로 clock이 그 런의 plan-wait를 지금 다시 잰다.
+            wake_clock(session, f"decide {node['id']}")
         outbox.send(key, session, "decide", lambda: text)
         res["delivery"] = outbox.view(key)
         res["delivered"] = res["delivery"]["state"] != "failed"

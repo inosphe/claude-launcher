@@ -536,6 +536,15 @@ class Cflow2Clock:
         #: pass also settles restarts of the previous boot -- ticks every
         #: slot once.
         self._quiet: Dict[Tuple[str, str], Tuple[Any, float]] = {}
+        #: Sessions a write asked to be looked at now (:meth:`request_pass`):
+        #: the next pass measures those sessions' plan waits whatever their
+        #: poll interval says, and does not skip their slots as quiet. By
+        #: session, not by slot, because the plan belongs to the session and
+        #: its run may sit in a directory outside the session's own
+        #: (claunch-gwxi6). A set, so a burst of writes in one decision saves
+        #: one entry; taken and cleared at the start of each pass, so a
+        #: request that lands while a pass runs is served by the pass after it.
+        self._recheck: "set[str]" = set()
         #: Sessions whose failed record a person settled (kill, archive,
         #: remove -- ``SessionManager.settle_hooks``): what they hold in the
         #: resource table is released at the next pass (docs 2.17.2).
@@ -590,6 +599,27 @@ class Cflow2Clock:
         if loop is not None and wake is not None:
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(wake.set)
+
+    def request_pass(self, session: str) -> bool:
+        """Have the next pass measure ``session``'s plan waits now
+        (claunch-1uvx5.11: a decision saved in the plan pane settles the
+        gate those waits poll).
+
+        Cheap on purpose -- a request handler calls it, so it records the
+        session and sets the loop's event, and never runs a pass here. A wake
+        that lands while a pass is running is served by one more pass: the
+        loop clears the event before the pass starts, so any number of
+        requests during a pass leave it set once. Returns False when this
+        daemon holds no such session -- a wake for a name no slot carries
+        would find nothing to measure."""
+        try:
+            self.manager.get(session)
+        except Exception:  # noqa: BLE001 -- not this daemon's session
+            return False
+        with self._lock:
+            self._recheck.add(session)
+        self._wake_up()
+        return True
 
     def _add_extra_cwd(self, path: str) -> bool:
         """Keep ``path`` in the scan set, within :data:`MAX_EXTRA_CWDS`, and
@@ -1386,6 +1416,11 @@ class Cflow2Clock:
             self._drain_delivery_failures()
             cwds = self.cwds()
             self._cwds = cwds
+            # Taken before the slots are walked: a request that lands from
+            # here on is served by the next pass, and the loop wakes for it
+            # (:meth:`request_pass`).
+            with self._lock:
+                requested, self._recheck = self._recheck, set()
             self._beat(force=True)
             self.end_sides(now)
             self.resources_pass(now)
@@ -1416,13 +1451,21 @@ class Cflow2Clock:
                         except Exception:  # noqa: BLE001 - one slot must not end the pass
                             log.exception("cflow2 landing wait card failed on %s/%s",
                                           cwd, scope)
+                    # A write asked for this run to be looked at now (a plan
+                    # decision, :meth:`request_pass`): its plan wait is measured
+                    # whatever its interval says, and a held slot it stands in
+                    # is not skipped as quiet -- the decision is what would have
+                    # moved it.
+                    probe_now = cstore.session_of(scope) in requested
+                    if probe_now:
+                        self._quiet.pop((cwd, scope), None)
                     if self._still_quiet(cwd, scope, now):
                         continue
                     self._quiet.pop((cwd, scope), None)
                     self._mark()
                     self._beat()
                     try:
-                        self.tick_slot(cwd, scope, now, notices)
+                        self.tick_slot(cwd, scope, now, notices, probe_now=probe_now)
                         self._note_quiet(cwd, scope, now)
                     except (runtime.FlowError, cstore.StoreError) as exc:
                         log.debug("cflow2 clock skipped %s/%s: %s", cwd, scope, exc)
@@ -1589,7 +1632,7 @@ class Cflow2Clock:
             self._quiet[(cwd, scope)] = (files, time.time() if now is None else float(now))
 
     def tick_slot(self, cwd: str, scope: str, now: Optional[float],
-                  notices: List[Notice]) -> None:
+                  notices: List[Notice], probe_now: bool = False) -> None:
         st = cstore.RunStore(cwd, scope)
         first = st.load_state()
         if cstore.recovery_held(first):
@@ -1635,7 +1678,7 @@ class Cflow2Clock:
         # a parked wait entered before this boot looks again once: what would
         # have ended it may have been lost while the daemon was down
         unparked = runtime.wake_parked(self.boot_at, now, cwd=cwd, scope=scope)
-        payload = runtime.wait_tick(now, probe, cwd=cwd, scope=scope)
+        payload = runtime.wait_tick(now, probe, cwd=cwd, scope=scope, probe_now=probe_now)
         if unparked and not payload.get("ticked"):
             # the move was wake_parked's: the driver is told as for a tick
             payload["ticked"] = len(unparked)

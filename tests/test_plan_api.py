@@ -24,12 +24,14 @@ PLAN = {"session": "s1", "by": "s1", "revision": 0, "title": "Ship X",
                     {"id": "f1", "kind": "followup", "title": "joint tree"}]}
 
 
-def run(tmp_path, scenario, cwd="/w/claunch"):
+def run(tmp_path, scenario, cwd="/w/claunch", clock=None):
     s1 = FakeSession("s1")
     s1.sdef = SimpleNamespace(name="s1", project="claunch", cwd=cwd, parent="s29")
     mgr = FakeManager([s1, FakeSession("s2")])
     app = web.Application()
     app["manager"] = mgr
+    if clock is not None:
+        app["cflow2_clock"] = clock
     plan_api.install(app, P.PlanStore(tmp_path / "plan.sqlite3"))
 
     async def go():
@@ -303,3 +305,58 @@ def test_a_declared_header_is_not_read_as_the_person(tmp_path):
         await req("POST", "/api/plan/node/d1/decide",
                   {"session": "s1", "rev": 1, "choice": "A"}, status=403, headers=hdr)
     run(tmp_path, scenario)
+
+
+class _Clock:
+    """The daemon's cflow2 clock, as the plan routes see it."""
+
+    def __init__(self):
+        self.requests = []
+
+    def request_pass(self, session):
+        self.requests.append(session)
+        return True
+
+
+def test_a_decision_wakes_the_clock_for_that_run(tmp_path):
+    """claunch-1uvx5.11: a decision is exactly what the plan wait polls for,
+    and its poll is 30 seconds -- so the save asks the clock to measure that
+    run's wait now. The request carries the session's directory, not the
+    request's."""
+    clock = _Clock()
+
+    async def scenario(req, mgr):
+        await req("POST", "/api/plan", PLAN)
+        assert clock.requests == [], "writing the plan settles nothing"
+        await req("POST", "/api/plan/node/d1/decide", {"session": "s1", "rev": 1, "choice": "B"})
+        assert clock.requests == ["s1"]
+    run(tmp_path, scenario, clock=clock)
+
+
+def test_a_rediscuss_settles_nothing_and_wakes_nothing(tmp_path):
+    """「결정 불가 - 재논의 요망」 leaves the decision unchosen, so the gate it
+    polls is still waiting -- nothing to measure early."""
+    clock = _Clock()
+
+    async def scenario(req, mgr):
+        await req("POST", "/api/plan", PLAN)
+        await req("POST", "/api/plan/node/d1/decide",
+                  {"session": "s1", "rev": 1, "choice": P.REDISCUSS})
+        assert clock.requests == []
+    run(tmp_path, scenario, clock=clock)
+
+
+def test_a_decision_the_session_answers_as_its_default_wakes_the_clock(tmp_path):
+    """The session may take a plain decision itself (``default``,
+    claunch-vmcg7). That save closes the gate too, so it wakes the clock the
+    same way the user's pick does."""
+    clock = _Clock()
+
+    async def scenario(req, mgr):
+        await req("POST", "/api/plan", PLAN)
+        await req("POST", "/api/plan/node/d1",
+                  {"session": "s1", "by": "s1", "options": [
+                      {"label": "A", "effect": "fast", "risk": "untested", "default": True},
+                      {"label": "B", "effect": "safe", "risk": "slow"}]})
+        assert clock.requests == ["s1"]
+    run(tmp_path, scenario, clock=clock)

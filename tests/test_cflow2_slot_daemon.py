@@ -182,7 +182,8 @@ def test_clock_scan_ticks_only_its_own_slot(tmp_path, monkeypatch):
     clock = cflow2_clock.Cflow2Clock(_Mgr(s15=_session("s15", tmp_path)), heartbeat=False,
                                      threaded=False, probe_runner=None)
     ticked = []
-    monkeypatch.setattr(clock, "tick_slot", lambda cwd, scope, now, notices: ticked.append(scope))
+    monkeypatch.setattr(clock, "tick_slot",
+                        lambda cwd, scope, now, notices, probe_now=False: ticked.append(scope))
     clock.scan(T0)
     assert ticked == ["s15@main"]
 
