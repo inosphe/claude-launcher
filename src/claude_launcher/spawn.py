@@ -963,7 +963,7 @@ def _fork_parents_conversation(child: dict, parent: dict, request: dict) -> None
 
 
 
-def stack_base(cwd: str, parent: str, request: dict) -> str:
+def stack_base(cwd: str, parent: str, request: dict, *, parent_cwd: str = "") -> str:
     """The branch a child's new checkout should begin on when nobody said.
 
     ``make_worktree`` cuts a child's branch from the trunk unless its caller
@@ -997,6 +997,14 @@ def stack_base(cwd: str, parent: str, request: dict) -> str:
       repository, where the parent's branch may not exist at all — there is
       nothing to start from, so nothing is claimed.
 
+    The first two facts are read in the **parent's own checkout**
+    (``parent_cwd``), not in the directory the child arrives in. A child sent
+    to another workspace is cut in a checkout that stands elsewhere, on a
+    branch of its own; reading that checkout would name the arrival's branch
+    as the base and record it as the stack the child belongs on
+    (claunch-lf9ks.5). The existence check stays in the arrival repository
+    (``cwd``) — that is the one place the branch has to be usable.
+
     A parent whose branch is not named after it is still a parent with a
     branch: a person may have checked the session out on ``s7435-y-slug`` or
     any other name, and the stack is the fact of the checkout, not the
@@ -1013,9 +1021,10 @@ def stack_base(cwd: str, parent: str, request: dict) -> str:
     parent = str(parent or "")
     if not parent or not cwd:
         return ""
-    if not worktree_mod.is_linked_worktree(cwd):
+    where = str(parent_cwd or cwd)
+    if not worktree_mod.is_linked_worktree(where):
         return ""
-    branch = worktree_mod.current_branch(Path(cwd))
+    branch = worktree_mod.current_branch(Path(where))
     if not branch or branch in TRUNK_BRANCHES:
         return ""
     if not _branch_here(cwd, branch):
@@ -1037,7 +1046,8 @@ def _branch_here(cwd: str, branch: str) -> bool:
 
 
 def make_worktree(
-    child: dict, request: dict, *, parent: str = "", name: str = ""
+    child: dict, request: dict, *, parent: str = "", name: str = "",
+    parent_cwd: str = "",
 ) -> dict:
     """Cut the checkout ``check`` recorded, and point the child at it.
 
@@ -1062,7 +1072,10 @@ def make_worktree(
     A caller that names no start gets one derived from its own branch when it
     has one (:func:`stack_base`). The derived value is passed as ``cut_from``,
     so it applies only to a branch that is being cut: a checkout that already
-    exists keeps its branch and is never rebased by a guess.
+    exists keeps its branch and is never rebased by a guess. ``parent_cwd`` is
+    the parent's own checkout, which is where that branch is read —
+    ``child["cwd"]`` may already have been replaced by the workspace the child
+    is being sent to (claunch-lf9ks.5).
 
     **This is the one place a child gets a directory that is nobody's
     workspace**, and it is allowed for the same reason ``allow_workspace`` is:
@@ -1086,7 +1099,7 @@ def make_worktree(
     # What the caller named wins; a derived start only fills a silence and
     # only cuts a branch that does not exist yet (see stack_base).
     derived = "" if (rebase_onto or branch_from) else stack_base(
-        str(child.get("cwd") or ""), parent, request)
+        str(child.get("cwd") or ""), parent, request, parent_cwd=parent_cwd)
     tree = worktree_mod.resolve(
         child.get("cwd") or "",
         wanted,

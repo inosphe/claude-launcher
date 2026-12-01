@@ -2068,7 +2068,9 @@ class SessionManager:
         # After the policy and before the record: a checkout is a thing on
         # disk, so it is made only once nothing left can refuse the request.
         plan.child = spawn_mod.make_worktree(plan.child, plan.request,
-                                             parent=plan.parent, name=plan.name)
+                                             parent=plan.parent, name=plan.name,
+                                             parent_cwd=str(
+                                                 plan.session.sdef.cwd or ""))
         # Same moment, same reason: a fork onto another profile needs the
         # parent's conversation copied into that profile, and only once
         # nothing can refuse the request (claunch-yl0to).
