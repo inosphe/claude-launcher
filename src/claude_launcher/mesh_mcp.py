@@ -674,7 +674,11 @@ TOOLS = [
                         "a REUSED one is rebased onto it before the child "
                         "starts. If that rebase cannot be done cleanly the "
                         "spawn is refused and nothing is created, so the child "
-                        "never wakes up in a conflicted checkout"
+                        "never wakes up in a conflicted checkout. Omitted, a "
+                        "child is cut from the branch your own checkout is on "
+                        "when you work in a linked worktree off the trunk (a "
+                        "'relation: independent' child is not), and the tree "
+                        "record names it as the base"
                     ),
                 },
                 "branch_from": {
