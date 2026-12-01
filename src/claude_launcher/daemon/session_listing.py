@@ -55,7 +55,10 @@ PARENT_STATES = ("removed", "archived", "exited", "other-project", "filtered")
 #:
 #: ``occupancy`` is what an occupancy judgement reads (cflow/checkout.py
 #: ``inspect``/``occupant``, workspace_check's occupancy axis): where each
-#: session stands and whether it is alive. ``timeline`` is the timeline
+#: session stands and whether it is alive. The location record and
+#: ``quick_fork_of`` are on it because workspace_check judges standing from
+#: records, not from ``work_cwd``, and short-circuits a quick-fork to ``ro``
+#: without asking the daemon (claunch-fnu6g F). ``timeline`` is the timeline
 #: collector's session document (timeline/collect.py ``sessions``);
 #: ``picker`` is the spawn wizard's session list (wizard.py
 #: ``DaemonSources.sessions``) -- a parent's full definition is read with
@@ -70,8 +73,8 @@ FIELD_PRESETS: Dict[str, Tuple[str, ...]] = {
         "delayed_at", "failed_at", "paused_at", "exit_code",
     ),
     "occupancy": (
-        "name", "cwd", "work_cwd", "work_cwd_error", "status", "exited_at",
-        "parent",
+        "name", "cwd", "work_cwd", "work_cwd_error", "location", "quick_fork_of",
+        "status", "exited_at", "parent",
     ),
     "timeline": (
         "name", "status", "cwd", "project", "issue", "parent", "role",

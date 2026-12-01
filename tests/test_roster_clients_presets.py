@@ -82,13 +82,15 @@ def places(tmp_path):
 def _occupancy_fixture(main, wt, other):
     return _full(
         {"name": "me", "cwd": str(main), "work_cwd": str(wt), "status": "busy"},
-        # moved into my worktree: a neighbour by work_cwd
+        # moved into my worktree: a neighbour by record (and by work_cwd)
         {"name": "mover", "cwd": str(main), "work_cwd": str(wt), "status": "idle",
-         "parent": "me"},
+         "parent": "me", "location": {"path": str(wt), "source": "migrate"}},
         # started here, moved away: not a neighbour
-        {"name": "leaver", "cwd": str(wt), "work_cwd": str(other), "status": "idle"},
+        {"name": "leaver", "cwd": str(wt), "work_cwd": str(other), "status": "idle",
+         "location": {"path": str(other), "source": "migrate"}},
         # stands here but exited: nobody
-        {"name": "ghost", "cwd": str(wt), "status": "exited", "exited_at": "2026-11-01"},
+        {"name": "ghost", "cwd": str(wt), "status": "exited", "exited_at": "2026-11-01",
+         "location": {"path": str(wt), "source": "created"}},
         {"name": "far", "cwd": str(other), "status": "busy"},
     )
 
@@ -123,7 +125,7 @@ def test_checkout_asks_for_the_roster_with_its_state_named(monkeypatch, places):
 # --------------------------------------------------------------------------- #
 # workspace_check.py: the occupancy axis
 # --------------------------------------------------------------------------- #
-def _axis(monkeypatch, rows, here, *, strict=False):
+def _axis(monkeypatch, rows, here, *, strict=False, trees=None, accesses=None):
     asked = []
 
     class Client:
@@ -131,8 +133,13 @@ def _axis(monkeypatch, rows, here, *, strict=False):
             asked.append(path)
             if path == workspace_check.ROSTER_PATH:
                 return {"sessions": rows}
-            if path.startswith("/api/mesh"):
-                return {"meshes": []}
+            if path == workspace_check.TREES_PATH:
+                return trees if trees is not None else {"trees": []}
+            if path.endswith("/access"):
+                name = path.rsplit("/", 2)[-2]
+                answer = (accesses or {}).get(name)
+                return answer if answer is not None else {"access": "ro",
+                                                          "reason": "no location record"}
             raise daemon_client.DaemonClientError(f"no route {path}")
 
     monkeypatch.setattr(workspace_check, "is_linked_worktree", lambda path: True)
@@ -142,17 +149,19 @@ def _axis(monkeypatch, rows, here, *, strict=False):
 
 @pytest.mark.parametrize("strict", [False, True])
 def test_the_occupancy_axis_reads_the_same_on_the_preset(monkeypatch, places, strict):
+    """The preset now carries the location record and ``quick_fork_of``, which
+    is what the axis judges standing by (claunch-fnu6g F). ``work_cwd`` alone
+    no longer places anybody, so the cut row and the full row agree."""
     main, wt, other = places
-    rows = _occupancy_fixture(main, wt, other) + _full(
-        {"name": "broken", "cwd": str(other), "status": "idle", "work_cwd_error": "gone"})
-    on_full, _ = _axis(monkeypatch, rows, wt, strict=strict)
-    on_cut, asked = _axis(monkeypatch, _cut(rows, "occupancy"), wt, strict=strict)
+    rows = _occupancy_fixture(main, wt, other)
+    trees = {"trees": [{"path": str(wt), "owner": "me", "co_writers": []}]}
+    accesses = {"mover": {"access": "rw", "reason": "location record (migrate)"}}
+    on_full, _ = _axis(monkeypatch, rows, wt, strict=strict, trees=trees, accesses=accesses)
+    on_cut, asked = _axis(monkeypatch, _cut(rows, "occupancy"), wt, strict=strict,
+                          trees=trees, accesses=accesses)
     assert on_full == on_cut
     assert asked[0] == workspace_check.ROSTER_PATH
-    if strict:
-        assert on_cut[0] is None and "broken" in on_cut[1]
-    else:
-        assert on_cut[0] is False and "mover" in on_cut[1]
+    assert on_cut[0] is False and "mover" in on_cut[1]
 
 
 # --------------------------------------------------------------------------- #
