@@ -19,8 +19,9 @@ pin both halves of that decision:
 
 The second half matters as much as the first: folding "no scratch" into a
 successful answer would be the same kind of false green this issue is about.
-The last test reads the real workflow below, so a change to the probe's
-wording is seen here instead of only in the workflow file.
+The last test reads the packaged ``workflows/v2/improv-worker-v2.yaml`` (the
+definition a daemon re-pins at start), so a change to the probe's wording is
+seen here instead of only in the workflow file.
 """
 
 from __future__ import annotations
@@ -55,12 +56,6 @@ CHART = "cflow: 2\nname: t\n" + textwrap.dedent(
           - fin
     """
 )
-
-#: The probe improv-worker-v2's ``tests-wait`` declares, as the engine runs it.
-TESTS_WAIT_PROBE = (
-    'claunch gate targeted-done --current "$CLAUNCH_SCRATCH/targeted-launch.current"'
-)
-
 
 def _start(tmp_path, driver):
     runtime.start(frontend.compile_text(CHART), cwd=str(tmp_path), scope=SCOPE,
