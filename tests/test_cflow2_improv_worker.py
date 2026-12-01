@@ -1059,17 +1059,23 @@ def test_a_failed_parent_test_on_delegated_work_asks_the_person(tmp_path, monkey
     st = runtime.report(_one(st, "route-planned"), "ok", DELEGATE, **kw)
     st = runtime.report(_one(st, "delegate-work"), "ok", DONE, **kw)
     st = runtime.select(st["choices"][0]["instance"], "run", reason="fixture", **kw)
+    st = _launch(st, kw)
     st = runtime.report(_one(st, "review"), "ok", {}, **kw)
+    st = _tests_wait_over(st, kw)
     st = runtime.report(_one(st, "targeted-test"), "ok", {"failed": 2}, **kw)
     [ask] = st["asks"]
     assert ask["label"] == "delegated-rework-approval"
     runtime.approve(None, decision="rework-direct", reason="fix here", **kw)
     st = runtime.report(_one(runtime.status(**kw), "route-direct"), "ok", DIRECT, **kw)
     # the test loop goes on with this session: the next failure asks nobody
+    st = _launch(st, kw)
     st = runtime.report(_one(st, "review"), "ok", {}, **kw)
+    st = _tests_wait_over(st, kw)
     st = runtime.report(_one(st, "targeted-test"), "ok", {"failed": 1}, **kw)
     assert not st.get("asks")
+    st = _launch(st, kw)
     st = runtime.report(_one(st, "review"), "ok", {}, **kw)
+    st = _tests_wait_over(st, kw)
     st = runtime.report(_one(st, "targeted-test"), "ok", {"failed": 0}, **kw)
     st = runtime.report(_one(st, "commit"), "ok", {}, **kw)
     assert st["status"] == "done"
@@ -1084,7 +1090,9 @@ def _failed_parent_test(tmp_path, monkeypatch):
     st = runtime.report(_one(st, "route-planned"), "ok", DELEGATE, **kw)
     st = runtime.report(_one(st, "delegate-work"), "ok", DONE, **kw)
     st = runtime.select(st["choices"][0]["instance"], "run", reason="fixture", **kw)
+    st = _launch(st, kw)
     st = runtime.report(_one(st, "review"), "ok", {}, **kw)
+    st = _tests_wait_over(st, kw)
     st = runtime.report(_one(st, "targeted-test"), "ok", {"failed": 2}, **kw)
     return st, kw
 
@@ -1111,7 +1119,9 @@ def test_a_redelegated_child_that_stops_asks_again(tmp_path, monkeypatch, outcom
     # then rework-direct: this session fixes it in the test loop's next review
     runtime.approve(None, decision="rework-direct", reason="mine", **kw)
     st = runtime.report(_one(runtime.status(**kw), "route-direct"), "ok", DIRECT, **kw)
+    st = _launch(st, kw)
     st = runtime.report(_one(st, "review"), "ok", {}, **kw)
+    st = _tests_wait_over(st, kw)
     st = runtime.report(_one(st, "targeted-test"), "ok", {"failed": 0}, **kw)
     st = runtime.report(_one(st, "commit"), "ok", {}, **kw)
     assert st["status"] == "done"
@@ -1124,7 +1134,9 @@ def test_a_redelegated_child_that_finishes_goes_on_testing(tmp_path, monkeypatch
     runtime.approve(None, decision="rework-delegate", reason="again", **kw)
     st = runtime.report(_one(runtime.status(**kw), "route-delegate"), "ok", DELEGATE, **kw)
     st = runtime.report(_one(st, "delegate-work"), "ok", DONE, **kw)
+    st = _launch(st, kw)
     st = runtime.report(_one(st, "review"), "ok", {}, **kw)
+    st = _tests_wait_over(st, kw)
     st = runtime.report(_one(st, "targeted-test"), "ok", {"failed": 0}, **kw)
     st = runtime.report(_one(st, "commit"), "ok", {}, **kw)
     assert st["status"] == "done"
@@ -4943,6 +4955,7 @@ def _to_review(tmp_path, monkeypatch):
     st = runtime.report(_one(st := _past_work_base(st, kw), "work"), "ok", {}, **kw)
     [choice] = st["choices"]
     st = runtime.select(choice["instance"], "run", reason="code change", **kw)
+    st = _launch(st, kw)
     return st, kw
 
 
@@ -4950,6 +4963,33 @@ _REVIEWED = {"modules": ["tests/test_mesh.py"], "surfaces": "관련 표면 없�
 #: A review that measured the branch behind its target: targeted-test runs
 #: preview_land, and the continue gate stands (claunch-az237.8.3).
 _REVIEWED_PREVIEW = {**_REVIEWED, "preview": True}
+
+#: What tests-launch reports back (claunch-fnu6g.8): the run it launched or
+#: attached to, at the fixed paths tests-wait probes.
+_LAUNCHED = {"done": "/scratch/targeted-launch.exit", "pid": 4242,
+             "launched": True, "attached": False, "branch": "s-branch"}
+
+
+def _launch(st, kw):
+    """Drive tests-launch: the round's targeted run is under way and the join
+    par (tests-wait ∥ review) opens (claunch-fnu6g.8)."""
+    from claude_launcher.cflow2 import runtime
+
+    [task] = st["tasks"]
+    assert task["label"] == "tests-launch", [t["label"] for t in st["tasks"]]
+    return runtime.report(task["instance"], "ok", dict(_LAUNCHED), **kw)
+
+
+def _tests_wait_over(st, kw, code=0, at=None):
+    """The join's wait branch settles: the probe answers ``code`` (0 = the run
+    finished and wrote its done file, 3 = lost). A test has no probe runner of
+    its own, so the tick is explicit — the same shape as ``_plan_clear``.
+    ``at`` moves the clock forward for a probe that must poll again."""
+    from claude_launcher.cflow2 import runtime
+
+    return runtime.wait_tick(kw["now"] if at is None else at,
+                             lambda cmd, cwd: (code, ""),
+                             cwd=kw["cwd"], scope=kw["scope"])
 
 
 def test_the_two_branch_race_settles_when_the_tests_finish(tmp_path, monkeypatch):
@@ -4963,11 +5003,15 @@ def test_the_two_branch_race_settles_when_the_tests_finish(tmp_path, monkeypatch
     [gate] = _continue_gates(st)
     assert st["status"] == "running", "the run is not held on the gate"
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
+    st = _tests_wait_over(st, kw)
     st = runtime.report(_one(st, "targeted-test"), "ok",
                         {**_MEASURED, "failed": 1, "new_failed": 1}, **kw)
+    # the loop's next iteration launches again before review (claunch-fnu6g.8)
+    st = _launch(st, kw)
     assert [t["label"] for t in st["tasks"]] == ["review"]
     assert [g["instance"] for g in _continue_gates(st)] == [gate["instance"]]
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
+    st = _tests_wait_over(st, kw)
     st = runtime.report(_one(st, "targeted-test"), "ok", {**_MEASURED, "failed": 0}, **kw)
     assert [t["label"] for t in st["tasks"]] == ["commit"]
     assert _continue_gates(st) == []
@@ -4980,6 +5024,69 @@ def test_the_two_branch_race_settles_when_the_tests_finish(tmp_path, monkeypatch
     assert left and left[-1]["outcome"] == "cancelled"
 
 
+# -- claunch-fnu6g.8: the join (tests-wait ∥ review) and the launch owner
+
+
+def test_the_join_waits_for_both_the_test_and_the_review(tmp_path, monkeypatch):
+    """settle: all — a finished review does not settle the join while the
+    targeted run is still going; only the wait's answer releases the round to
+    targeted-test, which reads that run's result (test ∥ review)."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_review(tmp_path, monkeypatch)
+    assert [t["label"] for t in st["tasks"]] == ["review"]
+    st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
+    assert st["tasks"] == [], "the join settled on the review alone"
+    assert any("tests-wait" in str(w.get("node") or "") for w in st.get("waits") or [])
+    st = _tests_wait_over(st, kw)
+    assert [t["label"] for t in st["tasks"]] == ["targeted-test"]
+
+
+def test_a_lost_run_ends_the_wait_as_cannot_tell_not_as_a_pass(tmp_path, monkeypatch):
+    """The probe answers 3 (no done file, the process is gone). Nothing writes
+    the done file, so the wait must end by itself: three undecided polls
+    (undecided_max) finish it undecidable, and the try sends the round to
+    tests-cannot-tell — never to targeted-test with made-up numbers."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _to_review(tmp_path, monkeypatch)
+    st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
+    for poll in range(1, 4):
+        st = _tests_wait_over(st, kw, code=3, at=kw["now"] + 30 * poll)
+        assert "targeted-test" not in [t["label"] for t in st["tasks"]], poll
+    assert [t["label"] for t in st["tasks"]] == ["tests-cannot-tell"]
+    assert _continue_gates(st) == []
+
+
+def test_the_launch_owner_is_named_in_one_place():
+    """Static shape (claunch-fnu6g.8, parent condition 1): implement launches
+    in the result-wait form and does not wait; tests-launch attaches to the
+    same fixed files and launches only when there is nothing to attach to.
+    Both sides name the same two paths, and the loop starts at tests-launch —
+    before the join, so the wait cannot wait on a run nobody started."""
+    work = {n.label: n for n in layers.load("improv-work-v2").nodes.values()}
+    impl = work["implement"].get("prompt") or ""
+    assert "targeted-launch.exit" in impl and "targeted-launch.pid" in impl
+    assert "기다리지 않는다" in impl
+
+    worker = {n.label: n for n in layers.load("improv-worker-v2").nodes.values()}
+    launch = worker["tests-launch"].get("prompt") or ""
+    assert "targeted-launch.exit" in launch and "targeted-launch.pid" in launch
+    assert "다시 띄우지 않는다" in launch
+
+    chart = _chart()
+    [race] = [n for n in chart.nodes.values()
+              if n.type == "par" and set(n.get("branches") or {}) == {"tests", "continue-gate"}]
+    loop = chart.node(race.get("branches")["tests"])
+    [body_node] = [n for n in chart.nodes.values() if n.parent == loop.id]
+    steps = [chart.node(c) for c in body_node.props.get("children") or []]
+    labels = [n.label for n in steps]
+    assert labels[:2] == ["tests-launch", "tests-join"], labels
+    join = steps[1]
+    assert join.type == "par" and join.get("settle") == "all"
+    assert set(join.get("branches")) == {"tests-wait", "review"}
+
+
 def test_a_header_bar_skip_goes_on_to_commit(tmp_path, monkeypatch):
     """The path a person's skip takes now: the run exits 0 with
     ``human_verdict`` in its receipt, targeted-test reports it with the
@@ -4989,6 +5096,7 @@ def test_a_header_bar_skip_goes_on_to_commit(tmp_path, monkeypatch):
 
     st, kw = _to_review(tmp_path, monkeypatch)
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
+    st = _tests_wait_over(st, kw)
     verdict = {"verdict": "skip", "by": "user (web)", "reason": "slow"}
     st = runtime.report(_one(st, "targeted-test"), "ok",
                         {**_MEASURED, "failed": 0, "new_failed": 0,
@@ -5042,6 +5150,7 @@ def test_keep_continue_queues_the_run_and_goes_on_to_commit(tmp_path, monkeypatc
 
     st, kw = _to_review(tmp_path, monkeypatch)
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED_PREVIEW, **kw)
+    st = _tests_wait_over(st, kw)
     running = _one(st, "targeted-test")
     [gate] = _continue_gates(st)
     assert gate["chooser"] == "user"
@@ -5077,6 +5186,7 @@ def test_a_header_bar_defer_goes_to_test_continued(tmp_path, monkeypatch):
 
     st, kw = _to_review(tmp_path, monkeypatch)
     st = runtime.report(_one(st, "review"), "ok", {**_REVIEWED, "preview": False}, **kw)
+    st = _tests_wait_over(st, kw)
     [gate] = _continue_gates(st)
     done = "/s/window-defer/0123456789ab.done"
     st = runtime.report(_one(st, "targeted-test"), "deferred",
@@ -5108,6 +5218,7 @@ def test_the_continue_gate_is_closed_on_the_changed_tests_path(tmp_path, monkeyp
 
     st, kw = _to_review(tmp_path, monkeypatch)
     st = runtime.report(_one(st, "review"), "ok", review, **kw)
+    st = _tests_wait_over(st, kw)
     [gate] = _continue_gates(st)
     with pytest.raises(runtime.FlowError):
         runtime.select(gate["instance"], "keep-continue", reason="later",
@@ -5301,11 +5412,13 @@ def _to_targeted_test(tmp_path, monkeypatch):
     st = runtime.report(work["instance"], "ok", {}, **kw)
     [choice] = st["choices"]
     st = runtime.select(choice["instance"], "run", reason="code change", **kw)
+    st = _launch(st, kw)
     [review] = st["tasks"]
     assert review["label"] == "review"
     st = runtime.report(review["instance"], "ok",
                         {"modules": ["tests/test_mesh.py"], "surfaces": "관련 표면 없음",
                          "tried": []}, **kw)
+    st = _tests_wait_over(st, kw)
     [measure] = st["tasks"]
     assert measure["label"] == "targeted-test"
     return measure, kw
@@ -5319,11 +5432,12 @@ _MEASURED = {"modules": ["tests/test_mesh.py"], "passed": 40, "tree": "abc",
     # every failure also fails at the merge base: the loop ends
     ({"failed": 21, "new_failed": 0,
       "preexisting": ["tests/test_mesh.py::test_old"]}, "commit"),
-    # one of them is this change's: back to review
+    # one of them is this change's: the loop's next iteration launches a run
+    # again and then returns to review (claunch-fnu6g.8)
     ({"failed": 22, "new_failed": 1,
-      "preexisting": ["tests/test_mesh.py::test_old"]}, "review"),
+      "preexisting": ["tests/test_mesh.py::test_old"]}, "tests-launch"),
     # a report without the split keeps the old condition (failed == 0)
-    ({"failed": 2}, "review"),
+    ({"failed": 2}, "tests-launch"),
     ({"failed": 0}, "commit"),
 ])
 def test_the_tests_loop_judges_new_failures_only(tmp_path, monkeypatch, value, next_label):

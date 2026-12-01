@@ -59,6 +59,36 @@ nodes:
       정본 규칙과 어긋나는 선택지가 나타나면 혼자 정하지 말고 리더에게
       물어 단일 규칙으로 기록되게 한다.
 
+      ── 구현 끝의 표적 시험: 런치만 한다 (claunch-fnu6g.8, 사용자 결정 (a)) ──
+      구현이 끝나면(커밋할 트리가 정해지면) 표적 시험을 **결과 대기 실행 형식으로
+      띄우기만 하고 기다리지 않는다.** 구현 중 window run을 직접 돌려 기다리는
+      회차가 머신 전역 테스트 창의 대기 적체에 큰 몫을 차지했고, 시험이 긴 회차는
+      그 시간을 다 쓴 뒤에야 리뷰 판정을 받았다. 그래서 런치는 여기서, 대기와
+      판정은 부모의 tests-gate가 맡는다 — tests-gate의 tests-launch가 이 실행에
+      붙고 tests-wait가 끝을 재며 review가 그동안 병렬로 돈다.
+
+      · 띄우는 형식과 경로는 하나다: 결과를 `$CLAUNCH_SCRATCH/targeted-launch.exit`
+        에(내용은 종료 코드), pid를 `$CLAUNCH_SCRATCH/targeted-launch.pid`에 쓴다.
+        ```
+        ( echo $BASHPID > "$CLAUNCH_SCRATCH/targeted-launch.pid";
+          <표적 명령> > "$CLAUNCH_SCRATCH/targeted-launch.log" 2>&1;
+          echo $? > "$CLAUNCH_SCRATCH/targeted-launch.exit.tmp" &&
+          mv "$CLAUNCH_SCRATCH/targeted-launch.exit.tmp" "$CLAUNCH_SCRATCH/targeted-launch.exit" )
+        ```
+        `run_in_background`로 띄운다(Git Bash면 pid 줄을
+        `cat /proc/$BASHPID/winpid > "$CLAUNCH_SCRATCH/targeted-launch.pid"`로 쓴다).
+        표적 명령은 저장소의 선택 도구다(이 저장소는
+        `uv run --no-sync python tools/changed_tests.py`). 파이프를 붙이지 않는다.
+      · **기다리지 않는다.** `kill -0`, 폴링, `run_in_background`의 완료 알림을
+        기다리는 것 모두 이 작업의 일이 아니다. 띄운 뒤 보고의 summary에
+        `런치: <done> pid <pid>` 한 줄을 남기고 작업을 끝낸다.
+      · 창은 표적 도구가 스스로 잡는다. 잡히지 않아 실행이 거절되면 그 exit가 done
+        파일에 남고 판정은 부모의 targeted-test가 한다 — 여기서 창을 기다리거나
+        창 밖에서 돌리지 않는다.
+      · 회차가 테스트만 고치는 회차처럼 이 런치를 지나지 않으면, 부모의
+        tests-launch가 대신 띄운다. 두 곳이 각자 띄우지 않도록, 여기서 띄웠으면
+        같은 파일을 다시 띄우지 않는다(이미 done 파일이 있으면 그대로 둔다).
+
       ── 발견은 그룹 `found`로 처리한다 ──
       범위 밖 발견의 절차(범위 판정 → 이슈 등록 → 위임 판정)는 `found-issue`
       프로시저다. 발견마다 `flow_fork`에 `group: found`와 `with: {parent: <이

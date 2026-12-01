@@ -3436,7 +3436,9 @@ nodes:
       # improv-work-v2의 partial(claunch-az237.13). 처리는 item의 work-run catch다.
       partial: {files: list, summary: str, tried: list, remaining: str, waiting_on: "str?",
                 found: "list?", delegated: "list?", stack_open: "bool?"}
-    effects: [fs.write, git.commit, board.write, session.spawn, mesh.send]
+    # test.run: 구현 끝에 표적 시험을 결과 대기 형식으로 띄운다(claunch-fnu6g.8) —
+    # 기다리지는 않는다. 결과는 tests-gate의 tests-wait·targeted-test가 걷는다.
+    effects: [fs.write, git.commit, board.write, session.spawn, mesh.send, test.run]
 
   work-followup:
     title: 남은 범위를 후속 이슈로 (커밋한 부분은 착지로)
@@ -4064,11 +4066,107 @@ nodes:
            preview: "bool?", target_tip: "str?"}
     effects: [fs.write, board.write]
 
+  tests-launch:
+    title: 표적 시험 런치 (소유자 판정)
+    prompt: |
+      표적 시험 실행을 **하나만** 띄운다 — 이미 띄워진 실행이 있으면 그것에 붙는다.
+      런치 소유자는 한 곳이다(claunch-fnu6g.8): 구현(work가 부른 improv-work-v2의
+      implement)이 구현 끝에 이미 띄웠을 수 있다. 그러면 이 작업은 다시 띄우지 않고
+      그 실행을 보고한다. implement를 지나지 않은 회차(테스트만 고치는 회차)나
+      실행이 사라진 회차는 이 작업이 띄운다. 두 곳이 각자 띄우면 같은 시험이 두 번
+      돌고, 둘 다 띄우지 않으면 아무도 돌지 않는다.
+
+      ── 고정 상태 경로 ──
+      실행은 결과를 `$CLAUNCH_SCRATCH/targeted-launch.exit`(내용은 종료 코드)에,
+      프로세스 pid를 `$CLAUNCH_SCRATCH/targeted-launch.pid`에 쓴다. 경로가 고정인
+      이유는 tests-wait의 프로브가 그 두 경로만 읽기 때문이다 — 경로를 옮기면
+      프로브가 다른 실행을 잰다. 이 세션의 스크래치라 다른 세션과 겹치지 않는다.
+
+      1. **붙을 수 있는가 먼저 본다.** `claunch gate targeted-done --done
+         "$CLAUNCH_SCRATCH/targeted-launch.exit" --pid "$(cat
+         "$CLAUNCH_SCRATCH/targeted-launch.pid" 2>/dev/null)"`을 돌린다.
+         0(끝났다)이나 1(아직 돈다)이면 그 실행이 이 회차의 표적 실행이다 —
+         다시 띄우지 않는다. 3(lost: done 파일도 pid도 없이 사라졌다)이나
+         2(pid를 몰라 판정 불가)면 아래 2로 간다.
+      2. **띄운다.** 결과 대기 실행 형식 그대로다:
+         `( echo $BASHPID > "$CLAUNCH_SCRATCH/targeted-launch.pid";
+            <표적 명령> > "$CLAUNCH_SCRATCH/targeted-launch.log" 2>&1;
+            echo $? > "$CLAUNCH_SCRATCH/targeted-launch.exit.tmp" &&
+            mv "$CLAUNCH_SCRATCH/targeted-launch.exit.tmp" "$CLAUNCH_SCRATCH/targeted-launch.exit" )`
+         `run_in_background`로 띄운다(Git Bash면 pid 줄을
+         `cat /proc/$BASHPID/winpid > ...`로 쓴다). 표적 명령은 `${params.verify}`이고,
+         비어 있으면 저장소의 표적 선택 도구다(이 저장소는
+         `uv run --no-sync python tools/changed_tests.py`). 앞 회차(이 루프의 이전
+         반복)의 review가 돌릴 모듈을 냈으면(`${result['review'].value.modules}`)
+         그 선택을 쓴다 — 첫 반복에서는 review가 아직 이번 라운드에 돌지 않았으므로
+         기본 선택으로 띄우고, 그 선택을 review가 합류 뒤에 갱신한다.
+      3. **기다리지 않는다.** 띄운 뒤 done·pid를 보고하고 끝난다. 기다리는 것은
+         tests-wait이고, 그동안 review가 par {settle: all}로 병렬로 돈다. 여기서
+         셸에서 기다리면 합류형이 순차로 되돌아간다.
+      살아 있는 실행의 done 파일을 지우거나 덮어쓰지 않는다 — 지우면 그 측정이
+      lost가 된다. 창(테스트 창)은 표적 도구가 스스로 잡는다.
+
+      ── 정직한 한계: 창의 targeted 폭 (claunch-fnu6g.8) ──
+      창은 세션당 targeted 실행을 하나만 들게 한다(`window_targeted_per_session`
+      1). 이 회차가 리뷰의 `preview` 판정 때문에 착지 트리 측정(tools/preview_land.py)도
+      필요로 하면, 표적 실행이 창을 쥐고 있는 동안 그 측정은 큐에 선다 — 두 측정이
+      동시에 창을 들지 못한다. 합류형이 줄이는 것은 **회차 지연**(리뷰가 시험을
+      기다리지 않고 같이 돈다)이고, 머신 처리량이 아니다. 그 대기는 영수증의
+      `wait_seconds`에 남는다. 대기를 피하려고 표적 실행을 창 밖에서 돌리거나
+      멈추지 않는다.
+    done_when: |
+      표적 실행이 done 파일·pid를 가진 형식으로 돌고 있거나 이미 끝나 있고, 보고에
+      done·pid·launched(이 작업이 띄웠는가)·attached(이미 있던 실행에 붙었는가)·
+      branch가 있다.
+    returns:
+      ok: {done: str, pid: "int?", launched: bool, attached: bool, branch: str}
+    effects: [fs.write, test.run]
+
+  tests-cannot-tell:
+    title: 표적 시험 판정 불가 기록
+    prompt: |
+      표적 실행이 사라졌다(lost): tests-wait의 프로브가 done 파일 없이 pid가 죽은
+      것을 세 번 보고 `undecidable`로 끝났다. 이것은 통과가 아니다 — 결과를 모르는
+      채 회차를 통과로 접지 않는다(claunch-fnu6g.8).
+
+      1. 상태를 읽는다: `claunch gate targeted-done --done
+         "$CLAUNCH_SCRATCH/targeted-launch.exit" --pid "$(cat
+         "$CLAUNCH_SCRATCH/targeted-launch.pid" 2>/dev/null)"`의 출력, 로그
+         (`$CLAUNCH_SCRATCH/targeted-launch.log`)의 마지막 줄, 그리고 두 파일의
+         유무. 실행이 그 사이 끝났으면(done 파일이 생겼다) 그 사실을 적는다 —
+         그래도 이 작업은 수치를 판정하지 않는다. 걷는 것은 targeted-test다.
+      2. 이슈에 마커를 남긴다: `claunch beads comments add ${data.claim.issue}
+         "TESTS CANNOT TELL @ <HEAD 해시>: <사유 한 줄 — done 파일 없음/pid 소실/
+         로그 마지막 줄> — files: <바뀐 파일 목록>"`.
+         이 마커는 「통과」가 아니라 「모른다」의 기록이다.
+      3. 보고의 수치 칸은 비우지 않고 `tests: cannot tell (TESTS CANNOT TELL @
+         <해시>)`로 적는다. 0/0이나 green으로 읽히는 값을 쓰지 않는다.
+      다시 돌릴지는 사람이 정한다 — 이 회차에서 같은 실행을 또 띄우지 않는다.
+    done_when: |
+      이슈에 `TESTS CANNOT TELL @ <해시>:` 코멘트가 있고, 보고에 사유·상태 출력·
+      로그 마지막 줄이 있다.
+    returns:
+      ok: {reason: str, state: "str?", files: "list?", marker: "str?"}
+    effects: [fs.read, board.write]
+
   targeted-test:
     title: 테스트 (표적) — 실행과 수치
     prompt: |
       바꾼 영역의 테스트만 돌리고 수치를 보고한다. 전체 스위트는 어떤 경로로도
       돌리지 않는다.
+
+      ── 합류 뒤의 걷기 (claunch-fnu6g.8) ──
+      이 작업은 합류 tests-join 뒤에 선다. 앞의 tests-launch가 표적 실행을 띄웠고
+      tests-wait가 그 실행이 끝났다고 판정했다 — 여기서 **같은 실행을 다시 돌리지
+      않는다.** `$CLAUNCH_SCRATCH/targeted-launch.exit`의 값이 그 실행의 종료
+      코드이고, 로그는 `targeted-launch.log`, 영수증은 그 실행이 남긴 것이다.
+      아래 수치·판정 규칙은 그 실행의 로그·영수증을 읽어 적용한다. 다시 띄우는
+      것은 셋뿐이다: (1) done 파일이 없거나 비었는데 여기 왔다(합류 판정과 어긋난
+      드문 경우 — 새로 띄우고 그 자리에서 기다린다), (2) 측정 뒤 커밋할 파일을 더
+      고쳐 트리가 달라졌다, (3) 영수증의 선택이 review가 정한 모듈 목록과 다르다.
+      다시 띄웠으면 보고의 env에 그 사유를 한 줄 적는다 — 걷기와 재실행은 다른
+      사건이고, 재실행이 잦으면 합류형이 값을 내지 못한 것이다.
+
       돌릴 모듈: ${result.review.value.modules}
       저장소의 표적 명령: `${params.verify}` — 비어 있으면 저장소의 표적 선택
       도구를 쓴다(이 저장소는 `uv run --no-sync python tools/changed_tests.py`).
@@ -8033,7 +8131,42 @@ procedures:
                                   until: "$result['targeted-test'].value.new_failed == 0 or $result['targeted-test'].value.failed == 0"
                                   max: 5
                                   do:
-                                    - review
+                                    # 시험과 리뷰가 합류형으로 돈다(claunch-fnu6g.8, test ∥ review).
+                                    # tests-launch가 표적 실행을 띄우고 — 구현(improv-work-v2의
+                                    # implement)이 이미 띄웠으면 그 실행에 붙는다, 런치 소유자는 한
+                                    # 곳이다 — par {settle: all}이 tests-wait(실행이 끝날 때까지
+                                    # 엔진이 기다린다)와 review(그동안 테스트를 쓰고 돌릴 모듈·표면을
+                                    # 정한다)를 모두 기다린 뒤 합류한다. 합류한 다음 targeted-test가
+                                    # 그 실행의 결과를 걷고 수치를 낸다 — 두 갈래의 판정(시험의 새
+                                    # 실패, 리뷰의 요청)을 같은 회차에서 함께 본다.
+                                    - tests-launch
+                                    - id: tests-join
+                                      par:
+                                        settle: all
+                                        branches:
+                                          tests-wait:
+                                            id: tests-wait
+                                            wait:
+                                              # 프로브는 tests-launch가 쓰는 고정 경로 두 개만
+                                              # 읽는다(done=exit 코드, pid=프로세스). 종료 코드는
+                                              # targeted-done의 규약 그대로다: 0 끝났다 / 1 아직 /
+                                              # 2 판정 불가 / 3 lost(done 파일도 없이 pid가 사라졌다).
+                                              probe: 'claunch gate targeted-done --done "$CLAUNCH_SCRATCH/targeted-launch.exit" --pid "$(cat "$CLAUNCH_SCRATCH/targeted-launch.pid" 2>/dev/null)"'
+                                              poll: 30
+                                              undecided_max: 3
+                                              describe: >-
+                                                표적 시험이 done 파일을 쓸 때까지 기다린다. pid가 사라졌는데
+                                                done 파일이 없으면(lost) 프로브가 3을 내고, 세 번(90초) 이어지면
+                                                undecidable로 끝난다 — 영원히 서지 않는다.
+                                            on:
+                                              # 판정 불가는 통과가 아니다(claunch-fnu6g.8): 결과를 모르는
+                                              # 채 회차를 통과로 접지 않는다. tests-gate의 catch가 그 사실을
+                                              # 보드에 남기고 회차를 끝낸다(claunch-fnu6g.9가 이 갈래에
+                                              # skip과 같은 어휘를 붙인다).
+                                              undecidable: {raise: cannot-tell}
+                                          # 리뷰는 그대로다 — 시험이 도는 동안 테스트를 쓰고, 돌릴 모듈과
+                                          # 관련 표면을 정한다.
+                                          review: {seq: [review]}
                                     - targeted-test
                                     # 위임한 작업에 부모의 표적 테스트가 실패했다: 사람이 다음 진행을 정한다
                                     - cond:
@@ -8116,6 +8249,11 @@ procedures:
                         # 사람이 헤더바에서 defer했다(claunch-az237.8.3): targeted-test가
                         # 러너의 done 파일로 끝났다. 같은 test-continued로 대기열에 올린다.
                         deferred: {seq: [test-continued], bind: pending}
+                        # 표적 실행이 사라졌다(lost): tests-wait가 90초 뒤 판정 불가로 끝난다.
+                        # 통과로 접지 않고 그 사실을 보드에 남긴다(claunch-fnu6g.8). 회차는
+                        # 그 뒤 커밋으로 가지만 수치가 없으므로 착지 결정이 숫자를 요구한다 —
+                        # 사람이 다시 돌릴지 정한다.
+                        cannot-tell: {seq: [tests-cannot-tell], bind: tests_unclear}
                         # 위임 재작업을 거절했다: 계획 재작성(plan-work의 다음 회차)으로
                         replan: {continue: plan-work}
                   skip:
