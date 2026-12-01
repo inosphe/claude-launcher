@@ -48,7 +48,11 @@
         kinds within MERGE_PX of each other stay one mark each; a message drawn as a
         wait is not drawn again, and that wait's tooltip names its writer
         and thread; a message's tooltip says 「writer → owner의 thread」,
-        the thread's title leading to that thread, and its start. */
+        the thread's title leading to that thread, and its start;
+    14. the summary switch in the header (claunch-64kom): it shows the
+        daemon's ctxsum setting (GET /api/ctxsum), a click writes only
+        {enabled}, 새로 고침 reads the setting again, and a refused save puts
+        the box back and says why. */
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const http = require("node:http");
@@ -183,6 +187,9 @@ const shapeView = (tl, shape) => {
 
 let mode = "base";
 const log = [];
+// GET/PUT /api/ctxsum as the summary switch reads and writes it (claunch-64kom)
+const summary = { enabled: false };
+const sumPuts = [];
 // mode "slow": every read but the waits list's light one answers SLOW_MS late
 const SLOW_MS = 1500;
 const server = http.createServer((req, res) => {
@@ -217,6 +224,23 @@ const server = http.createServer((req, res) => {
     if (p === "/api/timeline/view") {
       const whole = mode === "fold" ? FOLD.timeline : mode === "mine" ? MINE : mode === "msgs" ? MSGS : TIMELINE;
       return json(mode === "noshape" ? whole : shapeView(whole, url.searchParams.get("shape")));
+    }
+    if (p === "/api/ctxsum") {
+      if (req.method !== "PUT") return json({ settings: { enabled: summary.enabled } });
+      let raw = "";
+      req.on("data", (c) => { raw += c; });
+      req.on("end", () => {
+        const body = JSON.parse(raw || "{}");
+        sumPuts.push(body);
+        if (mode === "sumfail") {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "저장할 수 없습니다" }));
+          return;
+        }
+        if ("enabled" in body) summary.enabled = body.enabled;
+        json({ settings: { enabled: summary.enabled } });
+      });
+      return;
     }
     res.writeHead(404); res.end("{}"); return;
   }
@@ -812,6 +836,43 @@ const noStorage = () => { Object.defineProperty(window, "localStorage", { get() 
       await pg.close(); await c.close();
     }
     mode = "base";
+
+    // 14. the summary switch in the header (claunch-64kom): it reads the
+    // daemon's setting, a click writes only {enabled}, a refused save puts
+    // the box back and says why
+    {
+      const c = await newCtx();
+      const pg = await open(c);
+      await pg.waitForFunction(() => document.querySelector("#ap-sum-on") && !document.querySelector("#ap-sum-on").disabled);
+      const checked = () => pg.$eval("#ap-sum-on", (e) => e.checked);
+      const state = () => pg.$eval("#ap-sum-state", (e) => e.textContent);
+      assert.equal(await checked(), false, "the switch shows the daemon's setting: off");
+      assert.match(await state(), /꺼짐/);
+      sumPuts.length = 0;
+      await pg.click("#ap-sum-on");
+      await pg.waitForFunction(() => document.querySelector("#ap-sum-state").textContent === "켜짐");
+      assert.deepEqual(sumPuts, [{ enabled: true }], "one write, the switch alone");
+      assert.equal(await checked(), true);
+      // 새로 고침 reads the setting again: a change made elsewhere shows
+      summary.enabled = false;
+      await pg.click("#ap-reload");
+      await pg.waitForFunction(() => /꺼짐/.test(document.querySelector("#ap-sum-state").textContent));
+      assert.equal(await checked(), false, "the reload took the setting from the daemon");
+      summary.enabled = true;
+      await pg.click("#ap-reload");
+      await pg.waitForFunction(() => document.querySelector("#ap-sum-state").textContent === "켜짐");
+      // a refused save: the box goes back, the notice carries the reason
+      mode = "sumfail";
+      sumPuts.length = 0;
+      await pg.click("#ap-sum-on");
+      await pg.waitForFunction(() => !document.querySelector("#ap-notice").hidden && !document.querySelector("#ap-sum-on").disabled);
+      assert.deepEqual(sumPuts, [{ enabled: false }]);
+      assert.equal(await checked(), true, "the refused save leaves the setting as it was");
+      assert.match(await pg.$eval("#ap-notice", (e) => e.textContent), /요약 생성 설정을 저장하지 못했습니다: 저장할 수 없습니다/);
+      mode = "base";
+      for (let i = errors.length - 1; i >= 0; i--) if (/status of 400/.test(errors[i])) errors.splice(i, 1);
+      await pg.close(); await c.close();
+    }
 
     assert.deepEqual(errors, []);
     console.log("attnpath_browser: ok");
