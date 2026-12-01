@@ -7294,6 +7294,118 @@ async function railEndedPage() {
   }
 }
 
+/* The session collection's version, as the poll and the mutations carry it
+   (claunch-j5agx, the client half of claunch-4kysk's contract).
+
+   `/api/sessions?view=rail&state=current` answers an `ETag`: the hash of its
+   own bytes. Sending it back as `If-None-Match` gets a `304` with no body
+   when nothing changed, which is the whole read's cost removed from a poll
+   that had nothing new to say. A mutation (`kill`, `hold`, `pause`,
+   `archive`) answers `changed.sessions.rows` -- the final state of the rows
+   it touched -- and `removed`; patching the cache from those replaces the
+   full poll each button used to make.
+
+   Two rules keep the cache from drifting:
+
+   - the version is stored only for the state it was read for, and only while
+     it is younger than SESSION_CACHE_FULL_MS. Past that (or on a tab coming
+     back) the poll goes out unconditional and its body replaces the cache --
+     the 60-second safety net the contract asks for, so a patch that was
+     missed is right again within a minute rather than never.
+   - a mutation's rows are applied only when it carries a version at least as
+     new as the one held: a slow response cannot move the cache back. */
+const SESSION_CACHE_FULL_MS = 60 * 1000;
+let sessionCacheVersion = null;
+let sessionCacheVersionAt = 0;
+let sessionCacheVersionState = "";
+
+/* The `If-None-Match` value for this state's read, or null for a full one. */
+function sessionCacheConditional(state, now = Date.now()) {
+  if (!sessionCacheVersion) return null;
+  if (sessionCacheVersionState !== (state || "current")) return null;
+  if (now - sessionCacheVersionAt >= SESSION_CACHE_FULL_MS) return null;
+  return sessionCacheVersion;
+}
+
+/* Remember the version this answer carries, if it carries one. */
+function sessionCacheNote(resp, state) {
+  const etag = resp && resp.headers && resp.headers.get
+    ? resp.headers.get("ETag") : null;
+  if (!etag) {
+    sessionCacheVersion = null;
+    return;
+  }
+  sessionCacheVersion = etag;
+  sessionCacheVersionAt = Date.now();
+  sessionCacheVersionState = state || "current";
+}
+
+/* Patch the cache from a mutation's answer: the changed rows replace what is
+   held for their names, `removed` drops theirs. Returns whether anything was
+   applied, so a caller can draw without a network poll when it can. */
+function sessionCacheApply(data) {
+  if (!data || typeof data !== "object") return false;
+  const entry = data.changed && data.changed.sessions;
+  if (!entry) return false;
+  const rows = Array.isArray(entry.rows) ? entry.rows : [];
+  const removed = Array.isArray(data.removed) ? data.removed : [];
+  // The live rail is what a patch feeds; before any poll has stored a
+  // version, that is still the set a new row has to belong to.
+  const state = sessionCacheVersionState || "current";
+  let applied = false;
+  for (const row of rows) {
+    if (!row || !row.name) continue;
+    const at = sessionsCache.findIndex((s) => s.name === row.name);
+    if (at >= 0) {
+      sessionsCache[at] = { ...sessionsCache[at], ...row };
+    } else if (!matchesSessionState(row, state)) {
+      continue;
+    } else {
+      sessionsCache.push({ ...row });
+    }
+    applied = true;
+  }
+  if (removed.length) {
+    const drop = new Set(removed);
+    const kept = sessionsCache.filter((s) => !drop.has(s.name));
+    if (kept.length !== sessionsCache.length) applied = true;
+    sessionsCache = kept;
+  }
+  // The version the daemon reports is the collection's, for the live state;
+  // holding it makes the next poll conditional against what this patch left.
+  if (entry.version) {
+    sessionCacheVersion = entry.version;
+    sessionCacheVersionAt = Date.now();
+    sessionCacheVersionState = "current";
+  }
+  if (applied) {
+    sessionsCache = typeof railSortByOrder === "function"
+      ? railSortByOrder(sessionsCache) : sessionsCache;
+  }
+  return applied;
+}
+
+/* Whether a row belongs in the live rail's set, for a row that arrived by
+   patch rather than by poll (the same rule refreshSessions applies). */
+function matchesSessionState(session, state) {  if (!state || state === "all") return true;
+  if (state === "active") return session.status !== "exited";
+  if (state === "current") {
+    return !session.archived_at && session.status !== "exited";
+  }
+  if (typeof sessionCategory === "function") {
+    return sessionCategory(session) === state;
+  }
+  return true;
+}
+
+/* A tab coming back may have missed a patch or a poll: the next read goes out
+   unconditional, and its body replaces the cache (the contract's "60 seconds
+   or a tab return" reset). */
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  sessionCacheVersion = null;
+});
+
 async function refreshSessions(options) {
   // The recurring poll asks for every unarchived record, not the running
   // ones alone. The rail's "current" view is running plus killed plus paused,
@@ -7341,15 +7453,26 @@ async function refreshSessions(options) {
       const readOpts = {};
       if (rowKeep) readOpts.readArgs = { rows: sessionRowDigests(state) };
       if (options && options.direct) readOpts.noBatch = true;
+      // Conditional while the held version is young and belongs to this
+      // state: a 304 costs no body at all. Past SESSION_CACHE_FULL_MS (or on
+      // a tab coming back, which clears the version) this is a full read and
+      // its body replaces the cache -- the safety net.
+      const conditional = typeof sessionCacheConditional === "function"
+        ? sessionCacheConditional(state) : null;
+      if (conditional) readOpts.headers = { "If-None-Match": conditional };
       const resp = await api(
         `/api/sessions?view=rail&state=${encodeURIComponent(state)}`,
         Object.keys(readOpts).length ? readOpts : undefined);
+      // Nothing changed since the version in hand: the cache already says
+      // what this answer would say (claunch-j5agx).
+      if (resp.status === 304) return;
       // An error response carries a JSON body of its own, so `resp.json()`
       // succeeds and `data.sessions` is simply absent -- which used to read as
       // "this daemon has no sessions" and empty the rail, drop every parked
       // terminal and forget every briefing (forgetDeadSessions works off this
       // very list). A failed poll must leave the page as it was.
       if (!resp.ok) return;
+      if (typeof sessionCacheNote === "function") sessionCacheNote(resp, state);
       data = await resp.json();
     } catch {
       return;
@@ -22380,6 +22503,7 @@ async function killSession(name, premerge = null) {
   const winding = !!(sessionsCache.find((s) => s.name === name) || {}).winddown;
   killUiState.set(name, "requesting");
   syncKillFeedback(name);
+  let patched = false;
   try {
     const resp = await api(
       `/api/sessions/${encodeURIComponent(name)}/kill${winding ? "?winddown=0" : ""}`,
@@ -22397,6 +22521,9 @@ async function killSession(name, premerge = null) {
                       info.error || `HTTP ${resp.status}`);
       return;
     }
+    // The answer carries the rows it changed (claunch-j5agx): patch the
+    // cache from it and redraw without the poll this button used to make.
+    if (typeof sessionCacheApply === "function") patched = sessionCacheApply(info);
     const at = sessionsCache.findIndex((s) => s.name === name);
     if (at >= 0) {
       sessionsCache[at] = {
@@ -22419,7 +22546,7 @@ async function killSession(name, premerge = null) {
   } finally {
     if (killUiState.get(name) === "requesting") killUiState.delete(name);
     syncKillFeedback(name);
-    await refreshSessions({ state: "current" });
+    await refreshSessions({ state: "current", cached: patched });
   }
 }
 
@@ -22448,6 +22575,7 @@ async function pauseSession(name) {
   // instead, and that card need not be the session on screen.
   const btn = name === currentName ? $("term-pause") : null;
   if (btn) btn.disabled = true;
+  let patched = false;
   try {
     const resp = await api(
       `/api/sessions/${encodeURIComponent(name)}/pause`, { method: "POST" }
@@ -22458,6 +22586,7 @@ async function pauseSession(name) {
                       info.error || `HTTP ${resp.status}`);
       return;
     }
+    if (typeof sessionCacheApply === "function") patched = sessionCacheApply(info);
     const at = sessionsCache.findIndex((s) => s.name === name);
     if (at >= 0) {
       sessionsCache[at] = { ...sessionsCache[at], ...info, winddown: undefined };
@@ -22469,7 +22598,7 @@ async function pauseSession(name) {
   } finally {
     if (btn) btn.disabled = !lifeAllows(btn);
     syncSessionKillControls(name);
-    await refreshSessions({ state: "current" });
+    await refreshSessions({ state: "current", cached: patched });
   }
 }
 
@@ -22483,6 +22612,7 @@ async function holdSession(name) {
   if (!name) return;
   const btn = name === currentName ? $("term-idle-hold") : null;
   if (btn) btn.disabled = true;
+  let patched = false;
   try {
     const resp = await api(
       `/api/sessions/${encodeURIComponent(name)}/hold`, { method: "POST" }
@@ -22493,6 +22623,7 @@ async function holdSession(name) {
                       info.error || `HTTP ${resp.status}`);
       return;
     }
+    if (typeof sessionCacheApply === "function") patched = sessionCacheApply(info);
     const at = sessionsCache.findIndex((s) => s.name === name);
     if (at >= 0) sessionsCache[at] = { ...sessionsCache[at], ...info };
   } catch (err) {
@@ -22502,7 +22633,7 @@ async function holdSession(name) {
     // A segment of the lifecycle group: re-enable it only where the state
     // still allows a hold (syncTermLife).
     if (btn) btn.disabled = !lifeAllows(btn);
-    await refreshSessions({ state: "current" });
+    await refreshSessions({ state: "current", cached: patched });
   }
 }
 
@@ -22540,11 +22671,15 @@ async function archiveSession(name) {
                     info.error || `HTTP ${resp.status}`);
     return false;
   }
+  // The archived row left the live collection: the answer names it in
+  // `removed`, and the patch takes it off the rail without a poll.
+  const patched = typeof sessionCacheApply === "function"
+    ? sessionCacheApply(info) : false;
   const at = sessionsCache.findIndex((s) => s.name === name);
   if (at >= 0) sessionsCache[at] = { ...sessionsCache[at], ...info };
   // Archive changes the rail classification while the selected filter,
   // final screen, detail pane and URL remain unchanged.
-  await refreshSessions({ state: "current" });
+  await refreshSessions({ state: "current", cached: patched });
   setStatusBadge("exited");
   return true;
 }

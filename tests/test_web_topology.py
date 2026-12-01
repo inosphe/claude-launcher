@@ -661,6 +661,7 @@ CHECKS = [
         "sessionfilters_check.js",
         "restorequeue_check.js",
         "endedpage_check.js",
+        "sessionscache_check.js",
         "restartboot_check.js",
         "sessiongrouptabs_check.js",
         "projectsearchline_check.js",
