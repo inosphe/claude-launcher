@@ -1,0 +1,244 @@
+"""The cursor append journal: one short line per delivery (claunch-ddewf.1).
+
+A delivery used to rewrite ``cursors.json`` whole -- every cursor, receipt,
+response watch and dismissal on the mesh -- to move one member's position.
+#1837 made that cheaper by deferring the write, and the deferral broke the
+reload contract: a restart could read a position older than the one the
+terminal had already been given. The revert restored the contract and the
+cost. This journal keeps the write synchronous and makes it small instead:
+the append carries only the keys the write touched, and the snapshot is
+rewritten when the journal is folded back into it.
+
+What the tests below hold on to:
+
+* a delivery appends one line and leaves the snapshot alone, and a reload
+  sees the position the write carried;
+* a line a crash cut in half is dropped with everything after it, and the
+  positions before it survive -- the last delivered one included;
+* a death between the append and the next snapshot loses nothing, because
+  the append is the durable record until the compaction folds it in;
+* compaction rewrites the snapshot first and truncates the journal second,
+  so a reload at any point in between reads the newer value;
+* the write is safe to call from a thread, which is what moving the delivery
+  path off the event loop (claunch-oopm9) will need.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+
+import pytest
+
+from claude_launcher.daemon import mesh as mesh_mod
+from claude_launcher.daemon.mesh import CURSOR_JOURNAL, Member, MeshManager
+
+from test_mesh import _manager
+from test_mesh_delivery_receipt_window import FakeSession
+
+
+def _team(tmp_path):
+    sessions = {name: FakeSession(name) for name in ("s1", "s2", "s3")}
+    mgr = _manager()
+    mgr.get = lambda name: sessions[name]
+    mm = MeshManager(mgr, root=tmp_path / "mesh")
+    mesh = mm.create("team")
+    mesh.members = {
+        "lead": Member("lead", "s1", role="leader"),
+        "w1": Member("w1", "s2", role="worker"),
+        "w2": Member("w2", "s3", role="worker"),
+    }
+    mm._persist_def(mesh)
+    mm.set_policy("team", {"backpressure": {"enabled": False, "min_gap": 0.0}})
+    mm._persist_cursors(mesh)
+    return mm, mesh, tmp_path / "mesh" / "team", sessions
+
+
+def _reload(tmp_path):
+    mm = MeshManager(_manager(), root=tmp_path / "mesh")
+    mm.load_all()
+    return mm.get("team")
+
+
+def _journal_lines(d):
+    path = d / CURSOR_JOURNAL
+    if not path.is_file():
+        return []
+    return [line for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def test_a_delivery_appends_one_line_and_leaves_the_snapshot(tmp_path, home):
+    """The hot path's write: one line naming what moved, snapshot untouched."""
+    mm, mesh, d, _ = _team(tmp_path)
+    snapshot = (d / "cursors.json").read_text(encoding="utf-8")
+
+    async def run():
+        await mm.send("team", "w1", "lead", "one")
+        await mm._deliver_to(mesh, mesh.members["lead"])
+
+    asyncio.run(run())
+
+    assert mesh.cursors["lead"] == 1
+    assert (d / "cursors.json").read_text(encoding="utf-8") == snapshot
+    assert len(_journal_lines(d)) == 1
+    # The journal line is what a restart reads the position back from.
+    assert _reload(tmp_path).cursors["lead"] == 1
+
+
+def test_a_corrupt_last_line_falls_back_to_the_prior_position(tmp_path, home):
+    """A crash mid-append leaves half a line: replay stops there."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 1
+    mm._persist_cursors(mesh, changed={"members": ["w1"]})
+    mesh.cursors["w1"] = 2
+    mm._persist_cursors(mesh, changed={"members": ["w1"]})
+
+    path = d / CURSOR_JOURNAL
+    first, second = path.read_text(encoding="utf-8").splitlines()
+    path.write_text(first + "\n" + second[: len(second) // 2], encoding="utf-8")
+
+    assert _reload(tmp_path).cursors["w1"] == 1
+
+
+def test_a_torn_tail_does_not_hide_the_lines_after_it(tmp_path, home):
+    """A crash mid-append must not swallow every write after it.
+
+    The reviewer's path (claunch-ddewf.1 CHANGES REQUESTED): the torn line has
+    no newline, so an append that follows it joins the torn text, and a replay
+    that stopped at the tear would read the position from before it until
+    compaction happened to rewrite the snapshot. The reload after a restart
+    must read the value written after the tear."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 1
+    mm._persist_cursors(mesh, changed={"members": ["w1"]})
+
+    path = d / CURSOR_JOURNAL
+    first = path.read_text(encoding="utf-8").rstrip("\n")
+    path.write_text(first + '\n{"m": {"w1":', encoding="utf-8")
+
+    # The daemon that died is replaced: this one replays, skips the torn line
+    # and repairs the file before anything else appends.
+    mm2 = MeshManager(_manager(), root=tmp_path / "mesh")
+    mm2.load_all()
+    mesh2 = mm2.get("team")
+    assert mesh2.cursors["w1"] == 1
+    mesh2.cursors["w1"] = 2
+    mm2._persist_cursors(mesh2, changed={"members": ["w1"]})
+
+    assert len(_journal_lines(d)) == 2   # the append starts a whole line
+    assert _reload(tmp_path).cursors["w1"] == 2
+
+
+def test_an_append_after_a_torn_tail_starts_a_new_line(tmp_path, home):
+    """The same contract inside one process: whatever left the file ending
+    mid-line, the next append does not join it."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 1
+    mm._persist_cursors(mesh, changed={"members": ["w1"]})
+
+    path = d / CURSOR_JOURNAL
+    first = path.read_text(encoding="utf-8").rstrip("\n")
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write('{"m": {"w1":')
+
+    mesh.cursors["w1"] = 2
+    mm._persist_cursors(mesh, changed={"members": ["w1"]})
+
+    assert len(_journal_lines(d)) == 3   # the torn line, then two whole ones
+    assert _reload(tmp_path).cursors["w1"] == 2
+
+
+def test_a_death_between_append_and_snapshot_keeps_the_position(tmp_path, home):
+    """The snapshot lags; the append does not. Nothing between them is lost."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 1
+    mm._persist_cursors(mesh, changed={"members": ["w1"]})
+    # The daemon dies here: the snapshot on disk still says what it said at
+    # the last compaction, and only the journal carries this delivery.
+    assert json.loads((d / "cursors.json").read_text())["members"].get("w1") != 2
+    mesh.cursors["w1"] = 2
+    mm._persist_cursors(mesh, changed={"members": ["w1"]})
+
+    assert _reload(tmp_path).cursors["w1"] == 2
+
+
+def test_compaction_folds_the_journal_and_cannot_roll_back(tmp_path, home):
+    """At the line bound the snapshot absorbs the journal and the journal is
+    emptied; a reload that lands between the two steps still reads the newer
+    value, because the snapshot was written from memory that already held it."""
+    mm, mesh, d, _ = _team(tmp_path)
+    bound = mesh_mod.CURSOR_JOURNAL_COMPACT
+    for i in range(bound):
+        mesh.cursors["w1"] = i + 1
+        mm._persist_cursors(mesh, changed={"members": ["w1"]})
+
+    # The bound was reached on the last write: snapshot rewritten, journal
+    # truncated.
+    assert _journal_lines(d) == []
+    assert json.loads((d / "cursors.json").read_text())["members"]["w1"] == bound
+
+    # A reload during the window between the snapshot write and the truncation
+    # replays the old lines onto the newer snapshot: same values, applied
+    # twice -- never a step back.
+    mesh.cursors["w1"] = bound + 1
+    mm._persist_cursors(mesh, changed={"members": ["w1"]})
+    (d / "cursors.json").write_text(
+        json.dumps({"members": dict(mesh.cursors), "links": {}}), encoding="utf-8"
+    )
+    assert _reload(tmp_path).cursors["w1"] == bound + 1
+
+
+def test_a_removed_key_stays_removed_across_a_reload(tmp_path, home):
+    """``None`` in the journal is how a replay learns the key is gone."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.response_watches["k"] = {"id": "m1", "from": "lead", "to": "w1"}
+    mm._persist_cursors(mesh, changed={"response_watches": ["k"]})
+    del mesh.response_watches["k"]
+    mm._persist_cursors(mesh, changed={"response_watches": ["k"]})
+
+    assert _reload(tmp_path).response_watches == {}
+
+
+def test_writes_from_several_threads_keep_every_line(tmp_path, home):
+    """The write is safe off the event loop: the lock orders the appends, and
+    no line is lost to another thread rewriting the file under it."""
+    mm, mesh, d, _ = _team(tmp_path)
+    count = 40
+    started = threading.Barrier(count)
+
+    def work(i: int) -> None:
+        started.wait()
+        mesh.cursors[f"w{i}"] = i
+        mm._persist_cursors(mesh, changed={"members": [f"w{i}"]})
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(count)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(_journal_lines(d)) == count
+    reloaded = _reload(tmp_path)
+    assert {f"w{i}": i for i in range(count)}.items() <= reloaded.cursors.items()
+
+
+def test_receipts_and_watches_travel_in_the_same_line(tmp_path, home):
+    """A delivery's three tables go out as one line, so a restart reads them
+    as one state rather than three that can disagree."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.receipts["m1|lead"] = "2026-12-01T00:00:00+00:00"
+    mesh.response_watches["m2|lead"] = {
+        "id": "m2", "from": "w1", "to": "lead", "delivered_at": "t", "notices": 0,
+    }
+    mm._persist_cursors(mesh, changed={
+        "members": ["lead"],
+        "receipts": ["m1|lead"],
+        "response_watches": ["m2|lead"],
+    })
+
+    (line,) = _journal_lines(d)
+    assert set(json.loads(line)) == {"m", "r", "w"}
+    reloaded = _reload(tmp_path)
+    assert reloaded.receipts["m1|lead"] == "2026-12-01T00:00:00+00:00"
+    assert reloaded.response_watches["m2|lead"]["id"] == "m2"

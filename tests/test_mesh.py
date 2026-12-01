@@ -513,13 +513,14 @@ def test_delivery_injects_into_recipient_terminal(home, tmp_path):
         assert "please build the thing" not in _screen_text(a)  # not the sender
 
         # cursor advanced and persisted — the submitting Enter trails the
-        # pasted block by PASTE_ENTER_DELAY, and the cursor moves after it
+        # pasted block by PASTE_ENTER_DELAY, and the cursor moves after it.
+        # Since claunch-ddewf.1 the position is appended to the cursor journal,
+        # so "persisted" is read the way a restart reads it: through a reload.
         mesh = mm.get("m1")
         await _wait_drained(mesh, "worker_1")
-        cursors = json.loads(
-            (paths.mesh_dir("m1") / "cursors.json").read_text(encoding="utf-8")
-        )
-        assert cursors["members"]["worker_1"] == 1
+        reloaded = MeshManager(mgr)
+        reloaded.load_all()
+        assert reloaded.get("m1").cursors["worker_1"] == 1
 
         await mm.shutdown()
         await mgr.shutdown_all()

@@ -164,7 +164,20 @@ Machine-local runtime state, next to the other daemon state:
                   invites: {token: minted_at}}
   log.jsonl      append-only message log (one line per send or peer ingest)
   cursors.json   {members: {handle: delivered-index}, peers: {machine: forwarded-index}}
+  cursors.journal.jsonl  appended cursor entries since the last snapshot: one short
+                  line per write, only the keys it touched, in the one-letter form
+                  {m: members, l: links, r: receipts, w: response_watches,
+                  d: dismissed, x: discarded, s: stranded_told, k: link_skips,
+                  p: peer_failed}; a null drops a key. Reload reads cursors.json
+                  first, then this file in order, and rewrites it without any line
+                  a crash cut in half. Every 256 lines or 1 MiB it is folded into
+                  cursors.json and truncated. Deleting it loses the writes made
+                  since the last snapshot.
 ```
+
+The journal exists so a delivery does not rewrite the whole cursor snapshot
+(claunch-ddewf.1): `cursors.json` keeps its name and format, and anything that
+reads it alone sees the last compaction rather than the last delivery.
 
 Message logs are per-daemon; federation exchanges messages, not files. Both
 cursor maps index into the same log, so local delivery and peer forwarding

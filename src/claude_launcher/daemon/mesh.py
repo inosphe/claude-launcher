@@ -35,6 +35,7 @@ import json
 import logging
 import re
 import secrets
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -109,6 +110,86 @@ _CTRL_RE = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 RESPONSE_NUDGE_AFTER = 600.0
 #: How many delivery receipts a mesh keeps (one per message and recipient).
 RECEIPTS_MAX = 4000
+
+#: The cursor tables, as :meth:`MeshManager._persist_cursors` names them, and
+#: the one-letter key each takes in the append journal. The journal carries
+#: only the entries a write touched, so a delivery appends one short line
+#: instead of rewriting the whole snapshot (claunch-ddewf.1). The snapshot
+#: file keeps the name and the format it always had: an older daemon reading
+#: it sees exactly what it wrote.
+CURSOR_JOURNAL = "cursors.journal.jsonl"
+CURSOR_JOURNAL_KEYS = {
+    "members": "m",
+    "links": "l",
+    "receipts": "r",
+    "response_watches": "w",
+    "dismissed": "d",
+    "discarded": "x",
+    "stranded_told": "s",
+    "link_skips": "k",
+    "peer_failed": "p",
+}
+CURSOR_JOURNAL_TABLES = {key: table for table, key in CURSOR_JOURNAL_KEYS.items()}
+#: The attribute a cursor table's values live on. Two of them are named after
+#: their file section rather than their attribute (``members`` is
+#: ``mesh.cursors``), and the journal follows the caller's name so
+#: ``changed={"members": ...}`` reads the way the snapshot does.
+CURSOR_TABLE_ATTRS = {"members": "cursors", "links": "link_cursors"}
+#: Append lines the journal takes before the snapshot is rewritten and the
+#: journal truncated. Each line is one delivery or one send, so this is the
+#: longest a restart can have to replay; it is also how long a table a call
+#: site forgot to name can drift before the next full write corrects it.
+CURSOR_JOURNAL_COMPACT = 256
+#: The journal is truncated at this size too, in case the per-line bound is
+#: not what grew it (large ``receipts`` / ``response_watches`` entries).
+CURSOR_JOURNAL_MAX_BYTES = 1 << 20
+
+
+def _cursor_jsonable(value: Any) -> Any:
+    """One cursor-table entry as JSON the journal can carry and replay."""
+    if isinstance(value, (set, frozenset)):
+        return sorted(str(v) for v in value)
+    if isinstance(value, list):
+        return [list(v) if isinstance(v, tuple) else v for v in value]
+    return value
+
+
+def _cursor_journal_entries(raw: str) -> List[dict]:
+    """The journal's lines that are whole JSON objects, in file order.
+
+    A line a crash cut in half does not parse, so it is left out here -- along
+    with nothing else: the lines after it are still read. That is the contract
+    a torn tail gets: its own position is lost, the positions on both sides of
+    it survive (claunch-ddewf.1 CHANGES REQUESTED)."""
+    entries: List[dict] = []
+    for line in raw.splitlines():
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            entry = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            entries.append(entry)
+    return entries
+
+
+def _cursor_restore(table: str, value: Any) -> Any:
+    """The in-memory type ``_cursor_jsonable`` was given, for a replay."""
+    if table in ("members", "links"):
+        return int(value)
+    if table == "receipts":
+        return str(value)
+    if table in ("dismissed", "discarded"):
+        return {str(v) for v in (value or [])}
+    if table == "stranded_told":
+        return [str(v) for v in (value or [])]
+    if table == "link_skips":
+        return sorted([int(a), int(n)] for a, n in (value or []))
+    return dict(value or {})
+
+
 #: How far back the log is searched for the question a reply points at.
 _REPLY_LOOKBACK = 5000
 
@@ -1414,6 +1495,12 @@ class Mesh:
         #: member's cursor every second is what a 16k-message mesh with 170
         #: exited members spends half the daemon's CPU on (claunch-qx5c).
         self._stranded_scan: Dict[str, Tuple[int, int]] = {}
+        #: Append-journal state for the cursor snapshot (claunch-ddewf.1):
+        #: lines written since the last full snapshot, and the journal's size
+        #: in bytes. Both are process-local -- a restart replays whatever the
+        #: journal holds and starts counting again.
+        self._cursor_journal_lines: int = 0
+        self._cursor_journal_bytes: int = 0
         #: Retired primary/mirror state read off disk, held until the relay
         #: name is known so it can be folded into ``peers`` (see
         #: MeshManager._migrate_v2). None once migrated or not applicable.
@@ -2084,6 +2171,12 @@ class MeshManager:
         self._urgent_sent: Dict[str, List[float]] = {}
         self._urgent_pair: Dict[Tuple[str, str], float] = {}
         self._workers: Dict[str, asyncio.Task] = {}
+        #: Serialises the cursor snapshot and its append journal
+        #: (claunch-ddewf.1). Today every caller runs on the event loop, but
+        #: claunch-oopm9 moves the writes onto the delivery worker's thread --
+        #: the journal keeps a line-per-write ordering and a byte count, and
+        #: two threads appending at once would interleave both.
+        self._cursor_lock = threading.Lock()
         #: Sessions whose join briefing the onboarding path is folding into a
         #: single opening block. Held only for the length of one join call.
         self._brief_deferred: set = set()
@@ -7144,8 +7237,15 @@ class MeshManager:
         mesh.lineage_rev += 1
 
     async def link_lineage(self, child: str, parent: str) -> List[dict]:
-        """Open the parent edge a re-parented session now needs, in every mesh
-        both sessions are members of on this daemon.
+        """Record the parent a re-parented session now has, and open the edge
+        it needs, in every mesh the child is in on this daemon.
+
+        Every such mesh gets a lineage note (:meth:`_note_lineage`): the child
+        is read as a root while no reachable parent stands above it, so the
+        move changes who may reach it even in a mesh the new parent is not a
+        member of, and even when the edge below is already open. Opening the
+        edge is the narrower half -- it happens only where the new parent IS a
+        member of that mesh and the pair is not connected yet.
 
         A spawn opens this edge at the join (:meth:`_wire_member`), and for
         the same reason: a child that cannot reach its parent cannot report.
@@ -7156,7 +7256,9 @@ class MeshManager:
         cutting that one is the mover's call (``disconnect``).
 
         Returns the edges opened, ``{mesh, a, b}`` each; an edge already open
-        is not reported, so a repeated move says nothing new.
+        is not reported, so a repeated move says nothing new. The lineage
+        notes are not in the return value -- they are written, not reported,
+        and a call that opened nothing still carries them.
         """
         opened: List[dict] = []
         for entry in self.meshes_for_session(child):
@@ -12042,8 +12144,15 @@ class MeshManager:
             return False
         mesh._stranded_scan.pop(member.handle, None)
         # Seeing a live recipient re-arms warnings even when its queue is empty.
+        # The cursor goes in the same line: the pass that found nothing owed
+        # for it above advanced that position without writing it, and this is
+        # the write it already pays for (claunch-ddewf.1 keeps the position
+        # the memory carries, not only the table that triggered the write).
         if mesh.stranded_told.pop(member.handle, None) is not None:
-            self._persist_cursors(mesh)
+            self._persist_cursors(mesh, changed={
+                "stranded_told": [member.handle],
+                "members": [member.handle],
+            })
         if not pending:
             mesh._first_pending.pop(member.handle, None)
             return False
@@ -12132,8 +12241,8 @@ class MeshManager:
         if not delivered:
             return True  # undelivered: hold the cursor, the next tick retries
         self._mark_delivered(mesh, member, pending)
-        self._record_receipts(mesh, member.handle, pending)
-        self._watch_delivered_responses(mesh, member.handle, pending)
+        receipt_keys = self._record_receipts(mesh, member.handle, pending)
+        watch_keys = self._watch_delivered_responses(mesh, member.handle, pending)
         self._note_delivered(member, pending)
         now = time.monotonic()
         st = mesh.activity.setdefault(member.handle, {"anchor": now})
@@ -12146,7 +12255,14 @@ class MeshManager:
             for m in pending
         ):
             st["last_asked"] = now
-        self._persist_cursors(mesh)
+        # One journal line for the three tables this delivery moved, instead
+        # of rewriting every cursor, receipt and watch on the mesh
+        # (claunch-ddewf.1): the write still happens now, it is just small.
+        self._persist_cursors(mesh, changed={
+            "members": [member.handle],
+            "receipts": receipt_keys,
+            "response_watches": watch_keys,
+        })
         log.info(
             "mesh %r: delivered %d message(s) to %r (session %r)",
             mesh.name, len(pending), member.handle, member.session,
@@ -12219,7 +12335,7 @@ class MeshManager:
             messages=len(pending),
             senders=[str(m.get("from") or "") for m in pending], waited=waited,
         )
-        self._persist_cursors(mesh)
+        self._persist_cursors(mesh, changed={"members": [member.handle]})
         log.info(
             "mesh %r: recorded %d ack(s) for %r as received, not typed in",
             mesh.name, len(pending), member.handle,
@@ -12552,6 +12668,7 @@ class MeshManager:
                 mesh.stranded_told = {}
                 mesh.link_skips = {}
                 mesh.peer_failed = {}
+        self._replay_cursor_journal(mesh, d)
         outbox_path = d / "outbox.jsonl"
         if mesh.primary and outbox_path.is_file():
             for line in outbox_path.read_text(encoding="utf-8").splitlines():
@@ -12748,37 +12865,220 @@ class MeshManager:
         except OSError as exc:
             log.warning("mesh %r: cannot persist definition: %s", mesh.name, exc)
 
-    def _persist_cursors(self, mesh: Mesh) -> None:
+    def _replay_cursor_journal(self, mesh: Mesh, d: Path) -> None:
+        """Fold whatever the append journal holds onto the snapshot.
+
+        Read order is the snapshot first, then the journal in file order: the
+        snapshot is only ever written from memory that already includes every
+        line before it, so replaying can repeat a value but cannot move one
+        back (claunch-ddewf.1).
+
+        A line that does not parse is what a crash cut in half. That line's
+        own position is lost; the lines on both sides of it are not -- replay
+        skips the unreadable line and keeps going, then rewrites the journal
+        from the lines that did parse, so the append this process makes next
+        starts a whole line instead of running on from the torn tail. Without
+        that repair the next append would join the torn text into one
+        unreadable line and every write after it would be invisible to the
+        next reload until compaction happened to rewrite the snapshot
+        (claunch-ddewf.1 CHANGES REQUESTED).
+        """
+        path = d / CURSOR_JOURNAL
+        if not path.is_file():
+            return
         try:
-            doc = {"members": mesh.cursors, "links": mesh.link_cursors}
-            # Absent until a peer's backlog is first written off, like the
-            # keys below: an older daemon reading the file sees no new key.
-            skips = {m: v for m, v in mesh.link_skips.items() if v}
-            if skips:
-                doc["link_skips"] = skips
-            if mesh.peer_failed:
-                doc["peer_failed"] = mesh.peer_failed
-            # Absent while nothing has been written off, so a mesh whose
-            # operator never touches 'dismiss' writes exactly the file it
-            # always did — and an older daemon reading it sees no new key.
-            dismissed = {h: sorted(ids) for h, ids in mesh.dismissed.items() if ids}
-            if dismissed:
-                doc["dismissed"] = dismissed
-            discarded = {h: sorted(ids) for h, ids in mesh.discarded.items() if ids}
-            if discarded:
-                doc["discarded"] = discarded
-            if mesh.response_watches:
-                doc["response_watches"] = mesh.response_watches
-            if mesh.receipts:
-                doc["receipts"] = mesh.receipts
-            if mesh.stranded_told:
-                doc["stranded_told"] = mesh.stranded_told
-            path = self._mesh_dir(mesh.name) / "cursors.json"
+            raw = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            log.warning("mesh %r: cannot read cursor journal: %s", mesh.name, exc)
+            return
+        entries = _cursor_journal_entries(raw)
+        for entry in entries:
+            for journal_key, table_entries in entry.items():
+                table = CURSOR_JOURNAL_TABLES.get(journal_key)
+                if table is None or not isinstance(table_entries, dict):
+                    continue
+                target = getattr(mesh, CURSOR_TABLE_ATTRS.get(table, table))
+                for name, value in table_entries.items():
+                    name = str(name)
+                    if value is None:
+                        target.pop(name, None)
+                        continue
+                    try:
+                        target[name] = _cursor_restore(table, value)
+                    except (TypeError, ValueError):
+                        continue
+        mesh._cursor_journal_lines = len(entries)
+        mesh._cursor_journal_bytes = len(raw.encode("utf-8"))
+        self._repair_cursor_journal(mesh, path)
+
+    def _repair_cursor_journal(self, mesh: Mesh, path: Path) -> None:
+        """Rewrite the journal with only the lines that parse as whole objects.
+
+        Called after a replay, and before an append when a write failed
+        partway: either way the file must end on a newline, or the next append
+        joins the torn text and the next reload cannot read anything after it.
+        The caller holds the cursor lock (the load path holds nothing yet).
+        """
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            return
+        entries = _cursor_journal_entries(raw)
+        healthy = "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in entries)
+        if healthy != raw:
             with atomic.scratch(path) as tmp:
-                tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+                tmp.write_text(healthy, encoding="utf-8")
                 atomic.replace(tmp, path)
+            mesh._cursor_journal_bytes = len(healthy.encode("utf-8"))
+            mesh._cursor_journal_lines = len(entries)
+
+    def _persist_cursors(
+        self, mesh: Mesh, changed: Optional[Dict[str, Sequence[str]]] = None
+    ) -> None:
+        """Write down where the mesh stands: the whole snapshot, or one line.
+
+        ``changed`` names the tables a caller touched and the keys inside
+        them -- ``{"members": [handle], "receipts": [key]}`` -- and only
+        those entries are appended to ``cursors.journal.jsonl``. That is what
+        a delivery does: one short line instead of a full rewrite of every
+        cursor, receipt and watch on the mesh (claunch-ddewf.1; the rewrite
+        is what #1837 tried to make cheap by deferring it, and deferring is
+        what broke the reload contract -- this keeps the write synchronous
+        and just makes it small).
+
+        ``changed`` omitted means "write the snapshot": the rare paths (join,
+        dismiss, a config change) still pay one full write, and every
+        :data:`CURSOR_JOURNAL_COMPACT` appends or
+        :data:`CURSOR_JOURNAL_MAX_BYTES` written the journal is folded back
+        into the snapshot and truncated, so a key that a hot path moved
+        without naming it survives at most that many writes.
+
+        Reload reads the snapshot first and then the journal in file order
+        (:meth:`_replay_cursor_journal`). Compaction writes the snapshot
+        before it truncates the journal, and the snapshot is written from
+        memory that already holds every line in the journal, so a reload that
+        lands between the two steps replays old lines onto a newer snapshot:
+        the same values applied twice, never a position moved back. A line a
+        crash cut in half loses only its own position: the replay skips it,
+        keeps the lines after it, and rewrites the journal whole so the next
+        append starts a new line (see :meth:`_replay_cursor_journal`).
+
+        The append is flushed to the OS before returning; a process that
+        dies after it reads the position back on reload. Power loss can still
+        lose a line -- that is the same exposure the atomic snapshot replace
+        has, and not the contract this serves.
+
+        Safe to call from another thread (the lock below), which is what
+        claunch-oopm9 will move the delivery path onto; the caller's own
+        mutation of ``mesh.cursors`` stays the caller's, as before.
+        """
+        try:
+            with self._cursor_lock:
+                if changed is None:
+                    self._write_cursor_snapshot(mesh)
+                    self._reset_cursor_journal(mesh)
+                    return
+                line: Dict[str, Dict[str, Any]] = {}
+                for table, keys in changed.items():
+                    journal_key = CURSOR_JOURNAL_KEYS.get(table)
+                    if journal_key is None:
+                        # A name the journal does not carry is a caller's
+                        # typo, and it would otherwise be a write that never
+                        # happens and never complains.
+                        log.warning(
+                            "mesh %r: ignoring unknown cursor table %r in a "
+                            "journal write", mesh.name, table,
+                        )
+                        continue
+                    if not keys:
+                        continue
+                    source = getattr(mesh, CURSOR_TABLE_ATTRS.get(table, table))
+                    entries: Dict[str, Any] = {}
+                    for key in keys:
+                        name = str(key)
+                        if name in source:
+                            entries[name] = _cursor_jsonable(source[name])
+                        else:
+                            # Absent from memory = removed: the journal's null
+                            # is how a replay learns to drop it too.
+                            entries[name] = None
+                    if entries:
+                        line[journal_key] = entries
+                if not line:
+                    return
+                path = self._mesh_dir(mesh.name) / CURSOR_JOURNAL
+                payload = (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8")
+                with path.open("a+b") as fh:
+                    # The line about to be written must start one. A write a
+                    # crash cut short leaves a tail with no newline, and an
+                    # append straight onto it would join the two into one
+                    # unreadable line -- the position this write carries would
+                    # then be invisible to the next reload until compaction
+                    # happened to rewrite the snapshot (claunch-ddewf.1
+                    # CHANGES REQUESTED). One seek and one byte say whether it
+                    # does.
+                    fh.seek(0, 2)
+                    if fh.tell():
+                        fh.seek(-1, 2)
+                        if fh.read(1) != b"\n":
+                            payload = b"\n" + payload
+                    fh.write(payload)
+                    fh.flush()
+                mesh._cursor_journal_lines += 1
+                mesh._cursor_journal_bytes += len(payload)
+                if (
+                    mesh._cursor_journal_lines >= CURSOR_JOURNAL_COMPACT
+                    or mesh._cursor_journal_bytes >= CURSOR_JOURNAL_MAX_BYTES
+                ):
+                    self._write_cursor_snapshot(mesh)
+                    self._reset_cursor_journal(mesh)
         except OSError as exc:
             log.warning("mesh %r: cannot persist cursors: %s", mesh.name, exc)
+
+    def _write_cursor_snapshot(self, mesh: Mesh) -> None:
+        """Rewrite ``cursors.json`` from memory (the caller holds the lock)."""
+        doc = {"members": mesh.cursors, "links": mesh.link_cursors}
+        # Absent until a peer's backlog is first written off, like the
+        # keys below: an older daemon reading the file sees no new key.
+        skips = {m: v for m, v in mesh.link_skips.items() if v}
+        if skips:
+            doc["link_skips"] = skips
+        if mesh.peer_failed:
+            doc["peer_failed"] = mesh.peer_failed
+        # Absent while nothing has been written off, so a mesh whose
+        # operator never touches 'dismiss' writes exactly the file it
+        # always did — and an older daemon reading it sees no new key.
+        dismissed = {h: sorted(ids) for h, ids in mesh.dismissed.items() if ids}
+        if dismissed:
+            doc["dismissed"] = dismissed
+        discarded = {h: sorted(ids) for h, ids in mesh.discarded.items() if ids}
+        if discarded:
+            doc["discarded"] = discarded
+        if mesh.response_watches:
+            doc["response_watches"] = mesh.response_watches
+        if mesh.receipts:
+            doc["receipts"] = mesh.receipts
+        if mesh.stranded_told:
+            doc["stranded_told"] = mesh.stranded_told
+        path = self._mesh_dir(mesh.name) / "cursors.json"
+        with atomic.scratch(path) as tmp:
+            tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+            atomic.replace(tmp, path)
+
+    def _reset_cursor_journal(self, mesh: Mesh) -> None:
+        """Empty the journal after the snapshot has taken everything in it.
+
+        The snapshot is written first and it already carries every value the
+        journal held, so a crash between the two leaves a journal that replays
+        onto the newer snapshot -- the same values, applied twice. A crash
+        after this leaves a snapshot that needs no journal at all.
+        """
+        path = self._mesh_dir(mesh.name) / CURSOR_JOURNAL
+        with atomic.scratch(path) as tmp:
+            tmp.write_text("", encoding="utf-8")
+            atomic.replace(tmp, path)
+        mesh._cursor_journal_lines = 0
+        mesh._cursor_journal_bytes = 0
 
     def _persist_leases(self, mesh: Mesh) -> None:
         d = self._mesh_dir(mesh.name)
@@ -12869,12 +13169,16 @@ class MeshManager:
 
     def _watch_delivered_responses(
         self, mesh: Mesh, recipient: str, messages: List[dict]
-    ) -> None:
+    ) -> List[str]:
         """Persist one response watch per delivered reply-expecting message.
 
         A receipt watch on the same message (:meth:`_watch_receipts`) ends
-        here whatever the message's type: it waited for exactly this."""
-        changed = False
+        here whatever the message's type: it waited for exactly this.
+
+        Returns the watch keys this delivery touched (set or removed); the
+        caller writes them, so a delivery is one journal line rather than one
+        full snapshot per table it happened to move (claunch-ddewf.1)."""
+        touched: List[str] = []
         delivered_at = utcnow()
         for msg in messages:
             msg_id = str(msg.get("id") or "")
@@ -12882,7 +13186,7 @@ class MeshManager:
             key = self._response_watch_key(msg_id, recipient)
             if (mesh.response_watches.get(key) or {}).get("kind") == RECEIPT_WATCH:
                 del mesh.response_watches[key]
-                changed = True
+                touched.append(key)
             if (
                 not msg_id or sender not in mesh.members or sender == recipient
                 or not expects_reply(msg_type_for(msg, recipient), mesh.policy)
@@ -12893,9 +13197,8 @@ class MeshManager:
                     "id": msg_id, "from": sender, "to": recipient,
                     "delivered_at": delivered_at, "notices": 0,
                 }
-                changed = True
-        if changed:
-            self._persist_cursors(mesh)
+                touched.append(key)
+        return touched
 
     def _watch_receipts(self, mesh: Mesh, msg: dict, recipients: List[str]) -> None:
         """On a mesh that keeps receipts instead of acks, watch each plain
@@ -12920,7 +13223,7 @@ class MeshManager:
         ):
             return
         sent_at = utcnow()
-        changed = False
+        touched: List[str] = []
         for handle in recipients:
             rcpt = mesh.members.get(handle)
             if rcpt is None or handle == sender or not self._is_local(mesh, rcpt):
@@ -12934,24 +13237,35 @@ class MeshManager:
                     "id": msg_id, "from": sender, "to": handle,
                     "kind": RECEIPT_WATCH, "sent_at": sent_at, "notices": 0,
                 }
-                changed = True
-        if changed:
-            self._persist_cursors(mesh)
+                touched.append(key)
+        if touched:
+            self._persist_cursors(mesh, changed={"response_watches": touched})
 
-    def _record_receipts(self, mesh: Mesh, recipient: str, messages: List[dict]) -> None:
+    def _record_receipts(
+        self, mesh: Mesh, recipient: str, messages: List[dict]
+    ) -> List[str]:
         """Note that ``messages`` were typed into ``recipient``'s terminal,
-        on a mesh that keeps receipts. The caller persists."""
+        on a mesh that keeps receipts. The caller persists.
+
+        Returns every ``receipts`` key this touched -- the ones it wrote and,
+        past :data:`RECEIPTS_MAX`, the oldest ones it dropped -- so the caller
+        writes one journal line instead of a whole snapshot."""
         if not delivery_strategy.receipt_on(mesh.policy):
-            return
+            return []
         at = utcnow()
+        touched: List[str] = []
         for msg in messages:
             msg_id = str(msg.get("id") or "")
             if msg_id and str(msg.get("from") or "") in mesh.members:
-                mesh.receipts[self._response_watch_key(msg_id, recipient)] = at
+                key = self._response_watch_key(msg_id, recipient)
+                mesh.receipts[key] = at
+                touched.append(key)
         extra = len(mesh.receipts) - RECEIPTS_MAX
         if extra > 0:
             for key in list(mesh.receipts)[:extra]:
                 del mesh.receipts[key]
+                touched.append(key)
+        return touched
 
     def receipts(
         self, name: str, *, message_id: str = "", sender: str = "", limit: int = 20
@@ -13038,7 +13352,7 @@ class MeshManager:
         if settled:
             for key in settled:
                 del mesh.response_watches[key]
-            self._persist_cursors(mesh)
+            self._persist_cursors(mesh, changed={"response_watches": settled})
 
     def settle_response_watch_for(
         self, session: str, message_id: str
@@ -13073,6 +13387,7 @@ class MeshManager:
             if member is None:
                 continue
             settled: Optional[dict] = None
+            removed: List[str] = []
             for key, watch in list(mesh.response_watches.items()):
                 if (
                     str(watch.get("id") or "") != message_id
@@ -13082,10 +13397,11 @@ class MeshManager:
                 if settled is None:
                     settled = dict(watch)
                 del mesh.response_watches[key]
+                removed.append(key)
             if settled is None:
                 continue
             settled["mesh"] = mesh.name
-            self._persist_cursors(mesh)
+            self._persist_cursors(mesh, changed={"response_watches": removed})
             return settled
         return None
 
