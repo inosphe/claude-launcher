@@ -7373,12 +7373,22 @@ async function refreshSessions(options) {
     // while the poll runs on "current"), while replacing the categories this
     // read owns -- the live rows and the ended page -- and any record that has
     // just returned inside them.
-    sessionsCache = [
+    //
+    // The cache is written in the rail's order, not in the order the answers
+    // arrived (claunch-ngj1f): two answers chained plus a tail of stale rows
+    // is three orders, and every consumer that reads the cache without going
+    // through `railSessions` -- the grid, the workspace rule form, a reduced
+    // harness -- drew whichever of them the insertion happened to leave. One
+    // sort here is one order everywhere. Guarded: a reduced harness may slice
+    // this poll without the rail helpers.
+    const cacheRows = [
       ...incoming,
       ...ended,
       ...sessionsCache.filter((s) =>
         !incomingNames.has(s.name) && !endedNames.has(s.name) && !matchesPollState(s)),
     ];
+    sessionsCache = typeof railSortByOrder === "function"
+      ? railSortByOrder(cacheRows) : cacheRows;
     // The poll is where a session's state arrives — a hold, a pause, a wake.
     // The budget is re-read here too, because the poll is the only caller that
     // fires on its own: every other caller of syncRenderBudget is a window or
@@ -16736,18 +16746,25 @@ function lineageAncestors(base, list) {
   return out;
 }
 
-/* The one order the rail draws in (claunch-cnml9): live rows above ended
-   rows, then each by its newest output, then by name. The poll builds the
-   cache by concatenating the live answer and the ended page and appending
-   the stale rows neither answered; that insertion order is not a sort key,
-   and chaining the two answers' orders is what read as "sorting broke". A
-   row that never produced output (`last_output_at` absent) ranks after the
-   rows that did, inside its own half. */
+/* The one order the rail draws in (claunch-ngj1f): the order the sessions
+   were created, oldest first, and the name when two were born in the same
+   instant. Ended rows take their place under that same key -- a session that
+   has exited is not moved below the ones that have not, which is how the
+   rail drew before claunch-cnml9 gave the exit state an axis of its own.
+
+   The poll builds the cache by concatenating the live answer and the ended
+   page and appending the stale rows neither answered; that insertion order
+   is not a sort key, and chaining the two answers' orders is what read as
+   "sorting broke". The cache is written in this order at the poll itself
+   (`refreshSessions`), so every consumer that reads `sessionsCache` reads
+   the same order; the rail's own sort repeats it, which is harmless.
+
+   A row with no readable `created_at` ranks after the rows that have one --
+   its birth is unknown, and a made-up place would put it ahead of a known
+   one. */
 function railOrderKey(s) {
-  const exited = s.status === "exited" || s.exited === true;
-  const when = Date.parse(s.last_output_at || "");
-  return [exited ? 1 : 0, Number.isFinite(when) ? -when : Infinity,
-          String(s.name || "")];
+  const born = Date.parse(s.created_at || "");
+  return [Number.isFinite(born) ? born : Infinity, String(s.name || "")];
 }
 
 function railSortByOrder(list) {
@@ -16756,9 +16773,8 @@ function railSortByOrder(list) {
     .map((s) => [s, railOrderKey(s)])
     .sort((a, b) => {
       const ka = a[1], kb = b[1];
-      if (ka[0] !== kb[0]) return ka[0] - kb[0];
-      if (ka[1] !== kb[1]) return ka[1] < kb[1] ? -1 : 1;
-      return ka[2] < kb[2] ? -1 : ka[2] > kb[2] ? 1 : 0;
+      if (ka[0] !== kb[0]) return ka[0] < kb[0] ? -1 : 1;
+      return ka[1] < kb[1] ? -1 : ka[1] > kb[1] ? 1 : 0;
     })
     .map(([s]) => s);
 }

@@ -12,10 +12,10 @@
    upward is kept the same way: the project pick and a mesh tab add the
    direct ancestors of their rows (not the ancestors' other children), and
    the search keeps the descendants and ancestors of what it matches. Every
-   row is ordered by railOrderKey (ended last, then newest output, then
-   name); a family added by the pick stands where its best-ranked member
-   stands, so a live child is not dragged down to an ended ancestor's place
-   (claunch-cnml9), and byLineage still draws the parent above its child. */
+   row is ordered by railOrderKey (creation order, then name, claunch-ngj1f);
+   a family added by the pick stands where its best-ranked member stands, so
+   it is not torn apart, and byLineage still draws the parent above its
+   child. */
 const fs = require("fs");
 const path = require("path");
 const src = fs.readFileSync(
@@ -100,9 +100,9 @@ check("descendants of the base, at every depth, parent first",
 check("a base with no children adds nothing",
   names(lineageDescendants([FLEET[3]], FLEET)), []);
 
-/* No row in these fixtures carries `last_output_at`, so the key ties on
-   output and falls back to the name; the point here is which rows appear,
-   not what orders them (railsort_check.js measures the key). */
+/* No row in these fixtures carries `created_at`, so the key ties and falls
+   back to the name; the point here is which rows appear, not what orders
+   them (railsort_check.js measures the key). */
 ctx.pick("main");
 check("the picked project keeps its rows and gains their descendants only",
   names(railSessions(FLEET)), ["grandkid", "kid", "lead", "solo"]);
@@ -136,27 +136,27 @@ check("an ungrouped rail adds nothing and marks nothing",
   ["lead", "  kid", "    grandkid", "solo", "stranger"]);
 
 /* ---- the family's place ------------------------------------------------ */
-/* The reported case (claunch-20j1s.1, reworked by claunch-cnml9): two
-   picked-project rows sit under parents filed in the default project, so both
-   parents are pulled in. The parents are long ended; the children are live
-   and recent. If the family were placed by its root, both families would fall
-   to the bottom of the rail behind the ended s6345 — the live child must
-   place its own family, and byLineage still draws the parent first. */
+/* The reported case (claunch-20j1s.1, reworked by claunch-cnml9 and again by
+   claunch-ngj1f): two picked-project rows sit under parents filed in the
+   default project, so both parents are pulled in. The parents are long ended;
+   the children were born after them. Under the creation-order key the
+   ancestor is the family's first-ranked row, so the family stands at the
+   ancestor and the byLineage tick still draws each child under its parent. */
 const FIVE = [
   { name: "s430", project: "default", status: "exited",
-    last_output_at: "2026-11-19T17:00:00Z" },
+    created_at: "2026-11-19T17:00:00Z" },
   { name: "s533", parent: "s430", project: "claunch", status: "running",
-    last_output_at: "2026-12-01T06:30:00Z" },
+    created_at: "2026-11-21T06:30:00Z" },
   { name: "s1524", project: "default", status: "exited",
-    last_output_at: "2026-11-20T09:00:00Z" },
+    created_at: "2026-11-20T09:00:00Z" },
   { name: "s5837", parent: "s1524", project: "claunch", status: "running",
-    last_output_at: "2026-12-01T06:00:00Z" },
+    created_at: "2026-11-25T06:00:00Z" },
   { name: "s6345", project: "claunch", status: "exited",
-    last_output_at: "2026-11-28T10:00:00Z" },
+    created_at: "2026-11-28T10:00:00Z" },
 ];
 ctx.pick("claunch");
-check("the live child places the family, not the ended ancestor",
-  names(railSessions(FIVE)), ["s533", "s430", "s5837", "s1524", "s6345"]);
+check("each family stands at its ancestor's creation place, child behind it",
+  names(railSessions(FIVE)), ["s430", "s533", "s1524", "s5837", "s6345"]);
 check("...and the rail still draws each child under its parent",
   shape(sessionGroupRows(byLineage(railSessions(FIVE)), [])),
   ["s430", "  s533", "s1524", "  s5837", "s6345"]);

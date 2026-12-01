@@ -54,18 +54,19 @@ function decl(pattern) {
   return m[0] + "\n";
 }
 
-/* The cache merge, sliced out of refreshSessions: three lines whose whole
-   subject is which cached records survive a poll. */
+/* The cache merge, sliced out of refreshSessions: the rows a poll writes,
+   whose whole subject is which cached records survive it. Since
+   claunch-ngj1f the rows are built into `cacheRows` and then handed to
+   railSortByOrder; the ordering is railsort_check.js's subject, so this
+   harness runs the block with the identity sort and reads membership. */
 function mergeBlock() {
-  // The poll's own merge, found by its guard: `let sessionsCache = []` is a
-  // different line with the same prefix.
   const anchor = src.indexOf("!incomingNames.has(s.name)");
   if (anchor < 0) throw new Error("cannot locate the sessionsCache merge");
-  const a = src.lastIndexOf("sessionsCache = [", anchor);
+  const a = src.lastIndexOf("const cacheRows = [", anchor);
   if (a < 0) throw new Error("cannot locate the sessionsCache merge");
-  const b = src.indexOf("];", a);
+  const b = src.indexOf("cacheRows;", anchor);
   if (b < 0) throw new Error("unbalanced sessionsCache merge");
-  return src.slice(a, b + 2);
+  return src.slice(a, b + "cacheRows;".length);
 }
 
 let failures = 0;
@@ -150,7 +151,7 @@ async function main() {
     !s.archived_at && s.status !== "exited";
   const merge = new Function(
     "incoming", "ended", "sessionsCache", "matchesPollState",
-    "incomingNames", "endedNames",
+    "incomingNames", "endedNames", "railSortByOrder",
     mergeBlock() + "\nreturn sessionsCache;"
   );
   const cached = [
@@ -165,12 +166,13 @@ async function main() {
                  { name: "e2", status: "exited" }];
   const names = (rows) => rows.map((r) => r.name);
   const merged = merge(incoming, ended, cached, matchesPollState,
-                       new Set(names(incoming)), new Set(names(ended)));
-  check("live rows, then the page, then what off-page cache keeps",
-        names(merged),
-        ["live-old", "live-new", "e1-old", "e2", "gone", "arch"]);
+                       new Set(names(incoming)), new Set(names(ended)),
+                       (rows) => rows);
+  check("every answered row and the off-page survivors share one cache",
+        [...names(merged)].sort(),
+        ["arch", "e1-old", "e2", "gone", "live-new", "live-old"]);
   check("the page's copy of a row replaces the cached one",
-        merged[2].note, "fresh");
+        merged.find((r) => r.name === "e1-old").note, "fresh");
   check("cached ended rows off this page survive",
         names(merged).includes("gone"), true);
   check("an archived record opened in a tab survives",
