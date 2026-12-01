@@ -745,30 +745,66 @@ def test_a_render_error_costs_one_slice_not_the_pump():
 
 def test_background_feeders_share_one_render_budget():
     """Thirty unattended sessions each paced to 80 KiB/s still add up to more
-    than pyte can do. The budget is the daemon-wide ceiling: with it at
-    20 KiB/s, four background feeders fed 40 KiB each take ~8 s together,
-    where per-session pacing alone would have let them finish in one."""
-    from claude_launcher.daemon.screen import RenderBudget
-    import time as _t
+    than pyte can do. The budget is the daemon-wide ceiling: the four
+    background feeders below put every slice they render through one shared
+    bucket, where per-session pacing alone would have let each render on its
+    own pace.
+
+    Judged by what the feeders asked of the bucket -- all 160 KiB, in slices
+    no bigger than SLICE, from four different feeder tasks -- and not by a
+    wall-clock band (claunch-yujc2). The old form ran the real
+    ``RenderBudget(20 * 1024)`` and asserted ``4.0 < elapsed < 12.0``: that
+    band measured the machine's load, the same defect claunch-gq5nk fixed in
+    the sibling test. The recorder below stands in for the bucket, so the
+    pump's pacing wait (``asyncio.wait_for``, skipped here because
+    ``background_delay`` is 0.0 anyway) never runs: what this test pins is
+    the budget request, and ``_paced_drain``'s tests pin the pacing wait. If
+    the pacing path changes, that sibling pair is what has to be revisited.
+    """
+    from claude_launcher.daemon.screen import SLICE
+
+    class RecordingBudget:
+        """The daemon-wide bucket, recording each request and its asker."""
+
+        enabled = True
+
+        def __init__(self):
+            self.takes = []                    # (pump task that asked, bytes)
+
+        async def take(self, n):
+            self.takes.append((asyncio.current_task(), n))
+
+    renders = []
+
+    class Counting(ScreenState):
+        def feed_render(self, data):
+            renders.append(len(data))
+            super().feed_render(data)
+
+    budget = RecordingBudget()
+    feeders = [
+        ScreenFeeder(Counting(120, 30), foreground=lambda: False,
+                     background_delay=0.0, budget=budget)
+        for _ in range(4)
+    ]
 
     async def run():
-        budget = RenderBudget(20 * 1024)
-        feeders = [
-            ScreenFeeder(ScreenState(120, 30), foreground=lambda: False,
-                         background_delay=0.0, budget=budget)
-            for _ in range(4)
-        ]
-        t0 = _t.monotonic()
         for f in feeders:
             f.submit(b"x" * (40 * 1024))
         await asyncio.gather(*(f.drained() for f in feeders))
         for f in feeders:
             f.close()
-        return _t.monotonic() - t0
 
-    elapsed = asyncio.run(run())
-    # 160 KiB at 20 KiB/s, minus the 20 KiB burst: about 7 s. Generous bounds.
-    assert 4.0 < elapsed < 12.0
+    asyncio.run(run())
+    fed = 4 * (40 * 1024)
+    # One bucket saw every slice of every feeder. Four private budgets (or a
+    # feeder that renders without asking) leave this recorder short.
+    assert sum(n for _, n in budget.takes) == fed == sum(renders)
+    # Every pyte render was paid for at the bucket, one request per slice.
+    assert len(budget.takes) == len(renders) == 4 * (40 * 1024 // SLICE)
+    assert all(0 < n <= SLICE for _, n in budget.takes)
+    # ...and all four pumps asked it, not one feeder standing in for four.
+    assert len({task for task, _ in budget.takes}) == 4
 
 
 def test_a_foreground_feeder_ignores_the_budget():
