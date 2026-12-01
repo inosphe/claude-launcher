@@ -283,8 +283,10 @@ def test_a_bypass_is_corrected_when_the_record_left_the_partition_being_read(hom
     under the state being read, so the row is in the pool, the disagreement
     is seen, and one rebuild answers correctly (the row is simply gone from
     that page). One rebuild at the anomaly, never a check per request; a
-    rebuild that still disagrees is refused rather than served (the next
-    test). The other direction is the test after that."""
+    rebuild that still disagrees is refused rather than served
+    (``test_the_route_refuses_when_the_rebuilt_lists_still_disagree``). The
+    other direction is
+    ``test_a_bypass_leaves_the_record_out_when_it_entered_the_partition_being_read``."""
 
     async def run():
         mgr = _manager()
@@ -309,8 +311,10 @@ def test_a_bypass_leaves_the_record_out_when_it_entered_the_partition_being_read
     record under the state it moved into, so the row never enters the pool,
     nothing judges it, and this page and its ``counts`` leave it out -- the
     stale filing still counts it under the state it left. A rebuild brings it
-    in; a membership change is one trigger (a read of the partition the name
-    is still filed under is the other, and that is the test above)."""
+    in; here a membership change is the trigger. A read of the partition the
+    name is still filed under is the other trigger -- that is the mechanism
+    the test above shows -- and it works only while that read's pool is within
+    ``_STATE_CHECK_MAX``."""
 
     async def run():
         mgr = _manager()

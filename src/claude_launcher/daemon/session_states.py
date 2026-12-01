@@ -41,9 +41,12 @@ and the page check covers the two directions unequally:
   served (a mismatch the rebuild cannot explain is raised, not answered);
 * **into** the partition being read -- this cache does not file the name
   there, so the read never asks for the record and has nothing to judge:
-  that page and its ``counts`` leave the row out until the next rebuild, which
-  a membership change (create, drop, restore, respawn) or a read of the
-  partition the name is still filed under triggers.
+  that page and its ``counts`` leave the row out until the next rebuild. A
+  membership change (create, drop, restore, respawn) rebuilds; so does a read
+  of the partition the name is still filed under, but only while that read's
+  pool is within ``daemon/api.py``'s ``_STATE_CHECK_MAX`` -- a read over the
+  cap skips the check, so a large partition gone stale waits for the next
+  membership change.
 
 So ``object.__setattr__`` on a state field, which skips
 ``session._StateNotified.__setattr__`` and the manager's named notes, leaves

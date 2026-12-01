@@ -15375,10 +15375,15 @@ _STATE_WORDS = {
 #: Names per read up to which the anomaly check rides the answer
 #: (claunch-tyuio). Above it the read is the walk itself -- a broad
 #: `state=ended`/`all` page -- and re-judging every row would put back the
-#: cost the lists exist to remove. Those reads are corrected by the next
-#: rebuild of the lists, which a membership change (create, drop, restore,
-#: respawn) or a read of the partition a missed name is still filed under
-#: triggers.
+#: cost the lists exist to remove.
+#:
+#: Such a read is not corrected by itself. Two things rebuild the lists: a
+#: membership change (create, drop, restore, respawn), and a read of the
+#: partition a missed name is still filed under -- the second only while that
+#: read's pool is within this cap, because a read over the cap skips the check
+#: too. A large partition gone stale (``killed`` held 7,976 records when this
+#: was written) therefore waits for the next membership change; reading it
+#: re-judges nothing.
 #:
 #: The check compares the rows the index returned and nothing else
 #: (:func:`_stale_state_names` is given that pool), so a transition the
@@ -15389,8 +15394,9 @@ _STATE_WORDS = {
 #:   rebuild answers correctly before the page is served;
 #: * **into** the partition being read -- the index does not file the name
 #:   there, so the row never enters the pool and nothing judges it: this
-#:   page, and its ``counts``, leave it out until a rebuild (above) happens.
-#:   No part of this request can notice.
+#:   page, and its ``counts``, leave it out until a rebuild happens (by either
+#:   way above, with the same cap exception). No part of this request can
+#:   notice.
 #:
 #: So a write that flips a state field has to keep going through
 #: ``session._StateNotified.__setattr__`` (or ``SessionManager.note_state``):
