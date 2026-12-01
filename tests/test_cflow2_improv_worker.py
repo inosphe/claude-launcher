@@ -837,9 +837,11 @@ def test_merge_approval_gate_stands_between_peer_review_and_publish():
 # -- session routing (claunch-yl0to) ----------------------------------------
 
 
-def _routing_item(tmp_path, monkeypatch, values, data=None, items=1):
+def _routing_item(tmp_path, monkeypatch, values, data=None, items=1, stub_targeted=True):
     """The real item route with the implementation tasks stubbed, as above,
-    plus delegate-work: the routing decisions are what is under test."""
+    plus delegate-work: the routing decisions are what is under test.
+    ``stub_targeted=False`` keeps targeted-test's real returns -- a test that
+    reports the fields (``skipped`` and the blank numbers) needs that schema."""
     import json
 
     from claude_launcher.cflow2 import frontend, inputs, runtime
@@ -850,8 +852,9 @@ def _routing_item(tmp_path, monkeypatch, values, data=None, items=1):
     doc.pop("spec", None)
     for name in ("work", "test-skipped", "commit", "review"):
         doc["nodes"][name] = {"prompt": name}
-    doc["nodes"]["targeted-test"] = {"prompt": "measure",
-                                     "returns": {"ok": {"failed": "int"}}}
+    if stub_targeted:
+        doc["nodes"]["targeted-test"] = {"prompt": "measure",
+                                         "returns": {"ok": {"failed": "int"}}}
     doc["data"].update(data or {})
     chart = frontend.compile_text(json.dumps(doc, ensure_ascii=False),
                                   resolve_include=layers.resolver())
@@ -5221,22 +5224,184 @@ def test_the_launch_owner_is_named_in_one_place():
     assert set(join.get("branches")) == {"tests-wait", "review"}
 
 
-def test_a_header_bar_skip_goes_on_to_commit(tmp_path, monkeypatch):
-    """The path a person's skip takes now: the run exits 0 with
-    ``human_verdict`` in its receipt, targeted-test reports it with the
-    failures zeroed (as its prompt says), and the loop ends on commit -- no
-    review retry of the run the person ended."""
+def test_a_header_bar_skip_goes_to_the_pending_queue_as_skipped(tmp_path, monkeypatch):
+    """The path a person's skip takes (claunch-fnu6g.9): the run exits 0 with
+    ``human_verdict`` in its receipt, targeted-test reports ``skipped`` with no
+    numbers (not zeroed), the loop ends there -- no re-measure -- and the race's
+    branch sends the item to test-continued, which puts it on pending_tests."""
     from claude_launcher.cflow2 import runtime
 
     st, kw = _to_review(tmp_path, monkeypatch)
     st = runtime.report(_one(st, "review"), "ok", _REVIEWED, **kw)
     st = _tests_wait_over(st, kw)
     verdict = {"verdict": "skip", "by": "user (web)", "reason": "slow"}
+    done = "/s/targeted-launch.exit"
     st = runtime.report(_one(st, "targeted-test"), "ok",
-                        {**_MEASURED, "failed": 0, "new_failed": 0,
-                         "human_verdict": verdict}, **kw)
+                        {"modules": _MEASURED["modules"], "receipt": _MEASURED["receipt"],
+                         "tried": _MEASURED["tried"], "human_verdict": verdict,
+                         "skipped": True, "skip_reason": "slow",
+                         "skipped_by": "user (web)", "done": done, "pid": 4242}, **kw)
+    # the loop ended on the skip report itself: no second launch, no review
+    assert [t["label"] for t in st["tasks"]] == ["test-continued"]
+    assert _continue_gates(st) == []
+    value = st["result"]["targeted-test"]["value"]
+    assert value["skipped"] is True
+    # no numbers at all -- null, never zero (0 would read as a green run)
+    assert value.get("failed") is None and value.get("new_failed") is None, value
+    assert value.get("passed") is None, value
+    st = runtime.report(_one(st, "test-continued"), "ok",
+                        {"branch": "s1-x", "base": "master", "done": done, "pid": 4242,
+                         "reason": "slow", "issue": "claunch-x", "open": True}, **kw)
     assert [t["label"] for t in st["tasks"]] == ["commit"]
-    assert st["result"]["targeted-test"]["value"]["human_verdict"] == verdict
+    view = runtime.collection_view(cwd=kw["cwd"], scope=kw["scope"])
+    [rec] = view["collections"]["pending_tests"]["items"]
+    assert (rec["branch"], rec["status"], rec["done"], rec["reason"]) == \
+        ("s1-x", "running", done, "slow")
+
+
+def test_the_skip_report_ends_the_loop_and_names_the_pending_route():
+    """Static shape (claunch-fnu6g.9): the loop's until ends on ``skipped``
+    before the failure counts, targeted-test declares the skip fields (with the
+    numbers optional -- a skip measured nothing), and the try's branch after
+    the race sends it to test-continued rather than to commit."""
+    from claude_launcher.cflow2 import runtime  # noqa: F401 - the chart compiles
+
+    doc = _tracked_yaml(V2)
+    returns = doc["nodes"]["targeted-test"]["returns"]["ok"]
+    for field in ("skipped", "skip_reason", "skipped_by", "done", "pid"):
+        assert field in returns, field
+    for field in ("passed", "failed"):
+        assert returns[field].endswith("?"), (field, returns[field])
+
+    chart = _chart()
+    [race] = [n for n in chart.nodes.values()
+              if n.type == "par" and set(n.get("branches") or {}) == {"tests", "continue-gate"}]
+    loop = chart.node(race.get("branches")["tests"])
+    # a loop's ``until`` is compiled into props["guard"] with mode "until"
+    assert loop.get("mode") == "until", loop.props
+    until = (loop.get("guard") or "").replace(" ", "")
+    assert until.startswith("$result['targeted-test'].value.skipped==trueor"), until
+    # the branch that runs after the race inside the same try: a skip goes to
+    # test-continued (the pending queue), never straight to commit
+    [after] = [n for n in chart.nodes.values()
+               if n.parent == race.parent and n.type == "cond"]
+    [taken] = [b for b in after.props["branches"] if b.get("guard")]
+    assert "skipped" in taken["guard"], taken["guard"]
+    seq = chart.node(taken["child"])
+    assert [c for c in (seq.props.get("children") or [])
+            if c.endswith("test-continued")], seq.props.get("children")
+
+
+def test_a_skipped_pending_item_is_settled_and_the_watch_leaves_it_alone():
+    """The vocabulary decision (claunch-fnu6g.9, parent condition 1): skipped
+    is a real status and settled, so (a) the 60 s watch does not probe it and
+    cannot turn it back into finished, and (b) it blocks neither ``done`` nor
+    ``pending-wait`` -- those count running/lost/finished/green only."""
+    from claude_launcher.cflow2 import collections
+
+    doc = _tracked_yaml(V2)
+    decl = doc["collections"]["pending_tests"]
+    values = decl["status"]["values"]
+    assert "skipped" in values and "finished" in values
+    assert "skipped" in decl["status"]["settled"]
+
+    spec = collections.normalize("pending_tests", decl)
+    state = {"items": [{"branch": "s1-x", "status": "skipped",
+                        "base": "master", "done": "/s/x.exit"}],
+             "seq": 1}
+    assert collections.unsettled(state, spec) == []
+
+    # the round-end counts are untouched: a skipped item is in none of them
+    doc_text = V2.read_text(encoding="utf-8")
+    for expr in ("count('pending_tests', 'running') == 0",
+                 "count('pending_tests', 'lost') == 0",
+                 "count('pending_tests', 'finished') == 0",
+                 "count('pending_tests', 'green') == 0"):
+        assert expr in doc_text, expr
+    assert "count('pending_tests', 'skipped')" not in doc_text
+
+
+def test_pending_collect_judges_a_skip_receipt_as_skipped_not_green():
+    """claunch-fnu6g.9 completion criterion 3: the collector reads the receipt
+    (ran false, human_verdict skip) and moves the item to skipped -- not green,
+    not red, no fix issue -- and its return carries the evidence a person needs
+    (branch, tip, receipt), because settled rows leave the brief list."""
+    doc = _tracked_yaml(V2)
+    prompt = doc["nodes"]["pending-collect"]["prompt"]
+    flat = " ".join(prompt.split())
+    assert "ran" in flat and "human_verdict" in flat and "skip" in flat
+    assert "status skipped" in flat
+    assert "수정 이슈를 만들지 않는다" in flat
+    assert "TESTS SKIPPED @ <tip>" in flat
+    assert "전체를 읽는다" in flat  # settled rows are not in the brief view
+    assert "skipped" in doc["nodes"]["pending-collect"]["returns"]["ok"]
+    assert "skipped" in " ".join(doc["nodes"]["pending-collect"]["done_when"].split())
+
+    # the round's own land leaves the skip fact on the board beside TESTS PENDING
+    mark = " ".join(doc["nodes"]["tests-pending-mark"]["prompt"].split())
+    assert "skip — " in mark and "TESTS SKIPPED @ <tip>" in mark
+    assert "skip — " in " ".join(doc["nodes"]["test-continued"]["prompt"].split())
+
+    # the reset_at warning sits beside the declaration (parent condition 1)
+    head = V2.read_text(encoding="utf-8").split("  pending_tests:", 1)[0][-3000:]
+    assert "reset_at" in head
+
+
+def test_a_skip_report_does_not_break_the_delegate_rework_guard():
+    """s29-od's blocking finding (claunch-fnu6g.9): a skipped report carries no
+    numbers, and the delegate rework branch compares `failed > 0`. The shipped
+    guard has to be null-safe -- `null > 0` is an expression ERROR, not false,
+    so before the fix a delegate round whose person skipped the targeted run
+    failed at that step instead of reaching the pending route."""
+    from claude_launcher.cflow2 import expr
+
+    chart = _chart()
+    [node] = [n for n in chart.nodes.values()
+              if n.type == "cond"
+              and any("value.failed > 0" in str(b.get("guard") or "")
+                      for b in (n.get("branches") or []))]
+    [guard] = [b["guard"] for b in node.get("branches") or []
+               if "value.failed > 0" in str(b.get("guard") or "")]
+
+    def env(**value):
+        return {"data": {"inputs": {"session_routing": True},
+                         "route": {"mode": "delegate"}},
+                "result": {"targeted-test": {"value": value}}}
+
+    # the skip report: blank numbers, never zero -- this raised ExprError
+    assert expr.evaluate(guard, env(skipped=True, failed=None, new_failed=None)) is False
+    assert expr.evaluate(guard, env(failed=0, new_failed=0)) is False
+    assert expr.evaluate(guard, env(failed=3, new_failed=3)) is True
+
+
+def test_a_skip_on_delegated_work_still_reaches_the_pending_route(tmp_path, monkeypatch):
+    """The same finding driven through the real chart: a delegate round
+    (session_routing on, route.mode delegate) whose targeted run the person
+    skipped ends the loop and hands the item to test-continued instead of
+    failing at the rework guard (claunch-fnu6g.9)."""
+    from claude_launcher.cflow2 import runtime
+
+    st, kw = _routing_item(tmp_path, monkeypatch, {"session_routing": True},
+                           stub_targeted=False)
+    st = _plan_clear(runtime.report(_one(st, "coding-plan"), "ok",
+                    {"brief": "b", "difficulty": "easy", "recommend": "delegate"}, **kw), kw)
+    st = runtime.report(_one(st, "route-planned"), "ok", DELEGATE, **kw)
+    st = runtime.report(_one(st, "delegate-work"), "ok", DONE, **kw)
+    st = runtime.select(st["choices"][0]["instance"], "run", reason="fixture", **kw)
+    st = _launch(st, kw)
+    st = runtime.report(_one(st, "review"), "ok", {}, **kw)
+    st = _tests_wait_over(st, kw)
+    verdict = {"verdict": "skip", "by": "user (web)", "reason": "slow"}
+    st = runtime.report(_one(st, "targeted-test"), "ok",
+                        {"modules": _MEASURED["modules"], "receipt": _MEASURED["receipt"],
+                         "tried": _MEASURED["tried"], "human_verdict": verdict,
+                         "skipped": True, "skip_reason": "slow",
+                         "skipped_by": "user (web)",
+                         "done": "/s/targeted-launch.exit", "pid": 4242}, **kw)
+    assert [t["label"] for t in st["tasks"]] == ["test-continued"], st["tasks"]
+    assert _continue_gates(st) == []
+    value = st["result"]["targeted-test"]["value"]
+    assert value["skipped"] is True and value.get("failed") is None
 
 
 def test_targeted_test_says_how_a_header_bar_verdict_is_read():
@@ -5520,8 +5685,10 @@ def test_a_lost_run_is_marked_by_the_watch():
     assert col["watch"]["on"] == {0: {"set": {"status": "finished"}},
                                   3: {"set": {"status": "lost"}}}
     assert col["watch"]["probe"][:3] == ["claunch", "gate", "targeted-done"]
-    assert col["status"]["settled"] == ["landed", "dropped"]
+    assert col["status"]["settled"] == ["landed", "dropped", "skipped"]
     assert col["lifecycle"]["inherit"] is True
+    assert "reset_at" not in col["lifecycle"], (
+        "reset_at would drop settled rows and lose the skip evidence")
     assert doc["inputs"]["pending_max"]["set_by"] == ["user"]
 
 

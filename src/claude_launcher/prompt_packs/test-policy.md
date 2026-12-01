@@ -227,9 +227,9 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
     base 비교를 하지 못했으면 기존 실패도 새 실패로 센다.
   - 실패 없이 중단된 실행은 `cannot_tell`이다(exit 2, 영수증 `exit_code: 2`,
     `budget.verdict: "cannot_tell"`). green이 아니고 재사용되지 않는다. 착지는
-    막지 않는다: `merge_ready.py`와 `preview_land.py`가 사람의 `skip` 판정과 같이
-    통과시키고 `budget: cannot tell ...` 줄을 판정 출력에 남긴다. 그 실행의 판정은
-    착지 후 스윕이 맡는다.
+    막지 않는다: `merge_ready.py`와 `preview_land.py`가 `budget: cannot tell ...`
+    줄을 판정 출력에 남기고 진행한다. 그 실행의 판정은 착지 후 스윕이 맡는다.
+    (사람의 창 skip은 이와 다른 사건이다 — 아래 「사람의 창 skip」 절.)
   - 예산이 모듈을 뺐지만 남은 실행이 통과하면 green이다(`budget.verdict:
     "trimmed"`). 판정 출력에 `budget: N module(s) left out ...` 줄이 붙는다.
 - **영수증**: `budget`에 `seconds`, `source`, `passes`(단계마다 `target_seconds`,
@@ -239,6 +239,30 @@ T2가 빼는 것은 `browser` 마커 하나다(claunch-x221m). 하네스는 같�
   붙인 키(`sampling:0.25+budget`, partial은 `budget`)에 기록된다. 예산을 쓰는 조회만
   그 키를 읽는다. 그래서 예산이 줄인 green은 `--full`·`--with-tail`·예산을 끈 실행의
   판정으로 쓰이지 않는다. 예산이 아무것도 빼지 않은 실행은 원래 키에 기록된다.
+
+### 사람의 창 skip은 red도 초록도 아니다 {#window-skip}
+
+- 사람이 창(Window)에서 표적 실행을 **skip**하면 그 실행은 exit 0으로 끝나고
+  영수증에 `ran: false`, `human_verdict: {verdict: "skip", by, reason}`을 남긴다.
+  **측정한 값이 없다** — `passed`·`failed`·`new_failed`를 0으로 적지 않는다.
+  0으로 적으면 착지·정렬·리뷰가 초록으로 읽고, 비워 두면 수치로 판정하려는
+  자리가 거짓이 되어 같은 실행을 다시 돌린다. 둘 다 막는 유일한 읽기는 그
+  실행을 **`skipped`라는 별도 결과**로 내는 것이다.
+- 읽는 자리와 값:
+  - `targeted-test`(그리고 재측정을 걷는 `integration-validation`)가 보고에
+    `skipped: true`·`skip_reason`·`skipped_by`·`receipt`·`done`을 싣고 수치
+    칸을 비운다. 이슈에 `TESTS SKIPPED @ <해시>: user — <사유> — receipt: <경로>`
+    마커를 남긴다.
+  - tests 루프는 그 보고로 끝난다 — **다시 재지 않는다.** 항목은 결과 대기
+    대기열(`pending_tests`)에 올라가고 회차 경계의 수집이 영수증을 읽어
+    status `skipped`로 옮긴다. `skipped`는 settled다(수집이 끝났고 다시 재지
+    않는다). green도 red도 아니다 — green은 land-only 회차가 착지시키고 red는
+    수정 이슈를 만들지만, skipped는 둘 다 아니다(사람이 다시 돌릴지 정한다).
+  - 예산이 남긴 `cannot_tell`(exit 2)은 위 「시간 예산」 절의 규칙 그대로다:
+    재측정하지 않고 착지를 막지 않는다. skip과 cannot tell은 red가 아니다.
+- skip을 「통과로 세고 마커를 남긴다」로 읽는 규칙은 claunch-fnu6g.9에서 없어졌다
+  — 통과로 읽히는 순간 초록으로 접히고, 마커를 읽는 자리를 하나라도 빠뜨리면
+  측정 없는 트리가 초록이 된다.
 
 ### 브라우저 하네스는 playwright를 찾을 때만 돈다 {#browser-playwright}
 
