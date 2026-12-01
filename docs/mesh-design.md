@@ -178,6 +178,11 @@ Machine-local runtime state, next to the other daemon state:
 The journal exists so a delivery does not rewrite the whole cursor snapshot
 (claunch-ddewf.1): `cursors.json` keeps its name and format, and anything that
 reads it alone sees the last compaction rather than the last delivery.
+Compaction writes `cursors.json` first and truncates the journal second, so a
+reload between the two reads the newer value of every key the journal named.
+A key moved in memory without being named is only in the snapshot, and a stale
+journal line replayed onto it moves it back -- a re-delivery that loses no
+message, and narrower than a reload that never moves a position back.
 
 Message logs are per-daemon; federation exchanges messages, not files. Both
 cursor maps index into the same log, so local delivery and peer forwarding
