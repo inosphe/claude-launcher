@@ -1206,13 +1206,20 @@ def test_a_grant_less_wait_is_drawn_with_its_reason():
     tests/timeline_spanlabel.test.mjs lifts spanBand out of app.js and asserts
     the markup it returns -- a `payload` assertion cannot catch this. Wired
     here so it runs in the normal suite rather than only when invoked by
-    hand."""
+    hand.
+
+    Both files run here: the reviewer's second pass found two more defects
+    that the spanBand-only test could not see -- a hold band's reason leaking
+    into the hover, and the card body losing its pytest command -- so
+    timeline_markbody.test.mjs covers the card's body expression."""
     node = shutil.which("node")
     if not node:
         pytest.skip("node is not installed")
+    tests = Path(__file__).parent
     result = subprocess.run(
         [node, "--test",
-         str(Path(__file__).with_name("timeline_spanlabel.test.mjs"))],
+         str(tests / "timeline_spanlabel.test.mjs"),
+         str(tests / "timeline_markbody.test.mjs")],
         capture_output=True, text=True, encoding="utf-8", timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr

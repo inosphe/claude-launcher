@@ -123,9 +123,24 @@ const GRANTLESS_END_LABEL = {
   cancelled: "취소됨",
   unreported: "사유 미기록",
 };
-/** What a wait ended by, for the bands/cards that draw it. "" for none. */
+/** What a wait ended by, for the bands/cards that draw it. "" for none.
+ *
+ * A `hold` never gets one, and the guard lives HERE rather than at each
+ * caller (claunch-d4klf.1 review). hold rows carry `payload.end` too
+ * (collect.py's hold branch emits it), and 97.8% of the 7-day hold rows end
+ * in `released` -- a value this table does not know, so it would fall
+ * through to the raw English past `|| end`. That is the drift this table
+ * warns about above, and the first version of this fix had the guard only in
+ * spanBand: the hover printed `· released` for 4,662 rows. Three call sites
+ * remembering the same condition is what let that through, so they no
+ * longer have to.
+ *
+ * `timeout` is the other "": the band's red dashes and the hover's 「포기」
+ * draw it, and a second copy of that word in a facts row would be noise. */
 function endLabel(p) {
-  const end = (p || {}).end;
+  const payload = p || {};
+  if (payload.phase === "hold") return "";
+  const end = payload.end;
   if (!end || end === "timeout") return "";
   return GRANTLESS_END_LABEL[end] || end;
 }
@@ -133,7 +148,7 @@ function spanBand(s, x0, x1, y) {
   const p = s.payload || {};
   const cls = p.phase === "hold" ? "span-hold" : "span-wait";
   const open = s.state === "open";
-  const why = p.phase === "hold" ? "" : endLabel(p);
+  const why = endLabel(p);
   const title = `${p.cls || ""} 창 ${p.phase === "hold" ? "점유" : (p.queued ? "대기열" : "대기")}`
     + ` · ${fmtDur(spanMs(s, Date.now()))}${open ? " (진행 중)" : ""}${why ? ` · ${why}` : ""}`
     + `\n${(s.body || "").slice(0, 160)}\n${fmtTime(Date.parse(s.t), true)} ~ ${open ? "지금" : fmtTime(Date.parse(s.t_close), true)}`;
@@ -1515,6 +1530,15 @@ function eventCard(ev) {
     ${sessionTools(ev.session, ev.key.startsWith("tmsg:") || ev.key.startsWith("umsg:") ? { thread: ev.key.split(":")[1], title: ev.title } : null)}`;
 }
 
+/** The body line of a mark card: the span's pytest command, or a landing's
+ * note. Pulled out of markCard so a test can read the one expression that
+ * decides it without lifting a function that builds DOM (claunch-d4klf.1
+ * review). `body` wins for both kinds -- the card's title line already
+ * carries the title, so preferring it here would drop the command. */
+function markBody(e) {
+  return e.body || e.title || "";
+}
+
 function markCard(e) {
   const p = e.payload || {};
   const t = Date.parse(e.t);
@@ -1523,6 +1547,14 @@ function markCard(e) {
   const head = isSpan
     ? `${esc(p.cls || "")} 테스트 창 ${p.phase === "hold" ? "점유" : (p.queued ? "대기열" : "대기")}`
     : `착지 ${esc(LANDING_LABEL[p.status] || p.status || "")}`;
+  // The card's own title line already prints the span's title (the `head`
+  // above), so the body keeps `e.body` -- the pytest command. An earlier
+  // version of this fix put the title first for spans and dropped that
+  // command from every span card (claunch-d4klf.1 review). The reason goes
+  // in a facts row instead, and only when there is one: `endLabel` returns
+  // "" for a plain wait, for a timeout, and for every hold, so an
+  // unconditional row would draw an empty <dd> on most cards.
+  const endWhy = isSpan ? endLabel(p) : "";
   return `<div class="card-head"><span class="badge">${isSpan ? "테스트 창" : "leader 착지 큐"}</span>${isSpan && e.state === "open" ? `<span class="badge badge-open">진행 중</span>` : ""}</div>
     <div class="title">${head} · ${esc(isSpan ? (e.session || "(세션 없음)") : (p.issue || ""))}</div>
     <dl class="facts">
@@ -1530,12 +1562,13 @@ function markCard(e) {
       <dt>${isSpan ? "구간" : "시각"}</dt><dd>${fmtTime(t, true)}${isSpan ? ` ~ ${e.state === "open" || !e.t_close ? "지금" : fmtTime(end, true)} · ${fmtDur(end - t)}` : ""}</dd>
       ${isSpan && p.workers ? `<dt>워커</dt><dd>${p.workers}</dd>` : ""}
       ${isSpan && p.result ? `<dt>결과</dt><dd>${esc(p.result)}</dd>` : ""}
+      ${endWhy ? `<dt>종료</dt><dd>${esc(endWhy)}</dd>` : ""}
       ${!isSpan && p.branch ? `<dt>브랜치</dt><dd>${esc(p.branch)}</dd>` : ""}
       ${!isSpan && p.pr_number ? `<dt>PR</dt><dd>${esc(String(p.pr_number))}${p.pr_url ? ` · <a href="${esc(p.pr_url)}" target="_blank" rel="noopener">링크 ↗</a>` : ""}</dd>` : ""}
       ${!isSpan && p.by ? `<dt>기록</dt><dd>${esc(p.by)}${p.principal ? ` (${esc(p.principal)})` : ""}</dd>` : ""}
       ${!isSpan && p.run ? `<dt>런</dt><dd>${esc(p.workflow || "")} · ${esc(p.scope || "")}</dd>` : ""}
     </dl>
-    <div class="body">${mdLite(isSpan ? (e.title || e.body || "") : (e.body || e.title || ""))}</div><div id="result"></div>
+    <div class="body">${mdLite(markBody(e))}</div><div id="result"></div>
     ${sessionTools(e.session)}`;
 }
 

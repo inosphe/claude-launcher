@@ -42,10 +42,10 @@ function liftConst(name) {
 }
 
 // spanBand closes over its neighbours the same way the browser sees them.
-const { spanBand } = new Function(
+const { spanBand, endLabel } = new Function(
   `${liftConst("GRANTLESS_END_LABEL")}\n${lift("endLabel")}\n`
   + `${lift("spanMs")}\n${lift("fmtDur")}\n${lift("fmtTime")}\n${lift("esc")}\n`
-  + `${lift("spanBand")}\nreturn { spanBand };`)();
+  + `${lift("spanBand")}\nreturn { spanBand, endLabel };`)();
 
 const span = (payload, body) => ({
   key: "win:g1:wait",
@@ -97,4 +97,22 @@ test("a hold band never carries a wait reason", () => {
                          payload: { phase: "hold", cls: "targeted", end: "reaped" } },
                        0, 10, 4);
   assert.doesNotMatch(out, /회수됨/);
+});
+
+// The guard belongs to endLabel, not to each caller (claunch-d4klf.1 review).
+// The first version of this fix had it only in spanBand, so the hover -- which
+// calls endLabel directly -- printed `· released` for 97.8% of the 7-day hold
+// rows. A caller that forgets the guard is now a no-op instead of a defect.
+test("endLabel says nothing for a hold, whatever it ended by", () => {
+  for (const end of ["released", "reaped", "human_skip", "human_skip_forced"]) {
+    assert.equal(endLabel({ phase: "hold", end }),
+                 "", `hold/${end} must draw no reason`);
+  }
+});
+
+test("the hold guard does not swallow a wait's reason", () => {
+  assert.equal(endLabel({ phase: "wait", end: "reaped" }), "회수됨");
+  assert.equal(endLabel({ phase: "wait", end: "disconnected" }), "연결 끊김");
+  assert.equal(endLabel({ end: "reaped" }), "회수됨",
+               "a span without a phase is still a wait");
 });
