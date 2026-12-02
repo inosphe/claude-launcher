@@ -103,6 +103,15 @@ TOOL_WINDOW = 300.0
 #: unchanged file costs one stat and nothing else (claunch-0ephi.22: a session
 #: that kept writing had its whole tail re-read -- up to ``MAX_TAIL`` bytes,
 #: every line decoded -- on every poll; now only the appended bytes are).
+#:
+#: The premise the offset rests on: a transcript is append-only while it lives
+#: under one path. Claude Code appends to it, and this launcher never rewrites
+#: one -- :mod:`claude_launcher.transcripts` moves the file, which changes the
+#: path (and the inode) rather than the bytes before the offset. A rewrite that
+#: kept the size is already handled: only a *larger* size takes the append path,
+#: so a same-size rewrite is read from the tail. A rewrite that grew the file in
+#: place would be misread as an append; no such writer is known (probed
+#: 2026-12-02 over live transcripts: 7 files grew, none changed its prefix).
 class _ToolRead:
     __slots__ = ("ident", "sig", "offset", "times")
 
@@ -116,10 +125,13 @@ class _ToolRead:
 
 _tool_reads: Dict[str, _ToolRead] = {}
 
-#: Serializes the cache and the file reads behind it. Two callers already
-#: share this cache across threads (the rail's worker and the queues worker),
-#: and a lost update there would count a line twice: the second reader would
-#: extend from an offset the first one had already consumed.
+#: Serializes the cache's lookups and publishes, not the file reads behind
+#: them. Two callers already share this cache across threads (the rail's worker
+#: and the queues worker), and the read is the expensive part, so holding the
+#: lock across it made one worker wait on another's whole read. A cached state
+#: is absolute -- the offset it read to and the times it holds -- so two readers
+#: that parse the same appended bytes publish the same answer, and a publish
+#: never moves a cached entry backwards (claunch-0ephi.22.2).
 _tool_reads_lock = threading.Lock()
 
 #: (harness, profile, conversation, cwd) -> (path or None, lookup time).
@@ -640,7 +652,16 @@ def tool_times_for_session(sdef) -> Optional[List[float]]:
     A transcript that only grew is read from where the last read stopped, so
     a session that keeps writing costs the appended lines, not the tail again
     (claunch-0ephi.22). A file that shrank, was replaced, or changed without
-    growing is read from the tail as before.
+    growing is read from the tail as before, and so is a file that appended
+    more than ``MAX_TAIL`` bytes since the last read -- the append pays the same
+    budget as the tail read instead of reading the whole gap under the cache
+    lock (claunch-0ephi.22.2: an idle tab, then a busy session, was read whole).
+
+    The file is read outside ``_tool_reads_lock``. Each cached state is
+    absolute (the offset it read to, the times it holds), so two readers that
+    parse the same appended bytes publish the same answer; the lock only keeps
+    a lookup from racing a publish, and a publish never moves a cached entry
+    backwards.
     """
     path = transcript_of(sdef)
     if path is None:
@@ -655,18 +676,23 @@ def tool_times_for_session(sdef) -> Optional[List[float]]:
     since = st.st_mtime - TOOL_WINDOW
     with _tool_reads_lock:
         cached = _tool_reads.get(key)
-        if cached is not None and cached.ident == ident and cached.sig == sig:
-            return cached.times
-        state = None
-        if (cached is not None and cached.ident == ident
-                and st.st_size > cached.offset):
-            state = _tool_read_appended(path, cached, st, since)
-        if state is None:
-            state = _tool_read_tail(path, since)
-        if state is None:
-            return None
-        _tool_reads[key] = state
-        return state.times
+    if cached is not None and cached.ident == ident and cached.sig == sig:
+        return cached.times
+    state = None
+    if (cached is not None and cached.ident == ident
+            and st.st_size > cached.offset
+            and st.st_size - cached.offset <= MAX_TAIL):
+        state = _tool_read_appended(path, cached, st, since)
+    if state is None:
+        state = _tool_read_tail(path, since)
+    if state is None:
+        return None
+    with _tool_reads_lock:
+        current = _tool_reads.get(key)
+        if current is None or (current.ident == state.ident
+                               and current.offset <= state.offset):
+            _tool_reads[key] = state  # never move a cached entry backwards
+    return state.times
 
 
 def _tool_times_in(blob: bytes, since: float, *,
@@ -749,7 +775,12 @@ def _tool_read_tail(path: Path, since: float) -> Optional[_ToolRead]:
 
 def _tool_read_appended(path: Path, state: _ToolRead, st: os.stat_result,
                         since: float) -> Optional[_ToolRead]:
-    """Parse only the bytes appended since ``state`` read the file."""
+    """Parse only the bytes appended since ``state`` read the file.
+
+    The caller passes this only when the appended span fits ``MAX_TAIL``: a
+    longer gap is read by :func:`_tool_read_tail`, so neither path spends more
+    than ``MAX_TAIL`` on one transcript (claunch-0ephi.22.2).
+    """
     start = state.offset
     size = st.st_size
     if start < 0 or start > size:
