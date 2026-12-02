@@ -23,6 +23,8 @@ the person and cancelled unanswered (``spawn_gate.expire``).
 """
 from __future__ import annotations
 
+import re
+
 import yaml
 
 from claude_launcher import store
@@ -294,9 +296,69 @@ def test_the_worker_calls_the_procedure_from_work_and_wrapup_only():
         for gone in ("profile 「", "model 「", "`worktree: <내 세션>-<요지>`",
                      "새 자식을 spawn `--issue <id>`로"):
             assert gone not in prompt, (label, gone)
+    # implement, checked on its own (review 1, s7492-a): its delegation
+    # section used to OPEN with "hand it to a child session now -- spawn
+    # `--issue <id>`" and then say eleven lines later "this task does not
+    # spawn directly" -- two opposite instructions in one prompt, and the
+    # loop above never saw it because the one spawn phrase it forbids is
+    # wrapup's. The sentence-level check is
+    # ``test_implement_gives_no_direct_spawn_instruction``; what is pinned
+    # here is that the hand-off is one instruction and is intact (a rewording
+    # that dropped the ``flow_call`` and left the argument list behind it
+    # read as prose and passed the phrase checks).
+    implement_prompt = " ".join(
+        _node(work, "implement").props["prompt"].split())
+    assert "spawn `--issue" not in implement_prompt
+    assert "지금 자식 세션에 넘긴다" not in implement_prompt
+    assert implement_prompt.count(f"procedure: `{CHILD_SPAWN}`") == 1
+    [handoff] = [m.start() for m in
+                 re.finditer(re.escape(f"procedure: `{CHILD_SPAWN}`"), implement_prompt)]
+    assert implement_prompt[handoff - len("`flow_call`("):handoff] == "`flow_call`("
+    assert "with: {board:" in implement_prompt[handoff:handoff + 400]
+    assert 'slot_owner: "improv-worker-v2"' in implement_prompt[handoff:handoff + 600]
     # implement is a procedure of its own, so nothing of it leaks into the
     # worker's own work task (that one calls improv-work-v2, nothing else).
     assert _node(worker, "work").get("calls") == [WORK_PROC]
+
+
+def _implement_prompt_without_rule_text() -> str:
+    """implement's prompt with the rule texts taken out. The ``spawn-pending``
+    rule (approval waits, do not spawn twice) is appended to the compiled
+    prompt and *describes* MCP ``spawn`` without instructing it; it must not
+    be mistaken for an instruction. The texts come from the compiled chart's
+    ``rules`` -- they may be declared in any file the procedure includes, so
+    the test does not go looking in a definition for them -- and the removal
+    is verified: a rule whose wording no longer matches the prompt fails here
+    instead of slipping through."""
+    chart = layers.load(WORK_PROC)
+    node = _node(chart, "implement")
+    prompt = " ".join(node.props["prompt"].split())
+    for rid in node.get("rules") or []:
+        rule = chart.rules[rid]
+        if rule.get("when") is not None:
+            continue  # conditional: not in this prompt unless its guard is true
+        text = " ".join(rule["text"].split())
+        assert text in prompt, f"rule {rid!r} text is not in implement's prompt"
+        prompt = prompt.replace(text, " ")
+    return prompt
+
+
+def test_implement_gives_no_direct_spawn_instruction():
+    """Every sentence of implement's own words that mentions spawning a child
+    is the hand-off to the procedure, the statement that this task does not
+    spawn, or a description of what another run or the procedure does --
+    never "spawn it here"."""
+    prompt = _implement_prompt_without_rule_text()
+    own = [m.group(0) for m in re.finditer(r"[^.。]*spawn[^.。]*", prompt)]
+    assert own, "implement no longer mentions spawning at all?"
+    forbidden = ("spawn `--issue", "MCP `spawn`에", "MCP `spawn`(또는",
+                 "`claunch spawn`에", "지금 자식 세션에 넘긴다",
+                 "`claunch spawn`으로 자식을", "MCP `spawn`을 부르고")
+    for sentence in own:
+        for phrase in forbidden:
+            assert phrase not in sentence, (phrase, sentence.strip()[:160])
+    assert any("직접 부르지 않는다" in s for s in own)
+    assert any(f"procedure: `{CHILD_SPAWN}`" in s for s in own)
 
 
 def test_wrapup_hands_the_new_child_to_the_procedure_as_independent():

@@ -185,7 +185,7 @@ def resolve(tier_id: str) -> Optional[Tuple[str, str, str]]:
 | `src/claude_launcher/store.py` | 최상위 `model_tiers:` 블록 읽기/쓰기 헬퍼 |
 | `src/claude_launcher/daemon/api.py` | `GET/PUT /api/model-tiers`, route 적용 상태 조회 |
 | `src/claude_launcher/web/static/app.js` | 설정 페이지 tier 편집 카드 |
-| `src/claude_launcher/workflows/v2/improv-worker-v2.yaml` | `routing_slots:` 선언(delegate·reviewer)과 시작 입력 `delegate_route`·`reviewer_route`(claunch-cvife.1). claunch-day9l이 하위 워커용 slot `design`·`hard`·`easy`(시작 입력 없음, 기본값 `{model: large\|medium\|small}`)를 더해 다섯 개가 됐다 |
+| `src/claude_launcher/workflows/v2/improv-worker-v2.yaml` | `routing_slots:` 선언(delegate·reviewer·design·hard·easy)과 시작 입력 `delegate_route`·`reviewer_route`. delegate·reviewer은 claunch-cvife.1, 하위 워커용 design·hard·easy(시작 입력 없음, 기본값 `{model: large\|medium\|small}`)는 claunch-day9l |
 | `src/claude_launcher/daemon/routing_slots.py`(신규) | slot 설정 정제·검증·저장, 필터와 전략, 해석, 옛 `daemon.delegate_*` 이전(claunch-cvife.1) |
 
 ## 7. 미검증 항목
