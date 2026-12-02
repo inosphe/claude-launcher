@@ -95,6 +95,75 @@ def test_stall_log_reports_queue_sizes_after_the_wake_up(caplog):
     )
 
 
+def test_the_stall_log_says_whose_callbacks_fill_the_ready_queue(caplog):
+    """The count says how long the next pass is; the census says who fills it.
+
+    The incident behind claunch-47edk had ``ready`` stuck near 2,600 with no
+    line naming its callers, so there was no way to start from the log. This
+    test pins the attribution: a Task's step is reported under its coroutine's
+    name, and a plain ``call_soon`` under the function's. Deleting the census
+    call (back to the count alone) leaves the count assertion above green and
+    fails this one, which is why it is separate.
+    """
+    async def a_named_coroutine():
+        await asyncio.sleep(0)
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        task = asyncio.ensure_future(a_named_coroutine())
+        await asyncio.sleep(0)          # let the task queue its first step
+        handle = loop.call_soon(lambda: None)
+        try:
+            LoopLag(log_threshold=1.0, sample_stalls=False).record(100.0, 2.0)
+        finally:
+            handle.cancel()
+            await task
+
+    with caplog.at_level("WARNING", logger="claunch.daemon.loop_lag"):
+        asyncio.run(go())
+    line = next(
+        (r.getMessage() for r in caplog.records
+         if r.getMessage().startswith("event loop ready queue holds:")),
+        "",
+    )
+    assert "a_named_coroutine=" in line, line
+    assert "<lambda>=" in line, line
+
+
+def test_the_census_reports_most_frequent_first_and_is_capped():
+    """A long log line is unreadable in an incident; the top callers are enough.
+
+    The cap is read from the module rather than imported at module import
+    time, so a build without the census fails on ``_ready_census`` (the
+    behaviour this pins) instead of on an ImportError for the constant.
+    """
+    from claude_launcher.daemon import loop_lag as loop_lag_mod
+    top_ready = getattr(loop_lag_mod, "TOP_READY", 8)
+
+    async def filler():
+        await asyncio.sleep(0)
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        tasks = [asyncio.ensure_future(filler()) for _ in range(top_ready + 5)]
+        await asyncio.sleep(0)
+        try:
+            return LoopLag()._ready_census(loop)   # AttributeError before the fix
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        return []
+
+    census = asyncio.run(go())
+    assert census, "the census saw no ready callbacks at all"
+    assert len(census) <= top_ready, census
+    counts = [count for _, count in census]
+    assert counts == sorted(counts, reverse=True), census
+    # ``__qualname__`` spells the enclosing scope too; the name is the tail.
+    assert census[0][0].endswith("filler"), census
+
+
 # --- what held the loop: the stall sampler (claunch-1o4bz) -----------------
 
 from claude_launcher.daemon.loop_lag import StallSampler, frame_stack

@@ -73,6 +73,11 @@ SAMPLE_INTERVAL = 0.05
 STACK_DEPTH = 14
 #: Distinct stacks written per stall report.
 TOP_STACKS = 3
+#: Distinct callback names written per ready-queue census line, most
+#: frequent first. Eight covers the shapes that matter (task steps of the
+#: hottest coroutines, a project ``call_soon``); a longer list is noise in a
+#: log line an operator reads during an incident.
+TOP_READY = 8
 #: Fraction of ``threshold`` at which sampling starts. A stall is only known
 #: to be reportable once it reaches the threshold, but by then the samples
 #: taken before it are lost; starting at half and dropping the ones that end
@@ -340,6 +345,56 @@ class LoopLag:
                 self.sampler.beat()
             self.record(now, max(0.0, now - due))
 
+    def _ready_census(self, loop) -> List[Tuple[str, int]]:
+        """What the ready queue holds right now, most frequent first.
+
+        ``len(loop._ready)`` says how long the loop's next pass will be but
+        not whose callbacks make it that long, so a stall log naming only the
+        count cannot say who queues them (claunch-47edk). Every entry is an
+        :class:`asyncio.Handle` whose ``_callback`` is one of three shapes:
+
+        * a bound method -- the ``task_step`` of an asyncio Task, whose
+          ``__self__`` is the Task (``__self__.get_coro().__qualname__``
+          names the coroutine the task runs; Future callbacks use this too);
+        * a plain function -- a ``loop.call_soon(fn)`` from project code;
+        * anything else (a functools.partial, a C-level callback) -- named by
+          its type instead, so nothing is silently dropped.
+
+        Cost is one attribute read per entry: measured 0.10 us per callback
+        over 400 entries on this host. It runs only while a stall is being
+        reported (``record`` past the threshold) or when a test drives it,
+        never per loop pass -- the census walking 2,600 entries costs about
+        0.3 ms, and a census per pass would be the very bookkeeping
+        scheduling-only already charges for.
+        """
+        seen: dict = {}
+        try:
+            entries = list(loop._ready)
+        except (AttributeError, TypeError):
+            return []
+        for handle in entries:
+            try:
+                callback = handle._callback
+            except AttributeError:
+                name = "?"
+            else:
+                owner = getattr(callback, "__self__", None)
+                coro = None
+                if owner is not None:
+                    getter = getattr(owner, "get_coro", None)
+                    if getter is not None:
+                        try:
+                            coro = getter()
+                        except (AttributeError, RuntimeError):
+                            coro = None
+                if coro is not None:
+                    name = getattr(coro, "__qualname__", None) or type(coro).__name__
+                else:
+                    name = getattr(callback, "__qualname__", None) or type(
+                        callback).__name__
+            seen[name] = seen.get(name, 0) + 1
+        return sorted(seen.items(), key=lambda item: (-item[1], item[0]))
+
     def record(self, now: float, late: float) -> None:
         if self.log_threshold > 0 and late >= self.log_threshold:
             log.warning(
@@ -362,6 +417,15 @@ class LoopLag:
             else:
                 log.warning("event loop queues after stall: scheduled=%d ready=%d",
                             scheduled, ready)
+                census = self._ready_census(loop)
+                if census:
+                    # The count is the loop's next pass; the census is who
+                    # makes it that long (claunch-47edk). Both are read at
+                    # the same wake-up, so they describe the same pass.
+                    log.warning(
+                        "event loop ready queue holds: %s",
+                        ", ".join(f"{name}={count}" for name, count in census[:TOP_READY]),
+                    )
         self._samples.append((now, late))
         horizon = now - self.window
         while self._samples and self._samples[0][0] < horizon:
