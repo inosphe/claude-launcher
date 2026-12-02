@@ -534,8 +534,19 @@ def test_approval_requests_are_answered_on_the_dashboards_paths(home, tmp_path):
             # restart names no id on its path: refused unless this request holds the slot
             svc.client.answers["/api/daemon/restart-request"] = {"request": {"id": "x0", "status": "pending"}}
             assert await send("restart.answer", "restart:x1", "reject") == (409, [])
-            svc.ledger.upsert_events([req("restart:x1", "restart", "w2")])  # reopen in case a pass closed it
+            # Every answered command kicks the collectors for a read-your-writes
+            # pass, and the request above restarted them: a pass that read the
+            # slot as x0 closes restart:x1 whenever it lands, even after the
+            # reopen below, and the answer is refused (409). Stop the
+            # collectors (the task is cancelled and awaited) and wait for the
+            # ledger's writer thread to finish what that pass already queued
+            # (a cancel cannot recall a write handed to it), then put the slot
+            # and the ledger back; the next request starts the collectors
+            # again on the slot that holds x1.
+            await svc.stop_collectors()
+            await asyncio.get_running_loop().run_in_executor(svc.ledger.writer, lambda: None)
             svc.client.answers["/api/daemon/restart-request"] = {"request": {"id": "x1", "status": "pending"}}
+            svc.ledger.upsert_events([req("restart:x1", "restart", "w2")])
             assert await send("restart.answer", "restart:x1", "reject") == (200, ["/api/daemon/restart-request/reject"])
         finally:
             await client.close()
