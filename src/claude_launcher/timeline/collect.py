@@ -108,7 +108,11 @@ TRANSCRIPTS_PER_CYCLE = 6
 LANDING_RUNS_PER_CYCLE = 6
 #: The window history kept by the daemon (``window.HISTORY_RETENTION_DAYS``).
 WINDOW_DAYS = 7
-#: Rows of the window history read per cycle (newest first).
+#: Rows of the window history read per cycle (newest first). This TRUNCATES:
+#: a 24-hour span of the ledger is ~1,846 rows, so the timeline draws the
+#: newest 400 and nothing says the rest exist. The page's give-up count
+#: therefore cannot be reconciled against a 24-hour `no_grant_ends` total --
+#: compare it with the same newest-400 slice instead (claunch-d4klf.1 review).
 WINDOW_HISTORY_LIMIT = 400
 
 
@@ -1124,6 +1128,24 @@ class Collector:
                 # on one canvas, so the count a reader adds up here is the
                 # `no_grant_ends["timeout"]` of an UNFILTERED `window
                 # history` -- not the per-class `gave_up_waiting`.
+                #
+                # `grantless` is what tells the page this row's `end` is a
+                # WAIT reason (claunch-d4klf.1 review). A grant-acquired wait
+                # (the branch above) carries `end` too, but there it is why
+                # the HOLD ended -- `released`, which the page must not draw
+                # as if the session had ended its wait. Without the flag the
+                # page's endLabel painted `released` on 397 of the newest
+                # 400 ledger rows, against 3 rows of the population this
+                # whole issue is about.
+                #
+                # The flag is added rather than dropping `end` from the
+                # granted branch. The ledger comment at the top of this
+                # module (GRANTLESS_END_LABEL) and claunch-d4klf.1's record
+                # both say the raw value stays in `payload["end"]` so a
+                # script reading it sees what the ledger said -- deleting it
+                # to suit the screen would break that. The flag tells the
+                # page which population the value belongs to; `end` keeps
+                # carrying the raw form.
                 reason = h.get("end") or "unreported"
                 gave_up = reason == "timeout"
                 rows.append({
@@ -1133,7 +1155,7 @@ class Collector:
                              + ("포기" if gave_up else GRANTLESS_END_LABEL.get(reason, reason)),
                     "body": label,
                     "payload": {"phase": "wait", "cls": cls, "grant": gid,
-                                "gave_up": gave_up, "end": reason},
+                                "grantless": True, "gave_up": gave_up, "end": reason},
                 })
             if acq:
                 rows.append({

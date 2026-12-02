@@ -125,27 +125,32 @@ const GRANTLESS_END_LABEL = {
 };
 /** What a wait ended by, for the bands/cards that draw it. "" for none.
  *
- * A `hold` never gets one, and the guard lives HERE rather than at each
- * caller (claunch-d4klf.1 review). hold rows carry `payload.end` too
- * (collect.py's hold branch emits it), and about 97% of them end in
- * `released` -- a value this table does not know, so it would fall through
- * to the raw English past `|| end`. That is the drift this table warns about
- * above, and the first version of this fix had the guard only in spanBand:
- * the hover printed `· released` on nearly every hold row. Three call sites
- * remembering the same condition is what let that through, so they no
- * longer have to.
+ * A reason is drawn only for a row that has one, and `payload.grantless`
+ * is what says so (claunch-d4klf.1 review). Two other kinds of span carry
+ * `payload.end` and must NOT be drawn with it:
  *
- * The share was measured on `~/.claude-launcher/daemon/window-history.jsonl`
- * (the ledger keeps 10,000 rows, so a window has to be named with the
- * number): 7-day window ending 2026-12-02T18:38Z, 9,417 hold rows, 9,091
- * `released` = 96.5%. An earlier version of this comment said "97.8%, 4,662
- * rows", which reproduces in no window -- do not quote it back.
+ * - a `hold`, whose `end` is why the hold ended. About 97% of them end in
+ *   `released`, a value this table does not know, so it would fall through
+ *   to the raw English past `|| end`. Measured on
+ *   `~/.claude-launcher/daemon/window-history.jsonl` (the ledger keeps
+ *   10,000 rows, so a window has to be named): 7-day window ending
+ *   2026-12-02T18:38Z, 9,417 hold rows, 9,091 `released` = 96.5%.
+ * - a grant-ACQUIRED wait, whose `end` is also the hold's end for the same
+ *   grant. These are the many rows: 397 of the newest 400 ledger rows, with
+ *   391 `released`. The first version of this fix guarded only `hold`, so
+ *   the hover printed `· released` on all of them -- more rows than the
+ *   grant-less population this issue set out to fix (3 of the same 400).
+ *
+ * The guard lives HERE rather than at each caller. Three call sites each
+ * remembering the same condition is what let the hold leak through the
+ * hover first, and then the granted-wait leak through all three.
  *
  * `timeout` is the other "": the band's red dashes and the hover's 「포기」
  * draw it, and a second copy of that word in a facts row would be noise. */
 function endLabel(p) {
   const payload = p || {};
   if (payload.phase === "hold") return "";
+  if (!payload.grantless) return "";
   const end = payload.end;
   if (!end || end === "timeout") return "";
   return GRANTLESS_END_LABEL[end] || end;

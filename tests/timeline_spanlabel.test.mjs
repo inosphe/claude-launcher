@@ -47,6 +47,8 @@ const { spanBand, endLabel } = new Function(
   + `${lift("spanMs")}\n${lift("fmtDur")}\n${lift("fmtTime")}\n${lift("esc")}\n`
   + `${lift("spanBand")}\nreturn { spanBand, endLabel };`)();
 
+// A GRANT-LESS wait: it never got the window, so its `end` is a wait reason.
+// collect.py marks it `grantless: true`, and that flag is what endLabel reads.
 const span = (payload, body) => ({
   key: "win:g1:wait",
   kind: "span",
@@ -57,7 +59,25 @@ const span = (payload, body) => ({
   state: "done",
   title: "targeted 창 대기",  // what the ledger carries; the page never reads it
   body,
-  payload: { phase: "wait", cls: "targeted", grant: "g1", ...payload },
+  payload: { phase: "wait", cls: "targeted", grant: "g1", grantless: true, ...payload },
+});
+
+// A GRANT-ACQUIRED wait: collect.py emits `phase: "wait"` with `end` set to
+// the grant's end reason, and NO `grantless` flag. These outnumber the
+// grant-less population ~100:1 in the ledger (397 vs 3 of the newest 400
+// rows), which is why one missing guard painted raw English on nearly every
+// wait band (claunch-d4klf.1 review).
+const grantedSpan = (end, body) => ({
+  key: "win:g2:wait",
+  kind: "span",
+  source: "window",
+  session: "w1",
+  t: "2026-11-12T10:00:00Z",
+  t_close: "2026-11-12T10:02:00Z",
+  state: "done",
+  title: "targeted 창 대기",
+  body,
+  payload: { phase: "wait", cls: "targeted", grant: "g2", end },
 });
 
 const LABEL = body => spanBand(body, 0, 10, 4);
@@ -113,8 +133,29 @@ test("endLabel says nothing for a hold, whatever it ended by", () => {
 });
 
 test("the hold guard does not swallow a wait's reason", () => {
-  assert.equal(endLabel({ phase: "wait", end: "reaped" }), "회수됨");
-  assert.equal(endLabel({ phase: "wait", end: "disconnected" }), "연결 끊김");
-  assert.equal(endLabel({ end: "reaped" }), "회수됨",
+  assert.equal(endLabel({ phase: "wait", grantless: true, end: "reaped" }), "회수됨");
+  assert.equal(endLabel({ phase: "wait", grantless: true, end: "disconnected" }),
+               "연결 끊김");
+  assert.equal(endLabel({ grantless: true, end: "reaped" }), "회수됨",
                "a span without a phase is still a wait");
+});
+
+// A grant-ACQUIRED wait carries `end` too, but there it is why the hold
+// ended -- `released` for ~97% of them. Drawing it puts raw English on
+// nearly every wait band, and did: this is the regression the third review
+// found, and the reason every payload below must go through the same guard.
+test("a grant-acquired wait draws no reason at all", () => {
+  for (const end of ["released", "reaped", "human_skip", "human_skip_forced"]) {
+    assert.equal(endLabel({ phase: "wait", end }),
+                 "", `granted wait/${end} must draw no reason`);
+    const out = LABEL(grantedSpan(end, "pytest tests/x.py"));
+    assert.doesNotMatch(out, new RegExp(end), `raw ${end} must not reach the band`);
+  }
+});
+
+test("a grant-acquired wait keeps its command and its plain label", () => {
+  const out = LABEL(grantedSpan("released", "pytest tests/x.py"));
+  assert.match(out, /pytest tests\/x\.py/, "the body is still the card's job");
+  assert.match(out, /targeted 창 대기/, "it is still drawn as an ordinary wait");
+  assert.doesNotMatch(out, /span-gave-up/);
 });

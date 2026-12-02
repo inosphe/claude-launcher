@@ -1151,6 +1151,14 @@ def test_the_test_window_is_collected_as_wait_and_hold_spans(tmp_path, monkeypat
     # The raw reason stays in the payload; only the title is translated.
     assert json.loads(reaped["payload"])["end"] == "reaped"
     assert json.loads(gaveup["payload"])["end"] == "timeout"
+    # `grantless` is what tells the page this `end` is a WAIT reason
+    # (claunch-d4klf.1 review). A grant-acquired wait carries `end` too --
+    # the hold's end, `released` for ~97% of them -- so without this flag
+    # the page painted raw English on 397 of the newest 400 ledger rows.
+    assert json.loads(reaped["payload"])["grantless"] is True
+    assert json.loads(gaveup["payload"])["grantless"] is True
+    # The grant-acquired row must NOT carry it: its `end` is the hold's.
+    assert "grantless" not in json.loads(ev("win:g-done:wait")["payload"])
 
     view = build_view(led, 24, {}, {}, focus=False)
     by = {s["key"]: s for s in view["spans"]}
