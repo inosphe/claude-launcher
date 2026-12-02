@@ -12357,6 +12357,17 @@ def _run_effect(r: "Run", iid: str, node: ir.Node, body: Dict[str, Any],
     timeout = float(body.get("timeout") or RUN_TIMEOUT)
     full_env = engine_env(str(r.store.cwd))
     full_env.update(_value_env(r, iid))
+    # The daemon's interpreter configuration stays with the daemon, the rule
+    # :func:`verify_env` applies above: a free-threading build runs with
+    # ``PYTHON_GIL=0``, and a plain (GIL) CPython refuses it during preinit --
+    # before any of the child's code runs -- so the engine node died instead
+    # of answering and the chain moved on without it (claunch-q60zb:
+    # landing-target-now lost its landing request that way; claunch-t9xko and
+    # claunch-v3d4i are the same leak at the session and verify seams).
+    from ..daemon import instance_manifest
+
+    for _var in instance_manifest.INTERPRETER_ONLY_ENV:
+        full_env.pop(_var, None)
     started = time.monotonic()
     timed_out = False
     try:
