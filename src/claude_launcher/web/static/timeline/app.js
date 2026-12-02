@@ -105,12 +105,37 @@ function spanMs(s, nowMs) {
   const end = s.state === "open" || !s.t_close ? nowMs : Date.parse(s.t_close);
   return end - t;
 }
+// How a grant-less wait that did NOT run into the ceiling is named on the
+// page (claunch-d4klf.1). The ledger carries the raw `end` in payload.end;
+// this is only what the reader is shown, and an unmapped reason falls back
+// to itself. Only `timeout` is a give-up: the red dashes and the word 「포기」
+// belong to that one reasoning alone, so a reaped or cancelled wait is drawn
+// with its own word instead of silently looking like an ordinary wait.
+//
+// This table duplicates the four words in collect.py's GRANTLESS_END_LABEL.
+// It has to: a span's payload carries only the raw `end`, so the page must
+// know the label. But a reason added to one side and not the other shows up
+// as the raw English value here (`|| end`) -- the same two-copies-drift
+// accident this repo hit with the workflow canon and the project layer.
+const GRANTLESS_END_LABEL = {
+  reaped: "회수됨",
+  disconnected: "연결 끊김",
+  cancelled: "취소됨",
+  unreported: "사유 미기록",
+};
+/** What a wait ended by, for the bands/cards that draw it. "" for none. */
+function endLabel(p) {
+  const end = (p || {}).end;
+  if (!end || end === "timeout") return "";
+  return GRANTLESS_END_LABEL[end] || end;
+}
 function spanBand(s, x0, x1, y) {
   const p = s.payload || {};
   const cls = p.phase === "hold" ? "span-hold" : "span-wait";
   const open = s.state === "open";
+  const why = p.phase === "hold" ? "" : endLabel(p);
   const title = `${p.cls || ""} 창 ${p.phase === "hold" ? "점유" : (p.queued ? "대기열" : "대기")}`
-    + ` · ${fmtDur(spanMs(s, Date.now()))}${open ? " (진행 중)" : ""}`
+    + ` · ${fmtDur(spanMs(s, Date.now()))}${open ? " (진행 중)" : ""}${why ? ` · ${why}` : ""}`
     + `\n${(s.body || "").slice(0, 160)}\n${fmtTime(Date.parse(s.t), true)} ~ ${open ? "지금" : fmtTime(Date.parse(s.t_close), true)}`;
   const cls2 = `${cls}${open ? " span-open" : ""}${p.gave_up ? " span-gave-up" : ""}`;
   return `<rect class="${cls2} hit" data-span="${esc(s.key)}" x="${x0}" y="${y - 3}" width="${Math.max(2, x1 - x0)}" height="6" rx="2"><title>${esc(title)}</title></rect>`;
@@ -1510,7 +1535,7 @@ function markCard(e) {
       ${!isSpan && p.by ? `<dt>기록</dt><dd>${esc(p.by)}${p.principal ? ` (${esc(p.principal)})` : ""}</dd>` : ""}
       ${!isSpan && p.run ? `<dt>런</dt><dd>${esc(p.workflow || "")} · ${esc(p.scope || "")}</dd>` : ""}
     </dl>
-    <div class="body">${mdLite(e.body || e.title || "")}</div><div id="result"></div>
+    <div class="body">${mdLite(isSpan ? (e.title || e.body || "") : (e.body || e.title || ""))}</div><div id="result"></div>
     ${sessionTools(e.session)}`;
 }
 
@@ -1887,7 +1912,8 @@ svg.addEventListener("mousemove", (e) => {
       const p = s.payload || {};
       const end = s.state === "open" || !s.t_close ? Date.parse(st.view.now) : Date.parse(s.t_close);
       html = `<b>${esc(p.cls || "")} 테스트 창 ${p.phase === "hold" ? "점유" : (p.queued ? "대기열" : "대기")}</b>`
-        + `${s.state === "open" ? " · 진행 중" : ""}${p.gave_up ? " · 포기" : ""}\n`
+        + `${s.state === "open" ? " · 진행 중" : ""}`
+        + `${p.gave_up ? " · 포기" : (endLabel(p) ? ` · ${esc(endLabel(p))}` : "")}\n`
         + `${esc(trunc(s.body || "", 160))}\n`
         + `세션 ${esc(s.session || "(세션 없음)")} · ${fmtTime(Date.parse(s.t), true)} ~ ${s.state === "open" || !s.t_close ? "지금" : fmtTime(end, true)}\n`
         + `${fmtDur(end - Date.parse(s.t))}${p.workers ? ` · 워커 ${p.workers}` : ""}${p.result ? ` · 결과 ${esc(p.result)}` : ""}`;
