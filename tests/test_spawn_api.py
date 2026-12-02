@@ -2394,8 +2394,18 @@ def test_children_stay_in_creation_order_when_the_clock_steps_back(home, tmp_pat
     stamps = iter(["2026-10-18T00:00:05+00:00", "2026-10-18T00:00:04+00:00",
                    "2026-10-18T00:00:03+00:00"])
     # manager.py binds its own _utcnow (from .session import), so both names
-    # are patched, drawing from the one sequence.
-    clock = lambda: next(stamps)
+    # are patched, drawing from the one sequence. The three stamps are for
+    # the three creations; anything after them (Session._finish stamps
+    # ``exited_at`` too) gets the last stamp rather than a StopIteration --
+    # an exhausted iterator here hung the session's shutdown instead of
+    # exercising the creation order this test is about (claunch-iufs8).
+    last = ["2026-10-18T00:00:03+00:00"]
+    def clock():
+        try:
+            last[0] = next(stamps)
+        except StopIteration:
+            pass
+        return last[0]
     monkeypatch.setattr(session_mod, "_utcnow", clock)
     monkeypatch.setattr(manager_mod, "_utcnow", clock, raising=False)
 
@@ -2406,6 +2416,31 @@ def test_children_stay_in_creation_order_when_the_clock_steps_back(home, tmp_pat
             mgr.create(SessionDef(name="w1", harness="py", cwd=str(tmp_path), parent="lead"))
             mgr.create(SessionDef(name="w2", harness="py", cwd=str(tmp_path), parent="lead"))
             assert mgr.children("lead") == ["w1", "w2"]
+        finally:
+            await mgr.shutdown_all()
+
+    asyncio.run(run())
+
+
+def test_a_failure_while_finishing_still_ends_the_session(home, tmp_path):
+    """The head of ``_finish`` (reap, the exit stamp) used to sit outside its
+    try (claunch-iufs8), so an exception there left ``_finishing`` up with
+    ``_finished`` and the exit event unset -- and ``Session.shutdown`` waits
+    on those without a bound. Shutdown must return even when the reap fails."""
+    _register_py_harness()
+
+    async def run():
+        mgr = _manager()
+        try:
+            sess = mgr.create(SessionDef(name="lead", harness="py", cwd=str(tmp_path)))
+
+            def broke(*_args, **_kwargs):
+                raise RuntimeError("reap broke")
+
+            sess.pty.reap = broke
+            await asyncio.wait_for(sess.shutdown(), 30)
+            assert sess._finished is True
+            assert sess._exit_event.is_set()
         finally:
             await mgr.shutdown_all()
 
