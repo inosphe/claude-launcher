@@ -475,7 +475,10 @@ class _Window:
 
     @property
     def truncated(self) -> bool:
-        return len(self.text) < self.raw_chars
+        # Compare the rows kept against what they held, not ``len(text)``:
+        # the join puts a space between rows, and one cut character in a
+        # 16-row window hides behind those spaces (claunch-0ephi.20 review).
+        return sum(len(row) for row in self.rows) < self.raw_chars
 
 
 def _log_scan(harness: str, window: "_Window", found, read_ms: float,
@@ -578,6 +581,13 @@ class Detector:
         """Record (or clear) the outcome of one scan -- on the caller's thread."""
         now, rows, text = window.now, window.rows, window.text
         if found is None:
+            if window.truncated:
+                # The cap cut part of the region away, so the miss may be
+                # the cap's rather than the screen's -- a truncated window
+                # cannot testify that the message left. Let the run close
+                # by its own window (or hold) instead (claunch-0ephi.20
+                # review, completion criterion 3).
+                return
             # No fault in the live region. This scan only ran because the
             # screen changed, so a record whose message is gone while rows
             # kept painting underneath it names a stop that is visibly over:

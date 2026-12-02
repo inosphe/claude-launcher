@@ -1112,6 +1112,37 @@ def test_the_truncated_window_decides_exactly_as_the_verdict_did():
     assert det.view(now=1000.5)["active"] is True
 
 
+def test_a_cut_row_does_not_clear_the_run_when_the_message_sits_past_the_cap():
+    """Completion criterion 3 (claunch-0ephi.20): a window the cap cut is not
+    evidence that the fault left the screen. The match fails inside the kept
+    part, the message sits beyond it -- the run must stay open and close by
+    its own window, not early."""
+    det, _now = _detector()
+    assert scan(det, _Screen(WEEKLY), now=1000.0) is True
+    assert det.view(now=1000.0)["active"] is True
+
+    hidden = "x" * session_fault.SCAN_ROW_CHARS + WEEKLY
+    rows = [hidden] + [f"row {i}" for i in range(session_fault.SCAN_ROWS - 1)]
+    assert scan(det, _Screen(*rows), now=1005.0) is True
+
+    view = det.view(now=1005.0)
+    assert view["active"] is True
+    assert view["cleared"] == ""
+
+
+def test_a_one_character_cut_marks_the_window_truncated():
+    """The join adds a space between rows; a one-character cut in a 16-row
+    window would hide behind those spaces if the flag compared the joined
+    text's length (claunch-0ephi.20 review)."""
+    rows = ["x" * session_fault.SCAN_ROW_CHARS for _ in range(session_fault.SCAN_ROWS - 1)]
+    rows.append("y" * (session_fault.SCAN_ROW_CHARS + 1))
+    kept = [row[:session_fault.SCAN_ROW_CHARS] for row in rows]
+    window = session_fault._Window(1000.0, kept, " ".join(kept), sum(map(len, rows)))
+
+    assert len(window.text) > window.raw_chars - session_fault.SCAN_ROWS
+    assert window.truncated is True
+
+
 def test_the_catalogue_match_runs_off_the_event_loop_thread():
     seen = []
     det, _now = _detector(catalog=_spy_catalog(seen))
