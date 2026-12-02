@@ -1063,6 +1063,37 @@ def done_count(issues: Sequence[dict], name: str) -> int:
     )
 
 
+def lane_names(
+    members: Sequence, active: Sequence[dict],
+) -> Tuple[List[str], List[str]]:
+    """The lane order of one board: ``(session names, other assignees)``.
+
+    ``members`` are the board's sessions in the daemon's order; a name is
+    kept once, where it first appears, because two records for one session
+    must draw one lane. ``active`` is the board's active rows: an assignee
+    the daemon knows no session for still gets a lane, so a card can be
+    dragged back from it, and those come after the sessions, sorted.
+
+    Both answers are set lookups, not list scans: this fleet's claunch board
+    carries 6,602 sessions, and the list membership scan this replaced was
+    the queues build's single hottest frame -- 36 of 42 in-build stack
+    samples on the live daemon (claunch-udhfx). Order matters all the same,
+    so the names are built as a list beside the set.
+    """
+    names: List[str] = []
+    seen: set = set()
+    for s in members:
+        name = s.sdef.name
+        if name not in seen:
+            seen.add(name)
+            names.append(name)
+    others = sorted({
+        str(r.get("assignee")) for r in active
+        if r.get("assignee") and str(r.get("assignee")) not in seen
+    })
+    return names, others
+
+
 def _cflow_summaries(
     cflow_for: Callable[[str, str], Optional[dict]],
     wanted: Sequence[Tuple[str, str]],
@@ -5811,14 +5842,7 @@ class Board:
                 result["boards"].append(entry)
                 continue
             active = [r for r in rows if r.get("status") in ACTIVE_STATUSES]
-            names: List[str] = []
-            for s in members:
-                if s.sdef.name not in names:
-                    names.append(s.sdef.name)
-            others = sorted({
-                str(r.get("assignee")) for r in active
-                if r.get("assignee") and str(r.get("assignee")) not in names
-            })
+            names, others = lane_names(members, active)
             by_name = {s.sdef.name: s for s in members}
             # One pass over the listing for every lane (claunch-ziti5).
             index = LaneIndex(rows)
