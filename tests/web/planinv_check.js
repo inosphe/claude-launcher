@@ -110,6 +110,7 @@ async function request(raw, method = 'GET', body) {
     const a = plan.stance[m[1]];
     assert.strictEqual(body.rev, a.rev, `stale rev for ${m[1]}`);
     a.level = body.level; a.by = 'user'; a.rev += 1;
+    if (body.note) a.note = body.note; else delete a.note;   // the store drops the note on an empty one
     return {node: a};
   }
   throw new Error('unexpected ' + raw);
@@ -227,6 +228,25 @@ async function settle() { for (let i = 0; i < 10; i++) await new Promise(resolve
   assert.deepStrictEqual(posts().slice(-1)[0].body, {session: 's1', note: '', rev: 3, level: 'aggressive'});
   assert(text(host).includes('「적극」을 확정해 세션에 전달했습니다'));
 
+  // the memo box (claunch-sq0g4.4): a change sends what was typed, a change
+  // with nothing typed sends no memo, and pressing the level already shown
+  // with nothing typed sends the stored note back so the store keeps it
+  const typeIn = (key, v) => { const t = byKey(host, key); t.value = v; t.oninput(); };
+  typeIn('note:stance:refactor', 'diff stays small');
+  byKey(host, 'level:refactor:standard').onclick(); await settle();
+  assert.deepStrictEqual(posts().slice(-1)[0],
+    {path: '/api/plan/stance/refactor', method: 'POST', body: {session: 's1', note: 'diff stays small', rev: 1, level: 'standard'}});
+  assert.strictEqual(plan.stance.refactor.note, 'diff stays small');
+  assert.strictEqual(byKey(host, 'note:stance:refactor').value, '', 'the box empties once the memo is sent');
+  byKey(host, 'level:refactor:standard').onclick(); await settle();
+  assert.deepStrictEqual(posts().slice(-1)[0].body, {session: 's1', note: 'diff stays small', rev: 2, level: 'standard'},
+    'a confirm click with nothing typed sends the stored note back');
+  assert.strictEqual(plan.stance.refactor.note, 'diff stays small');
+  byKey(host, 'level:refactor:aggressive').onclick(); await settle();
+  assert.deepStrictEqual(posts().slice(-1)[0].body, {session: 's1', note: '', rev: 3, level: 'aggressive'},
+    'a change with nothing typed carries no memo');
+  assert.strictEqual(plan.stance.refactor.note, undefined);
+
   // a sealed round: both sections drawn, no control
   viewSealed = true; plan.revision += 1;   // the round row draws with the next changed plan
   ctx.PlanPane._view().open(); await settle();
@@ -236,6 +256,7 @@ async function settle() { for (let i = 0; i < 10; i++) await new Promise(resolve
   assert(text(host).includes('불변식') && text(host).includes('적극성'));
   assert.strictEqual(keysOf(host, 'inv:').length, 0, 'no ruling button in a sealed round');
   assert.strictEqual(keysOf(host, 'level:').length, 0, 'no level button in a sealed round');
+  assert.strictEqual(keysOf(host, 'note:stance:').length, 0, 'no memo box in a sealed round');
   ctx.PlanPane.unmount();
 
   // a plan without either section draws as before
