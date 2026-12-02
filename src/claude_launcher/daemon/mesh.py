@@ -10581,7 +10581,7 @@ class MeshManager:
         cache[machine] = (key, out)
         return out
 
-    def _write_off_backlog(self, mesh: Mesh, machine: str, error: str) -> None:
+    async def _write_off_backlog(self, mesh: Mesh, machine: str, error: str) -> None:
         """Give up on ``machine``'s backlog: mark what it owed its members
         failed, tell each sender once, and move its position to the log end.
 
@@ -10610,7 +10610,9 @@ class MeshManager:
             "skipped": skipped,
             "error": error,
         }
-        self._persist_cursors(mesh)
+        # The snapshot rewrite is what a write-off costs the disk; it runs on
+        # a worker so the whole daemon does not wait for it (claunch-0ephi.17).
+        await self._persist_cursors_offloop(mesh)
         log.warning(
             "mesh %r: peer %r unreachable for %.0f min (%s): wrote off %d "
             "message(s), %d of them addressed to its members",
@@ -10811,7 +10813,7 @@ class MeshManager:
             self._mark_peer_down(mesh, machine, exc)
             down = now - mesh.peer_status[machine].get("down_since", now)
             if down >= PEER_GIVEUP_SECS:
-                self._write_off_backlog(mesh, machine, str(exc))
+                await self._write_off_backlog(mesh, machine, str(exc))
             log.info(
                 "mesh %r: %d message(s) queued for guest %r (%s); retry in %.0fs",
                 mesh.name, len(self.peer_undelivered(mesh, machine)), machine,
@@ -13234,6 +13236,23 @@ class MeshManager:
                     self._reset_cursor_journal(mesh)
         except OSError as exc:
             log.warning("mesh %r: cannot persist cursors: %s", mesh.name, exc)
+
+    async def _persist_cursors_offloop(
+        self, mesh: Mesh, changed: Optional[Dict[str, Sequence[str]]] = None
+    ) -> None:
+        """Run :meth:`_persist_cursors` on a worker thread.
+
+        The write is the same synchronous write it always was -- the journal
+        append and its flush, or the snapshot rewrite, ``os.replace`` and the
+        journal reset -- so a caller that awaits this still returns only once
+        the bytes are on disk: the reload contract is unchanged. What leaves
+        the loop is the disk wait itself. A peer write-off rewrites and
+        flushes the whole cursor snapshot, and on a busy disk that held every
+        session for seconds (claunch-0ephi.17: the 7.331 s stall sampled at
+        ``_write_cursor_snapshot``'s ``write_text``, reached through
+        ``_sync_guest_once`` -> ``_write_off_backlog``).
+        """
+        await asyncio.to_thread(self._persist_cursors, mesh, changed)
 
     def _write_cursor_snapshot(self, mesh: Mesh) -> None:
         """Rewrite ``cursors.json`` from memory (the caller holds the lock)."""

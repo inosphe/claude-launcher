@@ -321,3 +321,35 @@ def test_a_guest_sync_names_the_link_cursor_it_moved(tmp_path, home):
     (line,) = _journal_lines(d)
     assert json.loads(line) == {"l": {"pcA": 0}}
     assert _reload(tmp_path).link_cursors["pcA"] == mesh.link_cursors["pcA"]
+
+
+def test_the_snapshot_write_runs_off_the_loop(tmp_path, home, loop_io_guard):
+    """A peer write-off rewrites the whole snapshot. On a busy disk that write
+    is seconds of wait (claunch-0ephi.17: the 7.331 s stall sampled at
+    ``_write_cursor_snapshot``'s ``write_text``), so the async door hands it to
+    a worker and still returns only after the bytes are on disk."""
+    mm, mesh, d, _ = _team(tmp_path)
+    mesh.cursors["w1"] = 3
+
+    async def off_the_loop():
+        await mm._persist_cursors_offloop(mesh)
+
+    with loop_io_guard():
+        asyncio.run(off_the_loop())
+
+    assert json.loads((d / "cursors.json").read_text(encoding="utf-8"))["members"] == mesh.cursors
+
+
+def test_the_same_snapshot_on_the_loop_still_trips_the_guard(tmp_path, home, loop_io_guard):
+    """Control: the write the test above moved is what the guard reports on
+    the loop thread, so that green is the move and not a blind spot."""
+    import _loop_io_guard
+
+    mm, mesh, _d, _ = _team(tmp_path)
+
+    async def on_the_loop():
+        mm._persist_cursors(mesh)
+
+    with loop_io_guard():
+        with pytest.raises(_loop_io_guard.LoopIOError):
+            asyncio.run(on_the_loop())

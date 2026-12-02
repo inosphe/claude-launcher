@@ -2380,8 +2380,15 @@ class Session(_StateNotified):
                 Session._attach_buffer(self).restore(carried)
                 Session._attach_timer_arm(self)
         if result and strategy is not None:
-            delivery_strategy.record(self.sdef.name, strategy, text=text,
-                                     started=started, wake=wake, attached=carried)
+            # The log append is a disk write on the delivery path; it runs on
+            # a worker so a busy disk does not hold the loop for the whole
+            # delivery (claunch-0ephi.17). ``record`` never raises, and the
+            # to_thread call keeps this coroutine's context (its ``_CONTEXT``
+            # carries the wait/batch counters the row reads).
+            await asyncio.to_thread(
+                delivery_strategy.record, self.sdef.name, strategy, text=text,
+                started=started, wake=wake, attached=carried,
+            )
         return result
 
     # -- attach (claunch-2ybw3.7) -------------------------------------------
