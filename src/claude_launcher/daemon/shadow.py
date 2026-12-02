@@ -569,18 +569,28 @@ def relay_link(relay_url: str, machine: str, session: str) -> str:
 
 
 class Directory:
-    """The viewer's list of shadows, with each host's cards cached.
+    """The viewer's list of shadows, with the roster rows and host cards cached.
 
-    Built fresh from the mesh rosters on every read (:meth:`MeshManager.
-    shadow_snapshot` on the loop, :func:`mesh.shadow_rows` on a worker), so a
-    member that leaves disappears at once; only the host's answers are
-    cached, per (mesh, machine), for :data:`CARD_TTL`.
+    The rows are rebuilt only when :meth:`MeshManager.shadow_version` moves —
+    a member joining or leaving, a role or link changing, a mesh re-filed or
+    re-ranked (claunch-dcdhi.1). A poll that changes nothing costs one
+    attribute read on the loop and no roster copy at all; a row set built
+    from a snapshot is stored under the version read *before* that snapshot,
+    so a write racing the worker costs one extra rebuild and never a stale
+    answer. The host's answers are cached beside them, per (mesh, machine),
+    for :data:`CARD_TTL`.
+
+    The card cache is what keeps a departing member from lingering: the
+    roster rows change with the version, and a member that leaves is gone
+    from them at the next read.
     """
 
     def __init__(self, mesh_manager) -> None:
         self._mm = mesh_manager
         self._cache: Dict[Tuple[str, str], Tuple[float, dict]] = {}
         self._inflight: Dict[Tuple[str, str], asyncio.Future] = {}
+        self._rows_key: Optional[tuple] = None
+        self._rows: Optional[List[dict]] = None
 
     async def _cards(self, mesh: str, machine: str) -> dict:
         key = (mesh, machine)
@@ -615,14 +625,24 @@ class Directory:
                 cards[row["session"]] = row
         return {"cards": cards}
 
-    async def list(self) -> List[dict]:
+    async def _targets(self) -> List[dict]:
+        """The roster rows, rebuilt only when their version moved."""
+        key = self._mm.shadow_version()
+        if key == self._rows_key and self._rows is not None:
+            return self._rows
         # The rosters are copied on the loop (a peer sync may rewrite one at
         # any moment) and the grouping/sort runs on a worker: the loop held
         # 3.5 s inside ``shadow_targets`` on a 2,332-mesh roster
-        # (claunch-dcdhi).
-        targets = await asyncio.to_thread(
-            mesh_mod.shadow_rows, self._mm.shadow_snapshot()
-        )
+        # (claunch-dcdhi). The copy is skipped entirely while the version
+        # holds (claunch-dcdhi.1); it is keyed by the version read before it,
+        # so a write during the worker run costs one later rebuild.
+        snapshot = self._mm.shadow_snapshot()
+        rows = await asyncio.to_thread(mesh_mod.shadow_rows, snapshot)
+        self._rows_key, self._rows = key, rows
+        return rows
+
+    async def list(self) -> List[dict]:
+        targets = await self._targets()
         wanted = sorted({
             (m["mesh"], t["machine"])
             for t in targets for m in t["meshes"] if m["linked"]
