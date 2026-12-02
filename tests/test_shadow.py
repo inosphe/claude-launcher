@@ -535,10 +535,16 @@ def test_directory_list_assembles_its_rows_off_the_loop(home, tmp_path, monkeypa
         seen["rows"] = threading.current_thread()
         return real_rows(snapshot)
 
+    async def no_cards(self, mesh, host):
+        # What a host answers is C1's subject on the real HTTP path; the
+        # in-process peer transport here does not carry the shadow routes.
+        return {"cards": {}}
+
     async def run():
         mgr = _manager()
         mm_a, mm_b = await _linked_pair(mgr, tmp_path, calls)
         monkeypatch.setattr(mesh_mod, "shadow_rows", record_rows)
+        monkeypatch.setattr(shadow.Directory, "_cards", no_cards)
         try:
             rows = await shadow.Directory(mm_a).list()
         finally:
