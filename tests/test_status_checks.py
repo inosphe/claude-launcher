@@ -210,6 +210,66 @@ def test_the_report_route_writes_off_the_loop_and_the_hooks_return_to_it(home, t
     assert loop_idents[0] in hooked, "the report's change hook must run on the loop thread"
 
 
+def test_concurrent_reports_keep_every_session(home, monkeypatch):
+    """Two reports at once must not lose each other's answers.
+
+    ``report`` rewrites the whole status-check document from a snapshot it
+    read first. While it ran on the event loop the two writers could not
+    overlap; it now runs in a worker thread (claunch-0ephi.16), so the
+    read-modify-write needs one lock across both writers
+    (``status_checks._write_lock``). Without it the second writer's
+    ``atomic.replace`` drops the first session's answers -- the first writer
+    is parked inside ``_write`` here, so the losing order is forced rather
+    than left to timing.
+
+    Mutation: removing the ``with _write_lock:`` from ``report`` makes the
+    second thread finish while the first is parked (``b.is_alive()`` false)
+    and leaves only ``sA`` in the file.
+    """
+    status_checks.set_entries([{"name": "Tests", "question": "Tests passed?"}])
+    preset = status_checks.entries()[0]
+
+    real_write = status_checks._write
+    entered, release = threading.Event(), threading.Event()
+    first = []
+
+    def gated_write(data):
+        if not first:
+            first.append(True)
+            entered.set()
+            # A generous bound: the test thread releases this in a finally.
+            assert release.wait(15.0), "the first writer was never released"
+        return real_write(data)
+
+    monkeypatch.setattr(status_checks, "_write", gated_write)
+
+    errors = []
+
+    def report_as(name):
+        try:
+            status_checks.report(name, [{"id": preset["id"], "answer": "yes"}])
+        except BaseException as exc:  # surfaced by the assertion below
+            errors.append(exc)
+
+    a = threading.Thread(target=report_as, args=("sA",), daemon=True)
+    b = threading.Thread(target=report_as, args=("sB",), daemon=True)
+    a.start()
+    try:
+        assert entered.wait(10.0), "the first report never reached its write"
+        b.start()
+        b.join(0.5)
+        # The first writer holds the lock while parked; a second report that
+        # ignores it would already be done.
+        assert b.is_alive(), "the second report must wait for the first writer"
+    finally:
+        release.set()
+        a.join(10.0)
+        b.join(10.0)
+
+    assert not errors, errors
+    assert set(status_checks._read()["reports"]) == {"sA", "sB"}
+
+
 def test_status_checks_mcp_reads_and_reports_only_its_session(monkeypatch):
     class Client:
         def __init__(self):

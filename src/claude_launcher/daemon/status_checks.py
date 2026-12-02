@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import List
@@ -84,6 +85,20 @@ def _clean_reports(rows) -> dict:
     return clean
 
 
+#: Serializes the read-modify-write of the status-check file. ``report`` and
+#: ``set_entries`` both rewrite the whole document from a snapshot they read
+#: first, so one lock has to span both. ``briefing._write_lock`` is the same
+#: shape; here a second writer is not merely wasteful -- the later
+#: ``atomic.replace`` drops the other writer's changes. While ``report`` ran
+#: on the event loop the two writers could not overlap; it now runs in a
+#: worker thread (claunch-0ephi.16), so without this lock two concurrent
+#: reports each keep their own snapshot and one session's answers silently
+#: disappear. Readers (``entries``/``session_entries``/``digests``) stay
+#: lock-free: ``atomic.replace`` swaps the file in whole, so they never see
+#: a half-written document.
+_write_lock = threading.Lock()
+
+
 def _read() -> dict:
     path = paths.status_checks_json()
     try:
@@ -121,9 +136,10 @@ def entries() -> List[dict]:
 
 
 def set_entries(rows) -> List[dict]:
-    data = _read()
-    data["presets"] = rows
-    return _write(data)["presets"]
+    with _write_lock:
+        data = _read()
+        data["presets"] = rows
+        return _write(data)["presets"]
 
 
 def session_entries(session: str, *, enabled_only: bool = False) -> List[dict]:
@@ -167,27 +183,30 @@ def _index_answers(session: str, presets: dict, incoming: dict, at: str, *, noti
 
 def report(session: str, answers: list, *, notify: bool = True) -> List[dict]:
     """Record one agent's current Y/N answers for enabled presets."""
-    data = _read()
-    enabled = {row["id"] for row in data["presets"] if row["enabled"]}
-    incoming = {}
-    for item in answers:
-        if not isinstance(item, dict):
-            raise ValueError("each status-check answer must be an object")
-        preset_id = str(item.get("id") or "").strip()
-        answer = str(item.get("answer") or "").lower()
-        if preset_id not in enabled:
-            raise ValueError(f"no enabled status check named {preset_id!r}")
-        if answer not in ("yes", "no"):
-            raise ValueError("a status-check answer must be 'yes' or 'no'")
-        incoming[preset_id] = answer
-    if not incoming:
-        raise ValueError("at least one status-check answer is required")
-    reports = data["reports"].setdefault(session, {})
-    at = _now()
-    for preset_id, answer in incoming.items():
-        reports[preset_id] = {"answer": answer, "reported_at": at, "source": "agent"}
-    _write(data)
-    presets = {p["id"]: p for p in data["presets"]}
+    with _write_lock:
+        data = _read()
+        enabled = {row["id"] for row in data["presets"] if row["enabled"]}
+        incoming = {}
+        for item in answers:
+            if not isinstance(item, dict):
+                raise ValueError("each status-check answer must be an object")
+            preset_id = str(item.get("id") or "").strip()
+            answer = str(item.get("answer") or "").lower()
+            if preset_id not in enabled:
+                raise ValueError(f"no enabled status check named {preset_id!r}")
+            if answer not in ("yes", "no"):
+                raise ValueError("a status-check answer must be 'yes' or 'no'")
+            incoming[preset_id] = answer
+        if not incoming:
+            raise ValueError("at least one status-check answer is required")
+        reports = data["reports"].setdefault(session, {})
+        at = _now()
+        for preset_id, answer in incoming.items():
+            reports[preset_id] = {"answer": answer, "reported_at": at, "source": "agent"}
+        _write(data)
+        presets = {p["id"]: p for p in data["presets"]}
+    # Indexing opens SQLite, which is slow; it runs after the document lock
+    # is released (it is a derived store and already swallows its failures).
     _index_answers(session, presets, incoming, at, notify=notify)
     return session_entries(session, enabled_only=True)
 
