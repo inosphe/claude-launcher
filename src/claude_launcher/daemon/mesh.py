@@ -10072,7 +10072,7 @@ class MeshManager:
         token: str,
         base: int,
         messages: List[dict],
-        members: List[dict],
+        members: List[Union[dict, Member]],
         policy,
         nudges: List[dict],
         peers: Optional[List[str]] = None,
@@ -10168,10 +10168,15 @@ class MeshManager:
             )
         if members:
             # The roster is authoritative: adopt it wholesale, keeping local
-            # delivery cursors for members that still exist.
+            # delivery cursors for members that still exist. A ``Member`` is
+            # already built -- the HTTP handler builds them on a worker
+            # thread so the loop does not (claunch-noib2); a direct caller
+            # hands over the bare dicts.
             adopted: Dict[str, Member] = {}
             for docm in members:
-                if isinstance(docm, dict) and docm.get("handle"):
+                if isinstance(docm, Member):
+                    adopted[docm.handle] = docm
+                elif isinstance(docm, dict) and docm.get("handle"):
                     member = Member.from_dict(docm)
                     adopted[member.handle] = member
             removed = [h for h in mesh.cursors if h not in adopted]

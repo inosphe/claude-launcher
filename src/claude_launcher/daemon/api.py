@@ -141,7 +141,9 @@ from .harness import PI_HARNESS, HarnessError, SessionDef, carries_opening, chec
 from . import score_goal
 from .manager import MAX_NOTE, ManagerError, MemoryRefused, SessionManager
 from . import mesh as mesh_mod
-from .mesh import MeshBusy, MeshConflict, MeshError, MeshManager, PolicyConflict
+from .mesh import (
+    Member, MeshBusy, MeshConflict, MeshError, MeshManager, PolicyConflict,
+)
 from .session import STATUS_IDLE, KeyboardHeld, SessionGone
 from . import session as session_mod
 from . import gate_registry
@@ -14537,13 +14539,19 @@ async def h_peer_send(request: web.Request) -> web.Response:
 
 
 async def h_peer_sync(request: web.Request) -> web.Response:
-    body = await _json_body(request)
+    body = await _json_body_off_loop(request)
     try:
         base = int(body.get("base") or 0)
     except (TypeError, ValueError):
         return json_error(400, "'base' must be an integer")
     messages = body.get("messages")
     members = body.get("members")
+    if isinstance(members, list) and members:
+        # Built on a worker thread; ``peer_sync_accept`` adopts both forms
+        # (a direct caller still passes the bare dicts). A roster whose every
+        # entry is unreadable converts to no roster, which leaves ours
+        # alone -- a body we cannot read is not a mesh that emptied.
+        members = await asyncio.to_thread(_member_objects, members)
     nudges = body.get("nudges")
     peers = body.get("peers")
     links = body.get("links")
@@ -26142,4 +26150,46 @@ async def _json_body(request: web.Request) -> dict:
         body = await request.json()
     except Exception:
         return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _decode_json(raw: bytes):
+    """Parse a request body; a broken one is no body at all."""
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _member_objects(docs) -> list:
+    """``Member`` records from a sync body's roster, built off the loop.
+
+    The authority sends the whole roster on every sync -- 4,661 ``Member``
+    objects for the ``claunch`` mesh -- and building them on the loop was
+    sampled holding it for 2.8 s on 2026-12-02 03:57. ``Member.from_dict``
+    reads nothing shared, so it runs on a worker thread; the loop only
+    adopts what comes back (claunch-noib2).
+    """
+    return [
+        Member.from_dict(doc) for doc in docs
+        if isinstance(doc, dict) and doc.get("handle")
+    ]
+
+
+async def _json_body_off_loop(request: web.Request) -> dict:
+    """``_json_body`` for a handler whose body can be megabytes.
+
+    A peer sync that carries the roster sends every member -- 1.8 MB for the
+    4,661-member ``claunch`` mesh -- and ``request.json()`` parses that on the
+    event loop (a 2.5 MB body was sampled holding the loop for 1.9 s on
+    2026-12-02). The parse yields plain data, so it runs on a worker thread
+    and only the result comes back to the loop (claunch-noib2).
+    """
+    try:
+        raw = await request.read()
+    except Exception:
+        return {}
+    if not raw:
+        return {}
+    body = await asyncio.to_thread(_decode_json, bytes(raw))
     return body if isinstance(body, dict) else {}
