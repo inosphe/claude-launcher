@@ -787,6 +787,11 @@ data:
   # 두 자리에서 재면 두 값이 갈리는 순간이 생긴다.
   landing_target: {code: null, stdout: null, stderr: null, value: null, selected: null}
   preflight: {code: null, stdout: null, stderr: null, value: null, selected: null}
+  # claunch-6h3qc: 착지 라우팅(integration-gate-route)이 면제를 판정할 때 읽는
+  # "지금" 값이다. 진입 값(data.landing_target)은 리뷰·재시도를 지나며 낡을 수
+  # 있으므로, 라우팅 직전에 같은 게이트를 한 번 더 재서 이 이름으로 묶는다.
+  # 모양은 위 결속 규약 그대로 {code, stdout, stderr, value?, selected?}다.
+  landing_target_now: {code: null, stdout: null, stderr: null, value: null, selected: null}
   work_report: {}
   # 이 런의 리뷰 보고 쓰레드 (claunch-ui7wj): review-report-thread가 열고
   # peer-review ask의 `invite`가 질문을 받는 리뷰어를 그 순간 손님으로 세운다
@@ -5445,6 +5450,29 @@ nodes:
       ok: {}
     effects: [fs.read, board.write, git.branch]
 
+  # claunch-6h3qc: 착지 라우팅이 면제를 "지금" 값으로 판정하게 하는 재조회다.
+  # 진입의 landing_target은 리뷰·재시도를 지나며 낡을 수 있다 — 리더가 회차
+  # 도중 emergency_merge를 끄거나 use_preview_test를 켜면 그 런은 다시 재야
+  # 한다. request-cycle의 integration-landing-target cond가 merge_gate.code == 1
+  # 일 때만 부른다(그 밖의 갈래는 이 값을 읽지 않으므로 데몬 호출을 늘리지
+  # 않는다). exit 1·2도 노드를 죽이지 않고 code로 남는다 — 모르면 면제로 보지
+  # 않는다. --repo는 주지 않는다: 이 세션의 체크아웃을 재는 것이 진입 값과
+  # 같은 대상이다(작업 위치가 옮겨진 런은 진입 값도 그 위치에서 쟀다).
+  landing-target-now:
+    title: 수신자 면제 값 다시 읽기 (엔진)
+    executor: [engine]
+    effects: [process.run]
+    do:
+      - run:
+          cmd: ["'claunch'", "'gate'", "'landing-target'", "'--json'",
+                "'--deferred-wait'", "'0'"]
+          into: landing_target_now
+          parse: json
+          select: {path: base.branch, default: "''"}
+          allow_exit: [0, 1, 2]
+          timeout: 120
+        at: enter
+
   rebase:
     title: 정렬 (리뷰 전 — 충돌이면 rebase)
     prompt: |
@@ -6031,6 +6059,21 @@ nodes:
       무엇이 안 읽혔는지 먼저 확인하고(대상 fetch, upstream) 고칠 수 없으면
       그 이유를 evidence에 적어 `retry`로 보고한다.
 
+      ── 수신자 면제 (claunch-6h3qc) ──
+      착지 라우팅은 면제를 진입 값이 아니라 **라우팅 시점에 다시 읽은**
+      landing-target 답(`data.landing_target_now`, integration-landing-target이
+      merge_gate 1에서 방금 잰 값)으로 판정한다. 그 값이 exit 0이고
+      `use_preview_test=false` 또는 `emergency_merge=true`이면 그 런은
+      re-measure(1)에서 이 스텝에 오지 않는다 — 프리뷰 머지 없이 곧바로
+      요청으로 가고, 증거 묶음의 `preview skip:` 줄이 그 부재의 근거다
+      (integration-request 프롬프트). 면제된 리더는 착지 트리 측정을 읽지
+      않으므로 다시 재는 것이 요청만 늦춘다.
+      이 스텝에 들어왔다는 것은 셋 중 하나다: 지금 값이 면제가 아니다(진입
+      때는 면제였는데 리더가 회차 도중 값을 껐다 — 그때는 다시 재는 것이
+      맞다), 게이트가 판정 불가다(exit 1·2), 또는 merge-ready가 cannot
+      tell(2)이다. 앞의 둘에서 1이면 위 re-measure 절차대로 재측정하고,
+      면제였다가 해제된 경우라는 사실과 읽은 값을 evidence에 적는다.
+
       ── re-measure(1): 프리뷰 머지 위 재측정 ──
       리뷰는 끝났고 tip은 리뷰어가 승인한 그대로다. 대상은 움직였지만 병합은
       깨끗하다. 브랜치는
@@ -6135,6 +6178,10 @@ nodes:
     done_when: |
       현재 tip과 대상, 증거의 적용 범위와 검증 결과가 보고에 있고, 변경으로
       증거가 낡았으면 retry다. 실행 중인 측정의 결과를 완료된 수치로 쓰지 않는다.
+      수신자 면제가 풀려(진입 때 면제였는데 라우팅 시점 값이 면제가 아님)
+      이 스텝이 섰으면 그 사실과 읽은 `use_preview_test`·`emergency_merge`가
+      보고에 있다. 면제가 유지된 런은 이 스텝에 오지 않고, 그 런의 요청
+      증거 묶음에 `preview skip:` 줄이 있다(claunch-6h3qc).
     returns:
       ok: {state: str, tip: str, target: str, evidence: str}
     # git.commit: 프리뷰 머지 커밋(임시 worktree의 merge --no-ff). git.rebase는
@@ -6197,22 +6244,29 @@ nodes:
         리더 — claunch-0ka8c) 묶음 첫머리에 「relation: stacked였으나 <demoted의
         사유>로 리더 큐로 라우팅(independent로 강등)」 한 줄을 싣는다. 받는
         리더가 이 요청이 부모의 스택을 거치지 않았다는 것을 그 줄로 안다.
-        같은 출력의 `use_preview_test`·`emergency_merge`(수신자의 값)를 이 회차
-        진입이 읽은 값(`${data.landing_target.value.use_preview_test}` /
+        **이 자리에서** `claunch gate landing-target --json --deferred-wait 0`을
+        다시 실행해 그 출력의 `use_preview_test`·`emergency_merge`(수신자의
+        지금 값)를 이 회차 진입이 읽은 값
+        (`${data.landing_target.value.use_preview_test}` /
         `${data.landing_target.value.emergency_merge}`, claunch-cevpi)과
-        견준다. 다르면 재측정하지 않고 묶음에 「preview 면제 값 변동: 진입
-        <a> → 착지 <b>」 한 줄만 싣는다 — 무엇을 잴지는 워커가 정했고, 트레인
-        편성은 창 시점의 리더 값이 정한다(재측정·되돌림은 트레인 경로의 몫).
-      - 이 회차가 수신자 면제로 착지 트리 측정을 건너뛰었으면(measure=
-        `${data.tests_measure.measure}`가 `targeted`이고 진입 답의
-        `use_preview_test`가 false이거나 `emergency_merge`가 true) 면제 근거를
-        한 줄로 싣는다: 「preview skip: ${data.landing_target.value.owner}
-        use_preview_test=${data.landing_target.value.use_preview_test}
-        emergency_merge=${data.landing_target.value.emergency_merge} (입력 읽은 시각
-        ${data.landing_target.value.preview_read_at}, 게이트 exit
-        ${data.landing_target.code}) — 리더가 착지 전 측정 면제」. 심사자가 이
-        줄로 「왜 착지 트리 측정이 없는지」를 판정한다 — 면제된 회차의 측정
-        부재는 누락이 아니다.
+        견준다. 다시 실행하지 않으면 진입 값을 진입 값과 비교하게 되어 이
+        줄이 서지 않는다. 다르면 재측정하지 않고 묶음에 「preview 면제 값
+        변동: 진입 <a> → 착지 <b>」 한 줄만 싣는다 — 무엇을 잴지는 워커가
+        정했고, 트레인 편성은 창 시점의 리더 값이 정한다(재측정·되돌림은
+        트레인 경로의 몫).
+      - 이 회차가 수신자 면제로 착지 트리 측정을 건너뛰었으면 면제 근거를
+        한 줄로 싣는다. 그 판정은 둘 중 하나다: (a) 진입 계산
+        (`${data.tests_measure.measure}`)이 `targeted`인데 답이 면제다 —
+        회차의 preview 측정을 건너뛰었다(claunch-cevpi). (b) `merge_gate`
+        exit가 1이고 위에서 다시 읽은 답이 면제다 — 착지 구간 프리뷰 재측정을
+        건너뛰고 요청으로 왔다(claunch-6h3qc). 줄:
+        「preview skip: use_preview_test=<값> emergency_merge=<값>
+        read_at=<preview_read_at> merge-ready exit ${data.merge_gate.code} —
+        수신자가 착지 전 측정을 면제해 프리뷰 재측정을 하지 않음」. 값과
+        read_at은 위에서 다시 실행한 출력에서 옮기고(다시 실행하지 못했으면
+        진입 답 `${data.landing_target.value}`), 어느 값 때문에 면제됐는지가
+        그 줄에 그대로 남는다. 심사자가 이 줄로 「왜 착지 트리 측정이 없는지」를
+        판정한다 — 면제된 회차의 측정 부재는 누락이 아니다.
       - 리뷰 판정이 누구에 의한 것인지 — `flow_status(results=['peer-review'])`의
         `result['peer-review'].value.by`를 본다. 응답자의 핸들이면 묶음에
         「리뷰: REVIEWED: pass @ <tip> (<핸들>, peer-review <ask id>)」를
@@ -10843,6 +10897,16 @@ procedures:
                         # 않고 리뷰로 보낸다. 그 재측정은 여기(integration-validation)서
                         # 리뷰가 끝난 tip으로 한 번 한다(claunch-ary2g).
                         - {id: integration-measure, call: merge-measure, bind: merge_gate}
+                        # claunch-6h3qc: 면제 판정은 진입 값이 아니라 지금 값으로
+                        # 한다. merge_gate가 1일 때만 다시 잰다 — 0·3·5는 아래
+                        # 갈래가 이 값을 읽지 않고, 2(판정 불가)는 면제로 보지
+                        # 않는 종전 규칙이다. 리더가 회차 도중 면제를 껐으면
+                        # 이 값이 그 사실을 싣고, 아래 else가 검증을 세운다.
+                        - id: integration-landing-target
+                          cond:
+                            - if: "$data.merge_gate.code == 1"
+                              then: landing-target-now
+                            - else: []
                         - id: integration-gate-route
                           cond:
                             # 5: 이미 착지했다 / 3: 충돌 — 둘 다 submit을 다시 연다.
@@ -10854,7 +10918,18 @@ procedures:
                             # 없으므로 검증 race를 세우지 않고 바로 요청으로 간다.
                             - if: "$data.merge_gate.code == 0"
                               then: []
-                            # 1(기준선 이동, 병합 깨끗)·2(판정 불가): 프리뷰를 만들고 잰다.
+                            # claunch-6h3qc: 수신자(리더)가 착지 전 측정을 면제한
+                            # 런은 1(기준선 이동, 병합 깨끗)에서도 프리뷰 머지를
+                            # 만들지 않는다 — 면제된 리더는 착지 트리 측정을 읽지
+                            # 않으므로 다시 재는 것이 요청만 늦춘다. 판정은 위에서
+                            # 방금 다시 잰 landing_target_now의 **지금** 값으로
+                            # 한다(진입 값이 아니다): 면제가 해제됐거나 게이트가
+                            # 판정 불가(exit 1·2)면 아래 else로 내려가 종전대로
+                            # 재측정한다. 요청 증거 묶음의 `preview skip:` 줄이
+                            # 그 부재의 근거다(integration-request 프롬프트).
+                            - if: "$data.merge_gate.code == 1 and $data.landing_target_now.code == 0 and $data.landing_target_now.value != null and ($data.landing_target_now.value.use_preview_test == false or $data.landing_target_now.value.emergency_merge == true)"
+                              then: []
+                            # 2(판정 불가)·비면제 1·값이 바뀐 1: 프리뷰를 만들고 잰다.
                             # 재측정 중 사람의 생략은 헤더바 판정으로 읽는다
                             # (integration-validation 프롬프트, claunch-az237.8.1).
                             - else:
