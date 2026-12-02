@@ -45,7 +45,10 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set,
 import yaml
 
 from .. import atomic, digests, projects, prompt_packs
-from . import delivery_strategy, loops, mesh_ops, mesh_policy, mesh_roles, paths, wire
+from . import (
+    delivery_strategy, loops, mesh_defs, mesh_ops, mesh_policy, mesh_roles,
+    paths, wire,
+)
 from . import mesh_strategy
 from .mesh_index import MeshIndex
 from .mesh_strategy import LinkStrategy, MemberFacts
@@ -2186,6 +2189,11 @@ class MeshManager:
         #: single opening block. Held only for the length of one join call.
         self._brief_deferred: set = set()
         self._started = False
+        #: The definition-file writer, once :meth:`start` has run. Before
+        #: that (a boot, most tests) :meth:`_persist_def` writes inline:
+        #: nothing is running that a write could hold up, and a caller that
+        #: reads the file next must find it there (claunch-noib2).
+        self._defs: Optional[mesh_defs.DefWriter] = None
         #: Federation wiring, set by the daemon entrypoint once the uplink
         #: exists. ``machine`` is this daemon's relay name — the machine-level
         #: qualifier in global addresses like ``work-pc/s0``; empty means no
@@ -3098,10 +3106,32 @@ class MeshManager:
     def start(self) -> None:
         """Spawn delivery workers (requires a running event loop)."""
         self._started = True
+        # Definition writes move behind their own thread from here on: a
+        # sync carrying the whole roster rewrote a megabytes-large mesh.json
+        # on the loop (claunch-noib2). Boot-time persists (load_all's
+        # migrations) ran before this and stay synchronous.
+        if self._defs is None:
+            self._defs = mesh_defs.DefWriter()
+            self._defs.start()
         for name in self._meshes:
             self._ensure_worker(name)
 
+    def flush_defs(self, timeout: float = mesh_defs.FLUSH_TIMEOUT) -> bool:
+        """Wait for definition writes that have been handed to the writer.
+
+        For a caller that reads ``mesh.json`` right after a change (a test),
+        a shutdown (which is a restart's last write), or a directory move.
+        Returns ``True`` when nothing is left pending.
+        """
+        writer = self._defs
+        return True if writer is None else writer.flush(timeout)
+
     async def shutdown(self) -> None:
+        # Before the delivery workers stop: their last state changes are
+        # definition writes too, and the successor boots from this file.
+        writer, self._defs = self._defs, None
+        if writer is not None:
+            await asyncio.to_thread(writer.close)
         for task in self._workers.values():
             task.cancel()
         for task in self._workers.values():
@@ -3262,6 +3292,8 @@ class MeshManager:
         # timestamp suffix so a recreated mesh starts clean.
         d = self._mesh_dir(mesh.name)
         self._dirs.pop(mesh.name, None)
+        # A pending write would recreate the directory this is retiring.
+        self.flush_defs()
         if d.is_dir():
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             try:
@@ -8858,6 +8890,9 @@ class MeshManager:
         old_dir = self._mesh_dir(old_key)
         self._dirs.pop(old_key, None)
         new_dir = self._mesh_root() / new_key
+        # A write still queued for the old path would recreate it beside the
+        # moved directory; flush first so the move is the last word.
+        self.flush_defs()
         try:
             if old_dir.is_dir() and not new_dir.exists():
                 old_dir.rename(new_dir)
@@ -10037,7 +10072,7 @@ class MeshManager:
         token: str,
         base: int,
         messages: List[dict],
-        members: List[dict],
+        members: List[Union[dict, Member]],
         policy,
         nudges: List[dict],
         peers: Optional[List[str]] = None,
@@ -10133,21 +10168,40 @@ class MeshManager:
             )
         if members:
             # The roster is authoritative: adopt it wholesale, keeping local
-            # delivery cursors for members that still exist.
+            # delivery cursors for members that still exist. A ``Member`` is
+            # already built -- the HTTP handler builds them on a worker
+            # thread so the loop does not (claunch-noib2); a direct caller
+            # hands over the bare dicts.
             adopted: Dict[str, Member] = {}
             for docm in members:
-                if isinstance(docm, dict) and docm.get("handle"):
+                if isinstance(docm, Member):
+                    adopted[docm.handle] = docm
+                elif isinstance(docm, dict) and docm.get("handle"):
                     member = Member.from_dict(docm)
                     adopted[member.handle] = member
-            for handle in list(mesh.cursors):
-                if handle not in adopted:
-                    mesh.cursors.pop(handle, None)
-                    mesh._first_pending.pop(handle, None)
-                    mesh.dismissed.pop(handle, None)
-                    mesh.discarded.pop(handle, None)
+            removed = [h for h in mesh.cursors if h not in adopted]
+            # ``dismissed``/``discarded`` ride only the snapshot, so their
+            # loss for a departing member still needs one (see below).
+            had_lists = any(
+                mesh.dismissed.get(h) or mesh.discarded.get(h) for h in removed
+            )
+            for handle in removed:
+                mesh.cursors.pop(handle, None)
+                mesh._first_pending.pop(handle, None)
+                mesh.dismissed.pop(handle, None)
+                mesh.discarded.pop(handle, None)
             mesh.members = adopted
             self._persist_def(mesh)
-            self._persist_cursors(mesh)
+            # The sync carries the roster every time, but the cursor snapshot
+            # only changes when a member left. Rewriting it whole here was a
+            # 439 KB write on the loop per sync -- sampled for 1.11 s at
+            # 14:23:15 on 2026-12-02 (claunch-noib2). Name the keys that
+            # moved instead; the append journal is the hot path's contract
+            # (claunch-ddewf.1).
+            if had_lists:
+                self._persist_cursors(mesh)
+            elif removed:
+                self._persist_cursors(mesh, changed={"members": removed})
         # The authority wired a join or an edge and told only its own
         # members; ours learn it here, from the table it just sent.
         self._tell_reached(mesh, lone, before)
@@ -10688,7 +10742,10 @@ class MeshManager:
                 pass
             status.update({"ok": True, "error": None, "retry_at": 0.0,
                            "backoff": 0.0, "last_sync": now})
-            self._persist_cursors(mesh)
+            # One link cursor moved: a journal line, not the whole snapshot
+            # (claunch-noib2 -- the snapshot write is what a sync must not
+            # pay; claunch-ddewf.1 is the journal's contract).
+            self._persist_cursors(mesh, changed={"links": [machine]})
             return "resync"
         mesh.link_cursors[machine] = cursor + len(msgs)
         status.update({"ok": True, "error": None, "retry_at": 0.0,
@@ -10732,7 +10789,11 @@ class MeshManager:
                 # said; the worker's next pass does the sending, since we are
                 # inside a flush and must not start another.
                 mesh.roster_version += 1
-        self._persist_cursors(mesh)
+        # Only this machine's link cursor moved; everything else that
+        # changed here (remote lineage, activity) is not in the snapshot.
+        # The whole-file rewrite this replaces was the sync's own cost, on
+        # every successful sync, per guest (claunch-noib2).
+        self._persist_cursors(mesh, changed={"links": [machine]})
         if msgs:
             log.info(
                 "mesh %r: synced %d message(s) to guest %r",
@@ -12900,9 +12961,16 @@ class MeshManager:
                    if mesh.roles_version else {}),
             }
             path = d / "mesh.json"
-            with atomic.scratch(path) as tmp:
-                tmp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
-                atomic.replace(tmp, path)
+            # Serialised here, written elsewhere. The document is built and
+            # encoded on this thread because only this thread may read the
+            # live mesh; the text crosses to the writer thread as an
+            # immutable string (claunch-noib2).
+            text = json.dumps(doc, indent=2)
+            writer = self._defs
+            if writer is None:
+                mesh_defs.write_def(path, text)
+            else:
+                writer.submit(path, text)
         except OSError as exc:
             log.warning("mesh %r: cannot persist definition: %s", mesh.name, exc)
 
