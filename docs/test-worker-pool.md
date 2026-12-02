@@ -657,9 +657,19 @@ worker가 가져갈 커밋은 요청이 스스로 보고한다. 요청마다 클
 - 프리뷰 테스트(`tools/preview_land.py`)와 지연 스윕은 같은 경로를 쓴다: grant를 먼저 잡지 않고
   `changed_tests`/`sweep.py`가 자기 요청을 큐에 세우므로 그 체크아웃(detached HEAD의 로컬 커밋이나
   병합한 작업 트리)의 측정 ref가 worker에 실려 간다. 병합 트레인의 측정(`MergeTrainClock`,
-  `--train`)은 아직 이 경로를 타지 않는다: `merge_train.run_train`이 borrow 인자 없이 grant를
-  먼저 잡고 그 grant의 환경을 도구에 넘기므로, 안쪽 `changed_tests`의 acquire는 그 grant를 그대로
-  돌려받아 큐에 서지 않고 ref도 만들어지지 않는다(claunch-i5bqz.19.1이 연결한다).
+  `--train`)도 같은 경로를 탄다(claunch-i5bqz.19.1): `merge_train.run_train`은 트레인 전체 grant를
+  잡지 않고, 도구의 환경에 요청 기본값(`CLAUNCH_WINDOW_PRIORITY=-1`·`CLAUNCH_WINDOW_WAIT`·
+  `CLAUNCH_WINDOW_MAX_WORKERS`)과 `CLAUNCH_WINDOW_REQUESTED_BY=merge-train`을 싣는다. 접두 후보마다
+  안쪽 `changed_tests`의 acquire가 자기 요청을 큐에 세우고, 그 작업 트리는 깨끗하며 HEAD가 병합
+  커밋이므로 측정 ref는 그 커밋이다(원격 브랜치에 없는 로컬 커밋이 `refs/claunch/pool/<job id>`로
+  push되고 job이 끝나면 지워진다). 우선순위 -1, 폭, 요청자 이름은 예전 grant와 같고, 같은 저장소에서
+  트레인이 하나만 도는 규칙은 클럭의 `pick`이 정한다. 요청 기본값은 그 요청 하나에만 쓰이고 측정
+  pytest의 환경에는 넘어가지 않는다(`WindowGrant.child_env`). 로컬 우선 규칙(`pool_targeted_after`)은
+  그대로라서 접두 요청은 그 시간 동안 로컬 grant를 기다린 뒤 worker 후보가 된다. worker 인프라 실패
+  (lease 종료·`error` 결과·claim timeout)는 요청을 window queue로 돌려 로컬 grant로 실행하므로 트레인이
+  빨갛게 되지 않는다. 영수증의 `grants`가 경로(`per-prefix`/`train-wide`)와 접두별 실행 위치·제외된 알려진
+  실패 수(`train-window:` 줄)를 싣는다. `test_window.py`에 요청 기본값 env가 없는 체크아웃은 예전의
+  트레인 전체 grant 경로를 쓴다(`merge_train.supports_window_env`).
   `use_preview_test=false`·`emergency_merge=true`의 기존 동작은 바뀌지 않는다.
 - 비용(실측, 2026-12-02, 이 저장소, 변경이 있는 작업 트리): 스냅샷 생성은 `acquire`당 0.30 s
   (콜드 캐시 첫 회 1.0 s)이고 풀에 worker가 없어도 든다. 깨끗한 트리는 `git status`만 든다.

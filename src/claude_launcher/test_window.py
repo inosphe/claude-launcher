@@ -62,6 +62,17 @@ WINDOW_POOL_ENV = "CLAUNCH_WINDOW_POOL"
 #: the untracked files out of a snapshot.
 WINDOW_REF_ENV = "CLAUNCH_WINDOW_REF"
 WINDOW_SNAPSHOT_UNTRACKED_ENV = "CLAUNCH_WINDOW_SNAPSHOT_UNTRACKED"
+#: What a caller that cannot pass keywords asks the window for (claunch-i5bqz.19.1):
+#: the merge train's runner sets them for ``tools/preview_land.py --train``, whose
+#: ``changed_tests.py`` then queues one request per prefix. ``acquire`` reads them
+#: as defaults only: a caller's own ``priority``, ``wait`` (anything but the
+#: default) and ``workers`` win, and ``workers`` is capped, not raised. They stop
+#: at the request: ``WindowGrant.child_env`` removes them from the environment of
+#: the pytest it covers, so a test that calls ``acquire`` keeps its own defaults.
+WINDOW_PRIORITY_ENV = "CLAUNCH_WINDOW_PRIORITY"
+WINDOW_WAIT_ENV = "CLAUNCH_WINDOW_WAIT"
+WINDOW_MAX_WORKERS_ENV = "CLAUNCH_WINDOW_MAX_WORKERS"
+REQUEST_DEFAULT_ENVS = (WINDOW_PRIORITY_ENV, WINDOW_WAIT_ENV, WINDOW_MAX_WORKERS_ENV)
 #: Set by a deferrable root on the runner it starts (claunch-az237.8.1):
 #: JSON naming the grant the runner takes instead of acquiring one, and the
 #: done/pid files it writes. Read once and removed from the environment, so
@@ -213,6 +224,8 @@ class WindowGrant:
         env[WINDOW_CLASS_ENV] = self.cls
         env[WINDOW_WORKERS_ENV] = str(self.advisory_n)
         env[WINDOW_REPORT_ENV] = "1"
+        for name in REQUEST_DEFAULT_ENVS:
+            env.pop(name, None)  # the request's defaults end at the request
         window_enforce.apply(env)
         return env
 
@@ -653,6 +666,39 @@ def inherited_grant() -> Optional[WindowGrant]:
     )
 
 
+def _env_number(name: str, cast):
+    """``name`` from the environment as ``cast``-ed, or None when unset or not a number."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = cast(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return value if value == value and value not in (float("inf"), float("-inf")) else None
+
+
+def _with_request_defaults(priority: int, wait: float, workers: int, min_workers: int):
+    """``acquire``'s arguments with the request defaults of the environment
+    (:data:`WINDOW_PRIORITY_ENV` and the others) filled in where the caller said
+    nothing: priority 0, the default wait, a width that is not narrower than the
+    cap. Returns ``(priority, wait, workers, min_workers)``."""
+    if priority == 0:
+        env_priority = _env_number(WINDOW_PRIORITY_ENV, int)
+        if env_priority is not None:
+            priority = env_priority
+    if wait == DEFAULT_WAIT:
+        env_wait = _env_number(WINDOW_WAIT_ENV, float)
+        if env_wait is not None and env_wait > 0:
+            wait = env_wait
+    cap = _env_number(WINDOW_MAX_WORKERS_ENV, int)
+    if cap is not None and cap >= 1:
+        workers = cap if not workers else min(workers, cap)
+        if min_workers:
+            min_workers = min(min_workers, workers)
+    return priority, wait, workers, min_workers
+
+
 #: the local measuring ref the running acquire made, for its wrapper
 _made = threading.local()
 
@@ -766,6 +812,8 @@ def _acquire(
             )
         return inherited
 
+    priority, wait, workers, min_workers = _with_request_defaults(
+        priority, wait, workers, min_workers)
     owner = session or os.environ.get("CLAUNCH_SESSION")
     if os.environ.get(WINDOW_MODE_ENV, "").strip().lower() == "off":
         if priority < 0:

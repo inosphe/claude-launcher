@@ -212,6 +212,33 @@ def _measure(wt: str, base_tip: str, custom: Optional[str],
     return 0
 
 
+def _say_window(n: int, wt: str, custom: Optional[str]) -> None:
+    """``train-window: <n> <where> [excluded <k>]``: where prefix ``n`` ran.
+
+    Each prefix is its own window request (claunch-i5bqz.19.1), so it may have
+    run on a pool worker; the merge-train receipt records the line (``grants``).
+    ``local`` is the answer when the receipt names no remote. A custom
+    measurement has no receipt, and an unreadable one is ``unknown``."""
+    if custom:
+        return
+    where, excluded = "unknown", 0
+    try:
+        ct = _load_merge_ready()._load_changed_tests()
+        best = ct.newest_receipt(Path(wt), ct.worktree_tree(Path(wt)))
+        if best is not None:
+            remote = best.get("remote")
+            if isinstance(remote, dict):
+                where = f"worker:{remote.get('worker') or remote.get('machine') or '?'}"
+            else:
+                where = "local"
+            known = best.get("known_failures")
+            if isinstance(known, dict):
+                excluded = len(known.get("excluded") or [])
+    except Exception:  # noqa: BLE001 - the line is display; a gate verdict never hangs on it
+        pass
+    print(f"train-window: {n} {where} excluded {excluded}")
+
+
 #: ``changed_tests.py``'s exit for "cannot tell".
 GATE_CANNOT_TELL = 2
 
@@ -556,6 +583,7 @@ def _train(repo: str, scratch: str, cands: List[tuple], base_tip: str, base_name
                       file=sys.stderr)
                 return CANNOT_RUN
             code = _measure(wt, below, custom, test_mode, prepared=prepared)
+            _say_window(n, wt, custom)
             if code != 0:
                 print(f"train: {n} - -> {tree} exit {MEASURE_FAILED}")
                 print(f"measure failed: exit {code} on prefix {n} ({name}); "

@@ -110,6 +110,7 @@ ADVANCE_TIMEOUT = 600.0
 PRIORITY = -1
 WORKERS = 1
 
+_WINDOW_LINE = re.compile(r"^train-window:\s+(\d+)\s+(\S+)\s+excluded\s+(\d+)\s*$")
 _LINE = re.compile(r"^train:\s+(\d+)\s+(\S+)\s+->\s+(\S+)\s+exit\s+(-?\d+)\s*$")
 
 
@@ -129,6 +130,17 @@ def parse_lines(text: str) -> List[Dict[str, Any]]:
         n, ref, tree, code = m.groups()
         out.append({"n": int(n), "ref": None if ref == "-" else ref,
                     "tree": None if tree == "-" else tree, "exit": int(code)})
+    return out
+
+
+def parse_window_lines(text: str) -> List[Dict[str, Any]]:
+    """The ``train-window: <n> <where> excluded <k>`` lines: where each prefix ran."""
+    out = []
+    for line in (text or "").splitlines():
+        m = _WINDOW_LINE.match(line.strip())
+        if m:
+            out.append({"n": int(m.group(1)), "where": m.group(2),
+                        "excluded": int(m.group(3))})
     return out
 
 
@@ -296,6 +308,21 @@ def supports_prepare(checkout: str) -> bool:
     except OSError:
         return False
     return '"--prepare"' in text or "'--prepare'" in text
+
+
+def supports_window_env(checkout: str) -> bool:
+    """Whether the checkout's ``test_window`` reads the request-default envs.
+
+    Read from the file, like :func:`supports_prepare`: an older checkout would
+    ignore ``CLAUNCH_WINDOW_PRIORITY`` and queue each prefix at priority 0 as an
+    ordinary run, so the train keeps its own train-wide grant there."""
+    try:
+        text = (Path(checkout) / "src" / "claude_launcher" / "test_window.py").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return all(name in text for name in ("CLAUNCH_WINDOW_PRIORITY", "CLAUNCH_WINDOW_WAIT",
+                                         "CLAUNCH_WINDOW_MAX_WORKERS"))
 
 
 def prepare_argv(command: Sequence[str], base: str, tips: Sequence[str],
@@ -971,27 +998,51 @@ def run_train(store: Store, tid: str, scratch: str, *,
         else:
             env = tool_env(session=train_session(tid))
             env[test_window.WINDOW_REQUESTED_BY_ENV] = PRINCIPAL
-            try:
-                grant = (acquire or test_window.acquire)(
-                    test_window.TARGETED, label=f"merge-train {tid}", session=None,
-                    wait=timeout if window_wait is None else window_wait,
-                    priority=PRIORITY, workers=max(1, int(workers)))
-            except test_window.WindowUnavailable as exc:
-                result = {"exit": 2, "output": f"merge-train: no window grant: {exc}"}
-            else:
-                env = grant.child_env(env)
-                # The tool runs several pytest processes; none of them owns the result.
-                env.pop(test_window.WINDOW_REPORT_ENV, None)
-                receipt["grant"] = {"id": grant.grant_id, "advisory_n": grant.advisory_n,
-                                    "wait_seconds": grant.wait_seconds}
+            wait = timeout if window_wait is None else window_wait
+            if supports_window_env(train["checkout"]):
+                # claunch-i5bqz.19.1: no train-wide grant. Each prefix's own
+                # ``changed_tests`` asks the window for its request, at the
+                # train's priority and width, so a prefix is a request with a
+                # measuring ref (its merge commit) that the pool can take. The
+                # one-train-per-repo rule is the clock's (``pick``), not the
+                # grant's.
+                # An inherited grant would be taken by the inner run as its own
+                # (no queue entry, no ref): the window identity is dropped.
+                env = prepare_env(session=train_session(tid))
+                env[test_window.WINDOW_REQUESTED_BY_ENV] = PRINCIPAL
+                env[test_window.WINDOW_PRIORITY_ENV] = str(PRIORITY)
+                env[test_window.WINDOW_WAIT_ENV] = str(wait)
+                env[test_window.WINDOW_MAX_WORKERS_ENV] = str(max(1, int(workers)))
+                receipt["grants"] = {"mode": "per-prefix", "priority": PRIORITY,
+                                     "workers": max(1, int(workers)), "wait": wait}
                 argv = train_argv(command, train["base"], tips, scratch=train_scratch)
                 receipt["argv"] = argv
                 tool_started = time.time()
+                result = run_tool(argv, cwd=train["checkout"], env=env,
+                                  timeout=timeout + wait * max(1, len(tips)),
+                                  runner=tool_runner)
+            else:
                 try:
-                    result = run_tool(argv, cwd=train["checkout"], env=env, timeout=timeout,
-                                      runner=tool_runner)
-                finally:
-                    grant.release()
+                    grant = (acquire or test_window.acquire)(
+                        test_window.TARGETED, label=f"merge-train {tid}", session=None,
+                        wait=wait, priority=PRIORITY, workers=max(1, int(workers)))
+                except test_window.WindowUnavailable as exc:
+                    result = {"exit": 2, "output": f"merge-train: no window grant: {exc}"}
+                else:
+                    env = grant.child_env(env)
+                    # The tool runs several pytest processes; none of them owns the result.
+                    env.pop(test_window.WINDOW_REPORT_ENV, None)
+                    receipt["grant"] = {"id": grant.grant_id, "advisory_n": grant.advisory_n,
+                                        "wait_seconds": grant.wait_seconds}
+                    receipt["grants"] = {"mode": "train-wide"}
+                    argv = train_argv(command, train["base"], tips, scratch=train_scratch)
+                    receipt["argv"] = argv
+                    tool_started = time.time()
+                    try:
+                        result = run_tool(argv, cwd=train["checkout"], env=env, timeout=timeout,
+                                          runner=tool_runner)
+                    finally:
+                        grant.release()
     # claunch-cg39l (s7431 review): three intervals, each named for what it
     # measures. ``wait_seconds`` is the dwell between the train's creation and
     # the tool's start -- the window queue plus anything else -- and
@@ -1009,6 +1060,8 @@ def run_train(store: Store, tid: str, scratch: str, *,
     # says what was cut. A tail only copy lost a failing prefix's name whenever
     # the failure was printed before the verdicts at the end.
     parsed = parse_lines(result["output"])
+    if isinstance(receipt.get("grants"), dict):
+        receipt["grants"]["prefixes"] = parse_window_lines(result["output"])
     _kept, kept_meta = keep_output(result["output"], RECEIPT_HEAD, RECEIPT_TAIL)
     receipt.update(exit=result["exit"], lines=parsed,
                    output_head=(result["output"] or "")[:RECEIPT_HEAD],
