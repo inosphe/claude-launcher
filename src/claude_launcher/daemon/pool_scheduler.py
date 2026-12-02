@@ -18,17 +18,22 @@ When a request goes (user decisions on claunch-i5bqz.4):
   lent at the next tick.
 * a targeted run stays here first: only one that has waited
   ``pool_targeted_after`` seconds in the queue is lent.
-* a request goes only as a commit: a clean tree whose HEAD is a real commit
-  (no snapshot commit is made), run from the checkout's top, with no
-  ``@file`` argument (a shard's files travel as ``files``).
+* a request goes only as a commit its client reported as a measuring ref
+  (``borrow_info["ref"]``, ``claude_launcher.pool_ref``): HEAD of a clean
+  tree, else a snapshot commit of the working directory. A request without
+  one, one run from a subdirectory of the checkout, or one with an ``@file``
+  argument (a shard's files travel as ``files``) runs here.
 
 What is owed before a worker may fetch it: the commit must be on the remote.
-When no remote-tracking ref contains the recorded head, the session's branch
-is pushed under the same name -- ``<head>:refs/heads/<branch>``, the head the
-request recorded, never ``HEAD`` -- with ``GIT_TERMINAL_PROMPT=0`` and a time
-limit, never forced. A detached HEAD, a protected branch (``master``/
-``main``), a refused or timed-out push: the request runs here, and why is
-kept on its window entry (``pool.refused``). A pushed branch is not deleted.
+Only when a worker is to run the request, its measuring commit is pushed under
+``refs/claunch/pool/<job id>`` -- ``<commit>:<that ref>``, never forced, with
+``GIT_TERMINAL_PROMPT=0`` and a time limit; no branch of the user's is pushed.
+A refused or timed-out push: the request runs here, and why is kept on its
+window entry (``pool.refused``). The ref is deleted when the job ends (a
+result, a give-back, a cancel); a deletion that fails is retried, and a ref
+no request or job accounts for any more is deleted by :meth:`sweep_refs` after
+``pool_ref_grace`` seconds. Nothing outside ``refs/claunch/pool/`` and the
+local ``refs/claunch/window/`` is ever deleted.
 
 What brings a request back to its place in the window queue: a lease the
 worker released, a lease reclaimed for silence or revoked with its worker, a
@@ -54,7 +59,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence
 
-from .. import atomic, store, test_tiers, workspaces
+from .. import atomic, pool_ref, store, test_tiers, workspaces
 from . import pool_baseline, worker_pool
 
 log = logging.getLogger("claunch.daemon.pool_scheduler")
@@ -85,6 +90,9 @@ DEFAULTS = {
     "push_protected": ["master", "main"],
     "push_timeout": 60.0,
     "require_platform": {},
+    "ref_grace": 900.0,
+    "ref_sweep": 300.0,
+    "snapshot_untracked": True,
 }
 
 
@@ -113,6 +121,10 @@ def settings(doc: Optional[dict] = None) -> dict:
         "push_protected": [str(b) for b in protected] if isinstance(protected, list) else [],
         "push_timeout": _num(cfg.get("pool_push_timeout"), DEFAULTS["push_timeout"], floor=1),
         "require_platform": dict(required) if isinstance(required, dict) else {},
+        "ref_grace": _num(cfg.get("pool_ref_grace"), DEFAULTS["ref_grace"], floor=1),
+        "ref_sweep": _num(cfg.get("pool_ref_sweep"), DEFAULTS["ref_sweep"], floor=1),
+        "snapshot_untracked": bool(cfg.get("pool_snapshot_untracked",
+                                           DEFAULTS["snapshot_untracked"])),
     }
 
 
@@ -236,6 +248,15 @@ class PoolScheduler:
         #: (workspace, platform key) -> what a baseline of it runs, from the
         #: sweep or shard request that asked for one (wants/_pass to _baseline_pass)
         self._demand: Dict[tuple, dict] = {}
+        #: remote refs whose job ended, still to delete: {ref, top, remote, since, tries}
+        self.garbage: List[dict] = []
+        #: local window ref -> the checkout it was made in, for the requests
+        #: waiting now (a ref of a request that left is deleted)
+        self._local: Dict[str, str] = {}
+        #: (where, top, ref) -> when it was first seen with no request or job
+        #: accounting for it; sweep_refs deletes it after ``pool_ref_grace``
+        self._orphans: Dict[tuple, float] = {}
+        self._swept_at = 0.0
         self._wake: Optional[asyncio.Event] = None
         self._busy: Optional[asyncio.Lock] = None
         self._load()
@@ -257,11 +278,14 @@ class PoolScheduler:
             self.released_by = {k: [str(w) for w in v]
                                 for k, v in (doc.get("released_by") or {}).items()
                                 if isinstance(v, list)}
+            self.garbage = [g for g in (doc.get("garbage") or []) if isinstance(g, dict)
+                            and g.get("ref") and g.get("top")]
 
     def _save(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         data = json.dumps({"version": 1, "loans": self.loans, "attempts": self.attempts,
-                           "released_by": self.released_by}, ensure_ascii=False)
+                           "released_by": self.released_by,
+                           "garbage": self.garbage}, ensure_ascii=False)
         with atomic.scratch(self.state_path) as tmp:
             tmp.write_text(data, encoding="utf-8")
             atomic.replace(tmp, self.state_path)
@@ -294,10 +318,14 @@ class PoolScheduler:
             return entry["pool"]["refused"]
         if self.attempts.get(entry.get("grant_id") or "", 0) >= self.config()["max_attempts"]:
             return "the pool gave it back too often"
-        if info.get("dirty"):
-            return "the tree has uncommitted changes"
-        if not info.get("head") or not info.get("tree") or not info.get("toplevel"):
-            return "no commit recorded"
+        ref = info.get("ref")
+        if not isinstance(ref, dict) or not ref.get("name") or not ref.get("commit") \
+                or not ref.get("tree") or not info.get("toplevel"):
+            return ("the client reported no measuring ref (CLAUNCH_WINDOW_REF=0, an older "
+                    "client, or a snapshot that could not be made): nothing for a worker to fetch")
+        if ref.get("untracked_total") and not self.config()["snapshot_untracked"]:
+            return (f"its snapshot carries {ref['untracked_total']} untracked file(s) and "
+                    "pool_snapshot_untracked is off")
         if info.get("rel_cwd"):
             return "it runs from a subdirectory of the checkout"
         args = info.get("pytest_args")
@@ -483,12 +511,14 @@ class PoolScheduler:
             self.pool.ack(job_id)
             return
         remote = self.remote_result(job, body)
+        if loan.get("measured"):
+            remote.setdefault("pool", {})["ref"] = loan["measured"]
         self._judge(job, body, remote)
         verdict = self.window.borrow_result(gid, loan["token"], remote)
         if verdict == "unkept":
             return  # the window could not write it; pending_results again next tick
         self.pool.ack(job_id)
-        self.loans.pop(gid, None)
+        self._forget(gid)
         self.attempts.pop(gid, None)
         self.released_by.pop(gid, None)
         self._save()
@@ -534,7 +564,7 @@ class PoolScheduler:
 
     def give_back(self, grant_id: str, reason: str, *, count: bool = True) -> None:
         """Back to its place in the window queue; one attempt more."""
-        loan = self.loans.pop(grant_id, None)
+        loan = self._forget(grant_id)
         if loan is None:
             return
         job_id = loan.get("job_id")
@@ -552,94 +582,234 @@ class PoolScheduler:
         log.info("pool scheduler: %s back in the window queue (%s)", grant_id, reason)
 
     def refuse(self, grant_id: str, reason: str) -> None:
-        """It runs here: no push, nothing for a worker to fetch."""
-        loan = self.loans.pop(grant_id, None)
+        """It runs here: its ref, if pushed, goes with the loan."""
+        loan = self._forget(grant_id)
         if loan is not None:
             self.window.borrow_release(grant_id, loan["token"], f"pool: {reason}")
         self.window.pool_note(grant_id, {"refused": reason})
         self._save()
         log.info("pool scheduler: %s runs here (%s)", grant_id, reason)
 
+    # ---- the refs of loans ------------------------------------------------ #
+
+    @staticmethod
+    def _measured(ref: dict) -> dict:
+        """What a receipt says of the commit a worker ran."""
+        return {"commit": ref.get("commit"), "tree": ref.get("tree"),
+                "snapshot": bool(ref.get("snapshot")),
+                "untracked_total": int(ref.get("untracked_total") or 0)}
+
+    def _forget(self, grant_id: str) -> Optional[dict]:
+        """End a loan: drop it, and queue the deletion of the remote ref its
+        push made."""
+        loan = self.loans.pop(grant_id, None)
+        if loan is not None and loan.get("pushed") and loan.get("top"):
+            self._discard(str(loan["pushed"]), str(loan["top"]))
+        return loan
+
+    def _discard(self, name: str, top: str) -> None:
+        if not any(g["ref"] == name and g["top"] == top for g in self.garbage):
+            self.garbage.append({"ref": name, "top": top, "remote": self.config()["push_remote"],
+                                 "since": self.clock(), "tries": 0})
+            self._save()
+
+    def _delete_remote(self, top: str, remote: str, name: str) -> bool:
+        """Delete ``name`` (under ``refs/claunch/pool/`` only) from ``remote``.
+        True when it is gone, also when it was never there. Blocking (git)."""
+        if not name.startswith(pool_ref.POOL_PREFIX):
+            return False
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
+        try:
+            proc = _git(top, "push", remote, f":{name}", timeout=self.config()["push_timeout"],
+                        env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        said = (proc.stderr or "") + (proc.stdout or "")
+        return proc.returncode == 0 or "remote ref does not exist" in said \
+            or "unable to delete" in said and "does not exist" in said
+
+    async def _collect(self) -> None:
+        """Delete the remote refs of ended jobs; a deletion that fails stays
+        for the next pass (``sweep_refs`` takes what is left)."""
+        kept = []
+        for item in list(self.garbage):
+            done = await asyncio.to_thread(self._delete_remote, item["top"],
+                                           item.get("remote") or self.config()["push_remote"],
+                                           item["ref"])
+            item["tries"] = int(item.get("tries") or 0) + 1
+            if not done and item["tries"] < 5:
+                kept.append(item)
+            elif not done:
+                log.warning("pool scheduler: could not delete %s after %d tries; "
+                            "the ref sweep takes it", item["ref"], item["tries"])
+        if kept != self.garbage:
+            self.garbage = kept
+            self._save()
+
+    # ---- refs nobody accounts for (claunch-i5bqz.19) --------------------- #
+
+    def _repo_tops(self) -> Dict[str, Optional[str]]:
+        """The repositories whose refs are looked at: checkout -> workspace
+        name, one per repository (a workspace's registered path; the checkout
+        of a loan or a waiting request that no workspace owns)."""
+        tops: Dict[str, Optional[str]] = {}
+        for ws in workspaces.list_all():
+            if Path(ws.path).is_dir():
+                tops[ws.path] = ws.name
+        extra = [str(loan["top"]) for loan in self.loans.values() if loan.get("top")]
+        extra += [g["top"] for g in self.garbage]
+        extra += list(self._local.values())
+        for top in extra:
+            if top not in tops and Path(top).is_dir():
+                tops[top] = self.workspace_of(top)
+        seen: Dict[str, str] = {}
+        out: Dict[str, Optional[str]] = {}
+        for top, name in tops.items():
+            root = _common_root(top) or top
+            if root in seen:
+                continue
+            seen[root] = top
+            out[top] = name
+        return out
+
+    def _live_refs(self) -> "tuple[set, set]":
+        """(local window refs, remote pool refs) some request or job accounts for."""
+        local = set()
+        for entry in self.window.borrowable():
+            name = ((entry.get("borrow_info") or {}).get("ref") or {}).get("name")
+            if name:
+                local.add(str(name))
+        remote = {str(loan["pushed"]) for loan in self.loans.values() if loan.get("pushed")}
+        remote |= {g["ref"] for g in self.garbage}
+        return local, remote
+
+    def refs_state(self) -> dict:
+        """Every ``refs/claunch/window/*`` (local) and ``refs/claunch/pool/*``
+        (remote) of the known repositories, each ``live`` (a request or job
+        accounts for it) or ``orphan``. Blocking (git, one ls-remote per
+        repository): run off the loop."""
+        remote_name = self.config()["push_remote"]
+        live_local, live_remote = self._live_refs()
+        now = self.clock()
+        rows: List[dict] = []
+        for top, workspace in self._repo_tops().items():
+            for name in pool_ref.list_local(top):
+                rows.append({"where": "local", "top": top, "workspace": workspace, "ref": name,
+                             "state": "live" if name in live_local else "orphan"})
+            try:
+                proc = _git(top, "ls-remote", remote_name, f"{pool_ref.POOL_PREFIX}*",
+                            timeout=self.config()["push_timeout"],
+                            env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+            except (OSError, subprocess.TimeoutExpired):
+                rows.append({"where": "remote", "top": top, "workspace": workspace, "ref": "",
+                             "state": "unreachable"})
+                continue
+            if proc.returncode != 0:
+                rows.append({"where": "remote", "top": top, "workspace": workspace, "ref": "",
+                             "state": "unreachable"})
+                continue
+            for line in proc.stdout.splitlines():
+                sha, _, name = line.partition("\t")
+                if name.startswith(pool_ref.POOL_PREFIX):
+                    rows.append({"where": "remote", "top": top, "workspace": workspace,
+                                 "ref": name, "sha": sha,
+                                 "state": "live" if name in live_remote else "orphan"})
+        for row in rows:
+            if row["state"] == "orphan":
+                first = self._orphans.setdefault((row["where"], row["top"], row["ref"]), now)
+                row["orphan_for"] = round(now - first)
+        return {"refs": rows, "grace": self.config()["ref_grace"], "remote": remote_name}
+
+    def delete_ref(self, where: str, top: str, name: str) -> bool:
+        """Delete one orphan ref. Blocking (git)."""
+        if where == "local":
+            return pool_ref.delete_local(top, name)
+        return self._delete_remote(top, self.config()["push_remote"], name)
+
+    def sweep_refs(self) -> List[dict]:
+        """Delete the refs nobody accounts for once they were seen so for
+        ``pool_ref_grace`` seconds (a ref may be a push in flight). Returns
+        the rows it deleted. Blocking (git): run off the loop."""
+        state = self.refs_state()
+        now = self.clock()
+        grace = self.config()["ref_grace"]
+        deleted = []
+        for row in state["refs"]:
+            key = (row["where"], row["top"], row["ref"])
+            if row["state"] != "orphan":
+                self._orphans.pop(key, None)
+                continue
+            if now - self._orphans.get(key, now) < grace:
+                continue
+            if self.delete_ref(row["where"], row["top"], row["ref"]):
+                self._orphans.pop(key, None)
+                deleted.append(row)
+                log.info("pool scheduler: deleted orphan %s ref %s", row["where"], row["ref"])
+        present = {(r["where"], r["top"], r["ref"]) for r in state["refs"]}
+        for key in [k for k in self._orphans if k not in present]:
+            self._orphans.pop(key, None)
+        return deleted
+
+    def cleanup_refs(self, refs: "Optional[List[dict]]", *, apply: bool) -> dict:
+        """A person's cleanup: ``refs`` ([{where, top, ref}]) or every orphan
+        (``None``). A ref a request or job accounts for is refused, and so is
+        one that is no pool ref. Without ``apply`` nothing is deleted and the
+        answer says what would be. Blocking (git)."""
+        state = self.refs_state()
+        by_key = {(r["where"], r["top"], r["ref"]): r for r in state["refs"] if r["ref"]}
+        if refs is None:
+            chosen = [r for r in by_key.values() if r["state"] == "orphan"]
+            refused: List[dict] = []
+        else:
+            chosen, refused = [], []
+            for want in refs:
+                row = by_key.get((want.get("where"), want.get("top"), want.get("ref")))
+                if row is None:
+                    refused.append(dict(want, why="no such pool ref"))
+                elif row["state"] != "orphan":
+                    refused.append(dict(want, why="a request or job still accounts for it"))
+                else:
+                    chosen.append(row)
+        deleted = []
+        if apply:
+            for row in chosen:
+                if self.delete_ref(row["where"], row["top"], row["ref"]):
+                    self._orphans.pop((row["where"], row["top"], row["ref"]), None)
+                    deleted.append(row)
+                else:
+                    refused.append(dict(row, why="the deletion failed"))
+        return {"applied": apply, "deleted" if apply else "would_delete": deleted if apply else chosen,
+                "refused": refused}
+
     # ---- making the job -------------------------------------------------- #
 
-    def _measuring_ref(self, top: str, on_remote: List[str]) -> str:
-        """The remote branch a detached request is run under, among those that
-        contain its commit: the remote's default branch, then a
-        ``pool_push_protected`` one, else the first. ``for-each-ref`` lists
-        every branch that went on from the commit, so its first entry is an
-        arbitrary work branch that may be deleted or rewritten later.
-        Blocking (git)."""
-        default, _ = self.default_branch(top)
-        for name in (default, *self.config()["push_protected"]):
-            if name in on_remote:
-                return name
-        return on_remote[0]
-
-    def prepare(self, info: dict) -> dict:
-        """The commit's place on the remote, pushing the branch when it has
-        none. Blocking (git): run off the loop. Raises :class:`Refused`."""
+    def prepare(self, info: dict, job_id: str) -> dict:
+        """Put the request's measuring commit on the remote under
+        ``refs/claunch/pool/<job id>``. Blocking (git): run off the loop.
+        Raises :class:`Refused`."""
         cfg = self.config()
-        top, head, tree = str(info["toplevel"]), str(info["head"]), str(info["tree"])
-        if _out(top, "rev-parse", "--verify", "-q", f"{head}^{{tree}}") != tree:
-            raise Refused(f"{head[:12]} is not the commit of tree {tree[:12]}")
+        top, ref = str(info["toplevel"]), info["ref"]
+        commit, tree = str(ref["commit"]), str(ref["tree"])
+        if _out(top, "rev-parse", "--verify", "-q", f"{commit}^{{tree}}") != tree:
+            raise Refused(f"{commit[:12]} is not the commit of tree {tree[:12]}")
         remote = cfg["push_remote"]
         if _out(top, "remote", "get-url", remote) is None:
             raise Refused(f"the repository has no remote {remote!r}")
-        # The branch recorded when the request was made (claunch-i5bqz.10);
-        # a client from before the field leaves it out, and then the
-        # checkout's current branch stands in.
-        if "branch" in info:
-            branch = str(info["branch"]) if info["branch"] else None
-        else:
-            branch = _out(top, "symbolic-ref", "-q", "--short", "HEAD") or None
-        moved = branch is not None and _git(
-            top, "merge-base", "--is-ancestor", head, f"refs/heads/{branch}").returncode != 0
-        prefix = f"refs/remotes/{remote}/"
-
-        def on_remote_branches() -> List[str]:
-            listed = _out(top, "for-each-ref", "--contains", head, "--format=%(refname)",
-                          prefix) or ""
-            return [r[len(prefix):] for r in listed.splitlines()
-                    if r.startswith(prefix) and r[len(prefix):] != "HEAD"]
-
-        on_remote = on_remote_branches()
-        if not on_remote and branch is None:
-            # A detached checkout (a delayed sweep's) measures a landed
-            # commit, which the remote usually has: the local remote-tracking
-            # refs may only be stale, so fetch once and look again. Nothing
-            # is pushed for it -- a measuring ref is no branch of the user's.
-            env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-            try:
-                _git(top, "fetch", "--quiet", remote, timeout=cfg["push_timeout"], env=env)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-            on_remote = on_remote_branches()
-        if on_remote:
-            return {"ref": branch if branch in on_remote else self._measuring_ref(top, on_remote),
-                    "pushed": None}
-        if branch is None:
-            raise Refused(f"{head[:12]} is on no remote branch (after a fetch) and HEAD is "
-                          "detached: no branch to push")
-        if moved:
-            # The branch went on without this commit (a reset, another line):
-            # pushing ``head`` under its name would move it back.
-            raise Refused(f"{head[:12]} is on no remote and {branch} no longer contains it")
-        if branch in cfg["push_protected"]:
-            raise Refused(f"{head[:12]} is on no remote and {branch} is a protected branch")
+        name = pool_ref.pool_ref(job_id)
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
         try:
-            proc = _git(top, "push", remote, f"{head}:refs/heads/{branch}",
+            proc = _git(top, "push", remote, f"{commit}:{name}",
                         timeout=cfg["push_timeout"], env=env)
         except subprocess.TimeoutExpired:
-            raise Refused(f"push of {branch} to {remote} timed out "
+            raise Refused(f"push of {name} to {remote} timed out "
                           f"after {cfg['push_timeout']:.0f}s") from None
         except OSError as exc:
-            raise Refused(f"push of {branch} failed: {exc}") from None
+            raise Refused(f"push of {name} failed: {exc}") from None
         if proc.returncode != 0:
             said = " ".join((proc.stderr or proc.stdout or "").split())[-240:]
-            raise Refused(f"push of {branch} to {remote} refused: {said}")
-        log.info("pool scheduler: pushed %s as %s/%s", head[:12], remote, branch)
-        return {"ref": branch, "pushed": branch}
+            raise Refused(f"push of {name} to {remote} refused: {said}")
+        log.info("pool scheduler: pushed %s as %s/%s", commit[:12], remote, name)
+        return {"ref": name, "pushed": name}
 
     def job_for(self, entry: dict, attempt: int, ref: str) -> dict:
         info = entry["borrow_info"]
@@ -648,8 +818,8 @@ class PoolScheduler:
             "job_id": f"{entry['grant_id']}.{attempt}",
             "kind": self.kind_of(entry),
             "workspace": self.workspace_of(str(info["toplevel"])),
-            "commit": info["head"],
-            "tree": info["tree"],
+            "commit": info["ref"]["commit"],
+            "tree": info["ref"]["tree"],
             "ref": ref,
             "args": [str(a) for a in info.get("pytest_args") or [] if not str(a).startswith("@")],
             "origin": {"by": ORIGIN_BY, "grant_id": entry["grant_id"], "attempt": attempt,
@@ -937,7 +1107,7 @@ class PoolScheduler:
             verdict = self.window.borrow_beat(gid, loan["token"], phase,
                                               machine=f"pool:{worker}" if worker else "")
             if verdict != "ok":
-                self.loans.pop(gid, None)
+                self._forget(gid)
                 if loan.get("job_id"):
                     self.pool.withdraw(loan["job_id"])
                 self._save()
@@ -971,29 +1141,34 @@ class PoolScheduler:
                 continue
             entry = self._entries().get(gid)
             if entry is None:
-                self.loans.pop(gid, None)
+                self._forget(gid)
                 self._save()
                 continue
             why = self.ineligible(entry)
             if why is not None:
                 self.refuse(gid, why)
                 continue
+            attempt = self.attempts.get(gid, 0) + 1
             try:
                 placed = await self._beating(gid, loan, asyncio.to_thread(
-                    self.prepare, entry["borrow_info"]))
+                    self.prepare, entry["borrow_info"], f"{gid}.{attempt}"))
             except Refused as exc:
                 self.refuse(gid, str(exc))
                 continue
+            top = str(entry["borrow_info"]["toplevel"])
             if self.loans.get(gid) is not loan:
-                continue  # answered or given back while git ran
+                # answered or given back while git ran: the push it made is
+                # nobody's now
+                self._discard(placed["pushed"], top)
+                continue
+            loan.update(pushed=placed["pushed"], top=top)
             # The window may have revoked the borrow (or the waiter left)
             # while git ran: then the request is no longer the pool's.
             if self.window.borrow_beat(gid, loan["token"], "pool:offering") != "ok":
-                self.loans.pop(gid, None)
+                self._forget(gid)
                 self._save()
                 log.info("pool scheduler: %s left the pool before its offer", gid)
                 continue
-            attempt = self.attempts.get(gid, 0) + 1
             job = self.job_for(entry, attempt, placed["ref"])
             try:
                 job_id = self.pool.offer(job)
@@ -1001,9 +1176,28 @@ class PoolScheduler:
                 self.refuse(gid, f"the registry refused the job: {exc}")
                 continue
             loan.update(state="offered", job_id=job_id, kind=job["kind"],
-                        offered=self.clock(), ref=placed["ref"], pushed=placed["pushed"])
+                        offered=self.clock(), ref=placed["ref"], pushed=placed["pushed"],
+                        measured=self._measured(entry["borrow_info"]["ref"]))
             self._save()
             self.window.borrow_beat(gid, loan["token"], "pool:offered")
+        await self._collect()
+        await self._drop_local(entries)
+        if now - self._swept_at >= cfg["ref_sweep"]:
+            self._swept_at = now
+            await asyncio.to_thread(self.sweep_refs)
+
+    async def _drop_local(self, entries: Dict[str, dict]) -> None:
+        """Delete the local ref of every request that left the window queue."""
+        live = {}
+        for entry in entries.values():
+            ref = (entry.get("borrow_info") or {}).get("ref") or {}
+            if ref.get("name"):
+                live[str(ref["name"])] = str((entry["borrow_info"]).get("toplevel") or "")
+        for name, top in list(self._local.items()):
+            if name not in live:
+                self._local.pop(name, None)
+                await asyncio.to_thread(pool_ref.delete_local, top, name)
+        self._local.update({n: t for n, t in live.items() if t})
 
     async def _beating(self, gid: str, loan: dict, work):
         """Await ``work``, beating the loan's borrow meanwhile."""

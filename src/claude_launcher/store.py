@@ -973,9 +973,15 @@ DAEMON_DEFAULTS = {
     # to the pool. A sweep or shard goes to a free worker at once; a targeted
     # run only after pool_targeted_after seconds in the window queue. A job no
     # worker takes within pool_claim_timeout seconds goes back to its place;
-    # after pool_max_attempts give-backs the request runs here. A commit on no
-    # remote is pushed to pool_push_remote under its branch's name, never for
-    # a branch in pool_push_protected, within pool_push_timeout seconds.
+    # after pool_max_attempts give-backs the request runs here. Only when a
+    # worker is to run a request, its measuring commit (HEAD of a clean tree,
+    # else a snapshot the client made, claunch-i5bqz.19) is pushed to
+    # pool_push_remote under refs/claunch/pool/<job id> within pool_push_timeout
+    # seconds, and the ref is deleted when the job ends; a ref nothing accounts
+    # for is deleted after pool_ref_grace seconds, checked every pool_ref_sweep
+    # seconds. A snapshot with untracked files goes to a worker only while
+    # pool_snapshot_untracked is on. pool_push_protected names the branches a
+    # baseline may be measured on when the remote has no HEAD.
     # pool_require_platform ({os?, wsl?, python?}, empty = any) narrows the
     # workers a job may go to.
     "pool_schedule": True,
@@ -985,6 +991,9 @@ DAEMON_DEFAULTS = {
     "pool_push_remote": "origin",
     "pool_push_protected": ["master", "main"],
     "pool_push_timeout": 60,
+    "pool_ref_grace": 900,
+    "pool_ref_sweep": 300,
+    "pool_snapshot_untracked": True,
     "pool_require_platform": {},
     # Window guard (daemon/window_guard.py): a managed claude session's Bash call
     # that starts a non-pytest test runner (npm test, node --test, playwright,

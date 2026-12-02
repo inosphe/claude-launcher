@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Iterator, Mapping, Optional, Sequence
 
-from . import daemon_client, window_enforce
+from . import daemon_client, pool_ref, window_enforce
 from .daemon import paths
 
 SWEEP = "sweep"
@@ -55,6 +55,11 @@ WINDOW_BORROW_ENV = "CLAUNCH_WINDOW_BORROW"
 #: a run through the same borrow path, so ``CLAUNCH_WINDOW_BORROW=0`` keeps
 #: it from the pool too.
 WINDOW_POOL_ENV = "CLAUNCH_WINDOW_POOL"
+#: ``CLAUNCH_WINDOW_REF=0`` reports no measuring ref (claunch-i5bqz.19): the
+#: request is then run here only. ``CLAUNCH_WINDOW_SNAPSHOT_UNTRACKED=0`` leaves
+#: the untracked files out of a snapshot.
+WINDOW_REF_ENV = "CLAUNCH_WINDOW_REF"
+WINDOW_SNAPSHOT_UNTRACKED_ENV = "CLAUNCH_WINDOW_SNAPSHOT_UNTRACKED"
 #: Set by a deferrable root on the runner it starts (claunch-az237.8.1):
 #: JSON naming the grant the runner takes instead of acquiring one, and the
 #: done/pid files it writes. Read once and removed from the environment, so
@@ -650,6 +655,7 @@ def acquire(
     borrow_files: Optional[Sequence[str]] = None,
     borrow_shard: Optional[Mapping] = None,
     borrow_judge: bool = False,
+    borrow_tree: Optional[str] = None,
     verdict_signal: bool = False,
     verdict_aware: bool = False,
     defer_aware: bool = False,
@@ -676,6 +682,12 @@ def acquire(
     files its own receipt (``tools/changed_tests.py``): the pool takes the
     worker platform's known failures out of that run's verdict, which it does
     not for a hand-run pytest that has no receipt to name them in.
+
+    ``borrow_tree`` (claunch-i5bqz.19) is the tree the caller measured: a
+    request with changes is reported to the pool as a snapshot commit of the
+    working directory, and when that snapshot's tree is not ``borrow_tree``
+    (the files moved since the caller looked) no ref is reported and no pool
+    worker runs it.
 
     A person may judge the run while it waits: the answer is then
     :class:`HumanVerdict` and the tests are not run. ``verdict_signal``
@@ -788,6 +800,17 @@ def acquire(
                     info["judge"] = True
                 if not _pool_on():
                     info["pool"] = False
+                elif _ref_on():
+                    # The commit a pool worker runs (claunch-i5bqz.19): HEAD
+                    # of a clean tree, else a snapshot. Without it the
+                    # request runs here.
+                    made = pool_ref.make(info["toplevel"], pool_ref.new_token(),
+                                         untracked=_snapshot_untracked())
+                    if made is not None and borrow_tree and made["tree"] != borrow_tree:
+                        pool_ref.delete_local(info["toplevel"], made["name"])
+                        made = None
+                    if made is not None:
+                        info["ref"] = made
                 body["borrow"] = info
         # Said before the POST, which blocks until the grant or the budget runs
         # out. Without it a run that queues on the machine's window and is then
@@ -927,6 +950,15 @@ _MACHINE_OPTIONS = ("--basetemp", "--junit-xml", "--junitxml", "--result-log")
 
 def _borrow_on() -> bool:
     return os.environ.get(WINDOW_BORROW_ENV, "").strip().lower() not in ("0", "off", "no", "false")
+
+
+def _ref_on() -> bool:
+    return os.environ.get(WINDOW_REF_ENV, "").strip().lower() not in ("0", "off", "no", "false")
+
+
+def _snapshot_untracked() -> bool:
+    return os.environ.get(WINDOW_SNAPSHOT_UNTRACKED_ENV, "").strip().lower() \
+        not in ("0", "off", "no", "false")
 
 
 def _pool_on() -> bool:

@@ -2370,19 +2370,24 @@ def borrow_request(repo: Path, cmd: List[str], tree: Optional[str], mode: str) -
     (the receipt is filed as the one-pass whole-selection run it is).
     ``--basetemp`` is this machine's path and is left to the borrower.
 
-    Stays here: a ``full`` run (a sweep, which the pool already takes first),
-    a checkout with uncommitted changes or whose measured tree is not its
-    commit's (the borrower rebuilds a commit, so what it runs would not be
-    what was measured), and a test_window that predates borrowing.
+    Stays here: a ``full`` run (a sweep, which the pool already takes first)
+    and a test_window that predates borrowing. A checkout with uncommitted
+    changes is borrowed too (claunch-i5bqz.19): ``borrow_tree`` is the tree
+    this gate measured, and the client reports a measuring ref (HEAD or a
+    snapshot commit) only when its snapshot has that tree, so a borrower never
+    runs something other than what was measured.
     """
     pytest_args_of = getattr(test_window, "pytest_args_of", None)
     if pytest_args_of is None or mode == test_tree.FULL or tree is None:
         return {}
-    try:
-        if _git(repo, "status", "--porcelain") or _git(repo, "rev-parse", "HEAD^{tree}") != tree:
+    if not _takes_borrow_tree():
+        # A test_window that predates the measuring ref borrows a clean
+        # checkout whose tree is the commit's, as before.
+        try:
+            if _git(repo, "status", "--porcelain") or _git(repo, "rev-parse", "HEAD^{tree}") != tree:
+                return {}
+        except LookupError:
             return {}
-    except LookupError:
-        return {}
     found = sweep.borrow_args(
         shlex.join([w for w in cmd if not w.startswith("--basetemp=")]), pytest_args_of)
     if found is None:
@@ -2394,16 +2399,26 @@ def borrow_request(repo: Path, cmd: List[str], tree: Optional[str], mode: str) -
     # predates the keyword.
     if _takes_borrow_judge():
         request["borrow_judge"] = True
+    if _takes_borrow_tree():
+        request["borrow_tree"] = tree
     return request
 
 
-def _takes_borrow_judge() -> bool:
+def _takes_acquire_keyword(name: str) -> bool:
     import inspect
 
     try:
-        return "borrow_judge" in inspect.signature(test_window.acquire).parameters
+        return name in inspect.signature(test_window.acquire).parameters
     except (TypeError, ValueError):
         return False
+
+
+def _takes_borrow_judge() -> bool:
+    return _takes_acquire_keyword("borrow_judge")
+
+
+def _takes_borrow_tree() -> bool:
+    return _takes_acquire_keyword("borrow_tree")
 
 
 #: Exits of a pytest that ended with a verdict about the tests: passed,

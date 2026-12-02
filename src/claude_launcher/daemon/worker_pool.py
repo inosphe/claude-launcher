@@ -103,6 +103,9 @@ POOL_SETTING_KEYS = {
     "push_remote": ("pool_push_remote", "text", 1, 255),
     "push_protected": ("pool_push_protected", "list", 0, 50),
     "push_timeout": ("pool_push_timeout", "number", 1, 3600),
+    "ref_grace": ("pool_ref_grace", "number", 1, 604800),
+    "ref_sweep": ("pool_ref_sweep", "number", 1, 86400),
+    "snapshot_untracked": ("pool_snapshot_untracked", "bool", None, None),
     "require_platform": ("pool_require_platform", "platform", None, None),
 }
 _NUMERIC_KINDS = ("number", "int")
@@ -1109,6 +1112,30 @@ def install(app, router) -> None:
             sched._wake.set()
         return 202, {"baseline": pool_baseline.view(doc)}
 
+    # The refs of requests (claunch-i5bqz.19, docs 10.2): the local
+    # refs/claunch/window/* and the remote refs/claunch/pool/* of the known
+    # repositories, each live or orphaned. Listing is open; deleting is a
+    # person's (a session that finds an orphan asks one to clean it).
+    async def h_refs(request):
+        return web.json_response(await asyncio.to_thread(scheduler().refs_state))
+
+    async def h_refs_cleanup(request):
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        if not isinstance(body, dict):
+            raise PoolError(400, "bad_request", "the body must be a JSON object")
+        refs = body.get("refs")
+        if refs is not None and (not isinstance(refs, list)
+                                 or not all(isinstance(r, dict) for r in refs)):
+            raise PoolError(400, "bad_request", "refs must be a list of {where, top, ref} or null")
+        apply = body.get("apply") is True
+        return 200, await asyncio.to_thread(scheduler().cleanup_refs, refs, apply=apply)
+
+    router.add_get("/api/pool/refs", h_refs)
+    router.add_post("/api/pool/refs/cleanup",
+                    person_route(h_refs_cleanup, "pool refs are deleted"))
     router.add_get("/api/pool/baselines", h_baselines)
     router.add_post("/api/pool/baselines/{workspace}/{platform}/rerun",
                     person_route(h_baseline_rerun, "a baseline is run again"))

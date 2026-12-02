@@ -18,7 +18,7 @@ from typing import Optional
 
 import pytest
 
-from claude_launcher import test_window, workspaces
+from claude_launcher import pool_ref, test_window, workspaces
 from claude_launcher.daemon import pool_baseline, pool_scheduler, window_borrow, worker_pool
 from claude_launcher.daemon import window as window_mod
 from claude_launcher.daemon.pool_scheduler import PoolScheduler
@@ -133,6 +133,8 @@ class Rig:
 
     def info(self, args=("tests", "-q"), **over) -> dict:
         info = test_window.borrow_info(list(args), cwd=self.top)
+        # What the client reports with a request (claunch-i5bqz.19).
+        info["ref"] = pool_ref.make(self.top, pool_ref.new_token())
         info.update(over)
         return info
 
@@ -210,7 +212,7 @@ def test_acquisition_is_unchanged_when_the_pool_cannot_take_it(tmp_path, repo, s
 # ---- sweep: worker first, the result back to the requester ------------------ #
 
 def test_a_sweep_goes_to_a_free_worker_and_its_result_comes_back(tmp_path, repo):
-    clone, _ = repo
+    clone, bare = repo
 
     async def run():
         rig = Rig(tmp_path, clone)
@@ -223,8 +225,12 @@ def test_a_sweep_goes_to_a_free_worker_and_its_result_comes_back(tmp_path, repo)
         lease = await _claim(rig, rec)
         job = lease["job"]
         info = rig.info()
-        assert job["kind"] == "sweep" and job["commit"] == info["head"]
-        assert job["tree"] == info["tree"] and job["ref"] == "master"
+        assert job["kind"] == "sweep" and job["commit"] == info["ref"]["commit"]
+        assert job["tree"] == info["ref"]["tree"]
+        # Pushed under the job's own pool ref, no branch of the user's.
+        assert job["ref"] == f"refs/claunch/pool/{job['job_id']}"
+        assert _git(bare, "rev-parse", job["ref"]) == job["commit"]
+        assert _git(bare, "for-each-ref", "--format=%(refname)", "refs/heads/") == "refs/heads/master"
         assert job["args"] == ["tests", "-q"] and job["workspace"] == "claunch"
         assert "require_platform" not in job or job["require_platform"] is None
         await rig.sched.run_once()
@@ -234,6 +240,10 @@ def test_a_sweep_goes_to_a_free_worker_and_its_result_comes_back(tmp_path, repo)
         return rig, done["remote"], gid
 
     rig, remote, gid = asyncio.run(run())
+    asyncio.run(rig.sched._collect())
+    # The job ended: its pool ref is gone from the remote.
+    assert _git(bare, "for-each-ref", "refs/claunch/pool/") == ""
+    assert remote["pool"]["ref"]["snapshot"] is False
     assert remote["exit_code"] == 0 and remote["output"].startswith("2 passed")
     assert remote["machine"] == "pool:w1" and remote["worker"] == "w1"
     assert remote["platform"] == "windows-py3.12" and remote["junit"] == "<testsuite/>"
@@ -377,43 +387,77 @@ def test_test_window_sends_shard_files_and_the_pool_opt_out(monkeypatch, repo):
     except Exception:  # noqa: BLE001
         pass
     assert "pool" not in sent["borrow"] and "files" not in sent["borrow"]
+    # The request reports the commit a worker would run (claunch-i5bqz.19).
+    ref = sent["borrow"]["ref"]
+    assert ref["commit"] == sent["borrow"]["head"] and ref["snapshot"] is False
+    assert _git(clone, "rev-parse", ref["name"]) == ref["commit"]
+    sent.clear()
+    monkeypatch.setenv(test_window.WINDOW_REF_ENV, "0")
+    try:
+        test_window.acquire("sweep", wait=5, borrow_args=["tests"], borrow_cwd=str(clone))
+    except Exception:  # noqa: BLE001
+        pass
+    assert "ref" not in sent["borrow"]
+
+
+def test_a_client_with_changes_reports_a_snapshot_and_a_moved_tree_reports_none(
+        monkeypatch, repo):
+    clone, _ = repo
+    sent = {}
+
+    def post(client, body, wait, started):
+        sent.update(body)
+        return {"granted": True, "grant_id": "g1", "advisory_n": 2}, client
+
+    for name in (test_window.WINDOW_MODE_ENV, test_window.WINDOW_GRANT_ENV,
+                 test_window.WINDOW_CLASS_ENV, test_window.WINDOW_WORKERS_ENV,
+                 test_window.WINDOW_BORROW_ENV, test_window.WINDOW_POOL_ENV,
+                 test_window.WINDOW_REF_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(test_window.daemon_client, "connect", lambda *a, **k: object())
+    monkeypatch.setattr(test_window, "_post_acquire", post)
+    (clone / "tests" / "test_ok.py").write_text("def test_ok():\n    assert 1 == 1\n", encoding="utf-8")
+    (clone / "tests" / "test_new.py").write_text("def test_new():\n    pass\n", encoding="utf-8")
+    head = _git(clone, "rev-parse", "HEAD")
+    measured = pool_ref.snapshot_tree(str(clone))
+    try:
+        test_window.acquire("sweep", wait=5, borrow_args=["tests"], borrow_cwd=str(clone),
+                            borrow_tree=measured)
+    except Exception:  # noqa: BLE001
+        pass
+    ref = sent["borrow"]["ref"]
+    assert sent["borrow"]["dirty"] is True and ref["snapshot"] is True
+    assert ref["tree"] == measured and ref["untracked"] == ["tests/test_new.py"]
+    assert _git(clone, "rev-parse", f"{ref['commit']}^") == head
+    # The checkout is as it was: HEAD, branch, index.
+    assert _git(clone, "rev-parse", "HEAD") == head
+    assert _git(clone, "diff", "--cached", "--name-only") == ""
+    sent.clear()
+    try:
+        test_window.acquire("sweep", wait=5, borrow_args=["tests"], borrow_cwd=str(clone),
+                            borrow_tree="0" * 40)
+    except Exception:  # noqa: BLE001
+        pass
+    # What the caller measured is not what is on disk now: no ref, no worker.
+    assert "ref" not in sent["borrow"]
+    assert _git(clone, "for-each-ref", "--format=%(refname)", "refs/claunch/window/").count("\n") == 0
 
 
 # ---- what may go, and the push at assignment -------------------------------- #
 
-def test_a_dirty_tree_or_an_opted_out_run_is_not_lent(tmp_path, repo):
+def test_a_request_without_a_ref_or_an_opted_out_run_is_not_lent(tmp_path, repo):
     clone, _ = repo
 
     async def run():
         rig = Rig(tmp_path, clone)
         rig.worker()
-        dirty = await _sweep(rig, rig.info(dirty=True))
-        rig.window.release(dirty["grant_id"])
+        no_ref = await _sweep(rig, rig.info(ref=None))
+        rig.window.release(no_ref["grant_id"])
         opted = await _sweep(rig, rig.info(pool=False))
-        return dirty, opted
+        return no_ref, opted
 
-    dirty, opted = asyncio.run(run())
-    assert dirty["granted"] is True and opted["granted"] is True
-
-
-def test_assignment_pushes_the_recorded_head_under_the_branch_name(tmp_path, repo):
-    clone, bare = repo
-    _git(clone, "switch", "-q", "-c", "s1-feature")
-    recorded = _commit(clone, "tests/test_new.py", "def test_new():\n    pass\n")
-
-    async def run():
-        rig = Rig(tmp_path, clone)
-        rec = rig.worker()
-        info = rig.info()
-        # The session moves on after asking: the recorded head is pushed.
-        _commit(clone, "tests/test_later.py", "def test_later():\n    pass\n")
-        await _sweep(rig, info)
-        await rig.sched.run_once()
-        return (await _claim(rig, rec))["job"]
-
-    job = asyncio.run(run())
-    assert job["ref"] == "s1-feature" and job["commit"] == recorded
-    assert _git(bare, "rev-parse", "refs/heads/s1-feature") == recorded
+    no_ref, opted = asyncio.run(run())
+    assert no_ref["granted"] is True and opted["granted"] is True
 
 
 def _local_after_refusal(tmp_path, clone):
@@ -431,55 +475,6 @@ def _local_after_refusal(tmp_path, clone):
     rig, gid = asyncio.run(run())
     assert rig.pool.list_leases()["jobs"] == []
     return rig, gid
-
-
-def test_a_non_fast_forward_push_runs_the_request_here(tmp_path, repo):
-    clone, bare = repo
-    other = tmp_path / "other"
-    subprocess.run(["git", "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
-    _git(other, "switch", "-q", "-c", "s1-feature")
-    _commit(other, "tests/test_theirs.py", "x = 1\n")
-    _git(other, "push", "-q", "origin", "s1-feature")
-    _git(clone, "switch", "-q", "-c", "s1-feature")
-    _commit(clone, "tests/test_mine.py", "y = 1\n")
-    seen = {}
-
-    real_note = WindowManager.pool_note
-
-    def note(self, gid, value):
-        seen[gid] = value
-        return real_note(self, gid, value)
-
-    WindowManager.pool_note = note
-    try:
-        _, gid = _local_after_refusal(tmp_path, clone)
-    finally:
-        WindowManager.pool_note = real_note
-    assert "push of s1-feature to origin refused" in seen[gid]["refused"]
-
-
-def test_a_detached_head_on_no_remote_runs_here(tmp_path, repo):
-    clone, _ = repo
-    _commit(clone, "tests/test_d.py", "z = 1\n")
-    _git(clone, "switch", "-q", "--detach", "HEAD")
-    seen = {}
-    real_note = WindowManager.pool_note
-    WindowManager.pool_note = lambda self, gid, value: seen.setdefault(gid, value) and \
-        real_note(self, gid, value)
-    try:
-        _, gid = _local_after_refusal(tmp_path, clone)
-    finally:
-        WindowManager.pool_note = real_note
-    assert "HEAD is detached" in seen[gid]["refused"]
-
-
-def test_a_protected_branch_is_never_pushed(tmp_path, repo):
-    clone, bare = repo
-    before = _git(bare, "rev-parse", "refs/heads/master")
-    _commit(clone, "tests/test_m.py", "m = 1\n")
-    _local_after_refusal(tmp_path, clone)
-    assert _git(bare, "rev-parse", "refs/heads/master") == before
-
 
 
 def _refusal_of(tmp_path, clone, info_edit=None, after_ask=None):
@@ -508,74 +503,6 @@ def _refusal_of(tmp_path, clone, info_edit=None, after_ask=None):
     finally:
         WindowManager.pool_note = real_note
     return rig, seen.get(gid) or {}
-
-
-def test_the_branch_is_recorded_when_the_request_is_made(tmp_path, repo):
-    """claunch-i5bqz.10: the checkout moving to another branch while the
-    request waits does not change the name the head is pushed under."""
-    clone, bare = repo
-    _git(clone, "switch", "-q", "-c", "s1-asked")
-    recorded = _commit(clone, "tests/test_asked.py", "a = 1\n")
-
-    async def run():
-        rig = Rig(tmp_path, clone)
-        rec = rig.worker()
-        info = rig.info()
-        assert info["branch"] == "s1-asked"
-        _git(clone, "switch", "-q", "-c", "s1-elsewhere")
-        await _sweep(rig, info)
-        await rig.sched.run_once()
-        return (await _claim(rig, rec))["job"]
-
-    job = asyncio.run(run())
-    assert job["ref"] == "s1-asked" and job["commit"] == recorded
-    assert _git(bare, "rev-parse", "refs/heads/s1-asked") == recorded
-    assert subprocess.run(["git", "-C", str(bare), "rev-parse", "--verify", "-q",
-                           "refs/heads/s1-elsewhere"], capture_output=True).returncode != 0
-
-
-def test_a_recorded_branch_that_dropped_the_head_runs_here(tmp_path, repo):
-    clone, bare = repo
-    _git(clone, "switch", "-q", "-c", "s1-reset")
-    base = _git(clone, "rev-parse", "HEAD")
-    _commit(clone, "tests/test_gone.py", "g = 1\n")
-    rig, note = _refusal_of(tmp_path, clone,
-                            after_ask=lambda: _git(clone, "reset", "-q", "--hard", base))
-    assert "s1-reset no longer contains it" in note.get("refused", ""), note
-    assert rig.pool.list_leases()["jobs"] == []
-    assert subprocess.run(["git", "-C", str(bare), "rev-parse", "--verify", "-q",
-                           "refs/heads/s1-reset"], capture_output=True).returncode != 0
-
-
-def test_a_request_from_a_detached_head_records_no_branch_and_runs_here(tmp_path, repo):
-    clone, _ = repo
-    _commit(clone, "tests/test_det.py", "d = 1\n")
-    _git(clone, "switch", "-q", "--detach", "HEAD")
-    recorded = {}
-    _, note = _refusal_of(tmp_path, clone, info_edit=lambda info: recorded.update(info))
-    assert recorded["branch"] is None
-    assert "HEAD is detached" in note.get("refused", ""), note
-
-
-def test_an_old_client_without_the_branch_field_reads_the_checkout(tmp_path, repo):
-    """A request from a client before claunch-i5bqz.10 carries no ``branch``:
-    the checkout's branch stands in, as before."""
-    clone, bare = repo
-    _git(clone, "switch", "-q", "-c", "s1-old")
-    recorded = _commit(clone, "tests/test_old.py", "o = 1\n")
-
-    async def run():
-        rig = Rig(tmp_path, clone)
-        rec = rig.worker()
-        info = rig.info()
-        info.pop("branch")
-        await _sweep(rig, info)
-        await rig.sched.run_once()
-        return (await _claim(rig, rec))["job"]
-
-    job = asyncio.run(run())
-    assert job["ref"] == "s1-old"
-    assert _git(bare, "rev-parse", "refs/heads/s1-old") == recorded
 
 
 # ---- giving back: the window queue's own place, and the attempt cap ---------- #
@@ -676,7 +603,7 @@ def test_a_borrow_revoked_while_the_push_ran_is_not_offered(tmp_path, repo, monk
         rig.window._borrow_timeout_src = lambda: 0.05
         monkeypatch.setattr(pool_scheduler, "PREPARE_BEAT", 100.0)
 
-        def slow(info):
+        def slow(info, job_id):
             time.sleep(0.3)  # longer than the window waits for a beat
             return {"ref": "master", "pushed": None}
 
@@ -717,7 +644,7 @@ def test_a_long_push_keeps_its_borrow_alive(tmp_path, repo, monkeypatch):
         rig.window._borrow_timeout_src = lambda: 1.0
         monkeypatch.setattr(pool_scheduler, "PREPARE_BEAT", 0.01)
 
-        def slow(info):
+        def slow(info, job_id):
             # 1.2 s of borrow time pass, past the 1 s deadline: only the
             # scheduler's beats keep the borrow alive. The elapsed time is
             # injected, not slept for, and each step is 2 % of the deadline,
@@ -1384,7 +1311,9 @@ def test_a_baseline_outlives_the_worktree_that_asked_for_it(tmp_path, repo):
         rig.tops = (str(tree.resolve()),)
         rig.registered = rig.top
         rec = rig.worker(platform=LINUX, baseline=False)
-        await _sweep(rig, test_window.borrow_info(["tests", "-q"], cwd=str(tree)))
+        wt_info = test_window.borrow_info(["tests", "-q"], cwd=str(tree))
+        wt_info["ref"] = pool_ref.make(str(tree), pool_ref.new_token())
+        await _sweep(rig, wt_info)
         await rig.sched.run_once()
         lease = await _claim(rig, rec)
         _failing_result(rig, rec, lease)
@@ -1428,35 +1357,6 @@ def _delayed_checkout(tmp_path, clone):
     return top.resolve(), head, ref
 
 
-def test_a_delayed_sweep_of_a_landed_commit_goes_to_the_pool_under_the_remote_branch(
-        tmp_path, repo):
-    """The commit is on the remote already (a landed master tip) but this
-    clone's remote-tracking ref is stale: one fetch finds it, nothing is pushed."""
-    clone, bare = repo
-    top, head, ref = _delayed_checkout(tmp_path, clone)
-    other = tmp_path / "lander"
-    subprocess.run(["git", "clone", "-q", str(bare), str(other)], check=True, capture_output=True)
-    _git(other, "fetch", "-q", str(clone), "s1-work")
-    _git(other, "push", "-q", "origin", "FETCH_HEAD:refs/heads/landed")
-    assert _git(clone, "branch", "-r", "--contains", head) == ""
-
-    async def run():
-        rig = Rig(tmp_path, clone)
-        rig.tops = (str(top),)
-        rec = rig.worker()
-        info = test_window.borrow_info(["tests", "-q"], cwd=str(top))
-        assert info["branch"] is None and info["toplevel"] == str(top)
-        answer = await _sweep(rig, info)
-        assert answer["borrowed"]
-        await rig.sched.run_once()
-        return (await _claim(rig, rec))["job"]
-
-    job = asyncio.run(run())
-    assert job["ref"] == "landed" and job["commit"] == head
-    assert subprocess.run(["git", "-C", str(bare), "for-each-ref", "refs/heads/delayed-sweep"],
-                          capture_output=True, text=True).stdout == ""
-
-
 def test_a_stuck_attribution_git_call_is_a_short_cached_miss(tmp_path, monkeypatch):
     calls = []
 
@@ -1471,28 +1371,6 @@ def test_a_stuck_attribution_git_call_is_a_short_cached_miss(tmp_path, monkeypat
     assert pool_scheduler._workspace_of(str(tmp_path)) is None
     assert calls == [pool_scheduler._OWNER_GIT_TIMEOUT]  # asked once; the miss is cached
     assert pool_scheduler._OWNER_GIT_TIMEOUT <= 10
-
-
-def test_a_detached_request_runs_under_the_default_branch_not_an_arbitrary_work_branch(
-        tmp_path, repo):
-    """Every remote branch that went on from the commit contains it; the first
-    by name is a work branch that can be deleted, so master stands first."""
-    clone, bare = repo
-    top, head, _ = _delayed_checkout(tmp_path, clone)
-    for name in ("aaa-work", "master"):
-        _git(clone, "push", "-q", "origin", f"{head}:refs/heads/{name}")
-    _git(clone, "fetch", "-q", "origin")
-
-    async def run():
-        rig = Rig(tmp_path, clone)
-        rig.tops = (str(top),)
-        rec = rig.worker()
-        info = test_window.borrow_info(["tests", "-q"], cwd=str(top))
-        await _sweep(rig, info)
-        await rig.sched.run_once()
-        return (await _claim(rig, rec))["job"]
-
-    assert asyncio.run(run())["ref"] == "master"
 
 
 def test_the_real_delayed_sweep_arguments_pass_every_eligibility_condition(tmp_path, repo):
@@ -1515,6 +1393,7 @@ def test_the_real_delayed_sweep_arguments_pass_every_eligibility_condition(tmp_p
         rig.tops = (str(top),)
         rec = rig.worker()
         info = test_window.borrow_info(args, cwd=str(top))
+        info["ref"] = pool_ref.make(str(top), pool_ref.new_token())
         if files is not None:
             info["files"] = list(files)
         assert rig.sched.ineligible({"borrow_info": info, "instance": "", "grant_id": "g"}) is None
@@ -1526,35 +1405,6 @@ def test_the_real_delayed_sweep_arguments_pass_every_eligibility_condition(tmp_p
     shard = asyncio.run(run([sweep.SHARD_FILES_WORD if w == "tests" else w for w in words],
                             ["tests/test_ds.py"]))
     assert whole["commit"] == head and shard["commit"] == head
-
-
-def test_a_delayed_sweep_commit_on_no_remote_branch_runs_here_and_pushes_nothing(tmp_path, repo):
-    clone, bare = repo
-    top, head, ref = _delayed_checkout(tmp_path, clone)
-    seen = {}
-    real_note = WindowManager.pool_note
-    WindowManager.pool_note = lambda self, gid, value: seen.setdefault(gid, value) and \
-        real_note(self, gid, value)
-    try:
-        async def run():
-            rig = Rig(tmp_path, clone)
-            rig.tops = (str(top),)
-            rig.worker()
-            info = test_window.borrow_info(["tests", "-q"], cwd=str(top))
-            answer = await _sweep(rig, info)
-            gid = answer["grant_id"]
-            await rig.sched.run_once()
-            back = await rig.window.await_entry(gid, wait=1)
-            assert back["granted"] is True
-            return gid
-
-        gid = asyncio.run(run())
-    finally:
-        WindowManager.pool_note = real_note
-    assert "detached" in seen[gid]["refused"]
-    heads = subprocess.run(["git", "-C", str(bare), "for-each-ref", "refs/heads/"],
-                           capture_output=True, text=True).stdout
-    assert heads.count("\n") == 1  # master only
 
 
 def test_a_checkout_outside_the_workspace_path_is_attributed_by_its_git_common_dir(
@@ -1617,3 +1467,252 @@ def test_a_waiting_request_carries_the_pools_reason_for_staying_here(tmp_path, r
     reasons = asyncio.run(run())
     assert "runs here first" in reasons[0]
     assert reasons[1] == "waiting for the baseline of linux-wsl-py3.12"
+
+
+# ---- the measuring ref and what the pool does with it (claunch-i5bqz.19) ------ #
+
+def _pool_refs(bare) -> list:
+    out = _git(bare, "for-each-ref", "--format=%(refname)", "refs/claunch/pool/")
+    return out.splitlines() if out else []
+
+
+def _local_refs(clone) -> list:
+    out = _git(clone, "for-each-ref", "--format=%(refname)", "refs/claunch/window/")
+    return out.splitlines() if out else []
+
+
+def test_a_snapshot_of_a_dirty_tree_goes_to_a_worker_and_the_branch_stays_as_it_was(
+        tmp_path, repo):
+    clone, bare = repo
+    (clone / "tests" / "test_ok.py").write_text("def test_ok():\n    assert 2 == 2\n", encoding="utf-8")
+    (clone / "tests" / "test_new.py").write_text("def test_new():\n    pass\n", encoding="utf-8")
+    head = _git(clone, "rev-parse", "HEAD")
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        info = rig.info()
+        assert info["dirty"] is True and info["ref"]["snapshot"] is True
+        await _sweep(rig, info)
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"], info
+
+    job, info = asyncio.run(run())
+    assert job["commit"] == info["ref"]["commit"] != head
+    assert job["tree"] == info["ref"]["tree"]
+    assert _git(bare, "rev-parse", job["ref"]) == job["commit"]
+    assert _git(bare, "rev-parse", f"{job['commit']}^") == head
+    # The user's branch and index are untouched, the remote has no new branch.
+    assert _git(clone, "rev-parse", "HEAD") == head
+    assert _git(clone, "diff", "--cached", "--name-only") == ""
+    assert _git(bare, "for-each-ref", "--format=%(refname)", "refs/heads/") == "refs/heads/master"
+
+
+def test_a_commit_on_no_remote_branch_goes_under_a_pool_ref_and_pushes_no_branch(
+        tmp_path, repo):
+    """A detached checkout of a local-only commit (a train's merge commit, a
+    delayed sweep of a commit not landed yet): the pool ref carries it."""
+    clone, bare = repo
+    _git(clone, "switch", "-q", "-c", "s1-work")
+    head = _commit(clone, "tests/test_local.py", "def test_l():\n    pass\n")
+    _git(clone, "switch", "-q", "--detach", head)
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        await _sweep(rig)
+        await rig.sched.run_once()
+        return (await _claim(rig, rec))["job"]
+
+    job = asyncio.run(run())
+    assert job["commit"] == head and _git(bare, "rev-parse", job["ref"]) == head
+    assert _git(bare, "for-each-ref", "--format=%(refname)", "refs/heads/") == "refs/heads/master"
+
+
+def test_the_pool_ref_is_deleted_when_the_request_is_given_back_or_released(tmp_path, repo):
+    clone, bare = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        answer = await _sweep(rig)
+        await rig.sched.run_once()
+        await _claim(rig, rec)
+        assert len(_pool_refs(bare)) == 1
+        rig.sched.give_back(answer["grant_id"], "test")
+        await rig.sched._collect()
+        return rig
+
+    rig = asyncio.run(run())
+    assert _pool_refs(bare) == [] and rig.sched.garbage == []
+
+
+def test_a_deletion_that_fails_is_retried_and_survives_a_restart(tmp_path, repo, monkeypatch):
+    clone, bare = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rec = rig.worker()
+        answer = await _sweep(rig)
+        await rig.sched.run_once()
+        await _claim(rig, rec)
+        real = rig.sched._delete_remote
+        rig.sched._delete_remote = lambda *a: False
+        rig.sched.give_back(answer["grant_id"], "test")
+        await rig.sched._collect()
+        assert len(rig.sched.garbage) == 1 and len(_pool_refs(bare)) == 1
+        # A new scheduler reads the list back and finishes the deletion.
+        again = rig.scheduler()
+        assert len(again.garbage) == 1
+        again._delete_remote = real
+        await again._collect()
+        return again
+
+    again = asyncio.run(run())
+    assert _pool_refs(bare) == [] and again.garbage == []
+
+
+def test_an_untracked_file_in_a_snapshot_goes_only_while_the_setting_is_on(tmp_path, repo):
+    clone, _ = repo
+    (clone / "tests" / "test_new.py").write_text("def test_new():\n    pass\n", encoding="utf-8")
+    rig = Rig(tmp_path, clone)
+    entry = {"borrow_info": rig.info(), "instance": "", "grant_id": "g"}
+    assert rig.sched.ineligible(entry) is None
+    rig.cfg["snapshot_untracked"] = False
+    assert "untracked" in rig.sched.ineligible(entry)
+
+
+def test_a_request_without_a_ref_waits_here_with_the_reason_on_its_row(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
+        task, gid = await _queued_targeted(rig, rig.info(("tests/test_ok.py",), ref=None))
+        await rig.sched.run_once()
+        row = _entry(rig, gid)
+        task.cancel()
+        return row
+
+    why = asyncio.run(run())["pool"]["why"]
+    assert "no measuring ref" in why
+
+
+def test_the_local_ref_of_a_request_that_left_the_queue_is_deleted(tmp_path, repo):
+    clone, _ = repo
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.worker()
+        await rig.window.acquire("sweep", session=None, pid=os.getpid())  # held, no info
+        task, gid = await _queued_targeted(rig)
+        await rig.sched.run_once()
+        assert len(_local_refs(clone)) == 1
+        task.cancel()
+        await asyncio.sleep(0.05)
+        await rig.sched.run_once()
+        return rig
+
+    asyncio.run(run())
+    assert _local_refs(clone) == []
+
+
+def test_the_sweep_deletes_orphan_refs_after_the_grace_and_keeps_live_ones(tmp_path, repo):
+    clone, bare = repo
+    head = _git(clone, "rev-parse", "HEAD")
+    _git(clone, "update-ref", "refs/claunch/window/orphan1", head)
+    _git(clone, "push", "-q", "origin", f"{head}:refs/claunch/pool/orphan1.1")
+    _git(clone, "push", "-q", "origin", f"{head}:refs/claunch/preview/not-ours")
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.registered = str(clone)
+        rig.sched._repo_tops = lambda: {str(clone): "claunch"}
+        rec = rig.worker()
+        answer = await _sweep(rig)
+        await rig.sched.run_once()
+        await _claim(rig, rec)
+        live = _pool_refs(bare)
+        assert len(live) == 2
+        assert rig.sched.sweep_refs() == []            # first sight: the grace starts
+        rig.clock.offset += rig.cfg["ref_grace"] + 1
+        deleted = rig.sched.sweep_refs()
+        return rig, answer, live, deleted
+
+    rig, answer, live, deleted = asyncio.run(run())
+    assert sorted(r["ref"] for r in deleted) == ["refs/claunch/pool/orphan1.1",
+                                                  "refs/claunch/window/orphan1"]
+    left = _pool_refs(bare)
+    assert left == [r for r in live if r != "refs/claunch/pool/orphan1.1"]
+    # What is none of the pool's is never touched.
+    assert _git(bare, "rev-parse", "refs/claunch/preview/not-ours") == head
+
+
+def test_a_person_cleans_up_orphans_in_a_dry_run_first_and_a_live_ref_is_refused(
+        tmp_path, repo):
+    clone, bare = repo
+    head = _git(clone, "rev-parse", "HEAD")
+    _git(clone, "push", "-q", "origin", f"{head}:refs/claunch/pool/orphan2.1")
+
+    async def run():
+        rig = Rig(tmp_path, clone)
+        rig.sched._repo_tops = lambda: {str(clone): "claunch"}
+        rec = rig.worker()
+        await _sweep(rig)
+        await rig.sched.run_once()
+        await _claim(rig, rec)
+        live_ref = next(r for r in _pool_refs(bare) if "orphan2" not in r)
+        dry = rig.sched.cleanup_refs(None, apply=False)
+        assert [r["ref"] for r in dry["would_delete"]] == ["refs/claunch/pool/orphan2.1"]
+        assert "refs/claunch/pool/orphan2.1" in _pool_refs(bare)
+        asked = [{"where": "remote", "top": str(clone), "ref": live_ref},
+                 {"where": "remote", "top": str(clone), "ref": "refs/heads/master"}]
+        refused = rig.sched.cleanup_refs(asked, apply=True)
+        assert [r["why"] for r in refused["refused"]] == [
+            "a request or job still accounts for it", "no such pool ref"]
+        return rig.sched.cleanup_refs(None, apply=True)
+
+    out = asyncio.run(run())
+    assert [r["ref"] for r in out["deleted"]] == ["refs/claunch/pool/orphan2.1"]
+    assert "refs/claunch/pool/orphan2.1" not in _pool_refs(bare)
+    assert _git(bare, "rev-parse", "refs/heads/master")
+
+
+def test_http_refs_list_and_cleanup_is_the_persons(tmp_path, repo):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from claude_launcher.daemon import actors
+    from claude_launcher.daemon.api import build_app
+    from claude_launcher.daemon.manager import SessionManager
+
+    clone, bare = repo
+    head = _git(clone, "rev-parse", "HEAD")
+    _git(clone, "update-ref", "refs/claunch/window/orphan-http", head)
+
+    async def run():
+        manager = SessionManager(idle_threshold=0.5, scrollback=100, restore_default=False)
+        app = build_app(manager, "secret", started_at=time.monotonic())
+        rig = Rig(tmp_path, clone)
+        rig.sched._repo_tops = lambda: {str(clone): "claunch"}
+        app["pool_scheduler"] = rig.sched
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        person = {"Authorization": "Bearer secret"}
+        agent = {**person, actors.HEADER: "agent:s1"}
+        try:
+            listed = await (await client.get("/api/pool/refs", headers=person)).json()
+            refused = await client.post("/api/pool/refs/cleanup", headers=agent,
+                                        json={"apply": True})
+            applied = await client.post("/api/pool/refs/cleanup", headers=person,
+                                        json={"apply": True, "refs": None})
+            return listed, refused.status, applied.status
+        finally:
+            await client.close()
+            await manager.shutdown_all()
+
+    listed, refused, applied = asyncio.run(run())
+    row = next(r for r in listed["refs"] if r["ref"] == "refs/claunch/window/orphan-http")
+    assert row["where"] == "local" and row["state"] == "orphan"
+    assert refused == 403 and applied == 200
+    assert "refs/claunch/window/orphan-http" not in _local_refs(clone)

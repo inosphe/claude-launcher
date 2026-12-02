@@ -11,7 +11,8 @@ from claude_launcher.daemon import pool_scheduler, worker_pool
 from claude_launcher.daemon.worker_pool import POOL_SETTING_KEYS, PoolError
 
 SCHEDULER_FIELDS = ("schedule", "targeted_after", "max_attempts", "claim_timeout", "push_remote",
-                    "push_protected", "push_timeout", "require_platform")
+                    "push_protected", "push_timeout", "require_platform", "ref_grace", "ref_sweep",
+                    "snapshot_untracked")
 
 
 @pytest.fixture()
@@ -42,7 +43,8 @@ def test_every_scheduler_key_is_a_row_with_the_scheduler_default():
 
 
 def test_the_scheduler_reads_what_was_saved_at_the_ends_of_each_range(saved):
-    for field in ("targeted_after", "max_attempts", "claim_timeout", "push_timeout"):
+    for field in ("targeted_after", "max_attempts", "claim_timeout", "push_timeout",
+                  "ref_grace", "ref_sweep"):
         _key, _kind, lo, hi = POOL_SETTING_KEYS[field]
         for value in (lo, hi):
             worker_pool.set_settings({field: value})
@@ -52,6 +54,7 @@ def test_the_scheduler_reads_what_was_saved_at_the_ends_of_each_range(saved):
 def test_each_key_is_saved_and_restored(saved):
     good = {"schedule": False, "targeted_after": 0, "max_attempts": 5, "claim_timeout": 30,
             "push_remote": "upstream", "push_protected": ["release", "main"], "push_timeout": 90,
+            "ref_grace": 120, "ref_sweep": 60, "snapshot_untracked": False,
             "require_platform": {"os": "linux", "wsl": True, "python": "3.12"}}
     out = worker_pool.set_settings(good)
     for field, value in good.items():

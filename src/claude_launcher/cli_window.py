@@ -568,6 +568,42 @@ def _cmd_guard(args) -> int:
     return 0
 
 
+def _cmd_refs(args) -> int:
+    """The measuring refs of window requests (claunch-i5bqz.19): the local
+    ``refs/claunch/window/*`` and the remote ``refs/claunch/pool/*``. A dry
+    run unless ``--apply``; only orphans (no request or job accounts for them)
+    are ever deleted, and deleting is a person's: a session is refused."""
+    client = _client()
+    if client is None:
+        return 2
+    state = client.get("/api/pool/refs")
+    rows = state.get("refs") or []
+    shown = [r for r in rows if args.all or r.get("state") != "live"]
+    for row in shown:
+        extra = f" orphan for {row['orphan_for']}s" if row.get("orphan_for") is not None else ""
+        print(f"  {row.get('where'):<6} {row.get('state'):<11} {row.get('workspace') or '-':<14} "
+              f"{row.get('ref') or '(ls-remote failed)'}{extra}  [{row.get('top')}]")
+    orphans = [r for r in rows if r.get("state") == "orphan"]
+    live = sum(1 for r in rows if r.get("state") == "live")
+    print(f"{len(orphans)} orphan ref(s), {live} live "
+          f"(the daemon deletes an orphan after {state.get('grace', '?')}s)")
+    if not args.clean:
+        return 0
+    if not args.apply:
+        print(f"dry run: would delete {len(orphans)} orphan ref(s) -- pass --apply")
+        return 0
+    try:
+        out = client.post("/api/pool/refs/cleanup", {"apply": True, "refs": None})
+    except daemon_client.DaemonClientError as exc:
+        print(f"claunch window refs: {exc}", file=sys.stderr)
+        return 1
+    for row in out.get("deleted") or []:
+        print(f"  deleted {row.get('where')} {row.get('ref')}")
+    for row in out.get("refused") or []:
+        print(f"  kept {row.get('ref')}: {row.get('why')}")
+    return 0
+
+
 def register(sub) -> None:
     p_window = sub.add_parser(
         "window",
@@ -648,6 +684,18 @@ def register(sub) -> None:
     p.add_argument("command", nargs=argparse.REMAINDER,
                    help="-- then the command and its arguments")
     p.set_defaults(func=_cmd_run)
+
+    p = wsub.add_parser(
+        "refs",
+        help="the measuring refs of window requests (refs/claunch/window/*, "
+        "refs/claunch/pool/*): list them, and clean up the orphans",
+    )
+    p.add_argument("--all", action="store_true", help="also list the live ones")
+    p.add_argument("--clean", action="store_true",
+                   help="delete the orphans (a dry run unless --apply; a person's, "
+                   "refused inside a managed session)")
+    p.add_argument("--apply", action="store_true", help="with --clean: really delete")
+    p.set_defaults(func=_cmd_refs)
 
     p = wsub.add_parser("release", help="hand a grant back")
     p.add_argument("--grant-id", help="the grant to release (default: all of "
