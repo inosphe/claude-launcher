@@ -76,7 +76,7 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</st
           return { node: n };
         }
         m = url.pathname.match(/\/stance\/([^/]+)$/);
-        if (m) { const a = window.plan.stance[m[1]]; a.level = body.level; a.by = "user"; a.rev += 1; return { node: a }; }
+        if (m) { const a = window.plan.stance[m[1]]; a.level = body.level; a.by = "user"; a.rev += 1; if (body.note) a.note = body.note; else delete a.note; return { node: a }; }
         throw new Error("unexpected " + raw);
       };
       window.plan.invariants.forEach((n) => { n.state = n.state || state(n); });
@@ -132,6 +132,18 @@ const PAGE = `<!doctype html><html><head><meta charset="utf-8"><style>${css}</st
       { path: "/api/plan/stance/risk", body: { session: "s1", note: "", rev: 2, level: "aggressive" } });
     await page.waitForFunction(() => document.querySelectorAll(".plan-stance-user").length === 2, null, { timeout: HARNESS_TIMEOUT });
     assert.equal(await page.locator("[data-plan-key='level:risk:aggressive']").getAttribute("aria-pressed"), "true");
+    // 6. the memo box beside a stance axis (claunch-sq0g4.4): typed text goes
+    //    with a level change, and a confirm click with nothing typed sends the stored note back
+    await page.fill("textarea[data-plan-key='note:stance:refactor']", "diff를 작게 유지");
+    await page.click("[data-plan-key='level:refactor:standard']");
+    await page.waitForFunction(() => window.plan.stance.refactor.level === "standard", null, { timeout: HARNESS_TIMEOUT });
+    assert.deepEqual((await page.evaluate(() => window.posts.slice(-1)[0])),
+      { path: "/api/plan/stance/refactor", body: { session: "s1", note: "diff를 작게 유지", rev: 1, level: "standard" } });
+    await page.waitForFunction(() => /내 메모: diff를 작게 유지/.test(document.querySelector(".plan-stance-refactor").textContent), null, { timeout: HARNESS_TIMEOUT });
+    await page.click("[data-plan-key='level:refactor:standard']");
+    await page.waitForFunction(() => window.posts.length && window.posts.slice(-1)[0].path === "/api/plan/stance/refactor" && window.posts.slice(-1)[0].body.rev === 2, null, { timeout: HARNESS_TIMEOUT });
+    assert.equal((await page.evaluate(() => window.posts.slice(-1)[0])).body.note, "diff를 작게 유지");
+    await page.fill("textarea[data-plan-key='note:stance:risk']", "입력 중인 메모");
     if (shots) await page.screenshot({ path: path.join(shots, "plan-invariants-decided.png"), fullPage: true });
     console.log("ok");
   } finally {

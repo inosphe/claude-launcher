@@ -550,6 +550,14 @@ function makePlanPane({root, session, request, onChange, nested}) {
   /* Stance (claunch-sq0g4.2): three axes, each at one level. `by` says who
      set it; the level the user sets stays theirs, so a row the user set reads
      differently from a proposal. Pressing the level already shown confirms it. */
+  /* The memo a level click sends (claunch-sq0g4.4). The store drops the
+     stored note when the posted one is empty, so pressing the level already
+     shown with nothing typed sends the stored note back; a change with
+     nothing typed carries no memo, since the memo is the reason for a change. */
+  function stanceNote(axis, item, confirming) {
+    const typed = notes[`stance:${axis.id}`] || "";
+    return typed.trim() || !confirming ? typed : item.note || "";
+  }
   function stanceRow(axis, item) {
     const li = node("li", null, `ptree-node plan-stance plan-stance-${axis.id}`);
     const l = node("div", null, "ptree-label");
@@ -561,7 +569,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
     for (const lv of STANCE_LEVELS) {
       const on = item.level === lv.id;
       const b = readOnly ? node("span", lv.label, "plan-chip" + (on ? " plan-level-on" : ""))
-        : button(lv.label, () => act(`stance:${axis.id}`, {rev: item.rev, level: lv.id},
+        : button(lv.label, () => act(`stance:${axis.id}`, {rev: item.rev, level: lv.id, note: stanceNote(axis, item, on)},
             on ? `「${lv.label}」을 확정해 세션에 전달했습니다` : `「${lv.label}」로 바꿔 세션에 전달했습니다`,
             `${base}/stance/${encodeURIComponent(axis.id)}`), on ? "plan-level-on" : null, `level:${axis.id}:${lv.id}`);
       if (on) b.setAttribute("aria-pressed", "true");
@@ -570,6 +578,7 @@ function makePlanPane({root, session, request, onChange, nested}) {
         ? `${help} (지금 수준입니다 — ${item.by === "user" ? "사용자 변경" : "다시 누르면 확정합니다"})` : help);
       row.append(b);
     }
+    if (!readOnly) li.append(noteBox({id: `stance:${axis.id}`}, "메모 (수준을 바꾸는 이유 · 비우고 바꾸면 메모 없음, 현재 수준을 다시 누르면 기존 메모 유지)"));
     li.append(row);
     const cur = (STANCE_HELP[axis.id] || {})[item.level];
     if (cur) li.append(node("p", cur, "plan-detail plan-stance-help"));
