@@ -1030,11 +1030,14 @@ def make_worktree(
     (see :func:`claude_launcher.worktree.resolve`).
 
     A caller that names no start gets one derived from its own branch when it
-    has one (:func:`stack_base`). The derived value is passed as ``cut_from``,
-    so it applies only to a branch that is being cut: a checkout that already
-    exists keeps its branch and is never rebased by a guess. For the same
-    reason the record carries a base only where one was applied -- a reused
-    checkout, or a branch that already existed, records no ``base_branch``
+    has one (:func:`stack_base`) -- and only when the request asks for a stack
+    explicitly: ``cflow_inputs.relation`` is ``stacked``. An absent or empty
+    relation is not a stack (claunch-7l7z7); its run is cut from the trunk and
+    decides the relation later, at goal setting. The derived value is passed as
+    ``cut_from``, so it applies only to a branch that is being cut: a checkout
+    that already exists keeps its branch and is never rebased by a guess. For
+    the same reason the record carries a base only where one was applied -- a
+    reused checkout, or a branch that already existed, records no ``base_branch``
     (claunch-lf9ks.1.1). ``cuts_new_branch`` is that question, and the
     approval card asks it so the start it shows is the one recorded.
     ``parent_cwd`` is the parent's own checkout, which is where that branch
