@@ -3829,7 +3829,7 @@ improv-worker-v2는 회차의 작업 본체를 동적 호출로 부른다. 호�
   이미 실행 중인 런은 시작할 때 고정된 정의를 계속 사용한다.
 - 세 정의는 `include: [improv-worker-v2]`로 워커의 규칙·조각·프로시저를 가져온다.
   규칙의 `deliver`에 `implement`·`architect`·`investigate`를 적은 것(scope-discipline,
-  record-tries, plan-panel)이 callee 작업에 붙는다. no-premature-rebase는 구현에 적용된다. 규칙은
+  record-tries, plan-panel, plan-stance)이 callee 작업에 붙는다. no-premature-rebase는 구현에 적용된다. 규칙은
   워커 정의에서만 고친다.
 - 기존 작업(`work`, `investigation`)의 label과 returns는 그대로라서 item의
   `bind: work_report`와 그 값을 읽는 노드는 바뀌지 않는다. 위임 경로
