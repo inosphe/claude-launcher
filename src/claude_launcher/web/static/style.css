@@ -12491,7 +12491,7 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
 /* The left column's two lists (claunch-6djkn): the threads, and the asks
    still waiting for the user. The ask tab exists only while something waits,
    and carries the count the daemon's 50-card bound counts. */
-.th-side-tabs { display: flex; gap: 4px; padding: 2px 0; }
+.th-side-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 2px 0; }
 .th-side-tab { flex: 0 0 auto; font-size: 11px; padding: 1px 7px; border-radius: 9px;
   border: 1px solid #30363d; background: transparent; color: #8b949e; cursor: pointer; }
 .th-side-tab:hover { border-color: #58a6ff; color: #c9d1d9; }
@@ -12503,7 +12503,7 @@ div.shadow-card .shadow-line { white-space: normal; overflow-wrap: anywhere; }
   background: #17150f; }
 .th-askitem:hover { background: #201c12; }
 .th-askitem.on { border-left-color: #d29922; background: #221d10; }
-.th-askitem-top { display: flex; align-items: baseline; gap: 6px; }
+.th-askitem-top { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
 .th-askitem-thread { flex: 1 1 auto; min-width: 0; font-size: 12px; font-weight: 600; color: #c9d1d9;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .th-askitem-type { flex: 0 0 auto; color: #d29922; border-color: #6b5320; }
