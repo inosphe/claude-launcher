@@ -26,6 +26,11 @@ A route wrapped with :func:`shared` answers from one place instead:
   bytes and never runs the route, so the event loop never pays the build.
   The builder is the only place that builds them, and it is woken by
   :meth:`SharedReads.wrote` when a write lands.
+- **Variants** (claunch-qs9ii). A prebuilt route may also declare key
+  families the builder does *not* warm but the request path serves for
+  :data:`VARIANT_MAX_AGE` -- the rail's ``?project=`` poll -- including
+  through a write inside that window. The builder pays nothing for them; the
+  cost is that such a view can lag a session change by the window.
 
 What may be wrapped: a route whose answer depends on its path, its query and
 the daemon's own state, and on nothing about who is asking. The answer is
@@ -126,6 +131,17 @@ QUEUES_MAX_AGE = 10.0
 PER_NAME_MAX_AGE: Dict[str, float] = {"sessions": HARD_STALE,
                                       "threads-rail": 1.5,
                                       "beads-queues": QUEUES_MAX_AGE}
+
+#: How long the request path serves a *variant* key of a prebuilt name (see
+#: :class:`Variant`), in seconds. A variant is the dashboard's own poll plus a
+#: filter the builder does not warm -- the session rail with ``?project=``,
+#: which a cross-repository dashboard polls every few seconds (claunch-qs9ii).
+#: Measured 2026-12-03 on the live daemon: at the base 4 s ceiling and a 5 s
+#: poll every poll rebuilt it (453-617 ms against the warmed key's 4.9 ms),
+#: and a session write moved the generation so a stored answer was refused
+#: even inside the ceiling. 12 s covers two polls and keeps the view at most
+#: 12 s behind a session change.
+VARIANT_MAX_AGE = 12.0
 
 #: The shortest gap, in seconds, between the starts of two builds of the same
 #: precompute target -- ``max(MIN_GAP, last build seconds + MIN_GAP)``.
@@ -304,16 +320,57 @@ class Prebuild:
 
 
 @dataclass(frozen=True)
+class Variant:
+    """A key family the request path builds, served with a longer window.
+
+    A :class:`Prebuild` names one exact key the builder thread keeps warm. A
+    variant names keys the builder does *not* warm -- they carry a parameter
+    the caller chooses (the session rail's ``?project=``, claunch-qs9ii) --
+    and gives the request path's stored answers a window longer than the base
+    ``max_age``. ``query`` is the part of the query every variant key must
+    match; ``variable`` names the parameters that may vary beside it (repeatable,
+    any value). A key with any other parameter is not this variant, so
+    ``?view=rail&state=all`` keeps the base ceiling (the review's finding,
+    claunch-0ephi.10).
+
+    Inside its window a variant's stored answer is served through a write,
+    as a warmed key's is: a write bumps the generation, and the warmed key's
+    exemption is the model this follows. The cost is bounded staleness --
+    at most ``max_age`` seconds behind a session change -- and that is the
+    trade the issue chose over precomputing one build per project.
+    """
+
+    path: str
+    query: Tuple[Tuple[str, str], ...] = ()
+    variable: Tuple[str, ...] = ()
+    max_age: float = VARIANT_MAX_AGE
+
+    def matches(self, key: tuple) -> bool:
+        """Whether ``key`` (a :meth:`SharedReads.key` value) is this variant."""
+        _name, path, pairs = key
+        if path != self.path:
+            return False
+        present = set(pairs)
+        if not all(pair in present for pair in self.query):
+            return False
+        base = {name for name, _value in self.query}
+        return all(name in base or name in self.variable for name, _value in pairs)
+
+
+@dataclass(frozen=True)
 class PrebuildTarget:
     """A route handler and the keys the builder keeps warm for it.
 
     ``handler`` is the route handler *inside* the :func:`shared` wrapper --
     the builder calls it directly, so it never re-enters the read path.
+    ``variants`` are key families the builder does not warm but the request
+    path serves with a longer window (:class:`Variant`).
     """
 
     name: str
     handler: Callable
     specs: Tuple[Prebuild, ...] = ()
+    variants: Tuple[Variant, ...] = ()
 
 
 @dataclass
@@ -374,6 +431,17 @@ class _TargetState:
 
     def __post_init__(self) -> None:
         self.spec_keys = frozenset(spec.key() for spec in self.target.specs)
+
+    def variant_max_age(self, key: tuple) -> Optional[float]:
+        """The window this key's stored answer is served for, or ``None``.
+
+        ``None`` for every key that is not a declared variant: those keep the
+        base ``max_age`` and a write drops them.
+        """
+        for variant in self.target.variants:
+            if variant.matches(key):
+                return variant.max_age
+        return None
 
 
 class SharedReads:
@@ -825,13 +893,28 @@ class SharedReads:
         # Reading the override only in the warmed branch left a name without a
         # builder at the base max_age while ``stats()`` reported the override
         # (claunch-628aj review: 1.5 s held for 4 s).
-        age = self.max_age_for(name) if state is None or warmed else self.max_age
+        #
+        # A variant key (the rail with ``?project=``) is the request path's
+        # own too, but its answers are the dashboard's poll with a filter on
+        # it, so they get their own window instead of the base one -- and
+        # inside that window a write does not drop them, as it does not drop
+        # a warmed key's (claunch-qs9ii). Any other unwarmed key keeps both
+        # rules as they were.
+        variant_age = (
+            state.variant_max_age(key) if state is not None and not warmed else None)
+        if state is None or warmed:
+            age = self.max_age_for(name)
+        elif variant_age is not None:
+            age = variant_age
+        else:
+            age = self.max_age
         with self._lock:
             stored = self._stored.get(key)
             if stored is not None:
                 self._stored.move_to_end(key)
-        if (stored is not None and stored.generation == generation
-                and self.clock() - stored.done_at <= age):
+        same_version = stored is not None and (
+            stored.generation == generation or variant_age is not None)
+        if (same_version and self.clock() - stored.done_at <= age):
             with self._lock:
                 counters.hits += 1
             return _with_provenance(_rebuild(stored), "served")
