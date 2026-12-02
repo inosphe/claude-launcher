@@ -12,6 +12,8 @@ no longer shows the message, which closes the run early (claunch-4ghrr).
 from __future__ import annotations
 
 import asyncio
+import logging
+import threading
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -78,6 +80,15 @@ def _detector(harness="claude", catalog=None):
     return det, now
 
 
+def scan(det, screen, now=None):
+    """Drive :meth:`Detector.scan` from a sync test.
+
+    The scan is async because the catalogue match runs on a worker thread
+    (claunch-0ephi.20); a test has no loop of its own, so it brings one.
+    """
+    return asyncio.run(det.scan(screen, now=now))
+
+
 # ------------------------------------------------------------------ catalogue
 
 def test_the_packaged_catalogue_loads_and_its_samples_match():
@@ -139,7 +150,7 @@ def test_an_observed_prompt_screen_reads_as_awaiting_input(rows):
     """The session cannot move until somebody presses a key on its terminal;
     nothing about the account or the service is wrong (claunch-pczoc.3)."""
     det, now = _detector("claude")
-    det.scan(_Screen(*rows), now=now["t"])
+    scan(det, _Screen(*rows), now=now["t"])
     view = det.view(now=now["t"])
     assert view["kind"] == "awaiting_input", view["message"]
     assert view["label"] == "waiting for input"
@@ -176,7 +187,7 @@ def test_a_prompt_footer_is_a_named_cause_so_the_lower_row_decides():
         ((AWAITING_CONFIRM, WEEKLY), "usage_limit"),
     ):
         det, now = _detector("claude")
-        det.scan(_Screen(*rows), now=now["t"])
+        scan(det, _Screen(*rows), now=now["t"])
         assert det.view()["kind"] == kind, f"{rows} read {det.view()['kind']}"
 
 
@@ -203,7 +214,7 @@ def test_every_packaged_kind_says_what_clears_it():
 
 def test_a_status_code_with_no_pattern_is_api_status_and_keeps_the_code():
     det, now = _detector()
-    det.scan(_Screen("API Error: 503 Service Unavailable"), now=now["t"])
+    scan(det, _Screen("API Error: 503 Service Unavailable"), now=now["t"])
     view = det.view()
     assert view["kind"] == "api_status"
     assert view["code"] == "503"
@@ -254,7 +265,7 @@ def test_a_quota_sentence_beats_the_code_level_429():
 
 def test_the_529_fault_is_marked_and_keeps_the_status_code():
     det, now = _detector()
-    det.scan(_Screen(OVERLOADED), now=now["t"])
+    scan(det, _Screen(OVERLOADED), now=now["t"])
     view = det.view()
     assert view["kind"] == "overloaded"
     assert view["code"] == "529"
@@ -274,7 +285,7 @@ def test_the_exhausted_retry_line_is_the_one_recorded():
     attempts" is the one where the client stopped, and the lowest matching
     row is what a person reads in the tooltip."""
     det, now = _detector("pi")
-    det.scan(_Screen(PI_TIMEOUT, PI_TIMEOUT, PI_TIMEOUT, PI_RETRIES_EXHAUSTED),
+    scan(det, _Screen(PI_TIMEOUT, PI_TIMEOUT, PI_TIMEOUT, PI_RETRIES_EXHAUSTED),
              now=now["t"])
     view = det.view()
     assert view["kind"] == "network"
@@ -289,7 +300,7 @@ def test_the_api_wait_line_is_recorded_with_its_countdown():
     """The countdown is the one value the line carries that the kind does not:
     it says when the next attempt is, so the tooltip keeps the whole row."""
     det, now = _detector("claude")
-    det.scan(_Screen(API_WAIT), now=now["t"])
+    scan(det, _Screen(API_WAIT), now=now["t"])
     view = det.view()
     assert view["kind"] == "network"
     assert view["harness"] == "claude"
@@ -314,7 +325,7 @@ def test_a_named_cause_beats_the_api_wait_line_on_either_side(rows, kind):
     reported as a 15-minute network fault whenever this row sat below the
     quota sentence."""
     det, now = _detector("claude")
-    det.scan(_Screen(*rows), now=now["t"])
+    scan(det, _Screen(*rows), now=now["t"])
     view = det.view()
     assert view["kind"] == kind, f"{rows} read {view['kind']}"
 
@@ -385,7 +396,7 @@ def test_a_line_in_common_is_read_by_every_harness(line, kind, harness):
 
 def test_the_api_error_retrying_line_is_recorded_whole():
     det, now = _detector("claude")
-    det.scan(_Screen(API_RETRYING), now=now["t"])
+    scan(det, _Screen(API_RETRYING), now=now["t"])
     view = det.view()
     assert view["kind"] == "api_status"
     assert view["message"] == API_RETRYING
@@ -400,7 +411,7 @@ def test_the_api_error_retrying_line_is_recorded_whole():
 def test_a_named_cause_beats_the_api_error_retrying_line(rows, kind):
     """The retrying line is `fallback`: it names no cause."""
     det, now = _detector("claude")
-    det.scan(_Screen(*rows), now=now["t"])
+    scan(det, _Screen(*rows), now=now["t"])
     assert det.view()["kind"] == kind, f"{rows} read {det.view()['kind']}"
 
 
@@ -435,7 +446,7 @@ def test_a_named_cause_survives_a_timeout_on_either_side(harness, rows, kind):
     the wording above the timeouts, which only worked in one order; the
     marker makes it independent of where the line is listed or painted."""
     det, now = _detector(harness)
-    det.scan(_Screen(*rows), now=now["t"])
+    scan(det, _Screen(*rows), now=now["t"])
     view = det.view()
     assert view["kind"] == kind, f"{harness}: {rows} read {view['kind']}"
 
@@ -448,7 +459,7 @@ def test_between_two_named_causes_the_lower_row_decides():
         ((SAFEGUARDS, WEEKLY), "usage_limit"),
     ):
         det, now = _detector("claude")
-        det.scan(_Screen(*rows), now=now["t"])
+        scan(det, _Screen(*rows), now=now["t"])
         assert det.view()["kind"] == kind, f"{rows} read {det.view()['kind']}"
 
 
@@ -473,7 +484,7 @@ def test_entries_starting_at_the_same_character_are_decided_by_catalogue_order()
         """
     )
     det, now = _detector("claude", catalog=catalog)
-    det.scan(_Screen("quota exceeded"), now=now["t"])
+    scan(det, _Screen("quota exceeded"), now=now["t"])
     assert det.view()["kind"] == "usage_limit"
 
 
@@ -540,7 +551,7 @@ def test_the_hint_is_kept_as_written():
 
 def test_the_bottom_of_the_screen_is_what_is_read():
     det, now = _detector()
-    det.scan(_Screen("older output", WEEKLY), now=now["t"])
+    scan(det, _Screen("older output", WEEKLY), now=now["t"])
     view = det.view()
     assert view["kind"] == "usage_limit"
     assert WEEKLY in view["message"]
@@ -550,7 +561,7 @@ def test_the_bottom_of_the_screen_is_what_is_read():
 
 def test_a_message_wrapped_over_two_rows_still_matches():
     det, now = _detector()
-    det.scan(_Screen(
+    scan(det, _Screen(
         "API Error: Request rejected (429) · You've reached your weekly (7-day)",
         "usage limit. Your quota will reset when the current 7-day window ends.",
     ), now=now["t"])
@@ -559,13 +570,13 @@ def test_a_message_wrapped_over_two_rows_still_matches():
 
 def test_a_login_failure_is_an_auth_fault():
     det, now = _detector()
-    det.scan(_Screen(LOGIN), now=now["t"])
+    scan(det, _Screen(LOGIN), now=now["t"])
     assert det.view()["kind"] == "auth"
 
 
 def test_pi_names_its_own_login():
     det, now = _detector("pi")
-    det.scan(_Screen(
+    scan(det, _Screen(
         "Use /login to log into a provider via OAuth or API key. See: ..."
     ), now=now["t"])
     assert det.view()["kind"] == "auth"
@@ -574,7 +585,7 @@ def test_pi_names_its_own_login():
 
 def test_a_diff_row_does_not_fault_the_session_that_wrote_it():
     det, now = _detector()
-    det.scan(_Screen(
+    scan(det, _Screen(
         "+    - `You've hit your weekly limit · resets Oct 26, 9am (Asia/Seoul)`",
         "  12 + API Error: 401 Invalid bearer token",
     ), now=now["t"])
@@ -583,7 +594,7 @@ def test_a_diff_row_does_not_fault_the_session_that_wrote_it():
 
 def test_a_tool_call_header_that_quotes_a_message_is_not_a_fault():
     det, now = _detector()
-    det.scan(_Screen(
+    scan(det, _Screen(
         '⏺ Bash(rg -ao "You\'ve hit your weekly limit" ~/.claude-launcher)'
     ), now=now["t"])
     assert det.view() is None
@@ -630,7 +641,7 @@ def test_the_pi_retry_screen_reads_the_line_that_stopped_it():
     """pi draws neither of the two claude screens; its stop is the exhausted
     retry line, which `common` reads for every harness."""
     det, now = _detector("pi")
-    det.scan(_Screen(*PI_RETRY_SCREEN), now=now["t"])
+    scan(det, _Screen(*PI_RETRY_SCREEN), now=now["t"])
     view = det.view(now=now["t"])
     assert view["kind"] == "network"
     assert view["resolved_by"] == "provider"
@@ -642,7 +653,7 @@ def test_pi_notices_that_do_not_stop_the_session_are_not_faults(rows):
     """pi answers the unknown model with "Using custom model id." and carries
     on, and the update notice waits for nobody -- neither is a fault."""
     det, now = _detector("pi")
-    det.scan(_Screen(*rows), now=now["t"])
+    scan(det, _Screen(*rows), now=now["t"])
     assert det.view() is None
 
 
@@ -652,7 +663,7 @@ def test_a_drawn_rule_is_not_part_of_the_recorded_message():
     part of it (measured on s1736, 2026-10-25: 140 box-drawing characters
     after the sentence)."""
     det, now = _detector("pi")
-    det.scan(_Screen(*PI_RETRY_SCREEN), now=now["t"])
+    scan(det, _Screen(*PI_RETRY_SCREEN), now=now["t"])
     assert det.view(now=now["t"])["message"] == PI_RETRY_ROW
 
 
@@ -668,7 +679,7 @@ def test_the_fault_stays_within_its_window_and_then_expires():
         "      pattern: 'weekly limit'\n"
     )
     det, now = _detector(catalog=catalog)
-    det.scan(_Screen("You've hit your weekly limit"), now=1000.0)
+    scan(det, _Screen("You've hit your weekly limit"), now=1000.0)
     assert det.view(now=1059.0)["active"] is True
     assert det.view(now=1061.0)["active"] is False
     # The expired record is kept: a person asking later still gets the text.
@@ -677,26 +688,26 @@ def test_the_fault_stays_within_its_window_and_then_expires():
 
 def test_a_repeated_message_keeps_its_first_sighting():
     det, now = _detector()
-    det.scan(_Screen(WEEKLY), now=1000.0)
+    scan(det, _Screen(WEEKLY), now=1000.0)
     first = det.view(now=1000.0)["since"]
-    det.scan(_Screen(WEEKLY), now=1005.0)
+    scan(det, _Screen(WEEKLY), now=1005.0)
     assert det.view(now=1005.0)["since"] == first
     assert det.view(now=1005.0)["last_seen"] != first
 
 
 def test_a_later_different_fault_replaces_the_record():
     det, now = _detector()
-    det.scan(_Screen(WEEKLY), now=1000.0)
-    det.scan(_Screen(LOGIN), now=1005.0)
+    scan(det, _Screen(WEEKLY), now=1000.0)
+    scan(det, _Screen(LOGIN), now=1005.0)
     assert det.view(now=1005.0)["kind"] == "auth"
 
 
 def test_a_re_match_inside_the_window_does_not_push_the_window_out():
     """The window belongs to the run, not to the last scan (claunch-5ldt8)."""
     det, now = _detector()
-    det.scan(_Screen(WEEKLY), now=1000.0)
+    scan(det, _Screen(WEEKLY), now=1000.0)
     first = det.view(now=1000.0)
-    det.scan(_Screen(WEEKLY), now=1500.0)
+    scan(det, _Screen(WEEKLY), now=1500.0)
     later = det.view(now=1500.0)
     assert later["since"] == first["since"]
     assert later["until"] == first["until"]
@@ -708,9 +719,9 @@ def test_a_scrolling_quote_keeps_the_run_it_started():
     second while the same line scrolls, and a changed excerpt used to start a
     new record with a new window -- so an answered session stayed faulted."""
     det, now = _detector()
-    det.scan(_Screen("shim died at 16:19 and Request timed out followed"), now=1000.0)
+    scan(det, _Screen("shim died at 16:19 and Request timed out followed"), now=1000.0)
     first = det.view(now=1000.0)
-    det.scan(_Screen("then Request timed out again at 16:41"), now=1010.0)
+    scan(det, _Screen("then Request timed out again at 16:41"), now=1010.0)
     later = det.view(now=1010.0)
     assert later["kind"] == "network"
     assert later["message"] != first["message"]
@@ -727,9 +738,9 @@ def test_a_re_match_inside_the_window_keeps_the_reset_it_was_measured_from():
     observation's reset beside another observation's window (claunch-5ldt8
     review)."""
     det, now = _detector()
-    det.scan(_Screen(WEEKLY), now=1000.0)
+    scan(det, _Screen(WEEKLY), now=1000.0)
     first = det.view(now=1000.0)
-    det.scan(
+    scan(det, 
         _Screen("You've hit your 5-hour limit · resets Oct 25, 2pm (Asia/Seoul)"),
         now=1060.0,
     )
@@ -750,10 +761,10 @@ def test_a_reset_that_has_already_passed_counts_one_run_not_one_per_scan():
     while the screen kept changing (claunch-5ldt8 review)."""
     start = datetime(2026, 10, 26, 3, tzinfo=ZoneInfo("UTC")).timestamp()
     det, _ = _detector()
-    det.scan(_Screen("attempt 0 · " + WEEKLY), now=start)
+    scan(det, _Screen("attempt 0 · " + WEEKLY), now=start)
     first = det.view(now=start)
     for step in range(1, 5):
-        det.scan(_Screen("attempt %d · %s" % (step, WEEKLY)), now=start + step)
+        scan(det, _Screen("attempt %d · %s" % (step, WEEKLY)), now=start + step)
     view = det.view(now=start + 4)
     assert view["active"] is False
     assert view["strikes"] == 1
@@ -770,10 +781,10 @@ def test_a_stale_reset_does_not_hold_a_later_window_shut():
     (claunch-5ldt8 review)."""
     noon = datetime(2026, 10, 26, 12, tzinfo=ZoneInfo("Asia/Seoul")).timestamp()
     det, _ = _detector()
-    det.scan(_Screen(WEEKLY), now=noon)                       # resets 9am, past
+    scan(det, _Screen(WEEKLY), now=noon)                       # resets 9am, past
     stale = det.view(now=noon)
     assert stale["active"] is False
-    det.scan(
+    scan(det, 
         _Screen("You've hit your 5-hour limit · resets Oct 26, 5pm (Asia/Seoul)"),
         now=noon + 300,
     )
@@ -798,10 +809,10 @@ def test_a_kind_that_comes_back_after_its_window_is_a_second_sighting():
         "      pattern: 'weekly limit'\n"
     )
     det, now = _detector(catalog=catalog)
-    det.scan(_Screen("You've hit your weekly limit"), now=1000.0)
+    scan(det, _Screen("You've hit your weekly limit"), now=1000.0)
     first = det.view(now=1000.0)
     assert first["strikes"] == 1
-    det.scan(_Screen("You've hit your weekly limit"), now=1070.0)
+    scan(det, _Screen("You've hit your weekly limit"), now=1070.0)
     later = det.view(now=1070.0)
     assert later["strikes"] == 2
     assert later["since"] != first["since"]
@@ -837,7 +848,7 @@ def test_the_s6252_quota_line_is_a_usage_limit_over_the_generic_429():
 
 def test_a_first_sighting_holds_notices_for_its_window_only():
     det, _ = _detector(catalog=_rate_catalog())
-    det.scan(_Screen(LINE_429), now=1000.0)
+    scan(det, _Screen(LINE_429), now=1000.0)
     view = det.view(now=1000.0)
     assert view["repeats"] == 1
     assert view["hold_until"] == view["until"]
@@ -848,8 +859,8 @@ def test_a_fault_that_comes_straight_back_doubles_the_hold():
     """The notice typed when the hold ends meets the same stop: each such
     return holds twice as long as the one before."""
     det, _ = _detector(catalog=_rate_catalog())
-    det.scan(_Screen(LINE_429), now=1000.0)  # until 1060, hold 1060
-    det.scan(_Screen("re-nudge", LINE_429), now=1070.0)
+    scan(det, _Screen(LINE_429), now=1000.0)  # until 1060, hold 1060
+    scan(det, _Screen("re-nudge", LINE_429), now=1070.0)
     view = det.view(now=1070.0)
     assert view["repeats"] == 2
     assert view["until"] == session_fault._iso(1130.0)
@@ -857,7 +868,7 @@ def test_a_fault_that_comes_straight_back_doubles_the_hold():
     held = det.view(now=1150.0)
     assert held["active"] is False and held["held"] is True
     assert det.view(now=1190.0)["held"] is False
-    det.scan(_Screen(LINE_429, "re-nudge"), now=1200.0)
+    scan(det, _Screen(LINE_429, "re-nudge"), now=1200.0)
     view = det.view(now=1200.0)
     assert view["repeats"] == 3
     assert view["hold_until"] == session_fault._iso(1200.0 + 240.0)
@@ -867,11 +878,11 @@ def test_the_repeat_hold_is_capped():
     window = 3 * 3600
     det, _ = _detector(catalog=_rate_catalog(window))
     now = 1000.0
-    det.scan(_Screen(LINE_429), now=now)
+    scan(det, _Screen(LINE_429), now=now)
     for step in range(4):
         hold_end = det._record["hold_until"]
         now = hold_end + 1.0
-        det.scan(_Screen("try %d" % step, LINE_429), now=now)
+        scan(det, _Screen("try %d" % step, LINE_429), now=now)
     record = det._record
     assert record["repeats"] == 5
     assert record["hold_until"] - record["since"] == session_fault.NOTICE_HOLD_CAP
@@ -879,9 +890,9 @@ def test_the_repeat_hold_is_capped():
 
 def test_a_return_far_after_the_hold_starts_the_chain_over():
     det, _ = _detector(catalog=_rate_catalog())
-    det.scan(_Screen(LINE_429), now=1000.0)
-    det.scan(_Screen("a", LINE_429), now=1070.0)  # repeats 2, hold to 1190
-    det.scan(_Screen("b", LINE_429), now=1251.0)  # past 1190 + 60
+    scan(det, _Screen(LINE_429), now=1000.0)
+    scan(det, _Screen("a", LINE_429), now=1070.0)  # repeats 2, hold to 1190
+    scan(det, _Screen("b", LINE_429), now=1251.0)  # past 1190 + 60
     view = det.view(now=1251.0)
     assert view["repeats"] == 1
     assert view["strikes"] == 3
@@ -890,7 +901,7 @@ def test_a_return_far_after_the_hold_starts_the_chain_over():
 
 def test_a_stated_reset_is_its_own_hold():
     det, _ = _detector()
-    det.scan(_Screen(WEEKLY), now=1000.0)
+    scan(det, _Screen(WEEKLY), now=1000.0)
     view = det.view(now=1000.0)
     assert view["until_stated"] is True
     assert view["hold_until"] == view["until"]
@@ -898,10 +909,10 @@ def test_a_stated_reset_is_its_own_hold():
 
 def test_a_screen_that_moves_on_ends_the_hold():
     det, _ = _detector(catalog=_rate_catalog())
-    det.scan(_Screen(LINE_429), now=1000.0)
-    det.scan(_Screen("a", LINE_429), now=1070.0)
+    scan(det, _Screen(LINE_429), now=1000.0)
+    scan(det, _Screen("a", LINE_429), now=1070.0)
     assert det.view(now=1150.0)["held"] is True
-    det.scan(_Screen(*RECOVERED_SCREEN), now=1150.0)
+    scan(det, _Screen(*RECOVERED_SCREEN), now=1150.0)
     view = det.view(now=1151.0)
     assert view["held"] is False and view["active"] is False
     assert view["cleared"]
@@ -931,8 +942,8 @@ def test_holds_notices_reads_active_or_held(session, held):
 
 def test_a_different_kind_starts_the_count_over():
     det, now = _detector()
-    det.scan(_Screen(WEEKLY), now=1000.0)
-    det.scan(_Screen(LOGIN), now=1005.0)
+    scan(det, _Screen(WEEKLY), now=1000.0)
+    scan(det, _Screen(LOGIN), now=1005.0)
     assert det.view(now=1005.0)["strikes"] == 1
 
 
@@ -942,7 +953,7 @@ def test_a_line_that_keeps_scrolling_holds_the_badge_one_window_at_a_time():
     hour."""
     det, now = _detector()
     for step in range(0, 1800, 30):
-        det.scan(_Screen("attempt %d: Request timed out" % step), now=1000.0 + step)
+        scan(det, _Screen("attempt %d: Request timed out" % step), now=1000.0 + step)
     view = det.view(now=1000.0 + 1800)
     assert view["strikes"] == 2
     assert view["active"] is False
@@ -965,9 +976,9 @@ def test_a_message_that_scrolls_out_closes_the_run_early():
     being gone from the live region means the stop is visibly over, and the
     badge comes down then instead of at the window's end (claunch-4ghrr)."""
     det, now = _detector()
-    det.scan(_Screen("API Error: Request rejected (429) · rate limit"), now=1000.0)
+    scan(det, _Screen("API Error: Request rejected (429) · rate limit"), now=1000.0)
     assert det.view(now=1000.0)["active"] is True
-    det.scan(_Screen(*RECOVERED_SCREEN), now=1005.0)
+    scan(det, _Screen(*RECOVERED_SCREEN), now=1005.0)
     view = det.view(now=1005.0)
     assert view["active"] is False
     assert view["cleared"] == "1970-01-01T00:16:45+00:00"
@@ -979,8 +990,8 @@ def test_a_blank_read_does_not_clear_the_record():
     """A tail of nothing (a momentarily blank redraw) is not evidence: the
     early close needs rows that could only have painted after the stop."""
     det, now = _detector()
-    det.scan(_Screen(WEEKLY), now=1000.0)
-    det.scan(_Screen(), now=1005.0)
+    scan(det, _Screen(WEEKLY), now=1000.0)
+    scan(det, _Screen(), now=1005.0)
     view = det.view(now=1005.0)
     assert view["active"] is True
     assert view["cleared"] == ""
@@ -990,9 +1001,9 @@ def test_a_cleared_run_that_matches_again_is_a_new_sighting():
     """A run closed early is closed like one whose window ran out: the same
     kind coming back opens a new run and counts a strike."""
     det, now = _detector()
-    det.scan(_Screen(WEEKLY), now=1000.0)
-    det.scan(_Screen(*RECOVERED_SCREEN), now=1005.0)
-    det.scan(_Screen(WEEKLY), now=1010.0)
+    scan(det, _Screen(WEEKLY), now=1000.0)
+    scan(det, _Screen(*RECOVERED_SCREEN), now=1005.0)
+    scan(det, _Screen(WEEKLY), now=1010.0)
     view = det.view(now=1010.0)
     assert view["strikes"] == 2
     assert view["active"] is True
@@ -1004,9 +1015,9 @@ def test_an_answered_prompt_clears_without_waiting_out_the_window():
     """awaiting_input: the prompt leaving the screen is the keystroke made
     visible, so the badge no longer sits out the fifteen minutes."""
     det, now = _detector()
-    det.scan(_Screen(*AWAITING_PROMPT), now=1000.0)
+    scan(det, _Screen(*AWAITING_PROMPT), now=1000.0)
     assert det.view(now=1000.0)["kind"] == "awaiting_input"
-    det.scan(_Screen(*RECOVERED_SCREEN), now=1005.0)
+    scan(det, _Screen(*RECOVERED_SCREEN), now=1005.0)
     assert det.view(now=1005.0)["active"] is False
 
 
@@ -1024,8 +1035,8 @@ def test_an_expired_record_is_not_rewritten_by_a_later_clear_scan():
         "      pattern: 'weekly limit'\n"
     )
     det, now = _detector(catalog=catalog)
-    det.scan(_Screen("You've hit your weekly limit"), now=1000.0)
-    det.scan(_Screen(*RECOVERED_SCREEN), now=1070.0)
+    scan(det, _Screen("You've hit your weekly limit"), now=1000.0)
+    scan(det, _Screen(*RECOVERED_SCREEN), now=1070.0)
     view = det.view(now=1070.0)
     assert view["active"] is False
     assert view["cleared"] == ""
@@ -1033,9 +1044,9 @@ def test_an_expired_record_is_not_rewritten_by_a_later_clear_scan():
 
 def test_a_second_scan_inside_the_interval_is_throttled():
     det, now = _detector()
-    assert det.scan(_Screen(WEEKLY), now=1000.0) is True
-    assert det.scan(_Screen(WEEKLY), now=1000.5) is False
-    assert det.scan(_Screen(WEEKLY), now=1001.1) is True
+    assert scan(det, _Screen(WEEKLY), now=1000.0) is True
+    assert scan(det, _Screen(WEEKLY), now=1000.5) is False
+    assert scan(det, _Screen(WEEKLY), now=1001.1) is True
 
 
 def test_a_harness_with_no_patterns_never_scans():
@@ -1047,8 +1058,87 @@ def test_a_harness_with_no_patterns_never_scans():
         "harnesses: {}\n"
     )
     det, now = _detector(catalog=catalog)
-    assert det.scan(_Screen(LOGIN), now=1000.0) is True
+    assert scan(det, _Screen(LOGIN), now=1000.0) is True
     assert det.view() is None
+
+
+# ------------------------------------------------- scan size and thread (0ephi.20)
+
+def _spy_catalog(seen):
+    """The catalogue the detector runs, with every window it matches kept."""
+    catalog = session_fault.load(
+        "version: 1\n"
+        "kinds:\n"
+        "  weekly: {label: 주간 한도, window: 900, resolved_by: account}\n"
+        "common:\n"
+        "  - kind: weekly\n"
+        "    pattern: 'weekly limit'\n"
+        "harnesses: {}\n"
+    )
+    original = catalog.match
+
+    def match(harness, text):
+        seen.append((text, threading.get_ident()))
+        return original(harness, text)
+
+    catalog.match = match
+    return catalog
+
+
+def test_a_scan_caps_each_row_and_keeps_every_row():
+    seen = []
+    det, now = _detector(catalog=_spy_catalog(seen))
+    filler = "x" * (4 * session_fault.SCAN_ROW_CHARS)
+    rows = [f"row {i} {filler}" for i in range(session_fault.SCAN_ROWS - 1)]
+    rows.append("You've hit your weekly limit " + filler)
+
+    assert scan(det, _Screen(*rows), now=1000.0) is True
+
+    text = seen[0][0]
+    # One cap per row, plus the join's single spaces: the widest window the
+    # detector can hand the catalogue is 16 rows of SCAN_ROW_CHARS.
+    assert len(text) <= session_fault.SCAN_ROWS * session_fault.SCAN_ROW_CHARS + session_fault.SCAN_ROWS - 1
+    assert det.view(now=1000.0)["kind"] == "weekly"
+
+
+def test_the_truncated_window_decides_exactly_as_the_verdict_did():
+    """The cap changes what was read, not whether the sample counts as run."""
+    seen = []
+    det, now = _detector(catalog=_spy_catalog(seen))
+    row = "You've hit your weekly limit " + "x" * (2 * session_fault.SCAN_ROW_CHARS)
+
+    assert scan(det, _Screen(row), now=1000.0) is True
+    assert scan(det, _Screen(row), now=1000.5) is False   # throttled, same verdict
+    assert det.view(now=1000.5)["active"] is True
+
+
+def test_the_catalogue_match_runs_off_the_event_loop_thread():
+    seen = []
+    det, _now = _detector(catalog=_spy_catalog(seen))
+
+    async def run():
+        loop_thread = threading.get_ident()
+        assert await det.scan(_Screen("You've hit your weekly limit"), now=1000.0) is True
+        return loop_thread
+
+    loop_thread = asyncio.run(run())
+    assert seen, "the catalogue was never run"
+    assert seen[0][1] != loop_thread, "the match ran on the event loop thread"
+
+
+def test_a_truncated_scan_is_logged_with_its_sizes(caplog):
+    seen = []
+    det, _now = _detector(catalog=_spy_catalog(seen))
+    row = "You've hit your weekly limit " + "x" * (2 * session_fault.SCAN_ROW_CHARS)
+
+    with caplog.at_level(logging.INFO, logger="claude_launcher.daemon.session_fault"):
+        scan(det, _Screen(row), now=1000.0)
+
+    line = "\n".join(r.getMessage() for r in caplog.records)
+    assert "truncated=True" in line
+    assert "raw_chars=" in line and "kept_chars=" in line
+    assert "read_ms=" in line and "match_ms=" in line
+    assert "match=weekly" in line
 
 
 # -------------------------------------------------------------------- session
@@ -1069,7 +1159,7 @@ def test_the_session_carries_the_fault_and_its_info_row(home, tmp_path):
         # The record's window and the view's "now" must come from the same
         # clock; the real clock would read a 1970 reset as long expired.
         s._fault._clock = lambda: 2000.0
-        s._fault.scan(s.screen, now=2000.0)
+        await s._fault.scan(s.screen, now=2000.0)
         fault = s.fault()
         assert fault["kind"] == "usage_limit"
         assert fault["active"] is True
@@ -1086,7 +1176,7 @@ def test_the_grade_travels_with_the_fault_to_the_information_row(home, tmp_path)
             b"\r\n" * (s.screen.rows + 1) + (AWAITING_CONTINUE + "\r\n").encode()
         )
         s._fault._clock = lambda: 2000.0
-        s._fault.scan(s.screen, now=2000.0)
+        await s._fault.scan(s.screen, now=2000.0)
         row = s.info()["fault"]
         assert row["kind"] == "awaiting_input"
         assert row["resolved_by"] == "input"
@@ -1228,7 +1318,7 @@ class _Faulted(DeadSession):
 
 def _fault_view(harness="claude", rows=(WEEKLY,)):
     det, _ = _detector(harness)
-    det.scan(_Screen(*rows), now=1_000_000.0)
+    scan(det, _Screen(*rows), now=1_000_000.0)
     return det.view(now=1_000_000.0)
 
 
@@ -1326,10 +1416,10 @@ def test_until_says_whether_the_harness_stated_it():
     """A reset read off the screen is ``until_stated``; a window the kind
     guessed is not (claunch-ijot0: only a stated reset is told to a person)."""
     det, _ = _detector()
-    det.scan(_Screen(WEEKLY), now=1000.0)
+    scan(det, _Screen(WEEKLY), now=1000.0)
     assert det.view(now=1000.0)["until_stated"] is True
     det, _ = _detector()
-    det.scan(_Screen("You've hit your weekly limit"), now=1000.0)
+    scan(det, _Screen("You've hit your weekly limit"), now=1000.0)
     assert det.view(now=1000.0)["until_stated"] is False
 
 
@@ -1338,7 +1428,7 @@ def test_the_http_status_400_line_is_api_status_and_keeps_the_code():
     after the words "HTTP Status", which the plain `API Error: <code>` entry
     does not read."""
     det, now = _detector()
-    det.scan(_Screen("API Error: HTTP Status 400 – Bad Request"), now=now["t"])
+    scan(det, _Screen("API Error: HTTP Status 400 – Bad Request"), now=now["t"])
     view = det.view()
     assert view["kind"] == "api_status"
     assert view["code"] == "400"
@@ -1348,7 +1438,7 @@ def test_the_402_line_is_usage_limit_and_keeps_the_code():
     """claunch-czj7t.1: a bare "API Error: 402" is the provider refusing the
     request until the balance is restored, not a generic api_status."""
     det, now = _detector()
-    det.scan(_Screen("API Error: 402 Payment Required"), now=now["t"])
+    scan(det, _Screen("API Error: 402 Payment Required"), now=now["t"])
     view = det.view()
     assert view["kind"] == "usage_limit"
     assert view["code"] == "402"
